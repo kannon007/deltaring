@@ -1,0 +1,4 @@
+# Enforce consistent LF line endings across Windows dev and Linux prod for bit-exact reproducibility
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf

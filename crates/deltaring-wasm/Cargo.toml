@@ -1,0 +1,25 @@
+[package]
+name = "deltaring-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["jit"]
+jit = ["wasmtime/cranelift", "wasmtime/wat"]
+
+[dependencies]
+deltaring-core.workspace = true
+deltaring-state.workspace = true
+deltaring-ring.workspace = true
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-data.workspace = true
+arrow-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasmtime.workspace = true
+
+[lints]
+workspace = true

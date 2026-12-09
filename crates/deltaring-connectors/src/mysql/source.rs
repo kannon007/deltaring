@@ -1,0 +1,349 @@
+//! MySQL 8.0 `information_schema` Catalog Discovery & Skew-Proof Composite-PK Split Source (`mysql::source`).
+
+use std::sync::Arc;
+
+use arrow_schema::{Field, Schema, SchemaRef};
+use deltaring_connector::{
+    ConnectorError, NamespaceFilter, SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc,
+    SplitEnumerator, SplitReader, TableId, TableSpec,
+};
+use deltaring_core::DeltaBatch;
+
+use super::types::{decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn};
+use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
+
+pub(crate) fn quote_mysql_ident(ident: &str) -> Result<String, MysqlError> {
+    if ident.is_empty() || ident.contains('\0') {
+        return Err(MysqlError::Protocol(format!("invalid MySQL identifier '{ident}'")));
+    }
+    Ok(format!("`{}`", ident.replace('`', "``")))
+}
+
+pub(crate) fn escape_mysql_str(s: &str) -> Result<String, MysqlError> {
+    let mut out = String::with_capacity(s.len() + 4);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\0' => out.push_str("\\0"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\x1a' => out.push_str("\\Z"),
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("''"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredMysqlTable {
+    pub database: String,
+    pub name: String,
+    pub columns: Vec<DiscoveredMysqlColumn>,
+    pub pk_columns: Vec<String>,
+}
+
+impl DiscoveredMysqlTable {
+    pub fn to_source_arrow_schema(&self) -> SchemaRef {
+        let fields: Vec<Field> = self.columns.iter().map(|c| mysql_col_to_arrow_field(c, true)).collect();
+        Arc::new(Schema::new(fields))
+    }
+
+    pub fn to_sink_arrow_schema(&self) -> SchemaRef {
+        let fields: Vec<Field> = self
+            .columns
+            .iter()
+            .map(|c| {
+                let mut f = mysql_col_to_arrow_field(c, false);
+                if self.pk_columns.iter().any(|k| k.eq_ignore_ascii_case(&c.name)) && f.is_nullable() {
+                    f = Field::new(f.name(), f.data_type().clone(), false).with_metadata(f.metadata().clone());
+                }
+                f
+            })
+            .collect();
+        Arc::new(Schema::new(fields))
+    }
+}
+
+pub trait MysqlSqlExecutor {
+    fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError>;
+    fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> {
+        Ok(self.query_mysql(sql)?.affected_rows)
+    }
+    fn inspect_mysql_table(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
+        discover_single_mysql_table(self, db, table)
+    }
+    fn is_ledger_ensured(&self, _db: &str) -> bool { false }
+    fn record_ledger_ensured(&mut self, _db: &str) {}
+}
+
+impl MysqlSqlExecutor for MysqlWireClient {
+    fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { self.query(sql) }
+    fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { self.execute(sql) }
+    fn is_ledger_ensured(&self, db: &str) -> bool { MysqlWireClient::is_ledger_ensured(self, db) }
+    fn record_ledger_ensured(&mut self, db: &str) { MysqlWireClient::record_ledger_ensured(self, db); }
+}
+
+impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
+    fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { (**self).query_mysql(sql) }
+    fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { (**self).execute_mysql(sql) }
+    fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
+        (**self).inspect_mysql_table(db, tbl)
+    }
+    fn is_ledger_ensured(&self, db: &str) -> bool { (**self).is_ledger_ensured(db) }
+    fn record_ledger_ensured(&mut self, db: &str) { (**self).record_ledger_ensured(db); }
+}
+
+fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<String> {
+    row.get(idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok()).map(str::to_string)
+}
+
+pub fn discover_single_mysql_table<E: MysqlSqlExecutor + ?Sized>(
+    exec: &mut E,
+    db: &str,
+    table: &str,
+) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
+    let (edb, etbl) = (escape_mysql_str(db)?, escape_mysql_str(table)?);
+    let col_res = exec.query_mysql(&format!(
+        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, \
+                CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_SET_NAME \
+         FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = {etbl} \
+         ORDER BY ORDINAL_POSITION"
+    ))?;
+    if col_res.rows.is_empty() {
+        return Ok(None);
+    }
+    let mut columns = Vec::with_capacity(col_res.rows.len());
+    for r in &col_res.rows {
+        columns.push(DiscoveredMysqlColumn {
+            name: cell_utf8(r, 0).unwrap_or_default(),
+            data_type: cell_utf8(r, 1).unwrap_or_default(),
+            column_type: cell_utf8(r, 2).unwrap_or_default(),
+            nullable: cell_utf8(r, 3).is_none_or(|s| s.eq_ignore_ascii_case("YES")),
+            char_max_len: cell_utf8(r, 4).and_then(|s| s.parse::<u64>().ok()).map(|v| v.min(u64::from(u32::MAX)) as u32),
+            num_precision: cell_utf8(r, 5).and_then(|s| s.parse::<u8>().ok()),
+            num_scale: cell_utf8(r, 6).and_then(|s| s.parse::<i8>().ok()),
+            charset_name: cell_utf8(r, 7),
+        });
+    }
+    let pk_res = exec.query_mysql(&format!(
+        "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
+         WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = {etbl} AND CONSTRAINT_NAME = 'PRIMARY' \
+         ORDER BY ORDINAL_POSITION"
+    ))?;
+    let pk_columns = pk_res.rows.iter().filter_map(|r| cell_utf8(r, 0)).collect();
+    Ok(Some(DiscoveredMysqlTable {
+        database: db.to_string(),
+        name: table.to_string(),
+        columns,
+        pk_columns,
+    }))
+}
+
+pub use super::split_cursor::{MysqlPkToken, MysqlSplitBound, MysqlSplitCursor};
+use super::split_cursor::{build_mysql_lex_predicate, encode_pk_cell_token};
+
+fn my_err(e: MysqlError) -> ConnectorError {
+    ConnectorError::Transport(e.to_string())
+}
+
+pub struct MysqlCatalogSplitAdapter<E: MysqlSqlExecutor> {
+    exec: E,
+    pipeline_id: u32,
+    table_id: u32,
+    next_split_id: u64,
+    consistent_snapshot_open: bool,
+    use_consistent_snapshot: bool,
+}
+
+impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
+    pub fn new(exec: E, pipeline_id: u32, table_id: u32) -> Self {
+        Self {
+            exec,
+            pipeline_id,
+            table_id,
+            next_split_id: 0,
+            consistent_snapshot_open: false,
+            use_consistent_snapshot: false,
+        }
+    }
+
+    /// Wraps snapshot split enumeration & reading inside `START TRANSACTION WITH CONSISTENT SNAPSHOT`
+    /// so all splits share a single repeatable InnoDB MVCC ReadView (`B-07`).
+    pub fn with_consistent_snapshot(mut self, enabled: bool) -> Self {
+        self.use_consistent_snapshot = enabled;
+        self
+    }
+
+    fn ensure_snapshot_tx(&mut self) -> Result<(), ConnectorError> {
+        if self.use_consistent_snapshot && !self.consistent_snapshot_open {
+            self.exec.execute_mysql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ").map_err(my_err)?;
+            self.exec.execute_mysql("START TRANSACTION WITH CONSISTENT SNAPSHOT").map_err(my_err)?;
+            self.consistent_snapshot_open = true;
+        }
+        Ok(())
+    }
+}
+
+impl<E: MysqlSqlExecutor> SourceMetadata for MysqlCatalogSplitAdapter<E> {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            supports_cdc: true,
+            supports_exported_snapshot: false,
+            emits_full_before_image: true,
+            emits_unchanged_large_cols: true,
+        }
+    }
+
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        let res = self.exec.query_mysql(
+            "SELECT TABLE_SCHEMA, TABLE_NAME FROM information_schema.TABLES \
+             WHERE TABLE_TYPE = 'BASE TABLE' \
+               AND TABLE_SCHEMA NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys') \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        ).map_err(my_err)?;
+        let mut out = Vec::new();
+        for r in &res.rows {
+            if let (Some(ns), Some(tbl)) = (cell_utf8(r, 0), cell_utf8(r, 1)) {
+                if filter.namespaces.as_ref().is_none_or(|l| l.contains(&ns)) {
+                    out.push(TableId::new(ns, tbl));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        let disc = self
+            .exec
+            .inspect_mysql_table(&table.namespace, &table.name)
+            .map_err(my_err)?
+            .ok_or_else(|| ConnectorError::InvalidInput(format!("MySQL table not found: {table}")))?;
+        Ok(TableSpec::new(table.clone(), disc.to_source_arrow_schema(), disc.pk_columns))
+    }
+}
+
+impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
+    fn next_split(
+        &mut self,
+        spec: &TableSpec,
+        cursor: Option<&SplitCursor>,
+        target_rows: usize,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        let prev = match cursor {
+            Some(c) => serde_json::from_slice::<MysqlSplitCursor>(&c.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
+            None => MysqlSplitCursor { last_pk: None, keyless_next_offset: 0, exhausted: false },
+        };
+        if prev.exhausted {
+            if self.consistent_snapshot_open {
+                let _ = self.exec.execute_mysql("COMMIT");
+                self.consistent_snapshot_open = false;
+            }
+            return Ok(None);
+        }
+        self.ensure_snapshot_tx()?;
+        let step = target_rows.max(1);
+        let (qdb, qtbl) = (quote_mysql_ident(&spec.id.namespace).map_err(my_err)?, quote_mysql_ident(&spec.id.name).map_err(my_err)?);
+        if spec.pk_columns.is_empty() {
+            let probe = self
+                .exec
+                .query_mysql(&format!("SELECT 1 FROM {qdb}.{qtbl} LIMIT 2 OFFSET {}", prev.keyless_next_offset + (step as u64 - 1)))
+                .map_err(my_err)?;
+            if prev.keyless_next_offset > 0 && probe.rows.is_empty() {
+                let tail_probe = self
+                    .exec
+                    .query_mysql(&format!("SELECT 1 FROM {qdb}.{qtbl} LIMIT 1 OFFSET {}", prev.keyless_next_offset))
+                    .map_err(my_err)?;
+                if tail_probe.rows.is_empty() {
+                    if self.consistent_snapshot_open {
+                        let _ = self.exec.execute_mysql("COMMIT");
+                        self.consistent_snapshot_open = false;
+                    }
+                    return Ok(None);
+                }
+            }
+            self.next_split_id += 1;
+            let b = MysqlSplitBound { lower_excl: None, upper_incl: None, keyless_limit_offset: Some((step, prev.keyless_next_offset)) };
+            let next_c = MysqlSplitCursor {
+                last_pk: None,
+                keyless_next_offset: prev.keyless_next_offset + step as u64,
+                exhausted: probe.rows.len() < 2,
+            };
+            return Ok(Some((
+                SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&b).unwrap() },
+                SplitCursor(serde_json::to_vec(&next_c).unwrap()),
+            )));
+        }
+
+        let qpks: Vec<String> = spec.pk_columns.iter().map(|k| quote_mysql_ident(k)).collect::<Result<_, _>>().map_err(my_err)?;
+        let where_sql = match prev.last_pk.as_ref() {
+            Some(lo) => format!(" WHERE {}", build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?),
+            None => String::new(),
+        };
+        let pk_list = qpks.join(", ");
+        let jump_sql = format!("SELECT {pk_list} FROM {qdb}.{qtbl}{where_sql} ORDER BY {pk_list} LIMIT 2 OFFSET {}", step - 1);
+        let qr = self.exec.query_mysql(&jump_sql).map_err(my_err)?;
+        self.next_split_id += 1;
+        let (bound, next_cur) = if qr.rows.len() >= 2 {
+            let row = &qr.rows[0];
+            let mut hi = Vec::with_capacity(qpks.len());
+            for (i, pk_name) in spec.pk_columns.iter().enumerate() {
+                let (_, f) = spec.schema.column_with_name(pk_name).ok_or_else(|| ConnectorError::Protocol(format!("missing PK '{pk_name}'")))?;
+                hi.push(encode_pk_cell_token(f, row.get(i).and_then(Option::as_deref)).map_err(my_err)?);
+            }
+            (
+                MysqlSplitBound { lower_excl: prev.last_pk, upper_incl: Some(hi.clone()), keyless_limit_offset: None },
+                MysqlSplitCursor { last_pk: Some(hi), keyless_next_offset: 0, exhausted: false },
+            )
+        } else {
+            (
+                MysqlSplitBound { lower_excl: prev.last_pk, upper_incl: None, keyless_limit_offset: None },
+                MysqlSplitCursor { last_pk: None, keyless_next_offset: 0, exhausted: true },
+            )
+        };
+        Ok(Some((
+            SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&bound).unwrap() },
+            SplitCursor(serde_json::to_vec(&next_cur).unwrap()),
+        )))
+    }
+}
+
+impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
+    fn read_split(
+        &mut self,
+        spec: &TableSpec,
+        split: &SplitDesc,
+    ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        self.ensure_snapshot_tx()?;
+        let b: MysqlSplitBound = serde_json::from_slice(&split.payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let (qdb, qtbl) = (quote_mysql_ident(&spec.id.namespace).map_err(my_err)?, quote_mysql_ident(&spec.id.name).map_err(my_err)?);
+        let qcols: Vec<String> = spec.schema.fields().iter().map(|f| quote_mysql_ident(f.name())).collect::<Result<_, _>>().map_err(my_err)?;
+        let col_list = qcols.join(", ");
+        let sql = if spec.pk_columns.is_empty() {
+            match b.keyless_limit_offset {
+                Some((lim, off)) => format!("SELECT {col_list} FROM {qdb}.{qtbl} LIMIT {lim} OFFSET {off}"),
+                None => format!("SELECT {col_list} FROM {qdb}.{qtbl}"),
+            }
+        } else {
+            let qpks: Vec<String> = spec.pk_columns.iter().map(|k| quote_mysql_ident(k)).collect::<Result<_, _>>().map_err(my_err)?;
+            let mut preds = Vec::with_capacity(2);
+            if let Some(ref lo) = b.lower_excl {
+                preds.push(build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?);
+            }
+            if let Some(ref hi) = b.upper_incl {
+                preds.push(build_mysql_lex_predicate(spec, &qpks, hi, "<", true).map_err(my_err)?);
+            }
+            let wh = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
+            format!("SELECT {col_list} FROM {qdb}.{qtbl}{wh} ORDER BY {}", qpks.join(", "))
+        };
+        let qr = self.exec.query_mysql(&sql).map_err(my_err)?;
+        if qr.rows.is_empty() {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let qb = decode_mysql_text_rows(&spec.schema, &qr.rows, self.pipeline_id, self.table_id, split.split_id.max(1)).map_err(my_err)?;
+        Ok(Box::new(std::iter::once(Ok(qb))))
+    }
+}

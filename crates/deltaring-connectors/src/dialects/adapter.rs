@@ -1,0 +1,335 @@
+//! Unified [`AdbcDialectSource`] Mounting [`EnterpriseRdbmsDialect`] Onto [`AdbcBatchIngress`].
+
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{Field, Schema};
+use deltaring_connector::{
+    AdbcBatchIngress, AdbcPortConfig, ConnectorError, NamespaceFilter, RdbmsDialect,
+    SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc, SplitEnumerator, SplitReader,
+    TableId, TableSpec,
+};
+use deltaring_core::DeltaBatch;
+use serde::{Deserialize, Serialize};
+
+use super::enterprise::EnterpriseRdbmsDialect;
+use super::DialectSplitBounds;
+
+/// Execution port for an ADBC-backed traditional RDBMS connection (`adbc_core::Statement` or mock).
+pub trait AdbcDialectExecutor {
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError>;
+    fn inspect_table(&mut self, dialect: &dyn RdbmsDialect, table: &TableId) -> Result<Option<TableSpec>, ConnectorError>;
+    fn query_batches(&mut self, sql: &str, params: Option<&RecordBatch>) -> Result<Vec<RecordBatch>, ConnectorError>;
+    fn execute_sql(&mut self, sql: &str) -> Result<(), ConnectorError>;
+    fn bulk_load_stage(&mut self, stage_table: &str, batch: &RecordBatch) -> Result<u64, ConnectorError>;
+    fn begin_tx(&mut self) -> Result<(), ConnectorError>;
+    fn commit_tx(&mut self) -> Result<(), ConnectorError>;
+    fn rollback_tx(&mut self) -> Result<(), ConnectorError>;
+}
+
+impl<T: AdbcDialectExecutor + ?Sized> AdbcDialectExecutor for &mut T {
+    fn list_tables(&mut self, f: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { (**self).list_tables(f) }
+    fn inspect_table(&mut self, d: &dyn RdbmsDialect, t: &TableId) -> Result<Option<TableSpec>, ConnectorError> { (**self).inspect_table(d, t) }
+    fn query_batches(&mut self, s: &str, p: Option<&RecordBatch>) -> Result<Vec<RecordBatch>, ConnectorError> { (**self).query_batches(s, p) }
+    fn execute_sql(&mut self, s: &str) -> Result<(), ConnectorError> { (**self).execute_sql(s) }
+    fn bulk_load_stage(&mut self, st: &str, b: &RecordBatch) -> Result<u64, ConnectorError> { (**self).bulk_load_stage(st, b) }
+    fn begin_tx(&mut self) -> Result<(), ConnectorError> { (**self).begin_tx() }
+    fn commit_tx(&mut self) -> Result<(), ConnectorError> { (**self).commit_tx() }
+    fn rollback_tx(&mut self) -> Result<(), ConnectorError> { (**self).rollback_tx() }
+}
+
+/// Scans `sql` outside quoted literals/identifiers for `@<name>` / `:<name>` placeholders and
+/// expands `params` via zero-copy `Arc::clone` into a 1-to-1 positional column [`RecordBatch`] (`C-07`).
+pub fn align_params_to_sql_placeholders(
+    sql: &str,
+    params: &RecordBatch,
+) -> Result<RecordBatch, ConnectorError> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    let mut names = Vec::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\'' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b'\'' { i += 1; } else { break; }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'"' { i += 1; }
+                i += usize::from(i < bytes.len());
+            }
+            b'[' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b']' {
+                        i += 1;
+                        if i < bytes.len() && bytes[i] == b']' { i += 1; } else { break; }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'@' | b':' => {
+                if bytes[i] == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'@' && i + 1 < bytes.len() && bytes[i + 1] == b'@' {
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                    end += 1;
+                }
+                if end > start {
+                    names.push(&sql[start..end]);
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    if names.is_empty() {
+        return Ok(params.clone());
+    }
+    let schema = params.schema();
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(schema.fields().len());
+    let mut fields = Vec::with_capacity(names.len());
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(names.len());
+    for name in names {
+        let idx = schema
+            .index_of(name)
+            .map_err(|_| ConnectorError::InvalidInput(format!("SQL placeholder '{name}' missing in bound params")))?;
+        let f = schema.field(idx);
+        let cnt = seen.entry(name).or_insert(0);
+        let col_name = if *cnt == 0 { name.to_string() } else { format!("{name}__{cnt}") };
+        *cnt += 1;
+        fields.push(Field::new(col_name, f.data_type().clone(), f.is_nullable()));
+        cols.push(Arc::clone(params.column(idx)));
+    }
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))
+}
+
+/// Executes a parameterized SQL query over any `adbc_core::Statement`.
+pub fn execute_adbc_statement_query<S: adbc_core::Statement>(
+    stmt: &mut S,
+    sql: &str,
+    params: Option<&RecordBatch>,
+) -> Result<Vec<RecordBatch>, ConnectorError> {
+    stmt.set_sql_query(sql).map_err(|e| ConnectorError::Transport(format!("ADBC set_sql_query: {e}")))?;
+    if let Some(p) = params {
+        let aligned = align_params_to_sql_placeholders(sql, p)?;
+        stmt.bind(aligned).map_err(|e| ConnectorError::Transport(format!("ADBC bind: {e}")))?;
+    }
+    let reader = stmt.execute().map_err(|e| ConnectorError::Transport(format!("ADBC execute: {e}")))?;
+    let mut out = Vec::new();
+    for b in reader {
+        out.push(b.map_err(|e| ConnectorError::Protocol(e.to_string()))?);
+    }
+    Ok(out)
+}
+
+fn encode_single_row_ipc(batch: &RecordBatch) -> Result<Vec<u8>, ConnectorError> {
+    let mut buf = Vec::new();
+    let mut w = StreamWriter::try_new(&mut buf, batch.schema().as_ref()).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    w.write(batch).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    w.finish().map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    Ok(buf)
+}
+
+fn decode_single_row_ipc(bytes: &[u8]) -> Result<RecordBatch, ConnectorError> {
+    let mut r = StreamReader::try_new(Cursor::new(bytes), None).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    r.next()
+        .ok_or_else(|| ConnectorError::Protocol("empty split cursor IPC".into()))?
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))
+}
+
+fn combine_bound_params(low: Option<&RecordBatch>, high: Option<&RecordBatch>) -> Result<Option<RecordBatch>, ConnectorError> {
+    match (low, high) {
+        (None, None) => Ok(None),
+        (Some(b), None) | (None, Some(b)) => {
+            let prefix = if low.is_some() { "low" } else { "high" };
+            let fields: Vec<Field> = b
+                .schema()
+                .fields()
+                .iter()
+                .enumerate()
+                .map(|(i, f)| Field::new(format!("{prefix}{i}"), f.data_type().clone(), f.is_nullable()))
+                .collect();
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), b.columns().to_vec())
+                .map(Some)
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))
+        }
+        (Some(lo), Some(hi)) => {
+            let mut fields = Vec::with_capacity(lo.num_columns() + hi.num_columns());
+            let mut cols: Vec<ArrayRef> = Vec::with_capacity(lo.num_columns() + hi.num_columns());
+            for (i, f) in lo.schema().fields().iter().enumerate() {
+                fields.push(Field::new(format!("low{i}"), f.data_type().clone(), f.is_nullable()));
+                cols.push(Arc::clone(lo.column(i)));
+            }
+            for (i, f) in hi.schema().fields().iter().enumerate() {
+                fields.push(Field::new(format!("high{i}"), f.data_type().clone(), f.is_nullable()));
+                cols.push(Arc::clone(hi.column(i)));
+            }
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)
+                .map(Some)
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct AdbcSplitCursorWire {
+    last_ipc: Option<Vec<u8>>,
+    exhausted: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct AdbcSplitPayload {
+    bounds: DialectSplitBounds,
+    low_ipc: Option<Vec<u8>>,
+    high_ipc: Option<Vec<u8>>,
+}
+
+pub struct AdbcDialectSource<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> {
+    dialect: D,
+    base_cfg: AdbcPortConfig,
+    exec: E,
+    next_split_id: u64,
+}
+
+impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> {
+    pub fn new(dialect: D, exec: E, cfg: AdbcPortConfig) -> Result<Self, ConnectorError> {
+        if cfg.vnode_count == 0 || !cfg.vnode_count.is_power_of_two() {
+            return Err(ConnectorError::InvalidInput("AdbcPortConfig vnode_count must be power of two".into()));
+        }
+        Ok(Self { dialect, base_cfg: cfg, exec, next_split_id: 0 })
+    }
+
+    pub fn executor(&self) -> &E { &self.exec }
+}
+
+impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SourceMetadata for AdbcDialectSource<D, E> {
+    fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        self.exec.list_tables(filter)
+    }
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        self.exec
+            .inspect_table(&self.dialect, table)?
+            .ok_or_else(|| ConnectorError::InvalidInput(format!("ADBC table not found: {table}")))
+    }
+}
+
+impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitEnumerator for AdbcDialectSource<D, E> {
+    fn next_split(
+        &mut self,
+        spec: &TableSpec,
+        cursor: Option<&SplitCursor>,
+        target_rows: usize,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        let prev = match cursor {
+            Some(c) => serde_json::from_slice::<AdbcSplitCursorWire>(&c.0)
+                .map_err(|e| ConnectorError::Protocol(format!("invalid AdbcSplitCursorWire: {e}")))?,
+            None => AdbcSplitCursorWire { last_ipc: None, exhausted: false },
+        };
+        if prev.exhausted {
+            return Ok(None);
+        }
+        if spec.pk_columns.is_empty() {
+            self.next_split_id += 1;
+            let p = AdbcSplitPayload { bounds: DialectSplitBounds::default(), low_ipc: None, high_ipc: None };
+            let next_c = AdbcSplitCursorWire { last_ipc: None, exhausted: true };
+            return Ok(Some((
+                SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
+                SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
+            )));
+        }
+        let low_rb = prev.last_ipc.as_deref().map(decode_single_row_ipc).transpose()?;
+        let bound_low = low_rb.as_ref().map(|b| self.dialect.rename_next_split_params(b)).transpose()?;
+        let sql = self.dialect.build_lookahead_split_query(spec, bound_low.is_some(), target_rows)?;
+        let batches = self.exec.query_batches(&sql, bound_low.as_ref())?;
+        let total_lookahead: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let hi_rb = batches.into_iter().find(|b| b.num_rows() > 0).map(|b| b.slice(0, 1));
+
+        self.next_split_id += 1;
+        let low_ipc = prev.last_ipc;
+        match hi_rb {
+            Some(hi) => {
+                let has_more = total_lookahead >= 2;
+                let hi_ipc = encode_single_row_ipc(&hi)?;
+                let p = AdbcSplitPayload {
+                    bounds: DialectSplitBounds { has_lower_excl: low_ipc.is_some(), has_upper_incl: has_more },
+                    low_ipc,
+                    high_ipc: has_more.then(|| hi_ipc.clone()),
+                };
+                let next_c = AdbcSplitCursorWire {
+                    last_ipc: has_more.then_some(hi_ipc),
+                    exhausted: !has_more,
+                };
+                Ok(Some((
+                    SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
+                    SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
+                )))
+            }
+            None => {
+                let p = AdbcSplitPayload {
+                    bounds: DialectSplitBounds { has_lower_excl: low_ipc.is_some(), has_upper_incl: false },
+                    low_ipc,
+                    high_ipc: None,
+                };
+                let next_c = AdbcSplitCursorWire { last_ipc: None, exhausted: true };
+                Ok(Some((
+                    SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
+                    SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
+                )))
+            }
+        }
+    }
+}
+
+impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitReader for AdbcDialectSource<D, E> {
+    fn read_split(
+        &mut self,
+        spec: &TableSpec,
+        split: &SplitDesc,
+    ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        let p: AdbcSplitPayload = serde_json::from_slice(&split.payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let raw_split = SplitDesc {
+            split_id: split.split_id,
+            payload: serde_json::to_vec(&p.bounds).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
+        };
+        let sql = self.dialect.build_read_split_query(spec, &raw_split)?;
+        let lo = p.low_ipc.as_deref().map(decode_single_row_ipc).transpose()?;
+        let hi = p.high_ipc.as_deref().map(decode_single_row_ipc).transpose()?;
+        let params = combine_bound_params(lo.as_ref(), hi.as_ref())?;
+        let raw_batches = self.exec.query_batches(&sql, params.as_ref())?;
+        let mut tbl_cfg = self.base_cfg.clone();
+        tbl_cfg.pk_columns.clone_from(&spec.pk_columns);
+        let mut ingress = if tbl_cfg.pk_columns.is_empty() {
+            AdbcBatchIngress::new_keyless(tbl_cfg)
+        } else {
+            AdbcBatchIngress::new(tbl_cfg)
+        }
+        .map_err(|e| ConnectorError::InvalidInput(e.to_string()))?;
+        let mut qbs = Vec::new();
+        for rb in raw_batches {
+            qbs.extend(ingress.ingest_batch(rb, split.split_id.max(1), 0).map_err(|e| ConnectorError::Protocol(e.to_string()))?);
+        }
+        Ok(Box::new(qbs.into_iter().map(Ok)))
+    }
+}

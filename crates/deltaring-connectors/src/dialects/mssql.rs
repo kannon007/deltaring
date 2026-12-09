@@ -1,0 +1,205 @@
+//! Microsoft SQL Server (`T-SQL`) thin dialect adapter (`SqlServerDialect`).
+
+use arrow_schema::{DataType, Field, TimeUnit};
+use deltaring_connector::{
+    extract_logical_type, with_logical_type, ConnectorError, DmlKind, LogicalType, RdbmsDialect,
+    SplitDesc, TableSpec,
+};
+
+use super::{
+    build_lex_key_predicate, quote_pks_with_case, render_standard_merge, validate_mssql_ident,
+    DialectSplitBounds,
+};
+
+/// Microsoft SQL Server (`T-SQL`) thin dialect adapter.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct SqlServerDialect;
+
+impl SqlServerDialect {
+    pub(crate) fn render_next_split_sql(
+        &self,
+        spec: &TableSpec,
+        has_cursor: bool,
+        target_rows: usize,
+        fetch_rows: usize,
+    ) -> Result<String, ConnectorError> {
+        let (ns, tbl) = (self.quote_ident(&spec.id.namespace)?, self.quote_ident(&spec.id.name)?);
+        let qpks = quote_pks_with_case(self, spec, false)?;
+        let cols = qpks.join(", ");
+        let where_clause = if has_cursor {
+            let pred = build_lex_key_predicate(&qpks, ">", false, |i| format!("@p{}", i + 1));
+            format!("WHERE {pred} ")
+        } else {
+            String::new()
+        };
+        Ok(format!(
+            "SELECT {cols} FROM {ns}.{tbl} {where_clause}ORDER BY {cols} OFFSET {} ROWS FETCH NEXT {} ROWS ONLY",
+            target_rows.max(1) - 1,
+            fetch_rows.max(1)
+        ))
+    }
+}
+
+impl RdbmsDialect for SqlServerDialect {
+    fn dialect_name(&self) -> &'static str {
+        "mssql"
+    }
+
+    fn quote_ident(&self, ident: &str) -> Result<String, ConnectorError> {
+        let clean = validate_mssql_ident(ident)?;
+        Ok(format!("[{}]", clean.replace(']', "]]")))
+    }
+
+    fn to_logical_field(
+        &self,
+        col_name: &str,
+        raw_type: &str,
+        precision: Option<i32>,
+        scale: Option<i32>,
+    ) -> Field {
+        let t = raw_type.trim().to_ascii_lowercase();
+        let base_t = t.split('(').next().unwrap_or(t.as_str()).trim();
+        match base_t {
+            "bit" => Field::new(col_name, DataType::Boolean, true),
+            "tinyint" => Field::new(col_name, DataType::UInt8, true),
+            "smallint" => Field::new(col_name, DataType::Int16, true),
+            "int" => Field::new(col_name, DataType::Int32, true),
+            "bigint" => Field::new(col_name, DataType::Int64, true),
+            "real" => Field::new(col_name, DataType::Float32, true),
+            "float" => Field::new(col_name, DataType::Float64, true),
+            "date" => Field::new(col_name, DataType::Date32, true),
+            "time" => Field::new(col_name, DataType::Time64(TimeUnit::Microsecond), true),
+            "decimal" | "numeric" => match (precision, scale) {
+                (Some(20), Some(0)) => with_logical_type(
+                    Field::new(col_name, DataType::Decimal128(20, 0), true),
+                    LogicalType::UInt64,
+                ),
+                (Some(p), Some(s)) if (1..=38).contains(&p) && (0..=p).contains(&s) => {
+                    Field::new(col_name, DataType::Decimal128(p as u8, s as i8), true)
+                }
+                _ => with_logical_type(
+                    Field::new(col_name, DataType::Utf8View, true),
+                    LogicalType::DecimalVar,
+                ),
+            },
+            "uniqueidentifier" => with_logical_type(
+                Field::new(col_name, DataType::Utf8View, true),
+                LogicalType::Uuid,
+            ),
+            "datetimeoffset" => with_logical_type(
+                Field::new(col_name, DataType::Utf8View, true),
+                LogicalType::TimestampLtz,
+            ),
+            "datetime2" | "datetime" | "smalldatetime" => {
+                Field::new(col_name, DataType::Timestamp(TimeUnit::Microsecond, None), true)
+            }
+            "varchar" | "nvarchar" => {
+                let base = Field::new(col_name, DataType::Utf8View, true);
+                match precision {
+                    Some(n) if n > 0 => with_logical_type(base, LogicalType::Varchar(n as u32)),
+                    _ => base,
+                }
+            }
+            "char" | "nchar" => {
+                let base = Field::new(col_name, DataType::Utf8View, true);
+                match precision {
+                    Some(n) if n > 0 => with_logical_type(base, LogicalType::Char(n as u32)),
+                    _ => base,
+                }
+            }
+            "varbinary" | "binary" => Field::new(col_name, DataType::BinaryView, true),
+            _ => Field::new(col_name, DataType::Utf8View, true),
+        }
+    }
+
+    fn render_sql_type(&self, field: &Field) -> Result<String, ConnectorError> {
+        if let Some(lt) = extract_logical_type(field) {
+            return Ok(match lt {
+                LogicalType::Varchar(n) if n <= 4000 => format!("NVARCHAR({n})"),
+                LogicalType::Varchar(_) => "NVARCHAR(MAX)".into(),
+                LogicalType::Char(n) if n <= 4000 => format!("NCHAR({n})"),
+                LogicalType::Char(_) => "NVARCHAR(MAX)".into(),
+                LogicalType::UInt64 => "DECIMAL(20, 0)".into(),
+                LogicalType::Uuid => "UNIQUEIDENTIFIER".into(),
+                LogicalType::TimeTz | LogicalType::TimestampLtz => "DATETIMEOFFSET(6)".into(),
+                _ => "NVARCHAR(MAX)".into(),
+            });
+        }
+        Ok(match field.data_type() {
+            DataType::Boolean => "BIT".into(),
+            DataType::UInt8 => "TINYINT".into(),
+            DataType::Int8 | DataType::Int16 => "SMALLINT".into(),
+            DataType::UInt16 | DataType::Int32 => "INT".into(),
+            DataType::UInt32 | DataType::Int64 => "BIGINT".into(),
+            DataType::UInt64 => "DECIMAL(20, 0)".into(),
+            DataType::Float32 => "REAL".into(),
+            DataType::Float64 => "FLOAT".into(),
+            DataType::Decimal128(p, s) => format!("DECIMAL({p}, {s})"),
+            DataType::Date32 => "DATE".into(),
+            DataType::Date64 => "DATETIME2(3)".into(),
+            DataType::Time32(_) | DataType::Time64(_) => "TIME(6)".into(),
+            DataType::Timestamp(_, Some(_)) => "DATETIMEOFFSET(6)".into(),
+            DataType::Timestamp(_, None) => "DATETIME2(6)".into(),
+            DataType::Binary | DataType::BinaryView | DataType::LargeBinary => "VARBINARY(MAX)".into(),
+            DataType::FixedSizeBinary(n) if *n > 0 && *n <= 8000 => format!("BINARY({n})"),
+            _ => "NVARCHAR(MAX)".into(),
+        })
+    }
+
+    fn build_next_split_query(
+        &self,
+        spec: &TableSpec,
+        has_cursor: bool,
+        target_rows: usize,
+    ) -> Result<String, ConnectorError> {
+        self.render_next_split_sql(spec, has_cursor, target_rows, 1)
+    }
+
+    fn build_read_split_query(
+        &self,
+        spec: &TableSpec,
+        split: &SplitDesc,
+    ) -> Result<String, ConnectorError> {
+        let (ns, tbl) = (self.quote_ident(&spec.id.namespace)?, self.quote_ident(&spec.id.name)?);
+        let bounds = DialectSplitBounds::decode_or_full(&split.payload)?;
+        if spec.pk_columns.is_empty() {
+            return Ok(format!("SELECT * FROM {ns}.{tbl}"));
+        }
+        let qpks = quote_pks_with_case(self, spec, false)?;
+        let mut clauses = Vec::with_capacity(2);
+        if bounds.has_lower_excl {
+            clauses.push(build_lex_key_predicate(&qpks, ">", false, |i| format!("@low{i}")));
+        }
+        if bounds.has_upper_incl {
+            clauses.push(build_lex_key_predicate(&qpks, "<", true, |i| format!("@high{i}")));
+        }
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        Ok(format!("SELECT * FROM {ns}.{tbl}{where_sql} ORDER BY {}", qpks.join(", ")))
+    }
+
+    fn build_dml_sql(&self, spec: &TableSpec, kind: DmlKind) -> Result<String, ConnectorError> {
+        let (ns, tbl) = (self.quote_ident(&spec.id.namespace)?, self.quote_ident(&spec.id.name)?);
+        match kind {
+            DmlKind::InsertAppend => {
+                let cols: Vec<String> = spec
+                    .schema
+                    .fields()
+                    .iter()
+                    .map(|f| self.quote_ident(f.name()))
+                    .collect::<Result<_, _>>()?;
+                let joined = cols.join(", ");
+                Ok(format!("INSERT INTO {ns}.{tbl} ({joined}) SELECT {joined} FROM #stage;"))
+            }
+            DmlKind::DeleteByPk => {
+                let qpks = quote_pks_with_case(self, spec, false)?;
+                let on = qpks.iter().map(|k| format!("t.{k} = s.{k}")).collect::<Vec<_>>().join(" AND ");
+                Ok(format!("DELETE t FROM {ns}.{tbl} t INNER JOIN #stage s ON ({on});"))
+            }
+            DmlKind::UpsertByPk => render_standard_merge(self, spec, "#stage", true, false),
+        }
+    }
+}

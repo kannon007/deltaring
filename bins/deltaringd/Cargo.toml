@@ -1,0 +1,40 @@
+[package]
+name = "deltaringd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = ["wasm-jit"]
+wasm-jit = ["deltaring-wasm/jit"]
+jemalloc = ["dep:tikv-jemallocator"]
+control-plane = ["dep:tokio", "deltaring-gateway/flight", "deltaring-connectors/lakehouse-cloud", "deltaring-plan/sql-compiler"]
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+deltaring-core.workspace = true
+deltaring-state.workspace = true
+deltaring-ring.workspace = true
+deltaring-plan = { workspace = true, default-features = false }
+deltaring-wasm = { workspace = true, default-features = false }
+deltaring-connector.workspace = true
+deltaring-connectors.workspace = true
+deltaring-gateway.workspace = true
+tokio = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
+
+[dev-dependencies]
+arrow-buffer.workspace = true
+arrow-select.workspace = true
+bytes.workspace = true
+futures.workspace = true
+object_store.workspace = true
+parquet.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

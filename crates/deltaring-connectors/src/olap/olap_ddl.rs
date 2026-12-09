@@ -1,0 +1,284 @@
+//! `LogicalType`-aware StarRocks / Apache Doris DDL Renderer & Reflection Trait (`olap_ddl`).
+
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use deltaring_connector::{extract_logical_type, ColumnEvolution, LogicalType, TableId};
+
+use crate::error::LakehouseError;
+use crate::olap::olap_reflect::{parse_olap_describe_table, OlapDescribeRow};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OlapDialect {
+    StarRocks,
+    Doris,
+}
+
+impl OlapDialect {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::StarRocks => "starrocks",
+            Self::Doris => "doris",
+        }
+    }
+}
+
+/// Pluggable SQL DDL & live catalog reflection executor for StarRocks / Apache Doris FE endpoints.
+pub trait OlapDdlExecutor {
+    fn execute_ddl(&mut self, sql: &str) -> Result<(), LakehouseError>;
+    /// Optional live `DESCRIBE db.table` query returning raw OLAP column metadata rows.
+    fn describe_table(
+        &mut self,
+        _database: &str,
+        _table: &str,
+    ) -> Result<Option<Vec<OlapDescribeRow>>, LakehouseError> {
+        Ok(None)
+    }
+    /// Optional live `DESCRIBE` reflection preventing restart amnesia (automatically uses [`Self::describe_table`]).
+    fn inspect_existing_schema(
+        &mut self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<SchemaRef>, LakehouseError> {
+        match self.describe_table(database, table)? {
+            Some(rows) => {
+                let spec = parse_olap_describe_table(TableId::new(database, table), &rows)?;
+                Ok(Some(spec.schema))
+            }
+            None => Ok(None),
+        }
+    }
+}
+
+fn validate_olap_ident(ident: &str) -> Result<&str, LakehouseError> {
+    if ident.is_empty()
+        || !ident.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || ident.as_bytes()[0].is_ascii_digit()
+    {
+        return Err(LakehouseError::InvalidInput(format!("invalid OLAP SQL identifier '{ident}'")));
+    }
+    Ok(ident)
+}
+
+fn is_valid_olap_hash_or_key_field(f: &Field) -> bool {
+    !matches!(
+        f.data_type(),
+        DataType::Float32
+            | DataType::Float64
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+/// Maps an Arrow [`Field`] (honoring [`LogicalType`]) to its native StarRocks / Doris SQL column type.
+/// When `is_key_or_hash` is true, unbounded strings map to `VARCHAR(1024)` instead of `STRING`
+/// because Apache Doris forbids `STRING` in `UNIQUE KEY`, `DUPLICATE KEY`, and `HASH(...)`.
+pub fn field_to_olap_sql(
+    field: &Field,
+    dialect: OlapDialect,
+    is_key_or_hash: bool,
+) -> Result<String, LakehouseError> {
+    if let Some(lt) = extract_logical_type(field) {
+        match lt {
+            LogicalType::Varchar(n) => return Ok(format!("VARCHAR({})", n.max(1))),
+            LogicalType::Char(n) => return Ok(format!("CHAR({})", n.clamp(1, 255))),
+            LogicalType::Uuid => return Ok("VARCHAR(64)".into()),
+            LogicalType::UInt64 => return Ok("DECIMAL(20, 0)".into()),
+            LogicalType::Json | LogicalType::Bson | LogicalType::Variant if !is_key_or_hash => {
+                return Ok("JSON".into());
+            }
+            _ => {}
+        }
+    }
+    if is_key_or_hash
+        && matches!(
+            field.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    {
+        return Ok("VARCHAR(1024)".into());
+    }
+    arrow_type_to_olap_sql(field.data_type(), dialect)
+}
+
+pub fn arrow_type_to_olap_sql(dt: &DataType, dialect: OlapDialect) -> Result<String, LakehouseError> {
+    use DataType as D;
+    Ok(match dt {
+        D::Boolean => "BOOLEAN".into(),
+        D::Int8 => "TINYINT".into(),
+        D::Int16 => "SMALLINT".into(),
+        D::Int32 | D::UInt8 | D::UInt16 => "INT".into(),
+        D::Int64 | D::UInt32 => "BIGINT".into(),
+        D::UInt64 => "DECIMAL(20, 0)".into(),
+        D::Float32 => "FLOAT".into(),
+        D::Float64 => "DOUBLE".into(),
+        D::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && (*s as u8) <= *p => {
+            format!("DECIMAL({p}, {s})")
+        }
+        D::Date32 | D::Date64 => "DATE".into(),
+        D::Timestamp(TimeUnit::Second, _) => "DATETIME".into(),
+        D::Timestamp(TimeUnit::Millisecond, _) => "DATETIME(3)".into(),
+        D::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => "DATETIME(6)".into(),
+        D::Time32(_) | D::Time64(_) | D::Utf8 | D::LargeUtf8 | D::Utf8View => "STRING".into(),
+        D::Binary | D::LargeBinary | D::BinaryView => match dialect {
+            OlapDialect::StarRocks => "VARBINARY".into(),
+            OlapDialect::Doris => "STRING".into(),
+        },
+        other => {
+            return Err(LakehouseError::InvalidInput(format!(
+                "unsupported Arrow DataType for OLAP SQL: {other:?}"
+            )));
+        }
+    })
+}
+
+pub fn render_olap_create_table_sql(
+    dialect: OlapDialect,
+    database: &str,
+    table: &str,
+    schema: &Schema,
+    pk_columns: &[String],
+) -> Result<String, LakehouseError> {
+    let (db, tbl) = (validate_olap_ident(database)?, validate_olap_ident(table)?);
+    if schema.fields().is_empty() {
+        return Err(LakehouseError::InvalidInput(
+            "cannot render OLAP CREATE TABLE with zero columns".into(),
+        ));
+    }
+    let mut key_cols: Vec<&str> = Vec::with_capacity(pk_columns.len());
+    for k in pk_columns {
+        let vk = validate_olap_ident(k)?;
+        let f = schema
+            .field_with_name(vk)
+            .map_err(|_| LakehouseError::InvalidInput(format!("pk column '{vk}' missing from schema")))?;
+        if !is_valid_olap_hash_or_key_field(f) {
+            return Err(LakehouseError::InvalidInput(format!(
+                "pk column '{vk}' type {:?} cannot be an OLAP key",
+                f.data_type()
+            )));
+        }
+        key_cols.push(vk);
+    }
+
+    let dist_col = if let Some(&first_pk) = key_cols.first() {
+        first_pk
+    } else {
+        schema
+            .fields()
+            .iter()
+            .find(|f| is_valid_olap_hash_or_key_field(f))
+            .map(|f| f.name().as_str())
+            .ok_or_else(|| {
+                LakehouseError::InvalidInput(
+                    "keyless OLAP table has no valid non-float/non-binary distribution column".into(),
+                )
+            })?
+    };
+
+    let mut ordered: Vec<&Field> = Vec::with_capacity(schema.fields().len());
+    if !key_cols.is_empty() {
+        for &k in &key_cols {
+            ordered.push(schema.field_with_name(k).expect("validated"));
+        }
+        for f in schema.fields() {
+            if !key_cols.contains(&f.name().as_str()) {
+                ordered.push(f.as_ref());
+            }
+        }
+    } else {
+        ordered.push(schema.field_with_name(dist_col).expect("validated"));
+        for f in schema.fields() {
+            if f.name().as_str() != dist_col {
+                ordered.push(f.as_ref());
+            }
+        }
+    }
+
+    let mut cols_sql = Vec::with_capacity(ordered.len());
+    for f in &ordered {
+        let name = validate_olap_ident(f.name())?;
+        let is_key = key_cols.contains(&name) || name == dist_col;
+        let sql_ty = field_to_olap_sql(f, dialect, is_key)?;
+        let null_kw = if key_cols.contains(&name) || !f.is_nullable() { "NOT NULL" } else { "NULL" };
+        cols_sql.push(format!("`{name}` {sql_ty} {null_kw}"));
+    }
+
+    let key_clause = if key_cols.is_empty() {
+        format!("DUPLICATE KEY(`{dist_col}`)")
+    } else {
+        let joined = key_cols.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+        match dialect {
+            OlapDialect::StarRocks => format!("PRIMARY KEY({joined})"),
+            OlapDialect::Doris => format!("UNIQUE KEY({joined})"),
+        }
+    };
+    let props = match dialect {
+        OlapDialect::StarRocks => r#"PROPERTIES ("replication_num" = "1")"#,
+        OlapDialect::Doris => {
+            r#"PROPERTIES ("enable_unique_key_merge_on_write" = "true", "replication_num" = "1")"#
+        }
+    };
+    Ok(format!(
+        "CREATE TABLE IF NOT EXISTS `{db}`.`{tbl}` ({}) {} DISTRIBUTED BY HASH(`{dist_col}`) BUCKETS AUTO {}",
+        cols_sql.join(", "),
+        key_clause,
+        props
+    ))
+}
+
+pub fn render_olap_alter_table_sql(
+    dialect: OlapDialect,
+    database: &str,
+    table: &str,
+    existing: Option<&Schema>,
+    actions: &[ColumnEvolution],
+) -> Result<Vec<String>, LakehouseError> {
+    let (db, tbl) = (validate_olap_ident(database)?, validate_olap_ident(table)?);
+    let mut stmts = Vec::with_capacity(actions.len());
+    for act in actions {
+        match act {
+            ColumnEvolution::AddColumn { field } => {
+                let name = validate_olap_ident(field.name())?;
+                let sql_ty = field_to_olap_sql(field, dialect, false)?;
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` ADD COLUMN `{name}` {sql_ty} NULL"));
+            }
+            ColumnEvolution::WidenType { name, to, .. } => {
+                let cname = validate_olap_ident(name)?;
+                let orig = existing.and_then(|s| s.field_with_name(cname).ok());
+                let mut tmp = Field::new(cname, to.clone(), orig.is_none_or(|f| f.is_nullable()));
+                if let Some(o) = orig {
+                    tmp.set_metadata(o.metadata().clone());
+                }
+                let sql_ty = field_to_olap_sql(&tmp, dialect, false)?;
+                let null_kw = if tmp.is_nullable() { "NULL" } else { "NOT NULL" };
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {sql_ty} {null_kw}"));
+            }
+            ColumnEvolution::WidenLength { name, to, .. } => {
+                let cname = validate_olap_ident(name)?;
+                let is_null = existing
+                    .and_then(|s| s.field_with_name(cname).ok())
+                    .is_none_or(|f| f.is_nullable());
+                let null_kw = if is_null { "NULL" } else { "NOT NULL" };
+                stmts.push(format!(
+                    "ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` VARCHAR({to}) {null_kw}"
+                ));
+            }
+            ColumnEvolution::RenameColumn { from, to } => {
+                let (c_from, c_to) = (validate_olap_ident(from)?, validate_olap_ident(to)?);
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` RENAME COLUMN `{c_from}` `{c_to}`"));
+            }
+            ColumnEvolution::RelaxNullable { name } => {
+                let cname = validate_olap_ident(name)?;
+                let orig = existing.and_then(|s| s.field_with_name(cname).ok()).ok_or_else(|| {
+                    LakehouseError::InvalidInput(format!("RelaxNullable column '{cname}' missing from existing schema"))
+                })?;
+                let sql_ty = field_to_olap_sql(orig, dialect, false)?;
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {sql_ty} NULL"));
+            }
+            ColumnEvolution::DropColumn { name } => {
+                let cname = validate_olap_ident(name)?;
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` DROP COLUMN `{cname}`"));
+            }
+        }
+    }
+    Ok(stmts)
+}

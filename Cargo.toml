@@ -1,0 +1,113 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/deltaring-core",
+    "crates/deltaring-state",
+    "crates/deltaring-ring",
+    "crates/deltaring-plan",
+    "crates/deltaring-wasm",
+    "crates/deltaring-connector",
+    "crates/deltaring-connectors",
+    "crates/deltaring-gateway",
+    "bins/deltaringd",
+    "bins/deltaring-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "Apache-2.0"
+readme = "README.md"
+description = "Single-binary Safe Rust + Apache Arrow + DBSP Z-set streaming & batch incremental sync and stateful compute microkernel"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+
+[workspace.dependencies]
+# Internal microkernel crates (strictly layered DAG: L0 -> L1 -> L2 -> L3)
+deltaring-core = { path = "crates/deltaring-core" }
+deltaring-state = { path = "crates/deltaring-state" }
+deltaring-ring = { path = "crates/deltaring-ring" }
+deltaring-plan = { path = "crates/deltaring-plan", default-features = false }
+deltaring-wasm = { path = "crates/deltaring-wasm", default-features = false }
+deltaring-connector = { path = "crates/deltaring-connector" }
+deltaring-connectors = { path = "crates/deltaring-connectors" }
+deltaring-gateway = { path = "crates/deltaring-gateway" }
+
+# Unified Columnar & Mechanical Sympathy Stack (Single Locked Arrow 60.2 Version)
+arrow-array = { version = "60.2", default-features = false, features = ["ffi"] }
+arrow-buffer = { version = "60.2", default-features = false }
+arrow-cast = { version = "60.2", default-features = false }
+arrow-data = { version = "60.2", default-features = false, features = ["ffi"] }
+arrow-flight = { version = "60.2", default-features = false, features = ["flight-sql"] }
+arrow-ipc = { version = "60.2", default-features = false, features = ["zstd"] }
+arrow-row = { version = "60.2", default-features = false }
+arrow-schema = { version = "60.2", default-features = false, features = ["ffi"] }
+arrow-select = { version = "60.2", default-features = false }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
+
+# Phase-1 Planner, Protobuf DAG, Config & Vectorized Math Stack
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+faer = { version = "0.24", default-features = false, features = ["linalg"] }
+datafusion-common = { version = "56.0.0", default-features = false }
+datafusion-expr = { version = "56.0.0", default-features = false }
+datafusion-physical-expr = { version = "56.0.0", default-features = false }
+datafusion-sql = { version = "56.0.0", default-features = false }
+datafusion-optimizer = { version = "56.0.0", default-features = false }
+
+# Wait-free SPSC ring, RawTable index, and CPU affinity
+bytes = "1"
+rtrb = "0.3"
+hashbrown = "0.15"
+core_affinity = "0.8"
+
+# Phase-2 Dual-Mode State (Mode-B LSM / Cloud SlateDB) & Optional Linux Allocator
+fjall = "2.11.2"
+object_store = { version = "0.14.2", default-features = false, features = ["fs"] }
+slatedb = { version = "0.18.1", default-features = false, features = ["foyer", "compression"] }
+foyer = "0.22"
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "sync", "macros", "time", "net", "io-util", "signal"] }
+tikv-jemallocator = "0.7"
+
+# Phase-3 Wasmtime Sandbox (MSRV 1.85, native AOT base; Cranelift+WAT via deltaring-wasm/jit)
+wasmtime = { version = "34.0.2", default-features = false, features = ["runtime", "std"] }
+
+# Phase-4 Control Plane, Flight Mesh & ADBC (Strictly feature-isolated; zero tls-* on tonic)
+prost-types = "0.14"
+tonic = "0.14.9"
+futures = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+adbc_core = "0.25"
+
+[profile.dev]
+# Keep file:line panic backtraces while slashing Windows MSVC .pdb bloat (~70-80% smaller target/).
+# Override on demand for interactive step-debugging via: CARGO_PROFILE_DEV_DEBUG=2 cargo test ...
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Strip debuginfo from heavy third-party deps (datafusion, wasmtime, arrow, slatedb).
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+
+# Edge static build profile targeting < 25 MB single binary red-line
+[profile.release-edge]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

@@ -1,0 +1,534 @@
+//! Unified Mode-B epoch overlay, atomic undo-log commit, and 32-group staggered catch-up engine.
+//!
+//! Lock hierarchy (strictly deadlock-free): `commit_lock -> overlay (RwLock) -> backend (B)`.
+//! All reads (`get`, `multi_get`, `prefix_scan`) hold `overlay.read()` across backend I/O so
+//! concurrent `commit_epoch` calls cannot cause torn reads.
+
+use std::collections::BTreeMap;
+use std::ops::Bound;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use deltaring_core::CoreError;
+
+use crate::mode_b::{
+    decode_undo_log, encode_mode_b_key, encode_mode_b_prefix, encode_undo_log, next_prefix_bound,
+    strip_mode_b_prefix, KvBackend, KvPairs, StateStore, UndoEntry, MODE_B_HEADER_BYTES,
+};
+use crate::overlay_state::{
+    decode_u64_be, decode_undo_key, encode_undo_key, OverlayMap, OverlayState, UndoRecord,
+    META_COMMITTED_EPOCH, META_UNDO_BASE_EPOCH, META_UNDO_PREFIX,
+};
+use crate::snapshot::{snapshot_group_of, SNAPSHOT_GROUPS};
+
+/// Generic Mode-B epoch overlay & undo recovery store wrapping any [`KvBackend`].
+pub(crate) struct EpochOverlayStore<B: KvBackend> {
+    backend: B,
+    overlay: RwLock<OverlayState>,
+    commit_lock: Mutex<()>,
+    max_undo_epochs: usize,
+}
+
+impl<B: KvBackend> EpochOverlayStore<B> {
+    pub(crate) fn new(backend: B, max_undo_epochs: usize) -> Self {
+        Self {
+            backend,
+            overlay: RwLock::new(OverlayState::default()),
+            commit_lock: Mutex::new(()),
+            max_undo_epochs: max_undo_epochs.max(1),
+        }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn backend(&self) -> &B { &self.backend }
+
+    fn overlay_read(&self) -> Result<RwLockReadGuard<'_, OverlayState>, CoreError> {
+        self.overlay.read().map_err(|_| CoreError::StateStore("overlay read lock poisoned".into()))
+    }
+
+    fn overlay_write(&self) -> Result<RwLockWriteGuard<'_, OverlayState>, CoreError> {
+        self.overlay.write().map_err(|_| CoreError::StateStore("overlay write lock poisoned".into()))
+    }
+
+    fn commit_guard(&self) -> Result<std::sync::MutexGuard<'_, ()>, CoreError> {
+        self.commit_lock.lock().map_err(|_| CoreError::StateStore("commit lock poisoned".into()))
+    }
+
+    fn sync_if_pending(&self, overlay: &mut OverlayState) -> Result<(), CoreError> {
+        if overlay.pending_sync_epoch.is_some() {
+            self.backend.backend_sync()?;
+            overlay.pending_sync_epoch = None;
+        }
+        Ok(())
+    }
+
+    fn read_meta_u64(&self, key: &[u8], label: &str) -> Result<u64, CoreError> {
+        match self.backend.backend_get_meta(key)? {
+            Some(raw) => decode_u64_be(label, &raw),
+            None => Ok(0),
+        }
+    }
+
+    fn scan_undo_range_desc(&self, min_exclusive: u64, max_inclusive: u64) -> Result<Vec<UndoRecord>, CoreError> {
+        let mut undos = Vec::new();
+        for (k, v) in self.backend.backend_scan_meta_prefix(META_UNDO_PREFIX)? {
+            let ep = decode_undo_key(&k)?;
+            if ep > min_exclusive && ep <= max_inclusive {
+                undos.push((ep, k, v));
+            }
+        }
+        undos.sort_by_key(|a| std::cmp::Reverse(a.0));
+        Ok(undos)
+    }
+
+    fn recover_to_epoch_locked(&self, target_epoch: u64, overlay: &mut OverlayState) -> Result<(), CoreError> {
+        overlay.clear_all();
+        let cur_epoch = self.read_meta_u64(META_COMMITTED_EPOCH, "__committed_epoch")?;
+        let undo_base = self.read_meta_u64(META_UNDO_BASE_EPOCH, "__undo_base_epoch")?;
+        if target_epoch > cur_epoch || target_epoch < undo_base {
+            return Err(CoreError::StateStore(format!(
+                "recover_to_epoch {target_epoch} out of valid range [{undo_base}..={cur_epoch}]"
+            )));
+        }
+        if target_epoch == cur_epoch {
+            self.sync_if_pending(overlay)?;
+            return Ok(());
+        }
+
+        let undos = self.scan_undo_range_desc(target_epoch, cur_epoch)?;
+        if undos.first().map(|(ep, ..)| *ep) != Some(cur_epoch) {
+            return Err(CoreError::StateStore(format!("missing undo log for committed_epoch {cur_epoch}")));
+        }
+
+        let mut restored: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        let mut deleted_undo_keys: Vec<Vec<u8>> = Vec::with_capacity(undos.len());
+        for (_, raw_k, raw_v) in undos {
+            for (data_k, prior) in decode_undo_log(&raw_v)? {
+                restored.insert(data_k, prior);
+            }
+            deleted_undo_keys.push(raw_k);
+        }
+
+        let epoch_bytes = target_epoch.to_be_bytes();
+        let data_ops: Vec<(&[u8], Option<&[u8]>)> =
+            restored.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
+        let mut meta_ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(deleted_undo_keys.len() + 1);
+        for raw_k in &deleted_undo_keys {
+            meta_ops.push((raw_k.as_slice(), None));
+        }
+        meta_ops.push((META_COMMITTED_EPOCH, Some(&epoch_bytes)));
+        self.backend.backend_write_atomic(&data_ops, &meta_ops)?;
+        overlay.pending_sync_epoch = Some(target_epoch);
+        self.sync_if_pending(overlay)
+    }
+}
+
+impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
+    fn get(&self, vnode: u16, slot: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        let phys = encode_mode_b_key(vnode, slot, key);
+        let overlay = self.overlay_read()?;
+        if let Some(v_opt) = overlay.map.get(&phys) {
+            return Ok(v_opt.clone());
+        }
+        self.backend.backend_get(&phys)
+    }
+
+    fn multi_get(&self, vnode: u16, slot: u16, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> {
+        out.clear();
+        out.resize(keys.len(), None);
+        let overlay = self.overlay_read()?;
+        let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
+        for (idx, &key) in keys.iter().enumerate() {
+            let phys = encode_mode_b_key(vnode, slot, key);
+            if let Some(v_opt) = overlay.map.get(&phys) {
+                out[idx] = v_opt.clone();
+            } else {
+                misses.push((idx, phys));
+            }
+        }
+        if !misses.is_empty() {
+            let miss_refs: Vec<&[u8]> = misses.iter().map(|(_, k)| k.as_slice()).collect();
+            let fetched = self.backend.backend_multi_get(&miss_refs)?;
+            if fetched.len() != misses.len() {
+                return Err(CoreError::StateStore(format!(
+                    "backend_multi_get length mismatch: expected {}, got {}",
+                    misses.len(),
+                    fetched.len()
+                )));
+            }
+            for ((idx, _), val) in misses.into_iter().zip(fetched) {
+                out[idx] = val;
+            }
+        }
+        Ok(())
+    }
+
+    fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError> {
+        let phys_prefix = encode_mode_b_prefix(vnode, slot, prefix);
+        let bounds = (
+            Bound::Included(phys_prefix.clone()),
+            next_prefix_bound(&phys_prefix).map_or(Bound::Unbounded, Bound::Excluded),
+        );
+        let overlay = self.overlay_read()?;
+        let mut merged: BTreeMap<Vec<u8>, Vec<u8>> =
+            self.backend.backend_scan_prefix(&phys_prefix)?.into_iter().collect();
+        for (k, v_opt) in overlay.map.range(bounds) {
+            match v_opt {
+                Some(v) => { merged.insert(k.clone(), v.clone()); }
+                None => { merged.remove(k); }
+            }
+        }
+        merged.into_iter().map(|(pk, v)| Ok((strip_mode_b_prefix(&pk)?.to_vec(), v))).collect()
+    }
+
+    fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
+        if mutations.is_empty() {
+            return Ok(());
+        }
+        let mut overlay = self.overlay_write()?;
+        for &(key, val) in mutations {
+            overlay.insert_with_undo(encode_mode_b_key(vnode, slot, key), val.map(|v| v.to_vec()));
+        }
+        Ok(())
+    }
+
+    fn commit_epoch(&self, epoch_id: u64) -> Result<(), CoreError> {
+        let _cg = self.commit_guard()?;
+        let mut overlay = self.overlay_write()?;
+        let cur_epoch = self.read_meta_u64(META_COMMITTED_EPOCH, "__committed_epoch")?;
+        if epoch_id < cur_epoch {
+            return Err(CoreError::StateStore(format!(
+                "non-monotonic commit_epoch {epoch_id} < committed_epoch {cur_epoch}"
+            )));
+        }
+        if epoch_id == cur_epoch {
+            return if overlay.map.is_empty() {
+                self.sync_if_pending(&mut overlay)
+            } else {
+                Err(CoreError::StateStore(format!(
+                    "duplicate commit_epoch {epoch_id} with {} uncommitted mutations",
+                    overlay.map.len()
+                )))
+            };
+        }
+
+        self.sync_if_pending(&mut overlay)?;
+        let undo_base = self.read_meta_u64(META_UNDO_BASE_EPOCH, "__undo_base_epoch")?;
+        let key_refs: Vec<&[u8]> = overlay.map.keys().map(|k| k.as_slice()).collect();
+        let priors = self.backend.backend_multi_get(&key_refs)?;
+        if priors.len() != key_refs.len() {
+            return Err(CoreError::StateStore("backend_multi_get prior count mismatch".into()));
+        }
+        let undo_entries: Vec<UndoEntry> = overlay.map.keys().cloned().zip(priors).collect();
+
+        let mut existing: Vec<(u64, Vec<u8>)> = self
+            .backend
+            .backend_scan_meta_prefix(META_UNDO_PREFIX)?
+            .into_iter()
+            .map(|(k, _)| Ok((decode_undo_key(&k)?, k)))
+            .collect::<Result<_, CoreError>>()?;
+        existing.sort_by_key(|(ep, _)| *ep);
+
+        let prune_count = (existing.len() + 1).saturating_sub(self.max_undo_epochs);
+        let mut new_undo_base = undo_base;
+        let mut pruned_keys: Vec<Vec<u8>> = Vec::with_capacity(prune_count);
+        for (ep, raw_k) in existing.into_iter().take(prune_count) {
+            new_undo_base = new_undo_base.max(ep);
+            pruned_keys.push(raw_k);
+        }
+
+        let undo_key = encode_undo_key(epoch_id);
+        let undo_val = encode_undo_log(&undo_entries);
+        let epoch_bytes = epoch_id.to_be_bytes();
+        let undo_base_bytes = new_undo_base.to_be_bytes();
+
+        let mut meta_ops: Vec<(&[u8], Option<&[u8]>)> = Vec::with_capacity(pruned_keys.len() + 3);
+        for raw_k in &pruned_keys {
+            meta_ops.push((raw_k.as_slice(), None));
+        }
+        meta_ops.push((undo_key.as_slice(), Some(undo_val.as_slice())));
+        meta_ops.push((META_COMMITTED_EPOCH, Some(&epoch_bytes)));
+        if new_undo_base != undo_base {
+            meta_ops.push((META_UNDO_BASE_EPOCH, Some(&undo_base_bytes)));
+        }
+        let data_ops: Vec<(&[u8], Option<&[u8]>)> =
+            overlay.map.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
+
+        self.backend.backend_write_atomic(&data_ops, &meta_ops)?;
+        overlay.clear_all();
+        overlay.pending_sync_epoch = Some(epoch_id);
+        self.sync_if_pending(&mut overlay)
+    }
+
+    fn rollback_uncommitted(&self) -> Result<(), CoreError> { self.overlay_write()?.clear_all(); Ok(()) }
+    fn recover_to_epoch(&self, target_epoch: u64) -> Result<(), CoreError> {
+        let _cg = self.commit_guard()?;
+        let mut overlay = self.overlay_write()?;
+        self.recover_to_epoch_locked(target_epoch, &mut overlay)
+    }
+    fn committed_epoch(&self) -> Result<u64, CoreError> { self.read_meta_u64(META_COMMITTED_EPOCH, "__committed_epoch") }
+    fn evict_cold_cache(&self) -> Result<u64, CoreError> { self.backend.backend_evict_cache() }
+
+    fn prepare_staggered_catchup(
+        &self,
+        target_epoch: u64,
+        group_epochs: &[Option<u64>; SNAPSHOT_GROUPS],
+    ) -> Result<(), CoreError> {
+        let _cg = self.commit_guard()?;
+        let mut overlay = self.overlay_write()?;
+
+        for (g, ge_opt) in group_epochs.iter().enumerate() {
+            if let Some(ge) = *ge_opt {
+                if ge > target_epoch {
+                    return Err(CoreError::StateStore(format!(
+                        "staggered catchup group {g} epoch {ge} > target_epoch {target_epoch}"
+                    )));
+                }
+            }
+        }
+
+        let cur_epoch = self.read_meta_u64(META_COMMITTED_EPOCH, "__committed_epoch")?;
+        if cur_epoch > target_epoch {
+            self.recover_to_epoch_locked(target_epoch, &mut overlay)?;
+        } else if cur_epoch < target_epoch {
+            return Err(CoreError::StateStore(format!(
+                "prepare_staggered_catchup target_epoch {target_epoch} > committed_epoch {cur_epoch}"
+            )));
+        } else {
+            overlay.clear_all();
+            self.sync_if_pending(&mut overlay)?;
+        }
+
+        let min_ep = group_epochs.iter().map(|e| e.unwrap_or(0)).min().unwrap_or(0);
+        if min_ep >= target_epoch {
+            return Ok(());
+        }
+
+        let undo_base = self.read_meta_u64(META_UNDO_BASE_EPOCH, "__undo_base_epoch")?;
+        if min_ep < undo_base {
+            return Err(CoreError::StateStore(format!(
+                "prepare_staggered_catchup min group epoch {min_ep} < pruned undo_base_epoch {undo_base}"
+            )));
+        }
+
+        let undos = self.scan_undo_range_desc(min_ep, target_epoch)?;
+        if undos.first().map(|(ep, ..)| *ep) != Some(target_epoch) {
+            return Err(CoreError::StateStore(format!("missing undo log for target_epoch {target_epoch}")));
+        }
+
+        let mut staged: OverlayMap = BTreeMap::new();
+        for (ep, _, raw_val) in undos {
+            for (phys_key, prior_opt) in decode_undo_log(&raw_val)? {
+                if phys_key.len() < MODE_B_HEADER_BYTES {
+                    return Err(CoreError::StateStore(format!(
+                        "corrupted undo physical key length: {}",
+                        phys_key.len()
+                    )));
+                }
+                let vnode = u16::from_be_bytes([phys_key[0], phys_key[1]]);
+                let g = snapshot_group_of(vnode);
+                if ep > group_epochs[g].unwrap_or(0) {
+                    staged.insert(phys_key, prior_opt);
+                }
+            }
+        }
+        overlay.map = staged;
+        overlay.clear_savepoint();
+        Ok(())
+    }
+
+    fn finish_staggered_catchup(&self) -> Result<(), CoreError> {
+        let _cg = self.commit_guard()?;
+        let mut overlay = self.overlay_write()?;
+        for (phys_key, ov_opt) in overlay.map.iter() {
+            if self.backend.backend_get(phys_key)? != *ov_opt {
+                return Err(CoreError::StateStore(format!(
+                    "finish_staggered_catchup divergence on key {:?}",
+                    phys_key
+                )));
+            }
+        }
+        overlay.clear_all();
+        Ok(())
+    }
+
+    fn begin_savepoint(&self) -> Result<(), CoreError> { self.overlay_write()?.begin_savepoint() }
+    fn commit_savepoint(&self) -> Result<(), CoreError> { self.overlay_write()?.commit_savepoint() }
+    fn rollback_savepoint(&self) -> Result<(), CoreError> { self.overlay_write()?.rollback_savepoint() }
+    fn flush_durable(&self) -> Result<(), CoreError> {
+        let _cg = self.commit_guard()?;
+        let mut overlay = self.overlay_write()?;
+        self.sync_if_pending(&mut overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mode_b::MemStateStore;
+
+    #[test]
+    fn staggered_catchup_heals_torn_commit_rewinds_per_group_and_is_idempotent() {
+        let store = MemStateStore::with_max_undo_epochs(8);
+        store.write_batch(0, 0, &[(b"k", Some(b"g0_e1"))]).unwrap();
+        store.write_batch(1, 0, &[(b"k", Some(b"g1_e1"))]).unwrap();
+        store.write_batch(2, 0, &[(b"k", Some(b"g2_e1"))]).unwrap();
+        store.commit_epoch(1).unwrap();
+
+        store.write_batch(0, 0, &[(b"k", Some(b"g0_e2"))]).unwrap();
+        store.write_batch(1, 0, &[(b"k", Some(b"g1_e2"))]).unwrap();
+        store.write_batch(2, 0, &[(b"k", Some(b"g2_e2"))]).unwrap();
+        store.commit_epoch(2).unwrap();
+
+        store.write_batch(0, 0, &[(b"k", Some(b"g0_e3"))]).unwrap();
+        store.write_batch(1, 0, &[(b"k", Some(b"g1_e3"))]).unwrap();
+        store.write_batch(2, 0, &[(b"k", Some(b"g2_e3"))]).unwrap();
+        store.commit_epoch(3).unwrap();
+
+        // Torn disk commit at epoch 4 (ahead of manifest target_epoch = 3)
+        store.write_batch(0, 0, &[(b"k", Some(b"g0_e4_torn"))]).unwrap();
+        store.commit_epoch(4).unwrap();
+
+        let mut group_epochs = [Some(3u64); SNAPSHOT_GROUPS];
+        group_epochs[0] = Some(1);
+        group_epochs[1] = Some(2);
+        group_epochs[2] = Some(3);
+
+        store.prepare_staggered_catchup(3, &group_epochs).unwrap();
+        assert_eq!(store.committed_epoch().unwrap(), 3);
+        assert_eq!(store.get(0, 0, b"k").unwrap(), Some(b"g0_e1".to_vec()));
+        assert_eq!(store.get(1, 0, b"k").unwrap(), Some(b"g1_e2".to_vec()));
+        assert_eq!(store.get(2, 0, b"k").unwrap(), Some(b"g2_e3".to_vec()));
+
+        // Simulated mid-recovery kill -9: repeat prepare_staggered_catchup is 100% idempotent
+        store.prepare_staggered_catchup(3, &group_epochs).unwrap();
+        assert_eq!(store.get(0, 0, b"k").unwrap(), Some(b"g0_e1".to_vec()));
+        assert_eq!(store.get(1, 0, b"k").unwrap(), Some(b"g1_e2".to_vec()));
+
+        // Premature finish_staggered_catchup must reject divergence without clearing overlay
+        assert!(matches!(store.finish_staggered_catchup(), Err(CoreError::StateStore(_))));
+        assert_eq!(store.get(0, 0, b"k").unwrap(), Some(b"g0_e1".to_vec()));
+
+        // Replay catches group 0 and group 1 back up to epoch 3
+        store.write_batch(0, 0, &[(b"k", Some(b"g0_e3"))]).unwrap();
+        store.write_batch(1, 0, &[(b"k", Some(b"g1_e3"))]).unwrap();
+        store.finish_staggered_catchup().unwrap();
+        assert_eq!(store.get(0, 0, b"k").unwrap(), Some(b"g0_e3".to_vec()));
+        assert_eq!(store.get(1, 0, b"k").unwrap(), Some(b"g1_e3".to_vec()));
+    }
+
+    #[test]
+    fn staggered_catchup_rejects_ahead_group_pruned_undo_base_and_missing_target_undo() {
+        let store = MemStateStore::with_max_undo_epochs(2);
+        for ep in 1..=3 {
+            store.write_batch(0, 0, &[(b"k", Some(format!("v{ep}").as_bytes()))]).unwrap();
+            store.commit_epoch(ep).unwrap();
+        }
+        let mut ahead = [Some(3u64); SNAPSHOT_GROUPS];
+        ahead[5] = Some(4);
+        assert!(matches!(store.prepare_staggered_catchup(3, &ahead), Err(CoreError::StateStore(_))));
+
+        let mut mixed = [Some(3u64); SNAPSHOT_GROUPS];
+        mixed[0] = None;
+        assert!(matches!(store.prepare_staggered_catchup(3, &mixed), Err(CoreError::StateStore(_))));
+
+        struct MissingUndoBackend;
+        impl KvBackend for MissingUndoBackend {
+            fn backend_get(&self, _k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { Ok(None) }
+            fn backend_scan_prefix(&self, _p: &[u8]) -> Result<KvPairs, CoreError> { Ok(Vec::new()) }
+            fn backend_write_atomic(&self, _: &[(&[u8], Option<&[u8]>)], _: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_get_meta(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+                if k == META_COMMITTED_EPOCH { Ok(Some(2u64.to_be_bytes().to_vec())) } else { Ok(None) }
+            }
+            fn backend_scan_meta_prefix(&self, _p: &[u8]) -> Result<KvPairs, CoreError> { Ok(Vec::new()) }
+            fn backend_evict_cache(&self) -> Result<u64, CoreError> { Ok(0) }
+        }
+        let broken = EpochOverlayStore::new(MissingUndoBackend, 4);
+        let groups = [Some(1u64); SNAPSHOT_GROUPS];
+        assert!(matches!(broken.prepare_staggered_catchup(2, &groups), Err(CoreError::StateStore(_))));
+    }
+
+    #[test]
+    fn split_write_and_sync_allows_flush_durable_retry_and_atomic_prepare_catchup() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::RwLock as StdRwLock;
+
+        struct FlakySyncBackend {
+            data: StdRwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+            meta: StdRwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+            fail_sync_once: AtomicBool,
+            sync_calls: AtomicUsize,
+        }
+        impl FlakySyncBackend {
+            fn new() -> Self {
+                Self {
+                    data: StdRwLock::new(BTreeMap::new()),
+                    meta: StdRwLock::new(BTreeMap::new()),
+                    fail_sync_once: AtomicBool::new(false),
+                    sync_calls: AtomicUsize::new(0),
+                }
+            }
+        }
+        impl KvBackend for FlakySyncBackend {
+            fn backend_get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+                Ok(self.data.read().unwrap().get(k).cloned())
+            }
+            fn backend_scan_prefix(&self, p: &[u8]) -> Result<KvPairs, CoreError> {
+                let g = self.data.read().unwrap();
+                Ok(g.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            fn backend_write_atomic(&self, data_ops: &[(&[u8], Option<&[u8]>)], meta_ops: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
+                let mut m = self.meta.write().unwrap();
+                for &(k, v) in meta_ops { match v { Some(val) => { m.insert(k.to_vec(), val.to_vec()); } None => { m.remove(k); } } }
+                let mut d = self.data.write().unwrap();
+                for &(k, v) in data_ops { match v { Some(val) => { d.insert(k.to_vec(), val.to_vec()); } None => { d.remove(k); } } }
+                Ok(())
+            }
+            fn backend_get_meta(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+                Ok(self.meta.read().unwrap().get(k).cloned())
+            }
+            fn backend_scan_meta_prefix(&self, p: &[u8]) -> Result<KvPairs, CoreError> {
+                let g = self.meta.read().unwrap();
+                Ok(g.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            fn backend_evict_cache(&self) -> Result<u64, CoreError> { Ok(0) }
+            fn backend_sync(&self) -> Result<(), CoreError> {
+                self.sync_calls.fetch_add(1, Ordering::SeqCst);
+                if self.fail_sync_once.swap(false, Ordering::SeqCst) {
+                    return Err(CoreError::StateStore("transient sync failure".into()));
+                }
+                Ok(())
+            }
+        }
+
+        let store = EpochOverlayStore::new(FlakySyncBackend::new(), 8);
+        store.write_batch(0, 0, &[(b"k1", Some(b"v1"))]).unwrap();
+        store.backend().fail_sync_once.store(true, Ordering::SeqCst);
+
+        // First commit writes to backend (advancing META_COMMITTED_EPOCH = 1) then fails sync.
+        assert!(store.commit_epoch(1).is_err());
+        assert_eq!(store.committed_epoch().unwrap(), 1);
+        // Overlay must already be cleared so retry via commit_epoch(1) or flush_durable() succeeds!
+        store.flush_durable().unwrap();
+        assert_eq!(store.backend().sync_calls.load(Ordering::SeqCst), 2);
+        // Idempotent commit_epoch(1) also succeeds cleanly.
+        store.commit_epoch(1).unwrap();
+
+        // Test savepoint isolation: key A persists while key B rolls back.
+        store.write_batch(0, 0, &[(b"kA", Some(b"valA"))]).unwrap();
+        store.begin_savepoint().unwrap();
+        store.write_batch(0, 0, &[(b"kB", Some(b"valB")), (b"kA", Some(b"overwriteA"))]).unwrap();
+        store.rollback_savepoint().unwrap();
+        assert_eq!(store.get(0, 0, b"kA").unwrap(), Some(b"valA".to_vec()));
+        assert_eq!(store.get(0, 0, b"kB").unwrap(), None);
+        store.commit_epoch(2).unwrap();
+
+        // Corrupt epoch 1's undo log (while epoch 2's undo log is valid) -> prepare_staggered_catchup
+        // must fail atomically leaving overlay completely empty (not partially populated by epoch 2!).
+        store.backend().meta.write().unwrap().insert(encode_undo_key(1), vec![0xFF, 0x00]);
+        let groups = [None; SNAPSHOT_GROUPS];
+        assert!(store.prepare_staggered_catchup(2, &groups).is_err());
+        assert_eq!(store.get(0, 0, b"kA").unwrap(), Some(b"valA".to_vec()));
+        assert_eq!(store.get(0, 0, b"k1").unwrap(), Some(b"v1".to_vec()));
+    }
+}

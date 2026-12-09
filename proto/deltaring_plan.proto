@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+package deltaring.plan.v3;
+
+// Unified physical operator DAG compiled on client/control-plane from YAML, ANSI SQL, Python, or Rust SDK.
+message PipelineTopology {
+  uint32 pipeline_id = 1;
+  string name = 2;
+  uint32 schema_version = 3;
+  repeated OperatorNode nodes = 4;
+  repeated ChannelEdge edges = 5;
+}
+
+message OperatorNode {
+  uint32 node_id = 1;
+  string operator_kind = 2;
+  CartridgeSpec contract = 3;
+  bytes config_payload = 4;
+  optional bytes wasm_module = 5;
+}
+
+message CartridgeSpec {
+  string name = 1;
+  repeated string read_columns = 2;
+  repeated string write_columns = 3;
+  bool is_associative = 4;
+  bool is_deterministic = 5;
+}
+
+message ChannelEdge {
+  uint32 from_node_id = 1;
+  uint32 to_node_id = 2;
+  PartitionStrategy partition = 3;
+}
+
+enum PartitionStrategy {
+  PARTITION_STRATEGY_UNSPECIFIED = 0;
+  PARTITION_STRATEGY_FORWARD = 1;
+  PARTITION_STRATEGY_VNODE_HASH = 2;
+  PARTITION_STRATEGY_BROADCAST = 3;
+}

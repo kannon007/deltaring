@@ -1,0 +1,405 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_buffer::ScalarBuffer;
+use arrow_schema::SchemaRef;
+use deltaring_core::{
+    consolidate_z_batch, frame_flags, CoreError, EpochIronLedger, FrameKind, DeltaBatch,
+};
+use deltaring_state::{
+    snapshot_group_of, FrozenGroupSnapshot, StaggeredStateShardMap, StateStore, VNodeState,
+    SNAPSHOT_GROUPS,
+};
+
+use crate::alp_export::export_batches_to_alp_parquet;
+use crate::barriers::SchemaEvolutionAligner;
+use crate::checkpoint_manifest::SkewCombinerSnapshot;
+use crate::export::{accumulate_numeric_checksum, export_batches_to_parquet};
+use crate::fugue::MigratingTail;
+use crate::operator::{run_checked_process, run_checked_watermark};
+pub use crate::operator::{EvalContext, OperatorCartridge};
+use crate::skew_combiner::AutoSkewCombiner;
+use crate::spsc::RingConsumer;
+
+/// Per-epoch barrier metadata recorded at every [`FrameKind::EpochBarrier`] so multi-epoch
+/// checkpoints preserve exact per-group watermarks and intermediate schema transitions.
+#[derive(Clone, Debug)]
+pub struct EpochBarrierMeta {
+    pub watermark_ts: i64,
+    pub schema: Option<(SchemaRef, u32)>,
+    pub skew: Option<SkewCombinerSnapshot>,
+}
+
+type SplitEgress = (RecordBatch, Option<ScalarBuffer<i32>>, Option<RecordBatch>);
+
+/// Pure synchronous deterministic compute ring runtime (`deltaring-ring`).
+pub struct DeterministicRingRuntime {
+    pub state_shards: StaggeredStateShardMap,
+    pub schema_aligner: Option<SchemaEvolutionAligner>,
+    initial_schema: Option<(SchemaRef, u32)>,
+    barrier_meta: BTreeMap<u64, EpochBarrierMeta>,
+    operators: Vec<Box<dyn OperatorCartridge>>,
+    checksum_column: Option<String>,
+    skew_combiner: Option<AutoSkewCombiner>,
+    pub(crate) migrating_tails: BTreeMap<u16, MigratingTail>,
+    pub(crate) current_watermark_ts: i64,
+    current_ledger: EpochIronLedger,
+    tainted: bool,
+    has_unsealed_frames: bool,
+    pub sealed_ledgers: Vec<EpochIronLedger>,
+    pub committed_batches: Vec<RecordBatch>,
+    pub committed_z_weights: Vec<Option<ScalarBuffer<i32>>>,
+    pub aux_dlq_batches: Vec<RecordBatch>,
+    pub snapshots: Vec<FrozenGroupSnapshot>,
+}
+
+impl DeterministicRingRuntime {
+    pub fn new(
+        initial_aligner: Option<SchemaEvolutionAligner>,
+        operators: Vec<Box<dyn OperatorCartridge>>,
+        checksum_column: Option<String>,
+    ) -> Self {
+        let initial_schema = initial_aligner.as_ref().map(|a| (a.active_schema().clone(), a.active_schema_ver()));
+        Self {
+            state_shards: StaggeredStateShardMap::new(), schema_aligner: initial_aligner, initial_schema,
+            barrier_meta: BTreeMap::new(), operators, checksum_column, skew_combiner: None,
+            migrating_tails: BTreeMap::new(), current_watermark_ts: i64::MIN,
+            current_ledger: EpochIronLedger::new(0), tainted: false, has_unsealed_frames: false,
+            sealed_ledgers: Vec::new(), committed_batches: Vec::new(), committed_z_weights: Vec::new(),
+            aux_dlq_batches: Vec::new(), snapshots: Vec::new(),
+        }
+    }
+
+    #[inline] pub fn watermark_ts(&self) -> i64 { self.current_watermark_ts }
+    #[inline] pub fn is_tainted(&self) -> bool { self.tainted }
+    #[inline] pub fn clear_tainted(&mut self) { self.tainted = false; }
+    #[inline] pub(crate) fn mark_tainted(&mut self) { self.tainted = true; }
+    #[inline] pub fn has_unsealed_frames(&self) -> bool { self.has_unsealed_frames }
+    #[inline] pub(crate) fn clear_unsealed_frames(&mut self) { self.has_unsealed_frames = false; }
+    #[inline] pub fn has_inflight_migrations(&self) -> bool { !self.migrating_tails.is_empty() }
+    #[inline] pub(crate) fn check_not_tainted(&self) -> Result<(), CoreError> {
+        if self.tainted { Err(CoreError::StateStore("runtime tainted by partial Mode-A mutation; recover from checkpoint".into())) } else { Ok(()) }
+    }
+    #[inline] fn vnode_gen(&self, vid: u16) -> u64 {
+        self.state_shards.shard(vid).map_or(0, VNodeState::total_mutation_gen)
+    }
+    #[inline] pub fn initial_schema(&self) -> Option<&(SchemaRef, u32)> { self.initial_schema.as_ref() }
+    #[inline] pub fn barrier_meta(&self) -> &BTreeMap<u64, EpochBarrierMeta> { &self.barrier_meta }
+    #[inline] pub fn clear_barrier_meta(&mut self) { self.barrier_meta.clear(); }
+    pub fn with_mode_b(mut self, store: Arc<dyn StateStore>) -> Self { self.state_shards.set_mode_b(store); self }
+    pub fn set_mode_b(&mut self, store: Arc<dyn StateStore>) { self.state_shards.set_mode_b(store); }
+    #[inline] pub fn set_watermark_ts(&mut self, watermark_ts: i64) { self.current_watermark_ts = watermark_ts; }
+    #[inline] pub fn operator_count(&self) -> usize { self.operators.len() }
+    pub fn with_skew_combiner(mut self, combiner: AutoSkewCombiner) -> Self { self.skew_combiner = Some(combiner); self }
+    #[inline] pub fn skew_combiner(&self) -> Option<&AutoSkewCombiner> { self.skew_combiner.as_ref() }
+    #[inline] pub(crate) fn skew_combiner_mut(&mut self) -> Option<&mut AutoSkewCombiner> { self.skew_combiner.as_mut() }
+    pub fn restore_ledgers(&mut self, ledgers: Vec<EpochIronLedger>, next_epoch_id: u64) {
+        self.sealed_ledgers = ledgers;
+        self.current_ledger = EpochIronLedger::new(next_epoch_id);
+        self.has_unsealed_frames = false;
+    }
+
+    pub(crate) fn apply_schema_evolution(&mut self, frame: DeltaBatch) -> Result<(), CoreError> {
+        if let Some(ref mut aligner) = self.schema_aligner {
+            aligner.apply_evolution(frame.payload.schema(), frame.envelope.schema_ver)?;
+        } else {
+            self.schema_aligner = Some(SchemaEvolutionAligner::new(
+                frame.payload.schema(),
+                frame.envelope.schema_ver,
+            )?);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_watermark_pipeline(
+        &mut self,
+        vnode_id: u16,
+        epoch_id: u64,
+        wm: i64,
+    ) -> Result<(Vec<DeltaBatch>, EvalContext), CoreError> {
+        let mut ctx = EvalContext { epoch_id, watermark_ts: wm, filtered_rows: 0, synthesized_rows: 0 };
+        let mut out_batches = Vec::new();
+        for idx in 0..self.operators.len() {
+            let emitted = {
+                let slot_state = self.state_shards.shard_mut(vnode_id).slot_mut(idx);
+                run_checked_watermark(self.operators[idx].as_mut(), &mut ctx, wm, vnode_id, slot_state)?
+            };
+            for mut batch in emitted {
+                let shard_state = self.state_shards.shard_mut(vnode_id);
+                for next_idx in (idx + 1)..self.operators.len() {
+                    batch = run_checked_process(self.operators[next_idx].as_mut(), &mut ctx, batch, shard_state.slot_mut(next_idx))?;
+                }
+                out_batches.push(batch);
+            }
+        }
+        Ok((out_batches, ctx))
+    }
+
+    pub(crate) fn run_data_pipeline(&mut self, mut frame: DeltaBatch, apply_skew_combiner: bool, capture_pre_op: bool) -> Result<(Option<DeltaBatch>, DeltaBatch, EvalContext), CoreError> {
+        if let Some(ref aligner) = self.schema_aligner { frame = aligner.align_batch(frame)?; }
+        let mut ctx = EvalContext { epoch_id: frame.envelope.epoch_id, watermark_ts: self.current_watermark_ts, filtered_rows: 0, synthesized_rows: 0 };
+        let all_assoc = !self.operators.is_empty() && self.operators.iter().all(|op| op.contract().is_associative);
+        let force_cancel = self.operators.first().is_some_and(|op| op.enable_intra_batch_zset_cancel()) && all_assoc && frame.z_weights.is_some();
+        if force_cancel {
+            if apply_skew_combiner {
+                if let Some(ref mut combiner) = self.skew_combiner { combiner.observe_only(&frame)?; }
+            }
+            let (consolidated, eliminated) = consolidate_z_batch(&frame)?;
+            (frame, ctx.filtered_rows) = (consolidated, ctx.filtered_rows + eliminated);
+        } else if apply_skew_combiner {
+            if let Some(ref mut combiner) = self.skew_combiner {
+                let (next, elim, _) = combiner.maybe_combine(frame, all_assoc)?;
+                (frame, ctx.filtered_rows) = (next, ctx.filtered_rows + elim);
+            }
+        }
+        let pre_op = capture_pre_op.then(|| frame.clone());
+        let shard_state = self.state_shards.shard_mut(frame.envelope.vnode_id);
+        for (idx, op) in self.operators.iter_mut().enumerate() {
+            frame = run_checked_process(op.as_mut(), &mut ctx, frame, shard_state.slot_mut(idx))?;
+        }
+        Ok((pre_op, frame, ctx))
+    }
+
+    /// Drains all currently queued frames from a Wait-Free `rtrb` SPSC consumer.
+    pub fn drain_spsc(&mut self, consumer: &mut RingConsumer) -> Result<usize, CoreError> {
+        let mut processed = 0;
+        while let Some(frame) = consumer.try_pop() {
+            self.step_frame(frame)?;
+            processed += 1;
+        }
+        Ok(processed)
+    }
+
+    fn apply_split_egress(&mut self, (valid_out, valid_weights, dlq_out): SplitEgress) {
+        let committed_rows = valid_out.num_rows() as u64;
+        let dlq_rows = dlq_out.as_ref().map_or(0, |b| b.num_rows() as u64);
+
+        self.current_ledger.sink_committed_rows += committed_rows;
+        self.current_ledger.aux_dlq_rows += dlq_rows;
+        accumulate_numeric_checksum(
+            &mut self.current_ledger.numeric_checksum,
+            self.checksum_column.as_deref(),
+            &valid_out,
+            valid_weights.as_deref(),
+        );
+
+        if committed_rows > 0 {
+            self.committed_batches.push(valid_out);
+            self.committed_z_weights.push(valid_weights);
+        }
+        if let Some(dlq_b) = dlq_out {
+            if dlq_b.num_rows() > 0 { self.aux_dlq_batches.push(dlq_b); }
+        }
+    }
+
+    pub(crate) fn with_mode_b_savepoint<F: FnOnce(&mut Self) -> Result<(), CoreError>>(&mut self, f: F) -> Result<(), CoreError> {
+        let mode_b = self.state_shards.mode_b().cloned();
+        if let Some(ref store) = mode_b { store.begin_savepoint()?; }
+        match f(self) {
+            Ok(()) => {
+                if let Some(ref store) = mode_b { store.commit_savepoint()?; }
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(ref store) = mode_b { let _ = store.rollback_savepoint(); }
+                Err(err)
+            }
+        }
+    }
+
+    fn step_watermark_atomic(&mut self, frame: &DeltaBatch) -> Result<(), CoreError> {
+        let pre_gens: Vec<(u16, u64, bool)> = if (frame.envelope.flags & frame_flags::BROADCAST_VNODE) != 0 {
+            self.state_shards.active_vnode_ids().into_iter().map(|vid| (vid, self.vnode_gen(vid), true)).collect()
+        } else {
+            let vid = frame.envelope.vnode_id;
+            vec![(vid, self.vnode_gen(vid), self.state_shards.shard(vid).is_some())]
+        };
+        let (epoch_id, wm) = (frame.envelope.epoch_id, self.current_watermark_ts);
+        let res = self.with_mode_b_savepoint(|rt| {
+            let (mut staged_egress, mut total_filtered, mut total_synthesized) = (Vec::new(), 0u64, 0u64);
+            for &(vid, _, _) in &pre_gens {
+                let (batches, ctx) = rt.run_watermark_pipeline(vid, epoch_id, wm)?;
+                for batch in &batches { staged_egress.push(batch.split_for_egress_with_weights()?); }
+                total_filtered += ctx.filtered_rows;
+                total_synthesized += ctx.synthesized_rows;
+            }
+            for split in staged_egress { rt.apply_split_egress(split); }
+            rt.current_ledger.filtered_rows += total_filtered;
+            rt.current_ledger.synthesized_rows += total_synthesized;
+            Ok(())
+        });
+        if res.is_err() {
+            if pre_gens.iter().any(|&(vid, pre, _)| self.vnode_gen(vid) != pre) { self.tainted = true; }
+            else { for &(vid, _, existed) in &pre_gens { if !existed { self.state_shards.remove_shard(vid); } } }
+        }
+        res
+    }
+
+    /// Processes a single `DeltaBatch` control or data frame synchronously on the pinned core.
+    pub fn step_frame(&mut self, frame: DeltaBatch) -> Result<(), CoreError> {
+        self.check_not_tainted()?;
+        let kind = frame.envelope.kind;
+        let prev_wm = self.current_watermark_ts;
+        self.current_watermark_ts = self.current_watermark_ts.max(frame.envelope.watermark_ts);
+        let mut tail_candidate = (!self.migrating_tails.is_empty() && matches!(kind, FrameKind::WatermarkHeartbeat | FrameKind::SchemaEvolution)).then(|| frame.clone());
+        let res = match kind {
+            FrameKind::VNodeMigration => Ok(()),
+            FrameKind::WatermarkHeartbeat => self.step_watermark_atomic(&frame),
+            FrameKind::SchemaEvolution => self.apply_schema_evolution(frame),
+            FrameKind::EpochBarrier => (|| {
+                let prev = self.sealed_ledgers.last().map_or(0, |l| l.epoch_id);
+                if frame.envelope.epoch_id <= prev {
+                    return Err(CoreError::StateStore(format!("non-monotonic or zero epoch_id {} <= {prev}", frame.envelope.epoch_id)));
+                }
+                let mut candidate = self.current_ledger;
+                candidate.epoch_id = frame.envelope.epoch_id;
+                candidate.verify()?;
+                if let Some(store) = self.state_shards.mode_b() { store.commit_epoch(frame.envelope.epoch_id)?; }
+                self.sealed_ledgers.push(candidate);
+                self.state_shards.freeze_epoch_groups(frame.envelope.epoch_id, &mut self.snapshots);
+                let schema = self.schema_aligner.as_ref().map(|a| (a.active_schema().clone(), a.active_schema_ver()));
+                let skew = self.skew_combiner.as_ref().map(AutoSkewCombiner::snapshot);
+                self.barrier_meta.insert(frame.envelope.epoch_id, EpochBarrierMeta { watermark_ts: self.current_watermark_ts, schema, skew });
+                self.current_ledger = EpochIronLedger::new(frame.envelope.epoch_id.saturating_add(1));
+                self.has_unsealed_frames = false;
+                Ok(())
+            })(),
+            FrameKind::Data => {
+                let source_rows = frame.num_rows() as u64;
+                if source_rows == 0 { Ok(()) } else {
+                    let vid = frame.envelope.vnode_id;
+                    let (pre_gen, existed, capture) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some(), self.migrating_tails.contains_key(&vid));
+                    let mut captured_pre_op = None;
+                    let step_res = self.with_mode_b_savepoint(|rt| {
+                        let (pre_op, out_frame, ctx) = rt.run_data_pipeline(frame, true, capture)?;
+                        let split = out_frame.split_for_egress_with_weights()?;
+                        rt.apply_split_egress(split);
+                        rt.current_ledger.source_rows += source_rows;
+                        rt.current_ledger.filtered_rows += ctx.filtered_rows;
+                        rt.current_ledger.synthesized_rows += ctx.synthesized_rows;
+                        captured_pre_op = pre_op;
+                        Ok(())
+                    });
+                    if step_res.is_err() {
+                        if self.vnode_gen(vid) != pre_gen { self.tainted = true; }
+                        else if !existed { self.state_shards.remove_shard(vid); }
+                    } else { tail_candidate = captured_pre_op; }
+                    step_res
+                }
+            }
+        };
+        if res.is_err() {
+            self.current_watermark_ts = prev_wm;
+        } else {
+            if matches!(kind, FrameKind::Data | FrameKind::WatermarkHeartbeat | FrameKind::SchemaEvolution) { self.has_unsealed_frames = true; }
+            if let Some(tail_frame) = tail_candidate { self.record_migrating_tail(tail_frame); }
+        }
+        res
+    }
+
+    /// Replays a single frame during staggered crash-recovery catch-up:
+    /// - Replays `Mode A` and `Mode B` catch-up overlay in lockstep ONLY for VNodes whose
+    ///   restored `group_epochs[group] < epoch_id`.
+    /// - Suppresses duplicate sink/DLQ egress and ledger mutations; rolls back Mode-B overlay on `Err`.
+    pub fn step_frame_catchup(
+        &mut self,
+        frame: DeltaBatch,
+        group_epochs: &[Option<u64>; SNAPSHOT_GROUPS],
+    ) -> Result<(), CoreError> {
+        self.check_not_tainted()?;
+        let prev_wm = self.current_watermark_ts;
+        self.current_watermark_ts = self.current_watermark_ts.max(frame.envelope.watermark_ts);
+        let epoch_id = frame.envelope.epoch_id;
+        let res: Result<(), CoreError> = match frame.envelope.kind {
+            FrameKind::VNodeMigration | FrameKind::EpochBarrier => Ok(()),
+            FrameKind::SchemaEvolution => self.apply_schema_evolution(frame),
+            FrameKind::WatermarkHeartbeat if (frame.envelope.flags & frame_flags::BROADCAST_VNODE) != 0 => {
+                let wm = self.current_watermark_ts;
+                let pre_gens: Vec<(u16, u64)> = self.state_shards.active_vnode_ids().into_iter()
+                    .filter(|&vid| epoch_id > group_epochs[snapshot_group_of(vid)].unwrap_or(0))
+                    .map(|vid| (vid, self.vnode_gen(vid))).collect();
+                let r = pre_gens.iter().try_for_each(|&(vid, _)| self.run_watermark_pipeline(vid, epoch_id, wm).map(|_| ()));
+                if r.is_err() && pre_gens.iter().any(|&(vid, pre)| self.vnode_gen(vid) != pre) { self.tainted = true; }
+                r
+            }
+            FrameKind::WatermarkHeartbeat => {
+                let vid = frame.envelope.vnode_id;
+                if epoch_id <= group_epochs[snapshot_group_of(vid)].unwrap_or(0) { Ok(()) } else {
+                    let pre = self.vnode_gen(vid);
+                    let r = self.run_watermark_pipeline(vid, epoch_id, self.current_watermark_ts).map(|_| ());
+                    if r.is_err() && self.vnode_gen(vid) != pre { self.tainted = true; }
+                    r
+                }
+            }
+            FrameKind::Data => {
+                let vid = frame.envelope.vnode_id;
+                if frame.num_rows() == 0 {
+                    Ok(())
+                } else if epoch_id <= group_epochs[snapshot_group_of(vid)].unwrap_or(0) {
+                    let aligned = match self.schema_aligner {
+                        Some(ref aligner) => aligner.align_batch(frame)?,
+                        None => frame,
+                    };
+                    if let Some(ref mut c) = self.skew_combiner { c.observe_only(&aligned)?; }
+                    Ok(())
+                } else {
+                    let (pre, existed) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
+                    let r = self.run_data_pipeline(frame, true, false).map(|_| ());
+                    if r.is_err() {
+                        if self.vnode_gen(vid) != pre { self.tainted = true; }
+                        else if !existed { self.state_shards.remove_shard(vid); }
+                    }
+                    r
+                }
+            }
+        };
+        if let Err(err) = res {
+            self.current_watermark_ts = prev_wm;
+            if let Some(store) = self.state_shards.mode_b() {
+                let _ = store.rollback_uncommitted();
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Exports committed batches as deterministic Zstd Parquet bytes.
+    pub fn export_committed_parquet(&self) -> Result<Vec<u8>, CoreError> { export_batches_to_parquet(&self.committed_batches) }
+
+    /// Exports committed batches as deterministic Zstd Parquet bytes with native `Encoding::ALP`.
+    pub fn export_committed_alp_parquet(&self) -> Result<Vec<u8>, CoreError> { export_batches_to_alp_parquet(&self.committed_batches) }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_core::FrameEnvelope;
+
+    use super::*;
+
+    #[test]
+    fn committed_z_weights_stays_parallel_to_committed_batches() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut rt = DeterministicRingRuntime::new(None, Vec::new(), None);
+
+        let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        let f1 = DeltaBatch::try_new(
+            FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, 2),
+            b1,
+            None,
+            Some(ScalarBuffer::from(vec![1i32, -1])),
+        ).unwrap();
+        rt.step_frame(f1).unwrap();
+
+        let b2 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![3]))]).unwrap();
+        let f2 = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 200, 1, 1), b2, None, None).unwrap();
+        rt.step_frame(f2).unwrap();
+
+        assert_eq!(rt.committed_batches.len(), 2);
+        assert_eq!(rt.committed_z_weights.len(), 2);
+        assert_eq!(rt.committed_z_weights[0].as_deref(), Some(&[1i32, -1][..]));
+        assert_eq!(rt.committed_z_weights[1], None);
+    }
+}

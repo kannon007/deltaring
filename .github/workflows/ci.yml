@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Build, Clippy & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.85.0)
+        uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (-D warnings, all targets & features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --workspace --all-features
+
+      - name: Verify release-edge binary size (< 25 MiB)
+        shell: bash
+        run: |
+          cargo build --profile release-edge -p deltaringd --no-default-features
+          BIN="target/release-edge/deltaringd"
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          SIZE=$(wc -c < "$BIN")
+          echo "deltaringd release-edge size: ${SIZE} bytes"
+          if [ "$SIZE" -ge 26214400 ]; then
+            echo "ERROR: deltaringd release-edge exceeds 25 MiB budget!" >&2
+            exit 1
+          fi

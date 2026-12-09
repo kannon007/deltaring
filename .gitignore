@@ -1,0 +1,36 @@
+# DeltaRing — Standard .gitignore
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.secret.*
+
+# Local AI coding assistant configs & scratch workspace
+scratch/
+data/
+.agents/
+.claude/
+.brain-project.json
+CLAUDE.md
+
+# Rust & Wasm build artifacts
+/target/
+**/*.rs.bk
+*.wasm
+*.pdb
+
+# Profiling & benchmark outputs
+perf.data*
+flamegraph*.svg
+criterion/
+
+# Python SDK / tooling caches
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# OS metadata
+.DS_Store
+Thumbs.db

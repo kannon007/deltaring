@@ -1,0 +1,394 @@
+//! Out-of-Process Arrow IPC Sidecar Host Bridge (`IpcSidecarBridge`).
+//! Binds any external sidecar worker (`stdin`/`stdout` subprocess or duplex byte stream) to all
+//! six unified engine traits with dead-child cleanup and transaction-safe respawn.
+
+use std::process::{Command, Stdio};
+
+use arrow_buffer::ScalarBuffer;
+use deltaring_core::{FrameEnvelope, DeltaBatch};
+
+use crate::bridges::ipc_sidecar::{SidecarError, SidecarFrame};
+use crate::bridges::sidecar_rpc::{
+    SidecarCdcWire, SidecarControlReq, SidecarControlResp, SidecarEvolutionWire, SidecarWriteKind,
+};
+use crate::bridges::sidecar_transport::{ChildProcessSidecarTransport, SidecarSpawner, SidecarTransport};
+use crate::model::{
+    ChangelogBatch, ConnectorError, OpaqueCursor, SinkCapabilities, SourceCapabilities, SplitCursor,
+    SplitDesc, TableId, TableSpec, WriteMode,
+};
+use crate::schema_planner::TableSchemaPlan;
+use crate::sink_api::{PreparedToken, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TransactionalTableSink};
+use crate::source_api::{
+    CdcEvent, CursorFence, MultiplexedCdcStream, NamespaceFilter, SourceMetadata, SplitEnumerator,
+    SplitReader,
+};
+
+pub struct IpcSidecarBridge {
+    spawner: SidecarSpawner, active: Option<Box<dyn SidecarTransport>>, sink_kind: &'static str,
+    sink_table: TableId, source_caps: SourceCapabilities, sink_caps: SinkCapabilities,
+    in_epoch_write: bool, respawn_count: u64, committed_cdc_cursor: Option<OpaqueCursor>,
+    cdc_stream_positioned: bool, open_cdc_xid: Option<u64>, pending_synthetic_abort: Option<u64>,
+}
+
+impl IpcSidecarBridge {
+    pub fn new(
+        spawner: SidecarSpawner,
+        sink_kind: &'static str,
+        sink_table: TableId,
+        source_caps: SourceCapabilities,
+        sink_caps: SinkCapabilities,
+    ) -> Self {
+        Self {
+            spawner, active: None, sink_kind, sink_table, source_caps, sink_caps,
+            in_epoch_write: false, respawn_count: 0, committed_cdc_cursor: None,
+            cdc_stream_positioned: false, open_cdc_xid: None, pending_synthetic_abort: None,
+        }
+    }
+
+    pub fn from_command(
+        program: impl Into<String>,
+        args: Vec<String>,
+        envs: Vec<(String, String)>,
+        sink_kind: &'static str,
+        sink_table: TableId,
+        source_caps: SourceCapabilities,
+        sink_caps: SinkCapabilities,
+    ) -> Self {
+        let prog = program.into();
+        let spawner: SidecarSpawner = Box::new(move || {
+            let mut cmd = Command::new(&prog);
+            cmd.args(&args).stderr(Stdio::inherit());
+            for (k, v) in &envs { cmd.env(k, v); }
+            Ok(Box::new(ChildProcessSidecarTransport::spawn(&mut cmd)?))
+        });
+        Self::new(spawner, sink_kind, sink_table, source_caps, sink_caps)
+    }
+
+    pub fn respawn_count(&self) -> u64 { self.respawn_count }
+
+    fn teardown_active(&mut self) {
+        if let Some(mut t) = self.active.take() {
+            t.terminate();
+        }
+        self.cdc_stream_positioned = false;
+        if let Some(xid) = self.open_cdc_xid.take() {
+            self.pending_synthetic_abort = Some(xid);
+        }
+    }
+
+    fn ensure_transport(&mut self) -> Result<&mut dyn SidecarTransport, ConnectorError> {
+        if self.active.is_none() { self.active = Some((self.spawner)()?); }
+        Ok(self.active.as_deref_mut().expect("sidecar transport initialized"))
+    }
+
+    fn exchange_once(
+        &mut self,
+        req: &SidecarControlReq,
+        req_batch: Option<&DeltaBatch>,
+    ) -> Result<(SidecarControlResp, Vec<DeltaBatch>), Result<ConnectorError, SidecarError>> {
+        let payload = serde_json::to_vec(req)
+            .map_err(|e| Ok(ConnectorError::Protocol(format!("encode SidecarControlReq: {e}"))))?;
+        let t = self.ensure_transport().map_err(Ok)?;
+        t.write_frame(&SidecarFrame::Control(payload)).map_err(Err)?;
+        if let Some(qb) = req_batch {
+            t.write_frame(&SidecarFrame::Batch(qb.clone())).map_err(Err)?;
+        }
+        t.flush().map_err(Err)?;
+
+        let Some(first) = t.read_frame().map_err(Err)? else {
+            return Err(Err(SidecarError::UnexpectedEof));
+        };
+        let SidecarFrame::Control(resp_bytes) = first else {
+            return Err(Ok(ConnectorError::Protocol("expected SidecarFrame::Control response".into())));
+        };
+        let resp: SidecarControlResp = serde_json::from_slice(&resp_bytes)
+            .map_err(|e| Ok(ConnectorError::Protocol(format!("decode SidecarControlResp: {e}"))))?;
+        let expected_batches = match &resp {
+            SidecarControlResp::SplitBatches { batch_count } => *batch_count,
+            SidecarControlResp::Cdc(SidecarCdcWire::Data { .. }) => 1,
+            _ => 0,
+        };
+        let mut batches = Vec::with_capacity(expected_batches);
+        for _ in 0..expected_batches {
+            let Some(bf) = t.read_frame().map_err(Err)? else {
+                return Err(Err(SidecarError::UnexpectedEof));
+            };
+            let SidecarFrame::Batch(qb) = bf else {
+                return Err(Ok(ConnectorError::Protocol("expected trailing SidecarFrame::Batch".into())));
+            };
+            batches.push(qb);
+        }
+        Ok((resp, batches))
+    }
+
+    fn rpc(
+        &mut self,
+        req: SidecarControlReq,
+        req_batch: Option<&DeltaBatch>,
+        allow_respawn_retry: bool,
+    ) -> Result<(SidecarControlResp, Vec<DeltaBatch>), ConnectorError> {
+        match self.exchange_once(&req, req_batch) {
+            Ok((SidecarControlResp::Error { message }, _)) => {
+                self.in_epoch_write = false;
+                Err(ConnectorError::Transport(message))
+            }
+            Ok(ok) => Ok(ok),
+            Err(Ok(app_err)) => {
+                self.teardown_active();
+                self.in_epoch_write = false;
+                Err(app_err)
+            }
+            Err(Err(io_err)) => {
+                let is_crash = matches!(io_err, SidecarError::Io(_) | SidecarError::UnexpectedEof);
+                if is_crash {
+                    self.teardown_active();
+                }
+                if is_crash && allow_respawn_retry && !self.in_epoch_write {
+                    self.respawn_count = self.respawn_count.saturating_add(1);
+                    match self.exchange_once(&req, req_batch) {
+                        Ok((SidecarControlResp::Error { message }, _)) => Err(ConnectorError::Transport(message)),
+                        Ok(ok) => Ok(ok),
+                        Err(Ok(e)) => { self.teardown_active(); Err(e) }
+                        Err(Err(e2)) => {
+                            self.teardown_active();
+                            Err(ConnectorError::Transport(format!("sidecar retry failed after crash: {e2}")))
+                        }
+                    }
+                } else {
+                    if !is_crash {
+                        self.teardown_active();
+                    }
+                    self.in_epoch_write = false;
+                    Err(ConnectorError::Transport(format!("sidecar error: {io_err}")))
+                }
+            }
+        }
+    }
+}
+
+impl SourceMetadata for IpcSidecarBridge {
+    fn capabilities(&self) -> SourceCapabilities { self.source_caps }
+    fn list_tables(&mut self, f: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        let req = SidecarControlReq::ListTables { catalog: f.catalog.clone(), namespaces: f.namespaces.clone() };
+        match self.rpc(req, None, true)?.0 {
+            SidecarControlResp::Tables(t) => Ok(t),
+            other => Err(ConnectorError::Protocol(format!("unexpected ListTables resp: {other:?}"))),
+        }
+    }
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        match self.rpc(SidecarControlReq::TableSpec { table: table.clone() }, None, true)?.0 {
+            SidecarControlResp::Spec(Some(w)) => Ok(w.to_spec()),
+            SidecarControlResp::Spec(None) => Err(ConnectorError::InvalidInput(format!("table not found: {table}"))),
+            other => Err(ConnectorError::Protocol(format!("unexpected TableSpec resp: {other:?}"))),
+        }
+    }
+}
+
+impl SplitEnumerator for IpcSidecarBridge {
+    fn next_split(&mut self, spec: &TableSpec, cur: Option<&SplitCursor>, rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        let req = SidecarControlReq::NextSplit { table: spec.id.clone(), cursor: cur.map(|c| c.0.clone()), target_rows: rows };
+        match self.rpc(req, None, true)?.0 {
+            SidecarControlResp::Split(None) => Ok(None),
+            SidecarControlResp::Split(Some((split_id, payload, next_cur))) => Ok(Some((SplitDesc { split_id, payload }, SplitCursor(next_cur)))),
+            other => Err(ConnectorError::Protocol(format!("unexpected NextSplit resp: {other:?}"))),
+        }
+    }
+}
+
+impl SplitReader for IpcSidecarBridge {
+    fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        let req = SidecarControlReq::ReadSplit { table: spec.id.clone(), split_id: split.split_id, payload: split.payload.clone() };
+        let (resp, batches) = self.rpc(req, None, true)?;
+        if !matches!(resp, SidecarControlResp::SplitBatches { .. }) {
+            return Err(ConnectorError::Protocol(format!("unexpected ReadSplit resp: {resp:?}")));
+        }
+        Ok(Box::new(batches.into_iter().map(Ok)))
+    }
+}
+
+impl MultiplexedCdcStream for IpcSidecarBridge {
+    fn fence_cursor(&mut self) -> Result<CursorFence, ConnectorError> {
+        match self.rpc(SidecarControlReq::FenceCursor, None, true)?.0 {
+            SidecarControlResp::Fence { cursor, exported_snapshot_id: Some(snapshot_id) } => {
+                if self.committed_cdc_cursor.is_none() {
+                    self.committed_cdc_cursor = Some(cursor.clone());
+                    self.cdc_stream_positioned = false;
+                }
+                Ok(CursorFence::ExportedSnapshot { snapshot_id, cursor })
+            }
+            SidecarControlResp::Fence { cursor, exported_snapshot_id: None } => {
+                if self.committed_cdc_cursor.is_none() {
+                    self.committed_cdc_cursor = Some(cursor.clone());
+                    self.cdc_stream_positioned = false;
+                }
+                Ok(CursorFence::DrainedWatermark { cursor })
+            }
+            other => Err(ConnectorError::Protocol(format!("unexpected FenceCursor resp: {other:?}"))),
+        }
+    }
+
+    fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
+        if let Some(aborted_xid) = self.pending_synthetic_abort.take() {
+            return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
+        }
+        let (mut last_err, mut out) = (None, None);
+        for attempt in 0..2 {
+            let seek_cur = if self.cdc_stream_positioned { None } else { self.committed_cdc_cursor.clone() };
+            match self.rpc(SidecarControlReq::NextCdcEvent { after_cursor: seek_cur }, None, false) {
+                Ok(pair) => { out = Some(pair); break; }
+                Err(e) => {
+                    if let Some(aborted_xid) = self.pending_synthetic_abort.take() {
+                        self.respawn_count = self.respawn_count.saturating_add(1);
+                        return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
+                    }
+                    if attempt == 0 && self.active.is_none() {
+                        self.respawn_count = self.respawn_count.saturating_add(1);
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let (resp, mut batches) = match out { Some(p) => p, None => return Err(last_err.unwrap()) };
+        self.cdc_stream_positioned = true;
+        let SidecarControlResp::Cdc(ev) = resp else {
+            return Err(ConnectorError::Protocol("unexpected NextCdcEvent resp".into()));
+        };
+        Ok(match ev {
+            SidecarCdcWire::None => None,
+            SidecarCdcWire::Begin { xid, cursor, ts_ms } => {
+                self.open_cdc_xid = Some(xid);
+                Some(CdcEvent::Begin { xid, cursor, commit_ts_ms: ts_ms })
+            }
+            SidecarCdcWire::Data { xid, table, cursor, row_kinds, changed_cols_mask } => {
+                let qb = batches.pop().ok_or_else(|| ConnectorError::Protocol("missing CDC batch".into()))?;
+                let mut cb = ChangelogBatch::from_deltaring(qb);
+                if let Some(rk) = row_kinds { cb = cb.with_row_kinds(ScalarBuffer::from(rk)); }
+                if let Some(m) = changed_cols_mask { cb = cb.with_changed_cols(m); }
+                if let Some(tx) = xid {
+                    self.open_cdc_xid = Some(tx);
+                } else {
+                    self.committed_cdc_cursor = Some(cursor.clone());
+                }
+                Some(CdcEvent::Data { xid, table, cursor, batch: cb })
+            }
+            SidecarCdcWire::Commit { xid, cursor, ts_ms } => {
+                if self.open_cdc_xid == Some(xid) {
+                    self.open_cdc_xid = None;
+                }
+                self.committed_cdc_cursor = Some(cursor.clone());
+                Some(CdcEvent::Commit { xid, cursor, commit_ts_ms: ts_ms })
+            }
+            SidecarCdcWire::Abort { xid, cursor } => {
+                if self.open_cdc_xid == Some(xid) {
+                    self.open_cdc_xid = None;
+                }
+                if let Some(c) = cursor {
+                    self.committed_cdc_cursor = Some(c);
+                }
+                Some(CdcEvent::Abort { xid })
+            }
+            SidecarCdcWire::Truncate { xid, tables, cursor } => {
+                if let Some(tx) = xid {
+                    self.open_cdc_xid = Some(tx);
+                } else {
+                    self.committed_cdc_cursor = Some(cursor.clone());
+                }
+                Some(CdcEvent::Truncate { xid, tables, cursor })
+            }
+            SidecarCdcWire::SchemaChanged { xid, table, spec, cursor } => {
+                if let Some(tx) = xid {
+                    self.open_cdc_xid = Some(tx);
+                } else {
+                    self.committed_cdc_cursor = Some(cursor.clone());
+                }
+                Some(CdcEvent::SchemaChanged { xid, table, new_spec: spec.to_spec(), cursor })
+            }
+        })
+    }
+
+    fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
+        self.committed_cdc_cursor = Some(min_committed.clone());
+        let _ = self.rpc(SidecarControlReq::AckCursor { cursor: min_committed.clone() }, None, true)?;
+        Ok(())
+    }
+}
+
+impl SinkSchemaAdmin for IpcSidecarBridge {
+    fn capabilities(&self) -> SinkCapabilities { self.sink_caps }
+    fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
+        match self.rpc(SidecarControlReq::InspectTable { table: table.clone() }, None, true)?.0 {
+            SidecarControlResp::Spec(opt) => Ok(opt.map(|w| w.to_spec())),
+            other => Err(ConnectorError::Protocol(format!("unexpected InspectTable resp: {other:?}"))),
+        }
+    }
+    fn apply_plan(&mut self, table: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError> {
+        let _ = self.rpc(SidecarControlReq::ApplyPlan { table: table.clone(), plan: SidecarEvolutionWire::from_plan(plan)? }, None, false)?;
+        Ok(())
+    }
+}
+
+impl TransactionalTableSink for IpcSidecarBridge {
+    fn table_id(&self) -> &TableId { &self.sink_table }
+    fn capabilities(&self) -> SinkCapabilities { self.sink_caps }
+    fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        self.in_epoch_write = false;
+        let req = SidecarControlReq::BeginEpoch { table: self.sink_table.clone(), txn_label: txn_label.into(), epoch_id, mode };
+        let _ = self.rpc(req, None, true)?;
+        self.in_epoch_write = true;
+        Ok(())
+    }
+    fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
+        let wrap_rb = |rb: &arrow_array::RecordBatch| -> Result<DeltaBatch, ConnectorError> {
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, rb.num_rows() as u32), rb.clone(), None, None)
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))
+        };
+        let (kind, qb, rk, mask, part) = match op {
+            SinkWriteOp::OrderedChangelog(cb) => (
+                SidecarWriteKind::OrderedChangelog, cb.batch.clone(),
+                cb.row_kinds.as_ref().map(|s| s.to_vec()), cb.changed_cols_mask.clone(), None,
+            ),
+            SinkWriteOp::Upsert { batch, changed_cols_mask } => {
+                (SidecarWriteKind::Upsert, wrap_rb(batch)?, None, changed_cols_mask.map(|m| m.to_vec()), None)
+            }
+            SinkWriteOp::DeleteByKey(b) => (SidecarWriteKind::DeleteByKey, wrap_rb(b)?, None, None, None),
+            SinkWriteOp::DeleteExactRows(b) => (SidecarWriteKind::DeleteExactRows, wrap_rb(b)?, None, None, None),
+            SinkWriteOp::Append(b) => (SidecarWriteKind::Append, wrap_rb(b)?, None, None, None),
+            SinkWriteOp::OverwritePartition { partition, batch } => {
+                (SidecarWriteKind::OverwritePartition, wrap_rb(batch)?, None, None, Some(partition.to_string()))
+            }
+        };
+        let req = SidecarControlReq::WriteOp {
+            table: self.sink_table.clone(), kind, row_kinds: rk, changed_cols_mask: mask, partition: part,
+        };
+        match self.rpc(req, Some(&qb), false)?.0 {
+            SidecarControlResp::RowsWritten(n) => Ok(n),
+            other => Err(ConnectorError::Protocol(format!("unexpected WriteOp resp: {other:?}"))),
+        }
+    }
+    fn prepare_epoch(&mut self, txn_label: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
+        let req = SidecarControlReq::PrepareEpoch { table: self.sink_table.clone(), txn_label: txn_label.into(), epoch_id };
+        let resp = self.rpc(req, None, false)?.0;
+        self.in_epoch_write = false;
+        match resp {
+            SidecarControlResp::Prepared(tok) => Ok(PreparedToken(tok)),
+            other => Err(ConnectorError::Protocol(format!("unexpected PrepareEpoch resp: {other:?}"))),
+        }
+    }
+    fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
+        let req = SidecarControlReq::CommitEpoch { table: self.sink_table.clone(), token: token.0.clone() };
+        match self.rpc(req, None, true)?.0 {
+            SidecarControlResp::Committed { epoch_or_version, physical_rows_written, skipped_duplicate } => Ok(SinkReceipt {
+                sink_kind: self.sink_kind, epoch_or_version, physical_rows_written, skipped_duplicate,
+            }),
+            other => Err(ConnectorError::Protocol(format!("unexpected CommitEpoch resp: {other:?}"))),
+        }
+    }
+    fn abort_by_label(&mut self, txn_label: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
+        self.in_epoch_write = false;
+        let req = SidecarControlReq::AbortByLabel { table: self.sink_table.clone(), txn_label: txn_label.into(), token: token.map(|t| t.0.clone()) };
+        let _ = self.rpc(req, None, true)?;
+        Ok(())
+    }
+}

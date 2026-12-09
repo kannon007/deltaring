@@ -1,0 +1,52 @@
+# AGENTS.md — DeltaRing Architecture & Contributor Guide
+
+> **DeltaRing** is a single-binary, zero-serialization, streaming + batch incremental sync and stateful compute microkernel built on Safe Rust, Apache Arrow (`60.2`), and DBSP $\mathbb{Z}$-set algebra (`deltaringd` + `deltaring`).
+
+---
+
+## 1. Document-First Authority (SSOT)
+
+1. Always keep authoritative architecture specifications aligned before modifying wire protocols, state formats, or crate boundaries:
+   - Requirements & Roadmap: [docs/REQUIREMENTS_AND_ROADMAP.md](docs/REQUIREMENTS_AND_ROADMAP.md)
+   - Phase-0 Falsification & Benchmark Ledger: [docs/PHASE0_FALSIFICATION.md](docs/PHASE0_FALSIFICATION.md)
+   - Workspace Layout & Dependency DAG: [docs/architecture/DIRECTORY_DESIGN.md](docs/architecture/DIRECTORY_DESIGN.md)
+   - Heterogeneous Connector Architecture: [docs/architecture/CONNECTOR_ARCHITECTURE.md](docs/architecture/CONNECTOR_ARCHITECTURE.md)
+   - Core Engine Design Specification: [docs/architecture/deltaring_v3_0.md](docs/architecture/deltaring_v3_0.md)
+2. Keep temporary scripts, flamegraphs, and local benchmark datasets inside `scratch/` and `data/` (both gitignored) — never pollute `crates/` or `bins/`.
+
+---
+
+## 2. Five Non-Negotiable Microkernel Invariants
+
+1. **Bit-Exact Stream/Batch Determinism**:
+   - Inside `deltaring-ring`, operator execution is strictly synchronous: **zero `.await`** and **zero wall-clock reads** (`SystemTime::now` / `Instant::now` are forbidden in business logic; event time comes exclusively from `FrameEnvelope.watermark_ts`).
+   - `VNodePagedColumn<T>` must preserve `Read-Your-Writes` consistency via page-level CoW (`Arc::make_mut`) during 32-group staggered snapshots.
+   - Identical operator topologies running at `batch=64` (streaming) and `batch=16,384` (batch) must produce bit-identical output bytes and state bit patterns.
+
+2. **Zero-SerDe Hot Path & Single Locked Arrow Stack**:
+   - `FrameEnvelope` is compile-time asserted to exact `64 Bytes` (`#[repr(C, align(64))]`, zero implicit tail padding); variable-length strings and bytes use Arrow `StringViewArray` / `BinaryViewArray`.
+   - Root `Cargo.toml` `[workspace.dependencies]` locks **one single version** of `arrow-*`, `parquet`, `datafusion-*`, and `object_store`. Always verify zero core columnar version splits with `cargo tree -d --workspace --all-features`.
+
+3. **Five-Term Iron Ledger Conservation & 1-Bit DLQ Bypass**:
+   - Per-row parse failures, numeric overflows, or invalid dates must never return a batch-killing `Err` or silently drop rows. Isolate dirty rows via `1-bit dlq_mask` to the dead-letter bus and verify exact conservation on every `EpochBarrier`:
+     `source_rows + synthesized_rows == sink_committed_rows + filtered_rows + aux_dlq_rows`.
+
+4. **Strict Modularity, Layered DAG & 2-Point `unsafe` Isolation**:
+   - **File Size Budget**: Target `<= 400` production lines per `.rs` file (hard cap `700` lines excluding `#[cfg(test)]`).
+   - **One-Way Dependency DAG**:
+     `deltaring-core (L0) <- deltaring-state / deltaring-ring (L1) <- deltaring-plan / deltaring-wasm / deltaring-connector / deltaring-connectors / deltaring-gateway (L2) <- bins/* (L3)`.
+     `deltaring-core` and `deltaring-connector` must stay free of `tokio` and concrete database wire protocols.
+   - **`unsafe` Policy**: `#![forbid(unsafe_code)]` is mandatory across `deltaring-core`, `deltaring-ring`, `deltaring-plan`, `deltaring-connector`, `deltaring-connectors`, `deltaring-gateway`, and `bins/*`. Controlled `unsafe` is permitted only inside the two isolated `<= 150`-line modules (`crates/deltaring-state/src/prefetch.rs` and `crates/deltaring-wasm/src/ffi_guard.rs`), each with `// SAFETY:` proofs and unit tests.
+
+5. **Causal Truncation & Bounded External Callouts**:
+   - Vectorized `AS OF JOIN`, event-time windows, and factor backfills must strictly enforce `t_right <= t_left` with zero lookahead leakage.
+   - `AsyncBatchOperator` must enforce bounded concurrency, timeout degradation to `dlq_mask`, and hard session call quotas.
+
+---
+
+## 3. Cross-Platform Parity & Zero Plaintext Credentials
+
+1. Platform-specific features (`tikv-jemallocator`, CPU pinning, prefetch intrinsics) must compile cleanly behind `#[cfg(...)]` with safe fallbacks so both Linux and Windows pass:
+   - `cargo test --workspace`
+   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+2. Never commit passwords, API tokens, private keys, or hardcoded local user directory paths in code, tests, or documentation. Use `.env` (gitignored) or runtime-generated ephemeral test tokens only.

@@ -5,15 +5,13 @@
 //! `CreateTopics v0`, and `CreatePartitions v0`. Zero `rdkafka` / C crypto / TLS / `tokio`.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use deltaring_connector::{ConnectorError, KafkaSaslMechanism};
+use deltaring_connector::{ConnectorError, KafkaSaslMechanism, TlsConfigSpec};
 
 use crate::scram::ScramSha256Client;
-use crate::tcp_util::{
-    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
-};
+use crate::tcp_util::{connect_sync_tcp, split_host_port};
+use crate::tls_transport::{BufferedTransport, SyncTransport};
 
 use super::record_batch::AbortedTxnRange;
 pub(crate) use super::wire_codec::{
@@ -75,7 +73,7 @@ pub struct PartitionFetchResponse {
 }
 
 pub struct KafkaBrokerConn {
-    stream: TcpStream,
+    stream: BufferedTransport,
     client_id: String,
     corr_id: i32,
 }
@@ -88,26 +86,43 @@ impl KafkaBrokerConn {
         io_timeout: Duration,
         sasl: Option<&SaslAuthConfig>,
     ) -> Result<Self, ConnectorError> {
-        let sock = addr
-            .to_socket_addrs()
-            .map_err(|e| ConnectorError::Transport(format!("resolve Kafka broker '{addr}': {e}")))?
-            .next()
-            .ok_or_else(|| ConnectorError::Transport(format!("no socket addresses for '{addr}'")))?;
-        let stream = TcpStream::connect_timeout(&sock, connect_timeout)
+        Self::connect_with_tls(addr, client_id, connect_timeout, io_timeout, sasl, None)
+    }
+
+    pub fn connect_with_tls(
+        addr: &str,
+        client_id: &str,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        sasl: Option<&SaslAuthConfig>,
+        tls: Option<&TlsConfigSpec>,
+    ) -> Result<Self, ConnectorError> {
+        if let Some(t) = tls {
+            t.validate_for_tcp("kafka", false)?;
+        }
+        let (host, port) = split_host_port(addr, 9092)
+            .map_err(|e| ConnectorError::InvalidInput(format!("invalid Kafka broker '{addr}': {e}")))?;
+        let raw = connect_sync_tcp(&host, port, connect_timeout, io_timeout)
             .map_err(|e| ConnectorError::Transport(format!("connect Kafka broker '{addr}': {e}")))?;
-        configure_sync_tcp(
-            &stream,
-            io_timeout,
-            DEFAULT_TCP_KEEPALIVE_IDLE,
-            DEFAULT_TCP_KEEPALIVE_INTERVAL,
-        )
-        .map_err(|e| ConnectorError::Transport(format!("configure Kafka TCP '{addr}': {e}")))?;
-        let mut conn = Self { stream, client_id: client_id.to_string(), corr_id: 1 };
+        let transport = match tls {
+            Some(t) if t.mode.is_enabled() => SyncTransport::plain(raw)
+                .upgrade_tls(&host, t)
+                .map_err(|e| ConnectorError::Transport(format!("Kafka TLS handshake '{addr}': {e}")))?,
+            _ => SyncTransport::plain(raw),
+        };
+        let mut conn = Self {
+            stream: BufferedTransport::new(transport),
+            client_id: client_id.to_string(),
+            corr_id: 1,
+        };
         if let Some(auth) = sasl {
             conn.authenticate_sasl(auth)?;
         }
         Ok(conn)
     }
+
+    #[inline]
+    pub fn is_tls(&self) -> bool { self.stream.is_tls() }
 
     pub(crate) fn send_and_recv(
         &mut self,
@@ -130,6 +145,7 @@ impl KafkaBrokerConn {
 
         self.stream
             .write_all(&frame)
+            .and_then(|()| self.stream.flush())
             .map_err(|e| ConnectorError::Transport(format!("Kafka write api={api_key}: {e}")))?;
         let mut hdr = [0u8; 4];
         self.stream

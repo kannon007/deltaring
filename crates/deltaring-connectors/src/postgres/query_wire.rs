@@ -7,14 +7,11 @@
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 
-use crate::pg_wal::auth::{parse_pg_error_fields, run_pg_startup_auth};
+use crate::pg_wal::auth::{connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth};
 use crate::pg_wal::client::PgReplicationClientConfig;
 use crate::pg_wal::wire::PgWalError;
-use crate::tcp_util::{
-    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
-};
+use crate::tls_transport::BufferedTransport;
 
 const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -38,34 +35,18 @@ pub struct PgQueryResult {
     pub command_tag: Option<String>,
 }
 
-/// Pure Safe Rust synchronous PostgreSQL v3 non-replication TCP query client.
+/// Pure Safe Rust synchronous PostgreSQL v3 non-replication TCP/TLS query client.
 pub struct PgQueryClient {
-    stream: TcpStream,
+    stream: BufferedTransport,
     tx_status: u8,
     closed: bool,
     ensured_ledgers: HashSet<String>,
 }
 
 impl PgQueryClient {
-    /// Connects to PostgreSQL over TCP with standard non-replication session GUCs.
+    /// Connects to PostgreSQL over TCP/TLS with standard non-replication session GUCs.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
-        if cfg.connect_timeout.is_zero() {
-            return Err(proto("PostgreSQL connect_timeout must be non-zero"));
-        }
-        let addr = (cfg.host.as_str(), cfg.port)
-            .to_socket_addrs()
-            .map_err(|e| proto(format!("resolve {}:{} failed: {e}", cfg.host, cfg.port)))?
-            .next()
-            .ok_or_else(|| proto(format!("no socket addresses resolved for {}:{}", cfg.host, cfg.port)))?;
-        let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
-            .map_err(|e| proto(format!("TCP connect to {addr} failed: {e}")))?;
-        configure_sync_tcp(
-            &stream,
-            cfg.io_timeout,
-            DEFAULT_TCP_KEEPALIVE_IDLE,
-            DEFAULT_TCP_KEEPALIVE_INTERVAL,
-        )
-        .map_err(|e| proto(format!("configure TCP failed: {e}")))?;
+        let stream = connect_pg_transport(cfg)?;
         let mut client = Self {
             stream,
             tx_status: b'I',
@@ -76,6 +57,9 @@ impl PgQueryClient {
         client.finish_startup(&cfg.user, cfg.auth_credential.as_deref())?;
         Ok(client)
     }
+
+    /// Returns `true` if this query connection is encrypted with `rustls` TLS.
+    #[inline] pub fn is_tls(&self) -> bool { self.stream.is_tls() }
 
     /// Returns the last PostgreSQL transaction status byte reported by `ReadyForQuery` (`'I'`, `'T'`, `'E'`).
     #[inline] pub fn tx_status(&self) -> u8 { self.tx_status }
@@ -347,7 +331,7 @@ fn parse_cstr_lossy(body: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::thread;
 
     use super::*;

@@ -14,6 +14,7 @@ use deltaring_connector::{ClickHouseEngineSpec, ClickHouseSinkConfig};
 use deltaring_connector::S3EndpointSpec;
 use deltaring_connector::{
     ConnectorError, ManagedBatchSource, ManagedTableSink, SinkConfig, SourceConfig, TableId,
+    TlsConfigSpec,
 };
 
 #[cfg(feature = "lakehouse")]
@@ -25,6 +26,7 @@ pub fn build_s3_backend(spec: &S3EndpointSpec) -> Result<Arc<dyn crate::lakehous
     cfg.session_token = spec.session_token.as_ref().map(|s| s.as_str().to_string());
     cfg.connect_timeout = Duration::from_millis(spec.connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(spec.io_timeout_ms.max(100));
+    cfg.tls = spec.tls.clone();
     Ok(Arc::new(crate::lakehouse::S3SyncBackend::new(cfg)?))
 }
 
@@ -39,6 +41,7 @@ pub(crate) fn build_rest_client(
     password: Option<&deltaring_connector::RedactedString>,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
 ) -> Result<crate::lakehouse::IcebergRestClient, ConnectorError> {
     let auth = if let Some(tok) = token {
         crate::http_sync::HttpAuth::Bearer(tok.as_str().to_string())
@@ -56,6 +59,7 @@ pub(crate) fn build_rest_client(
     rcfg.auth = auth;
     rcfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     rcfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    rcfg.tls = tls.cloned();
     Ok(crate::lakehouse::IcebergRestClient::connect(rcfg)?)
 }
 
@@ -111,12 +115,14 @@ pub fn build_clickhouse_client(
     password: Option<&deltaring_connector::RedactedString>,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
 ) -> Result<crate::clickhouse::ClickHouseHttpClient, ConnectorError> {
     let mut cfg = crate::clickhouse::ClickHouseClientConfig::new(endpoints.to_vec(), database);
     cfg.user = user.to_string();
     cfg.password = password.map_or_else(String::new, |p| p.as_str().to_string());
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.tls = tls.cloned();
     Ok(crate::clickhouse::ClickHouseHttpClient::new(cfg)?)
 }
 
@@ -141,7 +147,7 @@ pub(crate) fn open_m2_batch_source(
             let client = build_rest_client(
                 &c.uri, c.warehouse.as_deref(), c.prefix.as_deref(),
                 c.token.as_ref(), c.user.as_deref(), c.password.as_ref(),
-                c.connect_timeout_ms, c.io_timeout_ms,
+                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
             let backend = build_rest_storage_backend(c.s3.as_ref(), c.local_warehouse_dir.as_deref(), &tid)?;
             let src = crate::lakehouse::IcebergRestSource::open(
@@ -173,11 +179,12 @@ pub(crate) fn open_m2_batch_source(
         SourceConfig::Files(_) => Err(ConnectorError::InvalidInput("Files source requires feature 'lakehouse'".into())),
         #[cfg(all(feature = "olap", feature = "mysql"))]
         SourceConfig::Starrocks(c) | SourceConfig::Doris(c) => {
-            let src = crate::olap::OlapParallelSource::connect(
+            let src = crate::olap::OlapParallelSource::connect_with_tls(
                 &c.fe_mysql_addr, &c.failover_fe_mysql_addrs, &c.user,
                 c.password.as_ref().map(|p| p.as_str()), &c.database, pipeline_id,
                 Duration::from_millis(c.connect_timeout_ms.max(100)),
                 Duration::from_millis(c.io_timeout_ms.max(100)),
+                c.tls.as_ref(),
             )?;
             Ok(Some(Box::new(src)))
         }
@@ -186,7 +193,8 @@ pub(crate) fn open_m2_batch_source(
         #[cfg(feature = "olap")]
         SourceConfig::Clickhouse(c) => {
             let client = build_clickhouse_client(
-                &c.endpoints, &c.database, &c.user, c.password.as_ref(), c.connect_timeout_ms, c.io_timeout_ms,
+                &c.endpoints, &c.database, &c.user, c.password.as_ref(),
+                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
             Ok(Some(Box::new(
                 crate::clickhouse::ClickHouseSource::new(client, pipeline_id)
@@ -238,7 +246,7 @@ pub(crate) fn open_m2_table_sink(
             let client = build_rest_client(
                 &c.uri, c.warehouse.as_deref(), c.prefix.as_deref(),
                 c.token.as_ref(), c.user.as_deref(), c.password.as_ref(),
-                c.connect_timeout_ms, c.io_timeout_ms,
+                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
             let backend = build_rest_storage_backend(c.s3.as_ref(), c.local_warehouse_dir.as_deref(), target_table)?;
             Ok(Some(Box::new(crate::lakehouse::IcebergRestSink::new(
@@ -270,7 +278,8 @@ pub(crate) fn open_m2_table_sink(
         #[cfg(feature = "olap")]
         SinkConfig::Clickhouse(c) => {
             let client = build_clickhouse_client(
-                &c.endpoints, &c.database, &c.user, c.password.as_ref(), c.connect_timeout_ms, c.io_timeout_ms,
+                &c.endpoints, &c.database, &c.user, c.password.as_ref(),
+                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
             let engine = build_clickhouse_engine(c);
             let sink = crate::clickhouse::ClickHouseSink::new(client, target_table.clone(), pk_columns.to_vec(), engine)
@@ -292,22 +301,22 @@ pub(crate) fn open_olap_table_sink(
     pipeline_id: u32,
     drop_policy: deltaring_connector::DropColumnPolicy,
 ) -> Result<Box<dyn ManagedTableSink>, ConnectorError> {
-    let (dialect, fe_http, fail_http, fe_my_port, fail_my, user, pass, part, conn_ms, io_ms) = match cfg {
+    let (dialect, fe_http, fail_http, fe_my_port, fail_my, user, pass, part, conn_ms, io_ms, tls) = match cfg {
         SinkConfig::Starrocks {
             fe_http_addr, failover_fe_http_addrs, fe_mysql_port, failover_fe_mysql_addrs,
-            user, password, partition_by_date, connect_timeout_ms, io_timeout_ms, ..
+            user, password, partition_by_date, connect_timeout_ms, io_timeout_ms, tls, ..
         } => (
             crate::olap::OlapDialect::StarRocks, fe_http_addr, failover_fe_http_addrs,
             *fe_mysql_port, failover_fe_mysql_addrs, user, password.as_ref(),
-            partition_by_date.clone(), *connect_timeout_ms, *io_timeout_ms,
+            partition_by_date.clone(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref(),
         ),
         SinkConfig::Doris {
             fe_http_addr, failover_fe_http_addrs, fe_mysql_port, failover_fe_mysql_addrs,
-            user, password, partition_by_date, connect_timeout_ms, io_timeout_ms, ..
+            user, password, partition_by_date, connect_timeout_ms, io_timeout_ms, tls, ..
         } => (
             crate::olap::OlapDialect::Doris, fe_http_addr, failover_fe_http_addrs,
             *fe_mysql_port, failover_fe_mysql_addrs, user, password.as_ref(),
-            partition_by_date.clone(), *connect_timeout_ms, *io_timeout_ms,
+            partition_by_date.clone(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref(),
         ),
         _ => unreachable!(),
     };
@@ -317,17 +326,20 @@ pub(crate) fn open_olap_table_sink(
     .with_failover_fe_addrs(fail_http.clone());
     hcfg.connect_timeout = Duration::from_millis(conn_ms.max(100));
     hcfg.io_timeout = Duration::from_millis(io_ms.max(100));
+    hcfg.tls = tls.cloned();
     let transport = crate::olap::HttpStarRocksTransport::new(hcfg)?;
     let committer = crate::olap::StarRocks2PcCommitter::new(pipeline_id, transport);
     #[cfg(feature = "mysql")]
     if let Some(mysql_port) = fe_my_port {
-        let stripped = fe_http.trim().strip_prefix("http://").unwrap_or_else(|| fe_http.trim());
-        let host = stripped.split('/').next().unwrap_or(stripped).split(':').next().unwrap_or("127.0.0.1");
-        let client = crate::olap::connect_fe_mysql_with_failover(
+        let host = crate::http_sync::parse_http_url(fe_http)
+            .map(|u| u.host)
+            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        let client = crate::olap::connect_fe_mysql_with_failover_tls(
             &format!("{host}:{mysql_port}"), fail_my, user, pass.map(|p| p.as_str()),
             Some(&target_table.namespace),
             Duration::from_millis(conn_ms.max(100)),
             Duration::from_millis(io_ms.max(100)),
+            tls,
         )?;
         let ddl = crate::olap::MysqlOlapDdlExecutor::new(client);
         return Ok(Box::new(

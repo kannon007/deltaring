@@ -26,6 +26,7 @@ mod sink_exec;
 pub mod sink_sql;
 mod toast_cache;
 pub mod tuple_codec;
+mod tuple_text_builder;
 pub mod vnode_scatter;
 pub mod wire;
 

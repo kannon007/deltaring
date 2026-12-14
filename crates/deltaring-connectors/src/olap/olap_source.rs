@@ -75,7 +75,7 @@ mod mysql_fe {
 
     use deltaring_connector::{
         ConnectorError, NamespaceFilter, OpaqueCursor, SourceCapabilities, SourceMetadata,
-        SplitCursor, SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
+        SplitCursor, SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec, TlsConfigSpec,
     };
     use deltaring_core::DeltaBatch;
     use serde::{Deserialize, Serialize};
@@ -95,6 +95,22 @@ mod mysql_fe {
         connect_timeout: Duration,
         io_timeout: Duration,
     ) -> Result<MysqlWireClient, ConnectorError> {
+        connect_fe_mysql_with_failover_tls(
+            primary_addr, failover_addrs, user, password, database, connect_timeout, io_timeout, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_fe_mysql_with_failover_tls(
+        primary_addr: &str,
+        failover_addrs: &[String],
+        user: &str,
+        password: Option<&str>,
+        database: Option<&str>,
+        connect_timeout: Duration,
+        io_timeout: Duration,
+        tls: Option<&TlsConfigSpec>,
+    ) -> Result<MysqlWireClient, ConnectorError> {
         let mut addrs = vec![primary_addr.trim().to_string()];
         for a in failover_addrs {
             let t = a.trim().to_string();
@@ -109,6 +125,7 @@ mod mysql_fe {
             cfg.auth_credential = password.map(str::to_string);
             cfg.connect_timeout = connect_timeout;
             cfg.io_timeout = io_timeout;
+            cfg.tls = tls.cloned();
             match MysqlWireClient::connect(&cfg) {
                 Ok(client) => return Ok(client),
                 Err(e) => last_err = format!("{addr}: {e}"),
@@ -158,11 +175,29 @@ mod mysql_fe {
             connect_timeout: Duration,
             io_timeout: Duration,
         ) -> Result<Self, ConnectorError> {
-            let c1 = connect_fe_mysql_with_failover(
-                primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout,
+            Self::connect_with_tls(
+                primary_addr, failover_addrs, user, password, database, pipeline_id,
+                connect_timeout, io_timeout, None,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn connect_with_tls(
+            primary_addr: &str,
+            failover_addrs: &[String],
+            user: &str,
+            password: Option<&str>,
+            database: &str,
+            pipeline_id: u32,
+            connect_timeout: Duration,
+            io_timeout: Duration,
+            tls: Option<&TlsConfigSpec>,
+        ) -> Result<Self, ConnectorError> {
+            let c1 = connect_fe_mysql_with_failover_tls(
+                primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout, tls,
             )?;
-            let c2 = connect_fe_mysql_with_failover(
-                primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout,
+            let c2 = connect_fe_mysql_with_failover_tls(
+                primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout, tls,
             )?;
             let adapter = MysqlCatalogSplitAdapter::new(c1, pipeline_id, 1).with_consistent_snapshot(false);
             Ok(Self { adapter, partition_client: c2, pipeline_id, cached_partitions: None })
@@ -297,4 +332,4 @@ mod mysql_fe {
 }
 
 #[cfg(feature = "mysql")]
-pub use mysql_fe::{connect_fe_mysql_with_failover, OlapParallelSource};
+pub use mysql_fe::{connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource};

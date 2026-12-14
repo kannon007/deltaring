@@ -7,10 +7,11 @@ use std::time::Duration;
 
 use deltaring_connector::{
     ConnectorError, ManagedBatchSource, ManagedTableSink, MultiplexedCdcStream, OpaqueCursor,
-    SinkConfig, SourceConfig, TableId, TableSpec,
+    SinkConfig, SourceConfig, TableId, TableSpec, TlsConfigSpec,
 };
 
 #[cfg(feature = "postgres")]
+#[allow(clippy::too_many_arguments)]
 fn pg_client_cfg(
     host: &str,
     port: u16,
@@ -19,15 +20,18 @@ fn pg_client_cfg(
     database: &str,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
 ) -> crate::postgres::PgReplicationClientConfig {
     let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
     cfg.auth_credential = password.map(|p| p.as_str().to_string());
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.tls = tls.cloned();
     cfg
 }
 
 #[cfg(feature = "mysql")]
+#[allow(clippy::too_many_arguments)]
 fn mysql_client_cfg(
     host: &str,
     port: u16,
@@ -36,11 +40,13 @@ fn mysql_client_cfg(
     database: Option<&str>,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
 ) -> crate::mysql::MysqlClientConfig {
     let mut cfg = crate::mysql::MysqlClientConfig::new(host, port, user, database.map(str::to_string));
     cfg.auth_credential = password.map(|p| p.as_str().to_string());
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.tls = tls.cloned();
     cfg
 }
 
@@ -60,9 +66,9 @@ pub fn open_batch_source(
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
             host, port, user, password, database, connect_timeout_ms, io_timeout_ms,
-            fold_partitioned_tables, ..
+            fold_partitioned_tables, tls, ..
         } => {
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms);
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::postgres::PgCatalogSplitAdapter::new(client, pipeline_id, false)
@@ -78,9 +84,9 @@ pub fn open_batch_source(
         #[cfg(feature = "mysql")]
         SourceConfig::Mysql {
             host, port, user, password, database, connect_timeout_ms, io_timeout_ms,
-            shadow_table_patterns, ..
+            shadow_table_patterns, tls, ..
         } => {
-            let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms);
+            let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::mysql::MysqlCatalogSplitAdapter::new(client, pipeline_id, 1)
@@ -141,7 +147,7 @@ pub fn open_cdc_stream(
         SourceConfig::Postgres {
             host, port, user, password, database, slot_name, publication, create_slot,
             connect_timeout_ms, io_timeout_ms, fold_partitioned_tables, heartbeat_interval_ms,
-            streaming_v2, ..
+            streaming_v2, tls, ..
         } => {
             let slot = slot_name.as_deref().ok_or_else(|| {
                 ConnectorError::InvalidInput("PostgreSQL CDC requires source.slot_name".into())
@@ -149,7 +155,7 @@ pub fn open_cdc_stream(
             let pub_name = publication.as_deref().ok_or_else(|| {
                 ConnectorError::InvalidInput("PostgreSQL CDC requires source.publication".into())
             })?;
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms);
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let stream = crate::postgres::PgMultiplexedCdcStream::connect(
                 &pcfg, slot, pub_name, *create_slot, pipeline_id, tables, resume_cursor, poll_timeout,
             )?
@@ -169,9 +175,9 @@ pub fn open_cdc_stream(
         SourceConfig::Mysql {
             host, port, user, password, database, server_id, connect_timeout_ms, io_timeout_ms,
             failover_endpoints, use_gtid, shadow_table_patterns, max_failover_attempts,
-            failover_backoff_ms, ..
+            failover_backoff_ms, tls, ..
         } => {
-            let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms);
+            let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let meta = crate::mysql::MysqlWireClient::connect(&mcfg)
@@ -239,9 +245,9 @@ pub fn open_table_sink(
     match cfg {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
-            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms);
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let cm = match commit_mode {
@@ -261,9 +267,9 @@ pub fn open_table_sink(
 
         #[cfg(feature = "mysql")]
         SinkConfig::Mysql {
-            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
-            let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms);
+            let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let cm = match commit_mode {
@@ -338,10 +344,10 @@ pub fn validate_cdc_table_add(cfg: &SourceConfig, table: &TableId) -> Result<(),
     match cfg {
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
-            host, port, user, password, database, publication, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, publication, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
             let Some(pub_name) = publication.as_deref() else { return Ok(()); };
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms);
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
             let mut client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let esc = |s: &str| s.replace('\'', "''");

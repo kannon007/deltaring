@@ -21,9 +21,9 @@ pub mod factory_reconcile;
 pub mod formats;
 pub mod http_callout;
 pub mod http_sync;
-mod http_sync_wire;
 pub mod scram;
 pub mod tcp_util;
+pub mod tls_transport;
 #[cfg(feature = "dialects")]
 pub mod dialects;
 #[cfg(feature = "kafka")]
@@ -45,20 +45,22 @@ pub use factory::{open_batch_source, open_cdc_stream, open_table_sink, validate_
 #[cfg(feature = "lakehouse")]
 pub use factory_m2::build_s3_backend;
 #[cfg(feature = "mongodb")]
-pub use factory_m3::{build_mongo_sidecar_envs, resolve_mongo_sidecar_bin};
+pub use factory_m3::{append_mongo_tls_envs, build_mongo_sidecar_envs, resolve_mongo_sidecar_bin};
 pub use factory_reconcile::open_sink_as_batch_source;
 pub use http_callout::{
-    parse_callout_json_response, parse_http_callout_wire_bytes, CalloutValue, CalloutValueKind,
-    HttpCalloutConfig, SyncHttpCalloutClient, DEFAULT_CALLOUT_BATCH_SIZE,
-    DEFAULT_CALLOUT_MAX_RESPONSE_BYTES, MAX_CALLOUT_BATCH_SIZE,
+    parse_callout_json_response, CalloutValue, CalloutValueKind, HttpCalloutConfig,
+    SyncHttpCalloutClient, DEFAULT_CALLOUT_BATCH_SIZE, DEFAULT_CALLOUT_MAX_RESPONSE_BYTES,
+    MAX_CALLOUT_BATCH_SIZE,
 };
 pub use http_sync::{
     parse_http_url, uri_encode_component, uri_encode_path, HttpAuth, HttpClientConfig, HttpMethod,
-    HttpResponse, ParsedHttpUrl, SyncHttpClient, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+    HttpResponse, HttpScheme, ParsedHttpUrl, SyncHttpClient, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
 };
 pub use tcp_util::{
-    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
+    configure_sync_tcp, connect_sync_tcp, split_host_port, DEFAULT_TCP_KEEPALIVE_IDLE,
+    DEFAULT_TCP_KEEPALIVE_INTERVAL,
 };
+pub use tls_transport::{BufferedTransport, SyncTransport, DEFAULT_READ_BUF_BYTES};
 pub use deltaring_connector::bridges::adbc_bridge as adbc_port;
 pub use deltaring_connector::bridges::ipc_sidecar;
 pub use deltaring_connector::dblog;
@@ -92,16 +94,11 @@ pub use dialects::{
 #[cfg(feature = "mongodb")]
 pub use mongodb::{
     batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, canonical_id_to_json_value,
-    decode_bson_doc_extjson, decode_decimal128_bid, decode_mongo_docs_to_batch,
-    encode_bson_ordered_doc, encode_decimal128_bid, encode_extjson_doc, encode_mongo_bulk_op,
-    extjson_as_f64, extjson_as_i64, extract_canonical_id, extract_raw_bson_doc_array,
-    extract_raw_bson_doc_field, infer_mongo_arrow_schema, mongo_sink_capabilities,
-    mongo_source_capabilities, serve_mongo_sidecar_loop, validate_mongo_cdc_preflight,
-    validate_mongo_cdc_preflight_for_target, BsonArg, EncodedMongoWrite, InMemoryMongoBackend,
-    LiveMongoBackend, LiveMongoConfig, MongoBulkOp, MongoChangeOp, MongoChangeRecord,
-    MongoCollectionBackend, MongoCommandReply, MongoSchemaMode, MongoSidecarConnector,
-    MongoWireClient, MongoWireConfig, DECIMAL128_MAX_SIGNIFICAND, MAX_BSON_DEPTH,
-    MAX_BSON_DOC_BYTES, MAX_MONGO_MSG_BYTES, MONGO_LEDGER_COLLECTION, OP_MSG,
+    decode_mongo_docs_to_batch, extract_canonical_id, infer_mongo_arrow_schema,
+    mongo_sink_capabilities, mongo_source_capabilities, serve_mongo_sidecar_loop,
+    validate_mongo_cdc_preflight, validate_mongo_cdc_preflight_for_target, InMemoryMongoBackend,
+    MongoBulkOp, MongoChangeOp, MongoChangeRecord, MongoCollectionBackend, MongoSchemaMode,
+    MongoSidecarConnector, MONGO_LEDGER_COLLECTION,
 };
 
 #[cfg(feature = "mysql")]
@@ -181,7 +178,10 @@ pub use olap::{
     StarRocks2PcCommitter, StarRocksCommitReceipt, StarRocksTransport, StarRocksTxnState,
 };
 #[cfg(all(feature = "olap", feature = "mysql"))]
-pub use olap::{connect_fe_mysql_with_failover, MysqlOlapDdlExecutor, OlapParallelSource};
+pub use olap::{
+    connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, MysqlOlapDdlExecutor,
+    OlapParallelSource,
+};
 
 #[cfg(feature = "postgres")]
 pub use postgres::{

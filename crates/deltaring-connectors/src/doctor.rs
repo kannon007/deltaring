@@ -32,18 +32,18 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
             host, port, user, password, database, slot_name, publication, create_slot,
-            connect_timeout_ms, io_timeout_ms, ..
+            connect_timeout_ms, io_timeout_ms, tls, ..
         } => crate::doctor_db::check_pg_source(
             spec, host, *port, user, password.as_ref().map(|p| p.as_str()), database,
             slot_name.as_deref(), publication.as_deref(), *create_slot,
-            *connect_timeout_ms, *io_timeout_ms, &mut checks, &scrub,
+            *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), &mut checks, &scrub,
         ),
         #[cfg(feature = "mysql")]
         SourceConfig::Mysql {
-            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
         } => crate::doctor_db::check_mysql_source(
             spec, host, *port, user, password.as_ref().map(|p| p.as_str()), database.as_deref(),
-            *connect_timeout_ms, *io_timeout_ms, &mut checks, &scrub,
+            *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), &mut checks, &scrub,
         ),
         SourceConfig::Iceberg { path, s3, namespace, table, .. } => {
             if s3.is_some() {
@@ -134,10 +134,10 @@ fn check_sink(
     match &spec.sink {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
-            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, tls, ..
         } if *commit_mode == PgSinkCommitMode::Prepared2Pc => crate::doctor_db::check_pg_sink_2pc(
             host, *port, user, password.as_ref().map(|p| p.as_str()), database,
-            *connect_timeout_ms, *io_timeout_ms, checks,
+            *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks,
         ),
         SinkConfig::Iceberg { path, s3, .. } => {
             if s3.is_some() {

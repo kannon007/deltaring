@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use deltaring_connector::TlsConfigSpec;
 
 use crate::error::LakehouseError;
 use crate::http_sync::{HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
@@ -25,6 +26,7 @@ pub struct HttpStarRocksConfig {
     pub password: String,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl HttpStarRocksConfig {
@@ -44,6 +46,7 @@ impl HttpStarRocksConfig {
             password: password.into(),
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(30),
+            tls: None,
         }
     }
 
@@ -82,6 +85,7 @@ impl HttpStarRocksTransport {
             io_timeout: cfg.io_timeout,
             max_response_bytes: MAX_STARROCKS_HTTP_RESPONSE_BYTES,
             max_redirects: 4,
+            tls: cfg.tls.clone(),
         })?;
         let auth = HttpAuth::Basic { user: cfg.user.clone(), password: cfg.password.clone() };
         Ok(Self { cfg, endpoints, active_idx: 0, auth, http })

@@ -19,6 +19,7 @@ use crate::pg_wal::pg_types::{
 };
 use crate::pg_wal::pgoutput::{PgRelation, TupleField};
 use crate::pg_wal::toast_cache::CachedCol;
+use crate::pg_wal::tuple_text_builder::decode_text_rows_columnar;
 use crate::pg_wal::wire::{PgWalError, PG_EPOCH_UNIX_OFFSET_US};
 
 /// Single-row Arrow decode outcome carrying resolved raw columns and row-level parse fault flag.
@@ -247,7 +248,7 @@ fn nullable_schema_clone(schema: &SchemaRef) -> SchemaRef {
 }
 
 /// Decodes raw PostgreSQL text-format SQL `DataRow`s into a single [`DeltaBatch`] with
-/// CDC-identical type parsing and 1-bit `DlqErrorCode::ParseError` isolation.
+/// direct columnar Arrow builders and 1-bit `DlqErrorCode::ParseError` isolation.
 #[allow(clippy::too_many_arguments)]
 pub fn decode_text_rows_to_deltaring_batch(
     schema: &SchemaRef,
@@ -259,35 +260,9 @@ pub fn decode_text_rows_to_deltaring_batch(
     watermark_ts: i64,
     schema_ver: u32,
 ) -> Result<DeltaBatch, PgWalError> {
-    let dlq_schema = nullable_schema_clone(schema);
-    if rows.is_empty() {
-        let env = FrameEnvelope::new_data(pipeline_id, table_id, vnode_id, epoch_id, watermark_ts, schema_ver, 0);
-        return Ok(DeltaBatch::try_new(env, RecordBatch::new_empty(dlq_schema), None, None)?);
-    }
-    let mut batches = Vec::with_capacity(rows.len());
-    let mut dlq = LazyDlqBuilder::new(rows.len());
-    for (idx, row) in rows.iter().enumerate() {
-        let cached: Vec<CachedCol> = row
-            .iter()
-            .map(|c| match c {
-                None => CachedCol::Null,
-                Some(b) => CachedCol::Text(b.clone()),
-            })
-            .collect();
-        let decoded = decode_cached_cols_to_row(&dlq_schema, &cached)?;
-        if decoded.has_parse_error {
-            dlq.mark_dirty(idx, DlqErrorCode::ParseError);
-        }
-        batches.push(decoded.batch);
-    }
-    let payload = concat_batches(&dlq_schema, &batches)?;
-    let (dlq_mask, dlq_entries) = dlq.finish();
-    let env = FrameEnvelope::new_data(
-        pipeline_id, table_id, vnode_id, epoch_id, watermark_ts, schema_ver, payload.num_rows() as u32,
-    );
-    let mut qb = DeltaBatch::try_new(env, payload, dlq_mask, None)?;
-    qb.dlq_entries = dlq_entries;
-    Ok(qb)
+    decode_text_rows_columnar(
+        schema, rows, pipeline_id, table_id, vnode_id, epoch_id, watermark_ts, schema_ver,
+    )
 }
 
 /// Concatenates parse-fault rows into a `DeltaBatch` with every row marked dirty via

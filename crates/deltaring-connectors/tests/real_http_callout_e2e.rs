@@ -407,6 +407,7 @@ fn make_exec(
         max_response_bytes: DEFAULT_CALLOUT_MAX_RESPONSE_BYTES,
         batch_size: 64,
         max_in_flight_batches: max_in_flight,
+        tls: None,
     };
     let client = SyncHttpCalloutClient::new(hcfg).unwrap();
     Arc::new(SyncBatchCalloutExecutor::try_new(cfg, 64, Arc::new(HttpProvider(client)), cache).unwrap())

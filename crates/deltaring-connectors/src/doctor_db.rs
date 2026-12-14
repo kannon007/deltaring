@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
-use deltaring_connector::SinkConfig;
+use deltaring_connector::{SinkConfig, TlsConfigSpec};
 use deltaring_connector::{DoctorCheck, JobSpec};
 
 #[cfg(feature = "postgres")]
@@ -21,6 +21,7 @@ pub(crate) fn check_pg_source(
     create_slot: bool,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
 ) {
@@ -28,6 +29,7 @@ pub(crate) fn check_pg_source(
     cfg.auth_credential = password.map(str::to_string);
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.tls = tls.cloned();
     let mut client = match crate::postgres::PgQueryClient::connect(&cfg) {
         Ok(c) => {
             checks.push(DoctorCheck::pass("source.pg.connect", format!("connected to {host}:{port}/{database}")));
@@ -148,12 +150,14 @@ pub(crate) fn check_pg_sink_2pc(
     database: &str,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
     checks: &mut Vec<DoctorCheck>,
 ) {
     let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
     cfg.auth_credential = password.map(str::to_string);
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.tls = tls.cloned();
     if let Ok(mut c) = crate::postgres::PgQueryClient::connect(&cfg) {
         if let Ok(r) = c.query_rows("SHOW max_prepared_transactions") {
             let mpt: u64 = cell_str(&r.rows, 0, 0).and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -181,6 +185,7 @@ pub(crate) fn check_mysql_source(
     database: Option<&str>,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
 ) {
@@ -188,6 +193,7 @@ pub(crate) fn check_mysql_source(
     cfg.auth_credential = password.map(str::to_string);
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.tls = tls.cloned();
     let mut client = match crate::mysql::MysqlWireClient::connect(&cfg) {
         Ok(c) => {
             checks.push(DoctorCheck::pass("source.mysql.connect", format!("connected to {host}:{port}")));
@@ -278,6 +284,7 @@ pub(crate) fn check_clickhouse_sink(
         cfg.password.as_ref(),
         cfg.connect_timeout_ms,
         cfg.io_timeout_ms,
+        cfg.tls.as_ref(),
     ) {
         Ok(c) => c,
         Err(e) => {

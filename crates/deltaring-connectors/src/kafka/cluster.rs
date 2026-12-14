@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::thread;
 use std::time::Duration;
 
-use deltaring_connector::ConnectorError;
+use deltaring_connector::{ConnectorError, TlsConfigSpec};
 
 use super::record_batch::{decode_record_batches_v2, DecodedFetchPayload};
 use super::wire_proto::{
@@ -25,6 +25,7 @@ pub struct KafkaClusterConfig {
     pub sasl: Option<SaslAuthConfig>,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 pub struct KafkaClusterClient {
@@ -74,12 +75,13 @@ impl KafkaClusterClient {
             }
         }
         for addr in addrs {
-            match KafkaBrokerConn::connect(
+            match KafkaBrokerConn::connect_with_tls(
                 &addr,
                 &self.cfg.client_id,
                 self.cfg.connect_timeout,
                 self.cfg.io_timeout,
                 self.cfg.sasl.as_ref(),
+                self.cfg.tls.as_ref(),
             ) {
                 Ok(mut conn) => match conn.metadata_v4(topics) {
                     Ok(meta) => {
@@ -120,8 +122,9 @@ impl KafkaClusterClient {
         if !self.conns.contains_key(&node_id) {
             let addr = self.brokers.get(&node_id).map(BrokerNode::addr)
                 .ok_or_else(|| ConnectorError::Transport(format!("unknown Kafka broker node_id={node_id}")))?;
-            let conn = KafkaBrokerConn::connect(
-                &addr, &self.cfg.client_id, self.cfg.connect_timeout, self.cfg.io_timeout, self.cfg.sasl.as_ref(),
+            let conn = KafkaBrokerConn::connect_with_tls(
+                &addr, &self.cfg.client_id, self.cfg.connect_timeout, self.cfg.io_timeout,
+                self.cfg.sasl.as_ref(), self.cfg.tls.as_ref(),
             )?;
             self.conns.insert(node_id, conn);
         }
@@ -344,12 +347,13 @@ impl KafkaClusterClient {
             let node = found.ok_or_else(|| {
                 ConnectorError::Transport(format!("Kafka txn coordinator unavailable for '{transactional_id}'"))
             })?;
-            let conn = KafkaBrokerConn::connect(
+            let conn = KafkaBrokerConn::connect_with_tls(
                 &node.addr(),
                 &self.cfg.client_id,
                 self.cfg.connect_timeout,
                 self.cfg.io_timeout,
                 self.cfg.sasl.as_ref(),
+                self.cfg.tls.as_ref(),
             )?;
             self.coordinator_conns.insert(transactional_id.to_string(), conn);
         }

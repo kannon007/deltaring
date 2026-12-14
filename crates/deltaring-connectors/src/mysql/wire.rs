@@ -3,8 +3,9 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+use deltaring_connector::{TlsConfigSpec, TlsModeSpec};
 
 pub(crate) use super::auth_codec::{
     build_handshake_response41, caching_sha2_scramble, mysql_native_scramble, parse_column_def41,
@@ -12,15 +13,15 @@ pub(crate) use super::auth_codec::{
 };
 use super::gtid::MysqlGtidSet;
 use super::rsa_oaep::encrypt_caching_sha2_rsa;
-use crate::tcp_util::{
-    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
-};
+use crate::tcp_util::connect_sync_tcp;
+use crate::tls_transport::{BufferedTransport, SyncTransport};
 
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
 const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
 const CLIENT_LONG_FLAG: u32 = 0x0000_0004;
 const CLIENT_CONNECT_WITH_DB: u32 = 0x0000_0008;
 const CLIENT_PROTOCOL_41: u32 = 0x0000_0200;
+const CLIENT_SSL: u32 = 0x0000_0800;
 const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
 const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
@@ -56,29 +57,21 @@ pub struct MysqlClientConfig {
     pub allow_cleartext_auth: bool,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl MysqlClientConfig {
     pub fn new(host: impl Into<String>, port: u16, user: impl Into<String>, database: Option<String>) -> Self {
         Self {
-            host: host.into(),
-            port,
-            user: user.into(),
-            auth_credential: None,
-            database,
-            allow_cleartext_auth: false,
-            connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(30),
+            host: host.into(), port, user: user.into(), auth_credential: None, database,
+            allow_cleartext_auth: false, connect_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(30), tls: None,
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MysqlQueryColumn {
-    pub name: String,
-    pub col_type: u8,
-    pub flags: u16,
-}
+pub struct MysqlQueryColumn { pub name: String, pub col_type: u8, pub flags: u16 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MysqlQueryResult {
@@ -89,7 +82,7 @@ pub struct MysqlQueryResult {
 
 pub struct MysqlWireClient {
     cfg: MysqlClientConfig,
-    stream: TcpStream,
+    stream: BufferedTransport,
     server_version: String,
     server_caps: u32,
     closed: bool,
@@ -98,25 +91,50 @@ pub struct MysqlWireClient {
 
 impl MysqlWireClient {
     pub fn connect(cfg: &MysqlClientConfig) -> Result<Self, MysqlError> {
-        if cfg.connect_timeout.is_zero() {
-            return Err(MysqlError::Io("MySQL connect_timeout must be non-zero".into()));
+        if let Some(ref tls) = cfg.tls {
+            tls.validate_for_tcp("mysql", true)
+                .map_err(|e| MysqlError::Protocol(e.to_string()))?;
         }
-        let addr = (cfg.host.as_str(), cfg.port)
-            .to_socket_addrs()
-            .map_err(|e| MysqlError::Io(format!("resolve {}:{}: {e}", cfg.host, cfg.port)))?
-            .next()
-            .ok_or_else(|| MysqlError::Io("no socket addr resolved".into()))?;
-        let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
-            .map_err(|e| MysqlError::Io(format!("connect {addr}: {e}")))?;
-        configure_sync_tcp(
-            &stream, cfg.io_timeout, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
-        )
-        .map_err(|e| MysqlError::Io(format!("configure TCP failed: {e}")))?;
-        let mut client = Self {
-            cfg: cfg.clone(), stream, server_version: String::new(), server_caps: 0,
-            closed: false, ensured_ledgers: HashSet::new(),
+        let mut raw = connect_sync_tcp(&cfg.host, cfg.port, cfg.connect_timeout, cfg.io_timeout)
+            .map_err(|e| MysqlError::Io(format!("connect {}:{}: {e}", cfg.host, cfg.port)))?;
+        // Read HandshakeV10 unbuffered directly from raw TcpStream BEFORE any TLS upgrade.
+        let (seq, init) = read_packet_raw(&mut raw)?;
+        let hs = parse_handshake_v10(&init)?;
+        let has_plugin_auth = (hs.server_caps & CLIENT_PLUGIN_AUTH) != 0;
+        let mut flags = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG
+            | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION;
+        if has_plugin_auth { flags |= CLIENT_PLUGIN_AUTH; }
+        if cfg.database.is_some() { flags |= CLIENT_CONNECT_WITH_DB; }
+
+        let mut next_seq = seq.wrapping_add(1);
+        let transport = match cfg.tls.as_ref() {
+            Some(tls) if tls.mode.is_enabled() => {
+                if (hs.server_caps & CLIENT_SSL) != 0 {
+                    flags |= CLIENT_SSL;
+                    let mut ssl_req = [0u8; 32];
+                    ssl_req[0..4].copy_from_slice(&flags.to_le_bytes());
+                    ssl_req[4..8].copy_from_slice(&(MAX_MYSQL_PACKET_BYTES as u32).to_le_bytes());
+                    ssl_req[8] = 45u8; // utf8mb4
+                    write_packet_raw(&mut raw, next_seq, &ssl_req)?;
+                    next_seq = next_seq.wrapping_add(1);
+                    SyncTransport::plain(raw)
+                        .upgrade_tls(&cfg.host, tls)
+                        .map_err(|e| MysqlError::Io(format!("MySQL TLS handshake failed: {e}")))?
+                } else if tls.mode == TlsModeSpec::Prefer {
+                    SyncTransport::plain(raw)
+                } else {
+                    return Err(MysqlError::Protocol(
+                        "MySQL server does not advertise CLIENT_SSL while TLS is required".into(),
+                    ));
+                }
+            }
+            _ => SyncTransport::plain(raw),
         };
-        client.handshake(cfg)?;
+        let mut client = Self {
+            cfg: cfg.clone(), stream: BufferedTransport::new(transport), server_version: hs.server_version,
+            server_caps: hs.server_caps, closed: false, ensured_ledgers: HashSet::new(),
+        };
+        client.finish_handshake(cfg, flags, next_seq, has_plugin_auth, &hs.plugin_name, hs.seed)?;
         client.execute(
             "SET NAMES utf8mb4, time_zone = '+00:00', \
              sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))",
@@ -125,6 +143,7 @@ impl MysqlWireClient {
     }
 
     pub fn is_closed(&self) -> bool { self.closed }
+    pub fn is_tls(&self) -> bool { self.stream.is_tls() }
     pub fn server_version(&self) -> &str { &self.server_version }
     pub fn is_mariadb(&self) -> bool { self.server_version.to_ascii_lowercase().contains("mariadb") }
     pub fn config(&self) -> &MysqlClientConfig { &self.cfg }
@@ -160,15 +179,23 @@ impl MysqlWireClient {
                     return self.read_packet();
                 }
                 Some(0x04) => {
-                    // Request server's RSA public key (`0x02`) and encrypt under RSA-OAEP-SHA1.
-                    self.write_packet(rseq.wrapping_add(1), &[0x02])?;
-                    let (kseq, kpkt) = self.read_packet()?;
-                    if kpkt.first() == Some(&0xFF) {
-                        return Err(parse_err_packet(&kpkt));
+                    if self.stream.is_tls() {
+                        // Over an encrypted TLS transport, MySQL caching_sha2_password accepts NUL-terminated credential directly.
+                        let mut plain = Vec::with_capacity(cred.len() + 1);
+                        plain.extend_from_slice(cred.as_bytes());
+                        plain.push(0);
+                        self.write_packet(rseq.wrapping_add(1), &plain)?;
+                    } else {
+                        // Request server's RSA public key (`0x02`) and encrypt under RSA-OAEP-SHA1.
+                        self.write_packet(rseq.wrapping_add(1), &[0x02])?;
+                        let (kseq, kpkt) = self.read_packet()?;
+                        if kpkt.first() == Some(&0xFF) {
+                            return Err(parse_err_packet(&kpkt));
+                        }
+                        let pem = if kpkt.first() == Some(&0x01) { &kpkt[1..] } else { &kpkt[..] };
+                        let enc = encrypt_caching_sha2_rsa(cred, seed, pem)?;
+                        self.write_packet(kseq.wrapping_add(1), &enc)?;
                     }
-                    let pem = if kpkt.first() == Some(&0x01) { &kpkt[1..] } else { &kpkt[..] };
-                    let enc = encrypt_caching_sha2_rsa(cred, seed, pem)?;
-                    self.write_packet(kseq.wrapping_add(1), &enc)?;
                     let next = self.read_packet()?;
                     rseq = next.0;
                     rpkt = next.1;
@@ -179,32 +206,30 @@ impl MysqlWireClient {
         Ok((rseq, rpkt))
     }
 
-    fn handshake(&mut self, cfg: &MysqlClientConfig) -> Result<(), MysqlError> {
-        let (seq, init) = self.read_packet()?;
-        let hs = parse_handshake_v10(&init)?;
-        self.server_version = hs.server_version;
-        self.server_caps = hs.server_caps;
-        let has_plugin_auth = (hs.server_caps & CLIENT_PLUGIN_AUTH) != 0;
-        let use_sha2 = hs.plugin_name == "caching_sha2_password";
-
-        let mut flags = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41
-            | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION;
-        if has_plugin_auth { flags |= CLIENT_PLUGIN_AUTH; }
-        if cfg.database.is_some() { flags |= CLIENT_CONNECT_WITH_DB; }
+    fn finish_handshake(
+        &mut self,
+        cfg: &MysqlClientConfig,
+        flags: u32,
+        next_seq: u8,
+        has_plugin_auth: bool,
+        init_plugin: &str,
+        init_seed: Vec<u8>,
+    ) -> Result<(), MysqlError> {
+        let use_sha2 = init_plugin == "caching_sha2_password";
         let cred = cfg.auth_credential.as_deref().unwrap_or("");
         let (plugin_name, auth_resp) = if use_sha2 {
-            ("caching_sha2_password", caching_sha2_scramble(cred, &hs.seed))
+            ("caching_sha2_password", caching_sha2_scramble(cred, &init_seed))
         } else {
-            ("mysql_native_password", mysql_native_scramble(cred, &hs.seed))
+            ("mysql_native_password", mysql_native_scramble(cred, &init_seed))
         };
         let resp = build_handshake_response41(
             flags, MAX_MYSQL_PACKET_BYTES as u32, &cfg.user, &auth_resp,
             cfg.database.as_deref(), has_plugin_auth, plugin_name,
         );
-        self.write_packet(seq.wrapping_add(1), &resp)?;
+        self.write_packet(next_seq, &resp)?;
 
         let (mut rseq, mut rpkt) = self.read_packet()?;
-        let mut active_seed = hs.seed;
+        let mut active_seed = init_seed;
         let mut active_sha2 = use_sha2;
         if rpkt.first() == Some(&0xFE) && rpkt.len() > 1 {
             let nul = rpkt[1..].iter().position(|&b| b == 0).ok_or_else(|| MysqlError::Protocol("unterminated AuthSwitch plugin".into()))? + 1;
@@ -212,23 +237,15 @@ impl MysqlWireClient {
             let switch_data = &rpkt[nul + 1..];
             active_seed = switch_data.strip_suffix(&[0]).unwrap_or(switch_data).to_vec();
             let switch_reply = match plugin {
-                "mysql_native_password" => {
-                    active_sha2 = false;
-                    mysql_native_scramble(cred, &active_seed)
-                }
-                "caching_sha2_password" => {
-                    active_sha2 = true;
-                    caching_sha2_scramble(cred, &active_seed)
-                }
-                "mysql_clear_password" if cfg.allow_cleartext_auth => {
+                "mysql_native_password" => { active_sha2 = false; mysql_native_scramble(cred, &active_seed) }
+                "caching_sha2_password" => { active_sha2 = true; caching_sha2_scramble(cred, &active_seed) }
+                "mysql_clear_password" if cfg.allow_cleartext_auth || self.stream.is_tls() => {
                     active_sha2 = false;
                     let mut c = cred.as_bytes().to_vec();
                     c.push(0);
                     c
                 }
-                "mysql_clear_password" => {
-                    return Err(MysqlError::Protocol("refusing mysql_clear_password over unencrypted TCP".into()));
-                }
+                "mysql_clear_password" => return Err(MysqlError::Protocol("refusing mysql_clear_password over unencrypted TCP".into())),
                 other => return Err(MysqlError::Protocol(format!("unsupported MySQL auth plugin '{other}'"))),
             };
             self.write_packet(rseq.wrapping_add(1), &switch_reply)?;
@@ -326,50 +343,49 @@ impl MysqlWireClient {
         }
     }
 
-    pub fn write_packet(&mut self, mut seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
-        if payload.len() > MAX_MYSQL_PACKET_BYTES {
-            return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()));
-        }
-        let mut rem = payload;
-        loop {
-            let chunk_len = rem.len().min(0xFF_FFFF);
-            let hdr = [(chunk_len & 0xFF) as u8, ((chunk_len >> 8) & 0xFF) as u8, ((chunk_len >> 16) & 0xFF) as u8, seq_id];
-            if let Err(e) = self.stream.write_all(&hdr).and_then(|()| self.stream.write_all(&rem[..chunk_len])) {
-                self.closed = true;
-                return Err(MysqlError::Io(e.to_string()));
-            }
-            seq_id = seq_id.wrapping_add(1);
-            rem = &rem[chunk_len..];
-            if chunk_len < 0xFF_FFFF { break; }
-        }
-        self.stream.flush().map_err(|e| { self.closed = true; MysqlError::Io(e.to_string()) })
+    pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
+        write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; })
     }
 
     pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> {
-        let mut out = Vec::new();
-        let mut last_seq;
-        loop {
-            let mut hdr = [0u8; 4];
-            if let Err(e) = self.stream.read_exact(&mut hdr) {
-                self.closed = true;
-                return Err(MysqlError::Io(format!("read packet header: {e}")));
-            }
-            let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
-            last_seq = hdr[3];
-            if out.len() + len > MAX_MYSQL_PACKET_BYTES {
-                self.closed = true;
-                return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()));
-            }
-            let prev = out.len();
-            out.resize(prev + len, 0);
-            if len > 0 {
-                if let Err(e) = self.stream.read_exact(&mut out[prev..]) {
-                    self.closed = true;
-                    return Err(MysqlError::Io(format!("read packet body: {e}")));
-                }
-            }
-            if len < 0xFF_FFFF { break; }
-        }
-        Ok((last_seq, out))
+        read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; })
     }
+}
+
+fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
+    if payload.len() > MAX_MYSQL_PACKET_BYTES {
+        return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()));
+    }
+    let mut rem = payload;
+    loop {
+        let chunk_len = rem.len().min(0xFF_FFFF);
+        let hdr = [(chunk_len & 0xFF) as u8, ((chunk_len >> 8) & 0xFF) as u8, ((chunk_len >> 16) & 0xFF) as u8, seq_id];
+        stream.write_all(&hdr).and_then(|()| stream.write_all(&rem[..chunk_len]))
+            .map_err(|e| MysqlError::Io(e.to_string()))?;
+        seq_id = seq_id.wrapping_add(1);
+        rem = &rem[chunk_len..];
+        if chunk_len < 0xFF_FFFF { break; }
+    }
+    stream.flush().map_err(|e| MysqlError::Io(e.to_string()))
+}
+
+fn read_packet_raw<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), MysqlError> {
+    let mut out = Vec::new();
+    let mut last_seq;
+    loop {
+        let mut hdr = [0u8; 4];
+        stream.read_exact(&mut hdr).map_err(|e| MysqlError::Io(format!("read packet header: {e}")))?;
+        let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+        last_seq = hdr[3];
+        if out.len() + len > MAX_MYSQL_PACKET_BYTES {
+            return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()));
+        }
+        let prev = out.len();
+        out.resize(prev + len, 0);
+        if len > 0 {
+            stream.read_exact(&mut out[prev..]).map_err(|e| MysqlError::Io(format!("read packet body: {e}")))?;
+        }
+        if len < 0xFF_FFFF { break; }
+    }
+    Ok((last_seq, out))
 }

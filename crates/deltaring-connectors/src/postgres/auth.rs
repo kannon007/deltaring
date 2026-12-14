@@ -1,17 +1,66 @@
-//! Shared Pure Safe-Rust PostgreSQL v3 Startup Authentication (`postgres::auth`).
+//! Shared Pure Safe-Rust PostgreSQL v3 Transport (`SSLRequest` TLS upgrade) & Startup
+//! Authentication (`postgres::auth`).
 //!
-//! Implements zero-C-crypto `AuthenticationOk (0)`, `Cleartext (3)`, `MD5 (5)`, and
-//! `SASL / SCRAM-SHA-256 (10/11/12)` shared by both [`crate::postgres::PgQueryClient`] and
-//! [`crate::postgres::PgReplicationClient`].
+//! Implements `SSLRequest` (`0x04D2162F`) -> `rustls` upgrade + post-TLS 64 KiB `BufReader`
+//! and `AuthenticationOk (0)`, `Cleartext (3)`, `MD5 (5)`, and `SASL / SCRAM-SHA-256 (10/11/12)`
+//! shared by both [`crate::postgres::PgQueryClient`] and [`crate::postgres::PgReplicationClient`].
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+
+use deltaring_connector::TlsModeSpec;
 
 use crate::auth_crypto::{hex_lower, md5_digest};
+use crate::pg_wal::client::PgReplicationClientConfig;
 use crate::pg_wal::wire::PgWalError;
 use crate::scram::ScramSha256Client;
+use crate::tcp_util::connect_sync_tcp;
+use crate::tls_transport::{BufferedTransport, SyncTransport};
 
 const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const PG_SSL_REQUEST_CODE: i32 = 80_877_103; // 0x04D2_162F
+
+/// Connects TCP, performs optional `SSLRequest` -> `rustls` TLS upgrade strictly BEFORE attaching
+/// the 64 KiB [`BufferedTransport`], and returns the ready buffered transport.
+pub(crate) fn connect_pg_transport(cfg: &PgReplicationClientConfig) -> Result<BufferedTransport, PgWalError> {
+    if let Some(ref tls) = cfg.tls {
+        tls.validate_for_tcp("postgres", true)
+            .map_err(|e| PgWalError::Protocol(e.to_string()))?;
+    }
+    let mut raw = connect_sync_tcp(&cfg.host, cfg.port, cfg.connect_timeout, cfg.io_timeout)
+        .map_err(|e| PgWalError::Protocol(format!("TCP connect to {}:{} failed: {e}", cfg.host, cfg.port)))?;
+
+    let transport = match cfg.tls.as_ref() {
+        Some(tls) if tls.mode.is_enabled() => {
+            let mut req = [0u8; 8];
+            req[0..4].copy_from_slice(&8i32.to_be_bytes());
+            req[4..8].copy_from_slice(&PG_SSL_REQUEST_CODE.to_be_bytes());
+            raw.write_all(&req)
+                .and_then(|()| raw.flush())
+                .map_err(|e| PgWalError::Protocol(format!("PostgreSQL SSLRequest write failed: {e}")))?;
+            let mut reply = [0u8; 1];
+            raw.read_exact(&mut reply)
+                .map_err(|e| PgWalError::Protocol(format!("PostgreSQL SSLRequest reply failed: {e}")))?;
+            match reply[0] {
+                b'S' => SyncTransport::plain(raw)
+                    .upgrade_tls(&cfg.host, tls)
+                    .map_err(|e| PgWalError::Protocol(format!("PostgreSQL TLS handshake failed: {e}")))?,
+                b'N' if tls.mode == TlsModeSpec::Prefer => SyncTransport::plain(raw),
+                b'N' => {
+                    return Err(PgWalError::Protocol(
+                        "PostgreSQL server refused SSLRequest ('N') while TLS is required".into(),
+                    ))
+                }
+                other => {
+                    return Err(PgWalError::Protocol(format!(
+                        "unexpected PostgreSQL SSLRequest response byte 0x{other:02x}"
+                    )))
+                }
+            }
+        }
+        _ => SyncTransport::plain(raw),
+    };
+    Ok(BufferedTransport::new(transport))
+}
 
 /// Computes PostgreSQL `md5` wire password response:
 /// `"md5" || hex(md5(hex(md5(password || user)) || salt))`.
@@ -30,8 +79,8 @@ pub(crate) fn compute_pg_md5_password(user: &str, password: &str, salt: &[u8; 4]
 
 /// Drives the PostgreSQL v3 startup handshake (`'R'`, `'S'`, `'K'`, `'N'`, `'E'`, `'Z'`) through
 /// `ReadyForQuery` (`'Z'`) directly on `stream`, returning the backend `tx_status` byte.
-pub(crate) fn run_pg_startup_auth(
-    stream: &mut TcpStream,
+pub(crate) fn run_pg_startup_auth<S: Read + Write>(
+    stream: &mut S,
     user: &str,
     auth_credential: Option<&str>,
 ) -> Result<u8, PgWalError> {
@@ -144,7 +193,7 @@ pub(crate) fn run_pg_startup_auth(
     }
 }
 
-fn read_startup_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), PgWalError> {
+fn read_startup_frame<S: Read>(stream: &mut S) -> Result<(u8, Vec<u8>), PgWalError> {
     let mut hdr = [0u8; 5];
     stream
         .read_exact(&mut hdr)
@@ -166,7 +215,7 @@ fn read_startup_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), PgWalErro
     Ok((hdr[0], body))
 }
 
-fn send_startup_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Result<(), PgWalError> {
+fn send_startup_frame<S: Write>(stream: &mut S, tag: u8, payload: &[u8]) -> Result<(), PgWalError> {
     let len = i32::try_from(payload.len() + 4)
         .map_err(|_| PgWalError::Protocol("frontend auth frame too large".into()))?;
     let mut frame = Vec::with_capacity(1 + len as usize);
@@ -214,7 +263,6 @@ mod tests {
 
     #[test]
     fn pg_md5_password_matches_postgresql_spec() {
-        // Known PG MD5 composition: "md5" || hex(md5(hex(md5(password || user)) || salt))
         let inner = hex_lower(&md5_digest(b"secretpostgres"));
         assert_eq!(inner, "53f48b7c4b76a86ce72276c5755f217d");
         let got = compute_pg_md5_password("postgres", "secret", &[0x01, 0x02, 0x03, 0x04]);

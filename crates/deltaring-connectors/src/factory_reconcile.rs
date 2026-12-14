@@ -22,12 +22,13 @@ pub fn open_sink_as_batch_source(
     match cfg {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
-            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
             let mut pcfg = crate::postgres::PgReplicationClientConfig::new(host, *port, user, database);
             pcfg.auth_credential = password.as_ref().map(|p| p.as_str().to_string());
             pcfg.connect_timeout = Duration::from_millis((*connect_timeout_ms).max(100));
             pcfg.io_timeout = Duration::from_millis((*io_timeout_ms).max(100));
+            pcfg.tls = tls.clone();
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::postgres::PgCatalogSplitAdapter::new(client, pipeline_id, false)
@@ -41,12 +42,13 @@ pub fn open_sink_as_batch_source(
 
         #[cfg(feature = "mysql")]
         SinkConfig::Mysql {
-            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, ..
+            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
             let mut mcfg = crate::mysql::MysqlClientConfig::new(host, *port, user, database.clone());
             mcfg.auth_credential = password.as_ref().map(|p| p.as_str().to_string());
             mcfg.connect_timeout = Duration::from_millis((*connect_timeout_ms).max(100));
             mcfg.io_timeout = Duration::from_millis((*io_timeout_ms).max(100));
+            mcfg.tls = tls.clone();
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::mysql::MysqlCatalogSplitAdapter::new(client, pipeline_id, 1)
@@ -88,7 +90,7 @@ pub fn open_sink_as_batch_source(
             let client = crate::factory_m2::build_rest_client(
                 &c.uri, c.warehouse.as_deref(), c.prefix.as_deref(),
                 c.token.as_ref(), c.user.as_deref(), c.password.as_ref(),
-                c.connect_timeout_ms, c.io_timeout_ms,
+                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
             let backend = crate::factory_m2::build_rest_storage_backend(
                 c.s3.as_ref(), c.local_warehouse_dir.as_deref(), target_table,
@@ -127,22 +129,24 @@ pub fn open_sink_as_batch_source(
 
         #[cfg(all(feature = "olap", feature = "mysql"))]
         SinkConfig::Starrocks {
-            fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, ..
+            fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
         }
         | SinkConfig::Doris {
-            fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, ..
+            fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
             let Some(port) = fe_mysql_port else {
                 return Err(ConnectorError::PreflightRejected(
                     "StarRocks/Doris sink readback for reconcile requires sink.fe_mysql_port".into(),
                 ));
             };
-            let stripped = fe_http_addr.trim().strip_prefix("http://").unwrap_or_else(|| fe_http_addr.trim());
-            let host = stripped.split('/').next().unwrap_or(stripped).split(':').next().unwrap_or("127.0.0.1");
+            let host = crate::http_sync::parse_http_url(fe_http_addr)
+                .map(|u| u.host)
+                .unwrap_or_else(|_| "127.0.0.1".to_string());
             let mut mcfg = crate::mysql::MysqlClientConfig::new(host, *port, user, Some(database.clone()));
             mcfg.auth_credential = password.as_ref().map(|p| p.as_str().to_string());
             mcfg.connect_timeout = Duration::from_millis((*connect_timeout_ms).max(100));
             mcfg.io_timeout = Duration::from_millis((*io_timeout_ms).max(100));
+            mcfg.tls = tls.clone();
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             Ok(Box::new(crate::mysql::MysqlCatalogSplitAdapter::new(client, pipeline_id, 1)))
@@ -155,7 +159,8 @@ pub fn open_sink_as_batch_source(
         #[cfg(feature = "olap")]
         SinkConfig::Clickhouse(c) => {
             let client = crate::factory_m2::build_clickhouse_client(
-                &c.endpoints, &c.database, &c.user, c.password.as_ref(), c.connect_timeout_ms, c.io_timeout_ms,
+                &c.endpoints, &c.database, &c.user, c.password.as_ref(),
+                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
             let engine = crate::factory_m2::build_clickhouse_engine(c);
             let hidden: Vec<String> = engine.internal_column_names().into_iter().map(str::to_string).collect();

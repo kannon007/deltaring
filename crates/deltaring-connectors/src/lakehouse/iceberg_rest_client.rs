@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use deltaring_connector::TlsConfigSpec;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -22,6 +23,7 @@ pub struct IcebergRestClientConfig {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub max_commit_retries: usize,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl IcebergRestClientConfig {
@@ -34,6 +36,7 @@ impl IcebergRestClientConfig {
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(30),
             max_commit_retries: 4,
+            tls: None,
         }
     }
 }
@@ -73,6 +76,7 @@ impl IcebergRestClient {
         let http = SyncHttpClient::new(HttpClientConfig {
             connect_timeout: cfg.connect_timeout,
             io_timeout: cfg.io_timeout,
+            tls: cfg.tls.clone(),
             ..HttpClientConfig::default()
         })?;
         let mut client = Self {

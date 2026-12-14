@@ -191,8 +191,8 @@ harness = false
 required-features = ["dialects"]
 
 [[test]]
-name = "real_mongo7_sidecar_e2e"
-required-features = ["mongodb"]
+name = "real_tls_e2e"
+required-features = ["postgres", "mysql", "kafka", "lakehouse", "olap"]
 
 [[bench]]
 name = "connector_stage2_bench"

@@ -5,7 +5,8 @@
 //! Deletes (`content = 2`), and atomic CAS (`hard_link` / S3 `If-None-Match: *`).
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
@@ -86,6 +87,47 @@ pub(crate) struct WrittenPartitionedData {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn encode_and_put_partition(
+    backend: &dyn SyncObjectBackend,
+    trimmed_loc: &str,
+    field_ids: &[i32],
+    file_tag: &str,
+    float_encoding: ParquetFloatEncoding,
+    pi: usize,
+    tuple: Vec<PartitionValue>,
+    dir: String,
+    sub: RecordBatch,
+) -> Result<(ManifestEntryRecord, Vec<PartitionValue>, u64, u64, String), LakehouseError> {
+    let slice = [sub];
+    let (pbytes, pmeta) = export_batches_to_parquet_with_metadata(&slice, float_encoding, true)?
+        .ok_or_else(|| LakehouseError::InvalidInput("empty parquet".into()))?;
+    let ch = deterministic_hash64(&pbytes);
+    let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
+    let rel = if dir.is_empty() {
+        format!("data/{file_tag}_{pi:04}_{ch:016x}.parquet")
+    } else {
+        format!("data/{dir}/{file_tag}_{pi:04}_{ch:016x}.parquet")
+    };
+    backend.put(&rel, &pbytes)?;
+    let entry = ManifestEntryRecord {
+        status: 1, snapshot_id: None, sequence_number: None, file_sequence_number: None,
+        data_file: ManifestDataFile {
+            content: 0, file_path: format!("{trimmed_loc}/{rel}"), file_format: "PARQUET".into(),
+            record_count: slice[0].num_rows() as i64, file_size_in_bytes: pbytes.len() as i64,
+            column_sizes: (!stats.column_sizes.is_empty()).then_some(stats.column_sizes),
+            value_counts: (!stats.value_counts.is_empty()).then_some(stats.value_counts),
+            null_value_counts: (!stats.null_value_counts.is_empty()).then_some(stats.null_value_counts),
+            nan_value_counts: (!stats.nan_value_counts.is_empty()).then_some(stats.nan_value_counts),
+            lower_bounds: (!stats.lower_bounds.is_empty()).then_some(stats.lower_bounds),
+            upper_bounds: (!stats.upper_bounds.is_empty()).then_some(stats.upper_bounds),
+            key_metadata: None, split_offsets: (!stats.split_offsets.is_empty()).then_some(stats.split_offsets),
+            equality_ids: None, sort_order_id: Some(0),
+        },
+    };
+    Ok((entry, tuple, pbytes.len() as u64, ch, rel))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_partitioned_parquet_files(
     backend: &dyn SyncObjectBackend,
     trimmed_loc: &str,
@@ -97,47 +139,55 @@ pub(crate) fn write_partitioned_parquet_files(
     seed_mix: u64,
 ) -> Result<WrittenPartitionedData, LakehouseError> {
     let parts = split_batch_by_partition(combined, part_fields)?;
-    let mut mf_entries = Vec::with_capacity(parts.len());
-    let mut tuples = Vec::with_capacity(parts.len());
-    let mut written_rels = Vec::with_capacity(parts.len());
+    let n = parts.len();
+    let ordered = if n <= 1 {
+        parts
+            .into_iter()
+            .enumerate()
+            .map(|(pi, (tuple, dir, sub))| {
+                encode_and_put_partition(backend, trimmed_loc, field_ids, file_tag, float_encoding, pi, tuple, dir, sub)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        type PartInput = (Vec<PartitionValue>, String, RecordBatch);
+        type PartOutput = (ManifestEntryRecord, Vec<PartitionValue>, u64, u64, String);
+        let tasks: Mutex<Vec<Option<PartInput>>> =
+            Mutex::new(parts.into_iter().map(Some).collect());
+        let results: Mutex<Vec<Option<Result<PartOutput, LakehouseError>>>> =
+            Mutex::new((0..n).map(|_| None).collect());
+        let cursor = AtomicUsize::new(0);
+        let workers = n.min(8);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| loop {
+                    let pi = cursor.fetch_add(1, Ordering::Relaxed);
+                    if pi >= n { break; }
+                    let Some((tuple, dir, sub)) = tasks.lock().unwrap_or_else(|e| e.into_inner())[pi].take() else { continue };
+                    let res = encode_and_put_partition(
+                        backend, trimmed_loc, field_ids, file_tag, float_encoding, pi, tuple, dir, sub,
+                    );
+                    results.lock().unwrap_or_else(|e| e.into_inner())[pi] = Some(res);
+                });
+            }
+        });
+        results
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err(LakehouseError::Transport("missing partition upload result".into()))))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let (mut mf_entries, mut tuples, mut written_rels) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let (mut added_bytes, mut hash_mix) = (0u64, seed_mix);
     let mut first_data_rel = String::new();
-
-    for (pi, (tuple, dir, sub)) in parts.into_iter().enumerate() {
-        let slice = [sub];
-        let (pbytes, pmeta) = export_batches_to_parquet_with_metadata(&slice, float_encoding, true)?
-            .ok_or_else(|| LakehouseError::InvalidInput("empty parquet".into()))?;
-        let ch = deterministic_hash64(&pbytes);
+    for (pi, (entry, tuple, len, ch, rel)) in ordered.into_iter().enumerate() {
         hash_mix ^= ch.rotate_left((pi as u32) % 31);
-        let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
-        let rel = if dir.is_empty() {
-            format!("data/{file_tag}_{pi:04}_{ch:016x}.parquet")
-        } else {
-            format!("data/{dir}/{file_tag}_{pi:04}_{ch:016x}.parquet")
-        };
-        backend.put(&rel, &pbytes)?;
-        written_rels.push(rel.clone());
         if first_data_rel.is_empty() { first_data_rel = rel.clone(); }
-        added_bytes += pbytes.len() as u64;
+        written_rels.push(rel);
+        added_bytes += len;
         tuples.push(tuple.clone());
-        mf_entries.push((
-            ManifestEntryRecord {
-                status: 1, snapshot_id: None, sequence_number: None, file_sequence_number: None,
-                data_file: ManifestDataFile {
-                    content: 0, file_path: format!("{trimmed_loc}/{rel}"), file_format: "PARQUET".into(),
-                    record_count: slice[0].num_rows() as i64, file_size_in_bytes: pbytes.len() as i64,
-                    column_sizes: (!stats.column_sizes.is_empty()).then_some(stats.column_sizes),
-                    value_counts: (!stats.value_counts.is_empty()).then_some(stats.value_counts),
-                    null_value_counts: (!stats.null_value_counts.is_empty()).then_some(stats.null_value_counts),
-                    nan_value_counts: (!stats.nan_value_counts.is_empty()).then_some(stats.nan_value_counts),
-                    lower_bounds: (!stats.lower_bounds.is_empty()).then_some(stats.lower_bounds),
-                    upper_bounds: (!stats.upper_bounds.is_empty()).then_some(stats.upper_bounds),
-                    key_metadata: None, split_offsets: (!stats.split_offsets.is_empty()).then_some(stats.split_offsets),
-                    equality_ids: None, sort_order_id: Some(0),
-                },
-            },
-            tuple,
-        ));
+        mf_entries.push((entry, tuple));
     }
     Ok(WrittenPartitionedData { mf_entries, tuples, added_bytes, hash_mix, first_data_rel, written_rels })
 }

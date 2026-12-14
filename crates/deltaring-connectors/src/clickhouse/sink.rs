@@ -375,14 +375,13 @@ impl TransactionalTableSink for ClickHouseSink {
         let (_, batches) = self.prepared_batches.take().ok_or_else(|| {
             ConnectorError::Transport("ClickHouse staged batches missing; replay epoch".into())
         })?;
-        let mut total_rows = 0u64;
-        for (idx, rb) in batches.iter().enumerate() {
-            let dedup_tok = format!("{}_p{idx}", p.txn_label);
-            self.client.insert_arrow_stream(
-                &self.table_id.namespace, &self.table_id.name, rb, Some(&dedup_tok),
-            )?;
-            total_rows += rb.num_rows() as u64;
-        }
+        // Coalesce all staged epoch batches into 1 multi-batch ArrowStream HTTP POST per epoch.
+        let total_rows = self.client.insert_arrow_stream_batches(
+            &self.table_id.namespace,
+            &self.table_id.name,
+            &batches,
+            Some(&p.txn_label),
+        )?;
         Ok(SinkReceipt {
             sink_kind: "clickhouse",
             epoch_or_version: p.epoch_id,

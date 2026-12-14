@@ -5,6 +5,7 @@ use std::time::Duration;
 use deltaring_connector::{
     ConnectorError, DoctorCheck, KafkaSaslMechanism, ManagedBatchSource, ManagedTableSink,
     MultiplexedCdcStream, OpaqueCursor, RedactedString, SinkConfig, SourceConfig, TableSpec,
+    TlsConfigSpec,
 };
 
 use crate::formats::build_stream_codec;
@@ -34,7 +35,7 @@ fn source_runtime_cfg(
     let SourceConfig::Kafka {
         brokers, topics, client_id, start_offset, read_committed, sasl_mechanism, sasl_username,
         sasl_password, format, pk_columns, fetch_max_bytes, fetch_max_wait_ms,
-        metadata_refresh_ms, connect_timeout_ms, io_timeout_ms, ..
+        metadata_refresh_ms, connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else {
         return Err(ConnectorError::InvalidInput("expected SourceConfig::Kafka".into()));
     };
@@ -46,6 +47,7 @@ fn source_runtime_cfg(
             sasl: build_sasl(*sasl_mechanism, sasl_username.as_deref(), sasl_password.as_ref()),
             connect_timeout: Duration::from_millis((*connect_timeout_ms).max(100)),
             io_timeout: Duration::from_millis((*io_timeout_ms).max(100)),
+            tls: tls.clone(),
         },
         topics: topics.clone(),
         start_offset: *start_offset,
@@ -89,7 +91,7 @@ pub(crate) fn open_kafka_table_sink(
     let SinkConfig::Kafka {
         brokers, topic, client_id, compression, commit_mode, transactional_id,
         transaction_timeout_ms, sasl_mechanism, sasl_username, sasl_password, format,
-        key_columns, connect_timeout_ms, io_timeout_ms, ..
+        key_columns, connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else {
         return Err(ConnectorError::InvalidInput("expected SinkConfig::Kafka".into()));
     };
@@ -102,6 +104,7 @@ pub(crate) fn open_kafka_table_sink(
             sasl: build_sasl(*sasl_mechanism, sasl_username.as_deref(), sasl_password.as_ref()),
             connect_timeout: Duration::from_millis((*connect_timeout_ms).max(100)),
             io_timeout: Duration::from_millis((*io_timeout_ms).max(100)),
+            tls: tls.clone(),
         },
         topic: topic.clone(),
         compression: KafkaCompression::from(*compression),
@@ -121,11 +124,11 @@ pub(crate) fn check_kafka_source_doctor(
 ) {
     let SourceConfig::Kafka {
         brokers, topics, client_id, sasl_mechanism, sasl_username, sasl_password,
-        connect_timeout_ms, io_timeout_ms, ..
+        connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else { return };
     check_kafka_cluster(
         "source", brokers, topics, client_id, *sasl_mechanism, sasl_username.as_deref(),
-        sasl_password.as_ref(), *connect_timeout_ms, *io_timeout_ms, checks, scrub,
+        sasl_password.as_ref(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub,
     );
 }
 
@@ -136,12 +139,12 @@ pub(crate) fn check_kafka_sink_doctor(
 ) {
     let SinkConfig::Kafka {
         brokers, topic, client_id, sasl_mechanism, sasl_username, sasl_password,
-        connect_timeout_ms, io_timeout_ms, ..
+        connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else { return };
     check_kafka_cluster(
         "sink", brokers, std::slice::from_ref(topic), client_id, *sasl_mechanism,
         sasl_username.as_deref(), sasl_password.as_ref(), *connect_timeout_ms, *io_timeout_ms,
-        checks, scrub,
+        tls.as_ref(), checks, scrub,
     );
 }
 
@@ -156,6 +159,7 @@ fn check_kafka_cluster(
     sasl_password: Option<&RedactedString>,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    tls: Option<&TlsConfigSpec>,
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
 ) {
@@ -165,6 +169,7 @@ fn check_kafka_cluster(
         sasl: build_sasl(sasl_mechanism, sasl_username, sasl_password),
         connect_timeout: Duration::from_millis(connect_timeout_ms.max(100)),
         io_timeout: Duration::from_millis(io_timeout_ms.max(100)),
+        tls: tls.cloned(),
     };
     let mut client = KafkaClusterClient::new(cfg);
     match client.refresh_metadata(Some(topics)) {

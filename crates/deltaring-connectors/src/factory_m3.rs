@@ -11,7 +11,7 @@ use deltaring_connector::{
     ManagedBatchSource, ManagedTableSink, MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig,
     MssqlSinkConfig, MssqlSourceConfig, MultiplexedCdcStream, OpaqueCursor, OracleSinkConfig,
     OracleSourceConfig, SidecarLimitsConfig, SidecarSinkConfig, SidecarSourceConfig,
-    SinkCapabilities, SinkConfig, SourceCapabilities, SourceConfig, TableId,
+    SinkCapabilities, SinkConfig, SourceCapabilities, SourceConfig, TableId, TlsConfigSpec,
 };
 
 #[cfg(feature = "mongodb")]
@@ -85,6 +85,25 @@ pub fn build_mongo_sidecar_envs(
         envs.push(("DELTARING_MONGO_PASSWORD".into(), p.to_string()));
     }
     envs
+}
+
+/// Appends unified `DELTARING_MONGO_TLS_*` environment variables for `deltaring-mongo-sidecar`.
+#[cfg(feature = "mongodb")]
+pub fn append_mongo_tls_envs(envs: &mut Vec<(String, String)>, tls: Option<&TlsConfigSpec>) {
+    let Some(t) = tls else { return };
+    envs.push(("DELTARING_MONGO_TLS_MODE".into(), t.mode.as_str().to_string()));
+    if let Some(ref ca) = t.ca_cert_path {
+        envs.push(("DELTARING_MONGO_TLS_CA_CERT_PATH".into(), ca.to_string_lossy().into_owned()));
+    }
+    if let Some(ref cc) = t.client_cert_path {
+        envs.push(("DELTARING_MONGO_TLS_CLIENT_CERT_PATH".into(), cc.to_string_lossy().into_owned()));
+    }
+    if let Some(ref ck) = t.client_key_path {
+        envs.push(("DELTARING_MONGO_TLS_CLIENT_KEY_PATH".into(), ck.to_string_lossy().into_owned()));
+    }
+    if let Some(ref sn) = t.server_name {
+        envs.push(("DELTARING_MONGO_TLS_SERVER_NAME".into(), sn.clone()));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -206,12 +225,13 @@ fn sidecar_src_bridge(c: &SidecarSourceConfig, sink_table: TableId) -> IpcSideca
 #[cfg(feature = "mongodb")]
 fn open_mongo_source_connector(c: &MongoSourceConfig, resume: Option<&OpaqueCursor>) -> Result<crate::mongodb::MongoSidecarConnector, ConnectorError> {
     let bin = resolve_mongo_sidecar_bin(c.sidecar_bin.as_deref())?;
-    let envs = build_mongo_sidecar_envs(
+    let mut envs = build_mongo_sidecar_envs(
         &c.host, c.port, c.user.as_deref(), c.password.as_ref().map(|p| p.as_str()),
         &c.auth_source, &c.database, c.schema_mode, c.max_expanded_columns,
         c.full_document_update_lookup, c.connect_timeout_ms, c.io_timeout_ms,
         c.change_stream_max_await_ms,
     );
+    append_mongo_tls_envs(&mut envs, c.tls.as_ref());
     let limits = c.sidecar_limits.into_sidecar_limits(envs);
     Ok(crate::mongodb::MongoSidecarConnector::from_command_bounded(
         bin, Vec::new(), limits, TableId::new(&c.database, "_source"), c.full_document_update_lookup,
@@ -222,11 +242,12 @@ fn open_mongo_source_connector(c: &MongoSourceConfig, resume: Option<&OpaqueCurs
 #[cfg(feature = "mongodb")]
 fn open_mongo_sink_connector(c: &MongoSinkConfig, target_table: &TableId) -> Result<crate::mongodb::MongoSidecarConnector, ConnectorError> {
     let bin = resolve_mongo_sidecar_bin(c.sidecar_bin.as_deref())?;
-    let envs = build_mongo_sidecar_envs(
+    let mut envs = build_mongo_sidecar_envs(
         &c.host, c.port, c.user.as_deref(), c.password.as_ref().map(|p| p.as_str()),
         &c.auth_source, &c.database, c.schema_mode, c.max_expanded_columns,
         true, c.connect_timeout_ms, c.io_timeout_ms, 500,
     );
+    append_mongo_tls_envs(&mut envs, c.tls.as_ref());
     let limits = c.sidecar_limits.into_sidecar_limits(envs);
     Ok(crate::mongodb::MongoSidecarConnector::from_command_bounded(
         bin, Vec::new(), limits, target_table.clone(), true,

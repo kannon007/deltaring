@@ -7,39 +7,22 @@
 //! - Schema-free idempotent `bulkWrite` (`ReplaceOne` / partial `$set`+`$unset` `UpdateOne` / `DeleteOne`).
 
 pub mod backend;
-pub mod bson_codec;
-pub mod bson_decimal;
-mod bson_encode;
 pub mod bulk_write;
 pub mod doc_normalizer;
 pub mod id_codec;
-pub mod live_backend;
-mod live_backend_ops;
-pub mod wire_client;
 pub mod worker;
+
+/// Default MongoDB collection used by `deltaring-mongo-sidecar` to record idempotent epoch commits.
+pub const MONGO_LEDGER_COLLECTION: &str = "_deltaring_sink_commits";
 
 pub use backend::{
     InMemoryMongoBackend, MongoChangeOp, MongoChangeRecord, MongoCollectionBackend,
 };
-pub use bson_codec::{
-    decode_bson_doc_extjson, encode_bson_ordered_doc, encode_extjson_doc, extjson_as_f64,
-    extjson_as_i64, extract_raw_bson_doc_array, extract_raw_bson_doc_field, BsonArg,
-    MAX_BSON_DEPTH, MAX_BSON_DOC_BYTES,
-};
-pub use bson_decimal::{
-    decode_decimal128_bid, encode_decimal128_bid, DECIMAL128_EXP_BIAS, DECIMAL128_MAX_EXP,
-    DECIMAL128_MAX_SIGNIFICAND, DECIMAL128_MIN_EXP,
-};
-pub use bulk_write::{
-    batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, encode_mongo_bulk_op,
-    EncodedMongoWrite, MongoBulkOp,
-};
+pub use bulk_write::{batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, MongoBulkOp};
 pub use doc_normalizer::{
     canonical_id_to_json_value, decode_mongo_docs_to_batch, extract_canonical_id,
     infer_mongo_arrow_schema, MongoSchemaMode,
 };
-pub use live_backend::{LiveMongoBackend, LiveMongoConfig, MONGO_LEDGER_COLLECTION};
-pub use wire_client::{MongoCommandReply, MongoWireClient, MongoWireConfig, MAX_MONGO_MSG_BYTES, OP_MSG};
 use deltaring_connector::{
     preflight_validate_pipeline, CdcEvent, CommitGuarantee, ConnectorError, CursorFence,
     IpcSidecarBridge, MultiplexedCdcStream, NamespaceFilter, OpaqueCursor, PreparedToken, ReadMode,

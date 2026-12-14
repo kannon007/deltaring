@@ -200,6 +200,7 @@ mod imp {
             max_response_bytes: DEFAULT_CALLOUT_MAX_RESPONSE_BYTES,
             batch_size: cfg.batch_size,
             max_in_flight_batches: cfg.max_in_flight_batches,
+            tls: cfg.tls.clone(),
         };
         let client = SyncHttpCalloutClient::new(http_cfg)
             .map_err(|e| ConnectorError::InvalidInput(format!("callout HTTP config: {e}")))?;

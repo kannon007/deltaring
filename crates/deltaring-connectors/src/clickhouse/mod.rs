@@ -19,6 +19,7 @@ use arrow_cast::{cast_with_options, CastOptions};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
+use deltaring_connector::TlsConfigSpec;
 
 use crate::error::LakehouseError;
 use crate::http_sync::{
@@ -69,6 +70,7 @@ pub struct ClickHouseClientConfig {
     pub password: String,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl ClickHouseClientConfig {
@@ -80,6 +82,7 @@ impl ClickHouseClientConfig {
             password: String::new(),
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(30),
+            tls: None,
         }
     }
 }
@@ -116,6 +119,7 @@ impl ClickHouseHttpClient {
         let http = SyncHttpClient::new(HttpClientConfig {
             connect_timeout: cfg.connect_timeout,
             io_timeout: cfg.io_timeout,
+            tls: cfg.tls.clone(),
             ..HttpClientConfig::default()
         })?;
         Ok(Self {
@@ -208,40 +212,75 @@ impl ClickHouseHttpClient {
         batch: &RecordBatch,
         dedup_token: Option<&str>,
     ) -> Result<(), LakehouseError> {
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
-        let wire_batch = cast_batch_for_clickhouse_arrow(batch)?;
-        let cols_sql = wire_batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| format!("`{}`", f.name().replace('`', "``")))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let query = format!(
-            "INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream",
-            database.replace('`', "``"),
-            table.replace('`', "``")
-        );
-        let mut ipc_buf = Vec::new();
-        {
-            let mut writer = StreamWriter::try_new(&mut ipc_buf, wire_batch.schema().as_ref())
-                .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream encode init: {e}")))?;
-            writer
-                .write(&wire_batch)
-                .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream encode batch: {e}")))?;
-            writer
-                .finish()
-                .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream finish: {e}")))?;
-        }
-        let mut params = vec![("query", query.as_str())];
-        if let Some(tok) = dedup_token {
-            params.push(("insert_deduplicate", "1"));
-            params.push(("insert_deduplication_token", tok));
-        }
-        let _ = self.post_with_failover(&params, "application/octet-stream", &ipc_buf)?;
+        let _ = self.insert_arrow_stream_batches(database, table, std::slice::from_ref(batch), dedup_token)?;
         Ok(())
+    }
+
+    /// Coalesces multiple Arrow [`RecordBatch`]es into ONE multi-batch `FORMAT ArrowStream` IPC
+    /// HTTP POST per epoch (splitting only if wire schemas differ), returning total rows sent.
+    pub fn insert_arrow_stream_batches(
+        &mut self,
+        database: &str,
+        table: &str,
+        batches: &[RecordBatch],
+        dedup_token: Option<&str>,
+    ) -> Result<u64, LakehouseError> {
+        let mut wire_batches = Vec::with_capacity(batches.len());
+        let mut total_rows = 0u64;
+        for b in batches {
+            if b.num_rows() > 0 {
+                total_rows += b.num_rows() as u64;
+                wire_batches.push(cast_batch_for_clickhouse_arrow(b)?);
+            }
+        }
+        if wire_batches.is_empty() {
+            return Ok(0);
+        }
+        let mut group_idx = 0usize;
+        let mut start = 0usize;
+        while start < wire_batches.len() {
+            let schema = wire_batches[start].schema();
+            let mut end = start + 1;
+            while end < wire_batches.len() && wire_batches[end].schema() == schema {
+                end += 1;
+            }
+            let cols_sql = schema
+                .fields()
+                .iter()
+                .map(|f| format!("`{}`", f.name().replace('`', "``")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let query = format!(
+                "INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream",
+                database.replace('`', "``"),
+                table.replace('`', "``")
+            );
+            let mut ipc_buf = Vec::new();
+            {
+                let mut writer = StreamWriter::try_new(&mut ipc_buf, schema.as_ref())
+                    .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream encode init: {e}")))?;
+                for wb in &wire_batches[start..end] {
+                    writer
+                        .write(wb)
+                        .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream encode batch: {e}")))?;
+                }
+                writer
+                    .finish()
+                    .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream finish: {e}")))?;
+            }
+            let tok_owned = dedup_token.map(|t| {
+                if group_idx == 0 { t.to_string() } else { format!("{t}_s{group_idx}") }
+            });
+            let mut params = vec![("query", query.as_str())];
+            if let Some(ref tok) = tok_owned {
+                params.push(("insert_deduplicate", "1"));
+                params.push(("insert_deduplication_token", tok.as_str()));
+            }
+            let _ = self.post_with_failover(&params, "application/octet-stream", &ipc_buf)?;
+            start = end;
+            group_idx += 1;
+        }
+        Ok(total_rows)
     }
 
     /// Queries ClickHouse with `FORMAT ArrowStream`, normalizing `Utf8 -> Utf8View` & `Binary -> BinaryView`.

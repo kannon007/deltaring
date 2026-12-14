@@ -29,7 +29,7 @@ pub use olap_sink::{
 };
 pub use olap_source::extract_batch_date_days;
 #[cfg(feature = "mysql")]
-pub use olap_source::{connect_fe_mysql_with_failover, OlapParallelSource};
+pub use olap_source::{connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource};
 pub use starrocks::{
     starrocks_txn_label, BeginEpochOutcome, BeginTxnResponse, StarRocks2PcCommitter,
     StarRocksCommitReceipt, StarRocksTransport, StarRocksTxnState,

@@ -7,6 +7,8 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use deltaring_connector::TlsConfigSpec;
+
 use crate::error::LakehouseError;
 use crate::http_sync::{
     parse_http_url, uri_encode_component, uri_encode_path, HttpAuth, HttpClientConfig, HttpMethod,
@@ -19,7 +21,7 @@ use crate::lakehouse::storage::{normalize_rel_path, ObjectMetaInfo, SyncObjectBa
 /// Configuration for [`S3SyncBackend`].
 #[derive(Clone, Debug)]
 pub struct S3SyncConfig {
-    /// Plain HTTP S3 endpoint (e.g. `http://127.0.0.1:8333`).
+    /// HTTP or HTTPS S3 endpoint (e.g. `http://127.0.0.1:8333` or `https://s3.amazonaws.com`).
     pub endpoint: String,
     pub bucket: String,
     /// Optional key prefix inside the bucket (e.g. `warehouse/orders`).
@@ -31,6 +33,7 @@ pub struct S3SyncConfig {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub max_response_bytes: usize,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl S3SyncConfig {
@@ -46,7 +49,13 @@ impl S3SyncConfig {
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(30),
             max_response_bytes: crate::http_sync::DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+            tls: None,
         }
+    }
+
+    pub fn with_tls(mut self, tls: Option<TlsConfigSpec>) -> Self {
+        self.tls = tls;
+        self
     }
 
     pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self {
@@ -84,7 +93,8 @@ impl S3SyncBackend {
             return Err(LakehouseError::InvalidInput("S3 bucket must be non-empty".into()));
         }
         let parsed = parse_http_url(&cfg.endpoint)?;
-        let endpoint_base = format!("http://{}:{}", parsed.host, parsed.port);
+        // Omit default :80/:443 via host_header so ureq sends the exact Host signed by sign_s3_v4.
+        let endpoint_base = format!("{}://{}", parsed.scheme.as_str(), parsed.host_header);
         let norm_prefix = normalize_rel_path(&cfg.prefix)?;
         let root_uri = if norm_prefix.is_empty() {
             format!("s3://{}", cfg.bucket.trim())
@@ -96,6 +106,7 @@ impl S3SyncBackend {
             io_timeout: cfg.io_timeout,
             max_response_bytes: cfg.max_response_bytes,
             max_redirects: 4,
+            tls: cfg.tls.clone(),
         })?;
         Ok(Self {
             cfg,

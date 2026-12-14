@@ -164,6 +164,7 @@ exec /etc/kafka/docker/run"
                 sasl: sasl.clone(),
                 connect_timeout: Duration::from_secs(2),
                 io_timeout: Duration::from_secs(3),
+                tls: None,
             });
             if client.refresh_metadata(None).is_ok() {
                 return;
@@ -192,6 +193,7 @@ fn make_cluster_cfg(broker: &str, sasl: Option<SaslAuthConfig>) -> KafkaClusterC
         sasl,
         connect_timeout: Duration::from_secs(5),
         io_timeout: Duration::from_secs(10),
+        tls: None,
     }
 }
 

@@ -6,14 +6,13 @@
 //! [`crate::pg_wal::MultiTableWalMultiplexer`], and writes back 34-byte `'r'` `StandbyStatusUpdate` frames.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use crate::pg_wal::auth::{parse_pg_error_fields, run_pg_startup_auth};
+use deltaring_connector::TlsConfigSpec;
+
+use crate::pg_wal::auth::{connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth};
 use crate::pg_wal::wire::PgWalError;
-use crate::tcp_util::{
-    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
-};
+use crate::tls_transport::BufferedTransport;
 
 const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -66,6 +65,7 @@ pub struct PgReplicationClientConfig {
     pub auth_credential: Option<String>,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl PgReplicationClientConfig {
@@ -78,6 +78,7 @@ impl PgReplicationClientConfig {
             auth_credential: None,
             connect_timeout: Duration::from_secs(5),
             io_timeout: Duration::from_secs(10),
+            tls: None,
         }
     }
 }
@@ -92,36 +93,27 @@ pub struct IdentifySystemInfo {
     pub db_name: Option<String>,
 }
 
-/// Pure Safe Rust TCP client for PostgreSQL logical replication (`CopyBoth` streaming).
+/// Pure Safe Rust TCP/TLS client for PostgreSQL logical replication (`CopyBoth` streaming).
 pub struct PgReplicationClient {
-    stream: TcpStream,
+    stream: BufferedTransport,
     io_timeout: Duration,
     in_copy_both: bool,
     closed: bool,
 }
 
 impl PgReplicationClient {
-    /// Connects to PostgreSQL over TCP using `replication=database` startup parameters.
+    /// Connects to PostgreSQL over TCP/TLS using `replication=database` startup parameters.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
-        if cfg.connect_timeout.is_zero() {
-            return Err(PgWalError::Protocol("PostgreSQL connect_timeout must be non-zero".into()));
-        }
-        let addr = resolve_first_addr(&cfg.host, cfg.port)?;
-        let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
-            .map_err(|e| PgWalError::Protocol(format!("TCP connect to {addr} failed: {e}")))?;
-        configure_sync_tcp(
-            &stream,
-            cfg.io_timeout,
-            DEFAULT_TCP_KEEPALIVE_IDLE,
-            DEFAULT_TCP_KEEPALIVE_INTERVAL,
-        )
-        .map_err(|e| PgWalError::Protocol(format!("configure TCP failed: {e}")))?;
-
+        let stream = connect_pg_transport(cfg)?;
         let mut client = Self { stream, io_timeout: cfg.io_timeout, in_copy_both: false, closed: false };
         client.send_startup(cfg)?;
         client.finish_startup(&cfg.user, cfg.auth_credential.as_deref())?;
         Ok(client)
     }
+
+    /// Returns `true` if this replication connection is encrypted with `rustls` TLS.
+    #[inline]
+    pub fn is_tls(&self) -> bool { self.stream.is_tls() }
 
     /// Returns `true` if the connection was closed or poisoned by a framing/transport error.
     #[inline]
@@ -342,12 +334,15 @@ impl PgReplicationClient {
 
     fn read_backend_frame_maybe_timeout(&mut self) -> Result<Option<(u8, Vec<u8>)>, PgWalError> {
         let mut tag_buf = [0u8; 1];
-        match self.stream.read(&mut tag_buf) {
-            Ok(0) => return Err(self.poison_err("PostgreSQL closed replication connection (EOF)")),
-            Ok(1) => {}
-            Ok(_) => unreachable!(),
-            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
-            Err(e) => return Err(self.poison_err(format!("TCP read tag failed: {e}"))),
+        loop {
+            match self.stream.read(&mut tag_buf) {
+                Ok(0) => return Err(self.poison_err("PostgreSQL closed replication connection (EOF)")),
+                Ok(1) => break,
+                Ok(_) => unreachable!(),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
+                Err(e) => return Err(self.poison_err(format!("TCP read tag failed: {e}"))),
+            }
         }
         self.stream.set_read_timeout(Some(self.io_timeout))
             .map_err(|e| self.poison_err(format!("restore set_read_timeout failed: {e}")))?;
@@ -367,13 +362,6 @@ impl PgReplicationClient {
         }
         Ok(Some((tag_buf[0], body)))
     }
-}
-
-fn resolve_first_addr(host: &str, port: u16) -> Result<SocketAddr, PgWalError> {
-    (host, port).to_socket_addrs()
-        .map_err(|e| PgWalError::Protocol(format!("resolve {host}:{port} failed: {e}")))?
-        .next()
-        .ok_or_else(|| PgWalError::Protocol(format!("no socket addresses resolved for {host}:{port}")))
 }
 
 fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>, PgWalError> {

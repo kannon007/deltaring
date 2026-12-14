@@ -5,9 +5,11 @@
 
 use std::time::Duration;
 
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
+use deltaring_connector::TlsConfigSpec;
 use deltaring_connector::{
     ConnectorError, ManagedBatchSource, ManagedTableSink, MultiplexedCdcStream, OpaqueCursor,
-    SinkConfig, SourceConfig, TableId, TableSpec, TlsConfigSpec,
+    SinkConfig, SourceConfig, TableId, TableSpec,
 };
 
 #[cfg(feature = "postgres")]

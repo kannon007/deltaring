@@ -174,6 +174,7 @@ impl EphemeralMongo7 {
     fn client(&self) -> Client {
         let cfg = self.sidecar_cfg(&self.password);
         let (opts, _guard) = self.rt.block_on(build_client_options(&cfg)).expect("client options");
+        let _enter = self.rt.enter();
         Client::with_options(opts).expect("mongodb client")
     }
 

@@ -12,9 +12,10 @@ use std::time::Duration;
 use deltaring_connector::{ClickHouseEngineSpec, ClickHouseSinkConfig};
 #[cfg(feature = "lakehouse")]
 use deltaring_connector::S3EndpointSpec;
+#[cfg(any(feature = "lakehouse", feature = "olap"))]
+use deltaring_connector::TlsConfigSpec;
 use deltaring_connector::{
     ConnectorError, ManagedBatchSource, ManagedTableSink, SinkConfig, SourceConfig, TableId,
-    TlsConfigSpec,
 };
 
 #[cfg(feature = "lakehouse")]

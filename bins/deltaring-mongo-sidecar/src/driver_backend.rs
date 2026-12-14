@@ -32,15 +32,16 @@ use crate::extjson::{
 const DEFAULT_MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
 
 /// Production MongoDB backend built directly atop the official `mongodb = "=3.6.0"` driver.
+/// Field order matters: `cs_stream` and `client` drop BEFORE `rt` shuts down its reactor.
 pub struct OfficialMongoBackend {
-    rt: Runtime,
+    cs_stream: Option<ChangeStream<ChangeStreamEvent<Document>>>,
     client: Client,
+    rt: Runtime,
     cfg: SidecarMongoConfig,
     _pem_guard: TempPemGuard,
     replica_set_name: Option<String>,
     is_writable_primary: bool,
     max_bson_object_size: usize,
-    cs_stream: Option<ChangeStream<ChangeStreamEvent<Document>>>,
     cs_last_resume_token: Option<Vec<u8>>,
     cs_seek_after: Option<Vec<u8>>,
     cs_event_seq: u64,
@@ -61,8 +62,11 @@ impl OfficialMongoBackend {
         };
 
         let (opts, pem_guard) = rt.block_on(build_client_options(&cfg))?;
-        let client = Client::with_options(opts)
-            .map_err(|e| ConnectorError::Transport(scrub(format!("MongoDB client init failed: {e}"))))?;
+        let client = {
+            let _enter = rt.enter();
+            Client::with_options(opts)
+        }
+        .map_err(|e| ConnectorError::Transport(scrub(format!("MongoDB client init failed: {e}"))))?;
 
         let hello_timeout = cfg.io_timeout.max(cfg.connect_timeout);
         let hello = rt

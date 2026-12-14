@@ -18,6 +18,7 @@ use crate::bridges::sidecar_transport::{
 };
 use crate::bridges::DEFAULT_MAX_SIDECAR_FRAME_BYTES;
 use crate::job::endpoints::{de_u16_or_str, DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
+use crate::job::tls_config::{validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 use crate::schema_planner::DropColumnPolicy;
 
@@ -192,6 +193,7 @@ pub struct MongoSourceConfig {
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
     #[serde(default = "d_cs_await_ms")] pub change_stream_max_await_ms: u32,
     #[serde(default)] pub sidecar_limits: SidecarLimitsConfig,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 /// MongoDB Sink config (`kind: mongodb`, runs via standalone `deltaring-mongo-sidecar`).
@@ -213,6 +215,7 @@ pub struct MongoSinkConfig {
     #[serde(default)] pub drop_column_policy: DropPolicySpec,
     #[serde(default)] pub require_exact_once: bool,
     #[serde(default)] pub sidecar_limits: SidecarLimitsConfig,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 /// Generic Out-of-Process Arrow IPC Sidecar Source config (`kind: sidecar`).
@@ -263,6 +266,7 @@ pub(crate) fn validate_m3_source(src: &SourceConfig, sink: &SinkConfig, is_strea
             if is_streaming && !c.full_document_update_lookup && (c.schema_mode == MongoSchemaModeSpec::RawDocument || !matches!(sink, SinkConfig::Mongodb(_))) {
                 return Err(ConnectorError::PreflightRejected("source.mongodb CDC requires full_document_update_lookup=true for RawDocument mode or non-MongoDB sinks".into()));
             }
+            validate_opt_tls_tcp(c.tls.as_ref(), "source.mongodb", false)?;
             c.sidecar_limits.validate("source.mongodb")
         }
         SourceConfig::Sidecar(c) => {
@@ -282,6 +286,7 @@ pub(crate) fn validate_m3_sink(sink: &SinkConfig) -> Result<(), ConnectorError> 
             if c.host.trim().is_empty() || c.port == 0 || c.database.trim().is_empty() || c.max_expanded_columns == 0 || c.connect_timeout_ms == 0 || c.io_timeout_ms == 0 {
                 return Err(ConnectorError::InvalidInput("sink.mongodb requires host, port, database, max_expanded_columns > 0, and >0 timeouts".into()));
             }
+            validate_opt_tls_tcp(c.tls.as_ref(), "sink.mongodb", false)?;
             c.sidecar_limits.validate("sink.mongodb")
         }
         SinkConfig::Sidecar(c) => {

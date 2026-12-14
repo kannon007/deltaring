@@ -2,8 +2,8 @@
 //!
 //! - [`FingerprintMode::StatelessFullImage`]: zero-state `acc.wrapping_add(h)` / `wrapping_sub(h)`.
 //! - [`FingerprintMode::KeyTracked`]: stages `pk_bytes -> Option<u64>` mutations inside an epoch
-//!   in-memory overlay (`staged_key_hashes`) and flushes to `StateStore` ONLY on [`Self::commit_epoch`],
-//!   preventing crash-recovery tearing between `Fjall` and `manifest.json`.
+//!   in-memory overlay (`staged_keys`) and flushes per-vnode batches to `StateStore` ONLY on
+//!   [`Self::commit_epoch`], preventing crash-recovery tearing between `Fjall` and `manifest.json`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -74,10 +74,11 @@ impl std::fmt::Debug for FingerprintMode {
 }
 
 pub type StagedKeyDelta = Vec<(u16, Vec<u8>, Option<u64>)>;
-type StagedKeyMap = BTreeMap<(u16, Vec<u8>), Option<u64>>;
+type StagedKeyMap = BTreeMap<u16, BTreeMap<Vec<u8>, Option<u64>>>;
 
 pub struct VNodeFingerprintTracker {
     vnode_count: u32,
+    vnode_mask: Option<u64>,
     view_schema: SchemaRef,
     buckets: Vec<u64>,
     committed_buckets: Vec<u64>,
@@ -126,8 +127,10 @@ impl VNodeFingerprintTracker {
         let full_fields: Vec<SortField> =
             view_schema.fields().iter().map(|f| SortField::new(canonical_fingerprint_type(f))).collect();
         let n = vnode_count as usize;
+        let vnode_mask = vnode_count.is_power_of_two().then(|| u64::from(vnode_count - 1));
         Ok(Self {
             vnode_count,
+            vnode_mask,
             view_schema,
             buckets: vec![0u64; n],
             committed_buckets: vec![0u64; n],
@@ -143,7 +146,13 @@ impl VNodeFingerprintTracker {
     pub fn vnode_count(&self) -> u32 { self.vnode_count }
     pub fn buckets(&self) -> &[u64] { &self.buckets }
     pub fn staged_delta(&self) -> StagedKeyDelta {
-        self.staged_keys.iter().map(|((v, k), h)| (*v, k.clone(), *h)).collect()
+        let mut out = Vec::new();
+        for (&vnode, keys) in &self.staged_keys {
+            for (k, h) in keys {
+                out.push((vnode, k.clone(), *h));
+            }
+        }
+        out
     }
 
     pub fn restore_buckets(&mut self, saved: &[u64]) -> Result<(), ConnectorError> {
@@ -158,16 +167,22 @@ impl VNodeFingerprintTracker {
         Ok(())
     }
 
-    /// Atomically flushes staged `KeyTracked` row hashes into `StateStore` and seals `committed_buckets`.
+    /// Atomically flushes staged `KeyTracked` row hashes into `StateStore` (batched per vnode)
+    /// and seals `committed_buckets`.
     pub fn commit_epoch(&mut self) -> Result<&[u64], ConnectorError> {
         if let Some((store, operator_id, table_ord)) = self.mode.tracked_store() {
             let mut wrote = false;
-            for ((vnode, pk_bytes), val_opt) in std::mem::take(&mut self.staged_keys) {
-                let phys = encode_tracked_key(table_ord, &pk_bytes);
-                match val_opt {
-                    Some(h) => store.write_batch(vnode, operator_id, &[(&phys, Some(&h.to_le_bytes()))])?,
-                    None => store.write_batch(vnode, operator_id, &[(&phys, None)])?,
-                }
+            for (vnode, entries) in std::mem::take(&mut self.staged_keys) {
+                if entries.is_empty() { continue; }
+                let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
+                    .into_iter()
+                    .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, &pk_bytes), val_opt.map(u64::to_le_bytes)))
+                    .collect();
+                let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
+                    .iter()
+                    .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
+                    .collect();
+                store.write_batch(vnode, operator_id, &batch_refs)?;
                 wrote = true;
             }
             if wrote && table_ord.is_some() {
@@ -195,14 +210,25 @@ impl VNodeFingerprintTracker {
             .filter_map(|(i, (a, b))| (a != b).then_some(i as u16)).collect())
     }
 
+    #[inline]
+    fn vnode_from_hash(&self, hash: u64) -> u16 {
+        match self.vnode_mask {
+            Some(mask) => (hash & mask) as u16,
+            None => (hash % u64::from(self.vnode_count)) as u16,
+        }
+    }
+
+    #[inline]
     pub fn vnode_for_key(&self, key_bytes: &[u8]) -> u16 {
-        (deterministic_hash64(key_bytes) % u64::from(self.vnode_count)) as u16
+        self.vnode_from_hash(deterministic_hash64(key_bytes))
     }
 
     fn lookup_prior_hash(
         store: &dyn StateStore, operator_id: u16, table_ord: Option<u32>, staged: &StagedKeyMap, vnode: u16, pk_bytes: &[u8],
     ) -> Result<Option<u64>, ConnectorError> {
-        if let Some(entry) = staged.get(&(vnode, pk_bytes.to_vec())) { return Ok(*entry); }
+        if let Some(entry) = staged.get(&vnode).and_then(|m| m.get(pk_bytes)) {
+            return Ok(*entry);
+        }
         let phys = encode_tracked_key(table_ord, pk_bytes);
         if let Some(raw) = store.get(vnode, operator_id, &phys)? {
             if let Ok(arr) = <[u8; 8]>::try_from(raw.as_slice()) { return Ok(Some(u64::from_le_bytes(arr))); }
@@ -219,17 +245,21 @@ impl VNodeFingerprintTracker {
             .map(|(i, c)| canonicalize_hash_column(c, self.view_schema.field(i))).collect();
         let full_rows = self.full_converter.convert_columns(&norm_cols)?;
         let pk_cols: Vec<ArrayRef> = self.pk_indices.iter().map(|&i| Arc::clone(&norm_cols[i])).collect();
+        let has_pk_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
         let pk_rows = (!pk_cols.is_empty()).then(|| self.pk_converter.convert_columns(&pk_cols)).transpose()?;
+        let weights_slice = valid_weights.as_deref();
 
         for r in 0..rows {
-            if !pk_cols.is_empty() && pk_cols.iter().any(|c| c.is_null(r)) { continue; }
-            let weight = valid_weights.as_ref().map_or(1i32, |w| w[r]);
+            if has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r)) { continue; }
+            let weight = weights_slice.map_or(1i32, |w| w[r]);
             if weight == 0 { continue; }
-            let row_bytes = full_rows.row(r);
-            let pk_row = pk_rows.as_ref().map(|p| p.row(r));
-            let key_bytes = pk_row.as_ref().map_or(row_bytes.as_ref(), |pr| pr.as_ref());
-            let vnode = usize::from(self.vnode_for_key(key_bytes));
-            let mag = (i64::from(weight).unsigned_abs()).wrapping_mul(deterministic_hash64(row_bytes.as_ref()));
+            let row_hash = deterministic_hash64(full_rows.row(r).as_ref());
+            let key_hash = match pk_rows {
+                Some(ref pr) => deterministic_hash64(pr.row(r).as_ref()),
+                None => row_hash,
+            };
+            let vnode = usize::from(self.vnode_from_hash(key_hash));
+            let mag = i64::from(weight).unsigned_abs().wrapping_mul(row_hash);
             self.buckets[vnode] = if weight > 0 { self.buckets[vnode].wrapping_add(mag) } else { self.buckets[vnode].wrapping_sub(mag) };
         }
         Ok(())
@@ -248,11 +278,12 @@ impl VNodeFingerprintTracker {
         let norm_cols: Vec<ArrayRef> = view_batch.columns().iter().enumerate()
             .map(|(i, c)| canonicalize_hash_column(c, self.view_schema.field(i))).collect();
         let pk_cols: Vec<ArrayRef> = self.pk_indices.iter().map(|&i| Arc::clone(&norm_cols[i])).collect();
+        let has_pk_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
         let pk_rows = self.pk_converter.convert_columns(&pk_cols)?;
         let full_rows = self.full_converter.convert_columns(&norm_cols)?;
 
         for r in 0..batch.num_rows() {
-            if pk_cols.iter().any(|c| c.is_null(r)) { continue; }
+            if has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r)) { continue; }
             let pk_bytes = pk_rows.row(r);
             let vnode = self.vnode_for_key(pk_bytes.as_ref());
             let new_hash = deterministic_hash64(full_rows.row(r).as_ref());
@@ -260,7 +291,7 @@ impl VNodeFingerprintTracker {
                 self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_sub(old_hash);
             }
             self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_add(new_hash);
-            self.staged_keys.insert((vnode, pk_bytes.as_ref().to_vec()), Some(new_hash));
+            self.staged_keys.entry(vnode).or_default().insert(pk_bytes.as_ref().to_vec(), Some(new_hash));
         }
         Ok(())
     }
@@ -281,14 +312,15 @@ impl VNodeFingerprintTracker {
             let idx = schema.index_of(pk).map_err(|_| ConnectorError::InvalidInput(format!("delete batch missing pk '{pk}'")))?;
             pk_cols.push(canonicalize_hash_column(view_keys.column(idx), self.view_schema.field(self.pk_indices[k_i])));
         }
+        let has_pk_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
         let pk_rows = self.pk_converter.convert_columns(&pk_cols)?;
         for r in 0..key_batch.num_rows() {
-            if pk_cols.iter().any(|c| c.is_null(r)) { continue; }
+            if has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r)) { continue; }
             let pk_bytes = pk_rows.row(r);
             let vnode = self.vnode_for_key(pk_bytes.as_ref());
             if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref())? {
                 self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_sub(old_hash);
-                self.staged_keys.insert((vnode, pk_bytes.as_ref().to_vec()), None);
+                self.staged_keys.entry(vnode).or_default().insert(pk_bytes.as_ref().to_vec(), None);
             }
         }
         Ok(())

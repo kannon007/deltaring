@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::{DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
 use crate::job::kafka_spec::ColumnSpec;
+use crate::job::tls_config::{validate_opt_tls_http_url, validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 
 fn d_conn_ms() -> u64 { 5_000 }
@@ -33,7 +34,6 @@ fn d_compact_keep_snaps() -> usize { 5 }
 fn d_orphan_min_age_ms() -> u64 { 86_400_000 }
 fn d_identity() -> String { "identity".into() }
 
-/// Pure-sync S3 endpoint configuration shared by Iceberg, Iceberg REST, and Files endpoints.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct S3EndpointSpec {
@@ -46,6 +46,7 @@ pub struct S3EndpointSpec {
     #[serde(default)] pub session_token: Option<RedactedString>,
     #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 impl S3EndpointSpec {
@@ -56,7 +57,7 @@ impl S3EndpointSpec {
         if self.connect_timeout_ms == 0 || self.io_timeout_ms == 0 {
             return Err(ConnectorError::InvalidInput(format!("{ctx}.s3 timeouts must be > 0")));
         }
-        Ok(())
+        validate_opt_tls_http_url(self.tls.as_ref(), &format!("{ctx}.s3"), &self.endpoint)
     }
 
     pub fn push_secrets<'a>(&'a self, out: &mut Vec<&'a str>) {
@@ -93,6 +94,7 @@ pub struct IcebergRestSourceConfig {
     #[serde(default = "d_batch_size")] pub batch_size: usize,
     #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 /// Iceberg REST Catalog Sink config (`kind: iceberg_rest`).
@@ -114,6 +116,7 @@ pub struct IcebergRestSinkConfig {
     #[serde(default)] pub require_exact_once: bool,
     #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +187,7 @@ pub struct OlapSourceConfig {
     pub database: String,
     #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,7 +196,6 @@ pub enum ClickHouseEngineSpec {
     MergeTree, CollapsingMergeTree, VersionedCollapsingMergeTree, #[default] ReplacingMergeTree,
 }
 
-/// Native Pure Safe-Rust ClickHouse Source (`kind: clickhouse`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClickHouseSourceConfig {
@@ -204,9 +207,9 @@ pub struct ClickHouseSourceConfig {
     #[serde(default = "d_batch_size")] pub batch_size: usize,
     #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
-/// Native Pure Safe-Rust ClickHouse Sink (`kind: clickhouse`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClickHouseSinkConfig {
@@ -225,6 +228,7 @@ pub struct ClickHouseSinkConfig {
     #[serde(default)] pub require_exact_once: bool,
     #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
     #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+    #[serde(default)] pub tls: Option<TlsConfigSpec>,
 }
 
 /// Commercial C4 Iceberg Small-File Compaction & Optional Post-Commit Trigger config (`compact:`).
@@ -244,14 +248,10 @@ pub struct CompactJobConfig {
 impl Default for CompactJobConfig {
     fn default() -> Self {
         Self {
-            auto_trigger_small_files: None,
-            target_file_mb: d_compact_target_mb(),
-            small_file_mb: d_compact_small_mb(),
-            min_input_files: d_compact_min_files(),
-            sort_by: Vec::new(),
-            keep_snapshots: d_compact_keep_snaps(),
-            gc_orphans: false,
-            orphan_min_age_ms: d_orphan_min_age_ms(),
+            auto_trigger_small_files: None, target_file_mb: d_compact_target_mb(),
+            small_file_mb: d_compact_small_mb(), min_input_files: d_compact_min_files(),
+            sort_by: Vec::new(), keep_snapshots: d_compact_keep_snaps(),
+            gc_orphans: false, orphan_min_age_ms: d_orphan_min_age_ms(),
         }
     }
 }
@@ -259,9 +259,7 @@ impl Default for CompactJobConfig {
 impl CompactJobConfig {
     pub fn validate(&self) -> Result<(), ConnectorError> {
         if self.target_file_mb == 0 || self.small_file_mb == 0 || self.min_input_files == 0 || self.keep_snapshots == 0 {
-            return Err(ConnectorError::InvalidInput(
-                "compact target_file_mb, small_file_mb, min_input_files, and keep_snapshots must be >= 1".into(),
-            ));
+            return Err(ConnectorError::InvalidInput("compact target_file_mb, small_file_mb, min_input_files, and keep_snapshots must be >= 1".into()));
         }
         if self.auto_trigger_small_files == Some(0) {
             return Err(ConnectorError::InvalidInput("compact.auto_trigger_small_files must be >= 1".into()));
@@ -283,6 +281,7 @@ pub(crate) fn validate_m2_source(src: &SourceConfig, is_streaming: bool) -> Resu
                 return Err(ConnectorError::InvalidInput("iceberg_rest source requires non-empty uri and table".into()));
             }
             reject_stream("iceberg_rest")?;
+            validate_opt_tls_http_url(c.tls.as_ref(), "source.iceberg_rest", &c.uri)?;
             if let Some(ref s) = c.s3 { s.validate("source.iceberg_rest")?; }
             Ok(())
         }
@@ -298,12 +297,14 @@ pub(crate) fn validate_m2_source(src: &SourceConfig, is_streaming: bool) -> Resu
             if c.fe_mysql_addr.trim().is_empty() || c.database.trim().is_empty() {
                 return Err(ConnectorError::InvalidInput("starrocks/doris source requires fe_mysql_addr and database".into()));
             }
+            validate_opt_tls_tcp(c.tls.as_ref(), "source.olap", true)?;
             reject_stream("starrocks/doris")
         }
         SourceConfig::Clickhouse(c) => {
             if c.endpoints.is_empty() || c.database.trim().is_empty() {
                 return Err(ConnectorError::InvalidInput("clickhouse source requires non-empty endpoints and database".into()));
             }
+            for ep in &c.endpoints { validate_opt_tls_http_url(c.tls.as_ref(), "source.clickhouse", ep)?; }
             reject_stream("clickhouse")
         }
         _ => Ok(()),
@@ -314,9 +315,8 @@ pub(crate) fn validate_m2_sink(sink: &SinkConfig) -> Result<(), ConnectorError> 
     match sink {
         SinkConfig::Iceberg { s3: Some(s), .. } => s.validate("sink.iceberg"),
         SinkConfig::IcebergRest(c) => {
-            if c.uri.trim().is_empty() {
-                return Err(ConnectorError::InvalidInput("iceberg_rest sink requires non-empty uri".into()));
-            }
+            if c.uri.trim().is_empty() { return Err(ConnectorError::InvalidInput("iceberg_rest sink requires non-empty uri".into())); }
+            validate_opt_tls_http_url(c.tls.as_ref(), "sink.iceberg_rest", &c.uri)?;
             if let Some(ref s) = c.s3 { s.validate("sink.iceberg_rest")?; }
             Ok(())
         }
@@ -334,6 +334,7 @@ pub(crate) fn validate_m2_sink(sink: &SinkConfig) -> Result<(), ConnectorError> 
             if c.endpoints.is_empty() || c.database.trim().is_empty() || c.connect_timeout_ms == 0 || c.io_timeout_ms == 0 {
                 return Err(ConnectorError::InvalidInput("clickhouse sink requires non-empty endpoints, database, and >0 timeouts".into()));
             }
+            for ep in &c.endpoints { validate_opt_tls_http_url(c.tls.as_ref(), "sink.clickhouse", ep)?; }
             Ok(())
         }
         _ => Ok(()),
@@ -382,17 +383,9 @@ pub(crate) fn sink_capabilities_m2(cfg: &SinkConfig, _has_pk: bool) -> Option<Si
 
 pub(crate) fn target_table_m2(cfg: &SinkConfig, src: &TableId) -> Option<TableId> {
     match cfg {
-        SinkConfig::IcebergRest(c) => Some(TableId::new(
-            c.target_namespace.clone().unwrap_or_else(|| src.namespace.clone()),
-            c.table_name.clone().unwrap_or_else(|| src.name.clone()),
-        )),
-        SinkConfig::Files(c) => Some(TableId::new(
-            c.target_namespace.clone().unwrap_or_else(|| src.namespace.clone()),
-            c.table_name.clone().unwrap_or_else(|| src.name.clone()),
-        )),
-        SinkConfig::Clickhouse(c) => Some(TableId::new(
-            c.database.clone(), c.table_name.clone().unwrap_or_else(|| src.name.clone()),
-        )),
+        SinkConfig::IcebergRest(c) => Some(TableId::new(c.target_namespace.clone().unwrap_or_else(|| src.namespace.clone()), c.table_name.clone().unwrap_or_else(|| src.name.clone()))),
+        SinkConfig::Files(c) => Some(TableId::new(c.target_namespace.clone().unwrap_or_else(|| src.namespace.clone()), c.table_name.clone().unwrap_or_else(|| src.name.clone()))),
+        SinkConfig::Clickhouse(c) => Some(TableId::new(c.database.clone(), c.table_name.clone().unwrap_or_else(|| src.name.clone()))),
         _ => None,
     }
 }

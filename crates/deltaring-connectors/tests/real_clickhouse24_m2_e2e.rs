@@ -374,7 +374,7 @@ fn real_clickhouse24_collapsing_versioned_replacing_dedup_ddl_splits_and_reconci
             sign_column: "sign".into(), version_column: "_version".into(), is_deleted_column: "_is_deleted".into(),
             order_by: vec!["id".into()], non_replicated_deduplication_window: 1000,
             drop_column_policy: DropPolicySpec::KeepNullable, require_exact_once: false,
-            connect_timeout_ms: 5000, io_timeout_ms: 10000,
+            connect_timeout_ms: 5000, io_timeout_ms: 10000, tls: None,
         }),
         state: StateConfig {
             checkpoint_dir: tmp.path().join("doc_ckpt"), dlq_dir: None,

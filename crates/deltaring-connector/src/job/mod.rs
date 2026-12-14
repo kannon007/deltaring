@@ -8,15 +8,17 @@ pub mod config_m3;
 pub mod diff;
 pub mod doctor;
 pub mod endpoints;
+mod endpoints_common;
 pub mod endpoints_m2;
 pub mod endpoints_m3;
 pub mod env_expand;
+pub mod http_agent;
 pub mod kafka_spec;
 pub mod metrics_http;
 pub mod spec;
 pub mod status;
+pub mod tls_config;
 pub mod webhook;
-mod yaml_flow;
 pub mod yaml_strict;
 
 pub use config_ext::{ObservabilityConfig, ReconcileConfig};
@@ -46,6 +48,7 @@ pub use env_expand::{
     expand_env_in_value, parse_job_json_expanded, parse_job_yaml_expanded,
     parse_job_yaml_unexpanded, redact_secrets,
 };
+pub use http_agent::{build_ureq_agent, ring_crypto_provider};
 pub use kafka_spec::{
     columns_to_arrow_schema, parse_column_data_type, validate_kafka_sink, validate_kafka_source,
     validate_stream_format, ColumnSpec, KafkaCompressionSpec, KafkaSaslMechanism,
@@ -60,5 +63,6 @@ pub use status::{
     write_status_atomic, JobControlSignals, JobExitSummary, JobRunState, JobStatus,
     EXIT_CODE_CONFIG, EXIT_CODE_FATAL, EXIT_CODE_INTERRUPTED, EXIT_CODE_OK,
 };
+pub use tls_config::{TlsConfigSpec, TlsModeSpec};
 pub use webhook::{WebhookDispatcher, WebhookEventKind};
 pub use yaml_strict::parse_yaml_or_json;

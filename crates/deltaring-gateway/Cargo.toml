@@ -8,9 +8,6 @@ license.workspace = true
 [features]
 default = []
 async-callout = ["dep:tokio"]
-legacy-pgwire = []
-pg-server = ["legacy-pgwire", "dep:tokio"]
-flight = ["pg-server", "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:prost-types", "dep:futures", "dep:tokio", "dep:bytes"]
 
 [dependencies]
 deltaring-core.workspace = true
@@ -26,24 +23,6 @@ arrow-select.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
-arrow-flight = { workspace = true, optional = true }
-tonic = { workspace = true, optional = true }
-prost = { workspace = true, optional = true }
-prost-types = { workspace = true, optional = true }
-futures = { workspace = true, optional = true }
-bytes = { workspace = true, optional = true }
-
-[dev-dependencies]
-bytes.workspace = true
-futures.workspace = true
-
-[[test]]
-name = "gateway_fuzz_resilience"
-required-features = ["legacy-pgwire"]
-
-[[test]]
-name = "pgwire_flightsql_and_shuffle"
-required-features = ["flight"]
 
 [lints]
 workspace = true

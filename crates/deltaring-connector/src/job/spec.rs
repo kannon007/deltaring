@@ -14,6 +14,8 @@ pub use crate::job::endpoints::{DropPolicySpec, MysqlSinkCommitMode, PgSinkCommi
 use crate::job::endpoints_m2::{push_m2_secrets, validate_m2_sink, validate_m2_source, CompactJobConfig};
 use crate::job::endpoints_m3::{push_m3_secrets, validate_m3_sink, validate_m3_source};
 use crate::job::kafka_spec::{validate_kafka_sink, validate_kafka_source};
+pub use crate::job::tls_config::{TlsConfigSpec, TlsModeSpec};
+use crate::job::tls_config::{validate_opt_tls_http_url, validate_opt_tls_tcp};
 use crate::model::{ConnectorError, ReadMode, TableId, WriteMode};
 
 const INTERNAL_LEDGER_TABLE: &str = "_deltaring_sink_commits";
@@ -138,18 +140,12 @@ fn glob_match(pat: &str, text: &str) -> bool {
 #[serde(deny_unknown_fields)]
 pub struct WasmTransformConfig {
     pub path: PathBuf,
-    #[serde(default = "d_input_col")]
-    pub input_column: String,
-    #[serde(default = "d_output_col")]
-    pub output_column: String,
-    #[serde(default)]
-    pub input_columns: Vec<String>,
-    #[serde(default)]
-    pub output_columns: Vec<WasmV2ColumnConfig>,
-    #[serde(default = "d_wasm_mem_mb")]
-    pub max_memory_mb: u32,
-    #[serde(default)]
-    pub fuel_per_row: Option<u64>,
+    #[serde(default = "d_input_col")] pub input_column: String,
+    #[serde(default = "d_output_col")] pub output_column: String,
+    #[serde(default)] pub input_columns: Vec<String>,
+    #[serde(default)] pub output_columns: Vec<WasmV2ColumnConfig>,
+    #[serde(default = "d_wasm_mem_mb")] pub max_memory_mb: u32,
+    #[serde(default)] pub fuel_per_row: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,16 +165,11 @@ pub struct TransformSpec {
 #[serde(deny_unknown_fields)]
 pub struct StateConfig {
     pub checkpoint_dir: PathBuf,
-    #[serde(default)]
-    pub dlq_dir: Option<PathBuf>,
-    #[serde(default = "d_max_dlq_bytes")]
-    pub max_dlq_bytes: u64,
-    #[serde(default = "d_ckpt_ms")]
-    pub checkpoint_interval_ms: u64,
-    #[serde(default = "d_poll_ms")]
-    pub poll_interval_ms: u64,
-    #[serde(default)]
-    pub retention: StateRetentionConfig,
+    #[serde(default)] pub dlq_dir: Option<PathBuf>,
+    #[serde(default = "d_max_dlq_bytes")] pub max_dlq_bytes: u64,
+    #[serde(default = "d_ckpt_ms")] pub checkpoint_interval_ms: u64,
+    #[serde(default = "d_poll_ms")] pub poll_interval_ms: u64,
+    #[serde(default)] pub retention: StateRetentionConfig,
 }
 
 impl StateConfig {
@@ -251,26 +242,18 @@ impl LimitsConfig {
 pub struct JobSpec {
     pub version: u32,
     pub name: String,
-    #[serde(default)]
-    pub pipeline_id: Option<u32>,
+    #[serde(default)] pub pipeline_id: Option<u32>,
     pub read_mode: JobReadMode,
-    #[serde(default)]
-    pub write_mode: JobWriteMode,
+    #[serde(default)] pub write_mode: JobWriteMode,
     pub source: SourceConfig,
-    #[serde(default)]
-    pub tables: TablesFilter,
-    #[serde(default)]
-    pub transform: Option<TransformSpec>,
+    #[serde(default)] pub tables: TablesFilter,
+    #[serde(default)] pub transform: Option<TransformSpec>,
     pub sink: SinkConfig,
     pub state: StateConfig,
-    #[serde(default)]
-    pub limits: LimitsConfig,
-    #[serde(default)]
-    pub observability: ObservabilityConfig,
-    #[serde(default)]
-    pub reconcile: ReconcileConfig,
-    #[serde(default)]
-    pub compact: Option<CompactJobConfig>,
+    #[serde(default)] pub limits: LimitsConfig,
+    #[serde(default)] pub observability: ObservabilityConfig,
+    #[serde(default)] pub reconcile: ReconcileConfig,
+    #[serde(default)] pub compact: Option<CompactJobConfig>,
 }
 
 impl JobSpec {
@@ -341,28 +324,40 @@ impl JobSpec {
         self.state.retention.validate()?; self.limits.resource_guard.validate()?;
         if let Some(ref c) = self.compact { c.validate()?; }
         match &self.source {
-            SourceConfig::Postgres { slot_name, publication, connect_timeout_ms, io_timeout_ms, .. } => {
+            SourceConfig::Postgres { slot_name, publication, connect_timeout_ms, io_timeout_ms, tls, .. } => {
                 if *connect_timeout_ms == 0 || *io_timeout_ms == 0 { return Err(ConnectorError::InvalidInput("postgres source timeouts must be > 0".into())); }
                 if self.read_mode.is_streaming() && (slot_name.as_deref().unwrap_or("").is_empty() || publication.as_deref().unwrap_or("").is_empty()) {
                     return Err(ConnectorError::InvalidInput("postgres streaming requires non-empty slot_name and publication".into()));
                 }
+                validate_opt_tls_tcp(tls.as_ref(), "source.postgres", true)?;
             }
-            SourceConfig::Mysql { connect_timeout_ms, io_timeout_ms, .. } if *connect_timeout_ms == 0 || *io_timeout_ms == 0 => {
-                return Err(ConnectorError::InvalidInput("mysql source timeouts must be > 0".into()));
+            SourceConfig::Mysql { connect_timeout_ms, io_timeout_ms, tls, .. } => {
+                if *connect_timeout_ms == 0 || *io_timeout_ms == 0 { return Err(ConnectorError::InvalidInput("mysql source timeouts must be > 0".into())); }
+                validate_opt_tls_tcp(tls.as_ref(), "source.mysql", true)?;
             }
             SourceConfig::Iceberg { table, .. } => {
                 if table.trim().is_empty() { return Err(ConnectorError::InvalidInput("iceberg source 'table' must be non-empty".into())); }
                 if self.read_mode.is_streaming() { return Err(ConnectorError::PreflightRejected("iceberg source only supports full_snapshot and incremental_batch".into())); }
             }
-            SourceConfig::Kafka { brokers, topics, sasl_mechanism, sasl_username, format, fetch_max_bytes, connect_timeout_ms, io_timeout_ms, .. } => {
+            SourceConfig::Kafka { brokers, topics, sasl_mechanism, sasl_username, format, fetch_max_bytes, connect_timeout_ms, io_timeout_ms, tls, .. } => {
                 validate_kafka_source(brokers, topics, *sasl_mechanism, sasl_username.as_deref(), format, *fetch_max_bytes, *connect_timeout_ms, *io_timeout_ms)?;
+                validate_opt_tls_tcp(tls.as_ref(), "source.kafka", false)?;
             }
             _ => {}
         }
         validate_m2_source(&self.source, self.read_mode.is_streaming())?;
         validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming())?;
-        if let SinkConfig::Kafka { brokers, topic, commit_mode, transactional_id, sasl_mechanism, sasl_username, format, connect_timeout_ms, io_timeout_ms, .. } = &self.sink {
-            validate_kafka_sink(brokers, topic, *commit_mode, transactional_id.as_deref(), *sasl_mechanism, sasl_username.as_deref(), format, *connect_timeout_ms, *io_timeout_ms)?;
+        match &self.sink {
+            SinkConfig::Postgres { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.postgres", true)?,
+            SinkConfig::Mysql { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.mysql", true)?,
+            SinkConfig::Starrocks { fe_http_addr, tls, .. } | SinkConfig::Doris { fe_http_addr, tls, .. } => {
+                validate_opt_tls_http_url(tls.as_ref(), "sink.olap", fe_http_addr)?;
+            }
+            SinkConfig::Kafka { brokers, topic, commit_mode, transactional_id, sasl_mechanism, sasl_username, format, connect_timeout_ms, io_timeout_ms, tls, .. } => {
+                validate_kafka_sink(brokers, topic, *commit_mode, transactional_id.as_deref(), *sasl_mechanism, sasl_username.as_deref(), format, *connect_timeout_ms, *io_timeout_ms)?;
+                validate_opt_tls_tcp(tls.as_ref(), "sink.kafka", false)?;
+            }
+            _ => {}
         }
         validate_m2_sink(&self.sink)?;
         validate_m3_sink(&self.sink)?;

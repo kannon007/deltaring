@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["wasm-jit", "callout"]
+default = ["sql-compiler", "wasm-jit", "callout", "jemalloc"]
 wasm = ["deltaring-plan/wasm"]
 wasm-jit = ["wasm", "deltaring-wasm/jit", "deltaring-plan/wasm-jit"]
 callout = ["dep:deltaring-gateway"]

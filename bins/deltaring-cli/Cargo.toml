@@ -9,8 +9,12 @@ license.workspace = true
 name = "deltaring"
 path = "src/main.rs"
 
+[features]
+default = ["jemalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+
 [dependencies]
-deltaringd = { path = "../deltaringd", default-features = false, features = ["sql-compiler", "wasm-jit", "callout"] }
+deltaringd = { path = "../deltaringd" }
 deltaring-core.workspace = true
 deltaring-connector.workspace = true
 deltaring-connectors.workspace = true
@@ -20,6 +24,9 @@ deltaring-wasm = { workspace = true, features = ["jit"] }
 arrow-schema.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 arrow-array.workspace = true

@@ -253,7 +253,7 @@ fn mongo_src_cfg(mg: &EphemeralMongo7, bin: &str, update_lookup: bool) -> MongoS
         auth_source: "admin".into(), schema_mode: MongoSchemaModeSpec::ControlledFlatten,
         max_expanded_columns: 128, full_document_update_lookup: update_lookup,
         connect_timeout_ms: 5_000, io_timeout_ms: 10_000, change_stream_max_await_ms: 400,
-        sidecar_bin: Some(bin.to_string()), sidecar_limits: Default::default(),
+        sidecar_bin: Some(bin.to_string()), sidecar_limits: Default::default(), tls: None,
     }
 }
 
@@ -265,6 +265,7 @@ fn mongo_sink_cfg(mg: &EphemeralMongo7, bin: &str, table: Option<&str>) -> Mongo
         schema_mode: MongoSchemaModeSpec::ControlledFlatten, max_expanded_columns: 128,
         connect_timeout_ms: 5_000, io_timeout_ms: 10_000, drop_column_policy: DropPolicySpec::KeepNullable,
         require_exact_once: false, sidecar_bin: Some(bin.to_string()), sidecar_limits: Default::default(),
+        tls: None,
     }
 }
 
@@ -420,7 +421,7 @@ fn real_mongo7_sidecar_scram_splits_overflow_cdc_respawn_bulkwrite_doctor_and_re
         host: "127.0.0.1".into(), port: 1, user: "u".into(), password: None, database: "db".into(),
         target_namespace: None, table_name: None, commit_mode: Default::default(),
         drop_column_policy: DropPolicySpec::KeepNullable, require_exact_once: false,
-        connect_timeout_ms: 200, io_timeout_ms: 200,
+        connect_timeout_ms: 200, io_timeout_ms: 200, tls: None,
     };
     let pg_caps = deltaring_connector::sink_capabilities_for_config(&pg_sink_cfg, true);
     assert!(validate_mongo_cdc_preflight_for_target(

@@ -1,16 +1,19 @@
-//! Non-Blocking Pure-Rust Sync HTTP/1.1 Anomaly Webhook Dispatcher (Zero `tokio`, Zero TLS).
+//! Non-Blocking Pure-Rust Sync HTTP/HTTPS Keep-Alive Anomaly Webhook Dispatcher (Zero `tokio`).
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::Read;
 use std::sync::mpsc::{self, SyncSender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use ureq::Agent;
 
 use crate::job::config_ext::ObservabilityConfig;
+use crate::job::http_agent::build_ureq_agent;
 use crate::job::status::JobStatus;
+
+const MAX_DRAIN_RESPONSE_BYTES: u64 = 64 * 1024;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,8 +36,8 @@ struct WebhookPayload {
     ts_unix_ms: u64,
 }
 
-/// Bounded fire-and-forget webhook dispatcher with per-event cooldown so a dead alert
-/// receiver never blocks or crashes the sync loop.
+/// Bounded fire-and-forget webhook dispatcher with per-event cooldown and pooled HTTP/HTTPS
+/// Keep-Alive connections so a dead alert receiver never blocks or crashes the sync loop.
 pub struct WebhookDispatcher {
     tx: Option<SyncSender<WebhookPayload>>,
     handle: Option<JoinHandle<()>>,
@@ -50,17 +53,23 @@ impl WebhookDispatcher {
         let Some(ref raw_url) = cfg.webhook_url else {
             return Self::disabled();
         };
-        let Ok((host_port, path)) = parse_http_url(raw_url) else {
+        let url = raw_url.trim().to_string();
+        if !(url.starts_with("http://") && url.len() > 7)
+            && !(url.starts_with("https://") && url.len() > 8)
+        {
+            return Self::disabled();
+        }
+        let timeout = Duration::from_millis(cfg.webhook_timeout_ms.max(100));
+        let Ok(agent) = build_ureq_agent(cfg.tls.as_ref(), timeout, timeout, Some(timeout)) else {
             return Self::disabled();
         };
         let auth_header = cfg.webhook_auth_header.as_ref().map(|s| s.as_str().to_string());
-        let timeout = Duration::from_millis(cfg.webhook_timeout_ms.max(100));
         let (tx, rx) = mpsc::sync_channel::<WebhookPayload>(8);
         let handle = thread::Builder::new()
             .name("deltaring-webhook".into())
             .spawn(move || {
                 while let Ok(payload) = rx.recv() {
-                    let _ = post_json_once(&host_port, &path, auth_header.as_deref(), &payload, timeout);
+                    let _ = post_json_once(&agent, &url, auth_header.as_deref(), &payload);
                 }
             })
             .ok();
@@ -165,45 +174,104 @@ impl Drop for WebhookDispatcher {
     }
 }
 
-fn parse_http_url(url: &str) -> Result<(String, String), ()> {
-    let rest = url.trim().strip_prefix("http://").ok_or(())?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    if host_port.is_empty() {
-        return Err(());
-    }
-    let hp = if host_port.contains(':') { host_port.to_string() } else { format!("{host_port}:80") };
-    Ok((hp, path.to_string()))
-}
-
 fn post_json_once(
-    host_port: &str,
-    path: &str,
+    agent: &Agent,
+    url: &str,
     auth_header: Option<&str>,
     payload: &WebhookPayload,
-    timeout: Duration,
 ) -> Result<(), ()> {
     let body = serde_json::to_vec(payload).map_err(|_| ())?;
-    let addr = host_port.to_socket_addrs().map_err(|_| ())?.next().ok_or(())?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout).map_err(|_| ())?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let auth_line = match auth_header {
-        Some(h) if !h.trim().is_empty() => format!("Authorization: {}\r\n", h.trim()),
-        _ => String::new(),
-    };
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\n\
-         {auth_line}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    let mut wire = req.into_bytes();
-    wire.extend_from_slice(&body);
-    stream.write_all(&wire).map_err(|_| ())?;
-    stream.flush().map_err(|_| ())?;
+    let mut req = agent.post(url).header("Content-Type", "application/json");
+    if let Some(h) = auth_header {
+        let trimmed = h.trim();
+        if !trimmed.is_empty() {
+            req = req.header("Authorization", trimmed);
+        }
+    }
+    let resp = req.send(body.as_slice()).map_err(|_| ())?;
+    // Drain up to 64 KiB so ureq returns the Keep-Alive socket to the connection pool.
+    let mut reader = resp.into_body().into_reader().take(MAX_DRAIN_RESPONSE_BYTES);
     let mut sink = [0u8; 512];
-    let _ = stream.read(&mut sink);
+    while reader.read(&mut sink).unwrap_or(0) > 0 {}
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    use super::*;
+    use crate::job::tls_config::{TlsConfigSpec, TlsModeSpec};
+
+    #[test]
+    fn webhook_agent_supports_real_https_with_custom_ca_and_rejects_untrusted() {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_pem = certified.cert.pem();
+        let cert_der = CertificateDer::from(certified.cert.der().to_vec());
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+
+        let srv_cfg = Arc::new(
+            rustls::ServerConfig::builder_with_provider(crate::job::http_agent::ring_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert_der], key_der)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv_handle = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
+                let mut tls_stream = rustls::Stream::new(&mut conn, &mut sock);
+                let mut buf = [0u8; 2048];
+                if tls_stream.read(&mut buf).is_ok() {
+                    let _ = tls_stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                    let _ = tls_stream.flush();
+                }
+            }
+        });
+
+        // 1. Default agent without custom CA MUST reject self-signed server cert.
+        let untrusted_agent =
+            build_ureq_agent(None, Duration::from_secs(2), Duration::from_secs(2), Some(Duration::from_secs(2)))
+                .unwrap();
+        let url = format!("https://localhost:{port}/hook");
+        assert!(untrusted_agent.post(&url).send(b"{}".as_slice()).is_err());
+
+        // 2. Agent configured with custom CA MUST verify and succeed.
+        let tmp_dir = std::env::temp_dir().join(format!("deltaring_wh_ca_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let ca_path = tmp_dir.join("ca.pem");
+        std::fs::write(&ca_path, cert_pem.as_bytes()).unwrap();
+
+        let tls = TlsConfigSpec {
+            mode: TlsModeSpec::VerifyFull,
+            ca_cert_path: Some(ca_path.clone()),
+            ..Default::default()
+        };
+        let trusted_agent = build_ureq_agent(
+            Some(&tls),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let resp = trusted_agent.post(&url).send(b"{}".as_slice()).unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.into_body().read_to_string().unwrap(), "ok");
+
+        let _ = srv_handle.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }

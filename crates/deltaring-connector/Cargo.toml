@@ -21,10 +21,22 @@ arrow-schema.workspace = true
 arrow-select.workspace = true
 adbc_core.workspace = true
 bytes.workspace = true
+hashbrown.workspace = true
 parquet.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true
+webpki-roots.workspace = true
+yaml-rust2.workspace = true
 zstd.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [[test]]
 name = "real_ipc_sidecar_subprocess"

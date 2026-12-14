@@ -49,7 +49,6 @@ arrow-array = { version = "60.2", default-features = false, features = ["ffi"] }
 arrow-buffer = { version = "60.2", default-features = false }
 arrow-cast = { version = "60.2", default-features = false }
 arrow-data = { version = "60.2", default-features = false, features = ["ffi"] }
-arrow-flight = { version = "60.2", default-features = false, features = ["flight-sql"] }
 arrow-ipc = { version = "60.2", default-features = false, features = ["zstd"] }
 arrow-row = { version = "60.2", default-features = false }
 arrow-schema = { version = "60.2", default-features = false, features = ["ffi"] }
@@ -91,11 +90,41 @@ tikv-jemallocator = "0.7"
 # Phase-3 Wasmtime Sandbox (MSRV 1.85, native AOT base; Cranelift+WAT via deltaring-wasm/jit)
 wasmtime = { version = "34.0.2", default-features = false, features = ["runtime", "std"] }
 
-# Phase-4 Control Plane, Flight Mesh & ADBC (Strictly feature-isolated; zero tls-* on tonic)
+# Phase-4 Control Plane & ADBC
 prost-types = "0.14"
-tonic = "0.14.9"
 futures = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 adbc_core = "0.25"
+
+# Unified Rustls (ring backend only, zero aws-lc-rs/openssl-sys) & Sync Pooled HTTP/HTTPS
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+rustls-pemfile = "2"
+rustls-native-certs = "0.8"
+rustls-webpki = { version = "0.103", default-features = false, features = ["ring", "std"] }
+webpki-roots = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+
+# Hardware-Accelerated Crypto, CRC & Strict YAML 1.2
+sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha1", "u64_digit"] }
+rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
+subtle = "2"
+crc32c = "0.6"
+crc32fast = "1.5"
+base64 = "0.22"
+hex = "0.4"
+yaml-rust2 = { version = "0.13", default-features = false }
+
+# Real TLS E2E Test Certificates (dev-dependencies only)
+rcgen = { version = "=0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }
+
+# Official MongoDB Driver (STRICTLY isolated inside bins/deltaring-mongo-sidecar ONLY)
+mongodb = { version = "=3.6.0", default-features = false, features = ["compat-3-3-0", "rustls-tls", "dns-resolver", "bson-3"] }
+bson = { version = "3.1", features = ["serde", "serde_json-1"] }
 
 [profile.dev]
 # Keep file:line panic backtraces while slashing Windows MSVC .pdb bloat (~70-80% smaller target/).
@@ -111,10 +140,11 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# Edge static build profile targeting < 25 MB single binary red-line
-[profile.release-edge]
+# Maximum-speed unified release build profile
+[profile.release-max]
 inherits = "release"
 lto = "fat"
 codegen-units = 1
-strip = "symbols"
+opt-level = 3
 panic = "abort"
+strip = "symbols"

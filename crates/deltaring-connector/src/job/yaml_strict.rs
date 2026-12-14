@@ -1,249 +1,305 @@
-//! Zero-dependency `#![forbid(unsafe_code)]` strict YAML-1.2-subset & JSON block parser.
+//! Strict YAML-1.2-subset & JSON parser powered by `yaml-rust2::parser::Parser` (`MarkedEventReceiver`).
 //!
-//! Supports nested block maps/lists, multiline `|`/`|-`/`>`/`>-` scalars, flow `[...]`/`{...}`,
-//! and inline `#` comments (requiring preceding ASCII whitespace outside quotes). Rejects
-//! duplicate keys, tab indentation, anchors/aliases (`&`/`*`), and YAML tags (`!`).
+//! Enforces all 7 strict safety guards:
+//! 1. Rejects tab indentation.
+//! 2. Rejects duplicate mapping keys.
+//! 3. Rejects YAML anchors (`&anchor`).
+//! 4. Rejects YAML aliases (`*alias`).
+//! 5. Rejects explicit YAML tags (`!tag`).
+//! 6. Rejects multi-document / trailing documents.
+//! 7. Rejects non-string mapping keys + enforces max nesting depth `64` + strict YAML 1.2 Core scalars
+//!    (never coerces YAML 1.1 `yes`/`no`/`on`/`off` or leading-zero octals).
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
+use yaml_rust2::parser::{Event, MarkedEventReceiver, Parser};
+use yaml_rust2::scanner::{Marker, TScalarStyle};
 
-use crate::job::yaml_flow::{
-    parse_inline_value, parse_key, split_key_value, yaml_err, FlowParser,
-};
 use crate::model::ConnectorError;
 
-#[derive(Clone, Debug)]
-struct Line {
-    num: usize,
-    indent: usize,
-    text: String,
-    raw: String,
+const MAX_YAML_DEPTH: usize = 64;
+
+fn yaml_err(line: usize, msg: impl Into<String>) -> ConnectorError {
+    ConnectorError::InvalidInput(format!("job YAML line {line}: {}", msg.into()))
 }
 
-fn preprocess_lines(input: &str) -> Result<Vec<Line>, ConnectorError> {
-    let mut out = Vec::new();
-    for (idx, raw_line) in input.lines().enumerate() {
-        let num = idx + 1;
-        let raw = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let mut indent = 0usize;
-        for b in raw.bytes() {
-            match b {
-                b' ' => indent += 1,
-                b'\t' => return Err(yaml_err(num, "tab indentation is forbidden in strict YAML")),
-                _ => break,
+enum ContainerFrame {
+    Seq(Vec<Value>),
+    Map {
+        map: Map<String, Value>,
+        pending_key: Option<(String, usize)>,
+    },
+}
+
+struct StrictJsonBuilder {
+    stack: Vec<ContainerFrame>,
+    root: Option<Value>,
+    doc_count: usize,
+    err: Option<ConnectorError>,
+}
+
+impl StrictJsonBuilder {
+    fn new() -> Self {
+        Self { stack: Vec::new(), root: None, doc_count: 0, err: None }
+    }
+
+    fn fail(&mut self, line: usize, msg: impl Into<String>) {
+        if self.err.is_none() {
+            self.err = Some(yaml_err(line, msg));
+        }
+    }
+
+    fn expecting_map_key(&self) -> bool {
+        matches!(self.stack.last(), Some(ContainerFrame::Map { pending_key: None, .. }))
+    }
+
+    fn push_value(&mut self, val: Value, line: usize) {
+        match self.stack.last_mut() {
+            Some(ContainerFrame::Seq(items)) => items.push(val),
+            Some(ContainerFrame::Map { map, pending_key }) => {
+                let Some((key, key_line)) = pending_key.take() else {
+                    self.fail(line, "unexpected mapping value without key");
+                    return;
+                };
+                if map.contains_key(&key) {
+                    self.fail(key_line, format!("duplicate mapping key '{key}'"));
+                    return;
+                }
+                map.insert(key, val);
+            }
+            None => {
+                if self.root.is_some() {
+                    self.fail(line, "unexpected trailing YAML document/value");
+                    return;
+                }
+                self.root = Some(val);
             }
         }
-        let stripped = strip_inline_comment(&raw[indent..]);
-        out.push(Line { num, indent, text: stripped.trim_end().to_string(), raw: raw.to_string() });
     }
-    Ok(out)
 }
 
-/// Strips `# ...` ONLY at column 0 of trimmed content or when preceded by ASCII whitespace
-/// outside single/double quotes (never truncates URLs or passwords containing `#`).
-fn strip_inline_comment(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let (mut in_single, mut in_double, mut escaped) = (false, false, false);
-    for (i, &b) in bytes.iter().enumerate() {
-        if in_double {
-            if escaped { escaped = false; } else if b == b'\\' { escaped = true; } else if b == b'"' { in_double = false; }
-            continue;
+impl MarkedEventReceiver for StrictJsonBuilder {
+    fn on_event(&mut self, ev: Event, mark: Marker) {
+        if self.err.is_some() {
+            return;
         }
-        if in_single {
-            if b == b'\'' { in_single = false; }
-            continue;
-        }
-        match b {
-            b'"' => in_double = true,
-            b'\'' => in_single = true,
-            b'#' if i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t' => return &s[..i],
-            _ => {}
+        let line = mark.line().max(1);
+        match ev {
+            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Nothing => {}
+            Event::DocumentStart => {
+                self.doc_count += 1;
+                if self.doc_count > 1 {
+                    self.fail(line, "multi-document YAML streams are forbidden in strict YAML");
+                }
+            }
+            Event::Alias(_) => {
+                self.fail(line, "YAML aliases are unsupported in strict YAML");
+            }
+            Event::SequenceStart(anchor, tag) => {
+                if anchor != 0 {
+                    self.fail(line, "YAML anchors are unsupported in strict YAML");
+                } else if tag.is_some() {
+                    self.fail(line, "YAML tags are unsupported in strict YAML");
+                } else if self.expecting_map_key() {
+                    self.fail(line, "non-string sequence mapping keys are forbidden in strict YAML");
+                } else if self.stack.len() >= MAX_YAML_DEPTH {
+                    self.fail(line, format!("YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}"));
+                } else {
+                    self.stack.push(ContainerFrame::Seq(Vec::new()));
+                }
+            }
+            Event::MappingStart(anchor, tag) => {
+                if anchor != 0 {
+                    self.fail(line, "YAML anchors are unsupported in strict YAML");
+                } else if tag.is_some() {
+                    self.fail(line, "YAML tags are unsupported in strict YAML");
+                } else if self.expecting_map_key() {
+                    self.fail(line, "non-string mapping keys are forbidden in strict YAML");
+                } else if self.stack.len() >= MAX_YAML_DEPTH {
+                    self.fail(line, format!("YAML nesting depth exceeds maximum of {MAX_YAML_DEPTH}"));
+                } else {
+                    self.stack.push(ContainerFrame::Map { map: Map::new(), pending_key: None });
+                }
+            }
+            Event::SequenceEnd => match self.stack.pop() {
+                Some(ContainerFrame::Seq(items)) => self.push_value(Value::Array(items), line),
+                _ => self.fail(line, "mismatched sequence end"),
+            },
+            Event::MappingEnd => match self.stack.pop() {
+                Some(ContainerFrame::Map { map, pending_key: None }) => {
+                    self.push_value(Value::Object(map), line);
+                }
+                _ => self.fail(line, "mismatched or incomplete mapping end"),
+            },
+            Event::Scalar(raw, style, anchor, tag) => {
+                if anchor != 0 {
+                    self.fail(line, "YAML anchors are unsupported in strict YAML");
+                    return;
+                }
+                if tag.is_some() {
+                    self.fail(line, "YAML tags are unsupported in strict YAML");
+                    return;
+                }
+                if self.expecting_map_key() {
+                    let key = match style {
+                        TScalarStyle::Plain => match parse_unquoted_scalar(&raw) {
+                            Value::String(k) if !k.is_empty() => k,
+                            _ => {
+                                self.fail(
+                                    line,
+                                    format!("non-string mapping key '{raw}' is forbidden in strict YAML"),
+                                );
+                                return;
+                            }
+                        },
+                        _ => raw,
+                    };
+                    if let Some(ContainerFrame::Map { map, pending_key }) = self.stack.last_mut() {
+                        if map.contains_key(&key) {
+                            self.fail(line, format!("duplicate mapping key '{key}'"));
+                            return;
+                        }
+                        *pending_key = Some((key, line));
+                    }
+                } else {
+                    let val = match style {
+                        TScalarStyle::Plain => parse_unquoted_scalar(&raw),
+                        _ => Value::String(raw),
+                    };
+                    self.push_value(val, line);
+                }
+            }
         }
     }
-    s
+}
+
+/// Strict YAML 1.2 Core scalar parser (never coerces `yes`/`no`/`on`/`off` or leading-zero octals).
+fn parse_unquoted_scalar(s: &str) -> Value {
+    match s {
+        "" | "null" | "Null" | "NULL" | "~" => return Value::Null,
+        "true" | "True" | "TRUE" => return Value::Bool(true),
+        "false" | "False" | "FALSE" => return Value::Bool(false),
+        _ => {}
+    }
+    let body = s.strip_prefix('-').or_else(|| s.strip_prefix('+')).unwrap_or(s);
+    if !body.is_empty()
+        && body.bytes().all(|b| b.is_ascii_digit())
+        && (body.len() == 1 || !body.starts_with('0'))
+    {
+        if let Ok(n) = s.parse::<i64>() {
+            return Value::Number(Number::from(n));
+        }
+        if !s.starts_with('-') {
+            if let Ok(u) = s.parse::<u64>() {
+                return Value::Number(Number::from(u));
+            }
+        }
+    }
+    if (s.contains('.') || s.contains('e') || s.contains('E'))
+        && s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E'))
+    {
+        if let Ok(f) = s.parse::<f64>() {
+            if f.is_finite() {
+                if let Some(num) = Number::from_f64(f) {
+                    return Value::Number(num);
+                }
+            }
+        }
+    }
+    Value::String(s.to_string())
 }
 
 /// Parses strict YAML 1.2 subset (or JSON) into a `serde_json::Value`.
 pub fn parse_yaml_or_json(input: &str) -> Result<Value, ConnectorError> {
     let input = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let lines = preprocess_lines(input)?;
-    let mut pos = 0usize;
-    skip_blank(&lines, &mut pos);
-    if pos >= lines.len() {
+    let mut has_content = false;
+    for (idx, raw_line) in input.lines().enumerate() {
+        let line_no = idx + 1;
+        for b in raw_line.bytes() {
+            match b {
+                b' ' => {}
+                b'\t' => return Err(yaml_err(line_no, "tab indentation is forbidden in strict YAML")),
+                _ => break,
+            }
+        }
+        let t = raw_line.trim();
+        if !t.is_empty() && !t.starts_with('#') && t != "---" && t != "..." {
+            has_content = true;
+        }
+    }
+    if !has_content {
         return Err(yaml_err(1, "empty job specification"));
     }
-    if lines[pos].text.starts_with('{') || lines[pos].text.starts_with('[') {
-        let joined = lines[pos..]
-            .iter()
-            .filter(|l| !l.text.is_empty())
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut fp = FlowParser::new(&joined, lines[pos].num);
-        let v = fp.parse_value()?;
-        fp.skip_ws();
-        if !fp.is_eof() {
-            return Err(yaml_err(fp.line, "unexpected trailing content after JSON/flow root"));
+
+    let mut parser = Parser::new_from_str(input);
+    let mut builder = StrictJsonBuilder::new();
+    loop {
+        let (ev, mark) = parser.next_token().map_err(|e| {
+            yaml_err(e.marker().line().max(1), e.info().to_string())
+        })?;
+        let is_end = ev == Event::StreamEnd;
+        builder.on_event(ev, mark);
+        if let Some(err) = builder.err.take() {
+            return Err(err);
         }
-        Ok(v)
-    } else {
-        let min_indent = lines[pos].indent;
-        let v = parse_block(&lines, &mut pos, min_indent)?;
-        skip_blank(&lines, &mut pos);
-        if pos < lines.len() {
-            return Err(yaml_err(lines[pos].num, format!("unexpected trailing line '{}'", lines[pos].text)));
+        if is_end {
+            break;
         }
-        Ok(v)
     }
+    if !builder.stack.is_empty() {
+        return Err(yaml_err(1, "unterminated YAML container"));
+    }
+    builder.root.ok_or_else(|| yaml_err(1, "empty job specification"))
 }
 
-fn skip_blank(lines: &[Line], pos: &mut usize) {
-    while *pos < lines.len() {
-        let t = lines[*pos].text.as_str();
-        if t.is_empty() || t == "---" || t == "..." { *pos += 1; } else { break; }
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn is_seq_item(t: &str) -> bool { t == "-" || t.starts_with("- ") }
-fn is_block_scalar_header(s: &str) -> bool { matches!(s, "|" | "|-" | "|+" | ">" | ">-" | ">+") }
+    #[test]
+    fn strict_yaml_enforces_all_seven_guards_and_core_scalars() {
+        // 1. Tab indentation rejected
+        assert!(parse_yaml_or_json("a:\n\tb: 1\n").is_err());
+        // 2. Duplicate mapping keys rejected
+        assert!(parse_yaml_or_json("a: 1\na: 2\n").is_err());
+        assert!(parse_yaml_or_json("{\"a\":1,\"a\":2}").is_err());
+        // 3. Anchors rejected
+        assert!(parse_yaml_or_json("a: &x 1\n").is_err());
+        assert!(parse_yaml_or_json("a: &x\n  k: v\n").is_err());
+        // 4. Aliases rejected
+        assert!(parse_yaml_or_json("a: *x\n").is_err());
+        // 5. Explicit tags rejected
+        assert!(parse_yaml_or_json("a: !!str 123\n").is_err());
+        assert!(parse_yaml_or_json("a: !custom foo\n").is_err());
+        // 6. Multi-doc / empty rejected
+        assert!(parse_yaml_or_json("a: 1\n---\nb: 2\n").is_err());
+        assert!(parse_yaml_or_json("   \n# comment\n---\n").is_err());
+        // 7. Non-string mapping keys rejected
+        assert!(parse_yaml_or_json("123: foo\n").is_err());
+        assert!(parse_yaml_or_json("true: foo\n").is_err());
+        assert!(parse_yaml_or_json("[1, 2]: foo\n").is_err());
+        // Depth > 64 rejected
+        let deep = format!("{}{}", "[".repeat(65), "]".repeat(65));
+        assert!(parse_yaml_or_json(&deep).is_err());
 
-fn parse_block(lines: &[Line], pos: &mut usize, expected_indent: usize) -> Result<Value, ConnectorError> {
-    skip_blank(lines, pos);
-    if *pos >= lines.len() || lines[*pos].indent < expected_indent { return Ok(Value::Null); }
-    let line = &lines[*pos];
-    if line.indent > expected_indent {
-        return Err(yaml_err(line.num, format!("unexpected indentation {} (expected {expected_indent})", line.indent)));
-    }
-    if is_seq_item(&line.text) { parse_block_seq(lines, pos, expected_indent) }
-    else if split_key_value(&line.text).is_some() { parse_block_map(lines, pos, expected_indent) }
-    else {
-        let (text, num) = (line.text.clone(), line.num);
-        *pos += 1;
-        parse_inline_value(&text, num)
-    }
-}
+        // YAML 1.2 Core scalars: yes/no/on/off & leading-zero stay strings; compact JSON works
+        let v = parse_yaml_or_json(
+            "a: yes\nb: no\nc: on\nd: off\ne: 0755\nf: abc#123\ng: true\nh: null\ni: 42\nj: 3.5\n\"123\": ok\n",
+        )
+        .unwrap();
+        assert_eq!(v["a"], Value::String("yes".into()));
+        assert_eq!(v["b"], Value::String("no".into()));
+        assert_eq!(v["c"], Value::String("on".into()));
+        assert_eq!(v["d"], Value::String("off".into()));
+        assert_eq!(v["e"], Value::String("0755".into()));
+        assert_eq!(v["f"], Value::String("abc#123".into()));
+        assert_eq!(v["g"], Value::Bool(true));
+        assert_eq!(v["h"], Value::Null);
+        assert_eq!(v["i"], serde_json::json!(42));
+        assert_eq!(v["j"], serde_json::json!(3.5));
+        assert_eq!(v["123"], Value::String("ok".into()));
 
-fn parse_block_seq(lines: &[Line], pos: &mut usize, base_indent: usize) -> Result<Value, ConnectorError> {
-    let mut items = Vec::new();
-    while *pos < lines.len() {
-        skip_blank(lines, pos);
-        if *pos >= lines.len() || lines[*pos].indent < base_indent { break; }
-        if lines[*pos].indent > base_indent {
-            return Err(yaml_err(lines[*pos].num, "unexpected indentation inside sequence"));
-        }
-        let line = &lines[*pos];
-        if !is_seq_item(&line.text) { break; }
-        let rest = line.text.strip_prefix('-').unwrap_or("").trim_start();
-        let (line_num, item_col) = (line.num, line.indent + 2);
-        *pos += 1;
-
-        if rest.is_empty() {
-            skip_blank(lines, pos);
-            if *pos < lines.len() && lines[*pos].indent > base_indent {
-                let ci = lines[*pos].indent;
-                items.push(parse_block(lines, pos, ci)?);
-            } else {
-                items.push(Value::Null);
-            }
-        } else if let Some((k_raw, v_raw)) = split_key_value(rest) {
-            let mut map = Map::new();
-            let key = parse_key(k_raw, line_num)?;
-            let first = parse_map_entry_value(lines, pos, v_raw, item_col, line_num)?;
-            map.insert(key, first);
-            parse_block_map_into(lines, pos, item_col, &mut map)?;
-            items.push(Value::Object(map));
-        } else if is_block_scalar_header(rest) {
-            items.push(Value::String(parse_block_scalar(lines, pos, base_indent, rest)?));
-        } else {
-            items.push(parse_inline_value(rest, line_num)?);
-        }
+        let j = parse_yaml_or_json("{\"a\":\"b\",\"n\":1,\"arr\":[true,null]}").unwrap();
+        assert_eq!(j["a"], "b");
+        assert_eq!(j["n"], 1);
     }
-    Ok(Value::Array(items))
-}
-
-fn parse_block_map(lines: &[Line], pos: &mut usize, base_indent: usize) -> Result<Value, ConnectorError> {
-    let mut map = Map::new();
-    parse_block_map_into(lines, pos, base_indent, &mut map)?;
-    Ok(Value::Object(map))
-}
-
-fn parse_block_map_into(
-    lines: &[Line],
-    pos: &mut usize,
-    base_indent: usize,
-    map: &mut Map<String, Value>,
-) -> Result<(), ConnectorError> {
-    while *pos < lines.len() {
-        skip_blank(lines, pos);
-        if *pos >= lines.len() || lines[*pos].indent < base_indent { break; }
-        if lines[*pos].indent > base_indent {
-            return Err(yaml_err(lines[*pos].num, format!("unexpected indentation {} in mapping", lines[*pos].indent)));
-        }
-        let line = &lines[*pos];
-        if is_seq_item(&line.text) { break; }
-        let Some((k_raw, v_raw)) = split_key_value(&line.text) else {
-            return Err(yaml_err(line.num, format!("expected 'key: value' mapping entry, got '{}'", line.text)));
-        };
-        let key = parse_key(k_raw, line.num)?;
-        if map.contains_key(&key) {
-            return Err(yaml_err(line.num, format!("duplicate mapping key '{key}'")));
-        }
-        let (line_num, v_owned) = (line.num, v_raw.to_string());
-        *pos += 1;
-        let val = parse_map_entry_value(lines, pos, &v_owned, base_indent, line_num)?;
-        map.insert(key, val);
-    }
-    Ok(())
-}
-
-fn parse_map_entry_value(
-    lines: &[Line],
-    pos: &mut usize,
-    v_raw: &str,
-    parent_indent: usize,
-    line_num: usize,
-) -> Result<Value, ConnectorError> {
-    let v_trim = v_raw.trim();
-    if v_trim.is_empty() {
-        skip_blank(lines, pos);
-        if *pos < lines.len() && lines[*pos].indent > parent_indent {
-            let ci = lines[*pos].indent;
-            return parse_block(lines, pos, ci);
-        }
-        if *pos < lines.len() && lines[*pos].indent == parent_indent && is_seq_item(&lines[*pos].text) {
-            return parse_block_seq(lines, pos, parent_indent);
-        }
-        return Ok(Value::Null);
-    }
-    if is_block_scalar_header(v_trim) {
-        return Ok(Value::String(parse_block_scalar(lines, pos, parent_indent, v_trim)?));
-    }
-    parse_inline_value(v_trim, line_num)
-}
-
-fn parse_block_scalar(lines: &[Line], pos: &mut usize, parent_indent: usize, header: &str) -> Result<String, ConnectorError> {
-    let (folded, strip, keep) = (header.starts_with('>'), header.ends_with('-'), header.ends_with('+'));
-    let mut raw_block: Vec<(bool, &str)> = Vec::new();
-    let mut base_indent: Option<usize> = None;
-    while *pos < lines.len() {
-        let l = &lines[*pos];
-        if l.raw.trim().is_empty() { raw_block.push((true, "")); *pos += 1; continue; }
-        if l.indent <= parent_indent { break; }
-        let bi = *base_indent.get_or_insert(l.indent);
-        if l.indent < bi { return Err(yaml_err(l.num, "inconsistent indentation inside block scalar")); }
-        raw_block.push((false, &l.raw[bi..]));
-        *pos += 1;
-    }
-    let mut trailing_blanks = 0usize;
-    while raw_block.last().is_some_and(|(b, _)| *b) { raw_block.pop(); trailing_blanks += 1; }
-    if raw_block.is_empty() { return Ok(String::new()); }
-    let mut out = String::new();
-    for (idx, (blank, text)) in raw_block.iter().enumerate() {
-        if idx > 0 {
-            if folded && !*blank && !raw_block[idx - 1].0 { out.push(' '); } else { out.push('\n'); }
-        }
-        out.push_str(text);
-    }
-    if keep { out.push('\n'); for _ in 0..trailing_blanks { out.push('\n'); } }
-    else if !strip { out.push('\n'); }
-    Ok(out)
 }

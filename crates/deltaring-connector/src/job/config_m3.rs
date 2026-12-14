@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::RedactedString;
 use crate::job::spec::TransformSpec;
+use crate::job::tls_config::{validate_opt_tls_http, validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
 
 fn d_batch_size() -> usize { 64 }
@@ -83,6 +84,8 @@ pub struct CalloutTransformConfig {
     pub cache_max_bytes: usize,
     #[serde(default)]
     pub replay_cache_path: Option<PathBuf>,
+    #[serde(default)]
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl CalloutTransformConfig {
@@ -94,16 +97,14 @@ impl CalloutTransformConfig {
                     "transform.callout.url must be non-empty".into(),
                 ));
             }
-            if trimmed_url.starts_with("https://") {
-                return Err(ConnectorError::InvalidInput(
-                    "transform.callout.url does not support https:// in zero-TLS edge builds (terminate TLS via local proxy)".into(),
-                ));
-            }
             if trimmed_url.contains('\r') || trimmed_url.contains('\n') {
                 return Err(ConnectorError::InvalidInput(
                     "transform.callout.url must not contain CR/LF".into(),
                 ));
             }
+            validate_opt_tls_http_url(self.tls.as_ref(), "transform.callout", trimmed_url)?;
+        } else {
+            validate_opt_tls_http(self.tls.as_ref(), "transform.callout")?;
         }
         if self.input_columns.is_empty() {
             return Err(ConnectorError::InvalidInput(

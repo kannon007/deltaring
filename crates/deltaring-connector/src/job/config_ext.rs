@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::RedactedString;
+use crate::job::tls_config::{validate_opt_tls_http, validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
 
 fn d_webhook_cooldown_ms() -> u64 { 60_000 }
@@ -27,6 +28,8 @@ pub struct ObservabilityConfig {
     pub webhook_cooldown_ms: u64,
     #[serde(default = "d_webhook_timeout_ms")]
     pub webhook_timeout_ms: u64,
+    #[serde(default, alias = "webhook_tls")]
+    pub tls: Option<TlsConfigSpec>,
 }
 
 impl Default for ObservabilityConfig {
@@ -39,6 +42,7 @@ impl Default for ObservabilityConfig {
             webhook_lag_ms_threshold: None,
             webhook_cooldown_ms: d_webhook_cooldown_ms(),
             webhook_timeout_ms: d_webhook_timeout_ms(),
+            tls: None,
         }
     }
 }
@@ -54,16 +58,16 @@ impl ObservabilityConfig {
         }
         if let Some(ref url) = self.webhook_url {
             let trimmed = url.trim();
-            if trimmed.starts_with("https://") {
-                return Err(ConnectorError::InvalidInput(
-                    "observability.webhook_url only supports plain 'http://' in zero-TLS edge builds (terminate TLS via local reverse proxy)".into(),
-                ));
-            }
-            if !trimmed.starts_with("http://") || trimmed.len() <= 7 {
+            let valid_http = trimmed.starts_with("http://") && trimmed.len() > 7;
+            let valid_https = trimmed.starts_with("https://") && trimmed.len() > 8;
+            if !valid_http && !valid_https {
                 return Err(ConnectorError::InvalidInput(format!(
-                    "observability.webhook_url '{trimmed}' must start with 'http://'"
+                    "observability.webhook_url '{trimmed}' must start with 'http://' or 'https://'"
                 )));
             }
+            validate_opt_tls_http_url(self.tls.as_ref(), "observability", trimmed)?;
+        } else {
+            validate_opt_tls_http(self.tls.as_ref(), "observability")?;
         }
         if self.webhook_dlq_threshold == Some(0) || self.webhook_lag_ms_threshold == Some(0) {
             return Err(ConnectorError::InvalidInput(

@@ -202,7 +202,8 @@ fn test_metrics_and_webhook_real_tcp() {
     assert_eq!(reqs.len(), 2, "expected quarantine + dlq_spike HTTP POST alerts, got {reqs:?}");
     let combined = reqs.join("\n---\n");
     assert!(combined.contains("POST /hooks/alert HTTP/1.1"));
-    assert!(combined.contains("Authorization: Bearer ephem_wh_token"));
+    assert!(combined.to_ascii_lowercase().contains("authorization: bearer ephem_wh_token"));
+    assert!(combined.contains("Bearer ephem_wh_token"));
     assert!(combined.contains("\"event\":\"quarantine\""));
     assert!(combined.contains("\"event\":\"dlq_spike\""));
 }

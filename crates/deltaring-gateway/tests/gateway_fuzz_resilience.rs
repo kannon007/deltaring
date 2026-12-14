@@ -1,11 +1,8 @@
-//! Deterministic Fuzz & Malformed-Input Resilience Tests for `deltaring-gateway` Wire Parsers
-//! (`pgwire_srv`, `sql_ast`, `L0DeterministicCache`) and `SidecarFrameReader`.
+//! Deterministic Fuzz & Malformed-Input Resilience Tests for `deltaring-gateway`
+//! (`L0DeterministicCache` binary wire snapshot codec).
 
 #![forbid(unsafe_code)]
 
-use deltaring_gateway::pgwire_srv::{
-    decode_frontend_message, decode_startup_or_ssl, ControlPlaneCatalog, PG_PROTOCOL_V3,
-};
 use deltaring_gateway::L0DeterministicCache;
 
 struct XorShift64(u64);
@@ -62,47 +59,8 @@ impl XorShift64 {
 }
 
 #[test]
-fn fuzz_pgwire_codec_sql_ast_sidecar_and_l0_cache_never_panics_or_ooms() {
+fn fuzz_l0_cache_codec_never_panics_or_ooms() {
     let mut rng = XorShift64::new(0xDEAD_BEEF_CAFE_0002);
-    let mut startup_seed = Vec::new();
-    startup_seed.extend_from_slice(&16i32.to_be_bytes());
-    startup_seed.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
-    startup_seed.extend_from_slice(b"user\0q\0\0");
-
-    let msg_seeds: Vec<Vec<u8>> = vec![
-        b"Q\x00\x00\x00\x0dSELECT 1\0".to_vec(),
-        b"P\x00\x00\x00\x11s1\0SELECT 1\0\x00\x00".to_vec(),
-        b"B\x00\x00\x00\x0ep1\0s1\0\x00\x00\x00\x00\x00\x00".to_vec(),
-        b"E\x00\x00\x00\x0bp1\0\x00\x00\x00\x01".to_vec(),
-        b"D\x00\x00\x00\x08Pp1\0".to_vec(),
-        b"C\x00\x00\x00\x08Ss1\0".to_vec(),
-        b"S\x00\x00\x00\x04".to_vec(),
-        b"X\x00\x00\x00\x04".to_vec(),
-    ];
-
-    for i in 0..3_000 {
-        let s_in = if i % 2 == 0 { rng.mutate(&startup_seed) } else { rng.random_bytes(128) };
-        let _ = decode_startup_or_ssl(&s_in);
-
-        let m_in = if i % 2 == 0 { rng.mutate(&msg_seeds[i % msg_seeds.len()]) } else { rng.random_bytes(128) };
-        let _ = decode_frontend_message(&m_in);
-    }
-
-    let catalog = ControlPlaneCatalog::new();
-    let sql_seeds = [
-        "CREATE PIPELINE p1 AS SELECT 1",
-        "CREATE PIPELINE \"p\" AS {\"a\":\"\\\"escaped\\\"\"} /* comment */ -- tail",
-        "DROP PIPELINE IF EXISTS p1; SELECT 1",
-        "HOTSWAP PIPELINE p1 /* unterminated",
-        "SHOW PIPELINES",
-        "SELECT * FROM deltaring_sys.iron_ledgers",
-        "'''\"\"\"{{{}}}---/**/",
-    ];
-    for i in 0..2_000 {
-        let mutated = rng.mutate(sql_seeds[i % sql_seeds.len()].as_bytes());
-        let _ = catalog.execute_sql(&String::from_utf8_lossy(&mutated));
-    }
-
     let cache = L0DeterministicCache::new(8, 4096);
     let cache_seed = cache.to_bytes();
     for i in 0..3_000 {

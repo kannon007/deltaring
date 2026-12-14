@@ -1,10 +1,13 @@
 //! Source & Sink endpoint configurations, credential redaction, and commit-mode enums for `JobSpec`.
 
-use std::fmt;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
+pub use crate::job::endpoints_common::{
+    DropPolicySpec, MysqlSinkCommitMode, PgSinkCommitMode, RedactedString,
+};
+pub(crate) use crate::job::endpoints_common::{de_opt_u16_or_str, de_u16_or_str};
 use crate::job::endpoints_m2::{
     target_table_m2, ClickHouseSinkConfig, ClickHouseSourceConfig, FilesSinkConfig,
     FilesSourceConfig, IcebergPartitionFieldSpec, IcebergRestSinkConfig, IcebergRestSourceConfig,
@@ -22,82 +25,9 @@ use crate::job::kafka_spec::{
     KafkaCompressionSpec, KafkaSaslMechanism, KafkaSinkCommitMode, KafkaStartOffset,
     StreamFormatConfig,
 };
+use crate::job::tls_config::TlsConfigSpec;
 use crate::model::TableId;
 use crate::schema_planner::DropColumnPolicy;
-
-/// Credential wrapper that masks its inner secret in `Debug` and `Display`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct RedactedString(String);
-
-impl RedactedString {
-    pub fn new(s: impl Into<String>) -> Self { Self(s.into()) }
-    pub fn as_str(&self) -> &str { &self.0 }
-}
-impl fmt::Debug for RedactedString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("\"***\"") }
-}
-impl fmt::Display for RedactedString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("***") }
-}
-
-pub(crate) fn de_u16_or_str<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum U16OrStr { Num(u16), Str(String) }
-    match U16OrStr::deserialize(d)? {
-        U16OrStr::Num(v) => Ok(v),
-        U16OrStr::Str(s) => s.trim().parse::<u16>().map_err(serde::de::Error::custom),
-    }
-}
-
-fn de_opt_u16_or_str<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u16>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum OptU16 { Null, Num(u16), Str(String) }
-    match Option::<OptU16>::deserialize(d)? {
-        None | Some(OptU16::Null) => Ok(None),
-        Some(OptU16::Num(v)) => Ok(Some(v)),
-        Some(OptU16::Str(s)) => s.trim().parse::<u16>().map(Some).map_err(serde::de::Error::custom),
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DropPolicySpec {
-    #[default]
-    KeepNullable,
-    DropColumn,
-    Fail,
-}
-
-impl DropPolicySpec {
-    pub fn into_policy(self) -> DropColumnPolicy {
-        match self {
-            Self::KeepNullable => DropColumnPolicy::KeepNullable,
-            Self::DropColumn => DropColumnPolicy::Apply,
-            Self::Fail => DropColumnPolicy::Reject,
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PgSinkCommitMode {
-    #[default]
-    SingleTxnLedger,
-    #[serde(rename = "prepared_2pc")]
-    Prepared2Pc,
-}
-
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MysqlSinkCommitMode {
-    #[default]
-    SingleTxnLedger,
-    #[serde(rename = "xa_2pc")]
-    Xa2Pc,
-}
 
 fn d_pg_port() -> u16 { 5432 }
 fn d_my_port() -> u16 { 3306 }
@@ -134,6 +64,8 @@ pub enum SourceConfig {
         heartbeat_interval_ms: u64,
         #[serde(default = "d_true")]
         streaming_v2: bool,
+        #[serde(default)]
+        tls: Option<TlsConfigSpec>,
     },
     Mysql {
         host: String,
@@ -160,6 +92,8 @@ pub enum SourceConfig {
         max_failover_attempts: u32,
         #[serde(default = "d_mysql_failover_backoff_ms")]
         failover_backoff_ms: u64,
+        #[serde(default)]
+        tls: Option<TlsConfigSpec>,
     },
     Kafka {
         brokers: Vec<String>,
@@ -192,6 +126,8 @@ pub enum SourceConfig {
         connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")]
         io_timeout_ms: u64,
+        #[serde(default)]
+        tls: Option<TlsConfigSpec>,
     },
     Iceberg {
         #[serde(default)]
@@ -244,6 +180,8 @@ pub enum SinkConfig {
         connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")]
         io_timeout_ms: u64,
+        #[serde(default)]
+        tls: Option<TlsConfigSpec>,
     },
     Mysql {
         host: String,
@@ -268,6 +206,8 @@ pub enum SinkConfig {
         connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")]
         io_timeout_ms: u64,
+        #[serde(default)]
+        tls: Option<TlsConfigSpec>,
     },
     Iceberg {
         #[serde(default)] path: PathBuf,
@@ -294,6 +234,7 @@ pub enum SinkConfig {
         #[serde(default)] require_exact_once: bool,
         #[serde(default = "d_conn_ms")] connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")] io_timeout_ms: u64,
+        #[serde(default)] tls: Option<TlsConfigSpec>,
     },
     Doris {
         fe_http_addr: String,
@@ -309,6 +250,7 @@ pub enum SinkConfig {
         #[serde(default)] require_exact_once: bool,
         #[serde(default = "d_conn_ms")] connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")] io_timeout_ms: u64,
+        #[serde(default)] tls: Option<TlsConfigSpec>,
     },
     Clickhouse(ClickHouseSinkConfig),
     Kafka {
@@ -327,6 +269,7 @@ pub enum SinkConfig {
         #[serde(default)] require_exact_once: bool,
         #[serde(default = "d_conn_ms")] connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")] io_timeout_ms: u64,
+        #[serde(default)] tls: Option<TlsConfigSpec>,
     },
     Oracle(OracleSinkConfig),
     Mssql(MssqlSinkConfig),

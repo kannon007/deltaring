@@ -23,6 +23,7 @@ pub mod fingerprint;
 mod fingerprint_canon;
 pub mod job;
 pub mod lowering;
+mod lowering_compact;
 pub mod model;
 pub mod new_column_guard;
 pub mod runner;
@@ -65,25 +66,26 @@ pub use model::{
     TableId, TableSpec, TableSyncProgress, WriteMode, LOGICAL_TYPE_META_KEY,
 };
 pub use job::{
-    columns_to_arrow_schema, diff_job_specs, expand_env_in_value, parse_canonical_table_key,
-    parse_column_data_type, parse_job_json_expanded, parse_job_yaml_expanded,
-    parse_job_yaml_unexpanded, parse_yaml_or_json, query_available_disk_bytes, redact_secrets,
-    render_prometheus_metrics, run_local_doctor_checks, validate_kafka_sink,
-    validate_kafka_source, validate_stream_format, write_status_atomic, CalloutDegradePolicySpec,
-    CalloutOutputTypeSpec, CalloutTransformConfig, ClickHouseEngineSpec,
-    ClickHouseSinkConfig, ClickHouseSourceConfig, ColumnSpec, CompactJobConfig, DiffEntry,
-    DiffImpact, DoctorCheck, DoctorReport, DoctorStatus, DropPolicySpec, FilesFormatSpec,
-    FilesSinkConfig, FilesSourceConfig, IcebergPartitionFieldSpec, IcebergRestSinkConfig,
-    IcebergRestSourceConfig, JobControlSignals, JobDiffReport, JobExitSummary, JobReadMode,
-    JobRunState, JobSpec, JobStatus, JobWriteMode, JoinRouteConfig, KafkaCompressionSpec,
-    KafkaSaslMechanism, KafkaSinkCommitMode, KafkaStartOffset, LimitsConfig, MetricsHttpServer,
-    MysqlSinkCommitMode, ObservabilityConfig, OlapDateGranularitySpec, OlapDatePartitionSpec,
-    OlapSourceConfig, OracleSinkConfig, OracleSourceConfig, PgSinkCommitMode, PrivacyJobConfig,
-    ReconcileConfig, RedactedString, ResourceGuardConfig, RingSnapshotCompat, S3EndpointSpec,
-    SidecarLimitsConfig, SidecarSinkConfig, SidecarSourceConfig, SinkConfig, SourceConfig,
-    StateConfig, StateRetentionConfig, StreamFormatConfig, TablesFilter, TransformSpec,
+    build_ureq_agent, columns_to_arrow_schema, diff_job_specs, expand_env_in_value,
+    parse_canonical_table_key, parse_column_data_type, parse_job_json_expanded,
+    parse_job_yaml_expanded, parse_job_yaml_unexpanded, parse_yaml_or_json,
+    query_available_disk_bytes, redact_secrets, render_prometheus_metrics, ring_crypto_provider,
+    run_local_doctor_checks, validate_kafka_sink, validate_kafka_source, validate_stream_format,
+    write_status_atomic, CalloutDegradePolicySpec, CalloutOutputTypeSpec, CalloutTransformConfig,
+    ClickHouseEngineSpec, ClickHouseSinkConfig, ClickHouseSourceConfig, ColumnSpec,
+    CompactJobConfig, DiffEntry, DiffImpact, DoctorCheck, DoctorReport, DoctorStatus,
+    DropPolicySpec, FilesFormatSpec, FilesSinkConfig, FilesSourceConfig, IcebergPartitionFieldSpec,
+    IcebergRestSinkConfig, IcebergRestSourceConfig, JobControlSignals, JobDiffReport,
+    JobExitSummary, JobReadMode, JobRunState, JobSpec, JobStatus, JobWriteMode, JoinRouteConfig,
+    KafkaCompressionSpec, KafkaSaslMechanism, KafkaSinkCommitMode, KafkaStartOffset, LimitsConfig,
+    MetricsHttpServer, MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig,
+    MssqlSourceConfig, MysqlSinkCommitMode, ObservabilityConfig, OlapDateGranularitySpec,
+    OlapDatePartitionSpec, OlapSourceConfig, OracleSinkConfig, OracleSourceConfig,
+    PgSinkCommitMode, PrivacyJobConfig, ReconcileConfig, RedactedString, ResourceGuardConfig,
+    RingSnapshotCompat, S3EndpointSpec, SidecarLimitsConfig, SidecarSinkConfig,
+    SidecarSourceConfig, SinkConfig, SourceConfig, StateConfig, StateRetentionConfig,
+    StreamFormatConfig, TablesFilter, TlsConfigSpec, TlsModeSpec, TransformSpec,
     WasmTransformConfig, WasmV2ColumnConfig, WatermarkConfig, WebhookDispatcher, WebhookEventKind,
-    MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig, MssqlSourceConfig,
     EXIT_CODE_CONFIG, EXIT_CODE_FATAL, EXIT_CODE_INTERRUPTED, EXIT_CODE_OK,
 };
 pub use new_column_guard::{

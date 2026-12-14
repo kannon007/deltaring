@@ -141,7 +141,7 @@ pub fn open_cdc_stream(
         SourceConfig::Postgres {
             host, port, user, password, database, slot_name, publication, create_slot,
             connect_timeout_ms, io_timeout_ms, fold_partitioned_tables, heartbeat_interval_ms,
-            streaming_v2,
+            streaming_v2, ..
         } => {
             let slot = slot_name.as_deref().ok_or_else(|| {
                 ConnectorError::InvalidInput("PostgreSQL CDC requires source.slot_name".into())
@@ -169,7 +169,7 @@ pub fn open_cdc_stream(
         SourceConfig::Mysql {
             host, port, user, password, database, server_id, connect_timeout_ms, io_timeout_ms,
             failover_endpoints, use_gtid, shadow_table_patterns, max_failover_attempts,
-            failover_backoff_ms,
+            failover_backoff_ms, ..
         } => {
             let mcfg = mysql_client_cfg(host, *port, user, password.as_ref(), database.as_deref(), *connect_timeout_ms, *io_timeout_ms);
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)

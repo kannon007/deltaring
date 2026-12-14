@@ -27,6 +27,10 @@ serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
 faer.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+subtle.workspace = true
 datafusion-common = { workspace = true, optional = true }
 datafusion-expr = { workspace = true, optional = true }
 datafusion-physical-expr = { workspace = true, optional = true }

@@ -14,7 +14,9 @@ pub mod entity_index;
 #[cfg(feature = "mode-b-fjall")]
 pub mod fjall_store;
 pub mod free_list;
+pub mod fs_atomic;
 pub mod key_entry;
+pub mod mem_store;
 pub mod mode_b;
 pub(crate) mod overlay_state;
 pub(crate) mod overlay_store;
@@ -22,6 +24,8 @@ pub mod paged_column;
 pub mod prefetch;
 #[cfg(feature = "cloud-slatedb")]
 pub mod slatedb_store;
+#[cfg(feature = "cloud-slatedb")]
+mod slatedb_worker;
 pub mod snapshot;
 mod snapshot_parquet;
 mod snapshot_restore;
@@ -33,10 +37,11 @@ pub use entity_index::VNodeEntityIndex;
 #[cfg(feature = "mode-b-fjall")]
 pub use fjall_store::FjallStateStore;
 pub use free_list::{FreeListBitmap, OCCUPIED_WORDS_PER_PAGE};
+pub use fs_atomic::{sync_parent_dir, write_file_atomic};
 pub use key_entry::{decode_key_entry, EntityKeyRef, KeyEntry, ARENA_PAGE_BYTES};
 pub use mode_b::{
-    encode_mode_b_key, encode_mode_b_prefix, next_prefix_bound, strip_mode_b_prefix, MemStateStore,
-    StateStore,
+    encode_mode_b_key, encode_mode_b_prefix, encode_scratch_key, next_prefix_bound,
+    strip_mode_b_prefix, strip_scratch_prefix, KeyPage, MemStateStore, ScanPage, StateStore,
 };
 pub use paged_column::{VNodePagedColumn, VNODE_PAGE_LEN};
 pub use prefetch::{prefetch_paged_slot, prefetch_slice_slot, ROF_PREFETCH_DISTANCE};

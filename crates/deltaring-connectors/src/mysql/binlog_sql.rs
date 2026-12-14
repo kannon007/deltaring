@@ -18,7 +18,64 @@ pub(crate) enum BinlogSqlAction {
     XaRollback(String),
     Truncate(TableId),
     AlterTable(TableId),
+    RenameTables(Vec<(TableId, TableId)>),
     Ignore,
+}
+
+/// Configurable glob noise filter skipping transient online-DDL shadow tables
+/// (e.g. `gh-ost` `_*_gho` / `_*_ghc` / `_*_del`, `pt-online-schema-change` `_*_new` / `_*_old`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShadowTableFilter {
+    patterns: Vec<String>,
+}
+
+impl ShadowTableFilter {
+    pub fn new(patterns: Vec<String>) -> Self {
+        Self { patterns }
+    }
+
+    pub fn default_online_ddl() -> Self {
+        Self {
+            patterns: vec![
+                "_*_gho".into(),
+                "_*_ghc".into(),
+                "_*_del".into(),
+                "_*_new".into(),
+                "_*_old".into(),
+            ],
+        }
+    }
+
+    pub fn is_shadow_table(&self, table_name: &str) -> bool {
+        let lower = table_name.to_ascii_lowercase();
+        self.patterns.iter().any(|p| glob_ci(p, &lower))
+    }
+}
+
+fn glob_ci(pattern: &str, text_lower: &str) -> bool {
+    let p_str = pattern.to_ascii_lowercase();
+    let (p, t) = (p_str.as_bytes(), text_lower.as_bytes());
+    let (mut pi, mut ti, mut star, mut m) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            pi += 1;
+            m = ti;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            m += 1;
+            ti = m;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 fn skip_ws_and_comments(mut s: &str) -> &str {
@@ -95,15 +152,22 @@ fn parse_one_ident(s: &str) -> Option<(String, &str)> {
     Some((s[..end].to_string(), &s[end..]))
 }
 
-pub(crate) fn parse_qualified_mysql_table(s: &str, default_db: &str) -> Option<TableId> {
+pub(crate) fn parse_qualified_mysql_table_with_rest<'a>(
+    s: &'a str,
+    default_db: &str,
+) -> Option<(TableId, &'a str)> {
     let (first, rest) = parse_one_ident(s)?;
     let rest_trim = skip_ws_and_comments(rest);
     if let Some(after_dot) = rest_trim.strip_prefix('.') {
-        let (second, _) = parse_one_ident(after_dot)?;
-        Some(TableId::new(first, second))
+        let (second, tail) = parse_one_ident(after_dot)?;
+        Some((TableId::new(first, second), tail))
     } else {
-        Some(TableId::new(default_db, first))
+        Some((TableId::new(default_db, first), rest))
     }
+}
+
+pub(crate) fn parse_qualified_mysql_table(s: &str, default_db: &str) -> Option<TableId> {
+    parse_qualified_mysql_table_with_rest(s, default_db).map(|(tid, _)| tid)
 }
 
 fn parse_xa_part_hex(s: &str) -> (&str, String) {
@@ -218,6 +282,27 @@ pub(crate) fn classify_binlog_query_sql(raw_sql: &str, default_db: &str) -> Binl
         if let Some(tbl_s) = match_kw(after_alter, "TABLE") {
             if let Some(tid) = parse_qualified_mysql_table(tbl_s, default_db) {
                 return BinlogSqlAction::AlterTable(tid);
+            }
+        }
+    }
+    if let Some(after_rename) = match_kw(s, "RENAME") {
+        if let Some(mut rest) = match_kw(after_rename, "TABLE") {
+            let mut pairs = Vec::new();
+            while let Some((src, r1)) = parse_qualified_mysql_table_with_rest(rest, default_db) {
+                let Some(after_to) = match_kw(skip_ws_and_comments(r1), "TO") else { break };
+                let Some((dst, r2)) = parse_qualified_mysql_table_with_rest(after_to, default_db) else {
+                    break;
+                };
+                pairs.push((src, dst));
+                let r2_trim = skip_ws_and_comments(r2);
+                if let Some(next) = r2_trim.strip_prefix(',') {
+                    rest = next;
+                } else {
+                    break;
+                }
+            }
+            if !pairs.is_empty() {
+                return BinlogSqlAction::RenameTables(pairs);
             }
         }
     }

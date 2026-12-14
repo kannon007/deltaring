@@ -151,6 +151,11 @@ impl OperatorCartridge for VectorProjectFilterCartridge {
         mut batch: DeltaBatch,
         _state: &mut VNodeState,
     ) -> Result<DeltaBatch, CoreError> {
+        if let Some(tid) = self.config.table_id_filter {
+            if batch.envelope.table_id != tid {
+                return Ok(batch);
+            }
+        }
         if let Some(ref pred) = self.config.predicate {
             let (keep_mask, dropped_valid) = pred
                 .eval_filter_mask(&mut batch)
@@ -244,6 +249,7 @@ mod tests {
             pruned_columns: vec!["  ".to_string()],
             predicate: None,
             projections: vec![],
+            table_id_filter: None,
         })
         .is_err());
 
@@ -252,6 +258,7 @@ mod tests {
             pruned_columns: vec!["a".to_string(), "a".to_string()],
             predicate: None,
             projections: vec![],
+            table_id_filter: None,
         })
         .is_err());
 
@@ -264,6 +271,7 @@ mod tests {
                 right: Box::new(DlqSafeExpr::Literal(LiteralValue::Float64(0.0))),
             }),
             projections: vec![],
+            table_id_filter: None,
         })
         .is_err());
 
@@ -276,6 +284,7 @@ mod tests {
                 right: Box::new(DlqSafeExpr::Literal(LiteralValue::Float64(10.0))),
             }),
             projections: vec![],
+            table_id_filter: None,
         })
         .expect("valid pruned config");
 
@@ -330,6 +339,7 @@ mod tests {
                 expr: DlqSafeExpr::Column("alpha".to_string()),
                 alias: "z_out".to_string(),
             }],
+            table_id_filter: None,
         })
         .expect("valid");
         assert_eq!(

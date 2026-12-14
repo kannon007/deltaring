@@ -9,8 +9,12 @@ use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 
+use crate::pg_wal::auth::{parse_pg_error_fields, run_pg_startup_auth};
 use crate::pg_wal::client::PgReplicationClientConfig;
 use crate::pg_wal::wire::PgWalError;
+use crate::tcp_util::{
+    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
+};
 
 const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -45,6 +49,9 @@ pub struct PgQueryClient {
 impl PgQueryClient {
     /// Connects to PostgreSQL over TCP with standard non-replication session GUCs.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
+        if cfg.connect_timeout.is_zero() {
+            return Err(proto("PostgreSQL connect_timeout must be non-zero"));
+        }
         let addr = (cfg.host.as_str(), cfg.port)
             .to_socket_addrs()
             .map_err(|e| proto(format!("resolve {}:{} failed: {e}", cfg.host, cfg.port)))?
@@ -52,9 +59,13 @@ impl PgQueryClient {
             .ok_or_else(|| proto(format!("no socket addresses resolved for {}:{}", cfg.host, cfg.port)))?;
         let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
             .map_err(|e| proto(format!("TCP connect to {addr} failed: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(cfg.io_timeout)).map_err(|e| proto(format!("set_read_timeout failed: {e}")))?;
-        stream.set_write_timeout(Some(cfg.io_timeout)).map_err(|e| proto(format!("set_write_timeout failed: {e}")))?;
+        configure_sync_tcp(
+            &stream,
+            cfg.io_timeout,
+            DEFAULT_TCP_KEEPALIVE_IDLE,
+            DEFAULT_TCP_KEEPALIVE_INTERVAL,
+        )
+        .map_err(|e| proto(format!("configure TCP failed: {e}")))?;
         let mut client = Self {
             stream,
             tx_status: b'I',
@@ -62,7 +73,7 @@ impl PgQueryClient {
             ensured_ledgers: HashSet::new(),
         };
         client.send_startup(cfg)?;
-        client.finish_startup(cfg.auth_credential.as_deref())?;
+        client.finish_startup(&cfg.user, cfg.auth_credential.as_deref())?;
         Ok(client)
     }
 
@@ -83,7 +94,7 @@ impl PgQueryClient {
                 b'D' if pending_err.is_none() => rows.push(parse_data_row_raw(&body)?),
                 b'C' if pending_err.is_none() => command_tag = Some(parse_cstr_lossy(&body)),
                 b'T' | b'D' | b'C' | b'I' | b'N' | b'S' | b'A' => {}
-                b'E' => if pending_err.is_none() { pending_err = Some(parse_error_fields(&body)); },
+                b'E' => if pending_err.is_none() { pending_err = Some(parse_pg_error_fields(&body)); },
                 b'Z' => {
                     self.tx_status = body.first().copied().unwrap_or(b'I');
                     if let Some(err) = pending_err { return Err(proto(format!("PostgreSQL query error: {err}"))); }
@@ -124,14 +135,16 @@ impl PgQueryClient {
             match tag {
                 b'G' if pre_err.is_none() => {
                     if body.first().copied() != Some(1) {
-                        // Abort cleanly with CopyFail ('f') and drain to ReadyForQuery ('Z').
-                        let _ = self.send_cstr_frame(b'f', "expected binary CopyInResponse");
-                        let _ = self.drain_until_ready();
+                        if self.send_cstr_frame(b'f', "expected binary CopyInResponse").is_err()
+                            || self.drain_until_ready().is_err()
+                        {
+                            self.closed = true;
+                        }
                         return Err(proto("PostgreSQL CopyInResponse is not FORMAT BINARY"));
                     }
                     break;
                 }
-                b'E' => if pre_err.is_none() { pre_err = Some(parse_error_fields(&body)); },
+                b'E' => if pre_err.is_none() { pre_err = Some(parse_pg_error_fields(&body)); },
                 b'N' | b'S' | b'A' => {}
                 b'Z' => {
                     self.tx_status = body.first().copied().unwrap_or(b'I');
@@ -183,7 +196,7 @@ impl PgQueryClient {
             let (tag, body) = self.read_backend_frame()?;
             match tag {
                 b'C' if pending_err.is_none() => command_tag = Some(parse_cstr_lossy(&body)),
-                b'E' => if pending_err.is_none() { pending_err = Some(parse_error_fields(&body)); },
+                b'E' => if pending_err.is_none() { pending_err = Some(parse_pg_error_fields(&body)); },
                 b'C' | b'N' | b'S' | b'A' | b'I' => {}
                 b'Z' => {
                     self.tx_status = body.first().copied().unwrap_or(b'I');
@@ -223,30 +236,10 @@ impl PgQueryClient {
         self.write_all_flushed(&packet)
     }
 
-    fn finish_startup(&mut self, auth_credential: Option<&str>) -> Result<(), PgWalError> {
-        loop {
-            let (tag, body) = self.read_backend_frame()?;
-            match tag {
-                b'R' => {
-                    if body.len() < 4 { return Err(proto("truncated Authentication frame")); }
-                    match i32::from_be_bytes([body[0], body[1], body[2], body[3]]) {
-                        0 => {}
-                        3 => {
-                            let cred = auth_credential.ok_or_else(|| proto("server requested cleartext auth but none configured"))?;
-                            self.send_cstr_frame(b'p', cred)?;
-                        }
-                        other => return Err(proto(format!("unsupported PostgreSQL auth method {other} (supports trust=0, cleartext=3)"))),
-                    }
-                }
-                b'S' | b'K' | b'N' => {}
-                b'E' => return Err(proto(format!("PostgreSQL startup error: {}", parse_error_fields(&body)))),
-                b'Z' => { self.tx_status = body.first().copied().unwrap_or(b'I'); return Ok(()); }
-                other => {
-                    self.closed = true;
-                    return Err(proto(format!("unexpected backend tag 0x{other:02x} during startup")));
-                }
-            }
-        }
+    fn finish_startup(&mut self, user: &str, auth_credential: Option<&str>) -> Result<(), PgWalError> {
+        self.tx_status = run_pg_startup_auth(&mut self.stream, user, auth_credential)
+            .inspect_err(|_| { self.closed = true; })?;
+        Ok(())
     }
 
     fn send_cstr_frame(&mut self, tag: u8, text: &str) -> Result<(), PgWalError> {
@@ -350,22 +343,6 @@ fn parse_data_row_raw(body: &[u8]) -> Result<Vec<Option<Vec<u8>>>, PgWalError> {
 fn parse_cstr_lossy(body: &[u8]) -> String {
     let slice = body.iter().position(|&b| b == 0).map_or(body, |nul| &body[..nul]);
     String::from_utf8_lossy(slice).into_owned()
-}
-
-fn parse_error_fields(body: &[u8]) -> String {
-    let (mut parts, mut i) = (Vec::new(), 0usize);
-    while i < body.len() {
-        let code = body[i];
-        i += 1;
-        if code == 0 { break; }
-        let start = i;
-        while i < body.len() && body[i] != 0 { i += 1; }
-        if matches!(code, b'S' | b'C' | b'M' | b'D') {
-            parts.push(format!("{}={}", code as char, String::from_utf8_lossy(&body[start..i])));
-        }
-        if i < body.len() { i += 1; }
-    }
-    if parts.is_empty() { "unknown error".into() } else { parts.join(", ") }
 }
 
 #[cfg(test)]

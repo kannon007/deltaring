@@ -8,7 +8,7 @@ use arrow_array::{Array, Float64Array};
 use deltaring_core::{DlqErrorCode, LazyDlqBuilder, DeltaBatch};
 
 use crate::abi::{WasmError, WasmSandboxConfig, ALLOC_FUEL, CANONICAL_WASM_TILE_ROWS};
-use crate::engine::{GuestBatchSlab, WasmInstanceHandle};
+use crate::engine::{GuestBatchSlab, WasmEntrypoint, WasmInstanceHandle};
 use crate::ffi_guard::{with_locked_guest_bytes, write_locked_guest_bytes};
 
 /// Canonical guest slab size for `CANONICAL_WASM_TILE_ROWS` (`64 * 22 = 1,408` bytes, 8B-aligned).
@@ -137,8 +137,14 @@ pub(crate) fn execute_tile_in_guest(
     let valid_ptr = (base_ptr + valid_off as u32) as i32;
     let dlq_ptr = (base_ptr + dlq_off as u32) as i32;
 
-    let rc = handle
-        .process_f64_fn
+    let WasmEntrypoint::V1 { process_f64_fn } = &handle.entrypoint else {
+        return Err(WasmError::AbiViolation(
+            "expected ABI v1 entrypoint for deltaring_process_f64".to_string(),
+        ));
+    };
+    let process_f64_fn = process_f64_fn.clone();
+
+    let rc = process_f64_fn
         .call(
             &mut handle.store,
             (in_ptr, z_ptr, valid_ptr, out_ptr, dlq_ptr, tile_rows as i32),

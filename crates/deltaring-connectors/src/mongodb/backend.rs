@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use deltaring_connector::{ConnectorError, TableId};
+use deltaring_connector::{ConnectorError, OpaqueCursor, TableId};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -12,6 +12,8 @@ use super::doc_normalizer::{canonical_id_to_json_value, extract_canonical_id, Mo
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MongoChangeRecord {
     pub resume_token: u64,
+    #[serde(default)]
+    pub resume_cursor: Option<OpaqueCursor>,
     pub collection: TableId,
     pub op: MongoChangeOp,
 }
@@ -41,6 +43,21 @@ pub trait MongoCollectionBackend: Send {
     fn seek_after_resume_token(&mut self, token: u64) -> Result<(), ConnectorError>;
     fn next_change(&mut self) -> Result<Option<MongoChangeRecord>, ConnectorError>;
     fn ack_resume_token(&mut self, token: u64) -> Result<(), ConnectorError>;
+    fn latest_resume_cursor(&mut self) -> Result<OpaqueCursor, ConnectorError> {
+        Ok(OpaqueCursor::from_u64(self.latest_resume_token()?))
+    }
+    fn seek_after_resume_cursor(&mut self, cursor: &OpaqueCursor) -> Result<(), ConnectorError> {
+        if let Some(tok) = cursor.to_u64() {
+            self.seek_after_resume_token(tok)?;
+        }
+        Ok(())
+    }
+    fn ack_resume_cursor(&mut self, cursor: &OpaqueCursor) -> Result<(), ConnectorError> {
+        if let Some(tok) = cursor.to_u64() {
+            self.ack_resume_token(tok)?;
+        }
+        Ok(())
+    }
     fn truncate_collection(&mut self, coll: &TableId) -> Result<(), ConnectorError>;
     fn execute_bulk_write(&mut self, coll: &TableId, ops: &[MongoBulkOp]) -> Result<u64, ConnectorError>;
     fn is_epoch_committed(&mut self, db: &str, label: &str) -> Result<bool, ConnectorError>;
@@ -97,6 +114,7 @@ impl InMemoryMongoBackend {
         self.next_token += 1;
         self.change_log.push(MongoChangeRecord {
             resume_token: self.next_token,
+            resume_cursor: None,
             collection: coll.clone(),
             op: MongoChangeOp::Insert { full_doc_json: canonical },
         });
@@ -142,6 +160,7 @@ impl InMemoryMongoBackend {
         self.next_token += 1;
         self.change_log.push(MongoChangeRecord {
             resume_token: self.next_token,
+            resume_cursor: None,
             collection: coll.clone(),
             op: MongoChangeOp::Update {
                 id: id.to_string(),
@@ -160,6 +179,7 @@ impl InMemoryMongoBackend {
         self.next_token += 1;
         self.change_log.push(MongoChangeRecord {
             resume_token: self.next_token,
+            resume_cursor: None,
             collection: coll.clone(),
             op: MongoChangeOp::Delete { id: id.to_string() },
         });

@@ -9,6 +9,8 @@ use std::fmt;
 use arrow_schema::ArrowError;
 use serde::{Deserialize, Serialize};
 
+use crate::abi_v2::WasmColumnSpec;
+
 /// Current DeltaRing columnar Wasm guest ABI version.
 pub const DELTARING_WASM_ABI_VERSION: i32 = 1;
 
@@ -93,6 +95,12 @@ pub struct WasmSandboxConfig {
     pub input_column: String,
     #[serde(default = "default_output_column")]
     pub output_column: String,
+    /// ABI v2 multi-column input names (when non-empty, enables Wasm ABI v2 mode).
+    #[serde(default)]
+    pub input_columns: Vec<String>,
+    /// ABI v2 multi-column output specifications (name + Arrow type).
+    #[serde(default)]
+    pub output_columns: Vec<WasmColumnSpec>,
 }
 
 impl Default for WasmSandboxConfig {
@@ -104,11 +112,18 @@ impl Default for WasmSandboxConfig {
             trap_policy: TrapPolicy::BypassToDlq,
             input_column: default_input_column(),
             output_column: default_output_column(),
+            input_columns: Vec::new(),
+            output_columns: Vec::new(),
         }
     }
 }
 
 impl WasmSandboxConfig {
+    /// Returns `true` when configured for multi-column Arrow C ABI v2 execution.
+    pub fn is_v2(&self) -> bool {
+        !self.input_columns.is_empty() || !self.output_columns.is_empty()
+    }
+
     /// Validates sandbox limits and column names before instantiation.
     pub fn validate(&self) -> Result<(), WasmError> {
         if self.max_memory_bytes < MIN_WASM_MEMORY_BYTES {
@@ -120,6 +135,35 @@ impl WasmSandboxConfig {
             return Err(WasmError::InvalidConfig(
                 "base_fuel and fuel_per_row cannot both be 0".to_string(),
             ));
+        }
+        if self.is_v2() {
+            if self.input_columns.is_empty() || self.output_columns.is_empty() {
+                return Err(WasmError::InvalidConfig(
+                    "ABI v2 requires both non-empty input_columns and output_columns".to_string(),
+                ));
+            }
+            for col in &self.input_columns {
+                if col.trim().is_empty() {
+                    return Err(WasmError::InvalidConfig(
+                        "ABI v2 input_columns entries must be non-empty".to_string(),
+                    ));
+                }
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for spec in &self.output_columns {
+                if spec.name.trim().is_empty() {
+                    return Err(WasmError::InvalidConfig(
+                        "ABI v2 output_columns name must be non-empty".to_string(),
+                    ));
+                }
+                if !seen.insert(spec.name.as_str()) {
+                    return Err(WasmError::InvalidConfig(format!(
+                        "duplicate ABI v2 output column '{}'",
+                        spec.name
+                    )));
+                }
+            }
+            return Ok(());
         }
         if self.input_column.trim().is_empty() {
             return Err(WasmError::InvalidConfig(

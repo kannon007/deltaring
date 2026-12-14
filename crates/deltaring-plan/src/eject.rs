@@ -12,6 +12,7 @@ use serde::de::DeserializeOwned;
 use crate::assembler::{MinVolumeFilterConfig, PipelineAssembler};
 use crate::error::PlanError;
 use crate::expr::VectorProjectFilterConfig;
+use crate::privacy_mask::PrivacyMaskConfig;
 use crate::proto::{OperatorNode, PipelineTopology};
 use crate::stdlib_quant::{
     CausalAsOfJoinConfig, EventTimeWindowConfig, MultiTableRegexRouterConfig,
@@ -175,6 +176,7 @@ fn build_stage_spec(node: &OperatorNode) -> Result<EjectedStage, PlanError> {
         "event_time_window" | "event_time_window_agg" => json_stage::<EventTimeWindowConfig>(node, "EventTimeWindowCartridge", "EventTimeWindowConfig"),
         "online_moments_faer" | "online_moments" => json_stage::<OnlineMomentsFaerConfig>(node, "OnlineMomentsFaerCartridge", "OnlineMomentsFaerConfig"),
         "multi_table_regex_router" | "regex_router" => json_stage::<MultiTableRegexRouterConfig>(node, "MultiTableRegexRouter", "MultiTableRegexRouterConfig"),
+        "privacy_mask" => json_stage::<PrivacyMaskConfig>(node, "PrivacyMaskCartridge", "PrivacyMaskConfig"),
         other => Err(PlanError::UnknownOperatorKind { node_id: node.node_id, kind: other.to_string() }),
     }
 }
@@ -307,6 +309,7 @@ const RESERVED_STRUCT_NAMES: &[&str] = &[
     "EventTimeWindowCartridge",
     "OnlineMomentsFaerCartridge",
     "MultiTableRegexRouter",
+    "PrivacyMaskCartridge",
 ];
 
 /// Sanitizes an arbitrary pipeline name into an UpperCamelCase Rust struct ending with `Cartridge`.

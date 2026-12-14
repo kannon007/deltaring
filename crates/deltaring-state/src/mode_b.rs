@@ -3,19 +3,30 @@
 //!
 //! Physical key layout: `[vnode_be16 | slot_be16 | user_key]`.
 
-use std::collections::BTreeMap;
-use std::ops::Bound;
-use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
-
 use deltaring_core::CoreError;
 
-use crate::overlay_store::EpochOverlayStore;
+pub use crate::mem_store::MemStateStore;
 use crate::snapshot::SNAPSHOT_GROUPS;
 
 pub const MODE_B_HEADER_BYTES: usize = 4;
+pub const SCRATCH_HEADER_BYTES: usize = 2;
 pub const DEFAULT_MAX_UNDO_EPOCHS: usize = 64;
 pub(crate) type UndoEntry = (Vec<u8>, Option<Vec<u8>>);
 pub(crate) type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// Bounded page returned by [`StateStore::scan_prefix_page`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanPage {
+    pub items: KvPairs,
+    pub next_cursor: Option<Vec<u8>>,
+}
+
+/// Bounded key-only page returned by [`StateStore::scratch_scan_keys_page`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyPage {
+    pub keys: Vec<Vec<u8>>,
+    pub next_cursor: Option<Vec<u8>>,
+}
 
 /// Fallible, `(vnode, slot)`-isolated `Mode B` persistent wide-table state interface.
 pub trait StateStore: Send + Sync + 'static {
@@ -29,6 +40,69 @@ pub trait StateStore: Send + Sync + 'static {
     ) -> Result<(), CoreError>;
     #[allow(clippy::type_complexity)]
     fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError>;
+
+    /// Paginated prefix scan bounded by both `max_items` and `max_bytes` (returns at least 1
+    /// matching item when available so single large values always make forward progress).
+    fn scan_prefix_page(
+        &self,
+        vnode: u16,
+        slot: u16,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<ScanPage, CoreError> {
+        let cap_items = max_items.max(1);
+        let cap_bytes = max_bytes.max(1);
+        let mut items = Vec::new();
+        let mut bytes = 0usize;
+        let mut has_more = false;
+        for (k, v) in self.prefix_scan(vnode, slot, prefix)? {
+            if start_after.is_some_and(|a| k.as_slice() <= a) {
+                continue;
+            }
+            let entry_bytes = k.len().saturating_add(v.len());
+            if items.len() >= cap_items || (!items.is_empty() && bytes.saturating_add(entry_bytes) > cap_bytes) {
+                has_more = true;
+                break;
+            }
+            bytes = bytes.saturating_add(entry_bytes);
+            items.push((k, v));
+        }
+        let next_cursor = has_more.then(|| items.last().map(|(k, _)| k.clone())).flatten();
+        Ok(ScanPage { items, next_cursor })
+    }
+
+    /// Writes a crash-discarded scratch entry bypassing epoch overlay and undo logs.
+    fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), CoreError> {
+        self.write_batch(0, ns, &[(key, Some(val))])
+    }
+
+    /// Reads a scratch entry written via [`Self::scratch_put`].
+    fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.get(0, ns, key)
+    }
+
+    /// Deletes a batch of scratch keys bypassing epoch overlay and undo logs.
+    fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), CoreError> {
+        let ops: Vec<(&[u8], Option<&[u8]>)> = keys.iter().map(|&k| (k, None)).collect();
+        self.write_batch(0, ns, &ops)
+    }
+
+    /// Key-only paginated scan over scratch namespace `ns` (never materializes large values).
+    fn scratch_scan_keys_page(
+        &self,
+        ns: u16,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        max_items: usize,
+    ) -> Result<KeyPage, CoreError> {
+        let page = self.scan_prefix_page(0, ns, prefix, start_after, max_items.max(1), usize::MAX)?;
+        Ok(KeyPage {
+            keys: page.items.into_iter().map(|(k, _)| k).collect(),
+            next_cursor: page.next_cursor,
+        })
+    }
     fn write_batch(
         &self,
         vnode: u16,
@@ -90,6 +164,14 @@ pub(crate) trait KvBackend: Send + Sync + 'static {
 
     fn backend_scan_prefix(&self, phys_prefix: &[u8]) -> Result<KvPairs, CoreError>;
 
+    fn backend_scan_prefix_page(
+        &self,
+        phys_prefix: &[u8],
+        start_after_phys: Option<&[u8]>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<(KvPairs, bool), CoreError>;
+
     fn backend_write_atomic(
         &self,
         data_ops: &[(&[u8], Option<&[u8]>)],
@@ -98,10 +180,41 @@ pub(crate) trait KvBackend: Send + Sync + 'static {
 
     fn backend_get_meta(&self, meta_key: &[u8]) -> Result<Option<Vec<u8>>, CoreError>;
     fn backend_scan_meta_prefix(&self, meta_prefix: &[u8]) -> Result<KvPairs, CoreError>;
+    fn backend_scan_meta_keys(&self, meta_prefix: &[u8]) -> Result<Vec<Vec<u8>>, CoreError>;
+    fn backend_scratch_put(&self, phys_key: &[u8], val: &[u8]) -> Result<(), CoreError>;
+    fn backend_scratch_get(&self, phys_key: &[u8]) -> Result<Option<Vec<u8>>, CoreError>;
+    fn backend_scratch_delete_batch(&self, phys_keys: &[&[u8]]) -> Result<(), CoreError>;
+    fn backend_scratch_scan_keys_page(
+        &self,
+        phys_prefix: &[u8],
+        start_after_phys: Option<&[u8]>,
+        max_items: usize,
+    ) -> Result<(Vec<Vec<u8>>, bool), CoreError>;
     fn backend_evict_cache(&self) -> Result<u64, CoreError>;
     fn backend_sync(&self) -> Result<(), CoreError> {
         Ok(())
     }
+}
+
+/// Encodes a physical scratch key: `[ns_be16 | user_key]`.
+#[inline]
+pub fn encode_scratch_key(ns: u16, user_key: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(SCRATCH_HEADER_BYTES + user_key.len());
+    buf.extend_from_slice(&ns.to_be_bytes());
+    buf.extend_from_slice(user_key);
+    buf
+}
+
+/// Strips the 2-byte `[ns_be16]` prefix from a physical scratch key.
+#[inline]
+pub fn strip_scratch_prefix(physical_key: &[u8]) -> Result<&[u8], CoreError> {
+    if physical_key.len() < SCRATCH_HEADER_BYTES {
+        return Err(CoreError::StateStore(format!(
+            "physical scratch key shorter than 2-byte header: {} bytes",
+            physical_key.len()
+        )));
+    }
+    Ok(&physical_key[SCRATCH_HEADER_BYTES..])
 }
 
 /// Encodes a physical Mode-B key: `[vnode_be16 | slot_be16 | user_key]`.
@@ -138,217 +251,6 @@ pub fn next_prefix_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     let mut upper = prefix[..=pos].to_vec();
     upper[pos] += 1;
     Some(upper)
-}
-
-/// Encodes undo entries as `[count_u32_le | (key_len_u32_le, key, has_prior_u8, [val_len, val])*]`.
-pub(crate) fn encode_undo_log(entries: &[UndoEntry]) -> Vec<u8> {
-    let count = u32::try_from(entries.len()).expect("undo entry count fits in u32");
-    let mut out = Vec::with_capacity(4 + entries.len() * 24);
-    out.extend_from_slice(&count.to_le_bytes());
-    for (key, prior) in entries {
-        let klen = u32::try_from(key.len()).expect("undo key length fits in u32");
-        out.extend_from_slice(&klen.to_le_bytes());
-        out.extend_from_slice(key);
-        match prior {
-            Some(val) => {
-                out.push(1);
-                let vlen = u32::try_from(val.len()).expect("undo value length fits in u32");
-                out.extend_from_slice(&vlen.to_le_bytes());
-                out.extend_from_slice(val);
-            }
-            None => out.push(0),
-        }
-    }
-    out
-}
-
-/// Decodes an undo log produced by [`encode_undo_log`].
-pub(crate) fn decode_undo_log(bytes: &[u8]) -> Result<Vec<UndoEntry>, CoreError> {
-    let read_u32 = |pos: &mut usize| -> Result<usize, CoreError> {
-        let end = pos
-            .checked_add(4)
-            .ok_or_else(|| CoreError::StateStore("undo offset overflow".into()))?;
-        let s = bytes
-            .get(*pos..end)
-            .ok_or_else(|| CoreError::StateStore("truncated undo header".into()))?;
-        *pos = end;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
-    };
-    let read_slice = |pos: &mut usize, len: usize| -> Result<Vec<u8>, CoreError> {
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| CoreError::StateStore("undo slice overflow".into()))?;
-        let s = bytes
-            .get(*pos..end)
-            .ok_or_else(|| CoreError::StateStore("truncated undo payload".into()))?;
-        *pos = end;
-        Ok(s.to_vec())
-    };
-    let mut pos = 0usize;
-    let count = read_u32(&mut pos)?;
-    let mut out = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let klen = read_u32(&mut pos)?;
-        let key = read_slice(&mut pos, klen)?;
-        let tag = *bytes
-            .get(pos)
-            .ok_or_else(|| CoreError::StateStore("truncated undo tag".into()))?;
-        pos += 1;
-        let prior = match tag {
-            0 => None,
-            1 => {
-                let vlen = read_u32(&mut pos)?;
-                Some(read_slice(&mut pos, vlen)?)
-            }
-            other => return Err(CoreError::StateStore(format!("invalid undo tag: {other}"))),
-        };
-        out.push((key, prior));
-    }
-    if pos != bytes.len() {
-        return Err(CoreError::StateStore(format!(
-            "trailing undo bytes: {pos}/{}",
-            bytes.len()
-        )));
-    }
-    Ok(out)
-}
-
-#[derive(Default)]
-struct MemData {
-    data: BTreeMap<Vec<u8>, Vec<u8>>,
-    meta: BTreeMap<Vec<u8>, Vec<u8>>,
-}
-
-#[derive(Default)]
-struct MemBackend {
-    inner: RwLock<MemData>,
-}
-
-impl MemBackend {
-    fn read_lock(&self) -> Result<RwLockReadGuard<'_, MemData>, CoreError> {
-        self.inner
-            .read()
-            .map_err(|_| CoreError::StateStore("MemBackend read lock poisoned".into()))
-    }
-
-    fn write_lock(&self) -> Result<RwLockWriteGuard<'_, MemData>, CoreError> {
-        self.inner
-            .write()
-            .map_err(|_| CoreError::StateStore("MemBackend write lock poisoned".into()))
-    }
-}
-
-fn scan_btree_prefix(map: &BTreeMap<Vec<u8>, Vec<u8>>, prefix: &[u8]) -> KvPairs {
-    let bounds = (
-        Bound::Included(prefix.to_vec()),
-        next_prefix_bound(prefix).map_or(Bound::Unbounded, Bound::Excluded),
-    );
-    map.range(bounds).map(|(k, v)| (k.clone(), v.clone())).collect()
-}
-
-impl KvBackend for MemBackend {
-    fn backend_get(&self, phys_key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        Ok(self.read_lock()?.data.get(phys_key).cloned())
-    }
-
-    fn backend_scan_prefix(&self, phys_prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        Ok(scan_btree_prefix(&self.read_lock()?.data, phys_prefix))
-    }
-
-    fn backend_write_atomic(
-        &self,
-        data_ops: &[(&[u8], Option<&[u8]>)],
-        meta_ops: &[(&[u8], Option<&[u8]>)],
-    ) -> Result<(), CoreError> {
-        let mut guard = self.write_lock()?;
-        for &(k, v_opt) in meta_ops {
-            match v_opt {
-                Some(v) => { guard.meta.insert(k.to_vec(), v.to_vec()); }
-                None => { guard.meta.remove(k); }
-            }
-        }
-        for &(k, v_opt) in data_ops {
-            match v_opt {
-                Some(v) => { guard.data.insert(k.to_vec(), v.to_vec()); }
-                None => { guard.data.remove(k); }
-            }
-        }
-        Ok(())
-    }
-
-    fn backend_get_meta(&self, meta_key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        Ok(self.read_lock()?.meta.get(meta_key).cloned())
-    }
-
-    fn backend_scan_meta_prefix(&self, meta_prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        Ok(scan_btree_prefix(&self.read_lock()?.meta, meta_prefix))
-    }
-
-    fn backend_evict_cache(&self) -> Result<u64, CoreError> {
-        Ok(0)
-    }
-}
-
-/// Deterministic in-memory `StateStore` backed by `EpochOverlayStore<MemBackend>`.
-pub struct MemStateStore(EpochOverlayStore<MemBackend>);
-
-impl Default for MemStateStore {
-    fn default() -> Self { Self::new() }
-}
-
-impl MemStateStore {
-    pub fn new() -> Self { Self::with_max_undo_epochs(DEFAULT_MAX_UNDO_EPOCHS) }
-    pub fn with_max_undo_epochs(max_undo_epochs: usize) -> Self {
-        Self(EpochOverlayStore::new(MemBackend::default(), max_undo_epochs))
-    }
-}
-
-impl StateStore for MemStateStore {
-    fn get(&self, vnode: u16, slot: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.0.get(vnode, slot, key)
-    }
-    fn multi_get(&self, vnode: u16, slot: u16, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> {
-        self.0.multi_get(vnode, slot, keys, out)
-    }
-    fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        self.0.prefix_scan(vnode, slot, prefix)
-    }
-    fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
-        self.0.write_batch(vnode, slot, mutations)
-    }
-    fn commit_epoch(&self, epoch_id: u64) -> Result<(), CoreError> {
-        self.0.commit_epoch(epoch_id)
-    }
-    fn rollback_uncommitted(&self) -> Result<(), CoreError> {
-        self.0.rollback_uncommitted()
-    }
-    fn recover_to_epoch(&self, target_epoch: u64) -> Result<(), CoreError> {
-        self.0.recover_to_epoch(target_epoch)
-    }
-    fn committed_epoch(&self) -> Result<u64, CoreError> {
-        self.0.committed_epoch()
-    }
-    fn evict_cold_cache(&self) -> Result<u64, CoreError> {
-        self.0.evict_cold_cache()
-    }
-    fn prepare_staggered_catchup(&self, target_epoch: u64, group_epochs: &[Option<u64>; SNAPSHOT_GROUPS]) -> Result<(), CoreError> {
-        self.0.prepare_staggered_catchup(target_epoch, group_epochs)
-    }
-    fn finish_staggered_catchup(&self) -> Result<(), CoreError> {
-        self.0.finish_staggered_catchup()
-    }
-    fn begin_savepoint(&self) -> Result<(), CoreError> {
-        self.0.begin_savepoint()
-    }
-    fn commit_savepoint(&self) -> Result<(), CoreError> {
-        self.0.commit_savepoint()
-    }
-    fn rollback_savepoint(&self) -> Result<(), CoreError> {
-        self.0.rollback_savepoint()
-    }
-    fn flush_durable(&self) -> Result<(), CoreError> {
-        self.0.flush_durable()
-    }
 }
 
 #[cfg(test)]

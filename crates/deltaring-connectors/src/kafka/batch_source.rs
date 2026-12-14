@@ -1,0 +1,194 @@
+//! Pure Safe-Rust Kafka Bounded/Snapshot Batch Source (`kafka::batch_source`).
+//!
+//! Implements `SourceMetadata + SplitEnumerator + SplitReader` (`ManagedBatchSource` via blanket impl).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_schema::SchemaRef;
+use deltaring_connector::{
+    ConnectorError, NamespaceFilter, SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc,
+    SplitEnumerator, SplitReader, TableId, TableSpec,
+};
+use deltaring_core::DeltaBatch;
+use serde::{Deserialize, Serialize};
+
+use crate::formats::StreamFormatCodec;
+
+use super::cluster::KafkaClusterClient;
+use super::source::KafkaSourceRuntimeConfig;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct KafkaBatchSplitPayload {
+    topic: String,
+    partition: i32,
+    start_offset: i64,
+    end_offset_excl: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct KafkaBatchEnumCursor {
+    next_partition_idx: usize,
+    next_offset: Option<i64>,
+    end_offsets: BTreeMap<i32, i64>,
+    next_split_id: u64,
+}
+
+/// Pure Safe-Rust Kafka bounded/snapshot batch source (`ManagedBatchSource` via blanket impl).
+pub struct KafkaBatchSource {
+    cfg: KafkaSourceRuntimeConfig,
+    cluster: KafkaClusterClient,
+    codec: Arc<dyn StreamFormatCodec>,
+    schema: SchemaRef,
+    epoch_counter: u64,
+}
+
+impl KafkaBatchSource {
+    pub fn connect(
+        cfg: KafkaSourceRuntimeConfig,
+        codec: Arc<dyn StreamFormatCodec>,
+        schema: SchemaRef,
+    ) -> Result<Self, ConnectorError> {
+        let mut cluster = KafkaClusterClient::new(cfg.cluster.clone());
+        let _ = cluster.refresh_metadata(Some(&cfg.topics))?;
+        Ok(Self { cfg, cluster, codec, schema, epoch_counter: 1 })
+    }
+}
+
+impl SourceMetadata for KafkaBatchSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            supports_cdc: true,
+            supports_exported_snapshot: false,
+            emits_full_before_image: false,
+            emits_unchanged_large_cols: true,
+        }
+    }
+
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        let meta = self.cluster.refresh_metadata(Some(&self.cfg.topics))?;
+        let mut out = Vec::new();
+        for t in meta.topics {
+            if t.error_code != 0 || t.is_internal {
+                continue;
+            }
+            if !self.cfg.topics.iter().any(|cfg_t| cfg_t == &t.name) {
+                continue;
+            }
+            let tid = TableId::new("kafka", t.name);
+            if let Some(ref nss) = filter.namespaces {
+                if !nss.iter().any(|n| n == &tid.namespace) {
+                    continue;
+                }
+            }
+            out.push(tid);
+        }
+        Ok(out)
+    }
+
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        Ok(TableSpec::new(table.clone(), Arc::clone(&self.schema), self.cfg.pk_columns.clone()))
+    }
+}
+
+impl SplitEnumerator for KafkaBatchSource {
+    fn next_split(
+        &mut self,
+        table: &TableSpec,
+        cursor: Option<&SplitCursor>,
+        target_rows: usize,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        let topic = &table.id.name;
+        let parts = self.cluster.topic_partitions(topic);
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let mut state: KafkaBatchEnumCursor = match cursor {
+            Some(c) if !c.0.is_empty() => serde_json::from_slice(&c.0)
+                .map_err(|e| ConnectorError::InvalidInput(format!("bad Kafka split cursor: {e}")))?,
+            _ => {
+                let end_offsets = self.cluster.list_offsets_all(topic, &parts, -1, self.cfg.read_committed)?;
+                KafkaBatchEnumCursor { next_partition_idx: 0, next_offset: None, end_offsets, next_split_id: 1 }
+            }
+        };
+        let step = (target_rows.max(1)) as i64;
+        while state.next_partition_idx < parts.len() {
+            let p = parts[state.next_partition_idx];
+            let end_off = state.end_offsets.get(&p).copied().unwrap_or(0);
+            let start_off = match state.next_offset {
+                Some(o) => o,
+                None => self.cluster.list_offsets_all(topic, &[p], -2, self.cfg.read_committed)?.get(&p).copied().unwrap_or(0),
+            };
+            if start_off >= end_off {
+                state.next_partition_idx += 1;
+                state.next_offset = None;
+                continue;
+            }
+            let chunk_end = (start_off + step).min(end_off);
+            let split_payload = serde_json::to_vec(&KafkaBatchSplitPayload {
+                topic: topic.clone(),
+                partition: p,
+                start_offset: start_off,
+                end_offset_excl: chunk_end,
+            })
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            if chunk_end >= end_off {
+                state.next_partition_idx += 1;
+                state.next_offset = None;
+            } else {
+                state.next_offset = Some(chunk_end);
+            }
+            let split_id = state.next_split_id.max(1);
+            state.next_split_id = split_id.saturating_add(1);
+            let next_cur = SplitCursor(
+                serde_json::to_vec(&state).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
+            );
+            return Ok(Some((SplitDesc { split_id, payload: split_payload }, next_cur)));
+        }
+        Ok(None)
+    }
+}
+
+impl SplitReader for KafkaBatchSource {
+    fn read_split(
+        &mut self,
+        table: &TableSpec,
+        split: &SplitDesc,
+    ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        let info: KafkaBatchSplitPayload = serde_json::from_slice(&split.payload)
+            .map_err(|e| ConnectorError::InvalidInput(format!("bad Kafka split payload: {e}")))?;
+        let mut records = Vec::new();
+        let mut next_off = info.start_offset;
+        while next_off < info.end_offset_excl {
+            let (_resp, dec) = self.cluster.fetch_partition_decoded(
+                &info.topic,
+                info.partition,
+                next_off,
+                self.cfg.fetch_max_bytes as i32,
+                self.cfg.fetch_max_wait_ms as i32,
+                self.cfg.read_committed,
+            )?;
+            let Some(adv) = dec.next_fetch_offset else { break };
+            for r in dec.records {
+                if r.offset >= info.start_offset && r.offset < info.end_offset_excl {
+                    records.push(r);
+                }
+            }
+            if adv <= next_off {
+                break;
+            }
+            next_off = adv;
+        }
+        if records.is_empty() {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let slices: Vec<(&[u8], i64)> = records
+            .iter()
+            .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
+            .collect();
+        let ep = self.epoch_counter;
+        self.epoch_counter = self.epoch_counter.saturating_add(1);
+        let cb = self.codec.decode_batch(&slices, &table.schema, self.cfg.pipeline_id, 1, ep)?;
+        Ok(Box::new(std::iter::once(Ok(cb.batch))))
+    }
+}

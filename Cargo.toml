@@ -11,6 +11,7 @@ members = [
     "crates/deltaring-gateway",
     "bins/deltaringd",
     "bins/deltaring-cli",
+    "bins/deltaring-mongo-sidecar",
 ]
 
 [workspace.package]
@@ -41,7 +42,7 @@ deltaring-plan = { path = "crates/deltaring-plan", default-features = false }
 deltaring-wasm = { path = "crates/deltaring-wasm", default-features = false }
 deltaring-connector = { path = "crates/deltaring-connector" }
 deltaring-connectors = { path = "crates/deltaring-connectors" }
-deltaring-gateway = { path = "crates/deltaring-gateway" }
+deltaring-gateway = { path = "crates/deltaring-gateway", default-features = false }
 
 # Unified Columnar & Mechanical Sympathy Stack (Single Locked Arrow 60.2 Version)
 arrow-array = { version = "60.2", default-features = false, features = ["ffi"] }
@@ -69,9 +70,15 @@ datafusion-optimizer = { version = "56.0.0", default-features = false }
 
 # Wait-free SPSC ring, RawTable index, and CPU affinity
 bytes = "1"
+snap = "1.1"
+lz4_flex = { version = "0.14", default-features = false, features = ["frame"] }
+zstd = { version = "0.14", default-features = false }
 rtrb = "0.3"
 hashbrown = "0.15"
 core_affinity = "0.8"
+socket2 = "0.6"
+signal-hook = { version = "0.3", default-features = false }
+ctrlc = { version = "3.4.5", default-features = false }
 
 # Phase-2 Dual-Mode State (Mode-B LSM / Cloud SlateDB) & Optional Linux Allocator
 fjall = "2.11.2"

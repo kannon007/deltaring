@@ -7,10 +7,14 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 pub(crate) use super::auth_codec::{
-    caching_sha2_scramble, mysql_native_scramble, parse_column_def41, parse_err_packet,
-    read_lenenc_bytes, read_lenenc_int,
+    build_handshake_response41, caching_sha2_scramble, mysql_native_scramble, parse_column_def41,
+    parse_err_packet, parse_handshake_v10, read_lenenc_bytes, read_lenenc_int,
 };
+use super::gtid::MysqlGtidSet;
 use super::rsa_oaep::encrypt_caching_sha2_rsa;
+use crate::tcp_util::{
+    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
+};
 
 const CLIENT_LONG_PASSWORD: u32 = 0x0000_0001;
 const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
@@ -86,12 +90,17 @@ pub struct MysqlQueryResult {
 pub struct MysqlWireClient {
     cfg: MysqlClientConfig,
     stream: TcpStream,
+    server_version: String,
+    server_caps: u32,
     closed: bool,
     ensured_ledgers: HashSet<String>,
 }
 
 impl MysqlWireClient {
     pub fn connect(cfg: &MysqlClientConfig) -> Result<Self, MysqlError> {
+        if cfg.connect_timeout.is_zero() {
+            return Err(MysqlError::Io("MySQL connect_timeout must be non-zero".into()));
+        }
         let addr = (cfg.host.as_str(), cfg.port)
             .to_socket_addrs()
             .map_err(|e| MysqlError::Io(format!("resolve {}:{}: {e}", cfg.host, cfg.port)))?
@@ -99,10 +108,14 @@ impl MysqlWireClient {
             .ok_or_else(|| MysqlError::Io("no socket addr resolved".into()))?;
         let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
             .map_err(|e| MysqlError::Io(format!("connect {addr}: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(cfg.io_timeout)).map_err(|e| MysqlError::Io(e.to_string()))?;
-        stream.set_write_timeout(Some(cfg.io_timeout)).map_err(|e| MysqlError::Io(e.to_string()))?;
-        let mut client = Self { cfg: cfg.clone(), stream, closed: false, ensured_ledgers: HashSet::new() };
+        configure_sync_tcp(
+            &stream, cfg.io_timeout, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
+        )
+        .map_err(|e| MysqlError::Io(format!("configure TCP failed: {e}")))?;
+        let mut client = Self {
+            cfg: cfg.clone(), stream, server_version: String::new(), server_caps: 0,
+            closed: false, ensured_ledgers: HashSet::new(),
+        };
         client.handshake(cfg)?;
         client.execute(
             "SET NAMES utf8mb4, time_zone = '+00:00', \
@@ -112,12 +125,22 @@ impl MysqlWireClient {
     }
 
     pub fn is_closed(&self) -> bool { self.closed }
+    pub fn server_version(&self) -> &str { &self.server_version }
+    pub fn is_mariadb(&self) -> bool { self.server_version.to_ascii_lowercase().contains("mariadb") }
+    pub fn config(&self) -> &MysqlClientConfig { &self.cfg }
     pub fn open_sibling(&self) -> Result<Self, MysqlError> { Self::connect(&self.cfg) }
     pub fn reconnect(&mut self) -> Result<(), MysqlError> {
         let fresh = Self::connect(&self.cfg)?;
         self.stream = fresh.stream;
+        self.server_version = fresh.server_version;
+        self.server_caps = fresh.server_caps;
         self.closed = false;
         Ok(())
+    }
+    pub fn reconnect_to(&mut self, host: &str, port: u16) -> Result<(), MysqlError> {
+        self.cfg.host = host.to_string();
+        self.cfg.port = port;
+        self.reconnect()
     }
 
     pub fn is_ledger_ensured(&self, db: &str) -> bool { self.ensured_ledgers.contains(db) }
@@ -158,69 +181,30 @@ impl MysqlWireClient {
 
     fn handshake(&mut self, cfg: &MysqlClientConfig) -> Result<(), MysqlError> {
         let (seq, init) = self.read_packet()?;
-        if init.first() == Some(&0xFF) { return Err(parse_err_packet(&init)); }
-        if init.first() != Some(&10) {
-            return Err(MysqlError::Protocol(format!("unsupported MySQL handshake version {:?}", init.first())));
-        }
-        let ver_nul = init[1..].iter().position(|&b| b == 0).ok_or_else(|| MysqlError::Protocol("unterminated server_version".into()))? + 1;
-        let mut off = ver_nul + 1 + 4;
-        if off + 27 > init.len() {
-            return Err(MysqlError::Protocol("truncated MySQL HandshakeV10".into()));
-        }
-        let mut seed = Vec::with_capacity(20);
-        seed.extend_from_slice(&init[off..off + 8]);
-        off += 9;
-        let cap_lo = u16::from_le_bytes([init[off], init[off + 1]]);
-        off += 5;
-        let cap_hi = u16::from_le_bytes([init[off], init[off + 1]]);
-        let server_caps = u32::from(cap_lo) | (u32::from(cap_hi) << 16);
-        let auth_len = init[off + 2] as usize;
-        off += 13;
-        if (server_caps & CLIENT_SECURE_CONNECTION) != 0 {
-            let part2_total = auth_len.saturating_sub(8).max(13);
-            if off + part2_total > init.len() {
-                return Err(MysqlError::Protocol("truncated auth_plugin_data_part_2".into()));
-            }
-            seed.extend_from_slice(&init[off..off + 12]);
-            off += part2_total;
-        }
-        let srv_plugin = if (server_caps & CLIENT_PLUGIN_AUTH) != 0 && off < init.len() {
-            let end = init[off..].iter().position(|&b| b == 0).map_or(init.len(), |p| off + p);
-            std::str::from_utf8(&init[off..end]).unwrap_or("mysql_native_password")
-        } else {
-            "mysql_native_password"
-        };
-        let use_sha2 = srv_plugin == "caching_sha2_password";
+        let hs = parse_handshake_v10(&init)?;
+        self.server_version = hs.server_version;
+        self.server_caps = hs.server_caps;
+        let has_plugin_auth = (hs.server_caps & CLIENT_PLUGIN_AUTH) != 0;
+        let use_sha2 = hs.plugin_name == "caching_sha2_password";
 
         let mut flags = CLIENT_LONG_PASSWORD | CLIENT_FOUND_ROWS | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41
-            | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH;
+            | CLIENT_TRANSACTIONS | CLIENT_SECURE_CONNECTION;
+        if has_plugin_auth { flags |= CLIENT_PLUGIN_AUTH; }
         if cfg.database.is_some() { flags |= CLIENT_CONNECT_WITH_DB; }
         let cred = cfg.auth_credential.as_deref().unwrap_or("");
         let (plugin_name, auth_resp) = if use_sha2 {
-            ("caching_sha2_password", caching_sha2_scramble(cred, &seed))
+            ("caching_sha2_password", caching_sha2_scramble(cred, &hs.seed))
         } else {
-            ("mysql_native_password", mysql_native_scramble(cred, &seed))
+            ("mysql_native_password", mysql_native_scramble(cred, &hs.seed))
         };
-
-        let mut resp = Vec::with_capacity(140);
-        resp.extend_from_slice(&flags.to_le_bytes());
-        resp.extend_from_slice(&(MAX_MYSQL_PACKET_BYTES as u32).to_le_bytes());
-        resp.push(45u8);
-        resp.extend_from_slice(&[0u8; 23]);
-        resp.extend_from_slice(cfg.user.as_bytes());
-        resp.push(0);
-        resp.push(auth_resp.len() as u8);
-        resp.extend_from_slice(&auth_resp);
-        if let Some(ref db) = cfg.database {
-            resp.extend_from_slice(db.as_bytes());
-            resp.push(0);
-        }
-        resp.extend_from_slice(plugin_name.as_bytes());
-        resp.push(0);
+        let resp = build_handshake_response41(
+            flags, MAX_MYSQL_PACKET_BYTES as u32, &cfg.user, &auth_resp,
+            cfg.database.as_deref(), has_plugin_auth, plugin_name,
+        );
         self.write_packet(seq.wrapping_add(1), &resp)?;
 
         let (mut rseq, mut rpkt) = self.read_packet()?;
-        let mut active_seed = seed;
+        let mut active_seed = hs.seed;
         let mut active_sha2 = use_sha2;
         if rpkt.first() == Some(&0xFE) && rpkt.len() > 1 {
             let nul = rpkt[1..].iter().position(|&b| b == 0).ok_or_else(|| MysqlError::Protocol("unterminated AuthSwitch plugin".into()))? + 1;
@@ -315,6 +299,7 @@ impl MysqlWireClient {
     }
 
     pub fn send_binlog_dump_nonblock(&mut self, server_id: u32, binlog_file: &str, binlog_pos: u32) -> Result<(), MysqlError> {
+        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
         let mut pkt = Vec::with_capacity(11 + binlog_file.len());
         pkt.push(0x12);
         pkt.extend_from_slice(&binlog_pos.max(4).to_le_bytes());
@@ -324,7 +309,14 @@ impl MysqlWireClient {
         self.write_packet(0, &pkt)
     }
 
+    pub fn send_binlog_dump_gtid(&mut self, server_id: u32, gtid_set: &MysqlGtidSet, nonblock: bool) -> Result<(), MysqlError> {
+        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
+        let pkt = gtid_set.encode_binlog_dump_gtid_packet(server_id, nonblock);
+        self.write_packet(0, &pkt)
+    }
+
     pub fn read_binlog_packet(&mut self) -> Result<Option<Vec<u8>>, MysqlError> {
+        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
         let (_, pkt) = self.read_packet()?;
         match pkt.first() {
             Some(&0x00) => Ok(Some(pkt[1..].to_vec())),

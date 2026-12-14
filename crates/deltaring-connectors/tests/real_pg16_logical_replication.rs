@@ -345,8 +345,8 @@ fn real_pg16_dblog_backfill_toast_ddl_alp_parquet_and_confirmed_flush_lsn() {
         evolved_schema,
     );
     runtime.step_frame(barrier).expect("epoch barrier");
-    assert_eq!(runtime.sealed_ledgers.len(), 1);
-    runtime.sealed_ledgers[0].verify().expect("Four Iron Ledgers must balance");
+    assert_eq!(runtime.sealed_ledgers().len(), 1);
+    runtime.sealed_ledgers()[0].verify().expect("Four Iron Ledgers must balance");
 
     let alp_bytes = runtime.export_committed_alp_parquet().expect("export ALP Parquet");
     assert!(!alp_bytes.is_empty());

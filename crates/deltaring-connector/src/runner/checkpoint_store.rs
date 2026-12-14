@@ -2,17 +2,20 @@
 //! (`deltaring-connector::runner::checkpoint_store`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_ipc::writer::StreamWriter;
-use deltaring_core::deterministic_hash64;
+use deltaring_core::{deterministic_hash64, DlqErrorCode};
+use deltaring_state::write_file_atomic;
 use serde::{Deserialize, Serialize};
 
 use crate::lowering::LoweringLedger;
 use crate::model::{ConnectorCheckpointState, ConnectorError, InFlightEpochFence, TableId};
+use crate::runner::checkpoint_gc::{AsyncCheckpointReaper, SyncManifestRetention};
+use crate::runner::dlq_codec::wrap_plain_dlq_batch;
+use crate::runner::dlq_store::{write_structured_dlq_parquet, StructuredDlqBatch};
 
 /// Five-item epoch & cumulative conservation ledger (`AGENTS.md` §2.3):
 /// `source_rows + synthesized_rows == sink_committed_rows + filtered_rows + aux_dlq_rows`.
@@ -108,6 +111,13 @@ pub struct PersistedSyncCheckpoint {
     #[serde(default)]
     pub table_epochs: BTreeMap<String, u64>,
     pub iron_ledger: SyncIronLedger,
+    #[serde(default)]
+    pub rotated_dlq_rows: u64,
+    #[serde(default)]
+    pub table_numeric_checksums: BTreeMap<String, BTreeMap<String, i128>>,
+    /// Commercial C2 durable per-table baseline column allowlists (fail-closed across restarts).
+    #[serde(default)]
+    pub baseline_declared_columns: BTreeMap<String, Vec<String>>,
     pub state: ConnectorCheckpointState,
     pub checksum_u64: u64,
 }
@@ -185,33 +195,78 @@ pub trait SyncCheckpointStore {
     ) -> Result<(), ConnectorError> {
         Ok(())
     }
-}
 
-fn sync_parent_dir(_path: &Path) {
-    #[cfg(unix)]
-    if let Some(parent) = _path.parent() {
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+    /// Durably persists structured Parquet DLQ rows with error codes/columns/redaction and
+    /// disk-quota rotation, returning the count of historical DLQ rows rotated out.
+    fn persist_structured_dlq(
+        &mut self,
+        pipeline_id: u32,
+        table_ord: u32,
+        epoch_id: u64,
+        batches: &[StructuredDlqBatch],
+    ) -> Result<u64, ConnectorError> {
+        let plain: Vec<RecordBatch> = batches.iter().map(|b| b.rows.clone()).collect();
+        self.persist_dlq_batches(pipeline_id, table_ord, epoch_id, &plain)?;
+        Ok(0)
     }
 }
 
 /// Crash-atomic filesystem checkpoint store (`.tmp` write -> `sync_all` -> `rename` -> dir `fsync`).
 pub struct FsSyncCheckpointStore {
     dir: PathBuf,
+    dlq_dir: PathBuf,
     manifest_path: PathBuf,
+    max_dlq_bytes: u64,
+    secrets: Vec<String>,
+    retain_checkpoints: usize,
+    reaper: Option<Arc<AsyncCheckpointReaper>>,
+    last_saved_epoch: Option<u64>,
 }
 
 impl FsSyncCheckpointStore {
     pub fn new(dir: impl AsRef<Path>) -> Result<Self, ConnectorError> {
         let dir_path = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir_path)?;
-        Ok(Self { manifest_path: dir_path.join("sync_manifest.json"), dir: dir_path })
+        Ok(Self {
+            manifest_path: dir_path.join("sync_manifest.json"),
+            dlq_dir: dir_path.join("dlq"),
+            dir: dir_path,
+            max_dlq_bytes: 256 * 1024 * 1024,
+            secrets: Vec::new(),
+            retain_checkpoints: 1,
+            reaper: None,
+            last_saved_epoch: None,
+        })
     }
 
-    pub fn manifest_path(&self) -> &Path {
-        &self.manifest_path
+    pub fn with_retain_checkpoints(mut self, retain_checkpoints: usize) -> Self {
+        self.retain_checkpoints = retain_checkpoints.clamp(1, 64);
+        self
     }
+
+    pub fn with_reaper(mut self, reaper: Arc<AsyncCheckpointReaper>) -> Self {
+        self.reaper = Some(reaper);
+        self
+    }
+
+    pub fn with_dlq_dir(mut self, dlq_dir: impl Into<PathBuf>) -> Self {
+        self.dlq_dir = dlq_dir.into();
+        self
+    }
+
+    pub fn with_max_dlq_bytes(mut self, max_dlq_bytes: u64) -> Self {
+        self.max_dlq_bytes = max_dlq_bytes.max(4096);
+        self
+    }
+
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
+        self.secrets = secrets;
+        self
+    }
+
+    pub fn dir(&self) -> &Path { &self.dir }
+    pub fn dlq_dir(&self) -> &Path { &self.dlq_dir }
+    pub fn manifest_path(&self) -> &Path { &self.manifest_path }
 }
 
 impl SyncCheckpointStore for FsSyncCheckpointStore {
@@ -227,18 +282,32 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
     }
 
     fn save(&mut self, ckpt: &PersistedSyncCheckpoint) -> Result<(), ConnectorError> {
+        if self.retain_checkpoints > 1 && self.manifest_path.is_file() {
+            let prev_ep = self.last_saved_epoch.unwrap_or_else(|| {
+                fs::read(&self.manifest_path)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<PersistedSyncCheckpoint>(&b).ok())
+                    .map_or(0, |c| c.committed_epoch)
+            });
+            SyncManifestRetention::archive_current_before_save(
+                &self.dir,
+                prev_ep,
+                self.retain_checkpoints,
+            )?;
+        }
         let mut sealed = ckpt.clone();
         sealed.seal_checksum()?;
         let bytes = serde_json::to_vec_pretty(&sealed)
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        let tmp_path = self.manifest_path.with_extension("json.tmp");
-        {
-            let mut f = File::create(&tmp_path)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
+        write_file_atomic(&self.manifest_path, &bytes)?;
+        self.last_saved_epoch = Some(sealed.committed_epoch);
+        if self.retain_checkpoints > 1 {
+            SyncManifestRetention::prune_after_save(
+                &self.dir,
+                self.retain_checkpoints,
+                self.reaper.as_deref(),
+            );
         }
-        fs::rename(&tmp_path, &self.manifest_path)?;
-        sync_parent_dir(&self.manifest_path);
         Ok(())
     }
 
@@ -249,27 +318,33 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
         epoch_id: u64,
         batches: &[RecordBatch],
     ) -> Result<(), ConnectorError> {
-        if batches.is_empty() {
-            return Ok(());
-        }
-        let dlq_dir = self.dir.join("dlq");
-        fs::create_dir_all(&dlq_dir)?;
-        let dst = dlq_dir.join(format!("dlq_p{pipeline_id}_t{table_ord}_e{epoch_id}.arrow"));
-        let tmp = dst.with_extension("arrow.tmp");
-        {
-            let mut f = File::create(&tmp)?;
-            let mut w = StreamWriter::try_new(&mut f, batches[0].schema().as_ref())?;
-            for b in batches {
-                if b.num_rows() > 0 {
-                    w.write(b)?;
-                }
-            }
-            w.finish()?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &dst)?;
-        sync_parent_dir(&dst);
+        let tid = TableId::new("default", format!("t{table_ord}"));
+        let structured: Vec<StructuredDlqBatch> = batches
+            .iter()
+            .filter(|b| b.num_rows() > 0)
+            .map(|b| wrap_plain_dlq_batch(&tid, None, 0, b.clone(), DlqErrorCode::ParseError, None))
+            .collect();
+        let _ = self.persist_structured_dlq(pipeline_id, table_ord, epoch_id, &structured)?;
         Ok(())
+    }
+
+    fn persist_structured_dlq(
+        &mut self,
+        pipeline_id: u32,
+        table_ord: u32,
+        epoch_id: u64,
+        batches: &[StructuredDlqBatch],
+    ) -> Result<u64, ConnectorError> {
+        let secret_refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        write_structured_dlq_parquet(
+            &self.dlq_dir,
+            pipeline_id,
+            table_ord,
+            epoch_id,
+            batches,
+            self.max_dlq_bytes,
+            &secret_refs,
+        )
     }
 }
 

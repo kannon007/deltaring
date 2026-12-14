@@ -1,0 +1,342 @@
+//! Live Database Endpoint Checks (PG / MySQL) for `deltaring doctor` (`B6.2`).
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
+use std::time::Duration;
+
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
+use deltaring_connector::SinkConfig;
+use deltaring_connector::{DoctorCheck, JobSpec};
+
+#[cfg(feature = "postgres")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_pg_source(
+    spec: &JobSpec,
+    host: &str,
+    port: u16,
+    user: &str,
+    password: Option<&str>,
+    database: &str,
+    slot_name: Option<&str>,
+    publication: Option<&str>,
+    create_slot: bool,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    checks: &mut Vec<DoctorCheck>,
+    scrub: &dyn Fn(String) -> String,
+) {
+    let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
+    cfg.auth_credential = password.map(str::to_string);
+    cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
+    cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    let mut client = match crate::postgres::PgQueryClient::connect(&cfg) {
+        Ok(c) => {
+            checks.push(DoctorCheck::pass("source.pg.connect", format!("connected to {host}:{port}/{database}")));
+            c
+        }
+        Err(e) => {
+            checks.push(DoctorCheck::fail("source.pg.connect", scrub(e.to_string()), None));
+            return;
+        }
+    };
+    if !spec.read_mode.is_streaming() {
+        return;
+    }
+
+    if let Ok(r) = client.query_rows("SHOW wal_level") {
+        let lvl = cell_str(&r.rows, 0, 0).unwrap_or_default();
+        if lvl.eq_ignore_ascii_case("logical") {
+            checks.push(DoctorCheck::pass("source.pg.wal_level", "wal_level = logical"));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "source.pg.wal_level",
+                format!("wal_level is '{lvl}', expected 'logical'"),
+                Some("ALTER SYSTEM SET wal_level = 'logical'; -- restart PostgreSQL".into()),
+            ));
+        }
+    }
+
+    if let Ok(r) = client.query_rows("SELECT rolreplication, rolsuper FROM pg_roles WHERE rolname = current_user") {
+        let repl = cell_str(&r.rows, 0, 0).as_deref() == Some("t");
+        let sup = cell_str(&r.rows, 0, 1).as_deref() == Some("t");
+        if repl || sup {
+            checks.push(DoctorCheck::pass("source.pg.replication_priv", format!("role '{user}' has REPLICATION privilege")));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "source.pg.replication_priv",
+                format!("role '{user}' lacks REPLICATION privilege"),
+                Some(format!("ALTER ROLE \"{}\" WITH REPLICATION;", user.replace('"', "\"\""))),
+            ));
+        }
+    }
+
+    if let Some(pub_name) = publication {
+        let esc = pub_name.replace('\'', "''");
+        if let Ok(r) = client.query_rows(&format!("SELECT COUNT(*) FROM pg_publication WHERE pubname = '{esc}'")) {
+            let cnt: u64 = cell_str(&r.rows, 0, 0).and_then(|s| s.parse().ok()).unwrap_or(0);
+            if cnt > 0 {
+                checks.push(DoctorCheck::pass("source.pg.publication", format!("publication '{pub_name}' exists")));
+            } else {
+                checks.push(DoctorCheck::fail(
+                    "source.pg.publication",
+                    format!("publication '{pub_name}' does not exist"),
+                    Some(format!("CREATE PUBLICATION \"{}\" FOR ALL TABLES;", pub_name.replace('"', "\"\""))),
+                ));
+            }
+        }
+    }
+
+    if let Some(slot) = slot_name {
+        let esc = slot.replace('\'', "''");
+        if let Ok(r) = client.query_rows(&format!("SELECT active FROM pg_replication_slots WHERE slot_name = '{esc}'")) {
+            if let Some(active) = cell_str(&r.rows, 0, 0) {
+                if active == "t" {
+                    checks.push(DoctorCheck::warn(
+                        "source.pg.slot",
+                        format!("replication slot '{slot}' is currently active on another connection"),
+                        None,
+                    ));
+                } else {
+                    checks.push(DoctorCheck::pass("source.pg.slot", format!("replication slot '{slot}' ready")));
+                }
+            } else if create_slot {
+                checks.push(DoctorCheck::pass("source.pg.slot", format!("slot '{slot}' will be auto-created (create_slot=true)")));
+            } else {
+                checks.push(DoctorCheck::fail(
+                    "source.pg.slot",
+                    format!("replication slot '{slot}' missing and create_slot=false"),
+                    Some(format!("SELECT pg_create_logical_replication_slot('{esc}', 'pgoutput');")),
+                ));
+            }
+        }
+    }
+
+    if let Ok(r) = client.query_rows(
+        "SELECT n.nspname, c.relname, c.relreplident::text \
+         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema')",
+    ) {
+        for row in &r.rows {
+            let (Some(ns), Some(tbl), Some(ri)) = (row_str(row, 0), row_str(row, 1), row_str(row, 2)) else { continue };
+            let tid = deltaring_connector::TableId::new(&ns, &tbl);
+            if !spec.tables.matches(&tid) {
+                continue;
+            }
+            if ri == "n" {
+                checks.push(DoctorCheck::fail(
+                    format!("source.pg.replica_identity.{ns}.{tbl}"),
+                    "REPLICA IDENTITY is NOTHING (CDC updates/deletes will fail)",
+                    Some(format!("ALTER TABLE \"{}\".\"{}\" REPLICA IDENTITY FULL;", ns.replace('"', "\"\""), tbl.replace('"', "\"\""))),
+                ));
+            } else if ri == "d" && matches!(spec.sink, SinkConfig::Iceberg { .. }) {
+                checks.push(DoctorCheck::warn(
+                    format!("source.pg.replica_identity.{ns}.{tbl}"),
+                    "REPLICA IDENTITY is DEFAULT; Iceberg CDC needs FULL for full before-images",
+                    Some(format!("ALTER TABLE \"{}\".\"{}\" REPLICA IDENTITY FULL;", ns.replace('"', "\"\""), tbl.replace('"', "\"\""))),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_pg_sink_2pc(
+    host: &str,
+    port: u16,
+    user: &str,
+    password: Option<&str>,
+    database: &str,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
+    cfg.auth_credential = password.map(str::to_string);
+    cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
+    cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    if let Ok(mut c) = crate::postgres::PgQueryClient::connect(&cfg) {
+        if let Ok(r) = c.query_rows("SHOW max_prepared_transactions") {
+            let mpt: u64 = cell_str(&r.rows, 0, 0).and_then(|s| s.parse().ok()).unwrap_or(0);
+            if mpt > 0 {
+                checks.push(DoctorCheck::pass("sink.pg.prepared_2pc", format!("max_prepared_transactions = {mpt}")));
+            } else {
+                checks.push(DoctorCheck::fail(
+                    "sink.pg.prepared_2pc",
+                    "max_prepared_transactions is 0 (Prepared2Pc will fail)",
+                    Some("ALTER SYSTEM SET max_prepared_transactions = 64; -- restart PostgreSQL".into()),
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(feature = "mysql")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_mysql_source(
+    spec: &JobSpec,
+    host: &str,
+    port: u16,
+    user: &str,
+    password: Option<&str>,
+    database: Option<&str>,
+    connect_timeout_ms: u64,
+    io_timeout_ms: u64,
+    checks: &mut Vec<DoctorCheck>,
+    scrub: &dyn Fn(String) -> String,
+) {
+    let mut cfg = crate::mysql::MysqlClientConfig::new(host, port, user, database.map(str::to_string));
+    cfg.auth_credential = password.map(str::to_string);
+    cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
+    cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    let mut client = match crate::mysql::MysqlWireClient::connect(&cfg) {
+        Ok(c) => {
+            checks.push(DoctorCheck::pass("source.mysql.connect", format!("connected to {host}:{port}")));
+            c
+        }
+        Err(e) => {
+            checks.push(DoctorCheck::fail("source.mysql.connect", scrub(e.to_string()), None));
+            return;
+        }
+    };
+    if !spec.read_mode.is_streaming() {
+        return;
+    }
+    if let Ok(r) = client.query("SELECT @@log_bin, @@binlog_format, @@binlog_row_image") {
+        let lb = cell_str(&r.rows, 0, 0).unwrap_or_default();
+        let fmt = cell_str(&r.rows, 0, 1).unwrap_or_default();
+        let img = cell_str(&r.rows, 0, 2).unwrap_or_default();
+        if lb == "1" || lb.eq_ignore_ascii_case("ON") {
+            checks.push(DoctorCheck::pass("source.mysql.log_bin", "log_bin enabled"));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "source.mysql.log_bin",
+                format!("log_bin is '{lb}' (disabled)"),
+                Some("-- enable log_bin=ON in my.cnf and restart MySQL".into()),
+            ));
+        }
+        if fmt.eq_ignore_ascii_case("ROW") {
+            checks.push(DoctorCheck::pass("source.mysql.binlog_format", "binlog_format = ROW"));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "source.mysql.binlog_format",
+                format!("binlog_format is '{fmt}', expected 'ROW'"),
+                Some("SET GLOBAL binlog_format = 'ROW';".into()),
+            ));
+        }
+        if img.eq_ignore_ascii_case("FULL") || img.eq_ignore_ascii_case("NOBLOB") {
+            checks.push(DoctorCheck::pass("source.mysql.binlog_row_image", format!("binlog_row_image = {img}")));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "source.mysql.binlog_row_image",
+                format!("binlog_row_image is '{img}', expected FULL or NOBLOB"),
+                Some("SET GLOBAL binlog_row_image = 'FULL';".into()),
+            ));
+        }
+    }
+    if let Ok(r) = client.query("SHOW GRANTS FOR CURRENT_USER()") {
+        let grants: String = r.rows.iter().filter_map(|row| row_str(row, 0)).collect::<Vec<_>>().join(" | ");
+        let upper = grants.to_ascii_uppercase();
+        let ok = upper.contains("ALL PRIVILEGES")
+            || (upper.contains("REPLICATION SLAVE") && upper.contains("REPLICATION CLIENT"));
+        if ok {
+            checks.push(DoctorCheck::pass("source.mysql.grants", "replication grants verified"));
+        } else {
+            checks.push(DoctorCheck::fail(
+                "source.mysql.grants",
+                format!("user '{user}' missing REPLICATION SLAVE / REPLICATION CLIENT"),
+                Some(format!("GRANT SELECT, REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO '{user}'@'%';")),
+            ));
+        }
+    }
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn row_str(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
+    row.get(col)
+        .and_then(Option::as_deref)
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(str::to_string)
+}
+
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+fn cell_str(rows: &[Vec<Option<Vec<u8>>>], r: usize, c: usize) -> Option<String> {
+    rows.get(r).and_then(|row| row_str(row, c))
+}
+
+#[cfg(feature = "olap")]
+pub(crate) fn check_clickhouse_sink(
+    cfg: &deltaring_connector::ClickHouseSinkConfig,
+    tables: &[deltaring_connector::TableSpec],
+    spec: &JobSpec,
+    checks: &mut Vec<DoctorCheck>,
+    scrub: &dyn Fn(String) -> String,
+) {
+    let mut client = match crate::factory_m2::build_clickhouse_client(
+        &cfg.endpoints,
+        &cfg.database,
+        &cfg.user,
+        cfg.password.as_ref(),
+        cfg.connect_timeout_ms,
+        cfg.io_timeout_ms,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            checks.push(DoctorCheck::fail("sink.clickhouse.connect", scrub(e.to_string()), None));
+            return;
+        }
+    };
+    match client.execute("SELECT 1") {
+        Ok(_) => checks.push(DoctorCheck::pass(
+            "sink.clickhouse.connect",
+            format!("connected to ClickHouse at {} (db={})", client.active_endpoint(), cfg.database),
+        )),
+        Err(e) => {
+            checks.push(DoctorCheck::fail("sink.clickhouse.connect", scrub(e.to_string()), None));
+            return;
+        }
+    }
+    if cfg.non_replicated_deduplication_window == 0 {
+        checks.push(DoctorCheck::warn(
+            "sink.clickhouse.dedup_window_config",
+            "sink.non_replicated_deduplication_window is 0; insert_deduplication_token replay suppression disabled on non-replicated MergeTree",
+            Some("Set non_replicated_deduplication_window: 1000 in sink config".into()),
+        ));
+    }
+    let target_names: Vec<String> = if !tables.is_empty() {
+        tables.iter().map(|t| spec.sink.target_table_for(&t.id).name).collect()
+    } else if let Some(ref tn) = cfg.table_name {
+        vec![tn.clone()]
+    } else {
+        Vec::new()
+    };
+    for tbl in target_names {
+        if let Ok(Some((engine, win))) = crate::clickhouse::query_clickhouse_dedup_window(&mut client, &cfg.database, &tbl) {
+            if win == 0 {
+                checks.push(DoctorCheck::warn(
+                    format!("sink.clickhouse.dedup_window.{}.{tbl}", cfg.database),
+                    format!(
+                        "existing non-replicated {engine} table '{}.{tbl}' has non_replicated_deduplication_window = 0; duplicate epoch token replay will not be deduplicated",
+                        cfg.database
+                    ),
+                    Some(format!(
+                        "ALTER TABLE `{}`.`{tbl}` MODIFY SETTING non_replicated_deduplication_window = 1000;",
+                        cfg.database
+                    )),
+                ));
+            } else {
+                checks.push(DoctorCheck::pass(
+                    format!("sink.clickhouse.dedup_window.{}.{tbl}", cfg.database),
+                    format!("table '{}.{tbl}' ({engine}) non_replicated_deduplication_window = {win}", cfg.database),
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub: &dyn Fn(String) -> String) {
+    crate::doctor_m3::check_m3_source(spec, checks, scrub);
+}
+
+pub(crate) fn check_m3_sink(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub: &dyn Fn(String) -> String) {
+    crate::doctor_m3::check_m3_sink(spec, checks, scrub);
+}

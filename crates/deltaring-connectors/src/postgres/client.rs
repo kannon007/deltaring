@@ -9,7 +9,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
+use crate::pg_wal::auth::{parse_pg_error_fields, run_pg_startup_auth};
 use crate::pg_wal::wire::PgWalError;
+use crate::tcp_util::{
+    configure_sync_tcp, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
+};
 
 const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -93,24 +97,40 @@ pub struct PgReplicationClient {
     stream: TcpStream,
     io_timeout: Duration,
     in_copy_both: bool,
+    closed: bool,
 }
 
 impl PgReplicationClient {
     /// Connects to PostgreSQL over TCP using `replication=database` startup parameters.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
+        if cfg.connect_timeout.is_zero() {
+            return Err(PgWalError::Protocol("PostgreSQL connect_timeout must be non-zero".into()));
+        }
         let addr = resolve_first_addr(&cfg.host, cfg.port)?;
         let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout)
             .map_err(|e| PgWalError::Protocol(format!("TCP connect to {addr} failed: {e}")))?;
-        let _ = stream.set_nodelay(true);
-        stream.set_read_timeout(Some(cfg.io_timeout))
-            .map_err(|e| PgWalError::Protocol(format!("set_read_timeout failed: {e}")))?;
-        stream.set_write_timeout(Some(cfg.io_timeout))
-            .map_err(|e| PgWalError::Protocol(format!("set_write_timeout failed: {e}")))?;
+        configure_sync_tcp(
+            &stream,
+            cfg.io_timeout,
+            DEFAULT_TCP_KEEPALIVE_IDLE,
+            DEFAULT_TCP_KEEPALIVE_INTERVAL,
+        )
+        .map_err(|e| PgWalError::Protocol(format!("configure TCP failed: {e}")))?;
 
-        let mut client = Self { stream, io_timeout: cfg.io_timeout, in_copy_both: false };
+        let mut client = Self { stream, io_timeout: cfg.io_timeout, in_copy_both: false, closed: false };
         client.send_startup(cfg)?;
-        client.finish_startup(cfg.auth_credential.as_deref())?;
+        client.finish_startup(&cfg.user, cfg.auth_credential.as_deref())?;
         Ok(client)
+    }
+
+    /// Returns `true` if the connection was closed or poisoned by a framing/transport error.
+    #[inline]
+    pub fn is_closed(&self) -> bool { self.closed }
+
+    fn poison_err(&mut self, msg: impl Into<String>) -> PgWalError {
+        self.closed = true;
+        self.in_copy_both = false;
+        PgWalError::Protocol(msg.into())
     }
 
     fn send_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
@@ -137,39 +157,11 @@ impl PgReplicationClient {
         self.write_all_flushed(&packet)
     }
 
-    fn finish_startup(&mut self, auth_credential: Option<&str>) -> Result<(), PgWalError> {
-        loop {
-            let (tag, body) = self.read_backend_frame_blocking()?;
-            match tag {
-                b'R' => {
-                    if body.len() < 4 {
-                        return Err(PgWalError::Protocol("truncated Authentication frame".into()));
-                    }
-                    let code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-                    match code {
-                        0 => {} // AuthenticationOk
-                        3 => {
-                            let cred = auth_credential.ok_or_else(|| {
-                                PgWalError::Protocol("server requested cleartext auth but none configured".into())
-                            })?;
-                            let mut payload = Vec::with_capacity(cred.len() + 1);
-                            payload.extend_from_slice(cred.as_bytes());
-                            payload.push(0);
-                            self.send_frontend_frame(b'p', &payload)?;
-                        }
-                        other => {
-                            return Err(PgWalError::Protocol(format!(
-                                "unsupported PostgreSQL auth method {other} (supports trust=0, cleartext=3)"
-                            )));
-                        }
-                    }
-                }
-                b'S' | b'K' | b'N' => {}
-                b'E' => return Err(PgWalError::Protocol(format!("PostgreSQL startup error: {}", parse_error_fields(&body)))),
-                b'Z' => return Ok(()),
-                other => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} during startup"))),
-            }
-        }
+    fn finish_startup(&mut self, user: &str, auth_credential: Option<&str>) -> Result<(), PgWalError> {
+        let _ = run_pg_startup_auth(&mut self.stream, user, auth_credential).inspect_err(|_| {
+            self.closed = true;
+        })?;
+        Ok(())
     }
 
     /// Executes `IDENTIFY_SYSTEM` on the replication connection.
@@ -182,7 +174,7 @@ impl PgReplicationClient {
             match tag {
                 b'T' | b'C' | b'N' => {}
                 b'D' => row = Some(parse_data_row(&body)?),
-                b'E' => return Err(PgWalError::Protocol(format!("IDENTIFY_SYSTEM failed: {}", parse_error_fields(&body)))),
+                b'E' => return Err(PgWalError::Protocol(format!("IDENTIFY_SYSTEM failed: {}", parse_pg_error_fields(&body)))),
                 b'Z' => break,
                 other => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} during IDENTIFY_SYSTEM"))),
             }
@@ -206,6 +198,20 @@ impl PgReplicationClient {
         start_lsn: u64,
         publication_names: &[&str],
     ) -> Result<(), PgWalError> {
+        let _ = self.start_logical_replication_v2(slot_name, start_lsn, publication_names, false)?;
+        Ok(())
+    }
+
+    /// Enters `CopyBoth` logical replication streaming; when `streaming == true`, requests
+    /// `pgoutput` v2 (`proto_version '2', streaming 'on'`) and transparently falls back to v1 if
+    /// the server does not support PG 14+ streaming. Returns `Ok(true)` if v2 streaming is active.
+    pub fn start_logical_replication_v2(
+        &mut self,
+        slot_name: &str,
+        start_lsn: u64,
+        publication_names: &[&str],
+        streaming: bool,
+    ) -> Result<bool, PgWalError> {
         self.ensure_not_copy_both("start_logical_replication")?;
         validate_pg_ident(slot_name, "slot_name")?;
         if publication_names.is_empty() {
@@ -215,29 +221,53 @@ impl PgReplicationClient {
             validate_pg_ident(pub_name, "publication_name")?;
         }
         let pubs = publication_names.join(",");
-        let cmd = format!(
+        if streaming {
+            let cmd_v2 = format!(
+                "START_REPLICATION SLOT \"{slot_name}\" LOGICAL {} \
+                 (proto_version '2', publication_names '{pubs}', messages 'true', streaming 'on')",
+                format_pg_lsn(start_lsn)
+            );
+            self.send_simple_query(&cmd_v2)?;
+            let mut v2_err: Option<String> = None;
+            loop {
+                let (tag, body) = self.read_backend_frame_blocking()?;
+                match tag {
+                    b'W' => { self.in_copy_both = true; return Ok(true); }
+                    b'N' => {}
+                    b'E' => v2_err = Some(parse_pg_error_fields(&body)),
+                    b'Z' => {
+                        let msg = v2_err.unwrap_or_else(|| "START_REPLICATION v2 rejected".into());
+                        let lower = msg.to_ascii_lowercase();
+                        if lower.contains("streaming") || lower.contains("proto_version") {
+                            break; // Safe fallback to pgoutput v1 on PG < 14
+                        }
+                        return Err(PgWalError::Protocol(format!("START_REPLICATION v2 failed: {msg}")));
+                    }
+                    other => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} awaiting CopyBothResponse"))),
+                }
+            }
+        }
+        let cmd_v1 = format!(
             "START_REPLICATION SLOT \"{slot_name}\" LOGICAL {} (proto_version '1', publication_names '{pubs}', messages 'true')",
             format_pg_lsn(start_lsn)
         );
-        self.send_simple_query(&cmd)?;
+        self.send_simple_query(&cmd_v1)?;
         loop {
             let (tag, body) = self.read_backend_frame_blocking()?;
             match tag {
-                b'W' => { self.in_copy_both = true; return Ok(()); }
+                b'W' => { self.in_copy_both = true; return Ok(false); }
                 b'N' => {}
-                b'E' => return Err(PgWalError::Protocol(format!("START_REPLICATION failed: {}", parse_error_fields(&body)))),
+                b'E' => return Err(PgWalError::Protocol(format!("START_REPLICATION failed: {}", parse_pg_error_fields(&body)))),
                 other => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} awaiting CopyBothResponse"))),
             }
         }
     }
 
-    /// Reads the next raw `CopyData` (`'w'` or `'k'`) payload, returning `Ok(None)` on read timeout or `CopyDone`.
     pub fn read_copy_data(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, PgWalError> {
-        if !self.in_copy_both {
-            return Err(PgWalError::Protocol("read_copy_data called before start_logical_replication".into()));
-        }
-        self.stream.set_read_timeout(Some(timeout))
-            .map_err(|e| PgWalError::Protocol(format!("set_read_timeout failed: {e}")))?;
+        if self.closed { return Err(PgWalError::Protocol("PgReplicationClient is closed or poisoned".into())); }
+        if timeout.is_zero() { return Err(PgWalError::Protocol("read_copy_data timeout must be non-zero".into())); }
+        if !self.in_copy_both { return Err(PgWalError::Protocol("read_copy_data called before start_logical_replication".into())); }
+        self.stream.set_read_timeout(Some(timeout)).map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
         loop {
             match self.read_backend_frame_maybe_timeout()? {
                 None => return Ok(None),
@@ -246,18 +276,17 @@ impl PgReplicationClient {
                 Some((b'N', _)) => continue,
                 Some((b'E', body)) => {
                     self.in_copy_both = false;
-                    return Err(PgWalError::Protocol(format!("replication stream error: {}", parse_error_fields(&body))));
+                    return Err(PgWalError::Protocol(format!("replication stream error: {}", parse_pg_error_fields(&body))));
                 }
-                Some((other, _)) => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} during CopyBoth"))),
+                Some((other, _)) => return Err(self.poison_err(format!("unexpected backend tag 0x{other:02x} during CopyBoth"))),
             }
         }
     }
 
     /// Sends a 34-byte `StandbyStatusUpdate` (`'r'`) wrapped in a frontend `CopyData` (`'d'`) frame.
     pub fn send_standby_status_update(&mut self, status_frame: &[u8; 34]) -> Result<(), PgWalError> {
-        if !self.in_copy_both {
-            return Err(PgWalError::Protocol("send_standby_status_update called outside CopyBoth".into()));
-        }
+        if self.closed { return Err(PgWalError::Protocol("PgReplicationClient is closed or poisoned".into())); }
+        if !self.in_copy_both { return Err(PgWalError::Protocol("send_standby_status_update called outside CopyBoth".into())); }
         if status_frame[0] != b'r' {
             return Err(PgWalError::UnexpectedTag { context: "StandbyStatusUpdate", tag: status_frame[0] });
         }
@@ -266,18 +295,17 @@ impl PgReplicationClient {
 
     /// Gracefully terminates the replication session (`CopyDone` + `Terminate`).
     pub fn close(mut self) -> Result<(), PgWalError> {
-        if self.in_copy_both {
-            let _ = self.send_frontend_frame(b'c', &[]);
-            self.in_copy_both = false;
+        if !self.closed {
+            if self.in_copy_both { let _ = self.send_frontend_frame(b'c', &[]); self.in_copy_both = false; }
+            let _ = self.send_frontend_frame(b'X', &[]);
+            self.closed = true;
         }
-        let _ = self.send_frontend_frame(b'X', &[]);
         Ok(())
     }
 
     fn ensure_not_copy_both(&self, op: &str) -> Result<(), PgWalError> {
-        if self.in_copy_both {
-            return Err(PgWalError::Protocol(format!("{op} cannot run while CopyBoth is active")));
-        }
+        if self.closed { return Err(PgWalError::Protocol(format!("{op} cannot run on closed PgReplicationClient"))); }
+        if self.in_copy_both { return Err(PgWalError::Protocol(format!("{op} cannot run while CopyBoth is active"))); }
         Ok(())
     }
 
@@ -300,44 +328,42 @@ impl PgReplicationClient {
 
     fn write_all_flushed(&mut self, bytes: &[u8]) -> Result<(), PgWalError> {
         self.stream.write_all(bytes).and_then(|()| self.stream.flush())
-            .map_err(|e| PgWalError::Protocol(format!("TCP write failed: {e}")))
+            .map_err(|e| self.poison_err(format!("TCP write failed: {e}")))
     }
 
     fn read_backend_frame_blocking(&mut self) -> Result<(u8, Vec<u8>), PgWalError> {
         self.stream.set_read_timeout(Some(self.io_timeout))
-            .map_err(|e| PgWalError::Protocol(format!("set_read_timeout failed: {e}")))?;
-        self.read_backend_frame_maybe_timeout()?
-            .ok_or_else(|| PgWalError::Protocol("timed out waiting for PostgreSQL backend response".into()))
+            .map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
+        match self.read_backend_frame_maybe_timeout()? {
+            Some(frame) => Ok(frame),
+            None => Err(self.poison_err("timed out waiting for PostgreSQL backend response")),
+        }
     }
 
     fn read_backend_frame_maybe_timeout(&mut self) -> Result<Option<(u8, Vec<u8>)>, PgWalError> {
         let mut tag_buf = [0u8; 1];
         match self.stream.read(&mut tag_buf) {
-            Ok(0) => return Err(PgWalError::Protocol("PostgreSQL closed replication connection (EOF)".into())),
+            Ok(0) => return Err(self.poison_err("PostgreSQL closed replication connection (EOF)")),
             Ok(1) => {}
             Ok(_) => unreachable!(),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => return Ok(None),
-            Err(e) => return Err(PgWalError::Protocol(format!("TCP read tag failed: {e}"))),
+            Err(e) => return Err(self.poison_err(format!("TCP read tag failed: {e}"))),
         }
-        // Once the tag byte is read, restore full io_timeout so partial frames never desync.
-        let _ = self.stream.set_read_timeout(Some(self.io_timeout));
+        self.stream.set_read_timeout(Some(self.io_timeout))
+            .map_err(|e| self.poison_err(format!("restore set_read_timeout failed: {e}")))?;
         let mut len_buf = [0u8; 4];
         self.stream.read_exact(&mut len_buf)
-            .map_err(|e| PgWalError::Protocol(format!("TCP read frame length failed: {e}")))?;
+            .map_err(|e| self.poison_err(format!("TCP read frame length failed: {e}")))?;
         let len = i32::from_be_bytes(len_buf);
-        if len < 4 {
-            return Err(PgWalError::Protocol(format!("invalid PostgreSQL frame length {len}")));
-        }
+        if len < 4 { return Err(self.poison_err(format!("invalid PostgreSQL frame length {len}"))); }
         let body_len = (len as usize) - 4;
         if body_len > MAX_BACKEND_FRAME_BYTES {
-            return Err(PgWalError::Protocol(format!(
-                "PostgreSQL frame {body_len}B exceeds {MAX_BACKEND_FRAME_BYTES}B limit"
-            )));
+            return Err(self.poison_err(format!("PostgreSQL frame {body_len}B exceeds {MAX_BACKEND_FRAME_BYTES}B limit")));
         }
         let mut body = vec![0u8; body_len];
         if body_len > 0 {
             self.stream.read_exact(&mut body)
-                .map_err(|e| PgWalError::Protocol(format!("TCP read frame body ({body_len}B) failed: {e}")))?;
+                .map_err(|e| self.poison_err(format!("TCP read frame body ({body_len}B) failed: {e}")))?;
         }
         Ok(Some((tag_buf[0], body)))
     }
@@ -350,42 +376,21 @@ fn resolve_first_addr(host: &str, port: u16) -> Result<SocketAddr, PgWalError> {
         .ok_or_else(|| PgWalError::Protocol(format!("no socket addresses resolved for {host}:{port}")))
 }
 
-fn parse_error_fields(body: &[u8]) -> String {
-    let mut parts = Vec::new();
-    let mut i = 0usize;
-    while i < body.len() {
-        let code = body[i];
-        i += 1;
-        if code == 0 { break; }
-        let start = i;
-        while i < body.len() && body[i] != 0 { i += 1; }
-        let val = String::from_utf8_lossy(&body[start..i]);
-        if matches!(code, b'S' | b'C' | b'M' | b'D') { parts.push(format!("{}={}", code as char, val)); }
-        if i < body.len() { i += 1; }
-    }
-    if parts.is_empty() { "unknown error".into() } else { parts.join(", ") }
-}
-
 fn parse_data_row(body: &[u8]) -> Result<Vec<Option<String>>, PgWalError> {
     if body.len() < 2 { return Err(PgWalError::Protocol("truncated DataRow".into())); }
     let ncols = i16::from_be_bytes([body[0], body[1]]);
     if ncols < 0 { return Err(PgWalError::Protocol(format!("negative DataRow column count {ncols}"))); }
-    let mut off = 2usize;
-    let mut out = Vec::with_capacity(ncols as usize);
+    let (mut off, mut out) = (2usize, Vec::with_capacity(ncols as usize));
     for _ in 0..ncols {
         if off + 4 > body.len() { return Err(PgWalError::Protocol("truncated DataRow field length".into())); }
         let len = i32::from_be_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
         off += 4;
-        if len < 0 {
-            out.push(None);
-        } else {
-            let n = len as usize;
-            if off + n > body.len() { return Err(PgWalError::Protocol("truncated DataRow field payload".into())); }
-            let s = String::from_utf8(body[off..off + n].to_vec())
-                .map_err(|e| PgWalError::InvalidUtf8(e.utf8_error()))?;
-            off += n;
-            out.push(Some(s));
-        }
+        if len < 0 { out.push(None); continue; }
+        let n = len as usize;
+        if off + n > body.len() { return Err(PgWalError::Protocol("truncated DataRow field payload".into())); }
+        let s = String::from_utf8(body[off..off + n].to_vec()).map_err(|e| PgWalError::InvalidUtf8(e.utf8_error()))?;
+        off += n;
+        out.push(Some(s));
     }
     Ok(out)
 }

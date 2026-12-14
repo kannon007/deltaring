@@ -137,7 +137,7 @@ fn bench_gate02_bit_exact_determinism() {
         ))
         .expect("barrier");
         let pq = rt.export_committed_parquet().expect("parquet");
-        (deterministic_hash64(&pq), rt.sealed_ledgers[0])
+        (deterministic_hash64(&pq), rt.sealed_ledgers()[0])
     };
 
     let (h64, l64) = run_mode(MIN_STREAM_BATCH_ROWS);
@@ -237,7 +237,7 @@ fn bench_gate03_ring_p99_latency_and_staggered_snapshot() {
             };
             rt.step_frame(frame).expect("step");
             let elapsed_ns = sent_at.elapsed().as_nanos() as u64;
-            rt.committed_batches.clear();
+            let _ = rt.drain_committed_with_weights();
             if idx >= warmup {
                 latencies_ns.push(elapsed_ns);
             }

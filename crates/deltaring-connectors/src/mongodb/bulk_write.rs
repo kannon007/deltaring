@@ -10,6 +10,7 @@ use deltaring_connector::{extract_logical_type, ConnectorError, LogicalType, OVE
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
+use super::bson_codec::{encode_bson_ordered_doc, BsonArg};
 use super::doc_normalizer::{canonical_id_to_json_value, extract_canonical_id};
 
 pub const OVERFLOW_UNSET_SENTINEL: &str = "$deltaring_unset";
@@ -254,4 +255,60 @@ pub fn batch_to_mongo_bulk_ops_multi(
         }
     }
     Ok(ops)
+}
+
+/// Encoded BSON wire command document for a single [`MongoBulkOp`].
+pub enum EncodedMongoWrite {
+    Update(Vec<u8>),
+    Delete(Vec<u8>),
+    NoOp,
+}
+
+/// Encodes a [`MongoBulkOp`] into an ordered MongoDB `update`/`delete` BSON subdocument,
+/// preserving exact Canonical Extended JSON v2 `_id` wire types and stripping `_id` from `$set`/`$unset`.
+pub fn encode_mongo_bulk_op(op: &MongoBulkOp) -> Result<EncodedMongoWrite, ConnectorError> {
+    match op {
+        MongoBulkOp::ReplaceOne { id, doc } => {
+            let typed_id = canonical_id_to_json_value(id)?;
+            let mut clean_doc = doc.clone();
+            clean_doc.insert("_id".into(), typed_id.clone());
+            let q = serde_json::json!({ "_id": typed_id });
+            let u = Value::Object(clean_doc);
+            Ok(EncodedMongoWrite::Update(encode_bson_ordered_doc(&[
+                ("q", BsonArg::Json(&q)),
+                ("u", BsonArg::Json(&u)),
+                ("upsert", BsonArg::Json(&Value::Bool(true))),
+                ("multi", BsonArg::Json(&Value::Bool(false))),
+            ])?))
+        }
+        MongoBulkOp::UpdateSet { id, set_fields, unset_fields } => {
+            let mut clean_set = Map::new();
+            for (k, v) in set_fields { if k != "_id" { clean_set.insert(k.clone(), v.clone()); } }
+            let mut clean_unset = Map::new();
+            for k in unset_fields { if k != "_id" { clean_unset.insert(k.clone(), Value::String(String::new())); } }
+            if clean_set.is_empty() && clean_unset.is_empty() {
+                return Ok(EncodedMongoWrite::NoOp);
+            }
+            let typed_id = canonical_id_to_json_value(id)?;
+            let mut u_map = Map::new();
+            if !clean_set.is_empty() { u_map.insert("$set".into(), Value::Object(clean_set)); }
+            if !clean_unset.is_empty() { u_map.insert("$unset".into(), Value::Object(clean_unset)); }
+            let q = serde_json::json!({ "_id": typed_id });
+            let u = Value::Object(u_map);
+            Ok(EncodedMongoWrite::Update(encode_bson_ordered_doc(&[
+                ("q", BsonArg::Json(&q)),
+                ("u", BsonArg::Json(&u)),
+                ("upsert", BsonArg::Json(&Value::Bool(true))),
+                ("multi", BsonArg::Json(&Value::Bool(false))),
+            ])?))
+        }
+        MongoBulkOp::DeleteOne { id } => {
+            let q = serde_json::json!({ "_id": canonical_id_to_json_value(id)? });
+            let lim = serde_json::json!(1);
+            Ok(EncodedMongoWrite::Delete(encode_bson_ordered_doc(&[
+                ("q", BsonArg::Json(&q)),
+                ("limit", BsonArg::Json(&lim)),
+            ])?))
+        }
+    }
 }

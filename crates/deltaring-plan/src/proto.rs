@@ -73,6 +73,57 @@ pub enum PartitionStrategy {
     Broadcast = 3,
 }
 
+/// 4-byte magic header framing serialized [`CompiledJob`] `.pb` files so they never collide
+/// with legacy raw `PipelineTopology` `.pb` wire bytes.
+pub const JOB_PB_MAGIC: &[u8; 4] = b"DRJ1";
+
+/// Self-contained precompiled edge job bundle (`deltaring compile <job.yaml> -o <job.pb>`).
+///
+/// Secrets (`${ENV:VAR}`) MUST remain unexpanded inside `job_spec_json` and resolve strictly
+/// at runtime from the execution host environment.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompiledJob {
+    #[prost(uint32, tag = "1")]
+    pub format_version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub job_spec_json: Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub topology: Option<PipelineTopology>,
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pub wasm_module: Option<Vec<u8>>,
+}
+
+/// Returns `true` when `bytes` carry the `b"DRJ1"` [`CompiledJob`] framing magic.
+#[inline]
+pub fn is_compiled_job_bytes(bytes: &[u8]) -> bool {
+    bytes.len() >= JOB_PB_MAGIC.len() && &bytes[..JOB_PB_MAGIC.len()] == JOB_PB_MAGIC
+}
+
+/// Encodes a [`CompiledJob`] with its `b"DRJ1"` magic header.
+pub fn encode_compiled_job(job: &CompiledJob) -> Vec<u8> {
+    let mut out = Vec::with_capacity(JOB_PB_MAGIC.len() + job.encoded_len());
+    out.extend_from_slice(JOB_PB_MAGIC);
+    job.encode(&mut out).expect("Vec<u8> prost encode cannot fail");
+    out
+}
+
+/// Decodes a `b"DRJ1"`-framed [`CompiledJob`] binary bundle.
+pub fn decode_compiled_job(bytes: &[u8]) -> Result<CompiledJob, PlanError> {
+    if !is_compiled_job_bytes(bytes) {
+        return Err(PlanError::SqlCompile(
+            "invalid compiled job bundle: missing 'DRJ1' magic header".to_string(),
+        ));
+    }
+    let job = CompiledJob::decode(&bytes[JOB_PB_MAGIC.len()..])?;
+    if job.format_version != 1 {
+        return Err(PlanError::SqlCompile(format!(
+            "unsupported compiled job format_version {} (expected 1)",
+            job.format_version
+        )));
+    }
+    Ok(job)
+}
+
 /// Encodes a `PipelineTopology` into standard Proto3 binary wire bytes.
 pub fn encode_topology(topology: &PipelineTopology) -> Vec<u8> {
     topology.encode_to_vec()

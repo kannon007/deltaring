@@ -5,14 +5,16 @@
 
 pub(crate) mod common;
 mod json_extract;
-mod json_scanner;
+pub(crate) mod json_scanner;
 mod pk_dedup;
+mod pk_dedup_ttl;
 mod project_filter;
 pub(crate) mod row_codec;
 mod scd_type2;
 mod stream_join;
 mod stream_join_cache;
 mod stream_join_codec;
+mod stream_join_ttl;
 
 pub use json_extract::{
     JsonExtractField, StringViewJsonExtractCartridge, StringViewJsonExtractConfig,
@@ -20,7 +22,7 @@ pub use json_extract::{
 pub use pk_dedup::{PkDeduplicateUpsertCartridge, PkDeduplicateUpsertConfig};
 pub use project_filter::VectorProjectFilterCartridge;
 pub use scd_type2::{ScdType2Cartridge, ScdType2Config};
-pub use stream_join::{StreamJoinCartridge, StreamJoinConfig};
+pub use stream_join::{StreamJoinCartridge, StreamJoinConfig, StreamJoinType};
 
 use crate::assembler::OperatorRegistry;
 
@@ -44,4 +46,8 @@ pub(crate) fn register_sync_builtins(registry: &mut OperatorRegistry) {
     registry.register("scd_type2_tracker", ScdType2Cartridge::from_node);
     registry.register("stream_join", StreamJoinCartridge::from_node);
     registry.register("wide_stream_join", StreamJoinCartridge::from_node);
+    registry.register(
+        "privacy_mask",
+        crate::privacy_mask::PrivacyMaskCartridge::from_node,
+    );
 }

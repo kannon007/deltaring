@@ -20,16 +20,22 @@ use adbc_core::error::{Error as AdbcError, Result as AdbcResult, Status as AdbcS
 use adbc_core::options::{OptionStatement, OptionValue};
 use adbc_core::{Optionable, PartitionedResult, Statement};
 use arrow_array::{
-    Float64Array, Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray,
-    StringViewArray,
+    BooleanArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, RecordBatchIterator,
+    RecordBatchReader, StringArray, StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use deltaring_connector::{
+    deterministic_txn_label_attempt, FsSyncCheckpointStore, InFlightEpochFence,
+    SyncCheckpointStore, TableId, TransactionalTableSink, WriteMode, SinkWriteOp,
+};
 use deltaring_connectors::{
-    AdbcBatchIngress, AdbcBatchSink, AdbcPortConfig, AdbcPortError, BeginTxnResponse,
-    LakehouseError, StarRocks2PcCommitter, StarRocksTransport, StarRocksTxnState,
+    AdbcBatchIngress, AdbcBatchSink, AdbcPortConfig, AdbcPortError, HttpStarRocksConfig,
+    HttpStarRocksTransport, LakehouseError, NoopOlapDdlExecutor, OlapDialect, OlapTableSink,
+    StarRocks2PcCommitter, StarRocksTxnState,
 };
 use deltaring_core::{assert_view_invariant, FrameEnvelope, FrameKind, DeltaBatch};
 use deltaring_ring::DeterministicRingRuntime;
+use deltaring_state::ScopedTempDir;
 
 // ================================================================================================
 // 1. Real `adbc_core::Statement` + `AdbcBatchSink` full lifecycle test
@@ -189,7 +195,7 @@ fn real_adbc_statement_and_sink_full_lifecycle() {
 
     assert_eq!(sink_written, 3);
     assert_eq!(sink.committed_epochs.get(&1), Some(&3));
-    let ledger = rt.sealed_ledgers[0];
+    let ledger = rt.sealed_ledgers()[0];
     ledger.verify().unwrap();
     assert_eq!(ledger.source_rows, 4);
     assert_eq!(ledger.sink_committed_rows, 3);
@@ -207,12 +213,14 @@ fn real_adbc_statement_and_sink_full_lifecycle() {
 // 2. Real Loopback TCP HTTP/1.1 2PC Protocol Test for `StarRocks2PcCommitter` (FE + 307 -> BE)
 // ================================================================================================
 
-struct FakeSrState {
+struct RealSrServerState {
     next_txn: i64,
     txns: HashMap<String, (i64, StarRocksTxnState, u64)>,
+    loaded_json_rows: Vec<serde_json::Value>,
     fail_be_load_once: bool,
     fe_redirects: usize,
     be_loads: usize,
+    auth_headers_seen: usize,
 }
 
 type ParsedHttpRequest = (String, String, HashMap<String, String>, Vec<u8>);
@@ -260,143 +268,44 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
     Some((method, path, headers, body))
 }
 
-fn write_http_response(stream: &mut TcpStream, status: u16, extra_headers: &[(&str, &str)], body: &str) {
+fn write_http_response(stream: &mut TcpStream, status: u16, extra_headers: &[(&str, &str)], body: &str, chunked: bool) {
     let reason = match status {
         200 => "OK",
         307 => "Temporary Redirect",
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let mut resp = format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    let mut resp = if chunked {
+        format!("HTTP/1.1 {status} {reason}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n")
+    } else {
+        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len())
+    };
     for (k, v) in extra_headers {
         resp.push_str(&format!("{k}: {v}\r\n"));
     }
     resp.push_str("\r\n");
-    resp.push_str(body);
+    if chunked {
+        if !body.is_empty() {
+            resp.push_str(&format!("{:X}\r\n{body}\r\n", body.len()));
+        }
+        resp.push_str("0\r\n\r\n");
+    } else {
+        resp.push_str(body);
+    }
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
 }
 
-fn http_put_once(addr: SocketAddr, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(u16, HashMap<String, String>, String), LakehouseError> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-        .map_err(|e| LakehouseError::Transport(format!("connect {addr}: {e}")))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-    let mut req = format!("PUT {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).map_err(|e| LakehouseError::Transport(e.to_string()))?;
-    stream.write_all(body).map_err(|e| LakehouseError::Transport(e.to_string()))?;
-    stream.flush().map_err(|e| LakehouseError::Transport(e.to_string()))?;
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).map_err(|e| LakehouseError::Transport(e.to_string()))?;
-    let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| LakehouseError::Transport("malformed HTTP response".into()))?;
-    let head = String::from_utf8_lossy(&raw[..pos]);
-    let mut lines = head.lines();
-    let status = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| LakehouseError::Transport("bad HTTP status line".into()))?;
-    let mut resp_headers = HashMap::new();
-    for l in lines {
-        if let Some((k, v)) = l.split_once(':') {
-            resp_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    let resp_body = String::from_utf8_lossy(&raw[pos + 4..]).to_string();
-    Ok((status, resp_headers, resp_body))
-}
-
-struct HttpStarRocksTransport {
-    fe_addr: SocketAddr,
-}
-
-impl HttpStarRocksTransport {
-    fn put_follow_307(&self, path: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<serde_json::Value, LakehouseError> {
-        let (status, resp_headers, resp_body) = http_put_once(self.fe_addr, path, headers, body)?;
-        let (final_status, final_body) = if status == 307 {
-            let loc = resp_headers.get("location")
-                .ok_or_else(|| LakehouseError::Transport("307 missing Location header".into()))?;
-            let stripped = loc.strip_prefix("http://").unwrap_or(loc);
-            let (host_port, new_path) = stripped.split_once('/').unwrap_or((stripped, ""));
-            let be_addr: SocketAddr = host_port.parse()
-                .map_err(|e| LakehouseError::Transport(format!("invalid redirect addr '{host_port}': {e}")))?;
-            let (st2, _, b2) = http_put_once(be_addr, &format!("/{new_path}"), headers, body)?;
-            (st2, b2)
-        } else {
-            (status, resp_body)
-        };
-        if final_status != 200 {
-            return Err(LakehouseError::Transport(format!("HTTP {final_status}: {final_body}")));
-        }
-        serde_json::from_str(&final_body)
-            .map_err(|e| LakehouseError::Transport(format!("invalid StarRocks JSON: {e}")))
-    }
-}
-
-impl StarRocksTransport for HttpStarRocksTransport {
-    fn begin(&mut self, label: &str) -> Result<BeginTxnResponse, LakehouseError> {
-        let v = self.put_follow_307("/api/transaction/begin", &[("label", label)], b"")?;
-        match v["Status"].as_str().unwrap_or("") {
-            "OK" => Ok(BeginTxnResponse::Started { txn_id: v["TxnId"].as_i64().unwrap() }),
-            "LABEL_ALREADY_EXISTS" => {
-                if v["ExistingJobStatus"].as_str() == Some("VISIBLE") {
-                    Ok(BeginTxnResponse::AlreadyCommitted)
-                } else {
-                    Ok(BeginTxnResponse::ExistingUncommitted { txn_id: v["TxnId"].as_i64().unwrap() })
-                }
-            }
-            other => Err(LakehouseError::Transport(format!("begin failed: {other}"))),
-        }
-    }
-    fn load(&mut self, label: &str, txn_id: i64, batch: &RecordBatch) -> Result<u64, LakehouseError> {
-        let payload = format!("{{\"rows\":{}}}", batch.num_rows());
-        let txn_s = txn_id.to_string();
-        let v = self.put_follow_307(
-            "/api/transaction/load",
-            &[("label", label), ("txn_id", &txn_s)],
-            payload.as_bytes(),
-        )?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("load failed: {v}")));
-        }
-        Ok(v["NumberLoadedRows"].as_u64().unwrap_or(0))
-    }
-    fn pre_commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError> {
-        let txn_s = txn_id.to_string();
-        let v = self.put_follow_307("/api/transaction/prepare", &[("label", label), ("txn_id", &txn_s)], b"")?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("prepare failed: {v}")));
-        }
-        Ok(())
-    }
-    fn commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError> {
-        let txn_s = txn_id.to_string();
-        let v = self.put_follow_307("/api/transaction/commit", &[("label", label), ("txn_id", &txn_s)], b"")?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("commit failed: {v}")));
-        }
-        Ok(())
-    }
-    fn abort(&mut self, label: &str, _txn_id: Option<i64>) -> Result<(), LakehouseError> {
-        let v = self.put_follow_307("/api/transaction/rollback", &[("label", label)], b"")?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("rollback failed: {v}")));
-        }
-        Ok(())
-    }
-}
-
 #[test]
 fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
-    let state = Arc::new(Mutex::new(FakeSrState {
+    let state = Arc::new(Mutex::new(RealSrServerState {
         next_txn: 100,
         txns: HashMap::new(),
+        loaded_json_rows: Vec::new(),
         fail_be_load_once: true,
         fe_redirects: 0,
         be_loads: 0,
+        auth_headers_seen: 0,
     }));
     let stop = Arc::new(AtomicBool::new(false));
 
@@ -408,7 +317,7 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
     let fe_addr = fe_listener.local_addr().unwrap();
     fe_listener.set_nonblocking(true).unwrap();
 
-    // BE HTTP Server (receives redirected `/api/transaction/load`)
+    // BE HTTP Server (validates real Basic auth, JSON-Lines headers & Arrow row values, responds chunked)
     let be_state = Arc::clone(&state);
     let be_stop = Arc::clone(&stop);
     let be_thr = thread::spawn(move || {
@@ -417,19 +326,30 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
                 let _ = s.set_nonblocking(false);
                 if let Some((_m, _p, hdrs, body)) = read_http_request(&mut s) {
                     let mut st = be_state.lock().unwrap();
+                    assert_eq!(hdrs.get("format").map(String::as_str), Some("json"));
+                    assert_eq!(hdrs.get("read_json_by_line").map(String::as_str), Some("true"));
+                    assert!(hdrs.get("authorization").is_some_and(|a| a.starts_with("Basic ")));
+                    st.auth_headers_seen += 1;
                     if st.fail_be_load_once {
                         st.fail_be_load_once = false;
-                        write_http_response(&mut s, 503, &[], r#"{"Status":"Fail","Message":"BE transient 503"}"#);
+                        write_http_response(&mut s, 503, &[], r#"{"Status":"Fail","Message":"BE transient 503"}"#, false);
                         continue;
                     }
                     let label = hdrs.get("label").cloned().unwrap_or_default();
-                    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                    let rows = parsed["rows"].as_u64().unwrap_or(0);
+                    assert!(label.len() <= 64, "label exceeded 64B cap: {label}");
+                    let mut rows = 0u64;
+                    for line in std::str::from_utf8(&body).unwrap().lines() {
+                        if !line.trim().is_empty() {
+                            let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                            st.loaded_json_rows.push(v);
+                            rows += 1;
+                        }
+                    }
                     if let Some(entry) = st.txns.get_mut(&label) {
                         entry.2 += rows;
                     }
                     st.be_loads += 1;
-                    write_http_response(&mut s, 200, &[], &format!(r#"{{"Status":"OK","NumberLoadedRows":{rows}}}"#));
+                    write_http_response(&mut s, 200, &[], &format!(r#"{{"Status":"OK","NumberLoadedRows":{rows}}}"#), true);
                 }
             } else {
                 thread::sleep(Duration::from_millis(5));
@@ -447,39 +367,43 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
                 if let Some((_m, path, hdrs, _body)) = read_http_request(&mut s) {
                     let label = hdrs.get("label").cloned().unwrap_or_default();
                     let mut st = fe_state.lock().unwrap();
+                    assert!(hdrs.get("authorization").is_some_and(|a| a.starts_with("Basic ")));
+                    assert_eq!(hdrs.get("db").map(String::as_str), Some("analytics"));
+                    assert_eq!(hdrs.get("table").map(String::as_str), Some("orders"));
+                    st.auth_headers_seen += 1;
                     match path.as_str() {
                         "/api/transaction/begin" => {
                             if let Some(&(id, txn_st, _)) = st.txns.get(&label) {
                                 if txn_st == StarRocksTxnState::Committed {
-                                    write_http_response(&mut s, 200, &[], r#"{"Status":"LABEL_ALREADY_EXISTS","ExistingJobStatus":"VISIBLE"}"#);
+                                    write_http_response(&mut s, 200, &[], r#"{"Status":"LABEL_ALREADY_EXISTS","ExistingJobStatus":"VISIBLE"}"#, false);
                                 } else {
-                                    write_http_response(&mut s, 200, &[], &format!(r#"{{"Status":"LABEL_ALREADY_EXISTS","ExistingJobStatus":"PREPARED","TxnId":{id}}}"#));
+                                    write_http_response(&mut s, 200, &[], &format!(r#"{{"Status":"LABEL_ALREADY_EXISTS","ExistingJobStatus":"PREPARED","TxnId":{id}}}"#), false);
                                 }
                             } else {
                                 st.next_txn += 1;
                                 let id = st.next_txn;
                                 st.txns.insert(label, (id, StarRocksTxnState::Prepared, 0));
-                                write_http_response(&mut s, 200, &[], &format!(r#"{{"Status":"OK","TxnId":{id}}}"#));
+                                write_http_response(&mut s, 200, &[], &format!(r#"{{"Status":"OK","TxnId":{id}}}"#), true);
                             }
                         }
                         "/api/transaction/load" => {
                             st.fe_redirects += 1;
                             let loc = format!("http://{be_addr}/api/transaction/load");
-                            write_http_response(&mut s, 307, &[("Location", &loc)], "");
+                            write_http_response(&mut s, 307, &[("Location", &loc)], "", false);
                         }
                         "/api/transaction/prepare" => {
                             if let Some(e) = st.txns.get_mut(&label) { e.1 = StarRocksTxnState::PreCommitted; }
-                            write_http_response(&mut s, 200, &[], r#"{"Status":"OK"}"#);
+                            write_http_response(&mut s, 200, &[], r#"{"Status":"OK"}"#, false);
                         }
                         "/api/transaction/commit" => {
                             if let Some(e) = st.txns.get_mut(&label) { e.1 = StarRocksTxnState::Committed; }
-                            write_http_response(&mut s, 200, &[], r#"{"Status":"OK"}"#);
+                            write_http_response(&mut s, 200, &[], r#"{"Status":"OK"}"#, true);
                         }
                         "/api/transaction/rollback" => {
                             st.txns.remove(&label);
-                            write_http_response(&mut s, 200, &[], r#"{"Status":"OK"}"#);
+                            write_http_response(&mut s, 200, &[], r#"{"Status":"OK"}"#, false);
                         }
-                        _ => write_http_response(&mut s, 404, &[], r#"{"Status":"Fail"}"#),
+                        _ => write_http_response(&mut s, 404, &[], r#"{"Status":"Fail"}"#, false),
                     }
                 }
             } else {
@@ -488,9 +412,25 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
         }
     });
 
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4]))]).unwrap();
-    let mut committer = StarRocks2PcCommitter::new(42, HttpStarRocksTransport { fe_addr });
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("sym", DataType::Utf8View, true),
+        Field::new("amt", DataType::Decimal128(10, 2), true),
+        Field::new("active", DataType::Boolean, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            Arc::new(StringViewArray::from(vec![Some("AAPL"), None, Some("NVDA"), Some("MSFT")])),
+            Arc::new(Decimal128Array::from(vec![Some(12345), Some(-50), None, Some(99999)]).with_precision_and_scale(10, 2).unwrap()),
+            Arc::new(BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])),
+        ],
+    )
+    .unwrap();
+    let cfg = HttpStarRocksConfig::new(fe_addr.to_string(), "analytics", "orders", "sr_user", "ephemeral_tok");
+    let transport = HttpStarRocksTransport::new(cfg.clone()).unwrap();
+    let mut committer = StarRocks2PcCommitter::new(42, transport);
 
     // 1. First attempt hits FE -> 307 -> BE transient 503 -> committer auto-aborts over HTTP!
     let first_err = committer.commit_epoch_batches(1, std::slice::from_ref(&batch)).expect_err("BE 503");
@@ -498,7 +438,7 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
     assert_eq!(committer.state(), StarRocksTxnState::Aborted);
     assert_eq!(committer.aborted_txns(), 1);
 
-    // 2. Retry succeeds via FE -> 307 -> BE 200 -> prepare -> commit.
+    // 2. Retry succeeds via FE -> 307 -> BE 200 (chunked!) -> prepare -> commit.
     let receipt = committer.commit_epoch_batches(1, std::slice::from_ref(&batch)).expect("retry commit");
     assert_eq!(receipt.rows_loaded, 4);
     assert!(!receipt.skipped_duplicate);
@@ -509,10 +449,58 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
     assert!(dup.skipped_duplicate);
     assert_eq!(committer.skipped_duplicate_epochs(), 1);
 
+    // 4. Multi-attempt InFlightEpochFence <= 64B relabeling on real FsSyncCheckpointStore + OlapTableSink!
+    let ckpt_dir = ScopedTempDir::new("sr_http_attempt_fence");
+    let mut ckpt_store = FsSyncCheckpointStore::new(ckpt_dir.path()).unwrap();
+    let mut ckpt = ckpt_store.load().unwrap().unwrap_or_default();
+    let tid = TableId::new("analytics", "orders");
+    let lbl_a1 = deterministic_txn_label_attempt(42, 7, 2, 1);
+    let lbl_a2 = deterministic_txn_label_attempt(42, 7, 2, 2);
+    let lbl_max = deterministic_txn_label_attempt(u32::MAX, u32::MAX, u64::MAX, u32::MAX);
+    assert!(lbl_a1.len() <= 64 && lbl_a2.len() <= 64 && lbl_max.len() <= 64);
+    assert_ne!(lbl_a1, lbl_a2);
+    let fence_a1 = InFlightEpochFence {
+        table: tid.clone(),
+        epoch_id: 2,
+        txn_label: lbl_a1.clone(),
+        attempt: 1,
+        payload_hash: 0xDEAD_BEEF,
+        upper_cursor: None,
+        split_desc: None,
+        split_cursor: None,
+    };
+    ckpt.state.inflight_epoch_fences.insert(tid.canonical_key(), fence_a1);
+    ckpt_store.save(&ckpt).unwrap();
+    let loaded_ckpt = ckpt_store.load().unwrap().unwrap();
+    assert_eq!(loaded_ckpt.inflight_fence_for(&tid).unwrap().attempt, 1);
+    assert_eq!(loaded_ckpt.inflight_fence_for(&tid).unwrap().txn_label, lbl_a1);
+
+    let mut olap_sink = OlapTableSink::new(
+        OlapDialect::StarRocks,
+        "analytics",
+        "orders",
+        StarRocks2PcCommitter::new(42, HttpStarRocksTransport::new(cfg).unwrap()),
+        NoopOlapDdlExecutor,
+    );
+    olap_sink.begin_epoch(&lbl_a2, 2, WriteMode::Append).unwrap();
+    let written = olap_sink.write_op(SinkWriteOp::Append(&batch.slice(0, 2))).unwrap();
+    assert_eq!(written, 2);
+    let tok = olap_sink.prepare_epoch(&lbl_a2, 2).unwrap();
+    let rec = olap_sink.commit_epoch(&tok).unwrap();
+    assert_eq!(rec.physical_rows_written, 2);
+
     {
         let st = state.lock().unwrap();
-        assert_eq!(st.fe_redirects, 2, "must follow real 307 redirect on both attempts");
-        assert_eq!(st.be_loads, 1);
+        assert_eq!(st.fe_redirects, 3, "must follow real 307 redirect on all 3 load attempts");
+        assert_eq!(st.be_loads, 2);
+        assert!(st.auth_headers_seen >= 10);
+        assert_eq!(st.loaded_json_rows.len(), 6);
+        assert_eq!(st.loaded_json_rows[0]["id"], 1);
+        assert_eq!(st.loaded_json_rows[0]["sym"], "AAPL");
+        assert_eq!(st.loaded_json_rows[0]["amt"], "123.45");
+        assert_eq!(st.loaded_json_rows[0]["active"], true);
+        assert_eq!(st.loaded_json_rows[1]["amt"], "-0.50");
+        assert!(st.loaded_json_rows[1]["sym"].is_null());
     }
 
     stop.store(true, Ordering::Relaxed);
@@ -671,7 +659,7 @@ mod real_http_async_callout {
         )).unwrap();
         let replay_pq = replay_rt.export_committed_parquet().unwrap();
         assert_eq!(live_pq, replay_pq, "live HTTP recording vs offline L0 replay must be 100% bit-exact");
-        assert_eq!(live_rt.sealed_ledgers[0], replay_rt.sealed_ledgers[0]);
+        assert_eq!(live_rt.sealed_ledgers()[0], replay_rt.sealed_ledgers()[0]);
 
         // 2. Real HTTP timeout, 503, and abrupt TCP close (EOF) all degrade cleanly to DLQ without aborting!
         for mode in ["slow", "503", "rst"] {

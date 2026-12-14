@@ -44,6 +44,7 @@ impl EphemeralMysql8 {
                 "--name", &name,
                 "-e", "MYSQL_ALLOW_EMPTY_PASSWORD=yes",
                 "-e", "MYSQL_DATABASE=qtest",
+                "--tmpfs", "/var/lib/mysql:rw,size=512m",
                 "-p", &format!("127.0.0.1:{port}:3306"),
                 "mysql:8.0",
                 "--server-id=1",

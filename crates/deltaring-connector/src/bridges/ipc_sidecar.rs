@@ -43,6 +43,8 @@ pub enum SidecarError {
     ChecksumMismatch { expected: u64, actual: u64 },
     MalformedSection(&'static str),
     UnexpectedEof,
+    Timeout(std::time::Duration),
+    MemoryLimitExceeded { rss_bytes: u64, limit_bytes: u64 },
 }
 
 impl fmt::Display for SidecarError {
@@ -57,6 +59,10 @@ impl fmt::Display for SidecarError {
             Self::ChecksumMismatch { expected, actual } => write!(f, "checksum mismatch: expected {expected:#018x}, got {actual:#018x}"),
             Self::MalformedSection(msg) => write!(f, "malformed sidecar section: {msg}"),
             Self::UnexpectedEof => write!(f, "unexpected EOF while reading sidecar frame"),
+            Self::Timeout(d) => write!(f, "sidecar RPC timed out after {}ms", d.as_millis()),
+            Self::MemoryLimitExceeded { rss_bytes, limit_bytes } => {
+                write!(f, "sidecar RSS {rss_bytes}B exceeded limit {limit_bytes}B")
+            }
         }
     }
 }

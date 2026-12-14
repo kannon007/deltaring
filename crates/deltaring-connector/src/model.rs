@@ -269,6 +269,27 @@ pub fn deterministic_txn_label(pipeline_id: u32, table_ord: u32, epoch_id: u64) 
     format!("deltaring_p{pipeline_id}_t{table_ord}_e{epoch_id}")
 }
 
+/// Generates a deterministic retry-aware transaction label strictly bounded to `<= 64` ASCII bytes
+/// (MySQL XA / StarRocks label limit). `attempt == 0` is bit-identical to [`deterministic_txn_label`];
+/// larger attempts use `_r{attempt}` if `<= 64B`, else an injective compact hex form `dr_...` (`<= 47B`).
+#[inline]
+pub fn deterministic_txn_label_attempt(
+    pipeline_id: u32,
+    table_ord: u32,
+    epoch_id: u64,
+    attempt: u32,
+) -> String {
+    if attempt == 0 {
+        return deterministic_txn_label(pipeline_id, table_ord, epoch_id);
+    }
+    let full = format!("deltaring_p{pipeline_id}_t{table_ord}_e{epoch_id}_r{attempt}");
+    if full.len() <= 64 {
+        full
+    } else {
+        format!("dr_{pipeline_id:x}_{table_ord:x}_{epoch_id:x}_r{attempt:x}")
+    }
+}
+
 #[derive(Debug)]
 pub enum ConnectorError {
     InvalidInput(String),

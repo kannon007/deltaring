@@ -8,19 +8,65 @@ use crate::batch::DeltaBatch;
 use crate::dlq::DlqEntry;
 use crate::error::CoreError;
 
+/// Streaming deterministic 64-bit FNV-1a + SplitMix64 hasher (bit-identical to [`deterministic_hash64`]).
+#[derive(Clone, Debug)]
+pub struct DeterministicHasher64 {
+    state: u64,
+}
+
+impl Default for DeterministicHasher64 {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DeterministicHasher64 {
+    #[inline]
+    pub const fn new() -> Self {
+        Self { state: 0xcbf2_9ce4_8422_2325 }
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        let mut h = self.state;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.state = h;
+    }
+
+    #[inline]
+    pub const fn finish(self) -> u64 {
+        let mut h = self.state;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+}
+
+impl std::io::Write for DeterministicHasher64 {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Fast deterministic 64-bit FNV-1a + SplitMix64 finalizer (zero random seed drift across replays).
 #[inline]
 pub fn deterministic_hash64(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    h ^= h >> 27;
-    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h ^ (h >> 31)
+    let mut hasher = DeterministicHasher64::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 /// Consolidates DBSP `z_weights` within a single `DeltaBatch` over **full relational tuples**

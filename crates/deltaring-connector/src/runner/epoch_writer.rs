@@ -7,14 +7,23 @@ use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_cast::cast;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use deltaring_core::{deterministic_hash64, FrameEnvelope, DeltaBatch};
+use deltaring_core::{DeltaBatch, DeterministicHasher64, FrameEnvelope};
 
-use crate::lowering::LoweredEpochOutput;
+use crate::lowering::{lower_epoch_batches_with_kinds, LoweredEpochOutput};
 use crate::model::{
-    extract_logical_type, ChangelogBatch, ConnectorError, LogicalType, TableSpec, WriteMode,
+    extract_logical_type, ChangelogBatch, ConnectorError, LogicalType, ReadMode,
+    SinkCapabilities, SourceCapabilities, TableId, TableSpec, WriteMode,
 };
-use crate::schema_planner::is_safe_arrow_widening;
-use crate::sink_api::{SinkWriteOp, TransactionalTableSink};
+use crate::runner::checkpoint_store::SyncIronLedger;
+use crate::runner::coercion::align_batch_to_sink_spec_with_meta;
+use crate::runner::dlq_store::StructuredDlqBatch;
+use crate::runner::partial_fold::{fold_partial_mask_epoch, FoldedPartialEpoch};
+use crate::runner::pipeline_runner::SyncRunnerConfig;
+use crate::schema_planner::{
+    diff_table_schema, is_safe_arrow_widening, normalize_table_spec, preflight_validate_pipeline,
+    CasePolicy, TableSchemaPlan,
+};
+use crate::sink_api::{SinkSchemaAdmin, SinkWriteOp, TransactionalTableSink};
 
 fn time_unit_rank(u: &TimeUnit) -> u8 {
     match u {
@@ -81,20 +90,19 @@ pub(crate) fn is_lossless_sink_superset(desired: &Field, existing: &Field, is_pk
     }
 }
 
-pub(crate) fn hash_record_batches(batches: &[&RecordBatch]) -> u64 {
-    let mut buf = Vec::new();
+pub(crate) fn hash_record_batches(batches: &[&RecordBatch]) -> Result<u64, ConnectorError> {
+    let mut hasher = DeterministicHasher64::new();
     for b in batches {
-        if let Ok(mut w) = StreamWriter::try_new(&mut buf, b.schema().as_ref()) {
-            if b.num_rows() > 0 {
-                let _ = w.write(b);
-            }
-            let _ = w.finish();
+        let mut w = StreamWriter::try_new(&mut hasher, b.schema().as_ref())?;
+        if b.num_rows() > 0 {
+            w.write(b)?;
         }
+        w.finish()?;
     }
-    deterministic_hash64(&buf)
+    Ok(hasher.finish())
 }
 
-pub(crate) fn hash_lowered_output(lowered: &LoweredEpochOutput) -> u64 {
+pub(crate) fn hash_lowered_output(lowered: &LoweredEpochOutput) -> Result<u64, ConnectorError> {
     let mut refs: Vec<&RecordBatch> = Vec::new();
     refs.extend(lowered.ordered_op_batches.iter());
     refs.extend(lowered.append_batches.iter());
@@ -197,4 +205,179 @@ pub(crate) fn dispatch_lowered_to_sink<K: TransactionalTableSink + ?Sized>(
         sink.write_op(SinkWriteOp::Upsert { batch: &strict, changed_cols_mask: None })?;
     }
     Ok(())
+}
+
+/// Validates source/sink capabilities and creates or evolves the target sink schema outside any tx.
+pub fn align_sink_table_schema<K>(
+    source_caps: SourceCapabilities,
+    source_spec: &TableSpec,
+    sink: &mut K,
+    cfg: &SyncRunnerConfig,
+) -> Result<(TableSpec, bool), ConnectorError>
+where
+    K: SinkSchemaAdmin + TransactionalTableSink + ?Sized,
+{
+    let sink_caps = SinkSchemaAdmin::capabilities(sink);
+    let has_cdc = matches!(cfg.read_mode, ReadMode::CdcOnly | ReadMode::SnapshotThenCdc);
+    preflight_validate_pipeline(
+        source_caps,
+        sink_caps,
+        source_spec,
+        &cfg.write_mode,
+        has_cdc,
+        cfg.require_exact_once,
+    )?;
+
+    let sink_tbl = sink.table_id().clone();
+    let desired = if sink_caps.case_sensitive_identifiers {
+        TableSpec::new(sink_tbl.clone(), source_spec.schema.clone(), source_spec.pk_columns.clone())
+    } else {
+        let norm = normalize_table_spec(source_spec, CasePolicy::Lowercase, false)?;
+        TableSpec::new(sink_tbl.clone(), norm.schema, norm.pk_columns)
+    };
+
+    let existing = match sink.inspect_table(&sink_tbl)? {
+        Some(live) if !sink_caps.case_sensitive_identifiers => {
+            Some(normalize_table_spec(&live, CasePolicy::Lowercase, false)?)
+        }
+        other => other,
+    };
+
+    let adjusted_desired = if let Some(ref live) = existing {
+        let fields: Vec<Field> = desired
+            .schema
+            .fields()
+            .iter()
+            .map(|df| {
+                let is_pk = desired.pk_columns.iter().any(|k| {
+                    if sink_caps.case_sensitive_identifiers {
+                        k == df.name()
+                    } else {
+                        k.eq_ignore_ascii_case(df.name())
+                    }
+                });
+                match live.schema.column_with_name(df.name()) {
+                    Some((_, ef)) if is_lossless_sink_superset(df, ef, is_pk) => ef.clone(),
+                    _ => (**df).clone(),
+                }
+            })
+            .collect();
+        Arc::new(Schema::new(fields))
+    } else {
+        Arc::clone(&desired.schema)
+    };
+
+    let plan = diff_table_schema(
+        existing.as_ref().map(|s| s.schema.as_ref()),
+        adjusted_desired.as_ref(),
+        &desired.pk_columns,
+        cfg.drop_policy,
+    )?;
+    let changed = !matches!(plan, TableSchemaPlan::NoOp);
+    if changed {
+        sink.apply_plan(&sink_tbl, &plan)?;
+    }
+    let final_spec = match sink.inspect_table(&sink_tbl)? {
+        Some(live) if !sink_caps.case_sensitive_identifiers => {
+            normalize_table_spec(&live, CasePolicy::Lowercase, false)?
+        }
+        Some(live) => live,
+        None => desired,
+    };
+    Ok((final_spec, changed))
+}
+
+pub(crate) enum PreparedEpochPlan {
+    Lowered(LoweredEpochOutput),
+    Partial(FoldedPartialEpoch),
+}
+
+pub(crate) struct PreparedEpochBundle {
+    pub(crate) plan: PreparedEpochPlan,
+    pub(crate) payload_hash: u64,
+    pub(crate) sink_ledger: SyncIronLedger,
+    pub(crate) aligned_batches: Vec<DeltaBatch>,
+    pub(crate) raw_dlq: Vec<RecordBatch>,
+    pub(crate) structured_dlq: Vec<StructuredDlqBatch>,
+}
+
+/// Pure pre-`begin_epoch` preparation: aligns batches, tracks per-row DLQ codes/columns, lowers/folds,
+/// stream-hashes, and builds balanced sink ledger without touching the sink.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_epoch_bundle(
+    eff_batches: &[ChangelogBatch],
+    sink_spec: &TableSpec,
+    table_id: &TableId,
+    source_cursor: Option<String>,
+    effective_mode: &WriteMode,
+    sink_caps: SinkCapabilities,
+    any_partial: bool,
+) -> Result<PreparedEpochBundle, ConnectorError> {
+    let cs = sink_caps.case_sensitive_identifiers;
+    let mut raw_dlq = Vec::new();
+    let mut structured_dlq = Vec::new();
+    let mut aligned_batches = Vec::with_capacity(eff_batches.len());
+
+    if !any_partial {
+        let mut raw_in = 0u64;
+        let mut aligned_qbs = Vec::with_capacity(eff_batches.len());
+        for cb in eff_batches {
+            raw_in += cb.batch.num_rows() as u64;
+            let (aqb, dlq_meta) = align_batch_to_sink_spec_with_meta(&cb.batch, sink_spec, None, cs)?;
+            if let Some((drb, row_codes, row_columns)) = dlq_meta {
+                raw_dlq.push(drb.clone());
+                structured_dlq.push(StructuredDlqBatch {
+                    table_name: table_id.qualified_name(),
+                    source_cursor: source_cursor.clone(),
+                    ts_unix_ms: cb.batch.envelope.watermark_ts,
+                    rows: drb,
+                    row_codes,
+                    row_columns,
+                });
+            }
+            aligned_batches.push(aqb.clone());
+            aligned_qbs.push((aqb, cb.row_kinds.as_deref()));
+        }
+        let pairs: Vec<_> = aligned_qbs.iter().map(|(q, k)| (q, *k)).collect();
+        let lowered = lower_epoch_batches_with_kinds(&pairs, &sink_spec.pk_columns, effective_mode, sink_caps)?;
+        let payload_hash = hash_lowered_output(&lowered)?;
+        let mut sink_ledger = SyncIronLedger::default();
+        sink_ledger.absorb_lowering(raw_in, &lowered.ledger)?;
+        Ok(PreparedEpochBundle {
+            plan: PreparedEpochPlan::Lowered(lowered),
+            payload_hash,
+            sink_ledger,
+            aligned_batches,
+            raw_dlq,
+            structured_dlq,
+        })
+    } else {
+        let mut part_dlq = Vec::new();
+        let folded = fold_partial_mask_epoch(eff_batches, sink_spec, cs, &mut part_dlq)?;
+        for drb in part_dlq {
+            let nr = drb.num_rows();
+            raw_dlq.push(drb.clone());
+            structured_dlq.push(StructuredDlqBatch {
+                table_name: table_id.qualified_name(),
+                source_cursor: source_cursor.clone(),
+                ts_unix_ms: 0,
+                rows: drb,
+                row_codes: vec![deltaring_core::DlqErrorCode::CastOrNumericOverflow; nr],
+                row_columns: vec![None; nr],
+            });
+        }
+        for cb in eff_batches {
+            aligned_batches.push(cb.batch.clone());
+        }
+        let payload_hash = folded.payload_hash;
+        let sink_ledger = folded.epoch_ledger.clone();
+        Ok(PreparedEpochBundle {
+            plan: PreparedEpochPlan::Partial(folded),
+            payload_hash,
+            sink_ledger,
+            aligned_batches,
+            raw_dlq,
+            structured_dlq,
+        })
+    }
 }

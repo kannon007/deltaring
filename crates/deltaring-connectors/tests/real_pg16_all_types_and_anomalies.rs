@@ -547,8 +547,8 @@ fn real_pg16_all_58_types_custom_types_anomalies_truncate_comp_pk_and_external_i
         Arc::clone(&all_schema),
     );
     rt_all.step_frame(barrier).expect("epoch barrier");
-    assert_eq!(rt_all.sealed_ledgers.len(), 1);
-    let ledger = &rt_all.sealed_ledgers[0];
+    assert_eq!(rt_all.sealed_ledgers().len(), 1);
+    let ledger = &rt_all.sealed_ledgers()[0];
     ledger.verify().expect("Four Iron Ledgers must balance 100%");
     assert_eq!(ledger.aux_dlq_rows, 7, "all 7 anomaly rows must route to Aux DLQ; got {ledger:?}");
     // Clean committed rows: id=1(ins), id=2, id=3, id=4, id=1(upd), id=5(ins), id=5(del), id=6, id=200 => 9 rows
@@ -556,7 +556,7 @@ fn real_pg16_all_58_types_custom_types_anomalies_truncate_comp_pk_and_external_i
 
     // Verify all 7 anomaly ids landed in aux_dlq_batches
     let mut dlq_ids: Vec<i64> = Vec::new();
-    for b in &rt_all.aux_dlq_batches {
+    for b in rt_all.aux_dlq_batches() {
         let ids = b.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         for i in 0..ids.len() {
             dlq_ids.push(ids.value(i));
@@ -580,7 +580,7 @@ fn real_pg16_all_58_types_custom_types_anomalies_truncate_comp_pk_and_external_i
     let mut saw_updated_row1_toast = false;
     let mut saw_row2_bc = false;
     let mut saw_row4_all_null = false;
-    for rb in &rt_all.committed_batches {
+    for rb in rt_all.committed_batches() {
         let ids = rb.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let c_bool = rb.column_by_name("c_bool").unwrap().as_any().downcast_ref::<BooleanArray>().unwrap();
         let c_i2 = rb.column_by_name("c_i2").unwrap().as_any().downcast_ref::<Int16Array>().unwrap();
@@ -639,7 +639,7 @@ fn real_pg16_all_58_types_custom_types_anomalies_truncate_comp_pk_and_external_i
         .commit_epoch(&IcebergCommitRequest {
             epoch_id: 1,
             committed_at_ms: 1_750_000_000_000,
-            batches: &rt_all.committed_batches,
+            batches: rt_all.committed_batches(),
         })
         .expect("commit 58-col Iceberg v2");
     assert_eq!(receipt.metadata_version, 1);

@@ -390,6 +390,8 @@ impl PgSqlExecutor for MockPgExec {
             rel_oid: 100,
             namespace: namespace.into(),
             name: table.into(),
+            relkind: b'r',
+            replica_identity: b'd',
             columns: vec![
                 PgColumn { flags: 1, name: "tenant_id".into(), type_oid: 20, atttypmod: -1 },
                 PgColumn { flags: 1, name: "order_id".into(), type_oid: 20, atttypmod: -1 },

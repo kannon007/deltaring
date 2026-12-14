@@ -4,18 +4,25 @@
 //! Enforces:
 //! - Full composite primary-key lexicographic pagination & `ON` predicates (zero single-PK truncation).
 //! - Structured [`DialectSplitBounds`] distinguishing first (`<= high`), middle (`> low AND <= high`),
-//!   tail (`> low`), and full-table splits (never generating `pk > NULL`).
+//!   tail (`> low`), full-table, Oracle `AS OF SCN` / `ROWID`, and MSSQL `rowversion` incremental splits.
 //! - Positional ADBC placeholder-to-column expansion ([`align_params_to_sql_placeholders`]) so composite
 //!   lexicographic predicates bind 1-to-1 with `adbc_core::Statement::bind`.
 //! - Standards-compliant T-SQL & Oracle PL/SQL `MERGE INTO` expanding explicit column names and
 //!   excluding `pk_columns` from `UPDATE SET` (preventing Oracle `ORA-38104`).
 
 pub mod adapter;
+pub mod adbc_exec;
+pub mod adbc_lob;
+pub mod cdc_sidecar;
 pub mod enterprise;
 mod mssql;
 mod oracle;
 pub mod sink;
 
+use arrow_array::{
+    Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    StringViewArray, UInt64Array,
+};
 use deltaring_connector::{ConnectorError, RdbmsDialect, TableSpec};
 use serde::{Deserialize, Serialize};
 
@@ -23,9 +30,19 @@ pub use adapter::{
     align_params_to_sql_placeholders, execute_adbc_statement_query, AdbcDialectExecutor,
     AdbcDialectSource,
 };
+pub use adbc_exec::{
+    apply_lob_size_guard, build_lob_chunk_sql, build_session_prologue_sql, guard_delta_batch_lobs,
+    map_adbc_driver_error, AdbcSessionDialectKind, AdbcSessionExecutor, AdbcStmtCacheStats,
+    LobGuardedBatch,
+};
+pub use cdc_sidecar::{
+    build_mssql_cdc_poll_sql, build_mssql_ct_poll_sql, map_mssql_cdc_operation,
+    map_oracle_logminer_op, serve_rdbms_cdc_sidecar_loop, MssqlCdcCursor, MssqlCtCursor,
+    OracleLogMinerCursor, OracleLogMinerOpKind, RdbmsCdcFeed,
+};
 pub use enterprise::EnterpriseRdbmsDialect;
-pub use mssql::SqlServerDialect;
-pub use oracle::OracleDialect;
+pub use mssql::{SqlServerDialect, MSSQL_TYPE_META_KEY};
+pub use oracle::{OracleDialect, ORACLE_TYPE_META_KEY};
 pub use sink::AdbcDialectSink;
 
 /// Structured split bound descriptor serialized inside [`deltaring_connector::SplitDesc::payload`] for `RdbmsDialect`.
@@ -33,16 +50,74 @@ pub use sink::AdbcDialectSink;
 pub struct DialectSplitBounds {
     pub has_lower_excl: bool,
     pub has_upper_incl: bool,
+    #[serde(default)]
+    pub snapshot_scn: Option<u64>,
+    #[serde(default)]
+    pub rowid_range: bool,
+    #[serde(default)]
+    pub rowversion_column: Option<String>,
+    #[serde(default)]
+    pub rowversion_low: Option<u64>,
+    #[serde(default)]
+    pub rowversion_high: Option<u64>,
 }
 
 impl DialectSplitBounds {
+    pub fn pk_bounds(has_lower_excl: bool, has_upper_incl: bool) -> Self {
+        Self { has_lower_excl, has_upper_incl, ..Self::default() }
+    }
+
     pub fn decode_or_full(payload: &[u8]) -> Result<Self, ConnectorError> {
         if payload.is_empty() {
-            return Ok(Self { has_lower_excl: false, has_upper_incl: false });
+            return Ok(Self::default());
         }
         serde_json::from_slice(payload)
             .map_err(|e| ConnectorError::Protocol(format!("invalid DialectSplitBounds: {e}")))
     }
+}
+
+pub(crate) fn extract_first_u64(batches: &[RecordBatch], label: &str) -> Result<u64, ConnectorError> {
+    let Some(b) = batches.iter().find(|b| b.num_rows() > 0 && b.num_columns() > 0) else {
+        return Err(ConnectorError::Protocol(format!("empty result when querying {label}")));
+    };
+    let col = b.column(0);
+    if col.is_null(0) {
+        return Err(ConnectorError::Protocol(format!("NULL returned when querying {label}")));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<UInt64Array>() {
+        return Ok(a.value(0));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+        return Ok(a.value(0).max(0) as u64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
+        return Ok(i64::from(a.value(0)).max(0) as u64);
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
+        let v = a.value(0);
+        return u64::try_from(v.max(0)).map_err(|_| ConnectorError::Protocol(format!("{label} out of u64 range")));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
+        let v = a.value(0);
+        if v.is_finite() && v >= 0.0 {
+            return Ok(v as u64);
+        }
+    }
+    let s = col
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .map(|a| a.value(0))
+        .or_else(|| col.as_any().downcast_ref::<StringViewArray>().map(|a| a.value(0)));
+    if let Some(txt) = s {
+        let trimmed = txt.trim();
+        if let Ok(n) = trimmed.parse::<i64>() {
+            return Ok(n.max(0) as u64);
+        }
+        return trimmed
+            .parse::<u64>()
+            .map_err(|_| ConnectorError::Protocol(format!("non-integer {label}: '{trimmed}'")));
+    }
+    Err(ConnectorError::Protocol(format!("unsupported {label} column type {:?}", col.data_type())))
 }
 
 pub(crate) fn validate_mssql_ident(ident: &str) -> Result<&str, ConnectorError> {

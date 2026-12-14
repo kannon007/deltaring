@@ -9,12 +9,14 @@
 pub mod async_batch;
 #[cfg(feature = "flight")]
 pub mod flight_mesh;
+#[cfg(feature = "legacy-pgwire")]
 pub mod pgwire_srv;
 
 pub use async_batch::{
-    AsyncBatchConfig, BudgetSnapshot, CacheStats, CachedResponse, DegradePolicy,
-    DeterministicCacheEnrichCartridge, InputHash128, L0DeterministicCache, OutputColumnType,
-    SessionBudgetGuard,
+    encode_arrow_row_to_json, AsyncBatchConfig, BudgetSnapshot, CacheStats, CachedResponse,
+    DegradePolicy, DeterministicCacheEnrichCartridge, InputHash128, L0DeterministicCache,
+    OutputColumnType, SessionBudgetGuard, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
+    SyncCalloutMetricsSnapshot, DEFAULT_SYNC_CALLOUT_BATCH_SIZE, MAX_SYNC_CALLOUT_BATCH_SIZE,
 };
 #[cfg(feature = "async-callout")]
 pub use async_batch::{
@@ -28,6 +30,7 @@ pub use flight_mesh::{
     ACTION_CREATE_PIPELINE, ACTION_DROP_PIPELINE, ACTION_FUGUE_MIGRATE_VNODE,
     ACTION_HOTSWAP_PIPELINE,
 };
+#[cfg(feature = "legacy-pgwire")]
 pub use pgwire_srv::{
     backpressure_schema, iron_ledgers_schema, pipelines_schema, BackpressureCatalogRow,
     CatalogError, CatalogQueryResult, ControlPlaneCatalog, LedgerCatalogRow, PgFrontendMessage,

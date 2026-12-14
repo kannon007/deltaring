@@ -1,0 +1,387 @@
+//! C1 Zero-Scan Financial Reconciliation Report & Live Per-VNode Bucket Comparison
+//! (`deltaring-connector::runner::reconcile`) — Zero L0/L1 Core Restructuring.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, Schema};
+use deltaring_core::{normalize_schema_to_views, DeltaBatch};
+use deltaring_state::{FjallStateStore, StateStore};
+use serde::Serialize;
+
+use crate::fingerprint::{FingerprintMode, VNodeFingerprintTracker, MAX_FINGERPRINT_BUCKETS};
+use crate::job::JobSpec;
+use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
+use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore, SyncIronLedger};
+use crate::runner::coercion::align_batch_to_sink_spec;
+use crate::runner::fingerprint_io::{
+    accumulate_batch_column_checksums, reconcile_staged_fingerprint_file,
+};
+use crate::runner::job_runner::{discover_matched_tables, validate_matched_tables, JobConnectorHost};
+use crate::runner::reconcile_repair::{repair_drifted_table, RepairSummary};
+use crate::runner::ring_stage::BatchTransformStage;
+use crate::runner::split_pool::TokenBucketLimiter;
+use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconcileMode {
+    #[default]
+    Auto,
+    Checkpoint,
+    Live,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReconcileOptions {
+    pub mode: ReconcileMode,
+    pub table_filter: Option<String>,
+    pub vnode_buckets: Option<u32>,
+    pub checksum_columns: Vec<String>,
+    pub repair: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ColumnChecksumDiff {
+    pub column: String,
+    pub source_scaled_1e6: i128,
+    pub sink_scaled_1e6: i128,
+    pub diff_scaled_1e6: i128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct TableReconcileReport {
+    pub source_table: String,
+    pub target_table: String,
+    pub mode_used: &'static str,
+    pub matched: bool,
+    pub source_rows: Option<u64>,
+    pub sink_rows: u64,
+    pub vnode_count: u32,
+    pub drifted_vnodes: Vec<u16>,
+    pub column_checksums: Vec<ColumnChecksumDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repair: Option<RepairSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ReconcileReport {
+    pub job_name: String,
+    pub pipeline_id: u32,
+    pub all_matched: bool,
+    pub ledger_balanced: bool,
+    pub iron_ledger: SyncIronLedger,
+    pub tables: Vec<TableReconcileReport>,
+}
+
+pub(crate) struct BucketScanSummary {
+    pub(crate) row_count: u64,
+    pub(crate) buckets: Vec<u64>,
+    pub(crate) checksums: BTreeMap<String, i128>,
+}
+
+/// Builds a case-insensitive cross-engine canonical [`TableSpec`] aligned on view types.
+pub(crate) fn canonical_reconcile_spec(native: &TableSpec) -> TableSpec {
+    let view_schema = normalize_schema_to_views(&native.schema);
+    let fields: Vec<Field> = view_schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let dt = match f.data_type() {
+                DataType::UInt64 => DataType::Decimal128(20, 0),
+                other => other.clone(),
+            };
+            Field::new(f.name().to_ascii_lowercase(), dt, f.is_nullable())
+                .with_metadata(f.metadata().clone())
+        })
+        .collect();
+    let pks = native.pk_columns.iter().map(|k| k.to_ascii_lowercase()).collect();
+    TableSpec::new(native.id.clone(), Arc::new(Schema::new(fields)), pks)
+}
+
+/// Streams a source or sink table in O(1) row memory (fixed `vnode_count * 8` bytes) computing
+/// per-VNode homomorphic fingerprints, row counts, and `1e6` fixed-point column checksums.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_table_buckets_and_checksums<S>(
+    reader: &mut S,
+    table: &TableId,
+    canonical_spec: &TableSpec,
+    split_rows: usize,
+    vnode_count: u32,
+    checksum_cols: &[String],
+    mut transform: Option<&mut (dyn BatchTransformStage + 'static)>,
+    limiter: Option<&TokenBucketLimiter>,
+) -> Result<BucketScanSummary, ConnectorError>
+where
+    S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
+{
+    let native_spec = reader.table_spec(table)?;
+    let mut tracker = VNodeFingerprintTracker::with_bucket_count(
+        &canonical_spec.schema,
+        &canonical_spec.pk_columns,
+        vnode_count,
+        FingerprintMode::StatelessFullImage,
+    )?;
+    let mut row_count = 0u64;
+    let mut checksums = BTreeMap::new();
+    let mut cur = None;
+    let mut epoch_seq = 1u64;
+
+    while let Some((split, next_cur)) =
+        reader.next_split(&native_spec, cur.as_ref(), split_rows.max(1))?
+    {
+        cur = Some(next_cur);
+        let raw_batches: Vec<DeltaBatch> = reader
+            .read_split(&native_spec, &split)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(lim) = limiter {
+            let rows: u64 = raw_batches.iter().map(|b| b.num_rows() as u64).sum();
+            let bytes: u64 = raw_batches.iter().map(|b| b.payload.get_array_memory_size() as u64).sum();
+            let _ = lim.acquire(rows, bytes, None);
+        }
+        let eff_batches: Vec<DeltaBatch> = if let Some(tr) = transform.as_deref_mut() {
+            let cbs: Vec<ChangelogBatch> =
+                raw_batches.into_iter().map(ChangelogBatch::from_deltaring).collect();
+            let out = tr.transform_and_stage_epoch(table, epoch_seq, &cbs)?;
+            if let Some(sr) = out.staged_ring {
+                let _ = tr.abort_staged_epoch(sr);
+            }
+            epoch_seq += 1;
+            out.batches.into_iter().map(|c| c.batch).collect()
+        } else {
+            raw_batches
+        };
+        for qb in &eff_batches {
+            let (aligned, _) = align_batch_to_sink_spec(qb, canonical_spec, None, false)?;
+            let valid = aligned.num_rows().saturating_sub(aligned.dlq_count()) as u64;
+            row_count = row_count.saturating_add(valid);
+            tracker.observe_zset_batch(&aligned)?;
+            accumulate_batch_column_checksums(&mut checksums, checksum_cols, &aligned);
+        }
+    }
+    let buckets = tracker.commit_epoch()?.to_vec();
+    Ok(BucketScanSummary { row_count, buckets, checksums })
+}
+
+/// Runs C1 reconciliation (`--mode auto|checkpoint|live`) and optional surgical single-VNode `--repair`.
+pub fn run_job_reconcile(
+    spec: &JobSpec,
+    host: &mut dyn JobConnectorHost,
+    opts: &ReconcileOptions,
+) -> Result<ReconcileReport, ConnectorError> {
+    spec.validate()?;
+    let pipeline_id = spec.resolved_pipeline_id();
+    let vnode_count = opts.vnode_buckets.unwrap_or(spec.reconcile.vnode_buckets);
+    if vnode_count == 0 || vnode_count > MAX_FINGERPRINT_BUCKETS {
+        return Err(ConnectorError::InvalidInput(format!(
+            "vnode_buckets must be in 1..={MAX_FINGERPRINT_BUCKETS}, got {vnode_count}"
+        )));
+    }
+    let checksum_cols = if opts.checksum_columns.is_empty() {
+        spec.reconcile.checksum_columns.clone()
+    } else {
+        opts.checksum_columns.clone()
+    };
+
+    let secrets: Vec<String> = spec.secret_values().into_iter().map(str::to_string).collect();
+    let mut ckpt_store = FsSyncCheckpointStore::new(&spec.state.checkpoint_dir)?
+        .with_dlq_dir(spec.state.resolved_dlq_dir())
+        .with_max_dlq_bytes(spec.state.max_dlq_bytes)
+        .with_secrets(secrets);
+    let ckpt_opt = ckpt_store.load()?;
+    let iron_ledger = ckpt_opt.as_ref().map(|c| c.iron_ledger.clone()).unwrap_or_default();
+
+    let key_store: Option<Arc<dyn StateStore>> = if spec.state.checkpoint_dir.join("fjall").exists() {
+        FjallStateStore::open(spec.state.checkpoint_dir.join("fjall"), 8 * 1024 * 1024)
+            .ok()
+            .map(|s| Arc::new(s) as Arc<dyn StateStore>)
+    } else {
+        None
+    };
+
+    let mut source = host.open_batch_source(&spec.source, pipeline_id)?;
+    let mut matched = discover_matched_tables(&mut *source, &spec.tables)?;
+    if let Some(ref tf) = opts.table_filter {
+        matched.retain(|t| {
+            t.id.qualified_name() == *tf
+                || format!("{}.{}", t.id.namespace, t.id.name) == *tf
+                || t.id.name == *tf
+        });
+    }
+    let transform_target = validate_matched_tables(spec, &matched)?;
+    let limiter = TokenBucketLimiter::new(spec.limits.max_rows_per_sec, spec.limits.max_bytes_per_sec);
+
+    let mut table_reports = Vec::with_capacity(matched.len());
+    for (idx, tspec) in matched.iter().enumerate() {
+        let target_tbl = spec.sink.target_table_for(&tspec.id);
+        let tbl_key = target_tbl.canonical_key();
+        let ord = ckpt_opt
+            .as_ref()
+            .and_then(|c| c.state.table_ordinals.get(&tbl_key).copied())
+            .unwrap_or((idx + 1) as u32);
+        let mut transform = if transform_target.as_ref() == Some(&tspec.id) {
+            host.build_table_transform(spec, tspec, ord)?
+        } else {
+            None
+        };
+        let eff_spec = match transform.as_deref_mut() {
+            Some(tr) => tr.output_table_spec(tspec)?,
+            None => tspec.clone(),
+        };
+        let canon_spec = canonical_reconcile_spec(&eff_spec);
+
+        let mut sink_reader: Box<dyn ManagedBatchSource> =
+            host.open_sink_as_batch_source(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
+        let dst_scan = scan_table_buckets_and_checksums(
+            &mut *sink_reader, &target_tbl, &canon_spec, spec.limits.split_target_rows,
+            vnode_count, &checksum_cols, None, Some(&limiter),
+        )?;
+
+        let expected_table_epoch =
+            ckpt_opt.as_ref().and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
+        let ckpt_fp = if opts.mode != ReconcileMode::Live && expected_table_epoch > 0 {
+            reconcile_staged_fingerprint_file(
+                &spec.state.checkpoint_dir, ord, expected_table_epoch, key_store.as_deref(),
+            )?
+            .filter(|f| f.table_epoch == expected_table_epoch && f.vnode_count == vnode_count)
+        } else {
+            None
+        };
+
+        let (mode_used, src_rows, src_buckets, src_checksums, note) = match (opts.mode, ckpt_fp) {
+            (ReconcileMode::Checkpoint, None) => {
+                return Err(ConnectorError::PreflightRejected(format!(
+                    "checkpoint fingerprint unavailable or epoch-mismatched for '{}' (expected epoch {expected_table_epoch}, buckets {vnode_count}); rerun with --mode live",
+                    tspec.id.qualified_name()
+                )));
+            }
+            (ReconcileMode::Checkpoint | ReconcileMode::Auto, Some(fp)) => {
+                let ck_sums = ckpt_opt.as_ref()
+                    .and_then(|c| c.table_numeric_checksums.get(&tbl_key).cloned())
+                    .unwrap_or_default();
+                ("checkpoint", None, fp.buckets, ck_sums, Some("zero-scan checkpoint fingerprint".into()))
+            }
+            _ => {
+                let live = scan_table_buckets_and_checksums(
+                    &mut *source, &tspec.id, &canon_spec, spec.limits.split_target_rows,
+                    vnode_count, &checksum_cols, transform.as_deref_mut(), Some(&limiter),
+                )?;
+                ("live", Some(live.row_count), live.buckets, live.checksums, None)
+            }
+        };
+
+        let mut drifted: Vec<u16> = src_buckets.iter().zip(dst_scan.buckets.iter()).enumerate()
+            .filter_map(|(i, (a, b))| (a != b).then_some(i as u16))
+            .collect();
+        let mut col_diffs = compute_checksum_diffs(&src_checksums, &dst_scan.checksums);
+        let mut final_sink_rows = dst_scan.row_count;
+        let mut repair_summary = None;
+
+        if opts.repair && !drifted.is_empty() {
+            if eff_spec.pk_columns.is_empty() {
+                return Err(ConnectorError::PreflightRejected(format!(
+                    "single-VNode hot repair on '{}' requires primary key columns",
+                    tspec.id.qualified_name()
+                )));
+            }
+            let summary = repair_drifted_table(
+                spec, host, &mut *source, &mut *sink_reader, &mut ckpt_store, key_store.as_deref(),
+                tspec, &eff_spec, &canon_spec, &target_tbl, ord, vnode_count, &drifted,
+                &checksum_cols, transform.as_deref_mut(),
+            )?;
+            drifted = summary.post_repair_drifted_vnodes.clone();
+            final_sink_rows = summary.post_repair_sink_rows;
+            col_diffs = compute_checksum_diffs(&summary.post_repair_source_checksums, &summary.post_repair_sink_checksums);
+            repair_summary = Some(summary);
+        }
+
+        let rows_match = src_rows.is_none_or(|sr| sr == final_sink_rows);
+        let csum_match = col_diffs.iter().all(|c| c.diff_scaled_1e6 == 0);
+        let is_matched = drifted.is_empty() && rows_match && csum_match;
+
+        table_reports.push(TableReconcileReport {
+            source_table: tspec.id.qualified_name(),
+            target_table: target_tbl.qualified_name(),
+            mode_used,
+            matched: is_matched,
+            source_rows: src_rows,
+            sink_rows: final_sink_rows,
+            vnode_count,
+            drifted_vnodes: drifted,
+            column_checksums: col_diffs,
+            repair: repair_summary,
+            note,
+        });
+    }
+
+    let final_ledger = ckpt_store.load()?.map(|c| c.iron_ledger).unwrap_or(iron_ledger);
+    let ledger_balanced = final_ledger.verify_conservation().is_ok();
+    let all_matched = table_reports.iter().all(|t| t.matched);
+    Ok(ReconcileReport {
+        job_name: spec.name.clone(),
+        pipeline_id,
+        all_matched,
+        ledger_balanced,
+        iron_ledger: final_ledger,
+        tables: table_reports,
+    })
+}
+
+fn compute_checksum_diffs(
+    src: &BTreeMap<String, i128>,
+    dst: &BTreeMap<String, i128>,
+) -> Vec<ColumnChecksumDiff> {
+    let mut keys: Vec<String> = src.keys().chain(dst.keys()).cloned().collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .map(|col| {
+            let s = src.get(&col).copied().unwrap_or(0);
+            let d = dst.get(&col).copied().unwrap_or(0);
+            ColumnChecksumDiff {
+                column: col,
+                source_scaled_1e6: s,
+                sink_scaled_1e6: d,
+                diff_scaled_1e6: s.wrapping_sub(d),
+            }
+        })
+        .collect()
+}
+
+/// Renders a [`ReconcileReport`] as an auditable CSV reconciliation sheet.
+pub fn render_reconcile_csv(report: &ReconcileReport) -> String {
+    let mut out = String::from(
+        "table,target_table,mode,status,source_rows,sink_rows,vnode_count,drifted_vnode_count,drifted_vnodes,checksum_diffs,repaired_upserts,repaired_deletes\n",
+    );
+    for t in &report.tables {
+        let status = if t.matched { "MATCHED" } else { "DRIFTED" };
+        let sr = t.source_rows.map_or_else(|| "checkpoint".into(), |v| v.to_string());
+        let drifted_str = t.drifted_vnodes.iter().map(u16::to_string).collect::<Vec<_>>().join(";");
+        let csum_str = t
+            .column_checksums
+            .iter()
+            .filter(|c| c.diff_scaled_1e6 != 0)
+            .map(|c| format!("{}={}", c.column, c.diff_scaled_1e6))
+            .collect::<Vec<_>>()
+            .join(";");
+        let (up, del) = t.repair.as_ref().map_or((0, 0), |r| (r.upserts_applied, r.deletes_applied));
+        out.push_str(&format!(
+            "\"{}\",\"{}\",{},{},{},{},{},{},\"{}\",\"{}\",{},{}\n",
+            t.source_table.replace('"', "\"\""),
+            t.target_table.replace('"', "\"\""),
+            t.mode_used,
+            status,
+            sr,
+            t.sink_rows,
+            t.vnode_count,
+            t.drifted_vnodes.len(),
+            drifted_str,
+            csum_str,
+            up,
+            del,
+        ));
+    }
+    out
+}

@@ -15,48 +15,112 @@ pub mod bridges;
 pub mod coordinator;
 mod coordinator_codec;
 mod coordinator_ingest;
+mod coordinator_spill;
+mod coordinator_txn;
 pub mod cursor;
 pub mod dblog;
 pub mod fingerprint;
+mod fingerprint_canon;
+pub mod job;
 pub mod lowering;
 pub mod model;
+pub mod new_column_guard;
 pub mod runner;
 pub mod schema_planner;
 pub mod sink_api;
 pub mod source_api;
 
 pub use bridges::{
-    decode_batch_from_aux, encode_batch_aux, AdbcBatchIngress, AdbcBatchSink, AdbcPortConfig,
-    AdbcPortError, AdbcSqlBridge, ChildProcessSidecarTransport, DmlKind, EncodedBatchAux,
-    IpcSidecarBridge, RdbmsDialect, SidecarAck, SidecarCdcWire, SidecarControlReq,
-    SidecarControlResp, SidecarDataTypeWire, SidecarError, SidecarEvolutionWire, SidecarFieldWire,
-    SidecarFrame, SidecarFrameKind, SidecarFrameReader, SidecarFrameWriter, SidecarPlanWire,
-    SidecarSpawner, SidecarTableSpecWire, SidecarTimeUnitWire, SidecarTransport, SidecarWriteKind,
-    StreamSidecarTransport, DEFAULT_MAX_SIDECAR_FRAME_BYTES, SIDECAR_MAGIC,
+    build_command_spawner, decode_batch_from_aux, default_sidecar_env_allowlist, encode_batch_aux,
+    validate_adbc_isolation_level, validate_adbc_timezone, AdbcBatchIngress, AdbcBatchSink,
+    AdbcIsolationMode, AdbcPortConfig, AdbcPortError, AdbcSessionConfig, AdbcSqlBridge,
+    ChildProcessSidecarTransport, DmlKind, EncodedBatchAux, IpcSidecarBridge, RdbmsDialect,
+    SidecarAck, SidecarCdcWire, SidecarControlReq, SidecarControlResp, SidecarDataTypeWire,
+    SidecarError, SidecarEvolutionWire, SidecarFieldWire, SidecarFrame, SidecarFrameKind,
+    SidecarFrameReader, SidecarFrameWriter, SidecarLimits, SidecarPlanWire, SidecarSpawner,
+    SidecarTableSpecWire, SidecarTimeUnitWire, SidecarTransport, SidecarWriteKind,
+    StreamSidecarTransport, DEFAULT_ADBC_LOB_CHUNK_BYTES, DEFAULT_ADBC_MAX_LOB_BYTES,
+    DEFAULT_ADBC_STMT_CACHE_CAP, DEFAULT_ADBC_TIMEZONE, DEFAULT_MAX_SIDECAR_FRAME_BYTES,
+    DEFAULT_SIDECAR_MAX_MEMORY_BYTES, DEFAULT_SIDECAR_MAX_RESPAWNS,
+    DEFAULT_SIDECAR_MAX_STDERR_BYTES, DEFAULT_SIDECAR_RPC_TIMEOUT, SIDECAR_MAGIC,
 };
 pub use coordinator::{TableControlEvent, TableVoqSegment, TableVoqState, VoqConfig, VoqCoordinator};
 pub use dblog::{
     ChunkPlanner, ChunkSpec, DbLogConfig, DbLogCursor, DbLogError, DbLogMetrics,
     DbLogWatermarkMachine, WalMutation, WatermarkBound, DEFAULT_MAX_STAGED_OPS_PER_TXN,
 };
-pub use fingerprint::{FingerprintMode, VNodeFingerprintTracker};
+pub use fingerprint::{
+    FingerprintMode, StagedKeyDelta, VNodeFingerprintTracker, FINGERPRINT_OPERATOR_ID,
+    MAX_FINGERPRINT_BUCKETS,
+};
 pub use lowering::{
     lower_epoch_batches, lower_epoch_batches_with_kinds, select_lowering_path, LoweredEpochOutput,
     LoweringLedger, LoweringPath, ORDERED_OP_COLUMN,
 };
 pub use model::{
-    deterministic_txn_label, extract_logical_type, with_logical_type, ChangelogBatch,
-    CommitGuarantee, ConnectorCheckpointState, ConnectorError, InFlightEpochFence, LogicalType,
-    OpaqueCursor, PendingSinkCommit, ReadMode, RowKind, SchemaVersionEntry, SinkCapabilities,
-    SourceCapabilities, SplitCursor, SplitDesc, SyncPhase, TableId, TableSpec, TableSyncProgress,
-    WriteMode, LOGICAL_TYPE_META_KEY,
+    deterministic_txn_label, deterministic_txn_label_attempt, extract_logical_type,
+    with_logical_type, ChangelogBatch, CommitGuarantee, ConnectorCheckpointState, ConnectorError,
+    InFlightEpochFence, LogicalType, OpaqueCursor, PendingSinkCommit, ReadMode, RowKind,
+    SchemaVersionEntry, SinkCapabilities, SourceCapabilities, SplitCursor, SplitDesc, SyncPhase,
+    TableId, TableSpec, TableSyncProgress, WriteMode, LOGICAL_TYPE_META_KEY,
+};
+pub use job::{
+    columns_to_arrow_schema, diff_job_specs, expand_env_in_value, parse_canonical_table_key,
+    parse_column_data_type, parse_job_json_expanded, parse_job_yaml_expanded,
+    parse_job_yaml_unexpanded, parse_yaml_or_json, query_available_disk_bytes, redact_secrets,
+    render_prometheus_metrics, run_local_doctor_checks, validate_kafka_sink,
+    validate_kafka_source, validate_stream_format, write_status_atomic, CalloutDegradePolicySpec,
+    CalloutOutputTypeSpec, CalloutTransformConfig, ClickHouseEngineSpec,
+    ClickHouseSinkConfig, ClickHouseSourceConfig, ColumnSpec, CompactJobConfig, DiffEntry,
+    DiffImpact, DoctorCheck, DoctorReport, DoctorStatus, DropPolicySpec, FilesFormatSpec,
+    FilesSinkConfig, FilesSourceConfig, IcebergPartitionFieldSpec, IcebergRestSinkConfig,
+    IcebergRestSourceConfig, JobControlSignals, JobDiffReport, JobExitSummary, JobReadMode,
+    JobRunState, JobSpec, JobStatus, JobWriteMode, JoinRouteConfig, KafkaCompressionSpec,
+    KafkaSaslMechanism, KafkaSinkCommitMode, KafkaStartOffset, LimitsConfig, MetricsHttpServer,
+    MysqlSinkCommitMode, ObservabilityConfig, OlapDateGranularitySpec, OlapDatePartitionSpec,
+    OlapSourceConfig, OracleSinkConfig, OracleSourceConfig, PgSinkCommitMode, PrivacyJobConfig,
+    ReconcileConfig, RedactedString, ResourceGuardConfig, RingSnapshotCompat, S3EndpointSpec,
+    SidecarLimitsConfig, SidecarSinkConfig, SidecarSourceConfig, SinkConfig, SourceConfig,
+    StateConfig, StateRetentionConfig, StreamFormatConfig, TablesFilter, TransformSpec,
+    WasmTransformConfig, WasmV2ColumnConfig, WatermarkConfig, WebhookDispatcher, WebhookEventKind,
+    MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig, MssqlSourceConfig,
+    EXIT_CODE_CONFIG, EXIT_CODE_FATAL, EXIT_CODE_INTERRUPTED, EXIT_CODE_OK,
+};
+pub use new_column_guard::{
+    evaluate_new_columns, guard_rejection_error, lookup_table_config, NewColumnAction,
+    NewColumnDecision, NewColumnGuardConfig, NewColumnPolicy,
 };
 pub use runner::{
-    align_batch_to_sink_spec, align_sink_table_schema, commit_changelog_epoch,
-    reconcile_split_with_dblog_window, recover_table_crash_window, run_table_snapshot_sync,
-    scan_table_vnode_fingerprints, FsSyncCheckpointStore, ManagedTableSink,
-    MemorySyncCheckpointStore, MultiTableVoqDriver, PersistedSyncCheckpoint, SyncCheckpointStore,
-    SyncFaultHook, SyncIronLedger, SyncRunReport, SyncRunnerConfig, VoqRoundReport,
+    accumulate_batch_column_checksums, acquire_daemon_lock, align_batch_to_sink_spec,
+    align_batch_to_sink_spec_with_meta, align_sink_table_schema, arrow_cell_to_json,
+    canonical_dlq_schema, combine_ring_and_sink_ledgers, commit_changelog_epoch,
+    commit_changelog_epoch_with_hooks, commit_changelog_epoch_with_stage, count_parquet_rows,
+    decode_fingerprint_file, decode_key_delta, dlq_error_code_name, dlq_parquet_filename,
+    encode_fingerprint_file, encode_key_delta, ensure_no_live_daemon_lock,
+    evaluate_disk_hysteresis, export_dlq_records_to_parquet, fingerprint_delta_path,
+    fingerprint_file_path, fingerprint_staged_path, is_transient_error,
+    json_payloads_to_replay_batch, list_dlq_parquet_files, load_shadow_samples,
+    probe_daemon_lock_non_mutating, read_dlq_records, reconcile_split_with_dblog_window,
+    reconcile_staged_fingerprint_file, record_batch_row_to_json, recover_quarantined_table,
+    recover_table_crash_window, render_reconcile_csv, request_online_table_recovery,
+    resolve_callout_cache_path, run_job_dry_run, run_job_reconcile, run_parallel_split_pool,
+    run_shadow_diff, run_table_snapshot_sync, run_table_snapshot_sync_with_options,
+    sample_process_rss_and_limit,
+    scan_table_vnode_fingerprints, sink_capabilities_for_config, sleep_interruptible,
+    slice_delta_batch, wrap_plain_dlq_batch, write_structured_dlq_parquet,
+    AdaptiveChunkController, AsyncCheckpointReaper, BackgroundBackfillManager, BackfillMsg,
+    BatchTransformStage, ChangedKeySample, ColumnChecksumDiff, CompletedSplit, DlqRecordRow,
+    DlqReplayIndex, DryRunDlqPreview, DryRunOptions, DryRunReport, DryRunTableReport,
+    FsSyncCheckpointStore, JobConnectorHost, JobRunner, LoadedFingerprintFile, ManagedTableSink,
+    MemorySyncCheckpointStore, MultiTableVoqDriver, NumericColumnDrift, NumericColumnStats,
+    NumericStatsValue, PersistedSyncCheckpoint, PreRingBatchEnricher, ReconcileMode,
+    ReconcileOptions, ReconcileReport, RecoverTableReport, RepairSummary, ResourceGuard,
+    ResourceSnapshot, RetryPolicy, RingTransformStage, SchemaProbeFn, ShadowDiffOptions,
+    ShadowDiffReport, ShadowDiffSink, ShadowForkEnv, ShadowGuarantees, ShadowPerfComparison,
+    ShadowSchemaDiff, SnapshotRunOptions, StructuredDlqBatch, SyncCheckpointStore, SyncFaultHook,
+    SyncIronLedger, SyncManifestRetention, SyncRunReport, SyncRunnerConfig,
+    TableFingerprintSession, TableReconcileReport, TokenBucketLimiter, TrackedKeyState,
+    TransformedEpoch, VoqRoundReport, WasmReloadFn, DEFAULT_SHADOW_MAX_TRACKED_KEYS, FP_MAGIC,
 };
 pub use schema_planner::{
     apply_evolutions_to_schema, cap_dynamic_document_columns, diff_table_schema,
@@ -69,6 +133,6 @@ pub use sink_api::{
     SinkWriteOp, TransactionalTableSink,
 };
 pub use source_api::{
-    CdcEvent, CursorFence, MultiplexedCdcStream, NamespaceFilter, SourceMetadata, SplitEnumerator,
-    SplitReader,
+    CdcEvent, CursorFence, ManagedBatchSource, MultiplexedCdcStream, NamespaceFilter,
+    SourceMetadata, SplitEnumerator, SplitReader,
 };

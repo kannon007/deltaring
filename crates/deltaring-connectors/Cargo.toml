@@ -6,14 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["postgres", "mysql", "mongodb", "lakehouse", "olap", "kafka", "dialects"]
+default = ["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]
 postgres = []
-mysql = []
+mysql = ["dep:zstd"]
 mongodb = []
 lakehouse = []
 lakehouse-cloud = ["lakehouse", "dep:object_store", "dep:tokio"]
 olap = []
-kafka = []
+formats = ["dep:prost", "dep:prost-types"]
+kafka = ["formats", "dep:snap", "dep:zstd", "dep:lz4_flex"]
 dialects = []
 
 [dependencies]
@@ -28,15 +29,21 @@ arrow-ipc.workspace = true
 arrow-row.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
+bytes.workspace = true
 adbc_core.workspace = true
 parquet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
+snap = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
+lz4_flex = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+prost-types = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 
 [dev-dependencies]
-bytes.workspace = true
 futures.workspace = true
 tokio.workspace = true
 deltaring-gateway = { workspace = true, features = ["async-callout"] }
@@ -55,7 +62,7 @@ required-features = ["postgres"]
 
 [[test]]
 name = "parser_fuzz_resilience"
-required-features = ["postgres", "lakehouse", "dialects"]
+required-features = ["postgres", "lakehouse", "dialects", "mongodb"]
 
 [[test]]
 name = "pg_wal_to_alp_lakehouse"
@@ -125,6 +132,47 @@ required-features = ["postgres", "mysql"]
 [[test]]
 name = "stage3_stage4_codereview_regressions"
 required-features = ["postgres", "mysql", "mongodb", "dialects", "lakehouse", "olap"]
+
+[[test]]
+name = "real_tcp_blackhole_timeouts"
+required-features = ["postgres", "mysql", "lakehouse"]
+
+[[test]]
+name = "real_stream_formats_codecs"
+required-features = ["formats"]
+
+[[test]]
+name = "real_kafka_source_sink_e2e"
+required-features = ["kafka"]
+
+[[test]]
+name = "real_pg16_prod_edge_e2e"
+required-features = ["postgres"]
+
+[[test]]
+name = "real_mysql8_prod_edge_e2e"
+required-features = ["mysql"]
+
+[[test]]
+name = "m2_lakehouse_olap_and_c4_real"
+required-features = ["lakehouse", "olap", "formats"]
+
+[[test]]
+name = "real_seaweedfs_s3_m2_e2e"
+required-features = ["lakehouse", "formats"]
+
+[[test]]
+name = "real_clickhouse24_m2_e2e"
+required-features = ["olap", "lakehouse", "formats"]
+
+[[test]]
+name = "real_oracle_mssql_adbc_sidecar_e2e"
+harness = false
+required-features = ["dialects"]
+
+[[test]]
+name = "real_mongo7_sidecar_e2e"
+required-features = ["mongodb"]
 
 [[bench]]
 name = "connector_stage2_bench"

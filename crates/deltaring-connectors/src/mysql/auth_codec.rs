@@ -1,127 +1,7 @@
-//! Pure Safe Rust RFC 3174 SHA-1, FIPS 180-4 SHA-256 (`caching_sha2_password`),
-//! and MySQL Length-Encoded Packet Codecs (`mysql::auth_codec`).
+//! MySQL `mysql_native_password`, `caching_sha2_password` Scrambles, and Length-Encoded Packet Codecs (`mysql::auth_codec`).
 
+pub(crate) use crate::auth_crypto::{sha1_digest, sha256_digest};
 use super::wire::{MysqlError, MysqlQueryColumn};
-
-/// Pure Safe Rust RFC 3174 SHA-1 (`20`-byte digest).
-pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let (mut h0, mut h1, mut h2, mut h3, mut h4) = (
-        0x6745_2301u32,
-        0xEFCD_AB89u32,
-        0x98BA_DCFEu32,
-        0x1032_5476u32,
-        0xC3D2_E1F0u32,
-    );
-    let mut w = [0u32; 80];
-    for chunk in msg.chunks_exact(64) {
-        for (slot, word) in w.iter_mut().take(16).zip(chunk.chunks_exact(4)) {
-            *slot = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
-            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-    let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
-    out
-}
-
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-/// Pure Safe Rust FIPS 180-4 SHA-256 (`32`-byte digest) for MySQL 8.0 `caching_sha2_password`.
-pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = Vec::with_capacity(data.len() + 72);
-    msg.extend_from_slice(data);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-    ];
-    let mut w = [0u32; 64];
-    for chunk in msg.chunks_exact(64) {
-        for (slot, word) in w.iter_mut().take(16).zip(chunk.chunks_exact(4)) {
-            *slot = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(SHA256_K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *dst = dst.wrapping_add(add);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, &word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    out
-}
 
 pub(crate) fn mysql_native_scramble(credential: &str, seed20: &[u8]) -> Vec<u8> {
     if credential.is_empty() {
@@ -228,6 +108,89 @@ pub(crate) fn parse_column_def41(pkt: &[u8]) -> Result<MysqlQueryColumn, MysqlEr
     let col_type = pkt[off + 6];
     let flags = u16::from_le_bytes([pkt[off + 7], pkt[off + 8]]);
     Ok(MysqlQueryColumn { name, col_type, flags })
+}
+
+pub(crate) struct ParsedHandshakeV10 {
+    pub(crate) server_version: String,
+    pub(crate) server_caps: u32,
+    pub(crate) seed: Vec<u8>,
+    pub(crate) plugin_name: String,
+}
+
+const CAP_SECURE_CONN: u32 = 0x0000_8000;
+const CAP_PLUGIN_AUTH: u32 = 0x0008_0000;
+
+pub(crate) fn parse_handshake_v10(init: &[u8]) -> Result<ParsedHandshakeV10, MysqlError> {
+    if init.first() == Some(&0xFF) {
+        return Err(parse_err_packet(init));
+    }
+    if init.first() != Some(&10) {
+        return Err(MysqlError::Protocol(format!("unsupported MySQL handshake version {:?}", init.first())));
+    }
+    let ver_nul = init[1..]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| MysqlError::Protocol("unterminated server_version".into()))?
+        + 1;
+    let server_version = String::from_utf8_lossy(&init[1..ver_nul]).into_owned();
+    let mut off = ver_nul + 1 + 4;
+    if off + 27 > init.len() {
+        return Err(MysqlError::Protocol("truncated MySQL HandshakeV10".into()));
+    }
+    let mut seed = Vec::with_capacity(20);
+    seed.extend_from_slice(&init[off..off + 8]);
+    off += 9;
+    let cap_lo = u16::from_le_bytes([init[off], init[off + 1]]);
+    off += 5;
+    let cap_hi = u16::from_le_bytes([init[off], init[off + 1]]);
+    let server_caps = u32::from(cap_lo) | (u32::from(cap_hi) << 16);
+    let auth_len = init[off + 2] as usize;
+    off += 13;
+    if (server_caps & CAP_SECURE_CONN) != 0 {
+        let part2_total = auth_len.saturating_sub(8).max(13);
+        if off + part2_total > init.len() {
+            return Err(MysqlError::Protocol("truncated auth_plugin_data_part_2".into()));
+        }
+        seed.extend_from_slice(&init[off..off + part2_total.min(12)]);
+        off += part2_total;
+    }
+    let plugin_name = if (server_caps & CAP_PLUGIN_AUTH) != 0 && off < init.len() {
+        let end = init[off..].iter().position(|&b| b == 0).map_or(init.len(), |p| off + p);
+        std::str::from_utf8(&init[off..end]).unwrap_or("mysql_native_password").to_string()
+    } else {
+        "mysql_native_password".to_string()
+    };
+    Ok(ParsedHandshakeV10 { server_version, server_caps, seed, plugin_name })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_handshake_response41(
+    flags: u32,
+    max_packet: u32,
+    user: &str,
+    auth_resp: &[u8],
+    database: Option<&str>,
+    has_plugin_auth: bool,
+    plugin_name: &str,
+) -> Vec<u8> {
+    let mut resp = Vec::with_capacity(140);
+    resp.extend_from_slice(&flags.to_le_bytes());
+    resp.extend_from_slice(&max_packet.to_le_bytes());
+    resp.push(45u8);
+    resp.extend_from_slice(&[0u8; 23]);
+    resp.extend_from_slice(user.as_bytes());
+    resp.push(0);
+    resp.push(auth_resp.len() as u8);
+    resp.extend_from_slice(auth_resp);
+    if let Some(db) = database {
+        resp.extend_from_slice(db.as_bytes());
+        resp.push(0);
+    }
+    if has_plugin_auth {
+        resp.extend_from_slice(plugin_name.as_bytes());
+        resp.push(0);
+    }
+    resp
 }
 
 #[cfg(test)]

@@ -267,7 +267,7 @@ mod jit_tests {
             sibling_rt.step_frame(barrier).expect("sibling barrier");
 
             assert_eq!(traps.load(std::sync::atomic::Ordering::Acquire), seq);
-            let ledger = rt.sealed_ledgers.last().expect("ledger");
+            let ledger = rt.sealed_ledgers().last().expect("ledger");
             ledger.verify().expect("iron ledger balanced");
             assert_eq!(ledger.aux_dlq_rows, 2);
             assert_eq!(ledger.sink_committed_rows, 0);
@@ -288,14 +288,14 @@ mod jit_tests {
             Arc::clone(&schema),
         );
         rt.step_frame(rec_barrier).expect("rec barrier");
-        let last_ledger = rt.sealed_ledgers.last().expect("recovered ledger");
+        let last_ledger = rt.sealed_ledgers().last().expect("recovered ledger");
         last_ledger.verify().expect("recovered conservation");
         assert_eq!(last_ledger.sink_committed_rows, 2);
         assert_eq!(last_ledger.aux_dlq_rows, 0);
 
         // Sibling ring processed all 3 clean epochs with 0 DLQ rows
-        assert_eq!(sibling_rt.sealed_ledgers.len(), 3);
-        assert!(sibling_rt.sealed_ledgers.iter().all(|l| l.aux_dlq_rows == 0 && l.sink_committed_rows == 2));
+        assert_eq!(sibling_rt.sealed_ledgers().len(), 3);
+        assert!(sibling_rt.sealed_ledgers().iter().all(|l| l.aux_dlq_rows == 0 && l.sink_committed_rows == 2));
 
         // Direct cartridge check for TrapPolicy::BypassToDlq DlqErrorCode::WasmTrap & PassThrough
         let bad = engine.prepare_module(trap_wat("(unreachable)").as_bytes()).expect("bad");
@@ -376,13 +376,13 @@ mod jit_tests {
             "best-of-3 hot-swap + first-batch instantiation took {best_elapsed_us}us (must be < {MAX_HOTSWAP_US}us)"
         );
 
-        let b0 = rt.committed_batches[0]
+        let b0 = rt.committed_batches()[0]
             .column_by_name("wasm_out")
             .unwrap()
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
-        let b1 = rt.committed_batches[1]
+        let b1 = rt.committed_batches()[1]
             .column_by_name("wasm_out")
             .unwrap()
             .as_any()
@@ -426,7 +426,7 @@ mod jit_tests {
                 Arc::clone(&det_schema),
             );
             runtime.step_frame(barrier).expect("barrier");
-            let ledger = runtime.sealed_ledgers[0];
+            let ledger = runtime.sealed_ledgers()[0];
             ledger.verify().expect("conservation");
             let pq = runtime.export_committed_alp_parquet().expect("parquet");
             (ledger, pq)
@@ -548,7 +548,7 @@ mod jit_tests {
                 Arc::clone(&schema),
             );
             rt.step_frame(barrier).expect("barrier");
-            let ledger = rt.sealed_ledgers[0];
+            let ledger = rt.sealed_ledgers()[0];
             ledger.verify().expect("ledger conservation");
             let pq = rt.export_committed_alp_parquet().expect("parquet");
             (ledger, pq, traps.load(std::sync::atomic::Ordering::Acquire))

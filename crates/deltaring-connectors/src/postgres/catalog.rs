@@ -29,6 +29,8 @@ pub struct DiscoveredPgTable {
     pub rel_oid: u32,
     pub namespace: String,
     pub name: String,
+    pub relkind: u8,
+    pub replica_identity: u8,
     pub columns: Vec<PgColumn>,
     pub pk_columns: Vec<String>,
 }
@@ -73,21 +75,32 @@ fn validate_schema_ident(ident: &str) -> Result<(), PgWalError> {
     Ok(())
 }
 
-fn quote_pg_ident(ident: &str) -> String {
+pub(crate) fn quote_pg_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
+#[cfg(test)]
 fn build_table_filter_clause(schemas: Option<&[&str]>) -> Result<Option<String>, PgWalError> {
-    let mut clause = String::from(
-        "c.relkind = 'r' AND c.relpersistence = 'p' \
+    build_table_filter_clause_opts(schemas, false)
+}
+
+fn build_table_filter_clause_opts(
+    schemas: Option<&[&str]>,
+    fold_partitioned_tables: bool,
+) -> Result<Option<String>, PgWalError> {
+    let kind_pred = if fold_partitioned_tables {
+        "((c.relkind = 'r' AND NOT c.relispartition) OR (c.relkind = 'p' AND NOT c.relispartition))"
+    } else {
+        "c.relkind = 'r'"
+    };
+    let mut clause = format!(
+        "{kind_pred} AND c.relpersistence = 'p' \
          AND n.nspname NOT IN ('pg_catalog', 'information_schema') \
          AND n.nspname NOT LIKE 'pg_toast%' \
-         AND n.nspname NOT LIKE 'pg_temp_%'",
+         AND n.nspname NOT LIKE 'pg_temp_%'"
     );
     if let Some(list) = schemas {
-        if list.is_empty() {
-            return Ok(None);
-        }
+        if list.is_empty() { return Ok(None); }
         let mut quoted = Vec::with_capacity(list.len());
         for &s in list {
             validate_schema_ident(s)?;
@@ -115,12 +128,22 @@ pub fn discover_database_tables(
     client: &mut PgQueryClient,
     schemas: Option<&[&str]>,
 ) -> Result<Vec<DiscoveredPgTable>, PgWalError> {
-    let Some(filter) = build_table_filter_clause(schemas)? else {
+    discover_database_tables_with_options(client, schemas, false)
+}
+
+/// Discovers persistent tables; when `fold_partitioned_tables == true`, includes logical
+/// partitioned roots (`relkind = 'p' AND NOT relispartition`) and omits child partitions.
+pub fn discover_database_tables_with_options(
+    client: &mut PgQueryClient,
+    schemas: Option<&[&str]>,
+    fold_partitioned_tables: bool,
+) -> Result<Vec<DiscoveredPgTable>, PgWalError> {
+    let Some(filter) = build_table_filter_clause_opts(schemas, fold_partitioned_tables)? else {
         return Ok(Vec::new());
     };
 
     let tbl_sql = format!(
-        "SELECT c.oid, n.nspname, c.relname \
+        "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relreplident \
          FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE {filter} \
@@ -131,13 +154,15 @@ pub fn discover_database_tables(
         return Ok(Vec::new());
     }
 
-    let mut tables: Vec<(u32, String, String)> = Vec::with_capacity(tbl_res.rows.len());
+    let mut tables: Vec<(u32, String, String, u8, u8)> = Vec::with_capacity(tbl_res.rows.len());
     for row in &tbl_res.rows {
         let oid = cell_str(row, 0, "pg_class")?.parse::<u32>()
             .map_err(|_| PgWalError::Protocol("invalid pg_class.oid".into()))?;
         let ns = cell_str(row, 1, "pg_class")?.to_string();
         let name = cell_str(row, 2, "pg_class")?.to_string();
-        tables.push((oid, ns, name));
+        let relkind = row.get(3).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'r');
+        let replica_identity = row.get(4).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'd');
+        tables.push((oid, ns, name, relkind, replica_identity));
     }
 
     let col_sql = format!(
@@ -181,7 +206,7 @@ pub fn discover_database_tables(
     }
 
     let mut out = Vec::with_capacity(tables.len());
-    for (rel_oid, namespace, name) in tables {
+    for (rel_oid, namespace, name, relkind, replica_identity) in tables {
         let pk_columns = pks_by_oid.remove(&rel_oid).unwrap_or_default();
         let pk_set: HashSet<&str> = pk_columns.iter().map(String::as_str).collect();
         let columns = cols_by_oid
@@ -193,7 +218,7 @@ pub fn discover_database_tables(
                 PgColumn { flags, name: col_name, type_oid, atttypmod }
             })
             .collect();
-        out.push(DiscoveredPgTable { rel_oid, namespace, name, columns, pk_columns });
+        out.push(DiscoveredPgTable { rel_oid, namespace, name, relkind, replica_identity, columns, pk_columns });
     }
     out.sort_by(|a, b| a.namespace.cmp(&b.namespace).then_with(|| a.name.cmp(&b.name)));
     Ok(out)
@@ -211,17 +236,17 @@ pub fn discover_single_pg_table(
     }
     let (esc_ns, esc_tbl) = (namespace.replace('\'', "''"), table.replace('\'', "''"));
     let tbl_sql = format!(
-        "SELECT c.oid FROM pg_catalog.pg_class c \
+        "SELECT c.oid, c.relkind, c.relreplident FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind IN ('r', 'p') AND c.relpersistence IN ('p', 'u') \
            AND n.nspname = '{esc_ns}' AND c.relname = '{esc_tbl}' LIMIT 1"
     );
     let tbl_res = client.query_rows(&tbl_sql)?;
-    let Some(first) = tbl_res.rows.first() else {
-        return Ok(None);
-    };
+    let Some(first) = tbl_res.rows.first() else { return Ok(None); };
     let rel_oid = cell_str(first, 0, "pg_class")?.parse::<u32>()
         .map_err(|_| PgWalError::Protocol("invalid pg_class.oid".into()))?;
+    let relkind = first.get(1).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'r');
+    let replica_identity = first.get(2).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'd');
 
     let col_res = client.query_rows(&format!(
         "SELECT a.attname, a.atttypid, a.atttypmod, a.attnotnull FROM pg_catalog.pg_attribute a \
@@ -236,9 +261,7 @@ pub fn discover_single_pg_table(
            AND a.attnum > 0 AND NOT a.attisdropped ORDER BY k.ord"
     ))?;
     let mut pk_columns = Vec::with_capacity(pk_res.rows.len());
-    for r in &pk_res.rows {
-        pk_columns.push(cell_str(r, 0, "pg_index")?.to_string());
-    }
+    for r in &pk_res.rows { pk_columns.push(cell_str(r, 0, "pg_index")?.to_string()); }
     let pk_set: HashSet<&str> = pk_columns.iter().map(String::as_str).collect();
     let mut columns = Vec::with_capacity(col_res.rows.len());
     for r in &col_res.rows {
@@ -248,18 +271,12 @@ pub fn discover_single_pg_table(
         let atttypmod = cell_str(r, 2, "pg_attribute")?.parse::<i32>()
             .map_err(|_| PgWalError::Protocol("invalid atttypmod".into()))?;
         let not_null = matches!(cell_str(r, 3, "pg_attribute")?, "t" | "true" | "1");
-        let mut flags = u8::from(pk_set.contains(col_name.as_str()));
-        if not_null {
-            flags |= PG_COL_FLAG_NOT_NULL;
-        }
+        let flags = u8::from(pk_set.contains(col_name.as_str())) | if not_null { PG_COL_FLAG_NOT_NULL } else { 0 };
         columns.push(PgColumn { flags, name: col_name, type_oid, atttypmod });
     }
     Ok(Some(DiscoveredPgTable {
-        rel_oid,
-        namespace: namespace.to_string(),
-        name: table.to_string(),
-        columns,
-        pk_columns,
+        rel_oid, namespace: namespace.to_string(), name: table.to_string(),
+        relkind, replica_identity, columns, pk_columns,
     }))
 }
 
@@ -297,16 +314,12 @@ pub fn fetch_table_deltaring_batches_offline(
     epoch_id: u64,
     watermark_ts: i64,
 ) -> Result<Vec<DeltaBatch>, PgWalError> {
-    if chunk_rows == 0 {
-        return Err(PgWalError::Protocol("chunk_rows must be > 0".into()));
-    }
-    if table.columns.is_empty() {
-        return Ok(Vec::new());
-    }
+    if chunk_rows == 0 { return Err(PgWalError::Protocol("chunk_rows must be > 0".into())); }
+    if table.columns.is_empty() { return Ok(Vec::new()); }
     let schema = table.to_arrow_schema();
     let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
     let order_sql = if table.pk_columns.is_empty() {
-        "ctid".to_string()
+        if table.relkind == b'p' { "tableoid, ctid".to_string() } else { "ctid".to_string() }
     } else {
         table.pk_columns.iter().map(|c| quote_pg_ident(c)).collect::<Vec<_>>().join(", ")
     };
@@ -317,8 +330,7 @@ pub fn fetch_table_deltaring_batches_offline(
         .unwrap_or_default();
     let base_sql = format!(
         "SELECT {cols_sql} FROM {}.{}{where_sql} ORDER BY {order_sql}",
-        quote_pg_ident(&table.namespace),
-        quote_pg_ident(&table.name),
+        quote_pg_ident(&table.namespace), quote_pg_ident(&table.name),
     );
 
     client.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?;
@@ -326,27 +338,19 @@ pub fn fetch_table_deltaring_batches_offline(
         let mut out = Vec::new();
         let mut offset = 0usize;
         loop {
-            let sql = format!("{base_sql} LIMIT {chunk_rows} OFFSET {offset}");
-            let qr = client.query_rows(&sql)?;
+            let qr = client.query_rows(&format!("{base_sql} LIMIT {chunk_rows} OFFSET {offset}"))?;
             if qr.columns.len() != table.columns.len() {
                 return Err(PgWalError::Protocol(format!(
-                    "offline fetch column count {} != discovered {}",
-                    qr.columns.len(),
-                    table.columns.len()
+                    "offline fetch column count {} != discovered {}", qr.columns.len(), table.columns.len()
                 )));
             }
             let n = qr.rows.len();
-            if n == 0 {
-                break;
-            }
+            if n == 0 { break; }
             out.push(decode_text_rows_to_deltaring_batch(
                 &schema, &qr.rows, pipeline_id, table_id, 0, epoch_id, watermark_ts, 1,
             )?);
-            if n < chunk_rows {
-                break;
-            }
-            offset = offset
-                .checked_add(n)
+            if n < chunk_rows { break; }
+            offset = offset.checked_add(n)
                 .ok_or_else(|| PgWalError::Protocol("offline pagination offset overflow".into()))?;
         }
         Ok(out)
@@ -355,15 +359,17 @@ pub fn fetch_table_deltaring_batches_offline(
     match fetch_res {
         Ok(batches) => {
             if let Err(e) = client.execute("COMMIT;") {
-                let _ = client.execute("ROLLBACK;");
-                return Err(e);
+                return Err(match client.execute("ROLLBACK;") {
+                    Ok(()) => e,
+                    Err(rb) => PgWalError::Protocol(format!("{e}; ROLLBACK failed: {rb}")),
+                });
             }
             Ok(batches)
         }
-        Err(e) => {
-            let _ = client.execute("ROLLBACK;");
-            Err(e)
-        }
+        Err(e) => Err(match client.execute("ROLLBACK;") {
+            Ok(()) => e,
+            Err(rb) => PgWalError::Protocol(format!("{e}; ROLLBACK failed: {rb}")),
+        }),
     }
 }
 
@@ -483,10 +489,10 @@ mod tests {
             assert!(q_tbl.contains("n.nspname IN ('public', 'biz')"));
             send_result(
                 &mut s,
-                &[("oid", 26, -1), ("nspname", 19, -1), ("relname", 19, -1)],
+                &[("oid", 26, -1), ("nspname", 19, -1), ("relname", 19, -1), ("relkind", 18, -1)],
                 &[
-                    vec![Some(b"200"), Some(b"public"), Some(b"orders")],
-                    vec![Some(b"100"), Some(b"biz"), Some(b"items")],
+                    vec![Some(b"200"), Some(b"public"), Some(b"orders"), Some(b"r")],
+                    vec![Some(b"100"), Some(b"biz"), Some(b"items"), Some(b"r")],
                 ],
                 b'I',
             );

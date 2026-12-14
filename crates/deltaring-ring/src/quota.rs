@@ -42,15 +42,25 @@ pub trait MemoryQuotaMonitor: Send + Sync {
 #[derive(Debug)]
 pub struct AtomicQuotaTracker {
     used: AtomicU64,
-    limit: u64,
+    limit: AtomicU64,
 }
 
 impl AtomicQuotaTracker {
     pub const fn new(limit_bytes: u64) -> Self {
         Self {
             used: AtomicU64::new(0),
-            limit: limit_bytes,
+            limit: AtomicU64::new(limit_bytes),
         }
+    }
+
+    #[inline]
+    pub fn set_used_bytes(&self, bytes: u64) {
+        self.used.store(bytes, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn set_limit_bytes(&self, limit_bytes: u64) {
+        self.limit.store(limit_bytes, Ordering::Relaxed);
     }
 
     #[inline]
@@ -84,7 +94,7 @@ impl MemoryQuotaMonitor for AtomicQuotaTracker {
 
     #[inline]
     fn limit_bytes(&self) -> u64 {
-        self.limit
+        self.limit.load(Ordering::Relaxed)
     }
 }
 

@@ -250,8 +250,8 @@ fn replay_cartridge_preserves_dlq_skips_retractions_and_validates_config() {
     );
     rt.step_frame(barrier).expect("barrier");
 
-    assert_eq!(rt.sealed_ledgers.len(), 1);
-    let ledger = rt.sealed_ledgers[0];
+    assert_eq!(rt.sealed_ledgers().len(), 1);
+    let ledger = rt.sealed_ledgers()[0];
     ledger.verify().expect("iron ledger balanced");
     assert_eq!(ledger.source_rows, 4);
     assert_eq!(ledger.sink_committed_rows, 1, "only cached retraction row 1 commits");
@@ -569,9 +569,9 @@ mod async_tests {
             Arc::new(Schema::empty()),
         ))
         .unwrap();
-        rt.sealed_ledgers[0].verify().unwrap();
-        assert_eq!(rt.sealed_ledgers[0].source_rows, 4);
-        assert_eq!(rt.sealed_ledgers[0].aux_dlq_rows, 4);
+        rt.sealed_ledgers()[0].verify().unwrap();
+        assert_eq!(rt.sealed_ledgers()[0].source_rows, 4);
+        assert_eq!(rt.sealed_ledgers()[0].aux_dlq_rows, 4);
 
         // 3. Length mismatch with NullFallback -> 0 DLQ rows, all NULL outputs.
         let mut bad_len_p = DeterministicScoreProvider::new(0);
@@ -650,8 +650,8 @@ mod async_tests {
         assert!(snap.used_calls <= 3);
         assert!(snap.used_items <= 5);
         assert!(op.metrics().quota_denied_batches > 0);
-        rt.sealed_ledgers[0].verify().unwrap();
-        assert_eq!(rt.sealed_ledgers[0].source_rows, 60);
+        rt.sealed_ledgers()[0].verify().unwrap();
+        assert_eq!(rt.sealed_ledgers()[0].source_rows, 60);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -691,7 +691,7 @@ mod async_tests {
         });
 
         let mut live_rt = DeterministicRingRuntime::new(None, vec![], Some("score".to_string()));
-        while live_rt.sealed_ledgers.is_empty() {
+        while live_rt.sealed_ledgers().is_empty() {
             let drained = live_rt.drain_spsc(&mut ring_rx).unwrap();
             if drained == 0 {
                 tokio::task::yield_now().await;
@@ -738,9 +738,9 @@ mod async_tests {
 
         assert_eq!(live_pq, pq_64, "Live vs Replay(batch=64) must be 100% byte-for-bit equal");
         assert_eq!(pq_64, pq_16k, "Replay(batch=64) vs Replay(batch=16,384) must be 100% byte-for-bit equal");
-        assert_eq!(live_rt.sealed_ledgers, replay_64.sealed_ledgers);
-        assert_eq!(replay_64.sealed_ledgers, replay_16k.sealed_ledgers);
-        live_rt.sealed_ledgers[0].verify().unwrap();
+        assert_eq!(live_rt.sealed_ledgers(), replay_64.sealed_ledgers());
+        assert_eq!(replay_64.sealed_ledgers(), replay_16k.sealed_ledgers());
+        live_rt.sealed_ledgers()[0].verify().unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -926,8 +926,8 @@ mod async_tests {
             live_16k.export_committed_parquet().unwrap(),
             "Live(batch=64) and Live(batch=16,384) must be 100% bit-exact for -1 before +1"
         );
-        assert_eq!(live_64.sealed_ledgers, live_16k.sealed_ledgers);
-        assert_eq!(live_64.sealed_ledgers[0].aux_dlq_rows, 1);
+        assert_eq!(live_64.sealed_ledgers(), live_16k.sealed_ledgers());
+        assert_eq!(live_64.sealed_ledgers()[0].aux_dlq_rows, 1);
 
         let run_replay = |cache: &Arc<L0DeterministicCache>,
                           pay: &RecordBatch,
@@ -955,7 +955,7 @@ mod async_tests {
             rep_64.export_committed_parquet().unwrap(),
             rep_16k.export_committed_parquet().unwrap()
         );
-        assert_eq!(rep_64.sealed_ledgers, rep_16k.sealed_ledgers);
+        assert_eq!(rep_64.sealed_ledgers(), rep_16k.sealed_ledgers());
 
         // 2. 4-way bit-exactness across 64-row boundary with causal (+1 -> -1) and unseen (-1).
         let mut syms4: Vec<&str> = vec!["FILL"; 128];
@@ -1001,10 +1001,10 @@ mod async_tests {
         assert_eq!(pq_l64, l4_16k.export_committed_parquet().unwrap());
         assert_eq!(pq_l64, r4_64.export_committed_parquet().unwrap());
         assert_eq!(pq_l64, r4_16k.export_committed_parquet().unwrap());
-        assert_eq!(l4_64.sealed_ledgers, l4_16k.sealed_ledgers);
-        assert_eq!(l4_64.sealed_ledgers, r4_64.sealed_ledgers);
-        assert_eq!(l4_64.sealed_ledgers, r4_16k.sealed_ledgers);
-        assert_eq!(l4_64.sealed_ledgers[0].aux_dlq_rows, 2);
+        assert_eq!(l4_64.sealed_ledgers(), l4_16k.sealed_ledgers());
+        assert_eq!(l4_64.sealed_ledgers(), r4_64.sealed_ledgers());
+        assert_eq!(l4_64.sealed_ledgers(), r4_16k.sealed_ledgers());
+        assert_eq!(l4_64.sealed_ledgers()[0].aux_dlq_rows, 2);
 
         // 3. Stage 1 FIFO-eviction immunity for pre-cached (-1, "HOT") + evicted retraction DLQ.
         let tiny_cache = Arc::new(L0DeterministicCache::new(2, 4096));

@@ -1,0 +1,203 @@
+//! AWS SigV4 Request Signing & S3 ListObjectsV2 XML Parsing (`lakehouse::s3_sigv4`).
+
+use std::collections::BTreeMap;
+
+use crate::auth_crypto::{hex_lower, hmac_sha256, sha256_digest};
+use crate::lakehouse::storage::ObjectMetaInfo;
+
+/// Output of pure Safe-Rust AWS Signature Version 4 signing (exposed for deterministic tests).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SigV4Headers {
+    pub payload_hash: String,
+    pub canonical_headers: String,
+    pub signed_headers: String,
+    pub authorization: String,
+}
+
+/// Computes AWS Signature Version 4 headers deterministically.
+///
+/// Strictly normalizes all signed header names (including `if-none-match` on CAS requests!)
+/// to lowercase and sorts them lexicographically in both `CanonicalHeaders` and `SignedHeaders`.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_v4(
+    method: &str,
+    encoded_uri_path: &str,
+    canonical_query: &str,
+    host_header: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    amz_date: &str,
+    date_stamp: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+) -> SigV4Headers {
+    let payload_hash = hex_lower(&sha256_digest(body));
+    let mut canon_map: BTreeMap<String, String> = BTreeMap::new();
+    canon_map.insert("host".into(), host_header.trim().to_string());
+    canon_map.insert("x-amz-content-sha256".into(), payload_hash.clone());
+    canon_map.insert("x-amz-date".into(), amz_date.to_string());
+    if let Some(tok) = session_token {
+        canon_map.insert("x-amz-security-token".into(), tok.trim().to_string());
+    }
+    for (k, v) in extra_headers {
+        let lk = k.trim().to_ascii_lowercase();
+        if lk != "authorization" {
+            canon_map.insert(lk, v.trim().to_string());
+        }
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(canon_map.len());
+    for (k, v) in &canon_map {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers = signed_names.join(";");
+    let canonical_request = format!(
+        "{method}\n{encoded_uri_path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+        hex_lower(&sha256_digest(canonical_request.as_bytes()))
+    );
+
+    let mut k_secret = Vec::with_capacity(4 + secret_key.len());
+    k_secret.extend_from_slice(b"AWS4");
+    k_secret.extend_from_slice(secret_key.as_bytes());
+    let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    let authorization = format!(
+        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+    );
+    SigV4Headers { payload_hash, canonical_headers, signed_headers, authorization }
+}
+
+pub(crate) fn format_amz_date(unix_secs: i64) -> (String, String) {
+    let days = unix_secs.div_euclid(86_400);
+    let rem = unix_secs.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    let y = yoe as i64 + era * 400 + i64::from(m <= 2);
+    let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let ds = format!("{y:04}{m:02}{d:02}");
+    let full = format!("{ds}T{hh:02}{mm:02}{ss:02}Z");
+    (full, ds)
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)?;
+    Some(&xml[start..start + end])
+}
+
+fn parse_iso8601_ms(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let y: i64 = s.get(0..4)?.parse().ok()?;
+    let m: u32 = s.get(5..7)?.parse().ok()?;
+    let d: u32 = s.get(8..10)?.parse().ok()?;
+    let hh: i64 = s.get(11..13)?.parse().ok()?;
+    let mm: i64 = s.get(14..16)?.parse().ok()?;
+    let ss: i64 = s.get(17..19)?.parse().ok()?;
+    let y_adj = y - i64::from(m <= 2);
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj.rem_euclid(400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    Some((days * 86_400 + hh * 3600 + mm * 60 + ss) * 1000)
+}
+
+pub(crate) fn parse_list_objects_v2_xml(xml: &str) -> (Vec<ObjectMetaInfo>, Option<String>) {
+    let mut items = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<Contents>") {
+        let after = &rest[start + 10..];
+        let Some(end) = after.find("</Contents>") else { break };
+        let chunk = &after[..end];
+        if let Some(key) = extract_xml_tag(chunk, "Key") {
+            let size = extract_xml_tag(chunk, "Size").and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+            let mtime = extract_xml_tag(chunk, "LastModified").and_then(parse_iso8601_ms);
+            items.push(ObjectMetaInfo {
+                key: xml_unescape(key),
+                size,
+                last_modified_ms: mtime,
+            });
+        }
+        rest = &after[end + 11..];
+    }
+    let truncated = extract_xml_tag(xml, "IsTruncated")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let next_token = if truncated {
+        extract_xml_tag(xml, "NextContinuationToken").map(xml_unescape)
+    } else {
+        None
+    };
+    (items, next_token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigv4_includes_lowercase_if_none_match_in_sorted_headers() {
+        let sig = sign_s3_v4(
+            "PUT",
+            "/bucket/metadata/v2.metadata.json",
+            "",
+            "127.0.0.1:8333",
+            &[("If-None-Match", "*")],
+            b"{\"v\":2}",
+            "20261213T073000Z",
+            "20261213",
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "SECRETKEY123",
+            None,
+        );
+        assert_eq!(sig.signed_headers, "host;if-none-match;x-amz-content-sha256;x-amz-date");
+        assert!(sig.canonical_headers.contains("if-none-match:*\n"));
+        assert!(sig.authorization.contains("SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date"));
+    }
+
+    #[test]
+    fn list_objects_v2_xml_parses_keys_sizes_and_pagination() {
+        let xml = "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken>\
+            <Contents><Key>wh/data/a&amp;b.parquet</Key><Size>4096</Size><LastModified>2026-01-15T12:00:00.000Z</LastModified></Contents></ListBucketResult>";
+        let (items, next) = parse_list_objects_v2_xml(xml);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].key, "wh/data/a&b.parquet");
+        assert_eq!(items[0].size, 4096);
+        assert!(items[0].last_modified_ms.is_some());
+        assert_eq!(next.as_deref(), Some("tok1"));
+    }
+}

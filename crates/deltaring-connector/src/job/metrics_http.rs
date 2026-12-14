@@ -1,0 +1,217 @@
+//! Pure Safe-Rust Synchronous HTTP Server (`/metrics`, `/healthz`, `/readyz`) — Zero `tokio`.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crate::job::status::{JobRunState, JobStatus};
+use crate::model::ConnectorError;
+
+const MAX_HTTP_REQ_BYTES: usize = 4096;
+
+/// Live handle to the dedicated sync HTTP `/metrics` + `/healthz` + `/readyz` thread.
+pub struct MetricsHttpServer {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MetricsHttpServer {
+    pub fn start(
+        bind_addr: &str,
+        shared_status: Arc<RwLock<JobStatus>>,
+    ) -> Result<Self, ConnectorError> {
+        let listener = TcpListener::bind(bind_addr).map_err(|e| {
+            ConnectorError::Transport(format!("bind metrics HTTP listener '{bind_addr}': {e}"))
+        })?;
+        let local_addr = listener.local_addr()?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("deltaring-metrics-http".into())
+            .spawn(move || serve_loop(listener, shared_status, stop_bg))
+            .map_err(|e| ConnectorError::Transport(format!("spawn metrics thread: {e}")))?;
+        Ok(Self { local_addr, stop, handle: Some(handle) })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn shutdown(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for MetricsHttpServer {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
+
+fn serve_loop(listener: TcpListener, status: Arc<RwLock<JobStatus>>, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => handle_conn(stream, &status),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+fn handle_conn(mut stream: TcpStream, status: &Arc<RwLock<JobStatus>>) {
+    let _ = stream.set_nonblocking(false);
+    let io_to = Some(Duration::from_secs(1));
+    let _ = stream.set_read_timeout(io_to);
+    let _ = stream.set_write_timeout(io_to);
+
+    let mut buf = [0u8; MAX_HTTP_REQ_BYTES];
+    let n = match stream.read(&mut buf) {
+        Ok(n) if n > 0 => n,
+        _ => return,
+    };
+    let req_line = std::str::from_utf8(&buf[..n])
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("");
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+
+    let (code, ctype, body) = if method != "GET" && method != "HEAD" {
+        ("405 Method Not Allowed", "text/plain; charset=utf-8", "method not allowed\n".to_string())
+    } else {
+        let snap = status.read().map(|g| g.clone()).unwrap_or_else(|p| p.into_inner().clone());
+        match path {
+            "/metrics" => (
+                "200 OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                render_prometheus_metrics(&snap),
+            ),
+            "/healthz" => {
+                let ok = snap.state != JobRunState::Failed;
+                let st = if ok { "200 OK" } else { "503 Service Unavailable" };
+                let j = format!(
+                    "{{\"status\":\"{}\",\"job\":{},\"state\":\"{:?}\",\"committed_epoch\":{}}}\n",
+                    if ok { "ok" } else { "unhealthy" },
+                    serde_json::to_string(&snap.job_name).unwrap_or_else(|_| "\"\"".into()),
+                    snap.state,
+                    snap.committed_epoch
+                );
+                (st, "application/json", j)
+            }
+            "/readyz" => {
+                let ready = matches!(
+                    snap.state,
+                    JobRunState::Streaming | JobRunState::Backfilling | JobRunState::Completed
+                );
+                let st = if ready { "200 OK" } else { "503 Service Unavailable" };
+                let j = format!(
+                    "{{\"ready\":{},\"state\":\"{:?}\",\"active_tables\":{},\"quarantined_tables\":{}}}\n",
+                    ready, snap.state, snap.active_tables.len(), snap.quarantined_tables.len()
+                );
+                (st, "application/json", j)
+            }
+            _ => ("404 Not Found", "text/plain; charset=utf-8", "not found\n".to_string()),
+        }
+    };
+
+    let body_bytes = body.as_bytes();
+    let header = format!(
+        "HTTP/1.1 {code}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if method != "HEAD" {
+        let _ = stream.write_all(body_bytes);
+    }
+    let _ = stream.flush();
+}
+
+fn escape_prom_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn render_prometheus_metrics(s: &JobStatus) -> String {
+    let job = escape_prom_label(&s.job_name);
+    let mode = escape_prom_label(&s.read_mode);
+    let up = u8::from(!matches!(s.state, JobRunState::Failed));
+    let lag = s.last_event_lag_ms.unwrap_or(0);
+    format!(
+        "# TYPE deltaring_job_up gauge\n\
+         deltaring_job_up{{job=\"{job}\",mode=\"{mode}\"}} {up}\n\
+         # TYPE deltaring_committed_epoch counter\n\
+         deltaring_committed_epoch{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_source_rows_total counter\n\
+         deltaring_source_rows_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_synthesized_rows_total counter\n\
+         deltaring_synthesized_rows_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_sink_committed_rows_total counter\n\
+         deltaring_sink_committed_rows_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_filtered_rows_total counter\n\
+         deltaring_filtered_rows_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_aux_dlq_rows_total counter\n\
+         deltaring_aux_dlq_rows_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_active_tables gauge\n\
+         deltaring_active_tables{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_quarantined_tables gauge\n\
+         deltaring_quarantined_tables{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_backfilling_tables gauge\n\
+         deltaring_backfilling_tables{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_reconnect_total counter\n\
+         deltaring_reconnect_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_wasm_generation gauge\n\
+         deltaring_wasm_generation{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_reload_generation counter\n\
+         deltaring_reload_generation{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_event_lag_ms gauge\n\
+         deltaring_event_lag_ms{{job=\"{job}\"}} {lag}\n\
+         # TYPE deltaring_process_rss_bytes gauge\n\
+         deltaring_process_rss_bytes{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_process_rss_limit_bytes gauge\n\
+         deltaring_process_rss_limit_bytes{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_disk_free_bytes gauge\n\
+         deltaring_disk_free_bytes{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_last_checkpoint_unix_ms gauge\n\
+         deltaring_last_checkpoint_unix_ms{{job=\"{job}\"}} {}\n",
+        s.committed_epoch,
+        s.iron_ledger.source_rows,
+        s.iron_ledger.synthesized_rows,
+        s.iron_ledger.sink_committed_rows,
+        s.iron_ledger.filtered_rows,
+        s.iron_ledger.aux_dlq_rows,
+        s.active_tables.len(),
+        s.quarantined_tables.len(),
+        s.backfilling_tables.len(),
+        s.reconnect_count,
+        s.wasm_generation,
+        s.reload_generation,
+        s.rss_bytes,
+        s.rss_limit_bytes,
+        s.disk_free_bytes.unwrap_or(0),
+        s.updated_at_unix_ms,
+    )
+}

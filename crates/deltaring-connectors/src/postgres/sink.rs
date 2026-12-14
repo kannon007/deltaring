@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pg_wal::sink_copy::{plan_pg_copy_op, PgCopyExecutionPlan, PgStageContext};
 pub use crate::pg_wal::sink_exec::{PgCommitMode, PgSqlExecutor};
+use crate::pg_wal::sink_exec::cleanup_pg_orphan_staging_tables;
 use crate::pg_wal::sink_sql::{
     normalize_created_pg_schema, quote_pg_ident, render_pg_alter_table_sql,
     render_pg_create_table_sql, render_pg_delete_by_key_chunks, render_pg_insert_or_upsert_chunks,
@@ -85,11 +86,20 @@ impl<E: PgSqlExecutor> PgTransactionalSink<E> {
         }
     }
 
-    fn abort_active_tx(&mut self) {
+    fn abort_active_tx(&mut self) -> Result<(), ConnectorError> {
         if self.in_tx || self.exec.in_open_tx() {
-            let _ = self.exec.execute_sql("ROLLBACK");
+            self.in_tx = false;
+            self.exec.execute_sql("ROLLBACK").map_err(pg_err)?;
         }
         self.in_tx = false;
+        Ok(())
+    }
+
+    fn chain_abort(&mut self, primary: ConnectorError) -> ConnectorError {
+        match self.abort_active_tx() {
+            Ok(()) => primary,
+            Err(rb) => ConnectorError::Transport(format!("{primary}; ROLLBACK failed: {rb}")),
+        }
     }
 
     fn ensure_ledger_table(&mut self) -> Result<(), ConnectorError> {
@@ -158,18 +168,11 @@ impl<E: PgSqlExecutor> PgTransactionalSink<E> {
     }
 
     fn exec_in_tx(&mut self, sql: &str) -> Result<(), ConnectorError> {
-        if let Err(e) = self.exec.execute_sql(sql) {
-            self.abort_active_tx();
-            return Err(pg_err(e));
-        }
-        Ok(())
+        self.exec.execute_sql(sql).map_err(|e| self.chain_abort(pg_err(e)))
     }
 
     fn copy_in_tx(&mut self, copy_sql: &str, chunks: &[Vec<u8>]) -> Result<(), ConnectorError> {
-        if let Err(e) = self.exec.copy_in_binary(copy_sql, chunks) {
-            self.abort_active_tx();
-            return Err(pg_err(e));
-        }
+        self.exec.copy_in_binary(copy_sql, chunks).map_err(|e| self.chain_abort(pg_err(e)))?;
         Ok(())
     }
 
@@ -244,6 +247,10 @@ impl<E: PgSqlExecutor> SinkSchemaAdmin for PgTransactionalSink<E> {
         self.apply_plan_internal(plan)?;
         Ok(())
     }
+
+    fn cleanup_orphan_staging_tables(&mut self, pipeline_id: u32) -> Result<usize, ConnectorError> {
+        cleanup_pg_orphan_staging_tables(&mut self.exec, &self.table_id.namespace, pipeline_id)
+    }
 }
 
 impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
@@ -252,7 +259,7 @@ impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         let clean = validate_txn_label(txn_label).map_err(pg_err)?.to_string();
-        self.abort_active_tx();
+        self.abort_active_tx()?;
         self.ensure_ledger_table()?;
         self.refresh_live_schema_if_needed()?;
         self.epoch_rows = 0;
@@ -282,10 +289,7 @@ impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
                 self.epoch_rows = self.epoch_rows.saturating_add(n);
                 Ok(n)
             }
-            Err(e) => {
-                self.abort_active_tx();
-                Err(e)
-            }
+            Err(e) => Err(self.chain_abort(e)),
         }
     }
 
@@ -324,8 +328,7 @@ impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
             self.exec.execute_sql(&format!("COMMIT PREPARED '{clean}'")).map_err(pg_err)?;
         } else if self.in_tx {
             if let Err(e) = self.exec.execute_sql("COMMIT") {
-                self.abort_active_tx();
-                return Err(pg_err(e));
+                return Err(self.chain_abort(pg_err(e)));
             }
             self.in_tx = false;
         } else if !self.is_label_committed(clean)? {
@@ -338,7 +341,7 @@ impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
     }
 
     fn abort_by_label(&mut self, txn_label: &str, _token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
-        self.abort_active_tx();
+        self.abort_active_tx()?;
         if self.commit_mode == PgCommitMode::Prepared2Pc { self.rollback_prepared_if_exists(txn_label)?; }
         Ok(())
     }
@@ -385,8 +388,7 @@ impl<E: PgSqlExecutor> LakehouseTableSink for PgTransactionalSink<E> {
             Ok(())
         })();
         if let Err(e) = write_res {
-            self.abort_active_tx();
-            return Err(e);
+            return Err(self.chain_abort(e));
         }
         let tok = self.prepare_epoch(&label, epoch_id)?;
         let rec = self.commit_epoch(&tok)?;

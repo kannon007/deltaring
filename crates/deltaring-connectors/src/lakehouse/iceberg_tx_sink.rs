@@ -30,14 +30,14 @@ use crate::lakehouse::iceberg_v2::LocalIcebergV2Committer;
 struct IcebergTokenPayload { label: String, epoch_id: u64, noop: bool }
 
 #[derive(Clone, Debug)]
-enum StagedIcebergOp { Append(RecordBatch), Upsert(RecordBatch), DeleteKeys(RecordBatch) }
+pub(crate) enum StagedIcebergOp { Append(RecordBatch), Upsert(RecordBatch), DeleteKeys(RecordBatch) }
 
 enum KeyFoldState { LiveData(u32), DeletedKey(u32) }
 
 /// Folds ordered intra-epoch `Append / Upsert / DeleteKeys` operations by `pk_columns` so that
 /// within one Iceberg v2 snapshot (`sequence_number = S`), `DataFile(seq = S)` contains at most
 /// one row per unique PK and never contains keys deleted later in the same epoch.
-fn fold_ordered_keyed_ops(
+pub(crate) fn fold_ordered_keyed_ops(
     ops: &[StagedIcebergOp],
     pk_columns: &[String],
 ) -> Result<(Vec<RecordBatch>, Vec<RecordBatch>), LakehouseError> {

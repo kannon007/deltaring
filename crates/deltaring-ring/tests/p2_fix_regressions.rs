@@ -355,8 +355,8 @@ fn step_frame_rolls_back_ledger_watermark_and_mode_b_savepoint_on_pipeline_err()
     assert_eq!(store.get(0, 0, b"k:2").unwrap(), None);
     assert_eq!(rt.watermark_ts(), 100);
     rt.step_frame(barrier_frame(1, 100)).unwrap();
-    assert_eq!(rt.sealed_ledgers[0].source_rows, 1);
-    assert_eq!(rt.sealed_ledgers[0].sink_committed_rows, 1);
+    assert_eq!(rt.sealed_ledgers()[0].source_rows, 1);
+    assert_eq!(rt.sealed_ledgers()[0].sink_committed_rows, 1);
 }
 
 #[test]
@@ -501,7 +501,7 @@ fn mode_a_taint_guard_and_failed_recovery_fail_closed_with_clean_recovery() {
     // EpochBarrier fails on store.commit_epoch -> current_ledger & watermark remain untouched, untainted:
     assert!(rt.step_frame(barrier_frame(1, 200)).is_err());
     assert!(!rt.is_tainted());
-    assert!(rt.sealed_ledgers.is_empty());
+    assert!(rt.sealed_ledgers().is_empty());
     assert_eq!(rt.watermark_ts(), 100);
     // Retry EpochBarrier succeeds and commits checkpoint:
     let b1 = barrier_frame(1, 100);

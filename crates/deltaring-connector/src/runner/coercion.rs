@@ -57,22 +57,41 @@ pub fn align_batch_to_sink_spec(
     changed_cols_mask: Option<&[bool]>,
     case_sensitive: bool,
 ) -> Result<(DeltaBatch, Option<RecordBatch>), ConnectorError> {
+    let (aligned, dlq_opt) =
+        align_batch_to_sink_spec_with_meta(qbatch, sink_spec, changed_cols_mask, case_sensitive)?;
+    Ok((aligned, dlq_opt.map(|(rb, _, _)| rb)))
+}
+
+/// Same as [`align_batch_to_sink_spec`], additionally returning per-DLQ-row error codes and
+/// offending column names for structured Parquet DLQ persistence (`B3.1`).
+#[allow(clippy::type_complexity)]
+pub fn align_batch_to_sink_spec_with_meta(
+    qbatch: &DeltaBatch,
+    sink_spec: &TableSpec,
+    changed_cols_mask: Option<&[bool]>,
+    case_sensitive: bool,
+) -> Result<(DeltaBatch, Option<(RecordBatch, Vec<DlqErrorCode>, Vec<Option<String>>)>), ConnectorError> {
     let n = qbatch.num_rows();
     let src_schema = qbatch.payload.schema();
     let dst_schema: &SchemaRef = &sink_spec.schema;
     let mut dlq = LazyDlqBuilder::new(n);
+    let mut row_err_col: Vec<Option<String>> = vec![None; n];
+    let mut row_err_code: Vec<Option<DlqErrorCode>> = vec![None; n];
 
     let mut pre_coded = HashSet::new();
     for entry in &qbatch.dlq_entries {
-        if (entry.row_offset as usize) < n {
-            dlq.mark_dirty(entry.row_offset as usize, entry.code);
-            pre_coded.insert(entry.row_offset as usize);
+        let r = entry.row_offset as usize;
+        if r < n {
+            dlq.mark_dirty(r, entry.code);
+            row_err_code[r] = Some(entry.code);
+            pre_coded.insert(r);
         }
     }
     if let Some(ref mask) = qbatch.dlq_mask {
-        for r in 0..n {
+        for (r, slot) in row_err_code.iter_mut().enumerate().take(n) {
             if mask.value(r) && !pre_coded.contains(&r) {
                 dlq.mark_dirty(r, DlqErrorCode::ParseError);
+                *slot = Some(DlqErrorCode::ParseError);
             }
         }
     }
@@ -97,11 +116,22 @@ pub fn align_batch_to_sink_spec(
                     dst_field.data_type(),
                     &mut dlq,
                 )?;
+                let src_col = qbatch.payload.column(src_idx);
+                for r in 0..n {
+                    if casted.is_null(r) && !src_col.is_null(r) && row_err_code[r].is_none() {
+                        row_err_code[r] = Some(DlqErrorCode::CastOrNumericOverflow);
+                        row_err_col[r] = Some(dst_field.name().clone());
+                    }
+                }
                 if is_pk || (!dst_field.is_nullable() && col_active) {
                     for r in 0..n {
                         let is_neg = qbatch.z_weights.as_ref().is_some_and(|w| w[r] < 0);
                         if casted.is_null(r) && (is_pk || !is_neg) {
                             dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation);
+                            if row_err_code[r].is_none() {
+                                row_err_code[r] = Some(DlqErrorCode::ConstraintViolation);
+                                row_err_col[r] = Some(dst_field.name().clone());
+                            }
                         }
                     }
                 }
@@ -119,6 +149,10 @@ pub fn align_batch_to_sink_spec(
                         let is_neg = qbatch.z_weights.as_ref().is_some_and(|w| w[r] < 0);
                         if !is_neg {
                             dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation);
+                            if row_err_code[r].is_none() {
+                                row_err_code[r] = Some(DlqErrorCode::ConstraintViolation);
+                                row_err_col[r] = Some(dst_field.name().clone());
+                            }
                         }
                     }
                 }
@@ -153,11 +187,30 @@ pub fn align_batch_to_sink_spec(
     let opts = RecordBatchOptions::new().with_row_count(Some(n));
     let aligned_rb = RecordBatch::try_new_with_options(batch_schema, aligned_cols, &opts)?;
     let (final_mask, final_entries) = dlq.finish();
+    for entry in &final_entries {
+        let r = entry.row_offset as usize;
+        if r < n && row_err_code[r].is_none() {
+            row_err_code[r] = Some(entry.code);
+        }
+    }
     let (_, _, dlq_src_rb) = split_valid_and_dlq_with_weights(
         &qbatch.payload,
         final_mask.as_ref(),
         qbatch.z_weights.as_ref(),
     )?;
+    let dlq_with_meta = dlq_src_rb.map(|rb| {
+        let mut codes = Vec::with_capacity(rb.num_rows());
+        let mut cols = Vec::with_capacity(rb.num_rows());
+        if let Some(ref m) = final_mask {
+            for r in 0..n {
+                if m.value(r) {
+                    codes.push(row_err_code[r].unwrap_or(DlqErrorCode::ParseError));
+                    cols.push(row_err_col[r].clone());
+                }
+            }
+        }
+        (rb, codes, cols)
+    });
 
     let mut env = qbatch.envelope;
     env.row_count = n as u32;
@@ -168,7 +221,7 @@ pub fn align_batch_to_sink_spec(
         qbatch.z_weights.clone(),
     )?;
     aligned_qb.dlq_entries = final_entries;
-    Ok((aligned_qb, dlq_src_rb))
+    Ok((aligned_qb, dlq_with_meta))
 }
 
 fn build_cross_engine_canonical_spec(native: &TableSpec) -> TableSpec {

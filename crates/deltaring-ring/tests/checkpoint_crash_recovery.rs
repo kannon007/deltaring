@@ -328,7 +328,7 @@ fn assert_runtimes_bit_exact(
     cand_store: &dyn StateStore,
 ) {
     assert_eq!(
-        cand_rt.sealed_ledgers, ref_rt.sealed_ledgers,
+        cand_rt.sealed_ledgers(), ref_rt.sealed_ledgers(),
         "[{label}] sealed_ledgers diverged"
     );
     assert_eq!(
@@ -338,16 +338,16 @@ fn assert_runtimes_bit_exact(
     );
     assert_eq!(
         cand_coord
-            .export_all_committed_parquet(&cand_rt.committed_batches)
+            .export_all_committed_parquet(cand_rt.committed_batches())
             .expect("cand pq"),
         ref_rt.export_committed_parquet().expect("ref pq"),
         "[{label}] committed Parquet bytes diverged"
     );
     assert_eq!(
         cand_coord
-            .total_dlq_rows(&cand_rt.aux_dlq_batches)
+            .total_dlq_rows(cand_rt.aux_dlq_batches())
             .expect("cand dlq"),
-        ref_rt.aux_dlq_batches.iter().map(|b| b.num_rows()).sum::<usize>(),
+        ref_rt.aux_dlq_batches().iter().map(|b| b.num_rows()).sum::<usize>(),
         "[{label}] DLQ row count diverged"
     );
 
@@ -448,9 +448,9 @@ fn kill9_crash_restart_recovery_matches_reference_run_100_percent_bit_exact() {
                 rt.step_frame(frame).expect("step");
             }
             coord.commit_epoch(&mut rt, ep, ep.to_le_bytes().to_vec()).expect("commit");
-            assert!(rt.snapshots.is_empty(), "snapshots must drain after commit");
-            assert!(rt.committed_batches.is_empty(), "committed_batches must drain after commit");
-            assert!(rt.aux_dlq_batches.is_empty(), "aux_dlq_batches must drain after commit");
+            assert!(rt.snapshots().is_empty(), "snapshots must drain after commit");
+            assert!(rt.committed_batches().is_empty(), "committed_batches must drain after commit");
+            assert!(rt.aux_dlq_batches().is_empty(), "aux_dlq_batches must drain after commit");
         }
         // Dirty partial E=5 writes (no EpochBarrier, no commit_epoch):
         for frame in build_epoch_frames(5).into_iter().take(4) {
@@ -463,15 +463,15 @@ fn kill9_crash_restart_recovery_matches_reference_run_100_percent_bit_exact() {
             .expect("recover a");
         assert_eq!(manifest.committed_epoch, 4);
         assert_eq!(manifest.min_group_epoch(), 0);
-        assert!(rt.committed_batches.is_empty(), "recovery must not bloat committed_batches RAM");
+        assert!(rt.committed_batches().is_empty(), "recovery must not bloat committed_batches RAM");
 
         for ep in 5..=TOTAL_EPOCHS {
             for frame in build_epoch_frames(ep) {
                 rt.step_frame(frame).expect("resume a");
             }
             coord.commit_epoch(&mut rt, ep, ep.to_le_bytes().to_vec()).expect("commit a");
-            assert!(rt.snapshots.is_empty());
-            assert!(rt.committed_batches.is_empty());
+            assert!(rt.snapshots().is_empty());
+            assert!(rt.committed_batches().is_empty());
         }
         assert_runtimes_bit_exact("scenario_a_e5", &ref_rt, ref_store.as_ref(), &rt, &coord, store.as_ref());
     }
@@ -576,8 +576,8 @@ fn kill9_crash_restart_recovery_matches_reference_run_100_percent_bit_exact() {
                     rt.step_frame(frame).expect("step");
                 }
                 coord.commit_epoch(&mut rt, ep, ep.to_le_bytes().to_vec()).expect("commit");
-                assert!(rt.snapshots.is_empty());
-                assert!(rt.committed_batches.is_empty());
+                assert!(rt.snapshots().is_empty());
+                assert!(rt.committed_batches().is_empty());
             }
             // Verify superseded group Parquet files (epochs 1..=4) were garbage-collected from disk
             // while replacement snapshots (epochs 33..=36) remain intact!

@@ -1,17 +1,15 @@
 //! Event Ingestion, Transaction Staging & Disk-Spill Routing for [`VoqCoordinator`].
 
 use std::cmp::Ordering;
-
-use deltaring_state::StateStore;
+use std::collections::BTreeSet;
 
 use crate::coordinator::{
-    PerTableSlot, PriorSafeMark, QueuedSlotItem, SlotPayload, StagedTxnBuffer, StagedTxnEntry,
-    TableControlEvent, TableVoqState, VoqCoordinator, TXN_SPILL_OPERATOR_ID,
-    VOQ_BACKLOG_OPERATOR_ID,
+    PriorSafeMark, QueuedSlotItem, SlotPayload, StagedTxnBuffer, StagedTxnEntry, TableControlEvent,
+    TableVoqState, VoqCoordinator,
 };
-use crate::coordinator_codec::{
-    decode_spilled_voq_item, decode_staged_txn_op, encode_spilled_voq_item, encode_staged_txn_op,
-    txn_key, voq_key, SpilledVoqPayload, StagedTxnOp,
+use crate::coordinator_codec::{SpilledVoqPayload, StagedTxnOp};
+use crate::coordinator_spill::{
+    compact_spilled_for_truncate_scratch, spill_voq_item_scratch, PendingSpilledCommit,
 };
 use crate::model::{ConnectorError, OpaqueCursor, TableId};
 use crate::source_api::CdcEvent;
@@ -23,57 +21,7 @@ impl VoqCoordinator {
             .is_some_and(|s| !matches!(s.state, TableVoqState::Quarantined { .. }))
     }
 
-    fn stage_txn_op(
-        &mut self,
-        xid: u64,
-        op: StagedTxnOp,
-        op_approx_bytes: usize,
-    ) -> Result<(), ConnectorError> {
-        let prior = self.last_safe_mark.clone();
-        let entry = self.staged_txns.entry(xid).or_insert_with(|| StagedTxnEntry {
-            prior_safe: prior,
-            buf: StagedTxnBuffer::InMemory { approx_bytes: 0, items: Vec::new() },
-        });
-        match &mut entry.buf {
-            StagedTxnBuffer::InMemory { approx_bytes, items } => {
-                let next_bytes = approx_bytes.saturating_add(op_approx_bytes);
-                if next_bytes <= self.config.max_txn_mem_bytes {
-                    *approx_bytes = next_bytes;
-                    items.push(op);
-                } else {
-                    let mut seq = 0u64;
-                    for prev in items.drain(..) {
-                        let raw = encode_staged_txn_op(&prev)?;
-                        self.store.write_batch(
-                            0,
-                            TXN_SPILL_OPERATOR_ID,
-                            &[(&txn_key(xid, seq), Some(&raw))],
-                        )?;
-                        seq += 1;
-                    }
-                    let raw = encode_staged_txn_op(&op)?;
-                    self.store.write_batch(
-                        0,
-                        TXN_SPILL_OPERATOR_ID,
-                        &[(&txn_key(xid, seq), Some(&raw))],
-                    )?;
-                    entry.buf = StagedTxnBuffer::Spilled { count: seq + 1 };
-                }
-            }
-            StagedTxnBuffer::Spilled { count } => {
-                let raw = encode_staged_txn_op(&op)?;
-                self.store.write_batch(
-                    0,
-                    TXN_SPILL_OPERATOR_ID,
-                    &[(&txn_key(xid, *count), Some(&raw))],
-                )?;
-                *count += 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn advance_safe_mark(&mut self, committed_cur: &OpaqueCursor) {
+    pub(crate) fn advance_safe_mark(&mut self, committed_cur: &OpaqueCursor) {
         let base = committed_cur.without_sub_seq();
         if let Some((_, ref prev)) = self.last_safe_mark {
             if prev.compare_monotonic(&base) == Some(Ordering::Greater) {
@@ -85,51 +33,7 @@ impl VoqCoordinator {
         self.last_safe_mark = Some((seq, base));
     }
 
-    fn spill_voq_item(
-        store: &dyn StateStore,
-        slot: &mut PerTableSlot,
-        prior: &PriorSafeMark,
-        payload: &SpilledVoqPayload,
-    ) -> Result<(), ConnectorError> {
-        let prior_cur = prior.as_ref().map(|(_, c)| c);
-        let raw = encode_spilled_voq_item(prior_cur, payload)?;
-        store.write_batch(
-            0,
-            VOQ_BACKLOG_OPERATOR_ID,
-            &[(&voq_key(slot.ord_id, slot.next_spill_seq), Some(&raw))],
-        )?;
-        if slot.oldest_spilled_prior_safe.is_none() {
-            slot.oldest_spilled_prior_safe = Some(prior.clone());
-        }
-        slot.next_spill_seq += 1;
-        Ok(())
-    }
-
-    /// Purges pre-truncate spilled `Data` frames while preserving spilled `SchemaChanged` barriers.
-    fn compact_spilled_for_truncate(
-        store: &dyn StateStore,
-        slot: &mut PerTableSlot,
-    ) -> Result<(), ConnectorError> {
-        let mut kept_ddls = Vec::new();
-        let mut seq = slot.drained_spill_seq;
-        while seq < slot.next_spill_seq {
-            let key = voq_key(slot.ord_id, seq);
-            if let Some(raw) = store.get(0, VOQ_BACKLOG_OPERATOR_ID, &key)? {
-                let (p, item) = decode_spilled_voq_item(&raw)?;
-                if matches!(item, SpilledVoqPayload::SchemaChanged(_, _)) {
-                    kept_ddls.push((p.map(|c| (0, c)), item));
-                }
-            }
-            seq += 1;
-        }
-        Self::purge_slot_spill(store, slot)?;
-        for (p, ddl) in kept_ddls {
-            Self::spill_voq_item(store, slot, &p, &ddl)?;
-        }
-        Ok(())
-    }
-
-    fn enqueue_slot_item(
+    pub(crate) fn enqueue_slot_item(
         &mut self,
         table: &TableId,
         prior: PriorSafeMark,
@@ -144,6 +48,11 @@ impl VoqCoordinator {
         {
             return Ok(());
         }
+        if let TableVoqState::Backfilling { ref low_fence, .. } = slot.state {
+            if is_replayed_cursor(&cursor, Some(low_fence)) {
+                return Ok(());
+            }
+        }
         match (&slot.state, item) {
             (TableVoqState::ActiveInMemory, payload) => {
                 if matches!(payload, SlotPayload::Control(TableControlEvent::Truncated { .. })) {
@@ -154,8 +63,8 @@ impl VoqCoordinator {
                 }
                 slot.queue.push_back(QueuedSlotItem { prior_safe: prior, payload });
             }
-            (TableVoqState::DdlBacklogSpilling, SlotPayload::Data(c, cb)) => {
-                Self::spill_voq_item(
+            (TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. }, SlotPayload::Data(c, cb)) => {
+                spill_voq_item_scratch(
                     self.store.as_ref(),
                     slot,
                     &prior,
@@ -163,11 +72,11 @@ impl VoqCoordinator {
                 )?;
             }
             (
-                TableVoqState::DdlBacklogSpilling,
+                TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. },
                 SlotPayload::Control(TableControlEvent::Truncated { cursor: c }),
             ) => {
-                Self::compact_spilled_for_truncate(self.store.as_ref(), slot)?;
-                Self::spill_voq_item(
+                compact_spilled_for_truncate_scratch(self.store.as_ref(), slot)?;
+                spill_voq_item_scratch(
                     self.store.as_ref(),
                     slot,
                     &prior,
@@ -175,10 +84,10 @@ impl VoqCoordinator {
                 )?;
             }
             (
-                TableVoqState::DdlBacklogSpilling,
+                TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. },
                 SlotPayload::Control(TableControlEvent::SchemaChanged { new_spec, cursor: c }),
             ) => {
-                Self::spill_voq_item(
+                spill_voq_item_scratch(
                     self.store.as_ref(),
                     slot,
                     &prior,
@@ -187,20 +96,84 @@ impl VoqCoordinator {
             }
             (TableVoqState::Quarantined { .. }, _) => {}
         }
+        if matches!(slot.state, TableVoqState::Backfilling { .. })
+            && slot.spilled_bytes > self.max_backfill_spill_bytes
+        {
+            slot.queue.clear();
+            slot.inflight_prior_safe = None;
+            Self::purge_slot_spill(self.store.as_ref(), slot)?;
+            slot.state = TableVoqState::Quarantined {
+                reason: format!(
+                    "backfill CDC spill exceeded max_backfill_spill_bytes ({})",
+                    self.max_backfill_spill_bytes
+                ),
+                quarantined_at: slot.committed_cursor.clone(),
+            };
+        }
         Ok(())
+    }
+
+    pub(crate) fn dispatch_committed_op(
+        &mut self,
+        op: StagedTxnOp,
+        commit_prior: PriorSafeMark,
+        op_cur: OpaqueCursor,
+    ) -> Result<(), ConnectorError> {
+        match op {
+            StagedTxnOp::Data { table, batch, .. } => self.enqueue_slot_item(
+                &table,
+                commit_prior,
+                op_cur.clone(),
+                SlotPayload::Data(op_cur, *batch),
+            ),
+            StagedTxnOp::Truncate { tables } => {
+                for tbl in tables {
+                    self.enqueue_slot_item(
+                        &tbl,
+                        commit_prior.clone(),
+                        op_cur.clone(),
+                        SlotPayload::Control(TableControlEvent::Truncated {
+                            cursor: op_cur.clone(),
+                        }),
+                    )?;
+                }
+                Ok(())
+            }
+            StagedTxnOp::SchemaChanged { table, new_spec } => self.enqueue_slot_item(
+                &table,
+                commit_prior,
+                op_cur.clone(),
+                SlotPayload::Control(TableControlEvent::SchemaChanged {
+                    new_spec,
+                    cursor: op_cur,
+                }),
+            ),
+        }
     }
 
     pub fn ingest_event(&mut self, event: CdcEvent) -> Result<(), ConnectorError> {
         let prior = self.last_safe_mark.clone();
         match event {
             CdcEvent::Begin { xid, .. } => {
+                if let Some(prev) = self.staged_txns.remove(&xid) {
+                    self.cleanup_staged_entry(prev)?;
+                }
                 self.staged_txns.insert(
                     xid,
                     StagedTxnEntry {
                         prior_safe: prior,
+                        active_subxid: None,
+                        aborted_subxids: BTreeSet::new(),
                         buf: StagedTxnBuffer::InMemory { approx_bytes: 0, items: Vec::new() },
                     },
                 );
+            }
+            CdcEvent::SubBegin { xid, subxid } => {
+                let entry = self.ensure_staged_txn(xid, prior);
+                entry.active_subxid = (subxid != xid).then_some(subxid);
+            }
+            CdcEvent::SubAbort { xid, subxid } => {
+                self.abort_subtxn(xid, subxid);
             }
             CdcEvent::Data { xid: Some(xid), table, cursor, batch } => {
                 if self.is_table_eligible(&table) {
@@ -213,13 +186,22 @@ impl VoqCoordinator {
                 }
             }
             CdcEvent::Data { xid: None, table, cursor, batch } => {
-                self.enqueue_slot_item(
-                    &table,
-                    prior,
-                    cursor.clone(),
-                    SlotPayload::Data(cursor.clone(), batch),
-                )?;
-                self.advance_safe_mark(&cursor);
+                if !self.pending_spilled_commits.is_empty() {
+                    let ops = if self.is_table_eligible(&table) {
+                        vec![StagedTxnOp::Data { table, cursor: cursor.clone(), batch: Box::new(batch) }]
+                    } else {
+                        Vec::new()
+                    };
+                    self.enqueue_pending_commit_ops(prior, cursor, ops, true)?;
+                } else {
+                    self.enqueue_slot_item(
+                        &table,
+                        prior,
+                        cursor.clone(),
+                        SlotPayload::Data(cursor.clone(), batch),
+                    )?;
+                    self.advance_safe_mark(&cursor);
+                }
             }
             CdcEvent::Truncate { xid: Some(xid), tables, .. } => {
                 let keep: Vec<TableId> =
@@ -230,17 +212,28 @@ impl VoqCoordinator {
                 }
             }
             CdcEvent::Truncate { xid: None, tables, cursor } => {
-                for tbl in &tables {
-                    self.enqueue_slot_item(
-                        tbl,
-                        prior.clone(),
-                        cursor.clone(),
-                        SlotPayload::Control(TableControlEvent::Truncated {
-                            cursor: cursor.clone(),
-                        }),
-                    )?;
+                if !self.pending_spilled_commits.is_empty() {
+                    let keep: Vec<TableId> =
+                        tables.into_iter().filter(|t| self.is_table_eligible(t)).collect();
+                    let ops = if keep.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![StagedTxnOp::Truncate { tables: keep }]
+                    };
+                    self.enqueue_pending_commit_ops(prior, cursor, ops, true)?;
+                } else {
+                    for tbl in &tables {
+                        self.enqueue_slot_item(
+                            tbl,
+                            prior.clone(),
+                            cursor.clone(),
+                            SlotPayload::Control(TableControlEvent::Truncated {
+                                cursor: cursor.clone(),
+                            }),
+                        )?;
+                    }
+                    self.advance_safe_mark(&cursor);
                 }
-                self.advance_safe_mark(&cursor);
             }
             CdcEvent::SchemaChanged { xid: Some(xid), table, new_spec, .. } => {
                 if self.is_table_eligible(&table) {
@@ -248,100 +241,84 @@ impl VoqCoordinator {
                 }
             }
             CdcEvent::SchemaChanged { xid: None, table, new_spec, cursor } => {
-                self.enqueue_slot_item(
-                    &table,
-                    prior,
-                    cursor.clone(),
-                    SlotPayload::Control(TableControlEvent::SchemaChanged {
-                        new_spec,
-                        cursor: cursor.clone(),
-                    }),
-                )?;
-                self.advance_safe_mark(&cursor);
+                if !self.pending_spilled_commits.is_empty() {
+                    let ops = if self.is_table_eligible(&table) {
+                        vec![StagedTxnOp::SchemaChanged { table, new_spec }]
+                    } else {
+                        Vec::new()
+                    };
+                    self.enqueue_pending_commit_ops(prior, cursor, ops, true)?;
+                } else {
+                    self.enqueue_slot_item(
+                        &table,
+                        prior,
+                        cursor.clone(),
+                        SlotPayload::Control(TableControlEvent::SchemaChanged {
+                            new_spec,
+                            cursor: cursor.clone(),
+                        }),
+                    )?;
+                    self.advance_safe_mark(&cursor);
+                }
             }
             CdcEvent::Commit { xid, cursor: commit_cur, .. } => {
                 let commit_prior = self.last_safe_mark.clone();
-                let ops = match self.staged_txns.get(&xid) {
-                    None => Vec::new(),
-                    Some(StagedTxnEntry { buf: StagedTxnBuffer::InMemory { .. }, .. }) => {
-                        match self.staged_txns.remove(&xid) {
-                            Some(StagedTxnEntry {
-                                buf: StagedTxnBuffer::InMemory { items, .. },
-                                ..
-                            }) => items,
-                            _ => Vec::new(),
+                match self.staged_txns.remove(&xid) {
+                    None => {
+                        if !self.pending_spilled_commits.is_empty() {
+                            self.enqueue_pending_commit_ops(
+                                commit_prior,
+                                commit_cur,
+                                Vec::new(),
+                                false,
+                            )?;
+                        } else {
+                            self.advance_safe_mark(&commit_cur);
                         }
                     }
-                    Some(StagedTxnEntry { buf: StagedTxnBuffer::Spilled { count }, .. }) => {
-                        let cnt = *count;
-                        let mut decoded = Vec::with_capacity(cnt as usize);
-                        for seq in 0..cnt {
-                            if let Some(raw) =
-                                self.store.get(0, TXN_SPILL_OPERATOR_ID, &txn_key(xid, seq))?
-                            {
-                                decoded.push(decode_staged_txn_op(&raw)?);
+                    Some(StagedTxnEntry {
+                        aborted_subxids,
+                        buf: StagedTxnBuffer::InMemory { approx_bytes, items },
+                        ..
+                    }) => {
+                        self.total_staged_txn_bytes =
+                            self.total_staged_txn_bytes.saturating_sub(approx_bytes);
+                        let live_ops: Vec<StagedTxnOp> = items
+                            .into_iter()
+                            .filter(|it| !it.subxid.is_some_and(|s| aborted_subxids.contains(&s)))
+                            .map(|it| it.op)
+                            .collect();
+                        if !self.pending_spilled_commits.is_empty() {
+                            self.enqueue_pending_commit_ops(commit_prior, commit_cur, live_ops, false)?;
+                        } else {
+                            for (idx, op) in live_ops.into_iter().enumerate() {
+                                let sub = commit_cur
+                                    .with_sub_seq(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+                                self.dispatch_committed_op(op, commit_prior.clone(), sub)?;
                             }
+                            self.advance_safe_mark(&commit_cur);
                         }
-                        self.staged_txns.remove(&xid);
-                        for seq in 0..cnt {
-                            let _ = self.store.write_batch(
-                                0,
-                                TXN_SPILL_OPERATOR_ID,
-                                &[(&txn_key(xid, seq), None)],
-                            );
-                        }
-                        decoded
                     }
-                };
-                for (idx, op) in ops.into_iter().enumerate() {
-                    let sub = commit_cur.with_sub_seq(u32::try_from(idx + 1).unwrap_or(u32::MAX));
-                    match op {
-                        StagedTxnOp::Data { table, batch, .. } => {
-                            self.enqueue_slot_item(
-                                &table,
-                                commit_prior.clone(),
-                                sub.clone(),
-                                SlotPayload::Data(sub, *batch),
-                            )?;
-                        }
-                        StagedTxnOp::Truncate { tables } => {
-                            for tbl in tables {
-                                self.enqueue_slot_item(
-                                    &tbl,
-                                    commit_prior.clone(),
-                                    sub.clone(),
-                                    SlotPayload::Control(TableControlEvent::Truncated {
-                                        cursor: sub.clone(),
-                                    }),
-                                )?;
-                            }
-                        }
-                        StagedTxnOp::SchemaChanged { table, new_spec } => {
-                            self.enqueue_slot_item(
-                                &table,
-                                commit_prior.clone(),
-                                sub.clone(),
-                                SlotPayload::Control(TableControlEvent::SchemaChanged {
-                                    new_spec,
-                                    cursor: sub,
-                                }),
-                            )?;
-                        }
+                    Some(StagedTxnEntry {
+                        aborted_subxids,
+                        buf: StagedTxnBuffer::Spilled { spill_id, count },
+                        ..
+                    }) => {
+                        self.pending_spilled_commits.push_back(PendingSpilledCommit {
+                            spill_id,
+                            total_ops: count,
+                            next_seq: 0,
+                            commit_cursor: commit_cur,
+                            commit_prior,
+                            is_autocommit: false,
+                            aborted_subxids,
+                        });
                     }
                 }
-                self.advance_safe_mark(&commit_cur);
             }
             CdcEvent::Abort { xid } => {
-                if let Some(StagedTxnEntry { buf: StagedTxnBuffer::Spilled { count }, .. }) =
-                    self.staged_txns.remove(&xid)
-                {
-                    for seq in 0..count {
-                        self.store.write_batch(
-                            0,
-                            TXN_SPILL_OPERATOR_ID,
-                            &[(&txn_key(xid, seq), None)],
-                        )?;
-                    }
+                if let Some(entry) = self.staged_txns.remove(&xid) {
+                    self.cleanup_staged_entry(entry)?;
                 }
             }
         }

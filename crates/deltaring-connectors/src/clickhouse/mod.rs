@@ -1,0 +1,335 @@
+//! Native Pure Safe-Rust ClickHouse HTTP `ArrowStream` Client & Engine Model
+//! (`deltaring-connectors::clickhouse`).
+//!
+//! Zero `tokio`, zero `reqwest`, zero native TCP protocol bloat — built atop [`SyncHttpClient`]
+//! and locked `arrow-ipc 60.2` (`StreamWriter` / `StreamReader`), with automatic multi-node
+//! failover, `Utf8View -> Utf8` / `BinaryView -> Binary` wire-boundary casting for ClickHouse
+//! 24/25 server compatibility, and `insert_deduplication_token` idempotent replay.
+
+pub mod ddl;
+pub mod sink;
+pub mod source;
+
+use std::io::Cursor;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_cast::{cast_with_options, CastOptions};
+use arrow_ipc::reader::StreamReader;
+use arrow_ipc::writer::StreamWriter;
+use arrow_schema::{DataType, Field, Schema};
+
+use crate::error::LakehouseError;
+use crate::http_sync::{
+    uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient,
+};
+
+pub use ddl::{
+    arrow_type_to_clickhouse_sql, clickhouse_type_to_arrow, inspect_clickhouse_table,
+    query_clickhouse_dedup_window, render_clickhouse_alter_table_sql,
+    render_clickhouse_create_table_sql, ClickHouseColumnInfo, ClickHouseTableInfo,
+};
+pub use sink::ClickHouseSink;
+pub use source::ClickHouseSource;
+
+/// Target ClickHouse `*MergeTree` engine strategy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClickHouseEngine {
+    MergeTree,
+    CollapsingMergeTree { sign_column: String },
+    VersionedCollapsingMergeTree { sign_column: String, version_column: String },
+    ReplacingMergeTree { version_column: String, is_deleted_column: String },
+}
+
+impl ClickHouseEngine {
+    pub fn is_ordered_changelog(&self) -> bool {
+        !matches!(self, Self::MergeTree)
+    }
+
+    pub fn internal_column_names(&self) -> Vec<&str> {
+        match self {
+            Self::MergeTree => Vec::new(),
+            Self::CollapsingMergeTree { sign_column } => vec![sign_column.as_str()],
+            Self::VersionedCollapsingMergeTree { sign_column, version_column } => {
+                vec![sign_column.as_str(), version_column.as_str()]
+            }
+            Self::ReplacingMergeTree { version_column, is_deleted_column } => {
+                vec![version_column.as_str(), is_deleted_column.as_str()]
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ClickHouseClientConfig {
+    pub endpoints: Vec<String>,
+    pub database: String,
+    pub user: String,
+    pub password: String,
+    pub connect_timeout: Duration,
+    pub io_timeout: Duration,
+}
+
+impl ClickHouseClientConfig {
+    pub fn new(endpoints: Vec<String>, database: impl Into<String>) -> Self {
+        Self {
+            endpoints,
+            database: database.into(),
+            user: "default".into(),
+            password: String::new(),
+            connect_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Pure Safe-Rust synchronous ClickHouse HTTP/1.1 client with multi-node failover & `ArrowStream`.
+#[derive(Clone, Debug)]
+pub struct ClickHouseHttpClient {
+    endpoints: Vec<String>,
+    active_idx: usize,
+    database: String,
+    user: String,
+    password: String,
+    http: SyncHttpClient,
+}
+
+impl ClickHouseHttpClient {
+    pub fn new(cfg: ClickHouseClientConfig) -> Result<Self, LakehouseError> {
+        let endpoints: Vec<String> = cfg
+            .endpoints
+            .iter()
+            .map(|e| {
+                let t = e.trim().trim_end_matches('/');
+                if t.starts_with("http://") || t.starts_with("https://") {
+                    t.to_string()
+                } else {
+                    format!("http://{t}")
+                }
+            })
+            .filter(|e| !e.is_empty())
+            .collect();
+        if endpoints.is_empty() {
+            return Err(LakehouseError::InvalidInput("ClickHouse requires at least one endpoint".into()));
+        }
+        let http = SyncHttpClient::new(HttpClientConfig {
+            connect_timeout: cfg.connect_timeout,
+            io_timeout: cfg.io_timeout,
+            ..HttpClientConfig::default()
+        })?;
+        Ok(Self {
+            endpoints,
+            active_idx: 0,
+            database: cfg.database,
+            user: cfg.user,
+            password: cfg.password,
+            http,
+        })
+    }
+
+    pub fn database(&self) -> &str { &self.database }
+    pub fn active_endpoint(&self) -> &str { &self.endpoints[self.active_idx] }
+
+    fn post_with_failover(
+        &mut self,
+        query_params: &[(&str, &str)],
+        content_type: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>, LakehouseError> {
+        let qs = query_params
+            .iter()
+            .map(|(k, v)| format!("{}={}", uri_encode_component(k), uri_encode_component(v)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let suffix = if qs.is_empty() { "/".to_string() } else { format!("/?{qs}") };
+        let mut headers = vec![
+            ("Content-Type", content_type),
+            ("X-ClickHouse-User", self.user.as_str()),
+            ("X-ClickHouse-Database", self.database.as_str()),
+        ];
+        if !self.password.is_empty() {
+            headers.push(("X-ClickHouse-Key", self.password.as_str()));
+        }
+
+        let count = self.endpoints.len();
+        let mut last_err = None;
+        for step in 0..count {
+            let idx = (self.active_idx + step) % count;
+            let url = format!("{}{suffix}", self.endpoints[idx]);
+            match self.http.send(HttpMethod::Post, &url, &HttpAuth::None, &headers, body) {
+                Ok(resp) if resp.status == 200 => {
+                    self.active_idx = idx;
+                    return Ok(resp.body);
+                }
+                Ok(resp) if resp.status >= 500 && step + 1 < count => {
+                    last_err = Some(LakehouseError::Transport(format!(
+                        "ClickHouse HTTP {}: {}", resp.status, resp.body_lossy()
+                    )));
+                    continue;
+                }
+                Ok(resp) => {
+                    return Err(LakehouseError::Transport(format!(
+                        "ClickHouse HTTP {}: {}", resp.status, resp.body_lossy()
+                    )));
+                }
+                Err(e) if step + 1 < count => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| LakehouseError::Transport("all ClickHouse endpoints failed".into())))
+    }
+
+    pub fn execute(&mut self, sql: &str) -> Result<String, LakehouseError> {
+        let bytes = self.post_with_failover(&[], "text/plain; charset=utf-8", sql.as_bytes())?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn query_tsv(&mut self, sql: &str) -> Result<Vec<Vec<String>>, LakehouseError> {
+        let full = format!("{sql} FORMAT TabSeparated");
+        let text = self.execute(&full)?;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() { continue; }
+            rows.push(line.split('\t').map(unescape_tsv).collect());
+        }
+        Ok(rows)
+    }
+
+    /// Streams an Arrow [`RecordBatch`] into ClickHouse via `FORMAT ArrowStream` with optional
+    /// `insert_deduplicate=1&insert_deduplication_token=<token>` replay idempotency.
+    pub fn insert_arrow_stream(
+        &mut self,
+        database: &str,
+        table: &str,
+        batch: &RecordBatch,
+        dedup_token: Option<&str>,
+    ) -> Result<(), LakehouseError> {
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let wire_batch = cast_batch_for_clickhouse_arrow(batch)?;
+        let cols_sql = wire_batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| format!("`{}`", f.name().replace('`', "``")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream",
+            database.replace('`', "``"),
+            table.replace('`', "``")
+        );
+        let mut ipc_buf = Vec::new();
+        {
+            let mut writer = StreamWriter::try_new(&mut ipc_buf, wire_batch.schema().as_ref())
+                .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream encode init: {e}")))?;
+            writer
+                .write(&wire_batch)
+                .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream encode batch: {e}")))?;
+            writer
+                .finish()
+                .map_err(|e| LakehouseError::InvalidInput(format!("ArrowStream finish: {e}")))?;
+        }
+        let mut params = vec![("query", query.as_str())];
+        if let Some(tok) = dedup_token {
+            params.push(("insert_deduplicate", "1"));
+            params.push(("insert_deduplication_token", tok));
+        }
+        let _ = self.post_with_failover(&params, "application/octet-stream", &ipc_buf)?;
+        Ok(())
+    }
+
+    /// Queries ClickHouse with `FORMAT ArrowStream`, normalizing `Utf8 -> Utf8View` & `Binary -> BinaryView`.
+    pub fn query_arrow_stream(&mut self, sql: &str) -> Result<Vec<RecordBatch>, LakehouseError> {
+        let full = format!("{sql} FORMAT ArrowStream");
+        let bytes = self.post_with_failover(
+            &[("output_format_arrow_compression_method", "none")],
+            "text/plain; charset=utf-8",
+            full.as_bytes(),
+        )?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let reader = StreamReader::try_new(Cursor::new(bytes), None)
+            .map_err(|e| LakehouseError::Transport(format!("ArrowStream decode init: {e}")))?;
+        let mut out = Vec::new();
+        for rb in reader {
+            let batch = rb.map_err(|e| LakehouseError::Transport(format!("ArrowStream decode batch: {e}")))?;
+            if batch.num_rows() > 0 {
+                out.push(normalize_clickhouse_arrow_batch(&batch)?);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Casts `Utf8View -> Utf8`, `BinaryView -> Binary`, and `Large*` to standard Arrow IPC types
+/// accepted cleanly by ClickHouse 24/25 `FORMAT ArrowStream`.
+pub fn cast_batch_for_clickhouse_arrow(batch: &RecordBatch) -> Result<RecordBatch, LakehouseError> {
+    let opts = CastOptions { safe: false, ..CastOptions::default() };
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
+    for (i, f) in batch.schema().fields().iter().enumerate() {
+        let target_dt = match f.data_type() {
+            DataType::Utf8View | DataType::LargeUtf8 => Some(DataType::Utf8),
+            DataType::BinaryView | DataType::LargeBinary => Some(DataType::Binary),
+            _ => None,
+        };
+        if let Some(dt) = target_dt {
+            fields.push(Arc::new(Field::new(f.name(), dt.clone(), f.is_nullable())));
+            cols.push(cast_with_options(batch.column(i), &dt, &opts)?);
+        } else {
+            fields.push(Arc::clone(f));
+            cols.push(Arc::clone(batch.column(i)));
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+}
+
+/// Normalizes ClickHouse `ArrowStream` output (`Utf8`/`LargeUtf8` -> `Utf8View`, `Binary` -> `BinaryView`).
+pub fn normalize_clickhouse_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch, LakehouseError> {
+    let opts = CastOptions { safe: false, ..CastOptions::default() };
+    let mut fields = Vec::with_capacity(batch.num_columns());
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
+    for (i, f) in batch.schema().fields().iter().enumerate() {
+        let target_dt = match f.data_type() {
+            DataType::Utf8 | DataType::LargeUtf8 => Some(DataType::Utf8View),
+            DataType::Binary | DataType::LargeBinary => Some(DataType::BinaryView),
+            _ => None,
+        };
+        if let Some(dt) = target_dt {
+            fields.push(Arc::new(Field::new(f.name(), dt.clone(), f.is_nullable())));
+            cols.push(cast_with_options(batch.column(i), &dt, &opts)?);
+        } else {
+            fields.push(Arc::clone(f));
+            cols.push(Arc::clone(batch.column(i)));
+        }
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+}
+
+fn unescape_tsv(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some('\'') => out.push('\''),
+                Some(o) => { out.push('\\'); out.push(o); }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

@@ -141,17 +141,18 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                     Ok(SidecarControlResp::SplitBatches { batch_count: 1 })
                 }
                 SidecarControlReq::FenceCursor => {
-                    let cur = OpaqueCursor::from_u64(backend.latest_resume_token()?);
+                    let cur = backend.latest_resume_cursor()?;
                     Ok(SidecarControlResp::Fence { cursor: cur, exported_snapshot_id: None })
                 }
                 SidecarControlReq::NextCdcEvent { after_cursor } => {
-                    if let Some(tok) = after_cursor.as_ref().and_then(OpaqueCursor::to_u64) {
-                        backend.seek_after_resume_token(tok)?;
+                    if let Some(ref cur) = after_cursor {
+                        backend.seek_after_resume_cursor(cur)?;
                     }
                     let Some(ch) = backend.next_change()? else {
                         return Ok(SidecarControlResp::Cdc(SidecarCdcWire::None));
                     };
-                    let cur = OpaqueCursor::from_u64(ch.resume_token);
+                    let cur = ch.resume_cursor.unwrap_or_else(|| OpaqueCursor::from_u64(ch.resume_token));
+                    let seq_ep = ch.resume_token.max(1);
                     let schema = match cached_schemas.get(&ch.collection).cloned() {
                         Some(s) => s,
                         None => {
@@ -165,14 +166,14 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                             xid: None, tables: vec![ch.collection], cursor: cur,
                         })),
                         MongoChangeOp::Insert { full_doc_json } => {
-                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[full_doc_json], Some(vec![1]), ch.resume_token)?);
+                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[full_doc_json], Some(vec![1]), seq_ep)?);
                             Ok(SidecarControlResp::Cdc(SidecarCdcWire::Data {
                                 xid: None, table: ch.collection, cursor: cur,
                                 row_kinds: Some(vec![RowKind::Insert as u8]), changed_cols_mask: None,
                             }))
                         }
                         MongoChangeOp::Replace { full_doc_json } => {
-                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[full_doc_json], Some(vec![1]), ch.resume_token)?);
+                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[full_doc_json], Some(vec![1]), seq_ep)?);
                             Ok(SidecarControlResp::Cdc(SidecarCdcWire::Data {
                                 xid: None, table: ch.collection, cursor: cur,
                                 row_kinds: Some(vec![RowKind::UpdateAfter as u8]), changed_cols_mask: None,
@@ -223,7 +224,7 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                                     Some(m),
                                 )
                             };
-                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[doc_s], Some(vec![1]), ch.resume_token)?);
+                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[doc_s], Some(vec![1]), seq_ep)?);
                             Ok(SidecarControlResp::Cdc(SidecarCdcWire::Data {
                                 xid: None, table: ch.collection, cursor: cur,
                                 row_kinds: Some(vec![RowKind::UpdateAfter as u8]), changed_cols_mask: mask,
@@ -235,7 +236,7 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                             stub_map.insert("_id".into(), id_val);
                             let stub = serde_json::to_string(&stub_map)
                                 .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[stub], Some(vec![-1]), ch.resume_token)?);
+                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[stub], Some(vec![-1]), seq_ep)?);
                             Ok(SidecarControlResp::Cdc(SidecarCdcWire::Data {
                                 xid: None, table: ch.collection, cursor: cur,
                                 row_kinds: Some(vec![RowKind::Delete as u8]), changed_cols_mask: None,
@@ -244,9 +245,7 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                     }
                 }
                 SidecarControlReq::AckCursor { cursor } => {
-                    if let Some(tok) = cursor.to_u64() {
-                        backend.ack_resume_token(tok)?;
-                    }
+                    backend.ack_resume_cursor(&cursor)?;
                     Ok(SidecarControlResp::Unit)
                 }
                 SidecarControlReq::InspectTable { table } => {

@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use deltaring_core::{
-    frame_flags, CartridgeContract, CoreError, DlqErrorCode, FrameEnvelope, DeltaBatch,
+    deterministic_hash64, frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqErrorCode,
+    FrameEnvelope,
 };
-use deltaring_ring::{EvalContext, OperatorCartridge};
+use deltaring_ring::{EvalContext, OperatorCartridge, OperatorStateSchema};
 use deltaring_state::{VNodePagedColumn, VNodeState};
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +47,10 @@ pub struct EventTimeWindowConfig {
     pub value_column: String,
     pub window_type: WindowKind,
     pub aggregations: Vec<WindowAggKind>,
+    #[serde(default)]
+    pub allowed_lateness: i64,
+    #[serde(default)]
+    pub max_open_window_ttl: Option<i64>,
 }
 
 struct CachedWindowState {
@@ -103,6 +108,9 @@ impl EventTimeWindowCartridge {
             if !seen_aggs.insert(agg) {
                 return Err(PlanError::ExprEval(format!("duplicate event_time_window aggregation '{agg:?}'")));
             }
+        }
+        if config.allowed_lateness < 0 || config.max_open_window_ttl.is_some_and(|t| t < 0) {
+            return Err(PlanError::ExprEval("event_time_window allowed_lateness and max_open_window_ttl must be >= 0".into()));
         }
         let needs_extremes = WindowAggKind::needs_extremes(&config.aggregations);
         Ok(Self {
@@ -178,14 +186,18 @@ impl EventTimeWindowCartridge {
         let mut key_row_col = state.take_blob_col(COL_KEY_ROW);
         let mut ext_col = self.needs_extremes.then(|| state.take_blob_col(COL_EXTREMES));
 
+        let close_cutoff = effective_wm.saturating_sub(self.config.allowed_lateness);
+        let ttl_cutoff = self.config.max_open_window_ttl.map(|t| effective_wm.saturating_sub(t));
+        let max_cutoff = ttl_cutoff.map_or(close_cutoff, |t| close_cutoff.max(t));
         let open_set = &mut self.ensure_cached_state(state, pre_tag, &w_end_col)?.open_set;
-        let to_close: Vec<(i64, u32)> = open_set.range(..=(effective_wm, u32::MAX)).copied().collect();
+        let to_close: Vec<(i64, u32)> = open_set.range(..=(max_cutoff, u32::MAX)).copied().collect();
         let mut flushed = Vec::with_capacity(to_close.len());
 
         for (w_end, eid) in to_close {
             open_set.remove(&(w_end, eid));
             let count = count_col.get(eid);
-            if count > 0 {
+            let expired_silent = w_end > close_cutoff && ttl_cutoff.is_some_and(|tc| w_end <= tc);
+            if count > 0 && !expired_silent {
                 if let Some(kb) = key_row_col.get_bytes(eid) {
                     let ext_bytes = ext_col.as_ref().and_then(|c| c.get_bytes(eid));
                     flushed.push(FlushedWindow {
@@ -233,6 +245,20 @@ impl OperatorCartridge for EventTimeWindowCartridge {
             write.insert(agg.output_field().name().clone());
         }
         (read.into_iter().collect(), write.into_iter().collect())
+    }
+
+    fn state_schema_signature(&self) -> Option<OperatorStateSchema> {
+        let mut cols = vec![
+            "__win_start:I64".into(), "__win_end:I64".into(),
+            "__win_count:I64".into(), "__win_sum:F64".into(), "__win_key_row:Blob".into(),
+        ];
+        if self.needs_extremes { cols.push("__win_extremes:Blob".into()); }
+        let structural = format!("event_time_window|{:?}|{:?}|{}|{}", self.config.window_type, self.config.aggregations, self.config.timestamp_column, self.config.value_column);
+        Some(OperatorStateSchema {
+            slot_id: 0, operator_kind: "event_time_window".into(),
+            key_columns: self.config.key_columns.clone(), state_columns: cols,
+            config_compat_hash: deterministic_hash64(structural.as_bytes()),
+        })
     }
 
     fn process(
@@ -284,7 +310,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
                 if w != 0 {
                     let w64 = i64::from(w);
                     for (w_start, w_end) in assign_windows(ts, self.config.window_type) {
-                        if w_end <= prev_wm {
+                        if w_end.saturating_add(self.config.allowed_lateness) <= prev_wm {
                             continue;
                         }
                         self.key_buf.clear();

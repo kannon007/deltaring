@@ -178,7 +178,7 @@ fn main() {
     // 5. VoqCoordinator: 200 tables multiplexed routing (200,000 rows) + 1 slow-DDL table Fjall spill/replay
     let tmp = ScopedTempDir::new("connector_stage2_bench");
     let fjall = Arc::new(FjallStateStore::open(tmp.join("fjall"), 16 * 1024 * 1024).unwrap());
-    let mut voq = VoqCoordinator::new(VoqConfig::default(), fjall as Arc<dyn StateStore>);
+    let mut voq = VoqCoordinator::new(VoqConfig::default(), fjall as Arc<dyn StateStore>).unwrap();
     let tables: Vec<TableId> = (0..200).map(|i| TableId::new("prod", format!("tbl_{i:03}"))).collect();
     for t in &tables {
         voq.register_table(t.clone(), None);

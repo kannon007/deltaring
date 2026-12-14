@@ -8,7 +8,8 @@ license.workspace = true
 [features]
 default = []
 async-callout = ["dep:tokio"]
-pg-server = ["dep:tokio"]
+legacy-pgwire = []
+pg-server = ["legacy-pgwire", "dep:tokio"]
 flight = ["pg-server", "dep:arrow-flight", "dep:tonic", "dep:prost", "dep:prost-types", "dep:futures", "dep:tokio", "dep:bytes"]
 
 [dependencies]
@@ -35,6 +36,10 @@ bytes = { workspace = true, optional = true }
 [dev-dependencies]
 bytes.workspace = true
 futures.workspace = true
+
+[[test]]
+name = "gateway_fuzz_resilience"
+required-features = ["legacy-pgwire"]
 
 [[test]]
 name = "pgwire_flightsql_and_shuffle"

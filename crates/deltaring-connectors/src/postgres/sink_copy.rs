@@ -251,7 +251,12 @@ pub(crate) fn plan_pg_copy_op(
     let make_stage = |seq: &mut u64, cols: &[PlannedCopyColumn]| -> (String, String, String) {
         *seq = seq.wrapping_add(1);
         let seed = format!("{}:{}:{}:{}:{}", ctx.sink_nonce, ctx.pipeline_id, ctx.table_ord, ctx.txn_label, *seq);
-        let qst = format!("\"_qst_{:016x}_{}\"", deterministic_hash64(seed.as_bytes()), *seq);
+        let qst = format!(
+            "\"_qst_p{}_{:012x}_{}\"",
+            ctx.pipeline_id,
+            deterministic_hash64(seed.as_bytes()) & 0xFFFF_FFFF_FFFF,
+            *seq
+        );
         let defs = cols.iter().map(|c| format!("{} {}", c.qname, c.stage_pg_type)).collect::<Vec<_>>().join(", ");
         match ctx.commit_mode {
             PgCommitMode::SingleTxnLedger => (

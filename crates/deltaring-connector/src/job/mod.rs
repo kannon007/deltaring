@@ -1,0 +1,64 @@
+//! Unified declarative single-job schema, zero-dep strict YAML-1.2-subset parser,
+//! runtime `${ENV:VAR}` secret expansion, signal control, atomic `status.json`,
+//! sync `/metrics` + Webhook, offline `diff`, and neutral `doctor` types.
+
+pub mod config_ext;
+pub mod config_m2;
+pub mod config_m3;
+pub mod diff;
+pub mod doctor;
+pub mod endpoints;
+pub mod endpoints_m2;
+pub mod endpoints_m3;
+pub mod env_expand;
+pub mod kafka_spec;
+pub mod metrics_http;
+pub mod spec;
+pub mod status;
+pub mod webhook;
+mod yaml_flow;
+pub mod yaml_strict;
+
+pub use config_ext::{ObservabilityConfig, ReconcileConfig};
+pub use config_m2::{
+    JoinRouteConfig, PrivacyJobConfig, ResourceGuardConfig, StateRetentionConfig,
+    WasmV2ColumnConfig, WatermarkConfig,
+};
+pub use config_m3::{CalloutDegradePolicySpec, CalloutOutputTypeSpec, CalloutTransformConfig};
+pub use diff::{diff_job_specs, parse_canonical_table_key, DiffEntry, DiffImpact, JobDiffReport, RingSnapshotCompat};
+pub use doctor::{query_available_disk_bytes, run_local_doctor_checks, DoctorCheck, DoctorReport, DoctorStatus};
+pub use endpoints::{
+    DropPolicySpec, MysqlSinkCommitMode, PgSinkCommitMode, RedactedString, SinkConfig,
+    SourceConfig,
+};
+pub use endpoints_m2::{
+    ClickHouseEngineSpec, ClickHouseSinkConfig, ClickHouseSourceConfig, CompactJobConfig,
+    FilesFormatSpec, FilesSinkConfig, FilesSourceConfig, IcebergPartitionFieldSpec,
+    IcebergRestSinkConfig, IcebergRestSourceConfig, OlapDateGranularitySpec, OlapDatePartitionSpec,
+    OlapSourceConfig, S3EndpointSpec,
+};
+pub use endpoints_m3::{
+    MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig, MssqlSourceConfig,
+    OracleSinkConfig, OracleSourceConfig, SidecarLimitsConfig, SidecarSinkConfig,
+    SidecarSourceConfig,
+};
+pub use env_expand::{
+    expand_env_in_value, parse_job_json_expanded, parse_job_yaml_expanded,
+    parse_job_yaml_unexpanded, redact_secrets,
+};
+pub use kafka_spec::{
+    columns_to_arrow_schema, parse_column_data_type, validate_kafka_sink, validate_kafka_source,
+    validate_stream_format, ColumnSpec, KafkaCompressionSpec, KafkaSaslMechanism,
+    KafkaSinkCommitMode, KafkaStartOffset, StreamFormatConfig,
+};
+pub use metrics_http::{render_prometheus_metrics, MetricsHttpServer};
+pub use spec::{
+    JobReadMode, JobSpec, JobWriteMode, LimitsConfig, StateConfig, TablesFilter, TransformSpec,
+    WasmTransformConfig,
+};
+pub use status::{
+    write_status_atomic, JobControlSignals, JobExitSummary, JobRunState, JobStatus,
+    EXIT_CODE_CONFIG, EXIT_CODE_FATAL, EXIT_CODE_INTERRUPTED, EXIT_CODE_OK,
+};
+pub use webhook::{WebhookDispatcher, WebhookEventKind};
+pub use yaml_strict::parse_yaml_or_json;

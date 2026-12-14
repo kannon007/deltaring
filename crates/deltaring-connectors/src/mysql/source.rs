@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_connector::{
-    ConnectorError, NamespaceFilter, SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc,
-    SplitEnumerator, SplitReader, TableId, TableSpec,
+    ConnectorError, NamespaceFilter, OpaqueCursor, SourceCapabilities, SourceMetadata, SplitCursor,
+    SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
 };
 use deltaring_core::DeltaBatch;
 
+use super::binlog_sql::ShadowTableFilter;
 use super::types::{decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
 
@@ -157,18 +158,20 @@ pub struct MysqlCatalogSplitAdapter<E: MysqlSqlExecutor> {
     next_split_id: u64,
     consistent_snapshot_open: bool,
     use_consistent_snapshot: bool,
+    shadow_filter: Option<ShadowTableFilter>,
 }
 
 impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
     pub fn new(exec: E, pipeline_id: u32, table_id: u32) -> Self {
         Self {
-            exec,
-            pipeline_id,
-            table_id,
-            next_split_id: 0,
-            consistent_snapshot_open: false,
-            use_consistent_snapshot: false,
+            exec, pipeline_id, table_id, next_split_id: 0,
+            consistent_snapshot_open: false, use_consistent_snapshot: false, shadow_filter: None,
         }
+    }
+
+    pub fn with_shadow_patterns(mut self, patterns: Vec<String>) -> Self {
+        self.shadow_filter = (!patterns.is_empty()).then(|| ShadowTableFilter::new(patterns));
+        self
     }
 
     /// Wraps snapshot split enumeration & reading inside `START TRANSACTION WITH CONSISTENT SNAPSHOT`
@@ -208,6 +211,9 @@ impl<E: MysqlSqlExecutor> SourceMetadata for MysqlCatalogSplitAdapter<E> {
         let mut out = Vec::new();
         for r in &res.rows {
             if let (Some(ns), Some(tbl)) = (cell_utf8(r, 0), cell_utf8(r, 1)) {
+                if self.shadow_filter.as_ref().is_some_and(|f| f.is_shadow_table(&tbl)) {
+                    continue;
+                }
                 if filter.namespaces.as_ref().is_none_or(|l| l.contains(&ns)) {
                     out.push(TableId::new(ns, tbl));
                 }
@@ -239,8 +245,8 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
         };
         if prev.exhausted {
             if self.consistent_snapshot_open {
-                let _ = self.exec.execute_mysql("COMMIT");
                 self.consistent_snapshot_open = false;
+                self.exec.execute_mysql("COMMIT").map_err(my_err)?;
             }
             return Ok(None);
         }
@@ -259,8 +265,8 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
                     .map_err(my_err)?;
                 if tail_probe.rows.is_empty() {
                     if self.consistent_snapshot_open {
-                        let _ = self.exec.execute_mysql("COMMIT");
                         self.consistent_snapshot_open = false;
+                        self.exec.execute_mysql("COMMIT").map_err(my_err)?;
                     }
                     return Ok(None);
                 }
@@ -273,8 +279,11 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
                 exhausted: probe.rows.len() < 2,
             };
             return Ok(Some((
-                SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&b).unwrap() },
-                SplitCursor(serde_json::to_vec(&next_c).unwrap()),
+                SplitDesc {
+                    split_id: self.next_split_id,
+                    payload: serde_json::to_vec(&b).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
+                },
+                SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
             )));
         }
 
@@ -299,15 +308,45 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
                 MysqlSplitCursor { last_pk: Some(hi), keyless_next_offset: 0, exhausted: false },
             )
         } else {
+            let tail_row = if let Some(r) = qr.rows.first() {
+                r.clone()
+            } else {
+                let pk_desc = qpks.iter().map(|k| format!("{k} DESC")).collect::<Vec<_>>().join(", ");
+                let tail_sql = format!("SELECT {pk_list} FROM {qdb}.{qtbl}{where_sql} ORDER BY {pk_desc} LIMIT 1");
+                let tail_qr = self.exec.query_mysql(&tail_sql).map_err(my_err)?;
+                let Some(row) = tail_qr.rows.first() else {
+                    if self.consistent_snapshot_open {
+                        self.consistent_snapshot_open = false;
+                        self.exec.execute_mysql("COMMIT").map_err(my_err)?;
+                    }
+                    return Ok(None);
+                };
+                row.clone()
+            };
+            let mut hi = Vec::with_capacity(qpks.len());
+            for (i, pk_name) in spec.pk_columns.iter().enumerate() {
+                let (_, f) = spec.schema.column_with_name(pk_name).ok_or_else(|| ConnectorError::Protocol(format!("missing PK '{pk_name}'")))?;
+                hi.push(encode_pk_cell_token(f, tail_row.get(i).and_then(Option::as_deref)).map_err(my_err)?);
+            }
             (
-                MysqlSplitBound { lower_excl: prev.last_pk, upper_incl: None, keyless_limit_offset: None },
-                MysqlSplitCursor { last_pk: None, keyless_next_offset: 0, exhausted: true },
+                MysqlSplitBound { lower_excl: prev.last_pk, upper_incl: Some(hi.clone()), keyless_limit_offset: None },
+                MysqlSplitCursor { last_pk: Some(hi), keyless_next_offset: 0, exhausted: true },
             )
         };
         Ok(Some((
-            SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&bound).unwrap() },
-            SplitCursor(serde_json::to_vec(&next_cur).unwrap()),
+            SplitDesc {
+                split_id: self.next_split_id,
+                payload: serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
+            },
+            SplitCursor(serde_json::to_vec(&next_cur).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
         )))
+    }
+
+    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        let cur = serde_json::from_slice::<MysqlSplitCursor>(&cursor.0).ok()?;
+        let last_pk = cur.last_pk?;
+        let resume = MysqlSplitCursor { last_pk: Some(last_pk), keyless_next_offset: 0, exhausted: false };
+        serde_json::to_vec(&resume).ok().map(OpaqueCursor::opaque_token)
     }
 }
 

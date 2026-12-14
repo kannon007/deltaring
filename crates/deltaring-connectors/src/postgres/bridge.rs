@@ -160,6 +160,12 @@ impl PgWalDbLogBridge {
             PgOutputMessage::Commit { flags: _, commit_lsn, end_lsn, commit_ts_us } => {
                 self.handle_commit(commit_lsn, end_lsn, commit_ts_us)
             }
+            PgOutputMessage::StreamStart { .. }
+            | PgOutputMessage::StreamStop
+            | PgOutputMessage::StreamCommit { .. }
+            | PgOutputMessage::StreamAbort { .. } => Err(PgWalError::Protocol(
+                "pgoutput v2 streaming messages require PgMultiplexedCdcStream".into(),
+            )),
         }
     }
 

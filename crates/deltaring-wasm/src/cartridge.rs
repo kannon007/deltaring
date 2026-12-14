@@ -8,21 +8,26 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
-use arrow_array::Float64Array;
+use arrow_array::{ArrayRef, Float64Array};
 use deltaring_core::dlq::merge_dlq_masks;
 use deltaring_core::{
-    frame_flags, CartridgeContract, CoreError, DlqErrorCode, LazyDlqBuilder, DeltaBatch,
+    frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqErrorCode, LazyDlqBuilder,
 };
 use deltaring_ring::{EvalContext, OperatorCartridge};
 use deltaring_state::VNodeState;
 
 use crate::abi::{
     TrapPolicy, WasmError, WasmSandboxConfig, ABI_PROBE_FUEL, CANONICAL_WASM_TILE_ROWS,
+    DELTARING_WASM_ABI_VERSION,
 };
+use crate::abi_v2::DELTARING_WASM_ABI_VERSION_V2;
 use crate::engine::{PreparedWasmPlugin, WasmInstanceHandle};
 use crate::tile_exec::{execute_tile_in_guest, CANONICAL_SLAB_BYTES};
+use crate::tile_exec_v2::execute_tile_v2;
+use crate::tile_readback_v2::OutColAccum;
 
 struct SwapSlotInner {
+    expected_abi_version: i32,
     published_gen: AtomicU64,
     plugin: RwLock<Arc<PreparedWasmPlugin>>,
 }
@@ -34,17 +39,25 @@ pub struct WasmHotSwapHandle {
 }
 
 impl WasmHotSwapHandle {
-    fn new(initial: Arc<PreparedWasmPlugin>) -> Self {
+    fn new(expected_abi_version: i32, initial: Arc<PreparedWasmPlugin>) -> Self {
         Self {
             inner: Arc::new(SwapSlotInner {
+                expected_abi_version,
                 published_gen: AtomicU64::new(1),
                 plugin: RwLock::new(initial),
             }),
         }
     }
 
-    /// Atomically publishes a new pre-compiled plugin and returns the incremented generation.
-    pub fn hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> u64 {
+    /// Atomically publishes a new pre-compiled plugin after verifying ABI version compatibility.
+    pub fn try_hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> Result<u64, WasmError> {
+        if plugin.abi_version() != self.inner.expected_abi_version {
+            return Err(WasmError::AbiViolation(format!(
+                "cannot hot-swap ABI v{} plugin into ABI v{} cartridge",
+                plugin.abi_version(),
+                self.inner.expected_abi_version
+            )));
+        }
         let mut guard = self
             .inner
             .plugin
@@ -53,7 +66,13 @@ impl WasmHotSwapHandle {
         *guard = plugin;
         let next_gen = self.inner.published_gen.fetch_add(1, Ordering::Release) + 1;
         drop(guard);
-        next_gen
+        Ok(next_gen)
+    }
+
+    /// Atomically publishes a new pre-compiled plugin and returns the incremented generation.
+    /// Silently keeps the active plugin untouched if `plugin.abi_version()` mismatches.
+    pub fn hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> u64 {
+        self.try_hot_swap(plugin).unwrap_or_else(|_| self.generation())
     }
 
     /// Returns the latest published plugin generation (lock-free atomic load).
@@ -84,16 +103,27 @@ pub struct HotSwappableWasmCartridge {
 }
 
 impl HotSwappableWasmCartridge {
-    /// Creates a new hot-swappable Wasm cartridge and eagerly validates `config`.
+    /// Creates a new hot-swappable Wasm cartridge and eagerly validates `config` & ABI match.
     pub fn new(
         config: WasmSandboxConfig,
         initial_plugin: Arc<PreparedWasmPlugin>,
     ) -> Result<Self, WasmError> {
         config.validate()?;
+        let expected_abi = if config.is_v2() {
+            DELTARING_WASM_ABI_VERSION_V2
+        } else {
+            DELTARING_WASM_ABI_VERSION
+        };
+        if initial_plugin.abi_version() != expected_abi {
+            return Err(WasmError::AbiViolation(format!(
+                "cartridge config expects ABI v{expected_abi}, got ABI v{}",
+                initial_plugin.abi_version()
+            )));
+        }
         let initial_inst =
             initial_plugin.instantiate(config.max_memory_bytes, ABI_PROBE_FUEL)?;
         let active_plugin = Arc::clone(&initial_plugin);
-        let slot = WasmHotSwapHandle::new(initial_plugin);
+        let slot = WasmHotSwapHandle::new(expected_abi, initial_plugin);
         Ok(Self {
             config,
             slot,
@@ -103,6 +133,11 @@ impl HotSwappableWasmCartridge {
             staging: Vec::with_capacity(CANONICAL_SLAB_BYTES),
             trap_count: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    /// Atomically swaps in a new `PreparedWasmPlugin`, rejecting ABI v1<->v2 mismatches.
+    pub fn try_hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> Result<u64, WasmError> {
+        self.slot.try_hot_swap(plugin)
     }
 
     /// Atomically swaps in a new `PreparedWasmPlugin`, returning the new published generation.
@@ -209,6 +244,76 @@ impl HotSwappableWasmCartridge {
         }
         out_vals.extend(std::iter::repeat_n(None, tile_end - tile_start));
     }
+
+    fn process_v2(&mut self, mut batch: DeltaBatch) -> Result<DeltaBatch, CoreError> {
+        let mut in_cols: Vec<ArrayRef> = Vec::with_capacity(self.config.input_columns.len());
+        for name in &self.config.input_columns {
+            let col = batch
+                .payload
+                .column_by_name(name)
+                .ok_or_else(|| CoreError::ColumnNotFound(name.clone()))?;
+            in_cols.push(Arc::clone(col));
+        }
+
+        let rows = batch.num_rows();
+        let mut accums: Vec<OutColAccum> = self
+            .config
+            .output_columns
+            .iter()
+            .map(|spec| OutColAccum::new(spec.data_type, rows))
+            .collect();
+
+        if rows > 0 {
+            self.sync_active_plugin();
+            let mut dlq = LazyDlqBuilder::new(rows);
+            for tile_start in (0..rows).step_by(CANONICAL_WASM_TILE_ROWS) {
+                let tile_end = (tile_start + CANONICAL_WASM_TILE_ROWS).min(rows);
+                let tile_rows = tile_end - tile_start;
+                let res = self.ensure_instance().map(|_| ()).and_then(|()| {
+                    let handle = self
+                        .instance
+                        .as_mut()
+                        .ok_or_else(|| WasmError::GuestTrap("wasm instance unavailable".into()))?;
+                    execute_tile_v2(
+                        handle,
+                        &self.config,
+                        &mut self.staging,
+                        &in_cols,
+                        &self.config.output_columns,
+                        &batch,
+                        tile_start,
+                        tile_rows,
+                        &mut accums,
+                        &mut dlq,
+                    )
+                });
+                if res.is_err() {
+                    self.instance = None;
+                    self.trap_count.fetch_add(1, Ordering::AcqRel);
+                    for acc in &mut accums {
+                        acc.truncate_to(tile_start);
+                        acc.push_nulls(tile_rows);
+                    }
+                    if self.config.trap_policy == TrapPolicy::BypassToDlq {
+                        for r in tile_start..tile_end {
+                            if batch.is_row_valid(r) {
+                                dlq.mark_dirty(r, DlqErrorCode::WasmTrap);
+                            }
+                        }
+                    }
+                }
+            }
+            merge_batch_dlq(&mut batch, dlq)?;
+        }
+
+        for (spec, acc) in self.config.output_columns.iter().zip(accums) {
+            let arr = acc.finish().map_err(|e| CoreError::SchemaConflict {
+                reason: format!("Wasm ABI v2 readback error: {e}"),
+            })?;
+            batch = batch.with_column_nullable(&spec.name, arr, true)?;
+        }
+        Ok(batch)
+    }
 }
 
 fn merge_batch_dlq(batch: &mut DeltaBatch, dlq: LazyDlqBuilder) -> Result<(), CoreError> {
@@ -235,6 +340,16 @@ impl OperatorCartridge for HotSwappableWasmCartridge {
     }
 
     fn resolved_columns(&self) -> (Vec<String>, Vec<String>) {
+        if self.config.is_v2() {
+            return (
+                self.config.input_columns.clone(),
+                self.config
+                    .output_columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect(),
+            );
+        }
         (
             vec![self.config.input_column.clone()],
             vec![self.config.output_column.clone()],
@@ -247,6 +362,9 @@ impl OperatorCartridge for HotSwappableWasmCartridge {
         mut batch: DeltaBatch,
         _state: &mut VNodeState,
     ) -> Result<DeltaBatch, CoreError> {
+        if self.config.is_v2() {
+            return self.process_v2(batch);
+        }
         let input = batch.col_f64_or_dlq(&self.config.input_column)?;
         let rows = batch.num_rows();
         if rows == 0 {

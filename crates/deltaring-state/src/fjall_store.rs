@@ -9,12 +9,14 @@ use std::path::Path;
 use fjall::{Config, Keyspace, PartitionCreateOptions, PartitionHandle, PersistMode};
 use deltaring_core::CoreError;
 
-use crate::mode_b::{KvBackend, KvPairs, StateStore, DEFAULT_MAX_UNDO_EPOCHS};
+use crate::mode_b::{KeyPage, KvBackend, KvPairs, ScanPage, StateStore, DEFAULT_MAX_UNDO_EPOCHS};
+use crate::overlay_state::prefix_page_bounds;
 use crate::overlay_store::EpochOverlayStore;
 use crate::snapshot::SNAPSHOT_GROUPS;
 
 const PART_DATA: &str = "data";
 const PART_META: &str = "meta";
+const PART_SCRATCH: &str = "scratch";
 
 fn map_fjall_err(ctx: &str, err: fjall::Error) -> CoreError {
     CoreError::StateStore(format!("fjall {ctx}: {err}"))
@@ -24,6 +26,7 @@ struct FjallBackend {
     keyspace: Keyspace,
     data: PartitionHandle,
     meta: PartitionHandle,
+    scratch: PartitionHandle,
 }
 
 impl KvBackend for FjallBackend {
@@ -42,6 +45,33 @@ impl KvBackend for FjallBackend {
             out.push((k.as_ref().to_vec(), v.as_ref().to_vec()));
         }
         Ok(out)
+    }
+
+    fn backend_scan_prefix_page(
+        &self,
+        phys_prefix: &[u8],
+        start_after_phys: Option<&[u8]>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<(KvPairs, bool), CoreError> {
+        let Some(bounds) = prefix_page_bounds(phys_prefix, start_after_phys) else {
+            return Ok((Vec::new(), false));
+        };
+        let (cap_items, cap_bytes) = (max_items.max(1), max_bytes.max(1));
+        let (mut out, mut bytes, mut has_more) = (Vec::new(), 0usize, false);
+        for item in self.data.range(bounds) {
+            let (k, v) = item.map_err(|e| map_fjall_err("data.range", e))?;
+            let entry_bytes = k.len().saturating_add(v.len());
+            if out.len() >= cap_items
+                || (!out.is_empty() && bytes.saturating_add(entry_bytes) > cap_bytes)
+            {
+                has_more = true;
+                break;
+            }
+            bytes = bytes.saturating_add(entry_bytes);
+            out.push((k.as_ref().to_vec(), v.as_ref().to_vec()));
+        }
+        Ok((out, has_more))
     }
 
     fn backend_write_atomic(
@@ -88,6 +118,64 @@ impl KvBackend for FjallBackend {
         Ok(out)
     }
 
+    fn backend_scan_meta_keys(&self, meta_prefix: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
+        let mut out = Vec::new();
+        for item in self.meta.keys() {
+            let k = item.map_err(|e| map_fjall_err("meta.keys", e))?;
+            if k.as_ref().starts_with(meta_prefix) {
+                out.push(k.as_ref().to_vec());
+            }
+        }
+        Ok(out)
+    }
+
+    fn backend_scratch_put(&self, phys_key: &[u8], val: &[u8]) -> Result<(), CoreError> {
+        self.scratch
+            .insert(phys_key, val)
+            .map_err(|e| map_fjall_err("scratch.insert", e))
+    }
+
+    fn backend_scratch_get(&self, phys_key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        let raw = self
+            .scratch
+            .get(phys_key)
+            .map_err(|e| map_fjall_err("scratch.get", e))?;
+        Ok(raw.map(|s| s.as_ref().to_vec()))
+    }
+
+    fn backend_scratch_delete_batch(&self, phys_keys: &[&[u8]]) -> Result<(), CoreError> {
+        if phys_keys.is_empty() {
+            return Ok(());
+        }
+        let mut batch = self.keyspace.batch();
+        for &k in phys_keys {
+            batch.remove(&self.scratch, k);
+        }
+        batch.commit().map_err(|e| map_fjall_err("scratch.delete_batch", e))
+    }
+
+    fn backend_scratch_scan_keys_page(
+        &self,
+        phys_prefix: &[u8],
+        start_after_phys: Option<&[u8]>,
+        max_items: usize,
+    ) -> Result<(Vec<Vec<u8>>, bool), CoreError> {
+        let Some(bounds) = prefix_page_bounds(phys_prefix, start_after_phys) else {
+            return Ok((Vec::new(), false));
+        };
+        let cap = max_items.max(1);
+        let (mut keys, mut has_more) = (Vec::new(), false);
+        for item in self.scratch.range(bounds) {
+            let (k, _) = item.map_err(|e| map_fjall_err("scratch.range", e))?;
+            if keys.len() >= cap {
+                has_more = true;
+                break;
+            }
+            keys.push(k.as_ref().to_vec());
+        }
+        Ok((keys, has_more))
+    }
+
     fn backend_evict_cache(&self) -> Result<u64, CoreError> {
         let before = self.keyspace.write_buffer_size();
         self.data
@@ -128,8 +216,11 @@ impl FjallStateStore {
         let meta = keyspace
             .open_partition(PART_META, PartitionCreateOptions::default())
             .map_err(|e| map_fjall_err("open meta partition", e))?;
+        let scratch = keyspace
+            .open_partition(PART_SCRATCH, PartitionCreateOptions::default())
+            .map_err(|e| map_fjall_err("open scratch partition", e))?;
         Ok(Self {
-            inner: EpochOverlayStore::new(FjallBackend { keyspace, data, meta }, max_undo_epochs),
+            inner: EpochOverlayStore::new(FjallBackend { keyspace, data, meta, scratch }, max_undo_epochs),
         })
     }
 }
@@ -143,6 +234,35 @@ impl StateStore for FjallStateStore {
     }
     fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError> {
         self.inner.prefix_scan(vnode, slot, prefix)
+    }
+    fn scan_prefix_page(
+        &self,
+        vnode: u16,
+        slot: u16,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        max_items: usize,
+        max_bytes: usize,
+    ) -> Result<ScanPage, CoreError> {
+        self.inner.scan_prefix_page(vnode, slot, prefix, start_after, max_items, max_bytes)
+    }
+    fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), CoreError> {
+        self.inner.scratch_put(ns, key, val)
+    }
+    fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.inner.scratch_get(ns, key)
+    }
+    fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), CoreError> {
+        self.inner.scratch_delete_batch(ns, keys)
+    }
+    fn scratch_scan_keys_page(
+        &self,
+        ns: u16,
+        prefix: &[u8],
+        start_after: Option<&[u8]>,
+        max_items: usize,
+    ) -> Result<KeyPage, CoreError> {
+        self.inner.scratch_scan_keys_page(ns, prefix, start_after, max_items)
     }
     fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
         self.inner.write_batch(vnode, slot, mutations)

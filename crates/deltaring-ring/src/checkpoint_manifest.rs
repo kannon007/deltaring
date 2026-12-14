@@ -39,7 +39,18 @@ pub struct SkewHistoryEntry {
     pub snapshot: SkewCombinerSnapshot,
 }
 
+/// Persisted structural fingerprint for one stateful operator slot, validated on startup
+/// upgrade preflight before restoring any VNode / Mode-B state.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorStateSchema {
+    pub slot_id: u16,
+    pub operator_kind: String,
+    pub key_columns: Vec<String>,
+    pub state_columns: Vec<String>,
+    pub config_compat_hash: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SerializableLedger {
     pub epoch_id: u64,
     pub source_rows: u64,
@@ -88,10 +99,14 @@ pub struct CheckpointManifest {
     pub schema_history: Vec<SchemaHistoryEntry>,
     #[serde(default)]
     pub skew_history: Vec<SkewHistoryEntry>,
+    #[serde(default)]
+    pub operator_state_fingerprints: Vec<OperatorStateSchema>,
     pub groups: [Option<GroupCheckpointMeta>; SNAPSHOT_GROUPS],
     pub committed_epoch_files: Vec<EpochFileMeta>,
     pub dlq_epoch_files: Vec<EpochFileMeta>,
     pub sealed_ledgers: Vec<SerializableLedger>,
+    #[serde(default)]
+    pub cumulative_ledger: SerializableLedger,
     pub mode_b_epoch: u64,
     pub next_snapshot_group: usize,
     pub checksum_u64: u64,
@@ -107,10 +122,12 @@ impl CheckpointManifest {
             active_schema_ver: 0,
             schema_history: Vec::new(),
             skew_history: Vec::new(),
+            operator_state_fingerprints: Vec::new(),
             groups: std::array::from_fn(|_| None),
             committed_epoch_files: Vec::new(),
             dlq_epoch_files: Vec::new(),
             sealed_ledgers: Vec::new(),
+            cumulative_ledger: SerializableLedger::default(),
             mode_b_epoch: 0,
             next_snapshot_group: 0,
             checksum_u64: 0,

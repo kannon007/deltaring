@@ -10,13 +10,13 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use arrow_schema::{Schema, SchemaRef};
-use deltaring_core::CoreError;
+use deltaring_core::{CoreError, DlqEntry, DlqErrorCode};
 use deltaring_state::{next_prefix_bound, PrefixBloomFilter, StateStore, VNodeState};
 
 use crate::stdlib_sync::row_codec::{decode_schema_json, encode_schema_json};
 use crate::stdlib_sync::stream_join_codec::{
-    load_bloom, save_bloom, META_BLOOM_LEFT, META_BLOOM_RIGHT, META_LEFT_SCHEMA,
-    META_RIGHT_VAL_SCHEMA,
+    load_bloom, save_bloom, NullableEmittedRowBuf, META_BLOOM_LEFT, META_BLOOM_RIGHT,
+    META_LEFT_SCHEMA, META_RIGHT_VAL_SCHEMA,
 };
 
 /// Monotonic per-VNode generation scalar persisted in `VNodeState::scalars_i64`.
@@ -25,7 +25,9 @@ const MAX_VNODE_CACHE_ENTRIES: usize = 256;
 
 /// Per-batch local Mode-B write buffer flushed atomically only after output assembly succeeds.
 pub(crate) type LocalModeBOverlay = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
-pub(crate) type KvScanPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+const STREAM_JOIN_SCAN_PAGE_ITEMS: usize = 256;
+const STREAM_JOIN_SCAN_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Transient in-RAM handles mirrored from `VNodeState::meta_blobs` for steady-state batches.
 pub(crate) struct CachedVNodeHandles {
@@ -187,33 +189,71 @@ pub(crate) fn overlay_get(
     store.get(vnode, slot, key)
 }
 
-/// Merges `store.prefix_scan` with uncommitted per-batch overlay writes for `prefix`.
-pub(crate) fn overlay_prefix_scan(
+/// Streams paginated `store.scan_prefix_page` merged with uncommitted `overlay` writes for `prefix`
+/// in strict lexicographic order without materializing full opposite-side buckets in RAM.
+pub(crate) fn overlay_visit_prefix_paged<F>(
     overlay: &LocalModeBOverlay,
     store: &dyn StateStore,
     vnode: u16,
     slot: u16,
     prefix: &[u8],
-) -> Result<KvScanPairs, CoreError> {
-    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = store
-        .prefix_scan(vnode, slot, prefix)?
-        .into_iter()
-        .collect();
+    mut visit: F,
+) -> Result<(), CoreError>
+where
+    F: FnMut(&[u8], &[u8]) -> Result<(), CoreError>,
+{
     let bounds = (
         Bound::Included(prefix.to_vec()),
         next_prefix_bound(prefix).map_or(Bound::Unbounded, Bound::Excluded),
     );
-    for (k, v_opt) in overlay.range(bounds) {
-        match v_opt {
-            Some(v) => {
-                merged.insert(k.clone(), v.clone());
-            }
-            None => {
-                merged.remove(k);
+    let mut ov_it = overlay.range(bounds).peekable();
+    let mut cursor: Option<Vec<u8>> = None;
+
+    loop {
+        let page = store.scan_prefix_page(
+            vnode,
+            slot,
+            prefix,
+            cursor.as_deref(),
+            STREAM_JOIN_SCAN_PAGE_ITEMS,
+            STREAM_JOIN_SCAN_PAGE_BYTES,
+        )?;
+        let has_more = page.next_cursor.is_some();
+        let page_end = page.items.last().map(|(k, _)| k.clone());
+        let mut disk_it = page.items.into_iter().peekable();
+
+        loop {
+            let take_ov = match (disk_it.peek(), ov_it.peek()) {
+                (None, None) => break,
+                (Some(_), None) => false,
+                (None, Some((ok, _))) => {
+                    if has_more && page_end.as_deref().is_some_and(|pe| ok.as_slice() > pe) {
+                        break;
+                    }
+                    true
+                }
+                (Some((dk, _)), Some((ok, _))) => ok.as_slice() <= dk.as_slice(),
+            };
+            if take_ov {
+                let (ok, ov_val) = ov_it.next().expect("ov");
+                if disk_it.peek().is_some_and(|(dk, _)| dk == ok) {
+                    let _ = disk_it.next();
+                }
+                if let Some(v) = ov_val {
+                    visit(ok, v)?;
+                }
+            } else {
+                let (dk, dv) = disk_it.next().expect("disk");
+                visit(&dk, &dv)?;
             }
         }
+
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            break;
+        }
     }
-    Ok(merged.into_iter().collect())
+    Ok(())
 }
 
 fn load_meta_schema(state: &VNodeState, meta_key: &str) -> Result<Option<SchemaRef>, CoreError> {
@@ -230,4 +270,104 @@ fn schemas_match_fields(a: &Schema, b: &Schema) -> bool {
                 && fa.data_type() == fb.data_type()
                 && fa.is_nullable() == fb.is_nullable()
         })
+}
+
+/// Bounded per-batch output accumulator enforcing row/byte caps and checked `u32` DLQ offsets.
+pub(crate) struct EmitAcc {
+    pub(crate) left: NullableEmittedRowBuf,
+    pub(crate) right: NullableEmittedRowBuf,
+    pub(crate) dlq: Vec<bool>,
+    pub(crate) entries: Vec<DlqEntry>,
+    pub(crate) weights: Vec<i32>,
+    emitted_bytes: usize,
+    max_rows: usize,
+    max_bytes: usize,
+}
+
+impl EmitAcc {
+    pub(crate) fn with_capacity(cap: usize, max_rows: usize, max_bytes: usize) -> Self {
+        Self {
+            left: NullableEmittedRowBuf::with_capacity(cap),
+            right: NullableEmittedRowBuf::with_capacity(cap),
+            dlq: Vec::with_capacity(cap),
+            entries: Vec::new(),
+            weights: Vec::with_capacity(cap),
+            emitted_bytes: 0,
+            max_rows,
+            max_bytes,
+        }
+    }
+
+    fn check_budget(&self, add_bytes: usize) -> Result<u32, CoreError> {
+        let next_rows = self.left.len().saturating_add(1);
+        let next_bytes = self.emitted_bytes.saturating_add(add_bytes);
+        if next_rows > self.max_rows || next_bytes > self.max_bytes {
+            return Err(CoreError::StateStore(format!(
+                "stream_join output budget exceeded: rows={next_rows}/{} bytes={next_bytes}/{}",
+                self.max_rows, self.max_bytes
+            )));
+        }
+        u32::try_from(self.left.len())
+            .map_err(|_| CoreError::StateStore("stream_join emitted row offset overflows u32".into()))
+    }
+
+    pub(crate) fn push_dlq(
+        &mut self,
+        code: DlqErrorCode,
+        left_val: Option<(u32, &[u8])>,
+        right_val: Option<(u32, &[u8])>,
+        weight: i32,
+    ) -> Result<(), CoreError> {
+        let add = left_val
+            .map_or(0, |(_, b)| b.len())
+            .saturating_add(right_val.map_or(0, |(_, b)| b.len()));
+        let row_offset = self.check_budget(add)?;
+        self.entries.push(DlqEntry { row_offset, code });
+        match left_val {
+            Some((l_sid, l_bytes)) => self.left.push_some(l_sid, l_bytes),
+            None => self.left.push_null(),
+        }
+        match right_val {
+            Some((r_sid, r_bytes)) => self.right.push_some(r_sid, r_bytes),
+            None => self.right.push_null(),
+        }
+        self.dlq.push(true);
+        self.weights.push(weight);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(add);
+        Ok(())
+    }
+
+    pub(crate) fn push_match(
+        &mut self,
+        l_sid: u32,
+        l_bytes: &[u8],
+        r_sid: u32,
+        r_bytes: &[u8],
+        weight: i32,
+    ) -> Result<(), CoreError> {
+        let add = l_bytes.len().saturating_add(r_bytes.len());
+        let _ = self.check_budget(add)?;
+        self.left.push_some(l_sid, l_bytes);
+        self.right.push_some(r_sid, r_bytes);
+        self.dlq.push(false);
+        self.weights.push(weight);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(add);
+        Ok(())
+    }
+
+    pub(crate) fn push_left_only(
+        &mut self,
+        l_sid: u32,
+        l_bytes: &[u8],
+        weight: i32,
+    ) -> Result<(), CoreError> {
+        let add = l_bytes.len();
+        let _ = self.check_budget(add)?;
+        self.left.push_some(l_sid, l_bytes);
+        self.right.push_null();
+        self.dlq.push(false);
+        self.weights.push(weight);
+        self.emitted_bytes = self.emitted_bytes.saturating_add(add);
+        Ok(())
+    }
 }

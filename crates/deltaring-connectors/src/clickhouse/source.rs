@@ -1,0 +1,341 @@
+//! Native Pure Safe-Rust ClickHouse Cursor-Split Batch Source (`clickhouse::source`).
+//!
+//! Implements [`SourceMetadata`], [`SplitEnumerator`], and [`SplitReader`] using zero-`OFFSET`-cliff
+//! keyset cursor splits (`WHERE pk > last_pk ORDER BY pk LIMIT N FORMAT ArrowStream`), optional
+//! `FINAL` collapsing/dedup reads (compatible with C1 `reconcile` against Collapsing & Replacing
+//! MergeTree sinks!), and `read_rows_by_pks` fast point-lookups.
+
+use arrow_array::{
+    Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray,
+    StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+};
+use arrow_schema::DataType;
+use deltaring_connector::{
+    ConnectorError, NamespaceFilter, OpaqueCursor, SourceCapabilities, SourceMetadata, SplitCursor,
+    SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
+};
+use deltaring_core::{DeltaBatch, FrameEnvelope};
+use serde::{Deserialize, Serialize};
+
+use crate::clickhouse::ddl::{inspect_clickhouse_table, table_info_to_spec, ClickHouseTableInfo};
+use crate::clickhouse::ClickHouseHttpClient;
+use crate::error::LakehouseError;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ChSplitPayload {
+    /// Keyset range bounds: `(low_excl_literals, high_incl_literals)` over `pk_columns`.
+    low_excl: Option<Vec<String>>,
+    high_incl: Option<Vec<String>>,
+    /// If true, single full-table scan (for keyless tables).
+    full_scan: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ChCursorState {
+    last_pk: Vec<String>,
+    exhausted: bool,
+}
+
+/// Pure Safe-Rust ClickHouse batch source compatible with `deltaring run` and C1 `reconcile`.
+pub struct ClickHouseSource {
+    client: ClickHouseHttpClient,
+    pipeline_id: u32,
+    use_final: bool,
+    hidden_cols: Vec<String>,
+    is_deleted_filter_col: Option<String>,
+    batch_size: usize,
+    cached_info: Option<ClickHouseTableInfo>,
+}
+
+impl ClickHouseSource {
+    pub fn new(client: ClickHouseHttpClient, pipeline_id: u32) -> Self {
+        Self {
+            client,
+            pipeline_id,
+            use_final: false,
+            hidden_cols: Vec::new(),
+            is_deleted_filter_col: None,
+            batch_size: 4096,
+            cached_info: None,
+        }
+    }
+
+    pub fn with_use_final(mut self, enabled: bool) -> Self { self.use_final = enabled; self }
+    pub fn with_batch_size(mut self, bs: usize) -> Self { self.batch_size = bs.max(1); self }
+    pub fn with_hidden_internal_cols(mut self, cols: Vec<String>, is_deleted_col: Option<String>) -> Self {
+        self.hidden_cols = cols;
+        self.is_deleted_filter_col = is_deleted_col;
+        self
+    }
+
+    fn load_info(&mut self, table: &TableId) -> Result<ClickHouseTableInfo, LakehouseError> {
+        if let Some(ref info) = self.cached_info {
+            if &info.table_id == table {
+                return Ok(info.clone());
+            }
+        }
+        let hidden_refs: Vec<&str> = self.hidden_cols.iter().map(String::as_str).collect();
+        let info = inspect_clickhouse_table(&mut self.client, &table.namespace, &table.name, &hidden_refs)?
+            .ok_or_else(|| LakehouseError::InvalidInput(format!("ClickHouse table '{table}' not found")))?;
+        self.cached_info = Some(info.clone());
+        Ok(info)
+    }
+
+    fn select_from_clause(&self, table: &TableId, engine: &str) -> String {
+        let base = format!("`{}`.`{}`", table.namespace.replace('`', "``"), table.name.replace('`', "``"));
+        let auto_final = self.use_final
+            || engine.contains("CollapsingMergeTree")
+            || engine.contains("ReplacingMergeTree");
+        if auto_final { format!("{base} FINAL") } else { base }
+    }
+
+    fn base_where_pred(&self) -> Option<String> {
+        self.is_deleted_filter_col
+            .as_ref()
+            .map(|c| format!("`{}` = 0", c.replace('`', "``")))
+    }
+
+    fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> String {
+        if pks.len() == 1 {
+            format!("`{}` {op} {}", pks[0].replace('`', "``"), vals[0])
+        } else {
+            let lhs = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+            let rhs = vals.join(", ");
+            format!("({lhs}) {op} ({rhs})")
+        }
+    }
+
+    fn format_sql_literal(raw: &str, dt: &DataType) -> String {
+        match dt {
+            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+            | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+            | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => raw.trim().to_string(),
+            _ => format!("'{}'", raw.replace('\\', "\\\\").replace('\'', "\\'")),
+        }
+    }
+}
+
+fn arrow_pk_cell_sql_literal(col: &dyn Array, row: usize) -> Result<String, ConnectorError> {
+    if col.is_null(row) {
+        return Ok("NULL".into());
+    }
+    Ok(match col.data_type() {
+        DataType::Int8 => col.as_any().downcast_ref::<Int8Array>().unwrap().value(row).to_string(),
+        DataType::Int16 => col.as_any().downcast_ref::<Int16Array>().unwrap().value(row).to_string(),
+        DataType::Int32 => col.as_any().downcast_ref::<Int32Array>().unwrap().value(row).to_string(),
+        DataType::Int64 => col.as_any().downcast_ref::<Int64Array>().unwrap().value(row).to_string(),
+        DataType::UInt8 => col.as_any().downcast_ref::<UInt8Array>().unwrap().value(row).to_string(),
+        DataType::UInt16 => col.as_any().downcast_ref::<UInt16Array>().unwrap().value(row).to_string(),
+        DataType::UInt32 => col.as_any().downcast_ref::<UInt32Array>().unwrap().value(row).to_string(),
+        DataType::UInt64 => col.as_any().downcast_ref::<UInt64Array>().unwrap().value(row).to_string(),
+        DataType::Utf8 => {
+            let s = col.as_any().downcast_ref::<StringArray>().unwrap().value(row);
+            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+        }
+        DataType::Utf8View => {
+            let s = col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row);
+            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+        }
+        other => return Err(ConnectorError::InvalidInput(format!("unsupported ClickHouse PK type {other:?}"))),
+    })
+}
+
+impl SourceMetadata for ClickHouseSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            supports_cdc: false,
+            supports_exported_snapshot: false,
+            emits_full_before_image: false,
+            emits_unchanged_large_cols: true,
+        }
+    }
+
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        let db = self.client.database().to_string();
+        let rows = self.client.query_tsv(&format!(
+            "SELECT database, name FROM system.tables WHERE database = '{}' AND NOT is_temporary ORDER BY name",
+            db.replace('\'', "\\'")
+        ))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let (Some(d), Some(n)) = (r.first(), r.get(1)) {
+                if let Some(ref ns_list) = filter.namespaces {
+                    if !ns_list.iter().any(|x| x == d) { continue; }
+                }
+                out.push(TableId::new(d, n));
+            }
+        }
+        Ok(out)
+    }
+
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        let info = self.load_info(table)?;
+        Ok(table_info_to_spec(&info))
+    }
+}
+
+impl SplitEnumerator for ClickHouseSource {
+    fn next_split(
+        &mut self,
+        spec: &TableSpec,
+        cursor: Option<&SplitCursor>,
+        target_rows: usize,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        let prev_state: Option<ChCursorState> = match cursor {
+            None => None,
+            Some(c) => Some(serde_json::from_slice(&c.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
+        };
+        if prev_state.as_ref().is_some_and(|s| s.exhausted) {
+            return Ok(None);
+        }
+        let info = self.load_info(&spec.id)?;
+        let pks = if !spec.pk_columns.is_empty() {
+            spec.pk_columns.clone()
+        } else {
+            info.pk_columns.clone()
+        };
+        if pks.is_empty() {
+            let payload = serde_json::to_vec(&ChSplitPayload { low_excl: None, high_incl: None, full_scan: true })
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            let next = serde_json::to_vec(&ChCursorState { last_pk: Vec::new(), exhausted: true })
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            return Ok(Some((SplitDesc { split_id: 0, payload }, SplitCursor(next))));
+        }
+
+        let pk_types: Vec<DataType> = pks
+            .iter()
+            .map(|k| spec.schema.field_with_name(k).map(|f| f.data_type().clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|e| ConnectorError::InvalidInput(format!("ClickHouse PK column missing: {e}")))?;
+
+        let from = self.select_from_clause(&spec.id, &info.engine);
+        let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+        let mut preds = Vec::new();
+        if let Some(bp) = self.base_where_pred() { preds.push(bp); }
+        let low_excl = prev_state.as_ref().map(|s| s.last_pk.clone());
+        if let Some(ref low) = low_excl {
+            preds.push(Self::format_pk_cmp(&pks, low, ">"));
+        }
+        let where_sql = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
+        let limit = target_rows.max(1);
+        // Keyset jump: fetch the boundary PK at `limit` rows without scanning full offsets
+        let bound_sql = format!(
+            "SELECT {pk_sel} FROM (SELECT {pk_sel} FROM {from} {where_sql} ORDER BY {pk_sel} LIMIT {limit}) \
+             ORDER BY {pk_sel} DESC LIMIT 1"
+        );
+        let rows = self.client.query_tsv(&bound_sql)?;
+        let Some(bound_row) = rows.first() else {
+            return Ok(None);
+        };
+        let high_lits: Vec<String> = bound_row
+            .iter()
+            .zip(&pk_types)
+            .map(|(raw, dt)| Self::format_sql_literal(raw, dt))
+            .collect();
+
+        // Check if any row exists beyond `high_lits`
+        let mut more_preds = Vec::new();
+        if let Some(bp) = self.base_where_pred() { more_preds.push(bp); }
+        more_preds.push(Self::format_pk_cmp(&pks, &high_lits, ">"));
+        let more_rows = self.client.query_tsv(&format!(
+            "SELECT 1 FROM {from} WHERE {} LIMIT 1",
+            more_preds.join(" AND ")
+        ))?;
+        let exhausted = more_rows.is_empty();
+        let split_id = deltaring_core::deterministic_hash64(high_lits.join(",").as_bytes());
+        let payload = serde_json::to_vec(&ChSplitPayload {
+            low_excl,
+            high_incl: Some(high_lits.clone()),
+            full_scan: false,
+        })
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let next = serde_json::to_vec(&ChCursorState { last_pk: high_lits, exhausted })
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        Ok(Some((SplitDesc { split_id, payload }, SplitCursor(next))))
+    }
+
+    fn incremental_high_water(&mut self, _: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
+        Ok(None)
+    }
+}
+
+impl SplitReader for ClickHouseSource {
+    fn read_split(
+        &mut self,
+        spec: &TableSpec,
+        split: &SplitDesc,
+    ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        let p: ChSplitPayload = serde_json::from_slice(&split.payload)
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let info = self.load_info(&spec.id)?;
+        let from = self.select_from_clause(&spec.id, &info.engine);
+        let cols_sql = spec
+            .schema
+            .fields()
+            .iter()
+            .map(|f| format!("`{}`", f.name().replace('`', "``")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let pks = if !spec.pk_columns.is_empty() { &spec.pk_columns } else { &info.pk_columns };
+        let mut preds = Vec::new();
+        if let Some(bp) = self.base_where_pred() { preds.push(bp); }
+        if !p.full_scan {
+            if let Some(ref low) = p.low_excl { preds.push(Self::format_pk_cmp(pks, low, ">")); }
+            if let Some(ref high) = p.high_incl { preds.push(Self::format_pk_cmp(pks, high, "<=")); }
+        }
+        let where_sql = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
+        let order_sql = if pks.is_empty() {
+            String::new()
+        } else {
+            let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+            format!("ORDER BY {pk_sel}")
+        };
+        let sql = format!("SELECT {cols_sql} FROM {from} {where_sql} {order_sql}");
+        let batches = self.client.query_arrow_stream(&sql)?;
+        let mut out = Vec::with_capacity(batches.len());
+        let mut seq = 1u32;
+        for rb in batches {
+            let env = FrameEnvelope::new_data(
+                self.pipeline_id, 1, 0, split.split_id.saturating_add(1), 0, seq, rb.num_rows() as u32,
+            );
+            seq = seq.saturating_add(1);
+            out.push(Ok(DeltaBatch::try_new(env, rb, None, None)?));
+        }
+        Ok(Box::new(out.into_iter()))
+    }
+
+    fn read_rows_by_pks(
+        &mut self,
+        spec: &TableSpec,
+        pk_batch: &RecordBatch,
+    ) -> Result<Option<Vec<DeltaBatch>>, ConnectorError> {
+        if pk_batch.num_rows() == 0 || spec.pk_columns.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let info = self.load_info(&spec.id)?;
+        let from = self.select_from_clause(&spec.id, &info.engine);
+        let cols_sql = spec.schema.fields().iter().map(|f| format!("`{}`", f.name().replace('`', "``"))).collect::<Vec<_>>().join(", ");
+        let mut tuples = Vec::with_capacity(pk_batch.num_rows());
+        for r in 0..pk_batch.num_rows() {
+            let vals: Vec<String> = (0..pk_batch.num_columns())
+                .map(|c| arrow_pk_cell_sql_literal(pk_batch.column(c).as_ref(), r))
+                .collect::<Result<_, _>>()?;
+            tuples.push(if vals.len() == 1 { vals[0].clone() } else { format!("({})", vals.join(", ")) });
+        }
+        let lhs = if spec.pk_columns.len() == 1 {
+            format!("`{}`", spec.pk_columns[0].replace('`', "``"))
+        } else {
+            format!("({})", spec.pk_columns.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", "))
+        };
+        let mut preds = vec![format!("{lhs} IN ({})", tuples.join(", "))];
+        if let Some(bp) = self.base_where_pred() { preds.push(bp); }
+        let sql = format!("SELECT {cols_sql} FROM {from} WHERE {}", preds.join(" AND "));
+        let batches = self.client.query_arrow_stream(&sql)?;
+        let mut out = Vec::with_capacity(batches.len());
+        for (i, rb) in batches.into_iter().enumerate() {
+            let env = FrameEnvelope::new_data(self.pipeline_id, 1, 0, 1, 0, (i + 1) as u32, rb.num_rows() as u32);
+            out.push(DeltaBatch::try_new(env, rb, None, None)?);
+        }
+        Ok(Some(out))
+    }
+}

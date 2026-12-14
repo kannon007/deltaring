@@ -39,3 +39,13 @@ enum PartitionStrategy {
   PARTITION_STRATEGY_VNODE_HASH = 2;
   PARTITION_STRATEGY_BROADCAST = 3;
 }
+
+// Self-contained precompiled edge job bundle (`deltaring compile <job.yaml> -o <job.pb>`).
+// Framed on disk with 4-byte magic prefix "DRJ1" so it never collides with raw PipelineTopology bytes.
+// Secrets (`${ENV:VAR}`) remain strictly UNEXPANDED inside `job_spec_json`.
+message CompiledJob {
+  uint32 format_version = 1;
+  bytes job_spec_json = 2;
+  optional PipelineTopology topology = 3;
+  optional bytes wasm_module = 4;
+}

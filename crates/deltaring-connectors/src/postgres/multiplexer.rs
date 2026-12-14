@@ -364,6 +364,12 @@ impl MultiTableWalMultiplexer {
                 self.last_watermark_ts = self.last_watermark_ts.max(pg_ts_us_to_unix_us(commit_ts_us));
                 Ok(frames)
             }
+            PgOutputMessage::StreamStart { .. }
+            | PgOutputMessage::StreamStop
+            | PgOutputMessage::StreamCommit { .. }
+            | PgOutputMessage::StreamAbort { .. } => Err(PgWalError::Protocol(
+                "pgoutput v2 streaming messages require PgMultiplexedCdcStream".into(),
+            )),
         }
     }
 

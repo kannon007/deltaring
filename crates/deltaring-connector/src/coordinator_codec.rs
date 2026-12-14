@@ -22,6 +22,12 @@ const TAG_VOQ_DATA: u8 = 10;
 const TAG_VOQ_TRUNCATE: u8 = 11;
 const TAG_VOQ_SCHEMA_CHANGED: u8 = 12;
 
+pub(crate) struct StagedTxnItem {
+    pub(crate) subxid: Option<u64>,
+    pub(crate) approx_bytes: usize,
+    pub(crate) op: StagedTxnOp,
+}
+
 pub(crate) enum StagedTxnOp {
     Data {
         table: TableId,
@@ -349,4 +355,39 @@ pub(crate) fn decode_staged_txn_op(raw: &[u8]) -> Result<StagedTxnOp, ConnectorE
         }
         other => Err(ConnectorError::Protocol(format!("unknown spilled txn op tag {other}"))),
     }
+}
+
+pub(crate) fn encode_staged_txn_item(
+    subxid: Option<u64>,
+    op: &StagedTxnOp,
+) -> Result<Vec<u8>, ConnectorError> {
+    let body = encode_staged_txn_op(op)?;
+    let mut out = Vec::with_capacity(9 + body.len());
+    match subxid {
+        Some(s) => {
+            out.push(1);
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub(crate) fn decode_staged_txn_item(raw: &[u8]) -> Result<(Option<u64>, StagedTxnOp), ConnectorError> {
+    let Some((&flag, rest)) = raw.split_first() else {
+        return Err(ConnectorError::Protocol("empty spilled txn item".into()));
+    };
+    let (subxid, tail) = match flag {
+        0 => (None, rest),
+        1 => {
+            if rest.len() < 8 {
+                return Err(ConnectorError::Protocol("truncated spilled subxid".into()));
+            }
+            let s = u64::from_le_bytes(rest[..8].try_into().expect("8B"));
+            (Some(s), &rest[8..])
+        }
+        other => return Err(ConnectorError::Protocol(format!("invalid spilled subxid flag {other}"))),
+    };
+    Ok((subxid, decode_staged_txn_op(tail)?))
 }

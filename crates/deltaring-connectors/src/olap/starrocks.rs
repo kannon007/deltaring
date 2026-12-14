@@ -278,13 +278,17 @@ impl<T: StarRocksTransport> StarRocks2PcCommitter<T> {
         self.transport.abort(&label, txn_id)
     }
 
-    fn abort_or_force_reset(&mut self) {
-        if self.abort().is_err() {
-            self.state = StarRocksTxnState::Aborted;
-            self.active_txn_id = None;
-            self.active_label = None;
-            self.active_epoch_id = None;
-            self.active_rows_loaded = 0;
+    fn abort_or_force_reset(&mut self, primary: LakehouseError) -> LakehouseError {
+        match self.abort() {
+            Ok(()) => primary,
+            Err(abort_err) => {
+                self.state = StarRocksTxnState::Aborted;
+                self.active_txn_id = None;
+                self.active_label = None;
+                self.active_epoch_id = None;
+                self.active_rows_loaded = 0;
+                LakehouseError::Transport(format!("{primary}; StarRocks abort failed: {abort_err}"))
+            }
         }
     }
 
@@ -339,13 +343,11 @@ impl<T: StarRocksTransport> StarRocks2PcCommitter<T> {
 
         for batch in batches.iter().filter(|b| b.num_rows() > 0) {
             if let Err(e) = self.load_batch(batch) {
-                self.abort_or_force_reset();
-                return Err(e);
+                return Err(self.abort_or_force_reset(e));
             }
         }
         if let Err(e) = self.pre_commit() {
-            self.abort_or_force_reset();
-            return Err(e);
+            return Err(self.abort_or_force_reset(e));
         }
         self.commit()?;
 

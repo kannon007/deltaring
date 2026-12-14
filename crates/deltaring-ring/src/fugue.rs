@@ -105,12 +105,26 @@ fn active_slot_count(rt: &DeterministicRingRuntime, vnode_id: u16) -> u16 {
 
 type ModeBMutation<'a> = (&'a [u8], Option<&'a [u8]>);
 
+const FUGUE_SCAN_PAGE_ITEMS: usize = 256;
+const FUGUE_SCAN_PAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_FUGUE_PRECOPY_MODE_B_BYTES: usize = 64 * 1024 * 1024;
+
 fn tombstone_vnode_mode_b(store: &dyn StateStore, vnode_id: u16, slots: u16) -> Result<(), CoreError> {
     for slot_id in 0..slots {
-        let pairs = store.prefix_scan(vnode_id, slot_id, b"")?;
-        if !pairs.is_empty() {
+        loop {
+            let page = store.scan_prefix_page(
+                vnode_id,
+                slot_id,
+                b"",
+                None,
+                FUGUE_SCAN_PAGE_ITEMS,
+                FUGUE_SCAN_PAGE_BYTES,
+            )?;
+            if page.items.is_empty() {
+                break;
+            }
             let tombstones: Vec<ModeBMutation<'_>> =
-                pairs.iter().map(|(k, _)| (k.as_slice(), None)).collect();
+                page.items.iter().map(|(k, _)| (k.as_slice(), None)).collect();
             store.write_batch(vnode_id, slot_id, &tombstones)?;
         }
     }
@@ -202,10 +216,32 @@ impl FugueMigrationCoordinator {
         };
 
         let mut mode_b_entries = Vec::new();
+        let mut mode_b_bytes = 0usize;
         if let Some(store) = source_rt.state_shards.mode_b() {
             for slot_id in 0..active_slot_count(source_rt, vnode_id) {
-                for (key, value) in store.prefix_scan(vnode_id, slot_id, b"")? {
-                    mode_b_entries.push(ModeBEntry { vnode_id, slot_id, key, value });
+                let mut cursor: Option<Vec<u8>> = None;
+                loop {
+                    let page = store.scan_prefix_page(
+                        vnode_id,
+                        slot_id,
+                        b"",
+                        cursor.as_deref(),
+                        FUGUE_SCAN_PAGE_ITEMS,
+                        FUGUE_SCAN_PAGE_BYTES,
+                    )?;
+                    for (key, value) in page.items {
+                        mode_b_bytes = mode_b_bytes.saturating_add(key.len()).saturating_add(value.len());
+                        if mode_b_bytes > MAX_FUGUE_PRECOPY_MODE_B_BYTES {
+                            return Err(CoreError::StateStore(format!(
+                                "Fugue precopy Mode-B state for vnode {vnode_id} exceeds {MAX_FUGUE_PRECOPY_MODE_B_BYTES}B budget"
+                            )));
+                        }
+                        mode_b_entries.push(ModeBEntry { vnode_id, slot_id, key, value });
+                    }
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
+                    }
                 }
             }
         }

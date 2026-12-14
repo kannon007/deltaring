@@ -8,7 +8,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, NullArray, StringViewArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int64Array,
+    NullArray, StringViewArray, TimestampMicrosecondArray,
 };
 use arrow_schema::DataType;
 use deltaring_core::dlq::merge_dlq_masks;
@@ -132,6 +133,28 @@ fn eval_node(expr: &DlqSafeExpr, batch: &DeltaBatch) -> Result<EvalOut, PlanErro
             let src = eval_node(inner, batch)?;
             eval_cast(src, *target, batch)
         }
+        DlqSafeExpr::Case { when_then, else_expr } => {
+            let mut branches = Vec::with_capacity(when_then.len());
+            for (w, t) in when_then {
+                branches.push((eval_node(w, batch)?, eval_node(t, batch)?));
+            }
+            let else_out = else_expr.as_deref().map(|e| eval_node(e, batch)).transpose()?;
+            crate::expr_nested::eval_case(branches, else_out, rows)
+        }
+        DlqSafeExpr::Coalesce(items) => {
+            let mut evals = Vec::with_capacity(items.len());
+            for item in items {
+                evals.push(eval_node(item, batch)?);
+            }
+            crate::expr_nested::eval_coalesce(evals, rows)
+        }
+        DlqSafeExpr::ScalarFn { func, args } => {
+            let mut evals = Vec::with_capacity(args.len());
+            for a in args {
+                evals.push(eval_node(a, batch)?);
+            }
+            crate::expr_funcs::eval_scalar_func(*func, evals, batch)
+        }
         DlqSafeExpr::Binary { left, op, right } => {
             let l = eval_node(left, batch)?;
             let r = eval_node(right, batch)?;
@@ -171,6 +194,14 @@ fn eval_literal(
                 Arc::new(Float64Array::from(vec![*v; rows]))
             }
         }
+        LiteralValue::Decimal128 { value, precision, scale } => {
+            let arr = Decimal128Array::from(vec![*value; rows])
+                .with_precision_and_scale(*precision, *scale)
+                .map_err(|e| PlanError::ExprEval(e.to_string()))?;
+            Arc::new(arr)
+        }
+        LiteralValue::Date32(d) => Arc::new(Date32Array::from(vec![*d; rows])),
+        LiteralValue::TimestampMicros(us) => Arc::new(TimestampMicrosecondArray::from(vec![*us; rows])),
         LiteralValue::Utf8(s) => Arc::new(StringViewArray::from(vec![s.as_str(); rows])),
     };
     Ok(EvalOut { array, faults })

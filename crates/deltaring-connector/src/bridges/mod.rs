@@ -2,6 +2,7 @@
 //! Sidecars (`ipc_sidecar`).
 
 pub mod adbc_bridge;
+pub mod adbc_session;
 pub mod ipc_sidecar;
 pub mod sidecar_bridge;
 pub mod sidecar_rpc;
@@ -10,6 +11,11 @@ pub mod sidecar_transport;
 pub use adbc_bridge::{
     AdbcBatchIngress, AdbcBatchSink, AdbcPortConfig, AdbcPortError, AdbcSqlBridge, DmlKind,
     RdbmsDialect,
+};
+pub use adbc_session::{
+    validate_adbc_isolation_level, validate_adbc_timezone, AdbcIsolationMode, AdbcSessionConfig,
+    DEFAULT_ADBC_LOB_CHUNK_BYTES, DEFAULT_ADBC_MAX_LOB_BYTES, DEFAULT_ADBC_STMT_CACHE_CAP,
+    DEFAULT_ADBC_TIMEZONE,
 };
 pub use ipc_sidecar::{
     decode_batch_from_aux, encode_batch_aux, EncodedBatchAux, SidecarAck, SidecarError,
@@ -23,5 +29,8 @@ pub use sidecar_rpc::{
     SidecarTimeUnitWire, SidecarWriteKind,
 };
 pub use sidecar_transport::{
-    ChildProcessSidecarTransport, SidecarSpawner, SidecarTransport, StreamSidecarTransport,
+    build_command_spawner, default_sidecar_env_allowlist, ChildProcessSidecarTransport,
+    SidecarLimits, SidecarSpawner, SidecarTransport, StreamSidecarTransport,
+    DEFAULT_SIDECAR_MAX_MEMORY_BYTES, DEFAULT_SIDECAR_MAX_RESPAWNS,
+    DEFAULT_SIDECAR_MAX_STDERR_BYTES, DEFAULT_SIDECAR_RPC_TIMEOUT,
 };

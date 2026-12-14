@@ -477,7 +477,7 @@ fn stream_batch_64_vs_16384_bit_exact_determinism() {
         );
         rt.step_frame(barrier).expect("epoch barrier");
         let parquet = rt.export_committed_parquet().expect("parquet");
-        (rt.sealed_ledgers, parquet)
+        (rt.sealed_ledgers().to_vec(), parquet)
     };
 
     let (ledgers_64, parquet_64) = run_with_batch_size(64);
@@ -709,9 +709,9 @@ fn null_pk_dlq_isolation_and_iron_ledger_conservation() {
         orders_schema(true),
     );
     rt.step_frame(barrier).expect("iron ledger barrier");
-    assert_eq!(rt.sealed_ledgers.len(), 1);
-    rt.sealed_ledgers[0].verify().expect("iron ledger conserved");
-    let dlq_rows: usize = rt.aux_dlq_batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(rt.sealed_ledgers().len(), 1);
+    rt.sealed_ledgers()[0].verify().expect("iron ledger conserved");
+    let dlq_rows: usize = rt.aux_dlq_batches().iter().map(|b| b.num_rows()).sum();
     assert_eq!(dlq_rows, 7);
 }
 

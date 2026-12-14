@@ -556,7 +556,7 @@ fn real_apache_kafka_broker_produce_fetch_dlq_iron_ledger_and_crash_replay() {
     rt.step_frame(barrier).expect("barrier");
 
     // Verify Four Iron Ledgers balanced: 3 source = 2 valid + 1 NULL-key DLQ!
-    let ledger = rt.sealed_ledgers[0];
+    let ledger = rt.sealed_ledgers()[0];
     ledger.verify().expect("iron ledger must balance");
     assert_eq!(ledger.source_rows, 3);
     assert_eq!(ledger.sink_committed_rows, 2);

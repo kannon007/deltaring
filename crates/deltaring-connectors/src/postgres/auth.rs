@@ -1,0 +1,225 @@
+//! Shared Pure Safe-Rust PostgreSQL v3 Startup Authentication (`postgres::auth`).
+//!
+//! Implements zero-C-crypto `AuthenticationOk (0)`, `Cleartext (3)`, `MD5 (5)`, and
+//! `SASL / SCRAM-SHA-256 (10/11/12)` shared by both [`crate::postgres::PgQueryClient`] and
+//! [`crate::postgres::PgReplicationClient`].
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+
+use crate::auth_crypto::{hex_lower, md5_digest};
+use crate::pg_wal::wire::PgWalError;
+use crate::scram::ScramSha256Client;
+
+const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024 * 1024;
+
+/// Computes PostgreSQL `md5` wire password response:
+/// `"md5" || hex(md5(hex(md5(password || user)) || salt))`.
+pub(crate) fn compute_pg_md5_password(user: &str, password: &str, salt: &[u8; 4]) -> String {
+    let mut inner_in = Vec::with_capacity(password.len() + user.len());
+    inner_in.extend_from_slice(password.as_bytes());
+    inner_in.extend_from_slice(user.as_bytes());
+    let inner_hex = hex_lower(&md5_digest(&inner_in));
+
+    let mut outer_in = Vec::with_capacity(inner_hex.len() + 4);
+    outer_in.extend_from_slice(inner_hex.as_bytes());
+    outer_in.extend_from_slice(salt);
+    let outer_hex = hex_lower(&md5_digest(&outer_in));
+    format!("md5{outer_hex}")
+}
+
+/// Drives the PostgreSQL v3 startup handshake (`'R'`, `'S'`, `'K'`, `'N'`, `'E'`, `'Z'`) through
+/// `ReadyForQuery` (`'Z'`) directly on `stream`, returning the backend `tx_status` byte.
+pub(crate) fn run_pg_startup_auth(
+    stream: &mut TcpStream,
+    user: &str,
+    auth_credential: Option<&str>,
+) -> Result<u8, PgWalError> {
+    let mut scram_client: Option<ScramSha256Client> = None;
+    loop {
+        let (tag, body) = read_startup_frame(stream)?;
+        match tag {
+            b'R' => {
+                if body.len() < 4 {
+                    return Err(PgWalError::Protocol("truncated Authentication frame".into()));
+                }
+                let code = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                match code {
+                    0 => {
+                        if let Some(ref sc) = scram_client {
+                            if !sc.is_verified() {
+                                return Err(PgWalError::Protocol(
+                                    "PostgreSQL sent AuthenticationOk before SCRAM ServerFinal verification".into(),
+                                ));
+                            }
+                        }
+                    }
+                    3 => {
+                        let cred = auth_credential.ok_or_else(|| {
+                            PgWalError::Protocol("server requested cleartext auth but none configured".into())
+                        })?;
+                        let mut payload = Vec::with_capacity(cred.len() + 1);
+                        payload.extend_from_slice(cred.as_bytes());
+                        payload.push(0);
+                        send_startup_frame(stream, b'p', &payload)?;
+                    }
+                    5 => {
+                        if body.len() < 8 {
+                            return Err(PgWalError::Protocol("truncated MD5 salt in AuthenticationMD5Password".into()));
+                        }
+                        let cred = auth_credential.ok_or_else(|| {
+                            PgWalError::Protocol("server requested MD5 auth but no password configured".into())
+                        })?;
+                        let salt: [u8; 4] = [body[4], body[5], body[6], body[7]];
+                        let md5_pw = compute_pg_md5_password(user, cred, &salt);
+                        let mut payload = Vec::with_capacity(md5_pw.len() + 1);
+                        payload.extend_from_slice(md5_pw.as_bytes());
+                        payload.push(0);
+                        send_startup_frame(stream, b'p', &payload)?;
+                    }
+                    10 => {
+                        let mechs = parse_sasl_mechanisms(&body[4..]);
+                        if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
+                            return Err(PgWalError::Protocol(format!(
+                                "PostgreSQL SASL offered {:?}, but only SCRAM-SHA-256 is supported",
+                                mechs
+                            )));
+                        }
+                        let cred = auth_credential.ok_or_else(|| {
+                            PgWalError::Protocol("server requested SCRAM-SHA-256 auth but no password configured".into())
+                        })?;
+                        let client = ScramSha256Client::new(user, cred)
+                            .map_err(|e| PgWalError::Protocol(format!("SCRAM-SHA-256 init failed: {e}")))?;
+                        let initial = client.client_first_message();
+                        let init_bytes = initial.as_bytes();
+                        let mut payload = Vec::with_capacity("SCRAM-SHA-256".len() + 1 + 4 + init_bytes.len());
+                        payload.extend_from_slice(b"SCRAM-SHA-256\0");
+                        payload.extend_from_slice(&(init_bytes.len() as i32).to_be_bytes());
+                        payload.extend_from_slice(init_bytes);
+                        scram_client = Some(client);
+                        send_startup_frame(stream, b'p', &payload)?;
+                    }
+                    11 => {
+                        let srv_first = std::str::from_utf8(&body[4..])
+                            .map_err(PgWalError::InvalidUtf8)?;
+                        let client = scram_client.as_mut().ok_or_else(|| {
+                            PgWalError::Protocol("unexpected AuthenticationSASLContinue without SASL init".into())
+                        })?;
+                        let client_final = client
+                            .process_server_first(srv_first)
+                            .map_err(|e| PgWalError::Protocol(format!("SCRAM-SHA-256 continue failed: {e}")))?;
+                        send_startup_frame(stream, b'p', client_final.as_bytes())?;
+                    }
+                    12 => {
+                        let srv_final = std::str::from_utf8(&body[4..])
+                            .map_err(PgWalError::InvalidUtf8)?;
+                        let client = scram_client.as_mut().ok_or_else(|| {
+                            PgWalError::Protocol("unexpected AuthenticationSASLFinal without SASL init".into())
+                        })?;
+                        client
+                            .verify_server_final(srv_final)
+                            .map_err(|e| PgWalError::Protocol(format!("SCRAM-SHA-256 final verify failed: {e}")))?;
+                    }
+                    other => {
+                        return Err(PgWalError::Protocol(format!(
+                            "unsupported PostgreSQL auth method {other} (supports trust=0, cleartext=3, md5=5, scram-sha-256=10/11/12)"
+                        )));
+                    }
+                }
+            }
+            b'S' | b'K' | b'N' => {}
+            b'E' => {
+                return Err(PgWalError::Protocol(format!(
+                    "PostgreSQL startup error: {}",
+                    parse_pg_error_fields(&body)
+                )));
+            }
+            b'Z' => return Ok(body.first().copied().unwrap_or(b'I')),
+            other => {
+                return Err(PgWalError::Protocol(format!(
+                    "unexpected backend tag 0x{other:02x} during startup"
+                )));
+            }
+        }
+    }
+}
+
+fn read_startup_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), PgWalError> {
+    let mut hdr = [0u8; 5];
+    stream
+        .read_exact(&mut hdr)
+        .map_err(|e| PgWalError::Protocol(format!("TCP read startup header failed: {e}")))?;
+    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]);
+    if len < 4 {
+        return Err(PgWalError::Protocol(format!("invalid PostgreSQL startup frame length {len}")));
+    }
+    let body_len = (len as usize) - 4;
+    if body_len > MAX_AUTH_FRAME_BYTES {
+        return Err(PgWalError::Protocol(format!("PostgreSQL startup frame {body_len}B exceeds limit")));
+    }
+    let mut body = vec![0u8; body_len];
+    if body_len > 0 {
+        stream
+            .read_exact(&mut body)
+            .map_err(|e| PgWalError::Protocol(format!("TCP read startup body failed: {e}")))?;
+    }
+    Ok((hdr[0], body))
+}
+
+fn send_startup_frame(stream: &mut TcpStream, tag: u8, payload: &[u8]) -> Result<(), PgWalError> {
+    let len = i32::try_from(payload.len() + 4)
+        .map_err(|_| PgWalError::Protocol("frontend auth frame too large".into()))?;
+    let mut frame = Vec::with_capacity(1 + len as usize);
+    frame.push(tag);
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    stream
+        .write_all(&frame)
+        .and_then(|()| stream.flush())
+        .map_err(|e| PgWalError::Protocol(format!("TCP write auth frame failed: {e}")))
+}
+
+fn parse_sasl_mechanisms(raw: &[u8]) -> Vec<String> {
+    raw.split(|&b| b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect()
+}
+
+pub(crate) fn parse_pg_error_fields(body: &[u8]) -> String {
+    let (mut parts, mut i) = (Vec::new(), 0usize);
+    while i < body.len() {
+        let code = body[i];
+        i += 1;
+        if code == 0 {
+            break;
+        }
+        let start = i;
+        while i < body.len() && body[i] != 0 {
+            i += 1;
+        }
+        if matches!(code, b'S' | b'C' | b'M' | b'D') {
+            parts.push(format!("{}={}", code as char, String::from_utf8_lossy(&body[start..i])));
+        }
+        if i < body.len() {
+            i += 1;
+        }
+    }
+    if parts.is_empty() { "unknown error".into() } else { parts.join(", ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pg_md5_password_matches_postgresql_spec() {
+        // Known PG MD5 composition: "md5" || hex(md5(hex(md5(password || user)) || salt))
+        let inner = hex_lower(&md5_digest(b"secretpostgres"));
+        assert_eq!(inner, "53f48b7c4b76a86ce72276c5755f217d");
+        let got = compute_pg_md5_password("postgres", "secret", &[0x01, 0x02, 0x03, 0x04]);
+        let mut expected_in = inner.into_bytes();
+        expected_in.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(got, format!("md5{}", hex_lower(&md5_digest(&expected_in))));
+    }
+}

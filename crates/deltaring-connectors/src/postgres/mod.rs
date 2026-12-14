@@ -2,15 +2,21 @@
 //! and DBLog watermark bridge (`deltaring-connectors::postgres`).
 
 pub mod adapter;
+mod adapter_keyless;
+mod auth;
 pub mod auto_reg;
 pub mod bridge;
 pub mod catalog;
+pub mod cdc_stream;
+mod cdc_stream_dml;
+pub mod cdc_stream_meta;
 pub mod client;
 mod commit_tx;
 mod egress_queue;
 pub mod multiplexer;
 pub mod pg_types;
 pub mod pgoutput;
+mod pgoutput_encode;
 pub mod query_wire;
 pub mod sink;
 pub mod sink_copy;
@@ -27,10 +33,12 @@ pub use adapter::{PgCatalogSplitAdapter, PgSplitBound, PgSplitCursor};
 pub use auto_reg::AutoRegisterPolicy;
 pub use bridge::{PgWalDbLogBridge, PgWalStepOutput};
 pub use catalog::{
-    discover_database_tables, discover_single_pg_table, fetch_table_batches_offline,
-    fetch_table_deltaring_batches_offline, query_to_record_batch, DiscoveredPgTable,
-    PG_COL_FLAG_KEY, PG_COL_FLAG_NOT_NULL,
+    discover_database_tables, discover_database_tables_with_options, discover_single_pg_table,
+    fetch_table_batches_offline, fetch_table_deltaring_batches_offline, query_to_record_batch,
+    DiscoveredPgTable, PG_COL_FLAG_KEY, PG_COL_FLAG_NOT_NULL,
 };
+pub use cdc_stream::PgMultiplexedCdcStream;
+pub use cdc_stream_meta::HEARTBEAT_MESSAGE_PREFIX;
 pub use client::{
     format_pg_lsn, parse_pg_lsn, IdentifySystemInfo, PgReplicationClient, PgReplicationClientConfig,
 };
@@ -42,9 +50,10 @@ pub use pg_types::{
     US_PER_DAY,
 };
 pub use pgoutput::{
-    decode_pgoutput, encode_dblog_watermark, encode_pgoutput, encode_table_dblog_watermark,
-    parse_dblog_watermark, parse_dblog_watermark_scoped, OldTuple, PgColumn, PgOutputMessage,
-    PgRelation, ScopedWatermark, TupleField, DBLOG_WATERMARK_PREFIX,
+    decode_pgoutput, decode_pgoutput_v2, encode_dblog_watermark, encode_pgoutput,
+    encode_pgoutput_v2, encode_table_dblog_watermark, parse_dblog_watermark,
+    parse_dblog_watermark_scoped, OldTuple, PgColumn, PgOutputMessage, PgRelation, ScopedWatermark,
+    TupleField, DBLOG_WATERMARK_PREFIX,
 };
 pub use query_wire::{PgQueryClient, PgQueryColumn, PgQueryResult};
 pub use sink::{PgCommitMode, PgSqlExecutor, PgTransactionalSink};

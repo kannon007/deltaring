@@ -147,7 +147,7 @@ fn run_interpreted_weighted(
     runtime.step_frame(barrier).expect("epoch barrier");
 
     let parquet_bytes = runtime.export_committed_parquet().expect("parquet bytes");
-    (parquet_bytes, runtime.sealed_ledgers[0])
+    (parquet_bytes, runtime.sealed_ledgers()[0])
 }
 
 fn run_interpreted(
@@ -338,7 +338,7 @@ fn run_mode(input: &RecordBatch, chunk_rows: usize, out_dir: &PathBuf, tag: &str
     runtime.step_frame(barrier).expect("epoch barrier");
 
     let pq = runtime.export_committed_parquet().expect("parquet");
-    let ledger = runtime.sealed_ledgers[0];
+    let ledger = runtime.sealed_ledgers()[0];
     fs::write(out_dir.join(format!("{{tag}}.parquet")), pq).expect("write parquet");
     let ledger_line = format!(
         "{{}},{{}},{{}},{{}},{{}},{{}}",
@@ -698,7 +698,7 @@ fn run_mode(input: &RecordBatch, weights: &[i32], chunk_rows: usize, out_dir: &P
     ).expect("barrier");
     runtime.step_frame(barrier).expect("barrier");
     let pq = runtime.export_committed_parquet().expect("parquet");
-    let l = runtime.sealed_ledgers[0];
+    let l = runtime.sealed_ledgers()[0];
     fs::write(out_dir.join(format!("{tag}.parquet")), pq).expect("write parquet");
     fs::write(out_dir.join(format!("{tag}.ledger")), format!("{},{},{},{},{},{}", l.epoch_id, l.source_rows, l.synthesized_rows, l.sink_committed_rows, l.filtered_rows, l.aux_dlq_rows)).expect("write ledger");
 }

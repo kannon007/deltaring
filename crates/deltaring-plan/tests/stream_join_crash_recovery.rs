@@ -57,6 +57,10 @@ fn build_dual_mode_runtime(fjall: Arc<FjallStateStore>) -> DeterministicRingRunt
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 16_384,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     };
     let win_cfg = EventTimeWindowConfig {
         key_columns: vec!["symbol".into()],
@@ -69,6 +73,8 @@ fn build_dual_mode_runtime(fjall: Arc<FjallStateStore>) -> DeterministicRingRunt
             WindowAggKind::Min,
             WindowAggKind::Max,
         ],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let mut rt = DeterministicRingRuntime::new(
         None,
@@ -376,19 +382,19 @@ fn killer_1_dual_mode_fjall_40_epochs_multi_crash_and_double_recovery_bit_exact(
 
     // 3. Assert 100% byte-for-byte equivalence across Parquet, Ledgers, Mode-A, and Mode-B!
     let pq_ref = coord_ref
-        .export_all_committed_parquet(&rt_ref.committed_batches)
+        .export_all_committed_parquet(rt_ref.committed_batches())
         .expect("pq ref");
     let pq_rec = coord_rec
-        .export_all_committed_parquet(&rt_rec.committed_batches)
+        .export_all_committed_parquet(rt_rec.committed_batches())
         .expect("pq rec");
     assert_eq!(pq_ref, pq_rec, "committed Parquet bytes must match 100% byte-for-byte");
     assert!(!pq_ref.is_empty());
 
     assert_eq!(
-        rt_ref.sealed_ledgers, rt_rec.sealed_ledgers,
+        rt_ref.sealed_ledgers(), rt_rec.sealed_ledgers(),
         "sealed_ledgers must match 100%"
     );
-    assert_eq!(rt_ref.sealed_ledgers.len(), TOTAL_EPOCHS as usize);
+    assert_eq!(rt_ref.sealed_ledgers().len(), TOTAL_EPOCHS as usize);
 
     for g in 0..SNAPSHOT_GROUPS {
         let a_ref = rt_ref
@@ -447,6 +453,9 @@ fn killer_2_pg_wal_default_backfill_then_updates_and_deletes_emit_true_retractio
         key_columns: vec!["id".into()],
         value_columns: vec!["symbol".into(), "price".into(), "volume".into()],
         weight_column: None,
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
     let mut rt = DeterministicRingRuntime::new(
         None,
@@ -592,8 +601,8 @@ fn killer_2_pg_wal_default_backfill_then_updates_and_deletes_emit_true_retractio
     );
     rt.step_frame(barrier).expect("barrier");
 
-    assert_eq!(rt.sealed_ledgers.len(), 1);
-    let ledger = rt.sealed_ledgers[0];
+    assert_eq!(rt.sealed_ledgers().len(), 1);
+    let ledger = rt.sealed_ledgers()[0];
     ledger.verify().expect("EpochIronLedger must be 100% balanced");
     assert!(
         ledger.synthesized_rows >= 1,
@@ -602,7 +611,7 @@ fn killer_2_pg_wal_default_backfill_then_updates_and_deletes_emit_true_retractio
     );
 
     let mut observed: Vec<(String, f64)> = Vec::new();
-    for b in &rt.committed_batches {
+    for b in rt.committed_batches() {
         let sym_col = b
             .column_by_name("symbol")
             .expect("symbol")

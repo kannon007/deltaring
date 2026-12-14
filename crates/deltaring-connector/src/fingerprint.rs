@@ -8,146 +8,20 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, Date64Array, Decimal128Array, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch,
-    StringViewArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
-    UInt8Array,
-};
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_row::{RowConverter, SortField};
-use arrow_schema::{DataType, Field, SchemaRef, TimeUnit};
+use arrow_schema::SchemaRef;
 use deltaring_core::{
     deterministic_hash64, normalize_schema_to_views, normalize_to_views,
     split_valid_and_dlq_with_weights, DeltaBatch,
 };
 use deltaring_state::StateStore;
 
-use crate::model::{extract_logical_type, ConnectorError, LogicalType};
+use crate::fingerprint_canon::{canonical_fingerprint_type, canonicalize_hash_column};
+use crate::model::ConnectorError;
 
-fn canonicalize_decimal_str(raw: &str) -> String {
-    let s = raw.trim();
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let (int_p, frac_p) = match body.split_once('.') {
-        Some((i, f)) => (i.trim_start_matches('0'), f.trim_end_matches('0')),
-        None => (body.trim_start_matches('0'), ""),
-    };
-    let norm_int = if int_p.is_empty() { "0" } else { int_p };
-    if norm_int == "0" && frac_p.is_empty() {
-        return "0".into();
-    }
-    let sign = if neg { "-" } else { "" };
-    if frac_p.is_empty() {
-        format!("{sign}{norm_int}")
-    } else {
-        format!("{sign}{norm_int}.{frac_p}")
-    }
-}
-
-fn format_decimal128_canonical(val: i128, scale: i8) -> String {
-    if val == 0 { return "0".into(); }
-    let neg = if val < 0 { "-" } else { "" };
-    let digits = val.unsigned_abs().to_string();
-    if scale <= 0 {
-        return format!("{neg}{digits}{}", "0".repeat(scale.unsigned_abs() as usize));
-    }
-    let sc = scale as usize;
-    let raw = if digits.len() <= sc {
-        format!("{neg}0.{}{digits}", "0".repeat(sc - digits.len()))
-    } else {
-        let split = digits.len() - sc;
-        format!("{neg}{}.{}", &digits[..split], &digits[split..])
-    };
-    canonicalize_decimal_str(&raw)
-}
-
-fn canonical_fingerprint_type(field: &Field) -> DataType {
-    match field.data_type() {
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-        | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-        | DataType::Decimal128(_, _) => DataType::Utf8View,
-        DataType::Float32 | DataType::Float64 => DataType::Float64,
-        DataType::Date64 | DataType::Timestamp(_, _)
-        | DataType::Time32(_) | DataType::Time64(_) => DataType::Int64,
-        DataType::FixedSizeBinary(_) => DataType::BinaryView,
-        other => other.clone(),
-    }
-}
-
-fn canonicalize_hash_column(col: &ArrayRef, field: &Field) -> ArrayRef {
-    let n = col.len();
-    match col.data_type() {
-        DataType::Int8 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<Int8Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::Int16 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<Int16Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::Int32 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<Int32Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::Int64 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<Int64Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::UInt8 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<UInt8Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::UInt16 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<UInt16Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::UInt32 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<UInt32Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::UInt64 => Arc::new((0..n).map(|i| (!col.is_null(i)).then(|| col.as_any().downcast_ref::<UInt64Array>().unwrap().value(i).to_string())).collect::<StringViewArray>()),
-        DataType::Decimal128(_, s) => {
-            let arr = col.as_any().downcast_ref::<Decimal128Array>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| format_decimal128_canonical(arr.value(i), *s))).collect::<StringViewArray>())
-        }
-        DataType::Float64 => {
-            let arr = col.as_any().downcast_ref::<Float64Array>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| { let v = arr.value(i); if v.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else if v == 0.0 { 0.0 } else { v } })).collect::<Float64Array>())
-        }
-        DataType::Float32 => {
-            let arr = col.as_any().downcast_ref::<Float32Array>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| { let v = f64::from(arr.value(i)); if v.is_nan() { f64::from_bits(0x7ff8_0000_0000_0000) } else if v == 0.0 { 0.0 } else { v } })).collect::<Float64Array>())
-        }
-        DataType::Date64 => {
-            let arr = col.as_any().downcast_ref::<Date64Array>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i).saturating_mul(1_000))).collect::<Int64Array>())
-        }
-        DataType::Timestamp(TimeUnit::Second, _) => {
-            let arr = col.as_any().downcast_ref::<TimestampSecondArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i).saturating_mul(1_000_000))).collect::<Int64Array>())
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            let arr = col.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i).saturating_mul(1_000))).collect::<Int64Array>())
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let arr = col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
-            Arc::new(Int64Array::from_iter((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i)))))
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            let arr = col.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i) / 1_000)).collect::<Int64Array>())
-        }
-        DataType::Time32(TimeUnit::Second) => {
-            let arr = col.as_any().downcast_ref::<Time32SecondArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| i64::from(arr.value(i)) * 1_000_000)).collect::<Int64Array>())
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            let arr = col.as_any().downcast_ref::<Time32MillisecondArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| i64::from(arr.value(i)) * 1_000)).collect::<Int64Array>())
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            let arr = col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
-            Arc::new(Int64Array::from_iter((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i)))))
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            let arr = col.as_any().downcast_ref::<Time64NanosecondArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i) / 1_000)).collect::<Int64Array>())
-        }
-        DataType::FixedSizeBinary(_) => {
-            let arr = col.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| arr.value(i))).collect::<BinaryViewArray>())
-        }
-        DataType::Utf8View if extract_logical_type(field) == Some(LogicalType::DecimalVar) => {
-            let arr = col.as_any().downcast_ref::<StringViewArray>().unwrap();
-            Arc::new((0..n).map(|i| (!arr.is_null(i)).then(|| canonicalize_decimal_str(arr.value(i)))).collect::<StringViewArray>())
-        }
-        _ => Arc::clone(col),
-    }
-}
+pub const FINGERPRINT_OPERATOR_ID: u16 = 0xFF03;
+pub const MAX_FINGERPRINT_BUCKETS: u32 = 65_536;
 
 #[derive(Clone)]
 pub enum FingerprintMode {
@@ -156,6 +30,31 @@ pub enum FingerprintMode {
         store: Arc<dyn StateStore>,
         operator_id: u16,
     },
+    KeyTrackedTable {
+        store: Arc<dyn StateStore>,
+        operator_id: u16,
+        table_ord: u32,
+    },
+}
+
+impl FingerprintMode {
+    pub fn key_tracked_for_table(store: Arc<dyn StateStore>, table_ord: u32) -> Self {
+        Self::KeyTrackedTable {
+            store,
+            operator_id: FINGERPRINT_OPERATOR_ID,
+            table_ord,
+        }
+    }
+
+    pub(crate) fn tracked_store(&self) -> Option<(&Arc<dyn StateStore>, u16, Option<u32>)> {
+        match self {
+            Self::StatelessFullImage => None,
+            Self::KeyTracked { store, operator_id } => Some((store, *operator_id, None)),
+            Self::KeyTrackedTable { store, operator_id, table_ord } => {
+                Some((store, *operator_id, Some(*table_ord)))
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for FingerprintMode {
@@ -165,14 +64,20 @@ impl std::fmt::Debug for FingerprintMode {
             Self::KeyTracked { operator_id, .. } => {
                 f.debug_struct("KeyTracked").field("operator_id", operator_id).finish()
             }
+            Self::KeyTrackedTable { operator_id, table_ord, .. } => f
+                .debug_struct("KeyTrackedTable")
+                .field("operator_id", operator_id)
+                .field("table_ord", table_ord)
+                .finish(),
         }
     }
 }
 
+pub type StagedKeyDelta = Vec<(u16, Vec<u8>, Option<u64>)>;
 type StagedKeyMap = BTreeMap<(u16, Vec<u8>), Option<u64>>;
 
 pub struct VNodeFingerprintTracker {
-    vnode_count: u16,
+    vnode_count: u32,
     view_schema: SchemaRef,
     buckets: Vec<u64>,
     committed_buckets: Vec<u64>,
@@ -191,10 +96,21 @@ impl VNodeFingerprintTracker {
         vnode_count: u16,
         mode: FingerprintMode,
     ) -> Result<Self, ConnectorError> {
-        if vnode_count == 0 {
-            return Err(ConnectorError::InvalidInput("vnode_count must be >= 1".into()));
+        Self::with_bucket_count(schema, pk_columns, u32::from(vnode_count), mode)
+    }
+
+    pub fn with_bucket_count(
+        schema: &SchemaRef,
+        pk_columns: &[String],
+        vnode_count: u32,
+        mode: FingerprintMode,
+    ) -> Result<Self, ConnectorError> {
+        if vnode_count == 0 || vnode_count > MAX_FINGERPRINT_BUCKETS {
+            return Err(ConnectorError::InvalidInput(format!(
+                "vnode_count must be in 1..={MAX_FINGERPRINT_BUCKETS}, got {vnode_count}"
+            )));
         }
-        if matches!(mode, FingerprintMode::KeyTracked { .. }) && pk_columns.is_empty() {
+        if mode.tracked_store().is_some() && pk_columns.is_empty() {
             return Err(ConnectorError::InvalidInput(
                 "FingerprintMode::KeyTracked requires non-empty pk_columns".into(),
             ));
@@ -209,7 +125,7 @@ impl VNodeFingerprintTracker {
         }
         let full_fields: Vec<SortField> =
             view_schema.fields().iter().map(|f| SortField::new(canonical_fingerprint_type(f))).collect();
-        let n = usize::from(vnode_count);
+        let n = vnode_count as usize;
         Ok(Self {
             vnode_count,
             view_schema,
@@ -224,7 +140,11 @@ impl VNodeFingerprintTracker {
         })
     }
 
+    pub fn vnode_count(&self) -> u32 { self.vnode_count }
     pub fn buckets(&self) -> &[u64] { &self.buckets }
+    pub fn staged_delta(&self) -> StagedKeyDelta {
+        self.staged_keys.iter().map(|((v, k), h)| (*v, k.clone(), *h)).collect()
+    }
 
     pub fn restore_buckets(&mut self, saved: &[u64]) -> Result<(), ConnectorError> {
         if saved.len() != self.buckets.len() {
@@ -240,12 +160,20 @@ impl VNodeFingerprintTracker {
 
     /// Atomically flushes staged `KeyTracked` row hashes into `StateStore` and seals `committed_buckets`.
     pub fn commit_epoch(&mut self) -> Result<&[u64], ConnectorError> {
-        if let FingerprintMode::KeyTracked { ref store, operator_id } = self.mode {
+        if let Some((store, operator_id, table_ord)) = self.mode.tracked_store() {
+            let mut wrote = false;
             for ((vnode, pk_bytes), val_opt) in std::mem::take(&mut self.staged_keys) {
+                let phys = encode_tracked_key(table_ord, &pk_bytes);
                 match val_opt {
-                    Some(h) => store.write_batch(vnode, operator_id, &[(&pk_bytes, Some(&h.to_le_bytes()))])?,
-                    None => store.write_batch(vnode, operator_id, &[(&pk_bytes, None)])?,
+                    Some(h) => store.write_batch(vnode, operator_id, &[(&phys, Some(&h.to_le_bytes()))])?,
+                    None => store.write_batch(vnode, operator_id, &[(&phys, None)])?,
                 }
+                wrote = true;
+            }
+            if wrote && table_ord.is_some() {
+                let next_ep = store.committed_epoch()?.saturating_add(1);
+                store.commit_epoch(next_ep)?;
+                store.flush_durable()?;
             }
         } else {
             self.staged_keys.clear();
@@ -267,15 +195,16 @@ impl VNodeFingerprintTracker {
             .filter_map(|(i, (a, b))| (a != b).then_some(i as u16)).collect())
     }
 
-    fn vnode_for_key(&self, key_bytes: &[u8]) -> u16 {
+    pub fn vnode_for_key(&self, key_bytes: &[u8]) -> u16 {
         (deterministic_hash64(key_bytes) % u64::from(self.vnode_count)) as u16
     }
 
     fn lookup_prior_hash(
-        store: &dyn StateStore, operator_id: u16, staged: &StagedKeyMap, vnode: u16, pk_bytes: &[u8],
+        store: &dyn StateStore, operator_id: u16, table_ord: Option<u32>, staged: &StagedKeyMap, vnode: u16, pk_bytes: &[u8],
     ) -> Result<Option<u64>, ConnectorError> {
         if let Some(entry) = staged.get(&(vnode, pk_bytes.to_vec())) { return Ok(*entry); }
-        if let Some(raw) = store.get(vnode, operator_id, pk_bytes)? {
+        let phys = encode_tracked_key(table_ord, pk_bytes);
+        if let Some(raw) = store.get(vnode, operator_id, &phys)? {
             if let Ok(arr) = <[u8; 8]>::try_from(raw.as_slice()) { return Ok(Some(u64::from_le_bytes(arr))); }
         }
         Ok(None)
@@ -307,9 +236,10 @@ impl VNodeFingerprintTracker {
     }
 
     pub fn observe_keyed_upsert(&mut self, batch: &RecordBatch) -> Result<(), ConnectorError> {
-        let FingerprintMode::KeyTracked { ref store, operator_id } = self.mode else {
+        let Some((store, operator_id, table_ord)) = self.mode.tracked_store() else {
             return Err(ConnectorError::InvalidInput("observe_keyed_upsert requires FingerprintMode::KeyTracked".into()));
         };
+        let store = Arc::clone(store);
         if self.pk_indices.is_empty() {
             return Err(ConnectorError::InvalidInput("keyed upsert requires pk_columns".into()));
         }
@@ -326,7 +256,7 @@ impl VNodeFingerprintTracker {
             let pk_bytes = pk_rows.row(r);
             let vnode = self.vnode_for_key(pk_bytes.as_ref());
             let new_hash = deterministic_hash64(full_rows.row(r).as_ref());
-            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, &self.staged_keys, vnode, pk_bytes.as_ref())? {
+            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref())? {
                 self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_sub(old_hash);
             }
             self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_add(new_hash);
@@ -336,9 +266,10 @@ impl VNodeFingerprintTracker {
     }
 
     pub fn observe_keyed_delete(&mut self, key_batch: &RecordBatch) -> Result<(), ConnectorError> {
-        let FingerprintMode::KeyTracked { ref store, operator_id } = self.mode else {
+        let Some((store, operator_id, table_ord)) = self.mode.tracked_store() else {
             return Err(ConnectorError::InvalidInput("observe_keyed_delete requires FingerprintMode::KeyTracked".into()));
         };
+        let store = Arc::clone(store);
         if self.pk_names.is_empty() {
             return Err(ConnectorError::InvalidInput("keyed delete requires pk_columns".into()));
         }
@@ -355,11 +286,23 @@ impl VNodeFingerprintTracker {
             if pk_cols.iter().any(|c| c.is_null(r)) { continue; }
             let pk_bytes = pk_rows.row(r);
             let vnode = self.vnode_for_key(pk_bytes.as_ref());
-            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, &self.staged_keys, vnode, pk_bytes.as_ref())? {
+            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref())? {
                 self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_sub(old_hash);
                 self.staged_keys.insert((vnode, pk_bytes.as_ref().to_vec()), None);
             }
         }
         Ok(())
+    }
+}
+
+pub(crate) fn encode_tracked_key(table_ord: Option<u32>, pk_bytes: &[u8]) -> Vec<u8> {
+    match table_ord {
+        Some(ord) => {
+            let mut k = Vec::with_capacity(4 + pk_bytes.len());
+            k.extend_from_slice(&ord.to_be_bytes());
+            k.extend_from_slice(pk_bytes);
+            k
+        }
+        None => pk_bytes.to_vec(),
     }
 }

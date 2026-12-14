@@ -11,12 +11,14 @@ use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use deltaring_core::CoreError;
 
 use crate::mode_b::{
-    decode_undo_log, encode_mode_b_key, encode_mode_b_prefix, encode_undo_log, next_prefix_bound,
-    strip_mode_b_prefix, KvBackend, KvPairs, StateStore, UndoEntry, MODE_B_HEADER_BYTES,
+    encode_mode_b_key, encode_mode_b_prefix, encode_scratch_key, next_prefix_bound,
+    strip_mode_b_prefix, strip_scratch_prefix, KeyPage, KvBackend, KvPairs, ScanPage, StateStore,
+    UndoEntry, MODE_B_HEADER_BYTES,
 };
 use crate::overlay_state::{
-    decode_u64_be, decode_undo_key, encode_undo_key, OverlayMap, OverlayState, UndoRecord,
-    META_COMMITTED_EPOCH, META_UNDO_BASE_EPOCH, META_UNDO_PREFIX,
+    decode_u64_be, decode_undo_key, decode_undo_log, encode_undo_key, encode_undo_log,
+    scan_merged_prefix_page, OverlayMap, OverlayState, UndoRecord, META_COMMITTED_EPOCH,
+    META_UNDO_BASE_EPOCH, META_UNDO_PREFIX,
 };
 use crate::snapshot::{snapshot_group_of, SNAPSHOT_GROUPS};
 
@@ -181,6 +183,37 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
         merged.into_iter().map(|(pk, v)| Ok((strip_mode_b_prefix(&pk)?.to_vec(), v))).collect()
     }
 
+    fn scan_prefix_page(
+        &self, vnode: u16, slot: u16, prefix: &[u8], start_after: Option<&[u8]>, max_items: usize, max_bytes: usize,
+    ) -> Result<ScanPage, CoreError> {
+        let phys_prefix = encode_mode_b_prefix(vnode, slot, prefix);
+        let after_phys = start_after.map(|k| encode_mode_b_key(vnode, slot, k));
+        let overlay = self.overlay_read()?;
+        scan_merged_prefix_page(&self.backend, &overlay.map, &phys_prefix, after_phys.as_deref(), max_items, max_bytes)
+    }
+    fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), CoreError> {
+        self.backend.backend_scratch_put(&encode_scratch_key(ns, key), val)
+    }
+    fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+        self.backend.backend_scratch_get(&encode_scratch_key(ns, key))
+    }
+    fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), CoreError> {
+        if keys.is_empty() { return Ok(()); }
+        let encoded: Vec<Vec<u8>> = keys.iter().map(|k| encode_scratch_key(ns, k)).collect();
+        let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+        self.backend.backend_scratch_delete_batch(&refs)
+    }
+    fn scratch_scan_keys_page(
+        &self, ns: u16, prefix: &[u8], start_after: Option<&[u8]>, max_items: usize,
+    ) -> Result<KeyPage, CoreError> {
+        let phys_prefix = encode_scratch_key(ns, prefix);
+        let after_phys = start_after.map(|k| encode_scratch_key(ns, k));
+        let (raw_keys, has_more) = self.backend.backend_scratch_scan_keys_page(&phys_prefix, after_phys.as_deref(), max_items.max(1))?;
+        let keys: Vec<Vec<u8>> = raw_keys.into_iter().map(|pk| Ok(strip_scratch_prefix(&pk)?.to_vec())).collect::<Result<_, CoreError>>()?;
+        let next_cursor = has_more.then(|| keys.last().cloned()).flatten();
+        Ok(KeyPage { keys, next_cursor })
+    }
+
     fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
         if mutations.is_empty() {
             return Ok(());
@@ -223,9 +256,9 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
 
         let mut existing: Vec<(u64, Vec<u8>)> = self
             .backend
-            .backend_scan_meta_prefix(META_UNDO_PREFIX)?
+            .backend_scan_meta_keys(META_UNDO_PREFIX)?
             .into_iter()
-            .map(|(k, _)| Ok((decode_undo_key(&k)?, k)))
+            .map(|k| Ok((decode_undo_key(&k)?, k)))
             .collect::<Result<_, CoreError>>()?;
         existing.sort_by_key(|(ep, _)| *ep);
 
@@ -238,7 +271,7 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
         }
 
         let undo_key = encode_undo_key(epoch_id);
-        let undo_val = encode_undo_log(&undo_entries);
+        let undo_val = encode_undo_log(&undo_entries)?;
         let epoch_bytes = epoch_id.to_be_bytes();
         let undo_base_bytes = new_undo_base.to_be_bytes();
 
@@ -436,11 +469,17 @@ mod tests {
         impl KvBackend for MissingUndoBackend {
             fn backend_get(&self, _k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { Ok(None) }
             fn backend_scan_prefix(&self, _p: &[u8]) -> Result<KvPairs, CoreError> { Ok(Vec::new()) }
+            fn backend_scan_prefix_page(&self, _: &[u8], _: Option<&[u8]>, _: usize, _: usize) -> Result<(KvPairs, bool), CoreError> { Ok((Vec::new(), false)) }
             fn backend_write_atomic(&self, _: &[(&[u8], Option<&[u8]>)], _: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> { Ok(()) }
             fn backend_get_meta(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
                 if k == META_COMMITTED_EPOCH { Ok(Some(2u64.to_be_bytes().to_vec())) } else { Ok(None) }
             }
             fn backend_scan_meta_prefix(&self, _p: &[u8]) -> Result<KvPairs, CoreError> { Ok(Vec::new()) }
+            fn backend_scan_meta_keys(&self, _p: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> { Ok(Vec::new()) }
+            fn backend_scratch_put(&self, _: &[u8], _: &[u8]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_scratch_get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { Ok(None) }
+            fn backend_scratch_delete_batch(&self, _: &[&[u8]]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_scratch_scan_keys_page(&self, _: &[u8], _: Option<&[u8]>, _: usize) -> Result<(Vec<Vec<u8>>, bool), CoreError> { Ok((Vec::new(), false)) }
             fn backend_evict_cache(&self) -> Result<u64, CoreError> { Ok(0) }
         }
         let broken = EpochOverlayStore::new(MissingUndoBackend, 4);
@@ -477,6 +516,11 @@ mod tests {
                 let g = self.data.read().unwrap();
                 Ok(g.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
             }
+            fn backend_scan_prefix_page(&self, p: &[u8], a: Option<&[u8]>, _: usize, _: usize) -> Result<(KvPairs, bool), CoreError> {
+                let g = self.data.read().unwrap();
+                let items = g.iter().filter(|(k, _)| k.starts_with(p) && a.is_none_or(|x| k.as_slice() > x)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                Ok((items, false))
+            }
             fn backend_write_atomic(&self, data_ops: &[(&[u8], Option<&[u8]>)], meta_ops: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
                 let mut m = self.meta.write().unwrap();
                 for &(k, v) in meta_ops { match v { Some(val) => { m.insert(k.to_vec(), val.to_vec()); } None => { m.remove(k); } } }
@@ -491,6 +535,14 @@ mod tests {
                 let g = self.meta.read().unwrap();
                 Ok(g.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
             }
+            fn backend_scan_meta_keys(&self, p: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
+                let g = self.meta.read().unwrap();
+                Ok(g.keys().filter(|k| k.starts_with(p)).cloned().collect())
+            }
+            fn backend_scratch_put(&self, _: &[u8], _: &[u8]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_scratch_get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { Ok(None) }
+            fn backend_scratch_delete_batch(&self, _: &[&[u8]]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_scratch_scan_keys_page(&self, _: &[u8], _: Option<&[u8]>, _: usize) -> Result<(Vec<Vec<u8>>, bool), CoreError> { Ok((Vec::new(), false)) }
             fn backend_evict_cache(&self) -> Result<u64, CoreError> { Ok(0) }
             fn backend_sync(&self) -> Result<(), CoreError> {
                 self.sync_calls.fetch_add(1, Ordering::SeqCst);

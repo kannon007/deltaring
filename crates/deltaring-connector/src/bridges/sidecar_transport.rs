@@ -1,10 +1,60 @@
-//! Sidecar Transport Abstractions (`ChildProcessSidecarTransport` & `StreamSidecarTransport`).
+//! Bounded Sidecar Transport Abstractions (`SidecarLimits`, `ChildProcessSidecarTransport`,
+//! `StreamSidecarTransport`) — `#![forbid(unsafe_code)]`, env-allowlist, stderr flood guard,
+//! `50ms`-sliced RPC timeout kill, and Linux `/proc/<pid>/status` RSS enforcement.
 
+use std::collections::VecDeque;
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
-use crate::bridges::ipc_sidecar::{SidecarError, SidecarFrame, SidecarFrameReader, SidecarFrameWriter};
+use crate::bridges::ipc_sidecar::{
+    SidecarError, SidecarFrame, SidecarFrameReader, SidecarFrameWriter,
+    DEFAULT_MAX_SIDECAR_FRAME_BYTES,
+};
 use crate::model::ConnectorError;
+
+pub const DEFAULT_SIDECAR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_SIDECAR_MAX_RESPAWNS: u64 = 5;
+pub const DEFAULT_SIDECAR_MAX_STDERR_BYTES: usize = 64 * 1024;
+pub const DEFAULT_SIDECAR_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+
+pub fn default_sidecar_env_allowlist() -> Vec<String> {
+    vec![
+        "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "COMSPEC",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect()
+}
+
+/// OS-level resource, timeout, stderr, respawn, and env-allowlist bounds for sidecar workers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SidecarLimits {
+    pub rpc_timeout: Duration,
+    pub max_frame_bytes: usize,
+    pub max_memory_bytes: Option<u64>,
+    pub max_respawns: u64,
+    pub max_stderr_bytes: usize,
+    pub env_allowlist: Vec<String>,
+    pub extra_envs: Vec<(String, String)>,
+}
+
+impl Default for SidecarLimits {
+    fn default() -> Self {
+        Self {
+            rpc_timeout: DEFAULT_SIDECAR_RPC_TIMEOUT,
+            max_frame_bytes: DEFAULT_MAX_SIDECAR_FRAME_BYTES,
+            max_memory_bytes: Some(DEFAULT_SIDECAR_MAX_MEMORY_BYTES),
+            max_respawns: DEFAULT_SIDECAR_MAX_RESPAWNS,
+            max_stderr_bytes: DEFAULT_SIDECAR_MAX_STDERR_BYTES,
+            env_allowlist: default_sidecar_env_allowlist(),
+            extra_envs: Vec::new(),
+        }
+    }
+}
 
 pub trait SidecarTransport: Send {
     fn write_frame(&mut self, frame: &SidecarFrame) -> Result<(), SidecarError>;
@@ -15,44 +65,160 @@ pub trait SidecarTransport: Send {
 
 pub struct ChildProcessSidecarTransport {
     child: Child,
-    reader: SidecarFrameReader<BufReader<ChildStdout>>,
+    rx: Receiver<Result<Option<SidecarFrame>, SidecarError>>,
+    reader_thread: Option<JoinHandle<()>>,
+    stderr_thread: Option<JoinHandle<()>>,
+    stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     writer: SidecarFrameWriter<BufWriter<ChildStdin>>,
+    rpc_timeout: Duration,
+    max_memory_bytes: Option<u64>,
     terminated: bool,
 }
 
 impl ChildProcessSidecarTransport {
     pub fn spawn(cmd: &mut Command) -> Result<Self, ConnectorError> {
+        Self::spawn_with_limits(cmd, &SidecarLimits::default(), false)
+    }
+
+    pub fn spawn_bounded(cmd: &mut Command, limits: &SidecarLimits) -> Result<Self, ConnectorError> {
+        Self::spawn_with_limits(cmd, limits, true)
+    }
+
+    fn spawn_with_limits(
+        cmd: &mut Command,
+        limits: &SidecarLimits,
+        apply_env_isolation: bool,
+    ) -> Result<Self, ConnectorError> {
+        if apply_env_isolation {
+            cmd.env_clear();
+            for key in &limits.env_allowlist {
+                if let Ok(val) = std::env::var(key) {
+                    cmd.env(key, val);
+                }
+            }
+            for (k, v) in &limits.extra_envs {
+                cmd.env(k, v);
+            }
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| ConnectorError::Transport(format!("spawn sidecar failed: {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| ConnectorError::Transport("missing sidecar stdin".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| ConnectorError::Transport("missing sidecar stdout".into()))?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::sync_channel::<Result<Option<SidecarFrame>, SidecarError>>(4);
+        let max_frame = limits.max_frame_bytes.max(1024);
+        let reader_thread = thread::Builder::new()
+            .name("deltaring-sidecar-stdout".into())
+            .spawn(move || {
+                let mut rdr = SidecarFrameReader::with_max_frame_bytes(BufReader::new(stdout), max_frame);
+                loop {
+                    let res = rdr.read_frame();
+                    let stop = matches!(res, Ok(None) | Err(_));
+                    if tx.send(res).is_err() || stop {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| ConnectorError::Transport(format!("spawn sidecar stdout reader: {e}")))?;
+
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_cap = limits.max_stderr_bytes;
+        let stderr_thread = stderr.and_then(|mut err_pipe| {
+            let tail = Arc::clone(&stderr_tail);
+            thread::Builder::new()
+                .name("deltaring-sidecar-stderr".into())
+                .spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    while let Ok(n) = err_pipe.read(&mut buf) {
+                        if n == 0 {
+                            break;
+                        }
+                        if stderr_cap > 0 {
+                            let mut guard = tail.lock().unwrap_or_else(|p| p.into_inner());
+                            for &b in &buf[..n] {
+                                if guard.len() >= stderr_cap {
+                                    guard.pop_front();
+                                }
+                                guard.push_back(b);
+                            }
+                        }
+                    }
+                })
+                .ok()
+        });
+
         Ok(Self {
             child,
-            reader: SidecarFrameReader::new(BufReader::new(stdout)),
-            writer: SidecarFrameWriter::new(BufWriter::new(stdin)),
+            rx,
+            reader_thread: Some(reader_thread),
+            stderr_thread,
+            stderr_tail,
+            writer: SidecarFrameWriter::with_max_frame_bytes(BufWriter::new(stdin), max_frame),
+            rpc_timeout: limits.rpc_timeout.max(Duration::from_millis(10)),
+            max_memory_bytes: limits.max_memory_bytes,
             terminated: false,
         })
+    }
+
+    pub fn captured_stderr(&self) -> String {
+        let g = self.stderr_tail.lock().unwrap_or_else(|p| p.into_inner());
+        let bytes: Vec<u8> = g.iter().copied().collect();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    fn check_rss_limit(&mut self) -> Result<(), SidecarError> {
+        let Some(limit) = self.max_memory_bytes else { return Ok(()); };
+        if let Some(rss) = read_child_rss_bytes(self.child.id()) {
+            if rss > limit {
+                self.terminate();
+                return Err(SidecarError::MemoryLimitExceeded { rss_bytes: rss, limit_bytes: limit });
+            }
+        }
+        Ok(())
     }
 }
 
 impl SidecarTransport for ChildProcessSidecarTransport {
     fn write_frame(&mut self, frame: &SidecarFrame) -> Result<(), SidecarError> {
+        self.check_rss_limit()?;
         self.writer.write_frame(frame)
     }
     fn flush(&mut self) -> Result<(), SidecarError> {
         self.writer.flush()
     }
     fn read_frame(&mut self) -> Result<Option<SidecarFrame>, SidecarError> {
-        self.reader.read_frame()
+        let deadline = Instant::now() + self.rpc_timeout;
+        loop {
+            self.check_rss_limit()?;
+            let now = Instant::now();
+            if now >= deadline {
+                self.terminate();
+                return Err(SidecarError::Timeout(self.rpc_timeout));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(50));
+            match self.rx.recv_timeout(slice) {
+                Ok(res) => return res,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
+        }
     }
     fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
             let _ = self.child.kill();
             let _ = self.child.wait();
+            if let Some(h) = self.reader_thread.take() {
+                let _ = h.join();
+            }
+            if let Some(h) = self.stderr_thread.take() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -61,6 +227,37 @@ impl Drop for ChildProcessSidecarTransport {
     fn drop(&mut self) {
         self.terminate();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn read_child_rss_bytes(pid: u32) -> Option<u64> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_child_rss_bytes(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Builds a bounded subprocess [`SidecarSpawner`] applying `env_clear()`, env allowlist,
+/// stderr flood cap, RPC timeout kill, and RSS enforcement.
+pub fn build_command_spawner(
+    program: String,
+    args: Vec<String>,
+    limits: SidecarLimits,
+) -> SidecarSpawner {
+    Box::new(move || {
+        let mut cmd = Command::new(&program);
+        cmd.args(&args);
+        Ok(Box::new(ChildProcessSidecarTransport::spawn_bounded(&mut cmd, &limits)?))
+    })
 }
 
 pub struct StreamSidecarTransport<R: Read + Send, W: Write + Send> {

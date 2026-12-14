@@ -10,9 +10,14 @@ use std::sync::Arc;
 use wasmtime::{ExternType, Linker, Module, ValType};
 use wasmtime::{Config, Engine, InstancePre, Memory, Store, TypedFunc};
 
+#[cfg(feature = "jit")]
+use crate::abi::DELTARING_WASM_ABI_VERSION;
 use crate::abi::{
     WasmError, ABI_PROBE_FUEL, EXPORT_ABI_VERSION, EXPORT_ALLOC, EXPORT_MEMORY, EXPORT_PROCESS_F64,
-    MIN_WASM_MEMORY_BYTES, DELTARING_WASM_ABI_VERSION,
+    MIN_WASM_MEMORY_BYTES,
+};
+use crate::abi_v2::{
+    DELTARING_WASM_ABI_VERSION_V2, EXPORT_PROCESS_BATCH_V2, EXPORT_RESET_ARENA,
 };
 use crate::ffi_guard::MemoryGrowLock;
 
@@ -72,7 +77,7 @@ impl WasmRuntimeEngine {
     pub fn prepare_module(&self, bytes: &[u8]) -> Result<Arc<PreparedWasmPlugin>, WasmError> {
         let module =
             Module::new(&self.engine, bytes).map_err(|e| WasmError::Compile(e.to_string()))?;
-        let export_names = validate_module_exports(&module)?;
+        let (abi_version, export_names) = validate_module_exports(&module)?;
         let linker = Linker::<HostState>::new(&self.engine);
         let instance_pre = linker
             .instantiate_pre(&module)
@@ -81,6 +86,7 @@ impl WasmRuntimeEngine {
         Ok(Arc::new(PreparedWasmPlugin {
             engine: self.engine.clone(),
             instance_pre,
+            abi_version,
             export_names,
         }))
     }
@@ -93,7 +99,7 @@ impl WasmRuntimeEngine {
         ))
     }
 
-    /// Instantiates a prepared plugin under `max_memory_bytes` and `base_fuel` and verifies ABI v1.
+    /// Instantiates a prepared plugin under `max_memory_bytes` and `base_fuel` and verifies ABI v1/v2.
     pub fn validate_plugin(
         &self,
         plugin: &PreparedWasmPlugin,
@@ -103,7 +109,7 @@ impl WasmRuntimeEngine {
         let handle = plugin.instantiate(max_memory_bytes, base_fuel)?;
         let initial_memory_bytes = handle.memory.data_size(&handle.store);
         Ok(WasmAbiSummary {
-            abi_version: DELTARING_WASM_ABI_VERSION,
+            abi_version: plugin.abi_version(),
             export_names: plugin.export_names().to_vec(),
             initial_memory_bytes,
         })
@@ -114,17 +120,23 @@ impl WasmRuntimeEngine {
 pub struct PreparedWasmPlugin {
     engine: Engine,
     instance_pre: InstancePre<HostState>,
+    abi_version: i32,
     export_names: Vec<String>,
 }
 
 impl PreparedWasmPlugin {
+    /// Returns the validated ABI version (`1` or `2`) of this plugin.
+    pub fn abi_version(&self) -> i32 {
+        self.abi_version
+    }
+
     /// Returns the sorted export names validated at preparation time.
     pub fn export_names(&self) -> &[String] {
         &self.export_names
     }
 
     /// Instantiates the plugin with `MemoryGrowLock` registered BEFORE instantiation and
-    /// verifies `deltaring_abi_version() == DELTARING_WASM_ABI_VERSION`.
+    /// verifies `deltaring_abi_version()` matches this module's ABI (`1` or `2`).
     pub fn instantiate(
         &self,
         max_memory_bytes: usize,
@@ -158,23 +170,45 @@ impl PreparedWasmPlugin {
         let alloc_fn = instance
             .get_typed_func::<i32, i32>(&mut store, EXPORT_ALLOC)
             .map_err(|e| WasmError::AbiViolation(format!("bad '{EXPORT_ALLOC}' signature: {e}")))?;
-        let process_f64_fn = instance
-            .get_typed_func::<(i32, i32, i32, i32, i32, i32), i32>(
-                &mut store,
-                EXPORT_PROCESS_F64,
-            )
-            .map_err(|e| {
-                WasmError::AbiViolation(format!("bad '{EXPORT_PROCESS_F64}' signature: {e}"))
-            })?;
 
         let reported_ver = abi_version_fn
             .call(&mut store, ())
             .map_err(|e| WasmError::GuestTrap(format!("deltaring_abi_version trapped: {e}")))?;
-        if reported_ver != DELTARING_WASM_ABI_VERSION {
+        if reported_ver != self.abi_version {
             return Err(WasmError::AbiViolation(format!(
-                "unsupported ABI version {reported_ver}, expected {DELTARING_WASM_ABI_VERSION}"
+                "unsupported ABI version {reported_ver}, expected {}",
+                self.abi_version
             )));
         }
+
+        let entrypoint = if self.abi_version == DELTARING_WASM_ABI_VERSION_V2 {
+            let reset_arena_fn = instance
+                .get_typed_func::<(), ()>(&mut store, EXPORT_RESET_ARENA)
+                .map_err(|e| {
+                    WasmError::AbiViolation(format!("bad '{EXPORT_RESET_ARENA}' signature: {e}"))
+                })?;
+            let process_batch_v2_fn = instance
+                .get_typed_func::<(i32, i32), i32>(&mut store, EXPORT_PROCESS_BATCH_V2)
+                .map_err(|e| {
+                    WasmError::AbiViolation(format!(
+                        "bad '{EXPORT_PROCESS_BATCH_V2}' signature: {e}"
+                    ))
+                })?;
+            WasmEntrypoint::V2 {
+                reset_arena_fn,
+                process_batch_v2_fn,
+            }
+        } else {
+            let process_f64_fn = instance
+                .get_typed_func::<(i32, i32, i32, i32, i32, i32), i32>(
+                    &mut store,
+                    EXPORT_PROCESS_F64,
+                )
+                .map_err(|e| {
+                    WasmError::AbiViolation(format!("bad '{EXPORT_PROCESS_F64}' signature: {e}"))
+                })?;
+            WasmEntrypoint::V1 { process_f64_fn }
+        };
 
         store
             .set_fuel(fuel)
@@ -186,17 +220,28 @@ impl PreparedWasmPlugin {
             memory,
             lock,
             alloc_fn,
-            process_f64_fn,
+            entrypoint,
             slab: None,
         })
     }
 }
 
-/// Reusable contiguous guest batch slab allocated once per capacity high-water mark.
+/// Reusable contiguous guest batch slab allocated once per capacity high-water mark (ABI v1).
 #[derive(Clone, Copy, Debug)]
 pub struct GuestBatchSlab {
     pub base_ptr: u32,
     pub capacity: usize,
+}
+
+/// Resolved ABI entrypoint function handles on a live Wasm sandbox instance.
+pub enum WasmEntrypoint {
+    V1 {
+        process_f64_fn: TypedFunc<(i32, i32, i32, i32, i32, i32), i32>,
+    },
+    V2 {
+        reset_arena_fn: TypedFunc<(), ()>,
+        process_batch_v2_fn: TypedFunc<(i32, i32), i32>,
+    },
 }
 
 /// Live Wasm instance handle owned by `HotSwappableWasmCartridge`.
@@ -205,12 +250,12 @@ pub struct WasmInstanceHandle {
     pub memory: Memory,
     pub lock: MemoryGrowLock,
     pub alloc_fn: TypedFunc<i32, i32>,
-    pub process_f64_fn: TypedFunc<(i32, i32, i32, i32, i32, i32), i32>,
+    pub entrypoint: WasmEntrypoint,
     pub slab: Option<GuestBatchSlab>,
 }
 
 #[cfg(feature = "jit")]
-fn validate_module_exports(module: &Module) -> Result<Vec<String>, WasmError> {
+fn validate_module_exports(module: &Module) -> Result<(i32, Vec<String>), WasmError> {
     if module.imports().next().is_some() {
         return Err(WasmError::AbiViolation(
             "guest module must have zero host imports for deterministic isolation".to_string(),
@@ -220,7 +265,9 @@ fn validate_module_exports(module: &Module) -> Result<Vec<String>, WasmError> {
     let mut has_memory = false;
     let mut has_abi_ver = false;
     let mut has_alloc = false;
-    let mut has_process = false;
+    let mut has_process_v1 = false;
+    let mut has_process_v2 = false;
+    let mut has_reset_arena = false;
     let mut names = Vec::new();
 
     for export in module.exports() {
@@ -253,7 +300,17 @@ fn validate_module_exports(module: &Module) -> Result<Vec<String>, WasmError> {
             (EXPORT_PROCESS_F64, ExternType::Func(fty))
                 if matches_i32_params(&fty, 6) && matches_i32_result(&fty) =>
             {
-                has_process = true;
+                has_process_v1 = true;
+            }
+            (EXPORT_PROCESS_BATCH_V2, ExternType::Func(fty))
+                if matches_i32_params(&fty, 2) && matches_i32_result(&fty) =>
+            {
+                has_process_v2 = true;
+            }
+            (EXPORT_RESET_ARENA, ExternType::Func(fty))
+                if fty.params().len() == 0 && fty.results().len() == 0 =>
+            {
+                has_reset_arena = true;
             }
             _ => {}
         }
@@ -274,14 +331,24 @@ fn validate_module_exports(module: &Module) -> Result<Vec<String>, WasmError> {
             "missing export '{EXPORT_ALLOC}: (i32) -> i32'"
         )));
     }
-    if !has_process {
+
+    let abi_version = if has_process_v2 {
+        if !has_reset_arena {
+            return Err(WasmError::AbiViolation(format!(
+                "ABI v2 guest missing mandatory export '{EXPORT_RESET_ARENA}: () -> ()'"
+            )));
+        }
+        DELTARING_WASM_ABI_VERSION_V2
+    } else if has_process_v1 {
+        DELTARING_WASM_ABI_VERSION
+    } else {
         return Err(WasmError::AbiViolation(format!(
-            "missing export '{EXPORT_PROCESS_F64}: (i32, i32, i32, i32, i32, i32) -> i32'"
+            "missing processor export ('{EXPORT_PROCESS_F64}' for ABI v1 or '{EXPORT_PROCESS_BATCH_V2}' + '{EXPORT_RESET_ARENA}' for ABI v2)"
         )));
-    }
+    };
 
     names.sort();
-    Ok(names)
+    Ok((abi_version, names))
 }
 
 #[cfg(feature = "jit")]

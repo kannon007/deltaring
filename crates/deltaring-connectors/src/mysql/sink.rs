@@ -85,19 +85,31 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
         }
     }
 
-    fn abort_active_tx(&mut self) {
-        match self.tx_state {
-            ActiveMysqlTx::None => {}
-            ActiveMysqlTx::Local => { let _ = self.exec.execute_mysql("ROLLBACK"); }
+    fn abort_active_tx(&mut self) -> Result<(), ConnectorError> {
+        let state = std::mem::replace(&mut self.tx_state, ActiveMysqlTx::None);
+        match state {
+            ActiveMysqlTx::None => Ok(()),
+            ActiveMysqlTx::Local => self.exec.execute_mysql("ROLLBACK").map(|_| ()).map_err(my_err),
             ActiveMysqlTx::XaActive => {
-                let _ = self.exec.execute_mysql(&format!("XA END '{}'", self.active_label));
-                let _ = self.exec.execute_mysql(&format!("XA ROLLBACK '{}'", self.active_label));
+                let end_res = self.exec.execute_mysql(&format!("XA END '{}'", self.active_label)).map_err(my_err);
+                let rb_res = self.exec.execute_mysql(&format!("XA ROLLBACK '{}'", self.active_label)).map_err(my_err);
+                match (end_res, rb_res) {
+                    (Ok(_), Ok(_)) => Ok(()),
+                    (Err(e1), Err(e2)) => Err(ConnectorError::Transport(format!("XA END failed: {e1}; XA ROLLBACK failed: {e2}"))),
+                    (Err(e), Ok(_)) | (Ok(_), Err(e)) => Err(e),
+                }
             }
             ActiveMysqlTx::XaEnded => {
-                let _ = self.exec.execute_mysql(&format!("XA ROLLBACK '{}'", self.active_label));
+                self.exec.execute_mysql(&format!("XA ROLLBACK '{}'", self.active_label)).map(|_| ()).map_err(my_err)
             }
         }
-        self.tx_state = ActiveMysqlTx::None;
+    }
+
+    fn chain_abort(&mut self, primary: ConnectorError) -> ConnectorError {
+        match self.abort_active_tx() {
+            Ok(()) => primary,
+            Err(rb) => ConnectorError::Transport(format!("{primary}; MySQL rollback failed: {rb}")),
+        }
     }
 
     fn ensure_ledger_table(&mut self) -> Result<(), ConnectorError> {
@@ -108,7 +120,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
                     "SELECT 1 FROM information_schema.TABLES \
                      WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = '{MYSQL_LEDGER_TABLE}' LIMIT 1"
                 );
-                let exists = self.exec.query_mysql(&probe).map_err(my_err).is_ok_and(|qr| !qr.rows.is_empty());
+                let exists = !self.exec.query_mysql(&probe).map_err(my_err)?.rows.is_empty();
                 if !exists {
                     let qdb = quote_mysql_ident(&self.table_id.namespace).map_err(my_err)?;
                     let sql = format!(
@@ -188,11 +200,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     }
 
     fn exec_in_tx(&mut self, sql: &str) -> Result<(), ConnectorError> {
-        if let Err(e) = self.exec.execute_mysql(sql) {
-            self.abort_active_tx();
-            return Err(my_err(e));
-        }
-        Ok(())
+        self.exec.execute_mysql(sql).map(|_| ()).map_err(|e| self.chain_abort(my_err(e)))
     }
 
     fn write_op_inner(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
@@ -239,7 +247,7 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         let clean = validate_mysql_txn_label(txn_label).map_err(my_err)?.to_string();
-        self.abort_active_tx();
+        self.abort_active_tx()?;
         self.ensure_ledger_table()?;
         self.refresh_live_schema_if_needed()?;
         self.epoch_rows = 0;
@@ -274,7 +282,7 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
         }
         match self.write_op_inner(op) {
             Ok(n) => { self.epoch_rows += n; Ok(n) }
-            Err(e) => { self.abort_active_tx(); Err(e) }
+            Err(e) => Err(self.chain_abort(e)),
         }
     }
 
@@ -328,10 +336,13 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
 
     fn abort_by_label(&mut self, txn_label: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         let clean = validate_mysql_txn_label(txn_label).map_err(my_err)?;
-        self.abort_active_tx();
-        let token_is_xa = token
-            .and_then(|t| serde_json::from_slice::<MysqlPreparedPayload>(&t.0).ok())
-            .is_some_and(|p| p.xa_2pc);
+        self.abort_active_tx()?;
+        let token_is_xa = match token {
+            Some(t) => serde_json::from_slice::<MysqlPreparedPayload>(&t.0)
+                .map_err(|e| ConnectorError::Protocol(format!("corrupt MySQL PreparedToken: {e}")))?
+                .xa_2pc,
+            None => false,
+        };
         if self.commit_mode == MysqlCommitMode::Xa2Pc || token_is_xa {
             self.rollback_xa_prepared_if_exists(clean)?;
         }

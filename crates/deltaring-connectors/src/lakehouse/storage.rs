@@ -1,0 +1,290 @@
+//! Synchronous Object Storage Abstraction (`SyncObjectBackend`), `LocalFsBackend`,
+//! and Optional `object_store` Bridge (`deltaring-connectors::lakehouse::storage`).
+//!
+//! Zero `tokio` required for Local FS or pure-sync S3 (`S3SyncBackend`).
+
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use deltaring_core::deterministic_hash64;
+use deltaring_state::{sync_parent_dir, write_file_atomic};
+
+use crate::error::LakehouseError;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Lightweight object metadata returned by [`SyncObjectBackend::head`] and [`SyncObjectBackend::list_prefix`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectMetaInfo {
+    /// Relative key under the backend's root (always forward-slash normalized, no leading `/`).
+    pub key: String,
+    pub size: u64,
+    pub last_modified_ms: Option<i64>,
+}
+
+/// Pure-sync object storage contract shared by Iceberg v2, Iceberg REST data I/O,
+/// Object-Store Parquet/CSV Files Source/Sink, and Commercial C4 Compactor/Orphan GC.
+pub trait SyncObjectBackend: Send + Sync + std::fmt::Debug {
+    /// Canonical URI prefix of this backend root (e.g. `file:///...` or `s3://bucket/prefix`).
+    fn root_uri(&self) -> &str;
+    fn get(&self, rel_path: &str) -> Result<Vec<u8>, LakehouseError>;
+    fn get_if_exists(&self, rel_path: &str) -> Result<Option<Vec<u8>>, LakehouseError>;
+    fn head(&self, rel_path: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError>;
+    fn put(&self, rel_path: &str, bytes: &[u8]) -> Result<(), LakehouseError>;
+    /// Atomic create-if-absent CAS upload, mapping existing-target races to
+    /// [`LakehouseError::OptimisticLockConflict`].
+    fn put_if_absent(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_version: u64,
+        next_version: u64,
+    ) -> Result<(), LakehouseError>;
+    fn delete(&self, rel_path: &str) -> Result<(), LakehouseError>;
+    /// Lists all objects under `prefix` sorted lexicographically by relative key.
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError>;
+}
+
+pub(crate) fn normalize_rel_path(rel: &str) -> Result<String, LakehouseError> {
+    let clean = rel.replace('\\', "/");
+    let trimmed = clean.trim_start_matches('/');
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(LakehouseError::InvalidInput(format!(
+                "path traversal '..' forbidden in object key '{rel}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+pub(crate) fn local_root_uri(root: &Path) -> Result<String, LakehouseError> {
+    let abs = if root.is_absolute() { root.to_path_buf() } else { std::env::current_dir()?.join(root) };
+    let canonical = fs::canonicalize(&abs).unwrap_or(abs);
+    let raw = canonical.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!("//{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.into_owned()
+    };
+    let slashed = stripped.replace('\\', "/");
+    Ok(format!("file:///{}", slashed.trim_start_matches('/').trim_end_matches('/')))
+}
+
+/// Pure-sync local filesystem backend using atomic temp+rename and hard-link CAS.
+#[derive(Clone, Debug)]
+pub struct LocalFsBackend {
+    root: PathBuf,
+    uri: String,
+}
+
+impl LocalFsBackend {
+    pub fn open_or_create(root: impl Into<PathBuf>) -> Result<Self, LakehouseError> {
+        let root = root.into();
+        fs::create_dir_all(&root)?;
+        let uri = local_root_uri(&root)?;
+        Ok(Self { root, uri })
+    }
+
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    fn resolve(&self, rel_path: &str) -> Result<PathBuf, LakehouseError> {
+        let norm = normalize_rel_path(rel_path)?;
+        if norm.is_empty() {
+            return Err(LakehouseError::InvalidInput("empty relative object key".into()));
+        }
+        Ok(self.root.join(norm))
+    }
+}
+
+fn write_cas_hardlink(
+    target: &Path,
+    bytes: &[u8],
+    expected_v: u64,
+    next_v: u64,
+) -> Result<(), LakehouseError> {
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tag = deterministic_hash64(bytes) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("deltaring");
+    let tmp = target.with_file_name(format!(".{name}.{}.{tag:016x}.tmp", std::process::id()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(LakehouseError::Io(e));
+    }
+
+    let conflict = || LakehouseError::OptimisticLockConflict {
+        expected_version: expected_v,
+        next_version: next_v,
+    };
+    match fs::hard_link(&tmp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            sync_parent_dir(target).map_err(LakehouseError::Io)
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+            Err(conflict())
+        }
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            let claim = target
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(format!(".cas_v{next_v}_{tag:08x}.claim"));
+            if let Err(e2) = fs::create_dir(&claim) {
+                let _ = fs::remove_file(&tmp);
+                return Err(if e2.kind() == ErrorKind::AlreadyExists {
+                    conflict()
+                } else {
+                    LakehouseError::Io(e2)
+                });
+            }
+            let res = if target.exists() {
+                let _ = fs::remove_file(&tmp);
+                Err(conflict())
+            } else if let Err(e2) = fs::rename(&tmp, target) {
+                let _ = fs::remove_file(&tmp);
+                Err(LakehouseError::Io(e2))
+            } else {
+                sync_parent_dir(target).map_err(LakehouseError::Io)
+            };
+            let _ = fs::remove_dir(&claim);
+            res
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            Err(LakehouseError::Io(e))
+        }
+    }
+}
+
+fn walk_local_dir(
+    root: &Path,
+    dir: &Path,
+    prefix: &str,
+    out: &mut Vec<ObjectMetaInfo>,
+) -> Result<(), LakehouseError> {
+    let rd = match fs::read_dir(dir) {
+        Ok(r) => r,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(LakehouseError::Io(e)),
+    };
+    for ent in rd {
+        let ent = ent?;
+        let path = ent.path();
+        let meta = ent.metadata()?;
+        if meta.is_dir() {
+            walk_local_dir(root, &path, prefix, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if prefix.is_empty() || rel.starts_with(prefix) {
+                let mtime_ms = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+                out.push(ObjectMetaInfo { key: rel, size: meta.len(), last_modified_ms: mtime_ms });
+            }
+        }
+    }
+    Ok(())
+}
+
+impl SyncObjectBackend for LocalFsBackend {
+    fn root_uri(&self) -> &str {
+        &self.uri
+    }
+
+    fn get(&self, rel_path: &str) -> Result<Vec<u8>, LakehouseError> {
+        Ok(fs::read(self.resolve(rel_path)?)?)
+    }
+
+    fn get_if_exists(&self, rel_path: &str) -> Result<Option<Vec<u8>>, LakehouseError> {
+        match fs::read(self.resolve(rel_path)?) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(LakehouseError::Io(e)),
+        }
+    }
+
+    fn head(&self, rel_path: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> {
+        let norm = normalize_rel_path(rel_path)?;
+        let path = self.resolve(&norm)?;
+        match fs::metadata(&path) {
+            Ok(m) if m.is_file() => {
+                let mtime_ms = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64);
+                Ok(Some(ObjectMetaInfo { key: norm, size: m.len(), last_modified_ms: mtime_ms }))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(LakehouseError::Io(e)),
+        }
+    }
+
+    fn put(&self, rel_path: &str, bytes: &[u8]) -> Result<(), LakehouseError> {
+        let path = self.resolve(rel_path)?;
+        write_file_atomic(&path, bytes).map_err(LakehouseError::Io)
+    }
+
+    fn put_if_absent(
+        &self,
+        rel_path: &str,
+        bytes: &[u8],
+        expected_version: u64,
+        next_version: u64,
+    ) -> Result<(), LakehouseError> {
+        let path = self.resolve(rel_path)?;
+        write_cas_hardlink(&path, bytes, expected_version, next_version)
+    }
+
+    fn delete(&self, rel_path: &str) -> Result<(), LakehouseError> {
+        let path = self.resolve(rel_path)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(LakehouseError::Io(e)),
+        }
+    }
+
+    fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
+        let norm_prefix = normalize_rel_path(prefix)?;
+        let start_dir = if norm_prefix.is_empty() {
+            self.root.clone()
+        } else {
+            let p = self.root.join(&norm_prefix);
+            if p.is_dir() { p } else { p.parent().unwrap_or(&self.root).to_path_buf() }
+        };
+        let mut out = Vec::new();
+        walk_local_dir(&self.root, &start_dir, &norm_prefix, &mut out)?;
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
+    }
+}

@@ -195,6 +195,8 @@ pub struct InFlightEpochFence {
     pub table: TableId,
     pub epoch_id: u64,
     pub txn_label: String,
+    #[serde(default)]
+    pub attempt: u32,
     pub payload_hash: u64,
     pub upper_cursor: Option<OpaqueCursor>,
     #[serde(default)]

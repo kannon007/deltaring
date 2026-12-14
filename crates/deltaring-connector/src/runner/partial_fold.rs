@@ -38,14 +38,22 @@ struct PartialPkBucket {
     abs_in: u64,
 }
 
-pub(crate) fn write_partial_mask_epoch<K: TransactionalTableSink + ?Sized>(
-    sink: &mut K,
+/// Pure pre-`begin_epoch` folded result for partial-column Z-set updates.
+pub(crate) struct FoldedPartialEpoch {
+    pub(crate) delete_keys: Option<RecordBatch>,
+    pub(crate) upserts: Vec<(RecordBatch, Vec<bool>)>,
+    pub(crate) payload_hash: u64,
+    pub(crate) epoch_ledger: SyncIronLedger,
+}
+
+/// Purely aligns, folds, rebinds, hashes, and audits a partial-mask epoch WITHOUT touching `sink`.
+pub(crate) fn fold_partial_mask_epoch(
     batches: &[ChangelogBatch],
     sink_spec: &TableSpec,
     case_sensitive: bool,
     dlq_out: &mut Vec<RecordBatch>,
-    epoch_ledger: &mut SyncIronLedger,
-) -> Result<u64, ConnectorError> {
+) -> Result<FoldedPartialEpoch, ConnectorError> {
+    let mut epoch_ledger = SyncIronLedger::default();
     let ncols = sink_spec.schema.fields().len();
     let view_sink_schema = normalize_schema_to_views(&sink_spec.schema);
     let carrier_fields: Vec<Field> = view_sink_schema
@@ -125,7 +133,13 @@ pub(crate) fn write_partial_mask_epoch<K: TransactionalTableSink + ?Sized>(
     if clean_batches.is_empty() {
         let ll = LoweringLedger { dlq_bypassed_rows: dlq_cnt, ..Default::default() };
         epoch_ledger.absorb_lowering(raw_in, &ll)?;
-        return Ok(0);
+        let payload_hash = hash_record_batches(&[])?;
+        return Ok(FoldedPartialEpoch {
+            delete_keys: None,
+            upserts: Vec::new(),
+            payload_hash,
+            epoch_ledger,
+        });
     }
 
     let combined = concat_batches(&carrier_schema, &clean_batches)?;
@@ -264,8 +278,7 @@ pub(crate) fn write_partial_mask_epoch<K: TransactionalTableSink + ?Sized>(
     }
 
     let del_cnt = neg_idx.len() as u64;
-    let mut hash_batches: Vec<RecordBatch> = Vec::new();
-    if !neg_idx.is_empty() {
+    let delete_keys = if !neg_idx.is_empty() {
         neg_idx.sort_unstable();
         let idx_arr = UInt32Array::from(neg_idx);
         let key_cols: Vec<ArrayRef> = pk_proj
@@ -276,13 +289,15 @@ pub(crate) fn write_partial_mask_epoch<K: TransactionalTableSink + ?Sized>(
             pk_proj.iter().map(|&c| carrier_schema.field(c).clone()).collect();
         let pk_strict_fields: Vec<Field> =
             pk_proj.iter().map(|&c| sink_spec.schema.field(c).clone()).collect();
-        let del_keys = rebind_strict_schema_if_clean(
+        Some(rebind_strict_schema_if_clean(
             &RecordBatch::try_new(Arc::new(Schema::new(pk_carrier_fields)), key_cols)?,
             &Arc::new(Schema::new(pk_strict_fields)),
-        )?;
-        sink.write_op(SinkWriteOp::DeleteByKey(&del_keys))?;
-        hash_batches.push(del_keys);
-    }
+        )?)
+    } else {
+        None
+    };
+
+    let mut upserts: Vec<(RecordBatch, Vec<bool>)> = Vec::with_capacity(mask_groups.len());
     for (grp_mask, per_col_indices) in mask_groups {
         let grp_rows = per_col_indices[0].len();
         let mut grp_cols = Vec::with_capacity(ncols);
@@ -296,8 +311,7 @@ pub(crate) fn write_partial_mask_epoch<K: TransactionalTableSink + ?Sized>(
         let opts = RecordBatchOptions::new().with_row_count(Some(grp_rows));
         let raw_rb = RecordBatch::try_new_with_options(Arc::clone(&carrier_schema), grp_cols, &opts)?;
         let strict_rb = rebind_strict_schema_if_clean(&raw_rb, &sink_spec.schema)?;
-        sink.write_op(SinkWriteOp::Upsert { batch: &strict_rb, changed_cols_mask: Some(&grp_mask) })?;
-        hash_batches.push(strict_rb);
+        upserts.push((strict_rb, grp_mask));
     }
 
     let ll = LoweringLedger {
@@ -310,6 +324,31 @@ pub(crate) fn write_partial_mask_epoch<K: TransactionalTableSink + ?Sized>(
         ..Default::default()
     };
     epoch_ledger.absorb_lowering(raw_in, &ll)?;
-    let refs: Vec<&RecordBatch> = hash_batches.iter().collect();
-    Ok(hash_record_batches(&refs))
+
+    let mut refs: Vec<&RecordBatch> = Vec::with_capacity(usize::from(delete_keys.is_some()) + upserts.len());
+    if let Some(ref dk) = delete_keys {
+        refs.push(dk);
+    }
+    for (rb, _) in &upserts {
+        refs.push(rb);
+    }
+    let payload_hash = hash_record_batches(&refs)?;
+    Ok(FoldedPartialEpoch { delete_keys, upserts, payload_hash, epoch_ledger })
+}
+
+/// Dispatches an already-folded [`FoldedPartialEpoch`] to an opened sink transaction.
+pub(crate) fn dispatch_folded_partial<K: TransactionalTableSink + ?Sized>(
+    sink: &mut K,
+    folded: &FoldedPartialEpoch,
+) -> Result<(), ConnectorError> {
+    if let Some(ref del_keys) = folded.delete_keys {
+        sink.write_op(SinkWriteOp::DeleteByKey(del_keys))?;
+    }
+    for (strict_rb, grp_mask) in &folded.upserts {
+        sink.write_op(SinkWriteOp::Upsert {
+            batch: strict_rb,
+            changed_cols_mask: Some(grp_mask.as_slice()),
+        })?;
+    }
+    Ok(())
 }

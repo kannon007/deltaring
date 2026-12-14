@@ -186,3 +186,27 @@ pub(crate) fn remap_staged_toast(
         }
     }
 }
+
+/// Computes approximate RAM bytes of a single [`StagedToastOp`] for bounded streaming staging.
+pub(crate) fn staged_toast_op_bytes(op: &StagedToastOp) -> usize {
+    match op {
+        StagedToastOp::Upsert(pk, row) => entry_bytes(pk, row),
+        StagedToastOp::Evict(pk) => pk.len(),
+        StagedToastOp::ClearAll => 0,
+    }
+}
+
+/// Remaps subtransaction-tagged staged TOAST entries by column name after an online DDL `'R'` frame.
+pub(crate) fn remap_staged_toast_tagged(
+    staged_toast: &mut BTreeMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
+    old_rel: &PgRelation,
+    new_rel: &PgRelation,
+) {
+    for ops in staged_toast.values_mut() {
+        for (_, op) in ops.iter_mut() {
+            if let StagedToastOp::Upsert(_, row) = op {
+                *row = remap_row_cols(row, old_rel, new_rel);
+            }
+        }
+    }
+}

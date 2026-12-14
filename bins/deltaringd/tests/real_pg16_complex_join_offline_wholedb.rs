@@ -233,7 +233,7 @@ fn read_parquet_file(path: &std::path::Path) -> Vec<RecordBatch> {
 // Scenario 2: Multi-Stage PG CDC -> JSON Extract -> Filter -> Dedup -> SCD2 -> Live SeaweedFS S3 Iceberg v2
 // ============================================================================
 
-#[cfg(feature = "control-plane")]
+#[cfg(feature = "lakehouse-cloud")]
 mod scenario2_s3_pipeline {
     use std::fmt;
     use std::future::Future;
@@ -641,6 +641,7 @@ mod scenario2_s3_pipeline {
                     alias: "score_f64".into(),
                 },
             ],
+            table_id_filter: None,
         })
         .expect("filter op");
 
@@ -648,6 +649,9 @@ mod scenario2_s3_pipeline {
             key_columns: vec!["id".into()],
             value_columns: vec![],
             weight_column: None,
+            order_by_column: None,
+            order_desc: false,
+            state_ttl: None,
         })
         .expect("dedup op");
 
@@ -687,7 +691,7 @@ mod scenario2_s3_pipeline {
         );
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && rt.committed_batches.iter().map(|b| b.num_rows()).sum::<usize>() < 4 {
+        while Instant::now() < deadline && rt.committed_batches().iter().map(|b| b.num_rows()).sum::<usize>() < 4 {
             let Some(raw) = repl.read_copy_data(Duration::from_millis(400)).expect("read") else {
                 continue;
             };
@@ -705,8 +709,8 @@ mod scenario2_s3_pipeline {
             Arc::clone(&events_schema),
         );
         rt.step_frame(barrier).expect("epoch barrier");
-        assert_eq!(rt.sealed_ledgers.len(), 1);
-        let ledger = &rt.sealed_ledgers[0];
+        assert_eq!(rt.sealed_ledgers().len(), 1);
+        let ledger = &rt.sealed_ledgers()[0];
         ledger.verify().expect("Four Iron Ledgers must balance on 4-stage pipeline");
         assert_eq!(ledger.aux_dlq_rows, 3, "expected 3 DLQ rows (JSON non-object + NUMERIC NaN + bad float cast); got {ledger:?}");
         assert_eq!(ledger.filtered_rows, 1, "expected 1 filtered low-amount row (id=5); got {ledger:?}");
@@ -716,7 +720,7 @@ mod scenario2_s3_pipeline {
         let mut saw_id1_closed = false;
         let mut saw_id1_platinum_cur = false;
         let mut saw_id6_cur = false;
-        for rb in &rt.committed_batches {
+        for rb in rt.committed_batches() {
             let ids = rb.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
             let tiers = rb.column_by_name("tier").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
             let secrets = rb.column_by_name("secret").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
@@ -767,7 +771,7 @@ mod scenario2_s3_pipeline {
                 .commit_epoch(&IcebergCommitRequest {
                     epoch_id: 1,
                     committed_at_ms: 1_750_000_001_000,
-                    batches: &rt.committed_batches,
+                    batches: rt.committed_batches(),
                 })
                 .await
                 .expect("commit SCD2 batches to SeaweedFS S3");
@@ -925,6 +929,10 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 16_384,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     })
     .expect("join_ou");
     let mut rt_ou = DeterministicRingRuntime::new(None, vec![Box::new(join_ou)], None).with_mode_b(store_ou);
@@ -941,6 +949,10 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 16_384,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     })
     .expect("join_oi");
     let mut rt_oi = DeterministicRingRuntime::new(None, vec![Box::new(join_oi)], None).with_mode_b(store_oi);
@@ -957,6 +969,10 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 16_384,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     })
     .expect("join_3w");
     let mut rt_3w = DeterministicRingRuntime::new(None, vec![Box::new(join_3w)], None).with_mode_b(store_3w);
@@ -987,9 +1003,9 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
                           rt_3w: &mut DeterministicRingRuntime,
                           forwarded: &mut usize,
                           wm: i64| {
-        while *forwarded < rt_ou.committed_batches.len() {
-            let rb = rt_ou.committed_batches[*forwarded].clone();
-            let zw = rt_ou.committed_z_weights[*forwarded].clone();
+        while *forwarded < rt_ou.committed_batches().len() {
+            let rb = rt_ou.committed_batches()[*forwarded].clone();
+            let zw = rt_ou.committed_z_weights()[*forwarded].clone();
             let env = FrameEnvelope::new_data(300, 10, 0, 1, wm, 1, rb.num_rows() as u32);
             let qb = DeltaBatch::try_new(env, rb, None, zw).expect("stage1 qb");
             for sub in scatter_batch_by_key_columns(qb, &["order_id"], 10).expect("scatter stage1->stage2") {
@@ -1041,12 +1057,12 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
             Arc::clone(&empty_s),
         );
         rt.step_frame(barrier).unwrap_or_else(|e| panic!("{label} barrier failed: {e}"));
-        rt.sealed_ledgers[0].verify().unwrap_or_else(|e| panic!("{label} ledger failed: {e}"));
+        rt.sealed_ledgers()[0].verify().unwrap_or_else(|e| panic!("{label} ledger failed: {e}"));
     }
 
     // Reconcile 2-table (orders x users) Z-set multiset vs live PG 16 SQL
     let mut ou_net: BTreeMap<(i64, i64, u64, String, String), i64> = BTreeMap::new();
-    for (rb, zw) in rt_ou.committed_batches.iter().zip(rt_ou.committed_z_weights.iter()) {
+    for (rb, zw) in rt_ou.committed_batches().iter().zip(rt_ou.committed_z_weights().iter()) {
         let oids = rb.column_by_name("order_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let uids = rb.column_by_name("user_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let amts = rb.column_by_name("total_amt").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
@@ -1076,7 +1092,7 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
 
     // Reconcile direct 2-table (orders x order_items) Z-set multiset vs live PG 16 SQL
     let mut oi_net: BTreeMap<(i64, i64, u64, i64, String, i32), i64> = BTreeMap::new();
-    for (rb, zw) in rt_oi.committed_batches.iter().zip(rt_oi.committed_z_weights.iter()) {
+    for (rb, zw) in rt_oi.committed_batches().iter().zip(rt_oi.committed_z_weights().iter()) {
         let oids = rb.column_by_name("order_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let uids = rb.column_by_name("user_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let amts = rb.column_by_name("total_amt").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
@@ -1109,7 +1125,7 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
     // Reconcile 3-table ((orders x users) x order_items) Z-set multiset vs live PG 16 SQL
     type Row3 = (i64, i64, u64, String, String, i64, String, i32);
     let mut w3_net: BTreeMap<Row3, i64> = BTreeMap::new();
-    for (rb, zw) in rt_3w.committed_batches.iter().zip(rt_3w.committed_z_weights.iter()) {
+    for (rb, zw) in rt_3w.committed_batches().iter().zip(rt_3w.committed_z_weights().iter()) {
         let oids = rb.column_by_name("order_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let uids = rb.column_by_name("user_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
         let amts = rb.column_by_name("total_amt").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
@@ -1292,12 +1308,16 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
                 NamedExpr { expr: DlqSafeExpr::Column("amount".into()), alias: "amount".into() },
                 NamedExpr { expr: DlqSafeExpr::Column("updated_at".into()), alias: "updated_at".into() },
             ],
+            table_id_filter: None,
         })
         .expect("filter");
         let dedup = PkDeduplicateUpsertCartridge::new(PkDeduplicateUpsertConfig {
             key_columns: vec!["id".into()],
             value_columns: vec![],
             weight_column: None,
+            order_by_column: None,
+            order_desc: false,
+            state_ttl: None,
         })
         .expect("dedup");
         DeterministicRingRuntime::new(
@@ -1320,10 +1340,10 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
             Arc::clone(&ledger_schema),
         ))
         .expect("offline barrier");
-    rt_offline.sealed_ledgers[0].verify().expect("offline Four Iron Ledgers");
-    assert_eq!(rt_offline.sealed_ledgers[0].sink_committed_rows, 4);
-    assert_eq!(rt_offline.sealed_ledgers[0].filtered_rows, 1);
-    assert_eq!(rt_offline.sealed_ledgers[0].aux_dlq_rows, 1);
+    rt_offline.sealed_ledgers()[0].verify().expect("offline Four Iron Ledgers");
+    assert_eq!(rt_offline.sealed_ledgers()[0].sink_committed_rows, 4);
+    assert_eq!(rt_offline.sealed_ledgers()[0].filtered_rows, 1);
+    assert_eq!(rt_offline.sealed_ledgers()[0].aux_dlq_rows, 1);
 
     // Now run equivalent CDC pipeline over the exact same data on mirror table public.ledger_cdc
     pg.psql(
@@ -1352,8 +1372,8 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
     let mut rt_cdc = build_pipeline();
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline
-        && (rt_cdc.committed_batches.iter().map(|b| b.num_rows()).sum::<usize>() < 4
-            || rt_cdc.aux_dlq_batches.iter().map(|b| b.num_rows()).sum::<usize>() < 1)
+        && (rt_cdc.committed_batches().iter().map(|b| b.num_rows()).sum::<usize>() < 4
+            || rt_cdc.aux_dlq_batches().iter().map(|b| b.num_rows()).sum::<usize>() < 1)
     {
         let Some(raw) = repl.read_copy_data(Duration::from_millis(400)).expect("read") else {
             continue;
@@ -1377,7 +1397,7 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
             Arc::clone(&ledger_schema),
         ))
         .expect("cdc barrier");
-    rt_cdc.sealed_ledgers[0].verify().expect("cdc Four Iron Ledgers");
+    rt_cdc.sealed_ledgers()[0].verify().expect("cdc Four Iron Ledgers");
 
     // Prove 100% exact Offline-vs-CDC parity!
     let extract_ledger_rows = |batches: &[RecordBatch]| -> Vec<(i64, String, i128, i64)> {
@@ -1394,11 +1414,11 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
         out.sort_by_key(|r| r.0);
         out
     };
-    let offline_rows = extract_ledger_rows(&rt_offline.committed_batches);
-    let cdc_rows = extract_ledger_rows(&rt_cdc.committed_batches);
+    let offline_rows = extract_ledger_rows(rt_offline.committed_batches());
+    let cdc_rows = extract_ledger_rows(rt_cdc.committed_batches());
     assert_eq!(offline_rows, cdc_rows, "Offline SQL pull vs PG WAL CDC must be 100% identical!");
-    assert_eq!(rt_offline.sealed_ledgers[0].aux_dlq_rows, rt_cdc.sealed_ledgers[0].aux_dlq_rows);
-    assert_eq!(rt_offline.sealed_ledgers[0].filtered_rows, rt_cdc.sealed_ledgers[0].filtered_rows);
+    assert_eq!(rt_offline.sealed_ledgers()[0].aux_dlq_rows, rt_cdc.sealed_ledgers()[0].aux_dlq_rows);
+    assert_eq!(rt_offline.sealed_ledgers()[0].filtered_rows, rt_cdc.sealed_ledgers()[0].filtered_rows);
 
     // Tear down PG container before local Parquet historical backfill & PyIceberg check
     repl.close().expect("close repl");
@@ -1413,7 +1433,7 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
         .commit_epoch(&IcebergCommitRequest {
             epoch_id: 1,
             committed_at_ms: 1_750_000_010_000,
-            batches: &rt_offline.committed_batches,
+            batches: rt_offline.committed_batches(),
         })
         .expect("commit snapshot v1");
     assert_eq!(r1.metadata_version, 1);
@@ -1441,6 +1461,7 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
                 alias: "recomputed_usd".into(),
             },
         ],
+        table_id_filter: None,
     })
     .expect("recompute op");
     let mut rt_backfill = DeterministicRingRuntime::new(None, vec![Box::new(recompute_op)], None);
@@ -1455,13 +1476,13 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
             Arc::clone(&ledger_schema),
         ))
         .expect("backfill barrier");
-    rt_backfill.sealed_ledgers[0].verify().expect("backfill Four Iron Ledgers");
+    rt_backfill.sealed_ledgers()[0].verify().expect("backfill Four Iron Ledgers");
 
     let r2 = committer
         .commit_epoch(&IcebergCommitRequest {
             epoch_id: 2,
             committed_at_ms: 1_750_000_020_000,
-            batches: &rt_backfill.committed_batches,
+            batches: rt_backfill.committed_batches(),
         })
         .expect("commit snapshot v2");
     assert_eq!(r2.metadata_version, 2);

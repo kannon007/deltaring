@@ -10,17 +10,18 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
     apply_evolutions_to_schema, diff_table_schema, normalize_schema_identifiers, CasePolicy,
-    CommitGuarantee, ConnectorError, DropColumnPolicy, LakehouseTableSink, PreparedToken,
-    SinkCapabilities, SinkCommitReceipt, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId,
-    TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
+    CommitGuarantee, ConnectorError, DropColumnPolicy, LakehouseTableSink, OlapDatePartitionSpec,
+    PreparedToken, SinkCapabilities, SinkCommitReceipt, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
+    TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
 use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LakehouseError;
 pub use crate::olap::olap_ddl::{
-    arrow_type_to_olap_sql, field_to_olap_sql, render_olap_alter_table_sql,
-    render_olap_create_table_sql, OlapDdlExecutor, OlapDialect,
+    arrow_type_to_olap_sql, extract_batch_date_days, field_to_olap_sql, is_missing_partition_error,
+    render_olap_add_date_partition_sql, render_olap_alter_table_sql, render_olap_create_table_sql,
+    render_olap_create_table_sql_with_partition, OlapDdlExecutor, OlapDialect,
 };
 use crate::olap::olap_reflect::{
     align_record_batch, build_delete_by_key_op_batch, build_ordered_op_batch,
@@ -44,6 +45,7 @@ pub struct OlapTableSink<T: StarRocksTransport, D: OlapDdlExecutor> {
     inspected_once: bool, pending_epoch: Option<(String, u64)>, pending_overwrite: bool,
     epoch_txn_started: bool, epoch_already_committed: bool, epoch_rows_written: u64,
     committer: StarRocks2PcCommitter<T>, ddl: D,
+    date_partition: Option<OlapDatePartitionSpec>,
 }
 
 impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
@@ -58,14 +60,12 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
             dialect, table_id: TableId::new(db, tbl), drop_policy: DropColumnPolicy::KeepNullable,
             target_schema: None, pk_columns: Vec::new(), has_unique_key: true, inspected_once: false,
             pending_epoch: None, pending_overwrite: false, epoch_txn_started: false,
-            epoch_already_committed: false, epoch_rows_written: 0, committer, ddl,
+            epoch_already_committed: false, epoch_rows_written: 0, committer, ddl, date_partition: None,
         }
     }
 
-    pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self {
-        self.drop_policy = policy;
-        self
-    }
+    pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
+    pub fn with_date_partition(mut self, part: Option<OlapDatePartitionSpec>) -> Self { self.date_partition = part; self }
 
     pub fn target_schema(&self) -> Option<&SchemaRef> { self.target_schema.as_ref() }
     pub fn pk_columns(&self) -> &[String] { &self.pk_columns }
@@ -107,9 +107,9 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
         match plan {
             TableSchemaPlan::NoOp => Ok(false),
             TableSchemaPlan::CreateTable { schema, pk_columns } => {
-                let sql = render_olap_create_table_sql(
+                let sql = render_olap_create_table_sql_with_partition(
                     self.dialect, &self.table_id.namespace, &self.table_id.name,
-                    schema.as_ref(), &pk_columns,
+                    schema.as_ref(), &pk_columns, self.date_partition.as_ref(),
                 )?;
                 self.ddl.execute_ddl(&sql)?;
                 self.has_unique_key = !pk_columns.is_empty();
@@ -270,7 +270,18 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         if !self.ensure_remote_txn_started()? {
             return Ok(0);
         }
-        let loaded = self.committer.load_batch(&rb)?;
+        let loaded = match self.committer.load_batch(&rb) {
+            Ok(n) => n,
+            Err(e) if self.date_partition.is_some() && is_missing_partition_error(&e.to_string()) => {
+                let dp = self.date_partition.clone().expect("checked");
+                for day in extract_batch_date_days(&rb, &dp.column)? {
+                    let sql = render_olap_add_date_partition_sql(&self.table_id.namespace, &self.table_id.name, dp.granularity, day)?;
+                    self.ddl.execute_ddl(&sql)?;
+                }
+                self.committer.load_batch(&rb)?
+            }
+            Err(e) => return Err(e.into()),
+        };
         self.epoch_rows_written = self.epoch_rows_written.saturating_add(loaded);
         Ok(loaded)
     }
@@ -344,9 +355,12 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         self.pending_epoch = None;
         self.pending_overwrite = false;
         self.epoch_txn_started = false;
-        let txn_id = token
-            .and_then(|t| serde_json::from_slice::<OlapPreparedPayload>(&t.0).ok())
-            .and_then(|p| p.txn_id);
+        let txn_id = match token {
+            Some(t) => serde_json::from_slice::<OlapPreparedPayload>(&t.0)
+                .map_err(|e| ConnectorError::Protocol(format!("corrupt OlapPreparedPayload: {e}")))?
+                .txn_id,
+            None => None,
+        };
         self.committer.abort_label(txn_label, txn_id)?;
         Ok(())
     }

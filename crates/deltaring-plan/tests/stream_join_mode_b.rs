@@ -95,6 +95,10 @@ fn make_separate_config() -> StreamJoinConfig {
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 16_384,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     }
 }
 
@@ -110,6 +114,10 @@ fn make_unified_config() -> StreamJoinConfig {
         side_column: Some("side".into()),
         right_side_value: Some("R".into()),
         bloom_bits_per_vnode: 16_384,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     }
 }
 
@@ -339,10 +347,10 @@ fn one_to_many_orders_items_separate_tables_batch64_vs_16384_bit_exact_on_fjall(
         rt.step_frame(make_epoch_barrier(1)).expect("epoch barrier");
 
         assert_eq!(fjall.committed_epoch().expect("committed"), 1);
-        assert_eq!(rt.sealed_ledgers.len(), 1);
-        rt.sealed_ledgers[0].verify().expect("iron ledger balanced");
-        let committed_rows = rt.sealed_ledgers[0].sink_committed_rows;
-        let dlq_rows: usize = rt.aux_dlq_batches.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(rt.sealed_ledgers().len(), 1);
+        rt.sealed_ledgers()[0].verify().expect("iron ledger balanced");
+        let committed_rows = rt.sealed_ledgers()[0].sink_committed_rows;
+        let dlq_rows: usize = rt.aux_dlq_batches().iter().map(|b| b.num_rows()).sum();
         let parquet = rt.export_committed_parquet().expect("parquet");
         (parquet, dlq_rows, committed_rows)
     };
@@ -431,10 +439,10 @@ fn unified_side_column_interleaved_batch64_vs_16384_bit_exact_on_fjall() {
             rt.step_frame(qb).expect("step");
         }
         rt.step_frame(make_epoch_barrier(1)).expect("barrier");
-        rt.sealed_ledgers[0].verify().expect("ledger");
+        rt.sealed_ledgers()[0].verify().expect("ledger");
         assert_eq!(fjall.committed_epoch().expect("epoch"), 1);
 
-        let dlq_rows: usize = rt.aux_dlq_batches.iter().map(|b| b.num_rows()).sum();
+        let dlq_rows: usize = rt.aux_dlq_batches().iter().map(|b| b.num_rows()).sum();
         let pq = rt.export_committed_parquet().expect("parquet");
         (pq, dlq_rows)
     };
@@ -607,6 +615,10 @@ fn right_value_types_validation_and_pre_right_deterministic_schema() {
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 1_024,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     };
     assert!(StreamJoinCartridge::new(all_seven).is_ok());
 
@@ -659,4 +671,43 @@ fn hot_cache_reuses_handles_and_invalidates_on_restored_vnode_state() {
     let item_for_o1 = build_items_batch(vec![Some("O-1")], vec![Some(1)], vec![Some("S")], vec![1], vec![5.0], vec![1], 1);
     let out_b = op.process(&mut ctx, item_for_o1, &mut state_b).expect("item on fresh state_b");
     assert_eq!(out_b.num_rows(), 0, "must not leak state_a bloom/data into fresh state_b");
+}
+
+#[test]
+fn real_fjall_stream_join_paginated_scan_and_emit_budget_cap() {
+    let tmp = deltaring_state::ScopedTempDir::new("real_sj_budget");
+    let fjall = Arc::new(
+        deltaring_state::FjallStateStore::open(tmp.path().join("fjall"), 8 * 1024 * 1024).unwrap(),
+    );
+
+    // Seed 300 right-side items sharing one hot join key ("HOT") (> 1 scan page of 256 items) on real Fjall.
+    let mut cfg = make_separate_config();
+    cfg.max_emit_rows_per_batch = 500;
+    let mut op = StreamJoinCartridge::new(cfg).unwrap();
+    let mut state = VNodeState::new(0).with_mode_b(Arc::clone(&fjall) as Arc<dyn StateStore>);
+    let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 1_000, filtered_rows: 0, synthesized_rows: 0 };
+
+    let order_ids: Vec<Option<&str>> = vec![Some("HOT"); 300];
+    let item_ids: Vec<Option<i64>> = (1..=300).map(Some).collect();
+    let skus: Vec<Option<&str>> = vec![Some("SKU"); 300];
+    let qtys: Vec<i64> = vec![1; 300];
+    let prices: Vec<f64> = vec![9.5; 300];
+    let r_batch = build_items_batch(order_ids, item_ids, skus, qtys, prices, vec![1; 300], 1);
+    op.process(&mut ctx, r_batch, &mut state).unwrap();
+    fjall.commit_epoch(1).unwrap();
+
+    // 1. Probing with 1 left row spans multiple 256-item Fjall pages cleanly and emits exact 300 rows!
+    let l1 = build_orders_batch(vec![Some("HOT")], vec![Some("alice")], vec![100.0], vec![1], 2);
+    let out = op.process(&mut ctx, l1, &mut state).unwrap();
+    assert_eq!(out.num_rows(), 300, "paginated scan across >256 real Fjall keys must emit all 300 matches");
+
+    // 2. Tightening max_emit_rows_per_batch below fan-out returns a clean budget Err (zero OOM!).
+    let mut capped_cfg = make_separate_config();
+    capped_cfg.max_emit_rows_per_batch = 50;
+    let mut capped_op = StreamJoinCartridge::new(capped_cfg).unwrap();
+    let l2 = build_orders_batch(vec![Some("HOT")], vec![Some("bob")], vec![200.0], vec![1], 3);
+    let err = capped_op
+        .process(&mut ctx, l2, &mut state)
+        .expect_err("fan-out 300 > cap 50 must fail cleanly");
+    assert!(err.to_string().contains("output budget exceeded"), "unexpected error: {err}");
 }

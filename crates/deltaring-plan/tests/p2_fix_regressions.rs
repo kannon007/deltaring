@@ -79,6 +79,10 @@ fn sep_join_config() -> StreamJoinConfig {
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 1024,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     }
 }
 
@@ -217,6 +221,9 @@ fn pk_dedup_allocates_zero_entities_on_zero_weight_and_absent_delete_by_key() {
         key_columns: vec!["id".into()],
         value_columns: vec!["v".into()],
         weight_column: None,
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     })
     .unwrap();
     let schema = Arc::new(Schema::new(vec![
@@ -268,6 +275,10 @@ fn stream_join_two_table_conflicting_payload_types_right_dlq_symmetric_null_left
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 1024,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     };
 
     // Sub-case A: Right-side DLQ arrives BEFORE any Left batch -> key-only nullable left schema,
@@ -359,17 +370,17 @@ fn stream_join_two_table_conflicting_payload_types_right_dlq_symmetric_null_left
         Arc::clone(&left_schema),
     );
     rt.step_frame(barrier).unwrap();
-    rt.sealed_ledgers[0].verify().unwrap();
-    assert_eq!(rt.sealed_ledgers[0].source_rows, 4);
-    assert_eq!(rt.sealed_ledgers[0].sink_committed_rows, 1);
-    assert_eq!(rt.sealed_ledgers[0].aux_dlq_rows, 2);
+    rt.sealed_ledgers()[0].verify().unwrap();
+    assert_eq!(rt.sealed_ledgers()[0].source_rows, 4);
+    assert_eq!(rt.sealed_ledgers()[0].sink_committed_rows, 1);
+    assert_eq!(rt.sealed_ledgers()[0].aux_dlq_rows, 2);
 
-    let committed = &rt.committed_batches[0];
+    let committed = &rt.committed_batches()[0];
     assert_eq!(committed.num_rows(), 1);
     assert_eq!(committed.column_by_name("payload").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0), 4200);
     assert_eq!(committed.column_by_name("right_payload").unwrap().as_any().downcast_ref::<BinaryViewArray>().unwrap().value(0), b"ok-bin");
 
-    let dlq = &rt.aux_dlq_batches[0];
+    let dlq = &rt.aux_dlq_batches()[0];
     assert_eq!(dlq.num_rows(), 2);
     assert!(dlq.column_by_name("order_id").unwrap().is_null(0));
     assert!(dlq.column_by_name("order_id").unwrap().is_null(1));

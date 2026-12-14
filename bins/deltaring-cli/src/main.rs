@@ -3,6 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod cli;
+mod cli_ops;
+mod compact_cmd;
+mod dlq_cmd;
+mod job_cmd;
+mod ops_cmd;
+mod reconcile_cmd;
+mod schema_loader;
+mod shadow_cmd;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,8 +19,8 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use deltaring_plan::{
-    compile_json_spec, decode_topology, eject_rust_cartridge, encode_topology, PartitionStrategy,
-    PipelineAssembler, PipelineTopology, SqlCompiler,
+    compile_json_spec, decode_topology, eject_rust_cartridge, encode_topology,
+    is_compiled_job_bytes, PartitionStrategy, PipelineAssembler, PipelineTopology, SqlCompiler,
 };
 use deltaring_wasm::{WasmRuntimeEngine, DEFAULT_BASE_FUEL};
 use serde::Serialize;
@@ -23,32 +31,44 @@ use crate::cli::{
 };
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    match parse_args(std::env::args().skip(1)) {
+        Ok(Command::Run(path)) => job_cmd::cmd_run_job(&path),
+        Ok(Command::DryRun(a)) => ops_cmd::cmd_dry_run(&a),
+        Ok(Command::Diff(a)) => ops_cmd::cmd_diff(&a),
+        Ok(Command::Status(a)) => ops_cmd::cmd_status(&a),
+        Ok(Command::Doctor(a)) => ops_cmd::cmd_doctor(&a),
+        Ok(Command::RecoverTable(a)) => ops_cmd::cmd_recover_table(&a),
+        Ok(Command::Dlq(c)) => dlq_cmd::cmd_dlq(&c),
+        Ok(Command::Reconcile(a)) => reconcile_cmd::cmd_reconcile(&a),
+        Ok(Command::Compact(a)) => compact_cmd::cmd_compact(&a),
+        Ok(Command::ShadowDiff(a)) => shadow_cmd::cmd_shadow_diff(&a),
+        Ok(cmd) => match dispatch(cmd) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("error: {msg}");
+                ExitCode::FAILURE
+            }
+        },
         Err(msg) => {
             eprintln!("error: {msg}");
-            ExitCode::FAILURE
+            ExitCode::from(2)
         }
     }
 }
 
-fn run() -> Result<(), String> {
-    match parse_args(std::env::args().skip(1))? {
-        Command::Help => {
-            println!("{USAGE}");
-            Ok(())
-        }
+fn dispatch(cmd: Command) -> Result<(), String> {
+    match cmd {
+        Command::Help => { println!("{USAGE}"); Ok(()) }
         Command::Version => {
-            println!(
-                "deltaring v{} — topology & eject toolchain",
-                env!("CARGO_PKG_VERSION")
-            );
+            println!("deltaring v{} — single-job runner, ops & reconcile toolchain", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        Command::CompileJob(args) => job_cmd::cmd_compile_job(&args),
         Command::Compile(args) => cmd_compile(args),
         Command::Inspect(args) => cmd_inspect(args),
         Command::Eject(args) => cmd_eject(args),
         Command::ValidateWasm(args) => cmd_validate_wasm(args),
+        _ => unreachable!(),
     }
 }
 
@@ -86,16 +106,11 @@ fn read_plan_pb(path: &Path) -> Result<PipelineTopology, String> {
 fn write_output_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create output directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create output directory '{}': {e}", parent.display()))?;
         }
     }
-    fs::write(path, bytes)
-        .map_err(|e| format!("failed to write '{}': {e}", path.display()))
+    fs::write(path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))
 }
 
 fn apply_metadata_overrides(
@@ -188,7 +203,12 @@ struct InspectEdgeReport {
 }
 
 fn cmd_inspect(args: InspectArgs) -> Result<(), String> {
-    let topology = read_plan_pb(&args.plan)?;
+    let raw_bytes = fs::read(&args.plan)
+        .map_err(|e| format!("failed to read plan '{}': {e}", args.plan.display()))?;
+    if is_compiled_job_bytes(&raw_bytes) {
+        return job_cmd::cmd_inspect_compiled_job(&raw_bytes, &args);
+    }
+    let topology = decode_topology(&raw_bytes).map_err(|e| e.to_string())?;
     let assembled = wasm_assembler()?
         .assemble(&topology)
         .map_err(|e| format!("topology validation failed: {e}"))?;

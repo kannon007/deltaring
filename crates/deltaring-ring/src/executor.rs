@@ -8,8 +8,7 @@ use deltaring_core::{
     consolidate_z_batch, frame_flags, CoreError, EpochIronLedger, FrameKind, DeltaBatch,
 };
 use deltaring_state::{
-    snapshot_group_of, FrozenGroupSnapshot, StaggeredStateShardMap, StateStore, VNodeState,
-    SNAPSHOT_GROUPS,
+    FrozenGroupSnapshot, StaggeredStateShardMap, StateStore, VNodeState,
 };
 
 use crate::alp_export::export_batches_to_alp_parquet;
@@ -31,6 +30,9 @@ pub struct EpochBarrierMeta {
     pub skew: Option<SkewCombinerSnapshot>,
 }
 
+/// Maximum recent per-epoch ledgers retained in RAM and `manifest.json` (older epochs fold into `cumulative_ledger`).
+pub const DEFAULT_MAX_RETAINED_SEALED_LEDGERS: usize = 256;
+
 type SplitEgress = (RecordBatch, Option<ScalarBuffer<i32>>, Option<RecordBatch>);
 
 /// Pure synchronous deterministic compute ring runtime (`deltaring-ring`).
@@ -45,13 +47,26 @@ pub struct DeterministicRingRuntime {
     pub(crate) migrating_tails: BTreeMap<u16, MigratingTail>,
     pub(crate) current_watermark_ts: i64,
     current_ledger: EpochIronLedger,
+    cumulative_ledger: EpochIronLedger,
+    last_sealed_epoch_id: u64,
+    max_retained_sealed_ledgers: usize,
     tainted: bool,
     has_unsealed_frames: bool,
-    pub sealed_ledgers: Vec<EpochIronLedger>,
-    pub committed_batches: Vec<RecordBatch>,
-    pub committed_z_weights: Vec<Option<ScalarBuffer<i32>>>,
-    pub aux_dlq_batches: Vec<RecordBatch>,
-    pub snapshots: Vec<FrozenGroupSnapshot>,
+    sealed_ledgers: Vec<EpochIronLedger>,
+    committed_batches: Vec<RecordBatch>,
+    committed_z_weights: Vec<Option<ScalarBuffer<i32>>>,
+    aux_dlq_batches: Vec<RecordBatch>,
+    snapshots: Vec<FrozenGroupSnapshot>,
+}
+
+fn fold_ledger_into(acc: &mut EpochIronLedger, l: &EpochIronLedger) {
+    acc.epoch_id = acc.epoch_id.max(l.epoch_id);
+    acc.source_rows = acc.source_rows.saturating_add(l.source_rows);
+    acc.synthesized_rows = acc.synthesized_rows.saturating_add(l.synthesized_rows);
+    acc.sink_committed_rows = acc.sink_committed_rows.saturating_add(l.sink_committed_rows);
+    acc.filtered_rows = acc.filtered_rows.saturating_add(l.filtered_rows);
+    acc.aux_dlq_rows = acc.aux_dlq_rows.saturating_add(l.aux_dlq_rows);
+    acc.numeric_checksum = acc.numeric_checksum.saturating_add(l.numeric_checksum);
 }
 
 impl DeterministicRingRuntime {
@@ -65,10 +80,39 @@ impl DeterministicRingRuntime {
             state_shards: StaggeredStateShardMap::new(), schema_aligner: initial_aligner, initial_schema,
             barrier_meta: BTreeMap::new(), operators, checksum_column, skew_combiner: None,
             migrating_tails: BTreeMap::new(), current_watermark_ts: i64::MIN,
-            current_ledger: EpochIronLedger::new(0), tainted: false, has_unsealed_frames: false,
-            sealed_ledgers: Vec::new(), committed_batches: Vec::new(), committed_z_weights: Vec::new(),
+            current_ledger: EpochIronLedger::new(0), cumulative_ledger: EpochIronLedger::new(0),
+            last_sealed_epoch_id: 0, max_retained_sealed_ledgers: DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
+            tainted: false, has_unsealed_frames: false, sealed_ledgers: Vec::new(),
+            committed_batches: Vec::new(), committed_z_weights: Vec::new(),
             aux_dlq_batches: Vec::new(), snapshots: Vec::new(),
         }
+    }
+
+    #[inline] pub fn sealed_ledgers(&self) -> &[EpochIronLedger] { &self.sealed_ledgers }
+    #[inline] pub fn cumulative_ledger(&self) -> EpochIronLedger { self.cumulative_ledger }
+    #[inline] pub fn last_sealed_epoch_id(&self) -> u64 { self.last_sealed_epoch_id }
+    #[inline] pub fn committed_batches(&self) -> &[RecordBatch] { &self.committed_batches }
+    #[inline] pub fn committed_z_weights(&self) -> &[Option<ScalarBuffer<i32>>] { &self.committed_z_weights }
+    #[inline] pub fn aux_dlq_batches(&self) -> &[RecordBatch] { &self.aux_dlq_batches }
+    #[inline] pub fn snapshots(&self) -> &[FrozenGroupSnapshot] { &self.snapshots }
+    pub fn with_max_retained_sealed_ledgers(mut self, max: usize) -> Self {
+        self.max_retained_sealed_ledgers = max;
+        self
+    }
+
+    /// Atomically drains committed batches paired 1:1 with their optional Z-weight buffers.
+    pub fn drain_committed_with_weights(&mut self) -> Vec<(RecordBatch, Option<ScalarBuffer<i32>>)> {
+        debug_assert_eq!(self.committed_batches.len(), self.committed_z_weights.len());
+        self.committed_batches.drain(..).zip(self.committed_z_weights.drain(..)).collect()
+    }
+    pub fn drain_aux_dlq(&mut self) -> Vec<RecordBatch> { std::mem::take(&mut self.aux_dlq_batches) }
+    pub fn drain_snapshots(&mut self) -> Vec<FrozenGroupSnapshot> { std::mem::take(&mut self.snapshots) }
+    pub(crate) fn clear_after_checkpoint(&mut self) {
+        self.snapshots.clear();
+        self.barrier_meta.clear();
+        self.committed_batches.clear();
+        self.committed_z_weights.clear();
+        self.aux_dlq_batches.clear();
     }
 
     #[inline] pub fn watermark_ts(&self) -> i64 { self.current_watermark_ts }
@@ -81,7 +125,7 @@ impl DeterministicRingRuntime {
     #[inline] pub(crate) fn check_not_tainted(&self) -> Result<(), CoreError> {
         if self.tainted { Err(CoreError::StateStore("runtime tainted by partial Mode-A mutation; recover from checkpoint".into())) } else { Ok(()) }
     }
-    #[inline] fn vnode_gen(&self, vid: u16) -> u64 {
+    #[inline] pub(crate) fn vnode_gen(&self, vid: u16) -> u64 {
         self.state_shards.shard(vid).map_or(0, VNodeState::total_mutation_gen)
     }
     #[inline] pub fn initial_schema(&self) -> Option<&(SchemaRef, u32)> { self.initial_schema.as_ref() }
@@ -91,10 +135,37 @@ impl DeterministicRingRuntime {
     pub fn set_mode_b(&mut self, store: Arc<dyn StateStore>) { self.state_shards.set_mode_b(store); }
     #[inline] pub fn set_watermark_ts(&mut self, watermark_ts: i64) { self.current_watermark_ts = watermark_ts; }
     #[inline] pub fn operator_count(&self) -> usize { self.operators.len() }
+
+    /// Collects structural state schema fingerprints across all stateful operator slots.
+    pub fn collect_state_schema_fingerprints(&self) -> Vec<crate::checkpoint_manifest::OperatorStateSchema> {
+        self.operators.iter().enumerate().filter_map(|(i, op)| {
+            op.state_schema_signature().map(|mut s| { s.slot_id = i as u16; s })
+        }).collect()
+    }
     pub fn with_skew_combiner(mut self, combiner: AutoSkewCombiner) -> Self { self.skew_combiner = Some(combiner); self }
     #[inline] pub fn skew_combiner(&self) -> Option<&AutoSkewCombiner> { self.skew_combiner.as_ref() }
     #[inline] pub(crate) fn skew_combiner_mut(&mut self) -> Option<&mut AutoSkewCombiner> { self.skew_combiner.as_mut() }
     pub fn restore_ledgers(&mut self, ledgers: Vec<EpochIronLedger>, next_epoch_id: u64) {
+        let mut cumulative = EpochIronLedger::new(0);
+        for l in &ledgers { fold_ledger_into(&mut cumulative, l); }
+        self.restore_ledgers_with_cumulative(ledgers, cumulative, next_epoch_id);
+    }
+
+    pub fn restore_ledgers_with_cumulative(
+        &mut self,
+        mut ledgers: Vec<EpochIronLedger>,
+        cumulative: EpochIronLedger,
+        next_epoch_id: u64,
+    ) {
+        if ledgers.len() > self.max_retained_sealed_ledgers {
+            let excess = ledgers.len() - self.max_retained_sealed_ledgers;
+            ledgers.drain(..excess);
+        }
+        self.last_sealed_epoch_id = ledgers
+            .last()
+            .map_or(cumulative.epoch_id, |l| l.epoch_id)
+            .max(next_epoch_id.saturating_sub(1));
+        self.cumulative_ledger = cumulative;
         self.sealed_ledgers = ledgers;
         self.current_ledger = EpochIronLedger::new(next_epoch_id);
         self.has_unsealed_frames = false;
@@ -202,7 +273,14 @@ impl DeterministicRingRuntime {
                 Ok(())
             }
             Err(err) => {
-                if let Some(ref store) = mode_b { let _ = store.rollback_savepoint(); }
+                if let Some(ref store) = mode_b {
+                    if let Err(rb_err) = store.rollback_savepoint() {
+                        self.tainted = true;
+                        return Err(CoreError::StateStore(format!(
+                            "{err}; Mode-B rollback_savepoint failed: {rb_err}"
+                        )));
+                    }
+                }
                 Err(err)
             }
         }
@@ -248,7 +326,7 @@ impl DeterministicRingRuntime {
             FrameKind::WatermarkHeartbeat => self.step_watermark_atomic(&frame),
             FrameKind::SchemaEvolution => self.apply_schema_evolution(frame),
             FrameKind::EpochBarrier => (|| {
-                let prev = self.sealed_ledgers.last().map_or(0, |l| l.epoch_id);
+                let prev = self.last_sealed_epoch_id;
                 if frame.envelope.epoch_id <= prev {
                     return Err(CoreError::StateStore(format!("non-monotonic or zero epoch_id {} <= {prev}", frame.envelope.epoch_id)));
                 }
@@ -256,7 +334,15 @@ impl DeterministicRingRuntime {
                 candidate.epoch_id = frame.envelope.epoch_id;
                 candidate.verify()?;
                 if let Some(store) = self.state_shards.mode_b() { store.commit_epoch(frame.envelope.epoch_id)?; }
-                self.sealed_ledgers.push(candidate);
+                fold_ledger_into(&mut self.cumulative_ledger, &candidate);
+                self.last_sealed_epoch_id = candidate.epoch_id;
+                if self.max_retained_sealed_ledgers > 0 {
+                    self.sealed_ledgers.push(candidate);
+                    if self.sealed_ledgers.len() > self.max_retained_sealed_ledgers {
+                        let excess = self.sealed_ledgers.len() - self.max_retained_sealed_ledgers;
+                        self.sealed_ledgers.drain(..excess);
+                    }
+                }
                 self.state_shards.freeze_epoch_groups(frame.envelope.epoch_id, &mut self.snapshots);
                 let schema = self.schema_aligner.as_ref().map(|a| (a.active_schema().clone(), a.active_schema_ver()));
                 let skew = self.skew_combiner.as_ref().map(AutoSkewCombiner::snapshot);
@@ -298,72 +384,6 @@ impl DeterministicRingRuntime {
         res
     }
 
-    /// Replays a single frame during staggered crash-recovery catch-up:
-    /// - Replays `Mode A` and `Mode B` catch-up overlay in lockstep ONLY for VNodes whose
-    ///   restored `group_epochs[group] < epoch_id`.
-    /// - Suppresses duplicate sink/DLQ egress and ledger mutations; rolls back Mode-B overlay on `Err`.
-    pub fn step_frame_catchup(
-        &mut self,
-        frame: DeltaBatch,
-        group_epochs: &[Option<u64>; SNAPSHOT_GROUPS],
-    ) -> Result<(), CoreError> {
-        self.check_not_tainted()?;
-        let prev_wm = self.current_watermark_ts;
-        self.current_watermark_ts = self.current_watermark_ts.max(frame.envelope.watermark_ts);
-        let epoch_id = frame.envelope.epoch_id;
-        let res: Result<(), CoreError> = match frame.envelope.kind {
-            FrameKind::VNodeMigration | FrameKind::EpochBarrier => Ok(()),
-            FrameKind::SchemaEvolution => self.apply_schema_evolution(frame),
-            FrameKind::WatermarkHeartbeat if (frame.envelope.flags & frame_flags::BROADCAST_VNODE) != 0 => {
-                let wm = self.current_watermark_ts;
-                let pre_gens: Vec<(u16, u64)> = self.state_shards.active_vnode_ids().into_iter()
-                    .filter(|&vid| epoch_id > group_epochs[snapshot_group_of(vid)].unwrap_or(0))
-                    .map(|vid| (vid, self.vnode_gen(vid))).collect();
-                let r = pre_gens.iter().try_for_each(|&(vid, _)| self.run_watermark_pipeline(vid, epoch_id, wm).map(|_| ()));
-                if r.is_err() && pre_gens.iter().any(|&(vid, pre)| self.vnode_gen(vid) != pre) { self.tainted = true; }
-                r
-            }
-            FrameKind::WatermarkHeartbeat => {
-                let vid = frame.envelope.vnode_id;
-                if epoch_id <= group_epochs[snapshot_group_of(vid)].unwrap_or(0) { Ok(()) } else {
-                    let pre = self.vnode_gen(vid);
-                    let r = self.run_watermark_pipeline(vid, epoch_id, self.current_watermark_ts).map(|_| ());
-                    if r.is_err() && self.vnode_gen(vid) != pre { self.tainted = true; }
-                    r
-                }
-            }
-            FrameKind::Data => {
-                let vid = frame.envelope.vnode_id;
-                if frame.num_rows() == 0 {
-                    Ok(())
-                } else if epoch_id <= group_epochs[snapshot_group_of(vid)].unwrap_or(0) {
-                    let aligned = match self.schema_aligner {
-                        Some(ref aligner) => aligner.align_batch(frame)?,
-                        None => frame,
-                    };
-                    if let Some(ref mut c) = self.skew_combiner { c.observe_only(&aligned)?; }
-                    Ok(())
-                } else {
-                    let (pre, existed) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
-                    let r = self.run_data_pipeline(frame, true, false).map(|_| ());
-                    if r.is_err() {
-                        if self.vnode_gen(vid) != pre { self.tainted = true; }
-                        else if !existed { self.state_shards.remove_shard(vid); }
-                    }
-                    r
-                }
-            }
-        };
-        if let Err(err) = res {
-            self.current_watermark_ts = prev_wm;
-            if let Some(store) = self.state_shards.mode_b() {
-                let _ = store.rollback_uncommitted();
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
     /// Exports committed batches as deterministic Zstd Parquet bytes.
     pub fn export_committed_parquet(&self) -> Result<Vec<u8>, CoreError> { export_batches_to_parquet(&self.committed_batches) }
 
@@ -397,9 +417,9 @@ mod tests {
         let f2 = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 200, 1, 1), b2, None, None).unwrap();
         rt.step_frame(f2).unwrap();
 
-        assert_eq!(rt.committed_batches.len(), 2);
-        assert_eq!(rt.committed_z_weights.len(), 2);
-        assert_eq!(rt.committed_z_weights[0].as_deref(), Some(&[1i32, -1][..]));
-        assert_eq!(rt.committed_z_weights[1], None);
+        assert_eq!(rt.committed_batches().len(), 2);
+        assert_eq!(rt.committed_z_weights().len(), 2);
+        assert_eq!(rt.committed_z_weights()[0].as_deref(), Some(&[1i32, -1][..]));
+        assert_eq!(rt.committed_z_weights()[1], None);
     }
 }

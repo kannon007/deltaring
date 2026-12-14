@@ -6,6 +6,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
 use deltaring_connector::{ColumnEvolution, ConnectorError, RdbmsDialect, TableId, TableSpec};
 
+use super::adapter::AdbcDialectExecutor;
 use super::{quote_pks_with_case, validate_mssql_ident, OracleDialect, SqlServerDialect};
 
 pub(crate) const DIALECT_LEDGER_TABLE: &str = "_deltaring_sink_commits";
@@ -48,6 +49,16 @@ pub trait EnterpriseRdbmsDialect: RdbmsDialect {
         kept_schema: &Schema,
         pk_columns: &[String],
     ) -> Result<String, ConnectorError>;
+    fn build_lookahead_split_query_with_ctx(
+        &self, spec: &TableSpec, has_cursor: bool, target_rows: usize, _scn: Option<u64>, _rv_col: Option<&str>,
+    ) -> Result<String, ConnectorError> {
+        self.build_lookahead_split_query(spec, has_cursor, target_rows)
+    }
+    fn resolve_snapshot_scn(&self, _exec: &mut dyn AdbcDialectExecutor) -> Result<Option<u64>, ConnectorError> { Ok(None) }
+    fn begin_snapshot_isolation_sql(&self) -> Option<&'static str> { None }
+    fn rowversion_column_name(&self) -> Option<&str> { None }
+    fn resolve_rowversion_upper(&self, _exec: &mut dyn AdbcDialectExecutor) -> Result<Option<u64>, ConnectorError> { Ok(None) }
+    fn build_rowid_lookahead_query(&self, _spec: &TableSpec, _has_cursor: bool, _rows: usize, _scn: Option<u64>) -> Result<Option<String>, ConnectorError> { Ok(None) }
 }
 
 fn render_pk_safe_type<D: EnterpriseRdbmsDialect>(
@@ -134,13 +145,16 @@ impl EnterpriseRdbmsDialect for SqlServerDialect {
     fn case_sensitive_identifiers(&self) -> bool { false }
     fn stage_table_name(&self) -> &'static str { "#stage" }
 
-    fn build_lookahead_split_query(
-        &self,
-        spec: &TableSpec,
-        has_cursor: bool,
-        target_rows: usize,
-    ) -> Result<String, ConnectorError> {
-        self.render_next_split_sql(spec, has_cursor, target_rows, 2)
+    fn build_lookahead_split_query(&self, spec: &TableSpec, has_cursor: bool, target_rows: usize) -> Result<String, ConnectorError> {
+        self.render_next_split_sql(spec, has_cursor, target_rows, 2, self.rowversion_column())
+    }
+    fn build_lookahead_split_query_with_ctx(&self, spec: &TableSpec, has_cursor: bool, target_rows: usize, _scn: Option<u64>, rv_col: Option<&str>) -> Result<String, ConnectorError> {
+        self.render_next_split_sql(spec, has_cursor, target_rows, 2, rv_col.or_else(|| self.rowversion_column()))
+    }
+    fn begin_snapshot_isolation_sql(&self) -> Option<&'static str> { self.snapshot_isolation().then_some(Self::begin_snapshot_tx_sql()) }
+    fn rowversion_column_name(&self) -> Option<&str> { self.rowversion_column() }
+    fn resolve_rowversion_upper(&self, exec: &mut dyn AdbcDialectExecutor) -> Result<Option<u64>, ConnectorError> {
+        if self.rowversion_column().is_some() { Ok(Some(Self::resolve_safe_rowversion_upper(exec)?)) } else { Ok(None) }
     }
 
     fn rename_next_split_params(&self, low_rb: &RecordBatch) -> Result<RecordBatch, ConnectorError> {
@@ -260,13 +274,17 @@ impl EnterpriseRdbmsDialect for OracleDialect {
     fn case_sensitive_identifiers(&self) -> bool { true }
     fn stage_table_name(&self) -> &'static str { "ora$ptt_stage_tmp" }
 
-    fn build_lookahead_split_query(
-        &self,
-        spec: &TableSpec,
-        has_cursor: bool,
-        target_rows: usize,
-    ) -> Result<String, ConnectorError> {
-        self.render_next_split_sql(spec, has_cursor, target_rows, 2)
+    fn build_lookahead_split_query(&self, spec: &TableSpec, has_cursor: bool, target_rows: usize) -> Result<String, ConnectorError> {
+        self.render_next_split_sql(spec, has_cursor, target_rows, 2, None)
+    }
+    fn build_lookahead_split_query_with_ctx(&self, spec: &TableSpec, has_cursor: bool, target_rows: usize, scn: Option<u64>, _rv_col: Option<&str>) -> Result<String, ConnectorError> {
+        self.render_next_split_sql(spec, has_cursor, target_rows, 2, scn)
+    }
+    fn resolve_snapshot_scn(&self, exec: &mut dyn AdbcDialectExecutor) -> Result<Option<u64>, ConnectorError> {
+        Ok(Some(match self.snapshot_scn() { Some(s) => s, None => Self::resolve_snapshot_scn(exec)? }))
+    }
+    fn build_rowid_lookahead_query(&self, spec: &TableSpec, has_cursor: bool, rows: usize, scn: Option<u64>) -> Result<Option<String>, ConnectorError> {
+        Ok(Some(self.build_rowid_lookahead_split_query(spec, has_cursor, rows, 2, scn)?))
     }
 
     fn rename_next_split_params(&self, low_rb: &RecordBatch) -> Result<RecordBatch, ConnectorError> {

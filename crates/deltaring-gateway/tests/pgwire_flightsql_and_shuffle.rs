@@ -337,9 +337,9 @@ async fn two_node_distributed_flight_shuffle_with_live_fugue_vnode_migration_is_
     let mut rt_ref = DeterministicRingRuntime::new(None, ops_ref, Some("vwap_factor".into()));
     for f in &frames { rt_ref.step_frame(f.clone()).unwrap(); }
     rt_ref.step_frame(epoch_barrier.clone()).unwrap();
-    let ref_ledger = rt_ref.sealed_ledgers[0];
+    let ref_ledger = rt_ref.sealed_ledgers()[0];
     ref_ledger.verify().unwrap();
-    let ref_parquet = canonical_sorted_parquet(&rt_ref.committed_batches);
+    let ref_parquet = canonical_sorted_parquet(rt_ref.committed_batches());
 
     // 2. Two live gRPC DeltaFlightNodes
     let cat0 = ControlPlaneCatalog::new();
@@ -422,8 +422,8 @@ async fn two_node_distributed_flight_shuffle_with_live_fugue_vnode_migration_is_
     drain_and_step(&node1, &mut rt1);
 
     // Verify 100% Iron Ledger conservation & exact sum equality vs single-node reference
-    let l0 = rt0.sealed_ledgers[0];
-    let l1 = rt1.sealed_ledgers[0];
+    let l0 = rt0.sealed_ledgers()[0];
+    let l1 = rt1.sealed_ledgers()[0];
     l0.verify().unwrap();
     l1.verify().unwrap();
     assert_eq!(l0.source_rows + l1.source_rows, ref_ledger.source_rows);
@@ -435,8 +435,8 @@ async fn two_node_distributed_flight_shuffle_with_live_fugue_vnode_migration_is_
 
     // Verify 100% byte-for-byte identical canonical Parquet output vs single-node reference
     let mut combined = Vec::new();
-    combined.extend_from_slice(&rt0.committed_batches);
-    combined.extend_from_slice(&rt1.committed_batches);
+    combined.extend_from_slice(rt0.committed_batches());
+    combined.extend_from_slice(rt1.committed_batches());
     let dist_parquet = canonical_sorted_parquet(&combined);
     assert_eq!(dist_parquet, ref_parquet, "2-node Flight Shuffle + live Fugue migration must be 100% bit-exact");
 }

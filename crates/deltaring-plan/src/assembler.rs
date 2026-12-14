@@ -823,7 +823,7 @@ mod tests {
             runtime.step_frame(barrier).expect("epoch barrier verifies ledger");
 
             let parquet_bytes = runtime.export_committed_parquet().expect("parquet bytes");
-            let ledger = runtime.sealed_ledgers[0];
+            let ledger = runtime.sealed_ledgers()[0];
             (parquet_bytes, ledger)
         };
 

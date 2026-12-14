@@ -6,10 +6,13 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["wasm-jit"]
-wasm-jit = ["deltaring-wasm/jit"]
+default = ["wasm-jit", "callout"]
+wasm = ["deltaring-plan/wasm"]
+wasm-jit = ["wasm", "deltaring-wasm/jit", "deltaring-plan/wasm-jit"]
+callout = ["dep:deltaring-gateway"]
+sql-compiler = ["deltaring-plan/sql-compiler"]
+lakehouse-cloud = ["deltaring-connectors/lakehouse-cloud"]
 jemalloc = ["dep:tikv-jemallocator"]
-control-plane = ["dep:tokio", "deltaring-gateway/flight", "deltaring-connectors/lakehouse-cloud", "deltaring-plan/sql-compiler"]
 
 [dependencies]
 arrow-array.workspace = true
@@ -17,12 +20,18 @@ arrow-schema.workspace = true
 deltaring-core.workspace = true
 deltaring-state.workspace = true
 deltaring-ring.workspace = true
-deltaring-plan = { workspace = true, default-features = false }
+deltaring-plan = { workspace = true, default-features = false, features = ["wasm"] }
 deltaring-wasm = { workspace = true, default-features = false }
 deltaring-connector.workspace = true
 deltaring-connectors.workspace = true
-deltaring-gateway.workspace = true
-tokio = { workspace = true, optional = true }
+deltaring-gateway = { workspace = true, default-features = false, optional = true }
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+signal-hook.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ctrlc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }
@@ -35,6 +44,7 @@ futures.workspace = true
 object_store.workspace = true
 parquet.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true

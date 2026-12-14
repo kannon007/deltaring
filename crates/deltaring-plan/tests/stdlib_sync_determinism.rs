@@ -69,8 +69,8 @@ fn run_dual_mode(
     rt.step_frame(barrier).expect("epoch barrier");
 
     let pq = rt.export_committed_parquet().expect("parquet");
-    let dlq_rows: usize = rt.aux_dlq_batches.iter().map(RecordBatch::num_rows).sum();
-    (pq, rt.sealed_ledgers[0], dlq_rows)
+    let dlq_rows: usize = rt.aux_dlq_batches().iter().map(RecordBatch::num_rows).sum();
+    (pq, rt.sealed_ledgers()[0], dlq_rows)
 }
 
 #[test]
@@ -85,12 +85,16 @@ fn assembler_registers_all_sync_builtins_and_rejects_invalid_configs() {
             expr: DlqSafeExpr::Column("a".to_string()),
             alias: "a".to_string(),
         }],
+        table_id_filter: None,
     })
     .unwrap();
     let pk_cfg = serde_json::to_vec(&PkDeduplicateUpsertConfig {
         key_columns: vec!["id".to_string()],
         value_columns: vec![],
         weight_column: Some("_z".to_string()),
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     })
     .unwrap();
     let json_cfg = serde_json::to_vec(&StringViewJsonExtractConfig {
@@ -209,6 +213,7 @@ fn vector_project_filter_dlq_zero_row_and_dual_mode_determinism() {
                 alias: "unit_price".to_string(),
             },
         ],
+        table_id_filter: None,
     };
 
     // 0-row batch after filtering preserves projected schema.
@@ -370,6 +375,9 @@ fn pk_deduplicate_upsert_direct_retractions_and_dual_mode_determinism() {
         key_columns: vec!["id".to_string()],
         value_columns: vec!["val".to_string()],
         weight_column: Some("_z".to_string()),
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
     let mut op = PkDeduplicateUpsertCartridge::new(cfg.clone()).unwrap();
     let schema = Arc::new(Schema::new(vec![
@@ -933,12 +941,16 @@ fn chained_pipeline_json_project_filter_pk_dedup_and_scd2_zero_vnode_collision()
                 alias: "amount".to_string(),
             },
         ],
+        table_id_filter: None,
     };
 
     let pk_cfg = PkDeduplicateUpsertConfig {
         key_columns: vec!["id".to_string()],
         value_columns: vec!["tier".to_string(), "amount".to_string()],
         weight_column: None,
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
 
     let scd_cfg = ScdType2Config {
@@ -1063,11 +1075,17 @@ fn chained_two_pk_dedup_stages_zero_slot_collision() {
         key_columns: vec!["id".to_string()],
         value_columns: vec!["val".to_string()],
         weight_column: None,
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
     let stage2_cfg = PkDeduplicateUpsertConfig {
         key_columns: vec!["id".to_string()],
         value_columns: vec!["val".to_string(), "extra".to_string()],
         weight_column: Some("_z".to_string()),
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
 
     let topo = PipelineTopology {
@@ -1128,9 +1146,9 @@ fn chained_two_pk_dedup_stages_zero_slot_collision() {
         Arc::clone(&schema),
     ))
     .unwrap();
-    assert!(rt.sealed_ledgers[0].is_balanced());
-    assert_eq!(rt.committed_batches.len(), 1);
-    let out = &rt.committed_batches[0];
+    assert!(rt.sealed_ledgers()[0].is_balanced());
+    assert_eq!(rt.committed_batches().len(), 1);
+    let out = &rt.committed_batches()[0];
     let vals = out.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
     let extras = out
         .column(2)
@@ -1161,6 +1179,9 @@ fn crash_recovery_pure_soa_pk_dedup_and_scd2_exact_retractions() {
         key_columns: vec!["id".to_string()],
         value_columns: vec!["val".to_string()],
         weight_column: Some("_z".to_string()),
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
     let scd_cfg = ScdType2Config {
         key_columns: vec!["acct".to_string()],
@@ -1419,6 +1440,9 @@ fn mid_stream_schema_evolution_add_column_updates_pre_ddl_key() {
                 key_columns: vec!["id".to_string()],
                 value_columns: vec![],
                 weight_column: Some("_z".to_string()),
+                order_by_column: None,
+                order_desc: true,
+                state_ttl: None,
             })
             .unwrap(),
         )],
@@ -1463,9 +1487,9 @@ fn mid_stream_schema_evolution_add_column_updates_pre_ddl_key() {
             Arc::clone(&schema_v2),
         ))
         .unwrap();
-    assert!(rt_pk.sealed_ledgers[0].is_balanced());
-    assert_eq!(rt_pk.committed_batches.len(), 2);
-    let out2 = &rt_pk.committed_batches[1];
+    assert!(rt_pk.sealed_ledgers()[0].is_balanced());
+    assert_eq!(rt_pk.committed_batches().len(), 2);
+    let out2 = &rt_pk.committed_batches()[1];
     assert_eq!(out2.num_rows(), 3);
     let ids = out2.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
     let vals = out2.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
@@ -1533,9 +1557,9 @@ fn mid_stream_schema_evolution_add_column_updates_pre_ddl_key() {
             Arc::clone(&schema_v2),
         ))
         .unwrap();
-    assert!(rt_scd.sealed_ledgers[0].is_balanced());
-    assert_eq!(rt_scd.committed_batches.len(), 2);
-    let scd_out2 = &rt_scd.committed_batches[1];
+    assert!(rt_scd.sealed_ledgers()[0].is_balanced());
+    assert_eq!(rt_scd.committed_batches().len(), 2);
+    let scd_out2 = &rt_scd.committed_batches()[1];
     assert_eq!(scd_out2.num_rows(), 3);
     let s_ids = scd_out2.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
     let s_vals = scd_out2.column(1).as_any().downcast_ref::<Int64Array>().unwrap();

@@ -146,7 +146,7 @@ fn real_os_subprocess_kill_recovers_fjall_and_parquet_bit_exact() {
         for ep in 1..=5 {
             step_and_commit_epoch(&mut rt, &mut coord, ep);
         }
-        coord.export_all_committed_parquet(&rt.committed_batches).expect("ref parquet")
+        coord.export_all_committed_parquet(rt.committed_batches()).expect("ref parquet")
     };
 
     // 2. Spawn real OS victim child process and hard-kill it mid-Epoch-3!
@@ -205,7 +205,7 @@ fn real_os_subprocess_kill_recovers_fjall_and_parquet_bit_exact() {
         step_and_commit_epoch(&mut rt, &mut coord, ep);
     }
     let recovered_parquet = coord
-        .export_all_committed_parquet(&rt.committed_batches)
+        .export_all_committed_parquet(rt.committed_batches())
         .expect("recovered parquet");
 
     assert_eq!(

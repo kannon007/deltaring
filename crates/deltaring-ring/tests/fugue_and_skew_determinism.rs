@@ -241,8 +241,8 @@ fn skew_combiner_storm_activates_bypasses_and_preserves_iron_ledger() {
     assert!(combiner.bypasses > 0, "expected bypasses once deactivated");
 
     // 100% Epoch Iron Ledger conservation & numeric checksum parity across all 3 epochs:
-    assert_eq!(combined_rt.sealed_ledgers.len(), 3);
-    for (c_led, b_led) in combined_rt.sealed_ledgers.iter().zip(&baseline_rt.sealed_ledgers) {
+    assert_eq!(combined_rt.sealed_ledgers().len(), 3);
+    for (c_led, b_led) in combined_rt.sealed_ledgers().iter().zip(baseline_rt.sealed_ledgers()) {
         c_led.verify().expect("combined iron ledger conservation");
         b_led.verify().expect("baseline iron ledger conservation");
         assert_eq!(c_led.source_rows, b_led.source_rows);
@@ -491,11 +491,11 @@ fn fugue_two_node_live_migration_16_epochs_bit_exact_and_sub_ms_cutover() {
     );
 
     // 1. Verify per-epoch merged Iron Ledgers & numeric checksums match baseline 100%:
-    assert_eq!(baseline_rt.sealed_ledgers.len(), 16);
+    assert_eq!(baseline_rt.sealed_ledgers().len(), 16);
     for e in 0..16 {
-        let l0 = &rt0.sealed_ledgers[e];
-        let l1 = &rt1.sealed_ledgers[e];
-        let lb = &baseline_rt.sealed_ledgers[e];
+        let l0 = &rt0.sealed_ledgers()[e];
+        let l1 = &rt1.sealed_ledgers()[e];
+        let lb = &baseline_rt.sealed_ledgers()[e];
         l0.verify().expect("rt0 ledger");
         l1.verify().expect("rt1 ledger");
         lb.verify().expect("base ledger");
@@ -533,8 +533,8 @@ fn fugue_two_node_live_migration_16_epochs_bit_exact_and_sub_ms_cutover() {
     assert_vnode_exact(17, &rt1, &store1);
 
     // 3. Verify total committed Parquet rows match baseline identically:
-    let cluster_rows: usize = rt0.committed_batches.iter().chain(&rt1.committed_batches).map(|b| b.num_rows()).sum();
-    let base_rows: usize = baseline_rt.committed_batches.iter().map(|b| b.num_rows()).sum();
+    let cluster_rows: usize = rt0.committed_batches().iter().chain(rt1.committed_batches()).map(|b| b.num_rows()).sum();
+    let base_rows: usize = baseline_rt.committed_batches().iter().map(|b| b.num_rows()).sum();
     assert_eq!(cluster_rows, base_rows);
     assert!(!rt0.export_committed_parquet().expect("rt0 parquet").is_empty());
     assert!(!rt1.export_committed_parquet().expect("rt1 parquet").is_empty());
@@ -829,7 +829,7 @@ fn skew_combiner_stream_64_vs_batch_16384_is_100_percent_bit_exact() {
     batch_rt.step_frame(bar).expect("batch bar");
 
     assert!(stream_rt.skew_combiner().unwrap().rows_eliminated > 0);
-    assert_eq!(stream_rt.sealed_ledgers, batch_rt.sealed_ledgers, "EpochIronLedger must match 100%");
+    assert_eq!(stream_rt.sealed_ledgers(), batch_rt.sealed_ledgers(), "EpochIronLedger must match 100%");
     assert_eq!(
         stream_rt.export_committed_parquet().expect("stream pq"),
         batch_rt.export_committed_parquet().expect("batch pq"),

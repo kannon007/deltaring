@@ -7,23 +7,43 @@
 //! - Schema-free idempotent `bulkWrite` (`ReplaceOne` / partial `$set`+`$unset` `UpdateOne` / `DeleteOne`).
 
 pub mod backend;
+pub mod bson_codec;
+pub mod bson_decimal;
+mod bson_encode;
 pub mod bulk_write;
 pub mod doc_normalizer;
 pub mod id_codec;
+pub mod live_backend;
+mod live_backend_ops;
+pub mod wire_client;
 pub mod worker;
 
 pub use backend::{
     InMemoryMongoBackend, MongoChangeOp, MongoChangeRecord, MongoCollectionBackend,
 };
-pub use bulk_write::{batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, MongoBulkOp};
+pub use bson_codec::{
+    decode_bson_doc_extjson, encode_bson_ordered_doc, encode_extjson_doc, extjson_as_f64,
+    extjson_as_i64, extract_raw_bson_doc_array, extract_raw_bson_doc_field, BsonArg,
+    MAX_BSON_DEPTH, MAX_BSON_DOC_BYTES,
+};
+pub use bson_decimal::{
+    decode_decimal128_bid, encode_decimal128_bid, DECIMAL128_EXP_BIAS, DECIMAL128_MAX_EXP,
+    DECIMAL128_MAX_SIGNIFICAND, DECIMAL128_MIN_EXP,
+};
+pub use bulk_write::{
+    batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, encode_mongo_bulk_op,
+    EncodedMongoWrite, MongoBulkOp,
+};
 pub use doc_normalizer::{
     canonical_id_to_json_value, decode_mongo_docs_to_batch, extract_canonical_id,
     infer_mongo_arrow_schema, MongoSchemaMode,
 };
+pub use live_backend::{LiveMongoBackend, LiveMongoConfig, MONGO_LEDGER_COLLECTION};
+pub use wire_client::{MongoCommandReply, MongoWireClient, MongoWireConfig, MAX_MONGO_MSG_BYTES, OP_MSG};
 use deltaring_connector::{
     preflight_validate_pipeline, CdcEvent, CommitGuarantee, ConnectorError, CursorFence,
     IpcSidecarBridge, MultiplexedCdcStream, NamespaceFilter, OpaqueCursor, PreparedToken, ReadMode,
-    SidecarSpawner, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
+    SidecarLimits, SidecarSpawner, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
     SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc, SplitEnumerator, SplitReader,
     TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
@@ -144,6 +164,31 @@ impl MongoSidecarConnector {
                 mongo_sink_capabilities(),
             ),
         }
+    }
+
+    pub fn from_command_bounded(
+        program: impl Into<String>,
+        args: Vec<String>,
+        limits: SidecarLimits,
+        sink_collection: TableId,
+        full_document_update_lookup: bool,
+    ) -> Self {
+        Self {
+            bridge: IpcSidecarBridge::from_command_bounded(
+                program,
+                args,
+                limits,
+                "mongodb",
+                sink_collection,
+                mongo_source_capabilities(full_document_update_lookup),
+                mongo_sink_capabilities(),
+            ),
+        }
+    }
+
+    pub fn with_initial_cdc_cursor(mut self, cur: Option<OpaqueCursor>) -> Self {
+        self.bridge = self.bridge.with_initial_cdc_cursor(cur);
+        self
     }
 
     pub fn respawn_count(&self) -> u64 {

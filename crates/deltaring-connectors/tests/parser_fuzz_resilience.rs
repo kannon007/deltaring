@@ -17,7 +17,13 @@ use deltaring_connectors::pg_wal::{
     encode_xlog_data, parse_dblog_watermark_scoped, OldTuple, PgColumn, PgOutputMessage,
     PgRelation, TupleField, XLogData, DBLOG_WATERMARK_PREFIX,
 };
-use deltaring_connectors::{OracleDialect, SqlServerDialect};
+use deltaring_connectors::{
+    canonical_id_to_json_value, decode_bson_doc_extjson, decode_decimal128_bid,
+    encode_decimal128_bid, encode_extjson_doc, extract_canonical_id, extract_raw_bson_doc_array,
+    extract_raw_bson_doc_field, parse_callout_json_response, parse_http_callout_wire_bytes,
+    parse_http_url, CalloutValue, CalloutValueKind, OracleDialect, SqlServerDialect,
+    DECIMAL128_MAX_SIGNIFICAND, DEFAULT_CALLOUT_MAX_RESPONSE_BYTES,
+};
 
 struct XorShift64(u64);
 
@@ -192,8 +198,8 @@ fn fuzz_avro_ocf_and_rdbms_dialects_sql_injection_guards() {
     }
 
     // Verify SqlServerDialect & OracleDialect LogicalType roundtrip and SQL injection rejection
-    let mssql = SqlServerDialect;
-    let ora = OracleDialect;
+    let mssql = SqlServerDialect::default();
+    let ora = OracleDialect::default();
     assert!(mssql.quote_ident("orders; DROP TABLE x").is_err());
     assert!(ora.quote_ident("orders\"--").is_err());
 
@@ -219,11 +225,8 @@ fn fuzz_avro_ocf_and_rdbms_dialects_sql_injection_guards() {
     // First split (`has_lower_excl=false, has_upper_incl=true`) MUST NOT contain `> @low`!
     let first_split = deltaring_connector::SplitDesc {
         split_id: 0,
-        payload: serde_json::to_vec(&deltaring_connectors::DialectSplitBounds {
-            has_lower_excl: false,
-            has_upper_incl: true,
-        })
-        .unwrap(),
+        payload: serde_json::to_vec(&deltaring_connectors::DialectSplitBounds::pk_bounds(false, true))
+            .unwrap(),
     };
     let first_sql = mssql.build_read_split_query(&spec, &first_split).unwrap();
     assert!(!first_sql.contains("@low") && first_sql.contains("@high0"), "first split SQL: {first_sql}");
@@ -240,4 +243,248 @@ fn fuzz_avro_ocf_and_rdbms_dialects_sql_injection_guards() {
     // Verify PG LogicalType annotations (`VARCHAR(50)` -> `LogicalType::Varchar(50)`)
     let pg_vc = deltaring_connectors::pg_col_to_arrow_field("title", 1043, 50 + 4, true);
     assert_eq!(deltaring_connector::extract_logical_type(&pg_vc), Some(LogicalType::Varchar(50)));
+}
+
+#[test]
+fn fuzz_bson_codec_and_ieee754_bid_decimal128_edge_vectors() {
+    use serde_json::{json, Value};
+
+    // 1. Canonical Extended JSON v2 bijective roundtrip across all BSON 1.1 types & `_id` algebra
+    let full_doc = json!({
+        "_id": { "$oid": "65a1b2c3d4e5f60708090a0b" },
+        "i32": { "$numberInt": "-42" },
+        "i64": { "$numberLong": "9007199254740993" },
+        "dbl": { "$numberDouble": "12.5" },
+        "neg_zero": { "$numberDouble": "-0.0" },
+        "inf": { "$numberDouble": "Infinity" },
+        "ninf": { "$numberDouble": "-Infinity" },
+        "nan": { "$numberDouble": "NaN" },
+        "dec": { "$numberDecimal": "9999999999999999999999999999999999" },
+        "dt": { "$date": { "$numberLong": "1704153600123" } },
+        "bin": { "$binary": { "base64": "AQIDBA==", "subType": "00" } },
+        "ts": { "$timestamp": { "t": 1704153600, "i": 7 } },
+        "rx": { "$regularExpression": { "pattern": "^foo.*$", "options": "im" } },
+        "mink": { "$minKey": 1 },
+        "maxk": { "$maxKey": 1 },
+        "flag": true,
+        "nil": null,
+        "arr": [{ "$numberInt": "1" }, "two", { "nested": { "$numberDecimal": "-0.00" } }]
+    });
+    let encoded = encode_extjson_doc(full_doc.as_object().unwrap()).unwrap();
+    let decoded = decode_bson_doc_extjson(&encoded).unwrap();
+    assert_eq!(Value::Object(decoded), full_doc);
+
+    // ISO-8601 $date accepted on encode and normalized to Canonical `$date.$numberLong`
+    let iso_doc = json!({ "d": { "$date": "2024-01-02T00:00:00.123Z" } });
+    let iso_dec = decode_bson_doc_extjson(&encode_extjson_doc(iso_doc.as_object().unwrap()).unwrap()).unwrap();
+    assert_eq!(iso_dec["d"], json!({ "$date": { "$numberLong": "1704153600123" } }));
+
+    // Exact Canonical Extended JSON v2 `_id` bijective roundtrip (ObjectId, Int32, Int64, String, `$ext:`, composite)
+    for id_val in [
+        json!({ "$oid": "65a1b2c3d4e5f60708090a0b" }),
+        json!({ "$numberInt": "77" }),
+        json!({ "$numberLong": "9223372036854775807" }),
+        json!("plain_key"),
+        json!("$ext:literal_prefix"),
+        json!({ "region": "us", "seq": { "$numberInt": "9" } }),
+    ] {
+        let cid = extract_canonical_id(&id_val).unwrap();
+        let restored = canonical_id_to_json_value(&cid).unwrap();
+        let wrap = json!({ "_id": restored });
+        let rt = decode_bson_doc_extjson(&encode_extjson_doc(wrap.as_object().unwrap()).unwrap()).unwrap();
+        assert_eq!(rt["_id"], id_val, "lossless BSON _id roundtrip failed for {id_val}");
+    }
+
+    // 2. Explicit IEEE 754-2008 BID `Decimal128` edge vectors (`comb < 24`, `comb in 24..=29`, >10^34-1 -> 0, ±Inf/NaN)
+    let bid_vectors = [
+        "0", "-0", "0.00", "-0.00", "1", "-1", "123.456789", "0.000001", "1E-7", "1.23E+4",
+        "2596148429267413814265248164610048", // 2^111 (high-bit 113-bit significand)
+        "5192296858534827628530496329220096", // 2^112 (bit 112 set!)
+        "9999999999999999999999999999999999", // 10^34 - 1 max canonical
+        "-9999999999999999999999999999999999",
+        "9.999999999999999999999999999999999E+6144",
+        "1E-6176",
+        "Infinity", "-Infinity", "NaN",
+    ];
+    for v in bid_vectors {
+        let raw = encode_decimal128_bid(v).expect(v);
+        assert_eq!(decode_decimal128_bid(raw), v, "BID Decimal128 mismatch for {v}");
+    }
+    // `comb in 24..=29` (non-canonical implicit `100` significand): exponent from bits 60..=47, sig -> 0!
+    for comb in 24u64..=29 {
+        let exp_offset = (comb - 24) as i32; // test multiple exponents within valid biased range
+        let biased_exp = (6176 - exp_offset) as u64;
+        // High bits: [sign=0 | 11 | biased_exp(14b at 60..=47) | payload(47b)]
+        let high = (0b11u64 << 61) | ((biased_exp & 0x3FFF) << 47) | 0x0000_5555_AAAA_1234;
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&0xFFFF_FFFF_FFFF_FFFFu64.to_le_bytes());
+        raw[8..16].copy_from_slice(&high.to_le_bytes());
+        let expected = if exp_offset == 0 { "0".to_string() } else { format!("0.{}", "0".repeat(exp_offset as usize)) };
+        assert_eq!(decode_decimal128_bid(raw), expected, "comb={comb} non-canonical BID failed");
+        raw[15] |= 0x80; // negative sign bit
+        assert_eq!(decode_decimal128_bid(raw), format!("-{expected}"), "negative comb={comb} BID failed");
+    }
+    // `comb < 24` with raw significand > 10^34 - 1 clamps to 0!
+    for over in [DECIMAL128_MAX_SIGNIFICAND + 1, (1u128 << 113) - 1] {
+        let mut raw = [0u8; 16];
+        let high = (6176u64 << 49) | ((over >> 64) as u64);
+        raw[0..8].copy_from_slice(&(over as u64).to_le_bytes());
+        raw[8..16].copy_from_slice(&high.to_le_bytes());
+        assert_eq!(decode_decimal128_bid(raw), "0", "over-max BID must clamp to 0");
+    }
+    // Verify `NaN`/`Infinity` in `$numberDecimal` is isolated to 1-bit `dlq_mask` on numeric coercion!
+    let dec_schema = Arc::new(Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+        arrow_schema::Field::new("px", arrow_schema::DataType::Utf8View, true),
+    ]));
+    let tgt_schema = Arc::new(Schema::new(vec![
+        arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+        arrow_schema::Field::new("px", arrow_schema::DataType::Float64, true),
+    ]));
+    let src_rb = arrow_array::RecordBatch::try_new(
+        Arc::clone(&dec_schema),
+        vec![
+            Arc::new(arrow_array::Int64Array::from(vec![1, 2, 3])),
+            Arc::new(arrow_array::StringViewArray::from(vec!["12.34", "NaN", "Infinity"])),
+        ],
+    ).unwrap();
+    let qb = deltaring_core::DeltaBatch::try_new(
+        deltaring_core::FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 3), src_rb, None, None,
+    ).unwrap();
+    let tgt_spec = TableSpec::new(TableId::new("d", "t"), tgt_schema, vec!["id".into()]);
+    let aligned = deltaring_connector::align_batch_to_sink_spec(&qb, &tgt_spec, None, true).unwrap();
+    assert_eq!(aligned.0.dlq_count(), 2, "NaN and Infinity Decimal128 strings must isolate to 1-bit dlq_mask");
+
+    // 3. Malformed / non-ASCII ISO-8601 `$date` regression + deterministic fuzzing: ZERO panics!
+    for bad_date in [
+        "2024-01-02T00:00:0é",
+        "2024-01-02T00:00:00+0é:00",
+        "2024-01-02T-5:-1:-9Z",
+        "2024-01-02T00:00:00+99:99",
+        "2024-01-02T00:00:00.Z",
+        "2024-01-02T00:00:00+24:00",
+        "2024-01-02T00:00:00-00:60",
+    ] {
+        let mut d = serde_json::Map::new();
+        d.insert("d".into(), serde_json::json!({ "$date": bad_date }));
+        assert!(encode_extjson_doc(&d).is_err(), "malformed $date '{bad_date}' must return Err without panic");
+    }
+    let mut ok_date_doc = serde_json::Map::new();
+    ok_date_doc.insert("d".into(), serde_json::json!({ "$date": "2024-01-02T03:04:05.678+02:30" }));
+    assert!(encode_extjson_doc(&ok_date_doc).is_ok());
+
+    let mut deep = Vec::new();
+    for _ in 0..70 { deep.extend_from_slice(&[9, 0, 0, 0, 3, b'a', 0]); }
+    assert!(decode_bson_doc_extjson(&deep).is_err());
+
+    let mut rng = XorShift64::new(0xB50C_D128_2026_0001);
+    for i in 0..5_000 {
+        let payload = if i % 2 == 0 { rng.mutate(&encoded) } else { rng.random_bytes(256) };
+        let _ = decode_bson_doc_extjson(&payload);
+        let _ = extract_raw_bson_doc_field(&payload, &["cursor", "postBatchResumeToken"]);
+        let _ = extract_raw_bson_doc_array(&payload, &["cursor", "firstBatch"]);
+        if payload.len() >= 16 {
+            let mut b16 = [0u8; 16];
+            b16.copy_from_slice(&payload[..16]);
+            let s = decode_decimal128_bid(b16);
+            assert!(!s.is_empty());
+        }
+        let rand_s = String::from_utf8_lossy(&payload);
+        let _ = encode_decimal128_bid(&rand_s);
+        let mut fuzz_date = serde_json::Map::new();
+        fuzz_date.insert("d".into(), serde_json::json!({ "$date": rand_s.as_ref() }));
+        let _ = encode_extjson_doc(&fuzz_date);
+    }
+}
+
+#[test]
+fn fuzz_http_callout_parser_and_wire_never_panics_or_ooms() {
+    // 1. Valid JSON object & bare array decoding + per-item fault isolation across all 4 types
+    let f64_out = parse_callout_json_response(
+        br#"{"values":[1.5, null, "bad", 2.25]}"#,
+        4,
+        "values",
+        CalloutValueKind::Float64,
+    )
+    .unwrap();
+    assert_eq!(
+        f64_out,
+        vec![
+            Some(CalloutValue::Float64(1.5)),
+            Some(CalloutValue::Null),
+            None,
+            Some(CalloutValue::Float64(2.25)),
+        ]
+    );
+    let i64_out = parse_callout_json_response(br#"[42, -7, 1.5, null]"#, 4, "values", CalloutValueKind::Int64).unwrap();
+    assert_eq!(i64_out, vec![Some(CalloutValue::Int64(42)), Some(CalloutValue::Int64(-7)), None, Some(CalloutValue::Null)]);
+    let str_out = parse_callout_json_response(br#"{"res":["ok", 99, null]}"#, 3, "res", CalloutValueKind::Utf8View).unwrap();
+    assert_eq!(str_out, vec![Some(CalloutValue::Utf8("ok".into())), None, Some(CalloutValue::Null)]);
+    let bin_out = parse_callout_json_response(
+        br#"{"values":["AQID", "A=AA", "!!!", "A", null]}"#,
+        5,
+        "values",
+        CalloutValueKind::BinaryView,
+    )
+    .unwrap();
+    assert_eq!(bin_out, vec![Some(CalloutValue::Binary(vec![1, 2, 3])), None, None, None, Some(CalloutValue::Null)]);
+
+    // Length mismatch, wrong top-level type, and https:// URL rejection
+    assert!(parse_callout_json_response(br#"{"values":[1.0]}"#, 2, "values", CalloutValueKind::Float64).is_err());
+    assert!(parse_callout_json_response(br#"123"#, 1, "values", CalloutValueKind::Float64).is_err());
+    assert!(parse_http_url("https://api.example.com/score").is_err());
+
+    // Wire HTTP/1.1 framing: valid Content-Length & chunked + bomb rejection
+    let cl_wire = b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n{\"values\":[1]}";
+    let parsed_cl = parse_http_callout_wire_bytes(cl_wire, DEFAULT_CALLOUT_MAX_RESPONSE_BYTES).unwrap();
+    assert_eq!(parsed_cl.status, 200);
+    assert_eq!(parsed_cl.body, br#"{"values":[1]}"#);
+
+    let chunked_wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n7\r\n{\"val\":\r\n4\r\n[1]}\r\n0\r\n\r\n";
+    let parsed_ch = parse_http_callout_wire_bytes(chunked_wire, DEFAULT_CALLOUT_MAX_RESPONSE_BYTES).unwrap();
+    assert_eq!(parsed_ch.body, br#"{"val":[1]}"#);
+
+    assert!(parse_http_callout_wire_bytes(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\nhi",
+        DEFAULT_CALLOUT_MAX_RESPONSE_BYTES
+    ).is_err());
+    assert!(parse_http_callout_wire_bytes(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffff\r\nhi",
+        DEFAULT_CALLOUT_MAX_RESPONSE_BYTES
+    ).is_err());
+    // Missing trailing CRLF after chunk payload must be rejected strictly
+    assert!(parse_http_callout_wire_bytes(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhiXX0\r\n\r\n",
+        DEFAULT_CALLOUT_MAX_RESPONSE_BYTES
+    ).is_err());
+    // Header-only flood > 64 KiB without `\r\n\r\n` must fail bounded without OOM
+    let mut huge_header = b"HTTP/1.1 200 OK\r\nX-Pad: ".to_vec();
+    huge_header.resize(72 * 1024, b'A');
+    assert!(parse_http_callout_wire_bytes(&huge_header, DEFAULT_CALLOUT_MAX_RESPONSE_BYTES).is_err());
+
+    // 2. Deterministic 5,000-iteration fuzzing: ZERO panics, ZERO OOMs
+    let seeds: [&[u8]; 4] = [
+        br#"{"values":[1.0,2.5,null,"bad"]}"#,
+        br#"[10,-20,30]"#,
+        cl_wire,
+        chunked_wire,
+    ];
+    let kinds = [
+        CalloutValueKind::Float64,
+        CalloutValueKind::Int64,
+        CalloutValueKind::Utf8View,
+        CalloutValueKind::BinaryView,
+    ];
+    let mut rng = XorShift64::new(0xC011_007F_2026_0001);
+    for i in 0..5_000 {
+        let payload = if i % 2 == 0 {
+            rng.mutate(seeds[i % seeds.len()])
+        } else {
+            rng.random_bytes(256)
+        };
+        let _ = parse_callout_json_response(&payload, i % 5, "values", kinds[i % kinds.len()]);
+        let _ = parse_http_callout_wire_bytes(&payload, 64 * 1024);
+        let url_s = String::from_utf8_lossy(&payload);
+        let _ = parse_http_url(&url_s);
+    }
 }

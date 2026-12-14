@@ -1,0 +1,349 @@
+//! Per-Table Segment Execution, Quarantine Persistence & Async-DDL Helpers for [`MultiTableVoqDriver`].
+
+use std::cmp::Ordering;
+
+use arrow_array::RecordBatch;
+
+use crate::coordinator::{TableControlEvent, TableVoqSegment};
+use crate::model::{
+    deterministic_txn_label, ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor,
+    ReadMode, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
+};
+use crate::runner::checkpoint_store::SyncCheckpointStore;
+use crate::runner::pipeline_runner::{
+    align_sink_table_schema, commit_changelog_epoch_with_hooks, drain_pending_2pc_for_table,
+    SyncRunnerConfig,
+};
+use crate::runner::voq_driver::{MultiTableVoqDriver, VoqRoundReport};
+use crate::sink_api::TransactionalTableSink;
+use crate::source_api::MultiplexedCdcStream;
+
+impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
+    /// Flushes ALL pre-DDL `Data` and `Control` segments in causal order before entering
+    /// `DdlBacklogSpilling`; restores exact segment ordering if any pre-DDL segment fails (`A-05`).
+    pub fn pause_table_for_async_ddl(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
+        let pre_segs = self.voq.begin_async_ddl_all_segments(source_table)?;
+        let mut iter = pre_segs.into_iter();
+        while let Some(seg) = iter.next() {
+            let backup = seg.clone();
+            if let Err(e) = self.execute_single_segment(source_table, seg) {
+                let mut unexecuted = Vec::new();
+                let in_w2 = self
+                    .tables
+                    .get(source_table)
+                    .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
+                if !in_w2 {
+                    unexecuted.push(backup);
+                }
+                unexecuted.extend(iter);
+                if let Err(cancel_err) = self.voq.cancel_async_ddl(source_table, unexecuted) {
+                    return Err(ConnectorError::Protocol(format!(
+                        "{e}; and cancel_async_ddl failed: {cancel_err}"
+                    )));
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn complete_async_ddl(
+        &mut self,
+        source_table: &TableId,
+        new_source_spec: TableSpec,
+    ) -> Result<usize, ConnectorError> {
+        if self.tables.contains_key(source_table) {
+            self.drain_window2_pending_for_table(source_table)?;
+            self.enforce_new_column_guard_for_registered(source_table, new_source_spec.schema.as_ref())?;
+            let eff_spec = match self.transforms.get_mut(source_table) {
+                Some(tr) => tr.output_table_spec(&new_source_spec)?,
+                None => new_source_spec.clone(),
+            };
+            let entry = self.tables.get_mut(source_table).expect("registered table");
+            let cfg = SyncRunnerConfig {
+                pipeline_id: self.pipeline_id,
+                table_ord: entry.table_ord,
+                read_mode: ReadMode::CdcOnly,
+                write_mode: entry.write_mode.clone(),
+                drop_policy: self.drop_policy,
+                ..Default::default()
+            };
+            let (new_sink_spec, _) =
+                align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
+            entry.source_spec = new_source_spec;
+            entry.sink_spec = new_sink_spec;
+        }
+        self.voq.finish_async_ddl(source_table)
+    }
+
+    pub(crate) fn drain_window2_pending_for_table(
+        &mut self,
+        source_table: &TableId,
+    ) -> Result<(), ConnectorError> {
+        let Some(entry) = self.tables.get_mut(source_table) else {
+            return Ok(());
+        };
+        let _ = drain_pending_2pc_for_table(&mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+        if entry.needs_window1_abort {
+            let tbl_key = entry.sink.table_id().canonical_key();
+            let orphan_epoch = self.ckpt.next_table_epoch(&tbl_key);
+            let lbl = deterministic_txn_label(self.pipeline_id, entry.table_ord, orphan_epoch);
+            entry.sink.abort_by_label(&lbl, None)?;
+            entry.needs_window1_abort = false;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn persist_quarantine(
+        &mut self,
+        source_table: &TableId,
+        reason: String,
+    ) -> Result<(), ConnectorError> {
+        let prev_cur = self.voq.table_committed_cursor(source_table).cloned();
+        if let Some(entry) = self.tables.get(source_table) {
+            let tbl_key = entry.sink.table_id().canonical_key();
+            self.ckpt.state.inflight_epoch_fences.remove(&tbl_key);
+            let prog = TableSyncProgress {
+                phase: SyncPhase::Quarantined { reason },
+                split_cursor: None,
+                inflight_splits: Vec::new(),
+                high_fence: None,
+                committed_cursor: prev_cur,
+            };
+            self.ckpt.state.table_progress.insert(tbl_key, prog);
+            self.ckpt_store.save(&self.ckpt)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn record_seg_err(
+        &mut self,
+        tid: &TableId,
+        msg: String,
+        requeue_seg: Option<TableVoqSegment>,
+        force_quarantine: bool,
+        rep: &mut VoqRoundReport,
+    ) -> Result<(), ConnectorError> {
+        let in_w2 = self
+            .tables
+            .get(tid)
+            .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
+        if !in_w2 {
+            if let Some(en) = self.tables.get_mut(tid) {
+                if TransactionalTableSink::capabilities(&*en.sink).commit_guarantee
+                    == CommitGuarantee::TwoPhase
+                {
+                    en.needs_window1_abort = true;
+                }
+            }
+        }
+        let quarantined = if force_quarantine {
+            self.voq.restore_quarantined(tid, msg.clone())?;
+            true
+        } else {
+            self.voq.record_table_error(tid, &msg)?
+        };
+        if quarantined {
+            self.persist_quarantine(tid, msg)?;
+            rep.newly_quarantined.push(tid.clone());
+        } else if !in_w2 {
+            if let Some(seg) = requeue_seg {
+                self.voq.requeue_segment_front(tid, seg);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn execute_single_segment(
+        &mut self,
+        tid: &TableId,
+        seg: TableVoqSegment,
+    ) -> Result<(bool, Vec<RecordBatch>), ConnectorError> {
+        match seg {
+            TableVoqSegment::Data(batches) => {
+                self.flush_batches_for_table(tid, batches, None, None).map(|d| (false, d))
+            }
+            TableVoqSegment::Control(TableControlEvent::Truncated { cursor }) => self
+                .flush_batches_for_table(
+                    tid,
+                    Vec::new(),
+                    Some(WriteMode::OverwriteTable),
+                    Some(cursor),
+                )
+                .map(|d| (false, d)),
+            TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, cursor }) => {
+                if self.tables.contains_key(tid) {
+                    self.enforce_new_column_guard_for_registered(tid, new_spec.schema.as_ref())?;
+                    let eff_spec = match self.transforms.get_mut(tid) {
+                        Some(tr) => tr.output_table_spec(&new_spec)?,
+                        None => new_spec.clone(),
+                    };
+                    let entry = self.tables.get_mut(tid).expect("registered table");
+                    let cfg = SyncRunnerConfig {
+                        pipeline_id: self.pipeline_id,
+                        table_ord: entry.table_ord,
+                        read_mode: ReadMode::CdcOnly,
+                        write_mode: entry.write_mode.clone(),
+                        drop_policy: self.drop_policy,
+                        ..Default::default()
+                    };
+                    let (ns, _) =
+                        align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
+                    entry.source_spec = new_spec;
+                    entry.sink_spec = ns;
+                }
+                self.voq.mark_table_committed(tid, cursor.clone());
+                if !self.voq.has_queued_items(tid) {
+                    if let Some(entry) = self.tables.get(tid) {
+                        let prog = TableSyncProgress {
+                            phase: SyncPhase::LiveStreaming,
+                            split_cursor: None,
+                            inflight_splits: Vec::new(),
+                            high_fence: None,
+                            committed_cursor: Some(cursor),
+                        };
+                        self.ckpt
+                            .state
+                            .table_progress
+                            .insert(entry.sink.table_id().canonical_key(), prog);
+                        self.ckpt_store.save(&self.ckpt)?;
+                    }
+                }
+                Ok((true, Vec::new()))
+            }
+        }
+    }
+
+    pub(crate) fn flush_batches_for_table(
+        &mut self,
+        source_table: &TableId,
+        drained: Vec<(OpaqueCursor, ChangelogBatch)>,
+        override_mode: Option<WriteMode>,
+        explicit_cursor: Option<OpaqueCursor>,
+    ) -> Result<Vec<RecordBatch>, ConnectorError> {
+        if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
+            return self.flush_routed_join_batches(
+                source_table,
+                &target_sink_id,
+                drained,
+                override_mode,
+                explicit_cursor,
+            );
+        }
+        self.drain_window2_pending_for_table(source_table)?;
+        let last_cur = explicit_cursor.or_else(|| drained.last().map(|(c, _)| c.clone()));
+        let batches: Vec<_> = drained.into_iter().map(|(_, b)| b).collect();
+        let Some(entry) = self.tables.get_mut(source_table) else {
+            return Ok(Vec::new());
+        };
+        let cfg = SyncRunnerConfig {
+            pipeline_id: self.pipeline_id,
+            table_ord: entry.table_ord,
+            read_mode: ReadMode::CdcOnly,
+            write_mode: entry.write_mode.clone(),
+            drop_policy: self.drop_policy,
+            ..Default::default()
+        };
+        let prev_prog = self.ckpt.state.table_progress.get(&entry.sink.table_id().canonical_key());
+        let (phase, kept_high_fence) = match prev_prog {
+            Some(p) if p.phase == SyncPhase::CatchingUpToFence => {
+                let caught_up = match (&last_cur, &p.high_fence) {
+                    (Some(c), Some(hf)) => matches!(
+                        c.compare_monotonic(hf),
+                        Some(Ordering::Greater | Ordering::Equal)
+                    ),
+                    _ => true,
+                };
+                if caught_up { (SyncPhase::LiveStreaming, None) } else { (SyncPhase::CatchingUpToFence, p.high_fence.clone()) }
+            }
+            _ => (SyncPhase::LiveStreaming, None),
+        };
+        let prog = TableSyncProgress {
+            phase,
+            split_cursor: None,
+            inflight_splits: Vec::new(),
+            high_fence: kept_high_fence,
+            committed_cursor: last_cur.clone(),
+        };
+        let mode = override_mode.unwrap_or_else(|| entry.write_mode.clone());
+        let stage = self.transforms.get_mut(source_table).map(|b| b.as_mut());
+        let fp = self.fingerprints.get_mut(source_table);
+        let res = commit_changelog_epoch_with_hooks(
+            &batches,
+            &entry.sink_spec,
+            &mut *entry.sink,
+            &mut self.ckpt,
+            &mut self.ckpt_store,
+            mode,
+            prog,
+            &cfg,
+            stage,
+            fp,
+        );
+        let sink_tbl = entry.sink.table_id().clone();
+        if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {
+            if let Some(c) = last_cur {
+                self.voq.mark_table_committed(source_table, c);
+            }
+        }
+        res.map(|(_, dlqs)| dlqs)
+    }
+
+    /// Cleanly drains pending Window-2 and queued committed segments for `source_table` before
+    /// unregistering it on `SIGHUP` table-filter reload. Aborts removal if draining fails.
+    pub fn unregister_table(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
+        if !self.tables.contains_key(source_table) {
+            return Ok(());
+        }
+        self.drain_window2_pending_for_table(source_table)?;
+        while let Some(seg) = self.voq.pop_next_segment_capped(source_table, None) {
+            let backup = seg.clone();
+            if let Err(e) = self.execute_single_segment(source_table, seg) {
+                let in_w2 = self
+                    .tables
+                    .get(source_table)
+                    .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
+                if !in_w2 {
+                    self.voq.requeue_segment_front(source_table, backup);
+                }
+                return Err(e);
+            }
+        }
+        self.voq.unregister_table(source_table)?;
+        self.tables.remove(source_table);
+        self.transforms.remove(source_table);
+        self.fingerprints.remove(source_table);
+        Ok(())
+    }
+
+    /// Graceful `SIGTERM`/`SIGINT` drain: does NOT pull any new CDC events and NEVER flushes
+    /// uncommitted `staged_txns`, draining ONLY committed VOQ segments + pending spilled commits
+    /// and saving `sync_manifest.json` BEFORE `cdc.ack_cursor`.
+    pub fn drain_committed_for_shutdown<S: MultiplexedCdcStream + ?Sized>(
+        &mut self,
+        cdc: &mut S,
+    ) -> Result<VoqRoundReport, ConnectorError> {
+        let mut rep = VoqRoundReport::default();
+        let mut had_error = self.flush_active_tables(&mut rep)?;
+        let chunk_budget = self.voq.config.max_txn_mem_bytes.max(1);
+        while !had_error && self.voq.has_pending_spilled_commits() {
+            let pumped = self.voq.pump_spilled_commits(chunk_budget)?;
+            had_error = self.flush_active_tables(&mut rep)?;
+            if pumped == 0 && !self.voq.has_pending_spilled_commits() {
+                break;
+            }
+        }
+        if let Some(min_cur) = self.voq.compute_global_min_cursor() {
+            let regressed = self.ckpt.state.global_min_cursor.as_ref().is_some_and(|prev| {
+                matches!(min_cur.compare_monotonic(prev), Some(std::cmp::Ordering::Less))
+            });
+            if !regressed && self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur) {
+                self.ckpt.state.global_min_cursor = Some(min_cur.clone());
+                self.ckpt_store.save(&self.ckpt)?;
+                cdc.ack_cursor(&min_cur)?;
+            }
+            rep.acked_global_cursor = self.ckpt.state.global_min_cursor.clone();
+        }
+        Ok(rep)
+    }
+}

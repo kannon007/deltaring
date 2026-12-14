@@ -172,7 +172,7 @@ fn real_pg16_101_table_voq_async_ddl_15k_skewed_splits_iceberg_eq_delete_2pc_pg_
     );
     let (ring_tx, mut ring_rx) = create_spsc_ring(4096);
     let mut mux = MultiTableWalMultiplexer::new(bp, ring_tx, IDLE_SOURCE_LEASE_MS);
-    let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::clone(&fjall) as Arc<dyn StateStore>);
+    let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::clone(&fjall) as Arc<dyn StateStore>).unwrap();
 
     for (idx, t) in discovered.iter().enumerate() {
         let table_id = (idx + 1) as u32;

@@ -1,0 +1,248 @@
+//! Dynamic Protobuf Wire Codec Driven by `prost_types::FileDescriptorSet` (`formats::protobuf`).
+//!
+//! Pure Safe-Rust zero-`prost-reflect` wire decoder/encoder mapping Protobuf scalar/string/bytes/
+//! nested-message fields directly to Apache Arrow columnar batches with 1-bit `dlq_mask` isolation.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_schema::{Field, Schema, SchemaRef};
+use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind};
+use deltaring_core::DlqErrorCode;
+use prost::Message as _;
+use prost_types::{field_descriptor_proto::Type as PbType, DescriptorProto, FileDescriptorSet};
+
+use super::columnar::RowBatchBuilder;
+use super::protobuf_wire::{
+    append_decoded_val, append_zero_default, decode_wire_value, encode_arrow_field,
+    pb_type_to_arrow, read_varint, skip_wire_field, DecodedVal, ProtoFieldDef,
+};
+use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
+
+/// Dynamic schema-driven Protobuf wire decoder/encoder built from a `FileDescriptorSet`.
+#[derive(Clone, Debug)]
+pub struct ProtobufCodec {
+    message_name: String,
+    fields: Vec<ProtoFieldDef>,
+    by_tag: HashMap<u32, usize>,
+    by_name: HashMap<String, usize>,
+    default_schema: SchemaRef,
+}
+
+impl ProtobufCodec {
+    /// Compiles a `ProtobufCodec` from serialized `google.protobuf.FileDescriptorSet` bytes.
+    pub fn from_descriptor_set_bytes(
+        descriptor_bytes: &[u8],
+        message_name: &str,
+    ) -> Result<Self, ConnectorError> {
+        let fds = FileDescriptorSet::decode(descriptor_bytes).map_err(|e| {
+            ConnectorError::InvalidInput(format!("invalid FileDescriptorSet bytes: {e}"))
+        })?;
+        let target = message_name.trim().trim_start_matches('.');
+        let desc = find_message_descriptor(&fds, target).ok_or_else(|| {
+            ConnectorError::InvalidInput(format!(
+                "protobuf message '{message_name}' not found in FileDescriptorSet"
+            ))
+        })?;
+        let mut fields = Vec::with_capacity(desc.field.len());
+        let mut by_tag = HashMap::with_capacity(desc.field.len());
+        let mut by_name = HashMap::with_capacity(desc.field.len());
+        let mut arrow_fields = Vec::with_capacity(desc.field.len());
+
+        for f in &desc.field {
+            let num = f.number.unwrap_or(0);
+            if num <= 0 {
+                continue;
+            }
+            let name = f.name.clone().unwrap_or_else(|| format!("f_{num}"));
+            let pb_type = PbType::try_from(f.r#type.unwrap_or(0)).map_err(|_| {
+                ConnectorError::InvalidInput(format!("unsupported protobuf field type on '{name}'"))
+            })?;
+            let arrow_type = pb_type_to_arrow(pb_type)?;
+            let idx = fields.len();
+            by_tag.insert(num as u32, idx);
+            by_name.insert(name.clone(), idx);
+            arrow_fields.push(Field::new(name.clone(), arrow_type.clone(), true));
+            fields.push(ProtoFieldDef {
+                number: num as u32,
+                name,
+                pb_type,
+                arrow_type,
+                nullable: true,
+            });
+        }
+        Ok(Self {
+            message_name: target.to_string(),
+            fields,
+            by_tag,
+            by_name,
+            default_schema: Arc::new(Schema::new(arrow_fields)),
+        })
+    }
+
+    pub fn message_name(&self) -> &str {
+        &self.message_name
+    }
+
+    pub fn default_schema(&self) -> SchemaRef {
+        Arc::clone(&self.default_schema)
+    }
+
+    fn decode_one_message<'a>(
+        &self,
+        raw: &'a [u8],
+        slot_values: &mut [Option<DecodedVal<'a>>],
+    ) -> Result<(), ()> {
+        let mut pos = 0usize;
+        while pos < raw.len() {
+            let key = read_varint(raw, &mut pos)?;
+            let field_num = u32::try_from(key >> 3).map_err(|_| ())?;
+            let wire_type = (key & 0x07) as u8;
+            if field_num == 0 {
+                return Err(());
+            }
+            let Some(&idx) = self.by_tag.get(&field_num) else {
+                skip_wire_field(raw, &mut pos, wire_type)?;
+                continue;
+            };
+            let def = &self.fields[idx];
+            let val = decode_wire_value(raw, &mut pos, wire_type, def.pb_type)?;
+            slot_values[idx] = Some(val);
+        }
+        Ok(())
+    }
+}
+
+impl StreamFormatCodec for ProtobufCodec {
+    fn name(&self) -> &'static str {
+        "protobuf"
+    }
+
+    fn decode_batch(
+        &self,
+        records: &[(&[u8], i64)],
+        target_schema: &SchemaRef,
+        pipeline_id: u32,
+        table_id: u32,
+        epoch_id: u64,
+    ) -> Result<ChangelogBatch, ConnectorError> {
+        let eff_schema = if target_schema.fields().is_empty() {
+            Arc::clone(&self.default_schema)
+        } else {
+            Arc::clone(target_schema)
+        };
+        let col_to_proto: Vec<Option<usize>> = eff_schema
+            .fields()
+            .iter()
+            .map(|f| self.by_name.get(f.name()).copied())
+            .collect();
+
+        let mut builder = RowBatchBuilder::new(&eff_schema, records.len())?;
+        let mut row_kinds = Vec::with_capacity(records.len());
+        let mut max_ts = 0i64;
+
+        for &(raw, ts_ms) in records {
+            max_ts = max_ts.max(ts_ms);
+            let mut vals: Vec<Option<DecodedVal<'_>>> = vec![None; self.fields.len()];
+            if self.decode_one_message(raw, &mut vals).is_err() {
+                builder.push_null_row(Some(DlqErrorCode::ParseError));
+                row_kinds.push(RowKind::Insert as u8);
+                continue;
+            }
+            let mut dirty = false;
+            for (ci, maybe_pi) in col_to_proto.iter().enumerate() {
+                let Some(pi) = *maybe_pi else {
+                    builder.cols[ci].append_null();
+                    continue;
+                };
+                match &vals[pi] {
+                    None => {
+                        if eff_schema.field(ci).is_nullable() && self.fields[pi].nullable {
+                            builder.cols[ci].append_null();
+                        } else if !append_zero_default(&mut builder.cols[ci], &self.fields[pi].arrow_type) {
+                            dirty = true;
+                        }
+                    }
+                    Some(v) => {
+                        if !append_decoded_val(&mut builder.cols[ci], v) {
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            builder.pad_current_row(dirty);
+            row_kinds.push(RowKind::Insert as u8);
+        }
+        builder.finish(pipeline_id, table_id, epoch_id, max_ts, None, Some(row_kinds))
+    }
+
+    fn encode_batch(
+        &self,
+        batch: &ChangelogBatch,
+        pk_columns: &[String],
+    ) -> Result<Vec<EncodedMessage>, ConnectorError> {
+        let rb = &batch.batch.payload;
+        let schema = rb.schema();
+        let pk_indices: Vec<usize> = pk_columns.iter().filter_map(|p| schema.index_of(p).ok()).collect();
+        let mapped: Vec<(usize, &ProtoFieldDef)> = self
+            .fields
+            .iter()
+            .filter_map(|def| schema.index_of(&def.name).ok().map(|ci| (ci, def)))
+            .collect();
+
+        let mut out = Vec::with_capacity(rb.num_rows());
+        for row in 0..rb.num_rows() {
+            if !batch.batch.is_row_valid(row) {
+                continue;
+            }
+            let key = extract_pk_key_bytes(rb, &pk_indices, row)?;
+            let mut payload = Vec::with_capacity(mapped.len() * 12);
+            for &(ci, def) in &mapped {
+                let col = rb.column(ci);
+                if col.is_null(row) {
+                    continue;
+                }
+                encode_arrow_field(&mut payload, col.as_ref(), row, def)?;
+            }
+            out.push(EncodedMessage {
+                key,
+                value: Some(payload),
+                timestamp_ms: Some(batch.batch.envelope.watermark_ts),
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn find_message_descriptor<'a>(
+    fds: &'a FileDescriptorSet,
+    target: &str,
+) -> Option<&'a DescriptorProto> {
+    for file in &fds.file {
+        let pkg = file.package.as_deref().unwrap_or("");
+        for msg in &file.message_type {
+            if let Some(found) = search_descriptor(pkg, msg, target) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn search_descriptor<'a>(
+    prefix: &str,
+    msg: &'a DescriptorProto,
+    target: &str,
+) -> Option<&'a DescriptorProto> {
+    let name = msg.name.as_deref().unwrap_or("");
+    let full = if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
+    if full == target || name == target {
+        return Some(msg);
+    }
+    for nested in &msg.nested_type {
+        if let Some(found) = search_descriptor(&full, nested, target) {
+            return Some(found);
+        }
+    }
+    None
+}

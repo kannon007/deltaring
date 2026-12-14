@@ -1,0 +1,244 @@
+//! Optional `P4` Generic HTTP/JSON Micro-Batch Callout & Offline L0 Replay Host (`callout_host`).
+//!
+//! Strictly `#![forbid(unsafe_code)]` and gated behind Cargo feature `callout` so
+//! `deltaringd --no-default-features` remains 100% free of `deltaring-gateway`, `tokio`, and `datafusion`.
+
+#![forbid(unsafe_code)]
+
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_schema::{Field, Schema, SchemaRef};
+use deltaring_connector::{CalloutTransformConfig, ConnectorError, PreRingBatchEnricher};
+
+/// Appends (or replaces) the nullable callout enrichment column onto `in_schema` before SQL/Wasm probing.
+pub(crate) fn append_callout_output_field(
+    in_schema: &SchemaRef,
+    cfg: &CalloutTransformConfig,
+) -> SchemaRef {
+    let mut fields: Vec<Arc<Field>> = in_schema.fields().iter().cloned().collect();
+    let new_f = Arc::new(Field::new(
+        cfg.output_column.clone(),
+        cfg.output_type.to_arrow_data_type(),
+        true,
+    ));
+    if let Some(pos) = fields.iter().position(|f| f.name() == &cfg.output_column) {
+        fields[pos] = new_f;
+    } else {
+        fields.push(new_f);
+    }
+    Arc::new(Schema::new_with_metadata(fields, in_schema.metadata().clone()))
+}
+
+#[cfg(feature = "callout")]
+mod imp {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use deltaring_connector::{
+        CalloutDegradePolicySpec, CalloutOutputTypeSpec, CalloutTransformConfig, ConnectorError,
+        PreRingBatchEnricher,
+    };
+    use deltaring_connectors::{
+        CalloutValue, CalloutValueKind, HttpCalloutConfig, SyncHttpCalloutClient,
+        DEFAULT_CALLOUT_MAX_RESPONSE_BYTES,
+    };
+    use deltaring_core::DeltaBatch;
+    use deltaring_gateway::{
+        AsyncBatchConfig, CachedResponse, DegradePolicy, DeterministicCacheEnrichCartridge,
+        L0DeterministicCache, OutputColumnType, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
+    };
+    use deltaring_ring::{EvalContext, OperatorCartridge};
+    use deltaring_state::VNodeState;
+    use serde_json::{Map, Value};
+
+    struct HttpCalloutProviderAdapter(SyncHttpCalloutClient);
+
+    impl SyncBatchCalloutProvider for HttpCalloutProviderAdapter {
+        fn call_json_batch(
+            &self,
+            columns: &[String],
+            items: &[Map<String, Value>],
+            output_type: OutputColumnType,
+        ) -> Result<Vec<Option<CachedResponse>>, String> {
+            let kind = match output_type {
+                OutputColumnType::Float64 => CalloutValueKind::Float64,
+                OutputColumnType::Int64 => CalloutValueKind::Int64,
+                OutputColumnType::Utf8View => CalloutValueKind::Utf8View,
+                OutputColumnType::BinaryView => CalloutValueKind::BinaryView,
+            };
+            let vals = self
+                .0
+                .call_json_batch(columns, items, kind)
+                .map_err(|e| e.to_string())?;
+            Ok(vals
+                .into_iter()
+                .map(|opt| {
+                    opt.map(|v| match v {
+                        CalloutValue::Float64(f) => CachedResponse::Float64(f),
+                        CalloutValue::Int64(i) => CachedResponse::Int64(i),
+                        CalloutValue::Utf8(s) => CachedResponse::Utf8(s),
+                        CalloutValue::Binary(b) => CachedResponse::Binary(b),
+                        CalloutValue::Null => CachedResponse::Null,
+                    })
+                })
+                .collect())
+        }
+    }
+
+    struct LiveCalloutPreRingEnricher {
+        executor: SyncBatchCalloutExecutor<HttpCalloutProviderAdapter>,
+        cache_path: Option<PathBuf>,
+        output_column: String,
+    }
+
+    impl PreRingBatchEnricher for LiveCalloutPreRingEnricher {
+        fn enrich_batch(&mut self, batch: DeltaBatch) -> Result<DeltaBatch, ConnectorError> {
+            Ok(self.executor.enrich_batch(batch)?)
+        }
+
+        fn flush_cache(&mut self) -> Result<bool, ConnectorError> {
+            let Some(ref path) = self.cache_path else { return Ok(false); };
+            Ok(self.executor.flush_cache_to_path(path)?)
+        }
+
+        fn output_column_name(&self) -> Option<&str> {
+            Some(&self.output_column)
+        }
+    }
+
+    struct ReplayPreRingEnricher {
+        cartridge: DeterministicCacheEnrichCartridge,
+        output_column: String,
+    }
+
+    impl PreRingBatchEnricher for ReplayPreRingEnricher {
+        fn enrich_batch(&mut self, batch: DeltaBatch) -> Result<DeltaBatch, ConnectorError> {
+            let mut ctx = EvalContext {
+                epoch_id: batch.envelope.epoch_id,
+                watermark_ts: batch.envelope.watermark_ts,
+                filtered_rows: 0,
+                synthesized_rows: 0,
+            };
+            let mut dummy_state = VNodeState::new(batch.envelope.vnode_id);
+            Ok(self.cartridge.process(&mut ctx, batch, &mut dummy_state)?)
+        }
+
+        fn output_column_name(&self) -> Option<&str> {
+            Some(&self.output_column)
+        }
+    }
+
+    fn to_async_batch_config(cfg: &CalloutTransformConfig) -> AsyncBatchConfig {
+        AsyncBatchConfig {
+            input_columns: cfg.input_columns.clone(),
+            output_column: cfg.output_column.clone(),
+            output_type: match cfg.output_type {
+                CalloutOutputTypeSpec::Float64 => OutputColumnType::Float64,
+                CalloutOutputTypeSpec::Int64 => OutputColumnType::Int64,
+                CalloutOutputTypeSpec::Utf8View => OutputColumnType::Utf8View,
+                CalloutOutputTypeSpec::BinaryView => OutputColumnType::BinaryView,
+            },
+            max_in_flight_batches: cfg.max_in_flight_batches,
+            batch_timeout_ms: cfg.batch_timeout_ms,
+            max_session_calls: cfg.max_session_calls,
+            max_session_items: cfg.max_session_items,
+            degrade_policy: match cfg.degrade_policy {
+                CalloutDegradePolicySpec::MarkDlq => DegradePolicy::MarkDlq,
+                CalloutDegradePolicySpec::NullFallback => DegradePolicy::NullFallback,
+            },
+        }
+    }
+
+    pub(super) fn build_callout_pre_enricher_inner(
+        cfg: &CalloutTransformConfig,
+        checkpoint_dir: &Path,
+        dry_run_mode: bool,
+        shadow_replay_mode: bool,
+        shadow_callout_cache_path: Option<&Path>,
+    ) -> Result<Box<dyn PreRingBatchEnricher>, ConnectorError> {
+        let async_cfg = to_async_batch_config(cfg);
+        if shadow_replay_mode || cfg.replay_cache_path.is_some() {
+            let resolved_path = shadow_callout_cache_path.or(cfg.replay_cache_path.as_deref());
+            let cache = if let Some(p) = resolved_path {
+                let bytes = fs::read(p).map_err(|e| {
+                    ConnectorError::InvalidInput(format!(
+                        "read callout replay cache '{}': {e}",
+                        p.display()
+                    ))
+                })?;
+                Arc::new(L0DeterministicCache::from_bytes(&bytes)?)
+            } else {
+                Arc::new(L0DeterministicCache::new(0, 0))
+            };
+            let cartridge = DeterministicCacheEnrichCartridge::try_new(async_cfg, cache)?;
+            return Ok(Box::new(ReplayPreRingEnricher {
+                cartridge,
+                output_column: cfg.output_column.clone(),
+            }));
+        }
+
+        let cache_path = (!dry_run_mode).then(|| checkpoint_dir.join("callout_l0.bin"));
+        let cache = match &cache_path {
+            Some(p) => SyncBatchCalloutExecutor::<HttpCalloutProviderAdapter>::load_or_new_cache(
+                p,
+                cfg.cache_max_entries,
+                cfg.cache_max_bytes,
+            )?,
+            None => Arc::new(L0DeterministicCache::new(cfg.cache_max_entries, cfg.cache_max_bytes)),
+        };
+        let total = Duration::from_millis(cfg.batch_timeout_ms.max(1));
+        let http_cfg = HttpCalloutConfig {
+            url: cfg.url.clone(),
+            response_field: cfg.response_field.clone(),
+            auth_header: cfg.auth_header.clone(),
+            connect_timeout: total.min(Duration::from_secs(2)),
+            io_timeout: total,
+            total_timeout: total,
+            max_response_bytes: DEFAULT_CALLOUT_MAX_RESPONSE_BYTES,
+            batch_size: cfg.batch_size,
+            max_in_flight_batches: cfg.max_in_flight_batches,
+        };
+        let client = SyncHttpCalloutClient::new(http_cfg)
+            .map_err(|e| ConnectorError::InvalidInput(format!("callout HTTP config: {e}")))?;
+        let executor = SyncBatchCalloutExecutor::try_new(
+            async_cfg,
+            cfg.batch_size,
+            Arc::new(HttpCalloutProviderAdapter(client)),
+            cache,
+        )?;
+        Ok(Box::new(LiveCalloutPreRingEnricher {
+            executor,
+            cache_path,
+            output_column: cfg.output_column.clone(),
+        }))
+    }
+}
+
+pub(crate) fn build_callout_pre_enricher(
+    cfg: &CalloutTransformConfig,
+    checkpoint_dir: &Path,
+    dry_run_mode: bool,
+    shadow_replay_mode: bool,
+    shadow_callout_cache_path: Option<&Path>,
+) -> Result<Box<dyn PreRingBatchEnricher>, ConnectorError> {
+    #[cfg(feature = "callout")]
+    {
+        imp::build_callout_pre_enricher_inner(
+            cfg,
+            checkpoint_dir,
+            dry_run_mode,
+            shadow_replay_mode,
+            shadow_callout_cache_path,
+        )
+    }
+    #[cfg(not(feature = "callout"))]
+    {
+        let _ = (cfg, checkpoint_dir, dry_run_mode, shadow_replay_mode, shadow_callout_cache_path);
+        Err(ConnectorError::InvalidInput(
+            "transform.callout requires deltaringd built with feature 'callout'".into(),
+        ))
+    }
+}

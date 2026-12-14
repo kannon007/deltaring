@@ -38,6 +38,15 @@ pub trait OperatorCartridge: Send {
         false
     }
 
+    /// Returns structural state schema fingerprint for stateful operators so startup upgrade
+    /// preflight can validate checkpoint compatibility before restoring state. Stateless operators
+    /// return `None`.
+    fn state_schema_signature(
+        &self,
+    ) -> Option<crate::checkpoint_manifest::OperatorStateSchema> {
+        None
+    }
+
     fn process(
         &mut self,
         ctx: &mut EvalContext,

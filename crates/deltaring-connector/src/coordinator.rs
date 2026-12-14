@@ -2,12 +2,15 @@
 //! and Safe Global Watermark Lattice (`deltaring-connector::coordinator`).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use deltaring_state::StateStore;
 
-use crate::coordinator_codec::{decode_spilled_voq_item, voq_key, SpilledVoqPayload, StagedTxnOp};
+use crate::coordinator_codec::StagedTxnItem;
+use crate::coordinator_spill::{
+    purge_scratch_operator, purge_slot_spill_scratch, PendingSpilledCommit,
+};
 use crate::model::{ChangelogBatch, ConnectorError, OpaqueCursor, TableId, TableSpec};
 
 pub(crate) const TXN_SPILL_OPERATOR_ID: u16 = 0xFF01;
@@ -17,6 +20,10 @@ pub(crate) const VOQ_BACKLOG_OPERATOR_ID: u16 = 0xFF02;
 pub enum TableVoqState {
     ActiveInMemory,
     DdlBacklogSpilling,
+    Backfilling {
+        low_fence: OpaqueCursor,
+        backfill_floor_prior: PriorSafeMark,
+    },
     Quarantined { reason: String, quarantined_at: Option<OpaqueCursor> },
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,15 +70,18 @@ pub(crate) struct PerTableSlot {
     pub(crate) oldest_spilled_prior_safe: Option<PriorSafeMark>,
     pub(crate) next_spill_seq: u64,
     pub(crate) drained_spill_seq: u64,
+    pub(crate) spilled_bytes: usize,
 }
 
 pub(crate) enum StagedTxnBuffer {
-    InMemory { approx_bytes: usize, items: Vec<StagedTxnOp> },
-    Spilled { count: u64 },
+    InMemory { approx_bytes: usize, items: Vec<StagedTxnItem> },
+    Spilled { spill_id: u64, count: u64 },
 }
 
 pub(crate) struct StagedTxnEntry {
     pub(crate) prior_safe: PriorSafeMark,
+    pub(crate) active_subxid: Option<u64>,
+    pub(crate) aborted_subxids: BTreeSet<u64>,
     pub(crate) buf: StagedTxnBuffer,
 }
 
@@ -81,22 +91,40 @@ pub struct VoqCoordinator {
     pub(crate) tables: BTreeMap<TableId, PerTableSlot>,
     pub(crate) next_table_ord: u32,
     pub(crate) staged_txns: BTreeMap<u64, StagedTxnEntry>,
+    pub(crate) total_staged_txn_bytes: usize,
+    pub(crate) next_spill_batch_id: u64,
+    pub(crate) pending_spilled_commits: VecDeque<PendingSpilledCommit>,
     pub(crate) next_ingest_seq: u64,
     pub(crate) initial_safe_cursor: Option<OpaqueCursor>,
     pub(crate) last_safe_mark: PriorSafeMark,
+    pub(crate) max_backfill_spill_bytes: usize,
 }
 
 impl VoqCoordinator {
-    pub fn new(config: VoqConfig, store: Arc<dyn StateStore>) -> Self {
+    pub fn new(config: VoqConfig, store: Arc<dyn StateStore>) -> Result<Self, ConnectorError> {
         for op_id in [TXN_SPILL_OPERATOR_ID, VOQ_BACKLOG_OPERATOR_ID] {
-            if let Ok(existing) = store.prefix_scan(0, op_id, &[]) {
-                for (k, _) in existing { let _ = store.write_batch(0, op_id, &[(&k, None)]); }
-            }
+            purge_scratch_operator(store.as_ref(), op_id)?;
         }
-        Self {
-            config, store, tables: BTreeMap::new(), next_table_ord: 1,
-            staged_txns: BTreeMap::new(), next_ingest_seq: 1, initial_safe_cursor: None, last_safe_mark: None,
-        }
+        let max_bf = config.max_txn_mem_bytes.saturating_mul(4).max(1);
+        Ok(Self {
+            config,
+            store,
+            tables: BTreeMap::new(),
+            next_table_ord: 1,
+            staged_txns: BTreeMap::new(),
+            total_staged_txn_bytes: 0,
+            next_spill_batch_id: 1,
+            pending_spilled_commits: VecDeque::new(),
+            next_ingest_seq: 1,
+            initial_safe_cursor: None,
+            last_safe_mark: None,
+            max_backfill_spill_bytes: max_bf,
+        })
+    }
+
+    pub fn with_max_backfill_spill_bytes(mut self, bytes: usize) -> Self {
+        self.max_backfill_spill_bytes = bytes.max(1);
+        self
     }
 
     pub fn set_initial_safe_cursor(&mut self, cursor: Option<OpaqueCursor>) {
@@ -112,21 +140,35 @@ impl VoqCoordinator {
         self.tables.entry(table).or_insert(PerTableSlot {
             ord_id: ord, state: TableVoqState::ActiveInMemory, committed_cursor,
             consecutive_errors: 0, queue: VecDeque::new(), inflight_prior_safe: None,
-            oldest_spilled_prior_safe: None, next_spill_seq: 0, drained_spill_seq: 0,
+            oldest_spilled_prior_safe: None, next_spill_seq: 0, drained_spill_seq: 0, spilled_bytes: 0,
         });
         if self.next_ingest_seq == 1 {
             self.last_safe_mark = self.compute_registered_floor().map(|c| (0, c));
         }
     }
 
-    fn compute_registered_floor(&self) -> Option<OpaqueCursor> {
+    /// Unregisters a cleanly drained table on `SIGHUP` table-filter reload, purging any scratch spill.
+    pub fn unregister_table(&mut self, table: &TableId) -> Result<(), ConnectorError> {
+        if let Some(mut slot) = self.tables.remove(table) {
+            slot.queue.clear();
+            slot.inflight_prior_safe = None;
+            Self::purge_slot_spill(self.store.as_ref(), &mut slot)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn compute_registered_floor(&self) -> Option<OpaqueCursor> {
         let mut min_cur = self.initial_safe_cursor.clone();
         let mut active_cnt = 0usize;
         let mut missing_unseeded = false;
         for slot in self.tables.values() {
             if matches!(slot.state, TableVoqState::Quarantined { .. }) { continue; }
             active_cnt += 1;
-            let Some(raw_cur) = slot.committed_cursor.as_ref() else {
+            let raw_opt = match &slot.state {
+                TableVoqState::Backfilling { low_fence, .. } => Some(low_fence),
+                _ => slot.committed_cursor.as_ref(),
+            };
+            let Some(raw_cur) = raw_opt else {
                 if self.initial_safe_cursor.is_none() { missing_unseeded = true; }
                 continue;
             };
@@ -159,92 +201,7 @@ impl VoqCoordinator {
     }
 
     pub(crate) fn purge_slot_spill(store: &dyn StateStore, slot: &mut PerTableSlot) -> Result<(), ConnectorError> {
-        while slot.drained_spill_seq < slot.next_spill_seq {
-            let key = voq_key(slot.ord_id, slot.drained_spill_seq);
-            store.write_batch(0, VOQ_BACKLOG_OPERATOR_ID, &[(&key, None)])?;
-            slot.drained_spill_seq += 1;
-        }
-        slot.drained_spill_seq = 0;
-        slot.next_spill_seq = 0;
-        slot.oldest_spilled_prior_safe = None;
-        Ok(())
-    }
-
-    /// Drains all pre-DDL segments (`Data` and `Control`) in causal order and enters `DdlBacklogSpilling`.
-    pub fn begin_async_ddl_all_segments(&mut self, table: &TableId) -> Result<Vec<TableVoqSegment>, ConnectorError> {
-        let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
-        if matches!(slot.state, TableVoqState::Quarantined { .. } | TableVoqState::DdlBacklogSpilling) {
-            return Ok(Vec::new());
-        }
-        let mut segs = Vec::new();
-        while let Some(first) = slot.queue.pop_front() {
-            if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(first.prior_safe); }
-            match first.payload {
-                SlotPayload::Control(ev) => segs.push(TableVoqSegment::Control(ev)),
-                SlotPayload::Data(c0, b0) => {
-                    let mut run = vec![(c0, b0)];
-                    while matches!(slot.queue.front(), Some(it) if matches!(it.payload, SlotPayload::Data(_, _))) {
-                        if let Some(QueuedSlotItem { payload: SlotPayload::Data(c, b), .. }) = slot.queue.pop_front() {
-                            run.push((c, b));
-                        }
-                    }
-                    segs.push(TableVoqSegment::Data(run));
-                }
-            }
-        }
-        slot.state = TableVoqState::DdlBacklogSpilling;
-        Ok(segs)
-    }
-
-    pub fn begin_async_ddl(&mut self, table: &TableId) -> Result<Vec<(OpaqueCursor, ChangelogBatch)>, ConnectorError> {
-        let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
-        if matches!(slot.state, TableVoqState::Quarantined { .. } | TableVoqState::DdlBacklogSpilling) {
-            return Ok(Vec::new());
-        }
-        if slot.queue.iter().any(|it| matches!(it.payload, SlotPayload::Control(_))) {
-            return Err(ConnectorError::Protocol("queued control barrier requires begin_async_ddl_all_segments".into()));
-        }
-        let mut pre_ddl = Vec::new();
-        while let Some(it) = slot.queue.pop_front() {
-            if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(it.prior_safe); }
-            if let SlotPayload::Data(c, b) = it.payload { pre_ddl.push((c, b)); }
-        }
-        slot.state = TableVoqState::DdlBacklogSpilling;
-        Ok(pre_ddl)
-    }
-
-    pub fn cancel_async_ddl(&mut self, table: &TableId, pre_segs: Vec<TableVoqSegment>) -> Result<(), ConnectorError> {
-        self.finish_async_ddl(table)?;
-        for seg in pre_segs.into_iter().rev() { self.requeue_segment_front(table, seg); }
-        Ok(())
-    }
-
-    fn drain_slot_spill_into_queue(store: &dyn StateStore, slot: &mut PerTableSlot) -> Result<usize, ConnectorError> {
-        let mut replayed = 0usize;
-        while slot.drained_spill_seq < slot.next_spill_seq {
-            let key = voq_key(slot.ord_id, slot.drained_spill_seq);
-            if let Some(raw) = store.get(0, VOQ_BACKLOG_OPERATOR_ID, &key)? {
-                let (prior_cur, payload) = decode_spilled_voq_item(&raw)?;
-                let item_payload = match payload {
-                    SpilledVoqPayload::Data(cur, cb) => SlotPayload::Data(cur, *cb),
-                    SpilledVoqPayload::Truncated(cur) => SlotPayload::Control(TableControlEvent::Truncated { cursor: cur }),
-                    SpilledVoqPayload::SchemaChanged(new_spec, cur) => SlotPayload::Control(TableControlEvent::SchemaChanged { new_spec, cursor: cur }),
-                };
-                slot.queue.push_back(QueuedSlotItem { prior_safe: prior_cur.map(|c| (0, c)), payload: item_payload });
-                store.write_batch(0, VOQ_BACKLOG_OPERATOR_ID, &[(&key, None)])?;
-                replayed += 1;
-            }
-            slot.drained_spill_seq += 1;
-        }
-        (slot.drained_spill_seq, slot.next_spill_seq, slot.oldest_spilled_prior_safe) = (0, 0, None);
-        Ok(replayed)
-    }
-
-    pub fn finish_async_ddl(&mut self, table: &TableId) -> Result<usize, ConnectorError> {
-        let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
-        let n = Self::drain_slot_spill_into_queue(self.store.as_ref(), slot)?;
-        slot.state = TableVoqState::ActiveInMemory;
-        Ok(n)
+        purge_slot_spill_scratch(store, slot)
     }
 
     pub fn record_table_error(&mut self, table: &TableId, reason: impl Into<String>) -> Result<bool, ConnectorError> {
@@ -286,8 +243,12 @@ impl VoqCoordinator {
         }
         let mut safe = self.last_safe_mark.clone();
         for tx in self.staged_txns.values() { safe = Self::cap_mark(safe, &tx.prior_safe); }
+        for pending in &self.pending_spilled_commits { safe = Self::cap_mark(safe, &pending.commit_prior); }
         for slot in self.tables.values() {
             if matches!(slot.state, TableVoqState::Quarantined { .. }) { continue; }
+            if let TableVoqState::Backfilling { ref backfill_floor_prior, .. } = slot.state {
+                safe = Self::cap_mark(safe, backfill_floor_prior);
+            }
             if let Some(ref inf) = slot.inflight_prior_safe { safe = Self::cap_mark(safe, inf); }
             if let Some(ref sp) = slot.oldest_spilled_prior_safe { safe = Self::cap_mark(safe, sp); }
             if let Some(front) = slot.queue.front() { safe = Self::cap_mark(safe, &front.prior_safe); }

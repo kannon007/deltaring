@@ -166,6 +166,15 @@ impl L0DeterministicCache {
         }
     }
 
+    /// Returns `true` if `key` is currently cached without mutating hit/miss counters.
+    pub fn contains_key(&self, key: InputHash128) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .contains_key(&key)
+    }
+
     /// Looks up `key`, updating hit/miss counters.
     pub fn get(&self, key: InputHash128) -> Option<CachedResponse> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());

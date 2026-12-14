@@ -252,10 +252,10 @@ fn e2e_pg_wal_dblog_ring_to_alp_parquet_lakehouse() {
     );
     let barrier = deltaring_core::DeltaBatch::new_control(barrier_env, Arc::clone(bridge.dblog().table_schema()));
     runtime.step_frame(barrier).expect("epoch barrier");
-    assert_eq!(runtime.sealed_ledgers.len(), 1);
-    assert!(runtime.sealed_ledgers[0].is_balanced(), "EpochIronLedger must be 100% balanced");
-    assert_eq!(runtime.sealed_ledgers[0].aux_dlq_rows, 3);
-    let dlq_total: usize = runtime.aux_dlq_batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(runtime.sealed_ledgers().len(), 1);
+    assert!(runtime.sealed_ledgers()[0].is_balanced(), "EpochIronLedger must be 100% balanced");
+    assert_eq!(runtime.sealed_ledgers()[0].aux_dlq_rows, 3);
+    let dlq_total: usize = runtime.aux_dlq_batches().iter().map(|b| b.num_rows()).sum();
     assert_eq!(dlq_total, 3);
 
     bridge.confirm_epoch_durable(bridge.received_lsn());

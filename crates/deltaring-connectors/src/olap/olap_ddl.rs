@@ -1,7 +1,12 @@
 //! `LogicalType`-aware StarRocks / Apache Doris DDL Renderer & Reflection Trait (`olap_ddl`).
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use deltaring_connector::{extract_logical_type, ColumnEvolution, LogicalType, TableId};
+use deltaring_connector::{
+    extract_logical_type, ColumnEvolution, LogicalType, OlapDateGranularitySpec,
+    OlapDatePartitionSpec, TableId,
+};
+
+pub use crate::olap::olap_source::extract_batch_date_days;
 
 use crate::error::LakehouseError;
 use crate::olap::olap_reflect::{parse_olap_describe_table, OlapDescribeRow};
@@ -138,6 +143,18 @@ pub fn render_olap_create_table_sql(
     schema: &Schema,
     pk_columns: &[String],
 ) -> Result<String, LakehouseError> {
+    render_olap_create_table_sql_with_partition(dialect, database, table, schema, pk_columns, None)
+}
+
+/// Renders StarRocks / Doris `CREATE TABLE` with optional `PARTITION BY RANGE` + dynamic_partition properties.
+pub fn render_olap_create_table_sql_with_partition(
+    dialect: OlapDialect,
+    database: &str,
+    table: &str,
+    schema: &Schema,
+    pk_columns: &[String],
+    date_partition: Option<&OlapDatePartitionSpec>,
+) -> Result<String, LakehouseError> {
     let (db, tbl) = (validate_olap_ident(database)?, validate_olap_ident(table)?);
     if schema.fields().is_empty() {
         return Err(LakehouseError::InvalidInput(
@@ -211,18 +228,75 @@ pub fn render_olap_create_table_sql(
             OlapDialect::Doris => format!("UNIQUE KEY({joined})"),
         }
     };
-    let props = match dialect {
-        OlapDialect::StarRocks => r#"PROPERTIES ("replication_num" = "1")"#,
-        OlapDialect::Doris => {
-            r#"PROPERTIES ("enable_unique_key_merge_on_write" = "true", "replication_num" = "1")"#
+    let mut prop_items: Vec<String> = match dialect {
+        OlapDialect::StarRocks => vec![r#""replication_num" = "1""#.into()],
+        OlapDialect::Doris => vec![
+            r#""enable_unique_key_merge_on_write" = "true""#.into(),
+            r#""replication_num" = "1""#.into(),
+        ],
+    };
+    let part_clause = if let Some(dp) = date_partition {
+        let pcol = validate_olap_ident(&dp.column)?;
+        schema.field_with_name(pcol).map_err(|_| {
+            LakehouseError::InvalidInput(format!("OLAP partition column '{pcol}' missing from schema"))
+        })?;
+        let unit = match dp.granularity {
+            OlapDateGranularitySpec::Day => "DAY",
+            OlapDateGranularitySpec::Month => "MONTH",
+        };
+        prop_items.push(r#""dynamic_partition.enable" = "true""#.into());
+        prop_items.push(format!(r#""dynamic_partition.time_unit" = "{unit}""#));
+        prop_items.push(format!(r#""dynamic_partition.end" = "{}""#, dp.precreate_units.max(1)));
+        prop_items.push(r#""dynamic_partition.prefix" = "p""#.into());
+        prop_items.push(r#""dynamic_partition.buckets" = "4""#.into());
+        if let Some(ret) = dp.retention_units {
+            prop_items.push(format!(r#""dynamic_partition.start" = "-{ret}""#));
         }
+        format!(" PARTITION BY RANGE(`{pcol}`) ()")
+    } else {
+        String::new()
     };
     Ok(format!(
-        "CREATE TABLE IF NOT EXISTS `{db}`.`{tbl}` ({}) {} DISTRIBUTED BY HASH(`{dist_col}`) BUCKETS AUTO {}",
+        "CREATE TABLE IF NOT EXISTS `{db}`.`{tbl}` ({}) {}{part_clause} DISTRIBUTED BY HASH(`{dist_col}`) BUCKETS AUTO PROPERTIES ({})",
         cols_sql.join(", "),
         key_clause,
-        props
+        prop_items.join(", ")
     ))
+}
+
+/// Detects StarRocks / Doris Stream Load missing-partition errors that can be healed via `ALTER TABLE ADD PARTITION`.
+pub fn is_missing_partition_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("no partition for this tuple")
+        || low.contains("partition not found")
+        || low.contains("has no partition")
+}
+
+/// Renders `ALTER TABLE ... ADD PARTITION IF NOT EXISTS` for a single day or month boundary.
+pub fn render_olap_add_date_partition_sql(
+    database: &str,
+    table: &str,
+    granularity: OlapDateGranularitySpec,
+    date_days: i64,
+) -> Result<String, LakehouseError> {
+    let (db, tbl) = (validate_olap_ident(database)?, validate_olap_ident(table)?);
+    let (y, m, d) = crate::olap::olap_source::olap_civil_from_days(date_days);
+    match granularity {
+        OlapDateGranularitySpec::Day => {
+            let (ny, nm, nd) = crate::olap::olap_source::olap_civil_from_days(date_days + 1);
+            Ok(format!(
+                "ALTER TABLE `{db}`.`{tbl}` ADD PARTITION IF NOT EXISTS `p{y:04}{m:02}{d:02}` \
+                 VALUES [(\"{y:04}-{m:02}-{d:02}\"), (\"{ny:04}-{nm:02}-{nd:02}\"))"
+            ))
+        }
+        OlapDateGranularitySpec::Month => {
+            let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+            Ok(format!(
+                "ALTER TABLE `{db}`.`{tbl}` ADD PARTITION IF NOT EXISTS `p{y:04}{m:02}` \
+                 VALUES [(\"{y:04}-{m:02}-01\"), (\"{ny:04}-{nm:02}-01\"))"
+            ))
+        }
+    }
 }
 
 pub fn render_olap_alter_table_sql(

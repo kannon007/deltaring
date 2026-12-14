@@ -73,7 +73,8 @@ fn voq_preserves_masks_across_spill_handles_256_cursor_boundary_multi_batch_txn_
     let mut voq = VoqCoordinator::new(
         VoqConfig { max_txn_mem_bytes: 32, max_consecutive_table_errors: 2 },
         Arc::clone(&store) as Arc<dyn StateStore>,
-    );
+    )
+    .unwrap();
 
     let t_fast = TableId::new("public", "orders_fast");
     let t_ddl = TableId::new("public", "users_slow_ddl");
@@ -147,6 +148,10 @@ fn voq_preserves_masks_across_spill_handles_256_cursor_boundary_multi_batch_txn_
         commit_ts_ms: 2_000,
     })
     .unwrap();
+    assert!(voq.has_pending_spilled_commits());
+    while voq.has_pending_spilled_commits() {
+        voq.pump_spilled_commits(1024 * 1024).unwrap();
+    }
 
     // Both batches of `t_fast` in the same txn carry distinct `sub_seq` (1 and 2) so committing batch 1
     // does NOT falsely drop batch 2!
@@ -179,10 +184,11 @@ fn voq_preserves_masks_across_spill_handles_256_cursor_boundary_multi_batch_txn_
         k[4..].copy_from_slice(&0u64.to_be_bytes());
         k
     };
-    assert!(store.get(0, 0xFF02, &bad_voq_key).unwrap().is_some());
+    assert!(store.scratch_get(0xFF02, &bad_voq_key).unwrap().is_some());
+    assert!(store.get(0, 0xFF02, &bad_voq_key).unwrap().is_none(), "VOQ scratch must bypass Mode-B overlay");
     assert!(!voq.record_table_error(&t_bad, "err 1").unwrap());
     assert!(voq.record_table_error(&t_bad, "err 2 -> quarantine").unwrap());
-    assert!(store.get(0, 0xFF02, &bad_voq_key).unwrap().is_none(), "quarantine must purge spilled Fjall keys");
+    assert!(store.scratch_get(0xFF02, &bad_voq_key).unwrap().is_none(), "quarantine must purge spilled Fjall scratch keys");
     assert_eq!(voq.compute_global_min_cursor().unwrap().to_u64(), Some(260));
 
     // Mid-stream `Truncate` purges pending batches and enqueues `TableControlEvent::Truncated`!
@@ -286,6 +292,10 @@ fn voq_preserves_masks_across_spill_handles_256_cursor_boundary_multi_batch_txn_
         commit_ts_ms: 4_000,
     })
     .unwrap();
+    assert!(voq.has_pending_spilled_commits());
+    while voq.has_pending_spilled_commits() {
+        voq.pump_spilled_commits(1024 * 1024).unwrap();
+    }
     assert_eq!(
         voq.drain_control_events(&t_fast),
         vec![TableControlEvent::Truncated { cursor: OpaqueCursor::from_u64(295).with_sub_seq(1) }]

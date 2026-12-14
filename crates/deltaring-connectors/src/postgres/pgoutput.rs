@@ -8,6 +8,7 @@ use deltaring_connector::dblog::WatermarkBound;
 pub use crate::pg_wal::pg_types::{
     pg_col_to_arrow_field, pg_col_to_arrow_type, pg_oid_to_arrow_type, PG_OID_META_KEY,
 };
+pub use crate::pg_wal::pgoutput_encode::{encode_pgoutput, encode_pgoutput_v2};
 use crate::pg_wal::wire::PgWalError;
 
 /// Prefix recognized in `LogicalDecodingMessage` (`'M'`) frames for DBLog watermarks.
@@ -72,6 +73,14 @@ pub enum PgOutputMessage<'a> {
     Origin { commit_lsn: u64, name: &'a str },
     Type { type_oid: u32, namespace: &'a str, name: &'a str },
     Message { flags: u8, lsn: u64, prefix: &'a str, content: &'a [u8] },
+    /// `pgoutput` v2 `'S'` — starts a streaming block for in-progress transaction `xid`.
+    StreamStart { xid: u32, first_segment: bool },
+    /// `pgoutput` v2 `'E'` — ends the current streaming block.
+    StreamStop,
+    /// `pgoutput` v2 `'c'` — commits a previously streamed in-progress transaction.
+    StreamCommit { xid: u32, flags: u8, commit_lsn: u64, end_lsn: u64, commit_ts_us: i64 },
+    /// `pgoutput` v2 `'A'` — aborts a streamed transaction (`subxid == xid`) or subtransaction (`subxid != xid`).
+    StreamAbort { xid: u32, subxid: u32 },
 }
 
 /// Parsed DBLog watermark payload with optional table scope (`"T:<table_id>:LOW|HIGH:<chunk_id>"`).
@@ -203,13 +212,24 @@ impl<'a> ByteCursor<'a> {
 
 /// Decodes a single `pgoutput` v1 binary payload.
 pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMessage<'_>, PgWalError> {
+    decode_pgoutput_v2(payload, false).map(|(_, msg)| msg)
+}
+
+/// Decodes a single `pgoutput` v1/v2 binary payload. When `in_stream == true`, reads the leading
+/// 4-byte transaction/subtransaction `xid` carried on `'R' | 'Y' | 'I' | 'U' | 'D' | 'T' | 'M'`.
+pub fn decode_pgoutput_v2(
+    payload: &[u8],
+    in_stream: bool,
+) -> Result<(Option<u32>, PgOutputMessage<'_>), PgWalError> {
     let mut cur = ByteCursor::new(payload);
+    let mut subxid: Option<u32> = None;
     let msg = match cur.u8()? {
         b'B' => PgOutputMessage::Begin { final_lsn: cur.u64_be()?, commit_ts_us: cur.i64_be()?, xid: cur.u32_be()? },
         b'C' => PgOutputMessage::Commit {
             flags: cur.u8()?, commit_lsn: cur.u64_be()?, end_lsn: cur.u64_be()?, commit_ts_us: cur.i64_be()?,
         },
         b'R' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
             let (rel_id, namespace, name, replica_identity) = (cur.u32_be()?, cur.cstr()?.to_string(), cur.cstr()?.to_string(), cur.u8()?);
             let ncols = cur.u16_be()? as usize;
             let min_bytes = ncols.saturating_mul(10);
@@ -223,11 +243,13 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMessage<'_>, PgWalError
             PgOutputMessage::Relation(PgRelation { rel_id, namespace, name, replica_identity, columns })
         }
         b'I' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
             let (rel_id, tag) = (cur.u32_be()?, cur.u8()?);
             if tag != b'N' { return Err(PgWalError::UnexpectedTag { context: "Insert", tag }); }
             PgOutputMessage::Insert { rel_id, tuple: cur.tuple_data()? }
         }
         b'U' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
             let rel_id = cur.u32_be()?;
             let (old_tuple, new_tuple) = match cur.u8()? {
                 b'K' => {
@@ -248,6 +270,7 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMessage<'_>, PgWalError
             PgOutputMessage::Update { rel_id, old_tuple, new_tuple }
         }
         b'D' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
             let rel_id = cur.u32_be()?;
             let old_tuple = match cur.u8()? {
                 b'K' => OldTuple::Key(cur.tuple_data()?),
@@ -257,6 +280,7 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMessage<'_>, PgWalError
             PgOutputMessage::Delete { rel_id, old_tuple }
         }
         b'T' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
             let num_rels = cur.u32_be()? as usize;
             let options = cur.u8()?;
             let needed = num_rels.checked_mul(4);
@@ -273,127 +297,48 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMessage<'_>, PgWalError
             PgOutputMessage::Truncate { options, rel_ids }
         }
         b'O' => PgOutputMessage::Origin { commit_lsn: cur.u64_be()?, name: cur.cstr()? },
-        b'Y' => PgOutputMessage::Type {
-            type_oid: cur.u32_be()?,
-            namespace: cur.cstr()?,
-            name: cur.cstr()?,
-        },
+        b'Y' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
+            PgOutputMessage::Type {
+                type_oid: cur.u32_be()?,
+                namespace: cur.cstr()?,
+                name: cur.cstr()?,
+            }
+        }
         b'M' => {
+            if in_stream { subxid = Some(cur.u32_be()?); }
             let (flags, lsn, prefix) = (cur.u8()?, cur.u64_be()?, cur.cstr()?);
             let len = cur.u32_be()? as usize;
             PgOutputMessage::Message { flags, lsn, prefix, content: cur.take(len)? }
+        }
+        b'S' => PgOutputMessage::StreamStart {
+            xid: cur.u32_be()?,
+            first_segment: cur.u8()? == 1,
+        },
+        b'E' => PgOutputMessage::StreamStop,
+        b'c' => PgOutputMessage::StreamCommit {
+            xid: cur.u32_be()?,
+            flags: cur.u8()?,
+            commit_lsn: cur.u64_be()?,
+            end_lsn: cur.u64_be()?,
+            commit_ts_us: cur.i64_be()?,
+        },
+        b'A' => {
+            let xid = cur.u32_be()?;
+            let sub = cur.u32_be()?;
+            // PG 16+ StreamAbort may include trailing 16B (abort_lsn + abort_ts_us) in proto v4;
+            // ignore optional 16B tail cleanly while rejecting malformed lengths.
+            if cur.remaining() == 16 {
+                let _ = cur.take(16)?;
+            }
+            PgOutputMessage::StreamAbort { xid, subxid: sub }
         }
         other => return Err(PgWalError::UnexpectedTag { context: "pgoutput", tag: other }),
     };
     if cur.pos != cur.buf.len() {
         return Err(PgWalError::Protocol(format!("trailing {} bytes in pgoutput payload", cur.buf.len() - cur.pos)));
     }
-    Ok(msg)
-}
-
-fn push_cstr(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(s.as_bytes());
-    out.push(0);
-}
-
-fn push_tuple(out: &mut Vec<u8>, fields: &[TupleField<'_>]) {
-    out.extend_from_slice(&(fields.len() as u16).to_be_bytes());
-    for f in fields {
-        match f {
-            TupleField::Null => out.push(b'n'),
-            TupleField::UnchangedToast => out.push(b'u'),
-            TupleField::Text(b) => { out.push(b't'); out.extend_from_slice(&(b.len() as u32).to_be_bytes()); out.extend_from_slice(b); }
-            TupleField::Binary(b) => { out.push(b'b'); out.extend_from_slice(&(b.len() as u32).to_be_bytes()); out.extend_from_slice(b); }
-        }
-    }
-}
-
-/// Encodes a `PgOutputMessage` into its exact PostgreSQL `pgoutput` v1 binary wire format.
-pub fn encode_pgoutput(msg: &PgOutputMessage<'_>) -> Vec<u8> {
-    let mut out = Vec::new();
-    match msg {
-        PgOutputMessage::Begin { final_lsn, commit_ts_us, xid } => {
-            out.push(b'B');
-            out.extend_from_slice(&final_lsn.to_be_bytes());
-            out.extend_from_slice(&commit_ts_us.to_be_bytes());
-            out.extend_from_slice(&xid.to_be_bytes());
-        }
-        PgOutputMessage::Commit { flags, commit_lsn, end_lsn, commit_ts_us } => {
-            out.push(b'C');
-            out.push(*flags);
-            out.extend_from_slice(&commit_lsn.to_be_bytes());
-            out.extend_from_slice(&end_lsn.to_be_bytes());
-            out.extend_from_slice(&commit_ts_us.to_be_bytes());
-        }
-        PgOutputMessage::Relation(rel) => {
-            out.push(b'R');
-            out.extend_from_slice(&rel.rel_id.to_be_bytes());
-            push_cstr(&mut out, &rel.namespace);
-            push_cstr(&mut out, &rel.name);
-            out.push(rel.replica_identity);
-            out.extend_from_slice(&(rel.columns.len() as u16).to_be_bytes());
-            for c in &rel.columns {
-                out.push(c.flags);
-                push_cstr(&mut out, &c.name);
-                out.extend_from_slice(&c.type_oid.to_be_bytes());
-                out.extend_from_slice(&c.atttypmod.to_be_bytes());
-            }
-        }
-        PgOutputMessage::Insert { rel_id, tuple } => {
-            out.push(b'I');
-            out.extend_from_slice(&rel_id.to_be_bytes());
-            out.push(b'N');
-            push_tuple(&mut out, tuple);
-        }
-        PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => {
-            out.push(b'U');
-            out.extend_from_slice(&rel_id.to_be_bytes());
-            if let Some(old) = old_tuple {
-                match old {
-                    OldTuple::Key(k) => { out.push(b'K'); push_tuple(&mut out, k); }
-                    OldTuple::Full(f) => { out.push(b'O'); push_tuple(&mut out, f); }
-                }
-            }
-            out.push(b'N');
-            push_tuple(&mut out, new_tuple);
-        }
-        PgOutputMessage::Delete { rel_id, old_tuple } => {
-            out.push(b'D');
-            out.extend_from_slice(&rel_id.to_be_bytes());
-            match old_tuple {
-                OldTuple::Key(k) => { out.push(b'K'); push_tuple(&mut out, k); }
-                OldTuple::Full(f) => { out.push(b'O'); push_tuple(&mut out, f); }
-            }
-        }
-        PgOutputMessage::Truncate { options, rel_ids } => {
-            out.push(b'T');
-            out.extend_from_slice(&(rel_ids.len() as u32).to_be_bytes());
-            out.push(*options);
-            for rid in rel_ids {
-                out.extend_from_slice(&rid.to_be_bytes());
-            }
-        }
-        PgOutputMessage::Origin { commit_lsn, name } => {
-            out.push(b'O');
-            out.extend_from_slice(&commit_lsn.to_be_bytes());
-            push_cstr(&mut out, name);
-        }
-        PgOutputMessage::Type { type_oid, namespace, name } => {
-            out.push(b'Y');
-            out.extend_from_slice(&type_oid.to_be_bytes());
-            push_cstr(&mut out, namespace);
-            push_cstr(&mut out, name);
-        }
-        PgOutputMessage::Message { flags, lsn, prefix, content } => {
-            out.push(b'M');
-            out.push(*flags);
-            out.extend_from_slice(&lsn.to_be_bytes());
-            push_cstr(&mut out, prefix);
-            out.extend_from_slice(&(content.len() as u32).to_be_bytes());
-            out.extend_from_slice(content);
-        }
-    }
-    out
+    Ok((subxid, msg))
 }
 
 #[cfg(test)]
@@ -441,5 +386,20 @@ mod tests {
         // OOM length bomb guard on Truncate ('T' + 0xFFFF_FFFF rels + options 0)
         let bomb = [b'T', 0xFF, 0xFF, 0xFF, 0xFF, 0x00];
         assert!(matches!(decode_pgoutput(&bomb), Err(PgWalError::Truncated { .. })));
+
+        // pgoutput v2 streaming messages + in-stream subxid
+        let v2_msgs = vec![
+            (false, None, PgOutputMessage::StreamStart { xid: 500, first_segment: true }),
+            (true, Some(501), PgOutputMessage::Insert { rel_id: 16384, tuple: vec![TupleField::Text(b"7")] }),
+            (true, None, PgOutputMessage::StreamStop),
+            (false, None, PgOutputMessage::StreamAbort { xid: 500, subxid: 501 }),
+            (false, None, PgOutputMessage::StreamCommit { xid: 500, flags: 0, commit_lsn: 0x200, end_lsn: 0x240, commit_ts_us: 99 }),
+        ];
+        for (in_stream, subxid, msg) in v2_msgs {
+            let wire = encode_pgoutput_v2(&msg, subxid);
+            let (got_sub, got_msg) = decode_pgoutput_v2(&wire, in_stream).unwrap();
+            assert_eq!(got_sub, subxid);
+            assert_eq!(got_msg, msg);
+        }
     }
 }

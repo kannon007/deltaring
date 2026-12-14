@@ -50,6 +50,13 @@ pub trait SinkSchemaAdmin {
     fn capabilities(&self) -> SinkCapabilities;
     fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError>;
     fn apply_plan(&mut self, table: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError>;
+
+    /// Drops orphaned unlogged staging tables (e.g. PG `_qst_p{pipeline_id}_*`) not locked by
+    /// any active session in the sink's namespace. Invoked strictly ONCE at startup after all
+    /// matched tables finish crash-window recovery.
+    fn cleanup_orphan_staging_tables(&mut self, _pipeline_id: u32) -> Result<usize, ConnectorError> {
+        Ok(0)
+    }
 }
 
 /// Sink Trait 2: single-table scoped 2PC / CAS / idempotent writer aligned 1:1 with `(table_id, epoch_id)`.

@@ -188,8 +188,8 @@ fn adbc_port_normalizes_views_scatters_vnodes_isolates_null_pk_and_balances_ledg
     let barrier = ingress.emit_epoch_barrier(Arc::clone(&schema), 1, 5_000);
     assert_eq!(barrier.envelope.flags, frame_flags::BROADCAST_VNODE);
     rt.step_frame(barrier).expect("step barrier");
-    assert_eq!(rt.sealed_ledgers.len(), 1);
-    let ledger = rt.sealed_ledgers[0];
+    assert_eq!(rt.sealed_ledgers().len(), 1);
+    let ledger = rt.sealed_ledgers()[0];
     assert!(ledger.is_balanced());
     assert_eq!(ledger.source_rows, 4);
     assert_eq!(ledger.sink_committed_rows, 2);
@@ -282,7 +282,7 @@ fn kafka_port_offset_zero_dedup_pipelined_epochs_null_key_dlq_and_crash_recovery
     assert_eq!(ing.cursor().confirmed_offset("orders", 0), Some(1));
 
     // Verify Iron Ledger balanced for Epoch 1 (2 source = 1 valid + 1 DLQ)
-    let ledger = rt.sealed_ledgers[0];
+    let ledger = rt.sealed_ledgers()[0];
     assert!(ledger.is_balanced());
     assert_eq!(ledger.source_rows, 2);
     assert_eq!(ledger.sink_committed_rows, 1);

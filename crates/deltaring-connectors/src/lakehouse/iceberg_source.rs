@@ -7,27 +7,22 @@
 //! - Merge-on-Read Equality Delete (`content = 2`) filtering enforcing `delete_seq > data_seq`.
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, UInt32Array};
-use arrow_select::take::take_record_batch;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use deltaring_connector::{
-    ConnectorError, NamespaceFilter, SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc,
-    SplitEnumerator, SplitReader, TableId, TableSpec,
+    ConnectorError, NamespaceFilter, OpaqueCursor, SourceCapabilities, SourceMetadata, SplitCursor,
+    SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
 };
-use deltaring_core::{FrameEnvelope, DeltaBatch};
+use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::{decode_manifest_file, decode_manifest_list};
 use crate::lakehouse::iceberg_model::{IcebergTableState, TableMetadataV2};
-use crate::lakehouse::iceberg_parquet_scan::{
-    iceberg_schema_to_arrow, load_eq_delete_set, project_parquet_batch_by_field_id,
-};
+use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, IcebergSplitIter};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IcebergEqDeleteRef {
@@ -59,6 +54,7 @@ pub struct LocalIcebergV2Source {
     pk_columns: Vec<String>,
     metadata: TableMetadataV2,
     scan_range: IcebergScanRange,
+    initial_from_snapshot: Option<i64>,
     batch_size: usize,
     planned_tasks: Option<Vec<IcebergDataFileTask>>,
 }
@@ -73,9 +69,15 @@ impl LocalIcebergV2Source {
             pk_columns: Vec::new(),
             metadata: meta,
             scan_range: IcebergScanRange::LatestOrPinned(None),
+            initial_from_snapshot: None,
             batch_size: 4096,
             planned_tasks: None,
         })
+    }
+
+    pub fn with_initial_from_snapshot(mut self, snapshot_id: Option<i64>) -> Self {
+        self.initial_from_snapshot = snapshot_id;
+        self
     }
 
     pub fn with_pk_columns(mut self, pk_columns: Vec<String>) -> Self {
@@ -336,6 +338,30 @@ impl SplitEnumerator for LocalIcebergV2Source {
             SplitCursor((end_idx as u64).to_le_bytes().to_vec()),
         )))
     }
+
+    fn incremental_high_water(&mut self, _table: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
+        Ok(self.metadata.current_snapshot_id.map(|id| OpaqueCursor::from_u64(id as u64)))
+    }
+
+    fn configure_incremental_from(
+        &mut self,
+        _table: &TableId,
+        since: Option<&OpaqueCursor>,
+    ) -> Result<(), ConnectorError> {
+        let from_id = since.and_then(OpaqueCursor::to_u64).map(|v| v as i64).or(self.initial_from_snapshot);
+        match (from_id, self.metadata.current_snapshot_id) {
+            (Some(prev), Some(cur)) if prev == cur => {
+                self.scan_range = IcebergScanRange::Incremental { from_excl: Some(prev), to_incl: cur };
+                self.planned_tasks = Some(Vec::new());
+            }
+            (Some(prev), Some(cur)) => {
+                self.scan_range = IcebergScanRange::Incremental { from_excl: Some(prev), to_incl: cur };
+                self.planned_tasks = None;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 impl SplitReader for LocalIcebergV2Source {
@@ -346,49 +372,12 @@ impl SplitReader for LocalIcebergV2Source {
     ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
         let task_list: IcebergSplitPayload =
             serde_json::from_slice(&split.payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        let mut out_batches: Vec<Result<DeltaBatch, ConnectorError>> = Vec::new();
-        let mut seq = 1u32;
-
-        for task in &task_list.files {
-            let mut del_filters = Vec::with_capacity(task.equality_deletes.len());
-            for d in &task.equality_deletes {
-                del_filters.push(load_eq_delete_set(&self.table_root, d, &spec.schema)?);
-            }
-            let file = File::open(self.table_root.join(&task.data_rel_path))?;
-            let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-                .map_err(LakehouseError::from)?
-                .with_batch_size(self.batch_size)
-                .build()
-                .map_err(LakehouseError::from)?;
-
-            for rb_res in reader {
-                let mut batch = project_parquet_batch_by_field_id(&rb_res.map_err(LakehouseError::from)?, &spec.schema)?;
-                for (col_indices, conv, del_keys) in &del_filters {
-                    if batch.num_rows() == 0 || del_keys.is_empty() {
-                        continue;
-                    }
-                    let key_cols: Vec<ArrayRef> =
-                        col_indices.iter().map(|&i| Arc::clone(batch.column(i))).collect();
-                    let rows = conv.convert_columns(&key_cols)?;
-                    let mut keep = Vec::with_capacity(batch.num_rows());
-                    for r in 0..batch.num_rows() {
-                        if !del_keys.contains(rows.row(r).as_ref()) {
-                            keep.push(r as u32);
-                        }
-                    }
-                    if keep.len() < batch.num_rows() {
-                        batch = take_record_batch(&batch, &UInt32Array::from(keep))?;
-                    }
-                }
-                if batch.num_rows() > 0 {
-                    let env = FrameEnvelope::new_data(
-                        1, 1, 0, split.split_id.saturating_add(1), 0, seq, batch.num_rows() as u32,
-                    );
-                    seq += 1;
-                    out_batches.push(DeltaBatch::try_new(env, batch, None, None).map_err(ConnectorError::from));
-                }
-            }
-        }
-        Ok(Box::new(out_batches.into_iter()))
+        Ok(Box::new(IcebergSplitIter::new(
+            self.table_root.clone(),
+            Arc::clone(&spec.schema),
+            self.batch_size,
+            split.split_id,
+            task_list.files,
+        )))
     }
 }

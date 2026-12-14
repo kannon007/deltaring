@@ -6,20 +6,19 @@
 use std::collections::BTreeSet;
 #[cfg(feature = "df-bridge")]
 use {
-    arrow_cast::CastOptions,
     arrow_schema::Schema,
-    datafusion_common::ScalarValue,
-    datafusion_expr::{Expr as DfExpr, Operator as DfOperator},
-    datafusion_physical_expr::{expressions as df_phys, PhysicalExpr},
+    datafusion_expr::Expr as DfExpr,
+    datafusion_physical_expr::PhysicalExpr,
     std::sync::Arc,
 };
 use arrow_array::{Array, ArrayRef, BooleanArray};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
 use crate::expr_eval::evaluate_root;
+pub use crate::expr_funcs::ScalarFunc;
 
 /// Scalar literal values supported by [`DlqSafeExpr`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -28,6 +27,9 @@ pub enum LiteralValue {
     Boolean(bool),
     Int64(i64),
     Float64(f64),
+    Decimal128 { value: i128, precision: u8, scale: i8 },
+    Date32(i32),
+    TimestampMicros(i64),
     Utf8(String),
 }
 
@@ -39,48 +41,6 @@ pub enum BinaryOp {
     And, Or,
 }
 
-#[cfg(feature = "df-bridge")]
-impl BinaryOp {
-    fn to_df_op(self) -> DfOperator {
-        match self {
-            Self::Add => DfOperator::Plus,
-            Self::Sub => DfOperator::Minus,
-            Self::Mul => DfOperator::Multiply,
-            Self::Div => DfOperator::Divide,
-            Self::Mod => DfOperator::Modulo,
-            Self::Eq => DfOperator::Eq,
-            Self::NotEq => DfOperator::NotEq,
-            Self::Lt => DfOperator::Lt,
-            Self::LtEq => DfOperator::LtEq,
-            Self::Gt => DfOperator::Gt,
-            Self::GtEq => DfOperator::GtEq,
-            Self::And => DfOperator::And,
-            Self::Or => DfOperator::Or,
-        }
-    }
-
-    fn from_df_op(op: DfOperator) -> Result<Self, PlanError> {
-        match op {
-            DfOperator::Plus => Ok(Self::Add),
-            DfOperator::Minus => Ok(Self::Sub),
-            DfOperator::Multiply => Ok(Self::Mul),
-            DfOperator::Divide => Ok(Self::Div),
-            DfOperator::Modulo => Ok(Self::Mod),
-            DfOperator::Eq => Ok(Self::Eq),
-            DfOperator::NotEq => Ok(Self::NotEq),
-            DfOperator::Lt => Ok(Self::Lt),
-            DfOperator::LtEq => Ok(Self::LtEq),
-            DfOperator::Gt => Ok(Self::Gt),
-            DfOperator::GtEq => Ok(Self::GtEq),
-            DfOperator::And => Ok(Self::And),
-            DfOperator::Or => Ok(Self::Or),
-            other => Err(PlanError::ExprEval(format!(
-                "unsupported DataFusion binary operator: {other}"
-            ))),
-        }
-    }
-}
-
 /// Target Arrow data types supported by safe `CAST` expressions.
 ///
 /// String targets normalize to `DataType::Utf8View` to preserve the `DeltaBatch` StringView
@@ -90,6 +50,9 @@ pub enum CastTargetType {
     Boolean,
     Int64,
     Float64,
+    Decimal128 { precision: u8, scale: i8 },
+    Date32,
+    TimestampMicros,
     #[serde(alias = "Utf8", alias = "String")]
     Utf8View,
 }
@@ -100,6 +63,9 @@ impl CastTargetType {
             Self::Boolean => DataType::Boolean,
             Self::Int64 => DataType::Int64,
             Self::Float64 => DataType::Float64,
+            Self::Decimal128 { precision, scale } => DataType::Decimal128(precision, scale),
+            Self::Date32 => DataType::Date32,
+            Self::TimestampMicros => DataType::Timestamp(TimeUnit::Microsecond, None),
             Self::Utf8View => DataType::Utf8View,
         }
     }
@@ -109,6 +75,12 @@ impl CastTargetType {
             DataType::Boolean => Ok(Self::Boolean),
             DataType::Int32 | DataType::Int64 => Ok(Self::Int64),
             DataType::Float32 | DataType::Float64 => Ok(Self::Float64),
+            DataType::Decimal128(precision, scale) => Ok(Self::Decimal128 {
+                precision: *precision,
+                scale: *scale,
+            }),
+            DataType::Date32 | DataType::Date64 => Ok(Self::Date32),
+            DataType::Timestamp(_, _) => Ok(Self::TimestampMicros),
             DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => Ok(Self::Utf8View),
             other => Err(PlanError::ExprEval(format!(
                 "unsupported CAST target type: {other:?}"
@@ -135,6 +107,15 @@ pub enum DlqSafeExpr {
         expr: Box<DlqSafeExpr>,
         target: CastTargetType,
     },
+    Case {
+        when_then: Vec<(DlqSafeExpr, DlqSafeExpr)>,
+        else_expr: Option<Box<DlqSafeExpr>>,
+    },
+    Coalesce(Vec<DlqSafeExpr>),
+    ScalarFn {
+        func: ScalarFunc,
+        args: Vec<DlqSafeExpr>,
+    },
 }
 
 /// Projection item pairing an output expression with its deterministic column alias.
@@ -154,6 +135,9 @@ pub struct VectorProjectFilterConfig {
     pub predicate: Option<DlqSafeExpr>,
     #[serde(default)]
     pub projections: Vec<NamedExpr>,
+    /// Optional source `table_id` filter for linear multi-table SQL join pre-filters.
+    #[serde(default)]
+    pub table_id_filter: Option<u32>,
 }
 
 impl DlqSafeExpr {
@@ -173,6 +157,20 @@ impl DlqSafeExpr {
             | Self::IsNotNull(inner)
             | Self::Cast { expr: inner, .. } => {
                 inner.referenced_columns(out);
+            }
+            Self::Case { when_then, else_expr } => {
+                for (w, t) in when_then {
+                    w.referenced_columns(out);
+                    t.referenced_columns(out);
+                }
+                if let Some(e) = else_expr {
+                    e.referenced_columns(out);
+                }
+            }
+            Self::Coalesce(items) | Self::ScalarFn { args: items, .. } => {
+                for a in items {
+                    a.referenced_columns(out);
+                }
             }
         }
     }
@@ -229,132 +227,14 @@ impl DlqSafeExpr {
     /// Lowers a `datafusion_expr::Expr` logical expression into a [`DlqSafeExpr`].
     #[cfg(feature = "df-bridge")]
     pub fn from_df_expr(expr: &DfExpr) -> Result<Self, PlanError> {
-        match expr {
-            DfExpr::Column(col) => Ok(Self::Column(col.name.clone())),
-            DfExpr::Literal(scalar, _) => Ok(Self::Literal(literal_from_scalar(scalar)?)),
-            DfExpr::BinaryExpr(bin) => Ok(Self::Binary {
-                left: Box::new(Self::from_df_expr(&bin.left)?),
-                op: BinaryOp::from_df_op(bin.op)?,
-                right: Box::new(Self::from_df_expr(&bin.right)?),
-            }),
-            DfExpr::Not(inner) => Ok(Self::Not(Box::new(Self::from_df_expr(inner)?))),
-            DfExpr::IsNull(inner) => Ok(Self::IsNull(Box::new(Self::from_df_expr(inner)?))),
-            DfExpr::IsNotNull(inner) => Ok(Self::IsNotNull(Box::new(Self::from_df_expr(inner)?))),
-            DfExpr::Cast(cast) => Ok(Self::Cast {
-                expr: Box::new(Self::from_df_expr(&cast.expr)?),
-                target: CastTargetType::from_arrow_type(cast.field.data_type())?,
-            }),
-            DfExpr::TryCast(cast) => Ok(Self::Cast {
-                expr: Box::new(Self::from_df_expr(&cast.expr)?),
-                target: CastTargetType::from_arrow_type(cast.field.data_type())?,
-            }),
-            DfExpr::Alias(alias) => Self::from_df_expr(&alias.expr),
-            DfExpr::Negative(inner) => Ok(Self::Binary {
-                left: Box::new(Self::Literal(LiteralValue::Int64(0))),
-                op: BinaryOp::Sub,
-                right: Box::new(Self::from_df_expr(inner)?),
-            }),
-            other => Err(PlanError::ExprEval(format!(
-                "unsupported DataFusion expression: {other}"
-            ))),
-        }
+        crate::sql_expr_bridge::from_df_expr(expr)
     }
 
     /// Converts this [`DlqSafeExpr`] into a DataFusion [`PhysicalExpr`] bound to `schema`
     /// for interoperability with DataFusion-based tooling.
     #[cfg(feature = "df-bridge")]
     pub fn to_df_physical_expr(&self, schema: &Schema) -> Result<Arc<dyn PhysicalExpr>, PlanError> {
-        match self {
-            Self::Column(name) => {
-                let idx = schema
-                    .index_of(name)
-                    .map_err(|_| PlanError::ExprEval(format!("column '{name}' not found in schema")))?;
-                Ok(Arc::new(df_phys::Column::new(name, idx)))
-            }
-            Self::Literal(lit) => Ok(Arc::new(df_phys::Literal::new(scalar_from_literal(lit)))),
-            Self::Binary { left, op, right } => {
-                let l = left.to_df_physical_expr(schema)?;
-                let r = right.to_df_physical_expr(schema)?;
-                let (l, r) = coerce_df_binary_operands(l, r, schema)?;
-                Ok(Arc::new(df_phys::BinaryExpr::new(l, op.to_df_op(), r)))
-            }
-            Self::Not(inner) => {
-                let e = inner.to_df_physical_expr(schema)?;
-                Ok(Arc::new(df_phys::NotExpr::new(e)))
-            }
-            Self::IsNull(inner) => {
-                let e = inner.to_df_physical_expr(schema)?;
-                Ok(Arc::new(df_phys::IsNullExpr::new(e)))
-            }
-            Self::IsNotNull(inner) => {
-                let e = inner.to_df_physical_expr(schema)?;
-                Ok(Arc::new(df_phys::IsNotNullExpr::new(e)))
-            }
-            Self::Cast { expr, target } => {
-                let e = expr.to_df_physical_expr(schema)?;
-                let opts = CastOptions { safe: true, ..Default::default() };
-                Ok(Arc::new(df_phys::CastExpr::new(e, target.to_arrow_type(), Some(opts))))
-            }
-        }
-    }
-}
-
-#[cfg(feature = "df-bridge")]
-type DfPhysPair = (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>);
-
-#[cfg(feature = "df-bridge")]
-fn coerce_df_binary_operands(
-    l: Arc<dyn PhysicalExpr>, r: Arc<dyn PhysicalExpr>, schema: &Schema,
-) -> Result<DfPhysPair, PlanError> {
-    let lt = l.data_type(schema).map_err(|e| PlanError::ExprEval(e.to_string()))?;
-    let rt = r.data_type(schema).map_err(|e| PlanError::ExprEval(e.to_string()))?;
-    if lt == rt { return Ok((l, r)); }
-    let cast = |e: Arc<dyn PhysicalExpr>, dt: DataType| -> Arc<dyn PhysicalExpr> {
-        Arc::new(df_phys::CastExpr::new(e, dt, Some(CastOptions { safe: true, ..Default::default() })))
-    };
-    let is_num = |t: &DataType| matches!(t, DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64);
-    let is_str = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
-    if is_num(&lt) && is_num(&rt) {
-        let tgt = if matches!(lt, DataType::Float32 | DataType::Float64) || matches!(rt, DataType::Float32 | DataType::Float64) {
-            DataType::Float64
-        } else { DataType::Int64 };
-        return Ok((if lt == tgt { l } else { cast(l, tgt.clone()) }, if rt == tgt { r } else { cast(r, tgt) }));
-    }
-    if is_str(&lt) && is_str(&rt) {
-        return Ok((
-            if lt == DataType::Utf8View { l } else { cast(l, DataType::Utf8View) },
-            if rt == DataType::Utf8View { r } else { cast(r, DataType::Utf8View) },
-        ));
-    }
-    Ok((l, r))
-}
-
-#[cfg(feature = "df-bridge")]
-fn literal_from_scalar(scalar: &ScalarValue) -> Result<LiteralValue, PlanError> {
-    match scalar {
-        ScalarValue::Null => Ok(LiteralValue::Null),
-        ScalarValue::Boolean(v) => Ok(v.map_or(LiteralValue::Null, LiteralValue::Boolean)),
-        ScalarValue::Int32(v) => Ok(v.map_or(LiteralValue::Null, |x| LiteralValue::Int64(i64::from(x)))),
-        ScalarValue::Int64(v) => Ok(v.map_or(LiteralValue::Null, LiteralValue::Int64)),
-        ScalarValue::Float32(v) => Ok(v.map_or(LiteralValue::Null, |x| LiteralValue::Float64(f64::from(x)))),
-        ScalarValue::Float64(v) => Ok(v.map_or(LiteralValue::Null, LiteralValue::Float64)),
-        ScalarValue::Utf8(v) | ScalarValue::Utf8View(v) | ScalarValue::LargeUtf8(v) => {
-            Ok(v.clone().map_or(LiteralValue::Null, LiteralValue::Utf8))
-        }
-        other => Err(PlanError::ExprEval(format!(
-            "unsupported DataFusion literal scalar: {other:?}"
-        ))),
-    }
-}
-
-#[cfg(feature = "df-bridge")]
-fn scalar_from_literal(lit: &LiteralValue) -> ScalarValue {
-    match lit {
-        LiteralValue::Null => ScalarValue::Null,
-        LiteralValue::Boolean(v) => ScalarValue::Boolean(Some(*v)),
-        LiteralValue::Int64(v) => ScalarValue::Int64(Some(*v)),
-        LiteralValue::Float64(v) => ScalarValue::Float64(Some(*v)),
-        LiteralValue::Utf8(s) => ScalarValue::Utf8View(Some(s.clone())),
+        crate::sql_expr_bridge::to_df_physical_expr(self, schema)
     }
 }
 
@@ -894,7 +774,7 @@ mod tests {
             runtime.step_frame(barrier).expect("epoch barrier");
             (
                 runtime.export_committed_parquet().expect("parquet"),
-                runtime.sealed_ledgers[0],
+                runtime.sealed_ledgers()[0],
             )
         };
 

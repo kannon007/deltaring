@@ -225,12 +225,12 @@ fn mysql_catalog_splits_zero_date_dlq_binlog_row_v2_gtid_and_xa_2pc_sink() {
     let mut dec = MysqlBinlogDecoder::new(MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None });
     dec.register_table_schema(tbl_id.clone(), Arc::clone(&bin_schema));
 
-    // GTID_LOG_EVENT (33): sid = [0x11; 16], gno = 42
+    // GTID_LOG_EVENT (33): sid = [0x11; 16], gno = 42 -> strictly NOT merged into committed cursor until COMMIT/XID!
     let mut gtid_body = vec![1u8];
     gtid_body.extend_from_slice(&[0x11u8; 16]);
     gtid_body.extend_from_slice(&42i64.to_le_bytes());
     assert!(dec.decode_event(&make_binlog_packet(33, 100, &gtid_body)).unwrap().is_none());
-    assert_eq!(dec.cursor.gtid.as_deref(), Some("11111111-1111-1111-1111-111111111111:42"));
+    assert_eq!(dec.cursor.gtid, None, "uncommitted GTID must NOT advance committed cursor before XID/COMMIT");
 
     // TABLE_MAP_EVENT (19): table_id=55, db="shop", tbl="orders_my", cols=[LONGLONG(8), STRING(254) CHAR(100) utf8mb4=400B, NEWDECIMAL(246) (10,2)]
     // 400 = 0x0190 -> MySQL 10-bit STRING metadata: high2 = 1 -> byte0 = 0xFE ^ 0x10 = 0xEE, byte1 = 0x90!
@@ -277,6 +277,10 @@ fn mysql_catalog_splits_zero_date_dlq_binlog_row_v2_gtid_and_xa_2pc_sink() {
     assert_eq!((codes.value(0), codes.value(1)), ("OLD_CODE", "NEW_CODE"));
     let decs = cb.batch.payload.column(2).as_any().downcast_ref::<Decimal128Array>().unwrap();
     assert_eq!((decs.value(0), decs.value(1)), (-1234, 9950));
+    // XID_EVENT (16) commits the transaction and merges pending GTID 42 into committed cursor.
+    let commit_ev = dec.decode_event(&make_binlog_packet(16, 350, &99u64.to_le_bytes())).unwrap();
+    assert!(matches!(commit_ev, Some(CdcEvent::Commit { .. })));
+    assert_eq!(dec.cursor.gtid.as_deref(), Some("11111111-1111-1111-1111-111111111111:42"));
 
     // 3. `MysqlTransactionalSink` (`Xa2Pc`): DDL strictly outside `XA START`, partial `changed_cols_mask`,
     //    `OverwriteTable` via `DELETE FROM` (never implicit-committing `TRUNCATE`), and idempotent replay!
@@ -449,7 +453,7 @@ fn adbc_mssql_and_oracle_parameterized_splits_dedup_merge_and_mongo_key_cap() {
         pipeline_id: 1, table_id: 1, schema_ver: 1, vnode_count: 4,
         pk_columns: vec!["tenant_id".into(), "uid".into()],
     };
-    let mut mssql_src = AdbcDialectSource::new(SqlServerDialect, exec, cfg).unwrap();
+    let mut mssql_src = AdbcDialectSource::new(SqlServerDialect::default(), exec, cfg).unwrap();
     let spec = mssql_src.table_spec(&tbl).unwrap();
     let mut cur = None;
     let mut split_counts = Vec::new();
@@ -465,7 +469,7 @@ fn adbc_mssql_and_oracle_parameterized_splits_dedup_merge_and_mongo_key_cap() {
     //    schema evolution DDL, and `_deltaring_sink_commits` idempotent replay!
     let ora_tbl = TableId::new("FIN", "ORDERS");
     let mut ora_sink = AdbcDialectSink::new(
-        OracleDialect,
+        OracleDialect::default(),
         MockAdbcExec::default(),
         ora_tbl.clone(),
         vec!["tenant_id".into(), "uid".into()],
@@ -598,7 +602,7 @@ fn adversarial_stage3_p0_p1_regressions_year_json_bin_binary_pk_mssql_relax_and_
     // 2. SQL Server `RelaxNullable` preserves exact `DECIMAL(18, 4)` type + clamps `Varchar(8000)` to `NVARCHAR(MAX)`;
     //    MySQL `WidenType` preserves `NOT NULL` on PK columns!
     let ms_schema = Schema::new(vec![Field::new("price", DataType::Decimal128(18, 4), false)]);
-    let ms_sql = SqlServerDialect
+    let ms_sql = SqlServerDialect::default()
         .render_alter_table_sql(
             &TableId::new("dbo", "items"),
             Some(&ms_schema),

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, StringViewArray};
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::SchemaRef;
-use deltaring_core::{CartridgeContract, CoreError, DlqEntry, DlqErrorCode, DeltaBatch};
-use deltaring_ring::{EvalContext, OperatorCartridge};
+use deltaring_core::{frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqErrorCode};
+use deltaring_ring::{EvalContext, OperatorCartridge, OperatorStateSchema};
 use deltaring_state::VNodeState;
 use serde::{Deserialize, Serialize};
 
@@ -22,8 +22,9 @@ use crate::stdlib_sync::common::{
 };
 use crate::stdlib_sync::row_codec::{encode_full_rows, register_schema};
 use crate::stdlib_sync::stream_join_cache::{
-    commit_and_reinsert_vnode_handles, overlay_get, overlay_prefix_scan, prepare_schema_update,
-    take_or_load_vnode_handles, CachedVNodeHandles, LocalModeBOverlay,
+    commit_and_reinsert_vnode_handles, overlay_get, overlay_visit_prefix_paged,
+    prepare_schema_update, take_or_load_vnode_handles, CachedVNodeHandles, EmitAcc,
+    LocalModeBOverlay,
 };
 use crate::stdlib_sync::stream_join_codec::{
     assemble_joined_batch, build_configured_right_schema, check_prefix_collisions,
@@ -31,10 +32,19 @@ use crate::stdlib_sync::stream_join_codec::{
     encode_projected_rows, extract_projected_schema, pack_weighted_row, unpack_weighted_row,
     validate_unique_non_empty, NullableEmittedRowBuf, SIDE_LEFT, SIDE_RIGHT,
 };
+pub use crate::stdlib_sync::stream_join_ttl::StreamJoinType;
+use crate::stdlib_sync::stream_join_ttl::{
+    evict_expired_stream_join_ttl, probe_left_join_row, read_rcnt, stage_ttl_index_mutation,
+    stream_join_state_signature, update_right_distinct_rcnt,
+};
 
 const MAX_BLOOM_BITS_PER_VNODE: usize = 16_777_216;
+pub const DEFAULT_MAX_EMIT_ROWS_PER_BATCH: usize = 1_000_000;
+pub const DEFAULT_MAX_EMIT_BYTES_PER_BATCH: usize = 64 * 1024 * 1024;
 fn default_output_prefix() -> String { "right_".to_string() }
 fn default_bloom_bits_per_vnode() -> usize { 16_384 }
+fn default_max_emit_rows_per_batch() -> usize { DEFAULT_MAX_EMIT_ROWS_PER_BATCH }
+fn default_max_emit_bytes_per_batch() -> usize { DEFAULT_MAX_EMIT_BYTES_PER_BATCH }
 
 /// Strict JSON configuration for `stream_join` / `wide_stream_join`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,6 +66,14 @@ pub struct StreamJoinConfig {
     pub right_side_value: Option<String>,
     #[serde(default = "default_bloom_bits_per_vnode")]
     pub bloom_bits_per_vnode: usize,
+    #[serde(default = "default_max_emit_rows_per_batch")]
+    pub max_emit_rows_per_batch: usize,
+    #[serde(default = "default_max_emit_bytes_per_batch")]
+    pub max_emit_bytes_per_batch: usize,
+    #[serde(default)]
+    pub join_type: StreamJoinType,
+    #[serde(default)]
+    pub state_ttl: Option<i64>,
 }
 
 /// Symmetric DBSP 1-to-many wide-table stream join cartridge (`Mode B` + `PrefixBloomFilter`).
@@ -65,6 +83,7 @@ pub struct StreamJoinCartridge {
     vnode_cache: BTreeMap<(u16, u16), CachedVNodeHandles>,
     own_key_buf: Vec<u8>,
     opp_prefix_buf: Vec<u8>,
+    rcnt_key_buf: Vec<u8>,
     val_buf: Vec<u8>,
 }
 
@@ -92,12 +111,21 @@ impl StreamJoinCartridge {
                 "stream_join bloom_bits_per_vnode must be in 1..={MAX_BLOOM_BITS_PER_VNODE}"
             )));
         }
+        if config.max_emit_rows_per_batch == 0 || config.max_emit_bytes_per_batch == 0 {
+            return Err(PlanError::ExprEval(
+                "stream_join max_emit_rows_per_batch and max_emit_bytes_per_batch must be >= 1".into(),
+            ));
+        }
+        if config.state_ttl.is_some_and(|t| t < 0) {
+            return Err(PlanError::ExprEval("stream_join state_ttl must be >= 0".into()));
+        }
         Ok(Self {
             config,
             configured_right_val_schema,
             vnode_cache: BTreeMap::new(),
             own_key_buf: Vec::with_capacity(128),
             opp_prefix_buf: Vec::with_capacity(96),
+            rcnt_key_buf: Vec::with_capacity(96),
             val_buf: Vec::with_capacity(160),
         })
     }
@@ -110,53 +138,6 @@ impl StreamJoinCartridge {
             reason: err.to_string(),
         })?;
         Ok(Box::new(op))
-    }
-}
-
-struct EmitAcc {
-    left: NullableEmittedRowBuf,
-    right: NullableEmittedRowBuf,
-    dlq: Vec<bool>,
-    entries: Vec<DlqEntry>,
-    weights: Vec<i32>,
-}
-
-impl EmitAcc {
-    fn with_capacity(cap: usize) -> Self {
-        Self {
-            left: NullableEmittedRowBuf::with_capacity(cap),
-            right: NullableEmittedRowBuf::with_capacity(cap),
-            dlq: Vec::with_capacity(cap),
-            entries: Vec::new(),
-            weights: Vec::with_capacity(cap),
-        }
-    }
-
-    fn push_dlq(
-        &mut self,
-        code: DlqErrorCode,
-        left_val: Option<(u32, &[u8])>,
-        right_val: Option<(u32, &[u8])>,
-        weight: i32,
-    ) {
-        self.entries.push(DlqEntry { row_offset: self.left.len() as u32, code });
-        match left_val {
-            Some((l_sid, l_bytes)) => self.left.push_some(l_sid, l_bytes),
-            None => self.left.push_null(),
-        }
-        match right_val {
-            Some((r_sid, r_bytes)) => self.right.push_some(r_sid, r_bytes),
-            None => self.right.push_null(),
-        }
-        self.dlq.push(true);
-        self.weights.push(weight);
-    }
-
-    fn push_match(&mut self, l_sid: u32, l_bytes: &[u8], r_sid: u32, r_bytes: &[u8], weight: i32) {
-        self.left.push_some(l_sid, l_bytes);
-        self.right.push_some(r_sid, r_bytes);
-        self.dlq.push(false);
-        self.weights.push(weight);
     }
 }
 
@@ -184,6 +165,10 @@ impl OperatorCartridge for StreamJoinCartridge {
             .map(|c| format!("{}{}", self.config.output_prefix, c))
             .collect();
         (read.into_iter().collect(), write.into_iter().collect())
+    }
+
+    fn state_schema_signature(&self) -> Option<OperatorStateSchema> {
+        Some(stream_join_state_signature(&self.config))
     }
 
     fn process(
@@ -225,6 +210,8 @@ impl OperatorCartridge for StreamJoinCartridge {
         if let Some(rvs) = effective_rvs {
             check_prefix_collisions(&left_target_schema, rvs, &self.config.output_prefix)?;
         }
+        let is_final_slice = (batch.envelope.flags & frame_flags::PARTIAL_SLICE) == 0;
+        let row_event_ts = if batch.envelope.watermark_ts != i64::MIN { batch.envelope.watermark_ts } else { 0 };
         let rows = batch.num_rows();
         if rows == 0 {
             let empty_left = RecordBatch::new_empty(Arc::clone(&left_target_schema));
@@ -235,6 +222,11 @@ impl OperatorCartridge for StreamJoinCartridge {
             commit_and_reinsert_vnode_handles(
                 &mut self.vnode_cache, state, handles, false, false, pending_left_schema, pending_right_schema,
             );
+            if is_final_slice {
+                if let Some(ttl) = self.config.state_ttl {
+                    evict_expired_stream_join_ttl(state, self.config.join_type, ttl, ctx.watermark_ts)?;
+                }
+            }
             return Ok(out);
         }
 
@@ -255,7 +247,11 @@ impl OperatorCartridge for StreamJoinCartridge {
         let mut local_overlay: LocalModeBOverlay = BTreeMap::new();
         let (mut delta_filtered, mut delta_synthesized) = (0u64, 0u64);
         let right_tag = self.config.right_side_value.as_deref().unwrap_or("R");
-        let mut acc = EmitAcc::with_capacity(rows);
+        let mut acc = EmitAcc::with_capacity(
+            rows.min(self.config.max_emit_rows_per_batch),
+            self.config.max_emit_rows_per_batch,
+            self.config.max_emit_bytes_per_batch,
+        );
 
         for r in 0..rows {
             let full_row = full_rows.as_ref().map(|fr| fr.row(r));
@@ -273,12 +269,12 @@ impl OperatorCartridge for StreamJoinCartridge {
             if !batch.is_row_valid(r) {
                 let code = batch.dlq_entries.iter().find(|e| e.row_offset == r as u32)
                     .map_or(DlqErrorCode::MalformedPayload, |e| e.code);
-                acc.push_dlq(code, dlq_left_opt, dlq_right_opt, batch.z_weight(r));
+                acc.push_dlq(code, dlq_left_opt, dlq_right_opt, batch.z_weight(r))?;
                 continue;
             }
             let is_right = if let Some(ref s_arr) = side_col {
                 if s_arr.is_null(r) {
-                    acc.push_dlq(DlqErrorCode::ConstraintViolation, dlq_left_opt, None, batch.z_weight(r));
+                    acc.push_dlq(DlqErrorCode::ConstraintViolation, dlq_left_opt, None, batch.z_weight(r))?;
                     continue;
                 }
                 frame_is_right || s_arr.value(r) == right_tag
@@ -291,7 +287,7 @@ impl OperatorCartridge for StreamJoinCartridge {
                 left_pk_idx.as_deref().expect("left pks")
             };
             if has_null_in_cols(&batch.payload, &key_indices, r) || has_null_in_cols(&batch.payload, active_pks, r) {
-                acc.push_dlq(DlqErrorCode::ConstraintViolation, dlq_left_opt, dlq_right_opt, batch.z_weight(r));
+                acc.push_dlq(DlqErrorCode::ConstraintViolation, dlq_left_opt, dlq_right_opt, batch.z_weight(r))?;
                 continue;
             }
             let w_in = batch.z_weight(r);
@@ -323,25 +319,44 @@ impl OperatorCartridge for StreamJoinCartridge {
                 let (bloom, dirty) = if is_right { (&mut handles.r_bloom, &mut r_bloom_dirty) } else { (&mut handles.l_bloom, &mut l_bloom_dirty) };
                 if !bloom.may_contain(join_key) { bloom.insert(join_key); *dirty = true; }
             }
-
-            // Step B: Bloom-gated prefix_scan on opposite side (merging local batch overlay)
-            let opp_may_exist = if is_right { handles.l_bloom.may_contain(join_key) } else { handles.r_bloom.may_contain(join_key) };
-            let mut matched = 0u64;
-            if opp_may_exist {
-                encode_join_prefix(opp_side, join_key, &mut self.opp_prefix_buf);
-                for (_, raw_opp) in overlay_prefix_scan(&local_overlay, store.as_ref(), vnode, slot, &self.opp_prefix_buf)? {
-                    let (w_opp, opp_sid, opp_bytes) = unpack_weighted_row(&raw_opp)?;
-                    if w_opp == 0 { continue; }
-                    let out_w = i64::from(w_in).saturating_mul(w_opp).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                    if out_w == 0 { continue; }
-                    if is_right {
-                        acc.push_match(opp_sid, opp_bytes, own_sid, own_row_bytes, out_w);
-                    } else {
-                        acc.push_match(own_sid, own_row_bytes, opp_sid, opp_bytes, out_w);
-                    }
-                    matched += 1;
-                }
+            if self.config.state_ttl.is_some() {
+                stage_ttl_index_mutation(
+                    &mut local_overlay, store.as_ref(), vnode, slot, &self.own_key_buf, new_w, row_event_ts,
+                )?;
             }
+
+            // Step B: Bloom-gated paginated prefix scan on opposite side (Inner or DBSP Left)
+            let opp_may_exist = if is_right { handles.l_bloom.may_contain(join_key) } else { handles.r_bloom.may_contain(join_key) };
+            let matched = if self.config.join_type == StreamJoinType::Left {
+                let rcnt_trans = if is_right {
+                    update_right_distinct_rcnt(
+                        &mut local_overlay, store.as_ref(), vnode, slot, join_key, old_w, new_w, &mut self.rcnt_key_buf,
+                    )?
+                } else {
+                    let cur = read_rcnt(&local_overlay, store.as_ref(), vnode, slot, join_key, &mut self.rcnt_key_buf)?;
+                    (cur, cur)
+                };
+                probe_left_join_row(
+                    &local_overlay, store.as_ref(), vnode, slot, is_right, opp_may_exist, join_key,
+                    own_sid, own_row_bytes, w_in, rcnt_trans, &mut self.opp_prefix_buf, &mut acc,
+                )?
+            } else {
+                let mut m = 0u64;
+                if opp_may_exist {
+                    encode_join_prefix(opp_side, join_key, &mut self.opp_prefix_buf);
+                    overlay_visit_prefix_paged(&local_overlay, store.as_ref(), vnode, slot, &self.opp_prefix_buf, |_, raw_opp| {
+                        let (w_opp, opp_sid, opp_bytes) = unpack_weighted_row(raw_opp)?;
+                        if w_opp == 0 { return Ok(()); }
+                        let out_w = i64::from(w_in).saturating_mul(w_opp).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                        if out_w == 0 { return Ok(()); }
+                        if is_right { acc.push_match(opp_sid, opp_bytes, own_sid, own_row_bytes, out_w)?; }
+                        else { acc.push_match(own_sid, own_row_bytes, opp_sid, opp_bytes, out_w)?; }
+                        m += 1;
+                        Ok(())
+                    })?;
+                }
+                m
+            };
             if matched == 0 { delta_filtered += 1; } else if matched > 1 { delta_synthesized += matched - 1; }
         }
 
@@ -351,17 +366,32 @@ impl OperatorCartridge for StreamJoinCartridge {
         out.dlq_entries = acc.entries;
 
         if !local_overlay.is_empty() {
-            let mutations: Vec<(&[u8], Option<&[u8]>)> = local_overlay
-                .iter()
-                .map(|(k, v)| (k.as_slice(), v.as_deref()))
-                .collect();
+            let mutations: Vec<(&[u8], Option<&[u8]>)> = local_overlay.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
             store.write_batch(vnode, slot, &mutations)?;
         }
         commit_and_reinsert_vnode_handles(
             &mut self.vnode_cache, state, handles, l_bloom_dirty, r_bloom_dirty, pending_left_schema, pending_right_schema,
         );
+        if is_final_slice {
+            if let Some(ttl) = self.config.state_ttl {
+                evict_expired_stream_join_ttl(state, self.config.join_type, ttl, ctx.watermark_ts)?;
+            }
+        }
         ctx.filtered_rows += delta_filtered;
         ctx.synthesized_rows += delta_synthesized;
         Ok(out)
+    }
+
+    fn on_watermark(
+        &mut self,
+        _ctx: &mut EvalContext,
+        watermark_ts: i64,
+        _vnode_id: u16,
+        state: &mut VNodeState,
+    ) -> Result<Vec<DeltaBatch>, CoreError> {
+        if let Some(ttl) = self.config.state_ttl {
+            evict_expired_stream_join_ttl(state, self.config.join_type, ttl, watermark_ts)?;
+        }
+        Ok(Vec::new())
     }
 }

@@ -16,9 +16,10 @@ use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
 use deltaring_core::{
-    frame_flags, CartridgeContract, CoreError, DlqEntry, DlqErrorCode, DeltaBatch,
+    deterministic_hash64, frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqEntry,
+    DlqErrorCode,
 };
-use deltaring_ring::{EvalContext, OperatorCartridge};
+use deltaring_ring::{EvalContext, OperatorCartridge, OperatorStateSchema};
 use deltaring_state::VNodeState;
 use serde::{Deserialize, Serialize};
 
@@ -206,6 +207,19 @@ impl OperatorCartridge for CausalAsOfJoinCartridge {
             .collect();
         write.extend(self.config.matched_ts_column.iter().cloned());
         (read.into_iter().collect(), write.into_iter().collect())
+    }
+
+    fn state_schema_signature(&self) -> Option<OperatorStateSchema> {
+        let structural = format!(
+            "causal_asof_join|{}|{:?}|{}",
+            self.config.timestamp_column, self.config.right_value_columns, self.config.output_prefix
+        );
+        Some(OperatorStateSchema {
+            slot_id: 0, operator_kind: "causal_asof_join".into(),
+            key_columns: self.config.key_columns.clone(),
+            state_columns: vec!["__asof_dir:Blob".into(), "__asof_blk:Blob".into()],
+            config_compat_hash: deterministic_hash64(structural.as_bytes()),
+        })
     }
 
     fn process(

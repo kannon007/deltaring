@@ -112,8 +112,8 @@ fn run_dual_mode(
     rt.step_frame(barrier).expect("epoch barrier verifies ledger");
 
     let pq = rt.export_committed_parquet().expect("parquet export");
-    let dlq_rows: usize = rt.aux_dlq_batches.iter().map(RecordBatch::num_rows).sum();
-    (pq, rt.committed_batches, rt.sealed_ledgers[0], dlq_rows)
+    let dlq_rows: usize = rt.aux_dlq_batches().iter().map(RecordBatch::num_rows).sum();
+    (pq, rt.committed_batches().to_vec(), rt.sealed_ledgers()[0], dlq_rows)
 }
 
 #[test]
@@ -139,6 +139,8 @@ fn assembler_registers_all_quant_builtins_and_rejects_invalid_configs() {
         value_column: "price".into(),
         window_type: WindowKind::Tumbling { size: 100 },
         aggregations: vec![WindowAggKind::Sum, WindowAggKind::Count],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     })
     .unwrap();
     let moments_cfg = serde_json::to_vec(&OnlineMomentsFaerConfig {
@@ -451,6 +453,8 @@ fn event_time_window_tumbling_sliding_heartbeat_and_dual_mode_determinism() {
             WindowAggKind::Max,
             WindowAggKind::Avg,
         ],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let wire_tumble = single_op_wire("event_time_window", serde_json::to_vec(&tumbling_cfg).unwrap());
     let steps = [
@@ -521,6 +525,8 @@ fn event_time_window_tumbling_sliding_heartbeat_and_dual_mode_determinism() {
         value_column: "price".into(),
         window_type: WindowKind::Sliding { size: 20, slide: 10 },
         aggregations: vec![WindowAggKind::Sum, WindowAggKind::Count],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let wire_slide = single_op_wire("event_time_window", serde_json::to_vec(&sliding_cfg).unwrap());
     let (spq64, _, sledger64, sdlq64) = run_dual_mode(&wire_slide, &steps, 64, Some("agg_sum"));
@@ -982,6 +988,8 @@ fn event_time_window_data_frame_watermark_advancement_dual_mode_determinism() {
             WindowAggKind::Max,
             WindowAggKind::Avg,
         ],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let wire = single_op_wire("event_time_window", serde_json::to_vec(&cfg).unwrap());
     let steps = [
@@ -1022,6 +1030,8 @@ fn quant_cartridges_crash_recovery_from_vnode_state() {
             WindowAggKind::Max,
             WindowAggKind::Avg,
         ],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let win_schema = Arc::new(Schema::new(vec![
         Field::new("symbol", DataType::Utf8View, false),

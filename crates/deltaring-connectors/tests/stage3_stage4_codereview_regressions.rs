@@ -233,7 +233,8 @@ fn review_group_a_non2pc_window1_fence_prior_safe_watermark_async_ddl_quarantine
     let mut voq = VoqCoordinator::new(
         VoqConfig { max_txn_mem_bytes: 1024, max_consecutive_table_errors: 3 },
         fjall,
-    );
+    )
+    .unwrap();
     let (ta, tb, tc_idle) = (TableId::new("s", "a"), TableId::new("s", "b"), TableId::new("s", "c_idle"));
     for t in [&ta, &tb, &tc_idle] {
         voq.register_table(t.clone(), None);
@@ -703,7 +704,7 @@ fn review_group_c_mongo_bijective_id_overflow_sql_to_mongo_sidecar_abort_and_adb
     assert!(bridge.next_event().unwrap().is_none(), "C-04: Abort event must not infinite-loop");
 
     // C-05..C-08 & P2-3..P2-4: Oracle/MSSQL type symmetry, bounded PKs, ORA-22858 guard, 8-column positional bind!
-    let (ora, mssql) = (OracleDialect, SqlServerDialect);
+    let (ora, mssql) = (OracleDialect::default(), SqlServerDialect::default());
     assert_eq!(ora.to_logical_field("ts", "TIMESTAMP(6)", None, None).data_type(), &DataType::Timestamp(TimeUnit::Microsecond, None));
     assert_eq!(mssql.to_logical_field("tm", "time", None, None).data_type(), &DataType::Time64(TimeUnit::Microsecond));
     assert_eq!(mssql.render_sql_type(&Field::new("d64", DataType::Date64, true)).unwrap(), "DATETIME2(3)");
@@ -728,7 +729,7 @@ fn review_group_c_mongo_bijective_id_overflow_sql_to_mongo_sidecar_abort_and_adb
     );
     let mid_split = SplitDesc {
         split_id: 1,
-        payload: serde_json::to_vec(&deltaring_connectors::DialectSplitBounds { has_lower_excl: true, has_upper_incl: true }).unwrap(),
+        payload: serde_json::to_vec(&deltaring_connectors::DialectSplitBounds::pk_bounds(true, true)).unwrap(),
     };
     let mid_sql = mssql.build_read_split_query(&comp_spec, &mid_split).unwrap();
     let raw_params = RecordBatch::try_new(
@@ -1090,7 +1091,7 @@ fn review_group_e_reaudit_p0_p1_regressions() {
     //    waits for `max_cursor` arrival before popping fenced segments, and caps 3-batch non-monotonic opaque cursors!
     let tmp = ScopedTempDir::new("reaudit_e");
     let store = Arc::new(FjallStateStore::open(tmp.path().join("fjall"), 4 * 1024 * 1024).unwrap());
-    let mut voq = VoqCoordinator::new(VoqConfig::default(), store);
+    let mut voq = VoqCoordinator::new(VoqConfig::default(), store).unwrap();
     voq.set_initial_safe_cursor(Some(OpaqueCursor::from_u64(50)));
     let t_idle = TableId::new("s", "idle_tbl");
     let t_act = TableId::new("s", "act_tbl");

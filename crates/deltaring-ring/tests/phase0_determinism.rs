@@ -215,12 +215,12 @@ fn gate02_stream_64_vs_batch_16384_bit_exact_determinism_and_iron_ledgers() {
     let rt_batch = execute_pipeline_at_batch_size(&part1, &part2, MAX_BATCH_ROWS);
 
     // 1. Verify Four Iron Ledgers conservation & exact Epoch-by-Epoch equivalence:
-    assert_eq!(rt_stream.sealed_ledgers.len(), 2);
-    assert_eq!(rt_batch.sealed_ledgers.len(), 2);
+    assert_eq!(rt_stream.sealed_ledgers().len(), 2);
+    assert_eq!(rt_batch.sealed_ledgers().len(), 2);
     for (l_s, l_b) in rt_stream
-        .sealed_ledgers
+        .sealed_ledgers()
         .iter()
-        .zip(rt_batch.sealed_ledgers.iter())
+        .zip(rt_batch.sealed_ledgers().iter())
     {
         assert!(l_s.is_balanced(), "stream ledger must balance: {l_s:?}");
         assert!(l_b.is_balanced(), "batch ledger must balance: {l_b:?}");
@@ -346,10 +346,10 @@ fn gate02_associative_zset_storm_cancels_over_70_percent_and_preserves_exact_sta
     let rt_64 = run(64);
     let rt_4k = run(4096);
 
-    assert!(rt_64.sealed_ledgers[0].is_balanced());
-    assert!(rt_4k.sealed_ledgers[0].is_balanced());
+    assert!(rt_64.sealed_ledgers()[0].is_balanced());
+    assert!(rt_4k.sealed_ledgers()[0].is_balanced());
     assert!(
-        rt_4k.sealed_ledgers[0].filtered_rows as f64 / (total as f64) > 0.75,
+        rt_4k.sealed_ledgers()[0].filtered_rows as f64 / (total as f64) > 0.75,
         "intra-batch Z-set cancellation must eliminate >75% of transient retraction rows"
     );
 
@@ -526,5 +526,5 @@ fn per_operator_conservation_gate_catches_silent_row_drop_and_weighted_checksum_
             schema,
         ))
         .expect("barrier");
-    assert_eq!(good_rt.sealed_ledgers[0].numeric_checksum, 0);
+    assert_eq!(good_rt.sealed_ledgers()[0].numeric_checksum, 0);
 }

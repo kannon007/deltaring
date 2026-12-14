@@ -4,16 +4,20 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Float32Array, Float64Array, Int32Array, Int64Array,
-    LargeStringArray, NullArray, StringArray, StringViewArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int32Array, Int64Array,
+    LargeStringArray, NullArray, StringArray, StringViewArray, TimestampMicrosecondArray,
 };
 use arrow_cast::{cast_with_options, CastOptions};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::{DlqErrorCode, DeltaBatch};
 
 use crate::error::PlanError;
 use crate::expr::{BinaryOp, CastTargetType};
+use crate::expr_decimal::{
+    cast_to_decimal128, eval_decimal_arith, eval_decimal_cmp, extract_str_opt, is_decimal_pair,
+};
 use crate::expr_eval::{EvalOut, FaultSet};
+use crate::expr_funcs::{parse_iso_date32, parse_iso_timestamp_us};
 
 enum IntView<'a> { I64(&'a Int64Array), I32(&'a Int32Array) }
 impl IntView<'_> {
@@ -87,6 +91,37 @@ pub(crate) fn eval_cast(
     target: CastTargetType,
     batch: &DeltaBatch,
 ) -> Result<EvalOut, PlanError> {
+    if let CastTargetType::Decimal128 { precision, scale } = target {
+        return cast_to_decimal128(src, precision, scale, batch);
+    }
+    if target == CastTargetType::Date32 && matches!(src.array.data_type(), DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8) {
+        let rows = src.array.len();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            match extract_str_opt(&src.array, r) {
+                None => out.push(None),
+                Some(s) => match parse_iso_date32(s) {
+                    Some(d) => out.push(Some(d)),
+                    None => { src.faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
+                },
+            }
+        }
+        return Ok(EvalOut { array: Arc::new(Date32Array::from(out)), faults: src.faults });
+    }
+    if target == CastTargetType::TimestampMicros && matches!(src.array.data_type(), DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8) {
+        let rows = src.array.len();
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            match extract_str_opt(&src.array, r) {
+                None => out.push(None),
+                Some(s) => match parse_iso_timestamp_us(s) {
+                    Some(us) => out.push(Some(us)),
+                    None => { src.faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
+                },
+            }
+        }
+        return Ok(EvalOut { array: Arc::new(TimestampMicrosecondArray::from(out)), faults: src.faults });
+    }
     let dt = target.to_arrow_type();
     let opts = CastOptions { safe: true, ..Default::default() };
     let casted = cast_with_options(&src.array, &dt, &opts)
@@ -132,9 +167,18 @@ pub(crate) fn eval_arithmetic(
         let array: ArrayRef = match dt {
             DataType::Int64 | DataType::Int32 => Arc::new(Int64Array::from(vec![None; rows])),
             DataType::Float64 | DataType::Float32 => Arc::new(Float64Array::from(vec![None; rows])),
+            DataType::Decimal128(p, s) => Arc::new(
+                arrow_array::Decimal128Array::from(vec![None; rows])
+                    .with_precision_and_scale(*p, *s)
+                    .map_err(|e| PlanError::ExprEval(e.to_string()))?,
+            ),
             DataType::Null => Arc::new(NullArray::new(rows)),
             other => return Err(PlanError::ExprEval(format!("unsupported arithmetic operand type {other:?}"))),
         };
+        return Ok(EvalOut { array, faults });
+    }
+    if is_decimal_pair(left.array.data_type(), right.array.data_type()) {
+        let array = eval_decimal_arith(&left.array, op, &right.array, batch, &mut faults)?;
         return Ok(EvalOut { array, faults });
     }
     if let (Some(lv), Some(rv)) = (IntView::from(&left.array), IntView::from(&right.array)) {
@@ -237,6 +281,29 @@ pub(crate) fn eval_comparison(
 
     if left.array.data_type() == &DataType::Null || right.array.data_type() == &DataType::Null {
         return Ok(EvalOut { array: Arc::new(BooleanArray::from(vec![None; rows])), faults });
+    }
+    if is_decimal_pair(left.array.data_type(), right.array.data_type()) {
+        let array = eval_decimal_cmp(&left.array, op, &right.array, batch, &mut faults)?;
+        return Ok(EvalOut { array, faults });
+    }
+    if let (Some(la), Some(ra)) = (
+        left.array.as_any().downcast_ref::<Date32Array>(),
+        right.array.as_any().downcast_ref::<Date32Array>(),
+    ) {
+        let out: BooleanArray = (0..rows)
+            .map(|r| (la.is_valid(r) && ra.is_valid(r)).then(|| apply_ordering(la.value(r).cmp(&ra.value(r)), op)))
+            .collect();
+        return Ok(EvalOut { array: Arc::new(out), faults });
+    }
+    if matches!(left.array.data_type(), DataType::Timestamp(TimeUnit::Microsecond, _))
+        && matches!(right.array.data_type(), DataType::Timestamp(TimeUnit::Microsecond, _))
+    {
+        let la = left.array.as_any().downcast_ref::<TimestampMicrosecondArray>().expect("ts");
+        let ra = right.array.as_any().downcast_ref::<TimestampMicrosecondArray>().expect("ts");
+        let out: BooleanArray = (0..rows)
+            .map(|r| (la.is_valid(r) && ra.is_valid(r)).then(|| apply_ordering(la.value(r).cmp(&ra.value(r)), op)))
+            .collect();
+        return Ok(EvalOut { array: Arc::new(out), faults });
     }
     if let (Some(lv), Some(rv)) = (IntView::from(&left.array), IntView::from(&right.array)) {
         let out: BooleanArray = (0..rows).map(|r| Some(apply_ordering(lv.get(r)?.cmp(&rv.get(r)?), op))).collect();

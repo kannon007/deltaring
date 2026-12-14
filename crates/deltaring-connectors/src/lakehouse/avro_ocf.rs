@@ -86,20 +86,20 @@ fn put_varint(buf: &mut Vec<u8>, mut u: u64) {
     buf.push(u as u8);
 }
 
-fn put_long(buf: &mut Vec<u8>, v: i64) { put_varint(buf, ((v as u64) << 1) ^ ((v >> 63) as u64)); }
-fn put_int(buf: &mut Vec<u8>, v: i32) { put_varint(buf, u64::from(((v as u32) << 1) ^ ((v >> 31) as u32))); }
-fn put_bool(buf: &mut Vec<u8>, v: bool) { buf.push(u8::from(v)); }
-fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) { put_long(buf, b.len() as i64); buf.extend_from_slice(b); }
-fn put_str(buf: &mut Vec<u8>, s: &str) { put_bytes(buf, s.as_bytes()); }
+pub(crate) fn put_long(buf: &mut Vec<u8>, v: i64) { put_varint(buf, ((v as u64) << 1) ^ ((v >> 63) as u64)); }
+pub(crate) fn put_int(buf: &mut Vec<u8>, v: i32) { put_varint(buf, u64::from(((v as u32) << 1) ^ ((v >> 31) as u32))); }
+pub(crate) fn put_bool(buf: &mut Vec<u8>, v: bool) { buf.push(u8::from(v)); }
+pub(crate) fn put_bytes(buf: &mut Vec<u8>, b: &[u8]) { put_long(buf, b.len() as i64); buf.extend_from_slice(b); }
+pub(crate) fn put_str(buf: &mut Vec<u8>, s: &str) { put_bytes(buf, s.as_bytes()); }
 
-fn put_opt<T>(buf: &mut Vec<u8>, v: Option<T>, f: impl FnOnce(&mut Vec<u8>, T)) {
+pub(crate) fn put_opt<T>(buf: &mut Vec<u8>, v: Option<T>, f: impl FnOnce(&mut Vec<u8>, T)) {
     match v {
         None => put_long(buf, 0),
         Some(inner) => { put_long(buf, 1); f(buf, inner); }
     }
 }
 
-fn put_array<T>(buf: &mut Vec<u8>, items: &[T], mut f: impl FnMut(&mut Vec<u8>, &T)) {
+pub(crate) fn put_array<T>(buf: &mut Vec<u8>, items: &[T], mut f: impl FnMut(&mut Vec<u8>, &T)) {
     if !items.is_empty() {
         put_long(buf, items.len() as i64);
         for item in items { f(buf, item); }
@@ -107,7 +107,7 @@ fn put_array<T>(buf: &mut Vec<u8>, items: &[T], mut f: impl FnMut(&mut Vec<u8>, 
     put_long(buf, 0);
 }
 
-fn put_kv_map<V>(buf: &mut Vec<u8>, map: Option<&BTreeMap<i32, V>>, mut f: impl FnMut(&mut Vec<u8>, &V)) {
+pub(crate) fn put_kv_map<V>(buf: &mut Vec<u8>, map: Option<&BTreeMap<i32, V>>, mut f: impl FnMut(&mut Vec<u8>, &V)) {
     put_opt(buf, map, |b, m| {
         if !m.is_empty() {
             put_long(b, m.len() as i64);
@@ -137,7 +137,7 @@ fn deterministic_sync_marker(header_meta: &[(&str, &[u8])], body: &[u8]) -> [u8;
     marker
 }
 
-fn write_ocf(header_meta: &[(&str, &[u8])], record_count: usize, body: &[u8]) -> Vec<u8> {
+pub(crate) fn write_ocf(header_meta: &[(&str, &[u8])], record_count: usize, body: &[u8]) -> Vec<u8> {
     let sync = deterministic_sync_marker(header_meta, body);
     let mut out = Vec::with_capacity(256 + body.len());
     out.extend_from_slice(&AVRO_OCF_MAGIC);
@@ -154,13 +154,13 @@ fn write_ocf(header_meta: &[(&str, &[u8])], record_count: usize, body: &[u8]) ->
     out
 }
 
-struct AvroReader<'a> { data: &'a [u8], pos: usize }
+pub(crate) struct AvroReader<'a> { data: &'a [u8], pos: usize }
 
 impl<'a> AvroReader<'a> {
-    fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
+    pub(crate) fn new(data: &'a [u8]) -> Self { Self { data, pos: 0 } }
     fn remaining(&self) -> usize { self.data.len().saturating_sub(self.pos) }
-    fn is_eof(&self) -> bool { self.pos >= self.data.len() }
-    fn err(msg: impl Into<String>) -> LakehouseError { LakehouseError::InvalidInput(msg.into()) }
+    pub(crate) fn is_eof(&self) -> bool { self.pos >= self.data.len() }
+    pub(crate) fn err(msg: impl Into<String>) -> LakehouseError { LakehouseError::InvalidInput(msg.into()) }
 
     fn read_u8(&mut self) -> Result<u8, LakehouseError> {
         let b = *self.data.get(self.pos).ok_or_else(|| Self::err("avro: unexpected EOF"))?;
@@ -175,7 +175,7 @@ impl<'a> AvroReader<'a> {
         Ok(s)
     }
 
-    fn read_long(&mut self) -> Result<i64, LakehouseError> {
+    pub(crate) fn read_long(&mut self) -> Result<i64, LakehouseError> {
         let (mut u, mut shift) = (0u64, 0u32);
         loop {
             let b = self.read_u8()?;
@@ -187,21 +187,21 @@ impl<'a> AvroReader<'a> {
         }
         Ok(((u >> 1) as i64) ^ ((u & 1) as i64).wrapping_neg())
     }
-    fn read_int(&mut self) -> Result<i32, LakehouseError> {
+    pub(crate) fn read_int(&mut self) -> Result<i32, LakehouseError> {
         i32::try_from(self.read_long()?).map_err(|_| Self::err("avro: int out of i32 range"))
     }
-    fn read_bool(&mut self) -> Result<bool, LakehouseError> {
+    pub(crate) fn read_bool(&mut self) -> Result<bool, LakehouseError> {
         match self.read_u8()? { 0 => Ok(false), 1 => Ok(true), b => Err(Self::err(format!("avro: bad bool {b:#04x}"))) }
     }
-    fn read_bytes(&mut self) -> Result<Vec<u8>, LakehouseError> {
+    pub(crate) fn read_bytes(&mut self) -> Result<Vec<u8>, LakehouseError> {
         let n = usize::try_from(self.read_long()?).map_err(|_| Self::err("avro: bad bytes len"))?;
         if n > MAX_AVRO_FIELD_BYTES || n > self.remaining() { return Err(Self::err("avro: bytes len out of bounds")); }
         Ok(self.read_exact(n)?.to_vec())
     }
-    fn read_str(&mut self) -> Result<String, LakehouseError> {
+    pub(crate) fn read_str(&mut self) -> Result<String, LakehouseError> {
         String::from_utf8(self.read_bytes()?).map_err(|_| Self::err("avro: invalid UTF-8"))
     }
-    fn read_opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, LakehouseError>) -> Result<Option<T>, LakehouseError> {
+    pub(crate) fn read_opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, LakehouseError>) -> Result<Option<T>, LakehouseError> {
         match self.read_long()? { 0 => Ok(None), 1 => Ok(Some(f(self)?)), i => Err(Self::err(format!("avro: bad union {i}"))) }
     }
 
@@ -227,7 +227,7 @@ impl<'a> AvroReader<'a> {
         Ok(())
     }
 
-    fn read_opt_vec<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T, LakehouseError>) -> Result<Option<Vec<T>>, LakehouseError> {
+    pub(crate) fn read_opt_vec<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T, LakehouseError>) -> Result<Option<Vec<T>>, LakehouseError> {
         self.read_opt(|r| {
             let mut v = Vec::new();
             r.read_blocks(|r2| { v.push(item(r2)?); Ok(()) })?;
@@ -235,7 +235,7 @@ impl<'a> AvroReader<'a> {
         })
     }
 
-    fn read_kv_map<V>(&mut self, mut read_v: impl FnMut(&mut Self) -> Result<V, LakehouseError>) -> Result<Option<BTreeMap<i32, V>>, LakehouseError> {
+    pub(crate) fn read_kv_map<V>(&mut self, mut read_v: impl FnMut(&mut Self) -> Result<V, LakehouseError>) -> Result<Option<BTreeMap<i32, V>>, LakehouseError> {
         self.read_opt(|r| {
             let mut m = BTreeMap::new();
             r.read_blocks(|r2| { let k = r2.read_int()?; m.insert(k, read_v(r2)?); Ok(()) })?;
@@ -244,9 +244,9 @@ impl<'a> AvroReader<'a> {
     }
 }
 
-fn read_ocf<T>(
+pub(crate) fn read_ocf_with_header<T>(
     bytes: &[u8],
-    mut decode_one: impl FnMut(&mut AvroReader<'_>) -> Result<T, LakehouseError>,
+    mut decode_one: impl FnMut(&AvroHeaderMetadata, &mut AvroReader<'_>) -> Result<T, LakehouseError>,
 ) -> Result<(AvroHeaderMetadata, Vec<T>), LakehouseError> {
     let mut r = AvroReader::new(bytes);
     if r.read_exact(4)? != AVRO_OCF_MAGIC { return Err(AvroReader::err("avro ocf: invalid magic")); }
@@ -271,10 +271,17 @@ fn read_ocf<T>(
         let block = r.read_exact(byte_len)?;
         if r.read_exact(16)? != sync { return Err(AvroReader::err("avro ocf: sync marker mismatch")); }
         let mut br = AvroReader::new(block);
-        for _ in 0..count { out.push(decode_one(&mut br)?); }
+        for _ in 0..count { out.push(decode_one(&meta, &mut br)?); }
         if !br.is_eof() { return Err(AvroReader::err("avro ocf: trailing block bytes")); }
     }
     Ok((meta, out))
+}
+
+fn read_ocf<T>(
+    bytes: &[u8],
+    mut decode_one: impl FnMut(&mut AvroReader<'_>) -> Result<T, LakehouseError>,
+) -> Result<(AvroHeaderMetadata, Vec<T>), LakehouseError> {
+    read_ocf_with_header(bytes, |_, r| decode_one(r))
 }
 
 pub fn encode_manifest_list(
@@ -375,21 +382,8 @@ fn encode_manifest_file_with_content(
 }
 
 pub fn decode_manifest_file(bytes: &[u8]) -> Result<(AvroHeaderMetadata, Vec<ManifestEntryRecord>), LakehouseError> {
-    read_ocf(bytes, |r| {
-        Ok(ManifestEntryRecord {
-            status: r.read_int()?, snapshot_id: r.read_opt(AvroReader::read_long)?,
-            sequence_number: r.read_opt(AvroReader::read_long)?, file_sequence_number: r.read_opt(AvroReader::read_long)?,
-            data_file: ManifestDataFile {
-                content: r.read_int()?, file_path: r.read_str()?, file_format: r.read_str()?,
-                record_count: r.read_long()?, file_size_in_bytes: r.read_long()?,
-                column_sizes: r.read_kv_map(AvroReader::read_long)?, value_counts: r.read_kv_map(AvroReader::read_long)?,
-                null_value_counts: r.read_kv_map(AvroReader::read_long)?, nan_value_counts: r.read_kv_map(AvroReader::read_long)?,
-                lower_bounds: r.read_kv_map(AvroReader::read_bytes)?, upper_bounds: r.read_kv_map(AvroReader::read_bytes)?, key_metadata: r.read_opt(AvroReader::read_bytes)?,
-                split_offsets: r.read_opt_vec(AvroReader::read_long)?, equality_ids: r.read_opt_vec(AvroReader::read_int)?,
-                sort_order_id: r.read_opt(AvroReader::read_int)?,
-            },
-        })
-    })
+    let (hdr, entries) = crate::lakehouse::iceberg_partition::decode_partitioned_manifest_file(bytes)?;
+    Ok((hdr, entries.into_iter().map(|(e, _)| e).collect()))
 }
 
 #[cfg(test)]

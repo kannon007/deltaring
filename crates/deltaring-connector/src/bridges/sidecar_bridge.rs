@@ -2,8 +2,6 @@
 //! Binds any external sidecar worker (`stdin`/`stdout` subprocess or duplex byte stream) to all
 //! six unified engine traits with dead-child cleanup and transaction-safe respawn.
 
-use std::process::{Command, Stdio};
-
 use arrow_buffer::ScalarBuffer;
 use deltaring_core::{FrameEnvelope, DeltaBatch};
 
@@ -11,7 +9,10 @@ use crate::bridges::ipc_sidecar::{SidecarError, SidecarFrame};
 use crate::bridges::sidecar_rpc::{
     SidecarCdcWire, SidecarControlReq, SidecarControlResp, SidecarEvolutionWire, SidecarWriteKind,
 };
-use crate::bridges::sidecar_transport::{ChildProcessSidecarTransport, SidecarSpawner, SidecarTransport};
+use crate::bridges::sidecar_transport::{
+    build_command_spawner, SidecarLimits, SidecarSpawner, SidecarTransport,
+    DEFAULT_SIDECAR_MAX_RESPAWNS,
+};
 use crate::model::{
     ChangelogBatch, ConnectorError, OpaqueCursor, SinkCapabilities, SourceCapabilities, SplitCursor,
     SplitDesc, TableId, TableSpec, WriteMode,
@@ -26,54 +27,46 @@ use crate::source_api::{
 pub struct IpcSidecarBridge {
     spawner: SidecarSpawner, active: Option<Box<dyn SidecarTransport>>, sink_kind: &'static str,
     sink_table: TableId, source_caps: SourceCapabilities, sink_caps: SinkCapabilities,
-    in_epoch_write: bool, respawn_count: u64, committed_cdc_cursor: Option<OpaqueCursor>,
+    in_epoch_write: bool, respawn_count: u64, max_respawns: u64, committed_cdc_cursor: Option<OpaqueCursor>,
     cdc_stream_positioned: bool, open_cdc_xid: Option<u64>, pending_synthetic_abort: Option<u64>,
 }
 
 impl IpcSidecarBridge {
     pub fn new(
-        spawner: SidecarSpawner,
-        sink_kind: &'static str,
-        sink_table: TableId,
-        source_caps: SourceCapabilities,
-        sink_caps: SinkCapabilities,
+        spawner: SidecarSpawner, sink_kind: &'static str, sink_table: TableId,
+        source_caps: SourceCapabilities, sink_caps: SinkCapabilities,
     ) -> Self {
         Self {
             spawner, active: None, sink_kind, sink_table, source_caps, sink_caps,
-            in_epoch_write: false, respawn_count: 0, committed_cdc_cursor: None,
-            cdc_stream_positioned: false, open_cdc_xid: None, pending_synthetic_abort: None,
+            in_epoch_write: false, respawn_count: 0, max_respawns: DEFAULT_SIDECAR_MAX_RESPAWNS,
+            committed_cdc_cursor: None, cdc_stream_positioned: false, open_cdc_xid: None,
+            pending_synthetic_abort: None,
         }
     }
-
+    pub fn with_max_respawns(mut self, max_respawns: u64) -> Self { self.max_respawns = max_respawns; self }
+    pub fn with_initial_cdc_cursor(mut self, cur: Option<OpaqueCursor>) -> Self { self.committed_cdc_cursor = cur; self.cdc_stream_positioned = false; self }
     pub fn from_command(
-        program: impl Into<String>,
-        args: Vec<String>,
-        envs: Vec<(String, String)>,
-        sink_kind: &'static str,
-        sink_table: TableId,
-        source_caps: SourceCapabilities,
-        sink_caps: SinkCapabilities,
+        program: impl Into<String>, args: Vec<String>, envs: Vec<(String, String)>,
+        sink_kind: &'static str, sink_table: TableId, source_caps: SourceCapabilities, sink_caps: SinkCapabilities,
     ) -> Self {
-        let prog = program.into();
-        let spawner: SidecarSpawner = Box::new(move || {
-            let mut cmd = Command::new(&prog);
-            cmd.args(&args).stderr(Stdio::inherit());
-            for (k, v) in &envs { cmd.env(k, v); }
-            Ok(Box::new(ChildProcessSidecarTransport::spawn(&mut cmd)?))
-        });
-        Self::new(spawner, sink_kind, sink_table, source_caps, sink_caps)
+        let limits = SidecarLimits { extra_envs: envs, ..SidecarLimits::default() };
+        Self::from_command_bounded(program, args, limits, sink_kind, sink_table, source_caps, sink_caps)
+    }
+    pub fn from_command_bounded(
+        program: impl Into<String>, args: Vec<String>, limits: SidecarLimits,
+        sink_kind: &'static str, sink_table: TableId, source_caps: SourceCapabilities, sink_caps: SinkCapabilities,
+    ) -> Self {
+        let max_respawns = limits.max_respawns;
+        let spawner = build_command_spawner(program.into(), args, limits);
+        Self::new(spawner, sink_kind, sink_table, source_caps, sink_caps).with_max_respawns(max_respawns)
     }
 
     pub fn respawn_count(&self) -> u64 { self.respawn_count }
 
     fn teardown_active(&mut self) {
-        if let Some(mut t) = self.active.take() {
-            t.terminate();
-        }
+        if let Some(mut t) = self.active.take() { t.terminate(); }
         self.cdc_stream_positioned = false;
-        if let Some(xid) = self.open_cdc_xid.take() {
-            self.pending_synthetic_abort = Some(xid);
-        }
+        if let Some(xid) = self.open_cdc_xid.take() { self.pending_synthetic_abort = Some(xid); }
     }
 
     fn ensure_transport(&mut self) -> Result<&mut dyn SidecarTransport, ConnectorError> {
@@ -139,11 +132,14 @@ impl IpcSidecarBridge {
                 Err(app_err)
             }
             Err(Err(io_err)) => {
-                let is_crash = matches!(io_err, SidecarError::Io(_) | SidecarError::UnexpectedEof);
+                let is_crash = matches!(
+                    io_err,
+                    SidecarError::Io(_) | SidecarError::UnexpectedEof | SidecarError::Timeout(_)
+                );
                 if is_crash {
                     self.teardown_active();
                 }
-                if is_crash && allow_respawn_retry && !self.in_epoch_write {
+                if is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count < self.max_respawns {
                     self.respawn_count = self.respawn_count.saturating_add(1);
                     match self.exchange_once(&req, req_batch) {
                         Ok((SidecarControlResp::Error { message }, _)) => Err(ConnectorError::Transport(message)),
@@ -158,8 +154,16 @@ impl IpcSidecarBridge {
                     if !is_crash {
                         self.teardown_active();
                     }
+                    let tripped = is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count >= self.max_respawns;
                     self.in_epoch_write = false;
-                    Err(ConnectorError::Transport(format!("sidecar error: {io_err}")))
+                    if tripped {
+                        Err(ConnectorError::Transport(format!(
+                            "sidecar max_respawns ({}) exceeded: {io_err}",
+                            self.max_respawns
+                        )))
+                    } else {
+                        Err(ConnectorError::Transport(format!("sidecar error: {io_err}")))
+                    }
                 }
             }
         }
@@ -241,7 +245,7 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
                         self.respawn_count = self.respawn_count.saturating_add(1);
                         return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
                     }
-                    if attempt == 0 && self.active.is_none() {
+                    if attempt == 0 && self.active.is_none() && self.respawn_count < self.max_respawns {
                         self.respawn_count = self.respawn_count.saturating_add(1);
                         last_err = Some(e);
                         continue;

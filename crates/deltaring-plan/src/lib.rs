@@ -10,12 +10,30 @@ mod dag_validate;
 pub mod eject;
 pub mod error;
 pub mod expr;
+mod expr_decimal;
 mod expr_eval;
+pub mod expr_funcs;
 mod expr_kernels;
+mod expr_nested;
+mod expr_str;
+pub mod privacy_crypto;
+mod privacy_eval;
+mod privacy_json;
+pub mod privacy_mask;
 pub mod proto;
 pub mod spec_compiler;
 #[cfg(feature = "sql-compiler")]
+mod sql_asof;
+#[cfg(feature = "sql-compiler")]
 pub mod sql_compiler;
+#[cfg(feature = "df-bridge")]
+mod sql_expr_bridge;
+#[cfg(feature = "sql-compiler")]
+mod sql_stateful;
+#[cfg(feature = "sql-compiler")]
+mod sql_stubs;
+#[cfg(feature = "sql-compiler")]
+mod sql_window;
 pub mod stdlib_quant;
 pub mod stdlib_sync;
 #[cfg(feature = "wasm")]
@@ -36,6 +54,9 @@ pub mod eject_prelude {
     pub use crate::eject::parse_ejected_config;
     pub use crate::error::PlanError;
     pub use crate::expr::VectorProjectFilterConfig;
+    pub use crate::privacy_mask::{
+        JsonFieldMaskRule, MaskRuleKind, PrivacyColumnRule, PrivacyMaskCartridge, PrivacyMaskConfig,
+    };
     pub use crate::stdlib_quant::{
         CausalAsOfJoinCartridge, CausalAsOfJoinConfig, EventTimeWindowCartridge,
         EventTimeWindowConfig, MultiTableRegexRouter, MultiTableRegexRouterConfig,
@@ -55,12 +76,19 @@ pub use assembler::{
 pub use eject::{eject_rust_cartridge, parse_ejected_config};
 pub use error::PlanError;
 pub use expr::{
-    BinaryOp, CastTargetType, DlqSafeExpr, LiteralValue, NamedExpr, VectorProjectFilterConfig,
+    BinaryOp, CastTargetType, DlqSafeExpr, LiteralValue, NamedExpr, ScalarFunc,
+    VectorProjectFilterConfig,
+};
+pub use privacy_mask::{
+    JsonFieldMaskRule, MaskRuleKind, PrivacyColumnRule, PrivacyMaskCartridge, PrivacyMaskConfig,
 };
 pub use proto::{
-    decode_topology, encode_topology, CartridgeSpec, ChannelEdge, OperatorNode, PartitionStrategy,
-    PipelineTopology,
+    decode_compiled_job, decode_topology, encode_compiled_job, encode_topology,
+    is_compiled_job_bytes, CartridgeSpec, ChannelEdge, CompiledJob, OperatorNode,
+    PartitionStrategy, PipelineTopology, JOB_PB_MAGIC,
 };
+#[cfg(feature = "wasm")]
+pub use deltaring_wasm::{WasmHotSwapHandle, WasmRuntimeEngine};
 pub use spec_compiler::{
     compile_json_spec, DeclarativeContractSpec, DeclarativeEdgeSpec, DeclarativeNodeSpec,
     DeclarativePipelineSpec,
@@ -75,6 +103,6 @@ pub use stdlib_quant::{
 };
 pub use stdlib_sync::{
     JsonExtractField, PkDeduplicateUpsertCartridge, PkDeduplicateUpsertConfig, ScdType2Cartridge,
-    ScdType2Config, StreamJoinCartridge, StreamJoinConfig, StringViewJsonExtractCartridge,
-    StringViewJsonExtractConfig, VectorProjectFilterCartridge,
+    ScdType2Config, StreamJoinCartridge, StreamJoinConfig, StreamJoinType,
+    StringViewJsonExtractCartridge, StringViewJsonExtractConfig, VectorProjectFilterCartridge,
 };

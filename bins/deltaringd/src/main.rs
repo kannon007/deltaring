@@ -1,26 +1,25 @@
-//! L3 Multi-Tenant Zero-Downtime Microkernel Daemon (`deltaringd`).
+//! L3 Single-Job Zero-Downtime Microkernel Daemon (`deltaringd`).
 //!
-//! Default/edge builds stay strictly free of `tokio` and `datafusion-*` (`< 25 MB`).
+//! Default/edge builds stay strictly free of `tokio`, `datafusion-*`, and `deltaring-gateway` (`< 25 MB`).
 
 #![forbid(unsafe_code)]
-
-#[cfg(feature = "control-plane")]
-mod control_plane;
 
 #[cfg(all(target_os = "linux", feature = "jemalloc"))]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use arrow_array::{Float64Array, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
-    DbLogConfig, DbLogCursor, DbLogWatermarkMachine, SidecarFrame, SidecarFrameReader,
-    SidecarFrameWriter, WalMutation,
+    parse_job_json_expanded, parse_job_yaml_unexpanded, DbLogConfig, DbLogCursor,
+    DbLogWatermarkMachine, SidecarFrame, SidecarFrameReader, SidecarFrameWriter, WalMutation,
 };
-use deltaring_core::{CoreError, FrameEnvelope, FrameKind, DeltaBatch};
-use deltaring_gateway::{ControlPlaneCatalog, PgFrontendMessage, PgWireSession};
+use deltaring_core::{CoreError, DeltaBatch, FrameEnvelope, FrameKind};
+use deltaring_plan::{decode_compiled_job, encode_compiled_job, CompiledJob};
 use deltaring_ring::{
     AutoSkewCombiner, CausalVwapCartridge, CheckpointCoordinator, DeterministicRingRuntime,
     FugueMigrationCoordinator, OperatorCartridge, SkewCombinerConfig, VNodePartitionRouter,
@@ -51,7 +50,6 @@ fn run_kernel_self_check() -> Result<SelfCheckReport, CoreError> {
         Arc::new(Float64Array::from(vec![1.5, 10.0])),
     ])?;
 
-    // Phase-2 DBLog watermark state machine verification (Begin/Insert/Commit -> Z-set + LSN):
     let dblog_cfg = DbLogConfig {
         pipeline_id: 1, table_id: 1, vnode_id: 0, schema_ver: 1, epoch_id: 1,
         pk_columns: vec!["symbol".into()], min_chunk_rows: 1, max_chunk_rows: 1024,
@@ -78,7 +76,6 @@ fn run_kernel_self_check() -> Result<SelfCheckReport, CoreError> {
         Arc::clone(&schema),
     );
 
-    // Inner scope guarantees first FjallStateStore releases exclusive lock before recovery reopen:
     let (committed_alp_bytes, snapshot_bytes) = {
         let store = Arc::new(FjallStateStore::open(&fjall_dir, 4 * 1024 * 1024)?);
         store.write_batch(0, 0, &[(b"self_check", Some(b"ok"))])?;
@@ -86,24 +83,23 @@ fn run_kernel_self_check() -> Result<SelfCheckReport, CoreError> {
         let mut rt = DeterministicRingRuntime::new(None, ops, Some("vwap_factor".into())).with_mode_b(store);
         rt.step_frame(frame.clone())?;
         rt.step_frame(barrier)?;
-        let (alp_pq, snap_pq) = (rt.export_committed_alp_parquet()?, rt.snapshots[0].to_parquet_bytes()?);
+        let (alp_pq, snap_pq) = (rt.export_committed_alp_parquet()?, rt.snapshots()[0].to_parquet_bytes()?);
         let mut coord = CheckpointCoordinator::new(&ckpt_dir, 1);
         coord.commit_epoch(&mut rt, 1, cursor_bytes)?;
-        if !rt.snapshots.is_empty() || !rt.committed_batches.is_empty() || !rt.aux_dlq_batches.is_empty() {
+        if !rt.snapshots().is_empty() || !rt.committed_batches().is_empty() || !rt.aux_dlq_batches().is_empty() {
             return Err(CoreError::StateStore("post-commit runtime drain failed".into()));
         }
         (alp_pq.len(), snap_pq.len())
     };
 
-    // Reopen fresh FjallStateStore + runtime and verify CheckpointManifest crash-recovery roundtrip:
     let store2 = Arc::new(FjallStateStore::open(&fjall_dir, 4 * 1024 * 1024)?);
     let ops2: Vec<Box<dyn OperatorCartridge>> = vec![Box::new(CausalVwapCartridge::new())];
     let mut rt2 = DeterministicRingRuntime::new(None, ops2, Some("vwap_factor".into()))
         .with_mode_b(Arc::clone(&store2) as Arc<dyn StateStore>);
     let mut coord2 = CheckpointCoordinator::new(&ckpt_dir, 1);
     let manifest = coord2.recover_and_catch_up(&mut rt2, |_from, _to| Ok(vec![frame]))?;
-    let recovered_pq = coord2.export_all_committed_parquet(&rt2.committed_batches)?;
-    if manifest.committed_epoch != 1 || recovered_pq.is_empty() || !rt2.committed_batches.is_empty()
+    let recovered_pq = coord2.export_all_committed_parquet(rt2.committed_batches())?;
+    if manifest.committed_epoch != 1 || recovered_pq.is_empty() || !rt2.committed_batches().is_empty()
         || store2.get(0, 0, b"self_check")?.as_deref() != Some(b"ok")
     {
         return Err(CoreError::StateStore("checkpoint recovery self-check mismatch".into()));
@@ -173,16 +169,36 @@ fn run_phase4_self_check() -> Result<bool, CoreError> {
         return Err(CoreError::StateStore("ipc_sidecar self-check mismatch".into()));
     }
 
-    // 4. ControlPlaneCatalog + PgWireSession roundtrip check:
-    let catalog = ControlPlaneCatalog::new();
-    let (mut pg_sess, mut pg_out) = (PgWireSession::new(), Vec::new());
-    pg_sess.handle_message(
-        PgFrontendMessage::Query("CREATE PIPELINE self_check_pipe AS SELECT 1".into()), &catalog, &mut pg_out,
-    );
-    pg_out.clear();
-    pg_sess.handle_message(PgFrontendMessage::Query("SHOW PIPELINES".into()), &catalog, &mut pg_out);
-    if !pg_out.starts_with(b"T") || catalog.list_pipelines().len() != 1 {
-        return Err(CoreError::StateStore("ControlPlaneCatalog PG Wire self-check failed".into()));
+    // 4. Single-job YAML JobSpec + ${ENV:VAR} expansion + DRJ1 CompiledJob roundtrip check:
+    let sample_yaml = "\
+version: 1
+name: self_check_job
+read_mode: full_snapshot
+source:
+  kind: iceberg
+  path: /tmp/src
+  table: ticks
+sink:
+  kind: iceberg
+  path: /tmp/dst
+state:
+  checkpoint_dir: /tmp/ckpt
+";
+    let (parsed, raw_json) = parse_job_yaml_unexpanded(sample_yaml)
+        .map_err(|e| CoreError::StateStore(format!("JobSpec self-check failed: {e}")))?;
+    let bundle = CompiledJob {
+        format_version: 1,
+        job_spec_json: raw_json,
+        topology: None,
+        wasm_module: None,
+    };
+    let wire_job = encode_compiled_job(&bundle);
+    let back = decode_compiled_job(&wire_job)
+        .map_err(|e| CoreError::StateStore(format!("CompiledJob self-check decode failed: {e}")))?;
+    let reloaded = parse_job_json_expanded(&back.job_spec_json)
+        .map_err(|e| CoreError::StateStore(format!("JobSpec JSON reload failed: {e}")))?;
+    if reloaded.name != parsed.name {
+        return Err(CoreError::StateStore("CompiledJob self-check name mismatch".into()));
     }
     Ok(true)
 }
@@ -207,14 +223,12 @@ fn run_wasm_hotswap_self_check() -> Result<u64, CoreError> {
                   (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $lp))) (i32.const 0)))"#
         )
     };
-
     let engine = WasmRuntimeEngine::new().map_err(|e| CoreError::StateStore(format!("wasm engine init: {e}")))?;
-    let v1 = engine.prepare_module(wat_for_mult("2.0").as_bytes()).map_err(|e| CoreError::StateStore(format!("wasm v1 prepare: {e}")))?;
-    let v2 = engine.prepare_module(wat_for_mult("10.0").as_bytes()).map_err(|e| CoreError::StateStore(format!("wasm v2 prepare: {e}")))?;
+    let v1 = engine.prepare_module(wat_for_mult("2.0").as_bytes()).map_err(|e| CoreError::StateStore(format!("wasm v1: {e}")))?;
+    let v2 = engine.prepare_module(wat_for_mult("10.0").as_bytes()).map_err(|e| CoreError::StateStore(format!("wasm v2: {e}")))?;
     let cartridge = HotSwappableWasmCartridge::new(WasmSandboxConfig::default(), v1)
-        .map_err(|e| CoreError::StateStore(format!("wasm cartridge init: {e}")))?;
+        .map_err(|e| CoreError::StateStore(format!("wasm cartridge: {e}")))?;
     let swap_handle = cartridge.hot_swap_handle();
-
     let schema = Arc::new(Schema::new(vec![Field::new("price", DataType::Float64, false)]));
     let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Float64Array::from(vec![100.0, 250.0]))])?;
     let mut rt = DeterministicRingRuntime::new(None, vec![Box::new(cartridge)], Some("wasm_out".into()));
@@ -225,16 +239,9 @@ fn run_wasm_hotswap_self_check() -> Result<u64, CoreError> {
         FrameEnvelope::new_control(FrameKind::EpochBarrier, 9, 1, 0, 3, 3_000, 1),
         Arc::clone(&schema),
     ))?;
-
-    let b0 = rt.committed_batches[0].column_by_name("wasm_out")
-        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
-        .ok_or_else(|| CoreError::StateStore("missing wasm_out v1".into()))?;
-    let b1 = rt.committed_batches[1].column_by_name("wasm_out")
-        .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
-        .ok_or_else(|| CoreError::StateStore("missing wasm_out v2".into()))?;
-    rt.sealed_ledgers.first()
-        .ok_or_else(|| CoreError::StateStore("missing wasm self-check EpochIronLedger".into()))?
-        .verify()?;
+    let b0 = rt.committed_batches()[0].column_by_name("wasm_out").and_then(|c| c.as_any().downcast_ref::<Float64Array>()).ok_or_else(|| CoreError::StateStore("missing wasm_out v1".into()))?;
+    let b1 = rt.committed_batches()[1].column_by_name("wasm_out").and_then(|c| c.as_any().downcast_ref::<Float64Array>()).ok_or_else(|| CoreError::StateStore("missing wasm_out v2".into()))?;
+    rt.sealed_ledgers().first().ok_or_else(|| CoreError::StateStore("missing ledger".into()))?.verify()?;
     if new_gen != 2 || b0.value(0) != 200.0 || b1.value(0) != 1_000.0 {
         return Err(CoreError::StateStore("wasm hot-swap self-check value mismatch".into()));
     }
@@ -252,92 +259,76 @@ enum CliAction {
     Help,
     Version,
     SelfCheck,
-    ServeControlPlane {
-        pg_addr: Option<String>,
-        flight_addr: Option<String>,
-    },
-}
-
-fn parse_flag_addr(flag: &str, inline: Option<&str>, iter: &mut std::slice::Iter<'_, String>) -> Result<String, String> {
-    let val = match inline {
-        Some(v) => v,
-        None => iter.next().map(String::as_str).ok_or_else(|| format!("missing value for {flag}"))?,
-    };
-    if val.is_empty() || val.starts_with('-') {
-        return Err(format!("missing or invalid value for {flag}"));
-    }
-    Ok(val.to_owned())
+    Run(PathBuf),
 }
 
 fn parse_cli_args(args: &[String]) -> Result<CliAction, String> {
-    let (mut help, mut version, mut self_check) = (false, false, false);
-    let (mut pg_addr, mut flight_addr) = (None, None);
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "-h" | "--help" => help = true,
-            "-V" | "--version" => version = true,
-            "--self-check" => self_check = true,
-            "--serve-pg" => pg_addr = Some(parse_flag_addr("--serve-pg", None, &mut iter)?),
-            "--serve-flight" => flight_addr = Some(parse_flag_addr("--serve-flight", None, &mut iter)?),
-            _ if arg.starts_with("--serve-pg=") => {
-                pg_addr = Some(parse_flag_addr("--serve-pg", arg.strip_prefix("--serve-pg="), &mut iter)?);
-            }
-            _ if arg.starts_with("--serve-flight=") => {
-                flight_addr = Some(parse_flag_addr("--serve-flight", arg.strip_prefix("--serve-flight="), &mut iter)?);
-            }
-            other => return Err(format!("unknown argument: {other}")),
+    match args {
+        [] => Ok(CliAction::DefaultBanner),
+        [a] if a == "-h" || a == "--help" => Ok(CliAction::Help),
+        [a] if a == "-V" || a == "--version" => Ok(CliAction::Version),
+        [a] if a == "--self-check" => Ok(CliAction::SelfCheck),
+        [cmd, path] if cmd == "run" && !path.is_empty() && !path.starts_with('-') => {
+            Ok(CliAction::Run(PathBuf::from(path)))
         }
+        [cmd] if cmd == "run" => Err("`run` requires `<job.yaml|job.pb>`".into()),
+        [cmd, a] if cmd == "run" && (a == "-h" || a == "--help") => Ok(CliAction::Help),
+        [other, ..] => Err(format!("unknown argument: {other}")),
     }
-    if help { return Ok(CliAction::Help); }
-    if version { return Ok(CliAction::Version); }
-    if self_check && (pg_addr.is_some() || flight_addr.is_some()) {
-        return Err("--self-check cannot be combined with --serve-pg or --serve-flight".into());
-    }
-    if self_check { return Ok(CliAction::SelfCheck); }
-    if pg_addr.is_some() || flight_addr.is_some() {
-        return Ok(CliAction::ServeControlPlane { pg_addr, flight_addr });
-    }
-    Ok(CliAction::DefaultBanner)
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let action = match parse_cli_args(&args) {
         Ok(action) => action,
-        Err(err) => { eprintln!("deltaringd CLI error: {err} (pass --help for usage)"); std::process::exit(1); }
+        Err(err) => {
+            eprintln!("deltaringd CLI error: {err} (pass --help for usage)");
+            return ExitCode::from(2);
+        }
     };
     match action {
-        CliAction::Help => println!(
-            "Usage: deltaringd [--help|-h] [--version|-V] [--self-check] [--serve-pg <addr>] [--serve-flight <addr>]"
-        ),
-        CliAction::Version => println!("deltaringd v{}", env!("CARGO_PKG_VERSION")),
-        CliAction::SelfCheck => {
-            let rep = run_kernel_self_check().expect("Phase-0/1/2/3/4 microkernel self-check failed");
+        CliAction::Help => {
+            println!("Usage: deltaringd <run <job.yaml|job.pb> | --self-check | --version | --help>");
+            ExitCode::SUCCESS
+        }
+        CliAction::Version => {
+            println!("deltaringd v{}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        CliAction::SelfCheck => match run_kernel_self_check() {
+            Ok(rep) => {
+                println!(
+                    "deltaringd v{} self-check OK: FrameEnvelope={}B, alp_parquet={}B, snapshot_parquet={}B, dblog_frames={}, recovered_epoch={}, wasm_hotswap_gen={}, phase4_ok={}",
+                    env!("CARGO_PKG_VERSION"), core::mem::size_of::<FrameEnvelope>(),
+                    rep.committed_alp_bytes, rep.snapshot_bytes, rep.dblog_emitted_frames,
+                    rep.recovered_epoch, rep.wasm_hotswap_gen, rep.phase4_checks_ok
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("deltaringd self-check failed: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        CliAction::Run(path) => match deltaringd::execute_job_file(&path) {
+            Ok(summary) => {
+                if let Ok(line) = serde_json::to_string(&summary) {
+                    println!("{line}");
+                }
+                ExitCode::from(summary.exit_code)
+            }
+            Err(err) => {
+                eprintln!("deltaringd job error: {err}");
+                ExitCode::from(err.exit_code)
+            }
+        },
+        CliAction::DefaultBanner => {
             println!(
-                "deltaringd v{} self-check OK: FrameEnvelope={}B, alp_parquet={}B, snapshot_parquet={}B, dblog_frames={}, recovered_epoch={}, wasm_hotswap_gen={}, phase4_ok={}",
-                env!("CARGO_PKG_VERSION"), core::mem::size_of::<FrameEnvelope>(),
-                rep.committed_alp_bytes, rep.snapshot_bytes, rep.dblog_emitted_frames,
-                rep.recovered_epoch, rep.wasm_hotswap_gen, rep.phase4_checks_ok
+                "deltaringd v{} (FrameEnvelope={}B) — deterministic single-job microkernel ready (use `deltaringd run <job.yaml|job.pb>` or `--self-check`)",
+                env!("CARGO_PKG_VERSION"), core::mem::size_of::<FrameEnvelope>()
             );
+            ExitCode::SUCCESS
         }
-        CliAction::ServeControlPlane { pg_addr, flight_addr } => {
-            #[cfg(feature = "control-plane")]
-            if let Err(err) = control_plane::run_control_plane_cli(pg_addr, flight_addr) {
-                eprintln!("deltaringd control-plane error: {err}");
-                std::process::exit(1);
-            }
-            #[cfg(not(feature = "control-plane"))]
-            {
-                let _ = (pg_addr, flight_addr);
-                eprintln!("--serve-pg / --serve-flight requires building deltaringd with `--features control-plane`");
-                std::process::exit(1);
-            }
-        }
-        CliAction::DefaultBanner => println!(
-            "deltaringd v{} (FrameEnvelope={}B) — deterministic microkernel ready (pass --self-check to verify)",
-            env!("CARGO_PKG_VERSION"), core::mem::size_of::<FrameEnvelope>()
-        ),
     }
 }
 
@@ -350,48 +341,18 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_standard_actions() {
+    fn cli_parses_single_job_actions() {
         assert_eq!(parse_cli_args(&s(&[])), Ok(CliAction::DefaultBanner));
         assert_eq!(parse_cli_args(&s(&["--help"])), Ok(CliAction::Help));
         assert_eq!(parse_cli_args(&s(&["-h"])), Ok(CliAction::Help));
         assert_eq!(parse_cli_args(&s(&["--version"])), Ok(CliAction::Version));
         assert_eq!(parse_cli_args(&s(&["-V"])), Ok(CliAction::Version));
         assert_eq!(parse_cli_args(&s(&["--self-check"])), Ok(CliAction::SelfCheck));
-    }
-
-    #[test]
-    fn cli_parses_serve_flags_inline_and_spaced() {
-        assert_eq!(
-            parse_cli_args(&s(&["--serve-pg=127.0.0.1:5432"])),
-            Ok(CliAction::ServeControlPlane {
-                pg_addr: Some("127.0.0.1:5432".into()),
-                flight_addr: None,
-            })
-        );
-        assert_eq!(
-            parse_cli_args(&s(&["--serve-pg", "127.0.0.1:5432", "--serve-flight=127.0.0.1:50051"])),
-            Ok(CliAction::ServeControlPlane {
-                pg_addr: Some("127.0.0.1:5432".into()),
-                flight_addr: Some("127.0.0.1:50051".into()),
-            })
-        );
-    }
-
-    #[test]
-    fn cli_rejects_missing_values_and_unknown_flags() {
-        assert!(parse_cli_args(&s(&["--serve-pg"])).is_err());
-        assert!(parse_cli_args(&s(&["--serve-pg="])).is_err());
-        assert!(parse_cli_args(&s(&["--serve-pg", "--serve-flight=127.0.0.1:50051"])).is_err());
-        assert!(parse_cli_args(&s(&["--serve-flight"])).is_err());
-        assert!(parse_cli_args(&s(&["--serve-flight="])).is_err());
+        assert_eq!(parse_cli_args(&s(&["run", "job.yaml"])), Ok(CliAction::Run(PathBuf::from("job.yaml"))));
+        assert_eq!(parse_cli_args(&s(&["run", "job.pb"])), Ok(CliAction::Run(PathBuf::from("job.pb"))));
+        assert!(parse_cli_args(&s(&["run"])).is_err());
+        assert!(parse_cli_args(&s(&["--serve-pg", "127.0.0.1:5432"])).is_err());
         assert!(parse_cli_args(&s(&["--bogus"])).is_err());
-        assert!(parse_cli_args(&s(&["unexpected"])).is_err());
-    }
-
-    #[test]
-    fn cli_rejects_self_check_combined_with_serve() {
-        assert!(parse_cli_args(&s(&["--self-check", "--serve-pg", "127.0.0.1:5432"])).is_err());
-        assert!(parse_cli_args(&s(&["--self-check", "--serve-flight=127.0.0.1:50051"])).is_err());
     }
 
     #[test]

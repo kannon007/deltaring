@@ -396,8 +396,8 @@ fn multiplex_256_tables_backpressure_75_88_keepalive_heartbeats_and_iron_ledger(
     assert!(mux.push_control_frame(barrier));
     drain_and_verify(&mux, &mut rt, &mut ring_rx, &mut seen_data_tables, &mut heartbeat_tables);
 
-    assert_eq!(rt.sealed_ledgers.len(), 1);
-    let ledger = &rt.sealed_ledgers[0];
+    assert_eq!(rt.sealed_ledgers().len(), 1);
+    let ledger = &rt.sealed_ledgers()[0];
     ledger.verify().unwrap();
     assert_eq!(ledger.source_rows, expected_total_rows);
     assert_eq!(ledger.sink_committed_rows, expected_total_rows);

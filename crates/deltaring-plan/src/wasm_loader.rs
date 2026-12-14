@@ -4,14 +4,16 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use deltaring_ring::OperatorCartridge;
-use deltaring_wasm::{HotSwappableWasmCartridge, WasmRuntimeEngine, WasmSandboxConfig};
+use deltaring_wasm::{
+    HotSwappableWasmCartridge, WasmHotSwapHandle, WasmRuntimeEngine, WasmSandboxConfig,
+};
 
-use crate::assembler::{OperatorRegistry, PipelineAssembler};
+use crate::assembler::{AssembledPipeline, OperatorRegistry, PipelineAssembler};
 use crate::error::PlanError;
-use crate::proto::OperatorNode;
+use crate::proto::{OperatorNode, PipelineTopology};
 
 impl PipelineAssembler {
     /// Creates an assembler with all built-in operators AND the `deltaring-wasm` node loader wired.
@@ -62,6 +64,68 @@ impl PipelineAssembler {
         );
 
         Ok(Self::new(registry))
+    }
+
+    /// Assembles `topology` with built-ins + Wasm support and returns the assembled pipeline,
+    /// all live [`WasmHotSwapHandle`]s (in topological node order), and the shared
+    /// [`WasmRuntimeEngine`] for `< 5ms` `SIGHUP` module hot-swapping.
+    pub fn assemble_with_wasm_hotswap(
+        topology: &PipelineTopology,
+    ) -> Result<(AssembledPipeline, Vec<WasmHotSwapHandle>, Arc<WasmRuntimeEngine>), PlanError> {
+        let engine = Arc::new(WasmRuntimeEngine::new().map_err(|err| PlanError::InvalidConfig {
+            node_id: 0,
+            kind: "wasm_sandbox".to_string(),
+            reason: err.to_string(),
+        })?);
+        let handles: Arc<Mutex<Vec<WasmHotSwapHandle>>> = Arc::new(Mutex::new(Vec::new()));
+        let engine_for_loader = Arc::clone(&engine);
+        let handles_for_loader = Arc::clone(&handles);
+
+        let registry = OperatorRegistry::with_builtins().with_wasm_loader(
+            move |node: &OperatorNode, wasm_bytes: &[u8]| -> Result<Box<dyn OperatorCartridge>, PlanError> {
+                let config: WasmSandboxConfig = if node
+                    .config_payload
+                    .iter()
+                    .all(|b| b.is_ascii_whitespace())
+                {
+                    WasmSandboxConfig::default()
+                } else {
+                    serde_json::from_slice(&node.config_payload).map_err(|err| {
+                        PlanError::InvalidConfig {
+                            node_id: node.node_id,
+                            kind: node.operator_kind.clone(),
+                            reason: err.to_string(),
+                        }
+                    })?
+                };
+                let plugin =
+                    engine_for_loader
+                        .prepare_module(wasm_bytes)
+                        .map_err(|err| PlanError::InvalidConfig {
+                            node_id: node.node_id,
+                            kind: node.operator_kind.clone(),
+                            reason: err.to_string(),
+                        })?;
+                let cartridge = HotSwappableWasmCartridge::new(config, plugin).map_err(|err| {
+                    PlanError::InvalidConfig {
+                        node_id: node.node_id,
+                        kind: node.operator_kind.clone(),
+                        reason: err.to_string(),
+                    }
+                })?;
+                handles_for_loader
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push(cartridge.hot_swap_handle());
+                Ok(Box::new(cartridge))
+            },
+        );
+        let assembled = Self::new(registry).assemble(topology)?;
+        let collected = handles
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        Ok((assembled, collected, engine))
     }
 }
 
@@ -137,8 +201,8 @@ mod tests {
         let frame = DeltaBatch::try_new(FrameEnvelope::new_data(77, 1, 0, 1, 100, 1, 2), rb, None, None)
             .expect("frame");
         rt.step_frame(frame).expect("step");
-        assert_eq!(rt.committed_batches.len(), 1);
-        let out = rt.committed_batches[0]
+        assert_eq!(rt.committed_batches().len(), 1);
+        let out = rt.committed_batches()[0]
             .column_by_name("wasm_out")
             .expect("wasm_out")
             .as_any()

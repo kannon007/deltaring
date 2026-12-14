@@ -8,33 +8,12 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 
+use crate::auth_crypto::base64_decode;
 use super::auth_codec::{sha1_digest, sha256_digest};
 use super::wire::MysqlError;
 
 fn decode_base64(input: &str) -> Result<Vec<u8>, MysqlError> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc = 0u32;
-    let mut bits = 0u8;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() || b == b'=' {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return Err(MysqlError::Protocol("invalid base64 in MySQL RSA PEM".into())),
-        };
-        acc = (acc << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-    Ok(out)
+    base64_decode(input).map_err(|_| MysqlError::Protocol("invalid base64 in MySQL RSA PEM".into()))
 }
 
 fn read_der_tlv<'a>(buf: &'a [u8], off: &mut usize, expected_tag: u8) -> Result<&'a [u8], MysqlError> {

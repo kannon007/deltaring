@@ -6,17 +6,7 @@ use super::wire::MysqlError;
 
 const MAX_JSON_DEPTH: usize = 64;
 
-/// Computes standard IEEE 802.3 CRC32 (`0xEDB8_8320`) used by MySQL Binlog v4 event checksums.
-pub(crate) fn crc32_ieee(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
-        }
-    }
-    !crc
-}
+pub(crate) use crate::auth_crypto::crc32_ieee;
 
 fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, MysqlError> {
     if off + 2 > buf.len() {

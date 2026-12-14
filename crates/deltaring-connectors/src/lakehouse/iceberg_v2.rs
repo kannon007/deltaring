@@ -10,6 +10,7 @@ use arrow_schema::{Schema, SchemaRef};
 use deltaring_connector::{ConnectorError, LakehouseTableSink, SinkCommitReceipt};
 use deltaring_core::deterministic_hash64;
 use deltaring_ring::ParquetFloatEncoding;
+use deltaring_state::{sync_parent_dir, write_file_atomic as state_write_file_atomic};
 
 use crate::lakehouse::avro_ocf::{decode_manifest_list, encode_manifest_list};
 use crate::lakehouse::iceberg_delete::{
@@ -53,14 +54,7 @@ fn write_tmp_synced(tmp_path: &Path, bytes: &[u8], create_new: bool) -> Result<(
 }
 
 fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), LakehouseError> {
-    if let Some(parent) = target.parent() { fs::create_dir_all(parent)?; }
-    let tmp_path = unique_tmp_path(target, bytes);
-    write_tmp_synced(&tmp_path, bytes, false)?;
-    if let Err(e) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(LakehouseError::Io(e));
-    }
-    Ok(())
+    state_write_file_atomic(target, bytes).map_err(LakehouseError::Io)
 }
 
 fn write_file_cas_hardlink(target: &Path, bytes: &[u8], expected_v: u64, next_v: u64) -> Result<(), LakehouseError> {
@@ -69,7 +63,7 @@ fn write_file_cas_hardlink(target: &Path, bytes: &[u8], expected_v: u64, next_v:
     write_tmp_synced(&tmp_path, bytes, true)?;
     let conflict = || LakehouseError::OptimisticLockConflict { expected_version: expected_v, next_version: next_v };
     match fs::hard_link(&tmp_path, target) {
-        Ok(()) => { let _ = fs::remove_file(&tmp_path); Ok(()) }
+        Ok(()) => { let _ = fs::remove_file(&tmp_path); sync_parent_dir(target).map_err(LakehouseError::Io) }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => { let _ = fs::remove_file(&tmp_path); Err(conflict()) }
         Err(e) if e.kind() == ErrorKind::Unsupported => {
             let claim_dir = target.parent().unwrap_or_else(|| Path::new(".")).join(format!(".cas_v{next_v}.claim"));
@@ -78,12 +72,10 @@ fn write_file_cas_hardlink(target: &Path, bytes: &[u8], expected_v: u64, next_v:
                 return Err(if e2.kind() == ErrorKind::AlreadyExists { conflict() } else { LakehouseError::Io(e2) });
             }
             let res = if target.exists() {
-                let _ = fs::remove_file(&tmp_path);
-                Err(conflict())
+                let _ = fs::remove_file(&tmp_path); Err(conflict())
             } else if let Err(e2) = fs::rename(&tmp_path, target) {
-                let _ = fs::remove_file(&tmp_path);
-                Err(LakehouseError::Io(e2))
-            } else { Ok(()) };
+                let _ = fs::remove_file(&tmp_path); Err(LakehouseError::Io(e2))
+            } else { sync_parent_dir(target).map_err(LakehouseError::Io) };
             let _ = fs::remove_dir(&claim_dir);
             res
         }
@@ -192,6 +184,24 @@ impl LocalIcebergV2Committer {
     }
 
     pub fn commit_epoch(&mut self, req: &IcebergCommitRequest<'_>) -> Result<IcebergCommitReceipt, LakehouseError> {
+        if let Some(existing) = self.find_epoch_snapshot(req.epoch_id) {
+            let manifest_list_path = IcebergTableState::manifest_rel_path_from_uri(
+                &self.state.location,
+                &existing.manifest_list,
+            )
+            .unwrap_or_else(|_| existing.manifest_list.clone());
+            return Ok(IcebergCommitReceipt {
+                metadata_version: self.state.current_version,
+                snapshot_id: existing.snapshot_id,
+                sequence_number: existing.sequence_number,
+                data_file_path: String::new(),
+                manifest_file_path: String::new(),
+                manifest_list_path,
+                metadata_file_path: format!("metadata/v{}.metadata.json", self.state.current_version),
+                added_records: 0,
+                added_file_size_bytes: 0,
+            });
+        }
         let prepared = prepare_iceberg_commit(
             &self.state.table_name, &self.state.location, self.state.current_version,
             self.state.current_metadata.as_ref(), &self.state.active_manifests, req, self.float_encoding,

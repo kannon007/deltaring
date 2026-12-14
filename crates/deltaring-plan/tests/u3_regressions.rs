@@ -55,6 +55,8 @@ fn event_time_window_in_place_recover_and_catch_up_rebuilds_stale_open_cache() {
         value_column: "px".into(),
         window_type: WindowKind::Tumbling { size: 1_000 },
         aggregations: vec![WindowAggKind::Sum, WindowAggKind::Count, WindowAggKind::Min, WindowAggKind::Max],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let mut rt = DeterministicRingRuntime::new(
         None,
@@ -106,7 +108,7 @@ fn event_time_window_in_place_recover_and_catch_up_rebuilds_stale_open_cache() {
     rt.step_frame(e2_bar).expect("e2 bar");
 
     let mut emitted = Vec::new();
-    for b in &rt.committed_batches {
+    for b in rt.committed_batches() {
         let syms = b.column_by_name("sym").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
         let sums = b.column_by_name("agg_sum").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
         for r in 0..b.num_rows() {
@@ -124,6 +126,8 @@ fn event_time_window_signed_extremes_handles_retraction_before_insertion() {
         value_column: "px".into(),
         window_type: WindowKind::Tumbling { size: 1_000 },
         aggregations: vec![WindowAggKind::Count, WindowAggKind::Min, WindowAggKind::Max],
+        allowed_lateness: 0,
+        max_open_window_ttl: None,
     };
     let mut op = EventTimeWindowCartridge::new(cfg).expect("win");
     let mut state = VNodeState::new(0);
@@ -274,6 +278,10 @@ fn config_validation_rejects_duplicate_outputs_oversized_bloom_and_bad_columns()
         side_column: None,
         right_side_value: None,
         bloom_bits_per_vnode: 16_777_217,
+        max_emit_rows_per_batch: 1_000_000,
+        max_emit_bytes_per_batch: 64 * 1024 * 1024,
+        join_type: deltaring_plan::StreamJoinType::Inner,
+        state_ttl: None,
     };
     assert!(StreamJoinCartridge::new(big_bloom).is_err());
 
@@ -282,12 +290,18 @@ fn config_validation_rejects_duplicate_outputs_oversized_bloom_and_bad_columns()
         key_columns: vec!["id".into()],
         value_columns: vec!["v".into(), "v".into()],
         weight_column: None,
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
     assert!(PkDeduplicateUpsertCartridge::new(bad_pk).is_err());
     let blank_pk = PkDeduplicateUpsertConfig {
         key_columns: vec!["id".into()],
         value_columns: vec!["  ".into()],
         weight_column: None,
+        order_by_column: None,
+        order_desc: true,
+        state_ttl: None,
     };
     assert!(PkDeduplicateUpsertCartridge::new(blank_pk).is_err());
 

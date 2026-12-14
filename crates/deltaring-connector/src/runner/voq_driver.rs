@@ -1,8 +1,9 @@
 //! Multi-Table Multiplexed CDC + `VoqCoordinator` Driver (`deltaring-connector::runner::voq_driver`).
 //!
 //! Orchestrates per-table isolated sinks over one shared [`MultiplexedCdcStream`] with causal
-//! `TableVoqSegment` barrier ordering, non-2PC `InFlightEpochFence` batch capping, Window-1/Window-2
-//! recovery, idle-table watermark advancement, and post-restart quarantine isolation.
+//! `TableVoqSegment` barrier ordering, bounded spilled-commit FIFO streaming, non-2PC
+//! `InFlightEpochFence` batch capping, Window-1/Window-2 recovery, durable save-before-ack
+//! watermarks, and post-restart quarantine isolation.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -10,20 +11,20 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use deltaring_state::StateStore;
 
-use crate::coordinator::{
-    TableControlEvent, TableVoqSegment, TableVoqState, VoqConfig, VoqCoordinator,
-};
+use crate::coordinator::{TableVoqState, VoqConfig, VoqCoordinator};
 use crate::model::{
-    deterministic_txn_label, ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor,
-    ReadMode, SourceCapabilities, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
+    ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities, SyncPhase, TableId, TableSpec,
+    WriteMode,
 };
-use crate::runner::checkpoint_store::{
-    PersistedSyncCheckpoint, SyncCheckpointStore, SyncIronLedger,
-};
+use crate::new_column_guard::NewColumnGuardConfig;
+use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
+use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::pipeline_runner::{
-    align_sink_table_schema, commit_changelog_epoch, drain_pending_2pc_for_table,
-    recover_table_crash_window, SyncRunnerConfig,
+    align_sink_table_schema, recover_table_crash_window, SyncRunnerConfig,
 };
+use crate::runner::retry::is_transient_error;
+use crate::runner::ring_stage::BatchTransformStage;
+use crate::runner::voq_join_route::RoutedSinkSlot;
 use crate::schema_planner::DropColumnPolicy;
 use crate::sink_api::{SinkSchemaAdmin, TransactionalTableSink};
 use crate::source_api::MultiplexedCdcStream;
@@ -31,13 +32,13 @@ use crate::source_api::MultiplexedCdcStream;
 pub trait ManagedTableSink: SinkSchemaAdmin + TransactionalTableSink {}
 impl<T: SinkSchemaAdmin + TransactionalTableSink> ManagedTableSink for T {}
 
-struct RegisteredTableEntry {
-    table_ord: u32,
-    source_spec: TableSpec,
-    sink_spec: TableSpec,
-    write_mode: WriteMode,
-    needs_window1_abort: bool,
-    sink: Box<dyn ManagedTableSink>,
+pub(crate) struct RegisteredTableEntry {
+    pub(crate) table_ord: u32,
+    pub(crate) source_spec: TableSpec,
+    pub(crate) sink_spec: TableSpec,
+    pub(crate) write_mode: WriteMode,
+    pub(crate) needs_window1_abort: bool,
+    pub(crate) sink: Box<dyn ManagedTableSink>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -51,13 +52,19 @@ pub struct VoqRoundReport {
 }
 
 pub struct MultiTableVoqDriver<C: SyncCheckpointStore> {
-    pipeline_id: u32,
-    source_caps: SourceCapabilities,
-    drop_policy: DropColumnPolicy,
-    voq: VoqCoordinator,
-    ckpt: PersistedSyncCheckpoint,
-    ckpt_store: C,
-    tables: BTreeMap<TableId, RegisteredTableEntry>,
+    pub(crate) pipeline_id: u32,
+    pub(crate) source_caps: SourceCapabilities,
+    pub(crate) drop_policy: DropColumnPolicy,
+    pub(crate) voq: VoqCoordinator,
+    pub(crate) ckpt: PersistedSyncCheckpoint,
+    pub(crate) ckpt_store: C,
+    pub(crate) tables: BTreeMap<TableId, RegisteredTableEntry>,
+    pub(crate) transforms: BTreeMap<TableId, Box<dyn BatchTransformStage>>,
+    pub(crate) fingerprints: BTreeMap<TableId, TableFingerprintSession>,
+    pub(crate) bubble_transient_disconnects: bool,
+    pub(crate) new_column_guard: NewColumnGuardConfig,
+    pub(crate) route_to_table: BTreeMap<TableId, TableId>,
+    pub(crate) routed_sinks: BTreeMap<TableId, RoutedSinkSlot>,
 }
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
@@ -70,24 +77,75 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     ) -> Result<Self, ConnectorError> {
         let ckpt = match ckpt_store.load()? {
             Some(c) if c.pipeline_id != pipeline_id => {
-                return Err(ConnectorError::InvalidInput(format!("checkpoint pipeline_id mismatch: {} != {pipeline_id}", c.pipeline_id)));
+                return Err(ConnectorError::InvalidInput(format!(
+                    "checkpoint pipeline_id mismatch: {} != {pipeline_id}",
+                    c.pipeline_id
+                )));
             }
             Some(c) => c,
             None => PersistedSyncCheckpoint { pipeline_id, ..Default::default() },
         };
-        let mut voq = VoqCoordinator::new(voq_cfg, store);
+        let mut voq = VoqCoordinator::new(voq_cfg, store)?;
         voq.set_initial_safe_cursor(ckpt.state.global_min_cursor.clone());
         Ok(Self {
-            pipeline_id, source_caps, drop_policy: DropColumnPolicy::KeepNullable,
-            voq, ckpt, ckpt_store, tables: BTreeMap::new(),
+            pipeline_id,
+            source_caps,
+            drop_policy: DropColumnPolicy::KeepNullable,
+            voq,
+            ckpt,
+            ckpt_store,
+            tables: BTreeMap::new(),
+            transforms: BTreeMap::new(),
+            fingerprints: BTreeMap::new(),
+            bubble_transient_disconnects: false,
+            new_column_guard: NewColumnGuardConfig::default(),
+            route_to_table: BTreeMap::new(),
+            routed_sinks: BTreeMap::new(),
         })
+    }
+
+    pub fn with_bubble_transient_disconnects(mut self, enabled: bool) -> Self {
+        self.bubble_transient_disconnects = enabled;
+        self
+    }
+
+    pub fn with_max_backfill_spill_bytes(mut self, bytes: usize) -> Self {
+        self.voq = self.voq.with_max_backfill_spill_bytes(bytes);
+        self
+    }
+
+    pub fn register_table_fingerprint(&mut self, table: TableId, fp: TableFingerprintSession) {
+        self.fingerprints.insert(table, fp);
+    }
+
+    pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self {
+        self.drop_policy = policy;
+        self
+    }
+
+    pub fn set_initial_safe_cursor(&mut self, cursor: Option<OpaqueCursor>) {
+        self.voq.set_initial_safe_cursor(cursor);
+    }
+
+    pub fn allocate_table_ordinal(&mut self, sink_table: &TableId) -> u32 {
+        self.ckpt.allocate_table_ordinal(&sink_table.canonical_key())
     }
 
     pub fn register_table_sink(
         &mut self,
         source_spec: TableSpec,
+        sink: Box<dyn ManagedTableSink>,
+        write_mode: WriteMode,
+    ) -> Result<(), ConnectorError> {
+        self.register_table_sink_with_transform(source_spec, sink, write_mode, None)
+    }
+
+    pub fn register_table_sink_with_transform(
+        &mut self,
+        source_spec: TableSpec,
         mut sink: Box<dyn ManagedTableSink>,
         write_mode: WriteMode,
+        mut transform: Option<Box<dyn BatchTransformStage>>,
     ) -> Result<(), ConnectorError> {
         if self.tables.contains_key(&source_spec.id)
             || self.tables.values().any(|e| e.sink.table_id() == sink.table_id())
@@ -106,10 +164,22 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             if !self.ckpt.has_pending_token_for(sink.table_id()) {
                 self.voq.register_table(source_spec.id.clone(), saved_cur);
                 self.voq.restore_quarantined(&source_spec.id, reason.clone())?;
-                let fb = TableSpec::new(sink.table_id().clone(), Arc::clone(&source_spec.schema), source_spec.pk_columns.clone());
-                self.tables.insert(source_spec.id.clone(), RegisteredTableEntry {
-                    table_ord: ord, source_spec, sink_spec: fb, write_mode, needs_window1_abort: false, sink,
-                });
+                let fb = TableSpec::new(
+                    sink.table_id().clone(),
+                    Arc::clone(&source_spec.schema),
+                    source_spec.pk_columns.clone(),
+                );
+                self.tables.insert(
+                    source_spec.id.clone(),
+                    RegisteredTableEntry {
+                        table_ord: ord,
+                        source_spec,
+                        sink_spec: fb,
+                        write_mode,
+                        needs_window1_abort: false,
+                        sink,
+                    },
+                );
                 self.ckpt_store.save(&self.ckpt)?;
                 return Ok(());
             }
@@ -118,231 +188,64 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let (recovered_ckpt, _, _) =
             recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
         self.ckpt = recovered_ckpt;
-        let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id, table_ord: ord, read_mode: ReadMode::CdcOnly,
-            write_mode: write_mode.clone(), drop_policy: self.drop_policy, ..Default::default()
+        let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
+        if let Some(ref mut tr) = transform {
+            tr.reconcile_on_startup(cur_table_epoch)?;
+        }
+        if let Err(err) = self.enforce_new_column_guard_with_stage(
+            &source_spec.id,
+            source_spec.schema.as_ref(),
+            transform.as_mut(),
+        ) {
+            if let ConnectorError::PreflightRejected(reason) = err {
+                return self.quarantine_on_startup_rejection(source_spec, sink, ord, write_mode, reason);
+            }
+            return Err(err);
+        }
+        let effective_spec = if let Some(ref mut tr) = transform {
+            tr.output_table_spec(&source_spec)?
+        } else {
+            source_spec.clone()
         };
-        let (sink_spec, _) = align_sink_table_schema(self.source_caps, &source_spec, &mut *sink, &cfg)?;
+        let cfg = SyncRunnerConfig {
+            pipeline_id: self.pipeline_id,
+            table_ord: ord,
+            read_mode: ReadMode::CdcOnly,
+            write_mode: write_mode.clone(),
+            drop_policy: self.drop_policy,
+            ..Default::default()
+        };
+        let (sink_spec, _) = align_sink_table_schema(self.source_caps, &effective_spec, &mut *sink, &cfg)?;
         self.voq.register_table(source_spec.id.clone(), saved_cur);
-        self.tables.insert(source_spec.id.clone(), RegisteredTableEntry {
-            table_ord: ord, source_spec, sink_spec, write_mode, needs_window1_abort: false, sink,
-        });
-        Ok(())
-    }
-
-    pub fn table_voq_state(&self, source_table: &TableId) -> Option<&TableVoqState> {
-        self.voq.table_state(source_table)
-    }
-
-    pub fn iron_ledger(&self) -> &SyncIronLedger {
-        &self.ckpt.iron_ledger
-    }
-
-    pub fn checkpoint(&self) -> &PersistedSyncCheckpoint {
-        &self.ckpt
-    }
-
-    /// Flushes ALL pre-DDL `Data` and `Control` segments in causal order before entering
-    /// `DdlBacklogSpilling`; restores exact segment ordering if any pre-DDL segment fails (`A-05`).
-    pub fn pause_table_for_async_ddl(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
-        let pre_segs = self.voq.begin_async_ddl_all_segments(source_table)?;
-        let mut iter = pre_segs.into_iter();
-        while let Some(seg) = iter.next() {
-            let backup = seg.clone();
-            if let Err(e) = self.execute_single_segment(source_table, seg) {
-                let mut unexecuted = Vec::new();
-                let in_w2 = self
-                    .tables
-                    .get(source_table)
-                    .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
-                if !in_w2 {
-                    unexecuted.push(backup);
-                }
-                unexecuted.extend(iter);
-                let _ = self.voq.cancel_async_ddl(source_table, unexecuted);
-                return Err(e);
-            }
+        if let Some(tr) = transform {
+            self.transforms.insert(source_spec.id.clone(), tr);
         }
-        Ok(())
-    }
-
-    pub fn complete_async_ddl(
-        &mut self,
-        source_table: &TableId,
-        new_source_spec: TableSpec,
-    ) -> Result<usize, ConnectorError> {
-        if self.tables.contains_key(source_table) {
-            self.drain_window2_pending_for_table(source_table)?;
-            let entry = self.tables.get_mut(source_table).unwrap();
-            let cfg = SyncRunnerConfig {
-                pipeline_id: self.pipeline_id, table_ord: entry.table_ord, read_mode: ReadMode::CdcOnly,
-                write_mode: entry.write_mode.clone(), drop_policy: self.drop_policy, ..Default::default()
-            };
-            let (new_sink_spec, _) = align_sink_table_schema(self.source_caps, &new_source_spec, &mut *entry.sink, &cfg)?;
-            entry.source_spec = new_source_spec;
-            entry.sink_spec = new_sink_spec;
-        }
-        self.voq.finish_async_ddl(source_table)
-    }
-
-    fn drain_window2_pending_for_table(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
-        let Some(entry) = self.tables.get_mut(source_table) else { return Ok(()); };
-        let _ = drain_pending_2pc_for_table(&mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store)?;
-        if entry.needs_window1_abort {
-            let tbl_key = entry.sink.table_id().canonical_key();
-            let orphan_epoch = self.ckpt.next_table_epoch(&tbl_key);
-            let lbl = deterministic_txn_label(self.pipeline_id, entry.table_ord, orphan_epoch);
-            entry.sink.abort_by_label(&lbl, None)?;
-            entry.needs_window1_abort = false;
-        }
-        Ok(())
-    }
-
-    fn persist_quarantine(&mut self, source_table: &TableId, reason: String) -> Result<(), ConnectorError> {
-        let prev_cur = self.voq.table_committed_cursor(source_table).cloned();
-        if let Some(entry) = self.tables.get(source_table) {
-            let tbl_key = entry.sink.table_id().canonical_key();
-            self.ckpt.state.inflight_epoch_fences.remove(&tbl_key);
-            let prog = TableSyncProgress {
-                phase: SyncPhase::Quarantined { reason }, split_cursor: None,
-                inflight_splits: Vec::new(), high_fence: None, committed_cursor: prev_cur,
-            };
-            self.ckpt.state.table_progress.insert(tbl_key, prog);
-            self.ckpt_store.save(&self.ckpt)?;
-        }
-        Ok(())
-    }
-
-    fn record_seg_err(
-        &mut self,
-        tid: &TableId,
-        msg: String,
-        requeue_seg: Option<TableVoqSegment>,
-        rep: &mut VoqRoundReport,
-    ) -> Result<(), ConnectorError> {
-        let in_w2 = self
-            .tables
-            .get(tid)
-            .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
-        if !in_w2 {
-            if let Some(en) = self.tables.get_mut(tid) {
-                if TransactionalTableSink::capabilities(&*en.sink).commit_guarantee
-                    == CommitGuarantee::TwoPhase
-                {
-                    en.needs_window1_abort = true;
-                }
-            }
-        }
-        if self.voq.record_table_error(tid, &msg)? {
-            self.persist_quarantine(tid, msg)?;
-            rep.newly_quarantined.push(tid.clone());
-        } else if !in_w2 {
-            if let Some(seg) = requeue_seg {
-                self.voq.requeue_segment_front(tid, seg);
-            }
-        }
-        Ok(())
-    }
-
-    fn execute_single_segment(
-        &mut self,
-        tid: &TableId,
-        seg: TableVoqSegment,
-    ) -> Result<(bool, Vec<RecordBatch>), ConnectorError> {
-        match seg {
-            TableVoqSegment::Data(batches) => {
-                self.flush_batches_for_table(tid, batches, None, None).map(|d| (false, d))
-            }
-            TableVoqSegment::Control(TableControlEvent::Truncated { cursor }) => self
-                .flush_batches_for_table(tid, Vec::new(), Some(WriteMode::OverwriteTable), Some(cursor))
-                .map(|d| (false, d)),
-            TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, cursor }) => {
-                if let Some(entry) = self.tables.get_mut(tid) {
-                    let cfg = SyncRunnerConfig {
-                        pipeline_id: self.pipeline_id, table_ord: entry.table_ord, read_mode: ReadMode::CdcOnly,
-                        write_mode: entry.write_mode.clone(), drop_policy: self.drop_policy, ..Default::default()
-                    };
-                    let (ns, _) = align_sink_table_schema(self.source_caps, &new_spec, &mut *entry.sink, &cfg)?;
-                    entry.source_spec = new_spec;
-                    entry.sink_spec = ns;
-                }
-                self.voq.mark_table_committed(tid, cursor.clone());
-                if !self.voq.has_queued_items(tid) {
-                    if let Some(entry) = self.tables.get(tid) {
-                        let prog = TableSyncProgress {
-                            phase: SyncPhase::LiveStreaming,
-                            split_cursor: None,
-                            inflight_splits: Vec::new(),
-                            high_fence: None,
-                            committed_cursor: Some(cursor),
-                        };
-                        self.ckpt
-                            .state
-                            .table_progress
-                            .insert(entry.sink.table_id().canonical_key(), prog);
-                        self.ckpt_store.save(&self.ckpt)?;
-                    }
-                }
-                Ok((true, Vec::new()))
-            }
-        }
-    }
-
-    fn flush_batches_for_table(
-        &mut self,
-        source_table: &TableId,
-        drained: Vec<(OpaqueCursor, ChangelogBatch)>,
-        override_mode: Option<WriteMode>,
-        explicit_cursor: Option<OpaqueCursor>,
-    ) -> Result<Vec<RecordBatch>, ConnectorError> {
-        self.drain_window2_pending_for_table(source_table)?;
-        let last_cur = explicit_cursor.or_else(|| drained.last().map(|(c, _)| c.clone()));
-        let batches: Vec<_> = drained.into_iter().map(|(_, b)| b).collect();
-        let Some(entry) = self.tables.get_mut(source_table) else {
-            return Ok(Vec::new());
-        };
-        let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id, table_ord: entry.table_ord, read_mode: ReadMode::CdcOnly,
-            write_mode: entry.write_mode.clone(), drop_policy: self.drop_policy, ..Default::default()
-        };
-        let prog = TableSyncProgress {
-            phase: SyncPhase::LiveStreaming, split_cursor: None,
-            inflight_splits: Vec::new(), high_fence: None, committed_cursor: last_cur.clone(),
-        };
-        let mode = override_mode.unwrap_or_else(|| entry.write_mode.clone());
-        let res = commit_changelog_epoch(
-            &batches, &entry.sink_spec, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store, mode, prog, &cfg,
+        self.tables.insert(
+            source_spec.id.clone(),
+            RegisteredTableEntry {
+                table_ord: ord,
+                source_spec,
+                sink_spec,
+                write_mode,
+                needs_window1_abort: false,
+                sink,
+            },
         );
-        let sink_tbl = entry.sink.table_id().clone();
-        if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {
-            if let Some(c) = last_cur {
-                self.voq.mark_table_committed(source_table, c);
-            }
-        }
-        res.map(|(_, dlqs)| dlqs)
+        Ok(())
     }
 
-    pub fn step_cdc_round<S: MultiplexedCdcStream>(
-        &mut self,
-        cdc: &mut S,
-        max_events: usize,
-    ) -> Result<VoqRoundReport, ConnectorError> {
-        let mut rep = VoqRoundReport::default();
-        for _ in 0..max_events.max(1) {
-            let Some(ev) = cdc.next_event()? else { break };
-            self.voq.ingest_event(ev)?;
-            rep.cdc_events_ingested += 1;
-            if self.voq.has_pending_active_control() {
-                break;
-            }
-        }
-
-        let table_ids: Vec<TableId> = self.tables.keys().cloned().collect();
+    pub(crate) fn flush_active_tables(&mut self, rep: &mut VoqRoundReport) -> Result<bool, ConnectorError> {
+        let mut had_table_error = false;
+        let table_ids = self.all_registered_source_tables();
         for tid in table_ids {
             if !matches!(self.voq.table_state(&tid), Some(TableVoqState::ActiveInMemory)) {
                 continue;
             }
             if let Err(e) = self.drain_window2_pending_for_table(&tid) {
+                if self.bubble_transient_disconnects && is_transient_error(&e) {
+                    return Err(e);
+                }
+                had_table_error = true;
                 let msg = e.to_string();
                 if self.voq.record_table_error(&tid, &msg)? {
                     self.persist_quarantine(&tid, msg)?;
@@ -373,11 +276,76 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         }
                     }
                     Err(e) => {
-                        self.record_seg_err(&tid, e.to_string(), Some(backup), &mut rep)?;
+                        if self.bubble_transient_disconnects && is_transient_error(&e) {
+                            let in_w2 = self
+                                .tables
+                                .get(&tid)
+                                .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
+                            if !in_w2 {
+                                self.voq.requeue_segment_front(&tid, backup);
+                            }
+                            return Err(e);
+                        }
+                        had_table_error = true;
+                        let force_q = matches!(e, ConnectorError::PreflightRejected(_));
+                        self.record_seg_err(&tid, e.to_string(), Some(backup), force_q, rep)?;
                         break;
                     }
                 }
             }
+        }
+        Ok(had_table_error)
+    }
+
+    pub fn step_cdc_round<S: MultiplexedCdcStream + ?Sized>(
+        &mut self,
+        cdc: &mut S,
+        max_events: usize,
+    ) -> Result<VoqRoundReport, ConnectorError> {
+        let mut rep = VoqRoundReport::default();
+        if !self.voq.has_pending_spilled_commits() {
+            for _ in 0..max_events.max(1) {
+                let Some(ev) = cdc.next_event()? else { break };
+                self.voq.ingest_event(ev)?;
+                rep.cdc_events_ingested += 1;
+                if self.voq.has_pending_active_control() || self.voq.has_pending_spilled_commits() {
+                    break;
+                }
+            }
+        }
+
+        let mut had_error = self.flush_active_tables(&mut rep)?;
+        let chunk_budget = self.voq.config.max_txn_mem_bytes.max(1);
+        while !had_error && self.voq.has_pending_spilled_commits() {
+            let pumped = self.voq.pump_spilled_commits(chunk_budget)?;
+            had_error = self.flush_active_tables(&mut rep)?;
+            if pumped == 0 && !self.voq.has_pending_spilled_commits() {
+                break;
+            }
+        }
+
+        let spill_q: Vec<(TableId, String)> = self
+            .tables
+            .iter()
+            .filter_map(|(tid, en)| {
+                if let Some(TableVoqState::Quarantined { reason, .. }) = self.voq.table_state(tid) {
+                    let key = en.sink.table_id().canonical_key();
+                    let persisted = self
+                        .ckpt
+                        .state
+                        .table_progress
+                        .get(&key)
+                        .is_some_and(|p| matches!(p.phase, SyncPhase::Quarantined { .. }));
+                    if !persisted {
+                        return Some((tid.clone(), reason.clone()));
+                    }
+                }
+                None
+            })
+            .collect();
+        for (tid, reason) in spill_q {
+            self.persist_quarantine(&tid, reason)?;
+            rep.newly_quarantined.push(tid);
         }
 
         if let Some(min_cur) = self.voq.compute_global_min_cursor() {
@@ -388,9 +356,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 rep.acked_global_cursor = self.ckpt.state.global_min_cursor.clone();
             } else {
                 if self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur) {
-                    cdc.ack_cursor(&min_cur)?;
                     self.ckpt.state.global_min_cursor = Some(min_cur.clone());
                     self.ckpt_store.save(&self.ckpt)?;
+                    cdc.ack_cursor(&min_cur)?;
                 }
                 rep.acked_global_cursor = Some(min_cur);
             }

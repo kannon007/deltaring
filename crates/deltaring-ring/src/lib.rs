@@ -13,9 +13,12 @@ pub mod backpressure;
 pub mod barriers;
 pub mod builtins;
 pub mod checkpoint;
+pub mod checkpoint_gc;
 mod checkpoint_io;
 pub mod checkpoint_manifest;
+pub mod checkpoint_staged;
 pub mod executor;
+mod executor_catchup;
 mod export;
 pub mod fugue;
 pub mod operator;
@@ -36,9 +39,15 @@ pub use barriers::{
 pub use builtins::{CausalVwapCartridge, MinVolumeFilterCartridge};
 pub use checkpoint::{
     CheckpointCoordinator, CheckpointManifest, EpochFileMeta, GroupCheckpointMeta,
-    SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot, SkewHistoryEntry,
+    OperatorStateSchema, SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot,
+    SkewHistoryEntry,
 };
-pub use executor::{DeterministicRingRuntime, EpochBarrierMeta, EvalContext, OperatorCartridge};
+pub use checkpoint_gc::{validate_manifest_upgrade_compat, validate_operator_fingerprints};
+pub use checkpoint_staged::StagedRingEpoch;
+pub use executor::{
+    DeterministicRingRuntime, EpochBarrierMeta, EvalContext, OperatorCartridge,
+    DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
+};
 pub use fugue::{
     FugueMigrationCoordinator, ModeBEntry, TailFrame, VNodeMigrationPackage, VNodePartitionRouter,
     VNodeTailDelta,

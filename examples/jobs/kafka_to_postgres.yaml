@@ -1,0 +1,88 @@
+# Apache Kafka (TLS verify_full + SASL SCRAM-SHA-256) -> PostgreSQL (TLS + Prepared 2PC)
+# with Commercial C2 zero-copy cross-table privacy masking and fail-closed new-column guard.
+version: 1
+name: kafka_to_postgres
+pipeline_id: 103
+read_mode: cdc_only
+write_mode: upsert
+
+source:
+  kind: kafka
+  brokers:
+    - "kafka-1.internal:9093"
+    - "kafka-2.internal:9093"
+  topics:
+    - cdc.customers
+  client_id: deltaring-kafka-pg
+  group_id: deltaring_customers_cg
+  start_offset: earliest
+  read_committed: true
+  sasl_mechanism: scram_sha256
+  sasl_username: "${ENV:KAFKA_SASL_USER}"
+  sasl_password: "${ENV:KAFKA_SASL_PASSWORD}"
+  pk_columns:
+    - customer_id
+  format:
+    type: cdc_json
+    columns:
+      - name: customer_id
+        data_type: i64
+        nullable: false
+      - name: phone
+        data_type: utf8_view
+        nullable: true
+      - name: email
+        data_type: utf8_view
+        nullable: true
+      - name: national_id
+        data_type: utf8_view
+        nullable: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/kafka-ca.pem
+
+transform:
+  privacy:
+    key: "${ENV:PRIVACY_HMAC_KEY}"
+    default_domain: customers_v1
+    new_column_policy: mask_default
+    declared_columns:
+      "cdc.customers":
+        - customer_id
+        - phone
+        - email
+        - national_id
+    rules:
+      "cdc.customers":
+        - column: phone
+          kind: phone
+        - column: email
+          kind: email
+          hash_local: true
+        - column: national_id
+          kind: hmac_token
+          domain: pii_id
+          prefix: "tok_"
+          hex_len: 32
+
+sink:
+  kind: postgres
+  host: "${ENV:PG_SINK_HOST}"
+  port: 5432
+  user: "${ENV:PG_SINK_USER}"
+  password: "${ENV:PG_SINK_PASSWORD}"
+  database: warehouse
+  target_namespace: staging
+  table_name: customers_masked
+  commit_mode: prepared_2pc
+  require_exact_once: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/kafka_to_postgres
+  checkpoint_interval_ms: 1000
+
+observability:
+  metrics_bind: "127.0.0.1:9103"

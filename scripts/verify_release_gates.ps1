@@ -28,10 +28,27 @@ function Count-ProdLines([string]$Path) {
     return $lines.Count
 }
 
+function Assert-NoForbiddenDeps {
+    param(
+        [string]$Label,
+        [string[]]$CargoArgs,
+        [string]$ForbiddenPattern
+    )
+    $treeOut = & cargo @CargoArgs
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $hits = $treeOut | Select-String -Pattern $ForbiddenPattern
+    $count = ($hits | Measure-Object).Count
+    Write-Host "DEP_GUARD[$Label]=$count"
+    if ($count -gt 0) {
+        $hits | ForEach-Object { Write-Error "Forbidden dep in ${Label}: $_" }
+        exit 1
+    }
+}
+
 Push-Location $RepoRoot
 try {
-    # 1. Static Architecture Invariants
-    Invoke-Gate "Static Invariants (<=400L, 2 unsafe sites, 0 ring await/clock, DAG & edge tree)" {
+    # 1. Static Architecture & Dependency Invariants
+    Invoke-Gate "Static Invariants (<=400L, 2 unsafe sites, 0 ring await/clock, DAG & dep guards)" {
         $srcFiles = Get-ChildItem -Recurse -File -Filter "*.rs" crates, bins | Where-Object {
             $_.FullName -match '[\\/]src[\\/]'
         }
@@ -112,23 +129,42 @@ try {
             exit 1
         }
 
-        # Edge deltaringd --no-default-features forbidden dependency tree check
-        $edgeTree = cargo tree -p deltaringd --no-default-features --edges normal
+        # Global workspace --all-features forbidden dependency guard
+        $allTree = cargo tree --prefix none --workspace --all-features
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $edgeForbidden = $edgeTree | Select-String -Pattern 'deltaring-gateway|tokio |datafusion-|tonic |arrow-flight|deltaring-mongo-sidecar'
-        Write-Host "EDGE_FORBIDDEN_COUNT=$(($edgeForbidden | Measure-Object).Count)"
-        if (($edgeForbidden | Measure-Object).Count -gt 0) {
-            $edgeForbidden | ForEach-Object { Write-Error "Forbidden edge dep: $_" }
+        $forbiddenAll = $allTree | Select-String -Pattern '^(aws-lc-rs|aws-lc-sys|openssl-sys|rdkafka-sys|tonic|arrow-flight) '
+        Write-Host "FORBIDDEN_ALL=$(($forbiddenAll | Measure-Object).Count)"
+        if (($forbiddenAll | Measure-Object).Count -gt 0) {
+            $forbiddenAll | ForEach-Object { Write-Error "Forbidden workspace dep: $_" }
             exit 1
+        }
+
+        # Strict zero tokio/mongodb/tonic/arrow-flight normal-dep guard on core/connector/gateway & non-SQL daemon
+        $noTokioPattern = '^(tokio|mongodb|tonic|arrow-flight) '
+        foreach ($pkg in @("deltaring-core", "deltaring-ring", "deltaring-connector", "deltaring-connectors", "deltaring-gateway")) {
+            Assert-NoForbiddenDeps -Label "$pkg(normal)" `
+                -CargoArgs @("tree", "--prefix", "none", "-p", $pkg, "-e", "normal") `
+                -ForbiddenPattern $noTokioPattern
+        }
+        Assert-NoForbiddenDeps -Label "deltaringd(wasm-jit,callout)" `
+            -CargoArgs @("tree", "--prefix", "none", "-p", "deltaringd", "--no-default-features", "--features", "wasm-jit,callout", "-e", "normal") `
+            -ForbiddenPattern $noTokioPattern
+
+        # Strict zero mongodb/tonic/arrow-flight normal-dep guard on default full-speed binaries
+        $noMongoPattern = '^(mongodb|tonic|arrow-flight) '
+        foreach ($binPkg in @("deltaringd", "deltaring-cli")) {
+            Assert-NoForbiddenDeps -Label "$binPkg(default)" `
+                -CargoArgs @("tree", "--prefix", "none", "-p", $binPkg, "-e", "normal") `
+                -ForbiddenPattern $noMongoPattern
         }
         $global:LASTEXITCODE = 0
     }
 
-    # 2. Strict Clippy (Workspace All-Features + Edge No-Default-Features)
-    Invoke-Gate "Cargo Clippy (Workspace --all-features + Edge --no-default-features)" {
+    # 2. Strict Clippy (Workspace All-Features + Non-SQL Daemon Feature Set)
+    Invoke-Gate "Cargo Clippy (Workspace --all-features + deltaringd --no-default-features --features wasm-jit,callout)" {
         cargo clippy -j 2 --workspace --all-targets --all-features -- -D warnings
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cargo clippy -j 2 -p deltaringd --no-default-features --all-targets -- -D warnings
+        cargo clippy -j 2 -p deltaringd --no-default-features --features wasm-jit,callout --all-targets -- -D warnings
     }
 
     # 3. Full Workspace Unit & Tier-1 Integration Tests
@@ -136,36 +172,38 @@ try {
         cargo test -j 2 --workspace --all-features
     }
 
-    # 4. Release-Edge Binary Size Budget (< 25 MB deltaringd, < 10 MB mongo sidecar) + --self-check
-    Invoke-Gate "Release-Edge Binaries (<25 MB deltaringd + --self-check, <10 MB mongo-sidecar)" {
-        cargo build -j 2 -p deltaringd --profile release-edge --no-default-features
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        cargo build -j 2 -p deltaring-mongo-sidecar --profile release-edge
+    # 4. Unified Maximum-Speed Release Binaries (--profile release-max) + --self-check
+    Invoke-Gate "Release-Max Binaries (deltaringd + deltaring + deltaring-mongo-sidecar) & --self-check" {
+        cargo build -j 2 --profile release-max -p deltaringd -p deltaring-cli -p deltaring-mongo-sidecar
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         $exeSuffix = if ($IsWindows -or $env:OS -eq "Windows_NT") { ".exe" } else { "" }
-        $daemonBin = Join-Path $RepoRoot "target/release-edge/deltaringd$exeSuffix"
-        $mongoBin = Join-Path $RepoRoot "target/release-edge/deltaring-mongo-sidecar$exeSuffix"
+        $daemonBin = Join-Path $RepoRoot "target/release-max/deltaringd$exeSuffix"
+        $cliBin = Join-Path $RepoRoot "target/release-max/deltaring$exeSuffix"
+        $mongoBin = Join-Path $RepoRoot "target/release-max/deltaring-mongo-sidecar$exeSuffix"
+        foreach ($b in @($daemonBin, $cliBin, $mongoBin)) {
+            if (-not (Test-Path $b)) { throw "Missing release-max binary: $b" }
+        }
         $daemonBytes = (Get-Item $daemonBin).Length
+        $cliBytes = (Get-Item $cliBin).Length
         $mongoBytes = (Get-Item $mongoBin).Length
-        Write-Host ("EDGE_DELTARINGD_BYTES={0} ({1:N2} MB < 25 MB)" -f $daemonBytes, ($daemonBytes / 1MB))
-        Write-Host ("EDGE_MONGO_SIDECAR_BYTES={0} ({1:N2} MB < 10 MB)" -f $mongoBytes, ($mongoBytes / 1MB))
-        if ($daemonBytes -ge $Thresholds.max_edge_deltaringd_bytes) {
-            throw "deltaringd edge binary exceeded 25 MB red-line: $daemonBytes bytes"
-        }
-        if ($mongoBytes -ge $Thresholds.max_edge_mongo_sidecar_bytes) {
-            throw "deltaring-mongo-sidecar exceeded 10 MB budget: $mongoBytes bytes"
-        }
+        Write-Host ("RELEASE_MAX_DELTARINGD_BYTES={0} ({1:N2} MiB)" -f $daemonBytes, ($daemonBytes / 1MB))
+        Write-Host ("RELEASE_MAX_DELTARING_CLI_BYTES={0} ({1:N2} MiB)" -f $cliBytes, ($cliBytes / 1MB))
+        Write-Host ("RELEASE_MAX_MONGO_SIDECAR_BYTES={0} ({1:N2} MiB)" -f $mongoBytes, ($mongoBytes / 1MB))
+
         $scOut = & $daemonBin --self-check
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Write-Host "SELF_CHECK: $scOut"
         if ($scOut -notmatch 'FrameEnvelope=64B' -or $scOut -notmatch 'phase4_ok=true') {
             throw "Unexpected --self-check output: $scOut"
         }
+        $verOut = & $cliBin --version
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Write-Host "CLI_VERSION: $verOut"
         $global:LASTEXITCODE = 0
     }
 
-    # 5. T5 Release Benchmarks & Regression Floors
+    # 5. T5 Release Benchmarks & Speed Regression Floors
     if (-not $SkipBenches) {
         Invoke-Gate "T5 Release Benchmarks (phase0_gates + connector_stage2_bench)" {
             $tol = [double]$Thresholds.regression_tolerance_factor
@@ -239,7 +277,7 @@ try {
         & (Join-Path $PSScriptRoot "run_all_local_real_tests.ps1") @splat
     }
 
-    Write-Host "`n[RELEASE GATES PASSED] All static, clippy, edge, T5 bench, T4 endurance & E2E gates green!" -ForegroundColor Green
+    Write-Host "`n[RELEASE GATES PASSED] All static, clippy, release-max, T5 bench, T4 endurance & E2E gates green!" -ForegroundColor Green
 } finally {
     Pop-Location
 }

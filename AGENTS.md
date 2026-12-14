@@ -1,6 +1,6 @@
 # AGENTS.md — DeltaRing Architecture & Contributor Guide
 
-> **DeltaRing** is a single-binary, zero-serialization, streaming + batch incremental sync and stateful compute microkernel built on Safe Rust, Apache Arrow (`60.2`), and DBSP $\mathbb{Z}$-set algebra (`deltaringd` + `deltaring`).
+> **DeltaRing** is a full-speed, zero-serialization, streaming + batch incremental sync and stateful compute microkernel built on Safe Rust, Apache Arrow (`60.2`), and DBSP $\mathbb{Z}$-set algebra (`deltaring`, `deltaringd`, and `deltaring-mongo-sidecar`).
 
 ---
 
@@ -26,27 +26,29 @@
 2. **Zero-SerDe Hot Path & Single Locked Arrow Stack**:
    - `FrameEnvelope` is compile-time asserted to exact `64 Bytes` (`#[repr(C, align(64))]`, zero implicit tail padding); variable-length strings and bytes use Arrow `StringViewArray` / `BinaryViewArray`.
    - Root `Cargo.toml` `[workspace.dependencies]` locks **one single version** of `arrow-*`, `parquet`, `datafusion-*`, and `object_store`. Always verify zero core columnar version splits with `cargo tree -d --workspace --all-features`.
+   - Workspace `--all-features` must stay strictly free of `aws-lc-rs`, `aws-lc-sys`, `openssl-sys`, `rdkafka-sys`, `tonic`, and `arrow-flight`. All TLS/HTTPS uses pure-Rust `rustls` (`ring` backend) + pooled sync `ureq`; official `mongodb = "=3.6.0"` is strictly isolated inside `bins/deltaring-mongo-sidecar`.
 
 3. **Five-Term Iron Ledger Conservation & 1-Bit DLQ Bypass**:
    - Per-row parse failures, numeric overflows, or invalid dates must never return a batch-killing `Err` or silently drop rows. Isolate dirty rows via `1-bit dlq_mask` to the dead-letter bus and verify exact conservation on every `EpochBarrier`:
      `source_rows + synthesized_rows == sink_committed_rows + filtered_rows + aux_dlq_rows`.
 
 4. **Strict Modularity, Layered DAG & 2-Point `unsafe` Isolation**:
-   - **File Size Budget**: Target `<= 400` production lines per `.rs` file (hard cap `700` lines excluding `#[cfg(test)]`).
+   - **File Size Budget**: Target `<= 400` production lines per `.rs` file (hard cap `700` lines excluding `#[cfg(test)]`; `verify_release_gates.ps1` enforces `OVER_400_COUNT=0`).
    - **One-Way Dependency DAG**:
      `deltaring-core (L0) <- deltaring-state / deltaring-ring (L1) <- deltaring-plan / deltaring-wasm / deltaring-connector / deltaring-connectors / deltaring-gateway (L2) <- bins/* (L3)`.
-     `deltaring-core` and `deltaring-connector` must stay free of `tokio` and concrete database wire protocols.
+     `deltaring-core`, `deltaring-ring`, `deltaring-connector`, `deltaring-connectors`, `deltaring-gateway`, and `deltaringd --no-default-features --features wasm-jit,callout` must stay strictly free of `tokio`, `mongodb`, `tonic`, and `arrow-flight`; default `deltaringd` & `deltaring-cli` stay strictly free of `mongodb`, `tonic`, and `arrow-flight`.
    - **`unsafe` Policy**: `#![forbid(unsafe_code)]` is mandatory across `deltaring-core`, `deltaring-ring`, `deltaring-plan`, `deltaring-connector`, `deltaring-connectors`, `deltaring-gateway`, and `bins/*`. Controlled `unsafe` is permitted only inside the two isolated `<= 150`-line modules (`crates/deltaring-state/src/prefetch.rs` and `crates/deltaring-wasm/src/ffi_guard.rs`), each with `// SAFETY:` proofs and unit tests.
 
 5. **Causal Truncation & Bounded External Callouts**:
    - Vectorized `AS OF JOIN`, event-time windows, and factor backfills must strictly enforce `t_right <= t_left` with zero lookahead leakage.
-   - `AsyncBatchOperator` must enforce bounded concurrency, timeout degradation to `dlq_mask`, and hard session call quotas.
+   - `AsyncBatchOperator` and synchronous `http_callout` must enforce bounded concurrency, timeout degradation to `dlq_mask`, and hard session call quotas.
 
 ---
 
-## 3. Cross-Platform Parity & Zero Plaintext Credentials
+## 3. Speed-First Release Profile, Cross-Platform Parity & Zero Plaintext Credentials
 
-1. Platform-specific features (`tikv-jemallocator`, CPU pinning, prefetch intrinsics) must compile cleanly behind `#[cfg(...)]` with safe fallbacks so both Linux and Windows pass:
-   - `cargo test --workspace`
+1. Production binaries (`deltaring`, `deltaringd`, `deltaring-mongo-sidecar`) are built with `--profile release-max` (`opt-level=3`, `lto="fat"`, `codegen-units=1`, `panic="abort"`, `strip="symbols"`) prioritizing runtime throughput over artificial binary-size caps, with Linux default `tikv-jemallocator` behind `#[cfg(all(target_os = "linux", feature = "jemalloc"))]`.
+2. Platform-specific features (`tikv-jemallocator`, CPU pinning, prefetch intrinsics) must compile cleanly behind `#[cfg(...)]` with safe fallbacks so both Linux and Windows pass:
+   - `cargo test --workspace --all-features`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-2. Never commit passwords, API tokens, private keys, or hardcoded local user directory paths in code, tests, or documentation. Use `.env` (gitignored) or runtime-generated ephemeral test tokens only.
+3. Never commit passwords, API tokens, private keys, or hardcoded local user directory paths in code, tests, or documentation. Use `${ENV:VAR}`, `.env` (gitignored), or runtime-generated ephemeral test tokens only.

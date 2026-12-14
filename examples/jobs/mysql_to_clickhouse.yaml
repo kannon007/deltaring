@@ -1,0 +1,53 @@
+# MySQL 8.0 GTID (TLS verify_full) -> ClickHouse 24+ HTTPS CollapsingMergeTree (zero-HashMap Z-set Sign).
+# Provide all ${ENV:...} values via /etc/deltaring/mysql_to_clickhouse.env or shell environment.
+version: 1
+name: mysql_to_clickhouse
+pipeline_id: 102
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: mysql
+  host: "${ENV:MYSQL_HOST}"
+  port: 3306
+  user: "${ENV:MYSQL_USER}"
+  password: "${ENV:MYSQL_PASSWORD}"
+  database: "${ENV:MYSQL_DATABASE}"
+  server_id: 20401
+  use_gtid: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/mysql-ca.pem
+
+tables:
+  include:
+    - shop.orders
+    - shop.payments
+
+sink:
+  kind: clickhouse
+  endpoints:
+    - "https://ch-node1.internal:8443"
+    - "https://ch-node2.internal:8443"
+  database: analytics
+  user: "${ENV:CH_USER}"
+  password: "${ENV:CH_PASSWORD}"
+  engine: collapsing_merge_tree
+  sign_column: sign
+  order_by:
+    - order_id
+  non_replicated_deduplication_window: 1000
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/ch-ca.pem
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/mysql_to_clickhouse
+  checkpoint_interval_ms: 1000
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+
+observability:
+  metrics_bind: "127.0.0.1:9102"

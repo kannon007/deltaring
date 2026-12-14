@@ -1,0 +1,61 @@
+# MongoDB 7 (Official driver isolated in deltaring-mongo-sidecar + TLS) -> Apache Iceberg v2.
+# Uses local warehouse path by default; replace sink.path with sink.s3 (https://) for cloud object storage.
+version: 1
+name: mongo_to_iceberg
+pipeline_id: 104
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: mongodb
+  host: "${ENV:MONGO_HOST}"
+  port: 27017
+  user: "${ENV:MONGO_USER}"
+  password: "${ENV:MONGO_PASSWORD}"
+  auth_source: admin
+  database: commerce
+  schema_mode: controlled_flatten
+  max_expanded_columns: 128
+  full_document_update_lookup: true
+  sidecar_bin: /usr/local/bin/deltaring-mongo-sidecar
+  sidecar_limits:
+    rpc_timeout_ms: 30000
+    max_frame_bytes: 67108864
+    max_memory_mb: 512
+    max_respawns: 5
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/mongo-ca.pem
+
+tables:
+  include:
+    - commerce.orders
+    - commerce.inventory
+
+sink:
+  kind: iceberg
+  path: /var/lib/deltaring/warehouse/mongo_iceberg
+  target_namespace: mongo_lake
+  # For S3 HTTPS object storage, remove `path` above and uncomment:
+  # s3:
+  #   endpoint: "https://s3.us-east-1.amazonaws.com"
+  #   bucket: "${ENV:ICEBERG_S3_BUCKET}"
+  #   prefix: warehouse/mongo
+  #   region: us-east-1
+  #   access_key: "${ENV:AWS_ACCESS_KEY_ID}"
+  #   secret_key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+  #   tls:
+  #     mode: verify_full
+
+compact:
+  auto_trigger_small_files: 32
+  target_file_mb: 128
+  keep_snapshots: 5
+  gc_orphans: true
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/mongo_to_iceberg
+  checkpoint_interval_ms: 2000
+
+observability:
+  metrics_bind: "127.0.0.1:9104"

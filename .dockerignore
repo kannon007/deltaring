@@ -1,0 +1,17 @@
+.git
+.gitignore
+.github
+target
+scratch
+data
+docs
+scripts
+deploy
+examples
+.env
+.env.*
+*.log
+*.pdb
+.vscode
+.idea
+rust-toolchain.toml

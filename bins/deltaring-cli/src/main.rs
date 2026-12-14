@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alloc;
 mod cli;
 mod cli_ops;
 mod compact_cmd;

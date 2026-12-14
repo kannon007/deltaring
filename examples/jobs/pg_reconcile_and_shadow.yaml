@@ -1,0 +1,75 @@
+# PostgreSQL 16 (TLS) -> PostgreSQL 16 (TLS) with:
+# - Stateful SQL projection/filter transform
+# - P4 HTTPS micro-batch risk scoring callout (with L0 deterministic replay cache for C3 shadow-diff)
+# - C1 65,536-VNode homomorphic fingerprint reconciliation & fixed-point checksums
+version: 1
+name: pg_reconcile_and_shadow
+pipeline_id: 105
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: "${ENV:PG_SRC_HOST}"
+  port: 5432
+  user: "${ENV:PG_SRC_USER}"
+  password: "${ENV:PG_SRC_PASSWORD}"
+  database: core_ledger
+  slot_name: deltaring_ledger_slot
+  publication: ledger_pub
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+tables:
+  include:
+    - public.trades
+
+transform:
+  table: public.trades
+  sql: "SELECT trade_id, symbol, price, volume, price * volume AS notional FROM trades WHERE volume > 0.0"
+  callout:
+    url: "https://risk-api.internal/v1/score"
+    input_columns:
+      - symbol
+      - notional
+    output_column: risk_score
+    output_type: float64
+    batch_size: 64
+    max_in_flight_batches: 4
+    batch_timeout_ms: 3000
+    max_session_calls: 10000
+    max_session_items: 500000
+    degrade_policy: mark_dlq
+    auth_header: "${ENV:RISK_API_AUTH_HEADER}"
+    response_field: values
+    tls:
+      mode: verify_full
+      ca_cert_path: /etc/deltaring/certs/risk-ca.pem
+
+sink:
+  kind: postgres
+  host: "${ENV:PG_DST_HOST}"
+  port: 5432
+  user: "${ENV:PG_DST_USER}"
+  password: "${ENV:PG_DST_PASSWORD}"
+  database: reporting_ledger
+  target_namespace: public
+  commit_mode: single_txn_ledger
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+reconcile:
+  track_fingerprints: true
+  vnode_buckets: 65536
+  key_tracked_fingerprints: true
+  checksum_columns:
+    - notional
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/pg_reconcile_and_shadow
+  checkpoint_interval_ms: 1000
+
+observability:
+  metrics_bind: "127.0.0.1:9105"

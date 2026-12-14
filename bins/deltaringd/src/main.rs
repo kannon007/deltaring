@@ -1,6 +1,7 @@
 //! L3 Single-Job Zero-Downtime Microkernel Daemon (`deltaringd`).
 //!
-//! Default/edge builds stay strictly free of `tokio`, `datafusion-*`, and `deltaring-gateway` (`< 25 MB`).
+//! Full-speed default build ships `sql-compiler`, `wasm-jit`, `callout`, and Linux `jemalloc`;
+//! minimal `--no-default-features --features wasm-jit,callout` stays free of `tokio` and `datafusion-*`.
 
 #![forbid(unsafe_code)]
 

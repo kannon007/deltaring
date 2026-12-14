@@ -1,0 +1,82 @@
+# PostgreSQL 16 (TLS verify_full) -> Apache Iceberg v2 on S3 HTTPS with auto small-file compaction.
+# Provide all ${ENV:...} values via /etc/deltaring/pg_to_iceberg_tls.env or shell environment.
+version: 1
+name: pg_to_iceberg_tls
+pipeline_id: 101
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: "${ENV:PG_HOST}"
+  port: 5432
+  user: "${ENV:PG_USER}"
+  password: "${ENV:PG_PASSWORD}"
+  database: "${ENV:PG_DATABASE}"
+  slot_name: deltaring_orders_slot
+  publication: orders_pub
+  create_slot: false
+  streaming_v2: true
+  fold_partitioned_tables: true
+  heartbeat_interval_ms: 30000
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+tables:
+  namespaces:
+    - public
+  include:
+    - public.orders
+    - public.order_items
+  exclude:
+    - public.*_tmp
+
+sink:
+  kind: iceberg
+  s3:
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    bucket: "${ENV:ICEBERG_S3_BUCKET}"
+    prefix: warehouse/orders
+    region: us-east-1
+    access_key: "${ENV:AWS_ACCESS_KEY_ID}"
+    secret_key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+    tls:
+      mode: verify_full
+  partition_by:
+    - column: created_at
+      transform: day
+  target_namespace: lake
+
+compact:
+  auto_trigger_small_files: 64
+  target_file_mb: 128
+  small_file_mb: 32
+  min_input_files: 4
+  keep_snapshots: 5
+  gc_orphans: true
+  orphan_min_age_ms: 86400000
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/pg_to_iceberg_tls
+  checkpoint_interval_ms: 2000
+  retention:
+    retain_checkpoints: 5
+    gc_orphan_staging_tables: true
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 10000
+  max_txn_mem_bytes: 67108864
+  resource_guard:
+    max_rss_bytes: 4294967296
+    min_free_disk_bytes: 536870912
+
+observability:
+  metrics_bind: "127.0.0.1:9101"
+  webhook_url: "https://alerts.example.internal/hooks/deltaring"
+  webhook_auth_header: "${ENV:ALERT_WEBHOOK_AUTH}"
+  webhook_dlq_threshold: 100
+  webhook_lag_ms_threshold: 30000
+  tls:
+    mode: verify_full

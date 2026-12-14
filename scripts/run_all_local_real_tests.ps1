@@ -55,12 +55,14 @@ try {
     Invoke-Step "Real On-Disk LocalFileSystem SlateDbStateStore Recovery" {
         cargo test -p deltaring-state --all-features --test real_slatedb_local_fs_recovery -- --nocapture
     }
-    Invoke-Step "Real ADBC + HTTP/1.1 StarRocks 2PC + HTTP AsyncBatch + TCP Blackhole Timeouts + Stream Format Codecs" {
+    Invoke-Step "Real ADBC + HTTP/1.1 StarRocks 2PC + HTTP AsyncBatch + TCP Blackhole Timeouts + Stream Format Codecs + Real TLS E2E" {
         cargo test -p deltaring-connectors --all-features --test real_adbc_starrocks_async_http -- --nocapture
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test -p deltaring-connectors --all-features --test real_tcp_blackhole_timeouts -- --nocapture
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test -p deltaring-connectors --all-features --test real_stream_formats_codecs -- --nocapture
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test -p deltaring-connectors --all-features --test real_tls_e2e -- --nocapture
     }
     Invoke-Step "Deterministic Parser Fuzz Resilience (deltaring-connectors, deltaring-gateway & deltaring-plan)" {
         cargo test -p deltaring-connectors --all-features --test parser_fuzz_resilience -- --nocapture
@@ -69,12 +71,14 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test -p deltaring-plan --all-features --test parser_fuzz_resilience -- --nocapture
     }
-    Invoke-Step "Real OS Subprocess deltaringd CLI, Self-Check & Single-Job Run/Recovery E2E" {
+    Invoke-Step "Real OS Subprocess deltaringd CLI, Self-Check, Single-Job Run/Recovery & Examples YAML Validation" {
         cargo test -p deltaringd --all-features --test real_deltaringd_e2e -- --nocapture
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test -p deltaringd --all-features --test real_deltaringd_run_e2e -- --nocapture
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         cargo test -p deltaring-cli --all-features --test real_deltaring_cli_run_compile_e2e -- --nocapture
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test -p deltaring-cli --all-features --test examples_yaml_validate -- --nocapture
     }
     Invoke-Step "Real M1-Full Core & Commercial C1 E2E (dry-run/diff, B2 parallel/retry/recover, DLQ Parquet, Obs/Doctor/Sidecar, C1 Reconcile/Repair)" {
         cargo test -p deltaring-cli --all-features --test real_cli_dry_run_and_diff_e2e -- --nocapture
@@ -164,10 +168,10 @@ try {
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo test -p deltaring-connectors --all-features --test real_kafka_source_sink_e2e -- --ignored --nocapture --test-threads=1
         }
-        Invoke-Step "Real MongoDB 7 Standalone Sidecar SCRAM-SHA-256, Mixed _id Splits, _overflow_json, Change Streams Respawn & C1 Repair (mongo:7 tmpfs)" {
+        Invoke-Step "Real MongoDB 7 Standalone Official-Driver Sidecar (SCRAM-SHA-256, Mixed _id Splits, _overflow_json, Change Streams, --doctor & C1 Repair, mongo:7 tmpfs)" {
             cargo build -p deltaring-mongo-sidecar
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cargo test -p deltaring-connectors --all-features --test real_mongo7_sidecar_e2e -- --ignored --nocapture --test-threads=1
+            cargo test -p deltaring-mongo-sidecar --all-features --test real_mongo7_sidecar_e2e -- --ignored --nocapture --test-threads=1
         }
     }
 

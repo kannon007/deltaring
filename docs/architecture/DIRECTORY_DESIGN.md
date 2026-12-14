@@ -1,6 +1,6 @@
 # DeltaRing — 工程目录架构、依赖 DAG 与安全边界规范
 
-> **设计原则**：采用严格的 **Rust 微内核单向无环分层（Layered DAG）** 与单作业进程运行模型（`deltaring run <job.yaml|job.pb>`），确保任何外部贡献者都能在 3 分钟内摸清全部职责边界。
+> **设计原则**：采用严格的 **Rust 微内核单向无环分层（Layered DAG）**、速度优先统一构建（`--profile release-max`）与单作业进程运行模型（`deltaring run <job.yaml|job.pb>`），确保任何外部贡献者都能在 3 分钟内摸清全部职责边界。
 
 ---
 
@@ -8,11 +8,13 @@
 
 ```text
 deltaring/
-├── .github/workflows/ci.yml        # GitHub Actions 跨平台 CI（Ubuntu + Windows，含边缘 < 25 MiB 体积与自检）
+├── .github/workflows/ci.yml        # GitHub Actions 跨平台 CI（Ubuntu + Windows，含依赖守卫、Clippy、全测与 release-max 自检）
+├── Dockerfile / .dockerignore      # 多阶段 Debian 精简镜像（--profile release-max、可选 TARGET_CPU、非 root 与 CA 证书）
+├── deploy/systemd/deltaring@.service # 生产加固 systemd 单作业模板（SIGTERM 停机排空 + SIGHUP 热重载）
 ├── LICENSE                         # Apache-2.0 开源许可证
 ├── README.md / README.zh-CN.md     # 中英文项目概览、单作业快速上手与全量 CLI 手册
 ├── AGENTS.md / CLAUDE.md           # AI 与贡献者最高架构不变量规范
-├── Cargo.toml / rust-toolchain.toml# Workspace 唯一锁版本与 <25 MB release-edge 裁剪 Profile
+├── Cargo.toml / rust-toolchain.toml# Workspace 唯一锁版本与 [profile.release-max] 速度优先发布配置
 ├── proto/
 │   └── deltaring_plan.proto        # 物理拓扑 PipelineTopology 与 b"DRJ1" CompiledJob 协议
 ├── crates/
@@ -22,26 +24,27 @@ deltaring/
 │   ├── deltaring-ring/             # [L1 调度层] rtrb SPSC、纯同步绑核执行器(受检排空+256条账本封顶)、checkpoint_staged(两步暂存发布)、checkpoint_gc、
 │   │                               #             ALP/ByteStreamSplit 导出、75%/88% 背压、skew_combiner、fugue 状态机
 │   ├── deltaring-plan/             # [L2 编译层] ANSI SELECT 有状态 SQL 编译器(INNER/LEFT/AS OF/TUMBLE/HOP/ROW_NUMBER + DlqSafeExpr)、Protobuf 装配、
-│   │                               #             一键 Eject、stdlib_sync/(含 State TTL 与 SIDE_RCNT)、stdlib_quant/、privacy_mask(C2 跨表脱敏)
+│   │                               #             一键 Eject、stdlib_sync/(含 State TTL 与 SIDE_RCNT)、stdlib_quant/、privacy_mask(硬件加速 C2 跨表脱敏)
 │   ├── deltaring-wasm/             # [L2 沙箱层] Wasmtime 5ms 热挂载宿主：ffi_guard.rs(<=150 行唯一 unsafe) + #![forbid(unsafe_code)] 的 ABI v1/v2(多列+每瓦片 reset_arena)
-│   ├── deltaring-connector/        # [L2 连接器底座] 零具体数据库协议：model/cursor/source_api/sink_api、VoqCoordinator(PART_SCRATCH+因果FIFO)、lowering、
-│   │                               #                 fingerprint(65,536桶)、schema_planner + new_column_guard(C2)、dblog/、bridges/(ADBC隔离+Sidecar)、
-│   │                               #                 job/(零依赖严格YAML1.2+脱敏+status.json)、runner/(JobRunner/split_pool/backfill_bg/retry/recover/dlq_store/reconcile/shadow_diff/resource_guard)
-│   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离：auth_crypto/scram/tcp_util/http_sync/http_callout(P4)、formats/(5类流编解码)、
-│   │                               #                 postgres/(SCRAM/MD5+ctid分页+pgoutput v2+COPY BINARY 2PC)、mysql/(GTID/MariaDB/Zstd Binlog/XA)、
-│   │                               #                 kafka/(纯Rust线协议+SASL+压缩+事务)、lakehouse/(Iceberg v2/REST/S3 SigV4/隐藏分区/Parquet-CSV/C4合并)、
-│   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(ArrowStream+CollapsingMergeTree Z-set)、mongodb/(OP_MSG+BID Decimal128)、dialects/(Oracle/MSSQL)
-│   └── deltaring-gateway/          # [L2 外呼与可选协议层] 默认仅构建纯同步 async_batch/(3-Pass微批执行器+L0录播缓存+预算封顶)；pgwire_srv/flight_mesh 收敛在 legacy-pgwire/flight 可选特性
+│   ├── deltaring-connector/        # [L2 连接器底座] 零具体数据库协议：model/cursor/source_api/sink_api、VoqCoordinator(PART_SCRATCH+因果FIFO)、lowering(+lowering_compact)、
+│   │                               #                 fingerprint(65,536桶位掩码快路径)、schema_planner + new_column_guard(C2)、dblog/、bridges/(ADBC隔离+Sidecar)、
+│   │                               #                 job/(yaml-rust2严格YAML1.2 + TlsConfigSpec + 共享ureq连接池http_agent + 脱敏 + status.json)、runner/
+│   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离：tls_transport(rustls+64KiB BufReader)、硬件加速 auth_crypto/scram、http_sync/http_callout(ureq)、
+│   │                               #                 formats/(5类流编解码)、postgres/(TLS+列式解码+pgoutput v2+COPY BINARY 2PC)、mysql/(TLS+GTID/Zstd/XA)、
+│   │                               #                 kafka/(纯Rust线协议+TLS+SASL+压缩+事务)、lakehouse/(Iceberg v2/REST/HTTPS S3并发上传/隐藏分区/C4合并)、
+│   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(合批ArrowStream+CollapsingMergeTree)、dialects/(Oracle/MSSQL)
+│   └── deltaring-gateway/          # [L2 外呼内核层] 专注 async_batch/(3-Pass微批执行器+L0录播缓存+预算封顶；已彻底删除 pgwire_srv 与 flight_mesh 死代码)
 ├── bins/
-│   ├── deltaringd/                 # [L3 单作业执行器] `deltaringd run <job.yaml|job.pb>`（批完 exit(0)，流前台运行+SIGTERM/SIGHUP；--no-default-features 零 tokio/datafusion/gateway 且 < 25 MB）
-│   ├── deltaring-cli/              # [L3 完整工具链] `deltaring run/dry-run/diff/status/doctor/recover-table/dlq/reconcile/compact/shadow-diff/compile/inspect/eject/validate-wasm`
-│   └── deltaring-mongo-sidecar/    # [L3 独立 Sidecar] 纯 Safe Rust MongoDB 进程外 Worker（OP_MSG + SCRAM-SHA-256 + Change Streams + bulkWrite）
+│   ├── deltaringd/                 # [L3 单作业执行器] `deltaringd run <job.yaml|job.pb>`（全功能默认+Linux jemalloc；--no-default-features --features wasm-jit,callout 零 tokio）
+│   ├── deltaring-cli/              # [L3 完整工具链] `deltaring run/dry-run/diff/status/doctor/recover-table/dlq/reconcile/compact/shadow-diff/compile/inspect/eject/validate-wasm`（含 alloc.rs Linux jemalloc）
+│   └── deltaring-mongo-sidecar/    # [L3 独立 Sidecar] 基于官方 `mongodb = "=3.6.0"` + `bson 3.1` 的进程外 MongoDB Worker（TLS + Change Streams + bulkWrite + `--doctor` JSON 探针）
 ├── examples/
+│   ├── jobs/                       # 5 套经 `examples_yaml_validate` 自动校验的生产模板（PG->Iceberg TLS、MySQL->CH、Kafka->PG 脱敏、Mongo->Iceberg、PG 对账+外呼）
 │   └── wasm-guest-v2/              # Wasm 多列 ABI v2 极简 Rust 客户机示例模板
 ├── scripts/
-│   ├── verify_release_gates.ps1    # 全自动发版门禁（静态红线、Clippy、边缘体积、T4 长稳、T5 基准与 6 大真容器）
-│   ├── release_gate_thresholds.json# 性能与体积防退化阈值
-│   └── run_all_local_real_tests.ps1# 本地全量真实测试与 `--tmpfs` 容器清理入口
+│   ├── verify_release_gates.ps1    # 全自动发版门禁（静态红线、依赖守卫、Clippy、全测、release-max 三二进制自检、T4 长稳、T5 基准与 6 大真容器）
+│   ├── release_gate_thresholds.json# 性能与静态指标防退化阈值
+│   └── run_all_local_real_tests.ps1# 本地全量真实测试（含 real_tls_e2e、examples_yaml_validate、Mongo Sidecar 与 `--tmpfs` 容器清理）
 └── docs/                           # [单一事实源 SSOT] 架构规范、产品成熟度清单、Sidecar 协议与真实集成测试台账
 ```
 
@@ -58,11 +61,11 @@ flowchart TD
     CLI --> GW["deltaring-gateway (L2)"]
     CLI --> CORE["deltaring-core (L0)"]
 
-    SIDE["bins/deltaring-mongo-sidecar (L3)"] --> CONNS["deltaring-connectors (L2)"]
-    SIDE --> CONN["deltaring-connector (L2)"]
+    SIDE["bins/deltaring-mongo-sidecar (L3 · mongodb 3.6.0)"] --> CONN["deltaring-connector (L2)"]
+    SIDE --> CORE
 
     DAEMON --> PLAN
-    DAEMON --> CONNS
+    DAEMON --> CONNS["deltaring-connectors (L2)"]
     DAEMON --> CONN
     DAEMON -. "optional: callout" .-> GW
     DAEMON --> WASM["deltaring-wasm (L2)"]
@@ -98,24 +101,28 @@ flowchart TD
     STATE --> CORE
 ```
 
-### 硬性边界禁令
+### 硬性边界与依赖守卫清单
 1. **`deltaring-core` 零 I/O、零异步禁令**：仅含内存帧、列存校验与代数原语；原子文件写与父目录 `fsync` 归口 `deltaring-state::fs_atomic`。
 2. **`deltaring-ring` 核内零 `.await` / 零物理墙钟禁令**：绑核计算线程仅消费 `FrameEnvelope.watermark_ts` 逻辑事件时间。
-3. **单一底座锁死与禁令清单**：全 Workspace 唯一锁定 `arrow-*` / `parquet = 60.2`、`datafusion-* = 56.0.0`、`object_store = 0.14.2`、`fjall = 2.11.2`、`slatedb = 0.18.1`、`foyer = 0.22`、`wasmtime = 34.0.2`、`adbc_core = 0.25`、`prost / prost-types = 0.14`、`tonic = 0.14.9`（禁 `tls-*`）、`socket2 = 0.6`、`snap = 1.1`、`zstd = 0.14`、`lz4_flex = 0.14`；**永久禁止** `iceberg`、`apache-avro`、`rdkafka`、`pgwire`、`serde_yaml`、`reqwest`、`hyper`、`openssl`、`rustls`、`native-tls`、`aws-lc-rs`。`cargo tree -d --workspace --all-features` 保持核心栈零版本分裂。
+3. **单一底座锁死与永久禁用依赖**：
+   - 全 Workspace 唯一锁定 `arrow-*` / `parquet = 60.2`、`datafusion-* = 56.0.0`、`object_store = 0.14.2`（`CORE_SPLITS=0`），`fjall = 2.11.2`、`slatedb = 0.18.1`、`foyer = 0.22`、`wasmtime = 34.0.2`、`adbc_core = 0.25`、`prost / prost-types = 0.14`；
+   - 统一纯 Rust TLS/HTTP 与加速基础库：`rustls = 0.23`（仅 `ring` 后端）、`ureq = 3.6`（`rustls-no-provider` + `rustls-webpki-roots`，禁 `gzip`）、`sha2`/`sha1`/`md-5`/`hmac`/`pbkdf2`/`rsa`/`subtle`/`crc32c`/`crc32fast`、`yaml-rust2 = 0.13`；
+   - **全仓 `--all-features` 永久禁止**：`aws-lc-rs`、`aws-lc-sys`、`openssl-sys`、`rdkafka-sys`、`tonic`、`arrow-flight`、`iceberg`、`apache-avro`、`pgwire`、`serde_yaml`、`reqwest`、`hyper`；
+   - **严格进程与 Crate 隔离**：`deltaring-core`、`deltaring-ring`、`deltaring-connector`、`deltaring-connectors`、`deltaring-gateway` 与 `deltaringd --no-default-features --features wasm-jit,callout` 的普通依赖树保持 **0 `tokio`/`mongodb`/`tonic`/`arrow-flight`**；默认 `deltaringd` 与 `deltaring-cli` 保持 **0 `mongodb`/`tonic`/`arrow-flight`**（官方 `mongodb = "=3.6.0"` + `bson 3.1` 仅存在于 `bins/deltaring-mongo-sidecar`）。
 
-### Feature 裁剪与边缘体积隔离矩阵
+### Feature 与构建隔离矩阵
 
 | Crate / Bin | Default Features | Opt-in Features | 架构隔离目的 |
 | :--- | :--- | :--- | :--- |
 | `deltaring-state` | `["mode-b-fjall"]` | `cloud-slatedb` (`slatedb`, `foyer`, `object_store`, `tokio`) | 默认纯同步嵌入式 `fjall` 零 `tokio`；云对象存储后端隔离在可选特性内 |
-| `deltaring-plan` | `["df-bridge"]` | `sql-compiler` (`datafusion-sql`, `datafusion-optimizer`)、`wasm`、`wasm-jit` | `bins/deltaringd` 边缘态零 `datafusion-*` |
+| `deltaring-plan` | `["df-bridge"]` | `sql-compiler` (`datafusion-sql`, `datafusion-optimizer`)、`wasm`、`wasm-jit` | SQL 编译器可按需启停；无 `sql-compiler` 时保持零 `tokio` |
 | `deltaring-wasm` | `["jit"]` | `jit` (`wasmtime/cranelift`, `wasmtime/wat`) | `--no-default-features` 剥离 Cranelift/WAT，回退轻量原生 AOT 运行时 |
-| `deltaring-connector` | `[]` | 无（纯同步底座，零 `tokio`、零具体 DB 协议） | 收口单作业模型、VOQ、三路下降、同态指纹、死信仓、对账修复与影子沙盒 |
-| `deltaring-connectors` | `["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]` | `lakehouse-cloud` (`lakehouse`, `dep:object_store`, `dep:tokio`) | 插件按需编译，默认零 `tokio`；纯同步 S3 SigV4 与 REST Catalog 不依赖异步栈 |
-| `deltaring-gateway` | `[]` | `async-callout`、`legacy-pgwire`、`pg-server`、`flight` | 默认仅编译纯同步 `async_batch`（L0 录播缓存 + 3-Pass 微批执行器），零 `tokio` |
-| `bins/deltaringd` | `["wasm-jit", "callout"]` | `wasm`、`wasm-jit`、`callout`、`sql-compiler`、`lakehouse-cloud`、`jemalloc`（仅 Linux） | `--no-default-features`（`release-edge`）零 `tokio` / 零 `datafusion-*` / 零 `deltaring-gateway`，实测 **`19.51 MiB < 25 MiB`** |
-| `bins/deltaring-cli` | `[]` | 启用 `deltaringd/{sql-compiler, wasm-jit, callout}` | 完整开发运维与商业 CLI 工具链，零重复编排代码 |
-| `bins/deltaring-mongo-sidecar` | `[]` | 独立纯 Safe Rust 二进制 | 进程外隔离 MongoDB 驱动，实测 **`7.84 MiB`** |
+| `deltaring-connector` | `[]` | 无（纯同步底座，零 `tokio`、零具体 DB 协议） | 收口单作业模型、`yaml-rust2`、`TlsConfigSpec`、共享 `ureq` 池、VOQ、三路下降、同态指纹、死信仓、对账修复与影子沙盒 |
+| `deltaring-connectors` | `["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]` | `lakehouse-cloud` (`lakehouse`, `dep:object_store`, `dep:tokio`) | 插件按需编译，默认零 `tokio`；纯同步 `rustls` TLS 与 `ureq` HTTPS 不依赖异步栈 |
+| `deltaring-gateway` | `[]` | `async-callout` | 默认仅编译纯同步 `async_batch`（L0 录播缓存 + 3-Pass 微批执行器），零 `tokio`；已彻底裁剪 `pgwire_srv` 与 `flight_mesh` |
+| `bins/deltaringd` | `["sql-compiler", "wasm-jit", "callout", "jemalloc"]` | `wasm`、`wasm-jit`、`callout`、`sql-compiler`、`lakehouse-cloud`、`jemalloc`（仅 Linux） | 速度优先默认全功能 + Linux `jemalloc`；`--no-default-features --features wasm-jit,callout` 保持零 `tokio`/零 `datafusion-*` |
+| `bins/deltaring-cli` | `["jemalloc"]` | `jemalloc`（仅 Linux，`src/alloc.rs` 挂载） | 完整开发运维与商业 CLI 工具链，零重复编排代码，与 `deltaringd` 共用 `--profile release-max` |
+| `bins/deltaring-mongo-sidecar` | `[]` | 独立二进制（`mongodb = "=3.6.0"` + `bson 3.1`） | 进程外严格隔离官方 MongoDB 异步驱动与 TLS，主二进制零 `mongodb` 污染 |
 
 ---
 
@@ -124,5 +131,5 @@ flowchart TD
 1. **防上帝文件铁律**：全仓每个生产 `.rs` 文件目标 `<= 400` 行（硬上限 `700` 行，不含 `#[cfg(test)]`），发版门禁 `verify_release_gates.ps1` 强制卡住 `OVER_400_COUNT=0`。
 2. **`unsafe` 物理隔离墙**：
    - 除以下 2 个受控文件外，全仓全部模块顶部强制 `#![forbid(unsafe_code)]`：
-     1. `crates/deltaring-state/src/prefetch.rs`（`48` 行 `<= 150` 行）：封装 `x86_64` / `aarch64` CPU 缓存预取指令与安全回退；
-     2. `crates/deltaring-wasm/src/ffi_guard.rs`（`133` 行 `<= 150` 行）：封装 `Arrow C Data Interface` 跨 Wasm 线性内存只读借用与 `memory.grow` 重入锁。
+     1. `crates/deltaring-state/src/prefetch.rs`（`<= 150` 行）：封装 `x86_64` / `aarch64` CPU 缓存预取指令与安全回退；
+     2. `crates/deltaring-wasm/src/ffi_guard.rs`（`<= 150` 行）：封装 `Arrow C Data Interface` 跨 Wasm 线性内存只读借用与 `memory.grow` 重入锁。

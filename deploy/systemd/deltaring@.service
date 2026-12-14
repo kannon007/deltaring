@@ -1,0 +1,45 @@
+# Production systemd template for single-job DeltaRing streaming pipelines.
+# Install to /etc/systemd/system/deltaring@.service, place job config in
+# /etc/deltaring/<job>.yaml and secrets in /etc/deltaring/<job>.env (chmod 0600),
+# then run:
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now deltaring@<job>
+#   sudo systemctl reload deltaring@<job>   # triggers < 5 ms SIGHUP Wasm/table reload
+
+[Unit]
+Description=DeltaRing Single-Job Sync & Compute Pipeline (%i)
+Documentation=https://github.com/deltaring/deltaring
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=deltaring
+Group=deltaring
+WorkingDirectory=/var/lib/deltaring
+StateDirectory=deltaring
+StateDirectoryMode=0750
+EnvironmentFile=-/etc/deltaring/%i.env
+ExecStart=/usr/local/bin/deltaring run /etc/deltaring/%i.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGTERM
+KillMode=mixed
+TimeoutStopSec=60
+LimitNOFILE=65536
+
+# Security hardening (Wasm JIT requires W^X pages, so MemoryDenyWriteExecute is omitted)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/deltaring
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

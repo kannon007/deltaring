@@ -1,0 +1,339 @@
+//! Official `mongodb = "=3.6.0"` + `bson 3.1` Implementation of [`MongoCollectionBackend`].
+//!
+//! Runs a local single-threaded (`current_thread`) Tokio runtime isolated strictly inside
+//! `deltaring-mongo-sidecar`. Supports mixed-`_id` lazy index-bound splits (`min`/`max` + `hint`),
+//! Change Streams (`watch` with `resumeAfter` & `FullDocumentType::UpdateLookup`), ordered
+//! idempotent bulk writes (compatible with MongoDB 5/6/7/8), and `_deltaring_sink_commits` ledger.
+
+#![forbid(unsafe_code)]
+
+use std::time::Duration;
+
+use bson::{doc, Document};
+use deltaring_connector::{redact_secrets, ConnectorError, OpaqueCursor, TableId};
+use deltaring_connectors::mongodb::backend::{MongoChangeRecord, MongoCollectionBackend};
+use deltaring_connectors::mongodb::bulk_write::MongoBulkOp;
+use deltaring_connectors::mongodb::doc_normalizer::MongoSchemaMode;
+use mongodb::change_stream::event::{ChangeStreamEvent, OperationType};
+use mongodb::change_stream::ChangeStream;
+use mongodb::options::{FindOptions, FullDocumentType};
+use mongodb::Client;
+use tokio::runtime::Runtime;
+
+use crate::config::{build_client_options, SidecarMongoConfig, TempPemGuard};
+use crate::driver_ops::{
+    execute_ordered_bulk_write, find_next_id_bound, run_find_docs, scan_collection_id_range,
+};
+use crate::extjson::{
+    convert_change_event, decode_resume_token, doc_to_canonical_extjson_string,
+    encode_resume_token, MONGO_LEDGER_COLLECTION,
+};
+
+const DEFAULT_MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
+
+/// Production MongoDB backend built directly atop the official `mongodb = "=3.6.0"` driver.
+pub struct OfficialMongoBackend {
+    rt: Runtime,
+    client: Client,
+    cfg: SidecarMongoConfig,
+    _pem_guard: TempPemGuard,
+    replica_set_name: Option<String>,
+    is_writable_primary: bool,
+    max_bson_object_size: usize,
+    cs_stream: Option<ChangeStream<ChangeStreamEvent<Document>>>,
+    cs_last_resume_token: Option<Vec<u8>>,
+    cs_seek_after: Option<Vec<u8>>,
+    cs_event_seq: u64,
+}
+
+impl OfficialMongoBackend {
+    /// Connects to MongoDB, verifies live auth/TLS via `hello`, and detects replica-set state.
+    pub fn connect(cfg: SidecarMongoConfig) -> Result<Self, ConnectorError> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| ConnectorError::Transport(format!("failed to create sidecar Tokio runtime: {e}")))?;
+
+        let secret_owned = cfg.password.clone();
+        let scrub = |msg: String| -> String {
+            let refs: Vec<&str> = secret_owned.as_deref().into_iter().collect();
+            redact_secrets(&msg, &refs)
+        };
+
+        let (opts, pem_guard) = rt.block_on(build_client_options(&cfg))?;
+        let client = Client::with_options(opts)
+            .map_err(|e| ConnectorError::Transport(scrub(format!("MongoDB client init failed: {e}"))))?;
+
+        let hello_timeout = cfg.io_timeout.max(cfg.connect_timeout);
+        let hello = rt
+            .block_on(async {
+                tokio::time::timeout(hello_timeout, async {
+                    client.database("admin").run_command(doc! { "hello": 1i32 }).await
+                })
+                .await
+            })
+            .map_err(|_| ConnectorError::Transport("MongoDB hello handshake timed out".into()))?
+            .map_err(|e| ConnectorError::Transport(scrub(format!("MongoDB connect/auth failed: {e}"))))?;
+
+        let replica_set_name = hello.get_str("setName").ok().map(str::to_string);
+        let is_writable_primary = hello
+            .get_bool("isWritablePrimary")
+            .or_else(|_| hello.get_bool("ismaster"))
+            .unwrap_or(false);
+        let max_bson_object_size = hello
+            .get_i32("maxBsonObjectSize")
+            .ok()
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v >= 65_536)
+            .unwrap_or(DEFAULT_MAX_BSON_OBJECT_SIZE);
+
+        Ok(Self {
+            rt,
+            client,
+            cfg,
+            _pem_guard: pem_guard,
+            replica_set_name,
+            is_writable_primary,
+            max_bson_object_size,
+            cs_stream: None,
+            cs_last_resume_token: None,
+            cs_seek_after: None,
+            cs_event_seq: 0,
+        })
+    }
+
+    pub fn replica_set_name(&self) -> Option<&str> { self.replica_set_name.as_deref() }
+    pub fn is_replica_set(&self) -> bool { self.replica_set_name.is_some() }
+    pub fn is_writable_primary(&self) -> bool { self.is_writable_primary }
+
+    fn scrub_err(&self, context: &str, err: impl std::fmt::Display) -> ConnectorError {
+        let refs: Vec<&str> = self.cfg.password.as_deref().into_iter().collect();
+        ConnectorError::Transport(redact_secrets(&format!("{context}: {err}"), &refs))
+    }
+
+    fn ensure_replset_for_cdc(&self) -> Result<(), ConnectorError> {
+        if !self.is_replica_set() {
+            return Err(ConnectorError::PreflightRejected(
+                "MongoDB Change Streams require a replica set (standalone mongod detected)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn close_change_stream(&mut self) {
+        if self.cs_stream.is_some() {
+            let _guard = self.rt.enter();
+            self.cs_stream = None;
+        }
+    }
+
+    fn open_change_stream(&mut self, resume_after: Option<&[u8]>) -> Result<(), ConnectorError> {
+        self.ensure_replset_for_cdc()?;
+        self.close_change_stream();
+        let db = self.client.database(&self.cfg.database);
+        let resume_tok = match resume_after.filter(|b| !b.is_empty()) {
+            Some(bytes) => Some(decode_resume_token(bytes)?),
+            None => None,
+        };
+        let update_lookup = self.cfg.full_document_update_lookup;
+        let max_await = Duration::from_millis(u64::from(self.cfg.change_stream_max_await_ms));
+
+        let stream = self
+            .rt
+            .block_on(async {
+                let mut watch = db.watch().max_await_time(max_await);
+                if update_lookup {
+                    watch = watch.full_document(FullDocumentType::UpdateLookup);
+                }
+                if let Some(tok) = resume_tok {
+                    watch = watch.resume_after(tok);
+                }
+                watch.await
+            })
+            .map_err(|e| self.scrub_err("MongoDB Change Stream watch failed", e))?;
+
+        if let Some(tok) = stream.resume_token() {
+            self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
+        }
+        self.cs_stream = Some(stream);
+        Ok(())
+    }
+}
+
+impl Drop for OfficialMongoBackend {
+    fn drop(&mut self) {
+        self.close_change_stream();
+    }
+}
+
+impl MongoCollectionBackend for OfficialMongoBackend {
+    fn schema_mode(&self) -> MongoSchemaMode { self.cfg.schema_mode }
+
+    fn list_collections(&mut self) -> Result<Vec<TableId>, ConnectorError> {
+        let db_name = self.cfg.database.clone();
+        let db = self.client.database(&db_name);
+        let names = self
+            .rt
+            .block_on(async { db.list_collection_names().await })
+            .map_err(|e| self.scrub_err("MongoDB list_collection_names failed", e))?;
+        let mut out: Vec<TableId> = names
+            .into_iter()
+            .filter(|n| !n.starts_with("system.") && n != MONGO_LEDGER_COLLECTION)
+            .map(|n| TableId::new(&db_name, n))
+            .collect();
+        out.sort_by(|a, b| a.namespace.cmp(&b.namespace).then_with(|| a.name.cmp(&b.name)));
+        Ok(out)
+    }
+
+    fn sample_docs(&mut self, coll: &TableId, limit: usize) -> Result<Vec<String>, ConnectorError> {
+        let opts = FindOptions::builder().limit(limit.max(1) as i64).build();
+        let docs = run_find_docs(
+            &self.rt,
+            &self.client,
+            self.cfg.password.as_deref(),
+            coll,
+            doc! {},
+            opts,
+        )?;
+        docs.into_iter().map(doc_to_canonical_extjson_string).collect()
+    }
+
+    fn next_id_bound(
+        &mut self,
+        coll: &TableId,
+        after_id: Option<&str>,
+        target_rows: usize,
+    ) -> Result<(Option<String>, bool), ConnectorError> {
+        find_next_id_bound(
+            &self.rt,
+            &self.client,
+            self.cfg.password.as_deref(),
+            coll,
+            after_id,
+            target_rows,
+        )
+    }
+
+    fn scan_id_range(
+        &mut self,
+        coll: &TableId,
+        lower_excl: Option<&str>,
+        upper_incl: Option<&str>,
+    ) -> Result<Vec<String>, ConnectorError> {
+        scan_collection_id_range(
+            &self.rt,
+            &self.client,
+            self.cfg.password.as_deref(),
+            coll,
+            lower_excl,
+            upper_incl,
+        )
+    }
+
+    fn latest_resume_token(&mut self) -> Result<u64, ConnectorError> { Ok(self.cs_event_seq) }
+    fn seek_after_resume_token(&mut self, _token: u64) -> Result<(), ConnectorError> { Ok(()) }
+    fn ack_resume_token(&mut self, _token: u64) -> Result<(), ConnectorError> { Ok(()) }
+
+    fn latest_resume_cursor(&mut self) -> Result<OpaqueCursor, ConnectorError> {
+        self.ensure_replset_for_cdc()?;
+        if self.cs_last_resume_token.is_none() {
+            self.open_change_stream(None)?;
+        }
+        let tok = self.cs_last_resume_token.clone().ok_or_else(|| {
+            ConnectorError::Protocol("MongoDB Change Stream missing postBatchResumeToken".into())
+        })?;
+        Ok(OpaqueCursor::opaque_token(tok))
+    }
+
+    fn seek_after_resume_cursor(&mut self, cursor: &OpaqueCursor) -> Result<(), ConnectorError> {
+        if cursor.raw_bytes().is_empty() {
+            return Ok(());
+        }
+        self.cs_seek_after = Some(cursor.raw_bytes().to_vec());
+        self.open_change_stream(Some(cursor.raw_bytes()))
+    }
+
+    fn next_change(&mut self) -> Result<Option<MongoChangeRecord>, ConnectorError> {
+        if self.cs_stream.is_none() {
+            let resume = self.cs_seek_after.clone().or_else(|| self.cs_last_resume_token.clone());
+            self.open_change_stream(resume.as_deref())?;
+        }
+        loop {
+            let next_res = {
+                let Some(stream) = self.cs_stream.as_mut() else { return Ok(None); };
+                let res = self.rt.block_on(stream.next_if_any());
+                (res, stream.resume_token())
+            };
+            if let Some(tok) = next_res.1 {
+                self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
+            }
+            let Some(ev) = next_res.0.map_err(|e| self.scrub_err("MongoDB Change Stream getMore failed", e))? else {
+                return Ok(None);
+            };
+            let ev_tok = encode_resume_token(&ev.id)?;
+            self.cs_last_resume_token = Some(ev_tok.clone());
+            if ev.operation_type == OperationType::Invalidate {
+                self.close_change_stream();
+                return Ok(None);
+            }
+            let Some((table, op)) = convert_change_event(&self.cfg.database, ev)? else {
+                continue;
+            };
+            self.cs_event_seq = self.cs_event_seq.saturating_add(1);
+            return Ok(Some(MongoChangeRecord {
+                resume_token: self.cs_event_seq,
+                resume_cursor: Some(OpaqueCursor::opaque_token(ev_tok)),
+                collection: table,
+                op,
+            }));
+        }
+    }
+
+    fn ack_resume_cursor(&mut self, cursor: &OpaqueCursor) -> Result<(), ConnectorError> {
+        if !cursor.raw_bytes().is_empty() {
+            self.cs_last_resume_token = Some(cursor.raw_bytes().to_vec());
+        }
+        Ok(())
+    }
+
+    fn truncate_collection(&mut self, coll: &TableId) -> Result<(), ConnectorError> {
+        let collection = self.client.database(&coll.namespace).collection::<Document>(&coll.name);
+        self.rt
+            .block_on(async { collection.delete_many(doc! {}).await })
+            .map_err(|e| self.scrub_err("MongoDB truncate delete_many failed", e))?;
+        Ok(())
+    }
+
+    fn execute_bulk_write(&mut self, coll: &TableId, ops: &[MongoBulkOp]) -> Result<u64, ConnectorError> {
+        execute_ordered_bulk_write(
+            &self.rt,
+            &self.client,
+            self.cfg.password.as_deref(),
+            self.max_bson_object_size,
+            coll,
+            ops,
+        )
+    }
+
+    fn is_epoch_committed(&mut self, db: &str, label: &str) -> Result<bool, ConnectorError> {
+        let collection = self.client.database(db).collection::<Document>(MONGO_LEDGER_COLLECTION);
+        let found = self
+            .rt
+            .block_on(async { collection.find_one(doc! { "_id": label }).await })
+            .map_err(|e| self.scrub_err("MongoDB ledger lookup failed", e))?;
+        Ok(found.is_some())
+    }
+
+    fn record_epoch_committed(&mut self, db: &str, label: &str) -> Result<(), ConnectorError> {
+        let collection = self.client.database(db).collection::<Document>(MONGO_LEDGER_COLLECTION);
+        self.rt
+            .block_on(async {
+                collection
+                    .replace_one(doc! { "_id": label }, doc! { "_id": label, "committed": true })
+                    .upsert(true)
+                    .await
+            })
+            .map_err(|e| self.scrub_err("MongoDB ledger commit failed", e))?;
+        Ok(())
+    }
+}

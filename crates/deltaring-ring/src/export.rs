@@ -13,21 +13,37 @@ use parquet::file::properties::WriterProperties;
 use deltaring_core::{normalize_to_views, CoreError};
 
 /// Unifies schemas across `batches` (promoting `nullable` flags and aligning mid-run DDL columns)
-/// and concatenates them into a single `RecordBatch`.
+/// and concatenates them into a single `RecordBatch`, short-circuiting zero-copy when only one
+/// non-empty batch is present.
 pub(crate) fn unify_and_concat_batches(
     batches: &[RecordBatch],
 ) -> Result<(SchemaRef, RecordBatch), CoreError> {
+    if let [single] = batches {
+        return Ok((single.schema(), single.clone()));
+    }
     let unified_schema = build_unified_export_schema(batches)?;
     let mut normalized = Vec::with_capacity(batches.len());
     for b in batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
         if b.schema() == unified_schema {
             normalized.push(b.clone());
         } else {
             normalized.push(align_record_batch_to_schema(b, &unified_schema)?);
         }
     }
+    if normalized.len() == 1 {
+        let single = normalized.pop().expect("single normalized batch");
+        return Ok((unified_schema, single));
+    }
     let merged = concat_batches(&unified_schema, &normalized)?;
     Ok((unified_schema, merged))
+}
+
+/// Estimates compressed Parquet output buffer capacity from Arrow array memory size (`[4 KiB, 16 MiB]`).
+pub(crate) fn estimate_parquet_capacity(batch: &RecordBatch) -> usize {
+    (batch.get_array_memory_size() / 4).clamp(4 * 1024, 16 * 1024 * 1024)
 }
 
 /// Concatenates committed output batches with cross-batch `nullable` promotion and DDL column
@@ -42,7 +58,7 @@ pub(crate) fn export_batches_to_parquet(batches: &[RecordBatch]) -> Result<Vec<u
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
         .set_created_by("DeltaRing-v0.1.0-Deterministic".to_string())
         .build();
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(estimate_parquet_capacity(&merged));
     let mut writer = ArrowWriter::try_new(&mut buf, unified_schema, Some(props))
         .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
     writer

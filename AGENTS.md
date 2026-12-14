@@ -47,7 +47,7 @@
 
 ## 3. Speed-First Release Profile, Cross-Platform Parity & Zero Plaintext Credentials
 
-1. Production binaries (`deltaring`, `deltaringd`, `deltaring-mongo-sidecar`) are built with `--profile release-max` (`opt-level=3`, `lto="fat"`, `codegen-units=1`, `panic="abort"`, `strip="symbols"`) prioritizing runtime throughput over artificial binary-size caps, with Linux default `tikv-jemallocator` behind `#[cfg(all(target_os = "linux", feature = "jemalloc"))]`.
+1. Production binaries (`deltaring`, `deltaringd`, `deltaring-mongo-sidecar`) are built with `--profile release-max` (`opt-level=3`, `lto="thin"`, `codegen-units=1`, `panic="abort"`, `strip="symbols"`; override `CARGO_PROFILE_RELEASE_MAX_LTO=fat` on 32 GiB+ hosts) prioritizing runtime throughput over artificial binary-size caps, with Linux default `tikv-jemallocator` behind `#[cfg(all(target_os = "linux", feature = "jemalloc"))]`.
 2. Platform-specific features (`tikv-jemallocator`, CPU pinning, prefetch intrinsics) must compile cleanly behind `#[cfg(...)]` with safe fallbacks so both Linux and Windows pass:
    - `cargo test --workspace --all-features`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`

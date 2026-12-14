@@ -71,7 +71,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cargo build --profile release-max -p deltaringd -p deltaring-cli -p deltaring-mongo-sidecar
+          for pkg in deltaringd deltaring-cli deltaring-mongo-sidecar; do
+            cargo build --profile release-max -p "$pkg"
+          done
           EXT=""
           if [ -f "target/release-max/deltaringd.exe" ]; then EXT=".exe"; fi
           for bin in deltaringd deltaring deltaring-mongo-sidecar; do

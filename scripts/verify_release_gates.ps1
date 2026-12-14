@@ -174,8 +174,10 @@ try {
 
     # 4. Unified Maximum-Speed Release Binaries (--profile release-max) + --self-check
     Invoke-Gate "Release-Max Binaries (deltaringd + deltaring + deltaring-mongo-sidecar) & --self-check" {
-        cargo build -j 2 --profile release-max -p deltaringd -p deltaring-cli -p deltaring-mongo-sidecar
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        foreach ($pkg in @("deltaringd", "deltaring-cli", "deltaring-mongo-sidecar")) {
+            cargo build -j 2 --profile release-max -p $pkg
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
 
         $exeSuffix = if ($IsWindows -or $env:OS -eq "Windows_NT") { ".exe" } else { "" }
         $daemonBin = Join-Path $RepoRoot "target/release-max/deltaringd$exeSuffix"

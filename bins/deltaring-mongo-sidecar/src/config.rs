@@ -429,8 +429,8 @@ mod tests {
         let tmp = env::temp_dir();
         let cert_p = tmp.join(format!("dr_mongo_test_cert_{}.pem", std::process::id()));
         let key_p = tmp.join(format!("dr_mongo_test_key_{}.pem", std::process::id()));
-        fs::write(&cert_p, b"-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n").unwrap();
-        fs::write(&key_p, b"-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n").unwrap();
+        fs::write(&cert_p, b"SYNTHETIC_CERT_BLOCK\n").unwrap();
+        fs::write(&key_p, b"SYNTHETIC_KEY_BLOCK\n").unwrap();
         let combined_path = {
             let (tls_mtls, guard) = resolve_mongo_tls(&SidecarTlsEnv {
                 mode: Some("verify_full".into()),

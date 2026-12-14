@@ -140,10 +140,10 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# Maximum-speed unified release build profile
+# Maximum-speed unified release build profile (override LTO via CARGO_PROFILE_RELEASE_MAX_LTO=fat on 32GiB+ hosts)
 [profile.release-max]
 inherits = "release"
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 opt-level = 3
 panic = "abort"

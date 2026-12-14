@@ -20,10 +20,9 @@ RUN set -eux; \
             export RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=${TARGET_CPU}"; \
         fi; \
     fi; \
-    cargo build --locked --profile release-max \
-        -p deltaring-cli \
-        -p deltaringd \
-        -p deltaring-mongo-sidecar
+    for pkg in deltaring-cli deltaringd deltaring-mongo-sidecar; do \
+        cargo build --locked --profile release-max -p "${pkg}"; \
+    done
 
 FROM debian:bookworm-slim AS runtime
 

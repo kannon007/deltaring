@@ -30,13 +30,15 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Clippy (-D warnings, all targets & features)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy (-D warnings, all targets & features + edge)
+        run: |
+          cargo clippy --workspace --all-targets --all-features -- -D warnings
+          cargo clippy -p deltaringd --no-default-features --all-targets -- -D warnings
 
       - name: Run workspace test suite
         run: cargo test --workspace --all-features
 
-      - name: Verify release-edge binary size (< 25 MiB)
+      - name: Verify release-edge binary size (< 25 MiB) & self-check
         shell: bash
         run: |
           cargo build --profile release-edge -p deltaringd --no-default-features
@@ -48,3 +50,4 @@ jobs:
             echo "ERROR: deltaringd release-edge exceeds 25 MiB budget!" >&2
             exit 1
           fi
+          "$BIN" --self-check

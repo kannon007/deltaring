@@ -1,0 +1,20 @@
+{
+  "max_prod_lines_per_file": 400,
+  "max_unsafe_files": 2,
+  "max_unsafe_blocks": 2,
+  "max_edge_deltaringd_bytes": 26214400,
+  "max_edge_mongo_sidecar_bytes": 10485760,
+  "regression_tolerance_factor": 0.90,
+  "phase0_gates": {
+    "frame_envelope_bytes": 64,
+    "ring_p99_us_max": 2000.0,
+    "cow_mem_overhead_pct_max": 3.0,
+    "vwap_1m_mrows_s_floor": 1.5
+  },
+  "connector_stage2_bench": {
+    "path_a_zero_splice_mrows_s_floor": 20.0,
+    "path_b_ordered_op_mrows_s_floor": 8.0,
+    "path_c_vnode_compact_mrows_s_floor": 0.5,
+    "fingerprint_32768_mrows_s_floor": 1.0
+  }
+}

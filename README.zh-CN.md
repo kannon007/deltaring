@@ -2,333 +2,169 @@
 
 [English](README.md) | **简体中文**
 
-**DeltaRing** 是一个基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 代数** 构建的单二进制流批一体增量同步与有状态计算微内核（守护进程 `deltaringd` + 工具链 `deltaring`）。
+**DeltaRing** 是一个基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 代数** 构建的单二进制流批一体增量同步与有状态计算微内核（完整工具链 `deltaring` + 边缘单作业执行器 `deltaringd` + 独立 MongoDB 进程外连接器 `deltaring-mongo-sidecar`）。
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](rust-toolchain.toml)
 
 ---
 
-## 快速启动（Quick Start）
+## 快速启动（`run <job>` 单作业进程模型）
+
+DeltaRing 采用纯粹的 **「一作业 = 一进程」** 运行模型（无空载常驻多租户 Session 服务端）：
+- **离线批作业（`full_snapshot` / `incremental_batch`）**：提交并核对五项行数守恒账本后，输出结构化 JSON 结算单并立即 `exit(0)` 退出，天然对接定时与工作流调度器。
+- **实时流作业（`cdc_only` / `snapshot_then_cdc`）**：前台阻塞持续运行（单进程复用 1 条连接同步同库 `200+` 张表），后台常驻与崩溃拉起 100% 交由 `systemd` / Docker / Kubernetes 托管，支持 `SIGTERM`/`SIGINT` 优雅落检查点停机与 `SIGHUP` `< 5 ms` 热重载。
 
 ### 1. 编译与微内核自检
 
 ```bash
-# 运行全工作区单测与集成测试
-cargo test --workspace
+# 运行全工作区单测与真实集成测试
+cargo test --workspace --all-features
 
 # 运行微内核端到端离线自检
 cargo run -p deltaringd -- --self-check
 
-# 构建边缘裁剪单二进制（< 25 MiB）
+# 构建边缘裁剪单二进制（< 25 MiB，零 tokio / 零 datafusion-* / 零 deltaring-gateway）
 cargo build --profile release-edge -p deltaringd --no-default-features
 ```
 
-### 2. MySQL 8.0 / PostgreSQL 16 同步到 Apache Iceberg v2（数据湖）
+### 2. 零 Rust 代码运行声明式 `job.yaml`
 
-```rust
-use std::sync::Arc;
-use deltaring_connector::{
-    FsSyncCheckpointStore, MultiTableVoqDriver, ReadMode, SourceMetadata,
-    SyncRunnerConfig, TableId, VoqConfig, WriteMode, run_table_snapshot_sync,
-};
-use deltaring_connectors::{
-    IcebergTransactionalSink, LocalIcebergV2Committer, MysqlBinlogCursor,
-    MysqlBinlogStream, MysqlCatalogSplitAdapter, MysqlClientConfig, MysqlWireClient,
-};
-use deltaring_state::FjallStateStore;
+```yaml
+# orders_cdc.yaml
+version: 1
+name: pg_orders_to_iceberg
+pipeline_id: 1
+read_mode: snapshot_then_cdc
+write_mode: upsert
 
-// 1) 连接 MySQL 8.0（原生支持 caching_sha2_password RSA-OAEP 与 GTID）
-let my_cfg = MysqlClientConfig::new("127.0.0.1", 3306, "root", Some("shop".into()));
-let mut my_conn = MysqlWireClient::connect(&my_cfg)?;
-let mut my_src = MysqlCatalogSplitAdapter::new(&mut my_conn, 10_000, 1);
-let tbl = TableId::new("shop", "orders");
-let src_spec = my_src.table_spec(&tbl)?;
+source:
+  kind: postgres
+  host: 127.0.0.1
+  port: 5432
+  user: postgres
+  password: "${ENV:PG_PASSWORD}"
+  database: shop
+  slot_name: deltaring_orders_slot
+  publication: orders_pub
 
-// 2) 全量前先锁定 Binlog GTID 高水位，再执行断点可续传的全量入湖
-let mut my_cdc = MysqlBinlogStream::new(MysqlWireClient::connect(&my_cfg)?, 177, MysqlBinlogCursor::default());
-my_cdc.register_table_schema(tbl.clone(), Arc::clone(&src_spec.schema));
-let _fence = my_cdc.fence_cursor()?;
+tables:
+  include:
+    - public.orders
+    - public.order_items
 
-let committer = LocalIcebergV2Committer::open_or_create("./data/iceberg", "shop", "orders", src_spec.schema.clone())?;
-let mut ice_sink = IcebergTransactionalSink::new(tbl.clone(), committer, vec!["id".into()]);
-let mut ckpt_store = FsSyncCheckpointStore::new("./data/ckpt")?;
+sink:
+  kind: iceberg
+  path: ./data/iceberg_warehouse
+  target_namespace: lake
 
-let cfg = SyncRunnerConfig {
-    read_mode: ReadMode::SnapshotThenCdc,
-    write_mode: WriteMode::Upsert,
-    ..Default::default()
-};
-run_table_snapshot_sync(&mut my_src, &tbl, &mut ice_sink, &mut ckpt_store, None, &cfg)?;
-
-// 3) 切换至 MultiTableVoqDriver 持续消费 Binlog Row v2 -> Iceberg Equality Delete
-let state = Arc::new(FjallStateStore::open("./data/fjall", 8 * 1024 * 1024)?);
-let mut driver = MultiTableVoqDriver::new(1, my_src.capabilities(), VoqConfig::default(), state, ckpt_store)?;
-driver.register_table_sink(src_spec, Box::new(ice_sink), WriteMode::Upsert)?;
-let _report = driver.step_cdc_round(&mut my_cdc, 128)?;
+state:
+  checkpoint_dir: ./data/ckpt_orders
 ```
 
-### 3. PostgreSQL 16 同步到 StarRocks / Apache Doris（MPP 2PC）
+```bash
+# 上线前一键环境与权限预检（校验复制权限、REPLICA IDENTITY、主键与磁盘余量）
+deltaring doctor orders_cdc.yaml
 
-```rust
-use deltaring_connector::{ReadMode, SyncRunnerConfig, TableId, WriteMode, run_table_snapshot_sync};
-use deltaring_connectors::{
-    OlapDialect, OlapTableSink, PgCatalogSplitAdapter, PgClientConfig, PgQueryClient, StarRocks2PcCommitter,
-};
+# 本地抽样试跑（不写目标库、不改检查点，打印输出预览与死信）
+deltaring dry-run orders_cdc.yaml --limit 20
 
-let pg_cfg = PgClientConfig::new("127.0.0.1", 5432, "postgres", "shop");
-let mut pg_conn = PgQueryClient::connect(&pg_cfg)?;
-let mut pg_src = PgCatalogSplitAdapter::new(&mut pg_conn, 10_000, false);
+# 启动作业（批作业跑完即 exit(0)；流作业前台运行交由 systemd/容器常驻）
+deltaring run orders_cdc.yaml
 
-// OlapTableSink 通过 DESCRIBE 反射实表结构，并以零 HashMap 的 __op 流式直写走 2PC 提交
-let mut sr_sink = OlapTableSink::new(
-    OlapDialect::StarRocks,
-    "analytics",
-    "orders",
-    StarRocks2PcCommitter::new(1, sr_http_transport),
-    sr_ddl_executor,
-);
-run_table_snapshot_sync(
-    &mut pg_src,
-    &TableId::new("public", "orders"),
-    &mut sr_sink,
-    &mut ckpt_store,
-    None,
-    &SyncRunnerConfig { read_mode: ReadMode::FullSnapshot, write_mode: WriteMode::Upsert, ..Default::default() },
-)?;
+# 或在开发机离线编译为紧凑 job.pb，交由 < 25 MiB 边缘版 deltaringd 执行
+deltaring compile orders_cdc.yaml -o orders_cdc.pb --discover-schemas --embed-wasm
+deltaringd run orders_cdc.pb
 ```
 
-> 完整可运行端到端样例（含 `PgTransactionalSink` `COPY BINARY`、`MysqlTransactionalSink` `XA 2PC` 及 64 桶 `VNode` 内容指纹对账）可直接参考 [real_stage4_cross_db_pg16_mysql8_chaos.rs](crates/deltaring-connectors/tests/real_stage4_cross_db_pg16_mysql8_chaos.rs) 与 [stage4_chaos_recovery_and_nxm_reconcile.rs](crates/deltaring-connectors/tests/stage4_chaos_recovery_and_nxm_reconcile.rs)。
+### 3. 生产运维与增值 CLI 全套命令
+
+```bash
+# 读取原子 status.json 查看实时延迟与五项行数守恒账本
+deltaring status orders_cdc.yaml --json
+
+# 改版前离线对比新旧配置及已有检查点状态快照兼容性
+deltaring diff orders_v1.yaml orders_v2.yaml
+
+# 检索、导出或在下游扩列修表后重投滚动 Zstd Parquet 死信
+deltaring dlq list orders_cdc.yaml --limit 50
+deltaring dlq replay --job orders_cdc.yaml --table public.orders
+
+# 单独追平被隔离的故障表，无需重导其余健康表
+deltaring recover-table orders_cdc.yaml --table public.orders
+
+# [C1] 零扫库 65,536 分桶财务对账单与秒级单桶热修
+deltaring reconcile orders_cdc.yaml --format json --out report.json --repair
+
+# [C4] 免 JVM 单二进制数据湖碎文件与 Equality Delete 合并及安全孤儿清理
+deltaring compact orders_cdc.yaml --target-file-mb 128 --keep-snapshots 5 --gc-orphans
+
+# [C3] 分叉线上检查点快照与录制外呼缓存做新旧逻辑影子对比（零写生产表、零外部 API 扣费）
+deltaring shadow-diff --baseline orders_v1.yaml --candidate orders_v2.yaml --fail-on-diff
+
+# 编译有状态 ANSI SELECT SQL / 一键导出纯 Safe Rust 算子 / 离线校验 Wasm ABI v2
+deltaring compile --sql "SELECT symbol, price / volume AS unit_px FROM ticks WHERE volume > 0.0" \
+  --table "ticks:symbol:utf8,price:f64,volume:f64" -o plan.pb
+deltaring eject --plan plan.pb -o cartridge.rs
+deltaring validate-wasm my_operator.wasm --max-memory-mb 16 --json
+```
 
 ---
 
-## 1. 实测性能与核心指标
+## 1. 实测性能与核心红线
 
-以下数据均来自本机 Release（`-O3`）基准测试（可运行 `cargo bench -p deltaring-ring --bench phase0_gates` 与 [docs/PHASE0_FALSIFICATION.md](docs/PHASE0_FALSIFICATION.md) 复现）：
+以下指标均由 `--release`（`-O3`）构建通过 `scripts/verify_release_gates.ps1` 实测得出：
 
-| 压测项 | 实测指标 | 对比基准 / 红线 |
+| 压测 / 门禁项 | 实测指标 | 目标红线 |
 | :--- | :--- | :--- |
-| **跨线程微批环网延迟**（`rtrb` SPSC，`batch=64`） | **`P50 = 5.30 µs`** · **`P99 = 18.20 µs`** · **`P99.9 = 82.70 µs`** | 远低于 `P99 < 2 ms` 延迟红线 |
-| **百万 Key 有状态算子单核吞吐**（`1,048,576` Key，SoA + ROF 预取） | **`4.66 M rows/s`**（`225.2 ms`） | vs 文本行 `HashMap` **`9.21x`**（`0.51 M rows/s`）<br>vs 16B 二进制 `HashMap` **`1.63x`**（`2.86 M rows/s`） |
-| **全列 $\mathbb{Z}$-set 撤回风暴抵消**（`16,384` 行批） | **`4.89 M rows/s`**，抵消率 **`99.99%`**（`16,382 / 16,384`） | `StringView` 过滤底层 `Buffer` 零拷贝复用 |
-| **32 组 `VNode` 页式 CoW 快照冻结**（`1,048,576` 注册 Key） | 单组 `32,768` 活跃 Key 冻结 **`8.50 µs`**，并发写页开销 **`2.73%`** | `< 3%` 内存波动，强一致 `Read-Your-Writes` |
-| **流批逐比特确定性**（`batch=64` vs `batch=16,384`） | 导出 Zstd Parquet 字节哈希同为 **`0xa5a2294fd3d8d8a3`** | 含脏行、乱序撤回、心跳与加列 **`100%` 逐字节一致** |
-| **边缘单二进制体积**（`release-edge`, `--no-default-features`） | **`11.92 MiB`**（`deltaringd`） | 零 `tokio` / 零 `datafusion-*`，`< 25 MiB` 上限 |
-
-- **连接器 Stage-2 吞吐压测**（`ZeroComputeSplice` / `OrderedOpStream` 100 万行、`VNodeCompaction` 50 万行、`VNodeFingerprintTracker` 32,768 桶、200 表 `VoqCoordinator` 溢写、`Iceberg v2` MoR）：
-  ```powershell
-  cargo bench -p deltaring-connectors --bench connector_stage2_bench
-  ```
+| **跨线程微批环网延迟**（`rtrb` SPSC，`batch=64`） | **`P50 = 4.00 µs`** · **`P99 = 9.40 µs`** | `< 2,000 µs`（`2 ms`） |
+| **百万 Key 有状态算子单核吞吐**（`1,048,576` Key，SoA + ROF） | **`6.61 M rows/s`**（`158.9 ms`） | **`8.66x`** vs 文本 `HashMap` · **`1.41x`** vs 16B 二进制 `HashMap` |
+| **32 组 `VNode` 页式 CoW 快照冻结**（`1,048,576` 注册 Key） | 单组冻结 **`6.80 µs`**，并发写页开销 **`2.73%`** | `< 3%` 内存波动，强一致 `Read-Your-Writes` |
+| **流批逐比特确定性**（`batch=64` vs `batch=16,384`） | 导出 Parquet 哈希 **`100%` 一致**（`0x9486fd006a4258e9`） | 含脏行、撤回、心跳与加列逐字节相等 |
+| **连接器快路径与 200 表 VOQ**（`connector_stage2_bench`） | 直通 **`835 M/s`** · `__op` **`276 M/s`** · 200 表 VOQ **`136 M/s`** · 32k 桶指纹 **`8.43 M/s`**（差值定位 `23.4 µs`） | 零拷贝 Arrow `StringView` / `BinaryView` |
+| **边缘单二进制体积**（`release-edge`, `--no-default-features`） | **`19.51 MiB`**（`deltaringd`）· **`7.84 MiB`**（`deltaring-mongo-sidecar`） | 零 `tokio` / 零 `datafusion-*` / 零 `deltaring-gateway`，`< 25 MiB` |
+| **长稳防泄漏压测**（`T4 --release`，317 批次） | `RSS 10.68 → 11.99 MiB` · `FD 105 → 99` · `0` 账本错 | 200 表 VOQ + Ring + GC + Sidecar + HTTP 外呼零泄漏 |
 
 ---
 
-## 2. 支持的 Source 与 Sink 矩阵
+## 2. 支持的数据源、目标与拓展能力矩阵
 
-### 数据源（Source）
-
-| 引擎 / 协议 | 实现模块 | 离线全量 / 增量能力 | 实时 CDC 能力 |
+| 数据系统 / 协议 | 源端能力（Source） | 目标端能力与提交语义（Sink） | 接入方式 |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | `deltaring-connectors::postgres` | `pg_catalog` 发现、索引/`ctid` 游标懒分片、58 种 PG 类型 | `pgoutput` v1 逻辑复制、200+ 表多路复用、导出快照对齐、Toast 缓存 |
-| **MySQL 8.0** | `deltaring-connectors::mysql` | `information_schema` 发现、任意复合主键游标分片 | 原生 `caching_sha2_password` RSA-OAEP、`Binlog Row v2 / GTID`、`MINIMAL` 镜像、源端 `XA`、`0000-00-00` 行级 DLQ 旁路 |
-| **Apache Iceberg v2** | `deltaring-connectors::lakehouse` | 清单文件下标游标分片 | 按快照链增量扫清单 + Equality Delete MoR 读取 |
-| **SQL Server / Oracle** | `deltaring-connectors::dialects` | `SqlServerDialect` / `OracleDialect` 参数化复合主键游标分页 | 通过 `IpcSidecarBridge` 接入 |
-| **MongoDB** | `deltaring-connectors::mongodb` | `_id` 扩展 JSON 双射编码游标分片 | Change Streams（`RawDocument` / `ControlledFlatten` + `_overflow_json`） |
-| **Apache Kafka** | `deltaring-connectors::kafka` | — | 分区位点拉取与单调确认 |
-| **StarRocks / Doris** | `deltaring-connectors::olap` | 元数据发现与分片读取 | —（MPP 分析源默认仅做离线/批式读取） |
+| **PostgreSQL 16** | `SCRAM-SHA-256`/`MD5`、`ctid`/`(tableoid,ctid)` 无主键与主键分片、`pgoutput` v1/v2 大事务流式溢写/保存点、分区表折叠、TOAST 缓存、逻辑心跳 | 微批 SQL 与 `COPY BINARY` 暂存归并（`SingleTxnLedger` / `Prepared2Pc`）、启动期孤儿 `UNLOGGED` 表回收 | 原生 Safe Rust |
+| **MySQL 8.0 / MariaDB** | `caching_sha2_password` RSA-OAEP 与 `mysql_native_password`、复合主键分片、Binlog Row v2 / MySQL 与 MariaDB GTID、Zstd 压缩事务流式解压、影子表过滤、主从切换 GTID 续传 | `ON DUPLICATE KEY UPDATE`、局部列更新、在线安全改表（`SingleTxnLedger` / `Xa2Pc`） | 原生 Safe Rust |
+| **Apache Kafka 3.9+** | 纯 Rust 线协议（零 `rdkafka`）、`SASL/PLAIN` 与 `SCRAM-SHA-256`、`None/Snappy/LZ4/Zstd`、动态扩分区、`READ_COMMITTED`、5 类列存编解码（`CDC JSON`/`JSONL`/`CSV`/`Arrow IPC`/动态 `Protobuf`） | 幂等与事务 `Produce`（`IdempotentReplay` + `InFlightEpochFence`） | 原生 Safe Rust |
+| **Apache Iceberg v2 与对象存储文件** | 本地盘、纯 Rust S3 SigV4（`If-None-Match` CAS）、Iceberg REST Catalog、隐藏分区（`bucket`/`truncate`/`day`/`hour`）、Equality Delete MoR 读取、Parquet/CSV 增量文件 | 数据文件 + Equality Delete 文件、`AtomicCas`、`deltaring compact` 自动合并与 Fail-Closed 孤儿清理 | 原生 Safe Rust |
+| **ClickHouse 24+** | 键集分片 `ClickHouseSource`（`FORMAT ArrowStream`），原生兼容 `C1` 对账 | Z-set `+1/-1` 零哈希表直映 `CollapsingMergeTree` / `VersionedCollapsingMergeTree` `Sign` 列、`ReplacingMergeTree`、去重令牌防重 | 原生 Safe Rust |
+| **StarRocks / Apache Doris** | 并行分片 `OlapSource` | 多 FE 自动故障切换、实时 `DESCRIBE` 反射、自动动态日期分区、零哈希 `__op` HTTP/1.1 `TwoPhase` Stream Load | 原生 Safe Rust |
+| **MongoDB 7** | 独立二进制 `deltaring-mongo-sidecar`（纯 Rust `OP_MSG`、`SCRAM-SHA-256`、双射 Extended JSON v2 与 BID `Decimal128`）、混合 `_id` 分片、`_overflow_json(128)`、Change Streams `resumeAfter` | 幂等有序 `bulkWrite` + `InFlightEpochFence` | 独立 IPC Sidecar |
+| **Oracle / SQL Server** | `AdbcSqlBridge`（C 驱动默认子进程隔离）、Oracle `AS OF SCN` / `ROWID`、MSSQL `SNAPSHOT` / `MIN_ACTIVE_ROWVERSION()-1`、分块 LOB + 1-bit 死信、CDC Sidecar 协议适配 | 方言 `MERGE INTO` / `DELETE` / 暂存表（`AdbcDialectSink`） | ADBC + IPC Sidecar |
 
-### 目标端（Sink）
-
-| 引擎 / 协议 | 实现模块 | 写入与演进能力 | 事务一致性等级 |
-| :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | `PgTransactionalSink` | 微批 SQL、大批 `COPY (FORMAT BINARY)` `TEMP`/`UNLOGGED` 暂存合并、局部列更新 | 真两阶段提交（`PREPARE TRANSACTION`） |
-| **MySQL 8.0** | `MysqlTransactionalSink` | `AS _qn ON DUPLICATE KEY UPDATE`、局部列更新、在线安全 `ALTER TABLE` | 真两阶段提交（`XA START/PREPARE/COMMIT`）或单事务账本 |
-| **Apache Iceberg v2** | `IcebergTransactionalSink` | Parquet 数据文件、Equality Delete、`OverwriteTable` / 分区覆盖、时间旅行 | 乐观锁原子提交（`AtomicCas`） |
-| **StarRocks / Doris** | `OlapTableSink` | `DESCRIBE` 实表结构反射、零 HashMap `__op` 直写、`NOT NULL` 删除零值占位 | 真两阶段提交（2PC Stream Load） |
-| **SQL Server / Oracle** | `AdbcDialectSink` | 方言 `MERGE INTO` / `DELETE` / `ora$ptt_stage_tmp` 暂存 | 事务提交 + 幂等账本 |
-| **MongoDB** | `MongoSidecarConnector` | `bulkWrite`（`ReplaceOne` / `UpdateSet` + `$unset` / `DeleteOne`） | `IdempotentReplay` + `InFlightEpochFence` |
-| **Apache Kafka** | `deltaring-connectors::kafka` | 微批写出 | `AtLeastOnce` |
+### 计算、合规与外部增广能力
+- **有状态 ANSI `SELECT` SQL**：`INNER / LEFT JOIN`（精确 `SIDE_RCNT`）、编译期防未来函数 `AS OF JOIN`（`t_right <= t_left`）、`TUMBLE / HOP` 事件时间窗口、`ROW_NUMBER() = 1` 去重、水位驱动确定性 State TTL 及一键 `eject` 导出 Safe Rust。
+- **无状态多列 Wasm 插件**：Arrow C ABI v2 多列零拷贝（`Int64`/`Float64`/`Decimal128`/`Timestamp`/`Utf8View`/`BinaryView`，每瓦片强制 `deltaring_reset_arena`，`< 5 ms` 热换，见 [examples/wasm-guest-v2](examples/wasm-guest-v2)）。
+- **流式零拷贝隐私脱敏（`C2`）**：跨 50 表保持外键 `JOIN` 的确定性 HMAC 令牌化、保格式掩码、JSON 路径原位脱敏与跨重启持久化 `NewColumnPolicy`（`allow | mask_default | pause_table`）。
+- **通用 HTTP 微批外呼（`P4`）与影子对比沙盒（`C3`）**：64 行合批同步 HTTP 增广、单会话硬配额与 L0 录播缓存（`callout_l0.bin`），支持 `deltaring shadow-diff` 离线零扣费逐比特对比。
 
 ---
 
-## 3. 如何扩展新的 Source 与 Sink
-
-DeltaRing 采用 **`N + M` 中立微内核契约**（定义在 [source_api.rs](crates/deltaring-connector/src/source_api.rs) 与 [sink_api.rs](crates/deltaring-connector/src/sink_api.rs)），新接入任意数据源或目标库**无需修改任何已有连接器或编排器代码**。
-
-### 方式一：原生 Safe Rust 扩展（推荐）
-
-在 `crates/deltaring-connectors/src/` 下新增子模块并实现以下薄接口（所有类型对齐 `TableSpec`、`LogicalType` 与 `DeltaBatch`）：
-
-1. **扩展新 Source**（必须实现 3 个无状态 Trait，CDC 源额外实现第 4 个）：
-   ```rust
-   use deltaring_connector::{
-       SourceMetadata, SplitEnumerator, SplitReader, MultiplexedCdcStream,
-       NamespaceFilter, SourceCapabilities, TableId, TableSpec,
-       SplitCursor, SplitDesc, CursorFence, CdcEvent, OpaqueCursor, ConnectorError,
-   };
-   use deltaring_core::DeltaBatch;
-
-   pub struct MySource { /* 仅保留配置与连接句柄，不在插件内保存检查点状态 */ }
-
-   impl SourceMetadata for MySource {
-       fn capabilities(&self) -> SourceCapabilities { /* 声明 supports_cdc / emits_full_before_image 等 */ todo!() }
-       fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { todo!() }
-       fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> { todo!() }
-   }
-
-   impl SplitEnumerator for MySource {
-       fn next_split(
-           &mut self,
-           spec: &TableSpec,
-           cursor: Option<&SplitCursor>,
-           target_rows: usize,
-       ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> { todo!() }
-   }
-
-   impl SplitReader for MySource {
-       fn read_split(
-           &mut self,
-           spec: &TableSpec,
-           split: &SplitDesc,
-       ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> { todo!() }
-   }
-
-   // 若支持实时增量 CDC，可选实现 MultiplexedCdcStream（纯离线/MPP 源无需实现）：
-   impl MultiplexedCdcStream for MySource {
-       fn fence_cursor(&mut self) -> Result<CursorFence, ConnectorError> { todo!() }
-       fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> { todo!() }
-       fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> { Ok(()) }
-   }
-   ```
-
-2. **扩展新 Sink**（实现 `SinkSchemaAdmin` + `TransactionalTableSink`；若只需单调用落盘接口，可额外实现 `LakehouseTableSink`）：
-   ```rust
-   use deltaring_connector::{
-       SinkSchemaAdmin, TransactionalTableSink, PreparedToken, SinkCapabilities,
-       SinkReceipt, SinkWriteOp, TableId, TableSchemaPlan, TableSpec, WriteMode, ConnectorError,
-   };
-
-   pub struct MySink { /* ... */ }
-
-   impl SinkSchemaAdmin for MySink {
-       fn capabilities(&self) -> SinkCapabilities { /* 如实声明 TwoPhase / AtomicCas / IdempotentReplay / AtLeastOnce */ todo!() }
-       fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError> { todo!() }
-       fn apply_plan(&mut self, table: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError> { todo!() }
-   }
-
-   impl TransactionalTableSink for MySink {
-       fn table_id(&self) -> &TableId { todo!() }
-       fn capabilities(&self) -> SinkCapabilities { todo!() }
-       fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> { todo!() }
-       fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> { todo!() }
-       fn prepare_epoch(&mut self, txn_label: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> { todo!() }
-       // commit_epoch 必须保证幂等：重放已提交 txn_label 时直接返回 Ok
-       fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> { todo!() }
-       fn abort_by_label(&mut self, txn_label: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> { todo!() }
-   }
-   ```
-
-3. 接入后直接复用通用编排器 `run_table_snapshot_sync`（全量/断点续传）与 `MultiTableVoqDriver`（多表增量、`VoqCoordinator` 异步 DDL 隔离、五项铁账及 `VNodeFingerprintTracker` 逐桶核对）。
-
-### 方式二：快速扩展 RDBMS 方言（ADBC SQL 模板）
-
-若目标库支持 SQL 与 ADBC，只需参考 [mssql.rs](crates/deltaring-connectors/src/dialects/mssql.rs) 或 [oracle.rs](crates/deltaring-connectors/src/dialects/oracle.rs) 实现 `EnterpriseRdbmsDialect`，即可零样板代码直接获得 `AdbcDialectSource` 与 `AdbcDialectSink` 的全量分片、参数化查询、`MERGE INTO` 及表结构演进能力。
-
-### 方式三：进程外隔离 Sidecar（IPC 管道）
-
-对于依赖重型 C/C++ 驱动或独立运行时的数据库，参考 [worker.rs](crates/deltaring-connectors/src/mongodb/worker.rs) 实现基于零拷贝 Arrow IPC 的 `SidecarControlReq` / `SidecarControlResp` 子进程协议，由宿主侧 `IpcSidecarBridge` 自动托管生命周期与崩溃重启。
-
----
-
-## 4. 脚本与 SQL 使用示例
-
-### 示例 1：SQL 与 JSON 脚本编译、校验及 Rust 算子弹出（`deltaring` CLI）
-
-1. **直接用 ANSI SQL 编译计算拓扑（`.pb`）并查看列级血缘**：
-   ```bash
-   cargo run -p deltaring-cli -- compile \
-     --sql "SELECT symbol, price / volume AS unit_px FROM ticks WHERE volume > 0.0" \
-     --table "ticks:symbol:utf8,price:f64,volume:f64" \
-     --pipeline-id 7 \
-     --name tick_sql_cli \
-     -o plan.pb
-
-   cargo run -p deltaring-cli -- inspect plan.pb --json
-   ```
-
-2. **用 JSON 描述文件编译流算子 DAG 并弹出独立无锁 Safe Rust 代码（`eject`）**：
-   ```json
-   // pipeline_spec.json
-   {
-     "pipeline_id": 42,
-     "name": "spec_filter_vwap",
-     "schema_version": 2,
-     "nodes": [
-       { "node_id": 1, "operator_kind": "min_volume_filter", "config": { "min_volume": 5.0 } },
-       { "node_id": 2, "operator_kind": "causal_vwap", "config": {} }
-     ],
-     "edges": [
-       { "from_node_id": 1, "to_node_id": 2, "partition": "forward" }
-     ]
-   }
-   ```
-   ```bash
-   cargo run -p deltaring-cli -- compile --spec pipeline_spec.json -o spec_plan.pb
-   cargo run -p deltaring-cli -- eject --plan spec_plan.pb -o cartridge.rs
-   cargo run -p deltaring-cli -- validate-wasm my_operator.wat --max-memory-mb 16 --json
-   ```
-
-### 示例 2：`deltaringd` PG Wire 控制面 + `psql` SQL 脚本
-
-1. **启动 `deltaringd` 控制面（PostgreSQL v3 线协议）**：
-   ```bash
-   cargo run -p deltaringd --features control-plane -- --serve-pg 127.0.0.1:5432
-   ```
-   > 离线轻量自检可执行：`cargo run -p deltaringd -- --self-check`
-
-2. **使用标准 `psql` 客户端或 SQL 脚本管理管道与查看铁账**：
-   ```sql
-   -- 创建实时流计算管道
-   CREATE PIPELINE live_vwap_pipe AS SELECT symbol, price FROM ticks;
-
-   -- 查看活跃管道与系统状态表
-   SHOW PIPELINES;
-   SELECT * FROM deltaring_sys.pipelines;
-   SELECT * FROM deltaring_sys.iron_ledgers;
-   SELECT * FROM deltaring_sys.backpressure;
-
-   -- 在线热更新与下线
-   HOTSWAP PIPELINE live_vwap_pipe;
-   DROP PIPELINE IF EXISTS live_vwap_pipe;
-   ```
-   也可单行脚本批处理执行：
-   ```bash
-   psql "host=127.0.0.1 port=5432 user=deltaring dbname=deltaring sslmode=disable" \
-     -v ON_ERROR_STOP=1 \
-     -c "CREATE PIPELINE p1 AS SELECT symbol, price FROM ticks" \
-     -c "SELECT * FROM deltaring_sys.pipelines" \
-     -c "SELECT * FROM deltaring_sys.iron_ledgers"
-   ```
-
-### 示例 3：仓库内置校验与真库实测脚本（PowerShell）
+## 3. 一键发版门禁与真容器实测脚本
 
 ```powershell
-# 全工作区单测与集成测试
-cargo test --workspace
-cargo test -p deltaring-connectors --all-features
-cargo clippy --workspace --all-targets --all-features -- -D warnings
+# 全量发版门禁（静态 <=400 行/2-unsafe/DAG、Clippy、全仓单测、<25MiB 边缘包、T5 基准、T4 长稳及 6 大真容器）
+powershell -ExecutionPolicy Bypass -File scripts/verify_release_gates.ps1
 
-# 一键运行本地离线子进程、SIGKILL 恢复、Fuzz 及可选 Docker 真库实测（PG16 / SeaweedFS / Kafka）
-.\scripts\run_all_local_real_tests.ps1 -SkipDocker -SkipExternalReaders
+# 无 Docker 本地快速回归门禁
+powershell -ExecutionPolicy Bypass -File scripts/verify_release_gates.ps1 -SkipDocker -SkipExternalReaders
 
-# 单独运行 Docker MySQL 8.0 <-> PostgreSQL 16 双向 2PC 混沌与 64-VNode 对账
-cargo test -p deltaring-connectors --test real_mysql8_binlog_gtid_and_xa_sink -- --ignored --nocapture
-cargo test -p deltaring-connectors --test real_stage4_cross_db_pg16_mysql8_chaos -- --ignored --nocapture
+# 全量本地真集成测试（所有容器纯内存 --tmpfs，测完强制校验 containers=0 volumes=0）
+powershell -ExecutionPolicy Bypass -File scripts/run_all_local_real_tests.ps1
 ```
 
 ---
 
-## 5. 文档导航与开源协议
+## 4. 权威文档与开源许可
 
-- [架构设计说明书](docs/architecture/deltaring_v3_0.md) · [目录与依赖 DAG](docs/architecture/DIRECTORY_DESIGN.md) · [连接器架构规范](docs/architecture/CONNECTOR_ARCHITECTURE.md)
-- [需求规格与路线图](docs/REQUIREMENTS_AND_ROADMAP.md) · [Phase-0 实测基准台账](docs/PHASE0_FALSIFICATION.md) · [贡献者与内核不变量指南](AGENTS.md)
-- **开源协议**：[Apache License, Version 2.0](LICENSE)
+- [成熟产品功能完善清单](docs/PRODUCT_MATURITY_CHECKLIST.md) · [目录架构与依赖 DAG](docs/architecture/DIRECTORY_DESIGN.md) · [异构连接器架构设计](docs/architecture/CONNECTOR_ARCHITECTURE.md)
+- [Sidecar IPC 协议规范（`DIPC` v1）](docs/SIDECAR_PROTOCOL.md) · [真实集成测试边界与硬件方案](docs/REAL_INTEGRATION_TEST_PLAN.md) · [微内核架构不变量指南](AGENTS.md)
+- **开源许可**：[Apache License, Version 2.0](LICENSE)

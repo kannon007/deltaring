@@ -91,10 +91,7 @@ pub fn is_transient_error(err: &ConnectorError) -> bool {
         ),
         ConnectorError::Transport(msg) => {
             let lower = msg.to_ascii_lowercase();
-            if NON_TRANSIENT_HINTS.iter().any(|h| lower.contains(h)) {
-                return false;
-            }
-            true
+            !NON_TRANSIENT_HINTS.iter().any(|h| lower.contains(h))
         }
         ConnectorError::Protocol(msg) => {
             let lower = msg.to_ascii_lowercase();

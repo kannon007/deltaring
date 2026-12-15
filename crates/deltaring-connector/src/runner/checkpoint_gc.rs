@@ -85,13 +85,9 @@ fn is_safe_gc_path(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
         return false;
     };
-    if name == "manifest.json"
+    !(name == "manifest.json"
         || name == "sync_manifest.json"
-        || (name.starts_with("manifest_staged_e") && name.ends_with(".json"))
-    {
-        return false;
-    }
-    true
+        || (name.starts_with("manifest_staged_e") && name.ends_with(".json")))
 }
 
 fn remove_paths_best_effort(paths: &[PathBuf]) {

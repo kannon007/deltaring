@@ -86,19 +86,26 @@ fn scan_build_output_file(output_file: &Path, native_dirs: &mut BTreeSet<PathBuf
     };
     for line in text.lines() {
         let Some(rest) = line
+            .trim()
             .strip_prefix("cargo:rustc-link-search=")
-            .or_else(|| line.strip_prefix("cargo::rustc-link-search="))
+            .or_else(|| line.trim().strip_prefix("cargo::rustc-link-search="))
         else {
             continue;
         };
         if let Some(dir) = rest.strip_prefix("native=") {
-            native_dirs.insert(PathBuf::from(dir));
+            native_dirs.insert(PathBuf::from(dir.trim()));
         } else if let Some(dir) = rest.strip_prefix("all=") {
-            native_dirs.insert(PathBuf::from(dir));
+            native_dirs.insert(PathBuf::from(dir.trim()));
         } else if !rest.contains('=') {
-            native_dirs.insert(PathBuf::from(rest));
+            native_dirs.insert(PathBuf::from(rest.trim()));
         }
     }
+}
+
+fn scan_build_script_outputs(dir: &Path, native_dirs: &mut BTreeSet<PathBuf>) {
+    // Legacy Cargo layout writes build-script stdout to `output`; Cargo 1.99+ build-dir-new-layout writes `stdout`.
+    scan_build_output_file(&dir.join("output"), native_dirs);
+    scan_build_output_file(&dir.join("stdout"), native_dirs);
 }
 
 /// Discovers `libdeltaring_plan*.rlib`, dependency search dirs, and native link dirs across both
@@ -121,7 +128,7 @@ fn discover_cargo_link_env(current_exe: &Path) -> (PathBuf, Vec<PathBuf>, Vec<Pa
             if !p1.is_dir() {
                 continue;
             }
-            scan_build_output_file(&p1.join("output"), &mut native_dirs);
+            scan_build_script_outputs(&p1, &mut native_dirs);
             scan_artifact_dir(&p1.join("out"), &mut best_plan, &mut dep_dirs);
             if let Ok(level2) = fs::read_dir(&p1) {
                 for e2 in level2.flatten() {
@@ -129,13 +136,13 @@ fn discover_cargo_link_env(current_exe: &Path) -> (PathBuf, Vec<PathBuf>, Vec<Pa
                     if !p2.is_dir() {
                         continue;
                     }
-                    scan_build_output_file(&p2.join("output"), &mut native_dirs);
+                    scan_build_script_outputs(&p2, &mut native_dirs);
                     scan_artifact_dir(&p2.join("out"), &mut best_plan, &mut dep_dirs);
                     if let Ok(level3) = fs::read_dir(&p2) {
                         for e3 in level3.flatten() {
                             let p3 = e3.path();
                             if p3.is_dir() {
-                                scan_build_output_file(&p3.join("output"), &mut native_dirs);
+                                scan_build_script_outputs(&p3, &mut native_dirs);
                             }
                         }
                     }

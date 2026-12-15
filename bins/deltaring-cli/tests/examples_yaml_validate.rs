@@ -89,6 +89,7 @@ fn all_examples_jobs_yaml_parse_and_validate() {
         "kafka_to_postgres.yaml",
         "mongo_to_iceberg.yaml",
         "mysql_to_clickhouse.yaml",
+        "mysql_to_doris.yaml",
         "pg_reconcile_and_shadow.yaml",
         "pg_to_iceberg_tls.yaml",
     ];
@@ -188,5 +189,29 @@ fn all_examples_jobs_yaml_parse_and_validate() {
                 .compile_sql(spec.resolved_pipeline_id(), &spec.name, 1, sql)
                 .unwrap_or_else(|e| panic!("{file_name}: transform.sql failed to compile: {e}"));
         }
+    }
+}
+
+#[test]
+fn all_quickstart_job_yamls_parse_and_validate() {
+    let qs_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("examples")
+        .join("quickstart");
+    for sub in ["pg-to-iceberg", "pg-to-clickhouse"] {
+        let path = qs_dir.join(sub).join("job.yaml");
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let (_unexpanded, _raw_json) = parse_job_yaml_unexpanded(&raw)
+            .unwrap_or_else(|e| panic!("{sub}/job.yaml: parse_job_yaml_unexpanded failed: {e}"));
+        let spec = parse_job_yaml_expanded(&raw)
+            .unwrap_or_else(|e| panic!("{sub}/job.yaml: parse_job_yaml_expanded failed: {e}"));
+        spec.validate()
+            .unwrap_or_else(|e| panic!("{sub}/job.yaml: JobSpec::validate() failed: {e}"));
+        assert!(
+            spec.secret_values().is_empty(),
+            "{sub}/job.yaml: local quickstart must not embed any hardcoded secret credentials"
+        );
     }
 }

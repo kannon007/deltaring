@@ -8,7 +8,7 @@
 
 [Unit]
 Description=DeltaRing Single-Job Sync & Compute Pipeline (%i)
-Documentation=https://github.com/deltaring/deltaring
+Documentation=https://github.com/kannon007/deltaring
 After=network-online.target
 Wants=network-online.target
 

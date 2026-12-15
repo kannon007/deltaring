@@ -2,152 +2,146 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**DeltaRing** is a speed-first, zero-serialization streaming + batch incremental sync and stateful compute microkernel built on **Safe Rust**, **Apache Arrow (`60.2`)**, and **DBSP $\mathbb{Z}$-set algebra** (`deltaring` full CLI + `deltaringd` single-job runner + `deltaring-mongo-sidecar` isolated official MongoDB worker).
-
+[![CI](https://github.com/kannon007/deltaring/actions/workflows/ci.yml/badge.svg)](https://github.com/kannon007/deltaring/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/kannon007/deltaring?include_prereleases)](https://github.com/kannon007/deltaring/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](rust-toolchain.toml)
+[![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](rust-toolchain.toml)
+
+**Stream PostgreSQL & MySQL CDC directly to Apache Iceberg v2, ClickHouse, and Apache Doris / StarRocks — in a single Safe Rust binary. No Kafka. No Spark. No JVM.**
+
+DeltaRing is a zero-serialization, streaming + batch incremental sync and stateful compute engine built on **Safe Rust**, **Apache Arrow (`60.2`)**, and **DBSP $\mathbb{Z}$-set algebra**.
 
 ---
 
-## Quick Start (Single-Job Process Model)
+## Why DeltaRing?
 
-DeltaRing runs strictly as **one job per OS process** (no idle multi-tenant session server):
-- **Batch jobs (`full_snapshot` / `incremental_batch`)** commit, verify the 5-term Iron Ledger, print a JSON exit summary, and immediately `exit(0)`.
-- **Streaming jobs (`cdc_only` / `snapshot_then_cdc`)** run in the foreground (multiplexing `200+` tables over one replication connection) for `systemd` / Docker / Kubernetes supervision, supporting graceful `SIGTERM`/`SIGINT` checkpoint drain and `< 5 ms` `SIGHUP` Wasm/table hot-reload.
-
-### 1. Build & Verify
-
-```bash
-# Run full workspace unit & real integration tests
-cargo test --workspace --all-features
-
-# Run built-in offline microkernel self-check
-cargo run -p deltaringd -- --self-check
-
-# Build maximum-speed unified release binaries (opt-level=3, fat LTO, Linux default jemalloc)
-cargo build --profile release-max -p deltaring-cli -p deltaringd -p deltaring-mongo-sidecar
-
-# Optional: build multi-stage Debian minimal container image (ships deltaring, deltaringd, deltaring-mongo-sidecar)
-docker build --build-arg TARGET_CPU=x86-64-v3 -t deltaring:latest .
-```
-
-### 2. Run a Declarative `job.yaml` (Zero Rust Code Required)
-
-Curated, CI-validated production templates (with native `rustls` TLS/HTTPS & `${ENV:...}` secrets) live in [examples/jobs/](examples/jobs/):
-- [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_tls.yaml) — PostgreSQL 16 TLS `verify_full` -> Iceberg v2 S3 HTTPS + auto `compact`
-- [mysql_to_clickhouse.yaml](examples/jobs/mysql_to_clickhouse.yaml) — MySQL 8 GTID TLS -> ClickHouse 24+ HTTPS `CollapsingMergeTree`
-- [kafka_to_postgres.yaml](examples/jobs/kafka_to_postgres.yaml) — Kafka TLS + SASL `SCRAM-SHA-256` -> PostgreSQL 2PC + `C2` privacy masking
-- [mongo_to_iceberg.yaml](examples/jobs/mongo_to_iceberg.yaml) — MongoDB 7 Sidecar TLS -> Iceberg v2 (local/S3)
-- [pg_reconcile_and_shadow.yaml](examples/jobs/pg_reconcile_and_shadow.yaml) — PG -> PG with `C1` reconcile + SQL transform + `P4` HTTPS micro-batch callout
-
-```bash
-# Preflight-check source/sink TLS, privileges, REPLICA IDENTITY, PKs & disk headroom
-deltaring doctor examples/jobs/pg_to_iceberg_tls.yaml
-
-# Dry-run sample batches with zero sink/checkpoint writes
-deltaring dry-run examples/jobs/pg_to_iceberg_tls.yaml --limit 20
-
-# Execute job directly (batch exits 0; streaming runs foreground for systemd/Docker)
-deltaring run examples/jobs/pg_to_iceberg_tls.yaml
-
-# Or precompile a job.pb bundle (embeds SQL topology + Wasm) for deterministic deployment
-deltaring compile examples/jobs/pg_to_iceberg_tls.yaml -o orders_cdc.pb --discover-schemas --embed-wasm
-deltaringd run orders_cdc.pb
-```
-
-For Linux hosts managed by `systemd`, install the hardened unit template [deploy/systemd/deltaring@.service](deploy/systemd/deltaring@.service).
-
-### 3. Production Operations & Commercial CLI Commands
-
-```bash
-# Inspect live/last status & 5-term Iron Ledger from atomic status.json
-deltaring status orders_cdc.yaml --json
-
-# Compare two job configs against existing checkpoint/ring snapshots before rollout
-deltaring diff orders_v1.yaml orders_v2.yaml
-
-# Inspect, export, or replay rolling Zstd Parquet DLQ records after fixing downstream schema
-deltaring dlq list orders_cdc.yaml --limit 50
-deltaring dlq replay --job orders_cdc.yaml --table public.orders
-
-# Recover a single Quarantined table without rescanning healthy tables
-deltaring recover-table orders_cdc.yaml --table public.orders
-
-# [C1] Zero-scan 65,536-VNode financial reconciliation report & targeted single-bucket repair
-deltaring reconcile orders_cdc.yaml --format json --out report.json --repair
-
-# [C4] JVM-free single-binary Iceberg small-file & Equality Delete compaction + orphan GC
-deltaring compact orders_cdc.yaml --target-file-mb 128 --keep-snapshots 5 --gc-orphans
-
-# [C3] Fork prod snapshot + recorded L0 callout cache to shadow-diff candidate SQL/Wasm (0 prod writes, 0 API spend)
-deltaring shadow-diff --baseline orders_v1.yaml --candidate orders_v2.yaml --fail-on-diff
-
-# Compile stateful ANSI SELECT SQL / eject standalone Safe Rust / validate Wasm ABI v2
-deltaring compile --sql "SELECT symbol, price / volume AS unit_px FROM ticks WHERE volume > 0.0" \
-  --table "ticks:symbol:utf8,price:f64,volume:f64" -o plan.pb
-deltaring eject --plan plan.pb -o cartridge.rs
-deltaring validate-wasm my_operator.wasm --max-memory-mb 16 --json
-```
+- **Single Binary, Single-Job Process Model**: One declarative `job.yaml` runs one OS process (`deltaring run job.yaml`)—no idle multi-tenant cluster, no JVM heap tuning, and no Kafka/Flink stack to babysit. Batch jobs exit `0` with a JSON ledger summary; streaming jobs multiplex `200+` tables over one replication connection under `systemd`, Docker, or Kubernetes.
+- **JVM-Free Apache Iceberg v2 + Built-In Compaction**: Writes partitioned Parquet data and Equality Deletes straight to local storage or S3 HTTPS (atomic `If-None-Match` CAS), and compacts small files & deletes with `deltaring compact`—no Spark cluster required.
+- **Zero-HashMap OLAP & Bit-Exact Determinism**: Maps DBSP Z-set `+1 / -1` streams directly to ClickHouse `CollapsingMergeTree` (`ArrowStream`) and Doris / StarRocks `__op` 2PC Stream Load. Identical pipelines at `batch=64` (streaming) and `batch=16,384` (batch) produce bit-identical bytes.
+- **Production Safety Built In**: Per-row dirty data never kills a batch (isolated via 1-bit `dlq_mask` to rolling Zstd Parquet DLQ), every epoch checks the 5-term Iron Ledger (`source + synthesized == committed + filtered + dlq`), and all connectors use native pure-Rust `rustls` TLS 1.2/1.3 & mTLS.
 
 ---
 
-## 1. Performance & Measured Benchmarks
+## Quickstart (3 Minutes)
 
-All metrics below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-units=1`) builds via `scripts/verify_release_gates.ps1`:
+### 1. Install Prebuilt Binary or Container Image
 
-| Benchmark / Gate | Measured Result | Target / Red-Line |
-| :--- | :--- | :--- |
-| **Cross-thread micro-batch ring latency** (`rtrb` SPSC, `batch=64`) | **`P50 = 4.10 µs`** · **`P99 = 4.70–5.30 µs`** | `< 2,000 µs` (`2 ms`) |
-| **1M-key stateful operator throughput** (`1,048,576` keys, SoA + ROF) | **`5.73 M rows/s`** median (**`6.17 M/s`** peak) | Single-core zero-SerDe execution |
-| **32-group `VNode` paged CoW snapshot freeze** (`1,048,576` keys) | **`5.3–6.7 µs`** freeze · **`2.73%`** CoW page copy | `< 3%` memory delta, strict `Read-Your-Writes` |
-| **Stream vs Batch bit-exact determinism** (`batch=64` vs `batch=16,384`) | **`100% MATCH`** (`0x9486fd006a4258e9`) | Bit-identical across dirty rows, retractions, heartbeats & DDL |
-| **Connector fast paths & 200-table VOQ** (`connector_stage2_bench`) | Splice **`870 M/s`** · `__op` **`296 M/s`** · Path C **`2.49 M/s`** · VOQ-200 **`141 M/s`** · 32k-VNode FP **`7.88 M/s`** | Zero-copy Arrow `StringView` / `BinaryView` |
-| **Hardware crypto, columnar PG & pooled HTTP** (`--release` probes) | PG text **`8.50 M/s`** (`49.7x`) · C2 HMAC **`8.83 M/s`** (`11.5x`) · Kafka CRC32C **`20.3 GB/s`** (`42.2x`) · Chunked **`326 MB/s`** (`23.9x`) | Pure-Rust `rustls`/`ring`, `ureq` Keep-Alive pool, zero `aws-lc-rs`/`openssl-sys` |
-| **Unified speed-first build profile** (`--profile release-max`) | `opt-level=3`, `lto="thin"`, `panic="abort"`, Linux `jemalloc` | `deltaringd` `50.95 MiB`, `deltaring` `54.15 MiB`, `deltaring-mongo-sidecar` `14.48 MiB` |
-| **Sustained endurance stability** (`T4 --release`, 322 epochs) | `RSS 11.49 -> 12.47 MiB` · `0` ledger errors | Zero leaks under 200-table VOQ + Ring + GC + Sidecar + Callout |
+```bash
+# Linux x86_64 or aarch64 prebuilt binary (glibc 2.36+, includes deltaring / deltaringd / deltaring-mongo-sidecar)
+TAG=v0.1.0-rc.1
+ARCH=$(uname -m)
+curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
+
+# Or pull the multi-arch GHCR container image (linux/amd64 + linux/arm64)
+docker pull ghcr.io/kannon007/deltaring:0.1.0-rc.1
+```
+
+### 2. Run a Live Local CDC Demo (Docker Compose)
+
+**PostgreSQL 16 -> Apache Iceberg v2 (Zero JVM):**
+
+```bash
+cd examples/quickstart/pg-to-iceberg
+DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 docker compose up -d
+
+# Mutate rows in Postgres and watch live Iceberg v2 CDC + compaction
+docker compose exec postgres psql -U postgres -d postgres -c \
+  "INSERT INTO public.orders (order_id, symbol, amount, status) VALUES (4, 'AVAX-USD', 310.0, 'filled');"
+docker compose exec deltaring deltaring status /etc/deltaring/job.yaml --json
+docker compose exec deltaring deltaring compact /etc/deltaring/job.yaml --dry-run --json
+```
+
+**PostgreSQL 16 -> ClickHouse 24 (`CollapsingMergeTree`):**
+
+```bash
+cd examples/quickstart/pg-to-clickhouse
+DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 docker compose up -d
+
+docker compose exec clickhouse clickhouse-client --database analytics \
+  --query "SELECT order_id, symbol, amount, status FROM orders FINAL ORDER BY order_id"
+docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --format json
+```
+
+See the full walkthrough in [docs/guide/quickstart.md](docs/guide/quickstart.md).
 
 ---
 
-## 2. Supported Source, Sink & Extension Matrix
+## Supported Sources, Sinks & Extensions
 
-All database, broker, lakehouse, webhook, and HTTP callout endpoints support unified native **`rustls` (`ring` backend) TLS 1.2/1.3 & mTLS** (`disable | prefer | require/verify_full | verify_ca | insecure_skip_verify`), pooled Keep-Alive sync HTTP/HTTPS (`ureq`), and hardware-accelerated crypto/CRC (`sha2`, `hmac`, `pbkdf2`, `rsa`, `crc32c`, `crc32fast`).
+All database, broker, lakehouse, webhook, and HTTP callout endpoints support unified native **`rustls` (`ring` backend) TLS 1.2/1.3 & mTLS**, pooled Keep-Alive sync HTTP/HTTPS (`ureq`), and `${ENV:...}` credential redaction.
 
-| Engine / Protocol | Source Capabilities | Sink & Commit Guarantee | Runtime Track |
+| Engine / Protocol | Source Capabilities | Sink & Commit Guarantee | Integration |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`, `ctid`/`(tableoid,ctid)` keyless & PK splits, columnar text decode, `pgoutput` v1/v2 streaming txns + savepoints, partitioned root folding, TOAST cache, logical heartbeat | Micro-batch SQL & `COPY (FORMAT BINARY)` staging (`SingleTxnLedger` / `Prepared2Pc`), orphan `UNLOGGED` startup GC | Native Safe Rust |
-| **MySQL 8.0 / MariaDB** | TLS `CLIENT_SSL` + `caching_sha2_password` RSA-OAEP & `mysql_native_password`, composite-PK splits, Binlog Row v2 / MySQL & MariaDB GTID, Zstd `Transaction_payload_event`, shadow-table filter, failover GTID re-seek | `ON DUPLICATE KEY UPDATE`, partial updates, safe online DDL (`SingleTxnLedger` / `Xa2Pc`) | Native Safe Rust |
-| **Apache Kafka 3.9+** | Pure-Rust wire + TLS (`Metadata/ListOffsets/Fetch`, zero `rdkafka`), `SASL/PLAIN` & `SCRAM-SHA-256`, `None/Snappy/LZ4/Zstd`, dynamic partition expansion, `READ_COMMITTED`, 5 columnar codecs (`CDC JSON`/`JSONL`/`CSV`/`Arrow IPC`/dynamic `Protobuf`) | Idempotent & transactional `Produce` (`IdempotentReplay` + `InFlightEpochFence`) | Native Safe Rust |
-| **Apache Iceberg v2 & Object Storage Files** | Local FS, pooled HTTPS S3 SigV4 (`If-None-Match` CAS), Iceberg REST Catalog, hidden partitions (`bucket`/`truncate`/`day`/`hour`), Equality Delete MoR reads, incremental Parquet/CSV files | Parallel multi-partition S3 Parquet data + Equality Delete uploads, `AtomicCas`, `deltaring compact` small-file & delete compactor + fail-closed orphan GC | Native Safe Rust |
-| **ClickHouse 24+** | Pooled HTTPS keyset-split `ClickHouseSource` (`FORMAT ArrowStream`), C1 `reconcile`-compatible | Coalesced `ArrowStream` POST; direct Z-set `+1/-1` -> `CollapsingMergeTree` / `VersionedCollapsingMergeTree` `Sign` (zero HashMap folding), `ReplacingMergeTree`, `insert_deduplication_token` | Native Safe Rust |
-| **StarRocks / Apache Doris** | Parallel split `OlapSource` (TLS) | Multi-FE HA failover, live `DESCRIBE` reflection, dynamic date partitions, zero-HashMap `__op` pooled HTTP/HTTPS `TwoPhase` Stream Load | Native Safe Rust |
-| **MongoDB 7** | Standalone `deltaring-mongo-sidecar` powered by official `mongodb = "=3.6.0"` + `bson 3.1` (TLS, `SCRAM-SHA-256`, Canonical ExtJSON v2 & `Decimal128`, `--doctor` probe), mixed `_id` splits, `_overflow_json(128)`, Change Streams `resumeAfter` | Idempotent ordered `bulkWrite` + `InFlightEpochFence` | Isolated IPC Sidecar |
-| **Oracle / SQL Server** | `AdbcSqlBridge` (`SubprocessSidecar` default for C drivers), Oracle `AS OF SCN` / `ROWID`, MSSQL `SNAPSHOT` / `MIN_ACTIVE_ROWVERSION()-1`, chunked LOB + 1-bit DLQ, CDC sidecar framing | Dialect `MERGE INTO` / `DELETE` / staging (`AdbcDialectSink`) | ADBC + IPC Sidecar |
+| **PostgreSQL 16** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`, keyless (`ctid`) & PK splits, columnar text decode, `pgoutput` v1/v2 streaming txns, partitioned table folding, TOAST cache, logical heartbeat | Micro-batch SQL & `COPY (FORMAT BINARY)` staging (`SingleTxnLedger` / `Prepared2Pc`), orphan `UNLOGGED` GC | Native Safe Rust |
+| **MySQL 8.0 / MariaDB** | TLS `CLIENT_SSL` + `caching_sha2_password` / `mysql_native_password`, composite-PK splits, Binlog Row v2 / GTID, Zstd `Transaction_payload_event`, shadow-table filter, failover GTID re-seek | `ON DUPLICATE KEY UPDATE`, partial updates, safe online DDL (`SingleTxnLedger` / `Xa2Pc`) | Native Safe Rust |
+| **Apache Iceberg v2 & Files** | Local FS, S3 HTTPS SigV4 (`If-None-Match` CAS), Iceberg REST Catalog, hidden partitions (`bucket`/`truncate`/`day`/`hour`), Equality Delete MoR reads, Parquet/CSV files | Multi-partition parallel S3 Parquet data + Equality Delete uploads, `AtomicCas`, `deltaring compact` + fail-closed orphan GC | Native Safe Rust |
+| **ClickHouse 24+** | Pooled HTTPS keyset-split `ClickHouseSource` (`FORMAT ArrowStream`), C1 `reconcile`-compatible | Coalesced `ArrowStream` POST; direct Z-set `+1/-1` -> `CollapsingMergeTree` / `VersionedCollapsingMergeTree`, `ReplacingMergeTree`, `insert_deduplication_token` | Native Safe Rust |
+| **Apache Doris / StarRocks** | Parallel split `OlapSource` (TLS) | Multi-FE HA failover, live `DESCRIBE` reflection, automatic dynamic date partitions, zero-HashMap `__op` pooled HTTP/HTTPS `TwoPhase` Stream Load | Native Safe Rust |
+| **Apache Kafka 3.9+** | Pure-Rust wire + TLS (zero `rdkafka`), `SASL/PLAIN` & `SCRAM-SHA-256`, `None/Snappy/LZ4/Zstd`, dynamic partitions, `READ_COMMITTED`, 5 columnar codecs (`CDC JSON`/`JSONL`/`CSV`/`Arrow IPC`/`Protobuf`) | Idempotent & transactional `Produce` (`IdempotentReplay` + `InFlightEpochFence`) | Native Safe Rust |
+| **MongoDB 7** | Isolated `deltaring-mongo-sidecar` using official `mongodb = "=3.6.0"` + `bson 3.1` (TLS, `SCRAM-SHA-256`, Canonical ExtJSON v2 & `Decimal128`, `--doctor`), mixed `_id` splits, Change Streams `resumeAfter` | Idempotent ordered `bulkWrite` + `InFlightEpochFence` | Isolated IPC Sidecar |
+| **Oracle / SQL Server** | `AdbcSqlBridge` (`SubprocessSidecar` isolation), Oracle `AS OF SCN`/`ROWID`, MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`, chunked LOB + 1-bit DLQ, CDC sidecar framing | Dialect `MERGE INTO` / `DELETE` / staging (`AdbcDialectSink`) | ADBC + IPC Sidecar |
 
-### Compute, Privacy & External Enrichment Extensions
-- **Stateful ANSI `SELECT` SQL (`deltaring-plan`)**: `INNER` / `LEFT JOIN` (distinct-PK `SIDE_RCNT`), compile-time causal `AS OF JOIN` (`t_right <= t_left`), `TUMBLE` / `HOP` event-time windows, `ROW_NUMBER() = 1` dedup, watermark-driven State TTL, and one-click `eject` to Safe Rust.
-- **Stateless Multi-Column Wasm (`deltaring-wasm`)**: Arrow C ABI v2 (`Int64`, `Float64`, `Decimal128`, `Timestamp`, `Utf8View`, `BinaryView`, mandatory `deltaring_reset_arena`, `< 5 ms` hot-swap, `ffi_guard.rs <= 150L` sole `unsafe` boundary; see [examples/wasm-guest-v2](examples/wasm-guest-v2)).
-- **In-Flight Privacy Masking (`C2`)**: Zero-copy deterministic cross-table hardware-accelerated HMAC tokenization (50-table `JOIN` parity), format-preserving masks, JSON path masking, and restart-persistent `NewColumnPolicy` (`allow | mask_default | pause_table`).
-- **Generic HTTPS Micro-Batch Callout (`P4`) & Shadow Diff (`C3`)**: 64-row coalesced Keep-Alive HTTPS enrichment (`deltaring-gateway::async_batch`) with hard `SessionBudgetGuard` quota + L0 deterministic cache (`callout_l0.bin`) replayed offline with zero API spend by `deltaring shadow-diff`.
+### Built-In Compute, Compliance & Day-2 Ops
+
+- **Stateful ANSI `SELECT` SQL**: `INNER`/`LEFT JOIN`, causal `AS OF JOIN` (`t_right <= t_left`), `TUMBLE`/`HOP` event-time windows, `ROW_NUMBER() = 1` dedup, watermark State TTL, and `deltaring eject` to standalone Safe Rust.
+- **Stateless Multi-Column Wasm v2**: Zero-copy Arrow C ABI v2 plugins with `< 5 ms` `SIGHUP` hot-swap (see [examples/wasm-guest-v2](examples/wasm-guest-v2)).
+- **In-Flight Privacy Masking (`C2`)**: Deterministic cross-table HMAC tokenization (preserving `JOIN` parity), format-preserving masks, JSON path masking, and `NewColumnPolicy` (`allow | mask_default | pause_table`).
+- **HTTPS Micro-Batch Callout (`P4`) & Shadow Diff (`C3`)**: 64-row coalesced Keep-Alive HTTPS enrichment with hard session quotas + offline L0 replay cache for zero-write, zero-API-spend `deltaring shadow-diff`.
 
 ---
 
-## 3. Verification & Release Gate Scripts
+## Core CLI Commands
 
-```powershell
-# Full automated release gate (static <=400L/2-unsafe/DAG/dep-guards, clippy, tests, release-max binaries, T5 benches, T4 endurance, 6 live Docker engines)
-powershell -ExecutionPolicy Bypass -File scripts/verify_release_gates.ps1
-
-# Fast offline/local gate without Docker containers
-powershell -ExecutionPolicy Bypass -File scripts/verify_release_gates.ps1 -SkipDocker -SkipExternalReaders
-
-# Full local real-integration test suite (ephemeral --tmpfs containers, verified containers=0 volumes=0)
-powershell -ExecutionPolicy Bypass -File scripts/run_all_local_real_tests.ps1
+```bash
+deltaring doctor job.yaml                          # Preflight TLS, DB permissions, slots, PKs & disk headroom
+deltaring dry-run job.yaml --limit 20              # Sample source + transforms with zero sink/checkpoint writes
+deltaring run job.yaml                             # Run batch (exits 0) or streaming CDC (foreground for systemd/Docker)
+deltaring diff v1.yaml v2.yaml                     # Check config & state snapshot compatibility before rollout
+deltaring status job.yaml --json                   # Live lag & 5-term Iron Ledger from atomic status.json
+deltaring dlq list job.yaml --limit 50             # Inspect rolling Zstd Parquet Dead-Letter Queue
+deltaring dlq replay --job job.yaml --table t      # Replay fixed DLQ rows
+deltaring recover-table job.yaml --table public.t  # Recover one Quarantined table without rescanning healthy ones
+deltaring reconcile job.yaml --format json --repair # 65,536-VNode fingerprint verification & single-bucket hot-repair
+deltaring compact job.yaml --target-file-mb 128 --keep-snapshots 5 --gc-orphans
+deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 ```
 
+Production YAML templates: [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_tls.yaml) · [mysql_to_clickhouse.yaml](examples/jobs/mysql_to_clickhouse.yaml) · [mysql_to_doris.yaml](examples/jobs/mysql_to_doris.yaml) · [kafka_to_postgres.yaml](examples/jobs/kafka_to_postgres.yaml) · [mongo_to_iceberg.yaml](examples/jobs/mongo_to_iceberg.yaml) · [pg_reconcile_and_shadow.yaml](examples/jobs/pg_reconcile_and_shadow.yaml).
+
 ---
 
-## 4. Documentation & License
+## Measured Microkernel & Connector Benchmarks
 
-- [Product Maturity Checklist](docs/PRODUCT_MATURITY_CHECKLIST.md) · [Workspace & Dependency DAG](docs/architecture/DIRECTORY_DESIGN.md) · [Connector Architecture](docs/architecture/CONNECTOR_ARCHITECTURE.md)
-- [Sidecar IPC Protocol (`DIPC` v1)](docs/SIDECAR_PROTOCOL.md) · [Real Integration Test Plan](docs/REAL_INTEGRATION_TEST_PLAN.md) · [Contributor & Kernel Invariants](AGENTS.md)
-- **License**: [Apache License, Version 2.0](LICENSE)
+The numbers below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-units=1`) local regression gates (reproducible Linux end-to-end comparative benchmarks against JVM CDC stacks are in progress):
+
+| Microkernel / Hot-Path Gate | Measured Result | Notes |
+| :--- | :--- | :--- |
+| **Cross-thread SPSC ring latency** (`rtrb`, `batch=64`) | **`P50 = 4.10 µs`** · **`P99 = 4.70–5.30 µs`** | Target `< 2,000 µs` |
+| **1M-key stateful operator throughput** (`1,048,576` keys) | **`5.73 M rows/s`** median (**`6.17 M/s`** peak) | Single-core SoA + zero SerDe |
+| **32-group `VNode` CoW snapshot freeze** (`1M` keys) | **`5.3–6.7 µs`** freeze · **`2.73%`** page copy | Strict `Read-Your-Writes` |
+| **Stream vs Batch determinism** (`batch=64` vs `16,384`) | **`100%` bit-exact** (`0x9486fd006a4258e9`) | Across dirty rows, retractions, DDL |
+| **Connector hot paths & 200-table VOQ** | Splice **`870 M/s`** · `__op` **`296 M/s`** · VOQ-200 **`141 M/s`** · PG decode **`8.50 M/s`** · C2 HMAC **`8.83 M/s`** | Zero-copy Arrow `StringView` / `BinaryView` |
+| **Endurance stability** (`T4 --release`, 322 epochs) | **`RSS 11.49 -> 12.47 MiB`** · `0` ledger errors | 200-table VOQ + Ring + GC + Sidecar + Callout |
+
+---
+
+## Documentation & Contributing
+
+### User Guides
+- [Quickstart & Installation](docs/guide/quickstart.md)
+- [`job.yaml` Configuration Reference](docs/guide/job-yaml-reference.md)
+- [Production Connector Setup (Postgres / MySQL / Iceberg / ClickHouse / Doris)](docs/guide/connectors.md)
+- [Operations, `systemd` & Troubleshooting](docs/guide/operations.md)
+
+### Architecture & Contributor Docs
+- [Workspace Layout & Dependency DAG](docs/architecture/DIRECTORY_DESIGN.md) · [Connector Architecture](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [Core Engine Spec](docs/architecture/deltaring_v3_0.md)
+- [Sidecar IPC Protocol (`DIPC` v1)](docs/SIDECAR_PROTOCOL.md) · [Real Integration Test Plan](docs/REAL_INTEGRATION_TEST_PLAN.md) · [Contributor Invariants](AGENTS.md)
+
+```bash
+# Build & verify from source (Rust 1.95+)
+cargo test --workspace --all-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo build --profile release-max -p deltaring-cli -p deltaringd -p deltaring-mongo-sidecar
+```
+
+**License**: [Apache License, Version 2.0](LICENSE)

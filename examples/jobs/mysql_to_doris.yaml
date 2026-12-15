@@ -1,0 +1,64 @@
+# MySQL 8.0 GTID (TLS verify_full) -> Apache Doris (HTTPS 2PC Stream Load + multi-FE failover + auto date partition).
+# Provide all ${ENV:...} values via /etc/deltaring/mysql_to_doris.env or shell environment.
+version: 1
+name: mysql_to_doris
+pipeline_id: 106
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: mysql
+  host: "${ENV:MYSQL_HOST}"
+  port: 3306
+  user: "${ENV:MYSQL_USER}"
+  password: "${ENV:MYSQL_PASSWORD}"
+  database: "${ENV:MYSQL_DATABASE}"
+  server_id: 20406
+  use_gtid: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/mysql-ca.pem
+
+tables:
+  include:
+    - shop.orders
+    - shop.order_items
+
+sink:
+  kind: doris
+  fe_http_addr: "https://doris-fe1.internal:8030"
+  failover_fe_http_addrs:
+    - "https://doris-fe2.internal:8030"
+  fe_mysql_port: 9030
+  failover_fe_mysql_addrs:
+    - "doris-fe2.internal:9030"
+  user: "${ENV:DORIS_USER}"
+  password: "${ENV:DORIS_PASSWORD}"
+  database: ods_shop
+  partition_by_date:
+    column: created_at
+    granularity: day
+    precreate_units: 3
+    retention_units: 90
+  require_exact_once: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/doris-ca.pem
+
+reconcile:
+  track_fingerprints: true
+  vnode_buckets: 65536
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/mysql_to_doris
+  checkpoint_interval_ms: 1000
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+  resource_guard:
+    max_rss_bytes: 2147483648
+    min_free_disk_bytes: 536870912
+
+observability:
+  metrics_bind: "127.0.0.1:9106"

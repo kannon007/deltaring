@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG BUILDER_IMAGE=rust:1.85-bookworm
+ARG BUILDER_IMAGE=rust:1.99-bookworm
 FROM ${BUILDER_IMAGE} AS builder
 
 # Optional microarchitecture tuning for x86_64 hosts (override with --build-arg TARGET_CPU=none for generic portability).

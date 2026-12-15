@@ -1,0 +1,37 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_replication_slots=4
+      - -c
+      - max_wal_senders=4
+    environment:
+      # Local demo network only; never use trust auth on reachable networks.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - ./init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  deltaring:
+    image: ${DELTARING_IMAGE:-ghcr.io/kannon007/deltaring:latest}
+    command: ["run", "/etc/deltaring/job.yaml"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:9101:9101"
+    volumes:
+      - ./job.yaml:/etc/deltaring/job.yaml:ro
+      - deltaring_iceberg_data:/var/lib/deltaring
+    restart: unless-stopped
+
+volumes:
+  deltaring_iceberg_data:

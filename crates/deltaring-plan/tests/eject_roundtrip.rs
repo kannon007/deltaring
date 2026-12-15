@@ -7,6 +7,7 @@
 //!    `PipelineAssembler::with_builtins().assemble(&topology)` in both `batch=64` (stream) and
 //!    `batch=16,384` (FastLanes batch) modes.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,31 +24,137 @@ use deltaring_plan::{
 use deltaring_ring::slice_into_deltaring_frames;
 use deltaring_state::ScopedTempDir;
 
-fn find_newest_deltaring_plan_rlib(deps_dir: &Path) -> PathBuf {
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    let entries = fs::read_dir(deps_dir)
-        .unwrap_or_else(|e| panic!("failed to read deps dir '{}': {e}", deps_dir.display()));
+fn resolve_profile_dir(current_exe: &Path) -> PathBuf {
+    for ancestor in current_exe.ancestors().skip(1) {
+        if let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) {
+            if matches!(name, "deps" | "build") {
+                if let Some(profile_dir) = ancestor.parent() {
+                    return profile_dir.to_path_buf();
+                }
+            }
+        }
+    }
+    current_exe.parent().expect("exe parent dir").to_path_buf()
+}
+
+fn is_linkable_artifact(name: &str) -> bool {
+    name.ends_with(".rlib")
+        || name.ends_with(".so")
+        || name.ends_with(".dll")
+        || name.ends_with(".dylib")
+        || name.ends_with(".lib")
+        || name.ends_with(".a")
+}
+
+fn scan_artifact_dir(
+    dir: &Path,
+    best_plan: &mut Option<(SystemTime, PathBuf)>,
+    dep_dirs: &mut BTreeSet<PathBuf>,
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut has_artifact = false;
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.starts_with("libdeltaring_plan-") && name.ends_with(".rlib") {
+        if is_linkable_artifact(name) {
+            has_artifact = true;
+        }
+        if (name.starts_with("libdeltaring_plan-") || name == "libdeltaring_plan.rlib")
+            && name.ends_with(".rlib")
+        {
             let modified = entry
                 .metadata()
                 .and_then(|m| m.modified())
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            if best.as_ref().is_none_or(|(t, _)| modified >= *t) {
-                best = Some((modified, path));
+            if best_plan.as_ref().is_none_or(|(t, _)| modified >= *t) {
+                *best_plan = Some((modified, path));
             }
         }
     }
-    best.map(|(_, p)| p).unwrap_or_else(|| {
+    if has_artifact {
+        dep_dirs.insert(dir.to_path_buf());
+    }
+}
+
+fn scan_build_output_file(output_file: &Path, native_dirs: &mut BTreeSet<PathBuf>) {
+    let Ok(text) = fs::read_to_string(output_file) else {
+        return;
+    };
+    for line in text.lines() {
+        let Some(rest) = line
+            .strip_prefix("cargo:rustc-link-search=")
+            .or_else(|| line.strip_prefix("cargo::rustc-link-search="))
+        else {
+            continue;
+        };
+        if let Some(dir) = rest.strip_prefix("native=") {
+            native_dirs.insert(PathBuf::from(dir));
+        } else if let Some(dir) = rest.strip_prefix("all=") {
+            native_dirs.insert(PathBuf::from(dir));
+        } else if !rest.contains('=') {
+            native_dirs.insert(PathBuf::from(rest));
+        }
+    }
+}
+
+/// Discovers `libdeltaring_plan*.rlib`, dependency search dirs, and native link dirs across both
+/// legacy (`target/<profile>/deps`) and Cargo 1.99+ build-dir (`target/<profile>/build/<pkg>/<hash>/out`) layouts.
+fn discover_cargo_link_env(current_exe: &Path) -> (PathBuf, Vec<PathBuf>, Vec<PathBuf>) {
+    let profile_dir = resolve_profile_dir(current_exe);
+    let mut best_plan: Option<(SystemTime, PathBuf)> = None;
+    let mut dep_dirs = BTreeSet::new();
+    let mut native_dirs = BTreeSet::new();
+
+    if let Some(exe_dir) = current_exe.parent() {
+        scan_artifact_dir(exe_dir, &mut best_plan, &mut dep_dirs);
+    }
+    scan_artifact_dir(&profile_dir.join("deps"), &mut best_plan, &mut dep_dirs);
+
+    let build_dir = profile_dir.join("build");
+    if let Ok(level1) = fs::read_dir(&build_dir) {
+        for e1 in level1.flatten() {
+            let p1 = e1.path();
+            if !p1.is_dir() {
+                continue;
+            }
+            scan_build_output_file(&p1.join("output"), &mut native_dirs);
+            scan_artifact_dir(&p1.join("out"), &mut best_plan, &mut dep_dirs);
+            if let Ok(level2) = fs::read_dir(&p1) {
+                for e2 in level2.flatten() {
+                    let p2 = e2.path();
+                    if !p2.is_dir() {
+                        continue;
+                    }
+                    scan_build_output_file(&p2.join("output"), &mut native_dirs);
+                    scan_artifact_dir(&p2.join("out"), &mut best_plan, &mut dep_dirs);
+                    if let Ok(level3) = fs::read_dir(&p2) {
+                        for e3 in level3.flatten() {
+                            let p3 = e3.path();
+                            if p3.is_dir() {
+                                scan_build_output_file(&p3.join("output"), &mut native_dirs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let rlib_path = best_plan.map(|(_, p)| p).unwrap_or_else(|| {
         panic!(
-            "no libdeltaring_plan-*.rlib found in '{}'",
-            deps_dir.display()
+            "no libdeltaring_plan*.rlib found under profile dir '{}'",
+            profile_dir.display()
         )
-    })
+    });
+    (
+        rlib_path,
+        dep_dirs.into_iter().collect(),
+        native_dirs.into_iter().collect(),
+    )
 }
 
 fn assert_ejected_hygiene(src: &str) {
@@ -165,8 +272,7 @@ fn compile_and_run_ejected_runner(
     runner_src: &str,
 ) -> ((Vec<u8>, String), (Vec<u8>, String)) {
     let current_exe = std::env::current_exe().expect("current_exe");
-    let deps_dir = current_exe.parent().expect("deps dir");
-    let rlib_path = find_newest_deltaring_plan_rlib(deps_dir);
+    let (rlib_path, dep_dirs, native_dirs) = discover_cargo_link_env(&current_exe);
 
     let work_dir = ScopedTempDir::new(&format!("eject_test_{test_tag}"));
 
@@ -181,37 +287,24 @@ fn compile_and_run_ejected_runner(
     };
     let runner_bin = work_dir.join(bin_name);
 
-    let mut cmd = Command::new("rustc");
-    cmd.arg("--edition=2021")
-        .arg("-D")
-        .arg("warnings")
-        .arg(&runner_rs)
-        .arg("-o")
-        .arg(&runner_bin)
-        .arg("--extern")
-        .arg(format!("deltaring_plan={}", rlib_path.display()))
-        .arg("-L")
-        .arg(format!("dependency={}", deps_dir.display()));
-
-    // Forward native link-search paths emitted by Cargo build scripts (e.g. windows_x86_64_msvc
-    // when `--all-features` pulls in `wasmtime`).
-    if let Some(build_dir) = deps_dir.parent().map(|p| p.join("build")) {
-        if let Ok(entries) = fs::read_dir(&build_dir) {
-            for entry in entries.flatten() {
-                let output_file = entry.path().join("output");
-                if let Ok(text) = fs::read_to_string(&output_file) {
-                    for line in text.lines() {
-                        if let Some(dir) = line
-                            .strip_prefix("cargo:rustc-link-search=native=")
-                            .or_else(|| line.strip_prefix("cargo::rustc-link-search=native="))
-                        {
-                            cmd.arg("-L").arg(format!("native={dir}"));
-                        }
-                    }
-                }
-            }
-        }
+    // Use a `@rustc.rsp` response file so hundreds of Cargo 1.99 unit-scoped `-L dependency=`
+    // directories never hit the Windows 32 KiB CreateProcess command-line limit.
+    let mut rsp = String::new();
+    rsp.push_str("--edition=2021\n-D\nwarnings\n");
+    rsp.push_str(&format!("{}\n", runner_rs.display()));
+    rsp.push_str(&format!("-o\n{}\n", runner_bin.display()));
+    rsp.push_str(&format!("--extern\ndeltaring_plan={}\n", rlib_path.display()));
+    for dir in &dep_dirs {
+        rsp.push_str(&format!("-L\ndependency={}\n", dir.display()));
     }
+    for dir in &native_dirs {
+        rsp.push_str(&format!("-L\nnative={}\n", dir.display()));
+    }
+    let rsp_path = work_dir.join("rustc.rsp");
+    fs::write(&rsp_path, &rsp).expect("write rustc.rsp");
+
+    let mut cmd = Command::new("rustc");
+    cmd.arg(format!("@{}", rsp_path.display()));
 
     let rustc_out = cmd.output().expect("invoke rustc");
 

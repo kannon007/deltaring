@@ -75,7 +75,7 @@ zstd = { version = "0.14", default-features = false }
 rtrb = "0.3"
 hashbrown = "0.15"
 core_affinity = "0.8"
-socket2 = "0.6"
+socket2 = { version = "0.6", features = ["all"] }
 signal-hook = { version = "0.3", default-features = false }
 ctrlc = { version = "3.4.5", default-features = false }
 

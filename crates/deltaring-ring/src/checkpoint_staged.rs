@@ -109,19 +109,19 @@ impl CheckpointCoordinator {
 
         let mut superseded_files: Vec<String> = Vec::new();
         let wm_now = runtime.watermark_ts();
-        for group_idx in 0..SNAPSHOT_GROUPS {
+        for (group_idx, group_slot) in next_manifest.groups.iter_mut().enumerate().take(SNAPSHOT_GROUPS) {
             if let Some(snap) = latest_by_group.get(&group_idx) {
                 let snap_wm = runtime
                     .barrier_meta()
                     .get(&snap.epoch_id)
                     .map_or(wm_now, |m| m.watermark_ts);
                 if snap.vnodes.is_empty() {
-                    if let Some(old_meta) = next_manifest.groups[group_idx].as_ref() {
+                    if let Some(old_meta) = group_slot.as_ref() {
                         if !old_meta.parquet_file.is_empty() {
                             superseded_files.push(old_meta.parquet_file.clone());
                         }
                     }
-                    next_manifest.groups[group_idx] = Some(GroupCheckpointMeta {
+                    *group_slot = Some(GroupCheckpointMeta {
                         epoch_id,
                         watermark_ts: snap_wm,
                         parquet_file: String::new(),
@@ -131,23 +131,23 @@ impl CheckpointCoordinator {
                     let snap_pq = snap.to_parquet_bytes()?;
                     let snap_rel = format!("groups/group_{group_idx:02}_epoch_{epoch_id:08}.parquet");
                     write_file_atomic(&self.checkpoint_dir.join(&snap_rel), &snap_pq)?;
-                    if let Some(old_meta) = next_manifest.groups[group_idx].as_ref() {
+                    if let Some(old_meta) = group_slot.as_ref() {
                         if !old_meta.parquet_file.is_empty() && old_meta.parquet_file != snap_rel {
                             superseded_files.push(old_meta.parquet_file.clone());
                         }
                     }
-                    next_manifest.groups[group_idx] = Some(GroupCheckpointMeta {
+                    *group_slot = Some(GroupCheckpointMeta {
                         epoch_id,
                         watermark_ts: snap_wm,
                         parquet_file: snap_rel,
                         checksum_u64: deterministic_hash64(&snap_pq),
                     });
                 }
-            } else if let Some(existing) = next_manifest.groups[group_idx].as_mut() {
+            } else if let Some(existing) = group_slot.as_mut() {
                 existing.epoch_id = epoch_id;
                 existing.watermark_ts = wm_now;
             } else {
-                next_manifest.groups[group_idx] = Some(GroupCheckpointMeta {
+                *group_slot = Some(GroupCheckpointMeta {
                     epoch_id,
                     watermark_ts: wm_now,
                     parquet_file: String::new(),

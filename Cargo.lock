@@ -1491,9 +1491,12 @@ dependencies = [
 name = "deltaring-mongo-sidecar"
 version = "0.1.0"
 dependencies = [
+ "arrow-array",
+ "arrow-schema",
  "bson",
  "deltaring-connector",
  "deltaring-connectors",
+ "deltaring-state",
  "mongodb",
  "serde_json",
  "tokio",

@@ -93,17 +93,18 @@ deltaring validate-wasm my_operator.wasm --max-memory-mb 16 --json
 
 ## 1. 实测性能与核心红线
 
-以下基线指标由 `--release`（`-O3`）构建通过 `scripts/verify_release_gates.ps1` 实测得出（发版验证阶段在 `--profile release-max` 上同步刷新）：
+以下指标均由 `--release`（`-O3`、`lto="thin"`、`codegen-units=1`）构建通过 `scripts/verify_release_gates.ps1` 实测得出：
 
-| 压测 / 门禁项 | 已验证基线 | 目标红线 |
+| 压测 / 门禁项 | 实测指标 | 目标红线 |
 | :--- | :--- | :--- |
-| **跨线程微批环网延迟**（`rtrb` SPSC，`batch=64`） | **`P50 = 3.90 µs`** · **`P99 = 5.10 µs`** | `< 2,000 µs`（`2 ms`） |
-| **百万 Key 有状态算子单核吞吐**（`1,048,576` Key，SoA + ROF） | 中位数 **`4.19 M rows/s`**（峰值 **`5.36 M/s`**） | 单核零序列化直算 |
-| **32 组 `VNode` 页式 CoW 快照冻结**（`1,048,576` 注册 Key） | 并发写页开销 **`2.73%`** | `< 3%` 内存波动，强一致 `Read-Your-Writes` |
+| **跨线程微批环网延迟**（`rtrb` SPSC，`batch=64`） | **`P50 = 4.10 µs`** · **`P99 = 4.70–5.30 µs`** | `< 2,000 µs`（`2 ms`） |
+| **百万 Key 有状态算子单核吞吐**（`1,048,576` Key，SoA + ROF） | 中位数 **`5.73 M rows/s`**（峰值 **`6.17 M/s`**） | 单核零序列化直算 |
+| **32 组 `VNode` 页式 CoW 快照冻结**（`1,048,576` 注册 Key） | 冻结 **`5.3–6.7 µs`** · 并发写页开销 **`2.73%`** | `< 3%` 内存波动，强一致 `Read-Your-Writes` |
 | **流批逐比特确定性**（`batch=64` vs `batch=16,384`） | 导出 Parquet 哈希 **`100%` 一致**（`0x9486fd006a4258e9`） | 含脏行、撤回、心跳与加列逐字节相等 |
-| **连接器快路径与 200 表 VOQ**（`connector_stage2_bench`） | 直通 **`827 M/s`** · `__op` **`179 M/s`** · 200 表 VOQ **`71 M/s`** · 32k 桶指纹 **`6.48 M/s`**（差值定位 `29.8 µs`） | 零拷贝 Arrow `StringView` / `BinaryView` |
-| **速度优先统一发布配置**（`--profile release-max`） | `opt-level=3`、`lto="fat"`、`panic="abort"`、Linux 默认 `jemalloc` | 全仓零 `aws-lc-rs`/`openssl-sys`/`rdkafka-sys`/`tonic`/`arrow-flight` |
-| **长稳防泄漏压测**（`T4 --release`，317 批次） | `RSS 10.68 → 11.99 MiB` · `FD 105 → 99` · `0` 账本错 | 200 表 VOQ + Ring + GC + Sidecar + HTTP 外呼零泄漏 |
+| **连接器快路径与 200 表 VOQ**（`connector_stage2_bench`） | 直通 **`870 M/s`** · `__op` **`296 M/s`** · Path C **`2.49 M/s`** · 200 表 VOQ **`141 M/s`** · 32k 桶指纹 **`7.88 M/s`** | 零拷贝 Arrow `StringView` / `BinaryView` |
+| **硬件加密、列式 PG 与连接池 HTTP**（`--release` 热点实测） | PG 文本解码 **`8.50 M/s`**（`49.7x`）· C2 脱敏 **`8.83 M/s`**（`11.5x`）· Kafka CRC32C **`20.3 GB/s`**（`42.2x`）· Chunked **`326 MB/s`**（`23.9x`） | 纯 Rust `rustls`/`ring` + `ureq` 连接池，零 `aws-lc-rs`/`openssl-sys` |
+| **速度优先统一发布配置**（`--profile release-max`） | `opt-level=3`、`lto="thin"`、`panic="abort"`、Linux 默认 `jemalloc` | `deltaringd` `50.95 MiB`、`deltaring` `54.15 MiB`、`deltaring-mongo-sidecar` `14.48 MiB` |
+| **长稳防泄漏压测**（`T4 --release`，322 批次） | `RSS 11.49 → 12.47 MiB` · `0` 账本错 | 200 表 VOQ + Ring + GC + Sidecar + HTTP 外呼零泄漏 |
 
 ---
 

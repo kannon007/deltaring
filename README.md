@@ -93,17 +93,18 @@ deltaring validate-wasm my_operator.wasm --max-memory-mb 16 --json
 
 ## 1. Performance & Measured Benchmarks
 
-All metrics below are measured on `--release` (`-O3`) builds via `scripts/verify_release_gates.ps1` (refreshed on `--profile release-max` at release verification):
+All metrics below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-units=1`) builds via `scripts/verify_release_gates.ps1`:
 
-| Benchmark / Gate | Verified Baseline | Target / Red-Line |
+| Benchmark / Gate | Measured Result | Target / Red-Line |
 | :--- | :--- | :--- |
-| **Cross-thread micro-batch ring latency** (`rtrb` SPSC, `batch=64`) | **`P50 = 3.90 µs`** · **`P99 = 5.10 µs`** | `< 2,000 µs` (`2 ms`) |
-| **1M-key stateful operator throughput** (`1,048,576` keys, SoA + ROF) | **`4.19 M rows/s`** median (**`5.36 M/s`** peak) | Single-core zero-SerDe execution |
-| **32-group `VNode` paged CoW snapshot freeze** (`1,048,576` keys) | **`2.73%`** CoW page copy | `< 3%` memory delta, strict `Read-Your-Writes` |
+| **Cross-thread micro-batch ring latency** (`rtrb` SPSC, `batch=64`) | **`P50 = 4.10 µs`** · **`P99 = 4.70–5.30 µs`** | `< 2,000 µs` (`2 ms`) |
+| **1M-key stateful operator throughput** (`1,048,576` keys, SoA + ROF) | **`5.73 M rows/s`** median (**`6.17 M/s`** peak) | Single-core zero-SerDe execution |
+| **32-group `VNode` paged CoW snapshot freeze** (`1,048,576` keys) | **`5.3–6.7 µs`** freeze · **`2.73%`** CoW page copy | `< 3%` memory delta, strict `Read-Your-Writes` |
 | **Stream vs Batch bit-exact determinism** (`batch=64` vs `batch=16,384`) | **`100% MATCH`** (`0x9486fd006a4258e9`) | Bit-identical across dirty rows, retractions, heartbeats & DDL |
-| **Connector fast paths & 200-table VOQ** (`connector_stage2_bench`) | Splice **`827 M/s`** · `__op` **`179 M/s`** · VOQ-200 **`71 M/s`** · 32k-VNode FP **`6.48 M/s`** (`diff 29.8 µs`) | Zero-copy Arrow `StringView` / `BinaryView` |
-| **Unified speed-first build profile** (`--profile release-max`) | `opt-level=3`, `lto="fat"`, `panic="abort"`, Linux `jemalloc` | Zero `aws-lc-rs`/`openssl-sys`/`rdkafka-sys`/`tonic`/`arrow-flight` |
-| **Sustained endurance stability** (`T4 --release`, 317 epochs) | `RSS 10.68 -> 11.99 MiB` · `FD 105 -> 99` · `0` ledger errors | Zero leaks under 200-table VOQ + Ring + GC + Sidecar + Callout |
+| **Connector fast paths & 200-table VOQ** (`connector_stage2_bench`) | Splice **`870 M/s`** · `__op` **`296 M/s`** · Path C **`2.49 M/s`** · VOQ-200 **`141 M/s`** · 32k-VNode FP **`7.88 M/s`** | Zero-copy Arrow `StringView` / `BinaryView` |
+| **Hardware crypto, columnar PG & pooled HTTP** (`--release` probes) | PG text **`8.50 M/s`** (`49.7x`) · C2 HMAC **`8.83 M/s`** (`11.5x`) · Kafka CRC32C **`20.3 GB/s`** (`42.2x`) · Chunked **`326 MB/s`** (`23.9x`) | Pure-Rust `rustls`/`ring`, `ureq` Keep-Alive pool, zero `aws-lc-rs`/`openssl-sys` |
+| **Unified speed-first build profile** (`--profile release-max`) | `opt-level=3`, `lto="thin"`, `panic="abort"`, Linux `jemalloc` | `deltaringd` `50.95 MiB`, `deltaring` `54.15 MiB`, `deltaring-mongo-sidecar` `14.48 MiB` |
+| **Sustained endurance stability** (`T4 --release`, 322 epochs) | `RSS 11.49 -> 12.47 MiB` · `0` ledger errors | Zero leaks under 200-table VOQ + Ring + GC + Sidecar + Callout |
 
 ---
 

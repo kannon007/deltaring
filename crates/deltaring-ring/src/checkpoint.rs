@@ -67,9 +67,6 @@ impl CheckpointCoordinator {
         runtime: &DeterministicRingRuntime,
         epoch_id: u64,
     ) -> Result<(), CoreError> {
-        if runtime.has_inflight_migrations() {
-            return Err(CoreError::StateStore("cannot commit checkpoint while Fugue VNode pre-copy migration is in flight".into()));
-        }
         if runtime.state_shards.has_unsealed_dirty_groups() {
             return Err(CoreError::StateStore("cannot commit checkpoint with unsealed VNode migration; step EpochBarrier first".into()));
         }

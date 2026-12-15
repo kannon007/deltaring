@@ -1,13 +1,11 @@
 //! Shared pure-synchronous Arrow key encoder and output column materializer for both live
-//! `AsyncBatchOperator` and offline `DeterministicCacheEnrichCartridge`.
+//! `SyncBatchCalloutExecutor` and offline `DeterministicCacheEnrichCartridge`.
 
 use std::sync::Arc;
 
 use arrow_array::{
     ArrayRef, BinaryViewArray, Float64Array, Int64Array, RecordBatch, StringViewArray,
 };
-#[cfg(feature = "async-callout")]
-use arrow_row::Rows;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::DataType;
 use deltaring_core::dlq::merge_dlq_masks;
@@ -20,8 +18,6 @@ use crate::async_batch::cache::{CachedResponse, InputHash128};
 
 /// Canonical `arrow-row` encoding + 128-bit domain-separated hashes for a batch's `input_columns`.
 pub(crate) struct EncodedBatchKeys {
-    #[cfg(feature = "async-callout")]
-    rows: Rows,
     hashes: Vec<InputHash128>,
 }
 
@@ -78,22 +74,12 @@ impl EncodedBatchKeys {
             ));
         }
 
-        Ok(Self {
-            #[cfg(feature = "async-callout")]
-            rows,
-            hashes,
-        })
+        Ok(Self { hashes })
     }
 
     #[inline]
     pub(crate) fn hash_of(&self, row: usize) -> InputHash128 {
         self.hashes[row]
-    }
-
-    #[cfg(feature = "async-callout")]
-    #[inline]
-    pub(crate) fn raw_key_bytes(&self, row: usize) -> Vec<u8> {
-        self.rows.row(row).as_ref().to_vec()
     }
 }
 

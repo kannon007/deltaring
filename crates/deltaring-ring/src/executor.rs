@@ -15,7 +15,6 @@ use crate::alp_export::export_batches_to_alp_parquet;
 use crate::barriers::SchemaEvolutionAligner;
 use crate::checkpoint_manifest::SkewCombinerSnapshot;
 use crate::export::{accumulate_numeric_checksum, export_batches_to_parquet};
-use crate::fugue::MigratingTail;
 use crate::operator::{run_checked_process, run_checked_watermark};
 pub use crate::operator::{EvalContext, OperatorCartridge};
 use crate::skew_combiner::AutoSkewCombiner;
@@ -44,7 +43,6 @@ pub struct DeterministicRingRuntime {
     operators: Vec<Box<dyn OperatorCartridge>>,
     checksum_column: Option<String>,
     skew_combiner: Option<AutoSkewCombiner>,
-    pub(crate) migrating_tails: BTreeMap<u16, MigratingTail>,
     pub(crate) current_watermark_ts: i64,
     current_ledger: EpochIronLedger,
     cumulative_ledger: EpochIronLedger,
@@ -79,7 +77,7 @@ impl DeterministicRingRuntime {
         Self {
             state_shards: StaggeredStateShardMap::new(), schema_aligner: initial_aligner, initial_schema,
             barrier_meta: BTreeMap::new(), operators, checksum_column, skew_combiner: None,
-            migrating_tails: BTreeMap::new(), current_watermark_ts: i64::MIN,
+            current_watermark_ts: i64::MIN,
             current_ledger: EpochIronLedger::new(0), cumulative_ledger: EpochIronLedger::new(0),
             last_sealed_epoch_id: 0, max_retained_sealed_ledgers: DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
             tainted: false, has_unsealed_frames: false, sealed_ledgers: Vec::new(),
@@ -121,7 +119,6 @@ impl DeterministicRingRuntime {
     #[inline] pub(crate) fn mark_tainted(&mut self) { self.tainted = true; }
     #[inline] pub fn has_unsealed_frames(&self) -> bool { self.has_unsealed_frames }
     #[inline] pub(crate) fn clear_unsealed_frames(&mut self) { self.has_unsealed_frames = false; }
-    #[inline] pub fn has_inflight_migrations(&self) -> bool { !self.migrating_tails.is_empty() }
     #[inline] pub(crate) fn check_not_tainted(&self) -> Result<(), CoreError> {
         if self.tainted { Err(CoreError::StateStore("runtime tainted by partial Mode-A mutation; recover from checkpoint".into())) } else { Ok(()) }
     }
@@ -207,7 +204,7 @@ impl DeterministicRingRuntime {
         Ok((out_batches, ctx))
     }
 
-    pub(crate) fn run_data_pipeline(&mut self, mut frame: DeltaBatch, apply_skew_combiner: bool, capture_pre_op: bool) -> Result<(Option<DeltaBatch>, DeltaBatch, EvalContext), CoreError> {
+    pub(crate) fn run_data_pipeline(&mut self, mut frame: DeltaBatch, apply_skew_combiner: bool) -> Result<(DeltaBatch, EvalContext), CoreError> {
         if let Some(ref aligner) = self.schema_aligner { frame = aligner.align_batch(frame)?; }
         let mut ctx = EvalContext { epoch_id: frame.envelope.epoch_id, watermark_ts: self.current_watermark_ts, filtered_rows: 0, synthesized_rows: 0 };
         let all_assoc = !self.operators.is_empty() && self.operators.iter().all(|op| op.contract().is_associative);
@@ -224,12 +221,11 @@ impl DeterministicRingRuntime {
                 (frame, ctx.filtered_rows) = (next, ctx.filtered_rows + elim);
             }
         }
-        let pre_op = capture_pre_op.then(|| frame.clone());
         let shard_state = self.state_shards.shard_mut(frame.envelope.vnode_id);
         for (idx, op) in self.operators.iter_mut().enumerate() {
             frame = run_checked_process(op.as_mut(), &mut ctx, frame, shard_state.slot_mut(idx))?;
         }
-        Ok((pre_op, frame, ctx))
+        Ok((frame, ctx))
     }
 
     /// Drains all currently queued frames from a Wait-Free `rtrb` SPSC consumer.
@@ -320,7 +316,6 @@ impl DeterministicRingRuntime {
         let kind = frame.envelope.kind;
         let prev_wm = self.current_watermark_ts;
         self.current_watermark_ts = self.current_watermark_ts.max(frame.envelope.watermark_ts);
-        let mut tail_candidate = (!self.migrating_tails.is_empty() && matches!(kind, FrameKind::WatermarkHeartbeat | FrameKind::SchemaEvolution)).then(|| frame.clone());
         let res = match kind {
             FrameKind::VNodeMigration => Ok(()),
             FrameKind::WatermarkHeartbeat => self.step_watermark_atomic(&frame),
@@ -355,31 +350,28 @@ impl DeterministicRingRuntime {
                 let source_rows = frame.num_rows() as u64;
                 if source_rows == 0 { Ok(()) } else {
                     let vid = frame.envelope.vnode_id;
-                    let (pre_gen, existed, capture) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some(), self.migrating_tails.contains_key(&vid));
-                    let mut captured_pre_op = None;
+                    let (pre_gen, existed) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
                     let step_res = self.with_mode_b_savepoint(|rt| {
-                        let (pre_op, out_frame, ctx) = rt.run_data_pipeline(frame, true, capture)?;
+                        let (out_frame, ctx) = rt.run_data_pipeline(frame, true)?;
                         let split = out_frame.split_for_egress_with_weights()?;
                         rt.apply_split_egress(split);
                         rt.current_ledger.source_rows += source_rows;
                         rt.current_ledger.filtered_rows += ctx.filtered_rows;
                         rt.current_ledger.synthesized_rows += ctx.synthesized_rows;
-                        captured_pre_op = pre_op;
                         Ok(())
                     });
                     if step_res.is_err() {
                         if self.vnode_gen(vid) != pre_gen { self.tainted = true; }
                         else if !existed { self.state_shards.remove_shard(vid); }
-                    } else { tail_candidate = captured_pre_op; }
+                    }
                     step_res
                 }
             }
         };
         if res.is_err() {
             self.current_watermark_ts = prev_wm;
-        } else {
-            if matches!(kind, FrameKind::Data | FrameKind::WatermarkHeartbeat | FrameKind::SchemaEvolution) { self.has_unsealed_frames = true; }
-            if let Some(tail_frame) = tail_candidate { self.record_migrating_tail(tail_frame); }
+        } else if matches!(kind, FrameKind::Data | FrameKind::WatermarkHeartbeat | FrameKind::SchemaEvolution) {
+            self.has_unsealed_frames = true;
         }
         res
     }

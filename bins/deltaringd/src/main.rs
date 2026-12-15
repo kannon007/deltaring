@@ -23,7 +23,7 @@ use deltaring_core::{CoreError, DeltaBatch, FrameEnvelope, FrameKind};
 use deltaring_plan::{decode_compiled_job, encode_compiled_job, CompiledJob};
 use deltaring_ring::{
     AutoSkewCombiner, CausalVwapCartridge, CheckpointCoordinator, DeterministicRingRuntime,
-    FugueMigrationCoordinator, OperatorCartridge, SkewCombinerConfig, VNodePartitionRouter,
+    OperatorCartridge, SkewCombinerConfig,
 };
 use deltaring_state::{FjallStateStore, ScopedTempDir, StateStore};
 
@@ -140,25 +140,8 @@ fn run_phase4_self_check() -> Result<bool, CoreError> {
         return Err(CoreError::StateStore("AutoSkewCombiner self-check failed".into()));
     }
 
-    // 2. FugueMigrationCoordinator 3-phase cutover check:
-    let mut router = VNodePartitionRouter::uniform(2)?;
-    let mut src_rt = DeterministicRingRuntime::new(None, vec![Box::new(CausalVwapCartridge::new())], None);
-    let mut dst_rt = DeterministicRingRuntime::new(None, vec![Box::new(CausalVwapCartridge::new())], None);
-    let f0 = DeltaBatch::try_new(FrameEnvelope::new_data(10, 1, 0, 1, 1_000, 1, 4), skew_rb.clone(), None, None)?;
-    src_rt.step_frame(f0.clone())?;
-    let pkg = FugueMigrationCoordinator::begin_precopy(&mut src_rt, 0, 1, 1)?;
-    src_rt.step_frame(DeltaBatch::try_new(FrameEnvelope::new_data(10, 1, 0, 1, 2_000, 1, 4), skew_rb, None, None)?)?;
-    let mig_bar = DeltaBatch::new_control(
-        FrameEnvelope::new_control(FrameKind::VNodeMigration, 10, 1, 0, 1, 3_000, 1),
-        Arc::clone(&schema),
-    );
-    let delta = FugueMigrationCoordinator::cutover_on_barrier(&mut src_rt, &mut router, 0, 1, mig_bar)?;
-    FugueMigrationCoordinator::install_and_catchup(&mut dst_rt, &pkg, &delta)?;
-    if router.node_of(0) != 1 || dst_rt.state_shards.shard(0).is_none() {
-        return Err(CoreError::StateStore("FugueMigrationCoordinator self-check failed".into()));
-    }
-
-    // 3. ipc_sidecar roundtrip check:
+    // 2. ipc_sidecar roundtrip check:
+    let f0 = DeltaBatch::try_new(FrameEnvelope::new_data(10, 1, 0, 1, 1_000, 1, 4), skew_rb, None, None)?;
     let mut wire = Vec::new();
     SidecarFrameWriter::new(&mut wire).write_batch(&f0)
         .map_err(|e| CoreError::StateStore(format!("sidecar write: {e}")))?;

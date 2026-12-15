@@ -436,71 +436,6 @@ fn iceberg_v2_local_multi_epoch_alp_parquet_schema_evolution_and_cas_conflict() 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[cfg(feature = "lakehouse-cloud")]
-#[tokio::test]
-async fn iceberg_v2_cloud_open_or_create_and_put_mode_create_cas() {
-    use object_store::memory::InMemory;
-    use deltaring_connectors::CloudIcebergV2Committer;
-
-    let store: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
-    let loc = "s3://deltaring-test/warehouse/ticks";
-
-    // Reject fake object:// scheme and schemeless URIs
-    assert!(matches!(
-        CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "warehouse/ticks", "ticks", "object://warehouse/ticks").await,
-        Err(LakehouseError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "warehouse/ticks", "ticks", "warehouse/ticks").await,
-        Err(LakehouseError::InvalidInput(_))
-    ));
-
-    let mut c1 = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "warehouse/ticks", "ticks", loc)
-        .await
-        .expect("open c1");
-
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("price", DataType::Float64, false),
-    ]));
-    let b1 = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(Float64Array::from(vec![10.5, 20.5]))],
-    )
-    .expect("b1");
-
-    let r1 = c1
-        .commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1_700_000_001_000, batches: std::slice::from_ref(&b1) })
-        .await
-        .expect("cloud e1");
-    assert_eq!(r1.metadata_version, 1);
-
-    // Reopen two writers at v1 to test resume + PutMode::Create CAS conflict
-    let mut resumed = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "warehouse/ticks", "ticks", loc)
-        .await
-        .expect("resumed");
-    let mut stale = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "warehouse/ticks", "ticks", loc)
-        .await
-        .expect("stale");
-    assert_eq!(resumed.current_version(), 1);
-    assert_eq!(resumed.current_metadata().unwrap().snapshots.len(), 1);
-
-    let r2 = resumed
-        .commit_epoch(&IcebergCommitRequest { epoch_id: 2, committed_at_ms: 1_700_000_002_000, batches: std::slice::from_ref(&b1) })
-        .await
-        .expect("cloud e2");
-    assert_eq!(r2.metadata_version, 2);
-    // Identical batch across epochs MUST produce distinct manifest file paths (no collision!)
-    assert_ne!(r1.manifest_file_path, r2.manifest_file_path);
-    assert_eq!(resumed.current_metadata().unwrap().snapshots.len(), 2);
-
-    let conflict = stale
-        .commit_epoch(&IcebergCommitRequest { epoch_id: 2, committed_at_ms: 1_700_000_002_500, batches: &[b1] })
-        .await
-        .expect_err("cloud CAS conflict");
-    assert!(matches!(conflict, LakehouseError::OptimisticLockConflict { expected_version: 1, next_version: 2 }));
-}
-
 #[derive(Default)]
 struct MockStarRocks {
     next_txn: i64,
@@ -659,59 +594,6 @@ fn iceberg_v2_local_cumulative_manifests_sort_orders_and_hint_recovery() {
     assert_eq!(m5.len(), 5);
 
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(feature = "lakehouse-cloud")]
-#[tokio::test]
-async fn iceberg_v2_cloud_cumulative_manifests_sort_orders_and_hint_recovery() {
-    use object_store::memory::InMemory;
-    use object_store::path::Path as ObjectPath;
-    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-    use deltaring_connectors::CloudIcebergV2Committer;
-
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("price", DataType::Float64, false),
-    ]));
-    let mk_batch = |id: i64, px: f64| {
-        RecordBatch::try_new(
-            Arc::clone(&schema),
-            vec![Arc::new(Int64Array::from(vec![id])), Arc::new(Float64Array::from(vec![px]))],
-        )
-        .expect("batch")
-    };
-
-    let loc = "s3://deltaring-test/wh/ticks";
-    let mut c = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "wh/ticks", "ticks", loc).await.expect("open");
-    c.commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1000, batches: &[mk_batch(1, 1.0)] }).await.expect("v1");
-    c.commit_epoch(&IcebergCommitRequest { epoch_id: 2, committed_at_ms: 2000, batches: &[mk_batch(2, 2.0)] }).await.expect("v2");
-    let r3 = c.commit_epoch(&IcebergCommitRequest { epoch_id: 3, committed_at_ms: 3000, batches: &[mk_batch(3, 3.0)] }).await.expect("v3");
-    assert_eq!(r3.metadata_version, 3);
-    assert_eq!(c.current_metadata().unwrap().default_sort_order_id, 0);
-    assert_eq!(c.current_metadata().unwrap().sort_orders, vec![IcebergSortOrder { order_id: 0, fields: Vec::new() }]);
-
-    let m3_path = ObjectPath::parse(format!("wh/ticks/{}", r3.manifest_list_path)).expect("m3 path");
-    let m3_bytes = store.get(&m3_path).await.expect("get m3").bytes().await.expect("bytes");
-    let m3 = decode_manifest_list(&m3_bytes).expect("parse m3");
-    assert_eq!(m3.len(), 3);
-
-    // Stale hint -> probe forward to v3
-    let hint_path = ObjectPath::parse("wh/ticks/metadata/version-hint.text").expect("hint");
-    store.put(&hint_path, PutPayload::from("1\n")).await.expect("stale hint");
-    let recovered = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "wh/ticks", "ticks", loc).await.expect("stale reopen");
-    assert_eq!(recovered.current_version(), 3);
-
-    // Missing hint -> probe forward to v3 and commit v4 with 4 cumulative manifests
-    store.delete(&hint_path).await.expect("del hint");
-    let mut no_hint = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), "wh/ticks", "ticks", loc).await.expect("missing reopen");
-    assert_eq!(no_hint.current_version(), 3);
-    let r4 = no_hint.commit_epoch(&IcebergCommitRequest { epoch_id: 4, committed_at_ms: 4000, batches: &[mk_batch(4, 4.0)] }).await.expect("v4");
-    assert_eq!(r4.metadata_version, 4);
-    let m4_path = ObjectPath::parse(format!("wh/ticks/{}", r4.manifest_list_path)).expect("m4 path");
-    let m4_bytes = store.get(&m4_path).await.expect("get m4").bytes().await.expect("bytes");
-    let m4 = decode_manifest_list(&m4_bytes).expect("parse m4");
-    assert_eq!(m4.len(), 4);
 }
 
 #[test]

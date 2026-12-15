@@ -72,7 +72,7 @@ impl DeterministicRingRuntime {
                 } else {
                     let (pre, existed) =
                         (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
-                    let r = self.run_data_pipeline(frame, true, false).map(|_| ());
+                    let r = self.run_data_pipeline(frame, true).map(|_| ());
                     if r.is_err() {
                         if self.vnode_gen(vid) != pre {
                             self.mark_tainted();

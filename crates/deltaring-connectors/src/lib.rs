@@ -1,6 +1,6 @@
 //! L2 Thin Source & Sink Connector Plugins (`deltaring-connectors`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, feature-isolated (`postgres`, `lakehouse`, `lakehouse-cloud`,
+//! Strictly `#![forbid(unsafe_code)]`, feature-isolated (`postgres`, `lakehouse`, `olap`, `mysql`, `mongodb`, `kafka`, `formats`, `dialects`).
 //! `olap`, `kafka`, `dialects`), and built atop [`deltaring_connector`] with zero lateral coupling
 //! across database plugins.
 
@@ -129,9 +129,6 @@ pub use kafka::{
     KafkaTransactionalSink, PartitionFetchResponse, PartitionMeta, PartitionProduceResult,
     ProduceItem, RecordBatchEncodeMeta, SaslAuthConfig, TopicMeta,
 };
-
-#[cfg(feature = "lakehouse-cloud")]
-pub use lakehouse::CloudIcebergV2Committer;
 
 #[cfg(feature = "lakehouse")]
 pub use lakehouse::{

@@ -8,8 +8,6 @@ pub mod files_source;
 pub mod iceberg_backend;
 pub mod iceberg_backend_sink;
 pub mod iceberg_backend_source;
-#[cfg(feature = "lakehouse-cloud")]
-pub mod iceberg_cloud;
 pub mod iceberg_compact;
 mod iceberg_compact_commit;
 pub mod iceberg_compact_gc;
@@ -75,8 +73,6 @@ pub use iceberg_stats::{
     normalize_schema_for_iceberg, IcebergFileStats,
 };
 pub use iceberg_tx_sink::IcebergTransactionalSink;
-#[cfg(feature = "lakehouse-cloud")]
-pub use iceberg_v2::CloudIcebergV2Committer;
 pub use iceberg_v2::LocalIcebergV2Committer;
 pub use s3_sync::{sign_s3_v4, S3SyncBackend, S3SyncConfig, SigV4Headers};
 pub use storage::{LocalFsBackend, ObjectMetaInfo, SyncObjectBackend};

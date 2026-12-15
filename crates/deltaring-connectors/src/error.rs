@@ -15,8 +15,6 @@ pub enum LakehouseError {
     OptimisticLockConflict { expected_version: u64, next_version: u64 },
     InvalidTxnTransition { state: &'static str, action: &'static str },
     Transport(String),
-    #[cfg(feature = "lakehouse-cloud")]
-    ObjectStore(String),
 }
 
 impl fmt::Display for LakehouseError {
@@ -33,8 +31,6 @@ impl fmt::Display for LakehouseError {
                 write!(f, "invalid 2PC transition '{action}' from state {state}")
             }
             Self::Transport(m) => write!(f, "lakehouse transport error: {m}"),
-            #[cfg(feature = "lakehouse-cloud")]
-            Self::ObjectStore(m) => write!(f, "object_store error: {m}"),
         }
     }
 }

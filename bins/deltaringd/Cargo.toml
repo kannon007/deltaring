@@ -11,7 +11,6 @@ wasm = ["deltaring-plan/wasm"]
 wasm-jit = ["wasm", "deltaring-wasm/jit", "deltaring-plan/wasm-jit"]
 callout = ["dep:deltaring-gateway"]
 sql-compiler = ["deltaring-plan/sql-compiler"]
-lakehouse-cloud = ["deltaring-connectors/lakehouse-cloud"]
 jemalloc = ["dep:tikv-jemallocator"]
 
 [dependencies]
@@ -40,11 +39,8 @@ tikv-jemallocator = { workspace = true, optional = true }
 arrow-buffer.workspace = true
 arrow-select.workspace = true
 bytes.workspace = true
-futures.workspace = true
-object_store.workspace = true
 parquet.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

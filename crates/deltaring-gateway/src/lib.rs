@@ -1,6 +1,6 @@
 //! L2 Bounded External Callout & L0 Deterministic Replay Cache (`deltaring-gateway`).
 //!
-//! Default build stays strictly free of `tokio`.
+//! Strictly pure-synchronous (`#![forbid(unsafe_code)]`, zero `tokio`).
 
 #![forbid(unsafe_code)]
 
@@ -11,8 +11,4 @@ pub use async_batch::{
     DegradePolicy, DeterministicCacheEnrichCartridge, InputHash128, L0DeterministicCache,
     OutputColumnType, SessionBudgetGuard, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
     SyncCalloutMetricsSnapshot, DEFAULT_SYNC_CALLOUT_BATCH_SIZE, MAX_SYNC_CALLOUT_BATCH_SIZE,
-};
-#[cfg(feature = "async-callout")]
-pub use async_batch::{
-    AsyncBatchMetricsSnapshot, AsyncBatchOperator, AsyncBatchProvider, BoxFuture,
 };

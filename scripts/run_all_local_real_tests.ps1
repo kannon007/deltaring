@@ -152,7 +152,7 @@ try {
         Invoke-Step "Real Cross-DB PostgreSQL 16 <-> MySQL 8.0 Bidirectional Chaos & N x M Reconcile" {
             cargo test -p deltaring-connectors --all-features --test real_stage4_cross_db_pg16_mysql8_chaos -- --ignored --nocapture --test-threads=1
         }
-        Invoke-Step "Real SeaweedFS S3 -> CloudIcebergV2Committer & M2 Sync SigV4/Files/Hidden-Partitions/C4 Compact (chrislusf/seaweedfs tmpfs)" {
+        Invoke-Step "Real SeaweedFS S3 -> Production SyncIcebergV2Committer & M2 Sync SigV4/Files/Hidden-Partitions/C4 Compact (chrislusf/seaweedfs tmpfs)" {
             cargo test -p deltaring-connectors --all-features --test real_s3_iceberg_v2 -- --ignored --nocapture --test-threads=1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo test -p deltaring-connectors --all-features --test real_seaweedfs_s3_m2_e2e -- --ignored --nocapture --test-threads=1

@@ -40,7 +40,7 @@ impl<B: KvBackend> EpochOverlayStore<B> {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(any(test, feature = "cloud-slatedb"))]
     #[inline]
     pub(crate) fn backend(&self) -> &B { &self.backend }
 

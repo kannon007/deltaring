@@ -11,7 +11,6 @@ postgres = []
 mysql = ["dep:zstd"]
 mongodb = []
 lakehouse = []
-lakehouse-cloud = ["lakehouse", "dep:object_store", "dep:tokio"]
 olap = []
 formats = ["dep:prost", "dep:prost-types"]
 kafka = ["formats", "dep:snap", "dep:zstd", "dep:lz4_flex"]
@@ -59,14 +58,10 @@ zstd = { workspace = true, optional = true }
 lz4_flex = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
-object_store = { workspace = true, optional = true }
 
 [dev-dependencies]
-futures.workspace = true
 rcgen.workspace = true
-tokio.workspace = true
-deltaring-gateway = { workspace = true, features = ["async-callout"] }
+deltaring-gateway.workspace = true
 
 [[test]]
 name = "connectors_and_lakehouse"

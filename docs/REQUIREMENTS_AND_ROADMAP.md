@@ -14,7 +14,7 @@
    - 发现架构或语义分叉立即暂停并向用户确认，阶段验收通过后再进入下一波次。
 2. **`A2` · 单一列存底座对齐与速度优先统一构建**：
    - 全 Workspace 统一锁死 **`arrow-* / parquet = 60.2`**，与 **`datafusion-* = 56.0.0`** 及 **`slatedb = 0.18.1`** 共享唯一 `arrow ^60.2` 和 `object_store ^0.14.2`（`cargo tree -d` 零分裂）。
-   - 取消早期 `< 25 MiB` `release-edge` 体积上限，全面切换为速度优先的 **`[profile.release-max]`**（`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`、`strip = "symbols"`）；`deltaringd` 与 `deltaring-cli` 默认启用完整生产特性（含 Linux `tikv-jemallocator`），同时保持核心底座与非 SQL 运行态（`deltaringd --no-default-features --features wasm-jit,callout`）零 `tokio`、零 `datafusion-*`。
+   - 取消早期 `< 25 MiB` `release-edge` 体积上限，全面切换为速度优先的 **`[profile.release-max]`**（`opt-level = 3`、`lto = "thin"`、`codegen-units = 1`、`panic = "abort"`、`strip = "symbols"`）；`deltaringd` 与 `deltaring-cli` 默认启用完整生产特性（含 Linux `tikv-jemallocator`），同时保持核心底座与非 SQL 运行态（`deltaringd --no-default-features --features wasm-jit,callout`）零 `tokio`、零 `datafusion-*`。
 3. **`A3` · `P2` 首条真实库 CDC 源锁定（禁空壳 Crate）**：
    - **`T2.1`（DBLog 无锁高低水位全增量状态机）+ `T2.4`（PostgreSQL 逻辑复制 WAL + `pgoutput` v1/v2 纯 Safe Rust 解码 $\to$ Parquet(ALP) 入湖链路）**为 `P2` 唯一优先对接的真实库 CDC 源。
    - **永久禁止**引入 crates.io 上的占位空壳依赖 `pg_replicate = "0.1"`；PostgreSQL 逻辑复制协议帧与 `pgoutput` 二进制解码全部在 `crates/deltaring-connectors/src/postgres/` 中以纯 Safe Rust 实现。

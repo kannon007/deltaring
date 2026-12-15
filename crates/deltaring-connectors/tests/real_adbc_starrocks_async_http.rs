@@ -2,7 +2,7 @@
 //! 1. Full `adbc_core::Statement` (`ingest_statement`) + `AdbcBatchSink` epoch commit/abort lifecycle.
 //! 2. Real loopback TCP HTTP/1.1 2PC protocol test for `StarRocks2PcCommitter` (including FE -> BE
 //!    `307 Temporary Redirect`, `503` transient failure abort/retry, and `AlreadyCommitted` idempotency).
-//! 3. Real loopback TCP HTTP/1.1 external scoring server test for `AsyncBatchOperator` (`async-callout`):
+//! 3. Real loopback TCP HTTP/1.1 external scoring server test for `SyncBatchCalloutExecutor`:
 //!    bounded concurrency, real timeout/503/EOF degradation, hard session quota ceiling, and live HTTP
 //!    recording -> offline bit-exact Parquet replay.
 
@@ -509,107 +509,129 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
 }
 
 // ================================================================================================
-// 3. Real Loopback TCP HTTP/1.1 External Server Test for `AsyncBatchOperator` (`async-callout`)
+// 3. Real Loopback TCP HTTP/1.1 External Server Test for `SyncBatchCalloutExecutor` (pure sync)
 // ================================================================================================
 
-mod real_http_async_callout {
+mod real_http_sync_callout {
     use super::*;
-    use deltaring_gateway::{
-        AsyncBatchConfig, AsyncBatchOperator, AsyncBatchProvider, BoxFuture, CachedResponse,
-        DegradePolicy, DeterministicCacheEnrichCartridge, L0DeterministicCache, OutputColumnType,
-    };
     use deltaring_core::DeltaBatch;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
+    use deltaring_gateway::{
+        AsyncBatchConfig, CachedResponse, DegradePolicy, DeterministicCacheEnrichCartridge,
+        L0DeterministicCache, OutputColumnType, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
+    };
+    use serde_json::{Map, Value};
 
     struct RealHttpScoreClient {
         addr: SocketAddr,
+        timeout: Duration,
         http_calls: AtomicUsize,
     }
 
-    impl AsyncBatchProvider for RealHttpScoreClient {
-        fn call_batch(&self, keys: Vec<Vec<u8>>) -> BoxFuture<'_, Result<Vec<CachedResponse>, String>> {
-            let addr = self.addr;
+    impl SyncBatchCalloutProvider for RealHttpScoreClient {
+        fn call_json_batch(
+            &self,
+            _columns: &[String],
+            items: &[Map<String, Value>],
+            _output_type: OutputColumnType,
+        ) -> Result<Vec<Option<CachedResponse>>, String> {
             self.http_calls.fetch_add(1, Ordering::Relaxed);
-            Box::pin(async move {
-                let mut stream = TokioTcpStream::connect(addr).await.map_err(|e| format!("connect: {e}"))?;
-                let hex_keys: Vec<String> = keys
-                    .iter()
-                    .map(|k| k.iter().map(|b| format!("{b:02x}")).collect::<String>())
-                    .collect();
-                let body = serde_json::to_string(&hex_keys).map_err(|e| e.to_string())?;
-                let req = format!(
-                    "POST /score HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
-                stream.flush().await.map_err(|e| e.to_string())?;
+            let mut stream = TcpStream::connect_timeout(&self.addr, self.timeout)
+                .map_err(|e| format!("connect: {e}"))?;
+            let _ = stream.set_read_timeout(Some(self.timeout));
+            let _ = stream.set_write_timeout(Some(self.timeout));
+            let syms: Vec<String> = items
+                .iter()
+                .map(|m| m.get("symbol").and_then(Value::as_str).unwrap_or("").to_string())
+                .collect();
+            let body = serde_json::to_string(&syms).map_err(|e| e.to_string())?;
+            let req = format!(
+                "POST /score HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                self.addr,
+                body.len()
+            );
+            stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
 
-                let mut raw = Vec::new();
-                stream.read_to_end(&mut raw).await.map_err(|e| e.to_string())?;
-                let pos = raw.windows(4).position(|w| w == b"\r\n\r\n")
-                    .ok_or_else(|| "EOF/malformed HTTP response".to_string())?;
-                let head = String::from_utf8_lossy(&raw[..pos]);
-                let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("0");
-                if status != "200" {
-                    return Err(format!("upstream HTTP {status}"));
-                }
-                let scores: Vec<f64> = serde_json::from_slice(&raw[pos + 4..]).map_err(|e| e.to_string())?;
-                Ok(scores.into_iter().map(CachedResponse::Float64).collect())
-            })
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+            let pos = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .ok_or_else(|| "EOF/malformed HTTP response".to_string())?;
+            let head = String::from_utf8_lossy(&raw[..pos]);
+            let status = head.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("0");
+            if status != "200" {
+                return Err(format!("upstream HTTP {status}"));
+            }
+            let scores: Vec<f64> = serde_json::from_slice(&raw[pos + 4..]).map_err(|e| e.to_string())?;
+            Ok(scores.into_iter().map(|s| Some(CachedResponse::Float64(s))).collect())
         }
     }
 
-    async fn spawn_score_http_server(mode: &'static str) -> SocketAddr {
-        let listener = TokioTcpListener::bind("127.0.0.1:0").await.unwrap();
+    fn spawn_score_http_server(mode: &'static str, expected_conns: usize) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((mut s, _)) = listener.accept().await else { break };
-                tokio::spawn(async move {
-                    let mut buf = vec![0u8; 65536];
-                    let Ok(n) = s.read(&mut buf).await else { return };
-                    if n == 0 { return; }
-                    match mode {
-                        "slow" => {
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]").await;
-                        }
-                        "503" => {
-                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\nbusy").await;
-                        }
-                        "rst" => {
-                            drop(s);
-                        }
-                        _ => {
-                            let Some(pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") else { return };
-                            let keys: Vec<String> = serde_json::from_slice(&buf[pos + 4..n]).unwrap_or_default();
-                            let scores: Vec<f64> = keys
-                                .iter()
-                                .map(|k| (deltaring_core::deterministic_hash64(k.as_bytes()) % 10_000) as f64 / 100.0)
-                                .collect();
-                            let body = serde_json::to_string(&scores).unwrap();
-                            let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                            let _ = s.write_all(resp.as_bytes()).await;
-                        }
+        let handle = thread::spawn(move || {
+            for _ in 0..expected_conns {
+                let Ok((mut s, _)) = listener.accept() else { break };
+                let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = vec![0u8; 65_536];
+                let Ok(n) = s.read(&mut buf) else { continue };
+                if n == 0 {
+                    continue;
+                }
+                match mode {
+                    "slow" => {
+                        thread::sleep(Duration::from_millis(250));
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]");
                     }
-                });
+                    "503" => {
+                        let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy");
+                    }
+                    "rst" => {
+                        drop(s);
+                    }
+                    _ => {
+                        let Some(pos) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") else { continue };
+                        let keys: Vec<String> = serde_json::from_slice(&buf[pos + 4..n]).unwrap_or_default();
+                        let scores: Vec<f64> = keys
+                            .iter()
+                            .map(|k| (deltaring_core::deterministic_hash64(k.as_bytes()) % 10_000) as f64 / 100.0)
+                            .collect();
+                        let body = serde_json::to_string(&scores).unwrap();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                }
             }
         });
-        addr
+        (addr, handle)
     }
 
     fn mk_batch(syms: &[&str], seq: u64) -> DeltaBatch {
         let schema = Arc::new(Schema::new(vec![Field::new("symbol", DataType::Utf8View, false)]));
         let rb = RecordBatch::try_new(schema, vec![Arc::new(StringViewArray::from(syms.to_vec()))]).unwrap();
-        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, seq, 1000 + seq as i64, 1, syms.len() as u32), rb, None, None).unwrap()
+        DeltaBatch::try_new(
+            FrameEnvelope::new_data(1, 1, 0, seq, 1000 + seq as i64, 1, syms.len() as u32),
+            rb,
+            None,
+            None,
+        )
+        .unwrap()
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn real_http_async_batch_recording_to_offline_replay_and_fault_degradation() {
+    #[test]
+    fn real_http_sync_batch_recording_to_offline_replay_and_fault_degradation() {
         // 1. Live HTTP server -> record into L0DeterministicCache -> serialize -> offline replay matches bit-exact!
-        let ok_addr = spawn_score_http_server("ok").await;
-        let client = Arc::new(RealHttpScoreClient { addr: ok_addr, http_calls: AtomicUsize::new(0) });
+        let (ok_addr, ok_srv) = spawn_score_http_server("ok", 2);
+        let client = Arc::new(RealHttpScoreClient {
+            addr: ok_addr,
+            timeout: Duration::from_millis(500),
+            http_calls: AtomicUsize::new(0),
+        });
         let live_cache = Arc::new(L0DeterministicCache::new(64, 65_536));
         let cfg = AsyncBatchConfig {
             input_columns: vec!["symbol".into()],
@@ -617,64 +639,74 @@ mod real_http_async_callout {
             output_type: OutputColumnType::Float64,
             max_in_flight_batches: 2,
             batch_timeout_ms: 500,
-            max_session_calls: 2, // hard quota cap
+            max_session_calls: 2,
             max_session_items: 100,
             degrade_policy: DegradePolicy::MarkDlq,
         };
-        let op = AsyncBatchOperator::try_new(cfg.clone(), Arc::clone(&client), Arc::clone(&live_cache)).unwrap();
+        let op = SyncBatchCalloutExecutor::try_new(cfg.clone(), 64, Arc::clone(&client), Arc::clone(&live_cache))
+            .unwrap();
 
         let f1 = mk_batch(&["AAPL", "NVDA", "AAPL"], 1);
         let f2 = mk_batch(&["NVDA", "MSFT"], 2);
-        let f3_over_quota = mk_batch(&["TSLA"], 3); // 3rd live call exceeds max_session_calls=2!
+        let f3_over_quota = mk_batch(&["TSLA"], 3);
 
-        let out1 = op.enrich_batch(f1.clone()).await.unwrap();
-        let out2 = op.enrich_batch(f2.clone()).await.unwrap();
-        let out3 = op.enrich_batch(f3_over_quota).await.unwrap();
+        let out1 = op.enrich_batch(f1.clone()).unwrap();
+        let out2 = op.enrich_batch(f2.clone()).unwrap();
+        let out3 = op.enrich_batch(f3_over_quota).unwrap();
+        ok_srv.join().unwrap();
 
         assert_eq!(out1.dlq_count(), 0);
         assert_eq!(out2.dlq_count(), 0);
         assert_eq!(out3.dlq_count(), 1, "3rd call exceeding max_session_calls=2 must degrade to DLQ");
         assert_eq!(client.http_calls.load(Ordering::Relaxed), 2, "hard session quota must cap real HTTP calls at 2");
 
-        // Run live outputs through DeterministicRingRuntime to get live Parquet
         let mut live_rt = DeterministicRingRuntime::new(None, vec![], Some("score".into()));
         live_rt.step_frame(out1).unwrap();
         live_rt.step_frame(out2).unwrap();
-        live_rt.step_frame(DeltaBatch::new_control(
-            FrameEnvelope::new_control(FrameKind::EpochBarrier, 1, 1, 0, 10, 2000, 1),
-            Arc::new(Schema::empty()),
-        )).unwrap();
+        live_rt
+            .step_frame(DeltaBatch::new_control(
+                FrameEnvelope::new_control(FrameKind::EpochBarrier, 1, 1, 0, 10, 2000, 1),
+                Arc::new(Schema::empty()),
+            ))
+            .unwrap();
         let live_pq = live_rt.export_committed_parquet().unwrap();
 
-        // Serialize L0 cache & replay offline via DeterministicCacheEnrichCartridge (ZERO HTTP!)
         let cache_bytes = live_cache.to_bytes();
         let restored_cache = Arc::new(L0DeterministicCache::from_bytes(&cache_bytes).unwrap());
         let replay_cart = DeterministicCacheEnrichCartridge::try_new(cfg.clone(), restored_cache).unwrap();
         let mut replay_rt = DeterministicRingRuntime::new(None, vec![Box::new(replay_cart)], Some("score".into()));
         replay_rt.step_frame(f1).unwrap();
         replay_rt.step_frame(f2).unwrap();
-        replay_rt.step_frame(DeltaBatch::new_control(
-            FrameEnvelope::new_control(FrameKind::EpochBarrier, 1, 1, 0, 10, 2000, 1),
-            Arc::new(Schema::empty()),
-        )).unwrap();
+        replay_rt
+            .step_frame(DeltaBatch::new_control(
+                FrameEnvelope::new_control(FrameKind::EpochBarrier, 1, 1, 0, 10, 2000, 1),
+                Arc::new(Schema::empty()),
+            ))
+            .unwrap();
         let replay_pq = replay_rt.export_committed_parquet().unwrap();
         assert_eq!(live_pq, replay_pq, "live HTTP recording vs offline L0 replay must be 100% bit-exact");
         assert_eq!(live_rt.sealed_ledgers()[0], replay_rt.sealed_ledgers()[0]);
 
         // 2. Real HTTP timeout, 503, and abrupt TCP close (EOF) all degrade cleanly to DLQ without aborting!
         for mode in ["slow", "503", "rst"] {
-            let bad_addr = spawn_score_http_server(mode).await;
-            let bad_client = Arc::new(RealHttpScoreClient { addr: bad_addr, http_calls: AtomicUsize::new(0) });
+            let (bad_addr, bad_srv) = spawn_score_http_server(mode, 1);
+            let bad_client = Arc::new(RealHttpScoreClient {
+                addr: bad_addr,
+                timeout: Duration::from_millis(60),
+                http_calls: AtomicUsize::new(0),
+            });
             let mut bad_cfg = cfg.clone();
             bad_cfg.batch_timeout_ms = 60;
             bad_cfg.max_session_calls = 10;
-            let bad_op = AsyncBatchOperator::try_new(
+            let bad_op = SyncBatchCalloutExecutor::try_new(
                 bad_cfg,
+                64,
                 bad_client,
                 Arc::new(L0DeterministicCache::new(16, 4096)),
             )
             .unwrap();
-            let degraded = bad_op.enrich_batch(mk_batch(&["X", "Y"], 1)).await.unwrap();
+            let degraded = bad_op.enrich_batch(mk_batch(&["X", "Y"], 1)).unwrap();
+            bad_srv.join().unwrap();
             assert_eq!(degraded.dlq_count(), 2, "mode '{mode}' must isolate all rows to DLQ cleanly");
         }
     }

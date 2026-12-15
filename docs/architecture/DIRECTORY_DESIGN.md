@@ -22,7 +22,7 @@ deltaring/
 │   ├── deltaring-state/            # [L1 状态层] VNodePagedColumn<T>、fs_atomic(原子写+Unix父目录fsync)、RawTable+FreeList、ROF预取(prefetch.rs)、
 │   │                               #             bloom、EpochOverlayStore<B>、FjallStateStore(含 PART_SCRATCH 无缓冲溢写)、SlateDbStateStore、snapshot_restore
 │   ├── deltaring-ring/             # [L1 调度层] rtrb SPSC、纯同步绑核执行器(受检排空+256条账本封顶)、checkpoint_staged(两步暂存发布)、checkpoint_gc、
-│   │                               #             ALP/ByteStreamSplit 导出、75%/88% 背压、skew_combiner、fugue 状态机
+│   │                               #             ALP/ByteStreamSplit 导出、75%/88% 背压、skew_combiner
 │   ├── deltaring-plan/             # [L2 编译层] ANSI SELECT 有状态 SQL 编译器(INNER/LEFT/AS OF/TUMBLE/HOP/ROW_NUMBER + DlqSafeExpr)、Protobuf 装配、
 │   │                               #             一键 Eject、stdlib_sync/(含 State TTL 与 SIDE_RCNT)、stdlib_quant/、privacy_mask(硬件加速 C2 跨表脱敏)
 │   ├── deltaring-wasm/             # [L2 沙箱层] Wasmtime 5ms 热挂载宿主：ffi_guard.rs(<=150 行唯一 unsafe) + #![forbid(unsafe_code)] 的 ABI v1/v2(多列+每瓦片 reset_arena)
@@ -118,9 +118,9 @@ flowchart TD
 | `deltaring-plan` | `["df-bridge"]` | `sql-compiler` (`datafusion-sql`, `datafusion-optimizer`)、`wasm`、`wasm-jit` | SQL 编译器可按需启停；无 `sql-compiler` 时保持零 `tokio` |
 | `deltaring-wasm` | `["jit"]` | `jit` (`wasmtime/cranelift`, `wasmtime/wat`) | `--no-default-features` 剥离 Cranelift/WAT，回退轻量原生 AOT 运行时 |
 | `deltaring-connector` | `[]` | 无（纯同步底座，零 `tokio`、零具体 DB 协议） | 收口单作业模型、`yaml-rust2`、`TlsConfigSpec`、共享 `ureq` 池、VOQ、三路下降、同态指纹、死信仓、对账修复与影子沙盒 |
-| `deltaring-connectors` | `["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]` | `lakehouse-cloud` (`lakehouse`, `dep:object_store`, `dep:tokio`) | 插件按需编译，默认零 `tokio`；纯同步 `rustls` TLS 与 `ureq` HTTPS 不依赖异步栈 |
-| `deltaring-gateway` | `[]` | `async-callout` | 默认仅编译纯同步 `async_batch`（L0 录播缓存 + 3-Pass 微批执行器），零 `tokio`；已彻底裁剪 `pgwire_srv` 与 `flight_mesh` |
-| `bins/deltaringd` | `["sql-compiler", "wasm-jit", "callout", "jemalloc"]` | `wasm`、`wasm-jit`、`callout`、`sql-compiler`、`lakehouse-cloud`、`jemalloc`（仅 Linux） | 速度优先默认全功能 + Linux `jemalloc`；`--no-default-features --features wasm-jit,callout` 保持零 `tokio`/零 `datafusion-*` |
+| `deltaring-connectors` | `["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]` | 无（全纯同步，零 `tokio` / 零 `object_store`） | 插件按需编译，纯同步 `rustls` TLS 与 `ureq` HTTPS 不依赖异步栈 |
+| `deltaring-gateway` | `[]` | 无（全纯同步，零 `tokio` / 零 `futures`） | 专注纯同步 `async_batch`（L0 录播缓存 + 3-Pass 微批执行器），已彻底裁剪 `pgwire_srv`、`flight_mesh` 与旧异步外呼 |
+| `bins/deltaringd` | `["sql-compiler", "wasm-jit", "callout", "jemalloc"]` | `wasm`、`wasm-jit`、`callout`、`sql-compiler`、`jemalloc`（仅 Linux） | 速度优先默认全功能 + Linux `jemalloc`；`--no-default-features --features wasm-jit,callout` 保持零 `tokio`/零 `datafusion-*` |
 | `bins/deltaring-cli` | `["jemalloc"]` | `jemalloc`（仅 Linux，`src/alloc.rs` 挂载） | 完整开发运维与商业 CLI 工具链，零重复编排代码，与 `deltaringd` 共用 `--profile release-max` |
 | `bins/deltaring-mongo-sidecar` | `[]` | 独立二进制（`mongodb = "=3.6.0"` + `bson 3.1`） | 进程外严格隔离官方 MongoDB 异步驱动与 TLS，主二进制零 `mongodb` 污染 |
 

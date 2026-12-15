@@ -20,7 +20,6 @@ pub mod checkpoint_staged;
 pub mod executor;
 mod executor_catchup;
 mod export;
-pub mod fugue;
 pub mod operator;
 pub mod quota;
 pub mod skew_combiner;
@@ -47,10 +46,6 @@ pub use checkpoint_staged::StagedRingEpoch;
 pub use executor::{
     DeterministicRingRuntime, EpochBarrierMeta, EvalContext, OperatorCartridge,
     DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
-};
-pub use fugue::{
-    FugueMigrationCoordinator, ModeBEntry, TailFrame, VNodeMigrationPackage, VNodePartitionRouter,
-    VNodeTailDelta,
 };
 pub use quota::{
     evaluate_quota_watermark, pin_compute_thread, AtomicQuotaTracker, BackpressureAction,

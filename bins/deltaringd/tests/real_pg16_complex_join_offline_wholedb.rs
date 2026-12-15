@@ -233,30 +233,21 @@ fn read_parquet_file(path: &std::path::Path) -> Vec<RecordBatch> {
 // Scenario 2: Multi-Stage PG CDC -> JSON Extract -> Filter -> Dedup -> SCD2 -> Live SeaweedFS S3 Iceberg v2
 // ============================================================================
 
-#[cfg(feature = "lakehouse-cloud")]
 mod scenario2_s3_pipeline {
-    use std::fmt;
-    use std::future::Future;
     use std::io::{Read, Write};
     use std::net::TcpStream as StdTcpStream;
-    use std::pin::Pin;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use arrow_array::BooleanArray;
-    use futures::stream::{self, BoxStream, StreamExt};
-    use object_store::path::Path as ObjectPath;
-    use object_store::{
-        CopyMode, CopyOptions, Error as OsError, GetOptions, GetResult, GetResultPayload,
-        ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
+    use bytes::Bytes;
+    use deltaring_connectors::{
+        decode_manifest_file, decode_manifest_list, S3SyncBackend, S3SyncConfig,
+        SyncIcebergV2Committer, SyncObjectBackend,
     };
-    use deltaring_connectors::{decode_manifest_file, decode_manifest_list, CloudIcebergV2Committer};
     use deltaring_plan::{
         JsonExtractField, ScdType2Cartridge, ScdType2Config, StringViewJsonExtractCartridge,
         StringViewJsonExtractConfig,
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     use super::*;
 
@@ -334,244 +325,16 @@ mod scenario2_s3_pipeline {
             assert!(status.starts_with("HTTP/1.1 200") || status.starts_with("HTTP/1.1 409"), "bucket resp: {status}");
         }
 
-        fn object_store(&self) -> Arc<dyn ObjectStore> {
-            Arc::new(HttpS3ObjectStore { addr: format!("127.0.0.1:{}", self.host_port), bucket: self.bucket.clone() })
+        fn s3_backend(&self, prefix: &str) -> Arc<dyn SyncObjectBackend> {
+            let cfg = S3SyncConfig::new(format!("http://127.0.0.1:{}", self.host_port), &self.bucket)
+                .with_prefix(prefix);
+            Arc::new(S3SyncBackend::new(cfg).expect("S3SyncBackend"))
         }
     }
 
     impl Drop for EphemeralSeaweedS3 {
         fn drop(&mut self) {
             let _ = Command::new("docker").args(["rm", "-f", "-v", &self.container_id]).output();
-        }
-    }
-
-    #[derive(Debug, Clone)]
-    struct HttpS3ObjectStore {
-        addr: String,
-        bucket: String,
-    }
-
-    impl fmt::Display for HttpS3ObjectStore {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "HttpS3ObjectStore(http://{}/{})", self.addr, self.bucket)
-        }
-    }
-
-    struct HttpResp {
-        status: u16,
-        headers: Vec<(String, String)>,
-        body: Vec<u8>,
-    }
-
-    impl HttpResp {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
-        }
-    }
-
-    fn os_err(msg: impl Into<String>) -> OsError {
-        OsError::Generic { store: "HttpS3ObjectStore", source: Box::new(std::io::Error::other(msg.into())) }
-    }
-
-    fn decode_chunked(mut raw: &[u8]) -> Result<Vec<u8>, String> {
-        let mut out = Vec::new();
-        loop {
-            let pos = raw.windows(2).position(|w| w == b"\r\n").ok_or("truncated chunked size")?;
-            let hex = std::str::from_utf8(&raw[..pos]).map_err(|e| e.to_string())?.split(';').next().unwrap_or("").trim();
-            let len = usize::from_str_radix(hex, 16).map_err(|e| format!("bad chunk '{hex}': {e}"))?;
-            raw = &raw[pos + 2..];
-            if len == 0 { break; }
-            if raw.len() < len + 2 { return Err("truncated chunk body".into()); }
-            out.extend_from_slice(&raw[..len]);
-            raw = &raw[len + 2..];
-        }
-        Ok(out)
-    }
-
-    impl HttpS3ObjectStore {
-        async fn send(&self, method: &str, target: &str, extra_headers: &[(&str, String)], body: &[u8]) -> object_store::Result<HttpResp> {
-            let mut stream = TcpStream::connect(&self.addr).await.map_err(|e| os_err(e.to_string()))?;
-            let mut req = format!("{method} {target} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n", self.addr);
-            if !body.is_empty() || method == "PUT" { req.push_str(&format!("Content-Length: {}\r\n", body.len())); }
-            for (k, v) in extra_headers { req.push_str(&format!("{k}: {v}\r\n")); }
-            req.push_str("\r\n");
-            stream.write_all(req.as_bytes()).await.map_err(|e| os_err(e.to_string()))?;
-            if !body.is_empty() { stream.write_all(body).await.map_err(|e| os_err(e.to_string()))?; }
-            stream.flush().await.map_err(|e| os_err(e.to_string()))?;
-
-            let mut buf = Vec::new();
-            stream.read_to_end(&mut buf).await.map_err(|e| os_err(e.to_string()))?;
-            let hdr_end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| os_err("missing HTTP hdr end"))?;
-            let hdr_text = std::str::from_utf8(&buf[..hdr_end]).map_err(|e| os_err(e.to_string()))?;
-            let mut lines = hdr_text.split("\r\n");
-            let status: u16 = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|s| s.parse().ok()).ok_or_else(|| os_err("bad HTTP status"))?;
-            let mut headers = Vec::new();
-            for line in lines {
-                if let Some((k, v)) = line.split_once(':') { headers.push((k.trim().to_string(), v.trim().to_string())); }
-            }
-            let raw_body = &buf[hdr_end + 4..];
-            let body = if method == "HEAD" {
-                Vec::new()
-            } else if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")) {
-                decode_chunked(raw_body).map_err(os_err)?
-            } else {
-                raw_body.to_vec()
-            };
-            Ok(HttpResp { status, headers, body })
-        }
-
-        fn key_target(&self, location: &ObjectPath) -> String { format!("/{}/{}", self.bucket, location.as_ref()) }
-    }
-
-    #[derive(Debug)]
-    struct BufferedMultipart {
-        store: HttpS3ObjectStore,
-        location: ObjectPath,
-        parts: Arc<Mutex<Vec<Bytes>>>,
-    }
-
-    impl MultipartUpload for BufferedMultipart {
-        fn put_part(&mut self, data: PutPayload) -> UploadPart {
-            let parts = Arc::clone(&self.parts);
-            let bytes: Bytes = data.into();
-            Box::pin(async move { parts.lock().expect("lock").push(bytes); Ok(()) })
-        }
-        fn complete<'life0, 'async_trait>(
-            &'life0 mut self,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<PutResult>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let mut merged = Vec::new();
-                for c in std::mem::take(&mut *self.parts.lock().expect("lock")) { merged.extend_from_slice(&c); }
-                self.store.put_opts(&self.location, PutPayload::from(merged), PutOptions::default()).await
-            })
-        }
-        fn abort<'life0, 'async_trait>(
-            &'life0 mut self,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { self.parts.lock().expect("lock").clear(); Ok(()) })
-        }
-    }
-
-    impl ObjectStore for HttpS3ObjectStore {
-        fn put_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 ObjectPath,
-            payload: PutPayload,
-            opts: PutOptions,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<PutResult>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let body: Bytes = payload.into();
-                let mut hdrs = Vec::new();
-                let is_create = matches!(opts.mode, PutMode::Create);
-                match opts.mode {
-                    PutMode::Overwrite => {}
-                    PutMode::Create => hdrs.push(("If-None-Match", "*".to_string())),
-                    PutMode::Update(v) => hdrs.push(("If-Match", v.e_tag.ok_or_else(|| os_err("missing etag"))?)),
-                }
-                let resp = self.send("PUT", &self.key_target(location), &hdrs, &body).await?;
-                match resp.status {
-                    200..=299 => Ok(PutResult { e_tag: resp.header("etag").map(ToString::to_string), version: None, extensions: Default::default() }),
-                    412 | 409 if is_create => Err(OsError::AlreadyExists { path: location.to_string(), source: Box::new(std::io::Error::other("412")) }),
-                    code => Err(os_err(format!("S3 PUT {location} HTTP {code}"))),
-                }
-            })
-        }
-        fn put_multipart_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 ObjectPath,
-            _opts: PutMultipartOptions,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<Box<dyn MultipartUpload>>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { Ok(Box::new(BufferedMultipart { store: self.clone(), location: location.clone(), parts: Arc::new(Mutex::new(Vec::new())) }) as Box<dyn MultipartUpload>) })
-        }
-        fn get_opts<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            location: &'life1 ObjectPath,
-            options: GetOptions,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<GetResult>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let method = if options.head { "HEAD" } else { "GET" };
-                let resp = self.send(method, &self.key_target(location), &[], &[]).await?;
-                if resp.status == 404 {
-                    return Err(OsError::NotFound { path: location.to_string(), source: Box::new(std::io::Error::other("404")) });
-                }
-                if resp.status != 200 { return Err(os_err(format!("S3 {method} {location} HTTP {}", resp.status))); }
-                let e_tag = resp.header("etag").map(ToString::to_string);
-                let full = Bytes::from(resp.body);
-                let total = full.len() as u64;
-                let (range, slice) = if let Some(ref r) = options.range {
-                    let b = r.as_range(total).map_err(|e| os_err(e.to_string()))?;
-                    (b.clone(), full.slice(b.start as usize..b.end as usize))
-                } else { (0..total, full) };
-                let meta = ObjectMeta { location: location.clone(), last_modified: Default::default(), size: total, e_tag, version: None };
-                Ok(GetResult { payload: GetResultPayload::Stream(stream::once(async move { Ok(slice) }).boxed()), meta, range, attributes: Default::default(), extensions: Default::default() })
-            })
-        }
-        fn delete_stream(&self, locations: BoxStream<'static, object_store::Result<ObjectPath>>) -> BoxStream<'static, object_store::Result<ObjectPath>> {
-            let store = self.clone();
-            locations.then(move |res| {
-                let store = store.clone();
-                async move {
-                    let loc = res?;
-                    let _ = store.send("DELETE", &store.key_target(&loc), &[], &[]).await?;
-                    Ok(loc)
-                }
-            }).boxed()
-        }
-        fn list(&self, _prefix: Option<&ObjectPath>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            stream::empty().boxed()
-        }
-        fn list_with_delimiter<'life0, 'life1, 'async_trait>(
-            &'life0 self,
-            _prefix: Option<&'life1 ObjectPath>,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<ListResult>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move { Ok(ListResult { common_prefixes: vec![], objects: vec![], extensions: Default::default() }) })
-        }
-        fn copy_opts<'life0, 'life1, 'life2, 'async_trait>(
-            &'life0 self,
-            from: &'life1 ObjectPath,
-            to: &'life2 ObjectPath,
-            options: CopyOptions,
-        ) -> Pin<Box<dyn Future<Output = object_store::Result<()>> + Send + 'async_trait>>
-        where
-            'life0: 'async_trait,
-            'life1: 'async_trait,
-            'life2: 'async_trait,
-            Self: 'async_trait,
-        {
-            Box::pin(async move {
-                let b = self.get(from).await?.bytes().await?;
-                let mode = match options.mode { CopyMode::Overwrite => PutMode::Overwrite, CopyMode::Create => PutMode::Create };
-                let _ = self.put_opts(to, PutPayload::from(b), PutOptions::from(mode)).await?;
-                Ok(())
-            })
         }
     }
 
@@ -756,41 +519,37 @@ mod scenario2_s3_pipeline {
         repl.close().expect("close repl");
         drop(pg);
 
-        // Phase B: Live SeaweedFS S3 -> CloudIcebergV2Committer + 3-layer Avro & PyIceberg S3 readback
+        // Phase B: Live SeaweedFS S3 -> Production SyncIcebergV2Committer + 3-layer Avro & PyIceberg S3 readback
         let s3 = EphemeralSeaweedS3::start("deltaring-lakehouse");
-        let store = s3.object_store();
-        let tokio_rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio rt");
+        let backend = s3.s3_backend("warehouse/events_scd2");
+        let mut committer = SyncIcebergV2Committer::open_or_create(
+            Arc::clone(&backend),
+            "events_scd2",
+            Vec::new(),
+        )
+        .expect("open SyncIcebergV2Committer");
+        let receipt = committer
+            .commit_append_batches(1, 1_750_000_001_000, rt.committed_batches())
+            .expect("commit SCD2 batches to SeaweedFS S3");
+        assert_eq!(receipt.metadata_version, 1);
+        assert_eq!(receipt.added_records, 4);
 
-        let receipt = tokio_rt.block_on(async {
-            let prefix = "warehouse/events_scd2";
-            let loc = "s3://deltaring-lakehouse/warehouse/events_scd2";
-            let mut committer = CloudIcebergV2Committer::open_or_create(Arc::clone(&store), prefix, "events_scd2", loc)
-                .await
-                .expect("open CloudIcebergV2Committer");
-            let r = committer
-                .commit_epoch(&IcebergCommitRequest {
-                    epoch_id: 1,
-                    committed_at_ms: 1_750_000_001_000,
-                    batches: rt.committed_batches(),
-                })
-                .await
-                .expect("commit SCD2 batches to SeaweedFS S3");
-            assert_eq!(r.metadata_version, 1);
-            assert_eq!(r.added_records, 4);
-
-            // Verify 3-layer Iceberg v2 Avro + Parquet readback directly from live S3
-            let ml_bytes = store.get(&ObjectPath::parse(format!("{prefix}/{}", r.manifest_list_path)).unwrap()).await.unwrap().bytes().await.unwrap();
-            let ml = decode_manifest_list(&ml_bytes).expect("decode manifest list");
-            assert_eq!(ml.len(), 1);
-            let mf_bytes = store.get(&ObjectPath::parse(format!("{prefix}/{}", r.manifest_file_path)).unwrap()).await.unwrap().bytes().await.unwrap();
-            let (_mf_hdr, mf) = decode_manifest_file(&mf_bytes).expect("decode manifest file");
-            assert_eq!(mf.len(), 1);
-            assert_eq!(mf[0].data_file.record_count, 4);
-            let pq_bytes = store.get(&ObjectPath::parse(format!("{prefix}/{}", r.data_file_path)).unwrap()).await.unwrap().bytes().await.unwrap();
-            let pq_rows: usize = ParquetRecordBatchReaderBuilder::try_new(pq_bytes).unwrap().build().unwrap().map(|b| b.unwrap().num_rows()).sum();
-            assert_eq!(pq_rows, 4);
-            r
-        });
+        // Verify 3-layer Iceberg v2 Avro + Parquet readback directly from live S3
+        let ml_bytes = backend.get(&receipt.manifest_list_path).expect("get manifest list");
+        let ml = decode_manifest_list(&ml_bytes).expect("decode manifest list");
+        assert_eq!(ml.len(), 1);
+        let mf_bytes = backend.get(&receipt.manifest_file_path).expect("get manifest file");
+        let (_mf_hdr, mf) = decode_manifest_file(&mf_bytes).expect("decode manifest file");
+        assert_eq!(mf.len(), 1);
+        assert_eq!(mf[0].data_file.record_count, 4);
+        let pq_bytes = Bytes::from(backend.get(&receipt.data_file_path).expect("get parquet"));
+        let pq_rows: usize = ParquetRecordBatchReaderBuilder::try_new(pq_bytes)
+            .unwrap()
+            .build()
+            .unwrap()
+            .map(|b| b.unwrap().num_rows())
+            .sum();
+        assert_eq!(pq_rows, 4);
 
         // External PyIceberg direct read from live SeaweedFS S3 (with path-style + dummy creds to avoid IMDS hang)
         let work = ScopedTempDir::new("s2_pyiceberg_s3");

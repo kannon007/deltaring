@@ -1424,12 +1424,10 @@ dependencies = [
  "deltaring-gateway",
  "deltaring-ring",
  "deltaring-state",
- "futures",
  "hex",
  "hmac",
  "lz4_flex 0.14.2",
  "md-5 0.10.6",
- "object_store",
  "parquet",
  "pbkdf2",
  "prost",
@@ -1449,7 +1447,6 @@ dependencies = [
  "snap",
  "socket2",
  "subtle",
- "tokio",
  "ureq",
  "webpki-roots",
  "zstd 0.14.5",
@@ -1484,7 +1481,6 @@ dependencies = [
  "deltaring-state",
  "serde",
  "serde_json",
- "tokio",
 ]
 
 [[package]]
@@ -1608,13 +1604,10 @@ dependencies = [
  "deltaring-ring",
  "deltaring-state",
  "deltaring-wasm",
- "futures",
- "object_store",
  "parquet",
  "serde_json",
  "signal-hook",
  "tikv-jemallocator",
- "tokio",
 ]
 
 [[package]]

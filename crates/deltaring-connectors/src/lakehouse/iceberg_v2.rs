@@ -25,9 +25,6 @@ use crate::lakehouse::iceberg_meta::{
 use crate::lakehouse::iceberg_model::default_sort_orders;
 use crate::lakehouse::LakehouseError;
 
-#[cfg(feature = "lakehouse-cloud")]
-pub use crate::lakehouse::iceberg_cloud::CloudIcebergV2Committer;
-
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn unique_tmp_path(target: &Path, bytes: &[u8]) -> PathBuf {

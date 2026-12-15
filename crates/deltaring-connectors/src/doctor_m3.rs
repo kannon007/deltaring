@@ -28,7 +28,6 @@ struct MongoSidecarDoctorReply {
     #[serde(default)]
     replica_set: Option<String>,
     #[serde(default)]
-    #[allow(dead_code)]
     writable_primary: bool,
     #[serde(default)]
     error: Option<String>,
@@ -175,7 +174,10 @@ pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scr
                 Ok(reply) if reply.ok => {
                     checks.push(DoctorCheck::pass(
                         "source.mongodb.connect",
-                        format!("connected to {}:{}/{}", c.host, c.port, c.database),
+                        format!(
+                            "connected to {}:{}/{} (writable_primary={})",
+                            c.host, c.port, c.database, reply.writable_primary
+                        ),
                     ));
                     if spec.read_mode.is_streaming() {
                         if let Some(rs) = reply.replica_set.filter(|s| !s.is_empty()) {

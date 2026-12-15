@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1.85-bookworm AS builder
+ARG BUILDER_IMAGE=rust:1.85-bookworm
+FROM ${BUILDER_IMAGE} AS builder
 
 # Optional microarchitecture tuning for x86_64 hosts (override with --build-arg TARGET_CPU=none for generic portability).
 ARG TARGET_CPU=x86-64-v3
@@ -13,6 +14,9 @@ COPY bins ./bins
 
 RUN set -eux; \
     ARCH="$(uname -m)"; \
+    if [ "${ARCH}" = "aarch64" ]; then \
+        export JEMALLOC_SYS_WITH_LG_PAGE="${JEMALLOC_SYS_WITH_LG_PAGE:-16}"; \
+    fi; \
     if [ -n "${TARGET_CPU}" ] && [ "${TARGET_CPU}" != "none" ]; then \
         if [ "${TARGET_CPU}" = "x86-64-v3" ] && [ "${ARCH}" != "x86_64" ]; then \
             echo "Skipping x86-64-v3 TARGET_CPU on ${ARCH}"; \
@@ -22,7 +26,10 @@ RUN set -eux; \
     fi; \
     for pkg in deltaring-cli deltaringd deltaring-mongo-sidecar; do \
         cargo build --locked --profile release-max -p "${pkg}"; \
-    done
+    done; \
+    mkdir -p /out; \
+    cp /src/target/release-max/deltaring /src/target/release-max/deltaringd /src/target/release-max/deltaring-mongo-sidecar /out/; \
+    rm -rf /src/target /usr/local/cargo/registry/src
 
 FROM debian:bookworm-slim AS runtime
 
@@ -37,14 +44,16 @@ RUN set -eux; \
     mkdir -p /etc/deltaring /etc/deltaring/certs /var/lib/deltaring; \
     chown -R deltaring:deltaring /etc/deltaring /var/lib/deltaring
 
-COPY --from=builder /src/target/release-max/deltaring /usr/local/bin/deltaring
-COPY --from=builder /src/target/release-max/deltaringd /usr/local/bin/deltaringd
-COPY --from=builder /src/target/release-max/deltaring-mongo-sidecar /usr/local/bin/deltaring-mongo-sidecar
+COPY --from=builder /out/deltaring /usr/local/bin/deltaring
+COPY --from=builder /out/deltaringd /usr/local/bin/deltaringd
+COPY --from=builder /out/deltaring-mongo-sidecar /usr/local/bin/deltaring-mongo-sidecar
 
 USER deltaring:deltaring
 WORKDIR /var/lib/deltaring
 
-RUN /usr/local/bin/deltaringd --self-check && /usr/local/bin/deltaring --version
+RUN /usr/local/bin/deltaringd --self-check \
+    && /usr/local/bin/deltaring --version \
+    && /usr/local/bin/deltaring-mongo-sidecar --version
 
 ENTRYPOINT ["/usr/local/bin/deltaring"]
 CMD ["--help"]

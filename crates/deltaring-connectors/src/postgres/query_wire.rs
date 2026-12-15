@@ -400,7 +400,7 @@ mod tests {
                 .filter(|p| !p.is_empty())
                 .map(|p| std::str::from_utf8(p).unwrap())
                 .collect();
-            let kv: Vec<(&str, &str)> = params.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+            let kv: Vec<(&str, &str)> = params.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
             assert!(!kv.iter().any(|(k, _)| *k == "replication"));
             assert!(kv.contains(&("client_encoding", "UTF8")));
             assert!(kv.contains(&("DateStyle", "ISO, MDY")));

@@ -157,11 +157,11 @@ fn lookup_case_insensitive<'a>(map: &'a Map<String, Value>, name: &str) -> Optio
 
 fn decode_hex_or_raw(s: &str) -> Result<Vec<u8>, ConnectorError> {
     if let Some(hex) = s.strip_prefix("hex:") {
-        if hex.len() % 2 != 0 {
+        if !hex.len().is_multiple_of(2) {
             return Err(ConnectorError::InvalidInput("odd-length hex binary in DLQ replay".into()));
         }
         let mut out = Vec::with_capacity(hex.len() / 2);
-        for chunk in hex.as_bytes().chunks_exact(2) {
+        for chunk in hex.as_bytes().as_chunks::<2>().0 {
             let hs = std::str::from_utf8(chunk).map_err(|_| ConnectorError::InvalidInput("invalid hex".into()))?;
             let b = u8::from_str_radix(hs, 16).map_err(|_| ConnectorError::InvalidInput("invalid hex byte".into()))?;
             out.push(b);

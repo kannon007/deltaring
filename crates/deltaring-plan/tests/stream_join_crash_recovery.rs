@@ -245,7 +245,7 @@ fn build_epoch_frames(epoch: u64) -> Vec<DeltaBatch> {
     }
 
     // Periodic BROADCAST_VNODE watermark heartbeat to flush tumbling windows across all VNodes.
-    if epoch % 2 == 0 || epoch == TOTAL_EPOCHS {
+    if epoch.is_multiple_of(2) || epoch == TOTAL_EPOCHS {
         frames.push(build_broadcast_watermark(epoch, base_ts + 1_000));
     }
 

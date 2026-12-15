@@ -98,8 +98,10 @@ pub fn decode_batch_from_aux(
             return Err(CoreError::InvalidEnvelope("z_weights length mismatch".into()));
         }
         Some(ScalarBuffer::from(
-            z_s.chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().expect("4B")))
+            z_s.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| i32::from_le_bytes(*c))
                 .collect::<Vec<_>>(),
         ))
     } else if !z_s.is_empty() {
@@ -125,7 +127,7 @@ pub fn decode_batch_from_aux(
     } else {
         None
     };
-    if e_s.len() % 5 != 0 {
+    if !e_s.len().is_multiple_of(5) {
         return Err(CoreError::InvalidEnvelope("dlq_entries byte length not multiple of 5".into()));
     }
     let mut dlq_entries = Vec::with_capacity(e_s.len() / 5);
@@ -133,8 +135,8 @@ pub fn decode_batch_from_aux(
         let mask = dlq_mask
             .as_ref()
             .ok_or_else(|| CoreError::InvalidEnvelope("dlq_entries without dlq_mask".into()))?;
-        for c in e_s.chunks_exact(5) {
-            let row_offset = u32::from_le_bytes(c[0..4].try_into().expect("4B"));
+        for c in e_s.as_chunks::<5>().0 {
+            let row_offset = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             let code = decode_dlq_code(c[4])?;
             if (row_offset as usize) >= rows || !mask.value(row_offset as usize) {
                 return Err(CoreError::InvalidEnvelope("dlq_entry offset invalid or clean".into()));

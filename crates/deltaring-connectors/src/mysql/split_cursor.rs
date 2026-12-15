@@ -53,7 +53,7 @@ pub(crate) fn encode_pk_cell_token(field: &Field, cell: Option<&[u8]>) -> Result
 }
 
 fn format_hex_token(hex_str: &str) -> Result<String, MysqlError> {
-    if hex_str.len() % 2 != 0 || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !hex_str.len().is_multiple_of(2) || !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(MysqlError::Protocol("invalid hex PK bound token".into()));
     }
     Ok(format!("X'{hex_str}'"))

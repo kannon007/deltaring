@@ -347,7 +347,7 @@ pub fn decode_batch_from_aux(
     let z_weights = if has_z {
         let exp = rows.checked_mul(4).ok_or(SidecarError::MalformedSection("z_weights overflow"))?;
         if z_s.len() != exp { return Err(SidecarError::MalformedSection("z_weights length mismatch")); }
-        Some(ScalarBuffer::from(z_s.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().expect("4B"))).collect::<Vec<_>>()))
+        Some(ScalarBuffer::from(z_s.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect::<Vec<_>>()))
     } else if !z_s.is_empty() {
         return Err(SidecarError::MalformedSection("unexpected z_weights without flag"));
     } else { None };
@@ -361,13 +361,13 @@ pub fn decode_batch_from_aux(
     } else if !m_s.is_empty() {
         return Err(SidecarError::MalformedSection("unexpected dlq_mask without flag"));
     } else { None };
-    if e_s.len() % 5 != 0 { return Err(SidecarError::MalformedSection("dlq_entries byte length not multiple of 5")); }
+    if !e_s.len().is_multiple_of(5) { return Err(SidecarError::MalformedSection("dlq_entries byte length not multiple of 5")); }
     let mut dlq_entries = Vec::with_capacity(e_s.len() / 5);
     if !e_s.is_empty() {
         let mask = dlq_mask.as_ref().ok_or(SidecarError::MalformedSection("dlq_entries without dlq_mask"))?;
         let mut prev_offset: Option<u32> = None;
-        for c in e_s.chunks_exact(5) {
-            let row_offset = u32::from_le_bytes(c[0..4].try_into().expect("4B"));
+        for c in e_s.as_chunks::<5>().0 {
+            let row_offset = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             let code = decode_dlq_code(c[4])?;
             if prev_offset.is_some_and(|p| row_offset <= p) {
                 return Err(SidecarError::MalformedSection("dlq_entry offsets must be strictly increasing"));

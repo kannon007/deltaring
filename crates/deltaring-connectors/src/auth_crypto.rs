@@ -38,10 +38,9 @@ pub fn kafka_murmur2(data: &[u8]) -> u32 {
     const R: u32 = 24;
     let len = data.len();
     let mut h = SEED ^ (len as u32);
-    let chunks = data.chunks_exact(4);
-    let rem = chunks.remainder();
+    let (chunks, rem) = data.as_chunks::<4>();
     for ch in chunks {
-        let mut k = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        let mut k = u32::from_le_bytes(*ch);
         k = k.wrapping_mul(M);
         k ^= k >> R;
         k = k.wrapping_mul(M);

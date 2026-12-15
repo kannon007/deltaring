@@ -103,10 +103,7 @@ pub fn decode_fingerprint_file(bytes: &[u8]) -> Result<LoadedFingerprintFile, Co
             "DRFP checksum mismatch: expected {expected_hash:#018x}, got {actual_hash:#018x}"
         )));
     }
-    let buckets = raw
-        .chunks_exact(8)
-        .map(|c| u64::from_le_bytes(c.try_into().expect("8B")))
-        .collect();
+    let buckets = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     Ok(LoadedFingerprintFile { table_epoch, vnode_count, buckets })
 }
 

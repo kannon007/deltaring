@@ -277,9 +277,9 @@ pub fn parse_pg_decimal128(s: &str, precision: u8, scale: i8) -> Option<i128> {
 /// Decodes PostgreSQL text-format `BYTEA` (`\x...` hex or legacy escape `\\` / `\ooo` octal).
 pub fn parse_pg_bytea(raw: &[u8]) -> Option<Vec<u8>> {
     if let Some(hex) = raw.strip_prefix(b"\\x") {
-        if hex.len() % 2 != 0 { return None; }
+        if !hex.len().is_multiple_of(2) { return None; }
         let mut out = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.chunks_exact(2) {
+        for pair in hex.as_chunks::<2>().0 {
             out.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
         }
         return Some(out);

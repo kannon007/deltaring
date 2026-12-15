@@ -211,7 +211,7 @@ fn build_epoch_frames(epoch_id: u64) -> Vec<DeltaBatch> {
                 format!("SYM_3_v{vid}"),
             ]
         };
-        let dirty_price = (epoch_id + u64::from(vid)) % 7 == 0;
+        let dirty_price = (epoch_id + u64::from(vid)).is_multiple_of(7);
         let prices = vec![
             format!("{:.2}", 100.0 + epoch_id as f64 + f64::from(vid) * 0.1),
             if dirty_price {

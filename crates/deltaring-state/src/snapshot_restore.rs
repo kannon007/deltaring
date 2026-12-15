@@ -90,12 +90,12 @@ fn encode_hex(bytes: &[u8]) -> String {
 
 fn decode_hex(hex: &str) -> Result<Vec<u8>, CoreError> {
     let raw = hex.as_bytes();
-    if raw.len() % 2 != 0 { return Err(CoreError::StateStore(format!("invalid hex length {}", raw.len()))); }
+    if !raw.len().is_multiple_of(2) { return Err(CoreError::StateStore(format!("invalid hex length {}", raw.len()))); }
     let nibble = |b: u8| match b {
         b'0'..=b'9' => Ok(b - b'0'), b'a'..=b'f' => Ok(b - b'a' + 10), b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => Err(CoreError::StateStore(format!("invalid hex byte 0x{b:02x}"))),
     };
-    raw.chunks_exact(2).map(|p| Ok((nibble(p[0])? << 4) | nibble(p[1])?)).collect()
+    raw.as_chunks::<2>().0.iter().map(|p| Ok((nibble(p[0])? << 4) | nibble(p[1])?)).collect()
 }
 
 pub(crate) fn build_group_headers_meta(group: &FrozenGroupSnapshot, flat_slots: &[FlatSlotRef<'_>]) -> Result<String, CoreError> {

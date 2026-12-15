@@ -81,7 +81,7 @@ fn build_mixed_workload() -> ((RecordBatch, Vec<i32>), (RecordBatch, Vec<i32>)) 
             }
 
             if with_venue {
-                venues.push(if global_idx % 2 == 0 {
+                venues.push(if global_idx.is_multiple_of(2) {
                     Some("XNAS_DIRECT_FEED")
                 } else {
                     None

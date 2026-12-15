@@ -91,7 +91,7 @@ impl ResourceLimiter for MemoryGrowLock {
 }
 
 fn check_range(offset: u32, len: usize, align: usize, mem_size: usize) -> Result<Range<usize>, WasmError> {
-    if align == 0 || !align.is_power_of_two() || (offset as usize) % align != 0 {
+    if align == 0 || !align.is_power_of_two() || !(offset as usize).is_multiple_of(align) {
         return Err(WasmError::MemoryAlignment { offset, align });
     }
     let start = offset as usize;

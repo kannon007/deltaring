@@ -158,8 +158,8 @@ fn multi_epoch_commit_persists_all_buffered_group_snapshots_and_intermediate_sch
     let manifest = coord.commit_epoch(&mut rt, 4, b"c4".to_vec()).unwrap().clone();
 
     // All 4 frozen groups (0, 1, 2, 3) MUST be persisted with their own epoch_id & watermark_ts!
-    for g in 0..4usize {
-        let gm = manifest.groups[g].as_ref().expect("group snapshot persisted");
+    for (g, slot) in manifest.groups.iter().enumerate().take(4) {
+        let gm = slot.as_ref().expect("group snapshot persisted");
         assert_eq!(gm.epoch_id, (g + 1) as u64);
         assert_eq!(gm.watermark_ts, ((g + 1) * 100) as i64);
         assert!(dir.join(&gm.parquet_file).exists());

@@ -3,7 +3,8 @@
 [English](README.md) | **简体中文**
 
 [![CI](https://github.com/kannon007/deltaring/actions/workflows/ci.yml/badge.svg)](https://github.com/kannon007/deltaring/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/kannon007/deltaring?include_prereleases)](https://github.com/kannon007/deltaring/releases)
+[![Release](https://img.shields.io/github/v/release/kannon007/deltaring)](https://github.com/kannon007/deltaring/releases)
+[![Docs](https://img.shields.io/badge/docs-%E5%9C%A8%E7%BA%BF%E6%96%87%E6%A1%A3-0ea5e9.svg)](https://kannon007.github.io/deltaring/zh/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](rust-toolchain.toml)
 
@@ -28,12 +29,12 @@ DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 
 
 ```bash
 # Linux x86_64 / aarch64 预编译包（兼容 glibc 2.36+，内含 deltaring / deltaringd / deltaring-mongo-sidecar）
-TAG=v0.1.0-rc.1
+TAG=v0.1.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
 # 或拉取多架构 GHCR 容器镜像（linux/amd64 + linux/arm64）
-docker pull ghcr.io/kannon007/deltaring:0.1.0-rc.1
+docker pull ghcr.io/kannon007/deltaring:latest
 ```
 
 ### 2. 本地一键运行实时 CDC Demo（Docker Compose）
@@ -42,7 +43,7 @@ docker pull ghcr.io/kannon007/deltaring:0.1.0-rc.1
 
 ```bash
 cd examples/quickstart/pg-to-iceberg
-DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 docker compose up -d
+docker compose up -d
 
 # 在 Postgres 插入数据，观察实时 Iceberg v2 写入与碎文件合并预演
 docker compose exec postgres psql -U postgres -d postgres -c \
@@ -55,14 +56,14 @@ docker compose exec deltaring deltaring compact /etc/deltaring/job.yaml --dry-ru
 
 ```bash
 cd examples/quickstart/pg-to-clickhouse
-DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 docker compose up -d
+docker compose up -d
 
 docker compose exec clickhouse clickhouse-client --database analytics \
   --query "SELECT order_id, symbol, amount, status FROM orders FINAL ORDER BY order_id"
 docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --format json
 ```
 
-完整图文步骤见 [docs/guide/quickstart.md](docs/guide/quickstart.md)。
+完整图文步骤见 [docs/zh/guide/quickstart.md](docs/zh/guide/quickstart.md) 或 [在线文档](https://kannon007.github.io/deltaring/zh/guide/quickstart)。
 
 ---
 
@@ -127,15 +128,16 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ## 使用手册与开发者文档
 
-### 使用手册
-- [快速安装与 3 分钟本地 Demo](docs/guide/quickstart.md)
-- [`job.yaml` 全字段配置参考](docs/guide/job-yaml-reference.md)
-- [生产连接器接入指南（PG / MySQL / Iceberg / ClickHouse / Doris）](docs/guide/connectors.md)
-- [生产运维、`systemd` 部署与常见排障](docs/guide/operations.md)
+### 使用手册（[在线中文文档站](https://kannon007.github.io/deltaring/zh/)）
+- [快速安装与 3 分钟本地 Demo](docs/zh/guide/quickstart.md)
+- [`job.yaml` 全字段配置参考](docs/zh/guide/job-yaml-reference.md)
+- [生产连接器接入指南（PG / MySQL / Iceberg / ClickHouse / Doris）](docs/zh/guide/connectors.md)
+- [生产运维、`systemd` 部署与常见排障](docs/zh/guide/operations.md)
 
 ### 架构设计与贡献者指南
+- [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [内核不变量指南](AGENTS.md)
 - [目录架构与依赖 DAG](docs/architecture/DIRECTORY_DESIGN.md) · [异构连接器架构](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [核心引擎设计](docs/architecture/deltaring_v3_0.md)
-- [Sidecar IPC 协议（`DIPC` v1）](docs/SIDECAR_PROTOCOL.md) · [真实集成测试方案](docs/REAL_INTEGRATION_TEST_PLAN.md) · [内核不变量指南](AGENTS.md)
+- [Sidecar IPC 协议（`DIPC` v1）](docs/SIDECAR_PROTOCOL.md) · [真实集成测试方案](docs/REAL_INTEGRATION_TEST_PLAN.md)
 
 ```bash
 # 从源码编译与全量自测（Rust 1.95+）

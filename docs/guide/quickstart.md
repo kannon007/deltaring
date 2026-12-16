@@ -12,7 +12,7 @@ Each release archive bundles `deltaring` (CLI + runner), `deltaringd` (minimal r
 
 ```bash
 # Replace TAG with a release tag from https://github.com/kannon007/deltaring/releases
-TAG=v0.1.0-rc.1
+TAG=v0.1.0
 ARCH=$(uname -m)   # x86_64 or aarch64
 
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
@@ -30,8 +30,6 @@ docker pull ghcr.io/kannon007/deltaring:latest
 docker run --rm ghcr.io/kannon007/deltaring:latest --version
 ```
 
-> During prerelease testing before `v0.1.0`, pass `DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1`.
-
 ### Option C: Build From Source (Rust 1.95+)
 
 ```bash
@@ -47,7 +45,7 @@ This demo starts PostgreSQL 16 (`wal_level=logical`) and DeltaRing via Docker Co
 ```bash
 cd examples/quickstart/pg-to-iceberg
 
-# Start Postgres + DeltaRing (use DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 for prerelease)
+# Start Postgres + DeltaRing
 docker compose up -d
 ```
 

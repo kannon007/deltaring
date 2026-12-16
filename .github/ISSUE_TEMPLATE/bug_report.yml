@@ -1,0 +1,36 @@
+name: Bug Report
+description: Report a reproducible bug, crash, or unexpected behavior in DeltaRing
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: DeltaRing version / commit
+      placeholder: "e.g. v0.1.0 (output of `deltaring --version`)"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: "OS, CPU arch (x86_64/aarch64), source & sink engine versions"
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Minimal `job.yaml` (secrets redacted)
+      description: Please strip any real hostnames, passwords, or tokens.
+      render: yaml
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / `deltaring doctor` / `deltaring status --json` output
+      render: text

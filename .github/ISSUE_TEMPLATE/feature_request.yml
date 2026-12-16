@@ -1,0 +1,23 @@
+name: Feature Request
+description: Suggest a connector improvement, CLI feature, or benchmark scenario
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What pipeline or operational bottleneck are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: Describe the ideal `job.yaml`, CLI command, or behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Source/sink versions, expected throughput, or alternatives you considered.

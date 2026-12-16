@@ -3,7 +3,8 @@
 **English** | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/kannon007/deltaring/actions/workflows/ci.yml/badge.svg)](https://github.com/kannon007/deltaring/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/kannon007/deltaring?include_prereleases)](https://github.com/kannon007/deltaring/releases)
+[![Release](https://img.shields.io/github/v/release/kannon007/deltaring)](https://github.com/kannon007/deltaring/releases)
+[![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-0ea5e9.svg)](https://kannon007.github.io/deltaring/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.95%2B-orange.svg)](rust-toolchain.toml)
 
@@ -28,12 +29,12 @@ DeltaRing is a zero-serialization, streaming + batch incremental sync and statef
 
 ```bash
 # Linux x86_64 or aarch64 prebuilt binary (glibc 2.36+, includes deltaring / deltaringd / deltaring-mongo-sidecar)
-TAG=v0.1.0-rc.1
+TAG=v0.1.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
 # Or pull the multi-arch GHCR container image (linux/amd64 + linux/arm64)
-docker pull ghcr.io/kannon007/deltaring:0.1.0-rc.1
+docker pull ghcr.io/kannon007/deltaring:latest
 ```
 
 ### 2. Run a Live Local CDC Demo (Docker Compose)
@@ -42,7 +43,7 @@ docker pull ghcr.io/kannon007/deltaring:0.1.0-rc.1
 
 ```bash
 cd examples/quickstart/pg-to-iceberg
-DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 docker compose up -d
+docker compose up -d
 
 # Mutate rows in Postgres and watch live Iceberg v2 CDC + compaction
 docker compose exec postgres psql -U postgres -d postgres -c \
@@ -55,7 +56,7 @@ docker compose exec deltaring deltaring compact /etc/deltaring/job.yaml --dry-ru
 
 ```bash
 cd examples/quickstart/pg-to-clickhouse
-DELTARING_IMAGE=ghcr.io/kannon007/deltaring:0.1.0-rc.1 docker compose up -d
+docker compose up -d
 
 docker compose exec clickhouse clickhouse-client --database analytics \
   --query "SELECT order_id, symbol, amount, status FROM orders FINAL ORDER BY order_id"
@@ -127,15 +128,16 @@ The numbers below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-uni
 
 ## Documentation & Contributing
 
-### User Guides
+### User Guides ([Online Docs](https://kannon007.github.io/deltaring/))
 - [Quickstart & Installation](docs/guide/quickstart.md)
 - [`job.yaml` Configuration Reference](docs/guide/job-yaml-reference.md)
 - [Production Connector Setup (Postgres / MySQL / Iceberg / ClickHouse / Doris)](docs/guide/connectors.md)
 - [Operations, `systemd` & Troubleshooting](docs/guide/operations.md)
 
 ### Architecture & Contributor Docs
+- [Contributing Guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Contributor Invariants](AGENTS.md)
 - [Workspace Layout & Dependency DAG](docs/architecture/DIRECTORY_DESIGN.md) · [Connector Architecture](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [Core Engine Spec](docs/architecture/deltaring_v3_0.md)
-- [Sidecar IPC Protocol (`DIPC` v1)](docs/SIDECAR_PROTOCOL.md) · [Real Integration Test Plan](docs/REAL_INTEGRATION_TEST_PLAN.md) · [Contributor Invariants](AGENTS.md)
+- [Sidecar IPC Protocol (`DIPC` v1)](docs/SIDECAR_PROTOCOL.md) · [Real Integration Test Plan](docs/REAL_INTEGRATION_TEST_PLAN.md)
 
 ```bash
 # Build & verify from source (Rust 1.95+)

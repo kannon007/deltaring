@@ -6,7 +6,7 @@ This guide covers database prerequisites, permissions, and verified `job.yaml` p
 
 ## 1. PostgreSQL 16 -> Apache Iceberg v2 (S3 HTTPS + Auto Compaction)
 
-Template: [examples/jobs/pg_to_iceberg_tls.yaml](../../examples/jobs/pg_to_iceberg_tls.yaml)
+Template: [examples/jobs/pg_to_iceberg_tls.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_iceberg_tls.yaml)
 
 ### PostgreSQL Prerequisites
 
@@ -41,7 +41,7 @@ Template: [examples/jobs/pg_to_iceberg_tls.yaml](../../examples/jobs/pg_to_icebe
 
 ## 2. MySQL 8.0 / PostgreSQL -> ClickHouse 24+
 
-Template: [examples/jobs/mysql_to_clickhouse.yaml](../../examples/jobs/mysql_to_clickhouse.yaml)
+Template: [examples/jobs/mysql_to_clickhouse.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/mysql_to_clickhouse.yaml)
 
 ### MySQL 8.0 Prerequisites
 
@@ -79,7 +79,7 @@ Keep `non_replicated_deduplication_window: 1000` (default) on standalone ClickHo
 
 ## 3. MySQL 8.0 -> Apache Doris / StarRocks
 
-Template: [examples/jobs/mysql_to_doris.yaml](../../examples/jobs/mysql_to_doris.yaml)
+Template: [examples/jobs/mysql_to_doris.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/mysql_to_doris.yaml)
 
 ### Doris / StarRocks Prerequisites
 
@@ -92,7 +92,7 @@ Template: [examples/jobs/mysql_to_doris.yaml](../../examples/jobs/mysql_to_doris
 
 ## 4. Other Curated Production Templates
 
-- **Kafka (TLS + SASL SCRAM-SHA-256) -> PostgreSQL 2PC + `C2` Privacy Masking**: [examples/jobs/kafka_to_postgres.yaml](../../examples/jobs/kafka_to_postgres.yaml)
-- **MongoDB 7 (Official Driver Sidecar + TLS) -> Iceberg v2**: [examples/jobs/mongo_to_iceberg.yaml](../../examples/jobs/mongo_to_iceberg.yaml)
-- **PostgreSQL -> PostgreSQL with SQL Transform + HTTPS Callout + `C1` Reconcile**: [examples/jobs/pg_reconcile_and_shadow.yaml](../../examples/jobs/pg_reconcile_and_shadow.yaml)
-- **Oracle / SQL Server (ADBC + IPC Sidecar)**: Configure `kind: oracle` / `kind: mssql` with isolated `sidecar_limits`; see [docs/SIDECAR_PROTOCOL.md](../SIDECAR_PROTOCOL.md).
+- **Kafka (TLS + SASL SCRAM-SHA-256) -> PostgreSQL 2PC + `C2` Privacy Masking**: [examples/jobs/kafka_to_postgres.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/kafka_to_postgres.yaml)
+- **MongoDB 7 (Official Driver Sidecar + TLS) -> Iceberg v2**: [examples/jobs/mongo_to_iceberg.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/mongo_to_iceberg.yaml)
+- **PostgreSQL -> PostgreSQL with SQL Transform + HTTPS Callout + `C1` Reconcile**: [examples/jobs/pg_reconcile_and_shadow.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_reconcile_and_shadow.yaml)
+- **Oracle / SQL Server (ADBC + IPC Sidecar)**: Configure `kind: oracle` / `kind: mssql` with isolated `sidecar_limits`; see [docs/SIDECAR_PROTOCOL.md](https://github.com/kannon007/deltaring/blob/main/docs/SIDECAR_PROTOCOL.md).

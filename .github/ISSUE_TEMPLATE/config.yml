@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://kannon007.github.io/deltaring/
+    about: Read the Quickstart, job.yaml Reference, Connector Setup, and Operations guides.

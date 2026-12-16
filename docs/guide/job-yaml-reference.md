@@ -81,7 +81,7 @@ Matches catalog-qualified, `schema.table`, or bare `table` names with `*` globs.
 | `mongodb` | Yes | Yes | `host`, `port` (27017), `database`, `sidecar_bin`, `schema_mode`, `full_document_update_lookup` |
 | `oracle` / `mssql` / `sidecar` | Yes | Yes | `uri` + ADBC/IPC sidecar config |
 
-Working production templates for major pairs live in [examples/jobs/](../../examples/jobs/).
+Working production templates for major pairs live in [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs).
 
 ---
 

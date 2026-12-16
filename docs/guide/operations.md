@@ -8,7 +8,7 @@ DeltaRing follows a **single-job process model**:
 
 ## 1. Production Deployment with `systemd`
 
-A hardened unit template ships in [deploy/systemd/deltaring@.service](../../deploy/systemd/deltaring@.service).
+A hardened unit template ships in [deploy/systemd/deltaring@.service](https://github.com/kannon007/deltaring/blob/main/deploy/systemd/deltaring@.service).
 
 ```bash
 # 1. Create service user and directories

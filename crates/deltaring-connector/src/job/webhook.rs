@@ -209,7 +209,11 @@ mod tests {
 
     #[test]
     fn webhook_agent_supports_real_https_with_custom_ca_and_rejects_untrusted() {
-        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let certified = rcgen::generate_simple_self_signed(vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+        ])
+        .unwrap();
         let cert_pem = certified.cert.pem();
         let cert_der = CertificateDer::from(certified.cert.der().to_vec());
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
@@ -230,14 +234,58 @@ mod tests {
         let srv_handle = thread::spawn(move || {
             for _ in 0..2 {
                 let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut conn = rustls::ServerConnection::new(Arc::clone(&srv_cfg)).unwrap();
-                let mut tls_stream = rustls::Stream::new(&mut conn, &mut sock);
-                let mut buf = [0u8; 2048];
-                if tls_stream.read(&mut buf).is_ok() {
-                    let _ = tls_stream.write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    );
-                    let _ = tls_stream.flush();
+                let req_ok = {
+                    let mut tls_stream = rustls::Stream::new(&mut conn, &mut sock);
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    let mut got_req = false;
+                    while let Ok(n) = tls_stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let hdr = String::from_utf8_lossy(&raw[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                got_req = true;
+                                break;
+                            }
+                        }
+                    }
+                    if got_req {
+                        let _ = tls_stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        let _ = tls_stream.flush();
+                    }
+                    got_req
+                };
+                if req_ok {
+                    conn.send_close_notify();
+                    let _ = conn.write_tls(&mut sock);
+                    let _ = sock.flush();
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(250)));
+                    let mut drain = [0u8; 64];
+                    while sock.read(&mut drain).unwrap_or(0) > 0 {}
                 }
             }
         });
@@ -246,7 +294,7 @@ mod tests {
         let untrusted_agent =
             build_ureq_agent(None, Duration::from_secs(2), Duration::from_secs(2), Some(Duration::from_secs(2)))
                 .unwrap();
-        let url = format!("https://localhost:{port}/hook");
+        let url = format!("https://127.0.0.1:{port}/hook");
         assert!(untrusted_agent.post(&url).send(b"{}".as_slice()).is_err());
 
         // 2. Agent configured with custom CA MUST verify and succeed.

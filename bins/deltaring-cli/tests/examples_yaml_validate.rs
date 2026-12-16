@@ -215,3 +215,27 @@ fn all_quickstart_job_yamls_parse_and_validate() {
         );
     }
 }
+
+#[test]
+fn all_benchmark_job_yamls_parse_and_validate() {
+    let bench_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("benchmarks")
+        .join("configs");
+    for name in ["pg_to_iceberg.yaml", "pg_to_clickhouse.yaml"] {
+        let path = bench_dir.join(name);
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let (_unexpanded, _raw_json) = parse_job_yaml_unexpanded(&raw)
+            .unwrap_or_else(|e| panic!("{name}: parse_job_yaml_unexpanded failed: {e}"));
+        let spec = parse_job_yaml_expanded(&raw)
+            .unwrap_or_else(|e| panic!("{name}: parse_job_yaml_expanded failed: {e}"));
+        spec.validate()
+            .unwrap_or_else(|e| panic!("{name}: JobSpec::validate() failed: {e}"));
+        assert!(
+            spec.secret_values().is_empty(),
+            "{name}: local benchmark config must not embed hardcoded secrets"
+        );
+    }
+}

@@ -31,10 +31,11 @@ __pycache__/
 .venv/
 .pytest_cache/
 
-# Docs site (VitePress) build artifacts
+# Docs site (VitePress) & benchmark run outputs
 docs/node_modules/
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+benchmarks/results/
 
 # OS metadata
 .DS_Store

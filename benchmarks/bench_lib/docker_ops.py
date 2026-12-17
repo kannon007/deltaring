@@ -20,16 +20,20 @@ def run_cmd(
     cwd: str | None = None,
     timeout: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+    proc = subprocess.run(
         cmd,
         input=input_text,
         text=True,
         capture_output=True,
-        check=check,
+        check=False,
         env=env,
         cwd=cwd,
         timeout=timeout,
     )
+    if check and proc.returncode != 0:
+        tail = "\n".join(((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-40:])
+        raise RuntimeError(f"Command {cmd!r} failed (exit={proc.returncode}):\n{tail}")
+    return proc
 
 
 _MEM_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([KMGTP]?i?B)\s*$", re.IGNORECASE)
@@ -198,22 +202,34 @@ def ch_query(container: str, sql: str, database: str = "analytics", timeout: flo
 
 def wait_ch_ready(container: str, timeout_s: float = 60.0) -> None:
     deadline = time.monotonic() + timeout_s
+    consecutive_ok = 0
     while time.monotonic() < deadline:
         proc = run_cmd(
-            ["docker", "exec", container, "clickhouse-client", "--query", "SELECT 1"],
+            ["docker", "exec", container, "clickhouse-client", "--database", "analytics", "--query", "SELECT 1"],
             check=False,
             timeout=5.0,
         )
         if proc.returncode == 0:
-            return
+            consecutive_ok += 1
+            if consecutive_ok >= 2:
+                return
+            time.sleep(1.0)
+            continue
+        consecutive_ok = 0
         time.sleep(0.5)
     raise TimeoutError(f"ClickHouse container '{container}' did not become ready within {timeout_s}s")
 
 
-def wait_http_ok(url: str, timeout_s: float = 120.0) -> float:
+def wait_http_ok(
+    url: str,
+    timeout_s: float = 120.0,
+    watch_containers: list[str] | None = None,
+) -> float:
     t0 = time.monotonic()
     deadline = t0 + timeout_s
     while time.monotonic() < deadline:
+        for c in watch_containers or ():
+            assert_container_running(c)
         try:
             with urllib.request.urlopen(url, timeout=3.0) as resp:
                 if 200 <= resp.status < 300:
@@ -222,6 +238,22 @@ def wait_http_ok(url: str, timeout_s: float = 120.0) -> float:
             pass
         time.sleep(0.5)
     raise TimeoutError(f"HTTP endpoint '{url}' did not return 2xx within {timeout_s}s")
+
+
+def assert_container_running(container: str) -> None:
+    proc = run_cmd(
+        ["docker", "inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", container],
+        check=False,
+        timeout=5.0,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Container '{container}' disappeared: {proc.stderr.strip()}")
+    parts = proc.stdout.strip().split()
+    if not parts or parts[0].lower() != "true":
+        code = parts[1] if len(parts) > 1 else "?"
+        logs = run_cmd(["docker", "logs", "--tail", "50", container], check=False, timeout=10.0)
+        tail = (logs.stdout + "\n" + logs.stderr).strip()
+        raise RuntimeError(f"Container '{container}' exited unexpectedly (code={code}):\n{tail}")
 
 
 def cleanup_resources(

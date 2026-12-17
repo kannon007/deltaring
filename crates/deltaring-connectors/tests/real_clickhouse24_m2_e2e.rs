@@ -19,18 +19,18 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow_array::{Float64Array, Int64Array, RecordBatch, StringViewArray, UInt64Array};
+use arrow_array::{Float64Array, Int64Array, RecordBatch, StringViewArray, TimestampMicrosecondArray, UInt64Array};
 use arrow_buffer::ScalarBuffer;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use deltaring_connector::{
-    run_job_reconcile, BatchTransformStage, ChangelogBatch, ClickHouseEngineSpec,
+    align_sink_table_schema, run_job_reconcile, BatchTransformStage, ChangelogBatch, ClickHouseEngineSpec,
     ClickHouseSinkConfig, ColumnEvolution, ConnectorError, DoctorStatus, DropPolicySpec,
     FilesFormatSpec, FilesSourceConfig, JobConnectorHost, JobControlSignals, JobReadMode,
     JobRunner, JobSpec, JobWriteMode, LimitsConfig, ManagedBatchSource, ManagedTableSink,
     MultiplexedCdcStream, ObservabilityConfig, OpaqueCursor, ReconcileConfig, ReconcileMode,
-    ReconcileOptions, RowKind, SinkConfig, SinkSchemaAdmin, SinkWriteOp, SourceConfig,
-    SourceMetadata, SplitEnumerator, SplitReader, StateConfig, TableId, TableSchemaPlan,
-    TableSpec, TablesFilter, TransactionalTableSink, WriteMode,
+    ReconcileOptions, RowKind, SinkConfig, SinkSchemaAdmin, SinkWriteOp, SourceCapabilities,
+    SourceConfig, SourceMetadata, SplitEnumerator, SplitReader, StateConfig, SyncRunnerConfig,
+    TableId, TableSchemaPlan, TableSpec, TablesFilter, TransactionalTableSink, WriteMode,
 };
 use deltaring_connectors::{
     open_batch_source, open_cdc_stream, open_sink_as_batch_source, open_table_sink,
@@ -335,7 +335,7 @@ fn real_clickhouse24_collapsing_versioned_replacing_dedup_ddl_splits_and_reconci
     // 4. `deltaring doctor` warns if existing non-replicated MergeTree has window == 0!
     // =========================================================================
     admin.execute(
-        "CREATE TABLE testdb.zero_win (id Int64, v String) ENGINE = MergeTree() ORDER BY id SETTINGS non_replicated_deduplication_window = 0",
+        "CREATE TABLE testdb.zero_win (id Int64, v String, created_at DateTime64(6, 'UTC')) ENGINE = MergeTree() ORDER BY id SETTINGS non_replicated_deduplication_window = 0",
     ).expect("create zero_win table");
     let tmp = ScopedTempDir::new("ch_m2_e2e");
     let files_dir = tmp.path().join("src_files");
@@ -348,10 +348,15 @@ fn real_clickhouse24_collapsing_versioned_replacing_dedup_ddl_splits_and_reconci
     let doc_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("v", DataType::Utf8View, false),
+        Field::new("created_at", DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))), false),
     ]));
     let doc_rb = RecordBatch::try_new(Arc::clone(&doc_schema), vec![
         Arc::new(Int64Array::from((1..=10).collect::<Vec<i64>>())),
         Arc::new(StringViewArray::from((1..=10).map(|i| format!("row_{i}")).collect::<Vec<_>>())),
+        Arc::new(
+            TimestampMicrosecondArray::from((1..=10).map(|i| 1_735_734_896_000_000i64 + i * 1_000).collect::<Vec<_>>())
+                .with_timezone("UTC"),
+        ),
     ]).unwrap();
     fsink.begin_epoch("d1", 1, WriteMode::Append).unwrap();
     fsink.write_op(SinkWriteOp::Append(&doc_rb)).unwrap();
@@ -409,6 +414,33 @@ fn real_clickhouse24_collapsing_versioned_replacing_dedup_ddl_splits_and_reconci
     assert_eq!(exit.exit_code, 0);
     assert_eq!(exit.sink_committed_rows, 10);
     assert!(exit.ledger_balanced);
+
+    // Verify snapshot -> CDC / restart re-alignment on TIMESTAMPTZ (DateTime64(6, 'UTC')) is a clean NoOp!
+    let mut realign_sink = ClickHouseSink::new(
+        ch.client("testdb"),
+        TableId::new("testdb", "live_reconcile_tbl"),
+        vec!["id".into()],
+        ClickHouseEngine::ReplacingMergeTree {
+            version_column: "_version".into(),
+            is_deleted_column: "_is_deleted".into(),
+        },
+    );
+    let src_tz_spec = TableSpec::new(
+        TableId::new("testdb", "live_reconcile_tbl"),
+        Arc::clone(&doc_schema),
+        vec!["id".into()],
+    );
+    let (realigned, changed) = align_sink_table_schema(
+        SourceCapabilities::default(),
+        &src_tz_spec,
+        &mut realign_sink,
+        &SyncRunnerConfig::default(),
+    ).expect("TIMESTAMPTZ re-alignment on ClickHouse MUST succeed without SchemaConflict");
+    assert!(!changed, "re-aligning DateTime64(6, 'UTC') table must be NoOp");
+    assert_eq!(
+        realigned.schema.field_with_name("created_at").unwrap().data_type(),
+        &DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))
+    );
 
     // Verify ClickHouseSource multi-split keyset cursor pagination (target_rows=3 across 10 rows -> 4 splits)
     let mut ch_src = ClickHouseSource::new(ch.client("testdb"), 11)

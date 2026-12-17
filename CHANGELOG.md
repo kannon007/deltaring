@@ -2,6 +2,17 @@
 
 All notable changes to DeltaRing are documented in this file.
 
+## [0.1.1] - 2026-12-17
+
+### Fixed
+- **ClickHouse & Cross-Engine `TIMESTAMPTZ` Schema Alignment**:
+  - Preserve timezone qualifiers in ClickHouse auto-DDL (`DateTime('UTC')`, `DateTime64(3/6, 'UTC')`, IANA zones with validation) and parse them back losslessly during `system.columns` reflection instead of dropping timezone metadata.
+  - Allow lossless UTC-vs-naive `Timestamp` superset matching in `plan_sink_table_schema` (used across `align_sink_table_schema`, `deltaring doctor`, Doris/StarRocks, MySQL, and PostgreSQL sinks) while continuing to reject non-UTC wall-clock shifts.
+- **PostgreSQL `REPLICA IDENTITY FULL` `UpdateBefore` Emission**:
+  - Emit `RowKind::UpdateBefore` (`-1`) ahead of `RowKind::UpdateAfter` (`+1`) on unchanged-PK `UPDATE`s when `OldTuple::Full` is present, restoring bit-exact 65,536-VNode `deltaring reconcile` checkpoint checksums and zero-`FINAL` ClickHouse `CollapsingMergeTree` Z-set (`sum(amount * sign)`) parity.
+- **Reproducible Benchmark Suite (`benchmarks/`)**:
+  - Unwrap `live_status` from `deltaring status --json`, fail fast with container logs when any sync container exits, guard ClickHouse entrypoint init restarts, and fix the Debezium 3.7.1 + Kafka 3.9 KRaft baseline (`unzip` plugin install, KRaft listener/`appuser` log dir, single-partition ordering, and Debezium 3.x `delete.tombstone.handling.mode: rewrite`).
+
 ## [0.1.0] - 2026-12-16
 
 Initial public release of **DeltaRing** (`deltaring`, `deltaringd`, and `deltaring-mongo-sidecar`).

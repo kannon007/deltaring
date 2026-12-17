@@ -40,6 +40,23 @@ pub(crate) fn validate_ch_ident(ident: &str) -> Result<&str, LakehouseError> {
     Ok(ident)
 }
 
+fn clickhouse_tz_literal(tz: &str) -> Result<&str, LakehouseError> {
+    let t = tz.trim();
+    if t.eq_ignore_ascii_case("UTC")
+        || t.eq_ignore_ascii_case("Etc/UTC")
+        || matches!(t, "Z" | "+00:00" | "+00")
+        || (t.starts_with(['+', '-']) && t.contains(':'))
+    {
+        return Ok("UTC");
+    }
+    if t.is_empty()
+        || !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+'))
+    {
+        return Err(LakehouseError::InvalidInput(format!("invalid ClickHouse timezone '{tz}'")));
+    }
+    Ok(t)
+}
+
 pub fn arrow_type_to_clickhouse_sql(dt: &DataType, nullable: bool) -> Result<String, LakehouseError> {
     let inner = match dt {
         DataType::Boolean => "Bool".to_string(),
@@ -57,10 +74,19 @@ pub fn arrow_type_to_clickhouse_sql(dt: &DataType, nullable: bool) -> Result<Str
             format!("Decimal({p}, {s})")
         }
         DataType::Date32 | DataType::Date64 => "Date32".to_string(),
-        DataType::Timestamp(TimeUnit::Second, _) => "DateTime".to_string(),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => "DateTime64(3)".to_string(),
-        DataType::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => {
-            "DateTime64(6)".to_string()
+        DataType::Timestamp(unit, tz_opt) => {
+            let tz_lit = match tz_opt.as_deref().filter(|t| !t.trim().is_empty()) {
+                Some(tz) => Some(clickhouse_tz_literal(tz)?),
+                None => None,
+            };
+            match (unit, tz_lit) {
+                (TimeUnit::Second, Some(tz)) => format!("DateTime('{tz}')"),
+                (TimeUnit::Second, None) => "DateTime".to_string(),
+                (TimeUnit::Millisecond, Some(tz)) => format!("DateTime64(3, '{tz}')"),
+                (TimeUnit::Millisecond, None) => "DateTime64(3)".to_string(),
+                (TimeUnit::Microsecond | TimeUnit::Nanosecond, Some(tz)) => format!("DateTime64(6, '{tz}')"),
+                (TimeUnit::Microsecond | TimeUnit::Nanosecond, None) => "DateTime64(6)".to_string(),
+            }
         }
         DataType::Time32(_) | DataType::Time64(_)
         | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
@@ -109,14 +135,20 @@ pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), Lakehouse
         return Ok((DataType::Decimal128(38, sc), nullable));
     }
     if let Some(inner) = s.strip_prefix("DateTime64(").and_then(|r| r.strip_suffix(')')) {
-        let prec: u32 = inner.split(',').next().and_then(|p| p.trim().parse().ok()).unwrap_or(6);
+        let mut parts = inner.splitn(2, ',');
+        let prec: u32 = parts.next().and_then(|p| p.trim().parse().ok()).unwrap_or(6);
+        let tz = parts.next().map(|t| t.trim().trim_matches('\'').trim()).filter(|t| !t.is_empty()).map(Arc::from);
         let unit = match prec {
             0 => TimeUnit::Second,
             1..=3 => TimeUnit::Millisecond,
             4..=6 => TimeUnit::Microsecond,
             _ => TimeUnit::Nanosecond,
         };
-        return Ok((DataType::Timestamp(unit, None), nullable));
+        return Ok((DataType::Timestamp(unit, tz), nullable));
+    }
+    if let Some(inner) = s.strip_prefix("DateTime(").or_else(|| s.strip_prefix("DateTime32(")).and_then(|r| r.strip_suffix(')')) {
+        let tz = Some(inner.trim().trim_matches('\'').trim()).filter(|t| !t.is_empty()).map(Arc::from);
+        return Ok((DataType::Timestamp(TimeUnit::Second, tz), nullable));
     }
     if s.starts_with("DateTime") {
         return Ok((DataType::Timestamp(TimeUnit::Second, None), nullable));

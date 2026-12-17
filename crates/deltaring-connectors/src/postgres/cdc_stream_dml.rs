@@ -337,9 +337,13 @@ pub(super) fn handle_update(
     let new_d = decode_tuple_to_row(&schema, &rel, &aligned_new, fallback.as_deref()).map_err(pg_err)?;
     let new_pk = if new_d.has_parse_error { None } else { entry.encode_pk(&new_d.batch)? };
     if let Some((old_batch, old_err)) = old_dec {
-        if (old_pk.is_some() && old_pk != new_pk) || old_err {
+        let pk_changed = old_pk.is_some() && old_pk != new_pk;
+        if pk_changed || old_err {
             let cb_del = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::Delete, old_err, None)?;
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_del });
+        } else if matches!(old_tuple, Some(OldTuple::Full(_))) {
+            let cb_before = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::UpdateBefore, false, None)?;
+            queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_before });
         }
     }
     if let Some(opk) = old_pk {

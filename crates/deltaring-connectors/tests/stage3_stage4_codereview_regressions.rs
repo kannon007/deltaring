@@ -15,7 +15,8 @@ use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use deltaring_connector::{
     align_batch_to_sink_spec, align_sink_table_schema, cap_dynamic_document_columns,
-    commit_changelog_epoch, diff_table_schema, lower_epoch_batches, reconcile_split_with_dblog_window,
+    commit_changelog_epoch, diff_table_schema, lower_epoch_batches, plan_sink_table_schema,
+    reconcile_split_with_dblog_window,
     recover_table_crash_window, run_table_snapshot_sync, scan_table_vnode_fingerprints,
     with_logical_type, CdcEvent, ChangelogBatch, ColumnEvolution, CommitGuarantee, ConnectorError,
     CursorFence, DropColumnPolicy, FingerprintMode, FsSyncCheckpointStore, IpcSidecarBridge,
@@ -30,8 +31,8 @@ use deltaring_connector::{
     WalMutation, WriteMode, OVERFLOW_JSON_COLUMN,
 };
 use deltaring_connectors::{
-    align_params_to_sql_placeholders, batch_to_mongo_bulk_ops_multi, canonical_id_to_json_value,
-    decode_mongo_docs_to_batch, decode_mysql_text_rows, extract_canonical_id,
+    align_params_to_sql_placeholders, arrow_type_to_clickhouse_sql, batch_to_mongo_bulk_ops_multi,
+    canonical_id_to_json_value, clickhouse_type_to_arrow, decode_mongo_docs_to_batch, decode_mysql_text_rows, extract_canonical_id,
     infer_mongo_arrow_schema, mongo_sink_capabilities, render_mysql_create_table_sql,
     serve_mongo_sidecar_loop, validate_mongo_cdc_preflight,
     validate_mongo_cdc_preflight_for_target, AdbcDialectExecutor, AdbcDialectSink,
@@ -1386,4 +1387,86 @@ fn review_group_e_reaudit_p0_p1_regressions() {
         1,
     )).unwrap();
     assert_eq!(tr_pg.commit_epoch().unwrap(), tr_ora.commit_epoch().unwrap(), "NEW-P1-04: Int64/Decimal(19,0), Decimal(10,2)/Decimal(18,4), and Date64/Timestamp(us) must match across all VNodes");
+}
+
+#[test]
+fn clickhouse_and_olap_timestamptz_roundtrip_and_utc_naive_superset() {
+    // 1. ClickHouse DDL preserves timezone & clickhouse_type_to_arrow reflects it losslessly
+    let utc: Arc<str> = Arc::from("UTC");
+    let ny: Arc<str> = Arc::from("America/New_York");
+    assert_eq!(
+        arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Second, Some(Arc::clone(&utc))), false).unwrap(),
+        "DateTime('UTC')"
+    );
+    assert_eq!(
+        arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::clone(&utc))), false).unwrap(),
+        "DateTime64(3, 'UTC')"
+    );
+    assert_eq!(
+        arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&utc))), true).unwrap(),
+        "Nullable(DateTime64(6, 'UTC'))"
+    );
+    assert_eq!(
+        arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&ny))), false).unwrap(),
+        "DateTime64(6, 'America/New_York')"
+    );
+    assert_eq!(
+        arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("+08:00"))), false).unwrap(),
+        "DateTime64(6, 'UTC')"
+    );
+    assert_eq!(
+        arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Microsecond, None), false).unwrap(),
+        "DateTime64(6)"
+    );
+    assert!(arrow_type_to_clickhouse_sql(&DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC'); DROP TABLE x;--"))), false).is_err());
+
+    assert_eq!(
+        clickhouse_type_to_arrow("DateTime('UTC')").unwrap(),
+        (DataType::Timestamp(TimeUnit::Second, Some(Arc::clone(&utc))), false)
+    );
+    assert_eq!(
+        clickhouse_type_to_arrow("DateTime64(3, 'UTC')").unwrap(),
+        (DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::clone(&utc))), false)
+    );
+    assert_eq!(
+        clickhouse_type_to_arrow("Nullable(DateTime64(6, 'UTC'))").unwrap(),
+        (DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&utc))), true)
+    );
+    assert_eq!(
+        clickhouse_type_to_arrow("DateTime64(6)").unwrap(),
+        (DataType::Timestamp(TimeUnit::Microsecond, None), false)
+    );
+    assert_eq!(
+        clickhouse_type_to_arrow("DateTime64(6, 'America/New_York')").unwrap(),
+        (DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&ny))), false)
+    );
+
+    // 2. PG TIMESTAMPTZ (UTC) against tz-less OLAP/MySQL DATETIME(6) or pre-existing CH DateTime64(6) -> NoOp!
+    let existing_naive = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("created_at", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+    ]);
+    let desired_utc = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("created_at", DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::clone(&utc))), false),
+    ]);
+    let plan = plan_sink_table_schema(
+        Some(&existing_naive), &desired_utc, &["id".into()], DropColumnPolicy::KeepNullable, true,
+    ).unwrap();
+    assert_eq!(plan, TableSchemaPlan::NoOp);
+
+    // Reverse: MySQL DATETIME(6) -> pre-existing TIMESTAMPTZ / DateTime64(6, 'UTC') -> NoOp!
+    let rev = plan_sink_table_schema(
+        Some(&desired_utc), &existing_naive, &["id".into()], DropColumnPolicy::KeepNullable, true,
+    ).unwrap();
+    assert_eq!(rev, TableSchemaPlan::NoOp);
+
+    // Non-UTC timezone against naive sink column MUST still reject to prevent silent wall-clock shift!
+    let desired_ny = Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("created_at", DataType::Timestamp(TimeUnit::Microsecond, Some(ny)), false),
+    ]);
+    assert!(plan_sink_table_schema(
+        Some(&existing_naive), &desired_ny, &["id".into()], DropColumnPolicy::KeepNullable, true,
+    ).is_err());
 }

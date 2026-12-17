@@ -1351,7 +1351,7 @@ checksum = "46c4cf71a36b46dcfc00e5014c0c20ccad2b1b6a008304d7d57d2749b2d41b3d"
 
 [[package]]
 name = "deltaring-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-connector"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-connectors"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -1454,7 +1454,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-gateway"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-mongo-sidecar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1500,7 +1500,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-plan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1531,7 +1531,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-ring"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1550,7 +1550,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-state"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1572,7 +1572,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-wasm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1588,7 +1588,7 @@ dependencies = [
 
 [[package]]
 name = "deltaringd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arrow-array",
  "arrow-buffer",

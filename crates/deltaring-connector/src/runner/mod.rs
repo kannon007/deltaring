@@ -57,6 +57,7 @@ pub use dry_run::{
     run_job_dry_run, sink_capabilities_for_config, slice_delta_batch, DryRunDlqPreview,
     DryRunOptions, DryRunReport, DryRunTableReport,
 };
+pub use epoch_writer::plan_sink_table_schema;
 pub use fingerprint_io::{
     accumulate_batch_column_checksums, decode_fingerprint_file, decode_key_delta,
     encode_fingerprint_file, encode_key_delta, fingerprint_delta_path, fingerprint_file_path,

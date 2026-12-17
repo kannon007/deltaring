@@ -21,7 +21,7 @@ use crate::runner::partial_fold::{fold_partial_mask_epoch, FoldedPartialEpoch};
 use crate::runner::pipeline_runner::SyncRunnerConfig;
 use crate::schema_planner::{
     diff_table_schema, is_safe_arrow_widening, normalize_table_spec, preflight_validate_pipeline,
-    CasePolicy, TableSchemaPlan,
+    CasePolicy, DropColumnPolicy, TableSchemaPlan,
 };
 use crate::sink_api::{SinkSchemaAdmin, SinkWriteOp, TransactionalTableSink};
 
@@ -32,6 +32,10 @@ fn time_unit_rank(u: &TimeUnit) -> u8 {
         TimeUnit::Microsecond => 2,
         TimeUnit::Nanosecond => 3,
     }
+}
+
+fn is_utc_tz(tz: &str) -> bool {
+    tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("Etc/UTC") || matches!(tz, "Z" | "+00:00" | "+00")
 }
 
 pub(crate) fn is_lossless_sink_superset(desired: &Field, existing: &Field, is_pk: bool) -> bool {
@@ -70,7 +74,11 @@ pub(crate) fn is_lossless_sink_superset(desired: &Field, existing: &Field, is_pk
         )
         || match (d, e) {
             (DataType::Timestamp(du, dtz), DataType::Timestamp(eu, etz)) => {
-                dtz.is_some() == etz.is_some()
+                let tz_ok = match (dtz.as_deref(), etz.as_deref()) {
+                    (Some(_), Some(_)) | (None, None) => true,
+                    (Some(tz), None) | (None, Some(tz)) => is_utc_tz(tz),
+                };
+                tz_ok
                     && time_unit_rank(eu) >= time_unit_rank(du)
                     && (*eu != TimeUnit::Nanosecond || *du == TimeUnit::Nanosecond)
             }
@@ -207,6 +215,36 @@ pub(crate) fn dispatch_lowered_to_sink<K: TransactionalTableSink + ?Sized>(
     Ok(())
 }
 
+/// Plans table creation or evolution against a live sink schema while honoring lossless sink
+/// superset columns (e.g., UTC `TIMESTAMPTZ` stored in OLAP/MySQL `DATETIME(6)`).
+pub fn plan_sink_table_schema(
+    existing: Option<&Schema>,
+    desired: &Schema,
+    pk_columns: &[String],
+    drop_policy: DropColumnPolicy,
+    case_sensitive: bool,
+) -> Result<TableSchemaPlan, ConnectorError> {
+    let adjusted = if let Some(live) = existing {
+        let fields: Vec<Field> = desired
+            .fields()
+            .iter()
+            .map(|df| {
+                let is_pk = pk_columns.iter().any(|k| {
+                    if case_sensitive { k == df.name() } else { k.eq_ignore_ascii_case(df.name()) }
+                });
+                match live.column_with_name(df.name()) {
+                    Some((_, ef)) if is_lossless_sink_superset(df, ef, is_pk) => ef.clone(),
+                    _ => (**df).clone(),
+                }
+            })
+            .collect();
+        Arc::new(Schema::new(fields))
+    } else {
+        Arc::new(desired.clone())
+    };
+    diff_table_schema(existing, adjusted.as_ref(), pk_columns, drop_policy)
+}
+
 /// Validates source/sink capabilities and creates or evolves the target sink schema outside any tx.
 pub fn align_sink_table_schema<K>(
     source_caps: SourceCapabilities,
@@ -243,35 +281,12 @@ where
         other => other,
     };
 
-    let adjusted_desired = if let Some(ref live) = existing {
-        let fields: Vec<Field> = desired
-            .schema
-            .fields()
-            .iter()
-            .map(|df| {
-                let is_pk = desired.pk_columns.iter().any(|k| {
-                    if sink_caps.case_sensitive_identifiers {
-                        k == df.name()
-                    } else {
-                        k.eq_ignore_ascii_case(df.name())
-                    }
-                });
-                match live.schema.column_with_name(df.name()) {
-                    Some((_, ef)) if is_lossless_sink_superset(df, ef, is_pk) => ef.clone(),
-                    _ => (**df).clone(),
-                }
-            })
-            .collect();
-        Arc::new(Schema::new(fields))
-    } else {
-        Arc::clone(&desired.schema)
-    };
-
-    let plan = diff_table_schema(
+    let plan = plan_sink_table_schema(
         existing.as_ref().map(|s| s.schema.as_ref()),
-        adjusted_desired.as_ref(),
+        desired.schema.as_ref(),
         &desired.pk_columns,
         cfg.drop_policy,
+        sink_caps.case_sensitive_identifiers,
     )?;
     let changed = !matches!(plan, TableSchemaPlan::NoOp);
     if changed {

@@ -5,8 +5,8 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    apply_evolutions_to_schema, deterministic_txn_label, diff_table_schema,
-    normalize_schema_identifiers, CasePolicy, CommitGuarantee, ConnectorError, DropColumnPolicy,
+    apply_evolutions_to_schema, deterministic_txn_label, normalize_schema_identifiers,
+    plan_sink_table_schema, CasePolicy, CommitGuarantee, ConnectorError, DropColumnPolicy,
     LakehouseTableSink, PreparedToken, SinkCapabilities, SinkCommitReceipt, SinkReceipt,
     SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink,
     WriteMode,
@@ -360,7 +360,7 @@ impl<E: MysqlSqlExecutor> LakehouseTableSink for MysqlTransactionalSink<E> {
         let ex_norm = self.target_schema.as_ref().map(|s| normalize_schema_identifiers(s, CasePolicy::Lowercase, false)).transpose()?;
         let in_norm = normalize_schema_identifiers(schema, CasePolicy::Lowercase, false)?;
         let pks_lc: Vec<String> = self.pk_columns.iter().map(|k| k.to_ascii_lowercase()).collect();
-        let plan = diff_table_schema(ex_norm.as_deref(), in_norm.as_ref(), &pks_lc, self.drop_policy)?;
+        let plan = plan_sink_table_schema(ex_norm.as_deref(), in_norm.as_ref(), &pks_lc, self.drop_policy, false)?;
         self.apply_plan_internal(&plan)
     }
 

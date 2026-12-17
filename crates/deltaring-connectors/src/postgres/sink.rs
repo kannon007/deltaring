@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
 use deltaring_connector::{
-    apply_evolutions_to_schema, deterministic_txn_label, diff_table_schema, CommitGuarantee,
+    apply_evolutions_to_schema, deterministic_txn_label, plan_sink_table_schema, CommitGuarantee,
     ConnectorError, DropColumnPolicy, LakehouseTableSink, PreparedToken, SinkCapabilities,
     SinkCommitReceipt, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
     TableSpec, TransactionalTableSink, WriteMode,
@@ -355,7 +355,7 @@ impl<E: PgSqlExecutor> LakehouseTableSink for PgTransactionalSink<E> {
         if !pk_columns.is_empty() && self.pk_columns != pk_columns {
             self.pk_columns = pk_columns.to_vec();
         }
-        let plan = diff_table_schema(self.target_schema.as_deref(), schema.as_ref(), &self.pk_columns, self.drop_policy)?;
+        let plan = plan_sink_table_schema(self.target_schema.as_deref(), schema.as_ref(), &self.pk_columns, self.drop_policy, true)?;
         self.apply_plan_internal(&plan)
     }
 

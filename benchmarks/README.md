@@ -8,8 +8,8 @@ Zero-dependency Python 3 benchmark suite measuring **end-to-end throughput, live
 
 | Track | Source -> Sync Engine -> Destination | What It Measures |
 | :--- | :--- | :--- |
-| **`pg-to-iceberg`** | PostgreSQL 16 -> **DeltaRing** (`0.1.0`) -> Apache Iceberg v2 | Full snapshot throughput, live `INSERT`/`UPDATE`/`DELETE` CDC catch-up (verified via PG `confirmed_flush_lsn`), JVM-free `deltaring compact`, 5-term Iron Ledger balance, and peak RSS |
-| **`pg-to-clickhouse`** | PostgreSQL 16 -> **DeltaRing** (`0.1.0`) -> ClickHouse 24 (`CollapsingMergeTree`) | Full snapshot throughput, live CDC catch-up via sentinel row, 65,536-VNode `deltaring reconcile`, exact SQL `COUNT(*)`/`SUM(amount)` parity, and peak RSS |
+| **`pg-to-iceberg`** | PostgreSQL 16 -> **DeltaRing** (`0.1.1`) -> Apache Iceberg v2 | Full snapshot throughput, live `INSERT`/`UPDATE`/`DELETE` CDC catch-up (verified via PG `confirmed_flush_lsn`), JVM-free `deltaring compact`, 5-term Iron Ledger balance, and peak RSS |
+| **`pg-to-clickhouse`** | PostgreSQL 16 -> **DeltaRing** (`0.1.1`) -> ClickHouse 24 (`CollapsingMergeTree`) | Full snapshot throughput, live CDC catch-up via sentinel row, 65,536-VNode `deltaring reconcile`, exact SQL `COUNT(*)`/`SUM(amount)` parity, and peak RSS |
 | **`baseline-debezium-clickhouse`** | PostgreSQL 16 -> **Apache Kafka 3.9 KRaft + Debezium 3.7.1 + ClickHouse Kafka Connect 1.7.0** -> ClickHouse 24 (`ReplacingMergeTree`) | Fair head-to-head baseline on the **exact same schema, seed SQL, and live CDC mutation workload**, summing peak RSS across `kafka` + `connect` containers |
 
 ---

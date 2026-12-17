@@ -3,8 +3,9 @@
 use std::fs;
 
 use deltaring_connector::{
-    diff_table_schema, preflight_validate_pipeline, redact_secrets, run_local_doctor_checks,
-    DoctorCheck, DoctorReport, JobSpec, NamespaceFilter, SinkConfig, SourceConfig, TableSpec,
+    normalize_table_spec, plan_sink_table_schema, preflight_validate_pipeline, redact_secrets,
+    run_local_doctor_checks, CasePolicy, DoctorCheck, DoctorReport, JobSpec, NamespaceFilter,
+    SinkConfig, SourceConfig, TableSpec,
 };
 #[cfg(feature = "postgres")]
 use deltaring_connector::PgSinkCommitMode;
@@ -178,22 +179,41 @@ fn check_sink(
                     }
                 }
                 match sink.inspect_table(&target_tbl) {
-                    Ok(Some(existing)) => match diff_table_schema(
-                        Some(existing.schema.as_ref()),
-                        tspec.schema.as_ref(),
-                        &tspec.pk_columns,
-                        spec.sink.drop_policy(),
-                    ) {
-                        Ok(_) => checks.push(DoctorCheck::pass(
-                            format!("sink.schema.{}", target_tbl.qualified_name()),
-                            "live sink table schema compatible",
-                        )),
-                        Err(e) => checks.push(DoctorCheck::fail(
-                            format!("sink.schema.{}", target_tbl.qualified_name()),
-                            scrub(e.to_string()),
-                            None,
-                        )),
-                    },
+                    Ok(Some(existing)) => {
+                        let cs = sink_caps.case_sensitive_identifiers;
+                        let chk = if cs {
+                            plan_sink_table_schema(
+                                Some(existing.schema.as_ref()),
+                                tspec.schema.as_ref(),
+                                &tspec.pk_columns,
+                                spec.sink.drop_policy(),
+                                true,
+                            )
+                        } else {
+                            normalize_table_spec(&existing, CasePolicy::Lowercase, false).and_then(|ex| {
+                                normalize_table_spec(tspec, CasePolicy::Lowercase, false).and_then(|des| {
+                                    plan_sink_table_schema(
+                                        Some(ex.schema.as_ref()),
+                                        des.schema.as_ref(),
+                                        &des.pk_columns,
+                                        spec.sink.drop_policy(),
+                                        false,
+                                    )
+                                })
+                            })
+                        };
+                        match chk {
+                            Ok(_) => checks.push(DoctorCheck::pass(
+                                format!("sink.schema.{}", target_tbl.qualified_name()),
+                                "live sink table schema compatible",
+                            )),
+                            Err(e) => checks.push(DoctorCheck::fail(
+                                format!("sink.schema.{}", target_tbl.qualified_name()),
+                                scrub(e.to_string()),
+                                None,
+                            )),
+                        }
+                    }
                     Ok(None) => checks.push(DoctorCheck::pass(
                         format!("sink.schema.{}", target_tbl.qualified_name()),
                         "target table will be auto-created on first run",

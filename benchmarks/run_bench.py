@@ -14,11 +14,13 @@ import os
 import pathlib
 import sys
 import time
+import urllib.error
 import urllib.request
 from typing import Any
 
 from bench_lib.docker_ops import (
     ResourceSampler,
+    assert_container_running,
     ch_query,
     cleanup_resources,
     pg_exec,
@@ -129,15 +131,20 @@ def read_deltaring_status(container: str) -> dict[str, Any] | None:
     if proc.returncode != 0 or not proc.stdout.strip():
         return None
     try:
-        return json.loads(proc.stdout)
+        data = json.loads(proc.stdout)
     except json.JSONDecodeError:
         return None
+    if isinstance(data, dict) and "live_status" in data:
+        live = data["live_status"]
+        return live if isinstance(live, dict) else None
+    return data if isinstance(data, dict) else None
 
 
 def wait_deltaring_streaming(container: str, snapshot_rows: int, timeout_s: float = 1800.0) -> tuple[float, dict[str, Any]]:
     t0 = time.monotonic()
     deadline = t0 + timeout_s
     while time.monotonic() < deadline:
+        assert_container_running(container)
         st = read_deltaring_status(container)
         if st:
             ledger = st.get("iron_ledger", {})
@@ -166,7 +173,7 @@ def run_deltaring_pg_to_iceberg(
     dr_v = f"dr_bench_dr_vol_{run_id}"
     job_yaml = str((BENCH_DIR / "configs" / "pg_to_iceberg.yaml").resolve())
 
-    print(f"\n[pg-to-iceberg] Starting isolated Postgres 16 + DeltaRing ({snapshot_rows:,} snapshot + {cdc_events:,} CDC)...")
+    print(f"\n[pg-to-iceberg] Starting isolated Postgres 16 + DeltaRing ({snapshot_rows:,} snapshot + {cdc_events:,} CDC)...", flush=True)
     run_cmd(["docker", "network", "create", net])
     sampler = ResourceSampler([dr_c], interval_s=0.5)
     try:
@@ -202,13 +209,14 @@ def run_deltaring_pg_to_iceberg(
         # Measure cold start until first status.json appears
         cold_start_s = 0.0
         while time.monotonic() - t_boot < 60.0:
+            assert_container_running(dr_c)
             if read_deltaring_status(dr_c) is not None:
                 cold_start_s = round(time.monotonic() - t_boot, 3)
                 break
             time.sleep(0.1)
 
         snap_s, st_after_snap = wait_deltaring_streaming(dr_c, snapshot_rows)
-        print(f"  Snapshot done: {snap_s:.2f}s ({snapshot_rows / snap_s:,.0f} rows/s)")
+        print(f"  Snapshot done: {snap_s:.2f}s ({snapshot_rows / snap_s:,.0f} rows/s)", flush=True)
 
         # Phase B: Live CDC mutations + sentinel, verified via Postgres confirmed_flush_lsn
         cdc_sql, counts = build_cdc_workload_sql(snapshot_rows, cdc_events, cdc_chunk)
@@ -220,6 +228,7 @@ def run_deltaring_pg_to_iceberg(
         deadline = t_pg_done + 900.0
         last_st = st_after_snap
         while time.monotonic() < deadline:
+            assert_container_running(dr_c)
             flushed = pg_exec(
                 pg_c,
                 f"SELECT COALESCE(confirmed_flush_lsn >= pg_lsn('{target_lsn}'), false) "
@@ -238,7 +247,7 @@ def run_deltaring_pg_to_iceberg(
         cdc_pg_write_s = round(t_pg_done - t_cdc_start, 3)
         cdc_catchup_ms = round((t_cdc_done - t_pg_done) * 1000.0, 1)
         cdc_total_s = max(t_cdc_done - t_cdc_start, 0.001)
-        print(f"  Live CDC done: pg_write={cdc_pg_write_s:.2f}s, catchup={cdc_catchup_ms:.1f}ms (LSN {target_lsn} flushed)")
+        print(f"  Live CDC done: pg_write={cdc_pg_write_s:.2f}s, catchup={cdc_catchup_ms:.1f}ms (LSN {target_lsn} flushed)", flush=True)
 
         # Phase C: JVM-free Iceberg compaction
         t_cmp = time.monotonic()
@@ -319,7 +328,7 @@ def run_deltaring_pg_to_clickhouse(
     dr_v = f"dr_bench_dr_vol_{run_id}"
     job_yaml = str((BENCH_DIR / "configs" / "pg_to_clickhouse.yaml").resolve())
 
-    print(f"\n[pg-to-clickhouse] Starting isolated Postgres 16 + ClickHouse 24 + DeltaRing ({snapshot_rows:,} snapshot + {cdc_events:,} CDC)...")
+    print(f"\n[pg-to-clickhouse] Starting isolated Postgres 16 + ClickHouse 24 + DeltaRing ({snapshot_rows:,} snapshot + {cdc_events:,} CDC)...", flush=True)
     run_cmd(["docker", "network", "create", net])
     sampler = ResourceSampler([dr_c], interval_s=0.5)
     try:
@@ -355,13 +364,14 @@ def run_deltaring_pg_to_clickhouse(
 
         cold_start_s = 0.0
         while time.monotonic() - t_boot < 60.0:
+            assert_container_running(dr_c)
             if read_deltaring_status(dr_c) is not None:
                 cold_start_s = round(time.monotonic() - t_boot, 3)
                 break
             time.sleep(0.1)
 
         snap_s, _ = wait_deltaring_streaming(dr_c, snapshot_rows)
-        print(f"  Snapshot done: {snap_s:.2f}s ({snapshot_rows / snap_s:,.0f} rows/s)")
+        print(f"  Snapshot done: {snap_s:.2f}s ({snapshot_rows / snap_s:,.0f} rows/s)", flush=True)
 
         # Phase B: Live CDC mutations + sentinel verified directly in ClickHouse
         cdc_sql, counts = build_cdc_workload_sql(snapshot_rows, cdc_events, cdc_chunk)
@@ -371,6 +381,7 @@ def run_deltaring_pg_to_clickhouse(
 
         deadline = t_pg_done + 900.0
         while time.monotonic() < deadline:
+            assert_container_running(dr_c)
             res = ch_query(
                 ch_c,
                 f"SELECT count() FROM analytics.bench_orders FINAL WHERE order_id = {SENTINEL_ORDER_ID}",
@@ -385,7 +396,7 @@ def run_deltaring_pg_to_clickhouse(
         cdc_pg_write_s = round(t_pg_done - t_cdc_start, 3)
         cdc_catchup_ms = round((t_cdc_done - t_pg_done) * 1000.0, 1)
         cdc_total_s = max(t_cdc_done - t_cdc_start, 0.001)
-        print(f"  Live CDC done: pg_write={cdc_pg_write_s:.2f}s, catchup={cdc_catchup_ms:.1f}ms")
+        print(f"  Live CDC done: pg_write={cdc_pg_write_s:.2f}s, catchup={cdc_catchup_ms:.1f}ms", flush=True)
 
         # Phase C: 65,536-VNode homomorphic fingerprint reconcile
         t_rec = time.monotonic()
@@ -448,9 +459,13 @@ def _post_connector(connect_url: str, json_path: pathlib.Path) -> None:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30.0) as resp:
-        if resp.status not in (200, 201):
-            raise RuntimeError(f"POST {json_path.name} failed: HTTP {resp.status}")
+    try:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            if resp.status not in (200, 201):
+                raise RuntimeError(f"POST {json_path.name} failed: HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"POST {json_path.name} failed: HTTP {exc.code}: {body}") from exc
 
 
 def run_baseline_debezium_clickhouse(
@@ -476,7 +491,8 @@ def run_baseline_debezium_clickhouse(
 
     print(
         f"\n[baseline-debezium-clickhouse] Building/starting PG 16 + Kafka 3.9 KRaft + Debezium 3.7 + ClickHouse Sink 1.7 "
-        f"({snapshot_rows:,} snapshot + {cdc_events:,} CDC)..."
+        f"({snapshot_rows:,} snapshot + {cdc_events:,} CDC)...",
+        flush=True,
     )
     run_cmd(["docker", "compose", "-p", project, "-f", compose_file, "build"], env=env, timeout=600.0)
 
@@ -501,7 +517,10 @@ def run_baseline_debezium_clickhouse(
         t_boot = time.monotonic()
         run_cmd(["docker", "compose", "-p", project, "-f", compose_file, "up", "-d", "kafka", "connect"], env=env)
         sampler.start()
-        cold_start_s = round(wait_http_ok("http://127.0.0.1:18083/connectors", timeout_s=180.0), 3)
+        cold_start_s = round(
+            wait_http_ok("http://127.0.0.1:18083/connectors", timeout_s=180.0, watch_containers=[kafka_c, connect_c]),
+            3,
+        )
 
         # 3. Register Debezium Postgres Source + ClickHouse Sink connectors and time full snapshot
         t_snap = time.monotonic()
@@ -510,6 +529,8 @@ def run_baseline_debezium_clickhouse(
 
         deadline = t_snap + 3600.0
         while time.monotonic() < deadline:
+            assert_container_running(kafka_c)
+            assert_container_running(connect_c)
             cnt = int(ch_query(ch_c, "SELECT count() FROM analytics.bench_orders FINAL WHERE __deleted = 'false'") or "0")
             if cnt >= snapshot_rows:
                 break
@@ -518,7 +539,7 @@ def run_baseline_debezium_clickhouse(
             raise TimeoutError("Debezium + ClickHouse baseline snapshot timed out")
 
         snap_s = time.monotonic() - t_snap
-        print(f"  Baseline snapshot done: {snap_s:.2f}s ({snapshot_rows / snap_s:,.0f} rows/s)")
+        print(f"  Baseline snapshot done: {snap_s:.2f}s ({snapshot_rows / snap_s:,.0f} rows/s)", flush=True)
 
         # 4. Phase B: Identical live CDC mutations + sentinel
         cdc_sql, counts = build_cdc_workload_sql(snapshot_rows, cdc_events, cdc_chunk)
@@ -528,6 +549,8 @@ def run_baseline_debezium_clickhouse(
 
         deadline = t_pg_done + 1800.0
         while time.monotonic() < deadline:
+            assert_container_running(kafka_c)
+            assert_container_running(connect_c)
             res = ch_query(
                 ch_c,
                 f"SELECT count() FROM analytics.bench_orders FINAL WHERE order_id = {SENTINEL_ORDER_ID} AND __deleted = 'false'",
@@ -542,7 +565,7 @@ def run_baseline_debezium_clickhouse(
         cdc_pg_write_s = round(t_pg_done - t_cdc_start, 3)
         cdc_catchup_ms = round((t_cdc_done - t_pg_done) * 1000.0, 1)
         cdc_total_s = max(t_cdc_done - t_cdc_start, 0.001)
-        print(f"  Baseline live CDC done: pg_write={cdc_pg_write_s:.2f}s, catchup={cdc_catchup_ms:.1f}ms")
+        print(f"  Baseline live CDC done: pg_write={cdc_pg_write_s:.2f}s, catchup={cdc_catchup_ms:.1f}ms", flush=True)
 
         resources = sampler.stop()
         pg_rows, pg_sum = parse_pg_oracle(pg_exec(pg_c, PG_ORACLE_SQL))
@@ -591,7 +614,7 @@ def main() -> int:
     parser.add_argument("--rows", type=int, default=None, help="Override snapshot row count")
     parser.add_argument("--cdc-events", type=int, default=None, help="Override live CDC mutation count")
     parser.add_argument("--cdc-chunk", type=int, default=None, help="Override CDC rows per SQL transaction")
-    parser.add_argument("--deltaring-image", default="ghcr.io/kannon007/deltaring:0.1.0", help="DeltaRing container image")
+    parser.add_argument("--deltaring-image", default="ghcr.io/kannon007/deltaring:0.1.1", help="DeltaRing container image")
     args = parser.parse_args()
 
     preset = PRESETS[args.preset]

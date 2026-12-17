@@ -27,7 +27,7 @@ sudo docker pull postgres:16-alpine
 sudo docker pull clickhouse/clickhouse-server:24-alpine
 sudo docker pull apache/kafka:3.9.0
 sudo docker pull quay.io/debezium/connect:3.7.1.Final
-sudo docker pull ghcr.io/kannon007/deltaring:0.1.0
+sudo docker pull ghcr.io/kannon007/deltaring:0.1.1
 
 echo ""
 echo "Setup complete. If this is a fresh shell after adding '${USER}' to the docker group, run 'newgrp docker' first."

@@ -111,9 +111,22 @@ Production YAML templates: [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_
 
 ---
 
-## Measured Microkernel, Parallel Scaling & Reproducible Benchmarks
+## End-to-End Cloud Benchmarks (`10M` Rows + `500k` Live CDC)
 
-The numbers below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-units=1`). To run side-by-side containerized benchmarks against **Debezium 3.7 + Kafka 3.9 + ClickHouse Connect 1.7** (both single-table and 32-table tracks), see [benchmarks/README.md](benchmarks/README.md):
+Measured on an isolated **8-vCPU `AMD EPYC 9754` / 30 GiB RAM Linux VM** (`Ubuntu 24.04`, Docker `29.10.2`, portable `TARGET_CPU=none` build) running **PostgreSQL 16 (`REPLICA IDENTITY FULL`)** with `10,000,000` snapshot rows + `500,000` mixed `INSERT`/`UPDATE`/`DELETE` live CDC mutations, verified for exact `COUNT(*)` and `SUM(amount)` parity. Full methodology and one-command reproducer: [benchmarks/README.md](benchmarks/README.md).
+
+| Track (`prod`: `10M` Snapshot + `500k` Live CDC) | Containers | Cold Start | Snapshot Throughput | CDC Tail Catch-Up | Peak Sync RSS | Avg Sync RSS | Exact Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **DeltaRing: PG -> Iceberg v2 (1 table)** | `1` | `4.17 s` | **`300,613 rows/s`** (`33.3 s`) | **`3,066 ms`** (`103.7k/s`) | `1,724 MiB`\* | `396 MiB` | ✅ PASS (`compact 14.7 s`) |
+| **DeltaRing: PG -> ClickHouse (1 table)** | `1` | **`0.67 s`** | **`414,806 rows/s`** (`24.1 s`) | **`2,040 ms`** (`100.2k/s`) | **`68.1 MiB`** | **`47.7 MiB`** | ✅ PASS (`reconcile 35.1 s`) |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (1 table)** | `2` | `11.95 s` | `55,366 rows/s` (`180.6 s`) | `8,108 ms` (`47.7k/s`) | `4,026 MiB` | `3,404 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2 (32 tables)** | `1` | `2.89 s` | **`301,386 rows/s`** (`33.2 s`) | **`876 ms`** (`108.2k/s`) | **`185.8 MiB`** | **`77.0 MiB`** | ✅ PASS (`compact 10.9 s`) |
+| **DeltaRing: PG -> ClickHouse (32 tables)** | `1` | `2.84 s` | **`367,300 rows/s`** (`27.2 s`) | **`1,297 ms`** (`96.8k/s`) | **`105.7 MiB`** | **`59.0 MiB`** | ✅ PASS (`reconcile 22.6 s`) |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (32 tables, `tasks.max=4`)** | `2` | `12.00 s` | `53,414 rows/s` (`187.2 s`) | `7,110 ms` (`41.8k/s`) | `5,425 MiB` | `3,838 MiB` | ✅ PASS |
+
+<sub>\* Single-table Iceberg peak RSS (`1,724 MiB`) occurs briefly during the `14.7 s` JVM-free 10M-row `deltaring compact` rewrite; on 32 tables, peak RSS including compaction is `185.8 MiB`. Head-to-head on ClickHouse: DeltaRing is **`7.49x` faster on snapshot** (`6.88x` on 32 tables), **`3.97x`–`5.48x` faster on live CDC tail catch-up**, and uses **`59.1x` (`51.3x` on 32 tables) less peak RAM** with `< 1` CPU core vs `~7` CPU cores for Kafka + Connect.</sub>
+
+### Microkernel, Parallel Scaling & DST Gates
 
 | Benchmark / Verification Gate | Measured Result | Notes |
 | :--- | :--- | :--- |

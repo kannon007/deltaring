@@ -16,8 +16,15 @@ All notable changes to DeltaRing are documented in this file.
   - Dual-writes checkpoints and automatically read-repairs corrupted or wiped primary manifests/Parquet state from the mirror while failing closed if both copies are corrupt; exposes `deltaring_checkpoint_repairs_total`, `deltaring_checkpoint_mirror_lagging`, and `deltaring_checkpoint_mirror_write_errors_total`.
 - **Zero-Dependency Deterministic Simulation Testing (`S3`)**:
   - New `s3_dst_simulation` suite (`DELTARING_DST_SEED` / `DELTARING_DST_SEEDS`) injecting out-of-order concurrent execution, disk bitflips/truncations/wipes/lost renames, mirror outages, CDC disconnects/rewinds, and `TwoPhase`/`AtomicCas` post-commit dropped ACKs across 200 seeds (600 fault runs, 100% bit-exact oracle match).
-- **32-Table Reproducible Benchmark Tracks (`benchmarks/`)**:
-  - Added `pg-to-iceberg-multi`, `pg-to-clickhouse-multi`, and fair `baseline-debezium-clickhouse-multi` (`tasks.max=4`) tracks (`--tracks multi --multi-tables 32`) to measure single-slot multi-table parallelism head-to-head.
+- **32-Table Reproducible Benchmark Tracks & Cloud `prod` Verification (`benchmarks/`)**:
+  - Added `pg-to-iceberg-multi`, `pg-to-clickhouse-multi`, and fair `baseline-debezium-clickhouse-multi` (`tasks.max=4`) tracks (`--tracks multi --multi-tables 32`).
+  - Verified on 8-vCPU `AMD EPYC 9754` / 30 GiB Linux (`10M` snapshot + `500k` mixed CDC): DeltaRing -> ClickHouse achieved `414.8k rows/s` snapshot (`7.49x` vs Debezium), `2.04 s` CDC tail catch-up (`3.97x` faster), and `68.1 MiB` peak RSS (`59.1x` less RAM); on 32 tables, `367.3k rows/s` snapshot (`6.88x`), `1.30 s` CDC catch-up (`5.48x` faster, `0.88 s` on Iceberg), and `105.7 MiB` peak RSS (`51.3x` less RAM).
+
+### Performance
+- **Columnar PG Logical WAL Micro-Batching & `OrderedOpStream` Coalescing**:
+  - Added `cdc_stream_batch` to coalesce contiguous small text-format `pgoutput` DML tuples per `(table, xid, subxid)` into columnar Arrow batches (up to `2,048` rows, flushing immediately on `Commit` / idle) while skipping redundant TOAST caching on `< 512 B` columns, and coalesced multi-batch `OrderedOpStream` outputs in `lowering.rs`—cutting 500k live CDC catch-up from `50.7 s` down to `2.04 s` (`24.8x` faster) and cutting single-table ClickHouse peak RSS from `319 MiB` down to `68.1 MiB`.
+- **$O(N)$ Iceberg v2 Compaction & Disjoint Monotonic Upsert Fast Path**:
+  - Replaced per-file Equality Delete reloading/re-merging in `compact_iceberg_table` with a single per-partition `HashMap<key, max_del_seq>` lookup, and skipped redundant Equality Delete files for strictly monotonic disjoint `Int64` PK upserts on fresh empty Iceberg tables (conservatively disabled on restart)—cutting 10M-row `deltaring compact` from `549 s` down to `14.7 s` (`37.4x` faster; `10.9 s` across 32 tables).
 
 ## [0.1.1] - 2026-12-17
 

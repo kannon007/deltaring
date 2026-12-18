@@ -111,9 +111,22 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ---
 
-## 实测微内核、并行加速与可复现对比套件
+## 原生 Linux 云机实测对比（`1,000` 万行全量 + `50` 万次实时 CDC）
 
-以下数据来自 `--release`（`-O3`、`lto="thin"`、`codegen-units=1`）实测。如需在原生 Linux 主机一键复现与 **Debezium 3.7 + Kafka 3.9 + ClickHouse Connect 1.7** 的单表及 32 表对比评测，见 [benchmarks/README.md](benchmarks/README.md)：
+以下端到端数据在 **8 核 `AMD EPYC 9754` / 30 GiB 内存 Linux 云机**（`Ubuntu 24.04`、Docker `29.10.2`、通用可移植构建 `TARGET_CPU=none`）上实测，源库为开启 `REPLICA IDENTITY FULL` 的 **PostgreSQL 16**，覆盖 `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
+
+| 跑道（`prod`：`1,000` 万快照 + `50` 万实时 CDC） | 容器数 | 冷启动 | 全量吞吐 | CDC 尾部追平延迟 | 峰值同步内存 | 均值同步内存 | 精确核对 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.17 s` | **`300,613 rows/s`**（`33.3 s`） | **`3,066 ms`**（`103.7k/s`） | `1,724 MiB`\* | `396 MiB` | ✅ PASS（`compact 14.7 s`） |
+| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.67 s`** | **`414,806 rows/s`**（`24.1 s`） | **`2,040 ms`**（`100.2k/s`） | **`68.1 MiB`** | **`47.7 MiB`** | ✅ PASS（`reconcile 35.1 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表）** | `2` | `11.95 s` | `55,366 rows/s`（`180.6 s`） | `8,108 ms`（`47.7k/s`） | `4,026 MiB` | `3,404 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.89 s` | **`301,386 rows/s`**（`33.2 s`） | **`876 ms`**（`108.2k/s`） | **`185.8 MiB`** | **`77.0 MiB`** | ✅ PASS（`compact 10.9 s`） |
+| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.84 s` | **`367,300 rows/s`**（`27.2 s`） | **`1,297 ms`**（`96.8k/s`） | **`105.7 MiB`** | **`59.0 MiB`** | ✅ PASS（`reconcile 22.6 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`）** | `2` | `12.00 s` | `53,414 rows/s`（`187.2 s`） | `7,110 ms`（`41.8k/s`） | `5,425 MiB` | `3,838 MiB` | ✅ PASS |
+
+<sub>\* 单表 Iceberg 的 `1,724 MiB` 峰值出现在最后 `14.7 s` 免 Spark 合并 1,015 万行阶段；32 表含合并在内全程峰值仅 `185.8 MiB`。同目标 ClickHouse 对比：DeltaRing **全量快 `7.49x`（32 表 `6.88x`）、实时 CDC 追平快 `3.97x`–`5.48x`、峰值内存省 `59.1x`（32 表省 `51.3x`）**，峰值 CPU 不足 `1` 核（对比 Kafka + Connect 约 `7` 核）。</sub>
+
+### 微内核、多核扩展与确定性仿真验证
 
 | 测试与验证项 | 实测结果 | 说明 |
 | :--- | :--- | :--- |

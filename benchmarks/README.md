@@ -68,7 +68,22 @@ Every track runs sequentially in isolation and cleans up all containers, network
 
 ---
 
-## 5. Fairness & Scope Disclosure
+## 5. Published `v0.2.0` Reference Results (`prod`, 8-vCPU `AMD EPYC 9754` / 30 GiB RAM)
+
+Measured on Ubuntu 24.04 (`Linux 6.8.0-138-generic x86_64`, Docker `29.10.2`, commit `cf188e0`, portable `TARGET_CPU=none` container build) with `10,000,000` snapshot rows + `500,000` mixed live CDC mutations:
+
+| Track (`prod`) | Sync Containers | Cold Start | Snapshot Throughput | Snapshot Time | CDC Catch-Up Latency | Peak Sync RSS | Avg Sync RSS | Peak CPU | Exact Parity |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **deltaring: pg-to-iceberg (1 table)** | `1` | `4.17 s` | `300,613 rows/s` | `33.27 s` | `3,066.1 ms` | `1,724.42 MiB` | `395.94 MiB` | `100.5%` | ✅ PASS (`compact 14.70 s`) |
+| **deltaring: pg-to-clickhouse (1 table)** | `1` | `0.67 s` | `414,806 rows/s` | `24.11 s` | `2,040.2 ms` | **`68.09 MiB`** | **`47.67 MiB`** | `97.4%` | ✅ PASS (`reconcile 35.11 s`) |
+| **baseline: debezium+kafka+clickhouse (1 table)** | `2` | `11.95 s` | `55,366 rows/s` | `180.62 s` | `8,108.1 ms` | `4,026.03 MiB` | `3,404.49 MiB` | `704.9%` | ✅ PASS |
+| **deltaring: pg-to-iceberg (32 tables)** | `1` | `2.89 s` | `301,386 rows/s` | `33.18 s` | **`875.7 ms`** | **`185.80 MiB`** | **`77.03 MiB`** | `94.5%` | ✅ PASS (`compact 10.94 s`) |
+| **deltaring: pg-to-clickhouse (32 tables)** | `1` | `2.84 s` | `367,300 rows/s` | `27.23 s` | `1,297.3 ms` | **`105.70 MiB`** | **`58.95 MiB`** | `95.7%` | ✅ PASS (`reconcile 22.58 s`) |
+| **baseline: debezium+kafka+clickhouse (32 tables, `tasks.max=4`)** | `2` | `12.00 s` | `53,414 rows/s` | `187.22 s` | `7,109.9 ms` | `5,425.44 MiB` | `3,838.43 MiB` | `677.8%` | ✅ PASS |
+
+---
+
+## 6. Fairness & Scope Disclosure
 
 - Both DeltaRing and the Debezium+Kafka+ClickHouse baseline receive matching fetch/batch sizes (`16,384` snapshot fetch, `4,096` CDC batch) and identical PostgreSQL `shared_buffers` / WAL tuning.
 - On `prod` preset, Kafka receives `-Xmx2g -Xms1g` and Debezium/ClickHouse Kafka Connect receives `-Xmx4g -Xms2g` so JVM heaps are never artificially starved.

@@ -10,6 +10,8 @@
 
 pub mod blob_column;
 pub mod bloom;
+pub mod checkpoint_fs;
+pub mod checkpoint_mirror;
 pub mod entity_index;
 #[cfg(feature = "mode-b-fjall")]
 pub mod fjall_store;
@@ -33,6 +35,11 @@ pub mod temp_dir;
 
 pub use blob_column::{ArenaSnapshotHandles, ByteArena, FrozenBlobColumn, VNodeBlobColumn};
 pub use bloom::PrefixBloomFilter;
+pub use checkpoint_fs::{
+    normalize_checkpoint_rel_path, CheckpointFs, CheckpointMirrorStats, LocalCheckpointFs,
+    MirrorErrorPolicy,
+};
+pub use checkpoint_mirror::MirroredCheckpointFs;
 pub use entity_index::VNodeEntityIndex;
 #[cfg(feature = "mode-b-fjall")]
 pub use fjall_store::FjallStateStore;

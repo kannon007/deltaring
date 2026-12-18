@@ -12,7 +12,7 @@ DeltaRing 严格采用 **一作业 = 一进程** 模型——不需要 JVM、不
 
 ```bash
 # 可在 https://github.com/kannon007/deltaring/releases 查看最新版本号
-TAG=v0.1.0
+TAG=v0.2.0
 ARCH=$(uname -m)   # x86_64 或 aarch64
 
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz

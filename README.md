@@ -16,10 +16,10 @@ DeltaRing is a zero-serialization, streaming + batch incremental sync and statef
 
 ## Why DeltaRing?
 
-- **Single Binary, Single-Job Process Model**: One declarative `job.yaml` runs one OS process (`deltaring run job.yaml`)—no idle multi-tenant cluster, no JVM heap tuning, and no Kafka/Flink stack to babysit. Batch jobs exit `0` with a JSON ledger summary; streaming jobs multiplex `200+` tables over one replication connection under `systemd`, Docker, or Kubernetes.
-- **JVM-Free Apache Iceberg v2 + Built-In Compaction**: Writes partitioned Parquet data and Equality Deletes straight to local storage or S3 HTTPS (atomic `If-None-Match` CAS), and compacts small files & deletes with `deltaring compact`—no Spark cluster required.
+- **Single Binary, Multi-Core Multi-Table Speed**: One declarative `job.yaml` runs one OS process (`deltaring run job.yaml`)—no idle multi-tenant cluster, no JVM heap tuning, and no Kafka/Flink stack to babysit. Batch jobs exit `0` with a JSON ledger summary; streaming jobs multiplex `200+` tables over one replication connection with table-level parallel prepare + atomic Group-Commit (`5.00x` CPU / `6.13x` disk speedup on 8 workers).
+- **JVM-Free Apache Iceberg v2 + Parallel Encoding & Compaction**: Writes multi-partition Parquet data (`4.13x` CPU / `3.13x` disk wide-table speedup) and Equality Deletes straight to local storage or S3 HTTPS (atomic `If-None-Match` CAS), and compacts small files & deletes with `deltaring compact`—no Spark cluster required.
 - **Zero-HashMap OLAP & Bit-Exact Determinism**: Maps DBSP Z-set `+1 / -1` streams directly to ClickHouse `CollapsingMergeTree` (`ArrowStream`) and Doris / StarRocks `__op` 2PC Stream Load. Identical pipelines at `batch=64` (streaming) and `batch=16,384` (batch) produce bit-identical bytes.
-- **Production Safety Built In**: Per-row dirty data never kills a batch (isolated via 1-bit `dlq_mask` to rolling Zstd Parquet DLQ), every epoch checks the 5-term Iron Ledger (`source + synthesized == committed + filtered + dlq`), and all connectors use native pure-Rust `rustls` TLS 1.2/1.3 & mTLS.
+- **Self-Healing Checkpoints & 600-Run DST Verified**: Dual-write checkpoints (`state.checkpoint_mirror`) to a local secondary disk or S3 with automatic read-repair on corruption/wipe; verified by 200-seed deterministic simulation testing (600 crash/corruption/dropped-ACK fault runs with 100% row-level oracle parity). Per-row dirty data isolates via 1-bit `dlq_mask`, every epoch verifies the 5-term Iron Ledger, and all connectors speak pure-Rust `rustls` TLS 1.2/1.3 & mTLS.
 
 ---
 
@@ -29,7 +29,7 @@ DeltaRing is a zero-serialization, streaming + batch incremental sync and statef
 
 ```bash
 # Linux x86_64 or aarch64 prebuilt binary (glibc 2.36+, includes deltaring / deltaringd / deltaring-mongo-sidecar)
-TAG=v0.1.0
+TAG=v0.2.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
@@ -111,16 +111,19 @@ Production YAML templates: [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_
 
 ---
 
-## Measured Microkernel & Connector Benchmarks
+## Measured Microkernel, Parallel Scaling & Reproducible Benchmarks
 
-The numbers below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-units=1`) local regression gates (reproducible Linux end-to-end comparative benchmarks against JVM CDC stacks are in progress):
+The numbers below are measured on `--release` (`-O3`, `lto="thin"`, `codegen-units=1`). To run side-by-side containerized benchmarks against **Debezium 3.7 + Kafka 3.9 + ClickHouse Connect 1.7** (both single-table and 32-table tracks), see [benchmarks/README.md](benchmarks/README.md):
 
-| Microkernel / Hot-Path Gate | Measured Result | Notes |
+| Benchmark / Verification Gate | Measured Result | Notes |
 | :--- | :--- | :--- |
 | **Cross-thread SPSC ring latency** (`rtrb`, `batch=64`) | **`P50 = 4.10 µs`** · **`P99 = 4.70–5.30 µs`** | Target `< 2,000 µs` |
 | **1M-key stateful operator throughput** (`1,048,576` keys) | **`5.73 M rows/s`** median (**`6.17 M/s`** peak) | Single-core SoA + zero SerDe |
 | **32-group `VNode` CoW snapshot freeze** (`1M` keys) | **`5.3–6.7 µs`** freeze · **`2.73%`** page copy | Strict `Read-Your-Writes` |
+| **Multi-table parallel + Group-Commit** (8 workers vs 1T) | **`5.00x`** CPU (200 tables) · **`6.13x`** Disk (64 tables) | Scoped sync thread pool + 2-fsync Group-Commit ([ledger](docs/S0_PROFILING_LEDGER.md)) |
+| **Wide-table 8-partition Iceberg encode** (8 workers vs 1T) | **`4.13x`** CPU · **`3.13x`** Disk | Zero-alloc partition grouping + parallel Parquet encode |
 | **Stream vs Batch determinism** (`batch=64` vs `16,384`) | **`100%` bit-exact** (`0x9486fd006a4258e9`) | Across dirty rows, retractions, DDL |
+| **Deterministic Simulation Testing (DST)** (`DELTARING_DST_SEEDS=200`) | **`4/4` PASS** across **600 fault runs** (`92.23s`) | Crash-restart, disk bitflips/wipes, 2PC/CAS dropped ACKs (`0.42s` single-seed repro) |
 | **Connector hot paths & 200-table VOQ** | Splice **`870 M/s`** · `__op` **`296 M/s`** · VOQ-200 **`141 M/s`** · PG decode **`8.50 M/s`** · C2 HMAC **`8.83 M/s`** | Zero-copy Arrow `StringView` / `BinaryView` |
 | **Endurance stability** (`T4 --release`, 322 epochs) | **`RSS 11.49 -> 12.47 MiB`** · `0` ledger errors | 200-table VOQ + Ring + GC + Sidecar + Callout |
 

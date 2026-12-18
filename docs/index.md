@@ -17,12 +17,12 @@ hero:
       link: https://github.com/kannon007/deltaring
 
 features:
-  - title: Single Binary, One Job Per Process
-    details: Run one declarative job.yaml with zero cluster control plane and zero JVM heap tuning. Multiplex 200+ tables over one replication connection under systemd, Docker, or Kubernetes.
-  - title: JVM-Free Iceberg v2 + Compaction
-    details: Write partitioned Parquet data and Equality Deletes directly to local FS or S3 HTTPS (If-None-Match CAS), and run deltaring compact with zero Spark cluster.
+  - title: Single Binary, Multi-Core Multi-Table Speed
+    details: One declarative job.yaml runs one OS process with zero JVM or Kafka cluster. Multiplex 200+ tables over one replication connection with table-level parallel prepare + atomic Group-Commit (5.0x–6.1x faster on 8 cores).
+  - title: JVM-Free Iceberg v2 + Parallel Encoding
+    details: Write multi-partition Parquet data (3.1x–4.1x faster wide-table encode) and Equality Deletes straight to local FS or S3 HTTPS (If-None-Match CAS), and run deltaring compact with zero Spark cluster.
   - title: Zero-HashMap OLAP & Bit-Exact Determinism
     details: Map DBSP Z-set +1/-1 streams straight into ClickHouse CollapsingMergeTree (ArrowStream) and Doris/StarRocks __op 2PC Stream Load. Streaming and batch runs produce bit-identical bytes.
-  - title: Production Ops Built In
-    details: Includes doctor preflight, dry-run, rolling Zstd Parquet DLQ replay, 65,536-VNode reconcile --repair, zero-write shadow-diff, C2 privacy masking, and pure-Rust rustls TLS/mTLS.
+  - title: Self-Healing Checkpoints & 600-Run DST Verified
+    details: Dual-write checkpoints to local mirror or S3 with automatic read-repair on disk loss, verified across 200 seeds (600 fault-injection runs) of deterministic crash-restart simulation, plus doctor, DLQ replay, reconcile, and shadow-diff.
 ---

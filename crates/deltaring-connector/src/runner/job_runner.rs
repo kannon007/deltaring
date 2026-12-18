@@ -6,7 +6,9 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use deltaring_ring::pin_compute_thread;
-use deltaring_state::{FjallStateStore, StateStore};
+use deltaring_state::{
+    CheckpointFs, FjallStateStore, LocalCheckpointFs, MirroredCheckpointFs, StateStore,
+};
 
 use crate::job::{
     redact_secrets, write_status_atomic, JobControlSignals, JobExitSummary, JobRunState, JobSpec,
@@ -105,6 +107,22 @@ pub trait JobConnectorHost {
     ) -> Result<bool, ConnectorError> {
         Ok(false)
     }
+
+    /// Optional S2 secondary checkpoint mirror backend (`dir`, explicit `s3`, or sink S3).
+    fn open_checkpoint_mirror_fs(
+        &mut self,
+        spec: &JobSpec,
+        sub_prefix: &str,
+    ) -> Result<Option<Arc<dyn CheckpointFs>>, ConnectorError> {
+        let Some(ref m) = spec.state.checkpoint_mirror else {
+            return Ok(None);
+        };
+        if let Some(ref dir) = m.dir {
+            let target = if sub_prefix.is_empty() { dir.clone() } else { dir.join(sub_prefix) };
+            return Ok(Some(Arc::new(LocalCheckpointFs::new(target))));
+        }
+        Ok(None)
+    }
 }
 
 pub(crate) fn publish_status(
@@ -157,12 +175,17 @@ impl JobRunner {
 
         let mut consecutive_retries = 0u32;
         loop {
-            let ckpt_store = FsSyncCheckpointStore::new(&spec.state.checkpoint_dir)?
+            let mut ckpt_store = FsSyncCheckpointStore::new(&spec.state.checkpoint_dir)?
                 .with_dlq_dir(spec.state.resolved_dlq_dir())
                 .with_max_dlq_bytes(spec.state.max_dlq_bytes)
                 .with_retain_checkpoints(spec.state.retention.retain_checkpoints)
                 .with_reaper(Arc::clone(&reaper))
                 .with_secrets(secrets.clone());
+            if let Some(mirror_fs) = host.open_checkpoint_mirror_fs(spec, "")? {
+                let policy = spec.state.checkpoint_mirror.as_ref().map_or_else(Default::default, |m| m.on_mirror_error);
+                let primary: Arc<dyn CheckpointFs> = Arc::new(LocalCheckpointFs::new(&spec.state.checkpoint_dir));
+                ckpt_store = ckpt_store.with_checkpoint_fs(Arc::new(MirroredCheckpointFs::new(primary, mirror_fs, policy)));
+            }
             let epoch_before = ckpt_store.load()?.map_or(0, |c| c.committed_epoch);
 
             let run_res = if spec.read_mode.is_streaming() {

@@ -200,6 +200,15 @@ def ch_query(container: str, sql: str, database: str = "analytics", timeout: flo
     return proc.stdout.strip()
 
 
+def ch_exec_script(container: str, sql: str, database: str = "analytics", timeout: float = 120.0) -> str:
+    proc = run_cmd(
+        ["docker", "exec", "-i", container, "clickhouse-client", "--database", database, "--multiquery"],
+        input_text=sql,
+        timeout=timeout,
+    )
+    return proc.stdout.strip()
+
+
 def wait_ch_ready(container: str, timeout_s: float = 60.0) -> None:
     deadline = time.monotonic() + timeout_s
     consecutive_ok = 0

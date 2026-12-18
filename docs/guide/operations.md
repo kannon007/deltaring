@@ -69,14 +69,19 @@ deltaring shadow-diff --baseline orders_v1.yaml --candidate orders_v2.yaml --fai
 
 ---
 
-## 3. Monitoring & Alerts
+## 3. Monitoring, Stage Profiling & Checkpoint Mirror Alerts
 
 When `observability.metrics_bind` is configured (e.g., `"127.0.0.1:9101"`), DeltaRing exposes a synchronous zero-`tokio` HTTP server:
-- `GET /metrics` — Prometheus text exposition (rows committed, DLQ count, lag, checkpoint epoch, RSS).
+- `GET /metrics` — Prometheus text exposition:
+  - Core throughput & health: `deltaring_sink_committed_rows_total`, `deltaring_aux_dlq_rows_total`, `deltaring_event_lag_ms`, `deltaring_committed_epoch`, `deltaring_process_rss_bytes`.
+  - 7-stage microsecond breakdown: `deltaring_stage_duration_microseconds_total{stage="source_decode|voq_dequeue|ring_compute|lowering|fingerprint|sink_prepare|commit_ack"}` and `deltaring_stage_epochs_timed_total` (also available per-table in `status.json`).
+  - Checkpoint mirror health: `deltaring_checkpoint_repairs_total`, `deltaring_checkpoint_mirror_lagging`, and `deltaring_checkpoint_mirror_write_errors_total`.
 - `GET /healthz` — Liveness probe (`200 OK` while process loop is healthy).
 - `GET /readyz` — Readiness probe (`200 OK` once initial bootstrap/snapshot reaches steady state).
 
 Configure `observability.webhook_url` with `webhook_dlq_threshold` and `webhook_lag_ms_threshold` for push alerts over HTTPS.
+
+> **Tip**: If `deltaring_checkpoint_repairs_total` increments after a restart, DeltaRing detected a corrupted or wiped local checkpoint file and automatically restored it from `state.checkpoint_mirror` (inspect local disk health promptly).
 
 ---
 

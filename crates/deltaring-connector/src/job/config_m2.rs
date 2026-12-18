@@ -15,9 +15,11 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray,
 };
 use deltaring_core::DeltaBatch;
+use deltaring_state::MirrorErrorPolicy;
 use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::RedactedString;
+use crate::job::endpoints_m2::S3EndpointSpec;
 use crate::model::{ConnectorError, TableId};
 use crate::new_column_guard::{lookup_table_config, NewColumnGuardConfig, NewColumnPolicy};
 
@@ -320,5 +322,63 @@ impl PrivacyJobConfig {
     pub fn rules_for_table(&self, table: &TableId) -> Option<&Vec<serde_json::Value>> {
         lookup_table_config(&self.rules, table)
             .or_else(|| self.rules.get("*"))
+    }
+}
+
+/// Optional S2 secondary checkpoint mirror (`state.checkpoint_mirror`) for read-repair & local-disk loss recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointMirrorConfig {
+    /// Local secondary-disk mirror directory (physical hosts without object storage).
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    /// Dedicated S3/MinIO object-store mirror endpoint.
+    #[serde(default)]
+    pub s3: Option<S3EndpointSpec>,
+    /// Reuse the job sink's S3 endpoint under `_deltaring_checkpoints/<job_name>`.
+    #[serde(default)]
+    pub use_sink_s3: bool,
+    /// Failure handling when mirror writes fail (`warn` default | `fail_closed`).
+    #[serde(default)]
+    pub on_mirror_error: MirrorErrorPolicy,
+}
+
+impl CheckpointMirrorConfig {
+    pub fn validate(&self) -> Result<(), ConnectorError> {
+        let count = usize::from(self.dir.is_some())
+            + usize::from(self.s3.is_some())
+            + usize::from(self.use_sink_s3);
+        if count == 0 {
+            return Err(ConnectorError::InvalidInput(
+                "state.checkpoint_mirror requires one of 'dir', 's3', or 'use_sink_s3: true'".into(),
+            ));
+        }
+        if count > 1 {
+            return Err(ConnectorError::InvalidInput(
+                "state.checkpoint_mirror 'dir', 's3', and 'use_sink_s3' are mutually exclusive".into(),
+            ));
+        }
+        if let Some(ref s3) = self.s3 {
+            s3.validate("state.checkpoint_mirror.s3")?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn push_mirror_secrets<'a>(
+    cfg: Option<&'a CheckpointMirrorConfig>,
+    out: &mut Vec<&'a str>,
+) {
+    if let Some(s3) = cfg.and_then(|m| m.s3.as_ref()) {
+        if let Some(ref sec) = s3.secret_key {
+            if !sec.as_str().is_empty() {
+                out.push(sec.as_str());
+            }
+        }
+        if let Some(ref tok) = s3.session_token {
+            if !tok.as_str().is_empty() {
+                out.push(tok.as_str());
+            }
+        }
     }
 }

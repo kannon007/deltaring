@@ -2,6 +2,23 @@
 
 All notable changes to DeltaRing are documented in this file.
 
+## [0.2.0] - 2026-12-18
+
+### Added
+- **7-Stage Microsecond Profiling (`S0`)**:
+  - Track `source_decode`, `voq_dequeue`, `ring_compute`, `lowering`, `fingerprint`, `sink_prepare`, and `commit_ack` microsecond timings per table in `status.json` and Prometheus `deltaring_stage_duration_microseconds_total` / `deltaring_stage_epochs_timed_total` (zero wall-clock reads inside `deltaring-ring`).
+- **Multi-Table Parallel Prepare, Group-Commit & Parallel Partition Encoding (`S1`)**:
+  - New `limits.table_parallelism` (`0` = auto `min(CPUs, 8)`, `1` = serial, `2..=64` = scoped sync thread pool) executing independent table stages in parallel with LPT dispatch while preserving canonical-order manifests and bit-identical Iron Ledgers (`5.00x` CPU / `6.13x` disk speedup on 8 workers).
+  - Atomic Group-Commit collapses `2 * M` serial `sync_manifest.json` fsyncs per round down to 2 atomic saves for both `TwoPhase` and `AtomicCas` / `IdempotentReplay` sinks with parallel `sink.commit_epoch`.
+  - Moved Iceberg Parquet/Avro encoding & uploads into `prepare_epoch` with zero-alloc partition grouping and parallel wide-table partition encoding (`4.13x` CPU / `3.13x` disk speedup on 8 partitions), and skipped redundant Arrow IPC payload hashing outside `IdempotentReplay + Upsert`.
+- **Self-Healing Mirrored Checkpoints (`S2`)**:
+  - New `CheckpointFs` abstraction (`LocalCheckpointFs`, `MirroredCheckpointFs`, `ObjectStoreCheckpointFs`) configured via `state.checkpoint_mirror` (`dir`, `s3`, or `use_sink_s3: true`, with `on_mirror_error: warn | fail_closed`).
+  - Dual-writes checkpoints and automatically read-repairs corrupted or wiped primary manifests/Parquet state from the mirror while failing closed if both copies are corrupt; exposes `deltaring_checkpoint_repairs_total`, `deltaring_checkpoint_mirror_lagging`, and `deltaring_checkpoint_mirror_write_errors_total`.
+- **Zero-Dependency Deterministic Simulation Testing (`S3`)**:
+  - New `s3_dst_simulation` suite (`DELTARING_DST_SEED` / `DELTARING_DST_SEEDS`) injecting out-of-order concurrent execution, disk bitflips/truncations/wipes/lost renames, mirror outages, CDC disconnects/rewinds, and `TwoPhase`/`AtomicCas` post-commit dropped ACKs across 200 seeds (600 fault runs, 100% bit-exact oracle match).
+- **32-Table Reproducible Benchmark Tracks (`benchmarks/`)**:
+  - Added `pg-to-iceberg-multi`, `pg-to-clickhouse-multi`, and fair `baseline-debezium-clickhouse-multi` (`tasks.max=4`) tracks (`--tracks multi --multi-tables 32`) to measure single-slot multi-table parallelism head-to-head.
+
 ## [0.1.1] - 2026-12-17
 
 ### Fixed

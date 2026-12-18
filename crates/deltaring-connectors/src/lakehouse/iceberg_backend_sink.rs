@@ -1,5 +1,10 @@
 //! Pure-Sync Iceberg v2 Transactional Sink over [`SyncObjectBackend`]
 //! (`deltaring-connectors::lakehouse::iceberg_backend_sink`).
+//!
+//! Performs all CPU-intensive keyed folding, Parquet/Avro encoding, and immutable data/delete/manifest
+//! uploads during `prepare_epoch` (parallelizable across tables in S1), leaving only the single
+//! atomic metadata CAS `put_if_absent` inside `commit_epoch` and cleaning up uncommitted staged
+//! files in `abort_by_label`.
 
 use arrow_array::RecordBatch;
 use deltaring_connector::{
@@ -10,6 +15,7 @@ use deltaring_connector::{
 use serde::{Deserialize, Serialize};
 
 use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
+use crate::lakehouse::iceberg_backend_stage::PreparedBackendOutcome;
 use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
 use crate::lakehouse::iceberg_tx_sink::{fold_ordered_keyed_ops, StagedIcebergOp};
@@ -27,7 +33,7 @@ pub struct SyncIcebergTransactionalSink {
     committed_at_ms: i64,
     committer: SyncIcebergV2Committer,
     staged: Vec<StagedIcebergOp>,
-    prepared: Option<(u64, Vec<StagedIcebergOp>)>,
+    prepared: Option<(u64, PreparedBackendOutcome)>,
 }
 
 impl SyncIcebergTransactionalSink {
@@ -108,8 +114,10 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
     }
 
     fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
+        if let Some((_, PreparedBackendOutcome::Staged(s))) = self.prepared.take() {
+            self.committer.abort_staged_backend(*s);
+        }
         self.staged.clear();
-        self.prepared = None;
         Ok(())
     }
 
@@ -136,8 +144,26 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
 
     fn prepare_epoch(&mut self, _: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
         let ops = std::mem::take(&mut self.staged);
-        let noop = ops.is_empty();
-        self.prepared = Some((epoch_id, ops));
+        let outcome = if ops.is_empty() {
+            PreparedBackendOutcome::Noop { version: self.committer.current_version() }
+        } else if ops.iter().any(|o| matches!(o, StagedIcebergOp::Upsert(_) | StagedIcebergOp::DeleteKeys(_))) {
+            let (ups, dels) = fold_ordered_keyed_ops(&ops, &self.pk_columns)?;
+            self.committer.prepare_equality_epoch(&IcebergEqualityCommitRequest {
+                epoch_id,
+                committed_at_ms: self.committed_at_ms,
+                upsert_batches: &ups,
+                delete_key_batches: &dels,
+                equality_columns: &self.pk_columns,
+            })?
+        } else {
+            let appends: Vec<RecordBatch> = ops
+                .into_iter()
+                .filter_map(|o| match o { StagedIcebergOp::Append(b) => Some(b), _ => None })
+                .collect();
+            self.committer.prepare_append_batches(epoch_id, self.committed_at_ms, &appends)?
+        };
+        let noop = matches!(outcome, PreparedBackendOutcome::Noop { .. });
+        self.prepared = Some((epoch_id, outcome));
         Ok(PreparedToken(
             serde_json::to_vec(&SyncIcebergToken { epoch_id, noop })
                 .map_err(|e| ConnectorError::Protocol(e.to_string()))?,
@@ -148,7 +174,9 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
         let t: SyncIcebergToken = serde_json::from_slice(&token.0)
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         if self.committer.find_epoch_snapshot(t.epoch_id).is_some() {
-            self.prepared = None;
+            if let Some((_, PreparedBackendOutcome::Staged(s))) = self.prepared.take() {
+                self.committer.abort_staged_backend(*s);
+            }
             return Ok(SinkReceipt {
                 sink_kind: "iceberg-v2",
                 epoch_or_version: self.committer.current_version(),
@@ -165,36 +193,40 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
                 skipped_duplicate: false,
             });
         }
-        let (_, ops) = self.prepared.take().ok_or_else(|| ConnectorError::Transport("missing staged epoch".into()))?;
-        let has_keyed = ops.iter().any(|o| matches!(o, StagedIcebergOp::Upsert(_) | StagedIcebergOp::DeleteKeys(_)));
-        if has_keyed {
-            let (ups, dels) = fold_ordered_keyed_ops(&ops, &self.pk_columns)?;
-            let (ver, rows, dup) = self.committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
-                epoch_id: t.epoch_id,
-                committed_at_ms: self.committed_at_ms,
-                upsert_batches: &ups,
-                delete_key_batches: &dels,
-                equality_columns: &self.pk_columns,
-            })?;
-            Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: ver, physical_rows_written: rows, skipped_duplicate: dup })
-        } else {
-            let appends: Vec<RecordBatch> = ops
-                .into_iter()
-                .filter_map(|o| match o { StagedIcebergOp::Append(b) => Some(b), _ => None })
-                .collect();
-            let rec = self.committer.commit_append_batches(t.epoch_id, self.committed_at_ms, &appends)?;
-            Ok(SinkReceipt {
+        let (_, outcome) = self
+            .prepared
+            .take()
+            .ok_or_else(|| ConnectorError::Transport("missing staged epoch".into()))?;
+        match outcome {
+            PreparedBackendOutcome::AlreadyCommitted { version } => Ok(SinkReceipt {
                 sink_kind: "iceberg-v2",
-                epoch_or_version: rec.metadata_version,
-                physical_rows_written: rec.added_records,
+                epoch_or_version: version,
+                physical_rows_written: 0,
+                skipped_duplicate: true,
+            }),
+            PreparedBackendOutcome::Noop { version } => Ok(SinkReceipt {
+                sink_kind: "iceberg-v2",
+                epoch_or_version: version,
+                physical_rows_written: 0,
                 skipped_duplicate: false,
-            })
+            }),
+            PreparedBackendOutcome::Staged(staged) => {
+                let rec = self.committer.commit_staged_backend(*staged)?;
+                Ok(SinkReceipt {
+                    sink_kind: "iceberg-v2",
+                    epoch_or_version: rec.metadata_version,
+                    physical_rows_written: rec.added_records,
+                    skipped_duplicate: false,
+                })
+            }
         }
     }
 
     fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.staged.clear();
-        self.prepared = None;
+        if let Some((_, PreparedBackendOutcome::Staged(s))) = self.prepared.take() {
+            self.committer.abort_staged_backend(*s);
+        }
         Ok(())
     }
 }

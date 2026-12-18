@@ -3,10 +3,12 @@
 //! Strictly isolated from `olap`, `postgres`, `kafka`, and `dialects`.
 
 pub mod avro_ocf;
+pub mod checkpoint_fs_obj;
 pub mod files_sink;
 pub mod files_source;
 pub mod iceberg_backend;
 pub mod iceberg_backend_sink;
+mod iceberg_backend_stage;
 pub mod iceberg_backend_source;
 pub mod iceberg_compact;
 mod iceberg_compact_commit;
@@ -33,6 +35,7 @@ pub use avro_ocf::{
     encode_manifest_list, ManifestDataFile, ManifestEntryRecord, ManifestListEntry,
     PartitionFieldSummary, AVRO_OCF_MAGIC, MANIFEST_ENTRY_AVRO_SCHEMA, MANIFEST_LIST_AVRO_SCHEMA,
 };
+pub use checkpoint_fs_obj::ObjectStoreCheckpointFs;
 pub use files_sink::{ObjectStoreFilesSink, ObjectStoreFilesSinkConfig};
 pub use files_source::{ObjectStoreFilesSource, ObjectStoreFilesSourceConfig};
 pub use iceberg_backend::{

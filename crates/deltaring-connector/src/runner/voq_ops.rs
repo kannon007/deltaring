@@ -11,7 +11,7 @@ use crate::model::{
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::pipeline_runner::{
-    align_sink_table_schema, commit_changelog_epoch_with_hooks, drain_pending_2pc_for_table,
+    align_sink_table_schema, commit_changelog_epoch_timed, drain_pending_2pc_for_table,
     SyncRunnerConfig,
 };
 use crate::runner::voq_driver::{MultiTableVoqDriver, VoqRoundReport};
@@ -268,7 +268,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let mode = override_mode.unwrap_or_else(|| entry.write_mode.clone());
         let stage = self.transforms.get_mut(source_table).map(|b| b.as_mut());
         let fp = self.fingerprints.get_mut(source_table);
-        let res = commit_changelog_epoch_with_hooks(
+        let res = commit_changelog_epoch_timed(
             &batches,
             &entry.sink_spec,
             &mut *entry.sink,
@@ -286,7 +286,11 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 self.voq.mark_table_committed(source_table, c);
             }
         }
-        res.map(|(_, dlqs)| dlqs)
+        res.map(|(_, dlqs, timing)| {
+            self.last_table_work_us.insert(source_table.clone(), timing.per_table_work_us());
+            self.stage_timings.record_table_epoch(&source_table.qualified_name(), &timing);
+            dlqs
+        })
     }
 
     /// Cleanly drains pending Window-2 and queued committed segments for `source_table` before

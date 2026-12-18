@@ -10,6 +10,7 @@ export default defineConfig({
     'PRODUCT_MATURITY_CHECKLIST.md',
     'REAL_INTEGRATION_TEST_PLAN.md',
     'REQUIREMENTS_AND_ROADMAP.md',
+    'S0_PROFILING_LEDGER.md',
     'SIDECAR_PROTOCOL.md',
   ],
 

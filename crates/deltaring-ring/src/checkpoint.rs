@@ -1,21 +1,23 @@
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use deltaring_core::{deterministic_hash64, CoreError, EpochIronLedger, DeltaBatch};
-use deltaring_state::FrozenGroupSnapshot;
+use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch, EpochIronLedger};
+use deltaring_state::{
+    CheckpointFs, CheckpointMirrorStats, FrozenGroupSnapshot, LocalCheckpointFs,
+};
 
 use crate::barriers::SchemaEvolutionAligner;
+use crate::checkpoint_gc::{archive_previous_manifest, validate_manifest_upgrade_compat};
 use crate::checkpoint_io::{
     count_verified_epoch_rows, export_all_committed_parquet, read_verified_file,
-    verify_epoch_files, write_file_atomic,
+    read_verified_manifest, verify_epoch_files, write_file_atomic,
 };
 pub use crate::checkpoint_manifest::{
     CheckpointManifest, EpochFileMeta, GroupCheckpointMeta, OperatorStateSchema,
     SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot, SkewHistoryEntry,
 };
-use crate::checkpoint_gc::{archive_previous_manifest, validate_manifest_upgrade_compat};
 use crate::executor::DeterministicRingRuntime;
 use crate::export::{
     export_batches_to_parquet, export_schema_to_parquet, import_schema_from_parquet,
@@ -24,6 +26,7 @@ use crate::export::{
 /// Atomic checkpoint persistence and staggered crash-recovery coordinator.
 pub struct CheckpointCoordinator {
     pub(crate) checkpoint_dir: PathBuf,
+    pub(crate) fs: Arc<dyn CheckpointFs>,
     pub(crate) manifest: CheckpointManifest,
     pub(crate) last_gc_error: Option<String>,
     pub(crate) retain_checkpoints: usize,
@@ -33,14 +36,31 @@ pub struct CheckpointCoordinator {
 
 impl CheckpointCoordinator {
     pub fn new(checkpoint_dir: impl Into<PathBuf>, pipeline_id: u32) -> Self {
+        let dir = checkpoint_dir.into();
+        let fs: Arc<dyn CheckpointFs> = Arc::new(LocalCheckpointFs::new(&dir));
         Self {
-            checkpoint_dir: checkpoint_dir.into(),
+            checkpoint_dir: dir,
+            fs,
             manifest: CheckpointManifest::empty(pipeline_id),
             last_gc_error: None,
             retain_checkpoints: 1,
             deferred_gc: false,
             pending_gc_paths: Vec::new(),
         }
+    }
+
+    /// Injects a custom [`CheckpointFs`] (e.g. `MirroredCheckpointFs`, object-store mirror, or DST virtual disk).
+    pub fn with_checkpoint_fs(mut self, fs: Arc<dyn CheckpointFs>) -> Self {
+        self.fs = fs;
+        self
+    }
+
+    pub fn checkpoint_fs(&self) -> &Arc<dyn CheckpointFs> {
+        &self.fs
+    }
+
+    pub fn mirror_stats(&self) -> CheckpointMirrorStats {
+        self.fs.mirror_stats()
     }
 
     pub fn last_gc_error(&self) -> Option<&str> {
@@ -55,32 +75,48 @@ impl CheckpointCoordinator {
         self.checkpoint_dir.join("manifest.json")
     }
 
-    /// Persists epoch sink/DLQ Parquet, ALL buffered frozen group Parquet snapshots, Mode-B
-    /// durability sync, complete schema history, and atomically renames `manifest.json.tmp` ->
-    /// `manifest.json`.
-    ///
-    /// Strictly after `manifest.json` is atomically durable, drains `runtime.snapshots`,
-    /// `runtime.barrier_meta`, `runtime.committed_batches`, and `runtime.aux_dlq_batches` and
-    /// garbage-collects all superseded group Parquet files from disk.
+    /// Loads & verifies `manifest.json` via [`CheckpointFs`] (`Ok(None)` if absent on primary & mirror).
+    pub fn load_verified_manifest(&self) -> Result<Option<CheckpointManifest>, CoreError> {
+        let exists = self
+            .fs
+            .exists("manifest.json")
+            .map_err(|e| CoreError::StateStore(format!("exists manifest.json: {e}")))?;
+        if !exists {
+            return Ok(None);
+        }
+        read_verified_manifest(self.fs.as_ref(), "manifest.json").map(Some)
+    }
+
     pub(crate) fn validate_commit_preconditions(
         &self,
         runtime: &DeterministicRingRuntime,
         epoch_id: u64,
     ) -> Result<(), CoreError> {
         if runtime.state_shards.has_unsealed_dirty_groups() {
-            return Err(CoreError::StateStore("cannot commit checkpoint with unsealed VNode migration; step EpochBarrier first".into()));
+            return Err(CoreError::StateStore(
+                "cannot commit checkpoint with unsealed VNode migration; step EpochBarrier first".into(),
+            ));
         }
         if runtime.has_unsealed_frames() {
-            return Err(CoreError::StateStore("cannot commit checkpoint with unsealed post-barrier frames".into()));
+            return Err(CoreError::StateStore(
+                "cannot commit checkpoint with unsealed post-barrier frames".into(),
+            ));
         }
         if epoch_id <= self.manifest.committed_epoch {
-            return Err(CoreError::StateStore(format!("non-monotonic checkpoint epoch {epoch_id} <= {}", self.manifest.committed_epoch)));
+            return Err(CoreError::StateStore(format!(
+                "non-monotonic checkpoint epoch {epoch_id} <= {}",
+                self.manifest.committed_epoch
+            )));
         }
         if runtime.last_sealed_epoch_id() != epoch_id {
-            return Err(CoreError::StateStore(format!("sealed_ledgers tail mismatch for epoch {epoch_id}")));
+            return Err(CoreError::StateStore(format!(
+                "sealed_ledgers tail mismatch for epoch {epoch_id}"
+            )));
         }
         if runtime.snapshots().last().filter(|s| s.epoch_id == epoch_id).is_none() {
-            return Err(CoreError::StateStore(format!("missing frozen snapshot for epoch {epoch_id}")));
+            return Err(CoreError::StateStore(format!(
+                "missing frozen snapshot for epoch {epoch_id}"
+            )));
         }
         Ok(())
     }
@@ -92,13 +128,12 @@ impl CheckpointCoordinator {
         source_cursor_bytes: Vec<u8>,
     ) -> Result<&CheckpointManifest, CoreError> {
         self.validate_commit_preconditions(runtime, epoch_id)?;
-
         let mut next_manifest = self.manifest.clone();
 
         if !runtime.committed_batches().is_empty() {
             let pq = export_batches_to_parquet(runtime.committed_batches())?;
             let rel = format!("committed/epoch_{epoch_id:08}.parquet");
-            write_file_atomic(&self.checkpoint_dir.join(&rel), &pq)?;
+            write_file_atomic(self.fs.as_ref(), &rel, &pq)?;
             next_manifest.committed_epoch_files.push(EpochFileMeta {
                 epoch_id,
                 parquet_file: rel,
@@ -109,7 +144,7 @@ impl CheckpointCoordinator {
         if !runtime.aux_dlq_batches().is_empty() {
             let pq = export_batches_to_parquet(runtime.aux_dlq_batches())?;
             let rel = format!("dlq/epoch_{epoch_id:08}.parquet");
-            write_file_atomic(&self.checkpoint_dir.join(&rel), &pq)?;
+            write_file_atomic(self.fs.as_ref(), &rel, &pq)?;
             next_manifest.dlq_epoch_files.push(EpochFileMeta {
                 epoch_id,
                 parquet_file: rel,
@@ -117,26 +152,16 @@ impl CheckpointCoordinator {
             });
         }
 
-        // Deduplicate all buffered snapshots, keeping the latest frozen snapshot per group_idx.
         let mut latest_by_group: BTreeMap<usize, &FrozenGroupSnapshot> = BTreeMap::new();
         for snap in runtime.snapshots() {
             if snap.epoch_id <= epoch_id {
                 latest_by_group.insert(snap.group_idx, snap);
             }
         }
-        let mut superseded_files: Vec<String> = Vec::new();
         for (group_idx, snap) in latest_by_group {
             let snap_pq = snap.to_parquet_bytes()?;
-            let snap_rel = format!(
-                "groups/group_{group_idx:02}_epoch_{:08}.parquet",
-                snap.epoch_id
-            );
-            write_file_atomic(&self.checkpoint_dir.join(&snap_rel), &snap_pq)?;
-            if let Some(old_meta) = next_manifest.groups[group_idx].as_ref() {
-                if old_meta.parquet_file != snap_rel {
-                    superseded_files.push(old_meta.parquet_file.clone());
-                }
-            }
+            let snap_rel = format!("groups/group_{group_idx:02}_epoch_{:08}.parquet", snap.epoch_id);
+            write_file_atomic(self.fs.as_ref(), &snap_rel, &snap_pq)?;
             let snap_wm = runtime
                 .barrier_meta()
                 .get(&snap.epoch_id)
@@ -165,25 +190,22 @@ impl CheckpointCoordinator {
         next_manifest.committed_epoch = epoch_id;
         next_manifest.watermark_ts = runtime.watermark_ts();
         next_manifest.source_cursor_bytes = source_cursor_bytes;
-        next_manifest.sealed_ledgers = runtime
-            .sealed_ledgers()
-            .iter()
-            .map(SerializableLedger::from)
-            .collect();
+        next_manifest.sealed_ledgers =
+            runtime.sealed_ledgers().iter().map(SerializableLedger::from).collect();
         next_manifest.cumulative_ledger = SerializableLedger::from(&runtime.cumulative_ledger());
         next_manifest.mode_b_epoch = mode_b_epoch;
         next_manifest.next_snapshot_group = runtime.state_shards.next_group();
         next_manifest.checksum_u64 = next_manifest.compute_checksum()?;
 
-        archive_previous_manifest(&self.checkpoint_dir, &self.manifest, self.retain_checkpoints)?;
+        archive_previous_manifest(self.fs.as_ref(), &self.manifest, self.retain_checkpoints)?;
+        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
         let manifest_bytes = serde_json::to_vec_pretty(&next_manifest)
             .map_err(|e| CoreError::StateStore(format!("serialize manifest.json: {e}")))?;
-        write_file_atomic(&self.manifest_path(), &manifest_bytes)?;
+        write_file_atomic(self.fs.as_ref(), "manifest.json", &manifest_bytes)?;
 
-        // Strictly AFTER atomic manifest.json rename succeeds: publish, drain RAM, GC obsolete files.
-        let _ = superseded_files;
         self.manifest = next_manifest;
         runtime.clear_after_checkpoint();
+        self.maybe_catchup_lagging_mirror(mirror_errs_before);
         self.finalize_post_publish_gc();
         Ok(&self.manifest)
     }
@@ -219,11 +241,7 @@ impl CheckpointCoordinator {
             }
         }
         let min_ep = next_manifest.min_group_epoch();
-        if let Some(pos) = next_manifest
-            .schema_history
-            .iter()
-            .rposition(|e| e.epoch_id <= min_ep)
-        {
+        if let Some(pos) = next_manifest.schema_history.iter().rposition(|e| e.epoch_id <= min_ep) {
             next_manifest.schema_history.drain(..pos);
         }
         Ok(())
@@ -244,10 +262,14 @@ impl CheckpointCoordinator {
             });
         }
         for (&ep, meta) in runtime.barrier_meta() {
-            if ep > epoch_id { break; }
+            if ep > epoch_id {
+                break;
+            }
             if let Some(ref snap) = meta.skew {
                 if next_manifest.skew_history.last().map(|e| e.epoch_id) != Some(ep) {
-                    next_manifest.skew_history.push(SkewHistoryEntry { epoch_id: ep, snapshot: snap.clone() });
+                    next_manifest
+                        .skew_history
+                        .push(SkewHistoryEntry { epoch_id: ep, snapshot: snap.clone() });
                 }
             }
         }
@@ -257,32 +279,25 @@ impl CheckpointCoordinator {
         }
     }
 
-    /// Exports all checksum-verified persisted committed Parquet files concatenated with any
-    /// unpersisted in-memory tail batches into unified deterministic Zstd Parquet bytes.
     pub fn export_all_committed_parquet(
         &self,
         unpersisted_tail: &[RecordBatch],
     ) -> Result<Vec<u8>, CoreError> {
         export_all_committed_parquet(
-            &self.checkpoint_dir,
+            self.fs.as_ref(),
             &self.manifest.committed_epoch_files,
             unpersisted_tail,
         )
     }
 
-    /// Returns the total checksum-verified DLQ row count across all persisted DLQ epoch files
-    /// (read from Parquet footer metadata in `O(1)`) plus any unpersisted in-memory tail batches.
     pub fn total_dlq_rows(&self, unpersisted_tail: &[RecordBatch]) -> Result<usize, CoreError> {
         count_verified_epoch_rows(
-            &self.checkpoint_dir,
+            self.fs.as_ref(),
             &self.manifest.dlq_epoch_files,
             unpersisted_tail,
         )
     }
 
-    /// Loads & verifies `manifest.json`, verifies persisted epoch Parquet checksums without
-    /// bloating RAM, restores all present group snapshots, prepares lockstep Mode-B staggered
-    /// catch-up, replays `(min_group_epoch + 1)..=committed_epoch`, and verifies convergence.
     pub fn recover_and_catch_up<F, I>(
         &mut self,
         runtime: &mut DeterministicRingRuntime,
@@ -292,14 +307,10 @@ impl CheckpointCoordinator {
         F: FnOnce(u64, u64) -> Result<I, CoreError>,
         I: IntoIterator<Item = DeltaBatch>,
     {
-        let raw = fs::read(self.manifest_path())
-            .map_err(|e| CoreError::StateStore(format!("read manifest.json: {e}")))?;
-        let manifest: CheckpointManifest = serde_json::from_slice(&raw)
-            .map_err(|e| CoreError::StateStore(format!("parse manifest.json: {e}")))?;
-        manifest.verify_checksum()?;
+        let manifest = read_verified_manifest(self.fs.as_ref(), "manifest.json")?;
         validate_manifest_upgrade_compat(&manifest, runtime)?;
-        verify_epoch_files(&self.checkpoint_dir, &manifest.committed_epoch_files)?;
-        verify_epoch_files(&self.checkpoint_dir, &manifest.dlq_epoch_files)?;
+        verify_epoch_files(self.fs.as_ref(), &manifest.committed_epoch_files)?;
+        verify_epoch_files(self.fs.as_ref(), &manifest.dlq_epoch_files)?;
 
         runtime.state_shards.clear();
         runtime.clear_after_checkpoint();
@@ -311,20 +322,14 @@ impl CheckpointCoordinator {
                 if meta.parquet_file.is_empty() {
                     continue;
                 }
-                let bytes =
-                    read_verified_file(&self.checkpoint_dir.join(&meta.parquet_file), meta.checksum_u64)?;
+                let bytes = read_verified_file(self.fs.as_ref(), &meta.parquet_file, meta.checksum_u64)?;
                 let snap = FrozenGroupSnapshot::from_parquet_bytes(&bytes)?;
                 runtime.state_shards.restore_group(&snap)?;
             }
-            runtime
-                .state_shards
-                .set_next_group(manifest.next_snapshot_group);
+            runtime.state_shards.set_next_group(manifest.next_snapshot_group);
 
-            let ledgers: Vec<EpochIronLedger> = manifest
-                .sealed_ledgers
-                .iter()
-                .map(EpochIronLedger::from)
-                .collect();
+            let ledgers: Vec<EpochIronLedger> =
+                manifest.sealed_ledgers.iter().map(EpochIronLedger::from).collect();
             if manifest.cumulative_ledger.epoch_id > 0 {
                 runtime.restore_ledgers_with_cumulative(
                     ledgers,
@@ -336,11 +341,7 @@ impl CheckpointCoordinator {
             }
 
             let min_ep = manifest.min_group_epoch();
-            if let Some(seed) = manifest
-                .schema_history
-                .iter()
-                .rfind(|e| e.epoch_id <= min_ep)
-            {
+            if let Some(seed) = manifest.schema_history.iter().rfind(|e| e.epoch_id <= min_ep) {
                 let schema = import_schema_from_parquet(&seed.schema_parquet_bytes)?;
                 runtime.schema_aligner = Some(SchemaEvolutionAligner::new(schema, seed.schema_ver)?);
             } else {

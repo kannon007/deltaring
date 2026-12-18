@@ -16,6 +16,7 @@ mod job_stream;
 mod job_stream_init;
 mod job_stream_ops;
 mod partial_fold;
+mod pipeline_prepare;
 mod pipeline_runner;
 mod reconcile;
 mod reconcile_repair;
@@ -31,9 +32,13 @@ mod shadow_sample;
 mod shadow_sink;
 mod snapshot_runner;
 mod split_pool;
+pub mod stage_timing;
+pub mod table_executor;
 mod voq_driver;
+mod voq_group_commit;
 mod voq_join_route;
 mod voq_ops;
+mod voq_parallel;
 
 pub use backfill_bg::{BackgroundBackfillManager, BackfillMsg};
 pub use checkpoint_gc::{AsyncCheckpointReaper, SyncManifestRetention};
@@ -66,9 +71,9 @@ pub use fingerprint_io::{
 };
 pub use job_runner::{JobConnectorHost, JobRunner};
 pub use pipeline_runner::{
-    align_sink_table_schema, commit_changelog_epoch, commit_changelog_epoch_with_hooks,
-    commit_changelog_epoch_with_stage, recover_table_crash_window, SyncFaultHook, SyncRunReport,
-    SyncRunnerConfig,
+    align_sink_table_schema, commit_changelog_epoch, commit_changelog_epoch_timed,
+    commit_changelog_epoch_with_hooks, commit_changelog_epoch_with_stage,
+    recover_table_crash_window, SyncFaultHook, SyncRunReport, SyncRunnerConfig,
 };
 pub use reconcile::{
     render_reconcile_csv, run_job_reconcile, ColumnChecksumDiff, ReconcileMode, ReconcileOptions,
@@ -103,5 +108,10 @@ pub use snapshot_runner::{
 };
 pub use split_pool::{
     run_parallel_split_pool, AdaptiveChunkController, CompletedSplit, TokenBucketLimiter,
+};
+pub use stage_timing::{PipelineStageTimings, StageTimingMicros};
+pub use table_executor::{
+    resolve_table_parallelism, InlineTableExecutor, ScopedThreadPoolExecutor,
+    SeededOrderTableExecutor, TableExecutorKind, TableWorkExecutor,
 };
 pub use voq_driver::{ManagedTableSink, MultiTableVoqDriver, VoqRoundReport};

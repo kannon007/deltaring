@@ -23,8 +23,8 @@ pub mod yaml_strict;
 
 pub use config_ext::{ObservabilityConfig, ReconcileConfig};
 pub use config_m2::{
-    JoinRouteConfig, PrivacyJobConfig, ResourceGuardConfig, StateRetentionConfig,
-    WasmV2ColumnConfig, WatermarkConfig,
+    CheckpointMirrorConfig, JoinRouteConfig, PrivacyJobConfig, ResourceGuardConfig,
+    StateRetentionConfig, WasmV2ColumnConfig, WatermarkConfig,
 };
 pub use config_m3::{CalloutDegradePolicySpec, CalloutOutputTypeSpec, CalloutTransformConfig};
 pub use diff::{diff_job_specs, parse_canonical_table_key, DiffEntry, DiffImpact, JobDiffReport, RingSnapshotCompat};

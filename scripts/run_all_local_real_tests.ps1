@@ -184,6 +184,8 @@ try {
 
     Write-Host "`n[ALL PASSED] All local real integration tests completed cleanly!" -ForegroundColor Green
 } finally {
-    Cleanup-EphemeralContainers
+    if (-not $SkipDocker) {
+        Cleanup-EphemeralContainers
+    }
     Pop-Location
 }

@@ -7,20 +7,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{
     AsyncCheckpointReaper, BatchTransformStage, ConnectorError, JobSpec, PrivacyJobConfig,
-    RingTransformStage, TableId, TableSpec, WasmTransformConfig, WasmV2ColumnConfig,
+    RingTransformStage, SinkConfig, TableId, TableSpec, WasmTransformConfig, WasmV2ColumnConfig,
 };
 use deltaring_plan::{
     PipelineAssembler, PipelineTopology, PrivacyColumnRule, PrivacyMaskCartridge,
     PrivacyMaskConfig,
 };
 use deltaring_ring::{CheckpointCoordinator, DeterministicRingRuntime, OperatorCartridge};
-use deltaring_state::FjallStateStore;
+use deltaring_state::{
+    CheckpointFs, FjallStateStore, LocalCheckpointFs, MirroredCheckpointFs,
+};
 use deltaring_wasm::{
     HotSwappableWasmCartridge, TrapPolicy, WasmArrowType, WasmColumnSpec, WasmHotSwapHandle,
     WasmRuntimeEngine, WasmSandboxConfig, DEFAULT_BASE_FUEL, DEFAULT_FUEL_PER_ROW,
@@ -216,8 +218,10 @@ pub(crate) fn build_routed_join_stage(
             retain.max(4),
         )?);
         runtime = runtime.with_mode_b(store);
+        let ckpt_fs = wrap_ring_checkpoint_fs(spec, &ring_dir, &format!("ring/t{sink_ord}"))?;
         Some(
             CheckpointCoordinator::new(&ring_dir, pipeline_id)
+                .with_checkpoint_fs(ckpt_fs)
                 .with_retain_checkpoints(retain)
                 .with_deferred_gc(true),
         )
@@ -267,4 +271,68 @@ fn compile_two_table_sql(
     Err(ConnectorError::InvalidInput(
         "join transform.sql requires deltaringd built with `--features sql-compiler`".into(),
     ))
+}
+
+/// Builds the optional S2 secondary [`CheckpointFs`] mirror (`dir`, explicit `s3`, or sink S3).
+pub(crate) fn open_job_checkpoint_mirror_fs(
+    spec: &JobSpec,
+    sub_prefix: &str,
+) -> Result<Option<Arc<dyn CheckpointFs>>, ConnectorError> {
+    let Some(ref m) = spec.state.checkpoint_mirror else {
+        return Ok(None);
+    };
+    if let Some(ref dir) = m.dir {
+        let target = if sub_prefix.is_empty() { dir.clone() } else { dir.join(sub_prefix) };
+        return Ok(Some(Arc::new(LocalCheckpointFs::new(target))));
+    }
+    let s3_spec = if let Some(ref s3) = m.s3 {
+        s3
+    } else if m.use_sink_s3 {
+        match &spec.sink {
+            SinkConfig::Iceberg { s3: Some(s3), .. } => s3,
+            SinkConfig::IcebergRest(c) => c.s3.as_ref().ok_or_else(|| {
+                ConnectorError::InvalidInput(
+                    "state.checkpoint_mirror.use_sink_s3 requires sink.s3 on iceberg_rest sink".into(),
+                )
+            })?,
+            SinkConfig::Files(c) => c.s3.as_ref().ok_or_else(|| {
+                ConnectorError::InvalidInput(
+                    "state.checkpoint_mirror.use_sink_s3 requires sink.s3 on files sink".into(),
+                )
+            })?,
+            _ => {
+                return Err(ConnectorError::InvalidInput(
+                    "state.checkpoint_mirror.use_sink_s3 requires an S3-backed iceberg/iceberg_rest/files sink".into(),
+                ));
+            }
+        }
+    } else {
+        return Ok(None);
+    };
+    let backend = deltaring_connectors::build_s3_backend(s3_spec)?;
+    let prefix = if sub_prefix.is_empty() {
+        format!("_deltaring_checkpoints/{}", spec.name)
+    } else {
+        format!("_deltaring_checkpoints/{}/{sub_prefix}", spec.name)
+    };
+    let obj_fs = deltaring_connectors::ObjectStoreCheckpointFs::new(backend, &prefix)?;
+    Ok(Some(Arc::new(obj_fs)))
+}
+
+/// Wraps local `ring_dir` with [`MirroredCheckpointFs`] when `state.checkpoint_mirror` is configured.
+pub(crate) fn wrap_ring_checkpoint_fs(
+    spec: &JobSpec,
+    ring_dir: &Path,
+    sub_prefix: &str,
+) -> Result<Arc<dyn CheckpointFs>, ConnectorError> {
+    let primary: Arc<dyn CheckpointFs> = Arc::new(LocalCheckpointFs::new(ring_dir));
+    if let Some(mirror) = open_job_checkpoint_mirror_fs(spec, sub_prefix)? {
+        let policy = spec
+            .state
+            .checkpoint_mirror
+            .as_ref()
+            .map_or_else(Default::default, |m| m.on_mirror_error);
+        return Ok(Arc::new(MirroredCheckpointFs::new(primary, mirror, policy)));
+    }
+    Ok(primary)
 }

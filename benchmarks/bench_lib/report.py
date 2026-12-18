@@ -129,9 +129,11 @@ def render_markdown_report(meta: dict[str, Any], payload: dict[str, Any]) -> str
         lines.append(f"### `{t['track']}`")
         lines.append("")
         lines.append(f"- **Sync Engine Containers**: `{', '.join(t.get('sync_containers', []))}`")
+        snap_rows_track = t.get("snapshot_rows", payload["snapshot_rows"])
+        tables_label = f" across `{t['tables_count']}` tables" if t.get("tables_count", 1) > 1 else ""
         lines.append(
-            f"- **Source PG Size**: `{_fmt_num(t.get('pg_table_mib'), ' MiB')}` "
-            f"(`{payload['snapshot_rows']:,}` snapshot rows, `{t.get('cdc_total_mutations', 0):,}` live CDC mutations)"
+            f"- **Source PG Size**: `{_fmt_num(t.get('pg_table_mib'), ' MiB')}`{tables_label} "
+            f"(`{snap_rows_track:,}` snapshot rows, `{t.get('cdc_total_mutations', 0):,}` live CDC mutations)"
         )
         lines.append(
             f"- **Snapshot**: `{_fmt_num(t.get('snapshot_s'), ' s')}` "

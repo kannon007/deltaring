@@ -51,6 +51,8 @@ pub(crate) fn sync_status_from_driver(
     status.quarantined_tables = driver.quarantined_table_ids().iter().map(TableId::qualified_name).collect();
     status.backfilling_tables = driver.backfilling_table_ids().iter().map(TableId::qualified_name).collect();
     status.iron_ledger = driver.iron_ledger().clone();
+    status.stage_timings = driver.stage_timings().clone();
+    status.checkpoint_mirror = driver.checkpoint_mirror_stats();
 }
 
 #[allow(clippy::too_many_arguments)]

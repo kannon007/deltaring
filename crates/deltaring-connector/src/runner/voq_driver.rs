@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use deltaring_state::StateStore;
@@ -24,13 +25,15 @@ use crate::runner::pipeline_runner::{
 };
 use crate::runner::retry::is_transient_error;
 use crate::runner::ring_stage::BatchTransformStage;
+use crate::runner::stage_timing::PipelineStageTimings;
+use crate::runner::table_executor::TableExecutorKind;
 use crate::runner::voq_join_route::RoutedSinkSlot;
 use crate::schema_planner::DropColumnPolicy;
 use crate::sink_api::{SinkSchemaAdmin, TransactionalTableSink};
 use crate::source_api::MultiplexedCdcStream;
 
-pub trait ManagedTableSink: SinkSchemaAdmin + TransactionalTableSink {}
-impl<T: SinkSchemaAdmin + TransactionalTableSink> ManagedTableSink for T {}
+pub trait ManagedTableSink: SinkSchemaAdmin + TransactionalTableSink + Send {}
+impl<T: SinkSchemaAdmin + TransactionalTableSink + Send> ManagedTableSink for T {}
 
 pub(crate) struct RegisteredTableEntry {
     pub(crate) table_ord: u32,
@@ -65,6 +68,9 @@ pub struct MultiTableVoqDriver<C: SyncCheckpointStore> {
     pub(crate) new_column_guard: NewColumnGuardConfig,
     pub(crate) route_to_table: BTreeMap<TableId, TableId>,
     pub(crate) routed_sinks: BTreeMap<TableId, RoutedSinkSlot>,
+    pub(crate) stage_timings: PipelineStageTimings,
+    pub(crate) last_table_work_us: BTreeMap<TableId, u64>,
+    pub(crate) table_executor: TableExecutorKind,
 }
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
@@ -101,7 +107,14 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             new_column_guard: NewColumnGuardConfig::default(),
             route_to_table: BTreeMap::new(),
             routed_sinks: BTreeMap::new(),
+            stage_timings: PipelineStageTimings::default(),
+            last_table_work_us: BTreeMap::new(),
+            table_executor: TableExecutorKind::default(),
         })
+    }
+
+    pub fn stage_timings(&self) -> &PipelineStageTimings {
+        &self.stage_timings
     }
 
     pub fn with_bubble_transient_disconnects(mut self, enabled: bool) -> Self {
@@ -235,6 +248,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     }
 
     pub(crate) fn flush_active_tables(&mut self, rep: &mut VoqRoundReport) -> Result<bool, ConnectorError> {
+        if self.table_executor.max_workers() > 1 {
+            return self.flush_active_tables_parallel(rep);
+        }
         let mut had_table_error = false;
         let table_ids = self.all_registered_source_tables();
         for tid in table_ids {
@@ -260,9 +276,13 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     .get(&tid)
                     .and_then(|en| self.ckpt.inflight_fence_for(en.sink.table_id()))
                     .and_then(|f| f.upper_cursor.clone());
-                let Some(seg) = self.voq.pop_next_segment_capped(&tid, cap_cur.as_ref()) else {
+                let t_deq = Instant::now();
+                let seg_opt = self.voq.pop_next_segment_capped(&tid, cap_cur.as_ref());
+                let deq_us = t_deq.elapsed().as_micros() as u64;
+                let Some(seg) = seg_opt else {
                     break;
                 };
+                self.stage_timings.record_voq_dequeue(Some(&tid.qualified_name()), deq_us);
                 let backup = seg.clone();
                 match self.execute_single_segment(&tid, seg) {
                     Ok((is_ddl, dlqs)) => {
@@ -304,6 +324,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     ) -> Result<VoqRoundReport, ConnectorError> {
         let mut rep = VoqRoundReport::default();
         if !self.voq.has_pending_spilled_commits() {
+            let t_src = Instant::now();
             for _ in 0..max_events.max(1) {
                 let Some(ev) = cdc.next_event()? else { break };
                 self.voq.ingest_event(ev)?;
@@ -312,12 +333,17 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     break;
                 }
             }
+            if rep.cdc_events_ingested > 0 {
+                self.stage_timings.record_source_decode(t_src.elapsed().as_micros() as u64);
+            }
         }
 
         let mut had_error = self.flush_active_tables(&mut rep)?;
         let chunk_budget = self.voq.config.max_txn_mem_bytes.max(1);
         while !had_error && self.voq.has_pending_spilled_commits() {
+            let t_pump = Instant::now();
             let pumped = self.voq.pump_spilled_commits(chunk_budget)?;
+            self.stage_timings.record_voq_dequeue(None, t_pump.elapsed().as_micros() as u64);
             had_error = self.flush_active_tables(&mut rep)?;
             if pumped == 0 && !self.voq.has_pending_spilled_commits() {
                 break;
@@ -356,9 +382,11 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 rep.acked_global_cursor = self.ckpt.state.global_min_cursor.clone();
             } else {
                 if self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur) {
+                    let t_ack = Instant::now();
                     self.ckpt.state.global_min_cursor = Some(min_cur.clone());
                     self.ckpt_store.save(&self.ckpt)?;
                     cdc.ack_cursor(&min_cur)?;
+                    self.stage_timings.record_global_commit_ack(t_ack.elapsed().as_micros() as u64);
                 }
                 rep.acked_global_cursor = Some(min_cur);
             }

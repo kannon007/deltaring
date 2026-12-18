@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use deltaring_core::{deterministic_hash64, DlqErrorCode};
-use deltaring_state::write_file_atomic;
+use deltaring_state::{CheckpointFs, CheckpointMirrorStats, LocalCheckpointFs};
 use serde::{Deserialize, Serialize};
 
 use crate::lowering::LoweringLedger;
@@ -209,11 +209,16 @@ pub trait SyncCheckpointStore {
         self.persist_dlq_batches(pipeline_id, table_ord, epoch_id, &plain)?;
         Ok(0)
     }
+
+    fn mirror_stats(&self) -> CheckpointMirrorStats {
+        CheckpointMirrorStats::default()
+    }
 }
 
 /// Crash-atomic filesystem checkpoint store (`.tmp` write -> `sync_all` -> `rename` -> dir `fsync`).
 pub struct FsSyncCheckpointStore {
     dir: PathBuf,
+    fs: Arc<dyn CheckpointFs>,
     dlq_dir: PathBuf,
     manifest_path: PathBuf,
     max_dlq_bytes: u64,
@@ -227,10 +232,12 @@ impl FsSyncCheckpointStore {
     pub fn new(dir: impl AsRef<Path>) -> Result<Self, ConnectorError> {
         let dir_path = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir_path)?;
+        let fs_impl: Arc<dyn CheckpointFs> = Arc::new(LocalCheckpointFs::new(&dir_path));
         Ok(Self {
             manifest_path: dir_path.join("sync_manifest.json"),
             dlq_dir: dir_path.join("dlq"),
             dir: dir_path,
+            fs: fs_impl,
             max_dlq_bytes: 256 * 1024 * 1024,
             secrets: Vec::new(),
             retain_checkpoints: 1,
@@ -239,31 +246,14 @@ impl FsSyncCheckpointStore {
         })
     }
 
-    pub fn with_retain_checkpoints(mut self, retain_checkpoints: usize) -> Self {
-        self.retain_checkpoints = retain_checkpoints.clamp(1, 64);
-        self
-    }
-
-    pub fn with_reaper(mut self, reaper: Arc<AsyncCheckpointReaper>) -> Self {
-        self.reaper = Some(reaper);
-        self
-    }
-
-    pub fn with_dlq_dir(mut self, dlq_dir: impl Into<PathBuf>) -> Self {
-        self.dlq_dir = dlq_dir.into();
-        self
-    }
-
-    pub fn with_max_dlq_bytes(mut self, max_dlq_bytes: u64) -> Self {
-        self.max_dlq_bytes = max_dlq_bytes.max(4096);
-        self
-    }
-
-    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self {
-        self.secrets = secrets;
-        self
-    }
-
+    pub fn with_checkpoint_fs(mut self, fs_impl: Arc<dyn CheckpointFs>) -> Self { self.fs = fs_impl; self }
+    pub fn checkpoint_fs(&self) -> &Arc<dyn CheckpointFs> { &self.fs }
+    pub fn mirror_stats(&self) -> CheckpointMirrorStats { self.fs.mirror_stats() }
+    pub fn with_retain_checkpoints(mut self, r: usize) -> Self { self.retain_checkpoints = r.clamp(1, 64); self }
+    pub fn with_reaper(mut self, reaper: Arc<AsyncCheckpointReaper>) -> Self { self.reaper = Some(reaper); self }
+    pub fn with_dlq_dir(mut self, dlq_dir: impl Into<PathBuf>) -> Self { self.dlq_dir = dlq_dir.into(); self }
+    pub fn with_max_dlq_bytes(mut self, bytes: u64) -> Self { self.max_dlq_bytes = bytes.max(4096); self }
+    pub fn with_secrets(mut self, secrets: Vec<String>) -> Self { self.secrets = secrets; self }
     pub fn dir(&self) -> &Path { &self.dir }
     pub fn dlq_dir(&self) -> &Path { &self.dlq_dir }
     pub fn manifest_path(&self) -> &Path { &self.manifest_path }
@@ -271,10 +261,13 @@ impl FsSyncCheckpointStore {
 
 impl SyncCheckpointStore for FsSyncCheckpointStore {
     fn load(&self) -> Result<Option<PersistedSyncCheckpoint>, ConnectorError> {
-        if !self.manifest_path.exists() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&self.manifest_path)?;
+        if !self.fs.exists("sync_manifest.json")? { return Ok(None); }
+        let bytes = self.fs.read_latest_verified("sync_manifest.json", &|raw| {
+            let ckpt: PersistedSyncCheckpoint = serde_json::from_slice(raw)
+                .map_err(|e| format!("corrupt sync_manifest.json: {e}"))?;
+            ckpt.verify_checksum().map_err(|e| e.to_string())?;
+            Ok(ckpt.committed_epoch)
+        }).map_err(|e| ConnectorError::Protocol(format!("load sync_manifest.json: {e}")))?;
         let ckpt: PersistedSyncCheckpoint = serde_json::from_slice(&bytes)
             .map_err(|e| ConnectorError::Protocol(format!("corrupt sync_manifest.json: {e}")))?;
         ckpt.verify_checksum()?;
@@ -282,31 +275,31 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
     }
 
     fn save(&mut self, ckpt: &PersistedSyncCheckpoint) -> Result<(), ConnectorError> {
-        if self.retain_checkpoints > 1 && self.manifest_path.is_file() {
-            let prev_ep = self.last_saved_epoch.unwrap_or_else(|| {
-                fs::read(&self.manifest_path)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<PersistedSyncCheckpoint>(&b).ok())
-                    .map_or(0, |c| c.committed_epoch)
-            });
-            SyncManifestRetention::archive_current_before_save(
-                &self.dir,
-                prev_ep,
-                self.retain_checkpoints,
-            )?;
+        if self.retain_checkpoints > 1 && self.fs.exists("sync_manifest.json")? {
+            if let Ok(prev_bytes) = self.fs.read("sync_manifest.json") {
+                let prev_ep = self.last_saved_epoch.unwrap_or_else(|| {
+                    serde_json::from_slice::<PersistedSyncCheckpoint>(&prev_bytes).ok().map_or(0, |c| c.committed_epoch)
+                });
+                if !self.fs.is_mirrored() {
+                    SyncManifestRetention::archive_current_before_save(&self.dir, prev_ep, self.retain_checkpoints)?;
+                } else {
+                    let hist_rel = format!("history/sync_manifest_e{prev_ep:08}.json");
+                    if !self.fs.exists(&hist_rel).unwrap_or(false) { let _ = self.fs.write_atomic(&hist_rel, &prev_bytes); }
+                }
+            }
         }
         let mut sealed = ckpt.clone();
         sealed.seal_checksum()?;
-        let bytes = serde_json::to_vec_pretty(&sealed)
-            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        write_file_atomic(&self.manifest_path, &bytes)?;
+        let bytes = serde_json::to_vec_pretty(&sealed).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
+        self.fs.write_atomic("sync_manifest.json", &bytes)?;
         self.last_saved_epoch = Some(sealed.committed_epoch);
-        if self.retain_checkpoints > 1 {
-            SyncManifestRetention::prune_after_save(
-                &self.dir,
-                self.retain_checkpoints,
-                self.reaper.as_deref(),
-            );
+        let st = self.fs.mirror_stats();
+        if st.mirror_lagging && st.mirror_write_errors_total == mirror_errs_before {
+            let _ = self.fs.catchup_mirror(&["sync_manifest.json".to_string()]);
+        }
+        if self.retain_checkpoints > 1 && !self.fs.is_mirrored() {
+            SyncManifestRetention::prune_after_save(&self.dir, self.retain_checkpoints, self.reaper.as_deref());
         }
         Ok(())
     }
@@ -345,6 +338,10 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
             self.max_dlq_bytes,
             &secret_refs,
         )
+    }
+
+    fn mirror_stats(&self) -> CheckpointMirrorStats {
+        self.fs.mirror_stats()
     }
 }
 

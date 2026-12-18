@@ -10,7 +10,7 @@ use std::sync::{Arc, RwLock};
 use arrow_schema::SchemaRef;
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, FrameEnvelope, FrameKind};
 use deltaring_ring::{
-    CheckpointCoordinator, CheckpointManifest, DeterministicRingRuntime, StagedRingEpoch,
+    CheckpointCoordinator, DeterministicRingRuntime, StagedRingEpoch,
 };
 
 use crate::job::config_m2::WatermarkConfig;
@@ -149,15 +149,7 @@ impl BatchTransformStage for RingTransformStage {
 
     fn checkpoint_committed_epoch(&self) -> Result<u64, ConnectorError> {
         let Some(ref coord) = self.checkpoint_coord else { return Ok(0); };
-        let path = coord.manifest_path();
-        if !path.exists() {
-            return Ok(0);
-        }
-        let raw = fs::read(&path)?;
-        let manifest: CheckpointManifest = serde_json::from_slice(&raw)
-            .map_err(|e| ConnectorError::Protocol(format!("parse ring manifest: {e}")))?;
-        manifest.verify_checksum()?;
-        Ok(manifest.committed_epoch)
+        Ok(coord.load_verified_manifest()?.map_or(0, |m| m.committed_epoch))
     }
 
     fn current_watermark_ts(&self) -> i64 {
@@ -333,14 +325,16 @@ impl BatchTransformStage for RingTransformStage {
     }
 
     fn abort_staged_epoch(&mut self, staged: StagedRingEpoch) -> Result<(), ConnectorError> {
-        match fs::remove_file(&staged.staged_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(ConnectorError::Io(e)),
-        }
         if let Some(ref mut coord) = self.checkpoint_coord {
+            coord.abort_staged_manifest(&staged)?;
             let ring_ep = coord.manifest().committed_epoch;
             let _ = coord.reconcile_staged_on_startup(&mut self.runtime, ring_ep)?;
+        } else {
+            match fs::remove_file(&staged.staged_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(ConnectorError::Io(e)),
+            }
         }
         Ok(())
     }
@@ -363,6 +357,9 @@ impl BatchTransformStage for RingTransformStage {
 
     fn wasm_generation(&self) -> u64 { self.wasm_generation }
     fn is_stateful(&self) -> bool { self.is_stateful }
+    fn mirror_stats(&self) -> deltaring_state::CheckpointMirrorStats {
+        self.checkpoint_coord.as_ref().map_or_else(Default::default, CheckpointCoordinator::mirror_stats)
+    }
 
     fn register_fail_closed_mask_columns(&mut self, cols: &[String]) -> Result<(), ConnectorError> {
         if cols.is_empty() { return Ok(()); }

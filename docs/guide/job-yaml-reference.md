@@ -147,9 +147,13 @@ state:
   retention:
     retain_checkpoints: 3                             # 1..=64
     gc_orphan_staging_tables: true                    # Cleans orphan PG UNLOGGED staging tables
+  checkpoint_mirror:                                  # Optional: secondary disk or S3 mirror for read-repair
+    use_sink_s3: true                                 # Choose one of: dir | s3 | use_sink_s3: true
+    on_mirror_error: warn                             # warn (default, non-blocking) | fail_closed
 
 limits:
   snapshot_parallelism: 4                             # 1..=64 (default 1)
+  table_parallelism: 0                                # 0 = auto min(CPUs, 8), 1 = serial, 2..=64 = parallel workers
   split_target_rows: 10000                            # Default: 10000
   max_rows_per_sec: 100000                            # Optional source protection throttle
   max_bytes_per_sec: 52428800                         # Optional source protection throttle

@@ -19,8 +19,8 @@ deltaring/
 │   └── deltaring_plan.proto        # 物理拓扑 PipelineTopology 与 b"DRJ1" CompiledJob 协议
 ├── crates/
 │   ├── deltaring-core/             # [L0 原语层] 64B FrameEnvelope、DeltaBatch、StringView 归一、DeterministicHasher64、Z-Weight 抵消、五项守恒账本、1-bit DLQ
-│   ├── deltaring-state/            # [L1 状态层] VNodePagedColumn<T>、fs_atomic(原子写+Unix父目录fsync)、RawTable+FreeList、ROF预取(prefetch.rs)、
-│   │                               #             bloom、EpochOverlayStore<B>、FjallStateStore(含 PART_SCRATCH 无缓冲溢写)、SlateDbStateStore、snapshot_restore
+│   ├── deltaring-state/            # [L1 状态层] VNodePagedColumn<T>、fs_atomic(原子写+Unix父目录fsync)、checkpoint_fs + checkpoint_mirror(本地/对象存储双写与读修复)、
+│   │                               #             RawTable+FreeList、ROF预取(prefetch.rs)、bloom、EpochOverlayStore<B>、FjallStateStore(含 PART_SCRATCH 无缓冲溢写)、SlateDbStateStore、snapshot_restore
 │   ├── deltaring-ring/             # [L1 调度层] rtrb SPSC、纯同步绑核执行器(受检排空+256条账本封顶)、checkpoint_staged(两步暂存发布)、checkpoint_gc、
 │   │                               #             ALP/ByteStreamSplit 导出、75%/88% 背压、skew_combiner
 │   ├── deltaring-plan/             # [L2 编译层] ANSI SELECT 有状态 SQL 编译器(INNER/LEFT/AS OF/TUMBLE/HOP/ROW_NUMBER + DlqSafeExpr)、Protobuf 装配、
@@ -28,11 +28,13 @@ deltaring/
 │   ├── deltaring-wasm/             # [L2 沙箱层] Wasmtime 5ms 热挂载宿主：ffi_guard.rs(<=150 行唯一 unsafe) + #![forbid(unsafe_code)] 的 ABI v1/v2(多列+每瓦片 reset_arena)
 │   ├── deltaring-connector/        # [L2 连接器底座] 零具体数据库协议：model/cursor/source_api/sink_api、VoqCoordinator(PART_SCRATCH+因果FIFO)、lowering(+lowering_compact)、
 │   │                               #                 fingerprint(65,536桶位掩码快路径)、schema_planner + new_column_guard(C2)、dblog/、bridges/(ADBC隔离+Sidecar)、
-│   │                               #                 job/(yaml-rust2严格YAML1.2 + TlsConfigSpec + 共享ureq连接池http_agent + 脱敏 + status.json)、runner/
+│   │                               #                 job/(yaml-rust2严格YAML1.2 + TlsConfigSpec + 共享ureq连接池http_agent + 脱敏 + status.json)、
+│   │                               #                 runner/(stage_timing七段计时 + table_executor/voq_parallel按表并行池 + pipeline_prepare + checkpoint_store)
 │   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离：tls_transport(rustls+64KiB BufReader)、硬件加速 auth_crypto/scram、http_sync/http_callout(ureq)、
 │   │                               #                 formats/(5类流编解码)、postgres/(TLS+列式解码+pgoutput v2+COPY BINARY 2PC)、mysql/(TLS+GTID/Zstd/XA)、
-│   │                               #                 kafka/(纯Rust线协议+TLS+SASL+压缩+事务)、lakehouse/(Iceberg v2/REST/HTTPS S3并发上传/隐藏分区/C4合并)、
-│   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(合批ArrowStream+CollapsingMergeTree)、dialects/(Oracle/MSSQL)
+│   │                               #                 kafka/(纯Rust线协议+TLS+SASL+压缩+事务)、lakehouse/(Iceberg v2 prepare阶段并发编码上传/REST/HTTPS S3/隐藏分区/C4合并/checkpoint_fs_obj)、
+│   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(合批ArrowStream+CollapsingMergeTree)、dialects/(Oracle/MSSQL)、
+│   │                               #                 tests/{s3_dst_simulation.rs,dst/}(S3 确定性故障注入仿真套件)
 │   └── deltaring-gateway/          # [L2 外呼内核层] 专注 async_batch/(3-Pass微批执行器+L0录播缓存+预算封顶；已彻底删除 pgwire_srv 与 flight_mesh 死代码)
 ├── bins/
 │   ├── deltaringd/                 # [L3 单作业执行器] `deltaringd run <job.yaml|job.pb>`（全功能默认+Linux jemalloc；--no-default-features --features wasm-jit,callout 零 tokio）

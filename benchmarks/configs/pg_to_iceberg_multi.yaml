@@ -1,0 +1,51 @@
+# Benchmark Job: PostgreSQL 16 (32-Table Logical CDC) -> Apache Iceberg v2 (S1 Parallel Prepare + Group-Commit).
+# Used by benchmarks/run_bench.py (--tracks pg-to-iceberg-multi) to showcase multi-table parallelism over 1 PG slot.
+version: 1
+name: bench_pg_to_iceberg_multi
+pipeline_id: 303
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: postgres
+  port: 5432
+  user: postgres
+  database: postgres
+  slot_name: deltaring_bench_iceberg_multi_slot
+  publication: deltaring_bench_pub
+  create_slot: true
+  streaming_v2: true
+  tls:
+    mode: disable
+
+tables:
+  include:
+    - public.bench_orders_*
+
+sink:
+  kind: iceberg
+  path: /var/lib/deltaring/warehouse
+  target_namespace: bench_lake_multi
+
+compact:
+  target_file_mb: 128
+  small_file_mb: 64
+  min_input_files: 2
+  keep_snapshots: 5
+  gc_orphans: true
+  orphan_min_age_ms: 1
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt
+  checkpoint_interval_ms: 500
+  poll_interval_ms: 25
+
+limits:
+  snapshot_parallelism: 4
+  table_parallelism: 0
+  split_target_rows: 16384
+  max_events_per_round: 4096
+
+observability:
+  metrics_bind: "0.0.0.0:9103"

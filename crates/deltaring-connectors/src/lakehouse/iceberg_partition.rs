@@ -326,32 +326,50 @@ pub fn format_partition_dir(vals: &[PartitionValue], fields: &[IcebergPartitionF
     fields.iter().zip(vals).map(|(f, v)| format!("{}={}", f.name, v.format_dir_value(f.transform))).collect::<Vec<_>>().join("/")
 }
 
-pub fn split_batch_by_partition(
+pub(crate) type PartitionIndexGroup = (Vec<PartitionValue>, String, Vec<u32>);
+
+pub(crate) fn group_partition_indices(
     batch: &RecordBatch,
     fields: &[IcebergPartitionField],
-) -> Result<Vec<(Vec<PartitionValue>, String, RecordBatch)>, LakehouseError> {
-    if fields.is_empty() {
-        return Ok(vec![(Vec::new(), String::new(), batch.clone())]);
-    }
+) -> Result<Vec<PartitionIndexGroup>, LakehouseError> {
     let col_idx: Vec<usize> = fields
         .iter()
         .map(|f| batch.schema().index_of(&f.source_name).map_err(|_| LakehouseError::InvalidInput(format!("partition column '{}' missing", f.source_name))))
         .collect::<Result<_, _>>()?;
+    if fields.len() == 1 {
+        let col = batch.column(col_idx[0]).as_ref();
+        let tf = fields[0].transform;
+        let mut g1: BTreeMap<PartitionValue, Vec<u32>> = BTreeMap::new();
+        if tf == PartitionTransform::Identity {
+            if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
+                for r in 0..batch.num_rows() {
+                    let v = if a.is_null(r) { PartitionValue::Null } else { PartitionValue::Long(a.value(r)) };
+                    g1.entry(v).or_default().push(r as u32);
+                }
+                return Ok(g1.into_iter().map(|(v, idxs)| { let t = vec![v]; let d = format_partition_dir(&t, fields); (t, d, idxs) }).collect());
+            }
+        }
+        for r in 0..batch.num_rows() { g1.entry(eval_partition_value(col, r, tf)?).or_default().push(r as u32); }
+        return Ok(g1.into_iter().map(|(v, idxs)| { let t = vec![v]; let d = format_partition_dir(&t, fields); (t, d, idxs) }).collect());
+    }
     let mut groups: BTreeMap<Vec<PartitionValue>, Vec<u32>> = BTreeMap::new();
     for r in 0..batch.num_rows() {
         let mut tuple = Vec::with_capacity(fields.len());
-        for (&ci, pf) in col_idx.iter().zip(fields) {
-            tuple.push(eval_partition_value(batch.column(ci).as_ref(), r, pf.transform)?);
-        }
+        for (&ci, pf) in col_idx.iter().zip(fields) { tuple.push(eval_partition_value(batch.column(ci).as_ref(), r, pf.transform)?); }
         groups.entry(tuple).or_default().push(r as u32);
     }
-    let mut out = Vec::with_capacity(groups.len());
-    for (tuple, idxs) in groups {
-        let sub = take_record_batch(batch, &UInt32Array::from(idxs))?;
-        let dir = format_partition_dir(&tuple, fields);
-        out.push((tuple, dir, sub));
-    }
-    Ok(out)
+    Ok(groups.into_iter().map(|(t, idxs)| { let d = format_partition_dir(&t, fields); (t, d, idxs) }).collect())
+}
+
+pub fn split_batch_by_partition(
+    batch: &RecordBatch,
+    fields: &[IcebergPartitionField],
+) -> Result<Vec<(Vec<PartitionValue>, String, RecordBatch)>, LakehouseError> {
+    if fields.is_empty() { return Ok(vec![(Vec::new(), String::new(), batch.clone())]); }
+    group_partition_indices(batch, fields)?
+        .into_iter()
+        .map(|(t, d, idxs)| Ok((t, d, take_record_batch(batch, &UInt32Array::from(idxs))?)))
+        .collect()
 }
 
 pub fn compute_partition_summaries(tuples: &[Vec<PartitionValue>], fields: &[IcebergPartitionField]) -> Vec<PartitionFieldSummary> {

@@ -69,14 +69,19 @@ deltaring shadow-diff --baseline orders_v1.yaml --candidate orders_v2.yaml --fai
 
 ---
 
-## 3. 监控指标与告警
+## 3. 监控指标、分段耗时与检查点镜像告警
 
 配置 `observability.metrics_bind`（如 `"127.0.0.1:9101"`）后，进程内置零 `tokio` 同步 HTTP 端点：
-- `GET /metrics`：Prometheus 文本指标（已提交行数、死信行数、复制延迟、检查点轮次、进程 RSS）。
+- `GET /metrics`：Prometheus 文本指标：
+  - 核心吞吐与健康：`deltaring_sink_committed_rows_total`、`deltaring_aux_dlq_rows_total`、`deltaring_event_lag_ms`、`deltaring_committed_epoch`、`deltaring_process_rss_bytes`。
+  - 7 段微秒耗时：`deltaring_stage_duration_microseconds_total{stage="source_decode|voq_dequeue|ring_compute|lowering|fingerprint|sink_prepare|commit_ack"}` 与 `deltaring_stage_epochs_timed_total`（`status.json` 同步输出按表明细）。
+  - 检查点镜像状态：`deltaring_checkpoint_repairs_total`（自动修复次数）、`deltaring_checkpoint_mirror_lagging`（副盘落后标志）与 `deltaring_checkpoint_mirror_write_errors_total`。
 - `GET /healthz`：存活探针（主循环正常时返回 `200 OK`）。
 - `GET /readyz`：就绪探针（完成初始化/快照后返回 `200 OK`）。
 
 配置 `observability.webhook_url` 与 `webhook_dlq_threshold`、`webhook_lag_ms_threshold` 可在异常时推送 HTTPS 告警。
+
+> **运维提示**：若重启后 `deltaring_checkpoint_repairs_total` 增长，说明本地主盘检查点出现损坏或丢失，DeltaRing 已自动从 `state.checkpoint_mirror` 校验拉回并修复，建议及时排查本地磁盘健康状态。
 
 ---
 

@@ -11,7 +11,7 @@ use deltaring_core::{DeltaBatch, DeterministicHasher64, FrameEnvelope};
 
 use crate::lowering::{lower_epoch_batches_with_kinds, LoweredEpochOutput};
 use crate::model::{
-    extract_logical_type, ChangelogBatch, ConnectorError, LogicalType, ReadMode,
+    extract_logical_type, ChangelogBatch, CommitGuarantee, ConnectorError, LogicalType, ReadMode,
     SinkCapabilities, SourceCapabilities, TableId, TableSpec, WriteMode,
 };
 use crate::runner::checkpoint_store::SyncIronLedger;
@@ -102,9 +102,7 @@ pub(crate) fn hash_record_batches(batches: &[&RecordBatch]) -> Result<u64, Conne
     let mut hasher = DeterministicHasher64::new();
     for b in batches {
         let mut w = StreamWriter::try_new(&mut hasher, b.schema().as_ref())?;
-        if b.num_rows() > 0 {
-            w.write(b)?;
-        }
+        if b.num_rows() > 0 { w.write(b)?; }
         w.finish()?;
     }
     Ok(hasher.finish())
@@ -114,15 +112,9 @@ pub(crate) fn hash_lowered_output(lowered: &LoweredEpochOutput) -> Result<u64, C
     let mut refs: Vec<&RecordBatch> = Vec::new();
     refs.extend(lowered.ordered_op_batches.iter());
     refs.extend(lowered.append_batches.iter());
-    if let Some(ref b) = lowered.delete_key_batch {
-        refs.push(b);
-    }
-    if let Some(ref b) = lowered.delete_exact_batch {
-        refs.push(b);
-    }
-    if let Some(ref b) = lowered.upsert_batch {
-        refs.push(b);
-    }
+    if let Some(ref b) = lowered.delete_key_batch { refs.push(b); }
+    if let Some(ref b) = lowered.delete_exact_batch { refs.push(b); }
+    if let Some(ref b) = lowered.upsert_batch { refs.push(b); }
     hash_record_batches(&refs)
 }
 
@@ -130,32 +122,16 @@ pub(crate) fn rebind_strict_schema_if_clean(
     batch: &RecordBatch,
     strict_schema: &SchemaRef,
 ) -> Result<RecordBatch, ConnectorError> {
-    if batch.schema().as_ref() == strict_schema.as_ref() {
-        return Ok(batch.clone());
-    }
-    let has_nn_null = strict_schema
-        .fields()
-        .iter()
-        .enumerate()
+    if batch.schema().as_ref() == strict_schema.as_ref() { return Ok(batch.clone()); }
+    let has_nn_null = strict_schema.fields().iter().enumerate()
         .any(|(i, f)| !f.is_nullable() && batch.column(i).null_count() > 0);
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(strict_schema.fields().len());
     let mut target_fields: Vec<Field> = Vec::with_capacity(strict_schema.fields().len());
     for (i, sf) in strict_schema.fields().iter().enumerate() {
         let col = batch.column(i);
-        let casted = if col.data_type() != sf.data_type() {
-            cast(col.as_ref(), sf.data_type())?
-        } else {
-            Arc::clone(col)
-        };
-        let nullable = if has_nn_null {
-            sf.is_nullable() || casted.null_count() > 0
-        } else {
-            sf.is_nullable()
-        };
-        target_fields.push(
-            Field::new(sf.name(), sf.data_type().clone(), nullable)
-                .with_metadata(sf.metadata().clone()),
-        );
+        let casted = if col.data_type() != sf.data_type() { cast(col.as_ref(), sf.data_type())? } else { Arc::clone(col) };
+        let nullable = if has_nn_null { sf.is_nullable() || casted.null_count() > 0 } else { sf.is_nullable() };
+        target_fields.push(Field::new(sf.name(), sf.data_type().clone(), nullable).with_metadata(sf.metadata().clone()));
         cols.push(casted);
     }
     let final_schema = if has_nn_null {
@@ -163,8 +139,7 @@ pub(crate) fn rebind_strict_schema_if_clean(
     } else {
         Arc::clone(strict_schema)
     };
-    let opts = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    Ok(RecordBatch::try_new_with_options(final_schema, cols, &opts)?)
+    Ok(RecordBatch::try_new_with_options(final_schema, cols, &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())))?)
 }
 
 pub(crate) fn dispatch_lowered_to_sink<K: TransactionalTableSink + ?Sized>(
@@ -355,7 +330,13 @@ pub(crate) fn prepare_epoch_bundle(
         }
         let pairs: Vec<_> = aligned_qbs.iter().map(|(q, k)| (q, *k)).collect();
         let lowered = lower_epoch_batches_with_kinds(&pairs, &sink_spec.pk_columns, effective_mode, sink_caps)?;
-        let payload_hash = hash_lowered_output(&lowered)?;
+        let payload_hash = if sink_caps.commit_guarantee == CommitGuarantee::IdempotentReplay
+            && *effective_mode == WriteMode::Upsert
+        {
+            hash_lowered_output(&lowered)?
+        } else {
+            0
+        };
         let mut sink_ledger = SyncIronLedger::default();
         sink_ledger.absorb_lowering(raw_in, &lowered.ledger)?;
         Ok(PreparedEpochBundle {

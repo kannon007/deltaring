@@ -147,9 +147,13 @@ state:
   retention:
     retain_checkpoints: 3                             # 1..=64
     gc_orphan_staging_tables: true                    # 自动清理 PG 孤儿 UNLOGGED 暂存表
+  checkpoint_mirror:                                  # 可选：检查点双写镜像，主盘损坏时读时自动修复
+    use_sink_s3: true                                 # 三选一：dir（本地副盘）| s3（独立对象存储）| use_sink_s3: true
+    on_mirror_error: warn                             # warn（默认，告警不阻塞）| fail_closed（严格强一致）
 
 limits:
   snapshot_parallelism: 4                             # 1..=64（默认 1）
+  table_parallelism: 0                                # 0=自动 min(CPU核数, 8)，1=串行，2..=64=按表并行工作线程数
   split_target_rows: 10000                            # 默认 10000
   max_rows_per_sec: 100000                            # 可选：源库保护限速（行/秒）
   max_bytes_per_sec: 52428800                         # 可选：源库保护限速（字节/秒）

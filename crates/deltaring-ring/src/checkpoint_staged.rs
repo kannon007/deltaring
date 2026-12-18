@@ -1,30 +1,17 @@
-//! Two-Step Staged Publish & Startup Reconciliation for [`CheckpointCoordinator`].
-//!
-//! Eliminates SIGKILL split-brain between stateful `DeterministicRingRuntime` checkpoints
-//! (`ring/t{ord}/manifest.json`) and downstream connector manifests (`sync_manifest.json`):
-//! 1. [`CheckpointCoordinator::stage_epoch`] writes touched group Parquet snapshots, carries
-//!    forward untouched/empty groups so `min_group_epoch() == committed_epoch == E+1`, flushes
-//!    Mode-B, and atomically writes `manifest_staged_e{E+1}.json` leaving `manifest.json` at `E`.
-//! 2. After `sync_manifest.json` commits `E+1`, [`CheckpointCoordinator::publish_staged_epoch`]
-//!    atomically renames `manifest_staged_e{E+1}.json` -> `manifest.json` + `sync_parent_dir`
-//!    and garbage-collects superseded group files.
-//! 3. On restart, [`CheckpointCoordinator::reconcile_staged_on_startup`] reconciles `ring_ep`
-//!    against `target_sync_epoch` deterministically (rolling back Mode-B on `==`, promoting
-//!    verified staged manifest on `+1`, or failing fast on divergence).
+//! Two-Step Staged Publish & Startup Reconciliation for [`CheckpointCoordinator`],
+//! routed through [`CheckpointFs`].
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch};
-use deltaring_state::{sync_parent_dir, FrozenGroupSnapshot, SNAPSHOT_GROUPS};
+use deltaring_state::{CheckpointFs, FrozenGroupSnapshot, SNAPSHOT_GROUPS};
 
 use crate::checkpoint::{
     CheckpointCoordinator, CheckpointManifest, GroupCheckpointMeta, SerializableLedger,
 };
 use crate::checkpoint_gc::archive_previous_manifest;
-use crate::checkpoint_io::{verify_file_checksum, write_file_atomic};
+use crate::checkpoint_io::{read_verified_manifest, verify_file_checksum, write_file_atomic};
 use crate::executor::DeterministicRingRuntime;
 
 const STAGED_PREFIX: &str = "manifest_staged_e";
@@ -35,62 +22,36 @@ const STAGED_SUFFIX: &str = ".json";
 pub struct StagedRingEpoch {
     pub epoch_id: u64,
     pub staged_path: PathBuf,
+    pub staged_rel_path: String,
     pub(crate) next_manifest: CheckpointManifest,
     pub(crate) superseded_files: Vec<String>,
 }
 
-fn staged_manifest_path(checkpoint_dir: &std::path::Path, epoch_id: u64) -> PathBuf {
-    checkpoint_dir.join(format!("{STAGED_PREFIX}{epoch_id}{STAGED_SUFFIX}"))
+fn staged_manifest_rel(epoch_id: u64) -> String {
+    format!("{STAGED_PREFIX}{epoch_id}{STAGED_SUFFIX}")
 }
 
-fn list_staged_manifest_paths(checkpoint_dir: &std::path::Path) -> Result<Vec<PathBuf>, CoreError> {
-    let entries = match fs::read_dir(checkpoint_dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(CoreError::StateStore(format!(
-                "read_dir {}: {e}",
-                checkpoint_dir.display()
-            )));
-        }
-    };
-    let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| CoreError::StateStore(format!("read_dir entry: {e}")))?;
-        let name = entry.file_name();
-        if let Some(s) = name.to_str() {
-            if s.starts_with(STAGED_PREFIX) && s.ends_with(STAGED_SUFFIX) {
-                out.push(entry.path());
-            }
-        }
-    }
-    out.sort();
-    Ok(out)
+fn list_staged_manifest_rels(fs: &dyn CheckpointFs) -> Result<Vec<String>, CoreError> {
+    let names = fs
+        .list_dir("")
+        .map_err(|e| CoreError::StateStore(format!("list checkpoint root: {e}")))?;
+    Ok(names
+        .into_iter()
+        .filter(|s| s.starts_with(STAGED_PREFIX) && s.ends_with(STAGED_SUFFIX))
+        .collect())
 }
 
-fn remove_staged_files(paths: &[PathBuf]) -> Result<(), CoreError> {
-    for p in paths {
-        match fs::remove_file(p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(CoreError::StateStore(format!(
-                    "remove stray staged manifest {}: {e}",
-                    p.display()
-                )));
-            }
-        }
+fn remove_staged_rels(fs: &dyn CheckpointFs, rels: &[String]) -> Result<(), CoreError> {
+    for rel in rels {
+        fs.remove(rel)
+            .map_err(|e| CoreError::StateStore(format!("remove stray staged manifest {rel}: {e}")))?;
     }
     Ok(())
 }
 
 impl CheckpointCoordinator {
-    /// Stages ring epoch `epoch_id` onto disk as `manifest_staged_e{epoch_id}.json` without
-    /// advancing `manifest.json` or GC'ing superseded group Parquet files yet.
-    ///
-    /// Guarantees `next_manifest.min_group_epoch() == epoch_id` on EVERY epoch (including Epoch 1)
-    /// by writing touched non-empty groups, marking empty groups with `parquet_file: ""`, and
-    /// carrying forward unchanged group files at `epoch_id`.
+    /// Stages ring epoch `epoch_id` as `manifest_staged_e{epoch_id}.json` without advancing
+    /// `manifest.json` or GC'ing superseded group Parquet files yet.
     pub fn stage_epoch(
         &mut self,
         runtime: &mut DeterministicRingRuntime,
@@ -130,7 +91,7 @@ impl CheckpointCoordinator {
                 } else {
                     let snap_pq = snap.to_parquet_bytes()?;
                     let snap_rel = format!("groups/group_{group_idx:02}_epoch_{epoch_id:08}.parquet");
-                    write_file_atomic(&self.checkpoint_dir.join(&snap_rel), &snap_pq)?;
+                    write_file_atomic(self.fs.as_ref(), &snap_rel, &snap_pq)?;
                     if let Some(old_meta) = group_slot.as_ref() {
                         if !old_meta.parquet_file.is_empty() && old_meta.parquet_file != snap_rel {
                             superseded_files.push(old_meta.parquet_file.clone());
@@ -172,51 +133,57 @@ impl CheckpointCoordinator {
         next_manifest.committed_epoch = epoch_id;
         next_manifest.watermark_ts = wm_now;
         next_manifest.source_cursor_bytes = source_cursor_bytes;
-        next_manifest.sealed_ledgers = runtime
-            .sealed_ledgers()
-            .iter()
-            .map(SerializableLedger::from)
-            .collect();
+        next_manifest.sealed_ledgers =
+            runtime.sealed_ledgers().iter().map(SerializableLedger::from).collect();
         next_manifest.cumulative_ledger = SerializableLedger::from(&runtime.cumulative_ledger());
         next_manifest.mode_b_epoch = mode_b_epoch;
         next_manifest.next_snapshot_group = runtime.state_shards.next_group();
         next_manifest.checksum_u64 = next_manifest.compute_checksum()?;
 
-        let staged_path = staged_manifest_path(&self.checkpoint_dir, epoch_id);
+        let staged_rel_path = staged_manifest_rel(epoch_id);
+        let staged_path = self.checkpoint_dir.join(&staged_rel_path);
         let manifest_bytes = serde_json::to_vec_pretty(&next_manifest)
             .map_err(|e| CoreError::StateStore(format!("serialize staged manifest: {e}")))?;
-        write_file_atomic(&staged_path, &manifest_bytes)?;
+        write_file_atomic(self.fs.as_ref(), &staged_rel_path, &manifest_bytes)?;
 
         Ok(StagedRingEpoch {
             epoch_id,
             staged_path,
+            staged_rel_path,
             next_manifest,
             superseded_files,
         })
     }
 
+    /// Removes an uncommitted staged manifest via [`CheckpointFs`].
+    pub fn abort_staged_manifest(&self, staged: &StagedRingEpoch) -> Result<(), CoreError> {
+        self.fs
+            .remove(&staged.staged_rel_path)
+            .map_err(|e| CoreError::StateStore(format!("abort staged {}: {e}", staged.staged_rel_path)))
+    }
+
     /// Atomically publishes a previously staged ring epoch onto `manifest.json`, clears runtime
-    /// checkpoint buffers, and GCs superseded group files.
+    /// checkpoint buffers, catches up any lagging mirror, and GCs superseded group files.
     pub fn publish_staged_epoch(
         &mut self,
         runtime: &mut DeterministicRingRuntime,
         staged: StagedRingEpoch,
     ) -> Result<&CheckpointManifest, CoreError> {
-        archive_previous_manifest(&self.checkpoint_dir, &self.manifest, self.retain_checkpoints)?;
-        let dst = self.manifest_path();
-        fs::rename(&staged.staged_path, &dst).map_err(|e| {
-            CoreError::StateStore(format!(
-                "publish staged manifest {} -> {}: {e}",
-                staged.staged_path.display(),
-                dst.display()
-            ))
-        })?;
-        sync_parent_dir(&dst)
-            .map_err(|e| CoreError::StateStore(format!("sync_parent_dir {}: {e}", dst.display())))?;
+        archive_previous_manifest(self.fs.as_ref(), &self.manifest, self.retain_checkpoints)?;
+        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
+        self.fs
+            .rename(&staged.staged_rel_path, "manifest.json")
+            .map_err(|e| {
+                CoreError::StateStore(format!(
+                    "publish staged manifest {} -> manifest.json: {e}",
+                    staged.staged_rel_path
+                ))
+            })?;
 
         let _ = staged.superseded_files;
         self.manifest = staged.next_manifest;
         runtime.clear_after_checkpoint();
+        self.maybe_catchup_lagging_mirror(mirror_errs_before);
         self.finalize_post_publish_gc();
         Ok(&self.manifest)
     }
@@ -228,22 +195,12 @@ impl CheckpointCoordinator {
         runtime: &mut DeterministicRingRuntime,
         target_sync_epoch: u64,
     ) -> Result<u64, CoreError> {
-        let manifest_path = self.manifest_path();
-        let existing_manifest = if manifest_path.exists() {
-            let raw = fs::read(&manifest_path)
-                .map_err(|e| CoreError::StateStore(format!("read manifest.json: {e}")))?;
-            let m: CheckpointManifest = serde_json::from_slice(&raw)
-                .map_err(|e| CoreError::StateStore(format!("parse manifest.json: {e}")))?;
-            m.verify_checksum()?;
-            Some(m)
-        } else {
-            None
-        };
+        let existing_manifest = self.load_verified_manifest()?;
         let ring_ep = existing_manifest.as_ref().map_or(0, |m| m.committed_epoch);
-        let all_staged = list_staged_manifest_paths(&self.checkpoint_dir)?;
+        let all_staged = list_staged_manifest_rels(self.fs.as_ref())?;
 
         if target_sync_epoch == ring_ep {
-            remove_staged_files(&all_staged)?;
+            remove_staged_rels(self.fs.as_ref(), &all_staged)?;
             if ring_ep == 0 {
                 if let Some(store) = runtime.state_shards.mode_b() {
                     if store.committed_epoch()? > 0 {
@@ -269,18 +226,17 @@ impl CheckpointCoordinator {
         }
 
         if target_sync_epoch == ring_ep.saturating_add(1) {
-            let expected = staged_manifest_path(&self.checkpoint_dir, target_sync_epoch);
-            if !expected.exists() {
+            let expected_rel = staged_manifest_rel(target_sync_epoch);
+            let exists = self
+                .fs
+                .exists(&expected_rel)
+                .map_err(|e| CoreError::StateStore(format!("exists {expected_rel}: {e}")))?;
+            if !exists {
                 return Err(CoreError::StateStore(format!(
-                    "ring/sync checkpoint divergence: ring_epoch={ring_ep}, target_sync_epoch={target_sync_epoch}, missing {}",
-                    expected.display()
+                    "ring/sync checkpoint divergence: ring_epoch={ring_ep}, target_sync_epoch={target_sync_epoch}, missing {expected_rel}"
                 )));
             }
-            let raw = fs::read(&expected)
-                .map_err(|e| CoreError::StateStore(format!("read {}: {e}", expected.display())))?;
-            let staged_m: CheckpointManifest = serde_json::from_slice(&raw)
-                .map_err(|e| CoreError::StateStore(format!("parse {}: {e}", expected.display())))?;
-            staged_m.verify_checksum()?;
+            let staged_m = read_verified_manifest(self.fs.as_ref(), &expected_rel)?;
             if staged_m.committed_epoch != target_sync_epoch {
                 return Err(CoreError::StateStore(format!(
                     "staged manifest epoch {} != target_sync_epoch {target_sync_epoch}",
@@ -290,18 +246,17 @@ impl CheckpointCoordinator {
             for meta in staged_m.groups.iter().flatten() {
                 if !meta.parquet_file.is_empty() {
                     let _ = verify_file_checksum(
-                        &self.checkpoint_dir.join(&meta.parquet_file),
+                        self.fs.as_ref(),
+                        &meta.parquet_file,
                         meta.checksum_u64,
                     )?;
                 }
             }
-            fs::rename(&expected, &manifest_path).map_err(|e| {
-                CoreError::StateStore(format!("promote staged manifest {}: {e}", expected.display()))
-            })?;
-            sync_parent_dir(&manifest_path)
-                .map_err(|e| CoreError::StateStore(format!("sync_parent_dir: {e}")))?;
-            let others: Vec<PathBuf> = all_staged.into_iter().filter(|p| p != &expected).collect();
-            remove_staged_files(&others)?;
+            self.fs
+                .rename(&expected_rel, "manifest.json")
+                .map_err(|e| CoreError::StateStore(format!("promote staged manifest {expected_rel}: {e}")))?;
+            let others: Vec<String> = all_staged.into_iter().filter(|r| r != &expected_rel).collect();
+            remove_staged_rels(self.fs.as_ref(), &others)?;
             let recovered =
                 self.recover_and_catch_up(runtime, |_from, _to| Ok(Vec::<DeltaBatch>::new()))?;
             return Ok(recovered.committed_epoch);

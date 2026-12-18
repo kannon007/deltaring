@@ -24,7 +24,7 @@ use crate::runner::checkpoint_store::{
     PersistedSyncCheckpoint, SyncCheckpointStore, SyncIronLedger,
 };
 use crate::runner::pipeline_runner::{
-    align_sink_table_schema, commit_changelog_epoch_with_hooks, drain_pending_2pc_for_table,
+    align_sink_table_schema, commit_changelog_epoch_timed, drain_pending_2pc_for_table,
     recover_table_crash_window, SyncRunnerConfig,
 };
 use crate::runner::ring_stage::BatchTransformStage;
@@ -349,7 +349,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             committed_cursor: last_cur.clone(),
         };
         let mode = override_mode.unwrap_or_else(|| slot.write_mode.clone());
-        let res = commit_changelog_epoch_with_hooks(
+        let res = commit_changelog_epoch_timed(
             &batches,
             &slot.sink_spec,
             &mut *slot.sink,
@@ -367,6 +367,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 self.voq.mark_table_committed(source_table, c);
             }
         }
-        res.map(|(_, dlqs)| dlqs)
+        res.map(|(_, dlqs, timing)| {
+            self.last_table_work_us.insert(source_table.clone(), timing.per_table_work_us());
+            self.stage_timings.record_table_epoch(&source_table.qualified_name(), &timing);
+            dlqs
+        })
     }
 }

@@ -19,13 +19,14 @@ use deltaring_plan::{PipelineAssembler, PipelineTopology};
 use deltaring_ring::{
     CheckpointCoordinator, DeterministicRingRuntime, EvalContext, OperatorCartridge,
 };
-use deltaring_state::{FjallStateStore, VNodeState};
+use deltaring_state::{CheckpointFs, FjallStateStore, VNodeState};
 use deltaring_wasm::{WasmHotSwapHandle, WasmRuntimeEngine, DEFAULT_BASE_FUEL};
 
 use crate::callout_host::{append_callout_output_field, build_callout_pre_enricher};
 use crate::transform_m2::{
     append_wasm_output_fields, build_privacy_cartridge_for_table, build_routed_join_stage,
-    build_standalone_wasm_cartridge, make_wasm_reload_fn,
+    build_standalone_wasm_cartridge, make_wasm_reload_fn, open_job_checkpoint_mirror_fs,
+    wrap_ring_checkpoint_fs,
 };
 
 const STATELESS_OPERATOR_KINDS: &[&str] = &[
@@ -284,8 +285,10 @@ impl JobConnectorHost for DefaultJobHost {
                 retain.max(4),
             )?);
             runtime = runtime.with_mode_b(store);
+            let ckpt_fs = wrap_ring_checkpoint_fs(spec, &ring_dir, &format!("ring/t{table_ord}"))?;
             Some(
                 CheckpointCoordinator::new(&ring_dir, pipeline_id)
+                    .with_checkpoint_fs(ckpt_fs)
                     .with_retain_checkpoints(retain)
                     .with_deferred_gc(true),
             )
@@ -360,5 +363,13 @@ impl JobConnectorHost for DefaultJobHost {
         target_table: &TableId,
     ) -> Result<bool, ConnectorError> {
         deltaring_connectors::maybe_auto_compact_iceberg_sink(spec, target_table)
+    }
+
+    fn open_checkpoint_mirror_fs(
+        &mut self,
+        spec: &JobSpec,
+        sub_prefix: &str,
+    ) -> Result<Option<Arc<dyn CheckpointFs>>, ConnectorError> {
+        open_job_checkpoint_mirror_fs(spec, sub_prefix)
     }
 }

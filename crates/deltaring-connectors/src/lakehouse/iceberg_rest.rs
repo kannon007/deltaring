@@ -25,7 +25,9 @@ use serde_json::json;
 
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::{decode_manifest_list, encode_manifest_list, ManifestListEntry};
-use crate::lakehouse::iceberg_backend::write_partitioned_parquet_files;
+use crate::lakehouse::iceberg_backend::{
+    write_partitioned_parquet_files, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
+};
 use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
 use crate::lakehouse::iceberg_meta::{
     align_batch_to_schema, evolve_fields_from_specs, hash_commit_artifact, unify_arrow_fields,
@@ -191,7 +193,8 @@ impl IcebergRestSink {
 
             let mut written = write_partitioned_parquet_files(
                 self.backend.as_ref(), trimmed_loc, &combined, &field_ids, &part_fields,
-                &format!("epoch_{epoch_id:020}_s{seq}"), ParquetFloatEncoding::ByteStreamSplit, epoch_id ^ (attempt as u64),
+                &format!("epoch_{epoch_id:020}_s{seq}"), ParquetFloatEncoding::ByteStreamSplit,
+                epoch_id ^ (attempt as u64), DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS, 0,
             )?;
             let mut seed = meta.table_uuid.as_bytes().to_vec();
             seed.extend_from_slice(&seq.to_le_bytes());

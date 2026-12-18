@@ -7,7 +7,11 @@ use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
 
 pub use crate::job::config_ext::{ObservabilityConfig, ReconcileConfig};
-pub use crate::job::config_m2::{JoinRouteConfig, PrivacyJobConfig, ResourceGuardConfig, StateRetentionConfig, WasmV2ColumnConfig, WatermarkConfig};
+pub use crate::job::config_m2::{
+    CheckpointMirrorConfig, JoinRouteConfig, PrivacyJobConfig, ResourceGuardConfig,
+    StateRetentionConfig, WasmV2ColumnConfig, WatermarkConfig,
+};
+use crate::job::config_m2::push_mirror_secrets;
 pub use crate::job::config_m3::{CalloutDegradePolicySpec, CalloutOutputTypeSpec, CalloutTransformConfig};
 use crate::job::config_m3::push_callout_secrets;
 pub use crate::job::endpoints::{DropPolicySpec, MysqlSinkCommitMode, PgSinkCommitMode, RedactedString, SinkConfig, SourceConfig};
@@ -170,6 +174,7 @@ pub struct StateConfig {
     #[serde(default = "d_ckpt_ms")] pub checkpoint_interval_ms: u64,
     #[serde(default = "d_poll_ms")] pub poll_interval_ms: u64,
     #[serde(default)] pub retention: StateRetentionConfig,
+    #[serde(default)] pub checkpoint_mirror: Option<CheckpointMirrorConfig>,
 }
 
 impl StateConfig {
@@ -189,6 +194,8 @@ pub struct LimitsConfig {
     pub split_target_latency_ms: u64,
     #[serde(default = "d_snap_parallel")]
     pub snapshot_parallelism: usize,
+    #[serde(default)]
+    pub table_parallelism: usize,
     #[serde(default)]
     pub max_rows_per_sec: Option<u64>,
     #[serde(default)]
@@ -220,6 +227,7 @@ impl Default for LimitsConfig {
         Self {
             split_target_rows: d_split_rows(), min_split_target_rows: d_min_split_rows(),
             split_target_latency_ms: d_split_lat_ms(), snapshot_parallelism: d_snap_parallel(),
+            table_parallelism: 0,
             max_rows_per_sec: None, max_bytes_per_sec: None, max_events_per_round: d_max_ev(),
             max_txn_mem_bytes: d_max_txn(), max_backfill_spill_bytes: None,
             max_consecutive_table_errors: d_max_err(), max_retry_attempts: d_max_retries(),
@@ -234,6 +242,10 @@ impl LimitsConfig {
     pub fn resolved_max_backfill_spill_bytes(&self) -> usize {
         self.max_backfill_spill_bytes
             .unwrap_or_else(|| self.max_txn_mem_bytes.saturating_mul(4))
+    }
+
+    pub fn resolved_table_parallelism(&self) -> usize {
+        crate::runner::resolve_table_parallelism(self.table_parallelism)
     }
 }
 
@@ -288,6 +300,7 @@ impl JobSpec {
         push_m2_secrets(&self.source, &self.sink, &mut out);
         push_m3_secrets(&self.source, &self.sink, &mut out);
         push_callout_secrets(self.transform.as_ref(), &mut out);
+        push_mirror_secrets(self.state.checkpoint_mirror.as_ref(), &mut out);
         out
     }
 
@@ -305,8 +318,8 @@ impl JobSpec {
         if self.limits.split_target_rows == 0 || self.limits.max_events_per_round == 0 || self.limits.max_txn_mem_bytes == 0 || self.limits.max_backfill_spill_bytes == Some(0) {
             return Err(ConnectorError::InvalidInput("limits values must be > 0".into()));
         }
-        if self.limits.snapshot_parallelism == 0 || self.limits.snapshot_parallelism > 64 {
-            return Err(ConnectorError::InvalidInput("limits.snapshot_parallelism must be in 1..=64".into()));
+        if self.limits.snapshot_parallelism == 0 || self.limits.snapshot_parallelism > 64 || self.limits.table_parallelism > 64 {
+            return Err(ConnectorError::InvalidInput("limits parallelism must be <= 64 (snapshot_parallelism >= 1)".into()));
         }
         if self.limits.min_split_target_rows == 0 || self.limits.split_target_latency_ms == 0 {
             return Err(ConnectorError::InvalidInput("limits split latency and min rows must be > 0".into()));
@@ -322,6 +335,7 @@ impl JobSpec {
         }
         self.observability.validate()?; self.reconcile.validate()?;
         self.state.retention.validate()?; self.limits.resource_guard.validate()?;
+        if let Some(ref m) = self.state.checkpoint_mirror { m.validate()?; }
         if let Some(ref c) = self.compact { c.validate()?; }
         match &self.source {
             SourceConfig::Postgres { slot_name, publication, connect_timeout_ms, io_timeout_ms, tls, .. } => {

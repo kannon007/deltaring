@@ -29,6 +29,11 @@ from bench_lib.docker_ops import (
     wait_http_ok,
     wait_pg_ready,
 )
+from bench_lib.multi_tracks import (
+    run_baseline_debezium_clickhouse_multi,
+    run_deltaring_pg_to_clickhouse_multi,
+    run_deltaring_pg_to_iceberg_multi,
+)
 from bench_lib.report import collect_host_metadata, render_markdown_report
 from bench_lib.workload import (
     DEBEZIUM_CLICKHOUSE_DDL,
@@ -46,7 +51,9 @@ BENCH_DIR = REPO_ROOT / "benchmarks"
 PG_IMAGE = "postgres:16-alpine"
 CH_IMAGE = "clickhouse/clickhouse-server:24-alpine"
 KAFKA_IMAGE = "apache/kafka:3.9.0"
-ALL_TRACKS = ["pg-to-iceberg", "pg-to-clickhouse", "baseline-debezium-clickhouse"]
+SINGLE_TRACKS = ["pg-to-iceberg", "pg-to-clickhouse", "baseline-debezium-clickhouse"]
+MULTI_TRACKS = ["pg-to-iceberg-multi", "pg-to-clickhouse-multi", "baseline-debezium-clickhouse-multi"]
+ALL_TRACKS = SINGLE_TRACKS + MULTI_TRACKS
 
 
 def parse_pg_oracle(raw: str) -> tuple[int, str]:
@@ -609,12 +616,15 @@ def main() -> int:
     parser.add_argument(
         "--tracks",
         default="pg-to-iceberg,pg-to-clickhouse",
-        help="Comma-separated tracks or 'all' (pg-to-iceberg,pg-to-clickhouse,baseline-debezium-clickhouse)",
+        help="Comma-separated tracks or group alias: 'all', 'single', 'multi' "
+        "(pg-to-iceberg,pg-to-clickhouse,baseline-debezium-clickhouse,"
+        "pg-to-iceberg-multi,pg-to-clickhouse-multi,baseline-debezium-clickhouse-multi)",
     )
+    parser.add_argument("--multi-tables", type=int, default=32, help="Number of tables for *-multi tracks (default: 32)")
     parser.add_argument("--rows", type=int, default=None, help="Override snapshot row count")
     parser.add_argument("--cdc-events", type=int, default=None, help="Override live CDC mutation count")
     parser.add_argument("--cdc-chunk", type=int, default=None, help="Override CDC rows per SQL transaction")
-    parser.add_argument("--deltaring-image", default="ghcr.io/kannon007/deltaring:0.1.1", help="DeltaRing container image")
+    parser.add_argument("--deltaring-image", default="ghcr.io/kannon007/deltaring:latest", help="DeltaRing container image")
     args = parser.parse_args()
 
     preset = PRESETS[args.preset]
@@ -622,10 +632,18 @@ def main() -> int:
     cdc_events = args.cdc_events if args.cdc_events is not None else preset.cdc_events
     cdc_chunk = args.cdc_chunk if args.cdc_chunk is not None else preset.cdc_chunk
 
-    selected = ALL_TRACKS if args.tracks.strip() == "all" else [t.strip() for t in args.tracks.split(",") if t.strip()]
+    raw_tracks = args.tracks.strip()
+    if raw_tracks == "all":
+        selected = list(ALL_TRACKS)
+    elif raw_tracks == "single":
+        selected = list(SINGLE_TRACKS)
+    elif raw_tracks == "multi":
+        selected = list(MULTI_TRACKS)
+    else:
+        selected = [t.strip() for t in raw_tracks.split(",") if t.strip()]
     for t in selected:
         if t not in ALL_TRACKS:
-            parser.error(f"unknown track '{t}' (valid: {', '.join(ALL_TRACKS)})")
+            parser.error(f"unknown track '{t}' (valid: {', '.join(ALL_TRACKS)}, or all/single/multi)")
 
     meta = collect_host_metadata(args.deltaring_image)
     results: list[dict[str, Any]] = []
@@ -660,6 +678,53 @@ def main() -> int:
                     shared_buffers=preset.pg_shared_buffers,
                     kafka_heap=preset.kafka_heap,
                     connect_heap=preset.connect_heap,
+                )
+            )
+        elif track == "pg-to-iceberg-multi":
+            results.append(
+                run_deltaring_pg_to_iceberg_multi(
+                    bench_dir=BENCH_DIR,
+                    n_tables=args.multi_tables,
+                    snapshot_rows=snapshot_rows,
+                    cdc_events=cdc_events,
+                    cdc_chunk=cdc_chunk,
+                    shared_buffers=preset.pg_shared_buffers,
+                    deltaring_image=args.deltaring_image,
+                    start_postgres=start_postgres,
+                    read_deltaring_status=read_deltaring_status,
+                    wait_deltaring_streaming=wait_deltaring_streaming,
+                    parse_pg_oracle=parse_pg_oracle,
+                )
+            )
+        elif track == "pg-to-clickhouse-multi":
+            results.append(
+                run_deltaring_pg_to_clickhouse_multi(
+                    bench_dir=BENCH_DIR,
+                    n_tables=args.multi_tables,
+                    snapshot_rows=snapshot_rows,
+                    cdc_events=cdc_events,
+                    cdc_chunk=cdc_chunk,
+                    shared_buffers=preset.pg_shared_buffers,
+                    deltaring_image=args.deltaring_image,
+                    start_postgres=start_postgres,
+                    start_clickhouse=start_clickhouse,
+                    read_deltaring_status=read_deltaring_status,
+                    wait_deltaring_streaming=wait_deltaring_streaming,
+                    parse_pg_oracle=parse_pg_oracle,
+                )
+            )
+        elif track == "baseline-debezium-clickhouse-multi":
+            results.append(
+                run_baseline_debezium_clickhouse_multi(
+                    bench_dir=BENCH_DIR,
+                    n_tables=args.multi_tables,
+                    snapshot_rows=snapshot_rows,
+                    cdc_events=cdc_events,
+                    cdc_chunk=cdc_chunk,
+                    shared_buffers=preset.pg_shared_buffers,
+                    kafka_heap=preset.kafka_heap,
+                    connect_heap=preset.connect_heap,
+                    parse_pg_oracle=parse_pg_oracle,
                 )
             )
 

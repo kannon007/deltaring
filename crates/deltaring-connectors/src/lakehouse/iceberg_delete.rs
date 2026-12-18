@@ -34,7 +34,11 @@ use crate::lakehouse::iceberg_meta::{
 use crate::lakehouse::iceberg_model::default_sort_orders;
 pub use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, iceberg_type_to_arrow};
 use crate::lakehouse::iceberg_parquet_scan::sanitize_upserts_against_deletes;
-use crate::lakehouse::iceberg_stats::{extract_iceberg_file_stats, normalize_batch_for_iceberg};
+use crate::lakehouse::iceberg_stats::{
+    extract_iceberg_file_stats, normalize_batch_for_iceberg, IcebergFileStats,
+};
+
+type EncodedEqPart = Result<Option<(String, Vec<u8>, IcebergFileStats, u64)>, LakehouseError>;
 
 pub struct IcebergEqualityCommitRequest<'a> {
     pub epoch_id: u64,
@@ -217,29 +221,39 @@ pub(crate) fn prepare_iceberg_equality_commit(
     let current_schema_json =
         serde_json::to_string(schemas.iter().find(|s| s.schema_id == current_schema_id).expect("schema"))?;
 
-    let mut hash_mix = req.epoch_id;
-    let mut data_out = None;
-    if !aligned_upserts.is_empty() {
+    let encode_data = || -> EncodedEqPart {
+        if aligned_upserts.is_empty() { return Ok(None); }
         let (p_bytes, p_meta) = export_batches_to_parquet_with_metadata(&aligned_upserts, float_encoding, true)?
             .ok_or_else(|| LakehouseError::InvalidInput("empty data parquet".into()))?;
         let ch = deterministic_hash64(&p_bytes);
-        hash_mix ^= ch;
         let stats = extract_iceberg_file_stats(&aligned_upserts, &field_ids, &p_meta)?;
         let rel = format!("data/epoch_{:020}_v{next_version}_{ch:016x}.parquet", req.epoch_id);
-        data_out = Some((rel, p_bytes, stats));
-    }
-
-    let mut del_out = None;
-    if let Some(eq_rb) = dedup_eq_batch {
+        Ok(Some((rel, p_bytes, stats, ch)))
+    };
+    let has_del = dedup_eq_batch.is_some();
+    let encode_del = || -> EncodedEqPart {
+        let Some(eq_rb) = dedup_eq_batch else { return Ok(None); };
         let eq_slice = [eq_rb];
         let (p_bytes, p_meta) = export_batches_to_parquet_with_metadata(&eq_slice, float_encoding, true)?
             .ok_or_else(|| LakehouseError::InvalidInput("empty equality-delete parquet".into()))?;
         let ch = deterministic_hash64(&p_bytes);
-        hash_mix ^= ch.rotate_left(17);
         let stats = extract_iceberg_file_stats(&eq_slice, &eq_ids, &p_meta)?;
         let rel = format!("data/eq_del_epoch_{:020}_v{next_version}_{ch:016x}.parquet", req.epoch_id);
-        del_out = Some((rel, p_bytes, stats));
-    }
+        Ok(Some((rel, p_bytes, stats, ch)))
+    };
+    let (data_res, del_res) = if !aligned_upserts.is_empty() && has_del {
+        std::thread::scope(|s| {
+            let h_data = s.spawn(encode_data);
+            let del_r = encode_del();
+            let data_r = h_data.join().unwrap_or_else(|_| Err(LakehouseError::Transport("encode data panicked".into())));
+            (data_r, del_r)
+        })
+    } else {
+        (encode_data(), encode_del())
+    };
+    let mut hash_mix = req.epoch_id;
+    let data_out = data_res?.map(|(rel, bytes, stats, ch)| { hash_mix ^= ch; (rel, bytes, stats) });
+    let del_out = del_res?.map(|(rel, bytes, stats, ch)| { hash_mix ^= ch.rotate_left(17); (rel, bytes, stats) });
 
     let mut snap_seed = Vec::with_capacity(table_uuid.len() + 24);
     snap_seed.extend_from_slice(table_uuid.as_bytes());

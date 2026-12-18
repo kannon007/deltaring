@@ -8,9 +8,12 @@ Zero-dependency Python 3 benchmark suite measuring **end-to-end throughput, live
 
 | Track | Source -> Sync Engine -> Destination | What It Measures |
 | :--- | :--- | :--- |
-| **`pg-to-iceberg`** | PostgreSQL 16 -> **DeltaRing** (`0.1.1`) -> Apache Iceberg v2 | Full snapshot throughput, live `INSERT`/`UPDATE`/`DELETE` CDC catch-up (verified via PG `confirmed_flush_lsn`), JVM-free `deltaring compact`, 5-term Iron Ledger balance, and peak RSS |
-| **`pg-to-clickhouse`** | PostgreSQL 16 -> **DeltaRing** (`0.1.1`) -> ClickHouse 24 (`CollapsingMergeTree`) | Full snapshot throughput, live CDC catch-up via sentinel row, 65,536-VNode `deltaring reconcile`, exact SQL `COUNT(*)`/`SUM(amount)` parity, and peak RSS |
-| **`baseline-debezium-clickhouse`** | PostgreSQL 16 -> **Apache Kafka 3.9 KRaft + Debezium 3.7.1 + ClickHouse Kafka Connect 1.7.0** -> ClickHouse 24 (`ReplacingMergeTree`) | Fair head-to-head baseline on the **exact same schema, seed SQL, and live CDC mutation workload**, summing peak RSS across `kafka` + `connect` containers |
+| **`pg-to-iceberg`** | PostgreSQL 16 (1 table) -> **DeltaRing** -> Apache Iceberg v2 | Full snapshot throughput, live `INSERT`/`UPDATE`/`DELETE` CDC catch-up (`confirmed_flush_lsn`), JVM-free `deltaring compact`, 5-term Iron Ledger balance, and peak RSS |
+| **`pg-to-clickhouse`** | PostgreSQL 16 (1 table) -> **DeltaRing** -> ClickHouse 24 (`CollapsingMergeTree`) | Full snapshot throughput, live CDC catch-up via sentinel row, 65,536-VNode `deltaring reconcile`, exact SQL `COUNT(*)`/`SUM(amount)` parity, and peak RSS |
+| **`baseline-debezium-clickhouse`** | PostgreSQL 16 (1 table) -> **Apache Kafka 3.9 KRaft + Debezium 3.7.1 + ClickHouse Kafka Connect 1.7.0** -> ClickHouse 24 (`ReplacingMergeTree`) | Fair head-to-head single-table baseline on the **exact same schema, seed SQL, and live CDC mutation workload**, summing peak RSS across `kafka` + `connect` containers |
+| **`pg-to-iceberg-multi`** | PostgreSQL 16 (**32 tables**, 1 slot) -> **DeltaRing** (`table_parallelism: 0` S1 parallel + Group-Commit) -> Apache Iceberg v2 | Multi-table parallel prepare + atomic Group-Commit throughput, interleaved CDC catch-up across 32 tables, JVM-free compaction, and peak RSS |
+| **`pg-to-clickhouse-multi`** | PostgreSQL 16 (**32 tables**, 1 slot) -> **DeltaRing** (`table_parallelism: 0`) -> ClickHouse 24 (`CollapsingMergeTree`) | Multi-table parallel ClickHouse `ArrowStream` sync, 32-table `reconcile`, aggregate exact parity, and peak RSS |
+| **`baseline-debezium-clickhouse-multi`** | PostgreSQL 16 (**32 tables**) -> **Kafka 3.9 KRaft + Debezium 3.7.1 + ClickHouse Connect 1.7.0 (`tasks.max=4`)** -> ClickHouse 24 (`ReplacingMergeTree`) | Fair multi-table head-to-head baseline (32 topics, 4 parallel sink tasks) on identical interleaved multi-table CDC workload |
 
 ---
 
@@ -50,8 +53,11 @@ cd deltaring
 bash benchmarks/gcp_setup.sh
 newgrp docker
 
-# Run full side-by-side suite and generate Markdown + JSON report
+# Run single-table + 32-table tracks (or select --tracks single / --tracks multi)
 python3 benchmarks/run_bench.py --preset prod --tracks all
+
+# Or run only the 32-table head-to-head comparison (faster one-shot run)
+python3 benchmarks/run_bench.py --preset medium --tracks multi --multi-tables 32
 ```
 
 Outputs are written to `benchmarks/results/<timestamp>_<preset>/`:
@@ -66,4 +72,5 @@ Every track runs sequentially in isolation and cleans up all containers, network
 
 - Both DeltaRing and the Debezium+Kafka+ClickHouse baseline receive matching fetch/batch sizes (`16,384` snapshot fetch, `4,096` CDC batch) and identical PostgreSQL `shared_buffers` / WAL tuning.
 - On `prod` preset, Kafka receives `-Xmx2g -Xms1g` and Debezium/ClickHouse Kafka Connect receives `-Xmx4g -Xms2g` so JVM heaps are never artificially starved.
+- On `*-multi` tracks (32 tables), DeltaRing multiplexes all tables over 1 PostgreSQL replication slot using `limits.table_parallelism: 0` (auto `min(CPUs, 8)`), while ClickHouse Kafka Connect receives `tasks.max = 4` across the 32 topics for fair multi-core sink parallelism.
 - DeltaRing is a single-node multi-core engine (no distributed cluster control plane or Web UI); Kafka + Debezium additionally provides a durable multi-consumer message broker. Both trade-offs should be noted alongside throughput and RSS numbers.

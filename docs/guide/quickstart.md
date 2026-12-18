@@ -12,7 +12,7 @@ Each release archive bundles `deltaring` (CLI + runner), `deltaringd` (minimal r
 
 ```bash
 # Replace TAG with a release tag from https://github.com/kannon007/deltaring/releases
-TAG=v0.1.0
+TAG=v0.2.0
 ARCH=$(uname -m)   # x86_64 or aarch64
 
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz

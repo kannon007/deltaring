@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use arrow_array::RecordBatch;
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, EpochIronLedger};
 use deltaring_ring::StagedRingEpoch;
+use deltaring_state::CheckpointMirrorStats;
 
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
 use crate::runner::checkpoint_store::SyncIronLedger;
@@ -42,7 +43,7 @@ pub trait PreRingBatchEnricher: Send {
 
 /// Optional synchronous compute stage plugged between Source/VOQ and Sink lowering.
 /// Pure-sync jobs pass `None` to preserve the zero-copy fast path.
-pub trait BatchTransformStage {
+pub trait BatchTransformStage: Send {
     /// Returns the output [`TableSpec`] after applying the transform stage to `source_spec`.
     fn output_table_spec(&mut self, source_spec: &TableSpec) -> Result<TableSpec, ConnectorError>;
 
@@ -95,6 +96,10 @@ pub trait BatchTransformStage {
 
     fn is_stateful(&self) -> bool {
         false
+    }
+
+    fn mirror_stats(&self) -> CheckpointMirrorStats {
+        CheckpointMirrorStats::default()
     }
 
     /// Registers undeclared columns for immediate fail-closed masking (`NewColumnPolicy::MaskDefault`).

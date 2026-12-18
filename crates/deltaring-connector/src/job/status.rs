@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use deltaring_state::write_file_atomic;
+use deltaring_state::{write_file_atomic, CheckpointMirrorStats};
 use serde::{Deserialize, Serialize};
 
 use crate::model::ConnectorError;
-use crate::runner::SyncIronLedger;
+use crate::runner::{PipelineStageTimings, SyncIronLedger};
 
 pub const EXIT_CODE_OK: u8 = 0;
 pub const EXIT_CODE_FATAL: u8 = 1;
@@ -154,6 +154,10 @@ pub struct JobStatus {
     pub rss_limit_bytes: u64,
     #[serde(default)]
     pub disk_free_bytes: Option<u64>,
+    #[serde(default)]
+    pub stage_timings: PipelineStageTimings,
+    #[serde(default)]
+    pub checkpoint_mirror: CheckpointMirrorStats,
     pub last_error: Option<String>,
     pub updated_at_unix_ms: u64,
 }
@@ -182,6 +186,8 @@ impl JobStatus {
             rss_bytes: 0,
             rss_limit_bytes: 0,
             disk_free_bytes: None,
+            stage_timings: PipelineStageTimings::default(),
+            checkpoint_mirror: CheckpointMirrorStats::default(),
             last_error: None,
             updated_at_unix_ms: unix_now_ms(),
         }

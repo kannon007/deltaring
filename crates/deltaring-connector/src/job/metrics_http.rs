@@ -160,6 +160,9 @@ pub fn render_prometheus_metrics(s: &JobStatus) -> String {
     let mode = escape_prom_label(&s.read_mode);
     let up = u8::from(!matches!(s.state, JobRunState::Failed));
     let lag = s.last_event_lag_ms.unwrap_or(0);
+    let t = &s.stage_timings.total;
+    let cm = &s.checkpoint_mirror;
+    let cm_lag = u8::from(cm.mirror_lagging);
     format!(
         "# TYPE deltaring_job_up gauge\n\
          deltaring_job_up{{job=\"{job}\",mode=\"{mode}\"}} {up}\n\
@@ -196,7 +199,23 @@ pub fn render_prometheus_metrics(s: &JobStatus) -> String {
          # TYPE deltaring_disk_free_bytes gauge\n\
          deltaring_disk_free_bytes{{job=\"{job}\"}} {}\n\
          # TYPE deltaring_last_checkpoint_unix_ms gauge\n\
-         deltaring_last_checkpoint_unix_ms{{job=\"{job}\"}} {}\n",
+         deltaring_last_checkpoint_unix_ms{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_stage_duration_microseconds_total counter\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"source_decode\"}} {}\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"voq_dequeue\"}} {}\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"ring_compute\"}} {}\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"lowering\"}} {}\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"fingerprint\"}} {}\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"sink_prepare\"}} {}\n\
+         deltaring_stage_duration_microseconds_total{{job=\"{job}\",stage=\"commit_ack\"}} {}\n\
+         # TYPE deltaring_stage_epochs_timed_total counter\n\
+         deltaring_stage_epochs_timed_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_checkpoint_repairs_total counter\n\
+         deltaring_checkpoint_repairs_total{{job=\"{job}\"}} {}\n\
+         # TYPE deltaring_checkpoint_mirror_lagging gauge\n\
+         deltaring_checkpoint_mirror_lagging{{job=\"{job}\"}} {cm_lag}\n\
+         # TYPE deltaring_checkpoint_mirror_write_errors_total counter\n\
+         deltaring_checkpoint_mirror_write_errors_total{{job=\"{job}\"}} {}\n",
         s.committed_epoch,
         s.iron_ledger.source_rows,
         s.iron_ledger.synthesized_rows,
@@ -213,5 +232,15 @@ pub fn render_prometheus_metrics(s: &JobStatus) -> String {
         s.rss_limit_bytes,
         s.disk_free_bytes.unwrap_or(0),
         s.updated_at_unix_ms,
+        t.source_decode_us,
+        t.voq_dequeue_us,
+        t.ring_compute_us,
+        t.lowering_us,
+        t.fingerprint_us,
+        t.sink_prepare_us,
+        t.commit_ack_us,
+        t.epochs_timed,
+        cm.checkpoint_repairs_total,
+        cm.mirror_write_errors_total,
     )
 }

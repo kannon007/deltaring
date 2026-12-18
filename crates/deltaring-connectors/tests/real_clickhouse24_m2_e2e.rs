@@ -384,7 +384,7 @@ fn real_clickhouse24_collapsing_versioned_replacing_dedup_ddl_splits_and_reconci
         state: StateConfig {
             checkpoint_dir: tmp.path().join("doc_ckpt"), dlq_dir: None,
             max_dlq_bytes: 1024 * 1024, checkpoint_interval_ms: 500, poll_interval_ms: 50,
-            retention: Default::default(),
+            retention: Default::default(), checkpoint_mirror: None,
         },
         limits: LimitsConfig::default(), observability: ObservabilityConfig::default(),
         reconcile: ReconcileConfig::default(), compact: None,

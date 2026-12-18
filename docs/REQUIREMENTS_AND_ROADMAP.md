@@ -85,3 +85,21 @@
 - **`T4.3` · 倾斜预聚合、Fugue 状态机与生产交付模板**：
   - `deltaring-ring::skew_combiner` 与 `deltaring-ring::fugue` 保持纯同步确定性内核实现；
   - 交付多阶段 `Dockerfile`（`--profile release-max`、可选 `TARGET_CPU`、非 root 用户与 CA 证书）、`deploy/systemd/deltaring@.service` 与 5 套经 `examples_yaml_validate` 自动校验的 `examples/jobs/*.yaml` 生产模板。
+
+---
+
+### 阶段 `P5`：分阶段性能实测、按表并行处理链、检查点镜像自愈与确定性仿真（S0 → S3）
+
+- **`S0`（`T5.0`–`T5.1`）· 7 段耗时计时、三场景台账与全连接器 `Send` 审计**：
+  - L2 `deltaring-connector::runner::stage_timing` 按表记录 7 段微秒耗时并暴露至 `status.json` 与 `/metrics`（`deltaring-ring` 维持零墙钟约束）；
+  - 全量连接器（`ManagedTableSink: Send`、`BatchTransformStage: Send`）核验通过，实测台账登记至 [docs/S0_PROFILING_LEDGER.md](S0_PROFILING_LEDGER.md)。
+- **`S1`（`T5.2`–`T5.3`）· 按表并行处理链与单大表分区并行编码**：
+  - `MultiTableVoqDriver` 按表将计算/下降/指纹/下游编码准备放入固定工作线程池（`std::thread::scope`，零 `tokio`，按上一轮耗时降序调度），下游提交、`sync_manifest.json` 保存与游标确认维持原序串行；
+  - Iceberg/文件 Sink 将不可变 Parquet/Avro 编码与上传前移至 `prepare_epoch`，单大表支持按分区/分块并行编码。
+- **`S2`（`T5.4`–`T5.7`）· `CheckpointFs` 抽象、镜像双写与读时自动修复**：
+  - `deltaring-state` 提供 `CheckpointFs`（`LocalCheckpointFs`、`MirroredCheckpointFs`），`deltaring-connectors::lakehouse` 注入对象存储镜像实现；
+  - 主副本与镜像并行写入；主副本校验失败或本地盘清空时自动从镜像拉回校验并修复，两份均损坏则隔离该表拒绝带错运行。
+- **`S3`（`T5.8`–`T5.11`）· 零外部依赖确定性仿真测试（DST）**：
+  - 在 `crates/deltaring-connectors/tests/dst/` 下构建确定性伪随机数（`SimRng`）、虚拟对象存储（`SimObjectBackend`）、可注错虚拟文件系统（`SimMirroredDiskPair`）、可回退多表 CDC 流（`SimCdcSource`）及带提交前后掉包/断连注入的事务汇聚层（`SimFaultSink`）；
+  - 通过单 `u64` 种子（`DELTARING_DST_SEED` / `DELTARING_DST_SEEDS`）驱动乱序并发准备、2PC/AtomicCas 掉应答、镜盘断连与主盘损坏崩溃重启，并与无故障串行基线逐行比对；
+  - 32 种子默认集与 200 种子压测集（三类混沌场景共 600 组仿真，`--release` 耗时 `92.23s`）全部 `4/4` 通过，行级结果、五项账本与隔离表状态 `100%` 一致。

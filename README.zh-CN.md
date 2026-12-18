@@ -16,10 +16,10 @@ DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 
 
 ## 为什么选择 DeltaRing？
 
-- **单二进制、一作业一进程**：一份 `job.yaml` 直接拉起单个 OS 进程（`deltaring run job.yaml`），无需维护 JVM 堆内存、Kafka 集群或 Flink 作业集群。离线批作业跑完核对账本即 `exit(0)`；实时流作业单进程复用 1 条连接同步同库 `200+` 张表，直接交给 `systemd` / Docker / Kubernetes 托管。
-- **免 JVM 直写 Iceberg v2 + 内置碎文件合并**：直接向本地或 S3 HTTPS（`If-None-Match` 原子 CAS）写入分区 Parquet 与 Equality Delete 文件，并用 `deltaring compact` 自动合并碎文件与清理过期孤儿文件，无需 Spark。
+- **单二进制、多核多表高吞吐**：一份 `job.yaml` 直接拉起单个 OS 进程（`deltaring run job.yaml`），无需维护 JVM 堆内存、Kafka 集群或 Flink 作业集群。离线批作业跑完核对账本即 `exit(0)`；实时流作业单进程复用 1 条连接同步同库 `200+` 张表，内置按表并行准备 + Group-Commit 合并落盘（8 核实测提速 **`5.00x` 纯 CPU / `6.13x` 真实落盘**）。
+- **免 JVM 直写 Iceberg v2 + 分区并行编码与合并**：直接向本地或 S3 HTTPS（`If-None-Match` 原子 CAS）并发编码写入多分区 Parquet（宽表 8 分区提速 **`4.13x` CPU / `3.13x` 落盘**）与 Equality Delete 文件，并用 `deltaring compact` 自动合并碎文件与清理过期孤儿文件，无需 Spark。
 - **零哈希表直写 OLAP + 流批逐比特确定性**：DBSP Z-set `+1 / -1` 直接映射 ClickHouse `CollapsingMergeTree`（`ArrowStream`）与 Doris / StarRocks `__op` 两阶段 Stream Load。同一拓扑在流态（`batch=64`）与批态（`batch=16,384`）下输出逐字节一致。
-- **开箱即用的生产运维能力**：脏行通过 1-bit `dlq_mask` 自动隔离至滚动 Zstd Parquet 死信，绝不中断同步；每批次强制校验五项行数守恒账本（`源端 + 合成 == 写入 + 过滤 + 死信`）；全链路内置纯 Rust `rustls` TLS 1.2/1.3 与 mTLS。
+- **检查点镜像自愈 + 600 组确定性仿真验证**：支持 `state.checkpoint_mirror` 将检查点双写至本地副盘或 S3，主盘损坏或清空时读时自动拉回修复；经 200 种子确定性仿真（600 组崩溃、盘损、掉应答故障注入）逐行核对 100% 通过。脏行通过 1-bit `dlq_mask` 隔离至滚动 Zstd Parquet 死信，每批次强制校验五项行数守恒账本，全链路内置纯 Rust `rustls` TLS 1.2/1.3 与 mTLS。
 
 ---
 
@@ -29,7 +29,7 @@ DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 
 
 ```bash
 # Linux x86_64 / aarch64 预编译包（兼容 glibc 2.36+，内含 deltaring / deltaringd / deltaring-mongo-sidecar）
-TAG=v0.1.0
+TAG=v0.2.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
@@ -111,16 +111,19 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ---
 
-## 实测微内核与热点基准
+## 实测微内核、并行加速与可复现对比套件
 
-以下数据来自 `--release`（`-O3`、`lto="thin"`、`codegen-units=1`）本地回归测试（原生 Linux 环境下的端到端对比评测正在补充）：
+以下数据来自 `--release`（`-O3`、`lto="thin"`、`codegen-units=1`）实测。如需在原生 Linux 主机一键复现与 **Debezium 3.7 + Kafka 3.9 + ClickHouse Connect 1.7** 的单表及 32 表对比评测，见 [benchmarks/README.md](benchmarks/README.md)：
 
-| 测试项 | 实测结果 | 说明 |
+| 测试与验证项 | 实测结果 | 说明 |
 | :--- | :--- | :--- |
 | **跨线程微批环网延迟**（`rtrb` SPSC，`batch=64`） | **`P50 = 4.10 µs`** · **`P99 = 4.70–5.30 µs`** | 红线 `< 2,000 µs` |
 | **百万 Key 有状态算子单核吞吐**（`1,048,576` Key） | 中位数 **`5.73 M rows/s`**（峰值 **`6.17 M/s`**） | 单核 SoA 零序列化直算 |
 | **32 组 `VNode` 页式 CoW 快照冻结**（百万 Key） | 冻结 **`5.3–6.7 µs`** · 页拷贝 **`2.73%`** | 强一致 `Read-Your-Writes` |
+| **多表并行准备 + Group-Commit**（8 核 vs 单核） | **`5.00x`** 纯 CPU（200 表）· **`6.13x`** 真实落盘（64 表） | 零 `tokio` 同步线程池 + 2 次原子刷盘（[台账](docs/S0_PROFILING_LEDGER.md)） |
+| **单大表 8 分区 Iceberg 并行编码**（8 核 vs 单核） | **`4.13x`** 纯 CPU · **`3.13x`** 真实落盘 | 零分配分区索引分组 + 并发 Parquet 编码 |
 | **流批逐比特确定性**（`batch=64` vs `16,384`） | **`100%` 逐字节一致**（`0x9486fd006a4258e9`） | 含脏行、撤回、心跳与改表 |
+| **确定性故障仿真（DST）**（`DELTARING_DST_SEEDS=200`） | **600 组故障场景 `4/4` 全通过**（`92.23s`） | 覆盖主盘损毁/清空、镜像断写、2PC/CAS 掉应答与重启（单种子 `0.42s` 复现） |
 | **连接器热路径与 200 表 VOQ** | 直通 **`870 M/s`** · `__op` **`296 M/s`** · VOQ-200 **`141 M/s`** · PG 解码 **`8.50 M/s`** · C2 脱敏 **`8.83 M/s`** | 零拷贝 Arrow `StringView` / `BinaryView` |
 | **长稳防泄漏压测**（`T4 --release`，322 批次） | **`RSS 11.49 → 12.47 MiB`** · `0` 账本错 | 200 表 VOQ + Ring + GC + Sidecar + 外呼 |
 

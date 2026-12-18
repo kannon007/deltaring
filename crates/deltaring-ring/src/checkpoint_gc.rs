@@ -1,17 +1,16 @@
-//! Bounded checkpoint retention, stray `.tmp` sweep, and startup snapshot upgrade preflight.
+//! Bounded checkpoint retention, stray `.tmp` sweep, lagging-mirror catchup, and startup
+//! snapshot upgrade preflight — routed through [`CheckpointFs`].
 //!
-//! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads, zero background
-//! threads (reaper threading lives in L2 `deltaring-connector`).
+//! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads, zero background threads.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use deltaring_core::CoreError;
+use deltaring_state::CheckpointFs;
 
 use crate::checkpoint::CheckpointCoordinator;
-use crate::checkpoint_io::write_file_atomic;
+use crate::checkpoint_io::{read_verified_manifest, write_file_atomic};
 use crate::checkpoint_manifest::{CheckpointManifest, OperatorStateSchema};
 use crate::executor::DeterministicRingRuntime;
 use crate::export::import_schema_from_parquet;
@@ -24,7 +23,7 @@ const STAGED_SUFFIX: &str = ".json";
 
 /// Archives `prev_manifest` into `history/manifest_e{ep:08}.json` when `retain_checkpoints > 1`.
 pub(crate) fn archive_previous_manifest(
-    checkpoint_dir: &Path,
+    fs: &dyn CheckpointFs,
     prev: &CheckpointManifest,
     retain_checkpoints: usize,
 ) -> Result<(), CoreError> {
@@ -34,24 +33,18 @@ pub(crate) fn archive_previous_manifest(
     let rel = format!("{HISTORY_DIR}/{HISTORY_PREFIX}{:08}{HISTORY_SUFFIX}", prev.committed_epoch);
     let bytes = serde_json::to_vec_pretty(prev)
         .map_err(|e| CoreError::StateStore(format!("serialize archived manifest: {e}")))?;
-    write_file_atomic(&checkpoint_dir.join(&rel), &bytes)
+    write_file_atomic(fs, &rel, &bytes)
 }
 
-fn list_history_manifests(checkpoint_dir: &Path) -> Result<Vec<(u64, PathBuf)>, CoreError> {
-    let dir = checkpoint_dir.join(HISTORY_DIR);
-    let entries = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(CoreError::StateStore(format!("read_dir {}: {e}", dir.display()))),
-    };
+fn list_history_manifests(fs: &dyn CheckpointFs) -> Result<Vec<(u64, String)>, CoreError> {
+    let names = fs
+        .list_dir(HISTORY_DIR)
+        .map_err(|e| CoreError::StateStore(format!("list {HISTORY_DIR}: {e}")))?;
     let mut out = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| CoreError::StateStore(format!("read_dir entry: {e}")))?;
-        let fname = entry.file_name();
-        let Some(s) = fname.to_str() else { continue };
+    for s in names {
         if let Some(mid) = s.strip_prefix(HISTORY_PREFIX).and_then(|r| r.strip_suffix(HISTORY_SUFFIX)) {
             if let Ok(ep) = mid.parse::<u64>() {
-                out.push((ep, entry.path()));
+                out.push((ep, format!("{HISTORY_DIR}/{s}")));
             }
         }
     }
@@ -59,7 +52,7 @@ fn list_history_manifests(checkpoint_dir: &Path) -> Result<Vec<(u64, PathBuf)>, 
     Ok(out)
 }
 
-fn pin_manifest_files(manifest: &CheckpointManifest, pinned: &mut BTreeSet<String>) {
+pub(crate) fn pin_manifest_files(manifest: &CheckpointManifest, pinned: &mut BTreeSet<String>) {
     for meta in manifest.groups.iter().flatten() {
         if !meta.parquet_file.is_empty() {
             pinned.insert(meta.parquet_file.clone());
@@ -82,28 +75,18 @@ fn is_staged_manifest_name(name: &str) -> bool {
 }
 
 fn scan_unpinned_subdir(
-    checkpoint_dir: &Path,
+    fs: &dyn CheckpointFs,
     subdir: &str,
     pinned: &BTreeSet<String>,
-    out: &mut Vec<PathBuf>,
+    out: &mut Vec<String>,
 ) -> Result<(), CoreError> {
-    let dir = checkpoint_dir.join(subdir);
-    let entries = match fs::read_dir(&dir) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(CoreError::StateStore(format!("read_dir {}: {e}", dir.display()))),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| CoreError::StateStore(format!("read_dir entry: {e}")))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let fname = entry.file_name();
-        let Some(name) = fname.to_str() else { continue };
+    let names = fs
+        .list_dir(subdir)
+        .map_err(|e| CoreError::StateStore(format!("list {subdir}: {e}")))?;
+    for name in names {
         let rel = format!("{subdir}/{name}");
         if name.ends_with(".tmp") || !pinned.contains(&rel) {
-            out.push(path);
+            out.push(rel);
         }
     }
     Ok(())
@@ -122,10 +105,6 @@ pub fn validate_manifest_upgrade_compat(
     if let (Some(last_schema), Some((init_schema, init_ver))) =
         (manifest.schema_history.last(), runtime.initial_schema())
     {
-        // Only treat `init_schema` as a candidate upgraded schema when its version is >= the
-        // persisted latest version; during crash recovery after online DDL evolution, the fresh
-        // runtime starts at its bootstrap schema_ver (< active_schema_ver) before `schema_history`
-        // is restored.
         let ref_entry = if *init_ver >= last_schema.schema_ver {
             Some(last_schema)
         } else {
@@ -215,15 +194,11 @@ pub fn validate_operator_fingerprints(
 }
 
 impl CheckpointCoordinator {
-    /// Configures bounded checkpoint retention (`1..=64` manifests including head `manifest.json`).
     pub fn with_retain_checkpoints(mut self, retain: usize) -> Self {
         self.retain_checkpoints = retain.clamp(1, 64);
         self
     }
 
-    /// When enabled, `commit_epoch` / `publish_staged_epoch` records obsolete file paths in
-    /// `take_pending_gc_paths()` strictly after atomic `manifest.json` durability so an L2
-    /// async reaper thread can unlink them off the hot path.
     pub fn with_deferred_gc(mut self, enabled: bool) -> Self {
         self.deferred_gc = enabled;
         self
@@ -233,72 +208,52 @@ impl CheckpointCoordinator {
         self.retain_checkpoints
     }
 
-    /// Drains obsolete paths queued strictly after the last durable `manifest.json` publish.
     pub fn take_pending_gc_paths(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.pending_gc_paths)
     }
 
-    /// Loads `manifest.json` (if present) and validates startup upgrade compatibility against
-    /// `runtime` without mutating any runtime or Mode-B state.
     pub fn preflight_upgrade_compat(
         &self,
         runtime: &DeterministicRingRuntime,
     ) -> Result<(), CoreError> {
-        let path = self.manifest_path();
-        if !path.exists() {
+        let Some(manifest) = self.load_verified_manifest()? else {
             return Ok(());
-        }
-        let raw = fs::read(&path)
-            .map_err(|e| CoreError::StateStore(format!("read manifest.json: {e}")))?;
-        let manifest: CheckpointManifest = serde_json::from_slice(&raw)
-            .map_err(|e| CoreError::StateStore(format!("parse manifest.json: {e}")))?;
-        manifest.verify_checksum()?;
+        };
         validate_manifest_upgrade_compat(&manifest, runtime)
     }
 
-    /// Computes all obsolete group/epoch/history files and stray `*.tmp` files safe to unlink
-    /// under `retain_checkpoints`, strictly excluding `manifest.json` and `manifest_staged_e*.json`.
-    pub fn collect_gc_candidates(&self) -> Result<Vec<PathBuf>, CoreError> {
+    /// Collects all relative paths safe to unlink under `retain_checkpoints`.
+    pub(crate) fn collect_gc_rel_candidates(&self) -> Result<Vec<String>, CoreError> {
         let mut pinned = BTreeSet::new();
         pin_manifest_files(&self.manifest, &mut pinned);
 
-        let history = list_history_manifests(&self.checkpoint_dir)?;
+        let history = list_history_manifests(self.fs.as_ref())?;
         let keep_hist = self.retain_checkpoints.saturating_sub(1);
         let split_at = history.len().saturating_sub(keep_hist);
         let mut candidates = Vec::new();
 
-        for (_, obsolete_path) in &history[..split_at] {
-            candidates.push(obsolete_path.clone());
+        for (_, obsolete_rel) in &history[..split_at] {
+            candidates.push(obsolete_rel.clone());
         }
-        for (_, retained_path) in &history[split_at..] {
-            if let Ok(raw) = fs::read(retained_path) {
-                if let Ok(m) = serde_json::from_slice::<CheckpointManifest>(&raw) {
-                    if m.verify_checksum().is_ok() {
-                        pin_manifest_files(&m, &mut pinned);
-                    }
-                }
+        for (_, retained_rel) in &history[split_at..] {
+            if let Ok(m) = read_verified_manifest(self.fs.as_ref(), retained_rel) {
+                pin_manifest_files(&m, &mut pinned);
             }
         }
 
-        scan_unpinned_subdir(&self.checkpoint_dir, "groups", &pinned, &mut candidates)?;
-        scan_unpinned_subdir(&self.checkpoint_dir, "committed", &pinned, &mut candidates)?;
-        scan_unpinned_subdir(&self.checkpoint_dir, "dlq", &pinned, &mut candidates)?;
+        scan_unpinned_subdir(self.fs.as_ref(), "groups", &pinned, &mut candidates)?;
+        scan_unpinned_subdir(self.fs.as_ref(), "committed", &pinned, &mut candidates)?;
+        scan_unpinned_subdir(self.fs.as_ref(), "dlq", &pinned, &mut candidates)?;
 
-        // Stray *.tmp files at checkpoint root or history/ (strictly excluding manifest_staged_e*.json).
-        for dir in [self.checkpoint_dir.clone(), self.checkpoint_dir.join(HISTORY_DIR)] {
-            if let Ok(rd) = fs::read_dir(&dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if !path.is_file() {
-                        continue;
-                    }
-                    let fname = entry.file_name();
-                    let Some(name) = fname.to_str() else { continue };
-                    if name == "manifest.json" || is_staged_manifest_name(name) {
+        for dir in ["", HISTORY_DIR] {
+            if let Ok(names) = self.fs.list_dir(dir) {
+                for name in names {
+                    if name == "manifest.json" || is_staged_manifest_name(&name) {
                         continue;
                     }
                     if name.ends_with(".tmp") {
-                        candidates.push(path);
+                        let rel = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+                        candidates.push(rel);
                     }
                 }
             }
@@ -309,34 +264,54 @@ impl CheckpointCoordinator {
         Ok(candidates)
     }
 
-    /// Synchronously unlinks all safe GC candidates (for startup sweep or direct sync GC).
+    pub fn collect_gc_candidates(&self) -> Result<Vec<PathBuf>, CoreError> {
+        Ok(self
+            .collect_gc_rel_candidates()?
+            .into_iter()
+            .map(|r| self.checkpoint_dir.join(r))
+            .collect())
+    }
+
     pub fn sweep_gc_sync(&mut self) -> Result<usize, CoreError> {
-        let paths = self.collect_gc_candidates()?;
+        let rels = self.collect_gc_rel_candidates()?;
         let mut removed = 0usize;
-        for p in paths {
-            match fs::remove_file(&p) {
+        for rel in rels {
+            match self.fs.remove(&rel) {
                 Ok(()) => removed += 1,
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
                 Err(e) => {
-                    self.last_gc_error = Some(format!("gc remove {}: {e}", p.display()));
+                    self.last_gc_error = Some(format!("gc remove {rel}: {e}"));
                 }
             }
         }
         Ok(removed)
     }
 
-    /// Executes post-publish GC strictly after `manifest.json` is atomically durable.
+    /// Re-syncs all live referenced files + `manifest.json` from primary to mirror when lagging
+    /// and the current publish succeeded without a fresh mirror error.
+    pub(crate) fn maybe_catchup_lagging_mirror(&mut self, mirror_errs_before: u64) {
+        let st = self.fs.mirror_stats();
+        if !st.mirror_lagging || st.mirror_write_errors_total > mirror_errs_before {
+            return;
+        }
+        let mut pinned = BTreeSet::new();
+        pin_manifest_files(&self.manifest, &mut pinned);
+        let mut paths: Vec<String> = pinned.into_iter().collect();
+        paths.push("manifest.json".to_string());
+        if let Err(e) = self.fs.catchup_mirror(&paths) {
+            self.last_gc_error = Some(format!("mirror catchup: {e}"));
+        }
+    }
+
     pub(crate) fn finalize_post_publish_gc(&mut self) {
-        match self.collect_gc_candidates() {
-            Ok(paths) => {
-                if self.deferred_gc {
-                    self.pending_gc_paths.extend(paths);
+        match self.collect_gc_rel_candidates() {
+            Ok(rels) => {
+                if self.deferred_gc && !self.fs.is_mirrored() {
+                    self.pending_gc_paths
+                        .extend(rels.into_iter().map(|r| self.checkpoint_dir.join(r)));
                 } else {
-                    for p in paths {
-                        if let Err(e) = fs::remove_file(&p) {
-                            if e.kind() != ErrorKind::NotFound {
-                                self.last_gc_error = Some(format!("gc remove {}: {e}", p.display()));
-                            }
+                    for rel in rels {
+                        if let Err(e) = self.fs.remove(&rel) {
+                            self.last_gc_error = Some(format!("gc remove {rel}: {e}"));
                         }
                     }
                 }

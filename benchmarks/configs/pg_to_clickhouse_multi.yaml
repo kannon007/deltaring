@@ -1,0 +1,56 @@
+# Benchmark Job: PostgreSQL 16 (32-Table Logical CDC) -> ClickHouse 24 CollapsingMergeTree (S1 Multi-Table Parallel).
+# Used by benchmarks/run_bench.py (--tracks pg-to-clickhouse-multi) for head-to-head comparison vs Debezium+Kafka.
+version: 1
+name: bench_pg_to_clickhouse_multi
+pipeline_id: 304
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: postgres
+  port: 5432
+  user: postgres
+  database: postgres
+  slot_name: deltaring_bench_ch_multi_slot
+  publication: deltaring_bench_pub
+  create_slot: true
+  streaming_v2: true
+  tls:
+    mode: disable
+
+tables:
+  include:
+    - public.bench_orders_*
+
+sink:
+  kind: clickhouse
+  endpoints:
+    - "http://clickhouse:8123"
+  database: analytics
+  user: default
+  engine: collapsing_merge_tree
+  sign_column: sign
+  order_by:
+    - order_id
+  non_replicated_deduplication_window: 1000
+  tls:
+    mode: disable
+
+reconcile:
+  track_fingerprints: true
+  vnode_buckets: 65536
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt
+  checkpoint_interval_ms: 500
+  poll_interval_ms: 25
+
+limits:
+  snapshot_parallelism: 4
+  table_parallelism: 0
+  split_target_rows: 16384
+  max_events_per_round: 4096
+
+observability:
+  metrics_bind: "0.0.0.0:9104"

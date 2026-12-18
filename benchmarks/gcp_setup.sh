@@ -27,10 +27,11 @@ sudo docker pull postgres:16-alpine
 sudo docker pull clickhouse/clickhouse-server:24-alpine
 sudo docker pull apache/kafka:3.9.0
 sudo docker pull quay.io/debezium/connect:3.7.1.Final
-sudo docker pull ghcr.io/kannon007/deltaring:0.1.1
+sudo docker pull "${DELTARING_IMAGE:-ghcr.io/kannon007/deltaring:latest}"
 
 echo ""
 echo "Setup complete. If this is a fresh shell after adding '${USER}' to the docker group, run 'newgrp docker' first."
-echo "Recommended GCP runs:"
+echo "Recommended one-shot GCP runs (~1-2h total, delete VM immediately after copying benchmarks/results/):"
 echo "  python3 benchmarks/run_bench.py --preset medium --tracks all"
-echo "  python3 benchmarks/run_bench.py --preset prod --tracks all"
+echo "  python3 benchmarks/run_bench.py --preset prod --tracks single"
+echo "  python3 benchmarks/run_bench.py --preset prod --tracks multi --multi-tables 32"

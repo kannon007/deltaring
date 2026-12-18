@@ -189,10 +189,27 @@ required-features = ["dialects"]
 name = "real_tls_e2e"
 required-features = ["postgres", "mysql", "kafka", "lakehouse", "olap"]
 
+[[test]]
+name = "s1_parallel_pipeline_and_encoding"
+required-features = ["lakehouse"]
+
+[[test]]
+name = "s2_checkpoint_mirror_and_faults"
+required-features = ["lakehouse"]
+
+[[test]]
+name = "s3_dst_simulation"
+required-features = ["lakehouse"]
+
 [[bench]]
 name = "connector_stage2_bench"
 harness = false
 required-features = ["postgres", "lakehouse", "olap"]
+
+[[bench]]
+name = "stage_timing_profile"
+harness = false
+required-features = ["lakehouse"]
 
 [lints]
 workspace = true

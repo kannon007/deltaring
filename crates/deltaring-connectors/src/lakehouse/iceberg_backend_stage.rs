@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, Int64Array, RecordBatch};
 use arrow_select::concat::concat_batches;
 use deltaring_core::deterministic_hash64;
 
@@ -32,6 +32,58 @@ use crate::lakehouse::iceberg_partition::{
 use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
 use crate::lakehouse::storage::SyncObjectBackend;
 
+/// Tracks strictly monotonic single-`Int64` primary keys on a fresh empty Iceberg table so
+/// disjoint initial-snapshot splits avoid writing redundant Equality Delete files.
+/// Conservatively disabled whenever opening a non-empty table (including after crash/restart)
+/// or upon any non-monotonic key, delete, or direct append.
+#[derive(Clone, Debug)]
+pub(crate) enum MonotonicPkTracker {
+    EmptyTable,
+    Tracking { col: String, max_pk: i64 },
+    Disabled,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum MonotonicPkUpdate {
+    Disable,
+    Advance { col: String, max_pk: i64 },
+}
+
+fn check_strictly_monotonic_int64(
+    tracker: &MonotonicPkTracker,
+    req: &IcebergEqualityCommitRequest<'_>,
+) -> Option<(String, i64)> {
+    if !req.delete_key_batches.is_empty() || req.equality_columns.len() != 1 {
+        return None;
+    }
+    let pk_col = req.equality_columns[0].as_str();
+    let mut last: Option<i64> = match tracker {
+        MonotonicPkTracker::EmptyTable => None,
+        MonotonicPkTracker::Tracking { col, max_pk } if col == pk_col => Some(*max_pk),
+        _ => return None,
+    };
+    let mut saw_any = false;
+    for b in req.upsert_batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
+        let col = b.column_by_name(pk_col)?.as_any().downcast_ref::<Int64Array>()?;
+        if col.null_count() > 0 {
+            return None;
+        }
+        for &v in col.values() {
+            if let Some(prev) = last {
+                if v <= prev {
+                    return None;
+                }
+            }
+            last = Some(v);
+            saw_any = true;
+        }
+    }
+    saw_any.then(|| (pk_col.to_string(), last.expect("saw_any")))
+}
+
 #[derive(Debug)]
 pub(crate) struct StagedIcebergBackendCommit {
     pub next_version: u64,
@@ -47,6 +99,7 @@ pub(crate) struct StagedIcebergBackendCommit {
     pub manifest_file_rel: String,
     pub manifest_list_rel: String,
     pub written_rels: Vec<String>,
+    pub next_monotonic_pk: MonotonicPkUpdate,
 }
 
 #[derive(Debug)]
@@ -224,6 +277,7 @@ impl SyncIcebergV2Committer {
             added_records: total_rows, added_bytes: written.added_bytes,
             first_data_rel: written.first_data_rel, manifest_file_rel: mf_rel,
             manifest_list_rel: ml_rel, written_rels: written.written_rels,
+            next_monotonic_pk: MonotonicPkUpdate::Disable,
         })))
     }
 
@@ -233,6 +287,13 @@ impl SyncIcebergV2Committer {
     ) -> Result<PreparedBackendOutcome, LakehouseError> {
         if self.find_epoch_snapshot(req.epoch_id).is_some() {
             return Ok(PreparedBackendOutcome::AlreadyCommitted { version: self.current_version() });
+        }
+        if let Some((col, max_pk)) = check_strictly_monotonic_int64(&self.monotonic_pk, req) {
+            let mut out = self.prepare_append_batches(req.epoch_id, req.committed_at_ms, req.upsert_batches)?;
+            if let PreparedBackendOutcome::Staged(ref mut s) = out {
+                s.next_monotonic_pk = MonotonicPkUpdate::Advance { col, max_pk };
+            }
+            return Ok(out);
         }
         let Some(prep) = prepare_iceberg_equality_commit(
             &self.state.table_name, &self.state.location, self.state.current_version,
@@ -266,6 +327,7 @@ impl SyncIcebergV2Committer {
             added_records: prep.receipt.added_data_records + prep.receipt.added_equality_deletes,
             added_bytes, first_data_rel, manifest_file_rel: mf_rel,
             manifest_list_rel: prep.manifest_list_rel_path, written_rels,
+            next_monotonic_pk: MonotonicPkUpdate::Disable,
         })))
     }
 
@@ -277,6 +339,10 @@ impl SyncIcebergV2Committer {
             &staged.metadata_rel_path, &staged.metadata_json, self.state.current_version, staged.next_version,
         )?;
         self.state.apply_commit(staged.next_version, staged.metadata, staged.active_manifests);
+        self.monotonic_pk = match staged.next_monotonic_pk {
+            MonotonicPkUpdate::Advance { col, max_pk } => MonotonicPkTracker::Tracking { col, max_pk },
+            MonotonicPkUpdate::Disable => MonotonicPkTracker::Disabled,
+        };
         let _ = self.backend.put("metadata/version-hint.text", format!("{}\n", staged.next_version).as_bytes());
         Ok(IcebergCommitReceipt {
             metadata_version: staged.next_version, snapshot_id: staged.snapshot_id,

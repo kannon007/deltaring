@@ -9,7 +9,7 @@
 //! - Atomic CAS `replace` commit (`hard_link` / S3 `If-None-Match: *`) with uncommitted-file cleanup
 //!   and reload+retry on `OptimisticLockConflict`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -263,51 +263,53 @@ pub fn compact_iceberg_table(
         let mut out_idx = 0u32;
 
         type CachedDeleteKeys = (Vec<usize>, HashSet<Vec<u8>>);
+        type MaxDelSeqEntry = (Vec<usize>, HashMap<Vec<u8>, i64>);
+        type PartDelMap = (Vec<usize>, RowConverter, HashMap<Vec<u8>, i64>);
         let mut del_file_cache: BTreeMap<String, CachedDeleteKeys> = BTreeMap::new();
         for (pvals, cands) in &planned_parts {
             let pdir = format_partition_dir(pvals, &part_fields);
             let mut buffered: Vec<RecordBatch> = Vec::new();
             let mut buf_bytes = 0u64;
-            let mut part_dels: Vec<&LiveDeleteFile> = all_live_dels
-                .iter()
-                .filter(|d| delete_applies_to_partition(&d.pvals, pvals))
-                .collect();
-            part_dels.sort_by_key(|d| d.del_seq);
-            let mut active_start = usize::MAX;
-            let mut merged_dels: Vec<(Vec<usize>, RowConverter, HashSet<Vec<u8>>)> = Vec::new();
+            let mut by_eq: BTreeMap<Vec<i32>, MaxDelSeqEntry> = BTreeMap::new();
+            for d in all_live_dels.iter().filter(|d| delete_applies_to_partition(&d.pvals, pvals)) {
+                if !del_file_cache.contains_key(&d.rel_path) {
+                    let dref = IcebergEqDeleteRef { rel_path: d.rel_path.clone(), equality_ids: d.equality_ids.clone() };
+                    let (cidx, _, keys) = load_backend_eq_delete_set(backend.as_ref(), &dref, &target_schema)?;
+                    del_file_cache.insert(d.rel_path.clone(), (cidx, keys));
+                }
+                let (cidx, keys) = del_file_cache.get(&d.rel_path).expect("cached");
+                let (_, max_seq_map) = by_eq
+                    .entry(d.equality_ids.clone())
+                    .or_insert_with(|| (cidx.clone(), HashMap::with_capacity(keys.len())));
+                for k in keys {
+                    max_seq_map
+                        .entry(k.clone())
+                        .and_modify(|s| *s = (*s).max(d.del_seq))
+                        .or_insert(d.del_seq);
+                }
+            }
+            let mut part_del_maps: Vec<PartDelMap> = Vec::with_capacity(by_eq.len());
+            for (_, (cidx, max_seq_map)) in by_eq {
+                let sfs: Vec<SortField> = cidx
+                    .iter()
+                    .map(|&i| SortField::new(target_schema.field(i).data_type().clone()))
+                    .collect();
+                part_del_maps.push((cidx, RowConverter::new(sfs)?, max_seq_map));
+            }
 
             for df in cands {
-                let start = part_dels.partition_point(|d| d.del_seq <= df.data_seq);
-                if start != active_start {
-                    active_start = start;
-                    merged_dels.clear();
-                    let mut by_eq: BTreeMap<Vec<i32>, CachedDeleteKeys> = BTreeMap::new();
-                    for d in &part_dels[start..] {
-                        if !del_file_cache.contains_key(&d.rel_path) {
-                            let dref = IcebergEqDeleteRef { rel_path: d.rel_path.clone(), equality_ids: d.equality_ids.clone() };
-                            let (cidx, _, keys) = load_backend_eq_delete_set(backend.as_ref(), &dref, &target_schema)?;
-                            del_file_cache.insert(d.rel_path.clone(), (cidx, keys));
-                        }
-                        let (cidx, keys) = del_file_cache.get(&d.rel_path).expect("cached");
-                        match by_eq.get_mut(&d.equality_ids) {
-                            Some((_, acc)) => acc.extend(keys.iter().cloned()),
-                            None => { by_eq.insert(d.equality_ids.clone(), (cidx.clone(), keys.clone())); }
-                        }
-                    }
-                    for (_, (cidx, keys)) in by_eq {
-                        let sfs: Vec<SortField> = cidx.iter().map(|&i| SortField::new(target_schema.field(i).data_type().clone())).collect();
-                        merged_dels.push((cidx, RowConverter::new(sfs)?, keys));
-                    }
-                }
                 let raw = Bytes::from(backend.get(&df.rel_path)?);
                 let reader = ParquetRecordBatchReaderBuilder::try_new(raw)?.with_batch_size(4096).build()?;
                 for rb in reader {
                     let mut b = project_parquet_batch_by_field_id(&rb?, &target_schema)?;
-                    for (cidx, conv, dkeys) in &merged_dels {
-                        if b.num_rows() == 0 || dkeys.is_empty() { continue; }
+                    for (cidx, conv, max_seq_map) in &part_del_maps {
+                        if b.num_rows() == 0 || max_seq_map.is_empty() { continue; }
                         let kcols: Vec<ArrayRef> = cidx.iter().map(|&i| Arc::clone(b.column(i))).collect();
                         let rows = conv.convert_columns(&kcols)?;
-                        let keep: Vec<u32> = (0..b.num_rows()).filter(|&r| !dkeys.contains(rows.row(r).as_ref())).map(|r| r as u32).collect();
+                        let keep: Vec<u32> = (0..b.num_rows())
+                            .filter(|&r| !max_seq_map.get(rows.row(r).as_ref()).is_some_and(|&ds| ds > df.data_seq))
+                            .map(|r| r as u32)
+                            .collect();
                         if keep.len() < b.num_rows() { b = take_record_batch(&b, &UInt32Array::from(keep))?; }
                     }
                     if b.num_rows() > 0 {

@@ -20,7 +20,7 @@ use crate::lakehouse::avro_ocf::{
     decode_manifest_list, ManifestDataFile, ManifestEntryRecord, ManifestListEntry,
 };
 pub use crate::lakehouse::iceberg_backend_sink::SyncIcebergTransactionalSink;
-use crate::lakehouse::iceberg_backend_stage::PreparedBackendOutcome;
+use crate::lakehouse::iceberg_backend_stage::{MonotonicPkTracker, PreparedBackendOutcome};
 use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
 use crate::lakehouse::iceberg_meta::prepare_iceberg_schema_only;
 use crate::lakehouse::iceberg_model::{
@@ -254,6 +254,7 @@ pub struct SyncIcebergV2Committer {
     pub(crate) parallel_encode_chunk_rows: usize,
     pub(crate) parallel_encode_workers: usize,
     pub(crate) state: IcebergTableState,
+    pub(crate) monotonic_pk: MonotonicPkTracker,
 }
 
 impl SyncIcebergV2Committer {
@@ -267,6 +268,11 @@ impl SyncIcebergV2Committer {
             state.location = meta.location.clone();
             state.apply_commit(v, meta, manifests);
         }
+        let monotonic_pk = if state.active_manifests.is_empty() {
+            MonotonicPkTracker::EmptyTable
+        } else {
+            MonotonicPkTracker::Disabled
+        };
         Ok(Self {
             backend,
             partition_specs,
@@ -274,6 +280,7 @@ impl SyncIcebergV2Committer {
             parallel_encode_chunk_rows: DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
             parallel_encode_workers: 0,
             state,
+            monotonic_pk,
         })
     }
 

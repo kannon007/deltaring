@@ -8,6 +8,7 @@ pub mod auto_reg;
 pub mod bridge;
 pub mod catalog;
 pub mod cdc_stream;
+mod cdc_stream_batch;
 mod cdc_stream_dml;
 pub mod cdc_stream_meta;
 pub mod client;

@@ -9,11 +9,12 @@
 //! - Atomic CAS `replace` commit (`hard_link` / S3 `If-None-Match: *`) with uncommitted-file cleanup
 //!   and reload+retry on `OptimisticLockConflict`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
+use arrow_row::{RowConverter, SortField};
 use arrow_select::take::take_record_batch;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -261,25 +262,48 @@ pub fn compact_iceberg_table(
         let (mut output_rows, mut bytes_after, mut hash_mix) = (0u64, 0u64, next_v ^ (attempt as u64));
         let mut out_idx = 0u32;
 
+        type CachedDeleteKeys = (Vec<usize>, HashSet<Vec<u8>>);
+        let mut del_file_cache: BTreeMap<String, CachedDeleteKeys> = BTreeMap::new();
         for (pvals, cands) in &planned_parts {
             let pdir = format_partition_dir(pvals, &part_fields);
             let mut buffered: Vec<RecordBatch> = Vec::new();
             let mut buf_bytes = 0u64;
+            let mut part_dels: Vec<&LiveDeleteFile> = all_live_dels
+                .iter()
+                .filter(|d| delete_applies_to_partition(&d.pvals, pvals))
+                .collect();
+            part_dels.sort_by_key(|d| d.del_seq);
+            let mut active_start = usize::MAX;
+            let mut merged_dels: Vec<(Vec<usize>, RowConverter, HashSet<Vec<u8>>)> = Vec::new();
 
             for df in cands {
-                let app_dels: Vec<IcebergEqDeleteRef> = all_live_dels.iter()
-                    .filter(|d| delete_applies_to_partition(&d.pvals, pvals) && d.del_seq > df.data_seq)
-                    .map(|d| IcebergEqDeleteRef { rel_path: d.rel_path.clone(), equality_ids: d.equality_ids.clone() })
-                    .collect();
-                let mut loaded_dels = Vec::with_capacity(app_dels.len());
-                for d in &app_dels {
-                    loaded_dels.push(load_backend_eq_delete_set(backend.as_ref(), d, &target_schema)?);
+                let start = part_dels.partition_point(|d| d.del_seq <= df.data_seq);
+                if start != active_start {
+                    active_start = start;
+                    merged_dels.clear();
+                    let mut by_eq: BTreeMap<Vec<i32>, CachedDeleteKeys> = BTreeMap::new();
+                    for d in &part_dels[start..] {
+                        if !del_file_cache.contains_key(&d.rel_path) {
+                            let dref = IcebergEqDeleteRef { rel_path: d.rel_path.clone(), equality_ids: d.equality_ids.clone() };
+                            let (cidx, _, keys) = load_backend_eq_delete_set(backend.as_ref(), &dref, &target_schema)?;
+                            del_file_cache.insert(d.rel_path.clone(), (cidx, keys));
+                        }
+                        let (cidx, keys) = del_file_cache.get(&d.rel_path).expect("cached");
+                        match by_eq.get_mut(&d.equality_ids) {
+                            Some((_, acc)) => acc.extend(keys.iter().cloned()),
+                            None => { by_eq.insert(d.equality_ids.clone(), (cidx.clone(), keys.clone())); }
+                        }
+                    }
+                    for (_, (cidx, keys)) in by_eq {
+                        let sfs: Vec<SortField> = cidx.iter().map(|&i| SortField::new(target_schema.field(i).data_type().clone())).collect();
+                        merged_dels.push((cidx, RowConverter::new(sfs)?, keys));
+                    }
                 }
                 let raw = Bytes::from(backend.get(&df.rel_path)?);
                 let reader = ParquetRecordBatchReaderBuilder::try_new(raw)?.with_batch_size(4096).build()?;
                 for rb in reader {
                     let mut b = project_parquet_batch_by_field_id(&rb?, &target_schema)?;
-                    for (cidx, conv, dkeys) in &loaded_dels {
+                    for (cidx, conv, dkeys) in &merged_dels {
                         if b.num_rows() == 0 || dkeys.is_empty() { continue; }
                         let kcols: Vec<ArrayRef> = cidx.iter().map(|&i| Arc::clone(b.column(i))).collect();
                         let rows = conv.convert_columns(&kcols)?;

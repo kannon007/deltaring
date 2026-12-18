@@ -12,10 +12,10 @@ use deltaring_connector::{
     CdcEvent, ConnectorError, CursorFence, MultiplexedCdcStream, OpaqueCursor, TableSpec,
 };
 
-use crate::pg_wal::cdc_stream_dml::{
-    handle_delete, handle_insert, handle_relation, handle_update, pg_err, stage_toast,
-    PgTrackedTable, RelationRoutingCtx,
+use crate::pg_wal::cdc_stream_batch::{
+    dispatch_delete, dispatch_insert, dispatch_update, flush_pending_wal, PendingWalBatch,
 };
+use crate::pg_wal::cdc_stream_dml::{handle_relation, pg_err, stage_toast, PgTrackedTable, RelationRoutingCtx};
 use crate::pg_wal::cdc_stream_meta::{
     discover_partition_roots, emit_pg_heartbeat, ensure_pg_slot, query_current_wal_lsn,
     query_pubviaroot, validate_pg_ident, HEARTBEAT_MESSAGE_PREFIX,
@@ -53,6 +53,7 @@ pub struct PgMultiplexedCdcStream {
     in_stream_xid: Option<u64>,
     current_stream_subxid: Option<u64>,
     queued: VecDeque<CdcEvent>,
+    pending_wal: Option<PendingWalBatch>,
     tables: BTreeMap<(String, String), PgTrackedTable>,
     rel_to_key: BTreeMap<u32, (String, String)>,
     rel_meta: BTreeMap<u32, PgRelation>,
@@ -93,7 +94,7 @@ impl PgMultiplexedCdcStream {
             received_lsn: start_lsn, durable_flush_lsn: start_lsn, last_server_ts_us: 0,
             last_heartbeat_at: Instant::now(), active_regular_xid: None,
             open_stream_xids: BTreeSet::new(), in_stream_xid: None, current_stream_subxid: None,
-            queued: VecDeque::new(), tables: map, rel_to_key: BTreeMap::new(),
+            queued: VecDeque::new(), pending_wal: None, tables: map, rel_to_key: BTreeMap::new(),
             rel_meta: BTreeMap::new(), rel_is_child: BTreeSet::new(), child_to_root,
         })
     }
@@ -128,14 +129,16 @@ impl PgMultiplexedCdcStream {
         self.repl.send_standby_status_update(&frame).map_err(pg_err)
     }
 
-    fn maybe_switch_stream_subxid(&mut self, subxid_opt: Option<u32>) {
+    fn maybe_switch_stream_subxid(&mut self, subxid_opt: Option<u32>) -> Result<(), ConnectorError> {
         if let (Some(top_xid), Some(sub32)) = (self.in_stream_xid, subxid_opt) {
             let sub64 = u64::from(sub32);
             if self.current_stream_subxid != Some(sub64) {
+                flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
                 self.current_stream_subxid = Some(sub64);
                 self.queued.push_back(CdcEvent::SubBegin { xid: top_xid, subxid: sub64 });
             }
         }
+        Ok(())
     }
 
     fn handle_pgoutput(
@@ -148,13 +151,14 @@ impl PgMultiplexedCdcStream {
         let cur = OpaqueCursor::from_u64(wal_lsn);
         if matches!(
             msg,
-            PgOutputMessage::Insert { .. }
-                | PgOutputMessage::Update { .. }
-                | PgOutputMessage::Delete { .. }
-                | PgOutputMessage::Truncate { .. }
+            PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. }
+                | PgOutputMessage::Delete { .. } | PgOutputMessage::Truncate { .. }
                 | PgOutputMessage::Message { .. }
         ) {
-            self.maybe_switch_stream_subxid(subxid_opt);
+            self.maybe_switch_stream_subxid(subxid_opt)?;
+        }
+        if !matches!(msg, PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. }) {
+            flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
         }
         let eff_xid = self.effective_xid();
         let eff_sub = self.effective_subxid();
@@ -169,8 +173,7 @@ impl PgMultiplexedCdcStream {
                 self.active_regular_xid = Some(xid64);
                 self.last_server_ts_us = self.last_server_ts_us.max(commit_ts_us);
                 self.queued.push_back(CdcEvent::Begin {
-                    xid: xid64,
-                    cursor: OpaqueCursor::from_u64(final_lsn),
+                    xid: xid64, cursor: OpaqueCursor::from_u64(final_lsn),
                     commit_ts_ms: pg_ts_us_to_unix_us(commit_ts_us) / 1000,
                 });
             }
@@ -181,29 +184,21 @@ impl PgMultiplexedCdcStream {
                 if first_segment || !self.open_stream_xids.contains(&xid64) {
                     self.open_stream_xids.insert(xid64);
                     self.queued.push_back(CdcEvent::Begin {
-                        xid: xid64,
-                        cursor: cur,
+                        xid: xid64, cursor: cur,
                         commit_ts_ms: pg_ts_us_to_unix_us(self.last_server_ts_us) / 1000,
                     });
                 }
             }
-            PgOutputMessage::StreamStop => {
-                self.in_stream_xid = None;
-                self.current_stream_subxid = None;
-            }
+            PgOutputMessage::StreamStop => { self.in_stream_xid = None; self.current_stream_subxid = None; }
             PgOutputMessage::StreamCommit { xid, end_lsn, commit_ts_us, .. } => {
                 let xid64 = u64::from(xid);
                 self.open_stream_xids.remove(&xid64);
-                if self.in_stream_xid == Some(xid64) {
-                    self.in_stream_xid = None;
-                    self.current_stream_subxid = None;
-                }
+                if self.in_stream_xid == Some(xid64) { self.in_stream_xid = None; self.current_stream_subxid = None; }
                 for t in self.tables.values_mut() { t.apply_commit(xid64); }
                 self.received_lsn = self.received_lsn.max(end_lsn);
                 self.last_server_ts_us = self.last_server_ts_us.max(commit_ts_us);
                 self.queued.push_back(CdcEvent::Commit {
-                    xid: xid64,
-                    cursor: OpaqueCursor::from_u64(end_lsn),
+                    xid: xid64, cursor: OpaqueCursor::from_u64(end_lsn),
                     commit_ts_ms: pg_ts_us_to_unix_us(commit_ts_us) / 1000,
                 });
             }
@@ -211,10 +206,7 @@ impl PgMultiplexedCdcStream {
                 let (xid64, sub64) = (u64::from(xid), u64::from(subxid));
                 if sub64 == xid64 {
                     self.open_stream_xids.remove(&xid64);
-                    if self.in_stream_xid == Some(xid64) {
-                        self.in_stream_xid = None;
-                        self.current_stream_subxid = None;
-                    }
+                    if self.in_stream_xid == Some(xid64) { self.in_stream_xid = None; self.current_stream_subxid = None; }
                     for t in self.tables.values_mut() { t.abort_xid(xid64); }
                     self.queued.push_back(CdcEvent::Abort { xid: xid64 });
                 } else {
@@ -224,29 +216,24 @@ impl PgMultiplexedCdcStream {
             }
             PgOutputMessage::Relation(rel) => {
                 let mut ctx = RelationRoutingCtx {
-                    tables: &mut self.tables,
-                    rel_to_key: &mut self.rel_to_key,
-                    rel_meta: &mut self.rel_meta,
-                    rel_is_child: &mut self.rel_is_child,
-                    child_to_root: &mut self.child_to_root,
-                    meta: &mut self.meta,
-                    fold_partitioned: self.fold_partitioned_tables,
-                    pubviaroot: self.pubviaroot,
+                    tables: &mut self.tables, rel_to_key: &mut self.rel_to_key, rel_meta: &mut self.rel_meta,
+                    rel_is_child: &mut self.rel_is_child, child_to_root: &mut self.child_to_root,
+                    meta: &mut self.meta, fold_partitioned: self.fold_partitioned_tables, pubviaroot: self.pubviaroot,
                 };
                 handle_relation(&mut ctx, eff_xid, &mut self.queued, rel, cur)?;
             }
-            PgOutputMessage::Insert { rel_id, tuple } => handle_insert(
-                &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id,
-                self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &tuple, cur,
+            PgOutputMessage::Insert { rel_id, tuple } => dispatch_insert(
+                &mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta,
+                self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &tuple, cur,
             )?,
-            PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => handle_update(
-                &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id,
-                self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id,
+            PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => dispatch_update(
+                &mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta,
+                self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id,
                 old_tuple.as_ref(), &new_tuple, cur,
             )?,
-            PgOutputMessage::Delete { rel_id, old_tuple } => handle_delete(
-                &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id,
-                self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &old_tuple, cur,
+            PgOutputMessage::Delete { rel_id, old_tuple } => dispatch_delete(
+                &mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta,
+                self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &old_tuple, cur,
             )?,
             PgOutputMessage::Truncate { rel_ids, .. } => {
                 let mut hit = Vec::new();
@@ -327,6 +314,10 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
         }
         loop {
             let Some(raw) = self.repl.read_copy_data(self.poll_timeout).map_err(pg_err)? else {
+                flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
+                if let Some(ev) = self.queued.pop_front() {
+                    return Ok(Some(ev));
+                }
                 if self.heartbeat_emit_supported
                     && !self.heartbeat_interval.is_zero()
                     && self.last_heartbeat_at.elapsed() >= self.heartbeat_interval
@@ -344,6 +335,7 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
             };
             match decode_copy_data(&raw).map_err(pg_err)? {
                 CopyDataMessage::PrimaryKeepalive(ka) => {
+                    flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
                     self.last_server_ts_us = self.last_server_ts_us.max(ka.server_ts_us);
                     let mut idle_advance = false;
                     if self.is_idle_no_open_txns() && ka.wal_end > self.received_lsn.max(self.durable_flush_lsn) {

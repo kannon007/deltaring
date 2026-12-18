@@ -180,6 +180,7 @@ pub fn lower_epoch_batches_with_kinds(
             }
         }
         LoweringPath::OrderedOpStream => {
+            let mut op_parts: Vec<RecordBatch> = Vec::with_capacity(clean_parts.len());
             for (b, ws, _) in clean_parts {
                 if let Some(op_batch) =
                     attach_op_column_expanded(&b, ws.as_deref(), &mut out.ledger.zero_weight_dropped_rows)?
@@ -187,8 +188,14 @@ pub fn lower_epoch_batches_with_kinds(
                     let n = op_batch.num_rows() as u64;
                     out.ledger.logical_in_rows += n;
                     out.ledger.ordered_stream_rows += n;
-                    out.ordered_op_batches.push(op_batch);
+                    op_parts.push(op_batch);
                 }
+            }
+            if op_parts.len() > 1 && op_parts.windows(2).all(|w| w[0].schema() == w[1].schema()) {
+                let sc = op_parts[0].schema();
+                out.ordered_op_batches.push(concat_batches(&sc, &op_parts)?);
+            } else {
+                out.ordered_op_batches.extend(op_parts);
             }
         }
         LoweringPath::VNodeCompaction => {

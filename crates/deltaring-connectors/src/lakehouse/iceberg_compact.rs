@@ -1,20 +1,16 @@
 //! Commercial C4 — JVM-Free Single-Binary Apache Iceberg v2 Small-File Compactor
 //! (`deltaring-connectors::lakehouse::iceberg_compact`).
-//!
-//! Pure-Arrow streaming merge + Equality Delete cancellation + `arrow_row` sorting (ZERO `arrow-ord`,
-//! ZERO JVM, ZERO L0/L1 core rewrite!), operating identically over Local FS and S3 (`SyncObjectBackend`):
-//! - Partition-aware planning (`size < small_file_threshold_bytes` OR applicable Equality Deletes)
-//! - Safe Equality-Delete drop rule: preserves any delete file at `del_seq` needed by older
-//!   uncompacted data files (`data_seq < del_seq`) during partial compaction!
-//! - Atomic CAS `replace` commit (`hard_link` / S3 `If-None-Match: *`) with uncommitted-file cleanup
-//!   and reload+retry on `OptimisticLockConflict`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+#![forbid(unsafe_code)]
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
+use arrow_array::{ArrayRef, UInt32Array};
 use arrow_row::{RowConverter, SortField};
+use arrow_schema::{DataType, Schema, SchemaRef, TimeUnit};
 use arrow_select::take::take_record_batch;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -23,109 +19,165 @@ use serde::{Deserialize, Serialize};
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::ManifestEntryRecord;
 use crate::lakehouse::iceberg_backend::load_latest_metadata_from_backend;
-use crate::lakehouse::iceberg_backend_source::load_backend_eq_delete_set;
-use crate::lakehouse::iceberg_compact_commit::{
-    write_compaction_manifests_and_metadata, CompactSnapshotInput,
-};
-use crate::lakehouse::iceberg_compact_gc::{
-    expire_snapshots_and_gc_orphans, flush_compacted_chunk,
-};
-pub use crate::lakehouse::iceberg_compact_gc::{
-    count_live_small_files, sort_batch_with_row_converter,
-};
-use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState};
-use crate::lakehouse::iceberg_parquet_scan::{
-    iceberg_schema_to_arrow, project_parquet_batch_by_field_id,
-};
+use crate::lakehouse::iceberg_compact_commit::{write_compaction_manifests_and_metadata, CompactSnapshotInput};
+use crate::lakehouse::iceberg_compact_gc::{expire_snapshots_and_gc_orphans, flush_compacted_chunk};
+pub use crate::lakehouse::iceberg_compact_gc::{count_live_small_files, sort_batch_with_row_converter};
+use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState, PARQUET_FIELD_ID_KEY};
+use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, project_parquet_batch_by_field_id};
 use crate::lakehouse::iceberg_partition::{
-    decode_partitioned_manifest_file, format_partition_dir, parse_partition_fields_from_spec,
-    PartitionValue,
+    decode_partitioned_manifest_file, format_partition_dir, parse_partition_fields_from_spec, PartitionValue,
 };
-use crate::lakehouse::iceberg_source::IcebergEqDeleteRef;
 use crate::lakehouse::storage::SyncObjectBackend;
 
 #[derive(Clone, Debug)]
 pub struct IcebergCompactionConfig {
-    pub target_file_size_bytes: u64,
-    pub small_file_threshold_bytes: u64,
-    pub min_input_files: usize,
-    pub max_input_files_per_partition: Option<usize>,
-    pub max_memory_bytes: u64,
-    pub sort_by: Vec<String>,
-    pub keep_snapshots: usize,
-    pub gc_orphans: bool,
-    pub orphan_min_age_ms: u64,
-    pub dry_run: bool,
-    pub max_cas_retries: usize,
-    pub committed_at_ms: Option<i64>,
+    pub target_file_size_bytes: u64, pub small_file_threshold_bytes: u64, pub min_input_files: usize,
+    pub max_input_files_per_partition: Option<usize>, pub max_memory_bytes: u64, pub sort_by: Vec<String>,
+    pub keep_snapshots: usize, pub gc_orphans: bool, pub orphan_min_age_ms: u64,
+    pub dry_run: bool, pub max_cas_retries: usize, pub committed_at_ms: Option<i64>,
 }
 
 impl Default for IcebergCompactionConfig {
     fn default() -> Self {
         Self {
-            target_file_size_bytes: 128 * 1024 * 1024,
-            small_file_threshold_bytes: 64 * 1024 * 1024,
-            min_input_files: 4,
-            max_input_files_per_partition: None,
-            max_memory_bytes: 256 * 1024 * 1024,
-            sort_by: Vec::new(),
-            keep_snapshots: 5,
-            gc_orphans: false,
-            orphan_min_age_ms: 86_400_000,
-            dry_run: false,
-            max_cas_retries: 3,
-            committed_at_ms: None,
+            target_file_size_bytes: 128 * 1024 * 1024, small_file_threshold_bytes: 64 * 1024 * 1024,
+            min_input_files: 4, max_input_files_per_partition: None, max_memory_bytes: 256 * 1024 * 1024,
+            sort_by: Vec::new(), keep_snapshots: 5, gc_orphans: false, orphan_min_age_ms: 86_400_000,
+            dry_run: false, max_cas_retries: 3, committed_at_ms: None,
         }
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct IcebergCompactionReport {
-    pub table: String,
-    pub dry_run: bool,
-    pub partitions_planned: usize,
-    pub partitions_compacted: usize,
-    pub input_data_files: usize,
-    pub input_delete_files_dropped: usize,
-    pub input_delete_files_retained: usize,
-    pub output_data_files: usize,
-    pub input_rows: u64,
-    pub output_rows: u64,
-    pub bytes_before: u64,
-    pub bytes_after: u64,
-    pub new_snapshot_id: Option<i64>,
-    pub cas_retries: usize,
-    pub expired_snapshots: usize,
-    pub deleted_orphan_files: usize,
+    pub table: String, pub dry_run: bool, pub partitions_planned: usize, pub partitions_compacted: usize,
+    pub input_data_files: usize, pub input_delete_files_dropped: usize, pub input_delete_files_retained: usize,
+    pub output_data_files: usize, pub input_rows: u64, pub output_rows: u64, pub bytes_before: u64,
+    pub bytes_after: u64, pub new_snapshot_id: Option<i64>, pub cas_retries: usize,
+    pub expired_snapshots: usize, pub deleted_orphan_files: usize,
 }
 
 #[derive(Clone)]
 pub(crate) struct LiveDataFile {
-    pub rel_path: String,
-    pub entry: ManifestEntryRecord,
-    pub pvals: Vec<PartitionValue>,
-    pub data_seq: i64,
-    pub size_bytes: u64,
-    pub record_count: u64,
+    pub rel_path: String, pub entry: ManifestEntryRecord, pub pvals: Vec<PartitionValue>,
+    pub data_seq: i64, pub size_bytes: u64, pub record_count: u64,
 }
 
 #[derive(Clone)]
 pub(crate) struct LiveDeleteFile {
-    pub rel_path: String,
-    pub entry: ManifestEntryRecord,
-    pub pvals: Vec<PartitionValue>,
-    pub del_seq: i64,
-    pub equality_ids: Vec<i32>,
+    pub rel_path: String, pub entry: ManifestEntryRecord, pub pvals: Vec<PartitionValue>,
+    pub del_seq: i64, pub equality_ids: Vec<i32>,
 }
 
 fn now_epoch_ms(override_ms: Option<i64>) -> i64 {
-    override_ms.unwrap_or_else(|| {
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
-    })
+    override_ms.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64)
 }
 
 fn delete_applies_to_partition(del_pvals: &[PartitionValue], data_pvals: &[PartitionValue]) -> bool {
     del_pvals.is_empty() || del_pvals == data_pvals
+}
+
+fn decode_iceberg_decimal(b: &[u8]) -> Option<i128> {
+    if b.is_empty() || b.len() > 16 { return None; }
+    let mut buf = [if (b[0] & 0x80) != 0 { 0xFF } else { 0x00 }; 16];
+    buf[16 - b.len()..].copy_from_slice(b);
+    Some(i128::from_be_bytes(buf))
+}
+
+fn cmp_iceberg_bound(dt: &DataType, a: &[u8], b: &[u8]) -> Option<Ordering> {
+    match dt {
+        DataType::Boolean if a.len() == 1 && b.len() == 1 => Some(a[0].cmp(&b[0])),
+        DataType::Int32 | DataType::Date32 => Some(i32::from_le_bytes(a.try_into().ok()?).cmp(&i32::from_le_bytes(b.try_into().ok()?))),
+        DataType::Int64 | DataType::Time64(TimeUnit::Microsecond) | DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            Some(i64::from_le_bytes(a.try_into().ok()?).cmp(&i64::from_le_bytes(b.try_into().ok()?)))
+        }
+        DataType::Float32 => Some(f32::from_le_bytes(a.try_into().ok()?).total_cmp(&f32::from_le_bytes(b.try_into().ok()?))),
+        DataType::Float64 => Some(f64::from_le_bytes(a.try_into().ok()?).total_cmp(&f64::from_le_bytes(b.try_into().ok()?))),
+        DataType::Decimal128(_, _) => Some(decode_iceberg_decimal(a)?.cmp(&decode_iceberg_decimal(b)?)),
+        DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8 | DataType::BinaryView | DataType::Binary | DataType::LargeBinary => Some(a.cmp(b)),
+        _ => None,
+    }
+}
+
+fn delete_pruned_by_bounds(d: &LiveDeleteFile, cands: &[LiveDataFile], schema: &SchemaRef) -> bool {
+    let active: Vec<&LiveDataFile> = cands.iter().filter(|df| d.del_seq > df.data_seq).collect();
+    if active.is_empty() { return true; }
+    if d.equality_ids.len() != 1 { return false; }
+    let fid = d.equality_ids[0];
+    let Some(dt) = schema.fields().iter()
+        .find(|f| f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()) == Some(fid))
+        .map(|f| f.data_type()) else { return false; };
+    let is_float = matches!(dt, DataType::Float32 | DataType::Float64);
+    let ddf = &d.entry.data_file;
+    let (Some(&d_nulls), Some(d_lo), Some(d_hi)) = (
+        ddf.null_value_counts.as_ref().and_then(|m| m.get(&fid)),
+        ddf.lower_bounds.as_ref().and_then(|m| m.get(&fid)),
+        ddf.upper_bounds.as_ref().and_then(|m| m.get(&fid)),
+    ) else { return false; };
+    let d_nans = if is_float {
+        let Some(&v) = ddf.nan_value_counts.as_ref().and_then(|m| m.get(&fid)) else { return false; };
+        v
+    } else { 0 };
+    active.iter().all(|df| {
+        let fdf = &df.entry.data_file;
+        let Some(&f_nulls) = fdf.null_value_counts.as_ref().and_then(|m| m.get(&fid)) else { return false; };
+        if d_nulls > 0 && f_nulls > 0 { return false; }
+        if is_float {
+            let Some(&f_nans) = fdf.nan_value_counts.as_ref().and_then(|m| m.get(&fid)) else { return false; };
+            if d_nans > 0 && f_nans > 0 { return false; }
+        }
+        let (Some(f_lo), Some(f_hi)) = (
+            fdf.lower_bounds.as_ref().and_then(|m| m.get(&fid)),
+            fdf.upper_bounds.as_ref().and_then(|m| m.get(&fid)),
+        ) else { return false; };
+        cmp_iceberg_bound(dt, d_hi, f_lo) == Some(Ordering::Less)
+            || cmp_iceberg_bound(dt, d_lo, f_hi) == Some(Ordering::Greater)
+    })
+}
+
+type EqDelEntry = (Vec<usize>, RowConverter, HashMap<Vec<u8>, i64>);
+
+fn stream_delete_file_into_map(
+    backend: &dyn SyncObjectBackend, d: &LiveDeleteFile, target_schema: &SchemaRef,
+    by_eq: &mut BTreeMap<Vec<i32>, EqDelEntry>, del_mem_bytes: &mut u64, mem_budget: u64,
+) -> Result<(), LakehouseError> {
+    let mut dfields = Vec::with_capacity(d.equality_ids.len());
+    let entry = if let Some(e) = by_eq.get_mut(&d.equality_ids) {
+        for &i in &e.0 { dfields.push(target_schema.field(i).clone()); }
+        e
+    } else {
+        let (mut idxes, mut sfields) = (Vec::with_capacity(d.equality_ids.len()), Vec::with_capacity(d.equality_ids.len()));
+        for &fid in &d.equality_ids {
+            let (idx, f) = target_schema.fields().iter().enumerate()
+                .find(|(_, f)| f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()) == Some(fid))
+                .ok_or_else(|| LakehouseError::InvalidInput(format!("eq field_id {fid} missing")))?;
+            idxes.push(idx); dfields.push((**f).clone()); sfields.push(SortField::new(f.data_type().clone()));
+        }
+        by_eq.entry(d.equality_ids.clone()).or_insert((idxes, RowConverter::new(sfields)?, HashMap::new()))
+    };
+    let del_target = Arc::new(Schema::new(dfields));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(backend.get(&d.rel_path)?))?.with_batch_size(4096).build()?;
+    let overhead = (std::mem::size_of::<(Vec<u8>, i64)>() + 16) as u64;
+    for rb in reader {
+        let proj = project_parquet_batch_by_field_id(&rb?, &del_target)?;
+        let rows = entry.1.convert_columns(proj.columns())?;
+        for r in 0..proj.num_rows() {
+            let row = rows.row(r);
+            let key = row.as_ref();
+            if let Some(prev_seq) = entry.2.get_mut(key) {
+                *prev_seq = (*prev_seq).max(d.del_seq);
+            } else {
+                *del_mem_bytes = del_mem_bytes.saturating_add(key.len() as u64 + overhead);
+                if *del_mem_bytes > mem_budget {
+                    return Err(LakehouseError::InvalidInput(format!(
+                        "compaction memory budget exceeded: delete-key map {} > {} bytes", *del_mem_bytes, mem_budget
+                    )));
+                }
+                entry.2.insert(key.to_vec(), d.del_seq);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Executes partition-aware Iceberg v2 small-file compaction, Equality Delete cancellation,
@@ -192,38 +244,27 @@ pub fn compact_iceberg_table(
 
         for (pvals, mut files) in by_part {
             files.sort_by(|a, b| a.data_seq.cmp(&b.data_seq).then(a.size_bytes.cmp(&b.size_bytes)).then(a.rel_path.cmp(&b.rel_path)));
-            let mut cands = Vec::new();
-            let mut rest = Vec::new();
-            let mut any_has_del = false;
+            let (mut cands, mut rest, mut any_has_del) = (Vec::new(), Vec::new(), false);
             for f in files {
                 let has_del = live_dels.iter().any(|d| delete_applies_to_partition(&d.pvals, &pvals) && d.del_seq > f.data_seq);
                 let eligible = f.size_bytes < cfg.small_file_threshold_bytes || has_del;
-                let within_cap = cfg.max_input_files_per_partition.is_none_or(|cap| cands.len() < cap);
-                if eligible && within_cap {
-                    any_has_del |= has_del;
-                    cands.push(f);
-                } else {
-                    rest.push(f);
-                }
+                if eligible && cfg.max_input_files_per_partition.is_none_or(|cap| cands.len() < cap) {
+                    any_has_del |= has_del; cands.push(f);
+                } else { rest.push(f); }
             }
             if cands.len() >= cfg.min_input_files || (any_has_del && !cands.is_empty()) {
                 input_files += cands.len();
                 for c in &cands { input_rows += c.record_count; bytes_before += c.size_bytes; }
-                planned_parts.push((pvals, cands));
-                uncompacted_data.extend(rest);
-            } else {
-                uncompacted_data.extend(cands);
-                uncompacted_data.extend(rest);
-            }
+                planned_parts.push((pvals, cands)); uncompacted_data.extend(rest);
+            } else { uncompacted_data.extend(cands); uncompacted_data.extend(rest); }
         }
 
         // Safe Equality-Delete drop rule: keep any delete at `del_seq` needed by ANY uncompacted data file with `data_seq < del_seq`!
         let (mut retained_dels, mut dropped_del_count) = (Vec::new(), 0usize);
         for d in &live_dels {
-            let needed = uncompacted_data.iter().any(|u| {
-                delete_applies_to_partition(&d.pvals, &u.pvals) && u.data_seq < d.del_seq
-            });
-            if needed { retained_dels.push(d.clone()); } else { dropped_del_count += 1; }
+            if uncompacted_data.iter().any(|u| delete_applies_to_partition(&d.pvals, &u.pvals) && u.data_seq < d.del_seq) {
+                retained_dels.push(d.clone());
+            } else { dropped_del_count += 1; }
         }
 
         if cfg.dry_run {
@@ -232,70 +273,43 @@ pub fn compact_iceberg_table(
             } else { Default::default() };
             return Ok(IcebergCompactionReport {
                 table: table_name.into(), dry_run: true, partitions_planned: planned_parts.len(),
-                partitions_compacted: 0, input_data_files: input_files,
-                input_delete_files_dropped: dropped_del_count, input_delete_files_retained: retained_dels.len(),
-                output_data_files: 0, input_rows, output_rows: 0, bytes_before, bytes_after: 0,
-                new_snapshot_id: None, cas_retries, expired_snapshots: gc.expired_snapshots,
-                deleted_orphan_files: gc.deleted_orphan_files,
+                input_data_files: input_files, input_delete_files_dropped: dropped_del_count,
+                input_delete_files_retained: retained_dels.len(), input_rows, bytes_before, cas_retries,
+                expired_snapshots: gc.expired_snapshots, deleted_orphan_files: gc.deleted_orphan_files, ..Default::default()
             });
         }
-
         if planned_parts.is_empty() && dropped_del_count == 0 {
             let gc = if cfg.gc_orphans || meta.snapshots.len() > cfg.keep_snapshots {
                 expire_snapshots_and_gc_orphans(backend, cfg.keep_snapshots, cfg.gc_orphans, cfg.orphan_min_age_ms, ts_ms, false, cfg.max_cas_retries)?
             } else { Default::default() };
             return Ok(IcebergCompactionReport {
-                table: table_name.into(), dry_run: false, input_delete_files_retained: retained_dels.len(),
-                cas_retries, expired_snapshots: gc.expired_snapshots, deleted_orphan_files: gc.deleted_orphan_files,
-                ..Default::default()
+                table: table_name.into(), input_delete_files_retained: retained_dels.len(), cas_retries,
+                expired_snapshots: gc.expired_snapshots, deleted_orphan_files: gc.deleted_orphan_files, ..Default::default()
             });
         }
 
         let next_v = cur_v + 1;
         let new_seq = meta.last_sequence_number + 1;
         let trimmed_loc = meta.location.trim_end_matches('/');
-        let flush_budget = cfg.target_file_size_bytes.min(cfg.max_memory_bytes / 2).max(64 * 1024);
-        let all_live_dels = &live_dels;
+        let mem_budget = if cfg.max_memory_bytes == 0 { 256 * 1024 * 1024 } else { cfg.max_memory_bytes };
+        let flush_budget = cfg.target_file_size_bytes.min(mem_budget / 2).max(64 * 1024);
 
         let mut new_data_entries: Vec<(ManifestEntryRecord, Vec<PartitionValue>)> = Vec::new();
         let mut uploaded_rels: Vec<String> = Vec::new();
-        let (mut output_rows, mut bytes_after, mut hash_mix) = (0u64, 0u64, next_v ^ (attempt as u64));
-        let mut out_idx = 0u32;
+        let (mut output_rows, mut bytes_after, mut hash_mix, mut out_idx) = (0u64, 0u64, next_v ^ (attempt as u64), 0u32);
 
-        type CachedDeleteKeys = (Vec<usize>, HashSet<Vec<u8>>);
-        type MaxDelSeqEntry = (Vec<usize>, HashMap<Vec<u8>, i64>);
-        type PartDelMap = (Vec<usize>, RowConverter, HashMap<Vec<u8>, i64>);
-        let mut del_file_cache: BTreeMap<String, CachedDeleteKeys> = BTreeMap::new();
         for (pvals, cands) in &planned_parts {
             let pdir = format_partition_dir(pvals, &part_fields);
-            let mut buffered: Vec<RecordBatch> = Vec::new();
-            let mut buf_bytes = 0u64;
-            let mut by_eq: BTreeMap<Vec<i32>, MaxDelSeqEntry> = BTreeMap::new();
-            for d in all_live_dels.iter().filter(|d| delete_applies_to_partition(&d.pvals, pvals)) {
-                if !del_file_cache.contains_key(&d.rel_path) {
-                    let dref = IcebergEqDeleteRef { rel_path: d.rel_path.clone(), equality_ids: d.equality_ids.clone() };
-                    let (cidx, _, keys) = load_backend_eq_delete_set(backend.as_ref(), &dref, &target_schema)?;
-                    del_file_cache.insert(d.rel_path.clone(), (cidx, keys));
-                }
-                let (cidx, keys) = del_file_cache.get(&d.rel_path).expect("cached");
-                let (_, max_seq_map) = by_eq
-                    .entry(d.equality_ids.clone())
-                    .or_insert_with(|| (cidx.clone(), HashMap::with_capacity(keys.len())));
-                for k in keys {
-                    max_seq_map
-                        .entry(k.clone())
-                        .and_modify(|s| *s = (*s).max(d.del_seq))
-                        .or_insert(d.del_seq);
+            let (mut buffered, mut buf_bytes, mut del_mem_bytes) = (Vec::new(), 0u64, 0u64);
+            let mut by_eq: BTreeMap<Vec<i32>, EqDelEntry> = BTreeMap::new();
+            for d in live_dels.iter().filter(|d| delete_applies_to_partition(&d.pvals, pvals)) {
+                if delete_pruned_by_bounds(d, cands, &target_schema) { continue; }
+                if let Err(e) = stream_delete_file_into_map(backend.as_ref(), d, &target_schema, &mut by_eq, &mut del_mem_bytes, mem_budget) {
+                    for rel in &uploaded_rels { let _ = backend.delete(rel); }
+                    return Err(e);
                 }
             }
-            let mut part_del_maps: Vec<PartDelMap> = Vec::with_capacity(by_eq.len());
-            for (_, (cidx, max_seq_map)) in by_eq {
-                let sfs: Vec<SortField> = cidx
-                    .iter()
-                    .map(|&i| SortField::new(target_schema.field(i).data_type().clone()))
-                    .collect();
-                part_del_maps.push((cidx, RowConverter::new(sfs)?, max_seq_map));
-            }
+            let part_del_maps: Vec<EqDelEntry> = by_eq.into_values().collect();
 
             for df in cands {
                 let raw = Bytes::from(backend.get(&df.rel_path)?);
@@ -312,10 +326,7 @@ pub fn compact_iceberg_table(
                             .collect();
                         if keep.len() < b.num_rows() { b = take_record_batch(&b, &UInt32Array::from(keep))?; }
                     }
-                    if b.num_rows() > 0 {
-                        buf_bytes += b.get_array_memory_size() as u64;
-                        buffered.push(b);
-                    }
+                    if b.num_rows() > 0 { buf_bytes += b.get_array_memory_size() as u64; buffered.push(b); }
                     if buf_bytes >= flush_budget {
                         let (ent, rel, nbytes, nrows, ch) = flush_compacted_chunk(
                             backend.as_ref(), trimmed_loc, &pdir, &target_schema, &field_ids,
@@ -328,6 +339,7 @@ pub fn compact_iceberg_table(
                     }
                 }
             }
+            drop(part_del_maps);
             if !buffered.is_empty() {
                 let (ent, rel, nbytes, nrows, ch) = flush_compacted_chunk(
                     backend.as_ref(), trimmed_loc, &pdir, &target_schema, &field_ids,
@@ -377,4 +389,280 @@ pub fn compact_iceberg_table(
         }
     }
     Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::Field;
+    use deltaring_connector::{SourceMetadata, SplitEnumerator, SplitReader, TableId};
+
+    use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
+    use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
+    use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
+    use crate::lakehouse::storage::{LocalFsBackend, ObjectMetaInfo};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        p.push(format!("deltaring_compact_{tag}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        p
+    }
+
+    struct SpyBackend {
+        inner: LocalFsBackend,
+        reads: Mutex<Vec<String>>,
+    }
+
+    impl SpyBackend {
+        fn new(inner: LocalFsBackend) -> Self { Self { inner, reads: Mutex::new(Vec::new()) } }
+        fn read_paths(&self) -> Vec<String> { self.reads.lock().unwrap().clone() }
+    }
+
+    impl std::fmt::Debug for SpyBackend {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { write!(f, "SpyBackend") }
+    }
+
+    impl SyncObjectBackend for SpyBackend {
+        fn root_uri(&self) -> &str { self.inner.root_uri() }
+        fn head(&self, rel: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> { self.inner.head(rel) }
+        fn get(&self, rel: &str) -> Result<Vec<u8>, LakehouseError> {
+            self.reads.lock().unwrap().push(rel.to_string());
+            self.inner.get(rel)
+        }
+        fn get_if_exists(&self, rel: &str) -> Result<Option<Vec<u8>>, LakehouseError> { self.inner.get_if_exists(rel) }
+        fn put(&self, rel: &str, data: &[u8]) -> Result<(), LakehouseError> { self.inner.put(rel, data) }
+        fn put_if_absent(&self, rel: &str, data: &[u8], cur: u64, next: u64) -> Result<(), LakehouseError> {
+            self.inner.put_if_absent(rel, data, cur, next)
+        }
+        fn delete(&self, rel: &str) -> Result<(), LakehouseError> { self.inner.delete(rel) }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> { self.inner.list_prefix(prefix) }
+    }
+
+    fn id_val_batch(ids: Vec<i64>) -> RecordBatch {
+        let vals: Vec<i64> = ids.iter().map(|i| i * 10).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids)), Arc::new(Int64Array::from(vals))]).unwrap()
+    }
+
+    fn key_only_batch(ids: Vec<i64>) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ids))]).unwrap()
+    }
+
+    #[test]
+    fn compaction_prunes_disjoint_delete_files_by_bounds_and_preserves_exact_rows() {
+        let dir = temp_dir("prune");
+        let fs_backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_backend), "events", Vec::new()).unwrap();
+
+        // Snapshot 1: data ids 1..=50
+        committer.commit_append_batches(1, 1_700_000_000_000, &[id_val_batch((1..=50).collect())]).unwrap();
+        let before_e2: std::collections::HashSet<String> = fs_backend.list_prefix("data").unwrap()
+            .into_iter().map(|m| m.key).collect();
+        // Snapshot 2: disjoint equality delete ids 1000..=1010 (del_lo=1000 > data_hi=50)
+        let disjoint_del = key_only_batch((1000..=1010).collect());
+        let eq_cols = vec!["id".to_string()];
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 2, committed_at_ms: 1_700_000_001_000, equality_columns: &eq_cols,
+            upsert_batches: &[], delete_key_batches: &[disjoint_del],
+        }).unwrap();
+        // Identify the disjoint delete file path written at epoch 2.
+        let del_files_after_e2: Vec<String> = fs_backend.list_prefix("data").unwrap().into_iter()
+            .map(|m| m.key).filter(|p| !before_e2.contains(p)).collect();
+        assert_eq!(del_files_after_e2.len(), 1);
+        let disjoint_del_rel = del_files_after_e2[0].clone();
+
+        // Snapshot 3: overlapping equality delete ids [10, 20, 30]
+        let overlap_del = key_only_batch(vec![10, 20, 30]);
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 3, committed_at_ms: 1_700_000_002_000, equality_columns: &eq_cols,
+            upsert_batches: &[], delete_key_batches: &[overlap_del],
+        }).unwrap();
+
+        let spy = Arc::new(SpyBackend::new(LocalFsBackend::open_or_create(&dir).unwrap()));
+        let spy_dyn: Arc<dyn SyncObjectBackend> = spy.clone();
+        let cfg = IcebergCompactionConfig {
+            min_input_files: 1,
+            committed_at_ms: Some(1_700_000_003_000),
+            ..Default::default()
+        };
+        let report = compact_iceberg_table(&spy_dyn, "events", &cfg).unwrap();
+        assert_eq!(report.output_rows, 47);
+        assert_eq!(report.input_delete_files_dropped, 2);
+
+        // Verify the disjoint delete file was NEVER read from disk!
+        let reads = spy.read_paths();
+        assert!(
+            !reads.iter().any(|p| p == &disjoint_del_rel),
+            "disjoint delete file '{disjoint_del_rel}' should have been pruned by bounds, reads={reads:?}"
+        );
+
+        // Verify compacted table contents row-by-row.
+        let tid = TableId::new("default", "events");
+        let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_backend), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let mut cursor = None;
+        let mut got_ids = Vec::new();
+        while let Some((split, next_cur)) = src.next_split(&spec, cursor.as_ref(), 100_000).unwrap() {
+            for item in src.read_split(&spec, &split).unwrap() {
+                let db = item.unwrap();
+                let ids = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                got_ids.extend_from_slice(ids.values());
+            }
+            cursor = Some(next_cur);
+        }
+        got_ids.sort_unstable();
+        let expected: Vec<i64> = (1..=50).filter(|i| ![10, 20, 30].contains(i)).collect();
+        assert_eq!(got_ids, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_enforces_hard_max_memory_bytes_budget_on_delete_map() {
+        let dir = temp_dir("mem_budget");
+        let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "events", Vec::new()).unwrap();
+
+        committer.commit_append_batches(1, 1_700_000_000_000, &[id_val_batch((1..=100).collect())]).unwrap();
+        let dels = key_only_batch((1..=50).collect());
+        let eq_cols = vec!["id".to_string()];
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 2, committed_at_ms: 1_700_000_001_000, equality_columns: &eq_cols,
+            upsert_batches: &[], delete_key_batches: &[dels],
+        }).unwrap();
+
+        let cfg = IcebergCompactionConfig {
+            min_input_files: 1,
+            max_memory_bytes: 128,
+            committed_at_ms: Some(1_700_000_002_000),
+            ..Default::default()
+        };
+        let err = compact_iceberg_table(&backend, "events", &cfg).unwrap_err();
+        assert!(
+            matches!(err, LakehouseError::InvalidInput(ref msg) if msg.contains("memory budget exceeded")),
+            "expected memory budget error, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_does_not_prune_delete_file_with_null_keys() {
+        let dir = temp_dir("null_keys_no_prune");
+        let fs_backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_backend), "events_null", Vec::new()).unwrap();
+
+        let data_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let data_batch = RecordBatch::try_new(
+            data_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1), Some(2), None])),
+                Arc::new(Int64Array::from(vec![10, 20, 30])),
+            ],
+        ).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[data_batch]).unwrap();
+
+        let before_e2: std::collections::HashSet<String> = fs_backend.list_prefix("data").unwrap()
+            .into_iter().map(|m| m.key).collect();
+        // Non-null bound [1000, 1000] is disjoint from data [1, 2], but BOTH contain NULLs!
+        let del_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let del_batch = RecordBatch::try_new(
+            del_schema,
+            vec![Arc::new(Int64Array::from(vec![Some(1000), None]))],
+        ).unwrap();
+        let eq_cols = vec!["id".to_string()];
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 2, committed_at_ms: 1_700_000_001_000, equality_columns: &eq_cols,
+            upsert_batches: &[], delete_key_batches: &[del_batch],
+        }).unwrap();
+        let del_files: Vec<String> = fs_backend.list_prefix("data").unwrap().into_iter()
+            .map(|m| m.key).filter(|p| !before_e2.contains(p)).collect();
+        assert_eq!(del_files.len(), 1);
+        let null_del_rel = del_files[0].clone();
+
+        let spy = Arc::new(SpyBackend::new(LocalFsBackend::open_or_create(&dir).unwrap()));
+        let spy_dyn: Arc<dyn SyncObjectBackend> = spy.clone();
+        let cfg = IcebergCompactionConfig {
+            min_input_files: 1,
+            committed_at_ms: Some(1_700_000_002_000),
+            ..Default::default()
+        };
+        let report = compact_iceberg_table(&spy_dyn, "events_null", &cfg).unwrap();
+        assert_eq!(report.output_rows, 2, "NULL row must be deleted and non-null rows 1, 2 preserved");
+        assert!(
+            spy.read_paths().iter().any(|p| p == &null_del_rel),
+            "delete file containing NULLs must NOT be pruned by non-null bounds"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_prunes_disjoint_decimal128_delete_file_by_bounds() {
+        use arrow_array::Decimal128Array;
+
+        let dir = temp_dir("decimal_prune");
+        let fs_backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_backend), "events_dec", Vec::new()).unwrap();
+
+        let dt = DataType::Decimal128(18, 2);
+        let data_schema = Arc::new(Schema::new(vec![
+            Field::new("id", dt.clone(), false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let data_ids = Decimal128Array::from(vec![-500i128, -100, 0, 100, 500]).with_precision_and_scale(18, 2).unwrap();
+        let data_batch = RecordBatch::try_new(
+            data_schema,
+            vec![Arc::new(data_ids), Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5]))],
+        ).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[data_batch]).unwrap();
+
+        let before_e2: std::collections::HashSet<String> = fs_backend.list_prefix("data").unwrap()
+            .into_iter().map(|m| m.key).collect();
+        let del_schema = Arc::new(Schema::new(vec![Field::new("id", dt.clone(), false)]));
+        let disjoint_hi = RecordBatch::try_new(
+            Arc::clone(&del_schema),
+            vec![Arc::new(Decimal128Array::from(vec![1000i128, 2000]).with_precision_and_scale(18, 2).unwrap())],
+        ).unwrap();
+        let eq_cols = vec!["id".to_string()];
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 2, committed_at_ms: 1_700_000_001_000, equality_columns: &eq_cols,
+            upsert_batches: &[], delete_key_batches: &[disjoint_hi],
+        }).unwrap();
+        let disjoint_del_rel = fs_backend.list_prefix("data").unwrap().into_iter()
+            .map(|m| m.key).find(|p| !before_e2.contains(p)).unwrap();
+
+        let overlap_del = RecordBatch::try_new(
+            del_schema,
+            vec![Arc::new(Decimal128Array::from(vec![100i128]).with_precision_and_scale(18, 2).unwrap())],
+        ).unwrap();
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 3, committed_at_ms: 1_700_000_002_000, equality_columns: &eq_cols,
+            upsert_batches: &[], delete_key_batches: &[overlap_del],
+        }).unwrap();
+
+        let spy = Arc::new(SpyBackend::new(LocalFsBackend::open_or_create(&dir).unwrap()));
+        let spy_dyn: Arc<dyn SyncObjectBackend> = spy.clone();
+        let cfg = IcebergCompactionConfig {
+            min_input_files: 1,
+            committed_at_ms: Some(1_700_000_003_000),
+            ..Default::default()
+        };
+        let report = compact_iceberg_table(&spy_dyn, "events_dec", &cfg).unwrap();
+        assert_eq!(report.output_rows, 4);
+        assert!(
+            !spy.read_paths().iter().any(|p| p == &disjoint_del_rel),
+            "disjoint Decimal128 delete file '{disjoint_del_rel}' must be pruned by bounds"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

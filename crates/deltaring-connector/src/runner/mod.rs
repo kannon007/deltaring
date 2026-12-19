@@ -10,6 +10,7 @@ mod dlq_codec;
 mod dlq_store;
 mod dry_run;
 mod epoch_writer;
+pub mod fast_backfill;
 mod fingerprint_io;
 mod job_runner;
 mod job_stream;

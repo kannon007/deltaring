@@ -13,6 +13,10 @@ use arrow_select::concat::concat_batches;
 use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder, DeltaBatch};
 
 use deltaring_connector::dblog::DbLogConfig;
+use crate::pg_wal::pg_copy_binary::{
+    format_pg_binary_numeric_text, parse_pg_binary_jsonb, parse_pg_binary_numeric,
+    parse_pg_binary_uuid,
+};
 use crate::pg_wal::pg_types::{
     parse_pg_bytea, parse_pg_date, parse_pg_decimal128, parse_pg_time_us, parse_pg_timestamp_us,
     parse_pg_timestamptz_us, PG_DATE_UNIX_OFFSET_DAYS, PG_OID_META_KEY, US_PER_DAY,
@@ -188,7 +192,7 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
             raw,
             |v| Ok(Decimal128Array::from(vec![v]).with_precision_and_scale(*p, *s)?),
             |t| parse_pg_decimal128(t, *p, *s),
-            |_| None,
+            |b| parse_pg_binary_numeric(b, *s, *p),
         ),
         DataType::Date32 => decode_via(
             raw,
@@ -221,10 +225,22 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
         ),
         DataType::Utf8View => match raw {
             CachedCol::Null => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), false)),
-            CachedCol::Text(b) | CachedCol::Binary(b) => match std::str::from_utf8(b) {
+            CachedCol::Text(b) => match std::str::from_utf8(b) {
                 Ok(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s)])), false)),
                 Err(_) => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
             },
+            CachedCol::Binary(b) => {
+                let parsed = match field.metadata().get(PG_OID_META_KEY).map(String::as_str) {
+                    Some("2950") => parse_pg_binary_uuid(b),
+                    Some("3802") => parse_pg_binary_jsonb(b).and_then(|j| std::str::from_utf8(j).ok()).map(str::to_owned),
+                    Some("1700") => format_pg_binary_numeric_text(b),
+                    _ => std::str::from_utf8(b).ok().map(str::to_owned),
+                };
+                match parsed {
+                    Some(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s.as_str())])), false)),
+                    None => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
+                }
+            }
         },
         DataType::BinaryView => match raw {
             CachedCol::Null => Ok((Arc::new(BinaryViewArray::from(vec![None::<&[u8]>])), false)),
@@ -396,5 +412,38 @@ mod tests {
         )
         .unwrap();
         assert!(bin_inf.has_parse_error);
+    }
+
+    #[test]
+    fn decodes_binary_decimal_uuid_jsonb_and_unbounded_numeric() {
+        let schema = Arc::new(Schema::new(vec![
+            pg_col_to_arrow_field("dec", 1700, pack_typmod(10, 2), true),
+            pg_col_to_arrow_field("u", 2950, -1, true),
+            pg_col_to_arrow_field("jb", 3802, -1, true),
+            pg_col_to_arrow_field("num_var", 1700, -1, true),
+        ]));
+        let mut num_bin = Vec::new();
+        for w in [2u16, 0u16, 0x4000u16, 2u16, 1234u16, 5000u16] {
+            num_bin.extend_from_slice(&w.to_be_bytes());
+        }
+        let uuid_bin = [0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44, 0x00, 0x00];
+        let mut jb_bin = vec![0x01u8];
+        jb_bin.extend_from_slice(br#"{"ok":true}"#);
+
+        let row = decode_cached_cols_to_row(
+            &schema,
+            &[
+                CachedCol::Binary(num_bin.clone()),
+                CachedCol::Binary(uuid_bin.to_vec()),
+                CachedCol::Binary(jb_bin),
+                CachedCol::Binary(num_bin),
+            ],
+        )
+        .unwrap();
+        assert!(!row.has_parse_error);
+        assert_eq!(row.batch.column(0).as_any().downcast_ref::<Decimal128Array>().unwrap().value(0), -123_450);
+        assert_eq!(row.batch.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "550e8400-e29b-41d4-a716-446655440000");
+        assert_eq!(row.batch.column(2).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), r#"{"ok":true}"#);
+        assert_eq!(row.batch.column(3).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "-1234.50");
     }
 }

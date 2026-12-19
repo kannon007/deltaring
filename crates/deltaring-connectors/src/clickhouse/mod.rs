@@ -9,6 +9,7 @@
 pub mod ddl;
 pub mod sink;
 pub mod source;
+pub mod stream_ingest;
 
 use std::io::Cursor;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ pub use ddl::{
 };
 pub use sink::ClickHouseSink;
 pub use source::ClickHouseSource;
+pub use stream_ingest::{ClickHouseStreamIngestConfig, ClickHouseStreamIngester};
 
 /// Target ClickHouse `*MergeTree` engine strategy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,7 +137,7 @@ impl ClickHouseHttpClient {
     pub fn database(&self) -> &str { &self.database }
     pub fn active_endpoint(&self) -> &str { &self.endpoints[self.active_idx] }
 
-    fn post_with_failover(
+    pub(crate) fn post_with_failover(
         &mut self,
         query_params: &[(&str, &str)],
         content_type: &str,
@@ -310,6 +312,9 @@ impl ClickHouseHttpClient {
 /// Casts `Utf8View -> Utf8`, `BinaryView -> Binary`, and `Large*` to standard Arrow IPC types
 /// accepted cleanly by ClickHouse 24/25 `FORMAT ArrowStream`.
 pub fn cast_batch_for_clickhouse_arrow(batch: &RecordBatch) -> Result<RecordBatch, LakehouseError> {
+    if !stream_ingest::batch_needs_clickhouse_view_cast(batch) {
+        return Ok(batch.clone());
+    }
     let opts = CastOptions { safe: false, ..CastOptions::default() };
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());

@@ -24,6 +24,10 @@ use crate::pg_wal::catalog::{
     discover_database_tables_with_options, fetch_table_deltaring_batches_offline, quote_pg_ident,
     DiscoveredPgTable,
 };
+use crate::pg_wal::pg_fast_snapshot::{
+    execute_range_copy_short_tx, plan_pk_ranges_from_pg_stats, FastSnapshotRangeConfig,
+    PgSnapshotRange, SnapshotRangeKind,
+};
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::vnode_scatter::scatter_batch_by_key_columns;
 
@@ -60,7 +64,9 @@ pub struct PgCatalogSplitAdapter<C: BorrowMut<PgQueryClient>> {
     next_split_id: u64,
     snapshot_tx_open: bool,
     fold_partitioned_tables: bool,
+    fast_snap_cfg: FastSnapshotRangeConfig,
     cache_by_ns: BTreeMap<String, Vec<DiscoveredPgTable>>,
+    planned_pk_ranges: BTreeMap<TableId, Vec<PgSnapshotRange>>,
 }
 
 impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
@@ -68,19 +74,18 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
         Self {
             client, expected_catalog: None, pipeline_id, scatter_vnodes,
             next_split_id: 0, snapshot_tx_open: false, fold_partitioned_tables: false,
-            cache_by_ns: BTreeMap::new(),
+            fast_snap_cfg: FastSnapshotRangeConfig::default(),
+            cache_by_ns: BTreeMap::new(), planned_pk_ranges: BTreeMap::new(),
         }
     }
 
-    pub fn with_fold_partitioned_tables(mut self, fold: bool) -> Self {
-        self.fold_partitioned_tables = fold;
-        self
-    }
+    pub fn with_fold_partitioned_tables(mut self, fold: bool) -> Self { self.fold_partitioned_tables = fold; self }
+    pub fn with_expected_catalog(mut self, catalog: impl Into<String>) -> Self { self.expected_catalog = Some(catalog.into()); self }
+    pub fn invalidate_cache(&mut self) { self.cache_by_ns.clear(); self.planned_pk_ranges.clear(); }
 
     fn ensure_snapshot_tx(&mut self) -> Result<(), ConnectorError> {
         if !self.snapshot_tx_open {
-            self.client
-                .borrow_mut()
+            self.client.borrow_mut()
                 .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")
                 .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
             self.snapshot_tx_open = true;
@@ -102,19 +107,61 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
         Ok(())
     }
 
-    pub fn with_expected_catalog(mut self, catalog: impl Into<String>) -> Self {
-        self.expected_catalog = Some(catalog.into());
-        self
-    }
-
-    pub fn invalidate_cache(&mut self) {
-        self.cache_by_ns.clear();
+    fn rollback_snapshot_tx_on_err(&mut self, e: ConnectorError) -> ConnectorError {
+        if self.snapshot_tx_open {
+            self.snapshot_tx_open = false;
+            if let Err(rb) = self.client.borrow_mut().execute("ROLLBACK;") {
+                return ConnectorError::Protocol(format!("{e}; ROLLBACK failed: {rb}"));
+            }
+        }
+        e
     }
 
     fn alloc_split_id(&mut self) -> u64 {
         let id = self.next_split_id;
         self.next_split_id = self.next_split_id.saturating_add(1);
         id
+    }
+
+    fn try_next_planned_pk_split(
+        &mut self,
+        spec: &TableSpec,
+        discovered: &DiscoveredPgTable,
+        lower_tuple: Option<&[String]>,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        if spec.pk_columns.len() != 1 { return Ok(None); }
+        if lower_tuple.is_none() {
+            match plan_pk_ranges_from_pg_stats(
+                self.client.borrow_mut(), discovered,
+                self.fast_snap_cfg.target_range_bytes, self.fast_snap_cfg.max_ranges,
+            ) {
+                Ok(ranges) if !ranges.is_empty() => { self.planned_pk_ranges.insert(spec.id.clone(), ranges); }
+                _ => { self.planned_pk_ranges.remove(&spec.id); return Ok(None); }
+            }
+        }
+        let target_lower = match lower_tuple {
+            None => None,
+            Some(v) if v.len() == 1 => Some(v[0].as_str()),
+            _ => return Ok(None),
+        };
+        let matched = self.planned_pk_ranges.get(&spec.id).and_then(|ranges| {
+            ranges.iter().find_map(|r| match &r.kind {
+                SnapshotRangeKind::PkRange { lower_excl, upper_incl, .. }
+                    if lower_excl.as_deref() == target_lower => Some((lower_excl.clone(), upper_incl.clone())),
+                _ => None,
+            })
+        });
+        let Some((lo, hi)) = matched else { return Ok(None); };
+        let bound = PgSplitBound {
+            lower_excl: lo.map(|s| vec![s]), upper_incl: hi.clone().map(|s| vec![s]), ..Default::default()
+        };
+        let next_cur = match hi {
+            Some(upper) => PgSplitCursor::AfterKeyTuple(vec![upper]),
+            None => PgSplitCursor::Exhausted,
+        };
+        let payload = serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let cur_bytes = serde_json::to_vec(&next_cur).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        Ok(Some((SplitDesc { split_id: self.alloc_split_id(), payload }, SplitCursor(cur_bytes))))
     }
 
     fn find_discovered(&mut self, table: &TableId) -> Result<DiscoveredPgTable, ConnectorError> {
@@ -143,32 +190,19 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
 
 impl<C: BorrowMut<PgQueryClient>> SourceMetadata for PgCatalogSplitAdapter<C> {
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities {
-            supports_cdc: true,
-            supports_exported_snapshot: true,
-            emits_full_before_image: false,
-            emits_unchanged_large_cols: false,
-        }
+        SourceCapabilities { supports_cdc: true, supports_exported_snapshot: true, emits_full_before_image: false, emits_unchanged_large_cols: false }
     }
 
     fn table_capabilities(&mut self, table: &TableId) -> Result<SourceCapabilities, ConnectorError> {
         let full = self.find_discovered(table)?.replica_identity == b'f';
-        Ok(SourceCapabilities {
-            supports_cdc: true,
-            supports_exported_snapshot: true,
-            emits_full_before_image: full,
-            emits_unchanged_large_cols: full,
-        })
+        Ok(SourceCapabilities { supports_cdc: true, supports_exported_snapshot: true, emits_full_before_image: full, emits_unchanged_large_cols: full })
     }
 
     fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
         if let (Some(exp), Some(got)) = (&self.expected_catalog, &filter.catalog) {
-            if exp != got {
-                return Ok(Vec::new());
-            }
+            if exp != got { return Ok(Vec::new()); }
         }
-        let refs: Option<Vec<&str>> =
-            filter.namespaces.as_ref().map(|v| v.iter().map(String::as_str).collect());
+        let refs: Option<Vec<&str>> = filter.namespaces.as_ref().map(|v| v.iter().map(String::as_str).collect());
         let list = discover_database_tables_with_options(
             self.client.borrow_mut(), refs.as_deref(), self.fold_partitioned_tables,
         )
@@ -203,16 +237,11 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
     ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
         let step = target_rows.max(1);
         let parsed_cur: Option<PgSplitCursor> = match cursor {
-            Some(c) => Some(
-                serde_json::from_slice(&c.0)
-                    .map_err(|e| ConnectorError::Protocol(format!("invalid PgSplitCursor: {e}")))?,
-            ),
+            Some(c) => Some(serde_json::from_slice(&c.0)
+                .map_err(|e| ConnectorError::Protocol(format!("invalid PgSplitCursor: {e}")))?),
             None => None,
         };
-        if matches!(
-            parsed_cur,
-            Some(PgSplitCursor::Exhausted | PgSplitCursor::ExhaustedAtKeyTuple(_))
-        ) {
+        if matches!(parsed_cur, Some(PgSplitCursor::Exhausted | PgSplitCursor::ExhaustedAtKeyTuple(_))) {
             self.close_snapshot_tx_commit()?;
             return Ok(None);
         }
@@ -221,58 +250,27 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
         if spec.pk_columns.is_empty() {
             self.ensure_snapshot_tx()?;
             let sid = self.alloc_split_id();
-            let res = enumerate_keyless_split(
-                self.client.borrow_mut(),
-                &discovered,
-                spec,
-                parsed_cur,
-                step,
-                sid,
-            );
-            match res {
-                Ok(None) => {
-                    self.close_snapshot_tx_commit()?;
-                    return Ok(None);
-                }
-                Ok(some_split) => return Ok(some_split),
-                Err(e) => {
-                    if self.snapshot_tx_open {
-                        self.snapshot_tx_open = false;
-                        if let Err(rb) = self.client.borrow_mut().execute("ROLLBACK;") {
-                            return Err(ConnectorError::Protocol(format!("{e}; ROLLBACK failed: {rb}")));
-                        }
-                    }
-                    return Err(e);
-                }
-            }
+            return match enumerate_keyless_split(self.client.borrow_mut(), &discovered, spec, parsed_cur, step, sid) {
+                Ok(None) => { self.close_snapshot_tx_commit()?; Ok(None) }
+                Ok(some_split) => Ok(some_split),
+                Err(e) => Err(self.rollback_snapshot_tx_on_err(e)),
+            };
+        }
+
+        let lower_tuple = match parsed_cur { Some(PgSplitCursor::AfterKeyTuple(v)) => Some(v), _ => None };
+        if let Some(planned) = self.try_next_planned_pk_split(spec, &discovered, lower_tuple.as_deref())? {
+            return Ok(Some(planned));
         }
 
         let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
-        let lower_tuple = match parsed_cur {
-            Some(PgSplitCursor::AfterKeyTuple(v)) => Some(v),
-            _ => None,
-        };
         let probe_bound = PgSplitBound { lower_excl: lower_tuple.clone(), ..Default::default() };
-        let where_sql = build_tuple_bound_where(&pk_cols, &probe_bound)?
-            .map(|w| format!("WHERE {w}"))
-            .unwrap_or_default();
-        let select_pks = pk_cols
-            .iter()
-            .enumerate()
-            .map(|(i, c)| format!("({})::text AS \"_qpk{i}\"", quote_pg_ident(&c.name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let order_pks = pk_cols
-            .iter()
-            .map(|c| quote_pg_ident(&c.name))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let where_sql = build_tuple_bound_where(&pk_cols, &probe_bound)?.map(|w| format!("WHERE {w}")).unwrap_or_default();
+        let select_pks = pk_cols.iter().enumerate()
+            .map(|(i, c)| format!("({})::text AS \"_qpk{i}\"", quote_pg_ident(&c.name))).collect::<Vec<_>>().join(", ");
+        let order_pks = pk_cols.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
         let fqn = format!("{}.{}", quote_pg_ident(&spec.id.namespace), quote_pg_ident(&spec.id.name));
 
-        let sql = format!(
-            "SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_pks} LIMIT 1 OFFSET {}",
-            step - 1
-        );
+        let sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_pks} LIMIT 1 OFFSET {}", step - 1);
         let res = self.client.borrow_mut().query_rows(&sql).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         if let Some(row) = res.rows.first() {
             let upper_tuple = extract_pg_pk_row(row)?;
@@ -284,8 +282,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
         } else {
             let order_desc = pk_cols.iter().map(|c| format!("{} DESC", quote_pg_ident(&c.name))).collect::<Vec<_>>().join(", ");
             let tail_sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_desc} LIMIT 1");
-            let tail_res = self.client.borrow_mut().query_rows(&tail_sql)
-                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            let tail_res = self.client.borrow_mut().query_rows(&tail_sql).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
             let Some(tail_row) = tail_res.rows.first() else { return Ok(None); };
             let tail_pk = extract_pg_pk_row(tail_row)?;
             let bound = PgSplitBound { lower_excl: lower_tuple, upper_incl: Some(tail_pk.clone()), ..Default::default() };
@@ -299,9 +296,9 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
     fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
         match serde_json::from_slice::<PgSplitCursor>(&cursor.0).ok()? {
             PgSplitCursor::AfterKeyTuple(_) => Some(OpaqueCursor::opaque_token(cursor.0.clone())),
-            PgSplitCursor::ExhaustedAtKeyTuple(pk) => serde_json::to_vec(&PgSplitCursor::AfterKeyTuple(pk))
-                .ok()
-                .map(OpaqueCursor::opaque_token),
+            PgSplitCursor::ExhaustedAtKeyTuple(pk) => {
+                serde_json::to_vec(&PgSplitCursor::AfterKeyTuple(pk)).ok().map(OpaqueCursor::opaque_token)
+            }
             _ => None,
         }
     }
@@ -309,9 +306,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
 
 impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
     fn pin_exported_snapshot(&mut self, snapshot_id: &str) -> Result<(), ConnectorError> {
-        if self.snapshot_tx_open {
-            self.close_snapshot_tx_commit()?;
-        }
+        if self.snapshot_tx_open { self.close_snapshot_tx_commit()?; }
         pin_pg_exported_snapshot(self.client.borrow_mut(), snapshot_id)?;
         self.snapshot_tx_open = true;
         Ok(())
@@ -330,28 +325,38 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
             self.ensure_snapshot_tx()?;
             match read_keyless_split_in_tx(self.client.borrow_mut(), &discovered, &bound, self.pipeline_id) {
                 Ok(bs) => bs,
-                Err(e) => {
-                    if self.snapshot_tx_open {
-                        self.snapshot_tx_open = false;
-                        if let Err(rb) = self.client.borrow_mut().execute("ROLLBACK;") {
-                            return Err(ConnectorError::Protocol(format!("{e}; ROLLBACK failed: {rb}")));
-                        }
-                    }
-                    return Err(e);
-                }
+                Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)),
             }
+        } else if !self.snapshot_tx_open && spec.pk_columns.len() == 1 {
+            let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
+            let one = |opt: &Option<Vec<String>>| -> Result<Option<String>, ConnectorError> {
+                match opt {
+                    None => Ok(None),
+                    Some(v) if v.len() == 1 => Ok(Some(v[0].clone())),
+                    Some(v) => Err(ConnectorError::Protocol(format!("split bound tuple arity mismatch: expected 1, got {}", v.len()))),
+                }
+            };
+            let range = PgSnapshotRange {
+                range_id: split.split_id,
+                kind: SnapshotRangeKind::PkRange {
+                    pk_col: pk_cols[0].name.clone(), pk_type_oid: pk_cols[0].type_oid,
+                    lower_excl: one(&bound.lower_excl)?, upper_incl: one(&bound.upper_incl)?,
+                },
+                estimated_rows: 0,
+            };
+            let mut batches = Vec::new();
+            execute_range_copy_short_tx(
+                self.client.borrow_mut(), &discovered, &range, &self.fast_snap_cfg,
+                self.pipeline_id, discovered.rel_oid, 1, 0, |b| { batches.push(b); Ok(()) },
+            )
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            batches
         } else {
             let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
             let where_clause = build_tuple_bound_where(&pk_cols, &bound)?;
             fetch_table_deltaring_batches_offline(
-                self.client.borrow_mut(),
-                &discovered,
-                where_clause.as_deref(),
-                4096,
-                self.pipeline_id,
-                discovered.rel_oid,
-                1,
-                0,
+                self.client.borrow_mut(), &discovered, where_clause.as_deref(),
+                4096, self.pipeline_id, discovered.rel_oid, 1, 0,
             )
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?
         };
@@ -376,5 +381,148 @@ impl<C: BorrowMut<PgQueryClient>> Drop for PgCatalogSplitAdapter<C> {
             self.snapshot_tx_open = false;
             let _ = self.client.borrow_mut().execute("ROLLBACK;");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use arrow_array::Int64Array;
+
+    use super::*;
+    use crate::pg_wal::client::PgReplicationClientConfig;
+    use crate::pg_wal::pgoutput::PgColumn;
+
+    fn write_frame(s: &mut TcpStream, tag: u8, body: &[u8]) {
+        let len = (body.len() + 4) as i32;
+        s.write_all(&[tag]).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(body).unwrap();
+    }
+
+    fn read_frontend_frame(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).unwrap();
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len - 4];
+        if !body.is_empty() { s.read_exact(&mut body).unwrap(); }
+        (hdr[0], body)
+    }
+
+    fn accept_pg_startup(listener: &TcpListener) -> TcpStream {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut len_buf = [0u8; 4];
+        s.read_exact(&mut len_buf).unwrap();
+        let slen = i32::from_be_bytes(len_buf) as usize;
+        let mut sbody = vec![0u8; slen - 4];
+        s.read_exact(&mut sbody).unwrap();
+        write_frame(&mut s, b'R', &0i32.to_be_bytes());
+        write_frame(&mut s, b'Z', b"I");
+        s
+    }
+
+    fn encode_data_row(fields: &[Option<&[u8]>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&(fields.len() as i16).to_be_bytes());
+        for f in fields {
+            match f {
+                None => b.extend_from_slice(&(-1i32).to_be_bytes()),
+                Some(v) => {
+                    b.extend_from_slice(&(v.len() as i32).to_be_bytes());
+                    b.extend_from_slice(v);
+                }
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn fast_snapshot_wiring_plans_zero_scan_pk_ranges_and_reads_via_short_tx_copy() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut s = accept_pg_startup(&listener);
+
+            // 1) plan_pk_ranges_from_pg_stats: pg_relation_size + reltuples
+            let (t, q) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            assert!(std::str::from_utf8(&q).unwrap().contains("pg_relation_size"));
+            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"268435456"), Some(b"400000")]));
+            write_frame(&mut s, b'C', b"SELECT 1\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            // 2) plan_pk_ranges_from_pg_stats: pg_stats histogram_bounds
+            let (t, q) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            assert!(std::str::from_utf8(&q).unwrap().contains("pg_catalog.pg_stats"));
+            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"{100,200,300,400}")]));
+            write_frame(&mut s, b'C', b"SELECT 1\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            // 3) read_split on split 0: short-tx COPY (no ORDER BY LIMIT/OFFSET!)
+            let (t, q) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            assert_eq!(q, b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY\0");
+            write_frame(&mut s, b'C', b"BEGIN\0");
+            write_frame(&mut s, b'Z', b"T");
+
+            let (t, q) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            let copy_sql = std::str::from_utf8(&q).unwrap();
+            assert!(copy_sql.starts_with("COPY (SELECT \"id\" FROM \"public\".\"orders\" WHERE \"id\" <= '200'::pg_catalog.int8) TO STDOUT (FORMAT text)"));
+            write_frame(&mut s, b'H', &[0, 0, 1, 0, 0]);
+            write_frame(&mut s, b'd', b"10\n20\n\\.\n");
+            write_frame(&mut s, b'c', &[]);
+            write_frame(&mut s, b'C', b"COPY 2\0");
+            write_frame(&mut s, b'Z', b"T");
+
+            let (t, q) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            assert_eq!(q, b"COMMIT\0");
+            write_frame(&mut s, b'C', b"COMMIT\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            let (x, _) = read_frontend_frame(&mut s);
+            assert_eq!(x, b'X');
+        });
+
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "pguser", "testdb");
+        let mut client = PgQueryClient::connect(&cfg).unwrap();
+        {
+            let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            adapter.fast_snap_cfg.force_text = true;
+            let tbl = DiscoveredPgTable {
+                rel_oid: 16384,
+                namespace: "public".into(),
+                name: "orders".into(),
+                relkind: b'r',
+                replica_identity: b'd',
+                columns: vec![PgColumn { flags: 0, name: "id".into(), type_oid: 20, atttypmod: -1 }],
+                pk_columns: vec!["id".into()],
+            };
+            adapter.cache_by_ns.insert("public".into(), vec![tbl.clone()]);
+            let spec = TableSpec::new(TableId::new("public", "orders"), tbl.to_arrow_schema(), vec!["id".into()]);
+
+            // Enumerate all 4 zero-scan splits without any ORDER BY LIMIT/OFFSET queries.
+            let mut splits = Vec::new();
+            let mut cur = None;
+            while let Some((split, next_cur)) = adapter.next_split(&spec, cur.as_ref(), 4096).unwrap() {
+                splits.push(split);
+                cur = Some(next_cur);
+            }
+            assert_eq!(splits.len(), 4);
+
+            // Read split 0 via short-tx COPY.
+            let batches: Vec<DeltaBatch> = adapter.read_split(&spec, &splits[0]).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(batches.len(), 1);
+            let ids = batches[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!(ids.values(), &[10, 20]);
+        }
+
+        client.close().unwrap();
+        srv.join().unwrap();
     }
 }

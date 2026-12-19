@@ -15,6 +15,8 @@ pub mod client;
 mod commit_tx;
 mod egress_queue;
 pub mod multiplexer;
+pub mod pg_copy_binary;
+pub mod pg_fast_snapshot;
 pub mod pg_types;
 pub mod pgoutput;
 mod pgoutput_encode;

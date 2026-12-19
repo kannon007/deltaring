@@ -23,6 +23,7 @@ pub mod iceberg_rest;
 pub mod iceberg_rest_client;
 pub mod iceberg_source;
 pub mod iceberg_stats;
+pub mod iceberg_stream_writer;
 pub mod iceberg_tx_sink;
 pub mod iceberg_v2;
 pub mod s3_sigv4;

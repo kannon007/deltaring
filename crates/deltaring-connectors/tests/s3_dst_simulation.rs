@@ -110,3 +110,26 @@ fn s3_dst_stateful_vwap_ring_crash_restart_and_repair_matches_oracle() {
     assert!(total_restarts > 0);
     let _ = total_repairs;
 }
+
+#[test]
+fn v03_dst_iceberg_stream_writer_and_concurrent_compact_cas_gc() {
+    for seed in resolve_seed_list(4) {
+        dst::v03_wire_speed_dst::verify_iceberg_stream_and_concurrent_compact_cas_gc(seed);
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn v03_dst_cdc_cross_txn_micro_batch_abort_and_binary_parity() {
+    for seed in resolve_seed_list(4) {
+        dst::v03_wire_speed_dst::verify_cdc_cross_txn_micro_batch_abort_and_binary_parity(seed);
+    }
+}
+
+#[cfg(all(feature = "postgres", feature = "olap"))]
+#[test]
+fn v03_dst_pg_copy_binary_vs_text_and_clickhouse_stream_parity() {
+    for seed in resolve_seed_list(4) {
+        dst::v03_wire_speed_dst::verify_pg_copy_binary_vs_text_and_clickhouse_stream_parity(seed);
+    }
+}

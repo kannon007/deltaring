@@ -23,7 +23,9 @@ use crate::clickhouse::ddl::{
     inspect_clickhouse_table, render_clickhouse_alter_table_sql,
     render_clickhouse_create_table_sql, table_info_to_spec,
 };
-use crate::clickhouse::{ClickHouseEngine, ClickHouseHttpClient};
+use crate::clickhouse::{
+    ClickHouseEngine, ClickHouseHttpClient, ClickHouseStreamIngestConfig, ClickHouseStreamIngester,
+};
 use crate::error::LakehouseError;
 
 #[derive(Serialize, Deserialize)]
@@ -48,6 +50,7 @@ pub struct ClickHouseSink {
     staged_batches: Vec<RecordBatch>,
     prepared_batches: Option<(u64, Vec<RecordBatch>)>,
     row_seq: u64,
+    ingester: ClickHouseStreamIngester,
 }
 
 impl ClickHouseSink {
@@ -57,6 +60,7 @@ impl ClickHouseSink {
             non_replicated_dedup_window: 1_000, drop_policy: DropColumnPolicy::KeepNullable,
             target_schema: None, active_epoch: None, staged_batches: Vec::new(),
             prepared_batches: None, row_seq: 1,
+            ingester: ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig::default()),
         }
     }
 
@@ -375,8 +379,8 @@ impl TransactionalTableSink for ClickHouseSink {
         let (_, batches) = self.prepared_batches.take().ok_or_else(|| {
             ConnectorError::Transport("ClickHouse staged batches missing; replay epoch".into())
         })?;
-        // Coalesce all staged epoch batches into 1 multi-batch ArrowStream HTTP POST per epoch.
-        let total_rows = self.client.insert_arrow_stream_batches(
+        let total_rows = self.ingester.ingest_batches(
+            &mut self.client,
             &self.table_id.namespace,
             &self.table_id.name,
             &batches,

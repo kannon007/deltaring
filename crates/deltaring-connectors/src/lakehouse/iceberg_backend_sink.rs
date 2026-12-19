@@ -6,6 +6,10 @@
 //! atomic metadata CAS `put_if_absent` inside `commit_epoch` and cleaning up uncommitted staged
 //! files in `abort_by_label`.
 
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
 use arrow_array::RecordBatch;
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities,
@@ -14,10 +18,17 @@ use deltaring_connector::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::lakehouse::avro_ocf::ManifestDataFile;
 use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
 use crate::lakehouse::iceberg_backend_stage::PreparedBackendOutcome;
 use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
+use crate::lakehouse::iceberg_meta::{evolve_fields_from_specs, unify_arrow_fields};
+use crate::lakehouse::iceberg_model::IcebergTableState;
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
+use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
+use crate::lakehouse::iceberg_stream_writer::{
+    commit_initial_load_files_atomic, IcebergStreamWriter, IcebergStreamWriterConfig,
+};
 use crate::lakehouse::iceberg_tx_sink::{fold_ordered_keyed_ops, StagedIcebergOp};
 
 #[derive(Serialize, Deserialize)]
@@ -27,13 +38,22 @@ struct SyncIcebergToken {
 }
 
 #[derive(Debug)]
+enum PreparedSinkEpoch {
+    Backend(PreparedBackendOutcome),
+    InitialLoad {
+        data_files: Vec<ManifestDataFile>,
+        written_rels: Vec<String>,
+    },
+}
+
+#[derive(Debug)]
 pub struct SyncIcebergTransactionalSink {
     table_id: TableId,
     pk_columns: Vec<String>,
     committed_at_ms: i64,
     committer: SyncIcebergV2Committer,
     staged: Vec<StagedIcebergOp>,
-    prepared: Option<(u64, PreparedBackendOutcome)>,
+    prepared: Option<(u64, PreparedSinkEpoch)>,
 }
 
 impl SyncIcebergTransactionalSink {
@@ -50,6 +70,147 @@ impl SyncIcebergTransactionalSink {
 
     pub fn committer(&self) -> &SyncIcebergV2Committer {
         &self.committer
+    }
+
+    fn abort_prepared(&mut self) {
+        match self.prepared.take() {
+            Some((_, PreparedSinkEpoch::Backend(PreparedBackendOutcome::Staged(s)))) => {
+                self.committer.abort_staged_backend(*s);
+            }
+            Some((_, PreparedSinkEpoch::InitialLoad { written_rels, .. })) => {
+                for rel in &written_rels {
+                    let _ = self.committer.backend().delete(rel);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn can_use_initial_load_stream(&self, ops: &[StagedIcebergOp]) -> bool {
+        let meta = self.committer.current_metadata();
+        let is_empty_table = meta.and_then(|m| m.current_snapshot_id).is_none();
+        let is_unpartitioned = self.committer.partition_specs.is_empty()
+            && meta.is_none_or(|m| {
+                m.partition_specs
+                    .iter()
+                    .find(|s| s.spec_id == m.default_spec_id)
+                    .is_none_or(|ps| ps.fields.is_empty())
+            });
+        let has_deletes = ops.iter().any(|o| matches!(o, StagedIcebergOp::DeleteKeys(_)));
+        is_empty_table && is_unpartitioned && !has_deletes
+    }
+
+    fn try_prepare_initial_load_stream(
+        &self,
+        epoch_id: u64,
+        ops: &[StagedIcebergOp],
+    ) -> Result<Option<PreparedSinkEpoch>, ConnectorError> {
+        let batches: Vec<RecordBatch> =
+            if ops.iter().any(|o| matches!(o, StagedIcebergOp::Upsert(_))) && !self.pk_columns.is_empty() {
+                let (ups, dels) = fold_ordered_keyed_ops(ops, &self.pk_columns)?;
+                if !dels.is_empty() {
+                    return Ok(None);
+                }
+                ups
+            } else {
+                ops.iter()
+                    .filter_map(|o| match o {
+                        StagedIcebergOp::Append(b) | StagedIcebergOp::Upsert(b) if b.num_rows() > 0 => {
+                            Some(b.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+        if batches.is_empty() {
+            return Ok(Some(PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop {
+                version: self.committer.current_version(),
+            })));
+        }
+        let mut norm = Vec::with_capacity(batches.len());
+        for b in &batches {
+            if b.num_rows() > 0 {
+                norm.push(normalize_batch_for_iceberg(b)?);
+            }
+        }
+        if norm.is_empty() {
+            return Ok(Some(PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop {
+                version: self.committer.current_version(),
+            })));
+        }
+        let writer_schema = if let Some(meta) = self.committer.current_metadata() {
+            let Some(active_ice) = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id) else {
+                return Ok(None);
+            };
+            let active_arrow = iceberg_schema_to_arrow(active_ice)?;
+            let fits_existing = norm.iter().all(|b| {
+                b.schema().fields().iter().all(|f| {
+                    active_arrow
+                        .field_with_name(f.name())
+                        .is_ok_and(|af| af.data_type() == f.data_type())
+                })
+            });
+            if !fits_existing {
+                return Ok(None);
+            }
+            active_arrow
+        } else {
+            let (target_schema, _, _, _) = evolve_fields_from_specs(None, unify_arrow_fields(&norm)?)?;
+            target_schema
+        };
+        let cfg = IcebergStreamWriterConfig {
+            float_encoding: self.committer.float_encoding,
+            ..IcebergStreamWriterConfig::default()
+        };
+        let mut writer = IcebergStreamWriter::new(
+            Arc::clone(self.committer.backend()),
+            writer_schema,
+            "data",
+            format!("epoch_{epoch_id:020}_init"),
+            cfg,
+        )?;
+        for b in &norm {
+            writer.push_batch(b)?;
+        }
+        let data_files = writer.finish()?;
+        if data_files.is_empty() {
+            return Ok(Some(PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop {
+                version: self.committer.current_version(),
+            })));
+        }
+        let root_uri = self.committer.backend().root_uri();
+        let written_rels = data_files
+            .iter()
+            .filter_map(|df| IcebergTableState::manifest_rel_path_from_uri(root_uri, &df.file_path).ok())
+            .collect();
+        Ok(Some(PreparedSinkEpoch::InitialLoad { data_files, written_rels }))
+    }
+
+    fn prepare_standard_epoch(
+        &self,
+        epoch_id: u64,
+        ops: Vec<StagedIcebergOp>,
+    ) -> Result<PreparedSinkEpoch, ConnectorError> {
+        if ops.iter().any(|o| matches!(o, StagedIcebergOp::Upsert(_) | StagedIcebergOp::DeleteKeys(_))) {
+            let (ups, dels) = fold_ordered_keyed_ops(&ops, &self.pk_columns)?;
+            Ok(PreparedSinkEpoch::Backend(self.committer.prepare_equality_epoch(
+                &IcebergEqualityCommitRequest {
+                    epoch_id,
+                    committed_at_ms: self.committed_at_ms,
+                    upsert_batches: &ups,
+                    delete_key_batches: &dels,
+                    equality_columns: &self.pk_columns,
+                },
+            )?))
+        } else {
+            let appends: Vec<RecordBatch> = ops
+                .into_iter()
+                .filter_map(|o| match o { StagedIcebergOp::Append(b) => Some(b), _ => None })
+                .collect();
+            Ok(PreparedSinkEpoch::Backend(
+                self.committer.prepare_append_batches(epoch_id, self.committed_at_ms, &appends)?,
+            ))
+        }
     }
 
     fn caps(&self) -> SinkCapabilities {
@@ -114,9 +275,7 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
     }
 
     fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
-        if let Some((_, PreparedBackendOutcome::Staged(s))) = self.prepared.take() {
-            self.committer.abort_staged_backend(*s);
-        }
+        self.abort_prepared();
         self.staged.clear();
         Ok(())
     }
@@ -145,24 +304,20 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
     fn prepare_epoch(&mut self, _: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
         let ops = std::mem::take(&mut self.staged);
         let outcome = if ops.is_empty() {
-            PreparedBackendOutcome::Noop { version: self.committer.current_version() }
-        } else if ops.iter().any(|o| matches!(o, StagedIcebergOp::Upsert(_) | StagedIcebergOp::DeleteKeys(_))) {
-            let (ups, dels) = fold_ordered_keyed_ops(&ops, &self.pk_columns)?;
-            self.committer.prepare_equality_epoch(&IcebergEqualityCommitRequest {
-                epoch_id,
-                committed_at_ms: self.committed_at_ms,
-                upsert_batches: &ups,
-                delete_key_batches: &dels,
-                equality_columns: &self.pk_columns,
-            })?
+            PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop { version: self.committer.current_version() })
+        } else if self.committer.find_epoch_snapshot(epoch_id).is_some() {
+            PreparedSinkEpoch::Backend(PreparedBackendOutcome::AlreadyCommitted {
+                version: self.committer.current_version(),
+            })
+        } else if self.can_use_initial_load_stream(&ops) {
+            match self.try_prepare_initial_load_stream(epoch_id, &ops)? {
+                Some(init_prepared) => init_prepared,
+                None => self.prepare_standard_epoch(epoch_id, ops)?,
+            }
         } else {
-            let appends: Vec<RecordBatch> = ops
-                .into_iter()
-                .filter_map(|o| match o { StagedIcebergOp::Append(b) => Some(b), _ => None })
-                .collect();
-            self.committer.prepare_append_batches(epoch_id, self.committed_at_ms, &appends)?
+            self.prepare_standard_epoch(epoch_id, ops)?
         };
-        let noop = matches!(outcome, PreparedBackendOutcome::Noop { .. });
+        let noop = matches!(outcome, PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop { .. }));
         self.prepared = Some((epoch_id, outcome));
         Ok(PreparedToken(
             serde_json::to_vec(&SyncIcebergToken { epoch_id, noop })
@@ -174,9 +329,7 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
         let t: SyncIcebergToken = serde_json::from_slice(&token.0)
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         if self.committer.find_epoch_snapshot(t.epoch_id).is_some() {
-            if let Some((_, PreparedBackendOutcome::Staged(s))) = self.prepared.take() {
-                self.committer.abort_staged_backend(*s);
-            }
+            self.abort_prepared();
             return Ok(SinkReceipt {
                 sink_kind: "iceberg-v2",
                 epoch_or_version: self.committer.current_version(),
@@ -198,20 +351,29 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
             .take()
             .ok_or_else(|| ConnectorError::Transport("missing staged epoch".into()))?;
         match outcome {
-            PreparedBackendOutcome::AlreadyCommitted { version } => Ok(SinkReceipt {
+            PreparedSinkEpoch::Backend(PreparedBackendOutcome::AlreadyCommitted { version }) => Ok(SinkReceipt {
                 sink_kind: "iceberg-v2",
                 epoch_or_version: version,
                 physical_rows_written: 0,
                 skipped_duplicate: true,
             }),
-            PreparedBackendOutcome::Noop { version } => Ok(SinkReceipt {
+            PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop { version }) => Ok(SinkReceipt {
                 sink_kind: "iceberg-v2",
                 epoch_or_version: version,
                 physical_rows_written: 0,
                 skipped_duplicate: false,
             }),
-            PreparedBackendOutcome::Staged(staged) => {
+            PreparedSinkEpoch::Backend(PreparedBackendOutcome::Staged(staged)) => {
                 let rec = self.committer.commit_staged_backend(*staged)?;
+                Ok(SinkReceipt {
+                    sink_kind: "iceberg-v2",
+                    epoch_or_version: rec.metadata_version,
+                    physical_rows_written: rec.added_records,
+                    skipped_duplicate: false,
+                })
+            }
+            PreparedSinkEpoch::InitialLoad { data_files, .. } => {
+                let rec = commit_initial_load_files_atomic(&mut self.committer, data_files, t.epoch_id, true)?;
                 Ok(SinkReceipt {
                     sink_kind: "iceberg-v2",
                     epoch_or_version: rec.metadata_version,
@@ -224,9 +386,105 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
 
     fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.staged.clear();
-        if let Some((_, PreparedBackendOutcome::Staged(s))) = self.prepared.take() {
-            self.committer.abort_staged_backend(*s);
-        }
+        self.abort_prepared();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use arrow_array::{Int64Array, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    use crate::lakehouse::storage::{LocalFsBackend, SyncObjectBackend};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        p.push(format!("deltaring_backend_sink_{tag}_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&p).expect("create temp dir");
+        p
+    }
+
+    fn make_composite_pk_batch(rows: &[(&str, i64, i64)]) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let tenants: Vec<&str> = rows.iter().map(|r| r.0).collect();
+        let ids: Vec<i64> = rows.iter().map(|r| r.1).collect();
+        let vals: Vec<i64> = rows.iter().map(|r| r.2).collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(vals)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn initial_load_uses_stream_writer_with_zero_equality_deletes_and_falls_back_after_first_snapshot() {
+        let dir = temp_dir("stream_fastpath");
+        let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "orders", Vec::new()).unwrap();
+        let mut sink = SyncIcebergTransactionalSink::new(
+            TableId::new("default", "orders"),
+            vec!["tenant".into(), "id".into()],
+            committer,
+        );
+
+        // Epoch 1: composite-PK Upsert on empty unpartitioned table -> IcebergStreamWriter fast path, ZERO equality deletes!
+        sink.begin_epoch("e1", 1, WriteMode::Upsert).unwrap();
+        let b1 = make_composite_pk_batch(&[("t1", 1, 10), ("t1", 2, 20)]);
+        let b2 = make_composite_pk_batch(&[("t1", 2, 25), ("t2", 1, 30)]);
+        sink.write_op(SinkWriteOp::Upsert { batch: &b1, changed_cols_mask: None }).unwrap();
+        sink.write_op(SinkWriteOp::Upsert { batch: &b2, changed_cols_mask: None }).unwrap();
+        let tok1 = sink.prepare_epoch("e1", 1).unwrap();
+        let rec1 = sink.commit_epoch(&tok1).unwrap();
+        assert_eq!(rec1.physical_rows_written, 3);
+        let snap1 = &sink.committer().current_metadata().unwrap().snapshots[0];
+        assert_eq!(snap1.summary.get("total-delete-files").map(String::as_str), Some("0"));
+        assert_eq!(snap1.summary.get("total-records").map(String::as_str), Some("3"));
+
+        // Epoch 2: table is now non-empty -> seamlessly falls back to prepare_equality_epoch!
+        sink.begin_epoch("e2", 2, WriteMode::Upsert).unwrap();
+        let b3 = make_composite_pk_batch(&[("t1", 1, 100)]);
+        sink.write_op(SinkWriteOp::Upsert { batch: &b3, changed_cols_mask: None }).unwrap();
+        let tok2 = sink.prepare_epoch("e2", 2).unwrap();
+        let rec2 = sink.commit_epoch(&tok2).unwrap();
+        assert!(rec2.physical_rows_written >= 1);
+        let snap2 = &sink.committer().current_metadata().unwrap().snapshots[1];
+        assert_eq!(snap2.summary.get("total-delete-files").map(String::as_str), Some("1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_by_label_cleans_up_staged_initial_load_parquet_files() {
+        let dir = temp_dir("abort_cleanup");
+        let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "orders_abort", Vec::new()).unwrap();
+        let mut sink = SyncIcebergTransactionalSink::new(
+            TableId::new("default", "orders_abort"),
+            Vec::new(),
+            committer,
+        );
+
+        sink.begin_epoch("e1", 1, WriteMode::Append).unwrap();
+        let b1 = make_composite_pk_batch(&[("t1", 1, 10), ("t1", 2, 20)]);
+        sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+        let tok1 = sink.prepare_epoch("e1", 1).unwrap();
+        assert!(!backend.list_prefix("data").unwrap().is_empty(), "expected staged Parquet file before abort");
+
+        sink.abort_by_label("e1", Some(&tok1)).unwrap();
+        assert!(backend.list_prefix("data").unwrap().is_empty(), "abort must delete uncommitted Parquet files");
+        assert!(sink.committer().current_metadata().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

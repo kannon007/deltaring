@@ -174,6 +174,48 @@ impl PgQueryClient {
         Ok(rows)
     }
 
+    /// Streams `COPY ... TO STDOUT` `CopyData` (`'d'`) frames directly to `on_chunk`, always
+    /// draining through `CopyDone` (`'c'`) and `ReadyForQuery` (`'Z'`) even on callback or server errors.
+    pub fn copy_out_stream<F>(&mut self, copy_sql: &str, mut on_chunk: F) -> Result<u64, PgWalError>
+    where
+        F: FnMut(&[u8]) -> Result<(), PgWalError>,
+    {
+        if self.closed { return Err(proto("PgQueryClient is already closed")); }
+        if copy_sql.as_bytes().contains(&0) { return Err(proto("COPY SQL must not contain NUL bytes")); }
+        self.send_cstr_frame(b'Q', copy_sql)?;
+
+        let (mut saw_copy, mut command_tag, mut pg_err, mut cb_err) = (false, None, None, None);
+        let mut frame_buf = Vec::with_capacity(4096);
+        loop {
+            let tag = self.read_backend_frame_into(&mut frame_buf)?;
+            match tag {
+                b'H' => saw_copy = true,
+                b'd' => if cb_err.is_none() && pg_err.is_none() {
+                    if let Err(e) = on_chunk(&frame_buf) { cb_err = Some(e); }
+                },
+                b'c' => {}
+                b'C' if pg_err.is_none() => command_tag = Some(parse_cstr_lossy(&frame_buf)),
+                b'E' => if pg_err.is_none() { pg_err = Some(parse_pg_error_fields(&frame_buf)); },
+                b'C' | b'N' | b'S' | b'A' | b'I' => {}
+                b'Z' => {
+                    self.tx_status = frame_buf.first().copied().unwrap_or(b'I');
+                    if let Some(err) = pg_err { return Err(proto(format!("PostgreSQL COPY OUT error: {err}"))); }
+                    if let Some(err) = cb_err { return Err(err); }
+                    if !saw_copy { return Err(proto("COPY OUT terminated without CopyOutResponse")); }
+                    let rows = command_tag.as_deref()
+                        .and_then(|t| t.strip_prefix("COPY "))
+                        .and_then(|n| n.trim().parse::<u64>().ok())
+                        .unwrap_or(0);
+                    return Ok(rows);
+                }
+                other => {
+                    self.closed = true;
+                    return Err(proto(format!("unexpected backend tag 0x{other:02x} during COPY OUT")));
+                }
+            }
+        }
+    }
+
     fn drain_until_ready(&mut self) -> Result<(Option<String>, Option<String>), PgWalError> {
         let (mut command_tag, mut pending_err) = (None, None);
         loop {
@@ -248,6 +290,12 @@ impl PgQueryClient {
     }
 
     fn read_backend_frame(&mut self) -> Result<(u8, Vec<u8>), PgWalError> {
+        let mut body = Vec::new();
+        let tag = self.read_backend_frame_into(&mut body)?;
+        Ok((tag, body))
+    }
+
+    fn read_backend_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<u8, PgWalError> {
         let mut hdr = [0u8; 5];
         if let Err(e) = self.stream.read_exact(&mut hdr) {
             self.closed = true;
@@ -263,14 +311,15 @@ impl PgQueryClient {
             self.closed = true;
             return Err(proto(format!("PostgreSQL frame {body_len}B exceeds {MAX_BACKEND_FRAME_BYTES}B limit")));
         }
-        let mut body = vec![0u8; body_len];
+        buf.clear();
+        buf.resize(body_len, 0);
         if body_len > 0 {
-            if let Err(e) = self.stream.read_exact(&mut body) {
+            if let Err(e) = self.stream.read_exact(buf) {
                 self.closed = true;
                 return Err(proto(format!("TCP read body ({body_len}B) failed: {e}")));
             }
         }
-        Ok((hdr[0], body))
+        Ok(hdr[0])
     }
 }
 
@@ -558,6 +607,89 @@ mod tests {
         assert_eq!(client.tx_status(), b'E');
         client.execute("ROLLBACK").unwrap();
         assert_eq!(client.tx_status(), b'I');
+        client.close().unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn copy_out_stream_handles_chunks_callback_error_drain_and_server_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            s.read_exact(&mut len_buf).unwrap();
+            let slen = i32::from_be_bytes(len_buf) as usize;
+            let mut sbody = vec![0u8; slen - 4];
+            s.read_exact(&mut sbody).unwrap();
+            write_frame(&mut s, b'R', &0i32.to_be_bytes());
+            write_frame(&mut s, b'Z', b"I");
+
+            // 1. Happy-path COPY OUT ('H' -> 'd' x 2 -> 'c' -> 'C' -> 'Z')
+            let (q1_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(q1_tag, b'Q');
+            write_frame(&mut s, b'H', &[1, 0, 1, 0, 1]);
+            write_frame(&mut s, b'N', b"SNOTICE\0Mmid-copy notice\0\0");
+            write_frame(&mut s, b'd', b"part1");
+            write_frame(&mut s, b'd', b"part2");
+            write_frame(&mut s, b'c', &[]);
+            write_frame(&mut s, b'C', b"COPY 7\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            // 2. Callback error on first 'd' MUST still drain remaining 'd'/'c'/'C'/'Z'
+            let (q2_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(q2_tag, b'Q');
+            write_frame(&mut s, b'H', &[0, 0, 1, 0, 0]);
+            write_frame(&mut s, b'd', b"boom");
+            write_frame(&mut s, b'd', b"trailing_must_be_drained");
+            write_frame(&mut s, b'c', &[]);
+            write_frame(&mut s, b'C', b"COPY 2\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            // 3. Server ErrorResponse ('E' -> 'Z') followed by clean follow-up query
+            let (q3_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(q3_tag, b'Q');
+            write_frame(&mut s, b'E', b"SERROR\0C42P01\0Mmissing table\0\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            let (q4_tag, q4_body) = read_frontend_frame(&mut s);
+            assert_eq!(q4_tag, b'Q');
+            assert_eq!(q4_body, b"SELECT 1\0");
+            write_frame(&mut s, b'C', b"SELECT 1\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            let (x_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(x_tag, b'X');
+        });
+
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "pguser", "testdb");
+        let mut client = PgQueryClient::connect(&cfg).unwrap();
+
+        let mut got = Vec::new();
+        let rows = client
+            .copy_out_stream("COPY t TO STDOUT (FORMAT BINARY)", |chunk| {
+                got.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rows, 7);
+        assert_eq!(got, b"part1part2");
+
+        let mut calls = 0usize;
+        let cb_err = client
+            .copy_out_stream("COPY t TO STDOUT", |_| {
+                calls += 1;
+                Err(PgWalError::Protocol("downstream full".into()))
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(cb_err.to_string().contains("downstream full"));
+
+        let srv_err = client.copy_out_stream("COPY missing TO STDOUT", |_| Ok(())).unwrap_err();
+        assert!(srv_err.to_string().contains("missing table"));
+
+        // Stream MUST remain perfectly synchronized for subsequent queries
+        client.execute("SELECT 1").unwrap();
         client.close().unwrap();
         srv.join().unwrap();
     }

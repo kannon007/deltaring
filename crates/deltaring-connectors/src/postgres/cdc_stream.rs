@@ -13,7 +13,8 @@ use deltaring_connector::{
 };
 
 use crate::pg_wal::cdc_stream_batch::{
-    dispatch_delete, dispatch_insert, dispatch_update, flush_pending_wal, PendingWalBatch,
+    dispatch_delete, dispatch_insert, dispatch_update, flush_pending_wal, CrossTxnMicroBatcher,
+    PendingWalBatch, DEFAULT_IDLE_FLUSH_WINDOW_MS, WAL_MICRO_BATCH_MAX_ROWS,
 };
 use crate::pg_wal::cdc_stream_dml::{handle_relation, pg_err, stage_toast, PgTrackedTable, RelationRoutingCtx};
 use crate::pg_wal::cdc_stream_meta::{
@@ -21,6 +22,7 @@ use crate::pg_wal::cdc_stream_meta::{
     query_pubviaroot, validate_pg_ident, HEARTBEAT_MESSAGE_PREFIX,
 };
 use crate::pg_wal::client::{PgReplicationClient, PgReplicationClientConfig};
+use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
 use crate::pg_wal::pgoutput::{decode_pgoutput_v2, PgOutputMessage, PgRelation};
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::StagedToastOp;
@@ -30,51 +32,29 @@ use crate::pg_wal::wire::{
 };
 
 pub struct PgMultiplexedCdcStream {
-    repl: PgReplicationClient,
-    meta: PgQueryClient,
-    slot_name: String,
-    publication: String,
-    create_slot: bool,
-    poll_timeout: Duration,
-    pipeline_id: u32,
-    fold_partitioned_tables: bool,
-    heartbeat_interval: Duration,
-    heartbeat_emit_supported: bool,
-    streaming_v2: bool,
-    pubviaroot: bool,
-    started: bool,
-    start_lsn: u64,
-    received_lsn: u64,
-    durable_flush_lsn: u64,
-    last_server_ts_us: i64,
-    last_heartbeat_at: Instant,
-    active_regular_xid: Option<u64>,
-    open_stream_xids: BTreeSet<u64>,
-    in_stream_xid: Option<u64>,
-    current_stream_subxid: Option<u64>,
-    queued: VecDeque<CdcEvent>,
-    pending_wal: Option<PendingWalBatch>,
-    tables: BTreeMap<(String, String), PgTrackedTable>,
-    rel_to_key: BTreeMap<u32, (String, String)>,
-    rel_meta: BTreeMap<u32, PgRelation>,
-    rel_is_child: BTreeSet<u32>,
+    repl: PgReplicationClient, meta: PgQueryClient,
+    slot_name: String, publication: String, create_slot: bool,
+    poll_timeout: Duration, pipeline_id: u32,
+    fold_partitioned_tables: bool, heartbeat_interval: Duration, heartbeat_emit_supported: bool,
+    streaming_v2: bool, pubviaroot: bool, started: bool,
+    start_lsn: u64, received_lsn: u64, durable_flush_lsn: u64, last_server_ts_us: i64,
+    started_at: Instant, last_heartbeat_at: Instant,
+    active_regular_xid: Option<u64>, pending_regular_begin: Option<CdcEvent>,
+    open_stream_xids: BTreeSet<u64>, in_stream_xid: Option<u64>, current_stream_subxid: Option<u64>,
+    queued: VecDeque<CdcEvent>, pending_wal: Option<PendingWalBatch>, cross_txn: CrossTxnMicroBatcher,
+    tables: BTreeMap<(String, String), PgTrackedTable>, rel_to_key: BTreeMap<u32, (String, String)>,
+    rel_meta: BTreeMap<u32, PgRelation>, rel_is_child: BTreeSet<u32>,
     child_to_root: BTreeMap<(String, String), (String, String)>,
 }
 
 impl PgMultiplexedCdcStream {
     #[allow(clippy::too_many_arguments)]
     pub fn connect(
-        cfg: &PgReplicationClientConfig,
-        slot_name: impl Into<String>,
-        publication: impl Into<String>,
-        create_slot: bool,
-        pipeline_id: u32,
-        tables: &[TableSpec],
-        resume_cursor: Option<&OpaqueCursor>,
-        poll_timeout: Duration,
+        cfg: &PgReplicationClientConfig, slot_name: impl Into<String>, publication: impl Into<String>,
+        create_slot: bool, pipeline_id: u32, tables: &[TableSpec],
+        resume_cursor: Option<&OpaqueCursor>, poll_timeout: Duration,
     ) -> Result<Self, ConnectorError> {
-        let slot_name = slot_name.into();
-        let publication = publication.into();
+        let (slot_name, publication) = (slot_name.into(), publication.into());
         validate_pg_ident(&slot_name, "slot_name")?;
         validate_pg_ident(&publication, "publication")?;
         let repl = PgReplicationClient::connect(cfg).map_err(pg_err)?;
@@ -86,16 +66,19 @@ impl PgMultiplexedCdcStream {
         for spec in tables {
             map.insert((spec.id.namespace.clone(), spec.id.name.clone()), PgTrackedTable::new(spec.clone()));
         }
+        let now = Instant::now();
         Ok(Self {
             repl, meta, slot_name, publication, create_slot,
             poll_timeout: poll_timeout.max(Duration::from_millis(10)),
             pipeline_id, fold_partitioned_tables: true, heartbeat_interval: Duration::from_secs(30),
             heartbeat_emit_supported: true, streaming_v2: true, pubviaroot, started: false, start_lsn,
             received_lsn: start_lsn, durable_flush_lsn: start_lsn, last_server_ts_us: 0,
-            last_heartbeat_at: Instant::now(), active_regular_xid: None,
-            open_stream_xids: BTreeSet::new(), in_stream_xid: None, current_stream_subxid: None,
-            queued: VecDeque::new(), pending_wal: None, tables: map, rel_to_key: BTreeMap::new(),
-            rel_meta: BTreeMap::new(), rel_is_child: BTreeSet::new(), child_to_root,
+            started_at: now, last_heartbeat_at: now, active_regular_xid: None,
+            pending_regular_begin: None, open_stream_xids: BTreeSet::new(), in_stream_xid: None,
+            current_stream_subxid: None, queued: VecDeque::new(), pending_wal: None,
+            cross_txn: CrossTxnMicroBatcher::new(pipeline_id, WAL_MICRO_BATCH_MAX_ROWS, DEFAULT_IDLE_FLUSH_WINDOW_MS),
+            tables: map, rel_to_key: BTreeMap::new(), rel_meta: BTreeMap::new(),
+            rel_is_child: BTreeSet::new(), child_to_root,
         })
     }
 
@@ -107,8 +90,24 @@ impl PgMultiplexedCdcStream {
     }
 
     pub fn durable_flush_lsn(&self) -> u64 { self.durable_flush_lsn }
+    fn elapsed_ms(&self) -> u64 { self.started_at.elapsed().as_millis() as u64 }
     fn effective_xid(&self) -> Option<u64> { self.in_stream_xid.or(self.active_regular_xid) }
     fn is_idle_no_open_txns(&self) -> bool { self.active_regular_xid.is_none() && self.open_stream_xids.is_empty() }
+
+    fn flush_pending_begin_and_cross_txn(&mut self) -> Result<(), ConnectorError> {
+        self.cross_txn.flush_committed(&mut self.queued)?;
+        if let Some(beg) = self.pending_regular_begin.take() { self.queued.push_back(beg); }
+        Ok(())
+    }
+
+    fn flush_before_new_events(&mut self, before_len: usize) -> Result<(), ConnectorError> {
+        if self.queued.len() > before_len {
+            let tail: Vec<CdcEvent> = self.queued.drain(before_len..).collect();
+            self.flush_pending_begin_and_cross_txn()?;
+            self.queued.extend(tail);
+        }
+        Ok(())
+    }
 
     fn effective_subxid(&self) -> Option<u64> {
         match (self.in_stream_xid, self.current_stream_subxid) {
@@ -141,43 +140,36 @@ impl PgMultiplexedCdcStream {
         Ok(())
     }
 
-    fn handle_pgoutput(
-        &mut self,
-        subxid_opt: Option<u32>,
-        msg: PgOutputMessage<'_>,
-        wal_lsn: u64,
-        prev_max_lsn: u64,
-    ) -> Result<(), ConnectorError> {
+    fn handle_pgoutput(&mut self, subxid_opt: Option<u32>, msg: PgOutputMessage<'_>, wal_lsn: u64, prev_max_lsn: u64) -> Result<(), ConnectorError> {
         let cur = OpaqueCursor::from_u64(wal_lsn);
-        if matches!(
-            msg,
-            PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. }
-                | PgOutputMessage::Delete { .. } | PgOutputMessage::Truncate { .. }
-                | PgOutputMessage::Message { .. }
-        ) {
+        if matches!(msg, PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. } | PgOutputMessage::Truncate { .. } | PgOutputMessage::Message { .. }) {
             self.maybe_switch_stream_subxid(subxid_opt)?;
         }
-        if !matches!(msg, PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. }) {
+        if !matches!(msg, PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. } | PgOutputMessage::Commit { .. }) {
+            let before = self.queued.len();
             flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
+            self.flush_before_new_events(before)?;
         }
-        let eff_xid = self.effective_xid();
-        let eff_sub = self.effective_subxid();
+        let (eff_xid, eff_sub) = (self.effective_xid(), self.effective_subxid());
 
         match msg {
             PgOutputMessage::Begin { final_lsn, commit_ts_us, xid } => {
                 if let Some(orphan) = self.active_regular_xid.take() {
+                    self.cross_txn.on_abort(orphan, &mut self.queued)?;
+                    if let Some(beg) = self.pending_regular_begin.take() { self.queued.push_back(beg); }
                     for t in self.tables.values_mut() { t.abort_xid(orphan); }
                     self.queued.push_back(CdcEvent::Abort { xid: orphan });
                 }
                 let xid64 = u64::from(xid);
                 self.active_regular_xid = Some(xid64);
                 self.last_server_ts_us = self.last_server_ts_us.max(commit_ts_us);
-                self.queued.push_back(CdcEvent::Begin {
+                self.pending_regular_begin = Some(CdcEvent::Begin {
                     xid: xid64, cursor: OpaqueCursor::from_u64(final_lsn),
                     commit_ts_ms: pg_ts_us_to_unix_us(commit_ts_us) / 1000,
                 });
             }
             PgOutputMessage::StreamStart { xid, first_segment } => {
+                self.flush_pending_begin_and_cross_txn()?;
                 let xid64 = u64::from(xid);
                 self.in_stream_xid = Some(xid64);
                 self.current_stream_subxid = None;
@@ -205,6 +197,7 @@ impl PgMultiplexedCdcStream {
             PgOutputMessage::StreamAbort { xid, subxid } => {
                 let (xid64, sub64) = (u64::from(xid), u64::from(subxid));
                 if sub64 == xid64 {
+                    self.cross_txn.on_abort(xid64, &mut self.queued)?;
                     self.open_stream_xids.remove(&xid64);
                     if self.in_stream_xid == Some(xid64) { self.in_stream_xid = None; self.current_stream_subxid = None; }
                     for t in self.tables.values_mut() { t.abort_xid(xid64); }
@@ -215,30 +208,40 @@ impl PgMultiplexedCdcStream {
                 }
             }
             PgOutputMessage::Relation(rel) => {
+                let before = self.queued.len();
                 let mut ctx = RelationRoutingCtx {
                     tables: &mut self.tables, rel_to_key: &mut self.rel_to_key, rel_meta: &mut self.rel_meta,
                     rel_is_child: &mut self.rel_is_child, child_to_root: &mut self.child_to_root,
                     meta: &mut self.meta, fold_partitioned: self.fold_partitioned_tables, pubviaroot: self.pubviaroot,
                 };
                 handle_relation(&mut ctx, eff_xid, &mut self.queued, rel, cur)?;
+                if self.queued.len() > before {
+                    let tail: Vec<CdcEvent> = self.queued.drain(before..).collect();
+                    self.cross_txn.on_ddl_or_truncate(&mut self.queued)?;
+                    if let Some(beg) = self.pending_regular_begin.take() { self.queued.push_back(beg); }
+                    self.queued.extend(tail);
+                }
             }
-            PgOutputMessage::Insert { rel_id, tuple } => dispatch_insert(
-                &mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta,
-                self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &tuple, cur,
-            )?,
-            PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => dispatch_update(
-                &mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta,
-                self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id,
-                old_tuple.as_ref(), &new_tuple, cur,
-            )?,
-            PgOutputMessage::Delete { rel_id, old_tuple } => dispatch_delete(
-                &mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta,
-                self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &old_tuple, cur,
-            )?,
+            PgOutputMessage::Insert { rel_id, tuple } => {
+                let before = self.queued.len();
+                dispatch_insert(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &tuple, cur)?;
+                self.flush_before_new_events(before)?;
+            }
+            PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => {
+                let before = self.queued.len();
+                dispatch_update(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, old_tuple.as_ref(), &new_tuple, cur)?;
+                self.flush_before_new_events(before)?;
+            }
+            PgOutputMessage::Delete { rel_id, old_tuple } => {
+                let before = self.queued.len();
+                dispatch_delete(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &old_tuple, cur)?;
+                self.flush_before_new_events(before)?;
+            }
             PgOutputMessage::Truncate { rel_ids, .. } => {
+                self.cross_txn.on_ddl_or_truncate(&mut self.queued)?;
+                if let Some(beg) = self.pending_regular_begin.take() { self.queued.push_back(beg); }
                 let mut hit = Vec::new();
                 for rid in rel_ids {
-                    // Guard: single child-partition TRUNCATE must not wipe entire folded parent!
                     if self.rel_is_child.contains(&rid) { continue; }
                     if let Some(key) = self.rel_to_key.get(&rid).cloned() {
                         if let Some(entry) = self.tables.get_mut(&key) {
@@ -256,19 +259,25 @@ impl PgMultiplexedCdcStream {
                 for t in self.tables.values_mut() { t.apply_commit(xid); }
                 self.received_lsn = self.received_lsn.max(end_lsn);
                 self.last_server_ts_us = self.last_server_ts_us.max(commit_ts_us);
-                self.queued.push_back(CdcEvent::Commit {
-                    xid,
-                    cursor: OpaqueCursor::from_u64(end_lsn),
-                    commit_ts_ms: pg_ts_us_to_unix_us(commit_ts_us) / 1000,
-                });
+                let (commit_cur, commit_ts_ms) = (OpaqueCursor::from_u64(end_lsn), pg_ts_us_to_unix_us(commit_ts_us) / 1000);
+                if self.pending_regular_begin.is_some() && self.open_stream_xids.is_empty() {
+                    self.pending_regular_begin = None;
+                    if let Some(batch) = self.pending_wal.take() { self.cross_txn.stage_batch(xid, batch); }
+                    let now_ms = self.elapsed_ms();
+                    self.cross_txn.on_commit(xid, commit_cur, commit_ts_ms, now_ms, &mut self.queued)?;
+                } else {
+                    self.flush_pending_begin_and_cross_txn()?;
+                    flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
+                    self.queued.push_back(CdcEvent::Commit { xid, cursor: commit_cur, commit_ts_ms });
+                }
             }
             PgOutputMessage::Message { prefix, lsn, .. } if prefix == HEARTBEAT_MESSAGE_PREFIX => {
                 let adv = lsn.max(wal_lsn);
                 self.received_lsn = self.received_lsn.max(adv);
                 if self.is_idle_no_open_txns() && adv > prev_max_lsn {
+                    self.cross_txn.flush_committed(&mut self.queued)?;
                     self.queued.push_back(CdcEvent::Commit {
-                        xid: 0,
-                        cursor: OpaqueCursor::from_u64(self.received_lsn),
+                        xid: 0, cursor: OpaqueCursor::from_u64(self.received_lsn),
                         commit_ts_ms: pg_ts_us_to_unix_us(self.last_server_ts_us) / 1000,
                     });
                 }
@@ -292,78 +301,65 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
     }
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
-        if let Some(ev) = self.queued.pop_front() {
-            return Ok(Some(ev));
-        }
+        if let Some(ev) = self.queued.pop_front() { return Ok(Some(ev)); }
         if !self.started {
             let slot_lsn = ensure_pg_slot(&mut self.meta, &self.slot_name, self.create_slot)?.unwrap_or(0);
-            if self.start_lsn == 0 {
-                self.start_lsn = slot_lsn;
-            }
-            let _v2_active = self
-                .repl
-                .start_logical_replication_v2(
-                    &self.slot_name,
-                    self.start_lsn,
-                    &[self.publication.as_str()],
-                    self.streaming_v2,
-                )
-                .map_err(pg_err)?;
+            if self.start_lsn == 0 { self.start_lsn = slot_lsn; }
+            let binary_ok = !self.tables.is_empty() && self.tables.values().all(|t| schema_supports_binary_wal(&t.spec.schema));
+            let _v2_active = self.repl.start_logical_replication_v2_with_binary(
+                &self.slot_name, self.start_lsn, &[self.publication.as_str()], self.streaming_v2, binary_ok,
+            ).map_err(pg_err)?;
             self.started = true;
             self.last_heartbeat_at = Instant::now();
         }
         loop {
             let Some(raw) = self.repl.read_copy_data(self.poll_timeout).map_err(pg_err)? else {
+                self.cross_txn.flush_committed(&mut self.queued)?;
+                let before = self.queued.len();
                 flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
-                if let Some(ev) = self.queued.pop_front() {
-                    return Ok(Some(ev));
-                }
-                if self.heartbeat_emit_supported
-                    && !self.heartbeat_interval.is_zero()
-                    && self.last_heartbeat_at.elapsed() >= self.heartbeat_interval
-                    && self.is_idle_no_open_txns()
+                self.flush_before_new_events(before)?;
+                if let Some(ev) = self.queued.pop_front() { return Ok(Some(ev)); }
+                if self.heartbeat_emit_supported && !self.heartbeat_interval.is_zero()
+                    && self.last_heartbeat_at.elapsed() >= self.heartbeat_interval && self.is_idle_no_open_txns()
                 {
                     self.last_heartbeat_at = Instant::now();
                     if let Err(e) = emit_pg_heartbeat(&mut self.meta) {
                         let msg = e.to_string();
-                        if msg.contains("42501") || msg.contains("25006") {
-                            self.heartbeat_emit_supported = false;
-                        }
+                        if msg.contains("42501") || msg.contains("25006") { self.heartbeat_emit_supported = false; }
                     }
                 }
                 return Ok(None);
             };
             match decode_copy_data(&raw).map_err(pg_err)? {
                 CopyDataMessage::PrimaryKeepalive(ka) => {
+                    self.cross_txn.flush_committed(&mut self.queued)?;
+                    let before = self.queued.len();
                     flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
+                    self.flush_before_new_events(before)?;
                     self.last_server_ts_us = self.last_server_ts_us.max(ka.server_ts_us);
                     let mut idle_advance = false;
                     if self.is_idle_no_open_txns() && ka.wal_end > self.received_lsn.max(self.durable_flush_lsn) {
                         self.received_lsn = ka.wal_end;
                         idle_advance = true;
                     }
-                    if ka.reply_requested {
-                        self.send_status()?;
-                    }
+                    if ka.reply_requested { self.send_status()?; }
                     if idle_advance {
-                        return Ok(Some(CdcEvent::Commit {
-                            xid: 0,
-                            cursor: OpaqueCursor::from_u64(self.received_lsn),
+                        self.queued.push_back(CdcEvent::Commit {
+                            xid: 0, cursor: OpaqueCursor::from_u64(self.received_lsn),
                             commit_ts_ms: pg_ts_us_to_unix_us(ka.server_ts_us) / 1000,
-                        }));
+                        });
                     }
-                    return Ok(None);
+                    return Ok(self.queued.pop_front());
                 }
                 CopyDataMessage::XLogData(xlog) => {
                     let prev_max_lsn = self.received_lsn.max(self.durable_flush_lsn);
                     self.received_lsn = self.received_lsn.max(xlog.wal_start);
                     self.last_server_ts_us = self.last_server_ts_us.max(xlog.server_ts_us);
-                    let (subxid, msg) = decode_pgoutput_v2(xlog.payload, self.in_stream_xid.is_some())
-                        .map_err(pg_err)?;
+                    let (subxid, msg) = decode_pgoutput_v2(xlog.payload, self.in_stream_xid.is_some()).map_err(pg_err)?;
                     self.handle_pgoutput(subxid, msg, xlog.wal_start, prev_max_lsn)?;
-                    if let Some(ev) = self.queued.pop_front() {
-                        return Ok(Some(ev));
-                    }
+                    let now_ms = self.elapsed_ms();
+                    let _ = self.cross_txn.flush_if_idle(now_ms, &mut self.queued)?;
+                    if let Some(ev) = self.queued.pop_front() { return Ok(Some(ev)); }
                 }
             }
         }

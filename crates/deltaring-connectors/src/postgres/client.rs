@@ -45,12 +45,8 @@ fn validate_pg_ident(ident: &str, label: &str) -> Result<(), PgWalError> {
     }
     let mut chars = ident.chars();
     let first = chars.next().unwrap_or('\0');
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(PgWalError::Protocol(format!(
-            "invalid {label} '{ident}': only ASCII [A-Za-z0-9_] allowed"
-        )));
+    if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(PgWalError::Protocol(format!("invalid {label} '{ident}': only ASCII [A-Za-z0-9_] allowed")));
     }
     Ok(())
 }
@@ -71,14 +67,8 @@ pub struct PgReplicationClientConfig {
 impl PgReplicationClientConfig {
     pub fn new(host: impl Into<String>, port: u16, user: impl Into<String>, database: impl Into<String>) -> Self {
         Self {
-            host: host.into(),
-            port,
-            user: user.into(),
-            database: database.into(),
-            auth_credential: None,
-            connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(10),
-            tls: None,
+            host: host.into(), port, user: user.into(), database: database.into(), auth_credential: None,
+            connect_timeout: Duration::from_secs(5), io_timeout: Duration::from_secs(10), tls: None,
         }
     }
 }
@@ -99,6 +89,26 @@ pub struct PgReplicationClient {
     io_timeout: Duration,
     in_copy_both: bool,
     closed: bool,
+}
+
+fn build_start_replication_cmds(slot_name: &str, start_lsn: u64, pubs: &str, streaming: bool, binary: bool) -> Vec<(String, bool)> {
+    let lsn = format_pg_lsn(start_lsn);
+    let mut cmds = Vec::with_capacity(if streaming { 3 } else { 2 });
+    if streaming {
+        if binary {
+            cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '2', publication_names '{pubs}', messages 'true', streaming 'on', binary 'true')"), true));
+        }
+        cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '2', publication_names '{pubs}', messages 'true', streaming 'on')"), true));
+    } else if binary {
+        cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '1', publication_names '{pubs}', messages 'true', binary 'true')"), false));
+    }
+    cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '1', publication_names '{pubs}', messages 'true')"), false));
+    cmds
+}
+
+fn is_replication_option_fallback_err(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("binary") || lower.contains("streaming") || lower.contains("proto_version")
 }
 
 impl PgReplicationClient {
@@ -184,75 +194,59 @@ impl PgReplicationClient {
     }
 
     /// Enters `CopyBoth` logical replication streaming via `pgoutput` v1 with `messages 'true'`.
-    pub fn start_logical_replication(
-        &mut self,
-        slot_name: &str,
-        start_lsn: u64,
-        publication_names: &[&str],
-    ) -> Result<(), PgWalError> {
+    pub fn start_logical_replication(&mut self, slot_name: &str, start_lsn: u64, publication_names: &[&str]) -> Result<(), PgWalError> {
         let _ = self.start_logical_replication_v2(slot_name, start_lsn, publication_names, false)?;
         Ok(())
     }
 
-    /// Enters `CopyBoth` logical replication streaming; when `streaming == true`, requests
-    /// `pgoutput` v2 (`proto_version '2', streaming 'on'`) and transparently falls back to v1 if
-    /// the server does not support PG 14+ streaming. Returns `Ok(true)` if v2 streaming is active.
-    pub fn start_logical_replication_v2(
+    /// Enters `CopyBoth` logical replication streaming using safe text wire format by default.
+    /// Returns `Ok(true)` if `pgoutput` v2 streaming is active.
+    pub fn start_logical_replication_v2(&mut self, slot_name: &str, start_lsn: u64, publication_names: &[&str], streaming: bool) -> Result<bool, PgWalError> {
+        self.start_logical_replication_v2_with_binary(slot_name, start_lsn, publication_names, streaming, false)
+    }
+
+    /// Enters `CopyBoth` logical replication streaming; when `binary == true`, tries `binary 'true'`
+    /// first (falling back to text / v1 if the server rejects newer options). Returns `Ok(true)` if v2 streaming is active.
+    pub fn start_logical_replication_v2_with_binary(
         &mut self,
         slot_name: &str,
         start_lsn: u64,
         publication_names: &[&str],
         streaming: bool,
+        binary: bool,
     ) -> Result<bool, PgWalError> {
         self.ensure_not_copy_both("start_logical_replication")?;
         validate_pg_ident(slot_name, "slot_name")?;
         if publication_names.is_empty() {
             return Err(PgWalError::Protocol("publication_names must be non-empty".into()));
         }
-        for &pub_name in publication_names {
-            validate_pg_ident(pub_name, "publication_name")?;
-        }
+        for &pub_name in publication_names { validate_pg_ident(pub_name, "publication_name")?; }
         let pubs = publication_names.join(",");
-        if streaming {
-            let cmd_v2 = format!(
-                "START_REPLICATION SLOT \"{slot_name}\" LOGICAL {} \
-                 (proto_version '2', publication_names '{pubs}', messages 'true', streaming 'on')",
-                format_pg_lsn(start_lsn)
-            );
-            self.send_simple_query(&cmd_v2)?;
-            let mut v2_err: Option<String> = None;
+        let cmds = build_start_replication_cmds(slot_name, start_lsn, &pubs, streaming, binary);
+        for (idx, (cmd, is_v2)) in cmds.iter().enumerate() {
+            let has_fallback = idx + 1 < cmds.len();
+            self.send_simple_query(cmd)?;
+            let mut err_msg: Option<String> = None;
             loop {
                 let (tag, body) = self.read_backend_frame_blocking()?;
                 match tag {
-                    b'W' => { self.in_copy_both = true; return Ok(true); }
+                    b'W' => { self.in_copy_both = true; return Ok(*is_v2); }
                     b'N' => {}
-                    b'E' => v2_err = Some(parse_pg_error_fields(&body)),
-                    b'Z' => {
-                        let msg = v2_err.unwrap_or_else(|| "START_REPLICATION v2 rejected".into());
-                        let lower = msg.to_ascii_lowercase();
-                        if lower.contains("streaming") || lower.contains("proto_version") {
-                            break; // Safe fallback to pgoutput v1 on PG < 14
-                        }
+                    b'E' => {
+                        let msg = parse_pg_error_fields(&body);
+                        if !has_fallback { return Err(PgWalError::Protocol(format!("START_REPLICATION failed: {msg}"))); }
+                        err_msg = Some(msg);
+                    }
+                    b'Z' if has_fallback => {
+                        let msg = err_msg.unwrap_or_else(|| "START_REPLICATION v2 rejected".into());
+                        if is_replication_option_fallback_err(&msg) { break; }
                         return Err(PgWalError::Protocol(format!("START_REPLICATION v2 failed: {msg}")));
                     }
                     other => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} awaiting CopyBothResponse"))),
                 }
             }
         }
-        let cmd_v1 = format!(
-            "START_REPLICATION SLOT \"{slot_name}\" LOGICAL {} (proto_version '1', publication_names '{pubs}', messages 'true')",
-            format_pg_lsn(start_lsn)
-        );
-        self.send_simple_query(&cmd_v1)?;
-        loop {
-            let (tag, body) = self.read_backend_frame_blocking()?;
-            match tag {
-                b'W' => { self.in_copy_both = true; return Ok(false); }
-                b'N' => {}
-                b'E' => return Err(PgWalError::Protocol(format!("START_REPLICATION failed: {}", parse_pg_error_fields(&body)))),
-                other => return Err(PgWalError::Protocol(format!("unexpected backend tag 0x{other:02x} awaiting CopyBothResponse"))),
-            }
-        }
+        unreachable!("build_start_replication_cmds always yields at least one command")
     }
 
     pub fn read_copy_data(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, PgWalError> {
@@ -406,5 +400,149 @@ mod tests {
         assert!(validate_pg_ident("1bad", "slot").is_err());
         assert!(validate_pg_ident("slot\"; DROP TABLE x;--", "slot").is_err());
         assert!(validate_pg_ident("slot' OR '1'='1", "slot").is_err());
+    }
+
+    #[test]
+    fn start_replication_command_candidates_and_fallback_classifier() {
+        let v2_bin_cmds = build_start_replication_cmds("dr_slot", 0x16B_3748, "pub_a,pub_b", true, true);
+        assert_eq!(v2_bin_cmds.len(), 3);
+        assert_eq!(
+            v2_bin_cmds[0],
+            (
+                "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '2', publication_names 'pub_a,pub_b', messages 'true', streaming 'on', binary 'true')".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            v2_bin_cmds[1],
+            (
+                "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '2', publication_names 'pub_a,pub_b', messages 'true', streaming 'on')".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            v2_bin_cmds[2],
+            (
+                "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '1', publication_names 'pub_a,pub_b', messages 'true')".to_string(),
+                false
+            )
+        );
+
+        let v2_txt_cmds = build_start_replication_cmds("dr_slot", 0, "pub_a", true, false);
+        assert_eq!(v2_txt_cmds.len(), 2);
+        assert!(v2_txt_cmds[0].1 && !v2_txt_cmds[0].0.contains("binary 'true'"));
+        assert!(!v2_txt_cmds[1].1 && v2_txt_cmds[1].0.contains("proto_version '1'"));
+
+        let v1_cmds = build_start_replication_cmds("dr_slot", 0, "pub_a", false, false);
+        assert_eq!(v1_cmds.len(), 1);
+        assert!(!v1_cmds[0].1);
+        assert!(v1_cmds[0].0.contains("proto_version '1'"));
+        assert!(!v1_cmds[0].0.contains("binary 'true'"));
+
+        assert!(is_replication_option_fallback_err("ERROR: option \"binary\" is not recognized"));
+        assert!(is_replication_option_fallback_err("ERROR: option \"streaming\" is invalid"));
+        assert!(is_replication_option_fallback_err("ERROR: proto_version 2 not supported"));
+        assert!(!is_replication_option_fallback_err("ERROR: replication slot \"dr_slot\" does not exist"));
+    }
+
+    fn write_pg_frame(s: &mut std::net::TcpStream, tag: u8, body: &[u8]) {
+        let len = (body.len() + 4) as i32;
+        s.write_all(&[tag]).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn read_pg_query(s: &mut std::net::TcpStream) -> String {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr[0], b'Q');
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+        let mut buf = vec![0u8; len];
+        s.read_exact(&mut buf).unwrap();
+        if buf.last() == Some(&0) { buf.pop(); }
+        String::from_utf8(buf).unwrap()
+    }
+
+    fn pg_error_body(msg: &str) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.push(b'S'); b.extend_from_slice(b"ERROR\0");
+        b.push(b'M'); b.extend_from_slice(msg.as_bytes()); b.push(0);
+        b.push(0);
+        b
+    }
+
+    fn run_mock_negotiation(reject_msgs: Vec<&'static str>, binary: bool) -> (Result<bool, PgWalError>, Vec<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).unwrap();
+            let startup_len = i32::from_be_bytes(len_buf) as usize - 4;
+            let mut startup = vec![0u8; startup_len];
+            sock.read_exact(&mut startup).unwrap();
+            // AuthOk ('R', 0) + ReadyForQuery ('Z', 'I')
+            write_pg_frame(&mut sock, b'R', &0i32.to_be_bytes());
+            write_pg_frame(&mut sock, b'Z', b"I");
+            let mut seen = Vec::new();
+            for err in &reject_msgs {
+                seen.push(read_pg_query(&mut sock));
+                write_pg_frame(&mut sock, b'E', &pg_error_body(err));
+                write_pg_frame(&mut sock, b'Z', b"I");
+                if !is_replication_option_fallback_err(err) {
+                    return seen;
+                }
+            }
+            seen.push(read_pg_query(&mut sock));
+            write_pg_frame(&mut sock, b'W', &[0, 0, 0]);
+            seen
+        });
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut client = PgReplicationClient::connect(&cfg).unwrap();
+        let res = if binary {
+            client.start_logical_replication_v2_with_binary("dr_slot", 0, &["dr_pub"], true, true)
+        } else {
+            client.start_logical_replication_v2("dr_slot", 0, &["dr_pub"], true)
+        };
+        let _ = client.close();
+        let seen = server.join().unwrap();
+        (res, seen)
+    }
+
+    #[test]
+    fn start_replication_v2_negotiates_binary_and_falls_back_gracefully() {
+        // 0. Default start_logical_replication_v2 stays conservatively on text (no binary 'true')
+        let (res, seen) = run_mock_negotiation(vec![], false);
+        assert!(res.unwrap());
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("streaming 'on'") && !seen[0].contains("binary 'true'"));
+
+        // 1. PG 14+ with binary=true accepts binary 'true' immediately
+        let (res, seen) = run_mock_negotiation(vec![], true);
+        assert!(res.unwrap());
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].contains("binary 'true'"));
+
+        // 2. Rejects binary 'true' -> falls back to v2 text
+        let (res, seen) = run_mock_negotiation(vec!["option \"binary\" is not recognized"], true);
+        assert!(res.unwrap());
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].contains("binary 'true'"));
+        assert!(seen[1].contains("streaming 'on'") && !seen[1].contains("binary 'true'"));
+
+        // 3. PG < 14 rejects binary then streaming -> falls back to v1 text
+        let (res, seen) = run_mock_negotiation(vec![
+            "option \"binary\" is not recognized",
+            "option \"streaming\" is not recognized",
+        ], true);
+        assert!(!res.unwrap());
+        assert_eq!(seen.len(), 3);
+        assert!(seen[2].contains("proto_version '1'"));
+
+        // 4. Non-option error fails fast without fallback
+        let (res, seen) = run_mock_negotiation(vec!["replication slot \"dr_slot\" does not exist"], true);
+        assert!(res.is_err());
+        assert_eq!(seen.len(), 1);
     }
 }

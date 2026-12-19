@@ -8,8 +8,8 @@ use std::time::Instant;
 use deltaring_core::DeltaBatch;
 
 use crate::model::{
-    ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SplitCursor, SyncPhase, TableId,
-    TableSpec, TableSyncProgress, WriteMode,
+    ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SplitCursor, SplitDesc, SyncPhase,
+    TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 pub use crate::runner::crash_recovery::reconcile_split_with_dblog_window;
@@ -24,6 +24,19 @@ use crate::runner::split_pool::{
 };
 use crate::sink_api::{SinkSchemaAdmin, TransactionalTableSink};
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
+
+const PARALLEL_MICRO_BATCH_ROWS: usize = 262_144;
+const PARALLEL_MICRO_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Default)]
+struct PendingParallelBatch {
+    cbs: Vec<ChangelogBatch>,
+    rows: usize,
+    bytes: usize,
+    splits: usize,
+    single_split_desc: Option<SplitDesc>,
+    last_cursor: Option<SplitCursor>,
+}
 
 /// Optional hooks for single-job batch/backfill execution (`transform`, `fingerprint`,
 /// parallel split workers, rate limiting, graceful stop, fresh re-run).
@@ -42,14 +55,9 @@ pub struct SnapshotRunOptions<'a> {
 impl Default for SnapshotRunOptions<'_> {
     fn default() -> Self {
         Self {
-            transform: None,
-            fingerprint: None,
-            stop_flag: None,
-            fresh_full_snapshot_if_completed: false,
-            parallel_workers: Vec::new(),
-            limiter: None,
-            min_split_target_rows: 256,
-            split_target_latency_ms: 2_000,
+            transform: None, fingerprint: None, stop_flag: None,
+            fresh_full_snapshot_if_completed: false, parallel_workers: Vec::new(),
+            limiter: None, min_split_target_rows: 256, split_target_latency_ms: 2_000,
             max_reorder_bytes: 64 * 1024 * 1024,
         }
     }
@@ -57,12 +65,8 @@ impl Default for SnapshotRunOptions<'_> {
 
 /// Runs resumable full/incremental snapshot synchronization from `source` to `sink`.
 pub fn run_table_snapshot_sync<S, K, C>(
-    source: &mut S,
-    source_table: &TableId,
-    sink: &mut K,
-    ckpt_store: &mut C,
-    high_fence: Option<OpaqueCursor>,
-    cfg: &SyncRunnerConfig,
+    source: &mut S, source_table: &TableId, sink: &mut K, ckpt_store: &mut C,
+    high_fence: Option<OpaqueCursor>, cfg: &SyncRunnerConfig,
 ) -> Result<SyncRunReport, ConnectorError>
 where
     S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
@@ -70,13 +74,7 @@ where
     C: SyncCheckpointStore,
 {
     let (report, _) = run_table_snapshot_sync_with_options(
-        source,
-        source_table,
-        sink,
-        ckpt_store,
-        high_fence,
-        cfg,
-        SnapshotRunOptions::default(),
+        source, source_table, sink, ckpt_store, high_fence, cfg, SnapshotRunOptions::default(),
     )?;
     Ok(report)
 }
@@ -142,12 +140,8 @@ where
     };
 
     let existing_prog = ckpt.state.table_progress.get(&tbl_key).cloned();
-    let prev_completed = existing_prog
-        .as_ref()
-        .is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
-    if prev_completed && cfg.read_mode == ReadMode::SnapshotThenCdc {
-        return Ok((report, false));
-    }
+    let prev_completed = existing_prog.as_ref().is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
+    if prev_completed && cfg.read_mode == ReadMode::SnapshotThenCdc { return Ok((report, false)); }
 
     let mut inc_high_water: Option<OpaqueCursor> = None;
     let (mut split_cur, mut first_split, mut splits_this_run) = if cfg.read_mode == ReadMode::IncrementalBatch {
@@ -155,13 +149,8 @@ where
         source.configure_incremental_from(source_table, since)?;
         inc_high_water = source.incremental_high_water(source_table)?;
         let initial_cur = if prev_completed {
-            if inc_high_water.is_some() {
-                None
-            } else {
-                since
-                    .filter(|c| !c.is_monotonic())
-                    .map(|c| SplitCursor(c.raw_bytes().to_vec()))
-            }
+            if inc_high_water.is_some() { None }
+            else { since.filter(|c| !c.is_monotonic()).map(|c| SplitCursor(c.raw_bytes().to_vec())) }
         } else {
             existing_prog.as_ref().and_then(|p| p.split_cursor.clone())
         };
@@ -171,21 +160,11 @@ where
     } else if prev_completed {
         return Ok((report, false));
     } else {
-        (
-            existing_prog.as_ref().and_then(|p| p.split_cursor.clone()),
-            existing_prog.is_none(),
-            0usize,
-        )
+        (existing_prog.as_ref().and_then(|p| p.split_cursor.clone()), existing_prog.is_none(), 0usize)
     };
-    let mut last_non_exhausted_cur: Option<OpaqueCursor> = existing_prog
-        .as_ref()
-        .and_then(|p| p.committed_cursor.clone());
+    let mut last_non_exhausted_cur = existing_prog.as_ref().and_then(|p| p.committed_cursor.clone());
     let resume_cur = cfg.low_fence.clone().or_else(|| high_fence.clone());
-    let mut adaptive = AdaptiveChunkController::new(
-        opts.min_split_target_rows,
-        cfg.split_target_rows,
-        opts.split_target_latency_ms,
-    );
+    let mut adaptive = AdaptiveChunkController::new(opts.min_split_target_rows, cfg.split_target_rows, opts.split_target_latency_ms);
     let limiter = opts.limiter.unwrap_or_else(|| Arc::new(TokenBucketLimiter::new(None, None)));
 
     let use_parallel = opts.parallel_workers.len() > 1
@@ -200,44 +179,42 @@ where
         let fenced_first = ckpt
             .inflight_fence_for(sink.table_id())
             .and_then(|f| Some((f.split_desc.clone()?, f.split_cursor.clone()?)));
+        let allow_micro_batch = matches!(cfg.write_mode, WriteMode::Append | WriteMode::Upsert | WriteMode::OverwriteTable);
+        let mut pending = PendingParallelBatch::default();
         let (final_cur, was_interrupted) = run_parallel_split_pool(
-            source,
-            opts.parallel_workers,
-            &src_spec,
-            split_cur.clone(),
-            fenced_first,
-            &mut adaptive,
-            Arc::clone(&limiter),
-            opts.max_reorder_bytes,
-            opts.stop_flag,
+            source, opts.parallel_workers, &src_spec, split_cur.clone(), fenced_first,
+            &mut adaptive, Arc::clone(&limiter), opts.max_reorder_bytes, opts.stop_flag,
             |done| -> Result<bool, ConnectorError> {
-                if let Some(hw) = done.incremental_cursor {
-                    last_non_exhausted_cur = Some(hw);
+                let has_inc = done.incremental_cursor.is_some();
+                if let Some(hw) = done.incremental_cursor { last_non_exhausted_cur = Some(hw); }
+                let split_rows: usize = done.batches.iter().map(DeltaBatch::num_rows).sum();
+                pending.rows = pending.rows.saturating_add(split_rows);
+                pending.bytes = pending.bytes.saturating_add(done.approx_bytes);
+                pending.single_split_desc = if pending.splits == 0 { Some(done.split_desc) } else { None };
+                pending.splits += 1;
+                pending.last_cursor = Some(done.next_cursor);
+                pending.cbs.extend(done.batches.into_iter().map(ChangelogBatch::from_deltaring));
+                let stopped = opts.stop_flag.is_some_and(|f| f.load(Ordering::Acquire));
+                if !allow_micro_batch || has_inc || stopped
+                    || pending.rows >= PARALLEL_MICRO_BATCH_ROWS
+                    || pending.bytes >= PARALLEL_MICRO_BATCH_BYTES
+                {
+                    flush_parallel_batch(
+                        &mut pending, &sink_spec, sink, &mut ckpt, ckpt_store, cfg,
+                        &high_fence, &last_non_exhausted_cur, &mut first_split,
+                        opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(), &mut report,
+                    )?;
                 }
-                let cbs: Vec<ChangelogBatch> =
-                    done.batches.into_iter().map(ChangelogBatch::from_deltaring).collect();
-                let mode = effective_split_write_mode(first_split, cfg, &sink_spec);
-                let prog = TableSyncProgress {
-                    phase: SyncPhase::EnumeratingSplits,
-                    split_cursor: Some(done.next_cursor.clone()),
-                    inflight_splits: vec![done.split_desc],
-                    high_fence: high_fence.clone(),
-                    committed_cursor: (cfg.read_mode == ReadMode::IncrementalBatch)
-                        .then(|| last_non_exhausted_cur.clone())
-                        .flatten(),
-                };
-                let (_, dlqs) = commit_changelog_epoch_with_hooks(
-                    &cbs, &sink_spec, sink, &mut ckpt, ckpt_store, mode, prog, cfg,
-                    opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(),
-                )?;
-                report.dlq_batches.extend(dlqs);
-                report.epochs_committed += 1;
-                report.splits_committed += 1;
-                report.iron_ledger = ckpt.iron_ledger.clone();
-                first_split = false;
-                Ok(opts.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)))
+                Ok(stopped)
             },
         )?;
+        if pending.splits > 0 {
+            flush_parallel_batch(
+                &mut pending, &sink_spec, sink, &mut ckpt, ckpt_store, cfg,
+                &high_fence, &last_non_exhausted_cur, &mut first_split,
+                opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(), &mut report,
+            )?;
+        }
         if was_interrupted {
             report.iron_ledger = ckpt.iron_ledger.clone();
             return Ok((report, true));
@@ -325,22 +302,54 @@ fn effective_split_write_mode(first_split: bool, cfg: &SyncRunnerConfig, sink_sp
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_snapshot_table<K, C>(
-    tbl_key: &str,
-    sink_spec: &TableSpec,
-    sink: &mut K,
-    ckpt: &mut crate::runner::PersistedSyncCheckpoint,
-    ckpt_store: &mut C,
-    cfg: &SyncRunnerConfig,
-    split_cur: Option<SplitCursor>,
-    high_fence: Option<OpaqueCursor>,
-    inc_high_water: Option<OpaqueCursor>,
-    last_non_exhausted_cur: Option<OpaqueCursor>,
-    resume_cur: Option<OpaqueCursor>,
-    first_split: bool,
+fn flush_parallel_batch<K, C>(
+    pending: &mut PendingParallelBatch, sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut crate::runner::PersistedSyncCheckpoint, ckpt_store: &mut C,
+    cfg: &SyncRunnerConfig, high_fence: &Option<OpaqueCursor>,
+    last_non_exhausted_cur: &Option<OpaqueCursor>, first_split: &mut bool,
     transform: Option<&mut (dyn BatchTransformStage + 'static)>,
-    fingerprint: Option<&mut TableFingerprintSession>,
-    mut report: SyncRunReport,
+    fingerprint: Option<&mut TableFingerprintSession>, report: &mut SyncRunReport,
+) -> Result<(), ConnectorError>
+where
+    K: SinkSchemaAdmin + TransactionalTableSink + ?Sized,
+    C: SyncCheckpointStore,
+{
+    if pending.splits == 0 { return Ok(()); }
+    let cbs = std::mem::take(&mut pending.cbs);
+    let splits = std::mem::replace(&mut pending.splits, 0);
+    pending.rows = 0;
+    pending.bytes = 0;
+    let inflight_splits = pending.single_split_desc.take().into_iter().collect();
+    let mode = effective_split_write_mode(*first_split, cfg, sink_spec);
+    let prog = TableSyncProgress {
+        phase: SyncPhase::EnumeratingSplits,
+        split_cursor: pending.last_cursor.take(),
+        inflight_splits,
+        high_fence: high_fence.clone(),
+        committed_cursor: (cfg.read_mode == ReadMode::IncrementalBatch)
+            .then(|| last_non_exhausted_cur.clone())
+            .flatten(),
+    };
+    let (_, dlqs) = commit_changelog_epoch_with_hooks(
+        &cbs, sink_spec, sink, ckpt, ckpt_store, mode, prog, cfg, transform, fingerprint,
+    )?;
+    report.dlq_batches.extend(dlqs);
+    report.epochs_committed += 1;
+    report.splits_committed += splits;
+    report.iron_ledger = ckpt.iron_ledger.clone();
+    *first_split = false;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_snapshot_table<K, C>(
+    tbl_key: &str, sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut crate::runner::PersistedSyncCheckpoint, ckpt_store: &mut C,
+    cfg: &SyncRunnerConfig, split_cur: Option<SplitCursor>, high_fence: Option<OpaqueCursor>,
+    inc_high_water: Option<OpaqueCursor>, last_non_exhausted_cur: Option<OpaqueCursor>,
+    resume_cur: Option<OpaqueCursor>, first_split: bool,
+    transform: Option<&mut (dyn BatchTransformStage + 'static)>,
+    fingerprint: Option<&mut TableFingerprintSession>, mut report: SyncRunReport,
 ) -> Result<(SyncRunReport, bool), ConnectorError>
 where
     K: SinkSchemaAdmin + TransactionalTableSink + ?Sized,

@@ -3,7 +3,7 @@
 //! Two-phase `ArrowStream` pipeline: `prepare_epoch` encodes staged Arrow batches into
 //! reusable-buffer IPC chunks and drops raw `RecordBatch` memory; `commit_epoch` only sends HTTP.
 
-use std::sync::Arc;
+use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
 
 use arrow_array::{ArrayRef, Int8Array, RecordBatch, UInt32Array, UInt64Array, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -249,6 +249,13 @@ fn append_columns(base: &RecordBatch, extras: Vec<(String, DataType, ArrayRef)>)
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
 }
 
+fn send_chunk(cli: &mut ClickHouseHttpClient, lbl: &str, idx: usize, c: &PreparedChunk, ipc: &[u8]) -> Result<u64, LakehouseError> {
+    let suf = (idx > 0).then(|| format!("{lbl}_s{idx}"));
+    let params = [("query", c.query.as_str()), ("insert_deduplicate", "1"), ("insert_deduplication_token", suf.as_deref().unwrap_or(lbl))];
+    cli.post_with_failover(&params, "application/octet-stream", c.body.as_deref().unwrap_or(ipc))?;
+    Ok(c.rows)
+}
+
 impl SinkSchemaAdmin for ClickHouseSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
@@ -346,44 +353,39 @@ impl TransactionalTableSink for ClickHouseSink {
         if p.noop {
             self.prepared_chunks = None;
             self.ingester.reset_buf();
-            return Ok(SinkReceipt {
-                sink_kind: "clickhouse", epoch_or_version: p.epoch_id,
-                physical_rows_written: 0, skipped_duplicate: false,
-            });
+            return Ok(SinkReceipt { sink_kind: "clickhouse", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
         if p.truncate_before_insert {
-            let sql = format!(
-                "TRUNCATE TABLE IF EXISTS `{}`.`{}`",
-                self.table_id.namespace.replace('`', "``"),
-                self.table_id.name.replace('`', "``")
-            );
+            let sql = format!("TRUNCATE TABLE IF EXISTS `{}`.`{}`", self.table_id.namespace.replace('`', "``"), self.table_id.name.replace('`', "``"));
             self.client.execute(&sql)?;
         }
-        let (_, chunks) = self.prepared_chunks.take().filter(|(eid, _)| *eid == p.epoch_id).ok_or_else(|| {
-            ConnectorError::Transport("ClickHouse prepared chunks missing; replay epoch".into())
-        })?;
-        let mut total_rows = 0u64;
-        let mut send_err = None;
-        for (idx, chunk) in chunks.into_iter().enumerate() {
-            let suffixed = (idx > 0).then(|| format!("{}_s{idx}", p.txn_label));
-            let tok = suffixed.as_deref().unwrap_or(p.txn_label.as_str());
-            let params = [
-                ("query", chunk.query.as_str()),
-                ("insert_deduplicate", "1"),
-                ("insert_deduplication_token", tok),
-            ];
-            let body = chunk.body.as_deref().unwrap_or_else(|| self.ingester.ipc_buf());
-            match self.client.post_with_failover(&params, "application/octet-stream", body) {
-                Ok(_) => total_rows += chunk.rows,
-                Err(e) => { send_err = Some(e); break; }
-            }
-        }
+        let (_, chunks) = self.prepared_chunks.take().filter(|(eid, _)| *eid == p.epoch_id)
+            .ok_or_else(|| ConnectorError::Transport("ClickHouse prepared chunks missing; replay epoch".into()))?;
+        let ipc_buf = self.ingester.ipc_buf();
+        let res: Result<u64, LakehouseError> = if chunks.len() <= 1 {
+            chunks.first().map_or(Ok(0), |c| send_chunk(&mut self.client, &p.txn_label, 0, c, ipc_buf))
+        } else {
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                let hs: Vec<_> = (0..chunks.len().min(4)).map(|_| {
+                    let (mut cli, cs, nxt, lbl) = (self.client.clone(), &chunks, &next, p.txn_label.as_str());
+                    s.spawn(move || -> Result<u64, LakehouseError> {
+                        let mut rows = 0u64;
+                        loop {
+                            let i = nxt.fetch_add(1, Ordering::Relaxed);
+                            let Some(c) = cs.get(i) else { return Ok(rows); };
+                            rows += send_chunk(&mut cli, lbl, i, c, ipc_buf)?;
+                        }
+                    })
+                }).collect();
+                hs.into_iter().try_fold(0u64, |acc, h| {
+                    Ok(acc + h.join().map_err(|_| LakehouseError::Transport("clickhouse chunk thread panicked".into()))??)
+                })
+            })
+        };
         self.ingester.reset_buf();
-        if let Some(e) = send_err { return Err(e.into()); }
-        Ok(SinkReceipt {
-            sink_kind: "clickhouse", epoch_or_version: p.epoch_id,
-            physical_rows_written: total_rows, skipped_duplicate: false,
-        })
+        let total_rows = res?;
+        Ok(SinkReceipt { sink_kind: "clickhouse", epoch_or_version: p.epoch_id, physical_rows_written: total_rows, skipped_duplicate: false })
     }
 
     fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
@@ -542,10 +544,42 @@ mod tests {
 
         let seen = server.join().expect("server");
         assert_eq!(seen.len(), 2);
-        assert_eq!(seen[0].1, 4);
-        assert!(seen[0].0.contains("insert_deduplication_token=multi_7"));
-        assert_eq!(seen[1].1, 3);
-        assert!(seen[1].0.contains("insert_deduplication_token=multi_7_s1"));
+        assert!(seen.iter().any(|(req, rows)| *rows == 4 && req.contains("insert_deduplication_token=multi_7&") || (*rows == 4 && req.contains("insert_deduplication_token=multi_7 "))));
+        assert!(seen.iter().any(|(req, rows)| *rows == 3 && req.contains("insert_deduplication_token=multi_7_s1")));
+    }
+
+    #[test]
+    fn commit_six_chunks_concurrently_with_four_worker_cap() {
+        let (ep, server) = spawn_mock_ch(6);
+        let mut sink = make_sink(ep);
+        sink.ingester = ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig {
+            target_batch_rows: 2,
+            target_batch_bytes: 1024 * 1024,
+            initial_ipc_buf_bytes: 2048,
+            max_retained_ipc_buf_bytes: 4096,
+        });
+
+        sink.begin_epoch("par_6", 6, WriteMode::Append).expect("begin");
+        for i in 0..6 {
+            sink.write_op(SinkWriteOp::Append(&make_batch(i * 2 + 1, 2))).expect("write");
+        }
+        let tok = sink.prepare_epoch("par_6", 6).expect("prepare");
+        let (_, chunks) = sink.prepared_chunks.as_ref().expect("prepared");
+        assert_eq!(chunks.len(), 6);
+        assert!(chunks[5].body.is_none());
+
+        let receipt = sink.commit_epoch(&tok).expect("commit");
+        assert_eq!(receipt.physical_rows_written, 12);
+        assert!(sink.ingester.ipc_buf().is_empty());
+
+        let seen = server.join().expect("server");
+        assert_eq!(seen.len(), 6);
+        assert_eq!(seen.iter().map(|(_, r)| *r).sum::<usize>(), 12);
+        assert!(seen.iter().any(|(req, _)| req.contains("insert_deduplication_token=par_6 ") || req.contains("insert_deduplication_token=par_6&")));
+        for idx in 1..6 {
+            let expected = format!("insert_deduplication_token=par_6_s{idx}");
+            assert!(seen.iter().any(|(req, _)| req.contains(&expected)), "missing token {expected}");
+        }
     }
 
     #[test]

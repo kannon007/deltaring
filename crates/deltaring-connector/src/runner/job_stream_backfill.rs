@@ -24,7 +24,7 @@ use crate::runner::split_pool::TokenBucketLimiter;
 use crate::runner::voq_driver::ManagedTableSink;
 use crate::source_api::{CursorFence, ManagedBatchSource, MultiplexedCdcStream};
 
-const MAX_CONCURRENT_BACKFILL_TABLES: usize = 6;
+const MAX_CONCURRENT_BACKFILL_TABLES: usize = 8;
 
 pub(crate) struct InitialBackfillOutcome {
     pub low_fence: Option<OpaqueCursor>,

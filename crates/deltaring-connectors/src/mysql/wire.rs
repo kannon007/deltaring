@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{Read, Write};
 use std::time::Duration;
 
-use deltaring_connector::{TlsConfigSpec, TlsModeSpec};
+use deltaring_connector::{ConnectorError, TlsConfigSpec, TlsModeSpec};
 
 pub(crate) use super::auth_codec::{
     build_handshake_response41, caching_sha2_scramble, mysql_native_scramble, parse_column_def41,
@@ -29,11 +29,7 @@ const MAX_MYSQL_PACKET_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MYSQL_COLUMNS: usize = 4096;
 
 #[derive(Debug)]
-pub enum MysqlError {
-    Protocol(String),
-    Server { code: u16, sqlstate: String, message: String },
-    Io(String),
-}
+pub enum MysqlError { Protocol(String), Server { code: u16, sqlstate: String, message: String }, Io(String) }
 
 impl fmt::Display for MysqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -44,20 +40,13 @@ impl fmt::Display for MysqlError {
         }
     }
 }
-
 impl std::error::Error for MysqlError {}
 
 #[derive(Clone, Debug)]
 pub struct MysqlClientConfig {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub auth_credential: Option<String>,
-    pub database: Option<String>,
-    pub allow_cleartext_auth: bool,
-    pub connect_timeout: Duration,
-    pub io_timeout: Duration,
-    pub tls: Option<TlsConfigSpec>,
+    pub host: String, pub port: u16, pub user: String, pub auth_credential: Option<String>,
+    pub database: Option<String>, pub allow_cleartext_auth: bool,
+    pub connect_timeout: Duration, pub io_timeout: Duration, pub tls: Option<TlsConfigSpec>,
 }
 
 impl MysqlClientConfig {
@@ -72,32 +61,26 @@ impl MysqlClientConfig {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MysqlQueryColumn { pub name: String, pub col_type: u8, pub flags: u16 }
+pub type MysqlColumnMeta = MysqlQueryColumn;
+
+#[inline]
+fn wire_to_conn(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MysqlQueryResult {
-    pub columns: Vec<MysqlQueryColumn>,
-    pub rows: Vec<Vec<Option<Vec<u8>>>>,
-    pub affected_rows: u64,
-}
+pub struct MysqlQueryResult { pub columns: Vec<MysqlQueryColumn>, pub rows: Vec<Vec<Option<Vec<u8>>>>, pub affected_rows: u64 }
 
 pub struct MysqlWireClient {
-    cfg: MysqlClientConfig,
-    stream: BufferedTransport,
-    server_version: String,
-    server_caps: u32,
-    closed: bool,
-    ensured_ledgers: HashSet<String>,
+    cfg: MysqlClientConfig, stream: BufferedTransport, server_version: String,
+    server_caps: u32, closed: bool, ensured_ledgers: HashSet<String>,
 }
 
 impl MysqlWireClient {
     pub fn connect(cfg: &MysqlClientConfig) -> Result<Self, MysqlError> {
         if let Some(ref tls) = cfg.tls {
-            tls.validate_for_tcp("mysql", true)
-                .map_err(|e| MysqlError::Protocol(e.to_string()))?;
+            tls.validate_for_tcp("mysql", true).map_err(|e| MysqlError::Protocol(e.to_string()))?;
         }
         let mut raw = connect_sync_tcp(&cfg.host, cfg.port, cfg.connect_timeout, cfg.io_timeout)
             .map_err(|e| MysqlError::Io(format!("connect {}:{}: {e}", cfg.host, cfg.port)))?;
-        // Read HandshakeV10 unbuffered directly from raw TcpStream BEFORE any TLS upgrade.
         let (seq, init) = read_packet_raw(&mut raw)?;
         let hs = parse_handshake_v10(&init)?;
         let has_plugin_auth = (hs.server_caps & CLIENT_PLUGIN_AUTH) != 0;
@@ -117,15 +100,12 @@ impl MysqlWireClient {
                     ssl_req[8] = 45u8; // utf8mb4
                     write_packet_raw(&mut raw, next_seq, &ssl_req)?;
                     next_seq = next_seq.wrapping_add(1);
-                    SyncTransport::plain(raw)
-                        .upgrade_tls(&cfg.host, tls)
+                    SyncTransport::plain(raw).upgrade_tls(&cfg.host, tls)
                         .map_err(|e| MysqlError::Io(format!("MySQL TLS handshake failed: {e}")))?
                 } else if tls.mode == TlsModeSpec::Prefer {
                     SyncTransport::plain(raw)
                 } else {
-                    return Err(MysqlError::Protocol(
-                        "MySQL server does not advertise CLIENT_SSL while TLS is required".into(),
-                    ));
+                    return Err(MysqlError::Protocol("MySQL server does not advertise CLIENT_SSL while TLS is required".into()));
                 }
             }
             _ => SyncTransport::plain(raw),
@@ -150,48 +130,31 @@ impl MysqlWireClient {
     pub fn open_sibling(&self) -> Result<Self, MysqlError> { Self::connect(&self.cfg) }
     pub fn reconnect(&mut self) -> Result<(), MysqlError> {
         let fresh = Self::connect(&self.cfg)?;
-        self.stream = fresh.stream;
-        self.server_version = fresh.server_version;
-        self.server_caps = fresh.server_caps;
-        self.closed = false;
+        (self.stream, self.server_version, self.server_caps, self.closed) = (fresh.stream, fresh.server_version, fresh.server_caps, false);
         Ok(())
     }
     pub fn reconnect_to(&mut self, host: &str, port: u16) -> Result<(), MysqlError> {
-        self.cfg.host = host.to_string();
-        self.cfg.port = port;
+        (self.cfg.host, self.cfg.port) = (host.to_string(), port);
         self.reconnect()
     }
 
     pub fn is_ledger_ensured(&self, db: &str) -> bool { self.ensured_ledgers.contains(db) }
     pub fn record_ledger_ensured(&mut self, db: &str) { self.ensured_ledgers.insert(db.to_string()); }
 
-    fn complete_caching_sha2(
-        &mut self,
-        mut rseq: u8,
-        mut rpkt: Vec<u8>,
-        cred: &str,
-        seed: &[u8],
-    ) -> Result<(u8, Vec<u8>), MysqlError> {
+    fn complete_caching_sha2(&mut self, mut rseq: u8, mut rpkt: Vec<u8>, cred: &str, seed: &[u8]) -> Result<(u8, Vec<u8>), MysqlError> {
         if rpkt.first() == Some(&0x01) {
             match rpkt.get(1).copied() {
-                Some(0x03) => {
-                    // Fast auth hit in MySQL 8.0 cache; read final OK/ERR packet.
-                    return self.read_packet();
-                }
+                Some(0x03) => return self.read_packet(),
                 Some(0x04) => {
                     if self.stream.is_tls() {
-                        // Over an encrypted TLS transport, MySQL caching_sha2_password accepts NUL-terminated credential directly.
                         let mut plain = Vec::with_capacity(cred.len() + 1);
                         plain.extend_from_slice(cred.as_bytes());
                         plain.push(0);
                         self.write_packet(rseq.wrapping_add(1), &plain)?;
                     } else {
-                        // Request server's RSA public key (`0x02`) and encrypt under RSA-OAEP-SHA1.
                         self.write_packet(rseq.wrapping_add(1), &[0x02])?;
                         let (kseq, kpkt) = self.read_packet()?;
-                        if kpkt.first() == Some(&0xFF) {
-                            return Err(parse_err_packet(&kpkt));
-                        }
+                        if kpkt.first() == Some(&0xFF) { return Err(parse_err_packet(&kpkt)); }
                         let pem = if kpkt.first() == Some(&0x01) { &kpkt[1..] } else { &kpkt[..] };
                         let enc = encrypt_caching_sha2_rsa(cred, seed, pem)?;
                         self.write_packet(kseq.wrapping_add(1), &enc)?;
@@ -207,13 +170,8 @@ impl MysqlWireClient {
     }
 
     fn finish_handshake(
-        &mut self,
-        cfg: &MysqlClientConfig,
-        flags: u32,
-        next_seq: u8,
-        has_plugin_auth: bool,
-        init_plugin: &str,
-        init_seed: Vec<u8>,
+        &mut self, cfg: &MysqlClientConfig, flags: u32, next_seq: u8,
+        has_plugin_auth: bool, init_plugin: &str, init_seed: Vec<u8>,
     ) -> Result<(), MysqlError> {
         let use_sha2 = init_plugin == "caching_sha2_password";
         let cred = cfg.auth_credential.as_deref().unwrap_or("");
@@ -265,54 +223,87 @@ impl MysqlWireClient {
     }
 
     pub fn query(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> {
-        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-        let mut cmd = Vec::with_capacity(1 + sql.len());
-        cmd.push(0x03);
-        cmd.extend_from_slice(sql.as_bytes());
-        self.write_packet(0, &cmd)?;
-        self.read_query_result()
+        let mut rows = Vec::new();
+        let (columns, affected_rows) = self.stream_query_inner(sql, Self::read_packet_into_mysql, |e| e, |cells| {
+            rows.push(cells.iter().map(|c| c.map(<[u8]>::to_vec)).collect());
+            Ok(())
+        })?;
+        Ok(MysqlQueryResult { columns, rows, affected_rows })
     }
 
     pub fn execute(&mut self, sql: &str) -> Result<u64, MysqlError> {
         Ok(self.query(sql)?.affected_rows)
     }
 
-    fn read_query_result(&mut self) -> Result<MysqlQueryResult, MysqlError> {
-        let (_, first) = self.read_packet()?;
-        if first.is_empty() { return Err(MysqlError::Protocol("empty COM_QUERY response".into())); }
-        if first[0] == 0xFF { return Err(parse_err_packet(&first)); }
-        if first[0] == 0x00 {
+    /// Streams a `COM_QUERY` text result set row-by-row reusing a single packet buffer,
+    /// passing zero-copy cell slices directly to `on_row` with zero per-cell heap allocations.
+    pub fn query_rows_streaming<F>(&mut self, sql: &str, on_row: F) -> Result<Vec<MysqlColumnMeta>, ConnectorError>
+    where
+        F: FnMut(&[Option<&[u8]>]) -> Result<(), ConnectorError>,
+    {
+        Ok(self.stream_query_inner(sql, Self::read_packet_into, wire_to_conn, on_row)?.0)
+    }
+
+    fn stream_query_inner<E, F>(
+        &mut self,
+        sql: &str,
+        read_pkt: fn(&mut Self, &mut Vec<u8>) -> Result<(), E>,
+        map_err: fn(MysqlError) -> E,
+        mut on_row: F,
+    ) -> Result<(Vec<MysqlQueryColumn>, u64), E>
+    where
+        F: FnMut(&[Option<&[u8]>]) -> Result<(), E>,
+    {
+        if self.closed { return Err(map_err(MysqlError::Protocol("MysqlWireClient is closed".into()))); }
+        let mut cmd = Vec::with_capacity(1 + sql.len());
+        cmd.push(0x03);
+        cmd.extend_from_slice(sql.as_bytes());
+        self.write_packet(0, &cmd).map_err(map_err)?;
+
+        let mut pkt = Vec::with_capacity(4096);
+        read_pkt(self, &mut pkt)?;
+        if pkt.is_empty() { return Err(map_err(MysqlError::Protocol("empty COM_QUERY response".into()))); }
+        if pkt[0] == 0xFF { return Err(map_err(parse_err_packet(&pkt))); }
+        if pkt[0] == 0x00 {
             let mut off = 1usize;
-            let affected = read_lenenc_int(&first, &mut off)?.unwrap_or(0);
-            return Ok(MysqlQueryResult { columns: Vec::new(), rows: Vec::new(), affected_rows: affected });
+            let affected = read_lenenc_int(&pkt, &mut off).map_err(map_err)?.unwrap_or(0);
+            return Ok((Vec::new(), affected));
         }
+
         let mut off = 0usize;
-        let col_u64 = read_lenenc_int(&first, &mut off)?.unwrap_or(0);
+        let col_u64 = read_lenenc_int(&pkt, &mut off).map_err(map_err)?.unwrap_or(0);
         if col_u64 == 0 || col_u64 > MAX_MYSQL_COLUMNS as u64 {
-            return Err(MysqlError::Protocol(format!("invalid MySQL column count {col_u64}")));
+            return Err(map_err(MysqlError::Protocol(format!("invalid MySQL column count {col_u64}"))));
         }
         let col_count = col_u64 as usize;
         let mut columns = Vec::with_capacity(col_count);
         for _ in 0..col_count {
-            let (_, cpkt) = self.read_packet()?;
-            columns.push(parse_column_def41(&cpkt)?);
+            read_pkt(self, &mut pkt)?;
+            columns.push(parse_column_def41(&pkt).map_err(map_err)?);
         }
-        let (_, eof1) = self.read_packet()?;
-        if eof1.first() == Some(&0xFF) { return Err(parse_err_packet(&eof1)); }
+        read_pkt(self, &mut pkt)?;
+        if pkt.first() == Some(&0xFF) { return Err(map_err(parse_err_packet(&pkt))); }
 
-        let mut rows = Vec::new();
         loop {
-            let (_, rpkt) = self.read_packet()?;
-            if rpkt.first() == Some(&0xFF) { return Err(parse_err_packet(&rpkt)); }
-            if rpkt.first() == Some(&0xFE) && rpkt.len() < 9 { break; }
+            read_pkt(self, &mut pkt)?;
+            if pkt.first() == Some(&0xFF) { return Err(map_err(parse_err_packet(&pkt))); }
+            if pkt.first() == Some(&0xFE) && pkt.len() < 9 { break; }
             let mut roff = 0usize;
-            let mut row = Vec::with_capacity(col_count);
-            for _ in 0..col_count {
-                row.push(read_lenenc_bytes(&rpkt, &mut roff)?.map(|b| b.to_vec()));
+            if col_count <= 64 {
+                let mut cells = [None::<&[u8]>; 64];
+                for slot in &mut cells[..col_count] {
+                    *slot = read_lenenc_bytes(&pkt, &mut roff).map_err(map_err)?;
+                }
+                on_row(&cells[..col_count])?;
+            } else {
+                let mut cells = Vec::with_capacity(col_count);
+                for _ in 0..col_count {
+                    cells.push(read_lenenc_bytes(&pkt, &mut roff).map_err(map_err)?);
+                }
+                on_row(&cells)?;
             }
-            rows.push(row);
         }
-        Ok(MysqlQueryResult { columns, rows, affected_rows: 0 })
+        Ok((columns, 0))
     }
 
     pub fn send_binlog_dump_nonblock(&mut self, server_id: u32, binlog_file: &str, binlog_pos: u32) -> Result<(), MysqlError> {
@@ -350,6 +341,14 @@ impl MysqlWireClient {
     pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> {
         read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; })
     }
+
+    fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> {
+        read_packet_raw_into(&mut self.stream, buf).inspect_err(|_| { self.closed = true; }).map(|_| ())
+    }
+
+    fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> {
+        self.read_packet_into_mysql(buf).map_err(wire_to_conn)
+    }
 }
 
 fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
@@ -369,23 +368,123 @@ fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) ->
     stream.flush().map_err(|e| MysqlError::Io(e.to_string()))
 }
 
-fn read_packet_raw<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), MysqlError> {
-    let mut out = Vec::new();
+fn read_packet_raw_into<R: Read>(stream: &mut R, out: &mut Vec<u8>) -> Result<u8, MysqlError> {
+    out.clear();
     let mut last_seq;
     loop {
         let mut hdr = [0u8; 4];
         stream.read_exact(&mut hdr).map_err(|e| MysqlError::Io(format!("read packet header: {e}")))?;
         let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
         last_seq = hdr[3];
-        if out.len() + len > MAX_MYSQL_PACKET_BYTES {
-            return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()));
-        }
+        if out.len() + len > MAX_MYSQL_PACKET_BYTES { return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into())); }
         let prev = out.len();
         out.resize(prev + len, 0);
-        if len > 0 {
-            stream.read_exact(&mut out[prev..]).map_err(|e| MysqlError::Io(format!("read packet body: {e}")))?;
-        }
+        if len > 0 { stream.read_exact(&mut out[prev..]).map_err(|e| MysqlError::Io(format!("read packet body: {e}")))?; }
         if len < 0xFF_FFFF { break; }
     }
-    Ok((last_seq, out))
+    Ok(last_seq)
+}
+
+fn read_packet_raw<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), MysqlError> {
+    let mut out = Vec::new();
+    Ok((read_packet_raw_into(stream, &mut out)?, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    fn encode_lenenc_str(out: &mut Vec<u8>, s: &[u8]) {
+        out.push(s.len() as u8);
+        out.extend_from_slice(s);
+    }
+
+    fn make_col_def(name: &str) -> Vec<u8> {
+        let mut p = Vec::new();
+        for part in [b"def".as_slice(), b"db", b"t", b"t", name.as_bytes(), name.as_bytes()] {
+            encode_lenenc_str(&mut p, part);
+        }
+        p.push(0x0c);
+        p.extend_from_slice(&[33, 0, 10, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0]);
+        p
+    }
+
+    #[test]
+    fn query_rows_streaming_reuses_buffer_and_streams_zero_copy_slices() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            // HandshakeV10
+            let mut hs = vec![10u8];
+            hs.extend_from_slice(b"8.0.36\0");
+            hs.extend_from_slice(&1u32.to_le_bytes());
+            hs.extend_from_slice(&[1u8; 8]);
+            hs.push(0);
+            hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+            hs.push(45);
+            hs.extend_from_slice(&0x0002u16.to_le_bytes());
+            hs.extend_from_slice(&0x0008u16.to_le_bytes());
+            hs.push(21);
+            hs.extend_from_slice(&[0u8; 10]);
+            hs.extend_from_slice(&[2u8; 12]);
+            hs.push(0);
+            hs.extend_from_slice(b"mysql_native_password\0");
+            write_packet_raw(&mut s, 0, &hs).unwrap();
+
+            let (seq, _) = read_packet_raw(&mut s).unwrap();
+            write_packet_raw(&mut s, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
+
+            // SET NAMES ... on connect
+            let (_, _) = read_packet_raw(&mut s).unwrap();
+            write_packet_raw(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
+
+            // Streaming query: 2 columns, 2 rows (second row has NULL second col)
+            let (_, cmd) = read_packet_raw(&mut s).unwrap();
+            assert_eq!(cmd[0], 0x03);
+            write_packet_raw(&mut s, 1, &[2]).unwrap();
+            write_packet_raw(&mut s, 2, &make_col_def("id")).unwrap();
+            write_packet_raw(&mut s, 3, &make_col_def("name")).unwrap();
+            write_packet_raw(&mut s, 4, &[0xFE, 0, 0, 2, 0]).unwrap();
+
+            let mut r1 = Vec::new();
+            encode_lenenc_str(&mut r1, b"101");
+            encode_lenenc_str(&mut r1, b"alice");
+            write_packet_raw(&mut s, 5, &r1).unwrap();
+
+            let mut r2 = Vec::new();
+            encode_lenenc_str(&mut r2, b"102");
+            r2.push(0xFB); // NULL
+            write_packet_raw(&mut s, 6, &r2).unwrap();
+
+            write_packet_raw(&mut s, 7, &[0xFE, 0, 0, 2, 0]).unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let mut client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut seen = Vec::new();
+        let cols = client
+            .query_rows_streaming("SELECT id, name FROM t", |cells| {
+                seen.push((
+                    cells[0].map(|b| std::str::from_utf8(b).unwrap().to_string()),
+                    cells[1].map(|b| std::str::from_utf8(b).unwrap().to_string()),
+                ));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(cols.len(), 2);
+        assert_eq!(cols[0].name, "id");
+        assert_eq!(cols[1].name, "name");
+        assert_eq!(
+            seen,
+            vec![
+                (Some("101".into()), Some("alice".into())),
+                (Some("102".into()), None),
+            ]
+        );
+        srv.join().unwrap();
+    }
 }

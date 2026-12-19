@@ -41,6 +41,7 @@ pub use catalog::{
     fetch_table_batches_offline, fetch_table_deltaring_batches_offline, query_to_record_batch,
     DiscoveredPgTable, PG_COL_FLAG_KEY, PG_COL_FLAG_NOT_NULL,
 };
+pub use crate::cdc_buffered::{BufferedCdcStream, DEFAULT_CDC_BUFFER_CAPACITY};
 pub use cdc_stream::PgMultiplexedCdcStream;
 pub use cdc_stream_meta::HEARTBEAT_MESSAGE_PREFIX;
 pub use client::{

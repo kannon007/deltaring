@@ -2,12 +2,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{
-    ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringViewArray,
-    Time64MicrosecondArray, TimestampMicrosecondArray, UInt16Array, UInt32Array, UInt64Array,
-    UInt8Array,
+use arrow_array::builder::{
+    BinaryViewBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
+    Float64Builder, Int16Builder, Int32Builder, Int64Builder, Int8Builder, StringViewBuilder,
+    Time64MicrosecondBuilder, TimestampMicrosecondBuilder, UInt16Builder, UInt32Builder,
+    UInt64Builder, UInt8Builder,
 };
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, SchemaRef, TimeUnit};
 use deltaring_connector::{with_logical_type, LogicalType};
 use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder, DeltaBatch};
@@ -105,13 +106,8 @@ pub(crate) fn parse_mysql_decimal128(s: &str, precision: u8, scale: i8) -> Optio
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredMysqlColumn {
-    pub name: String,
-    pub data_type: String,
-    pub column_type: String,
-    pub nullable: bool,
-    pub char_max_len: Option<u32>,
-    pub num_precision: Option<u8>,
-    pub num_scale: Option<i8>,
+    pub name: String, pub data_type: String, pub column_type: String, pub nullable: bool,
+    pub char_max_len: Option<u32>, pub num_precision: Option<u8>, pub num_scale: Option<i8>,
     pub charset_name: Option<String>,
 }
 
@@ -125,32 +121,19 @@ pub(crate) fn parse_enum_or_set_variants(column_type: &str) -> Option<(bool, Vec
     } else {
         return None;
     };
-    let mut out = Vec::new();
-    let mut chars = inner.chars().peekable();
+    let (mut out, mut chars) = (Vec::new(), inner.chars().peekable());
     while let Some(c) = chars.next() {
-        if c.is_whitespace() || c == ',' {
-            continue;
-        }
-        if c == '\'' {
-            let mut val = String::new();
-            while let Some(ch) = chars.next() {
-                if ch == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        let _ = chars.next();
-                        val.push('\'');
-                    } else {
-                        break;
-                    }
-                } else if ch == '\\' {
-                    if let Some(esc) = chars.next() {
-                        val.push(esc);
-                    }
-                } else {
-                    val.push(ch);
-                }
+        if c.is_whitespace() || c == ',' || c != '\'' { continue; }
+        let mut val = String::new();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\'' if chars.peek() == Some(&'\'') => { let _ = chars.next(); val.push('\''); }
+                '\'' => break,
+                '\\' => { if let Some(esc) = chars.next() { val.push(esc); } }
+                other => val.push(other),
             }
-            out.push(val);
         }
+        out.push(val);
     }
     Some((is_set, out))
 }
@@ -160,31 +143,20 @@ pub fn mysql_col_to_arrow_field(col: &DiscoveredMysqlColumn, force_nullable: boo
     let ct_low = col.column_type.trim().to_ascii_lowercase();
     let is_unsigned = ct_low.contains("unsigned");
     let nullable = force_nullable || col.nullable;
-
     if dt_low == "tinyint" && ct_low.starts_with("tinyint(1)") && !is_unsigned {
         return Field::new(&col.name, DataType::Boolean, nullable);
     }
-
     match dt_low.as_str() {
         "bit" if col.num_precision == Some(1) => Field::new(&col.name, DataType::Boolean, nullable),
         "tinyint" => Field::new(&col.name, if is_unsigned { DataType::UInt8 } else { DataType::Int8 }, nullable),
         "smallint" | "year" => Field::new(&col.name, if is_unsigned { DataType::UInt16 } else { DataType::Int16 }, nullable),
-        "mediumint" | "int" | "integer" => {
-            Field::new(&col.name, if is_unsigned { DataType::UInt32 } else { DataType::Int32 }, nullable)
-        }
-        "bigint" => {
-            if is_unsigned {
-                with_logical_type(Field::new(&col.name, DataType::UInt64, nullable), LogicalType::UInt64)
-            } else {
-                Field::new(&col.name, DataType::Int64, nullable)
-            }
-        }
+        "mediumint" | "int" | "integer" => Field::new(&col.name, if is_unsigned { DataType::UInt32 } else { DataType::Int32 }, nullable),
+        "bigint" if is_unsigned => with_logical_type(Field::new(&col.name, DataType::UInt64, nullable), LogicalType::UInt64),
+        "bigint" => Field::new(&col.name, DataType::Int64, nullable),
         "float" => Field::new(&col.name, DataType::Float32, nullable),
         "double" | "real" => Field::new(&col.name, DataType::Float64, nullable),
         "decimal" | "numeric" => match (col.num_precision, col.num_scale) {
-            (Some(p), Some(s)) if (1..=38).contains(&p) && s >= 0 && (s as u8) <= p => {
-                Field::new(&col.name, DataType::Decimal128(p, s), nullable)
-            }
+            (Some(p), Some(s)) if (1..=38).contains(&p) && s >= 0 && (s as u8) <= p => Field::new(&col.name, DataType::Decimal128(p, s), nullable),
             _ => with_logical_type(Field::new(&col.name, DataType::Utf8View, nullable), LogicalType::DecimalVar),
         },
         "date" => Field::new(&col.name, DataType::Date32, nullable),
@@ -192,190 +164,263 @@ pub fn mysql_col_to_arrow_field(col: &DiscoveredMysqlColumn, force_nullable: boo
         "datetime" => Field::new(&col.name, DataType::Timestamp(TimeUnit::Microsecond, None), nullable),
         "timestamp" => Field::new(&col.name, DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))), nullable),
         "json" => with_logical_type(Field::new(&col.name, DataType::Utf8View, nullable), LogicalType::Json),
-        "varchar" => {
-            let f = Field::new(&col.name, DataType::Utf8View, nullable);
-            match col.char_max_len {
-                Some(n) if n > 0 => with_logical_type(f, LogicalType::Varchar(n)),
-                _ => f,
-            }
-        }
-        "char" => {
-            let f = Field::new(&col.name, DataType::Utf8View, nullable);
-            match col.char_max_len {
-                Some(n) if n > 0 => with_logical_type(f, LogicalType::Char(n)),
-                _ => f,
-            }
-        }
-        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit" => {
-            Field::new(&col.name, DataType::BinaryView, nullable)
-        }
-        "geometry" | "point" | "linestring" | "polygon" => {
-            with_logical_type(Field::new(&col.name, DataType::BinaryView, nullable), LogicalType::Geometry)
-        }
+        "varchar" => match col.char_max_len {
+            Some(n) if n > 0 => with_logical_type(Field::new(&col.name, DataType::Utf8View, nullable), LogicalType::Varchar(n)),
+            _ => Field::new(&col.name, DataType::Utf8View, nullable),
+        },
+        "char" => match col.char_max_len {
+            Some(n) if n > 0 => with_logical_type(Field::new(&col.name, DataType::Utf8View, nullable), LogicalType::Char(n)),
+            _ => Field::new(&col.name, DataType::Utf8View, nullable),
+        },
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit" => Field::new(&col.name, DataType::BinaryView, nullable),
+        "geometry" | "point" | "linestring" | "polygon" => with_logical_type(Field::new(&col.name, DataType::BinaryView, nullable), LogicalType::Geometry),
         _ => Field::new(&col.name, DataType::Utf8View, nullable),
     }
 }
 
-fn fill_non_nullable_opt<T: Copy>(mut vals: Vec<Option<T>>, nullable: bool, sentinel: T, dlq: &mut LazyDlqBuilder) -> Vec<Option<T>> {
-    if !nullable {
-        for (r, slot) in vals.iter_mut().enumerate() {
-            if slot.is_none() {
-                dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation);
-                *slot = Some(sentinel);
-            }
+enum ColBuilder {
+    Bool(BooleanBuilder),
+    I8(Int8Builder), I16(Int16Builder), I32(Int32Builder), I64(Int64Builder),
+    U8(UInt8Builder), U16(UInt16Builder), U32(UInt32Builder), U64(UInt64Builder),
+    F32(Float32Builder), F64(Float64Builder),
+    Dec128(Decimal128Builder, u8, i8),
+    Date32(Date32Builder),
+    Time64Us(Time64MicrosecondBuilder),
+    TsUs(TimestampMicrosecondBuilder, Option<Arc<str>>),
+    Bin(BinaryViewBuilder),
+    Str(StringViewBuilder),
+}
+
+macro_rules! push_parsed {
+    ($b:expr, $cell:expr, $r:expr, $nl:expr, $dirty:expr, $err:expr, $zero:expr, $parse:expr) => {{
+        match $cell {
+            None if $nl => $b.append_null(),
+            None => { $dirty.push(($r, DlqErrorCode::ConstraintViolation)); $b.append_value($zero); }
+            Some(raw) => match std::str::from_utf8(raw).ok().and_then($parse) {
+                Some(v) => $b.append_value(v),
+                None => {
+                    $dirty.push(($r, $err));
+                    if $nl { $b.append_null(); } else { $b.append_value($zero); }
+                }
+            },
+        }
+    }};
+}
+
+impl ColBuilder {
+    fn from_field(field: &Field, cap: usize) -> Self {
+        use DataType as D;
+        match field.data_type() {
+            D::Boolean => Self::Bool(BooleanBuilder::with_capacity(cap)),
+            D::Int8 => Self::I8(Int8Builder::with_capacity(cap)),
+            D::Int16 => Self::I16(Int16Builder::with_capacity(cap)),
+            D::Int32 => Self::I32(Int32Builder::with_capacity(cap)),
+            D::Int64 => Self::I64(Int64Builder::with_capacity(cap)),
+            D::UInt8 => Self::U8(UInt8Builder::with_capacity(cap)),
+            D::UInt16 => Self::U16(UInt16Builder::with_capacity(cap)),
+            D::UInt32 => Self::U32(UInt32Builder::with_capacity(cap)),
+            D::UInt64 => Self::U64(UInt64Builder::with_capacity(cap)),
+            D::Float32 => Self::F32(Float32Builder::with_capacity(cap)),
+            D::Float64 => Self::F64(Float64Builder::with_capacity(cap)),
+            D::Decimal128(p, s) => Self::Dec128(Decimal128Builder::with_capacity(cap), *p, *s),
+            D::Date32 => Self::Date32(Date32Builder::with_capacity(cap)),
+            D::Time64(TimeUnit::Microsecond) => Self::Time64Us(Time64MicrosecondBuilder::with_capacity(cap)),
+            D::Timestamp(TimeUnit::Microsecond, tz) => Self::TsUs(TimestampMicrosecondBuilder::with_capacity(cap), tz.clone()),
+            D::Binary | D::LargeBinary | D::BinaryView => Self::Bin(BinaryViewBuilder::with_capacity(cap)),
+            _ => Self::Str(StringViewBuilder::with_capacity(cap)),
         }
     }
-    vals
+
+    fn push(&mut self, cell: Option<&[u8]>, r: usize, nl: bool, dirty: &mut Vec<(usize, DlqErrorCode)>) {
+        match self {
+            Self::Bool(b) => match cell {
+                None if nl => b.append_null(),
+                None => { dirty.push((r, DlqErrorCode::ConstraintViolation)); b.append_value(false); }
+                Some(b"1" | b"true" | b"TRUE" | b"\x01") => b.append_value(true),
+                Some(b"0" | b"false" | b"FALSE" | b"\x00") => b.append_value(false),
+                Some(raw) => match std::str::from_utf8(raw).ok().and_then(|s| s.trim().parse::<i16>().ok()) {
+                    Some(iv) => b.append_value(iv != 0),
+                    None => { dirty.push((r, DlqErrorCode::ParseError)); if nl { b.append_null(); } else { b.append_value(false); } }
+                },
+            },
+            Self::I8(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<i8>().ok()),
+            Self::I16(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<i16>().ok()),
+            Self::I32(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<i32>().ok()),
+            Self::I64(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<i64>().ok()),
+            Self::U8(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<u8>().ok()),
+            Self::U16(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<u16>().ok()),
+            Self::U32(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<u32>().ok()),
+            Self::U64(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |s| s.trim().parse::<u64>().ok()),
+            Self::F32(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::NonFiniteFloat, 0.0, |s| s.trim().parse::<f32>().ok().filter(|v| v.is_finite())),
+            Self::F64(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::NonFiniteFloat, 0.0, |s| s.trim().parse::<f64>().ok().filter(|v| v.is_finite())),
+            Self::Dec128(b, p, s) => { let (p, sc) = (*p, *s); push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, |st| parse_mysql_decimal128(st, p, sc)); }
+            Self::Date32(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, parse_mysql_date),
+            Self::Time64Us(b) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, parse_mysql_time_us),
+            Self::TsUs(b, _) => push_parsed!(b, cell, r, nl, dirty, DlqErrorCode::ParseError, 0, parse_mysql_timestamp_us),
+            Self::Bin(b) => match cell {
+                Some(raw) => b.append_value(raw),
+                None if nl => b.append_null(),
+                None => { dirty.push((r, DlqErrorCode::ConstraintViolation)); b.append_value(&[][..]); }
+            },
+            Self::Str(b) => match cell {
+                None if nl => b.append_null(),
+                None => { dirty.push((r, DlqErrorCode::ConstraintViolation)); b.append_value(""); }
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => b.append_value(s),
+                    Err(_) => { dirty.push((r, DlqErrorCode::ParseError)); if nl { b.append_null(); } else { b.append_value(""); } }
+                },
+            },
+        }
+    }
+
+    fn finish(&mut self) -> Result<ArrayRef, MysqlError> {
+        Ok(match self {
+            Self::Bool(b) => Arc::new(b.finish()),
+            Self::I8(b) => Arc::new(b.finish()),
+            Self::I16(b) => Arc::new(b.finish()),
+            Self::I32(b) => Arc::new(b.finish()),
+            Self::I64(b) => Arc::new(b.finish()),
+            Self::U8(b) => Arc::new(b.finish()),
+            Self::U16(b) => Arc::new(b.finish()),
+            Self::U32(b) => Arc::new(b.finish()),
+            Self::U64(b) => Arc::new(b.finish()),
+            Self::F32(b) => Arc::new(b.finish()),
+            Self::F64(b) => Arc::new(b.finish()),
+            Self::Dec128(b, p, s) => Arc::new(b.finish().with_precision_and_scale(*p, *s).map_err(|e| MysqlError::Protocol(e.to_string()))?),
+            Self::Date32(b) => Arc::new(b.finish()),
+            Self::Time64Us(b) => Arc::new(b.finish()),
+            Self::TsUs(b, tz) => {
+                let arr = b.finish();
+                if let Some(t) = tz { Arc::new(arr.with_timezone(Arc::clone(t))) } else { Arc::new(arr) }
+            }
+            Self::Bin(b) => Arc::new(b.finish()),
+            Self::Str(b) => Arc::new(b.finish()),
+        })
+    }
+}
+
+/// Reusable streaming columnar Arrow builder for MySQL text result sets.
+///
+/// Accepts zero-copy `&[Option<&[u8]>]` rows directly from `MysqlWireClient::query_rows_streaming`,
+/// flushes `DeltaBatch` chunks every `batch_rows`, and eliminates intermediate `Vec<Vec<Option<Vec<u8>>>>`
+/// and per-cell `String` heap allocations.
+pub struct MysqlColumnarTextBuilder {
+    schema: SchemaRef, cols: Vec<ColBuilder>, nullables: Vec<bool>, dirty: Vec<(usize, DlqErrorCode)>,
+    row_count: usize, batch_rows: usize, pipeline_id: u32, table_id: u32, epoch_id: u64,
+}
+
+impl MysqlColumnarTextBuilder {
+    pub fn new(schema: SchemaRef, batch_rows: usize, pipeline_id: u32, table_id: u32, epoch_id: u64) -> Self {
+        let cap = batch_rows.max(1);
+        let cols = schema.fields().iter().map(|f| ColBuilder::from_field(f, cap)).collect();
+        let nullables = schema.fields().iter().map(|f| f.is_nullable()).collect();
+        Self { schema, cols, nullables, dirty: Vec::new(), row_count: 0, batch_rows: cap, pipeline_id, table_id, epoch_id }
+    }
+
+    pub fn len(&self) -> usize { self.row_count }
+    pub fn is_empty(&self) -> bool { self.row_count == 0 }
+
+    fn push_row_inner(&mut self, row: &[Option<&[u8]>]) {
+        let r = self.row_count;
+        for (i, builder) in self.cols.iter_mut().enumerate() {
+            let cell = row.get(i).copied().flatten();
+            builder.push(cell, r, self.nullables[i], &mut self.dirty);
+        }
+        self.row_count += 1;
+    }
+
+    /// Appends one zero-copy MySQL text row and flushes a [`DeltaBatch`] once `batch_rows` is reached.
+    pub fn push_row(&mut self, row: &[Option<&[u8]>]) -> Result<Option<DeltaBatch>, MysqlError> {
+        self.push_row_inner(row);
+        if self.row_count >= self.batch_rows { self.flush_batch() } else { Ok(None) }
+    }
+
+    /// Flushes any accumulated rows into a [`DeltaBatch`], resetting all column builders for reuse.
+    pub fn flush_batch(&mut self) -> Result<Option<DeltaBatch>, MysqlError> {
+        if self.row_count == 0 { return Ok(None); }
+        self.finish_inner().map(Some)
+    }
+
+    fn finish_inner(&mut self) -> Result<DeltaBatch, MysqlError> {
+        let n = self.row_count;
+        self.row_count = 0;
+        let mut arrays = Vec::with_capacity(self.cols.len());
+        for b in &mut self.cols {
+            arrays.push(b.finish()?);
+        }
+        let rb = RecordBatch::try_new(Arc::clone(&self.schema), arrays).map_err(|e| MysqlError::Protocol(e.to_string()))?;
+        let (mask, entries) = if self.dirty.is_empty() {
+            (None, Vec::new())
+        } else {
+            let mut dlq = LazyDlqBuilder::new(n);
+            for (r, code) in self.dirty.drain(..) { dlq.mark_dirty(r, code); }
+            dlq.finish()
+        };
+        let env = FrameEnvelope::new_data(self.pipeline_id, self.table_id, 0, self.epoch_id, 0, 1, n as u32);
+        let mut qb = DeltaBatch::try_new(env, rb, mask, None).map_err(|e| MysqlError::Protocol(e.to_string()))?;
+        qb.dlq_entries = entries;
+        Ok(qb)
+    }
 }
 
 pub fn decode_mysql_text_rows(
-    schema: &SchemaRef,
-    rows: &[Vec<Option<Vec<u8>>>],
-    pipeline_id: u32,
-    table_id: u32,
-    epoch_id: u64,
+    schema: &SchemaRef, rows: &[Vec<Option<Vec<u8>>>], pipeline_id: u32, table_id: u32, epoch_id: u64,
 ) -> Result<DeltaBatch, MysqlError> {
-    let n = rows.len();
-    let mut dlq = LazyDlqBuilder::new(n);
-    let mut cols: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
-
-    let as_str = |cell: &Option<Vec<u8>>, r: usize, dlq: &mut LazyDlqBuilder| -> Option<String> {
-        let bytes = cell.as_ref()?;
-        match std::str::from_utf8(bytes) {
-            Ok(s) => Some(s.to_string()),
-            Err(_) => {
-                dlq.mark_dirty(r, DlqErrorCode::ParseError);
-                None
-            }
+    let mut builder = MysqlColumnarTextBuilder::new(Arc::clone(schema), rows.len().max(1), pipeline_id, table_id, epoch_id);
+    let col_count = schema.fields().len();
+    if col_count <= 64 {
+        let mut buf = [None::<&[u8]>; 64];
+        for row in rows {
+            for (i, slot) in buf[..col_count].iter_mut().enumerate() { *slot = row.get(i).and_then(Option::as_deref); }
+            builder.push_row_inner(&buf[..col_count]);
         }
-    };
-
-    for (c_idx, field) in schema.fields().iter().enumerate() {
-        let nl = field.is_nullable();
-        let cell_at = |r: usize| -> &Option<Vec<u8>> { rows[r].get(c_idx).unwrap_or(&None) };
-        use DataType as D;
-        let arr: ArrayRef = match field.data_type() {
-            D::Boolean => {
-                let mut v = Vec::with_capacity(n);
-                for r in 0..n {
-                    let c = cell_at(r);
-                    if c.is_none() { v.push(None); continue; }
-                    match c.as_deref() {
-                        Some(b"1" | b"true" | b"TRUE" | b"\x01") => v.push(Some(true)),
-                        Some(b"0" | b"false" | b"FALSE" | b"\x00") => v.push(Some(false)),
-                        Some(raw) => match std::str::from_utf8(raw).ok().and_then(|s| s.trim().parse::<i16>().ok()) {
-                            Some(iv) => v.push(Some(iv != 0)),
-                            None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); v.push(None); }
-                        },
-                        None => v.push(None),
-                    }
-                }
-                Arc::new(BooleanArray::from(fill_non_nullable_opt(v, nl, false, &mut dlq)))
-            }
-            D::Int8 => Arc::new(Int8Array::from(fill_non_nullable_opt(parse_num_col::<i8>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::Int16 => Arc::new(Int16Array::from(fill_non_nullable_opt(parse_num_col::<i16>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::Int32 => Arc::new(Int32Array::from(fill_non_nullable_opt(parse_num_col::<i32>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::Int64 => Arc::new(Int64Array::from(fill_non_nullable_opt(parse_num_col::<i64>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::UInt8 => Arc::new(UInt8Array::from(fill_non_nullable_opt(parse_num_col::<u8>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::UInt16 => Arc::new(UInt16Array::from(fill_non_nullable_opt(parse_num_col::<u16>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::UInt32 => Arc::new(UInt32Array::from(fill_non_nullable_opt(parse_num_col::<u32>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::UInt64 => Arc::new(UInt64Array::from(fill_non_nullable_opt(parse_num_col::<u64>(n, cell_at, &mut dlq), nl, 0, &mut dlq))),
-            D::Float32 => Arc::new(Float32Array::from(fill_non_nullable_opt(parse_finite_float_col::<f32>(n, cell_at, &mut dlq, f32::is_finite), nl, 0.0, &mut dlq))),
-            D::Float64 => Arc::new(Float64Array::from(fill_non_nullable_opt(parse_finite_float_col::<f64>(n, cell_at, &mut dlq, f64::is_finite), nl, 0.0, &mut dlq))),
-            D::Decimal128(p, s) => {
-                let v = parse_mapped_str_col(n, cell_at, &mut dlq, |st| parse_mysql_decimal128(st, *p, *s));
-                Arc::new(Decimal128Array::from(fill_non_nullable_opt(v, nl, 0, &mut dlq)).with_precision_and_scale(*p, *s).map_err(|e| MysqlError::Protocol(e.to_string()))?)
-            }
-            D::Date32 => {
-                let v = parse_mapped_str_col(n, cell_at, &mut dlq, parse_mysql_date);
-                Arc::new(Date32Array::from(fill_non_nullable_opt(v, nl, 0, &mut dlq)))
-            }
-            D::Time64(TimeUnit::Microsecond) => {
-                let v = parse_mapped_str_col(n, cell_at, &mut dlq, parse_mysql_time_us);
-                Arc::new(Time64MicrosecondArray::from(fill_non_nullable_opt(v, nl, 0, &mut dlq)))
-            }
-            D::Timestamp(TimeUnit::Microsecond, tz) => {
-                let v = parse_mapped_str_col(n, cell_at, &mut dlq, parse_mysql_timestamp_us);
-                let base = TimestampMicrosecondArray::from(fill_non_nullable_opt(v, nl, 0, &mut dlq));
-                if let Some(t) = tz { Arc::new(base.with_timezone(Arc::clone(t))) } else { Arc::new(base) }
-            }
-            D::Binary | D::LargeBinary | D::BinaryView => {
-                let mut vals: Vec<Option<&[u8]>> = Vec::with_capacity(n);
-                for r in 0..n {
-                    match cell_at(r).as_deref() {
-                        Some(b) => vals.push(Some(b)),
-                        None if nl => vals.push(None),
-                        None => { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); vals.push(Some(&[][..])); }
-                    }
-                }
-                Arc::new(BinaryViewArray::from(vals))
-            }
-            _ => {
-                let mut v: Vec<Option<String>> = Vec::with_capacity(n);
-                for r in 0..n {
-                    let c = cell_at(r);
-                    if c.is_none() {
-                        if nl { v.push(None); } else { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); v.push(Some(String::new())); }
-                        continue;
-                    }
-                    match as_str(c, r, &mut dlq) {
-                        Some(s) => v.push(Some(s)),
-                        None if nl => v.push(None),
-                        None => v.push(Some(String::new())),
-                    }
-                }
-                Arc::new(StringViewArray::from(v))
-            }
-        };
-        cols.push(arr);
-    }
-
-    let rb = RecordBatch::try_new(Arc::clone(schema), cols).map_err(|e| MysqlError::Protocol(e.to_string()))?;
-    let (mask, entries) = dlq.finish();
-    let env = FrameEnvelope::new_data(pipeline_id, table_id, 0, epoch_id, 0, 1, n as u32);
-    let mut qb = DeltaBatch::try_new(env, rb, mask, None).map_err(|e| MysqlError::Protocol(e.to_string()))?;
-    qb.dlq_entries = entries;
-    Ok(qb)
-}
-
-fn parse_mapped_str_col<'a, T>(
-    n: usize,
-    cell_at: impl Fn(usize) -> &'a Option<Vec<u8>>,
-    dlq: &mut LazyDlqBuilder,
-    map_fn: impl Fn(&str) -> Option<T>,
-) -> Vec<Option<T>> {
-    let mut out = Vec::with_capacity(n);
-    for r in 0..n {
-        let Some(bytes) = cell_at(r).as_deref() else { out.push(None); continue; };
-        match std::str::from_utf8(bytes).ok().and_then(&map_fn) {
-            Some(v) => out.push(Some(v)),
-            None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); out.push(None); }
+    } else {
+        for row in rows {
+            let slices: Vec<Option<&[u8]>> = (0..col_count).map(|i| row.get(i).and_then(Option::as_deref)).collect();
+            builder.push_row_inner(&slices);
         }
     }
-    out
+    builder.finish_inner()
 }
 
-fn parse_num_col<'a, T: std::str::FromStr>(
-    n: usize,
-    cell_at: impl Fn(usize) -> &'a Option<Vec<u8>>,
-    dlq: &mut LazyDlqBuilder,
-) -> Vec<Option<T>> {
-    parse_mapped_str_col(n, cell_at, dlq, |s| s.trim().parse::<T>().ok())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{BinaryViewArray, Int64Array, StringViewArray};
 
-fn parse_finite_float_col<'a, T: std::str::FromStr + Copy>(
-    n: usize,
-    cell_at: impl Fn(usize) -> &'a Option<Vec<u8>>,
-    dlq: &mut LazyDlqBuilder,
-    is_fin: fn(T) -> bool,
-) -> Vec<Option<T>> {
-    let mut out = Vec::with_capacity(n);
-    for r in 0..n {
-        let Some(bytes) = cell_at(r).as_deref() else { out.push(None); continue; };
-        match std::str::from_utf8(bytes).ok().and_then(|s| s.trim().parse::<T>().ok()).filter(|&v| is_fin(v)) {
-            Some(v) => out.push(Some(v)),
-            None => { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); out.push(None); }
-        }
+    #[test]
+    fn streaming_columnar_builder_flushes_reuses_and_isolates_dlq() {
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+            Field::new("raw", DataType::BinaryView, true),
+        ]));
+        let mut b = MysqlColumnarTextBuilder::new(Arc::clone(&schema), 2, 1, 2, 3);
+        assert!(b.is_empty());
+
+        assert!(b.push_row(&[Some(b"10"), Some(b"alice"), Some(b"\xde\xad")]).unwrap().is_none());
+        assert_eq!(b.len(), 1);
+
+        let batch1 = b
+            .push_row(&[Some(b"bad_int"), Some(b"bob"), None])
+            .unwrap()
+            .expect("batch_rows=2 should flush");
+        assert!(b.is_empty());
+        assert_eq!(batch1.num_rows(), 2);
+        assert_eq!(batch1.dlq_count(), 1);
+        let ids = batch1.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ids.value(0), 10);
+        let names = batch1.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(names.value(0), "alice");
+        assert_eq!(names.value(1), "bob");
+        let raws = batch1.payload.column(2).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        assert_eq!(raws.value(0), b"\xde\xad");
+
+        // Reuse the same builder for a second partial batch.
+        assert!(b.push_row(&[Some(b"30"), Some(b"carol"), Some(b"ok")]).unwrap().is_none());
+        let batch2 = b.flush_batch().unwrap().expect("partial flush");
+        assert_eq!(batch2.num_rows(), 1);
+        assert_eq!(batch2.dlq_count(), 0);
+        assert!(b.flush_batch().unwrap().is_none());
     }
-    out
 }

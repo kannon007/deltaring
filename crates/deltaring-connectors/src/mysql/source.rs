@@ -10,6 +10,7 @@ use deltaring_connector::{
 use deltaring_core::DeltaBatch;
 
 use super::binlog_sql::ShadowTableFilter;
+use super::fast_snapshot::{is_numeric_arrow_pk, plan_mysql_numeric_pk_ranges};
 use super::types::{decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
 
@@ -40,39 +41,30 @@ pub(crate) fn escape_mysql_str(s: &str) -> Result<String, MysqlError> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredMysqlTable {
-    pub database: String,
-    pub name: String,
-    pub columns: Vec<DiscoveredMysqlColumn>,
-    pub pk_columns: Vec<String>,
+    pub database: String, pub name: String,
+    pub columns: Vec<DiscoveredMysqlColumn>, pub pk_columns: Vec<String>,
 }
 
 impl DiscoveredMysqlTable {
     pub fn to_source_arrow_schema(&self) -> SchemaRef {
-        let fields: Vec<Field> = self.columns.iter().map(|c| mysql_col_to_arrow_field(c, true)).collect();
-        Arc::new(Schema::new(fields))
+        Arc::new(Schema::new(self.columns.iter().map(|c| mysql_col_to_arrow_field(c, true)).collect::<Vec<Field>>()))
     }
 
     pub fn to_sink_arrow_schema(&self) -> SchemaRef {
-        let fields: Vec<Field> = self
-            .columns
-            .iter()
-            .map(|c| {
-                let mut f = mysql_col_to_arrow_field(c, false);
-                if self.pk_columns.iter().any(|k| k.eq_ignore_ascii_case(&c.name)) && f.is_nullable() {
-                    f = Field::new(f.name(), f.data_type().clone(), false).with_metadata(f.metadata().clone());
-                }
-                f
-            })
-            .collect();
+        let fields: Vec<Field> = self.columns.iter().map(|c| {
+            let mut f = mysql_col_to_arrow_field(c, false);
+            if self.pk_columns.iter().any(|k| k.eq_ignore_ascii_case(&c.name)) && f.is_nullable() {
+                f = Field::new(f.name(), f.data_type().clone(), false).with_metadata(f.metadata().clone());
+            }
+            f
+        }).collect();
         Arc::new(Schema::new(fields))
     }
 }
 
 pub trait MysqlSqlExecutor {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError>;
-    fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> {
-        Ok(self.query_mysql(sql)?.affected_rows)
-    }
+    fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { Ok(self.query_mysql(sql)?.affected_rows) }
     fn inspect_mysql_table(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
         discover_single_mysql_table(self, db, table)
     }
@@ -90,9 +82,7 @@ impl MysqlSqlExecutor for MysqlWireClient {
 impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { (**self).query_mysql(sql) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { (**self).execute_mysql(sql) }
-    fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
-        (**self).inspect_mysql_table(db, tbl)
-    }
+    fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { (**self).inspect_mysql_table(db, tbl) }
     fn is_ledger_ensured(&self, db: &str) -> bool { (**self).is_ledger_ensured(db) }
     fn record_ledger_ensured(&mut self, db: &str) { (**self).record_ledger_ensured(db); }
 }
@@ -151,21 +141,20 @@ fn my_err(e: MysqlError) -> ConnectorError {
     ConnectorError::Transport(e.to_string())
 }
 
+type PlannedRangeCache = (TableId, Vec<(Option<String>, Option<String>)>, usize);
+
 pub struct MysqlCatalogSplitAdapter<E: MysqlSqlExecutor> {
-    exec: E,
-    pipeline_id: u32,
-    table_id: u32,
-    next_split_id: u64,
-    consistent_snapshot_open: bool,
-    use_consistent_snapshot: bool,
-    shadow_filter: Option<ShadowTableFilter>,
+    exec: E, pipeline_id: u32, table_id: u32, next_split_id: u64,
+    consistent_snapshot_open: bool, use_consistent_snapshot: bool,
+    shadow_filter: Option<ShadowTableFilter>, planned_ranges: Option<PlannedRangeCache>,
 }
 
 impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
     pub fn new(exec: E, pipeline_id: u32, table_id: u32) -> Self {
         Self {
             exec, pipeline_id, table_id, next_split_id: 0,
-            consistent_snapshot_open: false, use_consistent_snapshot: false, shadow_filter: None,
+            consistent_snapshot_open: false, use_consistent_snapshot: false,
+            shadow_filter: None, planned_ranges: None,
         }
     }
 
@@ -189,16 +178,47 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
         }
         Ok(())
     }
+
+    fn try_next_planned_range(
+        &mut self, spec: &TableSpec, prev: &MysqlSplitCursor, is_start: bool, step: usize,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        if spec.pk_columns.len() != 1 { return Ok(None); }
+        let pk_name = &spec.pk_columns[0];
+        if !spec.schema.column_with_name(pk_name).is_some_and(|(_, f)| is_numeric_arrow_pk(f.data_type())) {
+            return Ok(None);
+        }
+        if is_start {
+            self.planned_ranges = plan_mysql_numeric_pk_ranges(
+                &mut self.exec, &spec.id.namespace, &spec.id.name, pk_name, step, 256,
+            )?.filter(|r| !r.is_empty()).map(|r| (spec.id.clone(), r, 0));
+        }
+        let Some((tid, ranges, idx)) = self.planned_ranges.as_mut() else { return Ok(None); };
+        if *tid != spec.id || *idx >= ranges.len() { self.planned_ranges = None; return Ok(None); }
+        let (lo, hi) = ranges[*idx].clone();
+        let cursor_matches = match lo.as_deref() {
+            None => prev.last_pk.is_none(),
+            Some(lo_s) => matches!(prev.last_pk.as_deref(), Some([MysqlPkToken::Text(t)]) if t == lo_s),
+        };
+        if !cursor_matches { self.planned_ranges = None; return Ok(None); }
+        *idx += 1;
+        let exhausted = *idx >= ranges.len();
+        if exhausted { self.planned_ranges = None; }
+        let lower_excl = lo.map(|s| vec![MysqlPkToken::Text(s)]);
+        let upper_incl = hi.map(|s| vec![MysqlPkToken::Text(s)]);
+        let cursor_pk = upper_incl.clone().or_else(|| lower_excl.clone());
+        self.next_split_id += 1;
+        let bound = MysqlSplitBound { lower_excl, upper_incl, keyless_limit_offset: None };
+        let next_cur = MysqlSplitCursor { last_pk: cursor_pk, keyless_next_offset: 0, exhausted };
+        Ok(Some((
+            SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
+            SplitCursor(serde_json::to_vec(&next_cur).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
+        )))
+    }
 }
 
 impl<E: MysqlSqlExecutor> SourceMetadata for MysqlCatalogSplitAdapter<E> {
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities {
-            supports_cdc: true,
-            supports_exported_snapshot: false,
-            emits_full_before_image: true,
-            emits_unchanged_large_cols: true,
-        }
+        SourceCapabilities { supports_cdc: true, supports_exported_snapshot: false, emits_full_before_image: true, emits_unchanged_large_cols: true }
     }
 
     fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
@@ -211,34 +231,22 @@ impl<E: MysqlSqlExecutor> SourceMetadata for MysqlCatalogSplitAdapter<E> {
         let mut out = Vec::new();
         for r in &res.rows {
             if let (Some(ns), Some(tbl)) = (cell_utf8(r, 0), cell_utf8(r, 1)) {
-                if self.shadow_filter.as_ref().is_some_and(|f| f.is_shadow_table(&tbl)) {
-                    continue;
-                }
-                if filter.namespaces.as_ref().is_none_or(|l| l.contains(&ns)) {
-                    out.push(TableId::new(ns, tbl));
-                }
+                if self.shadow_filter.as_ref().is_some_and(|f| f.is_shadow_table(&tbl)) { continue; }
+                if filter.namespaces.as_ref().is_none_or(|l| l.contains(&ns)) { out.push(TableId::new(ns, tbl)); }
             }
         }
         Ok(out)
     }
 
     fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
-        let disc = self
-            .exec
-            .inspect_mysql_table(&table.namespace, &table.name)
-            .map_err(my_err)?
+        let disc = self.exec.inspect_mysql_table(&table.namespace, &table.name).map_err(my_err)?
             .ok_or_else(|| ConnectorError::InvalidInput(format!("MySQL table not found: {table}")))?;
         Ok(TableSpec::new(table.clone(), disc.to_source_arrow_schema(), disc.pk_columns))
     }
 }
 
 impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
-    fn next_split(
-        &mut self,
-        spec: &TableSpec,
-        cursor: Option<&SplitCursor>,
-        target_rows: usize,
-    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+    fn next_split(&mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, target_rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
         let prev = match cursor {
             Some(c) => serde_json::from_slice::<MysqlSplitCursor>(&c.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
             None => MysqlSplitCursor { last_pk: None, keyless_next_offset: 0, exhausted: false },
@@ -252,17 +260,14 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
         }
         self.ensure_snapshot_tx()?;
         let step = target_rows.max(1);
+        if let Some(planned) = self.try_next_planned_range(spec, &prev, cursor.is_none(), step)? {
+            return Ok(Some(planned));
+        }
         let (qdb, qtbl) = (quote_mysql_ident(&spec.id.namespace).map_err(my_err)?, quote_mysql_ident(&spec.id.name).map_err(my_err)?);
         if spec.pk_columns.is_empty() {
-            let probe = self
-                .exec
-                .query_mysql(&format!("SELECT 1 FROM {qdb}.{qtbl} LIMIT 2 OFFSET {}", prev.keyless_next_offset + (step as u64 - 1)))
-                .map_err(my_err)?;
+            let probe = self.exec.query_mysql(&format!("SELECT 1 FROM {qdb}.{qtbl} LIMIT 2 OFFSET {}", prev.keyless_next_offset + (step as u64 - 1))).map_err(my_err)?;
             if prev.keyless_next_offset > 0 && probe.rows.is_empty() {
-                let tail_probe = self
-                    .exec
-                    .query_mysql(&format!("SELECT 1 FROM {qdb}.{qtbl} LIMIT 1 OFFSET {}", prev.keyless_next_offset))
-                    .map_err(my_err)?;
+                let tail_probe = self.exec.query_mysql(&format!("SELECT 1 FROM {qdb}.{qtbl} LIMIT 1 OFFSET {}", prev.keyless_next_offset)).map_err(my_err)?;
                 if tail_probe.rows.is_empty() {
                     if self.consistent_snapshot_open {
                         self.consistent_snapshot_open = false;
@@ -273,16 +278,9 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
             }
             self.next_split_id += 1;
             let b = MysqlSplitBound { lower_excl: None, upper_incl: None, keyless_limit_offset: Some((step, prev.keyless_next_offset)) };
-            let next_c = MysqlSplitCursor {
-                last_pk: None,
-                keyless_next_offset: prev.keyless_next_offset + step as u64,
-                exhausted: probe.rows.len() < 2,
-            };
+            let next_c = MysqlSplitCursor { last_pk: None, keyless_next_offset: prev.keyless_next_offset + step as u64, exhausted: probe.rows.len() < 2 };
             return Ok(Some((
-                SplitDesc {
-                    split_id: self.next_split_id,
-                    payload: serde_json::to_vec(&b).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
-                },
+                SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&b).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
                 SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
             )));
         }
@@ -334,10 +332,7 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
             )
         };
         Ok(Some((
-            SplitDesc {
-                split_id: self.next_split_id,
-                payload: serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
-            },
+            SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
             SplitCursor(serde_json::to_vec(&next_cur).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
         )))
     }
@@ -351,11 +346,7 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
 }
 
 impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
-    fn read_split(
-        &mut self,
-        spec: &TableSpec,
-        split: &SplitDesc,
-    ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+    fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
         self.ensure_snapshot_tx()?;
         let b: MysqlSplitBound = serde_json::from_slice(&split.payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let (qdb, qtbl) = (quote_mysql_ident(&spec.id.namespace).map_err(my_err)?, quote_mysql_ident(&spec.id.name).map_err(my_err)?);
@@ -369,20 +360,78 @@ impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
         } else {
             let qpks: Vec<String> = spec.pk_columns.iter().map(|k| quote_mysql_ident(k)).collect::<Result<_, _>>().map_err(my_err)?;
             let mut preds = Vec::with_capacity(2);
-            if let Some(ref lo) = b.lower_excl {
-                preds.push(build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?);
-            }
-            if let Some(ref hi) = b.upper_incl {
-                preds.push(build_mysql_lex_predicate(spec, &qpks, hi, "<", true).map_err(my_err)?);
-            }
+            if let Some(ref lo) = b.lower_excl { preds.push(build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?); }
+            if let Some(ref hi) = b.upper_incl { preds.push(build_mysql_lex_predicate(spec, &qpks, hi, "<", true).map_err(my_err)?); }
             let wh = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
             format!("SELECT {col_list} FROM {qdb}.{qtbl}{wh} ORDER BY {}", qpks.join(", "))
         };
         let qr = self.exec.query_mysql(&sql).map_err(my_err)?;
-        if qr.rows.is_empty() {
-            return Ok(Box::new(std::iter::empty()));
-        }
+        if qr.rows.is_empty() { return Ok(Box::new(std::iter::empty())); }
         let qb = decode_mysql_text_rows(&spec.schema, &qr.rows, self.pipeline_id, self.table_id, split.split_id.max(1)).map_err(my_err)?;
         Ok(Box::new(std::iter::once(Ok(qb))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::DataType;
+
+    struct FastRangeMock { queries: Vec<String> }
+
+    impl MysqlSqlExecutor for FastRangeMock {
+        fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> {
+            self.queries.push(sql.to_string());
+            if sql.starts_with("SELECT MIN(") {
+                return Ok(MysqlQueryResult { columns: Vec::new(), rows: vec![vec![Some(b"1".to_vec()), Some(b"100".to_vec())]], affected_rows: 0 });
+            }
+            if sql.contains("information_schema.TABLES") {
+                return Ok(MysqlQueryResult { columns: Vec::new(), rows: vec![vec![Some(b"100".to_vec())]], affected_rows: 0 });
+            }
+            if sql.contains("LIMIT 2 OFFSET") {
+                return Ok(MysqlQueryResult { columns: Vec::new(), rows: vec![vec![Some(b"100".to_vec())]], affected_rows: 0 });
+            }
+            Ok(MysqlQueryResult::default())
+        }
+    }
+
+    #[test]
+    fn adapter_uses_o1_planned_ranges_and_falls_back_on_arbitrary_resume_cursor() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let spec = TableSpec::new(TableId::new("shop", "items"), schema, vec!["id".into()]);
+
+        let mut mock = FastRangeMock { queries: Vec::new() };
+        let mut adapter = MysqlCatalogSplitAdapter::new(&mut mock, 1, 1);
+        let mut cur = None;
+        let mut bounds = Vec::new();
+        while let Some((sp, nc)) = adapter.next_split(&spec, cur.as_ref(), 25).unwrap() {
+            let b: MysqlSplitBound = serde_json::from_slice(&sp.payload).unwrap();
+            bounds.push((b.lower_excl, b.upper_incl));
+            cur = Some(nc);
+        }
+        assert_eq!(bounds.len(), 4);
+        assert!(bounds[0].0.is_none());
+        assert!(bounds[3].1.is_none());
+        assert!(
+            mock.queries.iter().all(|q| !q.contains("LIMIT 2 OFFSET")),
+            "O(1) planned ranges must eliminate LIMIT 2 OFFSET scans: {:?}",
+            mock.queries
+        );
+
+        // Fresh adapter resuming from mid-snapshot cursor must seamlessly fall back to keyset pagination.
+        let resume = SplitCursor(
+            serde_json::to_vec(&MysqlSplitCursor {
+                last_pk: Some(vec![MysqlPkToken::Text("50".into())]),
+                keyless_next_offset: 0,
+                exhausted: false,
+            })
+            .unwrap(),
+        );
+        let mut mock2 = FastRangeMock { queries: Vec::new() };
+        let mut adapter2 = MysqlCatalogSplitAdapter::new(&mut mock2, 1, 1);
+        let (sp2, _) = adapter2.next_split(&spec, Some(&resume), 25).unwrap().unwrap();
+        let b2: MysqlSplitBound = serde_json::from_slice(&sp2.payload).unwrap();
+        assert_eq!(b2.lower_excl, Some(vec![MysqlPkToken::Text("50".into())]));
+        assert!(mock2.queries.iter().any(|q| q.contains("LIMIT 2 OFFSET")));
     }
 }

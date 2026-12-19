@@ -14,6 +14,7 @@ pub mod fast_backfill;
 mod fingerprint_io;
 mod job_runner;
 mod job_stream;
+pub(crate) mod job_stream_backfill;
 mod job_stream_init;
 mod job_stream_ops;
 mod partial_fold;

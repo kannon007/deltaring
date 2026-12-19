@@ -164,8 +164,8 @@ struct SplitTask {
 }
 
 /// Runs bounded parallel `SplitReader` workers (`std::thread::scope`, zero `tokio`),
-/// capping in-flight splits to `2 * P` AND reorder buffer RAM to `max_reorder_bytes`,
-/// invoking `on_ordered_split` strictly in ascending `seq_id` order.
+/// capping sync channel capacity to `P.clamp(2, 6)`, in-flight splits to `(P + 2).min(2 * P)`,
+/// and reorder buffer RAM to `max_reorder_bytes`, invoking `on_ordered_split` strictly in ascending `seq_id` order.
 #[allow(clippy::too_many_arguments)]
 pub fn run_parallel_split_pool<S, F, E>(
     enumerator: &mut S,
@@ -185,13 +185,18 @@ where
     E: Into<ConnectorError>,
 {
     let p = workers.len().max(1);
-    let max_inflight = (p * 2).max(2);
-    let mem_cap = max_reorder_bytes.max(1024 * 1024);
+    let chan_cap = p.clamp(2, 6);
+    let max_inflight = p.saturating_add(2).min(p * 2).max(2);
+    let mem_cap = if max_reorder_bytes == 0 {
+        64 * 1024 * 1024
+    } else {
+        max_reorder_bytes.max(1024 * 1024)
+    };
     let cancel = AtomicBool::new(false);
 
-    let (task_tx, task_rx) = mpsc::sync_channel::<SplitTask>(max_inflight);
+    let (task_tx, task_rx) = mpsc::sync_channel::<SplitTask>(chan_cap);
     let task_rx = Arc::new(Mutex::new(task_rx));
-    let (res_tx, res_rx) = mpsc::sync_channel::<Result<CompletedSplit, ConnectorError>>(max_inflight);
+    let (res_tx, res_rx) = mpsc::sync_channel::<Result<CompletedSplit, ConnectorError>>(chan_cap);
 
     let mut enum_cur = initial_cursor.clone();
     let mut committed_cur = initial_cursor;

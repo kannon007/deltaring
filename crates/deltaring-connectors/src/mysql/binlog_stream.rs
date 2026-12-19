@@ -16,6 +16,33 @@ use super::gtid::is_binlog_purged_error;
 use super::source::{discover_single_mysql_table, DiscoveredMysqlTable};
 use super::wire::{MysqlError, MysqlWireClient};
 
+const BINLOG_EVENT_HEARTBEAT: u8 = 27;
+const BINLOG_EVENT_HEARTBEAT_V2: u8 = 41;
+
+#[inline]
+fn is_heartbeat_event(pkt: &[u8]) -> bool {
+    pkt.len() >= 19 && matches!(pkt[4], BINLOG_EVENT_HEARTBEAT | BINLOG_EVENT_HEARTBEAT_V2)
+}
+
+#[inline]
+fn is_timeout_io_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("would block")
+        || lower.contains("os error 10060") || lower.contains("os error 11") || lower.contains("os error 35")
+}
+
+/// Sends blocking `COM_BINLOG_DUMP (0x12)` with `flags = 0x0000` to keep the session open on idle.
+fn send_binlog_dump_blocking(client: &mut MysqlWireClient, server_id: u32, file: &str, pos: u32) -> Result<(), MysqlError> {
+    if client.is_closed() { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
+    let mut pkt = Vec::with_capacity(11 + file.len());
+    pkt.push(0x12);
+    pkt.extend_from_slice(&pos.max(4).to_le_bytes());
+    pkt.extend_from_slice(&0x0000u16.to_le_bytes());
+    pkt.extend_from_slice(&server_id.to_le_bytes());
+    pkt.extend_from_slice(file.as_bytes());
+    client.write_packet(0, &pkt)
+}
+
 pub struct MysqlBinlogStream {
     client: MysqlWireClient,
     meta_client: Option<MysqlWireClient>,
@@ -107,6 +134,12 @@ impl MysqlBinlogStream {
         Ok(())
     }
 
+    fn heartbeat_period_ns(&self) -> u64 {
+        let io_ns = u64::try_from(self.client.config().io_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let third = (io_ns / 3).max(10_000_000);
+        third.min(1_000_000_000)
+    }
+
     fn negotiate_checksum_and_start_dump(&mut self) -> Result<(), ConnectorError> {
         self.ensure_fresh_command_session()?;
         if self.decoder.cursor.file.is_empty() && !self.use_gtid {
@@ -125,11 +158,15 @@ impl MysqlBinlogStream {
                     .map_err(|e| ConnectorError::Transport(format!("binlog checksum negotiation failed: {e}")))?;
                 self.decoder.set_checksum_crc32(false);
             }
+            let hb_ns = self.heartbeat_period_ns();
+            let _ = self.client.execute(&format!(
+                "SET @source_heartbeat_period = {hb_ns}, @master_heartbeat_period = {hb_ns}"
+            ));
             self.checksum_negotiated = true;
         }
 
         if self.use_gtid && self.client.is_mariadb() {
-            // MariaDB GTID dump handshake: capability=4 + @slave_connect_state + COM_BINLOG_DUMP("", 4)
+            // MariaDB GTID dump handshake: capability=4 + @slave_connect_state + blocking COM_BINLOG_DUMP("", 4)
             self.client
                 .execute("SET @mariadb_slave_capability = 4")
                 .map_err(|e| ConnectorError::Transport(format!("MariaDB slave capability failed: {e}")))?;
@@ -140,23 +177,26 @@ impl MysqlBinlogStream {
                     .execute(&format!("SET @slave_connect_state = '{esc}'"))
                     .map_err(|e| ConnectorError::Transport(format!("MariaDB @slave_connect_state failed: {e}")))?;
             }
-            self.client
-                .send_binlog_dump_nonblock(self.server_id, "", 4)
+            send_binlog_dump_blocking(&mut self.client, self.server_id, "", 4)
                 .map_err(map_dump_err)?;
         } else if self.use_gtid && self.server_gtid_mode_on() && !self.decoder.executed_mysql_gtids().is_empty() {
-            // MySQL 8.0 COM_BINLOG_DUMP_GTID (0x1E) using strictly committed executed_gtid_set!
+            // MySQL 8.0 blocking COM_BINLOG_DUMP_GTID (0x1E) using strictly committed executed_gtid_set!
             let gtid_set = self.decoder.executed_mysql_gtids().clone();
             self.client
-                .send_binlog_dump_gtid(self.server_id, &gtid_set, true)
+                .send_binlog_dump_gtid(self.server_id, &gtid_set, false)
                 .map_err(map_dump_err)?;
         } else {
             if self.decoder.cursor.file.is_empty() {
                 let c = query_master_cursor(&mut self.client)?;
                 self.decoder.reset_cursors(c);
             }
-            self.client
-                .send_binlog_dump_nonblock(self.server_id, &self.decoder.cursor.file, self.decoder.cursor.pos)
-                .map_err(map_dump_err)?;
+            send_binlog_dump_blocking(
+                &mut self.client,
+                self.server_id,
+                &self.decoder.cursor.file,
+                self.decoder.cursor.pos,
+            )
+            .map_err(map_dump_err)?;
         }
         self.dump_active = true;
         self.had_prior_dump = true;
@@ -271,25 +311,37 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                 self.negotiate_checksum_and_start_dump()?;
             }
             match self.client.read_binlog_packet() {
-                Ok(Some(pkt)) => match self.decoder.decode_event_ext(&pkt) {
-                    Ok(DecodedBinlogOutcome::None) => {
-                        if let Some(q) = self.decoder.pop_queued_event() {
-                            return Ok(Some(q));
+                Ok(Some(pkt)) => {
+                    let is_hb = is_heartbeat_event(&pkt);
+                    match self.decoder.decode_event_ext(&pkt) {
+                        Ok(DecodedBinlogOutcome::None) => {
+                            if let Some(q) = self.decoder.pop_queued_event() {
+                                return Ok(Some(q));
+                            }
+                            if is_hb {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(DecodedBinlogOutcome::Event(ev)) => return Ok(Some(*ev)),
+                        Ok(DecodedBinlogOutcome::NeedsSchemaRefresh(tid)) => {
+                            if let Some(ev) = self.refresh_table_schema(tid)? {
+                                return Ok(Some(ev));
+                            }
+                        }
+                        Err(e) => {
+                            self.dump_active = false;
+                            return Err(ConnectorError::Protocol(e.to_string()));
                         }
                     }
-                    Ok(DecodedBinlogOutcome::Event(ev)) => return Ok(Some(*ev)),
-                    Ok(DecodedBinlogOutcome::NeedsSchemaRefresh(tid)) => {
-                        if let Some(ev) = self.refresh_table_schema(tid)? {
-                            return Ok(Some(ev));
-                        }
-                    }
-                    Err(e) => {
-                        self.dump_active = false;
-                        return Err(ConnectorError::Protocol(e.to_string()));
-                    }
-                },
+                }
                 Ok(None) => {
                     self.dump_active = false;
+                    return Ok(None);
+                }
+                Err(MysqlError::Io(ref msg)) if is_timeout_io_error(msg) => {
+                    if self.client.is_closed() {
+                        self.dump_active = false;
+                    }
                     return Ok(None);
                 }
                 Err(e) if is_binlog_purged_error(&e) => {
@@ -329,5 +381,178 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
         }
         self.decoder.register_table_schema(spec.id.clone(), spec.schema.clone());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use crate::mysql::json_bin::crc32_ieee;
+    use crate::mysql::wire::MysqlClientConfig;
+
+    fn write_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
+        let n = payload.len();
+        let hdr = [(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n >> 16) & 0xFF) as u8, seq];
+        s.write_all(&hdr).unwrap();
+        s.write_all(payload).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn read_pkt(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 4];
+        s.read_exact(&mut hdr).unwrap();
+        let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+        let mut buf = vec![0u8; len];
+        if len > 0 { s.read_exact(&mut buf).unwrap(); }
+        (hdr[3], buf)
+    }
+
+    fn handshake_and_accept_queries(s: &mut TcpStream) -> (bool, u16) {
+        let mut hs = vec![10u8];
+        hs.extend_from_slice(b"8.0.36-mock\0");
+        hs.extend_from_slice(&1u32.to_le_bytes());
+        hs.extend_from_slice(b"12345678\0");
+        hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&0x0002u16.to_le_bytes());
+        hs.extend_from_slice(&0x0008u16.to_le_bytes());
+        hs.push(21);
+        hs.extend_from_slice(&[0u8; 10]);
+        hs.extend_from_slice(b"123456789012\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        write_pkt(s, 0, &hs);
+        let (cseq, _) = read_pkt(s);
+        write_pkt(s, cseq.wrapping_add(1), &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        let mut saw_hb_set = false;
+        loop {
+            let (_seq, pkt) = read_pkt(s);
+            if pkt[0] == 0x03 {
+                let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                if sql.contains("@source_heartbeat_period") && sql.contains("@master_heartbeat_period") {
+                    saw_hb_set = true;
+                }
+                write_pkt(s, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            } else if pkt[0] == 0x12 {
+                let flags = u16::from_le_bytes([pkt[5], pkt[6]]);
+                return (saw_hb_set, flags);
+            }
+        }
+    }
+
+    fn wrap_binlog_ev(etype: u8, next_pos: u32, body: &[u8]) -> Vec<u8> {
+        let total = (19 + body.len() + 4) as u32;
+        let mut p = vec![0x00];
+        p.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        p.push(etype);
+        p.extend_from_slice(&1u32.to_le_bytes());
+        p.extend_from_slice(&total.to_le_bytes());
+        p.extend_from_slice(&next_pos.to_le_bytes());
+        p.extend_from_slice(&0u16.to_le_bytes());
+        p.extend_from_slice(body);
+        let crc = crc32_ieee(&p[1..]);
+        p.extend_from_slice(&crc.to_le_bytes());
+        p
+    }
+
+    #[test]
+    fn blocking_dump_heartbeat_keeps_session_open_without_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (saw_hb, flags) = handshake_and_accept_queries(&mut s);
+            assert!(saw_hb, "must configure @source_heartbeat_period / @master_heartbeat_period");
+            assert_eq!(flags, 0x0000, "COM_BINLOG_DUMP must be blocking (flags=0x0000), not NON_BLOCK");
+            write_pkt(&mut s, 1, &wrap_binlog_ev(BINLOG_EVENT_HEARTBEAT, 120, b"mysql-bin.000001"));
+            write_pkt(&mut s, 2, &wrap_binlog_ev(BINLOG_EVENT_HEARTBEAT_V2, 120, &[]));
+            write_pkt(&mut s, 3, &wrap_binlog_ev(16, 151, &42u64.to_le_bytes()));
+            // Keep socket open until client finishes reading.
+            let mut drain = [0u8; 1];
+            let _ = s.read(&mut drain);
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut stream = MysqlBinlogStream::new(
+            client,
+            101,
+            MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        );
+        assert!(stream.next_event().unwrap().is_none(), "heartbeat v1 must yield Ok(None)");
+        assert!(stream.dump_active, "heartbeat v1 must keep dump_active=true");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        assert!(stream.next_event().unwrap().is_none(), "heartbeat v2 must yield Ok(None)");
+        assert!(stream.dump_active, "heartbeat v2 must keep dump_active=true");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        let ev = stream.next_event().unwrap();
+        assert!(matches!(ev, Some(CdcEvent::Commit { xid: 42, .. })));
+        assert!(stream.dump_active);
+        assert_eq!(accepts.load(Ordering::SeqCst), 1, "must NOT reconnect across idle heartbeats");
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn server_eof_and_tcp_disconnect_trigger_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let srv = thread::spawn(move || {
+            // Connection 1: send genuine EOF (0xFE)
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (_, flags1) = handshake_and_accept_queries(&mut s1);
+            assert_eq!(flags1, 0x0000);
+            write_pkt(&mut s1, 1, &[0xFE, 0x00, 0x00, 0x02, 0x00]);
+            drop(s1);
+
+            // Connection 2: client reconnects, receives XID, then server drops TCP abruptly
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let (_, flags2) = handshake_and_accept_queries(&mut s2);
+            assert_eq!(flags2, 0x0000);
+            write_pkt(&mut s2, 1, &wrap_binlog_ev(16, 200, &99u64.to_le_bytes()));
+            drop(s2);
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut stream = MysqlBinlogStream::new(
+            client,
+            102,
+            MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        );
+        assert!(stream.next_event().unwrap().is_none(), "EOF returns Ok(None)");
+        assert!(!stream.dump_active, "genuine server EOF must reset dump_active=false");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        let ev = stream.next_event().unwrap();
+        assert!(matches!(ev, Some(CdcEvent::Commit { xid: 99, .. })));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2, "EOF must trigger reconnect on next poll");
+
+        let err = stream.next_event().unwrap_err();
+        assert!(matches!(err, ConnectorError::Transport(_)), "TCP drop must yield Transport error");
+        assert!(!stream.dump_active, "TCP drop must reset dump_active=false");
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn timeout_io_error_classifier() {
+        assert!(is_timeout_io_error("read packet header: timed out"));
+        assert!(is_timeout_io_error("read packet header: resource temporarily unavailable (os error 11)"));
+        assert!(is_timeout_io_error("read packet header: operation would block"));
+        assert!(is_timeout_io_error("read packet header: (os error 10060)"));
+        assert!(!is_timeout_io_error("read packet header: failed to fill whole buffer"));
+        assert!(!is_timeout_io_error("read packet header: connection reset by peer"));
     }
 }

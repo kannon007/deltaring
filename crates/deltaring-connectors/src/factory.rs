@@ -166,7 +166,11 @@ pub fn open_cdc_stream(
                 Duration::from_millis(*heartbeat_interval_ms),
                 *streaming_v2,
             );
-            Ok(Box::new(stream))
+            Ok(Box::new(crate::cdc_buffered::BufferedCdcStream::new(
+                stream,
+                crate::cdc_buffered::DEFAULT_CDC_BUFFER_CAPACITY,
+                poll_timeout,
+            )))
         }
         #[cfg(not(feature = "postgres"))]
         SourceConfig::Postgres { .. } => Err(ConnectorError::InvalidInput(
@@ -200,7 +204,11 @@ pub fn open_cdc_stream(
             for spec in tables {
                 MultiplexedCdcStream::register_table_schema(&mut stream, spec)?;
             }
-            Ok(Box::new(stream))
+            Ok(Box::new(crate::cdc_buffered::BufferedCdcStream::new(
+                stream,
+                crate::cdc_buffered::DEFAULT_CDC_BUFFER_CAPACITY,
+                poll_timeout,
+            )))
         }
         #[cfg(not(feature = "mysql"))]
         SourceConfig::Mysql { .. } => Err(ConnectorError::InvalidInput(
@@ -289,29 +297,6 @@ pub fn open_table_sink(
             "MySQL sink requested but feature 'mysql' is disabled in this build".into(),
         )),
 
-        #[cfg(feature = "lakehouse")]
-        SinkConfig::Iceberg { path, table_name, .. } => {
-            let root = if table_name.is_some() {
-                path.clone()
-            } else {
-                path.join(&target_table.namespace).join(&target_table.name)
-            };
-            let committer = crate::lakehouse::LocalIcebergV2Committer::open_or_create(
-                root,
-                target_table.qualified_name(),
-            )?;
-            let sink = crate::lakehouse::IcebergTransactionalSink::new(
-                target_table.clone(),
-                pk_columns.to_vec(),
-                committer,
-            );
-            Ok(Box::new(sink))
-        }
-        #[cfg(not(feature = "lakehouse"))]
-        SinkConfig::Iceberg { .. } => Err(ConnectorError::InvalidInput(
-            "Iceberg sink requested but feature 'lakehouse' is disabled in this build".into(),
-        )),
-
         #[cfg(feature = "olap")]
         SinkConfig::Starrocks { .. } | SinkConfig::Doris { .. } => {
             crate::factory_m2::open_olap_table_sink(cfg, target_table, pipeline_id, drop_policy)
@@ -327,7 +312,8 @@ pub fn open_table_sink(
         SinkConfig::Kafka { .. } => Err(ConnectorError::InvalidInput(
             "Kafka sink requested but feature 'kafka' is disabled in this build".into(),
         )),
-        SinkConfig::IcebergRest(_)
+        SinkConfig::Iceberg { .. }
+        | SinkConfig::IcebergRest(_)
         | SinkConfig::Files(_)
         | SinkConfig::Clickhouse(_)
         | SinkConfig::Oracle(_)

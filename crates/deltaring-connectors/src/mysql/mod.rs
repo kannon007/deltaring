@@ -10,6 +10,7 @@ pub mod binlog_row;
 pub mod binlog_sql;
 pub mod binlog_stream;
 mod binlog_xa;
+pub mod fast_snapshot;
 pub mod gtid;
 mod json_bin;
 mod rsa_oaep;
@@ -37,5 +38,14 @@ pub use source::{
     discover_single_mysql_table, DiscoveredMysqlTable, MysqlCatalogSplitAdapter, MysqlPkToken,
     MysqlSplitBound, MysqlSplitCursor, MysqlSqlExecutor,
 };
-pub use types::{decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn};
-pub use wire::{MysqlClientConfig, MysqlError, MysqlQueryColumn, MysqlQueryResult, MysqlWireClient};
+pub use fast_snapshot::{
+    build_numeric_pk_ranges_mysql, is_numeric_mysql_pk, plan_mysql_numeric_pk_ranges,
+};
+pub use types::{
+    decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn,
+    MysqlColumnarTextBuilder,
+};
+pub use wire::{
+    MysqlClientConfig, MysqlColumnMeta, MysqlError, MysqlQueryColumn, MysqlQueryResult,
+    MysqlWireClient,
+};

@@ -16,13 +16,13 @@ use serde::{Deserialize, Serialize};
 
 use super::sink_sql::{
     render_mysql_alter_table_sql, render_mysql_create_table_sql, render_mysql_delete_by_key_chunks,
-    render_mysql_insert_or_upsert_chunks, validate_mysql_txn_label,
+    render_mysql_insert_or_upsert_chunks, validate_mysql_txn_label, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
 };
 use super::source::{escape_mysql_str, quote_mysql_ident, MysqlSqlExecutor};
 use super::wire::MysqlError;
 
 const MYSQL_LEDGER_TABLE: &str = "_deltaring_sink_commits";
-const DEFAULT_MYSQL_CHUNK_ROWS: usize = 500;
+const DEFAULT_MYSQL_CHUNK_ROWS: usize = 2048;
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum MysqlCommitMode { #[default] SingleTxnLedger, Xa2Pc }
@@ -39,7 +39,7 @@ fn my_err(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_stri
 
 pub struct MysqlTransactionalSink<E: MysqlSqlExecutor> {
     exec: E, pipeline_id: u32, table_ord: u32, table_id: TableId, pk_columns: Vec<String>,
-    commit_mode: MysqlCommitMode, drop_policy: DropColumnPolicy, chunk_rows: usize,
+    commit_mode: MysqlCommitMode, drop_policy: DropColumnPolicy, chunk_rows: usize, max_chunk_bytes: usize,
     target_schema: Option<SchemaRef>, ledger_ensured: bool, tx_state: ActiveMysqlTx,
     active_label: String, skip_duplicate_epoch: bool, epoch_rows: u64, last_delivered_label: Option<String>,
 }
@@ -50,7 +50,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
         Self {
             exec, pipeline_id: 1, table_ord: ord, table_id, pk_columns,
             commit_mode: MysqlCommitMode::SingleTxnLedger, drop_policy: DropColumnPolicy::KeepNullable,
-            chunk_rows: DEFAULT_MYSQL_CHUNK_ROWS, target_schema: None, ledger_ensured: false,
+            chunk_rows: DEFAULT_MYSQL_CHUNK_ROWS, max_chunk_bytes: DEFAULT_MYSQL_MAX_CHUNK_BYTES, target_schema: None, ledger_ensured: false,
             tx_state: ActiveMysqlTx::None, active_label: String::new(), skip_duplicate_epoch: false,
             epoch_rows: 0, last_delivered_label: None,
         }
@@ -60,6 +60,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     pub fn with_pipeline_id(mut self, pipeline_id: u32) -> Self { self.pipeline_id = pipeline_id; self }
     pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
     pub fn with_chunk_rows(mut self, chunk_rows: usize) -> Self { self.chunk_rows = chunk_rows.max(1); self }
+    pub fn with_max_chunk_bytes(mut self, bytes: usize) -> Self { self.max_chunk_bytes = bytes.max(256); self }
     pub fn executor(&self) -> &E { &self.exec }
 
     fn ledger_key(&self, clean_label: &str) -> String {
@@ -206,13 +207,13 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     fn write_op_inner(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
         let (stmts, count) = match op {
             SinkWriteOp::Append(b) => render_mysql_insert_or_upsert_chunks(
-                &self.table_id.namespace, &self.table_id.name, b, &self.pk_columns, false, None, self.chunk_rows,
+                &self.table_id.namespace, &self.table_id.name, b, &self.pk_columns, false, None, self.chunk_rows, self.max_chunk_bytes,
             ).map_err(my_err)?,
             SinkWriteOp::Upsert { batch, changed_cols_mask } => render_mysql_insert_or_upsert_chunks(
-                &self.table_id.namespace, &self.table_id.name, batch, &self.pk_columns, true, changed_cols_mask, self.chunk_rows,
+                &self.table_id.namespace, &self.table_id.name, batch, &self.pk_columns, true, changed_cols_mask, self.chunk_rows, self.max_chunk_bytes,
             ).map_err(my_err)?,
             SinkWriteOp::DeleteByKey(keys) => render_mysql_delete_by_key_chunks(
-                &self.table_id.namespace, &self.table_id.name, keys, &self.pk_columns, self.chunk_rows,
+                &self.table_id.namespace, &self.table_id.name, keys, &self.pk_columns, self.chunk_rows, self.max_chunk_bytes,
             ).map_err(my_err)?,
             _ => return Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for MySQL".into())),
         };

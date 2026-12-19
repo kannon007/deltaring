@@ -218,9 +218,7 @@ pub(crate) fn open_m2_table_sink(
 ) -> Result<Option<Box<dyn ManagedTableSink>>, ConnectorError> {
     match cfg {
         #[cfg(feature = "lakehouse")]
-        SinkConfig::Iceberg { path, s3, partition_by, table_name, .. }
-            if s3.is_some() || !partition_by.is_empty() =>
-        {
+        SinkConfig::Iceberg { path, s3, partition_by, table_name, .. } => {
             let backend: Arc<dyn crate::lakehouse::SyncObjectBackend> = if let Some(ref s) = s3 {
                 let mut scoped = s.clone();
                 if table_name.is_none() {
@@ -242,6 +240,10 @@ pub(crate) fn open_m2_table_sink(
                 target_table.clone(), pk_columns.to_vec(), committer,
             ))))
         }
+        #[cfg(not(feature = "lakehouse"))]
+        SinkConfig::Iceberg { .. } => Err(ConnectorError::InvalidInput(
+            "Iceberg sink requested but feature 'lakehouse' is disabled in this build".into(),
+        )),
         #[cfg(feature = "lakehouse")]
         SinkConfig::IcebergRest(c) => {
             let client = build_rest_client(

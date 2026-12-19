@@ -2,13 +2,28 @@
 
 use std::sync::Arc;
 
+use arrow_array::builder::{
+    BinaryViewBuilder, BooleanBuilder, Decimal128Builder, PrimitiveBuilder, StringViewBuilder,
+};
+use arrow_array::types::{
+    ArrowPrimitiveType, Date32Type, Int16Type, Int32Type, Int64Type, Int8Type,
+    Time64MicrosecondType, TimestampMicrosecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+};
+use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::ScalarBuffer;
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{ChangelogBatch, RowKind};
+use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
-use super::binlog_cell::decode_row_v2_cell;
+use super::binlog_cell::{
+    append_null_or_default, build_float32_col, build_float64_col, build_int_col,
+    decode_row_v2_cell_native, BinlogCellValue,
+};
 use super::source::DiscoveredMysqlTable;
-use super::types::{decode_mysql_text_rows, parse_enum_or_set_variants};
+use super::types::{
+    parse_enum_or_set_variants, parse_mysql_date, parse_mysql_decimal128, parse_mysql_time_us,
+    parse_mysql_timestamp_us,
+};
 use super::wire::{read_lenenc_int, MysqlError};
 
 #[derive(Clone, Debug)]
@@ -122,25 +137,154 @@ fn decode_col_metadata(col_types: &[u8], meta: &[u8]) -> Vec<u16> {
     out
 }
 
-pub(crate) fn decode_rows_event_v2(
-    event_type: u8,
-    body: &[u8],
-    tmap: &MysqlTableMapEntry,
-    reg: &RegisteredMysqlTable,
-    epoch_id: u64,
+fn build_mapped_str_col<T>(
+    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool,
+    dlq: &mut LazyDlqBuilder, map_fn: impl Fn(&str) -> Option<T::Native>,
+) -> PrimitiveBuilder<T>
+where
+    T: ArrowPrimitiveType,
+    T::Native: Default,
+{
+    let mut b = PrimitiveBuilder::<T>::with_capacity(n);
+    for r in 0..n {
+        let cell = if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null };
+        if matches!(cell, BinlogCellValue::Null) {
+            if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); }
+            append_null_or_default(&mut b, nl);
+            continue;
+        }
+        let parsed = cell.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(&map_fn);
+        match parsed {
+            Some(v) => b.append_value(v),
+            None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); append_null_or_default(&mut b, nl); }
+        }
+    }
+    b
+}
+
+fn build_native_binlog_batch(
+    schema: &SchemaRef, cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, epoch_id: u64,
+) -> Result<DeltaBatch, MysqlError> {
+    let mut dlq = LazyDlqBuilder::new(n);
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
+    for (c_idx, field) in schema.fields().iter().enumerate() {
+        let nl = field.is_nullable();
+        let cell_at = |r: usize| -> &BinlogCellValue<'_> {
+            if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null }
+        };
+        use DataType as D;
+        let arr: ArrayRef = match field.data_type() {
+            D::Boolean => {
+                let mut b = BooleanBuilder::with_capacity(n);
+                for r in 0..n {
+                    match cell_at(r) {
+                        BinlogCellValue::Null => {
+                            if nl { b.append_null(); } else { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); b.append_value(false); }
+                        }
+                        BinlogCellValue::Int64(v) => b.append_value(*v != 0),
+                        BinlogCellValue::UInt64(v) => b.append_value(*v != 0),
+                        cell => match cell.as_bytes() {
+                            Some(b"1" | b"true" | b"TRUE" | b"\x01") => b.append_value(true),
+                            Some(b"0" | b"false" | b"FALSE" | b"\x00") => b.append_value(false),
+                            Some(raw) => match std::str::from_utf8(raw).ok().and_then(|s| s.trim().parse::<i16>().ok()) {
+                                Some(iv) => b.append_value(iv != 0),
+                                None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); if nl { b.append_null(); } else { b.append_value(false); } }
+                            },
+                            None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); if nl { b.append_null(); } else { b.append_value(false); } }
+                        },
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            D::Int8 => build_int_col::<Int8Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::Int16 => build_int_col::<Int16Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::Int32 => build_int_col::<Int32Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::Int64 => build_int_col::<Int64Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::UInt8 => build_int_col::<UInt8Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::UInt16 => build_int_col::<UInt16Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::UInt32 => build_int_col::<UInt32Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::UInt64 => build_int_col::<UInt64Type>(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::Float32 => build_float32_col(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::Float64 => build_float64_col(cells, n, ncols, c_idx, nl, &mut dlq),
+            D::Decimal128(p, s) => {
+                let mut b = Decimal128Builder::with_capacity(n);
+                for r in 0..n {
+                    let cell = cell_at(r);
+                    if matches!(cell, BinlogCellValue::Null) {
+                        if nl { b.append_null(); } else { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); b.append_value(0); }
+                        continue;
+                    }
+                    let parsed = match cell {
+                        BinlogCellValue::Int64(v) => parse_mysql_decimal128(&v.to_string(), *p, *s),
+                        BinlogCellValue::UInt64(v) => parse_mysql_decimal128(&v.to_string(), *p, *s),
+                        c => c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|st| parse_mysql_decimal128(st, *p, *s)),
+                    };
+                    match parsed {
+                        Some(v) => b.append_value(v),
+                        None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); if nl { b.append_null(); } else { b.append_value(0); } }
+                    }
+                }
+                Arc::new(b.finish().with_precision_and_scale(*p, *s).map_err(|e| MysqlError::Protocol(e.to_string()))?)
+            }
+            D::Date32 => Arc::new(build_mapped_str_col::<Date32Type>(cells, n, ncols, c_idx, nl, &mut dlq, parse_mysql_date).finish()),
+            D::Time64(TimeUnit::Microsecond) => Arc::new(build_mapped_str_col::<Time64MicrosecondType>(cells, n, ncols, c_idx, nl, &mut dlq, parse_mysql_time_us).finish()),
+            D::Timestamp(TimeUnit::Microsecond, tz) => {
+                let arr = build_mapped_str_col::<TimestampMicrosecondType>(cells, n, ncols, c_idx, nl, &mut dlq, parse_mysql_timestamp_us).finish();
+                if let Some(t) = tz { Arc::new(arr.with_timezone(Arc::clone(t))) } else { Arc::new(arr) }
+            }
+            D::Binary | D::LargeBinary | D::BinaryView => {
+                let mut b = BinaryViewBuilder::with_capacity(n);
+                for r in 0..n {
+                    match cell_at(r) {
+                        BinlogCellValue::Null => { if nl { b.append_null(); } else { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); b.append_value([]); } }
+                        BinlogCellValue::Bytes(raw) => b.append_value(raw),
+                        BinlogCellValue::OwnedBytes(raw) => b.append_value(raw.as_slice()),
+                        BinlogCellValue::Int64(v) => b.append_value(v.to_string().as_bytes()),
+                        BinlogCellValue::UInt64(v) => b.append_value(v.to_string().as_bytes()),
+                        BinlogCellValue::Float32(v) => b.append_value(v.to_string().as_bytes()),
+                        BinlogCellValue::Float64(v) => b.append_value(v.to_string().as_bytes()),
+                    }
+                }
+                Arc::new(b.finish())
+            }
+            _ => {
+                let mut b = StringViewBuilder::with_capacity(n);
+                for r in 0..n {
+                    match cell_at(r) {
+                        BinlogCellValue::Null => { if nl { b.append_null(); } else { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); b.append_value(""); } }
+                        BinlogCellValue::Int64(v) => b.append_value(v.to_string()),
+                        BinlogCellValue::UInt64(v) => b.append_value(v.to_string()),
+                        BinlogCellValue::Float32(v) => b.append_value(v.to_string()),
+                        BinlogCellValue::Float64(v) => b.append_value(v.to_string()),
+                        c => match c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()) {
+                            Some(s) => b.append_value(s),
+                            None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); if nl { b.append_null(); } else { b.append_value(""); } }
+                        },
+                    }
+                }
+                Arc::new(b.finish())
+            }
+        };
+        cols.push(arr);
+    }
+    let rb = RecordBatch::try_new(Arc::clone(schema), cols).map_err(|e| MysqlError::Protocol(e.to_string()))?;
+    let (mask, entries) = dlq.finish();
+    let env = FrameEnvelope::new_data(1, 1, 0, epoch_id, 0, 1, n as u32);
+    let mut qb = DeltaBatch::try_new(env, rb, mask, None).map_err(|e| MysqlError::Protocol(e.to_string()))?;
+    qb.dlq_entries = entries;
+    Ok(qb)
+}
+
+pub(crate) fn decode_rows_event_v2<'a>(
+    event_type: u8, body: &'a [u8], tmap: &MysqlTableMapEntry, reg: &RegisteredMysqlTable, epoch_id: u64,
 ) -> Result<ChangelogBatch, MysqlError> {
     if tmap.col_types.len() != reg.schema.fields().len() {
         return Err(MysqlError::Protocol(format!(
             "TABLE_MAP column count ({}) mismatches registered schema ({}) for {}.{}",
-            tmap.col_types.len(),
-            reg.schema.fields().len(),
-            tmap.database,
-            tmap.table
+            tmap.col_types.len(), reg.schema.fields().len(), tmap.database, tmap.table
         )));
     }
-    if body.len() < 10 {
-        return Err(MysqlError::Protocol("truncated ROWS_EVENT_V2".into()));
-    }
+    if body.len() < 10 { return Err(MysqlError::Protocol("truncated ROWS_EVENT_V2".into())); }
     let extra_len = u16::from_le_bytes([body[8], body[9]]) as usize;
     if extra_len < 2 || 8 + extra_len > body.len() {
         return Err(MysqlError::Protocol("invalid ROWS_EVENT_V2 extra_data_len".into()));
@@ -156,69 +300,66 @@ pub(crate) fn decode_rows_event_v2(
         let s = &body[off..off + bm_len];
         off += bm_len;
         s
-    } else {
-        bm1
-    };
+    } else { bm1 };
 
-    let read_image = |buf: &[u8], off: &mut usize, present: &[u8]| -> Result<Vec<Option<Vec<u8>>>, MysqlError> {
+    let read_image = |buf: &'a [u8], off: &mut usize, present: &[u8], out: &mut Vec<BinlogCellValue<'a>>| -> Result<(), MysqlError> {
         let present_cnt = (0..ncols).filter(|&i| (present[i / 8] & (1 << (i % 8))) != 0).count();
         let null_len = present_cnt.div_ceil(8);
         if *off + null_len > buf.len() { return Err(MysqlError::Protocol("truncated row null_bitmap".into())); }
         let null_bm = &buf[*off..*off + null_len];
         *off += null_len;
-        let mut row = Vec::with_capacity(ncols);
         let mut p_idx = 0usize;
         for col_i in 0..ncols {
             if (present[col_i / 8] & (1 << (col_i % 8))) == 0 {
-                row.push(None);
+                out.push(BinlogCellValue::Null);
                 continue;
             }
             let is_null = (null_bm[p_idx / 8] & (1 << (p_idx % 8))) != 0;
             p_idx += 1;
             if is_null {
-                row.push(None);
+                out.push(BinlogCellValue::Null);
             } else {
                 let ct = tmap.col_types.get(col_i).copied().unwrap_or(253);
                 let cm = tmap.col_meta.get(col_i).copied().unwrap_or(0);
                 let adt = reg.schema.fields().get(col_i).map(|f| f.data_type());
                 let cs = reg.col_charsets.get(col_i).and_then(|o| o.as_deref());
                 let es = reg.enum_set_variants.get(col_i).and_then(Option::as_ref);
-                row.push(Some(decode_row_v2_cell(buf, off, ct, cm, adt, cs, es)?));
+                out.push(decode_row_v2_cell_native(buf, off, ct, cm, adt, cs, es)?);
             }
         }
-        Ok(row)
+        Ok(())
     };
 
-    let mut rows = Vec::new();
+    let mut cells: Vec<BinlogCellValue<'_>> = Vec::new();
     let mut weights = Vec::new();
     let mut kinds = Vec::new();
     while off < body.len() {
         match event_type {
             30 => {
-                rows.push(read_image(body, &mut off, bm1)?);
+                read_image(body, &mut off, bm1, &mut cells)?;
                 weights.push(1i32);
                 kinds.push(RowKind::Insert as u8);
             }
             31 => {
-                let before_row = read_image(body, &mut off, bm1)?;
-                let mut after_row = read_image(body, &mut off, bm2)?;
+                let before_start = cells.len();
+                read_image(body, &mut off, bm1, &mut cells)?;
+                let after_start = cells.len();
+                read_image(body, &mut off, bm2, &mut cells)?;
                 for col_i in 0..ncols {
                     if (bm2[col_i / 8] & (1 << (col_i % 8))) == 0
                         && (bm1[col_i / 8] & (1 << (col_i % 8))) != 0
                         && reg.pk_indices.contains(&col_i)
                     {
-                        after_row[col_i] = before_row[col_i].clone();
+                        cells[after_start + col_i] = cells[before_start + col_i].clone();
                     }
                 }
-                rows.push(before_row);
                 weights.push(-1i32);
                 kinds.push(RowKind::UpdateBefore as u8);
-                rows.push(after_row);
                 weights.push(1i32);
                 kinds.push(RowKind::UpdateAfter as u8);
             }
             32 => {
-                rows.push(read_image(body, &mut off, bm1)?);
+                read_image(body, &mut off, bm1, &mut cells)?;
                 weights.push(-1i32);
                 kinds.push(RowKind::Delete as u8);
             }
@@ -230,7 +371,8 @@ pub(crate) fn decode_rows_event_v2(
         (bm1[i / 8] & (1 << (i % 8))) == 0 || (bm2[i / 8] & (1 << (i % 8))) == 0
     });
     let target_decode_schema = if has_omitted { &reg.decode_schema } else { &reg.schema };
-    let mut qb = decode_mysql_text_rows(target_decode_schema, &rows, 1, 1, epoch_id)?;
+    let n_rows = weights.len();
+    let mut qb = build_native_binlog_batch(target_decode_schema, &cells, n_rows, ncols, epoch_id)?;
     if !weights.is_empty() {
         qb.z_weights = Some(ScalarBuffer::from(weights));
         qb.envelope.flags |= deltaring_core::frame_flags::HAS_Z_WEIGHTS;
@@ -243,4 +385,235 @@ pub(crate) fn decode_rows_event_v2(
         cb = cb.with_changed_cols(mask);
     }
     Ok(cb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::types::decode_mysql_text_rows;
+
+    fn decode_via_legacy_text_path(
+        event_type: u8,
+        body: &[u8],
+        tmap: &MysqlTableMapEntry,
+        reg: &RegisteredMysqlTable,
+        epoch_id: u64,
+    ) -> DeltaBatch {
+        let extra_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+        let mut off = 8 + extra_len;
+        let ncols = read_lenenc_int(body, &mut off).unwrap().unwrap_or(0) as usize;
+        let bm_len = ncols.div_ceil(8);
+        let bm1 = &body[off..off + bm_len];
+        off += bm_len;
+        let bm2 = if event_type == 31 {
+            let s = &body[off..off + bm_len];
+            off += bm_len;
+            s
+        } else { bm1 };
+        let read_legacy = |off: &mut usize, present: &[u8]| -> Vec<Option<Vec<u8>>> {
+            let present_cnt = (0..ncols).filter(|&i| (present[i / 8] & (1 << (i % 8))) != 0).count();
+            let null_len = present_cnt.div_ceil(8);
+            let null_bm = &body[*off..*off + null_len];
+            *off += null_len;
+            let mut row = Vec::with_capacity(ncols);
+            let mut p_idx = 0usize;
+            for col_i in 0..ncols {
+                if (present[col_i / 8] & (1 << (col_i % 8))) == 0 {
+                    row.push(None);
+                    continue;
+                }
+                let is_null = (null_bm[p_idx / 8] & (1 << (p_idx % 8))) != 0;
+                p_idx += 1;
+                if is_null {
+                    row.push(None);
+                } else {
+                    let ct = tmap.col_types[col_i];
+                    let cm = tmap.col_meta[col_i];
+                    let adt = Some(reg.schema.fields()[col_i].data_type());
+                    let cs = reg.col_charsets.get(col_i).and_then(|o| o.as_deref());
+                    let es = reg.enum_set_variants.get(col_i).and_then(Option::as_ref);
+                    let cell = decode_row_v2_cell_native(body, off, ct, cm, adt, cs, es).unwrap();
+                    row.push(cell.to_legacy_text_bytes());
+                }
+            }
+            row
+        };
+        let mut rows = Vec::new();
+        while off < body.len() {
+            if event_type == 31 {
+                let b = read_legacy(&mut off, bm1);
+                let mut a = read_legacy(&mut off, bm2);
+                for col_i in 0..ncols {
+                    if (bm2[col_i / 8] & (1 << (col_i % 8))) == 0
+                        && (bm1[col_i / 8] & (1 << (col_i % 8))) != 0
+                        && reg.pk_indices.contains(&col_i)
+                    {
+                        a[col_i] = b[col_i].clone();
+                    }
+                }
+                rows.push(b);
+                rows.push(a);
+            } else {
+                rows.push(read_legacy(&mut off, bm1));
+            }
+        }
+        let has_omitted = (0..ncols).any(|i| (bm1[i / 8] & (1 << (i % 8))) == 0 || (bm2[i / 8] & (1 << (i % 8))) == 0);
+        let schema = if has_omitted { &reg.decode_schema } else { &reg.schema };
+        decode_mysql_text_rows(schema, &rows, 1, 1, epoch_id).unwrap()
+    }
+
+    fn encode_mysql_date(y: u32, m: u32, d: u32) -> [u8; 3] {
+        let v = (y << 9) | (m << 5) | d;
+        [(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8]
+    }
+
+    fn encode_mysql_datetime2(y: u64, m: u64, d: u64, h: u64, min: u64, s: u64) -> [u8; 5] {
+        let ym = y * 13 + m;
+        let v = ((ym << 22) | (d << 17) | (h << 12) | (min << 6) | s) ^ 0x80_0000_0000;
+        [((v >> 32) & 0xFF) as u8, ((v >> 24) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8]
+    }
+
+    #[test]
+    fn native_binlog_row_v2_matches_legacy_text_path_bit_for_bit() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c_i8", DataType::Int8, true),
+            Field::new("c_u8", DataType::UInt8, true),
+            Field::new("c_i16", DataType::Int16, true),
+            Field::new("c_u16", DataType::UInt16, true),
+            Field::new("c_i24", DataType::Int32, true),
+            Field::new("c_i32", DataType::Int32, true),
+            Field::new("c_u32", DataType::UInt32, true),
+            Field::new("c_i64", DataType::Int64, true),
+            Field::new("c_u64", DataType::UInt64, true),
+            Field::new("c_f32", DataType::Float32, true),
+            Field::new("c_f64", DataType::Float64, true),
+            Field::new("c_bool", DataType::Boolean, true),
+            Field::new("c_str", DataType::Utf8View, true),
+            Field::new("c_bin", DataType::BinaryView, true),
+            Field::new("c_dec", DataType::Decimal128(10, 2), true),
+            Field::new("c_date", DataType::Date32, true),
+            Field::new("c_dt", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("c_ts", DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))), true),
+            Field::new("c_json", DataType::Utf8View, true),
+        ]));
+        let tmap = MysqlTableMapEntry {
+            table_id: 1,
+            database: "db".into(),
+            table: "t".into(),
+            col_types: vec![1, 1, 2, 2, 9, 3, 3, 8, 8, 4, 5, 1, 15, 252, 246, 10, 18, 17, 245],
+            col_meta: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0, 255, 2, (10u16 << 8) | 2, 0, 0, 0, 4],
+        };
+        let reg = RegisteredMysqlTable::from_schema(schema);
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[1, 0, 0, 0, 0, 0]); // table_id
+        body.extend_from_slice(&0u16.to_le_bytes()); // flags
+        body.extend_from_slice(&2u16.to_le_bytes()); // extra_data_len = 2
+        body.push(19); // ncols = 19
+        body.extend_from_slice(&[0xFF, 0xFF, 0x07]); // present bitmap (19 bits = all 1)
+
+        // Row 0: all non-null values
+        body.extend_from_slice(&[0x00, 0x00, 0x00]); // null_bm = all non-null
+        body.push((-42i8) as u8);
+        body.push(250u8);
+        body.extend_from_slice(&(-12345i16).to_le_bytes());
+        body.extend_from_slice(&60000u16.to_le_bytes());
+        body.extend_from_slice(&(-500000i32).to_le_bytes()[..3]);
+        body.extend_from_slice(&(-1_000_000i32).to_le_bytes());
+        body.extend_from_slice(&3_500_000_000u32.to_le_bytes());
+        body.extend_from_slice(&i64::MIN.to_le_bytes());
+        body.extend_from_slice(&u64::MAX.to_le_bytes());
+        body.extend_from_slice(&(-3.25f32).to_le_bytes());
+        body.extend_from_slice(&std::f64::consts::PI.to_le_bytes());
+        body.push(1u8); // bool true
+        body.push(5); // varchar len=5
+        body.extend_from_slice(b"hello");
+        body.extend_from_slice(&3u16.to_le_bytes()); // blob len=3
+        body.extend_from_slice(&[0xDE, 0xAD, 0xBE]);
+        // NEWDECIMAL(10, 2) = +12345.67 -> int_digits=8 (4 bytes BE ^ 0x80000000), frac_digits=2 (1 byte)
+        let mut dec_hi = 12345u32.to_be_bytes();
+        dec_hi[0] ^= 0x80;
+        body.extend_from_slice(&dec_hi);
+        body.push(67u8);
+        body.extend_from_slice(&encode_mysql_date(2026, 12, 19));
+        body.extend_from_slice(&encode_mysql_datetime2(2026, 12, 19, 8, 9, 10));
+        body.extend_from_slice(&1_700_000_000u32.to_be_bytes());
+        // Binary JSON literal string `"ok"` -> type 0x0C, varint len=2, "ok"
+        let json_bin = [0x0Cu8, 0x02, b'o', b'k'];
+        body.extend_from_slice(&(json_bin.len() as u32).to_le_bytes());
+        body.extend_from_slice(&json_bin);
+
+        // Row 1: all NULLs
+        body.extend_from_slice(&[0xFF, 0xFF, 0x07]);
+
+        let native = decode_rows_event_v2(30, &body, &tmap, &reg, 7).unwrap();
+        let legacy = decode_via_legacy_text_path(30, &body, &tmap, &reg, 7);
+
+        assert_eq!(native.batch.payload.num_rows(), legacy.payload.num_rows());
+        assert_eq!(native.batch.payload.num_columns(), legacy.payload.num_columns());
+        assert_eq!(native.batch.dlq_mask, legacy.dlq_mask);
+        assert_eq!(native.batch.dlq_entries, legacy.dlq_entries);
+        for c in 0..native.batch.payload.num_columns() {
+            assert_eq!(
+                native.batch.payload.column(c).to_data(),
+                legacy.payload.column(c).to_data(),
+                "column {c} ({}) bit-exact mismatch between native and legacy path",
+                reg.schema.field(c).name()
+            );
+        }
+    }
+
+    #[test]
+    fn native_binlog_dlq_parity_non_finite_float_zero_date_and_update_minimal_pk() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("score", DataType::Float64, true),
+            Field::new("dt", DataType::Date32, true),
+        ]));
+        let tmap = MysqlTableMapEntry {
+            table_id: 2, database: "db".into(), table: "t2".into(),
+            col_types: vec![8, 5, 10], col_meta: vec![0, 8, 0],
+        };
+        let mut reg = RegisteredMysqlTable::from_schema(schema);
+        reg.pk_indices = vec![0];
+
+        // WRITE_ROWS with NaN float (row 0) and zero-date 0000-00-00 (row 1)
+        let mut body = Vec::new();
+        body.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0x07]);
+        // Row 0: id=1, score=NaN, dt=2026-01-01
+        body.push(0x00);
+        body.extend_from_slice(&1i64.to_le_bytes());
+        body.extend_from_slice(&f64::NAN.to_le_bytes());
+        body.extend_from_slice(&encode_mysql_date(2026, 1, 1));
+        // Row 1: id=2, score=1.5, dt=0000-00-00
+        body.push(0x00);
+        body.extend_from_slice(&2i64.to_le_bytes());
+        body.extend_from_slice(&1.5f64.to_le_bytes());
+        body.extend_from_slice(&encode_mysql_date(0, 0, 0));
+
+        let native = decode_rows_event_v2(30, &body, &tmap, &reg, 9).unwrap();
+        let legacy = decode_via_legacy_text_path(30, &body, &tmap, &reg, 9);
+        assert_eq!(native.batch.dlq_mask, legacy.dlq_mask);
+        assert_eq!(native.batch.dlq_entries, legacy.dlq_entries);
+        assert_eq!(native.batch.dlq_entries.len(), 2);
+        assert_eq!(native.batch.dlq_entries[0].code, DlqErrorCode::NonFiniteFloat);
+        assert_eq!(native.batch.dlq_entries[1].code, DlqErrorCode::ParseError);
+
+        // UPDATE_ROWS (31) with minimal after-image (only col 1 present in bm2 -> PK col 0 copied)
+        let mut ubody = Vec::new();
+        ubody.extend_from_slice(&[2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 3, 0x01, 0x02]);
+        // before: only col 0 (id=77)
+        ubody.push(0x00);
+        ubody.extend_from_slice(&77i64.to_le_bytes());
+        // after: only col 1 (score=9.5)
+        ubody.push(0x00);
+        ubody.extend_from_slice(&9.5f64.to_le_bytes());
+        let upd = decode_rows_event_v2(31, &ubody, &tmap, &reg, 10).unwrap();
+        let leg_upd = decode_via_legacy_text_path(31, &ubody, &tmap, &reg, 10);
+        assert_eq!(upd.batch.payload.num_rows(), 2);
+        assert_eq!(upd.changed_cols_mask.as_deref(), Some(&[true, true, false][..]));
+        for c in 0..3 {
+            assert_eq!(upd.batch.payload.column(c).to_data(), leg_upd.payload.column(c).to_data());
+        }
+    }
 }

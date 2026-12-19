@@ -1,6 +1,12 @@
 //! MySQL 8.0 Binlog Row v2 Binary Cell & Temporal2 Decoder (`mysql::binlog_cell`).
 
+use std::sync::Arc;
+
+use arrow_array::builder::{Float32Builder, Float64Builder, PrimitiveBuilder};
+use arrow_array::types::ArrowPrimitiveType;
+use arrow_array::ArrayRef;
 use arrow_schema::DataType;
+use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
 
 use super::json_bin::{decode_mysql_json_binary, decode_newdecimal_str};
 use super::wire::MysqlError;
@@ -82,103 +88,123 @@ fn read_le_u64(buf: &[u8], off: &mut usize, nbytes: usize, ctx: &str) -> Result<
     Ok(val)
 }
 
-fn read_var_slice(buf: &[u8], off: &mut usize, len_bytes: usize, ctx: &str) -> Result<Vec<u8>, MysqlError> {
+/// Strongly-typed zero-intermediate-text Binlog Row v2 cell value.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum BinlogCellValue<'a> {
+    Null,
+    Int64(i64),
+    UInt64(u64),
+    Float32(f32),
+    Float64(f64),
+    Bytes(&'a [u8]),
+    OwnedBytes(Vec<u8>),
+}
+
+impl<'a> BinlogCellValue<'a> {
+    #[inline]
+    pub(crate) fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes(b) => Some(b),
+            Self::OwnedBytes(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+fn read_var_borrow<'a>(buf: &'a [u8], off: &mut usize, len_bytes: usize, ctx: &str) -> Result<&'a [u8], MysqlError> {
     let len = read_le_u64(buf, off, len_bytes, ctx)? as usize;
     if *off + len > buf.len() { return Err(MysqlError::Protocol(format!("truncated {ctx} data"))); }
-    let out = buf[*off..*off + len].to_vec();
+    let out = &buf[*off..*off + len];
     *off += len;
     Ok(out)
 }
 
-fn maybe_transcode_text(raw: Vec<u8>, charset: Option<&str>, is_binary_arrow: bool) -> Vec<u8> {
-    if is_binary_arrow || std::str::from_utf8(&raw).is_ok() {
-        return raw;
+fn maybe_transcode_borrow<'a>(raw: &'a [u8], charset: Option<&str>, is_binary_arrow: bool) -> BinlogCellValue<'a> {
+    if is_binary_arrow || std::str::from_utf8(raw).is_ok() {
+        return BinlogCellValue::Bytes(raw);
     }
     if charset.is_some_and(|cs| cs.eq_ignore_ascii_case("latin1")) {
-        let s: String = raw.into_iter().map(char::from).collect();
-        return s.into_bytes();
+        let s: String = raw.iter().copied().map(char::from).collect();
+        return BinlogCellValue::OwnedBytes(s.into_bytes());
     }
-    raw
+    BinlogCellValue::Bytes(raw)
 }
 
-pub(crate) fn decode_row_v2_cell(
-    buf: &[u8],
+pub(crate) fn decode_row_v2_cell_native<'a>(
+    buf: &'a [u8],
     off: &mut usize,
     col_type: u8,
     meta: u16,
     arrow_dt: Option<&DataType>,
     charset: Option<&str>,
     enum_set: Option<&(bool, Vec<String>)>,
-) -> Result<Vec<u8>, MysqlError> {
+) -> Result<BinlogCellValue<'a>, MysqlError> {
     let is_unsigned = matches!(arrow_dt, Some(DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64));
     let is_binary_arrow = matches!(arrow_dt, Some(DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_)));
     match col_type {
         1 => {
             let b = *buf.get(*off).ok_or_else(|| MysqlError::Protocol("truncated TINY".into()))?;
             *off += 1;
-            Ok(if is_unsigned { b.to_string() } else { (b as i8).to_string() }.into_bytes())
+            Ok(if is_unsigned { BinlogCellValue::UInt64(u64::from(b)) } else { BinlogCellValue::Int64(i64::from(b as i8)) })
         }
         2 => {
             if *off + 2 > buf.len() { return Err(MysqlError::Protocol("truncated SHORT".into())); }
             let raw = [buf[*off], buf[*off + 1]];
             *off += 2;
-            Ok(if is_unsigned { u16::from_le_bytes(raw).to_string() } else { i16::from_le_bytes(raw).to_string() }.into_bytes())
+            Ok(if is_unsigned { BinlogCellValue::UInt64(u64::from(u16::from_le_bytes(raw))) } else { BinlogCellValue::Int64(i64::from(i16::from_le_bytes(raw))) })
         }
         13 => {
             let b = *buf.get(*off).ok_or_else(|| MysqlError::Protocol("truncated YEAR".into()))?;
             *off += 1;
-            let yr = if b == 0 { 0u16 } else { 1900 + u16::from(b) };
-            Ok(yr.to_string().into_bytes())
+            Ok(BinlogCellValue::UInt64(u64::from(if b == 0 { 0u16 } else { 1900 + u16::from(b) })))
         }
         9 => {
             if *off + 3 > buf.len() { return Err(MysqlError::Protocol("truncated INT24".into())); }
             let u = u32::from(buf[*off]) | (u32::from(buf[*off + 1]) << 8) | (u32::from(buf[*off + 2]) << 16);
             *off += 3;
-            if is_unsigned {
-                Ok(u.to_string().into_bytes())
-            } else {
+            if is_unsigned { Ok(BinlogCellValue::UInt64(u64::from(u))) } else {
                 let s = if (u & 0x0080_0000) != 0 { (u | 0xFF00_0000) as i32 } else { u as i32 };
-                Ok(s.to_string().into_bytes())
+                Ok(BinlogCellValue::Int64(i64::from(s)))
             }
         }
         3 => {
             if *off + 4 > buf.len() { return Err(MysqlError::Protocol("truncated LONG".into())); }
             let raw = [buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]];
             *off += 4;
-            Ok(if is_unsigned { u32::from_le_bytes(raw).to_string() } else { i32::from_le_bytes(raw).to_string() }.into_bytes())
+            Ok(if is_unsigned { BinlogCellValue::UInt64(u64::from(u32::from_le_bytes(raw))) } else { BinlogCellValue::Int64(i64::from(i32::from_le_bytes(raw))) })
         }
         8 => {
             if *off + 8 > buf.len() { return Err(MysqlError::Protocol("truncated LONGLONG".into())); }
             let mut raw = [0u8; 8];
             raw.copy_from_slice(&buf[*off..*off + 8]);
             *off += 8;
-            Ok(if is_unsigned { u64::from_le_bytes(raw).to_string() } else { i64::from_le_bytes(raw).to_string() }.into_bytes())
+            Ok(if is_unsigned { BinlogCellValue::UInt64(u64::from_le_bytes(raw)) } else { BinlogCellValue::Int64(i64::from_le_bytes(raw)) })
         }
         4 => {
             if *off + 4 > buf.len() { return Err(MysqlError::Protocol("truncated FLOAT".into())); }
             let v = f32::from_le_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]);
             *off += 4;
-            Ok(v.to_string().into_bytes())
+            Ok(BinlogCellValue::Float32(v))
         }
         5 => {
             if *off + 8 > buf.len() { return Err(MysqlError::Protocol("truncated DOUBLE".into())); }
             let mut raw = [0u8; 8];
             raw.copy_from_slice(&buf[*off..*off + 8]);
             *off += 8;
-            Ok(f64::from_le_bytes(raw).to_string().into_bytes())
+            Ok(BinlogCellValue::Float64(f64::from_le_bytes(raw)))
         }
         246 => {
             let (p, s) = ((meta >> 8) as usize, (meta & 0xFF) as usize);
-            Ok(decode_newdecimal_str(buf, off, p, s)?.into_bytes())
+            Ok(BinlogCellValue::OwnedBytes(decode_newdecimal_str(buf, off, p, s)?.into_bytes()))
         }
         10 | 14 => {
             if *off + 3 > buf.len() { return Err(MysqlError::Protocol("truncated DATE".into())); }
             let v = u32::from(buf[*off]) | (u32::from(buf[*off + 1]) << 8) | (u32::from(buf[*off + 2]) << 16);
             *off += 3;
             let (day, month, year) = (v & 31, (v >> 5) & 15, v >> 9);
-            Ok(format!("{year:04}-{month:02}-{day:02}").into_bytes())
+            Ok(BinlogCellValue::OwnedBytes(format!("{year:04}-{month:02}-{day:02}").into_bytes()))
         }
-        19 => Ok(decode_time2_str(buf, off, (meta & 0xFF) as u8)?.into_bytes()),
+        19 => Ok(BinlogCellValue::OwnedBytes(decode_time2_str(buf, off, (meta & 0xFF) as u8)?.into_bytes())),
         18 => {
             if *off + 5 > buf.len() { return Err(MysqlError::Protocol("truncated DATETIME2".into())); }
             let mut v = 0u64;
@@ -189,18 +215,20 @@ pub(crate) fn decode_row_v2_cell(
             let ym = v >> 22;
             let (year, month) = (ym / 13, ym % 13);
             let (day, h, m, s) = ((v >> 17) & 31, (v >> 12) & 31, (v >> 6) & 63, v & 63);
-            Ok(format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}.{fus:06}").into_bytes())
+            Ok(BinlogCellValue::OwnedBytes(
+                format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}.{fus:06}").into_bytes(),
+            ))
         }
         17 => {
             if *off + 4 > buf.len() { return Err(MysqlError::Protocol("truncated TIMESTAMP2".into())); }
             let sec = i64::from(u32::from_be_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]));
             *off += 4;
             let fus = read_frac_us(buf, off, (meta & 0xFF) as u8)?;
-            Ok(format_unix_ts_utc(sec, fus).into_bytes())
+            Ok(BinlogCellValue::OwnedBytes(format_unix_ts_utc(sec, fus).into_bytes()))
         }
         15 | 253 => {
-            let raw = read_var_slice(buf, off, if meta < 256 { 1 } else { 2 }, "VARCHAR")?;
-            Ok(maybe_transcode_text(raw, charset, is_binary_arrow))
+            let raw = read_var_borrow(buf, off, if meta < 256 { 1 } else { 2 }, "VARCHAR")?;
+            Ok(maybe_transcode_borrow(raw, charset, is_binary_arrow))
         }
         254 => {
             let (b0, b1) = ((meta >> 8) as u8, (meta & 0xFF) as u8);
@@ -210,7 +238,7 @@ pub(crate) fn decode_row_v2_cell(
                 if let Some((is_set, vars)) = enum_set {
                     if !*is_set {
                         let s = if code == 0 { "" } else { vars.get((code - 1) as usize).map_or("", String::as_str) };
-                        return Ok(s.as_bytes().to_vec());
+                        return Ok(BinlogCellValue::OwnedBytes(s.as_bytes().to_vec()));
                     }
                     let mut picked = Vec::new();
                     for (bit_i, label) in vars.iter().enumerate().take(64) {
@@ -218,25 +246,28 @@ pub(crate) fn decode_row_v2_cell(
                             picked.push(label.as_str());
                         }
                     }
-                    return Ok(picked.join(",").into_bytes());
+                    return Ok(BinlogCellValue::OwnedBytes(picked.join(",").into_bytes()));
                 }
-                return Ok(code.to_string().into_bytes());
+                return Ok(BinlogCellValue::UInt64(code));
             }
             let max_len = if (b0 & 0x30) != 0x30 { (usize::from((b0 & 0x30) ^ 0x30) << 4) | usize::from(b1) } else { usize::from(b1) };
-            let mut raw = read_var_slice(buf, off, if max_len < 256 { 1 } else { 2 }, "STRING")?;
+            let raw = read_var_borrow(buf, off, if max_len < 256 { 1 } else { 2 }, "STRING")?;
             if is_binary_arrow && raw.len() < max_len {
-                raw.resize(max_len, 0u8);
+                let mut padded = Vec::with_capacity(max_len);
+                padded.extend_from_slice(raw);
+                padded.resize(max_len, 0u8);
+                return Ok(BinlogCellValue::OwnedBytes(padded));
             }
-            Ok(maybe_transcode_text(raw, charset, is_binary_arrow))
+            Ok(maybe_transcode_borrow(raw, charset, is_binary_arrow))
         }
         245 => {
             let len_bytes = if (meta & 0xFF) == 0 { 4 } else { usize::from(meta & 0xFF).clamp(1, 4) };
-            let raw = read_var_slice(buf, off, len_bytes, "JSON")?;
-            Ok(decode_mysql_json_binary(&raw).unwrap_or_else(|_| vec![0xFF]))
+            let raw = read_var_borrow(buf, off, len_bytes, "JSON")?;
+            Ok(BinlogCellValue::OwnedBytes(decode_mysql_json_binary(raw).unwrap_or_else(|_| vec![0xFF])))
         }
         252 | 255 => {
-            let raw = read_var_slice(buf, off, usize::from(meta & 0xFF).clamp(1, 4), "BLOB")?;
-            Ok(maybe_transcode_text(raw, charset, is_binary_arrow))
+            let raw = read_var_borrow(buf, off, usize::from(meta & 0xFF).clamp(1, 4), "BLOB")?;
+            Ok(maybe_transcode_borrow(raw, charset, is_binary_arrow))
         }
         16 => {
             let nbits = ((meta >> 8) * 8 + (meta & 0xFF)) as usize;
@@ -245,11 +276,103 @@ pub(crate) fn decode_row_v2_cell(
             let slice = &buf[*off..*off + nbytes];
             *off += nbytes;
             if matches!(arrow_dt, Some(DataType::Boolean)) {
-                Ok(if slice.iter().any(|&b| b != 0) { b"1".to_vec() } else { b"0".to_vec() })
+                Ok(BinlogCellValue::Int64(i64::from(slice.iter().any(|&b| b != 0))))
             } else {
-                Ok(slice.to_vec())
+                Ok(BinlogCellValue::Bytes(slice))
             }
         }
         other => Err(MysqlError::Protocol(format!("unsupported MySQL binlog column type {other}"))),
+    }
+}
+
+#[inline]
+pub(crate) fn append_null_or_default<T: ArrowPrimitiveType>(b: &mut PrimitiveBuilder<T>, nl: bool)
+where
+    T::Native: Default,
+{
+    if nl { b.append_null(); } else { b.append_value(T::Native::default()); }
+}
+
+pub(crate) fn build_int_col<T>(
+    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool, dlq: &mut LazyDlqBuilder,
+) -> ArrayRef
+where
+    T: ArrowPrimitiveType,
+    T::Native: TryFrom<i64> + TryFrom<u64> + std::str::FromStr + Default,
+{
+    let mut b = PrimitiveBuilder::<T>::with_capacity(n);
+    for r in 0..n {
+        let cell = if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null };
+        match cell {
+            BinlogCellValue::Null => { if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); } append_null_or_default(&mut b, nl); }
+            BinlogCellValue::Int64(v) => match T::Native::try_from(*v) {
+                Ok(x) => b.append_value(x),
+                Err(_) => { dlq.mark_dirty(r, DlqErrorCode::ParseError); append_null_or_default(&mut b, nl); }
+            },
+            BinlogCellValue::UInt64(v) => match T::Native::try_from(*v) {
+                Ok(x) => b.append_value(x),
+                Err(_) => { dlq.mark_dirty(r, DlqErrorCode::ParseError); append_null_or_default(&mut b, nl); }
+            },
+            c => match c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<T::Native>().ok()) {
+                Some(x) => b.append_value(x),
+                None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); append_null_or_default(&mut b, nl); }
+            },
+        }
+    }
+    Arc::new(b.finish())
+}
+
+pub(crate) fn build_float32_col(
+    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool, dlq: &mut LazyDlqBuilder,
+) -> ArrayRef {
+    let mut b = Float32Builder::with_capacity(n);
+    for r in 0..n {
+        match if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null } {
+            BinlogCellValue::Null => { if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); } append_null_or_default(&mut b, nl); }
+            BinlogCellValue::Float32(v) if v.is_finite() => b.append_value(*v),
+            BinlogCellValue::Float64(v) if (*v as f32).is_finite() => b.append_value(*v as f32),
+            BinlogCellValue::Int64(v) => b.append_value(*v as f32),
+            BinlogCellValue::UInt64(v) => b.append_value(*v as f32),
+            c => match c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
+                Some(v) => b.append_value(v),
+                None => { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); append_null_or_default(&mut b, nl); }
+            },
+        }
+    }
+    Arc::new(b.finish())
+}
+
+pub(crate) fn build_float64_col(
+    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool, dlq: &mut LazyDlqBuilder,
+) -> ArrayRef {
+    let mut b = Float64Builder::with_capacity(n);
+    for r in 0..n {
+        match if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null } {
+            BinlogCellValue::Null => { if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); } append_null_or_default(&mut b, nl); }
+            BinlogCellValue::Float64(v) if v.is_finite() => b.append_value(*v),
+            BinlogCellValue::Float32(v) if f64::from(*v).is_finite() => b.append_value(f64::from(*v)),
+            BinlogCellValue::Int64(v) => b.append_value(*v as f64),
+            BinlogCellValue::UInt64(v) => b.append_value(*v as f64),
+            c => match c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
+                Some(v) => b.append_value(v),
+                None => { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); append_null_or_default(&mut b, nl); }
+            },
+        }
+    }
+    Arc::new(b.finish())
+}
+
+#[cfg(test)]
+impl<'a> BinlogCellValue<'a> {
+    pub(crate) fn to_legacy_text_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Self::Null => None,
+            Self::Int64(v) => Some(v.to_string().into_bytes()),
+            Self::UInt64(v) => Some(v.to_string().into_bytes()),
+            Self::Float32(v) => Some(v.to_string().into_bytes()),
+            Self::Float64(v) => Some(v.to_string().into_bytes()),
+            Self::Bytes(b) => Some(b.to_vec()),
+            Self::OwnedBytes(b) => Some(b.clone()),
+        }
     }
 }

@@ -74,7 +74,12 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
         Self {
             client, expected_catalog: None, pipeline_id, scatter_vnodes,
             next_split_id: 0, snapshot_tx_open: false, fold_partitioned_tables: false,
-            fast_snap_cfg: FastSnapshotRangeConfig::default(),
+            fast_snap_cfg: FastSnapshotRangeConfig {
+                target_range_bytes: 12 * 1024 * 1024,
+                batch_rows: 32_768,
+                max_ranges: 512,
+                ..FastSnapshotRangeConfig::default()
+            },
             cache_by_ns: BTreeMap::new(), planned_pk_ranges: BTreeMap::new(),
         }
     }
@@ -446,11 +451,11 @@ mod tests {
         let srv = thread::spawn(move || {
             let mut s = accept_pg_startup(&listener);
 
-            // 1) plan_pk_ranges_from_pg_stats: pg_relation_size + reltuples
+            // 1) plan_pk_ranges_from_pg_stats: pg_relation_size (41 MiB -> 4 ranges at 12 MiB target) + reltuples
             let (t, q) = read_frontend_frame(&mut s);
             assert_eq!(t, b'Q');
             assert!(std::str::from_utf8(&q).unwrap().contains("pg_relation_size"));
-            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"268435456"), Some(b"400000")]));
+            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"42991616"), Some(b"400000")]));
             write_frame(&mut s, b'C', b"SELECT 1\0");
             write_frame(&mut s, b'Z', b"I");
 
@@ -493,6 +498,9 @@ mod tests {
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         {
             let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            assert_eq!(adapter.fast_snap_cfg.target_range_bytes, 12 * 1024 * 1024);
+            assert_eq!(adapter.fast_snap_cfg.batch_rows, 32_768);
+            assert_eq!(adapter.fast_snap_cfg.max_ranges, 512);
             adapter.fast_snap_cfg.force_text = true;
             let tbl = DiscoveredPgTable {
                 rel_oid: 16384,

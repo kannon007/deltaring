@@ -1,11 +1,7 @@
 //! Native Pure Safe-Rust ClickHouse Transactional Sink (`clickhouse::sink`).
 //!
-//! Implements [`SinkSchemaAdmin`] + [`TransactionalTableSink`] (`CommitGuarantee::IdempotentReplay`):
-//! - Direct zero-HashMap DBSP Z-set `+1 / -1` -> `CollapsingMergeTree(sign)` &
-//!   `VersionedCollapsingMergeTree(sign, version)` (`Int8` Sign column!)
-//! - Versioned `ReplacingMergeTree(_version, _is_deleted)` writes
-//! - `FORMAT ArrowStream` + `insert_deduplicate=1&insert_deduplication_token=<txn_label>`
-//! - Online `CREATE TABLE` (`SETTINGS non_replicated_deduplication_window = 1000`) & `ALTER TABLE`.
+//! Two-phase `ArrowStream` pipeline: `prepare_epoch` encodes staged Arrow batches into
+//! reusable-buffer IPC chunks and drops raw `RecordBatch` memory; `commit_epoch` only sends HTTP.
 
 use std::sync::Arc;
 
@@ -30,10 +26,12 @@ use crate::error::LakehouseError;
 
 #[derive(Serialize, Deserialize)]
 struct ClickHousePreparedPayload {
-    txn_label: String,
-    epoch_id: u64,
-    noop: bool,
-    truncate_before_insert: bool,
+    txn_label: String, epoch_id: u64, noop: bool, truncate_before_insert: bool,
+}
+
+#[derive(Debug)]
+struct PreparedChunk {
+    query: String, rows: u64, body: Option<Vec<u8>>, // None => zero-copy in ingester.ipc_buf()
 }
 
 #[derive(Debug)]
@@ -48,7 +46,7 @@ pub struct ClickHouseSink {
     target_schema: Option<SchemaRef>,
     active_epoch: Option<(String, u64, WriteMode)>,
     staged_batches: Vec<RecordBatch>,
-    prepared_batches: Option<(u64, Vec<RecordBatch>)>,
+    prepared_chunks: Option<(u64, Vec<PreparedChunk>)>,
     row_seq: u64,
     ingester: ClickHouseStreamIngester,
 }
@@ -59,7 +57,7 @@ impl ClickHouseSink {
             client, table_id, pk_columns, engine, order_by: Vec::new(),
             non_replicated_dedup_window: 1_000, drop_policy: DropColumnPolicy::KeepNullable,
             target_schema: None, active_epoch: None, staged_batches: Vec::new(),
-            prepared_batches: None, row_seq: 1,
+            prepared_chunks: None, row_seq: 1,
             ingester: ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig::default()),
         }
     }
@@ -72,15 +70,10 @@ impl ClickHouseSink {
     fn sink_caps(&self) -> SinkCapabilities {
         let ordered = self.engine.is_ordered_changelog();
         SinkCapabilities {
-            commit_guarantee: CommitGuarantee::IdempotentReplay,
-            accepts_ordered_op_stream: ordered,
-            supports_upsert: ordered,
-            supports_delete_by_key: ordered,
-            supports_exact_keyless_delete: false,
-            supports_partial_column_update: false,
-            supports_partition_overwrite: false,
-            supports_online_ddl: true,
-            case_sensitive_identifiers: true,
+            commit_guarantee: CommitGuarantee::IdempotentReplay, accepts_ordered_op_stream: ordered,
+            supports_upsert: ordered, supports_delete_by_key: ordered, supports_exact_keyless_delete: false,
+            supports_partial_column_update: false, supports_partition_overwrite: false,
+            supports_online_ddl: true, case_sensitive_identifiers: true,
         }
     }
 
@@ -94,25 +87,13 @@ impl ClickHouseSink {
         out
     }
 
-    /// Direct Zero-HashMap DBSP Z-set `+1 / -1` -> ClickHouse `CollapsingMergeTree` /
-    /// `VersionedCollapsingMergeTree` / `ReplacingMergeTree` columnar transform!
-    fn lower_ordered_changelog(
-        &mut self,
-        cb: &ChangelogBatch,
-        epoch_id: u64,
-    ) -> Result<Option<RecordBatch>, LakehouseError> {
+    fn lower_ordered_changelog(&mut self, cb: &ChangelogBatch, epoch_id: u64) -> Result<Option<RecordBatch>, LakehouseError> {
         let src = &cb.batch.payload;
         let nrows = src.num_rows();
-        if nrows == 0 {
-            return Ok(None);
-        }
-
+        if nrows == 0 { return Ok(None); }
         let op_col_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
         let op_arr = op_col_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-        let mut keep_idx: Vec<u32> = Vec::with_capacity(nrows);
-        let mut signs: Vec<i8> = Vec::with_capacity(nrows);
-        let mut is_del_flags: Vec<u8> = Vec::with_capacity(nrows);
-
+        let (mut keep_idx, mut signs, mut is_del_flags) = (Vec::with_capacity(nrows), Vec::with_capacity(nrows), Vec::with_capacity(nrows));
         for r in 0..nrows {
             if !cb.batch.is_row_valid(r) { continue; }
             let z_sign: i8 = if let Some(ref zw) = cb.batch.z_weights {
@@ -140,91 +121,47 @@ impl ClickHouseSink {
         }
         if keep_idx.is_empty() { return Ok(None); }
         let base_src = match op_col_idx {
-            Some(drop_i) => {
-                let keep_cols: Vec<usize> = (0..src.num_columns()).filter(|&i| i != drop_i).collect();
-                src.project(&keep_cols)?
-            }
+            Some(drop_i) => src.project(&(0..src.num_columns()).filter(|&i| i != drop_i).collect::<Vec<_>>())?,
             None => src.clone(),
         };
-        let filtered = if keep_idx.len() == nrows {
-            base_src
-        } else {
-            take_record_batch(&base_src, &UInt32Array::from(keep_idx))?
-        };
-        let n = filtered.num_rows();
-        match self.engine.clone() {
-            ClickHouseEngine::MergeTree => Ok(Some(filtered)),
-            ClickHouseEngine::CollapsingMergeTree { sign_column } => {
-                append_columns(&filtered, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))])
-                    .map(Some)
-            }
-            ClickHouseEngine::VersionedCollapsingMergeTree { sign_column, version_column } => {
-                self.apply_versioned_collapsing(&filtered, epoch_id, sign_column, version_column, signs)
-            }
-            ClickHouseEngine::ReplacingMergeTree { version_column, is_deleted_column } => {
-                let vers = self.next_version_slice(epoch_id, n);
-                append_columns(
-                    &filtered,
-                    vec![
-                        (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-                        (is_deleted_column, DataType::UInt8, Arc::new(UInt8Array::from(is_del_flags))),
-                    ],
-                )
-                .map(Some)
-            }
-        }
+        let filtered = if keep_idx.len() == nrows { base_src } else { take_record_batch(&base_src, &UInt32Array::from(keep_idx))? };
+        self.attach_engine_columns(&filtered, epoch_id, signs, Some(is_del_flags))
     }
 
-    fn wrap_positive_or_delete_batch(
-        &mut self,
-        batch: &RecordBatch,
-        epoch_id: u64,
-        is_delete: bool,
-    ) -> Result<Option<RecordBatch>, LakehouseError> {
+    fn wrap_positive_or_delete_batch(&mut self, batch: &RecordBatch, epoch_id: u64, is_delete: bool) -> Result<Option<RecordBatch>, LakehouseError> {
         let n = batch.num_rows();
-        if n == 0 {
-            return Ok(None);
-        }
+        if n == 0 { return Ok(None); }
         let sign_val = if is_delete { -1i8 } else { 1i8 };
+        self.attach_engine_columns(batch, epoch_id, vec![sign_val; n], Some(vec![u8::from(is_delete); n]))
+    }
+
+    fn attach_engine_columns(
+        &mut self, batch: &RecordBatch, epoch_id: u64, signs: Vec<i8>, is_del_flags: Option<Vec<u8>>,
+    ) -> Result<Option<RecordBatch>, LakehouseError> {
         match self.engine.clone() {
             ClickHouseEngine::MergeTree => Ok(Some(batch.clone())),
-            ClickHouseEngine::CollapsingMergeTree { sign_column } => append_columns(
-                batch,
-                vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(vec![sign_val; n])))],
-            )
-            .map(Some),
+            ClickHouseEngine::CollapsingMergeTree { sign_column } => {
+                append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some)
+            }
             ClickHouseEngine::VersionedCollapsingMergeTree { sign_column, version_column } => {
-                self.apply_versioned_collapsing(batch, epoch_id, sign_column, version_column, vec![sign_val; n])
+                self.apply_versioned_collapsing(batch, epoch_id, sign_column, version_column, signs)
             }
             ClickHouseEngine::ReplacingMergeTree { version_column, is_deleted_column } => {
-                let vers = self.next_version_slice(epoch_id, n);
-                let del_v = u8::from(is_delete);
-                append_columns(
-                    batch,
-                    vec![
-                        (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-                        (is_deleted_column, DataType::UInt8, Arc::new(UInt8Array::from(vec![del_v; n]))),
-                    ],
-                )
-                .map(Some)
+                let vers = self.next_version_slice(epoch_id, batch.num_rows());
+                let del = is_del_flags.unwrap_or_else(|| vec![0; batch.num_rows()]);
+                append_columns(batch, vec![
+                    (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
+                    (is_deleted_column, DataType::UInt8, Arc::new(UInt8Array::from(del))),
+                ]).map(Some)
             }
         }
     }
 
     fn apply_versioned_collapsing(
-        &mut self,
-        batch: &RecordBatch,
-        epoch_id: u64,
-        sign_column: String,
-        version_column: String,
-        signs: Vec<i8>,
+        &mut self, batch: &RecordBatch, epoch_id: u64, sign_column: String, version_column: String, signs: Vec<i8>,
     ) -> Result<Option<RecordBatch>, LakehouseError> {
         if batch.schema().index_of(&version_column).is_ok() {
-            return append_columns(
-                batch,
-                vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))],
-            )
-            .map(Some);
+            return append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some);
         }
         if signs.iter().any(|&s| s < 0) {
             return Err(LakehouseError::InvalidInput(format!(
@@ -232,21 +169,72 @@ impl ClickHouseSink {
             )));
         }
         let vers = self.next_version_slice(epoch_id, batch.num_rows());
-        append_columns(
-            batch,
-            vec![
-                (sign_column, DataType::Int8, Arc::new(Int8Array::from(signs))),
-                (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-            ],
-        )
-        .map(Some)
+        append_columns(batch, vec![
+            (sign_column, DataType::Int8, Arc::new(Int8Array::from(signs))),
+            (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
+        ]).map(Some)
+    }
+
+    fn prepare_chunks(&mut self, batches: &[RecordBatch]) -> Result<Vec<PreparedChunk>, LakehouseError> {
+        let cfg = self.ingester.config().clone();
+        let (max_rows, max_bytes) = (cfg.target_batch_rows.max(1), cfg.target_batch_bytes.max(1));
+        let mut chunks = Vec::new();
+        let mut start = 0usize;
+        while start < batches.len() {
+            if batches[start].num_rows() == 0 { start += 1; continue; }
+            let anchor = batches[start].schema();
+            let (mut rows, mut bytes) = (batches[start].num_rows(), batches[start].get_array_memory_size());
+            let mut end = start + 1;
+            while end < batches.len() {
+                let next = &batches[end];
+                if next.num_rows() == 0 { end += 1; continue; }
+                if !same_wire_schema(anchor.as_ref(), next.schema().as_ref()) { break; }
+                let (nr, nb) = (next.num_rows(), next.get_array_memory_size());
+                if rows.saturating_add(nr) > max_rows || bytes.saturating_add(nb) > max_bytes { break; }
+                rows += nr;
+                bytes += nb;
+                end += 1;
+            }
+            let (wire_schema, encoded_rows) = match self.ingester.encode_batches_into_buf(&batches[start..end]) {
+                Ok(v) => v,
+                Err(e) => { self.ingester.reset_buf(); return Err(e); }
+            };
+            let has_more = batches[end..].iter().any(|b| b.num_rows() > 0);
+            if encoded_rows > 0 {
+                let query = build_insert_arrow_stream_sql(&self.table_id.namespace, &self.table_id.name, wire_schema.as_ref());
+                let body = if has_more { Some(self.ingester.ipc_buf().to_vec()) } else { None };
+                if has_more { self.ingester.reset_buf(); }
+                chunks.push(PreparedChunk { query, rows: encoded_rows as u64, body });
+            } else {
+                self.ingester.reset_buf();
+            }
+            start = end;
+        }
+        Ok(chunks)
     }
 }
 
-fn append_columns(
-    base: &RecordBatch,
-    extras: Vec<(String, DataType, ArrayRef)>,
-) -> Result<RecordBatch, LakehouseError> {
+fn same_wire_schema(a: &Schema, b: &Schema) -> bool {
+    fn norm(dt: &DataType) -> &DataType {
+        match dt {
+            DataType::Utf8View | DataType::LargeUtf8 => &DataType::Utf8,
+            DataType::BinaryView | DataType::LargeBinary => &DataType::Binary,
+            other => other,
+        }
+    }
+    let (af, bf) = (a.fields(), b.fields());
+    af.len() == bf.len()
+        && af.iter().zip(bf.iter()).all(|(x, y)| {
+            x.name() == y.name() && x.is_nullable() == y.is_nullable() && norm(x.data_type()) == norm(y.data_type())
+        })
+}
+
+fn build_insert_arrow_stream_sql(database: &str, table: &str, schema: &Schema) -> String {
+    let cols_sql = schema.fields().iter().map(|f| format!("`{}`", f.name().replace('`', "``"))).collect::<Vec<_>>().join(", ");
+    format!("INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream", database.replace('`', "``"), table.replace('`', "``"))
+}
+
+fn append_columns(base: &RecordBatch, extras: Vec<(String, DataType, ArrayRef)>) -> Result<RecordBatch, LakehouseError> {
     let mut fields: Vec<Arc<Field>> = base.schema().fields().iter().cloned().collect();
     let mut cols: Vec<ArrayRef> = base.columns().to_vec();
     for (name, dt, arr) in extras {
@@ -271,9 +259,7 @@ impl SinkSchemaAdmin for ClickHouseSink {
         };
         if table == &self.table_id {
             self.target_schema = Some(Arc::clone(&info.schema));
-            if self.pk_columns.is_empty() {
-                self.pk_columns = info.pk_columns.clone();
-            }
+            if self.pk_columns.is_empty() { self.pk_columns = info.pk_columns.clone(); }
         }
         Ok(Some(table_info_to_spec(&info)))
     }
@@ -299,9 +285,7 @@ impl SinkSchemaAdmin for ClickHouseSink {
                 let stmts = render_clickhouse_alter_table_sql(
                     &table.namespace, &table.name, self.target_schema.as_deref(), actions,
                 )?;
-                for sql in &stmts {
-                    self.client.execute(sql)?;
-                }
+                for sql in &stmts { self.client.execute(sql)?; }
                 self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), actions));
                 Ok(())
             }
@@ -315,9 +299,7 @@ impl TransactionalTableSink for ClickHouseSink {
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
-        self.staged_batches.clear();
-        self.prepared_batches = None;
-        self.row_seq = 1;
+        self.staged_batches.clear(); self.prepared_chunks = None; self.ingester.reset_buf(); self.row_seq = 1;
         Ok(())
     }
 
@@ -328,9 +310,7 @@ impl TransactionalTableSink for ClickHouseSink {
         let eid = *epoch_id;
         let built = match op {
             SinkWriteOp::OrderedChangelog(cb) => self.lower_ordered_changelog(cb, eid)?,
-            SinkWriteOp::Append(b) | SinkWriteOp::Upsert { batch: b, .. } => {
-                self.wrap_positive_or_delete_batch(b, eid, false)?
-            }
+            SinkWriteOp::Append(b) | SinkWriteOp::Upsert { batch: b, .. } => self.wrap_positive_or_delete_batch(b, eid, false)?,
             SinkWriteOp::DeleteByKey(k) => self.wrap_positive_or_delete_batch(k, eid, true)?,
             _ => return Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for ClickHouse".into())),
         };
@@ -344,17 +324,19 @@ impl TransactionalTableSink for ClickHouseSink {
         let mode = self.active_epoch.as_ref().map(|(_, _, m)| m.clone()).unwrap_or(WriteMode::Append);
         let batches = std::mem::take(&mut self.staged_batches);
         let trunc = mode == WriteMode::OverwriteTable;
-        let noop = batches.is_empty() && !trunc;
-        self.prepared_batches = Some((epoch_id, batches));
-        let payload = ClickHousePreparedPayload {
-            txn_label: txn_label.to_string(),
-            epoch_id,
-            noop,
-            truncate_before_insert: trunc,
+        let chunks = if batches.is_empty() {
+            self.ingester.reset_buf();
+            Vec::new()
+        } else {
+            self.prepare_chunks(&batches)?
         };
-        Ok(PreparedToken(
-            serde_json::to_vec(&payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
-        ))
+        drop(batches);
+        let noop = chunks.is_empty() && !trunc;
+        self.prepared_chunks = Some((epoch_id, chunks));
+        let payload = ClickHousePreparedPayload {
+            txn_label: txn_label.to_string(), epoch_id, noop, truncate_before_insert: trunc,
+        };
+        Ok(PreparedToken(serde_json::to_vec(&payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?))
     }
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
@@ -362,7 +344,8 @@ impl TransactionalTableSink for ClickHouseSink {
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         self.active_epoch = None;
         if p.noop {
-            self.prepared_batches = None;
+            self.prepared_chunks = None;
+            self.ingester.reset_buf();
             return Ok(SinkReceipt {
                 sink_kind: "clickhouse", epoch_or_version: p.epoch_id,
                 physical_rows_written: 0, skipped_duplicate: false,
@@ -376,25 +359,208 @@ impl TransactionalTableSink for ClickHouseSink {
             );
             self.client.execute(&sql)?;
         }
-        let (_, batches) = self.prepared_batches.take().ok_or_else(|| {
-            ConnectorError::Transport("ClickHouse staged batches missing; replay epoch".into())
+        let (_, chunks) = self.prepared_chunks.take().filter(|(eid, _)| *eid == p.epoch_id).ok_or_else(|| {
+            ConnectorError::Transport("ClickHouse prepared chunks missing; replay epoch".into())
         })?;
-        let total_rows = self.ingester.ingest_batches(
-            &mut self.client,
-            &self.table_id.namespace,
-            &self.table_id.name,
-            &batches,
-            Some(&p.txn_label),
-        )?;
+        let mut total_rows = 0u64;
+        let mut send_err = None;
+        for (idx, chunk) in chunks.into_iter().enumerate() {
+            let suffixed = (idx > 0).then(|| format!("{}_s{idx}", p.txn_label));
+            let tok = suffixed.as_deref().unwrap_or(p.txn_label.as_str());
+            let params = [
+                ("query", chunk.query.as_str()),
+                ("insert_deduplicate", "1"),
+                ("insert_deduplication_token", tok),
+            ];
+            let body = chunk.body.as_deref().unwrap_or_else(|| self.ingester.ipc_buf());
+            match self.client.post_with_failover(&params, "application/octet-stream", body) {
+                Ok(_) => total_rows += chunk.rows,
+                Err(e) => { send_err = Some(e); break; }
+            }
+        }
+        self.ingester.reset_buf();
+        if let Some(e) = send_err { return Err(e.into()); }
         Ok(SinkReceipt {
-            sink_kind: "clickhouse",
-            epoch_or_version: p.epoch_id,
-            physical_rows_written: total_rows,
-            skipped_duplicate: false,
+            sink_kind: "clickhouse", epoch_or_version: p.epoch_id,
+            physical_rows_written: total_rows, skipped_duplicate: false,
         })
     }
 
     fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
-        self.active_epoch = None; self.staged_batches.clear(); self.prepared_batches = None; Ok(())
+        self.active_epoch = None; self.staged_batches.clear(); self.prepared_chunks = None; self.ingester.reset_buf(); Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Cursor, Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_ipc::reader::StreamReader;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::{SinkWriteOp, TableId, TransactionalTableSink, WriteMode};
+
+    use super::*;
+    use crate::clickhouse::ClickHouseClientConfig;
+
+    fn make_batch(start_id: i64, rows: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let ids: Vec<i64> = (start_id..start_id + rows as i64).collect();
+        let names: Vec<String> = (0..rows).map(|i| format!("v_{}", start_id + i as i64)).collect();
+        RecordBatch::try_new(schema, vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(names)),
+        ]).expect("batch")
+    }
+
+    fn spawn_mock_ch(expected_reqs: usize) -> (String, thread::JoinHandle<Vec<(String, usize)>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::with_capacity(expected_reqs);
+            for _ in 0..expected_reqs {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = stream.read(&mut buf).expect("read hdr");
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.expect("hdr end");
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let req_line = hdr.lines().next().unwrap_or("").to_string();
+                let clen: usize = hdr.lines().find_map(|l| {
+                    l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                }).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = stream.read(&mut buf).expect("read body");
+                    assert!(n > 0);
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = &raw[end..end + clen];
+                let rows: usize = StreamReader::try_new(Cursor::new(body), None)
+                    .expect("arrow ipc")
+                    .map(|r| r.expect("batch").num_rows())
+                    .sum();
+                seen.push((req_line, rows));
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("resp");
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn make_sink(endpoint: String) -> ClickHouseSink {
+        let client = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![endpoint], "default")).expect("client");
+        ClickHouseSink::new(client, TableId::new("analytics", "events"), vec!["id".into()], ClickHouseEngine::MergeTree)
+    }
+
+    #[test]
+    fn prepare_encodes_and_frees_staged_batches_with_zero_copy_single_chunk() {
+        let (ep, server) = spawn_mock_ch(2);
+        let mut sink = make_sink(ep);
+        sink.ingester = ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig {
+            target_batch_rows: 1024,
+            target_batch_bytes: 1024 * 1024,
+            initial_ipc_buf_bytes: 4096,
+            max_retained_ipc_buf_bytes: 8192,
+        });
+
+        // Epoch 1: single chunk stays zero-copy in ingester.ipc_buf() and releases staged_batches.
+        sink.begin_epoch("ep_1", 1, WriteMode::Append).expect("begin1");
+        sink.write_op(SinkWriteOp::Append(&make_batch(1, 5))).expect("write1");
+        assert_eq!(sink.staged_batches.len(), 1);
+        assert!(sink.ingester.ipc_buf().is_empty());
+
+        let tok1 = sink.prepare_epoch("ep_1", 1).expect("prepare1");
+        assert!(sink.staged_batches.is_empty(), "staged RecordBatch memory must be freed in prepare_epoch");
+        assert!(!sink.ingester.ipc_buf().is_empty(), "ArrowStream must be encoded during prepare_epoch");
+        let ptr1 = sink.ingester.ipc_buf().as_ptr();
+        let cap1 = sink.ingester.ipc_buf_capacity();
+        let (_, chunks1) = sink.prepared_chunks.as_ref().expect("prepared1");
+        assert_eq!(chunks1.len(), 1);
+        assert!(chunks1[0].body.is_none(), "single chunk must stay zero-copy in ipc_buf");
+
+        let r1 = sink.commit_epoch(&tok1).expect("commit1");
+        assert_eq!(r1.physical_rows_written, 5);
+        assert!(sink.prepared_chunks.is_none());
+        assert!(sink.ingester.ipc_buf().is_empty());
+
+        // Epoch 2: verify ipc_buf allocation is reused across epochs.
+        sink.begin_epoch("ep_2", 2, WriteMode::Append).expect("begin2");
+        sink.write_op(SinkWriteOp::Append(&make_batch(10, 4))).expect("write2");
+        let tok2 = sink.prepare_epoch("ep_2", 2).expect("prepare2");
+        assert_eq!(sink.ingester.ipc_buf().as_ptr(), ptr1, "ipc_buf must be reused without reallocation");
+        assert_eq!(sink.ingester.ipc_buf_capacity(), cap1);
+        let r2 = sink.commit_epoch(&tok2).expect("commit2");
+        assert_eq!(r2.physical_rows_written, 4);
+
+        let seen = server.join().expect("server");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1, 5);
+        assert!(seen[0].0.contains("insert_deduplicate=1"));
+        assert!(seen[0].0.contains("insert_deduplication_token=ep_1"));
+        assert_eq!(seen[1].1, 4);
+        assert!(seen[1].0.contains("insert_deduplication_token=ep_2"));
+    }
+
+    #[test]
+    fn prepare_multi_chunk_splits_budget_and_preserves_dedup_tokens() {
+        let (ep, server) = spawn_mock_ch(2);
+        let mut sink = make_sink(ep);
+        sink.ingester = ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig {
+            target_batch_rows: 4,
+            target_batch_bytes: 1024 * 1024,
+            initial_ipc_buf_bytes: 2048,
+            max_retained_ipc_buf_bytes: 4096,
+        });
+
+        sink.begin_epoch("multi_7", 7, WriteMode::Append).expect("begin");
+        sink.write_op(SinkWriteOp::Append(&make_batch(1, 3))).expect("w1");
+        sink.write_op(SinkWriteOp::Append(&make_batch(4, 1))).expect("w2");
+        sink.write_op(SinkWriteOp::Append(&make_batch(5, 3))).expect("w3");
+
+        let tok = sink.prepare_epoch("multi_7", 7).expect("prepare");
+        assert!(sink.staged_batches.is_empty());
+        let (_, chunks) = sink.prepared_chunks.as_ref().expect("prepared");
+        assert_eq!(chunks.len(), 2);
+        assert!(chunks[0].body.is_some());
+        assert!(chunks[1].body.is_none());
+
+        let receipt = sink.commit_epoch(&tok).expect("commit");
+        assert_eq!(receipt.physical_rows_written, 7);
+        assert!(sink.ingester.ipc_buf().is_empty());
+
+        let seen = server.join().expect("server");
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].1, 4);
+        assert!(seen[0].0.contains("insert_deduplication_token=multi_7"));
+        assert_eq!(seen[1].1, 3);
+        assert!(seen[1].0.contains("insert_deduplication_token=multi_7_s1"));
+    }
+
+    #[test]
+    fn abort_by_label_clears_prepared_chunks_and_resets_buf() {
+        let mut sink = make_sink("http://127.0.0.1:1".into());
+        sink.begin_epoch("abort_9", 9, WriteMode::Append).expect("begin");
+        sink.write_op(SinkWriteOp::Append(&make_batch(1, 3))).expect("write");
+        let tok = sink.prepare_epoch("abort_9", 9).expect("prepare");
+        assert!(sink.prepared_chunks.is_some());
+        assert!(!sink.ingester.ipc_buf().is_empty());
+
+        sink.abort_by_label("abort_9", Some(&tok)).expect("abort");
+        assert!(sink.active_epoch.is_none());
+        assert!(sink.staged_batches.is_empty());
+        assert!(sink.prepared_chunks.is_none());
+        assert!(sink.ingester.ipc_buf().is_empty());
     }
 }

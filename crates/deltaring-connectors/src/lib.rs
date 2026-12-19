@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_crypto;
+pub mod cdc_buffered;
 #[cfg(feature = "olap")]
 pub mod clickhouse;
 pub mod doctor;
@@ -39,6 +40,7 @@ pub mod olap;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 
+pub use cdc_buffered::{BufferedCdcStream, DEFAULT_CDC_BUFFER_CAPACITY};
 pub use doctor::run_doctor_checks;
 pub use error::LakehouseError;
 pub use factory::{open_batch_source, open_cdc_stream, open_table_sink, validate_cdc_table_add};

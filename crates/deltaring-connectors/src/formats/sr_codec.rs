@@ -206,17 +206,17 @@ impl StreamFormatCodec for SchemaRegistryCodec {
             }
             return b.finish(pid, tid, eid, max_ts, None, Some(kinds));
         }
-        if has_proto && !has_avro && !has_json && !multi_proto {
+        if let Some(proto_codec) = uniq_proto.filter(|_| has_proto && !has_avro && !has_json && !multi_proto) {
             let slices: Vec<(&[u8], i64)> = plans.iter().map(|p| match p {
                 RowPlan::Proto(_, pl, ts) => (*pl, *ts), RowPlan::Dlq(ts) => (&[0x00u8][..], *ts), _ => unreachable!(),
             }).collect();
-            return uniq_proto.unwrap().decode_batch(&slices, &eff, pid, tid, eid);
+            return proto_codec.decode_batch(&slices, &eff, pid, tid, eid);
         }
-        if has_json && !has_avro && !has_proto && !multi_json {
+        if let Some(is_cdc) = uniq_cdc.filter(|_| has_json && !has_avro && !has_proto && !multi_json) {
             let slices: Vec<(&[u8], i64)> = plans.iter().map(|p| match p {
                 RowPlan::Json(_, pl, ts) => (*pl, *ts), RowPlan::Dlq(ts) => (&[0xFFu8][..], *ts), _ => unreachable!(),
             }).collect();
-            return if uniq_cdc.unwrap() { CdcJsonCodec::default().decode_batch(&slices, &eff, pid, tid, eid) }
+            return if is_cdc { CdcJsonCodec::default().decode_batch(&slices, &eff, pid, tid, eid) }
                 else { JsonlCodec.decode_batch(&slices, &eff, pid, tid, eid) };
         }
         let mut parts = Vec::with_capacity(plans.len());
@@ -285,8 +285,10 @@ fn compile_registered(reg: &RegisteredSchema, cfg_ty: SchemaRegistryType, rec: O
 fn parse_json_schema(raw: &str) -> Result<(SchemaRef, bool), ConnectorError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| inv(format!("invalid JSON Schema: {e}")))?;
     let props = v.get("properties").and_then(Value::as_object).ok_or_else(|| inv("JSON Schema missing 'properties'"))?;
-    let is_cdc = props.contains_key("op") && props.contains_key("before") && props.get("after").and_then(|a| a.get("properties")).is_some();
-    let (tprops, req_src) = if is_cdc { let a = props.get("after").unwrap(); (a.get("properties").and_then(Value::as_object).unwrap(), a) } else { (props, &v) };
+    let after_cdc = if props.contains_key("op") && props.contains_key("before") {
+        props.get("after").and_then(|a| a.get("properties").and_then(Value::as_object).map(|p| (p, a)))
+    } else { None };
+    let (is_cdc, tprops, req_src) = match after_cdc { Some((p, a)) => (true, p, a), None => (false, props, &v) };
     let req: HashSet<&str> = req_src.get("required").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
     let fields: Vec<Field> = tprops.iter().map(|(name, prop)| {
         let (mut prim, mut nul) = ("string", false);

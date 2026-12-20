@@ -62,15 +62,10 @@ pub fn open_batch_source(
     cfg: &SourceConfig,
     pipeline_id: u32,
 ) -> Result<Box<dyn ManagedBatchSource>, ConnectorError> {
-    if let Some(src) = crate::factory_m2::open_m2_batch_source(cfg, pipeline_id)? {
-        return Ok(src);
-    }
-    if let Some(src) = crate::factory_m3::open_m3_batch_source(cfg)? {
-        return Ok(src);
-    }
-    if let Some(src) = crate::factory_m4::open_m4_batch_source(cfg, pipeline_id)? {
-        return Ok(src);
-    }
+    if let Some(src) = crate::factory_m2::open_m2_batch_source(cfg, pipeline_id)? { return Ok(src); }
+    if let Some(src) = crate::factory_m3::open_m3_batch_source(cfg)? { return Ok(src); }
+    if let Some(src) = crate::factory_m4::open_m4_batch_source(cfg, pipeline_id)? { return Ok(src); }
+    if let Some(src) = crate::factory_m5::open_m5_batch_source(cfg, pipeline_id)? { return Ok(src); }
     match cfg {
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
@@ -128,18 +123,7 @@ pub fn open_batch_source(
         SourceConfig::Kafka { .. } => Err(ConnectorError::InvalidInput(
             "Kafka source requested but feature 'kafka' is disabled in this build".into(),
         )),
-        SourceConfig::IcebergRest(_)
-        | SourceConfig::Files(_)
-        | SourceConfig::Starrocks(_)
-        | SourceConfig::Doris(_)
-        | SourceConfig::Clickhouse(_)
-        | SourceConfig::Oracle(_)
-        | SourceConfig::Mssql(_)
-        | SourceConfig::Mongodb(_)
-        | SourceConfig::Sidecar(_)
-        | SourceConfig::Elasticsearch(_)
-        | SourceConfig::Redis(_)
-        | SourceConfig::Nats(_) => unreachable!("handled by factory_m2/factory_m3/factory_m4"),
+        _ => unreachable!("handled by factory_m2/factory_m3/factory_m4/factory_m5"),
     }
 }
 
@@ -152,12 +136,9 @@ pub fn open_cdc_stream(
     resume_cursor: Option<&OpaqueCursor>,
     poll_timeout: Duration,
 ) -> Result<Box<dyn MultiplexedCdcStream>, ConnectorError> {
-    if let Some(cdc) = crate::factory_m3::open_m3_cdc_stream(cfg, resume_cursor)? {
-        return Ok(cdc);
-    }
-    if let Some(cdc) = crate::factory_m4::open_m4_cdc_stream(cfg, pipeline_id, tables, resume_cursor, poll_timeout)? {
-        return Ok(cdc);
-    }
+    if let Some(cdc) = crate::factory_m3::open_m3_cdc_stream(cfg, resume_cursor)? { return Ok(cdc); }
+    if let Some(cdc) = crate::factory_m4::open_m4_cdc_stream(cfg, pipeline_id, tables, resume_cursor, poll_timeout)? { return Ok(cdc); }
+    if let Some(cdc) = crate::factory_m5::open_m5_cdc_stream(cfg)? { return Ok(cdc); }
     match cfg {
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
@@ -244,13 +225,7 @@ pub fn open_cdc_stream(
         SourceConfig::Kafka { .. } => Err(ConnectorError::InvalidInput(
             "Kafka CDC requested but feature 'kafka' is disabled in this build".into(),
         )),
-        SourceConfig::Oracle(_)
-        | SourceConfig::Mssql(_)
-        | SourceConfig::Mongodb(_)
-        | SourceConfig::Sidecar(_)
-        | SourceConfig::Elasticsearch(_)
-        | SourceConfig::Redis(_)
-        | SourceConfig::Nats(_) => unreachable!("handled by factory_m3/factory_m4"),
+        _ => unreachable!("handled by factory_m3/factory_m4/factory_m5"),
     }
 }
 
@@ -262,15 +237,10 @@ pub fn open_table_sink(
     pk_columns: &[String],
     pipeline_id: u32,
 ) -> Result<Box<dyn ManagedTableSink>, ConnectorError> {
-    if let Some(sink) = crate::factory_m2::open_m2_table_sink(cfg, target_table, pk_columns, pipeline_id)? {
-        return Ok(sink);
-    }
-    if let Some(sink) = crate::factory_m3::open_m3_table_sink(cfg, target_table, pk_columns)? {
-        return Ok(sink);
-    }
-    if let Some(sink) = crate::factory_m4::open_m4_table_sink(cfg, target_table, pk_columns, pipeline_id)? {
-        return Ok(sink);
-    }
+    if let Some(sink) = crate::factory_m2::open_m2_table_sink(cfg, target_table, pk_columns, pipeline_id)? { return Ok(sink); }
+    if let Some(sink) = crate::factory_m3::open_m3_table_sink(cfg, target_table, pk_columns)? { return Ok(sink); }
+    if let Some(sink) = crate::factory_m4::open_m4_table_sink(cfg, target_table, pk_columns, pipeline_id)? { return Ok(sink); }
+    if let Some(sink) = crate::factory_m5::open_m5_table_sink(cfg, target_table, pk_columns, pipeline_id)? { return Ok(sink); }
     let drop_policy = cfg.drop_policy();
     match cfg {
         #[cfg(feature = "postgres")]
@@ -333,19 +303,7 @@ pub fn open_table_sink(
         SinkConfig::Kafka { .. } => Err(ConnectorError::InvalidInput(
             "Kafka sink requested but feature 'kafka' is disabled in this build".into(),
         )),
-        SinkConfig::Iceberg { .. }
-        | SinkConfig::IcebergRest(_)
-        | SinkConfig::Files(_)
-        | SinkConfig::Clickhouse(_)
-        | SinkConfig::Oracle(_)
-        | SinkConfig::Mssql(_)
-        | SinkConfig::Mongodb(_)
-        | SinkConfig::Sidecar(_)
-        | SinkConfig::Elasticsearch(_)
-        | SinkConfig::Redis(_)
-        | SinkConfig::Nats(_) => {
-            unreachable!("handled by factory_m2/factory_m3/factory_m4")
-        }
+        _ => unreachable!("handled by factory_m2/factory_m3/factory_m4/factory_m5"),
     }
 }
 

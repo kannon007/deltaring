@@ -16,6 +16,10 @@ pub mod endpoints_m4_nats;
 pub mod endpoints_m4_redis;
 pub mod endpoints_m4_search;
 pub mod endpoints_m4_sr;
+pub mod endpoints_m5;
+pub mod endpoints_m5_bq;
+pub mod endpoints_m5_http;
+pub mod endpoints_m5_sf;
 pub mod env_expand;
 pub mod http_agent;
 pub mod kafka_spec;
@@ -57,6 +61,14 @@ pub use endpoints_m4_search::{SearchAuthMode, SearchSinkConfig, SearchSourceConf
 pub use endpoints_m4_sr::{
     SchemaRegistryAuthMode, SchemaRegistryConfig, SchemaRegistrySubjectStrategy, SchemaRegistryType,
 };
+pub use endpoints_m5_bq::{
+    BigQueryAuthMode, BigQueryLoadFormat, BigQuerySinkConfig, BigQuerySourceConfig,
+    BigQueryWriteStrategy,
+};
+pub use endpoints_m5_http::{
+    HttpSinkAuthMode, HttpSinkBodyFormat, HttpSinkConfig, HttpSinkMethod,
+};
+pub use endpoints_m5_sf::{SnowflakeLoadMode, SnowflakeSinkConfig, SnowflakeSourceConfig};
 pub use env_expand::{
     expand_env_in_value, parse_job_json_expanded, parse_job_yaml_expanded,
     parse_job_yaml_unexpanded, redact_secrets,

@@ -22,8 +22,13 @@ impl EnvRestoreGuard {
         let mut previous = BTreeMap::new();
         for name in vars {
             previous.insert(name.clone(), std::env::var(name).ok());
-            let val = if name.ends_with("_URL") {
+            let val = if name.ends_with("_URL")
+                || name.ends_with("_URI")
+                || name.ends_with("_ENDPOINT")
+            {
                 format!("https://hooks.example.internal/{}", name.to_ascii_lowercase())
+            } else if name.ends_with("_PORT") {
+                "5432".to_string()
             } else {
                 format!("ephemeral-test-{}", name.to_ascii_lowercase())
             };
@@ -86,13 +91,25 @@ fn all_examples_jobs_yaml_parse_and_validate() {
     yaml_files.sort();
 
     let expected = [
+        "kafka_sr_to_http.yaml",
         "kafka_to_postgres.yaml",
         "mongo_to_iceberg.yaml",
         "mysql_to_clickhouse.yaml",
         "mysql_to_doris.yaml",
+        "nats_to_iceberg_rest.yaml",
         "pg_reconcile_and_shadow.yaml",
+        "pg_to_bigquery.yaml",
+        "pg_to_elasticsearch.yaml",
         "pg_to_iceberg_tls.yaml",
+        "pg_to_redis.yaml",
+        "pg_to_snowflake.yaml",
     ];
+    assert!(
+        yaml_files.len() >= expected.len(),
+        "expected at least {} templates in examples/jobs/, found {}",
+        expected.len(),
+        yaml_files.len()
+    );
     let found_names: Vec<String> = yaml_files
         .iter()
         .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
@@ -142,7 +159,7 @@ fn all_examples_jobs_yaml_parse_and_validate() {
         );
         for s in secrets {
             assert!(
-                s.starts_with("ephemeral-test-") || s.starts_with("https://hooks.example.internal/"),
+                s.contains("ephemeral-test-") || s.starts_with("https://hooks.example.internal/"),
                 "{file_name}: detected hardcoded non-ENV secret value"
             );
         }

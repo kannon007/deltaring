@@ -25,6 +25,12 @@ use crate::job::endpoints_m4_nats::{NatsSinkConfig, NatsSourceConfig};
 use crate::job::endpoints_m4_redis::{RedisSinkConfig, RedisSourceConfig};
 use crate::job::endpoints_m4_search::{SearchSinkConfig, SearchSourceConfig};
 use crate::job::endpoints_m4_sr::SchemaRegistryConfig;
+use crate::job::endpoints_m5::{
+    drop_policy_m5, require_exact_once_m5, table_name_override_m5, target_table_m5,
+};
+use crate::job::endpoints_m5_bq::{BigQuerySinkConfig, BigQuerySourceConfig};
+use crate::job::endpoints_m5_http::HttpSinkConfig;
+use crate::job::endpoints_m5_sf::{SnowflakeSinkConfig, SnowflakeSourceConfig};
 use crate::job::kafka_spec::{
     d_kafka_client_id, d_kafka_fetch_max_bytes, d_kafka_fetch_max_wait_ms,
     d_kafka_metadata_refresh_ms, d_kafka_txn_timeout_ms, d_mysql_failover_attempts,
@@ -171,10 +177,11 @@ pub enum SourceConfig {
     Mssql(MssqlSourceConfig),
     Mongodb(MongoSourceConfig),
     Sidecar(SidecarSourceConfig),
-    #[serde(alias = "opensearch")]
-    Elasticsearch(SearchSourceConfig),
+    #[serde(alias = "opensearch")] Elasticsearch(SearchSourceConfig),
     Redis(RedisSourceConfig),
     Nats(NatsSourceConfig),
+    #[serde(rename = "bigquery")] BigQuery(BigQuerySourceConfig),
+    #[serde(rename = "snowflake")] Snowflake(SnowflakeSourceConfig),
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -307,15 +314,17 @@ pub enum SinkConfig {
     Mssql(MssqlSinkConfig),
     Mongodb(MongoSinkConfig),
     Sidecar(SidecarSinkConfig),
-    #[serde(alias = "opensearch")]
-    Elasticsearch(SearchSinkConfig),
+    #[serde(alias = "opensearch")] Elasticsearch(SearchSinkConfig),
     Redis(RedisSinkConfig),
     Nats(NatsSinkConfig),
+    #[serde(rename = "bigquery")] BigQuery(BigQuerySinkConfig),
+    #[serde(rename = "snowflake")] Snowflake(SnowflakeSinkConfig),
+    #[serde(rename = "http")] Http(HttpSinkConfig),
 }
 
 impl SinkConfig {
     pub fn drop_policy(&self) -> DropColumnPolicy {
-        if let Some(p) = drop_policy_m3(self).or_else(|| drop_policy_m4(self)) { return p; }
+        if let Some(p) = drop_policy_m3(self).or_else(|| drop_policy_m4(self)).or_else(|| drop_policy_m5(self)) { return p; }
         match self {
             Self::Postgres { drop_column_policy, .. } | Self::Mysql { drop_column_policy, .. }
             | Self::Iceberg { drop_column_policy, .. } | Self::Starrocks { drop_column_policy, .. }
@@ -323,12 +332,11 @@ impl SinkConfig {
             Self::IcebergRest(c) => c.drop_column_policy.into_policy(),
             Self::Files(c) => c.drop_column_policy.into_policy(),
             Self::Clickhouse(c) => c.drop_column_policy.into_policy(),
-            Self::Oracle(_) | Self::Mssql(_) | Self::Mongodb(_) | Self::Sidecar(_)
-            | Self::Elasticsearch(_) | Self::Redis(_) | Self::Nats(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
     pub fn require_exact_once(&self) -> bool {
-        if let Some(v) = require_exact_once_m3(self).or_else(|| require_exact_once_m4(self)) { return v; }
+        if let Some(v) = require_exact_once_m3(self).or_else(|| require_exact_once_m4(self)).or_else(|| require_exact_once_m5(self)) { return v; }
         match self {
             Self::Postgres { require_exact_once, .. } | Self::Mysql { require_exact_once, .. }
             | Self::Iceberg { require_exact_once, .. } | Self::Starrocks { require_exact_once, .. }
@@ -336,12 +344,17 @@ impl SinkConfig {
             Self::IcebergRest(c) => c.require_exact_once,
             Self::Files(c) => c.require_exact_once,
             Self::Clickhouse(c) => c.require_exact_once,
-            Self::Oracle(_) | Self::Mssql(_) | Self::Mongodb(_) | Self::Sidecar(_)
-            | Self::Elasticsearch(_) | Self::Redis(_) | Self::Nats(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
     pub fn target_table_for(&self, src: &TableId) -> TableId {
-        if let Some(t) = target_table_m2(self, src).or_else(|| target_table_m3(self, src)).or_else(|| target_table_m4(self, src)) { return t; }
+        if let Some(t) = target_table_m2(self, src)
+            .or_else(|| target_table_m3(self, src))
+            .or_else(|| target_table_m4(self, src))
+            .or_else(|| target_table_m5(self, src))
+        {
+            return t;
+        }
         match self {
             Self::Postgres { target_namespace, table_name, .. }
             | Self::Mysql { target_namespace, table_name, .. }
@@ -357,7 +370,7 @@ impl SinkConfig {
         }
     }
     pub fn table_name_override(&self) -> Option<&str> {
-        if let Some(ov) = table_name_override_m3(self).or_else(|| table_name_override_m4(self)) { return ov; }
+        if let Some(ov) = table_name_override_m3(self).or_else(|| table_name_override_m4(self)).or_else(|| table_name_override_m5(self)) { return ov; }
         match self {
             Self::Postgres { table_name, .. } | Self::Mysql { table_name, .. }
             | Self::Iceberg { table_name, .. } | Self::Starrocks { table_name, .. }
@@ -366,8 +379,7 @@ impl SinkConfig {
             Self::IcebergRest(c) => c.table_name.as_deref(),
             Self::Files(c) => c.table_name.as_deref(),
             Self::Clickhouse(c) => c.table_name.as_deref(),
-            Self::Oracle(_) | Self::Mssql(_) | Self::Mongodb(_) | Self::Sidecar(_)
-            | Self::Elasticsearch(_) | Self::Redis(_) | Self::Nats(_) => unreachable!(),
+            _ => unreachable!(),
         }
     }
 }

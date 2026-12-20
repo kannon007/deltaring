@@ -1,0 +1,264 @@
+//! Snowflake Partition-Streaming & Watermark Incremental Source (`snowflake::source`).
+//!
+//! - `FullSnapshot`: executes `SELECT ... FROM tbl` ONCE via SQL REST API v2 and enumerates all
+//!   returned `partition=0..N` splits (`StatementPartition { handle, partition_idx, total_partitions }`)
+//!   with zero double-scanning (partition 0 served directly from initial 200 payload).
+//! - `IncrementalBatch`: watermark cursor (`WHERE "wm" > ... [AND "wm" <= ...] ORDER BY "wm"`)
+//!   persisted in [`OpaqueCursor`].
+//! - Reconcile readback (`from_sink_config`) + `1-bit dlq_mask` on malformed cells.
+
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, SchemaRef};
+use deltaring_connector::{
+    ConnectorError, NamespaceFilter, OpaqueCursor, SnowflakeSinkConfig, SnowflakeSourceConfig,
+    SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc, SplitEnumerator, SplitReader,
+    TableId, TableSpec,
+};
+use deltaring_core::DeltaBatch;
+use serde::{Deserialize, Serialize};
+
+use crate::snowflake::client::SnowflakeClient;
+use crate::snowflake::sql::{
+    build_inspect_columns_sql, decode_sf_rows_to_delta_batch, escape_sql_string,
+    format_arrow_sql_literal, format_watermark_sql_literal, parse_info_schema_columns,
+    qualify_table, quote_snowflake_ident,
+};
+
+/// Monotonic watermark cursor stored inside [`OpaqueCursor`] for `IncrementalBatch`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnowflakeWatermarkCursor {
+    pub value: String,
+}
+
+/// Result-partition split descriptor referencing a single Snowflake statement handle & partition index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatementPartition {
+    pub handle: String,
+    pub partition_idx: usize,
+    pub total_partitions: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct SnowflakeSplitCursorState {
+    handle: String, next_partition: usize, total_partitions: usize, exhausted: bool,
+}
+
+/// Pure Safe-Rust Snowflake SQL REST API v2 partition-streaming & incremental batch source.
+pub struct SnowflakeSource {
+    client: SnowflakeClient, database: String, schema: String, configured_table: Option<String>,
+    reconcile_override: Option<(TableId, String)>, pk_columns: Vec<String>, watermark_column: Option<String>,
+    pipeline_id: u32, cached_schema: Option<(TableId, SchemaRef)>,
+    incremental_since: Option<SnowflakeWatermarkCursor>, incremental_until: Option<SnowflakeWatermarkCursor>,
+    cached_part0: Option<(String, Vec<Vec<Option<String>>>)>,
+}
+
+impl SnowflakeSource {
+    pub fn from_config(cfg: &SnowflakeSourceConfig, pipeline_id: u32) -> Result<Self, ConnectorError> {
+        cfg.validate(false)?;
+        let client = SnowflakeClient::from_source_config(cfg)?;
+        let clean = |o: Option<&str>| o.map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+        Ok(Self {
+            client, database: cfg.database.trim().to_string(), schema: cfg.schema.trim().to_string(),
+            configured_table: clean(cfg.table.as_deref()), reconcile_override: None,
+            pk_columns: cfg.pk_columns.clone(), watermark_column: clean(cfg.watermark_column.as_deref()),
+            pipeline_id, cached_schema: None, incremental_since: None, incremental_until: None, cached_part0: None,
+        })
+    }
+
+    pub fn from_sink_config(
+        cfg: &SnowflakeSinkConfig, target: &TableId, pk_columns: &[String], pipeline_id: u32,
+    ) -> Result<Self, ConnectorError> {
+        cfg.validate()?;
+        let client = SnowflakeClient::from_sink_config(cfg)?;
+        let sf_table = cfg.table_name.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            .map(String::from).unwrap_or_else(|| target.name.clone());
+        Ok(Self {
+            client, database: cfg.database.trim().to_string(), schema: cfg.schema.trim().to_string(),
+            configured_table: Some(sf_table.clone()), reconcile_override: Some((target.clone(), sf_table)),
+            pk_columns: pk_columns.to_vec(), watermark_column: None, pipeline_id,
+            cached_schema: None, incremental_since: None, incremental_until: None, cached_part0: None,
+        })
+    }
+
+    pub fn client(&self) -> &SnowflakeClient { &self.client }
+
+    fn resolve_target<'a>(&'a self, table: &'a TableId) -> (&'a str, &'a str, &'a str) {
+        if let Some((ref expected_id, ref sf_tbl)) = self.reconcile_override {
+            if table == expected_id || table.name == *sf_tbl {
+                return (&self.database, &self.schema, sf_tbl.as_str());
+            }
+        }
+        let db = table.catalog.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.database);
+        let sch = if table.namespace.is_empty() { &self.schema } else { &table.namespace };
+        let tbl = if table.name.is_empty() { self.configured_table.as_deref().unwrap_or("") } else { &table.name };
+        (db, sch, tbl)
+    }
+
+    fn resolve_wm_type(&self, schema: &SchemaRef, wm: &str) -> DataType {
+        schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(wm))
+            .map(|f| f.data_type().clone()).unwrap_or(DataType::Utf8View)
+    }
+}
+
+fn encode_opt_wm(c: Option<&SnowflakeWatermarkCursor>) -> Result<Option<OpaqueCursor>, ConnectorError> {
+    c.map(|v| serde_json::to_vec(v).map(OpaqueCursor::opaque_token).map_err(|e| ConnectorError::Protocol(e.to_string()))).transpose()
+}
+
+fn encode_partition_pair(handle: String, idx: usize, total: usize) -> Result<(SplitDesc, SplitCursor), ConnectorError> {
+    let split = StatementPartition { handle: handle.clone(), partition_idx: idx, total_partitions: total };
+    let next = SnowflakeSplitCursorState { handle, next_partition: idx + 1, total_partitions: total, exhausted: idx + 1 >= total };
+    let payload = serde_json::to_vec(&split).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    let cur = serde_json::to_vec(&next).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    Ok((SplitDesc { split_id: idx as u64, payload }, SplitCursor(cur)))
+}
+
+impl SourceMetadata for SnowflakeSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            supports_cdc: false, supports_exported_snapshot: false,
+            emits_full_before_image: false, emits_unchanged_large_cols: true,
+        }
+    }
+
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        if let Some((ref tid, _)) = self.reconcile_override { return Ok(vec![tid.clone()]); }
+        if let Some(ref tbl) = self.configured_table {
+            if filter.namespaces.as_ref().is_some_and(|ns| !ns.iter().any(|n| n.eq_ignore_ascii_case(&self.schema))) {
+                return Ok(Vec::new());
+            }
+            return Ok(vec![TableId::with_catalog(&self.database, &self.schema, tbl)]);
+        }
+        let sql = format!(
+            "SELECT TABLE_SCHEMA, TABLE_NAME FROM {}.INFORMATION_SCHEMA.TABLES \
+             WHERE UPPER(TABLE_SCHEMA) = UPPER('{}') AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+            quote_snowflake_ident(&self.database), escape_sql_string(&self.schema)
+        );
+        let mut out = Vec::new();
+        for row in self.client.execute_sql(&sql, None)?.data {
+            if let (Some(sch), Some(name)) = (row.first().and_then(|c| c.as_deref()), row.get(1).and_then(|c| c.as_deref())) {
+                if filter.namespaces.as_ref().is_some_and(|ns| !ns.iter().any(|n| n.eq_ignore_ascii_case(sch))) { continue; }
+                out.push(TableId::with_catalog(&self.database, sch, name));
+            }
+        }
+        Ok(out)
+    }
+
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        if let Some((ref cached_id, ref sc)) = self.cached_schema {
+            if cached_id == table { return Ok(TableSpec::new(table.clone(), Arc::clone(sc), self.pk_columns.clone())); }
+        }
+        let (db, sch, tbl) = self.resolve_target(table);
+        let res = self.client.execute_sql(&build_inspect_columns_sql(db, sch, tbl), None)?;
+        let sc = parse_info_schema_columns(&res.data)
+            .ok_or_else(|| ConnectorError::InvalidInput(format!("Snowflake table '{db}.{sch}.{tbl}' not found")))?;
+        self.cached_schema = Some((table.clone(), Arc::clone(&sc)));
+        Ok(TableSpec::new(table.clone(), sc, self.pk_columns.clone()))
+    }
+}
+
+impl SplitEnumerator for SnowflakeSource {
+    fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
+        self.cached_part0 = None;
+        self.incremental_until = None;
+        self.incremental_since = since.map(|cur| {
+            serde_json::from_slice(cur.raw_bytes()).map_err(|e| ConnectorError::Protocol(format!("corrupt Snowflake watermark cursor: {e}")))
+        }).transpose()?;
+        Ok(())
+    }
+
+    fn incremental_high_water(&mut self, table: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
+        let Some(wm) = self.watermark_column.clone() else { return Ok(None); };
+        let spec = self.table_spec(table)?;
+        let wm_dt = self.resolve_wm_type(&spec.schema, &wm);
+        let (db, sch, tbl) = self.resolve_target(table);
+        let (q_wm, fq) = (quote_snowflake_ident(&wm), qualify_table(db, sch, tbl));
+        let where_sql = match &self.incremental_since {
+            Some(lo) => format!(" WHERE {q_wm} > {}", format_watermark_sql_literal(&lo.value, &wm_dt)),
+            None => String::new(),
+        };
+        let res = self.client.execute_sql(&format!("SELECT MAX({q_wm}) FROM {fq}{where_sql}"), None)?;
+        let Some(val) = res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()) else {
+            self.incremental_until = self.incremental_since.clone();
+            return encode_opt_wm(self.incremental_since.as_ref());
+        };
+        let hw = SnowflakeWatermarkCursor { value: val.to_string() };
+        self.incremental_until = Some(hw.clone());
+        encode_opt_wm(Some(&hw))
+    }
+
+    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        self.watermark_column.is_none().then(|| OpaqueCursor::opaque_token(cursor.0.clone()))
+    }
+
+    fn next_split(&mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        if let Some(c) = cursor {
+            let st: SnowflakeSplitCursorState = serde_json::from_slice(&c.0)
+                .map_err(|e| ConnectorError::Protocol(format!("corrupt Snowflake SplitCursor: {e}")))?;
+            if st.exhausted || st.next_partition >= st.total_partitions { return Ok(None); }
+            return Ok(Some(encode_partition_pair(st.handle, st.next_partition, st.total_partitions)?));
+        }
+        if self.watermark_column.is_some() && self.incremental_since.is_some() && self.incremental_since == self.incremental_until {
+            return Ok(None);
+        }
+        let (db, sch, tbl) = self.resolve_target(&spec.id);
+        let cols = spec.schema.fields().iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
+        let mut sql = format!("SELECT {cols} FROM {}", qualify_table(db, sch, tbl));
+        if let Some(ref wm) = self.watermark_column {
+            let (wm_dt, q_wm) = (self.resolve_wm_type(&spec.schema, wm), quote_snowflake_ident(wm));
+            let mut preds = Vec::new();
+            if let Some(ref lo) = self.incremental_since { preds.push(format!("{q_wm} > {}", format_watermark_sql_literal(&lo.value, &wm_dt))); }
+            if let Some(ref hi) = self.incremental_until { preds.push(format!("{q_wm} <= {}", format_watermark_sql_literal(&hi.value, &wm_dt))); }
+            if !preds.is_empty() { sql.push_str(&format!(" WHERE {}", preds.join(" AND "))); }
+            sql.push_str(&format!(" ORDER BY {q_wm} ASC"));
+        }
+        let res = self.client.execute_sql(&sql, None)?;
+        if res.total_partitions == 0 { return Ok(None); }
+        let part0_expected = res.partition_row_counts.first().copied().unwrap_or(0);
+        if !res.data.is_empty() || part0_expected == 0 {
+            self.cached_part0 = Some((res.statement_handle.clone(), res.data));
+        }
+        Ok(Some(encode_partition_pair(res.statement_handle, 0, res.total_partitions)?))
+    }
+}
+
+impl SplitReader for SnowflakeSource {
+    fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        let p: StatementPartition = serde_json::from_slice(&split.payload)
+            .map_err(|e| ConnectorError::Protocol(format!("corrupt Snowflake SplitDesc: {e}")))?;
+        let rows = if p.partition_idx == 0 && self.cached_part0.as_ref().is_some_and(|(h, _)| h == &p.handle) {
+            self.cached_part0.take().map_or_else(Vec::new, |(_, r)| r)
+        } else {
+            self.client.fetch_partition(&p.handle, p.partition_idx)?
+        };
+        if rows.is_empty() { return Ok(Box::new(std::iter::empty())); }
+        let batch = decode_sf_rows_to_delta_batch(&rows, &spec.schema, self.pipeline_id, split.split_id.saturating_add(1), 1)?;
+        Ok(Box::new(std::iter::once(Ok(batch))))
+    }
+
+    fn read_rows_by_pks(&mut self, spec: &TableSpec, pk_batch: &RecordBatch) -> Result<Option<Vec<DeltaBatch>>, ConnectorError> {
+        if pk_batch.num_rows() == 0 || spec.pk_columns.is_empty() { return Ok(Some(Vec::new())); }
+        let (db, sch, tbl) = self.resolve_target(&spec.id);
+        let cols = spec.schema.fields().iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
+        let psc = pk_batch.schema();
+        let mut tuples = Vec::with_capacity(pk_batch.num_rows());
+        for r in 0..pk_batch.num_rows() {
+            let vals: Vec<String> = (0..pk_batch.num_columns())
+                .map(|c| format_arrow_sql_literal(pk_batch.column(c).as_ref(), r, psc.field(c), false))
+                .collect::<Result<_, _>>()?;
+            tuples.push(if vals.len() == 1 { vals[0].clone() } else { format!("({})", vals.join(", ")) });
+        }
+        let lhs = if spec.pk_columns.len() == 1 {
+            quote_snowflake_ident(&spec.pk_columns[0])
+        } else {
+            format!("({})", spec.pk_columns.iter().map(|k| quote_snowflake_ident(k)).collect::<Vec<_>>().join(", "))
+        };
+        let sql = format!("SELECT {cols} FROM {} WHERE {lhs} IN ({})", qualify_table(db, sch, tbl), tuples.join(", "));
+        let res = self.client.execute_sql(&sql, None)?;
+        if res.data.is_empty() { return Ok(Some(Vec::new())); }
+        Ok(Some(vec![decode_sf_rows_to_delta_batch(&res.data, &spec.schema, self.pipeline_id, 1, 1)?]))
+    }
+}

@@ -111,7 +111,7 @@ sha1 = "0.10"
 md-5 = "0.10"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
-rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha1", "u64_digit"] }
+rsa = { version = "0.9", default-features = false, features = ["std", "pem", "sha1", "sha2", "u64_digit"] }
 rand_core = { version = "0.6", default-features = false, features = ["getrandom"] }
 subtle = "2"
 crc32c = "0.6"

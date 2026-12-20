@@ -64,6 +64,8 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
         SourceConfig::Elasticsearch(_)
         | SourceConfig::Redis(_)
         | SourceConfig::Nats(_) => crate::doctor_m4::check_m4_source(spec, &mut checks, &scrub),
+        SourceConfig::BigQuery(_)
+        | SourceConfig::Snowflake(_) => crate::doctor_m5::check_m5_source(spec, &mut checks, &scrub),
         #[allow(unreachable_patterns)]
         _ => {}
     }
@@ -172,6 +174,9 @@ fn check_sink(
         SinkConfig::Elasticsearch(_)
         | SinkConfig::Redis(_)
         | SinkConfig::Nats(_) => crate::doctor_m4::check_m4_sink(spec, checks, scrub),
+        SinkConfig::BigQuery(_)
+        | SinkConfig::Snowflake(_)
+        | SinkConfig::Http(_) => crate::doctor_m5::check_m5_sink(spec, checks, scrub),
         #[allow(unreachable_patterns)]
         _ => {}
     }

@@ -18,6 +18,7 @@ pub use crate::job::endpoints::{DropPolicySpec, MysqlSinkCommitMode, PgSinkCommi
 use crate::job::endpoints_m2::{push_m2_secrets, validate_m2_sink, validate_m2_source, CompactJobConfig};
 use crate::job::endpoints_m3::{push_m3_secrets, validate_m3_sink, validate_m3_source};
 use crate::job::endpoints_m4::{push_m4_secrets, validate_m4_sink, validate_m4_source};
+use crate::job::endpoints_m5::{push_m5_secrets, validate_m5_sink, validate_m5_source};
 use crate::job::kafka_spec::{validate_kafka_sink, validate_kafka_source};
 pub use crate::job::tls_config::{TlsConfigSpec, TlsModeSpec};
 use crate::job::tls_config::{validate_opt_tls_http_url, validate_opt_tls_tcp};
@@ -284,6 +285,7 @@ impl JobSpec {
         push_m2_secrets(&self.source, &self.sink, &mut out);
         push_m3_secrets(&self.source, &self.sink, &mut out);
         push_m4_secrets(&self.source, &self.sink, &mut out);
+        push_m5_secrets(&self.source, &self.sink, &mut out);
         push_callout_secrets(self.transform.as_ref(), &mut out);
         push_mirror_secrets(self.state.checkpoint_mirror.as_ref(), &mut out);
         out
@@ -347,6 +349,7 @@ impl JobSpec {
         validate_m2_source(&self.source, self.read_mode.is_streaming())?;
         validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming())?;
         validate_m4_source(&self.source, self.read_mode.is_streaming())?;
+        validate_m5_source(&self.source, self.read_mode.is_streaming())?;
         match &self.sink {
             SinkConfig::Postgres { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.postgres", true)?,
             SinkConfig::Mysql { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.mysql", true)?,
@@ -362,6 +365,7 @@ impl JobSpec {
         validate_m2_sink(&self.sink)?;
         validate_m3_sink(&self.sink)?;
         validate_m4_sink(&self.sink)?;
+        validate_m5_sink(&self.sink)?;
         if let Some(ref tr) = self.transform {
             crate::job::config_m2::validate_transform_m2(tr)?;
         }

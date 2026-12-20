@@ -22,6 +22,9 @@ pub fn open_sink_as_batch_source(
     if let Some(src) = crate::factory_m4::open_m4_sink_as_batch_source(cfg, target_table, pk_columns, pipeline_id)? {
         return Ok(src);
     }
+    if let Some(src) = crate::factory_m5::open_m5_sink_as_batch_source(cfg, target_table, pk_columns, pipeline_id)? {
+        return Ok(src);
+    }
     match cfg {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
@@ -171,14 +174,6 @@ pub fn open_sink_as_batch_source(
         SinkConfig::Kafka { .. } => Err(ConnectorError::PreflightRejected(
             "Kafka sink is an append/changelog stream topic and does not support table reconcile readback".into(),
         )),
-        SinkConfig::Oracle(_)
-        | SinkConfig::Mssql(_)
-        | SinkConfig::Mongodb(_)
-        | SinkConfig::Sidecar(_)
-        | SinkConfig::Elasticsearch(_)
-        | SinkConfig::Redis(_)
-        | SinkConfig::Nats(_) => {
-            unreachable!("handled by factory_m3/factory_m4")
-        }
+        _ => unreachable!("handled by factory_m3/factory_m4/factory_m5"),
     }
 }

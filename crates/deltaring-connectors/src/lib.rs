@@ -1,11 +1,14 @@
 //! L2 Thin Source & Sink Connector Plugins (`deltaring-connectors`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, feature-isolated (`postgres`, `lakehouse`, `olap`, `mysql`, `mongodb`, `kafka`, `formats`, `dialects`, `search`, `redis`, `nats`),
+//! Strictly `#![forbid(unsafe_code)]`, feature-isolated (`postgres`, `lakehouse`, `olap`, `mysql`, `mongodb`, `kafka`, `formats`, `dialects`, `search`, `redis`, `nats`, `cloud_dw`, `http_sink`),
 //! and built atop [`deltaring_connector`] with zero lateral coupling across database plugins.
 
 #![forbid(unsafe_code)]
 
 pub mod auth_crypto;
+pub mod auth_jwt;
+#[cfg(feature = "cloud_dw")]
+pub mod bigquery;
 pub mod cdc_buffered;
 #[cfg(feature = "olap")]
 pub mod clickhouse;
@@ -13,17 +16,23 @@ pub mod doctor;
 mod doctor_db;
 mod doctor_m3;
 mod doctor_m4;
+mod doctor_m5;
 pub mod error;
 pub mod factory;
 pub mod factory_m2;
 pub mod factory_m3;
 pub mod factory_m4;
+pub mod factory_m5;
 pub mod factory_reconcile;
 #[cfg(feature = "formats")]
 pub mod formats;
 pub mod http_callout;
+#[cfg(feature = "http_sink")]
+pub mod http_sink;
 pub mod http_sync;
 pub mod scram;
+#[cfg(feature = "cloud_dw")]
+pub mod snowflake;
 pub mod tcp_util;
 pub mod tls_transport;
 #[cfg(feature = "dialects")]
@@ -47,6 +56,11 @@ pub mod redis;
 #[cfg(feature = "search")]
 pub mod search;
 
+pub use auth_jwt::{
+    base64url_decode, base64url_encode, exchange_google_jwt_for_token, load_rsa_private_key_pem,
+    read_pem_from_path_or_inline, rsa_public_key_sha256_fp, sign_rs256_jwt, unix_epoch_secs,
+    CachedBearerToken, DEFAULT_TOKEN_REFRESH_SKEW,
+};
 pub use cdc_buffered::{BufferedCdcStream, DEFAULT_CDC_BUFFER_CAPACITY};
 pub use doctor::run_doctor_checks;
 pub use error::LakehouseError;
@@ -138,6 +152,15 @@ pub use redis::{RedisCdcStream, RedisSink, RedisSource, RespValue};
 
 #[cfg(feature = "nats")]
 pub use nats::{NatsJetStreamCdcStream, NatsJetStreamSink, NatsJetStreamSource};
+
+#[cfg(feature = "cloud_dw")]
+pub use bigquery::{BigQueryClient, BigQuerySink, BigQuerySource};
+
+#[cfg(feature = "cloud_dw")]
+pub use snowflake::{SnowflakeClient, SnowflakeSink, SnowflakeSource};
+
+#[cfg(feature = "http_sink")]
+pub use http_sink::HttpBulkSink;
 
 #[cfg(feature = "kafka")]
 pub use kafka::{

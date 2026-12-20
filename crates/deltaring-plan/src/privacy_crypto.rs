@@ -136,7 +136,8 @@ impl DomainHmacKey {
         val.saturating_add(delta as i64)
     }
 
-    /// Deterministic keyed `Decimal128` unscaled perturbation in exact integer ppm bounds.
+    /// Deterministic keyed `Decimal128` unscaled perturbation in exact integer ppm bounds
+    /// (overflow-free across full 38-digit `Decimal128` range).
     #[inline]
     pub fn perturb_decimal128(&self, val: i128, max_pct: f64) -> i128 {
         let pct = max_pct.clamp(0.0, 1.0);
@@ -148,8 +149,29 @@ impl DomainHmacKey {
         }
         let span = (2 * max_ppm + 1) as u128;
         let offset_ppm = ((raw as u128) % span) as i128 - max_ppm;
-        let delta = val.saturating_mul(offset_ppm) / 1_000_000;
+        let q = val / 1_000_000;
+        let rem = val % 1_000_000;
+        let delta = q.saturating_mul(offset_ppm).saturating_add((rem * offset_ppm) / 1_000_000);
         val.saturating_add(delta)
+    }
+
+    /// Precision-bounded deterministic `Decimal128(precision, _)` perturbation.
+    ///
+    /// Returns `None` if `val` itself violates `precision`; otherwise clamps the perturbed result
+    /// to `[-limit, limit]` (`limit = 10^precision - 1`), preserving both Arrow precision validity
+    /// and the `±max_pct` relative bound.
+    #[inline]
+    pub fn perturb_decimal128_precision(&self, val: i128, precision: u8, max_pct: f64) -> Option<i128> {
+        let p = precision.clamp(1, 38);
+        let limit = if p == 38 {
+            99_999_999_999_999_999_999_999_999_999_999_999_999_i128
+        } else {
+            10_i128.pow(u32::from(p)) - 1
+        };
+        if val < -limit || val > limit {
+            return None;
+        }
+        Some(self.perturb_decimal128(val, max_pct).clamp(-limit, limit))
     }
 
     /// Format-preserving email mask (`a***@domain.com` or keyed `u_<hex>@domain.com`) writing

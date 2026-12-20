@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 use serde::de::DeserializeOwned;
 
 use crate::assembler::{MinVolumeFilterConfig, PipelineAssembler};
+pub use crate::eject_emit::combine_ejected_state_schemas;
+use crate::eject_emit::{to_cartridge_struct_name, write_contract_const, write_trait_impl};
 use crate::error::PlanError;
 use crate::expr::VectorProjectFilterConfig;
 use crate::privacy_mask::PrivacyMaskConfig;
@@ -35,10 +37,23 @@ pub fn parse_ejected_config<T: DeserializeOwned>(
     })
 }
 
+fn parse_env_placeholder(raw: &str) -> Option<&str> {
+    let var = raw.strip_prefix("${ENV:")?.strip_suffix('}')?;
+    let bytes = var.as_bytes();
+    if bytes.is_empty()
+        || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return None;
+    }
+    Some(var)
+}
+
 enum StageInit {
     CausalVwap,
     MinVolumeFilter { min_volume: f64 },
     JsonConfig { config_type: &'static str, canonical_json: String },
+    PrivacyMask { canonical_json: String, key_env_var: String },
 }
 
 struct EjectedStage {
@@ -98,10 +113,12 @@ pub fn eject_rust_cartridge(topology: &PipelineTopology) -> Result<String, PlanE
 
     let mut has_json_cfg = false;
     for (i, stage) in stages.iter().enumerate() {
-        if let StageInit::JsonConfig {
-            ref canonical_json, ..
-        } = stage.init
-        {
+        let json_opt = match &stage.init {
+            StageInit::JsonConfig { canonical_json, .. }
+            | StageInit::PrivacyMask { canonical_json, .. } => Some(canonical_json),
+            _ => None,
+        };
+        if let Some(canonical_json) = json_opt {
             writeln!(out, "const STAGE_{i}_CONFIG_JSON: &str = {canonical_json:?};").expect("fmt");
             has_json_cfg = true;
         }
@@ -136,6 +153,20 @@ pub fn eject_rust_cartridge(topology: &PipelineTopology) -> Result<String, PlanE
                     "        let stage_{i}_cfg: {config_type} = parse_ejected_config({}, {:?}, STAGE_{i}_CONFIG_JSON)?;\n\
                      \x20       let stage_{i} = {}::new(stage_{i}_cfg)?;",
                     stage.node_id, stage.operator_kind, stage.cartridge_type
+                )
+                .expect("fmt");
+            }
+            StageInit::PrivacyMask { key_env_var, .. } => {
+                writeln!(
+                    out,
+                    "        let mut stage_{i}_cfg: PrivacyMaskConfig = parse_ejected_config({}, {:?}, STAGE_{i}_CONFIG_JSON)?;\n\
+                     \x20       stage_{i}_cfg.key = std::env::var({key_env_var:?}).map_err(|err| PlanError::InvalidConfig {{\n\
+                     \x20           node_id: {},\n\
+                     \x20           kind: {:?}.to_string(),\n\
+                     \x20           reason: format!(\"missing env var {key_env_var}: {{err}}\"),\n\
+                     \x20       }})?;\n\
+                     \x20       let stage_{i} = PrivacyMaskCartridge::new(stage_{i}_cfg)?;",
+                    stage.node_id, stage.operator_kind, stage.node_id, stage.operator_kind
                 )
                 .expect("fmt");
             }
@@ -176,7 +207,22 @@ fn build_stage_spec(node: &OperatorNode) -> Result<EjectedStage, PlanError> {
         "event_time_window" | "event_time_window_agg" => json_stage::<EventTimeWindowConfig>(node, "EventTimeWindowCartridge", "EventTimeWindowConfig"),
         "online_moments_faer" | "online_moments" => json_stage::<OnlineMomentsFaerConfig>(node, "OnlineMomentsFaerCartridge", "OnlineMomentsFaerConfig"),
         "multi_table_regex_router" | "regex_router" => json_stage::<MultiTableRegexRouterConfig>(node, "MultiTableRegexRouter", "MultiTableRegexRouterConfig"),
-        "privacy_mask" => json_stage::<PrivacyMaskConfig>(node, "PrivacyMaskCartridge", "PrivacyMaskConfig"),
+        "privacy_mask" => {
+            let cfg: PrivacyMaskConfig = decode_node_json(node)?;
+            let key_env_var = parse_env_placeholder(&cfg.key)
+                .ok_or_else(|| PlanError::InvalidConfig {
+                    node_id: node.node_id,
+                    kind: node.operator_kind.clone(),
+                    reason: "privacy_mask key must be a `${ENV:VAR}` placeholder when ejecting Rust source; plaintext keys are forbidden".into(),
+                })?
+                .to_string();
+            let canonical_json = serde_json::to_string(&cfg).map_err(|err| PlanError::InvalidConfig {
+                node_id: node.node_id,
+                kind: node.operator_kind.clone(),
+                reason: err.to_string(),
+            })?;
+            mk("PrivacyMaskCartridge", StageInit::PrivacyMask { canonical_json, key_env_var })
+        }
         other => Err(PlanError::UnknownOperatorKind { node_id: node.node_id, kind: other.to_string() }),
     }
 }
@@ -206,132 +252,6 @@ fn json_stage<T: DeserializeOwned + serde::Serialize>(
         cartridge_type,
         init: StageInit::JsonConfig { config_type, canonical_json },
     })
-}
-
-fn format_str_slice(cols: &BTreeSet<String>) -> String {
-    cols.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>().join(", ")
-}
-
-fn write_contract_const(
-    out: &mut String,
-    name: &str,
-    read_columns: &BTreeSet<String>,
-    write_columns: &BTreeSet<String>,
-    is_associative: bool,
-    is_deterministic: bool,
-) {
-    let reads = format_str_slice(read_columns);
-    let writes = format_str_slice(write_columns);
-    writeln!(
-        out,
-        "/// Static grey-box contract for the ejected pipeline cartridge.\n\
-         pub const CONTRACT: CartridgeContract = CartridgeContract {{\n\
-         \x20   name: {name:?},\n\
-         \x20   read_columns: &[{reads}],\n\
-         \x20   write_columns: &[{writes}],\n\
-         \x20   is_associative: {is_associative},\n\
-         \x20   is_deterministic: {is_deterministic},\n\
-         }};\n"
-    )
-    .expect("fmt");
-}
-
-fn write_trait_impl(out: &mut String, struct_name: &str, stage_count: usize) {
-    let batch_binding = if stage_count > 1 { "mut batch" } else { "batch" };
-    writeln!(
-        out,
-        "impl OperatorCartridge for {struct_name} {{\n\
-         \x20   fn contract(&self) -> CartridgeContract {{\n\
-         \x20       CONTRACT.clone()\n\
-         \x20   }}\n\n\
-         \x20   fn enable_intra_batch_zset_cancel(&self) -> bool {{\n\
-         \x20       self.stage_0.enable_intra_batch_zset_cancel()\n\
-         \x20   }}\n\n\
-         \x20   fn process(\n\
-         \x20       &mut self,\n\
-         \x20       ctx: &mut EvalContext,\n\
-         \x20       {batch_binding}: DeltaBatch,\n\
-         \x20       state: &mut VNodeState,\n\
-         \x20   ) -> Result<DeltaBatch, CoreError> {{"
-    )
-    .expect("fmt");
-    if stage_count == 1 {
-        writeln!(out, "        self.stage_0.process(ctx, batch, state)").expect("fmt");
-    } else {
-        for i in 0..(stage_count - 1) {
-            writeln!(out, "        batch = self.stage_{i}.process(ctx, batch, state.slot_mut({i}))?;").expect("fmt");
-        }
-        let last = stage_count - 1;
-        writeln!(out, "        self.stage_{last}.process(ctx, batch, state.slot_mut({last}))").expect("fmt");
-    }
-    writeln!(
-        out,
-        "    }}\n\n\
-         \x20   fn on_watermark(\n\
-         \x20       &mut self,\n\
-         \x20       ctx: &mut EvalContext,\n\
-         \x20       watermark_ts: i64,\n\
-         \x20       vnode_id: u16,\n\
-         \x20       state: &mut VNodeState,\n\
-         \x20   ) -> Result<Vec<DeltaBatch>, CoreError> {{"
-    )
-    .expect("fmt");
-    if stage_count == 1 {
-        writeln!(out, "        self.stage_0.on_watermark(ctx, watermark_ts, vnode_id, state)").expect("fmt");
-    } else {
-        writeln!(out, "        let mut all_out = Vec::new();").expect("fmt");
-        for i in 0..stage_count {
-            if i + 1 < stage_count {
-                writeln!(out, "        for mut batch in self.stage_{i}.on_watermark(ctx, watermark_ts, vnode_id, state.slot_mut({i}))? {{").expect("fmt");
-                for next in (i + 1)..stage_count {
-                    writeln!(out, "            batch = self.stage_{next}.process(ctx, batch, state.slot_mut({next}))?;").expect("fmt");
-                }
-                writeln!(out, "            all_out.push(batch);\n        }}").expect("fmt");
-            } else {
-                writeln!(out, "        all_out.extend(self.stage_{i}.on_watermark(ctx, watermark_ts, vnode_id, state.slot_mut({i}))?);").expect("fmt");
-            }
-        }
-        writeln!(out, "        Ok(all_out)").expect("fmt");
-    }
-    writeln!(out, "    }}\n}}").expect("fmt");
-}
-
-const RESERVED_STRUCT_NAMES: &[&str] = &[
-    "OperatorCartridge",
-    "CausalVwapCartridge",
-    "MinVolumeFilterCartridge",
-    "VectorProjectFilterCartridge",
-    "PkDeduplicateUpsertCartridge",
-    "StringViewJsonExtractCartridge",
-    "ScdType2Cartridge",
-    "StreamJoinCartridge",
-    "CausalAsOfJoinCartridge",
-    "EventTimeWindowCartridge",
-    "OnlineMomentsFaerCartridge",
-    "MultiTableRegexRouter",
-    "PrivacyMaskCartridge",
-];
-
-/// Sanitizes an arbitrary pipeline name into an UpperCamelCase Rust struct ending with `Cartridge`.
-fn to_cartridge_struct_name(raw: &str) -> String {
-    let mut name = String::new();
-    for part in raw.split(|c: char| !c.is_ascii_alphanumeric()).filter(|p| !p.is_empty()) {
-        let mut chars = part.chars();
-        if let Some(first) = chars.next() {
-            name.push(first.to_ascii_uppercase());
-            name.extend(chars.map(|ch| ch.to_ascii_lowercase()));
-        }
-    }
-    if name.is_empty() || name.as_bytes()[0].is_ascii_digit() {
-        name.insert_str(0, "Pipeline");
-    }
-    if !name.ends_with("Cartridge") {
-        name.push_str("Cartridge");
-    }
-    if RESERVED_STRUCT_NAMES.contains(&name.as_str()) {
-        name.insert_str(0, "Ejected");
-    }
-    name
 }
 
 #[cfg(test)]

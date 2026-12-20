@@ -24,6 +24,38 @@ use crate::expr_eval::{EvalOut, FaultSet};
 use crate::expr_funcs::ScalarFunc;
 use crate::stdlib_sync::json_scanner::extract_json_object_paths;
 
+pub(crate) fn eval_struct_field_named(
+    st_eval: EvalOut,
+    field_name: &str,
+) -> Result<EvalOut, PlanError> {
+    let st = st_eval
+        .array
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| {
+            PlanError::ExprEval(format!(
+                "struct_field expects Struct, got {:?}",
+                st_eval.array.data_type()
+            ))
+        })?;
+    let child = st
+        .column_by_name(field_name)
+        .ok_or_else(|| PlanError::ExprEval(format!("struct has no field '{field_name}'")))?;
+    let out = if st.null_count() == 0 {
+        Arc::clone(child)
+    } else {
+        let merged = NullBuffer::union(st.nulls(), child.nulls());
+        let data = child
+            .to_data()
+            .into_builder()
+            .nulls(merged)
+            .build()
+            .map_err(|e| PlanError::ExprEval(e.to_string()))?;
+        make_array(data)
+    };
+    Ok(EvalOut { array: out, faults: st_eval.faults })
+}
+
 pub(crate) fn eval_nested_func(
     func: ScalarFunc,
     args: &[ArrayRef],
@@ -36,29 +68,14 @@ pub(crate) fn eval_nested_func(
             if args.len() != 2 {
                 return Err(PlanError::ExprEval("struct_field expects (struct, field_name)".into()));
             }
-            let st = args[0]
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| PlanError::ExprEval(format!("struct_field expects Struct, got {:?}", args[0].data_type())))?;
+            if args[1].is_empty() {
+                return Err(PlanError::ExprEval(
+                    "struct_field requires a string literal field name on empty batches".into(),
+                ));
+            }
             let field_name = extract_str_opt(&args[1], 0)
                 .ok_or_else(|| PlanError::ExprEval("struct_field requires non-null string field name".into()))?;
-            let child = st
-                .column_by_name(field_name)
-                .ok_or_else(|| PlanError::ExprEval(format!("struct has no field '{field_name}'")))?;
-            // Zero-copy Arc::clone when outer struct has no nulls; otherwise intersect null bitmaps.
-            let out = if st.null_count() == 0 {
-                Arc::clone(child)
-            } else {
-                let merged = NullBuffer::union(st.nulls(), child.nulls());
-                let data = child
-                    .to_data()
-                    .into_builder()
-                    .nulls(merged)
-                    .build()
-                    .map_err(|e| PlanError::ExprEval(e.to_string()))?;
-                make_array(data)
-            };
-            Ok(EvalOut { array: out, faults })
+            eval_struct_field_named(EvalOut { array: Arc::clone(&args[0]), faults }, field_name)
         }
         ScalarFunc::ListLength => {
             if args.len() != 1 {
@@ -81,45 +98,51 @@ pub(crate) fn eval_nested_func(
             if args.len() != 2 {
                 return Err(PlanError::ExprEval("list_element expects (list, 1_based_idx)".into()));
             }
-            let elem_dt = match args[0].data_type() {
-                DataType::List(f) | DataType::LargeList(f) => f.data_type().clone(),
+            let (elem_dt, values): (DataType, &ArrayRef) = match args[0].data_type() {
+                DataType::List(f) => {
+                    let la = args[0].as_any().downcast_ref::<ListArray>().expect("list");
+                    (f.data_type().clone(), la.values())
+                }
+                DataType::LargeList(f) => {
+                    let la = args[0].as_any().downcast_ref::<LargeListArray>().expect("llist");
+                    (f.data_type().clone(), la.values())
+                }
                 other => return Err(PlanError::ExprEval(format!("list_element expects List, got {other:?}"))),
             };
             let null_single = new_null_array(&elem_dt, 1);
-            let mut slices: Vec<ArrayRef> = vec![null_single];
             let mut indices: Vec<(usize, usize)> = Vec::with_capacity(rows);
+            let la32 = args[0].as_any().downcast_ref::<ListArray>();
+            let la64 = args[0].as_any().downcast_ref::<LargeListArray>();
+            let idx_i64 = args[1].as_any().downcast_ref::<Int64Array>();
+            let idx_i32 = args[1].as_any().downcast_ref::<arrow_array::Int32Array>();
 
             for r in 0..rows {
-                let idx1 = match args[1].data_type() {
-                    DataType::Int64 => {
-                        let a = args[1].as_any().downcast_ref::<Int64Array>().expect("i64");
-                        a.is_valid(r).then(|| a.value(r))
-                    }
-                    DataType::Int32 => {
-                        let a = args[1].as_any().downcast_ref::<arrow_array::Int32Array>().expect("i32");
-                        a.is_valid(r).then(|| i64::from(a.value(r)))
-                    }
-                    _ => None,
+                let idx1 = if let Some(a) = idx_i64 {
+                    a.is_valid(r).then(|| a.value(r))
+                } else if let Some(a) = idx_i32 {
+                    a.is_valid(r).then(|| i64::from(a.value(r)))
+                } else {
+                    None
                 };
                 if args[0].is_null(r) || idx1.is_none_or(|i| i <= 0) {
                     indices.push((0, 0));
                     continue;
                 }
                 let zero_idx = (idx1.unwrap() - 1) as usize;
-                let sub = match args[0].data_type() {
-                    DataType::List(_) => args[0].as_any().downcast_ref::<ListArray>().expect("list").value(r),
-                    DataType::LargeList(_) => args[0].as_any().downcast_ref::<LargeListArray>().expect("llist").value(r),
-                    _ => unreachable!(),
+                let (start, end) = if let Some(la) = la32 {
+                    let offs = la.value_offsets();
+                    (offs[r] as usize, offs[r + 1] as usize)
+                } else {
+                    let offs = la64.expect("llist").value_offsets();
+                    (offs[r] as usize, offs[r + 1] as usize)
                 };
-                if zero_idx < sub.len() {
-                    let arr_i = slices.len();
-                    slices.push(sub);
-                    indices.push((arr_i, zero_idx));
+                if zero_idx < end.saturating_sub(start) {
+                    indices.push((1, start + zero_idx));
                 } else {
                     indices.push((0, 0));
                 }
             }
-            let refs: Vec<&dyn Array> = slices.iter().map(Arc::as_ref).collect();
+            let refs: [&dyn Array; 2] = [null_single.as_ref(), values.as_ref()];
             let out = interleave(&refs, &indices).map_err(|e| PlanError::ExprEval(e.to_string()))?;
             Ok(EvalOut { array: out, faults })
         }
@@ -217,17 +240,30 @@ pub(crate) fn eval_coalesce(items: Vec<EvalOut>, rows: usize) -> Result<EvalOut,
     if items.is_empty() {
         return Err(PlanError::ExprEval("COALESCE requires at least one argument".into()));
     }
-    let mut faults = FaultSet::new();
+    let mut item_faults = Vec::with_capacity(items.len());
     let mut arrays = Vec::with_capacity(items.len());
     for item in items {
-        faults.merge(item.faults);
+        item_faults.push(item.faults);
         arrays.push(item.array);
     }
     let unified = unify_branch_arrays(arrays)?;
     let refs: Vec<&dyn Array> = unified.iter().map(Arc::as_ref).collect();
+    let mut faults = FaultSet::new();
     let mut indices = Vec::with_capacity(rows);
+    let last_idx = unified.len() - 1;
     for r in 0..rows {
-        let pick = unified.iter().position(|a| a.is_valid(r)).unwrap_or(unified.len() - 1);
+        let mut pick = last_idx;
+        for i in 0..unified.len() {
+            if let Some(code) = item_faults[i].get(r) {
+                faults.insert_raw(r, code);
+                pick = i;
+                break;
+            }
+            if unified[i].is_valid(r) {
+                pick = i;
+                break;
+            }
+        }
         indices.push((pick, r));
     }
     let out = interleave(&refs, &indices).map_err(|e| PlanError::ExprEval(e.to_string()))?;
@@ -242,12 +278,11 @@ pub(crate) fn eval_case(
     if when_then.is_empty() {
         return Err(PlanError::ExprEval("CASE requires at least one WHEN branch".into()));
     }
-    let mut faults = FaultSet::new();
+    let mut when_faults = Vec::with_capacity(when_then.len());
+    let mut then_faults = Vec::with_capacity(when_then.len());
     let mut conds: Vec<BooleanArray> = Vec::with_capacity(when_then.len());
     let mut raw_vals: Vec<ArrayRef> = Vec::with_capacity(when_then.len() + 1);
     for (w, t) in when_then {
-        faults.merge(w.faults);
-        faults.merge(t.faults);
         let b = if w.array.data_type() == &DataType::Null {
             BooleanArray::from(vec![None; rows])
         } else {
@@ -257,26 +292,48 @@ pub(crate) fn eval_case(
                 .ok_or_else(|| PlanError::ExprEval(format!("CASE WHEN must be Boolean, got {:?}", w.array.data_type())))?
                 .clone()
         };
+        when_faults.push(w.faults);
+        then_faults.push(t.faults);
         conds.push(b);
         raw_vals.push(t.array);
     }
     let else_idx = raw_vals.len();
-    match else_out {
+    let else_faults = match else_out {
         Some(e) => {
-            faults.merge(e.faults);
             raw_vals.push(e.array);
+            e.faults
         }
-        None => raw_vals.push(Arc::new(arrow_array::NullArray::new(rows))),
-    }
+        None => {
+            raw_vals.push(Arc::new(arrow_array::NullArray::new(rows)));
+            FaultSet::new()
+        }
+    };
     let unified = unify_branch_arrays(raw_vals)?;
     let refs: Vec<&dyn Array> = unified.iter().map(Arc::as_ref).collect();
+    let mut faults = FaultSet::new();
     let mut indices = Vec::with_capacity(rows);
     for r in 0..rows {
         let mut chosen = else_idx;
+        let mut matched = false;
         for (i, c) in conds.iter().enumerate() {
-            if c.is_valid(r) && c.value(r) {
+            if let Some(code) = when_faults[i].get(r) {
+                faults.insert_raw(r, code);
                 chosen = i;
+                matched = true;
                 break;
+            }
+            if c.is_valid(r) && c.value(r) {
+                if let Some(code) = then_faults[i].get(r) {
+                    faults.insert_raw(r, code);
+                }
+                chosen = i;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            if let Some(code) = else_faults.get(r) {
+                faults.insert_raw(r, code);
             }
         }
         indices.push((chosen, r));

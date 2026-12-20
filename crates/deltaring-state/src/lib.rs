@@ -22,6 +22,7 @@ pub mod mem_store;
 pub mod mode_b;
 pub(crate) mod overlay_state;
 pub(crate) mod overlay_store;
+mod overlay_undo;
 pub mod paged_column;
 pub mod prefetch;
 #[cfg(feature = "cloud-slatedb")]
@@ -31,6 +32,7 @@ mod slatedb_worker;
 pub mod snapshot;
 mod snapshot_parquet;
 mod snapshot_restore;
+mod snapshot_staggered;
 pub mod temp_dir;
 
 pub use blob_column::{ArenaSnapshotHandles, ByteArena, FrozenBlobColumn, VNodeBlobColumn};

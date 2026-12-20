@@ -231,12 +231,15 @@ impl OperatorCartridge for PrivacyMaskCartridge {
         mut batch: DeltaBatch,
         _state: &mut VNodeState,
     ) -> Result<DeltaBatch, CoreError> {
-        let dynamic_fc = self
-            .fail_closed_columns
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if self.rules_by_col.is_empty() && dynamic_fc.is_empty() {
+        let dynamic_fc = {
+            let guard = self.fail_closed_columns.read().unwrap_or_else(|p| p.into_inner());
+            if guard.is_empty() {
+                None
+            } else {
+                Some(guard.clone())
+            }
+        };
+        if self.rules_by_col.is_empty() && dynamic_fc.is_none() {
             return Ok(batch);
         }
 
@@ -250,15 +253,20 @@ impl OperatorCartridge for PrivacyMaskCartridge {
 
         for (idx, field) in schema.fields().iter().enumerate() {
             let col = batch.payload.column(idx);
-            let rule_opt = self.rules_by_col.get(field.name()).cloned().or_else(|| {
-                dynamic_fc
-                    .contains(field.name())
-                    .then(|| fail_closed_default_rule(field.data_type()))
-            });
-            if let Some(rule) = rule_opt {
+            let dynamic_rule;
+            let rule_ref = if let Some(r) = self.rules_by_col.get(field.name()) {
+                Some(r)
+            } else if dynamic_fc.as_ref().is_some_and(|fc| fc.contains(field.name())) {
+                dynamic_rule = fail_closed_default_rule(field.data_type());
+                Some(&dynamic_rule)
+            } else {
+                None
+            };
+            if let Some(rule) = rule_ref {
                 let (masked_arr, out_dt) = mask_column_with_rule(
+                    field.name(),
                     col,
-                    &rule,
+                    rule,
                     key,
                     &self.config.default_domain,
                     &batch,

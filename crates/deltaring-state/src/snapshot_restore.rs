@@ -16,11 +16,16 @@ use crate::free_list::OCCUPIED_WORDS_PER_PAGE;
 use crate::key_entry::KeyEntry;
 use crate::paged_column::VNodePagedColumn;
 use crate::snapshot::{
-    next_vnode_instance_id, snapshot_group_of, StaggeredStateShardMap, VNodeState, SNAPSHOT_GROUPS,
+    next_vnode_instance_id, snapshot_group_of, VNodeState, SNAPSHOT_GROUPS,
 };
 use crate::snapshot_parquet::{FrozenGroupSnapshot, FrozenVNodeSnapshot};
 
 pub(crate) const PARQUET_HEADERS_META_KEY: &str = "deltaring.vnode_headers.v1";
+
+/// Maximum entity `high_water_mark` permitted per VNode slot on snapshot restore (OOM guard).
+pub(crate) const MAX_RESTORE_SLOT_HWM: u32 = 4 * 1024 * 1024;
+/// Maximum cumulative `high_water_mark` across all slots inside one group Parquet snapshot.
+pub(crate) const MAX_RESTORE_GROUP_HWM_SUM: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct FlatSlotRef<'a> {
     pub vnode_id: u16,
@@ -139,6 +144,12 @@ struct ResolvedSlotCols<'a> {
 
 impl SlotBuilder {
     fn from_header(h: ParquetSlotHeaderV1) -> Result<Self, CoreError> {
+        if h.high_water_mark > MAX_RESTORE_SLOT_HWM {
+            return Err(CoreError::StateStore(format!(
+                "vnode {} slot '{}' high_water_mark {} exceeds safe restore limit {}",
+                h.vnode_id, h.slot_path, h.high_water_mark, MAX_RESTORE_SLOT_HWM
+            )));
+        }
         let prefix = slot_prefix(&h.slot_path);
         let meta_blobs = h
             .meta_blobs
@@ -277,9 +288,17 @@ impl FrozenGroupSnapshot {
 
         let mut builders = Vec::with_capacity(meta.slots.len());
         let mut slot_lookup: BTreeMap<u16, BTreeMap<String, usize>> = BTreeMap::new();
+        let mut total_hwm = 0u64;
         for h in meta.slots {
             if snapshot_group_of(h.vnode_id) != meta.group_idx {
                 return Err(CoreError::StateStore(format!("vnode {} not in group {}", h.vnode_id, meta.group_idx)));
+            }
+            total_hwm = total_hwm.saturating_add(u64::from(h.high_water_mark));
+            if total_hwm > MAX_RESTORE_GROUP_HWM_SUM {
+                return Err(CoreError::StateStore(format!(
+                    "snapshot group {} cumulative high_water_mark {total_hwm} exceeds limit {MAX_RESTORE_GROUP_HWM_SUM}",
+                    meta.group_idx
+                )));
             }
             let idx = builders.len();
             if slot_lookup.entry(h.vnode_id).or_default().insert(h.slot_path.clone(), idx).is_some() {
@@ -316,6 +335,12 @@ impl VNodeState {
     }
 
     fn from_frozen_with_slot(snap: &FrozenVNodeSnapshot, slot_id: u16) -> Result<Self, CoreError> {
+        if snap.high_water_mark > MAX_RESTORE_SLOT_HWM {
+            return Err(CoreError::StateStore(format!(
+                "vnode {} slot {slot_id} high_water_mark {} exceeds safe restore limit {MAX_RESTORE_SLOT_HWM}",
+                snap.vnode_id, snap.high_water_mark
+            )));
+        }
         let index = VNodeEntityIndex::from_frozen(
             snap.high_water_mark, snap.occupied_pages.clone(), snap.key_pages.clone(),
             snap.arena_pages.clone(), snap.oversized_blobs.clone(),
@@ -342,7 +367,38 @@ impl VNodeState {
     }
 }
 
-impl StaggeredStateShardMap {
-    /// Removes and returns the `Mode A` [`VNodeState`] shard without marking its group dirty (rollback-safe).
-    pub fn remove_shard(&mut self, vnode_id: u16) -> Option<VNodeState> { self.shards.remove(&vnode_id) }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_frozen_and_parquet_reject_crafted_huge_high_water_mark_without_oom() {
+        let crafted = FrozenVNodeSnapshot {
+            vnode_id: 0,
+            high_water_mark: u32::MAX,
+            active_entities: 0,
+            occupied_pages: Vec::new(),
+            key_pages: Vec::new(),
+            arena_pages: Vec::new(),
+            oversized_blobs: Vec::new(),
+            f64_pages: BTreeMap::new(),
+            i64_pages: BTreeMap::new(),
+            blob_pages: BTreeMap::new(),
+            scalars_i64: BTreeMap::new(),
+            meta_blobs: BTreeMap::new(),
+            extra_slots: Vec::new(),
+        };
+        let err = VNodeState::from_frozen(&crafted).expect_err("u32::MAX hwm must be rejected");
+        assert!(err.to_string().contains("high_water_mark"), "unexpected err: {err}");
+
+        let group = FrozenGroupSnapshot {
+            group_idx: 0,
+            epoch_id: 1,
+            vnodes: vec![crafted],
+        };
+        let pq = group.to_parquet_bytes().expect("serialize crafted header");
+        let pq_err = FrozenGroupSnapshot::from_parquet_bytes(&pq)
+            .expect_err("crafted parquet u32::MAX hwm must be rejected before allocation");
+        assert!(pq_err.to_string().contains("high_water_mark"), "unexpected err: {pq_err}");
+    }
 }

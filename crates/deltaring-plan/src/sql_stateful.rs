@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, SchemaRef, TimeUnit};
+use arrow_schema::SchemaRef;
 use datafusion_common::Column;
 use datafusion_expr::{Expr as DfExpr, JoinType, LogicalPlan};
 use deltaring_ring::OperatorCartridge;
@@ -17,6 +17,9 @@ use crate::proto::{CartridgeSpec, ChannelEdge, OperatorNode, PartitionStrategy, 
 use crate::sql_asof::{validate_asof_right_numeric, ValidatedAsOfSpec};
 use crate::sql_compiler::SqlCompiler;
 use crate::sql_expr_bridge::{from_df_expr, from_df_expr_with_col_map};
+use crate::sql_validate::{
+    extract_join_keys_and_residuals, format_canonical_type, has_non_trivial_projection,
+};
 use crate::sql_window::{lower_row_number_plan, lower_window_agg_plan};
 use crate::stdlib_quant::{CausalAsOfJoinCartridge, CausalAsOfJoinConfig};
 use crate::stdlib_sync::{
@@ -226,30 +229,6 @@ fn lower_stateless_select(
     Ok(dag.finish(pipeline_id, pipeline_name, schema_version))
 }
 
-fn format_canonical_type(dt: &DataType) -> Result<String, PlanError> {
-    Ok(match dt {
-        DataType::Boolean => "Boolean".into(),
-        DataType::Int8 => "Int8".into(),
-        DataType::Int16 => "Int16".into(),
-        DataType::Int32 => "Int32".into(),
-        DataType::Int64 => "Int64".into(),
-        DataType::UInt8 => "UInt8".into(),
-        DataType::UInt16 => "UInt16".into(),
-        DataType::UInt32 => "UInt32".into(),
-        DataType::UInt64 => "UInt64".into(),
-        DataType::Float32 => "Float32".into(),
-        DataType::Float64 => "Float64".into(),
-        DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 => "Utf8View".into(),
-        DataType::Binary | DataType::BinaryView | DataType::LargeBinary => "BinaryView".into(),
-        DataType::Date32 => "Date32".into(),
-        DataType::Time64(TimeUnit::Microsecond) => "Time64(Microsecond)".into(),
-        DataType::Timestamp(_, None) => "Timestamp(Microsecond)".into(),
-        DataType::Timestamp(_, Some(_)) => "Timestamptz".into(),
-        DataType::Decimal128(p, s) => format!("Decimal128({p}, {s})"),
-        other => return Err(PlanError::SqlCompile(format!("unsupported stream_join right column type {other:?}"))),
-    })
-}
-
 fn lower_join_plan(
     compiler: &SqlCompiler,
     plan: &LogicalPlan,
@@ -263,7 +242,15 @@ fn lower_join_plan(
     let mut cur = plan;
     loop {
         match cur {
-            LogicalPlan::Projection(p) => { post_projs = Some(&p.expr); cur = &p.input; }
+            LogicalPlan::Projection(p) => {
+                if post_projs.is_some() || !post_filters.is_empty() {
+                    return Err(PlanError::SqlCompile(
+                        "stacked projections or filters above JOIN projection are not supported".into(),
+                    ));
+                }
+                post_projs = Some(&p.expr);
+                cur = &p.input;
+            }
             LogicalPlan::Filter(f) => { post_filters.push(&f.predicate); cur = &f.input; }
             LogicalPlan::SubqueryAlias(a) => { cur = &a.input; }
             LogicalPlan::Join(_) => break,
@@ -280,16 +267,29 @@ fn lower_join_plan(
     let (mut left_br, mut right_br) = (ScanBranch::default(), ScanBranch::default());
     extract_scan_branch(&join.left, &mut left_br)?;
     extract_scan_branch(&join.right, &mut right_br)?;
+    if has_non_trivial_projection(&left_br.projections)
+        || has_non_trivial_projection(&right_br.projections)
+    {
+        return Err(PlanError::SqlCompile(
+            "computed or renamed pre-JOIN subquery projections are not supported".into(),
+        ));
+    }
 
     let left_tid = compiler.resolved_table_id(&left_br.table_name);
     let right_tid = compiler.resolved_table_id(&right_br.table_name);
+    if left_tid == right_tid {
+        return Err(PlanError::SqlCompile(format!(
+            "self-join on table '{}' (table_id={left_tid}) is not supported",
+            left_br.table_name
+        )));
+    }
     let prefix = "right_";
     let right_alias_lc = right_br.alias.to_ascii_lowercase();
     let right_table_lc = right_br.table_name.to_ascii_lowercase();
     let left_schema = left_br.schema.as_ref().expect("left schema");
     let right_schema = right_br.schema.as_ref().expect("right schema");
 
-    let (key_columns, join_residuals) = crate::sql_window::extract_join_keys_and_residuals(
+    let (key_columns, join_residuals) = extract_join_keys_and_residuals(
         join,
         &right_alias_lc,
         &right_table_lc,
@@ -297,6 +297,11 @@ fn lower_join_plan(
         right_schema,
         asof.map(|a| a.timestamp_column.as_str()),
     )?;
+    if stream_join_type == StreamJoinType::Left && !join_residuals.is_empty() {
+        return Err(PlanError::SqlCompile(
+            "LEFT JOIN with non-equi ON predicates is not supported".into(),
+        ));
+    }
 
     let map_col = |c: &Column| -> Result<String, PlanError> {
         let is_right = match &c.relation {

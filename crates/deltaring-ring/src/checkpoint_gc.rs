@@ -21,6 +21,22 @@ const HISTORY_SUFFIX: &str = ".json";
 const STAGED_PREFIX: &str = "manifest_staged_e";
 const STAGED_SUFFIX: &str = ".json";
 
+/// Default upper bound on per-epoch committed/DLQ Parquet entries retained in `manifest.json`.
+pub const DEFAULT_MAX_RETAINED_EPOCH_FILES: usize = 256;
+
+/// Bounds `committed_epoch_files` and `dlq_epoch_files` in `manifest` to at most `max_files`
+/// newest entries so manifest size, disk files, and startup checksum scans stay strictly O(1).
+pub(crate) fn trim_epoch_files(manifest: &mut CheckpointManifest, max_files: usize) {
+    if manifest.committed_epoch_files.len() > max_files {
+        let excess = manifest.committed_epoch_files.len() - max_files;
+        manifest.committed_epoch_files.drain(..excess);
+    }
+    if manifest.dlq_epoch_files.len() > max_files {
+        let excess = manifest.dlq_epoch_files.len() - max_files;
+        manifest.dlq_epoch_files.drain(..excess);
+    }
+}
+
 /// Archives `prev_manifest` into `history/manifest_e{ep:08}.json` when `retain_checkpoints > 1`.
 pub(crate) fn archive_previous_manifest(
     fs: &dyn CheckpointFs,
@@ -199,6 +215,16 @@ impl CheckpointCoordinator {
         self
     }
 
+    /// Sets the maximum retained `committed_epoch_files` and `dlq_epoch_files` entries in `manifest.json`.
+    pub fn with_max_retained_epoch_files(mut self, max: usize) -> Self {
+        self.max_retained_epoch_files = max;
+        self
+    }
+
+    pub fn max_retained_epoch_files(&self) -> usize {
+        self.max_retained_epoch_files
+    }
+
     pub fn with_deferred_gc(mut self, enabled: bool) -> Self {
         self.deferred_gc = enabled;
         self
@@ -270,6 +296,29 @@ impl CheckpointCoordinator {
             .into_iter()
             .map(|r| self.checkpoint_dir.join(r))
             .collect())
+    }
+
+    /// Syncs all referenced data files (and optional staged manifest) to a lagging mirror BEFORE
+    /// `manifest.json` is written/renamed, preventing dangling mirror manifests on catchup.
+    pub(crate) fn try_pre_publish_mirror_catchup(
+        &mut self,
+        next_manifest: &CheckpointManifest,
+        staged_rel: Option<&str>,
+        mirror_errs_before: u64,
+    ) {
+        let st = self.fs.mirror_stats();
+        if !st.mirror_lagging || st.mirror_write_errors_total > mirror_errs_before {
+            return;
+        }
+        let mut pinned = BTreeSet::new();
+        pin_manifest_files(next_manifest, &mut pinned);
+        let mut paths: Vec<String> = pinned.into_iter().collect();
+        if let Some(rel) = staged_rel {
+            paths.push(rel.to_string());
+        }
+        if let Err(e) = self.fs.catchup_mirror(&paths) {
+            self.last_gc_error = Some(format!("pre-publish mirror catchup: {e}"));
+        }
     }
 
     /// Re-syncs all live referenced files + `manifest.json` from primary to mirror when lagging

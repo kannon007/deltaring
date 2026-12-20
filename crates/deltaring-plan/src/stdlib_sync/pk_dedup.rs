@@ -26,7 +26,7 @@ use crate::stdlib_sync::common::{
 };
 use crate::stdlib_sync::pk_dedup_ttl::{
     ensure_pk_ttl_cache, evict_expired_pk_slots, extract_order_keys_i64, pk_dedup_state_signature,
-    CachedPkTtl, COL_LAST_TS, COL_ORDER_KEY,
+    refresh_order_and_ttl, validate_pk_dedup_config, CachedPkTtl, COL_LAST_TS, COL_ORDER_KEY,
 };
 use crate::stdlib_sync::row_codec::{
     decode_emitted_rows, encode_full_rows, pack_row_blob, register_schema, unpack_row_blob,
@@ -67,45 +67,7 @@ pub struct PkDeduplicateUpsertCartridge {
 impl PkDeduplicateUpsertCartridge {
     /// Validates configuration and constructs a [`PkDeduplicateUpsertCartridge`].
     pub fn new(config: PkDeduplicateUpsertConfig) -> Result<Self, PlanError> {
-        if config.key_columns.is_empty() {
-            return Err(PlanError::ExprEval(
-                "pk_deduplicate_upsert requires at least one key column".to_string(),
-            ));
-        }
-        let mut seen = BTreeSet::new();
-        for col in &config.key_columns {
-            if col.trim().is_empty() {
-                return Err(PlanError::ExprEval(
-                    "pk_deduplicate_upsert key column name must be non-empty".to_string(),
-                ));
-            }
-            if !seen.insert(col.as_str()) {
-                return Err(PlanError::ExprEval(format!(
-                    "duplicate pk_deduplicate_upsert key column '{col}'"
-                )));
-            }
-        }
-        let mut seen_vals = BTreeSet::new();
-        for col in &config.value_columns {
-            if col.trim().is_empty() || !seen_vals.insert(col.as_str()) {
-                return Err(PlanError::ExprEval(format!(
-                    "invalid or duplicate pk_deduplicate_upsert value column '{col}'"
-                )));
-            }
-        }
-        if let Some(ref w_col) = config.weight_column {
-            if w_col.trim().is_empty() {
-                return Err(PlanError::ExprEval(
-                    "pk_deduplicate_upsert weight_column must be non-empty".to_string(),
-                ));
-            }
-        }
-        if config.order_by_column.as_deref().is_some_and(|c| c.trim().is_empty()) {
-            return Err(PlanError::ExprEval("pk_deduplicate_upsert order_by_column must be non-empty".into()));
-        }
-        if config.state_ttl.is_some_and(|t| t < 0) {
-            return Err(PlanError::ExprEval("pk_deduplicate_upsert state_ttl must be >= 0".into()));
-        }
+        validate_pk_dedup_config(&config)?;
         Ok(Self {
             config,
             ttl_cache: BTreeMap::new(),
@@ -230,12 +192,12 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
             return DeltaBatch::try_new(batch.envelope, empty, None, Some(ScalarBuffer::from(Vec::<i32>::new())));
         }
 
+        let pre_tag = state.state_tag();
         let cur_schema_id = register_schema(state, &src_schema)?;
         let encoded_keys = encode_key_rows(&batch.payload, &key_indices)?;
         let encoded_vals = encode_optional_rows(&batch.payload, &val_indices)?;
         let full_rows = encode_full_rows(&batch.payload)?;
 
-        let pre_tag = state.state_tag();
         let mut active_col = state.take_i64_col(COL_ACTIVE);
         let mut hash_col = state.take_i64_col(COL_HASH);
         let mut val_blob_col = state.take_blob_col(COL_VAL_BLOB);
@@ -321,7 +283,10 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                             let old_ord = oc.get(eid);
                             if self.config.order_desc { new_ord < old_ord } else { new_ord >= old_ord }
                         });
-                        if loses_order || (hash_col.get(eid) == next_hash && val_blob_col.get_bytes(eid) == Some(val_bytes)) {
+                        if loses_order {
+                            ctx.filtered_rows += 1;
+                        } else if hash_col.get(eid) == next_hash && val_blob_col.get_bytes(eid) == Some(val_bytes) {
+                            refresh_order_and_ttl(eid, new_ord, row_event_ts, &mut order_col, &mut last_ts_col, self.ttl_cache.get_mut(&cache_key));
                             ctx.filtered_rows += 1;
                         } else {
                             let raw_old = row_blob_col.get_bytes(eid).ok_or_else(|| missing_row_err(eid))?;
@@ -330,12 +295,7 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                             pack_row_blob(cur_schema_id, full_bytes, &mut self.blob_buf);
                             hash_col.write(eid, next_hash); val_blob_col.write_bytes(eid, val_bytes);
                             row_blob_col.write_bytes(eid, &self.blob_buf);
-                            if let Some(ref mut oc) = order_col { oc.write(eid, new_ord); }
-                            if let (Some(ref mut ltc), Some(c)) = (&mut last_ts_col, self.ttl_cache.get_mut(&cache_key)) {
-                                c.ts_set.remove(&(ltc.get(eid), eid));
-                                ltc.write(eid, row_event_ts);
-                                c.ts_set.insert((row_event_ts, eid));
-                            }
+                            refresh_order_and_ttl(eid, new_ord, row_event_ts, &mut order_col, &mut last_ts_col, self.ttl_cache.get_mut(&cache_key));
                             emitted.push(cur_schema_id, full_bytes); out_dlq.push(false); out_weights.push(1);
                             ctx.synthesized_rows += 1;
                         }
@@ -346,9 +306,11 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
         })();
 
         if loop_res.is_ok() && is_final_slice {
-            if let (Some(ttl), Some(ref mut ltc)) = (self.config.state_ttl, &mut last_ts_col) {
+            if let (Some(ttl), Some(ref mut ltc), Some(entry)) = (
+                self.config.state_ttl, &mut last_ts_col, self.ttl_cache.get_mut(&cache_key),
+            ) {
                 evict_expired_pk_slots(
-                    &mut self.ttl_cache, state, ttl, ctx.watermark_ts, self.config.order_by_column.is_some(),
+                    entry, state, ttl, ctx.watermark_ts, self.config.order_by_column.is_some(),
                     &mut active_col, &mut hash_col, &mut val_blob_col, &mut row_blob_col, &mut order_col, ltc,
                 );
             }
@@ -358,7 +320,11 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
         if let Some(oc) = order_col { state.put_i64_col(COL_ORDER_KEY, oc); }
         if let Some(ltc) = last_ts_col {
             state.put_i64_col(COL_LAST_TS, ltc);
-            if let Some(c) = self.ttl_cache.get_mut(&cache_key) { c.tag = state.state_tag(); }
+            if loop_res.is_ok() {
+                if let Some(c) = self.ttl_cache.get_mut(&cache_key) { c.tag = state.state_tag(); }
+            } else {
+                self.ttl_cache.remove(&cache_key);
+            }
         }
         loop_res?;
 
@@ -378,14 +344,16 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
     ) -> Result<Vec<DeltaBatch>, CoreError> {
         let Some(ttl) = self.config.state_ttl else { return Ok(Vec::new()); };
         if watermark_ts == i64::MIN { return Ok(Vec::new()); }
+        let pre_tag = state.state_tag();
         let mut active_col = state.take_i64_col(COL_ACTIVE);
         let mut hash_col = state.take_i64_col(COL_HASH);
         let mut val_blob_col = state.take_blob_col(COL_VAL_BLOB);
         let mut row_blob_col = state.take_blob_col(COL_ROW_BLOB);
         let mut order_col = self.config.order_by_column.is_some().then(|| state.take_i64_col(COL_ORDER_KEY));
         let mut last_ts_col = state.take_i64_col(COL_LAST_TS);
+        let entry = ensure_pk_ttl_cache(&mut self.ttl_cache, state, pre_tag, &active_col, &last_ts_col);
         evict_expired_pk_slots(
-            &mut self.ttl_cache, state, ttl, watermark_ts, self.config.order_by_column.is_some(),
+            entry, state, ttl, watermark_ts, self.config.order_by_column.is_some(),
             &mut active_col, &mut hash_col, &mut val_blob_col, &mut row_blob_col, &mut order_col, &mut last_ts_col,
         );
         state.put_i64_col(COL_ACTIVE, active_col); state.put_i64_col(COL_HASH, hash_col);
@@ -394,5 +362,130 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
         state.put_i64_col(COL_LAST_TS, last_ts_col);
         if let Some(c) = self.ttl_cache.get_mut(&(state.vnode_id, state.slot_id)) { c.tag = state.state_tag(); }
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int64Array, StringViewArray};
+    use deltaring_core::FrameEnvelope;
+
+    fn mk_pk_batch(wm: i64, ids: &[i64], vals: &[&str], seqs: &[i64]) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Utf8View, false),
+            Field::new("seq", DataType::Int64, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(StringViewArray::from(vals.to_vec())),
+                Arc::new(Int64Array::from(seqs.to_vec())),
+            ],
+        )
+        .unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, wm, 1, ids.len() as u32), rb, None, None).unwrap()
+    }
+
+    #[test]
+    fn pk_dedup_ttl_cache_hits_across_batches_and_watermarks_without_rebuild() {
+        let cfg = PkDeduplicateUpsertConfig {
+            key_columns: vec!["id".into()],
+            value_columns: vec!["val".into()],
+            weight_column: None,
+            order_by_column: Some("seq".into()),
+            order_desc: true,
+            state_ttl: Some(100),
+        };
+        let mut op = PkDeduplicateUpsertCartridge::new(cfg).unwrap();
+        let mut state = VNodeState::new(0);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+
+        // Wave 1: builds cache ONCE (rebuilds == 1).
+        op.process(&mut ctx, mk_pk_batch(100, &[1, 2, 3], &["a", "b", "c"], &[1, 1, 1]), &mut state).unwrap();
+        assert_eq!(op.ttl_cache.get(&(0, 0)).unwrap().rebuilds, 1);
+
+        // Wave 2..4 + multiple on_watermark calls MUST hit cache (rebuilds stays 1!).
+        ctx.watermark_ts = 150;
+        op.process(&mut ctx, mk_pk_batch(150, &[4, 5], &["d", "e"], &[1, 1]), &mut state).unwrap();
+        ctx.watermark_ts = 180;
+        op.process(&mut ctx, mk_pk_batch(180, &[1, 2], &["a2", "b"], &[2, 2]), &mut state).unwrap();
+        op.on_watermark(&mut ctx, 210, 0, &mut state).unwrap();
+        ctx.watermark_ts = 220;
+        op.process(&mut ctx, mk_pk_batch(220, &[6], &["f"], &[1]), &mut state).unwrap();
+        op.on_watermark(&mut ctx, 400, 0, &mut state).unwrap();
+        assert_eq!(
+            op.ttl_cache.get(&(0, 0)).unwrap().rebuilds,
+            1,
+            "TTL cache must achieve 100% hit rate across batches and watermarks without rebuilding"
+        );
+        assert_eq!(state.index.active_entities(), 0);
+
+        // Swapping in a distinct VNodeState (crash recovery / rollback) MUST detect tag mismatch & rebuild.
+        let mut fresh_state = VNodeState::new(0);
+        ctx.watermark_ts = 500;
+        op.process(&mut ctx, mk_pk_batch(500, &[99], &["z"], &[1]), &mut fresh_state).unwrap();
+        assert_eq!(op.ttl_cache.get(&(0, 0)).unwrap().rebuilds, 2);
+        assert_eq!(fresh_state.index.active_entities(), 1);
+    }
+
+    #[test]
+    fn pk_dedup_equal_value_newer_row_advances_order_col_and_refreshes_ttl() {
+        // 1) order_desc = true (latest seq wins) + state_ttl = 100
+        let cfg = PkDeduplicateUpsertConfig {
+            key_columns: vec!["id".into()],
+            value_columns: vec!["val".into()],
+            weight_column: None,
+            order_by_column: Some("seq".into()),
+            order_desc: true,
+            state_ttl: Some(100),
+        };
+        let mut op = PkDeduplicateUpsertCartridge::new(cfg).unwrap();
+        let mut state = VNodeState::new(0);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+
+        // Insert (id=1, val="A", seq=10) at wm=100 -> emitted (+1).
+        let out1 = op.process(&mut ctx, mk_pk_batch(100, &[1], &["A"], &[10]), &mut state).unwrap();
+        assert_eq!(out1.num_rows(), 1);
+
+        // Equal-value NEWER row (id=1, val="A", seq=20) at wm=180 -> filtered, MUST advance order_col=20 & last_ts=180!
+        ctx.watermark_ts = 180;
+        let out2 = op.process(&mut ctx, mk_pk_batch(180, &[1], &["A"], &[20]), &mut state).unwrap();
+        assert_eq!(out2.num_rows(), 0);
+        assert_eq!(ctx.filtered_rows, 1);
+
+        // Out-of-order stale row (id=1, val="STALE", seq=15) -> 15 < 20 MUST be rejected!
+        ctx.watermark_ts = 190;
+        let out3 = op.process(&mut ctx, mk_pk_batch(190, &[1], &["STALE"], &[15]), &mut state).unwrap();
+        assert_eq!(out3.num_rows(), 0, "stale seq=15 must NOT overwrite newer equal-value seq=20");
+        assert_eq!(ctx.filtered_rows, 2);
+
+        // Watermark 220 (cutoff=120): original last_ts=100 would have expired, refreshed last_ts=180 stays alive!
+        op.on_watermark(&mut ctx, 220, 0, &mut state).unwrap();
+        assert_eq!(state.index.active_entities(), 1, "refreshed TTL must keep active key alive at wm=220");
+
+        // Watermark 285 (cutoff=185 >= 180): now evicts cleanly.
+        op.on_watermark(&mut ctx, 285, 0, &mut state).unwrap();
+        assert_eq!(state.index.active_entities(), 0);
+
+        // 2) order_desc = false (earliest seq wins): equal-value earlier seq=5 lowers order_col so seq=7 loses.
+        let cfg_asc = PkDeduplicateUpsertConfig {
+            key_columns: vec!["id".into()],
+            value_columns: vec!["val".into()],
+            weight_column: None,
+            order_by_column: Some("seq".into()),
+            order_desc: false,
+            state_ttl: None,
+        };
+        let mut op_asc = PkDeduplicateUpsertCartridge::new(cfg_asc).unwrap();
+        let mut st_asc = VNodeState::new(0);
+        let mut ctx_asc = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+        op_asc.process(&mut ctx_asc, mk_pk_batch(100, &[1], &["A"], &[10]), &mut st_asc).unwrap();
+        let eq_early = op_asc.process(&mut ctx_asc, mk_pk_batch(100, &[1], &["A"], &[5]), &mut st_asc).unwrap();
+        assert_eq!(eq_early.num_rows(), 0);
+        let mid_loser = op_asc.process(&mut ctx_asc, mk_pk_batch(100, &[1], &["BAD"], &[7]), &mut st_asc).unwrap();
+        assert_eq!(mid_loser.num_rows(), 0, "seq=7 must lose against updated order_col=5");
     }
 }

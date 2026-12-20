@@ -3,10 +3,11 @@
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::Arc;
 
 use deltaring_core::CoreError;
 
-use crate::mode_b::{next_prefix_bound, strip_mode_b_prefix, KvBackend, ScanPage, UndoEntry};
+use crate::mode_b::{next_prefix_bound, strip_mode_b_prefix, KvBackend, ScanPage};
 
 pub(crate) const META_COMMITTED_EPOCH: &[u8] = b"__committed_epoch";
 pub(crate) const META_UNDO_BASE_EPOCH: &[u8] = b"__undo_base_epoch";
@@ -46,16 +47,86 @@ pub(crate) fn decode_u64_be(label: &str, raw: &[u8]) -> Result<u64, CoreError> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-/// Uncommitted Mode-B overlay map paired with an optional per-frame savepoint undo log
-/// and a pending durability-sync epoch marker.
+/// Uncommitted Mode-B overlay map paired with an optional immutable in-flight commit snapshot,
+/// per-frame savepoint undo log, and pending durability-sync epoch marker.
 #[derive(Default)]
 pub(crate) struct OverlayState {
     pub(crate) map: OverlayMap,
+    pub(crate) flushing: Option<Arc<OverlayMap>>,
     savepoint_undo: Option<Vec<SavepointEntry>>,
     pub(crate) pending_sync_epoch: Option<u64>,
 }
 
 impl OverlayState {
+    /// Looks up `key` across active uncommitted mutations first, then any in-flight flush snapshot.
+    #[inline]
+    pub(crate) fn lookup(&self, key: &[u8]) -> Option<&Option<Vec<u8>>> {
+        if let Some(v) = self.map.get(key) {
+            return Some(v);
+        }
+        self.flushing.as_ref().and_then(|fl| fl.get(key))
+    }
+
+    /// Snapshots `self.map` into `self.flushing` so `commit_epoch` can release `overlay` write lock
+    /// during backend I/O while preserving atomic read visibility.
+    pub(crate) fn begin_flush(&mut self) -> (Arc<OverlayMap>, Option<Vec<SavepointEntry>>, bool) {
+        let snap = Arc::new(std::mem::take(&mut self.map));
+        self.flushing = Some(Arc::clone(&snap));
+        let saved_sp = self.savepoint_undo.take();
+        let need_pre_sync = self.pending_sync_epoch.is_some();
+        (snap, saved_sp, need_pre_sync)
+    }
+
+    /// Restores a failed `begin_flush` snapshot underneath any newer mutations in `self.map`.
+    pub(crate) fn rollback_flush(
+        &mut self,
+        snap: Arc<OverlayMap>,
+        saved_sp: Option<Vec<SavepointEntry>>,
+    ) {
+        self.flushing = None;
+        if self.map.is_empty() {
+            self.map = Arc::try_unwrap(snap).unwrap_or_else(|a| (*a).clone());
+            self.savepoint_undo = saved_sp;
+        } else {
+            for (k, v) in snap.iter() {
+                self.map.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+
+    /// Applies `flushing` then active `map` range entries onto a backend prefix scan result.
+    pub(crate) fn apply_range_to_merged(
+        &self,
+        bounds: (Bound<Vec<u8>>, Bound<Vec<u8>>),
+        merged: &mut BTreeMap<Vec<u8>, Vec<u8>>,
+    ) {
+        let apply = |src: &OverlayMap, dst: &mut BTreeMap<Vec<u8>, Vec<u8>>| {
+            for (k, v_opt) in src.range(bounds.clone()) {
+                match v_opt {
+                    Some(v) => { dst.insert(k.clone(), v.clone()); }
+                    None => { dst.remove(k); }
+                }
+            }
+        };
+        if let Some(ref fl) = self.flushing {
+            apply(fl, merged);
+        }
+        apply(&self.map, merged);
+    }
+
+    /// Builds a prefix-scoped merged overlay only when an in-flight flush snapshot is active.
+    pub(crate) fn merged_prefix_overlay(&self, phys_prefix: &[u8]) -> Option<OverlayMap> {
+        let fl = self.flushing.as_ref()?;
+        let bounds = prefix_page_bounds(phys_prefix, None)?;
+        let mut out = OverlayMap::new();
+        for (k, v) in fl.range(bounds.clone()) {
+            out.insert(k.clone(), v.clone());
+        }
+        for (k, v) in self.map.range(bounds) {
+            out.insert(k.clone(), v.clone());
+        }
+        Some(out)
+    }
     /// Inserts a mutation into the overlay, recording its prior entry if a savepoint is active.
     pub(crate) fn insert_with_undo(&mut self, key: Vec<u8>, val: Option<Vec<u8>>) {
         let prev = self.map.insert(key.clone(), val);
@@ -237,80 +308,4 @@ pub(crate) fn scan_merged_prefix_page<B: KvBackend>(
     }
     let next_cursor = has_more.then(|| out.last().map(|(k, _)| k.clone())).flatten();
     Ok(ScanPage { items: out, next_cursor })
-}
-
-/// Encodes undo entries as `[count_u32_le | (key_len_u32_le, key, has_prior_u8, [val_len, val])*]`.
-pub(crate) fn encode_undo_log(entries: &[UndoEntry]) -> Result<Vec<u8>, CoreError> {
-    let count = u32::try_from(entries.len())
-        .map_err(|_| CoreError::StateStore("undo entry count exceeds u32".into()))?;
-    let mut out = Vec::with_capacity(4 + entries.len() * 24);
-    out.extend_from_slice(&count.to_le_bytes());
-    for (key, prior) in entries {
-        let klen = u32::try_from(key.len())
-            .map_err(|_| CoreError::StateStore("undo key length exceeds u32".into()))?;
-        out.extend_from_slice(&klen.to_le_bytes());
-        out.extend_from_slice(key);
-        match prior {
-            Some(val) => {
-                out.push(1);
-                let vlen = u32::try_from(val.len())
-                    .map_err(|_| CoreError::StateStore("undo value length exceeds u32".into()))?;
-                out.extend_from_slice(&vlen.to_le_bytes());
-                out.extend_from_slice(val);
-            }
-            None => out.push(0),
-        }
-    }
-    Ok(out)
-}
-
-/// Decodes an undo log produced by [`encode_undo_log`].
-pub(crate) fn decode_undo_log(bytes: &[u8]) -> Result<Vec<UndoEntry>, CoreError> {
-    let read_u32 = |pos: &mut usize| -> Result<usize, CoreError> {
-        let end = pos
-            .checked_add(4)
-            .ok_or_else(|| CoreError::StateStore("undo offset overflow".into()))?;
-        let s = bytes
-            .get(*pos..end)
-            .ok_or_else(|| CoreError::StateStore("truncated undo header".into()))?;
-        *pos = end;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
-    };
-    let read_slice = |pos: &mut usize, len: usize| -> Result<Vec<u8>, CoreError> {
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| CoreError::StateStore("undo slice overflow".into()))?;
-        let s = bytes
-            .get(*pos..end)
-            .ok_or_else(|| CoreError::StateStore("truncated undo payload".into()))?;
-        *pos = end;
-        Ok(s.to_vec())
-    };
-    let mut pos = 0usize;
-    let count = read_u32(&mut pos)?;
-    let mut out = Vec::with_capacity(count.min(4096));
-    for _ in 0..count {
-        let klen = read_u32(&mut pos)?;
-        let key = read_slice(&mut pos, klen)?;
-        let tag = *bytes
-            .get(pos)
-            .ok_or_else(|| CoreError::StateStore("truncated undo tag".into()))?;
-        pos += 1;
-        let prior = match tag {
-            0 => None,
-            1 => {
-                let vlen = read_u32(&mut pos)?;
-                Some(read_slice(&mut pos, vlen)?)
-            }
-            other => return Err(CoreError::StateStore(format!("invalid undo tag: {other}"))),
-        };
-        out.push((key, prior));
-    }
-    if pos != bytes.len() {
-        return Err(CoreError::StateStore(format!(
-            "trailing undo bytes: {pos}/{}",
-            bytes.len()
-        )));
-    }
-    Ok(out)
 }

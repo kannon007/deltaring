@@ -149,6 +149,12 @@ fn eval_node(expr: &DlqSafeExpr, batch: &DeltaBatch) -> Result<EvalOut, PlanErro
             crate::expr_nested::eval_coalesce(evals, rows)
         }
         DlqSafeExpr::ScalarFn { func, args } => {
+            if *func == crate::expr_funcs::ScalarFunc::StructField && args.len() == 2 {
+                if let DlqSafeExpr::Literal(LiteralValue::Utf8(field_name)) = &args[1] {
+                    let st = eval_node(&args[0], batch)?;
+                    return crate::expr_nested::eval_struct_field_named(st, field_name);
+                }
+            }
             let mut evals = Vec::with_capacity(args.len());
             for a in args {
                 evals.push(eval_node(a, batch)?);

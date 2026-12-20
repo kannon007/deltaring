@@ -1,27 +1,28 @@
 //! `EventTimeWindowCartridge` — pure-SoA deterministic Tumbling & Sliding event-time windows.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads, and zero persistent
-//! state on `self`. All window accumulators, watermarks, and key schemas live in `VNodeState`,
-//! surviving crash recovery and guaranteeing bit-exact determinism across `batch=64` vs `16,384`.
+//! state on `self`. All window accumulators, watermarks, envelope IDs, and key schemas live in
+//! `VNodeState`, surviving crash recovery and guaranteeing bit-exact `batch=64 == 16,384` parity.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
 use deltaring_core::{
-    deterministic_hash64, frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqErrorCode,
-    FrameEnvelope,
+    frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqErrorCode, FrameEnvelope,
 };
 use deltaring_ring::{EvalContext, OperatorCartridge, OperatorStateSchema};
-use deltaring_state::{VNodePagedColumn, VNodeState};
+use deltaring_state::{VNodeBlobColumn, VNodePagedColumn, VNodeState};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_quant::window_acc::{
-    assign_windows, build_window_output_batch, extremes_max, extremes_min, update_extremes_blob,
-    FlushedWindow, WindowAggKind, WindowKind, MAX_SLIDING_PANES_PER_EVENT,
+    assign_windows, build_window_output_batch, check_panes_finite, persist_window_envelope_meta,
+    read_window_envelope_meta, validate_window_config, window_state_signature, FlushedWindow,
+    WindowAggKind, WindowKind,
 };
+use crate::stdlib_quant::window_extremes::ExtremesCols;
 use crate::stdlib_sync::common::{
     build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, resolve_column_indices,
 };
@@ -36,7 +37,6 @@ const COL_W_END: &str = "__win_end";
 const COL_COUNT: &str = "__win_count";
 const COL_SUM: &str = "__win_sum";
 const COL_KEY_ROW: &str = "__win_key_row";
-const COL_EXTREMES: &str = "__win_extremes";
 
 /// Strict JSON configuration for `event_time_window` / `event_time_window_agg`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,7 +65,6 @@ pub struct EventTimeWindowCartridge {
     needs_extremes: bool,
     /// Identity-verified transient cache `(w_end, eid)` per `(vnode_id, slot_id)`; rebuilt on tag mismatch.
     open_cache: BTreeMap<(u16, u16), CachedWindowState>,
-    last_envelope: Option<FrameEnvelope>,
     key_buf: Vec<u8>,
     ext_buf: Vec<u8>,
 }
@@ -73,53 +72,14 @@ pub struct EventTimeWindowCartridge {
 impl EventTimeWindowCartridge {
     /// Validates configuration and constructs an [`EventTimeWindowCartridge`].
     pub fn new(config: EventTimeWindowConfig) -> Result<Self, PlanError> {
-        if config.key_columns.is_empty() {
-            return Err(PlanError::ExprEval("event_time_window requires at least one key column".into()));
-        }
-        let mut seen_keys = BTreeSet::new();
-        for col in &config.key_columns {
-            if col.trim().is_empty() || !seen_keys.insert(col.as_str()) {
-                return Err(PlanError::ExprEval(format!("invalid or duplicate event_time_window key column '{col}'")));
-            }
-        }
-        if config.timestamp_column.trim().is_empty() || config.value_column.trim().is_empty() {
-            return Err(PlanError::ExprEval("event_time_window timestamp_column and value_column must be non-empty".into()));
-        }
-        match config.window_type {
-            WindowKind::Tumbling { size } if size <= 0 => {
-                return Err(PlanError::ExprEval("tumbling window size must be > 0".into()));
-            }
-            WindowKind::Sliding { size, slide } => {
-                if size <= 0 || slide <= 0 || slide > size {
-                    return Err(PlanError::ExprEval("sliding window requires size > 0, slide > 0, and slide <= size".into()));
-                }
-                let panes = (i128::from(size) + i128::from(slide) - 1) / i128::from(slide);
-                if panes > MAX_SLIDING_PANES_PER_EVENT {
-                    return Err(PlanError::ExprEval(format!("sliding window pane fan-out {panes} exceeds cap {MAX_SLIDING_PANES_PER_EVENT}")));
-                }
-            }
-            WindowKind::Tumbling { .. } => {}
-        }
-        if config.aggregations.is_empty() {
-            return Err(PlanError::ExprEval("event_time_window requires at least one aggregation".into()));
-        }
-        let mut seen_aggs = BTreeSet::new();
-        for &agg in &config.aggregations {
-            if !seen_aggs.insert(agg) {
-                return Err(PlanError::ExprEval(format!("duplicate event_time_window aggregation '{agg:?}'")));
-            }
-        }
-        if config.allowed_lateness < 0 || config.max_open_window_ttl.is_some_and(|t| t < 0) {
-            return Err(PlanError::ExprEval("event_time_window allowed_lateness and max_open_window_ttl must be >= 0".into()));
-        }
+        validate_window_config(&config)?;
         let needs_extremes = WindowAggKind::needs_extremes(&config.aggregations);
         Ok(Self {
             config,
             needs_extremes,
             open_cache: BTreeMap::new(),
-            last_envelope: None,
             key_buf: Vec::with_capacity(64),
-            ext_buf: Vec::with_capacity(128),
+            ext_buf: Vec::with_capacity(256),
         })
     }
 
@@ -134,21 +94,27 @@ impl EventTimeWindowCartridge {
     }
 
     fn ensure_cached_state(
-        &mut self, state: &VNodeState, pre_tag: (u64, u64), w_end_col: &VNodePagedColumn<i64>,
+        &mut self,
+        state: &VNodeState,
+        pre_tag: (u64, u64),
+        w_end_col: &VNodePagedColumn<i64>,
+        key_row_col: &VNodeBlobColumn,
     ) -> Result<&mut CachedWindowState, CoreError> {
         let key = (state.vnode_id, state.slot_id);
         if !self.open_cache.get(&key).is_some_and(|c| c.tag == pre_tag) {
             let mut open_set = BTreeSet::new();
             if state.index.active_entities() > 0 {
                 for eid in 0..state.index.high_water_mark() {
-                    if state.index.is_occupied(eid) {
+                    if state.index.is_occupied(eid) && key_row_col.get_bytes(eid).is_some() {
                         open_set.insert((w_end_col.get(eid), eid));
                     }
                 }
             }
             let key_schema = state.get_meta_blob(META_KEY_SCHEMA).map(decode_schema_json).transpose()?;
             if !self.open_cache.contains_key(&key) {
-                while self.open_cache.len() >= MAX_OPEN_CACHE_ENTRIES { self.open_cache.pop_first(); }
+                while self.open_cache.len() >= MAX_OPEN_CACHE_ENTRIES {
+                    self.open_cache.pop_first();
+                }
             }
             self.open_cache.insert(key, CachedWindowState { tag: pre_tag, key_schema, open_set });
         }
@@ -174,52 +140,71 @@ impl EventTimeWindowCartridge {
         Ok(schema)
     }
 
+    fn build_window_key(buf: &mut Vec<u8>, w_end: i64, w_start: i64, kb: &[u8]) {
+        buf.clear();
+        buf.push(WIN_KEY_TAG);
+        buf.extend_from_slice(&w_end.to_le_bytes());
+        buf.extend_from_slice(&w_start.to_le_bytes());
+        buf.extend_from_slice(kb);
+    }
+
     fn flush_closed_windows(&mut self, state: &mut VNodeState, wm: i64) -> Result<Vec<FlushedWindow>, CoreError> {
-        if wm == i64::MIN { return Ok(Vec::new()); }
+        if wm == i64::MIN {
+            return Ok(Vec::new());
+        }
         let pre_tag = state.state_tag();
         let prev = state.get_scalar_i64(SCALAR_WM).unwrap_or(i64::MIN);
         let effective_wm = prev.max(wm);
-        if effective_wm != prev { state.set_scalar_i64(SCALAR_WM, effective_wm); }
+        if effective_wm != prev {
+            state.set_scalar_i64(SCALAR_WM, effective_wm);
+        }
 
         let (mut w_start_col, mut w_end_col) = (state.take_i64_col(COL_W_START), state.take_i64_col(COL_W_END));
         let (mut count_col, mut sum_col) = (state.take_i64_col(COL_COUNT), state.take_f64_col(COL_SUM));
         let mut key_row_col = state.take_blob_col(COL_KEY_ROW);
-        let mut ext_col = self.needs_extremes.then(|| state.take_blob_col(COL_EXTREMES));
+        let mut ext_cols = self.needs_extremes.then(|| ExtremesCols::take(state));
+        let cache_key = (state.vnode_id, state.slot_id);
 
-        let close_cutoff = effective_wm.saturating_sub(self.config.allowed_lateness);
-        let ttl_cutoff = self.config.max_open_window_ttl.map(|t| effective_wm.saturating_sub(t));
-        let max_cutoff = ttl_cutoff.map_or(close_cutoff, |t| close_cutoff.max(t));
-        let open_set = &mut self.ensure_cached_state(state, pre_tag, &w_end_col)?.open_set;
-        let to_close: Vec<(i64, u32)> = open_set.range(..=(max_cutoff, u32::MAX)).copied().collect();
-        let mut flushed = Vec::with_capacity(to_close.len());
+        let res: Result<Vec<FlushedWindow>, CoreError> = (|| {
+            let close_cutoff = effective_wm.saturating_sub(self.config.allowed_lateness);
+            let ttl_cutoff = self.config.max_open_window_ttl.map(|t| effective_wm.saturating_sub(t));
+            let max_cutoff = ttl_cutoff.map_or(close_cutoff, |t| close_cutoff.max(t));
+            let open_set = &mut self.ensure_cached_state(state, pre_tag, &w_end_col, &key_row_col)?.open_set;
+            let to_close: Vec<(i64, u32)> = open_set.range(..=(max_cutoff, u32::MAX)).copied().collect();
+            let mut flushed = Vec::with_capacity(to_close.len());
 
-        for (w_end, eid) in to_close {
-            open_set.remove(&(w_end, eid));
-            let count = count_col.get(eid);
-            let expired_silent = w_end > close_cutoff && ttl_cutoff.is_some_and(|tc| w_end <= tc);
-            if count > 0 && !expired_silent {
-                if let Some(kb) = key_row_col.get_bytes(eid) {
-                    let ext_bytes = ext_col.as_ref().and_then(|c| c.get_bytes(eid));
-                    flushed.push(FlushedWindow {
-                        w_end, w_start: w_start_col.get(eid), key_bytes: kb.to_vec(), count,
-                        sum: sum_col.get(eid), min_val: extremes_min(ext_bytes), max_val: extremes_max(ext_bytes),
-                    });
+            for (w_end, eid) in to_close {
+                open_set.remove(&(w_end, eid));
+                let count = count_col.get(eid);
+                let expired_silent = w_end > close_cutoff && ttl_cutoff.is_some_and(|tc| w_end <= tc);
+                if count > 0 && !expired_silent {
+                    if let Some(kb) = key_row_col.get_bytes(eid) {
+                        let (min_val, max_val) = ext_cols.as_ref().map_or((0.0, 0.0), |ec| ec.compute_min_max(eid));
+                        flushed.push(FlushedWindow {
+                            w_end, w_start: w_start_col.get(eid), key_bytes: kb.to_vec(), count,
+                            sum: sum_col.get(eid), min_val, max_val,
+                        });
+                    }
                 }
+                w_start_col.reset_slot(eid); w_end_col.reset_slot(eid);
+                count_col.reset_slot(eid); sum_col.reset_slot(eid); key_row_col.reset_slot(eid);
+                if let Some(ref mut ec) = ext_cols { ec.retire_window(state, eid); }
+                state.index.retire_entity(eid);
             }
-            w_start_col.reset_slot(eid); w_end_col.reset_slot(eid);
-            count_col.reset_slot(eid); sum_col.reset_slot(eid); key_row_col.reset_slot(eid);
-            if let Some(ref mut ec) = ext_col { ec.reset_slot(eid); }
-            state.index.retire_entity(eid);
-        }
+            flushed.sort_by(|a, b| (a.w_end, a.w_start, a.key_bytes.as_slice()).cmp(&(b.w_end, b.w_start, b.key_bytes.as_slice())));
+            Ok(flushed)
+        })();
 
         state.put_i64_col(COL_W_START, w_start_col); state.put_i64_col(COL_W_END, w_end_col);
         state.put_i64_col(COL_COUNT, count_col); state.put_f64_col(COL_SUM, sum_col);
         state.put_blob_col(COL_KEY_ROW, key_row_col);
-        if let Some(ec) = ext_col { state.put_blob_col(COL_EXTREMES, ec); }
-        if let Some(c) = self.open_cache.get_mut(&(state.vnode_id, state.slot_id)) { c.tag = state.state_tag(); }
-
-        flushed.sort_by(|a, b| (a.w_end, a.w_start, a.key_bytes.as_slice()).cmp(&(b.w_end, b.w_start, b.key_bytes.as_slice())));
-        Ok(flushed)
+        if let Some(ec) = ext_cols { ec.put(state); }
+        if res.is_ok() {
+            if let Some(c) = self.open_cache.get_mut(&cache_key) { c.tag = state.state_tag(); }
+        } else {
+            self.open_cache.remove(&cache_key);
+        }
+        res
     }
 }
 
@@ -248,17 +233,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
     }
 
     fn state_schema_signature(&self) -> Option<OperatorStateSchema> {
-        let mut cols = vec![
-            "__win_start:I64".into(), "__win_end:I64".into(),
-            "__win_count:I64".into(), "__win_sum:F64".into(), "__win_key_row:Blob".into(),
-        ];
-        if self.needs_extremes { cols.push("__win_extremes:Blob".into()); }
-        let structural = format!("event_time_window|{:?}|{:?}|{}|{}", self.config.window_type, self.config.aggregations, self.config.timestamp_column, self.config.value_column);
-        Some(OperatorStateSchema {
-            slot_id: 0, operator_kind: "event_time_window".into(),
-            key_columns: self.config.key_columns.clone(), state_columns: cols,
-            config_compat_hash: deterministic_hash64(structural.as_bytes()),
-        })
+        Some(window_state_signature(&self.config, self.needs_extremes))
     }
 
     fn process(
@@ -271,7 +246,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
         let key_indices = resolve_column_indices(&src_schema, &self.config.key_columns)?;
         let key_schema = batch.payload.project(&key_indices)?.schema();
         self.persist_key_schema(state, &key_schema)?;
-        self.last_envelope = Some(batch.envelope);
+        persist_window_envelope_meta(state, &batch.envelope);
 
         let ts_arr = batch.col_i64_or_dlq(&self.config.timestamp_column)?;
         let val_arr = batch.col_f64_or_dlq(&self.config.value_column)?;
@@ -287,60 +262,90 @@ impl OperatorCartridge for EventTimeWindowCartridge {
             let (mut w_start_col, mut w_end_col) = (state.take_i64_col(COL_W_START), state.take_i64_col(COL_W_END));
             let (mut count_col, mut sum_col) = (state.take_i64_col(COL_COUNT), state.take_f64_col(COL_SUM));
             let mut key_row_col = state.take_blob_col(COL_KEY_ROW);
-            let mut ext_col = self.needs_extremes.then(|| state.take_blob_col(COL_EXTREMES));
+            let mut ext_cols = self.needs_extremes.then(|| ExtremesCols::take(state));
             let cache_key = (state.vnode_id, state.slot_id);
-            let cached = self.ensure_cached_state(state, pre_tag, &w_end_col)?;
-            cached.key_schema = Some(Arc::clone(&key_schema));
 
-            for r in 0..rows {
-                let kb = encoded_keys.row(r);
-                let kb = kb.as_ref();
-                if !batch.is_row_valid(r) {
-                    let code = batch.dlq_entries.iter().find(|e| e.row_offset == r as u32)
-                        .map_or(DlqErrorCode::MalformedPayload, |e| e.code);
-                    dirty_rows.push((kb.to_vec(), code));
-                    continue;
-                }
-                if has_null_in_cols(&batch.payload, &key_indices, r) {
-                    dirty_rows.push((kb.to_vec(), DlqErrorCode::ConstraintViolation));
-                    continue;
-                }
+            let loop_res: Result<(), CoreError> = (|| {
+                let cached = self.ensure_cached_state(state, pre_tag, &w_end_col, &key_row_col)?;
+                cached.key_schema = Some(Arc::clone(&key_schema));
+                let mut batch_ext: BTreeMap<u32, Vec<(u64, i64)>> = BTreeMap::new();
 
-                let (ts, val, w) = (ts_arr.value(r), val_arr.value(r), batch.z_weight(r));
-                if w != 0 {
-                    let w64 = i64::from(w);
-                    for (w_start, w_end) in assign_windows(ts, self.config.window_type) {
-                        if w_end.saturating_add(self.config.allowed_lateness) <= prev_wm {
+                for r in 0..rows {
+                    let kb = encoded_keys.row(r);
+                    let kb = kb.as_ref();
+                    if !batch.is_row_valid(r) {
+                        let code = batch.dlq_entries.iter().find(|e| e.row_offset == r as u32)
+                            .map_or(DlqErrorCode::MalformedPayload, |e| e.code);
+                        dirty_rows.push((kb.to_vec(), code));
+                        continue;
+                    }
+                    if has_null_in_cols(&batch.payload, &key_indices, r) {
+                        dirty_rows.push((kb.to_vec(), DlqErrorCode::ConstraintViolation));
+                        continue;
+                    }
+
+                    let (ts, val, w) = (ts_arr.value(r), val_arr.value(r), batch.z_weight(r));
+                    if w != 0 {
+                        let w64 = i64::from(w);
+                        let delta_sum = val * (w64 as f64);
+                        if !delta_sum.is_finite() {
+                            dirty_rows.push((kb.to_vec(), DlqErrorCode::NonFiniteFloat));
                             continue;
                         }
-                        self.key_buf.clear();
-                        self.key_buf.push(WIN_KEY_TAG);
-                        self.key_buf.extend_from_slice(&w_end.to_le_bytes());
-                        self.key_buf.extend_from_slice(&w_start.to_le_bytes());
-                        self.key_buf.extend_from_slice(kb);
-                        let eid = state.index.resolve_bytes(&self.key_buf);
-                        if key_row_col.get_bytes(eid).is_none() {
-                            w_start_col.write(eid, w_start);
-                            w_end_col.write(eid, w_end);
-                            key_row_col.write_bytes(eid, kb);
-                            self.open_cache.get_mut(&cache_key).expect("open_cache").open_set.insert((w_end, eid));
+                        let panes = assign_windows(ts, self.config.window_type);
+                        if let Some(code) = check_panes_finite(
+                            state, &panes, self.config.allowed_lateness, prev_wm,
+                            kb, w64, delta_sum, &count_col, &sum_col, &mut self.key_buf,
+                        ) {
+                            dirty_rows.push((kb.to_vec(), code));
+                            continue;
                         }
-                        count_col.write(eid, count_col.get(eid) + w64);
-                        sum_col.write(eid, sum_col.get(eid) + val * (w64 as f64));
-                        if let Some(ref mut ec) = ext_col {
-                            update_extremes_blob(ec.get_bytes(eid), val, w64, &mut self.ext_buf);
-                            if self.ext_buf.is_empty() { ec.reset_slot(eid); } else { ec.write_bytes(eid, &self.ext_buf); }
+
+                        for &(w_start, w_end) in &panes {
+                            if w_end.saturating_add(self.config.allowed_lateness) <= prev_wm { continue; }
+                            Self::build_window_key(&mut self.key_buf, w_end, w_start, kb);
+                            let eid = state.index.resolve_bytes(&self.key_buf);
+                            if key_row_col.get_bytes(eid).is_none() {
+                                w_start_col.write(eid, w_start);
+                                w_end_col.write(eid, w_end);
+                                key_row_col.write_bytes(eid, kb);
+                                self.open_cache.get_mut(&cache_key).expect("open_cache").open_set.insert((w_end, eid));
+                            }
+                            let next_count = count_col.get(eid) + w64;
+                            let next_sum = sum_col.get(eid) + delta_sum;
+                            count_col.write(eid, next_count);
+                            sum_col.write(eid, next_sum);
+                            if let Some(ref mut ec) = ext_cols { ec.record_row(eid, val, w64, &mut batch_ext); }
+                            if w64 < 0 && next_count == 0 && next_sum == 0.0
+                                && ext_cols.as_ref().is_none_or(|ec| ec.is_window_empty(eid, batch_ext.get(&eid).map(Vec::as_slice)))
+                            {
+                                batch_ext.remove(&eid);
+                                self.open_cache.get_mut(&cache_key).expect("open_cache").open_set.remove(&(w_end, eid));
+                                w_start_col.reset_slot(eid); w_end_col.reset_slot(eid);
+                                count_col.reset_slot(eid); sum_col.reset_slot(eid); key_row_col.reset_slot(eid);
+                                if let Some(ref mut ec) = ext_cols { ec.retire_window(state, eid); }
+                                state.index.retire_entity(eid);
+                            }
                         }
                     }
+                    ctx.filtered_rows += 1;
                 }
-                ctx.filtered_rows += 1;
-            }
+                if let Some(ref mut ec) = ext_cols {
+                    ec.flush_batch(state, batch_ext, &mut self.ext_buf);
+                }
+                Ok(())
+            })();
 
             state.put_i64_col(COL_W_START, w_start_col); state.put_i64_col(COL_W_END, w_end_col);
             state.put_i64_col(COL_COUNT, count_col); state.put_f64_col(COL_SUM, sum_col);
             state.put_blob_col(COL_KEY_ROW, key_row_col);
-            if let Some(ec) = ext_col { state.put_blob_col(COL_EXTREMES, ec); }
-            if let Some(c) = self.open_cache.get_mut(&cache_key) { c.tag = state.state_tag(); }
+            if let Some(ec) = ext_cols { ec.put(state); }
+            if loop_res.is_ok() {
+                if let Some(c) = self.open_cache.get_mut(&cache_key) { c.tag = state.state_tag(); }
+            } else {
+                self.open_cache.remove(&cache_key);
+            }
+            loop_res?;
         }
 
         let flushed = if is_final_slice { self.flush_closed_windows(state, ctx.watermark_ts)? } else { Vec::new() };
@@ -370,12 +375,182 @@ impl OperatorCartridge for EventTimeWindowCartridge {
         ctx.synthesized_rows += n as u64;
         let (payload, _, _) =
             build_window_output_batch(&key_schema, &self.config.aggregations, flushed, Vec::new())?;
-        let base = self.last_envelope.unwrap_or_else(|| {
-            FrameEnvelope::new_data(0, 0, vnode_id, 0, watermark_ts, 1, n as u32)
-        });
+        let (pipeline_id, table_id, schema_ver) = read_window_envelope_meta(state);
         let env = FrameEnvelope::new_data(
-            base.pipeline_id, base.table_id, vnode_id, ctx.epoch_id, watermark_ts, base.schema_ver, n as u32,
+            pipeline_id, table_id, vnode_id, ctx.epoch_id, watermark_ts, schema_ver, n as u32,
         );
         Ok(vec![DeltaBatch::try_new(env, payload, None, None)?])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Float64Array, Int64Array, RecordBatch, StringViewArray};
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::{DataType, Field, Schema};
+
+    use crate::stdlib_quant::window_extremes::{COL_EXT_FLAGS, EXT_APPEND_ONLY, EXT_RETRACTED};
+
+    fn mk_batch(pid: u32, tid: u32, vnode: u16, sver: u32, wm: i64, rows: &[(&str, i64, f64, i32)]) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sym", DataType::Utf8View, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("px", DataType::Float64, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(rows.iter().map(|r| r.0).collect::<Vec<_>>())),
+                Arc::new(Int64Array::from(rows.iter().map(|r| r.1).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(rows.iter().map(|r| r.2).collect::<Vec<_>>())),
+            ],
+        )
+        .unwrap();
+        let env = FrameEnvelope::new_data(pid, tid, vnode, 1, wm, sver, rows.len() as u32);
+        let w = ScalarBuffer::from(rows.iter().map(|r| r.3).collect::<Vec<_>>());
+        DeltaBatch::try_new(env, rb, None, Some(w)).unwrap()
+    }
+
+    fn base_cfg(window_type: WindowKind, aggs: Vec<WindowAggKind>) -> EventTimeWindowConfig {
+        EventTimeWindowConfig {
+            key_columns: vec!["sym".into()],
+            timestamp_column: "ts".into(),
+            value_column: "px".into(),
+            window_type,
+            aggregations: aggs,
+            allowed_lateness: 0,
+            max_open_window_ttl: None,
+        }
+    }
+
+    #[test]
+    fn event_time_window_preserves_all_state_columns_on_error() {
+        let cfg = base_cfg(
+            WindowKind::Tumbling { size: 100 },
+            vec![WindowAggKind::Sum, WindowAggKind::Count, WindowAggKind::Min, WindowAggKind::Max],
+        );
+        let mut op = EventTimeWindowCartridge::new(cfg.clone()).unwrap();
+        let mut state = VNodeState::new(0);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 50, filtered_rows: 0, synthesized_rows: 0 };
+
+        op.process(&mut ctx, mk_batch(1, 1, 0, 1, 50, &[("AAPL", 10, 42.0, 1)]), &mut state).unwrap();
+        let saved_meta = state.get_meta_blob_arc(META_KEY_SCHEMA).cloned().unwrap();
+
+        // Corrupt META_KEY_SCHEMA + use fresh cartridge (cold cache) -> both process() and on_watermark() must Err
+        // WITHOUT dropping any taken state columns!
+        state.set_meta_blob(META_KEY_SCHEMA, Arc::from(b"{corrupt_json".as_slice()));
+        let mut op_cold = EventTimeWindowCartridge::new(cfg).unwrap();
+        assert!(op_cold.on_watermark(&mut ctx, 200, 0, &mut state).is_err());
+        assert!(op_cold.process(&mut ctx, mk_batch(1, 1, 0, 1, 60, &[("AAPL", 20, 10.0, 1)]), &mut state).is_err());
+
+        // Restore valid schema meta -> original window MUST still flush intact!
+        state.set_meta_blob(META_KEY_SCHEMA, saved_meta);
+        let flushed = op_cold.on_watermark(&mut ctx, 200, 0, &mut state).unwrap();
+        assert_eq!(flushed.len(), 1);
+        assert_eq!(flushed[0].num_rows(), 1);
+        let sum = flushed[0].payload.column_by_name("agg_sum").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+        let min = flushed[0].payload.column_by_name("agg_min").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(sum.value(0), 42.0);
+        assert_eq!(min.value(0), 42.0);
+    }
+
+    #[test]
+    fn event_time_window_non_finite_sum_routes_to_dlq_atomically() {
+        let cfg = base_cfg(
+            WindowKind::Sliding { size: 20, slide: 10 },
+            vec![WindowAggKind::Sum, WindowAggKind::Count],
+        );
+        let mut op = EventTimeWindowCartridge::new(cfg).unwrap();
+        let mut state = VNodeState::new(0);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 0, filtered_rows: 0, synthesized_rows: 0 };
+
+        // Row 1 populates panes [0, 20) and [10, 30) with 1e308.
+        let out1 = op.process(&mut ctx, mk_batch(1, 1, 0, 1, 0, &[("AAPL", 15, 1.0e308, 1)]), &mut state).unwrap();
+        assert_eq!(out1.dlq_count(), 0);
+        assert_eq!(ctx.filtered_rows, 1);
+
+        // Row 2 overflows sum to +Inf across panes -> MUST route to DLQ without mutating any pane or filtered_rows!
+        let out2 = op.process(&mut ctx, mk_batch(1, 1, 0, 1, 0, &[("AAPL", 15, 1.0e308, 1)]), &mut state).unwrap();
+        assert_eq!(out2.dlq_count(), 1);
+        assert_eq!(out2.dlq_entries[0].code, DlqErrorCode::NonFiniteFloat);
+        assert_eq!(ctx.filtered_rows, 1, "DLQ row must not increment filtered_rows");
+
+        let flushed = op.on_watermark(&mut ctx, 100, 0, &mut state).unwrap();
+        assert_eq!(flushed[0].num_rows(), 2);
+        let sums = flushed[0].payload.column_by_name("agg_sum").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+        let cnts = flushed[0].payload.column_by_name("agg_count").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        for r in 0..2 {
+            assert_eq!(cnts.value(r), 1);
+            assert_eq!(sums.value(r), 1.0e308);
+        }
+    }
+
+    #[test]
+    fn event_time_window_persists_envelope_ids_across_recovery_and_vnodes() {
+        let cfg = base_cfg(WindowKind::Tumbling { size: 100 }, vec![WindowAggKind::Sum]);
+        let mut op = EventTimeWindowCartridge::new(cfg.clone()).unwrap();
+        let mut s1 = VNodeState::new(1);
+        let mut s2 = VNodeState::new(2);
+        let mut ctx = EvalContext { epoch_id: 5, watermark_ts: 50, filtered_rows: 0, synthesized_rows: 0 };
+
+        op.process(&mut ctx, mk_batch(77, 9, 1, 3, 50, &[("A", 10, 5.0, 1)]), &mut s1).unwrap();
+        op.process(&mut ctx, mk_batch(88, 12, 2, 5, 50, &[("B", 10, 7.0, 1)]), &mut s2).unwrap();
+
+        // Crash-recover s1 into a brand-new cartridge and flush via on_watermark FIRST.
+        let mut s1_rec = VNodeState::from_frozen(&s1.freeze_vnode()).unwrap();
+        let mut op_rec = EventTimeWindowCartridge::new(cfg).unwrap();
+        let f1 = op_rec.on_watermark(&mut ctx, 200, 1, &mut s1_rec).unwrap();
+        assert_eq!(f1[0].envelope.pipeline_id, 77);
+        assert_eq!(f1[0].envelope.table_id, 9);
+        assert_eq!(f1[0].envelope.schema_ver, 3);
+        assert_eq!(f1[0].envelope.vnode_id, 1);
+
+        // VNode 2 must preserve its own independent envelope IDs (zero cross-vnode aliasing).
+        let f2 = op.on_watermark(&mut ctx, 200, 2, &mut s2).unwrap();
+        assert_eq!(f2[0].envelope.pipeline_id, 88);
+        assert_eq!(f2[0].envelope.table_id, 12);
+        assert_eq!(f2[0].envelope.schema_ver, 5);
+    }
+
+    #[test]
+    fn event_time_window_minmax_fast_path_retraction_fallback_and_early_retire() {
+        let cfg = base_cfg(
+            WindowKind::Tumbling { size: 1000 },
+            vec![WindowAggKind::Count, WindowAggKind::Min, WindowAggKind::Max],
+        );
+        let mut op = EventTimeWindowCartridge::new(cfg.clone()).unwrap();
+        let mut state = VNodeState::new(0);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 500, filtered_rows: 0, synthesized_rows: 0 };
+
+        // 1) Append-only fast path with 3,000 distinct values -> flags stay EXT_APPEND_ONLY.
+        let rows: Vec<(&str, i64, f64, i32)> = (0..3_000).map(|i| ("FAST", 100, (i as f64) - 1000.0, 1)).collect();
+        op.process(&mut ctx, mk_batch(1, 1, 0, 1, 500, &rows), &mut state).unwrap();
+        let flags_col = state.get_i64_col(COL_EXT_FLAGS).unwrap();
+        assert_eq!(flags_col.get(0), EXT_APPEND_ONLY);
+        let f_fast = op.on_watermark(&mut ctx, 1000, 0, &mut state).unwrap();
+        assert_eq!(f_fast[0].payload.column_by_name("agg_min").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().value(0), -1000.0);
+        assert_eq!(f_fast[0].payload.column_by_name("agg_max").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().value(0), 1999.0);
+        assert_eq!(state.index.active_entities(), 0, "all window and chunk entities must retire on close");
+
+        // 2) Late w=-1 does NOT leak any entity.
+        ctx.watermark_ts = 1000;
+        op.process(&mut ctx, mk_batch(1, 1, 0, 1, 1000, &[("LATE", 100, 1.0, -1)]), &mut state).unwrap();
+        assert_eq!(state.index.active_entities(), 0);
+
+        // 3) Append-only batch followed by retraction of BOTH min (5.0) and max (50.0) in next batch!
+        ctx.watermark_ts = 1500;
+        op.process(&mut ctx, mk_batch(1, 1, 0, 1, 1500, &[("MIX", 1100, 5.0, 1), ("MIX", 1200, 10.0, 1), ("MIX", 1300, 20.0, 1), ("MIX", 1400, 50.0, 1)]), &mut state).unwrap();
+        op.process(&mut ctx, mk_batch(1, 1, 0, 1, 1500, &[("MIX", 1100, 5.0, -1), ("MIX", 1400, 50.0, -1)]), &mut state).unwrap();
+        assert_eq!(state.get_i64_col(COL_EXT_FLAGS).unwrap().get(0), EXT_RETRACTED);
+        let f_mix = op.on_watermark(&mut ctx, 2000, 0, &mut state).unwrap();
+        assert_eq!(f_mix[0].payload.column_by_name("agg_min").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().value(0), 10.0);
+        assert_eq!(f_mix[0].payload.column_by_name("agg_max").unwrap().as_any().downcast_ref::<Float64Array>().unwrap().value(0), 20.0);
+        assert_eq!(state.index.active_entities(), 0);
+
+        // 4) Open window whose net state cancels completely to empty retires immediately!
+        ctx.watermark_ts = 2500;
+        op.process(&mut ctx, mk_batch(1, 1, 0, 1, 2500, &[("ZERO", 2100, 15.0, 1), ("ZERO", 2100, 15.0, -1)]), &mut state).unwrap();
+        assert_eq!(state.index.active_entities(), 0, "cancelled-to-empty window must retire immediately");
     }
 }

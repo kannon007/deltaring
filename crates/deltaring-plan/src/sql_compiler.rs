@@ -19,11 +19,10 @@ use datafusion_sql::sqlparser::parser::Parser;
 
 use crate::error::PlanError;
 use crate::proto::PipelineTopology;
-use crate::sql_asof::{
-    extract_and_validate_asof_ast, preprocess_asof_sql, rewrite_qualify_if_present,
-};
+use crate::sql_asof::{extract_and_validate_asof_ast, preprocess_asof_sql};
 use crate::sql_stateful::lower_plan_to_topology;
 use crate::sql_stubs::InMemoryContextProvider;
+use crate::sql_validate::rewrite_qualify_if_present;
 
 /// Compile-time ANSI SQL compiler targeting DeltaRing's linear `PipelineTopology` Protobuf DAG.
 #[derive(Clone, Debug, Default)]

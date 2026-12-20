@@ -282,3 +282,74 @@ fn replay_cartridge_preserves_dlq_skips_retractions_and_validates_config() {
     assert_eq!(out.dlq_entries[0].code, DlqErrorCode::ExternalCalloutDegraded);
 }
 
+#[test]
+fn sync_executor_intra_batch_fifo_eviction_never_drops_paid_pass1_or_pass2_responses() {
+    use deltaring_gateway::{SyncBatchCalloutExecutor, SyncBatchCalloutProvider};
+    use serde_json::{Map, Value};
+
+    struct ScoreProvider;
+    impl SyncBatchCalloutProvider for ScoreProvider {
+        fn call_json_batch(
+            &self,
+            _columns: &[String],
+            items: &[Map<String, Value>],
+            _output_type: OutputColumnType,
+        ) -> Result<Vec<Option<CachedResponse>>, String> {
+            Ok(items
+                .iter()
+                .map(|m| {
+                    let sym = m.get("symbol").and_then(Value::as_str).unwrap_or("");
+                    let num: f64 = sym.strip_prefix("SYM_").and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                    Some(CachedResponse::Float64(num * 10.0))
+                })
+                .collect())
+        }
+    }
+
+    // Tiny L0 cache: max_entries = 2 << 12 unique keys in a single batch!
+    let cache = Arc::new(L0DeterministicCache::new(2, 4096));
+    // Pre-populate 2 Pass-1 hits: one for a +1 row ("PRE_PLUS") and one for a -1 retraction ("PRE_RET").
+    cache.insert(canonical_symbol_hash("PRE_PLUS"), CachedResponse::Float64(777.0));
+    cache.insert(canonical_symbol_hash("PRE_RET"), CachedResponse::Float64(888.0));
+
+    let cfg = base_config(DegradePolicy::MarkDlq);
+    let exec = SyncBatchCalloutExecutor::try_new(cfg, 4, Arc::new(ScoreProvider), Arc::clone(&cache))
+        .expect("executor");
+
+    let syms = vec![
+        "PRE_PLUS", "PRE_RET",
+        "SYM_1", "SYM_2", "SYM_3", "SYM_4", "SYM_5",
+        "SYM_6", "SYM_7", "SYM_8", "SYM_9", "SYM_10",
+    ];
+    let weights = vec![1i32, -1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1];
+    let payload = make_symbol_batch(&syms, false);
+    let batch = DeltaBatch::try_new(
+        FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, syms.len() as u32),
+        payload,
+        None,
+        Some(ScalarBuffer::from(weights)),
+    )
+    .unwrap();
+
+    let out = exec.enrich_batch(batch).unwrap();
+    // ZERO paid responses dropped to DLQ despite cache.max_entries == 2 evicting 10 entries mid-batch!
+    assert!(out.dlq_mask.is_none(), "intra-batch FIFO eviction must NEVER drop paid responses to DLQ");
+    assert!(out.dlq_entries.is_empty());
+    assert_eq!(exec.metrics().degraded_rows, 0);
+    assert_eq!(exec.metrics().billed_items, 10, "PRE_PLUS & PRE_RET must not be re-billed");
+    assert!(cache.stats().evictions >= 10, "FIFO eviction should have occurred inside L0 cache");
+
+    let scores = out
+        .payload
+        .column_by_name("score")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .unwrap();
+    assert_eq!(scores.value(0), 777.0);
+    assert_eq!(scores.value(1), 888.0);
+    for i in 1..=10usize {
+        assert_eq!(scores.value(i + 1), (i as f64) * 10.0);
+    }
+}
+

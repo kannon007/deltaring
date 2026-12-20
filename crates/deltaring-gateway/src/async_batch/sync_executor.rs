@@ -196,7 +196,14 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
         let encoded = EncodedBatchKeys::encode(&batch.payload, &self.config.input_columns)?;
         let col_indices = resolve_input_indices(&batch.payload, &self.config.input_columns)?;
 
-        // Pass 1: Collect unique valid `+1` cache-miss keys in deterministic ascending first-seen order.
+        // Pass 1: Snapshot ALL valid rows' cached hits under a SINGLE mutex acquisition, then
+        // collect unique valid `+1` misses in deterministic ascending first-seen order.
+        let mut batch_local: HashMap<InputHash128, CachedResponse> = HashMap::new();
+        self.cache.snapshot_hits_into(
+            num_rows,
+            |row| batch.is_row_valid(row).then(|| encoded.hash_of(row)),
+            &mut batch_local,
+        );
         let mut misses: Vec<(InputHash128, usize)> = Vec::new();
         let mut miss_seen: HashMap<InputHash128, ()> = HashMap::new();
         let mut deduped = 0u64;
@@ -210,7 +217,7 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
                 continue;
             }
             let hash = encoded.hash_of(row);
-            if self.cache.contains_key(hash) || miss_seen.contains_key(&hash) {
+            if batch_local.contains_key(&hash) || miss_seen.contains_key(&hash) {
                 deduped += 1;
                 continue;
             }
@@ -227,27 +234,35 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
         }
 
         // Pass 2: Chunk misses, sequentially reserve quota in ascending order, dispatch bounded
-        // via `std::thread::scope`, then insert successful responses in ascending chunk/row order.
+        // via `std::thread::scope`, then insert successful responses into BOTH `batch_local` and
+        // `self.cache` (single batch lock, ascending chunk/row order).
         if !misses.is_empty() {
-            self.execute_pass2(&batch.payload, &col_indices, &misses);
+            self.execute_pass2(&batch.payload, &col_indices, &misses, &mut batch_local);
         }
 
-        // Pass 3: Resolve ALL valid rows (`+1` & `<=0`) identically to `DeterministicCacheEnrichCartridge`.
+        // Pass 3: Resolve ALL valid rows (`+1` & `<=0`) strictly from `batch_local` so intra-batch
+        // FIFO eviction in `self.cache` can NEVER drop paid Pass 1/Pass 2 responses mid-batch!
         let mut row_values: Vec<Option<CachedResponse>> = Vec::with_capacity(num_rows);
         let mut degraded_mask: Vec<bool> = vec![false; num_rows];
+        let (mut hits, mut miss_cnt) = (0u64, 0u64);
         for (row, degraded) in degraded_mask.iter_mut().enumerate() {
             if !batch.is_row_valid(row) {
                 row_values.push(None);
                 continue;
             }
-            match self.cache.get(encoded.hash_of(row)) {
-                Some(resp) => row_values.push(Some(resp)),
+            match batch_local.get(&encoded.hash_of(row)) {
+                Some(resp) => {
+                    hits += 1;
+                    row_values.push(Some(resp.clone()));
+                }
                 None => {
+                    miss_cnt += 1;
                     row_values.push(None);
                     *degraded = true;
                 }
             }
         }
+        self.cache.record_lookup_stats(hits, miss_cnt);
 
         let (out_batch, degraded_count) =
             attach_enriched_column(batch, &self.config, &row_values, &mut degraded_mask)?;
@@ -262,6 +277,7 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
         payload: &RecordBatch,
         col_indices: &[usize],
         misses: &[(InputHash128, usize)],
+        batch_local: &mut HashMap<InputHash128, CachedResponse>,
     ) {
         let mut granted: Vec<GrantedChunk> = Vec::new();
         for chunk in misses.chunks(self.batch_size) {
@@ -328,6 +344,7 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
                     .collect()
             };
 
+        let mut to_cache: Vec<(InputHash128, CachedResponse)> = Vec::new();
         for ((hashes, _), outcome) in granted.into_iter().zip(chunk_outcomes) {
             self.metrics.provider_calls.fetch_add(1, Ordering::Relaxed);
             self.metrics.billed_items.fetch_add(hashes.len() as u64, Ordering::Relaxed);
@@ -339,8 +356,8 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
                                 if resp.matches_output_type(self.config.output_type)
                                     && !matches!(resp, CachedResponse::Float64(v) if !v.is_finite()) =>
                             {
-                                self.cache.insert(hash, resp);
-                                self.dirty_inserts.fetch_add(1, Ordering::AcqRel);
+                                batch_local.insert(hash, resp.clone());
+                                to_cache.push((hash, resp));
                             }
                             _ => {
                                 self.metrics.item_decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -352,6 +369,11 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
                     self.metrics.provider_error_batches.fetch_add(1, Ordering::Relaxed);
                 }
             }
+        }
+        if !to_cache.is_empty() {
+            let inserted = to_cache.len() as u64;
+            self.cache.insert_batch(to_cache);
+            self.dirty_inserts.fetch_add(inserted, Ordering::AcqRel);
         }
     }
 }

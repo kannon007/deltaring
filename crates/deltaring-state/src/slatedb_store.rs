@@ -438,6 +438,37 @@ mod tests {
 
             store.write_batch(0, 0, &[(b"k:1", Some(b"e2")), (b"k:2", Some(b"v2"))]).unwrap();
             store.finish_staggered_catchup().unwrap();
+
+            // Exercise bounded concurrent MultiGet (> 32 keys, hits + misses, exact order preserved).
+            let writes: Vec<(Vec<u8>, Vec<u8>)> = (0..80usize)
+                .map(|i| (format!("mk:{i:03}").into_bytes(), format!("mv:{i:03}").into_bytes()))
+                .collect();
+            let refs: Vec<(&[u8], Option<&[u8]>)> =
+                writes.iter().map(|(k, v)| (k.as_slice(), Some(v.as_slice()))).collect();
+            store.write_batch(0, 0, &refs).unwrap();
+            store.commit_epoch(3).unwrap();
+
+            let probe_keys: Vec<Vec<u8>> = (0..100usize)
+                .map(|i| {
+                    if i % 5 == 0 {
+                        format!("missing:{i:03}").into_bytes()
+                    } else {
+                        format!("mk:{:03}", (i * 7) % 80).into_bytes()
+                    }
+                })
+                .collect();
+            let probe_refs: Vec<&[u8]> = probe_keys.iter().map(Vec::as_slice).collect();
+            let mut got = Vec::new();
+            store.multi_get(0, 0, &probe_refs, &mut got).unwrap();
+            assert_eq!(got.len(), 100);
+            for (i, val) in got.iter().enumerate() {
+                if i % 5 == 0 {
+                    assert_eq!(*val, None, "index {i} must be None");
+                } else {
+                    let expected = format!("mv:{:03}", (i * 7) % 80).into_bytes();
+                    assert_eq!(val.as_deref(), Some(expected.as_slice()), "index {i} order mismatch");
+                }
+            }
             drop(store);
         });
     }

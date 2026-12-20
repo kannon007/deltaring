@@ -10,7 +10,7 @@ use deltaring_ring::{EvalContext, OperatorCartridge};
 use deltaring_state::VNodeState;
 
 use crate::async_batch::budget::AsyncBatchConfig;
-use crate::async_batch::cache::{CachedResponse, L0DeterministicCache};
+use crate::async_batch::cache::L0DeterministicCache;
 use crate::async_batch::column::{
     attach_empty_output_column, attach_enriched_column, EncodedBatchKeys,
 };
@@ -79,24 +79,11 @@ impl OperatorCartridge for DeterministicCacheEnrichCartridge {
         }
 
         let encoded = EncodedBatchKeys::encode(&batch.payload, &self.config.input_columns)?;
-        let mut row_values: Vec<Option<CachedResponse>> = Vec::with_capacity(num_rows);
-        let mut degraded_mask: Vec<bool> = vec![false; num_rows];
-
-        // Both valid +1 inserts and valid <=0 retractions resolve via L0 cache and degrade on
-        // miss, matching `AsyncBatchOperator` 100% and preventing un-retracted +1 leaks.
-        for (row, degraded) in degraded_mask.iter_mut().enumerate() {
-            if !batch.is_row_valid(row) {
-                row_values.push(None);
-                continue;
-            }
-            match self.cache.get(encoded.hash_of(row)) {
-                Some(resp) => row_values.push(Some(resp)),
-                None => {
-                    row_values.push(None);
-                    *degraded = true;
-                }
-            }
-        }
+        // Both valid +1 inserts and valid <=0 retractions resolve under a SINGLE L0 cache lock
+        // and degrade on miss, preventing un-retracted +1 leaks without per-row mutex thrashing.
+        let (row_values, mut degraded_mask) = self.cache.get_batch(num_rows, |row| {
+            batch.is_row_valid(row).then(|| encoded.hash_of(row))
+        });
 
         let (out_batch, _) =
             attach_enriched_column(batch, &self.config, &row_values, &mut degraded_mask)?;

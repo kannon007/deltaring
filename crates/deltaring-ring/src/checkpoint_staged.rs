@@ -11,7 +11,10 @@ use crate::checkpoint::{
     CheckpointCoordinator, CheckpointManifest, GroupCheckpointMeta, SerializableLedger,
 };
 use crate::checkpoint_gc::archive_previous_manifest;
-use crate::checkpoint_io::{read_verified_manifest, verify_file_checksum, write_file_atomic};
+use crate::checkpoint_io::{
+    read_verified_manifest, update_schema_history, update_skew_history, verify_file_checksum,
+    write_file_atomic,
+};
 use crate::executor::DeterministicRingRuntime;
 
 const STAGED_PREFIX: &str = "manifest_staged_e";
@@ -25,6 +28,7 @@ pub struct StagedRingEpoch {
     pub staged_rel_path: String,
     pub(crate) next_manifest: CheckpointManifest,
     pub(crate) superseded_files: Vec<String>,
+    pub(crate) persisted_group_gens: Vec<(usize, u64)>,
 }
 
 fn staged_manifest_rel(epoch_id: u64) -> String {
@@ -69,13 +73,37 @@ impl CheckpointCoordinator {
         }
 
         let mut superseded_files: Vec<String> = Vec::new();
+        let mut persisted_group_gens: Vec<(usize, u64)> = Vec::new();
         let wm_now = runtime.watermark_ts();
         for (group_idx, group_slot) in next_manifest.groups.iter_mut().enumerate().take(SNAPSHOT_GROUPS) {
-            if let Some(snap) = latest_by_group.get(&group_idx) {
-                let snap_wm = runtime
-                    .barrier_meta()
-                    .get(&snap.epoch_id)
-                    .map_or(wm_now, |m| m.watermark_ts);
+            let cur_gen = runtime.state_shards.group_mutation_gen(group_idx);
+            let is_unpersisted = runtime.state_shards.is_group_unpersisted(group_idx);
+            let exact_snap = latest_by_group.get(&group_idx).copied().filter(|s| s.epoch_id == epoch_id);
+
+            // Freeze any group holding unpersisted mutations (from Data, WatermarkHeartbeat, or
+            // prior un-staged epochs) so stage_epoch NEVER stamps `epoch_id` onto stale/empty state.
+            let fresh_owned;
+            let snap_to_write: Option<(&FrozenGroupSnapshot, i64)> = if let Some(snap) = exact_snap {
+                let snap_wm = runtime.barrier_meta().get(&snap.epoch_id).map_or(wm_now, |m| m.watermark_ts);
+                Some((snap, snap_wm))
+            } else if is_unpersisted
+                || (group_slot.is_none() && runtime.state_shards.group_has_nonempty_shards(group_idx))
+            {
+                fresh_owned = runtime.state_shards.freeze_group(group_idx, epoch_id);
+                Some((&fresh_owned, wm_now))
+            } else if let Some(snap) = latest_by_group.get(&group_idx).copied() {
+                let needs_write = group_slot.as_ref().is_none_or(|m| m.epoch_id < snap.epoch_id);
+                if needs_write {
+                    let snap_wm = runtime.barrier_meta().get(&snap.epoch_id).map_or(wm_now, |m| m.watermark_ts);
+                    Some((snap, snap_wm))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((snap, snap_wm)) = snap_to_write {
                 if snap.vnodes.is_empty() {
                     if let Some(old_meta) = group_slot.as_ref() {
                         if !old_meta.parquet_file.is_empty() {
@@ -104,10 +132,13 @@ impl CheckpointCoordinator {
                         checksum_u64: deterministic_hash64(&snap_pq),
                     });
                 }
+                persisted_group_gens.push((group_idx, cur_gen));
             } else if let Some(existing) = group_slot.as_mut() {
+                // Group is provably unchanged since its persisted snapshot at `existing.parquet_file`.
                 existing.epoch_id = epoch_id;
                 existing.watermark_ts = wm_now;
             } else {
+                // Group is provably empty (zero shards and zero unpersisted mutations).
                 *group_slot = Some(GroupCheckpointMeta {
                     epoch_id,
                     watermark_ts: wm_now,
@@ -126,8 +157,8 @@ impl CheckpointCoordinator {
             mode_b_epoch = store.committed_epoch()?;
         }
 
-        Self::update_schema_history(&mut next_manifest, runtime, epoch_id)?;
-        Self::update_skew_history(&mut next_manifest, runtime, epoch_id);
+        update_schema_history(&mut next_manifest, runtime, epoch_id)?;
+        update_skew_history(&mut next_manifest, runtime, epoch_id);
         next_manifest.operator_state_fingerprints = runtime.collect_state_schema_fingerprints();
 
         next_manifest.committed_epoch = epoch_id;
@@ -152,6 +183,7 @@ impl CheckpointCoordinator {
             staged_rel_path,
             next_manifest,
             superseded_files,
+            persisted_group_gens,
         })
     }
 
@@ -169,8 +201,13 @@ impl CheckpointCoordinator {
         runtime: &mut DeterministicRingRuntime,
         staged: StagedRingEpoch,
     ) -> Result<&CheckpointManifest, CoreError> {
-        archive_previous_manifest(self.fs.as_ref(), &self.manifest, self.retain_checkpoints)?;
         let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
+        archive_previous_manifest(self.fs.as_ref(), &self.manifest, self.retain_checkpoints)?;
+        self.try_pre_publish_mirror_catchup(
+            &staged.next_manifest,
+            Some(&staged.staged_rel_path),
+            mirror_errs_before,
+        );
         self.fs
             .rename(&staged.staged_rel_path, "manifest.json")
             .map_err(|e| {
@@ -181,9 +218,15 @@ impl CheckpointCoordinator {
             })?;
 
         let _ = staged.superseded_files;
+        for (g, gen) in staged.persisted_group_gens {
+            runtime.state_shards.confirm_group_persisted(g, gen);
+        }
         self.manifest = staged.next_manifest;
         runtime.clear_after_checkpoint();
         self.maybe_catchup_lagging_mirror(mirror_errs_before);
+        if !self.fs.mirror_stats().mirror_lagging {
+            let _ = self.fs.remove(&staged.staged_rel_path);
+        }
         self.finalize_post_publish_gc();
         Ok(&self.manifest)
     }

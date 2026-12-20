@@ -20,10 +20,10 @@ use crate::abi::{
     TrapPolicy, WasmError, WasmSandboxConfig, ABI_PROBE_FUEL, CANONICAL_WASM_TILE_ROWS,
     DELTARING_WASM_ABI_VERSION,
 };
-use crate::abi_v2::DELTARING_WASM_ABI_VERSION_V2;
+use crate::abi_v2::{WasmArrowType, DELTARING_WASM_ABI_VERSION_V2};
 use crate::engine::{PreparedWasmPlugin, WasmInstanceHandle};
 use crate::tile_exec::{execute_tile_in_guest, CANONICAL_SLAB_BYTES};
-use crate::tile_exec_v2::execute_tile_v2;
+use crate::tile_exec_v2::{execute_tile_v2, TileScratchV2};
 use crate::tile_readback_v2::OutColAccum;
 
 struct SwapSlotInner {
@@ -99,6 +99,7 @@ pub struct HotSwappableWasmCartridge {
     active_plugin: Arc<PreparedWasmPlugin>,
     instance: Option<WasmInstanceHandle>,
     staging: Vec<u8>,
+    scratch_v2: TileScratchV2,
     trap_count: Arc<AtomicU64>,
 }
 
@@ -131,6 +132,7 @@ impl HotSwappableWasmCartridge {
             active_plugin,
             instance: Some(initial_inst),
             staging: Vec::with_capacity(CANONICAL_SLAB_BYTES),
+            scratch_v2: TileScratchV2::default(),
             trap_count: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -246,13 +248,26 @@ impl HotSwappableWasmCartridge {
     }
 
     fn process_v2(&mut self, mut batch: DeltaBatch) -> Result<DeltaBatch, CoreError> {
-        let mut in_cols: Vec<ArrayRef> = Vec::with_capacity(self.config.input_columns.len());
+        let mut in_cols: Vec<(ArrayRef, WasmArrowType)> = Vec::with_capacity(self.config.input_columns.len());
         for name in &self.config.input_columns {
-            let col = batch
-                .payload
-                .column_by_name(name)
-                .ok_or_else(|| CoreError::ColumnNotFound(name.clone()))?;
-            in_cols.push(Arc::clone(col));
+            let col = batch.payload.column_by_name(name).ok_or_else(|| CoreError::ColumnNotFound(name.clone()))?;
+            let ty = WasmArrowType::from_arrow_type(col.data_type()).map_err(|_| CoreError::TypeMismatch {
+                column: name.clone(),
+                expected: "Wasm ABI v2 supported Arrow type",
+                actual: format!("{:?}", col.data_type()),
+            })?;
+            in_cols.push((Arc::clone(col), ty));
+        }
+        for spec in &self.config.output_columns {
+            if let WasmArrowType::Decimal128 { precision, scale } = spec.data_type {
+                if !(1..=38).contains(&precision) || scale > precision as i8 || scale < -38 {
+                    return Err(CoreError::TypeMismatch {
+                        column: spec.name.clone(),
+                        expected: "Decimal128(1..=38, -38..=precision)",
+                        actual: format!("Decimal128({precision}, {scale})"),
+                    });
+                }
+            }
         }
 
         let rows = batch.num_rows();
@@ -270,21 +285,12 @@ impl HotSwappableWasmCartridge {
                 let tile_end = (tile_start + CANONICAL_WASM_TILE_ROWS).min(rows);
                 let tile_rows = tile_end - tile_start;
                 let res = self.ensure_instance().map(|_| ()).and_then(|()| {
-                    let handle = self
-                        .instance
-                        .as_mut()
+                    let handle = self.instance.as_mut()
                         .ok_or_else(|| WasmError::GuestTrap("wasm instance unavailable".into()))?;
                     execute_tile_v2(
-                        handle,
-                        &self.config,
-                        &mut self.staging,
-                        &in_cols,
-                        &self.config.output_columns,
-                        &batch,
-                        tile_start,
-                        tile_rows,
-                        &mut accums,
-                        &mut dlq,
+                        handle, &self.config, &mut self.staging, &mut self.scratch_v2,
+                        &in_cols, &self.config.output_columns, &batch, tile_start, tile_rows,
+                        &mut accums, &mut dlq,
                     )
                 });
                 if res.is_err() {
@@ -296,9 +302,7 @@ impl HotSwappableWasmCartridge {
                     }
                     if self.config.trap_policy == TrapPolicy::BypassToDlq {
                         for r in tile_start..tile_end {
-                            if batch.is_row_valid(r) {
-                                dlq.mark_dirty(r, DlqErrorCode::WasmTrap);
-                            }
+                            if batch.is_row_valid(r) { dlq.mark_dirty(r, DlqErrorCode::WasmTrap); }
                         }
                     }
                 }

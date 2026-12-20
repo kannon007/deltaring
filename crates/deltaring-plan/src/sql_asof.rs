@@ -6,11 +6,9 @@
 
 use arrow_schema::DataType;
 use datafusion_sql::sqlparser::ast::{
-    BinaryOperator, Expr as SqlExpr, JoinConstraint, JoinOperator, Query, SetExpr, Statement,
-    TableFactor, Value,
+    BinaryOperator, Expr as SqlExpr, JoinConstraint, JoinOperator, SetExpr, Statement, TableFactor,
+    Value,
 };
-use datafusion_sql::sqlparser::dialect::GenericDialect;
-use datafusion_sql::sqlparser::parser::Parser;
 
 use crate::error::PlanError;
 use crate::sql_compiler::SqlCompiler;
@@ -54,7 +52,12 @@ pub(crate) fn preprocess_asof_sql(sql: &str) -> (String, bool) {
                 i += consumed;
                 continue;
             }
-            if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("asof join") {
+            if rest.as_bytes().get(..9).is_some_and(|b| b.eq_ignore_ascii_case(b"asof join"))
+                && !rest
+                    .as_bytes()
+                    .get(9)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
                 saw_asof = true;
             }
         }
@@ -210,7 +213,7 @@ pub(crate) fn extract_and_validate_asof_ast(
 
     let mut equi_conds = Vec::new();
     let mut causal_ts_col: Option<String> = None;
-    let mut max_lookback: Option<i64> = None;
+    let mut lookback_spec: Option<(String, String, i64)> = None;
 
     for cond in all_conds {
         if let SqlExpr::BinaryOp { left, op, right } = &cond {
@@ -243,7 +246,12 @@ pub(crate) fn extract_and_validate_asof_ast(
             }
             // Optional bounded lookback: `l.ts - r.ts <= N` or `r.ts >= l.ts - N`
             if let Some(lb) = parse_lookback_bound(left, op, right, &left_alias, &right_alias)? {
-                max_lookback = Some(lb);
+                if lookback_spec.is_some() {
+                    return Err(PlanError::SqlCompile(
+                        "AS OF JOIN accepts at most one lookback bound predicate".into(),
+                    ));
+                }
+                lookback_spec = Some(lb);
                 continue;
             }
         }
@@ -255,6 +263,17 @@ pub(crate) fn extract_and_validate_asof_ast(
     let ts_col = causal_ts_col.ok_or_else(|| {
         PlanError::SqlCompile("AS OF JOIN requires explicit causal temporal bound (r.ts <= l.ts)".into())
     })?;
+    let max_lookback = match lookback_spec {
+        Some((l_col, r_col, n)) => {
+            if l_col != ts_col || r_col != ts_col {
+                return Err(PlanError::SqlCompile(format!(
+                    "AS OF JOIN lookback bound columns ('{l_col}', '{r_col}') must match causal timestamp column '{ts_col}'"
+                )));
+            }
+            Some(n)
+        }
+        None => None,
+    };
     if equi_conds.is_empty() {
         return Err(PlanError::SqlCompile("AS OF JOIN requires at least one equality join key".into()));
     }
@@ -280,31 +299,31 @@ fn parse_lookback_bound(
     right: &SqlExpr,
     left_alias: &str,
     right_alias: &str,
-) -> Result<Option<i64>, PlanError> {
+) -> Result<Option<(String, String, i64)>, PlanError> {
     if *op == BinaryOperator::LtEq {
         if let (SqlExpr::BinaryOp { left: a, op: BinaryOperator::Minus, right: b }, Some(n)) =
             (left, extract_i64_val(right))
         {
-            if let (Some((aq, _)), Some((bq, _))) = (extract_qual_col(a), extract_qual_col(b)) {
+            if let (Some((aq, ac)), Some((bq, bc))) = (extract_qual_col(a), extract_qual_col(b)) {
                 if aq == left_alias && bq == right_alias {
                     if n < 0 {
                         return Err(PlanError::SqlCompile("AS OF JOIN max_lookback must be >= 0".into()));
                     }
-                    return Ok(Some(n));
+                    return Ok(Some((ac, bc, n)));
                 }
             }
         }
     }
     if *op == BinaryOperator::GtEq {
-        if let (Some((rq, _)), SqlExpr::BinaryOp { left: a, op: BinaryOperator::Minus, right: b }) =
+        if let (Some((rq, rc)), SqlExpr::BinaryOp { left: a, op: BinaryOperator::Minus, right: b }) =
             (extract_qual_col(left), right)
         {
-            if let (Some((aq, _)), Some(n)) = (extract_qual_col(a), extract_i64_val(b)) {
+            if let (Some((aq, ac)), Some(n)) = (extract_qual_col(a), extract_i64_val(b)) {
                 if rq == right_alias && aq == left_alias {
                     if n < 0 {
                         return Err(PlanError::SqlCompile("AS OF JOIN max_lookback must be >= 0".into()));
                     }
-                    return Ok(Some(n));
+                    return Ok(Some((ac, rc, n)));
                 }
             }
         }
@@ -339,51 +358,4 @@ pub(crate) fn validate_asof_right_numeric(
         }
     }
     Ok(())
-}
-
-/// Rewrites `SELECT ... FROM t ... QUALIFY <pred>` into a derived subquery so `SqlToRel`
-/// emits `Filter -> Window -> TableScan` deterministically.
-pub(crate) fn rewrite_qualify_if_present(stmt: Statement) -> Result<Statement, PlanError> {
-    let Statement::Query(ref query) = stmt else {
-        return Ok(stmt);
-    };
-    let SetExpr::Select(ref select) = query.body.as_ref() else {
-        return Ok(stmt);
-    };
-    let Some(ref qualify) = select.qualify else {
-        return Ok(stmt);
-    };
-    let mut inner_sel = (**select).clone();
-    inner_sel.qualify = None;
-    let q_str = qualify.to_string();
-    let wrapped_sql = format!(
-        "SELECT * FROM (SELECT *, {q_str} AS __dr_qualify_pred FROM ({}) __dr_q_in) __dr_q_out WHERE __dr_qualify_pred",
-        Query { body: Box::new(SetExpr::Select(Box::new(inner_sel))), ..(**query).clone() }
-    );
-    // For the canonical `QUALIFY ROW_NUMBER() OVER (...) = 1` form, put ROW_NUMBER() inside
-    // the inner projection and filter `__dr_rn = 1` outside so DataFusion builds Filter -> Window.
-    if let SqlExpr::BinaryOp { left, op: BinaryOperator::Eq, right } = qualify {
-        let (win_expr, lit_expr) = if matches!(right.as_ref(), SqlExpr::Value(_)) {
-            (left, right)
-        } else {
-            (right, left)
-        };
-        let mut inner = (**select).clone();
-        inner.qualify = None;
-        let inner_sql = Query { body: Box::new(SetExpr::Select(Box::new(inner))), ..(**query).clone() }.to_string();
-        let proj_names = select.projection.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-        let from_sql = inner_sql.strip_prefix("SELECT ").unwrap_or(&inner_sql);
-        if let Some(from_idx) = from_sql.to_ascii_uppercase().find(" FROM ") {
-            let after_from = &from_sql[from_idx..];
-            let sql = format!(
-                "SELECT {proj_names} FROM (SELECT {proj_names}, {win_expr} AS __dr_rn{after_from}) __dr_q WHERE __dr_rn = {lit_expr}"
-            );
-            let mut stmts = Parser::parse_sql(&GenericDialect {}, &sql)
-                .map_err(|e| PlanError::SqlCompile(format!("QUALIFY rewrite parse failed: {e}")))?;
-            return Ok(stmts.remove(0));
-        }
-    }
-    let mut stmts = Parser::parse_sql(&GenericDialect {}, &wrapped_sql)
-        .map_err(|e| PlanError::SqlCompile(format!("QUALIFY rewrite parse failed: {e}")))?;
-    Ok(stmts.remove(0))
 }

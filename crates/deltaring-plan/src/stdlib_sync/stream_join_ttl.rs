@@ -152,6 +152,7 @@ pub(crate) fn probe_left_join_row(
     own_sid: u32,
     own_row_bytes: &[u8],
     w_in: i32,
+    w_transition: (i64, i64),
     rcnt_transition: (u64, u64),
     opp_prefix_buf: &mut Vec<u8>,
     acc: &mut EmitAcc,
@@ -187,8 +188,10 @@ pub(crate) fn probe_left_join_row(
         return Ok(emitted);
     }
 
+    let (old_w, new_w) = w_transition;
+    let eff_delta = new_w.max(0).saturating_sub(old_w.max(0));
     let (old_rcnt, new_rcnt) = rcnt_transition;
-    if !opp_may_exist || (old_rcnt == 0 && new_rcnt == 0) {
+    if !opp_may_exist || eff_delta == 0 {
         return Ok(0);
     }
     encode_join_prefix(SIDE_LEFT, join_key, opp_prefix_buf);
@@ -198,7 +201,7 @@ pub(crate) fn probe_left_join_row(
             return Ok(());
         }
         let wl_i32 = w_l.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-        let out_w = i64::from(w_in)
+        let out_w = eff_delta
             .saturating_mul(w_l)
             .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
         if old_rcnt == 0 && new_rcnt > 0 {
@@ -246,7 +249,8 @@ pub(crate) fn evict_expired_stream_join_ttl(
     let mut cursor: Option<Vec<u8>> = None;
     let mut evicted = 0usize;
 
-    'scan: loop {
+    let mut reached_live = false;
+    loop {
         let page = store.scan_prefix_page(
             vnode,
             slot,
@@ -263,7 +267,8 @@ pub(crate) fn evict_expired_stream_join_ttl(
                 continue;
             };
             if entry_ts > cutoff {
-                break 'scan;
+                reached_live = true;
+                break;
             }
             let primary_key = &ttl_key[9..];
             if join_type == StreamJoinType::Left && primary_key.first() == Some(&SIDE_RIGHT) {
@@ -295,16 +300,19 @@ pub(crate) fn evict_expired_stream_join_ttl(
             overlay.insert(ttl_key.clone(), None);
             evicted += 1;
         }
+        if !overlay.is_empty() {
+            let muts: Vec<(&[u8], Option<&[u8]>)> =
+                overlay.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
+            store.write_batch(vnode, slot, &muts)?;
+            overlay.clear();
+        }
+        if reached_live {
+            break;
+        }
         cursor = page.next_cursor;
         if cursor.is_none() {
             break;
         }
-    }
-
-    if !overlay.is_empty() {
-        let muts: Vec<(&[u8], Option<&[u8]>)> =
-            overlay.iter().map(|(k, v)| (k.as_slice(), v.as_deref())).collect();
-        store.write_batch(vnode, slot, &muts)?;
     }
     Ok(evicted)
 }
@@ -333,5 +341,171 @@ pub(crate) fn stream_join_state_signature(cfg: &StreamJoinConfig) -> OperatorSta
         key_columns: cfg.key_columns.clone(),
         state_columns: state_cols,
         config_compat_hash: deterministic_hash64(structural_repr.as_bytes()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use arrow_array::{Array, Int64Array, RecordBatch, StringViewArray};
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_core::{DeltaBatch, FrameEnvelope};
+    use deltaring_ring::{EvalContext, OperatorCartridge};
+    use deltaring_state::MemStateStore;
+
+    use crate::stdlib_sync::stream_join::StreamJoinCartridge;
+
+    struct WriteBatchSpyStore {
+        inner: MemStateStore,
+        calls: Arc<AtomicUsize>,
+        max_batch_len: Arc<AtomicUsize>,
+    }
+
+    impl StateStore for WriteBatchSpyStore {
+        fn get(&self, v: u16, s: u16, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { self.inner.get(v, s, k) }
+        fn multi_get(&self, v: u16, s: u16, ks: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> { self.inner.multi_get(v, s, ks, out) }
+        fn prefix_scan(&self, v: u16, s: u16, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> { self.inner.prefix_scan(v, s, p) }
+        fn scan_prefix_page(&self, v: u16, s: u16, p: &[u8], after: Option<&[u8]>, max_items: usize, max_bytes: usize) -> Result<deltaring_state::ScanPage, CoreError> {
+            self.inner.scan_prefix_page(v, s, p, after, max_items, max_bytes)
+        }
+        fn write_batch(&self, v: u16, s: u16, m: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.max_batch_len.fetch_max(m.len(), Ordering::Relaxed);
+            self.inner.write_batch(v, s, m)
+        }
+        fn commit_epoch(&self, e: u64) -> Result<(), CoreError> { self.inner.commit_epoch(e) }
+        fn rollback_uncommitted(&self) -> Result<(), CoreError> { self.inner.rollback_uncommitted() }
+        fn recover_to_epoch(&self, e: u64) -> Result<(), CoreError> { self.inner.recover_to_epoch(e) }
+        fn committed_epoch(&self) -> Result<u64, CoreError> { self.inner.committed_epoch() }
+        fn evict_cold_cache(&self) -> Result<u64, CoreError> { self.inner.evict_cold_cache() }
+    }
+
+    fn left_join_cfg(ttl: Option<i64>) -> StreamJoinConfig {
+        StreamJoinConfig {
+            key_columns: vec!["k".into()],
+            left_pk_columns: vec!["k".into()],
+            right_pk_columns: vec!["rk".into()],
+            right_value_columns: vec!["rk".into(), "rv".into()],
+            right_value_types: vec!["Int64".into(), "Utf8View".into()],
+            output_prefix: "r_".into(),
+            right_table_id: Some(2),
+            side_column: None,
+            right_side_value: None,
+            bloom_bits_per_vnode: 4096,
+            max_emit_rows_per_batch: 1_000_000,
+            max_emit_bytes_per_batch: 64 * 1024 * 1024,
+            join_type: StreamJoinType::Left,
+            state_ttl: ttl,
+        }
+    }
+
+    fn mk_left(wm: i64, ks: &[i64], ws: &[i32]) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(ks.to_vec()))]).unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, wm, 1, ks.len() as u32), rb, None, Some(ScalarBuffer::from(ws.to_vec()))).unwrap()
+    }
+
+    fn mk_right(wm: i64, ks: &[i64], rks: &[i64], rvs: &[&str], ws: &[i32]) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false),
+            Field::new("rk", DataType::Int64, false),
+            Field::new("rv", DataType::Utf8View, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ks.to_vec())),
+                Arc::new(Int64Array::from(rks.to_vec())),
+                Arc::new(StringViewArray::from(rvs.to_vec())),
+            ],
+        )
+        .unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 2, 0, 1, wm, 1, ks.len() as u32), rb, None, Some(ScalarBuffer::from(ws.to_vec()))).unwrap()
+    }
+
+    #[test]
+    fn left_join_unmatched_right_retraction_no_phantom_and_net_weight_on_insert() {
+        let mut op = StreamJoinCartridge::new(left_join_cfg(None)).unwrap();
+        let mut state = VNodeState::new(0).with_mode_b(Arc::new(MemStateStore::new()));
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+
+        // Left k=1 (+1) -> (1, NULL, +1); Right (k=1, rk=101, +1) -> retracts NULL, emits (1, 101, +1).
+        let o1 = op.process(&mut ctx, mk_left(100, &[1], &[1]), &mut state).unwrap();
+        assert_eq!(o1.num_rows(), 1);
+        let o2 = op.process(&mut ctx, mk_right(100, &[1], &[101], &["A"], &[1]), &mut state).unwrap();
+        assert_eq!(o2.num_rows(), 2);
+
+        // Absent right retraction (k=1, rk=999, -1) while rk=101 is live (rcnt=1):
+        // old_w=0 -> new_w=-1 MUST emit ZERO phantom rows!
+        let f_before = ctx.filtered_rows;
+        let o_phantom = op.process(&mut ctx, mk_right(100, &[1], &[999], &["GHOST"], &[-1]), &mut state).unwrap();
+        assert_eq!(o_phantom.num_rows(), 0, "unmatched right retraction must not emit phantom (-1, L, R)");
+        assert_eq!(ctx.filtered_rows, f_before + 1);
+
+        // Subsequent +2 on rk=999 transitions old_w=-1 -> new_w=+1: MUST emit net weight +1 (NOT +2)!
+        let o_net = op.process(&mut ctx, mk_right(100, &[1], &[999], &["GHOST"], &[2]), &mut state).unwrap();
+        assert_eq!(o_net.num_rows(), 1);
+        assert_eq!(o_net.z_weight(0), 1, "transition -1 -> +1 must emit net weight +1, not +2");
+
+        // Over-retraction -2 on rk=101 transitions old_w=+1 -> new_w=-1: MUST emit net weight -1 (NOT -2)!
+        let o_over = op.process(&mut ctx, mk_right(100, &[1], &[101], &["A"], &[-2]), &mut state).unwrap();
+        assert_eq!(o_over.num_rows(), 1);
+        assert_eq!(o_over.z_weight(0), -1, "transition +1 -> -1 must emit net weight -1, not -2");
+    }
+
+    #[test]
+    fn stream_join_ttl_eviction_flushes_overlay_per_page_bounded() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let max_len = Arc::new(AtomicUsize::new(0));
+        let spy = Arc::new(WriteBatchSpyStore {
+            inner: MemStateStore::new(),
+            calls: Arc::clone(&calls),
+            max_batch_len: Arc::clone(&max_len),
+        });
+        let mut op = StreamJoinCartridge::new(left_join_cfg(Some(100))).unwrap();
+        let mut state = VNodeState::new(0).with_mode_b(Arc::clone(&spy) as Arc<dyn StateStore>);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+
+        // Insert 600 right rows at wm=100 (> 2 * TTL_SCAN_PAGE_ITEMS = 512) + 50 live rows at wm=180 on same join key k=7.
+        let ks_old = vec![7i64; 600];
+        let rks_old: Vec<i64> = (1..=600).collect();
+        let rvs_old = vec!["old"; 600];
+        let ws_old = vec![1i32; 600];
+        op.process(&mut ctx, mk_right(100, &ks_old, &rks_old, &rvs_old, &ws_old), &mut state).unwrap();
+
+        ctx.watermark_ts = 180;
+        let ks_live = vec![7i64; 50];
+        let rks_live: Vec<i64> = (1001..=1050).collect();
+        let rvs_live = vec!["live"; 50];
+        let ws_live = vec![1i32; 50];
+        op.process(&mut ctx, mk_right(180, &ks_live, &rks_live, &rvs_live, &ws_live), &mut state).unwrap();
+
+        // Reset spy counters before watermark eviction (wm=220 -> cutoff=120 evicts all 600 old rows, keeps 50 live).
+        calls.store(0, Ordering::Relaxed);
+        max_len.store(0, Ordering::Relaxed);
+        op.on_watermark(&mut ctx, 220, 0, &mut state).unwrap();
+
+        let wb_calls = calls.load(Ordering::Relaxed);
+        let wb_max = max_len.load(Ordering::Relaxed);
+        assert!(wb_calls >= 3, "600 expired keys across 256-item pages must flush per page (>=3 calls, got {wb_calls})");
+        assert!(
+            wb_max <= 4 * TTL_SCAN_PAGE_ITEMS,
+            "per-page eviction overlay must stay bounded <= {}, got {wb_max}",
+            4 * TTL_SCAN_PAGE_ITEMS
+        );
+
+        // Probing Left k=7 must match exact 50 surviving live right rows (proving SIDE_RCNT decremented 650 -> 50!).
+        ctx.watermark_ts = 220;
+        let out = op.process(&mut ctx, mk_left(220, &[7], &[1]), &mut state).unwrap();
+        assert_eq!(out.num_rows(), 50);
+        let r_rv = out.payload.column_by_name("r_rv").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        for r in 0..50 {
+            assert!(!r_rv.is_null(r));
+            assert_eq!(r_rv.value(r), "live");
+        }
     }
 }

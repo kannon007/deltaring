@@ -19,6 +19,12 @@ use std::sync::Arc;
 
 use crate::checkpoint_fs::{CheckpointFs, CheckpointMirrorStats, MirrorErrorPolicy};
 
+fn is_commit_manifest(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/");
+    let trimmed = norm.trim_start_matches('/');
+    trimmed == "manifest.json" || trimmed == "sync_manifest.json"
+}
+
 /// Dual-replica [`CheckpointFs`] pairing a local primary with a secondary disk or object-store mirror.
 #[derive(Debug)]
 pub struct MirroredCheckpointFs {
@@ -113,8 +119,9 @@ impl CheckpointFs for MirroredCheckpointFs {
         match self.mirror.read(rel_path) {
             Ok(mirror_bytes) => match verify(&mirror_bytes) {
                 Ok(()) => {
-                    let _ = self.primary.write_atomic(rel_path, &mirror_bytes);
-                    self.repairs_total.fetch_add(1, Ordering::Relaxed);
+                    if self.primary.write_atomic(rel_path, &mirror_bytes).is_ok() {
+                        self.repairs_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(mirror_bytes)
                 }
                 Err(mirror_msg) => Err(io::Error::new(
@@ -151,8 +158,9 @@ impl CheckpointFs for MirroredCheckpointFs {
         match (p_res, m_res) {
             (Ok((p_bytes, p_rank)), Ok((m_bytes, m_rank))) => {
                 if m_rank > p_rank {
-                    let _ = self.primary.write_atomic(rel_path, &m_bytes);
-                    self.repairs_total.fetch_add(1, Ordering::Relaxed);
+                    if self.primary.write_atomic(rel_path, &m_bytes).is_ok() {
+                        self.repairs_total.fetch_add(1, Ordering::Relaxed);
+                    }
                     Ok(m_bytes)
                 } else {
                     if p_rank > m_rank {
@@ -166,8 +174,9 @@ impl CheckpointFs for MirroredCheckpointFs {
                 Ok(p_bytes)
             }
             (Err(_), Ok((m_bytes, _))) => {
-                let _ = self.primary.write_atomic(rel_path, &m_bytes);
-                self.repairs_total.fetch_add(1, Ordering::Relaxed);
+                if self.primary.write_atomic(rel_path, &m_bytes).is_ok() {
+                    self.repairs_total.fetch_add(1, Ordering::Relaxed);
+                }
                 Ok(m_bytes)
             }
             (Err(p_err), Err(m_err)) => Err(io::Error::new(
@@ -180,48 +189,88 @@ impl CheckpointFs for MirroredCheckpointFs {
     }
 
     fn write_atomic(&self, rel_path: &str, bytes: &[u8]) -> io::Result<()> {
-        let (p_res, m_res) = std::thread::scope(|s| {
-            let h_mirror = s.spawn(|| self.mirror.write_atomic(rel_path, bytes));
-            let p_r = self.primary.write_atomic(rel_path, bytes);
-            let m_r = h_mirror.join().unwrap_or_else(|_| {
-                Err(io::Error::other("mirror write thread panicked"))
-            });
-            (p_r, m_r)
-        });
-        p_res?;
-        if let Err(m_err) = m_res {
-            self.handle_mirror_write_err(m_err)?;
+        let is_manifest = is_commit_manifest(rel_path);
+        match self.policy {
+            MirrorErrorPolicy::FailClosed => {
+                if is_manifest && self.mirror_lagging.load(Ordering::Acquire) {
+                    return Err(io::Error::other(format!(
+                        "checkpoint mirror is lagging; catchup_mirror required before fail_closed commit of '{rel_path}'"
+                    )));
+                }
+                let prev_primary = self.primary.read(rel_path).ok();
+                self.primary.write_atomic(rel_path, bytes)?;
+                if let Err(m_err) = self.mirror.write_atomic(rel_path, bytes) {
+                    match prev_primary {
+                        Some(old) => { let _ = self.primary.write_atomic(rel_path, &old); }
+                        None => { let _ = self.primary.remove(rel_path); }
+                    }
+                    return self.handle_mirror_write_err(m_err);
+                }
+                Ok(())
+            }
+            MirrorErrorPolicy::Warn if is_manifest => {
+                self.primary.write_atomic(rel_path, bytes)?;
+                // Withhold mirror manifest commit while lagging until catchup_mirror syncs data files first.
+                if !self.mirror_lagging.load(Ordering::Acquire) {
+                    if let Err(m_err) = self.mirror.write_atomic(rel_path, bytes) {
+                        self.handle_mirror_write_err(m_err)?;
+                    }
+                }
+                Ok(())
+            }
+            MirrorErrorPolicy::Warn => {
+                let (p_res, m_res) = std::thread::scope(|s| {
+                    let h_mirror = s.spawn(|| self.mirror.write_atomic(rel_path, bytes));
+                    let p_r = self.primary.write_atomic(rel_path, bytes);
+                    let m_r = h_mirror.join().unwrap_or_else(|_| {
+                        Err(io::Error::other("mirror write thread panicked"))
+                    });
+                    (p_r, m_r)
+                });
+                p_res?;
+                if let Err(m_err) = m_res {
+                    self.handle_mirror_write_err(m_err)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn rename(&self, from_rel: &str, to_rel: &str) -> io::Result<()> {
-        let (p_res, m_res) = std::thread::scope(|s| {
-            let h_mirror = s.spawn(|| self.mirror.rename(from_rel, to_rel));
-            let p_r = self.primary.rename(from_rel, to_rel);
-            let m_r = h_mirror.join().unwrap_or_else(|_| {
-                Err(io::Error::other("mirror rename thread panicked"))
-            });
-            (p_r, m_r)
-        });
-        p_res?;
-        let m_final = match m_res {
-            Ok(()) => Ok(()),
-            Err(m_err)
-                if m_err.kind() == ErrorKind::NotFound
-                    && self.mirror_lagging.load(Ordering::Acquire) =>
-            {
-                match self.primary.read(to_rel) {
-                    Ok(bytes) => self.mirror.write_atomic(to_rel, &bytes),
-                    Err(_) => Err(m_err),
+        let is_manifest = is_commit_manifest(to_rel);
+        match self.policy {
+            MirrorErrorPolicy::FailClosed => {
+                if is_manifest && self.mirror_lagging.load(Ordering::Acquire) {
+                    return Err(io::Error::other(format!(
+                        "checkpoint mirror is lagging; catchup_mirror required before fail_closed rename to '{to_rel}'"
+                    )));
                 }
+                let prev_primary = self.primary.read(to_rel).ok();
+                self.primary.rename(from_rel, to_rel)?;
+                if let Err(m_err) = self.mirror.rename(from_rel, to_rel) {
+                    if let Ok(moved) = self.primary.read(to_rel) {
+                        let _ = self.primary.write_atomic(from_rel, &moved);
+                    }
+                    match prev_primary {
+                        Some(old) => { let _ = self.primary.write_atomic(to_rel, &old); }
+                        None => { let _ = self.primary.remove(to_rel); }
+                    }
+                    return self.handle_mirror_write_err(m_err);
+                }
+                Ok(())
             }
-            Err(m_err) => Err(m_err),
-        };
-        if let Err(m_err) = m_final {
-            self.handle_mirror_write_err(m_err)?;
+            MirrorErrorPolicy::Warn => {
+                self.primary.rename(from_rel, to_rel)?;
+                // Withhold mirror manifest publish while lagging until catchup_mirror syncs missing data files.
+                if is_manifest && self.mirror_lagging.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if let Err(m_err) = self.mirror.rename(from_rel, to_rel) {
+                    self.handle_mirror_write_err(m_err)?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn remove(&self, rel_path: &str) -> io::Result<()> {
@@ -265,8 +314,17 @@ impl CheckpointFs for MirroredCheckpointFs {
         if !self.mirror_lagging.load(Ordering::Acquire) {
             return Ok(0);
         }
-        let mut synced = 0usize;
+        let mut data_paths = Vec::with_capacity(pinned_rel_paths.len());
+        let mut manifest_paths = Vec::new();
         for rel in pinned_rel_paths {
+            if is_commit_manifest(rel) {
+                manifest_paths.push(rel.as_str());
+            } else {
+                data_paths.push(rel.as_str());
+            }
+        }
+        let mut synced = 0usize;
+        for rel in data_paths.into_iter().chain(manifest_paths) {
             if !self.primary.exists(rel)? {
                 continue;
             }
@@ -397,9 +455,126 @@ mod tests {
         let primary = Arc::new(LocalCheckpointFs::new(p_dir.path()));
         let mirror = Arc::new(ToggleFailFs::default());
         mirror.fail_writes.store(true, Ordering::Release);
-        let fs = MirroredCheckpointFs::new(primary, mirror, MirrorErrorPolicy::FailClosed);
+        let fs = MirroredCheckpointFs::new(Arc::clone(&primary) as Arc<dyn CheckpointFs>, mirror, MirrorErrorPolicy::FailClosed);
         assert!(fs.write_atomic("manifest.json", b"{}").is_err());
+        assert!(!primary.exists("manifest.json").unwrap(), "FailClosed must roll back primary on mirror error");
         assert!(fs.mirror_stats().mirror_lagging);
         assert_eq!(fs.mirror_stats().mirror_write_errors_total, 1);
+    }
+
+    #[test]
+    fn fail_closed_no_split_brain_on_primary_or_mirror_failure() {
+        let primary = Arc::new(ToggleFailFs::default());
+        let mirror = Arc::new(ToggleFailFs::default());
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::FailClosed,
+        );
+        let parse_rank = |b: &[u8]| {
+            std::str::from_utf8(b).map_err(|e| e.to_string())?.parse::<u64>().map_err(|e| e.to_string())
+        };
+
+        // Commit epoch 1 cleanly on both replicas.
+        fs.write_atomic("manifest.json", b"1").unwrap();
+
+        // 1. Primary ENOSPC on epoch 2 write_atomic -> mirror MUST remain at epoch 1 (no split-brain!).
+        primary.fail_writes.store(true, Ordering::Release);
+        assert!(fs.write_atomic("manifest.json", b"2").is_err());
+        assert_eq!(mirror.read("manifest.json").unwrap(), b"1");
+        primary.fail_writes.store(false, Ordering::Release);
+        assert_eq!(fs.read_latest_verified("manifest.json", &parse_rank).unwrap(), b"1");
+
+        // 2. Mirror failure on epoch 2 rename -> primary MUST roll back to epoch 1 (no split-brain!).
+        fs.write_atomic("manifest_staged_e2.json", b"2").unwrap();
+        mirror.fail_writes.store(true, Ordering::Release);
+        assert!(fs.rename("manifest_staged_e2.json", "manifest.json").is_err());
+        assert_eq!(primary.read("manifest.json").unwrap(), b"1");
+        assert_eq!(mirror.read("manifest.json").unwrap(), b"1");
+        assert_eq!(fs.read_latest_verified("manifest.json", &parse_rank).unwrap(), b"1");
+    }
+
+    #[test]
+    fn mirror_lagging_withholds_manifest_until_catchup_syncs_data_first() {
+        let primary = Arc::new(ToggleFailFs::default());
+        let mirror = Arc::new(ToggleFailFs::default());
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::Warn,
+        );
+
+        // Epoch 1 clean on both replicas.
+        fs.write_atomic("groups/g0_e1.parquet", b"G0_E1").unwrap();
+        fs.write_atomic("manifest.json", b"E1").unwrap();
+
+        // Epoch 2 data write fails on mirror -> mirror_lagging = true.
+        mirror.fail_writes.store(true, Ordering::Release);
+        fs.write_atomic("groups/g0_e2.parquet", b"G0_E2").unwrap();
+        assert!(fs.mirror_stats().mirror_lagging);
+
+        // Mirror recovers, but manifest.json write/rename MUST be withheld until catchup syncs data!
+        mirror.fail_writes.store(false, Ordering::Release);
+        fs.write_atomic("manifest_staged_e2.json", b"E2").unwrap();
+        fs.rename("manifest_staged_e2.json", "manifest.json").unwrap();
+        assert_eq!(primary.read("manifest.json").unwrap(), b"E2");
+        assert_eq!(
+            mirror.read("manifest.json").unwrap(),
+            b"E1",
+            "lagging mirror must NOT publish manifest.json before missing parquet files are caught up"
+        );
+        assert!(!mirror.exists("groups/g0_e2.parquet").unwrap());
+
+        // Even if manifest.json is passed first in pinned_rel_paths, catchup syncs data files before manifest.json.
+        let synced = fs
+            .catchup_mirror(&["manifest.json".to_string(), "groups/g0_e2.parquet".to_string()])
+            .unwrap();
+        assert_eq!(synced, 2);
+        assert!(!fs.mirror_stats().mirror_lagging);
+        assert_eq!(mirror.read("groups/g0_e2.parquet").unwrap(), b"G0_E2");
+        assert_eq!(mirror.read("manifest.json").unwrap(), b"E2");
+    }
+
+    #[test]
+    fn failed_primary_repair_does_not_increment_repairs_counter() {
+        let primary = Arc::new(ToggleFailFs::default());
+        let mirror = Arc::new(ToggleFailFs::default());
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::Warn,
+        );
+
+        fs.write_atomic("f.bin", b"GOOD").unwrap();
+        fs.write_atomic("m.txt", b"2").unwrap();
+        primary.write_atomic("f.bin", b"CORRUPT").unwrap();
+        primary.write_atomic("m.txt", b"1").unwrap();
+
+        // Simulate read-only / ENOSPC primary during read-repair.
+        primary.fail_writes.store(true, Ordering::Release);
+        let bytes = fs
+            .read_verified("f.bin", &|b| if b == b"GOOD" { Ok(()) } else { Err("bad".into()) })
+            .unwrap();
+        assert_eq!(bytes, b"GOOD");
+        assert_eq!(
+            fs.mirror_stats().checkpoint_repairs_total,
+            0,
+            "failed primary write_atomic must NOT increment checkpoint_repairs_total"
+        );
+
+        let latest = fs
+            .read_latest_verified("m.txt", &|b| {
+                std::str::from_utf8(b).map_err(|e| e.to_string())?.parse::<u64>().map_err(|e| e.to_string())
+            })
+            .unwrap();
+        assert_eq!(latest, b"2");
+        assert_eq!(fs.mirror_stats().checkpoint_repairs_total, 0);
+
+        // Once primary is writable again, repair succeeds and counter increments.
+        primary.fail_writes.store(false, Ordering::Release);
+        let _ = fs
+            .read_verified("f.bin", &|b| if b == b"GOOD" { Ok(()) } else { Err("bad".into()) })
+            .unwrap();
+        assert_eq!(fs.mirror_stats().checkpoint_repairs_total, 1);
     }
 }

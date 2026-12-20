@@ -8,12 +8,14 @@
 pub mod assembler;
 mod dag_validate;
 pub mod eject;
+mod eject_emit;
 pub mod error;
 pub mod expr;
 mod expr_decimal;
 mod expr_eval;
 pub mod expr_funcs;
 mod expr_kernels;
+mod expr_math;
 mod expr_nested;
 mod expr_str;
 pub mod privacy_crypto;
@@ -33,6 +35,8 @@ mod sql_stateful;
 #[cfg(feature = "sql-compiler")]
 mod sql_stubs;
 #[cfg(feature = "sql-compiler")]
+mod sql_validate;
+#[cfg(feature = "sql-compiler")]
 mod sql_window;
 pub mod stdlib_quant;
 pub mod stdlib_sync;
@@ -47,11 +51,11 @@ pub mod eject_prelude {
     pub use deltaring_core::{CartridgeContract, CoreError, FrameEnvelope, FrameKind, DeltaBatch};
     pub use deltaring_ring::{
         slice_into_deltaring_frames, CausalVwapCartridge, DeterministicRingRuntime, EvalContext,
-        MinVolumeFilterCartridge, OperatorCartridge,
+        MinVolumeFilterCartridge, OperatorCartridge, OperatorStateSchema,
     };
     pub use deltaring_state::VNodeState;
 
-    pub use crate::eject::parse_ejected_config;
+    pub use crate::eject::{combine_ejected_state_schemas, parse_ejected_config};
     pub use crate::error::PlanError;
     pub use crate::expr::VectorProjectFilterConfig;
     pub use crate::privacy_mask::{

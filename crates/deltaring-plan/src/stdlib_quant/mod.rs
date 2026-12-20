@@ -10,6 +10,7 @@ mod online_moments_faer;
 mod regex_router;
 mod ridge_buffer;
 mod window_acc;
+mod window_extremes;
 
 pub use causal_asof_join::{CausalAsOfJoinCartridge, CausalAsOfJoinConfig};
 pub use event_time_window::{EventTimeWindowCartridge, EventTimeWindowConfig};

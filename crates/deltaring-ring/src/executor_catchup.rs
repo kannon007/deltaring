@@ -1,11 +1,73 @@
 //! Staggered crash-recovery catch-up replay for [`DeterministicRingRuntime`].
 
-use deltaring_core::{frame_flags, CoreError, DeltaBatch, FrameKind};
+use std::collections::HashMap;
+
+use deltaring_core::{frame_flags, CoreError, DeltaBatch, DlqErrorCode, EpochIronLedger, FrameKind};
 use deltaring_state::{snapshot_group_of, SNAPSHOT_GROUPS};
 
 use crate::executor::DeterministicRingRuntime;
 
+pub(crate) fn fold_ledger_into(acc: &mut EpochIronLedger, l: &EpochIronLedger) {
+    acc.epoch_id = acc.epoch_id.max(l.epoch_id);
+    acc.source_rows = acc.source_rows.saturating_add(l.source_rows);
+    acc.synthesized_rows = acc.synthesized_rows.saturating_add(l.synthesized_rows);
+    acc.sink_committed_rows = acc.sink_committed_rows.saturating_add(l.sink_committed_rows);
+    acc.filtered_rows = acc.filtered_rows.saturating_add(l.filtered_rows);
+    acc.aux_dlq_rows = acc.aux_dlq_rows.saturating_add(l.aux_dlq_rows);
+    acc.numeric_checksum = acc.numeric_checksum.saturating_add(l.numeric_checksum);
+}
+
+/// Extracts per-row [`DlqErrorCode`] values aligned 1:1 with `split_for_egress_with_weights`'s DLQ rows.
+pub(crate) fn extract_dlq_codes(frame: &DeltaBatch, dlq_rows: usize) -> Vec<DlqErrorCode> {
+    let Some(ref mask) = frame.dlq_mask else {
+        return vec![DlqErrorCode::MalformedPayload; dlq_rows];
+    };
+    let mut by_row: HashMap<u32, DlqErrorCode> = HashMap::with_capacity(frame.dlq_entries.len());
+    for entry in &frame.dlq_entries {
+        by_row.entry(entry.row_offset).or_insert(entry.code);
+    }
+    let mut codes = Vec::with_capacity(dlq_rows);
+    for r in 0..frame.num_rows() {
+        if mask.value(r) {
+            codes.push(
+                by_row
+                    .get(&(r as u32))
+                    .copied()
+                    .unwrap_or(DlqErrorCode::MalformedPayload),
+            );
+        }
+    }
+    debug_assert_eq!(codes.len(), dlq_rows);
+    codes
+}
+
 impl DeterministicRingRuntime {
+    pub fn restore_ledgers(&mut self, ledgers: Vec<EpochIronLedger>, next_epoch_id: u64) {
+        let mut cumulative = EpochIronLedger::new(0);
+        for l in &ledgers { fold_ledger_into(&mut cumulative, l); }
+        self.restore_ledgers_with_cumulative(ledgers, cumulative, next_epoch_id);
+    }
+
+    pub fn restore_ledgers_with_cumulative(
+        &mut self,
+        mut ledgers: Vec<EpochIronLedger>,
+        cumulative: EpochIronLedger,
+        next_epoch_id: u64,
+    ) {
+        if ledgers.len() > self.max_retained_sealed_ledgers {
+            let excess = ledgers.len() - self.max_retained_sealed_ledgers;
+            ledgers.drain(..excess);
+        }
+        self.last_sealed_epoch_id = ledgers
+            .last()
+            .map_or(cumulative.epoch_id, |l| l.epoch_id)
+            .max(next_epoch_id.saturating_sub(1));
+        self.cumulative_ledger = cumulative;
+        self.sealed_ledgers = ledgers;
+        self.current_ledger = EpochIronLedger::new(next_epoch_id);
+        self.has_unsealed_frames = false;
+    }
+
     /// Replays a single frame during staggered crash-recovery catch-up:
     /// - Replays `Mode A` and `Mode B` catch-up overlay in lockstep ONLY for VNodes whose
     ///   restored `group_epochs[group] < epoch_id`.
@@ -38,6 +100,10 @@ impl DeterministicRingRuntime {
                     .try_for_each(|&(vid, _)| self.run_watermark_pipeline(vid, epoch_id, wm).map(|_| ()));
                 if r.is_err() && pre_gens.iter().any(|&(vid, pre)| self.vnode_gen(vid) != pre) {
                     self.mark_tainted();
+                } else if r.is_ok() {
+                    for &(vid, pre) in &pre_gens {
+                        if self.vnode_gen(vid) != pre { self.state_shards.mark_group_mutated(vid); }
+                    }
                 }
                 r
             }
@@ -52,6 +118,8 @@ impl DeterministicRingRuntime {
                         .map(|_| ());
                     if r.is_err() && self.vnode_gen(vid) != pre {
                         self.mark_tainted();
+                    } else if r.is_ok() && self.vnode_gen(vid) != pre {
+                        self.state_shards.mark_group_mutated(vid);
                     }
                     r
                 }
@@ -79,6 +147,8 @@ impl DeterministicRingRuntime {
                         } else if !existed {
                             self.state_shards.remove_shard(vid);
                         }
+                    } else if self.vnode_gen(vid) != pre {
+                        self.state_shards.mark_group_mutated(vid);
                     }
                     r
                 }

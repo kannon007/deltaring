@@ -14,6 +14,7 @@ use deltaring_core::{deterministic_hash64, CoreError};
 use deltaring_ring::OperatorStateSchema;
 use deltaring_state::{VNodeBlobColumn, VNodePagedColumn, VNodeState};
 
+use crate::error::PlanError;
 use crate::stdlib_sync::pk_dedup::PkDeduplicateUpsertConfig;
 
 pub(crate) const COL_ORDER_KEY: &str = "__pk_dedup_order_key";
@@ -24,6 +25,7 @@ const MAX_TTL_CACHE_ENTRIES: usize = 256;
 pub(crate) struct CachedPkTtl {
     pub(crate) tag: (u64, u64),
     pub(crate) ts_set: BTreeSet<(i64, u32)>,
+    pub(crate) rebuilds: u64,
 }
 
 /// Rebuilds or validates transient `(last_ts, eid)` TTL set from `state` when tag changes.
@@ -36,6 +38,7 @@ pub(crate) fn ensure_pk_ttl_cache<'a>(
 ) -> &'a mut CachedPkTtl {
     let key = (state.vnode_id, state.slot_id);
     if !cache.get(&key).is_some_and(|c| c.tag == pre_tag) {
+        let prev_rebuilds = cache.get(&key).map_or(0, |c| c.rebuilds);
         let mut ts_set = BTreeSet::new();
         if state.index.active_entities() > 0 {
             for eid in 0..state.index.high_water_mark() {
@@ -49,16 +52,38 @@ pub(crate) fn ensure_pk_ttl_cache<'a>(
                 cache.pop_first();
             }
         }
-        cache.insert(key, CachedPkTtl { tag: pre_tag, ts_set });
+        cache.insert(key, CachedPkTtl { tag: pre_tag, ts_set, rebuilds: prev_rebuilds + 1 });
     }
     cache.get_mut(&key).expect("pk ttl cache entry")
+}
+
+/// Advances `order_col` and refreshes `last_ts_col` + `ttl_entry` for an active winning PK row.
+pub(crate) fn refresh_order_and_ttl(
+    eid: u32,
+    new_ord: i64,
+    row_event_ts: i64,
+    order_col: &mut Option<VNodePagedColumn<i64>>,
+    last_ts_col: &mut Option<VNodePagedColumn<i64>>,
+    ttl_entry: Option<&mut CachedPkTtl>,
+) {
+    if let Some(oc) = order_col.as_mut() {
+        oc.write(eid, new_ord);
+    }
+    if let (Some(ltc), Some(c)) = (last_ts_col.as_mut(), ttl_entry) {
+        let prev_ts = ltc.get(eid);
+        if prev_ts != row_event_ts {
+            c.ts_set.remove(&(prev_ts, eid));
+            ltc.write(eid, row_event_ts);
+            c.ts_set.insert((row_event_ts, eid));
+        }
+    }
 }
 
 /// Evicts all active PK slots with `last_ts <= watermark_ts - ttl` in deterministic ascending
 /// `(last_ts, eid)` order, retiring slots back into `FreeListBitmap` without emitting `-1` rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn evict_expired_pk_slots(
-    cache: &mut BTreeMap<(u16, u16), CachedPkTtl>,
+    entry: &mut CachedPkTtl,
     state: &mut VNodeState,
     ttl: i64,
     watermark_ts: i64,
@@ -74,8 +99,6 @@ pub(crate) fn evict_expired_pk_slots(
         return 0;
     }
     let cutoff = watermark_ts.saturating_sub(ttl);
-    let pre_tag = state.state_tag();
-    let entry = ensure_pk_ttl_cache(cache, state, pre_tag, active_col, last_ts_col);
     let expired: Vec<(i64, u32)> = entry.ts_set.range(..=(cutoff, u32::MAX)).copied().collect();
     if expired.is_empty() {
         return 0;
@@ -168,6 +191,52 @@ pub(crate) fn extract_order_keys_i64(
         }
     }
     Ok(out)
+}
+
+/// Validates [`PkDeduplicateUpsertConfig`] invariants at construction time.
+pub(crate) fn validate_pk_dedup_config(config: &PkDeduplicateUpsertConfig) -> Result<(), PlanError> {
+    if config.key_columns.is_empty() {
+        return Err(PlanError::ExprEval(
+            "pk_deduplicate_upsert requires at least one key column".to_string(),
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for col in &config.key_columns {
+        if col.trim().is_empty() {
+            return Err(PlanError::ExprEval(
+                "pk_deduplicate_upsert key column name must be non-empty".to_string(),
+            ));
+        }
+        if !seen.insert(col.as_str()) {
+            return Err(PlanError::ExprEval(format!(
+                "duplicate pk_deduplicate_upsert key column '{col}'"
+            )));
+        }
+    }
+    let mut seen_vals = BTreeSet::new();
+    for col in &config.value_columns {
+        if col.trim().is_empty() || !seen_vals.insert(col.as_str()) {
+            return Err(PlanError::ExprEval(format!(
+                "invalid or duplicate pk_deduplicate_upsert value column '{col}'"
+            )));
+        }
+    }
+    if config.weight_column.as_deref().is_some_and(|c| c.trim().is_empty()) {
+        return Err(PlanError::ExprEval(
+            "pk_deduplicate_upsert weight_column must be non-empty".to_string(),
+        ));
+    }
+    if config.order_by_column.as_deref().is_some_and(|c| c.trim().is_empty()) {
+        return Err(PlanError::ExprEval(
+            "pk_deduplicate_upsert order_by_column must be non-empty".into(),
+        ));
+    }
+    if config.state_ttl.is_some_and(|t| t < 0) {
+        return Err(PlanError::ExprEval(
+            "pk_deduplicate_upsert state_ttl must be >= 0".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Builds the structural state schema signature for startup upgrade preflight.

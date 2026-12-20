@@ -8,7 +8,8 @@
 
 use std::borrow::Cow;
 
-use crate::privacy_eval::apply_scalar_mask_str;
+use crate::privacy_crypto::DomainHmacKey;
+use crate::privacy_eval::apply_scalar_mask_str_with_hk;
 use crate::privacy_mask::MaskRuleKind;
 use crate::stdlib_sync::json_scanner::MAX_JSON_DEPTH;
 
@@ -26,6 +27,7 @@ pub(crate) fn mask_json_object_in_place(
     raw: &str,
     paths: &[Vec<&str>],
     kinds: &[&MaskRuleKind],
+    hoisted_keys: &[Option<DomainHmacKey>],
     key: &[u8],
     default_domain: &str,
 ) -> Result<Option<String>, ()> {
@@ -49,7 +51,8 @@ pub(crate) fn mask_json_object_in_place(
         if sp.is_null {
             out.push_str("null");
         } else {
-            emit_masked_json_token(&mut out, &sp, kinds[sp.rule_idx], key, default_domain);
+            let hk = hoisted_keys.get(sp.rule_idx).and_then(|o| o.as_ref());
+            emit_masked_json_token(&mut out, &sp, kinds[sp.rule_idx], hk, key, default_domain);
         }
         cursor = sp.end;
     }
@@ -61,22 +64,30 @@ fn emit_masked_json_token(
     out: &mut String,
     sp: &MatchedSpan<'_>,
     kind: &MaskRuleKind,
+    hk: Option<&DomainHmacKey>,
     key: &[u8],
     default_domain: &str,
 ) {
     match kind {
         MaskRuleKind::RedactNull => out.push_str("null"),
         MaskRuleKind::NumericPerturb { max_pct, domain } if !sp.is_string => {
-            let dom = domain.as_deref().unwrap_or(default_domain);
+            let owned_hk;
+            let key_ref = match hk {
+                Some(h) => h,
+                None => {
+                    owned_hk = DomainHmacKey::new(key, domain.as_deref().unwrap_or(default_domain));
+                    &owned_hk
+                }
+            };
             if let Ok(iv) = sp.decoded.parse::<i64>() {
-                out.push_str(&crate::privacy_crypto::perturb_i64(iv, *max_pct, key, dom).to_string());
-            } else if let Some(p) = sp.decoded.parse::<f64>().ok().and_then(|fv| crate::privacy_crypto::perturb_f64(fv, *max_pct, key, dom)) {
+                out.push_str(&key_ref.perturb_i64(iv, *max_pct).to_string());
+            } else if let Some(p) = sp.decoded.parse::<f64>().ok().and_then(|fv| key_ref.perturb_f64(fv, *max_pct)) {
                 out.push_str(&p.to_string());
             } else {
                 out.push_str("null");
             }
         }
-        _ => match apply_scalar_mask_str(&sp.decoded, kind, key, default_domain) {
+        _ => match apply_scalar_mask_str_with_hk(&sp.decoded, kind, hk, key, default_domain) {
             Some(s) => write_json_escaped_string(out, &s),
             None => out.push_str("null"),
         },

@@ -5,7 +5,8 @@ use arrow_array::RecordBatch;
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::SchemaRef;
 use deltaring_core::{
-    consolidate_z_batch, frame_flags, CoreError, EpochIronLedger, FrameKind, DeltaBatch,
+    consolidate_z_batch, frame_flags, CoreError, DeltaBatch, DlqErrorCode, EpochIronLedger,
+    FrameKind,
 };
 use deltaring_state::{
     FrozenGroupSnapshot, StaggeredStateShardMap, StateStore, VNodeState,
@@ -14,6 +15,7 @@ use deltaring_state::{
 use crate::alp_export::export_batches_to_alp_parquet;
 use crate::barriers::SchemaEvolutionAligner;
 use crate::checkpoint_manifest::SkewCombinerSnapshot;
+use crate::executor_catchup::{extract_dlq_codes, fold_ledger_into};
 use crate::export::{accumulate_numeric_checksum, export_batches_to_parquet};
 use crate::operator::{run_checked_process, run_checked_watermark};
 pub use crate::operator::{EvalContext, OperatorCartridge};
@@ -32,7 +34,7 @@ pub struct EpochBarrierMeta {
 /// Maximum recent per-epoch ledgers retained in RAM and `manifest.json` (older epochs fold into `cumulative_ledger`).
 pub const DEFAULT_MAX_RETAINED_SEALED_LEDGERS: usize = 256;
 
-type SplitEgress = (RecordBatch, Option<ScalarBuffer<i32>>, Option<RecordBatch>);
+type SplitEgress = (RecordBatch, Option<ScalarBuffer<i32>>, Option<(RecordBatch, Vec<DlqErrorCode>)>);
 
 /// Pure synchronous deterministic compute ring runtime (`deltaring-ring`).
 pub struct DeterministicRingRuntime {
@@ -44,27 +46,18 @@ pub struct DeterministicRingRuntime {
     checksum_column: Option<String>,
     skew_combiner: Option<AutoSkewCombiner>,
     pub(crate) current_watermark_ts: i64,
-    current_ledger: EpochIronLedger,
-    cumulative_ledger: EpochIronLedger,
-    last_sealed_epoch_id: u64,
-    max_retained_sealed_ledgers: usize,
+    pub(crate) current_ledger: EpochIronLedger,
+    pub(crate) cumulative_ledger: EpochIronLedger,
+    pub(crate) last_sealed_epoch_id: u64,
+    pub(crate) max_retained_sealed_ledgers: usize,
     tainted: bool,
-    has_unsealed_frames: bool,
-    sealed_ledgers: Vec<EpochIronLedger>,
+    pub(crate) has_unsealed_frames: bool,
+    pub(crate) sealed_ledgers: Vec<EpochIronLedger>,
     committed_batches: Vec<RecordBatch>,
     committed_z_weights: Vec<Option<ScalarBuffer<i32>>>,
     aux_dlq_batches: Vec<RecordBatch>,
+    aux_dlq_codes: Vec<Vec<DlqErrorCode>>,
     snapshots: Vec<FrozenGroupSnapshot>,
-}
-
-fn fold_ledger_into(acc: &mut EpochIronLedger, l: &EpochIronLedger) {
-    acc.epoch_id = acc.epoch_id.max(l.epoch_id);
-    acc.source_rows = acc.source_rows.saturating_add(l.source_rows);
-    acc.synthesized_rows = acc.synthesized_rows.saturating_add(l.synthesized_rows);
-    acc.sink_committed_rows = acc.sink_committed_rows.saturating_add(l.sink_committed_rows);
-    acc.filtered_rows = acc.filtered_rows.saturating_add(l.filtered_rows);
-    acc.aux_dlq_rows = acc.aux_dlq_rows.saturating_add(l.aux_dlq_rows);
-    acc.numeric_checksum = acc.numeric_checksum.saturating_add(l.numeric_checksum);
 }
 
 impl DeterministicRingRuntime {
@@ -82,7 +75,7 @@ impl DeterministicRingRuntime {
             last_sealed_epoch_id: 0, max_retained_sealed_ledgers: DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
             tainted: false, has_unsealed_frames: false, sealed_ledgers: Vec::new(),
             committed_batches: Vec::new(), committed_z_weights: Vec::new(),
-            aux_dlq_batches: Vec::new(), snapshots: Vec::new(),
+            aux_dlq_batches: Vec::new(), aux_dlq_codes: Vec::new(), snapshots: Vec::new(),
         }
     }
 
@@ -103,7 +96,15 @@ impl DeterministicRingRuntime {
         debug_assert_eq!(self.committed_batches.len(), self.committed_z_weights.len());
         self.committed_batches.drain(..).zip(self.committed_z_weights.drain(..)).collect()
     }
-    pub fn drain_aux_dlq(&mut self) -> Vec<RecordBatch> { std::mem::take(&mut self.aux_dlq_batches) }
+    pub fn drain_aux_dlq(&mut self) -> Vec<RecordBatch> {
+        self.aux_dlq_codes.clear();
+        std::mem::take(&mut self.aux_dlq_batches)
+    }
+    /// Atomically drains auxiliary DLQ batches paired 1:1 with per-row [`DlqErrorCode`] vectors.
+    pub fn drain_aux_dlq_with_codes(&mut self) -> Vec<(RecordBatch, Vec<DlqErrorCode>)> {
+        debug_assert_eq!(self.aux_dlq_batches.len(), self.aux_dlq_codes.len());
+        self.aux_dlq_batches.drain(..).zip(self.aux_dlq_codes.drain(..)).collect()
+    }
     pub fn drain_snapshots(&mut self) -> Vec<FrozenGroupSnapshot> { std::mem::take(&mut self.snapshots) }
     pub(crate) fn clear_after_checkpoint(&mut self) {
         self.snapshots.clear();
@@ -111,6 +112,7 @@ impl DeterministicRingRuntime {
         self.committed_batches.clear();
         self.committed_z_weights.clear();
         self.aux_dlq_batches.clear();
+        self.aux_dlq_codes.clear();
     }
 
     #[inline] pub fn watermark_ts(&self) -> i64 { self.current_watermark_ts }
@@ -142,31 +144,6 @@ impl DeterministicRingRuntime {
     pub fn with_skew_combiner(mut self, combiner: AutoSkewCombiner) -> Self { self.skew_combiner = Some(combiner); self }
     #[inline] pub fn skew_combiner(&self) -> Option<&AutoSkewCombiner> { self.skew_combiner.as_ref() }
     #[inline] pub(crate) fn skew_combiner_mut(&mut self) -> Option<&mut AutoSkewCombiner> { self.skew_combiner.as_mut() }
-    pub fn restore_ledgers(&mut self, ledgers: Vec<EpochIronLedger>, next_epoch_id: u64) {
-        let mut cumulative = EpochIronLedger::new(0);
-        for l in &ledgers { fold_ledger_into(&mut cumulative, l); }
-        self.restore_ledgers_with_cumulative(ledgers, cumulative, next_epoch_id);
-    }
-
-    pub fn restore_ledgers_with_cumulative(
-        &mut self,
-        mut ledgers: Vec<EpochIronLedger>,
-        cumulative: EpochIronLedger,
-        next_epoch_id: u64,
-    ) {
-        if ledgers.len() > self.max_retained_sealed_ledgers {
-            let excess = ledgers.len() - self.max_retained_sealed_ledgers;
-            ledgers.drain(..excess);
-        }
-        self.last_sealed_epoch_id = ledgers
-            .last()
-            .map_or(cumulative.epoch_id, |l| l.epoch_id)
-            .max(next_epoch_id.saturating_sub(1));
-        self.cumulative_ledger = cumulative;
-        self.sealed_ledgers = ledgers;
-        self.current_ledger = EpochIronLedger::new(next_epoch_id);
-        self.has_unsealed_frames = false;
-    }
 
     pub(crate) fn apply_schema_evolution(&mut self, frame: DeltaBatch) -> Result<(), CoreError> {
         if let Some(ref mut aligner) = self.schema_aligner {
@@ -240,7 +217,7 @@ impl DeterministicRingRuntime {
 
     fn apply_split_egress(&mut self, (valid_out, valid_weights, dlq_out): SplitEgress) {
         let committed_rows = valid_out.num_rows() as u64;
-        let dlq_rows = dlq_out.as_ref().map_or(0, |b| b.num_rows() as u64);
+        let dlq_rows = dlq_out.as_ref().map_or(0, |(b, _)| b.num_rows() as u64);
 
         self.current_ledger.sink_committed_rows += committed_rows;
         self.current_ledger.aux_dlq_rows += dlq_rows;
@@ -255,8 +232,11 @@ impl DeterministicRingRuntime {
             self.committed_batches.push(valid_out);
             self.committed_z_weights.push(valid_weights);
         }
-        if let Some(dlq_b) = dlq_out {
-            if dlq_b.num_rows() > 0 { self.aux_dlq_batches.push(dlq_b); }
+        if let Some((dlq_b, codes)) = dlq_out {
+            if dlq_b.num_rows() > 0 {
+                self.aux_dlq_batches.push(dlq_b);
+                self.aux_dlq_codes.push(codes);
+            }
         }
     }
 
@@ -294,7 +274,11 @@ impl DeterministicRingRuntime {
             let (mut staged_egress, mut total_filtered, mut total_synthesized) = (Vec::new(), 0u64, 0u64);
             for &(vid, _, _) in &pre_gens {
                 let (batches, ctx) = rt.run_watermark_pipeline(vid, epoch_id, wm)?;
-                for batch in &batches { staged_egress.push(batch.split_for_egress_with_weights()?); }
+                for batch in &batches {
+                    let (v, w, dlq_opt) = batch.split_for_egress_with_weights()?;
+                    let dlq_pair = dlq_opt.map(|b| { let c = extract_dlq_codes(batch, b.num_rows()); (b, c) });
+                    staged_egress.push((v, w, dlq_pair));
+                }
                 total_filtered += ctx.filtered_rows;
                 total_synthesized += ctx.synthesized_rows;
             }
@@ -306,6 +290,10 @@ impl DeterministicRingRuntime {
         if res.is_err() {
             if pre_gens.iter().any(|&(vid, pre, _)| self.vnode_gen(vid) != pre) { self.tainted = true; }
             else { for &(vid, _, existed) in &pre_gens { if !existed { self.state_shards.remove_shard(vid); } } }
+        } else {
+            for &(vid, pre, _) in &pre_gens {
+                if self.vnode_gen(vid) != pre { self.state_shards.mark_group_mutated(vid); }
+            }
         }
         res
     }
@@ -353,8 +341,9 @@ impl DeterministicRingRuntime {
                     let (pre_gen, existed) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
                     let step_res = self.with_mode_b_savepoint(|rt| {
                         let (out_frame, ctx) = rt.run_data_pipeline(frame, true)?;
-                        let split = out_frame.split_for_egress_with_weights()?;
-                        rt.apply_split_egress(split);
+                        let (v, w, dlq_opt) = out_frame.split_for_egress_with_weights()?;
+                        let dlq_pair = dlq_opt.map(|b| { let c = extract_dlq_codes(&out_frame, b.num_rows()); (b, c) });
+                        rt.apply_split_egress((v, w, dlq_pair));
                         rt.current_ledger.source_rows += source_rows;
                         rt.current_ledger.filtered_rows += ctx.filtered_rows;
                         rt.current_ledger.synthesized_rows += ctx.synthesized_rows;
@@ -363,6 +352,8 @@ impl DeterministicRingRuntime {
                     if step_res.is_err() {
                         if self.vnode_gen(vid) != pre_gen { self.tainted = true; }
                         else if !existed { self.state_shards.remove_shard(vid); }
+                    } else if self.vnode_gen(vid) != pre_gen {
+                        self.state_shards.mark_group_mutated(vid);
                     }
                     step_res
                 }

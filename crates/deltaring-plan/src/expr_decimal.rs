@@ -167,13 +167,18 @@ pub(crate) fn eval_decimal_arith(
     let (out_p, out_s) = match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mod => {
             let s = lv.scale.max(rv.scale);
-            let p = (lv.precision.max(rv.precision) + 1).min(MAX_DEC_PREC);
+            let max_int = (i32::from(lv.precision) - i32::from(lv.scale))
+                .max(i32::from(rv.precision) - i32::from(rv.scale));
+            let min_p = i32::from(s).max(1);
+            let p = (max_int + i32::from(s) + 1).clamp(min_p, i32::from(MAX_DEC_PREC)) as u8;
             (p, s)
         }
         BinaryOp::Mul => {
-            let s = (i32::from(lv.scale) + i32::from(rv.scale)).min(i32::from(MAX_DEC_PREC)) as i8;
-            let p = lv.precision.saturating_add(rv.precision).min(MAX_DEC_PREC);
-            (p.max(s as u8), s)
+            let raw_s = i32::from(lv.scale) + i32::from(rv.scale);
+            let s = raw_s.clamp(-i32::from(MAX_DEC_PREC), i32::from(MAX_DEC_PREC)) as i8;
+            let min_p = i32::from(s).max(1) as u8;
+            let p = lv.precision.saturating_add(rv.precision).clamp(min_p, MAX_DEC_PREC);
+            (p, s)
         }
         BinaryOp::Div => {
             let s = lv.scale.max(rv.scale).max(6).min(MAX_DEC_PREC as i8);
@@ -193,11 +198,12 @@ pub(crate) fn eval_decimal_arith(
                         .and_then(|la| rescale_i128(b, rv.scale, out_s).and_then(|rb| la.checked_sub(rb))),
                     BinaryOp::Mul => a.checked_mul(b).and_then(|prod| {
                         let raw_s = i32::from(lv.scale) + i32::from(rv.scale);
-                        if raw_s <= i32::from(out_s) {
+                        if raw_s == i32::from(out_s) {
                             Some(prod)
+                        } else if raw_s > i32::from(out_s) {
+                            pow10_i128((raw_s - i32::from(out_s)) as u32).map(|f| prod / f)
                         } else {
-                            let shift = (raw_s - i32::from(out_s)) as u32;
-                            pow10_i128(shift).map(|f| prod / f)
+                            pow10_i128((i32::from(out_s) - raw_s) as u32).and_then(|f| prod.checked_mul(f))
                         }
                     }),
                     BinaryOp::Div => {
@@ -372,6 +378,9 @@ pub(crate) fn cast_to_decimal128(
 }
 
 pub(crate) fn extract_str_opt(arr: &ArrayRef, r: usize) -> Option<&str> {
+    if r >= arr.len() {
+        return None;
+    }
     match arr.data_type() {
         DataType::Utf8View => {
             let a = arr.as_any().downcast_ref::<arrow_array::StringViewArray>()?;

@@ -338,7 +338,7 @@ impl OperatorCartridge for StreamJoinCartridge {
                 };
                 probe_left_join_row(
                     &local_overlay, store.as_ref(), vnode, slot, is_right, opp_may_exist, join_key,
-                    own_sid, own_row_bytes, w_in, rcnt_trans, &mut self.opp_prefix_buf, &mut acc,
+                    own_sid, own_row_bytes, w_in, (old_w, new_w), rcnt_trans, &mut self.opp_prefix_buf, &mut acc,
                 )?
             } else {
                 let mut m = 0u64;

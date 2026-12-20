@@ -2,10 +2,9 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use datafusion_common::Column;
-use datafusion_expr::{Expr as DfExpr, LogicalPlan, Operator};
+use datafusion_expr::{Expr as DfExpr, LogicalPlan};
 use deltaring_ring::OperatorCartridge;
 
 use crate::error::PlanError;
@@ -17,6 +16,10 @@ use crate::sql_stateful::{
     LinearDagBuilder, ScanBranch,
 };
 use crate::sql_stubs::extract_duration_literal;
+use crate::sql_validate::{
+    has_non_trivial_projection, is_eq_one_predicate, resolve_row_number_projections,
+    validate_window_agg_func,
+};
 use crate::stdlib_quant::{
     EventTimeWindowCartridge, EventTimeWindowConfig, WindowAggKind, WindowKind,
 };
@@ -33,7 +36,15 @@ pub(crate) fn lower_window_agg_plan(
     let mut cur = plan;
     loop {
         match cur {
-            LogicalPlan::Projection(p) => { post_projs = Some(&p.expr); cur = &p.input; }
+            LogicalPlan::Projection(p) => {
+                if post_projs.is_some() || !having_preds.is_empty() {
+                    return Err(PlanError::SqlCompile(
+                        "stacked projections or filters above window GROUP BY projection are not supported".into(),
+                    ));
+                }
+                post_projs = Some(&p.expr);
+                cur = &p.input;
+            }
             LogicalPlan::Filter(f) => { having_preds.push(&f.predicate); cur = &f.input; }
             LogicalPlan::SubqueryAlias(a) => { cur = &a.input; }
             LogicalPlan::Aggregate(_) => break,
@@ -41,6 +52,14 @@ pub(crate) fn lower_window_agg_plan(
         }
     }
     let LogicalPlan::Aggregate(agg) = cur else { unreachable!() };
+    let mut br = ScanBranch::default();
+    extract_scan_branch(&agg.input, &mut br)?;
+    if has_non_trivial_projection(&br.projections) {
+        return Err(PlanError::SqlCompile(
+            "computed or renamed pre-window subquery projections are not supported".into(),
+        ));
+    }
+    let input_schema = br.schema.as_ref().expect("window input schema");
 
     let mut key_cols = Vec::new();
     let mut win_spec: Option<(String, WindowKind)> = None;
@@ -92,6 +111,7 @@ pub(crate) fn lower_window_agg_plan(
             "avg" => WindowAggKind::Avg,
             other => return Err(PlanError::SqlCompile(format!("unsupported window aggregate '{other}'"))),
         };
+        validate_window_agg_func(af, kind, input_schema)?;
         if !aggs.contains(&kind) { aggs.push(kind); }
         agg_name_map.insert(schema_key, kind.output_field().name().clone());
         if kind != WindowAggKind::Count {
@@ -111,8 +131,6 @@ pub(crate) fn lower_window_agg_plan(
         return Err(PlanError::SqlCompile("window GROUP BY requires at least one aggregate (SUM/COUNT/MIN/MAX/AVG)".into()));
     }
 
-    let mut br = ScanBranch::default();
-    extract_scan_branch(&agg.input, &mut br)?;
     let (val_col_name, need_pre_proj) = match &val_expr {
         Some(DlqSafeExpr::Column(c)) => (c.clone(), false),
         _ => ("__dr_win_val".to_string(), true),
@@ -217,12 +235,38 @@ pub(crate) fn lower_row_number_plan(
     schema_version: u32,
 ) -> Result<PipelineTopology, PlanError> {
     let mut outer_proj: Option<&[DfExpr]> = None;
+    let mut inner_proj: Option<&[DfExpr]> = None;
     let mut filter_pred: Option<&DfExpr> = None;
     let mut cur = plan;
     loop {
         match cur {
-            LogicalPlan::Projection(p) => { if outer_proj.is_none() { outer_proj = Some(&p.expr); } cur = &p.input; }
-            LogicalPlan::Filter(f) => { filter_pred = Some(&f.predicate); cur = &f.input; }
+            LogicalPlan::Projection(p) => {
+                if filter_pred.is_none() {
+                    if outer_proj.is_some() {
+                        return Err(PlanError::SqlCompile(
+                            "stacked outer projections above ROW_NUMBER() are not supported".into(),
+                        ));
+                    }
+                    outer_proj = Some(&p.expr);
+                } else {
+                    if inner_proj.is_some() {
+                        return Err(PlanError::SqlCompile(
+                            "stacked inner projections above ROW_NUMBER() are not supported".into(),
+                        ));
+                    }
+                    inner_proj = Some(&p.expr);
+                }
+                cur = &p.input;
+            }
+            LogicalPlan::Filter(f) => {
+                if filter_pred.is_some() {
+                    return Err(PlanError::SqlCompile(
+                        "stacked filters above ROW_NUMBER() are not supported".into(),
+                    ));
+                }
+                filter_pred = Some(&f.predicate);
+                cur = &f.input;
+            }
             LogicalPlan::SubqueryAlias(a) => { cur = &a.input; }
             LogicalPlan::Window(_) => break,
             other => return Err(PlanError::SqlCompile(format!("unsupported operator in ROW_NUMBER() dedup: {}", other.display()))),
@@ -232,9 +276,6 @@ pub(crate) fn lower_row_number_plan(
     let Some(pred) = filter_pred else {
         return Err(PlanError::SqlCompile("ROW_NUMBER() requires a filter `rn = 1`".into()));
     };
-    if !is_eq_one_predicate(pred) {
-        return Err(PlanError::SqlCompile(format!("only `ROW_NUMBER() = 1` deduplication is supported, got {pred}")));
-    }
     if win.window_expr.len() != 1 {
         return Err(PlanError::SqlCompile("dedup requires exactly one ROW_NUMBER() window expression".into()));
     }
@@ -244,12 +285,47 @@ pub(crate) fn lower_row_number_plan(
     if !wf.fun.name().eq_ignore_ascii_case("row_number") {
         return Err(PlanError::SqlCompile(format!("unsupported window function '{}'; only ROW_NUMBER()=1 is supported", wf.fun.name())));
     }
+    let win_col_name = win.window_expr[0].schema_name().to_string();
+    let mut rn_col_names = BTreeSet::new();
+    rn_col_names.insert(win_col_name.clone());
+    let mut inner_map: BTreeMap<String, NamedExpr> = BTreeMap::new();
+    let mut inner_non_identity = false;
+    if let Some(in_exprs) = inner_proj {
+        for e in in_exprs {
+            let alias = expr_output_alias(e);
+            let is_win_ref = match e {
+                DfExpr::Column(c) => c.name == win_col_name,
+                DfExpr::Alias(a) => matches!(a.expr.as_ref(), DfExpr::Column(c) if c.name == win_col_name),
+                _ => false,
+            };
+            if is_win_ref {
+                rn_col_names.insert(alias);
+                continue;
+            }
+            let lowered = from_df_expr(e).map_err(|er| PlanError::SqlCompile(er.to_string()))?;
+            if !matches!(&lowered, DlqSafeExpr::Column(c) if c == &alias) {
+                inner_non_identity = true;
+            }
+            inner_map.insert(alias.clone(), NamedExpr { expr: lowered, alias });
+        }
+    }
+    if !is_eq_one_predicate(pred, &rn_col_names) {
+        return Err(PlanError::SqlCompile(format!(
+            "only `ROW_NUMBER() = 1` deduplication on the window column is supported, got {pred}"
+        )));
+    }
     let key_columns: Vec<String> = wf.params.partition_by.iter().map(|e| match e {
         DfExpr::Column(c) => Ok(c.name.clone()),
         other => Err(PlanError::SqlCompile(format!("PARTITION BY requires plain column, got {other}"))),
     }).collect::<Result<_, _>>()?;
     if key_columns.is_empty() {
         return Err(PlanError::SqlCompile("ROW_NUMBER() dedup requires PARTITION BY key column(s)".into()));
+    }
+    if wf.params.order_by.len() > 1 {
+        return Err(PlanError::SqlCompile(format!(
+            "ROW_NUMBER() dedup supports at most one ORDER BY column, got {}",
+            wf.params.order_by.len()
+        )));
     }
     let (order_by_column, order_desc) = match wf.params.order_by.first() {
         Some(sort) => {
@@ -263,6 +339,11 @@ pub(crate) fn lower_row_number_plan(
 
     let mut br = ScanBranch::default();
     extract_scan_branch(unwrap_aliases(&win.input), &mut br)?;
+    if has_non_trivial_projection(&br.projections) {
+        return Err(PlanError::SqlCompile(
+            "computed or renamed pre-window subquery projections are not supported".into(),
+        ));
+    }
     let mut dag = LinearDagBuilder::new();
     if !br.predicates.is_empty() {
         push_vpf_node(&mut dag, VectorProjectFilterConfig {
@@ -279,112 +360,11 @@ pub(crate) fn lower_row_number_plan(
     let payload = serde_json::to_vec(&pk_cfg).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
     dag.push_node("pk_deduplicate_upsert", r, w, false, payload);
 
-    if let Some(exprs) = outer_proj {
-        let mut projs = Vec::new();
-        for e in exprs {
-            let alias = expr_output_alias(e);
-            if alias == "__dr_rn" || (alias.eq_ignore_ascii_case("rn") && matches!(e, DfExpr::Column(c) if c.name == "__dr_rn")) {
-                continue;
-            }
-            projs.push(NamedExpr {
-                expr: from_df_expr(e).map_err(|er| PlanError::SqlCompile(er.to_string()))?,
-                alias,
-            });
-        }
-        if !projs.is_empty() {
-            push_vpf_node(&mut dag, VectorProjectFilterConfig {
-                pruned_columns: Vec::new(), predicate: None, projections: projs, table_id_filter: None,
-            })?;
-        }
+    let final_projs = resolve_row_number_projections(outer_proj, &inner_map, inner_non_identity, &rn_col_names)?;
+    if !final_projs.is_empty() {
+        push_vpf_node(&mut dag, VectorProjectFilterConfig {
+            pruned_columns: Vec::new(), predicate: None, projections: final_projs, table_id_filter: None,
+        })?;
     }
     Ok(dag.finish(pipeline_id, pipeline_name, schema_version))
-}
-
-fn split_and_conjuncts<'a>(expr: &'a DfExpr, out: &mut Vec<&'a DfExpr>) {
-    if let DfExpr::BinaryExpr(b) = expr {
-        if b.op == Operator::And {
-            split_and_conjuncts(&b.left, out);
-            split_and_conjuncts(&b.right, out);
-            return;
-        }
-    }
-    out.push(expr);
-}
-
-fn col_is_right(c: &Column, right_alias_lc: &str, right_table_lc: &str, left_schema: &arrow_schema::Schema, right_schema: &arrow_schema::Schema) -> bool {
-    match &c.relation {
-        Some(rel) => {
-            let r = rel.table().to_ascii_lowercase();
-            r == right_alias_lc || r == right_table_lc
-        }
-        None => left_schema.index_of(&c.name).is_err() && right_schema.index_of(&c.name).is_ok(),
-    }
-}
-
-/// Extracts equi-join key columns from BOTH `join.on` and `join.filter` (because unoptimized
-/// DataFusion `SqlToRel` places `ON` predicates inside `join.filter`), returning
-/// `(key_columns, residual_filter_exprs)`. Skips already-validated `AS OF` causal time bounds.
-pub(crate) fn extract_join_keys_and_residuals<'a>(
-    join: &'a datafusion_expr::Join,
-    right_alias_lc: &str,
-    right_table_lc: &str,
-    left_schema: &arrow_schema::Schema,
-    right_schema: &arrow_schema::Schema,
-    asof_ts_col: Option<&str>,
-) -> Result<(Vec<String>, Vec<&'a DfExpr>), PlanError> {
-    let mut keys = Vec::new();
-    let mut residuals = Vec::new();
-    for (l_expr, r_expr) in &join.on {
-        let (DfExpr::Column(lc), DfExpr::Column(rc)) = (l_expr, r_expr) else {
-            return Err(PlanError::SqlCompile("JOIN ON supports column equality predicates only".into()));
-        };
-        if lc.name != rc.name {
-            return Err(PlanError::SqlCompile(format!("JOIN key names must align across sides (got '{}' = '{}')", lc.name, rc.name)));
-        }
-        if !keys.contains(&lc.name) { keys.push(lc.name.clone()); }
-    }
-    if let Some(ref jf) = join.filter {
-        let mut conj = Vec::new();
-        split_and_conjuncts(jf, &mut conj);
-        for c in conj {
-            if let DfExpr::BinaryExpr(b) = c {
-                if let (DfExpr::Column(c1), DfExpr::Column(c2)) = (b.left.as_ref(), b.right.as_ref()) {
-                    let r1 = col_is_right(c1, right_alias_lc, right_table_lc, left_schema, right_schema);
-                    let r2 = col_is_right(c2, right_alias_lc, right_table_lc, left_schema, right_schema);
-                    if b.op == Operator::Eq && r1 != r2 {
-                        if c1.name != c2.name {
-                            return Err(PlanError::SqlCompile(format!("JOIN key names must align across sides (got '{}' = '{}')", c1.name, c2.name)));
-                        }
-                        if !keys.contains(&c1.name) { keys.push(c1.name.clone()); }
-                        continue;
-                    }
-                    if let Some(ts_col) = asof_ts_col {
-                        if r1 != r2
-                            && c1.name.eq_ignore_ascii_case(ts_col)
-                            && c2.name.eq_ignore_ascii_case(ts_col)
-                            && matches!(b.op, Operator::LtEq | Operator::GtEq)
-                        {
-                            continue;
-                        }
-                    }
-                }
-            }
-            residuals.push(c);
-        }
-    }
-    if keys.is_empty() {
-        return Err(PlanError::SqlCompile("JOIN requires at least one equality key in ON".into()));
-    }
-    Ok((keys, residuals))
-}
-
-fn is_eq_one_predicate(pred: &DfExpr) -> bool {
-    let DfExpr::BinaryExpr(bin) = pred else { return false; };
-    if bin.op != datafusion_expr::Operator::Eq { return false; }
-    let is_one = |e: &DfExpr| match e {
-        DfExpr::Literal(datafusion_common::ScalarValue::Int64(Some(1)) | datafusion_common::ScalarValue::Int32(Some(1)) | datafusion_common::ScalarValue::UInt64(Some(1)), _) => true,
-        DfExpr::Cast(c) => matches!(*c.expr, DfExpr::Literal(datafusion_common::ScalarValue::Int64(Some(1)) | datafusion_common::ScalarValue::Int32(Some(1)), _)),
-        _ => false,
-    };
-    is_one(&bin.right) || is_one(&bin.left)
 }

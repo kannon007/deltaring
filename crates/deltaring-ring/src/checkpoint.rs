@@ -9,19 +9,21 @@ use deltaring_state::{
 };
 
 use crate::barriers::SchemaEvolutionAligner;
-use crate::checkpoint_gc::{archive_previous_manifest, validate_manifest_upgrade_compat};
+use crate::checkpoint_gc::{
+    archive_previous_manifest, trim_epoch_files, validate_manifest_upgrade_compat,
+    DEFAULT_MAX_RETAINED_EPOCH_FILES,
+};
 use crate::checkpoint_io::{
     count_verified_epoch_rows, export_all_committed_parquet, read_verified_file,
-    read_verified_manifest, verify_epoch_files, write_file_atomic,
+    read_verified_manifest, update_schema_history, update_skew_history, verify_epoch_files,
+    write_file_atomic,
 };
 pub use crate::checkpoint_manifest::{
     CheckpointManifest, EpochFileMeta, GroupCheckpointMeta, OperatorStateSchema,
     SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot, SkewHistoryEntry,
 };
 use crate::executor::DeterministicRingRuntime;
-use crate::export::{
-    export_batches_to_parquet, export_schema_to_parquet, import_schema_from_parquet,
-};
+use crate::export::{export_batches_to_parquet, import_schema_from_parquet};
 
 /// Atomic checkpoint persistence and staggered crash-recovery coordinator.
 pub struct CheckpointCoordinator {
@@ -30,6 +32,7 @@ pub struct CheckpointCoordinator {
     pub(crate) manifest: CheckpointManifest,
     pub(crate) last_gc_error: Option<String>,
     pub(crate) retain_checkpoints: usize,
+    pub(crate) max_retained_epoch_files: usize,
     pub(crate) deferred_gc: bool,
     pub(crate) pending_gc_paths: Vec<PathBuf>,
 }
@@ -44,6 +47,7 @@ impl CheckpointCoordinator {
             manifest: CheckpointManifest::empty(pipeline_id),
             last_gc_error: None,
             retain_checkpoints: 1,
+            max_retained_epoch_files: DEFAULT_MAX_RETAINED_EPOCH_FILES,
             deferred_gc: false,
             pending_gc_paths: Vec::new(),
         }
@@ -128,6 +132,7 @@ impl CheckpointCoordinator {
         source_cursor_bytes: Vec<u8>,
     ) -> Result<&CheckpointManifest, CoreError> {
         self.validate_commit_preconditions(runtime, epoch_id)?;
+        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
         let mut next_manifest = self.manifest.clone();
 
         if !runtime.committed_batches().is_empty() {
@@ -151,6 +156,7 @@ impl CheckpointCoordinator {
                 checksum_u64: deterministic_hash64(&pq),
             });
         }
+        trim_epoch_files(&mut next_manifest, self.max_retained_epoch_files);
 
         let mut latest_by_group: BTreeMap<usize, &FrozenGroupSnapshot> = BTreeMap::new();
         for snap in runtime.snapshots() {
@@ -158,6 +164,7 @@ impl CheckpointCoordinator {
                 latest_by_group.insert(snap.group_idx, snap);
             }
         }
+        let mut persisted_at_epoch: Vec<(usize, u64)> = Vec::new();
         for (group_idx, snap) in latest_by_group {
             let snap_pq = snap.to_parquet_bytes()?;
             let snap_rel = format!("groups/group_{group_idx:02}_epoch_{:08}.parquet", snap.epoch_id);
@@ -172,6 +179,9 @@ impl CheckpointCoordinator {
                 parquet_file: snap_rel,
                 checksum_u64: deterministic_hash64(&snap_pq),
             });
+            if snap.epoch_id == epoch_id {
+                persisted_at_epoch.push((group_idx, runtime.state_shards.group_mutation_gen(group_idx)));
+            }
         }
 
         let mut mode_b_epoch = next_manifest.mode_b_epoch;
@@ -183,8 +193,8 @@ impl CheckpointCoordinator {
             mode_b_epoch = store.committed_epoch()?;
         }
 
-        Self::update_schema_history(&mut next_manifest, runtime, epoch_id)?;
-        Self::update_skew_history(&mut next_manifest, runtime, epoch_id);
+        update_schema_history(&mut next_manifest, runtime, epoch_id)?;
+        update_skew_history(&mut next_manifest, runtime, epoch_id);
         next_manifest.operator_state_fingerprints = runtime.collect_state_schema_fingerprints();
 
         next_manifest.committed_epoch = epoch_id;
@@ -198,85 +208,19 @@ impl CheckpointCoordinator {
         next_manifest.checksum_u64 = next_manifest.compute_checksum()?;
 
         archive_previous_manifest(self.fs.as_ref(), &self.manifest, self.retain_checkpoints)?;
-        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
+        self.try_pre_publish_mirror_catchup(&next_manifest, None, mirror_errs_before);
         let manifest_bytes = serde_json::to_vec_pretty(&next_manifest)
             .map_err(|e| CoreError::StateStore(format!("serialize manifest.json: {e}")))?;
         write_file_atomic(self.fs.as_ref(), "manifest.json", &manifest_bytes)?;
 
+        for (g, gen) in persisted_at_epoch {
+            runtime.state_shards.confirm_group_persisted(g, gen);
+        }
         self.manifest = next_manifest;
         runtime.clear_after_checkpoint();
         self.maybe_catchup_lagging_mirror(mirror_errs_before);
         self.finalize_post_publish_gc();
         Ok(&self.manifest)
-    }
-
-    pub(crate) fn update_schema_history(
-        next_manifest: &mut CheckpointManifest,
-        runtime: &DeterministicRingRuntime,
-        epoch_id: u64,
-    ) -> Result<(), CoreError> {
-        if next_manifest.schema_history.is_empty() && next_manifest.committed_epoch == 0 {
-            if let Some((init_schema, init_ver)) = runtime.initial_schema() {
-                next_manifest.schema_history.push(SchemaHistoryEntry {
-                    epoch_id: 0,
-                    schema_ver: *init_ver,
-                    schema_parquet_bytes: export_schema_to_parquet(init_schema)?,
-                });
-                next_manifest.active_schema_ver = *init_ver;
-            }
-        }
-        for (&ep, meta) in runtime.barrier_meta() {
-            if ep > epoch_id {
-                break;
-            }
-            if let Some((ref schema, ver)) = meta.schema {
-                if next_manifest.schema_history.last().map(|e| e.schema_ver) != Some(ver) {
-                    next_manifest.schema_history.push(SchemaHistoryEntry {
-                        epoch_id: ep,
-                        schema_ver: ver,
-                        schema_parquet_bytes: export_schema_to_parquet(schema)?,
-                    });
-                }
-                next_manifest.active_schema_ver = ver;
-            }
-        }
-        let min_ep = next_manifest.min_group_epoch();
-        if let Some(pos) = next_manifest.schema_history.iter().rposition(|e| e.epoch_id <= min_ep) {
-            next_manifest.schema_history.drain(..pos);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn update_skew_history(
-        next_manifest: &mut CheckpointManifest,
-        runtime: &DeterministicRingRuntime,
-        epoch_id: u64,
-    ) {
-        if next_manifest.skew_history.is_empty()
-            && next_manifest.committed_epoch == 0
-            && runtime.skew_combiner().is_some()
-        {
-            next_manifest.skew_history.push(SkewHistoryEntry {
-                epoch_id: 0,
-                snapshot: SkewCombinerSnapshot::default(),
-            });
-        }
-        for (&ep, meta) in runtime.barrier_meta() {
-            if ep > epoch_id {
-                break;
-            }
-            if let Some(ref snap) = meta.skew {
-                if next_manifest.skew_history.last().map(|e| e.epoch_id) != Some(ep) {
-                    next_manifest
-                        .skew_history
-                        .push(SkewHistoryEntry { epoch_id: ep, snapshot: snap.clone() });
-                }
-            }
-        }
-        let min_ep = next_manifest.min_group_epoch();
-        if let Some(pos) = next_manifest.skew_history.iter().rposition(|e| e.epoch_id <= min_ep) {
-            next_manifest.skew_history.drain(..pos);
-        }
     }
 
     pub fn export_all_committed_parquet(

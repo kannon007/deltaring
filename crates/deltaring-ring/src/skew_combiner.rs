@@ -4,9 +4,12 @@
 //! Strictly synchronous, `#![forbid(unsafe_code)]`, zero `.await`, and zero wall-clock reads:
 //! window evaluation is driven exclusively by row count (`window_rows`).
 
+use std::sync::Arc;
+
 use arrow_array::{Array, ArrayRef, BinaryViewArray, StringViewArray};
 use arrow_buffer::{BooleanBufferBuilder, ScalarBuffer};
-use arrow_row::{RowConverter, SortField};
+use arrow_row::{RowConverter, Rows, SortField};
+use arrow_schema::DataType;
 use arrow_select::concat::concat_batches;
 use deltaring_core::{consolidate_z_batch, CoreError, DlqEntry, FrameEnvelope, DeltaBatch};
 
@@ -64,6 +67,13 @@ pub struct HeavyHitterDetector {
     activations: u64,
     last_hot_ratio: f64,
     last_hot_key: Option<Vec<u8>>,
+    cached_converter: Option<(Vec<DataType>, Arc<RowConverter>)>,
+}
+
+enum BatchKeys<'a> {
+    StrView(&'a StringViewArray),
+    BinView(&'a BinaryViewArray),
+    Encoded { rows: Rows, single_nulls: Option<ArrayRef> },
 }
 
 impl HeavyHitterDetector {
@@ -80,7 +90,7 @@ impl HeavyHitterDetector {
         Ok(Self {
             max_slots, activate_ratio, deactivate_ratio, window_rows,
             slots: Vec::with_capacity(max_slots), window_observed: 0, active: false, activations: 0,
-            last_hot_ratio: 0.0, last_hot_key: None,
+            last_hot_ratio: 0.0, last_hot_key: None, cached_converter: None,
         })
     }
 
@@ -89,7 +99,7 @@ impl HeavyHitterDetector {
             max_slots: DEFAULT_MISRA_GRIES_SLOTS, activate_ratio: DEFAULT_ACTIVATE_RATIO,
             deactivate_ratio: DEFAULT_DEACTIVATE_RATIO, window_rows: DEFAULT_WINDOW_ROWS,
             slots: Vec::with_capacity(DEFAULT_MISRA_GRIES_SLOTS), window_observed: 0, active: false,
-            activations: 0, last_hot_ratio: 0.0, last_hot_key: None,
+            activations: 0, last_hot_ratio: 0.0, last_hot_key: None, cached_converter: None,
         }
     }
 
@@ -130,51 +140,61 @@ impl HeavyHitterDetector {
         self.window_observed = 0;
     }
 
-    /// Observes every row's key in `batch` over `key_columns`, using a zero-copy fast path
-    /// for single `StringViewArray` / `BinaryViewArray` columns and `arrow-row` fallback otherwise.
-    pub fn observe_batch(
-        &mut self,
-        batch: &DeltaBatch,
-        key_columns: &[String],
-    ) -> Result<bool, CoreError> {
+    fn resolve_batch_keys<'a>(&mut self, batch: &'a DeltaBatch, key_columns: &[String]) -> Result<BatchKeys<'a>, CoreError> {
         if key_columns.is_empty() {
-            return Err(CoreError::SchemaConflict {
-                reason: "HeavyHitterDetector requires at least one key column".into(),
-            });
+            return Err(CoreError::SchemaConflict { reason: "HeavyHitterDetector requires at least one key column".into() });
         }
-        let num_rows = batch.num_rows();
-        if num_rows == 0 { return Ok(self.active); }
-
         if key_columns.len() == 1 {
             let col = batch.payload.column_by_name(&key_columns[0])
                 .ok_or_else(|| CoreError::ColumnNotFound(key_columns[0].clone()))?;
-            if let Some(sv) = col.as_any().downcast_ref::<StringViewArray>() {
-                for r in 0..num_rows { self.observe_key(sv.is_valid(r).then(|| sv.value(r).as_bytes())); }
-                return Ok(self.active);
-            }
-            if let Some(bv) = col.as_any().downcast_ref::<BinaryViewArray>() {
-                for r in 0..num_rows { self.observe_key(bv.is_valid(r).then(|| bv.value(r))); }
-                return Ok(self.active);
-            }
+            if let Some(sv) = col.as_any().downcast_ref::<StringViewArray>() { return Ok(BatchKeys::StrView(sv)); }
+            if let Some(bv) = col.as_any().downcast_ref::<BinaryViewArray>() { return Ok(BatchKeys::BinView(bv)); }
         }
-
         let mut cols: Vec<ArrayRef> = Vec::with_capacity(key_columns.len());
-        let mut sort_fields: Vec<SortField> = Vec::with_capacity(key_columns.len());
+        let mut dtypes: Vec<DataType> = Vec::with_capacity(key_columns.len());
         for name in key_columns {
             let col = batch.payload.column_by_name(name).ok_or_else(|| CoreError::ColumnNotFound(name.clone()))?;
-            sort_fields.push(SortField::new(col.data_type().clone()));
+            dtypes.push(col.data_type().clone());
             cols.push(col.clone());
         }
-        let encoded = RowConverter::new(sort_fields)?.convert_columns(&cols)?;
-        let single_col = cols.len() == 1;
-        for r in 0..num_rows {
-            if single_col && !cols[0].is_valid(r) {
-                self.observe_key(None);
-            } else {
-                self.observe_key(Some(encoded.row(r).as_ref()));
+        let converter = match self.cached_converter {
+            Some((ref cached_dt, ref conv)) if *cached_dt == dtypes => Arc::clone(conv),
+            _ => {
+                let sort_fields = dtypes.iter().map(|dt| SortField::new(dt.clone())).collect();
+                let conv = Arc::new(RowConverter::new(sort_fields)?);
+                self.cached_converter = Some((dtypes, Arc::clone(&conv)));
+                conv
+            }
+        };
+        let rows = converter.convert_columns(&cols)?;
+        let single_nulls = (cols.len() == 1).then(|| cols.swap_remove(0));
+        Ok(BatchKeys::Encoded { rows, single_nulls })
+    }
+
+    fn observe_keys_range(&mut self, keys: &BatchKeys<'_>, start: usize, end: usize) -> bool {
+        match keys {
+            BatchKeys::StrView(sv) => { for r in start..end { self.observe_key(sv.is_valid(r).then(|| sv.value(r).as_bytes())); } }
+            BatchKeys::BinView(bv) => { for r in start..end { self.observe_key(bv.is_valid(r).then(|| bv.value(r))); } }
+            BatchKeys::Encoded { rows, single_nulls } => {
+                for r in start..end {
+                    if single_nulls.as_ref().is_some_and(|c| !c.is_valid(r)) { self.observe_key(None); }
+                    else { self.observe_key(Some(rows.row(r).as_ref())); }
+                }
             }
         }
-        Ok(self.active)
+        self.active
+    }
+
+    /// Observes every row's key in `batch` over `key_columns`, using a zero-copy fast path
+    /// for single `StringViewArray` / `BinaryViewArray` columns and a cached `arrow-row` converter otherwise.
+    pub fn observe_batch(&mut self, batch: &DeltaBatch, key_columns: &[String]) -> Result<bool, CoreError> {
+        if key_columns.is_empty() {
+            return Err(CoreError::SchemaConflict { reason: "HeavyHitterDetector requires at least one key column".into() });
+        }
+        let num_rows = batch.num_rows();
+        if num_rows == 0 { return Ok(self.active); }
+        let keys = self.resolve_batch_keys(batch, key_columns)?;
+        Ok(self.observe_keys_range(&keys, 0, num_rows))
     }
 
     #[inline] pub fn is_active(&self) -> bool { self.active }
@@ -260,23 +280,14 @@ impl AutoSkewCombiner {
         (self.active, self.activations, self.bypasses, self.combined_batches, self.rows_eliminated) = (false, 0, 0, 0, 0);
     }
 
-    /// Advances the skew detector over `frame` using the exact same canonical stride slices as
-    /// `maybe_combine` without consolidating or mutating rows.
+    /// Advances the skew detector over the entire `frame` without slicing into micro-chunks.
     pub fn observe_only(&mut self, frame: &DeltaBatch) -> Result<(), CoreError> {
-        let num_rows = frame.num_rows();
-        let stride = (self.detector.window_rows().min(crate::spsc::MIN_STREAM_BATCH_ROWS as u64) as usize).max(1);
-        if num_rows <= stride {
-            return self.observe_sync(frame);
-        }
-        for offset in (0..num_rows).step_by(stride) {
-            let chunk = slice_deltaring_batch(frame, offset, (num_rows - offset).min(stride))?;
-            self.observe_sync(&chunk)?;
-        }
-        Ok(())
+        self.observe_sync(frame)
     }
 
     /// Observes `frame`'s key distribution in canonical micro-windows and, when active and
     /// algebraically sound, performs associative intra-batch DBSP Z-set consolidation.
+    /// Zero chunk slicing or `parts` allocation occurs when inactive, non-associative, or unweighted.
     pub fn maybe_combine(
         &mut self,
         frame: DeltaBatch,
@@ -284,7 +295,7 @@ impl AutoSkewCombiner {
     ) -> Result<(DeltaBatch, u64, bool), CoreError> {
         let num_rows = frame.num_rows();
         let stride = (self.detector.window_rows().min(crate::spsc::MIN_STREAM_BATCH_ROWS as u64) as usize).max(1);
-        if num_rows <= stride {
+        if !all_associative || frame.z_weights.is_none() || num_rows <= stride {
             self.observe_sync(&frame)?;
             if self.active && all_associative && frame.z_weights.is_some() {
                 let (consolidated, eliminated) = consolidate_z_batch(&frame)?;
@@ -296,23 +307,32 @@ impl AutoSkewCombiner {
             return Ok((frame, 0, false));
         }
 
-        let mut parts = Vec::with_capacity(num_rows.div_ceil(stride));
-        let (mut total_eliminated, mut any_combined) = (0u64, false);
+        let keys = self.detector.resolve_batch_keys(&frame, &self.key_columns)?;
+        let mut parts: Option<Vec<DeltaBatch>> = None;
+        let (mut pending_start, mut total_eliminated) = (0usize, 0u64);
         for offset in (0..num_rows).step_by(stride) {
-            let chunk = slice_deltaring_batch(&frame, offset, (num_rows - offset).min(stride))?;
-            self.observe_sync(&chunk)?;
-            if self.active && all_associative && chunk.z_weights.is_some() {
+            let end = (offset + stride).min(num_rows);
+            self.detector.observe_keys_range(&keys, offset, end);
+            self.active = self.detector.is_active();
+            self.activations = self.detector.activations();
+            if self.active {
+                let p = parts.get_or_insert_with(Vec::new);
+                if offset > pending_start {
+                    p.push(slice_deltaring_batch(&frame, pending_start, offset - pending_start)?);
+                }
+                let chunk = slice_deltaring_batch(&frame, offset, end - offset)?;
                 let (consolidated, elim) = consolidate_z_batch(&chunk)?;
                 total_eliminated += elim;
-                any_combined = true;
-                parts.push(consolidated);
-            } else {
-                parts.push(chunk);
+                p.push(consolidated);
+                pending_start = end;
             }
         }
-        if !any_combined {
+        let Some(mut parts) = parts else {
             self.bypasses += 1;
             return Ok((frame, 0, false));
+        };
+        if pending_start < num_rows {
+            parts.push(slice_deltaring_batch(&frame, pending_start, num_rows - pending_start)?);
         }
         let merged = concat_deltaring_batches(frame.envelope, &parts)?;
         self.combined_batches += 1;
@@ -369,4 +389,63 @@ fn concat_deltaring_batches(envelope: FrameEnvelope, parts: &[DeltaBatch]) -> Re
     let mut out = DeltaBatch::try_new(envelope, payload, dlq_mask, z_weights)?;
     out.dlq_entries = dlq_entries;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{Field, Schema};
+
+    use super::*;
+
+    fn make_i64_batch(keys: Vec<i64>, weights: Option<Vec<i32>>) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("k", DataType::Int64, false)]));
+        let len = keys.len() as u32;
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(keys))]).unwrap();
+        let env = FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, len);
+        DeltaBatch::try_new(env, rb, None, weights.map(ScalarBuffer::from)).unwrap()
+    }
+
+    #[test]
+    fn clean_inactive_batch_passes_through_without_slicing_and_reuses_row_converter() {
+        let cfg = SkewCombinerConfig {
+            key_columns: vec!["k".into()],
+            max_slots: 16,
+            activate_ratio: 0.50,
+            deactivate_ratio: 0.20,
+            window_rows: 256,
+        };
+        let mut combiner = AutoSkewCombiner::try_new(cfg).unwrap();
+
+        // 1,024-row uniform batch (100 distinct keys -> max 1% << 50% activate_ratio).
+        let keys: Vec<i64> = (0..1024).map(|i| i % 100).collect();
+        let batch = make_i64_batch(keys, Some(vec![1; 1024]));
+        let orig_ptr = batch.payload.column(0).to_data().buffers()[0].as_ptr();
+
+        let (out, elim, combined) = combiner.maybe_combine(batch, true).unwrap();
+        assert!(!combined);
+        assert_eq!(elim, 0);
+        assert_eq!(combiner.bypasses, 1);
+        assert_eq!(
+            out.payload.column(0).to_data().buffers()[0].as_ptr(),
+            orig_ptr,
+            "clean inactive batch must pass through with zero slicing or buffer reallocation"
+        );
+        let conv_ptr1 = Arc::as_ptr(&combiner.detector.cached_converter.as_ref().unwrap().1);
+
+        // observe_only on a second 1,024-row batch must reuse the exact same cached RowConverter.
+        let batch2 = make_i64_batch((0..1024).map(|i| i % 100).collect(), None);
+        combiner.observe_only(&batch2).unwrap();
+        let conv_ptr2 = Arc::as_ptr(&combiner.detector.cached_converter.as_ref().unwrap().1);
+        assert_eq!(conv_ptr1, conv_ptr2, "RowConverter must be cached and reused for identical schema");
+
+        // Now feed a heavily skewed 512-row batch (80% key 7) -> activates mid-batch and combines!
+        let skewed: Vec<i64> = (0..512).map(|i| if i % 5 != 0 { 7 } else { i as i64 }).collect();
+        let (comb_out, comb_elim, was_combined) =
+            combiner.maybe_combine(make_i64_batch(skewed, Some(vec![1; 512])), true).unwrap();
+        assert!(was_combined);
+        assert!(combiner.active);
+        assert!(comb_elim > 0);
+        assert!(comb_out.num_rows() < 512);
+    }
 }

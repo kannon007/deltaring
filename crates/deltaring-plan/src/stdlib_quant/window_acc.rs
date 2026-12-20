@@ -1,16 +1,121 @@
-//! Accumulators, Euclidean window assignment, compact sorted `extremes` blobs, and vectorized
-//! output batch builder for pure-SoA `EventTimeWindowCartridge`.
+//! Accumulators, Euclidean window assignment, and vectorized output batch builder
+//! for pure-SoA `EventTimeWindowCartridge`.
 
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use deltaring_core::{CoreError, DlqEntry, DlqErrorCode};
+use deltaring_core::{deterministic_hash64, CoreError, DlqEntry, DlqErrorCode, FrameEnvelope};
+use deltaring_ring::OperatorStateSchema;
+use deltaring_state::{VNodePagedColumn, VNodeState};
 use serde::{Deserialize, Serialize};
 
+use crate::error::PlanError;
+use crate::stdlib_quant::event_time_window::EventTimeWindowConfig;
+use crate::stdlib_quant::window_extremes::{COL_EXTREMES, COL_EXT_BLK, COL_EXT_FLAGS, COL_MAX, COL_MIN};
+
 pub(crate) const MAX_SLIDING_PANES_PER_EVENT: i128 = 1024;
-const EXTREME_ENTRY_BYTES: usize = 16;
+const SCALAR_PIPELINE_ID: &str = "__win_pipeline_id";
+const SCALAR_TABLE_ID: &str = "__win_table_id";
+const SCALAR_SCHEMA_VER: &str = "__win_schema_ver";
+
+pub(crate) fn persist_window_envelope_meta(state: &mut VNodeState, env: &FrameEnvelope) {
+    let pid = i64::from(env.pipeline_id);
+    if state.get_scalar_i64(SCALAR_PIPELINE_ID) != Some(pid) {
+        state.set_scalar_i64(SCALAR_PIPELINE_ID, pid);
+    }
+    let tid = i64::from(env.table_id);
+    if state.get_scalar_i64(SCALAR_TABLE_ID) != Some(tid) {
+        state.set_scalar_i64(SCALAR_TABLE_ID, tid);
+    }
+    let sver = i64::from(env.schema_ver);
+    if state.get_scalar_i64(SCALAR_SCHEMA_VER) != Some(sver) {
+        state.set_scalar_i64(SCALAR_SCHEMA_VER, sver);
+    }
+}
+
+pub(crate) fn read_window_envelope_meta(state: &VNodeState) -> (u32, u32, u32) {
+    (
+        state.get_scalar_i64(SCALAR_PIPELINE_ID).map_or(0, |v| v as u32),
+        state.get_scalar_i64(SCALAR_TABLE_ID).map_or(0, |v| v as u32),
+        state.get_scalar_i64(SCALAR_SCHEMA_VER).map_or(1, |v| v as u32),
+    )
+}
+
+pub(crate) fn window_state_signature(
+    cfg: &EventTimeWindowConfig,
+    needs_extremes: bool,
+) -> OperatorStateSchema {
+    let mut cols = vec![
+        "__win_start:I64".to_string(),
+        "__win_end:I64".to_string(),
+        "__win_count:I64".to_string(),
+        "__win_sum:F64".to_string(),
+        "__win_key_row:Blob".to_string(),
+    ];
+    if needs_extremes {
+        cols.push(format!("{COL_MIN}:F64"));
+        cols.push(format!("{COL_MAX}:F64"));
+        cols.push(format!("{COL_EXT_FLAGS}:I64"));
+        cols.push(format!("{COL_EXTREMES}:Blob"));
+        cols.push(format!("{COL_EXT_BLK}:Blob"));
+    }
+    let structural = format!(
+        "event_time_window_v2|{:?}|{:?}|{}|{}",
+        cfg.window_type, cfg.aggregations, cfg.timestamp_column, cfg.value_column
+    );
+    OperatorStateSchema {
+        slot_id: 0,
+        operator_kind: "event_time_window".into(),
+        key_columns: cfg.key_columns.clone(),
+        state_columns: cols,
+        config_compat_hash: deterministic_hash64(structural.as_bytes()),
+    }
+}
+
+pub(crate) fn validate_window_config(config: &EventTimeWindowConfig) -> Result<(), PlanError> {
+    if config.key_columns.is_empty() {
+        return Err(PlanError::ExprEval("event_time_window requires at least one key column".into()));
+    }
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for col in &config.key_columns {
+        if col.trim().is_empty() || !seen_keys.insert(col.as_str()) {
+            return Err(PlanError::ExprEval(format!("invalid or duplicate event_time_window key column '{col}'")));
+        }
+    }
+    if config.timestamp_column.trim().is_empty() || config.value_column.trim().is_empty() {
+        return Err(PlanError::ExprEval("event_time_window timestamp_column and value_column must be non-empty".into()));
+    }
+    match config.window_type {
+        WindowKind::Tumbling { size } if size <= 0 => {
+            return Err(PlanError::ExprEval("tumbling window size must be > 0".into()));
+        }
+        WindowKind::Sliding { size, slide } => {
+            if size <= 0 || slide <= 0 || slide > size {
+                return Err(PlanError::ExprEval("sliding window requires size > 0, slide > 0, and slide <= size".into()));
+            }
+            let panes = (i128::from(size) + i128::from(slide) - 1) / i128::from(slide);
+            if panes > MAX_SLIDING_PANES_PER_EVENT {
+                return Err(PlanError::ExprEval(format!("sliding window pane fan-out {panes} exceeds cap {MAX_SLIDING_PANES_PER_EVENT}")));
+            }
+        }
+        WindowKind::Tumbling { .. } => {}
+    }
+    if config.aggregations.is_empty() {
+        return Err(PlanError::ExprEval("event_time_window requires at least one aggregation".into()));
+    }
+    let mut seen_aggs = std::collections::BTreeSet::new();
+    for &agg in &config.aggregations {
+        if !seen_aggs.insert(agg) {
+            return Err(PlanError::ExprEval(format!("duplicate event_time_window aggregation '{agg:?}'")));
+        }
+    }
+    if config.allowed_lateness < 0 || config.max_open_window_ttl.is_some_and(|t| t < 0) {
+        return Err(PlanError::ExprEval("event_time_window allowed_lateness and max_open_window_ttl must be >= 0".into()));
+    }
+    Ok(())
+}
 
 /// Event-time window geometry (units match `timestamp_column` and `watermark_ts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,73 +276,38 @@ pub(crate) fn build_window_output_batch(
     Ok((payload, out_dlq, out_entries))
 }
 
-/// Updates a compact sorted `(ordered_u64 LE, count_i64 LE)` 16B-entry blob with `(value, z_weight)`.
-pub(crate) fn update_extremes_blob(existing: Option<&[u8]>, value: f64, z_weight: i64, out: &mut Vec<u8>) {
-    out.clear();
-    if let Some(src) = existing {
-        out.extend_from_slice(src);
-    }
-    if z_weight == 0 {
-        return;
-    }
-    let ord = f64_to_ordered_u64(value);
-    let n = out.len() / EXTREME_ENTRY_BYTES;
-    let (mut lo, mut hi) = (0usize, n);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if read_ord(out, mid) < ord { lo = mid + 1; } else { hi = mid; }
-    }
-    if lo < n && read_ord(out, lo) == ord {
-        let off = lo * EXTREME_ENTRY_BYTES;
-        let next = i64::from_le_bytes(out[off + 8..off + 16].try_into().expect("8B")) + z_weight;
-        if next == 0 {
-            out.drain(off..off + EXTREME_ENTRY_BYTES);
-        } else {
-            out[off + 8..off + 16].copy_from_slice(&next.to_le_bytes());
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_panes_finite(
+    state: &VNodeState,
+    panes: &[(i64, i64)],
+    allowed_lateness: i64,
+    prev_wm: i64,
+    kb: &[u8],
+    w64: i64,
+    delta_sum: f64,
+    count_col: &VNodePagedColumn<i64>,
+    sum_col: &VNodePagedColumn<f64>,
+    key_buf: &mut Vec<u8>,
+) -> Option<DlqErrorCode> {
+    for &(w_start, w_end) in panes {
+        if w_end.saturating_add(allowed_lateness) <= prev_wm {
+            continue;
         }
-    } else {
-        let mut entry = [0u8; EXTREME_ENTRY_BYTES];
-        entry[..8].copy_from_slice(&ord.to_le_bytes());
-        entry[8..16].copy_from_slice(&z_weight.to_le_bytes());
-        let off = lo * EXTREME_ENTRY_BYTES;
-        out.splice(off..off, entry);
-    }
-}
-
-#[inline]
-pub(crate) fn extremes_min(blob: Option<&[u8]>) -> f64 {
-    let Some(b) = blob else { return 0.0; };
-    let n = b.len() / EXTREME_ENTRY_BYTES;
-    for i in 0..n {
-        if read_weight(b, i) > 0 {
-            return ordered_u64_to_f64(read_ord(b, i));
+        key_buf.clear();
+        key_buf.push(0x03);
+        key_buf.extend_from_slice(&w_end.to_le_bytes());
+        key_buf.extend_from_slice(&w_start.to_le_bytes());
+        key_buf.extend_from_slice(kb);
+        if let Some(eid) = state.index.lookup_bytes(key_buf) {
+            if count_col.get(eid).checked_add(w64).is_none() {
+                return Some(DlqErrorCode::CastOrNumericOverflow);
+            }
+            if !(sum_col.get(eid) + delta_sum).is_finite() {
+                return Some(DlqErrorCode::NonFiniteFloat);
+            }
         }
     }
-    0.0
-}
-
-#[inline]
-pub(crate) fn extremes_max(blob: Option<&[u8]>) -> f64 {
-    let Some(b) = blob else { return 0.0; };
-    let n = b.len() / EXTREME_ENTRY_BYTES;
-    for i in (0..n).rev() {
-        if read_weight(b, i) > 0 {
-            return ordered_u64_to_f64(read_ord(b, i));
-        }
-    }
-    0.0
-}
-
-#[inline]
-fn read_ord(buf: &[u8], idx: usize) -> u64 {
-    let off = idx * EXTREME_ENTRY_BYTES;
-    u64::from_le_bytes(buf[off..off + 8].try_into().expect("8B"))
-}
-
-#[inline]
-fn read_weight(buf: &[u8], idx: usize) -> i64 {
-    let off = idx * EXTREME_ENTRY_BYTES;
-    i64::from_le_bytes(buf[off + 8..off + 16].try_into().expect("8B"))
+    None
 }
 
 pub(crate) fn assign_windows(ts: i64, kind: WindowKind) -> Vec<(i64, i64)> {
@@ -261,16 +331,4 @@ pub(crate) fn assign_windows(ts: i64, kind: WindowKind) -> Vec<(i64, i64)> {
             out
         }
     }
-}
-
-#[inline]
-fn f64_to_ordered_u64(v: f64) -> u64 {
-    let bits = if v == 0.0 { 0.0f64.to_bits() } else { v.to_bits() };
-    if (bits >> 63) != 0 { !bits } else { bits ^ (1u64 << 63) }
-}
-
-#[inline]
-fn ordered_u64_to_f64(ord: u64) -> f64 {
-    let bits = if (ord >> 63) != 0 { ord ^ (1u64 << 63) } else { !ord };
-    f64::from_bits(bits)
 }

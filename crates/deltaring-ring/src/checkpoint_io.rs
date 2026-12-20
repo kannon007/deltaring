@@ -7,8 +7,13 @@ use deltaring_core::{deterministic_hash64, CoreError, DeterministicHasher64};
 use deltaring_state::CheckpointFs;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
-use crate::checkpoint::{CheckpointManifest, EpochFileMeta};
-use crate::export::{export_batches_to_parquet, import_batches_from_parquet};
+use crate::checkpoint::{
+    CheckpointManifest, EpochFileMeta, SchemaHistoryEntry, SkewCombinerSnapshot, SkewHistoryEntry,
+};
+use crate::executor::DeterministicRingRuntime;
+use crate::export::{
+    export_batches_to_parquet, export_schema_to_parquet, import_batches_from_parquet,
+};
 
 const HASH_STREAM_BUF_BYTES: usize = 64 * 1024;
 
@@ -169,4 +174,73 @@ pub(crate) fn count_verified_epoch_rows(
             .ok_or_else(|| CoreError::StateStore("unpersisted row count overflow".into()))?;
     }
     Ok(total)
+}
+
+pub(crate) fn update_schema_history(
+    next_manifest: &mut CheckpointManifest,
+    runtime: &DeterministicRingRuntime,
+    epoch_id: u64,
+) -> Result<(), CoreError> {
+    if next_manifest.schema_history.is_empty() && next_manifest.committed_epoch == 0 {
+        if let Some((init_schema, init_ver)) = runtime.initial_schema() {
+            next_manifest.schema_history.push(SchemaHistoryEntry {
+                epoch_id: 0,
+                schema_ver: *init_ver,
+                schema_parquet_bytes: export_schema_to_parquet(init_schema)?,
+            });
+            next_manifest.active_schema_ver = *init_ver;
+        }
+    }
+    for (&ep, meta) in runtime.barrier_meta() {
+        if ep > epoch_id {
+            break;
+        }
+        if let Some((ref schema, ver)) = meta.schema {
+            if next_manifest.schema_history.last().map(|e| e.schema_ver) != Some(ver) {
+                next_manifest.schema_history.push(SchemaHistoryEntry {
+                    epoch_id: ep,
+                    schema_ver: ver,
+                    schema_parquet_bytes: export_schema_to_parquet(schema)?,
+                });
+            }
+            next_manifest.active_schema_ver = ver;
+        }
+    }
+    let min_ep = next_manifest.min_group_epoch();
+    if let Some(pos) = next_manifest.schema_history.iter().rposition(|e| e.epoch_id <= min_ep) {
+        next_manifest.schema_history.drain(..pos);
+    }
+    Ok(())
+}
+
+pub(crate) fn update_skew_history(
+    next_manifest: &mut CheckpointManifest,
+    runtime: &DeterministicRingRuntime,
+    epoch_id: u64,
+) {
+    if next_manifest.skew_history.is_empty()
+        && next_manifest.committed_epoch == 0
+        && runtime.skew_combiner().is_some()
+    {
+        next_manifest.skew_history.push(SkewHistoryEntry {
+            epoch_id: 0,
+            snapshot: SkewCombinerSnapshot::default(),
+        });
+    }
+    for (&ep, meta) in runtime.barrier_meta() {
+        if ep > epoch_id {
+            break;
+        }
+        if let Some(ref snap) = meta.skew {
+            if next_manifest.skew_history.last().map(|e| e.epoch_id) != Some(ep) {
+                next_manifest
+                    .skew_history
+                    .push(SkewHistoryEntry { epoch_id: ep, snapshot: snap.clone() });
+            }
+        }
+    }
+    let min_ep = next_manifest.min_group_epoch();
+    if let Some(pos) = next_manifest.skew_history.iter().rposition(|e| e.epoch_id <= min_ep) {
+        next_manifest.skew_history.drain(..pos);
+    }
 }

@@ -183,7 +183,7 @@ pub(crate) fn eval_scalar_func(
             eval_datetime_fn(func, &arrays, rows, batch, faults)
         }
         ScalarFunc::Abs | ScalarFunc::Round | ScalarFunc::Floor | ScalarFunc::Ceil => {
-            crate::expr_str::eval_math_fn(func, &arrays, rows, batch, faults)
+            crate::expr_math::eval_math_fn(func, &arrays, rows, batch, faults)
         }
         _ => crate::expr_str::eval_string_fn(func, &arrays, rows, batch, faults),
     }
@@ -244,7 +244,7 @@ fn eval_datetime_fn(
                             "day" => days_from_civil(y, m, d).and_then(|dd| i64::from(dd).checked_mul(US_PER_DAY)),
                             "hour" => days_from_civil(y, m, d).and_then(|dd| i64::from(dd).checked_mul(US_PER_DAY)?.checked_add(hh * US_PER_HOUR)),
                             "minute" => days_from_civil(y, m, d).and_then(|dd| i64::from(dd).checked_mul(US_PER_DAY)?.checked_add(hh * US_PER_HOUR + mm * US_PER_MIN)),
-                            "second" => Some(us - us.rem_euclid(US_PER_SEC)),
+                            "second" => us.checked_sub(us.rem_euclid(US_PER_SEC)),
                             _ => None,
                         };
                         match res {

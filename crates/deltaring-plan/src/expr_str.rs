@@ -3,22 +3,30 @@
 //! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads. Every regex compile
 //! error or invalid split index routes strictly to `1-bit dlq_mask` (`DlqErrorCode::ParseError`).
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::builder::StringViewBuilder;
-use arrow_array::{Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int64Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, Int64Array};
 use arrow_schema::DataType;
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 use regex::RegexBuilder;
 
 use crate::error::PlanError;
-use crate::expr_decimal::{extract_str_opt, fits_precision, pow10_i128};
+use crate::expr_decimal::extract_str_opt;
 use crate::expr_eval::{EvalOut, FaultSet};
 use crate::expr_funcs::ScalarFunc;
 
 const REGEX_SIZE_LIMIT: usize = 1 << 20;
+const REGEX_CACHE_MAX_ENTRIES: usize = 128;
 
-fn as_i64_opt(arr: &ArrayRef, r: usize) -> Option<i64> {
+thread_local! {
+    static COMPILED_REGEX_CACHE: RefCell<BTreeMap<String, regex::Regex>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+pub(crate) fn as_i64_opt(arr: &ArrayRef, r: usize) -> Option<i64> {
     if arr.is_null(r) {
         return None;
     }
@@ -32,7 +40,41 @@ fn as_i64_opt(arr: &ArrayRef, r: usize) -> Option<i64> {
     }
 }
 
+fn sql_like_match_ascii(t: &[u8], p: &[u8], case_insensitive: bool) -> bool {
+    let (mut ti, mut pi, mut star, mut m) = (0usize, 0usize, None, 0usize);
+    while ti < t.len() {
+        if pi < p.len()
+            && (p[pi] == b'_'
+                || if case_insensitive {
+                    p[pi].eq_ignore_ascii_case(&t[ti])
+                } else {
+                    p[pi] == t[ti]
+                })
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'%' {
+            star = Some(pi);
+            pi += 1;
+            m = ti;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            m += 1;
+            ti = m;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'%' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
+    if text.is_ascii() && pattern.is_ascii() {
+        return sql_like_match_ascii(text.as_bytes(), pattern.as_bytes(), case_insensitive);
+    }
     let t: Vec<char> = if case_insensitive {
         text.chars().flat_map(char::to_lowercase).collect()
     } else {
@@ -75,7 +117,19 @@ fn get_or_compile_re<'a>(
     pat: &str,
 ) -> Result<&'a regex::Regex, ()> {
     if !cached.as_ref().is_some_and(|(p, _)| p == pat) {
-        *cached = Some((pat.to_string(), compile_bounded_regex(pat)?));
+        let re = COMPILED_REGEX_CACHE.with(|cell| -> Result<regex::Regex, ()> {
+            let mut map = cell.borrow_mut();
+            if let Some(existing) = map.get(pat) {
+                return Ok(existing.clone());
+            }
+            let compiled = compile_bounded_regex(pat)?;
+            if map.len() >= REGEX_CACHE_MAX_ENTRIES {
+                map.clear();
+            }
+            map.insert(pat.to_string(), compiled.clone());
+            Ok(compiled)
+        })?;
+        *cached = Some((pat.to_string(), re));
     }
     Ok(&cached.as_ref().expect("cached re").1)
 }
@@ -150,6 +204,24 @@ pub(crate) fn eval_string_fn(
     }
 }
 
+fn validate_string_view_arity(func: ScalarFunc, argc: usize) -> Result<(), PlanError> {
+    let ok = match func {
+        ScalarFunc::Lower
+        | ScalarFunc::Upper
+        | ScalarFunc::Trim
+        | ScalarFunc::LTrim
+        | ScalarFunc::RTrim => argc == 1,
+        ScalarFunc::Concat => true,
+        ScalarFunc::Substring | ScalarFunc::RegexpExtract => (2..=3).contains(&argc),
+        ScalarFunc::Replace | ScalarFunc::SplitPart | ScalarFunc::RegexpReplace => argc == 3,
+        _ => return Err(PlanError::ExprEval(format!("unexpected string func {func:?}"))),
+    };
+    if !ok {
+        return Err(PlanError::ExprEval(format!("{func:?} invalid argument count {argc}")));
+    }
+    Ok(())
+}
+
 fn eval_string_view_out(
     func: ScalarFunc,
     args: &[ArrayRef],
@@ -157,6 +229,7 @@ fn eval_string_view_out(
     batch: &DeltaBatch,
     mut faults: FaultSet,
 ) -> Result<EvalOut, PlanError> {
+    validate_string_view_arity(func, args.len())?;
     let mut b = StringViewBuilder::with_capacity(rows);
     let mut cached_re: Option<(String, regex::Regex)> = None;
     for r in 0..rows {
@@ -191,9 +264,6 @@ fn eval_string_view_out(
                 b.append_value(acc);
             }
             ScalarFunc::Substring => {
-                if args.len() < 2 || args.len() > 3 {
-                    return Err(PlanError::ExprEval("substring expects 2 or 3 args".into()));
-                }
                 match (extract_str_opt(&args[0], r), as_i64_opt(&args[1], r)) {
                     (Some(s), Some(start1)) => {
                         let skip = start1.saturating_sub(1).max(0) as usize;
@@ -217,9 +287,6 @@ fn eval_string_view_out(
                 }
             }
             ScalarFunc::Replace => {
-                if args.len() != 3 {
-                    return Err(PlanError::ExprEval("replace expects 3 args".into()));
-                }
                 match (
                     extract_str_opt(&args[0], r),
                     extract_str_opt(&args[1], r),
@@ -230,9 +297,6 @@ fn eval_string_view_out(
                 }
             }
             ScalarFunc::SplitPart => {
-                if args.len() != 3 {
-                    return Err(PlanError::ExprEval("split_part expects 3 args".into()));
-                }
                 match (
                     extract_str_opt(&args[0], r),
                     extract_str_opt(&args[1], r),
@@ -249,9 +313,6 @@ fn eval_string_view_out(
                 }
             }
             ScalarFunc::RegexpReplace => {
-                if args.len() != 3 {
-                    return Err(PlanError::ExprEval("regexp_replace expects 3 args".into()));
-                }
                 match (
                     extract_str_opt(&args[0], r),
                     extract_str_opt(&args[1], r),
@@ -265,9 +326,6 @@ fn eval_string_view_out(
                 }
             }
             ScalarFunc::RegexpExtract => {
-                if args.len() < 2 || args.len() > 3 {
-                    return Err(PlanError::ExprEval("regexp_extract expects 2 or 3 args".into()));
-                }
                 match (extract_str_opt(&args[0], r), extract_str_opt(&args[1], r)) {
                     (Some(s), Some(pat)) => {
                         let group = args.get(2).and_then(|g| as_i64_opt(g, r)).unwrap_or(0).max(0) as usize;
@@ -282,93 +340,11 @@ fn eval_string_view_out(
                     _ => b.append_null(),
                 }
             }
-            _ => return Err(PlanError::ExprEval(format!("unexpected string func {func:?}"))),
+            _ => unreachable!(),
         }
     }
     Ok(EvalOut {
         array: Arc::new(b.finish()),
         faults,
     })
-}
-
-pub(crate) fn eval_math_fn(
-    func: ScalarFunc,
-    args: &[ArrayRef],
-    rows: usize,
-    batch: &DeltaBatch,
-    mut faults: FaultSet,
-) -> Result<EvalOut, PlanError> {
-    if args.is_empty() || (func != ScalarFunc::Round && args.len() != 1) || args.len() > 2 {
-        return Err(PlanError::ExprEval(format!("{func:?} invalid argument count")));
-    }
-    match args[0].data_type() {
-        DataType::Int64 => {
-            let a = args[0].as_any().downcast_ref::<Int64Array>().expect("i64");
-            let mut out = Vec::with_capacity(rows);
-            for r in 0..rows {
-                if a.is_null(r) { out.push(None); continue; }
-                let v = a.value(r);
-                let res = if func == ScalarFunc::Abs { v.checked_abs() } else { Some(v) };
-                match res {
-                    Some(x) => out.push(Some(x)),
-                    None => { faults.record(batch, r, DlqErrorCode::CastOrNumericOverflow); out.push(Some(0)); }
-                }
-            }
-            Ok(EvalOut { array: Arc::new(Int64Array::from(out)), faults })
-        }
-        DataType::Float64 => {
-            let a = args[0].as_any().downcast_ref::<Float64Array>().expect("f64");
-            let mut out = Vec::with_capacity(rows);
-            for r in 0..rows {
-                if a.is_null(r) { out.push(None); continue; }
-                let v = a.value(r);
-                let digits = args.get(1).and_then(|d| as_i64_opt(d, r)).unwrap_or(0).clamp(-15, 15) as i32;
-                let res = match func {
-                    ScalarFunc::Abs => v.abs(),
-                    ScalarFunc::Floor => v.floor(),
-                    ScalarFunc::Ceil => v.ceil(),
-                    ScalarFunc::Round => { let f = 10_f64.powi(digits); (v * f).round() / f }
-                    _ => unreachable!(),
-                };
-                if res.is_finite() { out.push(Some(res)); } else {
-                    faults.record(batch, r, DlqErrorCode::NonFiniteFloat);
-                    out.push(Some(0.0));
-                }
-            }
-            Ok(EvalOut { array: Arc::new(Float64Array::from(out)), faults })
-        }
-        DataType::Decimal128(p, s) => {
-            let a = args[0].as_any().downcast_ref::<Decimal128Array>().expect("dec");
-            let mut out = Vec::with_capacity(rows);
-            for r in 0..rows {
-                if a.is_null(r) { out.push(None); continue; }
-                let v = a.value(r);
-                let res = match func {
-                    ScalarFunc::Abs => v.checked_abs(),
-                    ScalarFunc::Floor | ScalarFunc::Ceil | ScalarFunc::Round => {
-                        let td = if func == ScalarFunc::Round { args.get(1).and_then(|d| as_i64_opt(d, r)).unwrap_or(0) } else { 0 };
-                        let shift = i64::from(*s) - td;
-                        if shift <= 0 { Some(v) } else if let Some(fac) = pow10_i128(shift as u32) {
-                            let (q, rem) = (v / fac, v % fac);
-                            let adj = match func {
-                                ScalarFunc::Floor => if rem < 0 { q.checked_sub(1) } else { Some(q) },
-                                ScalarFunc::Ceil => if rem > 0 { q.checked_add(1) } else { Some(q) },
-                                ScalarFunc::Round => if rem.abs() * 2 >= fac { if v >= 0 { q.checked_add(1) } else { q.checked_sub(1) } } else { Some(q) },
-                                _ => Some(q),
-                            };
-                            adj.and_then(|x| x.checked_mul(fac))
-                        } else { Some(0) }
-                    }
-                    _ => unreachable!(),
-                };
-                match res.filter(|&x| fits_precision(x, *p)) {
-                    Some(x) => out.push(Some(x)),
-                    None => { faults.record(batch, r, DlqErrorCode::CastOrNumericOverflow); out.push(Some(0)); }
-                }
-            }
-            let arr = Decimal128Array::from(out).with_precision_and_scale(*p, *s).map_err(|e| PlanError::ExprEval(e.to_string()))?;
-            Ok(EvalOut { array: Arc::new(arr), faults })
-        }
-        other => Err(PlanError::ExprEval(format!("{func:?} unsupported type {other:?}"))),
-    }
 }

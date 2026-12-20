@@ -341,4 +341,140 @@ mod jit_abi_v2_tests {
             .count();
         assert!(ffi_lines <= 150, "ffi_guard.rs exceeded 150 lines: {ffi_lines}");
     }
+
+    #[test]
+    fn abi_v2_p1_11_type_mismatch_upfront_partial_readback_rollback_and_slab_overflow() {
+        use arrow_array::Int32Array;
+        use deltaring_core::CoreError;
+
+        let engine = WasmRuntimeEngine::new().unwrap();
+
+        // 1. Unsupported Arrow input type (Int32) returns CoreError::TypeMismatch ONCE upfront
+        //    with ZERO traps and ZERO Wasmtime re-instantiation across a 256-row (4-tile) batch!
+        let p_ok = engine.prepare_module(wat_abi_v2_all_types(2, 0, 999_999).as_bytes()).unwrap();
+        let cfg_i32 = WasmSandboxConfig {
+            max_memory_bytes: 256 * 1024,
+            base_fuel: 200_000,
+            fuel_per_row: 5_000,
+            trap_policy: TrapPolicy::BypassToDlq,
+            input_columns: vec!["bad_i32".into()],
+            output_columns: vec![WasmColumnSpec { name: "out_i64".into(), data_type: WasmArrowType::Int64 }],
+            ..Default::default()
+        };
+        let mut cart_bad_type = HotSwappableWasmCartridge::new(cfg_i32, p_ok).unwrap();
+        let bad_schema = Arc::new(Schema::new(vec![Field::new("bad_i32", DataType::Int32, false)]));
+        let bad_rb = RecordBatch::try_new(bad_schema, vec![Arc::new(Int32Array::from(vec![1i32; 256]))]).unwrap();
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 1_000, filtered_rows: 0, synthesized_rows: 0 };
+        let mut st = VNodeState::new(0);
+        let err = cart_bad_type
+            .process(
+                &mut ctx,
+                DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 256), bad_rb, None, None).unwrap(),
+                &mut st,
+            )
+            .expect_err("unsupported Int32 input must return CoreError::TypeMismatch");
+        assert!(matches!(err, CoreError::TypeMismatch { ref column, .. } if column == "bad_i32"), "got {err:?}");
+        assert_eq!(cart_bad_type.trap_count(), 0, "schema mismatch must NEVER enter per-tile trap handler");
+
+        // 2. Partial readback rollback: guest writes valid out-of-line Utf8View on output col 0 AND
+        //    marks row 0 with guest DLQ code 4 (ConstraintViolation), then corrupts col 1 on tile 0
+        //    (when in_i64[0] == 1) so col 1 fails readback! Tile 1 (in_i64[0] == 2) succeeds cleanly.
+        let partial_fail_wat = r#"(module
+          (memory (export "memory") 2)
+          (global $bump (mut i32) (i32.const 1024))
+          (data (i32.const 64) "long_rollback_payload_0123")
+          (func (export "deltaring_abi_version") (result i32) (i32.const 2))
+          (func (export "deltaring_reset_arena") (global.set $bump (i32.const 1024)))
+          (func (export "deltaring_alloc") (param $len i32) (result i32)
+            (local $ptr i32)
+            (local.set $ptr (global.get $bump))
+            (global.set $bump (i32.and (i32.add (i32.add (local.get $ptr) (local.get $len)) (i32.const 7)) (i32.const -8)))
+            (local.get $ptr))
+          (func (export "deltaring_process_batch_v2") (param $in i32) (param $out i32) (result i32)
+            (local $n i32) (local $i i32)
+            (local $in_cols i32) (local $out_cols i32)
+            (local $i_i64 i32) (local $o_utf i32) (local $o_utf_buf i32) (local $o_col1_vals i32)
+            (local $dlq_bm i32) (local $dlq_codes i32)
+            (local $first i64)
+            (local.set $n (i32.load (local.get $in)))
+            (local.set $in_cols (i32.load (i32.add (local.get $in) (i32.const 8))))
+            (local.set $out_cols (i32.load (i32.add (local.get $out) (i32.const 8))))
+            (local.set $dlq_bm (i32.load (i32.add (local.get $out) (i32.const 20))))
+            (local.set $dlq_codes (i32.load (i32.add (local.get $out) (i32.const 24))))
+            (local.set $i_i64 (i32.load (i32.add (local.get $in_cols) (i32.const 8))))
+            (local.set $o_utf (i32.load (i32.add (local.get $out_cols) (i32.const 8))))
+            (local.set $o_utf_buf (i32.load (i32.add (local.get $out_cols) (i32.const 16))))
+            (local.set $o_col1_vals (i32.load (i32.add (local.get $out_cols) (i32.const 40))))
+            (local.set $first (i64.load (local.get $i_i64)))
+            ;; Write valid out-of-line 26B string to col 0 for every row:
+            (memory.copy (local.get $o_utf_buf) (i32.const 64) (i32.const 26))
+            (block $done
+              (loop $lp
+                (br_if $done (i32.ge_u (local.get $i) (local.get $n)))
+                (i32.store (i32.add (local.get $o_utf) (i32.shl (local.get $i) (i32.const 4))) (i32.const 26))
+                (i32.store (i32.add (i32.add (local.get $o_utf) (i32.shl (local.get $i) (i32.const 4))) (i32.const 4)) (i32.load (i32.const 64)))
+                (i32.store (i32.add (i32.add (local.get $o_utf) (i32.shl (local.get $i) (i32.const 4))) (i32.const 8)) (i32.const 0))
+                (i32.store (i32.add (i32.add (local.get $o_utf) (i32.shl (local.get $i) (i32.const 4))) (i32.const 12)) (i32.const 0))
+                (i64.store (i32.add (local.get $o_col1_vals) (i32.shl (local.get $i) (i32.const 3))) (i64.const 42))
+                (local.set $i (i32.add (local.get $i) (i32.const 1)))
+                (br $lp)))
+            (i32.store (i32.add (local.get $out_cols) (i32.const 20)) (i32.const 26))
+            ;; On failing tile (first == 1): spoof DLQ bit on row 0 with code 4 AND corrupt col 1 values_len = 0!
+            (if (i64.eq (local.get $first) (i64.const 1))
+              (then
+                (i32.store8 (local.get $dlq_bm) (i32.const 1))
+                (i32.store8 (local.get $dlq_codes) (i32.const 4))
+                (i32.store (i32.add (local.get $out_cols) (i32.const 44)) (i32.const 0))))
+            (i32.const 0)))"#;
+        let p_partial = engine.prepare_module(partial_fail_wat.as_bytes()).unwrap();
+        let make_two_tile_batch = || {
+            let mut vals = vec![1i64; 64];
+            vals.extend(std::iter::repeat_n(2i64, 10));
+            let s = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+            let rb = RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(vals))]).unwrap();
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 74), rb, None, None).unwrap()
+        };
+        let make_cfg = |policy: TrapPolicy| WasmSandboxConfig {
+            max_memory_bytes: 256 * 1024,
+            base_fuel: 200_000,
+            fuel_per_row: 5_000,
+            trap_policy: policy,
+            input_columns: vec!["x".into()],
+            output_columns: vec![
+                WasmColumnSpec { name: "o_utf".into(), data_type: WasmArrowType::Utf8View },
+                WasmColumnSpec { name: "o_i64".into(), data_type: WasmArrowType::Int64 },
+            ],
+            ..Default::default()
+        };
+
+        // PassThrough: ZERO leaked DLQ entries from tile 0 & tile 1 Utf8View remains 100% valid!
+        let mut cart_pt = HotSwappableWasmCartridge::new(make_cfg(TrapPolicy::PassThrough), Arc::clone(&p_partial)).unwrap();
+        let out_pt = cart_pt.process(&mut ctx, make_two_tile_batch(), &mut st).unwrap();
+        assert_eq!(cart_pt.trap_count(), 1);
+        assert!(out_pt.dlq_mask.is_none(), "PassThrough must NOT leak guest DLQ mask on partial readback failure");
+        assert!(out_pt.dlq_entries.is_empty(), "PassThrough must NOT leak guest DLQ entries");
+        let utf_pt = out_pt.payload.column_by_name("o_utf").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert!(utf_pt.is_null(0));
+        assert_eq!(utf_pt.value(64), "long_rollback_payload_0123");
+        assert_eq!(utf_pt.data_buffers().len(), 1, "rolled-back tile 0 must NOT leak extra VarView buffers");
+
+        // BypassToDlq: tile 0 row 0 gets WasmTrap (NOT spoofed ConstraintViolation)!
+        let mut cart_dlq = HotSwappableWasmCartridge::new(make_cfg(TrapPolicy::BypassToDlq), p_partial).unwrap();
+        let out_dlq = cart_dlq.process(&mut ctx, make_two_tile_batch(), &mut st).unwrap();
+        assert_eq!(cart_dlq.trap_count(), 1);
+        assert!(out_dlq.dlq_entries.iter().all(|e| e.code == DlqErrorCode::WasmTrap), "spoofed guest DLQ code leaked: {:?}", out_dlq.dlq_entries);
+        assert!(out_dlq.is_row_valid(64));
+
+        // 3. Slab pointer overflow (deltaring_alloc returns 0x7FFF_FFF8) cleanly trapped without panic.
+        let overflow_wat = r#"(module (memory (export "memory") 1)
+            (func (export "deltaring_abi_version") (result i32) (i32.const 2))
+            (func (export "deltaring_reset_arena"))
+            (func (export "deltaring_alloc") (param i32) (result i32) (i32.const 2147483640))
+            (func (export "deltaring_process_batch_v2") (param i32 i32) (result i32) (i32.const 0)))"#;
+        let p_ov = engine.prepare_module(overflow_wat.as_bytes()).unwrap();
+        let mut cart_ov = HotSwappableWasmCartridge::new(make_cfg(TrapPolicy::BypassToDlq), p_ov).unwrap();
+        let out_ov = cart_ov.process(&mut ctx, make_two_tile_batch(), &mut st).unwrap();
+        assert_eq!(cart_ov.trap_count(), 2);
+        assert!(!out_ov.is_row_valid(0));
+    }
 }

@@ -13,12 +13,22 @@ use arrow_array::{
     StringViewArray, TimestampMicrosecondArray,
 };
 use arrow_buffer::{Buffer, NullBuffer, ScalarBuffer};
-use deltaring_core::{DeltaBatch, DlqErrorCode, LazyDlqBuilder};
+use deltaring_core::{DeltaBatch, DlqErrorCode};
 
-use crate::abi::{WasmError, WasmSandboxConfig};
+use crate::abi::{WasmError, WasmSandboxConfig, CANONICAL_WASM_TILE_ROWS};
 use crate::abi_v2::{WasmArrowType, WasmColumnDescV2, WasmColumnSpec};
 use crate::engine::WasmInstanceHandle;
 use crate::ffi_guard::with_locked_guest_bytes;
+
+const MAX_VAR_VIEW_BUF_BYTES: usize = 64 * 1024 * 1024;
+
+/// Transactional checkpoint into an [`OutColAccum`] so partial tile readback failures roll back cleanly.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutColMark {
+    rows: usize,
+    buffers: usize,
+    active_bytes: usize,
+}
 
 /// Multi-tile typed output column accumulator (zero `arrow-select` concat needed).
 pub(crate) enum OutColAccum {
@@ -27,7 +37,13 @@ pub(crate) enum OutColAccum {
     Decimal128 { precision: u8, scale: i8, vals: Vec<Option<i128>> },
     TimestampMicros(Vec<Option<i64>>),
     Boolean(Vec<Option<bool>>),
-    VarView { is_utf8: bool, views: Vec<u128>, valids: Vec<bool>, buffers: Vec<Buffer> },
+    VarView {
+        is_utf8: bool,
+        views: Vec<u128>,
+        valids: Vec<bool>,
+        buffers: Vec<Buffer>,
+        active_buf: Vec<u8>,
+    },
 }
 
 impl OutColAccum {
@@ -41,11 +57,48 @@ impl OutColAccum {
             WasmArrowType::TimestampMicros => Self::TimestampMicros(Vec::with_capacity(cap)),
             WasmArrowType::Boolean => Self::Boolean(Vec::with_capacity(cap)),
             WasmArrowType::Utf8View => Self::VarView {
-                is_utf8: true, views: Vec::with_capacity(cap), valids: Vec::with_capacity(cap), buffers: Vec::new(),
+                is_utf8: true,
+                views: Vec::with_capacity(cap),
+                valids: Vec::with_capacity(cap),
+                buffers: Vec::new(),
+                active_buf: Vec::new(),
             },
             WasmArrowType::BinaryView => Self::VarView {
-                is_utf8: false, views: Vec::with_capacity(cap), valids: Vec::with_capacity(cap), buffers: Vec::new(),
+                is_utf8: false,
+                views: Vec::with_capacity(cap),
+                valids: Vec::with_capacity(cap),
+                buffers: Vec::new(),
+                active_buf: Vec::new(),
             },
+        }
+    }
+
+    pub(crate) fn mark(&self) -> OutColMark {
+        match self {
+            Self::Int64(v) | Self::TimestampMicros(v) => OutColMark { rows: v.len(), buffers: 0, active_bytes: 0 },
+            Self::Float64(v) => OutColMark { rows: v.len(), buffers: 0, active_bytes: 0 },
+            Self::Decimal128 { vals, .. } => OutColMark { rows: vals.len(), buffers: 0, active_bytes: 0 },
+            Self::Boolean(v) => OutColMark { rows: v.len(), buffers: 0, active_bytes: 0 },
+            Self::VarView { views, buffers, active_buf, .. } => OutColMark {
+                rows: views.len(),
+                buffers: buffers.len(),
+                active_bytes: active_buf.len(),
+            },
+        }
+    }
+
+    pub(crate) fn rollback_to(&mut self, mark: OutColMark) {
+        match self {
+            Self::Int64(v) | Self::TimestampMicros(v) => v.truncate(mark.rows),
+            Self::Float64(v) => v.truncate(mark.rows),
+            Self::Decimal128 { vals, .. } => vals.truncate(mark.rows),
+            Self::Boolean(v) => v.truncate(mark.rows),
+            Self::VarView { views, valids, buffers, active_buf, .. } => {
+                views.truncate(mark.rows);
+                valids.truncate(mark.rows);
+                buffers.truncate(mark.buffers);
+                active_buf.truncate(mark.active_bytes);
+            }
         }
     }
 
@@ -86,7 +139,10 @@ impl OutColAccum {
             ),
             Self::TimestampMicros(v) => Arc::new(TimestampMicrosecondArray::from(v)),
             Self::Boolean(v) => Arc::new(BooleanArray::from(v)),
-            Self::VarView { is_utf8, views, valids, buffers } => {
+            Self::VarView { is_utf8, views, valids, mut buffers, active_buf } => {
+                if !active_buf.is_empty() {
+                    buffers.push(Buffer::from_vec(active_buf));
+                }
                 let nulls = Some(NullBuffer::from(valids));
                 if is_utf8 {
                     Arc::new(StringViewArray::try_new(ScalarBuffer::from(views), buffers, nulls)?)
@@ -98,7 +154,91 @@ impl OutColAccum {
     }
 }
 
-/// Validates and appends one ABI v2 output column for a tile into `acc`.
+#[allow(clippy::too_many_arguments)]
+fn readback_var_view_slice(
+    guest_data: &[u8],
+    val_bytes: &[u8],
+    null_bm: &[u8; 8],
+    tile_start: usize,
+    tile_rows: usize,
+    row_is_dlq: &[bool],
+    batch: &DeltaBatch,
+    is_utf8: bool,
+    views: &mut Vec<u128>,
+    valids: &mut Vec<bool>,
+    buffers: &mut Vec<Buffer>,
+    active_buf: &mut Vec<u8>,
+    tile_dlq: &mut Vec<(usize, DlqErrorCode)>,
+) -> Result<(), WasmError> {
+    let mut tile_views = [0u128; CANONICAL_WASM_TILE_ROWS];
+    let mut tile_valids = [false; CANONICAL_WASM_TILE_ROWS];
+    let mut used_data_buf = false;
+
+    let spilled = !guest_data.is_empty()
+        && !active_buf.is_empty()
+        && active_buf.len().saturating_add(guest_data.len()) > MAX_VAR_VIEW_BUF_BYTES;
+    let target_buf_idx = u32::try_from(if spilled { buffers.len() + 1 } else { buffers.len() })
+        .map_err(|_| WasmError::AbiViolation("too many tile data buffers".into()))?;
+    let base_off = u32::try_from(if spilled { 0 } else { active_buf.len() })
+        .map_err(|_| WasmError::AbiViolation("var view buffer offset exceeds u32".into()))?;
+
+    for r in 0..tile_rows {
+        let is_valid = !row_is_dlq[r] && ((null_bm[r >> 3] & (1u8 << (r & 7))) != 0);
+        if !is_valid {
+            continue;
+        }
+        let mut raw: [u8; 16] = val_bytes[r * 16..(r + 1) * 16].try_into().expect("16B");
+        let slen = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        let slice: &[u8] = if slen <= 12 {
+            if raw[4 + slen..16].iter().any(|&b| b != 0) {
+                return Err(WasmError::AbiViolation(
+                    "ABI v2 inline ByteView has non-zero trailing padding".into(),
+                ));
+            }
+            &raw[4..4 + slen]
+        } else {
+            let buf_idx = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+            let off = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+            if buf_idx != 0 || off.checked_add(slen).is_none_or(|end| end > guest_data.len()) {
+                return Err(WasmError::MemoryBounds {
+                    offset: off as u32, len: slen, memory_size: guest_data.len(),
+                });
+            }
+            if raw[4..8] != guest_data[off..off + 4] {
+                return Err(WasmError::AbiViolation(
+                    "ABI v2 ByteView prefix mismatch against data_buf".into(),
+                ));
+            }
+            let rebased_off = base_off
+                .checked_add(off as u32)
+                .ok_or_else(|| WasmError::AbiViolation("rebased ByteView offset exceeds u32".into()))?;
+            raw[8..12].copy_from_slice(&target_buf_idx.to_le_bytes());
+            raw[12..16].copy_from_slice(&rebased_off.to_le_bytes());
+            used_data_buf = true;
+            &guest_data[off..off + slen]
+        };
+        if is_utf8 && std::str::from_utf8(slice).is_err() {
+            if batch.is_row_valid(tile_start + r) {
+                tile_dlq.push((tile_start + r, DlqErrorCode::ParseError));
+            }
+        } else {
+            tile_views[r] = u128::from_le_bytes(raw);
+            tile_valids[r] = true;
+        }
+    }
+    if used_data_buf {
+        if spilled {
+            buffers.push(Buffer::from_vec(std::mem::take(active_buf)));
+        }
+        active_buf.extend_from_slice(guest_data);
+    }
+    views.extend_from_slice(&tile_views[..tile_rows]);
+    valids.extend_from_slice(&tile_valids[..tile_rows]);
+    Ok(())
+}
+
+/// Validates and appends one ABI v2 output column for a tile into `acc`, staging per-row DLQ marks
+/// into `tile_dlq` so callers commit atomically only after ALL output columns succeed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn readback_column_into_accum(
     handle: &WasmInstanceHandle,
@@ -109,7 +249,7 @@ pub(crate) fn readback_column_into_accum(
     tile_rows: usize,
     row_is_dlq: &[bool],
     batch: &DeltaBatch,
-    dlq: &mut LazyDlqBuilder,
+    tile_dlq: &mut Vec<(usize, DlqErrorCode)>,
     acc: &mut OutColAccum,
 ) -> Result<(), WasmError> {
     let vlen = desc.values_len as usize;
@@ -128,13 +268,18 @@ pub(crate) fn readback_column_into_accum(
         )));
     }
     let bm_len = tile_rows.div_ceil(8);
-    let null_bm = if desc.null_bitmap_ptr != 0 {
-        with_locked_guest_bytes(&handle.store, &handle.memory, &handle.lock, desc.null_bitmap_ptr, bm_len, 1, <[u8]>::to_vec)?
-    } else {
-        vec![0xFFu8; bm_len]
-    };
-    let val_bytes = with_locked_guest_bytes(
-        &handle.store, &handle.memory, &handle.lock, desc.values_ptr, expected_vlen, 1, <[u8]>::to_vec,
+    let mut null_bm = [0xFFu8; 8];
+    if desc.null_bitmap_ptr != 0 {
+        with_locked_guest_bytes(
+            &handle.store, &handle.memory, &handle.lock, desc.null_bitmap_ptr, bm_len, 1,
+            |s| null_bm[..bm_len].copy_from_slice(s),
+        )?;
+    }
+    let mut val_buf = [0u8; CANONICAL_WASM_TILE_ROWS * 16];
+    let val_bytes = &mut val_buf[..expected_vlen];
+    with_locked_guest_bytes(
+        &handle.store, &handle.memory, &handle.lock, desc.values_ptr, expected_vlen, 1,
+        |s| val_bytes.copy_from_slice(s),
     )?;
 
     let valid_at = |r: usize| !row_is_dlq[r] && ((null_bm[r >> 3] & (1u8 << (r & 7))) != 0);
@@ -156,7 +301,7 @@ pub(crate) fn readback_column_into_accum(
                 let v = f64::from_le_bytes(val_bytes[r * 8..(r + 1) * 8].try_into().expect("8B"));
                 if !v.is_finite() {
                     if batch.is_row_valid(tile_start + r) {
-                        dlq.mark_dirty(tile_start + r, DlqErrorCode::NonFiniteFloat);
+                        tile_dlq.push((tile_start + r, DlqErrorCode::NonFiniteFloat));
                     }
                     out.push(None);
                 } else {
@@ -176,67 +321,23 @@ pub(crate) fn readback_column_into_accum(
                 out.push(valid_at(r).then(|| (val_bytes[r >> 3] & (1u8 << (r & 7))) != 0));
             }
         }
-        OutColAccum::VarView { is_utf8, views, valids, buffers } => {
-            let data_buf = if dlen > 0 {
-                with_locked_guest_bytes(&handle.store, &handle.memory, &handle.lock, desc.data_buf_ptr, dlen, 1, <[u8]>::to_vec)?
+        OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } => {
+            if dlen > 0 {
+                with_locked_guest_bytes(
+                    &handle.store, &handle.memory, &handle.lock, desc.data_buf_ptr, dlen, 1,
+                    |guest_data| {
+                        readback_var_view_slice(
+                            guest_data, val_bytes, &null_bm, tile_start, tile_rows, row_is_dlq,
+                            batch, *is_utf8, views, valids, buffers, active_buf, tile_dlq,
+                        )
+                    },
+                )??;
             } else {
-                Vec::new()
-            };
-            let target_buf_idx = u32::try_from(buffers.len())
-                .map_err(|_| WasmError::AbiViolation("too many tile data buffers".into()))?;
-            let mut tile_views = Vec::with_capacity(tile_rows);
-            let mut tile_valids = Vec::with_capacity(tile_rows);
-            let mut used_data_buf = false;
-
-            for r in 0..tile_rows {
-                if !valid_at(r) {
-                    tile_views.push(0u128);
-                    tile_valids.push(false);
-                    continue;
-                }
-                let mut raw: [u8; 16] = val_bytes[r * 16..(r + 1) * 16].try_into().expect("16B");
-                let slen = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-                let slice: &[u8] = if slen <= 12 {
-                    if raw[4 + slen..16].iter().any(|&b| b != 0) {
-                        return Err(WasmError::AbiViolation(
-                            "ABI v2 inline ByteView has non-zero trailing padding".into(),
-                        ));
-                    }
-                    &raw[4..4 + slen]
-                } else {
-                    let buf_idx = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-                    let off = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-                    if buf_idx != 0 || off.checked_add(slen).is_none_or(|end| end > data_buf.len()) {
-                        return Err(WasmError::MemoryBounds {
-                            offset: off as u32, len: slen, memory_size: data_buf.len(),
-                        });
-                    }
-                    if raw[4..8] != data_buf[off..off + 4] {
-                        return Err(WasmError::AbiViolation(
-                            "ABI v2 ByteView prefix mismatch against data_buf".into(),
-                        ));
-                    }
-                    // Rebase buf_idx from tile-local 0 -> batch buffer index for multi-tile assembly.
-                    raw[8..12].copy_from_slice(&target_buf_idx.to_le_bytes());
-                    used_data_buf = true;
-                    &data_buf[off..off + slen]
-                };
-                if *is_utf8 && std::str::from_utf8(slice).is_err() {
-                    if batch.is_row_valid(tile_start + r) {
-                        dlq.mark_dirty(tile_start + r, DlqErrorCode::ParseError);
-                    }
-                    tile_views.push(0u128);
-                    tile_valids.push(false);
-                } else {
-                    tile_views.push(u128::from_le_bytes(raw));
-                    tile_valids.push(true);
-                }
+                readback_var_view_slice(
+                    &[], val_bytes, &null_bm, tile_start, tile_rows, row_is_dlq,
+                    batch, *is_utf8, views, valids, buffers, active_buf, tile_dlq,
+                )?;
             }
-            if used_data_buf {
-                buffers.push(Buffer::from_vec(data_buf));
-            }
-            views.extend(tile_views);
-            valids.extend(tile_valids);
         }
     }
     Ok(())

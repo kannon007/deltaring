@@ -150,6 +150,42 @@ impl CacheInner {
                 .retain(|(seq, key)| entries.get(key).is_some_and(|e| e.seq == *seq));
         }
     }
+
+    fn insert_one(&mut self, key: InputHash128, value: CachedResponse) {
+        let payload_len_ok = match &value {
+            CachedResponse::Utf8(s) => u32::try_from(s.len()).is_ok(),
+            CachedResponse::Binary(b) => u32::try_from(b.len()).is_ok(),
+            _ => true,
+        };
+        let entry_bytes = value.entry_byte_size();
+        if let Some(prev) = self.entries.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(prev.byte_size);
+        }
+        if !payload_len_ok || self.max_entries == 0 || entry_bytes > self.max_bytes {
+            self.evictions = self.evictions.saturating_add(1);
+            self.compact_order_if_needed();
+            return;
+        }
+        while self.entries.len() >= self.max_entries
+            || self.used_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            let Some((old_seq, old_key)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&old_key).is_some_and(|e| e.seq == old_seq) {
+                if let Some(removed) = self.entries.remove(&old_key) {
+                    self.used_bytes = self.used_bytes.saturating_sub(removed.byte_size);
+                    self.evictions = self.evictions.saturating_add(1);
+                }
+            }
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(key, CacheEntry { seq, byte_size: entry_bytes, value });
+        self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
+        self.order.push_back((seq, key));
+        self.compact_order_if_needed();
+    }
 }
 
 /// Thread-safe (`Send + Sync`) bounded FIFO cache supporting deterministic offline replay
@@ -192,55 +228,79 @@ impl L0DeterministicCache {
     /// - Removes any existing entry for `key` first so oversize replacements never leave stale data.
     /// - Compacts FIFO tombstones whenever `order.len() > max(2 * entries.len(), 64)`.
     pub fn insert(&self, key: InputHash128, value: CachedResponse) {
-        let payload_len_ok = match &value {
-            CachedResponse::Utf8(s) => u32::try_from(s.len()).is_ok(),
-            CachedResponse::Binary(b) => u32::try_from(b.len()).is_ok(),
-            _ => true,
-        };
-        let entry_bytes = value.entry_byte_size();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).insert_one(key, value);
+    }
+
+    /// Inserts an ordered batch of `(key, value)` pairs under a SINGLE mutex acquisition,
+    /// preserving exact deterministic FIFO eviction order.
+    pub fn insert_batch<I>(&self, items: I)
+    where
+        I: IntoIterator<Item = (InputHash128, CachedResponse)>,
+    {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-
-        if let Some(prev) = guard.entries.remove(&key) {
-            guard.used_bytes = guard.used_bytes.saturating_sub(prev.byte_size);
+        for (key, value) in items {
+            guard.insert_one(key, value);
         }
+    }
 
-        if !payload_len_ok || guard.max_entries == 0 || entry_bytes > guard.max_bytes {
-            guard.evictions = guard.evictions.saturating_add(1);
-            guard.compact_order_if_needed();
-            return;
-        }
-
-        while guard.entries.len() >= guard.max_entries
-            || guard.used_bytes.saturating_add(entry_bytes) > guard.max_bytes
-        {
-            let Some((old_seq, old_key)) = guard.order.pop_front() else {
-                break;
-            };
-            let is_live = guard
-                .entries
-                .get(&old_key)
-                .is_some_and(|e| e.seq == old_seq);
-            if is_live {
-                if let Some(removed) = guard.entries.remove(&old_key) {
-                    guard.used_bytes = guard.used_bytes.saturating_sub(removed.byte_size);
-                    guard.evictions = guard.evictions.saturating_add(1);
-                }
+    /// Snapshots cached entries for all `Some(key)` rows into `batch_local` under a SINGLE mutex
+    /// acquisition without mutating hit/miss counters.
+    pub fn snapshot_hits_into<F>(
+        &self,
+        num_rows: usize,
+        mut key_at: F,
+        batch_local: &mut HashMap<InputHash128, CachedResponse>,
+    ) where
+        F: FnMut(usize) -> Option<InputHash128>,
+    {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for row in 0..num_rows {
+            let Some(key) = key_at(row) else { continue; };
+            if batch_local.contains_key(&key) {
+                continue;
+            }
+            if let Some(entry) = guard.entries.get(&key) {
+                batch_local.insert(key, entry.value.clone());
             }
         }
+    }
 
-        let seq = guard.next_seq;
-        guard.next_seq = guard.next_seq.saturating_add(1);
-        guard.entries.insert(
-            key,
-            CacheEntry {
-                seq,
-                byte_size: entry_bytes,
-                value,
-            },
-        );
-        guard.used_bytes = guard.used_bytes.saturating_add(entry_bytes);
-        guard.order.push_back((seq, key));
-        guard.compact_order_if_needed();
+    /// Resolves a batch of optional keys under a SINGLE mutex acquisition, updating hit/miss stats.
+    pub fn get_batch<F>(&self, num_rows: usize, mut key_at: F) -> (Vec<Option<CachedResponse>>, Vec<bool>)
+    where
+        F: FnMut(usize) -> Option<InputHash128>,
+    {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut values = Vec::with_capacity(num_rows);
+        let mut degraded = vec![false; num_rows];
+        let (mut hits, mut misses) = (0u64, 0u64);
+        for (row, deg) in degraded.iter_mut().enumerate() {
+            let Some(key) = key_at(row) else {
+                values.push(None);
+                continue;
+            };
+            if let Some(entry) = guard.entries.get(&key) {
+                hits += 1;
+                values.push(Some(entry.value.clone()));
+            } else {
+                misses += 1;
+                values.push(None);
+                *deg = true;
+            }
+        }
+        guard.hits = guard.hits.saturating_add(hits);
+        guard.misses = guard.misses.saturating_add(misses);
+        (values, degraded)
+    }
+
+    /// Updates cumulative hit/miss counters in one lock acquisition after batch-local resolution.
+    pub fn record_lookup_stats(&self, hits: u64, misses: u64) {
+        if hits == 0 && misses == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.hits = guard.hits.saturating_add(hits);
+        guard.misses = guard.misses.saturating_add(misses);
     }
 
     pub fn stats(&self) -> CacheStats {

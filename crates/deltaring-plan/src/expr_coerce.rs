@@ -5,6 +5,7 @@
 //! narrowing/truncation) and records `CastOrNumericOverflow` / `NonFiniteFloat` per branch in
 //! [`FaultSet`] whenever casting a non-null value yields `NULL` or a non-finite float.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::types::Float16Type;
@@ -13,7 +14,7 @@ use arrow_array::{
     Float32Array, Float64Array, LargeListArray, ListArray, StructArray,
 };
 use arrow_cast::{cast_with_options, CastOptions};
-use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
+use arrow_schema::{DataType, Field, FieldRef, Fields, TimeUnit};
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 
 use crate::error::PlanError;
@@ -77,6 +78,22 @@ fn widen_field(fa: &Field, fb: &Field) -> FieldRef {
     Arc::new(Field::new(fa.name(), dt, nullable))
 }
 
+fn widen_struct_fields(fs1: &Fields, fs2: &Fields) -> Option<Fields> {
+    if fs1.len() != fs2.len() { return None; }
+    if fs1.iter().zip(fs2.iter()).all(|(x, y)| x.name() == y.name()) {
+        return Some(fs1.iter().zip(fs2.iter()).map(|(x, y)| widen_field(x, y)).collect());
+    }
+    let mut by_name = HashMap::with_capacity(fs2.len());
+    for f in fs2.iter() {
+        if by_name.insert(f.name().as_str(), f).is_some() { return None; }
+    }
+    let mut out = Vec::with_capacity(fs1.len());
+    for f1 in fs1.iter() {
+        out.push(widen_field(f1, by_name.remove(f1.name().as_str())?));
+    }
+    Some(out.into())
+}
+
 /// Computes the widened common supertype of two Arrow data types.
 pub(crate) fn widen_two_types(a: &DataType, b: &DataType) -> DataType {
     if a == b { return normalize_single_dt(a); }
@@ -135,11 +152,8 @@ pub(crate) fn widen_two_types(a: &DataType, b: &DataType) -> DataType {
         (DataType::FixedSizeList(f1, _), DataType::FixedSizeList(f2, _))
         | (DataType::FixedSizeList(f1, _), DataType::List(f2))
         | (DataType::List(f1), DataType::FixedSizeList(f2, _)) => DataType::List(widen_field(f1, f2)),
-        (DataType::Struct(fs1), DataType::Struct(fs2))
-            if fs1.len() == fs2.len()
-                && fs1.iter().zip(fs2.iter()).all(|(x, y)| x.name() == y.name()) =>
-        {
-            DataType::Struct(fs1.iter().zip(fs2.iter()).map(|(x, y)| widen_field(x, y)).collect())
+        (DataType::Struct(fs1), DataType::Struct(fs2)) => {
+            widen_struct_fields(fs1, fs2).map_or_else(|| normalize_single_dt(a), DataType::Struct)
         }
         _ => normalize_single_dt(a),
     }
@@ -201,12 +215,8 @@ fn is_non_finite_float_at(arr: &ArrayRef, r: usize) -> bool {
 }
 
 fn has_non_finite_at(arr: &ArrayRef, idx: usize) -> bool {
-    if arr.is_null(idx) {
-        return false;
-    }
-    if is_non_finite_float_at(arr, idx) {
-        return true;
-    }
+    if arr.is_null(idx) { return false; }
+    if is_non_finite_float_at(arr, idx) { return true; }
     if let Some((vals, s, e)) = list_slice_at(arr, idx) {
         return (s..e).any(|k| has_non_finite_at(vals, k));
     }
@@ -216,15 +226,8 @@ fn has_non_finite_at(arr: &ArrayRef, idx: usize) -> bool {
     false
 }
 
-fn detect_cast_fault_at(
-    orig: &ArrayRef,
-    oi: usize,
-    casted: &ArrayRef,
-    ci: usize,
-) -> Option<DlqErrorCode> {
-    if orig.is_null(oi) {
-        return None;
-    }
+fn detect_cast_fault_at(orig: &ArrayRef, oi: usize, casted: &ArrayRef, ci: usize) -> Option<DlqErrorCode> {
+    if orig.is_null(oi) { return None; }
     if casted.is_null(ci) {
         return Some(if is_non_finite_float_at(orig, oi) {
             DlqErrorCode::NonFiniteFloat
@@ -237,18 +240,23 @@ fn detect_cast_fault_at(
     {
         if oe.saturating_sub(os) == ce.saturating_sub(cs) {
             for k in 0..oe.saturating_sub(os) {
-                if let Some(code) = detect_cast_fault_at(ov, os + k, cv, cs + k) {
-                    return Some(code);
-                }
+                if let Some(code) = detect_cast_fault_at(ov, os + k, cv, cs + k) { return Some(code); }
             }
         }
     } else if let (Some(ost), Some(cst)) = (
         orig.as_any().downcast_ref::<StructArray>(),
         casted.as_any().downcast_ref::<StructArray>(),
     ) {
-        for (oc, cc) in ost.columns().iter().zip(cst.columns().iter()) {
-            if let Some(code) = detect_cast_fault_at(oc, oi, cc, ci) {
-                return Some(code);
+        let same_order = ost.fields().len() == cst.fields().len()
+            && ost.fields().iter().zip(cst.fields().iter()).all(|(a, b)| a.name() == b.name());
+        if !same_order && cst.fields().iter().all(|f| ost.column_by_name(f.name()).is_some()) {
+            for (f, cc) in cst.fields().iter().zip(cst.columns().iter()) {
+                let oc = ost.column_by_name(f.name()).expect("checked above");
+                if let Some(code) = detect_cast_fault_at(oc, oi, cc, ci) { return Some(code); }
+            }
+        } else {
+            for (oc, cc) in ost.columns().iter().zip(cst.columns().iter()) {
+                if let Some(code) = detect_cast_fault_at(oc, oi, cc, ci) { return Some(code); }
             }
         }
     }
@@ -435,6 +443,175 @@ mod tests {
         assert_eq!(
             common_branch_supertype(&[DataType::Date64, DataType::Timestamp(TimeUnit::Microsecond, tz.clone())]),
             DataType::Timestamp(TimeUnit::Microsecond, tz)
+        );
+    }
+
+    fn dummy_batch(rows: usize) -> DeltaBatch {
+        use arrow_array::{Int64Array, RecordBatch};
+        use arrow_schema::Schema;
+        use deltaring_core::FrameEnvelope;
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))],
+        )
+        .unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, rows as u32), rb, None, None)
+            .unwrap()
+    }
+
+    #[test]
+    fn r3_p1_3_reordered_struct_widening_and_fault_detection() {
+        use arrow_array::{Int32Array, Int64Array, StringArray};
+
+        // (a) Valid NULL in reordered struct branch must NOT trigger false-positive DLQ!
+        let f_s1: Fields = vec![
+            Arc::new(Field::new("a", DataType::Int64, true)),
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+        ]
+        .into();
+        let f_s2: Fields = vec![
+            Arc::new(Field::new("b", DataType::Utf8, true)),
+            Arc::new(Field::new("a", DataType::Int64, true)),
+        ]
+        .into();
+        let s1: ArrayRef = Arc::new(StructArray::new(
+            f_s1.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(10), Some(20)])),
+                Arc::new(StringArray::from(vec![Some("x"), None])),
+            ],
+            None,
+        ));
+        let s2: ArrayRef = Arc::new(StructArray::new(
+            f_s2,
+            vec![
+                Arc::new(StringArray::from(vec![Some("ok"), Some("y")])),
+                Arc::new(Int64Array::from(vec![None, Some(99)])),
+            ],
+            None,
+        ));
+        let batch = dummy_batch(2);
+        let mut faults = vec![FaultSet::new(), FaultSet::new()];
+        let unified = unify_branch_arrays(vec![s1, s2], &mut faults, &batch).unwrap();
+        assert!(faults[0].is_empty());
+        assert!(faults[1].is_empty(), "valid NULL in reordered struct field must NOT trigger DLQ");
+        assert_eq!(unified[1].data_type(), &DataType::Struct(f_s1));
+        let st2 = unified[1].as_any().downcast_ref::<StructArray>().unwrap();
+        let st2_a = st2.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let st2_b = st2.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+        assert!(st2_a.is_null(0));
+        assert_eq!(st2_a.value(1), 99);
+        assert_eq!(st2_b.value(0), "ok");
+        assert_eq!(st2_b.value(1), "y");
+
+        // (b) Reordered non-null structs with mixed types: widens Int32+Int64 -> Int64 (no narrowing)
+        // and routes invalid string-to-int cast to 1-bit DLQ instead of batch-killing Err!
+        let f_nn1: Fields = vec![
+            Arc::new(Field::new("a", DataType::Int32, false)),
+            Arc::new(Field::new("b", DataType::Int64, false)),
+        ]
+        .into();
+        let f_nn2: Fields = vec![
+            Arc::new(Field::new("b", DataType::Utf8, false)),
+            Arc::new(Field::new("a", DataType::Int64, false)),
+        ]
+        .into();
+        let big = 5_000_000_000_i64;
+        let nn1: ArrayRef = Arc::new(StructArray::new(
+            f_nn1,
+            vec![
+                Arc::new(Int32Array::from(vec![1i32, 2])),
+                Arc::new(Int64Array::from(vec![10i64, 20])),
+            ],
+            None,
+        ));
+        let nn2: ArrayRef = Arc::new(StructArray::new(
+            f_nn2,
+            vec![
+                Arc::new(StringArray::from(vec!["42", "not_an_int"])),
+                Arc::new(Int64Array::from(vec![big, 7])),
+            ],
+            None,
+        ));
+        let mut faults_nn = vec![FaultSet::new(), FaultSet::new()];
+        let unified_nn = unify_branch_arrays(vec![nn1, nn2], &mut faults_nn, &batch).unwrap();
+        assert!(faults_nn[0].is_empty());
+        assert!(!faults_nn[1].has_fault(0), "valid row 0 must not fault");
+        assert_eq!(faults_nn[1].get(1), Some(DlqErrorCode::CastOrNumericOverflow));
+        let u2 = unified_nn[1].as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(u2.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+        assert_eq!(u2.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 42);
+        assert!(u2.column(1).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
+
+        // Duplicate field names in different order fall back safely without panicking.
+        let dup1 = DataType::Struct(
+            vec![
+                Arc::new(Field::new("a", DataType::Int32, false)),
+                Arc::new(Field::new("a", DataType::Int64, false)),
+            ]
+            .into(),
+        );
+        let dup2 = DataType::Struct(
+            vec![
+                Arc::new(Field::new("b", DataType::Int32, false)),
+                Arc::new(Field::new("a", DataType::Int64, false)),
+            ]
+            .into(),
+        );
+        assert_eq!(widen_two_types(&dup1, &dup2), dup1);
+    }
+
+    #[test]
+    fn r3_p1_4_date64_date32_and_naive_timestamp_unify_with_utc_timestamp_without_default_features() {
+        use arrow_array::{
+            Date32Array, Date64Array, TimestampMillisecondArray, TimestampSecondArray,
+        };
+
+        let utc: Option<Arc<str>> = Some(Arc::from("UTC"));
+        let batch = dummy_batch(2);
+
+        // 1. Date64 + Timestamp(Second, Some("UTC")) -> Timestamp(Millisecond, Some("UTC"))
+        let d64_ms = 1_700_000_000_789_i64;
+        let ts_sec = 1_700_000_001_i64;
+        let a_d64: ArrayRef = Arc::new(Date64Array::from(vec![Some(d64_ms), None]));
+        let a_ts_utc: ArrayRef = Arc::new(
+            TimestampSecondArray::from(vec![None, Some(ts_sec)]).with_timezone_opt(utc.clone()),
+        );
+        let mut faults = vec![FaultSet::new(), FaultSet::new()];
+        let out = unify_branch_arrays(vec![a_d64, Arc::clone(&a_ts_utc)], &mut faults, &batch)
+            .expect("Date64 + Timestamp(Second, UTC) must succeed even under --no-default-features");
+        assert!(faults[0].is_empty() && faults[1].is_empty());
+        assert_eq!(out[0].data_type(), &DataType::Timestamp(TimeUnit::Millisecond, utc.clone()));
+        assert_eq!(out[1].data_type(), &DataType::Timestamp(TimeUnit::Millisecond, utc.clone()));
+        let c0 = out[0].as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+        let c1 = out[1].as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+        assert_eq!(c0.value(0), d64_ms, "Date64 milliseconds must be preserved");
+        assert_eq!(c1.value(1), ts_sec * 1_000);
+
+        // 2. Date32 + Timestamp(Second, Some("UTC")) -> Timestamp(Second, Some("UTC"))
+        let a_d32: ArrayRef = Arc::new(Date32Array::from(vec![Some(19_675), None]));
+        let mut faults_d32 = vec![FaultSet::new(), FaultSet::new()];
+        let out_d32 = unify_branch_arrays(vec![a_d32, Arc::clone(&a_ts_utc)], &mut faults_d32, &batch)
+            .expect("Date32 + Timestamp(Second, UTC) must succeed");
+        assert!(faults_d32[0].is_empty() && faults_d32[1].is_empty());
+        assert_eq!(out_d32[0].data_type(), &DataType::Timestamp(TimeUnit::Second, utc.clone()));
+        assert_eq!(
+            out_d32[0].as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(0),
+            19_675_i64 * 86_400
+        );
+
+        // 3. Timestamp(Second, None) + Timestamp(Second, Some("UTC")) -> Timestamp(Second, Some("UTC"))
+        let a_naive: ArrayRef = Arc::new(TimestampSecondArray::from(vec![Some(ts_sec), None]));
+        let mut faults_naive = vec![FaultSet::new(), FaultSet::new()];
+        let out_naive = unify_branch_arrays(vec![a_naive, a_ts_utc], &mut faults_naive, &batch)
+            .expect("Timestamp(Second, None) + Timestamp(Second, UTC) must succeed");
+        assert!(faults_naive[0].is_empty() && faults_naive[1].is_empty());
+        assert_eq!(out_naive[0].data_type(), &DataType::Timestamp(TimeUnit::Second, utc));
+        assert_eq!(
+            out_naive[0].as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(0),
+            ts_sec
         );
     }
 }

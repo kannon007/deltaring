@@ -17,15 +17,17 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use crate::checkpoint_fs::{CheckpointFs, CheckpointMirrorStats, MirrorErrorPolicy};
+use crate::checkpoint_fs::{
+    CheckpointFileVerifier, CheckpointFs, CheckpointMirrorStats, MirrorErrorPolicy,
+};
 
-fn is_commit_manifest(rel_path: &str) -> bool {
+pub(crate) fn is_commit_manifest(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
     let trimmed = norm.trim_start_matches('/');
     trimmed == "manifest.json" || trimmed == "sync_manifest.json"
 }
 
-fn is_staged_manifest(rel_path: &str) -> bool {
+pub(crate) fn is_staged_manifest(rel_path: &str) -> bool {
     let norm = rel_path.replace('\\', "/");
     let trimmed = norm.trim_start_matches('/');
     !trimmed.contains('/') && trimmed.starts_with("manifest_staged_e") && trimmed.ends_with(".json")
@@ -34,13 +36,13 @@ fn is_staged_manifest(rel_path: &str) -> bool {
 /// Dual-replica [`CheckpointFs`] pairing a local primary with a secondary disk or object-store mirror.
 #[derive(Debug)]
 pub struct MirroredCheckpointFs {
-    primary: Arc<dyn CheckpointFs>,
-    mirror: Arc<dyn CheckpointFs>,
+    pub(crate) primary: Arc<dyn CheckpointFs>,
+    pub(crate) mirror: Arc<dyn CheckpointFs>,
     policy: MirrorErrorPolicy,
-    repairs_total: AtomicU64,
-    write_errors_total: AtomicU64,
-    mirror_lagging: AtomicBool,
-    mirror_gc_pending: AtomicBool,
+    pub(crate) repairs_total: AtomicU64,
+    pub(crate) write_errors_total: AtomicU64,
+    pub(crate) mirror_lagging: AtomicBool,
+    pub(crate) mirror_gc_pending: AtomicBool,
     mirror_gc_list_err: AtomicBool,
 }
 
@@ -83,35 +85,6 @@ impl MirroredCheckpointFs {
             self.repairs_total.fetch_add(1, Ordering::Relaxed);
         }
         self.mirror_gc_pending.store(true, Ordering::Release);
-    }
-
-    fn sync_pinned_to_mirror(&self, pinned: &[String], verify_existing: bool) -> io::Result<usize> {
-        let mut data_paths = Vec::with_capacity(pinned.len());
-        let mut manifest_paths = Vec::new();
-        for rel in pinned {
-            if is_commit_manifest(rel) || is_staged_manifest(rel) {
-                manifest_paths.push(rel.as_str());
-            } else {
-                data_paths.push(rel.as_str());
-            }
-        }
-        let mut synced = 0usize;
-        for rel in data_paths.into_iter().chain(manifest_paths) {
-            if !self.primary.exists(rel)? { continue; }
-            let bytes = self.primary.read(rel)?;
-            if verify_existing && self.mirror.read(rel).ok().as_deref() == Some(bytes.as_slice()) {
-                continue;
-            }
-            if let Err(e) = self.mirror.write_atomic(rel, &bytes) {
-                self.write_errors_total.fetch_add(1, Ordering::Relaxed);
-                self.mirror_lagging.store(true, Ordering::Release);
-                self.mirror_gc_pending.store(true, Ordering::Release);
-                return Err(e);
-            }
-            synced += 1;
-        }
-        self.mirror_lagging.store(false, Ordering::Release);
-        Ok(synced)
     }
 }
 
@@ -364,11 +337,32 @@ impl CheckpointFs for MirroredCheckpointFs {
 
     fn catchup_mirror(&self, pinned_rel_paths: &[String]) -> io::Result<usize> {
         if !self.mirror_lagging.load(Ordering::Acquire) { return Ok(0); }
-        self.sync_pinned_to_mirror(pinned_rel_paths, false)
+        self.sync_pinned_to_mirror(pinned_rel_paths, false, None)
+    }
+
+    fn catchup_mirror_verified(
+        &self,
+        pinned_rel_paths: &[String],
+        verify: &CheckpointFileVerifier<'_>,
+    ) -> io::Result<usize> {
+        if !self.mirror_lagging.load(Ordering::Acquire) { return Ok(0); }
+        self.sync_pinned_to_mirror(pinned_rel_paths, false, Some(verify))
     }
 
     fn ensure_mirror_has(&self, pinned_rel_paths: &[String]) -> io::Result<usize> {
-        self.sync_pinned_to_mirror(pinned_rel_paths, !self.mirror_lagging.load(Ordering::Acquire))
+        self.sync_pinned_to_mirror(pinned_rel_paths, !self.mirror_lagging.load(Ordering::Acquire), None)
+    }
+
+    fn ensure_mirror_has_verified(
+        &self,
+        pinned_rel_paths: &[String],
+        verify: &CheckpointFileVerifier<'_>,
+    ) -> io::Result<usize> {
+        self.sync_pinned_to_mirror(
+            pinned_rel_paths,
+            !self.mirror_lagging.load(Ordering::Acquire),
+            Some(verify),
+        )
     }
 
     fn begin_mirror_gc_sweep(&self) { self.mirror_gc_list_err.store(false, Ordering::Release); }
@@ -745,5 +739,69 @@ mod tests {
             .unwrap();
         assert_eq!(synced, 1, "only missing parquet file should be written to mirror");
         assert_eq!(m3.read("groups/g0_e2.parquet").unwrap(), b"GOOD_G2");
+    }
+
+    #[test]
+    fn r3_p0_1_verified_mirror_sync_refuses_corrupt_primary_and_preserves_healthy_mirror() {
+        let primary = Arc::new(ToggleFailFs::default());
+        let mirror = Arc::new(ToggleFailFs::default());
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::Warn,
+        );
+        let verify = |rel: &str, bytes: &[u8]| -> Result<(), String> {
+            match rel {
+                "groups/g0_e1.parquet" if bytes == b"GOOD_G0" => Ok(()),
+                "groups/g1_e2.parquet" if bytes == b"GOOD_G1" => Ok(()),
+                "manifest.json" if bytes == b"M2" => Ok(()),
+                _ => Err(format!("checksum mismatch for {rel}")),
+            }
+        };
+
+        // Seed healthy g0 on both replicas, then inject bit-rot on primary + make primary read-only.
+        fs.write_atomic("groups/g0_e1.parquet", b"GOOD_G0").unwrap();
+        primary.write_atomic("groups/g0_e1.parquet", b"BITROT_G0").unwrap();
+        primary.fail_writes.store(true, Ordering::Release);
+
+        // (a) ensure_mirror_has_verified on unwritable corrupt primary MUST fail and keep healthy mirror!
+        assert!(
+            fs.ensure_mirror_has_verified(&["groups/g0_e1.parquet".into()], &verify).is_err(),
+            "unwritable corrupt primary must return Err instead of overwriting healthy mirror"
+        );
+        assert!(fs.mirror_stats().mirror_lagging, "failed verified sync must set mirror_lagging=true");
+        assert_eq!(fs.mirror_stats().checkpoint_repairs_total, 0);
+        assert_eq!(mirror.read("groups/g0_e1.parquet").unwrap(), b"GOOD_G0");
+
+        // catchup_mirror_verified must likewise refuse unwritable corrupt primary.
+        assert!(fs.catchup_mirror_verified(&["groups/g0_e1.parquet".into()], &verify).is_err());
+        assert!(fs.mirror_stats().mirror_lagging);
+        assert_eq!(mirror.read("groups/g0_e1.parquet").unwrap(), b"GOOD_G0");
+
+        // (b) Writable corrupt primary with healthy mirror repairs primary without overwriting mirror,
+        // and syncs remaining valid files to clear mirror_lagging.
+        primary.fail_writes.store(false, Ordering::Release);
+        primary.write_atomic("groups/g1_e2.parquet", b"GOOD_G1").unwrap();
+        primary.write_atomic("manifest.json", b"M2").unwrap();
+        let synced = fs
+            .catchup_mirror_verified(
+                &["manifest.json".into(), "groups/g0_e1.parquet".into(), "groups/g1_e2.parquet".into()],
+                &verify,
+            )
+            .unwrap();
+        assert_eq!(synced, 2, "only g1_e2 and manifest.json should be written to mirror; g0 repaired primary");
+        assert!(!fs.mirror_stats().mirror_lagging);
+        assert_eq!(fs.mirror_stats().checkpoint_repairs_total, 1);
+        assert_eq!(primary.read("groups/g0_e1.parquet").unwrap(), b"GOOD_G0");
+        assert_eq!(mirror.read("groups/g0_e1.parquet").unwrap(), b"GOOD_G0");
+        assert_eq!(mirror.read("groups/g1_e2.parquet").unwrap(), b"GOOD_G1");
+        assert_eq!(mirror.read("manifest.json").unwrap(), b"M2");
+
+        // (c) Corrupt primary with missing mirror file MUST refuse to copy corrupt bytes to mirror!
+        primary.write_atomic("groups/g1_e2.parquet", b"CORRUPT_G1").unwrap();
+        mirror.remove("groups/g1_e2.parquet").unwrap();
+        assert!(fs.ensure_mirror_has_verified(&["groups/g1_e2.parquet".into()], &verify).is_err());
+        assert!(fs.mirror_stats().mirror_lagging);
+        assert!(!mirror.exists("groups/g1_e2.parquet").unwrap(), "corrupt primary must never populate mirror");
     }
 }

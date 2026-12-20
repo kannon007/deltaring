@@ -10,7 +10,7 @@ use deltaring_core::CoreError;
 use deltaring_state::CheckpointFs;
 
 use crate::checkpoint::CheckpointCoordinator;
-use crate::checkpoint_io::{read_verified_manifest, write_file_atomic};
+use crate::checkpoint_io::{read_verified_manifest, sync_manifest_to_mirror, write_file_atomic};
 use crate::checkpoint_manifest::{CheckpointManifest, OperatorStateSchema};
 use crate::executor::DeterministicRingRuntime;
 use crate::export::import_schema_from_parquet;
@@ -314,8 +314,9 @@ impl CheckpointCoordinator {
             .collect())
     }
 
-    /// Syncs all referenced data files (and optional staged manifest) to a lagging mirror BEFORE
-    /// `manifest.json` is written/renamed, preventing dangling mirror manifests on catchup.
+    /// Syncs all referenced data files (and optional staged/committed manifests) to a lagging mirror
+    /// BEFORE `manifest.json` or `manifest_staged_e*.json` is written/renamed, verifying every file
+    /// against its expected checksum/manifest metadata first.
     /// When `force_verify` is true on a mirrored FS, verifies and repairs missing/mismatched
     /// mirror files even if `mirror_lagging` is currently false (e.g. after restart).
     pub(crate) fn try_pre_publish_mirror_catchup(
@@ -324,6 +325,7 @@ impl CheckpointCoordinator {
         staged_rel: Option<&str>,
         mirror_errs_before: u64,
         force_verify: bool,
+        include_committed_manifest: bool,
     ) {
         let st = self.fs.mirror_stats();
         if st.mirror_write_errors_total > mirror_errs_before {
@@ -332,18 +334,14 @@ impl CheckpointCoordinator {
         if !st.mirror_lagging && !(force_verify && self.fs.is_mirrored()) {
             return;
         }
-        let mut pinned = BTreeSet::new();
-        pin_manifest_files(next_manifest, &mut pinned);
-        let mut paths: Vec<String> = pinned.into_iter().collect();
-        if let Some(rel) = staged_rel {
-            paths.push(rel.to_string());
-        }
-        let res = if st.mirror_lagging {
-            self.fs.catchup_mirror(&paths)
-        } else {
-            self.fs.ensure_mirror_has(&paths)
-        };
-        if let Err(e) = res {
+        let extra = include_committed_manifest.then_some(&self.manifest);
+        if let Err(e) = sync_manifest_to_mirror(
+            self.fs.as_ref(),
+            next_manifest,
+            staged_rel,
+            extra,
+            st.mirror_lagging,
+        ) {
             self.last_gc_error = Some(format!("pre-publish mirror catchup: {e}"));
         }
     }
@@ -355,11 +353,13 @@ impl CheckpointCoordinator {
         if !st.mirror_lagging || st.mirror_write_errors_total > mirror_errs_before {
             return;
         }
-        let mut pinned = BTreeSet::new();
-        pin_manifest_files(&self.manifest, &mut pinned);
-        let mut paths: Vec<String> = pinned.into_iter().collect();
-        paths.push("manifest.json".to_string());
-        if let Err(e) = self.fs.catchup_mirror(&paths) {
+        if let Err(e) = sync_manifest_to_mirror(
+            self.fs.as_ref(),
+            &self.manifest,
+            Some("manifest.json"),
+            None,
+            true,
+        ) {
             self.last_gc_error = Some(format!("mirror catchup: {e}"));
         }
     }

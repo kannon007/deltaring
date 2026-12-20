@@ -46,7 +46,7 @@ deltaring-connectors = { path = "crates/deltaring-connectors" }
 deltaring-gateway = { path = "crates/deltaring-gateway", default-features = false }
 
 # Unified Columnar & Mechanical Sympathy Stack (Single Locked Arrow 60.2 Version)
-arrow-array = { version = "60.2", default-features = false, features = ["ffi"] }
+arrow-array = { version = "60.2", default-features = false, features = ["ffi", "chrono-tz"] }
 arrow-buffer = { version = "60.2", default-features = false }
 arrow-cast = { version = "60.2", default-features = false }
 arrow-data = { version = "60.2", default-features = false, features = ["ffi"] }

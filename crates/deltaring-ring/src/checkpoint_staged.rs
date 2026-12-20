@@ -12,8 +12,8 @@ use crate::checkpoint::{
 };
 use crate::checkpoint_gc::archive_previous_manifest;
 use crate::checkpoint_io::{
-    read_verified_manifest, update_schema_history, update_skew_history, verify_file_checksum,
-    write_file_atomic,
+    read_verified_manifest, update_schema_history, update_skew_history, verify_epoch_files,
+    verify_file_checksum, write_file_atomic,
 };
 use crate::executor::DeterministicRingRuntime;
 
@@ -63,6 +63,7 @@ impl CheckpointCoordinator {
         source_cursor_bytes: Vec<u8>,
     ) -> Result<StagedRingEpoch, CoreError> {
         self.validate_commit_preconditions(runtime, epoch_id)?;
+        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
         let mut next_manifest = self.manifest.clone();
 
         let mut latest_by_group: BTreeMap<usize, &FrozenGroupSnapshot> = BTreeMap::new();
@@ -175,6 +176,7 @@ impl CheckpointCoordinator {
         let staged_path = self.checkpoint_dir.join(&staged_rel_path);
         let manifest_bytes = serde_json::to_vec_pretty(&next_manifest)
             .map_err(|e| CoreError::StateStore(format!("serialize staged manifest: {e}")))?;
+        self.try_pre_publish_mirror_catchup(&next_manifest, None, mirror_errs_before, false, true);
         write_file_atomic(self.fs.as_ref(), &staged_rel_path, &manifest_bytes)?;
 
         Ok(StagedRingEpoch {
@@ -207,6 +209,7 @@ impl CheckpointCoordinator {
             &staged.next_manifest,
             Some(&staged.staged_rel_path),
             mirror_errs_before,
+            false,
             false,
         );
         self.fs
@@ -303,6 +306,8 @@ impl CheckpointCoordinator {
                     )?;
                 }
             }
+            verify_epoch_files(self.fs.as_ref(), &staged_m.committed_epoch_files)?;
+            verify_epoch_files(self.fs.as_ref(), &staged_m.dlq_epoch_files)?;
             let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
             let was_lagging = self.fs.mirror_stats().mirror_lagging;
             self.try_pre_publish_mirror_catchup(
@@ -310,6 +315,7 @@ impl CheckpointCoordinator {
                 Some(&expected_rel),
                 mirror_errs_before,
                 true,
+                false,
             );
             self.fs
                 .rename(&expected_rel, "manifest.json")

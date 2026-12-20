@@ -60,6 +60,9 @@ pub fn normalize_checkpoint_rel_path(rel: &str) -> io::Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Integrity verifier callback `(rel_path, bytes) -> Result<(), String>` for verified mirror syncs.
+pub type CheckpointFileVerifier<'a> = dyn Fn(&str, &[u8]) -> Result<(), String> + 'a;
+
 /// Pluggable relative-path filesystem abstraction for ring & sync checkpoints (`S2` / `S3` DST).
 pub trait CheckpointFs: Send + Sync + fmt::Debug {
     fn exists(&self, rel_path: &str) -> io::Result<bool>;
@@ -115,11 +118,33 @@ pub trait CheckpointFs: Send + Sync + fmt::Debug {
         Ok(0)
     }
 
+    /// Re-syncs all `pinned_rel_paths` from primary to mirror when `mirror_lagging` is set,
+    /// validating every file via `verify(rel_path, bytes)` before writing to the mirror.
+    /// Returns the number of files successfully synced.
+    fn catchup_mirror_verified(
+        &self,
+        pinned_rel_paths: &[String],
+        _verify: &CheckpointFileVerifier<'_>,
+    ) -> io::Result<usize> {
+        self.catchup_mirror(pinned_rel_paths)
+    }
+
     /// Ensures every primary file in `pinned_rel_paths` exists identically on the mirror replica
     /// (syncing missing or mismatched files even when `mirror_lagging` is currently `false`).
     /// Returns the number of files written to the mirror.
     fn ensure_mirror_has(&self, _pinned_rel_paths: &[String]) -> io::Result<usize> {
         Ok(0)
+    }
+
+    /// Ensures every file in `pinned_rel_paths` exists identically on the mirror replica,
+    /// validating every file via `verify(rel_path, bytes)` before writing to the mirror.
+    /// Returns the number of files written to the mirror.
+    fn ensure_mirror_has_verified(
+        &self,
+        pinned_rel_paths: &[String],
+        _verify: &CheckpointFileVerifier<'_>,
+    ) -> io::Result<usize> {
+        self.ensure_mirror_has(pinned_rel_paths)
     }
 
     /// Signals the start of a full post-publish GC sweep so mirrored backends can verify listing completeness.

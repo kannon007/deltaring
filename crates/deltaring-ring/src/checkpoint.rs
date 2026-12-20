@@ -208,7 +208,7 @@ impl CheckpointCoordinator {
         next_manifest.checksum_u64 = next_manifest.compute_checksum()?;
 
         archive_previous_manifest(self.fs.as_ref(), &self.manifest, self.retain_checkpoints)?;
-        self.try_pre_publish_mirror_catchup(&next_manifest, None, mirror_errs_before, false);
+        self.try_pre_publish_mirror_catchup(&next_manifest, None, mirror_errs_before, false, false);
         let manifest_bytes = serde_json::to_vec_pretty(&next_manifest)
             .map_err(|e| CoreError::StateStore(format!("serialize manifest.json: {e}")))?;
         write_file_atomic(self.fs.as_ref(), "manifest.json", &manifest_bytes)?;

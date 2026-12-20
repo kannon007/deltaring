@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 
@@ -116,6 +117,108 @@ pub(crate) fn verify_epoch_files(
         let _ = verify_file_checksum(fs, &ef.parquet_file, ef.checksum_u64)?;
     }
     Ok(())
+}
+
+/// Integrity check specification for a pinned file during primary-to-mirror sync.
+#[derive(Clone, Copy, Debug)]
+enum PinnedVerifySpec {
+    DataChecksum(u64),
+    Manifest { expected_epoch: u64, expected_checksum: u64 },
+}
+
+fn collect_manifest_verify_specs(
+    manifest: &CheckpointManifest,
+    specs: &mut BTreeMap<String, PinnedVerifySpec>,
+) {
+    for meta in manifest.groups.iter().flatten() {
+        if !meta.parquet_file.is_empty() {
+            specs.insert(meta.parquet_file.clone(), PinnedVerifySpec::DataChecksum(meta.checksum_u64));
+        }
+    }
+    for meta in &manifest.committed_epoch_files {
+        if !meta.parquet_file.is_empty() {
+            specs.insert(meta.parquet_file.clone(), PinnedVerifySpec::DataChecksum(meta.checksum_u64));
+        }
+    }
+    for meta in &manifest.dlq_epoch_files {
+        if !meta.parquet_file.is_empty() {
+            specs.insert(meta.parquet_file.clone(), PinnedVerifySpec::DataChecksum(meta.checksum_u64));
+        }
+    }
+}
+
+fn verify_pinned_bytes(
+    specs: &BTreeMap<String, PinnedVerifySpec>,
+    rel_path: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let Some(&spec) = specs.get(rel_path) else {
+        return Err(format!("unregistered checkpoint path '{rel_path}'"));
+    };
+    match spec {
+        PinnedVerifySpec::DataChecksum(expected) => {
+            let actual = deterministic_hash64(bytes);
+            if actual != expected {
+                return Err(format!(
+                    "checksum mismatch for {rel_path}: stored={expected:#018x}, actual={actual:#018x}"
+                ));
+            }
+            Ok(())
+        }
+        PinnedVerifySpec::Manifest { expected_epoch, expected_checksum } => {
+            let m: CheckpointManifest =
+                serde_json::from_slice(bytes).map_err(|e| format!("parse {rel_path}: {e}"))?;
+            m.verify_checksum().map_err(|e| e.to_string())?;
+            if m.committed_epoch != expected_epoch || m.checksum_u64 != expected_checksum {
+                return Err(format!(
+                    "manifest mismatch for {rel_path}: expected epoch={expected_epoch} checksum={expected_checksum:#018x}, got epoch={} checksum={:#018x}",
+                    m.committed_epoch, m.checksum_u64
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Verifies every pinned data & manifest file before syncing from primary to mirror so primary
+/// bit-rot can never overwrite a healthy mirror replica.
+pub(crate) fn sync_manifest_to_mirror(
+    fs: &dyn CheckpointFs,
+    manifest: &CheckpointManifest,
+    manifest_rel: Option<&str>,
+    extra_committed: Option<&CheckpointManifest>,
+    only_if_lagging: bool,
+) -> std::io::Result<usize> {
+    let mut specs = BTreeMap::new();
+    if let Some(prev) = extra_committed {
+        if prev.committed_epoch > 0 {
+            collect_manifest_verify_specs(prev, &mut specs);
+            specs.insert(
+                "manifest.json".to_string(),
+                PinnedVerifySpec::Manifest {
+                    expected_epoch: prev.committed_epoch,
+                    expected_checksum: prev.checksum_u64,
+                },
+            );
+        }
+    }
+    collect_manifest_verify_specs(manifest, &mut specs);
+    if let Some(rel) = manifest_rel {
+        specs.insert(
+            rel.to_string(),
+            PinnedVerifySpec::Manifest {
+                expected_epoch: manifest.committed_epoch,
+                expected_checksum: manifest.checksum_u64,
+            },
+        );
+    }
+    let paths: Vec<String> = specs.keys().cloned().collect();
+    let verify = |rel: &str, bytes: &[u8]| verify_pinned_bytes(&specs, rel, bytes);
+    if only_if_lagging {
+        fs.catchup_mirror_verified(&paths, &verify)
+    } else {
+        fs.ensure_mirror_has_verified(&paths, &verify)
+    }
 }
 
 /// Verifies checksums of all persisted committed epoch Parquet files, appends any unpersisted

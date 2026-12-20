@@ -25,18 +25,21 @@ const SCALAR_TABLE_ID: &str = "__win_table_id";
 const SCALAR_SCHEMA_VER: &str = "__win_schema_ver";
 
 pub(crate) fn persist_window_envelope_meta(state: &mut VNodeState, env: &FrameEnvelope) {
-    let pid = i64::from(env.pipeline_id);
-    if state.get_scalar_i64(SCALAR_PIPELINE_ID) != Some(pid) {
-        state.set_scalar_i64(SCALAR_PIPELINE_ID, pid);
+    for (k, v) in [(SCALAR_PIPELINE_ID, env.pipeline_id), (SCALAR_TABLE_ID, env.table_id), (SCALAR_SCHEMA_VER, env.schema_ver)] {
+        if state.get_scalar_i64(k) != Some(i64::from(v)) { state.set_scalar_i64(k, i64::from(v)); }
     }
-    let tid = i64::from(env.table_id);
-    if state.get_scalar_i64(SCALAR_TABLE_ID) != Some(tid) {
-        state.set_scalar_i64(SCALAR_TABLE_ID, tid);
+}
+
+pub(crate) fn validate_key_schema_compat(persisted: &Schema, incoming: &Schema) -> Result<(), CoreError> {
+    let mismatch = persisted.fields().len() != incoming.fields().len()
+        || persisted.fields().iter().zip(incoming.fields().iter())
+            .any(|(prev, next)| prev.name() != next.name() || prev.data_type() != next.data_type());
+    if mismatch {
+        return Err(CoreError::SchemaConflict {
+            reason: format!("event_time_window key schema changed: persisted {:?} vs incoming {:?}", persisted.fields(), incoming.fields()),
+        });
     }
-    let sver = i64::from(env.schema_ver);
-    if state.get_scalar_i64(SCALAR_SCHEMA_VER) != Some(sver) {
-        state.set_scalar_i64(SCALAR_SCHEMA_VER, sver);
-    }
+    Ok(())
 }
 
 pub(crate) fn read_window_envelope_meta(state: &VNodeState) -> (u32, u32, u32) {

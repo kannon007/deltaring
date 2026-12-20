@@ -19,8 +19,8 @@ use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_quant::window_acc::{
     assign_windows, build_window_delta_batch, check_panes_finite, collect_flushed_windows,
-    persist_window_envelope_meta, read_window_envelope_meta, validate_window_config,
-    window_state_signature, WindowAggKind, WindowKind,
+    persist_window_envelope_meta, read_window_envelope_meta, validate_key_schema_compat,
+    validate_window_config, window_state_signature, WindowAggKind, WindowKind,
 };
 use crate::stdlib_quant::window_extremes::ExtremesCols;
 use crate::stdlib_sync::common::{
@@ -122,10 +122,16 @@ impl EventTimeWindowCartridge {
         Ok(self.open_cache.get_mut(&key).expect("open_cache entry"))
     }
 
-    fn persist_key_schema(&self, state: &mut VNodeState, key_schema: &SchemaRef) -> Result<(), CoreError> {
-        if state.get_meta_blob(META_KEY_SCHEMA).is_none() {
-            state.set_meta_blob(META_KEY_SCHEMA, Arc::from(encode_schema_json(key_schema)?));
+    fn validate_or_persist_key_schema(&self, state: &mut VNodeState, key_schema: &SchemaRef) -> Result<(), CoreError> {
+        let cached = self.open_cache.get(&(state.vnode_id, state.slot_id))
+            .filter(|c| c.tag == state.state_tag()).and_then(|c| c.key_schema.as_ref());
+        if let Some(prev) = cached {
+            return validate_key_schema_compat(prev, key_schema);
         }
+        if let Some(raw) = state.get_meta_blob(META_KEY_SCHEMA) {
+            return validate_key_schema_compat(decode_schema_json(raw)?.as_ref(), key_schema);
+        }
+        state.set_meta_blob(META_KEY_SCHEMA, Arc::from(encode_schema_json(key_schema)?));
         Ok(())
     }
 
@@ -247,7 +253,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
         let src_schema = batch.payload.schema();
         let key_indices = resolve_column_indices(&src_schema, &self.config.key_columns)?;
         let key_schema = batch.payload.project(&key_indices)?.schema();
-        self.persist_key_schema(state, &key_schema)?;
+        self.validate_or_persist_key_schema(state, &key_schema)?;
         persist_window_envelope_meta(state, &batch.envelope);
 
         let ts_arr = batch.col_i64_or_dlq(&self.config.timestamp_column)?;
@@ -269,8 +275,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
             let cache_key = (state.vnode_id, state.slot_id);
 
             let loop_res: Result<(), CoreError> = (|| {
-                let cached = self.ensure_cached_state(state, pre_tag, &w_end_col, &key_row_col)?;
-                cached.key_schema = Some(Arc::clone(&key_schema));
+                let _ = self.ensure_cached_state(state, pre_tag, &w_end_col, &key_row_col)?;
                 let mut batch_ext: BTreeMap<u32, Vec<(u64, i64)>> = BTreeMap::new();
 
                 for r in 0..rows {

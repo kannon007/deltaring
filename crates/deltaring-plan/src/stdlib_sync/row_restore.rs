@@ -14,7 +14,7 @@ use arrow_array::{
 };
 use arrow_buffer::ArrowNativeType;
 use arrow_cast::cast;
-use arrow_schema::{ArrowError, DataType, Field};
+use arrow_schema::{ArrowError, DataType, Field, Fields};
 use arrow_select::concat::concat;
 use deltaring_core::CoreError;
 
@@ -65,36 +65,7 @@ pub(crate) fn restore_decoded_column(
                 Ok(dict_col)
             }
         }
-        DataType::Struct(target_fields) => {
-            if col.data_type() == target_dt && !contains_dict(target_dt) {
-                return Ok(col);
-            }
-            let src = match col.as_any().downcast_ref::<StructArray>() {
-                Some(s) if s.num_columns() == target_fields.len() => col,
-                _ => cast(&col, &relax_dict_nullability(target_dt))?,
-            };
-            let s = src
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| type_err("expected StructArray after cast"))?;
-            if target_fields.is_empty() {
-                return Ok(Arc::new(StructArray::new_empty_fields(
-                    s.len(),
-                    s.nulls().cloned(),
-                )));
-            }
-            let children = s
-                .columns()
-                .iter()
-                .zip(target_fields.iter())
-                .map(|(child, cf)| restore_decoded_column(Arc::clone(child), cf))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(Arc::new(StructArray::try_new(
-                target_fields.clone(),
-                children,
-                s.nulls().cloned(),
-            )?))
-        }
+        DataType::Struct(target_fields) => restore_struct(col, target_dt, target_fields),
         DataType::List(item) => restore_generic_list::<i32>(col, target_dt, item),
         DataType::LargeList(item) => restore_generic_list::<i64>(col, target_dt, item),
         DataType::FixedSizeList(item, size) => restore_fixed_list(col, target_dt, item, *size),
@@ -129,6 +100,75 @@ fn relax_field(field: &Field) -> Field {
     let dt = relax_dict_nullability(field.data_type());
     let nullable = field.is_nullable() || matches!(dt, DataType::Dictionary(_, _));
     field.clone().with_data_type(dt).with_nullable(nullable)
+}
+
+fn restore_struct(
+    col: ArrayRef,
+    target_dt: &DataType,
+    target_fields: &Fields,
+) -> Result<ArrayRef, CoreError> {
+    if col.data_type() == target_dt && !contains_dict(target_dt) {
+        return Ok(col);
+    }
+    let src = if col.as_any().is::<StructArray>() {
+        col
+    } else {
+        cast(&col, &relax_dict_nullability(target_dt))?
+    };
+    let s = src
+        .as_any()
+        .downcast_ref::<StructArray>()
+        .ok_or_else(|| type_err("expected StructArray after cast"))?;
+    if target_fields.is_empty() {
+        return Ok(Arc::new(StructArray::new_empty_fields(
+            s.len(),
+            s.nulls().cloned(),
+        )));
+    }
+    let src_fields = s.fields();
+    let fields_match_order = src_fields.len() == target_fields.len()
+        && src_fields
+            .iter()
+            .zip(target_fields.iter())
+            .all(|(sf, tf)| sf.name() == tf.name());
+    let children = if fields_match_order {
+        s.columns()
+            .iter()
+            .zip(target_fields.iter())
+            .map(|(child, cf)| restore_decoded_column(Arc::clone(child), cf))
+            .collect::<Result<Vec<_>, _>>()?
+    } else if target_fields
+        .iter()
+        .all(|tf| src_fields.iter().any(|sf| sf.name() == tf.name()))
+    {
+        target_fields
+            .iter()
+            .map(|tf| {
+                let pos = src_fields
+                    .iter()
+                    .position(|sf| sf.name() == tf.name())
+                    .expect("target field present in source struct");
+                restore_decoded_column(Arc::clone(s.column(pos)), tf)
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else if s.num_columns() == target_fields.len() {
+        s.columns()
+            .iter()
+            .zip(target_fields.iter())
+            .map(|(child, cf)| restore_decoded_column(Arc::clone(child), cf))
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        return Err(CoreError::Arrow(ArrowError::CastError(format!(
+            "cannot restore Struct column with {} fields into {} target fields",
+            s.num_columns(),
+            target_fields.len()
+        ))));
+    };
+    Ok(Arc::new(StructArray::try_new(
+        target_fields.clone(),
+        children,
+        s.nulls().cloned(),
+    )?))
 }
 
 fn restore_generic_list<O: OffsetSizeTrait>(
@@ -175,11 +215,12 @@ fn restore_fixed_list(
         .downcast_ref::<FixedSizeListArray>()
         .ok_or_else(|| type_err("expected FixedSizeListArray after cast"))?;
     let values = restore_decoded_column(Arc::clone(list.values()), item)?;
-    Ok(Arc::new(FixedSizeListArray::try_new(
+    Ok(Arc::new(FixedSizeListArray::try_new_with_length(
         Arc::clone(item),
         size,
         values,
         list.nulls().cloned(),
+        list.len(),
     )?))
 }
 
@@ -497,5 +538,170 @@ mod tests {
         assert_eq!(fsl.values().null_count(), 0);
         assert!(fsl.is_valid(0) && fsl.is_null(1));
         RecordBatch::try_new(Arc::new(Schema::new(vec![target_fsl_field])), vec![restored_fsl]).unwrap();
+    }
+
+    #[test]
+    fn struct_reorder_drop_map_alias_and_size_zero_fixed_size_list() {
+        let dict_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8View));
+
+        // 1) Mixed-type Struct reorder: { a: Int64, b: Utf8View } -> { b: Utf8View, a: Int64 }
+        let src_mixed_fields = Fields::from(vec![
+            Arc::new(Field::new("a", DataType::Int64, false)),
+            Arc::new(Field::new("b", DataType::Utf8View, false)),
+        ]);
+        let dst_mixed_fields = Fields::from(vec![
+            Arc::new(Field::new("b", DataType::Utf8View, false)),
+            Arc::new(Field::new("a", DataType::Int64, false)),
+        ]);
+        let src_mixed = StructArray::try_new(
+            src_mixed_fields,
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+                Arc::new(StringViewArray::from(vec!["hello", "world"])),
+            ],
+            None,
+        )
+        .unwrap();
+        let restored_mixed = restore_decoded_column(
+            Arc::new(src_mixed),
+            &Field::new("s", DataType::Struct(dst_mixed_fields), false),
+        )
+        .unwrap();
+        let sa_m = restored_mixed.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(
+            sa_m.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+            "hello"
+        );
+        assert_eq!(
+            sa_m.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(),
+            &[10, 20]
+        );
+
+        // 2) Field drop + reorder with relaxed nullable Dictionary child -> non-nullable Dictionary child
+        let src_drop_fields = Fields::from(vec![
+            Arc::new(Field::new("drop_me", DataType::Utf8View, true)),
+            Arc::new(Field::new("d", DataType::Utf8View, true)),
+            Arc::new(Field::new("a", DataType::Int64, false)),
+        ]);
+        let dst_drop_fields = Fields::from(vec![
+            Arc::new(Field::new("a", DataType::Int64, false)),
+            Arc::new(Field::new("d", dict_dt.clone(), false)),
+        ]);
+        let src_drop = StructArray::try_new(
+            src_drop_fields,
+            vec![
+                Arc::new(StringViewArray::from(vec![Some("x"), None])) as ArrayRef,
+                Arc::new(StringViewArray::from(vec![Some("tag1"), None])),
+                Arc::new(Int64Array::from(vec![7, 8])),
+            ],
+            Some(NullBuffer::from(vec![true, false])),
+        )
+        .unwrap();
+        let restored_drop = restore_decoded_column(
+            Arc::new(src_drop),
+            &Field::new("sd", DataType::Struct(dst_drop_fields), true),
+        )
+        .unwrap();
+        let sa_d = restored_drop.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(sa_d.num_columns(), 2);
+        assert_eq!(sa_d.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 7);
+        assert_eq!(sa_d.column(1).data_type(), &dict_dt);
+        assert_eq!(sa_d.column(1).null_count(), 0);
+        assert!(sa_d.is_valid(0) && sa_d.is_null(1));
+
+        // 3) Map entry alias fallback (different entry field names, same arity 2)
+        let src_entries = StructArray::try_new(
+            Fields::from(vec![
+                Arc::new(Field::new("key", DataType::Utf8View, false)),
+                Arc::new(Field::new("value", DataType::Int64, true)),
+            ]),
+            vec![
+                Arc::new(StringViewArray::from(vec!["k1"])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![Some(42)])),
+            ],
+            None,
+        )
+        .unwrap();
+        let dst_map_entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("k", DataType::Utf8View, false)),
+                Arc::new(Field::new("v", DataType::Int64, true)),
+            ])),
+            false,
+        ));
+        let src_map = arrow_array::MapArray::try_new(
+            Arc::new(Field::new("entries", src_entries.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 1].into()),
+            src_entries,
+            None,
+            false,
+        )
+        .unwrap();
+        let restored_map = restore_decoded_column(
+            Arc::new(src_map),
+            &Field::new("m", DataType::Map(dst_map_entries, false), false),
+        )
+        .unwrap();
+        let ma = restored_map.as_any().downcast_ref::<arrow_array::MapArray>().unwrap();
+        assert_eq!(ma.keys().as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "k1");
+        assert_eq!(ma.values().as_any().downcast_ref::<Int64Array>().unwrap().value(0), 42);
+
+        // 4) Unmatched field addition returns Err rather than silent partial zip
+        let err_target = Field::new(
+            "bad",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("a", DataType::Int64, false)),
+                Arc::new(Field::new("b", DataType::Utf8View, false)),
+                Arc::new(Field::new("missing", DataType::Int64, true)),
+            ])),
+            false,
+        );
+        assert!(restore_decoded_column(restored_mixed, &err_target).is_err());
+
+        // 5) Degenerate size == 0 non-null FixedSizeList preserves list.len() == 3!
+        let src_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("a", DataType::Int64, false)),
+                Arc::new(Field::new("b", DataType::Int64, false)),
+            ])),
+            false,
+        ));
+        let dst_item = Arc::new(Field::new(
+            "item",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("b", DataType::Int64, false)),
+                Arc::new(Field::new("a", DataType::Int64, false)),
+            ])),
+            false,
+        ));
+        let src_zero_vals = StructArray::try_new(
+            match src_item.data_type() {
+                DataType::Struct(fs) => fs.clone(),
+                _ => unreachable!(),
+            },
+            vec![
+                Arc::new(Int64Array::from(Vec::<i64>::new())) as ArrayRef,
+                Arc::new(Int64Array::from(Vec::<i64>::new())),
+            ],
+            None,
+        )
+        .unwrap();
+        let fsl_zero = FixedSizeListArray::try_new_with_length(
+            src_item,
+            0,
+            Arc::new(src_zero_vals),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(fsl_zero.len(), 3);
+        let restored_zero = restore_decoded_column(
+            Arc::new(fsl_zero),
+            &Field::new("z", DataType::FixedSizeList(dst_item, 0), false),
+        )
+        .unwrap();
+        assert_eq!(restored_zero.len(), 3, "size==0 non-null FixedSizeList must preserve len()");
     }
 }

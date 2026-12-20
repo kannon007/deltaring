@@ -272,7 +272,7 @@ impl CheckpointCoordinator {
                 self.recover_and_catch_up(runtime, |_from, _to| Ok(Vec::<DeltaBatch>::new()))?;
             let was_lagging = self.fs.mirror_stats().mirror_lagging;
             self.maybe_catchup_lagging_mirror(mirror_errs_before);
-            if was_lagging && !self.fs.mirror_stats().mirror_lagging {
+            if (was_lagging || self.fs.is_mirrored()) && !self.fs.mirror_stats().mirror_lagging {
                 let _ = remove_staged_rels(self.fs.as_ref(), &all_staged);
                 self.finalize_post_publish_gc();
             }

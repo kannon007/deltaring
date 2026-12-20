@@ -59,7 +59,7 @@ impl MirroredCheckpointFs {
             repairs_total: AtomicU64::new(0),
             write_errors_total: AtomicU64::new(0),
             mirror_lagging: AtomicBool::new(false),
-            mirror_gc_pending: AtomicBool::new(false),
+            mirror_gc_pending: AtomicBool::new(true),
             mirror_gc_list_err: AtomicBool::new(false),
         }
     }
@@ -803,5 +803,58 @@ mod tests {
         assert!(fs.ensure_mirror_has_verified(&["groups/g1_e2.parquet".into()], &verify).is_err());
         assert!(fs.mirror_stats().mirror_lagging);
         assert!(!mirror.exists("groups/g1_e2.parquet").unwrap(), "corrupt primary must never populate mirror");
+    }
+
+    #[test]
+    fn r4_p1_2_fresh_mirrored_fs_merges_mirror_listings_until_first_clean_gc_sweep() {
+        let primary = Arc::new(ToggleFailFs::default());
+        let mirror = Arc::new(ToggleFailFs::default());
+
+        // Seed identical manifest.json on both replicas + mirror-only aborted staged manifest & orphan.
+        primary.write_atomic("manifest.json", b"1").unwrap();
+        mirror.write_atomic("manifest.json", b"1").unwrap();
+        mirror.write_atomic("manifest_staged_e2.json", b"2").unwrap();
+        primary.write_atomic("groups/g0_e1.parquet", b"G1").unwrap();
+        mirror.write_atomic("groups/g0_e1.parquet", b"G1").unwrap();
+        mirror.write_atomic("groups/g0_e0_orphan.parquet", b"ORPHAN").unwrap();
+
+        // Fresh MirroredCheckpointFs (simulating process restart) sees equal rank (mirror_lagging=false)
+        // yet MUST initialize mirror_gc_pending=true so list_dir merges mirror-only entries on non-empty primary!
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::Warn,
+        );
+        let parse_rank = |b: &[u8]| {
+            std::str::from_utf8(b).map_err(|e| e.to_string())?.parse::<u64>().map_err(|e| e.to_string())
+        };
+        assert_eq!(fs.read_latest_verified("manifest.json", &parse_rank).unwrap(), b"1");
+        assert!(!fs.mirror_stats().mirror_lagging);
+
+        let root_listed = fs.list_dir("").unwrap();
+        assert!(
+            root_listed.iter().any(|k| k == "manifest_staged_e2.json"),
+            "fresh MirroredCheckpointFs must discover mirror-only staged manifest on equal-epoch restart: {root_listed:?}"
+        );
+        let groups_listed = fs.list_dir("groups").unwrap();
+        assert!(
+            groups_listed.iter().any(|k| k == "groups/g0_e0_orphan.parquet"),
+            "fresh MirroredCheckpointFs must discover mirror-only orphan before first clean sweep: {groups_listed:?}"
+        );
+
+        // Clean sweep removes orphans and clears mirror_gc_pending to restore steady-state short-circuit.
+        fs.begin_mirror_gc_sweep();
+        fs.remove("manifest_staged_e2.json").unwrap();
+        fs.remove("groups/g0_e0_orphan.parquet").unwrap();
+        fs.finish_mirror_gc_sweep(true);
+        assert!(!mirror.exists("manifest_staged_e2.json").unwrap());
+        assert!(!mirror.exists("groups/g0_e0_orphan.parquet").unwrap());
+
+        mirror.write_atomic("groups/steady_state_probe.parquet", b"P").unwrap();
+        let fast_listed = fs.list_dir("groups").unwrap();
+        assert!(
+            !fast_listed.iter().any(|k| k == "groups/steady_state_probe.parquet"),
+            "after first clean sweep, steady-state list_dir must short-circuit on non-empty primary"
+        );
     }
 }

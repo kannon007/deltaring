@@ -5,7 +5,6 @@
 //! narrowing/truncation) and records `CastOrNumericOverflow` / `NonFiniteFloat` per branch in
 //! [`FaultSet`] whenever casting a non-null value yields `NULL` or a non-finite float.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::types::Float16Type;
@@ -79,19 +78,23 @@ fn widen_field(fa: &Field, fb: &Field) -> FieldRef {
 }
 
 fn widen_struct_fields(fs1: &Fields, fs2: &Fields) -> Option<Fields> {
-    if fs1.len() != fs2.len() { return None; }
-    if fs1.iter().zip(fs2.iter()).all(|(x, y)| x.name() == y.name()) {
+    if fs1.len() == fs2.len() && fs1.iter().zip(fs2.iter()).all(|(x, y)| x.name() == y.name()) {
         return Some(fs1.iter().zip(fs2.iter()).map(|(x, y)| widen_field(x, y)).collect());
     }
-    let mut by_name = HashMap::with_capacity(fs2.len());
-    for f in fs2.iter() {
-        if by_name.insert(f.name().as_str(), f).is_some() { return None; }
+    if fs1.iter().all(|f1| fs2.iter().any(|f2| f2.name() == f1.name())) {
+        return Some(
+            fs1.iter()
+                .map(|f1| {
+                    let f2 = fs2.iter().find(|f2| f2.name() == f1.name()).expect("checked above");
+                    widen_field(f1, f2)
+                })
+                .collect(),
+        );
     }
-    let mut out = Vec::with_capacity(fs1.len());
-    for f1 in fs1.iter() {
-        out.push(widen_field(f1, by_name.remove(f1.name().as_str())?));
+    if fs2.len() >= fs1.len() {
+        return Some(fs1.iter().zip(fs2.iter()).map(|(x, y)| widen_field(x, y)).collect());
     }
-    Some(out.into())
+    None
 }
 
 /// Computes the widened common supertype of two Arrow data types.
@@ -545,7 +548,7 @@ mod tests {
         assert_eq!(u2.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 42);
         assert!(u2.column(1).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
 
-        // Duplicate field names in different order fall back safely without panicking.
+        // Duplicate field names match arrow-cast's by-name path (first matching field in RHS).
         let dup1 = DataType::Struct(
             vec![
                 Arc::new(Field::new("a", DataType::Int32, false)),
@@ -560,7 +563,254 @@ mod tests {
             ]
             .into(),
         );
-        assert_eq!(widen_two_types(&dup1, &dup2), dup1);
+        let expected_dup = DataType::Struct(
+            vec![
+                Arc::new(Field::new("a", DataType::Int64, true)),
+                Arc::new(Field::new("a", DataType::Int64, false)),
+            ]
+            .into(),
+        );
+        assert_eq!(widen_two_types(&dup1, &dup2), expected_dup);
+    }
+
+    #[test]
+    fn r4_p1_1_struct_widening_matches_arrow_cast_three_way_dispatch() {
+        use arrow_array::{Int32Array, Int64Array, StringArray};
+        use arrow_buffer::OffsetBuffer;
+
+        let big = 5_000_000_000_i64;
+        let batch = dummy_batch(3);
+
+        // (a) Same field count, differing names -> positional fallback widens Int32+Int64 & nullability.
+        let diff1_f: Fields = vec![
+            Arc::new(Field::new("x", DataType::Int32, false)),
+            Arc::new(Field::new("y", DataType::Int64, false)),
+        ]
+        .into();
+        let diff2_f: Fields = vec![
+            Arc::new(Field::new("a", DataType::Int64, true)),
+            Arc::new(Field::new("b", DataType::Utf8, false)),
+        ]
+        .into();
+        let diff1: ArrayRef = Arc::new(StructArray::new(
+            diff1_f,
+            vec![
+                Arc::new(Int32Array::from(vec![1i32, 2, 3])),
+                Arc::new(Int64Array::from(vec![10i64, 20, 30])),
+            ],
+            None,
+        ));
+        let diff2: ArrayRef = Arc::new(StructArray::new(
+            diff2_f,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(big), None, Some(7)])),
+                Arc::new(StringArray::from(vec!["42", "99", "bad"])),
+            ],
+            None,
+        ));
+        let mut f_diff = vec![FaultSet::new(), FaultSet::new()];
+        let u_diff = unify_branch_arrays(vec![diff1, diff2], &mut f_diff, &batch).unwrap();
+        assert!(f_diff[0].is_empty());
+        assert!(!f_diff[1].has_fault(0), "big i64 must widen without fault");
+        assert!(!f_diff[1].has_fault(1), "valid NULL in RHS must NOT fault");
+        assert_eq!(f_diff[1].get(2), Some(DlqErrorCode::CastOrNumericOverflow));
+        let st_d = u_diff[1].as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(st_d.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+        assert!(st_d.column(0).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
+        assert_eq!(st_d.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 42);
+        assert!(st_d.column(1).as_any().downcast_ref::<Int64Array>().unwrap().is_null(2));
+
+        // (b) Subset-name struct (fs1 names subset of wider fs2) -> by-name match.
+        let sub1_f: Fields = vec![Arc::new(Field::new("a", DataType::Int32, false))].into();
+        let sub2_f: Fields = vec![
+            Arc::new(Field::new("b", DataType::Utf8, false)),
+            Arc::new(Field::new("a", DataType::Int64, true)),
+        ]
+        .into();
+        let sub1: ArrayRef = Arc::new(StructArray::new(
+            sub1_f.clone(),
+            vec![Arc::new(Int32Array::from(vec![1i32, 2, 3]))],
+            None,
+        ));
+        let sub2: ArrayRef = Arc::new(StructArray::new(
+            sub2_f,
+            vec![
+                Arc::new(StringArray::from(vec!["ignored", "also_ignored", "x"])),
+                Arc::new(Int64Array::from(vec![Some(big), None, Some(11)])),
+            ],
+            None,
+        ));
+        let mut f_sub = vec![FaultSet::new(), FaultSet::new()];
+        let u_sub = unify_branch_arrays(vec![Arc::clone(&sub1), sub2], &mut f_sub, &batch).unwrap();
+        assert!(f_sub[0].is_empty() && f_sub[1].is_empty());
+        let st_s = u_sub[1].as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(st_s.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+        assert!(st_s.column(0).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
+
+        // Subset-name with unparseable string in matched field -> 1-bit DLQ (no batch-killing Err).
+        let sub2_str_f: Fields = vec![
+            Arc::new(Field::new("b", DataType::Int64, false)),
+            Arc::new(Field::new("a", DataType::Utf8, false)),
+        ]
+        .into();
+        let sub2_str: ArrayRef = Arc::new(StructArray::new(
+            sub2_str_f,
+            vec![
+                Arc::new(Int64Array::from(vec![1i64, 2, 3])),
+                Arc::new(StringArray::from(vec!["12", "bad", "34"])),
+            ],
+            None,
+        ));
+        let mut f_sub_str = vec![FaultSet::new(), FaultSet::new()];
+        let u_sub_str = unify_branch_arrays(vec![sub1, sub2_str], &mut f_sub_str, &batch).unwrap();
+        assert!(f_sub_str[0].is_empty());
+        assert!(!f_sub_str[1].has_fault(0) && !f_sub_str[1].has_fault(2));
+        assert_eq!(f_sub_str[1].get(1), Some(DlqErrorCode::CastOrNumericOverflow));
+        assert!(u_sub_str[1].as_any().downcast_ref::<StructArray>().unwrap().column(0).is_null(1));
+
+        // (c) Wider RHS with differing names -> positional fallback (fs2.len() >= fs1.len()).
+        let wide1_f: Fields = vec![Arc::new(Field::new("x", DataType::Int32, false))].into();
+        let wide2_f: Fields = vec![
+            Arc::new(Field::new("p", DataType::Int64, true)),
+            Arc::new(Field::new("q", DataType::Utf8, false)),
+        ]
+        .into();
+        let wide1: ArrayRef = Arc::new(StructArray::new(
+            wide1_f.clone(),
+            vec![Arc::new(Int32Array::from(vec![1i32, 2, 3]))],
+            None,
+        ));
+        let wide2: ArrayRef = Arc::new(StructArray::new(
+            wide2_f,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(big), None, Some(5)])),
+                Arc::new(StringArray::from(vec!["extra", "extra2", "extra3"])),
+            ],
+            None,
+        ));
+        let mut f_wide = vec![FaultSet::new(), FaultSet::new()];
+        let u_wide = unify_branch_arrays(vec![Arc::clone(&wide1), wide2], &mut f_wide, &batch).unwrap();
+        assert!(f_wide[0].is_empty() && f_wide[1].is_empty());
+        let st_w = u_wide[1].as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(st_w.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+        assert!(st_w.column(0).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
+
+        // Wider RHS positional fallback with unparseable string in slot 0 -> 1-bit DLQ.
+        let wide2_bad_f: Fields = vec![
+            Arc::new(Field::new("p", DataType::Utf8, false)),
+            Arc::new(Field::new("q", DataType::Int64, false)),
+        ]
+        .into();
+        let wide2_bad: ArrayRef = Arc::new(StructArray::new(
+            wide2_bad_f,
+            vec![
+                Arc::new(StringArray::from(vec!["7", "bad", "9"])),
+                Arc::new(Int64Array::from(vec![1i64, 2, 3])),
+            ],
+            None,
+        ));
+        let mut f_wb = vec![FaultSet::new(), FaultSet::new()];
+        let _ = unify_branch_arrays(vec![wide1, wide2_bad], &mut f_wb, &batch).unwrap();
+        assert!(!f_wb[1].has_fault(0) && !f_wb[1].has_fault(2));
+        assert_eq!(f_wb[1].get(1), Some(DlqErrorCode::CastOrNumericOverflow));
+
+        // (d) Duplicate field names in LHS matched against RHS by name (first match), with big i64, NULL, & "bad".
+        let dup_l_f: Fields = vec![
+            Arc::new(Field::new("a", DataType::Int32, false)),
+            Arc::new(Field::new("a", DataType::Int64, false)),
+        ]
+        .into();
+        let dup_r_f: Fields = vec![
+            Arc::new(Field::new("b", DataType::Int32, false)),
+            Arc::new(Field::new("a", DataType::Int64, true)),
+        ]
+        .into();
+        let dup_l: ArrayRef = Arc::new(StructArray::new(
+            dup_l_f.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1i32, 2, 3])),
+                Arc::new(Int64Array::from(vec![10i64, 20, 30])),
+            ],
+            None,
+        ));
+        let dup_r: ArrayRef = Arc::new(StructArray::new(
+            dup_r_f,
+            vec![
+                Arc::new(Int32Array::from(vec![9i32, 8, 7])),
+                Arc::new(Int64Array::from(vec![Some(big), None, Some(44)])),
+            ],
+            None,
+        ));
+        let mut f_dup = vec![FaultSet::new(), FaultSet::new()];
+        let u_dup = unify_branch_arrays(vec![Arc::clone(&dup_l), dup_r], &mut f_dup, &batch).unwrap();
+        assert!(f_dup[0].is_empty() && f_dup[1].is_empty());
+        let st_dup = u_dup[1].as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(st_dup.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+        assert!(st_dup.column(0).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
+        assert_eq!(st_dup.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+        assert!(st_dup.column(1).as_any().downcast_ref::<Int64Array>().unwrap().is_null(1));
+
+        let dup_r_str_f: Fields = vec![
+            Arc::new(Field::new("b", DataType::Int32, false)),
+            Arc::new(Field::new("a", DataType::Utf8, false)),
+        ]
+        .into();
+        let dup_r_str: ArrayRef = Arc::new(StructArray::new(
+            dup_r_str_f,
+            vec![
+                Arc::new(Int32Array::from(vec![1i32, 2, 3])),
+                Arc::new(StringArray::from(vec!["55", "bad", "77"])),
+            ],
+            None,
+        ));
+        let mut f_dup_str = vec![FaultSet::new(), FaultSet::new()];
+        let _ = unify_branch_arrays(vec![dup_l, dup_r_str], &mut f_dup_str, &batch).unwrap();
+        assert!(!f_dup_str[1].has_fault(0) && !f_dup_str[1].has_fault(2));
+        assert_eq!(f_dup_str[1].get(1), Some(DlqErrorCode::CastOrNumericOverflow));
+
+        // (e) Nested inside List<Struct>: differing names widen losslessly without Err.
+        let ns1_f: Fields = vec![Arc::new(Field::new("x", DataType::Int32, false))].into();
+        let ns2_f: Fields = vec![Arc::new(Field::new("a", DataType::Int64, false))].into();
+        let ns1 = Arc::new(StructArray::new(
+            ns1_f.clone(),
+            vec![Arc::new(Int32Array::from(vec![1i32, 2, 3]))],
+            None,
+        ));
+        let ns2 = Arc::new(StructArray::new(
+            ns2_f.clone(),
+            vec![Arc::new(Int64Array::from(vec![big, 20, 30]))],
+            None,
+        ));
+        let offsets = OffsetBuffer::new(vec![0i32, 1, 2, 3].into());
+        let l1: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Struct(ns1_f), false)),
+            offsets.clone(),
+            ns1,
+            None,
+        ));
+        let l2: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Struct(ns2_f), false)),
+            offsets,
+            ns2,
+            None,
+        ));
+        let mut f_list = vec![FaultSet::new(), FaultSet::new()];
+        let u_list = unify_branch_arrays(vec![l1, l2], &mut f_list, &batch).unwrap();
+        assert!(f_list[0].is_empty() && f_list[1].is_empty());
+        let la2 = u_list[1].as_any().downcast_ref::<ListArray>().unwrap();
+        let inner = la2.values().as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(inner.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), big);
+
+        // (f) Narrower RHS with missing name falls back to LHS (None branch in widen_struct_fields).
+        let lhs_wide = DataType::Struct(
+            vec![
+                Arc::new(Field::new("a", DataType::Int32, false)),
+                Arc::new(Field::new("b", DataType::Int32, false)),
+            ]
+            .into(),
+        );
+        let rhs_narrow = DataType::Struct(vec![Arc::new(Field::new("a", DataType::Int64, false))].into());
+        assert_eq!(widen_two_types(&lhs_wide, &rhs_narrow), lhs_wide);
     }
 
     #[test]

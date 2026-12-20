@@ -3,7 +3,7 @@
 //! Speaks [`deltaring_connector::SidecarControlReq`] / [`deltaring_connector::SidecarControlResp`]
 //! + zero-copy Arrow IPC [`deltaring_connector::SidecarFrame::Batch`] over any `Read`/`Write` pair.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use arrow_schema::SchemaRef;
@@ -11,19 +11,16 @@ use deltaring_connector::{
     apply_evolutions_to_schema, ConnectorError, OpaqueCursor, RowKind, SidecarCdcWire,
     SidecarControlReq, SidecarControlResp, SidecarFrame, SidecarFrameReader, SidecarFrameWriter,
     SidecarTableSpecWire, SidecarWriteKind, TableId, TableSchemaPlan, TableSpec, WriteMode,
-    OVERFLOW_JSON_COLUMN,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Map;
 
 use super::backend::{MongoChangeOp, MongoCollectionBackend};
-use super::bulk_write::{
-    batch_to_mongo_bulk_ops_filtered, MongoBulkOp, OVERFLOW_PARTIAL_SENTINEL,
-    OVERFLOW_UNSET_SENTINEL,
-};
+use super::bulk_write::{batch_to_mongo_bulk_ops_filtered, MongoBulkOp};
 use super::doc_normalizer::{
     canonical_id_to_json_value, decode_mongo_docs_to_batch, infer_mongo_arrow_schema,
 };
+use super::worker_cdc::decode_mongo_update_change;
 
 #[derive(Serialize, Deserialize)]
 struct MongoSplitBound {
@@ -184,51 +181,10 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                             }))
                         }
                         MongoChangeOp::Update { id, full_doc_json, updated_fields_json, removed_fields } => {
-                            let (doc_s, mask) = if let Some(full) = full_doc_json {
-                                (full, None)
-                            } else {
-                                let mut upd_map: Map<String, Value> =
-                                    serde_json::from_str(&updated_fields_json).unwrap_or_default();
-                                upd_map.insert("_id".into(), canonical_id_to_json_value(&id)?);
-                                let known: HashSet<&str> = schema
-                                    .fields()
-                                    .iter()
-                                    .map(|f| f.name().as_str())
-                                    .filter(|&n| n != "_id" && n != OVERFLOW_JSON_COLUMN)
-                                    .collect();
-                                let all_unsets: Vec<Value> = removed_fields
-                                    .iter()
-                                    .filter(|rf| rf.as_str() != "_id")
-                                    .map(|rf| Value::String(rf.clone()))
-                                    .collect();
-                                let has_ov_col = schema.column_with_name(OVERFLOW_JSON_COLUMN).is_some();
-                                let has_dyn_upd = upd_map.keys().any(|k| k != "_id" && !known.contains(k.as_str()));
-                                let any_overflow = has_ov_col && (has_dyn_upd || !all_unsets.is_empty());
-                                if any_overflow {
-                                    let mut ov_meta = Map::new();
-                                    ov_meta.insert(OVERFLOW_PARTIAL_SENTINEL.into(), Value::Bool(true));
-                                    if !all_unsets.is_empty() {
-                                        ov_meta.insert(OVERFLOW_UNSET_SENTINEL.into(), Value::Array(all_unsets));
-                                    }
-                                    upd_map.insert(OVERFLOW_JSON_COLUMN.into(), Value::Object(ov_meta));
-                                }
-                                let m: Vec<bool> = schema
-                                    .fields()
-                                    .iter()
-                                    .map(|f| {
-                                        f.name() == "_id"
-                                            || (f.name() == OVERFLOW_JSON_COLUMN && any_overflow)
-                                            || upd_map.contains_key(f.name())
-                                            || removed_fields.iter().any(|rf| rf == f.name())
-                                    })
-                                    .collect();
-                                (
-                                    serde_json::to_string(&upd_map)
-                                        .map_err(|e| ConnectorError::Protocol(e.to_string()))?,
-                                    Some(m),
-                                )
-                            };
-                            trailing_batches.push(decode_mongo_docs_to_batch(&schema, &[doc_s], Some(vec![1]), seq_ep)?);
+                            let (qb, mask) = decode_mongo_update_change(
+                                &schema, &id, full_doc_json, &updated_fields_json, &removed_fields, seq_ep,
+                            )?;
+                            trailing_batches.push(qb);
                             Ok(SidecarControlResp::Cdc(SidecarCdcWire::Data {
                                 xid: None, table: ch.collection, cursor: cur,
                                 row_kinds: Some(vec![RowKind::UpdateAfter as u8]), changed_cols_mask: mask,
@@ -489,5 +445,86 @@ mod tests {
         assert!(matches!(resps[8], SidecarControlResp::Committed { physical_rows_written: 1, skipped_duplicate: false, .. }), "c2 must not collide with c1");
         assert_eq!(be.inner.collection_docs(&c1).unwrap().len(), 1);
         assert_eq!(be.inner.collection_docs(&c2).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn partial_update_lookup_false_preserves_polymorphic_spill_on_known_typed_column() {
+        use crate::mongodb::bulk_write::OVERFLOW_PARTIAL_SENTINEL;
+        use arrow_array::Array;
+        use deltaring_connector::OVERFLOW_JSON_COLUMN;
+
+        // ControlledFlatten + full_document_update_lookup = false:
+        // Initial document infers schema [_id: Utf8View, score: Int64, _overflow_json: Utf8View(Json)].
+        let mut be = InMemoryMongoBackend::new(MongoSchemaMode::default(), false);
+        let coll = TableId::new("app", "scores");
+        be.insert_json_doc(&coll, r#"{"_id":"d1","score":100}"#).unwrap();
+        let fence_tok = be.latest_resume_token().unwrap();
+        // 1) Polymorphic partial update on known Int64 column `score` -> "N/A"
+        be.update_doc(&coll, "d1", r#"{"score":"N/A"}"#, Vec::new()).unwrap();
+        // 2) Normal typed partial update on known Int64 column `score` -> 42
+        be.update_doc(&coll, "d1", r#"{"score":42}"#, Vec::new()).unwrap();
+
+        let mut req_buf = Vec::new();
+        let mut fw = SidecarFrameWriter::new(&mut req_buf);
+        let push_ctrl = |fw: &mut SidecarFrameWriter<&mut Vec<u8>>, r: SidecarControlReq| {
+            fw.write_control(&serde_json::to_vec(&r).unwrap()).unwrap();
+        };
+        push_ctrl(&mut fw, SidecarControlReq::TableSpec { table: coll.clone() });
+        push_ctrl(&mut fw, SidecarControlReq::NextCdcEvent { after_cursor: Some(OpaqueCursor::from_u64(fence_tok)) });
+        push_ctrl(&mut fw, SidecarControlReq::NextCdcEvent { after_cursor: None });
+
+        let mut resp_buf = Vec::new();
+        serve_mongo_sidecar_loop(&mut be, Cursor::new(req_buf), &mut resp_buf).unwrap();
+
+        let mut fr = SidecarFrameReader::new(Cursor::new(resp_buf));
+        let SidecarFrame::Control(spec_b) = fr.read_frame().unwrap().unwrap() else { panic!("spec ctrl"); };
+        assert!(matches!(serde_json::from_slice::<SidecarControlResp>(&spec_b).unwrap(), SidecarControlResp::Spec(Some(_))));
+
+        // Event 1: polymorphic update {"score": "N/A"}
+        let SidecarFrame::Control(c1_b) = fr.read_frame().unwrap().unwrap() else { panic!("cdc1 ctrl"); };
+        let SidecarControlResp::Cdc(SidecarCdcWire::Data { changed_cols_mask: Some(mask1), .. }) =
+            serde_json::from_slice::<SidecarControlResp>(&c1_b).unwrap()
+        else { panic!("expected Cdc Data with mask"); };
+        let SidecarFrame::Batch(qb1) = fr.read_frame().unwrap().unwrap() else { panic!("cdc1 batch"); };
+
+        let ov_idx = qb1.payload.schema().index_of(OVERFLOW_JSON_COLUMN).unwrap();
+        assert_eq!(qb1.payload.schema().field_with_name("score").unwrap().data_type(), &DataType::Int64);
+        assert!(mask1[ov_idx], "_overflow_json mask bit MUST be true on polymorphic spill");
+        assert!(qb1.payload.column_by_name("score").unwrap().is_null(0));
+        let ov_col = qb1.payload.column(ov_idx).as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert!(!ov_col.is_null(0));
+        let ov_json: serde_json::Value = serde_json::from_str(ov_col.value(0)).unwrap();
+        assert_eq!(ov_json[OVERFLOW_PARTIAL_SENTINEL], serde_json::json!(true));
+        assert_eq!(ov_json["score"], serde_json::json!("N/A"));
+
+        let ops1 = batch_to_mongo_bulk_ops_filtered(
+            &qb1.payload, &["_id".into()], false, Some(&mask1), qb1.dlq_mask.as_ref(),
+        ).unwrap();
+        assert_eq!(ops1.len(), 1);
+        match &ops1[0] {
+            MongoBulkOp::UpdateSet { id, set_fields, unset_fields } => {
+                assert_eq!(id, "d1");
+                assert_eq!(set_fields.get("score"), Some(&serde_json::json!("N/A")), "must NOT overwrite score with null");
+                assert!(unset_fields.is_empty());
+            }
+            other => panic!("expected UpdateSet (NOT ReplaceOne), got {other:?}"),
+        }
+
+        // Event 2: normal typed update {"score": 42} -> _overflow_json stays NULL and mask[ov_idx] == false!
+        let SidecarFrame::Control(c2_b) = fr.read_frame().unwrap().unwrap() else { panic!("cdc2 ctrl"); };
+        let SidecarControlResp::Cdc(SidecarCdcWire::Data { changed_cols_mask: Some(mask2), .. }) =
+            serde_json::from_slice::<SidecarControlResp>(&c2_b).unwrap()
+        else { panic!("expected Cdc Data 2"); };
+        let SidecarFrame::Batch(qb2) = fr.read_frame().unwrap().unwrap() else { panic!("cdc2 batch"); };
+        assert!(!mask2[ov_idx], "normal typed update must keep _overflow_json mask=false");
+        assert!(qb2.payload.column(ov_idx).is_null(0));
+        let ops2 = batch_to_mongo_bulk_ops_filtered(
+            &qb2.payload, &["_id".into()], false, Some(&mask2), qb2.dlq_mask.as_ref(),
+        ).unwrap();
+        assert!(matches!(
+            &ops2[0],
+            MongoBulkOp::UpdateSet { id, set_fields, unset_fields }
+                if id == "d1" && set_fields.get("score") == Some(&serde_json::json!(42)) && unset_fields.is_empty()
+        ));
     }
 }

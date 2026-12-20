@@ -41,8 +41,9 @@ use crate::runner::pipeline_runner::{
 };
 use crate::runner::reconcile::scan_table_buckets_and_checksums;
 use crate::runner::reconcile_fp_sync::{
-    clear_table_numeric_checksums, invalidate_table_fingerprint_state, is_prior_fingerprint_aligned,
-    sync_repaired_table_fingerprints,
+    build_pk_batch, clear_table_numeric_checksums, filter_checksums,
+    invalidate_table_fingerprint_state, is_prior_fingerprint_aligned, merge_checksum_scan_cols,
+    rebind_batch_to_sink_names, sync_repaired_table_fingerprints,
 };
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
@@ -126,14 +127,17 @@ pub(crate) fn repair_drifted_table(
     // 3. Post-repair verification scan across both sides (re-open sink reader so Iceberg/DB sees new commit!).
     let mut fresh_sink_reader =
         host.open_sink_as_batch_source(&spec.sink, target_tbl, &eff_spec.pk_columns, pipeline_id)?;
+    let post_src_scan_cols = merge_checksum_scan_cols(&spec.reconcile.checksum_columns, checksum_cols);
     let post_src = scan_table_buckets_and_checksums(
-        source, &src_native_spec.id, canon_spec, spec.limits.split_target_rows, vnode_count, checksum_cols, transform, None,
+        source, &src_native_spec.id, canon_spec, spec.limits.split_target_rows, vnode_count, &post_src_scan_cols, transform, None,
     )?;
     let post_dst = scan_table_buckets_and_checksums(
         &mut *fresh_sink_reader, target_tbl, canon_spec, spec.limits.split_target_rows, vnode_count, checksum_cols, None, None,
     )?;
     let post_drifted: Vec<u16> = post_src.buckets.iter().zip(post_dst.buckets.iter()).enumerate()
         .filter_map(|(i, (a, b))| (a != b).then_some(i as u16)).collect();
+    let persist_checksums = filter_checksums(&post_src.checksums, &spec.reconcile.checksum_columns);
+    let report_src_checksums = filter_checksums(&post_src.checksums, checksum_cols);
 
     // Keep persisted `fingerprints/t{ord}.bin`, `KeyTracked` Fjall PK hashes, and numeric checksums aligned.
     if post_drifted.is_empty() && spec.reconcile.track_fingerprints {
@@ -141,7 +145,7 @@ pub(crate) fn repair_drifted_table(
             src_coll.by_pk.iter().map(|(k, v)| (k.clone(), v.row_hash)).collect();
         sync_repaired_table_fingerprints(
             spec, ckpt_store, key_store, target_tbl, table_ord, vnode_count, prior_fp_aligned,
-            drifted_vnodes, &repaired_pk_hashes, &post_src.buckets, &post_src.checksums,
+            drifted_vnodes, &repaired_pk_hashes, &post_src.buckets, &persist_checksums,
         )?;
     } else if total_upserts + total_deletes > 0 {
         if spec.reconcile.track_fingerprints {
@@ -159,7 +163,7 @@ pub(crate) fn repair_drifted_table(
         used_indexed_fast_path: used_fast,
         post_repair_drifted_vnodes: post_drifted,
         post_repair_sink_rows: post_dst.row_count,
-        post_repair_source_checksums: post_src.checksums,
+        post_repair_source_checksums: report_src_checksums,
         post_repair_sink_checksums: post_dst.checksums,
     })
 }
@@ -196,16 +200,12 @@ fn run_key_tracked_fast_path(
                 let parser = conv.parser();
                 let rows: Vec<_> = raw_keys.iter().map(|b| parser.parse(b)).collect();
                 let arrays = conv.convert_rows(rows)?;
-                let fields: Vec<arrow_schema::Field> = canon_spec.pk_columns.iter().zip(arrays.iter())
-                    .map(|(name, arr)| arrow_schema::Field::new(name, arr.data_type().clone(), true))
-                    .collect();
-                let pk_batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)?;
+                let src_pk_batch = build_pk_batch(&src_native_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
+                let dst_pk_batch = build_pk_batch(&sink_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
                 let (Some(src_raw), Some(dst_fast)) = (
-                    source.read_rows_by_pks(src_native_spec, &pk_batch)?,
-                    sink_reader.read_rows_by_pks(sink_spec, &pk_batch)?,
-                ) else {
-                    break 'vnodes;
-                };
+                    source.read_rows_by_pks(src_native_spec, &src_pk_batch)?,
+                    sink_reader.read_rows_by_pks(sink_spec, &dst_pk_batch)?,
+                ) else { break 'vnodes; };
                 used_fast = true;
                 let src_eff = if let Some(tr) = transform.as_deref_mut() {
                     let cbs: Vec<_> = src_raw.into_iter().map(ChangelogBatch::from_deltaring).collect();
@@ -363,7 +363,7 @@ fn apply_bucket_delta(
     let schema: SchemaRef = normalize_schema_to_views(&canon_spec.schema);
     let mut cbs = Vec::new();
     if !delete_rows.is_empty() {
-        let rb = concat_batches(&schema, &delete_rows)?;
+        let rb = rebind_batch_to_sink_names(concat_batches(&schema, &delete_rows)?, sink_spec)?;
         let n = rb.num_rows();
         let mut env = FrameEnvelope::new_data(pipeline_id, cfg.table_ord, 0, 1, 0, 1, n as u32);
         env.flags |= frame_flags::KEY_ONLY_DELETES;
@@ -371,7 +371,7 @@ fn apply_bucket_delta(
         cbs.push(ChangelogBatch::from_deltaring(qb).with_row_kinds(ScalarBuffer::from(vec![RowKind::Delete as u8; n])));
     }
     if !upsert_rows.is_empty() {
-        let rb = concat_batches(&schema, &upsert_rows)?;
+        let rb = rebind_batch_to_sink_names(concat_batches(&schema, &upsert_rows)?, sink_spec)?;
         let n = rb.num_rows();
         let env = FrameEnvelope::new_data(pipeline_id, cfg.table_ord, 0, 1, 0, 1, n as u32);
         let qb = DeltaBatch::try_new(env, rb, None, None)?;

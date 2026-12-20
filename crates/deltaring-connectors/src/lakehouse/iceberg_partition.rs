@@ -5,6 +5,7 @@
 //! `truncate[W]`, `year`, `month`, `day`, and `hour` transforms, Hive-style partition directory
 //! paths, `PartitionFieldSummary` lower/upper bounds, and partitioned `r102` Avro OCF read/write.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use arrow_array::{
@@ -270,24 +271,12 @@ fn eval_murmur3(col: &dyn Array, row: usize) -> Result<i32, LakehouseError> {
 fn eval_truncate(col: &dyn Array, row: usize, w: i32) -> Result<PartitionValue, LakehouseError> {
     let wu = w as usize;
     Ok(match col.data_type() {
-        DataType::Int32 => {
-            let v = col.as_any().downcast_ref::<Int32Array>().unwrap().value(row);
-            PartitionValue::Int(v - v.rem_euclid(w))
-        }
-        DataType::Int64 => {
-            let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(row);
-            PartitionValue::Long(v - v.rem_euclid(i64::from(w)))
-        }
+        DataType::Int32 => { let v = col.as_any().downcast_ref::<Int32Array>().unwrap().value(row); PartitionValue::Int(v - v.rem_euclid(w)) }
+        DataType::Int64 => { let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(row); PartitionValue::Long(v - v.rem_euclid(i64::from(w))) }
         DataType::Utf8 => PartitionValue::String(col.as_any().downcast_ref::<StringArray>().unwrap().value(row).chars().take(wu).collect()),
         DataType::Utf8View => PartitionValue::String(col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).chars().take(wu).collect()),
-        DataType::Binary => {
-            let b = col.as_any().downcast_ref::<BinaryArray>().unwrap().value(row);
-            PartitionValue::Binary(b[..b.len().min(wu)].to_vec())
-        }
-        DataType::BinaryView => {
-            let b = col.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row);
-            PartitionValue::Binary(b[..b.len().min(wu)].to_vec())
-        }
+        DataType::Binary => { let b = col.as_any().downcast_ref::<BinaryArray>().unwrap().value(row); PartitionValue::Binary(b[..b.len().min(wu)].to_vec()) }
+        DataType::BinaryView => { let b = col.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row); PartitionValue::Binary(b[..b.len().min(wu)].to_vec()) }
         other => return Err(LakehouseError::InvalidInput(format!("unsupported truncate partition type {other:?}"))),
     })
 }
@@ -358,22 +347,43 @@ pub fn split_batch_by_partition(batch: &RecordBatch, fields: &[IcebergPartitionF
         .map(|(t, d, idxs)| Ok((t, d, take_record_batch(batch, &UInt32Array::from(idxs))?))).collect()
 }
 
+pub fn partition_tuples_equal(a: &[PartitionValue], b: &[PartitionValue]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+            (PartitionValue::Int(i), PartitionValue::Long(l))
+            | (PartitionValue::Long(l), PartitionValue::Int(i)) => i64::from(*i) == *l,
+            _ => x == y,
+        })
+}
+
+pub(crate) fn normalize_partition_tuple(pvals: &mut [PartitionValue], fields: &[IcebergPartitionField]) {
+    for (v, pf) in pvals.iter_mut().zip(fields) {
+        if pf.avro_type == "long" {
+            if let PartitionValue::Int(i) = *v { *v = PartitionValue::Long(i64::from(i)); }
+        }
+    }
+}
+
 pub fn compute_partition_summaries(tuples: &[Vec<PartitionValue>], fields: &[IcebergPartitionField]) -> Vec<PartitionFieldSummary> {
-    fields.iter().enumerate().map(|(i, _)| {
-        let (mut contains_null, mut min_v, mut max_v) = (false, None::<&PartitionValue>, None::<&PartitionValue>);
+    fields.iter().enumerate().map(|(i, pf)| {
+        let (mut contains_null, mut min_v, mut max_v) = (false, None::<Cow<'_, PartitionValue>>, None::<Cow<'_, PartitionValue>>);
         for t in tuples {
             match t.get(i) {
                 Some(PartitionValue::Null) | None => contains_null = true,
                 Some(v) => {
-                    if min_v.is_none_or(|m| v < m) { min_v = Some(v); }
-                    if max_v.is_none_or(|m| v > m) { max_v = Some(v); }
+                    let nv = match (pf.avro_type.as_str(), v) {
+                        ("long", PartitionValue::Int(x)) => Cow::Owned(PartitionValue::Long(i64::from(*x))),
+                        _ => Cow::Borrowed(v),
+                    };
+                    if min_v.as_ref().is_none_or(|m| *nv < **m) { min_v = Some(nv.clone()); }
+                    if max_v.as_ref().is_none_or(|m| *nv > **m) { max_v = Some(nv); }
                 }
             }
         }
         PartitionFieldSummary {
             contains_null, contains_nan: Some(false),
-            lower_bound: min_v.and_then(PartitionValue::to_bound_bytes),
-            upper_bound: max_v.and_then(PartitionValue::to_bound_bytes),
+            lower_bound: min_v.as_deref().and_then(PartitionValue::to_bound_bytes),
+            upper_bound: max_v.as_deref().and_then(PartitionValue::to_bound_bytes),
         }
     }).collect()
 }
@@ -484,5 +494,45 @@ mod tests {
         let pfs = parse_partition_fields_from_spec_with_schemas(&s2, &[s1, s0], &spec).unwrap();
         assert_eq!(pfs[0].avro_type, "long");
         assert_eq!(pfs[0].source_name, "tenant_id");
+    }
+
+    #[test]
+    fn int_to_long_partition_equality_and_8byte_summaries_handle_widening() {
+        assert!(partition_tuples_equal(&[PartitionValue::Int(7)], &[PartitionValue::Long(7)]));
+        assert!(partition_tuples_equal(&[PartitionValue::Long(-42)], &[PartitionValue::Int(-42)]));
+        assert!(!partition_tuples_equal(&[PartitionValue::Int(7)], &[PartitionValue::Long(8)]));
+        assert!(!partition_tuples_equal(&[PartitionValue::Int(7)], &[PartitionValue::Long(7), PartitionValue::Null]));
+        assert!(partition_tuples_equal(&[PartitionValue::Null], &[PartitionValue::Null]));
+
+        let long_field = vec![IcebergPartitionField {
+            source_id: 1, source_name: "tenant_id".into(), field_id: 1000,
+            name: "tenant_id".into(), transform: PartitionTransform::Identity, avro_type: "long".into(),
+        }];
+        // Derived enum Ord puts Int(1000) < Long(1); numeric normalization must yield min=Long(1), max=Long(1000) as 8-byte bounds!
+        let mixed = vec![
+            vec![PartitionValue::Int(1000)],
+            vec![PartitionValue::Long(1)],
+            vec![PartitionValue::Null],
+        ];
+        let sums = compute_partition_summaries(&mixed, &long_field);
+        assert_eq!(sums.len(), 1);
+        assert!(sums[0].contains_null);
+        assert_eq!(sums[0].lower_bound.as_deref(), Some(1i64.to_le_bytes().as_slice()));
+        assert_eq!(sums[0].upper_bound.as_deref(), Some(1000i64.to_le_bytes().as_slice()));
+
+        // All-Int tuples on a widened "long" field must still emit 8-byte bounds!
+        let int_only = vec![vec![PartitionValue::Int(-5)], vec![PartitionValue::Int(42)]];
+        let sums_w = compute_partition_summaries(&int_only, &long_field);
+        assert_eq!(sums_w[0].lower_bound.as_deref(), Some((-5i64).to_le_bytes().as_slice()));
+        assert_eq!(sums_w[0].upper_bound.as_deref(), Some(42i64.to_le_bytes().as_slice()));
+
+        // Unwidened "int" field continues emitting 4-byte bounds.
+        let int_field = vec![IcebergPartitionField {
+            source_id: 1, source_name: "tenant_id".into(), field_id: 1000,
+            name: "tenant_id".into(), transform: PartitionTransform::Identity, avro_type: "int".into(),
+        }];
+        let sums_i = compute_partition_summaries(&int_only, &int_field);
+        assert_eq!(sums_i[0].lower_bound.as_deref(), Some((-5i32).to_le_bytes().as_slice()));
+        assert_eq!(sums_i[0].upper_bound.as_deref(), Some(42i32.to_le_bytes().as_slice()));
     }
 }

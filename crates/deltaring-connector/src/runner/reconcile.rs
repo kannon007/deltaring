@@ -15,7 +15,7 @@ use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
 use crate::runner::c2_guard::{
     enforce_job_new_column_guard_readonly, enforce_job_new_column_guard_with_store,
 };
-use crate::runner::checkpoint_store::{SyncCheckpointStore, SyncIronLedger};
+use crate::runner::checkpoint_store::{load_checkpoint_readonly, SyncCheckpointStore, SyncIronLedger};
 use crate::runner::coercion::align_batch_to_sink_spec;
 use crate::runner::fingerprint_io::{
     accumulate_batch_column_checksums, read_fingerprint_file_readonly,
@@ -24,6 +24,8 @@ use crate::runner::fingerprint_io::{
 use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
+use crate::runner::reconcile_fp_sync::filter_checksums;
+pub use crate::runner::reconcile_fp_sync::render_reconcile_csv;
 use crate::runner::reconcile_repair::{repair_drifted_table, RepairSummary};
 use crate::runner::recover::{acquire_daemon_lock_and_probe_fjall, open_job_checkpoint_store};
 use crate::runner::ring_stage::BatchTransformStage;
@@ -206,8 +208,18 @@ pub fn run_job_reconcile(
         opts.checksum_columns.clone()
     };
 
-    let mut ckpt_store = open_job_checkpoint_store(spec, host)?;
-    let ckpt_opt = ckpt_store.load()?;
+    let mut ckpt_store_opt = if opts.repair {
+        Some(open_job_checkpoint_store(spec, host)?)
+    } else {
+        None
+    };
+    let ckpt_opt = match ckpt_store_opt.as_ref() {
+        Some(store) => store.load()?,
+        None => {
+            let mirror = host.open_checkpoint_mirror_fs(spec, "")?;
+            load_checkpoint_readonly(&spec.state.checkpoint_dir, mirror.as_deref())?
+        }
+    };
     let iron_ledger = ckpt_opt.as_ref().map(|c| c.iron_ledger.clone()).unwrap_or_default();
 
     let key_store: Option<Arc<dyn StateStore>> =
@@ -244,9 +256,9 @@ pub fn run_job_reconcile(
         let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
             host.build_table_transform(&tx_ro_spec, tspec, ord)?
         } else { None };
-        if opts.repair {
+        if let Some(ckpt_store) = ckpt_store_opt.as_mut() {
             enforce_job_new_column_guard_with_store(
-                spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt_store, pipeline_id, transform.as_mut(),
+                spec, &tspec.id, tspec.schema.as_ref(), ckpt_store, pipeline_id, transform.as_mut(),
             )?;
         } else {
             let empty_bl = BTreeMap::new();
@@ -289,9 +301,11 @@ pub fn run_job_reconcile(
                 )));
             }
             (ReconcileMode::Checkpoint | ReconcileMode::Auto, Some(fp)) => {
-                let ck_sums = ckpt_opt.as_ref()
-                    .and_then(|c| c.table_numeric_checksums.get(&tbl_key).cloned())
+                let raw_sums = ckpt_opt.as_ref()
+                    .and_then(|c| c.table_numeric_checksums.get(&tbl_key))
+                    .cloned()
                     .unwrap_or_default();
+                let ck_sums = filter_checksums(&raw_sums, &checksum_cols);
                 ("checkpoint", None, fp.buckets, ck_sums, Some("zero-scan checkpoint fingerprint".into()))
             }
             _ => {
@@ -323,8 +337,9 @@ pub fn run_job_reconcile(
                     tspec.id.qualified_name()
                 )));
             }
+            let ckpt_store = ckpt_store_opt.as_mut().expect("repair opens ckpt_store");
             let summary = repair_drifted_table(
-                spec, host, &mut *source, &mut *sink_reader, &mut ckpt_store, key_store.as_deref(),
+                spec, host, &mut *source, &mut *sink_reader, ckpt_store, key_store.as_deref(),
                 tspec, &eff_spec, &canon_spec, &target_tbl, ord, vnode_count, &drifted,
                 &checksum_cols, transform.as_deref_mut(),
             )?;
@@ -353,7 +368,10 @@ pub fn run_job_reconcile(
         });
     }
 
-    let final_ledger = ckpt_store.load()?.map(|c| c.iron_ledger).unwrap_or(iron_ledger);
+    let final_ledger = match ckpt_store_opt.as_ref() {
+        Some(store) => store.load()?.map(|c| c.iron_ledger).unwrap_or(iron_ledger),
+        None => iron_ledger,
+    };
     let ledger_balanced = final_ledger.verify_conservation().is_ok();
     let all_matched = table_reports.iter().all(|t| t.matched);
     Ok(ReconcileReport {
@@ -374,26 +392,4 @@ fn compute_checksum_diffs(src: &BTreeMap<String, i128>, dst: &BTreeMap<String, i
         let (s, d) = (src.get(&col).copied().unwrap_or(0), dst.get(&col).copied().unwrap_or(0));
         ColumnChecksumDiff { column: col, source_scaled_1e6: s, sink_scaled_1e6: d, diff_scaled_1e6: s.wrapping_sub(d) }
     }).collect()
-}
-
-/// Renders a [`ReconcileReport`] as an auditable CSV reconciliation sheet.
-pub fn render_reconcile_csv(report: &ReconcileReport) -> String {
-    let mut out = String::from(
-        "table,target_table,mode,status,source_rows,sink_rows,vnode_count,drifted_vnode_count,drifted_vnodes,checksum_diffs,repaired_upserts,repaired_deletes\n",
-    );
-    for t in &report.tables {
-        let status = if t.matched { "MATCHED" } else { "DRIFTED" };
-        let sr = t.source_rows.map_or_else(|| "checkpoint".into(), |v| v.to_string());
-        let drifted_str = t.drifted_vnodes.iter().map(u16::to_string).collect::<Vec<_>>().join(";");
-        let csum_str = t.column_checksums.iter().filter(|c| c.diff_scaled_1e6 != 0)
-            .map(|c| format!("{}={}", c.column, c.diff_scaled_1e6)).collect::<Vec<_>>().join(";");
-        let (up, del) = t.repair.as_ref().map_or((0, 0), |r| (r.upserts_applied, r.deletes_applied));
-        out.push_str(&format!(
-            "\"{}\",\"{}\",{},{},{},{},{},{},\"{}\",\"{}\",{},{}\n",
-            t.source_table.replace('"', "\"\""), t.target_table.replace('"', "\"\""),
-            t.mode_used, status, sr, t.sink_rows, t.vnode_count, t.drifted_vnodes.len(),
-            drifted_str, csum_str, up, del,
-        ));
-    }
-    out
 }

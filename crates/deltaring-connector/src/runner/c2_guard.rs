@@ -338,4 +338,51 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         Ok(eff_spec)
     }
+
+    /// Purges persisted `fingerprints/t{ord}.*` files, `KeyTracked` Fjall keys, in-memory
+    /// [`crate::runner::fingerprint_io::TableFingerprintSession`], and `table_numeric_checksums`
+    /// for `source_table` after DDL evolution or `TRUNCATE`.
+    pub(crate) fn invalidate_table_fingerprint_and_checksums(
+        &mut self,
+        source_table: &TableId,
+        persist_ckpt: bool,
+    ) -> Result<bool, ConnectorError> {
+        let removed_fp = self.fingerprints.remove(source_table);
+        let entry_info = self
+            .tables
+            .get(source_table)
+            .map(|e| (e.table_ord, e.sink.table_id().canonical_key()));
+        if let Some(fp) = removed_fp {
+            let store = fp
+                .tracker
+                .tracked_store()
+                .map_or(self.voq.store.as_ref(), |s| s.as_ref());
+            crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state(
+                &fp.ckpt_dir,
+                fp.table_ord,
+                fp.tracker.vnode_count(),
+                Some(store),
+            )?;
+        } else if let (Some((table_ord, _)), Some(dir)) =
+            (entry_info.as_ref(), self.ckpt_store.checkpoint_dir())
+        {
+            crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state(
+                dir,
+                *table_ord,
+                0,
+                Some(self.voq.store.as_ref()),
+            )?;
+        }
+        let mut ckpt_dirty = false;
+        if let Some((_, sink_key)) = entry_info {
+            if self.ckpt.table_numeric_checksums.remove(&sink_key).is_some() {
+                ckpt_dirty = true;
+                if persist_ckpt {
+                    self.ckpt_store.save(&self.ckpt)?;
+                    ckpt_dirty = false;
+                }
+            }
+        }
+        Ok(ckpt_dirty)
+    }
 }

@@ -240,9 +240,9 @@ fn apply_delta_to_store(
 
 /// Per-table 2-step crash-safe fingerprint & numeric checksum session plugged into `commit_changelog_epoch`.
 pub struct TableFingerprintSession {
-    ckpt_dir: PathBuf,
-    table_ord: u32,
-    tracker: VNodeFingerprintTracker,
+    pub(crate) ckpt_dir: PathBuf,
+    pub(crate) table_ord: u32,
+    pub(crate) tracker: VNodeFingerprintTracker,
     key_tracked: bool,
     checksum_columns: Vec<String>,
     has_pending_staged: bool,

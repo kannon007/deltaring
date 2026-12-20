@@ -73,8 +73,8 @@ pub use iceberg_partition::{
     compute_partition_summaries, decode_partitioned_manifest_file, encode_partitioned_manifest_file,
     eval_partition_value, format_partition_dir, iceberg_murmur3_32,
     parse_partition_fields_from_spec, parse_partition_fields_from_spec_with_schemas,
-    resolve_partition_fields, split_batch_by_partition, try_encode_partitioned_manifest_file,
-    IcebergPartitionField, PartitionTransform, PartitionValue,
+    partition_tuples_equal, resolve_partition_fields, split_batch_by_partition,
+    try_encode_partitioned_manifest_file, IcebergPartitionField, PartitionTransform, PartitionValue,
 };
 pub use iceberg_rest::{
     IcebergRestClient, IcebergRestClientConfig, IcebergRestSink, IcebergRestSource,

@@ -119,10 +119,9 @@ impl MysqlBinlogStream {
 
     fn ensure_fresh_command_session(&mut self) -> Result<(), ConnectorError> {
         if self.client.is_closed() || self.had_prior_dump {
+            if self.had_prior_dump || self.dump_active { self.decoder.on_transport_disconnect(); }
             self.client.reconnect().map_err(|e| ConnectorError::Transport(e.to_string()))?;
-            self.checksum_negotiated = false;
-            self.dump_active = false;
-            self.had_prior_dump = false;
+            (self.checksum_negotiated, self.dump_active, self.had_prior_dump) = (false, false, false);
         }
         Ok(())
     }
@@ -255,11 +254,20 @@ impl MysqlBinlogStream {
 
 impl MultiplexedCdcStream for MysqlBinlogStream {
     fn fence_cursor(&mut self) -> Result<CursorFence, ConnectorError> {
-        self.ensure_fresh_command_session()?;
-        let (fence, high) = fence_mysql_binlog(&mut self.client)?;
-        if self.decoder.cursor.file.is_empty() {
-            self.decoder.reset_cursors(high);
-        }
+        let (fence, high) = if self.dump_active || self.had_prior_dump {
+            if self.meta_client.is_none() {
+                self.meta_client = Some(self.client.open_sibling().map_err(|e| {
+                    ConnectorError::Transport(format!("open sibling MySQL metadata client for fence failed: {e}"))
+                })?);
+            }
+            let mc = self.meta_client.as_mut().expect("meta_client");
+            if mc.is_closed() { mc.reconnect().map_err(|e| ConnectorError::Transport(e.to_string()))?; }
+            fence_mysql_binlog(mc)?
+        } else {
+            self.ensure_fresh_command_session()?;
+            fence_mysql_binlog(&mut self.client)?
+        };
+        if self.decoder.cursor.file.is_empty() { self.decoder.reset_cursors(high); }
         Ok(fence)
     }
 
@@ -291,9 +299,8 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                     }
                 }
             }
-            if !self.dump_active {
-                self.negotiate_checksum_and_start_dump()?;
-            }
+            if !self.dump_active { self.negotiate_checksum_and_start_dump()?; }
+            if let Some(queued) = self.decoder.pop_queued_event() { return Ok(Some(queued)); }
             match self.client.read_binlog_packet() {
                 Ok(Some(pkt)) => {
                     let is_hb = is_heartbeat_event(&pkt);
@@ -760,5 +767,189 @@ mod tests {
         drop(stream);
         standby_srv.join().unwrap();
         primary_srv.join().unwrap();
+    }
+
+    #[test]
+    fn fence_cursor_during_open_txn_uses_sibling_without_disconnect_or_row_duplication() {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let write_resultset = |s: &mut TcpStream, cols: &[&str], row: &[&[u8]]| {
+            let mut seq = 1u8;
+            write_pkt(s, seq, &[cols.len() as u8]);
+            seq += 1;
+            for c in cols {
+                let mut cd = Vec::new();
+                for part in [b"def".as_slice(), b"", b"", b"", c.as_bytes(), c.as_bytes()] {
+                    cd.push(part.len() as u8);
+                    cd.extend_from_slice(part);
+                }
+                cd.push(0x0C);
+                cd.extend_from_slice(&[33, 0, 100, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0]);
+                write_pkt(s, seq, &cd);
+                seq += 1;
+            }
+            write_pkt(s, seq, &[0xFE, 0, 0, 2, 0]);
+            seq += 1;
+            let mut rb = Vec::new();
+            for cell in row {
+                rb.push(cell.len() as u8);
+                rb.extend_from_slice(cell);
+            }
+            write_pkt(s, seq, &rb);
+            seq += 1;
+            write_pkt(s, seq, &[0xFE, 0, 0, 2, 0]);
+        };
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let mk_tmap = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(6); b.extend_from_slice(b"orders\0");
+            b.push(1); // ncols = 1
+            b.push(8); // MYSQL_TYPE_LONGLONG
+            b.push(0); // meta_len = 0
+            b.push(0x00); // null_bitmap
+            b
+        };
+        let mk_wrow = |id: i64| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes()); // extra_data_len = 2
+            b.push(1); // ncols = 1
+            b.push(0x01); // cols_present_bitmap
+            b.push(0x00); // row null_bitmap
+            b.extend_from_slice(&id.to_le_bytes());
+            b
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dump_starts = Arc::new(AtomicUsize::new(0));
+        let sibling_fences = Arc::new(AtomicUsize::new(0));
+        let ds_srv = Arc::clone(&dump_starts);
+        let sf_srv = Arc::clone(&sibling_fences);
+        let (fence_done_tx, fence_done_rx) = std::sync::mpsc::channel::<()>();
+
+        let srv = thread::spawn(move || {
+            // Connection 1: live binlog dump session
+            let (mut s_dump, _) = listener.accept().unwrap();
+            let dump_thread = thread::spawn(move || {
+                let _ = handshake_and_accept_queries(&mut s_dump);
+                ds_srv.fetch_add(1, Ordering::SeqCst);
+                write_pkt(&mut s_dump, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_dump, 2, &wrap_binlog_ev(19, 160, &mk_tmap()));
+                write_pkt(&mut s_dump, 3, &wrap_binlog_ev(30, 200, &mk_wrow(101)));
+                // Wait until client completes fence_cursor() mid-txn, then send row 2 + XID on SAME dump socket!
+                fence_done_rx.recv().unwrap();
+                write_pkt(&mut s_dump, 4, &wrap_binlog_ev(30, 240, &mk_wrow(102)));
+                write_pkt(&mut s_dump, 5, &wrap_binlog_ev(16, 280, &888u64.to_le_bytes()));
+                let mut drain = [0u8; 1];
+                let _ = s_dump.read(&mut drain);
+            });
+
+            // Connection 2: sibling metadata connection opened lazily by fence_cursor()
+            let (mut s_meta, _) = listener.accept().unwrap();
+            drop(listener);
+            let mut hs = vec![10u8];
+            hs.extend_from_slice(b"8.0.36-mock\0");
+            hs.extend_from_slice(&2u32.to_le_bytes());
+            hs.extend_from_slice(b"12345678\0");
+            hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+            hs.push(45);
+            hs.extend_from_slice(&0x0002u16.to_le_bytes());
+            hs.extend_from_slice(&0x0008u16.to_le_bytes());
+            hs.push(21);
+            hs.extend_from_slice(&[0u8; 10]);
+            hs.extend_from_slice(b"123456789012\0");
+            hs.extend_from_slice(b"mysql_native_password\0");
+            write_pkt(&mut s_meta, 0, &hs);
+            let (cseq, _) = read_pkt(&mut s_meta);
+            write_pkt(&mut s_meta, cseq.wrapping_add(1), &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            loop {
+                let mut hdr = [0u8; 4];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+                let mut pkt = vec![0u8; len];
+                if len > 0 && s_meta.read_exact(&mut pkt).is_err() { break; }
+                if pkt.first() != Some(&0x03) { break; }
+                let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                if sql.contains("@@binlog_format") {
+                    write_resultset(&mut s_meta, &["fmt", "img"], &[b"ROW", b"FULL"]);
+                } else if sql.contains("innodb_trx") {
+                    write_resultset(&mut s_meta, &["cnt"], &[b"0"]);
+                } else if sql.contains("BINARY LOG STATUS") || sql.contains("MASTER STATUS") {
+                    sf_srv.fetch_add(1, Ordering::SeqCst);
+                    write_resultset(&mut s_meta, &["File", "Position"], &[b"mysql-bin.000001", b"280"]);
+                } else {
+                    write_pkt(&mut s_meta, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                }
+            }
+            dump_thread.join().unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut stream = MysqlBinlogStream::new(
+            client, 105,
+            MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        );
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        stream.register_table_schema(TableId::new("app", "orders"), schema);
+
+        // 1) Read BEGIN + row 101 mid-transaction (transaction still OPEN!)
+        let CdcEvent::Begin { xid: open_xid, .. } = stream.next_event().unwrap().expect("Begin") else {
+            panic!("expected Begin");
+        };
+        let CdcEvent::Data { xid: r1_xid, batch: b1, .. } = stream.next_event().unwrap().expect("row 101") else {
+            panic!("expected Data row 101");
+        };
+        assert_eq!(r1_xid, Some(open_xid));
+        let mut got_ids = vec![b1.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0)];
+
+        // 2) Call fence_cursor() MID-TRANSACTION -> MUST use sibling meta_client, NEVER disconnect dump!
+        let fence = stream.fence_cursor().unwrap();
+        let CursorFence::DrainedWatermark { cursor: fcur } = fence else { panic!("expected DrainedWatermark"); };
+        let parsed = MysqlBinlogCursor::from_opaque(&fcur).unwrap();
+        assert_eq!(parsed.file, "mysql-bin.000001");
+        assert_eq!(parsed.pos, 280);
+        assert!(stream.dump_active, "fence_cursor mid-txn MUST keep dump_active=true");
+        assert_eq!(dump_starts.load(Ordering::SeqCst), 1, "MUST NOT restart COM_BINLOG_DUMP");
+        assert_eq!(sibling_fences.load(Ordering::SeqCst), 1);
+
+        // 3) Unblock remaining events on the SAME dump connection -> row 102 + Commit with ZERO duplicates!
+        fence_done_tx.send(()).unwrap();
+        let CdcEvent::Data { xid: r2_xid, batch: b2, .. } = stream.next_event().unwrap().expect("row 102") else {
+            panic!("expected Data row 102");
+        };
+        assert_eq!(r2_xid, Some(open_xid));
+        got_ids.push(b2.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0));
+
+        let ev_commit = stream.next_event().unwrap().expect("Commit");
+        assert!(matches!(ev_commit, CdcEvent::Commit { xid, .. } if xid == open_xid));
+        assert_eq!(got_ids, vec![101, 102], "must NOT duplicate open-txn rows after mid-txn fence_cursor()");
+        assert_eq!(dump_starts.load(Ordering::SeqCst), 1);
+
+        // 4) Also verify ensure_fresh_command_session() invokes on_transport_disconnect() when disconnecting a prior dump!
+        let raw_begin = wrap_binlog_ev(2, 320, &mk_query_body("BEGIN"));
+        let _ = stream.decoder.decode_event_ext(&raw_begin[1..]).unwrap();
+        let dangling_xid = stream.decoder.current_xid.expect("open xid before disconnect");
+        stream.dump_active = false; // simulate error path that didn't call on_transport_disconnect
+        let _ = stream.ensure_fresh_command_session(); // may fail reconnect after server finishes, still must abort!
+        assert!(stream.decoder.current_xid.is_none());
+        assert!(matches!(
+            stream.decoder.pop_queued_event(),
+            Some(CdcEvent::Abort { xid }) if xid == dangling_xid
+        ));
+
+        drop(stream);
+        srv.join().unwrap();
     }
 }

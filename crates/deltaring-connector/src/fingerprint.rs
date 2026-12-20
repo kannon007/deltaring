@@ -145,6 +145,9 @@ impl VNodeFingerprintTracker {
 
     pub fn vnode_count(&self) -> u32 { self.vnode_count }
     pub fn buckets(&self) -> &[u64] { &self.buckets }
+    pub(crate) fn tracked_store(&self) -> Option<&Arc<dyn StateStore>> {
+        self.mode.tracked_store().map(|(store, _, _)| store)
+    }
     pub fn staged_delta(&self) -> StagedKeyDelta {
         let mut out = Vec::new();
         for (&vnode, keys) in &self.staged_keys {
@@ -245,6 +248,13 @@ impl VNodeFingerprintTracker {
     pub fn observe_zset_batch(&mut self, qbatch: &DeltaBatch) -> Result<(), ConnectorError> {
         let (clean, valid_weights, _dlq) =
             split_valid_and_dlq_with_weights(&qbatch.payload, qbatch.dlq_mask.as_ref(), qbatch.z_weights.as_ref())?;
+        if clean.columns().len() != self.view_schema.fields().len() {
+            return Err(ConnectorError::InvalidInput(format!(
+                "fingerprint batch column count {} != tracker schema column count {}",
+                clean.columns().len(),
+                self.view_schema.fields().len()
+            )));
+        }
         let rows = clean.num_rows();
         if rows == 0 { return Ok(()); }
         let norm_cols: Vec<ArrayRef> = clean.columns().iter().enumerate()
@@ -278,6 +288,13 @@ impl VNodeFingerprintTracker {
         let store = Arc::clone(store);
         if self.pk_indices.is_empty() {
             return Err(ConnectorError::InvalidInput("keyed upsert requires pk_columns".into()));
+        }
+        if batch.columns().len() != self.view_schema.fields().len() {
+            return Err(ConnectorError::InvalidInput(format!(
+                "fingerprint keyed upsert column count {} != tracker schema column count {}",
+                batch.columns().len(),
+                self.view_schema.fields().len()
+            )));
         }
         if batch.num_rows() == 0 { return Ok(()); }
         let view_batch = normalize_to_views(batch.clone())?;

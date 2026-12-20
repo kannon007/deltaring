@@ -70,11 +70,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         Ok(())
     }
 
-    pub fn complete_async_ddl(
+    fn apply_table_schema_evolution(
         &mut self,
         source_table: &TableId,
         new_source_spec: TableSpec,
-    ) -> Result<usize, ConnectorError> {
+        persist_ckpt: bool,
+    ) -> Result<bool, ConnectorError> {
         if self.tables.contains_key(source_table) {
             self.drain_window2_pending_for_table(source_table)?;
             self.enforce_new_column_guard_for_registered(source_table, new_source_spec.schema.as_ref())?;
@@ -95,7 +96,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
             entry.source_spec = new_source_spec;
             entry.sink_spec = new_sink_spec;
-        } else if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
+            return self.invalidate_table_fingerprint_and_checksums(source_table, persist_ckpt);
+        }
+        if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
             self.drain_window2_pending_for_table(source_table)?;
             self.enforce_new_column_guard_for_routed(
                 source_table,
@@ -103,6 +106,15 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 new_source_spec.schema.as_ref(),
             )?;
         }
+        Ok(false)
+    }
+
+    pub fn complete_async_ddl(
+        &mut self,
+        source_table: &TableId,
+        new_source_spec: TableSpec,
+    ) -> Result<usize, ConnectorError> {
+        let _ = self.apply_table_schema_evolution(source_table, new_source_spec, true)?;
         self.voq.finish_async_ddl(source_table)
     }
 
@@ -222,44 +234,25 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             TableVoqSegment::Data(batches) => {
                 self.flush_batches_for_table(tid, batches, None, None).map(|d| (false, d))
             }
-            TableVoqSegment::Control(TableControlEvent::Truncated { cursor }) => self
-                .flush_batches_for_table(
-                    tid,
-                    Vec::new(),
-                    Some(WriteMode::OverwriteTable),
-                    Some(cursor),
-                )
-                .map(|d| (false, d)),
+            TableVoqSegment::Control(TableControlEvent::Truncated { cursor }) => {
+                self.drain_window2_pending_for_table(tid)?;
+                let _ = self.invalidate_table_fingerprint_and_checksums(tid, true)?;
+                self.flush_batches_for_table(tid, Vec::new(), Some(WriteMode::OverwriteTable), Some(cursor))
+                    .map(|d| (false, d))
+            }
             TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, cursor }) => {
-                if self.tables.contains_key(tid) {
-                    self.enforce_new_column_guard_for_registered(tid, new_spec.schema.as_ref())?;
-                    let eff_spec = match self.transforms.get_mut(tid) {
-                        Some(tr) => tr.output_table_spec(&new_spec)?,
-                        None => new_spec.clone(),
-                    };
-                    let entry = self.tables.get_mut(tid).expect("registered table");
-                    let cfg = SyncRunnerConfig {
-                        pipeline_id: self.pipeline_id,
-                        table_ord: entry.table_ord,
-                        read_mode: ReadMode::CdcOnly,
-                        write_mode: entry.write_mode.clone(),
-                        drop_policy: self.drop_policy,
-                        ..Default::default()
-                    };
-                    let (ns, _) =
-                        align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
-                    entry.source_spec = new_spec;
-                    entry.sink_spec = ns;
-                } else if let Some(target_sink_id) = self.route_to_table.get(tid).cloned() {
-                    self.enforce_new_column_guard_for_routed(tid, &target_sink_id, new_spec.schema.as_ref())?;
-                }
+                let mut ckpt_dirty = self.apply_table_schema_evolution(tid, new_spec, false)?;
                 self.voq.mark_table_committed(tid, cursor.clone());
                 if !self.voq.has_queued_items(tid) {
                     if let Some(key) = self.progress_key_for_source(tid) {
                         let prog = build_progress(self.ckpt.state.table_progress.get(&key), &Some(cursor));
                         self.ckpt.state.table_progress.insert(key, prog);
                         self.ckpt_store.save(&self.ckpt)?;
+                        ckpt_dirty = false;
                     }
+                }
+                if ckpt_dirty {
+                    self.ckpt_store.save(&self.ckpt)?;
                 }
                 Ok((true, Vec::new()))
             }

@@ -16,7 +16,7 @@ use crate::pg_wal::cdc_stream_batch::{
     dispatch_delete, dispatch_insert, dispatch_update, flush_pending_wal, CrossTxnMicroBatcher,
     PendingWalBatch, DEFAULT_IDLE_FLUSH_WINDOW_MS, WAL_MICRO_BATCH_MAX_ROWS,
 };
-use crate::pg_wal::cdc_stream_dml::{handle_relation, pg_err, stage_toast, PgTrackedTable, RelationRoutingCtx};
+use crate::pg_wal::cdc_stream_dml::{build_pk_row_conv, handle_relation, pg_err, stage_toast, PgTrackedTable, RelationRoutingCtx};
 use crate::pg_wal::cdc_stream_meta::{
     discover_partition_roots, emit_pg_heartbeat, ensure_pg_slot, query_current_wal_lsn,
     query_pubviaroot, validate_pg_ident, HEARTBEAT_MESSAGE_PREFIX,
@@ -26,6 +26,7 @@ use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
 use crate::pg_wal::pgoutput::{decode_pgoutput_v2, PgOutputMessage, PgRelation};
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::StagedToastOp;
+use crate::pg_wal::tuple_codec::schemas_same_columns;
 use crate::pg_wal::wire::{
     decode_copy_data, encode_standby_status_update, pg_ts_us_to_unix_us, CopyDataMessage,
     StandbyStatusUpdate,
@@ -377,10 +378,186 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
 
     fn register_table_schema(&mut self, spec: &TableSpec) -> Result<(), ConnectorError> {
         let key = (spec.id.namespace.clone(), spec.id.name.clone());
-        self.tables
-            .entry(key)
-            .and_modify(|e| e.spec = spec.clone())
-            .or_insert_with(|| PgTrackedTable::new(spec.clone()));
+        self.tables.entry(key).and_modify(|e| {
+            let changed = !schemas_same_columns(&e.spec.schema, &spec.schema) || e.spec.pk_columns != spec.pk_columns;
+            e.spec = spec.clone();
+            e.pk_row_conv = build_pk_row_conv(spec);
+            if changed { e.toast_cache.clear(); e.staged_toast.clear(); e.staged_toast_bytes = 0; e.active_rel = None; }
+        }).or_insert_with(|| PgTrackedTable::new(spec.clone()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    use arrow_array::{Int64Array, StringViewArray};
+    use deltaring_connector::TableId;
+
+    use crate::pg_wal::pgoutput::{PgColumn, TupleField};
+
+    fn write_pg_frame(s: &mut TcpStream, tag: u8, body: &[u8]) {
+        let len = (body.len() + 4) as i32;
+        s.write_all(&[tag]).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn accept_pg_conn(listener: &TcpListener) -> TcpStream {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut len_buf = [0u8; 4];
+        s.read_exact(&mut len_buf).unwrap();
+        let slen = i32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; slen - 4];
+        s.read_exact(&mut body).unwrap();
+        write_pg_frame(&mut s, b'R', &0i32.to_be_bytes());
+        write_pg_frame(&mut s, b'Z', b"I");
+        s
+    }
+
+    #[test]
+    fn register_table_schema_rebuilds_pk_row_conv_and_resets_toast_state_on_altered_schema_and_pk() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut s_repl = accept_pg_conn(&listener);
+            let mut s_meta = accept_pg_conn(&listener);
+            drop(listener);
+            // Serve meta queries (SET + pubviaroot + pg_inherits) until client drops
+            loop {
+                let mut hdr = [0u8; 5];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                if hdr[0] == b'Q' {
+                    write_pg_frame(&mut s_meta, b'C', b"SELECT 0\0");
+                    write_pg_frame(&mut s_meta, b'Z', b"I");
+                } else {
+                    break;
+                }
+            }
+            let mut drain = [0u8; 1];
+            let _ = s_repl.read(&mut drain);
+        });
+
+        let rel_v1 = PgRelation {
+            rel_id: 100,
+            namespace: "public".into(),
+            name: "orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 0, name: "col0".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "col1".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 1, name: "pk_id".into(), type_oid: 23, atttypmod: -1 },
+            ],
+        };
+        let spec_v1 = TableSpec::new(
+            TableId::new("public", "orders"),
+            rel_v1.to_arrow_schema().unwrap(),
+            vec!["pk_id".into()],
+        );
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut stream = PgMultiplexedCdcStream::connect(
+            &cfg, "dr_slot", "dr_pub", false, 1, &[spec_v1], None, Duration::from_millis(20),
+        ).unwrap();
+
+        // 1) Populate active_rel, toast_cache (committed xid=1), and staged_toast (uncommitted xid=2) under v1 schema (PK at idx 2, Int32)
+        let big_a = "A".repeat(300);
+        let big_c = "C".repeat(300);
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 10, commit_ts_us: 100, xid: 1 }, 10, 0).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_v1), 11, 10).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Insert {
+            rel_id: 100,
+            tuple: vec![TupleField::Text(big_a.as_bytes()), TupleField::Text(b"x"), TupleField::Text(b"7")],
+        }, 12, 11).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 13, end_lsn: 14, commit_ts_us: 100 }, 14, 12).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 20, commit_ts_us: 200, xid: 2 }, 20, 14).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Insert {
+            rel_id: 100,
+            tuple: vec![TupleField::Text(big_c.as_bytes()), TupleField::Text(b"y"), TupleField::Text(b"8")],
+        }, 21, 20).unwrap();
+
+        let key = ("public".to_string(), "orders".to_string());
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert_eq!(e.pk_row_conv.as_ref().unwrap().0, vec![2]);
+            assert!(e.toast_cache.used_bytes() > 0);
+            assert!(!e.staged_toast.is_empty() && e.staged_toast_bytes > 0);
+            assert!(e.active_rel.is_some());
+        }
+
+        // 2) Re-register existing table with altered schema: dropped col0 + shifted & widened PK (idx 2 Int32 -> idx 0 Int64)!
+        let rel_v2 = PgRelation {
+            rel_id: 100,
+            namespace: "public".into(),
+            name: "orders".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "pk_id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let spec_v2 = TableSpec::new(
+            TableId::new("public", "orders"),
+            rel_v2.to_arrow_schema().unwrap(),
+            vec!["pk_id".into()],
+        );
+        stream.register_table_schema(&spec_v2).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert_eq!(e.pk_row_conv.as_ref().unwrap().0, vec![0], "pk_row_conv must rebuild for shifted/widened PK");
+            assert_eq!(e.toast_cache.used_bytes(), 0, "stale toast_cache must be cleared");
+            assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0, "stale staged_toast must be cleared");
+            assert!(e.active_rel.is_none(), "stale active_rel must be reset");
+        }
+
+        // 3) Feed Relation (matching spec_v2) + Insert + Update(UnchangedToast) + Commit -> ZERO panic/error & exact Int64 decode!
+        stream.queued.clear();
+        let big_b = "B".repeat(300);
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 30, commit_ts_us: 300, xid: 3 }, 30, 21).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_v2), 31, 30).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Insert {
+            rel_id: 100,
+            tuple: vec![TupleField::Text(b"9000000001"), TupleField::Text(big_b.as_bytes())],
+        }, 32, 31).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
+            rel_id: 100,
+            old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"9000000001"), TupleField::UnchangedToast],
+        }, 33, 32).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 34, end_lsn: 35, commit_ts_us: 300 }, 35, 33).unwrap();
+        stream.cross_txn.flush_committed(&mut stream.queued).unwrap();
+
+        let data_batches: Vec<_> = stream.queued.iter().filter_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } if batch.batch.payload.num_columns() == 2 => Some(batch.batch.payload.clone()),
+            _ => None,
+        }).collect();
+        assert!(!data_batches.is_empty(), "expected decoded v2 DML batch");
+        let mut got = Vec::new();
+        for rb in data_batches {
+            let pks = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let bodies = rb.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+            for r in 0..rb.num_rows() { got.push((pks.value(r), bodies.value(r).to_string())); }
+        }
+        assert_eq!(got, vec![(9_000_000_001, big_b.clone()), (9_000_000_001, big_b)]);
+
+        // 4) Re-register same columns with changed pk_columns -> must also rebuild pk_row_conv & reset TOAST/active_rel!
+        let mut spec_v2_alt_pk = spec_v2;
+        spec_v2_alt_pk.pk_columns = vec!["body".into()];
+        stream.register_table_schema(&spec_v2_alt_pk).unwrap();
+        let e = stream.tables.get(&key).unwrap();
+        assert_eq!(e.pk_row_conv.as_ref().unwrap().0, vec![1]);
+        assert_eq!(e.toast_cache.used_bytes(), 0);
+        assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0);
+        assert!(e.active_rel.is_none());
+
+        drop(stream);
+        srv.join().unwrap();
     }
 }

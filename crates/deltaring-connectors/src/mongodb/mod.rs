@@ -12,6 +12,7 @@ pub mod doc_normalizer;
 pub(crate) mod ext_codec;
 pub mod id_codec;
 pub mod worker;
+mod worker_cdc;
 
 /// Default MongoDB collection used by `deltaring-mongo-sidecar` to record idempotent epoch commits.
 pub const MONGO_LEDGER_COLLECTION: &str = "_deltaring_sink_commits";

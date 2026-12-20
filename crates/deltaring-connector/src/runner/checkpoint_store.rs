@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -56,6 +57,8 @@ pub trait SyncCheckpointStore {
     fn abort_dlq_rotations(&mut self, _paths: &[PathBuf]) {}
 
     fn mirror_stats(&self) -> CheckpointMirrorStats { CheckpointMirrorStats::default() }
+
+    fn checkpoint_dir(&self) -> Option<&Path> { None }
 }
 
 /// Crash-atomic filesystem checkpoint store (`.tmp` write -> `sync_all` -> `rename` -> dir `fsync`).
@@ -209,6 +212,50 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
     }
 
     fn mirror_stats(&self) -> CheckpointMirrorStats { self.fs.mirror_stats() }
+
+    fn checkpoint_dir(&self) -> Option<&Path> { Some(&self.dir) }
+}
+
+fn parse_verified_checkpoint(bytes: &[u8]) -> Result<PersistedSyncCheckpoint, String> {
+    let ckpt: PersistedSyncCheckpoint = serde_json::from_slice(bytes)
+        .map_err(|e| format!("corrupt sync_manifest.json: {e}"))?;
+    ckpt.verify_checksum().map_err(|e| e.to_string())?;
+    Ok(ckpt)
+}
+
+/// Strictly read-only `sync_manifest.json` loader (never creates `dir`, never invokes
+/// `MirroredCheckpointFs::repair_primary`, and never writes to primary or mirror).
+pub fn load_checkpoint_readonly(
+    dir: &Path,
+    mirror_fs: Option<&dyn CheckpointFs>,
+) -> Result<Option<PersistedSyncCheckpoint>, ConnectorError> {
+    let primary_res = match fs::read(dir.join("sync_manifest.json")) {
+        Ok(bytes) => Some(parse_verified_checkpoint(&bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => Some(Err(e.to_string())),
+    };
+    let mirror_res = match mirror_fs {
+        Some(mfs) => match mfs.read("sync_manifest.json") {
+            Ok(bytes) => Some(parse_verified_checkpoint(&bytes)),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) => Some(Err(e.to_string())),
+        },
+        None => None,
+    };
+    match (primary_res, mirror_res) {
+        (Some(Ok(p)), Some(Ok(m))) => {
+            Ok(Some(if m.committed_epoch > p.committed_epoch { m } else { p }))
+        }
+        (Some(Ok(p)), _) => Ok(Some(p)),
+        (_, Some(Ok(m))) => Ok(Some(m)),
+        (None, None) => Ok(None),
+        (Some(Err(pe)), Some(Err(me))) => Err(ConnectorError::Protocol(format!(
+            "load sync_manifest.json failed on primary ({pe}) and mirror ({me})"
+        ))),
+        (Some(Err(e)), None) | (None, Some(Err(e))) => Err(ConnectorError::Protocol(format!(
+            "load sync_manifest.json: {e}"
+        ))),
+    }
 }
 
 /// Deterministic in-memory checkpoint store with durable DLQ archive for fault-injection tests.

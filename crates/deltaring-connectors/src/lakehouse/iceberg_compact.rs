@@ -26,8 +26,9 @@ pub use crate::lakehouse::iceberg_compact_gc::{count_live_small_files, sort_batc
 use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState, PARQUET_FIELD_ID_KEY};
 use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, project_parquet_batch_by_field_id};
 use crate::lakehouse::iceberg_partition::{
-    decode_partitioned_manifest_file, format_partition_dir,
-    parse_partition_fields_from_spec_with_schemas, IcebergPartitionField, PartitionValue,
+    decode_partitioned_manifest_file, format_partition_dir, normalize_partition_tuple,
+    parse_partition_fields_from_spec_with_schemas, partition_tuples_equal, IcebergPartitionField,
+    PartitionValue,
 };
 use crate::lakehouse::storage::SyncObjectBackend;
 
@@ -78,7 +79,7 @@ fn now_epoch_ms(override_ms: Option<i64>) -> i64 {
 fn delete_applies_to_partition(
     del_spec_id: i32, del_pvals: &[PartitionValue], data_spec_id: i32, data_pvals: &[PartitionValue],
 ) -> bool {
-    del_pvals.is_empty() || del_spec_id != data_spec_id || del_pvals == data_pvals
+    del_pvals.is_empty() || del_spec_id != data_spec_id || partition_tuples_equal(del_pvals, data_pvals)
 }
 
 type EqDelEntry = (Vec<usize>, RowConverter, HashMap<Vec<u8>, i64>);
@@ -162,8 +163,10 @@ pub fn compact_iceberg_table(
             let mf_rel = IcebergTableState::manifest_rel_path_from_uri(&meta.location, &mle.manifest_path)?;
             let (_, entries) = decode_partitioned_manifest_file(&backend.get(&mf_rel)?)?;
             let spec_id = mle.partition_spec_id;
-            for (mut e, pvals) in entries {
+            let spec_pfields = spec_fields_map.get(&spec_id).map(Vec::as_slice).unwrap_or(&[]);
+            for (mut e, mut pvals) in entries {
                 if e.status == 2 { continue; }
+                normalize_partition_tuple(&mut pvals, spec_pfields);
                 let eff_seq = e.sequence_number.unwrap_or(mle.sequence_number);
                 let eff_fseq = e.file_sequence_number.unwrap_or(eff_seq);
                 let eff_snap = e.snapshot_id.unwrap_or(mle.added_snapshot_id);
@@ -1019,6 +1022,117 @@ mod tests {
         }
         ids.sort_unstable();
         assert_eq!(ids, vec![1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_applies_retains_and_summarizes_widened_int_to_long_partition_deletes() {
+        use arrow_array::Int32Array;
+        use deltaring_connector::IcebergPartitionFieldSpec;
+
+        let dir = temp_dir("widen_int_long_compact");
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let pspec0 = vec![IcebergPartitionFieldSpec {
+            column: "tenant_id".into(), transform: "identity".into(), name: Some("tenant_id".into()),
+        }];
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "widen_cmp", pspec0).unwrap();
+
+        let s_i32 = Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Int32, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        // Epochs 1 & 2: two Int32-partitioned files in tenant_id=7 (r102 type "int" -> PartitionValue::Int(7))
+        let b1 = RecordBatch::try_new(Arc::clone(&s_i32), vec![
+            Arc::new(Int32Array::from(vec![7, 7])),
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![10, 20])),
+        ]).unwrap();
+        let b2 = RecordBatch::try_new(s_i32, vec![
+            Arc::new(Int32Array::from(vec![7, 7])),
+            Arc::new(Int64Array::from(vec![3, 4])),
+            Arc::new(Int64Array::from(vec![30, 40])),
+        ]).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[b1]).unwrap();
+        committer.commit_append_batches(2, 1_700_000_001_000, &[b2]).unwrap();
+
+        // Epoch 3: widen tenant_id Int32 -> Int64, delete (7,1) & (7,3) and upsert (7,5,50) & (1000,9,90)
+        // under the same spec_id=0 (r102 type "long" -> PartitionValue::Long(7)).
+        let s_i64 = Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Int64, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let ups = RecordBatch::try_new(s_i64, vec![
+            Arc::new(Int64Array::from(vec![7, 1000])),
+            Arc::new(Int64Array::from(vec![5, 9])),
+            Arc::new(Int64Array::from(vec![50, 90])),
+        ]).unwrap();
+        let del = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("tenant_id", DataType::Int64, false),
+                Field::new("id", DataType::Int64, false),
+            ])),
+            vec![Arc::new(Int64Array::from(vec![7, 7])), Arc::new(Int64Array::from(vec![1, 3]))],
+        ).unwrap();
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 3, committed_at_ms: 1_700_000_002_000,
+            upsert_batches: &[ups], delete_key_batches: &[del],
+            equality_columns: &["tenant_id".into(), "id".into()],
+        }).unwrap();
+
+        let read_rows = || -> Vec<(i64, i64, i64)> {
+            let tid = TableId::new("default", "widen_cmp");
+            let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+            let spec = src.table_spec(&tid).unwrap();
+            let mut cur = None;
+            let mut out = Vec::new();
+            while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+                for item in src.read_split(&spec, &sp).unwrap() {
+                    let rb = item.unwrap().payload;
+                    let ts = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let ids = rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let vs = rb.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+                    for r in 0..rb.num_rows() { out.push((ts.value(r), ids.value(r), vs.value(r))); }
+                }
+                cur = Some(nc);
+            }
+            out.sort_unstable();
+            out
+        };
+        let expected = vec![(7, 2, 20), (7, 4, 40), (7, 5, 50), (1000, 9, 90)];
+        assert_eq!(read_rows(), expected);
+
+        // Pass 1: compact only 1 file in tenant_id=7 -> MUST apply widened Long(7) delete to F1
+        // AND retain Long(7) delete for uncompacted Int(7) F2 (while dropping Long(1000) delete which has no seq<3 files),
+        // emitting 8-byte PartitionFieldSummary bounds!
+        let r1 = compact_iceberg_table(&fs_be, "widen_cmp", &IcebergCompactionConfig {
+            min_input_files: 1, max_input_files_per_partition: Some(1),
+            committed_at_ms: Some(1_700_000_003_000), ..Default::default()
+        }).unwrap();
+        assert_eq!(r1.input_delete_files_retained, 1, "widened Long(7) delete must be retained for uncompacted Int(7) file");
+        assert_eq!(r1.input_delete_files_dropped, 1, "only Long(1000) upsert delete (no seq<3 data) may drop");
+        assert_eq!(read_rows(), expected, "uncompacted Int(7) row (7,3) must stay deleted");
+
+        let (_, _, ml1) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        let data_mle1 = ml1.iter().find(|m| m.content == 0).expect("data manifest");
+        let psum1 = &data_mle1.partitions.as_ref().expect("summaries")[0];
+        assert_eq!(psum1.lower_bound.as_deref(), Some(7i64.to_le_bytes().as_slice()));
+        assert_eq!(psum1.upper_bound.as_deref(), Some(1000i64.to_le_bytes().as_slice()));
+
+        // Pass 2: compact all remaining files in tenant_id=7 (grouping normalized F2 + F3 + F1') -> drops delete cleanly!
+        let r2 = compact_iceberg_table(&fs_be, "widen_cmp", &IcebergCompactionConfig {
+            min_input_files: 1, committed_at_ms: Some(1_700_000_004_000), ..Default::default()
+        }).unwrap();
+        assert_eq!(r2.input_delete_files_dropped, 1);
+        assert_eq!(r2.input_delete_files_retained, 0);
+        assert_eq!(read_rows(), expected);
+
+        let (_, _, ml2) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        assert_eq!(ml2.len(), 1);
+        let psum2 = &ml2[0].partitions.as_ref().expect("summaries")[0];
+        assert_eq!(psum2.lower_bound.as_deref(), Some(7i64.to_le_bytes().as_slice()));
+        assert_eq!(psum2.upper_bound.as_deref(), Some(1000i64.to_le_bytes().as_slice()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

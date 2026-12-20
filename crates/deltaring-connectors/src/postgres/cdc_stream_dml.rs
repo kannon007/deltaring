@@ -41,7 +41,7 @@ pub(super) struct PgTrackedTable {
     pub(super) pk_row_conv: Option<(Vec<usize>, RowConverter)>,
 }
 
-fn build_pk_row_conv(spec: &TableSpec) -> Option<(Vec<usize>, RowConverter)> {
+pub(super) fn build_pk_row_conv(spec: &TableSpec) -> Option<(Vec<usize>, RowConverter)> {
     if spec.pk_columns.is_empty() { return None; }
     let mut idxs = Vec::with_capacity(spec.pk_columns.len());
     let mut fields = Vec::with_capacity(spec.pk_columns.len());

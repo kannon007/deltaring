@@ -8,7 +8,10 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
 
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_schema::{Field, Schema};
 use deltaring_core::deterministic_hash64;
 use deltaring_state::{write_file_atomic, FjallStateStore, StateStore};
 
@@ -16,11 +19,12 @@ use crate::fingerprint::{
     encode_tracked_key, with_store_commit_lock, FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
 };
 use crate::job::JobSpec;
-use crate::model::{ConnectorError, TableId};
+use crate::model::{ConnectorError, TableId, TableSpec};
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
 use crate::runner::fingerprint_io::{
     encode_fingerprint_file, fingerprint_file_path, reconcile_staged_fingerprint_file, FP_MAGIC,
 };
+use crate::runner::reconcile::ReconcileReport;
 use crate::runner::recover::clear_table_fingerprint_files;
 
 const KEY_SYNC_PAGE_ITEMS: usize = 1024;
@@ -284,4 +288,106 @@ pub fn invalidate_table_fingerprint_state(
         }
     }
     Ok(())
+}
+
+/// Filters numeric checksum map case-insensitively to `cols` (when non-empty).
+pub(crate) fn filter_checksums(
+    sums: &BTreeMap<String, i128>,
+    cols: &[String],
+) -> BTreeMap<String, i128> {
+    if cols.is_empty() {
+        return sums.clone();
+    }
+    sums.iter()
+        .filter(|(k, _)| cols.iter().any(|c| c.eq_ignore_ascii_case(k)))
+        .map(|(k, &v)| (k.clone(), v))
+        .collect()
+}
+
+/// Builds the column list to scan on post-repair source verification so both configured
+/// `spec_cols` (for durable checkpoint persistence) and CLI `requested_cols` are computed in 1 pass.
+pub(crate) fn merge_checksum_scan_cols(
+    spec_cols: &[String],
+    requested_cols: &[String],
+) -> Vec<String> {
+    if spec_cols.is_empty() || requested_cols.is_empty() {
+        return Vec::new();
+    }
+    let mut out = spec_cols.to_vec();
+    for c in requested_cols {
+        if !out.iter().any(|u| u.eq_ignore_ascii_case(c)) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// Builds a PK lookup [`RecordBatch`] using exact native/sink PK field casing.
+pub(crate) fn build_pk_batch(
+    pk_names: &[String],
+    fallback: &[String],
+    arrays: &[ArrayRef],
+) -> Result<RecordBatch, ConnectorError> {
+    let names = if pk_names.len() == arrays.len() { pk_names } else { fallback };
+    let fields: Vec<Field> = names
+        .iter()
+        .zip(arrays.iter())
+        .map(|(name, arr)| Field::new(name, arr.data_type().clone(), true))
+        .collect();
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays.to_vec())?)
+}
+
+/// Zero-copy rebinds a canonicalized (lowercased) [`RecordBatch`]'s field names back to the exact
+/// column casing of `sink_spec` before committing to case-sensitive sinks.
+pub(crate) fn rebind_batch_to_sink_names(
+    rb: RecordBatch,
+    sink_spec: &TableSpec,
+) -> Result<RecordBatch, ConnectorError> {
+    let src_schema = rb.schema();
+    let fields: Vec<Field> = src_schema
+        .fields()
+        .iter()
+        .map(|f| {
+            let name = sink_spec
+                .schema
+                .fields()
+                .iter()
+                .find(|sf| sf.name() == f.name())
+                .or_else(|| {
+                    sink_spec
+                        .schema
+                        .fields()
+                        .iter()
+                        .find(|sf| sf.name().eq_ignore_ascii_case(f.name()))
+                })
+                .map_or_else(|| f.name().clone(), |sf| sf.name().clone());
+            Field::new(name, f.data_type().clone(), f.is_nullable())
+                .with_metadata(f.metadata().clone())
+        })
+        .collect();
+    let rebound = Arc::new(Schema::new_with_metadata(fields, src_schema.metadata().clone()));
+    let opts = RecordBatchOptions::new().with_row_count(Some(rb.num_rows()));
+    Ok(RecordBatch::try_new_with_options(rebound, rb.columns().to_vec(), &opts)?)
+}
+
+/// Renders a [`ReconcileReport`] as an auditable CSV reconciliation sheet.
+pub fn render_reconcile_csv(report: &ReconcileReport) -> String {
+    let mut out = String::from(
+        "table,target_table,mode,status,source_rows,sink_rows,vnode_count,drifted_vnode_count,drifted_vnodes,checksum_diffs,repaired_upserts,repaired_deletes\n",
+    );
+    for t in &report.tables {
+        let status = if t.matched { "MATCHED" } else { "DRIFTED" };
+        let sr = t.source_rows.map_or_else(|| "checkpoint".into(), |v| v.to_string());
+        let drifted_str = t.drifted_vnodes.iter().map(u16::to_string).collect::<Vec<_>>().join(";");
+        let csum_str = t.column_checksums.iter().filter(|c| c.diff_scaled_1e6 != 0)
+            .map(|c| format!("{}={}", c.column, c.diff_scaled_1e6)).collect::<Vec<_>>().join(";");
+        let (up, del) = t.repair.as_ref().map_or((0, 0), |r| (r.upserts_applied, r.deletes_applied));
+        out.push_str(&format!(
+            "\"{}\",\"{}\",{},{},{},{},{},{},\"{}\",\"{}\",{},{}\n",
+            t.source_table.replace('"', "\"\""), t.target_table.replace('"', "\"\""),
+            t.mode_used, status, sr, t.sink_rows, t.vnode_count, t.drifted_vnodes.len(),
+            drifted_str, csum_str, up, del,
+        ));
+    }
+    out
 }

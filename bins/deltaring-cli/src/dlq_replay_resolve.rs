@@ -156,13 +156,13 @@ fn resolve_with_identity_policy(
     };
     let pick = |ids: &[&TableId], allow_identity: bool| -> ResolveMatch {
         if renames {
-            let non_id: Vec<TableId> = ids
+            let by_tgt: Vec<TableId> = ids
                 .iter()
-                .filter(|id| target_matches(id) && ***id != parsed)
+                .filter(|id| target_matches(id) && (allow_identity || ***id != parsed))
                 .map(|id| (*id).clone())
                 .collect();
-            if !non_id.is_empty() {
-                return select_unique(spec, ckpt, non_id);
+            if !by_tgt.is_empty() {
+                return select_unique(spec, ckpt, by_tgt);
             }
             if !allow_identity {
                 return ResolveMatch::None;
@@ -498,5 +498,93 @@ mod tests {
         let spec_k = parse_job_yaml_expanded(&yaml_k).unwrap();
         let err_k = resolve_replay_source(&spec_k, &ckpt, "kafka.events", Some(&mut src_k)).unwrap_err();
         assert!(matches!(err_k, ConnectorError::PreflightRejected(_)), "ambiguous kafka topic must fail closed, got {err_k}");
+    }
+
+    #[test]
+    fn r4_p0_1_target_matching_real_source_preserves_explicit_privacy_and_fails_closed_on_conflict() {
+        let key = ephem_priv_key();
+        let ckpt = PersistedSyncCheckpoint::default();
+
+        // Both app.users and public.users map to sink target_namespace=public -> public.users.
+        let mut src_ns: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::new("app", "users"),
+                TableId::new("public", "users"),
+            ],
+        });
+
+        // (i) Explicit privacy rule ONLY on public.users -> MUST select public.users (NOT app.users!).
+        let yaml_pub_only = format!(
+            "version: 1\nname: r4_p0_1_pub_only\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: public\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_pub_only = parse_job_yaml_expanded(&yaml_pub_only).unwrap();
+        let (tid1, _) = resolve_replay_source(&spec_pub_only, &ckpt, "public.users", Some(&mut src_ns)).unwrap();
+        assert_eq!(
+            tid1,
+            TableId::new("public", "users"),
+            "explicit privacy rule on public.users must resolve to public.users, not drop it in favor of app.users"
+        );
+
+        // (ii) Explicit privacy rules on BOTH app.users AND public.users -> MUST fail closed (Ambiguous)!
+        let yaml_both = format!(
+            "version: 1\nname: r4_p0_1_both\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: public\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    rules:\n      app.users:\n        - column: email\n          strategy: mask\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_both = parse_job_yaml_expanded(&yaml_both).unwrap();
+        let err_both = resolve_replay_source(&spec_both, &ckpt, "public.users", Some(&mut src_ns)).unwrap_err();
+        assert!(
+            matches!(err_both, ConnectorError::PreflightRejected(_)),
+            "distinct explicit privacy rules on both app.users and public.users must fail closed, got {err_both}"
+        );
+
+        // (iii) C2 baseline_declared_columns ONLY on public.users (no per-table rule) -> resolves to public.users.
+        let yaml_c2 = format!(
+            "version: 1\nname: r4_p0_1_c2_baseline\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: public\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_c2 = parse_job_yaml_expanded(&yaml_c2).unwrap();
+        let mut ckpt_pub = PersistedSyncCheckpoint::default();
+        ckpt_pub.baseline_declared_columns.insert(
+            TableId::new("public", "users").canonical_key(),
+            vec!["id".into(), "email".into()],
+        );
+        let (tid_c2, _) = resolve_replay_source(&spec_c2, &ckpt_pub, "public.users", Some(&mut src_ns)).unwrap();
+        assert_eq!(tid_c2, TableId::new("public", "users"));
+
+        // (iv) Same for sink.table_name: users with public.audit_log + public.users!
+        let mut src_tbl: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::new("public", "audit_log"),
+                TableId::new("public", "users"),
+            ],
+        });
+        let yaml_tbl_pub = format!(
+            "version: 1\nname: r4_p0_1_tbl_pub\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  table_name: users\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_tbl_pub = parse_job_yaml_expanded(&yaml_tbl_pub).unwrap();
+        let (tid_tbl, _) = resolve_replay_source(&spec_tbl_pub, &ckpt, "public.users", Some(&mut src_tbl)).unwrap();
+        assert_eq!(tid_tbl, TableId::new("public", "users"));
+
+        let mut ckpt_audit = PersistedSyncCheckpoint::default();
+        ckpt_audit.baseline_declared_columns.insert(
+            TableId::new("public", "audit_log").canonical_key(),
+            vec!["id".into(), "email".into()],
+        );
+        let err_tbl_both = resolve_replay_source(&spec_tbl_pub, &ckpt_audit, "public.users", Some(&mut src_tbl)).unwrap_err();
+        assert!(matches!(err_tbl_both, ConnectorError::PreflightRejected(_)));
     }
 }

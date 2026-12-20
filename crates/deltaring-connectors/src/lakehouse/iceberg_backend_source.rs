@@ -28,7 +28,9 @@ use crate::lakehouse::iceberg_model::{
 use crate::lakehouse::iceberg_parquet_scan::{
     iceberg_schema_to_arrow, project_parquet_batch_by_field_id,
 };
-use crate::lakehouse::iceberg_partition::decode_partitioned_manifest_file;
+use crate::lakehouse::iceberg_partition::{
+    decode_partitioned_manifest_file, partition_tuples_equal,
+};
 use crate::lakehouse::storage::SyncObjectBackend;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -161,7 +163,10 @@ fn plan_backend_tasks(
         let dels = eq_dels
             .iter()
             .filter(|(_, q, _, del_spec_id, del_pvals)| {
-                *q > dseq && (del_pvals.is_empty() || *del_spec_id != data_spec_id || *del_pvals == dpvals)
+                *q > dseq
+                    && (del_pvals.is_empty()
+                        || *del_spec_id != data_spec_id
+                        || partition_tuples_equal(del_pvals, &dpvals))
             })
             .map(|(r, _, ids, _, _)| IcebergEqDeleteRef { rel_path: r.clone(), equality_ids: ids.clone() })
             .collect();
@@ -727,6 +732,76 @@ mod tests {
             got,
             vec![(2, "eu".into()), (2, "us".into()), (3, "eu".into())],
             "spec-1 equality delete must apply across spec-0 files AND narrow scope within spec-1"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn int_to_long_partition_widening_applies_equality_deletes_and_upserts() {
+        use arrow_array::Int32Array;
+        use deltaring_connector::IcebergPartitionFieldSpec;
+
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_widened_part_del_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let part_specs = vec![IcebergPartitionFieldSpec {
+            column: "id".into(), transform: "identity".into(), name: Some("id".into()),
+        }];
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "widen_tbl", part_specs).unwrap();
+
+        // Epoch 1: id is Int32 -> spec_id=0 manifest writes PartitionValue::Int(7) & Int(8).
+        let s_i32 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let b1 = RecordBatch::try_new(s_i32, vec![
+            Arc::new(Int32Array::from(vec![7, 8])),
+            Arc::new(Int64Array::from(vec![100, 200])),
+        ]).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[b1]).unwrap();
+
+        // Epoch 2: widen id Int32 -> Int64 and delete id=7i64 + upsert (8i64, 888) & (9i64, 999)
+        // under the SAME spec_id=0 (delete manifest encodes PartitionValue::Long(7) & Long(8)).
+        let s_i64 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("val", DataType::Int64, false),
+        ]));
+        let ups = RecordBatch::try_new(s_i64, vec![
+            Arc::new(Int64Array::from(vec![8, 9])),
+            Arc::new(Int64Array::from(vec![888, 999])),
+        ]).unwrap();
+        let del = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![7]))],
+        ).unwrap();
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 2, committed_at_ms: 1_700_000_001_000,
+            upsert_batches: &[ups], delete_key_batches: &[del], equality_columns: &["id".into()],
+        }).unwrap();
+
+        let tid = TableId::new("default", "widen_tbl");
+        let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut got = Vec::new();
+        while let Some((split, next_cur)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+            for item in src.read_split(&spec, &split).unwrap() {
+                let rb = item.unwrap().payload;
+                let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let vals = rb.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+                for r in 0..rb.num_rows() { got.push((ids.value(r), vals.value(r))); }
+            }
+            cur = Some(next_cur);
+        }
+        got.sort_unstable();
+        assert_eq!(
+            got,
+            vec![(8, 888), (9, 999)],
+            "widened Long(7)/Long(8) equality delete must cancel historical Int(7)/Int(8) rows"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -4,7 +4,7 @@
 > **Phase-0 实测验证摘要（已全部通过，复现：`cargo bench -p deltaring-ring --bench phase0_gates`）**：
 > - `Gate 0.1–0.2`：`FrameEnvelope` 精确 `64B` 零尾部填充，`StringView` 过滤零堆重分配；全列 $\mathbb{Z}$-set 撤回抵消率 `99.99%`；流态 `batch=64` 与批态 `batch=16,384` 输出逐比特一致且五项守恒账本零误差。
 > - `Gate 0.3–0.4`：`VNodePagedColumn<T>` 改为页级 CoW 保障 `Read-Your-Writes`（并发随机写页拷贝 `2.73% < 3%`），跨线程 `rtrb` SPSC 环网微秒级延迟远低于 `< 2 ms` 红线；百万活跃 Key SoA + `ROF` 预取单核吞吐达数百万行/秒。
-> **排期总原则（Core-First, Plumbing-Last）**：按技术壁垒密度与不可替代性严格排序（`P0 -> P6`），先把微内核的计算表达、有状态算子、无锁水位状态机与持久恢复做到极致且 100% 离线确定性可测，最后再挂外围协议、异构连接器与线速性能演进。
+> **排期总原则（Core-First, Plumbing-Last）**：按技术壁垒密度与不可替代性严格排序（`P0 -> P7`），先把微内核的计算表达、有状态算子、无锁水位状态机与持久恢复做到极致且 100% 离线确定性可测，最后再挂外围协议、全栈异构连接器生态与线速性能演进。
 
 ---
 
@@ -114,3 +114,25 @@
 - **MySQL 8.0 `O(1)` 范围分片与直写 Arrow Binlog**：切换至 `O(1)` 主键范围探测与阻塞式带心跳长连接，Binlog Row v2 二进制直接解码至列式 Arrow 数组（免中间文本转换）；3 容器独立实测 `1M + 50k` 达 `903,805 rows/s`、`110.1 ms` 追平、`14.3 MiB` RSS。
 - **ClickHouse 4 路并行 `ArrowStream` 与 Iceberg v2 流式写入 / 有界合并**：ClickHouse `prepare_epoch` 预编码可复用缓冲 + 4 路并行分块 POST；Iceberg v2 全面切换至 4 路并行流式 Parquet 写入器与有界内存 `deltaring compact`（单表 1,000 万行峰值内存由 `1,724 MiB` 降至 `330.8 MiB`，合并耗时 `5.31 s`）。
 - **8 路多表并行回填与合批快照提交**：Runner 引入 8 路多表并发回填与批量并行快照提交，8 核云机 32 表 PG 1,000 万行快照吞吐达 `1,503,146 rows/s`（ClickHouse，对比 Debezium+Kafka 快 `28.1x`、省 `16.7x` 峰值内存）与 `1,421,607 rows/s`（Iceberg v2），并补充 `dst/v03_wire_speed_dst.rs` 确定性仿真覆盖。
+
+---
+
+### 阶段 `P7`（`v0.4.0` 生态扩展：Phase 1 减债 + Wave A / B / C 全栈纯 Rust 连接器）
+
+> **零新增第三方 Crate 红线**：全 3 个波次复用现有 `rustls`（`ring`）、`ureq 3.6`、`rsa 0.9`（启用 `sha2` 特性实现 RS256 JWT）与单一 `Arrow/Parquet 60.2`，保持 0 `tokio`（同步层）、0 `gRPC`/`tonic`、0 `apache-avro`、`OVER_400_COUNT=0`。
+
+- **Phase 1（统一底座与技术债收敛）**：退役旧版局部专用 `LocalIcebergV2*` 与零生产调用 `LakehouseTableSink`/`SinkCommitReceipt`，全本地与 S3 Iceberg 统一归口 `SyncIcebergV2*` + `SyncObjectBackend`；提取 `deltaring-core::fmt_util`；补充标准化 `mysql-to-clickhouse` 与 `pg-to-iceberg-s3` 基准跑道。
+- **Wave A（云存储、REST Catalog 与云数据库加固，`wave_a_*` 4 套测试）**：
+  - 统一 `S3EndpointSpec`（`addressing_style`、`auth_mode` IAM/IRSA/ECS/IMDSv2/Profile、`cas_header_mode`），全面覆盖 AWS S3 / 阿里云 OSS / 腾讯云 COS / Cloudflare R2 / MinIO / SeaweedFS；
+  - `iceberg_rest` 新增 OAuth2 自动刷新、AWS SigV4 REST 签名（Glue / S3 Tables）与 `vended_credentials`（Polaris / Lakekeeper / Nessie / Unity）及实时 `doctor`；
+  - `files` 升级流式 `ArrowWriter` 与 Hive `col=val` 分区 Parquet/JSONL/CSV 读写；
+  - PG/MySQL 云衍生库兼容与 `doctor` 加固（RDS / PolarDB / Supabase / Neon / openGauss、MariaDB 10–11 GTID / TiDB / OceanBase / PolarDB MySQL）。
+- **Wave B（搜索、缓存与流式消息生态，`wave_b_*` 4 套测试）**：
+  - 原生 `elasticsearch`/`opensearch`（并发 `_bulk` NDJSON + `429` 重试 + PIT/`search_after` 源）；
+  - 纯 Rust 同步流水线 `redis`/Valkey（RESP2/3 + Cluster CRC16 + `SCAN`/`XREAD` CDC）；
+  - `kafka` 原生 Schema Registry（Confluent/Redpanda/Karapace 5 字节线头 + 纯 Rust Avro/Protobuf/JSON Schema）；
+  - 纯 Rust 同步 `nats` JetStream Pull 源与 `Nats-Msg-Id` 去重写入。
+- **Wave C（零 gRPC 云数仓与通用 HTTP 批量目标，`wave_c_*` 3 套测试）**：
+  - 共享 `auth_jwt.rs`（RS256 JWT）；原生 `bigquery`（Parquet/NDJSON Load Job + 暂存表 `MERGE INTO` + `tabledata.list`/分页查询源）；
+  - 原生 `snowflake`（SQL REST API v2 + `direct_sql` / `external_s3_stage` Parquet `COPY INTO`）；
+  - 通用 `http` REST/Webhook 并发批量写入（`json_array`/`ndjson`/`cdc_json` + HMAC-SHA256 + `Idempotency-Key`）；配套 12 套生产 `examples/jobs/*.yaml` 模板与 100% 对齐的 `.env.example`。

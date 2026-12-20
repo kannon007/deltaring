@@ -73,12 +73,18 @@ docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --form
 
 | 数据系统 / 协议 | 源端能力（Source） | 目标端能力与提交语义（Sink） | 接入方式 |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`、`ctid` 无主键与主键分片、列式文本解码、`pgoutput` v1/v2 大事务溢写、分区表折叠、TOAST 缓存、逻辑心跳 | 微批 SQL 与 `COPY BINARY` 暂存归并（`SingleTxnLedger` / `Prepared2Pc`）、孤儿 `UNLOGGED` 表回收 | 原生 Safe Rust |
-| **MySQL 8.0 / MariaDB** | TLS `CLIENT_SSL` + `caching_sha2_password` / `mysql_native_password`、复合主键分片、Binlog Row v2 / GTID、Zstd 压缩事务、影子表过滤、主从切换 GTID 续传 | `ON DUPLICATE KEY UPDATE`、局部列更新、在线安全改表（`SingleTxnLedger` / `Xa2Pc`） | 原生 Safe Rust |
-| **Apache Iceberg v2 与文件** | 本地盘、S3 HTTPS SigV4（`If-None-Match` CAS）、Iceberg REST Catalog、隐藏分区（`bucket`/`truncate`/`day`/`hour`）、Equality Delete MoR 读取、Parquet/CSV | 多分区并发 S3 数据文件 + Equality Delete 上传、`AtomicCas`、`deltaring compact` 自动合并与安全孤儿清理 | 原生 Safe Rust |
-| **ClickHouse 24+** | 连接池 HTTPS 键集分片 `ClickHouseSource`（`FORMAT ArrowStream`），原生兼容 `C1` 对账 | 合并 `ArrowStream` POST；Z-set `+1/-1` 零哈希表直映 `CollapsingMergeTree` / `VersionedCollapsingMergeTree`、`ReplacingMergeTree`、去重令牌防重 | 原生 Safe Rust |
+| **PostgreSQL 16 及云原生 PG** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`、RDS/PolarDB/Supabase/Neon/openGauss 适配与 `startup_options`、`pg_stats`/无主键分片、流式 `COPY BINARY/TEXT`、`pgoutput` v1/v2 二进制 OID 白名单、TOAST 缓存、`BufferedCdcStream` | 微批 SQL 与 `COPY BINARY` 暂存归并（`SingleTxnLedger` / `Prepared2Pc`）、长尾类型强转、孤儿 `UNLOGGED` 表回收 | 原生 Safe Rust |
+| **MySQL 8.0 / MariaDB / 云原生 MySQL** | TLS `CLIENT_SSL` + `caching_sha2_password`、自动识别 MariaDB 10/11 GTID / TiDB / OceanBase / PolarDB、`O(1)` 范围分片、直写 Arrow Binlog Row v2 / GTID / Zstd、`BufferedCdcStream` | `ON DUPLICATE KEY UPDATE`、局部列更新、在线安全改表（`SingleTxnLedger` / `Xa2Pc`） | 原生 Safe Rust |
+| **Apache Iceberg v2、REST 与 Hive 文件** | 本地盘与统一 S3/OSS/COS/R2/MinIO（IAM/IMDSv2/IRSA、path/virtual-hosted）、Iceberg REST（OAuth2/SigV4/vended creds：Glue/S3 Tables/Polaris/Lakekeeper/Nessie/Unity）、隐藏分区、MoR 读取、Hive Parquet/JSONL/CSV | 4 路流式 Parquet 与 Equality Delete 上传、`AtomicCas`（`If-None-Match` / OSS 禁止覆盖）、`deltaring compact`、Hive 分区 `files` 写出 | 原生 Safe Rust |
+| **ClickHouse 24+** | 连接池 HTTPS 键集分片 `ClickHouseSource`（`FORMAT ArrowStream`），原生兼容 `C1` 对账 | 4 路并行 `ArrowStream` POST；Z-set `+1/-1` 零哈希表直映 `CollapsingMergeTree` / `VersionedCollapsingMergeTree`、`ReplacingMergeTree`、去重令牌防重 | 原生 Safe Rust |
 | **Apache Doris / StarRocks** | 并行分片 `OlapSource`（TLS） | 多 FE 自动故障切换、实时 `DESCRIBE` 反射、自动动态日期分区、零哈希 `__op` 连接池 HTTP/HTTPS `TwoPhase` Stream Load | 原生 Safe Rust |
-| **Apache Kafka 3.9+** | 纯 Rust 线协议 + TLS（零 `rdkafka`）、`SASL/PLAIN` 与 `SCRAM-SHA-256`、`None/Snappy/LZ4/Zstd`、动态扩分区、`READ_COMMITTED`、5 类列存编解码 | 幂等与事务 `Produce`（`IdempotentReplay` + `InFlightEpochFence`） | 原生 Safe Rust |
+| **Apache Kafka 3.9+ 与 Schema Registry** | 纯 Rust 线协议 + TLS（零 `rdkafka`）、`SASL/PLAIN` 与 `SCRAM-SHA-256`、`None/Snappy/LZ4/Zstd`、`READ_COMMITTED`、5 类编解码 + Confluent/Redpanda/Karapace Schema Registry（纯 Rust Avro/Protobuf/JSON Schema） | 幂等与事务 `Produce`（`IdempotentReplay` + `InFlightEpochFence`）与 Schema Registry 编码 | 原生 Safe Rust |
+| **Elasticsearch / OpenSearch** | PIT / `search_after` 切片 HTTPS 批读源（`watermark_field`、Basic / API Key / Bearer / SigV4 `es`/`aoss`） | 并发连接池 HTTPS `_bulk` NDJSON 写入（确定性 `_id`、`+1`/`-1` 增删改、`429` 局部重试） | 原生 Safe Rust |
+| **Redis / Valkey** | 同步流水线 RESP2/RESP3 TCP+`rustls` 与 Cluster CRC16（`SCAN` 快照 + Redis Streams `XREAD` 实时 CDC） | 流水线 `HASH` / `JSON` 字符串 / `XADD` Stream 写入（`-1` 转 `DEL`、模板键名、可选 TTL） | 原生 Safe Rust |
+| **NATS JetStream** | 同步 TCP+`rustls` JetStream Pull 源（`durable_consumer`、`ack_wait_ms`、列式编解码） | `Nats-Msg-Id` 去重 JetStream 写入 | 原生 Safe Rust |
+| **Google BigQuery** | 纯 HTTPS REST（`tabledata.list` 并行偏移与 `watermark_column` 查询分页；RS256 SA JWT / GCE / Bearer；零 gRPC） | 免费多段/断点续传 Parquet 与 NDJSON Load Job（`jobId` 去重 + 暂存表 `MERGE INTO`）或 `streaming_insert` | 原生 Safe Rust |
+| **Snowflake** | 纯 HTTPS SQL REST API v2（`watermark_column` 分片读；Key-Pair RS256 JWT；零 gRPC） | `direct_sql` 或高吞吐 `external_s3_stage` Parquet `COPY INTO` / `MERGE INTO`（`requestId` 去重） | 原生 Safe Rust |
+| **HTTP / Webhook 批量推送** | — | 并发连接池 HTTPS `POST`/`PUT`（`json_array` / `ndjson` / `cdc_json`、Basic / Bearer / API Key / `HMAC-SHA256`、`Idempotency-Key`、重试） | 原生 Safe Rust |
 | **MongoDB 7** | 独立 `deltaring-mongo-sidecar`（官方驱动 `mongodb = "=3.6.0"` + `bson 3.1`、TLS、`SCRAM-SHA-256`、ExtJSON v2 与 `Decimal128`、`--doctor`）、混合 `_id` 分片、Change Streams `resumeAfter` | 幂等有序 `bulkWrite` + `InFlightEpochFence` | 独立 IPC Sidecar |
 | **Oracle / SQL Server** | `AdbcDialectSource`（子进程隔离）、Oracle `AS OF SCN`/`ROWID`、MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`、分块 LOB + 1-bit 死信、CDC Sidecar 协议 | 方言 `MERGE INTO` / `DELETE` / 暂存表（`AdbcDialectSink`） | ADBC + IPC Sidecar |
 
@@ -107,7 +113,7 @@ deltaring compact job.yaml --target-file-mb 128 --keep-snapshots 5 --gc-orphans
 deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 ```
 
-生产 YAML 模板：[pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_tls.yaml) · [mysql_to_clickhouse.yaml](examples/jobs/mysql_to_clickhouse.yaml) · [mysql_to_doris.yaml](examples/jobs/mysql_to_doris.yaml) · [kafka_to_postgres.yaml](examples/jobs/kafka_to_postgres.yaml) · [mongo_to_iceberg.yaml](examples/jobs/mongo_to_iceberg.yaml) · [pg_reconcile_and_shadow.yaml](examples/jobs/pg_reconcile_and_shadow.yaml)。
+生产 YAML 模板（12 套）：[pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_tls.yaml) · [mysql_to_clickhouse.yaml](examples/jobs/mysql_to_clickhouse.yaml) · [mysql_to_doris.yaml](examples/jobs/mysql_to_doris.yaml) · [kafka_to_postgres.yaml](examples/jobs/kafka_to_postgres.yaml) · [mongo_to_iceberg.yaml](examples/jobs/mongo_to_iceberg.yaml) · [pg_reconcile_and_shadow.yaml](examples/jobs/pg_reconcile_and_shadow.yaml) · [pg_to_elasticsearch.yaml](examples/jobs/pg_to_elasticsearch.yaml) · [pg_to_redis.yaml](examples/jobs/pg_to_redis.yaml) · [pg_to_bigquery.yaml](examples/jobs/pg_to_bigquery.yaml) · [pg_to_snowflake.yaml](examples/jobs/pg_to_snowflake.yaml) · [kafka_sr_to_http.yaml](examples/jobs/kafka_sr_to_http.yaml) · [nats_to_iceberg_rest.yaml](examples/jobs/nats_to_iceberg_rest.yaml)。
 
 ---
 
@@ -147,7 +153,7 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 ### 使用手册（[在线中文文档站](https://kannon007.github.io/deltaring/zh/)）
 - [快速安装与 3 分钟本地 Demo](docs/zh/guide/quickstart.md)
 - [`job.yaml` 全字段配置参考](docs/zh/guide/job-yaml-reference.md)
-- [生产连接器接入指南（PG / MySQL / Iceberg / ClickHouse / Doris）](docs/zh/guide/connectors.md)
+- [生产连接器接入指南（数据库 / 湖仓 / 搜索 / 缓存 / 云数仓）](docs/zh/guide/connectors.md)
 - [生产运维、`systemd` 部署与常见排障](docs/zh/guide/operations.md)
 
 ### 架构设计与贡献者指南

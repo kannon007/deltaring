@@ -1,0 +1,51 @@
+# PostgreSQL 16 (TLS verify_full) -> Google BigQuery Parquet Load + MERGE Sync (Service Account RS256 JWT).
+# Alternatively set `credentials_path: /etc/deltaring/certs/gcp-sa.json` or `auth_mode: gce_metadata` on GKE/GCE.
+# Provide all ${ENV:...} values via /etc/deltaring/pg_to_bigquery.env or shell environment.
+version: 1
+name: pg_to_bigquery
+pipeline_id: 109
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: "${ENV:PG_HOST}"
+  port: 5432
+  user: "${ENV:PG_USER}"
+  password: "${ENV:PG_PASSWORD}"
+  database: "${ENV:PG_DATABASE}"
+  slot_name: deltaring_bq_orders_slot
+  publication: orders_pub
+  create_slot: false
+  streaming_v2: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+tables:
+  include:
+    - public.orders
+
+sink:
+  kind: bigquery
+  project_id: "${ENV:BQ_PROJECT_ID}"
+  dataset: analytics_raw
+  location: US
+  auth_mode: service_account
+  credentials_json: "${ENV:BQ_SERVICE_ACCOUNT_JSON}"
+  load_format: parquet
+  write_strategy: load_job
+  staging_expiration_secs: 3600
+  tls:
+    mode: verify_full
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/pg_to_bigquery
+  checkpoint_interval_ms: 2000
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+
+observability:
+  metrics_bind: "127.0.0.1:9109"

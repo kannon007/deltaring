@@ -1,0 +1,57 @@
+# PostgreSQL 16 (TLS verify_full) -> Elasticsearch / OpenSearch HTTPS Bulk Sync (API Key auth).
+# For Amazon OpenSearch Service or self-managed OpenSearch, `sink.kind: opensearch` is also supported.
+# Provide all ${ENV:...} values via /etc/deltaring/pg_to_elasticsearch.env or shell environment.
+version: 1
+name: pg_to_elasticsearch
+pipeline_id: 107
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: "${ENV:PG_HOST}"
+  port: 5432
+  user: "${ENV:PG_USER}"
+  password: "${ENV:PG_PASSWORD}"
+  database: "${ENV:PG_DATABASE}"
+  slot_name: deltaring_es_orders_slot
+  publication: orders_pub
+  create_slot: false
+  streaming_v2: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+tables:
+  include:
+    - public.orders
+    - public.products
+
+sink:
+  kind: elasticsearch
+  endpoints:
+    - "https://es-node1.internal:9200"
+    - "https://es-node2.internal:9200"
+  auth_mode: api_key
+  api_key: "${ENV:ES_API_KEY}"
+  id_columns:
+    - order_id
+  partial_update: false
+  refresh: "false"
+  max_bulk_docs: 5000
+  max_bulk_bytes: 5242880
+  parallel_workers: 4
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/es-ca.pem
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/pg_to_elasticsearch
+  checkpoint_interval_ms: 1000
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+
+observability:
+  metrics_bind: "127.0.0.1:9107"

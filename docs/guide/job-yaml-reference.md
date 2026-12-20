@@ -30,8 +30,8 @@ observability: { ... }            # Optional; Prometheus /metrics and alert webh
 | :--- | :--- | :--- |
 | `full_snapshot` | Reads full table(s), verifies 5-term ledger, prints JSON exit summary, exits `0` | All sources |
 | `incremental_batch` | Reads incremental changes since last checkpoint, prints JSON exit summary, exits `0` | All batch-capable sources |
-| `snapshot_then_cdc` | Runs parallel snapshot, bridges overlap window, then stays in foreground streaming CDC | `postgres`, `mysql`, `mongodb`, `oracle`, `mssql`, `sidecar` |
-| `cdc_only` | Streams live CDC from current or saved cursor in foreground | `postgres`, `mysql`, `kafka`, `mongodb`, `oracle`, `mssql`, `sidecar` |
+| `snapshot_then_cdc` | Runs parallel snapshot, bridges overlap window, then stays in foreground streaming CDC | `postgres`, `mysql`, `mongodb`, `redis` (`mode: stream_cdc`), `nats`, `oracle`, `mssql`, `sidecar` |
+| `cdc_only` | Streams live CDC from current or saved cursor in foreground | `postgres`, `mysql`, `kafka`, `redis` (`mode: stream_cdc`), `nats`, `mongodb`, `oracle`, `mssql`, `sidecar` |
 
 ---
 
@@ -49,7 +49,7 @@ tls:
   server_name: db.internal                            # TCP endpoints only (SNI override)
 ```
 
-> On HTTP/HTTPS endpoints (`s3`, `clickhouse`, `doris`, `starrocks`, `iceberg_rest`, `callout`, `observability`), `prefer`, `verify_ca`, and `server_name` are rejected fail-closed. `tls.mode: disable` requires `http://`, and enabled TLS modes require `https://`.
+> On HTTP/HTTPS endpoints (`s3`, `clickhouse`, `doris`, `starrocks`, `iceberg_rest`, `elasticsearch`/`opensearch`, `schema_registry`, `bigquery`, `snowflake`, `http`, `callout`, `observability`), `prefer`, `verify_ca`, and `server_name` are rejected fail-closed. `tls.mode: disable` requires `http://`, and enabled TLS modes require `https://`.
 
 ---
 
@@ -70,19 +70,42 @@ Matches catalog-qualified, `schema.table`, or bare `table` names with `*` globs.
 
 | `kind` | Source | Sink | Key Required Fields |
 | :--- | :---: | :---: | :--- |
-| `postgres` | Yes | Yes | `host`, `port` (5432), `user`, `database`; streaming source requires `slot_name`, `publication` (`create_slot: false` default); sink `commit_mode`: `single_txn_ledger` \| `prepared_2pc` |
-| `mysql` | Yes | Yes | `host`, `port` (3306), `user`, `database`, `server_id`, `use_gtid`; sink `commit_mode`: `single_txn_ledger` \| `xa_2pc` |
-| `iceberg` | Batch | Yes | Local `path` OR `s3: { endpoint, bucket, prefix, region, access_key, secret_key }`; sink supports `partition_by: [{ column, transform }]` (`identity`, `bucket[N]`, `truncate[W]`, `year`/`month`/`day`/`hour`) |
-| `iceberg_rest` | Batch | Yes | `uri`, `warehouse`, `token` / `user`+`password`, `s3` or `local_warehouse_dir` |
+| `postgres` | Yes | Yes | `host`, `port` (5432), `user`, `database`; optional `flavor` (`auto` \| `postgres` \| `rds` \| `polardb` \| `supabase` \| `neon` \| `opengauss`), `startup_options`; streaming requires `slot_name`, `publication` (`create_slot: false` default); sink `commit_mode`: `single_txn_ledger` \| `prepared_2pc` |
+| `mysql` | Yes | Yes | `host`, `port` (3306), `user`, `database`, `server_id`, `use_gtid` (auto-detects MySQL 8 / MariaDB 10–11 GTID / TiDB / OceanBase / PolarDB); sink `commit_mode`: `single_txn_ledger` \| `xa_2pc` |
+| `iceberg` | Batch | Yes | Local `path` OR unified `s3:` (`endpoint`, `bucket`, `prefix`, `region`, `addressing_style`, `auth_mode`, `cas_header_mode`); sink supports `partition_by: [{ column, transform }]` (`identity`, `bucket[N]`, `truncate[W]`, `year`/`month`/`day`/`hour`) |
+| `iceberg_rest` | Batch | Yes | `uri`, `warehouse`, `auth_mode` (`none` \| `bearer` \| `basic` \| `oauth2` \| `sigv4`), OAuth2 (`oauth2_token_uri`, `oauth2_client_id`, `oauth2_client_secret`, `oauth2_scope`), SigV4 (`sigv4_service`, `sigv4_region`), `vended_credentials`, `s3` or `local_warehouse_dir` |
 | `clickhouse` | Batch | Yes | `endpoints: [...]`, `database`, `user`, `engine` (`replacing_merge_tree` \| `collapsing_merge_tree` \| `versioned_collapsing_merge_tree` \| `merge_tree`), `sign_column`, `order_by` |
 | `doris` / `starrocks` | Batch | Yes | Source: `fe_mysql_addr`, `user`, `database`; Sink: `fe_http_addr`, `failover_fe_http_addrs`, `fe_mysql_port`, `user`, `database`, optional `partition_by_date: { column, granularity: day \| month, precreate_units, retention_units }` |
-| `kafka` | Stream | Yes | `brokers`, `topics` (source) / `topic` (sink), `sasl_mechanism`, `format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf, ... }` |
-| `files` | Batch | Yes | Exactly one of `path` or `s3`, `format: parquet \| csv` |
+| `kafka` | Stream | Yes | `brokers`, `topics` (source) / `topic` (sink), `sasl_mechanism`, `format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf \| schema_registry, ... }`, optional `schema_registry: { urls, auth_mode, subject_strategy, auto_register, record_name, tls }` |
+| `files` | Batch | Yes | Exactly one of `path` or `s3`, `format: parquet \| csv \| jsonl`; sink `compression` (`zstd` \| `snappy` \| `none`), Hive `partition_by`, `exclude_partition_cols`; source `infer_hive_partitions` |
+| `elasticsearch` / `opensearch` | Batch | Yes | `endpoints: [...]`, `index`, `auth_mode` (`none` \| `basic` \| `api_key` \| `bearer` \| `sigv4`); source: `watermark_field`, `pit_keep_alive`, `slices`, `page_size`; sink: `id_columns`, `partial_update`, `refresh` (`false` \| `wait_for` \| `true`), `max_bulk_docs`, `max_bulk_bytes`, `parallel_workers` |
+| `redis` | Batch / Stream | Yes | `host`, `port` (6379), `username`, `password`, `db`, `cluster_mode`, `pipeline_batch`; source: `mode` (`scan_hash` \| `scan_json` \| `stream_cdc`), `key_pattern`, `streams`, `op_field`; sink: `data_type` (`hash` \| `json_string` \| `stream`), `key_template`, `stream_key`, `ttl_seconds`, `stream_maxlen` |
+| `nats` | Yes | Yes | `servers: [...]`, `stream`, `subject`, `auth_mode` (`none` \| `user_pass` \| `token`), `format` (`raw` \| `cdc_json` \| `jsonl` \| `csv` \| `arrow_ipc` \| `protobuf`); source requires `durable_consumer`, optional `batch_size`, `ack_wait_ms`; sink optional `key_columns` |
+| `bigquery` | Batch | Yes | `project_id`, `dataset`, `location` (`US`), `auth_mode` (`service_account` \| `gce_metadata` \| `bearer_token`), `credentials_path` / `credentials_json` / `bearer_token`; source: `table`, `watermark_column`, `page_rows`, `split_rows`; sink: `table_name`, `load_format` (`parquet` \| `ndjson`), `write_strategy` (`load_job` \| `streaming_insert`), `staging_expiration_secs` |
+| `snowflake` | Batch | Yes | `account`, `user`, `role`, `warehouse`, `database`, `schema` (`PUBLIC`), `private_key_path` / `private_key_pem` (RS256 JWT); source: `table`, `watermark_column`, `split_rows`; sink: `table_name`, `load_mode` (`direct_sql` \| `external_s3_stage`), `external_stage`, `s3`, `max_sql_rows_per_stmt` |
+| `http` | No | Yes | `url`, `health_url`, `method` (`post` \| `put`), `body_format` (`json_array` \| `ndjson` \| `cdc_json`), `auth_mode` (`none` \| `basic` \| `bearer` \| `api_key` \| `hmac_sha256`), `api_key_header`, `hmac_secret`, `hmac_header`, `idempotency_header`, `headers`, `max_batch_rows`, `max_batch_bytes`, `parallel_workers`, `retry_statuses`, `max_retries` |
 | `mongodb` | Yes | Yes | `host`, `port` (27017), `database`, `sidecar_bin`, `schema_mode`, `full_document_update_lookup` |
 | `oracle` / `mssql` | Yes | Yes | `uri` + ADBC/IPC `sidecar_limits` config |
 | `sidecar` | Yes | Yes | `program`, optional `args`, `env`, and `limits` (`SidecarLimitsConfig`) |
 
-Working production templates for major pairs live in [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs).
+### Unified `s3:` Endpoint Block (`iceberg`, `iceberg_rest`, `files`, `snowflake`, `checkpoint_mirror`)
+
+```yaml
+s3:
+  endpoint: "https://s3.us-east-1.amazonaws.com"      # AWS S3, Aliyun OSS, Tencent COS, Cloudflare R2, MinIO, SeaweedFS
+  bucket: "${ENV:S3_BUCKET}"
+  prefix: warehouse/orders
+  region: us-east-1
+  addressing_style: auto                              # auto | path | virtual_hosted
+  auth_mode: auto                                     # auto | static | env | web_identity | ecs | imdsv2 | profile | anonymous
+  access_key: "${ENV:AWS_ACCESS_KEY_ID}"              # Required when auth_mode: static
+  secret_key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+  cas_header_mode: auto                               # auto | if_none_match | oss_forbid_overwrite
+  tls:
+    mode: verify_full
+```
+
+Working production templates for all 12 major pairs live in [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs).
 
 ---
 

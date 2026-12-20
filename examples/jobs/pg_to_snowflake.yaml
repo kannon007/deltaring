@@ -1,0 +1,62 @@
+# PostgreSQL 16 (TLS verify_full) -> Snowflake External S3 Stage Parquet COPY INTO + MERGE Sync.
+# Authenticates to Snowflake SQL REST API v2 via Key-Pair RS256 JWT (`private_key_pem` or `private_key_path`)
+# and stages Parquet batches via S3 (`auth_mode: auto` supports IAM/IMDSv2/IRSA/ECS/env credentials).
+# Provide all ${ENV:...} values via /etc/deltaring/pg_to_snowflake.env or shell environment.
+version: 1
+name: pg_to_snowflake
+pipeline_id: 110
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: "${ENV:PG_HOST}"
+  port: 5432
+  user: "${ENV:PG_USER}"
+  password: "${ENV:PG_PASSWORD}"
+  database: "${ENV:PG_DATABASE}"
+  slot_name: deltaring_sf_orders_slot
+  publication: orders_pub
+  create_slot: false
+  streaming_v2: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+tables:
+  include:
+    - public.orders
+
+sink:
+  kind: snowflake
+  account: "${ENV:SNOWFLAKE_ACCOUNT}"
+  user: "${ENV:SNOWFLAKE_USER}"
+  role: DELTARING_LOADER
+  warehouse: INGEST_WH
+  database: ANALYTICS
+  schema: PUBLIC
+  private_key_pem: "${ENV:SNOWFLAKE_PRIVATE_KEY_PEM}"
+  load_mode: external_s3_stage
+  external_stage: "@ANALYTICS.PUBLIC.DELTARING_STAGE"
+  s3:
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    bucket: "${ENV:SNOWFLAKE_STAGE_S3_BUCKET}"
+    prefix: staging/orders
+    region: us-east-1
+    addressing_style: virtual_hosted
+    auth_mode: auto
+    tls:
+      mode: verify_full
+  tls:
+    mode: verify_full
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/pg_to_snowflake
+  checkpoint_interval_ms: 2000
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+
+observability:
+  metrics_bind: "127.0.0.1:9110"

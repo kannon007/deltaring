@@ -30,8 +30,8 @@ observability: { ... }            # 可选：Prometheus /metrics 与告警 Webho
 | :--- | :--- | :--- |
 | `full_snapshot` | 拉取全量数据，核对五项账本，打印 JSON 结算单后立即 `exit(0)` | 全部数据源 |
 | `incremental_batch` | 拉取上次检查点后的增量变更，打印 JSON 结算单后立即 `exit(0)` | 全部支持批读的数据源 |
-| `snapshot_then_cdc` | 并行分片拉全量，无缝衔接重叠窗口，随后前台持续消费实时流 | `postgres`、`mysql`、`mongodb`、`oracle`、`mssql`、`sidecar` |
-| `cdc_only` | 从当前位点或已有检查点前台持续消费实时变更流 | `postgres`、`mysql`、`kafka`、`mongodb`、`oracle`、`mssql`、`sidecar` |
+| `snapshot_then_cdc` | 并行分片拉全量，无缝衔接重叠窗口，随后前台持续消费实时流 | `postgres`、`mysql`、`mongodb`、`redis`（`mode: stream_cdc`）、`nats`、`oracle`、`mssql`、`sidecar` |
+| `cdc_only` | 从当前位点或已有检查点前台持续消费实时变更流 | `postgres`、`mysql`、`kafka`、`redis`（`mode: stream_cdc`）、`nats`、`mongodb`、`oracle`、`mssql`、`sidecar` |
 
 ---
 
@@ -49,7 +49,7 @@ tls:
   server_name: db.internal                            # 仅 TCP 协议端点支持（SNI 覆盖）
 ```
 
-> 在 HTTP/HTTPS 端点（`s3`、`clickhouse`、`doris`、`starrocks`、`iceberg_rest`、`callout`、`observability`）上配置 `prefer`、`verify_ca` 或 `server_name` 会在启动校验阶段直接拒收。`tls.mode: disable` 必须配 `http://`，启用 TLS 时必须配 `https://`。
+> 在 HTTP/HTTPS 端点（`s3`、`clickhouse`、`doris`、`starrocks`、`iceberg_rest`、`elasticsearch`/`opensearch`、`schema_registry`、`bigquery`、`snowflake`、`http`、`callout`、`observability`）上配置 `prefer`、`verify_ca` 或 `server_name` 会在启动校验阶段直接拒收。`tls.mode: disable` 必须配 `http://`，启用 TLS 时必须配 `https://`。
 
 ---
 
@@ -70,19 +70,42 @@ tables:
 
 | `kind` | 源端 | 目标端 | 关键配置项 |
 | :--- | :---: | :---: | :--- |
-| `postgres` | 支持 | 支持 | `host`、`port`(5432)、`user`、`database`；流模式必填 `slot_name`、`publication`（默认 `create_slot: false`）；目标端 `commit_mode`: `single_txn_ledger` \| `prepared_2pc` |
-| `mysql` | 支持 | 支持 | `host`、`port`(3306)、`user`、`database`、`server_id`、`use_gtid`；目标端 `commit_mode`: `single_txn_ledger` \| `xa_2pc` |
-| `iceberg` | 批读 | 支持 | 本地 `path` 或 `s3: { endpoint, bucket, prefix, region, access_key, secret_key }`；目标端支持 `partition_by: [{ column, transform }]`（`identity`/`bucket[N]`/`truncate[W]`/`year`/`month`/`day`/`hour`） |
-| `iceberg_rest` | 批读 | 支持 | `uri`、`warehouse`、`token` 或 `user`+`password`、`s3` 或 `local_warehouse_dir` |
+| `postgres` | 支持 | 支持 | `host`、`port`(5432)、`user`、`database`；可选 `flavor`（`auto` \| `postgres` \| `rds` \| `polardb` \| `supabase` \| `neon` \| `opengauss`）、`startup_options`；流模式必填 `slot_name`、`publication`（默认 `create_slot: false`）；目标端 `commit_mode`: `single_txn_ledger` \| `prepared_2pc` |
+| `mysql` | 支持 | 支持 | `host`、`port`(3306)、`user`、`database`、`server_id`、`use_gtid`（自动识别 MySQL 8 / MariaDB 10–11 GTID / TiDB / OceanBase / PolarDB）；目标端 `commit_mode`: `single_txn_ledger` \| `xa_2pc` |
+| `iceberg` | 批读 | 支持 | 本地 `path` 或统一 `s3:`（`endpoint`、`bucket`、`prefix`、`region`、`addressing_style`、`auth_mode`、`cas_header_mode`）；目标端支持 `partition_by: [{ column, transform }]`（`identity`/`bucket[N]`/`truncate[W]`/`year`/`month`/`day`/`hour`） |
+| `iceberg_rest` | 批读 | 支持 | `uri`、`warehouse`、`auth_mode`（`none` \| `bearer` \| `basic` \| `oauth2` \| `sigv4`）、OAuth2（`oauth2_token_uri`、`oauth2_client_id`、`oauth2_client_secret`、`oauth2_scope`）、SigV4（`sigv4_service`、`sigv4_region`）、`vended_credentials`、`s3` 或 `local_warehouse_dir` |
 | `clickhouse` | 批读 | 支持 | `endpoints: [...]`、`database`、`user`、`engine`（`replacing_merge_tree` \| `collapsing_merge_tree` \| `versioned_collapsing_merge_tree` \| `merge_tree`）、`sign_column`、`order_by` |
 | `doris` / `starrocks` | 批读 | 支持 | 源端：`fe_mysql_addr`、`user`、`database`；目标端：`fe_http_addr`、`failover_fe_http_addrs`、`fe_mysql_port`、`user`、`database`，可选 `partition_by_date: { column, granularity: day \| month, precreate_units, retention_units }` |
-| `kafka` | 流读 | 支持 | `brokers`、`topics`(源) / `topic`(汇)、`sasl_mechanism`、`format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf, ... }` |
-| `files` | 批读 | 支持 | `path` 与 `s3` 二选一，`format: parquet \| csv` |
+| `kafka` | 流读 | 支持 | `brokers`、`topics`(源) / `topic`(汇)、`sasl_mechanism`、`format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf \| schema_registry, ... }`，可选 `schema_registry: { urls, auth_mode, subject_strategy, auto_register, record_name, tls }` |
+| `files` | 批读 | 支持 | `path` 与 `s3` 二选一，`format: parquet \| csv \| jsonl`；目标端 `compression`（`zstd` \| `snappy` \| `none`）、Hive `partition_by`、`exclude_partition_cols`；源端 `infer_hive_partitions` |
+| `elasticsearch` / `opensearch` | 批读 | 支持 | `endpoints: [...]`、`index`、`auth_mode`（`none` \| `basic` \| `api_key` \| `bearer` \| `sigv4`）；源端：`watermark_field`、`pit_keep_alive`、`slices`、`page_size`；目标端：`id_columns`、`partial_update`、`refresh`（`false` \| `wait_for` \| `true`）、`max_bulk_docs`、`max_bulk_bytes`、`parallel_workers` |
+| `redis` | 批读 / 流读 | 支持 | `host`、`port`(6379)、`username`、`password`、`db`、`cluster_mode`、`pipeline_batch`；源端：`mode`（`scan_hash` \| `scan_json` \| `stream_cdc`）、`key_pattern`、`streams`、`op_field`；目标端：`data_type`（`hash` \| `json_string` \| `stream`）、`key_template`、`stream_key`、`ttl_seconds`、`stream_maxlen` |
+| `nats` | 支持 | 支持 | `servers: [...]`、`stream`、`subject`、`auth_mode`（`none` \| `user_pass` \| `token`）、`format`（`raw` \| `cdc_json` \| `jsonl` \| `csv` \| `arrow_ipc` \| `protobuf`）；源端必填 `durable_consumer`，可选 `batch_size`、`ack_wait_ms`；目标端可选 `key_columns` |
+| `bigquery` | 批读 | 支持 | `project_id`、`dataset`、`location`(`US`)、`auth_mode`（`service_account` \| `gce_metadata` \| `bearer_token`）、`credentials_path`/`credentials_json`/`bearer_token`；源端：`table`、`watermark_column`、`page_rows`、`split_rows`；目标端：`table_name`、`load_format`（`parquet` \| `ndjson`）、`write_strategy`（`load_job` \| `streaming_insert`）、`staging_expiration_secs` |
+| `snowflake` | 批读 | 支持 | `account`、`user`、`role`、`warehouse`、`database`、`schema`(`PUBLIC`)、`private_key_path`/`private_key_pem`（RS256 JWT）；源端：`table`、`watermark_column`、`split_rows`；目标端：`table_name`、`load_mode`（`direct_sql` \| `external_s3_stage`）、`external_stage`、`s3`、`max_sql_rows_per_stmt` |
+| `http` | 否 | 支持 | `url`、`health_url`、`method`（`post` \| `put`）、`body_format`（`json_array` \| `ndjson` \| `cdc_json`）、`auth_mode`（`none` \| `basic` \| `bearer` \| `api_key` \| `hmac_sha256`）、`api_key_header`、`hmac_secret`、`hmac_header`、`idempotency_header`、`headers`、`max_batch_rows`、`max_batch_bytes`、`parallel_workers`、`retry_statuses`、`max_retries` |
 | `mongodb` | 支持 | 支持 | `host`、`port`(27017)、`database`、`sidecar_bin`、`schema_mode`、`full_document_update_lookup` |
 | `oracle` / `mssql` | 支持 | 支持 | `uri` + ADBC/IPC `sidecar_limits` 配置 |
 | `sidecar` | 支持 | 支持 | `program`，可选 `args`、`env` 与 `limits`（`SidecarLimitsConfig`） |
 
-各主力链路的完整生产配置模板见 [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs)。
+### 统一 `s3:` 对象存储配置块（`iceberg` / `iceberg_rest` / `files` / `snowflake` / `checkpoint_mirror`）
+
+```yaml
+s3:
+  endpoint: "https://s3.us-east-1.amazonaws.com"      # 兼容 AWS S3、阿里云 OSS、腾讯云 COS、Cloudflare R2、MinIO、SeaweedFS
+  bucket: "${ENV:S3_BUCKET}"
+  prefix: warehouse/orders
+  region: us-east-1
+  addressing_style: auto                              # auto | path | virtual_hosted
+  auth_mode: auto                                     # auto | static | env | web_identity | ecs | imdsv2 | profile | anonymous
+  access_key: "${ENV:AWS_ACCESS_KEY_ID}"              # auth_mode: static 时必填
+  secret_key: "${ENV:AWS_SECRET_ACCESS_KEY}"
+  cas_header_mode: auto                               # auto | if_none_match | oss_forbid_overwrite
+  tls:
+    mode: verify_full
+```
+
+覆盖全部 12 条主力链路的完整生产配置模板见 [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs)。
 
 ---
 

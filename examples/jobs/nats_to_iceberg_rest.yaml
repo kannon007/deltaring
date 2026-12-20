@@ -1,0 +1,68 @@
+# NATS JetStream (TLS verify_full + Token Auth) -> Apache Iceberg REST Catalog
+# (OAuth2 Client Credentials + Catalog-Vended S3 Credentials for Polaris / Lakekeeper / Unity / Glue).
+# Provide all ${ENV:...} values via /etc/deltaring/nats_to_iceberg_rest.env or shell environment.
+version: 1
+name: nats_to_iceberg_rest
+pipeline_id: 112
+read_mode: cdc_only
+write_mode: upsert
+
+source:
+  kind: nats
+  servers:
+    - "nats-1.internal:4222"
+    - "nats-2.internal:4222"
+  stream: ORDERS_JS
+  subject: "orders.events.>"
+  durable_consumer: deltaring_iceberg_rest
+  auth_mode: token
+  token: "${ENV:NATS_AUTH_TOKEN}"
+  namespace: nats
+  table: order_events
+  pk_columns:
+    - event_id
+  format:
+    type: jsonl
+    columns:
+      - name: event_id
+        data_type: i64
+        nullable: false
+      - name: symbol
+        data_type: utf8_view
+        nullable: false
+      - name: amount
+        data_type: f64
+        nullable: false
+      - name: created_at
+        data_type: timestamptz_us
+        nullable: false
+  batch_size: 1024
+  ack_wait_ms: 30000
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/nats-ca.pem
+
+sink:
+  kind: iceberg_rest
+  uri: "https://polaris.internal/api/catalog"
+  warehouse: lakehouse_prod
+  auth_mode: oauth2
+  oauth2_token_uri: "https://polaris.internal/api/catalog/v1/oauth/tokens"
+  oauth2_client_id: "${ENV:ICEBERG_REST_CLIENT_ID}"
+  oauth2_client_secret: "${ENV:ICEBERG_REST_CLIENT_SECRET}"
+  oauth2_scope: "PRINCIPAL_ROLE:ALL"
+  vended_credentials: true
+  target_namespace: streaming_lake
+  partition_by:
+    - column: created_at
+      transform: day
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/catalog-ca.pem
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/nats_to_iceberg_rest
+  checkpoint_interval_ms: 2000
+
+observability:
+  metrics_bind: "127.0.0.1:9112"

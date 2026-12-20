@@ -1,0 +1,54 @@
+# PostgreSQL 16 (TLS verify_full) -> Redis / Valkey Pipelined Hash Sync (TLS + TTL).
+# Uses pure-Rust sync RESP2/RESP3 pipelining; +1 upserts via HSET + EXPIRE and -1 deletes via DEL.
+# Provide all ${ENV:...} values via /etc/deltaring/pg_to_redis.env or shell environment.
+version: 1
+name: pg_to_redis
+pipeline_id: 108
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: postgres
+  host: "${ENV:PG_HOST}"
+  port: 5432
+  user: "${ENV:PG_USER}"
+  password: "${ENV:PG_PASSWORD}"
+  database: "${ENV:PG_DATABASE}"
+  slot_name: deltaring_redis_profiles_slot
+  publication: profiles_pub
+  create_slot: false
+  streaming_v2: true
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/pg-ca.pem
+
+tables:
+  include:
+    - public.user_profiles
+
+sink:
+  kind: redis
+  host: "${ENV:REDIS_HOST}"
+  port: 6379
+  username: "${ENV:REDIS_USER}"
+  password: "${ENV:REDIS_PASSWORD}"
+  db: 0
+  data_type: hash
+  key_template: "profile:{user_id}"
+  ttl_seconds: 86400
+  pipeline_batch: 512
+  max_pipeline_bytes: 1048576
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/redis-ca.pem
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/pg_to_redis
+  checkpoint_interval_ms: 1000
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+
+observability:
+  metrics_bind: "127.0.0.1:9108"

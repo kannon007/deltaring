@@ -1,0 +1,65 @@
+# Apache Kafka (SASL SCRAM-SHA-256 + Confluent/Redpanda Schema Registry Avro/Protobuf/JSON)
+# -> HTTPS REST / Webhook Bulk Sink (HMAC-SHA256 signature + Idempotency-Key replay safety).
+# Provide all ${ENV:...} values via /etc/deltaring/kafka_sr_to_http.env or shell environment.
+version: 1
+name: kafka_sr_to_http
+pipeline_id: 111
+read_mode: cdc_only
+write_mode: upsert
+
+source:
+  kind: kafka
+  brokers:
+    - "kafka-1.internal:9093"
+    - "kafka-2.internal:9093"
+  topics:
+    - orders.events
+  client_id: deltaring-kafka-sr-http
+  group_id: deltaring_orders_sr_cg
+  start_offset: earliest
+  read_committed: true
+  sasl_mechanism: scram_sha256
+  sasl_username: "${ENV:KAFKA_SASL_USER}"
+  sasl_password: "${ENV:KAFKA_SASL_PASSWORD}"
+  pk_columns:
+    - order_id
+  schema_registry:
+    urls:
+      - "https://schema-registry.internal:8081"
+    auth_mode: bearer
+    token: "${ENV:SCHEMA_REGISTRY_TOKEN}"
+    subject_strategy: topic_name
+    tls:
+      mode: verify_full
+      ca_cert_path: /etc/deltaring/certs/sr-ca.pem
+  format:
+    type: schema_registry
+    schema_type: auto
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/kafka-ca.pem
+
+sink:
+  kind: http
+  url: "https://webhook-ingest.internal/v1/orders/bulk"
+  health_url: "https://webhook-ingest.internal/healthz"
+  method: post
+  body_format: cdc_json
+  auth_mode: hmac_sha256
+  hmac_secret: "${ENV:HTTP_SINK_HMAC_SECRET}"
+  hmac_header: X-DeltaRing-Signature
+  idempotency_header: Idempotency-Key
+  max_batch_rows: 1000
+  max_batch_bytes: 2097152
+  parallel_workers: 4
+  max_retries: 5
+  tls:
+    mode: verify_full
+    ca_cert_path: /etc/deltaring/certs/http-ca.pem
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt/kafka_sr_to_http
+  checkpoint_interval_ms: 1000
+
+observability:
+  metrics_bind: "127.0.0.1:9111"

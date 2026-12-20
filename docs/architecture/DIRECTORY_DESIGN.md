@@ -29,21 +29,24 @@ deltaring/
 │   ├── deltaring-wasm/             # [L2 沙箱层] Wasmtime 5ms 热挂载宿主：ffi_guard.rs(<=150 行唯一 unsafe) + #![forbid(unsafe_code)] 的 ABI v1/v2(多列+每瓦片 reset_arena)
 │   ├── deltaring-connector/        # [L2 连接器底座] 零具体数据库协议：model/cursor/source_api/sink_api、VoqCoordinator(PART_SCRATCH+因果FIFO)、lowering(+lowering_compact)、
 │   │                               #                 fingerprint(65,536桶位掩码快路径)、schema_planner + new_column_guard(C2)、dblog/、bridges/(ADBC隔离+Sidecar)、
-│   │                               #                 job/(yaml-rust2严格YAML1.2 + TlsConfigSpec + 共享ureq连接池http_agent + 脱敏 + status.json)、
+│   │                               #                 job/(yaml-rust2严格YAML1.2 + TlsConfigSpec + s3_spec统一对象存储 + endpoints_m{2..5} + 共享ureq连接池http_agent + 脱敏 + status.json)、
 │   │                               #                 runner/(stage_timing七段计时 + table_executor/voq_parallel按表并行池 + 8路并行回填 + pipeline_prepare + checkpoint_store)
-│   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离：tls_transport(rustls+64KiB BufReader)、硬件加速 auth_crypto/scram、http_sync/http_callout(ureq)、cdc_buffered、
-│   │                               #                 formats/(5类流编解码)、postgres/(TLS+pg_stats/COPY BINARY/TEXT快读+pgoutput v1/v2二进制白名单+COPY BINARY 2PC)、
-│   │                               #                 mysql/(TLS+O(1)范围快读+直写Arrow Binlog/GTID/Zstd/XA)、kafka/(纯Rust线协议+TLS+SASL+压缩+事务)、
-│   │                               #                 lakehouse/(Iceberg v2 4路并行流式写入器/REST/HTTPS S3/隐藏分区/有界内存C4合并/checkpoint_fs_obj)、
+│   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离（全纯同步，零 tokio / 零 gRPC）：tls_transport(rustls+64KiB BufReader)、auth_crypto/scram/auth_jwt(RS256)、
+│   │                               #                 http_sync/http_callout(ureq)、cdc_buffered、formats/(5类流编解码 + schema_registry/avro_wire/proto_text/sr_codec)、
+│   │                               #                 postgres/(TLS+云衍生库cloud_compat/doctor_cloud+pg_stats/COPY BINARY/TEXT+pgoutput v1/v2二进制白名单+COPY BINARY 2PC)、
+│   │                               #                 mysql/(TLS+flavor自动识别MariaDB/TiDB/OceanBase/PolarDB+O(1)范围快读+直写Arrow Binlog/GTID/Zstd/XA)、
+│   │                               #                 kafka/(纯Rust线协议+TLS+SASL+压缩+事务+sr_wiring)、lakehouse/(统一S3/OSS/COS/R2 s3_auth+Iceberg v2 4路流式写入/REST OAuth2&SigV4&vended creds/Hive files/C4合并/doctor)、
 │   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(4路并行ArrowStream+CollapsingMergeTree)、dialects/(Oracle/MSSQL)、
-│   │                               #                 tests/{s3_dst_simulation.rs,dst/{...,v03_wire_speed_dst.rs}}(S3/v0.3 确定性故障注入仿真套件)
+│   │                               #                 search/(ES/OpenSearch并发_bulk与PIT源)、redis/(RESP2/3流水线+Cluster+Streams CDC)、nats/(JetStream Pull/Publish)、
+│   │                               #                 bigquery/(REST Parquet/NDJSON Load & MERGE)、snowflake/(SQL REST v2 & external_s3_stage COPY INTO)、http_sink/(通用REST/Webhook HMAC批量目标)、
+│   │                               #                 tests/{s3_dst_simulation.rs,dst/{...,v03_wire_speed_dst.rs},wave_{a,b,c}_*.rs}(DST 与全生态协议测试套件)
 │   └── deltaring-gateway/          # [L2 外呼内核层] 专注 async_batch/(3-Pass微批执行器+L0录播缓存+预算封顶；已彻底删除 pgwire_srv 与 flight_mesh 死代码)
 ├── bins/
 │   ├── deltaringd/                 # [L3 单作业执行器] `deltaringd run <job.yaml|job.pb>`（全功能默认+Linux jemalloc；--no-default-features --features wasm-jit,callout 零 tokio）
 │   ├── deltaring-cli/              # [L3 完整工具链] `deltaring run/dry-run/diff/status/doctor/recover-table/dlq/reconcile/compact/shadow-diff/compile/inspect/eject/validate-wasm`（含 alloc.rs Linux jemalloc）
 │   └── deltaring-mongo-sidecar/    # [L3 独立 Sidecar] 基于官方 `mongodb = "=3.6.0"` + `bson 3.1` 的进程外 MongoDB Worker（TLS + Change Streams + bulkWrite + `--doctor` JSON 探针）
 ├── examples/
-│   ├── jobs/                       # 6 套经 `examples_yaml_validate` 自动校验的生产模板（PG->Iceberg TLS、MySQL->CH、MySQL->Doris、Kafka->PG 脱敏、Mongo->Iceberg、PG 对账+外呼）
+│   ├── jobs/                       # 12 套经 `examples_yaml_validate` 自动校验的生产模板（PG->Iceberg/ES/Redis/BigQuery/Snowflake/PG对账、MySQL->CH/Doris、Kafka->PG/HTTP、Mongo->Iceberg、NATS->Iceberg REST）
 │   ├── quickstart/                 # 2 套 3 分钟 Docker Compose 本地实时 CDC Demo（pg-to-iceberg、pg-to-clickhouse）
 │   └── wasm-guest-v2/              # Wasm 多列 ABI v2 极简 Rust 客户机示例模板
 ├── benchmarks/                     # 零依赖 Python 3 端到端压测套件（单表/32表 PG->Iceberg/ClickHouse 对比 Debezium+Kafka，含 MySQL->CH 与 PG->Iceberg S3 跑道）与 GCP 一键环境脚本
@@ -128,7 +131,7 @@ flowchart TD
 | `deltaring-plan` | `["df-bridge"]` | `sql-compiler` (`datafusion-sql`, `datafusion-optimizer`)、`wasm`、`wasm-jit` | SQL 编译器可按需启停；无 `sql-compiler` 时保持零 `tokio` |
 | `deltaring-wasm` | `["jit"]` | `jit` (`wasmtime/cranelift`, `wasmtime/wat`) | `--no-default-features` 剥离 Cranelift/WAT，回退轻量原生 AOT 运行时 |
 | `deltaring-connector` | `[]` | 无（纯同步底座，零 `tokio`、零具体 DB 协议） | 收口单作业模型、`yaml-rust2`、`TlsConfigSpec`、共享 `ureq` 池、VOQ、三路下降、同态指纹、死信仓、对账修复与影子沙盒 |
-| `deltaring-connectors` | `["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]` | 无（全纯同步，零 `tokio` / 零 `object_store`） | 插件按需编译，纯同步 `rustls` TLS 与 `ureq` HTTPS 不依赖异步栈 |
+| `deltaring-connectors` | `["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects", "search", "redis", "nats", "cloud_dw", "http_sink"]` | 按需 `--no-default-features --features <...>` 独立裁剪（全纯同步，零 `tokio` / 零 `gRPC` / 零 `apache-avro` / 零 `object_store`） | 插件按需编译，纯同步 `rustls` TLS、`ureq` HTTPS 与 `rsa` RS256 JWT 不依赖异步栈或重型 C/gRPC 驱动 |
 | `deltaring-gateway` | `[]` | 无（全纯同步，零 `tokio` / 零 `futures`） | 专注纯同步 `async_batch`（L0 录播缓存 + 3-Pass 微批执行器），已彻底裁剪 `pgwire_srv`、`flight_mesh` 与旧异步外呼 |
 | `bins/deltaringd` | `["sql-compiler", "wasm-jit", "callout", "jemalloc"]` | `wasm`、`wasm-jit`、`callout`、`sql-compiler`、`jemalloc`（仅 Linux） | 速度优先默认全功能 + Linux `jemalloc`；`--no-default-features --features wasm-jit,callout` 保持零 `tokio`/零 `datafusion-*` |
 | `bins/deltaring-cli` | `["jemalloc"]` | `jemalloc`（仅 Linux，`src/alloc.rs` 挂载） | 完整开发运维与商业 CLI 工具链，零重复编排代码，与 `deltaringd` 共用 `--profile release-max` |

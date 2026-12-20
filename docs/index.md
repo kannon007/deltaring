@@ -19,8 +19,8 @@ hero:
 features:
   - title: Single Binary, Multi-Core Multi-Table Speed
     details: "One declarative job.yaml runs one OS process with zero JVM or Kafka cluster. Verified on 8 vCPU: 1.50M rows/s 32-table PG -> ClickHouse (28.1x faster and 16.7x less peak RAM than Debezium+Kafka), 189 MiB single-table PG peak RSS, and 904k rows/s MySQL 8 -> ClickHouse in 14.3 MiB RSS."
-  - title: JVM-Free Iceberg v2 + Streaming Writer
-    details: 4-way parallel streaming Parquet writer (up to 1.42M rows/s on 32 tables, 331 MiB single-table peak RSS) and Equality Deletes straight to local FS or S3 HTTPS (If-None-Match CAS), with bounded-memory deltaring compact (5.3s–5.7s) and zero Spark cluster.
+  - title: JVM-Free Iceberg v2, Cloud Storage & Full Connector Ecosystem
+    details: "4-way parallel streaming Parquet writer (up to 1.42M rows/s on 32 tables, 331 MiB single-table peak RSS) across AWS S3, OSS, COS, R2, and Iceberg REST catalogs (Glue, Polaris, Lakekeeper, Nessie), plus pure-Rust ClickHouse, Doris/StarRocks, Elasticsearch/OpenSearch, Redis/Valkey, Kafka Schema Registry, NATS, BigQuery, Snowflake, and HTTP bulk sinks."
   - title: Zero-HashMap OLAP & Bit-Exact Determinism
     details: Map DBSP Z-set +1/-1 streams straight into ClickHouse CollapsingMergeTree (4-way ArrowStream POST) and Doris/StarRocks __op 2PC Stream Load. Streaming and batch runs produce bit-identical bytes.
   - title: Self-Healing Checkpoints & 600-Run DST Verified

@@ -73,12 +73,18 @@ All database, broker, lakehouse, webhook, and HTTP callout endpoints support uni
 
 | Engine / Protocol | Source Capabilities | Sink & Commit Guarantee | Integration |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`, keyless (`ctid`) & PK splits, columnar text decode, `pgoutput` v1/v2 streaming txns, partitioned table folding, TOAST cache, logical heartbeat | Micro-batch SQL & `COPY (FORMAT BINARY)` staging (`SingleTxnLedger` / `Prepared2Pc`), orphan `UNLOGGED` GC | Native Safe Rust |
-| **MySQL 8.0 / MariaDB** | TLS `CLIENT_SSL` + `caching_sha2_password` / `mysql_native_password`, composite-PK splits, Binlog Row v2 / GTID, Zstd `Transaction_payload_event`, shadow-table filter, failover GTID re-seek | `ON DUPLICATE KEY UPDATE`, partial updates, safe online DDL (`SingleTxnLedger` / `Xa2Pc`) | Native Safe Rust |
-| **Apache Iceberg v2 & Files** | Local FS, S3 HTTPS SigV4 (`If-None-Match` CAS), Iceberg REST Catalog, hidden partitions (`bucket`/`truncate`/`day`/`hour`), Equality Delete MoR reads, Parquet/CSV files | Multi-partition parallel S3 Parquet data + Equality Delete uploads, `AtomicCas`, `deltaring compact` + fail-closed orphan GC | Native Safe Rust |
-| **ClickHouse 24+** | Pooled HTTPS keyset-split `ClickHouseSource` (`FORMAT ArrowStream`), C1 `reconcile`-compatible | Coalesced `ArrowStream` POST; direct Z-set `+1/-1` -> `CollapsingMergeTree` / `VersionedCollapsingMergeTree`, `ReplacingMergeTree`, `insert_deduplication_token` | Native Safe Rust |
+| **PostgreSQL 16 & Cloud PG** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`, RDS/PolarDB/Supabase/Neon/openGauss flavor & `startup_options`, `pg_stats`/keyless splits, `COPY BINARY/TEXT`, `pgoutput` v1/v2 binary OID allowlist, TOAST cache, `BufferedCdcStream` | Micro-batch SQL & `COPY (FORMAT BINARY)` staging (`SingleTxnLedger` / `Prepared2Pc`), long-tail casts, orphan `UNLOGGED` GC | Native Safe Rust |
+| **MySQL 8.0 / MariaDB / Cloud MySQL** | TLS `CLIENT_SSL` + `caching_sha2_password`, auto-detected MariaDB 10/11 GTID / TiDB / OceanBase / PolarDB, `O(1)` range splits, direct binary-to-Arrow Binlog Row v2 / GTID / Zstd, `BufferedCdcStream` | `ON DUPLICATE KEY UPDATE`, partial updates, safe online DDL (`SingleTxnLedger` / `Xa2Pc`) | Native Safe Rust |
+| **Apache Iceberg v2, REST & Hive Files** | Local FS & unified S3/OSS/COS/R2/MinIO (IAM/IMDSv2/IRSA, path/virtual-hosted), Iceberg REST (OAuth2/SigV4/vended creds: Glue, S3 Tables, Polaris, Lakekeeper, Nessie, Unity), hidden partitions, MoR reads, Hive Parquet/JSONL/CSV | 4-way streaming Parquet + Equality Delete uploads, `AtomicCas` (`If-None-Match` / OSS forbid-overwrite), `deltaring compact`, Hive-partitioned `files` sink | Native Safe Rust |
+| **ClickHouse 24+** | Pooled HTTPS keyset-split `ClickHouseSource` (`FORMAT ArrowStream`), C1 `reconcile`-compatible | 4-way parallel `ArrowStream` POST; direct Z-set `+1/-1` -> `CollapsingMergeTree` / `VersionedCollapsingMergeTree`, `ReplacingMergeTree`, `insert_deduplication_token` | Native Safe Rust |
 | **Apache Doris / StarRocks** | Parallel split `OlapSource` (TLS) | Multi-FE HA failover, live `DESCRIBE` reflection, automatic dynamic date partitions, zero-HashMap `__op` pooled HTTP/HTTPS `TwoPhase` Stream Load | Native Safe Rust |
-| **Apache Kafka 3.9+** | Pure-Rust wire + TLS (zero `rdkafka`), `SASL/PLAIN` & `SCRAM-SHA-256`, `None/Snappy/LZ4/Zstd`, dynamic partitions, `READ_COMMITTED`, 5 columnar codecs (`CDC JSON`/`JSONL`/`CSV`/`Arrow IPC`/`Protobuf`) | Idempotent & transactional `Produce` (`IdempotentReplay` + `InFlightEpochFence`) | Native Safe Rust |
+| **Apache Kafka 3.9+ & Schema Registry** | Pure-Rust wire + TLS (zero `rdkafka`), `SASL/PLAIN` & `SCRAM-SHA-256`, `None/Snappy/LZ4/Zstd`, `READ_COMMITTED`, 5 codecs + Confluent/Redpanda/Karapace Schema Registry (pure-Rust Avro / Protobuf / JSON Schema) | Idempotent & transactional `Produce` (`IdempotentReplay` + `InFlightEpochFence`) with Schema Registry encoding | Native Safe Rust |
+| **Elasticsearch / OpenSearch** | PIT / `search_after` sliced HTTPS source (`watermark_field`, Basic / API Key / Bearer / SigV4 `es`/`aoss`) | Parallel pooled HTTPS `_bulk` NDJSON sink (deterministic `_id`, `+1`/`-1` upsert/delete, `429` partial retry) | Native Safe Rust |
+| **Redis / Valkey** | Sync pipelined RESP2/RESP3 TCP+`rustls` + Cluster CRC16 (`SCAN` snapshot + Redis Streams `XREAD` CDC) | Pipelined `HASH` / `JSON` string / `XADD` Stream sink (`-1` -> `DEL`, key templates, optional TTL) | Native Safe Rust |
+| **NATS JetStream** | Sync TCP+`rustls` JetStream Pull Source (`durable_consumer`, `ack_wait_ms`, columnar codecs) | `Nats-Msg-Id`-deduplicated JetStream publish sink | Native Safe Rust |
+| **Google BigQuery** | Pure-HTTPS REST (`tabledata.list` parallel offset & `watermark_column` query pagination; RS256 SA JWT / GCE / Bearer; zero gRPC) | Free multipart/resumable Parquet & NDJSON Load Jobs (`jobId` dedup + staging `MERGE INTO`) or `streaming_insert` | Native Safe Rust |
+| **Snowflake** | Pure-HTTPS SQL REST API v2 (`watermark_column` splits; Key-Pair RS256 JWT; zero gRPC) | `direct_sql` or high-throughput `external_s3_stage` Parquet `COPY INTO` / `MERGE INTO` (`requestId` dedup) | Native Safe Rust |
+| **HTTP / Webhook Bulk** | — | Parallel pooled HTTPS `POST`/`PUT` (`json_array` / `ndjson` / `cdc_json`, Basic / Bearer / API Key / `HMAC-SHA256`, `Idempotency-Key`, retries) | Native Safe Rust |
 | **MongoDB 7** | Isolated `deltaring-mongo-sidecar` using official `mongodb = "=3.6.0"` + `bson 3.1` (TLS, `SCRAM-SHA-256`, Canonical ExtJSON v2 & `Decimal128`, `--doctor`), mixed `_id` splits, Change Streams `resumeAfter` | Idempotent ordered `bulkWrite` + `InFlightEpochFence` | Isolated IPC Sidecar |
 | **Oracle / SQL Server** | `AdbcDialectSource` (`SubprocessSidecar` isolation), Oracle `AS OF SCN`/`ROWID`, MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`, chunked LOB + 1-bit DLQ, CDC sidecar framing | Dialect `MERGE INTO` / `DELETE` / staging (`AdbcDialectSink`) | ADBC + IPC Sidecar |
 
@@ -107,7 +113,7 @@ deltaring compact job.yaml --target-file-mb 128 --keep-snapshots 5 --gc-orphans
 deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 ```
 
-Production YAML templates: [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_tls.yaml) · [mysql_to_clickhouse.yaml](examples/jobs/mysql_to_clickhouse.yaml) · [mysql_to_doris.yaml](examples/jobs/mysql_to_doris.yaml) · [kafka_to_postgres.yaml](examples/jobs/kafka_to_postgres.yaml) · [mongo_to_iceberg.yaml](examples/jobs/mongo_to_iceberg.yaml) · [pg_reconcile_and_shadow.yaml](examples/jobs/pg_reconcile_and_shadow.yaml).
+Production YAML templates (12): [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_tls.yaml) · [mysql_to_clickhouse.yaml](examples/jobs/mysql_to_clickhouse.yaml) · [mysql_to_doris.yaml](examples/jobs/mysql_to_doris.yaml) · [kafka_to_postgres.yaml](examples/jobs/kafka_to_postgres.yaml) · [mongo_to_iceberg.yaml](examples/jobs/mongo_to_iceberg.yaml) · [pg_reconcile_and_shadow.yaml](examples/jobs/pg_reconcile_and_shadow.yaml) · [pg_to_elasticsearch.yaml](examples/jobs/pg_to_elasticsearch.yaml) · [pg_to_redis.yaml](examples/jobs/pg_to_redis.yaml) · [pg_to_bigquery.yaml](examples/jobs/pg_to_bigquery.yaml) · [pg_to_snowflake.yaml](examples/jobs/pg_to_snowflake.yaml) · [kafka_sr_to_http.yaml](examples/jobs/kafka_sr_to_http.yaml) · [nats_to_iceberg_rest.yaml](examples/jobs/nats_to_iceberg_rest.yaml).
 
 ---
 
@@ -147,7 +153,7 @@ Measured on an isolated **8-vCPU `AMD EPYC 9754` / `30.5 GiB` RAM Linux VM** (`U
 ### User Guides ([Online Docs](https://kannon007.github.io/deltaring/))
 - [Quickstart & Installation](docs/guide/quickstart.md)
 - [`job.yaml` Configuration Reference](docs/guide/job-yaml-reference.md)
-- [Production Connector Setup (Postgres / MySQL / Iceberg / ClickHouse / Doris)](docs/guide/connectors.md)
+- [Production Connector Setup (DBs / Lakehouse / Search / Cache / Cloud DW)](docs/guide/connectors.md)
 - [Operations, `systemd` & Troubleshooting](docs/guide/operations.md)
 
 ### Architecture & Contributor Docs

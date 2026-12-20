@@ -4,14 +4,18 @@
 //! out-of-process [`IpcSidecarBridge`] / [`MongoSidecarConnector`] transports (zero C FFI in
 //! `deltaringd`, isolated `env_clear()`, and C1 reconcile readback).
 
+#[cfg(feature = "mongodb")]
 use std::path::Path;
 
+#[cfg(feature = "mongodb")]
+use deltaring_connector::{
+    MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig, TlsConfigSpec,
+};
 use deltaring_connector::{
     AdbcIsolationMode, AdbcSessionConfig, CommitGuarantee, ConnectorError, IpcSidecarBridge,
-    ManagedBatchSource, ManagedTableSink, MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig,
-    MssqlSinkConfig, MssqlSourceConfig, MultiplexedCdcStream, OpaqueCursor, OracleSinkConfig,
-    OracleSourceConfig, SidecarLimitsConfig, SidecarSinkConfig, SidecarSourceConfig,
-    SinkCapabilities, SinkConfig, SourceCapabilities, SourceConfig, TableId, TlsConfigSpec,
+    ManagedBatchSource, ManagedTableSink, MssqlSinkConfig, MssqlSourceConfig, MultiplexedCdcStream,
+    OpaqueCursor, OracleSinkConfig, OracleSourceConfig, SidecarLimitsConfig, SidecarSinkConfig,
+    SidecarSourceConfig, SinkCapabilities, SinkConfig, SourceCapabilities, SourceConfig, TableId,
 };
 
 #[cfg(feature = "mongodb")]

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use deltaring_connector::TlsConfigSpec;
 use deltaring_connector::{
     ConnectorError, ManagedBatchSource, ManagedTableSink, MultiplexedCdcStream, OpaqueCursor,
@@ -66,6 +66,9 @@ pub fn open_batch_source(
         return Ok(src);
     }
     if let Some(src) = crate::factory_m3::open_m3_batch_source(cfg)? {
+        return Ok(src);
+    }
+    if let Some(src) = crate::factory_m4::open_m4_batch_source(cfg, pipeline_id)? {
         return Ok(src);
     }
     match cfg {
@@ -133,7 +136,10 @@ pub fn open_batch_source(
         | SourceConfig::Oracle(_)
         | SourceConfig::Mssql(_)
         | SourceConfig::Mongodb(_)
-        | SourceConfig::Sidecar(_) => unreachable!("handled by factory_m2/factory_m3"),
+        | SourceConfig::Sidecar(_)
+        | SourceConfig::Elasticsearch(_)
+        | SourceConfig::Redis(_)
+        | SourceConfig::Nats(_) => unreachable!("handled by factory_m2/factory_m3/factory_m4"),
     }
 }
 
@@ -147,6 +153,9 @@ pub fn open_cdc_stream(
     poll_timeout: Duration,
 ) -> Result<Box<dyn MultiplexedCdcStream>, ConnectorError> {
     if let Some(cdc) = crate::factory_m3::open_m3_cdc_stream(cfg, resume_cursor)? {
+        return Ok(cdc);
+    }
+    if let Some(cdc) = crate::factory_m4::open_m4_cdc_stream(cfg, pipeline_id, tables, resume_cursor, poll_timeout)? {
         return Ok(cdc);
     }
     match cfg {
@@ -238,7 +247,10 @@ pub fn open_cdc_stream(
         SourceConfig::Oracle(_)
         | SourceConfig::Mssql(_)
         | SourceConfig::Mongodb(_)
-        | SourceConfig::Sidecar(_) => unreachable!("handled by factory_m3"),
+        | SourceConfig::Sidecar(_)
+        | SourceConfig::Elasticsearch(_)
+        | SourceConfig::Redis(_)
+        | SourceConfig::Nats(_) => unreachable!("handled by factory_m3/factory_m4"),
     }
 }
 
@@ -254,6 +266,9 @@ pub fn open_table_sink(
         return Ok(sink);
     }
     if let Some(sink) = crate::factory_m3::open_m3_table_sink(cfg, target_table, pk_columns)? {
+        return Ok(sink);
+    }
+    if let Some(sink) = crate::factory_m4::open_m4_table_sink(cfg, target_table, pk_columns, pipeline_id)? {
         return Ok(sink);
     }
     let drop_policy = cfg.drop_policy();
@@ -325,8 +340,11 @@ pub fn open_table_sink(
         | SinkConfig::Oracle(_)
         | SinkConfig::Mssql(_)
         | SinkConfig::Mongodb(_)
-        | SinkConfig::Sidecar(_) => {
-            unreachable!("handled by factory_m2/factory_m3")
+        | SinkConfig::Sidecar(_)
+        | SinkConfig::Elasticsearch(_)
+        | SinkConfig::Redis(_)
+        | SinkConfig::Nats(_) => {
+            unreachable!("handled by factory_m2/factory_m3/factory_m4")
         }
     }
 }

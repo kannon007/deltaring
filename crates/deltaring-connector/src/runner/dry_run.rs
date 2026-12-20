@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::job::endpoints_m2::sink_capabilities_m2;
 use crate::job::endpoints_m3::sink_capabilities_m3;
+use crate::job::endpoints_m4::sink_capabilities_m4;
 use crate::job::{JobSpec, MysqlSinkCommitMode, PgSinkCommitMode, SinkConfig};
 use crate::lowering::lower_epoch_batches_with_kinds;
 use crate::model::{ChangelogBatch, CommitGuarantee, ConnectorError, SinkCapabilities, TableSpec};
@@ -65,7 +66,10 @@ pub struct DryRunReport {
 
 /// Derives canonical [`SinkCapabilities`] offline from [`SinkConfig`] without mutating the sink.
 pub fn sink_capabilities_for_config(cfg: &SinkConfig, has_pk: bool) -> SinkCapabilities {
-    if let Some(caps) = sink_capabilities_m2(cfg, has_pk).or_else(|| sink_capabilities_m3(cfg, has_pk)) {
+    if let Some(caps) = sink_capabilities_m2(cfg, has_pk)
+        .or_else(|| sink_capabilities_m3(cfg, has_pk))
+        .or_else(|| sink_capabilities_m4(cfg, has_pk))
+    {
         return caps;
     }
     match cfg {
@@ -138,7 +142,10 @@ pub fn sink_capabilities_for_config(cfg: &SinkConfig, has_pk: bool) -> SinkCapab
         | SinkConfig::Oracle(_)
         | SinkConfig::Mssql(_)
         | SinkConfig::Mongodb(_)
-        | SinkConfig::Sidecar(_) => unreachable!(),
+        | SinkConfig::Sidecar(_)
+        | SinkConfig::Elasticsearch(_)
+        | SinkConfig::Redis(_)
+        | SinkConfig::Nats(_) => unreachable!(),
     }
 }
 

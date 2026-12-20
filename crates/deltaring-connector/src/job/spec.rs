@@ -17,6 +17,7 @@ use crate::job::config_m3::push_callout_secrets;
 pub use crate::job::endpoints::{DropPolicySpec, MysqlSinkCommitMode, PgSinkCommitMode, RedactedString, SinkConfig, SourceConfig};
 use crate::job::endpoints_m2::{push_m2_secrets, validate_m2_sink, validate_m2_source, CompactJobConfig};
 use crate::job::endpoints_m3::{push_m3_secrets, validate_m3_sink, validate_m3_source};
+use crate::job::endpoints_m4::{push_m4_secrets, validate_m4_sink, validate_m4_source};
 use crate::job::kafka_spec::{validate_kafka_sink, validate_kafka_source};
 pub use crate::job::tls_config::{TlsConfigSpec, TlsModeSpec};
 use crate::job::tls_config::{validate_opt_tls_http_url, validate_opt_tls_tcp};
@@ -186,40 +187,23 @@ impl StateConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LimitsConfig {
-    #[serde(default = "d_split_rows")]
-    pub split_target_rows: usize,
-    #[serde(default = "d_min_split_rows")]
-    pub min_split_target_rows: usize,
-    #[serde(default = "d_split_lat_ms")]
-    pub split_target_latency_ms: u64,
-    #[serde(default = "d_snap_parallel")]
-    pub snapshot_parallelism: usize,
-    #[serde(default)]
-    pub table_parallelism: usize,
-    #[serde(default)]
-    pub max_rows_per_sec: Option<u64>,
-    #[serde(default)]
-    pub max_bytes_per_sec: Option<u64>,
-    #[serde(default = "d_max_ev")]
-    pub max_events_per_round: usize,
-    #[serde(default = "d_max_txn")]
-    pub max_txn_mem_bytes: usize,
-    #[serde(default)]
-    pub max_backfill_spill_bytes: Option<usize>,
-    #[serde(default = "d_max_err")]
-    pub max_consecutive_table_errors: u32,
-    #[serde(default = "d_max_retries")]
-    pub max_retry_attempts: u32,
-    #[serde(default = "d_retry_init_ms")]
-    pub retry_initial_backoff_ms: u64,
-    #[serde(default = "d_retry_max_ms")]
-    pub retry_max_backoff_ms: u64,
-    #[serde(default = "d_fjall_cache")]
-    pub fjall_cache_bytes: usize,
-    #[serde(default)]
-    pub cpu_pin_core: Option<usize>,
-    #[serde(default)]
-    pub resource_guard: ResourceGuardConfig,
+    #[serde(default = "d_split_rows")] pub split_target_rows: usize,
+    #[serde(default = "d_min_split_rows")] pub min_split_target_rows: usize,
+    #[serde(default = "d_split_lat_ms")] pub split_target_latency_ms: u64,
+    #[serde(default = "d_snap_parallel")] pub snapshot_parallelism: usize,
+    #[serde(default)] pub table_parallelism: usize,
+    #[serde(default)] pub max_rows_per_sec: Option<u64>,
+    #[serde(default)] pub max_bytes_per_sec: Option<u64>,
+    #[serde(default = "d_max_ev")] pub max_events_per_round: usize,
+    #[serde(default = "d_max_txn")] pub max_txn_mem_bytes: usize,
+    #[serde(default)] pub max_backfill_spill_bytes: Option<usize>,
+    #[serde(default = "d_max_err")] pub max_consecutive_table_errors: u32,
+    #[serde(default = "d_max_retries")] pub max_retry_attempts: u32,
+    #[serde(default = "d_retry_init_ms")] pub retry_initial_backoff_ms: u64,
+    #[serde(default = "d_retry_max_ms")] pub retry_max_backoff_ms: u64,
+    #[serde(default = "d_fjall_cache")] pub fjall_cache_bytes: usize,
+    #[serde(default)] pub cpu_pin_core: Option<usize>,
+    #[serde(default)] pub resource_guard: ResourceGuardConfig,
 }
 
 impl Default for LimitsConfig {
@@ -299,6 +283,7 @@ impl JobSpec {
         }
         push_m2_secrets(&self.source, &self.sink, &mut out);
         push_m3_secrets(&self.source, &self.sink, &mut out);
+        push_m4_secrets(&self.source, &self.sink, &mut out);
         push_callout_secrets(self.transform.as_ref(), &mut out);
         push_mirror_secrets(self.state.checkpoint_mirror.as_ref(), &mut out);
         out
@@ -361,6 +346,7 @@ impl JobSpec {
         }
         validate_m2_source(&self.source, self.read_mode.is_streaming())?;
         validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming())?;
+        validate_m4_source(&self.source, self.read_mode.is_streaming())?;
         match &self.sink {
             SinkConfig::Postgres { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.postgres", true)?,
             SinkConfig::Mysql { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.mysql", true)?,
@@ -375,6 +361,7 @@ impl JobSpec {
         }
         validate_m2_sink(&self.sink)?;
         validate_m3_sink(&self.sink)?;
+        validate_m4_sink(&self.sink)?;
         if let Some(ref tr) = self.transform {
             crate::job::config_m2::validate_transform_m2(tr)?;
         }

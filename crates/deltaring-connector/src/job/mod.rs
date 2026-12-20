@@ -11,6 +11,11 @@ pub mod endpoints;
 mod endpoints_common;
 pub mod endpoints_m2;
 pub mod endpoints_m3;
+pub mod endpoints_m4;
+pub mod endpoints_m4_nats;
+pub mod endpoints_m4_redis;
+pub mod endpoints_m4_search;
+pub mod endpoints_m4_sr;
 pub mod env_expand;
 pub mod http_agent;
 pub mod kafka_spec;
@@ -46,6 +51,12 @@ pub use endpoints_m3::{
     OracleSinkConfig, OracleSourceConfig, SidecarLimitsConfig, SidecarSinkConfig,
     SidecarSourceConfig,
 };
+pub use endpoints_m4_nats::{NatsAuthMode, NatsSinkConfig, NatsSourceConfig};
+pub use endpoints_m4_redis::{RedisSinkConfig, RedisSinkDataType, RedisSourceConfig, RedisSourceMode};
+pub use endpoints_m4_search::{SearchAuthMode, SearchSinkConfig, SearchSourceConfig};
+pub use endpoints_m4_sr::{
+    SchemaRegistryAuthMode, SchemaRegistryConfig, SchemaRegistrySubjectStrategy, SchemaRegistryType,
+};
 pub use env_expand::{
     expand_env_in_value, parse_job_json_expanded, parse_job_yaml_expanded,
     parse_job_yaml_unexpanded, redact_secrets,
@@ -54,7 +65,7 @@ pub use http_agent::{build_ureq_agent, ring_crypto_provider};
 pub use kafka_spec::{
     columns_to_arrow_schema, parse_column_data_type, validate_kafka_sink, validate_kafka_source,
     validate_stream_format, ColumnSpec, KafkaCompressionSpec, KafkaSaslMechanism,
-    KafkaSinkCommitMode, KafkaStartOffset, StreamFormatConfig,
+    KafkaSinkCommitMode, KafkaStartOffset, StreamFormatConfig, StreamFormatSpec,
 };
 pub use metrics_http::{render_prometheus_metrics, MetricsHttpServer};
 pub use spec::{

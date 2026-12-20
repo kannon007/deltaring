@@ -1,8 +1,7 @@
 //! L2 Thin Source & Sink Connector Plugins (`deltaring-connectors`).
 //!
-//! Strictly `#![forbid(unsafe_code)]`, feature-isolated (`postgres`, `lakehouse`, `olap`, `mysql`, `mongodb`, `kafka`, `formats`, `dialects`).
-//! `olap`, `kafka`, `dialects`), and built atop [`deltaring_connector`] with zero lateral coupling
-//! across database plugins.
+//! Strictly `#![forbid(unsafe_code)]`, feature-isolated (`postgres`, `lakehouse`, `olap`, `mysql`, `mongodb`, `kafka`, `formats`, `dialects`, `search`, `redis`, `nats`),
+//! and built atop [`deltaring_connector`] with zero lateral coupling across database plugins.
 
 #![forbid(unsafe_code)]
 
@@ -13,10 +12,12 @@ pub mod clickhouse;
 pub mod doctor;
 mod doctor_db;
 mod doctor_m3;
+mod doctor_m4;
 pub mod error;
 pub mod factory;
 pub mod factory_m2;
 pub mod factory_m3;
+pub mod factory_m4;
 pub mod factory_reconcile;
 #[cfg(feature = "formats")]
 pub mod formats;
@@ -35,10 +36,16 @@ pub mod lakehouse;
 pub mod mongodb;
 #[cfg(feature = "mysql")]
 pub mod mysql;
+#[cfg(feature = "nats")]
+pub mod nats;
 #[cfg(feature = "olap")]
 pub mod olap;
 #[cfg(feature = "postgres")]
 pub mod postgres;
+#[cfg(feature = "redis")]
+pub mod redis;
+#[cfg(feature = "search")]
+pub mod search;
 
 pub use cdc_buffered::{BufferedCdcStream, DEFAULT_CDC_BUFFER_CAPACITY};
 pub use doctor::run_doctor_checks;
@@ -118,9 +125,19 @@ pub use mysql::{
 
 #[cfg(feature = "formats")]
 pub use formats::{
-    build_stream_codec, ArrowIpcCodec, CdcJsonCodec, CsvCodec, EncodedMessage, JsonlCodec,
-    ProtobufCodec, RawBytesCodec, StreamFormatCodec,
+    build_stream_codec, ArrowIpcCodec, AvroWireCodec, CdcJsonCodec, CsvCodec, EncodedMessage,
+    JsonlCodec, ProtobufCodec, RawBytesCodec, RegisteredSchema, SchemaRegistryClient,
+    SchemaRegistryCodec, StreamFormatCodec,
 };
+
+#[cfg(feature = "search")]
+pub use search::{ElasticsearchSink, ElasticsearchSource, SearchDistribution, SearchHttpClient};
+
+#[cfg(feature = "redis")]
+pub use redis::{RedisCdcStream, RedisSink, RedisSource, RespValue};
+
+#[cfg(feature = "nats")]
+pub use nats::{NatsJetStreamCdcStream, NatsJetStreamSink, NatsJetStreamSource};
 
 #[cfg(feature = "kafka")]
 pub use kafka::{

@@ -8,12 +8,11 @@ use deltaring_connector::{
     TlsConfigSpec,
 };
 
-use crate::formats::build_stream_codec;
-
 use super::cluster::{KafkaClusterClient, KafkaClusterConfig};
 use super::record_batch::KafkaCompression;
 use super::sink::{KafkaSinkRuntimeConfig, KafkaTransactionalSink};
 use super::source::{KafkaBatchSource, KafkaMultiplexedCdcStream, KafkaSourceRuntimeConfig};
+use super::sr_wiring::{build_kafka_sink_codec, build_kafka_source_codec, check_kafka_sr_doctor};
 use super::wire_proto::SaslAuthConfig;
 
 fn build_sasl(
@@ -34,12 +33,12 @@ fn source_runtime_cfg(
 ) -> Result<(KafkaSourceRuntimeConfig, std::sync::Arc<dyn crate::formats::StreamFormatCodec>, arrow_schema::SchemaRef), ConnectorError> {
     let SourceConfig::Kafka {
         brokers, topics, client_id, start_offset, read_committed, sasl_mechanism, sasl_username,
-        sasl_password, format, pk_columns, fetch_max_bytes, fetch_max_wait_ms,
+        sasl_password, format, schema_registry, pk_columns, fetch_max_bytes, fetch_max_wait_ms,
         metadata_refresh_ms, connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else {
         return Err(ConnectorError::InvalidInput("expected SourceConfig::Kafka".into()));
     };
-    let (codec, schema) = build_stream_codec(format)?;
+    let (codec, schema) = build_kafka_source_codec(format, schema_registry.as_ref(), topics)?;
     let rcfg = KafkaSourceRuntimeConfig {
         cluster: KafkaClusterConfig {
             brokers: brokers.clone(),
@@ -91,11 +90,11 @@ pub(crate) fn open_kafka_table_sink(
     let SinkConfig::Kafka {
         brokers, topic, client_id, compression, commit_mode, transactional_id,
         transaction_timeout_ms, sasl_mechanism, sasl_username, sasl_password, format,
-        key_columns, connect_timeout_ms, io_timeout_ms, tls, ..
+        schema_registry, key_columns, connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else {
         return Err(ConnectorError::InvalidInput("expected SinkConfig::Kafka".into()));
     };
-    let (codec, _) = build_stream_codec(format)?;
+    let codec = build_kafka_sink_codec(format, schema_registry.as_ref(), topic)?;
     let resolved_keys = if key_columns.is_empty() { pk_columns.to_vec() } else { key_columns.clone() };
     let rcfg = KafkaSinkRuntimeConfig {
         cluster: KafkaClusterConfig {
@@ -124,12 +123,13 @@ pub(crate) fn check_kafka_source_doctor(
 ) {
     let SourceConfig::Kafka {
         brokers, topics, client_id, sasl_mechanism, sasl_username, sasl_password,
-        connect_timeout_ms, io_timeout_ms, tls, ..
+        schema_registry, connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else { return };
     check_kafka_cluster(
         "source", brokers, topics, client_id, *sasl_mechanism, sasl_username.as_deref(),
         sasl_password.as_ref(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub,
     );
+    check_kafka_sr_doctor("source", schema_registry.as_ref(), topics, checks, scrub);
 }
 
 pub(crate) fn check_kafka_sink_doctor(
@@ -139,13 +139,14 @@ pub(crate) fn check_kafka_sink_doctor(
 ) {
     let SinkConfig::Kafka {
         brokers, topic, client_id, sasl_mechanism, sasl_username, sasl_password,
-        connect_timeout_ms, io_timeout_ms, tls, ..
+        schema_registry, connect_timeout_ms, io_timeout_ms, tls, ..
     } = cfg else { return };
     check_kafka_cluster(
         "sink", brokers, std::slice::from_ref(topic), client_id, *sasl_mechanism,
         sasl_username.as_deref(), sasl_password.as_ref(), *connect_timeout_ms, *io_timeout_ms,
         tls.as_ref(), checks, scrub,
     );
+    check_kafka_sr_doctor("sink", schema_registry.as_ref(), std::slice::from_ref(topic), checks, scrub);
 }
 
 #[allow(clippy::too_many_arguments)]

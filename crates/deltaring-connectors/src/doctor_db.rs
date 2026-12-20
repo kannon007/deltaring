@@ -1,12 +1,14 @@
 //! Live Database Endpoint Checks (PG / MySQL) for `deltaring doctor` (`B6.2`).
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::time::Duration;
 
 #[cfg(feature = "postgres")]
 use deltaring_connector::{PgFlavorSpec, PgSinkCommitMode};
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+use deltaring_connector::{SinkConfig, TlsConfigSpec};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
-use deltaring_connector::{DoctorCheck, JobSpec, SinkConfig, TlsConfigSpec};
+use deltaring_connector::{DoctorCheck, JobSpec};
 
 #[cfg(feature = "postgres")]
 #[allow(clippy::too_many_arguments)]

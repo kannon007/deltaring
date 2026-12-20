@@ -3,7 +3,7 @@
 //! Reuses existing `PgCatalogSplitAdapter`, `MysqlCatalogSplitAdapter`, and `SyncIcebergV2Source`
 //! so `deltaring reconcile` scans and hot-repairs target sinks with zero duplicate wire clients.
 
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
+#[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::time::Duration;
 
 use deltaring_connector::{ConnectorError, ManagedBatchSource, SinkConfig, TableId};
@@ -17,6 +17,9 @@ pub fn open_sink_as_batch_source(
     pipeline_id: u32,
 ) -> Result<Box<dyn ManagedBatchSource>, ConnectorError> {
     if let Some(src) = crate::factory_m3::open_m3_sink_as_batch_source(cfg, target_table, pk_columns)? {
+        return Ok(src);
+    }
+    if let Some(src) = crate::factory_m4::open_m4_sink_as_batch_source(cfg, target_table, pk_columns, pipeline_id)? {
         return Ok(src);
     }
     match cfg {
@@ -168,8 +171,14 @@ pub fn open_sink_as_batch_source(
         SinkConfig::Kafka { .. } => Err(ConnectorError::PreflightRejected(
             "Kafka sink is an append/changelog stream topic and does not support table reconcile readback".into(),
         )),
-        SinkConfig::Oracle(_) | SinkConfig::Mssql(_) | SinkConfig::Mongodb(_) | SinkConfig::Sidecar(_) => {
-            unreachable!("handled by factory_m3")
+        SinkConfig::Oracle(_)
+        | SinkConfig::Mssql(_)
+        | SinkConfig::Mongodb(_)
+        | SinkConfig::Sidecar(_)
+        | SinkConfig::Elasticsearch(_)
+        | SinkConfig::Redis(_)
+        | SinkConfig::Nats(_) => {
+            unreachable!("handled by factory_m3/factory_m4")
         }
     }
 }

@@ -61,6 +61,9 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
         | SourceConfig::Mssql(_)
         | SourceConfig::Mongodb(_)
         | SourceConfig::Sidecar(_) => crate::doctor_m3::check_m3_source(spec, &mut checks, &scrub),
+        SourceConfig::Elasticsearch(_)
+        | SourceConfig::Redis(_)
+        | SourceConfig::Nats(_) => crate::doctor_m4::check_m4_source(spec, &mut checks, &scrub),
         #[allow(unreachable_patterns)]
         _ => {}
     }
@@ -166,6 +169,9 @@ fn check_sink(
         | SinkConfig::Mssql(_)
         | SinkConfig::Mongodb(_)
         | SinkConfig::Sidecar(_) => crate::doctor_m3::check_m3_sink(spec, checks, scrub),
+        SinkConfig::Elasticsearch(_)
+        | SinkConfig::Redis(_)
+        | SinkConfig::Nats(_) => crate::doctor_m4::check_m4_sink(spec, checks, scrub),
         #[allow(unreachable_patterns)]
         _ => {}
     }

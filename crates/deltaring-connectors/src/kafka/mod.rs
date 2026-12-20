@@ -9,6 +9,7 @@ pub mod record_batch;
 pub mod sink;
 mod sink_codec;
 pub mod source;
+pub(crate) mod sr_wiring;
 mod wire_codec;
 pub mod wire_proto;
 pub mod wire_txn;

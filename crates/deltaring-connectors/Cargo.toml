@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-default = ["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects"]
+default = ["postgres", "mysql", "mongodb", "lakehouse", "olap", "formats", "kafka", "dialects", "search", "redis", "nats"]
 postgres = []
 mysql = ["dep:zstd"]
 mongodb = []
@@ -15,6 +15,9 @@ olap = []
 formats = ["dep:prost", "dep:prost-types"]
 kafka = ["formats", "dep:snap", "dep:zstd", "dep:lz4_flex"]
 dialects = []
+search = ["formats"]
+redis = ["formats"]
+nats = ["formats"]
 
 [dependencies]
 deltaring-core.workspace = true

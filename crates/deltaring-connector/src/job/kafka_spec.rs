@@ -8,6 +8,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::job::endpoints_m4_sr::SchemaRegistryType;
 use crate::model::ConnectorError;
 
 pub(crate) fn d_true() -> bool { true }
@@ -157,7 +158,17 @@ pub enum StreamFormatConfig {
         #[serde(default)]
         columns: Vec<ColumnSpec>,
     },
+    #[serde(rename = "schema_registry")]
+    SchemaRegistry {
+        #[serde(default)]
+        schema_type: SchemaRegistryType,
+        #[serde(default)]
+        columns: Vec<ColumnSpec>,
+    },
 }
+
+/// Alias kept for declarative format specs referencing stream format config.
+pub type StreamFormatSpec = StreamFormatConfig;
 
 /// Parses a declarative SQL/Arrow type string into an Apache Arrow [`DataType`].
 pub fn parse_column_data_type(spec: &str) -> Result<DataType, ConnectorError> {
@@ -224,7 +235,8 @@ pub fn validate_stream_format(fmt: &StreamFormatConfig) -> Result<(), ConnectorE
             let _ = columns_to_arrow_schema(columns)?;
             Ok(())
         }
-        StreamFormatConfig::ArrowIpc { columns } => {
+        StreamFormatConfig::ArrowIpc { columns }
+        | StreamFormatConfig::SchemaRegistry { columns, .. } => {
             if !columns.is_empty() {
                 let _ = columns_to_arrow_schema(columns)?;
             }

@@ -10,13 +10,17 @@
 //! - `RawBytesCodec`: zero-parse raw payload passthrough (`payload: BinaryView, ts_ms: Int64`)
 
 pub mod arrow_ipc;
+pub mod avro_wire;
 pub(crate) mod columnar;
 pub mod csv_codec;
 mod json_scan;
 pub mod jsonl;
+pub mod proto_text;
 pub mod protobuf;
 mod protobuf_wire;
 mod scalar_parse;
+pub mod schema_registry;
+pub mod sr_codec;
 
 use std::sync::Arc;
 
@@ -34,9 +38,12 @@ use deltaring_core::{DeltaBatch, FrameEnvelope};
 use crate::auth_crypto::base64_decode;
 
 pub use arrow_ipc::ArrowIpcCodec;
+pub use avro_wire::AvroWireCodec;
 pub use csv_codec::CsvCodec;
 pub use jsonl::{CdcJsonCodec, JsonlCodec};
 pub use protobuf::ProtobufCodec;
+pub use schema_registry::{RegisteredSchema, SchemaRegistryClient};
+pub use sr_codec::SchemaRegistryCodec;
 
 /// Single encoded stream record ready for Kafka / message-bus production.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +240,9 @@ pub fn build_stream_codec(
             };
             Ok((Arc::new(codec), schema))
         }
+        StreamFormatConfig::SchemaRegistry { .. } => Err(ConnectorError::InvalidInput(
+            "schema_registry format requires SchemaRegistryConfig (use SchemaRegistryCodec::from_config)".into(),
+        )),
     }
 }
 

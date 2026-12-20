@@ -1,0 +1,361 @@
+//! Redis / Valkey `SCAN` Batch Source & Reconcile Readback (`redis::source`).
+//!
+//! Supports `scan_hash` (`SCAN` + pipelined `HGETALL`) and `scan_json` (`SCAN` + `MGET` / cluster
+//! pipelined `GET`) into Arrow builders with 1-bit `dlq_mask` row isolation, plus `from_sink_config`
+//! readback for `deltaring reconcile`. Re-exports [`RedisCdcStream`] from `redis::cdc`.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::{ArrayRef, RecordBatch, StringViewArray};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use deltaring_connector::{
+    columns_to_arrow_schema, ConnectorError, NamespaceFilter, OpaqueCursor, RedisSinkConfig,
+    RedisSinkDataType, RedisSourceConfig, RedisSourceMode, SourceCapabilities, SourceMetadata,
+    SplitCursor, SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
+};
+use deltaring_core::{DeltaBatch, DlqErrorCode};
+use serde::{Deserialize, Serialize};
+
+use crate::formats::columnar::RowBatchBuilder;
+use crate::formats::{JsonlCodec, StreamFormatCodec};
+
+pub use super::cdc::{RedisCdcStream, RedisStreamCursor};
+use super::client::RedisClientConfig;
+use super::cluster::RedisSession;
+use super::codec::{
+    append_resp_cell, default_stream_schema, fallback_scan_schema, key_template_to_glob,
+    schema_col_map,
+};
+use super::resp::{encode_command, encode_command_strs, RespValue};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RedisScanCursor {
+    nodes: Vec<(String, u16)>,
+    node_idx: usize,
+    scan_cursor: String,
+    next_split_id: u64,
+    done: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RedisScanSplit {
+    node_host: String,
+    node_port: u16,
+    keys: Vec<String>,
+}
+
+/// Pure Safe-Rust Redis / Valkey `SCAN` snapshot & reconcile readback source (`ManagedBatchSource`).
+pub struct RedisSource {
+    cfg: RedisSourceConfig,
+    session: RedisSession,
+    pipeline_id: u32,
+    reconcile_mode: bool,
+    resolved_schema: Option<SchemaRef>,
+    epoch_seq: u64,
+}
+
+impl RedisSource {
+    pub fn from_config(cfg: &RedisSourceConfig, pipeline_id: u32) -> Result<Self, ConnectorError> {
+        cfg.validate(false)?;
+        let session = RedisSession::connect(RedisClientConfig::from_source_config(cfg))?;
+        let resolved_schema = (!cfg.schema.is_empty()).then(|| columns_to_arrow_schema(&cfg.schema)).transpose()?;
+        Ok(Self { cfg: cfg.clone(), session, pipeline_id, reconcile_mode: false, resolved_schema, epoch_seq: 1 })
+    }
+
+    /// Opens a read-only `SCAN` source from a [`RedisSinkConfig`] for `deltaring reconcile`.
+    pub fn from_sink_config(
+        cfg: &RedisSinkConfig,
+        target: &TableId,
+        pk_columns: &[String],
+        pipeline_id: u32,
+    ) -> Result<Self, ConnectorError> {
+        cfg.validate()?;
+        let mode = match cfg.data_type {
+            RedisSinkDataType::Hash => RedisSourceMode::ScanHash,
+            RedisSinkDataType::JsonString => RedisSourceMode::ScanJson,
+            RedisSinkDataType::Stream => {
+                return Err(ConnectorError::PreflightRejected(
+                    "Redis stream sink is append-only and does not support reconcile readback".into(),
+                ));
+            }
+        };
+        let src_cfg = RedisSourceConfig {
+            host: cfg.host.clone(),
+            port: cfg.port,
+            username: cfg.username.clone(),
+            password: cfg.password.clone(),
+            db: cfg.db,
+            cluster_mode: cfg.cluster_mode,
+            mode,
+            key_pattern: key_template_to_glob(&cfg.key_template, &target.name, pk_columns),
+            streams: Vec::new(),
+            op_field: "_op".into(),
+            scan_count: cfg.pipeline_batch.max(256),
+            pipeline_batch: cfg.pipeline_batch,
+            xread_block_ms: 250,
+            namespace: target.namespace.clone(),
+            table: target.name.clone(),
+            schema: Vec::new(),
+            pk_columns: pk_columns.to_vec(),
+            connect_timeout_ms: cfg.connect_timeout_ms,
+            io_timeout_ms: cfg.io_timeout_ms,
+            tls: cfg.tls.clone(),
+        };
+        let mut src = Self::from_config(&src_cfg, pipeline_id)?;
+        src.reconcile_mode = true;
+        Ok(src)
+    }
+
+    pub fn open_cdc_stream(
+        cfg: &RedisSourceConfig,
+        pipeline_id: u32,
+        tables: &[TableSpec],
+        resume_cursor: Option<&OpaqueCursor>,
+        poll_timeout: Duration,
+    ) -> Result<RedisCdcStream, ConnectorError> {
+        RedisCdcStream::connect(cfg, pipeline_id, tables, resume_cursor, poll_timeout)
+    }
+
+    fn scan_page(&mut self, host: &str, port: u16, cursor: &str, count: usize) -> Result<(String, Vec<String>), ConnectorError> {
+        let count_s = count.max(1).to_string();
+        let reply = self.session.conn_for(host, port)?.exec_str_cmd(&["SCAN", cursor, "MATCH", &self.cfg.key_pattern, "COUNT", &count_s])?;
+        if let RespValue::Error(e) = reply {
+            return Err(ConnectorError::Protocol(format!("Redis SCAN failed: {e}")));
+        }
+        let mut arr = reply.into_array().filter(|a| a.len() == 2)
+            .ok_or_else(|| ConnectorError::Protocol("Redis SCAN returned malformed reply".into()))?;
+        let keys_val = arr.pop().unwrap();
+        let next_cur = arr[0].as_str().ok_or_else(|| ConnectorError::Protocol("Redis SCAN cursor not UTF-8".into()))?.to_string();
+        let keys = keys_val.into_array().unwrap_or_default().into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        Ok((next_cur, keys))
+    }
+
+    fn infer_schema_from_sample(&mut self) -> Result<SchemaRef, ConnectorError> {
+        if self.cfg.mode == RedisSourceMode::StreamCdc {
+            return Ok(default_stream_schema());
+        }
+        let (mut sample_keys, mut sample_node) = (Vec::new(), None);
+        for (h, p) in self.session.scan_nodes() {
+            let mut cur = "0".to_string();
+            for _ in 0..8 {
+                let (next, keys) = self.scan_page(&h, p, &cur, 64)?;
+                if !keys.is_empty() {
+                    sample_node = Some((h.clone(), p));
+                    sample_keys.extend(keys.into_iter().take(16 - sample_keys.len()));
+                }
+                if sample_keys.len() >= 16 || next == "0" { break; }
+                cur = next;
+            }
+            if !sample_keys.is_empty() { break; }
+        }
+        let include_key = !self.reconcile_mode || self.cfg.pk_columns.iter().any(|k| k == "_key");
+        let Some((nh, np)) = sample_node else {
+            return Ok(fallback_scan_schema(include_key, &self.cfg.pk_columns));
+        };
+        let mut cols = BTreeSet::new();
+        match self.cfg.mode {
+            RedisSourceMode::ScanHash => {
+                let mut buf = Vec::new();
+                for k in &sample_keys { encode_command_strs(&mut buf, &["HGETALL", k]); }
+                for rep in self.session.conn_for(&nh, np)?.exec_pipeline(&buf, sample_keys.len())? {
+                    if let Some(pairs) = rep.into_map_pairs() {
+                        for (k, _) in pairs {
+                            if let Some(name) = k.as_str() { cols.insert(name.to_string()); }
+                        }
+                    }
+                }
+            }
+            RedisSourceMode::ScanJson => {
+                for v in self.fetch_json_chunk(&nh, np, &sample_keys)? {
+                    if let Some(b) = v.as_bytes() {
+                        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(b) {
+                            cols.extend(map.keys().cloned());
+                        }
+                    }
+                }
+            }
+            RedisSourceMode::StreamCdc => unreachable!(),
+        }
+        if cols.is_empty() {
+            return Ok(fallback_scan_schema(include_key, &self.cfg.pk_columns));
+        }
+        let mut fields = Vec::with_capacity(cols.len() + usize::from(include_key));
+        if include_key && !cols.contains("_key") {
+            fields.push(Field::new("_key", DataType::Utf8View, false));
+        }
+        for name in cols {
+            fields.push(Field::new(name, DataType::Utf8View, true));
+        }
+        Ok(Arc::new(Schema::new(fields)))
+    }
+
+    fn fetch_json_chunk(&mut self, host: &str, port: u16, keys: &[String]) -> Result<Vec<RespValue>, ConnectorError> {
+        let mut buf = Vec::with_capacity(keys.len() * 24);
+        if self.session.is_cluster() {
+            for k in keys { encode_command_strs(&mut buf, &["GET", k]); }
+            self.session.conn_for(host, port)?.exec_pipeline(&buf, keys.len())
+        } else {
+            let mut args: Vec<&[u8]> = Vec::with_capacity(1 + keys.len());
+            args.push(b"MGET");
+            for k in keys { args.push(k.as_bytes()); }
+            encode_command(&mut buf, &args);
+            let first = self.session.conn_for(host, port)?.exec_pipeline(&buf, 1)?.pop().unwrap_or(RespValue::Null);
+            if let RespValue::Error(e) = first {
+                return Err(ConnectorError::Protocol(format!("Redis MGET failed: {e}")));
+            }
+            Ok(first.into_array().unwrap_or_default())
+        }
+    }
+
+    fn decode_hash_chunk(&mut self, schema: &SchemaRef, keys: &[String], replies: Vec<RespValue>) -> Result<Option<DeltaBatch>, ConnectorError> {
+        let col_map = schema_col_map(schema);
+        let key_ci = col_map.get("_key").copied();
+        let mut builder = RowBatchBuilder::new(schema, keys.len())?;
+        for (k, rep) in keys.iter().zip(replies) {
+            if rep.is_null() { continue; }
+            if rep.as_error().is_some() { builder.push_null_row(Some(DlqErrorCode::ParseError)); continue; }
+            let Some(pairs) = rep.into_map_pairs() else { builder.push_null_row(Some(DlqErrorCode::ParseError)); continue; };
+            if pairs.is_empty() { continue; }
+            let (expected, mut dirty) = (builder.rows + 1, false);
+            if let Some(ci) = key_ci {
+                if !builder.cols[ci].append_str(k) { dirty = true; }
+            }
+            for (fk, fv) in pairs {
+                let Some(fname) = fk.as_str() else { dirty = true; continue; };
+                if let Some(&ci) = col_map.get(fname) {
+                    if builder.cols[ci].len() < expected && !append_resp_cell(&mut builder.cols[ci], &fv) {
+                        dirty = true;
+                    }
+                }
+            }
+            builder.pad_current_row(dirty);
+        }
+        if builder.rows == 0 { return Ok(None); }
+        let ep = self.epoch_seq;
+        self.epoch_seq = self.epoch_seq.saturating_add(1);
+        Ok(Some(builder.finish(self.pipeline_id, 1, ep, 0, None, None)?.batch))
+    }
+
+    fn decode_json_chunk(&mut self, schema: &SchemaRef, keys: &[String], replies: Vec<RespValue>) -> Result<Option<DeltaBatch>, ConnectorError> {
+        let (mut live_keys, mut raw_bufs) = (Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()));
+        for (k, rep) in keys.iter().zip(replies) {
+            if rep.is_null() { continue; }
+            live_keys.push(k.as_str());
+            let raw = match rep.as_bytes() {
+                Some(b) if !b.iter().all(|c| c.is_ascii_whitespace()) => b.to_vec(),
+                _ => vec![0xFF], // empty/non-bytes -> isolate via 1-bit dlq_mask
+            };
+            raw_bufs.push(raw);
+        }
+        if live_keys.is_empty() { return Ok(None); }
+        let slices: Vec<(&[u8], i64)> = raw_bufs.iter().map(|b| (b.as_slice(), 0i64)).collect();
+        let ep = self.epoch_seq;
+        self.epoch_seq = self.epoch_seq.saturating_add(1);
+        let mut cb = JsonlCodec.decode_batch(&slices, schema, self.pipeline_id, 1, ep)?;
+        if cb.batch.payload.num_rows() == live_keys.len() {
+            if let Ok(k_ci) = cb.batch.payload.schema().index_of("_key") {
+                let mut cols = cb.batch.payload.columns().to_vec();
+                cols[k_ci] = Arc::new(StringViewArray::from(live_keys)) as ArrayRef;
+                cb.batch.payload = RecordBatch::try_new(cb.batch.payload.schema(), cols)?;
+            }
+        }
+        Ok(Some(cb.batch))
+    }
+}
+
+impl SourceMetadata for RedisSource {
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            supports_cdc: self.cfg.mode == RedisSourceMode::StreamCdc,
+            supports_exported_snapshot: false,
+            emits_full_before_image: false,
+            emits_unchanged_large_cols: true,
+        }
+    }
+
+    fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+        let raw_ids: Vec<TableId> = if self.cfg.mode == RedisSourceMode::StreamCdc {
+            self.cfg.streams.iter().map(|s| TableId::new(&self.cfg.namespace, s)).collect()
+        } else {
+            vec![TableId::new(&self.cfg.namespace, &self.cfg.table)]
+        };
+        Ok(raw_ids.into_iter().filter(|tid| {
+            filter.namespaces.as_ref().is_none_or(|nss| nss.is_empty() || nss.iter().any(|n| n == &tid.namespace))
+        }).collect())
+    }
+
+    fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+        let schema = match self.resolved_schema {
+            Some(ref s) => Arc::clone(s),
+            None => {
+                let inferred = self.infer_schema_from_sample()?;
+                self.resolved_schema = Some(Arc::clone(&inferred));
+                inferred
+            }
+        };
+        Ok(TableSpec::new(table.clone(), schema, self.cfg.pk_columns.clone()))
+    }
+}
+
+impl SplitEnumerator for RedisSource {
+    fn next_split(&mut self, _spec: &TableSpec, cursor: Option<&SplitCursor>, target_rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        if self.cfg.mode == RedisSourceMode::StreamCdc { return Ok(None); }
+        let mut st: RedisScanCursor = match cursor {
+            Some(c) if !c.0.is_empty() => serde_json::from_slice(&c.0).map_err(|e| ConnectorError::InvalidInput(format!("bad Redis scan cursor: {e}")))?,
+            _ => RedisScanCursor { nodes: self.session.scan_nodes(), node_idx: 0, scan_cursor: "0".into(), next_split_id: 1, done: false },
+        };
+        let want = target_rows.max(1).min(self.cfg.scan_count.max(1));
+        while !st.done && st.node_idx < st.nodes.len() {
+            let (host, port) = st.nodes[st.node_idx].clone();
+            let mut collected = Vec::new();
+            loop {
+                let (next_cur, keys) = self.scan_page(&host, port, &st.scan_cursor, self.cfg.scan_count)?;
+                collected.extend(keys);
+                if next_cur == "0" {
+                    st.node_idx += 1;
+                    st.scan_cursor = "0".into();
+                    if st.node_idx >= st.nodes.len() { st.done = true; }
+                    break;
+                }
+                st.scan_cursor = next_cur;
+                if collected.len() >= want { break; }
+            }
+            if !collected.is_empty() {
+                let split_id = st.next_split_id.max(1);
+                st.next_split_id = split_id.saturating_add(1);
+                let payload = serde_json::to_vec(&RedisScanSplit { node_host: host, node_port: port, keys: collected })
+                    .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+                let next_cur = SplitCursor(serde_json::to_vec(&st).map_err(|e| ConnectorError::Protocol(e.to_string()))?);
+                return Ok(Some((SplitDesc { split_id, payload }, next_cur)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl SplitReader for RedisSource {
+    fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        let info: RedisScanSplit = serde_json::from_slice(&split.payload)
+            .map_err(|e| ConnectorError::InvalidInput(format!("bad Redis scan split: {e}")))?;
+        let mut batches = Vec::new();
+        for chunk in info.keys.chunks(self.cfg.pipeline_batch.max(1)) {
+            let maybe = match self.cfg.mode {
+                RedisSourceMode::ScanHash => {
+                    let mut buf = Vec::with_capacity(chunk.len() * 32);
+                    for k in chunk { encode_command_strs(&mut buf, &["HGETALL", k]); }
+                    let reps = self.session.conn_for(&info.node_host, info.node_port)?.exec_pipeline(&buf, chunk.len())?;
+                    self.decode_hash_chunk(&spec.schema, chunk, reps)?
+                }
+                RedisSourceMode::ScanJson => {
+                    let reps = self.fetch_json_chunk(&info.node_host, info.node_port, chunk)?;
+                    self.decode_json_chunk(&spec.schema, chunk, reps)?
+                }
+                RedisSourceMode::StreamCdc => None,
+            };
+            if let Some(db) = maybe { batches.push(db); }
+        }
+        Ok(Box::new(batches.into_iter().map(Ok)))
+    }
+}

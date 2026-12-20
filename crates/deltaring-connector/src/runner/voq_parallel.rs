@@ -291,6 +291,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                                 self.voq.mark_table_committed(&tid, c);
                             }
                         }
+                        if self.fingerprints.get(&tid).is_some_and(|f| !f.is_enabled()) {
+                            self.fingerprints.remove(&tid);
+                        }
                         res
                     }
                     Err(e) => Err(e),

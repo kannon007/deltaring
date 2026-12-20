@@ -143,34 +143,46 @@ fn resolve_with_identity_policy(
     ckpt: &PersistedSyncCheckpoint,
     tbl_name: &str,
     candidates: &[TableId],
-    forbid_unproven_sink_identity: bool,
+    require_proven_sink_identity: bool,
 ) -> ResolveMatch {
     let parsed = parse_table_ref(tbl_name);
     let renames = sink_renames_targets(spec) || spec.sink.target_table_for(&parsed) != parsed;
-    let parsed_is_sink_target = sink_renames_targets(spec) && spec.sink.target_table_for(&parsed) == parsed;
+    let is_same_as_parsed = |id: &TableId| -> bool {
+        *id == parsed
+            || (parsed.catalog.is_none()
+                && id.namespace == parsed.namespace
+                && id.name == parsed.name)
+    };
+    let parsed_tgt = spec.sink.target_table_for(&parsed);
+    let parsed_is_sink_target = sink_renames_targets(spec) && is_same_as_parsed(&parsed_tgt);
     let target_matches = |id: &TableId| -> bool {
         let tgt = spec.sink.target_table_for(id);
         tgt == parsed
             || tgt.qualified_name() == tbl_name
             || format!("{}.{}", tgt.namespace, tgt.name) == tbl_name
     };
-    let pick = |ids: &[&TableId], allow_identity: bool| -> ResolveMatch {
+    let pick = |ids: &[&TableId], allow_identity_for: &dyn Fn(&TableId) -> bool| -> ResolveMatch {
         if renames {
             let by_tgt: Vec<TableId> = ids
                 .iter()
-                .filter(|id| target_matches(id) && (allow_identity || ***id != parsed))
+                .filter(|id| {
+                    target_matches(id) && (allow_identity_for(id) || !is_same_as_parsed(id))
+                })
                 .map(|id| (*id).clone())
                 .collect();
             if !by_tgt.is_empty() {
                 return select_unique(spec, ckpt, by_tgt);
             }
-            if !allow_identity {
+            if !ids.iter().any(|id| allow_identity_for(id)) {
                 return ResolveMatch::None;
             }
         }
         let exact: Vec<TableId> = ids
             .iter()
-            .filter(|id| ***id == parsed || id.qualified_name() == tbl_name)
+            .filter(|id| {
+                (is_same_as_parsed(id) || id.qualified_name() == tbl_name)
+                    && (!renames || allow_identity_for(id))
+            })
             .map(|id| (*id).clone())
             .collect();
         if !exact.is_empty() {
@@ -178,7 +190,10 @@ fn resolve_with_identity_policy(
         }
         let by_tgt: Vec<TableId> = ids
             .iter()
-            .filter(|id| target_matches(id))
+            .filter(|id| {
+                target_matches(id)
+                    && (!renames || allow_identity_for(id) || !is_same_as_parsed(id))
+            })
             .map(|id| (*id).clone())
             .collect();
         if !by_tgt.is_empty() {
@@ -198,17 +213,22 @@ fn resolve_with_identity_policy(
     };
 
     let matched: Vec<&TableId> = candidates.iter().filter(|id| spec.tables.matches(id)).collect();
-    let allow_id = !(forbid_unproven_sink_identity && parsed_is_sink_target);
-    match pick(&matched, allow_id) {
+    let allow_matched_id = |id: &TableId| -> bool {
+        !(require_proven_sink_identity
+            && parsed_is_sink_target
+            && !has_explicit_privacy_entry(spec, ckpt, id))
+    };
+    match pick(&matched, &allow_matched_id) {
         ResolveMatch::Unique(id) => return ResolveMatch::Unique(id),
         ResolveMatch::Ambiguous(cands) => return ResolveMatch::Ambiguous(cands),
         ResolveMatch::None => {}
     }
     let all: Vec<&TableId> = candidates
         .iter()
-        .filter(|id| !(renames && **id == parsed && !spec.tables.matches(id)))
+        .filter(|id| !(renames && is_same_as_parsed(id) && !spec.tables.matches(id)))
         .collect();
-    pick(&all, !renames)
+    let allow_all_id = |_: &TableId| !renames;
+    pick(&all, &allow_all_id)
 }
 
 /// Resolves the authoritative source [`TableId`] (and optional [`TableSpec`]) for DLQ table
@@ -229,13 +249,12 @@ pub(crate) fn resolve_replay_source(
         }
     }
 
-    let forbid_sink_id = privacy_requires_source_mapping(spec)
-        && !has_explicit_privacy_entry(spec, ckpt, &parsed_tid);
+    let require_proven_sink_id = privacy_requires_source_mapping(spec);
 
     if let Some(s) = src_opt.as_deref_mut() {
         let ns = NamespaceFilter { catalog: None, namespaces: spec.tables.namespaces.clone() };
         if let Ok(all_ids) = s.list_tables(&ns) {
-            match resolve_with_identity_policy(spec, ckpt, tbl_name, &all_ids, forbid_sink_id) {
+            match resolve_with_identity_policy(spec, ckpt, tbl_name, &all_ids, require_proven_sink_id) {
                 ResolveMatch::Unique(src_id) => {
                     let tspec = s.table_spec(&src_id).ok();
                     return Ok((src_id, tspec));
@@ -249,7 +268,7 @@ pub(crate) fn resolve_replay_source(
     }
 
     let offline = collect_offline_source_candidates(spec, ckpt, &parsed_tid);
-    match resolve_with_identity_policy(spec, ckpt, tbl_name, &offline, forbid_sink_id) {
+    match resolve_with_identity_policy(spec, ckpt, tbl_name, &offline, require_proven_sink_id) {
         ResolveMatch::Unique(src_id) => {
             let tspec = src_opt.and_then(|s| s.table_spec(&src_id).ok());
             return Ok((src_id, tspec));
@@ -586,5 +605,95 @@ mod tests {
         );
         let err_tbl_both = resolve_replay_source(&spec_tbl_pub, &ckpt_audit, "public.users", Some(&mut src_tbl)).unwrap_err();
         assert!(matches!(err_tbl_both, ConnectorError::PreflightRejected(_)));
+    }
+
+    #[test]
+    fn r5_p0_1_catalog_qualified_pg_sink_never_fails_open_and_honors_catalog_baselines() {
+        let key = ephem_priv_key();
+        let ckpt = PersistedSyncCheckpoint::default();
+
+        // Real PG sources return catalog-qualified TableIds (`mydb.masked.users`), while
+        // DLQ Parquet stores catalog-less sink names (`masked.users`). When source `public.users`
+        // is retired/absent from list_tables(), replay MUST NOT fail open onto `mydb.masked.users`!
+        let mut src_only_sink: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::with_catalog("mydb", "masked", "users"),
+                TableId::with_catalog("mydb", "public", "users_masked"),
+            ],
+        });
+
+        // (i) Wildcard include + target_namespace=masked + privacy rule on public.users ->
+        // must NOT pick mydb.masked.users; resolves via offline rule to public.users.
+        let yaml_ns_rule = format!(
+            "version: 1\nname: r5_pg_ns_rule\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             tables:\n  include: [\"*\"]\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_ns_rule = parse_job_yaml_expanded(&yaml_ns_rule).unwrap();
+        let (tid1, _) = resolve_replay_source(&spec_ns_rule, &ckpt, "masked.users", Some(&mut src_only_sink)).unwrap();
+        assert_eq!(tid1, TableId::new("public", "users"), "must not fail open onto mydb.masked.users");
+
+        // (ii) Explicit include=["public.users"] + no per-table privacy rule (only pause_table) ->
+        // MUST fail closed instead of returning mydb.masked.users!
+        let yaml_ns_fail = format!(
+            "version: 1\nname: r5_pg_ns_fail\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             tables:\n  include: [\"public.users\"]\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_ns_fail = parse_job_yaml_expanded(&yaml_ns_fail).unwrap();
+        let err_ns = resolve_replay_source(&spec_ns_fail, &ckpt, "masked.users", Some(&mut src_only_sink)).unwrap_err();
+        assert!(matches!(err_ns, ConnectorError::PreflightRejected(_)), "expected fail-closed, got {err_ns}");
+
+        // (iii) sink.table_name: users_masked + pause_table + no offline mapping -> MUST fail closed!
+        let yaml_tbl_fail = format!(
+            "version: 1\nname: r5_pg_tbl_fail\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             tables:\n  include: [\"*\"]\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  table_name: users_masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_tbl_fail = parse_job_yaml_expanded(&yaml_tbl_fail).unwrap();
+        let err_tbl = resolve_replay_source(&spec_tbl_fail, &ckpt, "public.users_masked", Some(&mut src_only_sink)).unwrap_err();
+        assert!(matches!(err_tbl, ConnectorError::PreflightRejected(_)), "expected fail-closed on table_name sink, got {err_tbl}");
+
+        // (iv) Catalog-qualified PG baseline persisted with `catalog: Some("mydb")` under
+        // target_namespace=public with both mydb.app.users and mydb.public.users ->
+        // per-candidate privacy entry check resolves uniquely to mydb.public.users!
+        let mut src_cat_both: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::with_catalog("mydb", "app", "users"),
+                TableId::with_catalog("mydb", "public", "users"),
+            ],
+        });
+        let yaml_cat_c2 = format!(
+            "version: 1\nname: r5_pg_cat_c2\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: public\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_cat_c2 = parse_job_yaml_expanded(&yaml_cat_c2).unwrap();
+        let mut ckpt_cat = PersistedSyncCheckpoint::default();
+        ckpt_cat.baseline_declared_columns.insert(
+            TableId::with_catalog("mydb", "public", "users").canonical_key(),
+            vec!["id".into(), "email".into()],
+        );
+        let (tid_cat, _) = resolve_replay_source(&spec_cat_c2, &ckpt_cat, "public.users", Some(&mut src_cat_both)).unwrap();
+        assert_eq!(tid_cat, TableId::with_catalog("mydb", "public", "users"));
+
+        // If mydb.app.users ALSO has a baseline, ambiguity MUST fail closed.
+        ckpt_cat.baseline_declared_columns.insert(
+            TableId::with_catalog("mydb", "app", "users").canonical_key(),
+            vec!["id".into(), "email".into()],
+        );
+        let err_cat_ambig = resolve_replay_source(&spec_cat_c2, &ckpt_cat, "public.users", Some(&mut src_cat_both)).unwrap_err();
+        assert!(matches!(err_cat_ambig, ConnectorError::PreflightRejected(_)));
     }
 }

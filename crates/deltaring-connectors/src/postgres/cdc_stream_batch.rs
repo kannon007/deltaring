@@ -4,11 +4,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 
 use arrow_buffer::ScalarBuffer;
-use arrow_schema::{DataType, Field, Schema};
-#[cfg(test)]
-use arrow_schema::SchemaRef;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{CdcEvent, ChangelogBatch, ConnectorError, OpaqueCursor, RowKind, TableId};
 #[cfg(test)]
 use deltaring_core::DeltaBatch;
@@ -34,7 +33,7 @@ pub(crate) const DEFAULT_IDLE_FLUSH_WINDOW_MS: u64 = 5;
 pub(crate) fn decode_cached_rows_columnar(
     schema: &SchemaRef, rows: &[CachedRow], pipeline_id: u32, table_id: u32, watermark_ts: i64,
 ) -> Result<DeltaBatch, PgWalError> {
-    let mut cols = ColumnarWalCols::new(schema, rows.len())?;
+    let mut cols = ColumnarWalCols::from_dlq_schema(crate::pg_wal::wal_columnar::nullable_schema(schema), rows.len())?;
     for row in rows {
         cols.push_cached_row(row)?;
     }
@@ -49,10 +48,10 @@ pub(super) struct PendingWalBatch {
 
 impl PendingWalBatch {
     fn new(key: &(String, String), entry: &PgTrackedTable, xid: Option<u64>, subxid: Option<u64>, last_ts_us: i64, cur: OpaqueCursor) -> Result<Self, ConnectorError> {
-        let cols = ColumnarWalCols::new(&entry.spec.schema, 64).map_err(pg_err)?;
+        let cols = ColumnarWalCols::from_dlq_schema(Arc::clone(&entry.dlq_schema), 64).map_err(pg_err)?;
         Ok(Self { table_key: key.clone(), table_id: entry.spec.id.clone(), table_ord: entry.table_ord, xid, subxid, last_ts_us, last_cur: cur, cols, weights: Vec::with_capacity(64), kinds: Vec::with_capacity(64) })
     }
-    fn matches(&self, key: &(String, String), xid: Option<u64>, subxid: Option<u64>) -> bool { self.table_key == *key && self.xid == xid && self.subxid == subxid }
+    fn matches(&self, key: &(String, String), dlq_schema: &SchemaRef, xid: Option<u64>, subxid: Option<u64>) -> bool { self.table_key == *key && self.xid == xid && self.subxid == subxid && self.cols.same_dlq_schema(dlq_schema) }
     fn into_event(self, pipeline_id: u32) -> Result<CdcEvent, ConnectorError> {
         let mut db = self.cols.finish(pipeline_id, self.table_ord, pg_ts_us_to_unix_us(self.last_ts_us)).map_err(pg_err)?;
         db.z_weights = Some(ScalarBuffer::from(self.weights));
@@ -176,7 +175,7 @@ fn prepare_pending<'a>(
     key: &(String, String), entry: &PgTrackedTable, xid: Option<u64>, subxid: Option<u64>,
     last_ts_us: i64, cur: OpaqueCursor, incoming: usize,
 ) -> Result<&'a mut PendingWalBatch, ConnectorError> {
-    if pending.as_ref().is_some_and(|b| !b.matches(key, xid, subxid) || b.cols.len() + incoming > WAL_MICRO_BATCH_MAX_ROWS) {
+    if pending.as_ref().is_some_and(|b| !b.matches(key, &entry.dlq_schema, xid, subxid) || b.cols.len() + incoming > WAL_MICRO_BATCH_MAX_ROWS) {
         flush_pending_wal(pending, pipeline_id, queued)?;
     }
     if pending.is_none() {
@@ -340,7 +339,7 @@ impl CrossTxnMicroBatcher {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stage_row(&mut self, xid: u64, key: &(String, String), entry: &PgTrackedTable, ts_us: i64, cur: OpaqueCursor, row: CachedRow, weight: i32, kind: RowKind) {
         let batches = self.inflight.entry(xid).or_default();
-        if batches.last().is_none_or(|b| b.table_key != *key) {
+        if batches.last().is_none_or(|b| b.table_key != *key || !b.cols.same_dlq_schema(&entry.dlq_schema)) {
             batches.push(PendingWalBatch::new(key, entry, Some(xid), None, ts_us, cur.clone()).unwrap());
         }
         let b = batches.last_mut().expect("non-empty");
@@ -362,7 +361,7 @@ impl CrossTxnMicroBatcher {
             let mut tb = tx.pop().expect("len 1");
             tb.xid = None;
             if let Some((ref mut cb, _, ref mut c, ref mut t, ref mut x)) = self.committed {
-                if !cb.cols.is_empty() && cb.table_key == tb.table_key && cb.cols.len() + tb.cols.len() <= self.max_rows {
+                if !cb.cols.is_empty() && cb.table_key == tb.table_key && cb.cols.same_dlq_schema(tb.cols.dlq_schema()) && cb.cols.len() + tb.cols.len() <= self.max_rows {
                     cb.cols.append(&mut tb.cols); cb.weights.append(&mut tb.weights); cb.kinds.append(&mut tb.kinds);
                     cb.last_ts_us = tb.last_ts_us; cb.last_cur = tb.last_cur; cb.xid = None;
                     *c = commit_cur; *t = commit_ts_ms; *x = xid;
@@ -395,7 +394,6 @@ impl CrossTxnMicroBatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use arrow_array::{
         Array, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
         Float64Array, Int16Array, Int32Array, Int64Array, StringViewArray,
@@ -783,5 +781,61 @@ mod tests {
         ]);
         let poly_tuple = [TupleField::Text(b"1"), TupleField::Text(b"((0,0))"), TupleField::Text(b"((0,0))")];
         assert!(tuple_may_trigger_toast_with_schema(&poly_tuple, Some(&poly_schema)));
+    }
+
+    #[test]
+    fn cross_txn_and_pending_wal_guard_exact_dlq_schema_before_coalescing() {
+        let key = ("public".to_string(), "orders".to_string());
+        // 1) Type widen: Int32 -> Int64 (previously panicked at wal_columnar.rs:202!)
+        let (_, e_i32) = make_tracked_table("orders", 1, vec![
+            PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+            PgColumn { flags: 0, name: "amt".into(), type_oid: 1700, atttypmod: pack_typmod(10, 2) },
+        ], &["id"]);
+        let (_, e_i64_add) = make_tracked_table("orders", 1, vec![
+            PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+            PgColumn { flags: 0, name: "amt".into(), type_oid: 1700, atttypmod: pack_typmod(10, 2) },
+            PgColumn { flags: 0, name: "extra".into(), type_oid: 25, atttypmod: -1 },
+        ], &["id"]);
+        // 2) Decimal scale change: Decimal128(10, 2) -> Decimal128(10, 4) (same WalColBuf variant, different scale!)
+        let (_, e_dec4) = make_tracked_table("orders", 1, vec![
+            PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+            PgColumn { flags: 0, name: "amt".into(), type_oid: 1700, atttypmod: pack_typmod(10, 4) },
+            PgColumn { flags: 0, name: "extra".into(), type_oid: 25, atttypmod: -1 },
+        ], &["id"]);
+
+        // PendingWalBatch::matches MUST reject schema changes for the same (table_key, xid, subxid)
+        let pb = PendingWalBatch::new(&key, &e_i32, Some(1), None, 100, OpaqueCursor::from_u64(1)).unwrap();
+        assert!(pb.matches(&key, &e_i32.dlq_schema, Some(1), None));
+        assert!(!pb.matches(&key, &e_i64_add.dlq_schema, Some(1), None));
+        assert!(!pb.matches(&key, &e_dec4.dlq_schema, Some(1), None));
+
+        // CrossTxnMicroBatcher::on_commit MUST flush cb instead of coalescing across type widen, col add, or Decimal scale change!
+        let mut batcher = CrossTxnMicroBatcher::new(1, 64, 5);
+        let mut q = VecDeque::new();
+        batcher.stage_row(1, &key, &e_i32, 10, OpaqueCursor::from_u64(10), vec![CachedCol::Text(b"7".to_vec()), CachedCol::Text(b"12.34".to_vec())], 1, RowKind::Insert);
+        batcher.on_commit(1, OpaqueCursor::from_u64(11), 100, 1, &mut q).unwrap();
+        assert!(q.is_empty(), "txn 1 buffered in cross_txn");
+
+        batcher.stage_row(2, &key, &e_i64_add, 20, OpaqueCursor::from_u64(20), vec![CachedCol::Text(b"9000000001".to_vec()), CachedCol::Text(b"56.78".to_vec()), CachedCol::Text(b"hi".to_vec())], 1, RowKind::Insert);
+        batcher.on_commit(2, OpaqueCursor::from_u64(21), 200, 2, &mut q).unwrap();
+        assert_eq!(q.len(), 2, "txn 1 must flush before buffering mismatched schema txn 2");
+
+        batcher.stage_row(3, &key, &e_dec4, 30, OpaqueCursor::from_u64(30), vec![CachedCol::Text(b"9000000002".to_vec()), CachedCol::Text(b"1.2345".to_vec()), CachedCol::Text(b"ok".to_vec())], 1, RowKind::Insert);
+        batcher.on_commit(3, OpaqueCursor::from_u64(31), 300, 3, &mut q).unwrap();
+        batcher.flush_committed(&mut q).unwrap();
+
+        let batches: Vec<_> = q.into_iter().filter_map(|e| match e { CdcEvent::Data { batch, .. } => Some(batch.batch.payload), _ => None }).collect();
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].num_columns(), 2);
+        assert_eq!(batches[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0), 7);
+        assert_eq!(batches[0].column(1).as_any().downcast_ref::<Decimal128Array>().unwrap().value(0), 1234);
+        assert_eq!(batches[1].num_columns(), 3);
+        assert_eq!(batches[1].column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 9_000_000_001);
+        assert_eq!(batches[1].column(1).as_any().downcast_ref::<Decimal128Array>().unwrap().value(0), 5678);
+        assert_eq!(batches[1].column(2).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "hi");
+        assert_eq!(batches[2].num_columns(), 3);
+        let d4 = batches[2].column(1).as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(d4.data_type(), &DataType::Decimal128(10, 4));
+        assert_eq!(d4.value(0), 12_345);
     }
 }

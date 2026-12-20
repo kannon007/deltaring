@@ -27,6 +27,7 @@ use crate::runner::coercion::{
     align_batch_to_sink_spec_with_meta, is_pk_col, lookup_source_col_index,
 };
 use crate::runner::epoch_writer::{hash_record_batches, rebind_strict_schema_if_clean};
+use crate::schema_planner::OVERFLOW_JSON_COLUMN;
 use crate::sink_api::{SinkWriteOp, TransactionalTableSink};
 
 struct PartialVariant {
@@ -243,8 +244,12 @@ pub(crate) fn fold_partial_mask_epoch(
         }
     }
 
+    let has_overflow_col = sink_spec.schema.fields().iter().any(|f| {
+        if case_sensitive { f.name() == OVERFLOW_JSON_COLUMN } else { f.name().eq_ignore_ascii_case(OVERFLOW_JSON_COLUMN) }
+    });
     let mut neg_idx: Vec<u32> = Vec::new();
     let mut mask_groups: BTreeMap<Vec<bool>, Vec<Vec<u32>>> = BTreeMap::new();
+    let mut ordered_steps: Vec<BTreeMap<Vec<bool>, Vec<u32>>> = Vec::new();
     let (mut pos_count, mut cancelled) = (0u64, 0u64);
 
     for (_pk, b) in per_key {
@@ -254,25 +259,37 @@ pub(crate) fn fold_partial_mask_epoch(
         let total_net: i64 = b.variants.values().map(|v| v.net_weight).sum();
 
         if !pos_vars.is_empty() {
-            let fallback_row = pos_vars.last().unwrap().latest_row;
-            let mut merged_mask = vec![false; ncols];
-            let mut col_src_row = vec![fallback_row; ncols];
-            for pv in &pos_vars {
-                for c in 0..ncols {
-                    if pv.mask[c] {
-                        merged_mask[c] = true;
-                        col_src_row[c] = pv.latest_row;
+            if has_overflow_col && pos_vars.len() > 1 {
+                if ordered_steps.len() < pos_vars.len() {
+                    ordered_steps.resize_with(pos_vars.len(), BTreeMap::new);
+                }
+                for (step_i, pv) in pos_vars.iter().enumerate() {
+                    ordered_steps[step_i].entry(pv.mask.clone()).or_default().push(pv.latest_row);
+                }
+                let emitted = pos_vars.len() as u64;
+                pos_count += emitted;
+                cancelled += b.abs_in - emitted;
+            } else {
+                let fallback_row = pos_vars.last().unwrap().latest_row;
+                let mut merged_mask = vec![false; ncols];
+                let mut col_src_row = vec![fallback_row; ncols];
+                for pv in &pos_vars {
+                    for c in 0..ncols {
+                        if pv.mask[c] {
+                            merged_mask[c] = true;
+                            col_src_row[c] = pv.latest_row;
+                        }
                     }
                 }
+                let cols_entry = mask_groups
+                    .entry(merged_mask)
+                    .or_insert_with(|| vec![Vec::new(); ncols]);
+                for (c, &src_r) in col_src_row.iter().enumerate() {
+                    cols_entry[c].push(src_r);
+                }
+                pos_count += 1;
+                cancelled += b.abs_in - 1;
             }
-            let cols_entry = mask_groups
-                .entry(merged_mask)
-                .or_insert_with(|| vec![Vec::new(); ncols]);
-            for (c, &src_r) in col_src_row.iter().enumerate() {
-                cols_entry[c].push(src_r);
-            }
-            pos_count += 1;
-            cancelled += b.abs_in - 1;
         } else if let Some(tomb) = b.tombstone_row {
             neg_idx.push(tomb);
             cancelled += b.abs_in - 1;
@@ -308,7 +325,7 @@ pub(crate) fn fold_partial_mask_epoch(
         None
     };
 
-    let mut upserts: Vec<(RecordBatch, Vec<bool>)> = Vec::with_capacity(mask_groups.len());
+    let mut upserts: Vec<(RecordBatch, Vec<bool>)> = Vec::with_capacity(mask_groups.len() + ordered_steps.len());
     for (grp_mask, per_col_indices) in mask_groups {
         let grp_rows = per_col_indices[0].len();
         let mut grp_cols = Vec::with_capacity(ncols);
@@ -323,6 +340,18 @@ pub(crate) fn fold_partial_mask_epoch(
         let raw_rb = RecordBatch::try_new_with_options(Arc::clone(&carrier_schema), grp_cols, &opts)?;
         let strict_rb = rebind_strict_schema_if_clean(&raw_rb, &sink_spec.schema)?;
         upserts.push((strict_rb, grp_mask));
+    }
+    for step_map in ordered_steps {
+        for (grp_mask, row_indices) in step_map {
+            let idx_arr = UInt32Array::from(row_indices);
+            let grp_cols: Vec<ArrayRef> = (0..ncols)
+                .map(|c| take(combined.column(c).as_ref(), &idx_arr, None))
+                .collect::<Result<_, _>>()?;
+            let opts = RecordBatchOptions::new().with_row_count(Some(idx_arr.len()));
+            let raw_rb = RecordBatch::try_new_with_options(Arc::clone(&carrier_schema), grp_cols, &opts)?;
+            let strict_rb = rebind_strict_schema_if_clean(&raw_rb, &sink_spec.schema)?;
+            upserts.push((strict_rb, grp_mask));
+        }
     }
 
     let ll = LoweringLedger {

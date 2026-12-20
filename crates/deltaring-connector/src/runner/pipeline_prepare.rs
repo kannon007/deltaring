@@ -59,6 +59,8 @@ pub(crate) struct PreparedTableEpoch {
     pub(crate) is_2pc: bool,
     pub(crate) epoch_ledger: SyncIronLedger,
     pub(crate) preview_checksums: BTreeMap<String, i128>,
+    pub(crate) replace_checksums: bool,
+    pub(crate) invalidate_fingerprint: bool,
     pub(crate) dlq_batches: Vec<RecordBatch>,
     pub(crate) structured_dlq: Vec<StructuredDlqBatch>,
     pub(crate) staged_ring: Option<StagedRingEpoch>,
@@ -191,39 +193,66 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     };
 
     // Stage 5: C1 fingerprint staging & numeric column checksums.
-    let mut preview_checksums = inputs.prev_checksums;
-    if let Some(fp) = fp_session.as_deref_mut() {
-        let t_fp = Instant::now();
-        let mut up_refs: Vec<&RecordBatch> = Vec::new();
-        let mut del_refs: Vec<&RecordBatch> = Vec::new();
-        match &plan {
-            PreparedEpochPlan::Lowered(l) => {
-                if let Some(ref u) = l.upsert_batch {
-                    up_refs.push(u);
-                }
-                up_refs.extend(l.append_batches.iter());
-                if let Some(ref d) = l.delete_key_batch {
-                    del_refs.push(d);
-                }
-            }
-            PreparedEpochPlan::Partial(f) => {
-                for (u, _) in &f.upserts {
-                    up_refs.push(u);
-                }
-                if let Some(ref d) = f.delete_keys {
-                    del_refs.push(d);
-                }
-            }
+    let replace_checksums = inputs.effective_mode == WriteMode::OverwriteTable;
+    let has_overflow_col = sink_spec.schema.fields().iter().any(|f| {
+        if sink_caps.case_sensitive_identifiers {
+            f.name() == crate::schema_planner::OVERFLOW_JSON_COLUMN
+        } else {
+            f.name().eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN)
         }
-        let zrefs: Vec<&_> = bundle.aligned_batches.iter().collect();
-        abort_on_err!(fp.stage_epoch_upsert_delete(
-            inputs.epoch_id,
-            &up_refs,
-            &del_refs,
-            &zrefs,
-            &mut preview_checksums,
-        ));
-        timing.fingerprint_us = t_fp.elapsed().as_micros() as u64;
+    });
+    let invalidate_fingerprint = match &plan {
+        PreparedEpochPlan::Partial(f) => {
+            f.upserts.iter().any(|(_, m)| m.iter().any(|&b| !b))
+                || eff_batches
+                    .iter()
+                    .any(|b| b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit)))
+                || (has_overflow_col && eff_batches.iter().any(|b| b.changed_cols_mask.is_some()))
+        }
+        PreparedEpochPlan::Lowered(_) => false,
+    };
+    let mut preview_checksums = if invalidate_fingerprint || replace_checksums {
+        BTreeMap::new()
+    } else {
+        inputs.prev_checksums
+    };
+    if !invalidate_fingerprint {
+        if let Some(fp) = fp_session.as_deref_mut() {
+            let t_fp = Instant::now();
+            if replace_checksums {
+                fp.begin_overwrite_epoch();
+            }
+            let mut up_refs: Vec<&RecordBatch> = Vec::new();
+            let mut del_refs: Vec<&RecordBatch> = Vec::new();
+            match &plan {
+                PreparedEpochPlan::Lowered(l) => {
+                    if let Some(ref u) = l.upsert_batch {
+                        up_refs.push(u);
+                    }
+                    up_refs.extend(l.append_batches.iter());
+                    if let Some(ref d) = l.delete_key_batch {
+                        del_refs.push(d);
+                    }
+                }
+                PreparedEpochPlan::Partial(f) => {
+                    for (u, _) in &f.upserts {
+                        up_refs.push(u);
+                    }
+                    if let Some(ref d) = f.delete_keys {
+                        del_refs.push(d);
+                    }
+                }
+            }
+            let zrefs: Vec<&_> = bundle.aligned_batches.iter().collect();
+            abort_on_err!(fp.stage_epoch_upsert_delete(
+                inputs.epoch_id,
+                &up_refs,
+                &del_refs,
+                &zrefs,
+                &mut preview_checksums,
+            ));
+            timing.fingerprint_us = t_fp.elapsed().as_micros() as u64;
+        }
     }
 
     let next_attempt = if inputs
@@ -291,6 +320,8 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
         is_2pc,
         epoch_ledger,
         preview_checksums,
+        replace_checksums,
+        invalidate_fingerprint,
         dlq_batches,
         structured_dlq,
         staged_ring,

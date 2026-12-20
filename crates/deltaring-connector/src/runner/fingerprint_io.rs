@@ -10,11 +10,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, Decimal128Array, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, RecordBatch, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
-};
-use arrow_schema::DataType;
+use arrow_array::RecordBatch;
 use deltaring_core::{deterministic_hash64, DeltaBatch};
 use deltaring_state::{sync_parent_dir, write_file_atomic, StateStore};
 
@@ -22,13 +18,18 @@ use crate::fingerprint::{
     encode_tracked_key, with_store_commit_lock, FingerprintMode, StagedKeyDelta,
     VNodeFingerprintTracker, FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
 };
+pub use crate::fingerprint_canon::accumulate_batch_column_checksums;
+use crate::fingerprint_canon::{
+    canonical_reconcile_spec, project_batch_to_canon_schema, project_delta_batch_to_canon_schema,
+};
 use crate::model::{ConnectorError, TableSpec};
-use crate::runner::reconcile_fp_sync::purge_table_fingerprint_keys;
+use crate::runner::reconcile_fp_sync::{
+    invalidate_table_fingerprint_state, purge_table_fingerprint_keys,
+};
 use crate::runner::recover::clear_table_fingerprint_files;
 
 pub const FP_MAGIC: [u8; 4] = *b"DRFP";
 const FP_HEADER_LEN: usize = 24;
-const SCALE_1E6: i128 = 1_000_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedFingerprintFile {
@@ -242,6 +243,7 @@ fn apply_delta_to_store(
 pub struct TableFingerprintSession {
     pub(crate) ckpt_dir: PathBuf,
     pub(crate) table_ord: u32,
+    canon_spec: TableSpec,
     pub(crate) tracker: VNodeFingerprintTracker,
     key_tracked: bool,
     checksum_columns: Vec<String>,
@@ -256,7 +258,8 @@ impl TableFingerprintSession {
         ckpt_dir: &Path, table_ord: u32, expected_table_epoch: u64, spec: &TableSpec,
         vnode_count: u32, key_store: Option<Arc<dyn StateStore>>, checksum_columns: Vec<String>,
     ) -> Result<Self, ConnectorError> {
-        let key_tracked = key_store.is_some() && !spec.pk_columns.is_empty();
+        let canon_spec = canonical_reconcile_spec(spec);
+        let key_tracked = key_store.is_some() && !canon_spec.pk_columns.is_empty();
         let loaded = reconcile_staged_fingerprint_file(ckpt_dir, table_ord, expected_table_epoch, key_store.as_deref())?;
         let exact = loaded.as_ref().filter(|f| f.table_epoch == expected_table_epoch && f.vnode_count == vnode_count);
         let enabled = expected_table_epoch == 0 || exact.is_some();
@@ -271,9 +274,48 @@ impl TableFingerprintSession {
             (true, Some(store)) => FingerprintMode::key_tracked_for_table(store, table_ord),
             _ => FingerprintMode::StatelessFullImage,
         };
-        let mut tracker = VNodeFingerprintTracker::with_bucket_count(&spec.schema, &spec.pk_columns, vnode_count, mode)?;
+        let mut tracker = VNodeFingerprintTracker::with_bucket_count(&canon_spec.schema, &canon_spec.pk_columns, vnode_count, mode)?;
         if let Some(f) = exact { tracker.restore_buckets(&f.buckets)?; }
-        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, tracker, key_tracked, checksum_columns, has_pending_staged: false, enabled })
+        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, canon_spec, tracker, key_tracked, checksum_columns, has_pending_staged: false, enabled })
+    }
+
+    /// Purges any prior fingerprint files & Fjall keys for `table_ord` and opens a fresh zeroed
+    /// session (used for fresh `FullSnapshot` re-runs so Run 2 never accumulates onto Run 1).
+    pub fn open_fresh(
+        ckpt_dir: &Path, table_ord: u32, spec: &TableSpec,
+        vnode_count: u32, key_store: Option<Arc<dyn StateStore>>, checksum_columns: Vec<String>,
+    ) -> Result<Self, ConnectorError> {
+        invalidate_table_fingerprint_state(ckpt_dir, table_ord, vnode_count, key_store.as_deref())?;
+        let canon_spec = canonical_reconcile_spec(spec);
+        let key_tracked = key_store.is_some() && !canon_spec.pk_columns.is_empty();
+        let mode = match (key_tracked, key_store) {
+            (true, Some(store)) => FingerprintMode::key_tracked_for_table(store, table_ord),
+            _ => FingerprintMode::StatelessFullImage,
+        };
+        let tracker = VNodeFingerprintTracker::with_bucket_count(&canon_spec.schema, &canon_spec.pk_columns, vnode_count, mode)?;
+        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, canon_spec, tracker, key_tracked, checksum_columns, has_pending_staged: false, enabled: true })
+    }
+
+    pub(crate) fn reset_for_fresh_snapshot(&mut self) -> Result<(), ConnectorError> {
+        self.has_pending_staged = false;
+        let store = self.tracker.tracked_store().map(Arc::as_ref);
+        invalidate_table_fingerprint_state(&self.ckpt_dir, self.table_ord, self.tracker.vnode_count(), store)?;
+        self.tracker.reset_buckets_and_staged();
+        Ok(())
+    }
+
+    pub(crate) fn begin_overwrite_epoch(&mut self) {
+        if self.enabled {
+            self.tracker.begin_overwrite_epoch();
+        }
+    }
+
+    pub fn invalidate_and_disable(&mut self) -> Result<(), ConnectorError> {
+        self.has_pending_staged = false;
+        self.enabled = false;
+        self.tracker.abort_epoch();
+        let store = self.tracker.tracked_store().map(Arc::as_ref);
+        invalidate_table_fingerprint_state(&self.ckpt_dir, self.table_ord, self.tracker.vnode_count(), store)
     }
 
     pub fn stage_epoch_upsert_delete(
@@ -281,13 +323,20 @@ impl TableFingerprintSession {
         zset_fallback: &[&DeltaBatch], running_checksums: &mut BTreeMap<String, i128>,
     ) -> Result<(), ConnectorError> {
         if !self.enabled { return Ok(()); }
+        let mut proj_zsets = Vec::with_capacity(zset_fallback.len());
+        for qb in zset_fallback {
+            proj_zsets.push(project_delta_batch_to_canon_schema(qb, &self.canon_spec.schema)?);
+        }
         if self.key_tracked && (!upserts.is_empty() || !deletes.is_empty()) {
             for b in deletes { self.tracker.observe_keyed_delete(b)?; }
-            for b in upserts { self.tracker.observe_keyed_upsert(b)?; }
+            for b in upserts {
+                let proj = project_batch_to_canon_schema(b, &self.canon_spec.schema)?;
+                self.tracker.observe_keyed_upsert(&proj)?;
+            }
         } else {
-            for qb in zset_fallback { self.tracker.observe_zset_batch(qb)?; }
+            for qb in &proj_zsets { self.tracker.observe_zset_batch(qb)?; }
         }
-        for qb in zset_fallback { accumulate_batch_column_checksums(running_checksums, &self.checksum_columns, qb); }
+        for qb in &proj_zsets { accumulate_batch_column_checksums(running_checksums, &self.checksum_columns, qb); }
         let encoded = encode_fingerprint_file(epoch_id, self.tracker.buckets())?;
         write_file_atomic(&fingerprint_staged_path(&self.ckpt_dir, self.table_ord), &encoded)?;
         if self.key_tracked {
@@ -327,73 +376,5 @@ impl TableFingerprintSession {
         self.tracker.abort_epoch();
         let _ = fs::remove_file(fingerprint_staged_path(&self.ckpt_dir, self.table_ord));
         let _ = fs::remove_file(fingerprint_delta_path(&self.ckpt_dir, self.table_ord));
-    }
-}
-
-/// Accumulates exact `1e6` fixed-point `z_weight`-signed checksums (lossless on `Decimal128` & ints).
-pub fn accumulate_batch_column_checksums(
-    sums: &mut BTreeMap<String, i128>, target_cols: &[String], qbatch: &DeltaBatch,
-) {
-    let rb = &qbatch.payload;
-    if rb.num_rows() == 0 { return; }
-    let schema = rb.schema();
-    for (ci, field) in schema.fields().iter().enumerate() {
-        if (!target_cols.is_empty() && !target_cols.iter().any(|c| c.eq_ignore_ascii_case(field.name())))
-            || !is_checksum_numeric_type(field.data_type())
-        {
-            continue;
-        }
-        let col = rb.column(ci);
-        let entry = sums.entry(field.name().to_ascii_lowercase()).or_insert(0);
-        for r in 0..rb.num_rows() {
-            if !qbatch.is_row_valid(r) || col.is_null(r) { continue; }
-            let w = i128::from(qbatch.z_weight(r));
-            if w == 0 { continue; }
-            if let Some(scaled) = numeric_cell_scaled_1e6(col.as_ref(), r) {
-                *entry = entry.wrapping_add(scaled.wrapping_mul(w));
-            }
-        }
-    }
-}
-
-pub fn is_checksum_numeric_type(dt: &DataType) -> bool {
-    matches!(
-        dt,
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-            | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-            | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _)
-    )
-}
-
-fn numeric_cell_scaled_1e6(col: &dyn Array, row: usize) -> Option<i128> {
-    match col.data_type() {
-        DataType::Int8 => Some(i128::from(col.as_any().downcast_ref::<Int8Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Int16 => Some(i128::from(col.as_any().downcast_ref::<Int16Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Int32 => Some(i128::from(col.as_any().downcast_ref::<Int32Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Int64 => Some(i128::from(col.as_any().downcast_ref::<Int64Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt8 => Some(i128::from(col.as_any().downcast_ref::<UInt8Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt16 => Some(i128::from(col.as_any().downcast_ref::<UInt16Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt32 => Some(i128::from(col.as_any().downcast_ref::<UInt32Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt64 => Some(i128::from(col.as_any().downcast_ref::<UInt64Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Float32 => {
-            let v = f64::from(col.as_any().downcast_ref::<Float32Array>()?.value(row));
-            v.is_finite().then(|| (v * (SCALE_1E6 as f64)).round() as i128)
-        }
-        DataType::Float64 => {
-            let v = col.as_any().downcast_ref::<Float64Array>()?.value(row);
-            v.is_finite().then(|| (v * (SCALE_1E6 as f64)).round() as i128)
-        }
-        DataType::Decimal128(_, scale) => {
-            let v = col.as_any().downcast_ref::<Decimal128Array>()?.value(row);
-            let diff = 6i32 - i32::from(*scale);
-            if diff >= 0 {
-                let factor = 10i128.checked_pow(diff as u32)?;
-                Some(v.wrapping_mul(factor))
-            } else {
-                let div = 10i128.checked_pow(diff.unsigned_abs())?;
-                Some(v / div)
-            }
-        }
-        _ => None,
     }
 }

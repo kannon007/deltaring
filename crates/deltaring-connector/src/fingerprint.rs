@@ -61,14 +61,8 @@ impl std::fmt::Debug for FingerprintMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::StatelessFullImage => f.write_str("StatelessFullImage"),
-            Self::KeyTracked { operator_id, .. } => {
-                f.debug_struct("KeyTracked").field("operator_id", operator_id).finish()
-            }
-            Self::KeyTrackedTable { operator_id, table_ord, .. } => f
-                .debug_struct("KeyTrackedTable")
-                .field("operator_id", operator_id)
-                .field("table_ord", table_ord)
-                .finish(),
+            Self::KeyTracked { operator_id, .. } => f.debug_struct("KeyTracked").field("operator_id", operator_id).finish(),
+            Self::KeyTrackedTable { operator_id, table_ord, .. } => f.debug_struct("KeyTrackedTable").field("operator_id", operator_id).field("table_ord", table_ord).finish(),
         }
     }
 }
@@ -88,6 +82,7 @@ pub struct VNodeFingerprintTracker {
     full_converter: RowConverter,
     mode: FingerprintMode,
     staged_keys: StagedKeyMap,
+    pending_overwrite: bool,
 }
 
 impl VNodeFingerprintTracker {
@@ -140,6 +135,7 @@ impl VNodeFingerprintTracker {
             full_converter: RowConverter::new(full_fields)?,
             mode,
             staged_keys: BTreeMap::new(),
+            pending_overwrite: false,
         })
     }
 
@@ -167,15 +163,35 @@ impl VNodeFingerprintTracker {
         self.buckets.copy_from_slice(saved);
         self.committed_buckets.copy_from_slice(saved);
         self.staged_keys.clear();
+        self.pending_overwrite = false;
         Ok(())
+    }
+
+    pub(crate) fn begin_overwrite_epoch(&mut self) {
+        self.buckets.fill(0);
+        self.staged_keys.clear();
+        self.pending_overwrite = true;
+    }
+
+    pub(crate) fn reset_buckets_and_staged(&mut self) {
+        self.buckets.fill(0);
+        self.committed_buckets.fill(0);
+        self.staged_keys.clear();
+        self.pending_overwrite = false;
     }
 
     /// Atomically flushes staged `KeyTracked` row hashes into `StateStore` (batched per vnode)
     /// and seals `committed_buckets`. Serializes `(write_batch, committed_epoch, commit_epoch,
     /// flush_durable)` per store instance so concurrent multi-table backfills never race.
     pub fn commit_epoch(&mut self) -> Result<&[u64], ConnectorError> {
+        let was_overwrite = std::mem::take(&mut self.pending_overwrite);
         if let Some((store, operator_id, table_ord)) = self.mode.tracked_store() {
             let staged = std::mem::take(&mut self.staged_keys);
+            if was_overwrite {
+                if let Some(ord) = table_ord {
+                    let _ = crate::runner::purge_table_fingerprint_keys(store.as_ref(), ord, self.vnode_count)?;
+                }
+            }
             if staged.values().any(|entries| !entries.is_empty()) {
                 let store = Arc::clone(store);
                 with_store_commit_lock(store.as_ref(), || -> Result<(), ConnectorError> {
@@ -209,6 +225,7 @@ impl VNodeFingerprintTracker {
     pub fn abort_epoch(&mut self) {
         self.buckets.copy_from_slice(&self.committed_buckets);
         self.staged_keys.clear();
+        self.pending_overwrite = false;
     }
 
     pub fn diff_drifted_vnodes(&self, other: &Self) -> Result<Vec<u16>, ConnectorError> {
@@ -233,11 +250,12 @@ impl VNodeFingerprintTracker {
     }
 
     fn lookup_prior_hash(
-        store: &dyn StateStore, operator_id: u16, table_ord: Option<u32>, staged: &StagedKeyMap, vnode: u16, pk_bytes: &[u8],
+        store: &dyn StateStore, operator_id: u16, table_ord: Option<u32>, staged: &StagedKeyMap, vnode: u16, pk_bytes: &[u8], skip_store: bool,
     ) -> Result<Option<u64>, ConnectorError> {
         if let Some(entry) = staged.get(&vnode).and_then(|m| m.get(pk_bytes)) {
             return Ok(*entry);
         }
+        if skip_store { return Ok(None); }
         let phys = encode_tracked_key(table_ord, pk_bytes);
         if let Some(raw) = store.get(vnode, operator_id, &phys)? {
             if let Ok(arr) = <[u8; 8]>::try_from(raw.as_slice()) { return Ok(Some(u64::from_le_bytes(arr))); }
@@ -257,6 +275,7 @@ impl VNodeFingerprintTracker {
         }
         let rows = clean.num_rows();
         if rows == 0 { return Ok(()); }
+        let clean = normalize_to_views(clean)?;
         let norm_cols: Vec<ArrayRef> = clean.columns().iter().enumerate()
             .map(|(i, c)| canonicalize_hash_column(c, self.view_schema.field(i))).collect();
         let full_rows = self.full_converter.convert_columns(&norm_cols)?;
@@ -310,7 +329,7 @@ impl VNodeFingerprintTracker {
             let pk_bytes = pk_rows.row(r);
             let vnode = self.vnode_for_key(pk_bytes.as_ref());
             let new_hash = deterministic_hash64(full_rows.row(r).as_ref());
-            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref())? {
+            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref(), self.pending_overwrite)? {
                 self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_sub(old_hash);
             }
             self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_add(new_hash);
@@ -332,7 +351,9 @@ impl VNodeFingerprintTracker {
         let schema = view_keys.schema();
         let mut pk_cols: Vec<ArrayRef> = Vec::with_capacity(self.pk_names.len());
         for (k_i, pk) in self.pk_names.iter().enumerate() {
-            let idx = schema.index_of(pk).map_err(|_| ConnectorError::InvalidInput(format!("delete batch missing pk '{pk}'")))?;
+            let idx = schema.index_of(pk).ok().or_else(|| {
+                schema.fields().iter().position(|f| f.name().eq_ignore_ascii_case(pk))
+            }).ok_or_else(|| ConnectorError::InvalidInput(format!("delete batch missing pk '{pk}'")))?;
             pk_cols.push(canonicalize_hash_column(view_keys.column(idx), self.view_schema.field(self.pk_indices[k_i])));
         }
         let has_pk_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
@@ -341,7 +362,7 @@ impl VNodeFingerprintTracker {
             if has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r)) { continue; }
             let pk_bytes = pk_rows.row(r);
             let vnode = self.vnode_for_key(pk_bytes.as_ref());
-            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref())? {
+            if let Some(old_hash) = Self::lookup_prior_hash(store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref(), self.pending_overwrite)? {
                 self.buckets[usize::from(vnode)] = self.buckets[usize::from(vnode)].wrapping_sub(old_hash);
                 self.staged_keys.entry(vnode).or_default().insert(pk_bytes.as_ref().to_vec(), None);
             }

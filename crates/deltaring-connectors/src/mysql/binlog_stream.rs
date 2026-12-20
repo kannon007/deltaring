@@ -54,18 +54,10 @@ impl MysqlBinlogStream {
     pub fn new(client: MysqlWireClient, server_id: u32, initial: MysqlBinlogCursor) -> Self {
         let primary = (client.config().host.clone(), client.config().port);
         Self {
-            client,
-            meta_client: None,
-            server_id: server_id.max(2),
-            decoder: MysqlBinlogDecoder::new(initial),
-            endpoints: vec![primary],
-            endpoint_idx: 0,
-            use_gtid: false,
-            max_failover_attempts: 0,
-            failover_backoff: Duration::from_millis(250),
-            checksum_negotiated: false,
-            dump_active: false,
-            had_prior_dump: false,
+            client, meta_client: None, server_id: server_id.max(2),
+            decoder: MysqlBinlogDecoder::new(initial), endpoints: vec![primary], endpoint_idx: 0,
+            use_gtid: false, max_failover_attempts: 0, failover_backoff: Duration::from_millis(250),
+            checksum_negotiated: false, dump_active: false, had_prior_dump: false,
         }
     }
 
@@ -77,25 +69,17 @@ impl MysqlBinlogStream {
     /// Configures MySQL/MariaDB production edge behaviors: GTID dump mode, failover endpoints,
     /// shadow-table noise filter patterns, and failover retry/backoff bounds.
     pub fn with_edge_options(
-        mut self,
-        failover_endpoints: Vec<String>,
-        use_gtid: bool,
-        shadow_patterns: Vec<String>,
-        max_failover_attempts: u32,
-        failover_backoff: Duration,
+        mut self, failover_endpoints: Vec<String>, use_gtid: bool, shadow_patterns: Vec<String>,
+        max_failover_attempts: u32, failover_backoff: Duration,
     ) -> Self {
         let default_port = self.client.config().port;
         for raw in failover_endpoints {
             if let Some(ep) = parse_host_port(&raw, default_port) {
-                if !self.endpoints.contains(&ep) {
-                    self.endpoints.push(ep);
-                }
+                if !self.endpoints.contains(&ep) { self.endpoints.push(ep); }
             }
         }
         self.use_gtid = use_gtid;
-        if !shadow_patterns.is_empty() {
-            self.decoder.set_shadow_filter(ShadowTableFilter::new(shadow_patterns));
-        }
+        if !shadow_patterns.is_empty() { self.decoder.set_shadow_filter(ShadowTableFilter::new(shadow_patterns)); }
         self.max_failover_attempts = max_failover_attempts;
         self.failover_backoff = failover_backoff.max(Duration::from_millis(20));
         self
@@ -165,21 +149,13 @@ impl MysqlBinlogStream {
         } else if self.use_gtid && self.server_gtid_mode_on() && !self.decoder.executed_mysql_gtids().is_empty() {
             // MySQL 8.0 blocking COM_BINLOG_DUMP_GTID (0x1E) using strictly committed executed_gtid_set!
             let gtid_set = self.decoder.executed_mysql_gtids().clone();
-            self.client
-                .send_binlog_dump_gtid(self.server_id, &gtid_set, false)
-                .map_err(map_dump_err)?;
+            self.client.send_binlog_dump_gtid(self.server_id, &gtid_set, false).map_err(map_dump_err)?;
         } else {
             if self.decoder.cursor.file.is_empty() {
                 let c = query_master_cursor(&mut self.client)?;
                 self.decoder.reset_cursors(c);
             }
-            send_binlog_dump_blocking(
-                &mut self.client,
-                self.server_id,
-                &self.decoder.cursor.file,
-                self.decoder.cursor.pos,
-            )
-            .map_err(map_dump_err)?;
+            send_binlog_dump_blocking(&mut self.client, self.server_id, &self.decoder.cursor.file, self.decoder.cursor.pos).map_err(map_dump_err)?;
         }
         self.dump_active = true;
         self.had_prior_dump = true;
@@ -226,27 +202,52 @@ impl MysqlBinlogStream {
         Err(last_err.unwrap_or_else(|| ConnectorError::Transport("MySQL failover endpoints exhausted".into())))
     }
 
-    fn refresh_table_schema(&mut self, tid: TableId) -> Result<Option<CdcEvent>, ConnectorError> {
+    fn ensure_meta_client(&mut self) -> Result<&mut MysqlWireClient, ConnectorError> {
         if self.meta_client.is_none() {
             let mc = self.client.open_sibling().map_err(|e| {
-                self.dump_active = false;
-                ConnectorError::Transport(format!("open sibling MySQL metadata client for '{tid}' failed: {e}"))
+                ConnectorError::Transport(format!("open sibling MySQL metadata client failed: {e}"))
             })?;
             self.meta_client = Some(mc);
         }
-        if let Some(ref mut mc) = self.meta_client {
-            if let Some(disc) = discover_single_mysql_table(mc, &tid.namespace, &tid.name)
-                .map_err(|e| ConnectorError::Transport(e.to_string()))?
-            {
-                let spec = TableSpec::new(tid.clone(), disc.to_source_arrow_schema(), disc.pk_columns.clone());
-                self.decoder.register_discovered_table(&disc);
-                return Ok(Some(CdcEvent::SchemaChanged {
-                    xid: None,
-                    table: tid,
-                    new_spec: spec,
-                    cursor: self.decoder.pending_opaque_cursor(),
-                }));
+        let mc = self.meta_client.as_mut().expect("meta_client");
+        if mc.is_closed() {
+            mc.reconnect().map_err(|e| ConnectorError::Transport(format!("reconnect MySQL metadata client failed: {e}")))?;
+        }
+        Ok(mc)
+    }
+
+    fn with_meta_query_retry<T>(
+        &mut self,
+        mut op: impl FnMut(&mut MysqlWireClient) -> Result<T, MysqlError>,
+    ) -> Result<T, ConnectorError> {
+        let mc = self.ensure_meta_client()?;
+        match op(mc) {
+            Ok(v) => Ok(v),
+            Err(MysqlError::Io(_)) | Err(MysqlError::Server { code: 2006 | 2013 | 4031, .. }) => {
+                mc.reconnect().map_err(|e| ConnectorError::Transport(format!("reconnect MySQL metadata client failed: {e}")))?;
+                op(mc).map_err(|e| ConnectorError::Transport(e.to_string()))
             }
+            Err(e) => Err(ConnectorError::Transport(e.to_string())),
+        }
+    }
+
+    fn refresh_table_schema(&mut self, tid: TableId) -> Result<Option<CdcEvent>, ConnectorError> {
+        let (ns, tbl) = (tid.namespace.clone(), tid.name.clone());
+        let disc = match self.with_meta_query_retry(|mc| discover_single_mysql_table(mc, &ns, &tbl)) {
+            Ok(d) => d,
+            Err(e) => {
+                if self.decoder.pending_refreshes.front() != Some(&tid) {
+                    self.decoder.pending_refreshes.push_front(tid);
+                }
+                return Err(e);
+            }
+        };
+        if let Some(disc) = disc {
+            let spec = TableSpec::new(tid.clone(), disc.to_source_arrow_schema(), disc.pk_columns.clone());
+            self.decoder.register_discovered_table(&disc);
+            return Ok(Some(CdcEvent::SchemaChanged {
+                xid: None, table: tid, new_spec: spec, cursor: self.decoder.pending_opaque_cursor(),
+            }));
         }
         Ok(None)
     }
@@ -255,14 +256,17 @@ impl MysqlBinlogStream {
 impl MultiplexedCdcStream for MysqlBinlogStream {
     fn fence_cursor(&mut self) -> Result<CursorFence, ConnectorError> {
         let (fence, high) = if self.dump_active || self.had_prior_dump {
-            if self.meta_client.is_none() {
-                self.meta_client = Some(self.client.open_sibling().map_err(|e| {
-                    ConnectorError::Transport(format!("open sibling MySQL metadata client for fence failed: {e}"))
-                })?);
+            let mc = self.ensure_meta_client()?;
+            match fence_mysql_binlog(mc) {
+                Ok(res) => res,
+                Err(ConnectorError::Transport(ref msg))
+                    if mc.is_closed() || msg.contains("MySQL error 2006") || msg.contains("MySQL error 2013") || msg.contains("MySQL error 4031") =>
+                {
+                    mc.reconnect().map_err(|e| ConnectorError::Transport(format!("reconnect MySQL metadata client failed: {e}")))?;
+                    fence_mysql_binlog(mc)?
+                }
+                Err(e) => return Err(e),
             }
-            let mc = self.meta_client.as_mut().expect("meta_client");
-            if mc.is_closed() { mc.reconnect().map_err(|e| ConnectorError::Transport(e.to_string()))?; }
-            fence_mysql_binlog(mc)?
         } else {
             self.ensure_fresh_command_session()?;
             fence_mysql_binlog(&mut self.client)?
@@ -272,31 +276,20 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
     }
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
-        if let Some(queued) = self.decoder.pop_queued_event() {
-            return Ok(Some(queued));
-        }
+        if let Some(queued) = self.decoder.pop_queued_event() { return Ok(Some(queued)); }
         if let Some(tid) = self.decoder.pop_pending_refresh() {
-            if let Some(ev) = self.refresh_table_schema(tid)? {
-                return Ok(Some(ev));
-            }
+            if let Some(ev) = self.refresh_table_schema(tid)? { return Ok(Some(ev)); }
         }
-        if !self.dump_active && !self.decoder.has_active_payload() {
-            self.negotiate_checksum_and_start_dump()?;
-        }
+        if !self.dump_active && !self.decoder.has_active_payload() { self.negotiate_checksum_and_start_dump()?; }
         loop {
             while self.decoder.has_active_payload() {
                 match self.decoder.pump_active_payload() {
                     Ok(DecodedBinlogOutcome::None) => {}
                     Ok(DecodedBinlogOutcome::Event(ev)) => return Ok(Some(*ev)),
                     Ok(DecodedBinlogOutcome::NeedsSchemaRefresh(tid)) => {
-                        if let Some(ev) = self.refresh_table_schema(tid)? {
-                            return Ok(Some(ev));
-                        }
+                        if let Some(ev) = self.refresh_table_schema(tid)? { return Ok(Some(ev)); }
                     }
-                    Err(e) => {
-                        self.dump_active = false;
-                        return Err(ConnectorError::Protocol(e.to_string()));
-                    }
+                    Err(e) => { self.dump_active = false; return Err(ConnectorError::Protocol(e.to_string())); }
                 }
             }
             if !self.dump_active { self.negotiate_checksum_and_start_dump()?; }
@@ -306,37 +299,22 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                     let is_hb = is_heartbeat_event(&pkt);
                     match self.decoder.decode_event_ext(&pkt) {
                         Ok(DecodedBinlogOutcome::None) => {
-                            if let Some(q) = self.decoder.pop_queued_event() {
-                                return Ok(Some(q));
-                            }
-                            if is_hb {
-                                return Ok(None);
-                            }
+                            if let Some(q) = self.decoder.pop_queued_event() { return Ok(Some(q)); }
+                            if is_hb { return Ok(None); }
                         }
                         Ok(DecodedBinlogOutcome::Event(ev)) => return Ok(Some(*ev)),
                         Ok(DecodedBinlogOutcome::NeedsSchemaRefresh(tid)) => {
-                            if let Some(ev) = self.refresh_table_schema(tid)? {
-                                return Ok(Some(ev));
-                            }
+                            if let Some(ev) = self.refresh_table_schema(tid)? { return Ok(Some(ev)); }
                         }
-                        Err(e) => {
-                            self.dump_active = false;
-                            return Err(ConnectorError::Protocol(e.to_string()));
-                        }
+                        Err(e) => { self.dump_active = false; return Err(ConnectorError::Protocol(e.to_string())); }
                     }
                 }
-                Ok(None) => {
-                    self.dump_active = false;
-                    self.decoder.on_transport_disconnect();
-                    return Ok(self.decoder.pop_queued_event());
-                }
+                Ok(None) => { self.dump_active = false; self.decoder.on_transport_disconnect(); return Ok(self.decoder.pop_queued_event()); }
                 Err(MysqlError::Io(ref msg)) if is_timeout_io_error(msg) => {
                     if self.client.is_closed() {
                         if self.max_failover_attempts > 0 && self.use_gtid {
                             self.attempt_failover_reconnect()?;
-                            if let Some(abort_ev) = self.decoder.pop_queued_event() {
-                                return Ok(Some(abort_ev));
-                            }
+                            if let Some(abort_ev) = self.decoder.pop_queued_event() { return Ok(Some(abort_ev)); }
                             continue;
                         }
                         self.dump_active = false;
@@ -345,42 +323,31 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                     }
                     return Ok(None);
                 }
-                Err(e) if is_binlog_purged_error(&e) => {
-                    self.dump_active = false;
-                    return Err(map_dump_err(e));
-                }
+                Err(e) if is_binlog_purged_error(&e) => { self.dump_active = false; return Err(map_dump_err(e)); }
                 Err(e @ (MysqlError::Io(_) | MysqlError::Server { code: 1053 | 2006 | 2013, .. })) => {
                     if self.max_failover_attempts > 0 && self.use_gtid {
                         self.attempt_failover_reconnect()?;
-                        if let Some(abort_ev) = self.decoder.pop_queued_event() {
-                            return Ok(Some(abort_ev));
-                        }
+                        if let Some(abort_ev) = self.decoder.pop_queued_event() { return Ok(Some(abort_ev)); }
                         continue;
                     }
                     self.dump_active = false;
                     self.decoder.on_transport_disconnect();
                     return Err(ConnectorError::Transport(e.to_string()));
                 }
-                Err(e) => {
-                    self.dump_active = false;
-                    return Err(map_dump_err(e));
-                }
+                Err(e) => { self.dump_active = false; return Err(map_dump_err(e)); }
             }
         }
     }
 
-    fn ack_cursor(&mut self, _min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
-        Ok(())
-    }
+    fn ack_cursor(&mut self, _min_committed: &OpaqueCursor) -> Result<(), ConnectorError> { Ok(()) }
 
     fn register_table_schema(&mut self, spec: &TableSpec) -> Result<(), ConnectorError> {
-        if let Some(ref mut mc) = self.meta_client {
-            if let Ok(Some(disc)) = discover_single_mysql_table(mc, &spec.id.namespace, &spec.id.name) {
-                self.decoder.register_discovered_table(&disc);
-                return Ok(());
-            }
+        let (ns, tbl) = (&spec.id.namespace, &spec.id.name);
+        if let Some(disc) = self.with_meta_query_retry(|mc| discover_single_mysql_table(mc, ns, tbl))? {
+            self.decoder.register_discovered_table(&disc);
+        } else {
+            self.decoder.register_table_schema(spec.id.clone(), spec.schema.clone());
         }
-        self.decoder.register_table_schema(spec.id.clone(), spec.schema.clone());
         Ok(())
     }
 }
@@ -948,6 +915,320 @@ mod tests {
             stream.decoder.pop_queued_event(),
             Some(CdcEvent::Abort { xid }) if xid == dangling_xid
         ));
+
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    fn write_mysql_rows(s: &mut TcpStream, cols: &[&str], rows: &[&[Option<&[u8]>]]) {
+        let mut seq = 1u8;
+        write_pkt(s, seq, &[cols.len() as u8]);
+        seq += 1;
+        for c in cols {
+            let mut cd = Vec::new();
+            for part in [b"def".as_slice(), b"", b"", b"", c.as_bytes(), c.as_bytes()] {
+                cd.push(part.len() as u8);
+                cd.extend_from_slice(part);
+            }
+            cd.push(0x0C);
+            cd.extend_from_slice(&[33, 0, 100, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0]);
+            write_pkt(s, seq, &cd);
+            seq += 1;
+        }
+        write_pkt(s, seq, &[0xFE, 0, 0, 2, 0]);
+        seq += 1;
+        for row in rows {
+            let mut rb = Vec::new();
+            for cell in *row {
+                match cell {
+                    Some(b) => { rb.push(b.len() as u8); rb.extend_from_slice(b); }
+                    None => rb.push(0xFB),
+                }
+            }
+            write_pkt(s, seq, &rb);
+            seq += 1;
+        }
+        write_pkt(s, seq, &[0xFE, 0, 0, 2, 0]);
+    }
+
+    fn do_mysql_handshake_and_startup(s: &mut TcpStream) {
+        let mut hs = vec![10u8];
+        hs.extend_from_slice(b"8.0.36-mock\0");
+        hs.extend_from_slice(&1u32.to_le_bytes());
+        hs.extend_from_slice(b"12345678\0");
+        hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+        hs.push(45);
+        hs.extend_from_slice(&0x0002u16.to_le_bytes());
+        hs.extend_from_slice(&0x0008u16.to_le_bytes());
+        hs.push(21);
+        hs.extend_from_slice(&[0u8; 10]);
+        hs.extend_from_slice(b"123456789012\0");
+        hs.extend_from_slice(b"mysql_native_password\0");
+        write_pkt(s, 0, &hs);
+        let (cseq, _) = read_pkt(s);
+        write_pkt(s, cseq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
+        // Startup SET SESSION query
+        let _ = read_pkt(s);
+        write_pkt(s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+    }
+
+    fn serve_meta_enum_schema(s: &mut TcpStream) {
+        loop {
+            let mut hdr = [0u8; 4];
+            if s.read_exact(&mut hdr).is_err() { break; }
+            let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+            let mut pkt = vec![0u8; len];
+            if len > 0 && s.read_exact(&mut pkt).is_err() { break; }
+            if pkt.first() != Some(&0x03) { break; }
+            let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+            if sql.contains("information_schema.COLUMNS") {
+                write_mysql_rows(
+                    s,
+                    &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"],
+                    &[
+                        &[Some(b"id"), Some(b"bigint"), Some(b"bigint"), Some(b"NO"), None, Some(b"19"), Some(b"0"), None, None],
+                        &[Some(b"status"), Some(b"enum"), Some(b"enum('open','closed')"), Some(b"YES"), Some(b"6"), None, None, Some(b"latin1"), Some(b"latin1_swedish_ci")],
+                    ],
+                );
+            } else if sql.contains("KEY_COLUMN_USAGE") {
+                write_mysql_rows(s, &["COLUMN_NAME"], &[&[Some(b"id")]]);
+            } else if sql.contains("@@binlog_format") {
+                write_mysql_rows(s, &["fmt", "img"], &[&[Some(b"ROW"), Some(b"FULL")]]);
+            } else if sql.contains("innodb_trx") {
+                write_mysql_rows(s, &["cnt"], &[&[Some(b"0")]]);
+            } else if sql.contains("BINARY LOG STATUS") || sql.contains("MASTER STATUS") {
+                write_mysql_rows(s, &["File", "Position"], &[&[Some(b"mysql-bin.000001"), Some(b"400")]]);
+            } else {
+                write_pkt(s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn meta_client_reconnects_when_closed_or_stale_for_register_and_fence() {
+        use arrow_schema::{DataType, Field, Schema};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (drop_meta_tx, drop_meta_rx) = std::sync::mpsc::channel::<()>();
+        let (stale_closed_tx, stale_closed_rx) = std::sync::mpsc::channel::<()>();
+
+        let srv = thread::spawn(move || {
+            // Conn 1: main binlog dump client (kept alive)
+            let (mut s_main, _) = listener.accept().unwrap();
+            let h_main = thread::spawn(move || {
+                do_mysql_handshake_and_startup(&mut s_main);
+                let mut drain = [0u8; 1];
+                let _ = s_main.read(&mut drain);
+            });
+            // Conn 2: initial meta_client -> drops after first command so client sees closed=true
+            let (mut s_m1, _) = listener.accept().unwrap();
+            do_mysql_handshake_and_startup(&mut s_m1);
+            drop(s_m1);
+
+            // Conn 3: reconnect for register_table_schema -> serves schema, then drops to simulate idle wait_timeout!
+            let (mut s_m2, _) = listener.accept().unwrap();
+            do_mysql_handshake_and_startup(&mut s_m2);
+            // Serve the 2 queries of discover_single_mysql_table, then wait for drop signal to simulate idle EOF!
+            for _ in 0..2 {
+                let (_, pkt) = read_pkt(&mut s_m2);
+                let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                if sql.contains("information_schema.COLUMNS") {
+                    write_mysql_rows(
+                        &mut s_m2,
+                        &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"],
+                        &[
+                            &[Some(b"id"), Some(b"bigint"), Some(b"bigint"), Some(b"NO"), None, Some(b"19"), Some(b"0"), None, None],
+                            &[Some(b"status"), Some(b"enum"), Some(b"enum('open','closed')"), Some(b"YES"), Some(b"6"), None, None, Some(b"latin1"), Some(b"latin1_swedish_ci")],
+                        ],
+                    );
+                } else {
+                    write_mysql_rows(&mut s_m2, &["COLUMN_NAME"], &[&[Some(b"id")]]);
+                }
+            }
+            drop_meta_rx.recv().unwrap();
+            drop(s_m2);
+            stale_closed_tx.send(()).unwrap();
+
+            // Conn 4: transparent reconnect-and-retry on stale idle socket for register_table_schema, then drop for stale fence!
+            let (mut s_m3, _) = listener.accept().unwrap();
+            do_mysql_handshake_and_startup(&mut s_m3);
+            for _ in 0..2 {
+                let (_, pkt) = read_pkt(&mut s_m3);
+                let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                if sql.contains("information_schema.COLUMNS") {
+                    write_mysql_rows(
+                        &mut s_m3,
+                        &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"],
+                        &[
+                            &[Some(b"id"), Some(b"bigint"), Some(b"bigint"), Some(b"NO"), None, Some(b"19"), Some(b"0"), None, None],
+                            &[Some(b"status"), Some(b"enum"), Some(b"enum('open','closed')"), Some(b"YES"), Some(b"6"), None, None, Some(b"latin1"), Some(b"latin1_swedish_ci")],
+                        ],
+                    );
+                } else {
+                    write_mysql_rows(&mut s_m3, &["COLUMN_NAME"], &[&[Some(b"id")]]);
+                }
+            }
+            drop_meta_rx.recv().unwrap();
+            drop(s_m3);
+            stale_closed_tx.send(()).unwrap();
+
+            // Conn 5: transparent reconnect-and-retry on stale idle socket for fence_cursor!
+            let (mut s_m4, _) = listener.accept().unwrap();
+            drop(listener);
+            do_mysql_handshake_and_startup(&mut s_m4);
+            serve_meta_enum_schema(&mut s_m4);
+            h_main.join().unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut meta = MysqlWireClient::connect(&cfg).unwrap();
+        // Force meta_client into is_closed() == true (like after a failed fence or EOF)
+        assert!(meta.query("SELECT 1").is_err());
+        assert!(meta.is_closed());
+
+        let mut stream = MysqlBinlogStream::new(
+            client, 106, MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        ).with_metadata_client(meta);
+        let tid = TableId::new("app", "orders");
+        let spec = TableSpec::new(
+            tid.clone(),
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("status", DataType::Utf8View, true),
+            ])),
+            vec!["id".into()],
+        );
+
+        // 1) register_table_schema when meta_client.is_closed() -> MUST reconnect & populate ENUM/charset/PK!
+        MultiplexedCdcStream::register_table_schema(&mut stream, &spec).unwrap();
+        let reg = stream.decoder.registered_tables.get(&tid).unwrap();
+        assert_eq!(reg.pk_indices, vec![0]);
+        assert_eq!(reg.col_charsets, vec![None, Some("latin1".to_string())]);
+        assert_eq!(
+            reg.enum_set_variants,
+            vec![None, Some((false, vec!["open".to_string(), "closed".to_string()]))]
+        );
+
+        // 2) Server closes idle meta_client (client still thinks is_closed()==false!) -> transparent reconnect+retry!
+        drop_meta_tx.send(()).unwrap();
+        stale_closed_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert!(!stream.meta_client.as_ref().unwrap().is_closed(), "stale socket is not marked closed until I/O");
+        MultiplexedCdcStream::register_table_schema(&mut stream, &spec).unwrap();
+        assert_eq!(
+            stream.decoder.registered_tables.get(&tid).unwrap().enum_set_variants[1],
+            Some((false, vec!["open".to_string(), "closed".to_string()]))
+        );
+
+        // 3) Server closes idle meta_client AGAIN before active-dump fence_cursor -> transparent reconnect+retry!
+        drop_meta_tx.send(()).unwrap();
+        stale_closed_rx.recv().unwrap();
+        thread::sleep(Duration::from_millis(20));
+        assert!(!stream.meta_client.as_ref().unwrap().is_closed());
+        stream.dump_active = true;
+        let fence = stream.fence_cursor().unwrap();
+        assert!(matches!(fence, CursorFence::DrainedWatermark { .. }));
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_table_schema_requeues_tid_on_failure_and_emits_schema_changed_on_retry() {
+        use arrow_array::{Int64Array, StringViewArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let mk_tmap_v2 = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(6); b.extend_from_slice(b"orders\0");
+            b.push(2); // ncols = 2 (expanded from 1 -> triggers NeedsSchemaRefresh!)
+            b.push(8);   // col 0: MYSQL_TYPE_LONGLONG
+            b.push(254); // col 1: MYSQL_TYPE_STRING (ENUM real_type=247, pack_len=1)
+            b.push(2);   // meta_len = 2
+            b.extend_from_slice(&[247, 1]);
+            b.push(0x02); // null_bitmap: col 1 nullable
+            b
+        };
+        let mk_wrow_v2 = |id: i64, enum_ord: u8| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.push(2); // ncols = 2
+            b.push(0x03); // cols_present_bitmap
+            b.push(0x00); // row null_bitmap (neither null)
+            b.extend_from_slice(&id.to_le_bytes());
+            b.push(enum_ord);
+            b
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            // Conn 1: live binlog dump sending TABLE_MAP (v2) + WRITE_ROWS (v2, enum ordinal 2 = "closed")
+            let (mut s_dump, _) = listener.accept().unwrap();
+            let h_dump = thread::spawn(move || {
+                let _ = handshake_and_accept_queries(&mut s_dump);
+                write_pkt(&mut s_dump, 1, &wrap_binlog_ev(19, 160, &mk_tmap_v2()));
+                write_pkt(&mut s_dump, 2, &wrap_binlog_ev(30, 200, &mk_wrow_v2(77, 2)));
+                let mut drain = [0u8; 1];
+                let _ = s_dump.read(&mut drain);
+            });
+            // Conn 2: initial meta_client (dropped immediately after startup to fail first attempt)
+            let (mut s_m1, _) = listener.accept().unwrap();
+            do_mysql_handshake_and_startup(&mut s_m1);
+            drop(s_m1);
+            // Conn 3: retry reconnect during first refresh_table_schema -> ALSO drops before replying so refresh fails!
+            let (s_m2, _) = listener.accept().unwrap();
+            drop(s_m2);
+            // Conn 4: subsequent next_event() retry -> succeeds and returns full ENUM schema!
+            let (mut s_m3, _) = listener.accept().unwrap();
+            drop(listener);
+            do_mysql_handshake_and_startup(&mut s_m3);
+            serve_meta_enum_schema(&mut s_m3);
+            h_dump.join().unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let meta = MysqlWireClient::connect(&cfg).unwrap();
+        let mut stream = MysqlBinlogStream::new(
+            client, 107, MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        ).with_metadata_client(meta);
+        let tid = TableId::new("app", "orders");
+        // Initially registered with v1 1-column schema
+        stream.register_table_schema(tid.clone(), Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])));
+
+        // 1) TABLE_MAP (v2) triggers refresh_table_schema -> both initial stale socket & 1 reconnect fail!
+        let err = stream.next_event().unwrap_err();
+        assert!(matches!(err, ConnectorError::Transport(_)), "expected Transport err, got {err:?}");
+        assert!(stream.dump_active, "meta failure must keep live dump connection intact");
+        assert_eq!(
+            stream.decoder.pending_refreshes.front(),
+            Some(&tid),
+            "failed refresh_table_schema MUST re-queue tid at front of pending_refreshes"
+        );
+
+        // 2) Direct retry of next_event() -> pops re-queued tid, reconnects meta_client, emits SchemaChanged!
+        let ev1 = stream.next_event().unwrap().expect("SchemaChanged on retry");
+        match ev1 {
+            CdcEvent::SchemaChanged { table, new_spec, .. } => {
+                assert_eq!(table, tid);
+                assert_eq!(new_spec.schema.fields().len(), 2);
+                assert_eq!(new_spec.pk_columns, vec!["id".to_string()]);
+            }
+            other => panic!("expected SchemaChanged, got {other:?}"),
+        }
+
+        // 3) Next poll decodes the queued WRITE_ROWS_EVENT using the refreshed ENUM metadata ("closed", NOT "2")!
+        let ev2 = stream.next_event().unwrap().expect("Data row decoded with refreshed schema");
+        let CdcEvent::Data { batch, .. } = ev2 else { panic!("expected Data, got {ev2:?}"); };
+        assert_eq!(batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 77);
+        assert_eq!(batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "closed");
 
         drop(stream);
         srv.join().unwrap();

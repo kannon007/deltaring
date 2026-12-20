@@ -15,7 +15,7 @@ use crate::job::{
     JobStatus, MetricsHttpServer, SinkConfig, SourceConfig, WebhookDispatcher,
     EXIT_CODE_INTERRUPTED, EXIT_CODE_OK,
 };
-use crate::model::{ConnectorError, OpaqueCursor, ReadMode, TableId, TableSpec};
+use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, TableId, TableSpec};
 use crate::runner::c2_guard::enforce_job_new_column_guard_with_store;
 use crate::runner::checkpoint_gc::{AsyncCheckpointReaper, SyncManifestRetention};
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
@@ -309,18 +309,25 @@ fn run_batch_job(
         };
         let mut sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
         let mut fp_session = if spec.reconcile.track_fingerprints {
-            let cur_ep = ckpt_store.load()?
-                .and_then(|c| c.table_epochs.get(&target_tbl.canonical_key()).copied())
-                .unwrap_or(0);
-            let fp = TableFingerprintSession::open_or_init(
-                &spec.state.checkpoint_dir, ord, cur_ep, &eff_spec,
-                spec.reconcile.vnode_buckets, fp_fjall.clone(),
-                spec.reconcile.checksum_columns.clone(),
-            )?;
+            let ck = ckpt_store.load()?;
+            let tbl_key = target_tbl.canonical_key();
+            let fresh = read_mode == ReadMode::FullSnapshot
+                && ck.as_ref().and_then(|c| c.state.table_progress.get(&tbl_key))
+                    .is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
+            let fp = if fresh {
+                TableFingerprintSession::open_fresh(
+                    &spec.state.checkpoint_dir, ord, &eff_spec, spec.reconcile.vnode_buckets,
+                    fp_fjall.clone(), spec.reconcile.checksum_columns.clone(),
+                )?
+            } else {
+                let cur_ep = ck.and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
+                TableFingerprintSession::open_or_init(
+                    &spec.state.checkpoint_dir, ord, cur_ep, &eff_spec, spec.reconcile.vnode_buckets,
+                    fp_fjall.clone(), spec.reconcile.checksum_columns.clone(),
+                )?
+            };
             fp.is_enabled().then_some(fp)
-        } else {
-            None
-        };
+        } else { None };
 
         let mut parallel_workers = Vec::new();
         let single_conn_snap_clamp = read_mode == ReadMode::FullSnapshot

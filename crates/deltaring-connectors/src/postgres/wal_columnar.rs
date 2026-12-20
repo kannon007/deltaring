@@ -253,8 +253,7 @@ pub(crate) struct ColumnarWalCols {
 }
 
 impl ColumnarWalCols {
-    pub(crate) fn new(schema: &SchemaRef, cap: usize) -> Result<Self, PgWalError> {
-        let dlq_schema = nullable_schema(schema);
+    pub(crate) fn from_dlq_schema(dlq_schema: SchemaRef, cap: usize) -> Result<Self, PgWalError> {
         let mut cols = Vec::with_capacity(dlq_schema.fields().len());
         for f in dlq_schema.fields() {
             cols.push(WalColBuf::new(f, cap)?);
@@ -262,6 +261,10 @@ impl ColumnarWalCols {
         Ok(Self { dlq_schema, cols, row_dirty: Vec::with_capacity(cap) })
     }
 
+    #[inline] pub(crate) fn dlq_schema(&self) -> &SchemaRef { &self.dlq_schema }
+    #[inline] pub(crate) fn same_dlq_schema(&self, other: &SchemaRef) -> bool {
+        Arc::ptr_eq(&self.dlq_schema, other) || self.dlq_schema == *other
+    }
     #[inline] pub(crate) fn len(&self) -> usize { self.row_dirty.len() }
     #[inline] pub(crate) fn is_empty(&self) -> bool { self.row_dirty.is_empty() }
 
@@ -293,6 +296,7 @@ impl ColumnarWalCols {
     }
 
     pub(crate) fn append(&mut self, other: &mut Self) {
+        debug_assert!(self.same_dlq_schema(&other.dlq_schema));
         for (a, b) in self.cols.iter_mut().zip(other.cols.iter_mut()) {
             a.append(b);
         }

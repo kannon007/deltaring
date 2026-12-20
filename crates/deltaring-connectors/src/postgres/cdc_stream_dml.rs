@@ -7,6 +7,7 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::ScalarBuffer;
 use arrow_row::{RowConverter, SortField};
+use arrow_schema::SchemaRef;
 use deltaring_connector::{CdcEvent, ChangelogBatch, ConnectorError, OpaqueCursor, RowKind, TableSpec};
 use deltaring_core::{deterministic_hash64, DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
@@ -24,6 +25,7 @@ use crate::pg_wal::tuple_codec::{
     decode_cached_cols_to_row, decode_tuple_to_row, overlay_key_tuple_on_cached,
     schemas_same_columns,
 };
+use crate::pg_wal::wal_columnar::nullable_schema;
 use crate::pg_wal::wire::{pg_ts_us_to_unix_us, PgWalError};
 
 pub(super) fn pg_err(e: PgWalError) -> ConnectorError {
@@ -32,6 +34,7 @@ pub(super) fn pg_err(e: PgWalError) -> ConnectorError {
 
 pub(super) struct PgTrackedTable {
     pub(super) spec: TableSpec,
+    pub(super) dlq_schema: SchemaRef,
     pub(super) table_ord: u32,
     pub(super) rel_id: Option<u32>,
     pub(super) active_rel: Option<PgRelation>,
@@ -56,17 +59,18 @@ pub(super) fn build_pk_row_conv(spec: &TableSpec) -> Option<(Vec<usize>, RowConv
 impl PgTrackedTable {
     pub(super) fn new(spec: TableSpec) -> Self {
         let ord = ((deterministic_hash64(spec.id.canonical_key().as_bytes()) as u32) & 0x7FFF_FFFF).max(1);
+        let dlq_schema = nullable_schema(&spec.schema);
         let pk_row_conv = build_pk_row_conv(&spec);
         Self {
-            spec,
-            table_ord: ord,
-            rel_id: None,
-            active_rel: None,
+            spec, dlq_schema, table_ord: ord, rel_id: None, active_rel: None,
             toast_cache: BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES),
-            staged_toast: BTreeMap::new(),
-            staged_toast_bytes: 0,
-            pk_row_conv,
+            staged_toast: BTreeMap::new(), staged_toast_bytes: 0, pk_row_conv,
         }
+    }
+
+    pub(super) fn set_spec(&mut self, spec: TableSpec) {
+        self.dlq_schema = nullable_schema(&spec.schema);
+        self.spec = spec;
     }
 
     pub(super) fn encode_pk(&self, batch: &RecordBatch) -> Result<Option<Vec<u8>>, ConnectorError> {
@@ -150,13 +154,8 @@ pub(super) fn stage_toast(entry: &mut PgTrackedTable, xid: Option<u64>, subxid: 
 }
 
 pub(super) fn build_changelog(
-    pipeline_id: u32,
-    table_ord: u32,
-    last_server_ts_us: i64,
-    batch: RecordBatch,
-    kind: RowKind,
-    has_parse_error: bool,
-    changed_mask: Option<Vec<bool>>,
+    pipeline_id: u32, table_ord: u32, last_server_ts_us: i64, batch: RecordBatch,
+    kind: RowKind, has_parse_error: bool, changed_mask: Option<Vec<bool>>,
 ) -> Result<ChangelogBatch, ConnectorError> {
     let ts = pg_ts_us_to_unix_us(last_server_ts_us);
     let env = FrameEnvelope::new_data(pipeline_id, table_ord, 0, 1, ts, 1, 1);
@@ -193,11 +192,8 @@ pub(super) struct RelationRoutingCtx<'a> {
 }
 
 pub(super) fn handle_relation(
-    ctx: &mut RelationRoutingCtx<'_>,
-    current_xid: Option<u64>,
-    queued: &mut VecDeque<CdcEvent>,
-    rel: PgRelation,
-    cur: OpaqueCursor,
+    ctx: &mut RelationRoutingCtx<'_>, current_xid: Option<u64>,
+    queued: &mut VecDeque<CdcEvent>, rel: PgRelation, cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let raw_key = (rel.namespace.clone(), rel.name.clone());
     let (target_key, is_child) = if ctx.tables.contains_key(&raw_key) {
@@ -232,16 +228,25 @@ pub(super) fn handle_relation(
         }
         return Ok(());
     }
-    if let Some(old_rel) = entry.active_rel.as_ref() {
-        entry.toast_cache.remap(old_rel, &normalized_rel);
-        remap_staged_toast_tagged(&mut entry.staged_toast, old_rel, &normalized_rel);
-    }
     let new_pks = discover_single_pg_table(ctx.meta, &target_key.0, &target_key.1)
         .ok().flatten().map(|d| d.pk_columns).filter(|p| !p.is_empty())
         .unwrap_or_else(|| entry.spec.pk_columns.clone());
     let new_spec = TableSpec::new(entry.spec.id.clone(), new_schema, new_pks);
+    let pk_key_changed = new_spec.pk_columns != entry.spec.pk_columns
+        || new_spec.pk_columns.iter().any(|pk| {
+            entry.spec.schema.field_with_name(pk).ok().map(|f| f.data_type())
+                != new_spec.schema.field_with_name(pk).ok().map(|f| f.data_type())
+        });
+    if pk_key_changed {
+        entry.toast_cache.clear();
+        entry.staged_toast.clear();
+        entry.staged_toast_bytes = 0;
+    } else if let Some(old_rel) = entry.active_rel.as_ref() {
+        entry.toast_cache.remap(old_rel, &normalized_rel);
+        remap_staged_toast_tagged(&mut entry.staged_toast, old_rel, &normalized_rel);
+    }
     entry.pk_row_conv = build_pk_row_conv(&new_spec);
-    entry.spec = new_spec.clone();
+    entry.set_spec(new_spec.clone());
     entry.rel_id = Some(normalized_rel.rel_id);
     entry.active_rel = Some(normalized_rel);
     queued.push_back(CdcEvent::SchemaChanged { xid: current_xid, table: new_spec.id.clone(), new_spec, cursor: cur });
@@ -249,10 +254,7 @@ pub(super) fn handle_relation(
 }
 
 fn align_tuple<'a>(
-    rel_meta: &BTreeMap<u32, PgRelation>,
-    rel_id: u32,
-    parent_rel: &PgRelation,
-    tuple: &[TupleField<'a>],
+    rel_meta: &BTreeMap<u32, PgRelation>, rel_id: u32, parent_rel: &PgRelation, tuple: &[TupleField<'a>],
 ) -> Vec<TupleField<'a>> {
     match rel_meta.get(&rel_id) {
         Some(child_rel) => permute_tuple_to_parent(child_rel, parent_rel, tuple),
@@ -262,17 +264,10 @@ fn align_tuple<'a>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_insert(
-    tables: &mut BTreeMap<(String, String), PgTrackedTable>,
-    rel_to_key: &BTreeMap<u32, (String, String)>,
-    rel_meta: &BTreeMap<u32, PgRelation>,
-    pipeline_id: u32,
-    last_ts: i64,
-    current_xid: Option<u64>,
-    current_subxid: Option<u64>,
-    queued: &mut VecDeque<CdcEvent>,
-    rel_id: u32,
-    tuple: &[TupleField<'_>],
-    cur: OpaqueCursor,
+    tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>,
+    rel_meta: &BTreeMap<u32, PgRelation>, pipeline_id: u32, last_ts: i64,
+    current_xid: Option<u64>, current_subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>,
+    rel_id: u32, tuple: &[TupleField<'_>], cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let Some(key) = rel_to_key.get(&rel_id).cloned() else { return Ok(()); };
     let entry = tables.get_mut(&key).expect("tracked");
@@ -291,18 +286,10 @@ pub(super) fn handle_insert(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_update(
-    tables: &mut BTreeMap<(String, String), PgTrackedTable>,
-    rel_to_key: &BTreeMap<u32, (String, String)>,
-    rel_meta: &BTreeMap<u32, PgRelation>,
-    pipeline_id: u32,
-    last_ts: i64,
-    current_xid: Option<u64>,
-    current_subxid: Option<u64>,
-    queued: &mut VecDeque<CdcEvent>,
-    rel_id: u32,
-    old_tuple: Option<&OldTuple<'_>>,
-    new_tuple: &[TupleField<'_>],
-    cur: OpaqueCursor,
+    tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>,
+    rel_meta: &BTreeMap<u32, PgRelation>, pipeline_id: u32, last_ts: i64,
+    current_xid: Option<u64>, current_subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>,
+    rel_id: u32, old_tuple: Option<&OldTuple<'_>>, new_tuple: &[TupleField<'_>], cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let Some(key) = rel_to_key.get(&rel_id).cloned() else { return Ok(()); };
     let entry = tables.get_mut(&key).expect("tracked");
@@ -361,17 +348,10 @@ pub(super) fn handle_update(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn handle_delete(
-    tables: &mut BTreeMap<(String, String), PgTrackedTable>,
-    rel_to_key: &BTreeMap<u32, (String, String)>,
-    rel_meta: &BTreeMap<u32, PgRelation>,
-    pipeline_id: u32,
-    last_ts: i64,
-    current_xid: Option<u64>,
-    current_subxid: Option<u64>,
-    queued: &mut VecDeque<CdcEvent>,
-    rel_id: u32,
-    old_tuple: &OldTuple<'_>,
-    cur: OpaqueCursor,
+    tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>,
+    rel_meta: &BTreeMap<u32, PgRelation>, pipeline_id: u32, last_ts: i64,
+    current_xid: Option<u64>, current_subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>,
+    rel_id: u32, old_tuple: &OldTuple<'_>, cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let Some(key) = rel_to_key.get(&rel_id).cloned() else { return Ok(()); };
     let entry = tables.get_mut(&key).expect("tracked");

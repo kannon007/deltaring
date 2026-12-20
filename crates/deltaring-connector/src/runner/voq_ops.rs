@@ -312,6 +312,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 self.voq.mark_table_committed(source_table, c);
             }
         }
+        if self.fingerprints.get(source_table).is_some_and(|f| !f.is_enabled()) {
+            self.fingerprints.remove(source_table);
+        }
         res.map(|(_, dlqs, timing)| {
             self.last_table_work_us.insert(source_table.clone(), timing.per_table_work_us());
             self.stage_timings.record_table_epoch(&source_table.qualified_name(), &timing);

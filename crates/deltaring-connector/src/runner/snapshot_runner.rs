@@ -157,6 +157,12 @@ where
         };
         (initial_cur, existing_prog.is_none(), 0usize)
     } else if prev_completed && opts.fresh_full_snapshot_if_completed {
+        if let Some(fp) = opts.fingerprint.as_deref_mut() {
+            fp.reset_for_fresh_snapshot()?;
+        }
+        if ckpt.table_numeric_checksums.remove(&tbl_key).is_some() {
+            ckpt_store.save(&ckpt)?;
+        }
         (None, true, 0usize)
     } else if prev_completed {
         return Ok((report, false));

@@ -4,12 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Schema};
-use deltaring_core::{normalize_schema_to_views, DeltaBatch};
+use deltaring_core::DeltaBatch;
 use deltaring_state::{FjallStateStore, ScopedTempDir, StateStore};
 use serde::Serialize;
 
 use crate::fingerprint::{FingerprintMode, VNodeFingerprintTracker, MAX_FINGERPRINT_BUCKETS};
+use crate::fingerprint_canon::canonical_reconcile_spec;
 use crate::job::JobSpec;
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
 use crate::runner::c2_guard::{
@@ -89,25 +89,6 @@ pub(crate) struct BucketScanSummary {
     pub(crate) row_count: u64,
     pub(crate) buckets: Vec<u64>,
     pub(crate) checksums: BTreeMap<String, i128>,
-}
-
-/// Builds a case-insensitive cross-engine canonical [`TableSpec`] aligned on view types.
-pub(crate) fn canonical_reconcile_spec(native: &TableSpec) -> TableSpec {
-    let view_schema = normalize_schema_to_views(&native.schema);
-    let fields: Vec<Field> = view_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let dt = match f.data_type() {
-                DataType::UInt64 => DataType::Decimal128(20, 0),
-                other => other.clone(),
-            };
-            Field::new(f.name().to_ascii_lowercase(), dt, f.is_nullable())
-                .with_metadata(f.metadata().clone())
-        })
-        .collect();
-    let pks = native.pk_columns.iter().map(|k| k.to_ascii_lowercase()).collect();
-    TableSpec::new(native.id.clone(), Arc::new(Schema::new(fields)), pks)
 }
 
 /// Streams a source or sink table in O(1) row memory (fixed `vnode_count * 8` bytes) computing
@@ -293,19 +274,37 @@ pub fn run_job_reconcile(
             None
         };
 
-        let (mode_used, src_rows, src_buckets, src_checksums, note) = match (opts.mode, ckpt_fp) {
-            (ReconcileMode::Checkpoint, None) => {
+        let ck_sums_opt = ckpt_fp.as_ref().map(|_| {
+            let raw_sums = ckpt_opt.as_ref()
+                .and_then(|c| c.table_numeric_checksums.get(&tbl_key))
+                .cloned()
+                .unwrap_or_default();
+            filter_checksums(&raw_sums, &checksum_cols)
+        });
+        let missing_ck_cols: Vec<String> = match ck_sums_opt.as_ref() {
+            Some(ck_sums) if dst_scan.row_count > 0 => dst_scan.checksums.keys()
+                .filter(|k| !ck_sums.contains_key(*k))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let (mode_used, src_rows, src_buckets, src_checksums, note) = match (opts.mode, ckpt_fp, ck_sums_opt) {
+            (ReconcileMode::Checkpoint, None, _) => {
                 return Err(ConnectorError::PreflightRejected(format!(
                     "checkpoint fingerprint unavailable or epoch-mismatched for '{}' (expected epoch {expected_table_epoch}, buckets {vnode_count}); rerun with --mode live",
                     tspec.id.qualified_name()
                 )));
             }
-            (ReconcileMode::Checkpoint | ReconcileMode::Auto, Some(fp)) => {
-                let raw_sums = ckpt_opt.as_ref()
-                    .and_then(|c| c.table_numeric_checksums.get(&tbl_key))
-                    .cloned()
-                    .unwrap_or_default();
-                let ck_sums = filter_checksums(&raw_sums, &checksum_cols);
+            (ReconcileMode::Checkpoint, Some(_), _) if !missing_ck_cols.is_empty() => {
+                return Err(ConnectorError::PreflightRejected(format!(
+                    "checkpoint numeric checksums for '{}' do not cover requested column(s) [{}]; rerun with --mode live",
+                    tspec.id.qualified_name(),
+                    missing_ck_cols.join(", ")
+                )));
+            }
+            (ReconcileMode::Checkpoint | ReconcileMode::Auto, Some(fp), Some(ck_sums))
+                if missing_ck_cols.is_empty() =>
+            {
                 ("checkpoint", None, fp.buckets, ck_sums, Some("zero-scan checkpoint fingerprint".into()))
             }
             _ => {
@@ -313,7 +312,10 @@ pub fn run_job_reconcile(
                     &mut *source, &tspec.id, &canon_spec, spec.limits.split_target_rows,
                     vnode_count, &checksum_cols, transform.as_deref_mut(), Some(&limiter),
                 )?;
-                ("live", Some(live.row_count), live.buckets, live.checksums, None)
+                let note = (!missing_ck_cols.is_empty()).then(|| {
+                    format!("live fallback: checkpoint checksums missing [{}]", missing_ck_cols.join(", "))
+                });
+                ("live", Some(live.row_count), live.buckets, live.checksums, note)
             }
         };
 

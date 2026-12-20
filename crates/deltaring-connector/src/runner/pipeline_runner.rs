@@ -109,11 +109,14 @@ pub(crate) fn build_prepare_inputs(
                 .is_none_or(|owner| cfg.source_table_id.as_ref() == Some(owner))
         })
         .cloned();
-    let prev_checksums = ckpt
-        .table_numeric_checksums
-        .get(&tbl_key)
-        .cloned()
-        .unwrap_or_default();
+    let prev_checksums = if effective_mode == WriteMode::OverwriteTable {
+        std::collections::BTreeMap::new()
+    } else {
+        ckpt.table_numeric_checksums
+            .get(&tbl_key)
+            .cloned()
+            .unwrap_or_default()
+    };
     PrepareEpochInputs {
         tbl_key,
         eff_ord,
@@ -174,8 +177,12 @@ where
         staged.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
         staged.iron_ledger = preview_ledger;
         staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(rotated_dlq);
-        if !prep.preview_checksums.is_empty() {
+        if prep.invalidate_fingerprint {
+            staged.table_numeric_checksums.remove(&prep.tbl_key);
+        } else if !prep.preview_checksums.is_empty() {
             staged.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
+        } else if prep.replace_checksums {
+            staged.table_numeric_checksums.remove(&prep.tbl_key);
         }
         staged.state.table_progress.insert(progress_key, final_prog);
         staged.state.pending_sink_tokens.push(PendingSinkCommit {
@@ -240,8 +247,12 @@ where
         committed.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
         committed.iron_ledger = preview_ledger;
         committed.rotated_dlq_rows = committed.rotated_dlq_rows.saturating_add(rotated_dlq);
-        if !prep.preview_checksums.is_empty() {
+        if prep.invalidate_fingerprint {
+            committed.table_numeric_checksums.remove(&prep.tbl_key);
+        } else if !prep.preview_checksums.is_empty() {
             committed.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
+        } else if prep.replace_checksums {
+            committed.table_numeric_checksums.remove(&prep.tbl_key);
         }
         committed.state.table_progress.insert(progress_key, final_prog);
         if let Err(save2_err) = ckpt_store.save(&committed) {
@@ -253,7 +264,11 @@ where
     }
 
     if let Some(fp) = fp_session {
-        fp.publish_staged()?;
+        if prep.invalidate_fingerprint {
+            fp.invalidate_and_disable()?;
+        } else {
+            fp.publish_staged()?;
+        }
     }
     if let Some(s) = stage {
         if let Some(sr) = prep.staged_ring {

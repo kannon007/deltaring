@@ -154,10 +154,14 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 staged.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
                 staged.iron_ledger = preview_ledger;
                 staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(rotated_dlq);
-                if !prep.preview_checksums.is_empty() {
+                if prep.invalidate_fingerprint {
+                    staged.table_numeric_checksums.remove(&prep.tbl_key);
+                } else if !prep.preview_checksums.is_empty() {
                     staged
                         .table_numeric_checksums
                         .insert(prep.tbl_key.clone(), std::mem::take(&mut prep.preview_checksums));
+                } else if prep.replace_checksums {
+                    staged.table_numeric_checksums.remove(&prep.tbl_key);
                 }
                 staged.state.table_progress.insert(prep.tbl_key.clone(), prog.clone());
                 staged.state.pending_sink_tokens.push(PendingSinkCommit {
@@ -250,10 +254,14 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     staged.table_epochs.insert(acc.prep.tbl_key.clone(), acc.prep.epoch_id);
                     staged.iron_ledger.merge(&acc.prep.epoch_ledger)?;
                     staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(acc.rotated_dlq);
-                    if !acc.prep.preview_checksums.is_empty() {
+                    if acc.prep.invalidate_fingerprint {
+                        staged.table_numeric_checksums.remove(&acc.prep.tbl_key);
+                    } else if !acc.prep.preview_checksums.is_empty() {
                         staged
                             .table_numeric_checksums
                             .insert(acc.prep.tbl_key.clone(), std::mem::take(&mut acc.prep.preview_checksums));
+                    } else if acc.prep.replace_checksums {
+                        staged.table_numeric_checksums.remove(&acc.prep.tbl_key);
                     }
                     staged.state.table_progress.insert(acc.prep.tbl_key.clone(), acc.final_prog.clone());
                 }
@@ -295,7 +303,11 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                             self.voq.mark_table_committed(&acc.tid, c.clone());
                         }
                     }
-                    if let Some(fp) = self.fingerprints.get_mut(&acc.tid) {
+                    if acc.prep.invalidate_fingerprint {
+                        if let Some(mut fp) = self.fingerprints.remove(&acc.tid) {
+                            if let Err(e) = fp.invalidate_and_disable() { first_err.get_or_insert(e); }
+                        }
+                    } else if let Some(fp) = self.fingerprints.get_mut(&acc.tid) {
                         if let Err(e) = fp.publish_staged() { first_err.get_or_insert(e); }
                     }
                     if let Some(stage) = self.transforms.get_mut(&acc.tid) {

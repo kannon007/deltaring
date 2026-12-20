@@ -179,6 +179,10 @@ fn run_key_tracked_fast_path(
     cfg: &SyncRunnerConfig, pipeline_id: u32,
     mut transform: Option<&mut (dyn BatchTransformStage + 'static)>,
 ) -> Result<(u64, u64, bool), ConnectorError> {
+    let mut dst_native_spec = sink_reader.table_spec(&sink_spec.id)?;
+    dst_native_spec.pk_columns = canon_spec.pk_columns.iter().map(|k| {
+        dst_native_spec.schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(k)).map_or_else(|| k.clone(), |f| f.name().clone())
+    }).collect();
     let prefix = table_ord.to_be_bytes();
     let pk_fields: Vec<SortField> = canon_spec.pk_columns.iter().map(|k| {
         let idx = canon_spec.schema.index_of(k)?;
@@ -201,10 +205,10 @@ fn run_key_tracked_fast_path(
                 let rows: Vec<_> = raw_keys.iter().map(|b| parser.parse(b)).collect();
                 let arrays = conv.convert_rows(rows)?;
                 let src_pk_batch = build_pk_batch(&src_native_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
-                let dst_pk_batch = build_pk_batch(&sink_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
+                let dst_pk_batch = build_pk_batch(&dst_native_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
                 let (Some(src_raw), Some(dst_fast)) = (
                     source.read_rows_by_pks(src_native_spec, &src_pk_batch)?,
-                    sink_reader.read_rows_by_pks(sink_spec, &dst_pk_batch)?,
+                    sink_reader.read_rows_by_pks(&dst_native_spec, &dst_pk_batch)?,
                 ) else { break 'vnodes; };
                 used_fast = true;
                 let src_eff = if let Some(tr) = transform.as_deref_mut() {
@@ -213,14 +217,11 @@ fn run_key_tracked_fast_path(
                     if let Some(sr) = out.staged_ring { let _ = tr.abort_staged_epoch(sr); }
                     ep += 1;
                     out.batches.into_iter().map(|c| c.batch).collect()
-                } else {
-                    src_raw
-                };
+                } else { src_raw };
                 let src_coll = collect_rows_from_batches(&src_eff, canon_spec, vnode_count, drifted_set)?;
                 let dst_coll = collect_rows_from_batches(&dst_fast, canon_spec, vnode_count, drifted_set)?;
                 let (u, d) = apply_bucket_delta(&src_coll, &dst_coll, canon_spec, sink_spec, sink, ckpt_store, cfg, pipeline_id)?;
-                upserts += u;
-                deletes += d;
+                upserts += u; deletes += d;
             }
             if cursor.is_none() { break; }
         }

@@ -89,6 +89,7 @@ DeltaRing 通过原生 `FORMAT ArrowStream` HTTP/HTTPS 直写 ClickHouse，并�
 - 为目标库同步账号授予 `SELECT`、`LOAD`、`CREATE`、`ALTER` 权限。
 - 填写 `fe_http_addr`（如 `https://doris-fe1.internal:8030`）与备节点 `failover_fe_http_addrs` 实现多 FE 自动故障切换，填写 `fe_mysql_port`（`9030`）用于实时 `DESCRIBE` 表结构反射与动态日期分区管理。
 - DeltaRing 通过两阶段（`TwoPhase`）Stream Load 将 CDC 变更零哈希表直映 `__op` 列——单进程复用 1 条 Binlog 连接即可同时同步 200+ 张表，无需 JVM 与 Flink 集群，并通过 `limits.resource_guard.max_rss_bytes` 严格封顶物理内存。
+- **目标端语义约束**：Doris / StarRocks 目标端仅支持整行 Upsert（不支持 `partial_column_update` 局部列更新），且在 2PC 下拒绝带写入数据的 `write_mode: overwrite_table`（请使用 `upsert`/`append`，或仅用 0 行 `overwrite_table` 执行延迟 `TRUNCATE`）。
 - 配置 `partition_by_date`（`granularity: day | month`、`precreate_units`、`retention_units`）即可由 DeltaRing 自动预建并清理按日/月滚动分区。
 
 ---
@@ -100,7 +101,7 @@ DeltaRing 通过原生 `FORMAT ArrowStream` HTTP/HTTPS 直写 ClickHouse，并�
   - 模板：[examples/jobs/pg_to_elasticsearch.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_elasticsearch.yaml)
 - **Redis / Valkey（`kind: redis`）**：
   - 纯 Safe Rust 同步 RESP2/RESP3 流水线 TCP + `rustls` 客户端（零 `tokio`），支持 Redis Cluster CRC16 `-MOVED`/`-ASK` 路由。
-  - 目标端支持 `data_type: hash | json_string | stream`、模板键名（`key_template: "orders:{order_id}"`）、`-1` 转 `DEL` 与 `ttl_seconds`；源端支持 `mode: scan_hash | scan_json` 全量快照与 `mode: stream_cdc`（`XREAD` 实时流位点检查点）。
+  - 目标端支持 `data_type: hash | json_string | stream`、模板键名（`key_template: "orders:{order_id}"`）、`-1` 转 `DEL` 与 `ttl_seconds`（拒绝 `write_mode: overwrite_table`，请使用 `append` 或 `upsert`）；源端支持 `mode: scan_hash | scan_json` 全量快照与 `mode: stream_cdc`（`XREAD` 实时流位点检查点）。
   - 模板：[examples/jobs/pg_to_redis.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_redis.yaml)
 - **Kafka Schema Registry（`kind: kafka` + `schema_registry:`）**：
   - 原生支持 Confluent / Redpanda / Karapace 5 字节线头（`0x00 + 4B schema_id`）、带缓存同步 HTTPS Schema Registry 客户端及纯 Rust **Avro**、**Protobuf**、**JSON Schema** 列式编解码（`format: { type: schema_registry, schema_type: auto | avro | protobuf | json_schema }`）。
@@ -115,14 +116,14 @@ DeltaRing 通过原生 `FORMAT ArrowStream` HTTP/HTTPS 直写 ClickHouse，并�
 
 - **Google BigQuery（`kind: bigquery`）**：
   - 原生 RS256 Service Account JWT（`credentials_path` / `credentials_json`）、`gce_metadata` 或 `bearer_token` 认证（纯 `ureq` HTTPS，零 gRPC）。
-  - 目标端支持免费多段/断点续传 **Parquet / NDJSON Load Job**（`jobId` 去重 + 暂存表原子 `MERGE INTO` 合并增删改）与 `streaming_insert`；源端支持并发 `tabledata.list` 与 `watermark_column` 分页查询。
+  - 目标端支持免费多段/断点续传 **Parquet / NDJSON Load Job**（`write_strategy: load_job`，`jobId` 去重 + 暂存表原子 `MERGE INTO` 合并增删改）与 `write_strategy: streaming_insert`（仅追加，`upsert`/删除须使用 `load_job`）；源端支持并发 `tabledata.list` 与 `watermark_column` 分页查询（`read_mode: incremental_batch` 必填 `watermark_column`）。
   - 模板：[examples/jobs/pg_to_bigquery.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_bigquery.yaml)
 - **Snowflake（`kind: snowflake`）**：
-  - 基于 Key-Pair RS256 JWT（`private_key_path` / `private_key_pem`）直连 Snowflake SQL REST API v2（`requestId` 幂等去重 + `202` 异步轮询）。
-  - 目标端支持 `load_mode: direct_sql` 与高吞吐 `load_mode: external_s3_stage`（Parquet 落 `s3:` 后原子 `COPY INTO` / `MERGE INTO`）；源端支持 `watermark_column` 增量分片读。
+  - 基于 Key-Pair RS256 JWT（`private_key_path` / `private_key_pem`）直连 Snowflake SQL REST API v2（`requestId` 幂等去重 + `202` 异步轮询）。启动严格校验 `account`（仅 `[A-Za-z0-9._-]+` 并自动归一为 TLS 安全主机名）与 `external_stage`（及可选 `/prefix` 子路径，拦截非法标识符与 `..` 路径穿越）。
+  - 目标端支持 `load_mode: direct_sql` 与高吞吐 `load_mode: external_s3_stage`（Parquet 落 `s3:` 后原子 `COPY INTO` / `MERGE INTO`）；源端支持 `watermark_column` 增量分片读（`read_mode: incremental_batch` 必填 `watermark_column`）。
   - 模板：[examples/jobs/pg_to_snowflake.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_snowflake.yaml)
 - **通用 REST / Webhook 批量目标（`kind: http`）**：
-  - 并发连接池 HTTPS 目标端，支持 `body_format: json_array | ndjson | cdc_json`、`auth_mode: none | basic | bearer | api_key | hmac_sha256`（`X-DeltaRing-Signature`）、`Idempotency-Key` 去重头与可配置退避重试状态码（`retry_statuses`）。
+  - 并发连接池 HTTPS 目标端，支持 `body_format: json_array | ndjson | cdc_json`、`auth_mode: none | basic | bearer | api_key | hmac_sha256`（`X-DeltaRing-Signature`）、`Idempotency-Key` 去重头与可配置退避重试状态码（`retry_statuses`）。拒绝 `write_mode: overwrite_table` / `overwrite_partition:<value>`（请用 `append`，或在 `body_format: cdc_json` 下使用 `upsert`），并无条件拒绝 `https -> http` 重定向降级。
   - 模板：[examples/jobs/kafka_sr_to_http.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/kafka_sr_to_http.yaml)
 
 ---

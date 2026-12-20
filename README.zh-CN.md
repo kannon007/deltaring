@@ -82,7 +82,7 @@ docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --form
 | **Elasticsearch / OpenSearch** | PIT / `search_after` 切片 HTTPS 批读源（`watermark_field`、Basic / API Key / Bearer / SigV4 `es`/`aoss`） | 并发连接池 HTTPS `_bulk` NDJSON 写入（确定性 `_id`、`+1`/`-1` 增删改、`429` 局部重试） | 原生 Safe Rust |
 | **Redis / Valkey** | 同步流水线 RESP2/RESP3 TCP+`rustls` 与 Cluster CRC16（`SCAN` 快照 + Redis Streams `XREAD` 实时 CDC） | 流水线 `HASH` / `JSON` 字符串 / `XADD` Stream 写入（`-1` 转 `DEL`、模板键名、可选 TTL） | 原生 Safe Rust |
 | **NATS JetStream** | 同步 TCP+`rustls` JetStream Pull 源（`durable_consumer`、`ack_wait_ms`、列式编解码） | `Nats-Msg-Id` 去重 JetStream 写入 | 原生 Safe Rust |
-| **Google BigQuery** | 纯 HTTPS REST（`tabledata.list` 并行偏移与 `watermark_column` 查询分页；RS256 SA JWT / GCE / Bearer；零 gRPC） | 免费多段/断点续传 Parquet 与 NDJSON Load Job（`jobId` 去重 + 暂存表 `MERGE INTO`）或 `streaming_insert` | 原生 Safe Rust |
+| **Google BigQuery** | 纯 HTTPS REST（`tabledata.list` 并行偏移与 `watermark_column` 查询分页；RS256 SA JWT / GCE / Bearer；零 gRPC） | 免费多段/断点续传 Parquet 与 NDJSON Load Job（`jobId` 去重 + 暂存表 `MERGE INTO`）或 `streaming_insert`（仅追加） | 原生 Safe Rust |
 | **Snowflake** | 纯 HTTPS SQL REST API v2（`watermark_column` 分片读；Key-Pair RS256 JWT；零 gRPC） | `direct_sql` 或高吞吐 `external_s3_stage` Parquet `COPY INTO` / `MERGE INTO`（`requestId` 去重） | 原生 Safe Rust |
 | **HTTP / Webhook 批量推送** | — | 并发连接池 HTTPS `POST`/`PUT`（`json_array` / `ndjson` / `cdc_json`、Basic / Bearer / API Key / `HMAC-SHA256`、`Idempotency-Key`、重试） | 原生 Safe Rust |
 | **MongoDB 7** | 独立 `deltaring-mongo-sidecar`（官方驱动 `mongodb = "=3.6.0"` + `bson 3.1`、TLS、`SCRAM-SHA-256`、ExtJSON v2 与 `Decimal128`、`--doctor`）、混合 `_id` 分片、Change Streams `resumeAfter` | 幂等有序 `bulkWrite` + `InFlightEpochFence` | 独立 IPC Sidecar |

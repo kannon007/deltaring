@@ -209,7 +209,7 @@ stateDiagram-v2
 | **Elasticsearch / OpenSearch** | PIT / `search_after` 切片批读源（`watermark_field`、Basic/ApiKey/Bearer/SigV4 `es`/`aoss`） | 并发 HTTPS `_bulk` NDJSON（确定性 `_id`、`+1`/`-1` 增删改、`429` 局部重试） | 原生 Safe Rust |
 | **Redis / Valkey** | 同步流水线 RESP2/RESP3 TCP+`rustls` + Cluster CRC16（`SCAN` 快照 + Redis Streams `XREAD` CDC） | 流水线 `HASH` / `JSON` 字符串 / `XADD` Stream（`-1` 转 `DEL`、模板键名、TTL） | 原生 Safe Rust |
 | **NATS JetStream** | 同步 TCP+`rustls` JetStream Pull 源（`durable_consumer`、`ack_wait_ms`） | `Nats-Msg-Id` 幂等去重 JetStream 发布 | 原生 Safe Rust |
-| **Google BigQuery** | 纯 HTTPS REST（`tabledata.list` 并发偏移与 `watermark_column` 查询分页；RS256 SA JWT / GCE / Bearer；零 gRPC） | 免费 Parquet / NDJSON Load Job（`jobId` 去重 + 暂存表 `MERGE INTO`）或 `streaming_insert` | 原生 Safe Rust |
+| **Google BigQuery** | 纯 HTTPS REST（`tabledata.list` 并发偏移与 `watermark_column` 查询分页；RS256 SA JWT / GCE / Bearer；零 gRPC） | 免费 Parquet / NDJSON Load Job（`jobId` 去重 + 暂存表 `MERGE INTO`）或 `streaming_insert`（仅追加） | 原生 Safe Rust |
 | **Snowflake** | 纯 HTTPS SQL REST API v2（`watermark_column` 分片读；Key-Pair RS256 JWT；零 gRPC） | `direct_sql` 或高吞吐 `external_s3_stage` Parquet `COPY INTO` / `MERGE INTO`（`requestId` 去重） | 原生 Safe Rust |
 | **HTTP / Webhook Bulk** | — | 并发连接池 HTTPS `POST`/`PUT`（`json_array`/`ndjson`/`cdc_json`、HMAC-SHA256、`Idempotency-Key`、退避重试） | 原生 Safe Rust |
 | **MongoDB 7** | 独立 `deltaring-mongo-sidecar`（官方 `mongodb = "=3.6.0"` + `bson 3.1` + TLS + `--doctor`） | 幂等有序 `bulkWrite(ReplaceOne/UpdateOne/DeleteOne)` + `InFlightEpochFence` | 独立 IPC Sidecar |

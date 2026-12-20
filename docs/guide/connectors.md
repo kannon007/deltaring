@@ -89,6 +89,7 @@ Template: [examples/jobs/mysql_to_doris.yaml](https://github.com/kannon007/delta
 - Grant `SELECT`, `LOAD`, `CREATE`, and `ALTER` privileges on the target database to the sync user.
 - Provide `fe_http_addr` (e.g., `https://doris-fe1.internal:8030`) plus `failover_fe_http_addrs` for automatic multi-FE HA failover, and `fe_mysql_port` (`9030`) for live `DESCRIBE` schema reflection and dynamic date partition management.
 - DeltaRing maps CDC rows directly to the `__op` Stream Load column using `TwoPhase` (`2PC`) commits—zero JVM, zero Flink cluster, and bounded single-process RAM via `limits.resource_guard.max_rss_bytes` even when multiplexing 200+ MySQL tables over one binlog connection.
+- **Sink semantics**: Doris / StarRocks sinks operate in full-row upsert mode (`partial_column_update` is not supported) and reject non-empty `write_mode: overwrite_table` in 2PC (use `upsert` or `append`, or 0-row `overwrite_table` for deferred `TRUNCATE`).
 - Configure `partition_by_date` (`granularity: day | month`, `precreate_units`, `retention_units`) to let DeltaRing automatically pre-create and expire date partitions.
 
 ---
@@ -100,7 +101,7 @@ Template: [examples/jobs/mysql_to_doris.yaml](https://github.com/kannon007/delta
   - Template: [examples/jobs/pg_to_elasticsearch.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_elasticsearch.yaml)
 - **Redis / Valkey (`kind: redis`)**:
   - Pure Safe Rust synchronous RESP2/RESP3 pipelined TCP + `rustls` client (zero `tokio`) with Redis Cluster CRC16 `-MOVED`/`-ASK` routing.
-  - Sink supports `data_type: hash | json_string | stream`, templated keys (`key_template: "orders:{order_id}"`), `-1` -> `DEL`, and optional `ttl_seconds`; Source supports `mode: scan_hash | scan_json` snapshots and `mode: stream_cdc` (`XREAD` with cursor checkpoints).
+  - Sink supports `data_type: hash | json_string | stream`, templated keys (`key_template: "orders:{order_id}"`), `-1` -> `DEL`, and optional `ttl_seconds` (rejects `write_mode: overwrite_table`; use `append` or `upsert`); Source supports `mode: scan_hash | scan_json` snapshots and `mode: stream_cdc` (`XREAD` with cursor checkpoints).
   - Template: [examples/jobs/pg_to_redis.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_redis.yaml)
 - **Kafka Schema Registry (`kind: kafka` + `schema_registry:`)**:
   - Native Confluent / Redpanda / Karapace 5-byte wire header (`0x00 + 4B schema_id`) with cached synchronous HTTPS Schema Registry client and pure-Rust **Avro**, **Protobuf**, and **JSON Schema** columnar codecs (`format: { type: schema_registry, schema_type: auto | avro | protobuf | json_schema }`).
@@ -115,14 +116,14 @@ Template: [examples/jobs/mysql_to_doris.yaml](https://github.com/kannon007/delta
 
 - **Google BigQuery (`kind: bigquery`)**:
   - Native RS256 Service Account JWT (`credentials_path` / `credentials_json`), `gce_metadata`, or `bearer_token` auth over `ureq` HTTPS (zero gRPC).
-  - Sink uses free multipart/resumable **Parquet or NDJSON Load Jobs** (`jobId` dedup + atomic staging-table `MERGE INTO` for upserts/deletes) or `streaming_insert`; Source supports parallel `tabledata.list` and `watermark_column` query pagination.
+  - Sink uses free multipart/resumable **Parquet or NDJSON Load Jobs** (`write_strategy: load_job`, `jobId` dedup + atomic staging-table `MERGE INTO` for upserts/deletes) or `write_strategy: streaming_insert` (append-only; `upsert`/deletes require `load_job`); Source supports parallel `tabledata.list` and `watermark_column` query pagination (`watermark_column` is required for `read_mode: incremental_batch`).
   - Template: [examples/jobs/pg_to_bigquery.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_bigquery.yaml)
 - **Snowflake (`kind: snowflake`)**:
-  - Key-Pair RS256 JWT (`private_key_path` / `private_key_pem`) over Snowflake SQL REST API v2 (`requestId` dedup + `202` async polling).
-  - Sink supports `load_mode: direct_sql` and high-throughput `load_mode: external_s3_stage` (streams Parquet to `s3:` + atomic `COPY INTO` / `MERGE INTO`); Source supports `watermark_column` batch splits.
+  - Key-Pair RS256 JWT (`private_key_path` / `private_key_pem`) over Snowflake SQL REST API v2 (`requestId` dedup + `202` async polling). `account` is strictly validated (`[A-Za-z0-9._-]+`, normalized to TLS-safe hostnames), and `external_stage` (plus any `/prefix` subpath) is validated against invalid identifiers or path traversal (`..`).
+  - Sink supports `load_mode: direct_sql` and high-throughput `load_mode: external_s3_stage` (streams Parquet to `s3:` + atomic `COPY INTO` / `MERGE INTO`); Source supports `watermark_column` batch splits (`watermark_column` is required for `read_mode: incremental_batch`).
   - Template: [examples/jobs/pg_to_snowflake.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/pg_to_snowflake.yaml)
 - **Generic REST / Webhook Bulk Sink (`kind: http`)**:
-  - Parallel pooled HTTPS sink supporting `body_format: json_array | ndjson | cdc_json`, `auth_mode: none | basic | bearer | api_key | hmac_sha256` (`X-DeltaRing-Signature`), `Idempotency-Key` headers, and configurable retry status codes (`retry_statuses`).
+  - Parallel pooled HTTPS sink supporting `body_format: json_array | ndjson | cdc_json`, `auth_mode: none | basic | bearer | api_key | hmac_sha256` (`X-DeltaRing-Signature`), `Idempotency-Key` headers, and configurable retry status codes (`retry_statuses`). Rejects `write_mode: overwrite_table` / `overwrite_partition:<value>` (use `append`, or `upsert` with `body_format: cdc_json`), and unconditionally rejects `https -> http` redirect downgrades.
   - Template: [examples/jobs/kafka_sr_to_http.yaml](https://github.com/kannon007/deltaring/blob/main/examples/jobs/kafka_sr_to_http.yaml)
 
 ---

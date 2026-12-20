@@ -207,6 +207,7 @@ impl CheckpointCoordinator {
             &staged.next_manifest,
             Some(&staged.staged_rel_path),
             mirror_errs_before,
+            false,
         );
         self.fs
             .rename(&staged.staged_rel_path, "manifest.json")
@@ -304,7 +305,12 @@ impl CheckpointCoordinator {
             }
             let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
             let was_lagging = self.fs.mirror_stats().mirror_lagging;
-            self.try_pre_publish_mirror_catchup(&staged_m, Some(&expected_rel), mirror_errs_before);
+            self.try_pre_publish_mirror_catchup(
+                &staged_m,
+                Some(&expected_rel),
+                mirror_errs_before,
+                true,
+            );
             self.fs
                 .rename(&expected_rel, "manifest.json")
                 .map_err(|e| CoreError::StateStore(format!("promote staged manifest {expected_rel}: {e}")))?;
@@ -315,7 +321,7 @@ impl CheckpointCoordinator {
             self.maybe_catchup_lagging_mirror(mirror_errs_before);
             if !self.fs.mirror_stats().mirror_lagging {
                 let _ = self.fs.remove(&expected_rel);
-                if was_lagging {
+                if was_lagging || self.fs.is_mirrored() {
                     self.finalize_post_publish_gc();
                 }
             }

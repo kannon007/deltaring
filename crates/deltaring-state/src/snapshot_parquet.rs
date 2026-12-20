@@ -96,7 +96,7 @@ pub(crate) fn export_group_to_parquet(group: &FrozenGroupSnapshot) -> Result<Vec
     let has_extra_slots = group.vnodes.iter().any(|v| !v.extra_slots.is_empty());
     let mut flat_slots: Vec<FlatSlotRef<'_>> = Vec::with_capacity(group.vnodes.len());
     for v in &group.vnodes {
-        collect_flat_slots(v.vnode_id, 0, "", v, &mut flat_slots);
+        collect_flat_slots(v.vnode_id, 0, "", v, &mut flat_slots)?;
     }
     let has_nested_slots = flat_slots.iter().any(|s| s.slot_path.contains('_'));
     let headers_meta_json = build_group_headers_meta(group, &flat_slots)?;

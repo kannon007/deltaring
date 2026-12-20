@@ -316,14 +316,20 @@ impl CheckpointCoordinator {
 
     /// Syncs all referenced data files (and optional staged manifest) to a lagging mirror BEFORE
     /// `manifest.json` is written/renamed, preventing dangling mirror manifests on catchup.
+    /// When `force_verify` is true on a mirrored FS, verifies and repairs missing/mismatched
+    /// mirror files even if `mirror_lagging` is currently false (e.g. after restart).
     pub(crate) fn try_pre_publish_mirror_catchup(
         &mut self,
         next_manifest: &CheckpointManifest,
         staged_rel: Option<&str>,
         mirror_errs_before: u64,
+        force_verify: bool,
     ) {
         let st = self.fs.mirror_stats();
-        if !st.mirror_lagging || st.mirror_write_errors_total > mirror_errs_before {
+        if st.mirror_write_errors_total > mirror_errs_before {
+            return;
+        }
+        if !st.mirror_lagging && !(force_verify && self.fs.is_mirrored()) {
             return;
         }
         let mut pinned = BTreeSet::new();
@@ -332,7 +338,12 @@ impl CheckpointCoordinator {
         if let Some(rel) = staged_rel {
             paths.push(rel.to_string());
         }
-        if let Err(e) = self.fs.catchup_mirror(&paths) {
+        let res = if st.mirror_lagging {
+            self.fs.catchup_mirror(&paths)
+        } else {
+            self.fs.ensure_mirror_has(&paths)
+        };
+        if let Err(e) = res {
             self.last_gc_error = Some(format!("pre-publish mirror catchup: {e}"));
         }
     }

@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use arrow_array::types::{Decimal128Type, DecimalType};
 use arrow_array::{
     ArrayRef, BinaryViewArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
     StringViewArray, TimestampMicrosecondArray,
@@ -316,11 +317,21 @@ pub(crate) fn readback_column_into_accum(
                 }
             }
         }
-        OutColAccum::Decimal128 { vals, .. } => {
+        OutColAccum::Decimal128 { precision, scale, vals } => {
             for r in 0..tile_rows {
-                vals.push(valid_at(r).then(|| {
-                    i128::from_le_bytes(val_bytes[r * 16..(r + 1) * 16].try_into().expect("16B"))
-                }));
+                if !valid_at(r) {
+                    vals.push(None);
+                    continue;
+                }
+                let v = i128::from_le_bytes(val_bytes[r * 16..(r + 1) * 16].try_into().expect("16B"));
+                if Decimal128Type::validate_decimal_precision(v, *precision, *scale).is_err() {
+                    if batch.is_row_valid(tile_start + r) {
+                        tile_dlq.push((tile_start + r, DlqErrorCode::CastOrNumericOverflow));
+                    }
+                    vals.push(None);
+                } else {
+                    vals.push(Some(v));
+                }
             }
         }
         OutColAccum::Boolean(out) => {

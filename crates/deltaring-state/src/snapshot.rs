@@ -13,6 +13,24 @@ pub use crate::snapshot_staggered::StaggeredStateShardMap;
 pub const SNAPSHOT_GROUPS: usize = 32;
 const _: () = assert!(SNAPSHOT_GROUPS == 32);
 
+/// Radix for injective hierarchical `slot_id` derivation across nested `VNodeState::extra_slots`.
+///
+/// - Top-level slots (`parent == 0`, `child_one_based in 1..64`) keep exact `1..64` IDs for wire compat.
+/// - Nested slots (`parent != 0`, `child_one_based in 1..64`) derive `parent * 64 + child_one_based`,
+///   guaranteeing collision-free `u16` slot IDs across distinct paths.
+pub(crate) const CHILD_SLOT_RADIX: u32 = 64;
+
+#[inline]
+pub(crate) fn derive_child_slot_id(parent_slot_id: u16, child_one_based: usize) -> Option<u16> {
+    if child_one_based == 0 || child_one_based >= CHILD_SLOT_RADIX as usize {
+        return None;
+    }
+    let derived = u32::from(parent_slot_id)
+        .checked_mul(CHILD_SLOT_RADIX)?
+        .checked_add(child_one_based as u32)?;
+    u16::try_from(derived).ok()
+}
+
 /// Maps any `vnode_id` (`0..65536`) deterministically into one of the `32` staggered snapshot groups.
 #[inline]
 pub const fn snapshot_group_of(vnode_id: u16) -> usize {
@@ -96,7 +114,9 @@ impl VNodeState {
     }
 
     #[inline] pub fn instance_id(&self) -> u64 { self.instance_id }
-    #[inline] pub fn state_tag(&self) -> (u64, u64) { (self.instance_id, self.total_mutation_gen()) }
+    #[inline] pub fn state_tag(&self) -> (u64, u64) {
+        (self.instance_id, self.mutation_gen.wrapping_add(self.index.mutation_gen()))
+    }
     #[inline] fn bump_mutation_gen(&mut self) { self.mutation_gen = self.mutation_gen.wrapping_add(1); }
     #[inline] pub fn total_mutation_gen(&self) -> u64 {
         self.extra_slots.iter().fold(self.mutation_gen.wrapping_add(self.index.mutation_gen()), |acc, c| acc.wrapping_add(c.total_mutation_gen()))
@@ -143,7 +163,13 @@ impl VNodeState {
         let vid = self.vnode_id;
         let mode_b = self.mode_b.clone();
         while self.extra_slots.len() <= extra_idx {
-            let child_slot_id = (self.extra_slots.len() + 1) as u16;
+            let child_one_based = self.extra_slots.len() + 1;
+            let child_slot_id = derive_child_slot_id(self.slot_id, child_one_based).unwrap_or_else(|| {
+                panic!(
+                    "VNodeState nested slot_id overflow: parent_slot_id={}, child_slot={child_one_based}",
+                    self.slot_id
+                )
+            });
             self.extra_slots
                 .push(VNodeState::new_with_slot(vid, child_slot_id, mode_b.clone()));
         }

@@ -16,7 +16,7 @@ use crate::free_list::OCCUPIED_WORDS_PER_PAGE;
 use crate::key_entry::KeyEntry;
 use crate::paged_column::VNodePagedColumn;
 use crate::snapshot::{
-    next_vnode_instance_id, snapshot_group_of, VNodeState, SNAPSHOT_GROUPS,
+    derive_child_slot_id, next_vnode_instance_id, snapshot_group_of, VNodeState, SNAPSHOT_GROUPS,
 };
 use crate::snapshot_parquet::{FrozenGroupSnapshot, FrozenVNodeSnapshot};
 
@@ -58,13 +58,19 @@ pub(crate) fn collect_flat_slots<'a>(
     path: &str,
     snap: &'a FrozenVNodeSnapshot,
     out: &mut Vec<FlatSlotRef<'a>>,
-) {
+) -> Result<(), CoreError> {
     out.push(FlatSlotRef { vnode_id, operator_slot, slot_path: path.to_string(), prefix: slot_prefix(path), snap });
     for (idx, child) in snap.extra_slots.iter().enumerate() {
-        let child_slot = (idx + 1) as u16;
-        let child_path = if path.is_empty() { child_slot.to_string() } else { format!("{path}_{child_slot}") };
-        collect_flat_slots(vnode_id, child_slot, &child_path, child, out);
+        let child_one_based = idx + 1;
+        let child_slot = derive_child_slot_id(operator_slot, child_one_based).ok_or_else(|| {
+            CoreError::StateStore(format!(
+                "vnode {vnode_id} nested slot_id overflow: parent_slot_id={operator_slot}, child_idx={child_one_based}"
+            ))
+        })?;
+        let child_path = if path.is_empty() { child_one_based.to_string() } else { format!("{path}_{child_one_based}") };
+        collect_flat_slots(vnode_id, child_slot, &child_path, child, out)?;
     }
+    Ok(())
 }
 
 #[derive(Serialize, Deserialize)]
@@ -352,7 +358,15 @@ impl VNodeState {
             )));
         }
         let extra_slots = snap.extra_slots.iter().enumerate()
-            .map(|(i, c)| Self::from_frozen_with_slot(c, (i + 1) as u16))
+            .map(|(i, c)| {
+                let child_slot = derive_child_slot_id(slot_id, i + 1).ok_or_else(|| {
+                    CoreError::StateStore(format!(
+                        "vnode {} nested slot_id overflow: parent_slot_id={slot_id}, child_idx={}",
+                        snap.vnode_id, i + 1
+                    ))
+                })?;
+                Self::from_frozen_with_slot(c, child_slot)
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let mut state = Self {
             vnode_id: snap.vnode_id, slot_id, index, extra_slots, mode_b: None, mutation_gen: 0,
@@ -400,5 +414,84 @@ mod tests {
         let pq_err = FrozenGroupSnapshot::from_parquet_bytes(&pq)
             .expect_err("crafted parquet u32::MAX hwm must be rejected before allocation");
         assert!(pq_err.to_string().contains("high_water_mark"), "unexpected err: {pq_err}");
+    }
+
+    #[test]
+    fn r2_p1_4_and_p1_5_state_tag_isolation_and_non_colliding_nested_slot_ids() {
+        let mut root = VNodeState::new(9);
+        assert_eq!(root.slot_id, 0);
+        let tag_before = root.state_tag();
+        let total_before = root.total_mutation_gen();
+
+        // P1 #4: mutating child slot 1 MUST NOT invalidate root.state_tag(), while total_mutation_gen changes!
+        {
+            let s1 = root.slot_mut(1);
+            assert_eq!(s1.slot_id, 1, "top-level slot 1 keeps wire-compatible slot_id=1");
+            s1.set_scalar_i64("child_counter", 42);
+            let s1_sub1 = s1.slot_mut(1);
+            let s1_sub1_id = s1_sub1.slot_id;
+            assert_ne!(s1_sub1_id, 1, "nested child of slot 1 must not collide with slot 1");
+            assert_ne!(s1_sub1_id, 2, "nested child of slot 1 must not collide with top-level slot 2");
+            s1_sub1.set_scalar_i64("nested_1_1", 101);
+            let s1_sub2 = s1.slot_mut(2);
+            assert_ne!(s1_sub2.slot_id, s1_sub1_id);
+            assert_ne!(s1_sub2.slot_id, 2);
+            s1_sub2.set_scalar_i64("nested_1_2", 102);
+            let s1_sub1_deep = s1.slot_mut(1).slot_mut(1);
+            s1_sub1_deep.set_scalar_i64("nested_1_1_1", 103);
+        }
+        assert_eq!(root.state_tag(), tag_before, "child mutations must NOT invalidate parent state_tag()");
+        assert_ne!(root.total_mutation_gen(), total_before, "total_mutation_gen() must still reflect child mutations");
+
+        {
+            let s2 = root.slot_mut(2);
+            assert_eq!(s2.slot_id, 2, "top-level slot 2 keeps wire-compatible slot_id=2");
+            let s2_sub1 = s2.slot_mut(1);
+            s2_sub1.set_scalar_i64("nested_2_1", 201);
+        }
+
+        let ids = [
+            root.slot_id,
+            root.slot(1).unwrap().slot_id,
+            root.slot(1).unwrap().slot(1).unwrap().slot_id,
+            root.slot(1).unwrap().slot(2).unwrap().slot_id,
+            root.slot(1).unwrap().slot(1).unwrap().slot(1).unwrap().slot_id,
+            root.slot(2).unwrap().slot_id,
+            root.slot(2).unwrap().slot(1).unwrap().slot_id,
+        ];
+        let unique: std::collections::BTreeSet<u16> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "all hierarchical slot_ids must be strictly unique: {ids:?}");
+
+        // Roundtrip through Parquet and verify restored slot_ids match pre-freeze slot_ids identically.
+        let group = FrozenGroupSnapshot {
+            group_idx: snapshot_group_of(9),
+            epoch_id: 3,
+            vnodes: vec![root.freeze_vnode()],
+        };
+        let pq = group.to_parquet_bytes().expect("export nested slots");
+        let restored_group = FrozenGroupSnapshot::from_parquet_bytes(&pq).expect("import nested slots");
+        let restored = VNodeState::from_frozen(&restored_group.vnodes[0]).expect("restore nested slots");
+        let restored_ids = [
+            restored.slot_id,
+            restored.slot(1).unwrap().slot_id,
+            restored.slot(1).unwrap().slot(1).unwrap().slot_id,
+            restored.slot(1).unwrap().slot(2).unwrap().slot_id,
+            restored.slot(1).unwrap().slot(1).unwrap().slot(1).unwrap().slot_id,
+            restored.slot(2).unwrap().slot_id,
+            restored.slot(2).unwrap().slot(1).unwrap().slot_id,
+        ];
+        assert_eq!(restored_ids, ids, "restored slot_ids must match live slot_ids deterministically");
+
+        // Overflowing child count (>= CHILD_SLOT_RADIX) rejected cleanly on restore.
+        let empty_snap = || FrozenVNodeSnapshot {
+            vnode_id: 9, high_water_mark: 0, active_entities: 0,
+            occupied_pages: Vec::new(), key_pages: Vec::new(), arena_pages: Vec::new(),
+            oversized_blobs: Vec::new(), f64_pages: BTreeMap::new(), i64_pages: BTreeMap::new(),
+            blob_pages: BTreeMap::new(), scalars_i64: BTreeMap::new(), meta_blobs: BTreeMap::new(),
+            extra_slots: Vec::new(),
+        };
+        let mut overflow = empty_snap();
+        overflow.extra_slots = (0..64).map(|_| empty_snap()).collect();
+        assert!(VNodeState::from_frozen(&overflow).is_err(), "slot_id overflow must return Err");
     }
 }

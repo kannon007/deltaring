@@ -7,9 +7,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{new_null_array, Array, ArrayRef, Float32Array, Float64Array};
+use arrow_array::types::Float16Type;
+use arrow_array::{
+    new_null_array, Array, ArrayRef, ArrowPrimitiveType, FixedSizeListArray, Float16Array,
+    Float32Array, Float64Array, LargeListArray, ListArray, StructArray,
+};
 use arrow_cast::{cast_with_options, CastOptions};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, FieldRef, TimeUnit};
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 
 use crate::error::PlanError;
@@ -18,39 +22,19 @@ use crate::expr_eval::FaultSet;
 const MAX_DEC_PREC: u8 = 38;
 
 fn normalize_single_dt(dt: &DataType) -> DataType {
-    match dt {
-        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
-        other => other.clone(),
-    }
+    match dt { DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View, other => other.clone() }
 }
 
 fn signed_bits(dt: &DataType) -> Option<u8> {
-    match dt {
-        DataType::Int8 => Some(8),
-        DataType::Int16 => Some(16),
-        DataType::Int32 => Some(32),
-        DataType::Int64 => Some(64),
-        _ => None,
-    }
+    match dt { DataType::Int8 => Some(8), DataType::Int16 => Some(16), DataType::Int32 => Some(32), DataType::Int64 => Some(64), _ => None }
 }
 
 fn unsigned_bits(dt: &DataType) -> Option<u8> {
-    match dt {
-        DataType::UInt8 => Some(8),
-        DataType::UInt16 => Some(16),
-        DataType::UInt32 => Some(32),
-        DataType::UInt64 => Some(64),
-        _ => None,
-    }
+    match dt { DataType::UInt8 => Some(8), DataType::UInt16 => Some(16), DataType::UInt32 => Some(32), DataType::UInt64 => Some(64), _ => None }
 }
 
 fn float_bits(dt: &DataType) -> Option<u8> {
-    match dt {
-        DataType::Float16 => Some(16),
-        DataType::Float32 => Some(32),
-        DataType::Float64 => Some(64),
-        _ => None,
-    }
+    match dt { DataType::Float16 => Some(16), DataType::Float32 => Some(32), DataType::Float64 => Some(64), _ => None }
 }
 
 fn int_dec_precision(dt: &DataType) -> Option<u8> {
@@ -64,77 +48,54 @@ fn int_dec_precision(dt: &DataType) -> Option<u8> {
     }
 }
 
-fn is_str_dt(dt: &DataType) -> bool {
-    matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
-}
-
-fn is_bin_dt(dt: &DataType) -> bool {
-    matches!(dt, DataType::Binary | DataType::LargeBinary | DataType::BinaryView)
-}
+fn is_str_dt(dt: &DataType) -> bool { matches!(dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) }
+fn is_bin_dt(dt: &DataType) -> bool { matches!(dt, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) }
 
 fn widen_decimal(p1: u8, s1: i8, p2: u8, s2: i8) -> DataType {
     let s = s1.max(s2);
     let int_digits = (i32::from(p1) - i32::from(s1)).max(i32::from(p2) - i32::from(s2));
-    let min_p = i32::from(s).max(1);
-    let p = (int_digits + i32::from(s)).clamp(min_p, i32::from(MAX_DEC_PREC)) as u8;
+    let p = (int_digits + i32::from(s)).clamp(i32::from(s).max(1), i32::from(MAX_DEC_PREC)) as u8;
     DataType::Decimal128(p, s)
 }
 
 fn time_unit_rank(u: &TimeUnit) -> u8 {
-    match u {
-        TimeUnit::Second => 0,
-        TimeUnit::Millisecond => 1,
-        TimeUnit::Microsecond => 2,
-        TimeUnit::Nanosecond => 3,
-    }
+    match u { TimeUnit::Second => 0, TimeUnit::Millisecond => 1, TimeUnit::Microsecond => 2, TimeUnit::Nanosecond => 3 }
 }
 
-/// Computes the widened common supertype of two non-`Null` Arrow data types.
+fn widen_field(fa: &Field, fb: &Field) -> FieldRef {
+    let same_dt = fa.data_type() == fb.data_type();
+    let dt = if same_dt {
+        fa.data_type().clone()
+    } else {
+        widen_two_types(fa.data_type(), fb.data_type())
+    };
+    let nullable = fa.is_nullable()
+        || fb.is_nullable()
+        || !same_dt
+        || *fa.data_type() == DataType::Null
+        || *fb.data_type() == DataType::Null;
+    Arc::new(Field::new(fa.name(), dt, nullable))
+}
+
+/// Computes the widened common supertype of two Arrow data types.
 pub(crate) fn widen_two_types(a: &DataType, b: &DataType) -> DataType {
-    if a == b {
-        return normalize_single_dt(a);
-    }
-    if is_str_dt(a) && is_str_dt(b) {
-        return DataType::Utf8View;
-    }
-    if is_bin_dt(a) && is_bin_dt(b) {
-        return DataType::BinaryView;
-    }
+    if a == b { return normalize_single_dt(a); }
+    if *a == DataType::Null { return normalize_single_dt(b); }
+    if *b == DataType::Null { return normalize_single_dt(a); }
+    if is_str_dt(a) && is_str_dt(b) { return DataType::Utf8View; }
+    if is_bin_dt(a) && is_bin_dt(b) { return DataType::BinaryView; }
     if let (Some(sa), Some(sb)) = (signed_bits(a), signed_bits(b)) {
-        return match sa.max(sb) {
-            8 => DataType::Int8,
-            16 => DataType::Int16,
-            32 => DataType::Int32,
-            _ => DataType::Int64,
-        };
+        return match sa.max(sb) { 8 => DataType::Int8, 16 => DataType::Int16, 32 => DataType::Int32, _ => DataType::Int64 };
     }
     if let (Some(ua), Some(ub)) = (unsigned_bits(a), unsigned_bits(b)) {
-        return match ua.max(ub) {
-            8 => DataType::UInt8,
-            16 => DataType::UInt16,
-            32 => DataType::UInt32,
-            _ => DataType::UInt64,
-        };
+        return match ua.max(ub) { 8 => DataType::UInt8, 16 => DataType::UInt16, 32 => DataType::UInt32, _ => DataType::UInt64 };
     }
-    if let Some((sb, ub)) = signed_bits(a)
-        .zip(unsigned_bits(b))
-        .or_else(|| signed_bits(b).zip(unsigned_bits(a)))
-    {
-        if ub >= 64 {
-            return DataType::Decimal128(20, 0);
-        }
-        return match sb.max(ub.saturating_mul(2)) {
-            16 => DataType::Int16,
-            32 => DataType::Int32,
-            _ => DataType::Int64,
-        };
+    if let Some((sb, ub)) = signed_bits(a).zip(unsigned_bits(b)).or_else(|| signed_bits(b).zip(unsigned_bits(a))) {
+        if ub >= 64 { return DataType::Decimal128(20, 0); }
+        return match sb.max(ub.saturating_mul(2)) { 16 => DataType::Int16, 32 => DataType::Int32, _ => DataType::Int64 };
     }
     if let (Some(fa), Some(fb)) = (float_bits(a), float_bits(b)) {
-        return match fa.max(fb) {
-            16 => DataType::Float16,
-            32 => DataType::Float32,
-            _ => DataType::Float64,
-        };
+        return match fa.max(fb) { 16 => DataType::Float16, 32 => DataType::Float32, _ => DataType::Float64 };
     }
     if (float_bits(a).is_some() && (int_dec_precision(b).is_some() || matches!(b, DataType::Decimal128(_, _))))
         || (float_bits(b).is_some() && (int_dec_precision(a).is_some() || matches!(a, DataType::Decimal128(_, _))))
@@ -149,13 +110,36 @@ pub(crate) fn widen_two_types(a: &DataType, b: &DataType) -> DataType {
             widen_decimal(*p, *s, int_dec_precision(other).expect("int prec"), 0)
         }
         (DataType::Date32, DataType::Date64) | (DataType::Date64, DataType::Date32) => DataType::Date64,
-        (DataType::Date32 | DataType::Date64, DataType::Timestamp(u, tz))
-        | (DataType::Timestamp(u, tz), DataType::Date32 | DataType::Date64) => {
-            DataType::Timestamp(*u, tz.clone())
+        (DataType::Date32, DataType::Timestamp(u, tz))
+        | (DataType::Timestamp(u, tz), DataType::Date32) => DataType::Timestamp(*u, tz.clone()),
+        (DataType::Date64, DataType::Timestamp(u, tz))
+        | (DataType::Timestamp(u, tz), DataType::Date64) => {
+            let widened_u = if *u == TimeUnit::Second { TimeUnit::Millisecond } else { *u };
+            DataType::Timestamp(widened_u, tz.clone())
         }
         (DataType::Timestamp(u1, tz1), DataType::Timestamp(u2, tz2)) => {
             let u = if time_unit_rank(u1) >= time_unit_rank(u2) { *u1 } else { *u2 };
             DataType::Timestamp(u, tz1.clone().or_else(|| tz2.clone()))
+        }
+        (DataType::List(f1), DataType::List(f2)) => DataType::List(widen_field(f1, f2)),
+        (DataType::LargeList(f1), DataType::LargeList(f2))
+        | (DataType::List(f1), DataType::LargeList(f2))
+        | (DataType::LargeList(f1), DataType::List(f2))
+        | (DataType::FixedSizeList(f1, _), DataType::LargeList(f2))
+        | (DataType::LargeList(f1), DataType::FixedSizeList(f2, _)) => {
+            DataType::LargeList(widen_field(f1, f2))
+        }
+        (DataType::FixedSizeList(f1, n1), DataType::FixedSizeList(f2, n2)) if n1 == n2 => {
+            DataType::FixedSizeList(widen_field(f1, f2), *n1)
+        }
+        (DataType::FixedSizeList(f1, _), DataType::FixedSizeList(f2, _))
+        | (DataType::FixedSizeList(f1, _), DataType::List(f2))
+        | (DataType::List(f1), DataType::FixedSizeList(f2, _)) => DataType::List(widen_field(f1, f2)),
+        (DataType::Struct(fs1), DataType::Struct(fs2))
+            if fs1.len() == fs2.len()
+                && fs1.iter().zip(fs2.iter()).all(|(x, y)| x.name() == y.name()) =>
+        {
+            DataType::Struct(fs1.iter().zip(fs2.iter()).map(|(x, y)| widen_field(x, y)).collect())
         }
         _ => normalize_single_dt(a),
     }
@@ -176,6 +160,33 @@ pub(crate) fn common_branch_supertype<'a>(types: impl IntoIterator<Item = &'a Da
     acc.unwrap_or(DataType::Null)
 }
 
+fn contains_float_dt(dt: &DataType) -> bool {
+    match dt {
+        DataType::Float16 | DataType::Float32 | DataType::Float64 => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => {
+            contains_float_dt(f.data_type())
+        }
+        DataType::Struct(fs) => fs.iter().any(|f| contains_float_dt(f.data_type())),
+        _ => false,
+    }
+}
+
+fn list_slice_at(arr: &ArrayRef, idx: usize) -> Option<(&ArrayRef, usize, usize)> {
+    if let Some(la) = arr.as_any().downcast_ref::<ListArray>() {
+        let offs = la.value_offsets();
+        return Some((la.values(), offs[idx] as usize, offs[idx + 1] as usize));
+    }
+    if let Some(la) = arr.as_any().downcast_ref::<LargeListArray>() {
+        let offs = la.value_offsets();
+        return Some((la.values(), offs[idx] as usize, offs[idx + 1] as usize));
+    }
+    if let Some(la) = arr.as_any().downcast_ref::<FixedSizeListArray>() {
+        let start = la.value_offset_at(idx);
+        return Some((la.values(), start, start + la.value_length() as usize));
+    }
+    None
+}
+
 fn is_non_finite_float_at(arr: &ArrayRef, r: usize) -> bool {
     if let Some(a) = arr.as_any().downcast_ref::<Float64Array>() {
         return a.is_valid(r) && !a.value(r).is_finite();
@@ -183,51 +194,153 @@ fn is_non_finite_float_at(arr: &ArrayRef, r: usize) -> bool {
     if let Some(a) = arr.as_any().downcast_ref::<Float32Array>() {
         return a.is_valid(r) && !a.value(r).is_finite();
     }
+    if let Some(a) = arr.as_any().downcast_ref::<Float16Array>() {
+        return a.is_valid(r) && !a.value(r).is_finite();
+    }
     false
+}
+
+fn has_non_finite_at(arr: &ArrayRef, idx: usize) -> bool {
+    if arr.is_null(idx) {
+        return false;
+    }
+    if is_non_finite_float_at(arr, idx) {
+        return true;
+    }
+    if let Some((vals, s, e)) = list_slice_at(arr, idx) {
+        return (s..e).any(|k| has_non_finite_at(vals, k));
+    }
+    if let Some(st) = arr.as_any().downcast_ref::<StructArray>() {
+        return st.columns().iter().any(|c| has_non_finite_at(c, idx));
+    }
+    false
+}
+
+fn detect_cast_fault_at(
+    orig: &ArrayRef,
+    oi: usize,
+    casted: &ArrayRef,
+    ci: usize,
+) -> Option<DlqErrorCode> {
+    if orig.is_null(oi) {
+        return None;
+    }
+    if casted.is_null(ci) {
+        return Some(if is_non_finite_float_at(orig, oi) {
+            DlqErrorCode::NonFiniteFloat
+        } else {
+            DlqErrorCode::CastOrNumericOverflow
+        });
+    }
+    if let (Some((ov, os, oe)), Some((cv, cs, ce))) =
+        (list_slice_at(orig, oi), list_slice_at(casted, ci))
+    {
+        if oe.saturating_sub(os) == ce.saturating_sub(cs) {
+            for k in 0..oe.saturating_sub(os) {
+                if let Some(code) = detect_cast_fault_at(ov, os + k, cv, cs + k) {
+                    return Some(code);
+                }
+            }
+        }
+    } else if let (Some(ost), Some(cst)) = (
+        orig.as_any().downcast_ref::<StructArray>(),
+        casted.as_any().downcast_ref::<StructArray>(),
+    ) {
+        for (oc, cc) in ost.columns().iter().zip(cst.columns().iter()) {
+            if let Some(code) = detect_cast_fault_at(oc, oi, cc, ci) {
+                return Some(code);
+            }
+        }
+    }
+    None
+}
+
+fn scrub_non_finite_values(arr: ArrayRef) -> Result<ArrayRef, PlanError> {
+    if !contains_float_dt(arr.data_type()) {
+        return Ok(arr);
+    }
+    match arr.data_type().clone() {
+        DataType::Float64 => {
+            let f_arr = arr.as_any().downcast_ref::<Float64Array>().expect("f64");
+            let clean: Float64Array = (0..f_arr.len())
+                .map(|r| f_arr.is_valid(r).then(|| if f_arr.value(r).is_finite() { f_arr.value(r) } else { 0.0 }))
+                .collect();
+            Ok(Arc::new(clean))
+        }
+        DataType::Float32 => {
+            let f_arr = arr.as_any().downcast_ref::<Float32Array>().expect("f32");
+            let clean: Float32Array = (0..f_arr.len())
+                .map(|r| f_arr.is_valid(r).then(|| if f_arr.value(r).is_finite() { f_arr.value(r) } else { 0.0 }))
+                .collect();
+            Ok(Arc::new(clean))
+        }
+        DataType::Float16 => {
+            let f_arr = arr.as_any().downcast_ref::<Float16Array>().expect("f16");
+            let zero = <Float16Type as ArrowPrimitiveType>::Native::default();
+            let clean: Float16Array = (0..f_arr.len())
+                .map(|r| f_arr.is_valid(r).then(|| if f_arr.value(r).is_finite() { f_arr.value(r) } else { zero }))
+                .collect();
+            Ok(Arc::new(clean))
+        }
+        DataType::List(f) => {
+            let la = arr.as_any().downcast_ref::<ListArray>().expect("list");
+            let clean = scrub_non_finite_values(Arc::clone(la.values()))?;
+            Ok(Arc::new(
+                ListArray::try_new(f, la.offsets().clone(), clean, la.nulls().cloned())
+                    .map_err(|e| PlanError::ExprEval(e.to_string()))?,
+            ))
+        }
+        DataType::LargeList(f) => {
+            let la = arr.as_any().downcast_ref::<LargeListArray>().expect("llist");
+            let clean = scrub_non_finite_values(Arc::clone(la.values()))?;
+            Ok(Arc::new(
+                LargeListArray::try_new(f, la.offsets().clone(), clean, la.nulls().cloned())
+                    .map_err(|e| PlanError::ExprEval(e.to_string()))?,
+            ))
+        }
+        DataType::FixedSizeList(f, n) => {
+            let la = arr.as_any().downcast_ref::<FixedSizeListArray>().expect("flist");
+            if la.is_empty() {
+                return Ok(arr);
+            }
+            let start = la.value_offset_at(0);
+            let sliced = la.values().slice(start, la.len() * (n as usize));
+            let clean = scrub_non_finite_values(sliced)?;
+            Ok(Arc::new(
+                FixedSizeListArray::try_new(f, n, clean, la.nulls().cloned())
+                    .map_err(|e| PlanError::ExprEval(e.to_string()))?,
+            ))
+        }
+        DataType::Struct(fields) => {
+            let st = arr.as_any().downcast_ref::<StructArray>().expect("struct");
+            let cols = st
+                .columns()
+                .iter()
+                .map(|c| scrub_non_finite_values(Arc::clone(c)))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(Arc::new(
+                StructArray::try_new(fields, cols, st.nulls().cloned())
+                    .map_err(|e| PlanError::ExprEval(e.to_string()))?,
+            ))
+        }
+        _ => Ok(arr),
+    }
 }
 
 fn sanitize_non_finite_floats(
     arr: ArrayRef,
     faults: &mut FaultSet,
     batch: &DeltaBatch,
-) -> ArrayRef {
-    match arr.data_type() {
-        DataType::Float64 => {
-            let f_arr = arr.as_any().downcast_ref::<Float64Array>().expect("f64");
-            let mut dirty = false;
-            for r in 0..f_arr.len() {
-                if f_arr.is_valid(r) && !f_arr.value(r).is_finite() {
-                    faults.record(batch, r, DlqErrorCode::NonFiniteFloat);
-                    dirty = true;
-                }
-            }
-            if dirty {
-                let clean: Float64Array = (0..f_arr.len())
-                    .map(|r| f_arr.is_valid(r).then(|| if f_arr.value(r).is_finite() { f_arr.value(r) } else { 0.0 }))
-                    .collect();
-                return Arc::new(clean);
-            }
-            arr
+) -> Result<ArrayRef, PlanError> {
+    if !contains_float_dt(arr.data_type()) { return Ok(arr); }
+    let mut dirty = false;
+    for r in 0..arr.len() {
+        if has_non_finite_at(&arr, r) {
+            faults.record(batch, r, DlqErrorCode::NonFiniteFloat);
+            dirty = true;
         }
-        DataType::Float32 => {
-            let f_arr = arr.as_any().downcast_ref::<Float32Array>().expect("f32");
-            let mut dirty = false;
-            for r in 0..f_arr.len() {
-                if f_arr.is_valid(r) && !f_arr.value(r).is_finite() {
-                    faults.record(batch, r, DlqErrorCode::NonFiniteFloat);
-                    dirty = true;
-                }
-            }
-            if dirty {
-                let clean: Float32Array = (0..f_arr.len())
-                    .map(|r| f_arr.is_valid(r).then(|| if f_arr.value(r).is_finite() { f_arr.value(r) } else { 0.0 }))
-                    .collect();
-                return Arc::new(clean);
-            }
-            arr
-        }
-        _ => arr,
     }
+    if dirty { scrub_non_finite_values(arr) } else { Ok(arr) }
 }
 
 /// Coerces all `CASE`/`COALESCE` branch arrays to their widened common supertype, recording
@@ -248,21 +361,16 @@ pub(crate) fn unify_branch_arrays(
         let coerced = if a.data_type() == &DataType::Null {
             new_null_array(&eff_dt, a.len())
         } else if a.data_type() == &eff_dt {
-            sanitize_non_finite_floats(a, faults, batch)
+            sanitize_non_finite_floats(a, faults, batch)?
         } else {
             let casted = cast_with_options(&a, &eff_dt, &opts)
                 .map_err(|e| PlanError::ExprEval(format!("branch coercion to {eff_dt:?}: {e}")))?;
             for r in 0..a.len() {
-                if !a.is_null(r) && casted.is_null(r) {
-                    let code = if is_non_finite_float_at(&a, r) {
-                        DlqErrorCode::NonFiniteFloat
-                    } else {
-                        DlqErrorCode::CastOrNumericOverflow
-                    };
+                if let Some(code) = detect_cast_fault_at(&a, r, &casted, r) {
                     faults.record(batch, r, code);
                 }
             }
-            sanitize_non_finite_floats(casted, faults, batch)
+            sanitize_non_finite_floats(casted, faults, batch)?
         };
         out.push(coerced);
     }
@@ -293,5 +401,40 @@ mod tests {
             DataType::Float64
         );
         assert_eq!(common_branch_supertype(&[DataType::Utf8, DataType::Utf8View]), DataType::Utf8View);
+    }
+
+    #[test]
+    fn common_branch_supertype_widens_nested_lists_structs_and_date64_timestamp() {
+        let non_null_i64 = DataType::List(Arc::new(Field::new("item", DataType::Int64, false)));
+        let nullable_i64 = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+        assert_eq!(common_branch_supertype(&[non_null_i64.clone(), nullable_i64.clone()]), nullable_i64);
+
+        let list_i32 = DataType::List(Arc::new(Field::new("item", DataType::Int32, false)));
+        assert_eq!(common_branch_supertype(&[list_i32.clone(), non_null_i64.clone()]), nullable_i64);
+
+        let llist_i64 = DataType::LargeList(Arc::new(Field::new("item", DataType::Int64, true)));
+        assert_eq!(common_branch_supertype(&[list_i32, llist_i64.clone()]), llist_i64);
+
+        let fsl_i32 = DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, false)), 2);
+        let fsl_i64 = DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int64, true)), 2);
+        assert_eq!(common_branch_supertype(&[fsl_i32, fsl_i64.clone()]), fsl_i64);
+
+        let st_a = DataType::Struct(vec![Arc::new(Field::new("x", DataType::Int32, false))].into());
+        let st_b = DataType::Struct(vec![Arc::new(Field::new("x", DataType::Int64, true))].into());
+        assert_eq!(common_branch_supertype(&[st_a, st_b.clone()]), st_b);
+
+        assert_eq!(
+            common_branch_supertype(&[DataType::Date64, DataType::Timestamp(TimeUnit::Second, None)]),
+            DataType::Timestamp(TimeUnit::Millisecond, None)
+        );
+        let tz: Option<Arc<str>> = Some(Arc::from("UTC"));
+        assert_eq!(
+            common_branch_supertype(&[DataType::Timestamp(TimeUnit::Second, tz.clone()), DataType::Date64]),
+            DataType::Timestamp(TimeUnit::Millisecond, tz.clone())
+        );
+        assert_eq!(
+            common_branch_supertype(&[DataType::Date64, DataType::Timestamp(TimeUnit::Microsecond, tz.clone())]),
+            DataType::Timestamp(TimeUnit::Microsecond, tz)
+        );
     }
 }

@@ -6,10 +6,10 @@
 
 use std::fmt;
 
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, DECIMAL128_MAX_PRECISION, DECIMAL128_MAX_SCALE};
 use serde::{Deserialize, Serialize};
 
-use crate::abi_v2::WasmColumnSpec;
+use crate::abi_v2::{WasmArrowType, WasmColumnSpec};
 
 /// Current DeltaRing columnar Wasm guest ABI version.
 pub const DELTARING_WASM_ABI_VERSION: i32 = 1;
@@ -161,6 +161,18 @@ impl WasmSandboxConfig {
                         "duplicate ABI v2 output column '{}'",
                         spec.name
                     )));
+                }
+                if let WasmArrowType::Decimal128 { precision, scale } = spec.data_type {
+                    if precision == 0
+                        || precision > DECIMAL128_MAX_PRECISION
+                        || scale > precision as i8
+                        || scale < -DECIMAL128_MAX_SCALE
+                    {
+                        return Err(WasmError::InvalidConfig(format!(
+                            "ABI v2 output column '{}' has invalid Decimal128(precision={precision}, scale={scale})",
+                            spec.name
+                        )));
+                    }
                 }
             }
             return Ok(());

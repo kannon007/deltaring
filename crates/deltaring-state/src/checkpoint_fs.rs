@@ -115,6 +115,13 @@ pub trait CheckpointFs: Send + Sync + fmt::Debug {
         Ok(0)
     }
 
+    /// Ensures every primary file in `pinned_rel_paths` exists identically on the mirror replica
+    /// (syncing missing or mismatched files even when `mirror_lagging` is currently `false`).
+    /// Returns the number of files written to the mirror.
+    fn ensure_mirror_has(&self, _pinned_rel_paths: &[String]) -> io::Result<usize> {
+        Ok(0)
+    }
+
     /// Signals the start of a full post-publish GC sweep so mirrored backends can verify listing completeness.
     fn begin_mirror_gc_sweep(&self) {}
 

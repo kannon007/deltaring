@@ -11,6 +11,7 @@ pub mod eject;
 mod eject_emit;
 pub mod error;
 pub mod expr;
+mod expr_coerce;
 mod expr_decimal;
 mod expr_eval;
 pub mod expr_funcs;

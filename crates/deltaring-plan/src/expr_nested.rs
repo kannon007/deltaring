@@ -13,12 +13,12 @@ use arrow_array::{
     ListArray, StructArray,
 };
 use arrow_buffer::NullBuffer;
-use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::DataType;
 use arrow_select::interleave::interleave;
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 
 use crate::error::PlanError;
+use crate::expr_coerce::unify_branch_arrays;
 use crate::expr_decimal::extract_str_opt;
 use crate::expr_eval::{EvalOut, FaultSet};
 use crate::expr_funcs::ScalarFunc;
@@ -206,47 +206,21 @@ pub(crate) fn eval_nested_func(
     }
 }
 
-fn unify_branch_arrays(arrays: Vec<ArrayRef>) -> Result<Vec<ArrayRef>, PlanError> {
-    let target_dt = arrays
-        .iter()
-        .map(|a| a.data_type())
-        .find(|dt| **dt != DataType::Null)
-        .cloned()
-        .unwrap_or(DataType::Null);
-    if target_dt == DataType::Null {
-        return Ok(arrays);
-    }
-    let eff_dt = match target_dt {
-        DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
-        other => other,
-    };
-    let opts = CastOptions { safe: true, ..Default::default() };
-    arrays
-        .into_iter()
-        .map(|a| {
-            if a.data_type() == &DataType::Null {
-                Ok(new_null_array(&eff_dt, a.len()))
-            } else if a.data_type() == &eff_dt {
-                Ok(a)
-            } else {
-                cast_with_options(&a, &eff_dt, &opts)
-                    .map_err(|e| PlanError::ExprEval(format!("branch coercion to {eff_dt:?}: {e}")))
-            }
-        })
-        .collect()
-}
-
-pub(crate) fn eval_coalesce(items: Vec<EvalOut>, rows: usize) -> Result<EvalOut, PlanError> {
+pub(crate) fn eval_coalesce(
+    items: Vec<EvalOut>,
+    batch: &DeltaBatch,
+) -> Result<EvalOut, PlanError> {
     if items.is_empty() {
         return Err(PlanError::ExprEval("COALESCE requires at least one argument".into()));
     }
+    let rows = batch.num_rows();
     let mut item_faults = Vec::with_capacity(items.len());
     let mut arrays = Vec::with_capacity(items.len());
     for item in items {
         item_faults.push(item.faults);
         arrays.push(item.array);
     }
-    let unified = unify_branch_arrays(arrays)?;
+    let unified = unify_branch_arrays(arrays, &mut item_faults, batch)?;
     let refs: Vec<&dyn Array> = unified.iter().map(Arc::as_ref).collect();
     let mut faults = FaultSet::new();
     let mut indices = Vec::with_capacity(rows);
@@ -273,13 +247,14 @@ pub(crate) fn eval_coalesce(items: Vec<EvalOut>, rows: usize) -> Result<EvalOut,
 pub(crate) fn eval_case(
     when_then: Vec<(EvalOut, EvalOut)>,
     else_out: Option<EvalOut>,
-    rows: usize,
+    batch: &DeltaBatch,
 ) -> Result<EvalOut, PlanError> {
     if when_then.is_empty() {
         return Err(PlanError::ExprEval("CASE requires at least one WHEN branch".into()));
     }
+    let rows = batch.num_rows();
     let mut when_faults = Vec::with_capacity(when_then.len());
-    let mut then_faults = Vec::with_capacity(when_then.len());
+    let mut val_faults = Vec::with_capacity(when_then.len() + 1);
     let mut conds: Vec<BooleanArray> = Vec::with_capacity(when_then.len());
     let mut raw_vals: Vec<ArrayRef> = Vec::with_capacity(when_then.len() + 1);
     for (w, t) in when_then {
@@ -293,22 +268,22 @@ pub(crate) fn eval_case(
                 .clone()
         };
         when_faults.push(w.faults);
-        then_faults.push(t.faults);
+        val_faults.push(t.faults);
         conds.push(b);
         raw_vals.push(t.array);
     }
     let else_idx = raw_vals.len();
-    let else_faults = match else_out {
+    match else_out {
         Some(e) => {
             raw_vals.push(e.array);
-            e.faults
+            val_faults.push(e.faults);
         }
         None => {
             raw_vals.push(Arc::new(arrow_array::NullArray::new(rows)));
-            FaultSet::new()
+            val_faults.push(FaultSet::new());
         }
     };
-    let unified = unify_branch_arrays(raw_vals)?;
+    let unified = unify_branch_arrays(raw_vals, &mut val_faults, batch)?;
     let refs: Vec<&dyn Array> = unified.iter().map(Arc::as_ref).collect();
     let mut faults = FaultSet::new();
     let mut indices = Vec::with_capacity(rows);
@@ -323,7 +298,7 @@ pub(crate) fn eval_case(
                 break;
             }
             if c.is_valid(r) && c.value(r) {
-                if let Some(code) = then_faults[i].get(r) {
+                if let Some(code) = val_faults[i].get(r) {
                     faults.insert_raw(r, code);
                 }
                 chosen = i;
@@ -332,7 +307,7 @@ pub(crate) fn eval_case(
             }
         }
         if !matched {
-            if let Some(code) = else_faults.get(r) {
+            if let Some(code) = val_faults[else_idx].get(r) {
                 faults.insert_raw(r, code);
             }
         }

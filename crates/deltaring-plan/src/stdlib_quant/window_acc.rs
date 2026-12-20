@@ -318,6 +318,7 @@ pub(crate) fn assign_windows(ts: i64, kind: WindowKind) -> Vec<(i64, i64)> {
         }
         WindowKind::Sliding { size, slide } => {
             let (w, s, t) = (i128::from(size), i128::from(slide), i128::from(ts));
+            let (lo, hi) = (i128::from(i64::MIN), i128::from(i64::MAX));
             let x = t - w + 1;
             let rem = x.rem_euclid(s);
             let first_start = x.div_euclid(s) * s + if rem == 0 { 0 } else { s };
@@ -325,10 +326,44 @@ pub(crate) fn assign_windows(ts: i64, kind: WindowKind) -> Vec<(i64, i64)> {
             let mut out = Vec::new();
             let mut cur = first_start;
             while cur <= last_start {
-                out.push((cur as i64, (cur + w) as i64));
+                let w_start = cur.clamp(lo, hi) as i64;
+                let w_end = (cur + w).clamp(lo, hi) as i64;
+                out.push((w_start, w_end));
                 cur += s;
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sliding_assign_windows_clamps_near_i64_bounds_without_wraparound() {
+        let near_max = assign_windows(i64::MAX - 5, WindowKind::Sliding { size: 100, slide: 50 });
+        assert_eq!(near_max.len(), 2);
+        for &(w_start, w_end) in &near_max {
+            assert!(w_start < w_end, "inverted sliding window near i64::MAX: ({w_start}, {w_end})");
+            assert_eq!(w_end, i64::MAX);
+        }
+        assert_ne!(near_max[0], near_max[1]);
+
+        let at_max = assign_windows(i64::MAX, WindowKind::Sliding { size: 100, slide: 50 });
+        assert_eq!(at_max.len(), 2);
+        for &(w_start, w_end) in &at_max {
+            assert!(w_start < w_end, "inverted sliding window at i64::MAX: ({w_start}, {w_end})");
+            assert_eq!(w_end, i64::MAX);
+        }
+
+        let at_min = assign_windows(i64::MIN, WindowKind::Sliding { size: 100, slide: 50 });
+        assert_eq!(at_min.len(), 2);
+        for &(w_start, w_end) in &at_min {
+            assert!(w_start < w_end, "inverted sliding window at i64::MIN: ({w_start}, {w_end})");
+            assert_eq!(w_start, i64::MIN);
+            assert!(w_end > i64::MIN);
+        }
+        assert_ne!(at_min[0], at_min[1]);
     }
 }

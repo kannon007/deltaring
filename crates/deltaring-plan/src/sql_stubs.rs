@@ -40,7 +40,10 @@ impl ScalarUDFImpl for StubScalarUdf {
     fn name(&self) -> &str { &self.name }
     fn signature(&self) -> &Signature { &self.sig }
     fn return_type(&self, arg_types: &[DataType]) -> datafusion_common::Result<DataType> {
-        if self.name == "coalesce" || self.name == "abs" || self.name == "round" || self.name == "floor" || self.name == "ceil" {
+        if self.name == "coalesce" && !arg_types.is_empty() {
+            return Ok(crate::expr_coerce::common_branch_supertype(arg_types.iter()));
+        }
+        if self.name == "abs" || self.name == "round" || self.name == "floor" || self.name == "ceil" {
             if let Some(first) = arg_types.first() {
                 return Ok(first.clone());
             }

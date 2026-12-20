@@ -263,8 +263,15 @@ impl CheckpointCoordinator {
                     store.recover_to_epoch(m.mode_b_epoch)?;
                 }
             }
+            let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
             let recovered =
                 self.recover_and_catch_up(runtime, |_from, _to| Ok(Vec::<DeltaBatch>::new()))?;
+            let was_lagging = self.fs.mirror_stats().mirror_lagging;
+            self.maybe_catchup_lagging_mirror(mirror_errs_before);
+            if was_lagging && !self.fs.mirror_stats().mirror_lagging {
+                let _ = remove_staged_rels(self.fs.as_ref(), &all_staged);
+                self.finalize_post_publish_gc();
+            }
             return Ok(recovered.committed_epoch);
         }
 
@@ -295,6 +302,9 @@ impl CheckpointCoordinator {
                     )?;
                 }
             }
+            let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
+            let was_lagging = self.fs.mirror_stats().mirror_lagging;
+            self.try_pre_publish_mirror_catchup(&staged_m, Some(&expected_rel), mirror_errs_before);
             self.fs
                 .rename(&expected_rel, "manifest.json")
                 .map_err(|e| CoreError::StateStore(format!("promote staged manifest {expected_rel}: {e}")))?;
@@ -302,6 +312,13 @@ impl CheckpointCoordinator {
             remove_staged_rels(self.fs.as_ref(), &others)?;
             let recovered =
                 self.recover_and_catch_up(runtime, |_from, _to| Ok(Vec::<DeltaBatch>::new()))?;
+            self.maybe_catchup_lagging_mirror(mirror_errs_before);
+            if !self.fs.mirror_stats().mirror_lagging {
+                let _ = self.fs.remove(&expected_rel);
+                if was_lagging {
+                    self.finalize_post_publish_gc();
+                }
+            }
             return Ok(recovered.committed_epoch);
         }
 

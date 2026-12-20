@@ -96,8 +96,14 @@ impl OutColAccum {
             Self::VarView { views, valids, buffers, active_buf, .. } => {
                 views.truncate(mark.rows);
                 valids.truncate(mark.rows);
-                buffers.truncate(mark.buffers);
-                active_buf.truncate(mark.active_bytes);
+                if buffers.len() > mark.buffers {
+                    // Prior active_buf was spilled into `buffers[mark.buffers]` during the rolled-back tile.
+                    active_buf.clear();
+                    active_buf.extend_from_slice(&buffers[mark.buffers].as_slice()[..mark.active_bytes]);
+                    buffers.truncate(mark.buffers);
+                } else {
+                    active_buf.truncate(mark.active_bytes);
+                }
             }
         }
     }
@@ -164,6 +170,7 @@ fn readback_var_view_slice(
     row_is_dlq: &[bool],
     batch: &DeltaBatch,
     is_utf8: bool,
+    max_buf_bytes: usize,
     views: &mut Vec<u128>,
     valids: &mut Vec<bool>,
     buffers: &mut Vec<Buffer>,
@@ -176,7 +183,7 @@ fn readback_var_view_slice(
 
     let spilled = !guest_data.is_empty()
         && !active_buf.is_empty()
-        && active_buf.len().saturating_add(guest_data.len()) > MAX_VAR_VIEW_BUF_BYTES;
+        && active_buf.len().saturating_add(guest_data.len()) > max_buf_bytes;
     let target_buf_idx = u32::try_from(if spilled { buffers.len() + 1 } else { buffers.len() })
         .map_err(|_| WasmError::AbiViolation("too many tile data buffers".into()))?;
     let base_off = u32::try_from(if spilled { 0 } else { active_buf.len() })
@@ -328,17 +335,129 @@ pub(crate) fn readback_column_into_accum(
                     |guest_data| {
                         readback_var_view_slice(
                             guest_data, val_bytes, &null_bm, tile_start, tile_rows, row_is_dlq,
-                            batch, *is_utf8, views, valids, buffers, active_buf, tile_dlq,
+                            batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, views, valids, buffers,
+                            active_buf, tile_dlq,
                         )
                     },
                 )??;
             } else {
                 readback_var_view_slice(
                     &[], val_bytes, &null_bm, tile_start, tile_rows, row_is_dlq,
-                    batch, *is_utf8, views, valids, buffers, active_buf, tile_dlq,
+                    batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, views, valids, buffers,
+                    active_buf, tile_dlq,
                 )?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_core::FrameEnvelope;
+
+    fn mk_dummy_batch(rows: usize) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![0i64; rows]))]).unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, rows as u32), rb, None, None).unwrap()
+    }
+
+    fn encode_long_view(payload: &[u8], offset: u32) -> [u8; 16] {
+        assert!(payload.len() > 12);
+        let mut raw = [0u8; 16];
+        raw[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        raw[4..8].copy_from_slice(&payload[0..4]);
+        raw[8..12].copy_from_slice(&0u32.to_le_bytes());
+        raw[12..16].copy_from_slice(&offset.to_le_bytes());
+        raw
+    }
+
+    #[test]
+    fn var_view_rollback_restores_spilled_active_buffer_without_corruption() {
+        let batch = mk_dummy_batch(4);
+        let mut acc = OutColAccum::new(WasmArrowType::Utf8View, 4);
+        let mut tile_dlq = Vec::new();
+        let null_bm = [0xFFu8; 8];
+        let row_is_dlq = [false; 1];
+
+        let s0 = b"tile_zero_prior_payload_0001";
+        let s1 = b"tile_one_spilling_payload_99";
+        let s2 = b"tile_two_after_rollback_0002";
+        // Small cap so tile 0 (28B) fits, tile 1 (28B) forces spill (28+28 > 40).
+        let cap = 40usize;
+
+        // Tile 0 succeeds, writing s0 into active_buf (buffer index 0).
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                s0, &encode_long_view(s0, 0), &null_bm, 0, 1, &row_is_dlq, &batch,
+                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+            assert_eq!(buffers.len(), 0);
+            assert_eq!(active_buf.as_slice(), s0);
+        }
+
+        // Snapshot mark before tile 1, then tile 1 spills active_buf into buffers[0] and writes s1.
+        let mark = acc.mark();
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                s1, &encode_long_view(s1, 0), &null_bm, 1, 1, &row_is_dlq, &batch,
+                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+            assert_eq!(buffers.len(), 1, "tile 1 must have spilled tile 0's active_buf");
+            assert_eq!(active_buf.as_slice(), s1);
+        }
+
+        // Simulate sibling column readback failure -> rollback_to(mark) + isolate trapped tile with null.
+        acc.rollback_to(mark);
+        acc.push_nulls(1);
+
+        // Tile 2 writes s2; because active_buf was restored to s0 (28B), tile 2 (28B) spills s0 cleanly to buffers[0]!
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            assert_eq!(buffers.len(), 0);
+            assert_eq!(active_buf.as_slice(), s0, "rollback_to must restore spilled active_buf bytes");
+            readback_var_view_slice(
+                s2, &encode_long_view(s2, 0), &null_bm, 2, 1, &row_is_dlq, &batch,
+                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+        }
+
+        // Also verify rollback when buffers already has a frozen buffer before the rolled-back spill.
+        let mark2 = acc.mark();
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                s1, &encode_long_view(s1, 0), &null_bm, 3, 1, &row_is_dlq, &batch,
+                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+            assert_eq!(buffers.len(), 2);
+        }
+        acc.rollback_to(mark2);
+        acc.push_nulls(1);
+
+        let arr = acc.finish().expect("StringViewArray::try_new must pass with intact buffers");
+        let sv = arr.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(sv.len(), 4);
+        assert_eq!(sv.value(0), std::str::from_utf8(s0).unwrap());
+        assert!(sv.is_null(1));
+        assert_eq!(sv.value(2), std::str::from_utf8(s2).unwrap());
+        assert!(sv.is_null(3));
+    }
 }

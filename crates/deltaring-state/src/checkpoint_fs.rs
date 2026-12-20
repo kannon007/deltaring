@@ -115,6 +115,12 @@ pub trait CheckpointFs: Send + Sync + fmt::Debug {
         Ok(0)
     }
 
+    /// Signals the start of a full post-publish GC sweep so mirrored backends can verify listing completeness.
+    fn begin_mirror_gc_sweep(&self) {}
+
+    /// Clears deferred mirror GC scan state when a full post-publish GC sweep completes cleanly.
+    fn finish_mirror_gc_sweep(&self, _clean: bool) {}
+
     /// Optional local directory root (present for local-disk primaries).
     fn local_root(&self) -> Option<&Path> {
         None

@@ -139,14 +139,14 @@ fn eval_node(expr: &DlqSafeExpr, batch: &DeltaBatch) -> Result<EvalOut, PlanErro
                 branches.push((eval_node(w, batch)?, eval_node(t, batch)?));
             }
             let else_out = else_expr.as_deref().map(|e| eval_node(e, batch)).transpose()?;
-            crate::expr_nested::eval_case(branches, else_out, rows)
+            crate::expr_nested::eval_case(branches, else_out, batch)
         }
         DlqSafeExpr::Coalesce(items) => {
             let mut evals = Vec::with_capacity(items.len());
             for item in items {
                 evals.push(eval_node(item, batch)?);
             }
-            crate::expr_nested::eval_coalesce(evals, rows)
+            crate::expr_nested::eval_coalesce(evals, batch)
         }
         DlqSafeExpr::ScalarFn { func, args } => {
             if *func == crate::expr_funcs::ScalarFunc::StructField && args.len() == 2 {

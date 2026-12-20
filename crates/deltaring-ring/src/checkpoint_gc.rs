@@ -90,6 +90,12 @@ fn is_staged_manifest_name(name: &str) -> bool {
     name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX)
 }
 
+fn staged_manifest_epoch(name: &str) -> Option<u64> {
+    name.strip_prefix(STAGED_PREFIX)
+        .and_then(|rest| rest.strip_suffix(STAGED_SUFFIX))
+        .and_then(|num| num.parse::<u64>().ok())
+}
+
 fn scan_unpinned_subdir(
     fs: &dyn CheckpointFs,
     subdir: &str,
@@ -274,7 +280,17 @@ impl CheckpointCoordinator {
         for dir in ["", HISTORY_DIR] {
             if let Ok(names) = self.fs.list_dir(dir) {
                 for name in names {
-                    if name == "manifest.json" || is_staged_manifest_name(&name) {
+                    if name == "manifest.json" {
+                        continue;
+                    }
+                    if is_staged_manifest_name(&name) {
+                        if dir.is_empty()
+                            && self.fs.is_mirrored()
+                            && staged_manifest_epoch(&name)
+                                .is_some_and(|ep| ep <= self.manifest.committed_epoch)
+                        {
+                            candidates.push(name);
+                        }
                         continue;
                     }
                     if name.ends_with(".tmp") {
@@ -338,6 +354,8 @@ impl CheckpointCoordinator {
     }
 
     pub(crate) fn finalize_post_publish_gc(&mut self) {
+        self.fs.begin_mirror_gc_sweep();
+        let mut clean = true;
         match self.collect_gc_rel_candidates() {
             Ok(rels) => {
                 if self.deferred_gc && !self.fs.is_mirrored() {
@@ -347,13 +365,17 @@ impl CheckpointCoordinator {
                     for rel in rels {
                         if let Err(e) = self.fs.remove(&rel) {
                             self.last_gc_error = Some(format!("gc remove {rel}: {e}"));
+                            clean = false;
                         }
                     }
                 }
             }
             Err(e) => {
                 self.last_gc_error = Some(format!("collect_gc_candidates: {e}"));
+                clean = false;
             }
         }
+        let not_lagging = !self.fs.mirror_stats().mirror_lagging;
+        self.fs.finish_mirror_gc_sweep(clean && not_lagging);
     }
 }

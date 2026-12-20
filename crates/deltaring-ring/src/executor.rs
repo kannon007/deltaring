@@ -121,6 +121,11 @@ impl DeterministicRingRuntime {
     #[inline] pub(crate) fn mark_tainted(&mut self) { self.tainted = true; }
     #[inline] pub fn has_unsealed_frames(&self) -> bool { self.has_unsealed_frames }
     #[inline] pub(crate) fn clear_unsealed_frames(&mut self) { self.has_unsealed_frames = false; }
+    /// Resets the in-progress uncommitted epoch iron ledger and unsealed-frame flag after a rolled-back batch.
+    pub fn reset_current_ledger(&mut self) {
+        self.current_ledger = EpochIronLedger::new(self.last_sealed_epoch_id.saturating_add(1));
+        self.has_unsealed_frames = false;
+    }
     #[inline] pub(crate) fn check_not_tainted(&self) -> Result<(), CoreError> {
         if self.tainted { Err(CoreError::StateStore("runtime tainted by partial Mode-A mutation; recover from checkpoint".into())) } else { Ok(()) }
     }
@@ -404,5 +409,37 @@ mod tests {
         assert_eq!(rt.committed_z_weights().len(), 2);
         assert_eq!(rt.committed_z_weights()[0].as_deref(), Some(&[1i32, -1][..]));
         assert_eq!(rt.committed_z_weights()[1], None);
+    }
+
+    #[test]
+    fn reset_current_ledger_clears_partial_epoch_counts_and_unsealed_flag() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut rt = DeterministicRingRuntime::new(None, Vec::new(), None);
+
+        // Batch 0 of an aborted epoch succeeds, advancing current_ledger & has_unsealed_frames.
+        let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        let f1 = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, 2), b1, None, None).unwrap();
+        rt.step_frame(f1).unwrap();
+        assert!(rt.has_unsealed_frames());
+
+        // Caller discards buffered egress and resets current_ledger before retrying epoch 1.
+        let _ = rt.drain_committed_with_weights();
+        rt.reset_current_ledger();
+        assert!(!rt.has_unsealed_frames());
+
+        let b2 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![3]))]).unwrap();
+        let f2 = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 200, 1, 1), b2, None, None).unwrap();
+        rt.step_frame(f2).unwrap();
+        let barrier = DeltaBatch::new_control(
+            FrameEnvelope::new_control(FrameKind::EpochBarrier, 1, 1, 0, 1, 200, 1),
+            Arc::clone(&schema),
+        );
+        rt.step_frame(barrier).unwrap();
+
+        let sealed = rt.sealed_ledgers().last().copied().unwrap();
+        assert_eq!(sealed.epoch_id, 1);
+        assert_eq!(sealed.source_rows, 1);
+        assert_eq!(sealed.sink_committed_rows, 1);
+        assert_eq!(rt.committed_batches().iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
     }
 }

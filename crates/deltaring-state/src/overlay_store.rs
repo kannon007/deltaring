@@ -228,7 +228,7 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
         let _cg = self.commit_guard()?;
         // Snapshot-swap uncommitted overlay into immutable `flushing` layer, then release the
         // RwLock BEFORE backend multi-get / write / sync I/O so readers/writers never stall!
-        let (snap, saved_sp, need_pre_sync) = { self.overlay_write()?.begin_flush() };
+        let (snap, need_pre_sync) = { self.overlay_write()?.begin_flush()? };
 
         let write_res: Result<bool, CoreError> = (|| {
             let cur_epoch = self.read_meta_u64(META_COMMITTED_EPOCH, "__committed_epoch")?;
@@ -256,7 +256,7 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
 
         match write_res {
             Err(err) => {
-                self.overlay_write()?.rollback_flush(snap, saved_sp);
+                self.overlay_write()?.rollback_flush(snap);
                 Err(err)
             }
             Ok(false) => {
@@ -281,7 +281,11 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
         }
     }
 
-    fn rollback_uncommitted(&self) -> Result<(), CoreError> { self.overlay_write()?.clear_all(); Ok(()) }
+    fn rollback_uncommitted(&self) -> Result<(), CoreError> {
+        let _cg = self.commit_guard()?;
+        self.overlay_write()?.clear_all();
+        Ok(())
+    }
     fn recover_to_epoch(&self, target_epoch: u64) -> Result<(), CoreError> {
         let _cg = self.commit_guard()?;
         let mut overlay = self.overlay_write()?;
@@ -664,5 +668,154 @@ mod tests {
         store.commit_epoch(2).unwrap();
         assert_eq!(store.committed_epoch().unwrap(), 2);
         assert_eq!(store.get(0, 0, b"k2").unwrap(), Some(b"v2".to_vec()));
+    }
+
+    #[test]
+    fn commit_epoch_rejects_open_savepoint_and_rollback_flush_preserves_concurrent_savepoint_undo() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{mpsc, Arc, RwLock as StdRwLock};
+
+        struct FailMidCommitBackend {
+            data: StdRwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+            meta: StdRwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+            enter_tx: Mutex<Option<mpsc::SyncSender<()>>>,
+            resume_rx: Mutex<Option<mpsc::Receiver<()>>>,
+            fail_write: AtomicBool,
+        }
+        impl KvBackend for FailMidCommitBackend {
+            fn backend_get(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+                Ok(self.data.read().unwrap().get(k).cloned())
+            }
+            fn backend_multi_get(&self, keys: &[&[u8]]) -> Result<Vec<Option<Vec<u8>>>, CoreError> {
+                if let Some(tx) = self.enter_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = self.resume_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                let g = self.data.read().unwrap();
+                Ok(keys.iter().map(|k| g.get(*k).cloned()).collect())
+            }
+            fn backend_scan_prefix(&self, p: &[u8]) -> Result<KvPairs, CoreError> {
+                let g = self.data.read().unwrap();
+                Ok(g.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            fn backend_scan_prefix_page(&self, p: &[u8], a: Option<&[u8]>, _: usize, _: usize) -> Result<(KvPairs, bool), CoreError> {
+                let g = self.data.read().unwrap();
+                let items = g.iter().filter(|(k, _)| k.starts_with(p) && a.is_none_or(|x| k.as_slice() > x)).map(|(k, v)| (k.clone(), v.clone())).collect();
+                Ok((items, false))
+            }
+            fn backend_write_atomic(&self, data_ops: &[(&[u8], Option<&[u8]>)], meta_ops: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
+                if self.fail_write.load(Ordering::Acquire) {
+                    return Err(CoreError::StateStore("injected mid-commit failure".into()));
+                }
+                let mut m = self.meta.write().unwrap();
+                for &(k, v) in meta_ops { match v { Some(val) => { m.insert(k.to_vec(), val.to_vec()); } None => { m.remove(k); } } }
+                let mut d = self.data.write().unwrap();
+                for &(k, v) in data_ops { match v { Some(val) => { d.insert(k.to_vec(), val.to_vec()); } None => { d.remove(k); } } }
+                Ok(())
+            }
+            fn backend_get_meta(&self, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+                Ok(self.meta.read().unwrap().get(k).cloned())
+            }
+            fn backend_scan_meta_prefix(&self, p: &[u8]) -> Result<KvPairs, CoreError> {
+                let g = self.meta.read().unwrap();
+                Ok(g.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
+            }
+            fn backend_scan_meta_keys(&self, p: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
+                let g = self.meta.read().unwrap();
+                Ok(g.keys().filter(|k| k.starts_with(p)).cloned().collect())
+            }
+            fn backend_scratch_put(&self, _: &[u8], _: &[u8]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_scratch_get(&self, _: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { Ok(None) }
+            fn backend_scratch_delete_batch(&self, _: &[&[u8]]) -> Result<(), CoreError> { Ok(()) }
+            fn backend_scratch_scan_keys_page(&self, _: &[u8], _: Option<&[u8]>, _: usize) -> Result<(Vec<Vec<u8>>, bool), CoreError> { Ok((Vec::new(), false)) }
+            fn backend_evict_cache(&self) -> Result<u64, CoreError> { Ok(0) }
+        }
+
+        // 1. begin_flush must reject commit_epoch during an open savepoint without losing state.
+        let simple = MemStateStore::with_max_undo_epochs(4);
+        simple.write_batch(0, 0, &[(b"k1", Some(b"v1"))]).unwrap();
+        simple.begin_savepoint().unwrap();
+        simple.write_batch(0, 0, &[(b"k1", Some(b"v2"))]).unwrap();
+        assert!(simple.commit_epoch(1).is_err(), "commit_epoch during active savepoint must fail");
+        simple.rollback_savepoint().unwrap();
+        assert_eq!(simple.get(0, 0, b"k1").unwrap(), Some(b"v1".to_vec()));
+
+        // 2. Trigger A: T1 starts commit_epoch(1) with k1->v1, T2 opens savepoint & overwrites k1->v2,
+        //    T1 write fails -> rollback_flush rebases T2's undo log so rollback_savepoint restores k1->v1!
+        let (enter_tx, enter_rx) = mpsc::sync_channel(1);
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let store = Arc::new(EpochOverlayStore::new(
+            FailMidCommitBackend {
+                data: StdRwLock::new(BTreeMap::new()),
+                meta: StdRwLock::new(BTreeMap::new()),
+                enter_tx: Mutex::new(Some(enter_tx)),
+                resume_rx: Mutex::new(Some(resume_rx)),
+                fail_write: AtomicBool::new(true),
+            },
+            4,
+        ));
+        store.write_batch(0, 0, &[(b"k1", Some(b"v1")), (b"k_only_e1", Some(b"e1"))]).unwrap();
+        let store_t1 = Arc::clone(&store);
+        let h1 = std::thread::spawn(move || store_t1.commit_epoch(1));
+        enter_rx.recv().unwrap();
+
+        // T2 concurrently begins savepoint and writes k1->v2 and k_new->vn.
+        store.begin_savepoint().unwrap();
+        store.write_batch(0, 0, &[(b"k1", Some(b"v2")), (b"k_new", Some(b"vn"))]).unwrap();
+
+        // Resume T1; backend_write_atomic fails and rollback_flush executes while T2's savepoint is open.
+        resume_tx.send(()).unwrap();
+        assert!(h1.join().unwrap().is_err());
+
+        // T2 now rolls back its savepoint -> k1 MUST revert to v1 (NOT None!) and k_new reverts to None.
+        store.rollback_savepoint().unwrap();
+        assert_eq!(store.get(0, 0, b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(store.get(0, 0, b"k_only_e1").unwrap(), Some(b"e1".to_vec()));
+        assert_eq!(store.get(0, 0, b"k_new").unwrap(), None);
+
+        // 3. Trigger A (empty map variant): T2 holds empty open savepoint during T1 rollback_flush;
+        //    savepoint must remain active (NOT clobbered) so subsequent T2 write still rolls back to v1!
+        let (enter_tx2, enter_rx2) = mpsc::sync_channel(1);
+        let (resume_tx2, resume_rx2) = mpsc::sync_channel(1);
+        *store.backend().enter_tx.lock().unwrap() = Some(enter_tx2);
+        *store.backend().resume_rx.lock().unwrap() = Some(resume_rx2);
+        let store_t1b = Arc::clone(&store);
+        let h1b = std::thread::spawn(move || store_t1b.commit_epoch(1));
+        enter_rx2.recv().unwrap();
+
+        store.begin_savepoint().unwrap(); // map is empty while savepoint is open!
+        resume_tx2.send(()).unwrap();
+        assert!(h1b.join().unwrap().is_err());
+
+        store.write_batch(0, 0, &[(b"k1", Some(b"v3"))]).unwrap();
+        store.rollback_savepoint().unwrap();
+        assert_eq!(store.get(0, 0, b"k1").unwrap(), Some(b"v1".to_vec()));
+
+        // 4. Trigger B: rollback_uncommitted acquires commit_guard, serializing after in-flight commit_epoch.
+        let (enter_tx3, enter_rx3) = mpsc::sync_channel(1);
+        let (resume_tx3, resume_rx3) = mpsc::sync_channel(1);
+        *store.backend().enter_tx.lock().unwrap() = Some(enter_tx3);
+        *store.backend().resume_rx.lock().unwrap() = Some(resume_rx3);
+        store.backend().fail_write.store(true, Ordering::Release);
+        let store_t1c = Arc::clone(&store);
+        let h1c = std::thread::spawn(move || store_t1c.commit_epoch(1));
+        enter_rx3.recv().unwrap();
+
+        let (rb_done_tx, rb_done_rx) = mpsc::sync_channel(1);
+        let store_rb = Arc::clone(&store);
+        let h_rb = std::thread::spawn(move || {
+            store_rb.rollback_uncommitted().unwrap();
+            let _ = rb_done_tx.send(());
+        });
+        // rollback_uncommitted MUST block on commit_guard while commit_epoch is in flight!
+        assert!(rb_done_rx.recv_timeout(std::time::Duration::from_millis(40)).is_err());
+
+        // Release commit_epoch (fails & restores snap into map), then rollback_uncommitted runs and clears it.
+        resume_tx3.send(()).unwrap();
+        assert!(h1c.join().unwrap().is_err());
+        h_rb.join().unwrap();
+        assert_eq!(store.get(0, 0, b"k1").unwrap(), None, "rollback_uncommitted must not let failed commit resurrect k1");
     }
 }

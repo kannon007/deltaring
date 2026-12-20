@@ -235,6 +235,11 @@ pub(crate) fn extract_and_validate_asof_ast(
                             "AS OF JOIN requires matching timestamp column name on both sides (got '{lc}' vs '{rc}')"
                         )));
                     }
+                    if causal_ts_col.is_some() {
+                        return Err(PlanError::SqlCompile(
+                            "AS OF JOIN accepts exactly one causal temporal inequality (r.ts <= l.ts)".into(),
+                        ));
+                    }
                     causal_ts_col = Some(lc);
                     continue;
                 }

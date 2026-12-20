@@ -1,7 +1,7 @@
 //! Internal overlay state, per-frame savepoint undo log, and metadata key/value codecs
 //! shared by [`crate::overlay_store::EpochOverlayStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -69,24 +69,34 @@ impl OverlayState {
 
     /// Snapshots `self.map` into `self.flushing` so `commit_epoch` can release `overlay` write lock
     /// during backend I/O while preserving atomic read visibility.
-    pub(crate) fn begin_flush(&mut self) -> (Arc<OverlayMap>, Option<Vec<SavepointEntry>>, bool) {
+    pub(crate) fn begin_flush(&mut self) -> Result<(Arc<OverlayMap>, bool), CoreError> {
+        if self.savepoint_undo.is_some() {
+            return Err(CoreError::StateStore(
+                "cannot commit_epoch while a Mode-B savepoint is active".into(),
+            ));
+        }
         let snap = Arc::new(std::mem::take(&mut self.map));
         self.flushing = Some(Arc::clone(&snap));
-        let saved_sp = self.savepoint_undo.take();
         let need_pre_sync = self.pending_sync_epoch.is_some();
-        (snap, saved_sp, need_pre_sync)
+        Ok((snap, need_pre_sync))
     }
 
-    /// Restores a failed `begin_flush` snapshot underneath any newer mutations in `self.map`.
-    pub(crate) fn rollback_flush(
-        &mut self,
-        snap: Arc<OverlayMap>,
-        saved_sp: Option<Vec<SavepointEntry>>,
-    ) {
+    /// Restores a failed `begin_flush` snapshot underneath any newer mutations in `self.map`,
+    /// preserving any active savepoint and rebasing its first `None` prior entry per restored key.
+    pub(crate) fn rollback_flush(&mut self, snap: Arc<OverlayMap>) {
         self.flushing = None;
+        if let Some(ref mut log) = self.savepoint_undo {
+            let mut seen: BTreeSet<Vec<u8>> = BTreeSet::new();
+            for (k, prior) in log.iter_mut() {
+                if seen.insert(k.clone()) && prior.is_none() {
+                    if let Some(snap_val) = snap.get(k) {
+                        *prior = Some(snap_val.clone());
+                    }
+                }
+            }
+        }
         if self.map.is_empty() {
             self.map = Arc::try_unwrap(snap).unwrap_or_else(|a| (*a).clone());
-            self.savepoint_undo = saved_sp;
         } else {
             for (k, v) in snap.iter() {
                 self.map.entry(k.clone()).or_insert_with(|| v.clone());
@@ -181,6 +191,7 @@ impl OverlayState {
     #[inline]
     pub(crate) fn clear_all(&mut self) {
         self.map.clear();
+        self.flushing = None;
         self.savepoint_undo = None;
     }
 }

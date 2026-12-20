@@ -34,6 +34,8 @@ pub struct MirroredCheckpointFs {
     repairs_total: AtomicU64,
     write_errors_total: AtomicU64,
     mirror_lagging: AtomicBool,
+    mirror_gc_pending: AtomicBool,
+    mirror_gc_list_err: AtomicBool,
 }
 
 impl MirroredCheckpointFs {
@@ -49,6 +51,8 @@ impl MirroredCheckpointFs {
             repairs_total: AtomicU64::new(0),
             write_errors_total: AtomicU64::new(0),
             mirror_lagging: AtomicBool::new(false),
+            mirror_gc_pending: AtomicBool::new(false),
+            mirror_gc_list_err: AtomicBool::new(false),
         }
     }
 
@@ -165,12 +169,14 @@ impl CheckpointFs for MirroredCheckpointFs {
                 } else {
                     if p_rank > m_rank {
                         self.mirror_lagging.store(true, Ordering::Release);
+                        self.mirror_gc_pending.store(true, Ordering::Release);
                     }
                     Ok(p_bytes)
                 }
             }
             (Ok((p_bytes, _)), Err(_)) => {
                 self.mirror_lagging.store(true, Ordering::Release);
+                self.mirror_gc_pending.store(true, Ordering::Release);
                 Ok(p_bytes)
             }
             (Err(_), Ok((m_bytes, _))) => {
@@ -263,9 +269,11 @@ impl CheckpointFs for MirroredCheckpointFs {
                 self.primary.rename(from_rel, to_rel)?;
                 // Withhold mirror manifest publish while lagging until catchup_mirror syncs missing data files.
                 if is_manifest && self.mirror_lagging.load(Ordering::Acquire) {
+                    self.mirror_gc_pending.store(true, Ordering::Release);
                     return Ok(());
                 }
                 if let Err(m_err) = self.mirror.rename(from_rel, to_rel) {
+                    self.mirror_gc_pending.store(true, Ordering::Release);
                     self.handle_mirror_write_err(m_err)?;
                 }
                 Ok(())
@@ -278,22 +286,30 @@ impl CheckpointFs for MirroredCheckpointFs {
         // Pause mirror GC deletions while lagging so older mirror manifests keep their referenced files.
         if !self.mirror_lagging.load(Ordering::Acquire) {
             if let Err(m_err) = self.mirror.remove(rel_path) {
+                self.mirror_gc_pending.store(true, Ordering::Release);
                 self.handle_mirror_write_err(m_err)?;
             }
+        } else {
+            self.mirror_gc_pending.store(true, Ordering::Release);
         }
         Ok(())
     }
 
     fn list_dir(&self, rel_dir: &str) -> io::Result<Vec<String>> {
         let p_list = self.primary.list_dir(rel_dir)?;
+        let gc_pending = self.mirror_gc_pending.load(Ordering::Acquire);
         // Avoid redundant remote list_prefix RPCs on healthy non-empty primary directories;
-        // still fall back to mirror when primary is empty (wipe recovery) or lagging.
-        if !p_list.is_empty() && !self.mirror_lagging.load(Ordering::Acquire) {
+        // still merge mirror entries when primary is empty (wipe recovery), lagging, or mirror GC is pending.
+        if !p_list.is_empty() && !self.mirror_lagging.load(Ordering::Acquire) && !gc_pending {
             return Ok(p_list);
         }
         let mut set: BTreeSet<String> = p_list.into_iter().collect();
-        if let Ok(m_list) = self.mirror.list_dir(rel_dir) {
-            set.extend(m_list);
+        match self.mirror.list_dir(rel_dir) {
+            Ok(m_list) => set.extend(m_list),
+            Err(_) if gc_pending => {
+                self.mirror_gc_list_err.store(true, Ordering::Release);
+            }
+            Err(_) => {}
         }
         Ok(set.into_iter().collect())
     }
@@ -337,6 +353,19 @@ impl CheckpointFs for MirroredCheckpointFs {
         }
         self.mirror_lagging.store(false, Ordering::Release);
         Ok(synced)
+    }
+
+    fn begin_mirror_gc_sweep(&self) {
+        self.mirror_gc_list_err.store(false, Ordering::Release);
+    }
+
+    fn finish_mirror_gc_sweep(&self, clean: bool) {
+        if clean
+            && !self.mirror_lagging.load(Ordering::Acquire)
+            && !self.mirror_gc_list_err.load(Ordering::Acquire)
+        {
+            self.mirror_gc_pending.store(false, Ordering::Release);
+        }
     }
 
     fn local_root(&self) -> Option<&Path> {
@@ -576,5 +605,48 @@ mod tests {
             .read_verified("f.bin", &|b| if b == b"GOOD" { Ok(()) } else { Err("bad".into()) })
             .unwrap();
         assert_eq!(fs.mirror_stats().checkpoint_repairs_total, 1);
+    }
+
+    #[test]
+    fn mirror_gc_pending_exposes_primary_deleted_mirror_orphans_after_catchup_until_clean_sweep() {
+        let primary = Arc::new(ToggleFailFs::default());
+        let mirror = Arc::new(ToggleFailFs::default());
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::Warn,
+        );
+
+        fs.write_atomic("groups/g0_e1.parquet", b"E1").unwrap();
+        fs.write_atomic("manifest.json", b"1").unwrap();
+
+        // Transient mirror outage during epoch 2 write + primary GC removal of epoch 1.
+        mirror.fail_writes.store(true, Ordering::Release);
+        fs.write_atomic("groups/g0_e2.parquet", b"E2").unwrap();
+        assert!(fs.mirror_stats().mirror_lagging);
+        fs.remove("groups/g0_e1.parquet").unwrap();
+        assert!(!primary.exists("groups/g0_e1.parquet").unwrap());
+        assert!(mirror.exists("groups/g0_e1.parquet").unwrap());
+
+        // Mirror recovers and catchup clears mirror_lagging, while mirror_gc_pending MUST stay set!
+        mirror.fail_writes.store(false, Ordering::Release);
+        fs.catchup_mirror(&["groups/g0_e2.parquet".to_string(), "manifest.json".to_string()]).unwrap();
+        assert!(!fs.mirror_stats().mirror_lagging);
+
+        // Even though primary is non-empty and mirror_lagging == false, list_dir MUST still include mirror orphan!
+        fs.begin_mirror_gc_sweep();
+        let listed = fs.list_dir("groups").unwrap();
+        assert!(listed.iter().any(|k| k == "groups/g0_e1.parquet"), "orphan missing from list_dir: {listed:?}");
+
+        // Remove orphan and mark sweep clean -> mirror_gc_pending clears and short-circuit resumes.
+        fs.remove("groups/g0_e1.parquet").unwrap();
+        assert!(!mirror.exists("groups/g0_e1.parquet").unwrap());
+        fs.finish_mirror_gc_sweep(true);
+
+        // Plant a mirror-only probe key: now that mirror_gc_pending == false and primary is non-empty,
+        // list_dir short-circuits on primary without listing mirror.
+        mirror.write_atomic("groups/mirror_only_probe.parquet", b"X").unwrap();
+        let fast_listed = fs.list_dir("groups").unwrap();
+        assert!(!fast_listed.iter().any(|k| k == "groups/mirror_only_probe.parquet"));
     }
 }

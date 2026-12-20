@@ -12,8 +12,9 @@ use std::sync::{Arc, RwLock};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{
-    AsyncCheckpointReaper, BatchTransformStage, ConnectorError, JobSpec, PrivacyJobConfig,
-    RingTransformStage, SinkConfig, TableId, TableSpec, WasmTransformConfig, WasmV2ColumnConfig,
+    lookup_table_config, AsyncCheckpointReaper, BatchTransformStage, ConnectorError, JobSpec,
+    PrivacyJobConfig, RingTransformStage, SinkConfig, TableId, TableSpec, WasmTransformConfig,
+    WasmV2ColumnConfig,
 };
 use deltaring_plan::{
     PipelineAssembler, PipelineTopology, PrivacyColumnRule, PrivacyMaskCartridge,
@@ -173,6 +174,33 @@ pub(crate) fn build_privacy_cartridge_for_table(
     Ok(Some((Box::new(cart), fc_handle)))
 }
 
+fn build_privacy_cartridge_for_join(
+    priv_cfg: &PrivacyJobConfig, left: &TableId, right: &TableId,
+    raw_target: Option<&TableId>, target_tbl: Option<&TableId>,
+) -> Result<Option<BuiltPrivacyCartridge>, ConnectorError> {
+    let Some(key) = priv_cfg.resolve_key()? else { return Ok(None); };
+    let mut rules: Vec<PrivacyColumnRule> = Vec::new();
+    let mut push_list = |list: Option<&Vec<serde_json::Value>>, label: &str| -> Result<(), ConnectorError> {
+        for v in list.into_iter().flatten() {
+            rules.push(serde_json::from_value(v.clone()).map_err(|e| {
+                ConnectorError::InvalidInput(format!("invalid transform.privacy rule for '{label}': {e}"))
+            })?);
+        }
+        Ok(())
+    };
+    push_list(priv_cfg.rules.get("*"), "*")?;
+    push_list(lookup_table_config(&priv_cfg.rules, left), &left.qualified_name())?;
+    push_list(lookup_table_config(&priv_cfg.rules, right), &right.qualified_name())?;
+    if let Some(rt) = raw_target { push_list(lookup_table_config(&priv_cfg.rules, rt), &rt.qualified_name())?; }
+    if let Some(tt) = target_tbl.filter(|t| Some(*t) != raw_target) {
+        push_list(lookup_table_config(&priv_cfg.rules, tt), &tt.qualified_name())?;
+    }
+    let cart = PrivacyMaskCartridge::new(PrivacyMaskConfig { key, default_domain: priv_cfg.default_domain.clone(), rules })
+        .map_err(|e| ConnectorError::InvalidInput(format!("init join privacy_mask: {e}")))?;
+    let fc_handle = cart.fail_closed_columns_handle();
+    Ok(Some((Box::new(cart), fc_handle)))
+}
+
 /// Compiles & mounts a shared 2-table `route_to_table` streaming join stage (`B4.1`).
 pub(crate) fn build_routed_join_stage(
     spec: &JobSpec,
@@ -206,7 +234,22 @@ pub(crate) fn build_routed_join_stage(
     let pipeline_id = spec.resolved_pipeline_id();
     let (assembled, _, _) = PipelineAssembler::assemble_with_wasm_hotswap(&topo)
         .map_err(|e| ConnectorError::InvalidInput(format!("assemble join topology: {e}")))?;
-    let mut runtime = DeterministicRingRuntime::new(None, assembled.operators, None);
+    let mut operators = assembled.operators;
+    let mut fail_closed_mask_cols = None;
+    if let Some(ref priv_cfg) = tx.privacy {
+        let raw_target = tx.join_route.as_ref().map(|jr| match jr.target_table.split_once('.') {
+            Some((ns, name)) => TableId::new(ns, name),
+            None => TableId::new(&left.id.namespace, &jr.target_table),
+        });
+        let target_tbl = raw_target.as_ref().map(|rt| spec.sink.target_table_for(rt));
+        if let Some((cart, fc_handle)) = build_privacy_cartridge_for_join(
+            priv_cfg, &left.id, &right.id, raw_target.as_ref(), target_tbl.as_ref(),
+        )? {
+            operators.push(cart);
+            fail_closed_mask_cols = Some(fc_handle);
+        }
+    }
+    let mut runtime = DeterministicRingRuntime::new(None, operators, None);
     let ckpt_coord = if !dry_run_mode {
         let ring_dir = spec.state.checkpoint_dir.join("ring").join(format!("t{sink_ord}"));
         let fjall_dir = ring_dir.join("fjall");
@@ -238,6 +281,9 @@ pub(crate) fn build_routed_join_stage(
         .with_gc_reaper(reaper);
     if let Some(ref wm) = tx.watermark {
         stage = stage.with_watermark(wm.clone());
+    }
+    if let Some(fc) = fail_closed_mask_cols {
+        stage = stage.with_fail_closed_mask_cols(fc);
     }
     let probe_topo = topo;
     stage = stage.with_schema_probe(Box::new(move |in_schema: &SchemaRef| {

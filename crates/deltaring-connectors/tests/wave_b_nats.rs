@@ -868,7 +868,7 @@ fn cdc_stream_deferred_ack_408_idle_dlq_and_cursor_resume() {
         other => panic!("expected Data, got {other:?}"),
     }
     let parsed_cur = NatsJetStreamCursor::from_opaque(&commit_cursor, "EVENTS").unwrap();
-    assert_eq!(parsed_cur, NatsJetStreamCursor::new("EVENTS", 3));
+    assert_eq!(parsed_cur, NatsJetStreamCursor::new("EVENTS", 3).with_commit_xid(1));
 
     // Strictly ZERO +ACKs before ack_cursor!
     assert_eq!(srv.state.lock().unwrap().acks_received.len(), 0);
@@ -1031,7 +1031,9 @@ fn e2e_nats_source_to_nats_sink_iron_ledger_and_dlq_conservation() {
 
 #[test]
 fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_hardening() {
-    // 1) CDC out-of-order redelivery: resume_seq=50, JetStream delivers [53, 54] before unacked [51, 52]
+    // 1) CDC out-of-order in-flight batches: resume_seq=50, JetStream delivers [53, 54] (xid=1)
+    //    and [51, 52] (xid=2) both before ack_cursor(cur1) -> ack_cursor(cur1) MUST ONLY +ACK 53&54
+    //    (never prematurely +ACK 51&52!) and keep committed_watermark at min(seen_in_flight)-1 = 50.
     let mut st = MockNatsState::new_js();
     st.add_stream("OOO", &["ooo.>"]);
     st.custom_pull_batches = vec![
@@ -1049,19 +1051,16 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
     let cfg = src_cfg(&srv.addr, "OOO", "ooo.v1", "cdc_ooo");
     let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], Some(&resume_cur), Duration::from_millis(50)).unwrap();
 
-    // First batch: [53, 54] -> committed_watermark stays 50, cursor=50, 53&54 get ACKed on ack_cursor
+    // Pull Batch 1: [53, 54] (xid=1)
     assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
     let _ = cdc.next_event().unwrap();
     let cur1 = match cdc.next_event().unwrap() {
         Some(CdcEvent::Commit { cursor, .. }) => cursor,
         other => panic!("expected Commit, got {other:?}"),
     };
-    assert_eq!(cur1.to_u64(), Some(50), "contiguous watermark must NOT leap over unacked gap 51..52");
-    cdc.ack_cursor(&cur1).unwrap();
-    assert_eq!(cdc.acked_seq(), 50);
-    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 2));
+    assert_eq!(NatsJetStreamCursor::from_opaque(&cur1, "OOO").unwrap(), NatsJetStreamCursor::new("OOO", 54).with_commit_xid(1));
 
-    // Second batch: redelivered [51, 52] MUST be emitted (never dropped+ACKed!), advancing watermark to 54
+    // Pull Batch 2: [51, 52] (xid=2) while Batch 1 is still unacked
     assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
     match cdc.next_event().unwrap() {
         Some(CdcEvent::Data { batch, .. }) => {
@@ -1075,9 +1074,24 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
         Some(CdcEvent::Commit { cursor, .. }) => cursor,
         other => panic!("expected Commit, got {other:?}"),
     };
-    assert_eq!(cur2.to_u64(), Some(54), "closing gap 51..52 advances contiguous watermark to 54");
+    assert_eq!(cur1.compare_monotonic(&cur2), Some(std::cmp::Ordering::Less), "xid=2 cursor must strictly follow xid=1");
+    assert_eq!(NatsJetStreamCursor::from_opaque(&cur2, "OOO").unwrap(), NatsJetStreamCursor::new("OOO", 54).with_commit_xid(2));
+
+    // Acking Batch 1 (xid=1) MUST ONLY +ACK 53&54 and hold committed_watermark at min({51,52})-1 = 50!
+    cdc.ack_cursor(&cur1).unwrap();
+    assert_eq!(cdc.acked_seq(), 50);
+    assert_eq!(cdc.seen_committed_len(), 2);
+    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 2));
+    {
+        let g = srv.state.lock().unwrap();
+        assert!(g.acks_received.iter().all(|a| !a.contains(".51.") && !a.contains(".52.")),
+            "uncommitted xid=2 batch [51,52] must NEVER be prematurely +ACKed: {:?}", g.acks_received);
+    }
+
+    // Acking Batch 2 (xid=2) +ACKs 51&52, advances committed_watermark to 54, and prunes seen_committed!
     cdc.ack_cursor(&cur2).unwrap();
     assert_eq!(cdc.acked_seq(), 54);
+    assert_eq!(cdc.seen_committed_len(), 0, "seen_committed must be pruned once committed_watermark advances");
     assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 4));
 
     // 2) Sink Iron Ledger logical rows for ArrowIpcCodec + empty-chunk token verify + fresh inbox retry + max_payload + redacted Debug
@@ -1133,4 +1147,53 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
     };
     let dbg = format!("{opts:?}");
     assert!(!dbg.contains("super_secret_nats_pw") && !dbg.contains("super_secret_nats_tok"));
+}
+
+#[test]
+fn cdc_filtered_subject_gaps_commit_xid_prevents_premature_ack_and_bounds_seen_committed() {
+    // Stream with permanent filter_subject / retention gaps: seqs 10, 20, 30 (1..9, 11..19, 21..29 absent).
+    let mut st = MockNatsState::new_js();
+    st.add_stream("MULTI", &["multi.>"]);
+    st.custom_pull_batches = vec![
+        vec![(10, br#"{"id":10,"item":"a"}"#.to_vec())],
+        vec![(20, br#"{"id":20,"item":"b"}"#.to_vec())],
+        vec![(30, br#"{"id":30,"item":"c"}"#.to_vec())],
+    ];
+    let srv = MockNatsServer::start(st, None);
+    let cfg = src_cfg(&srv.addr, "MULTI", "multi.a", "cdc_gap");
+    let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], None, Duration::from_millis(50)).unwrap();
+
+    let drain_batch = |c: &mut deltaring_connectors::nats::NatsJetStreamCdcStream| -> OpaqueCursor {
+        assert!(matches!(c.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        assert!(matches!(c.next_event().unwrap(), Some(CdcEvent::Data { .. })));
+        match c.next_event().unwrap() {
+            Some(CdcEvent::Commit { cursor, .. }) => cursor,
+            other => panic!("expected Commit, got {other:?}"),
+        }
+    };
+    let cur1 = drain_batch(&mut cdc);
+    let cur2 = drain_batch(&mut cdc);
+    let cur3 = drain_batch(&mut cdc);
+    assert_eq!(cur1.to_u64(), Some(10));
+    assert_eq!(cur2.to_u64(), Some(20));
+    assert_eq!(cur3.to_u64(), Some(30));
+    assert_eq!(srv.state.lock().unwrap().acks_received.len(), 0);
+
+    // Acking batch 1 MUST ONLY +ACK seq 10 (NEVER 20 or 30!), advance committed_watermark to 10,
+    // and prune seen_committed to 0.
+    cdc.ack_cursor(&cur1).unwrap();
+    assert_eq!(cdc.acked_seq(), 10);
+    assert_eq!(cdc.seen_committed_len(), 0);
+    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 1));
+    assert!(srv.state.lock().unwrap().acks_received[0].contains(".10."));
+
+    cdc.ack_cursor(&cur2).unwrap();
+    assert_eq!(cdc.acked_seq(), 20);
+    assert_eq!(cdc.seen_committed_len(), 0);
+    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 2));
+
+    cdc.ack_cursor(&cur3).unwrap();
+    assert_eq!(cdc.acked_seq(), 30);
+    assert_eq!(cdc.seen_committed_len(), 0);
+    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 3));
 }

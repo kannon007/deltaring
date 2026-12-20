@@ -8,6 +8,7 @@
 
 pub mod ddl;
 pub mod sink;
+mod sink_lower;
 pub mod source;
 pub mod stream_ingest;
 
@@ -93,13 +94,8 @@ impl fmt::Debug for ClickHouseClientConfig {
 impl ClickHouseClientConfig {
     pub fn new(endpoints: Vec<String>, database: impl Into<String>) -> Self {
         Self {
-            endpoints,
-            database: database.into(),
-            user: "default".into(),
-            password: String::new(),
-            connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(30),
-            tls: None,
+            endpoints, database: database.into(), user: "default".into(), password: String::new(),
+            connect_timeout: Duration::from_secs(5), io_timeout: Duration::from_secs(30), tls: None,
         }
     }
 }
@@ -146,18 +142,12 @@ impl ClickHouseHttpClient {
             return Err(LakehouseError::InvalidInput("ClickHouse requires at least one endpoint".into()));
         }
         let http = SyncHttpClient::new(HttpClientConfig {
-            connect_timeout: cfg.connect_timeout,
-            io_timeout: cfg.io_timeout,
-            tls: cfg.tls.clone(),
+            connect_timeout: cfg.connect_timeout, io_timeout: cfg.io_timeout, tls: cfg.tls.clone(),
             ..HttpClientConfig::default()
         })?;
         Ok(Self {
-            endpoints,
-            active_idx: 0,
-            database: cfg.database,
-            user: cfg.user,
-            password: cfg.password,
-            http,
+            endpoints, active_idx: 0, database: cfg.database, user: cfg.user,
+            password: cfg.password, http,
         })
     }
 

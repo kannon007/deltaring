@@ -289,11 +289,20 @@ impl VoqCoordinator {
         Ok(pumped_ops)
     }
 
-    /// Drains all pre-DDL segments (`Data` and `Control`) in causal order and enters `DdlBacklogSpilling`.
+    /// Drains all pre-DDL segments (`Data` and `Control`, incl. scratch backlog) in causal order
+    /// and enters `DdlBacklogSpilling`; rejects while `Backfilling` so low-fence state is preserved.
     pub fn begin_async_ddl_all_segments(&mut self, table: &TableId) -> Result<Vec<TableVoqSegment>, ConnectorError> {
         let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
+        if matches!(slot.state, TableVoqState::Backfilling { .. }) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "cannot begin async DDL for '{table}' while table is Backfilling"
+            )));
+        }
         if matches!(slot.state, TableVoqState::Quarantined { .. } | TableVoqState::DdlBacklogSpilling) {
             return Ok(Vec::new());
+        }
+        while slot.drained_spill_seq < slot.next_spill_seq {
+            drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, usize::MAX)?;
         }
         let mut segs = Vec::new();
         while let Some(first) = slot.queue.pop_front() {
@@ -317,8 +326,16 @@ impl VoqCoordinator {
 
     pub fn begin_async_ddl(&mut self, table: &TableId) -> Result<Vec<(OpaqueCursor, ChangelogBatch)>, ConnectorError> {
         let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
+        if matches!(slot.state, TableVoqState::Backfilling { .. }) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "cannot begin async DDL for '{table}' while table is Backfilling"
+            )));
+        }
         if matches!(slot.state, TableVoqState::Quarantined { .. } | TableVoqState::DdlBacklogSpilling) {
             return Ok(Vec::new());
+        }
+        while slot.drained_spill_seq < slot.next_spill_seq {
+            drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, usize::MAX)?;
         }
         if slot.queue.iter().any(|it| matches!(it.payload, SlotPayload::Control(_))) {
             return Err(ConnectorError::Protocol("queued control barrier requires begin_async_ddl_all_segments".into()));

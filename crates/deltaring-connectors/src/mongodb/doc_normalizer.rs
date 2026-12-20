@@ -7,7 +7,7 @@ use arrow_array::{
     ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringViewArray, UInt64Array,
 };
 use arrow_buffer::ScalarBuffer;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{
     cap_dynamic_document_columns, extract_logical_type, with_logical_type, ConnectorError,
     LogicalType, OVERFLOW_JSON_COLUMN,
@@ -16,6 +16,11 @@ use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder, DeltaBatch};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::ext_codec::{
+    decode_string_or_ext_col, decode_timestamp_col, is_mongo_oid_field, is_valid_oid_hex,
+    parse_ext_float64, parse_ext_num_str, parse_mongo_ext_date_millis, with_mongo_ext_type,
+    MONGO_EXT_OID,
+};
 pub use super::id_codec::{
     canonical_id_to_json_value, canonicalize_json_value, extract_canonical_id, EXT_ID_PREFIX,
 };
@@ -35,34 +40,38 @@ impl Default for MongoSchemaMode {
     }
 }
 
-fn classify_json_value(v: &Value) -> Option<(DataType, Option<LogicalType>)> {
+type InferredColType = (DataType, Option<LogicalType>, Option<&'static str>);
+
+fn classify_json_value(v: &Value) -> Option<InferredColType> {
     match v {
         Value::Null => None,
-        Value::Bool(_) => Some((DataType::Boolean, None)),
+        Value::Bool(_) => Some((DataType::Boolean, None, None)),
         Value::Number(n) => {
             if n.is_i64() {
-                Some((DataType::Int64, None))
+                Some((DataType::Int64, None, None))
             } else if n.is_u64() {
-                Some((DataType::UInt64, Some(LogicalType::UInt64)))
+                Some((DataType::UInt64, Some(LogicalType::UInt64), None))
             } else {
-                Some((DataType::Float64, None))
+                Some((DataType::Float64, None, None))
             }
         }
-        Value::String(_) => Some((DataType::Utf8View, None)),
+        Value::String(_) => Some((DataType::Utf8View, None, None)),
         Value::Object(m) if m.len() == 1 => {
-            if m.contains_key("$oid") || m.contains_key("$date") {
-                Some((DataType::Utf8View, None))
+            if m.get("$oid").and_then(Value::as_str).is_some_and(is_valid_oid_hex) {
+                Some((DataType::Utf8View, None, Some(MONGO_EXT_OID)))
+            } else if m.get("$date").is_some_and(|dv| parse_mongo_ext_date_millis(dv).is_some()) {
+                Some((DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))), None, None))
             } else if m.contains_key("$numberLong") || m.contains_key("$numberInt") {
-                Some((DataType::Int64, None))
+                Some((DataType::Int64, None, None))
             } else if m.contains_key("$numberDouble") {
-                Some((DataType::Float64, None))
-            } else if m.contains_key("$numberDecimal") {
-                Some((DataType::Utf8View, Some(LogicalType::DecimalVar)))
+                Some((DataType::Float64, None, None))
+            } else if m.get("$numberDecimal").and_then(Value::as_str).is_some() {
+                Some((DataType::Utf8View, Some(LogicalType::DecimalVar), None))
             } else {
-                Some((DataType::Utf8View, Some(LogicalType::Json)))
+                Some((DataType::Utf8View, Some(LogicalType::Json), None))
             }
         }
-        Value::Object(_) | Value::Array(_) => Some((DataType::Utf8View, Some(LogicalType::Json))),
+        Value::Object(_) | Value::Array(_) => Some((DataType::Utf8View, Some(LogicalType::Json), None)),
     }
 }
 
@@ -75,18 +84,18 @@ fn is_negative_json_int(v: &Value) -> bool {
 }
 
 fn merge_inferred_type(
-    prev: (DataType, Option<LogicalType>),
-    next: (DataType, Option<LogicalType>),
+    prev: InferredColType,
+    next: InferredColType,
     saw_negative: bool,
-) -> Option<(DataType, Option<LogicalType>)> {
+) -> Option<InferredColType> {
     if prev == next { return Some(prev); }
     match (&prev.0, &next.0) {
         (DataType::Int64, DataType::Float64) | (DataType::Float64, DataType::Int64)
-        | (DataType::UInt64, DataType::Float64) | (DataType::Float64, DataType::UInt64) => Some((DataType::Float64, None)),
+        | (DataType::UInt64, DataType::Float64) | (DataType::Float64, DataType::UInt64) => Some((DataType::Float64, None, None)),
         (DataType::Int64, DataType::UInt64) | (DataType::UInt64, DataType::Int64) => Some(if saw_negative {
-            (DataType::Utf8View, Some(LogicalType::DecimalVar))
+            (DataType::Utf8View, Some(LogicalType::DecimalVar), None)
         } else {
-            (DataType::UInt64, Some(LogicalType::UInt64))
+            (DataType::UInt64, Some(LogicalType::UInt64), None)
         }),
         _ => None,
     }
@@ -101,7 +110,7 @@ pub fn infer_mongo_arrow_schema(docs: &[String], mode: MongoSchemaMode) -> Schem
         ]));
     }
     let MongoSchemaMode::ControlledFlatten { max_expanded_columns } = mode else { unreachable!() };
-    enum KeyState { NullOnly, Typed((DataType, Option<LogicalType>)), Conflict }
+    enum KeyState { NullOnly, Typed(InferredColType), Conflict }
     let mut inferred: BTreeMap<String, (usize, bool, KeyState)> = BTreeMap::new();
     for raw in docs {
         let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) else { continue };
@@ -132,12 +141,11 @@ pub fn infer_mongo_arrow_schema(docs: &[String], mode: MongoSchemaMode) -> Schem
     for (name, _cnt, st) in ranked {
         match st {
             KeyState::NullOnly => fields.push(Field::new(name, DataType::Utf8View, true)),
-            KeyState::Typed((dt, lt_opt)) => {
-                let f = Field::new(name, dt, true);
-                fields.push(match lt_opt {
-                    Some(lt) => with_logical_type(f, lt),
-                    None => f,
-                });
+            KeyState::Typed((dt, lt_opt, ext_opt)) => {
+                let mut f = Field::new(name, dt, true);
+                if let Some(lt) = lt_opt { f = with_logical_type(f, lt); }
+                if let Some(ext) = ext_opt { f = with_mongo_ext_type(f, ext); }
+                fields.push(f);
             }
             KeyState::Conflict => {}
         }
@@ -157,13 +165,6 @@ pub fn infer_mongo_arrow_schema(docs: &[String], mode: MongoSchemaMode) -> Schem
         return Arc::new(Schema::new(expanded));
     }
     capped_schema
-}
-
-fn parse_ext_num_str<'a>(o: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
-    if o.len() != 1 {
-        return None;
-    }
-    keys.iter().find_map(|&k| o.get(k).and_then(Value::as_str))
 }
 
 /// Decodes raw JSON documents into a [`DeltaBatch`] matching `schema`, isolating malformed
@@ -266,6 +267,7 @@ pub fn decode_mongo_docs_to_batch(
         }
         let is_dec_var = extract_logical_type(f) == Some(LogicalType::DecimalVar);
         let is_json = extract_logical_type(f) == Some(LogicalType::Json);
+        let is_oid = is_mongo_oid_field(f);
         match f.data_type() {
             DataType::Boolean => {
                 let mut v = Vec::with_capacity(n);
@@ -337,11 +339,7 @@ pub fn decode_mongo_docs_to_batch(
                     let parsed = match cell {
                         None | Some(Value::Null) => Ok(None),
                         Some(Value::Number(num)) => num.as_f64().filter(|x| x.is_finite()).map(Some).ok_or(()),
-                        Some(Value::Object(o)) => parse_ext_num_str(o, &["$numberDouble", "$numberLong", "$numberInt"])
-                            .and_then(|s| s.parse::<f64>().ok())
-                            .filter(|x| x.is_finite())
-                            .map(Some)
-                            .ok_or(()),
+                        Some(Value::Object(o)) => parse_ext_float64(o).map(Some).ok_or(()),
                         Some(_) => Err(()),
                     };
                     match parsed {
@@ -355,25 +353,16 @@ pub fn decode_mongo_docs_to_batch(
                 }
                 cols.push(Arc::new(Float64Array::from(v)));
             }
+            DataType::Timestamp(unit, tz) => {
+                cols.push(decode_timestamp_col(
+                    &parsed_maps, name, unit, tz, has_overflow, &mut overflow_per_row, &mut dlq,
+                ));
+            }
             _ => {
-                let mut v: Vec<Option<String>> = Vec::with_capacity(n);
-                for e in &parsed_maps {
-                    match e.as_ref().and_then(|(_, m)| m.get(name)) {
-                        None | Some(Value::Null) => v.push(None),
-                        Some(Value::String(s)) => v.push(if is_json { serde_json::to_string(s).ok() } else { Some(s.clone()) }),
-                        Some(Value::Number(num)) if is_dec_var => v.push(Some(num.to_string())),
-                        Some(Value::Object(o))
-                            if !is_json && o.len() == 1
-                                && (o.contains_key("$oid") || o.contains_key("$date") || o.contains_key("$numberDecimal")
-                                    || (is_dec_var && (o.contains_key("$numberLong") || o.contains_key("$numberInt")))) =>
-                        {
-                            let inner = o.values().next().and_then(Value::as_str).map(str::to_string);
-                            v.push(inner.or_else(|| serde_json::to_string(o).ok()));
-                        }
-                        Some(other) => v.push(serde_json::to_string(other).ok()),
-                    }
-                }
-                cols.push(Arc::new(StringViewArray::from(v)));
+                cols.push(decode_string_or_ext_col(
+                    &parsed_maps, name, is_json, is_dec_var, is_oid, has_overflow,
+                    &mut overflow_per_row, &mut dlq,
+                ));
             }
         }
     }
@@ -416,5 +405,92 @@ mod tests {
         // Must round-trip cleanly into bulkWrite without JSON parse errors!
         let ops = batch_to_mongo_bulk_ops_multi(&qb.payload, &["_id".into()], false, None).unwrap();
         assert_eq!(ops.len(), 2);
+    }
+
+    #[test]
+    fn non_finite_number_double_decodes_without_null_or_dlq_and_roundtrips() {
+        use crate::mongodb::bulk_write::MongoBulkOp;
+        use arrow_array::Array;
+
+        let docs = vec![
+            r#"{"_id":"1","score":{"$numberDouble":"NaN"}}"#.to_string(),
+            r#"{"_id":"2","score":{"$numberDouble":"Infinity"}}"#.to_string(),
+            r#"{"_id":"3","score":{"$numberDouble":"-Infinity"}}"#.to_string(),
+            r#"{"_id":"4","score":{"$numberDouble":"12.5"}}"#.to_string(),
+        ];
+        // With _overflow_json (ControlledFlatten)
+        let schema_ov = infer_mongo_arrow_schema(&docs, MongoSchemaMode::default());
+        assert_eq!(schema_ov.field_with_name("score").unwrap().data_type(), &DataType::Float64);
+        let qb_ov = decode_mongo_docs_to_batch(&schema_ov, &docs, None, 1).unwrap();
+        assert_eq!(qb_ov.dlq_count(), 0);
+        let arr = qb_ov.payload.column_by_name("score").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+        assert!(!arr.is_null(0) && arr.value(0).is_nan());
+        assert!(!arr.is_null(1) && arr.value(1).is_infinite() && arr.value(1).is_sign_positive());
+        assert!(!arr.is_null(2) && arr.value(2).is_infinite() && arr.value(2).is_sign_negative());
+        assert_eq!(arr.value(3), 12.5);
+        let ov = qb_ov.payload.column_by_name(OVERFLOW_JSON_COLUMN).unwrap();
+        assert_eq!(ov.null_count(), 4, "valid non-finite $numberDouble must NOT spill into _overflow_json");
+
+        // Without _overflow_json (strict schema) -> still 0 DLQ!
+        let strict_schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, false),
+            Field::new("score", DataType::Float64, true),
+        ]));
+        let qb_strict = decode_mongo_docs_to_batch(&strict_schema, &docs, None, 1).unwrap();
+        assert_eq!(qb_strict.dlq_count(), 0);
+        let ops = batch_to_mongo_bulk_ops_multi(&qb_strict.payload, &["_id".into()], false, None).unwrap();
+        let MongoBulkOp::ReplaceOne { doc: d0, .. } = &ops[0] else { panic!("expected ReplaceOne") };
+        let MongoBulkOp::ReplaceOne { doc: d1, .. } = &ops[1] else { panic!("expected ReplaceOne") };
+        let MongoBulkOp::ReplaceOne { doc: d2, .. } = &ops[2] else { panic!("expected ReplaceOne") };
+        assert_eq!(d0["score"], serde_json::json!({"$numberDouble": "NaN"}));
+        assert_eq!(d1["score"], serde_json::json!({"$numberDouble": "Infinity"}));
+        assert_eq!(d2["score"], serde_json::json!({"$numberDouble": "-Infinity"}));
+    }
+
+    #[test]
+    fn controlled_flatten_preserves_date_decimal_and_oid_roundtrip() {
+        use crate::mongodb::bulk_write::MongoBulkOp;
+        use arrow_array::TimestampMillisecondArray;
+
+        let docs = vec![
+            r#"{"_id":{"$oid":"65f000000000000000000001"},"created":{"$date":{"$numberLong":"1700000000123"}},"price":{"$numberDecimal":"12345678901234567890.50"},"owner":{"$oid":"507f1f77bcf86cd799439011"},"label":"ok"}"#.to_string(),
+            r#"{"_id":{"$oid":"65f000000000000000000002"},"created":{"$date":"1969-12-31T23:59:59.500Z"},"price":{"$numberDecimal":"-0.000125"},"owner":{"$oid":"507f1f77bcf86cd799439022"},"label":"pre_epoch"}"#.to_string(),
+        ];
+        let schema = infer_mongo_arrow_schema(&docs, MongoSchemaMode::default());
+        assert_eq!(
+            schema.field_with_name("created").unwrap().data_type(),
+            &DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC")))
+        );
+        assert_eq!(
+            extract_logical_type(schema.field_with_name("price").unwrap()),
+            Some(LogicalType::DecimalVar)
+        );
+        assert!(is_mongo_oid_field(schema.field_with_name("owner").unwrap()));
+        assert!(!is_mongo_oid_field(schema.field_with_name("label").unwrap()));
+
+        let qb = decode_mongo_docs_to_batch(&schema, &docs, None, 1).unwrap();
+        assert_eq!(qb.dlq_count(), 0);
+        let ts_col = qb.payload.column_by_name("created").unwrap().as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+        assert_eq!(ts_col.value(0), 1_700_000_000_123);
+        assert_eq!(ts_col.value(1), -500);
+
+        let ops = batch_to_mongo_bulk_ops_multi(&qb.payload, &["_id".into()], false, None).unwrap();
+        let MongoBulkOp::ReplaceOne { doc: d0, .. } = &ops[0] else { panic!("expected ReplaceOne") };
+        let MongoBulkOp::ReplaceOne { doc: d1, .. } = &ops[1] else { panic!("expected ReplaceOne") };
+        assert_eq!(d0["created"], serde_json::json!({"$date": {"$numberLong": "1700000000123"}}));
+        assert_eq!(d0["price"], serde_json::json!({"$numberDecimal": "12345678901234567890.50"}));
+        assert_eq!(d0["owner"], serde_json::json!({"$oid": "507f1f77bcf86cd799439011"}));
+        assert_eq!(d0["label"], serde_json::json!("ok"));
+        assert_eq!(d1["created"], serde_json::json!({"$date": {"$numberLong": "-500"}}));
+        assert_eq!(d1["price"], serde_json::json!({"$numberDecimal": "-0.000125"}));
+        assert_eq!(d1["owner"], serde_json::json!({"$oid": "507f1f77bcf86cd799439022"}));
+
+        // Polymorphic $oid vs plain String must conflict into _overflow_json instead of corrupting either!
+        let poly_docs = vec![
+            r#"{"_id":"1","ref":{"$oid":"507f1f77bcf86cd799439011"}}"#.to_string(),
+            r#"{"_id":"2","ref":"plain_text"}"#.to_string(),
+        ];
+        let poly_s = infer_mongo_arrow_schema(&poly_docs, MongoSchemaMode::default());
+        assert!(poly_s.column_with_name("ref").is_none(), "$oid vs plain String must route to _overflow_json");
     }
 }

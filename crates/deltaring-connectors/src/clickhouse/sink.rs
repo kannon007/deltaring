@@ -6,13 +6,12 @@
 use std::collections::VecDeque;
 use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc};
 
-use arrow_array::{ArrayRef, Int8Array, RecordBatch, UInt32Array, UInt64Array, UInt8Array};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use arrow_select::take::take_record_batch;
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use deltaring_connector::{
     apply_evolutions_to_schema, ChangelogBatch, CommitGuarantee, ConnectorError, DropColumnPolicy,
-    PreparedToken, RowKind, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId,
-    TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode, ORDERED_OP_COLUMN,
+    PreparedToken, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId,
+    TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +19,7 @@ use crate::clickhouse::ddl::{
     inspect_clickhouse_table, render_clickhouse_alter_table_sql,
     render_clickhouse_create_table_sql, table_info_to_spec,
 };
+use crate::clickhouse::sink_lower::{attach_engine_columns, lower_ordered_changelog_batch};
 use crate::clickhouse::stream_ingest::{build_insert_arrow_stream_sql, same_wire_schema};
 use crate::clickhouse::{
     ClickHouseEngine, ClickHouseHttpClient, ClickHouseStreamIngestConfig, ClickHouseStreamIngester,
@@ -83,102 +83,26 @@ impl ClickHouseSink {
         }
     }
 
+    #[cfg(test)]
     fn next_version_slice(&mut self, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
-        if count == 0 { return Ok(Vec::new()); }
-        let last_seq = self.row_seq.checked_add((count - 1) as u64)
-            .filter(|&end| end <= u64::from(u32::MAX))
-            .ok_or_else(|| LakehouseError::InvalidInput(format!(
-                "ClickHouse epoch {epoch_id} row_seq exceeds u32::MAX ({})", self.row_seq
-            )))?;
-        let base = epoch_id.wrapping_shl(32);
-        let mut out = Vec::with_capacity(count);
-        for seq in self.row_seq..=last_seq {
-            out.push(base | seq);
-        }
-        self.row_seq = last_seq + 1;
-        Ok(out)
+        next_version_slice_from(&mut self.row_seq, epoch_id, count)
     }
 
     fn lower_ordered_changelog(&mut self, cb: &ChangelogBatch, epoch_id: u64) -> Result<Option<RecordBatch>, LakehouseError> {
-        let src = &cb.batch.payload;
-        let nrows = src.num_rows();
-        if nrows == 0 { return Ok(None); }
-        let op_col_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
-        let op_arr = op_col_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-        let (mut keep_idx, mut signs, mut is_del_flags) = (Vec::with_capacity(nrows), Vec::with_capacity(nrows), Vec::with_capacity(nrows));
-        for r in 0..nrows {
-            if !cb.batch.is_row_valid(r) { continue; }
-            let z_sign: i8 = if let Some(ref zw) = cb.batch.z_weights {
-                if zw[r] > 0 { 1 } else if zw[r] < 0 { -1 } else { 0 }
-            } else if let Some(ref kinds) = cb.row_kinds {
-                match kinds[r] {
-                    k if k == RowKind::Insert as u8 || k == RowKind::UpdateAfter as u8 => 1,
-                    k if k == RowKind::UpdateBefore as u8 || k == RowKind::Delete as u8 => -1,
-                    _ => 0,
-                }
-            } else if let Some(arr) = op_arr {
-                if arr.value(r) == 1 { -1 } else { 1 }
-            } else { 1 };
-            if z_sign == 0 { continue; }
-            match &self.engine {
-                ClickHouseEngine::ReplacingMergeTree { .. } => {
-                    let rk = cb.row_kinds.as_ref().map(|k| k[r]);
-                    if rk == Some(RowKind::UpdateBefore as u8) { continue; }
-                    keep_idx.push(r as u32);
-                    signs.push(z_sign);
-                    is_del_flags.push(if z_sign < 0 || rk == Some(RowKind::Delete as u8) { 1 } else { 0 });
-                }
-                _ => { keep_idx.push(r as u32); signs.push(z_sign); }
-            }
-        }
-        if keep_idx.is_empty() { return Ok(None); }
-        let base_src = match op_col_idx {
-            Some(drop_i) => src.project(&(0..src.num_columns()).filter(|&i| i != drop_i).collect::<Vec<_>>())?,
-            None => src.clone(),
-        };
-        let filtered = if keep_idx.len() == nrows { base_src } else { take_record_batch(&base_src, &UInt32Array::from(keep_idx))? };
-        self.attach_engine_columns(&filtered, epoch_id, signs, Some(is_del_flags))
+        let dedup_keys = if !self.order_by.is_empty() { &self.order_by } else { &self.pk_columns };
+        lower_ordered_changelog_batch(&self.engine, dedup_keys, cb, epoch_id, &mut |eid, cnt| {
+            next_version_slice_from(&mut self.row_seq, eid, cnt)
+        })
     }
 
     fn wrap_positive_or_delete_batch(&mut self, batch: &RecordBatch, epoch_id: u64, is_delete: bool) -> Result<Option<RecordBatch>, LakehouseError> {
         let n = batch.num_rows();
         if n == 0 { return Ok(None); }
         let sign_val = if is_delete { -1i8 } else { 1i8 };
-        self.attach_engine_columns(batch, epoch_id, vec![sign_val; n], Some(vec![u8::from(is_delete); n]))
-    }
-
-    fn attach_engine_columns(
-        &mut self, batch: &RecordBatch, epoch_id: u64, signs: Vec<i8>, is_del_flags: Option<Vec<u8>>,
-    ) -> Result<Option<RecordBatch>, LakehouseError> {
-        match self.engine.clone() {
-            ClickHouseEngine::MergeTree => Ok(Some(batch.clone())),
-            ClickHouseEngine::CollapsingMergeTree { sign_column } => {
-                append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some)
-            }
-            ClickHouseEngine::VersionedCollapsingMergeTree { sign_column, version_column } => {
-                if batch.schema().index_of(&version_column).is_ok() {
-                    return append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some);
-                }
-                if signs.iter().any(|&s| s < 0) {
-                    return Err(LakehouseError::InvalidInput(format!(
-                        "VersionedCollapsingMergeTree requires input version column '{version_column}' for -1 retractions"
-                    )));
-                }
-                let vers = self.next_version_slice(epoch_id, batch.num_rows())?;
-                append_columns(batch, vec![
-                    (sign_column, DataType::Int8, Arc::new(Int8Array::from(signs))),
-                    (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-                ]).map(Some)
-            }
-            ClickHouseEngine::ReplacingMergeTree { version_column, is_deleted_column } => {
-                let vers = self.next_version_slice(epoch_id, batch.num_rows())?;
-                let del = is_del_flags.unwrap_or_else(|| vec![0; batch.num_rows()]);
-                append_columns(batch, vec![
-                    (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-                    (is_deleted_column, DataType::UInt8, Arc::new(UInt8Array::from(del))),
-                ]).map(Some)
-            }
-        }
+        attach_engine_columns(
+            &self.engine, batch, epoch_id, vec![sign_val; n], Some(vec![u8::from(is_delete); n]),
+            &mut |eid, cnt| next_version_slice_from(&mut self.row_seq, eid, cnt),
+        )
     }
 
     fn prepare_chunks(&mut self, batches: Vec<RecordBatch>) -> Result<Vec<PreparedChunk>, LakehouseError> {
@@ -220,19 +144,20 @@ impl ClickHouseSink {
     }
 }
 
-fn append_columns(base: &RecordBatch, extras: Vec<(String, DataType, ArrayRef)>) -> Result<RecordBatch, LakehouseError> {
-    let mut fields: Vec<Arc<Field>> = base.schema().fields().iter().cloned().collect();
-    let mut cols: Vec<ArrayRef> = base.columns().to_vec();
-    for (name, dt, arr) in extras {
-        if let Ok(pos) = base.schema().index_of(&name) {
-            cols[pos] = arr;
-            fields[pos] = Arc::new(Field::new(&name, dt, false));
-        } else {
-            fields.push(Arc::new(Field::new(&name, dt, false)));
-            cols.push(arr);
-        }
+fn next_version_slice_from(row_seq: &mut u64, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
+    if count == 0 { return Ok(Vec::new()); }
+    let last_seq = row_seq.checked_add((count - 1) as u64)
+        .filter(|&end| end <= u64::from(u32::MAX))
+        .ok_or_else(|| LakehouseError::InvalidInput(format!(
+            "ClickHouse epoch {epoch_id} row_seq exceeds u32::MAX ({row_seq})"
+        )))?;
+    let base = epoch_id.wrapping_shl(32);
+    let mut out = Vec::with_capacity(count);
+    for seq in *row_seq..=last_seq {
+        out.push(base | seq);
     }
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+    *row_seq = last_seq + 1;
+    Ok(out)
 }
 
 fn send_chunk(cli: &mut ClickHouseHttpClient, lbl: &str, idx: usize, c: &PreparedChunk, ipc: &[u8]) -> Result<u64, LakehouseError> {
@@ -303,9 +228,51 @@ impl TransactionalTableSink for ClickHouseSink {
         };
         let eid = *epoch_id;
         let built = match op {
-            SinkWriteOp::OrderedChangelog(cb) => self.lower_ordered_changelog(cb, eid)?,
-            SinkWriteOp::Append(b) | SinkWriteOp::Upsert { batch: b, .. } => self.wrap_positive_or_delete_batch(b, eid, false)?,
-            SinkWriteOp::DeleteByKey(k) => self.wrap_positive_or_delete_batch(k, eid, true)?,
+            SinkWriteOp::OrderedChangelog(cb) => {
+                if !self.engine.is_ordered_changelog() {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "ClickHouse MergeTree table '{}' does not support OrderedChangelog",
+                        self.table_id
+                    )));
+                }
+                if cb.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&c| !c)) {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "ClickHouseSink '{}' does not support partial-column masks (supports_partial_column_update = false)",
+                        self.table_id
+                    )));
+                }
+                self.lower_ordered_changelog(cb, eid)?
+            }
+            SinkWriteOp::Append(b) => self.wrap_positive_or_delete_batch(b, eid, false)?,
+            SinkWriteOp::Upsert { batch: b, changed_cols_mask } => {
+                if !self.engine.is_ordered_changelog() {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "ClickHouse MergeTree table '{}' does not support Upsert (supports_upsert = false)",
+                        self.table_id
+                    )));
+                }
+                if let Some(m) = changed_cols_mask {
+                    if m.len() != b.num_columns() {
+                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+                    }
+                    if m.iter().any(|&c| !c) {
+                        return Err(ConnectorError::InvalidInput(format!(
+                            "ClickHouseSink '{}' does not support partial-column Upsert masks (supports_partial_column_update = false)",
+                            self.table_id
+                        )));
+                    }
+                }
+                self.wrap_positive_or_delete_batch(b, eid, false)?
+            }
+            SinkWriteOp::DeleteByKey(k) => {
+                if !self.engine.is_ordered_changelog() {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "ClickHouse MergeTree table '{}' does not support DeleteByKey (supports_delete_by_key = false)",
+                        self.table_id
+                    )));
+                }
+                self.wrap_positive_or_delete_batch(k, eid, true)?
+            }
             _ => return Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for ClickHouse".into())),
         };
         let Some(rb) = built else { return Ok(0); };
@@ -678,5 +645,99 @@ mod tests {
         assert_eq!(seen.len(), 3, "chunk 0 must not be resent on retry: {seen:?}");
         assert_eq!(seen.iter().filter(|r| !r.contains("_s1")).count(), 1);
         assert_eq!(seen.iter().filter(|r| r.contains("_s1")).count(), 2);
+    }
+
+    #[test]
+    fn replacing_mergetree_pk_update_emits_deleted_update_before_and_elides_same_pk() {
+        use arrow_array::{StringViewArray, UInt64Array, UInt8Array};
+        use arrow_buffer::ScalarBuffer;
+        use deltaring_connector::RowKind;
+        use deltaring_core::{DeltaBatch, FrameEnvelope};
+
+        let client = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec!["http://127.0.0.1:1".into()], "default")).unwrap();
+        let mut sink = ClickHouseSink::new(
+            client,
+            TableId::new("analytics", "users"),
+            vec!["id".into()],
+            ClickHouseEngine::ReplacingMergeTree {
+                version_column: "_version".into(),
+                is_deleted_column: "_is_deleted".into(),
+            },
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, false),
+        ]));
+        // Rows:
+        // 0-1: PK-changing UPDATE id=1 -> id=2 (must emit id=1 with _is_deleted=1 AND id=2 with _is_deleted=0)
+        // 2-3: Same-PK UPDATE id=10 -> id=10 (must elide UpdateBefore, emit only id=10 new with _is_deleted=0)
+        // 4:   Standalone UpdateBefore id=20 (must emit id=20 with _is_deleted=1)
+        let rb = RecordBatch::try_new(schema, vec![
+            Arc::new(Int64Array::from(vec![1, 2, 10, 10, 20])),
+            Arc::new(StringViewArray::from(vec!["old_1", "new_2", "old_10", "new_10", "orphan_20"])),
+        ]).unwrap();
+        let cb = ChangelogBatch::from_deltaring(
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 5, 0, 1, 5), rb, None, Some(ScalarBuffer::from(vec![-1, 1, -1, 1, -1]))).unwrap(),
+        ).with_row_kinds(ScalarBuffer::from(vec![
+            RowKind::UpdateBefore as u8,
+            RowKind::UpdateAfter as u8,
+            RowKind::UpdateBefore as u8,
+            RowKind::UpdateAfter as u8,
+            RowKind::UpdateBefore as u8,
+        ]));
+
+        sink.begin_epoch("pk_upd_5", 5, WriteMode::Upsert).unwrap();
+        let staged_rows = sink.write_op(SinkWriteOp::OrderedChangelog(&cb)).unwrap();
+        assert_eq!(staged_rows, 4, "must keep PK-change UB+UA, same-PK UA, and standalone UB");
+        let out = &sink.staged_batches[0];
+        let ids = out.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        let names = out.column_by_name("name").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        let vers = out.column_by_name("_version").unwrap().as_any().downcast_ref::<UInt64Array>().unwrap();
+        let dels = out.column_by_name("_is_deleted").unwrap().as_any().downcast_ref::<UInt8Array>().unwrap();
+        assert_eq!(ids.values().as_ref(), &[1, 2, 10, 20]);
+        assert_eq!((names.value(0), names.value(1), names.value(2), names.value(3)), ("old_1", "new_2", "new_10", "orphan_20"));
+        assert_eq!(dels.values().as_ref(), &[1, 0, 0, 1]);
+        assert!(vers.value(0) < vers.value(1) && vers.value(1) < vers.value(2) && vers.value(2) < vers.value(3));
+    }
+
+    #[test]
+    fn write_op_rejects_partial_upsert_mask_and_mergetree_mutations() {
+        let mut mt_sink = make_sink("http://127.0.0.1:1".into());
+        let rb = make_batch(1, 2);
+        mt_sink.begin_epoch("mt_guard", 1, WriteMode::Append).unwrap();
+        assert!(mt_sink.write_op(SinkWriteOp::DeleteByKey(&rb)).is_err(), "MergeTree must reject DeleteByKey");
+        assert!(mt_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: None }).is_err(), "MergeTree must reject Upsert");
+        let cb = ChangelogBatch::from_deltaring(
+            deltaring_core::DeltaBatch::try_new(
+                deltaring_core::FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 2), rb.clone(), None, None,
+            ).unwrap(),
+        );
+        assert!(mt_sink.write_op(SinkWriteOp::OrderedChangelog(&cb)).is_err(), "MergeTree must reject OrderedChangelog");
+        assert_eq!(mt_sink.write_op(SinkWriteOp::Append(&rb)).unwrap(), 2, "MergeTree must still accept Append");
+
+        let client = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec!["http://127.0.0.1:1".into()], "default")).unwrap();
+        let mut rep_sink = ClickHouseSink::new(
+            client,
+            TableId::new("analytics", "events"),
+            vec!["id".into()],
+            ClickHouseEngine::ReplacingMergeTree {
+                version_column: "_version".into(),
+                is_deleted_column: "_is_deleted".into(),
+            },
+        );
+        rep_sink.begin_epoch("rep_mask", 2, WriteMode::Upsert).unwrap();
+        assert!(
+            rep_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: Some(&[true, false]) }).is_err(),
+            "ReplacingMergeTree must reject partial changed_cols_mask"
+        );
+        assert!(
+            rep_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: Some(&[true]) }).is_err(),
+            "ReplacingMergeTree must reject mismatched mask length"
+        );
+        assert_eq!(
+            rep_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: Some(&[true, true]) }).unwrap(),
+            2,
+            "all-true mask is a full-row upsert and must succeed"
+        );
     }
 }

@@ -33,6 +33,25 @@ pub(crate) fn staging_table_name(txn_label: &str) -> String {
     format!("_DELTARING_STG_{}", sanitize_stage_token(txn_label))
 }
 
+/// Builds transient staging table fields: preserves PK nullability, relaxes all non-PK columns to
+/// `nullable = true` (required when `DeleteByKey` omits non-PK columns), and appends `_dr_op`/`_dr_seq`.
+pub(crate) fn build_staging_fields(data_fields: &[Arc<Field>], pk_pos: &[usize]) -> Vec<Arc<Field>> {
+    let mut stg_fields: Vec<Arc<Field>> = data_fields
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            if pk_pos.contains(&idx) || f.is_nullable() {
+                Arc::clone(f)
+            } else {
+                Arc::new(Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone()))
+            }
+        })
+        .collect();
+    stg_fields.push(Arc::new(Field::new(SF_STAGING_OP_COLUMN, DataType::Int8, false)));
+    stg_fields.push(Arc::new(Field::new(SF_STAGING_SEQ_COLUMN, DataType::Int64, false)));
+    stg_fields
+}
+
 pub(crate) fn count_staged_rows(staged: &[StagedOp]) -> u64 {
     staged.iter().map(|s| s.signs.as_ref().map_or(s.batch.num_rows(), |v| v.iter().filter(|&&x| x != 0).count()) as u64).sum()
 }
@@ -205,8 +224,11 @@ pub(crate) fn upload_parquet_parallel(
     if let Err(e) = res {
         let mut cleanup: BTreeSet<String> = keys.into_iter().collect();
         cleanup.extend(attempted.into_inner().unwrap_or_else(|e| e.into_inner()));
-        if let Ok(listed) = s3.list_prefix(stage_prefix) {
-            cleanup.extend(listed.into_iter().map(|m| m.key));
+        let scoped_pfx = format!("{}/", stage_prefix.trim_matches('/'));
+        if scoped_pfx.len() > 1 {
+            if let Ok(listed) = s3.list_prefix(stage_prefix) {
+                cleanup.extend(listed.into_iter().map(|m| m.key).filter(|k| k.starts_with(&scoped_pfx)));
+            }
         }
         for k in cleanup {
             let _ = s3.delete(&k);

@@ -5,7 +5,7 @@ use deltaring_connector::{CdcEvent, TableId};
 use super::binlog::{DecodedBinlogOutcome, MysqlBinlogDecoder};
 use super::binlog_row::decode_rows_event_v2;
 use super::binlog_sql::{classify_binlog_query_sql, BinlogSqlAction};
-use super::binlog_xa::XaStager;
+use super::binlog_xa::{decode_xa_prepare_event_body, XaStager};
 use super::wire::MysqlError;
 
 impl MysqlBinlogDecoder {
@@ -53,13 +53,13 @@ impl MysqlBinlogDecoder {
                 Ok(DecodedBinlogOutcome::None)
             }
             BinlogSqlAction::XaEnd(xkey) => {
-                self.xa.end_or_prepare(&xkey);
+                self.xa.end(&xkey);
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }
             BinlogSqlAction::XaPrepare(xkey) => {
                 self.commit_pending_gtid();
-                self.xa.end_or_prepare(&xkey);
+                self.xa.mark_prepared(Some(&xkey));
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }
@@ -122,6 +122,38 @@ impl MysqlBinlogDecoder {
                 if self.current_xid.is_none() && !self.xa.is_active() {
                     self.commit_pending_gtid();
                 }
+                self.seal_committed_cursor();
+                Ok(DecodedBinlogOutcome::None)
+            }
+        }
+    }
+
+    pub(super) fn handle_xa_prepare_event(
+        &mut self,
+        body: &[u8],
+        ts_sec: i64,
+    ) -> Result<DecodedBinlogOutcome, MysqlError> {
+        self.commit_pending_gtid();
+        match decode_xa_prepare_event_body(body) {
+            Some((true, xkey)) => {
+                let ops = self.xa.take_staged(&xkey);
+                self.seal_committed_cursor();
+                let cur_after = self.cursor.to_opaque();
+                XaStager::emit_committed(
+                    ops, &mut self.synthetic_xid, cur_after, ts_sec * 1_000, &mut self.ready_queue,
+                );
+                Ok(match self.ready_queue.pop_front() {
+                    Some(ev) => DecodedBinlogOutcome::Event(Box::new(ev)),
+                    None => DecodedBinlogOutcome::None,
+                })
+            }
+            Some((false, xkey)) => {
+                self.xa.mark_prepared(Some(&xkey));
+                self.seal_committed_cursor();
+                Ok(DecodedBinlogOutcome::None)
+            }
+            None => {
+                self.xa.mark_prepared(None);
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }

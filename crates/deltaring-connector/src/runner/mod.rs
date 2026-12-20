@@ -1,6 +1,7 @@
 //! Unified End-to-End Heterogeneous Sync Orchestration (`deltaring-connector::runner`).
 
 mod backfill_bg;
+mod c2_guard;
 pub mod checkpoint_gc;
 mod checkpoint_store;
 mod coercion;
@@ -21,6 +22,7 @@ mod partial_fold;
 mod pipeline_prepare;
 mod pipeline_runner;
 mod reconcile;
+mod reconcile_fp_sync;
 mod reconcile_repair;
 mod recover;
 pub mod resource_guard;
@@ -44,6 +46,10 @@ mod voq_ops;
 mod voq_parallel;
 
 pub use backfill_bg::{BackgroundBackfillManager, BackfillMsg};
+pub use c2_guard::{
+    enforce_job_new_column_guard_on_ckpt, enforce_job_new_column_guard_readonly,
+    enforce_job_new_column_guard_with_store, read_persisted_baselines_readonly,
+};
 pub use checkpoint_gc::{AsyncCheckpointReaper, SyncManifestRetention};
 pub use checkpoint_store::{
     FsSyncCheckpointStore, MemorySyncCheckpointStore, PersistedSyncCheckpoint, SyncCheckpointStore,

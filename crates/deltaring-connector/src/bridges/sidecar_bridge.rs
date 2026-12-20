@@ -288,25 +288,25 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
                 let mut cb = ChangelogBatch::from_deltaring(qb);
                 if let Some(rk) = row_kinds { cb = cb.with_row_kinds(ScalarBuffer::from(rk)); }
                 if let Some(m) = changed_cols_mask { cb = cb.with_changed_cols(m); }
-                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else { self.committed_cdc_cursor = Some(cursor.clone()); }
+                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else if self.open_cdc_xids.is_empty() { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::Data { xid, table, cursor, batch: cb })
             }
             SidecarCdcWire::Commit { xid, cursor, ts_ms } => {
                 self.open_cdc_xids.remove(&xid);
-                self.committed_cdc_cursor = Some(cursor.clone());
+                if self.open_cdc_xids.is_empty() { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::Commit { xid, cursor, commit_ts_ms: ts_ms })
             }
             SidecarCdcWire::Abort { xid, cursor } => {
                 self.open_cdc_xids.remove(&xid);
-                if let Some(c) = cursor { self.committed_cdc_cursor = Some(c); }
+                if self.open_cdc_xids.is_empty() { if let Some(c) = cursor { self.committed_cdc_cursor = Some(c); } }
                 Some(CdcEvent::Abort { xid })
             }
             SidecarCdcWire::Truncate { xid, tables, cursor } => {
-                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else { self.committed_cdc_cursor = Some(cursor.clone()); }
+                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else if self.open_cdc_xids.is_empty() { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::Truncate { xid, tables, cursor })
             }
             SidecarCdcWire::SchemaChanged { xid, table, spec, cursor } => {
-                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else { self.committed_cdc_cursor = Some(cursor.clone()); }
+                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else if self.open_cdc_xids.is_empty() { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::SchemaChanged { xid, table, new_spec: spec.to_spec(), cursor })
             }
         })

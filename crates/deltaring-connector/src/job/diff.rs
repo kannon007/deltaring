@@ -131,18 +131,17 @@ pub fn diff_job_specs(old: &JobSpec, new: &JobSpec) -> Result<JobDiffReport, Con
         });
     }
     if old.transform != new.transform {
-        let only_wasm_path = match (&old.transform, &new.transform) {
-            (Some(a), Some(b)) => a.table == b.table && a.sql == b.sql && a.topology_pb == b.topology_pb
-                && a.wasm.is_some() && b.wasm.is_some(),
-            _ => false,
-        };
+        let only_wasm = matches!(
+            (&old.transform, &new.transform),
+            (Some(a), Some(b)) if crate::job::config_m2::transform_only_wasm_changed(a, b)
+        );
         changes.push(DiffEntry {
             field: "transform".into(),
-            impact: if only_wasm_path { DiffImpact::ReloadSafe } else { DiffImpact::RestartRequired },
-            detail: if only_wasm_path {
+            impact: if only_wasm { DiffImpact::ReloadSafe } else { DiffImpact::RestartRequired },
+            detail: if only_wasm {
                 "wasm module/limits changed (SIGHUP hot-reload safe)".into()
             } else {
-                "transform SQL/topology/target changed".into()
+                "transform SQL/topology/privacy/callout/join/target changed".into()
             },
         });
     }

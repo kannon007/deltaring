@@ -2,16 +2,19 @@
 
 use arrow_array::{
     Array, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, RecordBatch, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Int8Array, RecordBatch, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
 use arrow_buffer::BooleanBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
-use arrow_schema::Field;
+use arrow_schema::{DataType, Field};
 use deltaring_connector::{extract_logical_type, ConnectorError, LogicalType, OVERFLOW_JSON_COLUMN};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 
 use super::doc_normalizer::{canonical_id_to_json_value, extract_canonical_id};
+use super::ext_codec::is_mongo_oid_field;
 
 pub const OVERFLOW_UNSET_SENTINEL: &str = "$deltaring_unset";
 pub const OVERFLOW_PARTIAL_SENTINEL: &str = "$deltaring_partial";
@@ -39,9 +42,17 @@ fn float_to_extjson(v: f64) -> Value {
     }
 }
 
+fn timestamp_ms_to_extjson(ms: i64) -> Value {
+    let mut inner = Map::with_capacity(1);
+    inner.insert("$numberLong".into(), Value::String(ms.to_string()));
+    let mut outer = Map::with_capacity(1);
+    outer.insert("$date".into(), Value::Object(inner));
+    Value::Object(outer)
+}
+
 fn cell_to_json_value(
     col: &dyn Array,
-    fmt: &ArrayFormatter<'_>,
+    fmt: Option<&ArrayFormatter<'_>>,
     field: &Field,
     row: usize,
 ) -> Result<Value, ConnectorError> {
@@ -81,10 +92,40 @@ fn cell_to_json_value(
     if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
         return Ok(float_to_extjson(a.value(row)));
     }
-    let s = fmt.value(row).try_to_string().map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    if let Some(a) = col.as_any().downcast_ref::<TimestampMillisecondArray>() {
+        return Ok(timestamp_ms_to_extjson(a.value(row)));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<TimestampSecondArray>() {
+        let ms = a.value(row).checked_mul(1_000)
+            .ok_or_else(|| ConnectorError::Protocol("TimestampSecond overflow converting to millis".into()))?;
+        return Ok(timestamp_ms_to_extjson(ms));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<TimestampMicrosecondArray>() {
+        return Ok(timestamp_ms_to_extjson(a.value(row).div_euclid(1_000)));
+    }
+    if let Some(a) = col.as_any().downcast_ref::<TimestampNanosecondArray>() {
+        return Ok(timestamp_ms_to_extjson(a.value(row).div_euclid(1_000_000)));
+    }
+    let s = fmt
+        .ok_or_else(|| ConnectorError::Protocol(format!("missing formatter for column '{}'", field.name())))?
+        .value(row)
+        .try_to_string()
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
     if extract_logical_type(field) == Some(LogicalType::Json) {
         return serde_json::from_str::<Value>(&s)
             .map_err(|e| ConnectorError::Protocol(format!("invalid JSON column '{}': {e}", field.name())));
+    }
+    if matches!(field.data_type(), DataType::Decimal128(_, _))
+        || extract_logical_type(field) == Some(LogicalType::DecimalVar)
+    {
+        let mut m = Map::with_capacity(1);
+        m.insert("$numberDecimal".into(), Value::String(s));
+        return Ok(Value::Object(m));
+    }
+    if is_mongo_oid_field(field) {
+        let mut m = Map::with_capacity(1);
+        m.insert("$oid".into(), Value::String(s));
+        return Ok(Value::Object(m));
     }
     Ok(Value::String(s))
 }
@@ -137,10 +178,26 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
         }
     }
     let opts = FormatOptions::default();
-    let fmts: Vec<ArrayFormatter<'_>> = batch
+    let fmts: Vec<Option<ArrayFormatter<'_>>> = batch
         .columns()
         .iter()
-        .map(|c| ArrayFormatter::try_new(c.as_ref(), &opts).map_err(|e| ConnectorError::Protocol(e.to_string())))
+        .map(|c| match c.data_type() {
+            DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Timestamp(_, _) => Ok(None),
+            _ => ArrayFormatter::try_new(c.as_ref(), &opts)
+                .map(Some)
+                .map_err(|e| ConnectorError::Protocol(e.to_string())),
+        })
         .collect::<Result<_, _>>()?;
 
     let is_raw = native_id_pk && schema.fields().len() == 2 && schema.field(1).name() == "_doc";
@@ -156,7 +213,7 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
             if batch.column(idx).is_null(r) {
                 return Err(ConnectorError::InvalidInput("MongoDB bulkWrite requires non-null `_id`".into()));
             }
-            let raw_cell = cell_to_json_value(batch.column(idx).as_ref(), &fmts[idx], schema.field(idx), r)?;
+            let raw_cell = cell_to_json_value(batch.column(idx).as_ref(), fmts[idx].as_ref(), schema.field(idx), r)?;
             match raw_cell {
                 Value::String(s) => {
                     let typed = canonical_id_to_json_value(&s)?;
@@ -174,7 +231,7 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
             if batch.column(idx).is_null(r) {
                 return Err(ConnectorError::InvalidInput("MongoDB bulkWrite requires non-null primary key".into()));
             }
-            let v = cell_to_json_value(batch.column(idx).as_ref(), &fmts[idx], schema.field(idx), r)?;
+            let v = cell_to_json_value(batch.column(idx).as_ref(), fmts[idx].as_ref(), schema.field(idx), r)?;
             let cid = extract_canonical_id(&v)
                 .ok_or_else(|| ConnectorError::InvalidInput("invalid synthesized MongoDB `_id`".into()))?;
             let typed = canonical_id_to_json_value(&cid)?;
@@ -186,7 +243,7 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
                     return Err(ConnectorError::InvalidInput("MongoDB composite PK cannot contain NULL".into()));
                 }
                 let f = schema.field(idx);
-                pk_obj.insert(f.name().clone(), cell_to_json_value(batch.column(idx).as_ref(), &fmts[idx], f, r)?);
+                pk_obj.insert(f.name().clone(), cell_to_json_value(batch.column(idx).as_ref(), fmts[idx].as_ref(), f, r)?);
             }
             let obj_val = Value::Object(pk_obj);
             let cid = extract_canonical_id(&obj_val)
@@ -200,7 +257,12 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
             continue;
         }
         if is_raw {
-            let doc_str = fmts[1].value(r).try_to_string().map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            let doc_str = fmts[1]
+                .as_ref()
+                .ok_or_else(|| ConnectorError::Protocol("RawDocument `_doc` column must be string".into()))?
+                .value(r)
+                .try_to_string()
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
             let mut map = match serde_json::from_str::<Value>(&doc_str) {
                 Ok(Value::Object(m)) => m,
                 _ => return Err(ConnectorError::Protocol("RawDocument `_doc` must be a JSON object".into())),
@@ -223,7 +285,12 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
             let col = batch.column(c_idx);
             if f.name() == OVERFLOW_JSON_COLUMN {
                 if !col.is_null(r) {
-                    let s = fmts[c_idx].value(r).try_to_string().map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+                    let s = fmts[c_idx]
+                        .as_ref()
+                        .ok_or_else(|| ConnectorError::Protocol("`_overflow_json` column must be string".into()))?
+                        .value(r)
+                        .try_to_string()
+                        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
                     match serde_json::from_str::<Value>(&s) {
                         Ok(Value::Object(ov)) => {
                             for (k, v) in ov {
@@ -255,7 +322,7 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
                 }
                 continue;
             }
-            fields.insert(f.name().clone(), cell_to_json_value(col.as_ref(), &fmts[c_idx], f, r)?);
+            fields.insert(f.name().clone(), cell_to_json_value(col.as_ref(), fmts[c_idx].as_ref(), f, r)?);
         }
 
         for uk in &unset_fields {
@@ -310,5 +377,41 @@ mod tests {
         let MongoBulkOp::ReplaceOne { doc: d1, .. } = &ops[1] else { panic!("expected ReplaceOne") };
         assert_eq!(d1["f32"], serde_json::json!({"$numberDouble": "-Infinity"}));
         assert_eq!(d1["f64"], serde_json::json!(2.5));
+    }
+
+    #[test]
+    fn encodes_timestamp_decimal128_decimal_var_and_oid_as_canonical_extjson() {
+        use crate::mongodb::ext_codec::{with_mongo_ext_type, MONGO_EXT_OID};
+        use arrow_array::Decimal128Array;
+        use arrow_schema::TimeUnit;
+        use deltaring_connector::with_logical_type;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, false),
+            Field::new("ts_ms", DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))), true),
+            Field::new("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+            Field::new("dec128", DataType::Decimal128(10, 2), true),
+            with_logical_type(Field::new("dec_var", DataType::Utf8View, true), LogicalType::DecimalVar),
+            with_mongo_ext_type(Field::new("ref_oid", DataType::Utf8View, true), MONGO_EXT_OID),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(vec!["doc_1"])),
+                Arc::new(TimestampMillisecondArray::from(vec![Some(1_700_000_000_123)]).with_timezone("UTC")),
+                Arc::new(TimestampMicrosecondArray::from(vec![Some(-500_000)])),
+                Arc::new(Decimal128Array::from(vec![Some(-12345)]).with_precision_and_scale(10, 2).unwrap()),
+                Arc::new(StringViewArray::from(vec![Some("99999999999999999999.125")])),
+                Arc::new(StringViewArray::from(vec![Some("65f0000000000000000000ab")])),
+            ],
+        )
+        .unwrap();
+        let ops = batch_to_mongo_bulk_ops_multi(&rb, &["_id".into()], false, None).unwrap();
+        let MongoBulkOp::ReplaceOne { doc, .. } = &ops[0] else { panic!("expected ReplaceOne") };
+        assert_eq!(doc["ts_ms"], serde_json::json!({"$date": {"$numberLong": "1700000000123"}}));
+        assert_eq!(doc["ts_us"], serde_json::json!({"$date": {"$numberLong": "-500"}}));
+        assert_eq!(doc["dec128"], serde_json::json!({"$numberDecimal": "-123.45"}));
+        assert_eq!(doc["dec_var"], serde_json::json!({"$numberDecimal": "99999999999999999999.125"}));
+        assert_eq!(doc["ref_oid"], serde_json::json!({"$oid": "65f0000000000000000000ab"}));
     }
 }

@@ -170,7 +170,7 @@ impl MysqlBinlogDecoder {
         self.pending_gtid = None;
         self.active_payload = None;
         self.table_maps.clear();
-        self.xa.clear_active();
+        self.xa.on_transport_disconnect();
         if let Some(xid) = self.current_xid.take() {
             self.ready_queue.push_back(CdcEvent::Abort { xid });
         }
@@ -347,7 +347,7 @@ impl MysqlBinlogDecoder {
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }
-            38 => { self.commit_pending_gtid(); self.xa.clear_active(); self.seal_committed_cursor(); Ok(DecodedBinlogOutcome::None) }
+            38 => self.handle_xa_prepare_event(body, ts_sec),
             40 => {
                 // MySQL 8.0 Transaction_payload_event (Zstd): open lazy 1-event-at-a-time stream!
                 self.active_payload = Some(StreamingPayloadEventReader::open(body, next_pos)?);
@@ -390,7 +390,7 @@ impl MysqlBinlogDecoder {
                     Ok(DecodedBinlogOutcome::None)
                 }
             }
-            30..=32 => self.handle_rows_event(event_type, body),
+            23..=25 | 30..=32 => self.handle_rows_event(event_type, body),
             _ => Ok(DecodedBinlogOutcome::None),
         }
     }

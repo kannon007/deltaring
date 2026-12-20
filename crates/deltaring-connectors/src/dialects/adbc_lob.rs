@@ -16,6 +16,42 @@ use deltaring_core::{DeltaBatch, DlqEntry, DlqErrorCode, LazyDlqBuilder};
 use super::adbc_exec::AdbcSessionDialectKind;
 use super::{validate_mssql_ident, validate_oracle_ident};
 
+/// Safe Oracle SQL `DBMS_LOB.SUBSTR` CLOB chunk size in UCS-2/UTF-16 code units
+/// (`<= 1,000` units guarantees `<= 3,000` UTF-8 bytes in `AL32UTF8`, strictly below Oracle
+/// `MAX_STRING_SIZE = STANDARD` 4,000-byte `VARCHAR2` cap, preventing `ORA-06502`).
+pub const ORACLE_SAFE_CLOB_CHUNK_UNITS: usize = 1_000;
+/// Safe Oracle SQL `DBMS_LOB.SUBSTR` BLOB chunk size in raw bytes
+/// (`<= 2,000` bytes strictly within Oracle SQL `RAW` return cap, preventing `ORA-06502`).
+pub const ORACLE_SAFE_BLOB_CHUNK_BYTES: usize = 2_000;
+
+/// Column storage kind controlling chunked ADBC LOB SQL and post-reassembly decoding.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum AdbcLobKind {
+    /// Dialect default (`DBMS_LOB.SUBSTR` for Oracle; `CAST([col] AS VARBINARY(MAX))` for MSSQL).
+    Default,
+    /// Raw binary LOB (`BLOB` / `VARBINARY(MAX)`): reassembled verbatim without text decoding.
+    Binary,
+    /// MSSQL text LOB (`NVARCHAR(MAX)` / `VARCHAR(MAX)` / `NTEXT` / `TEXT` / `XML`):
+    /// converted to `NVARCHAR(MAX)` -> `VARBINARY(MAX)`, sliced by raw byte offset, and decoded
+    /// from UTF-16LE to UTF-8 once after full reassembly (immune to surrogate splits & collations).
+    MssqlTextUtf16Le,
+}
+
+/// Decodes a reassembled little-endian UTF-16 byte buffer (MSSQL `NVARCHAR(MAX)` `VARBINARY`)
+/// into a UTF-8 [`String`], rejecting odd byte lengths or unpaired surrogates.
+pub fn decode_utf16le_bytes(raw: &[u8]) -> Result<String, ConnectorError> {
+    let (pairs, rem) = raw.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(ConnectorError::Protocol(format!(
+            "odd byte count ({}) in UTF-16LE LOB payload",
+            raw.len()
+        )));
+    }
+    let units: Vec<u16> = pairs.iter().map(|&c| u16::from_le_bytes(c)).collect();
+    String::from_utf16(&units)
+        .map_err(|e| ConnectorError::Protocol(format!("invalid UTF-16LE LOB payload: {e}")))
+}
+
 /// Result of checking LOB cell byte lengths on an Arrow [`RecordBatch`].
 pub struct LobGuardedBatch {
     pub batch: RecordBatch,
@@ -31,6 +67,17 @@ pub fn build_lob_chunk_sql_parameterized(
     lob_col: &str,
     pk_cols: &[String],
 ) -> Result<String, ConnectorError> {
+    build_lob_chunk_sql_for_kind(dialect, table, lob_col, pk_cols, AdbcLobKind::Default)
+}
+
+/// Builds a parameterized chunked LOB slice query tailored to [`AdbcLobKind`].
+pub fn build_lob_chunk_sql_for_kind(
+    dialect: AdbcSessionDialectKind,
+    table: &TableId,
+    lob_col: &str,
+    pk_cols: &[String],
+    kind: AdbcLobKind,
+) -> Result<String, ConnectorError> {
     if pk_cols.is_empty() {
         return Err(ConnectorError::InvalidInput("build_lob_chunk_sql_parameterized requires non-empty pk_cols".into()));
     }
@@ -44,7 +91,21 @@ pub fn build_lob_chunk_sql_parameterized(
                 .collect::<Result<_, _>>()?;
             Ok(format!("SELECT DBMS_LOB.SUBSTR({col}, :lob_len, :lob_off) FROM {ns}.{tbl} WHERE {}", conds.join(" AND ")))
         }
-        AdbcSessionDialectKind::Mssql | AdbcSessionDialectKind::Generic => {
+        AdbcSessionDialectKind::Mssql => {
+            let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
+            let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
+            let col = format!("[{}]", validate_mssql_ident(lob_col)?);
+            let conds: Vec<String> = pk_cols.iter().enumerate()
+                .map(|(i, pk)| validate_mssql_ident(pk).map(|q| format!("[{q}] = @pk{i}")))
+                .collect::<Result<_, _>>()?;
+            let bin_expr = if kind == AdbcLobKind::MssqlTextUtf16Le {
+                format!("CAST(CAST({col} AS NVARCHAR(MAX)) AS VARBINARY(MAX))")
+            } else {
+                format!("CAST({col} AS VARBINARY(MAX))")
+            };
+            Ok(format!("SELECT SUBSTRING({bin_expr}, @lob_off, @lob_len) FROM {ns}.{tbl} WHERE {}", conds.join(" AND ")))
+        }
+        AdbcSessionDialectKind::Generic => {
             let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
             let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
             let col = format!("[{}]", validate_mssql_ident(lob_col)?);
@@ -100,6 +161,7 @@ pub fn build_lob_chunk_sql(
     }
     match dialect {
         AdbcSessionDialectKind::Oracle => {
+            let safe_len = chunk_bytes.min(ORACLE_SAFE_CLOB_CHUNK_UNITS);
             let ns = format!("\"{}\"", validate_oracle_ident(&table.namespace)?);
             let tbl = format!("\"{}\"", validate_oracle_ident(&table.name)?);
             let col = format!("\"{}\"", validate_oracle_ident(lob_col)?);
@@ -109,11 +171,25 @@ pub fn build_lob_chunk_sql(
                 .map(|(i, pk)| validate_oracle_ident(pk).map(|q| format!("\"{q}\" = :pk{i}")))
                 .collect::<Result<_, _>>()?;
             Ok(format!(
-                "SELECT DBMS_LOB.SUBSTR({col}, {chunk_bytes}, {offset_1based}) FROM {ns}.{tbl} WHERE {}",
+                "SELECT DBMS_LOB.SUBSTR({col}, {safe_len}, {offset_1based}) FROM {ns}.{tbl} WHERE {}",
                 conds.join(" AND ")
             ))
         }
-        AdbcSessionDialectKind::Mssql | AdbcSessionDialectKind::Generic => {
+        AdbcSessionDialectKind::Mssql => {
+            let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
+            let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
+            let col = format!("[{}]", validate_mssql_ident(lob_col)?);
+            let conds: Vec<String> = pk_cols
+                .iter()
+                .enumerate()
+                .map(|(i, pk)| validate_mssql_ident(pk).map(|q| format!("[{q}] = @pk{i}")))
+                .collect::<Result<_, _>>()?;
+            Ok(format!(
+                "SELECT SUBSTRING(CAST({col} AS VARBINARY(MAX)), {offset_1based}, {chunk_bytes}) FROM {ns}.{tbl} WHERE {}",
+                conds.join(" AND ")
+            ))
+        }
+        AdbcSessionDialectKind::Generic => {
             let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
             let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
             let col = format!("[{}]", validate_mssql_ident(lob_col)?);
@@ -191,26 +267,40 @@ pub fn guard_delta_batch_lobs(qb: DeltaBatch, max_lob_bytes: usize) -> Result<De
     Ok(out)
 }
 
-/// Extracts the first LOB chunk bytes together with the SQL offset unit advance:
-/// characters (Oracle) / UTF-16 code units (MSSQL) for CLOB strings, or raw byte length for BLOBs.
+fn extract_string_lob_chunk(dialect: AdbcSessionDialectKind, s: &str) -> (Vec<u8>, usize, bool) {
+    match dialect {
+        // Oracle AL32UTF8/AL16UTF16 CLOB offsets count UCS-2/UTF-16 code units. If a boundary
+        // splits a surrogate pair and the driver substitutes trailing U+FFFD, step back 1 unit
+        // so the next chunk starts at the high surrogate and reads the full pair cleanly.
+        AdbcSessionDialectKind::Oracle => {
+            if s.ends_with('\u{FFFD}') && s.len() > '\u{FFFD}'.len_utf8() {
+                let trimmed = &s[..s.len() - '\u{FFFD}'.len_utf8()];
+                return (trimmed.as_bytes().to_vec(), trimmed.encode_utf16().count(), false);
+            }
+            (s.as_bytes().to_vec(), s.encode_utf16().count(), false)
+        }
+        AdbcSessionDialectKind::Mssql => (s.as_bytes().to_vec(), s.len(), false),
+        AdbcSessionDialectKind::Generic => (s.as_bytes().to_vec(), s.chars().count(), false),
+    }
+}
+
+/// Extracts the first LOB chunk bytes together with `(sql_unit_advance, is_binary)`:
+/// UTF-16 code units (Oracle CLOB), raw byte length (BLOB / MSSQL `VARBINARY(MAX)`),
+/// or Unicode scalar count (Generic CLOB).
 pub(crate) fn extract_first_lob_chunk(
     dialect: AdbcSessionDialectKind,
     batches: &[RecordBatch],
-) -> Result<Option<(Vec<u8>, usize)>, ConnectorError> {
+) -> Result<Option<(Vec<u8>, usize, bool)>, ConnectorError> {
     let Some(b) = batches.iter().find(|b| b.num_rows() > 0 && b.num_columns() > 0) else { return Ok(None); };
     let col = b.column(0);
     if col.is_null(0) { return Ok(None); }
-    let clob_units = |s: &str| match dialect {
-        AdbcSessionDialectKind::Mssql => s.encode_utf16().count(),
-        _ => s.chars().count(),
-    };
-    let res: Option<(Vec<u8>, usize)> = match col.data_type() {
-        DataType::Utf8 => col.as_any().downcast_ref::<StringArray>().map(|a| { let s = a.value(0); (s.as_bytes().to_vec(), clob_units(s)) }),
-        DataType::LargeUtf8 => col.as_any().downcast_ref::<LargeStringArray>().map(|a| { let s = a.value(0); (s.as_bytes().to_vec(), clob_units(s)) }),
-        DataType::Utf8View => col.as_any().downcast_ref::<StringViewArray>().map(|a| { let s = a.value(0); (s.as_bytes().to_vec(), clob_units(s)) }),
-        DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len()) }),
-        DataType::LargeBinary => col.as_any().downcast_ref::<LargeBinaryArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len()) }),
-        DataType::BinaryView => col.as_any().downcast_ref::<BinaryViewArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len()) }),
+    let res: Option<(Vec<u8>, usize, bool)> = match col.data_type() {
+        DataType::Utf8 => col.as_any().downcast_ref::<StringArray>().map(|a| extract_string_lob_chunk(dialect, a.value(0))),
+        DataType::LargeUtf8 => col.as_any().downcast_ref::<LargeStringArray>().map(|a| extract_string_lob_chunk(dialect, a.value(0))),
+        DataType::Utf8View => col.as_any().downcast_ref::<StringViewArray>().map(|a| extract_string_lob_chunk(dialect, a.value(0))),
+        DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len(), true) }),
+        DataType::LargeBinary => col.as_any().downcast_ref::<LargeBinaryArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len(), true) }),
+        DataType::BinaryView => col.as_any().downcast_ref::<BinaryViewArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len(), true) }),
         other => return Err(ConnectorError::Protocol(format!("unexpected LOB chunk column type {other:?}"))),
     };
     Ok(Some(res.ok_or_else(|| ConnectorError::Protocol("failed to downcast LOB chunk column".into()))?))

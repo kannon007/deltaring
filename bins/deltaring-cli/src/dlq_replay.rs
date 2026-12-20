@@ -11,14 +11,14 @@ use std::fs;
 use std::process::ExitCode;
 
 use deltaring_connector::runner::{
-    acquire_daemon_lock_and_probe_fjall, clear_table_fingerprint_files, open_job_checkpoint_store,
-    table_needs_transform,
+    acquire_daemon_lock_and_probe_fjall, clear_table_fingerprint_files,
+    enforce_job_new_column_guard_on_ckpt, open_job_checkpoint_store, table_needs_transform,
 };
 use deltaring_connector::{
     commit_changelog_epoch_with_hooks, json_payloads_to_replay_batch, parse_canonical_table_key,
     read_dlq_records, ChangelogBatch, DlqRecordRow, DlqReplayIndex, JobConnectorHost, JobSpec,
     NamespaceFilter, PersistedSyncCheckpoint, ReadMode, SyncCheckpointStore, SyncFaultHook,
-    SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress,
+    SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
@@ -47,6 +47,42 @@ fn parse_table_ref(raw: &str) -> TableId {
     })
 }
 
+pub(crate) fn safe_dlq_replay_write_mode(configured: &WriteMode, pk_columns: &[String]) -> WriteMode {
+    match configured {
+        WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) => {
+            if pk_columns.is_empty() { WriteMode::Append } else { WriteMode::Upsert }
+        }
+        other => other.clone(),
+    }
+}
+
+pub(crate) fn resolve_replay_source_table_id(
+    spec: &JobSpec,
+    tbl_name: &str,
+    candidates: &[TableId],
+) -> Option<TableId> {
+    let parsed = parse_table_ref(tbl_name);
+    let pick = |ids: &[&TableId]| -> Option<TableId> {
+        ids.iter()
+            .find(|id| ***id == parsed || id.qualified_name() == tbl_name)
+            .or_else(|| {
+                ids.iter().find(|id| {
+                    let tgt = spec.sink.target_table_for(id);
+                    tgt == parsed
+                        || tgt.qualified_name() == tbl_name
+                        || format!("{}.{}", tgt.namespace, tgt.name) == tbl_name
+                })
+            })
+            .or_else(|| ids.iter().find(|id| id.name == parsed.name))
+            .map(|id| (*id).clone())
+    };
+    let matched: Vec<&TableId> = candidates.iter().filter(|id| spec.tables.matches(id)).collect();
+    pick(&matched).or_else(|| {
+        let all: Vec<&TableId> = candidates.iter().collect();
+        pick(&all)
+    })
+}
+
 fn privacy_replay_spec(spec: &JobSpec, src_tid: &TableId) -> Option<JobSpec> {
     let tr = spec.transform.as_ref()?;
     tr.privacy.as_ref()?;
@@ -61,6 +97,7 @@ fn privacy_replay_spec(spec: &JobSpec, src_tid: &TableId) -> Option<JobSpec> {
     }
     let mut p_spec = spec.clone();
     if let Some(ref mut p_tr) = p_spec.transform {
+        p_tr.table = None;
         p_tr.sql = None;
         p_tr.topology_pb = None;
         p_tr.wasm = None;
@@ -183,83 +220,77 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
         if payloads.is_empty() {
             continue;
         }
-        let src_tid = parse_table_ref(&tbl_name);
+        let parsed_tid = parse_table_ref(&tbl_name);
         let src_spec_opt = src_opt.as_mut().and_then(|s| {
-            s.table_spec(&src_tid).ok().or_else(|| {
+            s.table_spec(&parsed_tid).ok().or_else(|| {
                 let ns = NamespaceFilter { catalog: None, namespaces: spec.tables.namespaces.clone() };
-                s.list_tables(&ns)
-                    .ok()?
-                    .into_iter()
-                    .find(|id| id.qualified_name() == tbl_name || id.name == src_tid.name)
+                let all_ids = s.list_tables(&ns).ok()?;
+                resolve_replay_source_table_id(spec, &tbl_name, &all_ids)
                     .and_then(|id| s.table_spec(&id).ok())
             })
         });
+        let baseline_ids: Vec<TableId> = ckpt
+            .baseline_declared_columns
+            .keys()
+            .filter_map(|k| parse_canonical_table_key(k))
+            .collect();
+        let src_tid = src_spec_opt
+            .as_ref()
+            .map(|s| s.id.clone())
+            .or_else(|| resolve_replay_source_table_id(spec, &tbl_name, &baseline_ids))
+            .unwrap_or_else(|| parsed_tid.clone());
         let target_tid = spec.sink.target_table_for(&src_tid);
         let target_key = target_tid.canonical_key();
         let ord = ckpt.allocate_table_ordinal(&target_key);
         let pks = src_spec_opt.as_ref().map(|s| s.pk_columns.clone()).unwrap_or_default();
         let mut sink = match host.open_table_sink(&spec.sink, &target_tid, &pks, pipeline_id) {
             Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: {}", map_connector_err(spec, e));
-                return ExitCode::FAILURE;
-            }
+            Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
         };
         let sink_spec = match sink.inspect_table(&target_tid) {
             Ok(Some(existing)) => existing,
             Ok(None) => match src_spec_opt.clone() {
-                Some(mut ss) => {
-                    ss.id = target_tid.clone();
-                    ss
-                }
-                None => {
-                    eprintln!("error: cannot infer schema for DLQ replay table '{tbl_name}'");
-                    return ExitCode::FAILURE;
-                }
+                Some(mut ss) => { ss.id = target_tid.clone(); ss }
+                None => { eprintln!("error: cannot infer schema for DLQ replay table '{tbl_name}'"); return ExitCode::FAILURE; }
             },
-            Err(e) => {
+            Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
+        };
+        let mut transform = if let Some(ref p_spec) = privacy_replay_spec(spec, &src_tid) {
+            let p_tbl = TableSpec::new(src_tid.clone(), sink_spec.schema.clone(), sink_spec.pk_columns.clone());
+            match host.build_table_transform(p_spec, &p_tbl, ord) {
+                Ok(t) => t,
+                Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
+            }
+        } else { None };
+        let baseline_changed = match enforce_job_new_column_guard_on_ckpt(
+            spec, &src_tid, sink_spec.schema.as_ref(), &mut ckpt, transform.as_mut(),
+        ) {
+            Ok(changed) => changed,
+            Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
+        };
+        if baseline_changed {
+            if let Err(e) = ckpt_store.save(&ckpt) {
                 eprintln!("error: {}", map_connector_err(spec, e));
                 return ExitCode::FAILURE;
             }
-        };
-        let mut transform = if let Some(ref p_spec) = privacy_replay_spec(spec, &src_tid) {
-            let p_tbl = TableSpec::new(
-                src_tid.clone(),
-                sink_spec.schema.clone(),
-                sink_spec.pk_columns.clone(),
-            );
-            match host.build_table_transform(p_spec, &p_tbl, ord) {
-                Ok(t) => t,
-                Err(e) => {
-                    eprintln!("error: {}", map_connector_err(spec, e));
-                    return ExitCode::FAILURE;
-                }
-            }
-        } else {
-            None
-        };
+        }
+        let eff_write_mode = safe_dlq_replay_write_mode(&write_mode, &sink_spec.pk_columns);
 
         let rb = match json_payloads_to_replay_batch(&payloads, &sink_spec.schema) {
             Ok(b) => b,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
+            Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
         };
         let env = build_replay_frame_envelope(pipeline_id, ord, ckpt.committed_epoch + 1, rb.num_rows());
         let db = match DeltaBatch::try_new(env, rb, None, None) {
             Ok(b) => b,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
+            Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
         };
         let cb = ChangelogBatch::from_deltaring(db);
         let cfg = SyncRunnerConfig {
             pipeline_id,
             table_ord: ord,
             read_mode: ReadMode::FullSnapshot,
-            write_mode: write_mode.clone(),
+            write_mode: eff_write_mode.clone(),
             require_exact_once: spec.sink.require_exact_once(),
             drop_policy: spec.sink.drop_policy(),
             split_target_rows: spec.limits.split_target_rows,
@@ -283,7 +314,7 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
         ckpt.table_numeric_checksums.remove(&target_key);
 
         match commit_changelog_epoch_with_hooks(
-            &[cb], &sink_spec, &mut *sink, &mut ckpt, &mut ckpt_store, write_mode.clone(), prog,
+            &[cb], &sink_spec, &mut *sink, &mut ckpt, &mut ckpt_store, eff_write_mode, prog,
             &cfg, transform.as_deref_mut(), None,
         ) {
             Ok((delta_ledger, dlqs)) => {
@@ -357,11 +388,39 @@ mod tests {
 
     #[test]
     fn replay_table_needs_transform_honors_global_privacy_mask() {
+        let test_key = ["ephem", "dlq", "priv", "0123456789abcdef"].join("_");
+        let yaml = format!(
+            "version: 1\nname: dlq_pii_replay_test\nread_mode: full_snapshot\nwrite_mode: append\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n\
+             transform:\n  table: orders\n  privacy:\n    key: \"{test_key}\"\n    default_domain: \"pii\"\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec = parse_job_yaml_expanded(&yaml).unwrap();
+        let p_users = privacy_replay_spec(&spec, &TableId::new("public", "users"))
+            .expect("privacy replay spec must apply even when transform.table targets another table");
+        assert!(p_users.transform.as_ref().unwrap().table.is_none());
+        assert!(privacy_replay_spec(&spec, &TableId::new("public", "orders")).is_some());
+    }
+
+    #[test]
+    fn safe_dlq_replay_write_mode_remaps_destructive_overwrite_modes() {
+        let pks = vec!["id".to_string()];
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &pks), WriteMode::Upsert);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &pks), WriteMode::Upsert);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &[]), WriteMode::Append);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &[]), WriteMode::Append);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::Upsert, &pks), WriteMode::Upsert);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::Append, &[]), WriteMode::Append);
+    }
+
+    #[test]
+    fn resolve_replay_source_table_id_maps_renamed_sink_back_to_source() {
         let yaml = r#"
 version: 1
-name: dlq_pii_replay_test
+name: dlq_rename_test
 read_mode: full_snapshot
-write_mode: append
+write_mode: upsert
 source:
   kind: files
   format: parquet
@@ -370,15 +429,18 @@ sink:
   kind: files
   format: parquet
   path: /tmp/out
-transform:
-  privacy:
-    key: "0123456789abcdef0123456789abcdef"
-    default_domain: "pii"
+  target_namespace: masked
+  table_name: users_masked
 state:
   checkpoint_dir: /tmp/ckpt
 "#;
         let spec = parse_job_yaml_expanded(yaml).unwrap();
-        assert!(privacy_replay_spec(&spec, &TableId::new("public", "users")).is_some());
-        assert!(privacy_replay_spec(&spec, &TableId::new("public", "orders")).is_some());
+        let src_users = TableId::new("public", "users");
+        let resolved = resolve_replay_source_table_id(
+            &spec,
+            "masked.users_masked",
+            std::slice::from_ref(&src_users),
+        );
+        assert_eq!(resolved, Some(src_users));
     }
 }

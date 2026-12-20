@@ -1469,3 +1469,48 @@ fn cluster_xread_slot_grouping_read_split_moved_doctor_session_and_sink_correctn
     sink.write_op(SinkWriteOp::Upsert { batch: &rb_null_pk, changed_cols_mask: None }).unwrap();
     assert!(sink.prepare_epoch("ep_npk", 4).is_err(), "NULL key_template cell must fail");
 }
+
+#[test]
+fn cdc_xread_uses_clamped_block_ms_and_omits_block_when_zero() {
+    // 1) cfg.xread_block_ms (60_000) > poll_timeout (35ms): XREAD MUST send BLOCK 35 (not 60000!)
+    //    with zero socket timeouts or reconnect storms.
+    let srv1 = MockRedisServer::start(MockRedisState::new(), None);
+    let mut cfg1 = base_source_cfg(srv1.addr, RedisSourceMode::StreamCdc);
+    cfg1.streams = vec!["idle_stream".into()];
+    cfg1.xread_block_ms = 60_000;
+    cfg1.io_timeout_ms = 200;
+    let mut cdc1 = RedisSource::open_cdc_stream(&cfg1, 1, &[], None, Duration::from_millis(35)).unwrap();
+    assert!(cdc1.next_event().unwrap().is_none());
+    assert!(cdc1.next_event().unwrap().is_none());
+    {
+        let st = srv1.state.lock().unwrap();
+        let xreads: Vec<&Vec<String>> = st.commands_seen.iter().filter(|c| c[0].eq_ignore_ascii_case("XREAD")).collect();
+        assert_eq!(xreads.len(), 2);
+        for cmd in &xreads {
+            let b_pos = cmd.iter().position(|a| a.eq_ignore_ascii_case("BLOCK")).expect("BLOCK present");
+            assert_eq!(cmd[b_pos + 1], "35", "XREAD must pass clamped block_ms (35), got {cmd:?}");
+        }
+        let hellos = st.commands_seen.iter().filter(|c| c[0].eq_ignore_ascii_case("HELLO")).count();
+        assert_eq!(hellos, 1, "no reconnect storm on idle polls");
+    }
+
+    // 2) cfg.xread_block_ms == 0: MUST omit BLOCK clause completely (never send BLOCK 0 infinite block!)
+    let srv2 = MockRedisServer::start(MockRedisState::new(), None);
+    let mut cfg2 = base_source_cfg(srv2.addr, RedisSourceMode::StreamCdc);
+    cfg2.streams = vec!["nonblock_stream".into()];
+    cfg2.xread_block_ms = 0;
+    let mut cdc2 = RedisSource::open_cdc_stream(&cfg2, 1, &[], None, Duration::from_millis(50)).unwrap();
+    assert!(cdc2.next_event().unwrap().is_none());
+    assert!(cdc2.next_event().unwrap().is_none());
+    {
+        let st = srv2.state.lock().unwrap();
+        let xreads: Vec<&Vec<String>> = st.commands_seen.iter().filter(|c| c[0].eq_ignore_ascii_case("XREAD")).collect();
+        assert_eq!(xreads.len(), 2);
+        for cmd in &xreads {
+            assert!(!cmd.iter().any(|a| a.eq_ignore_ascii_case("BLOCK")),
+                "xread_block_ms == 0 must omit BLOCK clause (never BLOCK 0), got {cmd:?}");
+        }
+        let hellos = st.commands_seen.iter().filter(|c| c[0].eq_ignore_ascii_case("HELLO")).count();
+        assert_eq!(hellos, 1, "no reconnect storm when xread_block_ms == 0");
+    }
+}

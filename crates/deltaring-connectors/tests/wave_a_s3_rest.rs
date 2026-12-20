@@ -1297,6 +1297,27 @@ fn iceberg_rest_p0_3_and_p1_14_regressions() {
             let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
             let mut g = ms.lock().unwrap();
             let m = g.as_mut().expect("table exists");
+            if mode == 4 {
+                // Simulate 504 Gateway Timeout while server commit is STILL IN FLIGHT (ref unchanged!)
+                return MockResp::json(504, r#"{"error":"gateway timeout while commit in flight"}"#);
+            }
+            if mode == 5 {
+                // Simulate 504 Gateway Timeout after another writer advanced `main` past parent_sid!
+                let other_sid = m.current_snapshot_id.unwrap_or(100) + 777;
+                m.last_sequence_number += 1;
+                m.current_snapshot_id = Some(other_sid);
+                m.refs.insert("main".into(), IcebergSnapshotRef { snapshot_id: other_sid, ref_type: "branch".into() });
+                m.snapshots.push(IcebergSnapshot {
+                    snapshot_id: other_sid,
+                    parent_snapshot_id: m.snapshots.last().map(|s| s.snapshot_id),
+                    sequence_number: m.last_sequence_number,
+                    timestamp_ms: now_secs() * 1000,
+                    manifest_list: m.snapshots.last().map(|s| s.manifest_list.clone()).unwrap_or_default(),
+                    schema_id: m.current_schema_id,
+                    summary: BTreeMap::from([("operation".into(), "append".into()), ("deltaring.epoch_id".into(), "9999".into())]),
+                });
+                return MockResp::json(504, r#"{"error":"gateway timeout after concurrent writer committed"}"#);
+            }
             if mode == 3 {
                 // Concurrent writer adds column `concurrent_b` with field-id 3 before returning 409!
                 let mut flds = m.schemas.last().unwrap().fields.clone();
@@ -1378,7 +1399,8 @@ fn iceberg_rest_p0_3_and_p1_14_regressions() {
     );
 
     // (c) Restart abort_by_label in vended mode (fresh sink with backend == None!):
-    //     Uncommitted tok3 deleted; ALREADY-COMMITTED tok1 preserved!
+    //     While current_snapshot_id == tok3.base_snapshot_id, an in-flight commit could still succeed,
+    //     so restarted abort_by_label MUST preserve tok3's staged Parquet!
     sink.begin_epoch("ep3", 3, WriteMode::Append).unwrap();
     sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
     let tok3 = sink.prepare_epoch("ep3", 3).unwrap();
@@ -1386,13 +1408,31 @@ fn iceberg_rest_p0_3_and_p1_14_regressions() {
     let mut restarted_sink = IcebergRestSink::new_vended(client.clone(), tid.clone(), vec!["id".into()], Vec::new());
     restarted_sink.abort_by_label("ep3", Some(&tok3)).unwrap();
     assert_eq!(
-        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 1,
-        "restarted vended sink abort_by_label must refresh vended backend and delete uncommitted files"
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 2,
+        "restarted abort_by_label must NOT delete staged Parquet while current_snapshot_id == base_snapshot_id"
     );
-    restarted_sink.abort_by_label("ep1", Some(&tok1)).unwrap();
+
+    // (c2) Ambiguous 504 with ref UNCHANGED (in-flight commit!): MUST NOT delete staged Parquet/manifests!
+    let pq_before_ambig = s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count();
+    let avro_before_ambig = s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".avro")).count();
+    sink.begin_epoch("ep3b", 30, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let tok3b = sink.prepare_epoch("ep3b", 30).unwrap();
+    commit_mode.store(4, Ordering::SeqCst);
+    assert!(sink.commit_epoch(&tok3b).is_err());
     assert_eq!(
-        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 1,
-        "restarted vended sink abort_by_label must NEVER delete already-committed epoch files"
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), pq_before_ambig + 1,
+        "Ambiguous 504 with unchanged ref must preserve staged Parquet while commit may still be in flight"
+    );
+    assert!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".avro")).count() > avro_before_ambig,
+        "Ambiguous 504 with unchanged ref must preserve staged manifests while commit may still be in flight"
+    );
+    // Subsequent abort_by_label on same sink with ref STILL unchanged must also preserve staged Parquet!
+    sink.abort_by_label("ep3b", Some(&tok3b)).unwrap();
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), pq_before_ambig + 1,
+        "abort_by_label after Ambiguous 504 with unchanged ref must preserve staged Parquet"
     );
 
     // (d) 409 concurrent schema evolution field-ID collision + vended token rotation (403 ExpiredToken reload)!
@@ -1414,6 +1454,36 @@ fn iceberg_rest_p0_3_and_p1_14_regressions() {
     commit_mode.store(3, Ordering::SeqCst);
     let rec4 = sink.commit_epoch(&tok4).expect("409 schema-evolution retry must re-assign field IDs cleanly");
     assert_eq!(rec4.physical_rows_written, 2);
+
+    // (e) Now that ep4 moved current_snapshot_id != tok3.base_snapshot_id, restarted abort_by_label
+    //     MUST refresh vended creds and safely delete uncommitted tok3 & tok3b, while preserving committed tok1!
+    let pq_before_clean = s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count();
+    let mut restarted_after_advance = IcebergRestSink::new_vended(client.clone(), tid.clone(), vec!["id".into()], Vec::new());
+    restarted_after_advance.abort_by_label("ep3", Some(&tok3)).unwrap();
+    restarted_after_advance.abort_by_label("ep3b", Some(&tok3b)).unwrap();
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), pq_before_clean - 2,
+        "once current_snapshot_id != base_snapshot_id, restarted vended abort_by_label must delete uncommitted files"
+    );
+    restarted_after_advance.abort_by_label("ep1", Some(&tok1)).unwrap();
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), pq_before_clean - 2,
+        "restarted vended sink abort_by_label must NEVER delete already-committed epoch files"
+    );
+
+    // (f) Ambiguous 504 where another writer ALREADY advanced current_snapshot_id != parent_sid ->
+    //     proves our commit can never succeed, so staged Parquet & manifests ARE cleaned up!
+    let pq_before_adv = s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count();
+    sink.begin_epoch("ep5", 5, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b4)).unwrap();
+    let tok5 = sink.prepare_epoch("ep5", 5).unwrap();
+    commit_mode.store(5, Ordering::SeqCst);
+    assert!(sink.commit_epoch(&tok5).is_err());
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), pq_before_adv,
+        "Ambiguous 504 after ref moved past parent_sid must clean up staged Parquet"
+    );
+
     let final_meta = meta_state.lock().unwrap().clone().unwrap();
     let cur_schema = final_meta.schemas.iter().find(|s| s.schema_id == final_meta.current_schema_id).unwrap();
     let id_b = cur_schema.fields.iter().find(|f| f.name == "concurrent_b").map(|f| f.id);

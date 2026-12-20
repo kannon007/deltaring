@@ -56,14 +56,12 @@ pub struct PgSplitBound {
     pub keyless_limit_offset: Option<(usize, u64)>,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SnapshotTxMode { None, KeylessAuto, ExportedPinned }
+
 pub struct PgCatalogSplitAdapter<C: BorrowMut<PgQueryClient>> {
-    client: C,
-    expected_catalog: Option<String>,
-    pipeline_id: u32,
-    scatter_vnodes: bool,
-    next_split_id: u64,
-    snapshot_tx_open: bool,
-    fold_partitioned_tables: bool,
+    client: C, expected_catalog: Option<String>, pipeline_id: u32, scatter_vnodes: bool,
+    next_split_id: u64, snapshot_tx: SnapshotTxMode, fold_partitioned_tables: bool,
     fast_snap_cfg: FastSnapshotRangeConfig,
     cache_by_ns: BTreeMap<String, Vec<DiscoveredPgTable>>,
     planned_pk_ranges: BTreeMap<TableId, Vec<PgSnapshotRange>>,
@@ -73,11 +71,9 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
     pub fn new(client: C, pipeline_id: u32, scatter_vnodes: bool) -> Self {
         Self {
             client, expected_catalog: None, pipeline_id, scatter_vnodes,
-            next_split_id: 0, snapshot_tx_open: false, fold_partitioned_tables: false,
+            next_split_id: 0, snapshot_tx: SnapshotTxMode::None, fold_partitioned_tables: false,
             fast_snap_cfg: FastSnapshotRangeConfig {
-                target_range_bytes: 12 * 1024 * 1024,
-                batch_rows: 32_768,
-                max_ranges: 512,
+                target_range_bytes: 12 * 1024 * 1024, batch_rows: 32_768, max_ranges: 512,
                 ..FastSnapshotRangeConfig::default()
             },
             cache_by_ns: BTreeMap::new(), planned_pk_ranges: BTreeMap::new(),
@@ -88,19 +84,24 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
     pub fn with_expected_catalog(mut self, catalog: impl Into<String>) -> Self { self.expected_catalog = Some(catalog.into()); self }
     pub fn invalidate_cache(&mut self) { self.cache_by_ns.clear(); self.planned_pk_ranges.clear(); }
 
+    #[inline]
+    fn has_open_snapshot_tx(&self) -> bool { self.snapshot_tx != SnapshotTxMode::None }
+
     fn ensure_snapshot_tx(&mut self) -> Result<(), ConnectorError> {
-        if !self.snapshot_tx_open {
+        if self.snapshot_tx == SnapshotTxMode::None {
             self.client.borrow_mut()
                 .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")
                 .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-            self.snapshot_tx_open = true;
+            self.snapshot_tx = SnapshotTxMode::KeylessAuto;
         }
         Ok(())
     }
 
-    fn close_snapshot_tx_commit(&mut self) -> Result<(), ConnectorError> {
-        if self.snapshot_tx_open {
-            self.snapshot_tx_open = false;
+    fn close_snapshot_tx_commit(&mut self, close_pinned: bool) -> Result<(), ConnectorError> {
+        if self.snapshot_tx == SnapshotTxMode::KeylessAuto
+            || (close_pinned && self.snapshot_tx == SnapshotTxMode::ExportedPinned)
+        {
+            self.snapshot_tx = SnapshotTxMode::None;
             let client = self.client.borrow_mut();
             if let Err(e) = client.execute("COMMIT;") {
                 return Err(match client.execute("ROLLBACK;") {
@@ -113,8 +114,8 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
     }
 
     fn rollback_snapshot_tx_on_err(&mut self, e: ConnectorError) -> ConnectorError {
-        if self.snapshot_tx_open {
-            self.snapshot_tx_open = false;
+        if self.has_open_snapshot_tx() {
+            self.snapshot_tx = SnapshotTxMode::None;
             if let Err(rb) = self.client.borrow_mut().execute("ROLLBACK;") {
                 return ConnectorError::Protocol(format!("{e}; ROLLBACK failed: {rb}"));
             }
@@ -250,7 +251,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
             None => None,
         };
         if matches!(parsed_cur, Some(PgSplitCursor::Exhausted | PgSplitCursor::ExhaustedAtKeyTuple(_))) {
-            self.close_snapshot_tx_commit()?;
+            self.close_snapshot_tx_commit(false)?;
             return Ok(None);
         }
 
@@ -259,7 +260,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
             self.ensure_snapshot_tx()?;
             let sid = self.alloc_split_id();
             return match enumerate_keyless_split(self.client.borrow_mut(), &discovered, spec, parsed_cur, step, sid) {
-                Ok(None) => { self.close_snapshot_tx_commit()?; Ok(None) }
+                Ok(None) => { self.close_snapshot_tx_commit(false)?; Ok(None) }
                 Ok(some_split) => Ok(some_split),
                 Err(e) => Err(self.rollback_snapshot_tx_on_err(e)),
             };
@@ -292,7 +293,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
             let tail_sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_desc} LIMIT 1");
             let tail_res = self.client.borrow_mut().query_rows(&tail_sql).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
             let Some(tail_row) = tail_res.rows.first() else {
-                self.close_snapshot_tx_commit()?;
+                self.close_snapshot_tx_commit(false)?;
                 return Ok(None);
             };
             let tail_pk = extract_pg_pk_row(tail_row)?;
@@ -317,9 +318,9 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
 
 impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
     fn pin_exported_snapshot(&mut self, snapshot_id: &str) -> Result<(), ConnectorError> {
-        if self.snapshot_tx_open { self.close_snapshot_tx_commit()?; }
+        if self.has_open_snapshot_tx() { self.close_snapshot_tx_commit(true)?; }
         pin_pg_exported_snapshot(self.client.borrow_mut(), snapshot_id)?;
-        self.snapshot_tx_open = true;
+        self.snapshot_tx = SnapshotTxMode::ExportedPinned;
         Ok(())
     }
 
@@ -332,7 +333,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
         let bound: PgSplitBound = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("invalid PgSplitBound payload: {e}")))?;
 
-        if !spec.pk_columns.is_empty() && !self.snapshot_tx_open && spec.pk_columns.len() == 1 {
+        if !spec.pk_columns.is_empty() && !self.has_open_snapshot_tx() && spec.pk_columns.len() == 1 {
             let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
             let range = PgSnapshotRange {
                 range_id: split.split_id,
@@ -358,7 +359,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
         } else {
             let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
             let where_clause = build_tuple_bound_where(&pk_cols, &bound)?;
-            let in_open_tx = self.snapshot_tx_open;
+            let in_open_tx = self.has_open_snapshot_tx();
             match fetch_table_deltaring_batches_offline_with_tx(
                 self.client.borrow_mut(), &discovered, where_clause.as_deref(),
                 4096, self.pipeline_id, discovered.rel_oid, 1, 0, in_open_tx,
@@ -387,8 +388,8 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
 
 impl<C: BorrowMut<PgQueryClient>> Drop for PgCatalogSplitAdapter<C> {
     fn drop(&mut self) {
-        if self.snapshot_tx_open {
-            self.snapshot_tx_open = false;
+        if self.has_open_snapshot_tx() {
+            self.snapshot_tx = SnapshotTxMode::None;
             let _ = self.client.borrow_mut().execute("ROLLBACK;");
         }
     }
@@ -573,7 +574,7 @@ mod tests {
     }
 
     #[test]
-    fn exported_snapshot_on_keyed_table_preserves_pinned_tx_across_multiple_splits() {
+    fn exported_snapshot_on_keyed_table_preserves_pinned_tx_across_multiple_tables_and_splits() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let srv = thread::spawn(move || {
@@ -588,7 +589,7 @@ mod tests {
             write_frame(&mut s, b'C', b"SET\0");
             write_frame(&mut s, b'Z', b"T");
 
-            // 2) Split 0 & Split 1 reads MUST NOT emit BEGIN or COMMIT!
+            // 2) Table 1 Split 0 & Split 1 reads MUST NOT emit BEGIN or COMMIT!
             for expected_val in [b"10".as_slice(), b"20".as_slice()] {
                 let (t, q) = read_frontend_frame(&mut s);
                 assert_eq!(t, b'Q');
@@ -600,10 +601,20 @@ mod tests {
                 write_frame(&mut s, b'Z', b"T");
             }
 
-            // 3) Exhausted cursor closes pinned snapshot tx cleanly via COMMIT
-            let (_, q_fin) = read_frontend_frame(&mut s);
-            assert_eq!(q_fin, b"COMMIT;\0");
-            write_frame(&mut s, b'C', b"COMMIT\0");
+            // 3) Table 1 Exhausted cursor MUST NOT emit COMMIT; Table 2 reads in SAME pinned snapshot tx!
+            let (t, q_t2) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            let sql_t2 = std::str::from_utf8(&q_t2).unwrap();
+            assert!(sql_t2.starts_with("SELECT \"id\" FROM \"public\".\"items\""), "Table 2 must run in pinned tx without COMMIT/BEGIN: {sql_t2}");
+            write_frame(&mut s, b'T', &encode_row_desc(&[("id", 20, -1)]));
+            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"99")]));
+            write_frame(&mut s, b'C', b"SELECT 1\0");
+            write_frame(&mut s, b'Z', b"T");
+
+            // 4) Drop closes pinned read-only snapshot tx via ROLLBACK
+            let (_, q_rb) = read_frontend_frame(&mut s);
+            assert_eq!(q_rb, b"ROLLBACK;\0");
+            write_frame(&mut s, b'C', b"ROLLBACK\0");
             write_frame(&mut s, b'Z', b"I");
 
             let (x, _) = read_frontend_frame(&mut s);
@@ -614,25 +625,78 @@ mod tests {
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         {
             let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
-            let tbl = DiscoveredPgTable {
+            let tbl1 = DiscoveredPgTable {
                 rel_oid: 16384, namespace: "public".into(), name: "orders".into(),
                 relkind: b'r', replica_identity: b'd',
                 columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }],
                 pk_columns: vec!["id".into()],
             };
-            adapter.cache_by_ns.insert("public".into(), vec![tbl.clone()]);
-            let spec = TableSpec::new(TableId::new("public", "orders"), tbl.to_arrow_schema(), vec!["id".into()]);
+            let tbl2 = DiscoveredPgTable {
+                rel_oid: 16385, namespace: "public".into(), name: "items".into(),
+                relkind: b'r', replica_identity: b'd',
+                columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }],
+                pk_columns: vec!["id".into()],
+            };
+            adapter.cache_by_ns.insert("public".into(), vec![tbl1.clone(), tbl2.clone()]);
+            let spec1 = TableSpec::new(TableId::new("public", "orders"), tbl1.to_arrow_schema(), vec!["id".into()]);
+            let spec2 = TableSpec::new(TableId::new("public", "items"), tbl2.to_arrow_schema(), vec!["id".into()]);
 
             adapter.pin_exported_snapshot("00000003-00000001-1").unwrap();
             let s0 = SplitDesc { split_id: 0, payload: serde_json::to_vec(&PgSplitBound { upper_incl: Some(vec!["10".into()]), ..Default::default() }).unwrap() };
             let s1 = SplitDesc { split_id: 1, payload: serde_json::to_vec(&PgSplitBound { lower_excl: Some(vec!["10".into()]), upper_incl: Some(vec!["20".into()]), ..Default::default() }).unwrap() };
 
-            let b0: Vec<_> = adapter.read_split(&spec, &s0).unwrap().collect::<Result<_, _>>().unwrap();
+            let b0: Vec<_> = adapter.read_split(&spec1, &s0).unwrap().collect::<Result<_, _>>().unwrap();
             assert_eq!(b0[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
-            let b1: Vec<_> = adapter.read_split(&spec, &s1).unwrap().collect::<Result<_, _>>().unwrap();
+            let b1: Vec<_> = adapter.read_split(&spec1, &s1).unwrap().collect::<Result<_, _>>().unwrap();
             assert_eq!(b1[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 20);
             let done_cur = SplitCursor(serde_json::to_vec(&PgSplitCursor::Exhausted).unwrap());
+            assert!(adapter.next_split(&spec1, Some(&done_cur), 100).unwrap().is_none());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::ExportedPinned, "ExportedPinned must stay open after Table 1 exhaustion");
+
+            let s2 = SplitDesc { split_id: 2, payload: serde_json::to_vec(&PgSplitBound { upper_incl: Some(vec!["99".into()]), ..Default::default() }).unwrap() };
+            let b2: Vec<_> = adapter.read_split(&spec2, &s2).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(b2[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 99);
+            assert!(adapter.next_split(&spec2, Some(&done_cur), 100).unwrap().is_none());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::ExportedPinned);
+        }
+        client.close().unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn keyless_auto_snapshot_tx_still_commits_on_exhaustion() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut s = accept_pg_startup(&listener);
+            let (_, q_beg) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_beg).unwrap().contains("REPEATABLE READ"));
+            write_frame(&mut s, b'C', b"BEGIN\0");
+            write_frame(&mut s, b'Z', b"T");
+            let (_, q_com) = read_frontend_frame(&mut s);
+            assert_eq!(q_com, b"COMMIT;\0");
+            write_frame(&mut s, b'C', b"COMMIT\0");
+            write_frame(&mut s, b'Z', b"I");
+            let (x, _) = read_frontend_frame(&mut s);
+            assert_eq!(x, b'X');
+        });
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "pguser", "testdb");
+        let mut client = PgQueryClient::connect(&cfg).unwrap();
+        {
+            let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            let tbl = DiscoveredPgTable {
+                rel_oid: 16390, namespace: "public".into(), name: "logs".into(),
+                relkind: b'r', replica_identity: b'n',
+                columns: vec![PgColumn { flags: 0, name: "msg".into(), type_oid: 25, atttypmod: -1 }],
+                pk_columns: Vec::new(),
+            };
+            adapter.cache_by_ns.insert("public".into(), vec![tbl.clone()]);
+            let spec = TableSpec::new(TableId::new("public", "logs"), tbl.to_arrow_schema(), Vec::new());
+            adapter.ensure_snapshot_tx().unwrap();
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::KeylessAuto);
+            let done_cur = SplitCursor(serde_json::to_vec(&PgSplitCursor::Exhausted).unwrap());
             assert!(adapter.next_split(&spec, Some(&done_cur), 100).unwrap().is_none());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::None);
         }
         client.close().unwrap();
         srv.join().unwrap();

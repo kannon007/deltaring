@@ -66,6 +66,16 @@ pub(crate) fn normalize_rel_path(rel: &str) -> Result<String, LakehouseError> {
     Ok(parts.join("/"))
 }
 
+pub(crate) fn normalize_list_prefix(prefix: &str) -> Result<String, LakehouseError> {
+    let trailing_slash = prefix.ends_with('/') || prefix.ends_with('\\');
+    let norm = normalize_rel_path(prefix)?;
+    if trailing_slash && !norm.is_empty() {
+        Ok(format!("{norm}/"))
+    } else {
+        Ok(norm)
+    }
+}
+
 pub(crate) fn local_root_uri(root: &Path) -> Result<String, LakehouseError> {
     let abs = if root.is_absolute() { root.to_path_buf() } else { std::env::current_dir()?.join(root) };
     let canonical = fs::canonicalize(&abs).unwrap_or(abs);
@@ -299,9 +309,12 @@ impl SyncObjectBackend for LocalFsBackend {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
-        let norm_prefix = normalize_rel_path(prefix)?;
+        let norm_prefix = normalize_list_prefix(prefix)?;
         let start_dir = if norm_prefix.is_empty() {
             self.root.clone()
+        } else if let Some(dir_rel) = norm_prefix.strip_suffix('/') {
+            let p = self.root.join(dir_rel);
+            if p.is_dir() { p } else { return Ok(Vec::new()); }
         } else {
             let p = self.root.join(&norm_prefix);
             if p.is_dir() { p } else { p.parent().unwrap_or(&self.root).to_path_buf() }
@@ -356,6 +369,32 @@ mod tests {
         assert_eq!(winners, 1, "exactly one concurrent CAS writer may win: {results:?}");
         assert_eq!(conflicts, workers - 1, "all losing writers must observe OptimisticLockConflict");
         assert!(!cas_claim_dir_path(&target).exists(), "claim dir must be cleaned up");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_prefix_preserves_trailing_slash_boundary() {
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_list_pfx_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let be = LocalFsBackend::open_or_create(&dir).unwrap();
+        be.put("data_backup/keep.parquet", b"sib").unwrap();
+        be.put("metadata_bak/keep.json", b"sib").unwrap();
+
+        // Trailing '/' when 'data/' does not exist MUST NOT return 'data_backup/keep.parquet'!
+        assert!(be.list_prefix("data/").unwrap().is_empty());
+        assert!(be.list_prefix("metadata/").unwrap().is_empty());
+
+        be.put("data/live.parquet", b"live").unwrap();
+        let listed: Vec<String> = be.list_prefix("data/").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(listed, vec!["data/live.parquet"]);
+
+        // Non-slash file-name prefix still matches files starting with that prefix.
+        be.put("data/part_01.parquet", b"p1").unwrap();
+        let parts: Vec<String> = be.list_prefix("data/part_").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(parts, vec!["data/part_01.parquet"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -202,7 +202,11 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
                 let sql = render_mysql_create_table_sql(&self.table_id.namespace, &self.table_id.name, schema.as_ref(), pk_columns).map_err(my_err)?;
                 self.exec.execute_mysql(&sql).map_err(my_err)?;
                 self.pk_columns.clone_from(pk_columns);
-                self.target_schema = Some(Arc::clone(schema));
+                self.target_schema = None;
+                self.refresh_live_schema_if_needed()?;
+                if self.target_schema.is_none() {
+                    self.target_schema = Some(Arc::clone(schema));
+                }
                 Ok(true)
             }
             TableSchemaPlan::Evolve(actions) => {

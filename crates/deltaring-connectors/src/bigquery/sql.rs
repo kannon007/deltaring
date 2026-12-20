@@ -152,7 +152,7 @@ pub(crate) fn parse_resumable_range_next_offset(
     let Some(raw) = range_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(0);
     };
-    let rest = if raw.len() >= 6 && raw[..6].eq_ignore_ascii_case("bytes=") {
+    let rest = if raw.as_bytes().get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"bytes=")) {
         &raw[6..]
     } else {
         return Err(ConnectorError::Protocol(format!("invalid BigQuery 308 Range header '{raw}'")));
@@ -231,6 +231,9 @@ mod tests {
         assert_eq!(parse_resumable_range_next_offset(None, 262_144, 524_288).unwrap(), 0);
         assert_eq!(parse_resumable_range_next_offset(Some("bytes=0-131071"), 262_144, 524_288).unwrap(), 131_072);
         assert!(parse_resumable_range_next_offset(Some("bytes=0-999999"), 262_144, 524_288).is_err());
+        // Multi-byte UTF-8 at byte index 6 must return Err cleanly without char-boundary panic
+        assert!(parse_resumable_range_next_offset(Some("12345€"), 262_144, 524_288).is_err());
+        assert!(parse_resumable_range_next_offset(Some("€€€"), 262_144, 524_288).is_err());
         assert_eq!(normalize_watermark_param("5.0E-3", "TIMESTAMP"), "1970-01-01T00:00:00.005000Z");
         assert_eq!(normalize_watermark_param("-12345.5", "TIMESTAMP"), "1969-12-31T20:34:14.500000Z");
         assert_eq!(normalize_watermark_param("2026-01-15T00:00:00Z", "TIMESTAMP"), "2026-01-15T00:00:00Z");

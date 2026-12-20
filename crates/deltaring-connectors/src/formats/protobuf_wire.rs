@@ -1,38 +1,26 @@
 //! Low-Level Protobuf Wire Encoding/Decoding Primitives (`formats::protobuf_wire`).
 
 use arrow_array::{
-    Array, BinaryArray, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int32Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray, UInt32Array,
-    UInt64Array,
+    Array, BinaryArray, BinaryViewArray, BooleanArray, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, StringArray,
+    StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::DataType;
 use deltaring_connector::ConnectorError;
 use prost_types::field_descriptor_proto::Type as PbType;
 
-use super::columnar::ColumnBuilder;
+use super::columnar::{write_arrow_cell_text, ColumnBuilder};
 
 #[derive(Clone, Debug)]
 pub(super) struct ProtoFieldDef {
-    pub(super) number: u32,
-    pub(super) name: String,
-    pub(super) pb_type: PbType,
-    pub(super) arrow_type: DataType,
-    pub(super) nullable: bool,
-    pub(super) repeated: bool,
+    pub(super) number: u32, pub(super) name: String, pub(super) pb_type: PbType,
+    pub(super) arrow_type: DataType, pub(super) nullable: bool, pub(super) repeated: bool,
 }
 
 #[derive(Clone, Debug)]
 pub(super) enum DecodedVal<'a> {
-    Bool(bool),
-    I32(i32),
-    I64(i64),
-    U32(u32),
-    U64(u64),
-    F32(f32),
-    F64(f64),
-    Str(&'a str),
-    Bytes(&'a [u8]),
-    Repeated(Vec<DecodedVal<'a>>),
+    Bool(bool), I32(i32), I64(i64), U32(u32), U64(u64), F32(f32), F64(f64),
+    Str(&'a str), Bytes(&'a [u8]), Repeated(Vec<DecodedVal<'a>>),
 }
 
 pub(super) fn pb_type_to_arrow(t: PbType) -> Result<DataType, ConnectorError> {
@@ -97,14 +85,8 @@ pub(super) fn skip_wire_field(buf: &[u8], pos: &mut usize, wire_type: u8) -> Res
 
 pub(super) fn packable_scalar_wire_type(pb_type: PbType) -> Option<u8> {
     match pb_type {
-        PbType::Bool
-        | PbType::Int32
-        | PbType::Int64
-        | PbType::Uint32
-        | PbType::Uint64
-        | PbType::Sint32
-        | PbType::Sint64
-        | PbType::Enum => Some(0),
+        PbType::Bool | PbType::Int32 | PbType::Int64 | PbType::Uint32 | PbType::Uint64
+        | PbType::Sint32 | PbType::Sint64 | PbType::Enum => Some(0),
         PbType::Fixed64 | PbType::Sfixed64 | PbType::Double => Some(1),
         PbType::Fixed32 | PbType::Sfixed32 | PbType::Float => Some(5),
         PbType::String | PbType::Bytes | PbType::Message | PbType::Group => None,
@@ -200,6 +182,8 @@ pub(super) fn append_decoded_val(col: &mut ColumnBuilder, val: &DecodedVal<'_>) 
         (DecodedVal::I64(v), ColumnBuilder::F64(b)) => { b.append_value(*v as f64); true }
         (DecodedVal::I64(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
         (DecodedVal::U32(v), ColumnBuilder::U32(b)) => { b.append_value(*v); true }
+        (DecodedVal::U32(v), ColumnBuilder::U16(b)) => u16::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::U32(v), ColumnBuilder::U8(b)) => u8::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
         (DecodedVal::U32(v), ColumnBuilder::U64(b)) => { b.append_value(u64::from(*v)); true }
         (DecodedVal::U32(v), ColumnBuilder::I64(b)) => { b.append_value(i64::from(*v)); true }
         (DecodedVal::U32(v), ColumnBuilder::I32(b)) => i32::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
@@ -283,10 +267,7 @@ pub(super) fn append_zero_default(col: &mut ColumnBuilder, dt: &DataType) -> boo
 }
 
 pub(super) fn encode_arrow_field(
-    out: &mut Vec<u8>,
-    arr: &dyn Array,
-    row: usize,
-    def: &ProtoFieldDef,
+    out: &mut Vec<u8>, arr: &dyn Array, row: usize, def: &ProtoFieldDef,
 ) -> Result<(), ConnectorError> {
     let tag_base = u64::from(def.number) << 3;
     match def.pb_type {
@@ -296,52 +277,52 @@ pub(super) fn encode_arrow_field(
             write_varint(out, u64::from(v));
         }
         PbType::Int32 | PbType::Enum => {
-            let v = arr.as_any().downcast_ref::<Int32Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_i32_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base);
             write_varint(out, i64::from(v) as u64);
         }
         PbType::Sint32 => {
-            let v = arr.as_any().downcast_ref::<Int32Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_i32_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base);
             write_varint(out, u64::from(((v << 1) ^ (v >> 31)) as u32));
         }
         PbType::Sfixed32 => {
-            let v = arr.as_any().downcast_ref::<Int32Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_i32_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base | 5);
             out.extend_from_slice(&v.to_le_bytes());
         }
         PbType::Int64 => {
-            let v = arr.as_any().downcast_ref::<Int64Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_i64_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base);
             write_varint(out, v as u64);
         }
         PbType::Sint64 => {
-            let v = arr.as_any().downcast_ref::<Int64Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_i64_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base);
             write_varint(out, ((v << 1) ^ (v >> 63)) as u64);
         }
         PbType::Sfixed64 => {
-            let v = arr.as_any().downcast_ref::<Int64Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_i64_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base | 1);
             out.extend_from_slice(&v.to_le_bytes());
         }
         PbType::Uint32 => {
-            let v = arr.as_any().downcast_ref::<UInt32Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_u32_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base);
             write_varint(out, u64::from(v));
         }
         PbType::Fixed32 => {
-            let v = arr.as_any().downcast_ref::<UInt32Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_u32_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base | 5);
             out.extend_from_slice(&v.to_le_bytes());
         }
         PbType::Uint64 => {
-            let v = arr.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_u64_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base);
             write_varint(out, v);
         }
         PbType::Fixed64 => {
-            let v = arr.as_any().downcast_ref::<UInt64Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = read_u64_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base | 1);
             out.extend_from_slice(&v.to_le_bytes());
         }
@@ -351,15 +332,24 @@ pub(super) fn encode_arrow_field(
             out.extend_from_slice(&v.to_le_bytes());
         }
         PbType::Double => {
-            let v = arr.as_any().downcast_ref::<Float64Array>().ok_or_else(|| mismatch(def))?.value(row);
+            let v = arr.as_any().downcast_ref::<Float64Array>().map(|a| a.value(row))
+                .or_else(|| arr.as_any().downcast_ref::<Float32Array>().map(|a| f64::from(a.value(row))))
+                .ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base | 1);
             out.extend_from_slice(&v.to_le_bytes());
         }
         PbType::String => {
-            let s = read_str_cell(arr, row).ok_or_else(|| mismatch(def))?;
-            write_varint(out, tag_base | 2);
-            write_varint(out, s.len() as u64);
-            out.extend_from_slice(s.as_bytes());
+            if let Some(s) = read_str_cell(arr, row) {
+                write_varint(out, tag_base | 2);
+                write_varint(out, s.len() as u64);
+                out.extend_from_slice(s.as_bytes());
+            } else {
+                let mut tmp = String::new();
+                write_arrow_cell_text(&mut tmp, arr, row)?;
+                write_varint(out, tag_base | 2);
+                write_varint(out, tmp.len() as u64);
+                out.extend_from_slice(tmp.as_bytes());
+            }
         }
         PbType::Bytes | PbType::Message => {
             let b = read_bytes_cell(arr, row).ok_or_else(|| mismatch(def))?;
@@ -372,20 +362,32 @@ pub(super) fn encode_arrow_field(
     Ok(())
 }
 
+fn read_i32_cell(arr: &dyn Array, row: usize) -> Option<i32> {
+    arr.as_any().downcast_ref::<Int32Array>().map(|a| a.value(row))
+        .or_else(|| arr.as_any().downcast_ref::<Int16Array>().map(|a| i32::from(a.value(row))))
+        .or_else(|| arr.as_any().downcast_ref::<Int8Array>().map(|a| i32::from(a.value(row))))
+}
+fn read_i64_cell(arr: &dyn Array, row: usize) -> Option<i64> {
+    arr.as_any().downcast_ref::<Int64Array>().map(|a| a.value(row)).or_else(|| read_i32_cell(arr, row).map(i64::from))
+}
+fn read_u32_cell(arr: &dyn Array, row: usize) -> Option<u32> {
+    arr.as_any().downcast_ref::<UInt32Array>().map(|a| a.value(row))
+        .or_else(|| arr.as_any().downcast_ref::<UInt16Array>().map(|a| u32::from(a.value(row))))
+        .or_else(|| arr.as_any().downcast_ref::<UInt8Array>().map(|a| u32::from(a.value(row))))
+}
+fn read_u64_cell(arr: &dyn Array, row: usize) -> Option<u64> {
+    arr.as_any().downcast_ref::<UInt64Array>().map(|a| a.value(row)).or_else(|| read_u32_cell(arr, row).map(u64::from))
+}
 fn read_str_cell(arr: &dyn Array, row: usize) -> Option<&str> {
-    if let Some(a) = arr.as_any().downcast_ref::<StringViewArray>() { return Some(a.value(row)); }
-    if let Some(a) = arr.as_any().downcast_ref::<StringArray>() { return Some(a.value(row)); }
-    if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() { return Some(a.value(row)); }
-    None
+    arr.as_any().downcast_ref::<StringViewArray>().map(|a| a.value(row))
+        .or_else(|| arr.as_any().downcast_ref::<StringArray>().map(|a| a.value(row)))
+        .or_else(|| arr.as_any().downcast_ref::<LargeStringArray>().map(|a| a.value(row)))
 }
-
 fn read_bytes_cell(arr: &dyn Array, row: usize) -> Option<&[u8]> {
-    if let Some(a) = arr.as_any().downcast_ref::<BinaryViewArray>() { return Some(a.value(row)); }
-    if let Some(a) = arr.as_any().downcast_ref::<BinaryArray>() { return Some(a.value(row)); }
-    if let Some(a) = arr.as_any().downcast_ref::<LargeBinaryArray>() { return Some(a.value(row)); }
-    None
+    arr.as_any().downcast_ref::<BinaryViewArray>().map(|a| a.value(row))
+        .or_else(|| arr.as_any().downcast_ref::<BinaryArray>().map(|a| a.value(row)))
+        .or_else(|| arr.as_any().downcast_ref::<LargeBinaryArray>().map(|a| a.value(row)))
 }
-
 fn mismatch(def: &ProtoFieldDef) -> ConnectorError {
     ConnectorError::InvalidInput(format!("Arrow column type mismatch for protobuf field '{}'", def.name))
 }

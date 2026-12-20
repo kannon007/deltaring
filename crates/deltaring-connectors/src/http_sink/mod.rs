@@ -18,6 +18,7 @@ use deltaring_connector::{
 };
 
 use crate::auth_crypto::base64_encode;
+use crate::auth_jwt::sanitize_http_error_snippet;
 use crate::http_sync::{parse_http_url, HttpAuth, HttpClientConfig, SyncHttpClient};
 
 pub use codec::{
@@ -27,7 +28,6 @@ pub use codec::{
 pub use sink::{compute_retry_delay, parse_retry_after, HttpBulkSink};
 
 pub(crate) const HTTP_SINK_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-pub(crate) const ERROR_BODY_SNIPPET_BYTES: usize = 512;
 
 /// Pre-validated auth, headers, and redaction table shared by [`HttpBulkSink`] and live doctor.
 #[derive(Clone)]
@@ -177,6 +177,12 @@ impl ResolvedHttpMeta {
         let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
         redact_secrets(&msg, &refs)
     }
+
+    /// Scrubs configured secrets on raw error body BEFORE whitespace normalization & 512B truncation.
+    pub(crate) fn body_snippet(&self, body: &[u8]) -> String {
+        let refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        sanitize_http_error_snippet(body, &refs)
+    }
 }
 
 pub(crate) fn validate_header_name(name: &str) -> Result<(), ConnectorError> {
@@ -281,29 +287,4 @@ fn push_url_secrets(raw: &str, secrets: &mut Vec<String>) {
             }
         }
     }
-}
-
-/// Extracts a bounded, single-line UTF-8 snippet from an HTTP error body.
-pub(crate) fn body_snippet(body: &[u8]) -> String {
-    if body.is_empty() {
-        return "<empty>".to_string();
-    }
-    let slice = if body.len() > ERROR_BODY_SNIPPET_BYTES {
-        &body[..ERROR_BODY_SNIPPET_BYTES]
-    } else {
-        body
-    };
-    let lossy = String::from_utf8_lossy(slice);
-    let mut out = String::with_capacity(lossy.len().min(ERROR_BODY_SNIPPET_BYTES) + 3);
-    for ch in lossy.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    if body.len() > ERROR_BODY_SNIPPET_BYTES {
-        out.push_str("...");
-    }
-    out.trim().to_string()
 }

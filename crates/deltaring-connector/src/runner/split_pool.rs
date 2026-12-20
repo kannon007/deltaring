@@ -163,6 +163,20 @@ struct SplitTask {
     incremental_cursor: Option<OpaqueCursor>,
 }
 
+struct WorkerPanicGuard<'a> {
+    cancel: &'a AtomicBool,
+    tx: mpsc::SyncSender<Result<CompletedSplit, ConnectorError>>,
+}
+
+impl Drop for WorkerPanicGuard<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.cancel.store(true, Ordering::Release);
+            let _ = self.tx.send(Err(ConnectorError::Protocol("split worker panicked".into())));
+        }
+    }
+}
+
 /// Runs bounded parallel `SplitReader` workers (`std::thread::scope`, zero `tokio`),
 /// capping sync channel capacity to `P.clamp(2, 6)`, in-flight splits to `(P + 2).min(2 * P)`,
 /// and reorder buffer RAM to `max_reorder_bytes`, invoking `on_ordered_split` strictly in ascending `seq_id` order.
@@ -209,59 +223,45 @@ where
     let mut reorder: BTreeMap<u64, CompletedSplit> = BTreeMap::new();
     let mut first_err: Option<ConnectorError> = None;
 
+    let mut pending_task: Option<SplitTask> = None;
+
     thread::scope(|s| {
         let (res_tx, res_rx) = mpsc::sync_channel::<Result<CompletedSplit, ConnectorError>>(chan_cap);
+        let mut handles = Vec::with_capacity(workers.len());
         for mut wsrc in workers.drain(..) {
-            let rx = Arc::clone(&task_rx);
-            let tx = res_tx.clone();
-            let lim = Arc::clone(&limiter);
-            let spec_ref = src_spec;
-            let cancel_ref = &cancel;
-            s.spawn(move || loop {
-                if cancel_ref.load(Ordering::Acquire) || stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                    break;
-                }
-                let task = {
-                    let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.recv()
-                };
-                let Ok(task) = task else { break };
-                let t0 = Instant::now();
-                let read_res = wsrc
-                    .read_split(spec_ref, &task.split_desc)
-                    .and_then(|it| it.collect::<Result<Vec<_>, _>>());
-                let elapsed_ms = t0.elapsed().as_millis() as u64;
-                match read_res {
-                    Ok(batches) => {
-                        let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
-                        let approx_bytes: usize = batches
-                            .iter()
-                            .map(|b| b.payload.get_array_memory_size().max(64))
-                            .sum();
-                        if lim.acquire(rows, approx_bytes as u64, stop_flag) {
-                            cancel_ref.store(true, Ordering::Release);
-                            break;
-                        }
-                        let done = CompletedSplit {
-                            seq_id: task.seq_id,
-                            split_desc: task.split_desc,
-                            next_cursor: task.next_cursor,
-                            incremental_cursor: task.incremental_cursor,
-                            batches,
-                            elapsed_ms,
-                            approx_bytes,
-                        };
-                        if tx.send(Ok(done)).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        cancel_ref.store(true, Ordering::Release);
-                        let _ = tx.send(Err(e));
+            let (rx, tx, lim, spec_ref, cancel_ref) = (Arc::clone(&task_rx), res_tx.clone(), Arc::clone(&limiter), src_spec, &cancel);
+            handles.push(s.spawn(move || {
+                let guard = WorkerPanicGuard { cancel: cancel_ref, tx };
+                loop {
+                    if cancel_ref.load(Ordering::Acquire) || stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
                         break;
                     }
+                    let Ok(task) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
+                    let t0 = Instant::now();
+                    let read_res = wsrc.read_split(spec_ref, &task.split_desc).and_then(|it| it.collect::<Result<Vec<_>, _>>());
+                    let elapsed_ms = t0.elapsed().as_millis() as u64;
+                    match read_res {
+                        Ok(batches) => {
+                            let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
+                            let approx_bytes: usize = batches.iter().map(|b| b.payload.get_array_memory_size().max(64)).sum();
+                            if lim.acquire(rows, approx_bytes as u64, stop_flag) {
+                                cancel_ref.store(true, Ordering::Release);
+                                break;
+                            }
+                            let done = CompletedSplit {
+                                seq_id: task.seq_id, split_desc: task.split_desc, next_cursor: task.next_cursor,
+                                incremental_cursor: task.incremental_cursor, batches, elapsed_ms, approx_bytes,
+                            };
+                            if guard.tx.send(Ok(done)).is_err() { break; }
+                        }
+                        Err(e) => {
+                            cancel_ref.store(true, Ordering::Release);
+                            let _ = guard.tx.send(Err(e));
+                            break;
+                        }
+                    }
                 }
-            });
+            }));
         }
         drop(res_tx);
         drop(task_rx);
@@ -272,46 +272,41 @@ where
                 cancel.store(true, Ordering::Release);
                 break;
             }
-            while !exhausted
+            while (!exhausted || pending_task.is_some())
                 && !cancel.load(Ordering::Acquire)
                 && !stop_flag.is_some_and(|f| f.load(Ordering::Acquire))
                 && inflight < max_inflight
                 && (reorder_bytes < mem_cap || !reorder.contains_key(&next_commit_seq) && inflight == 0)
             {
-                let next_pair = if let Some(pair) = fenced.take() {
-                    Ok(Some(pair))
+                let task = if let Some(t) = pending_task.take() {
+                    t
                 } else {
-                    enumerator.next_split(src_spec, enum_cur.as_ref(), adaptive.current_rows())
-                };
-                match next_pair {
-                    Ok(Some((split_desc, next_cursor))) => {
-                        enum_cur = Some(next_cursor.clone());
-                        let incremental_cursor =
-                            enumerator.extract_incremental_resume_cursor(&next_cursor);
-                        let task = SplitTask {
-                            seq_id: next_dispatch_seq,
-                            split_desc,
-                            next_cursor,
-                            incremental_cursor,
-                        };
-                        if task_tx.send(task).is_err() {
-                            break;
+                    let next_pair = if let Some(pair) = fenced.take() {
+                        Ok(Some(pair))
+                    } else {
+                        enumerator.next_split(src_spec, enum_cur.as_ref(), adaptive.current_rows())
+                    };
+                    match next_pair {
+                        Ok(Some((split_desc, next_cursor))) => {
+                            enum_cur = Some(next_cursor.clone());
+                            let incremental_cursor = enumerator.extract_incremental_resume_cursor(&next_cursor);
+                            let seq_id = next_dispatch_seq;
+                            next_dispatch_seq += 1;
+                            SplitTask { seq_id, split_desc, next_cursor, incremental_cursor }
                         }
-                        next_dispatch_seq += 1;
-                        inflight += 1;
+                        Ok(None) => { exhausted = true; break; }
+                        Err(e) => { first_err = Some(e); cancel.store(true, Ordering::Release); break; }
                     }
-                    Ok(None) => {
-                        exhausted = true;
-                        break;
-                    }
-                    Err(e) => {
-                        first_err = Some(e);
-                        cancel.store(true, Ordering::Release);
+                };
+                match task_tx.try_send(task) {
+                    Ok(()) => inflight += 1,
+                    Err(mpsc::TrySendError::Full(t) | mpsc::TrySendError::Disconnected(t)) => {
+                        pending_task = Some(t);
                         break;
                     }
                 }
             }
-            if first_err.is_some() || (exhausted && inflight == 0 && reorder.is_empty()) {
+            if first_err.is_some() || (exhausted && pending_task.is_none() && inflight == 0 && reorder.is_empty()) {
                 break;
             }
             match res_rx.recv_timeout(Duration::from_millis(50)) {
@@ -340,22 +335,31 @@ where
                             }
                         }
                     }
-                    if interrupted || first_err.is_some() {
-                        break;
-                    }
+                    if interrupted || first_err.is_some() { break; }
                 }
-                Ok(Err(e)) => {
-                    first_err = Some(e);
+                Ok(Err(e)) => { first_err = Some(e); cancel.store(true, Ordering::Release); break; }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                        interrupted = true;
+                    } else if !exhausted || pending_task.is_some() || inflight > 0 || !reorder.is_empty() {
+                        first_err = Some(ConnectorError::Protocol(
+                            "split worker pool disconnected before snapshot completed".into(),
+                        ));
+                    }
                     cancel.store(true, Ordering::Release);
                     break;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
         cancel.store(true, Ordering::Release);
         drop(task_tx);
         drop(res_rx);
+        for h in handles {
+            if h.join().is_err() && first_err.is_none() {
+                first_err = Some(ConnectorError::Protocol("split worker panicked".into()));
+            }
+        }
     });
 
     if let Some(e) = first_err {

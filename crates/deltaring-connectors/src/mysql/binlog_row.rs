@@ -250,21 +250,28 @@ pub(crate) fn decode_rows_event_v2<'a>(
             tmap.col_types.len(), reg.schema.fields().len(), tmap.database, tmap.table
         )));
     }
-    if body.len() < 10 { return Err(MysqlError::Protocol("truncated ROWS_EVENT_V2".into())); }
-    let extra_len = u16::from_le_bytes([body[8], body[9]]) as usize;
-    if extra_len < 2 || 8 + extra_len > body.len() {
-        return Err(MysqlError::Protocol("invalid ROWS_EVENT_V2 extra_data_len".into()));
+    let is_v2 = matches!(event_type, 30..=32);
+    if body.len() < if is_v2 { 10 } else { 8 } {
+        return Err(MysqlError::Protocol("truncated ROWS_EVENT".into()));
     }
-    let mut off = 8 + extra_len;
+    let mut off = if is_v2 {
+        let extra_len = u16::from_le_bytes([body[8], body[9]]) as usize;
+        if extra_len < 2 || 8 + extra_len > body.len() {
+            return Err(MysqlError::Protocol("invalid ROWS_EVENT_V2 extra_data_len".into()));
+        }
+        8 + extra_len
+    } else {
+        8
+    };
     let ncols = usize::try_from(read_lenenc_int(body, &mut off)?.unwrap_or(0))
-        .map_err(|_| MysqlError::Protocol("ROWS_EVENT_V2 ncols overflow".into()))?;
-    if ncols == 0 { return Err(MysqlError::Protocol("ROWS_EVENT_V2 ncols == 0".into())); }
+        .map_err(|_| MysqlError::Protocol("ROWS_EVENT ncols overflow".into()))?;
+    if ncols == 0 { return Err(MysqlError::Protocol("ROWS_EVENT ncols == 0".into())); }
     let bm_len = ncols.div_ceil(8);
     let bm1_end = off.checked_add(bm_len).filter(|&e| e <= body.len())
         .ok_or_else(|| MysqlError::Protocol("truncated present_bitmap1".into()))?;
     let bm1 = &body[off..bm1_end];
     off = bm1_end;
-    let bm2 = if event_type == 31 {
+    let bm2 = if matches!(event_type, 24 | 31) {
         let bm2_end = off.checked_add(bm_len).filter(|&e| e <= body.len())
             .ok_or_else(|| MysqlError::Protocol("truncated present_bitmap2".into()))?;
         let s = &body[off..bm2_end];
@@ -310,12 +317,12 @@ pub(crate) fn decode_rows_event_v2<'a>(
     while off < body.len() {
         let start_off = off;
         match event_type {
-            30 => {
+            23 | 30 => {
                 read_image(body, &mut off, bm1, &mut cells)?;
                 weights.push(1i32);
                 kinds.push(RowKind::Insert as u8);
             }
-            31 => {
+            24 | 31 => {
                 let before_start = cells.len();
                 read_image(body, &mut off, bm1, &mut cells)?;
                 let after_start = cells.len();
@@ -333,7 +340,7 @@ pub(crate) fn decode_rows_event_v2<'a>(
                 weights.push(1i32);
                 kinds.push(RowKind::UpdateAfter as u8);
             }
-            32 => {
+            25 | 32 => {
                 read_image(body, &mut off, bm1, &mut cells)?;
                 weights.push(-1i32);
                 kinds.push(RowKind::Delete as u8);
@@ -356,7 +363,7 @@ pub(crate) fn decode_rows_event_v2<'a>(
         qb.envelope.flags |= deltaring_core::frame_flags::HAS_Z_WEIGHTS;
     }
     let mut cb = ChangelogBatch::from_deltaring(qb).with_row_kinds(ScalarBuffer::from(kinds));
-    if event_type == 31 && (0..schema_cols.min(ncols)).any(|i| (bm2[i / 8] & (1 << (i % 8))) == 0) {
+    if matches!(event_type, 24 | 31) && (0..schema_cols.min(ncols)).any(|i| (bm2[i / 8] & (1 << (i % 8))) == 0) {
         let mask: Vec<bool> = (0..schema_cols)
             .map(|i| reg.pk_indices.contains(&i) || (i < ncols && (bm2[i / 8] & (1 << (i % 8))) != 0))
             .collect();
@@ -609,5 +616,52 @@ mod tests {
         // ncols = 1, present_bitmap = 0x00, trailing byte -> must return Err, never infinite loop!
         let bad_zero_bm = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0x00, 0xFF];
         assert!(decode_rows_event_v2(30, &bad_zero_bm, &tmap, &reg, 1).is_err());
+    }
+
+    #[test]
+    fn mariadb_v1_rows_events_23_24_25_decode_with_8b_header_and_minimal_update_mask() {
+        use arrow_array::{Int64Array, StringViewArray};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+            Field::new("note", DataType::Utf8View, true),
+        ]));
+        let tmap = MysqlTableMapEntry {
+            table_id: 7, database: "mdb".into(), table: "orders".into(),
+            col_types: vec![8, 15, 15], col_meta: vec![0, 255, 255],
+        };
+        let mut reg = RegisteredMysqlTable::from_schema(schema);
+        reg.pk_indices = vec![0];
+
+        // WRITE_ROWS_EVENT_V1 (23): 8B header (NO extra_data_len), ncols=3, bm1=0x07
+        let mut ins_body = vec![7, 0, 0, 0, 0, 0, 1, 0, 3, 0x07, 0x00];
+        ins_body.extend_from_slice(&101i64.to_le_bytes());
+        ins_body.push(5); ins_body.extend_from_slice(b"alice");
+        ins_body.push(2); ins_body.extend_from_slice(b"ok");
+        let ins = decode_rows_event_v2(23, &ins_body, &tmap, &reg, 1).unwrap();
+        assert_eq!(ins.batch.num_rows(), 1);
+        assert_eq!(ins.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::Insert as u8]);
+        assert_eq!(ins.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 101);
+        assert_eq!(ins.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "alice");
+
+        // UPDATE_ROWS_EVENT_V1 (24): 8B header, minimal bm1=0x01 (id), bm2=0x02 (name only -> PK backfilled + changed_cols_mask!)
+        let mut upd_body = vec![7, 0, 0, 0, 0, 0, 1, 0, 3, 0x01, 0x02];
+        upd_body.push(0x00); upd_body.extend_from_slice(&101i64.to_le_bytes());
+        upd_body.push(0x00); upd_body.push(3); upd_body.extend_from_slice(b"bob");
+        let upd = decode_rows_event_v2(24, &upd_body, &tmap, &reg, 2).unwrap();
+        assert_eq!(upd.batch.num_rows(), 2);
+        assert_eq!(upd.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::UpdateBefore as u8, RowKind::UpdateAfter as u8]);
+        assert_eq!(upd.changed_cols_mask.as_deref(), Some(&[true, true, false][..]));
+        let ids = upd.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!((ids.value(0), ids.value(1)), (101, 101));
+        assert_eq!(upd.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(1), "bob");
+
+        // DELETE_ROWS_EVENT_V1 (25): 8B header, key-only bm1=0x01
+        let mut del_body = vec![7, 0, 0, 0, 0, 0, 1, 0, 3, 0x01, 0x00];
+        del_body.extend_from_slice(&101i64.to_le_bytes());
+        let del = decode_rows_event_v2(25, &del_body, &tmap, &reg, 3).unwrap();
+        assert_eq!(del.batch.num_rows(), 1);
+        assert_eq!(del.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::Delete as u8]);
+        assert_eq!(del.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 101);
     }
 }

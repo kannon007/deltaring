@@ -16,9 +16,12 @@ use crate::job::{
 use crate::model::{ConnectorError, OpaqueCursor, TableId, TableSpec, WriteMode};
 use crate::runner::backfill_bg::{BackgroundBackfillManager, BackfillMsg};
 use crate::runner::checkpoint_store::FsSyncCheckpointStore;
-use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::job_runner::JobConnectorHost;
-use crate::runner::job_stream_init::{discover_matched_tables, validate_matched_tables};
+use crate::runner::job_stream_init::{
+    discover_matched_tables, find_table_by_name, maybe_attach_driver_fingerprint,
+    validate_matched_tables,
+};
+use crate::runner::recover::clear_table_fingerprint_files;
 use crate::runner::resource_guard::ResourceGuard;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::MultiTableVoqDriver;
@@ -181,15 +184,21 @@ pub(crate) fn start_background_table_backfill(
     }
     let low_fence = fence.cursor().clone();
     cdc.register_table_schema(tspec)?;
-    if !is_recovery {
-        let target_tbl = spec.sink.target_table_for(&tspec.id);
-        let ord = driver.allocate_table_ordinal(&target_tbl);
+    let target_tbl = spec.sink.target_table_for(&tspec.id);
+    let ord = driver.allocate_table_ordinal(&target_tbl);
+    if is_recovery {
+        clear_table_fingerprint_files(&spec.state.checkpoint_dir, ord);
+        let _ = driver.prepare_table_for_online_recovery(tspec.clone(), transform)?;
+    } else {
         let eff_spec = match transform.as_deref_mut() {
             Some(tr) => tr.output_table_spec(tspec)?,
             None => tspec.clone(),
         };
         let sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
         driver.register_table_sink_with_transform(tspec.clone(), sink, write_mode, transform)?;
+        if driver.quarantined_table_ids().contains(&tspec.id) {
+            return Ok(());
+        }
         maybe_attach_driver_fingerprint(spec, driver, fjall, &eff_spec, &target_tbl, ord)?;
     }
     driver.begin_table_backfill(&tspec.id, low_fence.clone())?;
@@ -303,48 +312,28 @@ pub(crate) fn handle_online_recover_requests(
     };
     let matched = match discover_matched_tables(&mut *src, &spec.tables) {
         Ok(m) => m,
-        Err(e) => {
-            status.last_reload_error = Some(redact_secrets(&format!("online recover discover_tables: {e}"), &secrets));
-            return;
-        }
+        Err(e) => { status.last_reload_error = Some(redact_secrets(&format!("online recover discover_tables: {e}"), &secrets)); return; }
+    };
+    let transform_target = match validate_matched_tables(spec, &matched) {
+        Ok(t) => t,
+        Err(e) => { status.last_reload_error = Some(redact_secrets(&format!("online recover validate_tables: {e}"), &secrets)); return; }
     };
     for req in requests {
         let Some(tspec) = find_table_by_name(&matched, req) else { continue; };
         if !driver.quarantined_table_ids().contains(&tspec.id) { continue; }
-        if let Err(e) = start_background_table_backfill(
-            spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, None,
-        ) {
+        let target_tbl = spec.sink.target_table_for(&tspec.id);
+        let ord = driver.allocate_table_ordinal(&target_tbl);
+        let transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
+            match host.build_table_transform(spec, tspec, ord) {
+                Ok(t) => t,
+                Err(e) => { status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets)); continue; }
+            }
+        } else { None };
+        if let Err(e) = start_background_table_backfill(spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, transform) {
             status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets));
         }
     }
     sync_status_from_driver(status, driver);
-}
-
-pub(crate) fn maybe_attach_driver_fingerprint(
-    spec: &JobSpec,
-    driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>,
-    fjall: &Arc<dyn StateStore>,
-    src_spec: &TableSpec,
-    target_tbl: &TableId,
-    table_ord: u32,
-) -> Result<(), ConnectorError> {
-    if !spec.reconcile.track_fingerprints {
-        return Ok(());
-    }
-    let tbl_key = target_tbl.canonical_key();
-    let expected_ep = driver.checkpoint().table_epochs.get(&tbl_key).copied().unwrap_or(0);
-    let key_store = spec.reconcile.key_tracked_fingerprints.then(|| Arc::clone(fjall));
-    let fp = TableFingerprintSession::open_or_init(
-        &spec.state.checkpoint_dir,
-        table_ord,
-        expected_ep,
-        src_spec,
-        spec.reconcile.vnode_buckets,
-        key_store,
-        spec.reconcile.checksum_columns.clone(),
-    )?;
-    driver.register_table_fingerprint(src_spec.id.clone(), fp);
-    Ok(())
 }
 
 /// Polls [`ResourceGuard`] and updates `status` RSS/disk metrics + `PausedBackpressure` state.
@@ -380,14 +369,5 @@ pub fn table_needs_transform(
     if transform_target == Some(table) {
         return true;
     }
-    spec.transform.as_ref().is_some_and(|tr| tr.privacy.is_some() && tr.table.is_none())
-}
-
-/// Matches a `join_route.tables` name against a discovered `TableSpec`.
-pub(crate) fn find_table_by_name<'a>(matched: &'a [TableSpec], name: &str) -> Option<&'a TableSpec> {
-    matched.iter().find(|t| {
-        t.id.qualified_name() == name
-            || format!("{}.{}", t.id.namespace, t.id.name) == name
-            || t.id.name == name
-    })
+    spec.transform.as_ref().is_some_and(|tr| tr.privacy.is_some())
 }

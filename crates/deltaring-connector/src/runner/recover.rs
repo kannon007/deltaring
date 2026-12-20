@@ -14,13 +14,13 @@ use crate::job::{
     write_status_atomic, JobControlSignals, JobReadMode, JobRunState, JobSpec, JobStatus,
 };
 use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, WriteMode};
+use crate::runner::c2_guard::enforce_job_new_column_guard_on_ckpt;
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
 use crate::runner::fingerprint_io::{
     fingerprint_delta_path, fingerprint_file_path, fingerprint_staged_path,
 };
 use crate::runner::job_runner::{
-    allocate_or_load_table_ord, discover_matched_tables, table_needs_transform,
-    validate_matched_tables, JobConnectorHost,
+    discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
 use crate::runner::snapshot_runner::{run_table_snapshot_sync_with_options, SnapshotRunOptions};
@@ -221,19 +221,23 @@ pub fn recover_quarantined_table(
         None
     };
 
+    let ord = ckpt.allocate_table_ordinal(&tbl_key);
+    let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
+        host.build_table_transform(spec, &tspec, ord)?
+    } else {
+        None
+    };
+    let _ = enforce_job_new_column_guard_on_ckpt(
+        spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt, transform.as_mut(),
+    )?;
+
     // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table.
     ckpt.state.table_progress.remove(&tbl_key);
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);
     ckpt.table_numeric_checksums.remove(&tbl_key);
     ckpt_store.save(&ckpt)?;
 
-    let ord = allocate_or_load_table_ord(&mut ckpt_store, pipeline_id, &target_tbl)?;
     clear_table_fingerprint_files(&spec.state.checkpoint_dir, ord);
-    let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
-        host.build_table_transform(spec, &tspec, ord)?
-    } else {
-        None
-    };
     let eff_pk = match transform.as_deref_mut() {
         Some(tr) => tr.output_table_spec(&tspec)?.pk_columns,
         None => tspec.pk_columns.clone(),

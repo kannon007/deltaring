@@ -26,7 +26,8 @@ use crate::bigquery::sql::{
     esc_ident, fq_table, normalize_watermark_param, unique_bq_job_id,
 };
 use crate::bigquery::types::{
-    arrow_type_to_bq_type, bq_schema_to_arrow_schema, decode_bq_rows_to_delta_batch,
+    arrow_type_to_bq_type, bq_schema_to_arrow_schema, canonicalize_bq_type,
+    decode_bq_rows_to_delta_batch,
 };
 
 /// Watermark cursor serialized inside [`OpaqueCursor`] for BigQuery `IncrementalBatch`.
@@ -120,7 +121,7 @@ impl BigQuerySource {
     fn watermark_bq_type(&mut self, wm_col: &str) -> Result<String, ConnectorError> {
         let meta = self.fetch_table_meta(false)?;
         if let Some(f) = meta.fields.iter().find(|f| f.name.eq_ignore_ascii_case(wm_col)) {
-            return Ok(f.field_type.to_ascii_uppercase());
+            return Ok(canonicalize_bq_type(&f.field_type));
         }
         if let Some(ref sc) = self.cached_schema {
             if let Ok(idx) = sc.index_of(wm_col) { return Ok(arrow_type_to_bq_type(sc.field(idx).data_type()).to_string()); }
@@ -170,8 +171,10 @@ impl SplitEnumerator for BigQuerySource {
         self.incremental_until = None;
         self.incremental_empty = false;
         self.incremental_since = since.map(|c| {
-            serde_json::from_slice::<BqWatermarkCursor>(c.raw_bytes())
-                .map_err(|e| ConnectorError::Protocol(format!("corrupt BigQuery incremental cursor: {e}")))
+            let mut cur = serde_json::from_slice::<BqWatermarkCursor>(c.raw_bytes())
+                .map_err(|e| ConnectorError::Protocol(format!("corrupt BigQuery incremental cursor: {e}")))?;
+            cur.bq_type = canonicalize_bq_type(&cur.bq_type);
+            Ok::<_, ConnectorError>(cur)
         }).transpose()?;
         Ok(())
     }

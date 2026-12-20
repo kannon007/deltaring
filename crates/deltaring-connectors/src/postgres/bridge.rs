@@ -300,25 +300,21 @@ impl PgWalDbLogBridge {
                 };
                 let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_deref())?;
                 if new_d.has_parse_error {
-                    let eff_pk = match old_pk {
-                        Some(p) => Some(p),
-                        None => self.encode_single_pk(&new_d.batch)?,
+                    let (pb, pk_err) = match probe_batch {
+                        Some(pb) => (pb, probe_pk_err),
+                        None => decode_pk_only_tuple(&schema, &self.dblog.config().pk_columns, new_tuple)?,
                     };
+                    let eff_pk = if pk_err { None } else { match old_pk { Some(p) => Some(p), None => self.encode_single_pk(&pb)? } };
                     let mut out = Vec::new();
-                    if !self.dblog.cursor().backfill_complete && !probe_pk_err && eff_pk.is_some() {
-                        if let Some(pb) = probe_batch {
-                            self.check_staged_budget(xid, 2)?;
-                            out = self.dblog.on_wal_mutation(WalMutation::DeleteByKey { xid, key_row: pb })?;
-                        }
+                    if !self.dblog.cursor().backfill_complete && !pk_err && eff_pk.is_some() {
+                        self.check_staged_budget(xid, 2)?;
+                        out = self.dblog.on_wal_mutation(WalMutation::DeleteByKey { xid, key_row: pb })?;
                     }
                     self.stage_parse_dlq(xid, eff_pk, new_d.batch)?;
                     return Ok(out);
                 }
                 self.check_staged_budget(xid, 1)?;
-                let new_pk = match old_pk {
-                    Some(p) => Some(p),
-                    None => self.encode_single_pk(&new_d.batch)?,
-                };
+                let new_pk = match old_pk { Some(p) => Some(p), None => self.encode_single_pk(&new_d.batch)? };
                 let out = self.dblog.on_wal_mutation(WalMutation::Upsert { xid, row: new_d.batch })?;
                 self.stage_toast_replace(xid, None, new_pk, new_d.raw_cols);
                 Ok(out)
@@ -489,5 +485,72 @@ mod tests {
         let post_ddl = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 400, end_lsn: 420, commit_ts_us: 40 }).unwrap();
         let dec = post_ddl[0].payload.column_by_name("amt").unwrap().as_any().downcast_ref::<Decimal128Array>().unwrap();
         assert!(dec.is_null(0), "changed atttypmod must remap cached col to Null, not leak old precision/scale");
+    }
+
+    #[test]
+    fn dirty_non_toast_update_during_backfill_deletes_stale_snapshot_key() {
+        use arrow_array::{Date32Array, Int64Array};
+        use deltaring_connector::dblog::WatermarkBound;
+        let rel = PgRelation {
+            rel_id: 200, namespace: "public".into(), name: "events".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "dt".into(), type_oid: 1082, atttypmod: -1 },
+            ],
+        };
+        let schema = rel.to_arrow_schema().unwrap();
+        let cfg = DbLogConfig {
+            pipeline_id: 1, table_id: 1, vnode_id: 0, schema_ver: 1, epoch_id: 1,
+            pk_columns: vec!["id".into()], min_chunk_rows: 1, max_chunk_rows: 100,
+            initial_chunk_rows: 10, target_chunk_bytes: 65536, target_chunk_delta_ts: 1000,
+        };
+        let cursor = DbLogCursor::initial(1, 10);
+        let dblog = DbLogWatermarkMachine::from_cursor(cfg, Arc::clone(&schema), cursor).unwrap();
+        let mut bridge = PgWalDbLogBridge::new(dblog).with_target_table("public", "events");
+        bridge.on_pgoutput(PgOutputMessage::Relation(rel)).unwrap();
+
+        // Open chunk 1 watermark window with snapshot rows id=0 (clean control), id=1 (target), id=2 (clean)
+        let chunk_spec = bridge.dblog().plan_next_chunk(None, true);
+        let cid = chunk_spec.chunk_id;
+        bridge.dblog_mut().register_chunk(chunk_spec).unwrap();
+        let snap_rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![0, 1, 2])),
+                Arc::new(Date32Array::from(vec![Some(19000), Some(19001), Some(19002)])),
+            ],
+        ).unwrap();
+        bridge.dblog_mut().on_wal_mutation(WalMutation::Watermark { xid: None, lsn: 10, chunk_id: cid, bound: WatermarkBound::Low }).unwrap();
+        bridge.dblog_mut().supply_chunk_snapshot(cid, snap_rb, None, true).unwrap();
+
+        // Non-TOAST UPDATE on REPLICA IDENTITY DEFAULT (old_tuple=None) with valid PK id=1 + dirty non-PK date='infinity'
+        // AND a second UPDATE with invalid PK id='bad_pk' (must NOT delete fallback id=0!)
+        bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 20, commit_ts_us: 100, xid: 50 }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Update {
+            rel_id: 200, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"infinity")],
+        }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Update {
+            rel_id: 200, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"not_an_int"), TupleField::Text(b"2026-01-01")],
+        }).unwrap();
+        let mut emitted = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 20, end_lsn: 25, commit_ts_us: 100 }).unwrap();
+        emitted.extend(bridge.dblog_mut().on_wal_mutation(WalMutation::Watermark { xid: None, lsn: 30, chunk_id: cid, bound: WatermarkBound::High }).unwrap());
+
+        let mut live_ids = Vec::new();
+        let mut dlq_total = 0usize;
+        for f in &emitted {
+            dlq_total += f.dlq_count();
+            let ids = f.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            for r in 0..f.num_rows() {
+                if f.is_row_valid(r) {
+                    live_ids.push(ids.value(r));
+                }
+            }
+        }
+        assert_eq!(dlq_total, 2, "both dirty updates must route to DLQ");
+        assert!(!live_ids.contains(&1), "stale backfill row id=1 must be removed by DeleteByKey: {live_ids:?}");
+        assert!(live_ids.contains(&0), "dirty PK update must NOT falsely delete fallback row id=0: {live_ids:?}");
+        assert!(live_ids.contains(&2), "untouched row id=2 must survive: {live_ids:?}");
     }
 }

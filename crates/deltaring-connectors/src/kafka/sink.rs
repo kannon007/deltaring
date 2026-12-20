@@ -126,39 +126,31 @@ impl KafkaTransactionalSink {
     }
 
     fn add_partitions_to_txn(&mut self, new_parts: &[i32]) -> Result<(), ConnectorError> {
-        if new_parts.is_empty() {
-            return Ok(());
-        }
-        let Some(ref txn_id) = self.cfg.transactional_id else {
-            return Ok(());
-        };
+        if new_parts.is_empty() { return Ok(()); }
+        let Some(txn_id) = self.cfg.transactional_id.clone() else { return Ok(()); };
         for attempt in 0..6 {
-            let res = self
-                .cluster
-                .txn_coordinator_conn(txn_id)?
-                .add_partitions_to_txn_v0(
-                    txn_id,
-                    self.producer_id,
-                    self.producer_epoch,
-                    &self.cfg.topic,
-                    new_parts,
-                )?;
-            let mut retriable = false;
+            let res = match self.cluster.txn_coordinator_conn(&txn_id).and_then(|c| {
+                c.add_partitions_to_txn_v0(&txn_id, self.producer_id, self.producer_epoch, &self.cfg.topic, new_parts)
+            }) {
+                Ok(r) => r,
+                Err(e) => { self.cluster.invalidate_txn_coordinator(&txn_id); return Err(e); }
+            };
+            let (mut retriable, mut need_inv) = (false, false);
             for (p, err) in res {
                 if err == 0 {
                     self.txn_partitions.insert(p);
-                } else if is_retriable_kafka_error(err) && attempt < 5 {
-                    retriable = true;
                 } else {
-                    return Err(ConnectorError::Protocol(format!(
-                        "Kafka AddPartitionsToTxn {}[{p}] error_code={err}",
-                        self.cfg.topic
-                    )));
+                    if matches!(err, 15 | 16) { need_inv = true; }
+                    if is_retriable_kafka_error(err) && attempt < 5 {
+                        retriable = true;
+                    } else {
+                        if need_inv { self.cluster.invalidate_txn_coordinator(&txn_id); }
+                        return Err(ConnectorError::Protocol(format!("Kafka AddPartitionsToTxn {}[{p}] error_code={err}", self.cfg.topic)));
+                    }
                 }
             }
-            if !retriable {
-                return Ok(());
-            }
+            if !retriable { return Ok(()); }
+            if need_inv { self.cluster.invalidate_txn_coordinator(&txn_id); }
             thread::sleep(Duration::from_millis(150));
         }
         Err(ConnectorError::Transport("Kafka AddPartitionsToTxn retries exhausted".into()))
@@ -169,26 +161,22 @@ impl KafkaTransactionalSink {
             self.txn_partitions.clear();
             return Ok(());
         }
-        let Some(txn_id) = self.cfg.transactional_id.clone() else {
-            return Ok(());
-        };
+        let Some(txn_id) = self.cfg.transactional_id.clone() else { return Ok(()); };
         for attempt in 0..8 {
-            let err = self
-                .cluster
-                .txn_coordinator_conn(&txn_id)?
-                .end_txn_v0(&txn_id, self.producer_id, self.producer_epoch, commit)?;
-            if err == 0 {
-                self.txn_partitions.clear();
-                return Ok(());
-            }
+            let err = match self.cluster.txn_coordinator_conn(&txn_id).and_then(|c| {
+                c.end_txn_v0(&txn_id, self.producer_id, self.producer_epoch, commit)
+            }) {
+                Ok(code) => code,
+                Err(e) => { self.cluster.invalidate_txn_coordinator(&txn_id); return Err(e); }
+            };
+            if err == 0 { self.txn_partitions.clear(); return Ok(()); }
+            if matches!(err, 15 | 16) { self.cluster.invalidate_txn_coordinator(&txn_id); }
             if is_retriable_kafka_error(err) && attempt < 7 {
                 thread::sleep(Duration::from_millis(150));
                 continue;
             }
             self.cluster.invalidate_txn_coordinator(&txn_id);
-            return Err(ConnectorError::Protocol(format!(
-                "Kafka EndTxn(commit={commit}) failed error_code={err}"
-            )));
+            return Err(ConnectorError::Protocol(format!("Kafka EndTxn(commit={commit}) failed error_code={err}")));
         }
         Err(ConnectorError::Transport("Kafka EndTxn retries exhausted".into()))
     }
@@ -265,19 +253,20 @@ fn init_producer(
                 ConnectorError::InvalidInput("transactional Kafka sink requires transactional_id".into())
             })?;
             for attempt in 0..10 {
-                let (err, pid, epoch) = cluster
-                    .txn_coordinator_conn(txn_id)?
-                    .init_producer_id_v0(Some(txn_id), cfg.transaction_timeout_ms as i32)?;
-                if err == 0 {
-                    return Ok((pid, epoch));
-                }
+                let (err, pid, epoch) = match cluster
+                    .txn_coordinator_conn(txn_id)
+                    .and_then(|c| c.init_producer_id_v0(Some(txn_id), cfg.transaction_timeout_ms as i32))
+                {
+                    Ok(v) => v,
+                    Err(e) => { cluster.invalidate_txn_coordinator(txn_id); return Err(e); }
+                };
+                if err == 0 { return Ok((pid, epoch)); }
+                if matches!(err, 15 | 16) { cluster.invalidate_txn_coordinator(txn_id); }
                 if is_retriable_kafka_error(err) && attempt < 9 {
                     thread::sleep(Duration::from_millis(200));
                     continue;
                 }
-                return Err(ConnectorError::Protocol(format!(
-                    "Kafka InitProducerId('{txn_id}') error_code={err}"
-                )));
+                return Err(ConnectorError::Protocol(format!("Kafka InitProducerId('{txn_id}') error_code={err}")));
             }
             Err(ConnectorError::Transport("Kafka transactional InitProducerId retries exhausted".into()))
         }
@@ -548,5 +537,297 @@ mod tests {
         drop(sink_json);
         let _ = h0.join();
         let _ = h1.join();
+    }
+
+    #[test]
+    fn single_broker_partial_produce_error_advances_sibling_partition_seq_and_evicts_dead_conn() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port() as i32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let drop_conns_left = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let (stop_bg, drop_bg, acc_bg) = (Arc::clone(&stop), Arc::clone(&drop_conns_left), Arc::clone(&accepted));
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                acc_bg.fetch_add(1, Ordering::Relaxed);
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                loop {
+                    let mut lb = [0u8; 4];
+                    if s.read_exact(&mut lb).is_err() { break; }
+                    let rlen = i32::from_be_bytes(lb) as usize;
+                    let mut req = vec![0u8; rlen];
+                    if s.read_exact(&mut req).is_err() { break; }
+                    let api_key = i16::from_be_bytes([req[0], req[1]]);
+                    let corr_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    let mut body = Vec::new();
+                    match api_key {
+                        3 => {
+                            // 1 broker leading BOTH partition 0 and partition 1
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "127.0.0.1");
+                            body.extend_from_slice(&port.to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            push_kstr(&mut body, "events");
+                            body.push(0);
+                            body.extend_from_slice(&2i32.to_be_bytes());
+                            for pid in [0i32, 1i32] {
+                                body.extend_from_slice(&0i16.to_be_bytes());
+                                body.extend_from_slice(&pid.to_be_bytes());
+                                body.extend_from_slice(&1i32.to_be_bytes());
+                                body.extend_from_slice(&0i32.to_be_bytes());
+                                body.extend_from_slice(&0i32.to_be_bytes());
+                            }
+                        }
+                        22 => {
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&77i64.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                        }
+                        0 => {
+                            if drop_bg.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_ok() {
+                                break; // drop TCP conn mid-produce!
+                            }
+                            // Return [p0: error_code=10 (MESSAGE_TOO_LARGE), p1: error_code=0 (OK)] in same response!
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "events");
+                            body.extend_from_slice(&2i32.to_be_bytes());
+                            for (pid, err) in [(0i32, 10i16), (1i32, 0i16)] {
+                                body.extend_from_slice(&pid.to_be_bytes());
+                                body.extend_from_slice(&err.to_be_bytes());
+                                body.extend_from_slice(&0i64.to_be_bytes());
+                                body.extend_from_slice(&(-1i64).to_be_bytes());
+                                body.extend_from_slice(&0i64.to_be_bytes());
+                            }
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                        }
+                        _ => break,
+                    }
+                    let mut frame = Vec::with_capacity(8 + body.len());
+                    frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
+                    frame.extend_from_slice(&corr_id.to_be_bytes());
+                    frame.extend_from_slice(&body);
+                    if s.write_all(&frame).is_err() { break; }
+                    let _ = s.flush();
+                }
+            }
+        });
+
+        let cfg = KafkaSinkRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec![format!("127.0.0.1:{port}")], client_id: "test-sib".into(), sasl: None,
+                connect_timeout: Duration::from_secs(2), io_timeout: Duration::from_secs(2), tls: None,
+            },
+            topic: "events".into(), compression: KafkaCompression::None,
+            commit_mode: KafkaSinkCommitMode::Idempotent, transactional_id: None,
+            transaction_timeout_ms: 5000, key_columns: vec![], pipeline_id: 1,
+        };
+        let mut sink = KafkaTransactionalSink::connect(cfg, Arc::new(JsonlCodec)).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2]))]).unwrap();
+        sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+        let err = sink.write_op(SinkWriteOp::Append(&rb)).unwrap_err();
+        assert!(format!("{err}").contains("error_code=10"));
+        // Even though p0 failed BEFORE p1 in the same broker response, p1 succeeded -> next_seq[1] MUST advance!
+        assert_eq!(sink.next_seq.get(&0).copied(), None);
+        assert_eq!(sink.next_seq.get(&1).copied(), Some(1), "sibling succeeded partition on same broker MUST advance next_seq");
+
+        // All 4 attempts drop TCP -> attempt==3 MUST evict broken conn so a subsequent call reconnects cleanly!
+        drop_conns_left.store(4, Ordering::Release);
+        let err2 = sink.write_op(SinkWriteOp::Append(&rb)).unwrap_err();
+        assert!(matches!(err2, ConnectorError::Transport(_) | ConnectorError::Io(_)));
+        let conns_before = accepted.load(Ordering::Relaxed);
+        // Next call must open a fresh TCP connection (not reuse the evicted dead socket)
+        let _ = sink.write_op(SinkWriteOp::Append(&rb));
+        assert!(accepted.load(Ordering::Relaxed) > conns_before, "broken conn from attempt==3 must be evicted");
+
+        stop.store(true, Ordering::Relaxed);
+        drop(sink);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn transactional_sink_invalidates_coordinator_on_15_16_and_transport_drop() {
+        use std::sync::atomic::AtomicI32;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p1 = l1.local_addr().unwrap().port() as i32;
+        let l2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p2 = l2.local_addr().unwrap().port() as i32;
+
+        let active_coord_port = Arc::new(AtomicI32::new(p1));
+        let init_err_b1 = Arc::new(AtomicI16::new(16)); // NOT_COORDINATOR on b1 -> forces failover to b2
+        let add_err_b2 = Arc::new(AtomicI16::new(15));  // COORDINATOR_NOT_AVAILABLE on b2 -> forces failover to b1
+        let drop_end_b1 = Arc::new(AtomicBool::new(true)); // TCP drop on EndTxn at b1 -> evicts dead socket!
+
+        let spawn_coord = |listener: TcpListener, my_node: i32, my_port: i32,
+                           active_port: Arc<AtomicI32>, init_err: Arc<AtomicI16>,
+                           add_err: Arc<AtomicI16>, drop_end: Arc<AtomicBool>,
+                           stop_f: Arc<AtomicBool>| {
+            thread::spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let mut workers = Vec::new();
+                while !stop_f.load(Ordering::Relaxed) {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let (ap, ie, ae, de) = (
+                        Arc::clone(&active_port), Arc::clone(&init_err),
+                        Arc::clone(&add_err), Arc::clone(&drop_end),
+                    );
+                    workers.push(thread::spawn(move || {
+                        s.set_nonblocking(false).unwrap();
+                        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        loop {
+                            let mut lb = [0u8; 4];
+                            if s.read_exact(&mut lb).is_err() { break; }
+                            let rlen = i32::from_be_bytes(lb) as usize;
+                            let mut req = vec![0u8; rlen];
+                            if s.read_exact(&mut req).is_err() { break; }
+                            let api_key = i16::from_be_bytes([req[0], req[1]]);
+                            let corr_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                            let mut body = Vec::new();
+                            match api_key {
+                                3 => {
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&2i32.to_be_bytes());
+                                    for (nid, pt) in [(1i32, p1), (2i32, p2)] {
+                                        body.extend_from_slice(&nid.to_be_bytes());
+                                        push_kstr(&mut body, "127.0.0.1");
+                                        body.extend_from_slice(&pt.to_be_bytes());
+                                        body.extend_from_slice(&(-1i16).to_be_bytes());
+                                    }
+                                    body.extend_from_slice(&(-1i16).to_be_bytes());
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    body.extend_from_slice(&0i16.to_be_bytes());
+                                    push_kstr(&mut body, "tx_events");
+                                    body.push(0);
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    body.extend_from_slice(&0i16.to_be_bytes());
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                }
+                                10 => {
+                                    let cp = ap.load(Ordering::Acquire);
+                                    let cid = if cp == p1 { 1i32 } else { 2i32 };
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&0i16.to_be_bytes());
+                                    body.extend_from_slice(&(-1i16).to_be_bytes());
+                                    body.extend_from_slice(&cid.to_be_bytes());
+                                    push_kstr(&mut body, "127.0.0.1");
+                                    body.extend_from_slice(&cp.to_be_bytes());
+                                }
+                                22 => {
+                                    let code = ie.swap(0, Ordering::AcqRel);
+                                    if code == 16 && my_node == 1 { ap.store(p2, Ordering::Release); }
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&code.to_be_bytes());
+                                    body.extend_from_slice(&42i64.to_be_bytes());
+                                    body.extend_from_slice(&1i16.to_be_bytes());
+                                }
+                                24 => {
+                                    let code = ae.swap(0, Ordering::AcqRel);
+                                    if code == 15 && my_node == 2 { ap.store(p1, Ordering::Release); }
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    push_kstr(&mut body, "tx_events");
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&code.to_be_bytes());
+                                }
+                                0 => {
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    push_kstr(&mut body, "tx_events");
+                                    body.extend_from_slice(&1i32.to_be_bytes());
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&0i16.to_be_bytes());
+                                    body.extend_from_slice(&0i64.to_be_bytes());
+                                    body.extend_from_slice(&(-1i64).to_be_bytes());
+                                    body.extend_from_slice(&0i64.to_be_bytes());
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                }
+                                26 => {
+                                    if de.swap(false, Ordering::AcqRel) && my_port == p1 {
+                                        ap.store(p2, Ordering::Release);
+                                        break;
+                                    }
+                                    body.extend_from_slice(&0i32.to_be_bytes());
+                                    body.extend_from_slice(&0i16.to_be_bytes());
+                                }
+                                _ => break,
+                            }
+                            let mut frame = Vec::with_capacity(8 + body.len());
+                            frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
+                            frame.extend_from_slice(&corr_id.to_be_bytes());
+                            frame.extend_from_slice(&body);
+                            if s.write_all(&frame).is_err() { break; }
+                            let _ = s.flush();
+                        }
+                    }));
+                }
+                for w in workers { let _ = w.join(); }
+            })
+        };
+
+        let h1 = spawn_coord(
+            l1, 1, p1, Arc::clone(&active_coord_port), Arc::clone(&init_err_b1),
+            Arc::new(AtomicI16::new(0)), Arc::clone(&drop_end_b1), Arc::clone(&stop),
+        );
+        let h2 = spawn_coord(
+            l2, 2, p2, Arc::clone(&active_coord_port), Arc::new(AtomicI16::new(0)),
+            Arc::clone(&add_err_b2), Arc::new(AtomicBool::new(false)), Arc::clone(&stop),
+        );
+
+        let cfg = KafkaSinkRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec![format!("127.0.0.1:{p1}"), format!("127.0.0.1:{p2}")],
+                client_id: "test-txn".into(), sasl: None,
+                connect_timeout: Duration::from_secs(2), io_timeout: Duration::from_secs(2), tls: None,
+            },
+            topic: "tx_events".into(), compression: KafkaCompression::None,
+            commit_mode: KafkaSinkCommitMode::Transactional, transactional_id: Some("txn-failover-1".into()),
+            transaction_timeout_ms: 5000, key_columns: vec![], pipeline_id: 1,
+        };
+        // 1) InitProducerId hits code=16 on b1 -> invalidates b1 -> discovers b2 -> succeeds!
+        let mut sink = KafkaTransactionalSink::connect(cfg, Arc::new(JsonlCodec)).expect("init_producer failover on code 16");
+        assert_eq!(sink.producer_id(), 42);
+
+        // 2) AddPartitionsToTxn hits code=15 on b2 -> invalidates b2 -> discovers b1 -> succeeds!
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![100]))]).unwrap();
+        sink.begin_epoch("tx1", 1, WriteMode::Append).unwrap();
+        assert_eq!(sink.write_op(SinkWriteOp::Append(&rb)).expect("add_partitions failover on code 15"), 1);
+        let tok = sink.prepare_epoch("tx1", 1).unwrap();
+
+        // 3) First commit_epoch hits TCP drop on b1 -> returns Err AND invalidates dead b1 socket!
+        assert!(sink.commit_epoch(&tok).is_err(), "first EndTxn must fail on TCP drop");
+        // Retry commit_epoch rediscovers b2 and commits cleanly!
+        let rep = sink.commit_epoch(&tok).expect("retry EndTxn after coordinator invalidation must succeed");
+        assert_eq!(rep.physical_rows_written, 1);
+
+        stop.store(true, Ordering::Relaxed);
+        drop(sink);
+        let _ = h1.join();
+        let _ = h2.join();
     }
 }

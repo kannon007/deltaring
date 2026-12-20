@@ -246,6 +246,13 @@ pub fn validate_transform_m2(
     Ok(())
 }
 
+/// Returns `true` iff two differing [`TransformSpec`]s differ ONLY in `wasm` while both keep `wasm` active.
+pub(crate) fn transform_only_wasm_changed(a: &crate::job::spec::TransformSpec, b: &crate::job::spec::TransformSpec) -> bool {
+    a.table == b.table && a.sql == b.sql && a.topology_pb == b.topology_pb && a.watermark == b.watermark
+        && a.join_route == b.join_route && a.privacy == b.privacy && a.callout == b.callout
+        && a.wasm.is_some() && b.wasm.is_some()
+}
+
 /// Commercial C2 privacy masking & explicit new-column DDL guard block under `transform.privacy`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

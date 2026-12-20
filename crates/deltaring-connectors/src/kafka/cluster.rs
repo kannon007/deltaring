@@ -145,10 +145,7 @@ impl KafkaClusterClient {
         }
         let ts = [topic.to_string()];
         let _ = self.refresh_metadata(Some(&ts))?;
-        self.leaders
-            .get(topic)
-            .and_then(|m| m.get(&partition))
-            .copied()
+        self.leaders.get(topic).and_then(|m| m.get(&partition)).copied()
             .ok_or_else(|| ConnectorError::Transport(format!("no leader for Kafka {topic}[{partition}]")))
     }
 
@@ -172,13 +169,7 @@ impl KafkaClusterClient {
             };
             match res {
                 Ok(resp) if resp.error_code == 0 => {
-                    let dec = decode_record_batches_v2(
-                        topic,
-                        partition,
-                        &resp.record_bytes,
-                        read_committed,
-                        &resp.aborted_txns,
-                    )?;
+                    let dec = decode_record_batches_v2(topic, partition, &resp.record_bytes, read_committed, &resp.aborted_txns)?;
                     if let Some(needed) = dec.batch_too_large_bytes {
                         let bumped = (needed.saturating_add(64 * 1024) as i32)
                             .max(max_bytes.saturating_mul(2))
@@ -214,7 +205,7 @@ impl KafkaClusterClient {
                     }
                     thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
                 }
-                Err(e) => return Err(e),
+                Err(e) => { self.conns.remove(&leader); return Err(e); }
             }
         }
         Err(ConnectorError::Transport(format!("Kafka Fetch retries exhausted for {topic}[{partition}]")))
@@ -276,18 +267,22 @@ impl KafkaClusterClient {
                 let call = self.ensure_broker_conn(lid).and_then(|c| c.produce_v7(transactional_id, -1, 10_000, topic, &items));
                 match call {
                     Ok(res_list) => {
+                        let mut first_err: Option<ConnectorError> = None;
                         for r in res_list {
                             if r.error_code == 0 {
                                 results.push(r);
                             } else if is_retriable_kafka_error(r.error_code) && attempt < 3 {
                                 if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) { retry_parts.push(orig); }
-                            } else {
-                                return (results, Err(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code))));
+                            } else if first_err.is_none() {
+                                first_err = Some(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code)));
                             }
                         }
+                        if let Some(err) = first_err { return (results, Err(err)); }
                     }
-                    Err(_) if attempt < 3 => { self.conns.remove(&lid); retry_parts.extend(items); }
-                    Err(e) => return (results, Err(e)),
+                    Err(e) => {
+                        self.conns.remove(&lid);
+                        if attempt < 3 { retry_parts.extend(items); } else { return (results, Err(e)); }
+                    }
                 }
             }
             if retry_parts.is_empty() { return (results, Ok(())); }
@@ -324,7 +319,14 @@ impl KafkaClusterClient {
             let mut found: Option<BrokerNode> = None;
             for attempt in 0..10 {
                 let bid = self.any_live_broker_id()?;
-                let (err, node_opt) = self.ensure_broker_conn(bid)?.find_coordinator_v1(transactional_id, 1)?;
+                let (err, node_opt) = match self.ensure_broker_conn(bid).and_then(|c| c.find_coordinator_v1(transactional_id, 1)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.conns.remove(&bid);
+                        if attempt < 9 { thread::sleep(Duration::from_millis(200)); continue; }
+                        return Err(e);
+                    }
+                };
                 if err == 0 {
                     if let Some(node) = node_opt {
                         found = Some(node);
@@ -343,17 +345,12 @@ impl KafkaClusterClient {
                 ConnectorError::Transport(format!("Kafka txn coordinator unavailable for '{transactional_id}'"))
             })?;
             let conn = KafkaBrokerConn::connect_with_tls(
-                &node.addr(),
-                &self.cfg.client_id,
-                self.cfg.connect_timeout,
-                self.cfg.io_timeout,
-                self.cfg.sasl.as_ref(),
-                self.cfg.tls.as_ref(),
+                &node.addr(), &self.cfg.client_id, self.cfg.connect_timeout, self.cfg.io_timeout,
+                self.cfg.sasl.as_ref(), self.cfg.tls.as_ref(),
             )?;
             self.coordinator_conns.insert(transactional_id.to_string(), conn);
         }
-        self.coordinator_conns
-            .get_mut(transactional_id)
+        self.coordinator_conns.get_mut(transactional_id)
             .ok_or_else(|| ConnectorError::Transport("missing Kafka txn coordinator conn".into()))
     }
 

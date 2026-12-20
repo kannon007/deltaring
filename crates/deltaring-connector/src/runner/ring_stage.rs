@@ -104,6 +104,7 @@ impl RingTransformStage {
             let _ = self.runtime.drain_snapshots();
             self.runtime.clear_barrier_meta();
             self.runtime.clear_tainted();
+            self.runtime.reset_current_ledger();
             self.runtime.set_watermark_ts(self.last_watermark_ts);
         }
     }

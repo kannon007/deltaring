@@ -6,6 +6,7 @@ pub mod client;
 pub(crate) mod client_wire;
 pub(crate) mod decode;
 pub mod doctor;
+pub(crate) mod gzip;
 pub mod sink;
 pub mod source;
 pub mod sql;

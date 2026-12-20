@@ -31,7 +31,7 @@ use crate::lakehouse::storage::SyncObjectBackend;
 /// automatically split into contiguous `32,768`-row slices encoded & uploaded in parallel (`T5.3`).
 pub const DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS: usize = 32_768;
 
-fn parse_metadata_version_from_key(key: &str) -> Option<u64> {
+pub(crate) fn parse_metadata_version_from_key(key: &str) -> Option<u64> {
     let fname = key.strip_prefix("metadata/")?;
     let ver_str = fname.strip_prefix('v')?.strip_suffix(".metadata.json")?;
     ver_str.parse::<u64>().ok().filter(|&v| v > 0)

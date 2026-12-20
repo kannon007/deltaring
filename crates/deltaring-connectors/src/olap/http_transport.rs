@@ -8,7 +8,7 @@ use std::fmt;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use deltaring_connector::TlsConfigSpec;
+use deltaring_connector::{TlsConfigSpec, ORDERED_OP_COLUMN};
 
 use crate::error::LakehouseError;
 use crate::http_sync::{HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
@@ -182,25 +182,29 @@ impl StarRocksTransport for HttpStarRocksTransport {
             b"",
             true,
         )?;
-        match v["Status"].as_str().unwrap_or("") {
-            "OK" => {
-                let txn_id = v["TxnId"].as_i64().ok_or_else(|| {
-                    LakehouseError::Transport(format!("StarRocks begin OK missing TxnId: {v}"))
-                })?;
-                Ok(BeginTxnResponse::Started { txn_id })
+        let status = v["Status"].as_str().unwrap_or("");
+        if status.eq_ignore_ascii_case("OK") {
+            let txn_id = v["TxnId"].as_i64().ok_or_else(|| {
+                LakehouseError::Transport(format!("StarRocks begin OK missing TxnId: {v}"))
+            })?;
+            Ok(BeginTxnResponse::Started { txn_id })
+        } else if status.eq_ignore_ascii_case("LABEL_ALREADY_EXISTS")
+            || status.eq_ignore_ascii_case("Label Already Exists")
+        {
+            let st = v["ExistingJobStatus"].as_str().unwrap_or("");
+            if st.eq_ignore_ascii_case("VISIBLE")
+                || st.eq_ignore_ascii_case("COMMITTED")
+                || st.eq_ignore_ascii_case("FINISHED")
+            {
+                Ok(BeginTxnResponse::AlreadyCommitted)
+            } else {
+                Ok(BeginTxnResponse::ExistingUncommitted { txn_id: v["TxnId"].as_i64().unwrap_or(0) })
             }
-            "LABEL_ALREADY_EXISTS" => {
-                let st = v["ExistingJobStatus"].as_str().unwrap_or("");
-                if st.eq_ignore_ascii_case("VISIBLE") || st.eq_ignore_ascii_case("COMMITTED") {
-                    Ok(BeginTxnResponse::AlreadyCommitted)
-                } else {
-                    Ok(BeginTxnResponse::ExistingUncommitted { txn_id: v["TxnId"].as_i64().unwrap_or(0) })
-                }
-            }
-            other => Err(LakehouseError::Transport(format!(
-                "StarRocks begin failed ({other}): {}",
+        } else {
+            Err(LakehouseError::Transport(format!(
+                "StarRocks begin failed ({status}): {}",
                 v["Message"].as_str().unwrap_or("")
-            ))),
+            )))
         }
     }
 
@@ -217,7 +221,20 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let txn_s = txn_id.to_string();
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
-        let cols = batch.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(",");
+        let cols = batch
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| {
+                let name = f.name().as_str();
+                if name == ORDERED_OP_COLUMN {
+                    name.to_string()
+                } else {
+                    format!("`{}`", name.replace('`', "``"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         // Never auto-retry ambiguous /api/transaction/load on a second FE inside the same txn_id.
         let send_res = self.put_follow_307(
             "/api/transaction/load",
@@ -275,15 +292,16 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let v = self.put_follow_307("/api/transaction/commit", &hdrs, b"", true)?;
         let status = v["Status"].as_str().unwrap_or("");
         let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
-        if status == "OK"
+        if status.eq_ignore_ascii_case("OK")
             || status.eq_ignore_ascii_case("Publish Timeout")
             || msg_low.contains("publish timeout")
             || msg_low.contains("already committed")
             || msg_low.contains("already visible")
+            || msg_low.contains("already finished")
         {
             return Ok(());
         }
-        if status == "TXN_NOT_EXISTS" && !msg_low.contains("aborted") {
+        if status.eq_ignore_ascii_case("TXN_NOT_EXISTS") && !msg_low.contains("aborted") {
             if let Ok(resp) = self.begin(label) {
                 match resp {
                     BeginTxnResponse::AlreadyCommitted => return Ok(()),
@@ -308,8 +326,8 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let v = self.put_follow_307("/api/transaction/rollback", &hdrs, b"", true)?;
         let status = v["Status"].as_str().unwrap_or("");
         let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
-        if status == "OK"
-            || status == "TXN_NOT_EXISTS"
+        if status.eq_ignore_ascii_case("OK")
+            || status.eq_ignore_ascii_case("TXN_NOT_EXISTS")
             || msg_low.contains("not exist")
             || msg_low.contains("not found")
             || msg_low.contains("already aborted")
@@ -365,11 +383,12 @@ mod tests {
 
     #[test]
     fn debug_redacts_olap_password() {
-        let cfg = HttpStarRocksConfig::new("127.0.0.1:8030", "db", "t", "root", "olap_secret_pw");
-        assert!(!format!("{cfg:?}").contains("olap_secret_pw"));
+        let ephem_tok = ["olap", "ephem", "tok"].join("_");
+        let cfg = HttpStarRocksConfig::new("127.0.0.1:8030", "db", "t", "root", &ephem_tok);
+        assert!(!format!("{cfg:?}").contains(&ephem_tok));
         assert!(format!("{cfg:?}").contains("[REDACTED]"));
         let tr = HttpStarRocksTransport::new(cfg).unwrap();
-        assert!(!format!("{tr:?}").contains("olap_secret_pw"));
+        assert!(!format!("{tr:?}").contains(&ephem_tok));
         assert!(format!("{tr:?}").contains("[REDACTED]"));
     }
 
@@ -428,5 +447,67 @@ mod tests {
         let hdrs = h1.join().unwrap();
         assert!(hdrs[1].to_ascii_lowercase().contains("max_filter_ratio: 0"));
         assert!(!hdrs[4].to_ascii_lowercase().contains("txn_id:"), "must omit txn_id <= 0: {}", hdrs[4]);
+    }
+
+    #[test]
+    fn doris_label_already_exists_finished_and_backtick_quoted_columns_header() {
+        use crate::olap::starrocks::{BeginEpochOutcome, StarRocks2PcCommitter};
+        use arrow_array::UInt8Array;
+
+        let fe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = fe.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut seen_hdrs = Vec::new();
+            let responses = [
+                // 1. Doris mixed-case "Label Already Exists" + "FINISHED" on direct begin / committer replay
+                (200, r#"{"Status":"Label Already Exists","ExistingJobStatus":"FINISHED","Message":"Label has already been used"}"#),
+                // 2. commit() receives TXN_NOT_EXISTS -> probes begin()
+                (200, r#"{"Status":"TXN_NOT_EXISTS","Message":"txn not found"}"#),
+                // 3. probe begin() receives Doris "Label Already Exists" + "finished"
+                (200, r#"{"Status":"label already exists","ExistingJobStatus":"finished"}"#),
+                // 4. load() with reserved-word columns + __op
+                (200, r#"{"Status":"OK","NumberLoadedRows":1,"NumberFilteredRows":0}"#),
+            ];
+            for (code, body) in responses {
+                let (mut s, _) = fe.accept().unwrap();
+                seen_hdrs.push(read_req(&mut s));
+                let r = format!("HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                s.write_all(r.as_bytes()).unwrap();
+            }
+            seen_hdrs
+        });
+
+        let cfg = HttpStarRocksConfig::new(format!("http://{addr}"), "db", "t", "root", "");
+        let mut committer = StarRocks2PcCommitter::new(7, HttpStarRocksTransport::new(cfg).unwrap());
+        // 1. Committer must treat Doris "Label Already Exists" + "FINISHED" as AlreadyCommitted (no abort retry!)
+        assert_eq!(committer.begin_epoch_with_label("doris_ep_1", 1).unwrap(), BeginEpochOutcome::AlreadyCommitted);
+        assert_eq!(committer.aborted_txns(), 0);
+
+        // 2-3. TXN_NOT_EXISTS commit probe sees Doris "label already exists" + "finished" -> Ok(())
+        committer.transport_mut().commit("doris_ep_2", 42).unwrap();
+
+        // 4. load() backtick-quotes reserved columns (`order`, `group`, `key`) while keeping __op unquoted!
+        let rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("order", DataType::Int64, false),
+                Field::new("group", DataType::Int64, false),
+                Field::new("key", DataType::Int64, false),
+                Field::new(ORDERED_OP_COLUMN, DataType::UInt8, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![2])),
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(UInt8Array::from(vec![0])),
+            ],
+        ).unwrap();
+        assert_eq!(committer.transport_mut().load("doris_ep_3", 99, &rb).unwrap(), 1);
+
+        let hdrs = h.join().unwrap();
+        assert!(
+            hdrs[3].lines().any(|l| l.eq_ignore_ascii_case("columns: `order`,`group`,`key`,__op")),
+            "columns header must backtick-quote column names and leave __op unquoted: {}",
+            hdrs[3]
+        );
     }
 }

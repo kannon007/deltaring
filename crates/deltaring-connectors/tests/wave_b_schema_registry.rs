@@ -57,6 +57,7 @@ struct MockSrState {
     list_subjects_hits: AtomicUsize,
     required_auth: Mutex<Option<String>>,
     force_503: AtomicBool,
+    force_status: Mutex<Option<u16>>,
     custom_500_body: Mutex<Option<String>>,
     stop: AtomicBool,
 }
@@ -82,6 +83,7 @@ impl MockSrServer {
             list_subjects_hits: AtomicUsize::new(0),
             required_auth: Mutex::new(None),
             force_503: AtomicBool::new(false),
+            force_status: Mutex::new(None),
             custom_500_body: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
@@ -109,6 +111,10 @@ impl MockSrServer {
 
     fn set_force_503(&self, v: bool) {
         self.state.force_503.store(v, Ordering::Relaxed);
+    }
+
+    fn set_force_status(&self, code: Option<u16>) {
+        *self.state.force_status.lock().unwrap() = code;
     }
 
     fn set_custom_500_body(&self, body: Option<String>) {
@@ -194,6 +200,8 @@ fn handle_http_conn(mut stream: TcpStream, st: &MockSrState) {
 
     let (status, resp_body) = if let Some(ref custom) = *st.custom_500_body.lock().unwrap() {
         (500, custom.clone())
+    } else if let Some(code) = *st.force_status.lock().unwrap() {
+        (code, format!(r#"{{"error_code":{code},"message":"forced status {code}"}}"#))
     } else if st.force_503.load(Ordering::Relaxed) {
         (503, r#"{"error_code":50001,"message":"backend unavailable"}"#.to_string())
     } else if let Some(ref want) = *st.required_auth.lock().unwrap() {
@@ -1233,4 +1241,106 @@ fn sr_non_ascii_error_404_neg_cache_transport_propagation_merge_utf8_and_scrub_u
     check_sr_doctor("source", &scrub_cfg, &["missing_subj".into()], &mut checks, &scrub);
     let fail = checks.iter().find(|c| c.status == DoctorStatus::Fail).expect("missing subject fail");
     assert!(!fail.fix_sql.as_deref().unwrap_or("").contains(&url_tok), "sr.urls[0] must be scrubbed in fix_sql");
+}
+
+#[test]
+fn sr_http_429_408_failover_and_transport_and_401_403_preflight_never_dlq() {
+    use deltaring_connector::ConnectorError;
+
+    let sr_a = MockSrServer::start();
+    let sr_b = MockSrServer::start();
+    sr_b.seed_schema(Some("orders-value"), 11, "AVRO", r#"{"type":"record","name":"O","fields":[{"name":"id","type":"long"}]}"#);
+
+    // 1) 429 and 408 on primary SR endpoint MUST fail over to healthy secondary SR endpoint
+    for transient in [429u16, 408u16] {
+        sr_a.set_force_status(Some(transient));
+        let cli = SchemaRegistryClient::from_config(&base_sr_cfg(vec![sr_a.url().into(), sr_b.url().into()], false)).unwrap();
+        let reg = cli.get_by_id(11).expect("429/408 must failover to backup SR");
+        assert_eq!(reg.id, 11);
+    }
+
+    // 2) Single SR returning 429 / 408 -> ConnectorError::Transport (NEVER silently DLQ!)
+    let sr_single = MockSrServer::start();
+    sr_single.seed_schema(Some("t-value"), 1, "AVRO", r#"{"type":"record","name":"T","fields":[{"name":"id","type":"long"}]}"#);
+    let cfg = base_sr_cfg(vec![sr_single.url().into()], false);
+    let (codec, schema) = SchemaRegistryCodec::from_config(&cfg, SchemaRegistryType::Auto, "t-value", None).unwrap();
+
+    for (code, sid) in [(429u16, 201u32), (408u16, 202u32)] {
+        sr_single.set_force_status(Some(code));
+        let mut msg = Vec::new();
+        write_wire_header(&mut msg, sid);
+        msg.push(0x02);
+        let err = codec.decode_batch(&[(msg.as_slice(), 1)], &schema, 1, 1, 1)
+            .expect_err("429/408 must NOT route valid traffic to DLQ");
+        assert!(matches!(err, ConnectorError::Transport(_)), "HTTP {code} expected Transport, got {err:?}");
+    }
+
+    // 3) Single SR returning 401 / 403 -> ConnectorError::PreflightRejected (NEVER silently DLQ!)
+    for (code, sid) in [(401u16, 203u32), (403u16, 204u32)] {
+        sr_single.set_force_status(Some(code));
+        let mut msg = Vec::new();
+        write_wire_header(&mut msg, sid);
+        msg.push(0x02);
+        let err = codec.decode_batch(&[(msg.as_slice(), 1)], &schema, 1, 1, 2)
+            .expect_err("401/403 must NOT route valid traffic to DLQ");
+        assert!(matches!(err, ConnectorError::PreflightRejected(_)), "HTTP {code} expected PreflightRejected, got {err:?}");
+    }
+    sr_single.set_force_status(None);
+}
+
+#[test]
+fn sr_protobuf_auto_register_encodes_and_roundtrips_narrow_ints_dates_times_timestamps_decimals() {
+    use arrow_array::{
+        Date64Array, Int16Array, Int8Array, UInt16Array, UInt8Array,
+    };
+
+    let sr = MockSrServer::start();
+    let cfg = base_sr_cfg(vec![sr.url().into()], true);
+    let rdbms_schema = Arc::new(Schema::new(vec![
+        Field::new("i8_c", DataType::Int8, false),
+        Field::new("i16_c", DataType::Int16, false),
+        Field::new("u8_c", DataType::UInt8, false),
+        Field::new("u16_c", DataType::UInt16, false),
+        Field::new("d32_c", DataType::Date32, false),
+        Field::new("d64_c", DataType::Date64, false),
+        Field::new("t64_c", DataType::Time64(TimeUnit::Microsecond), false),
+        Field::new("ts_ms", DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))), false),
+        Field::new("ts_us", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+        Field::new("dec_c", DataType::Decimal128(12, 2), false),
+    ]));
+    let rb = RecordBatch::try_new(
+        Arc::clone(&rdbms_schema),
+        vec![
+            Arc::new(Int8Array::from(vec![-12i8])),
+            Arc::new(Int16Array::from(vec![-1234i16])),
+            Arc::new(UInt8Array::from(vec![200u8])),
+            Arc::new(UInt16Array::from(vec![50_000u16])),
+            Arc::new(Date32Array::from(vec![20_000i32])),
+            Arc::new(Date64Array::from(vec![20_000i64 * 86_400_000])),
+            Arc::new(Time64MicrosecondArray::from(vec![3_661_000_500i64])),
+            Arc::new(TimestampMillisecondArray::from(vec![1_700_000_000_123i64]).with_timezone("UTC")),
+            Arc::new(TimestampMicrosecondArray::from(vec![1_700_000_000_123_456i64])),
+            Arc::new(Decimal128Array::from(vec![-987_654i128]).with_precision_and_scale(12, 2).unwrap()),
+        ],
+    )
+    .unwrap();
+
+    let (codec, _) = SchemaRegistryCodec::from_config(&cfg, SchemaRegistryType::Protobuf, "rdbms-pb-value", None).unwrap();
+    let enc = codec.encode_batch(&make_cb(rb, 1000), &[]).expect("protobuf auto_register encode must support all RDBMS CDC types");
+    assert_eq!(enc.len(), 1);
+    let wire = enc[0].value.as_deref().unwrap();
+
+    let dec = codec.decode_batch(&[(wire, 1000)], &rdbms_schema, 1, 1, 1).expect("roundtrip decode into original RDBMS schema");
+    assert_eq!(dec.batch.num_rows(), 1);
+    assert_eq!(dec.batch.dlq_count(), 0);
+    assert_eq!(dec.batch.payload.column(0).as_any().downcast_ref::<Int8Array>().unwrap().value(0), -12);
+    assert_eq!(dec.batch.payload.column(1).as_any().downcast_ref::<Int16Array>().unwrap().value(0), -1234);
+    assert_eq!(dec.batch.payload.column(2).as_any().downcast_ref::<UInt8Array>().unwrap().value(0), 200);
+    assert_eq!(dec.batch.payload.column(3).as_any().downcast_ref::<UInt16Array>().unwrap().value(0), 50_000);
+    assert_eq!(dec.batch.payload.column(4).as_any().downcast_ref::<Date32Array>().unwrap().value(0), 20_000);
+    assert_eq!(dec.batch.payload.column(5).as_any().downcast_ref::<Date64Array>().unwrap().value(0), 20_000 * 86_400_000);
+    assert_eq!(dec.batch.payload.column(6).as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(0), 3_661_000_500);
+    assert_eq!(dec.batch.payload.column(7).as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(0), 1_700_000_000_123);
+    assert_eq!(dec.batch.payload.column(8).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(0), 1_700_000_000_123_456);
+    assert_eq!(dec.batch.payload.column(9).as_any().downcast_ref::<Decimal128Array>().unwrap().value(0), -987_654);
 }

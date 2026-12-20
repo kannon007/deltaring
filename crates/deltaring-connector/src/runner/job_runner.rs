@@ -16,6 +16,7 @@ use crate::job::{
     EXIT_CODE_INTERRUPTED, EXIT_CODE_OK,
 };
 use crate::model::{ConnectorError, OpaqueCursor, ReadMode, TableId, TableSpec};
+use crate::runner::c2_guard::enforce_job_new_column_guard_with_store;
 use crate::runner::checkpoint_gc::{AsyncCheckpointReaper, SyncManifestRetention};
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
 use crate::runner::fingerprint_io::TableFingerprintSession;
@@ -299,6 +300,9 @@ fn run_batch_job(
         } else {
             None
         };
+        enforce_job_new_column_guard_with_store(
+            spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt_store, pipeline_id, transform.as_mut(),
+        )?;
         let eff_spec = match transform.as_deref_mut() {
             Some(tr) => tr.output_table_spec(tspec)?,
             None => tspec.clone(),

@@ -14,10 +14,9 @@ use crate::model::{ConnectorError, TableId, TableSpec, WriteMode};
 use crate::runner::checkpoint_store::{
     FsSyncCheckpointStore, PersistedSyncCheckpoint, SyncCheckpointStore,
 };
+use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::job_runner::JobConnectorHost;
-use crate::runner::job_stream_ops::{
-    find_table_by_name, maybe_attach_driver_fingerprint, table_needs_transform,
-};
+use crate::runner::job_stream_ops::table_needs_transform;
 use crate::runner::voq_driver::MultiTableVoqDriver;
 use crate::source_api::{ManagedBatchSource, NamespaceFilter};
 
@@ -184,4 +183,40 @@ pub(crate) fn register_streaming_tables_and_cleanup_orphans(
         let _ = driver.cleanup_orphan_staging_tables_once()?;
     }
     Ok(())
+}
+
+pub(crate) fn maybe_attach_driver_fingerprint(
+    spec: &JobSpec,
+    driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>,
+    fjall: &Arc<dyn StateStore>,
+    src_spec: &TableSpec,
+    target_tbl: &TableId,
+    table_ord: u32,
+) -> Result<(), ConnectorError> {
+    if !spec.reconcile.track_fingerprints {
+        return Ok(());
+    }
+    let tbl_key = target_tbl.canonical_key();
+    let expected_ep = driver.checkpoint().table_epochs.get(&tbl_key).copied().unwrap_or(0);
+    let key_store = spec.reconcile.key_tracked_fingerprints.then(|| Arc::clone(fjall));
+    let fp = TableFingerprintSession::open_or_init(
+        &spec.state.checkpoint_dir,
+        table_ord,
+        expected_ep,
+        src_spec,
+        spec.reconcile.vnode_buckets,
+        key_store,
+        spec.reconcile.checksum_columns.clone(),
+    )?;
+    driver.register_table_fingerprint(src_spec.id.clone(), fp);
+    Ok(())
+}
+
+/// Matches a `join_route.tables` or recovery target name against a discovered `TableSpec`.
+pub(crate) fn find_table_by_name<'a>(matched: &'a [TableSpec], name: &str) -> Option<&'a TableSpec> {
+    matched.iter().find(|t| {
+        t.id.qualified_name() == name
+            || format!("{}.{}", t.id.namespace, t.id.name) == name
+            || t.id.name == name
+    })
 }

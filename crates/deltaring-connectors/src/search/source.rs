@@ -26,19 +26,19 @@ use crate::search::mapping::{
     decode_hits_to_delta_batch, es_mapping_response_to_arrow_schema, extract_search_response,
 };
 use crate::search::pit_query::{
-    build_incremental_query, cmp_tie, is_after_until, is_at_or_before_since, open_pit,
-    value_to_tie_str, PitGuard,
+    build_incremental_query, cmp_json_sort_val, is_after_until, is_at_or_before_since,
+    is_wm_after_until, open_pit, PitGuard,
 };
 
-/// Composite `(watermark, _id)` cursor persisted inside [`OpaqueCursor`] for `IncrementalBatch`.
+/// Composite `(watermark, last_id)` cursor persisted inside [`OpaqueCursor`] for `IncrementalBatch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SearchIncrementalCursor { pub watermark: Value, pub last_id: String }
+pub struct SearchIncrementalCursor { pub watermark: Value, pub last_id: Value }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SearchSplitPayload {
     pit_id: Option<String>, slice_id: usize, max_slices: usize, search_after: Option<Vec<Value>>,
-    since_watermark: Option<Value>, since_id: Option<String>,
-    until_watermark: Option<Value>, until_id: Option<String>,
+    since_watermark: Option<Value>, since_id: Option<Value>,
+    until_watermark: Option<Value>, until_id: Option<Value>,
     tiebreaker_pk: Option<String>,
 }
 
@@ -166,15 +166,23 @@ impl SplitEnumerator for ElasticsearchSource {
         let wm_val = sort_arr.and_then(|a| a.first()).cloned()
             .ok_or_else(|| ConnectorError::Protocol("search high-water hit missing sort[0] watermark".into()))?;
         let last_id = if tie_pk.is_some() {
-            sort_arr.and_then(|a| a.get(1)).map(value_to_tie_str)
-                .or_else(|| hit.get("_id").and_then(Value::as_str).map(String::from))
-                .unwrap_or_default()
+            sort_arr
+                .and_then(|a| a.get(1))
+                .cloned()
+                .or_else(|| hit.get("_id").and_then(Value::as_str).map(|s| Value::String(s.to_string())))
+                .unwrap_or(Value::Null)
         } else {
-            hit.get("_id").and_then(Value::as_str).map(String::from)
-                .or_else(|| sort_arr.and_then(|a| a.get(1)).map(value_to_tie_str))
-                .unwrap_or_default()
+            hit.get("_id")
+                .and_then(Value::as_str)
+                .map(|s| Value::String(s.to_string()))
+                .or_else(|| sort_arr.and_then(|a| a.get(1)).cloned())
+                .unwrap_or(Value::Null)
         };
-        if self.incremental_since.as_ref().is_some_and(|s| wm_val == s.watermark && cmp_tie(&last_id, &s.last_id).is_le()) {
+        if self.incremental_since.as_ref().is_some_and(|s| {
+            cmp_json_sort_val(&wm_val, &s.watermark).is_lt()
+                || (cmp_json_sort_val(&wm_val, &s.watermark).is_eq()
+                    && cmp_json_sort_val(&last_id, &s.last_id).is_le())
+        }) {
             return encode_opt_inc_cursor(self.incremental_since.as_ref());
         }
         let hw = SearchIncrementalCursor { watermark: wm_val, last_id };
@@ -227,8 +235,8 @@ struct SearchSplitIter {
     client: SearchHttpClient, index: String, schema: SchemaRef, watermark_field: Option<String>,
     tiebreaker_pk: Option<String>, pit_keep_alive: String, pit_id: Option<String>, _pit_guard: Option<Arc<PitGuard>>,
     slice_id: usize, max_slices: usize, page_size: usize, search_after: Option<Vec<Value>>,
-    since_watermark: Option<Value>, since_id: Option<String>,
-    until_watermark: Option<Value>, until_id: Option<String>,
+    since_watermark: Option<Value>, since_id: Option<Value>,
+    until_watermark: Option<Value>, until_id: Option<Value>,
     pipeline_id: u32, split_id: u64, done: bool,
 }
 
@@ -251,7 +259,7 @@ impl SearchSplitIter {
         body.insert("sort".into(), sort);
         if let Some(ref sa) = self.search_after { body.insert("search_after".into(), Value::Array(sa.clone())); }
         if let Some(ref wm) = self.watermark_field {
-            if let Some(q) = build_incremental_query(wm, self.tiebreaker_pk.as_deref(), self.since_watermark.as_ref(), self.since_id.as_deref(), self.until_watermark.as_ref()) {
+            if let Some(q) = build_incremental_query(wm, self.tiebreaker_pk.as_deref(), self.since_watermark.as_ref(), self.since_id.as_ref(), self.until_watermark.as_ref()) {
                 body.insert("query".into(), q);
             }
         }
@@ -280,9 +288,18 @@ impl SearchSplitIter {
             }
             if let (Some(ref uwm), Some(ref uid)) = (&self.until_watermark, &self.until_id) {
                 let has_pk = self.tiebreaker_pk.is_some();
-                if let Some(cut) = hits.iter().position(|h| is_after_until(h, uwm, uid, has_pk)) {
-                    hits.truncate(cut);
-                    reached_upper = true;
+                let tie_is_active_sort = has_pk || self.pit_id.is_none();
+                if tie_is_active_sort {
+                    if let Some(cut) = hits.iter().position(|h| is_after_until(h, uwm, uid, has_pk)) {
+                        hits.truncate(cut);
+                        reached_upper = true;
+                    }
+                } else {
+                    if let Some(cut) = hits.iter().position(|h| is_wm_after_until(h, uwm)) {
+                        hits.truncate(cut);
+                        reached_upper = true;
+                    }
+                    hits.retain(|h| !is_after_until(h, uwm, uid, false));
                 }
             }
             if reached_upper || next_sa.is_none() { self.done = true; } else { self.search_after = next_sa; }

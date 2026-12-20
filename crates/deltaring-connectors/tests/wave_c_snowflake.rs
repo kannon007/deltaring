@@ -808,7 +808,7 @@ fn sink_external_s3_stage_parquet_copy_merge_and_abort_cleanup() {
 
     let sqls = sf_sqls.lock().unwrap();
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_app", 0))
-        && s.contains("COPY INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" FROM @MY_S3_STAGE/_deltaring_stage/txn_s3_app FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE")));
+        && s.contains("COPY INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" FROM @MY_S3_STAGE/_deltaring_stage/txn_s3_app/ FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 0))
         && s.contains("CREATE TRANSIENT TABLE IF NOT EXISTS \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\"")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 1))
@@ -1351,5 +1351,336 @@ fn p1_snowflake_s3_stage_parallel_upload_rollback_cancels_and_cleans_prefix() {
     assert!(
         live.lock().unwrap().is_empty(),
         "upload_parquet_parallel rollback must delete both confirmed & server-persisted timed-out objects"
+    );
+}
+
+#[test]
+fn r1_wavec_snowflake_p0_p1_regressions() {
+    use deltaring_connectors::snowflake::sql::{
+        render_copy_into_parquet_sql, try_render_copy_into_parquet_sql,
+    };
+
+    // --- P0 #1: Trailing `/` delimiter in COPY INTO + strict sibling-safe prefix filtering ---
+    let sql_try = try_render_copy_into_parquet_sql(
+        "ANALYTICS",
+        "PUBLIC",
+        "ORDERS",
+        "@MY_STAGE",
+        "_deltaring_stage/deltaring_p1_t0_e1",
+    )
+    .unwrap();
+    assert!(
+        sql_try.contains("FROM @MY_STAGE/_deltaring_stage/deltaring_p1_t0_e1/ FILE_FORMAT"),
+        "COPY INTO must append trailing '/' when stage_prefix is non-empty: {sql_try}"
+    );
+    let sql_fallback = render_copy_into_parquet_sql(
+        "ANALYTICS",
+        "PUBLIC",
+        "ORDERS",
+        "MY STAGE",
+        "_deltaring_stage/deltaring_p1_t0_e1",
+    );
+    assert!(
+        sql_fallback.contains("/_deltaring_stage/deltaring_p1_t0_e1/ FILE_FORMAT"),
+        "fallback render_copy_into_parquet_sql must also append trailing '/': {sql_fallback}"
+    );
+
+    // Pre-populate S3 with prefix-overlapping siblings `_e1_r1/` and `_e10/`
+    let (_, pem) = gen_ephemeral_rsa();
+    let put_count = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&put_count);
+    let fail_second_put = Arc::new(AtomicBool::new(true));
+    let f2p = Arc::clone(&fail_second_put);
+    let live = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
+    {
+        let mut g = live.lock().unwrap();
+        g.insert("_deltaring_stage/deltaring_p1_t0_e1_r1/part_0000.parquet".into(), b"sib-r1".to_vec());
+        g.insert("_deltaring_stage/deltaring_p1_t0_e10/part_0000.parquet".into(), b"sib-e10".to_vec());
+    }
+    let live_bg = Arc::clone(&live);
+    let s3_srv = MockHttpServer::start(move |req| {
+        let (path_only, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+        let mut g = live_bg.lock().unwrap();
+        if req.method == "GET" && query.contains("list-type=2") {
+            let pfx = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("prefix="))
+                .map(|v| v.replace("%2F", "/").replace("%2f", "/"))
+                .unwrap_or_default();
+            let mut items = String::new();
+            for (k, v) in g.iter().filter(|(k, _)| k.starts_with(&pfx)) {
+                items.push_str(&format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len()));
+            }
+            return MockResp::xml(
+                200,
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"),
+            );
+        }
+        let key = path_only.trim_start_matches("/sf-stage-bucket/").to_string();
+        match req.method.as_str() {
+            "PUT" => {
+                let n = pc.fetch_add(1, Ordering::SeqCst);
+                g.insert(key, req.body);
+                if n == 1 && f2p.swap(false, Ordering::SeqCst) {
+                    return MockResp::empty(500);
+                }
+                MockResp::empty(200)
+            }
+            "DELETE" => {
+                g.remove(&key);
+                MockResp::empty(204)
+            }
+            _ => MockResp::empty(404),
+        }
+    });
+
+    // Real dynamic-Huffman gzip payload for P0 #2 (partition=1) + 65 MiB gzip bomb (partition=2)
+    let dyn_gz_part1 = hex::decode(
+        "1F8B08000000000004004D8CC97283301044FF65CE88021C92C02DFBBEC7CE82380C4260052111219B60\
+         97FF3DB22FC9A55F4DD7EB5943891621CD320883103C402918770C233F0E1CD7141A0A298525850DE4DE\
+         D68B5C5FE8C26592F849FCDF1AFEAC89EB191A2D1D037FF7DC6916EBDE991905A4E0512876C928E46E97\
+         7BA0B4E59042392A6C0523F34555B5A848AFF450496C38E9D058618556A45E898E185E1BDEF7DBBBC351\
+         6A2C49104693BD78FFE0302158B09257F55C7C35B255BAFB36BD5D2C879F71458E8E4F4ECFCE2F2EAFAE\
+         6F6EEFEE1F1E9F9E5F5EA7B3B7F78F4FD8FC025E2B4EE216010000",
+    )
+    .unwrap();
+    // Build a genuine 65 MiB fixed-Huffman RLE gzip bomb (~430 KiB compressed)
+    let bomb_gz = {
+        fn pb(out: &mut Vec<u8>, buf: &mut u64, bits: &mut u8, val: u32, n: u8) {
+            *buf |= u64::from(val) << *bits;
+            *bits += n;
+            while *bits >= 8 {
+                out.push((*buf & 0xFF) as u8);
+                *buf >>= 8;
+                *bits -= 8;
+            }
+        }
+        let target = 65 * 1024 * 1024usize;
+        let (mut def, mut buf, mut bits) = (Vec::new(), 0u64, 0u8);
+        pb(&mut def, &mut buf, &mut bits, 1, 1);
+        pb(&mut def, &mut buf, &mut bits, 1, 2);
+        let lit_a = ((0x30u16 + u16::from(b'A')).reverse_bits() >> 8) as u32;
+        let sym285 = (0b1100_0101u16.reverse_bits() >> 8) as u32;
+        pb(&mut def, &mut buf, &mut bits, lit_a, 8);
+        let mut rem = target - 1;
+        while rem >= 258 {
+            pb(&mut def, &mut buf, &mut bits, sym285, 8);
+            pb(&mut def, &mut buf, &mut bits, 0, 5);
+            rem -= 258;
+        }
+        while rem > 0 {
+            pb(&mut def, &mut buf, &mut bits, lit_a, 8);
+            rem -= 1;
+        }
+        pb(&mut def, &mut buf, &mut bits, 0, 7);
+        if bits > 0 {
+            def.push((buf & 0xFF) as u8);
+        }
+        let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+        gz.extend_from_slice(&def);
+        gz.extend_from_slice(&[0u8; 8]); // bomb guard fires long before trailer
+        gz
+    };
+
+    let sf_log = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let sf_log_bg = Arc::clone(&sf_log);
+    let dyn_gz_bg = dyn_gz_part1.clone();
+    let bomb_gz_bg = bomb_gz.clone();
+    let sf_srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.path.contains("/statements/h-gz?partition=1") {
+            return MockResp {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Content-Encoding".into(), "gzip".into()),
+                ],
+                body: dyn_gz_bg.clone(),
+            };
+        }
+        if req.method == "GET" && req.path.contains("/statements/h-gz?partition=2") {
+            return MockResp {
+                status: 200,
+                headers: vec![
+                    ("Content-Type".into(), "application/json".into()),
+                    ("Content-Encoding".into(), "gzip".into()),
+                ],
+                body: bomb_gz_bg.clone(),
+            };
+        }
+        let sql = extract_sql(&req);
+        sf_log_bg.lock().unwrap().push((req.path.clone(), sql.clone()));
+        if sql == "SELECT UTF8_STATUS_URL" {
+            return MockResp::json(
+                202,
+                &json!({ "statementHandle": "h-utf8", "statementStatusUrl": "123456€" }),
+            );
+        }
+        if req.method == "GET" && req.path.contains("123456") {
+            return MockResp::json(200, &json!({ "statementHandle": "h-utf8", "data": [["ok"]] }));
+        }
+        if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+            return MockResp::json(
+                200,
+                &json!({
+                    "statementHandle": "h-meta",
+                    "data": [
+                        ["ID", "NUMBER", "NO", "38", "0", "PUBLIC", "ORDERS"],
+                        ["NAME", "VARCHAR", "NO", null, null, "PUBLIC", "ORDERS"],
+                        ["PRICE", "NUMBER", "YES", "10", "2", "PUBLIC", "ORDERS"],
+                        ["META", "VARIANT", "YES", null, null, "PUBLIC", "ORDERS"]
+                    ]
+                }),
+            );
+        }
+        if sql.starts_with("SELECT MAX(") {
+            return MockResp::json(200, &json!({ "statementHandle": "h-max", "data": [["103"]] }));
+        }
+        if sql.starts_with("SELECT ") && sql.contains("FROM \"ANALYTICS\".\"PUBLIC\".\"ORDERS\"") {
+            return MockResp::json(
+                200,
+                &json!({
+                    "statementHandle": "h-gz",
+                    "resultSetMetaData": { "partitionInfo": [{ "rowCount": 1 }, { "rowCount": 3 }] },
+                    "data": [["100", "zero", "1.00", "{\"k\":\"0\"}"]]
+                }),
+            );
+        }
+        MockResp::json(200, &json!({ "statementHandle": "h-ok", "data": [] }))
+    });
+
+    // P0 #1b: upload_parquet_parallel rollback & abort_by_label MUST NOT delete sibling prefixes!
+    let s3_cfg = base_sink_cfg(
+        &sf_srv.url(),
+        &pem,
+        SnowflakeLoadMode::ExternalS3Stage,
+        Some(base_s3_spec(&s3_srv.url())),
+    );
+    let tid = TableId::with_catalog("ANALYTICS", "PUBLIC", "ORDERS");
+    let mut s3_sink = SnowflakeSink::from_config(&s3_cfg, &tid, &["id".into()], 1).unwrap();
+    let sc_nn = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("required_col", DataType::Utf8View, false),
+    ]));
+    let rb_nn = RecordBatch::try_new(
+        Arc::clone(&sc_nn),
+        vec![Arc::new(Int64Array::from(vec![1])), Arc::new(StringViewArray::from(vec!["x"]))],
+    )
+    .unwrap();
+    s3_sink.begin_epoch("deltaring_p1_t0_e1", 1, WriteMode::Append).unwrap();
+    s3_sink.write_op(SinkWriteOp::Append(&rb_nn)).unwrap();
+    s3_sink.write_op(SinkWriteOp::Append(&rb_nn)).unwrap();
+    assert!(s3_sink.prepare_epoch("deltaring_p1_t0_e1", 1).is_err(), "PUT #2 failed -> rollback");
+    {
+        let g = live.lock().unwrap();
+        assert!(g.contains_key("_deltaring_stage/deltaring_p1_t0_e1_r1/part_0000.parquet"), "sibling _e1_r1 deleted by rollback!");
+        assert!(g.contains_key("_deltaring_stage/deltaring_p1_t0_e10/part_0000.parquet"), "sibling _e10 deleted by rollback!");
+        assert!(!g.keys().any(|k| k.starts_with("_deltaring_stage/deltaring_p1_t0_e1/")));
+    }
+    // Now prepare succeeds and abort_by_label must ALSO spare siblings `_e1_r1/` and `_e10/`!
+    s3_sink.begin_epoch("deltaring_p1_t0_e1", 1, WriteMode::Append).unwrap();
+    s3_sink.write_op(SinkWriteOp::Append(&rb_nn)).unwrap();
+    let tok_e1 = s3_sink.prepare_epoch("deltaring_p1_t0_e1", 1).unwrap();
+    s3_sink.abort_by_label("deltaring_p1_t0_e1", Some(&tok_e1)).unwrap();
+    {
+        let g = live.lock().unwrap();
+        assert!(g.contains_key("_deltaring_stage/deltaring_p1_t0_e1_r1/part_0000.parquet"), "sibling _e1_r1 deleted by abort_by_label!");
+        assert!(g.contains_key("_deltaring_stage/deltaring_p1_t0_e10/part_0000.parquet"), "sibling _e10 deleted by abort_by_label!");
+        assert!(!g.keys().any(|k| k.starts_with("_deltaring_stage/deltaring_p1_t0_e1/")));
+    }
+
+    // --- P1 #7: ExternalS3Stage DeleteByKey with NOT NULL non-PK target columns relaxes staging table ---
+    s3_sink
+        .apply_plan(&tid, &TableSchemaPlan::CreateTable { schema: Arc::clone(&sc_nn), pk_columns: vec!["id".into()] })
+        .unwrap();
+    let pk_del = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    s3_sink.begin_epoch("txn_del_nn", 2, WriteMode::Upsert).unwrap();
+    s3_sink.write_op(SinkWriteOp::DeleteByKey(&pk_del)).unwrap();
+    let tok_del = s3_sink.prepare_epoch("txn_del_nn", 2).unwrap();
+    s3_sink.commit_epoch(&tok_del).unwrap();
+
+    // --- P0 #3: Crash-recovery replay on fresh SnowflakeSink sends `&retry=true` on deterministic requestId ---
+    let dir_cfg = base_sink_cfg(&sf_srv.url(), &pem, SnowflakeLoadMode::DirectSql, None);
+    let mut sink1 = SnowflakeSink::from_config(&dir_cfg, &tid, &["id".into()], 1).unwrap();
+    sink1.begin_epoch("deltaring_p1_t0_e7", 7, WriteMode::Append).unwrap();
+    sink1.write_op(SinkWriteOp::Append(&rb_nn)).unwrap();
+    let tok_c1 = sink1.prepare_epoch("deltaring_p1_t0_e7", 7).unwrap();
+    sink1.commit_epoch(&tok_c1).unwrap();
+
+    // Brand-new SnowflakeSink simulating post-crash replay before manifest update
+    let mut sink2 = SnowflakeSink::from_config(&dir_cfg, &tid, &["id".into()], 1).unwrap();
+    sink2.begin_epoch("deltaring_p1_t0_e7", 7, WriteMode::Append).unwrap();
+    sink2.write_op(SinkWriteOp::Append(&rb_nn)).unwrap();
+    let tok_c2 = sink2.prepare_epoch("deltaring_p1_t0_e7", 7).unwrap();
+    sink2.commit_epoch(&tok_c2).unwrap();
+
+    // --- P0 #2 + P1 #8: Lowercase config & reconcile cache canonical PUBLIC.ORDERS + decode gzip partition 1 + reject 65 MiB gzip bomb ---
+    let mut low_src_cfg = base_source_cfg(&sf_srv.url(), &pem, Some("orders"));
+    low_src_cfg.schema = "public".into();
+    low_src_cfg.watermark_column = Some("id".into());
+    let mut low_src = SnowflakeSource::from_config(&low_src_cfg, 1).unwrap();
+    let low_tid = TableId::with_catalog("ANALYTICS", "public", "orders");
+    low_src.configure_incremental_from(&low_tid, None).unwrap();
+    let hw = low_src.incremental_high_water(&low_tid).unwrap().expect("watermark");
+    assert!(String::from_utf8_lossy(hw.raw_bytes()).contains("103"));
+    let spec = low_src.table_spec(&low_tid).unwrap();
+    let (sp0, cur0) = low_src.next_split(&spec, None, 100).unwrap().expect("part 0");
+    let (sp1, _) = low_src.next_split(&spec, Some(&cur0), 100).unwrap().expect("part 1");
+    let b0: Vec<_> = low_src.read_split(&spec, &sp0).unwrap().map(Result::unwrap).collect();
+    let b1: Vec<_> = low_src.read_split(&spec, &sp1).unwrap().map(Result::unwrap).collect();
+    assert_eq!(b0[0].num_rows(), 1);
+    assert_eq!(b1[0].num_rows(), 3, "real dynamic-Huffman gzip partition 1 must decode all 3 rows");
+
+    // Reconcile from_sink_config with lowercase Postgres table -> canonical PUBLIC.ORDERS in read_rows_by_pks
+    let mut low_sink_cfg = base_sink_cfg(&sf_srv.url(), &pem, SnowflakeLoadMode::DirectSql, None);
+    low_sink_cfg.schema = "public".into();
+    low_sink_cfg.table_name = None;
+    let pg_tid = TableId::new("public", "orders");
+    let mut rec_src = SnowflakeSource::from_sink_config(&low_sink_cfg, &pg_tid, &["id".into()], 1).unwrap();
+    let rec_spec = rec_src.table_spec(&pg_tid).unwrap();
+    let rec_batches = rec_src.read_rows_by_pks(&rec_spec, &pk_del).unwrap().unwrap();
+    assert_eq!(rec_batches[0].num_rows(), 4, "read_rows_by_pks must collect part0 + gzip part1");
+
+    // 65 MiB gzip bomb rejected before OOM
+    let bomb_err = low_src.client().fetch_partition("h-gz", 2).unwrap_err().to_string();
+    assert!(bomb_err.contains("exceeds"), "gzip bomb must hit max_response_bytes cap: {bomb_err}");
+
+    // --- P1 #5: Multi-byte UTF-8 in statementStatusUrl does not panic ---
+    let utf8_res = low_src.client().execute_sql("SELECT UTF8_STATUS_URL", None).unwrap();
+    assert_eq!(utf8_res.data, vec![vec![Some("ok".to_string())]]);
+
+    // Verify all recorded wire SQL & query parameters
+    let log = sf_log.lock().unwrap();
+    let rid_e7 = deterministic_request_id("deltaring_p1_t0_e7", 0);
+    let e7_reqs: Vec<&String> = log.iter().filter(|(p, _)| p.contains(&rid_e7)).map(|(p, _)| p).collect();
+    assert_eq!(e7_reqs.len(), 2, "expected initial + crash-recovery replay request");
+    assert!(
+        e7_reqs.iter().all(|p| p.contains("retry=true")),
+        "every deterministic commit_epoch request must carry &retry=true: {e7_reqs:?}"
+    );
+    let stg_ddl = log
+        .iter()
+        .find(|(_, s)| s.contains("CREATE TRANSIENT TABLE IF NOT EXISTS \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_del_nn\""))
+        .map(|(_, s)| s.as_str())
+        .expect("transient staging table DDL");
+    assert!(stg_ddl.contains("\"id\" NUMBER(38,0) NOT NULL"), "PK nullability preserved: {stg_ddl}");
+    assert!(
+        stg_ddl.contains("\"required_col\" VARCHAR,") && !stg_ddl.contains("\"required_col\" VARCHAR NOT NULL"),
+        "non-PK staging column must be relaxed nullable for DeleteByKey: {stg_ddl}"
+    );
+    assert!(
+        log.iter().any(|(_, s)| s.contains("SELECT MAX(\"ID\") FROM \"ANALYTICS\".\"PUBLIC\".\"ORDERS\"")),
+        "incremental_high_water must use canonical PUBLIC.ORDERS"
+    );
+    assert!(
+        log.iter().any(|(_, s)| s.contains("FROM \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" WHERE \"ID\" IN (1)")),
+        "reconcile read_rows_by_pks must use canonical PUBLIC.ORDERS"
+    );
+    assert!(
+        !log.iter().any(|(_, s)| s.contains("\"public\".\"orders\"")),
+        "uncanonicalized lowercase quoted table name must never be queried: {log:?}"
     );
 }

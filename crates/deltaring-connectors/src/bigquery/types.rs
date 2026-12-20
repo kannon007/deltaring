@@ -43,6 +43,17 @@ pub struct BqFieldSpec {
     pub fields: Vec<BqFieldSpec>,
 }
 
+/// Canonicalizes legacy BigQuery REST `TableFieldSchema.type` aliases (`INTEGER`, `FLOAT`,
+/// `BOOLEAN`) to Standard SQL type names (`INT64`, `FLOAT64`, `BOOL`) required by `QueryParameterType`.
+pub(crate) fn canonicalize_bq_type(raw: &str) -> String {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "INTEGER" => "INT64".to_string(),
+        "FLOAT" => "FLOAT64".to_string(),
+        "BOOLEAN" => "BOOL".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// Maps an Apache Arrow [`DataType`] to the canonical BigQuery Standard SQL type name.
 pub fn arrow_type_to_bq_type(dt: &DataType) -> &'static str {
     match dt {
@@ -102,8 +113,10 @@ pub fn bq_field_to_arrow_field(f: &BqFieldSpec) -> Field {
         "STRING" => Field::new(&f.name, DataType::Utf8View, nullable),
         "BYTES" => Field::new(&f.name, DataType::BinaryView, nullable),
         "NUMERIC" => {
-            let p = f.precision.as_deref().and_then(|s| s.parse::<u8>().ok()).unwrap_or(38).clamp(1, 38);
-            let s = f.scale.as_deref().and_then(|s| s.parse::<i8>().ok()).unwrap_or(9).clamp(0, p as i8);
+            let parsed_p = f.precision.as_deref().and_then(|s| s.parse::<u8>().ok());
+            let p = parsed_p.unwrap_or(38).clamp(1, 38);
+            let default_s = if parsed_p.is_some() { 0 } else { 9 };
+            let s = f.scale.as_deref().and_then(|s| s.parse::<i8>().ok()).unwrap_or(default_s).clamp(0, p as i8);
             Field::new(&f.name, DataType::Decimal128(p, s), nullable)
         }
         "BIGNUMERIC" => match f.precision.as_deref().and_then(|s| s.parse::<u8>().ok()).filter(|&p| p > 0 && p <= 38) {

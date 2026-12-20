@@ -1520,3 +1520,159 @@ fn p0_p1_bigquery_source_and_sink_correctness_regressions() {
     assert_eq!(rec_ok.physical_rows_written, 501);
     assert_eq!(insert_calls.load(Ordering::SeqCst), 3, "retry must send ONLY chunk 1, skipping already-delivered chunk 0");
 }
+
+#[test]
+fn r1_wavec_bigquery_p0_p1_regressions() {
+    use deltaring_connector::OpaqueCursor;
+    use deltaring_connectors::bigquery::BqWatermarkCursor;
+
+    // --- P1 #9: Parameterized NUMERIC(P) with omitted scale defaults to 0 (not 9), zero DLQ ---
+    let num_fields = vec![
+        BqFieldSpec { name: "unparam".into(), field_type: "NUMERIC".into(), mode: Some("NULLABLE".into()), precision: None, scale: None, fields: vec![] },
+        BqFieldSpec { name: "num_p10".into(), field_type: "NUMERIC".into(), mode: Some("NULLABLE".into()), precision: Some("10".into()), scale: None, fields: vec![] },
+        BqFieldSpec { name: "num_p5".into(), field_type: "NUMERIC".into(), mode: Some("NULLABLE".into()), precision: Some("5".into()), scale: None, fields: vec![] },
+        BqFieldSpec { name: "num_p10_s2".into(), field_type: "NUMERIC".into(), mode: Some("NULLABLE".into()), precision: Some("10".into()), scale: Some("2".into()), fields: vec![] },
+    ];
+    let arrow_sc = bq_schema_to_arrow_schema(&num_fields);
+    assert_eq!(arrow_sc.field(0).data_type(), &DataType::Decimal128(38, 9));
+    assert_eq!(arrow_sc.field(1).data_type(), &DataType::Decimal128(10, 0));
+    assert_eq!(arrow_sc.field(2).data_type(), &DataType::Decimal128(5, 0));
+    assert_eq!(arrow_sc.field(3).data_type(), &DataType::Decimal128(10, 2));
+    let decoded = decode_bq_rows_to_delta_batch(
+        &[json!({ "f": [{ "v": "123.456789000" }, { "v": "9876543210" }, { "v": "12345" }, { "v": "42.50" }] })],
+        &arrow_sc,
+        1,
+        1,
+    )
+    .unwrap();
+    assert!(decoded.dlq_mask.is_none(), "valid NUMERIC(P) integers must not be diverted to DLQ");
+    let p5_col = decoded.payload.column(2).as_any().downcast_ref::<Decimal128Array>().unwrap();
+    assert_eq!(p5_col.value(0), 12345);
+
+    // --- P0 #4: Legacy INTEGER/FLOAT/BOOLEAN watermark columns canonicalized to INT64/FLOAT64/BOOL ---
+    let recorded_param_types = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rpt = Arc::clone(&recorded_param_types);
+    let bq_srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.path.contains("/tables/legacy_wm_int") {
+            return MockResp::json(200, &json!({
+                "tableReference": { "tableId": "legacy_wm_int" },
+                "numRows": "2",
+                "schema": { "fields": [
+                    { "name": "wm_i", "type": "INTEGER", "mode": "REQUIRED" },
+                    { "name": "wm_f", "type": "FLOAT", "mode": "NULLABLE" },
+                    { "name": "wm_b", "type": "BOOLEAN", "mode": "NULLABLE" }
+                ]}
+            }));
+        }
+        if req.method == "POST" && req.path.ends_with("/jobs") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            if let Some(params) = v.pointer("/configuration/query/queryParameters").and_then(Value::as_array) {
+                for p in params {
+                    if let Some(ty) = p.pointer("/parameterType/type").and_then(Value::as_str) {
+                        rpt.lock().unwrap().push(ty.to_string());
+                    }
+                }
+            }
+            let jid = v.pointer("/jobReference/jobId").and_then(Value::as_str).unwrap_or("j").to_string();
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
+        }
+        if req.method == "GET" && req.path.contains("/queries/") {
+            return MockResp::json(200, &json!({
+                "jobComplete": true,
+                "rows": [{ "f": [{ "v": "100" }] }]
+            }));
+        }
+        MockResp::json(200, &json!({}))
+    });
+
+    for (wm_col, legacy_cursor_ty, expected_std_ty) in [
+        ("wm_i", "INTEGER", "INT64"),
+        ("wm_f", "FLOAT", "FLOAT64"),
+        ("wm_b", "BOOLEAN", "BOOL"),
+    ] {
+        recorded_param_types.lock().unwrap().clear();
+        let mut cfg = make_bq_source_cfg(&bq_srv.base_url, "legacy_wm_int");
+        cfg.watermark_column = Some(wm_col.into());
+        let mut src = BigQuerySource::from_config(&cfg, 1).unwrap();
+        let tid = TableId::with_catalog("demo-proj", "analytics", "legacy_wm_int");
+        let spec = src.table_spec(&tid).unwrap();
+        // Feed a legacy persisted cursor (`"INTEGER"` / `"FLOAT"` / `"BOOLEAN"`) to verify defensive canonicalization
+        let legacy_cur = OpaqueCursor::opaque_token(
+            serde_json::to_vec(&BqWatermarkCursor { value: "10".into(), bq_type: legacy_cursor_ty.into() }).unwrap(),
+        );
+        src.configure_incremental_from(&tid, Some(&legacy_cur)).unwrap();
+        let hw = src.incremental_high_water(&tid).unwrap().expect("hw");
+        let hw_cur: BqWatermarkCursor = serde_json::from_slice(hw.raw_bytes()).unwrap();
+        assert_eq!(hw_cur.bq_type, expected_std_ty, "new cursor must persist Standard SQL type");
+        let _ = src.next_split(&spec, None, 100).unwrap();
+        let sent = recorded_param_types.lock().unwrap().clone();
+        assert!(!sent.is_empty() && sent.iter().all(|t| t == expected_std_ty),
+            "wire queryParameters must use {expected_std_ty}, never {legacy_cursor_ty}: {sent:?}");
+    }
+
+    // --- P1 #6: 2048-bit RS256 SA assertion & dynamic OAuth2/GCE bearer tokens scrubbed before 512B truncation ---
+    let rsa_2048 = RsaPrivateKey::new(&mut OsRng, 2048).expect("ephemeral 2048-bit RSA");
+    let pem_2048 = rsa_2048.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
+    let dyn_sa_tok = ["ya29", "ephem", "sa", "bearer", "secret", "998877665544332211"].join("_");
+    let dyn_gce_tok = ["ya29", "ephem", "gce", "bearer", "secret", "112233445566778899"].join("_");
+    let fail_oauth_once = Arc::new(AtomicBool::new(true));
+    let fo = Arc::clone(&fail_oauth_once);
+    let sa_tok_bg = dyn_sa_tok.clone();
+    let gce_tok_bg = dyn_gce_tok.clone();
+
+    let sec_srv = MockHttpServer::start(move |req| {
+        if req.path == "/token" {
+            let assertion = form_decode_value(&req.body, "assertion").unwrap_or_default();
+            if fo.swap(false, Ordering::SeqCst) {
+                // Echo full >650B RS256 JWT assertion at byte 0 in HTTP 400 body!
+                return MockResp::json(400, &json!({ "error": format!("invalid_grant assertion={assertion}") }));
+            }
+            return MockResp::json(200, &json!({ "access_token": sa_tok_bg, "expires_in": 3600 }));
+        }
+        if req.path == "/metadata/token" {
+            return MockResp::json(200, &json!({ "access_token": gce_tok_bg, "expires_in": 3600 }));
+        }
+        // Echo dynamic Bearer token straddling byte 512 in HTTP 403 error body!
+        let auth_hdr = req.headers.get("authorization").cloned().unwrap_or_default();
+        let tok = auth_hdr.strip_prefix("Bearer ").unwrap_or("");
+        let pad = "P".repeat(502);
+        MockResp {
+            status: 403,
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: format!("{pad} leaked={tok} tail").into_bytes(),
+        }
+    });
+
+    let sa_json = json!({
+        "client_email": "svc@demo-proj.iam.gserviceaccount.com",
+        "private_key": pem_2048,
+        "token_uri": format!("{}/token", sec_srv.base_url),
+        "private_key_id": "kid2048"
+    });
+    let mut sa_cfg = make_bq_sink_cfg(&sec_srv.base_url);
+    sa_cfg.auth_mode = BigQueryAuthMode::ServiceAccount;
+    sa_cfg.bearer_token = None;
+    sa_cfg.credentials_json = Some(RedactedString::new(sa_json.to_string()));
+    let sa_cli = BigQueryClient::from_sink_config(&sa_cfg).unwrap();
+
+    // First call hits 400 on /token with echoed >650B 2048-bit JWT assertion -> must be completely scrubbed!
+    let err_jwt = sa_cli.get_dataset("analytics").unwrap_err().to_string();
+    assert!(err_jwt.contains("***REDACTED***"), "expected redacted JWT marker: {err_jwt}");
+    assert!(!err_jwt.contains("eyJ"), "2048-bit RS256 JWT header/claims leaked: {err_jwt}");
+
+    // Second call acquires dynamic OAuth2 bearer token, then hits 403 echoing it straddling byte 512 -> scrubbed!
+    let err_dyn_sa = sa_cli.get_dataset("analytics").unwrap_err().to_string();
+    assert!(!err_dyn_sa.contains(&dyn_sa_tok[..12]), "dynamic SA OAuth2 bearer token leaked: {err_dyn_sa}");
+    assert!(err_dyn_sa.contains("***REDACTED***"), "dynamic SA bearer must be redacted: {err_dyn_sa}");
+
+    // GCE metadata dynamic bearer token echoed on 403 -> scrubbed!
+    let mut gce_cfg = make_bq_sink_cfg(&sec_srv.base_url);
+    gce_cfg.auth_mode = BigQueryAuthMode::GceMetadata;
+    gce_cfg.bearer_token = None;
+    let gce_cli = BigQueryClient::from_sink_config(&gce_cfg)
+        .unwrap()
+        .with_metadata_url(format!("{}/metadata/token", sec_srv.base_url));
+    let err_dyn_gce = gce_cli.get_dataset("analytics").unwrap_err().to_string();
+    assert!(!err_dyn_gce.contains(&dyn_gce_tok[..12]), "dynamic GCE bearer token leaked: {err_dyn_gce}");
+    assert!(err_dyn_gce.contains("***REDACTED***"), "dynamic GCE bearer must be redacted: {err_dyn_gce}");
+}

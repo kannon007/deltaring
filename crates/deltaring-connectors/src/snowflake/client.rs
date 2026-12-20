@@ -1,6 +1,6 @@
 //! Snowflake SQL REST API v2 (`/api/v2/statements`) Key-Pair RS256 JWT Client (`snowflake::client`).
 //!
-//! Pure Safe Rust (`#![forbid(unsafe_code)]`, zero `tokio`, zero `gzip`):
+//! Pure Safe Rust (`#![forbid(unsafe_code)]`, zero `tokio`, bounded pure-Rust `gzip` decompression):
 //! - Cached parsed RS256 `SigningKey` (`X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`),
 //!   55m cache, 60s skew refresh, race-free `401` `invalidate_if_matches` retry.
 //! - Deterministic RFC 4122 UUID `requestId` derived from `deterministic_hash64(txn_label, stmt_idx)`.
@@ -32,6 +32,7 @@ pub use crate::snowflake::client_wire::{SnowflakeColumnMeta, StatementResult, St
 use crate::snowflake::client_wire::{
     parse_async_handle, parse_partition_data, parse_statement_result, snowflake_http_error,
 };
+use crate::snowflake::gzip::{decompress_gzip_bounded, is_gzip_content_encoding};
 
 const JWT_LIFETIME_SECS: u64 = 55 * 60;
 const MAX_TRANSIENT_RETRIES: usize = 3;
@@ -344,11 +345,19 @@ impl SnowflakeClient {
                 ("User-Agent", "DeltaRing/0.4"),
             ];
             if method == HttpMethod::Post { hdrs.push(("Content-Type", "application/json")); }
-            let resp = self.http.send(method, url, &HttpAuth::Bearer(jwt.clone()), &hdrs, body)
+            let mut resp = self.http.send(method, url, &HttpAuth::Bearer(jwt.clone()), &hdrs, body)
                 .map_err(|e| ConnectorError::Transport(scrub_error_text(format!("Snowflake HTTP error: {e}"), &[&jwt])))?;
             if resp.status == 401 && attempt == 0 {
                 self.token_cache.invalidate_if_matches(&jwt);
                 continue;
+            }
+            if is_gzip_content_encoding(resp.header("content-encoding"))
+                && (!resp.body.is_empty() || resp.status == 200)
+            {
+                let max_bytes = self.http.config().max_response_bytes;
+                resp.body = decompress_gzip_bounded(&resp.body, max_bytes)
+                    .map_err(|e| ConnectorError::Transport(scrub_error_text(e.to_string(), &[&jwt])))?;
+                resp.headers.remove("content-encoding");
             }
             return Ok((resp, jwt));
         }

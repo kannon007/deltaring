@@ -17,7 +17,6 @@ use arrow_select::filter::filter_record_batch;
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
 use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
-use super::columnar::RowBatchBuilder;
 use super::{EncodedMessage, StreamFormatCodec};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,9 +60,23 @@ fn align_ipc_batch_to_schema(
 }
 
 fn make_single_null_row(schema: &SchemaRef) -> Result<RecordBatch, ConnectorError> {
-    let mut b = RowBatchBuilder::new(schema, 1)?;
-    b.push_null_row(None);
-    Ok(b.finish(0, 0, 0, 0, None, None)?.batch.payload)
+    let fields: Vec<Arc<Field>> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            Arc::new(
+                Field::new(f.name(), f.data_type().clone(), true)
+                    .with_metadata(f.metadata().clone()),
+            )
+        })
+        .collect();
+    let cols: Vec<ArrayRef> = fields
+        .iter()
+        .map(|f| arrow_array::new_null_array(f.data_type(), 1))
+        .collect();
+    let null_schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+    let opts = RecordBatchOptions::new().with_row_count(Some(1));
+    Ok(RecordBatch::try_new_with_options(null_schema, cols, &opts)?)
 }
 
 impl StreamFormatCodec for ArrowIpcCodec {

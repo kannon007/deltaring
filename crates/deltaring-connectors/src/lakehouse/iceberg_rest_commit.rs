@@ -91,10 +91,13 @@ pub(crate) struct RestTokenPayload {
     pub noop: bool,
     #[serde(default)]
     pub staged_rels: Vec<String>,
+    #[serde(default)]
+    pub base_snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub has_base_snapshot: bool,
 }
 
 pub(crate) struct StagedRestEpoch {
-    pub epoch_id: u64,
     pub total_rows: u64,
     pub base_meta: TableMetadataV2,
     pub combined: RecordBatch,
@@ -231,6 +234,7 @@ pub(crate) fn commit_rest_staged_with_retry<F>(
     epoch_id: u64,
     st: &mut StagedRestEpoch,
     last_conflict_retries: &mut usize,
+    last_ambiguous_parent: &mut Option<Option<i64>>,
     mut refresh_or_get_backend: F,
 ) -> Result<(u64, u64, bool), LakehouseError>
 where
@@ -350,8 +354,10 @@ where
                 return Err(e);
             }
             RestCommitOutcome::Ambiguous(e) => {
-                // NEVER delete staged Parquet/manifests on ambiguous timeout/5xx unless `load_table`
-                // deterministically confirms `deltaring.epoch_id` is absent!
+                // NEVER delete staged Parquet/manifests while our `assert-ref-snapshot-id: parent_sid`
+                // commit may still be in flight on the server! Only delete when `load_table` proves
+                // the ref moved past `parent_sid` (so our in-flight commit can never succeed).
+                *last_ambiguous_parent = Some(parent_sid);
                 if let Ok(Some(loaded)) = client.load_table(&table_id.namespace, &table_id.name) {
                     let _ = refresh_or_get_backend(Some(&loaded));
                     if let Some(found) = loaded.metadata.snapshots.iter().find(|s| {
@@ -359,16 +365,21 @@ where
                     }) {
                         let ver = loaded.metadata.last_sequence_number.max(0) as u64;
                         if found.manifest_list == ml_uri {
+                            *last_ambiguous_parent = None;
                             return Ok((ver, st.total_rows, false));
                         }
                         delete_staged_rels(backend.as_ref(), &st.written.written_rels);
                         let _ = backend.delete(&mf_rel);
                         let _ = backend.delete(&ml_rel);
+                        *last_ambiguous_parent = None;
                         return Ok((ver, 0, true));
                     }
-                    delete_staged_rels(backend.as_ref(), &st.written.written_rels);
-                    let _ = backend.delete(&mf_rel);
-                    let _ = backend.delete(&ml_rel);
+                    if loaded.metadata.current_snapshot_id != parent_sid {
+                        delete_staged_rels(backend.as_ref(), &st.written.written_rels);
+                        let _ = backend.delete(&mf_rel);
+                        let _ = backend.delete(&ml_rel);
+                        *last_ambiguous_parent = None;
+                    }
                 }
                 return Err(e);
             }

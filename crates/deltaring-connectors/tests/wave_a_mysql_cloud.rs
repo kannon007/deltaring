@@ -1226,3 +1226,127 @@ fn p0_p1_mysql_regressions_mariadb_file_pos_innodb_timeout_xa_gtid_and_fe_http_n
     h_fe_http.join().unwrap();
     h_fe_my.join().unwrap();
 }
+
+#[test]
+fn mariadb_v1_row_events_and_xa_prepare_event_38_disconnect_replay() {
+    use arrow_array::{Int64Array, StringViewArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::{CdcEvent, RowKind, TableId};
+    use deltaring_connectors::mysql::MysqlBinlogDecoder;
+    use std::sync::Arc;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("v", DataType::Utf8View, true),
+    ]));
+    let tid = TableId::new("mdb", "items");
+    let mut dec = MysqlBinlogDecoder::new(MysqlBinlogCursor {
+        file: "mariadb-bin.000001".into(),
+        pos: 4,
+        gtid: None,
+    });
+    dec.register_table_schema(tid.clone(), Arc::clone(&schema));
+    dec.set_checksum_crc32(true);
+
+    // Helper: TABLE_MAP_EVENT (19) for mdb.items (table_id=5, BIGINT + VARCHAR(255))
+    let mut tm_body = Vec::new();
+    tm_body.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
+    tm_body.push(3); tm_body.extend_from_slice(b"mdb\0");
+    tm_body.push(5); tm_body.extend_from_slice(b"items\0");
+    tm_body.push(2); tm_body.extend_from_slice(&[8, 15]);
+    tm_body.push(2); tm_body.extend_from_slice(&255u16.to_le_bytes());
+
+    // 1. MariaDB GTID_EVENT (0xA2, transactional flag=0) -> TABLE_MAP -> V1 WRITE(23) / UPDATE(24) / DELETE(25) -> XID(16)
+    let mut mgtid = Vec::new();
+    mgtid.extend_from_slice(&10u64.to_le_bytes()); // seq_no = 10
+    mgtid.extend_from_slice(&0u32.to_le_bytes()); // domain_id = 0
+    mgtid.push(0); // flags = 0 (transactional)
+    let ev_beg = dec.decode_event(&wrap_binlog_ev(0xA2, 7, 100, &mgtid)[1..]).unwrap();
+    assert!(matches!(ev_beg, Some(CdcEvent::Begin { .. })));
+    assert!(dec.decode_event(&wrap_binlog_ev(19, 7, 140, &tm_body)[1..]).unwrap().is_none());
+
+    // WRITE_ROWS_EVENT_V1 (23): 8B header, id=1, v="a"
+    let mut w1 = vec![5, 0, 0, 0, 0, 0, 1, 0, 2, 0x03, 0x00];
+    w1.extend_from_slice(&1i64.to_le_bytes());
+    w1.push(1); w1.push(b'a');
+    let ev_w = dec.decode_event(&wrap_binlog_ev(23, 7, 180, &w1)[1..]).unwrap().expect("V1 WRITE must emit Data");
+    let CdcEvent::Data { batch: bw, .. } = ev_w else { panic!("expected Data"); };
+    assert_eq!(bw.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::Insert as u8]);
+    assert_eq!(bw.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1);
+    assert_eq!(bw.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "a");
+
+    // UPDATE_ROWS_EVENT_V1 (24): 8B header, (1, "a") -> (1, "b")
+    let mut u1 = vec![5, 0, 0, 0, 0, 0, 1, 0, 2, 0x03, 0x03];
+    u1.push(0x00); u1.extend_from_slice(&1i64.to_le_bytes()); u1.push(1); u1.push(b'a');
+    u1.push(0x00); u1.extend_from_slice(&1i64.to_le_bytes()); u1.push(1); u1.push(b'b');
+    let ev_u = dec.decode_event(&wrap_binlog_ev(24, 7, 220, &u1)[1..]).unwrap().expect("V1 UPDATE must emit Data");
+    let CdcEvent::Data { batch: bu, .. } = ev_u else { panic!("expected Data"); };
+    assert_eq!(bu.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::UpdateBefore as u8, RowKind::UpdateAfter as u8]);
+    assert_eq!(bu.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(1), "b");
+
+    // DELETE_ROWS_EVENT_V1 (25): 8B header, (1, "b")
+    let mut d1 = vec![5, 0, 0, 0, 0, 0, 1, 0, 2, 0x03, 0x00];
+    d1.extend_from_slice(&1i64.to_le_bytes()); d1.push(1); d1.push(b'b');
+    let ev_d = dec.decode_event(&wrap_binlog_ev(25, 7, 260, &d1)[1..]).unwrap().expect("V1 DELETE must emit Data");
+    let CdcEvent::Data { batch: bd, .. } = ev_d else { panic!("expected Data"); };
+    assert_eq!(bd.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::Delete as u8]);
+
+    let ev_c = dec.decode_event(&wrap_binlog_ev(16, 7, 300, &99u64.to_le_bytes())[1..]).unwrap();
+    assert!(matches!(ev_c, Some(CdcEvent::Commit { .. })));
+    assert_eq!(dec.executed_mariadb_gtids().to_text(), "0-7-10");
+
+    // 2. Binary XA_PREPARE_LOG_EVENT (38) two-phase + replay of XA START 'xa38' must emit exact 1x rows (no 2x!)
+    let mk_query = |q: &str| -> Vec<u8> {
+        let mut b = vec![0u8; 13];
+        b.push(0);
+        b.extend_from_slice(q.as_bytes());
+        b
+    };
+    let mk_xa_prep = |one_phase: u8, gid: &[u8]| -> Vec<u8> {
+        let mut b = vec![one_phase];
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&(gid.len() as u32).to_le_bytes());
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(gid);
+        b
+    };
+    let mut w2 = vec![5, 0, 0, 0, 0, 0, 1, 0, 2, 0, 2, 0x03, 0x00];
+    w2.extend_from_slice(&77i64.to_le_bytes());
+    w2.push(2); w2.extend_from_slice(b"xa");
+
+    assert!(dec.decode_event(&wrap_binlog_ev(2, 7, 320, &mk_query("XA START 'xa38'"))[1..]).unwrap().is_none());
+    assert!(dec.decode_event(&wrap_binlog_ev(30, 7, 360, &w2)[1..]).unwrap().is_none());
+    assert!(dec.decode_event(&wrap_binlog_ev(38, 7, 400, &mk_xa_prep(0, b"xa38"))[1..]).unwrap().is_none());
+    // Replay XA START 'xa38' + WRITE_ROWS + XA_PREPARE (simulating file+pos re-seek!)
+    assert!(dec.decode_event(&wrap_binlog_ev(2, 7, 320, &mk_query("XA START 'xa38'"))[1..]).unwrap().is_none());
+    assert!(dec.decode_event(&wrap_binlog_ev(30, 7, 360, &w2)[1..]).unwrap().is_none());
+    assert!(dec.decode_event(&wrap_binlog_ev(38, 7, 400, &mk_xa_prep(0, b"xa38"))[1..]).unwrap().is_none());
+    // XA COMMIT 'xa38' -> MUST emit exact 1 Data batch (1 row), NOT 2!
+    let mut emitted_xa = Vec::new();
+    if let Some(ev) = dec.decode_event(&wrap_binlog_ev(2, 7, 440, &mk_query("XA COMMIT 'xa38'"))[1..]).unwrap() {
+        emitted_xa.push(ev);
+    }
+    while let Some(ev) = dec.pop_queued_event() {
+        emitted_xa.push(ev);
+    }
+    let data_rows: usize = emitted_xa.iter().filter_map(|e| match e {
+        CdcEvent::Data { batch, .. } => Some(batch.batch.num_rows()),
+        _ => None,
+    }).sum();
+    assert_eq!(data_rows, 1, "replayed XA START must replace prior staged ops, emitting 1 row (not 2)");
+
+    // 3. One-phase XA_PREPARE_LOG_EVENT (38, one_phase=1) emits committed transaction immediately!
+    assert!(dec.decode_event(&wrap_binlog_ev(2, 7, 480, &mk_query("XA START 'xa1p'"))[1..]).unwrap().is_none());
+    assert!(dec.decode_event(&wrap_binlog_ev(30, 7, 520, &w2)[1..]).unwrap().is_none());
+    let mut emitted_1p = Vec::new();
+    if let Some(ev) = dec.decode_event(&wrap_binlog_ev(38, 7, 560, &mk_xa_prep(1, b"xa1p"))[1..]).unwrap() {
+        emitted_1p.push(ev);
+    }
+    while let Some(ev) = dec.pop_queued_event() {
+        emitted_1p.push(ev);
+    }
+    assert_eq!(emitted_1p.len(), 3, "one-phase XA_PREPARE_LOG_EVENT must emit Begin + Data + Commit");
+    assert!(matches!(emitted_1p[0], CdcEvent::Begin { .. }));
+    assert!(matches!(emitted_1p[1], CdcEvent::Data { .. }));
+    assert!(matches!(emitted_1p[2], CdcEvent::Commit { .. }));
+}

@@ -319,7 +319,8 @@ impl MysqlWireClient {
 
     pub fn read_binlog_packet(&mut self) -> Result<Option<Vec<u8>>, MysqlError> {
         if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-        let (_, pkt) = self.read_packet()?;
+        let mut pkt = Vec::new();
+        read_packet_raw_into(&mut self.stream, &mut pkt).map_err(|(e, ok)| { if !ok { self.closed = true; } e })?;
         match pkt.first() {
             Some(&0x00) => Ok(Some(pkt[1..].to_vec())),
             Some(&0xFE) if pkt.len() < 9 => Ok(None),
@@ -327,7 +328,6 @@ impl MysqlWireClient {
             other => Err(MysqlError::Protocol(format!("unexpected binlog packet marker {other:?}"))),
         }
     }
-
     pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
         write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; })
     }
@@ -335,7 +335,7 @@ impl MysqlWireClient {
         read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; })
     }
     fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> {
-        read_packet_raw_into(&mut self.stream, buf).inspect_err(|_| { self.closed = true; }).map(|_| ())
+        read_packet_raw_into(&mut self.stream, buf).map(|_| ()).map_err(|(e, _)| { self.closed = true; e })
     }
     fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> {
         self.read_packet_into_mysql(buf).map_err(wire_to_conn)
@@ -343,15 +343,12 @@ impl MysqlWireClient {
 }
 
 fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
-    if payload.len() > MAX_MYSQL_PACKET_BYTES {
-        return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()));
-    }
+    if payload.len() > MAX_MYSQL_PACKET_BYTES { return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into())); }
     let mut rem = payload;
     loop {
         let chunk_len = rem.len().min(0xFF_FFFF);
         let hdr = [(chunk_len & 0xFF) as u8, ((chunk_len >> 8) & 0xFF) as u8, ((chunk_len >> 16) & 0xFF) as u8, seq_id];
-        stream.write_all(&hdr).and_then(|()| stream.write_all(&rem[..chunk_len]))
-            .map_err(|e| MysqlError::Io(e.to_string()))?;
+        stream.write_all(&hdr).and_then(|()| stream.write_all(&rem[..chunk_len])).map_err(|e| MysqlError::Io(e.to_string()))?;
         seq_id = seq_id.wrapping_add(1);
         rem = &rem[chunk_len..];
         if chunk_len < 0xFF_FFFF { break; }
@@ -359,18 +356,29 @@ fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) ->
     stream.flush().map_err(|e| MysqlError::Io(e.to_string()))
 }
 
-fn read_packet_raw_into<R: Read>(stream: &mut R, out: &mut Vec<u8>) -> Result<u8, MysqlError> {
+fn read_packet_raw_into<R: Read>(stream: &mut R, out: &mut Vec<u8>) -> Result<u8, (MysqlError, bool)> {
+    use std::io::ErrorKind;
     out.clear();
     let mut last_seq;
     loop {
-        let mut hdr = [0u8; 4];
-        stream.read_exact(&mut hdr).map_err(|e| MysqlError::Io(format!("read packet header: {e}")))?;
+        let (mut hdr, mut got) = ([0u8; 4], 0usize);
+        while got < 4 {
+            match stream.read(&mut hdr[got..]) {
+                Ok(0) => return Err((MysqlError::Io("read packet header: failed to fill whole buffer".into()), false)),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let intact = out.is_empty() && got == 0 && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock);
+                    return Err((MysqlError::Io(format!("read packet header: {e}")), intact));
+                }
+            }
+        }
         let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
         last_seq = hdr[3];
-        if out.len() + len > MAX_MYSQL_PACKET_BYTES { return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into())); }
+        if out.len() + len > MAX_MYSQL_PACKET_BYTES { return Err((MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()), false)); }
         let prev = out.len();
         out.resize(prev + len, 0);
-        if len > 0 { stream.read_exact(&mut out[prev..]).map_err(|e| MysqlError::Io(format!("read packet body: {e}")))?; }
+        if len > 0 { stream.read_exact(&mut out[prev..]).map_err(|e| (MysqlError::Io(format!("read packet body: {e}")), false))?; }
         if len < 0xFF_FFFF { break; }
     }
     Ok(last_seq)
@@ -378,7 +386,7 @@ fn read_packet_raw_into<R: Read>(stream: &mut R, out: &mut Vec<u8>) -> Result<u8
 
 fn read_packet_raw<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), MysqlError> {
     let mut out = Vec::new();
-    Ok((read_packet_raw_into(stream, &mut out)?, out))
+    Ok((read_packet_raw_into(stream, &mut out).map_err(|(e, _)| e)?, out))
 }
 
 #[cfg(test)]

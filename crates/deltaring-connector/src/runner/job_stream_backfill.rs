@@ -8,6 +8,8 @@ use deltaring_state::{FjallStateStore, StateStore};
 
 use crate::job::{JobControlSignals, JobRunState, JobSpec, JobStatus};
 use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, TableId, TableSpec, WriteMode};
+use crate::new_column_guard::{evaluate_new_columns, guard_rejection_error, NewColumnAction};
+use crate::runner::c2_guard::{evaluate_guard_config_for_spec, quarantine_table_in_checkpoint};
 use crate::runner::checkpoint_store::{
     FsSyncCheckpointStore, PersistedSyncCheckpoint, SyncCheckpointStore,
 };
@@ -126,10 +128,15 @@ pub(crate) fn run_initial_backfill_tables(
                     Err(_) => { preopen_ok = false; break; }
                 };
                 if let Some(ref sid) = ctx.exported_sid { tbl_src.pin_exported_snapshot(sid)?; }
-                let res = prepare_table(&ctx, tspec, host, &mut *tbl_src, ckpt_store, per_tbl_par)?;
-                batch_items.push((tbl_src, res));
+                if let Some(res) = prepare_table(&ctx, tspec, host, &mut *tbl_src, ckpt_store, per_tbl_par)? {
+                    batch_items.push((tbl_src, res));
+                }
             }
             if preopen_ok {
+                if batch_items.is_empty() {
+                    idx = batch_end;
+                    continue;
+                }
                 let (ep, sp, inter, completed, batch_err) = run_parallel_batch(&ctx, batch_items, ckpt_store, signals, limiter);
                 backfill_epochs += ep; backfill_splits += sp;
                 if let Some(c) = ckpt_store.load()? { status.iron_ledger = c.iron_ledger; }
@@ -143,7 +150,10 @@ pub(crate) fn run_initial_backfill_tables(
             serial_fallback = true;
         }
 
-        let mut res = prepare_table(&ctx, pending[idx], host, batch_src, ckpt_store, spec.limits.snapshot_parallelism)?;
+        let Some(mut res) = prepare_table(&ctx, pending[idx], host, batch_src, ckpt_store, spec.limits.snapshot_parallelism)? else {
+            idx += 1;
+            continue;
+        };
         let stop_arc = signals.shutdown_flag();
         let snap_hf = ctx.exported_sid.as_ref().map(|_| ctx.eff_low_fence.clone());
         let (rep, inter) = run_table_snapshot_sync_with_options(
@@ -187,13 +197,35 @@ fn build_snapshot_opts<'a>(
 fn prepare_table(
     ctx: &BackfillCtx<'_>, tspec: &TableSpec, host: &mut dyn JobConnectorHost,
     tbl_src: &mut dyn ManagedBatchSource, ckpt_store: &mut FsSyncCheckpointStore, split_par: usize,
-) -> Result<PreparedTable, ConnectorError> {
+) -> Result<Option<PreparedTable>, ConnectorError> {
     let target_tbl = ctx.spec.sink.target_table_for(&tspec.id);
     let tbl_key = target_tbl.canonical_key();
     let ord = allocate_or_load_table_ord(ckpt_store, ctx.pipeline_id, &target_tbl)?;
     let mut transform = if table_needs_transform(ctx.spec, ctx.transform_target, &tspec.id) {
         host.build_table_transform(ctx.spec, tspec, ord)?
     } else { None };
+    if let Some(guard_cfg) = evaluate_guard_config_for_spec(ctx.spec) {
+        let mut ck = ckpt_store.load()?.unwrap_or_else(|| PersistedSyncCheckpoint { pipeline_id: ctx.pipeline_id, ..Default::default() });
+        let dec = evaluate_new_columns(&tspec.id, tspec.schema.as_ref(), &guard_cfg, &ck.baseline_declared_columns);
+        if let Some(b) = dec.baseline_to_persist {
+            ck.baseline_declared_columns.insert(tspec.id.canonical_key(), b);
+            ckpt_store.save(&ck)?;
+        }
+        match dec.action {
+            NewColumnAction::Allow => {}
+            NewColumnAction::MaskColumns(cols) => match transform.as_mut() {
+                Some(tr) => tr.register_fail_closed_mask_columns(&cols)?,
+                None => return Err(guard_rejection_error(format!(
+                    "C2 new_column_policy=mask_default for '{}' requires an active privacy_mask transform stage (undeclared columns {:?})",
+                    tspec.id.qualified_name(), cols
+                ))),
+            },
+            NewColumnAction::PauseTable { reason } => {
+                quarantine_table_in_checkpoint(ckpt_store, ctx.pipeline_id, &target_tbl, reason)?;
+                return Ok(None);
+            }
+        }
+    }
     if ctx.exported_sid.is_none()
         && (tspec.pk_columns.is_empty()
             || *ctx.write_mode == WriteMode::Append
@@ -236,7 +268,7 @@ fn prepare_table(
         drop_policy: ctx.spec.sink.drop_policy(), require_exact_once: ctx.spec.sink.require_exact_once(),
         low_fence: Some(ctx.eff_low_fence.clone()), fault_hook: SyncFaultHook::None, source_table_id: None,
     };
-    Ok(PreparedTable { tspec: tspec.clone(), target_tbl, tbl_key, sink, transform, fp_session, parallel_workers, cfg })
+    Ok(Some(PreparedTable { tspec: tspec.clone(), target_tbl, tbl_key, sink, transform, fp_session, parallel_workers, cfg }))
 }
 
 fn run_parallel_batch(

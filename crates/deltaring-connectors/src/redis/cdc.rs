@@ -57,6 +57,7 @@ struct PendingStreamBatch {
 pub struct RedisCdcStream {
     cfg: RedisSourceConfig,
     session: RedisSession,
+    xread_block_ms: u64,
     pipeline_id: u32,
     default_schema: SchemaRef,
     table_schemas: BTreeMap<TableId, SchemaRef>,
@@ -78,7 +79,8 @@ impl RedisCdcStream {
     ) -> Result<Self, ConnectorError> {
         cfg.validate(true)?;
         let mut cli_cfg = RedisClientConfig::from_source_config(cfg);
-        let block_ms = cfg.xread_block_ms.min(poll_timeout.as_millis().max(1) as u64);
+        let poll_ms = (poll_timeout.as_millis().min(u128::from(u64::MAX)) as u64).max(1);
+        let block_ms = if cfg.xread_block_ms == 0 { 0 } else { cfg.xread_block_ms.min(poll_ms).max(1) };
         let read_to = Duration::from_millis(cfg.io_timeout_ms.max(block_ms.saturating_add(1_000)));
         cli_cfg.io_timeout = read_to;
         let mut session = RedisSession::connect(cli_cfg)?;
@@ -107,6 +109,7 @@ impl RedisCdcStream {
         Ok(Self {
             cfg: cfg.clone(),
             session,
+            xread_block_ms: block_ms,
             pipeline_id,
             default_schema,
             table_schemas,
@@ -126,7 +129,13 @@ impl RedisCdcStream {
     fn poll_xread(&mut self) -> Result<(), ConnectorError> {
         // Group Cluster XREAD strictly by hash_slot so multi-stream XREAD never hits -CROSSSLOT.
         let groups = self.session.group_keys_by_slot(&self.cfg.streams);
-        let per_group_block = if groups.len() > 1 { self.cfg.xread_block_ms.min(50) } else { self.cfg.xread_block_ms };
+        let per_group_block = if self.xread_block_ms == 0 {
+            0
+        } else if groups.len() > 1 {
+            self.xread_block_ms.clamp(1, 50)
+        } else {
+            self.xread_block_ms
+        };
         let count_s = self.cfg.pipeline_batch.max(1).to_string();
         let block_s = per_group_block.to_string();
 
@@ -139,7 +148,11 @@ impl RedisCdcStream {
                 })
                 .collect();
             let mut args: Vec<&str> = Vec::with_capacity(6 + streams.len() * 2);
-            args.extend_from_slice(&["XREAD", "COUNT", &count_s, "BLOCK", &block_s, "STREAMS"]);
+            args.extend_from_slice(&["XREAD", "COUNT", &count_s]);
+            if per_group_block > 0 {
+                args.extend_from_slice(&["BLOCK", &block_s]);
+            }
+            args.push("STREAMS");
             args.extend(streams.iter().map(String::as_str));
             args.extend(ids.iter().map(String::as_str));
 

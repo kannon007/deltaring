@@ -329,18 +329,21 @@ pub fn render_delete_by_key_sql(db: &str, schema: &str, table: &str, pk_columns:
     }
 }
 
-/// Validates stage/prefix and renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix` SQL.
+/// Validates stage/prefix and renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix/` SQL.
 pub fn try_render_copy_into_parquet_sql(
     db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str,
 ) -> Result<String, ConnectorError> {
-    let loc = validate_stage_location(external_stage, stage_prefix)?;
+    let mut loc = validate_stage_location(external_stage, stage_prefix)?;
+    if !stage_prefix.trim().trim_matches('/').is_empty() {
+        loc.push('/');
+    }
     Ok(format!(
         "COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
         qualify_table(db, schema, table)
     ))
 }
 
-/// Renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix` SQL (quotes/sanitizes unsafe input
+/// Renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix/` SQL (quotes/sanitizes unsafe input
 /// defensively when called directly without prior validation).
 pub fn render_copy_into_parquet_sql(db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str) -> String {
     if let Ok(sql) = try_render_copy_into_parquet_sql(db, schema, table, external_stage, stage_prefix) {
@@ -351,6 +354,6 @@ pub fn render_copy_into_parquet_sql(db: &str, schema: &str, table: &str, externa
         .filter(|s| !s.is_empty() && *s != "." && *s != "..")
         .map(sanitize_stage_token)
         .collect();
-    let loc = if pfx.is_empty() { format!("@{stg}") } else { format!("@{stg}/{}", pfx.join("/")) };
+    let loc = if pfx.is_empty() { format!("@{stg}") } else { format!("@{stg}/{}/", pfx.join("/")) };
     format!("COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE", qualify_table(db, schema, table))
 }

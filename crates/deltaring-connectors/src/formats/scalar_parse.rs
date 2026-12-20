@@ -71,19 +71,25 @@ fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
         _ => return None,
     };
     let rest = &tz[1..];
+    if !rest.is_ascii() {
+        return None;
+    }
     let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
-        (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
-    } else if rest.len() == 4 {
-        (rest[..2].parse::<i64>().ok()?, rest[2..4].parse::<i64>().ok()?)
-    } else if rest.len() == 2 {
-        (rest.parse::<i64>().ok()?, 0)
+        if h.is_empty() || m.is_empty() || !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
+    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (rest[..2].parse::<u32>().ok()?, rest[2..4].parse::<u32>().ok()?)
+    } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
+        (rest.parse::<u32>().ok()?, 0u32)
     } else {
         return None;
     };
     if hh > 23 || mm > 59 {
         return None;
     }
-    Some(sign * (hh * 3600 + mm * 60))
+    Some(sign * (i64::from(hh) * 3600 + i64::from(mm) * 60))
 }
 
 /// Parses ISO-8601 `YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|+HH[:MM]]` or raw integer into `unit`.

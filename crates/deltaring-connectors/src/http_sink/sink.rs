@@ -26,7 +26,7 @@ use super::codec::{
     body_format_content_type, count_ordered_changelog_events, EncodedHttpChunk, HttpChunkEncoder,
     StagedHttpOp,
 };
-use super::{body_snippet, build_sync_http_client, sanitize_url_for_log, ResolvedHttpMeta};
+use super::{build_sync_http_client, sanitize_url_for_log, ResolvedHttpMeta};
 
 pub const BASE_RETRY_BACKOFF_MS: u64 = 25;
 pub const MAX_RETRY_BACKOFF_MS: u64 = 5_000;
@@ -323,7 +323,7 @@ fn send_chunk_with_retry(
                     let msg = format!(
                         "HTTP {} {} chunk {} failed with retryable HTTP {} after {} retries: {}",
                         ctx.method.as_str(), ctx.safe_url, chunk.chunk_index, resp.status,
-                        ctx.max_retries, body_snippet(&resp.body),
+                        ctx.max_retries, ctx.meta.body_snippet(&resp.body),
                     );
                     return Err(ConnectorError::Transport(ctx.meta.scrub(msg)));
                 }
@@ -335,7 +335,7 @@ fn send_chunk_with_retry(
                 let msg = format!(
                     "HTTP {} {} chunk {} {} (HTTP {}): {}",
                     ctx.method.as_str(), ctx.safe_url, chunk.chunk_index, kind, resp.status,
-                    body_snippet(&resp.body),
+                    ctx.meta.body_snippet(&resp.body),
                 );
                 return Err(ConnectorError::Protocol(ctx.meta.scrub(msg)));
             }

@@ -93,11 +93,7 @@ impl PartCtx<'_> {
                 st.physical_rows_written = st.physical_rows_written.saturating_add(rows as u64);
             }
             Err(LakehouseError::OptimisticLockConflict { .. }) => {}
-            Err(e) => {
-                // Track attempted key for rollback in case the PUT landed before a timeout/reset.
-                self.created_registry.lock().unwrap_or_else(|e| e.into_inner()).push(rel);
-                return Err(e);
-            }
+            Err(e) => return Err(e),
         }
         st.all_keys.push(rel);
         Ok(())

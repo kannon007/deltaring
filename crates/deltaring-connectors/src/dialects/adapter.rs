@@ -244,10 +244,18 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> 
         Ok((self.pinned_scn, self.rowversion_low, self.rowversion_high))
     }
 
+    pub fn is_snapshot_tx_open(&self) -> bool { self.snapshot_tx_started }
+
+    /// Explicitly closes any open read-only snapshot isolation transaction (e.g. MSSQL `SNAPSHOT`).
+    /// Safe to invoke multiple times; also invoked automatically on [`Drop`].
+    pub fn finish_snapshot(&mut self) -> Result<(), ConnectorError> {
+        self.close_snapshot_tx_if_open()
+    }
+
     fn close_snapshot_tx_if_open(&mut self) -> Result<(), ConnectorError> {
         if self.snapshot_tx_started {
             self.snapshot_tx_started = false;
-            self.exec.execute_sql("COMMIT TRANSACTION;")?;
+            self.exec.execute_sql("IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;")?;
         }
         Ok(())
     }
@@ -279,7 +287,6 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitEnumerator for Adbc
             },
         };
         if prev.exhausted {
-            self.close_snapshot_tx_if_open()?;
             return Ok(None);
         }
         let (scn, rv_low, rv_high) = self.ensure_snapshot_context(prev.snapshot_scn)?;
@@ -411,28 +418,43 @@ mod tests {
     }
 
     #[test]
-    fn mssql_snapshot_tx_commits_on_exhausted_and_on_drop() {
-        let spec = TableSpec::new(
-            TableId::new("dbo", "t"),
+    fn mssql_snapshot_tx_stays_open_across_enumeration_and_closes_on_finish_or_drop_with_trancount_guard() {
+        let spec1 = TableSpec::new(
+            TableId::new("dbo", "t1"),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec!["id".into()],
+        );
+        let spec2 = TableSpec::new(
+            TableId::new("dbo", "t2"),
             Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
             vec!["id".into()],
         );
         let cfg = AdbcPortConfig { pipeline_id: 1, table_id: 1, schema_ver: 1, vnode_count: 4, pk_columns: vec!["id".into()] };
 
-        // 1. Commits on exhausted cursor call
+        // 1. Stays open past exhausted cursor & multi-table enumeration + read_split until finish_snapshot()
         let log1 = Arc::new(Mutex::new(Vec::new()));
         let mut src1 = AdbcDialectSource::new(
             SqlServerDialect::new().with_snapshot_isolation(true),
             MockMsExec(Arc::clone(&log1)),
             cfg.clone(),
         ).unwrap().with_consistent_snapshot(true);
-        let (_, cur) = src1.next_split(&spec, None, 10).unwrap().unwrap();
-        assert!(src1.next_split(&spec, Some(&cur), 10).unwrap().is_none());
+        let (sp1, cur1) = src1.next_split(&spec1, None, 10).unwrap().unwrap();
+        assert!(src1.next_split(&spec1, Some(&cur1), 10).unwrap().is_none());
+        assert!(src1.is_snapshot_tx_open(), "exhausted next_split must NOT close SNAPSHOT tx before read_split/other tables");
+        let (sp2, cur2) = src1.next_split(&spec2, None, 10).unwrap().unwrap();
+        assert!(src1.next_split(&spec2, Some(&cur2), 10).unwrap().is_none());
+        let _ = src1.read_split(&spec1, &sp1).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        let _ = src1.read_split(&spec2, &sp2).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(log1.lock().unwrap().iter().filter(|q| q.contains("BEGIN TRANSACTION")).count(), 1, "multi-table snapshot must share ONE tx");
+        assert_eq!(log1.lock().unwrap().iter().filter(|q| q.contains("ROLLBACK TRANSACTION")).count(), 0);
+        src1.finish_snapshot().unwrap();
+        assert!(!src1.is_snapshot_tx_open());
+        src1.finish_snapshot().unwrap(); // idempotent
         drop(src1);
         let s1 = log1.lock().unwrap().clone();
-        assert_eq!(s1.iter().filter(|q| q.contains("COMMIT TRANSACTION")).count(), 1, "expected 1 commit: {s1:?}");
+        assert_eq!(s1.iter().filter(|q| q.as_str() == "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;").count(), 1, "expected 1 guarded close: {s1:?}");
 
-        // 2. Commits on Drop if dropped early before exhausted cursor call
+        // 2. Closes with IF @@TRANCOUNT > 0 guard on Drop if dropped without finish_snapshot()
         let log2 = Arc::new(Mutex::new(Vec::new()));
         {
             let mut src2 = AdbcDialectSource::new(
@@ -440,9 +462,9 @@ mod tests {
                 MockMsExec(Arc::clone(&log2)),
                 cfg,
             ).unwrap().with_consistent_snapshot(true);
-            let _ = src2.next_split(&spec, None, 10).unwrap().unwrap();
+            let _ = src2.next_split(&spec1, None, 10).unwrap().unwrap();
         }
         let s2 = log2.lock().unwrap().clone();
-        assert_eq!(s2.iter().filter(|q| q.contains("COMMIT TRANSACTION")).count(), 1, "Drop must commit snapshot tx: {s2:?}");
+        assert_eq!(s2.iter().filter(|q| q.as_str() == "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;").count(), 1, "Drop must close snapshot tx with @@TRANCOUNT guard: {s2:?}");
     }
 }

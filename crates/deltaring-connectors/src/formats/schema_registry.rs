@@ -286,7 +286,7 @@ impl SchemaRegistryClient {
             let idx = (start + step) % n;
             let url = format!("{}{path}", self.urls[idx]);
             match self.http.send(method, &url, &self.auth, headers, body) {
-                Ok(resp) if resp.status < 500 => {
+                Ok(resp) if resp.status < 500 && !matches!(resp.status, 408 | 429) => {
                     if resp.status < 400 {
                         self.active_idx.store(idx, Ordering::Relaxed);
                     }
@@ -312,8 +312,14 @@ fn check_sr_status(method: &str, path: &str, resp: &HttpResponse) -> Result<(), 
     }
     let snippet = body_snippet(&resp.body);
     if matches!(resp.status, 401 | 403) {
-        return Err(ConnectorError::InvalidInput(format!(
+        return Err(ConnectorError::PreflightRejected(format!(
             "schema registry {method} {path} unauthorized (HTTP {}): {snippet}",
+            resp.status
+        )));
+    }
+    if matches!(resp.status, 408 | 429) || resp.status >= 500 {
+        return Err(ConnectorError::Transport(format!(
+            "schema registry {method} {path} transient failure (HTTP {}): {snippet}",
             resp.status
         )));
     }

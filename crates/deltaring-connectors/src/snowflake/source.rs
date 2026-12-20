@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
@@ -25,8 +26,8 @@ use serde::{Deserialize, Serialize};
 use crate::snowflake::client::{SnowflakeClient, StatementResult};
 use crate::snowflake::sql::{
     build_inspect_columns_sql, decode_sf_rows_to_delta_batch, escape_sql_string,
-    format_arrow_sql_literal, parse_info_schema_columns, qualify_table, quote_snowflake_ident,
-    try_format_watermark_sql_literal,
+    format_arrow_sql_literal, parse_info_schema_columns, parse_info_schema_table_names,
+    qualify_table, quote_snowflake_ident, try_format_watermark_sql_literal,
 };
 use crate::snowflake::stage_upload::find_col_ci;
 
@@ -65,6 +66,7 @@ pub struct SnowflakeSource {
     watermark_column: Option<String>,
     pipeline_id: u32,
     cached_schema: Option<(TableId, SchemaRef)>,
+    canonical_targets: HashMap<TableId, (String, String)>,
     incremental_since: Option<SnowflakeWatermarkCursor>,
     incremental_until: Option<SnowflakeWatermarkCursor>,
     incremental_empty: bool,
@@ -80,7 +82,8 @@ impl SnowflakeSource {
             client, database: cfg.database.trim().to_string(), schema: cfg.schema.trim().to_string(),
             configured_table: clean(cfg.table.as_deref()), reconcile_override: None,
             pk_columns: cfg.pk_columns.clone(), watermark_column: clean(cfg.watermark_column.as_deref()),
-            pipeline_id, cached_schema: None, incremental_since: None, incremental_until: None,
+            pipeline_id, cached_schema: None, canonical_targets: HashMap::new(),
+            incremental_since: None, incremental_until: None,
             incremental_empty: false, cached_part0: None,
         })
     }
@@ -96,8 +99,8 @@ impl SnowflakeSource {
             client, database: cfg.database.trim().to_string(), schema: cfg.schema.trim().to_string(),
             configured_table: Some(sf_table.clone()), reconcile_override: Some((target.clone(), sf_table)),
             pk_columns: pk_columns.to_vec(), watermark_column: None, pipeline_id,
-            cached_schema: None, incremental_since: None, incremental_until: None,
-            incremental_empty: false, cached_part0: None,
+            cached_schema: None, canonical_targets: HashMap::new(), incremental_since: None,
+            incremental_until: None, incremental_empty: false, cached_part0: None,
         })
     }
 
@@ -105,11 +108,14 @@ impl SnowflakeSource {
 
     fn resolve_target<'a>(&'a self, table: &'a TableId) -> (&'a str, &'a str, &'a str) {
         if let Some((ref expected_id, ref sf_tbl)) = self.reconcile_override {
-            if table == expected_id || table.name == *sf_tbl {
+            if table == expected_id || table.name.eq_ignore_ascii_case(sf_tbl) {
                 return (&self.database, &self.schema, sf_tbl.as_str());
             }
         }
         let db = table.catalog.as_deref().filter(|s| !s.is_empty()).unwrap_or(&self.database);
+        if let Some((ref canon_sch, ref canon_tbl)) = self.canonical_targets.get(table) {
+            return (db, canon_sch.as_str(), canon_tbl.as_str());
+        }
         let sch = if table.namespace.is_empty() { &self.schema } else { &table.namespace };
         let tbl = if table.name.is_empty() { self.configured_table.as_deref().unwrap_or("") } else { &table.name };
         (db, sch, tbl)
@@ -185,10 +191,20 @@ impl SourceMetadata for SnowflakeSource {
             if cached_id == table { return Ok(TableSpec::new(table.clone(), Arc::clone(sc), self.pk_columns.clone())); }
         }
         let (db, sch, tbl) = self.resolve_target(table);
-        let res = self.client.execute_sql(&build_inspect_columns_sql(db, sch, tbl), None)?;
+        let (db_s, sch_s, tbl_s) = (db.to_string(), sch.to_string(), tbl.to_string());
+        let res = self.client.execute_sql(&build_inspect_columns_sql(&db_s, &sch_s, &tbl_s), None)?;
         let rows = self.collect_all_partitions(res)?;
         let sc = parse_info_schema_columns(&rows)
-            .ok_or_else(|| ConnectorError::InvalidInput(format!("Snowflake table '{db}.{sch}.{tbl}' not found")))?;
+            .ok_or_else(|| ConnectorError::InvalidInput(format!("Snowflake table '{db_s}.{sch_s}.{tbl_s}' not found")))?;
+        if let Some((canon_sch, canon_tbl)) = parse_info_schema_table_names(&rows) {
+            if let Some((ref expected_id, ref mut sf_tbl)) = self.reconcile_override {
+                if table == expected_id || table.name.eq_ignore_ascii_case(sf_tbl) {
+                    self.schema = canon_sch.clone();
+                    *sf_tbl = canon_tbl.clone();
+                }
+            }
+            self.canonical_targets.insert(table.clone(), (canon_sch, canon_tbl));
+        }
         self.cached_schema = Some((table.clone(), Arc::clone(&sc)));
         Ok(TableSpec::new(table.clone(), sc, self.pk_columns.clone()))
     }

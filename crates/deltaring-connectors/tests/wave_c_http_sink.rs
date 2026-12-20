@@ -1239,3 +1239,91 @@ fn p1_http_sink_partial_chunk_retry_skips_delivered_chunks_and_rejects_overwrite
     let err_u = sink_url.commit_epoch(&tok_u).unwrap_err().to_string();
     assert!(!err_u.contains(&query_tok), "URL query token leaked in transport error: {err_u}");
 }
+
+#[test]
+fn r1_wavec_http_sink_p1_secret_scrubbing_before_truncation() {
+    // 1. >600B Bearer token (e.g. RS256 JWT) echoed at byte 0 + 40B API key straddling byte 512
+    let long_bearer = format!("{}.{}", ephemeral_secret("jwt_hdr"), "S".repeat(580));
+    assert!(long_bearer.len() > 600);
+    let straddle_key = format!("{}_{}", ephemeral_secret("api_key"), "Z9Y8X7W6V5U4T3");
+    let lb_bg = long_bearer.clone();
+    let sk_bg = straddle_key.clone();
+
+    let srv = MockHttpServer::start(move |req| {
+        if req.path == "/long-bearer" {
+            return MockResp::status(401, format!("unauthorized\ntoken={lb_bg}\nextra"));
+        }
+        if req.path == "/straddle-key" {
+            let pad = "A".repeat(502);
+            return MockResp::status(500, format!("{pad} key={sk_bg} trailing"));
+        }
+        MockResp::ok("ok")
+    });
+
+    let tbl = TableId::new("public", "events");
+    let batch = sample_batch(&[1], &[Some("a")], &[1.0]);
+
+    // Case A: >600B Bearer token in commit_epoch (401) AND check_http_sink doctor
+    let mut cfg_b = base_http_cfg(srv.url("/long-bearer"));
+    cfg_b.auth_mode = HttpSinkAuthMode::Bearer;
+    cfg_b.token = Some(RedactedString::new(long_bearer.clone()));
+    cfg_b.max_retries = 0;
+    let mut sink_b = HttpBulkSink::from_config(&cfg_b, &tbl, &[], 1).unwrap();
+    sink_b.begin_epoch("ep_lb", 1, WriteMode::Append).unwrap();
+    sink_b.write_op(SinkWriteOp::Append(&batch)).unwrap();
+    let tok_b = sink_b.prepare_epoch("ep_lb", 1).unwrap();
+    let err_b = sink_b.commit_epoch(&tok_b).unwrap_err().to_string();
+    assert!(err_b.contains("***REDACTED***"), "long bearer must be redacted: {err_b}");
+    assert!(!err_b.contains(&long_bearer[..20]), "long bearer prefix leaked: {err_b}");
+    assert!(!err_b.contains(&long_bearer[long_bearer.len() - 20..]), "long bearer suffix leaked: {err_b}");
+
+    // Doctor on 401/500 with OPTIONS fallback (HEAD has no body, so return 405 on HEAD? No, doctor uses HEAD, wait:
+    // test doctor with 405 on HEAD -> OPTIONS returning 401/500 body echoing both secrets!)
+    let lb_bg2 = long_bearer.clone();
+    let sk_bg2 = straddle_key.clone();
+    let doc_srv = MockHttpServer::start(move |req| {
+        if req.method == "HEAD" {
+            return MockResp::status(405, "");
+        }
+        if req.path == "/doc-bearer" {
+            return MockResp::status(401, format!("denied\n{lb_bg2}\nend"));
+        }
+        let pad = "B".repeat(502);
+        MockResp::status(500, format!("{pad} {sk_bg2} after"))
+    });
+    let mut cfg_db = base_http_cfg(doc_srv.url("/doc-bearer"));
+    cfg_db.auth_mode = HttpSinkAuthMode::Bearer;
+    cfg_db.token = Some(RedactedString::new(long_bearer.clone()));
+    let mut checks = Vec::new();
+    check_http_sink(&cfg_db, &mut checks, &|s| s);
+    let ep_chk = checks.iter().find(|c| c.name == "sink.http.endpoint").expect("endpoint check");
+    assert_eq!(ep_chk.status, DoctorStatus::Fail);
+    assert!(ep_chk.detail.contains("***REDACTED***"), "doctor must redact >600B bearer: {}", ep_chk.detail);
+    assert!(!ep_chk.detail.contains(&long_bearer[..20]), "doctor leaked >600B bearer prefix: {}", ep_chk.detail);
+
+    // Case B: API key straddling byte 512 in commit_epoch (500) AND check_http_sink doctor
+    let mut cfg_k = base_http_cfg(srv.url("/straddle-key"));
+    cfg_k.auth_mode = HttpSinkAuthMode::ApiKey;
+    cfg_k.api_key_header = "X-Api-Key".into();
+    cfg_k.api_key = Some(RedactedString::new(straddle_key.clone()));
+    cfg_k.max_retries = 0;
+    let mut sink_k = HttpBulkSink::from_config(&cfg_k, &tbl, &[], 1).unwrap();
+    sink_k.begin_epoch("ep_sk", 1, WriteMode::Append).unwrap();
+    sink_k.write_op(SinkWriteOp::Append(&batch)).unwrap();
+    let tok_k = sink_k.prepare_epoch("ep_sk", 1).unwrap();
+    let err_k = sink_k.commit_epoch(&tok_k).unwrap_err().to_string();
+    assert!(err_k.contains("***REDACTED***"), "straddling key must be redacted: {err_k}");
+    assert!(!err_k.contains(&straddle_key[..10]), "straddling key prefix leaked: {err_k}");
+    assert!(!err_k.contains(&straddle_key[straddle_key.len() - 10..]), "straddling key suffix leaked: {err_k}");
+
+    let mut cfg_dk = base_http_cfg(doc_srv.url("/doc-key"));
+    cfg_dk.auth_mode = HttpSinkAuthMode::ApiKey;
+    cfg_dk.api_key_header = "X-Api-Key".into();
+    cfg_dk.api_key = Some(RedactedString::new(straddle_key.clone()));
+    let mut checks_k = Vec::new();
+    check_http_sink(&cfg_dk, &mut checks_k, &|s| s);
+    let ep_chk_k = checks_k.iter().find(|c| c.name == "sink.http.endpoint").expect("endpoint check");
+    assert_eq!(ep_chk_k.status, DoctorStatus::Fail);
+    assert!(ep_chk_k.detail.contains("***REDACTED***"), "doctor must redact straddling key: {}", ep_chk_k.detail);
+    assert!(!ep_chk_k.detail.contains(&straddle_key[..10]), "doctor leaked straddling key prefix: {}", ep_chk_k.detail);
+}

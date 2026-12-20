@@ -9,6 +9,7 @@
 pub mod backend;
 pub mod bulk_write;
 pub mod doc_normalizer;
+pub(crate) mod ext_codec;
 pub mod id_codec;
 pub mod worker;
 
@@ -23,6 +24,7 @@ pub use doc_normalizer::{
     canonical_id_to_json_value, decode_mongo_docs_to_batch, extract_canonical_id,
     infer_mongo_arrow_schema, MongoSchemaMode,
 };
+pub use ext_codec::{MONGO_EXT_OID, MONGO_EXT_TYPE_META_KEY};
 use deltaring_connector::{
     preflight_validate_pipeline, CdcEvent, CommitGuarantee, ConnectorError, CursorFence,
     IpcSidecarBridge, MultiplexedCdcStream, NamespaceFilter, OpaqueCursor, PreparedToken, ReadMode,

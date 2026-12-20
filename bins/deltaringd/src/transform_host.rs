@@ -220,12 +220,13 @@ impl JobConnectorHost for DefaultJobHost {
         table_ord: u32,
     ) -> Result<Option<Box<dyn BatchTransformStage>>, ConnectorError> {
         let Some(ref tx) = spec.transform else { return Ok(None); };
-        if !transform_matches_table(tx.table.as_deref(), &table.id) {
+        let is_primary = transform_matches_table(tx.table.as_deref(), &table.id);
+        if !is_primary && tx.privacy.is_none() {
             return Ok(None);
         }
         let pipeline_id = spec.resolved_pipeline_id();
-        let pre_enricher = match tx.callout {
-            Some(ref co) => Some(build_callout_pre_enricher(
+        let pre_enricher = match tx.callout.as_ref().filter(|_| is_primary) {
+            Some(co) => Some(build_callout_pre_enricher(
                 co,
                 &spec.state.checkpoint_dir,
                 self.dry_run_mode,
@@ -235,15 +236,19 @@ impl JobConnectorHost for DefaultJobHost {
             )?),
             None => None,
         };
-        let sql_input_table = match tx.callout {
-            Some(ref co) => TableSpec::new(
+        let sql_input_table = match tx.callout.as_ref().filter(|_| is_primary) {
+            Some(co) => TableSpec::new(
                 table.id.clone(),
                 append_callout_output_field(&table.schema, co),
                 table.pk_columns.clone(),
             ),
             None => table.clone(),
         };
-        let topo_opt = self.compile_topology_for_table(spec, &sql_input_table)?;
+        let topo_opt = if is_primary {
+            self.compile_topology_for_table(spec, &sql_input_table)?
+        } else {
+            None
+        };
 
         let mut operators: Vec<Box<dyn OperatorCartridge>> = Vec::new();
         let mut handles: Vec<WasmHotSwapHandle> = Vec::new();
@@ -261,7 +266,7 @@ impl JobConnectorHost for DefaultJobHost {
         }
 
         let mut standalone_wasm = false;
-        if let Some(ref wcfg) = tx.wasm {
+        if let Some(wcfg) = tx.wasm.as_ref().filter(|_| is_primary) {
             if handles.is_empty() {
                 let (cart, handle, eng) = build_standalone_wasm_cartridge(wcfg, self.embedded_wasm.as_deref())?;
                 operators.push(cart);
@@ -308,13 +313,13 @@ impl JobConnectorHost for DefaultJobHost {
         if let Some(enr) = pre_enricher {
             stage = stage.with_pre_enricher(enr);
         }
-        if let Some(ref wm) = tx.watermark {
+        if let Some(wm) = tx.watermark.as_ref().filter(|_| is_primary) {
             stage = stage.with_watermark(wm.clone());
         }
         if let Some(fc) = fail_closed_mask_cols {
             stage = stage.with_fail_closed_mask_cols(fc);
         }
-        if let (Some(ref wcfg), Some(eng)) = (&tx.wasm, wasm_engine) {
+        if let (Some(wcfg), Some(eng)) = (tx.wasm.as_ref().filter(|_| is_primary), wasm_engine) {
             if !handles.is_empty() {
                 let initial_gen = handles[0].generation();
                 let reload_fn = make_wasm_reload_fn(
@@ -327,9 +332,9 @@ impl JobConnectorHost for DefaultJobHost {
                 stage = stage.with_wasm_reload(initial_gen, reload_fn);
             }
         }
-        let callout_probe = tx.callout.clone();
+        let callout_probe = is_primary.then(|| tx.callout.clone()).flatten();
         let topo_probe = topo_opt;
-        let wasm_probe = tx.wasm.clone();
+        let wasm_probe = is_primary.then(|| tx.wasm.clone()).flatten();
         stage = stage.with_schema_probe(Box::new(move |in_schema: &SchemaRef| {
             let mut s = match &callout_probe {
                 Some(co) => append_callout_output_field(in_schema, co),

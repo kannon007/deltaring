@@ -357,8 +357,8 @@ pub fn derive_proto_schema_from_arrow(schema: &SchemaRef, msg_name: &str) -> Str
     for (i, f) in schema.fields().iter().enumerate() {
         let pt = match f.data_type() {
             DataType::Boolean => "bool", DataType::Int32 | DataType::Int16 | DataType::Int8 => "int32",
-            DataType::Int64 => "int64", DataType::UInt32 => "uint32", DataType::UInt64 => "uint64",
-            DataType::Float32 => "float", DataType::Float64 => "double",
+            DataType::Int64 => "int64", DataType::UInt32 | DataType::UInt16 | DataType::UInt8 => "uint32",
+            DataType::UInt64 => "uint64", DataType::Float32 => "float", DataType::Float64 => "double",
             DataType::Binary | DataType::BinaryView | DataType::LargeBinary => "bytes", _ => "string",
         };
         s.push_str(&format!("  {pt} {} = {};\n", f.name(), i + 1));

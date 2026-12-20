@@ -16,7 +16,7 @@ use deltaring_connector::{
 use crate::http_sync::{parse_http_url, read_ureq_response, HttpMethod, HttpResponse};
 
 use super::codec::sign_hmac_sha256_header;
-use super::{body_snippet, build_sync_http_client, sanitize_url_for_log, ResolvedHttpMeta};
+use super::{build_sync_http_client, sanitize_url_for_log, ResolvedHttpMeta};
 
 const DOCTOR_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
@@ -111,7 +111,7 @@ pub fn check_http_sink(
                 clean(format!(
                     "{used_method} {safe_probe_url} authentication/authorization rejected (HTTP {}): {}",
                     resp.status,
-                    body_snippet(&resp.body)
+                    meta.body_snippet(&resp.body)
                 )),
                 Some("Verify sink.http auth_mode credentials, API key, HMAC secret, or custom auth headers.".into()),
             ));
@@ -131,7 +131,7 @@ pub fn check_http_sink(
                 clean(format!(
                     "{used_method} {safe_probe_url} returned HTTP {}: {}",
                     resp.status,
-                    body_snippet(&resp.body)
+                    meta.body_snippet(&resp.body)
                 )),
                 Some("Verify sink.http url/health_url path and upstream service health.".into()),
             ));

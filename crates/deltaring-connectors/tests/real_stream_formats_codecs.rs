@@ -472,3 +472,141 @@ fn arrow_ipc_encode_filters_dlq_mask_and_decode_preserves_deferred_corrupt_frame
         .expect_err("all-corrupt unschematized batch must return error");
     assert!(matches!(err, deltaring_connector::ConnectorError::Protocol(_)));
 }
+
+#[test]
+fn scalar_parse_non_ascii_utf8_and_signed_tz_suffix_never_panics_and_dlq_isolates() {
+    use arrow_array::TimestampMicrosecondArray;
+    use arrow_schema::TimeUnit;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("ts", DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))), true),
+    ]));
+    // 4-byte emoji (+😀), 3-byte euro + '0' (+€0), negative hour (+-5:00), signed hour (++5:00),
+    // signed minute (+05:+00), plus 2 valid ISO-8601 offsets (+08:00 and -0530).
+    let rows: Vec<&[u8]> = vec![
+        "{\"ts\":\"2026-01-01T00:00:00+😀\"}".as_bytes(),
+        "{\"ts\":\"2026-01-01T00:00:00+€0\"}".as_bytes(),
+        br#"{"ts":"2026-01-01T00:00:00+-5:00"}"#,
+        br#"{"ts":"2026-01-01T00:00:00++5:00"}"#,
+        br#"{"ts":"2026-01-01T00:00:00+05:+00"}"#,
+        br#"{"ts":"2026-01-01T08:00:00+08:00"}"#,
+        br#"{"ts":"2026-01-01T00:00:00-0530"}"#,
+    ];
+    let slices: Vec<(&[u8], i64)> = rows.iter().enumerate().map(|(i, r)| (*r, i as i64)).collect();
+    let dec = JsonlCodec.decode_batch(&slices, &schema, 1, 1, 1).expect("never panic on UTF-8 tz");
+    assert_eq!(dec.batch.num_rows(), 7);
+    assert_eq!(dec.batch.dlq_count(), 5, "all 5 malformed tz timestamps must route to dlq_mask");
+    for i in 0..5 {
+        assert!(!dec.batch.is_row_valid(i), "row {i} must be marked dirty");
+    }
+    assert!(dec.batch.is_row_valid(5) && dec.batch.is_row_valid(6));
+    let ts_col = dec.batch.payload.column(0).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
+    // 2026-01-01T08:00:00+08:00 == 2026-01-01T00:00:00Z; -0530 adds 5h30m = 19_800s.
+    assert_eq!(ts_col.value(6) - ts_col.value(5), 19_800 * 1_000_000);
+}
+
+#[test]
+fn arrow_ipc_corrupt_frame_isolates_dlq_for_utf8_binary_and_nested_list_struct_schemas() {
+    use std::collections::HashMap;
+    use arrow_array::{
+        BinaryArray, FixedSizeBinaryArray, LargeBinaryArray, LargeStringArray, ListArray,
+        StringArray, StructArray,
+    };
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Fields;
+
+    let mut f_meta = HashMap::new();
+    f_meta.insert("logical".into(), "utf8_strict".into());
+    let mut s_meta = HashMap::new();
+    s_meta.insert("origin".into(), "ipc_nested".into());
+
+    let list_item = Arc::new(Field::new("item", DataType::Int32, true));
+    let struct_fields = Fields::from(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Utf8, true),
+    ]);
+    let schema = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("s", DataType::Utf8, false).with_metadata(f_meta),
+            Field::new("ls", DataType::LargeUtf8, false),
+            Field::new("b", DataType::Binary, false),
+            Field::new("lb", DataType::LargeBinary, false),
+            Field::new("fsb", DataType::FixedSizeBinary(4), false),
+            Field::new("lst", DataType::List(Arc::clone(&list_item)), false),
+            Field::new("st", DataType::Struct(struct_fields.clone()), false),
+        ],
+        s_meta,
+    ));
+
+    let lst_arr = ListArray::try_new(
+        list_item,
+        OffsetBuffer::from_lengths([2]),
+        Arc::new(Int32Array::from(vec![10, 20])),
+        None,
+    )
+    .unwrap();
+    let st_arr = StructArray::try_new(
+        struct_fields,
+        vec![
+            Arc::new(Int64Array::from(vec![Some(7)])),
+            Arc::new(StringArray::from(vec![Some("nested")])),
+        ],
+        None,
+    )
+    .unwrap();
+    let rb = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringArray::from(vec!["hello"])),
+            Arc::new(LargeStringArray::from(vec!["large_hello"])),
+            Arc::new(BinaryArray::from(vec![b"bin".as_slice()])),
+            Arc::new(LargeBinaryArray::from(vec![b"lbin".as_slice()])),
+            Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::once(b"ABCD")).unwrap()),
+            Arc::new(lst_arr),
+            Arc::new(st_arr),
+        ],
+    )
+    .unwrap();
+
+    let mut frame_bytes = Vec::new();
+    {
+        let mut w = arrow_ipc::writer::StreamWriter::try_new(&mut frame_bytes, schema.as_ref()).unwrap();
+        w.write(&rb).unwrap();
+        w.finish().unwrap();
+    }
+
+    let ipc = ArrowIpcCodec;
+    // 1) With explicit schema (Utf8/LargeUtf8/Binary/LargeBinary/FixedSizeBinary/List/Struct):
+    let dec = ipc
+        .decode_batch(
+            &[(frame_bytes.as_slice(), 1), (b"CORRUPT_FRAME".as_slice(), 2), (frame_bytes.as_slice(), 3)],
+            &schema,
+            1,
+            1,
+            1,
+        )
+        .expect("corrupt IPC frame must isolate via dlq_mask without DataType mismatch");
+    assert_eq!(dec.batch.num_rows(), 3);
+    assert_eq!(dec.batch.dlq_count(), 1);
+    assert!(dec.batch.is_row_valid(0) && !dec.batch.is_row_valid(1) && dec.batch.is_row_valid(2));
+    assert_eq!(dec.batch.payload.schema().field(0).data_type(), &DataType::Utf8View);
+    assert_eq!(dec.batch.payload.schema().field(1).data_type(), &DataType::Utf8View);
+    assert_eq!(dec.batch.payload.schema().field(2).data_type(), &DataType::BinaryView);
+    assert_eq!(dec.batch.payload.schema().field(3).data_type(), &DataType::BinaryView);
+    assert_eq!(dec.batch.payload.schema().field(4).data_type(), &DataType::FixedSizeBinary(4));
+    assert!(matches!(dec.batch.payload.schema().field(5).data_type(), DataType::List(_)));
+    assert!(matches!(dec.batch.payload.schema().field(6).data_type(), DataType::Struct(_)));
+    assert_eq!(dec.batch.payload.schema().metadata().get("origin").map(String::as_str), Some("ipc_nested"));
+    assert_eq!(dec.batch.payload.schema().field(0).metadata().get("logical").map(String::as_str), Some("utf8_strict"));
+    assert_eq!(dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "hello");
+    assert_eq!(dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(2), "hello");
+
+    // 2) Deferred corrupt frame arriving BEFORE valid frame with empty target schema:
+    let empty = Arc::new(Schema::empty());
+    let dec2 = ipc
+        .decode_batch(&[(b"BAD_FIRST".as_slice(), 1), (frame_bytes.as_slice(), 2)], &empty, 1, 1, 2)
+        .expect("deferred corrupt frame before valid nested IPC frame must succeed");
+    assert_eq!(dec2.batch.num_rows(), 2);
+    assert_eq!(dec2.batch.dlq_count(), 1);
+    assert!(!dec2.batch.is_row_valid(0) && dec2.batch.is_row_valid(1));
+}

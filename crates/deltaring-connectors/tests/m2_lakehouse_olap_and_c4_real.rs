@@ -862,3 +862,92 @@ fn test_p0_5_gc_advances_lagging_version_hint_and_loader_recovers_from_404_hint(
     assert_eq!(recovered_v, hint_num);
     assert!(recovered_meta.current_snapshot_id.is_some());
 }
+
+#[test]
+fn test_r1_gc_preserves_sibling_dirs_and_aborts_on_concurrent_newer_version() {
+    let dir = ScopedTempDir::new("r1_p1_7_gc_sibling_and_race");
+    let local = LocalFsBackend::open_or_create(dir.path()).expect("local backend");
+    let backend: Arc<dyn SyncObjectBackend> = Arc::new(local.clone());
+    let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "gc_safe_tbl", Vec::new()).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    committer.commit_append_batches(1, 1_700_000_000_000, std::slice::from_ref(&b1)).unwrap();
+    committer.commit_append_batches(2, 1_700_000_000_010, std::slice::from_ref(&b1)).unwrap();
+
+    // 1. Sibling `data_backup/` and `metadata_bak/` plus genuine orphan inside `data/`
+    backend.put("data_backup/keep.parquet", b"sibling_data").unwrap();
+    backend.put("metadata_bak/keep.json", b"sibling_meta").unwrap();
+    backend.put("data/orphan_old.parquet", b"orphan").unwrap();
+
+    // Even if a backend wrapper strips trailing `/` on list_prefix, GC MUST preserve siblings!
+    #[derive(Debug)]
+    struct StrippingPrefixBackend {
+        inner: LocalFsBackend,
+        inject_concurrent_v_on_second_hint: AtomicBool,
+        hint_reads: AtomicUsize,
+    }
+    impl SyncObjectBackend for StrippingPrefixBackend {
+        fn root_uri(&self) -> &str { self.inner.root_uri() }
+        fn get(&self, rel: &str) -> Result<Vec<u8>, LakehouseError> { self.inner.get(rel) }
+        fn get_if_exists(&self, rel: &str) -> Result<Option<Vec<u8>>, LakehouseError> {
+            if rel == "metadata/version-hint.text" {
+                let n = self.hint_reads.fetch_add(1, Ordering::SeqCst);
+                if n == 1 && self.inject_concurrent_v_on_second_hint.load(Ordering::SeqCst) {
+                    // Simulate concurrent writer committing v{cur+1} and advancing version-hint.text!
+                    let v_cur: u64 = String::from_utf8(self.inner.get(rel)?).unwrap().trim().parse().unwrap();
+                    let next_v = v_cur + 1;
+                    let cur_meta = self.inner.get(&format!("metadata/v{v_cur}.metadata.json"))?;
+                    self.inner.put(&format!("metadata/v{next_v}.metadata.json"), &cur_meta)?;
+                    self.inner.put("data/concurrent_live.parquet", b"live_concurrent")?;
+                    self.inner.put(rel, format!("{next_v}\n").as_bytes())?;
+                }
+            }
+            self.inner.get_if_exists(rel)
+        }
+        fn head(&self, rel: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> { self.inner.head(rel) }
+        fn put(&self, rel: &str, bytes: &[u8]) -> Result<(), LakehouseError> { self.inner.put(rel, bytes) }
+        fn put_if_absent(&self, rel: &str, bytes: &[u8], ev: u64, nv: u64) -> Result<(), LakehouseError> {
+            self.inner.put_if_absent(rel, bytes, ev, nv)
+        }
+        fn delete(&self, rel: &str) -> Result<(), LakehouseError> { self.inner.delete(rel) }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
+            // Intentionally return sibling objects alongside real prefix objects to test GC's starts_with guard!
+            let mut out = self.inner.list_prefix(prefix)?;
+            if prefix.starts_with("data") {
+                if let Some(m) = self.inner.head("data_backup/keep.parquet")? { out.push(m); }
+            }
+            if prefix.starts_with("metadata") {
+                if let Some(m) = self.inner.head("metadata_bak/keep.json")? { out.push(m); }
+            }
+            Ok(out)
+        }
+    }
+
+    let wrapped: Arc<dyn SyncObjectBackend> = Arc::new(StrippingPrefixBackend {
+        inner: local.clone(),
+        inject_concurrent_v_on_second_hint: AtomicBool::new(false),
+        hint_reads: AtomicUsize::new(0),
+    });
+    let rep = expire_snapshots_and_gc_orphans(&wrapped, 2, true, 0, 1_700_000_010_000, false, 2).unwrap();
+    assert_eq!(rep.deleted_orphan_files, 1, "only data/orphan_old.parquet must be deleted");
+    assert!(backend.head("data/orphan_old.parquet").unwrap().is_none());
+    assert!(backend.head("data_backup/keep.parquet").unwrap().is_some(), "sibling data_backup/* must NEVER be deleted");
+    assert!(backend.head("metadata_bak/keep.json").unwrap().is_some(), "sibling metadata_bak/* must NEVER be deleted");
+
+    // 2. Concurrent writer commits v{cur+1} and advances version-hint.text between load and GC ->
+    //    GC MUST fail closed with OptimisticLockConflict without regressing version-hint.text or deleting live files!
+    let race_be: Arc<dyn SyncObjectBackend> = Arc::new(StrippingPrefixBackend {
+        inner: local,
+        inject_concurrent_v_on_second_hint: AtomicBool::new(true),
+        hint_reads: AtomicUsize::new(0),
+    });
+    let err = expire_snapshots_and_gc_orphans(&race_be, 2, true, 0, 1_700_000_020_000, false, 2).unwrap_err();
+    assert!(
+        matches!(err, LakehouseError::OptimisticLockConflict { .. }),
+        "concurrent version-hint advance must abort GC with OptimisticLockConflict, got {err:?}"
+    );
+    let hint_now: u64 = String::from_utf8(backend.get("metadata/version-hint.text").unwrap()).unwrap().trim().parse().unwrap();
+    assert_eq!(hint_now, 3, "version-hint.text must NOT regress backwards to 2");
+    assert!(backend.head("metadata/v3.metadata.json").unwrap().is_some(), "concurrent v3 metadata must survive");
+    assert!(backend.head("data/concurrent_live.parquet").unwrap().is_some(), "concurrent live data file must survive");
+}

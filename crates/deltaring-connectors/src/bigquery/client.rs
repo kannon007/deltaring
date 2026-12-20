@@ -22,7 +22,7 @@ use crate::bigquery::auth::{build_auth_state, check_http_ok, BqAuthState};
 use crate::bigquery::sql::{
     align_resumable_chunk_bytes, parse_resumable_range_next_offset, pick_multipart_boundary,
 };
-use crate::bigquery::types::BqFieldSpec;
+use crate::bigquery::types::{canonicalize_bq_type, BqFieldSpec};
 use crate::http_sync::{
     parse_http_url, read_ureq_response, resolve_redirect_url, uri_encode_component,
     validate_followup_url, HttpResponse, ParsedHttpUrl, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
@@ -127,7 +127,7 @@ impl BigQueryClient {
     pub fn auth_mode_name(&self) -> &'static str { self.auth.mode_name() }
     pub fn acquire_token(&self) -> Result<String, ConnectorError> { self.auth.acquire_token() }
 
-    fn send_bq(&self, method: BqMethod, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpResponse, ConnectorError> {
+    fn send_bq(&self, method: BqMethod, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<(HttpResponse, String), ConnectorError> {
         for attempt in 0..2 {
             let tok = self.acquire_token()?;
             let auth_hdr = format!("Bearer {tok}");
@@ -151,13 +151,14 @@ impl BigQueryClient {
                 self.auth.invalidate_if_matches(&tok);
                 continue;
             }
-            return Ok(resp);
+            return Ok((resp, tok));
         }
         unreachable!()
     }
 
-    fn check_ok(&self, op: &str, resp: &HttpResponse) -> Result<(), ConnectorError> {
-        let mut secs = Vec::new();
+    fn check_ok(&self, op: &str, resp: &HttpResponse, used_token: &str) -> Result<(), ConnectorError> {
+        let mut secs = Vec::with_capacity(2);
+        if !used_token.is_empty() { secs.push(used_token); }
         if let Some(s) = self.auth.static_secret() { secs.push(s); }
         check_http_ok(op, resp, &secs)
     }
@@ -169,16 +170,16 @@ impl BigQueryClient {
         self.proj_url("/bigquery/v2", &format!("/datasets/{}/tables/{}", uri_encode_component(dataset), uri_encode_component(table)))
     }
     pub fn get_dataset(&self, dataset: &str) -> Result<Option<BqDatasetMeta>, ConnectorError> {
-        let resp = self.send_bq(BqMethod::Get, &self.proj_url("/bigquery/v2", &format!("/datasets/{}", uri_encode_component(dataset))), &[], b"")?;
+        let (resp, tok) = self.send_bq(BqMethod::Get, &self.proj_url("/bigquery/v2", &format!("/datasets/{}", uri_encode_component(dataset))), &[], b"")?;
         if resp.status == 404 { return Ok(None); }
-        self.check_ok("get_dataset", &resp)?;
+        self.check_ok("get_dataset", &resp, &tok)?;
         let val = parse_json(&resp.body, "get_dataset")?;
         Ok(Some(BqDatasetMeta { dataset_id: dataset.to_string(), location: val.get("location").and_then(Value::as_str).map(String::from) }))
     }
     pub fn get_table(&self, dataset: &str, table: &str) -> Result<Option<BqTableMeta>, ConnectorError> {
-        let resp = self.send_bq(BqMethod::Get, &self.table_url(dataset, table), &[], b"")?;
+        let (resp, tok) = self.send_bq(BqMethod::Get, &self.table_url(dataset, table), &[], b"")?;
         if resp.status == 404 { return Ok(None); }
-        self.check_ok("get_table", &resp)?;
+        self.check_ok("get_table", &resp, &tok)?;
         let val = parse_json(&resp.body, "get_table")?;
         let pk_columns = val.pointer("/tableConstraints/primaryKey/columns").and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
@@ -192,29 +193,29 @@ impl BigQueryClient {
         if !pk_columns.is_empty() { body["tableConstraints"] = json!({ "primaryKey": { "columns": pk_columns } }); }
         if let Some(exp) = expiration_ms { body["expirationTime"] = Value::String(exp.to_string()); }
         let bytes = serde_json::to_vec(&body).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        let resp = self.send_bq(BqMethod::Post, &url, &[("Content-Type", "application/json")], &bytes)?;
+        let (resp, tok) = self.send_bq(BqMethod::Post, &url, &[("Content-Type", "application/json")], &bytes)?;
         if resp.status == 409 { return Ok(()); }
-        self.check_ok("create_table", &resp)
+        self.check_ok("create_table", &resp, &tok)
     }
     pub fn patch_table_schema(&self, dataset: &str, table: &str, fields: &[BqFieldSpec]) -> Result<(), ConnectorError> {
         let bytes = serde_json::to_vec(&json!({ "schema": { "fields": fields } })).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        let resp = self.send_bq(BqMethod::Patch, &self.table_url(dataset, table), &[("Content-Type", "application/json")], &bytes)?;
-        self.check_ok("patch_table_schema", &resp)
+        let (resp, tok) = self.send_bq(BqMethod::Patch, &self.table_url(dataset, table), &[("Content-Type", "application/json")], &bytes)?;
+        self.check_ok("patch_table_schema", &resp, &tok)
     }
     pub fn delete_table(&self, dataset: &str, table: &str) -> Result<(), ConnectorError> {
-        let resp = self.send_bq(BqMethod::Delete, &self.table_url(dataset, table), &[], b"")?;
-        if resp.status == 404 { Ok(()) } else { self.check_ok("delete_table", &resp) }
+        let (resp, tok) = self.send_bq(BqMethod::Delete, &self.table_url(dataset, table), &[], b"")?;
+        if resp.status == 404 { Ok(()) } else { self.check_ok("delete_table", &resp, &tok) }
     }
 
     pub fn poll_job_done(&self, job_id: &str) -> Result<Value, ConnectorError> {
         let url = self.proj_url("/bigquery/v2", &format!("/jobs/{}?location={}", uri_encode_component(job_id), uri_encode_component(&self.location)));
         let (deadline, mut delay_ms) = (Instant::now() + self.io_timeout.max(Duration::from_secs(5)), 20u64);
         loop {
-            let resp = self.send_bq(BqMethod::Get, &url, &[], b"")?;
-            self.check_ok("poll_job_done", &resp)?;
+            let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
+            self.check_ok("poll_job_done", &resp, &tok)?;
             let job = parse_json(&resp.body, "poll_job_done")?;
             if job.pointer("/status/state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("DONE")) {
-                check_job_error(&job, job_id)?;
+                check_job_error(&job, job_id, &tok)?;
                 return Ok(job);
             }
             if Instant::now() >= deadline { return Err(ConnectorError::Transport(format!("BigQuery job '{job_id}' timed out"))); }
@@ -225,12 +226,12 @@ impl BigQueryClient {
 
     pub(crate) fn poll_job_if_exists(&self, job_id: &str) -> Result<Option<Value>, ConnectorError> {
         let url = self.proj_url("/bigquery/v2", &format!("/jobs/{}?location={}", uri_encode_component(job_id), uri_encode_component(&self.location)));
-        let resp = self.send_bq(BqMethod::Get, &url, &[], b"")?;
+        let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
         if resp.status == 404 { return Ok(None); }
-        self.check_ok("poll_job_if_exists", &resp)?;
+        self.check_ok("poll_job_if_exists", &resp, &tok)?;
         let job = parse_json(&resp.body, "poll_job_if_exists")?;
         if job.pointer("/status/state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("DONE")) {
-            check_job_error(&job, job_id)?;
+            check_job_error(&job, job_id, &tok)?;
             return Ok(Some(job));
         }
         Ok(Some(self.poll_job_done(job_id)?))
@@ -259,29 +260,29 @@ impl BigQueryClient {
             body.extend_from_slice(payload);
             body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
             let ct = format!("multipart/related; boundary={boundary}");
-            let resp = self.send_bq(BqMethod::Post, &self.proj_url("/upload/bigquery/v2", "/jobs?uploadType=multipart"), &[("Content-Type", &ct)], &body)?;
-            return self.finalize_job(job_id, "upload_multipart", &resp);
+            let (resp, tok) = self.send_bq(BqMethod::Post, &self.proj_url("/upload/bigquery/v2", "/jobs?uploadType=multipart"), &[("Content-Type", &ct)], &body)?;
+            return self.finalize_job(job_id, "upload_multipart", &resp, &tok);
         }
         let total_s = payload.len().to_string();
-        let init = self.send_bq(BqMethod::Post, &self.proj_url("/upload/bigquery/v2", "/jobs?uploadType=resumable"), &[
+        let (init, init_tok) = self.send_bq(BqMethod::Post, &self.proj_url("/upload/bigquery/v2", "/jobs?uploadType=resumable"), &[
             ("Content-Type", "application/json; charset=UTF-8"), ("X-Upload-Content-Type", "application/octet-stream"), ("X-Upload-Content-Length", &total_s),
         ], &meta)?;
         if init.status == 409 { return Ok(BqJobOutcome { job_id: job_id.to_string(), was_duplicate: true, job: self.poll_job_done(job_id)? }); }
-        self.check_ok("upload_resumable_init", &init)?;
+        self.check_ok("upload_resumable_init", &init, &init_tok)?;
         let loc = init.header("location").ok_or_else(|| ConnectorError::Protocol("BigQuery resumable init missing Location".into()))?;
         let raw_session = resolve_redirect_url(&self.origin, loc).map_err(|e| ConnectorError::Transport(e.to_string()))?;
         let parsed_session = validate_followup_url(&self.origin, &self.origin, &raw_session, false, "BigQuery resumable Location")
             .map_err(|e| ConnectorError::Transport(e.to_string()))?;
         let session = format!("{}://{}{}", parsed_session.scheme.as_str(), parsed_session.host_header, parsed_session.path_and_query);
         if payload.is_empty() {
-            let resp = self.send_bq(BqMethod::Put, &session, &[("Content-Type", "application/octet-stream"), ("Content-Range", "bytes */0")], b"")?;
-            return self.finalize_job(job_id, "upload_resumable_put", &resp);
+            let (resp, tok) = self.send_bq(BqMethod::Put, &session, &[("Content-Type", "application/octet-stream"), ("Content-Range", "bytes */0")], b"")?;
+            return self.finalize_job(job_id, "upload_resumable_put", &resp, &tok);
         }
         let (total, step, mut off, mut stalls) = (payload.len(), align_resumable_chunk_bytes(self.resumable_chunk_bytes), 0usize, 0u8);
         while off < total {
             let end = (off + step).min(total);
             let rng = format!("bytes {off}-{}/{total}", end - 1);
-            let resp = self.send_bq(BqMethod::Put, &session, &[("Content-Type", "application/octet-stream"), ("Content-Range", &rng)], &payload[off..end])?;
+            let (resp, tok) = self.send_bq(BqMethod::Put, &session, &[("Content-Type", "application/octet-stream"), ("Content-Range", &rng)], &payload[off..end])?;
             if resp.status == 308 {
                 let next_off = parse_resumable_range_next_offset(resp.header("range"), end, total)?;
                 if next_off <= off {
@@ -290,7 +291,7 @@ impl BigQueryClient {
                 } else { stalls = 0; off = next_off; }
                 if off < total { continue; }
             }
-            return self.finalize_job(job_id, "upload_resumable_put", &resp);
+            return self.finalize_job(job_id, "upload_resumable_put", &resp, &tok);
         }
         Err(ConnectorError::Protocol("BigQuery resumable upload ended without completion".into()))
     }
@@ -300,43 +301,43 @@ impl BigQueryClient {
         if !params.is_empty() {
             q["parameterMode"] = Value::String("NAMED".into());
             q["queryParameters"] = Value::Array(params.iter().map(|p| json!({
-                "name": p.name, "parameterType": { "type": p.bq_type }, "parameterValue": { "value": p.value }
+                "name": p.name, "parameterType": { "type": canonicalize_bq_type(&p.bq_type) }, "parameterValue": { "value": p.value }
             })).collect());
         }
         let body = serde_json::to_vec(&json!({
             "jobReference": { "projectId": self.project_id, "jobId": job_id, "location": self.location },
             "configuration": { "query": q },
         })).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        let resp = self.send_bq(BqMethod::Post, &self.proj_url("/bigquery/v2", "/jobs"), &[("Content-Type", "application/json")], &body)?;
-        self.finalize_job(job_id, "run_query_job", &resp)
+        let (resp, tok) = self.send_bq(BqMethod::Post, &self.proj_url("/bigquery/v2", "/jobs"), &[("Content-Type", "application/json")], &body)?;
+        self.finalize_job(job_id, "run_query_job", &resp, &tok)
     }
 
-    fn finalize_job(&self, job_id: &str, op: &str, resp: &HttpResponse) -> Result<BqJobOutcome, ConnectorError> {
+    fn finalize_job(&self, job_id: &str, op: &str, resp: &HttpResponse, used_token: &str) -> Result<BqJobOutcome, ConnectorError> {
         if resp.status == 409 { return Ok(BqJobOutcome { job_id: job_id.to_string(), was_duplicate: true, job: self.poll_job_done(job_id)? }); }
-        self.check_ok(op, resp)?;
+        self.check_ok(op, resp, used_token)?;
         let job = parse_json(&resp.body, op)?;
         let eid = job.pointer("/jobReference/jobId").and_then(Value::as_str).unwrap_or(job_id).to_string();
         if job.pointer("/status/state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("DONE")) {
-            check_job_error(&job, &eid)?;
+            check_job_error(&job, &eid, used_token)?;
             return Ok(BqJobOutcome { job_id: eid, was_duplicate: false, job });
         }
         Ok(BqJobOutcome { job_id: eid.clone(), was_duplicate: false, job: self.poll_job_done(&eid)? })
     }
 
     pub fn streaming_insert_all(&self, dataset: &str, table: &str, json_body: &[u8]) -> Result<(), ConnectorError> {
-        let resp = self.send_bq(BqMethod::Post, &format!("{}/insertAll", self.table_url(dataset, table)), &[("Content-Type", "application/json")], json_body)?;
-        self.check_ok("streaming_insert_all", &resp)?;
+        let (resp, tok) = self.send_bq(BqMethod::Post, &format!("{}/insertAll", self.table_url(dataset, table)), &[("Content-Type", "application/json")], json_body)?;
+        self.check_ok("streaming_insert_all", &resp, &tok)?;
         let val = parse_json(&resp.body, "streaming_insert_all")?;
         if let Some(errs) = val.get("insertErrors").and_then(Value::as_array).filter(|a| !a.is_empty()) {
-            let first = sanitize_http_error_snippet(errs[0].to_string().as_bytes(), &[]);
+            let first = sanitize_http_error_snippet(errs[0].to_string().as_bytes(), &[tok.as_str()]);
             return Err(ConnectorError::Protocol(format!("BigQuery insertAll rejected {} row(s): {first}", errs.len())));
         }
         Ok(())
     }
 
     pub fn list_table_data(&self, dataset: &str, table: &str, start_index: u64, max_results: usize) -> Result<BqTableDataPage, ConnectorError> {
-        let resp = self.send_bq(BqMethod::Get, &format!("{}/data?startIndex={start_index}&maxResults={max_results}", self.table_url(dataset, table)), &[], b"")?;
-        self.check_ok("list_table_data", &resp)?;
+        let (resp, tok) = self.send_bq(BqMethod::Get, &format!("{}/data?startIndex={start_index}&maxResults={max_results}", self.table_url(dataset, table)), &[], b"")?;
+        self.check_ok("list_table_data", &resp, &tok)?;
         let val = parse_json(&resp.body, "list_table_data")?;
         Ok(BqTableDataPage {
             rows: val.get("rows").and_then(Value::as_array).cloned().unwrap_or_default(),
@@ -350,8 +351,8 @@ impl BigQueryClient {
         if let Some(pt) = page_token.filter(|s| !s.is_empty()) { url.push_str("&pageToken="); url.push_str(&uri_encode_component(pt)); }
         let deadline = Instant::now() + self.io_timeout.max(Duration::from_secs(5));
         loop {
-            let resp = self.send_bq(BqMethod::Get, &url, &[], b"")?;
-            self.check_ok("get_query_results", &resp)?;
+            let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
+            self.check_ok("get_query_results", &resp, &tok)?;
             let val = parse_json(&resp.body, "get_query_results")?;
             if val.get("jobComplete").and_then(Value::as_bool) == Some(false) {
                 if Instant::now() >= deadline { return Err(ConnectorError::Transport(format!("BigQuery getQueryResults '{job_id}' timed out"))); }
@@ -368,9 +369,9 @@ impl BigQueryClient {
     }
 }
 
-fn check_job_error(job: &Value, job_id: &str) -> Result<(), ConnectorError> {
+fn check_job_error(job: &Value, job_id: &str, used_token: &str) -> Result<(), ConnectorError> {
     if let Some(err) = job.pointer("/status/errorResult").filter(|v| !v.is_null()) {
-        let snippet = sanitize_http_error_snippet(err.to_string().as_bytes(), &[]);
+        let snippet = sanitize_http_error_snippet(err.to_string().as_bytes(), &[used_token]);
         return Err(ConnectorError::Protocol(format!("BigQuery job '{job_id}' failed: {snippet}")));
     }
     Ok(())

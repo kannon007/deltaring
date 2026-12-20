@@ -29,16 +29,23 @@ pub use wire::{
     NatsConnectOptions, NatsFrame, NatsMessage, NatsServerInfo, NatsWireConn,
 };
 
-/// Checkpoint cursor persisted in [`OpaqueCursor`] (`big-endian u64` + `{ stream, last_stream_seq }`).
+/// Checkpoint cursor persisted in [`OpaqueCursor`] (`big-endian u64` + `{ stream, last_stream_seq, commit_xid? }`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatsJetStreamCursor {
     pub stream: String,
     pub last_stream_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_xid: Option<u64>,
 }
 
 impl NatsJetStreamCursor {
     pub fn new(stream: impl Into<String>, last_stream_seq: u64) -> Self {
-        Self { stream: stream.into(), last_stream_seq }
+        Self { stream: stream.into(), last_stream_seq, commit_xid: None }
+    }
+
+    pub fn with_commit_xid(mut self, commit_xid: u64) -> Self {
+        self.commit_xid = Some(commit_xid);
+        self
     }
 
     pub fn to_opaque(&self) -> Result<OpaqueCursor, ConnectorError> {

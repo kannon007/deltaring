@@ -33,7 +33,7 @@ use crate::lakehouse::files_source_util::{
 use crate::lakehouse::files_source_util::{
     glob_match, infer_csv_schema, infer_jsonl_schema, normalize_view_schema, FilesIncrementalCursor,
 };
-use crate::lakehouse::storage::SyncObjectBackend;
+use crate::lakehouse::storage::{normalize_list_prefix, SyncObjectBackend};
 
 #[derive(Clone, Debug)]
 pub struct ObjectStoreFilesSourceConfig {
@@ -89,7 +89,9 @@ impl ObjectStoreFilesSource {
             let ext = match self.cfg.format {
                 FilesFormatSpec::Parquet => ".parquet", FilesFormatSpec::Csv => ".csv", FilesFormatSpec::Jsonl => ".jsonl",
             };
+            let norm_prefix = normalize_list_prefix(&self.cfg.prefix)?;
             let mut keys: Vec<String> = self.backend.list_prefix(&self.cfg.prefix)?.into_iter().map(|m| m.key)
+                .filter(|k| norm_prefix.is_empty() || k.starts_with(&norm_prefix))
                 .filter(|k| match &self.cfg.glob {
                     Some(g) => glob_match(g, k) || k.rsplit('/').next().is_some_and(|n| glob_match(g, n)),
                     None => k.to_ascii_lowercase().ends_with(ext),

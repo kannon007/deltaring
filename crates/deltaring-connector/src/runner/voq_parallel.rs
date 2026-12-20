@@ -121,12 +121,6 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 if !matches!(self.voq.table_state(tid), Some(TableVoqState::ActiveInMemory)) {
                     continue;
                 }
-                if self.route_to_table.contains_key(tid) {
-                    if self.flush_one_table_serial(tid, rep)? {
-                        had_table_error = true;
-                    }
-                    continue;
-                }
                 if let Err(e) = self.drain_window2_pending_for_table(tid) {
                     if self.bubble_transient_disconnects && is_transient_error(&e) {
                         return Err(e);
@@ -136,6 +130,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     if self.voq.record_table_error(tid, &msg)? {
                         self.persist_quarantine(tid, msg)?;
                         rep.newly_quarantined.push(tid.clone());
+                    }
+                    continue;
+                }
+                if self.route_to_table.contains_key(tid) {
+                    if self.flush_one_table_serial(tid, rep)? {
+                        had_table_error = true;
                     }
                     continue;
                 }
@@ -299,10 +299,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     }
                     Err(e) => {
                         if self.bubble_transient_disconnects && is_transient_error(&e) {
-                            let in_w2 = self.tables.get(&tid).is_some_and(|en| {
-                                self.ckpt.has_pending_token_for(en.sink.table_id())
-                            });
-                            if !in_w2 {
+                            if !self.has_pending_w2_for_source(&tid) {
                                 self.voq.requeue_segment_front(&tid, backup);
                             }
                             for (_, rem_tid, rem_backup, _, _, _, rem_res) in iter {
@@ -342,11 +339,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             }
             Err(e) => {
                 if self.bubble_transient_disconnects && is_transient_error(&e) {
-                    let in_w2 = self
-                        .tables
-                        .get(tid)
-                        .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
-                    if !in_w2 {
+                    if !self.has_pending_w2_for_source(tid) {
                         self.voq.requeue_segment_front(tid, backup);
                     }
                     return Err(e);
@@ -369,9 +362,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 self.voq.pump_table_spill_backlog(tid)?;
             }
             let cap_cur = self
-                .tables
-                .get(tid)
-                .and_then(|en| self.ckpt.inflight_fence_for(en.sink.table_id()))
+                .sink_table_id_for_source(tid)
+                .and_then(|sink_id| self.ckpt.inflight_fence_for(sink_id))
                 .and_then(|f| f.upper_cursor.clone());
             let t_deq = Instant::now();
             let seg_opt = self.voq.pop_next_segment_capped(tid, cap_cur.as_ref());

@@ -2,7 +2,7 @@
 
 use arrow_array::RecordBatch;
 
-use crate::coordinator::{TableControlEvent, TableVoqSegment};
+use crate::coordinator::{TableControlEvent, TableVoqSegment, TableVoqState};
 use crate::model::{
     deterministic_txn_label, ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor,
     ReadMode, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
@@ -18,20 +18,44 @@ use crate::sink_api::TransactionalTableSink;
 use crate::source_api::MultiplexedCdcStream;
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
-    /// Flushes ALL pre-DDL `Data` and `Control` segments in causal order before entering
-    /// `DdlBacklogSpilling`; restores exact segment ordering if any pre-DDL segment fails (`A-05`).
+    /// Flushes ALL pre-DDL `Data` and `Control` segments (incl. Fjall scratch backlog) in causal
+    /// order before entering `DdlBacklogSpilling`; rejects while `Backfilling` and restores exact
+    /// segment ordering if any pre-DDL segment fails (`A-05`).
     pub fn pause_table_for_async_ddl(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
+        if matches!(self.voq.table_state(source_table), Some(TableVoqState::Backfilling { .. })) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "cannot pause '{source_table}' for async DDL while table is Backfilling"
+            )));
+        }
+        if matches!(
+            self.voq.table_state(source_table),
+            Some(TableVoqState::Quarantined { .. } | TableVoqState::DdlBacklogSpilling)
+        ) {
+            return Ok(());
+        }
+        self.drain_window2_pending_for_table(source_table)?;
+        while self.voq.has_spilled_backlog(source_table) || self.voq.has_queued_items(source_table) {
+            if self.voq.has_spilled_backlog(source_table) {
+                self.voq.pump_table_spill_backlog(source_table)?;
+            }
+            let Some(seg) = self.voq.pop_next_segment_capped(source_table, None) else {
+                break;
+            };
+            let backup = seg.clone();
+            if let Err(e) = self.execute_single_segment(source_table, seg) {
+                if !self.has_pending_w2_for_source(source_table) {
+                    self.voq.requeue_segment_front(source_table, backup);
+                }
+                return Err(e);
+            }
+        }
         let pre_segs = self.voq.begin_async_ddl_all_segments(source_table)?;
         let mut iter = pre_segs.into_iter();
         while let Some(seg) = iter.next() {
             let backup = seg.clone();
             if let Err(e) = self.execute_single_segment(source_table, seg) {
                 let mut unexecuted = Vec::new();
-                let in_w2 = self
-                    .tables
-                    .get(source_table)
-                    .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
-                if !in_w2 {
+                if !self.has_pending_w2_for_source(source_table) {
                     unexecuted.push(backup);
                 }
                 unexecuted.extend(iter);
@@ -79,6 +103,22 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         &mut self,
         source_table: &TableId,
     ) -> Result<(), ConnectorError> {
+        if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
+            if let Some(slot) = self.routed_sinks.get_mut(&target_sink_id) {
+                let drained = drain_pending_2pc_for_table(&mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+                if slot.needs_window1_abort {
+                    let tbl_key = slot.sink.table_id().canonical_key();
+                    let orphan_epoch = self.ckpt.next_table_epoch(&tbl_key);
+                    let lbl = deterministic_txn_label(self.pipeline_id, slot.table_ord, orphan_epoch);
+                    slot.sink.abort_by_label(&lbl, None)?;
+                    slot.needs_window1_abort = false;
+                }
+                if drained > 0 {
+                    slot.transform.publish_pending_w2_epoch()?;
+                }
+            }
+            return Ok(());
+        }
         let Some(entry) = self.tables.get_mut(source_table) else {
             return Ok(());
         };
@@ -107,8 +147,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         reason: String,
     ) -> Result<(), ConnectorError> {
         let prev_cur = self.voq.table_committed_cursor(source_table).cloned();
-        if let Some(entry) = self.tables.get(source_table) {
-            let tbl_key = entry.sink.table_id().canonical_key();
+        if let Some(sink_id) = self.sink_table_id_for_source(source_table).cloned() {
+            let tbl_key = sink_id.canonical_key();
             self.ckpt.state.inflight_epoch_fences.remove(&tbl_key);
             let prog = TableSyncProgress {
                 phase: SyncPhase::Quarantined { reason },
@@ -131,16 +171,17 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         force_quarantine: bool,
         rep: &mut VoqRoundReport,
     ) -> Result<(), ConnectorError> {
-        let in_w2 = self
-            .tables
-            .get(tid)
-            .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
+        let in_w2 = self.has_pending_w2_for_source(tid);
         if !in_w2 {
             if let Some(en) = self.tables.get_mut(tid) {
-                if TransactionalTableSink::capabilities(&*en.sink).commit_guarantee
-                    == CommitGuarantee::TwoPhase
-                {
+                if TransactionalTableSink::capabilities(&*en.sink).commit_guarantee == CommitGuarantee::TwoPhase {
                     en.needs_window1_abort = true;
+                }
+            } else if let Some(target_sink_id) = self.route_to_table.get(tid).cloned() {
+                if let Some(slot) = self.routed_sinks.get_mut(&target_sink_id) {
+                    if TransactionalTableSink::capabilities(&*slot.sink).commit_guarantee == CommitGuarantee::TwoPhase {
+                        slot.needs_window1_abort = true;
+                    }
                 }
             }
         }
@@ -275,10 +316,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         })
     }
 
-    /// Cleanly drains pending Window-2 and queued committed segments for `source_table` before
-    /// unregistering it on `SIGHUP` table-filter reload. Aborts removal if draining fails.
+    /// Cleanly drains pending Window-2 and queued committed segments for `source_table` (direct or
+    /// routed join) before unregistering it on `SIGHUP` table-filter reload.
     pub fn unregister_table(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
-        if !self.tables.contains_key(source_table) {
+        let is_direct = self.tables.contains_key(source_table);
+        let routed_target = self.route_to_table.get(source_table).cloned();
+        if !is_direct && routed_target.is_none() {
             return Ok(());
         }
         self.drain_window2_pending_for_table(source_table)?;
@@ -291,11 +334,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             };
             let backup = seg.clone();
             if let Err(e) = self.execute_single_segment(source_table, seg) {
-                let in_w2 = self
-                    .tables
-                    .get(source_table)
-                    .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
-                if !in_w2 {
+                if !self.has_pending_w2_for_source(source_table) {
                     self.voq.requeue_segment_front(source_table, backup);
                 }
                 return Err(e);
@@ -305,6 +344,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self.tables.remove(source_table);
         self.transforms.remove(source_table);
         self.fingerprints.remove(source_table);
+        if let Some(target_sink_id) = routed_target {
+            self.route_to_table.remove(source_table);
+            if !self.route_to_table.values().any(|t| t == &target_sink_id) {
+                self.routed_sinks.remove(&target_sink_id);
+            }
+        }
         Ok(())
     }
 

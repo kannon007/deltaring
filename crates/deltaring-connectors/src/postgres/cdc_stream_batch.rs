@@ -22,7 +22,10 @@ use crate::pg_wal::wire::pg_ts_us_to_unix_us;
 use crate::pg_wal::wire::PgWalError;
 
 pub(super) const WAL_MICRO_BATCH_MAX_ROWS: usize = 4096;
-const TOAST_CACHE_MIN_COL_BYTES: usize = 512;
+const TOAST_CACHE_MIN_COL_BYTES: usize = 128;
+const TOAST_CACHE_MIN_TUPLE_BYTES: usize = 128;
+const TOAST_MIN_VARLENA_BYTES: usize = 19;
+const PG_HEAP_TUPLE_HDR_BYTES: usize = 24;
 pub(crate) const DEFAULT_IDLE_FLUSH_WINDOW_MS: u64 = 5;
 
 #[cfg(test)]
@@ -65,13 +68,35 @@ fn align_fast<'a>(rel_meta: &BTreeMap<u32, PgRelation>, rel_id: u32, parent_rel:
 }
 
 #[inline]
-fn tuple_has_large_col(fields: &[TupleField<'_>]) -> bool {
-    fields.iter().any(|f| matches!(f, TupleField::Text(b) | TupleField::Binary(b) if b.len() >= TOAST_CACHE_MIN_COL_BYTES))
+fn slice_may_toast(lens: impl Iterator<Item = usize>) -> bool {
+    let (mut total, mut has_varlena) = (PG_HEAP_TUPLE_HDR_BYTES, false);
+    for n in lens {
+        if n >= TOAST_CACHE_MIN_COL_BYTES { return true; }
+        if n >= TOAST_MIN_VARLENA_BYTES { has_varlena = true; }
+        total = total.saturating_add(n);
+    }
+    has_varlena && total >= TOAST_CACHE_MIN_TUPLE_BYTES
+}
+
+#[inline]
+fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool {
+    slice_may_toast(fields.iter().map(|f| match f {
+        TupleField::Text(b) | TupleField::Binary(b) => b.len(),
+        TupleField::Null | TupleField::UnchangedToast => 0,
+    }))
+}
+
+#[inline]
+fn cached_may_trigger_toast(cols: &[CachedCol]) -> bool {
+    slice_may_toast(cols.iter().map(|c| match c {
+        CachedCol::Text(b) | CachedCol::Binary(b) => b.len(),
+        CachedCol::Null => 0,
+    }))
 }
 
 #[inline]
 fn tuple_needs_toast_track(entry: &PgTrackedTable, fields: &[TupleField<'_>]) -> bool {
-    entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty() || tuple_has_large_col(fields)
+    entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty() || tuple_may_trigger_toast(fields)
 }
 
 fn materialize_cached_row(fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>) -> CachedRow {
@@ -130,7 +155,7 @@ fn maybe_stage_tuple_upsert(
     entry: &mut PgTrackedTable, xid: Option<u64>, subxid: Option<u64>,
     fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>,
 ) -> Result<(), ConnectorError> {
-    if tuple_needs_toast_track(entry, fields) || fallback.is_some_and(|fb| fb.iter().any(|c| matches!(c, CachedCol::Text(b) | CachedCol::Binary(b) if b.len() >= TOAST_CACHE_MIN_COL_BYTES))) {
+    if tuple_needs_toast_track(entry, fields) || fallback.is_some_and(cached_may_trigger_toast) {
         if let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback.and_then(|fb| fb.get(i))))? {
             stage_toast(entry, xid, subxid, StagedToastOp::Upsert(pk, materialize_cached_row(fields, fallback)));
         }
@@ -533,5 +558,59 @@ mod tests {
         assert!(!batcher.flush_if_idle(54, &mut q).unwrap());
         assert!(batcher.flush_if_idle(55, &mut q).unwrap());
         assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn wide_multi_col_and_low_toast_target_rows_resolve_unchanged_toast_while_narrow_skips() {
+        // 1) 8 TEXT columns of 350B each (2800B total, all < 512B) on REPLICA IDENTITY DEFAULT
+        let mut wide_cols = vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }];
+        for i in 0..8 {
+            wide_cols.push(PgColumn { flags: 0, name: format!("c{i}"), type_oid: 25, atttypmod: -1 });
+        }
+        let (mut rel, mut entry) = make_tracked_table("wide_docs", 20, wide_cols, &["id"]);
+        rel.replica_identity = b'd';
+        entry.active_rel = Some(rel.clone());
+        let key = ("public".to_string(), "wide_docs".to_string());
+        let mut tables = BTreeMap::from([(key.clone(), entry)]);
+        let rel_to_key = BTreeMap::from([(20u32, key)]);
+        let rel_meta = BTreeMap::from([(20u32, rel)]);
+        let (mut pending, mut queued) = (None, VecDeque::new());
+
+        let vals: Vec<String> = (0..8).map(|i| format!("{:03}", i).repeat(117)).collect(); // 351B each
+        let mut ins_fields = vec![TupleField::Text(b"42")];
+        for v in &vals { ins_fields.push(TupleField::Text(v.as_bytes())); }
+        dispatch_insert(
+            &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+            &mut queued, 20, &ins_fields, OpaqueCursor::from_u64(1),
+        ).unwrap();
+
+        // UPDATE modifies c0 and emits UnchangedToast for c1..c7 -> must NOT fail with UnresolvedToastColumn!
+        let mut upd_fields = vec![TupleField::Text(b"42"), TupleField::Text(b"updated_c0")];
+        for _ in 1..8 { upd_fields.push(TupleField::UnchangedToast); }
+        dispatch_update(
+            &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+            &mut queued, 20, None, &upd_fields, OpaqueCursor::from_u64(2),
+        ).unwrap();
+        flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
+        let CdcEvent::Data { batch, .. } = queued.pop_front().unwrap() else { panic!("expected Data"); };
+        assert_eq!(batch.batch.num_rows(), 2);
+        for (i, expected) in vals.iter().enumerate().skip(1) {
+            let col = batch.batch.payload.column(i + 1).as_any().downcast_ref::<StringViewArray>().unwrap();
+            assert_eq!(col.value(1), expected.as_str(), "c{i} UnchangedToast must resolve from wide-row cache");
+        }
+
+        // 2) Low toast_tuple_target=128 scenario (4x 40B TEXT cols = 160B total) -> triggers cache!
+        let low_target = [
+            TupleField::Text(b"1"),
+            TupleField::Text(&[b'a'; 40]),
+            TupleField::Text(&[b'b'; 40]),
+            TupleField::Text(&[b'c'; 40]),
+            TupleField::Text(&[b'd'; 40]),
+        ];
+        assert!(tuple_may_trigger_toast(&low_target));
+
+        // 3) Narrow binary OLTP tuple (id: 8B, val: 8B) -> stays off TOAST cache fast path!
+        let narrow = [TupleField::Binary(&[0u8; 8]), TupleField::Binary(&[1u8; 8])];
+        assert!(!tuple_may_trigger_toast(&narrow));
     }
 }

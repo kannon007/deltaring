@@ -723,7 +723,9 @@ fn files_source_hive_watermark_no_double_get_and_writer_zero_pre_head() {
         Field::new("dt", DataType::Utf8View, false),
     ]));
 
-    // 1. Writer does ZERO pre-HEAD calls before put_if_absent, and cleans up timed-out PUT key on error!
+    // 1. Writer does ZERO pre-HEAD calls before put_if_absent; on transient non-412 PUT error,
+    //    proven-created sibling keys are rolled back while the ambiguous/unproven key is NOT deleted
+    //    (preventing already-committed file deletion on crash-recovery replay!).
     let mut sink = ObjectStoreFilesSink::new(Arc::clone(&backend), ObjectStoreFilesSinkConfig {
         table_id: tid.clone(), prefix: "wh".into(), format: FilesFormatSpec::Parquet,
         partition_by: vec!["dt".into()], max_rows_per_file: 100, max_bytes_per_file: 64 * 1024,
@@ -737,18 +739,29 @@ fn files_source_hive_watermark_no_double_get_and_writer_zero_pre_head() {
     sink.begin_epoch("ep_fail", 1, WriteMode::Append).unwrap();
     sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
     assert!(sink.prepare_epoch("ep_fail", 1).is_err());
-    assert!(
-        backend.list_prefix("wh").unwrap().is_empty(),
-        "timed-out PUT key that landed on server must be rolled back"
-    );
+    // Ambiguous failed key may remain if it landed on server, while sibling Ok(()) partition was rolled back
+    assert!(backend.list_prefix("wh").unwrap().len() <= 1);
 
-    // Now succeed epoch 1 writing dt=2026-12-20 and dt=2026-12-21 with ZERO HEAD calls!
+    // Retry epoch 1 succeeds idempotently writing both dt=2026-12-20 and dt=2026-12-21 with ZERO HEAD calls!
     spy.heads.lock().unwrap().clear();
     sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
     sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
     let tok1 = sink.prepare_epoch("ep1", 1).unwrap();
     sink.commit_epoch(&tok1).unwrap();
     assert!(spy.heads.lock().unwrap().is_empty(), "files_writer must skip redundant pre-HEAD before CAS put_if_absent");
+    let committed_keys: Vec<String> = backend.list_prefix("wh").unwrap().into_iter().map(|m| m.key).collect();
+    assert_eq!(committed_keys.len(), 2);
+
+    // Crash-recovery replay of ALREADY-COMMITTED epoch 1 hitting transient 503/timeout MUST NOT delete committed files!
+    spy.fail_put_once.store(true, Ordering::SeqCst);
+    sink.begin_epoch("ep1_replay", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    assert!(sink.prepare_epoch("ep1_replay", 1).is_err());
+    let keys_after_replay_err: Vec<String> = backend.list_prefix("wh").unwrap().into_iter().map(|m| m.key).collect();
+    assert_eq!(
+        keys_after_replay_err, committed_keys,
+        "transient non-412 PUT error on replay MUST NEVER delete already-committed epoch files!"
+    );
 
     // 2. Read epoch 1 with schema inference: file 0 MUST be fetched only ONCE across table_spec() + read_split()!
     spy.gets.lock().unwrap().clear();
@@ -816,6 +829,71 @@ fn files_source_csv_no_header_generates_col_names_and_streams_chunks() {
     assert_eq!(chunk_sizes, vec![3, 3, 3, 1], "CSV must stream in batch_size=3 chunks without dropping row 0");
     let first_val = batches[0].payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0);
     assert_eq!(first_val, "1", "row 0 must be preserved as data, not consumed as header");
+}
+
+#[test]
+fn files_incremental_cursor_legacy_v1_upgrade_no_stall_no_archive_replay_and_prefix_slash() {
+    use deltaring_connector::OpaqueCursor;
+    use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
+
+    let dir = ScopedTempDir::new("r1_p0_1_v1_cursor");
+    let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(dir.path()).unwrap());
+    let tid = TableId::new("lake", "orders");
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let write_pq = |key: &str, id: i64| {
+        let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![id]))]).unwrap();
+        let (bytes, _) = export_batches_to_parquet_with_metadata(&[rb], ParquetFloatEncoding::Plain, false).unwrap().unwrap();
+        backend.put(key, &bytes).unwrap();
+    };
+
+    // Historical archive + unrelated sibling prefix `orders_staging/` (must be ignored by `orders/`!)
+    write_pq("orders/dt=2026-12-18/p0.parquet", 1);
+    write_pq("orders/dt=2026-12-19/p0.parquet", 2);
+    write_pq("orders_staging/dt=2026-12-25/p9.parquet", 999);
+
+    let make_src = || {
+        ObjectStoreFilesSource::new(Arc::clone(&backend), ObjectStoreFilesSourceConfig {
+            table_id: tid.clone(), prefix: "orders/".into(), glob: None, format: FilesFormatSpec::Parquet,
+            explicit_schema: Some(Arc::clone(&schema)), pk_columns: vec!["id".into()], delimiter: b',',
+            has_header: true, null_literal: None, batch_size: 16, pipeline_id: 1,
+        })
+    };
+
+    // 1. Load legacy v1 raw cursor ("orders/dt=2026-12-19/p0.parquet") on a 0-new-file poll
+    let legacy_v1 = OpaqueCursor::opaque_token(b"orders/dt=2026-12-19/p0.parquet".to_vec());
+    let mut s0 = make_src();
+    s0.configure_incremental_from(&tid, Some(&legacy_v1)).unwrap();
+    assert!(read_all_source_batches(&mut s0, &tid).is_empty(), "0 new files should emit 0 rows (and ignore orders_staging/)");
+    let hw_after_empty = s0.incremental_high_water(&tid).unwrap().expect("cursor must persist across 0-file poll");
+
+    // 2. New file arrives -> next run from hw_after_empty MUST NOT stall and MUST NOT replay archive!
+    write_pq("orders/dt=2026-12-20/p0.parquet", 3);
+    let mut s1 = make_src();
+    s1.configure_incremental_from(&tid, Some(&hw_after_empty)).unwrap();
+    let ids1: Vec<i64> = read_all_source_batches(&mut s1, &tid)
+        .into_iter()
+        .flat_map(|db| db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+        .collect();
+    assert_eq!(ids1, vec![3], "v1->v2 upgrade after 0-file poll must ingest only new file id=3 without stall or archive replay");
+    let hw_after_one = s1.incremental_high_water(&tid).unwrap().expect("hw_after_one");
+
+    // 3. Subsequent poll with NO new files MUST NOT duplicate historical archive (<= old v1 key)!
+    let mut s2 = make_src();
+    s2.configure_incremental_from(&tid, Some(&hw_after_one)).unwrap();
+    assert!(
+        read_all_source_batches(&mut s2, &tid).is_empty(),
+        "v1->v2 upgrade after 1+ file poll must NEVER re-ingest historical archive <= legacy_floor"
+    );
+
+    // 4. Late-arriving file > legacy_floor in earlier partition dt=2026-12-19/p1.parquet IS ingested!
+    write_pq("orders/dt=2026-12-19/p1.parquet", 4);
+    let mut s3 = make_src();
+    s3.configure_incremental_from(&tid, Some(&hw_after_one)).unwrap();
+    let ids3: Vec<i64> = read_all_source_batches(&mut s3, &tid)
+        .into_iter()
+        .flat_map(|db| db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+        .collect();
+    assert_eq!(ids3, vec![4]);
 }
 
 

@@ -275,9 +275,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     self.voq.pump_table_spill_backlog(&tid)?;
                 }
                 let cap_cur = self
-                    .tables
-                    .get(&tid)
-                    .and_then(|en| self.ckpt.inflight_fence_for(en.sink.table_id()))
+                    .sink_table_id_for_source(&tid)
+                    .and_then(|sink_id| self.ckpt.inflight_fence_for(sink_id))
                     .and_then(|f| f.upper_cursor.clone());
                 let t_deq = Instant::now();
                 let seg_opt = self.voq.pop_next_segment_capped(&tid, cap_cur.as_ref());
@@ -300,11 +299,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     }
                     Err(e) => {
                         if self.bubble_transient_disconnects && is_transient_error(&e) {
-                            let in_w2 = self
-                                .tables
-                                .get(&tid)
-                                .is_some_and(|en| self.ckpt.has_pending_token_for(en.sink.table_id()));
-                            if !in_w2 {
+                            if !self.has_pending_w2_for_source(&tid) {
                                 self.voq.requeue_segment_front(&tid, backup);
                             }
                             return Err(e);
@@ -353,26 +348,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             }
         }
 
-        let spill_q: Vec<(TableId, String)> = self
-            .tables
-            .iter()
-            .filter_map(|(tid, en)| {
-                if let Some(TableVoqState::Quarantined { reason, .. }) = self.voq.table_state(tid) {
-                    let key = en.sink.table_id().canonical_key();
-                    let persisted = self
-                        .ckpt
-                        .state
-                        .table_progress
-                        .get(&key)
-                        .is_some_and(|p| matches!(p.phase, SyncPhase::Quarantined { .. }));
-                    if !persisted {
-                        return Some((tid.clone(), reason.clone()));
-                    }
-                }
-                None
-            })
-            .collect();
-        for (tid, reason) in spill_q {
+        for (tid, reason) in self.collect_unpersisted_spill_quarantines() {
             self.persist_quarantine(&tid, reason)?;
             rep.newly_quarantined.push(tid);
         }

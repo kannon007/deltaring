@@ -1327,6 +1327,96 @@ fn review_group_e_reaudit_p0_p1_regressions() {
     let ins_sql = cap_my.sqls.iter().find(|s| s.starts_with("INSERT INTO")).unwrap();
     assert!(!ins_sql.contains("13T22:"), "NEW-P1-01: Date64 SQL literal must strip ISO 'T': {ins_sql}");
 
+    // 6b. R1-P1-14: MysqlTransactionalSink::apply_plan(CreateTable) refreshes live `_ci` collations
+    //     so case-colliding string PKs ('A' vs 'a') deduplicate immediately on auto-created tables!
+    {
+        use deltaring_connectors::mysql::{DiscoveredMysqlColumn, DiscoveredMysqlTable};
+        use std::collections::HashMap;
+        #[derive(Default)]
+        struct CiCollationMockExec {
+            created: bool,
+            sqls: Vec<String>,
+        }
+        impl MysqlSqlExecutor for CiCollationMockExec {
+            fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> {
+                self.sqls.push(sql.to_string());
+                Ok(MysqlQueryResult::default())
+            }
+            fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> {
+                self.sqls.push(sql.to_string());
+                if sql.starts_with("CREATE TABLE") && sql.contains("`ci_auto`") {
+                    self.created = true;
+                }
+                Ok(1)
+            }
+            fn inspect_mysql_table_with_collations(
+                &mut self,
+                db: &str,
+                table: &str,
+            ) -> Result<Option<(DiscoveredMysqlTable, HashMap<String, String>)>, MysqlError> {
+                if !self.created {
+                    return Ok(None);
+                }
+                let disc = DiscoveredMysqlTable {
+                    database: db.to_string(),
+                    name: table.to_string(),
+                    columns: vec![
+                        DiscoveredMysqlColumn {
+                            name: "k".into(), data_type: "varchar".into(), column_type: "varchar(64)".into(),
+                            nullable: false, char_max_len: Some(64), num_precision: None, num_scale: None,
+                            charset_name: Some("utf8mb4".into()),
+                        },
+                        DiscoveredMysqlColumn {
+                            name: "v".into(), data_type: "bigint".into(), column_type: "bigint".into(),
+                            nullable: false, char_max_len: None, num_precision: Some(20), num_scale: Some(0),
+                            charset_name: None,
+                        },
+                        DiscoveredMysqlColumn {
+                            name: "extra".into(), data_type: "varchar".into(), column_type: "varchar(64)".into(),
+                            nullable: true, char_max_len: Some(64), num_precision: None, num_scale: None,
+                            charset_name: Some("utf8mb4".into()),
+                        },
+                    ],
+                    pk_columns: vec!["k".into()],
+                };
+                let colls = HashMap::from([
+                    ("k".into(), "utf8mb4_0900_ai_ci".into()),
+                    ("extra".into(), "utf8mb4_0900_ai_ci".into()),
+                ]);
+                Ok(Some((disc, colls)))
+            }
+        }
+        let mut ci_exec = CiCollationMockExec::default();
+        let ci_tid = TableId::new("shop", "ci_auto");
+        let src_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8View, false),
+            Field::new("v", DataType::Int64, false),
+            Field::new("extra", DataType::Utf8View, true),
+        ]));
+        let mut ci_sink = MysqlTransactionalSink::new(&mut ci_exec, ci_tid.clone(), vec!["k".into()])
+            .with_commit_mode(MysqlCommitMode::Xa2Pc);
+        ci_sink.apply_plan(
+            &ci_tid,
+            &TableSchemaPlan::CreateTable { schema: Arc::clone(&src_schema), pk_columns: vec!["k".into()] },
+        ).unwrap();
+        let dup_batch = RecordBatch::try_new(
+            Arc::clone(&src_schema),
+            vec![
+                Arc::new(StringViewArray::from(vec!["A", "a"])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringViewArray::from(vec![Some("x"), Some("y")])),
+            ],
+        ).unwrap();
+        ci_sink.begin_epoch("ci_e1", 1, WriteMode::Upsert).unwrap();
+        let written = ci_sink
+            .write_op(SinkWriteOp::Upsert { batch: &dup_batch, changed_cols_mask: Some(&[true, true, false]) })
+            .unwrap();
+        assert_eq!(written, 1, "R1-P1-14: auto-created utf8mb4_0900_ai_ci table must collapse 'A' & 'a' to 1 row");
+        let upd_sql = ci_exec.sqls.iter().find(|s| s.starts_with("UPDATE `shop`.`ci_auto`")).unwrap();
+        assert!(upd_sql.contains("'a' AS `k`, 2 AS `v`"), "last row ('a', 2) must win: {upd_sql}");
+        assert!(!upd_sql.contains("'A' AS `k`"), "stale case-colliding row 'A' must be deduplicated: {upd_sql}");
+    }
+
     let dec_src = mk_qb(
         RecordBatch::try_new(
             Arc::new(Schema::new(vec![

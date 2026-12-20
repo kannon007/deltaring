@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities,
     SinkReceipt, SinkSchemaAdmin, SinkWriteOp, SnowflakeLoadMode, SnowflakeSinkConfig, TableId,
@@ -21,12 +21,11 @@ use crate::snowflake::sql::{
     parse_info_schema_table_names, qualify_table, render_create_table_sql, render_delete_by_key_sql,
     render_direct_merge_sql, render_evolve_table_sql, render_insert_values_sql,
     render_stage_merge_sql, sanitize_stage_token, try_render_copy_into_parquet_sql,
-    SF_STAGING_OP_COLUMN, SF_STAGING_SEQ_COLUMN,
 };
 use crate::snowflake::stage_upload::{
-    attach_dr_op_seq_column, count_staged_rows, encode_parquet_zstd, extract_ordered_signs,
-    find_col_ci, resolve_canonical_evolutions, resolve_pk_indices, staging_table_name,
-    upload_parquet_parallel, StagedOp, StagedOpKind,
+    attach_dr_op_seq_column, build_staging_fields, count_staged_rows, encode_parquet_zstd,
+    extract_ordered_signs, find_col_ci, resolve_canonical_evolutions, resolve_pk_indices,
+    staging_table_name, upload_parquet_parallel, StagedOp, StagedOpKind,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -46,7 +45,6 @@ struct PreparedEpoch {
     epoch_id: u64,
     stmts: Vec<String>,
     next_stmt_idx: usize,
-    last_attempted_idx: Option<usize>,
     stage_table: Option<String>,
     stage_prefix: Option<String>,
     uploaded_keys: Vec<String>,
@@ -134,7 +132,7 @@ impl SnowflakeSink {
         let needs_merge = *mode == WriteMode::Upsert || staged.iter().any(|s| s.kind != StagedOpKind::Append);
         let total_rows = count_staged_rows(&staged);
         let done = |stmts, total_rows| Ok(PreparedEpoch {
-            txn_label: txn_label.to_string(), epoch_id, stmts, next_stmt_idx: 0, last_attempted_idx: None,
+            txn_label: txn_label.to_string(), epoch_id, stmts, next_stmt_idx: 0,
             stage_table: None, stage_prefix: None, uploaded_keys: Vec::new(), total_rows,
         });
         if total_rows == 0 { return done(stmts, 0); }
@@ -229,9 +227,7 @@ impl SnowflakeSink {
             let data_fields: Vec<Arc<Field>> = msc.fields().iter().cloned().collect();
             let pk_pos = resolve_pk_indices(msc, &self.pk_columns)?;
             let canonical_pks: Vec<String> = pk_pos.iter().map(|&i| data_fields[i].name().clone()).collect();
-            let mut stg_fields = data_fields.clone();
-            stg_fields.push(Arc::new(Field::new(SF_STAGING_OP_COLUMN, DataType::Int8, false)));
-            stg_fields.push(Arc::new(Field::new(SF_STAGING_SEQ_COLUMN, DataType::Int64, false)));
+            let stg_fields = build_staging_fields(&data_fields, &pk_pos);
             stmts.push(render_create_table_sql(&self.database, &self.schema, &stg_table, &Schema::new(stg_fields), &[], true));
             stmts.push(try_render_copy_into_parquet_sql(&self.database, &self.schema, &stg_table, ext_stage, &stage_prefix)?);
             stmts.push(render_stage_merge_sql(&self.database, &self.schema, &self.sf_table, &stg_table, &data_fields, &canonical_pks));
@@ -239,7 +235,7 @@ impl SnowflakeSink {
             stage_table = Some(stg_table);
         }
         Ok(PreparedEpoch {
-            txn_label: txn_label.to_string(), epoch_id, stmts, next_stmt_idx: 0, last_attempted_idx: None,
+            txn_label: txn_label.to_string(), epoch_id, stmts, next_stmt_idx: 0,
             stage_table, stage_prefix: Some(stage_prefix), uploaded_keys, total_rows,
         })
     }
@@ -348,10 +344,10 @@ impl TransactionalTableSink for SnowflakeSink {
             .ok_or_else(|| ConnectorError::Transport("Snowflake prepared epoch state missing; replay epoch".into()))?;
         while plan.next_stmt_idx < plan.stmts.len() {
             let idx = plan.next_stmt_idx;
-            let is_retry = plan.last_attempted_idx == Some(idx);
-            plan.last_attempted_idx = Some(idx);
             let rid = deterministic_request_id(&p.txn_label, idx as u64);
-            self.client.execute_sql_retryable(&plan.stmts[idx], Some(&rid), is_retry)?;
+            // Always send `&retry=true` with deterministic `requestId` so crash-recovery replays
+            // deduplicate already-committed statements against Snowflake statement history.
+            self.client.execute_sql_retryable(&plan.stmts[idx], Some(&rid), true)?;
             plan.next_stmt_idx += 1;
         }
         let finished = self.prepared.take().expect("prepared verified");
@@ -377,7 +373,14 @@ impl TransactionalTableSink for SnowflakeSink {
             let _ = self.client.execute_sql(&format!("DROP TABLE IF EXISTS {}", qualify_table(&self.database, &self.schema, &stg)), None);
         }
         if let Some(ref s3) = self.s3 {
-            for pfx in &prefixes { if let Ok(items) = s3.list_prefix(pfx) { keys.extend(items.into_iter().map(|m| m.key)); } }
+            for pfx in &prefixes {
+                let trimmed = pfx.trim_matches('/');
+                if trimmed.is_empty() { continue; }
+                let scoped_pfx = format!("{trimmed}/");
+                if let Ok(items) = s3.list_prefix(trimmed) {
+                    keys.extend(items.into_iter().map(|m| m.key).filter(|k| k.starts_with(&scoped_pfx)));
+                }
+            }
             for k in keys { s3.delete(&k)?; }
         }
         Ok(())

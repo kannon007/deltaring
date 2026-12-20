@@ -138,6 +138,7 @@ pub struct IcebergRestSink {
     committed_at_ms: i64,
     staged: Vec<RecordBatch>,
     prepared: Option<PreparedRestEpoch>,
+    last_ambiguous_parent: Option<(u64, Option<i64>)>,
     last_conflict_retries: usize,
 }
 
@@ -154,7 +155,8 @@ impl IcebergRestSink {
     fn build(client: IcebergRestClient, backend: Option<Arc<dyn SyncObjectBackend>>, vended_opts: VendedStorageOpts, table_id: TableId, pk_columns: Vec<String>, partition_specs: Vec<IcebergPartitionFieldSpec>) -> Self {
         Self {
             client, backend, vended_backend: None, vended_opts, table_id, pk_columns,
-            partition_specs, committed_at_ms: 0, staged: Vec::new(), prepared: None, last_conflict_retries: 0,
+            partition_specs, committed_at_ms: 0, staged: Vec::new(), prepared: None,
+            last_ambiguous_parent: None, last_conflict_retries: 0,
         }
     }
 
@@ -220,14 +222,17 @@ impl IcebergRestSink {
     fn stage_epoch_parquet(&mut self, epoch_id: u64, batches: &[RecordBatch]) -> Result<RestTokenPayload, LakehouseError> {
         let (mut norm, mut total_rows) = (Vec::with_capacity(batches.len()), 0u64);
         for b in batches { if b.num_rows() > 0 { total_rows += b.num_rows() as u64; norm.push(normalize_batch_for_iceberg(b)?); } }
-        if total_rows == 0 { self.prepared = None; return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new() }); }
+        if total_rows == 0 {
+            self.prepared = None;
+            return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new(), base_snapshot_id: None, has_base_snapshot: false });
+        }
         let meta = match self.client.load_table(&self.table_id.namespace, &self.table_id.name)? {
             Some(r) => { self.refresh_backend(&r)?; r.metadata }
             None => self.ensure_rest_schema(norm[0].schema().as_ref())?,
         };
         if has_epoch_snapshot(&meta, epoch_id) {
             self.prepared = Some(PreparedRestEpoch::AlreadyCommitted { version: meta.last_sequence_number.max(0) as u64 });
-            return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new() });
+            return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id: meta.current_snapshot_id, has_base_snapshot: true });
         }
         let unified_specs = unify_arrow_fields(&norm)?;
         let (target_schema, ice_fields, field_ids, last_col_id) = evolve_fields_from_specs(Some(&meta), unified_specs.clone())?;
@@ -248,11 +253,12 @@ impl IcebergRestSink {
             &format!("epoch_{epoch_id:020}"), ParquetFloatEncoding::ByteStreamSplit, epoch_id, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS, 0,
         )?;
         let staged_rels = written.written_rels.clone();
+        let base_snapshot_id = meta.current_snapshot_id;
         self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch {
-            epoch_id, total_rows, base_meta: meta, combined, unified_specs, written_field_ids: field_ids,
+            total_rows, base_meta: meta, combined, unified_specs, written_field_ids: field_ids,
             written, eff_schema, schema_changed, last_col_id, pspec_id: pspec.spec_id, part_fields,
         })));
-        Ok(RestTokenPayload { epoch_id, noop: false, staged_rels })
+        Ok(RestTokenPayload { epoch_id, noop: false, staged_rels, base_snapshot_id, has_base_snapshot: true })
     }
 
     fn caps(&self) -> SinkCapabilities {
@@ -289,7 +295,9 @@ impl SinkSchemaAdmin for IcebergRestSink {
 impl TransactionalTableSink for IcebergRestSink {
     fn table_id(&self) -> &TableId { &self.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
-    fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> { self.staged.clear(); self.prepared = None; Ok(()) }
+    fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
+        self.staged.clear(); self.prepared = None; self.last_ambiguous_parent = None; Ok(())
+    }
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
         match op {
             SinkWriteOp::Append(b) => { let n = b.num_rows() as u64; if n > 0 { self.staged.push(b.clone()); } Ok(n) }
@@ -311,8 +319,9 @@ impl TransactionalTableSink for IcebergRestSink {
                 let tid = self.table_id.clone();
                 let cfg_ts = self.committed_at_ms;
                 let mut retries = 0usize;
+                let mut ambig_parent = None;
                 let res = commit_rest_staged_with_retry(
-                    &client, &tid, cfg_ts, p.epoch_id, &mut st, &mut retries,
+                    &client, &tid, cfg_ts, p.epoch_id, &mut st, &mut retries, &mut ambig_parent,
                     |r| {
                         if let Some(resp) = r {
                             self.refresh_backend(resp)?;
@@ -321,6 +330,7 @@ impl TransactionalTableSink for IcebergRestSink {
                     },
                 );
                 self.last_conflict_retries = retries;
+                self.last_ambiguous_parent = ambig_parent.map(|ps| (p.epoch_id, ps));
                 let (ver, rows, dup) = res?;
                 Ok(SinkReceipt { sink_kind: "iceberg-rest", epoch_or_version: ver, physical_rows_written: rows, skipped_duplicate: dup })
             }
@@ -329,34 +339,43 @@ impl TransactionalTableSink for IcebergRestSink {
     }
     fn abort_by_label(&mut self, _: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.staged.clear();
-        let mut rels = Vec::new();
-        let mut epoch_id = None;
-        let was_local_unattempted = match self.prepared.take() {
-            Some(PreparedRestEpoch::Staged(st)) => {
-                epoch_id = Some(st.epoch_id);
-                rels.extend(st.written.written_rels);
-                true
-            }
-            _ => false,
+        let local_rels = match self.prepared.take() {
+            Some(PreparedRestEpoch::Staged(st)) => st.written.written_rels,
+            _ => Vec::new(),
         };
-        if let Some(tok) = token {
-            if let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) {
-                epoch_id = epoch_id.or(Some(p.epoch_id));
-                for r in p.staged_rels { if !rels.contains(&r) { rels.push(r); } }
+        if !local_rels.is_empty() {
+            if let Some(ref be) = self.backend {
+                for rel in &local_rels { let _ = be.delete(rel); }
             }
         }
-        if rels.is_empty() { return Ok(()); }
+        let mut token_rels = Vec::new();
+        let (mut epoch_id, mut expected_parent) = (None, None);
+        if let Some(tok) = token {
+            if let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) {
+                epoch_id = Some(p.epoch_id);
+                expected_parent = match self.last_ambiguous_parent {
+                    Some((ep, ps)) if ep == p.epoch_id => Some(ps),
+                    _ if p.has_base_snapshot => Some(p.base_snapshot_id),
+                    _ => None,
+                };
+                for r in p.staged_rels {
+                    if !local_rels.contains(&r) && !token_rels.contains(&r) { token_rels.push(r); }
+                }
+            }
+        }
+        if token_rels.is_empty() { return Ok(()); }
         let safe_to_delete = match self.client.load_table(&self.table_id.namespace, &self.table_id.name) {
             Ok(Some(loaded)) => {
                 let _ = self.refresh_backend(&loaded);
                 !epoch_id.is_some_and(|ep| has_epoch_snapshot(&loaded.metadata, ep))
+                    && expected_parent.is_some_and(|ps| loaded.metadata.current_snapshot_id != ps)
             }
             Ok(None) => true,
-            Err(_) => was_local_unattempted,
+            Err(_) => false,
         };
         if safe_to_delete {
             if let Some(ref be) = self.backend {
-                for rel in &rels { let _ = be.delete(rel); }
+                for rel in &token_rels { let _ = be.delete(rel); }
             }
         }
         Ok(())

@@ -12,6 +12,7 @@ use adbc_core::options::{
 };
 use adbc_core::{Connection, Optionable, Statement};
 use arrow_array::RecordBatch;
+use arrow_schema::DataType;
 use deltaring_connector::{
     validate_adbc_isolation_level, validate_adbc_timezone, AdbcSessionConfig, ConnectorError,
     NamespaceFilter, RdbmsDialect, TableId, TableSpec,
@@ -20,8 +21,9 @@ use deltaring_core::DlqErrorCode;
 
 use super::adapter::{align_params_to_sql_placeholders, AdbcDialectExecutor};
 pub use super::adbc_lob::{
-    apply_lob_size_guard, build_lob_chunk_sql, build_lob_chunk_sql_parameterized,
-    guard_delta_batch_lobs, LobGuardedBatch,
+    apply_lob_size_guard, build_lob_chunk_sql, build_lob_chunk_sql_for_kind,
+    build_lob_chunk_sql_parameterized, decode_utf16le_bytes, guard_delta_batch_lobs, AdbcLobKind,
+    LobGuardedBatch, ORACLE_SAFE_BLOB_CHUNK_BYTES, ORACLE_SAFE_CLOB_CHUNK_UNITS,
 };
 use super::adbc_lob::{build_lob_chunk_params, extract_first_lob_chunk, parse_adbc_objects};
 
@@ -141,8 +143,9 @@ impl<C: Connection> AdbcSessionExecutor<C> {
     }
 
     /// Lazily reads a CLOB/BLOB using a single parameterized query (`:lob_len`/`:lob_off` or `@lob_off`/`@lob_len`),
-    /// advancing CLOB offsets by Unicode character / UTF-16 code-unit count (bytes for BLOBs), stopping only on
-    /// empty/NULL chunks, and returning `Ok(Err(DlqErrorCode::MalformedPayload))` if total bytes exceed `max_lob_bytes`.
+    /// enforcing safe Oracle SQL return bounds (`<= 1,000` UCS-2 units for CLOB, `<= 2,000` bytes for BLOB)
+    /// and MSSQL raw byte-offset `VARBINARY(MAX)` chunking with post-reassembly decoding.
+    /// Returns `Ok(Err(DlqErrorCode::MalformedPayload))` if total bytes exceed `max_lob_bytes`.
     pub fn stream_chunked_lob(
         &mut self,
         table: &TableId,
@@ -150,20 +153,83 @@ impl<C: Connection> AdbcSessionExecutor<C> {
         pk_cols: &[String],
         pk_row: &RecordBatch,
     ) -> Result<Result<Vec<u8>, DlqErrorCode>, ConnectorError> {
-        let sql = build_lob_chunk_sql_parameterized(self.dialect, table, lob_col, pk_cols)?;
-        let (chunk_sz, max_sz, mut out, mut offset) = (self.config.lob_chunk_bytes.max(1), self.config.max_lob_bytes, Vec::new(), 1usize);
+        let kind = if self.dialect == AdbcSessionDialectKind::Mssql {
+            match self.conn.get_table_schema(table.catalog.as_deref(), Some(&table.namespace), &table.name) {
+                Ok(schema) => match schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(lob_col)).map(|f| f.data_type()) {
+                    Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => AdbcLobKind::MssqlTextUtf16Le,
+                    _ => AdbcLobKind::Binary,
+                },
+                Err(_) => AdbcLobKind::Binary,
+            }
+        } else {
+            AdbcLobKind::Default
+        };
+        self.stream_chunked_lob_with_kind(table, lob_col, pk_cols, pk_row, kind)
+    }
+
+    /// Streams a CLOB/BLOB with an explicit [`AdbcLobKind`] strategy.
+    pub fn stream_chunked_lob_with_kind(
+        &mut self,
+        table: &TableId,
+        lob_col: &str,
+        pk_cols: &[String],
+        pk_row: &RecordBatch,
+        kind: AdbcLobKind,
+    ) -> Result<Result<Vec<u8>, DlqErrorCode>, ConnectorError> {
+        let sql = build_lob_chunk_sql_for_kind(self.dialect, table, lob_col, pk_cols, kind)?;
+        let is_mssql_utf16 = self.dialect == AdbcSessionDialectKind::Mssql && kind == AdbcLobKind::MssqlTextUtf16Le;
+        let max_sz = self.config.max_lob_bytes;
+        let raw_limit = if is_mssql_utf16 { max_sz.saturating_mul(2) } else { max_sz };
+        let mut chunk_sz = match self.dialect {
+            AdbcSessionDialectKind::Oracle if kind == AdbcLobKind::Binary => {
+                self.config.lob_chunk_bytes.clamp(1, ORACLE_SAFE_BLOB_CHUNK_BYTES)
+            }
+            AdbcSessionDialectKind::Oracle => {
+                self.config.lob_chunk_bytes.clamp(2, ORACLE_SAFE_CLOB_CHUNK_UNITS)
+            }
+            _ => self.config.lob_chunk_bytes.max(1),
+        };
+        let (mut out, mut offset) = (Vec::new(), 1usize);
         loop {
             let params = build_lob_chunk_params(pk_cols, pk_row, offset, chunk_sz)?;
-            let batches = self.query_batches(&sql, Some(&params))?;
-            let Some((bytes, unit_advance)) = extract_first_lob_chunk(self.dialect, &batches)? else { break };
+            let batches = match self.query_batches(&sql, Some(&params)) {
+                Ok(b) => b,
+                Err(e) if self.dialect == AdbcSessionDialectKind::Oracle && chunk_sz > 1 && is_surrogate_split_err(&e) => {
+                    let retry_p = build_lob_chunk_params(pk_cols, pk_row, offset, chunk_sz - 1)?;
+                    self.query_batches(&sql, Some(&retry_p))?
+                }
+                Err(e) => return Err(e),
+            };
+            let Some((bytes, unit_advance, is_binary)) = extract_first_lob_chunk(self.dialect, &batches)? else { break };
             if bytes.is_empty() || unit_advance == 0 { break; }
-            if out.len().saturating_add(bytes.len()) > max_sz {
+            if out.len().saturating_add(bytes.len()) > raw_limit {
                 return Ok(Err(DlqErrorCode::MalformedPayload));
             }
             out.extend_from_slice(&bytes);
             offset = offset.saturating_add(unit_advance);
+            if self.dialect == AdbcSessionDialectKind::Oracle && is_binary && chunk_sz < ORACLE_SAFE_BLOB_CHUNK_BYTES {
+                chunk_sz = self.config.lob_chunk_bytes.clamp(1, ORACLE_SAFE_BLOB_CHUNK_BYTES);
+            }
+        }
+        if is_mssql_utf16 {
+            let decoded = decode_utf16le_bytes(&out)?.into_bytes();
+            if decoded.len() > max_sz {
+                return Ok(Err(DlqErrorCode::MalformedPayload));
+            }
+            return Ok(Ok(decoded));
         }
         Ok(Ok(out))
+    }
+}
+
+fn is_surrogate_split_err(err: &ConnectorError) -> bool {
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("ora-29275") || low.contains("partial multibyte") || low.contains("surrogate")
+}
+
+impl<C: Connection> Drop for AdbcSessionExecutor<C> {
+    fn drop(&mut self) {
+        let _ = self.rollback_tx();
     }
 }
 
@@ -252,8 +318,11 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
     fn commit_tx(&mut self) -> Result<(), ConnectorError> {
         if self.in_tx {
             let res = self.conn.commit();
-            self.in_tx = false;
+            if res.is_err() {
+                let _ = self.conn.rollback();
+            }
             let _ = self.conn.set_option(OptionConnection::AutoCommit, OptionValue::from(true));
+            self.in_tx = false;
             res.map_err(|e| map_adbc_driver_error(self.dialect, "commit", e))?;
         }
         Ok(())
@@ -262,8 +331,8 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
     fn rollback_tx(&mut self) -> Result<(), ConnectorError> {
         if self.in_tx {
             let res = self.conn.rollback();
-            self.in_tx = false;
             let _ = self.conn.set_option(OptionConnection::AutoCommit, OptionValue::from(true));
+            self.in_tx = false;
             res.map_err(|e| map_adbc_driver_error(self.dialect, "rollback", e))?;
         }
         Ok(())
@@ -275,20 +344,35 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use adbc_core::error::{Error as AdbcError, Result as AdbcResult, Status as AdbcStatus};
     use adbc_core::options::{OptionStatement as OptStmt, OptionValue as OptVal};
-    use arrow_array::{Int64Array, RecordBatchIterator, RecordBatchReader, StringViewArray};
+    use arrow_array::{BinaryViewArray, Int64Array, RecordBatchIterator, RecordBatchReader, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
 
+    #[derive(Clone)]
+    enum MockLobData {
+        OracleClob { text: String, server_cap: usize, lossy_surrogate: bool },
+        OracleBlob { bytes: Vec<u8> },
+        MssqlBytes { bytes: Vec<u8>, server_cap: usize, col_dt: DataType },
+    }
+    #[derive(Default)]
+    struct MockTxState {
+        commits: usize,
+        rollbacks: usize,
+        fail_commit: bool,
+        autocommit_log: Vec<String>,
+        seen_sql: Vec<String>,
+        seen_lob_lens: Vec<usize>,
+    }
     struct LobMockConn {
-        clob: String,
-        server_cap_units: usize,
-        utf16_units: bool,
+        data: MockLobData,
+        tx: Arc<Mutex<MockTxState>>,
     }
     struct LobMockStmt {
-        clob: String,
-        server_cap_units: usize,
-        utf16_units: bool,
+        data: MockLobData,
+        tx: Arc<Mutex<MockTxState>>,
+        sql: String,
         bound: Option<RecordBatch>,
     }
     impl Optionable for LobMockStmt {
@@ -303,7 +387,7 @@ mod tests {
         fn bind(&mut self, batch: RecordBatch) -> AdbcResult<()> { self.bound = Some(batch); Ok(()) }
         fn bind_stream(&mut self, _: Box<dyn RecordBatchReader + Send>) -> AdbcResult<()> { Ok(()) }
         fn prepare(&mut self) -> AdbcResult<()> { Ok(()) }
-        fn set_sql_query(&mut self, _: impl AsRef<str>) -> AdbcResult<()> { Ok(()) }
+        fn set_sql_query(&mut self, q: impl AsRef<str>) -> AdbcResult<()> { self.sql = q.as_ref().to_string(); Ok(()) }
         fn set_substrait_plan(&mut self, _: impl AsRef<[u8]>) -> AdbcResult<()> { Ok(()) }
         fn execute_schema(&mut self) -> AdbcResult<Schema> { Ok(Schema::empty()) }
         fn execute_partitions(&mut self) -> AdbcResult<adbc_core::PartitionedResult> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
@@ -313,23 +397,59 @@ mod tests {
             let b = self.bound.take().expect("bound params");
             assert_eq!(b.column_by_name("pk0").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0), 77);
             let off = b.column_by_name("lob_off").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize;
-            let len = (b.column_by_name("lob_len").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize).min(self.server_cap_units);
-            let slice = if self.utf16_units {
-                let u16s: Vec<u16> = self.clob.encode_utf16().collect();
-                let start = off.saturating_sub(1).min(u16s.len());
-                let end = start.saturating_add(len).min(u16s.len());
-                String::from_utf16(&u16s[start..end]).unwrap()
-            } else {
-                self.clob.chars().skip(off.saturating_sub(1)).take(len).collect()
-            };
-            let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::Utf8View, true)]));
-            let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(StringViewArray::from(vec![slice]))]).unwrap();
-            Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)))
+            let raw_len = b.column_by_name("lob_len").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize;
+            {
+                let mut st = self.tx.lock().unwrap();
+                st.seen_sql.push(self.sql.clone());
+                st.seen_lob_lens.push(raw_len);
+            }
+            match &self.data {
+                MockLobData::OracleClob { text, server_cap, lossy_surrogate } => {
+                    if raw_len > ORACLE_SAFE_CLOB_CHUNK_UNITS {
+                        return Err(AdbcError::with_message_and_status("ORA-06502: PL/SQL: numeric or value error: character string buffer too small", AdbcStatus::InvalidArguments));
+                    }
+                    let u16s: Vec<u16> = text.encode_utf16().collect();
+                    let start = off.saturating_sub(1).min(u16s.len());
+                    let mut end = start.saturating_add(raw_len.min(*server_cap)).min(u16s.len());
+                    let slice = if *lossy_surrogate {
+                        String::from_utf16_lossy(&u16s[start..end])
+                    } else {
+                        if end > start && (0xD800..=0xDBFF).contains(&u16s[end - 1]) { end -= 1; }
+                        String::from_utf16(&u16s[start..end]).unwrap()
+                    };
+                    let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::Utf8View, true)]));
+                    let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(StringViewArray::from(vec![slice]))]).unwrap();
+                    Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)))
+                }
+                MockLobData::OracleBlob { bytes } => {
+                    if raw_len > ORACLE_SAFE_BLOB_CHUNK_BYTES {
+                        return Err(AdbcError::with_message_and_status("ORA-06502: RAW return exceeds 2000 bytes", AdbcStatus::InvalidArguments));
+                    }
+                    let start = off.saturating_sub(1).min(bytes.len());
+                    let end = start.saturating_add(raw_len).min(bytes.len());
+                    let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::BinaryView, true)]));
+                    let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(BinaryViewArray::from(vec![&bytes[start..end]]))]).unwrap();
+                    Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)))
+                }
+                MockLobData::MssqlBytes { bytes, server_cap, .. } => {
+                    assert!(self.sql.contains("AS VARBINARY(MAX))"), "MSSQL LOB must cast to VARBINARY(MAX): {}", self.sql);
+                    let start = off.saturating_sub(1).min(bytes.len());
+                    let end = start.saturating_add(raw_len.min(*server_cap)).min(bytes.len());
+                    let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::BinaryView, true)]));
+                    let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(BinaryViewArray::from(vec![&bytes[start..end]]))]).unwrap();
+                    Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)))
+                }
+            }
         }
     }
     impl Optionable for LobMockConn {
         type Option = OptionConnection;
-        fn set_option(&mut self, _: Self::Option, _: OptVal) -> AdbcResult<()> { Ok(()) }
+        fn set_option(&mut self, k: Self::Option, v: OptVal) -> AdbcResult<()> {
+            if k == OptionConnection::AutoCommit {
+                if let OptVal::String(s) = v { self.tx.lock().unwrap().autocommit_log.push(s); }
+            }
+            Ok(())
+        }
         fn get_option_string(&self, _: Self::Option) -> AdbcResult<String> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
         fn get_option_bytes(&self, _: Self::Option) -> AdbcResult<Vec<u8>> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
         fn get_option_int(&self, _: Self::Option) -> AdbcResult<i64> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
@@ -338,7 +458,7 @@ mod tests {
     impl Connection for LobMockConn {
         type StatementType = LobMockStmt;
         fn new_statement(&mut self) -> AdbcResult<Self::StatementType> {
-            Ok(LobMockStmt { clob: self.clob.clone(), server_cap_units: self.server_cap_units, utf16_units: self.utf16_units, bound: None })
+            Ok(LobMockStmt { data: self.data.clone(), tx: Arc::clone(&self.tx), sql: String::new(), bound: None })
         }
         fn cancel(&mut self) -> AdbcResult<()> { Ok(()) }
         fn get_info(&self, _: Option<std::collections::HashSet<adbc_core::options::InfoCode>>) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
@@ -347,7 +467,12 @@ mod tests {
         fn get_objects(&self, _: ObjectDepth, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: Option<Vec<&str>>, _: Option<&str>) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
             Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
         }
-        fn get_table_schema(&self, _: Option<&str>, _: Option<&str>, _: &str) -> AdbcResult<Schema> { Ok(Schema::empty()) }
+        fn get_table_schema(&self, _: Option<&str>, _: Option<&str>, _: &str) -> AdbcResult<Schema> {
+            match &self.data {
+                MockLobData::MssqlBytes { col_dt, .. } => Ok(Schema::new(vec![Field::new("body", col_dt.clone(), true)])),
+                _ => Ok(Schema::empty()),
+            }
+        }
         fn get_table_types(&self) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
             Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
         }
@@ -357,42 +482,125 @@ mod tests {
         fn get_statistics(&self, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: bool) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
             Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
         }
-        fn commit(&mut self) -> AdbcResult<()> { Ok(()) }
-        fn rollback(&mut self) -> AdbcResult<()> { Ok(()) }
+        fn commit(&mut self) -> AdbcResult<()> {
+            let mut st = self.tx.lock().unwrap();
+            st.commits += 1;
+            if st.fail_commit {
+                return Err(AdbcError::with_message_and_status("commit failed", AdbcStatus::IO));
+            }
+            Ok(())
+        }
+        fn rollback(&mut self) -> AdbcResult<()> { self.tx.lock().unwrap().rollbacks += 1; Ok(()) }
         fn read_partition(&self, _: impl AsRef<[u8]>) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
             Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
         }
     }
 
     #[test]
-    fn stream_chunked_lob_advances_clob_by_chars_and_utf16_renames_pk_and_hits_stmt_cache() {
-        let text = "中文测试🚀数据拼接完整";
-        // Original PK column name is "order_id" (NOT "pk0"); server caps chunks at 2 units (< chunk_sz=1024).
+    fn stream_chunked_lob_enforces_oracle_safe_bounds_and_mssql_varbinary_surrogate_safety() {
         let pk_row = RecordBatch::try_new(
             Arc::new(Schema::new(vec![Field::new("order_id", DataType::Int64, false)])),
             vec![Arc::new(Int64Array::from(vec![77]))],
         ).unwrap();
-        let cfg = AdbcSessionConfig::in_process("oracle://host/db").with_lob_bounds(1024, 4096);
+        // Default 65_536 lob_chunk_bytes MUST be clamped to <= 1000 (CLOB) / <= 2000 (BLOB) on Oracle!
+        let default_cfg = AdbcSessionConfig::in_process("oracle://host/db");
+        assert_eq!(default_cfg.lob_chunk_bytes, 65_536);
 
-        let mut ora = AdbcSessionExecutor::new(
-            LobMockConn { clob: text.into(), server_cap_units: 2, utf16_units: false },
+        // 1. Oracle CLOB with surrogate pair split at boundary (both lossy U+FFFD driver AND trimmed driver) + literal U+FFFD
+        let ora_text = format!("{}🚀中文测试\u{FFFD}数据拼接完整\u{FFFD}", "a".repeat(999));
+        for lossy in [false, true] {
+            let tx = Arc::new(Mutex::new(MockTxState::default()));
+            let mut ora = AdbcSessionExecutor::new(
+                LobMockConn {
+                    data: MockLobData::OracleClob { text: ora_text.clone(), server_cap: 1000, lossy_surrogate: lossy },
+                    tx: Arc::clone(&tx),
+                },
+                AdbcSessionDialectKind::Oracle,
+                default_cfg.clone(),
+            ).unwrap();
+            let got = ora.stream_chunked_lob(&TableId::new("FIN", "DOCS"), "BODY", &["order_id".into()], &pk_row).unwrap().unwrap();
+            assert_eq!(String::from_utf8(got).unwrap(), ora_text, "lossy_surrogate={lossy} must reassemble bit-exact");
+            assert_eq!(ora.stmt_cache_stats().misses, 1, "parameterized LOB SQL must prepare only once");
+            assert!(tx.lock().unwrap().seen_lob_lens.iter().all(|&l| l <= ORACLE_SAFE_CLOB_CHUNK_UNITS));
+        }
+
+        // 2. Oracle BLOB with 5_000 arbitrary raw bytes (probe <= 1000, subsequent <= 2000)
+        let raw_blob: Vec<u8> = (0..5_000usize).map(|i| (i % 251) as u8).collect();
+        let tx_b = Arc::new(Mutex::new(MockTxState::default()));
+        let mut ora_b = AdbcSessionExecutor::new(
+            LobMockConn { data: MockLobData::OracleBlob { bytes: raw_blob.clone() }, tx: Arc::clone(&tx_b) },
             AdbcSessionDialectKind::Oracle,
-            cfg.clone(),
+            default_cfg.clone(),
         ).unwrap();
-        let got_ora = ora.stream_chunked_lob(&TableId::new("FIN", "DOCS"), "BODY", &["order_id".into()], &pk_row).unwrap().unwrap();
-        assert_eq!(String::from_utf8(got_ora).unwrap(), text);
-        assert_eq!(ora.stmt_cache_stats().misses, 1, "parameterized LOB SQL must prepare only once");
-        assert!(ora.stmt_cache_stats().hits >= 5, "subsequent chunks must hit stmt_cache");
+        let got_blob = ora_b.stream_chunked_lob(&TableId::new("FIN", "DOCS"), "BIN_BODY", &["order_id".into()], &pk_row).unwrap().unwrap();
+        assert_eq!(got_blob, raw_blob);
+        assert!(tx_b.lock().unwrap().seen_lob_lens.iter().all(|&l| l <= ORACLE_SAFE_BLOB_CHUNK_BYTES));
 
-        // MSSQL UTF-16 code units (rocket emoji = 2 UTF-16 code units -> server_cap_units = 3 splits cleanly at code points)
-        let ms_text = "中文测试ABC数据拼接";
+        // 3. MSSQL NVARCHAR(MAX) with rocket emoji 🚀 & odd 3-byte VARBINARY(MAX) slices (splits mid-UTF16 & mid-surrogate!)
+        let ms_text = "a🚀中文测试ABC数据拼接";
+        let ms_utf16le: Vec<u8> = ms_text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let tx_ms = Arc::new(Mutex::new(MockTxState::default()));
         let mut ms = AdbcSessionExecutor::new(
-            LobMockConn { clob: ms_text.into(), server_cap_units: 3, utf16_units: true },
+            LobMockConn {
+                data: MockLobData::MssqlBytes { bytes: ms_utf16le, server_cap: 3, col_dt: DataType::Utf8View },
+                tx: Arc::clone(&tx_ms),
+            },
             AdbcSessionDialectKind::Mssql,
-            cfg,
+            default_cfg.clone(),
         ).unwrap();
         let got_ms = ms.stream_chunked_lob(&TableId::new("dbo", "docs"), "body", &["order_id".into()], &pk_row).unwrap().unwrap();
         assert_eq!(String::from_utf8(got_ms).unwrap(), ms_text);
         assert_eq!(ms.stmt_cache_stats().misses, 1);
+
+        // 4. MSSQL VARBINARY(MAX) odd-length raw bytes pass through untouched
+        let odd_bin = vec![0x00, 0xFF, 0xD8, 0x3D, 0x01, 0x02, 0xFE];
+        let mut ms_bin = AdbcSessionExecutor::new(
+            LobMockConn {
+                data: MockLobData::MssqlBytes { bytes: odd_bin.clone(), server_cap: 3, col_dt: DataType::BinaryView },
+                tx: Arc::new(Mutex::new(MockTxState::default())),
+            },
+            AdbcSessionDialectKind::Mssql,
+            default_cfg,
+        ).unwrap();
+        let got_bin = ms_bin.stream_chunked_lob(&TableId::new("dbo", "docs"), "body", &["order_id".into()], &pk_row).unwrap().unwrap();
+        assert_eq!(got_bin, odd_bin);
+    }
+
+    #[test]
+    fn commit_tx_error_rolls_back_before_reset_and_drop_rolls_back_open_tx() {
+        let cfg = AdbcSessionConfig::in_process("mssql://host/db");
+
+        // 1. commit_tx() error MUST invoke conn.rollback() and restore AutoCommit=true before returning Err!
+        let tx1 = Arc::new(Mutex::new(MockTxState { fail_commit: true, ..Default::default() }));
+        {
+            let mut exec = AdbcSessionExecutor::new(
+                LobMockConn { data: MockLobData::OracleBlob { bytes: vec![] }, tx: Arc::clone(&tx1) },
+                AdbcSessionDialectKind::Mssql,
+                cfg.clone(),
+            ).unwrap();
+            exec.begin_tx().unwrap();
+            assert!(exec.commit_tx().is_err());
+            assert!(!exec.in_tx, "in_tx must be cleared after failed commit + rollback");
+            // Subsequent rollback_tx() / Drop must not double-rollback!
+            exec.rollback_tx().unwrap();
+        }
+        let s1 = tx1.lock().unwrap();
+        assert_eq!(s1.commits, 1);
+        assert_eq!(s1.rollbacks, 1, "failed commit_tx must roll back exactly once");
+        assert_eq!(s1.autocommit_log.last().map(String::as_str), Some("true"));
+
+        // 2. Dropping AdbcSessionExecutor with an open tx MUST automatically roll back!
+        let tx2 = Arc::new(Mutex::new(MockTxState::default()));
+        {
+            let mut exec = AdbcSessionExecutor::new(
+                LobMockConn { data: MockLobData::OracleBlob { bytes: vec![] }, tx: Arc::clone(&tx2) },
+                AdbcSessionDialectKind::Mssql,
+                cfg,
+            ).unwrap();
+            exec.begin_tx().unwrap();
+        }
+        let s2 = tx2.lock().unwrap();
+        assert_eq!(s2.rollbacks, 1, "Drop on AdbcSessionExecutor must roll back open transaction");
+        assert_eq!(s2.autocommit_log.last().map(String::as_str), Some("true"));
     }
 }

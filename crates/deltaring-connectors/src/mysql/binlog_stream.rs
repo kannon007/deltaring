@@ -320,11 +320,14 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                 }
                 Ok(None) => {
                     self.dump_active = false;
-                    return Ok(None);
+                    self.decoder.on_transport_disconnect();
+                    return Ok(self.decoder.pop_queued_event());
                 }
                 Err(MysqlError::Io(ref msg)) if is_timeout_io_error(msg) => {
                     if self.client.is_closed() {
                         self.dump_active = false;
+                        self.decoder.on_transport_disconnect();
+                        return Ok(self.decoder.pop_queued_event());
                     }
                     return Ok(None);
                 }
@@ -538,5 +541,87 @@ mod tests {
         assert!(is_timeout_io_error("read packet header: (os error 10060)"));
         assert!(!is_timeout_io_error("read packet header: failed to fill whole buffer"));
         assert!(!is_timeout_io_error("read packet header: connection reset by peer"));
+    }
+
+    #[test]
+    fn idle_byte0_timeout_preserves_dump_while_mid_packet_timeout_aborts_open_txn() {
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let (abort_tx, abort_rx) = std::sync::mpsc::channel::<()>();
+        let (reconn_ready_tx, reconn_ready_rx) = std::sync::mpsc::channel::<()>();
+        let srv = thread::spawn(move || {
+            // Connection 1: pause > io_timeout on byte 0 (clean idle timeout -> must NOT reconnect!),
+            // then send BEGIN, then send 2 partial header bytes and wait until client emits Abort!
+            let (mut s1, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = handshake_and_accept_queries(&mut s1);
+            thread::sleep(Duration::from_millis(140));
+            write_pkt(&mut s1, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+            // Send 2 partial MySQL header bytes and stall past io_timeout to trigger mid-header timeout!
+            s1.write_all(&[0x10, 0x00]).unwrap();
+            s1.flush().unwrap();
+            let _ = abort_rx.recv();
+            drop(s1);
+            let _ = reconn_ready_tx.send(());
+
+            // Connection 2: client reconnects cleanly and replays BEGIN + XID
+            let (mut s2, _) = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = handshake_and_accept_queries(&mut s2);
+            write_pkt(&mut s2, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+            write_pkt(&mut s2, 2, &wrap_binlog_ev(16, 160, &77u64.to_le_bytes()));
+            let mut drain = [0u8; 1];
+            let _ = s2.read(&mut drain);
+        });
+
+        let mut cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        cfg.io_timeout = Duration::from_millis(60);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut stream = MysqlBinlogStream::new(
+            client,
+            103,
+            MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        );
+
+        // 1) Clean byte-0 timeout -> Ok(None), socket stays open & dump_active=true (no reconnect!)
+        assert!(stream.next_event().unwrap().is_none(), "clean byte-0 timeout must yield Ok(None)");
+        assert!(!stream.client.is_closed(), "clean byte-0 timeout must NOT poison client.closed");
+        assert!(stream.dump_active, "clean byte-0 timeout must keep dump_active=true");
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 2) Next poll receives BEGIN on the SAME connection
+        let ev1 = loop {
+            if let Some(ev) = stream.next_event().unwrap() { break ev; }
+        };
+        let CdcEvent::Begin { xid: first_xid, .. } = ev1 else { panic!("expected Begin, got {ev1:?}"); };
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 3) Mid-packet timeout -> poisons socket, resets dump_active=false, calls on_transport_disconnect() -> emits Abort!
+        let ev_abort = stream.next_event().unwrap();
+        assert!(
+            matches!(ev_abort, Some(CdcEvent::Abort { xid }) if xid == first_xid),
+            "mid-txn timeout disconnect MUST emit CdcEvent::Abort for open xid={first_xid}, got {ev_abort:?}"
+        );
+        assert!(!stream.dump_active);
+        let _ = abort_tx.send(());
+        let _ = reconn_ready_rx.recv();
+
+        // 4) Next poll reconnects and receives fresh Begin + Commit (NOT merged into stale xid!)
+        let ev_beg2 = stream.next_event().unwrap();
+        let CdcEvent::Begin { xid: second_xid, .. } = ev_beg2.expect("replayed Begin") else { panic!("expected Begin"); };
+        assert_ne!(second_xid, first_xid, "replayed txn after Abort must get fresh xid");
+        let ev_com2 = stream.next_event().unwrap();
+        assert!(matches!(ev_com2, Some(CdcEvent::Commit { xid, .. }) if xid == second_xid));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        drop(stream);
+        srv.join().unwrap();
     }
 }

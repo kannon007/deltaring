@@ -24,7 +24,7 @@ use crate::lakehouse::s3_sigv4::{
     canonical_query_string, cas_header_pair, format_amz_date, is_expired_token_response,
     parse_list_objects_v2_xml, resolve_s3_addressing_style, resolve_s3_cas_header_mode,
 };
-use crate::lakehouse::storage::{normalize_rel_path, ObjectMetaInfo, SyncObjectBackend};
+use crate::lakehouse::storage::{normalize_list_prefix, normalize_rel_path, ObjectMetaInfo, SyncObjectBackend};
 
 const MAX_LIST_PREFIX_PAGES: usize = 1024;
 
@@ -109,7 +109,7 @@ impl S3SyncBackend {
 
     /// Live doctor probe: signed `ListObjectsV2?max-keys=1` under `prefix`.
     pub fn probe_list_one(&self, prefix: &str) -> Result<usize, LakehouseError> {
-        let full_prefix = self.full_key(prefix)?;
+        let full_prefix = self.full_list_prefix(prefix)?;
         let bucket_uri = self.bucket_uri_path();
         let params = [("list-type", "2"), ("max-keys", "1"), ("prefix", full_prefix.as_str())];
         let resp = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
@@ -123,6 +123,13 @@ impl S3SyncBackend {
         let rel = normalize_rel_path(rel_path)?;
         if self.norm_prefix.is_empty() { Ok(rel) }
         else if rel.is_empty() { Ok(self.norm_prefix.clone()) }
+        else { Ok(format!("{}/{rel}", self.norm_prefix)) }
+    }
+
+    fn full_list_prefix(&self, prefix: &str) -> Result<String, LakehouseError> {
+        let rel = normalize_list_prefix(prefix)?;
+        if self.norm_prefix.is_empty() { Ok(rel) }
+        else if rel.is_empty() { Ok(format!("{}/", self.norm_prefix)) }
         else { Ok(format!("{}/{rel}", self.norm_prefix)) }
     }
 
@@ -199,7 +206,8 @@ impl S3SyncBackend {
     }
 
     pub(crate) fn list_prefix_with_page_limit(&self, prefix: &str, max_pages: usize) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
-        let full_prefix = self.full_key(prefix)?;
+        let norm_rel_prefix = normalize_list_prefix(prefix)?;
+        let full_prefix = self.full_list_prefix(prefix)?;
         let bucket_uri = self.bucket_uri_path();
         let (mut out, mut token) = (Vec::new(), None::<String>);
         for _ in 0..max_pages.max(1) {
@@ -222,7 +230,9 @@ impl S3SyncBackend {
             let (items, next_tok) = parse_list_objects_v2_xml(&resp.body_lossy());
             for item in items {
                 if let Some(rel) = self.strip_prefix(&item.key).filter(|r| !r.is_empty()) {
-                    out.push(ObjectMetaInfo { key: rel.to_string(), size: item.size, last_modified_ms: item.last_modified_ms });
+                    if norm_rel_prefix.is_empty() || rel.starts_with(&norm_rel_prefix) {
+                        out.push(ObjectMetaInfo { key: rel.to_string(), size: item.size, last_modified_ms: item.last_modified_ms });
+                    }
                 }
             }
             match next_tok {
@@ -384,6 +394,32 @@ mod tests {
         let trunc = S3SyncBackend::new(S3SyncConfig::new(&url, "full-bkt")).unwrap();
         let err_cap = trunc.list_prefix_with_page_limit("", 2).unwrap_err();
         assert!(err_cap.to_string().contains("truncated after 2 pages"), "unexpected: {err_cap}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());
+        let _ = jh.join();
+    }
+
+    #[test]
+    fn list_prefix_preserves_trailing_slash_in_s3_query_and_filters_siblings() {
+        use std::sync::Mutex;
+        let seen_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_srv = Arc::clone(&seen_targets);
+        let (url, stop, jh) = spawn_tiny_s3(move |target| {
+            seen_srv.lock().unwrap().push(target.to_string());
+            (200, "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                <Contents><Key>wh/orders/p0.parquet</Key><Size>10</Size></Contents>\
+                <Contents><Key>wh/orders_staging/p9.parquet</Key><Size>10</Size></Contents>\
+                <Contents><Key>wh_other/orders/x.parquet</Key><Size>10</Size></Contents></ListBucketResult>".into())
+        });
+        let s3 = S3SyncBackend::new(S3SyncConfig::new(&url, "bkt").with_prefix("wh")).unwrap();
+        let keys: Vec<String> = s3.list_prefix("orders/").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(keys, vec!["orders/p0.parquet"], "orders/ must exclude orders_staging/ and wh_other/");
+        let all_keys: Vec<String> = s3.list_prefix("").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(all_keys, vec!["orders/p0.parquet", "orders_staging/p9.parquet"]);
+        let reqs = seen_targets.lock().unwrap().clone();
+        assert!(reqs[0].contains("prefix=wh%2Forders%2F"), "S3 query must preserve trailing '/': {}", reqs[0]);
+        assert!(reqs[1].contains("prefix=wh%2F"), "empty rel prefix on scoped bucket must terminate with '/': {}", reqs[1]);
 
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());

@@ -51,29 +51,42 @@ pub fn base64url_decode(encoded: &str) -> Result<Vec<u8>, ConnectorError> {
         .map_err(|e| ConnectorError::InvalidInput(format!("invalid base64url encoding: {e}")))
 }
 
-/// Extracts a single-line, `<= 512B` UTF-8 error snippet and redacts any secret substrings longest-first.
+const REDACTED_MARKER: &str = "***REDACTED***";
+
+fn normalize_inline_ws(s: &str) -> String {
+    s.chars().map(|ch| if matches!(ch, '\r' | '\n' | '\t') { ' ' } else { ch }).collect()
+}
+
+/// Extracts a single-line, `<= 512B` UTF-8 error snippet, scrubbing raw secrets BEFORE
+/// whitespace normalization and truncation (handles 2048-bit RS256 JWTs, multi-line PEMs,
+/// and straddling secrets without splitting UTF-8 chars or `***REDACTED***`).
 pub(crate) fn sanitize_http_error_snippet(body: &[u8], secrets: &[&str]) -> String {
-    if body.is_empty() {
-        return "<empty>".to_string();
+    if body.is_empty() { return "<empty>".to_string(); }
+    let max_sec = secrets.iter().filter(|s| !s.is_empty()).map(|s| s.len()).max().unwrap_or(0);
+    let mult = if max_sec <= 8192 { (MAX_HTTP_ERROR_SNIPPET_BYTES / REDACTED_MARKER.len()) + 2 } else { 2 };
+    let scan_cap = (MAX_HTTP_ERROR_SNIPPET_BYTES + 4).saturating_add(max_sec.saturating_mul(mult));
+    let raw_start = if secrets.iter().any(|s| s.starts_with(|c: char| c.is_ascii_whitespace())) { 0 }
+        else { body.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(body.len()) };
+    let trimmed_body = &body[raw_start..];
+    if trimmed_body.is_empty() { return String::new(); }
+    let truncated_in = trimmed_body.len() > scan_cap;
+    let slice = if truncated_in { &trimmed_body[..scan_cap] } else { trimmed_body };
+    let mut norm = normalize_inline_ws(&scrub_error_text(String::from_utf8_lossy(slice).into_owned(), secrets));
+    let norm_secs: Vec<String> = secrets.iter().filter(|s| s.contains(['\r', '\n', '\t'])).map(|s| normalize_inline_ws(s)).collect();
+    if !norm_secs.is_empty() {
+        let refs: Vec<&str> = norm_secs.iter().map(String::as_str).collect();
+        norm = scrub_error_text(norm, &refs);
     }
-    let slice = if body.len() > MAX_HTTP_ERROR_SNIPPET_BYTES {
-        &body[..MAX_HTTP_ERROR_SNIPPET_BYTES]
-    } else {
-        body
-    };
-    let lossy = String::from_utf8_lossy(slice);
-    let mut out = String::with_capacity(lossy.len().min(MAX_HTTP_ERROR_SNIPPET_BYTES) + 3);
-    for ch in lossy.chars() {
-        if matches!(ch, '\r' | '\n' | '\t') {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
+    let trimmed = norm.trim();
+    if trimmed.len() <= MAX_HTTP_ERROR_SNIPPET_BYTES {
+        return if truncated_in { format!("{trimmed}...") } else { trimmed.to_string() };
     }
-    if body.len() > MAX_HTTP_ERROR_SNIPPET_BYTES {
-        out.push_str("...");
+    let mut cut = MAX_HTTP_ERROR_SNIPPET_BYTES;
+    while cut > 0 && !trimmed.is_char_boundary(cut) { cut -= 1; }
+    for (pos, m) in trimmed.match_indices(REDACTED_MARKER) {
+        if pos < cut && pos + m.len() > cut { cut = pos + m.len(); break; }
     }
-    scrub_error_text(out.trim().to_string(), secrets)
+    if cut >= trimmed.len() && !truncated_in { trimmed.to_string() } else { format!("{}...", &trimmed[..cut]) }
 }
 
 /// Scrubs secret substrings longest-first with `***REDACTED***`.
@@ -468,5 +481,58 @@ mod tests {
         assert!(snip.ends_with("..."));
         assert!(!snip.contains("my_jwt_secret"));
         assert!(snip.contains("***REDACTED***"));
+    }
+
+    #[test]
+    fn sanitize_http_error_snippet_scrubs_2048bit_jwt_straddling_secret_multiline_pem_and_utf8() {
+        // 1. Real 2048-bit RS256 JWT (>530B) echoed at byte 0 and repeated 40 times
+        let priv_key = RsaPrivateKey::new(&mut OsRng, 2048).expect("ephemeral 2048-bit RSA");
+        let pem = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).expect("pem").to_string();
+        let header = r#"{"alg":"RS256","typ":"JWT","kid":"k1"}"#;
+        let claims = r#"{"iss":"svc@proj.iam.gserviceaccount.com","scope":"https://www.googleapis.com/auth/bigquery","aud":"https://oauth2.googleapis.com/token","iat":1700000000,"exp":1700003600}"#;
+        let jwt = sign_rs256_jwt(header, claims, &pem).expect("sign 2048-bit jwt");
+        assert!(jwt.len() > MAX_HTTP_ERROR_SNIPPET_BYTES, "2048-bit JWT must exceed 512B (got {}B)", jwt.len());
+        let jwt_sig_tail = &jwt[jwt.len() - 24..];
+        let jwt_hdr_head = &jwt[..24];
+
+        let body_single = format!("invalid_grant: rejected assertion={jwt} tail_info");
+        let snip_single = sanitize_http_error_snippet(body_single.as_bytes(), &[&jwt]);
+        assert!(snip_single.contains("***REDACTED***"), "missing redaction marker: {snip_single}");
+        assert!(!snip_single.contains(jwt_hdr_head), "JWT header leaked: {snip_single}");
+        assert!(!snip_single.contains(jwt_sig_tail), "JWT signature leaked: {snip_single}");
+
+        let repeated = format!("err: {}", format!("{jwt} ").repeat(40));
+        let snip_rep = sanitize_http_error_snippet(repeated.as_bytes(), &[&jwt]);
+        assert!(!snip_rep.contains(jwt_hdr_head), "repeated JWT leaked header: {snip_rep}");
+        assert!(!snip_rep.contains(jwt_sig_tail), "repeated JWT leaked tail: {snip_rep}");
+        assert!(snip_rep.ends_with("..."));
+
+        // 2. Shorter secret straddling byte 512 must be completely redacted without splitting ***REDACTED***
+        let ephem_sec = ["ephem", "straddle", "secret", "value", "9876543210"].join("_");
+        let straddle_body = format!("{} {} trailing", "x".repeat(504), ephem_sec);
+        let snip_st = sanitize_http_error_snippet(straddle_body.as_bytes(), &[&ephem_sec]);
+        assert!(!snip_st.contains(&ephem_sec[..8]), "straddling secret prefix leaked: {snip_st}");
+        assert!(!snip_st.contains(&ephem_sec[ephem_sec.len() - 8..]), "straddling secret suffix leaked: {snip_st}");
+        assert!(snip_st.contains("***REDACTED***"), "intact redaction marker must be preserved: {snip_st}");
+        // Verify no truncated half-marker like "***REDACT..."
+        assert_eq!(snip_st.matches("***REDACTED***").count(), 1, "marker must not be split: {snip_st}");
+
+        // 3. Multi-line PEM scrubbed both verbatim (\n) and when flattened to spaces by server
+        let pem_body = format!("bad key:\n{pem}\nend");
+        let snip_pem = sanitize_http_error_snippet(pem_body.as_bytes(), &[&pem]);
+        assert!(!snip_pem.contains("BEGIN PRIVATE KEY"), "raw multiline PEM leaked: {snip_pem}");
+        assert!(snip_pem.contains("***REDACTED***"));
+
+        let flat_pem = pem.replace('\n', " ");
+        let flat_body = format!("bad key: {flat_pem} end");
+        let snip_flat = sanitize_http_error_snippet(flat_body.as_bytes(), &[&pem]);
+        assert!(!snip_flat.contains("BEGIN PRIVATE KEY"), "flattened PEM leaked: {snip_flat}");
+        assert!(snip_flat.contains("***REDACTED***"));
+
+        // 4. Multi-byte UTF-8 char straddling byte 512 truncates cleanly without panic or U+FFFD
+        let utf8_body = format!("{}{}", "a".repeat(511), "€".repeat(10));
+        let snip_utf8 = sanitize_http_error_snippet(utf8_body.as_bytes(), &[]);
+        assert!(!snip_utf8.contains('\u{FFFD}'), "must not emit U+FFFD on valid UTF-8: {snip_utf8}");
+        assert!(snip_utf8.ends_with("..."));
     }
 }

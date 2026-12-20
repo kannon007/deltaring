@@ -26,7 +26,10 @@ use adbc_core::options::{
 };
 use adbc_core::{Connection, Optionable, PartitionedResult, Statement};
 use arrow_array::builder::{ListBuilder, StringBuilder, StructBuilder};
-use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader, StringViewArray};
+use arrow_array::{
+    BinaryViewArray, Int64Array, RecordBatch, RecordBatchIterator, RecordBatchReader,
+    StringViewArray,
+};
 use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use deltaring_connector::{
     parse_job_yaml_expanded, redact_secrets, AdbcIsolationMode, AdbcPortConfig, AdbcSessionConfig,
@@ -198,12 +201,35 @@ impl Statement for RealAdbcStmt {
                 _ => parse_lob_slice_args(&sql),
             };
             let blob = st.lob_blobs.get(&pk_id).cloned().unwrap_or_default();
-            let start = offset_1based.saturating_sub(1).min(blob.len());
-            let end = start.saturating_add(chunk_sz).min(blob.len());
-            let slice = String::from_utf8_lossy(&blob[start..end]).into_owned();
-            let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::Utf8View, true)]));
-            let b = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(StringViewArray::from(vec![slice]))]).unwrap();
-            return Ok(Box::new(RecordBatchIterator::new(vec![Ok(b)], s)));
+            if sql.contains("DBMS_LOB.SUBSTR(") {
+                if chunk_sz > 1_000 {
+                    return Err(AdbcError::with_message_and_status(
+                        "ORA-06502: PL/SQL: numeric or value error: character string buffer too small",
+                        AdbcStatus::InvalidArguments,
+                    ));
+                }
+                let text = String::from_utf8_lossy(&blob);
+                let u16s: Vec<u16> = text.encode_utf16().collect();
+                let start = offset_1based.saturating_sub(1).min(u16s.len());
+                let mut end = start.saturating_add(chunk_sz).min(u16s.len());
+                if end > start && (0xD800..=0xDBFF).contains(&u16s[end - 1]) {
+                    end -= 1;
+                }
+                let slice = String::from_utf16(&u16s[start..end]).unwrap();
+                let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::Utf8View, true)]));
+                let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(StringViewArray::from(vec![slice]))]).unwrap();
+                return Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)));
+            }
+            let raw_bytes: Vec<u8> = if sql.contains("AS NVARCHAR(MAX)) AS VARBINARY(MAX))") {
+                String::from_utf8_lossy(&blob).encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else {
+                blob
+            };
+            let start = offset_1based.saturating_sub(1).min(raw_bytes.len());
+            let end = start.saturating_add(chunk_sz).min(raw_bytes.len());
+            let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::BinaryView, true)]));
+            let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(BinaryViewArray::from(vec![&raw_bytes[start..end]]))]).unwrap();
+            return Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)));
         }
         if sql.contains("OFFSET ") && sql.contains("FETCH NEXT ") {
             let off: usize = sql.split("OFFSET ").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
@@ -593,14 +619,18 @@ fn main() {
     }).unwrap();
     assert!(rowid_q.contains("AS OF SCN 42") && rowid_q.contains("CHARTOROWID(:low0)") && rowid_q.contains("getClobVal()") && rowid_q.contains("SDO_UTIL.TO_WKTGEOMETRY"));
 
-    // 2. MSSQL `SNAPSHOT` isolation + `MIN_ACTIVE_ROWVERSION() - 1` cursor + XML/spatial/`MONEY` + Bulk Ingest!
+    // 2. MSSQL `SNAPSHOT` isolation + `MIN_ACTIVE_ROWVERSION() - 1` cursor + VARBINARY(MAX) chunked LOB + XML/spatial/`MONEY` + Bulk Ingest!
     let ms_tbl = TableId::new("dbo", "events");
+    let ms_emoji_lob = format!("{}🚀中文MSSQL拼接", "m".repeat(1_100));
     let ms_st = Arc::new(Mutex::new(AdbcDbState {
         mssql_min_active_rv: 500,
         rows: vec![(1, "e1".into(), "ok".into()), (2, "e2".into(), "ok".into())],
+        lob_blobs: HashMap::from([(30, ms_emoji_lob.as_bytes().to_vec())]),
         ..Default::default()
     }));
-    let ms_cfg = AdbcSessionConfig::in_process("mssql://host/db").with_isolation_level("SNAPSHOT");
+    let ms_cfg = AdbcSessionConfig::in_process("mssql://host/db")
+        .with_isolation_level("SNAPSHOT")
+        .with_lob_bounds(1025, 4096); // odd byte chunk size to prove mid-UTF-16LE / mid-surrogate safety!
     let mut ms_exec = AdbcSessionExecutor::new(
         RealAdbcConn::new(Arc::clone(&ms_st), ms_tbl.clone(), Arc::clone(&schema), vec!["id".into()]),
         AdbcSessionDialectKind::Mssql,
@@ -608,18 +638,26 @@ fn main() {
     ).unwrap();
     ms_exec.initialize_session().unwrap();
     assert!(ms_st.lock().unwrap().executed_sql.iter().any(|s| s == "SET TRANSACTION ISOLATION LEVEL SNAPSHOT;"));
+    let pk30 = RecordBatch::try_new(Arc::new(Schema::new(vec![Field::new("pk0", DataType::Int64, false)])), vec![Arc::new(Int64Array::from(vec![30]))]).unwrap();
+    let got_ms_lob = ms_exec.stream_chunked_lob(&ms_tbl, "payload", &["id".into()], &pk30).unwrap().unwrap();
+    assert_eq!(String::from_utf8(got_ms_lob).unwrap(), ms_emoji_lob, "MSSQL VARBINARY(MAX) odd-byte chunked LOB must preserve 🚀 & CJK");
     let ms_dialect = SqlServerDialect::new().with_snapshot_isolation(true).with_rowversion_column("rv");
     let mut ms_src = AdbcDialectSource::new(ms_dialect.clone(), ms_exec, AdbcPortConfig {
         pipeline_id: 2, table_id: 2, schema_ver: 1, vnode_count: 4, pk_columns: vec!["id".into()],
     }).unwrap().with_consistent_snapshot(true).with_rowversion_cursor(100);
     let ms_spec = ms_src.table_spec(&ms_tbl).unwrap();
     let (msp, mcur) = ms_src.next_split(&ms_spec, None, 10).unwrap().unwrap();
+    assert!(ms_src.next_split(&ms_spec, Some(&mcur), 10).unwrap().is_none());
+    assert!(ms_src.is_snapshot_tx_open(), "MSSQL SNAPSHOT tx must stay open past split exhaustion until read_split finishes");
     assert_eq!(ms_src.last_rowversion(), Some(499), "must pin MIN_ACTIVE_ROWVERSION() - 1 = 499");
     assert!(String::from_utf8_lossy(&mcur.0).contains("499"));
     let _ = ms_src.read_split(&ms_spec, &msp).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    ms_src.finish_snapshot().unwrap();
+    assert!(!ms_src.is_snapshot_tx_open());
     {
         let log = &ms_st.lock().unwrap().executed_sql;
         assert!(log.iter().any(|s| s == SqlServerDialect::begin_snapshot_tx_sql()));
+        assert!(log.iter().any(|s| s == "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"));
         assert!(log.iter().any(|s| s.contains("MIN_ACTIVE_ROWVERSION()) - 1")));
         assert!(log.iter().any(|s| s.contains("CONVERT(BIGINT, [rv]) > @rv_low AND CONVERT(BIGINT, [rv]) <= @rv_high")));
     }

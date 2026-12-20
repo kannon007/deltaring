@@ -52,13 +52,8 @@ pub struct ClickHouseSource {
 impl ClickHouseSource {
     pub fn new(client: ClickHouseHttpClient, pipeline_id: u32) -> Self {
         Self {
-            client,
-            pipeline_id,
-            use_final: false,
-            hidden_cols: Vec::new(),
-            is_deleted_filter_col: None,
-            batch_size: 4096,
-            cached_info: None,
+            client, pipeline_id, use_final: false, hidden_cols: Vec::new(),
+            is_deleted_filter_col: None, batch_size: 4096, cached_info: None,
         }
     }
 
@@ -219,6 +214,7 @@ impl SplitEnumerator for ClickHouseSource {
 
         let from = self.select_from_clause(&spec.id, &info.engine);
         let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+        let pk_desc = pks.iter().map(|k| format!("`{}` DESC", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
         let mut preds = Vec::new();
         if let Some(bp) = self.base_where_pred() { preds.push(bp); }
         let low_excl = prev_state.as_ref().map(|s| s.last_pk.clone());
@@ -230,7 +226,7 @@ impl SplitEnumerator for ClickHouseSource {
         // Keyset jump: fetch the boundary PK at `limit` rows without scanning full offsets
         let bound_sql = format!(
             "SELECT {pk_sel} FROM (SELECT {pk_sel} FROM {from} {where_sql} ORDER BY {pk_sel} LIMIT {limit}) \
-             ORDER BY {pk_sel} DESC LIMIT 1"
+             ORDER BY {pk_desc} LIMIT 1"
         );
         let rows = self.client.query_tsv(&bound_sql)?;
         let Some(bound_row) = rows.first() else {
@@ -299,24 +295,19 @@ impl SplitReader for ClickHouseSource {
             if let Some(ref low) = p.low_excl { preds.push(Self::format_pk_cmp(pks, low, ">")?); }
             if let Some(ref high) = p.high_incl { preds.push(Self::format_pk_cmp(pks, high, "<=")?); }
         }
-        let where_sql = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
-        let order_sql = if pks.is_empty() {
+        let where_sql = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
+        let full_scan_no_pk = p.full_scan || pks.is_empty();
+        let order_sql = if full_scan_no_pk {
             String::new()
         } else {
             let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
-            format!("ORDER BY {pk_sel}")
+            format!(" ORDER BY {pk_sel}")
         };
-        let base_sql = format!("SELECT {cols_sql} FROM {from} {where_sql} {order_sql}");
+        let base_sql = format!("SELECT {cols_sql} FROM {from}{where_sql}{order_sql}");
         Ok(Box::new(ChChunkedSplitIter {
-            client: &mut self.client,
-            base_sql,
-            pipeline_id: self.pipeline_id,
-            epoch_id: split.split_id.saturating_add(1),
-            page_rows: self.batch_size.max(1),
-            offset: 0,
-            seq: 1,
-            pending: VecDeque::new(),
-            done: false,
+            client: &mut self.client, base_sql, pipeline_id: self.pipeline_id,
+            epoch_id: split.split_id.saturating_add(1), page_rows: self.batch_size.max(1),
+            paginate: !full_scan_no_pk, offset: 0, seq: 1, pending: VecDeque::new(), done: false,
         }))
     }
 
@@ -362,6 +353,7 @@ struct ChChunkedSplitIter<'a> {
     pipeline_id: u32,
     epoch_id: u64,
     page_rows: usize,
+    paginate: bool,
     offset: usize,
     seq: u32,
     pending: VecDeque<RecordBatch>,
@@ -374,19 +366,25 @@ impl Iterator for ChChunkedSplitIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if let Some(rb) = self.pending.pop_front() {
-                let env = FrameEnvelope::new_data(
-                    self.pipeline_id, 1, 0, self.epoch_id, 0, self.seq, rb.num_rows() as u32,
-                );
+                let env = FrameEnvelope::new_data(self.pipeline_id, 1, 0, self.epoch_id, 0, self.seq, rb.num_rows() as u32);
                 self.seq = self.seq.saturating_add(1);
                 return Some(DeltaBatch::try_new(env, rb, None, None).map_err(Into::into));
             }
             if self.done { return None; }
-            let page_sql = format!("{} LIMIT {} OFFSET {}", self.base_sql, self.page_rows, self.offset);
-            match self.client.query_arrow_stream(&page_sql) {
+            let query_sql = if self.paginate {
+                format!("{} LIMIT {} OFFSET {}", self.base_sql, self.page_rows, self.offset)
+            } else {
+                self.base_sql.clone()
+            };
+            match self.client.query_arrow_stream(&query_sql) {
                 Ok(batches) => {
                     let fetched: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                    self.offset = self.offset.saturating_add(fetched);
-                    if fetched < self.page_rows { self.done = true; }
+                    if self.paginate {
+                        self.offset = self.offset.saturating_add(fetched);
+                        if fetched < self.page_rows { self.done = true; }
+                    } else {
+                        self.done = true;
+                    }
                     if fetched == 0 { return None; }
                     self.pending.extend(batches);
                 }
@@ -482,5 +480,95 @@ mod tests {
         assert!(qs[0].contains(r"database = 'a\\b\'c'"), "must escape backslash & quote: {}", qs[0]);
         assert!(qs[3].contains("LIMIT 2 OFFSET 0"));
         assert!(qs[4].contains("LIMIT 2 OFFSET 2"));
+    }
+
+    #[test]
+    fn composite_pk_boundary_uses_desc_per_column_and_keyless_streams_without_limit_offset() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut queries = Vec::new();
+            let keyless_schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)]));
+            // 1-2: inspect composite table; 3: boundary query; 4: more check;
+            // 5-6: inspect keyless table; 7: single ArrowStream read_split (2 batches = 5 rows > batch_size=2)
+            for _ in 0..7 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let clen: usize = hdr.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let q = String::from_utf8_lossy(&raw[end..end + clen]).into_owned();
+                queries.push(q.clone());
+                let body: Vec<u8> = if q.contains("FROM system.tables") {
+                    b"MergeTree\tCREATE TABLE t\n".to_vec()
+                } else if q.contains("FROM system.columns") && q.contains("comp_t") {
+                    b"a\tInt64\t1\t1\nb\tInt64\t2\t2\n".to_vec()
+                } else if q.contains("FROM system.columns") {
+                    b"v\tInt64\t0\t0\n".to_vec()
+                } else if q.contains("ORDER BY `a` DESC, `b` DESC LIMIT 1") {
+                    b"100\t1\n".to_vec()
+                } else if q.starts_with("SELECT 1 FROM") {
+                    Vec::new()
+                } else {
+                    // Return 2 ArrowStream batches (3 + 2 = 5 rows) in ONE single query!
+                    let rb1 = RecordBatch::try_new(Arc::clone(&keyless_schema), vec![Arc::new(Int64Array::from(vec![10, 20, 30]))]).unwrap();
+                    let rb2 = RecordBatch::try_new(Arc::clone(&keyless_schema), vec![Arc::new(Int64Array::from(vec![40, 50]))]).unwrap();
+                    let mut ipc = Vec::new();
+                    let mut w = StreamWriter::try_new(&mut ipc, keyless_schema.as_ref()).unwrap();
+                    w.write(&rb1).unwrap();
+                    w.write(&rb2).unwrap();
+                    w.finish().unwrap();
+                    ipc
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+            queries
+        });
+
+        let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], "db")).unwrap();
+        let mut src = ClickHouseSource::new(cli, 1).with_batch_size(2);
+
+        let comp_spec = TableSpec::new(
+            TableId::new("db", "comp_t"),
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Int64, false), Field::new("b", DataType::Int64, false)])),
+            vec!["a".into(), "b".into()],
+        );
+        let (sp, cur) = src.next_split(&comp_spec, None, 100).unwrap().unwrap();
+        assert!(src.next_split(&comp_spec, Some(&cur), 100).unwrap().is_none());
+        let sp_p: ChSplitPayload = serde_json::from_slice(&sp.payload).unwrap();
+        assert_eq!(sp_p.high_incl, Some(vec!["100".into(), "1".into()]));
+
+        let kl_spec = TableSpec::new(
+            TableId::new("db", "log_t"),
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, false)])),
+            vec![],
+        );
+        let (kl_sp, kl_cur) = src.next_split(&kl_spec, None, 2).unwrap().unwrap();
+        assert!(src.next_split(&kl_spec, Some(&kl_cur), 2).unwrap().is_none());
+        let collected: Vec<i64> = src.read_split(&kl_spec, &kl_sp).unwrap()
+            .flat_map(|r| {
+                let rb = r.unwrap().payload;
+                rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec()
+            })
+            .collect();
+        assert_eq!(collected, vec![10, 20, 30, 40, 50]);
+
+        let qs = h.join().unwrap();
+        assert!(qs[2].contains("ORDER BY `a` DESC, `b` DESC LIMIT 1"), "must apply DESC to every PK col: {}", qs[2]);
+        let kl_q = &qs[6];
+        assert!(kl_q.contains("FORMAT ArrowStream"), "keyless scan must use ArrowStream: {kl_q}");
+        assert!(!kl_q.contains("LIMIT") && !kl_q.contains("OFFSET"), "keyless scan must NOT paginate LIMIT/OFFSET: {kl_q}");
     }
 }

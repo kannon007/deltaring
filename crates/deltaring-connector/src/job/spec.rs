@@ -377,15 +377,15 @@ impl JobSpec {
     }
 
     pub fn validate_reload_compat(&self, updated: &Self) -> Result<(), ConnectorError> {
+        let tr_ok = self.transform == updated.transform
+            || matches!((&self.transform, &updated.transform), (Some(a), Some(b)) if crate::job::config_m2::transform_only_wasm_changed(a, b));
         if self.resolved_pipeline_id() != updated.resolved_pipeline_id()
-            || self.read_mode != updated.read_mode
-            || self.write_mode != updated.write_mode
-            || self.source != updated.source
-            || self.sink != updated.sink
-            || self.state.checkpoint_dir != updated.state.checkpoint_dir
+            || self.read_mode != updated.read_mode || self.write_mode != updated.write_mode
+            || self.source != updated.source || self.sink != updated.sink
+            || self.state.checkpoint_dir != updated.state.checkpoint_dir || !tr_ok
         {
             return Err(ConnectorError::InvalidInput(
-                "SIGHUP reload rejected: immutable fields (pipeline_id/read_mode/write_mode/source/sink/checkpoint_dir) cannot change live".into(),
+                "SIGHUP reload rejected: immutable fields (pipeline_id/read_mode/write_mode/source/sink/checkpoint_dir/non-wasm transform) cannot change live".into(),
             ));
         }
         Ok(())

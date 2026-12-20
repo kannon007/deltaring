@@ -15,7 +15,9 @@ use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncodi
 
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::{decode_manifest_list, ManifestDataFile, ManifestEntryRecord};
-use crate::lakehouse::iceberg_backend::load_latest_metadata_from_backend;
+use crate::lakehouse::iceberg_backend::{
+    load_latest_metadata_from_backend, parse_metadata_version_from_key,
+};
 use crate::lakehouse::iceberg_compact::{compact_iceberg_table, IcebergCompactionConfig};
 use crate::lakehouse::iceberg_model::{IcebergMetadataLogEntry, IcebergTableState};
 use crate::lakehouse::iceberg_partition::decode_partitioned_manifest_file;
@@ -211,6 +213,14 @@ pub fn expire_snapshots_and_gc_orphans(
         .get_if_exists("metadata/version-hint.text")?
         .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(|s| s.trim().parse::<u64>().ok()))
         .filter(|&v| v > 0);
+    if let Some(hv) = prior_hint_v {
+        if hv > cur_v {
+            return Err(LakehouseError::OptimisticLockConflict {
+                expected_version: cur_v,
+                next_version: hv,
+            });
+        }
+    }
     let mut live_paths: HashSet<String> = HashSet::new();
     live_paths.insert("metadata/version-hint.text".into());
     live_paths.insert(format!("metadata/v{cur_v}.metadata.json"));
@@ -263,18 +273,33 @@ pub fn expire_snapshots_and_gc_orphans(
         }
     }
 
+    // List `metadata/` BEFORE advancing `version-hint.text` or deleting anything so a concurrent
+    // writer that already committed `v{n > cur_v}` aborts GC fail-closed instead of losing data.
+    let meta_objects = backend.list_prefix("metadata/")?;
+    if let Some(newer_v) = meta_objects
+        .iter()
+        .filter(|o| o.key.starts_with("metadata/"))
+        .filter_map(|o| parse_metadata_version_from_key(&o.key))
+        .find(|&v| v > cur_v)
+    {
+        return Err(LakehouseError::OptimisticLockConflict {
+            expected_version: cur_v,
+            next_version: newer_v,
+        });
+    }
+
     // Advance `version-hint.text` to `cur_v` BEFORE deleting any older metadata/orphan files so a
-    // lagging hint can never point at a deleted version. Fail closed if the hint cannot be advanced.
-    if !dry_run && prior_hint_v != Some(cur_v) {
+    // lagging hint can never point at a deleted version. Never regress `version-hint.text` backwards.
+    if !dry_run && prior_hint_v.is_none_or(|hv| hv < cur_v) {
         backend.put("metadata/version-hint.text", format!("{cur_v}\n").as_bytes())?;
     }
 
     // 3. Scan `data/` and `metadata/` and delete unreferenced orphan files older than `orphan_min_age_ms`
+    let data_objects = backend.list_prefix("data/")?;
     let mut deleted_orphan_files = 0usize;
-    for prefix in ["data", "metadata"] {
-        let objects = backend.list_prefix(prefix)?;
+    for (prefix, objects) in [("data/", data_objects), ("metadata/", meta_objects)] {
         for obj in objects {
-            if live_paths.contains(&obj.key) {
+            if !obj.key.starts_with(prefix) || live_paths.contains(&obj.key) {
                 continue;
             }
             let age_ok = if orphan_min_age_ms == 0 {

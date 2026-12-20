@@ -21,7 +21,7 @@ use deltaring_core::{
     deterministic_hash64, frame_flags, normalize_schema_to_views, normalize_to_views, DeltaBatch,
     FrameEnvelope,
 };
-use deltaring_state::{write_file_atomic, StateStore};
+use deltaring_state::StateStore;
 use serde::Serialize;
 
 use crate::fingerprint::FINGERPRINT_OPERATOR_ID;
@@ -35,12 +35,15 @@ use crate::runner::checkpoint_store::{
     FsSyncCheckpointStore, PersistedSyncCheckpoint, SyncCheckpointStore,
 };
 use crate::runner::coercion::align_batch_to_sink_spec;
-use crate::runner::fingerprint_io::{encode_fingerprint_file, fingerprint_file_path};
 use crate::runner::job_runner::JobConnectorHost;
 use crate::runner::pipeline_runner::{
     align_sink_table_schema, commit_changelog_epoch_with_stage, SyncFaultHook, SyncRunnerConfig,
 };
 use crate::runner::reconcile::scan_table_buckets_and_checksums;
+use crate::runner::reconcile_fp_sync::{
+    is_prior_fingerprint_aligned, sync_repaired_table_fingerprints,
+};
+use crate::runner::recover::clear_table_fingerprint_files;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
 
@@ -83,6 +86,9 @@ pub(crate) fn repair_drifted_table(
         source_table_id: None,
     };
     let (sink_spec, _) = align_sink_table_schema(source.capabilities(), eff_spec, &mut *sink, &cfg)?;
+    let prior_fp_aligned = is_prior_fingerprint_aligned(
+        spec, ckpt_store, key_store, target_tbl, table_ord, vnode_count,
+    )?;
     let (mut total_upserts, mut total_deletes, mut used_fast) = (0u64, 0u64, false);
 
     // 1. Optional bounded per-page KeyTracked Fjall index fast path (`scan_prefix_page` + `read_rows_by_pks`),
@@ -129,19 +135,16 @@ pub(crate) fn repair_drifted_table(
     let post_drifted: Vec<u16> = post_src.buckets.iter().zip(post_dst.buckets.iter()).enumerate()
         .filter_map(|(i, (a, b))| (a != b).then_some(i as u16)).collect();
 
-    // Keep persisted `fingerprints/t{ord}.bin` & numeric checksums aligned with new repair table_epoch.
+    // Keep persisted `fingerprints/t{ord}.bin`, `KeyTracked` Fjall PK hashes, and numeric checksums aligned.
     if post_drifted.is_empty() && spec.reconcile.track_fingerprints {
-        if let Some(mut ck) = ckpt_store.load()? {
-            let tbl_key = target_tbl.canonical_key();
-            if let Some(&cur_ep) = ck.table_epochs.get(&tbl_key) {
-                let encoded = encode_fingerprint_file(cur_ep, &post_src.buckets)?;
-                write_file_atomic(&fingerprint_file_path(&spec.state.checkpoint_dir, table_ord), &encoded)?;
-            }
-            if !post_src.checksums.is_empty() {
-                ck.table_numeric_checksums.insert(tbl_key, post_src.checksums.clone());
-                ckpt_store.save(&ck)?;
-            }
-        }
+        let repaired_pk_hashes: BTreeMap<Vec<u8>, u64> =
+            src_coll.by_pk.iter().map(|(k, v)| (k.clone(), v.row_hash)).collect();
+        sync_repaired_table_fingerprints(
+            spec, ckpt_store, key_store, target_tbl, table_ord, vnode_count, prior_fp_aligned,
+            drifted_vnodes, &repaired_pk_hashes, &post_src.buckets, &post_src.checksums,
+        )?;
+    } else if (total_upserts + total_deletes > 0) && spec.reconcile.track_fingerprints {
+        clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);
     }
 
     Ok(RepairSummary {
@@ -318,28 +321,18 @@ fn stream_drifted_bucket_rows<S: SourceMetadata + SplitEnumerator + SplitReader 
 }
 
 fn collect_rows_from_batches(
-    batches: &[DeltaBatch],
-    canon_spec: &TableSpec,
-    vnode_count: u32,
-    drifted_set: &HashSet<u16>,
+    batches: &[DeltaBatch], canon_spec: &TableSpec, vnode_count: u32, drifted_set: &HashSet<u16>,
 ) -> Result<BucketRowCollection, ConnectorError> {
     let mut collector = BucketRowCollector::new(canon_spec, vnode_count)?;
-    for qb in batches {
-        collector.push_batch(qb, canon_spec, drifted_set)?;
-    }
+    for qb in batches { collector.push_batch(qb, canon_spec, drifted_set)?; }
     Ok(collector.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_bucket_delta(
-    src: &BucketRowCollection,
-    dst: &BucketRowCollection,
-    canon_spec: &TableSpec,
-    sink_spec: &TableSpec,
-    sink: &mut dyn crate::runner::ManagedTableSink,
-    ckpt_store: &mut FsSyncCheckpointStore,
-    cfg: &SyncRunnerConfig,
-    pipeline_id: u32,
+    src: &BucketRowCollection, dst: &BucketRowCollection, canon_spec: &TableSpec,
+    sink_spec: &TableSpec, sink: &mut dyn crate::runner::ManagedTableSink,
+    ckpt_store: &mut FsSyncCheckpointStore, cfg: &SyncRunnerConfig, pipeline_id: u32,
 ) -> Result<(u64, u64), ConnectorError> {
     let mut upsert_rows = Vec::new();
     for (pk, s_ent) in &src.by_pk {

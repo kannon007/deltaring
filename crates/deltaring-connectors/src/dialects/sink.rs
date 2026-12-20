@@ -343,3 +343,68 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> TransactionalTableSink f
         Ok(())
     }
 }
+
+impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> Drop for AdbcDialectSink<D, E> {
+    fn drop(&mut self) {
+        self.abort_tx();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialects::SqlServerDialect;
+    use deltaring_connector::{NamespaceFilter, RdbmsDialect};
+
+    #[derive(Default)]
+    struct BorrowedExec {
+        in_tx: bool,
+        rollbacks: usize,
+        fail_commit: bool,
+    }
+    impl AdbcDialectExecutor for BorrowedExec {
+        fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { Ok(Vec::new()) }
+        fn inspect_table(&mut self, _: &dyn RdbmsDialect, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(None) }
+        fn query_batches(&mut self, _: &str, _: Option<&RecordBatch>) -> Result<Vec<RecordBatch>, ConnectorError> { Ok(Vec::new()) }
+        fn execute_sql(&mut self, _: &str) -> Result<(), ConnectorError> { Ok(()) }
+        fn bulk_load_stage(&mut self, _: &str, b: &RecordBatch) -> Result<u64, ConnectorError> { Ok(b.num_rows() as u64) }
+        fn begin_tx(&mut self) -> Result<(), ConnectorError> { self.in_tx = true; Ok(()) }
+        fn commit_tx(&mut self) -> Result<(), ConnectorError> {
+            if self.fail_commit {
+                return Err(ConnectorError::Transport("injected commit error".into()));
+            }
+            self.in_tx = false;
+            Ok(())
+        }
+        fn rollback_tx(&mut self) -> Result<(), ConnectorError> {
+            if self.in_tx {
+                self.in_tx = false;
+                self.rollbacks += 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sink_drop_rolls_back_open_tx_on_borrowed_executor_and_commit_err_aborts() {
+        let mut exec = BorrowedExec::default();
+        {
+            let mut sink = AdbcDialectSink::new(SqlServerDialect::new(), &mut exec, TableId::new("dbo", "t"), vec!["id".into()]);
+            sink.begin_epoch("ep_drop", 1, WriteMode::Upsert).unwrap();
+            assert!(sink.in_tx);
+        }
+        assert!(!exec.in_tx, "dropping AdbcDialectSink must roll back borrowed executor tx");
+        assert_eq!(exec.rollbacks, 1);
+
+        exec.fail_commit = true;
+        {
+            let mut sink = AdbcDialectSink::new(SqlServerDialect::new(), &mut exec, TableId::new("dbo", "t"), vec!["id".into()]);
+            sink.begin_epoch("ep_fail", 2, WriteMode::Upsert).unwrap();
+            let tok = sink.prepare_epoch("ep_fail", 2).unwrap();
+            assert!(sink.commit_epoch(&tok).is_err());
+            assert!(!sink.in_tx);
+        }
+        assert!(!exec.in_tx);
+        assert_eq!(exec.rollbacks, 2, "failed commit_epoch must roll back once without double rollback on Drop");
+    }
+}

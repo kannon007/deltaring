@@ -11,6 +11,9 @@ use crate::job::endpoints_m5::sink_capabilities_m5;
 use crate::job::{JobSpec, MysqlSinkCommitMode, PgSinkCommitMode, SinkConfig};
 use crate::lowering::lower_epoch_batches_with_kinds;
 use crate::model::{ChangelogBatch, CommitGuarantee, ConnectorError, SinkCapabilities, TableSpec};
+use crate::runner::c2_guard::{
+    enforce_job_new_column_guard_readonly, read_persisted_baselines_readonly,
+};
 use crate::runner::checkpoint_store::SyncIronLedger;
 use crate::runner::coercion::align_batch_to_sink_spec_with_meta;
 use crate::runner::dlq_codec::record_batch_row_to_json;
@@ -178,6 +181,7 @@ pub fn run_job_dry_run(
     }
     let transform_target = validate_matched_tables(spec, &matched)?;
 
+    let persisted_baselines = read_persisted_baselines_readonly(&spec.state.checkpoint_dir);
     let mut total_ledger = SyncIronLedger::default();
     let mut tables = Vec::with_capacity(matched.len());
 
@@ -189,6 +193,9 @@ pub fn run_job_dry_run(
         } else {
             None
         };
+        enforce_job_new_column_guard_readonly(
+            spec, &tspec.id, tspec.schema.as_ref(), &persisted_baselines, transform.as_mut(),
+        )?;
         let eff_src = match transform.as_deref_mut() {
             Some(tr) => tr.output_table_spec(tspec)?,
             None => tspec.clone(),

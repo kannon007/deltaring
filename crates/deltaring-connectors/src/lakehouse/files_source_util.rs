@@ -34,13 +34,13 @@ pub(crate) struct FilesIncrementalCursor {
     pub seen: BTreeSet<String>,
     #[serde(default)]
     pub by_dir: BTreeMap<String, String>,
-    #[serde(skip)]
-    pub legacy_after_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_floor: Option<String>,
 }
 
 impl FilesIncrementalCursor {
     pub(crate) fn new_v2() -> Self {
-        Self { v: 2, exact_seen: true, seen: BTreeSet::new(), by_dir: BTreeMap::new(), legacy_after_key: None }
+        Self { v: 2, exact_seen: true, seen: BTreeSet::new(), by_dir: BTreeMap::new(), legacy_floor: None }
     }
 
     pub(crate) fn from_opaque(cur: &OpaqueCursor) -> Result<Self, ConnectorError> {
@@ -54,7 +54,7 @@ impl FilesIncrementalCursor {
         }
         let legacy = String::from_utf8(raw.to_vec())
             .map_err(|_| ConnectorError::Protocol("non-UTF8 files incremental cursor".into()))?;
-        Ok(Self { v: 1, legacy_after_key: Some(legacy), ..Default::default() })
+        Ok(Self { v: 2, exact_seen: true, seen: BTreeSet::new(), by_dir: BTreeMap::new(), legacy_floor: Some(legacy) })
     }
 
     pub(crate) fn to_opaque(&self) -> Result<OpaqueCursor, ConnectorError> {
@@ -63,8 +63,10 @@ impl FilesIncrementalCursor {
     }
 
     pub(crate) fn is_new_key(&self, key: &str) -> bool {
-        if let Some(ref last) = self.legacy_after_key {
-            return key > last.as_str();
+        if let Some(ref floor) = self.legacy_floor {
+            if key <= floor.as_str() {
+                return false;
+            }
         }
         if self.exact_seen {
             return !self.seen.contains(key);
@@ -77,7 +79,6 @@ impl FilesIncrementalCursor {
         if self.v < 2 {
             self.v = 2;
             self.exact_seen = true;
-            self.legacy_after_key = None;
         }
         let dir = parent_dir_of(key).to_string();
         match self.by_dir.get_mut(&dir) {
@@ -100,7 +101,7 @@ impl FilesIncrementalCursor {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.legacy_after_key.is_none() && self.seen.is_empty() && self.by_dir.is_empty()
+        self.legacy_floor.is_none() && self.seen.is_empty() && self.by_dir.is_empty()
     }
 }
 

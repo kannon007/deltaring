@@ -12,6 +12,9 @@ use serde::Serialize;
 use crate::fingerprint::{FingerprintMode, VNodeFingerprintTracker, MAX_FINGERPRINT_BUCKETS};
 use crate::job::JobSpec;
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
+use crate::runner::c2_guard::{
+    enforce_job_new_column_guard_readonly, enforce_job_new_column_guard_with_store,
+};
 use crate::runner::checkpoint_store::{SyncCheckpointStore, SyncIronLedger};
 use crate::runner::coercion::align_batch_to_sink_spec;
 use crate::runner::fingerprint_io::{
@@ -230,6 +233,17 @@ pub fn run_job_reconcile(
         } else {
             None
         };
+        if opts.repair {
+            enforce_job_new_column_guard_with_store(
+                spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt_store, pipeline_id, transform.as_mut(),
+            )?;
+        } else {
+            let empty_bl = BTreeMap::new();
+            let baselines = ckpt_opt.as_ref().map_or(&empty_bl, |c| &c.baseline_declared_columns);
+            enforce_job_new_column_guard_readonly(
+                spec, &tspec.id, tspec.schema.as_ref(), baselines, transform.as_mut(),
+            )?;
+        }
         let eff_spec = match transform.as_deref_mut() {
             Some(tr) => tr.output_table_spec(tspec)?,
             None => tspec.clone(),

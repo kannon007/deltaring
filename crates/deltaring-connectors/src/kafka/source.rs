@@ -175,27 +175,20 @@ impl KafkaMultiplexedCdcStream {
                 per_part_wait,
                 self.cfg.read_committed,
             )?;
-            if let Some(adv) = dec.next_fetch_offset {
-                if adv > fetch_off {
-                    self.next_fetch_offsets.insert((topic.clone(), *partition), adv);
-                }
-            }
-            if dec.records.is_empty() {
-                continue;
-            }
+            let adv_off = dec.next_fetch_offset.filter(|&adv| adv > fetch_off);
             let fresh: Vec<_> = dec.records.iter().filter(|r| r.offset >= fetch_off).collect();
-            if fresh.is_empty() {
-                continue;
-            }
-            let max_offset = fresh.iter().map(|r| r.offset).max().unwrap_or(fetch_off);
-            let max_ts_ms = fresh.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
             let slices: Vec<(&[u8], i64)> = fresh
                 .iter()
                 .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
                 .collect();
             if slices.is_empty() {
+                if let Some(adv) = adv_off {
+                    self.next_fetch_offsets.insert((topic.clone(), *partition), adv);
+                }
                 continue;
             }
+            let max_offset = fresh.iter().map(|r| r.offset).max().unwrap_or(fetch_off);
+            let max_ts_ms = fresh.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
             let table = TableId::new("kafka", topic.clone());
             let target_schema = self
                 .table_schemas
@@ -203,8 +196,11 @@ impl KafkaMultiplexedCdcStream {
                 .cloned()
                 .unwrap_or_else(|| Arc::clone(&self.schema));
             let ep = self.next_epoch;
-            self.next_epoch = self.next_epoch.saturating_add(1);
             let batch = self.codec.decode_batch(&slices, &target_schema, self.cfg.pipeline_id, 1, ep)?;
+            self.next_epoch = ep.saturating_add(1);
+            if let Some(adv) = adv_off {
+                self.next_fetch_offsets.insert((topic.clone(), *partition), adv);
+            }
             self.pending_batches.push_back(PendingKafkaBatch {
                 table,
                 topic: topic.clone(),
@@ -415,6 +411,160 @@ mod tests {
         let got: Vec<i64> = (0..ids.len()).map(|i| ids.value(i)).collect();
         assert_eq!(got, vec![12, 13, 14], "records with offset < fetch_off (10, 11) must be filtered out");
         assert_eq!(cdc.emitted_cursor().confirmed_offset("orders", 0), Some(14));
+        stop.store(true, Ordering::Relaxed);
+        drop(cdc);
+        let _ = srv.join();
+    }
+
+    struct FailOnceKafkaCodec {
+        failed_once: AtomicBool,
+        inner: JsonlCodec,
+    }
+
+    impl StreamFormatCodec for FailOnceKafkaCodec {
+        fn name(&self) -> &'static str { "fail_once_kafka" }
+        fn decode_batch(
+            &self, records: &[(&[u8], i64)], target_schema: &SchemaRef, pid: u32, tid: u32, eid: u64,
+        ) -> Result<ChangelogBatch, ConnectorError> {
+            if !self.failed_once.swap(true, Ordering::AcqRel) {
+                return Err(ConnectorError::Transport("transient SR 503".into()));
+            }
+            self.inner.decode_batch(records, target_schema, pid, tid, eid)
+        }
+        fn encode_batch(&self, batch: &ChangelogBatch, pks: &[String]) -> Result<Vec<crate::formats::EncodedMessage>, ConnectorError> {
+            self.inner.encode_batch(batch, pks)
+        }
+    }
+
+    #[test]
+    fn cdc_fetch_round_does_not_advance_next_fetch_offsets_on_decode_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port() as i32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let payloads: Vec<Vec<u8>> = (0i64..=2).map(|id| format!("{{\"id\":{id}}}").into_bytes()).collect();
+        let items: Vec<_> =
+            payloads.iter().enumerate().map(|(i, p)| (None, Some(p.as_slice()), 1000 + i as i64)).collect();
+        let raw_batch = encode_record_batch_v2(
+            1000,
+            &items,
+            &RecordBatchEncodeMeta {
+                producer_id: -1, producer_epoch: -1, base_sequence: -1,
+                is_transactional: false, compression: KafkaCompression::None,
+            },
+        ).unwrap();
+
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).is_err() { break; }
+                    let rlen = i32::from_be_bytes(len_buf) as usize;
+                    let mut req = vec![0u8; rlen];
+                    if s.read_exact(&mut req).is_err() { break; }
+                    let api_key = i16::from_be_bytes([req[0], req[1]]);
+                    let corr_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    let mut body = Vec::new();
+                    match api_key {
+                        3 => {
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "127.0.0.1");
+                            body.extend_from_slice(&port.to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            push_kstr(&mut body, "orders");
+                            body.push(0);
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                        }
+                        2 => {
+                            // ListOffsets v2 -> earliest = 0
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "orders");
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&(-1i64).to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                        }
+                        1 => {
+                            // Parse fetch_offset from Fetch v10 request to serve batch only when fetch_off == 0
+                            let cid_len = i16::from_be_bytes([req[8], req[9]]) as usize;
+                            let mut off = 10 + cid_len + 29; // replica_id(4)+max_wait(4)+min_bytes(4)+max_bytes(4)+iso(1)+sess_id(4)+sess_ep(4)+tcnt(4)
+                            let tlen = i16::from_be_bytes([req[off], req[off + 1]]) as usize;
+                            off += 2 + tlen + 4 + 4 + 4; // pcnt(4) + pid(4) + current_leader_epoch(4)
+                            let req_fetch_off = i64::from_be_bytes(req[off..off + 8].try_into().unwrap());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "orders");
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&3i64.to_be_bytes());
+                            body.extend_from_slice(&3i64.to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            if req_fetch_off == 0 {
+                                push_kbytes(&mut body, &raw_batch);
+                            } else {
+                                push_kbytes(&mut body, &[]);
+                            }
+                        }
+                        _ => break,
+                    }
+                    write_kafka_resp(&mut s, corr_id, &body);
+                }
+            }
+        });
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let cfg = KafkaSourceRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec![addr.to_string()], client_id: "test-retry".into(), sasl: None,
+                connect_timeout: Duration::from_secs(2), io_timeout: Duration::from_secs(2), tls: None,
+            },
+            topics: vec!["orders".into()], start_offset: KafkaStartOffset::Earliest,
+            read_committed: false, pk_columns: vec!["id".into()], fetch_max_bytes: 1_048_576,
+            fetch_max_wait_ms: 20, metadata_refresh_interval: Duration::from_secs(60), pipeline_id: 1,
+        };
+        let codec = Arc::new(FailOnceKafkaCodec { failed_once: AtomicBool::new(false), inner: JsonlCodec });
+        let mut cdc = KafkaMultiplexedCdcStream::connect(cfg, codec, schema, None).unwrap();
+
+        // First call fails in decode_batch -> next_fetch_offsets MUST remain at 0!
+        assert!(matches!(cdc.next_event(), Err(ConnectorError::Transport(_))));
+        assert_eq!(cdc.next_fetch_offsets.get(&("orders".into(), 0)).copied(), Some(0));
+
+        // Second call re-fetches from 0 and emits all 3 records (0, 1, 2) without skipping!
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        let Some(CdcEvent::Data { batch, .. }) = cdc.next_event().unwrap() else {
+            panic!("expected CdcEvent::Data on retry");
+        };
+        let ids = batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let got: Vec<i64> = (0..ids.len()).map(|i| ids.value(i)).collect();
+        assert_eq!(got, vec![0, 1, 2]);
+        assert_eq!(cdc.next_fetch_offsets.get(&("orders".into(), 0)).copied(), Some(3));
+
         stop.store(true, Ordering::Relaxed);
         drop(cdc);
         let _ = srv.join();

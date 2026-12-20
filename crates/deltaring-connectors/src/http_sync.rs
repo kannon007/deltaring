@@ -159,8 +159,8 @@ pub(crate) fn resolve_redirect_url(base: &ParsedHttpUrl, loc: &str) -> Result<St
     if t.is_empty() || t.contains('\r') || t.contains('\n') || t.contains('\0') {
         return Err(LakehouseError::Transport("invalid HTTP redirect Location header".into()));
     }
-    if t.len() >= 7 && t[..7].eq_ignore_ascii_case("http://")
-        || t.len() >= 8 && t[..8].eq_ignore_ascii_case("https://")
+    if t.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
+        || t.as_bytes().get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
     {
         Ok(t.to_string())
     } else if t.starts_with("//") {
@@ -437,5 +437,31 @@ mod tests {
         assert_eq!(ok.status, 200);
         let _ = h_src.join();
         let _ = h_tgt.join();
+    }
+
+    #[test]
+    fn resolve_redirect_url_handles_multibyte_utf8_at_scheme_boundary_without_panic() {
+        let origin = parse_http_url("https://api.example.com/v1").unwrap();
+        // Byte index 7 & 8 fall inside multi-byte UTF-8 characters (`€` = 3 bytes)
+        assert_eq!(
+            resolve_redirect_url(&origin, "123456€").unwrap(),
+            "https://api.example.com/123456€"
+        );
+        assert_eq!(
+            resolve_redirect_url(&origin, "1234567€").unwrap(),
+            "https://api.example.com/1234567€"
+        );
+        assert_eq!(
+            resolve_redirect_url(&origin, "€€€").unwrap(),
+            "https://api.example.com/€€€"
+        );
+        assert_eq!(
+            resolve_redirect_url(&origin, "HTTPS://api.example.com/v2").unwrap(),
+            "HTTPS://api.example.com/v2"
+        );
+        assert_eq!(
+            resolve_redirect_url(&origin, "HTTP://api.example.com/v2").unwrap(),
+            "HTTP://api.example.com/v2"
+        );
     }
 }

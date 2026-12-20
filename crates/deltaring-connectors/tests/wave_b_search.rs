@@ -971,7 +971,7 @@ fn source_incremental_pit_pk_tiebreaker_rotation_close_and_sigv4_debug_redaction
     let since = deltaring_connector::OpaqueCursor::opaque_token(
         serde_json::to_vec(&deltaring_connectors::search::SearchIncrementalCursor {
             watermark: json!(200),
-            last_id: "10".into(),
+            last_id: json!(10),
         }).unwrap(),
     );
     src.configure_incremental_from(&tid, Some(&since)).unwrap();
@@ -1069,4 +1069,145 @@ fn sink_preserves_same_doc_id_order_across_429_parallel_workers_abort_and_refres
     let pos_del1 = log.iter().position(|x| x == "del:1").unwrap();
     assert!(pos_429 < pos_idx1 && pos_idx1 < pos_del1, "same-_id ordering violated: {log:?}");
     assert!(!docs.lock().unwrap().contains_key("1"), "deleted doc 1 must NOT be resurrected by 429 retry");
+}
+
+#[test]
+fn source_incremental_pit_id_only_no_early_truncate_and_keyword_numeric_string_pk() {
+    use deltaring_connectors::search::SearchIncrementalCursor;
+
+    // 1) Trigger A: _id-only PK with PIT enabled sorts by [wm asc, _shard_doc asc] (NOT _id order!).
+    //    high_water picks arbitrary _id="m" at wm=100; Page 1 in _shard_doc order starts with _id="z" > "m".
+    //    MUST NOT truncate + done=true on Page 1; MUST fetch Page 2 and emit ["a", "b", "m"] while stopping at wm=200!
+    let page_calls = Arc::new(AtomicUsize::new(0));
+    let pc_bg = Arc::clone(&page_calls);
+    let srv_a = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/id_pit/_mapping") => MockResp::json(200, &json!({
+            "id_pit": { "mappings": { "properties": { "updated_at": { "type": "long" }, "val": { "type": "long" } } } }
+        })),
+        ("POST", p) if p.starts_with("/id_pit/_pit") => MockResp::json(200, &json!({ "id": "pit_id_only" })),
+        ("DELETE", "/_pit") => MockResp::json(200, &json!({ "succeeded": true })),
+        ("POST", "/id_pit/_search") => {
+            // Arbitrary tie pick at wm=100: _id="m"
+            MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": "m", "sort": [100] }] } }))
+        }
+        ("POST", "/_search") => {
+            let n = pc_bg.fetch_add(1, Ordering::Relaxed);
+            if n == 0 {
+                // First hit in _shard_doc order has _id="z" > "m" at wm=100!
+                MockResp::json(200, &json!({ "hits": { "hits": [
+                    { "_id": "z", "_source": { "updated_at": 100, "val": 9 }, "sort": [100, 0] }
+                ] } }))
+            } else {
+                // Second page has _id="a", "b", "m" at wm=100, followed by wm=200 (upper cutoff)
+                MockResp::json(200, &json!({ "hits": { "hits": [
+                    { "_id": "a", "_source": { "updated_at": 100, "val": 1 }, "sort": [100, 1] },
+                    { "_id": "b", "_source": { "updated_at": 100, "val": 2 }, "sort": [100, 2] },
+                    { "_id": "m", "_source": { "updated_at": 100, "val": 3 }, "sort": [100, 3] },
+                    { "_id": "w", "_source": { "updated_at": 200, "val": 4 }, "sort": [200, 4] }
+                ] } }))
+            }
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut cfg_a = base_source_cfg(vec![srv_a.url()], "id_pit");
+    cfg_a.watermark_field = Some("updated_at".into());
+    cfg_a.pk_columns = vec!["_id".into()];
+    cfg_a.slices = 1;
+    let mut src_a = ElasticsearchSource::from_config(&cfg_a, 1).unwrap();
+    let tid_a = TableId::new("elasticsearch", "id_pit");
+    let spec_a = src_a.table_spec(&tid_a).unwrap();
+    src_a.configure_incremental_from(&tid_a, None).unwrap();
+    let hw_a = src_a.incremental_high_water(&tid_a).unwrap().expect("hw_a");
+    let hw_a_cur: SearchIncrementalCursor = serde_json::from_slice(hw_a.raw_bytes()).unwrap();
+    assert_eq!(hw_a_cur.last_id, json!("m"));
+    let (sp_a, _) = src_a.next_split(&spec_a, None, 100).unwrap().unwrap();
+    let mut got_ids = Vec::new();
+    for b in src_a.read_split(&spec_a, &sp_a).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("_id").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        for i in 0..col.len() { got_ids.push(col.value(i).to_string()); }
+    }
+    assert_eq!(page_calls.load(Ordering::Relaxed), 2, "must not stop on Page 1 when _id is not the active sort key");
+    assert_eq!(got_ids, vec!["a", "b", "m"], "must emit all _id <= 'm' docs and stop on wm=200");
+
+    // 2) Trigger B: keyword PK with numeric strings ("10" < "2" lexicographically in ES!).
+    //    Must preserve Value::String in SearchIncrementalCursor.last_id, compare lexicographically
+    //    (NEVER parse::<i128>()), and emit JSON string "10" in bool range query!
+    let saw_string_range = Arc::new(AtomicBool::new(false));
+    let sr_bg = Arc::clone(&saw_string_range);
+    let srv_b = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/kw_pk/_mapping") => MockResp::json(200, &json!({
+            "kw_pk": { "mappings": { "properties": { "code": { "type": "keyword" }, "updated_at": { "type": "long" } } } }
+        })),
+        ("POST", p) if p.starts_with("/kw_pk/_pit") => MockResp::json(200, &json!({ "id": "pit_kw" })),
+        ("DELETE", "/_pit") => MockResp::json(200, &json!({ "succeeded": true })),
+        ("POST", "/kw_pk/_search") => {
+            // Lexicographic desc: "2" > "10"
+            MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": "d2", "sort": [100, "2"] }] } }))
+        }
+        ("POST", "/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            if b.get("search_after").is_some() {
+                return MockResp::json(200, &json!({ "hits": { "hits": [] } }));
+            }
+            if let Some(q) = b.get("query") {
+                if q.to_string().contains("\"gt\":\"10\"") {
+                    sr_bg.store(true, Ordering::Release);
+                    // Only doc "2" > "10" lexicographically
+                    return MockResp::json(200, &json!({ "hits": { "hits": [
+                        { "_id": "d2", "_source": { "code": "2", "updated_at": 100 }, "sort": [100, "2", 1] }
+                    ] } }));
+                }
+            }
+            // Initial run: ES returns lexicographic order ["10", "2"]
+            MockResp::json(200, &json!({ "hits": { "hits": [
+                { "_id": "d10", "_source": { "code": "10", "updated_at": 100 }, "sort": [100, "10", 0] },
+                { "_id": "d2", "_source": { "code": "2", "updated_at": 100 }, "sort": [100, "2", 1] }
+            ] } }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut cfg_b = base_source_cfg(vec![srv_b.url()], "kw_pk");
+    cfg_b.watermark_field = Some("updated_at".into());
+    cfg_b.pk_columns = vec!["code".into()];
+    cfg_b.slices = 1;
+    let mut src_b = ElasticsearchSource::from_config(&cfg_b, 1).unwrap();
+    let tid_b = TableId::new("elasticsearch", "kw_pk");
+    let spec_b = src_b.table_spec(&tid_b).unwrap();
+
+    // Run 1: both "10" and "2" must be emitted (no false 10 > 2 truncation!)
+    src_b.configure_incremental_from(&tid_b, None).unwrap();
+    let hw_b1 = src_b.incremental_high_water(&tid_b).unwrap().expect("hw_b1");
+    let hw_b1_cur: SearchIncrementalCursor = serde_json::from_slice(hw_b1.raw_bytes()).unwrap();
+    assert_eq!(hw_b1_cur.last_id, Value::String("2".into()));
+    let (sp_b1, _) = src_b.next_split(&spec_b, None, 100).unwrap().unwrap();
+    let mut run1_codes = Vec::new();
+    for b in src_b.read_split(&spec_b, &sp_b1).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("code").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        for i in 0..col.len() { run1_codes.push(col.value(i).to_string()); }
+    }
+    assert_eq!(run1_codes, vec!["10", "2"]);
+
+    // Run 2: resuming from (100, "10") when "2" arrives -> "2" > "10" lexicographically!
+    let since_10 = deltaring_connector::OpaqueCursor::opaque_token(
+        serde_json::to_vec(&SearchIncrementalCursor { watermark: json!(100), last_id: json!("10") }).unwrap(),
+    );
+    src_b.configure_incremental_from(&tid_b, Some(&since_10)).unwrap();
+    let hw_b2 = src_b.incremental_high_water(&tid_b).unwrap().expect("hw_b2");
+    let hw_b2_cur: SearchIncrementalCursor = serde_json::from_slice(hw_b2.raw_bytes()).unwrap();
+    assert_eq!(hw_b2_cur.last_id, json!("2"), "newly arrived keyword '2' must advance past '10'");
+    let (sp_b2, _) = src_b.next_split(&spec_b, None, 100).unwrap().unwrap();
+    let mut run2_codes = Vec::new();
+    for b in src_b.read_split(&spec_b, &sp_b2).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("code").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        for i in 0..col.len() { run2_codes.push(col.value(i).to_string()); }
+    }
+    assert!(saw_string_range.load(Ordering::Acquire), "range query must preserve JSON string '10', not integer 10");
+    assert_eq!(run2_codes, vec!["2"]);
 }

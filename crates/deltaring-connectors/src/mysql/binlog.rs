@@ -8,6 +8,7 @@ use deltaring_connector::{CdcEvent, ConnectorError, OpaqueCursor, TableId};
 use serde::{Deserialize, Serialize};
 
 use super::binlog_compress::StreamingPayloadEventReader;
+use super::binlog_dispatch::PendingSchemaChange;
 use super::binlog_row::{MysqlTableMapEntry, RegisteredMysqlTable};
 use super::binlog_sql::ShadowTableFilter;
 pub use super::binlog_stream::MysqlBinlogStream;
@@ -70,6 +71,7 @@ pub struct MysqlBinlogDecoder {
     pub(super) table_maps: BTreeMap<u64, MysqlTableMapEntry>,
     pub(super) last_col_types: BTreeMap<TableId, Vec<u8>>,
     pub(super) registered_tables: BTreeMap<TableId, RegisteredMysqlTable>,
+    pub(super) pending_schema_changes: BTreeMap<TableId, PendingSchemaChange>,
     pub(super) shadow_filter: ShadowTableFilter,
     pub(super) current_xid: Option<u64>,
     pub(super) xa: XaStager,
@@ -102,6 +104,7 @@ impl MysqlBinlogDecoder {
             table_maps: BTreeMap::new(),
             last_col_types: BTreeMap::new(),
             registered_tables: BTreeMap::new(),
+            pending_schema_changes: BTreeMap::new(),
             shadow_filter: ShadowTableFilter::default(),
             current_xid: None,
             xa: XaStager::new(DEFAULT_MAX_STAGED_XA_BYTES),
@@ -133,12 +136,14 @@ impl MysqlBinlogDecoder {
 
     pub fn register_table_schema(&mut self, table: TableId, schema: SchemaRef) {
         self.last_col_types.remove(&table);
+        self.pending_schema_changes.remove(&table);
         self.registered_tables.insert(table, RegisteredMysqlTable::from_schema(schema));
     }
 
     pub fn register_discovered_table(&mut self, disc: &DiscoveredMysqlTable) {
         let tid = TableId::new(&disc.database, &disc.name);
         self.last_col_types.remove(&tid);
+        self.pending_schema_changes.remove(&tid);
         self.registered_tables.insert(tid, RegisteredMysqlTable::from_discovered(disc));
     }
 
@@ -169,9 +174,11 @@ impl MysqlBinlogDecoder {
         self.active_payload = None;
         self.table_maps.clear();
         for xid in self.xa.on_transport_disconnect() {
+            self.on_txn_aborted(xid);
             self.ready_queue.push_back(CdcEvent::Abort { xid });
         }
         if let Some(xid) = self.current_xid.take() {
+            self.on_txn_aborted(xid);
             self.ready_queue.push_back(CdcEvent::Abort { xid });
         }
         self.pending_cursor = self.cursor.clone();
@@ -323,21 +330,34 @@ impl MysqlBinlogDecoder {
                 Ok(DecodedBinlogOutcome::None)
             }
             0xA2 => {
-                // MariaDB GTID_EVENT: stage pending_gtid; if transactional (!standalone), start txn!
+                // MariaDB GTID_EVENT: abort any orphan non-XA txn, stage pending_gtid, and open a
+                // non-XA Begin only when not standalone and not an XA group (FL_PREPARED_XA/FL_COMPLETED_XA).
                 let ev = decode_mariadb_gtid_event(body, header_server_id)?;
+                let orphan = self.current_xid.take();
+                if let Some(ox) = orphan {
+                    self.on_txn_aborted(ox);
+                }
                 self.pending_gtid = Some(PendingGtid::MariaDb {
                     domain_id: ev.domain_id, server_id: ev.server_id,
                     seq_no: ev.seq_no, standalone: ev.is_standalone(),
                 });
-                if !ev.is_standalone() {
+                if !ev.is_standalone() && !ev.is_prepared_xa() && !ev.is_completed_xa() {
                     let xid = self.synthetic_xid;
                     self.synthetic_xid += 1;
                     self.current_xid = Some(xid);
-                    return Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Begin {
+                    let beg = CdcEvent::Begin {
                         xid,
                         cursor: self.pending_cursor.to_opaque(),
                         commit_ts_ms: ts_sec * 1_000,
-                    })));
+                    };
+                    if let Some(ox) = orphan {
+                        self.ready_queue.push_back(beg);
+                        return Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Abort { xid: ox })));
+                    }
+                    return Ok(DecodedBinlogOutcome::Event(Box::new(beg)));
+                }
+                if let Some(ox) = orphan {
+                    return Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Abort { xid: ox })));
                 }
                 Ok(DecodedBinlogOutcome::None)
             }
@@ -358,6 +378,7 @@ impl MysqlBinlogDecoder {
             16 => {
                 let hw_xid = if body.len() >= 8 { u64::from_le_bytes(body[0..8].try_into().expect("8B")) } else { 0 };
                 let xid = self.current_xid.take().unwrap_or(hw_xid);
+                self.on_txn_committed(xid);
                 self.commit_pending_gtid();
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Commit {

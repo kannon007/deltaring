@@ -244,9 +244,13 @@ impl MysqlBinlogStream {
         };
         if let Some(disc) = disc {
             let spec = TableSpec::new(tid.clone(), disc.to_source_arrow_schema(), disc.pk_columns.clone());
+            let active_xid = self.decoder.active_xid();
             self.decoder.register_discovered_table(&disc);
+            if let Some(tx) = active_xid {
+                self.decoder.record_pending_schema_change(tid.clone(), spec.clone(), tx);
+            }
             return Ok(Some(CdcEvent::SchemaChanged {
-                xid: self.decoder.active_xid(),
+                xid: active_xid,
                 table: tid,
                 new_spec: spec,
                 cursor: self.decoder.pending_opaque_cursor(),
@@ -1359,5 +1363,287 @@ mod tests {
 
         drop(stream);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn pending_schema_change_survives_rollback_and_precedes_concurrent_tx_ahead_of_prepared_xa() {
+        use arrow_array::{Int64Array, StringViewArray};
+        use arrow_schema::{DataType, Field, Schema};
+        use deltaring_connector::{TableControlEvent, TableVoqSegment, VoqConfig, VoqCoordinator};
+        use deltaring_state::MemStateStore;
+
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let mk_tmap_v2 = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(6); b.extend_from_slice(b"orders\0");
+            b.push(2); // 2 cols: id BIGINT, status ENUM('open','closed')
+            b.push(8);
+            b.push(254);
+            b.push(2);
+            b.extend_from_slice(&[247, 1]);
+            b.push(0x02);
+            b
+        };
+        let mk_wrow_v2 = |id: i64, enum_ord: u8| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.push(2);
+            b.push(0x03);
+            b.push(0x00);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.push(enum_ord);
+            b
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s_dump, _) = listener.accept().unwrap();
+            let h_dump = thread::spawn(move || {
+                let _ = handshake_and_accept_queries(&mut s_dump);
+                // Case A: tx1 triggers v1->v2 refresh inside BEGIN and ROLLS BACK!
+                write_pkt(&mut s_dump, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_dump, 2, &wrap_binlog_ev(19, 140, &mk_tmap_v2()));
+                write_pkt(&mut s_dump, 3, &wrap_binlog_ev(30, 160, &mk_wrow_v2(1, 1)));
+                write_pkt(&mut s_dump, 4, &wrap_binlog_ev(2, 180, &mk_query_body("ROLLBACK")));
+                // Case B: xa1 opens with SAME 2-col TABLE_MAP(v2), stages Data(v2), and PREPARES (still uncommitted)!
+                write_pkt(&mut s_dump, 5, &wrap_binlog_ev(2, 200, &mk_query_body("XA START 'xa1'")));
+                write_pkt(&mut s_dump, 6, &wrap_binlog_ev(19, 220, &mk_tmap_v2()));
+                write_pkt(&mut s_dump, 7, &wrap_binlog_ev(30, 240, &mk_wrow_v2(10, 1)));
+                write_pkt(&mut s_dump, 8, &wrap_binlog_ev(2, 260, &mk_query_body("XA END 'xa1'")));
+                write_pkt(&mut s_dump, 9, &wrap_binlog_ev(2, 280, &mk_query_body("XA PREPARE 'xa1'")));
+                // Concurrent tx2 commits Data(v2) AHEAD of XA COMMIT 'xa1' -> MUST emit SchemaChanged(v2) before Data(v2)!
+                write_pkt(&mut s_dump, 10, &wrap_binlog_ev(2, 300, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_dump, 11, &wrap_binlog_ev(19, 320, &mk_tmap_v2()));
+                write_pkt(&mut s_dump, 12, &wrap_binlog_ev(30, 340, &mk_wrow_v2(20, 2)));
+                write_pkt(&mut s_dump, 13, &wrap_binlog_ev(16, 360, &42u64.to_le_bytes()));
+                // Subsequent tx3 after v2 confirmed committed -> MUST NOT emit redundant SchemaChanged!
+                write_pkt(&mut s_dump, 14, &wrap_binlog_ev(2, 380, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_dump, 15, &wrap_binlog_ev(19, 400, &mk_tmap_v2()));
+                write_pkt(&mut s_dump, 16, &wrap_binlog_ev(30, 420, &mk_wrow_v2(30, 1)));
+                write_pkt(&mut s_dump, 17, &wrap_binlog_ev(16, 440, &43u64.to_le_bytes()));
+                // Finally XA COMMIT 'xa1' commits cleanly
+                write_pkt(&mut s_dump, 18, &wrap_binlog_ev(2, 460, &mk_query_body("XA COMMIT 'xa1'")));
+                let mut drain = [0u8; 1];
+                let _ = s_dump.read(&mut drain);
+            });
+            let (mut s_meta, _) = listener.accept().unwrap();
+            drop(listener);
+            do_mysql_handshake_and_startup(&mut s_meta);
+            serve_meta_enum_schema(&mut s_meta);
+            h_dump.join().unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let meta = MysqlWireClient::connect(&cfg).unwrap();
+        let init_cur = MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None };
+        let mut stream = MysqlBinlogStream::new(client, 109, init_cur.clone()).with_metadata_client(meta);
+        let tid = TableId::new("app", "orders");
+        stream.register_table_schema(tid.clone(), Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])));
+
+        let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+        voq.set_initial_safe_cursor(Some(init_cur.to_opaque()));
+        voq.register_table(tid.clone(), None);
+
+        // Case A: tx1 Begin -> SchemaChanged(v2) -> Data(v2) -> Abort
+        let ev_b1 = stream.next_event().unwrap().unwrap();
+        let CdcEvent::Begin { xid: tx1, .. } = ev_b1 else { panic!("expected Begin tx1, got {ev_b1:?}"); };
+        voq.ingest_event(ev_b1).unwrap();
+        let ev_sc1 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_sc1, CdcEvent::SchemaChanged { xid: Some(x), .. } if x == tx1));
+        voq.ingest_event(ev_sc1).unwrap();
+        let ev_d1 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_d1, CdcEvent::Data { xid: Some(x), .. } if x == tx1));
+        voq.ingest_event(ev_d1).unwrap();
+        let ev_ab1 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_ab1, CdcEvent::Abort { xid } if xid == tx1));
+        voq.ingest_event(ev_ab1).unwrap();
+        assert!(voq.pop_next_segment(&tid).is_none());
+
+        // Case B1: xa1 Begin -> SchemaChanged(v2) -> Data(v2) (prepared, NOT committed!)
+        let ev_bxa = stream.next_event().unwrap().unwrap();
+        let CdcEvent::Begin { xid: xa1, .. } = ev_bxa else { panic!("expected Begin xa1, got {ev_bxa:?}"); };
+        voq.ingest_event(ev_bxa).unwrap();
+        let ev_sc_xa = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_sc_xa, CdcEvent::SchemaChanged { xid: Some(x), ref new_spec, .. } if x == xa1 && new_spec.schema.fields().len() == 2));
+        voq.ingest_event(ev_sc_xa).unwrap();
+        let ev_d_xa = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_d_xa, CdcEvent::Data { xid: Some(x), .. } if x == xa1));
+        voq.ingest_event(ev_d_xa).unwrap();
+        assert!(voq.pop_next_segment(&tid).is_none());
+
+        // Case B2: concurrent tx2 commits ahead of xa1 -> MUST emit SchemaChanged(v2) BEFORE Data(v2)!
+        let ev_b2 = stream.next_event().unwrap().unwrap();
+        let CdcEvent::Begin { xid: tx2, .. } = ev_b2 else { panic!("expected Begin tx2, got {ev_b2:?}"); };
+        voq.ingest_event(ev_b2).unwrap();
+        let ev_sc2 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_sc2, CdcEvent::SchemaChanged { xid: Some(x), ref new_spec, .. } if x == tx2 && new_spec.schema.fields().len() == 2));
+        voq.ingest_event(ev_sc2).unwrap();
+        let ev_d2 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_d2, CdcEvent::Data { xid: Some(x), .. } if x == tx2));
+        voq.ingest_event(ev_d2).unwrap();
+        let ev_c2 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_c2, CdcEvent::Commit { xid, .. } if xid == tx2));
+        voq.ingest_event(ev_c2).unwrap();
+
+        // Downstream VOQ MUST deliver Control(SchemaChanged(v2)) BEFORE tx2's Data(v2)!
+        assert!(matches!(voq.pop_next_segment(&tid), Some(TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, .. })) if new_spec.schema.fields().len() == 2));
+        let Some(TableVoqSegment::Data(seg2)) = voq.pop_next_segment(&tid) else { panic!("expected tx2 Data after SchemaChanged"); };
+        assert_eq!(seg2[0].1.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 20);
+        assert_eq!(seg2[0].1.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "closed");
+
+        // Case C: tx3 after v2 confirmed committed -> NO redundant SchemaChanged!
+        let ev_b3 = stream.next_event().unwrap().unwrap();
+        let CdcEvent::Begin { xid: tx3, .. } = ev_b3 else { panic!("expected Begin tx3, got {ev_b3:?}"); };
+        voq.ingest_event(ev_b3).unwrap();
+        let ev_d3 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_d3, CdcEvent::Data { xid: Some(x), .. } if x == tx3), "confirmed v2 must not emit redundant SchemaChanged, got {ev_d3:?}");
+        voq.ingest_event(ev_d3).unwrap();
+        let ev_c3 = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_c3, CdcEvent::Commit { xid, .. } if xid == tx3));
+        voq.ingest_event(ev_c3).unwrap();
+        assert!(matches!(voq.pop_next_segment(&tid), Some(TableVoqSegment::Data(_))));
+
+        // Case D: XA COMMIT 'xa1' finishes cleanly
+        let ev_cxa = stream.next_event().unwrap().unwrap();
+        assert!(matches!(ev_cxa, CdcEvent::Commit { xid, .. } if xid == xa1));
+        voq.ingest_event(ev_cxa).unwrap();
+
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn mariadb_gtid_0xa2_with_xa_start_never_leaks_staged_txns_or_freezes_cursor() {
+        use arrow_schema::{DataType, Field, Schema};
+        use deltaring_connector::{TableVoqSegment, VoqConfig, VoqCoordinator};
+        use deltaring_state::MemStateStore;
+
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let mk_mariadb_gtid = |seq_no: u64, domain_id: u32, flags: u8| -> Vec<u8> {
+            let mut b = Vec::with_capacity(13);
+            b.extend_from_slice(&seq_no.to_le_bytes());
+            b.extend_from_slice(&domain_id.to_le_bytes());
+            b.push(flags);
+            b
+        };
+        let mk_xa_prepare = |gtrid: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.push(0); // two-phase prepare
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&(gtrid.len() as u32).to_le_bytes());
+            b.extend_from_slice(&0u32.to_le_bytes());
+            b.extend_from_slice(gtrid);
+            b
+        };
+        let mk_tmap = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(6); b.extend_from_slice(b"orders\0");
+            b.push(1);
+            b.push(8);
+            b.push(0);
+            b.push(0x00);
+            b
+        };
+        let mk_wrow = |id: i64| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.push(1);
+            b.push(0x01);
+            b.push(0x00);
+            b.extend_from_slice(&id.to_le_bytes());
+            b
+        };
+
+        let init_cur = MysqlBinlogCursor { file: "mariadb-bin.000001".into(), pos: 100, gtid: Some("0-1-1".into()) };
+        let mut dec = MysqlBinlogDecoder::new(init_cur.clone());
+        dec.set_checksum_crc32(true);
+        let tid = TableId::new("app", "orders");
+        dec.register_table_schema(tid.clone(), Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])));
+
+        let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+        voq.set_initial_safe_cursor(Some(init_cur.to_opaque()));
+        voq.register_table(tid.clone(), None);
+
+        let feed = |dec: &mut MysqlBinlogDecoder, voq: &mut VoqCoordinator, pkt: &[u8]| {
+            if let Some(ev) = dec.decode_event(&pkt[1..]).unwrap() {
+                voq.ingest_event(ev).unwrap();
+            }
+            while let Some(qev) = dec.pop_queued_event() {
+                voq.ingest_event(qev).unwrap();
+            }
+        };
+
+        // 1) MariaDB 0xA2 (FL_TRANSACTIONAL | FL_PREPARED_XA = 0x44) + XA START 'x1' + WRITE_ROWS + XA END + XA_PREPARE_LOG_EVENT (38)
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(0xA2, 120, &mk_mariadb_gtid(2, 0, 0x44)));
+        assert!(dec.current_xid.is_none(), "0xA2 with FL_PREPARED_XA must not open a spurious non-XA current_xid");
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(2, 140, &mk_query_body("XA START 'x1'")));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(19, 160, &mk_tmap()));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(30, 180, &mk_wrow(101)));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(2, 200, &mk_query_body("XA END 'x1'")));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(38, 220, &mk_xa_prepare(b"x1")));
+        assert_eq!(dec.cursor.pos, 100, "prepared XA 'x1' must pin decoder cursor at pre-XA boundary");
+
+        // 2) Legacy MariaDB 0xA2 (flags=0x00, no FL_PREPARED_XA) + XA START 'x2' + XA END + XA_PREPARE_LOG_EVENT (38)
+        // MUST cleanly abort orphan non-XA current_xid instead of leaking staged_txns!
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(0xA2, 240, &mk_mariadb_gtid(3, 0, 0x00)));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(2, 260, &mk_query_body("XA START 'x2'")));
+        assert!(dec.current_xid.is_none(), "XaStart must clear/abort prior orphan current_xid");
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(19, 280, &mk_tmap()));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(30, 300, &mk_wrow(102)));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(2, 320, &mk_query_body("XA END 'x2'")));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(38, 340, &mk_xa_prepare(b"x2")));
+
+        // 3) Subsequent normal 0xA2 (flags=0x04) + WRITE_ROWS + XID(16) + orphan 0xA2 aborted by next 0xA2
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(0xA2, 360, &mk_mariadb_gtid(4, 0, 0x04)));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(19, 380, &mk_tmap()));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(30, 400, &mk_wrow(103)));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(16, 420, &99u64.to_le_bytes()));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(0xA2, 440, &mk_mariadb_gtid(5, 0, 0x04))); // orphan, no XID!
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(0xA2, 460, &mk_mariadb_gtid(6, 0, 0x81))); // FL_STANDALONE | FL_COMPLETED_XA -> aborts orphan!
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(2, 480, &mk_query_body("XA COMMIT 'x1'")));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(0xA2, 500, &mk_mariadb_gtid(7, 0, 0x81)));
+        feed(&mut dec, &mut voq, &wrap_binlog_ev(2, 520, &mk_query_body("XA COMMIT 'x2'")));
+
+        // Drain all 3 committed rows (103, 101, 102) and confirm zero leaked staged_txns!
+        let mut drained = 0usize;
+        while let Some(seg) = voq.pop_next_segment(&tid) {
+            if let TableVoqSegment::Data(items) = seg {
+                let mut last = init_cur.to_opaque();
+                for (c, _) in items {
+                    last = c;
+                    drained += 1;
+                }
+                voq.mark_table_committed(&tid, last);
+            }
+        }
+        assert_eq!(drained, 3, "all 3 committed rows must drain cleanly");
+        assert_eq!(dec.cursor.pos, 520, "decoder cursor must unfreeze after all XA txns finish");
+        let min_cur = MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap();
+        assert_eq!(
+            min_cur.pos, 520,
+            "VoqCoordinator global_min_cursor must advance to 520 with zero leaked staged_txns, got {min_cur:?}"
+        );
     }
 }

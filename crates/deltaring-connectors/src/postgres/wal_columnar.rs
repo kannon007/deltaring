@@ -40,11 +40,12 @@ pub(crate) enum WalCell<'a> {
 
 impl<'a> WalCell<'a> {
     #[inline]
-    pub(crate) fn from_cached(c: &'a CachedCol) -> Self {
+    pub(crate) fn from_cached(c: &'a CachedCol) -> Option<Self> {
         match c {
-            CachedCol::Null => Self::Null,
-            CachedCol::Text(b) => Self::Text(b.as_slice()),
-            CachedCol::Binary(b) => Self::Binary(b.as_slice()),
+            CachedCol::Null => Some(Self::Null),
+            CachedCol::Unknown => None,
+            CachedCol::Text(b) => Some(Self::Text(b.as_slice())),
+            CachedCol::Binary(b) => Some(Self::Binary(b.as_slice())),
         }
     }
 
@@ -54,7 +55,7 @@ impl<'a> WalCell<'a> {
             TupleField::Null => Some(Self::Null),
             TupleField::Text(b) => Some(Self::Text(b)),
             TupleField::Binary(b) => Some(Self::Binary(b)),
-            TupleField::UnchangedToast => fallback.map(Self::from_cached),
+            TupleField::UnchangedToast => fallback.and_then(Self::from_cached),
         }
     }
 }
@@ -276,7 +277,10 @@ impl ColumnarWalCols {
         let mut dirty = false;
         for (i, (col, f)) in self.cols.iter_mut().zip(fields.iter()).enumerate() {
             let cell = WalCell::from_tuple(f, fallback.and_then(|fb| fb.get(i)))
-                .ok_or_else(|| PgWalError::Protocol("unresolved UnchangedToast in columnar WAL path".into()))?;
+                .ok_or_else(|| PgWalError::UnresolvedToastColumn {
+                    relation: String::new(),
+                    column: self.dlq_schema.field(i).name().clone(),
+                })?;
             dirty |= col.push_cell(cell);
         }
         self.row_dirty.push(dirty);
@@ -289,8 +293,12 @@ impl ColumnarWalCols {
             return Err(PgWalError::Protocol(format!("cached row count {} != schema {}", row.len(), self.cols.len())));
         }
         let mut dirty = false;
-        for (col, c) in self.cols.iter_mut().zip(row.iter()) {
-            dirty |= col.push_cell(WalCell::from_cached(c));
+        for (i, (col, c)) in self.cols.iter_mut().zip(row.iter()).enumerate() {
+            let cell = WalCell::from_cached(c).ok_or_else(|| PgWalError::UnresolvedToastColumn {
+                relation: String::new(),
+                column: self.dlq_schema.field(i).name().clone(),
+            })?;
+            dirty |= col.push_cell(cell);
         }
         self.row_dirty.push(dirty);
         Ok(())

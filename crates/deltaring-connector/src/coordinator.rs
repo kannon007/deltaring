@@ -226,7 +226,7 @@ impl VoqCoordinator {
         }
     }
 
-    fn cap_mark(acc: PriorSafeMark, bound: &PriorSafeMark) -> PriorSafeMark {
+    pub(crate) fn cap_mark(acc: PriorSafeMark, bound: &PriorSafeMark) -> PriorSafeMark {
         let (a_seq, a_cur) = acc?;
         let (b_seq, b_cur) = bound.as_ref()?;
         if a_seq != *b_seq && a_seq != 0 && *b_seq != 0 {
@@ -238,6 +238,10 @@ impl VoqCoordinator {
             Some(_) => Some((a_seq, a_cur)),
             None => None,
         }
+    }
+
+    pub(crate) fn fold_opt_prior_mark(slot_opt: &mut Option<PriorSafeMark>, mark: PriorSafeMark) {
+        *slot_opt = Some(match slot_opt.take() { None => mark, Some(prev) => Self::cap_mark(prev, &mark) });
     }
 
     pub fn compute_global_min_cursor(&self) -> Option<OpaqueCursor> {
@@ -254,7 +258,7 @@ impl VoqCoordinator {
             }
             if let Some(ref inf) = slot.inflight_prior_safe { safe = Self::cap_mark(safe, inf); }
             if let Some(ref sp) = slot.oldest_spilled_prior_safe { safe = Self::cap_mark(safe, sp); }
-            if let Some(front) = slot.queue.front() { safe = Self::cap_mark(safe, &front.prior_safe); }
+            for it in &slot.queue { safe = Self::cap_mark(safe, &it.prior_safe); }
         }
         safe.map(|(_, c)| c.without_sub_seq())
     }
@@ -270,7 +274,7 @@ impl VoqCoordinator {
         for it in slot.queue.drain(..) {
             match it.payload {
                 SlotPayload::Data(c, b) => {
-                    if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(it.prior_safe); }
+                    Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, it.prior_safe);
                     out.push((c, b));
                 }
                 ctrl => kept.push_back(QueuedSlotItem { prior_safe: it.prior_safe, payload: ctrl }),
@@ -287,7 +291,7 @@ impl VoqCoordinator {
         for it in slot.queue.drain(..) {
             match it.payload {
                 SlotPayload::Control(ev) => {
-                    if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(it.prior_safe); }
+                    Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, it.prior_safe);
                     out.push(ev);
                 }
                 data => kept.push_back(QueuedSlotItem { prior_safe: it.prior_safe, payload: data }),
@@ -318,7 +322,7 @@ impl VoqCoordinator {
             if !cap_ready { return None; }
         }
         let first = slot.queue.pop_front()?;
-        if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(first.prior_safe); }
+        Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, first.prior_safe);
         match first.payload {
             SlotPayload::Control(ev) => Some(TableVoqSegment::Control(ev)),
             SlotPayload::Data(c0, b0) => {
@@ -333,7 +337,8 @@ impl VoqCoordinator {
                         _ => false,
                     };
                     if !take { break; }
-                    if let Some(QueuedSlotItem { payload: SlotPayload::Data(c, b), .. }) = slot.queue.pop_front() {
+                    if let Some(QueuedSlotItem { prior_safe, payload: SlotPayload::Data(c, b) }) = slot.queue.pop_front() {
+                        Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, prior_safe);
                         if max_cursor.is_some_and(|cap| &c == cap) { hit_cap = true; }
                         run.push((c, b));
                     }

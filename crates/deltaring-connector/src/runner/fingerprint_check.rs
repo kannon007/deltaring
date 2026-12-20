@@ -4,11 +4,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::io::Read;
 
-use deltaring_core::{deterministic_hash64, frame_flags, DeltaBatch};
+use arrow_array::{Array, ArrayRef};
+use arrow_row::{RowConverter, SortField};
+use deltaring_core::{
+    deterministic_hash64, frame_flags, split_valid_and_dlq_with_weights, DeltaBatch,
+};
 
-use crate::fingerprint::{StagedKeyDelta, MAX_FINGERPRINT_BUCKETS};
+use crate::fingerprint::{StagedKeyDelta, VNodeFingerprintTracker, MAX_FINGERPRINT_BUCKETS};
+use crate::fingerprint_canon::{canonical_fingerprint_type, canonicalize_hash_column};
 use crate::model::{ConnectorError, RowKind, TableSpec};
 
 pub const FP_MAGIC: [u8; 4] = *b"DRFP";
@@ -86,6 +92,52 @@ pub fn decode_fingerprint_file(bytes: &[u8]) -> Result<LoadedFingerprintFile, Co
 pub(crate) struct StageEpochOutcome {
     pub(crate) invalidate_checksums: bool,
     pub(crate) invalidate_session: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum KeyedFingerprintDispatch {
+    StatelessFallback,
+    CompactedOps,
+    OrderedOpStream,
+}
+
+/// Replays a canon-projected [`DeltaBatch`] in exact causal row order through a `KeyTracked`
+/// [`VNodeFingerprintTracker`], slicing contiguous `w > 0` runs to `observe_keyed_upsert` and
+/// contiguous `w < 0` runs to `observe_keyed_delete` (skipping `w == 0`).
+pub(crate) fn observe_keyed_zset_ordered(
+    tracker: &mut VNodeFingerprintTracker,
+    qb: &DeltaBatch,
+) -> Result<(), ConnectorError> {
+    let (clean, valid_weights, _dlq) =
+        split_valid_and_dlq_with_weights(&qb.payload, qb.dlq_mask.as_ref(), qb.z_weights.as_ref())?;
+    let rows = clean.num_rows();
+    if rows == 0 {
+        return Ok(());
+    }
+    let Some(ws) = valid_weights else {
+        return tracker.observe_keyed_upsert(&clean);
+    };
+    let mut i = 0usize;
+    while i < rows {
+        let w = ws[i];
+        if w == 0 {
+            i += 1;
+            continue;
+        }
+        let is_pos = w > 0;
+        let start = i;
+        i += 1;
+        while i < rows && ws[i] != 0 && (ws[i] > 0) == is_pos {
+            i += 1;
+        }
+        let slice = clean.slice(start, i - start);
+        if is_pos {
+            tracker.observe_keyed_upsert(&slice)?;
+        } else {
+            tracker.observe_keyed_delete(&slice)?;
+        }
+    }
+    Ok(())
 }
 
 fn encode_key_delta_body(delta: &StagedKeyDelta, out: &mut Vec<u8>) {
@@ -202,12 +254,43 @@ pub(crate) fn stateless_epoch_requires_invalidation(
         .filter(|(i, f)| !pk_indices.contains(i) && !f.is_nullable())
         .map(|(i, _)| i)
         .collect();
+    let pk_converter = if !pk_indices.is_empty() {
+        let pk_fields: Vec<SortField> = pk_indices
+            .iter()
+            .map(|&i| SortField::new(canonical_fingerprint_type(canon_spec.schema.field(i))))
+            .collect();
+        match RowConverter::new(pk_fields) {
+            Ok(c) => Some(c),
+            Err(_) => return true,
+        }
+    } else {
+        None
+    };
 
-    let mut neg_rows = 0usize;
+    let mut pk_present: HashMap<Vec<u8>, bool> = HashMap::new();
+    let mut update_before_rows = 0usize;
     let mut update_after_rows = 0usize;
     for (bi, qb) in proj_zsets.iter().enumerate() {
         let kinds = row_kinds.get(bi).copied().flatten();
         let key_only_flag = (qb.envelope.flags & frame_flags::KEY_ONLY_DELETES) != 0;
+        let pk_info = if let Some(ref conv) = pk_converter {
+            if qb.num_rows() > 0 {
+                let pk_cols: Vec<ArrayRef> = pk_indices
+                    .iter()
+                    .map(|&i| canonicalize_hash_column(qb.payload.column(i), canon_spec.schema.field(i)))
+                    .collect();
+                let has_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
+                match conv.convert_columns(&pk_cols) {
+                    Ok(rows) => Some((pk_cols, has_nulls, rows)),
+                    Err(_) => return true,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         for r in 0..qb.num_rows() {
             if !qb.is_row_valid(r) {
                 continue;
@@ -221,28 +304,53 @@ pub(crate) fn stateless_epoch_requires_invalidation(
                 update_after_rows += 1;
             }
             if w < 0 {
-                neg_rows += 1;
+                if rk == Some(RowKind::UpdateBefore as u8) {
+                    update_before_rows += 1;
+                }
                 if key_only_flag
                     || !emits_full_before_image
+                    || (w < -1 && !pk_indices.is_empty())
                     || non_pk_non_null_indices
                         .iter()
                         .any(|&ci| qb.payload.column(ci).is_null(r))
                 {
                     return true;
                 }
-            } else if w > 1
-                || (!emits_full_before_image
-                    && matches!(
-                        rk,
-                        Some(k)
-                            if k == RowKind::UpdateBefore as u8
-                                || k == RowKind::UpdateAfter as u8
-                                || k == RowKind::Delete as u8
-                    ))
-            {
-                return true;
+                if let Some((ref pk_cols, has_nulls, ref pk_rows)) = pk_info {
+                    if has_nulls && pk_cols.iter().any(|c| c.is_null(r)) {
+                        return true;
+                    }
+                    let pk_key = pk_rows.row(r);
+                    if pk_present.get(pk_key.as_ref()) == Some(&false) {
+                        return true;
+                    }
+                    pk_present.insert(pk_key.as_ref().to_vec(), false);
+                }
+            } else {
+                if w > 1
+                    || (!emits_full_before_image
+                        && matches!(
+                            rk,
+                            Some(k)
+                                if k == RowKind::UpdateBefore as u8
+                                    || k == RowKind::UpdateAfter as u8
+                                    || k == RowKind::Delete as u8
+                        ))
+                {
+                    return true;
+                }
+                if let Some((ref pk_cols, has_nulls, ref pk_rows)) = pk_info {
+                    if has_nulls && pk_cols.iter().any(|c| c.is_null(r)) {
+                        return true;
+                    }
+                    let pk_key = pk_rows.row(r);
+                    if pk_present.get(pk_key.as_ref()) == Some(&true) {
+                        return true;
+                    }
+                    pk_present.insert(pk_key.as_ref().to_vec(), true);
+                }
             }
         }
     }
-    update_after_rows > neg_rows
+    update_after_rows > update_before_rows
 }

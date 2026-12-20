@@ -89,8 +89,13 @@ impl<C: SyncCheckpointStore> SyncCheckpointStore for TableScopedMutexCheckpointS
         if let Some(&ep) = ckpt.table_epochs.get(&self.tbl_key) {
             merged.table_epochs.insert(self.tbl_key.clone(), ep);
         }
-        if let Some(cs) = ckpt.table_numeric_checksums.get(&self.tbl_key) {
-            merged.table_numeric_checksums.insert(self.tbl_key.clone(), cs.clone());
+        match ckpt.table_numeric_checksums.get(&self.tbl_key) {
+            Some(cs) => {
+                merged.table_numeric_checksums.insert(self.tbl_key.clone(), cs.clone());
+            }
+            None => {
+                merged.table_numeric_checksums.remove(&self.tbl_key);
+            }
         }
         if let Some(cols) = ckpt.baseline_declared_columns.get(&self.tbl_key) {
             merged.baseline_declared_columns.insert(self.tbl_key.clone(), cols.clone());

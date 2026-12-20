@@ -16,6 +16,7 @@ use arrow_array::RecordBatch;
 use deltaring_core::DlqErrorCode;
 use deltaring_ring::StagedRingEpoch;
 
+use crate::lowering::LoweringPath;
 use crate::model::{
     deterministic_txn_label_attempt, ChangelogBatch, CommitGuarantee, ConnectorError,
     InFlightEpochFence, ReadMode, TableId, TableSpec, WriteMode,
@@ -26,6 +27,7 @@ use crate::runner::dlq_store::StructuredDlqBatch;
 use crate::runner::epoch_writer::{
     dispatch_lowered_to_sink, prepare_epoch_bundle, PreparedEpochPlan,
 };
+use crate::runner::fingerprint_check::KeyedFingerprintDispatch;
 use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::partial_fold::dispatch_folded_partial;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
@@ -43,6 +45,7 @@ pub(crate) struct PrepareEpochInputs {
     pub(crate) prior_fence: Option<InFlightEpochFence>,
     pub(crate) prev_checksums: BTreeMap<String, i128>,
     pub(crate) effective_mode: WriteMode,
+    pub(crate) in_overlap_catchup: bool,
     pub(crate) src_cursor_str: Option<String>,
     pub(crate) cfg: SyncRunnerConfig,
 }
@@ -216,16 +219,17 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
             f.name().eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN)
         }
     });
-    let mut invalidate_fingerprint = match &plan {
-        PreparedEpochPlan::Partial(f) => {
-            f.upserts.iter().any(|(_, m)| m.iter().any(|&b| !b))
-                || eff_batches
-                    .iter()
-                    .any(|b| b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit)))
-                || (has_overflow_col && eff_batches.iter().any(|b| b.changed_cols_mask.is_some()))
-        }
-        PreparedEpochPlan::Lowered(_) => false,
-    };
+    let has_omitted_partial = eff_batches
+        .iter()
+        .any(|b| b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit)));
+    let mut invalidate_fingerprint = has_omitted_partial
+        || match &plan {
+            PreparedEpochPlan::Partial(f) => {
+                f.upserts.iter().any(|(_, m)| m.iter().any(|&b| !b))
+                    || (has_overflow_col && eff_batches.iter().any(|b| b.changed_cols_mask.is_some()))
+            }
+            PreparedEpochPlan::Lowered(_) => false,
+        };
     let mut preview_checksums = if invalidate_fingerprint || replace_checksums {
         BTreeMap::new()
     } else {
@@ -240,12 +244,6 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
                 let is_overwrite = inputs.effective_mode == WriteMode::OverwriteTable;
                 let has_valid_rows =
                     bundle.aligned_batches.iter().any(|qb| qb.num_rows() > qb.dlq_count());
-                let any_neg_weight = bundle.aligned_batches.iter().any(|qb| {
-                    (0..qb.num_rows()).any(|r| qb.is_row_valid(r) && qb.z_weight(r) < 0)
-                });
-                let has_dup_pos_upsert =
-                    matches!(&plan, PreparedEpochPlan::Lowered(l) if l.ledger.cancelled_rows > 0)
-                        && !any_neg_weight;
                 let had_prior = inputs.epoch_id > 1 || fp.has_prior_rows();
                 let inc_upsert_rerun = inputs.cfg.read_mode == ReadMode::IncrementalBatch
                     && inputs.effective_mode == WriteMode::Upsert
@@ -259,10 +257,13 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
                     && eff_batches
                         .iter()
                         .any(|cb| cb.row_kinds.is_none() && cb.batch.num_rows() > cb.batch.dlq_count());
+                let overlap_catchup = inputs.in_overlap_catchup && !is_overwrite && has_valid_rows;
                 let mut up_refs: Vec<&RecordBatch> = Vec::new();
                 let mut del_refs: Vec<&RecordBatch> = Vec::new();
+                let mut is_ordered_op = false;
                 match &plan {
                     PreparedEpochPlan::Lowered(l) => {
+                        is_ordered_op = l.path == Some(LoweringPath::OrderedOpStream);
                         if let Some(ref u) = l.upsert_batch { up_refs.push(u); }
                         up_refs.extend(l.append_batches.iter());
                         if let Some(ref d) = l.delete_key_batch { del_refs.push(d); }
@@ -272,9 +273,15 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
                         if let Some(ref d) = f.delete_keys { del_refs.push(d); }
                     }
                 }
-                let uses_stateless = !fp.is_key_tracked() || (up_refs.is_empty() && del_refs.is_empty());
-                let force_stateless_invalidate =
-                    uses_stateless && (inc_upsert_rerun || cdc_untagged_upsert || has_dup_pos_upsert);
+                let dispatch = if !fp.is_key_tracked() {
+                    KeyedFingerprintDispatch::StatelessFallback
+                } else if is_ordered_op {
+                    KeyedFingerprintDispatch::OrderedOpStream
+                } else {
+                    KeyedFingerprintDispatch::CompactedOps
+                };
+                let force_stateless_invalidate = dispatch == KeyedFingerprintDispatch::StatelessFallback
+                    && (inc_upsert_rerun || cdc_untagged_upsert || overlap_catchup);
                 if is_overwrite {
                     fp.begin_overwrite_epoch();
                 }
@@ -289,6 +296,7 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
                     &rk_refs,
                     &mut preview_checksums,
                     force_stateless_invalidate,
+                    dispatch,
                 ));
                 if outcome.invalidate_session {
                     fp.abort_staged();

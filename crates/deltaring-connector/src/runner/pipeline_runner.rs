@@ -7,7 +7,7 @@ use arrow_array::RecordBatch;
 
 use crate::model::{
     ChangelogBatch, ConnectorError, InFlightEpochFence, OpaqueCursor, PendingSinkCommit, ReadMode,
-    TableId, TableSpec, TableSyncProgress, WriteMode,
+    SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::runner::checkpoint_store::{
     PersistedSyncCheckpoint, SyncCheckpointStore, SyncIronLedger,
@@ -118,6 +118,15 @@ pub(crate) fn build_prepare_inputs(
             .cloned()
             .unwrap_or_default()
     };
+    let progress_key = cfg
+        .source_table_id
+        .as_ref()
+        .map_or_else(|| tbl_key.clone(), TableId::canonical_key);
+    let in_overlap_catchup = ckpt
+        .state
+        .table_progress
+        .get(&progress_key)
+        .is_some_and(|p| p.phase == SyncPhase::CatchingUpToFence);
     PrepareEpochInputs {
         tbl_key,
         eff_ord,
@@ -125,6 +134,7 @@ pub(crate) fn build_prepare_inputs(
         prior_fence,
         prev_checksums,
         effective_mode,
+        in_overlap_catchup,
         src_cursor_str: format_cursor_for_dlq(committed_cursor),
         cfg: cfg.clone(),
     }

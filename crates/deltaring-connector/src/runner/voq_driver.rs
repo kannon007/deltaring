@@ -132,6 +132,16 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self.fingerprints.insert(table, fp);
     }
 
+    pub fn register_table_fingerprint_with_caps(
+        &mut self,
+        table: TableId,
+        mut fp: TableFingerprintSession,
+        emits_full_before_image: bool,
+    ) {
+        fp.set_emits_full_before_image(emits_full_before_image);
+        self.fingerprints.insert(table, fp);
+    }
+
     pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self {
         self.drop_policy = policy;
         self

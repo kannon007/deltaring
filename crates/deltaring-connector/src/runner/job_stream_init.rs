@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use deltaring_state::StateStore;
@@ -117,6 +118,7 @@ pub(crate) fn register_streaming_tables_and_cleanup_orphans(
     spec: &JobSpec,
     matched: &[TableSpec],
     transform_target: Option<&TableId>,
+    table_before_image: &BTreeMap<TableId, bool>,
     host: &mut dyn JobConnectorHost,
     driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>,
     fjall: &Arc<dyn StateStore>,
@@ -176,7 +178,13 @@ pub(crate) fn register_streaming_tables_and_cleanup_orphans(
                 write_mode.clone(),
                 transform,
             )?;
-            maybe_attach_driver_fingerprint(spec, driver, fjall, &eff_spec, &target_tbl, ord)?;
+            let full_before = table_before_image
+                .get(&tspec.id)
+                .copied()
+                .unwrap_or(driver.source_caps.emits_full_before_image);
+            maybe_attach_driver_fingerprint(
+                spec, driver, fjall, &eff_spec, &target_tbl, ord, full_before,
+            )?;
         }
     }
     if spec.state.retention.gc_orphan_staging_tables {
@@ -192,6 +200,7 @@ pub(crate) fn maybe_attach_driver_fingerprint(
     src_spec: &TableSpec,
     target_tbl: &TableId,
     table_ord: u32,
+    emits_full_before_image: bool,
 ) -> Result<(), ConnectorError> {
     if !spec.reconcile.track_fingerprints {
         return Ok(());
@@ -209,7 +218,7 @@ pub(crate) fn maybe_attach_driver_fingerprint(
         spec.reconcile.checksum_columns.clone(),
     )?;
     if fp.is_enabled() {
-        driver.register_table_fingerprint(src_spec.id.clone(), fp);
+        driver.register_table_fingerprint_with_caps(src_spec.id.clone(), fp, emits_full_before_image);
     }
     Ok(())
 }

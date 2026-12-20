@@ -319,19 +319,19 @@ fn bridge_bounds_staged_dlq_prechecks_key_update_and_checks_toast_type_oid() {
     bridge.dblog_mut().supply_chunk_snapshot(0, RecordBatch::new_empty(evolved_schema), None, true).unwrap();
     bridge.dblog_mut().on_wal_mutation(WalMutation::Watermark { xid: None, lsn: 80, chunk_id: 0, bound: WatermarkBound::High }).unwrap();
 
-    // Update id=1 with UnchangedToast on `val` -> old text bytes "v1" were dropped by type_oid check,
-    // so `val` decodes cleanly as NULL (not a parse error trying to parse "v1" as Int64!).
+    // Update id=1 with UnchangedToast on `val` -> incompatible type_oid remap marks cached `val` as
+    // Unknown (never silent NULL), so UnchangedToast fails closed with UnresolvedToastColumn!
     bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 90, commit_ts_us: 20, xid: 3 }).unwrap();
-    bridge.on_pgoutput(PgOutputMessage::Update {
+    let toast_err = bridge.on_pgoutput(PgOutputMessage::Update {
         rel_id: 10,
         old_tuple: None,
         new_tuple: vec![TupleField::Text(b"1"), TupleField::UnchangedToast],
-    }).unwrap();
-    let out = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 85, end_lsn: 90, commit_ts_us: 20 }).unwrap();
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].dlq_count(), 0);
-    let val_i64 = out[0].payload.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
-    assert!(val_i64.is_null(0));
+    }).unwrap_err();
+    assert!(
+        matches!(toast_err, PgWalError::UnresolvedToastColumn { ref relation, ref column } if relation == "t1" && column == "val"),
+        "incompatible text->int8 remap must fail closed with UnresolvedToastColumn, got {toast_err:?}"
+    );
+    bridge.on_abort(3).unwrap();
 }
 
 #[test]

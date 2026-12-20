@@ -29,7 +29,8 @@ use deltaring_wasm::{
     WasmRuntimeEngine, WasmSandboxConfig, DEFAULT_BASE_FUEL, DEFAULT_FUEL_PER_ROW,
 };
 
-pub(crate) type BuiltPrivacyCartridge = (Box<dyn OperatorCartridge>, Arc<RwLock<BTreeSet<String>>>);
+pub(crate) type BuiltPrivacyCartridge =
+    (Box<dyn OperatorCartridge>, Arc<RwLock<BTreeSet<String>>>, BTreeSet<String>);
 pub(crate) type BuiltWasmCartridge = (Box<dyn OperatorCartridge>, WasmHotSwapHandle, Arc<WasmRuntimeEngine>);
 
 pub(crate) fn build_standalone_wasm_cartridge(
@@ -164,6 +165,7 @@ pub(crate) fn build_privacy_cartridge_for_table(
     let Some(key) = priv_cfg.resolve_key()? else {
         return Ok(None);
     };
+    let rule_cols: BTreeSet<String> = rules.iter().map(|r| r.column.clone()).collect();
     let cart = PrivacyMaskCartridge::new(PrivacyMaskConfig {
         key,
         default_domain: priv_cfg.default_domain.clone(),
@@ -171,7 +173,7 @@ pub(crate) fn build_privacy_cartridge_for_table(
     })
     .map_err(|e| ConnectorError::InvalidInput(format!("init privacy_mask: {e}")))?;
     let fc_handle = cart.fail_closed_columns_handle();
-    Ok(Some((Box::new(cart), fc_handle)))
+    Ok(Some((Box::new(cart), fc_handle, rule_cols)))
 }
 
 fn build_privacy_cartridge_for_join(
@@ -195,10 +197,11 @@ fn build_privacy_cartridge_for_join(
     if let Some(tt) = target_tbl.filter(|t| Some(*t) != raw_target) {
         push_list(lookup_table_config(&priv_cfg.rules, tt), &tt.qualified_name())?;
     }
+    let rule_cols: BTreeSet<String> = rules.iter().map(|r| r.column.clone()).collect();
     let cart = PrivacyMaskCartridge::new(PrivacyMaskConfig { key, default_domain: priv_cfg.default_domain.clone(), rules })
         .map_err(|e| ConnectorError::InvalidInput(format!("init join privacy_mask: {e}")))?;
     let fc_handle = cart.fail_closed_columns_handle();
-    Ok(Some((Box::new(cart), fc_handle)))
+    Ok(Some((Box::new(cart), fc_handle, rule_cols)))
 }
 
 /// Compiles & mounts a shared 2-table `route_to_table` streaming join stage (`B4.1`).
@@ -242,7 +245,7 @@ pub(crate) fn build_routed_join_stage(
             None => TableId::new(&left.id.namespace, &jr.target_table),
         });
         let target_tbl = raw_target.as_ref().map(|rt| spec.sink.target_table_for(rt));
-        if let Some((cart, fc_handle)) = build_privacy_cartridge_for_join(
+        if let Some((cart, fc_handle, _)) = build_privacy_cartridge_for_join(
             priv_cfg, &left.id, &right.id, raw_target.as_ref(), target_tbl.as_ref(),
         )? {
             operators.push(cart);

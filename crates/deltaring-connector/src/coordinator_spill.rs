@@ -13,8 +13,8 @@ use crate::coordinator::{
     TableVoqState, VoqCoordinator, TXN_SPILL_OPERATOR_ID, VOQ_BACKLOG_OPERATOR_ID,
 };
 use crate::coordinator_codec::{
-    decode_spilled_voq_item, decode_staged_txn_item, encode_spilled_voq_item, txn_key, voq_key,
-    SpilledVoqPayload, StagedTxnOp,
+    decode_spilled_voq_item, decode_spilled_voq_prior, decode_staged_txn_item,
+    encode_spilled_voq_item, txn_key, voq_key, SpilledVoqPayload, StagedTxnOp,
 };
 use crate::model::{ChangelogBatch, ConnectorError, OpaqueCursor, TableId};
 
@@ -150,12 +150,14 @@ pub(crate) fn drain_slot_spill_scratch_bounded(
     }
     if slot.drained_spill_seq >= slot.next_spill_seq {
         (slot.drained_spill_seq, slot.next_spill_seq, slot.spilled_bytes, slot.oldest_spilled_prior_safe) = (0, 0, 0, None);
-    } else {
-        let next_key = voq_key(slot.ord_id, slot.drained_spill_seq);
-        if let Some(raw) = store.scratch_get(VOQ_BACKLOG_OPERATOR_ID, &next_key)? {
-            let (next_prior, _) = decode_spilled_voq_item(&raw)?;
-            slot.oldest_spilled_prior_safe = Some(next_prior);
+    } else if slot.next_spill_seq - slot.drained_spill_seq <= SCRATCH_PAGE_KEYS as u64 {
+        let mut folded: Option<PriorSafeMark> = None;
+        for seq in slot.drained_spill_seq..slot.next_spill_seq {
+            if let Some(raw) = store.scratch_get(VOQ_BACKLOG_OPERATOR_ID, &voq_key(slot.ord_id, seq))? {
+                VoqCoordinator::fold_opt_prior_mark(&mut folded, decode_spilled_voq_prior(&raw)?);
+            }
         }
+        slot.oldest_spilled_prior_safe = folded;
     }
     Ok(replayed)
 }
@@ -170,9 +172,7 @@ pub(crate) fn spill_voq_item_scratch(
     let raw = encode_spilled_voq_item(prior, payload)?;
     store.scratch_put(VOQ_BACKLOG_OPERATOR_ID, &voq_key(slot.ord_id, slot.next_spill_seq), &raw)?;
     slot.spilled_bytes = slot.spilled_bytes.saturating_add(raw.len());
-    if slot.oldest_spilled_prior_safe.is_none() {
-        slot.oldest_spilled_prior_safe = Some(prior.clone());
-    }
+    VoqCoordinator::fold_opt_prior_mark(&mut slot.oldest_spilled_prior_safe, prior.clone());
     slot.next_spill_seq += 1;
     Ok(())
 }
@@ -306,13 +306,14 @@ impl VoqCoordinator {
         }
         let mut segs = Vec::new();
         while let Some(first) = slot.queue.pop_front() {
-            if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(first.prior_safe); }
+            Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, first.prior_safe);
             match first.payload {
                 SlotPayload::Control(ev) => segs.push(TableVoqSegment::Control(ev)),
                 SlotPayload::Data(c0, b0) => {
                     let mut run = vec![(c0, b0)];
                     while matches!(slot.queue.front(), Some(it) if matches!(it.payload, SlotPayload::Data(_, _))) {
-                        if let Some(QueuedSlotItem { payload: SlotPayload::Data(c, b), .. }) = slot.queue.pop_front() {
+                        if let Some(QueuedSlotItem { prior_safe, payload: SlotPayload::Data(c, b) }) = slot.queue.pop_front() {
+                            Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, prior_safe);
                             run.push((c, b));
                         }
                     }
@@ -342,7 +343,7 @@ impl VoqCoordinator {
         }
         let mut pre_ddl = Vec::new();
         while let Some(it) = slot.queue.pop_front() {
-            if slot.inflight_prior_safe.is_none() { slot.inflight_prior_safe = Some(it.prior_safe); }
+            Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, it.prior_safe);
             if let SlotPayload::Data(c, b) = it.payload { pre_ddl.push((c, b)); }
         }
         slot.state = TableVoqState::DdlBacklogSpilling;

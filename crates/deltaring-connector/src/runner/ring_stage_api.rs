@@ -39,6 +39,11 @@ pub trait PreRingBatchEnricher: Send {
     fn output_column_name(&self) -> Option<&str> {
         None
     }
+
+    /// Input columns read by this enricher (fail-closed if omitted by a partial-column mask).
+    fn input_columns(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// Optional synchronous compute stage plugged between Source/VOQ and Sink lowering.

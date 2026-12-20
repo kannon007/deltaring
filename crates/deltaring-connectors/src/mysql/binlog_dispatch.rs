@@ -1,6 +1,8 @@
 //! MySQL Binlog `QUERY_EVENT` & `ROWS_EVENT` Dispatch Helpers (`mysql::binlog_dispatch`).
 
-use deltaring_connector::{CdcEvent, TableId};
+use std::collections::BTreeSet;
+
+use deltaring_connector::{CdcEvent, TableId, TableSpec};
 
 use super::binlog::{DecodedBinlogOutcome, MysqlBinlogDecoder};
 use super::binlog_row::{decode_rows_event_v2, parse_table_map_body};
@@ -8,7 +10,52 @@ use super::binlog_sql::{classify_binlog_query_sql, BinlogSqlAction};
 use super::binlog_xa::{decode_xa_prepare_event_body, XaStartAction};
 use super::wire::MysqlError;
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingSchemaChange {
+    pub(super) spec: TableSpec,
+    pub(super) emitted_xids: BTreeSet<u64>,
+}
+
 impl MysqlBinlogDecoder {
+    pub(super) fn record_pending_schema_change(&mut self, table: TableId, spec: TableSpec, xid: u64) {
+        let mut emitted_xids = BTreeSet::new();
+        emitted_xids.insert(xid);
+        self.pending_schema_changes.insert(table, PendingSchemaChange { spec, emitted_xids });
+    }
+
+    pub(super) fn on_txn_committed(&mut self, xid: u64) {
+        self.pending_schema_changes.retain(|_, p| !p.emitted_xids.contains(&xid));
+    }
+
+    pub(super) fn on_txn_aborted(&mut self, xid: u64) {
+        for p in self.pending_schema_changes.values_mut() {
+            p.emitted_xids.remove(&xid);
+        }
+    }
+
+    pub(super) fn maybe_emit_pending_schema_change(&mut self, tbl_key: &TableId) -> Option<CdcEvent> {
+        let active_xid = self.active_xid();
+        if let Some(tx) = active_xid {
+            let pending = self.pending_schema_changes.get_mut(tbl_key)?;
+            if !pending.emitted_xids.insert(tx) {
+                return None;
+            }
+            Some(CdcEvent::SchemaChanged {
+                xid: Some(tx),
+                table: tbl_key.clone(),
+                new_spec: pending.spec.clone(),
+                cursor: self.pending_cursor.to_opaque(),
+            })
+        } else {
+            let pending = self.pending_schema_changes.remove(tbl_key)?;
+            Some(CdcEvent::SchemaChanged {
+                xid: None,
+                table: tbl_key.clone(),
+                new_spec: pending.spec,
+                cursor: self.pending_cursor.to_opaque(),
+            })
+        }
+    }
     pub(super) fn handle_query_event(
         &mut self,
         body: &[u8],
@@ -35,6 +82,7 @@ impl MysqlBinlogDecoder {
             }
             BinlogSqlAction::Commit => {
                 let xid = self.current_xid.take().unwrap_or(0);
+                self.on_txn_committed(xid);
                 self.commit_pending_gtid();
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Commit {
@@ -43,25 +91,39 @@ impl MysqlBinlogDecoder {
             }
             BinlogSqlAction::Rollback => {
                 let xid = self.current_xid.take().unwrap_or(0);
+                self.on_txn_aborted(xid);
                 self.pending_gtid = None;
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Abort { xid })))
             }
             BinlogSqlAction::XaStart(xkey) => {
+                let orphan = self.current_xid.take();
+                if let Some(ox) = orphan {
+                    self.on_txn_aborted(ox);
+                }
                 self.epoch_seq += 1;
                 let start_cur = self.last_txn_boundary_cursor.clone();
+                let mut out: Vec<CdcEvent> = Vec::with_capacity(3);
+                if let Some(ox) = orphan {
+                    out.push(CdcEvent::Abort { xid: ox });
+                }
                 match self.xa.start(xkey, self.epoch_seq, start_cur, &mut self.synthetic_xid) {
-                    XaStartAction::SuppressReplay => Ok(DecodedBinlogOutcome::None),
-                    XaStartAction::Begin(xid) => Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Begin {
+                    XaStartAction::SuppressReplay => {}
+                    XaStartAction::Begin(xid) => out.push(CdcEvent::Begin {
                         xid, cursor: self.pending_cursor.to_opaque(), commit_ts_ms: ts_sec * 1_000,
-                    }))),
+                    }),
                     XaStartAction::Replace { abort_xid, begin_xid } => {
-                        self.ready_queue.push_back(CdcEvent::Begin {
+                        self.on_txn_aborted(abort_xid);
+                        out.push(CdcEvent::Abort { xid: abort_xid });
+                        out.push(CdcEvent::Begin {
                             xid: begin_xid, cursor: self.pending_cursor.to_opaque(), commit_ts_ms: ts_sec * 1_000,
                         });
-                        Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Abort { xid: abort_xid })))
                     }
                 }
+                let mut it = out.into_iter();
+                let Some(first) = it.next() else { return Ok(DecodedBinlogOutcome::None); };
+                self.ready_queue.extend(it);
+                Ok(DecodedBinlogOutcome::Event(Box::new(first)))
             }
             BinlogSqlAction::XaEnd(xkey) => {
                 self.xa.end(&xkey);
@@ -77,6 +139,9 @@ impl MysqlBinlogDecoder {
             BinlogSqlAction::XaRollback(xkey) => {
                 self.commit_pending_gtid();
                 let xa_xid = self.xa.rollback(&xkey);
+                if let Some(xid) = xa_xid {
+                    self.on_txn_aborted(xid);
+                }
                 self.seal_committed_cursor();
                 Ok(match xa_xid {
                     Some(xid) => DecodedBinlogOutcome::Event(Box::new(CdcEvent::Abort { xid })),
@@ -86,6 +151,9 @@ impl MysqlBinlogDecoder {
             BinlogSqlAction::XaCommit(xkey) => {
                 self.commit_pending_gtid();
                 let xa_xid = self.xa.take_xid(&xkey);
+                if let Some(xid) = xa_xid {
+                    self.on_txn_committed(xid);
+                }
                 self.seal_committed_cursor();
                 Ok(match xa_xid {
                     Some(xid) => DecodedBinlogOutcome::Event(Box::new(CdcEvent::Commit {
@@ -156,6 +224,9 @@ impl MysqlBinlogDecoder {
         match decode_xa_prepare_event_body(body) {
             Some((true, xkey)) => {
                 let xa_xid = self.xa.take_xid(&xkey);
+                if let Some(xid) = xa_xid {
+                    self.on_txn_committed(xid);
+                }
                 self.seal_committed_cursor();
                 Ok(match xa_xid {
                     Some(xid) => DecodedBinlogOutcome::Event(Box::new(CdcEvent::Commit {
@@ -204,6 +275,8 @@ impl MysqlBinlogDecoder {
         }
         if count_diff || types_diff {
             Ok(DecodedBinlogOutcome::NeedsSchemaRefresh(tbl_key))
+        } else if let Some(sc_ev) = self.maybe_emit_pending_schema_change(&tbl_key) {
+            Ok(DecodedBinlogOutcome::Event(Box::new(sc_ev)))
         } else {
             Ok(DecodedBinlogOutcome::None)
         }
@@ -239,12 +312,18 @@ impl MysqlBinlogDecoder {
         };
         self.epoch_seq += 1;
         let batch = decode_rows_event_v2(event_type, body, tmap, reg, self.epoch_seq)?;
+        let pending_sc = self.maybe_emit_pending_schema_change(&tbl_key);
         if standalone && stmt_end {
             self.commit_pending_gtid();
             self.seal_committed_cursor();
         }
-        Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Data {
+        let data_ev = CdcEvent::Data {
             xid: active_xid, table: tbl_key, cursor: self.pending_cursor.to_opaque(), batch,
-        })))
+        };
+        if let Some(sc_ev) = pending_sc {
+            self.ready_queue.push_back(data_ev);
+            return Ok(DecodedBinlogOutcome::Event(Box::new(sc_ev)));
+        }
+        Ok(DecodedBinlogOutcome::Event(Box::new(data_ev)))
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::pg_wal::pgoutput::PgRelation;
+use crate::pg_wal::pgoutput::{PgColumn, PgRelation};
 
 /// Default byte budget for [`BoundedToastCache`] (`4 MiB`).
 pub const DEFAULT_TOAST_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
@@ -11,6 +11,7 @@ pub const DEFAULT_TOAST_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CachedCol {
     Null,
+    Unknown,
     Text(Vec<u8>),
     Binary(Vec<u8>),
 }
@@ -32,7 +33,7 @@ fn entry_bytes(pk: &[u8], row: &[CachedCol]) -> usize {
     let payload: usize = row
         .iter()
         .map(|c| match c {
-            CachedCol::Null => 0,
+            CachedCol::Null | CachedCol::Unknown => 0,
             CachedCol::Text(b) | CachedCol::Binary(b) => b.len(),
         })
         .sum();
@@ -155,6 +156,13 @@ impl BoundedToastCache {
     }
 }
 
+#[inline]
+fn is_wire_compatible_remap(oc: &PgColumn, nc: &PgColumn) -> bool {
+    (oc.type_oid == nc.type_oid && oc.atttypmod == nc.atttypmod)
+        || matches!((oc.type_oid, nc.type_oid), (1043, 1043) | (1043, 25))
+        || (oc.type_oid == 25 && nc.type_oid == 1043 && nc.atttypmod == -1)
+}
+
 fn remap_row_cols(row: &[CachedCol], old_rel: &PgRelation, new_rel: &PgRelation) -> CachedRow {
     new_rel
         .columns
@@ -163,11 +171,9 @@ fn remap_row_cols(row: &[CachedCol], old_rel: &PgRelation, new_rel: &PgRelation)
             old_rel
                 .columns
                 .iter()
-                .position(|oc| {
-                    oc.name == nc.name && oc.type_oid == nc.type_oid && oc.atttypmod == nc.atttypmod
-                })
+                .position(|oc| oc.name == nc.name && is_wire_compatible_remap(oc, nc))
                 .and_then(|idx| row.get(idx).cloned())
-                .unwrap_or(CachedCol::Null)
+                .unwrap_or(CachedCol::Unknown)
         })
         .collect()
 }

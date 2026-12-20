@@ -2,6 +2,7 @@
 //! Backfill + Overlap Handoff, Graceful Shutdown Drain & `< 5ms` `SIGHUP` Hot-Reload
 //! (`deltaring-connector::runner::job_stream`).
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -48,11 +49,13 @@ pub(crate) fn run_streaming_job(
     let matched = discover_matched_tables(&mut *batch_src, &spec.tables)?;
     let transform_target = validate_matched_tables(spec, &matched)?;
     let mut source_caps = batch_src.capabilities();
+    let mut table_before_image = BTreeMap::new();
     if !matched.is_empty() {
         source_caps.emits_full_before_image = true;
         source_caps.emits_unchanged_large_cols = true;
         for t in &matched {
             let tc = batch_src.table_capabilities(&t.id)?;
+            table_before_image.insert(t.id.clone(), tc.emits_full_before_image);
             source_caps.supports_cdc &= tc.supports_cdc;
             source_caps.supports_exported_snapshot &= tc.supports_exported_snapshot;
             source_caps.emits_full_before_image &= tc.emits_full_before_image;
@@ -138,6 +141,7 @@ pub(crate) fn run_streaming_job(
         spec,
         &matched,
         transform_target.as_ref(),
+        &table_before_image,
         host,
         &mut driver,
         &fjall,

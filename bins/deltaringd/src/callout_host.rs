@@ -120,6 +120,7 @@ mod imp {
         executor: SyncBatchCalloutExecutor<HttpCalloutProviderAdapter>,
         cache_path: Option<PathBuf>,
         flush_lock: Option<Arc<Mutex<()>>>,
+        input_columns: Vec<String>,
         output_column: String,
     }
 
@@ -137,10 +138,15 @@ mod imp {
         fn output_column_name(&self) -> Option<&str> {
             Some(&self.output_column)
         }
+
+        fn input_columns(&self) -> &[String] {
+            &self.input_columns
+        }
     }
 
     struct ReplayPreRingEnricher {
         cartridge: DeterministicCacheEnrichCartridge,
+        input_columns: Vec<String>,
         output_column: String,
     }
 
@@ -158,6 +164,10 @@ mod imp {
 
         fn output_column_name(&self) -> Option<&str> {
             Some(&self.output_column)
+        }
+
+        fn input_columns(&self) -> &[String] {
+            &self.input_columns
         }
     }
 
@@ -207,6 +217,7 @@ mod imp {
             let cartridge = DeterministicCacheEnrichCartridge::try_new(async_cfg, cache)?;
             return Ok(Box::new(ReplayPreRingEnricher {
                 cartridge,
+                input_columns: cfg.input_columns.clone(),
                 output_column: cfg.output_column.clone(),
             }));
         }
@@ -247,6 +258,7 @@ mod imp {
             executor,
             cache_path,
             flush_lock,
+            input_columns: cfg.input_columns.clone(),
             output_column: cfg.output_column.clone(),
         }))
     }

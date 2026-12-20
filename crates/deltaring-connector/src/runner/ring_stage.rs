@@ -20,6 +20,10 @@ pub use crate::runner::ring_stage_api::{
     combine_ring_and_sink_ledgers, BatchTransformStage, PreRingBatchEnricher, TransformedEpoch,
 };
 use crate::runner::ring_stage_api::{epoch_ledger_to_sync, split_pre_ring_dlq};
+use crate::runner::ring_stage_meta::{
+    filter_pre_ring_row_kinds, has_mixed_row_kinds, validate_partial_mask_batches,
+    EpochOutputCollector, StepMetaContext,
+};
 
 pub type WasmReloadFn = Box<dyn FnMut() -> Result<u64, ConnectorError> + Send>;
 pub type SchemaProbeFn = Box<dyn Fn(&SchemaRef) -> Result<SchemaRef, ConnectorError> + Send>;
@@ -46,35 +50,24 @@ pub struct RingTransformStage {
     src_table_ids: BTreeMap<TableId, u32>,
     gc_reaper: Option<Arc<AsyncCheckpointReaper>>,
     fail_closed_mask_cols: Option<Arc<RwLock<BTreeSet<String>>>>,
+    preserve_row_meta: bool,
+    partial_mask_read_cols: BTreeSet<String>,
 }
 
 impl RingTransformStage {
     pub fn new(
-        pipeline_id: u32,
-        table_ord: u32,
-        is_stateful: bool,
-        runtime: DeterministicRingRuntime,
-        checkpoint_coord: Option<CheckpointCoordinator>,
+        pipeline_id: u32, table_ord: u32, is_stateful: bool,
+        runtime: DeterministicRingRuntime, checkpoint_coord: Option<CheckpointCoordinator>,
     ) -> Self {
+        let preserve_row_meta = !is_stateful && runtime.operator_count() == 0;
         Self {
-            pipeline_id,
-            table_ord,
-            is_stateful,
-            runtime,
+            pipeline_id, table_ord, is_stateful, runtime,
             checkpoint_coord: if is_stateful { checkpoint_coord } else { None },
-            pre_enricher: None,
-            reload_wasm_fn: None,
-            schema_probe_fn: None,
-            wasm_generation: 0,
-            last_watermark_ts: i64::MIN,
-            watermark_cfg: None,
-            max_observed_event_ts: i64::MIN,
-            last_wm_ood_scaled: 0,
-            prev_epoch_wm: (i64::MIN, i64::MIN, 0),
-            pending_w2_staged: None,
-            src_table_ids: BTreeMap::new(),
-            gc_reaper: None,
-            fail_closed_mask_cols: None,
+            pre_enricher: None, reload_wasm_fn: None, schema_probe_fn: None, wasm_generation: 0,
+            last_watermark_ts: i64::MIN, watermark_cfg: None, max_observed_event_ts: i64::MIN,
+            last_wm_ood_scaled: 0, prev_epoch_wm: (i64::MIN, i64::MIN, 0), pending_w2_staged: None,
+            src_table_ids: BTreeMap::new(), gc_reaper: None, fail_closed_mask_cols: None,
+            preserve_row_meta, partial_mask_read_cols: BTreeSet::new(),
         }
     }
 
@@ -83,6 +76,13 @@ impl RingTransformStage {
     pub fn with_source_table_ids(mut self, ids: BTreeMap<TableId, u32>) -> Self { self.src_table_ids = ids; self }
     pub fn with_gc_reaper(mut self, reaper: Arc<AsyncCheckpointReaper>) -> Self { self.gc_reaper = Some(reaper); self }
     pub fn with_fail_closed_mask_cols(mut self, h: Arc<RwLock<BTreeSet<String>>>) -> Self { self.fail_closed_mask_cols = Some(h); self }
+    pub fn with_partial_mask_passthrough(mut self, read_cols: BTreeSet<String>) -> Self {
+        if !self.is_stateful {
+            self.preserve_row_meta = true;
+            self.partial_mask_read_cols = read_cols;
+        }
+        self
+    }
     pub fn with_wasm_reload(mut self, initial_gen: u64, reload_fn: WasmReloadFn) -> Self {
         self.wasm_generation = initial_gen;
         self.reload_wasm_fn = Some(reload_fn);
@@ -115,33 +115,40 @@ impl RingTransformStage {
         epoch_id: u64,
         batches: &[ChangelogBatch],
     ) -> Result<TransformedEpoch, ConnectorError> {
+        validate_partial_mask_batches(
+            batches, self.preserve_row_meta, &self.partial_mask_read_cols,
+            self.fail_closed_mask_cols.as_ref(),
+            self.watermark_cfg.as_ref().map(|w| w.event_time_column.as_str()),
+            self.pre_enricher.as_deref().map_or(&[], PreRingBatchEnricher::input_columns),
+        )?;
         let mut last_schema: Option<SchemaRef> = None;
         let frame_tid = self.src_table_ids.get(table).copied().unwrap_or(self.table_ord);
         let mut saw_wm_ts = false;
-        let mut dlq_batches = Vec::new();
-        let mut dlq_codes = Vec::new();
-        let mut dlq_columns = Vec::new();
-        let mut pre_dlq_rows = 0u64;
+        let mut out = EpochOutputCollector::with_capacity(batches.len());
 
         for cb in batches {
+            let in_schema = cb.batch.payload.schema();
+            let in_mask = cb.changed_cols_mask.as_deref();
+            let in_key_only = (cb.batch.envelope.flags & frame_flags::KEY_ONLY_DELETES) != 0;
             let mut frame = cb.batch.clone();
-            frame.envelope.pipeline_id = self.pipeline_id;
-            frame.envelope.table_id = frame_tid;
-            frame.envelope.epoch_id = epoch_id;
+            (frame.envelope.pipeline_id, frame.envelope.table_id, frame.envelope.epoch_id) =
+                (self.pipeline_id, frame_tid, epoch_id);
             if let Some(ref mut enricher) = self.pre_enricher {
                 frame = enricher.enrich_batch(frame)?;
             }
             if let Some(ref wm_cfg) = self.watermark_cfg {
                 if let Some((max_ts, ood)) = wm_cfg.extract_batch_max_event_ts(&frame) {
-                    self.max_observed_event_ts = self.max_observed_event_ts.max(max_ts);
-                    self.last_wm_ood_scaled = ood;
-                    saw_wm_ts = true;
+                    (self.max_observed_event_ts, self.last_wm_ood_scaled, saw_wm_ts) =
+                        (self.max_observed_event_ts.max(max_ts), ood, true);
                 }
             } else {
                 self.last_watermark_ts = self.last_watermark_ts.max(frame.envelope.watermark_ts);
             }
             last_schema = Some(frame.payload.schema());
 
+            let surviving_kinds = filter_pre_ring_row_kinds(
+                self.preserve_row_meta, cb.row_kinds.as_ref(), &frame,
+            );
             let next_frame = if self.pre_enricher.is_some() || frame.dlq_count() > 0 {
                 let col_name = self.pre_enricher.as_deref().and_then(PreRingBatchEnricher::output_column_name);
                 let default_code = if self.pre_enricher.is_some() {
@@ -151,10 +158,7 @@ impl RingTransformStage {
                 };
                 let (clean_opt, pre_dlq) = split_pre_ring_dlq(frame, default_code, col_name)?;
                 if let Some((rb, codes, cols)) = pre_dlq {
-                    pre_dlq_rows = pre_dlq_rows.saturating_add(rb.num_rows() as u64);
-                    dlq_batches.push(rb);
-                    dlq_codes.push(codes);
-                    dlq_columns.push(cols);
+                    out.push_pre_dlq(rb, codes, cols);
                 }
                 clean_opt
             } else {
@@ -165,7 +169,21 @@ impl RingTransformStage {
                 if self.is_stateful && clean_frame.num_rows() > 0 {
                     self.runtime.state_shards.mark_group_dirty(clean_frame.envelope.vnode_id);
                 }
+                let clean_ref = (self.preserve_row_meta
+                    && surviving_kinds.as_deref().is_some_and(has_mixed_row_kinds))
+                .then(|| clean_frame.clone());
                 self.runtime.step_frame(clean_frame)?;
+                let meta_ctx = StepMetaContext {
+                    pipeline_id: self.pipeline_id, table_ord: self.table_ord, epoch_id,
+                    preserve_row_meta: self.preserve_row_meta, in_schema: in_schema.as_ref(),
+                    in_mask, in_key_only, clean_ref: clean_ref.as_ref(),
+                    surviving_kinds: surviving_kinds.as_deref(),
+                    static_read_cols: &self.partial_mask_read_cols,
+                    fail_closed_cols: self.fail_closed_mask_cols.as_ref(),
+                };
+                let committed = self.runtime.drain_committed_with_weights();
+                let dlq = self.runtime.drain_aux_dlq_with_codes();
+                out.push_step_outputs(&meta_ctx, committed, dlq)?;
             }
         }
 
@@ -205,18 +223,14 @@ impl RingTransformStage {
         let sealed = self.runtime.sealed_ledgers().last().copied()
             .ok_or_else(|| ConnectorError::Protocol("ring missing sealed EpochIronLedger".into()))?;
         let mut ring_ledger = epoch_ledger_to_sync(&sealed);
-        if pre_dlq_rows > 0 {
-            ring_ledger.source_rows = ring_ledger.source_rows.saturating_add(pre_dlq_rows);
-            ring_ledger.aux_dlq_rows = ring_ledger.aux_dlq_rows.saturating_add(pre_dlq_rows);
+        if out.pre_dlq_rows > 0 {
+            ring_ledger.source_rows = ring_ledger.source_rows.saturating_add(out.pre_dlq_rows);
+            ring_ledger.aux_dlq_rows = ring_ledger.aux_dlq_rows.saturating_add(out.pre_dlq_rows);
         }
         ring_ledger.verify_conservation()?;
-        let committed_pairs = self.runtime.drain_committed_with_weights();
-        for (rb, codes) in self.runtime.drain_aux_dlq_with_codes() {
-            let n = rb.num_rows();
-            dlq_batches.push(rb);
-            dlq_codes.push(if codes.len() == n { codes } else { vec![DlqErrorCode::WasmTrap; n] });
-            dlq_columns.push(vec![None; n]);
-        }
+        let tail_committed = self.runtime.drain_committed_with_weights();
+        let tail_dlq = self.runtime.drain_aux_dlq_with_codes();
+        out.push_tail_outputs(self.pipeline_id, self.table_ord, epoch_id, eff_wm, tail_committed, tail_dlq)?;
 
         let staged_ring = if let Some(ref mut coord) = self.checkpoint_coord {
             Some(coord.stage_epoch(&mut self.runtime, barrier_epoch, Vec::new())?)
@@ -226,16 +240,10 @@ impl RingTransformStage {
             None
         };
 
-        let mut out_batches = Vec::with_capacity(committed_pairs.len());
-        for (rb, z_weights) in committed_pairs {
-            let env = FrameEnvelope::new_data(
-                self.pipeline_id, self.table_ord, 0, epoch_id, eff_wm, 1, rb.num_rows() as u32,
-            );
-            out_batches.push(ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, z_weights)?));
-        }
-
         Ok(TransformedEpoch {
-            batches: out_batches, ring_ledger, dlq_batches, dlq_codes, dlq_columns, staged_ring,
+            batches: out.out_batches, ring_ledger,
+            dlq_batches: out.dlq_batches, dlq_codes: out.dlq_codes,
+            dlq_columns: out.dlq_columns, staged_ring,
         })
     }
 }
@@ -341,21 +349,15 @@ impl BatchTransformStage for RingTransformStage {
         Ok(())
     }
 
-    fn stash_pending_w2_epoch(&mut self, staged: StagedRingEpoch) {
-        self.pending_w2_staged = Some(staged);
-    }
+    fn stash_pending_w2_epoch(&mut self, staged: StagedRingEpoch) { self.pending_w2_staged = Some(staged); }
 
     fn publish_pending_w2_epoch(&mut self) -> Result<(), ConnectorError> {
-        if let Some(staged) = self.pending_w2_staged.take() {
-            self.publish_staged_epoch(staged)?;
-        }
+        if let Some(staged) = self.pending_w2_staged.take() { self.publish_staged_epoch(staged)?; }
         Ok(())
     }
 
     fn commit_side_effects(&mut self) -> Result<(), ConnectorError> {
-        if let Some(ref mut enricher) = self.pre_enricher {
-            let _ = enricher.flush_cache()?;
-        }
+        if let Some(ref mut enricher) = self.pre_enricher { let _ = enricher.flush_cache()?; }
         Ok(())
     }
 

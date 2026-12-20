@@ -297,10 +297,12 @@ impl VoqCoordinator {
                         }
                     }
                     Some(StagedTxnEntry {
+                        prior_safe,
                         aborted_subxids,
                         buf: StagedTxnBuffer::InMemory { approx_bytes, items },
                         ..
                     }) => {
+                        let eff_prior = Self::cap_mark(commit_prior, &prior_safe);
                         self.total_staged_txn_bytes =
                             self.total_staged_txn_bytes.saturating_sub(approx_bytes);
                         let live_ops: Vec<StagedTxnOp> = items
@@ -309,27 +311,29 @@ impl VoqCoordinator {
                             .map(|it| it.op)
                             .collect();
                         if !self.pending_spilled_commits.is_empty() {
-                            self.enqueue_pending_commit_ops(commit_prior, commit_cur, live_ops, false)?;
+                            self.enqueue_pending_commit_ops(eff_prior, commit_cur, live_ops, false)?;
                         } else {
                             for (idx, op) in live_ops.into_iter().enumerate() {
                                 let sub = commit_cur
                                     .with_sub_seq(u32::try_from(idx + 1).unwrap_or(u32::MAX));
-                                self.dispatch_committed_op(op, commit_prior.clone(), sub)?;
+                                self.dispatch_committed_op(op, eff_prior.clone(), sub)?;
                             }
                             self.advance_safe_mark(&commit_cur);
                         }
                     }
                     Some(StagedTxnEntry {
+                        prior_safe,
                         aborted_subxids,
                         buf: StagedTxnBuffer::Spilled { spill_id, count },
                         ..
                     }) => {
+                        let eff_prior = Self::cap_mark(commit_prior, &prior_safe);
                         self.pending_spilled_commits.push_back(PendingSpilledCommit {
                             spill_id,
                             total_ops: count,
                             next_seq: 0,
                             commit_cursor: commit_cur,
-                            commit_prior,
+                            commit_prior: eff_prior,
                             is_autocommit: false,
                             aborted_subxids,
                         });

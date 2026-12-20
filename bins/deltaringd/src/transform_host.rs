@@ -1,6 +1,7 @@
 //! Connector & Transform Stage Factory (`DefaultJobHost`) bridging `deltaring-connector`,
 //! `deltaring-connectors`, `deltaring-plan`, `deltaring-wasm`, and `deltaring-ring`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -255,6 +256,7 @@ impl JobConnectorHost for DefaultJobHost {
         let mut wasm_engine: Option<Arc<WasmRuntimeEngine>> = None;
         let mut is_stateful = false;
         let mut fail_closed_mask_cols = None;
+        let mut privacy_read_cols: BTreeSet<String> = BTreeSet::new();
 
         if let Some(ref topo) = topo_opt {
             is_stateful = topology_is_stateful(topo);
@@ -276,9 +278,10 @@ impl JobConnectorHost for DefaultJobHost {
             }
         }
         if let Some(ref priv_cfg) = tx.privacy {
-            if let Some((cart, fc_handle)) = build_privacy_cartridge_for_table(priv_cfg, &table.id)? {
+            if let Some((cart, fc_handle, rule_cols)) = build_privacy_cartridge_for_table(priv_cfg, &table.id)? {
                 operators.push(cart);
                 fail_closed_mask_cols = Some(fc_handle);
+                privacy_read_cols.extend(rule_cols);
             }
         }
         if operators.is_empty() && pre_enricher.is_none() {
@@ -318,6 +321,9 @@ impl JobConnectorHost for DefaultJobHost {
         }
         if let Some(fc) = fail_closed_mask_cols {
             stage = stage.with_fail_closed_mask_cols(fc);
+        }
+        if !is_stateful && topo_opt.is_none() && !standalone_wasm {
+            stage = stage.with_partial_mask_passthrough(privacy_read_cols);
         }
         if let (Some(wcfg), Some(eng)) = (tx.wasm.as_ref().filter(|_| is_primary), wasm_engine) {
             if !handles.is_empty() {

@@ -257,6 +257,11 @@ pub(crate) fn encode_spilled_voq_item(
     Ok(out)
 }
 
+pub(crate) fn decode_spilled_voq_prior(raw: &[u8]) -> Result<PriorSafeMark, ConnectorError> {
+    let Some((_, rest)) = raw.split_first() else { return Err(ConnectorError::Protocol("empty spilled VOQ item".into())); };
+    read_opt_prior_mark(rest, &mut 0)
+}
+
 pub(crate) fn decode_spilled_voq_item(
     raw: &[u8],
 ) -> Result<(PriorSafeMark, SpilledVoqPayload), ConnectorError> {

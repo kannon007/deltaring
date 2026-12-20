@@ -141,7 +141,8 @@ fn reload_table_filter(
                 )));
             }
             start_background_table_backfill(
-                current, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), false, transform,
+                current, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(),
+                false, caps.emits_full_before_image, transform,
             )?;
         } else {
             cdc.register_table_schema(tspec)?;
@@ -156,7 +157,9 @@ fn reload_table_filter(
             };
             let sink = host.open_table_sink(&current.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
             driver.register_table_sink_with_transform(tspec.clone(), sink, write_mode.clone(), transform)?;
-            maybe_attach_driver_fingerprint(current, driver, fjall, &eff_spec, &target_tbl, ord)?;
+            maybe_attach_driver_fingerprint(
+                current, driver, fjall, &eff_spec, &target_tbl, ord, caps.emits_full_before_image,
+            )?;
         }
     }
     Ok(())
@@ -168,7 +171,7 @@ pub(crate) fn start_background_table_backfill(
     spec: &JobSpec, tspec: &TableSpec, host: &mut dyn JobConnectorHost, cdc: &mut dyn MultiplexedCdcStream,
     driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>, bg_backfill: &mut BackgroundBackfillManager,
     fjall: &Arc<dyn StateStore>, write_mode: WriteMode, is_recovery: bool,
-    mut transform: Option<Box<dyn BatchTransformStage>>,
+    emits_full_before_image: bool, mut transform: Option<Box<dyn BatchTransformStage>>,
 ) -> Result<(), ConnectorError> {
     let pipeline_id = spec.resolved_pipeline_id();
     let fence = cdc.fence_cursor()?;
@@ -204,7 +207,9 @@ pub(crate) fn start_background_table_backfill(
         if driver.quarantined_table_ids().contains(&tspec.id) {
             return Ok(());
         }
-        maybe_attach_driver_fingerprint(spec, driver, fjall, &eff_spec, &target_tbl, ord)?;
+        maybe_attach_driver_fingerprint(
+            spec, driver, fjall, &eff_spec, &target_tbl, ord, emits_full_before_image,
+        )?;
     }
     driver.begin_table_backfill(&tspec.id, low_fence.clone())?;
 
@@ -334,7 +339,9 @@ pub(crate) fn handle_online_recover_requests(
                 Err(e) => { status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets)); continue; }
             }
         } else { None };
-        if let Err(e) = start_background_table_backfill(spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, transform) {
+        if let Err(e) = start_background_table_backfill(
+            spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, false, transform,
+        ) {
             status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets));
         }
     }

@@ -30,6 +30,7 @@ pub mod resource_guard;
 mod retry;
 mod ring_stage;
 mod ring_stage_api;
+mod ring_stage_meta;
 mod scoped_ckpt_store;
 mod shadow_diff;
 mod shadow_fork;

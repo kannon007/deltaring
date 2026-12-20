@@ -45,6 +45,8 @@ pub(super) struct PgTrackedTable {
     pub(super) staged_toast: BTreeMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
     pub(super) staged_toast_bytes: usize,
     pub(super) pk_row_conv: Option<(Vec<usize>, RowConverter)>,
+    pub(super) pending_schema_spec: Option<TableSpec>,
+    pub(super) pending_schema_emitted: BTreeMap<u64, Option<u64>>,
 }
 
 pub(super) fn build_pk_row_conv(spec: &TableSpec) -> Option<(Vec<usize>, RowConverter)> {
@@ -68,6 +70,7 @@ impl PgTrackedTable {
             spec, dlq_schema, table_ord: ord, rel_id: None, active_rel: None,
             toast_cache: BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES),
             staged_toast: BTreeMap::new(), staged_toast_bytes: 0, pk_row_conv,
+            pending_schema_spec: None, pending_schema_emitted: BTreeMap::new(),
         }
     }
 
@@ -106,6 +109,9 @@ impl PgTrackedTable {
     }
 
     pub(super) fn apply_commit(&mut self, xid: u64) {
+        if self.pending_schema_emitted.contains_key(&xid) {
+            self.clear_pending_schema();
+        }
         if let Some(ops) = self.staged_toast.remove(&xid) {
             for (_, op) in ops {
                 self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(staged_toast_op_bytes(&op));
@@ -119,6 +125,7 @@ impl PgTrackedTable {
     }
 
     pub(super) fn abort_xid(&mut self, xid: u64) {
+        self.pending_schema_emitted.remove(&xid);
         if let Some(ops) = self.staged_toast.remove(&xid) {
             for (_, op) in ops {
                 self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(staged_toast_op_bytes(&op));
@@ -127,6 +134,9 @@ impl PgTrackedTable {
     }
 
     pub(super) fn abort_subxid(&mut self, xid: u64, subxid: u64) {
+        if self.pending_schema_emitted.get(&xid) == Some(&Some(subxid)) {
+            self.pending_schema_emitted.remove(&xid);
+        }
         if let Some(ops) = self.staged_toast.get_mut(&xid) {
             let mut freed = 0usize;
             ops.retain(|(sx, op)| {
@@ -169,10 +179,16 @@ pub(super) struct RelationRoutingCtx<'a> {
     pub(super) binary_active: bool,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum RelationOutcome {
+    Handled,
+    NeedsTextDowngrade,
+}
+
 pub(super) fn handle_relation(
-    ctx: &mut RelationRoutingCtx<'_>, current_xid: Option<u64>,
+    ctx: &mut RelationRoutingCtx<'_>, current_xid: Option<u64>, current_subxid: Option<u64>,
     queued: &mut VecDeque<CdcEvent>, rel: PgRelation, cur: OpaqueCursor,
-) -> Result<(), ConnectorError> {
+) -> Result<RelationOutcome, ConnectorError> {
     let raw_key = (rel.namespace.clone(), rel.name.clone());
     let (target_key, is_child) = if ctx.tables.contains_key(&raw_key) {
         (raw_key, false)
@@ -184,10 +200,10 @@ pub(super) fn handle_relation(
         };
         match resolved {
             Some(root_key) if ctx.tables.contains_key(&root_key) => (root_key, true),
-            _ => return Ok(()),
+            _ => return Ok(RelationOutcome::Handled),
         }
     } else {
-        return Ok(());
+        return Ok(RelationOutcome::Handled);
     };
 
     let is_reemission = ctx.rel_meta.contains_key(&rel.rel_id);
@@ -197,10 +213,7 @@ pub(super) fn handle_relation(
         let norm_rel = if is_child { normalize_child_relation_to_parent(&rel, &parent_cols) } else { rel.clone() };
         let new_schema = norm_rel.to_arrow_schema().map_err(pg_err)?;
         if ctx.binary_active && !schema_supports_binary_wal(&new_schema) {
-            return Err(ConnectorError::Transport(format!(
-                "PostgreSQL relation '{}.{}' requires text-mode WAL reconnect (non-standard binary OID)",
-                target_key.0, target_key.1
-            )));
+            return Ok(RelationOutcome::NeedsTextDowngrade);
         }
         let same_cols = schemas_same_columns(&entry.spec.schema, &new_schema);
         let check_pk = should_query_pg_pk(
@@ -230,7 +243,10 @@ pub(super) fn handle_relation(
             entry.rel_id = Some(normalized_rel.rel_id);
             entry.active_rel = Some(normalized_rel);
         }
-        return Ok(());
+        if let Some(ev) = entry.take_pending_schema_event(current_xid, current_subxid, cur) {
+            queued.push_back(ev);
+        }
+        return Ok(RelationOutcome::Handled);
     }
     let new_spec = TableSpec::new(entry.spec.id.clone(), new_schema, new_pks);
     let pk_key_changed = new_spec.pk_columns != entry.spec.pk_columns
@@ -252,8 +268,9 @@ pub(super) fn handle_relation(
     entry.set_spec(new_spec.clone());
     entry.rel_id = Some(normalized_rel.rel_id);
     entry.active_rel = Some(normalized_rel);
+    entry.record_pending_schema(new_spec.clone(), current_xid, current_subxid);
     queued.push_back(CdcEvent::SchemaChanged { xid: current_xid, table: new_spec.id.clone(), new_spec, cursor: cur });
-    Ok(())
+    Ok(RelationOutcome::Handled)
 }
 
 fn align_tuple<'a>(

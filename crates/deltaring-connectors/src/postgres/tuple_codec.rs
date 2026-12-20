@@ -74,12 +74,14 @@ pub(crate) fn decode_tuple_to_row(
             TupleField::Text(b) => resolved.push(CachedCol::Text(b.to_vec())),
             TupleField::Binary(b) => resolved.push(CachedCol::Binary(b.to_vec())),
             TupleField::UnchangedToast => {
-                let prev = fallback_old.and_then(|fb| fb.get(i)).cloned().ok_or_else(|| {
-                    PgWalError::UnresolvedToastColumn {
+                let prev = fallback_old
+                    .and_then(|fb| fb.get(i))
+                    .filter(|c| !matches!(c, CachedCol::Unknown))
+                    .cloned()
+                    .ok_or_else(|| PgWalError::UnresolvedToastColumn {
                         relation: rel.name.clone(),
                         column: rel.columns[i].name.clone(),
-                    }
-                })?;
+                    })?;
                 resolved.push(prev);
             }
         }
@@ -171,6 +173,7 @@ pub(crate) fn decode_cached_cols_to_row(
 }
 
 fn decode_via<T, A: Array + 'static>(
+    field_name: &str,
     raw: &CachedCol,
     make: impl Fn(Option<T>) -> Result<A, PgWalError>,
     parse_txt: impl Fn(&str) -> Option<T>,
@@ -178,6 +181,10 @@ fn decode_via<T, A: Array + 'static>(
 ) -> Result<(ArrayRef, bool), PgWalError> {
     match raw {
         CachedCol::Null => Ok((Arc::new(make(None)?), false)),
+        CachedCol::Unknown => Err(PgWalError::UnresolvedToastColumn {
+            relation: String::new(),
+            column: field_name.to_string(),
+        }),
         CachedCol::Text(b) => match std::str::from_utf8(b).ok().and_then(parse_txt) {
             Some(v) => Ok((Arc::new(make(Some(v))?), false)),
             None => Ok((Arc::new(make(None)?), true)),
@@ -190,20 +197,29 @@ fn decode_via<T, A: Array + 'static>(
 }
 
 fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool), PgWalError> {
+    if matches!(raw, CachedCol::Unknown) {
+        return Err(PgWalError::UnresolvedToastColumn {
+            relation: String::new(),
+            column: field.name().clone(),
+        });
+    }
     match field.data_type() {
         DataType::Boolean => decode_via(
+            field.name(),
             raw,
             |v| Ok(BooleanArray::from(vec![v])),
             |s| match s { "t" | "true" | "1" => Some(true), "f" | "false" | "0" => Some(false), _ => None },
             |b| (b.len() == 1).then(|| b[0] != 0),
         ),
         DataType::Int16 => decode_via(
+            field.name(),
             raw,
             |v| Ok(Int16Array::from(vec![v])),
             |s| s.parse::<i16>().ok(),
             |b| b.try_into().ok().map(i16::from_be_bytes),
         ),
         DataType::Int32 => decode_via(
+            field.name(),
             raw,
             |v| Ok(Int32Array::from(vec![v])),
             |s| s.parse::<i32>().ok(),
@@ -212,6 +228,7 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
         DataType::Int64 => {
             let is_oid = field.metadata().get(PG_OID_META_KEY).is_some_and(|v| v == "26");
             decode_via(
+                field.name(),
                 raw,
                 |v| Ok(Int64Array::from(vec![v])),
                 |s| s.parse::<i64>().ok(),
@@ -225,24 +242,28 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
             )
         }
         DataType::Float32 => decode_via(
+            field.name(),
             raw,
             |v| Ok(Float32Array::from(vec![v])),
             |s| s.parse::<f32>().ok().filter(|v| v.is_finite()),
             |b| b.try_into().ok().map(f32::from_be_bytes).filter(|v| v.is_finite()),
         ),
         DataType::Float64 => decode_via(
+            field.name(),
             raw,
             |v| Ok(Float64Array::from(vec![v])),
             |s| s.parse::<f64>().ok().filter(|v| v.is_finite()),
             |b| b.try_into().ok().map(f64::from_be_bytes).filter(|v| v.is_finite()),
         ),
         DataType::Decimal128(p, s) => decode_via(
+            field.name(),
             raw,
             |v| Ok(Decimal128Array::from(vec![v]).with_precision_and_scale(*p, *s)?),
             |t| parse_pg_decimal128(t, *p, *s),
             |b| parse_pg_binary_numeric(b, *s, *p),
         ),
         DataType::Date32 => decode_via(
+            field.name(),
             raw,
             |v| Ok(Date32Array::from(vec![v])),
             parse_pg_date,
@@ -253,6 +274,7 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
             },
         ),
         DataType::Time64(TimeUnit::Microsecond) => decode_via(
+            field.name(),
             raw,
             |v| Ok(Time64MicrosecondArray::from(vec![v])),
             parse_pg_time_us,
@@ -262,6 +284,7 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
             },
         ),
         DataType::Timestamp(TimeUnit::Microsecond, tz) => decode_via(
+            field.name(),
             raw,
             |v| Ok(TimestampMicrosecondArray::from(vec![v]).with_timezone_opt(tz.clone())),
             |t| if tz.is_some() { parse_pg_timestamptz_us(t) } else { parse_pg_timestamp_us(t) },
@@ -273,6 +296,7 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
         ),
         DataType::Utf8View => match raw {
             CachedCol::Null => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), false)),
+            CachedCol::Unknown => unreachable!("handled above"),
             CachedCol::Text(b) => match std::str::from_utf8(b) {
                 Ok(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s)])), false)),
                 Err(_) => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
@@ -293,6 +317,7 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
         },
         DataType::BinaryView => match raw {
             CachedCol::Null => Ok((Arc::new(BinaryViewArray::from(vec![None::<&[u8]>])), false)),
+            CachedCol::Unknown => unreachable!("handled above"),
             CachedCol::Binary(b) => Ok((Arc::new(BinaryViewArray::from(vec![Some(b.as_slice())])), false)),
             CachedCol::Text(b) => match parse_pg_bytea(b) {
                 Some(bytes) => Ok((Arc::new(BinaryViewArray::from(vec![Some(bytes.as_slice())])), false)),

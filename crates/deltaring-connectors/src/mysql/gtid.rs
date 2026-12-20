@@ -261,6 +261,16 @@ impl MariaDbGtidEvent {
     pub fn is_standalone(self) -> bool {
         (self.flags & 0x01) != 0
     }
+
+    /// `FL_PREPARED_XA (0x40)` indicates a MariaDB XA PREPARE group (`XA START ... XA_PREPARE_LOG_EVENT`).
+    pub fn is_prepared_xa(self) -> bool {
+        (self.flags & 0x40) != 0
+    }
+
+    /// `FL_COMPLETED_XA (0x80)` indicates a MariaDB XA completion group (`XA COMMIT` / `XA ROLLBACK`).
+    pub fn is_completed_xa(self) -> bool {
+        (self.flags & 0x80) != 0
+    }
 }
 
 /// Decodes MariaDB `GTID_EVENT (0xA2)`: `seq_no: u64 LE`, `domain_id: u32 LE`, `flags: u8`.

@@ -27,7 +27,10 @@ pub use crate::runner::fingerprint_check::{
     decode_fingerprint_file, decode_key_delta, decode_key_delta_framed, encode_fingerprint_file,
     encode_key_delta, encode_key_delta_framed, LoadedFingerprintFile, FP_MAGIC, KD_MAGIC,
 };
-use crate::runner::fingerprint_check::{stateless_epoch_requires_invalidation, StageEpochOutcome};
+use crate::runner::fingerprint_check::{
+    observe_keyed_zset_ordered, stateless_epoch_requires_invalidation, KeyedFingerprintDispatch,
+    StageEpochOutcome,
+};
 use crate::runner::reconcile_fp_sync::{
     invalidate_table_fingerprint_state, purge_table_fingerprint_keys,
 };
@@ -245,8 +248,17 @@ impl TableFingerprintSession {
         &mut self, epoch_id: u64, upserts: &[&RecordBatch], deletes: &[&RecordBatch],
         zset_fallback: &[&DeltaBatch], running_checksums: &mut BTreeMap<String, i128>,
     ) -> Result<(), ConnectorError> {
+        let dispatch = if self.key_tracked {
+            if !upserts.is_empty() || !deletes.is_empty() {
+                KeyedFingerprintDispatch::CompactedOps
+            } else {
+                KeyedFingerprintDispatch::OrderedOpStream
+            }
+        } else {
+            KeyedFingerprintDispatch::StatelessFallback
+        };
         let outcome = self.stage_epoch_upsert_delete_checked(
-            epoch_id, upserts, deletes, zset_fallback, &[], running_checksums, false,
+            epoch_id, upserts, deletes, zset_fallback, &[], running_checksums, false, dispatch,
         )?;
         if outcome.invalidate_session {
             self.invalidate_and_disable()?;
@@ -264,6 +276,7 @@ impl TableFingerprintSession {
         row_kinds: &[Option<&[u8]>],
         running_checksums: &mut BTreeMap<String, i128>,
         force_stateless_invalidate: bool,
+        dispatch: KeyedFingerprintDispatch,
     ) -> Result<StageEpochOutcome, ConnectorError> {
         if !self.enabled { return Ok(StageEpochOutcome::default()); }
         let mut proj_zsets = Vec::with_capacity(zset_fallback.len());
@@ -272,31 +285,42 @@ impl TableFingerprintSession {
         }
         let is_overwrite = self.tracker.is_pending_overwrite();
         let had_prior_buckets = self.has_prior_rows();
-        let has_keyed_ops = !upserts.is_empty() || !deletes.is_empty();
         let prior_checksums_missing = (!is_overwrite && self.committed_checksums_invalidated)
             || (had_prior_buckets && running_checksums.is_empty());
 
         let mut invalidate_checksums = prior_checksums_missing;
-        if self.key_tracked && has_keyed_ops {
-            let exact = self.tracker.check_keyed_zsets_exact(&proj_zsets, true)?;
-            if !exact { invalidate_checksums = true; }
-            for b in deletes { self.tracker.observe_keyed_delete(b)?; }
-            for b in upserts {
-                let proj = project_batch_to_canon_schema(b, &self.canon_spec.schema)?;
-                self.tracker.observe_keyed_upsert(&proj)?;
+        match dispatch {
+            KeyedFingerprintDispatch::CompactedOps if self.key_tracked => {
+                let has_keyed_ops = !upserts.is_empty() || !deletes.is_empty();
+                let exact = self.tracker.check_keyed_zsets_exact(&proj_zsets, has_keyed_ops)?;
+                if !exact { invalidate_checksums = true; }
+                for b in deletes { self.tracker.observe_keyed_delete(b)?; }
+                for b in upserts {
+                    let proj = project_batch_to_canon_schema(b, &self.canon_spec.schema)?;
+                    self.tracker.observe_keyed_upsert(&proj)?;
+                }
             }
-        } else {
-            let has_valid_rows = proj_zsets.iter().any(|qb| qb.num_rows() > qb.dlq_count());
-            if has_valid_rows
-                && stateless_epoch_requires_invalidation(
-                    &proj_zsets, row_kinds, &self.canon_spec,
-                    self.emits_full_before_image, force_stateless_invalidate,
-                )
-            {
-                running_checksums.clear();
-                return Ok(StageEpochOutcome { invalidate_checksums: true, invalidate_session: true });
+            KeyedFingerprintDispatch::OrderedOpStream if self.key_tracked => {
+                let has_valid_rows = proj_zsets.iter().any(|qb| qb.num_rows() > qb.dlq_count());
+                let exact = self.tracker.check_keyed_zsets_exact(&proj_zsets, has_valid_rows)?;
+                if !exact { invalidate_checksums = true; }
+                for qb in &proj_zsets {
+                    observe_keyed_zset_ordered(&mut self.tracker, qb)?;
+                }
             }
-            for qb in &proj_zsets { self.tracker.observe_zset_batch(qb)?; }
+            _ => {
+                let has_valid_rows = proj_zsets.iter().any(|qb| qb.num_rows() > qb.dlq_count());
+                if has_valid_rows
+                    && stateless_epoch_requires_invalidation(
+                        &proj_zsets, row_kinds, &self.canon_spec,
+                        self.emits_full_before_image, force_stateless_invalidate,
+                    )
+                {
+                    running_checksums.clear();
+                    return Ok(StageEpochOutcome { invalidate_checksums: true, invalidate_session: true });
+                }
+                for qb in &proj_zsets { self.tracker.observe_zset_batch(qb)?; }
+            }
         }
         if invalidate_checksums {
             running_checksums.clear();

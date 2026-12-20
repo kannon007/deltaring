@@ -393,7 +393,7 @@ impl PgWalDbLogBridge {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Array, Decimal128Array, StringViewArray};
+    use arrow_array::{Array, StringViewArray};
 
     use super::*;
     use deltaring_connector::dblog::{DbLogConfig, DbLogCursor};
@@ -472,19 +472,21 @@ mod tests {
         let bodies = last.payload.column_by_name("body").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
         assert_eq!(bodies.value(bodies.len() - 1), "new_toast");
 
-        // DDL altering NUMERIC(10,2) -> NUMERIC(12,4) (same OID 1700, diff atttypmod) clears cached amt!
+        // DDL altering NUMERIC(10,2) -> NUMERIC(12,4) (same OID 1700, diff atttypmod) marks cached amt Unknown -> fail-closed!
         let mut rel_v2 = rel.clone();
         rel_v2.columns[2].atttypmod = pack_typmod(12, 4);
         let ddl = bridge.on_pgoutput(PgOutputMessage::Relation(rel_v2)).unwrap();
         assert_eq!(ddl.len(), 1);
         bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 400, commit_ts_us: 40, xid: 4 }).unwrap();
-        bridge.on_pgoutput(PgOutputMessage::Update {
+        let err = bridge.on_pgoutput(PgOutputMessage::Update {
             rel_id: 100, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"2"), TupleField::UnchangedToast, TupleField::UnchangedToast],
-        }).unwrap();
-        let post_ddl = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 400, end_lsn: 420, commit_ts_us: 40 }).unwrap();
-        let dec = post_ddl[0].payload.column_by_name("amt").unwrap().as_any().downcast_ref::<Decimal128Array>().unwrap();
-        assert!(dec.is_null(0), "changed atttypmod must remap cached col to Null, not leak old precision/scale");
+        }).unwrap_err();
+        assert!(
+            matches!(err, PgWalError::UnresolvedToastColumn { ref column, .. } if column == "amt"),
+            "incompatible atttypmod remap must fail closed with UnresolvedToastColumn, got {err:?}"
+        );
+        bridge.on_abort(4).unwrap();
     }
 
     #[test]
@@ -577,5 +579,77 @@ mod tests {
         assert_eq!(out[0].dlq_count(), 0);
         let vs = out[0].payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
         assert_eq!(vs.value(0), "{\"k\":1}", "bridge must strip JSONB 0x01 header after OID evolution");
+    }
+
+    #[test]
+    fn toast_remap_preserves_varchar_widenings_and_fails_closed_on_incompatible_type() {
+        let rel_v1 = PgRelation {
+            rel_id: 400, namespace: "public".into(), name: "docs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "flag".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 1043, atttypmod: 10_004 }, // VARCHAR(10000)
+            ],
+        };
+        let mut bridge = make_bridge(&rel_v1);
+        let big_body = "A".repeat(5000);
+
+        // Insert row 1 (TOASTed 5000-byte body) and row 2 (genuine SQL NULL body)
+        bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 100, commit_ts_us: 10, xid: 1 }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Insert {
+            rel_id: 400,
+            tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"0"), TupleField::Text(big_body.as_bytes())],
+        }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Insert {
+            rel_id: 400,
+            tuple: vec![TupleField::Text(b"2"), TupleField::Text(b"0"), TupleField::Null],
+        }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 100, end_lsn: 110, commit_ts_us: 10 }).unwrap();
+
+        // 1) Metadata-only widening VARCHAR(10000) -> VARCHAR(20000): UnchangedToast MUST preserve cached bytes & SQL NULL!
+        let mut rel_v2 = rel_v1.clone();
+        rel_v2.columns[2].atttypmod = 20_004;
+        assert_eq!(bridge.on_pgoutput(PgOutputMessage::Relation(rel_v2.clone())).unwrap().len(), 1);
+        bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 200, commit_ts_us: 20, xid: 2 }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Update {
+            rel_id: 400, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"1"), TupleField::UnchangedToast],
+        }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Update {
+            rel_id: 400, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"2"), TupleField::Text(b"1"), TupleField::UnchangedToast],
+        }).unwrap();
+        let f2 = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 200, end_lsn: 210, commit_ts_us: 20 }).unwrap();
+        let bodies2 = f2[0].payload.column_by_name("body").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(bodies2.value(0), big_body, "VARCHAR(10000)->VARCHAR(20000) must preserve TOAST bytes");
+        assert!(bodies2.is_null(1), "genuine SQL NULL must remain NULL across widening");
+
+        // 2) Metadata-only widening VARCHAR(20000) -> TEXT (OID 25): UnchangedToast MUST still preserve cached bytes!
+        let mut rel_v3 = rel_v2;
+        rel_v3.columns[2].type_oid = 25;
+        rel_v3.columns[2].atttypmod = -1;
+        assert_eq!(bridge.on_pgoutput(PgOutputMessage::Relation(rel_v3.clone())).unwrap().len(), 1);
+        bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 300, commit_ts_us: 30, xid: 3 }).unwrap();
+        bridge.on_pgoutput(PgOutputMessage::Update {
+            rel_id: 400, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"2"), TupleField::UnchangedToast],
+        }).unwrap();
+        let f3 = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 300, end_lsn: 310, commit_ts_us: 30 }).unwrap();
+        let bodies3 = f3[0].payload.column_by_name("body").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(bodies3.value(0), big_body, "VARCHAR->TEXT must preserve TOAST bytes");
+
+        // 3) Incompatible remap TEXT(25) -> JSONB(3802): UnchangedToast MUST fail closed with UnresolvedToastColumn (never silent NULL)!
+        let mut rel_v4 = rel_v3;
+        rel_v4.columns[2].type_oid = 3802;
+        assert_eq!(bridge.on_pgoutput(PgOutputMessage::Relation(rel_v4)).unwrap().len(), 1);
+        bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 400, commit_ts_us: 40, xid: 4 }).unwrap();
+        let err = bridge.on_pgoutput(PgOutputMessage::Update {
+            rel_id: 400, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"3"), TupleField::UnchangedToast],
+        }).unwrap_err();
+        assert!(
+            matches!(err, PgWalError::UnresolvedToastColumn { ref relation, ref column } if relation == "docs" && column == "body"),
+            "incompatible TEXT->JSONB remap must fail closed with UnresolvedToastColumn, got {err:?}"
+        );
     }
 }

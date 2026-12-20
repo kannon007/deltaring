@@ -125,7 +125,7 @@ fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool { tuple_may_trigge
 fn cached_may_trigger_toast(cols: &[CachedCol], schema: Option<&Schema>) -> bool {
     slice_may_toast(cols.iter().map(|c| match c {
         CachedCol::Text(b) | CachedCol::Binary(b) => Some(b.len()),
-        CachedCol::Null => None,
+        CachedCol::Null | CachedCol::Unknown => None,
     }), schema)
 }
 
@@ -140,7 +140,7 @@ fn materialize_cached_row(fields: &[TupleField<'_>], fallback: Option<&[CachedCo
         TupleField::Null => CachedCol::Null,
         TupleField::Text(b) => CachedCol::Text(b.to_vec()),
         TupleField::Binary(b) => CachedCol::Binary(b.to_vec()),
-        TupleField::UnchangedToast => fallback.and_then(|fb| fb.get(i)).cloned().unwrap_or(CachedCol::Null),
+        TupleField::UnchangedToast => fallback.and_then(|fb| fb.get(i)).cloned().unwrap_or(CachedCol::Unknown),
     }).collect()
 }
 
@@ -150,7 +150,8 @@ fn resolve_toast_fallback(
     let ncols = entry.spec.schema.fields().len();
     if fields.len() != ncols { return Ok(None); }
     let needs_cache = fields.iter().enumerate().any(|(i, f)| {
-        matches!(f, TupleField::UnchangedToast) && fallback_old.and_then(|fb| fb.get(i)).is_none()
+        matches!(f, TupleField::UnchangedToast)
+            && fallback_old.and_then(|fb| fb.get(i)).is_none_or(|c| matches!(c, CachedCol::Unknown))
     });
     if !needs_cache { return Ok(Some(None)); }
     let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback_old.and_then(|fb| fb.get(i))))? else {
@@ -161,10 +162,13 @@ fn resolve_toast_fallback(
     };
     if let Some(fb) = fallback_old.filter(|f| f.len() == ncols) {
         for (i, f) in fields.iter().enumerate() {
-            if matches!(f, TupleField::UnchangedToast) && !matches!(fb[i], CachedCol::Null) {
+            if matches!(f, TupleField::UnchangedToast) && !matches!(fb[i], CachedCol::Null | CachedCol::Unknown) {
                 cached[i] = fb[i].clone();
             }
         }
+    }
+    if fields.iter().enumerate().any(|(i, f)| matches!(f, TupleField::UnchangedToast) && matches!(cached[i], CachedCol::Unknown)) {
+        return Ok(None);
     }
     Ok(Some(Some(cached)))
 }

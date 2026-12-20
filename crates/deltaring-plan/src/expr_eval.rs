@@ -13,7 +13,7 @@ use arrow_array::{
 };
 use arrow_schema::DataType;
 use deltaring_core::dlq::merge_dlq_masks;
-use deltaring_core::{frame_flags, DlqErrorCode, LazyDlqBuilder, DeltaBatch};
+use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, LazyDlqBuilder, LogicalNullMask};
 
 use crate::error::PlanError;
 use crate::expr::{BinaryOp, DlqSafeExpr, LiteralValue};
@@ -121,12 +121,14 @@ fn eval_node(expr: &DlqSafeExpr, batch: &DeltaBatch) -> Result<EvalOut, PlanErro
         }
         DlqSafeExpr::IsNull(inner) => {
             let out = eval_node(inner, batch)?;
-            let arr: BooleanArray = (0..rows).map(|r| Some(out.array.is_null(r))).collect();
+            let nulls = LogicalNullMask::from_array(out.array.as_ref());
+            let arr: BooleanArray = (0..rows).map(|r| Some(nulls.is_null(r))).collect();
             Ok(EvalOut { array: Arc::new(arr), faults: out.faults })
         }
         DlqSafeExpr::IsNotNull(inner) => {
             let out = eval_node(inner, batch)?;
-            let arr: BooleanArray = (0..rows).map(|r| Some(out.array.is_valid(r))).collect();
+            let nulls = LogicalNullMask::from_array(out.array.as_ref());
+            let arr: BooleanArray = (0..rows).map(|r| Some(nulls.is_valid(r))).collect();
             Ok(EvalOut { array: Arc::new(arr), faults: out.faults })
         }
         DlqSafeExpr::Cast { expr: inner, target } => {

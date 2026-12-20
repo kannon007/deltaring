@@ -21,7 +21,7 @@ use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_sync::common::{
     build_dlq_mask, encode_key_rows, encode_optional_rows, has_null_in_cols, parse_strict_config,
-    resolve_column_indices,
+    prepare_null_masks, resolve_column_indices,
 };
 use crate::stdlib_sync::row_codec::{
     decode_emitted_rows, encode_full_rows, pack_row_blob, register_schema, unpack_row_blob,
@@ -269,6 +269,7 @@ impl OperatorCartridge for ScdType2Cartridge {
         let mut row_blob_col = state.take_blob_col(COL_ROW_BLOB);
         let mut out = ScdOutBuf::with_capacity(cur_schema_id, rows);
 
+        let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
         let loop_res: Result<(), CoreError> = (|| {
             for r in 0..rows {
                 let full_row = full_rows.row(r);
@@ -282,7 +283,7 @@ impl OperatorCartridge for ScdType2Cartridge {
                     out.push(cur_schema_id, full_bytes, ts, None, false, Some(code), batch.z_weight(r));
                     continue;
                 }
-                if has_null_in_cols(&batch.payload, &key_indices, r) {
+                if has_null_in_cols(&key_nulls, r) {
                     out.push(
                         cur_schema_id, full_bytes, ts, None, false,
                         Some(DlqErrorCode::ConstraintViolation), batch.z_weight(r),

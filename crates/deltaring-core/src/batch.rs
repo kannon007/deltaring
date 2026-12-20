@@ -13,6 +13,7 @@ use crate::dlq::{
 };
 use crate::envelope::{frame_flags, FrameEnvelope};
 use crate::error::CoreError;
+use crate::null_mask::LogicalNullMask;
 pub use crate::view_norm::{assert_view_invariant, normalize_schema_to_views, normalize_to_views};
 
 /// Unified zero-serialization micro-batch carrier flowing across the `DeltaRing` ring.
@@ -160,6 +161,7 @@ impl DeltaBatch {
             }
         })?;
 
+        let src_nulls = LogicalNullMask::from_array(src.as_ref());
         let mut dlq = LazyDlqBuilder::new(rows);
         let mut clean_vals: Option<Vec<f64>> = None;
         for row in 0..rows {
@@ -168,7 +170,7 @@ impl DeltaBatch {
             if is_null || !val.is_finite() {
                 if self.is_row_valid(row) {
                     let code = if is_null {
-                        if src.is_null(row) {
+                        if src_nulls.is_null(row) {
                             DlqErrorCode::ConstraintViolation
                         } else {
                             DlqErrorCode::CastOrNumericOverflow
@@ -206,12 +208,13 @@ impl DeltaBatch {
             }
         })?;
 
+        let src_nulls = LogicalNullMask::from_array(src.as_ref());
         let mut dlq = LazyDlqBuilder::new(rows);
         let mut clean_vals: Option<Vec<i64>> = None;
         for row in 0..rows {
             if i64_arr.is_null(row) {
                 if self.is_row_valid(row) {
-                    let code = if src.is_null(row) {
+                    let code = if src_nulls.is_null(row) {
                         DlqErrorCode::ConstraintViolation
                     } else {
                         DlqErrorCode::CastOrNumericOverflow
@@ -282,7 +285,7 @@ impl DeltaBatch {
         let new_field = Arc::new(Field::new(
             name,
             col.data_type().clone(),
-            nullable || col.null_count() > 0,
+            nullable || col.logical_null_count() > 0,
         ));
         if let Ok(existing_idx) = schema.index_of(name) {
             fields[existing_idx] = new_field;

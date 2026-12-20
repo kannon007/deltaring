@@ -12,7 +12,7 @@ use arrow_array::{
 use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::{
     civil_from_days as core_civil_from_days, days_from_civil as core_days_from_civil, DeltaBatch,
-    DlqErrorCode,
+    DlqErrorCode, LogicalNullMask,
 };
 use serde::{Deserialize, Serialize};
 
@@ -199,9 +199,10 @@ fn eval_datetime_fn(
     match func {
         ScalarFunc::ToDate => {
             if args.len() != 1 { return Err(PlanError::ExprEval("to_date expects 1 arg".into())); }
+            let n0 = LogicalNullMask::from_array(args[0].as_ref());
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
-                if args[0].is_null(r) { out.push(None); continue; }
+                if n0.is_null(r) { out.push(None); continue; }
                 let parsed = if let Some(s) = extract_str_opt(&args[0], r) {
                     parse_iso_date32(s)
                 } else {
@@ -216,9 +217,10 @@ fn eval_datetime_fn(
         }
         ScalarFunc::ToTimestamp => {
             if args.len() != 1 { return Err(PlanError::ExprEval("to_timestamp expects 1 arg".into())); }
+            let n0 = LogicalNullMask::from_array(args[0].as_ref());
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
-                if args[0].is_null(r) { out.push(None); continue; }
+                if n0.is_null(r) { out.push(None); continue; }
                 let parsed = if let Some(s) = extract_str_opt(&args[0], r) {
                     parse_iso_timestamp_us(s)
                 } else {
@@ -233,6 +235,7 @@ fn eval_datetime_fn(
         }
         ScalarFunc::DateTrunc => {
             if args.len() != 2 { return Err(PlanError::ExprEval("date_trunc expects (unit, ts)".into())); }
+            let (n0, n1) = (LogicalNullMask::from_array(args[0].as_ref()), LogicalNullMask::from_array(args[1].as_ref()));
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 match (extract_str_opt(&args[0], r), as_ts_us(&args[1], r)) {
@@ -252,7 +255,7 @@ fn eval_datetime_fn(
                             None => { faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
                         }
                     }
-                    _ if args[0].is_null(r) || args[1].is_null(r) => out.push(None),
+                    _ if n0.is_null(r) || n1.is_null(r) => out.push(None),
                     _ => { faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
                 }
             }
@@ -260,6 +263,7 @@ fn eval_datetime_fn(
         }
         ScalarFunc::DatePart => {
             if args.len() != 2 { return Err(PlanError::ExprEval("date_part expects (unit, ts)".into())); }
+            let (n0, n1) = (LogicalNullMask::from_array(args[0].as_ref()), LogicalNullMask::from_array(args[1].as_ref()));
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 match (extract_str_opt(&args[0], r), as_ts_us(&args[1], r)) {
@@ -280,7 +284,7 @@ fn eval_datetime_fn(
                             None => { faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
                         }
                     }
-                    _ if args[0].is_null(r) || args[1].is_null(r) => out.push(None),
+                    _ if n0.is_null(r) || n1.is_null(r) => out.push(None),
                     _ => { faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
                 }
             }
@@ -288,6 +292,11 @@ fn eval_datetime_fn(
         }
         ScalarFunc::DateAdd => {
             if args.len() != 3 { return Err(PlanError::ExprEval("date_add expects (unit, amount, ts)".into())); }
+            let (n0, n1, n2) = (
+                LogicalNullMask::from_array(args[0].as_ref()),
+                LogicalNullMask::from_array(args[1].as_ref()),
+                LogicalNullMask::from_array(args[2].as_ref()),
+            );
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 match (extract_str_opt(&args[0], r), as_i64_opt(&args[1], r), as_ts_us(&args[2], r)) {
@@ -306,7 +315,7 @@ fn eval_datetime_fn(
                             None => { faults.record(batch, r, DlqErrorCode::CastOrNumericOverflow); out.push(None); }
                         }
                     }
-                    _ if args.iter().any(|a| a.is_null(r)) => out.push(None),
+                    _ if n0.is_null(r) || n1.is_null(r) || n2.is_null(r) => out.push(None),
                     _ => { faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
                 }
             }
@@ -314,6 +323,11 @@ fn eval_datetime_fn(
         }
         ScalarFunc::DateDiff => {
             if args.len() != 3 { return Err(PlanError::ExprEval("date_diff expects (unit, ts_start, ts_end)".into())); }
+            let (n0, n1, n2) = (
+                LogicalNullMask::from_array(args[0].as_ref()),
+                LogicalNullMask::from_array(args[1].as_ref()),
+                LogicalNullMask::from_array(args[2].as_ref()),
+            );
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
                 match (extract_str_opt(&args[0], r), as_ts_us(&args[1], r), as_ts_us(&args[2], r)) {
@@ -332,7 +346,7 @@ fn eval_datetime_fn(
                             None => { faults.record(batch, r, DlqErrorCode::CastOrNumericOverflow); out.push(None); }
                         }
                     }
-                    _ if args.iter().any(|a| a.is_null(r)) => out.push(None),
+                    _ if n0.is_null(r) || n1.is_null(r) || n2.is_null(r) => out.push(None),
                     _ => { faults.record(batch, r, DlqErrorCode::ParseError); out.push(None); }
                 }
             }

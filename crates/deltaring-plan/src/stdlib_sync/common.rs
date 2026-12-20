@@ -7,7 +7,7 @@ use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, ScalarBuffer};
 use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::Schema;
 use arrow_select::filter::filter_record_batch;
-use deltaring_core::{CoreError, DlqEntry, DeltaBatch};
+use deltaring_core::{CoreError, DeltaBatch, DlqEntry, LogicalNullMask};
 use serde::Deserialize;
 
 use crate::error::PlanError;
@@ -136,10 +136,21 @@ pub(crate) fn encode_optional_rows(
     Ok(Some(encode_key_rows(batch, col_indices)?))
 }
 
-/// Returns `true` if any column in `col_indices` is NULL at `row`.
+/// Precomputes per-column logical NULL masks once outside row loops (`O(1)` per row check).
+pub(crate) fn prepare_null_masks<'a>(
+    batch: &'a RecordBatch,
+    col_indices: &[usize],
+) -> Vec<LogicalNullMask<'a>> {
+    col_indices
+        .iter()
+        .map(|&i| LogicalNullMask::from_array(batch.column(i).as_ref()))
+        .collect()
+}
+
+/// Returns `true` if any precomputed column mask is logically NULL at `row`.
 #[inline]
-pub(crate) fn has_null_in_cols(batch: &RecordBatch, col_indices: &[usize], row: usize) -> bool {
-    col_indices.iter().any(|&i| batch.column(i).is_null(row))
+pub(crate) fn has_null_in_cols(masks: &[LogicalNullMask<'_>], row: usize) -> bool {
+    masks.iter().any(|m| m.is_null(row))
 }
 
 /// Builds an optional 1-bit `BooleanBuffer` from per-row dirty flags (returns `None` if all clean).
@@ -152,4 +163,71 @@ pub(crate) fn build_dlq_mask(flags: &[bool]) -> Option<BooleanBuffer> {
         builder.append(b);
     }
     Some(builder.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, NullArray, RecordBatch, RunArray,
+        StringViewArray, UnionArray,
+    };
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::{DataType, Field, Schema, UnionFields, UnionMode};
+
+    use super::{has_null_in_cols, prepare_null_masks};
+
+    #[test]
+    fn has_null_in_cols_detects_null_array_ree_union_and_value_null_dictionary() {
+        let ree = RunArray::<Int32Type>::try_new(
+            &Int32Array::from(vec![1, 2, 3]),
+            &Int64Array::from(vec![Some(10), None, Some(30)]),
+        )
+        .unwrap();
+        let ufields: UnionFields = [
+            (0_i8, Arc::new(Field::new("i", DataType::Int32, true))),
+            (1_i8, Arc::new(Field::new("n", DataType::Null, true))),
+        ]
+        .into_iter()
+        .collect();
+        let u_sparse = UnionArray::try_new(
+            ufields.clone(),
+            ScalarBuffer::from(vec![0_i8, 1, 0]),
+            None,
+            vec![
+                Arc::new(Int32Array::from(vec![Some(1), Some(2), None])) as ArrayRef,
+                Arc::new(NullArray::new(3)) as ArrayRef,
+            ],
+        )
+        .unwrap();
+        let dict = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), Some(1), None]),
+            Arc::new(StringViewArray::from(vec![Some("ok"), None])),
+        )
+        .unwrap();
+        let rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("n", DataType::Null, true),
+                Field::new("r", ree.data_type().clone(), true),
+                Field::new("u", DataType::Union(ufields, UnionMode::Sparse), true),
+                Field::new("d", dict.data_type().clone(), true),
+            ])),
+            vec![Arc::new(NullArray::new(3)), Arc::new(ree), Arc::new(u_sparse), Arc::new(dict)],
+        )
+        .unwrap();
+
+        let m_null = prepare_null_masks(&rb, &[0]);
+        assert!((0..3).all(|r| has_null_in_cols(&m_null, r)));
+
+        let m_ree = prepare_null_masks(&rb, &[1]);
+        assert_eq!((0..3).map(|r| has_null_in_cols(&m_ree, r)).collect::<Vec<_>>(), vec![false, true, false]);
+
+        let m_union = prepare_null_masks(&rb, &[2]);
+        assert_eq!((0..3).map(|r| has_null_in_cols(&m_union, r)).collect::<Vec<_>>(), vec![false, true, true]);
+
+        let m_dict = prepare_null_masks(&rb, &[3]);
+        assert_eq!((0..3).map(|r| has_null_in_cols(&m_dict, r)).collect::<Vec<_>>(), vec![false, true, true]);
+    }
 }

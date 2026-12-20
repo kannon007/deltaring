@@ -115,7 +115,12 @@ pub(crate) fn decode_emitted_rows(
         let conv = converter_for_types(target_schema.fields().iter().map(|f| f.data_type().clone()))?;
         let parser = conv.parser();
         let parsed: Vec<_> = emitted.ranges.iter().map(|&(_, s, e)| parser.parse(&emitted.bytes[s..e])).collect();
-        let cols = conv.convert_rows(parsed)?;
+        let mut cols = conv.convert_rows(parsed)?;
+        for (col, tf) in cols.iter_mut().zip(target_schema.fields()) {
+            if col.data_type() != tf.data_type() {
+                *col = cast(col, tf.data_type())?;
+            }
+        }
         let opts = RecordBatchOptions::new().with_row_count(Some(emitted.len()));
         return Ok(RecordBatch::try_new_with_options(Arc::clone(target_schema), cols, &opts)?);
     }

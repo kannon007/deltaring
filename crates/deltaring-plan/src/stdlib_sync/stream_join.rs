@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_sync::common::{
-    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, resolve_column_indices,
+    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, prepare_null_masks,
+    resolve_column_indices,
 };
 use crate::stdlib_sync::row_codec::{encode_full_rows, register_schema};
 use crate::stdlib_sync::stream_join_cache::{
@@ -240,6 +241,11 @@ impl OperatorCartridge for StreamJoinCartridge {
         let enc_r_pks = right_pk_idx.as_ref().map(|i| encode_key_rows(&batch.payload, i)).transpose()?;
         let enc_r_vals = right_val_idx.as_ref().map(|i| encode_projected_rows(&batch.payload, i)).transpose()?;
         let full_rows = (unified || !frame_is_right).then(|| encode_full_rows(&batch.payload)).transpose()?;
+        let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
+        let (lpk_nulls, rpk_nulls) = (
+            left_pk_idx.as_deref().map(|i| prepare_null_masks(&batch.payload, i)),
+            right_pk_idx.as_deref().map(|i| prepare_null_masks(&batch.payload, i)),
+        );
 
         let (vnode, slot) = (state.vnode_id, state.slot_id);
         let store = state.ensure_mode_b();
@@ -281,12 +287,8 @@ impl OperatorCartridge for StreamJoinCartridge {
             } else {
                 frame_is_right
             };
-            let active_pks = if is_right {
-                right_pk_idx.as_deref().expect("right pks")
-            } else {
-                left_pk_idx.as_deref().expect("left pks")
-            };
-            if has_null_in_cols(&batch.payload, &key_indices, r) || has_null_in_cols(&batch.payload, active_pks, r) {
+            let active_pk_nulls = if is_right { rpk_nulls.as_deref().expect("right pks") } else { lpk_nulls.as_deref().expect("left pks") };
+            if has_null_in_cols(&key_nulls, r) || has_null_in_cols(active_pk_nulls, r) {
                 acc.push_dlq(DlqErrorCode::ConstraintViolation, dlq_left_opt, dlq_right_opt, batch.z_weight(r))?;
                 continue;
             }

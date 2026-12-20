@@ -22,7 +22,7 @@ use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_sync::common::{
     build_dlq_mask, encode_key_rows, encode_optional_rows, has_null_in_cols, parse_strict_config,
-    resolve_column_indices,
+    prepare_null_masks, resolve_column_indices,
 };
 use crate::stdlib_sync::pk_dedup_ttl::{
     ensure_pk_ttl_cache, evict_expired_pk_slots, extract_order_keys_i64, pk_dedup_state_signature,
@@ -214,6 +214,7 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
         let mut out_weights: Vec<i32> = Vec::with_capacity(rows);
         let cache_key = (state.vnode_id, state.slot_id);
 
+        let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
         let loop_res: Result<(), CoreError> = (|| {
             for r in 0..rows {
                 let full_row = full_rows.row(r);
@@ -226,7 +227,7 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                     continue;
                 }
                 let ord_val = order_keys.as_ref().map(|ks| ks[r]);
-                if has_null_in_cols(&batch.payload, &key_indices, r) || ord_val.is_some_and(|v| v.is_none()) {
+                if has_null_in_cols(&key_nulls, r) || ord_val.is_some_and(|v| v.is_none()) {
                     out_entries.push(DlqEntry { row_offset: emitted.len() as u32, code: DlqErrorCode::ConstraintViolation });
                     emitted.push(cur_schema_id, full_bytes); out_dlq.push(true); out_weights.push(batch.z_weight(r));
                     continue;

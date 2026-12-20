@@ -14,7 +14,7 @@ use arrow_array::{
 };
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, FieldRef, Fields, TimeUnit};
-use deltaring_core::{DeltaBatch, DlqErrorCode};
+use deltaring_core::{DeltaBatch, DlqErrorCode, LogicalNullMask};
 
 use crate::error::PlanError;
 use crate::expr_eval::FaultSet;
@@ -229,37 +229,44 @@ fn has_non_finite_at(arr: &ArrayRef, idx: usize) -> bool {
     false
 }
 
-fn detect_cast_fault_at(orig: &ArrayRef, oi: usize, casted: &ArrayRef, ci: usize) -> Option<DlqErrorCode> {
-    if orig.is_null(oi) { return None; }
-    if casted.is_null(ci) {
-        return Some(if is_non_finite_float_at(orig, oi) {
-            DlqErrorCode::NonFiniteFloat
-        } else {
-            DlqErrorCode::CastOrNumericOverflow
-        });
+struct NullTree<'a> { mask: LogicalNullMask<'a>, kids: Vec<Self> }
+impl<'a> NullTree<'a> {
+    fn from_array(arr: &'a ArrayRef) -> Self {
+        let mask = LogicalNullMask::from_array(arr.as_ref());
+        let kids = if let Some(la) = arr.as_any().downcast_ref::<ListArray>() { vec![Self::from_array(la.values())] }
+        else if let Some(la) = arr.as_any().downcast_ref::<LargeListArray>() { vec![Self::from_array(la.values())] }
+        else if let Some(la) = arr.as_any().downcast_ref::<FixedSizeListArray>() { vec![Self::from_array(la.values())] }
+        else if let Some(st) = arr.as_any().downcast_ref::<StructArray>() { st.columns().iter().map(Self::from_array).collect() }
+        else { Vec::new() };
+        Self { mask, kids }
     }
-    if let (Some((ov, os, oe)), Some((cv, cs, ce))) =
-        (list_slice_at(orig, oi), list_slice_at(casted, ci))
-    {
+}
+
+fn detect_cast_fault_at(
+    orig: &ArrayRef, ot: &NullTree<'_>, oi: usize,
+    casted: &ArrayRef, ct: &NullTree<'_>, ci: usize,
+) -> Option<DlqErrorCode> {
+    if ot.mask.is_null(oi) { return None; }
+    if ct.mask.is_null(ci) {
+        return Some(if is_non_finite_float_at(orig, oi) { DlqErrorCode::NonFiniteFloat } else { DlqErrorCode::CastOrNumericOverflow });
+    }
+    if let (Some((ov, os, oe)), Some((cv, cs, ce))) = (list_slice_at(orig, oi), list_slice_at(casted, ci)) {
         if oe.saturating_sub(os) == ce.saturating_sub(cs) {
             for k in 0..oe.saturating_sub(os) {
-                if let Some(code) = detect_cast_fault_at(ov, os + k, cv, cs + k) { return Some(code); }
+                if let Some(code) = detect_cast_fault_at(ov, &ot.kids[0], os + k, cv, &ct.kids[0], cs + k) { return Some(code); }
             }
         }
-    } else if let (Some(ost), Some(cst)) = (
-        orig.as_any().downcast_ref::<StructArray>(),
-        casted.as_any().downcast_ref::<StructArray>(),
-    ) {
+    } else if let (Some(ost), Some(cst)) = (orig.as_any().downcast_ref::<StructArray>(), casted.as_any().downcast_ref::<StructArray>()) {
         let same_order = ost.fields().len() == cst.fields().len()
             && ost.fields().iter().zip(cst.fields().iter()).all(|(a, b)| a.name() == b.name());
         if !same_order && cst.fields().iter().all(|f| ost.column_by_name(f.name()).is_some()) {
-            for (f, cc) in cst.fields().iter().zip(cst.columns().iter()) {
-                let oc = ost.column_by_name(f.name()).expect("checked above");
-                if let Some(code) = detect_cast_fault_at(oc, oi, cc, ci) { return Some(code); }
+            for (c_idx, (f, cc)) in cst.fields().iter().zip(cst.columns().iter()).enumerate() {
+                let o_idx = ost.fields().iter().position(|of| of.name() == f.name()).expect("checked above");
+                if let Some(code) = detect_cast_fault_at(ost.column(o_idx), &ot.kids[o_idx], oi, cc, &ct.kids[c_idx], ci) { return Some(code); }
             }
         } else {
-            for (oc, cc) in ost.columns().iter().zip(cst.columns().iter()) {
-                if let Some(code) = detect_cast_fault_at(oc, oi, cc, ci) { return Some(code); }
+            for k in 0..ost.num_columns().min(cst.num_columns()) {
+                if let Some(code) = detect_cast_fault_at(ost.column(k), &ot.kids[k], oi, cst.column(k), &ct.kids[k], ci) { return Some(code); }
             }
         }
     }
@@ -376,8 +383,9 @@ pub(crate) fn unify_branch_arrays(
         } else {
             let casted = cast_with_options(&a, &eff_dt, &opts)
                 .map_err(|e| PlanError::ExprEval(format!("branch coercion to {eff_dt:?}: {e}")))?;
+            let (ot, ct) = (NullTree::from_array(&a), NullTree::from_array(&casted));
             for r in 0..a.len() {
-                if let Some(code) = detect_cast_fault_at(&a, r, &casted, r) {
+                if let Some(code) = detect_cast_fault_at(&a, &ot, r, &casted, &ct, r) {
                     faults.record(batch, r, code);
                 }
             }

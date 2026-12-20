@@ -24,7 +24,8 @@ use crate::stdlib_quant::window_acc::{
 };
 use crate::stdlib_quant::window_extremes::ExtremesCols;
 use crate::stdlib_sync::common::{
-    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, resolve_column_indices,
+    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, prepare_null_masks,
+    resolve_column_indices,
 };
 use crate::stdlib_sync::row_codec::{decode_schema_json, encode_schema_json};
 
@@ -256,6 +257,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
         let mut dirty_rows: Vec<(Vec<u8>, DlqErrorCode)> = Vec::new();
         if rows > 0 {
             let encoded_keys = encode_key_rows(&batch.payload, &key_indices)?;
+            let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
             let prev_wm = state.get_scalar_i64(SCALAR_WM).unwrap_or(i64::MIN);
             let pre_tag = state.state_tag();
 
@@ -279,7 +281,7 @@ impl OperatorCartridge for EventTimeWindowCartridge {
                         dirty_rows.push((kb.to_vec(), code));
                         continue;
                     }
-                    if has_null_in_cols(&batch.payload, &key_indices, r) {
+                    if has_null_in_cols(&key_nulls, r) {
                         dirty_rows.push((kb.to_vec(), DlqErrorCode::ConstraintViolation));
                         continue;
                     }

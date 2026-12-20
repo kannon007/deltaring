@@ -16,7 +16,7 @@ use arrow_array::{
 };
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
-use deltaring_core::{CoreError, DeltaBatch, DlqErrorCode, LazyDlqBuilder};
+use deltaring_core::{CoreError, DeltaBatch, DlqErrorCode, LazyDlqBuilder, LogicalNullMask};
 
 use crate::privacy_crypto::{
     format_hmac_token, hmac_token_i64, mask_bank_card, mask_email, mask_id_card,
@@ -88,7 +88,7 @@ fn hoist_domain_key(kind: &MaskRuleKind, key: &[u8], default_domain: &str) -> Op
     Some(DomainHmacKey::new(key, dom))
 }
 
-enum StrCol<'a> { View(&'a StringViewArray), Utf8(&'a StringArray), Large(&'a LargeStringArray), Other(&'a ArrayRef) }
+enum StrCol<'a> { View(&'a StringViewArray), Utf8(&'a StringArray), Large(&'a LargeStringArray), Other(LogicalNullMask<'a>) }
 
 impl<'a> StrCol<'a> {
     #[inline]
@@ -96,12 +96,12 @@ impl<'a> StrCol<'a> {
         if let Some(a) = col.as_any().downcast_ref::<StringViewArray>() { Self::View(a) }
         else if let Some(a) = col.as_any().downcast_ref::<StringArray>() { Self::Utf8(a) }
         else if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() { Self::Large(a) }
-        else { Self::Other(col) }
+        else { Self::Other(LogicalNullMask::from_array(col.as_ref())) }
     }
 
     #[inline]
     fn is_null(&self, r: usize) -> bool {
-        match self { Self::View(a) => a.is_null(r), Self::Utf8(a) => a.is_null(r), Self::Large(a) => a.is_null(r), Self::Other(a) => a.is_null(r) }
+        match self { Self::View(a) => a.is_null(r), Self::Utf8(a) => a.is_null(r), Self::Large(a) => a.is_null(r), Self::Other(m) => m.is_null(r) }
     }
 
     #[inline]
@@ -115,7 +115,9 @@ fn build_fallback_formatter<'a>(
     str_col: &StrCol<'a>,
     col: &'a ArrayRef,
 ) -> Result<Option<ArrayFormatter<'a>>, CoreError> {
-    if !matches!(str_col, StrCol::Other(_)) { return Ok(None); }
+    if !matches!(str_col, StrCol::Other(_)) || matches!(str_col, StrCol::Other(LogicalNullMask::AlwaysNull)) {
+        return Ok(None);
+    }
     let fmt = ArrayFormatter::try_new(col.as_ref(), &FormatOptions::default()).map_err(|_| CoreError::TypeMismatch {
         column: col_name.to_string(),
         expected: "formattable Arrow scalar",

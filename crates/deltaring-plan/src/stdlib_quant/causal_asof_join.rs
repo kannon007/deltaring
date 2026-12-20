@@ -29,7 +29,8 @@ use crate::stdlib_quant::asof_blocks::{
     apply_right_event, lookup_causal, prune_before_cutoff, COL_BLK, COL_DIR, SYM_KEY_TAG,
 };
 use crate::stdlib_sync::common::{
-    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, resolve_column_indices,
+    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, prepare_null_masks,
+    resolve_column_indices,
 };
 
 fn default_output_prefix() -> String { "right_".into() }
@@ -273,6 +274,7 @@ impl OperatorCartridge for CausalAsOfJoinCartridge {
             if has_mts { mts.push(None); }
         };
 
+        let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
         for r in 0..rows {
             if !batch.is_row_valid(r) {
                 let code = batch.dlq_entries.iter().find(|e| e.row_offset == r as u32)
@@ -280,7 +282,7 @@ impl OperatorCartridge for CausalAsOfJoinCartridge {
                 push_dirty(r, code, &mut kept_indices, &mut out_dlq, &mut out_entries, &mut joined_vals, &mut matched_ts);
                 continue;
             }
-            if has_null_in_cols(&batch.payload, &key_indices, r) {
+            if has_null_in_cols(&key_nulls, r) {
                 push_dirty(r, DlqErrorCode::ConstraintViolation, &mut kept_indices, &mut out_dlq, &mut out_entries, &mut joined_vals, &mut matched_ts);
                 continue;
             }

@@ -9,7 +9,7 @@ use arrow_array::{
 };
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, TimeUnit};
-use deltaring_core::{DlqErrorCode, DeltaBatch};
+use deltaring_core::{DeltaBatch, DlqErrorCode, LogicalNullMask};
 
 use crate::error::PlanError;
 use crate::expr::{BinaryOp, CastTargetType};
@@ -127,8 +127,10 @@ pub(crate) fn eval_cast(
     let casted = cast_with_options(&src.array, &dt, &opts)
         .map_err(|e| PlanError::ExprEval(format!("CAST to {dt:?} failed: {e}")))?;
     let rows = src.array.len();
+    let src_nulls = LogicalNullMask::from_array(src.array.as_ref());
+    let dst_nulls = LogicalNullMask::from_array(casted.as_ref());
     for r in 0..rows {
-        if !src.array.is_null(r) && casted.is_null(r) {
+        if src_nulls.is_valid(r) && dst_nulls.is_null(r) {
             src.faults.record(batch, r, DlqErrorCode::CastOrNumericOverflow);
         }
     }

@@ -5,9 +5,10 @@
 //!   `LEFT JOIN` emits identical schemas on Left-before-Right and Right-before-Left batches with
 //!   zero `CoreError::SchemaConflict` at Parquet export / epoch commit.
 //! - P1 #2: `eval_struct_field_named` (`struct_field(s, 'n')`) on nullable `StructArray` with
-//!   `null_count() > 0` short-circuits for `DataType::Null`, `DataType::Union`, and
-//!   `DataType::RunEndEncoded` without attaching an invalid top-level `NullBuffer`, preserving
-//!   `batch=1` vs `batch=full` determinism with zero `PlanError::ExprEval`.
+//!   `null_count() > 0` short-circuits for `DataType::Null`, masks outer struct NULLs via
+//!   `arrow_select::nullif` for `DataType::RunEndEncoded` and `DataType::Union` (rejecting
+//!   non-nullable variants with `PlanError::ExprEval`), and merges `NullBuffer` for standard
+//!   children, preserving `batch=1` vs `batch=full` determinism with zero stale value leakage.
 
 #![forbid(unsafe_code)]
 
@@ -15,17 +16,18 @@ use std::sync::Arc;
 
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    Array, ArrayRef, Decimal128Array, Int32Array, Int64Array, NullArray, RecordBatch, RunArray,
-    StringViewArray, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    make_array, Array, ArrayRef, Decimal128Array, Int32Array, Int64Array, NullArray, RecordBatch,
+    RunArray, StringViewArray, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, UnionArray,
 };
 use arrow_buffer::{NullBuffer, ScalarBuffer};
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit, UnionFields, UnionMode};
 use arrow_select::concat::concat_batches;
-use deltaring_core::{DeltaBatch, FrameEnvelope};
+use deltaring_core::{DeltaBatch, FrameEnvelope, LogicalNullMask};
 use deltaring_plan::{
-    DlqSafeExpr, LiteralValue, NamedExpr, ScalarFunc, StreamJoinCartridge, StreamJoinConfig,
-    StreamJoinType, VectorProjectFilterCartridge, VectorProjectFilterConfig,
+    DlqSafeExpr, LiteralValue, NamedExpr, PlanError, ScalarFunc, StreamJoinCartridge,
+    StreamJoinConfig, StreamJoinType, VectorProjectFilterCartridge, VectorProjectFilterConfig,
 };
 use deltaring_ring::{export_batches_to_alp_parquet, EvalContext, OperatorCartridge};
 use deltaring_state::VNodeState;
@@ -47,6 +49,7 @@ fn r5_p1_2_struct_field_nullable_struct_with_null_ree_and_union_children_determi
     let ree_arr = RunArray::<Int32Type>::try_new(&ree_run_ends, &ree_values).unwrap();
     let ree_dt = ree_arr.data_type().clone();
 
+    // Sparse Union with NON-NULL variant values at NULL struct rows 1 & 3 (88 & 99 must be masked!)
     let union_fields: UnionFields = [
         (0_i8, Arc::new(Field::new("i", DataType::Int32, true))),
         (1_i8, Arc::new(Field::new("n", DataType::Null, true))),
@@ -55,10 +58,10 @@ fn r5_p1_2_struct_field_nullable_struct_with_null_ree_and_union_children_determi
     .collect();
     let union_arr = UnionArray::try_new(
         union_fields.clone(),
-        ScalarBuffer::from(vec![0_i8, 1, 0, 1]),
+        ScalarBuffer::from(vec![0_i8, 0, 0, 0]),
         None,
         vec![
-            Arc::new(Int32Array::from(vec![Some(7), None, Some(9), None])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![Some(7), Some(88), Some(9), Some(99)])) as ArrayRef,
             Arc::new(NullArray::new(4)) as ArrayRef,
         ],
     )
@@ -176,8 +179,35 @@ fn r5_p1_2_struct_field_nullable_struct_with_null_ree_and_union_children_determi
         full.payload.column_by_name("n_dyn").unwrap().logical_nulls().unwrap().null_count(),
         4
     );
-    assert!(matches!(full.payload.column_by_name("r_out").unwrap().data_type(), DataType::RunEndEncoded(_, _)));
-    assert!(matches!(full.payload.column_by_name("u_out").unwrap().data_type(), DataType::Union(_, _)));
+    let r_full = full.payload.column_by_name("r_out").unwrap();
+    assert!(matches!(r_full.data_type(), DataType::RunEndEncoded(_, _)));
+    assert_eq!(r_full.logical_null_count(), 2, "outer struct NULLs must mask REE rows 1 & 3");
+    let r_full_i64 = cast(r_full, &DataType::Int64).unwrap();
+    let r_full_vals: Vec<Option<i64>> = r_full_i64
+        .as_any()
+        .downcast_ref::<Int64Array>()
+        .unwrap()
+        .iter()
+        .collect();
+    assert_eq!(r_full_vals, vec![Some(100), None, Some(200), None]);
+
+    let u_full = full.payload.column_by_name("u_out").unwrap();
+    assert!(matches!(u_full.data_type(), DataType::Union(_, _)));
+    assert_eq!(u_full.logical_null_count(), 2, "outer struct NULLs must mask Union rows 1 & 3");
+    let u_full_mask = LogicalNullMask::from_array(u_full.as_ref());
+    let u_full_arr = u_full.as_any().downcast_ref::<UnionArray>().unwrap();
+    assert!(u_full_mask.is_valid(0) && u_full_mask.is_null(1) && u_full_mask.is_valid(2) && u_full_mask.is_null(3));
+    assert_eq!(u_full_arr.type_id(0), 0);
+    assert_eq!(
+        u_full_arr.child(0).as_any().downcast_ref::<Int32Array>().unwrap().value(u_full_arr.value_offset(0)),
+        7
+    );
+    assert_eq!(u_full_arr.type_id(2), 0);
+    assert_eq!(
+        u_full_arr.child(0).as_any().downcast_ref::<Int32Array>().unwrap().value(u_full_arr.value_offset(2)),
+        9
+    );
+
     let v_full = full.payload.column_by_name("v_out").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
     assert_eq!(v_full.value(0), 10);
     assert!(v_full.is_null(1), "outer struct NULL must mask row 1");
@@ -186,9 +216,24 @@ fn r5_p1_2_struct_field_nullable_struct_with_null_ree_and_union_children_determi
 
     // Slice batch=1 (slices 0 & 2 have null_count==0; slices 1 & 3 have null_count==1)
     let mut single_batches = Vec::with_capacity(4);
-    for i in 0..4 {
+    for (i, &expected_r) in r_full_vals.iter().enumerate() {
         let out_i = run_vpf(make_cfg(), rb.slice(i, 1));
         assert_eq!(out_i.dlq_count(), 0);
+        // Verify exact logical nulls & values on REE and Union slices match full batch
+        let r_i = cast(out_i.payload.column_by_name("r_out").unwrap(), &DataType::Int64).unwrap();
+        let r_i_val = r_i.as_any().downcast_ref::<Int64Array>().unwrap().iter().next().unwrap();
+        assert_eq!(r_i_val, expected_r, "batch=1 r_out mismatch at row {i}");
+
+        let u_i = out_i.payload.column_by_name("u_out").unwrap();
+        let u_i_mask = LogicalNullMask::from_array(u_i.as_ref());
+        assert_eq!(u_i_mask.is_null(0), u_full_mask.is_null(i), "batch=1 u_out null mismatch at row {i}");
+        if u_i_mask.is_valid(0) {
+            let ua = u_i.as_any().downcast_ref::<UnionArray>().unwrap();
+            assert_eq!(ua.type_id(0), 0);
+            let got = ua.child(0).as_any().downcast_ref::<Int32Array>().unwrap().value(ua.value_offset(0));
+            let exp = if i == 0 { 7 } else { 9 };
+            assert_eq!(got, exp, "batch=1 u_out value mismatch at row {i}");
+        }
         single_batches.push(out_i.payload);
     }
     let st_full_n_v = full.payload.project(&[0, 1, 2]).unwrap();
@@ -198,6 +243,129 @@ fn r5_p1_2_struct_field_nullable_struct_with_null_ree_and_union_children_determi
         concat_single, st_full_n_v,
         "batch=1 vs batch=full must be bit-identical for struct_field(s, 'n') and outer-null propagation"
     );
+}
+
+#[test]
+fn r6_p1_2_struct_field_dense_union_and_non_nullable_ree_union_errors() {
+    // 1. Dense Union with non-null entries at NULL struct rows (1 & 3) AND inner union NULL at row 2
+    let ufields: UnionFields = [
+        (0_i8, Arc::new(Field::new("i", DataType::Int32, true))),
+        (1_i8, Arc::new(Field::new("n", DataType::Null, true))),
+    ]
+    .into_iter()
+    .collect();
+    let dense_union = UnionArray::try_new(
+        ufields.clone(),
+        ScalarBuffer::from(vec![0_i8, 0, 1, 0]),
+        Some(ScalarBuffer::from(vec![0_i32, 1, 0, 2])),
+        vec![
+            Arc::new(Int32Array::from(vec![Some(11), Some(88), Some(99)])) as ArrayRef,
+            Arc::new(NullArray::new(1)) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let st_fields: Fields =
+        vec![Arc::new(Field::new("du", DataType::Union(ufields, UnionMode::Dense), true))].into();
+    let st_arr = StructArray::new(
+        st_fields.clone(),
+        vec![Arc::new(dense_union) as ArrayRef],
+        Some(NullBuffer::from(vec![true, false, true, false])),
+    );
+    let rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Struct(st_fields), true)])),
+        vec![Arc::new(st_arr)],
+    )
+    .unwrap();
+    let expr = DlqSafeExpr::ScalarFn {
+        func: ScalarFunc::StructField,
+        args: vec![
+            DlqSafeExpr::Column("s".into()),
+            DlqSafeExpr::Literal(LiteralValue::Utf8("du".into())),
+        ],
+    };
+    let mut batch = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 4), rb, None, None).unwrap();
+    let out = expr.evaluate(&mut batch).expect("dense union struct_field");
+    assert_eq!(batch.dlq_count(), 0);
+    let mask = LogicalNullMask::from_array(out.as_ref());
+    assert_eq!(
+        (0..4).map(|r| mask.is_null(r)).collect::<Vec<_>>(),
+        vec![false, true, true, true],
+        "row 0 valid (11), rows 1 & 3 masked by outer struct NULL, row 2 inner union NULL"
+    );
+    let ua = out.as_any().downcast_ref::<UnionArray>().unwrap();
+    assert_eq!(ua.type_id(0), 0);
+    assert_eq!(ua.child(0).as_any().downcast_ref::<Int32Array>().unwrap().value(ua.value_offset(0)), 11);
+
+    // 2. Non-nullable REE child inside nullable StructArray with null_count() > 0 -> PlanError::ExprEval
+    let ree_non_null_dt = DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+        Arc::new(Field::new("values", DataType::Int64, false)),
+    );
+    let ree_non_null_data = RunArray::<Int32Type>::try_new(
+        &Int32Array::from(vec![1, 2]),
+        &Int64Array::from(vec![10, 20]),
+    )
+    .unwrap()
+    .to_data()
+    .into_builder()
+    .data_type(ree_non_null_dt.clone())
+    .build()
+    .unwrap();
+    let ree_non_null = make_array(ree_non_null_data);
+    let st_ree_fields: Fields = vec![Arc::new(Field::new("r", ree_non_null_dt, true))].into();
+    let st_ree = StructArray::new(
+        st_ree_fields.clone(),
+        vec![ree_non_null],
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let rb_ree = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Struct(st_ree_fields), true)])),
+        vec![Arc::new(st_ree)],
+    )
+    .unwrap();
+    let mut b_ree = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 2), rb_ree, None, None).unwrap();
+    let expr_r = DlqSafeExpr::ScalarFn {
+        func: ScalarFunc::StructField,
+        args: vec![
+            DlqSafeExpr::Column("s".into()),
+            DlqSafeExpr::Literal(LiteralValue::Utf8("r".into())),
+        ],
+    };
+    let err_ree = expr_r.evaluate(&mut b_ree).unwrap_err();
+    assert!(matches!(err_ree, PlanError::ExprEval(_)), "expected ExprEval, got {err_ree:?}");
+
+    // 3. Union with ALL non-nullable variants inside nullable StructArray with null_count() > 0 -> PlanError::ExprEval
+    let nn_ufields: UnionFields =
+        [(0_i8, Arc::new(Field::new("i", DataType::Int32, false)))].into_iter().collect();
+    let nn_union = UnionArray::try_new(
+        nn_ufields.clone(),
+        ScalarBuffer::from(vec![0_i8, 0]),
+        None,
+        vec![Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef],
+    )
+    .unwrap();
+    let st_u_fields: Fields =
+        vec![Arc::new(Field::new("u", DataType::Union(nn_ufields, UnionMode::Sparse), true))].into();
+    let st_u = StructArray::new(
+        st_u_fields.clone(),
+        vec![Arc::new(nn_union) as ArrayRef],
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    let rb_u = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("s", DataType::Struct(st_u_fields), true)])),
+        vec![Arc::new(st_u)],
+    )
+    .unwrap();
+    let mut b_u = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 2), rb_u, None, None).unwrap();
+    let expr_u = DlqSafeExpr::ScalarFn {
+        func: ScalarFunc::StructField,
+        args: vec![
+            DlqSafeExpr::Column("s".into()),
+            DlqSafeExpr::Literal(LiteralValue::Utf8("u".into())),
+        ],
+    };
+    let err_u = expr_u.evaluate(&mut b_u).unwrap_err();
+    assert!(matches!(err_u, PlanError::ExprEval(_)), "expected ExprEval, got {err_u:?}");
 }
 
 #[test]

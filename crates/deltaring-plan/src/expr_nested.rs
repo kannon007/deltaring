@@ -15,7 +15,8 @@ use arrow_array::{
 use arrow_buffer::NullBuffer;
 use arrow_schema::DataType;
 use arrow_select::interleave::interleave;
-use deltaring_core::{DeltaBatch, DlqErrorCode};
+use arrow_select::nullif::nullif;
+use deltaring_core::{DeltaBatch, DlqErrorCode, LogicalNullMask};
 
 use crate::error::PlanError;
 use crate::expr_coerce::unify_branch_arrays;
@@ -41,13 +42,14 @@ pub(crate) fn eval_struct_field_named(
     let child = st
         .column_by_name(field_name)
         .ok_or_else(|| PlanError::ExprEval(format!("struct has no field '{field_name}'")))?;
-    let out = if st.null_count() == 0
-        || matches!(
-            child.data_type(),
-            DataType::Null | DataType::Union(_, _) | DataType::RunEndEncoded(_, _)
-        )
-    {
+    let out = if st.null_count() == 0 || child.data_type() == &DataType::Null {
         Arc::clone(child)
+    } else if matches!(
+        child.data_type(),
+        DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
+    ) {
+        let mask = BooleanArray::new(!st.nulls().expect("st.null_count() > 0").inner(), None);
+        nullif(child.as_ref(), &mask).map_err(|e| PlanError::ExprEval(e.to_string()))?
     } else {
         let merged = NullBuffer::union(st.nulls(), child.nulls());
         let data = child
@@ -155,9 +157,11 @@ pub(crate) fn eval_nested_func(
             if args.len() != 2 {
                 return Err(PlanError::ExprEval("list_contains expects (list, needle)".into()));
             }
+            let nulls0 = LogicalNullMask::from_array(args[0].as_ref());
+            let nulls1 = LogicalNullMask::from_array(args[1].as_ref());
             let mut out = Vec::with_capacity(rows);
             for r in 0..rows {
-                if args[0].is_null(r) || args[1].is_null(r) {
+                if nulls0.is_null(r) || nulls1.is_null(r) {
                     out.push(None);
                     continue;
                 }
@@ -227,6 +231,8 @@ pub(crate) fn eval_coalesce(
     }
     let unified = unify_branch_arrays(arrays, &mut item_faults, batch)?;
     let refs: Vec<&dyn Array> = unified.iter().map(Arc::as_ref).collect();
+    let masks: Vec<LogicalNullMask<'_>> =
+        unified.iter().map(|a| LogicalNullMask::from_array(a.as_ref())).collect();
     let mut faults = FaultSet::new();
     let mut indices = Vec::with_capacity(rows);
     let last_idx = unified.len() - 1;
@@ -238,7 +244,7 @@ pub(crate) fn eval_coalesce(
                 pick = i;
                 break;
             }
-            if unified[i].is_valid(r) {
+            if masks[i].is_valid(r) {
                 pick = i;
                 break;
             }

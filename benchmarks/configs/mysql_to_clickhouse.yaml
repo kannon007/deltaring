@@ -1,0 +1,53 @@
+# Benchmark Job: MySQL 8.0 (GTID Binlog CDC) -> ClickHouse 24 CollapsingMergeTree (zero-HashMap Z-set Sign).
+# Used by benchmarks/run_bench.py (--tracks mysql-to-clickhouse) for reproducible MySQL Snapshot + Live Binlog CDC.
+version: 1
+name: bench_mysql_to_clickhouse
+pipeline_id: 306
+read_mode: snapshot_then_cdc
+write_mode: upsert
+
+source:
+  kind: mysql
+  host: mysql
+  port: 3306
+  user: root
+  database: bench
+  server_id: 20406
+  use_gtid: true
+  tls:
+    mode: disable
+
+tables:
+  include:
+    - bench.bench_orders
+
+sink:
+  kind: clickhouse
+  endpoints:
+    - "http://clickhouse:8123"
+  database: analytics
+  user: default
+  engine: collapsing_merge_tree
+  sign_column: sign
+  order_by:
+    - order_id
+  non_replicated_deduplication_window: 1000
+  tls:
+    mode: disable
+
+reconcile:
+  track_fingerprints: true
+  vnode_buckets: 65536
+
+state:
+  checkpoint_dir: /var/lib/deltaring/ckpt
+  checkpoint_interval_ms: 500
+  poll_interval_ms: 25
+
+limits:
+  snapshot_parallelism: 4
+  split_target_rows: 16384
+  max_events_per_round: 4096
+
+observability:
+  metrics_bind: "0.0.0.0:9106"

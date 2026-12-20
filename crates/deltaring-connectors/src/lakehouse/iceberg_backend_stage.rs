@@ -109,7 +109,7 @@ pub(crate) enum PreparedBackendOutcome {
     Staged(Box<StagedIcebergBackendCommit>),
 }
 
-fn put_immutable_files_parallel(
+pub(crate) fn put_immutable_files_parallel(
     backend: &dyn SyncObjectBackend,
     files: &[(&str, &[u8])],
 ) -> Result<(), LakehouseError> {

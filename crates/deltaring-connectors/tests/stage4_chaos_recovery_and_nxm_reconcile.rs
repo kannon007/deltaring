@@ -4,7 +4,7 @@
 //!    `CrashAfterSplits(2)` resume under `WriteMode::OverwriteTable`, cross-engine
 //!    `UInt64 <-> Decimal128(20, 0)` coercion + 1-bit DLQ isolation, and 5-item Iron Ledger audit.
 //! 2. Multi-table `MultiTableVoqDriver` on `FjallStateStore` across 4 heterogeneous sinks
-//!    (`IcebergTransactionalSink`, `OlapTableSink` StarRocks `__op` 2PC, `MongoSidecarConnector`
+//!    (`SyncIcebergTransactionalSink`, `OlapTableSink` StarRocks `__op` 2PC, `MongoSidecarConnector`
 //!    duplex IPC, and a faulty table): verifies barrier-ordered `Data(v1) -> SchemaChanged(v2) -> Data(v2)`,
 //!    manual slow async DDL spilling to `Fjall`, transient error retry with 0 lost rows, bad-table
 //!    `Quarantined` isolation unblocking `acked_global_cursor`, and 100% `VNode` fingerprint equality!
@@ -31,10 +31,10 @@ use deltaring_connector::{
     TableVoqState, TransactionalTableSink, VoqConfig, WriteMode, ORDERED_OP_COLUMN,
 };
 use deltaring_connectors::{
-    serve_mongo_sidecar_loop, BeginTxnResponse, IcebergTransactionalSink, InMemoryMongoBackend,
-    LakehouseError, LocalIcebergV2Committer, LocalIcebergV2Source, MongoSchemaMode,
-    MongoSidecarConnector, OlapDdlExecutor, OlapDescribeRow, OlapDialect, OlapTableSink,
-    StarRocks2PcCommitter, StarRocksTransport,
+    serve_mongo_sidecar_loop, BeginTxnResponse, InMemoryMongoBackend, LakehouseError,
+    LocalFsBackend, MongoSchemaMode, MongoSidecarConnector, OlapDdlExecutor, OlapDescribeRow,
+    OlapDialect, OlapTableSink, StarRocks2PcCommitter, StarRocksTransport,
+    SyncIcebergTransactionalSink, SyncIcebergV2Committer, SyncIcebergV2Source,
 };
 use deltaring_core::{FrameEnvelope, DeltaBatch};
 use deltaring_state::{FjallStateStore, ScopedTempDir};
@@ -463,7 +463,7 @@ fn voq_multitable_async_ddl_transient_retry_bad_table_quarantine_and_nxm_iceberg
     )
     .unwrap();
 
-    // Table 1 -> Real `IcebergTransactionalSink`!
+    // Table 1 -> Real `SyncIcebergTransactionalSink`!
     let t_ice = TableId::new("lake", "orders_ice");
     let s_ice_v1 = Arc::new(Schema::new(vec![
         Field::new("_id", DataType::Utf8View, false),
@@ -475,8 +475,9 @@ fn voq_multitable_async_ddl_transient_retry_bad_table_quarantine_and_nxm_iceberg
         Field::new("discount", DataType::Float64, true),
     ]));
     let ice_dir = tmp.join("ice_tbl");
-    let ice_committer = LocalIcebergV2Committer::open_or_create(&ice_dir, "orders_ice").unwrap();
-    let ice_sink = IcebergTransactionalSink::new(t_ice.clone(), vec!["_id".into()], ice_committer);
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).unwrap());
+    let ice_committer = SyncIcebergV2Committer::open_or_create(ice_be, "orders_ice", Vec::new()).unwrap();
+    let ice_sink = SyncIcebergTransactionalSink::new(t_ice.clone(), vec!["_id".into()], ice_committer);
     driver
         .register_table_sink(
             TableSpec::new(t_ice.clone(), Arc::clone(&s_ice_v1), vec!["_id".into()]),
@@ -629,9 +630,9 @@ fn voq_multitable_async_ddl_transient_retry_bad_table_quarantine_and_nxm_iceberg
     assert_eq!(stream.acked.last(), Some(&OpaqueCursor::from_u64(31)));
     driver.iron_ledger().verify_conservation().unwrap();
 
-    // Cross-Connector `N x M` Sync: `LocalIcebergV2Source` (`orders_ice` with Equality Delete + v2 column)
+    // Cross-Connector `N x M` Sync: `SyncIcebergV2Source` (`orders_ice` with Equality Delete + v2 column)
     // -> `MongoSidecarConnector` (`IpcSidecarBridge`), then verify 64-VNode fingerprint parity!
-    let mut ice_src = LocalIcebergV2Source::open(&ice_dir, t_ice.clone()).unwrap();
+    let mut ice_src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_dir).unwrap()), t_ice.clone()).unwrap();
     let mongo_store = Arc::new(Mutex::new(InMemoryMongoBackend::new(
         MongoSchemaMode::ControlledFlatten { max_expanded_columns: 8 },
         true,
@@ -672,7 +673,7 @@ fn voq_multitable_async_ddl_transient_retry_bad_table_quarantine_and_nxm_iceberg
     m_rep.iron_ledger.verify_conservation().unwrap();
     assert_eq!(m_rep.iron_ledger.sink_committed_rows, 2); // surviving keys `"2"` ("v2_b_upd", 0.15) & `"3"` ("v2_c", 0.25)
 
-    // Compare 64-VNode content fingerprints across `LocalIcebergV2Source` vs `MongoSidecarConnector`!
+    // Compare 64-VNode content fingerprints across `SyncIcebergV2Source` vs `MongoSidecarConnector`!
     let canonical = TableSpec::new(
         mongo_coll.clone(),
         Arc::new(Schema::new(vec![
@@ -682,7 +683,7 @@ fn voq_multitable_async_ddl_transient_retry_bad_table_quarantine_and_nxm_iceberg
         ])),
         vec!["_id".into()],
     );
-    let mut ice_src2 = LocalIcebergV2Source::open(&ice_dir, t_ice).unwrap();
+    let mut ice_src2 = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_dir).unwrap()), t_ice).unwrap();
     let ice_fp = scan_table_vnode_fingerprints(&mut ice_src2, &TableId::new("lake", "orders_ice"), Some(&canonical), 16, 64).unwrap();
     let mongo_fp = scan_table_vnode_fingerprints(&mut mongo_conn, &mongo_coll, Some(&canonical), 16, 64).unwrap();
     assert_eq!(ice_fp, mongo_fp, "Iceberg v2 Equality-Delete table and MongoDB Sidecar mirror must match all 64 VNodes!");

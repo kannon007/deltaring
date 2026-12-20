@@ -14,6 +14,7 @@ pub mod iceberg_compact;
 mod iceberg_compact_commit;
 pub mod iceberg_compact_gc;
 pub mod iceberg_delete;
+mod iceberg_fold;
 pub mod iceberg_meta;
 pub mod iceberg_model;
 mod iceberg_parquet_scan;
@@ -21,11 +22,8 @@ pub mod iceberg_partition;
 pub mod iceberg_partition_avro;
 pub mod iceberg_rest;
 pub mod iceberg_rest_client;
-pub mod iceberg_source;
 pub mod iceberg_stats;
 pub mod iceberg_stream_writer;
-pub mod iceberg_tx_sink;
-pub mod iceberg_v2;
 pub mod s3_sigv4;
 pub mod s3_sync;
 pub mod storage;
@@ -55,9 +53,10 @@ pub use iceberg_delete::{
     IcebergEqualityCommitRequest,
 };
 pub use iceberg_model::{
-    IcebergCommitReceipt, IcebergCommitRequest, IcebergField, IcebergMetadataLogEntry,
-    IcebergPartitionSpec, IcebergSchema, IcebergSnapshot, IcebergSnapshotLogEntry,
-    IcebergSnapshotRef, IcebergSortOrder, TableMetadataV2, PARQUET_FIELD_ID_KEY,
+    IcebergCommitReceipt, IcebergCommitRequest, IcebergDataFileTask, IcebergEqDeleteRef,
+    IcebergField, IcebergMetadataLogEntry, IcebergPartitionSpec, IcebergSchema, IcebergSnapshot,
+    IcebergSnapshotLogEntry, IcebergSnapshotRef, IcebergSortOrder, IcebergSplitPayload,
+    TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
 pub use iceberg_partition::{
     compute_partition_summaries, decode_partitioned_manifest_file, encode_partitioned_manifest_file,
@@ -69,14 +68,9 @@ pub use iceberg_rest::{
     IcebergRestClient, IcebergRestClientConfig, IcebergRestSink, IcebergRestSource,
     RestCatalogConfigResponse, RestLoadTableResponse,
 };
-pub use iceberg_source::{
-    IcebergDataFileTask, IcebergEqDeleteRef, IcebergSplitPayload, LocalIcebergV2Source,
-};
 pub use iceberg_stats::{
     encode_iceberg_decimal_unscaled, extract_iceberg_file_stats, normalize_batch_for_iceberg,
     normalize_schema_for_iceberg, IcebergFileStats,
 };
-pub use iceberg_tx_sink::IcebergTransactionalSink;
-pub use iceberg_v2::LocalIcebergV2Committer;
 pub use s3_sync::{sign_s3_v4, S3SyncBackend, S3SyncConfig, SigV4Headers};
 pub use storage::{LocalFsBackend, ObjectMetaInfo, SyncObjectBackend};

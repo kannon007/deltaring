@@ -1,5 +1,5 @@
 //! Tier-1 Real Zero-Mock TCP Blackhole & Timeout Hardening Tests (`real_tcp_blackhole_timeouts`)
-//! + Real Iceberg v2 Idempotent `commit_epoch` & Lazy Streaming `LocalIcebergV2Source`.
+//! + Real Iceberg v2 Idempotent `commit_epoch` & Lazy Streaming `SyncIcebergV2Source`.
 //!
 //! Uses 100% REAL OS `std::net::TcpListener` blackhole sockets on `127.0.0.1:0` and real on-disk
 //! Iceberg v2 files on `ScopedTempDir` — ZERO mocks.
@@ -17,9 +17,9 @@ use arrow_array::{Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{SourceMetadata, SplitEnumerator, SplitReader, TableId};
 use deltaring_connectors::{
-    configure_sync_tcp, IcebergCommitRequest, LocalIcebergV2Committer, LocalIcebergV2Source,
-    MysqlClientConfig, MysqlWireClient, PgQueryClient, PgReplicationClient,
-    PgReplicationClientConfig, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
+    configure_sync_tcp, IcebergCommitRequest, LocalFsBackend, MysqlClientConfig, MysqlWireClient,
+    PgQueryClient, PgReplicationClient, PgReplicationClientConfig, SyncIcebergV2Committer,
+    SyncIcebergV2Source, DEFAULT_TCP_KEEPALIVE_IDLE, DEFAULT_TCP_KEEPALIVE_INTERVAL,
 };
 use deltaring_state::ScopedTempDir;
 
@@ -208,7 +208,8 @@ fn real_iceberg_v2_idempotent_commit_epoch_and_lazy_streaming_split_reader() {
         .unwrap()
     };
 
-    let mut committer = LocalIcebergV2Committer::open_or_create(&root, "orders").unwrap();
+    let backend = Arc::new(LocalFsBackend::open_or_create(&root).unwrap());
+    let mut committer = SyncIcebergV2Committer::open_or_create(backend, "orders", Vec::new()).unwrap();
     let b1 = mk(&[1, 2, 3], &["a", "b", "c"]);
     let r1 = committer
         .commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1_700_000_001_000, batches: std::slice::from_ref(&b1) })
@@ -233,7 +234,7 @@ fn real_iceberg_v2_idempotent_commit_epoch_and_lazy_streaming_split_reader() {
 
     // Stream both data files lazily with batch_size = 2 (proving incremental multi-batch streaming!).
     let tid = TableId::new("lake", "orders");
-    let mut src = LocalIcebergV2Source::open(&root, tid.clone()).unwrap().with_batch_size(2);
+    let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&root).unwrap()), tid.clone()).unwrap().with_batch_size(2);
     let spec = src.table_spec(&tid).unwrap();
     let (split, _) = src.next_split(&spec, None, 100).unwrap().expect("split");
     let mut batches = 0usize;

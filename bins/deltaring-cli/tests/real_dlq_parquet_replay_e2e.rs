@@ -24,7 +24,7 @@ use deltaring_connector::{
     SyncCheckpointStore, TableId,
 };
 use deltaring_connectors::{
-    IcebergCommitRequest, LocalIcebergV2Committer, LocalIcebergV2Source,
+    IcebergCommitRequest, LocalFsBackend, SyncIcebergV2Committer, SyncIcebergV2Source,
 };
 use deltaring_state::ScopedTempDir;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -56,7 +56,7 @@ fn wat_reject_negative_amount() -> &'static str {
 
 fn read_iceberg_row_count(root: &Path, ns: &str, name: &str) -> usize {
     let tid = TableId::new(ns, name);
-    let mut src = LocalIcebergV2Source::open(root, tid.clone()).unwrap();
+    let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(root).unwrap()), tid.clone()).unwrap();
     let spec = src.table_spec(&tid).unwrap();
     let mut cur = None;
     let mut total = 0usize;
@@ -87,7 +87,12 @@ fn real_dlq_parquet_replay_e2e() {
         Field::new("memo", DataType::Utf8View, false),
         Field::new("amount", DataType::Float64, false),
     ]));
-    let mut src_committer = LocalIcebergV2Committer::open_or_create(&src_dir, "default.ledger").unwrap();
+    let mut src_committer = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&src_dir).unwrap()),
+        "default.ledger",
+        Vec::new(),
+    )
+    .unwrap();
     for ep in 1..=5u64 {
         let base_id = (ep as i64) * 10;
         let b = RecordBatch::try_new(

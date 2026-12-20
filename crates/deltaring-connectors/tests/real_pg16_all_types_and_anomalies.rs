@@ -12,7 +12,7 @@
 //!   `TIMESTAMPTZ '-infinity'`, `TIME '24:00:00'`, `FLOAT8 'NaN'/'Infinity'`, `FLOAT4 '-Infinity'`)
 //! - `TRUNCATE TABLE` + post-TRUNCATE `INSERT` (`truncate_count >= 1`)
 //! - Composite PK `REPLICA IDENTITY FULL` key-mutating `UPDATE` (`-1/+1` retraction)
-//! - `LocalIcebergV2Committer` commit + external **PyIceberg + PyArrow + DuckDB** readback via `uv`
+//! - `SyncIcebergV2Committer` commit + external **PyIceberg + PyArrow + DuckDB** readback via `uv`
 //!
 //! Run via:
 //! `cargo test -p deltaring-connectors --test real_pg16_all_types_and_anomalies -- --ignored --nocapture --test-threads=1`
@@ -37,7 +37,8 @@ use deltaring_connectors::pg_wal::{
     PgReplicationClientConfig, PgWalDbLogBridge, US_PER_DAY,
 };
 use deltaring_connectors::{
-    DbLogConfig, DbLogCursor, DbLogWatermarkMachine, IcebergCommitRequest, LocalIcebergV2Committer,
+    DbLogConfig, DbLogCursor, DbLogWatermarkMachine, IcebergCommitRequest, LocalFsBackend,
+    SyncIcebergV2Committer,
 };
 use deltaring_core::{FrameEnvelope, FrameKind};
 use deltaring_ring::{DeterministicRingRuntime, SchemaEvolutionAligner};
@@ -631,10 +632,11 @@ fn real_pg16_all_58_types_custom_types_anomalies_truncate_comp_pk_and_external_i
     qclient.close().expect("close qclient");
     drop(pg);
 
-    // 5. Commit all 58-column clean batches into LocalIcebergV2Committer
+    // 5. Commit all 58-column clean batches into SyncIcebergV2Committer
     let work = ScopedTempDir::new("pg16_all_58_types_iceberg");
     let ice_dir = work.path().join("all_types_iceberg");
-    let mut committer = LocalIcebergV2Committer::open_or_create(&ice_dir, "all_types").expect("open iceberg");
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).expect("open iceberg backend"));
+    let mut committer = SyncIcebergV2Committer::open_or_create(ice_be, "all_types", Vec::new()).expect("open iceberg");
     let receipt = committer
         .commit_epoch(&IcebergCommitRequest {
             epoch_id: 1,

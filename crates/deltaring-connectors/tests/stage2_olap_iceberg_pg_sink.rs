@@ -2,7 +2,7 @@
 //! 1. StarRocks / Doris live `DESCRIBE` reflection (`OlapDescribeRow` -> `SinkSchemaAdmin::inspect_table`)
 //!    curing restart amnesia + zero-HashMap `__op` `SinkWriteOp::OrderedChangelog` (`+I/-U/+U/-D`,
 //!    DLQ dirty-row bypass, `DUPLICATE KEY` guard, and post-restart `commit_epoch(&PreparedToken)`).
-//! 2. Iceberg v2 `IcebergTransactionalSink` + `LocalIcebergV2Source`: `Append`, online `ALTER`,
+//! 2. Iceberg v2 `SyncIcebergTransactionalSink` + `SyncIcebergV2Source`: `Append`, online `ALTER`,
 //!    Merge-on-Read `Upsert + DeleteByKey` via Equality Delete Parquet (`content = 2`, `"content" = "deletes"`),
 //!    `"deltaring.epoch_id"` idempotent retry, time-travel `at_snapshot`, and `incremental_between` guard.
 //! 3. PostgreSQL `PgTransactionalSink` (`SingleTxnLedger` & `Prepared2Pc`): composite PK `ON CONFLICT`
@@ -18,15 +18,16 @@ use arrow_array::{Array, Float64Array, Int64Array, RecordBatch, StringViewArray,
 use arrow_buffer::{BooleanBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
-    with_logical_type, ChangelogBatch, LogicalType, RowKind, SinkSchemaAdmin, SinkWriteOp,
-    SourceMetadata, SplitEnumerator, SplitReader, TableId, TableSchemaPlan, TransactionalTableSink,
+    align_sink_table_schema, with_logical_type, ChangelogBatch, DropColumnPolicy, LogicalType,
+    RowKind, SinkSchemaAdmin, SinkWriteOp, SourceCapabilities, SourceMetadata, SplitEnumerator,
+    SplitReader, SyncRunnerConfig, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink,
     WriteMode, ORDERED_OP_COLUMN,
 };
 use deltaring_connectors::{
-    BeginTxnResponse, DiscoveredPgTable, IcebergTransactionalSink, LakehouseError,
-    LakehouseTableSink, LocalIcebergV2Committer, LocalIcebergV2Source, OlapDdlExecutor,
+    BeginTxnResponse, DiscoveredPgTable, LakehouseError, LocalFsBackend, OlapDdlExecutor,
     OlapDescribeRow, OlapDialect, OlapTableSink, PgColumn, PgCommitMode, PgSqlExecutor,
     PgTransactionalSink, PgWalError, StarRocks2PcCommitter, StarRocksTransport,
+    SyncIcebergTransactionalSink, SyncIcebergV2Committer, SyncIcebergV2Source,
 };
 use deltaring_core::{FrameEnvelope, DeltaBatch};
 use deltaring_state::ScopedTempDir;
@@ -64,7 +65,15 @@ impl StarRocksTransport for MockSrTransport {
 struct MockSrDdl(Arc<std::sync::Mutex<MockOlapEnv>>);
 impl OlapDdlExecutor for MockSrDdl {
     fn execute_ddl(&mut self, sql: &str) -> Result<(), LakehouseError> {
-        self.0.lock().unwrap().ddls.push(sql.to_string());
+        let mut g = self.0.lock().unwrap();
+        g.ddls.push(sql.to_string());
+        if let Some(ref mut rows) = g.describe_rows {
+            if sql.contains("MODIFY COLUMN `must_not_null`") && sql.ends_with(" NULL") {
+                if let Some(r) = rows.iter_mut().find(|r| r.field == "must_not_null") {
+                    r.null = "YES".into();
+                }
+            }
+        }
         Ok(())
     }
     fn describe_table(&mut self, _db: &str, _tbl: &str) -> Result<Option<Vec<OlapDescribeRow>>, LakehouseError> {
@@ -107,7 +116,13 @@ fn olap_describe_reflection_cures_restart_amnesia_and_streams_zero_hashmap_order
         with_logical_type(Field::new("payload", DataType::Utf8View, true), LogicalType::Json),
         with_logical_type(Field::new("region", DataType::Utf8View, true), LogicalType::Varchar(16)),
     ]));
-    assert!(sink.ensure_table_schema(&incoming_schema, &["id".into()], 1_000).unwrap());
+    let align_cfg = SyncRunnerConfig {
+        write_mode: WriteMode::Upsert,
+        drop_policy: DropColumnPolicy::KeepNullable,
+        ..Default::default()
+    };
+    let incoming_spec = TableSpec::new(tbl.clone(), Arc::clone(&incoming_schema), vec!["id".into()]);
+    assert!(align_sink_table_schema(SourceCapabilities::default(), &incoming_spec, &mut sink, &align_cfg).unwrap().1);
     {
         let g = env.lock().unwrap();
         assert_eq!(g.ddls.len(), 1);
@@ -190,8 +205,9 @@ fn iceberg_v2_equality_delete_upsert_time_travel_and_incremental_source_roundtri
         Field::new("id", DataType::Int64, false),
         Field::new("name", DataType::Utf8View, true),
     ]));
-    let committer = LocalIcebergV2Committer::open_or_create(&tbl_dir, "orders_ice").unwrap();
-    let mut sink = IcebergTransactionalSink::new(tbl_id.clone(), vec!["id".into()], committer);
+    let be = Arc::new(LocalFsBackend::open_or_create(&tbl_dir).unwrap());
+    let committer = SyncIcebergV2Committer::open_or_create(be, "orders_ice", Vec::new()).unwrap();
+    let mut sink = SyncIcebergTransactionalSink::new(tbl_id.clone(), vec!["id".into()], committer);
     sink.set_commit_timestamp_ms(1_700_000_000_000);
     sink.apply_plan(
         &tbl_id,
@@ -265,9 +281,12 @@ fn iceberg_v2_equality_delete_upsert_time_travel_and_incremental_source_roundtri
     assert!(rec3_retry.skipped_duplicate);
     assert_eq!(sink.committer().current_version(), ver_after_e3);
 
-    // Verify `LocalIcebergV2Source`:
+    // Verify `SyncIcebergV2Source`:
     // A) Latest Snapshot 3 (Merge-on-Read Equality Delete applied to `< seq 3`, NOT self-deleting `seq 3`!)
-    let read_all = |mut src: LocalIcebergV2Source| -> BTreeMap<i64, (String, Option<f64>)> {
+    let open_src = || {
+        SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&tbl_dir).unwrap()), tbl_id.clone()).unwrap()
+    };
+    let read_all = |mut src: SyncIcebergV2Source| -> BTreeMap<i64, (String, Option<f64>)> {
         let spec = src.table_spec(&tbl_id).unwrap();
         let mut cur = None;
         let mut map = BTreeMap::new();
@@ -289,7 +308,7 @@ fn iceberg_v2_equality_delete_upsert_time_travel_and_incremental_source_roundtri
         map
     };
 
-    let latest_rows = read_all(LocalIcebergV2Source::open(&tbl_dir, tbl_id.clone()).unwrap());
+    let latest_rows = read_all(open_src());
     assert_eq!(
         latest_rows,
         BTreeMap::from([
@@ -300,21 +319,15 @@ fn iceberg_v2_equality_delete_upsert_time_travel_and_incremental_source_roundtri
     );
 
     // B) Time-travel to Snapshot 1: original 3 rows untouched!
-    let snap1_rows = read_all(LocalIcebergV2Source::open(&tbl_dir, tbl_id.clone()).unwrap().at_snapshot(snap1));
+    let snap1_rows = read_all(open_src().at_snapshot(snap1));
     assert_eq!(snap1_rows.keys().copied().collect::<Vec<_>>(), vec![1, 2, 3]);
 
     // C) Incremental append scan `(snap1, snap2]` returns ONLY key `10`, while `(snap2, snap3]` rejects
     //    equality-delete snapshot cleanly so historical deletes are never silently missed!
-    let delta_1_2 = read_all(
-        LocalIcebergV2Source::open(&tbl_dir, tbl_id.clone())
-            .unwrap()
-            .incremental_between(Some(snap1), snap2),
-    );
+    let delta_1_2 = read_all(open_src().incremental_between(Some(snap1), snap2));
     assert_eq!(delta_1_2.keys().copied().collect::<Vec<_>>(), vec![10]);
 
-    let mut bad_inc = LocalIcebergV2Source::open(&tbl_dir, tbl_id.clone())
-        .unwrap()
-        .incremental_between(Some(snap2), snap3);
+    let mut bad_inc = open_src().incremental_between(Some(snap2), snap3);
     let spec = bad_inc.table_spec(&tbl_id).unwrap();
     assert!(bad_inc.next_split(&spec, None, 100).is_err());
 }
@@ -533,9 +546,15 @@ fn adversarial_p0_p1_regressions_single_txn_crash_not_null_delete_relax_intra_ep
     );
     // Upstream drops `must_not_null` (`NOT NULL`) under default `KeepNullable`: MUST relax to `NULL`!
     let s_only_id = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    assert!(olap_sink.ensure_table_schema(&s_only_id, &["id".into()], 1_000).unwrap());
+    let olap_align_cfg = SyncRunnerConfig {
+        write_mode: WriteMode::Upsert,
+        drop_policy: DropColumnPolicy::KeepNullable,
+        ..Default::default()
+    };
+    let s_only_spec = TableSpec::new(TableId::new("analytics", "strict_nn"), Arc::clone(&s_only_id), vec!["id".into()]);
+    assert!(align_sink_table_schema(SourceCapabilities::default(), &s_only_spec, &mut olap_sink, &olap_align_cfg).unwrap().1);
     assert!(olap_env.lock().unwrap().ddls[0].contains("MODIFY COLUMN `must_not_null` VARCHAR(32) NULL"));
-    assert!(!olap_sink.ensure_table_schema(&s_only_id, &["id".into()], 1_000).unwrap(), "second call must be NoOp");
+    assert!(!align_sink_table_schema(SourceCapabilities::default(), &s_only_spec, &mut olap_sink, &olap_align_cfg).unwrap().1, "second call must be NoOp");
 
     // 0-row epoch MUST NOT begin/commit an empty remote 2PC transaction!
     TransactionalTableSink::begin_epoch(&mut olap_sink, "deltaring_p11_t1_e1", 1, WriteMode::Upsert).unwrap();
@@ -583,22 +602,24 @@ fn adversarial_p0_p1_regressions_single_txn_crash_not_null_delete_relax_intra_ep
         Field::new("d64", DataType::Date64, false),
         Field::new("t_ns", DataType::Time64(arrow_schema::TimeUnit::Nanosecond), false),
     ]));
-    assert!(olap_tz.ensure_table_schema(&s_tz, &["id".into()], 1_000).unwrap());
+    let s_tz_spec = TableSpec::new(TableId::new("analytics", "tz_nn_del"), Arc::clone(&s_tz), vec!["id".into()]);
+    assert!(align_sink_table_schema(SourceCapabilities::default(), &s_tz_spec, &mut olap_tz, &olap_align_cfg).unwrap().1);
     TransactionalTableSink::begin_epoch(&mut olap_tz, "deltaring_p13_t1_e1", 1, WriteMode::Upsert).unwrap();
     assert_eq!(olap_tz.write_op(SinkWriteOp::DeleteByKey(&del_id)).unwrap(), 1);
     let tz_tok = olap_tz.prepare_epoch("deltaring_p13_t1_e1", 1).unwrap();
     olap_tz.commit_epoch(&tz_tok).unwrap();
 
-    // 3. P0-3, P1-1 & P2-1: `IcebergTransactionalSink` intra-epoch `Upsert(5) + DeleteByKey(5)` and
+    // 3. P0-3, P1-1 & P2-1: `SyncIcebergTransactionalSink` intra-epoch `Upsert(5) + DeleteByKey(5)` and
     //    `Upsert(7, "v1") + Upsert(7, "v2")` fold cleanly at `seq = S`, `Append` retry is idempotent
     //    via `deltaring.epoch_id`, and `at_snapshot(snap1)` returns `snap1`'s historical `schema_id`!
     let tmp = ScopedTempDir::new("stage2_p0_ice");
     let ice_dir = tmp.path().join("tbl");
     let ice_id = TableId::new("lake", "tbl");
-    let mut ice_sink = IcebergTransactionalSink::new(
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).unwrap());
+    let mut ice_sink = SyncIcebergTransactionalSink::new(
         ice_id.clone(),
         vec!["id".into()],
-        LocalIcebergV2Committer::open_or_create(&ice_dir, "tbl").unwrap(),
+        SyncIcebergV2Committer::open_or_create(ice_be, "tbl", Vec::new()).unwrap(),
     );
     assert!(ice_sink.inspect_table(&TableId::new("lake", "wrong")).is_err());
 
@@ -653,11 +674,11 @@ fn adversarial_p0_p1_regressions_single_txn_crash_not_null_delete_relax_intra_ep
     ice_sink.commit_epoch(&t2).unwrap();
 
     // `at_snapshot(snap1)` MUST return `snap1`'s 2-column schema (NOT `s_v2`'s 3-column schema)!
-    let mut src_snap1 = LocalIcebergV2Source::open(&ice_dir, ice_id.clone()).unwrap().at_snapshot(snap1);
+    let mut src_snap1 = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_dir).unwrap()), ice_id.clone()).unwrap().at_snapshot(snap1);
     assert_eq!(src_snap1.table_spec(&ice_id).unwrap().schema.fields().len(), 2);
 
     // Latest snapshot MUST contain ONLY `id=1 ("one")` and `id=7 ("seven_v2")` (ZERO ghost `id=5`, ZERO duplicate `id=7`)!
-    let mut src_latest = LocalIcebergV2Source::open(&ice_dir, ice_id.clone()).unwrap();
+    let mut src_latest = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_dir).unwrap()), ice_id.clone()).unwrap();
     let spec_latest = src_latest.table_spec(&ice_id).unwrap();
     assert_eq!(spec_latest.schema.fields().len(), 3);
     let mut got = Vec::new();

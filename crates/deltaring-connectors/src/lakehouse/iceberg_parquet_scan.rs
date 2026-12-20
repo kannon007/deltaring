@@ -1,8 +1,6 @@
-//! Iceberg v2 Schema-to-Arrow Decoder, `PARQUET:field_id` Batch Projection & Equality-Delete Filter Loader.
+//! Iceberg v2 Schema-to-Arrow Decoder, `PARQUET:field_id` Batch Projection & Upsert Sanitizer.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
@@ -11,13 +9,10 @@ use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
-use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
-use deltaring_connector::{with_logical_type, ConnectorError, LogicalType, LOGICAL_TYPE_META_KEY};
-use deltaring_core::{DeltaBatch, FrameEnvelope};
+use deltaring_connector::{with_logical_type, LogicalType, LOGICAL_TYPE_META_KEY};
 
 use crate::error::LakehouseError;
 use crate::lakehouse::iceberg_model::{IcebergSchema, PARQUET_FIELD_ID_KEY};
-use crate::lakehouse::iceberg_source::{IcebergDataFileTask, IcebergEqDeleteRef};
 
 /// Converts an Iceberg v2 primitive type string back into canonical Arrow [`DataType`].
 pub fn iceberg_type_to_arrow(raw: &str) -> Result<(DataType, Option<LogicalType>), LakehouseError> {
@@ -105,48 +100,6 @@ pub(crate) fn project_parquet_batch_by_field_id(
         .map_err(|e| LakehouseError::InvalidInput(e.to_string()))
 }
 
-pub(crate) type LoadedEqDeleteSet = (Vec<usize>, RowConverter, HashSet<Vec<u8>>);
-
-pub(crate) fn load_eq_delete_set(
-    table_root: &Path,
-    del_ref: &IcebergEqDeleteRef,
-    table_schema: &SchemaRef,
-) -> Result<LoadedEqDeleteSet, LakehouseError> {
-    let mut col_indices = Vec::with_capacity(del_ref.equality_ids.len());
-    let mut del_fields = Vec::with_capacity(del_ref.equality_ids.len());
-    let mut sort_fields = Vec::with_capacity(del_ref.equality_ids.len());
-    for &fid in &del_ref.equality_ids {
-        let (idx, f) = table_schema
-            .fields()
-            .iter()
-            .enumerate()
-            .find(|(_, f)| {
-                f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()) == Some(fid)
-            })
-            .ok_or_else(|| {
-                LakehouseError::InvalidInput(format!("equality field_id {fid} missing from table schema"))
-            })?;
-        col_indices.push(idx);
-        del_fields.push((**f).clone());
-        sort_fields.push(SortField::new(f.data_type().clone()));
-    }
-    let del_target = Arc::new(Schema::new(del_fields));
-    let conv = RowConverter::new(sort_fields).map_err(|e| LakehouseError::InvalidInput(e.to_string()))?;
-    let file = File::open(table_root.join(&del_ref.rel_path))?;
-    let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
-    let mut keys = HashSet::new();
-    for rb in reader {
-        let projected = project_parquet_batch_by_field_id(&rb?, &del_target)?;
-        let rows = conv
-            .convert_columns(projected.columns())
-            .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?;
-        for r in 0..projected.num_rows() {
-            keys.insert(rows.row(r).as_ref().to_vec());
-        }
-    }
-    Ok((col_indices, conv, keys))
-}
-
 /// Deduplicates `aligned_upserts` by `eq_schema` (last-row-wins) and removes any key present in
 /// `explicit_deletes` so a single Iceberg v2 snapshot never writes duplicate or deleted PKs at `seq = S`.
 pub(crate) fn sanitize_upserts_against_deletes(
@@ -196,140 +149,4 @@ pub(crate) fn sanitize_upserts_against_deletes(
     let mut keep: Vec<u32> = last_by_pk.into_values().collect();
     keep.sort_unstable();
     Ok(vec![take_record_batch(&combined, &UInt32Array::from(keep))?])
-}
-
-/// Lazy streaming Iceberg split iterator decoding one Parquet file & row-group batch at a time
-/// in `O(batch_size)` RAM instead of materializing full splits.
-pub(crate) struct IcebergSplitIter {
-    table_root: PathBuf,
-    target_schema: SchemaRef,
-    batch_size: usize,
-    split_id: u64,
-    seq: u32,
-    pending_files: VecDeque<IcebergDataFileTask>,
-    active: Option<(ParquetRecordBatchReader, Vec<LoadedEqDeleteSet>)>,
-    finished: bool,
-}
-
-impl IcebergSplitIter {
-    pub(crate) fn new(
-        table_root: PathBuf,
-        target_schema: SchemaRef,
-        batch_size: usize,
-        split_id: u64,
-        files: Vec<IcebergDataFileTask>,
-    ) -> Self {
-        Self {
-            table_root,
-            target_schema,
-            batch_size,
-            split_id,
-            seq: 1,
-            pending_files: VecDeque::from(files),
-            active: None,
-            finished: false,
-        }
-    }
-
-    fn open_next_file(&mut self) -> Result<bool, ConnectorError> {
-        let Some(task) = self.pending_files.pop_front() else {
-            return Ok(false);
-        };
-        let mut del_filters = Vec::with_capacity(task.equality_deletes.len());
-        for d in &task.equality_deletes {
-            del_filters.push(load_eq_delete_set(&self.table_root, d, &self.target_schema)?);
-        }
-        let file = File::open(self.table_root.join(&task.data_rel_path))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(LakehouseError::from)?
-            .with_batch_size(self.batch_size)
-            .build()
-            .map_err(LakehouseError::from)?;
-        self.active = Some((reader, del_filters));
-        Ok(true)
-    }
-
-    fn apply_deletes_and_wrap(
-        &mut self,
-        raw: RecordBatch,
-        del_filters: &[LoadedEqDeleteSet],
-    ) -> Result<Option<DeltaBatch>, ConnectorError> {
-        let mut batch = project_parquet_batch_by_field_id(&raw, &self.target_schema)?;
-        for (col_indices, conv, del_keys) in del_filters {
-            if batch.num_rows() == 0 || del_keys.is_empty() {
-                continue;
-            }
-            let key_cols: Vec<ArrayRef> =
-                col_indices.iter().map(|&i| Arc::clone(batch.column(i))).collect();
-            let rows = conv.convert_columns(&key_cols)?;
-            let mut keep = Vec::with_capacity(batch.num_rows());
-            for r in 0..batch.num_rows() {
-                if !del_keys.contains(rows.row(r).as_ref()) {
-                    keep.push(r as u32);
-                }
-            }
-            if keep.len() < batch.num_rows() {
-                batch = take_record_batch(&batch, &UInt32Array::from(keep))?;
-            }
-        }
-        if batch.num_rows() == 0 {
-            return Ok(None);
-        }
-        let env = FrameEnvelope::new_data(
-            1,
-            1,
-            0,
-            self.split_id.saturating_add(1),
-            0,
-            self.seq,
-            batch.num_rows() as u32,
-        );
-        self.seq = self.seq.saturating_add(1);
-        Ok(Some(DeltaBatch::try_new(env, batch, None, None)?))
-    }
-}
-
-impl Iterator for IcebergSplitIter {
-    type Item = Result<DeltaBatch, ConnectorError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.finished {
-            return None;
-        }
-        loop {
-            if self.active.is_none() {
-                match self.open_next_file() {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        self.finished = true;
-                        return None;
-                    }
-                    Err(e) => {
-                        self.finished = true;
-                        return Some(Err(e));
-                    }
-                }
-            }
-            let (mut reader, del_filters) = self.active.take().expect("active reader");
-            match reader.next() {
-                Some(Ok(rb)) => {
-                    let res = self.apply_deletes_and_wrap(rb, &del_filters);
-                    self.active = Some((reader, del_filters));
-                    match res {
-                        Ok(Some(qb)) => return Some(Ok(qb)),
-                        Ok(None) => continue,
-                        Err(e) => {
-                            self.finished = true;
-                            return Some(Err(e));
-                        }
-                    }
-                }
-                Some(Err(e)) => {
-                    self.finished = true;
-                    return Some(Err(LakehouseError::from(e).into()));
-                }
-                None => continue,
-            }
-        }
-    }
 }

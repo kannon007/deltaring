@@ -6,7 +6,7 @@
 //! 3. `LoweringPath::VNodeCompaction` (`500,000` Z-set `+1/-1` algebraic updates across keys)
 //! 4. `VNodeFingerprintTracker` (`1,000,000` rows into `32,768` VNode buckets + `diff_drifted_vnodes`)
 //! 5. `VoqCoordinator` (`200` multiplexed tables + single-table Fjall `voq_backlog` spill & replay)
-//! 6. `IcebergTransactionalSink` + `LocalIcebergV2Source` (`196,608` rows write + Equality Delete + MoR scan)
+//! 6. `SyncIcebergTransactionalSink` + `SyncIcebergV2Source` (`196,608` rows write + Equality Delete + MoR scan)
 
 #![forbid(unsafe_code)]
 
@@ -22,7 +22,9 @@ use deltaring_connector::{
     SplitReader, TableId, TableSchemaPlan, TransactionalTableSink, VNodeFingerprintTracker,
     VoqConfig, VoqCoordinator, WriteMode,
 };
-use deltaring_connectors::{IcebergTransactionalSink, LocalIcebergV2Committer, LocalIcebergV2Source};
+use deltaring_connectors::{
+    LocalFsBackend, SyncIcebergTransactionalSink, SyncIcebergV2Committer, SyncIcebergV2Source,
+};
 use deltaring_core::{FrameEnvelope, DeltaBatch};
 use deltaring_state::{FjallStateStore, ScopedTempDir, StateStore};
 
@@ -215,11 +217,12 @@ fn main() {
         0.2 / dt_voq.as_secs_f64()
     );
 
-    // 6. Iceberg v2 Write (196,608 rows) + Equality Delete (1,000 keys) + LocalIcebergV2Source MoR Scan
+    // 6. Iceberg v2 Write (196,608 rows) + Equality Delete (1,000 keys) + SyncIcebergV2Source MoR Scan
     let ice_dir = tmp.join("iceberg_bench");
-    let committer = LocalIcebergV2Committer::open_or_create(&ice_dir, "bench_tbl").unwrap();
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).unwrap());
+    let committer = SyncIcebergV2Committer::open_or_create(ice_be, "bench_tbl", Vec::new()).unwrap();
     let tbl_id = TableId::new("lake", "bench_tbl");
-    let mut ice_sink = IcebergTransactionalSink::new(tbl_id.clone(), pk.clone(), committer);
+    let mut ice_sink = SyncIcebergTransactionalSink::new(tbl_id.clone(), pk.clone(), committer);
     ice_sink
         .apply_plan(
             &tbl_id,
@@ -254,7 +257,7 @@ fn main() {
     let dt_ice_del = t_del.elapsed();
 
     let t_scan = Instant::now();
-    let mut src = LocalIcebergV2Source::open(&ice_dir, tbl_id.clone()).unwrap().with_pk_columns(pk);
+    let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_dir).unwrap()), tbl_id.clone()).unwrap().with_pk_columns(pk);
     let spec = src.table_spec(&tbl_id).unwrap();
     let mut cur = None;
     let mut scanned = 0usize;

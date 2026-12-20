@@ -228,6 +228,8 @@ fn all_benchmark_job_yamls_parse_and_validate() {
         "pg_to_clickhouse.yaml",
         "pg_to_iceberg_multi.yaml",
         "pg_to_clickhouse_multi.yaml",
+        "mysql_to_clickhouse.yaml",
+        "pg_to_iceberg_s3.yaml",
     ] {
         let path = bench_dir.join(name);
         let raw = fs::read_to_string(&path)

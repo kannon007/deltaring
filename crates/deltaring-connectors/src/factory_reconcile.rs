@@ -1,6 +1,6 @@
 //! C1 Sink Readback Factory (`deltaring-connectors::factory_reconcile`).
 //!
-//! Reuses existing `PgCatalogSplitAdapter`, `MysqlCatalogSplitAdapter`, and `LocalIcebergV2Source`
+//! Reuses existing `PgCatalogSplitAdapter`, `MysqlCatalogSplitAdapter`, and `SyncIcebergV2Source`
 //! so `deltaring reconcile` scans and hot-repairs target sinks with zero duplicate wire clients.
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
@@ -81,7 +81,8 @@ pub fn open_sink_as_batch_source(
             } else {
                 path.join(&target_table.namespace).join(&target_table.name)
             };
-            let src = crate::lakehouse::LocalIcebergV2Source::open(root, target_table.clone())?
+            let backend = std::sync::Arc::new(crate::lakehouse::LocalFsBackend::open_existing(&root)?);
+            let src = crate::lakehouse::SyncIcebergV2Source::open(backend, target_table.clone())?
                 .with_pk_columns(pk_columns.to_vec());
             Ok(Box::new(src))
         }

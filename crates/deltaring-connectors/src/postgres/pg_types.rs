@@ -99,27 +99,7 @@ pub fn pg_oid_to_arrow_type(type_oid: u32) -> Result<DataType, PgWalError> {
     Ok(pg_col_to_arrow_type(type_oid, -1))
 }
 
-#[inline]
-const fn is_leap_year(year: i64) -> bool { (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0) }
-
-/// Converts a proleptic Gregorian astronomical civil date (`year = 0` is `1 BC`) into
-/// signed days since `1970-01-01` using Howard Hinnant's exact civil-to-days algorithm.
-pub fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i32> {
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
-        _ => return None,
-    };
-    if day < 1 || day > max_day { return None; }
-    let y = if month <= 2 { year.checked_sub(1)? } else { year };
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let (m, d) = (i64::from(month), i64::from(day));
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?;
-    i32::try_from(days).ok()
-}
+pub use deltaring_core::days_from_civil;
 
 fn strip_bc_suffix(s: &str) -> (&str, bool) {
     s.strip_suffix(" BC").or_else(|| s.strip_suffix(" bc")).map_or((s, false), |r| (r, true))

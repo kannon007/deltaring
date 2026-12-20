@@ -37,13 +37,13 @@ use deltaring_connectors::{
     serve_mongo_sidecar_loop, validate_mongo_cdc_preflight,
     validate_mongo_cdc_preflight_for_target, AdbcDialectExecutor, AdbcDialectSink,
     AdbcDialectSource, BeginTxnResponse, DiscoveredMysqlColumn, DiscoveredMysqlTable,
-    EnterpriseRdbmsDialect, IcebergTransactionalSink, InMemoryMongoBackend, LakehouseError,
-    LocalIcebergV2Committer, LocalIcebergV2Source, MongoSchemaMode, MongoSidecarConnector,
-    MysqlBinlogCursor, MysqlBinlogDecoder, MysqlCatalogSplitAdapter, MysqlCommitMode, MysqlError,
-    MysqlPkToken, MysqlQueryResult, MysqlSplitBound, MysqlSqlExecutor, MysqlTransactionalSink,
-    OlapDdlExecutor, OlapDescribeRow, OlapDialect, OlapTableSink, OracleDialect, PgCommitMode,
-    PgSqlExecutor, PgTransactionalSink, SqlServerDialect, StarRocks2PcCommitter,
-    StarRocksTransport,
+    EnterpriseRdbmsDialect, InMemoryMongoBackend, LakehouseError, LocalFsBackend, MongoSchemaMode,
+    MongoSidecarConnector, MysqlBinlogCursor, MysqlBinlogDecoder, MysqlCatalogSplitAdapter,
+    MysqlCommitMode, MysqlError, MysqlPkToken, MysqlQueryResult, MysqlSplitBound, MysqlSqlExecutor,
+    MysqlTransactionalSink, OlapDdlExecutor, OlapDescribeRow, OlapDialect, OlapTableSink,
+    OracleDialect, PgCommitMode, PgSqlExecutor, PgTransactionalSink, SqlServerDialect,
+    StarRocks2PcCommitter, StarRocksTransport, SyncIcebergTransactionalSink,
+    SyncIcebergV2Committer, SyncIcebergV2Source,
 };
 use deltaring_core::{FrameEnvelope, DeltaBatch};
 use deltaring_state::{FjallStateStore, MemStateStore, ScopedTempDir};
@@ -147,7 +147,7 @@ impl MultiplexedCdcStream for QueueCdc {
 }
 
 fn count_iceberg_rows(ice_dir: &std::path::Path, tbl: &TableId) -> usize {
-    let mut src = LocalIcebergV2Source::open(ice_dir, tbl.clone()).unwrap();
+    let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(ice_dir).unwrap()), tbl.clone()).unwrap();
     let spec = src.table_spec(tbl).unwrap();
     let mut cur = None;
     let mut rows = 0usize;
@@ -170,14 +170,14 @@ fn review_group_a_non2pc_window1_fence_prior_safe_watermark_async_ddl_quarantine
     let tbl = TableId::new("lake", "items");
     let spec = TableSpec::new(tbl.clone(), Arc::clone(&schema), vec!["id".into()]);
 
-    // A-01: Non-2PC `IcebergTransactionalSink` Window-1 crash (`CrashAfterPrepareBeforeManifest`) on row 1,
+    // A-01: Non-2PC `SyncIcebergTransactionalSink` Window-1 crash (`CrashAfterPrepareBeforeManifest`) on row 1,
     // followed by coalescing `[row 1, row 2]` into `epoch_id = 1`: MUST commit BOTH rows (zero dropped rows)!
     let ice_dir = tmp.join("ice_a01");
     let mut ckpt_store = FsSyncCheckpointStore::new(tmp.join("ckpt_a01")).unwrap();
-    let mut ice_sink = IcebergTransactionalSink::new(
+    let mut ice_sink = SyncIcebergTransactionalSink::new(
         tbl.clone(),
         vec!["id".into()],
-        LocalIcebergV2Committer::open_or_create(&ice_dir, "items").unwrap(),
+        SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&ice_dir).unwrap()), "items", Vec::new()).unwrap(),
     );
     ice_sink.apply_plan(&tbl, &TableSchemaPlan::CreateTable { schema: Arc::clone(&schema), pk_columns: vec!["id".into()] }).unwrap();
     let cb1 = ChangelogBatch::from_deltaring(mk_qb(
@@ -207,7 +207,7 @@ fn review_group_a_non2pc_window1_fence_prior_safe_watermark_async_ddl_quarantine
     assert_eq!(ledger.sink_committed_rows, 2);
     assert_eq!(count_iceberg_rows(&ice_dir, &tbl), 2, "A-01: Window-1 crash + coalesced retry must preserve both rows");
 
-    // A-11: `Truncated` / 0-row `OverwriteTable` on `IcebergTransactionalSink` & `OlapTableSink` MUST wipe rows!
+    // A-11: `Truncated` / 0-row `OverwriteTable` on `SyncIcebergTransactionalSink` & `OlapTableSink` MUST wipe rows!
     let prog2 = TableSyncProgress {
         phase: SyncPhase::LiveStreaming, split_cursor: None, inflight_splits: Vec::new(),
         high_fence: None, committed_cursor: Some(OpaqueCursor::from_u64(20)),

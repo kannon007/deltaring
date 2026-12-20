@@ -28,6 +28,10 @@ from bench_lib.docker_ops import (
     wait_http_ok,
     wait_pg_ready,
 )
+from bench_lib.extra_tracks import (
+    run_deltaring_mysql_to_clickhouse,
+    run_deltaring_pg_to_iceberg_s3,
+)
 from bench_lib.multi_tracks import (
     run_baseline_debezium_clickhouse_multi,
     run_deltaring_pg_to_clickhouse_multi,
@@ -51,7 +55,9 @@ PG_IMAGE = "postgres:16-alpine"
 CH_IMAGE = "clickhouse/clickhouse-server:24-alpine"
 SINGLE_TRACKS = ["pg-to-iceberg", "pg-to-clickhouse", "baseline-debezium-clickhouse"]
 MULTI_TRACKS = ["pg-to-iceberg-multi", "pg-to-clickhouse-multi", "baseline-debezium-clickhouse-multi"]
+EXTRA_TRACKS = ["mysql-to-clickhouse", "pg-to-iceberg-s3"]
 ALL_TRACKS = SINGLE_TRACKS + MULTI_TRACKS
+VALID_TRACKS = ALL_TRACKS + EXTRA_TRACKS
 
 
 def parse_pg_oracle(raw: str) -> tuple[int, str]:
@@ -595,9 +601,10 @@ def main() -> int:
     parser.add_argument(
         "--tracks",
         default="pg-to-iceberg,pg-to-clickhouse",
-        help="Comma-separated tracks or group alias: 'all', 'single', 'multi' "
+        help="Comma-separated tracks or group alias: 'all' (6 core PG/Debezium tracks), 'single', 'multi', 'extra' "
         "(pg-to-iceberg,pg-to-clickhouse,baseline-debezium-clickhouse,"
-        "pg-to-iceberg-multi,pg-to-clickhouse-multi,baseline-debezium-clickhouse-multi)",
+        "pg-to-iceberg-multi,pg-to-clickhouse-multi,baseline-debezium-clickhouse-multi,"
+        "mysql-to-clickhouse,pg-to-iceberg-s3)",
     )
     parser.add_argument("--multi-tables", type=int, default=32, help="Number of tables for *-multi tracks (default: 32)")
     parser.add_argument("--rows", type=int, default=None, help="Override snapshot row count")
@@ -618,11 +625,13 @@ def main() -> int:
         selected = list(SINGLE_TRACKS)
     elif raw_tracks == "multi":
         selected = list(MULTI_TRACKS)
+    elif raw_tracks == "extra":
+        selected = list(EXTRA_TRACKS)
     else:
         selected = [t.strip() for t in raw_tracks.split(",") if t.strip()]
     for t in selected:
-        if t not in ALL_TRACKS:
-            parser.error(f"unknown track '{t}' (valid: {', '.join(ALL_TRACKS)}, or all/single/multi)")
+        if t not in VALID_TRACKS:
+            parser.error(f"unknown track '{t}' (valid: {', '.join(VALID_TRACKS)}, or all/single/multi/extra)")
 
     meta = collect_host_metadata(args.deltaring_image)
     results: list[dict[str, Any]] = []
@@ -704,6 +713,36 @@ def main() -> int:
                     kafka_heap=preset.kafka_heap,
                     connect_heap=preset.connect_heap,
                     parse_pg_oracle=parse_pg_oracle,
+                )
+            )
+        elif track == "mysql-to-clickhouse":
+            results.append(
+                run_deltaring_mysql_to_clickhouse(
+                    bench_dir=BENCH_DIR,
+                    snapshot_rows=snapshot_rows,
+                    cdc_events=cdc_events,
+                    cdc_chunk=cdc_chunk,
+                    shared_buffers=preset.pg_shared_buffers,
+                    deltaring_image=args.deltaring_image,
+                    start_clickhouse=start_clickhouse,
+                    read_deltaring_status=read_deltaring_status,
+                    wait_deltaring_streaming=wait_deltaring_streaming,
+                    parse_oracle=parse_pg_oracle,
+                )
+            )
+        elif track == "pg-to-iceberg-s3":
+            results.append(
+                run_deltaring_pg_to_iceberg_s3(
+                    bench_dir=BENCH_DIR,
+                    snapshot_rows=snapshot_rows,
+                    cdc_events=cdc_events,
+                    cdc_chunk=cdc_chunk,
+                    shared_buffers=preset.pg_shared_buffers,
+                    deltaring_image=args.deltaring_image,
+                    start_postgres=start_postgres,
+                    read_deltaring_status=read_deltaring_status,
+                    wait_deltaring_streaming=wait_deltaring_streaming,
+                    parse_oracle=parse_pg_oracle,
                 )
             )
 

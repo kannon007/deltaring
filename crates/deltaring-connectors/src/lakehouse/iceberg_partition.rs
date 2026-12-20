@@ -15,6 +15,7 @@ use arrow_array::{
 use arrow_schema::DataType;
 use arrow_select::take::take_record_batch;
 use deltaring_connector::IcebergPartitionFieldSpec;
+use deltaring_core::civil_from_days;
 
 use crate::error::LakehouseError;
 use crate::http_sync::uri_encode_component;
@@ -307,19 +308,6 @@ fn extract_hours(col: &dyn Array, row: usize) -> Result<i64, LakehouseError> {
         DataType::Date32 => Ok(i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row)) * 24),
         other => Err(LakehouseError::InvalidInput(format!("hour partition requires Timestamp or Date32, got {other:?}"))),
     }
-}
-
-pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (y + i64::from(m <= 2), m, d)
 }
 
 pub fn format_partition_dir(vals: &[PartitionValue], fields: &[IcebergPartitionField]) -> String {

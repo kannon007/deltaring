@@ -1,7 +1,6 @@
-//! Thin Sink Plugin Contracts (`SinkSchemaAdmin`, `TransactionalTableSink`, `LakehouseTableSink`).
+//! Thin Sink Plugin Contracts (`SinkSchemaAdmin`, `TransactionalTableSink`).
 
 use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
 
 use crate::model::{
     ChangelogBatch, ConnectorError, SinkCapabilities, TableId, TableSpec, WriteMode,
@@ -82,32 +81,4 @@ pub trait TransactionalTableSink {
         txn_label: &str,
         token: Option<&PreparedToken>,
     ) -> Result<(), ConnectorError>;
-}
-
-/// High-level unified commit receipt for single-call batch/epoch table sinks.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SinkCommitReceipt {
-    pub sink_kind: &'static str,
-    pub version_or_epoch: u64,
-    pub rows_written: u64,
-    pub schema_changed: bool,
-}
-
-/// Ergonomic downstream-agnostic table sink facade combining schema evolution + epoch commit
-/// across Iceberg v2, StarRocks, Apache Doris, and RDBMS targets.
-pub trait LakehouseTableSink {
-    fn sink_kind(&self) -> &'static str;
-    fn ensure_table_schema(
-        &mut self,
-        schema: &SchemaRef,
-        pk_columns: &[String],
-        committed_at_ms: i64,
-    ) -> Result<bool, ConnectorError>;
-    fn write_epoch(
-        &mut self,
-        epoch_id: u64,
-        committed_at_ms: i64,
-        batches: &[RecordBatch],
-        pk_columns: &[String],
-    ) -> Result<SinkCommitReceipt, ConnectorError>;
 }

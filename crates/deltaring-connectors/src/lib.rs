@@ -75,8 +75,8 @@ pub use deltaring_connector::{
     diff_table_schema, diff_table_schema_with_renames, AdbcBatchIngress, AdbcBatchSink,
     AdbcPortConfig, AdbcPortError, ChunkPlanner, ChunkSpec, ColumnEvolution,
     ConnectorError, DbLogConfig, DbLogCursor, DbLogError, DbLogMetrics, DbLogWatermarkMachine,
-    DropColumnPolicy, LakehouseTableSink, SidecarAck, SidecarError, SidecarFrame, SidecarFrameKind,
-    SidecarFrameReader, SidecarFrameWriter, SinkCommitReceipt, TableSchemaPlan, WalMutation,
+    DropColumnPolicy, SidecarAck, SidecarError, SidecarFrame, SidecarFrameKind,
+    SidecarFrameReader, SidecarFrameWriter, TableSchemaPlan, WalMutation,
     WatermarkBound, DEFAULT_MAX_SIDECAR_FRAME_BYTES, DEFAULT_MAX_STAGED_OPS_PER_TXN, SIDECAR_MAGIC,
 };
 
@@ -147,8 +147,7 @@ pub use lakehouse::{
     IcebergFileStats, IcebergGcReport, IcebergMetadataLogEntry, IcebergPartitionField,
     IcebergPartitionSpec, IcebergRestClient, IcebergRestClientConfig, IcebergRestSink,
     IcebergRestSource, IcebergSchema, IcebergSnapshot, IcebergSnapshotLogEntry, IcebergSnapshotRef,
-    IcebergSortOrder, IcebergSplitPayload, IcebergTransactionalSink, LocalFsBackend,
-    LocalIcebergV2Committer, LocalIcebergV2Source, ManifestDataFile, ManifestEntryRecord,
+    IcebergSortOrder, IcebergSplitPayload, LocalFsBackend, ManifestDataFile, ManifestEntryRecord,
     ManifestListEntry, ObjectMetaInfo, ObjectStoreCheckpointFs, ObjectStoreFilesSink,
     ObjectStoreFilesSinkConfig,
     ObjectStoreFilesSource, ObjectStoreFilesSourceConfig, PartitionFieldSummary,

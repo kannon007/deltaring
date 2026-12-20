@@ -6,47 +6,9 @@
 use std::fmt::Write as _;
 
 use arrow_schema::TimeUnit;
+pub(crate) use deltaring_core::{civil_from_days, days_from_civil, format_decimal128};
 
 use crate::auth_crypto::{base64_decode, hex_lower};
-
-#[inline]
-const fn is_leap_year(year: i64) -> bool {
-    (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0)
-}
-
-/// Converts civil `(year, month, day)` to signed days since `1970-01-01`.
-pub(crate) fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i32> {
-    let max_day = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(year) { 29 } else { 28 },
-        _ => return None,
-    };
-    if day < 1 || day > max_day {
-        return None;
-    }
-    let y = if month <= 2 { year.checked_sub(1)? } else { year };
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let (m, d) = (i64::from(month), i64::from(day));
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?;
-    i32::try_from(days).ok()
-}
-
-/// Converts signed days since `1970-01-01` back to `(year, month, day)`.
-pub(crate) fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (y + i64::from(m <= 2), m, d)
-}
 
 /// Parses `YYYY-MM-DD` (or integer days since Unix epoch) into `Date32`.
 pub(crate) fn parse_date32(raw: &str) -> Option<i32> {
@@ -206,22 +168,6 @@ pub(crate) fn parse_decimal128(raw: &str, precision: u8, scale: i8) -> Option<i1
         return None;
     }
     Some(if neg { -acc } else { acc })
-}
-
-pub(crate) fn format_decimal128(val: i128, scale: i8) -> String {
-    let sign = if val < 0 { "-" } else { "" };
-    let abs = val.unsigned_abs();
-    if scale <= 0 {
-        return format!("{sign}{abs}{}", "0".repeat((-scale) as usize));
-    }
-    let sc = scale as usize;
-    let s = abs.to_string();
-    if s.len() <= sc {
-        format!("{sign}0.{}{s}", "0".repeat(sc - s.len()))
-    } else {
-        let split = s.len() - sc;
-        format!("{sign}{}.{}", &s[..split], &s[split..])
-    }
 }
 
 pub(crate) fn format_date32(days: i32) -> String {

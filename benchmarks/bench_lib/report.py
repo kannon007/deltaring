@@ -130,9 +130,10 @@ def render_markdown_report(meta: dict[str, Any], payload: dict[str, Any]) -> str
         lines.append("")
         lines.append(f"- **Sync Engine Containers**: `{', '.join(t.get('sync_containers', []))}`")
         snap_rows_track = t.get("snapshot_rows", payload["snapshot_rows"])
+        src_engine = t.get("source_engine", "PG")
         tables_label = f" across `{t['tables_count']}` tables" if t.get("tables_count", 1) > 1 else ""
         lines.append(
-            f"- **Source PG Size**: `{_fmt_num(t.get('pg_table_mib'), ' MiB')}`{tables_label} "
+            f"- **Source {src_engine} Size**: `{_fmt_num(t.get('pg_table_mib'), ' MiB')}`{tables_label} "
             f"(`{snap_rows_track:,}` snapshot rows, `{t.get('cdc_total_mutations', 0):,}` live CDC mutations)"
         )
         lines.append(
@@ -140,8 +141,8 @@ def render_markdown_report(meta: dict[str, Any], payload: dict[str, Any]) -> str
             f"(`{_fmt_num(t.get('snapshot_rows_per_sec'), ' rows/s')}`, `{_fmt_num(t.get('snapshot_mib_per_sec'), ' MiB/s')}`)"
         )
         lines.append(
-            f"- **Live CDC**: PG write `{_fmt_num(t.get('cdc_pg_write_s'), ' s')}`, "
-            f"tail catch-up after PG commit `{_fmt_num(t.get('cdc_catchup_ms'), ' ms')}`, "
+            f"- **Live CDC**: {src_engine} write `{_fmt_num(t.get('cdc_pg_write_s'), ' s')}`, "
+            f"tail catch-up after {src_engine} commit `{_fmt_num(t.get('cdc_catchup_ms'), ' ms')}`, "
             f"end-to-end CDC rate `{_fmt_num(t.get('cdc_events_per_sec'), ' events/s')}`"
         )
         lines.append(
@@ -161,7 +162,7 @@ def render_markdown_report(meta: dict[str, Any], payload: dict[str, Any]) -> str
                 f"`{_fmt_num(t.get('reconcile_s'), ' s')}`, all_matched=`{t.get('reconcile_all_matched')}`"
             )
         lines.append(
-            f"- **Oracle Verification**: PG `(rows={t.get('pg_final_rows')}, sum={t.get('pg_final_sum')})` "
+            f"- **Oracle Verification**: {src_engine} `(rows={t.get('pg_final_rows')}, sum={t.get('pg_final_sum')})` "
             f"vs Target `(rows={t.get('target_final_rows')}, sum={t.get('target_final_sum')})` -> "
             f"**{'PASS' if t.get('parity_ok') else 'FAIL'}**"
         )

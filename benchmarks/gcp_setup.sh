@@ -24,7 +24,9 @@ df -h /
 
 echo "==> Pre-pulling pinned benchmark images..."
 sudo docker pull postgres:16-alpine
+sudo docker pull mysql:8.0
 sudo docker pull clickhouse/clickhouse-server:24-alpine
+sudo docker pull chrislusf/seaweedfs:latest
 sudo docker pull apache/kafka:3.9.0
 sudo docker pull quay.io/debezium/connect:3.7.1.Final
 sudo docker pull "${DELTARING_IMAGE:-ghcr.io/kannon007/deltaring:latest}"

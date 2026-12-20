@@ -19,7 +19,7 @@ deltaring/
 ├── proto/
 │   └── deltaring_plan.proto        # 物理拓扑 PipelineTopology 与 b"DRJ1" CompiledJob 协议
 ├── crates/
-│   ├── deltaring-core/             # [L0 原语层] 64B FrameEnvelope、DeltaBatch、StringView 归一、DeterministicHasher64、Z-Weight 抵消、五项守恒账本、1-bit DLQ
+│   ├── deltaring-core/             # [L0 原语层] 64B FrameEnvelope、DeltaBatch、StringView 归一、DeterministicHasher64、Z-Weight 抵消、五项守恒账本、1-bit DLQ、fmt_util(日期/Decimal格式)
 │   ├── deltaring-state/            # [L1 状态层] VNodePagedColumn<T>、fs_atomic(原子写+Unix父目录fsync)、checkpoint_fs + checkpoint_mirror(本地/对象存储双写与读修复)、
 │   │                               #             RawTable+FreeList、ROF预取(prefetch.rs)、bloom、EpochOverlayStore<B>、FjallStateStore(含 PART_SCRATCH 无缓冲溢写)、SlateDbStateStore、snapshot_restore
 │   ├── deltaring-ring/             # [L1 调度层] rtrb SPSC、纯同步绑核执行器(受检排空+256条账本封顶)、checkpoint_staged(两步暂存发布)、checkpoint_gc、
@@ -46,7 +46,7 @@ deltaring/
 │   ├── jobs/                       # 6 套经 `examples_yaml_validate` 自动校验的生产模板（PG->Iceberg TLS、MySQL->CH、MySQL->Doris、Kafka->PG 脱敏、Mongo->Iceberg、PG 对账+外呼）
 │   ├── quickstart/                 # 2 套 3 分钟 Docker Compose 本地实时 CDC Demo（pg-to-iceberg、pg-to-clickhouse）
 │   └── wasm-guest-v2/              # Wasm 多列 ABI v2 极简 Rust 客户机示例模板
-├── benchmarks/                     # 零依赖 Python 3 端到端压测套件（单表/32表 PG->Iceberg/ClickHouse 对比 Debezium+Kafka）与 GCP 一键环境脚本
+├── benchmarks/                     # 零依赖 Python 3 端到端压测套件（单表/32表 PG->Iceberg/ClickHouse 对比 Debezium+Kafka，含 MySQL->CH 与 PG->Iceberg S3 跑道）与 GCP 一键环境脚本
 ├── scripts/
 │   ├── verify_release_gates.ps1    # 全自动发版门禁（静态红线、依赖守卫、Clippy、全测、release-max 三二进制自检、T4 长稳、T5 基准与 6 大真容器）
 │   ├── release_gate_thresholds.json# 性能与静态指标防退化阈值

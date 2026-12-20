@@ -3,7 +3,7 @@
 //! Strictly zero concrete database wire protocols and zero `tokio`:
 //! - Neutral Canonical IR (`LogicalType`, `TableSpec`, `ChangelogBatch`, `OpaqueCursor`, `SplitCursor`)
 //! - FLIP-27 lazy cursor `SplitEnumerator` + `SplitReader` + `MultiplexedCdcStream`
-//! - `SinkSchemaAdmin` + `TransactionalTableSink` + `LakehouseTableSink`
+//! - `SinkSchemaAdmin` + `TransactionalTableSink`
 //! - Switch-ASIC `VoqCoordinator` (non-blocking single-table async DDL backlog + giant-txn spill + bad-table quarantine)
 //! - MLIR 3-path `lowering` (`ZeroComputeSplice`, `OrderedOpStream` zero-HashMap `__op`, `VNodeCompaction`)
 //! - Invertible `u64` mod `2^64` `VNodeFingerprintTracker`
@@ -138,8 +138,7 @@ pub use schema_planner::{
     DropColumnPolicy, TableSchemaPlan, OVERFLOW_JSON_COLUMN,
 };
 pub use sink_api::{
-    LakehouseTableSink, PreparedToken, SinkCommitReceipt, SinkReceipt, SinkSchemaAdmin,
-    SinkWriteOp, TransactionalTableSink,
+    PreparedToken, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TransactionalTableSink,
 };
 pub use source_api::{
     CdcEvent, CursorFence, ManagedBatchSource, MultiplexedCdcStream, NamespaceFilter,

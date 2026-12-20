@@ -201,3 +201,21 @@ impl IcebergTableState {
         self.active_manifests = manifests;
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcebergEqDeleteRef {
+    pub rel_path: String,
+    pub equality_ids: Vec<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcebergDataFileTask {
+    pub data_rel_path: String,
+    pub record_count: u64,
+    pub equality_deletes: Vec<IcebergEqDeleteRef>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcebergSplitPayload {
+    pub files: Vec<IcebergDataFileTask>,
+}

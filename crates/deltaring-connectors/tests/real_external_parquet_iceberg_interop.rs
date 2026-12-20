@@ -41,7 +41,7 @@ use bytes::Bytes;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::basic::Encoding;
 use parquet::file::metadata::ParquetMetaDataReader;
-use deltaring_connectors::{IcebergCommitRequest, LocalIcebergV2Committer};
+use deltaring_connectors::{IcebergCommitRequest, LocalFsBackend, SyncIcebergV2Committer};
 use deltaring_ring::{export_batches_to_parquet_with_encoding, ParquetFloatEncoding};
 use deltaring_state::{ScopedTempDir, StaggeredStateShardMap};
 
@@ -128,8 +128,9 @@ fn verify_explicit_alp_bit_exact_roundtrip(alp_dir: &std::path::Path) {
         }
     }
 
-    // 2. Also verify LocalIcebergV2Committer::with_float_encoding(ParquetFloatEncoding::Alp)
-    let mut alp_committer = LocalIcebergV2Committer::open_or_create(alp_dir, "alp_ticks")
+    // 2. Also verify SyncIcebergV2Committer::with_float_encoding(ParquetFloatEncoding::Alp)
+    let alp_be = Arc::new(LocalFsBackend::open_or_create(alp_dir).expect("open alp backend"));
+    let mut alp_committer = SyncIcebergV2Committer::open_or_create(alp_be, "alp_ticks", Vec::new())
         .expect("open alp iceberg")
         .with_float_encoding(ParquetFloatEncoding::Alp);
     assert_eq!(alp_committer.float_encoding(), ParquetFloatEncoding::Alp);
@@ -152,7 +153,7 @@ fn verify_explicit_alp_bit_exact_roundtrip(alp_dir: &std::path::Path) {
         .expect("price col");
     assert!(
         px_col.encodings().any(|e| e == Encoding::ALP),
-        "expected Encoding::ALP in LocalIcebergV2Committer with_float_encoding(Alp)"
+        "expected Encoding::ALP in SyncIcebergV2Committer with_float_encoding(Alp)"
     );
 }
 
@@ -164,8 +165,9 @@ fn real_external_parquet_fastavro_and_pyiceberg_full_v2_interop() {
 
     // (1) Standard Iceberg v2 Multi-Epoch Table with Schema Evolution & Rich Types
     let iceberg_dir = root.join("iceberg_v2_main");
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&iceberg_dir).expect("open iceberg backend"));
     let mut committer =
-        LocalIcebergV2Committer::open_or_create(&iceberg_dir, "ticks_interop").expect("open iceberg");
+        SyncIcebergV2Committer::open_or_create(ice_be, "ticks_interop", Vec::new()).expect("open iceberg");
 
     let s1 = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -260,8 +262,9 @@ fn real_external_parquet_fastavro_and_pyiceberg_full_v2_interop() {
 
     // Additional rich-types Iceberg v2 table (Boolean, Decimal128, Date64->Date32, timestamptz)
     let rich_dir = root.join("iceberg_v2_rich");
+    let rich_be = Arc::new(LocalFsBackend::open_or_create(&rich_dir).expect("open rich backend"));
     let mut rich_committer =
-        LocalIcebergV2Committer::open_or_create(&rich_dir, "rich_types").expect("open rich");
+        SyncIcebergV2Committer::open_or_create(rich_be, "rich_types", Vec::new()).expect("open rich");
     let rich_schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("flag", DataType::Boolean, false),

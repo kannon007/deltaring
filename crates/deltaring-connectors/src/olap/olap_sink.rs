@@ -1,18 +1,16 @@
 //! Unified StarRocks / Apache Doris table sink (`OlapTableSink`) implementing:
 //! - [`SinkSchemaAdmin`] (`DESCRIBE` live reflection + online `ALTER TABLE`)
 //! - [`TransactionalTableSink`] (lazy 2PC begin on non-empty load, zero-HashMap `__op` `OrderedChangelog`,
-//!   `NOT NULL`-safe `DeleteByKey`, and 2PC `PreparedToken` post-restart recovery)
-//! - [`LakehouseTableSink`] (ergonomic single-call epoch facade).
+//!   `NOT NULL`-safe `DeleteByKey`, and 2PC `PreparedToken` post-restart recovery).
 
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    apply_evolutions_to_schema, normalize_schema_identifiers, plan_sink_table_schema, CasePolicy,
-    CommitGuarantee, ConnectorError, DropColumnPolicy, LakehouseTableSink, OlapDatePartitionSpec,
-    PreparedToken, SinkCapabilities, SinkCommitReceipt, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
-    TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
+    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, DropColumnPolicy,
+    OlapDatePartitionSpec, PreparedToken, SinkCapabilities, SinkReceipt, SinkSchemaAdmin,
+    SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
 use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
@@ -65,6 +63,7 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
     }
 
     pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
+    pub fn drop_policy(&self) -> DropColumnPolicy { self.drop_policy }
     pub fn with_date_partition(mut self, part: Option<OlapDatePartitionSpec>) -> Self { self.date_partition = part; self }
 
     pub fn target_schema(&self) -> Option<&SchemaRef> { self.target_schema.as_ref() }
@@ -187,6 +186,11 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> SinkSchemaAdmin for OlapTableSin
                 self.target_schema = Some(Arc::clone(&schema));
             }
             return Ok(Some(TableSpec::new(table.clone(), schema, self.pk_columns.clone())));
+        }
+        if table == &self.table_id {
+            if let Some(ref schema) = self.target_schema {
+                return Ok(Some(TableSpec::new(table.clone(), Arc::clone(schema), self.pk_columns.clone())));
+            }
         }
         Ok(None)
     }
@@ -363,36 +367,5 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         };
         self.committer.abort_label(txn_label, txn_id)?;
         Ok(())
-    }
-}
-
-impl<T: StarRocksTransport, D: OlapDdlExecutor> LakehouseTableSink for OlapTableSink<T, D> {
-    fn sink_kind(&self) -> &'static str { self.dialect.as_str() }
-
-    fn ensure_table_schema(&mut self, schema: &SchemaRef, pk_columns: &[String], _ts: i64) -> Result<bool, ConnectorError> {
-        self.refresh_live_schema_if_needed()?;
-        let ex_norm = self.target_schema.as_ref().map(|s| normalize_schema_identifiers(s, CasePolicy::Lowercase, false)).transpose()?;
-        let in_norm = normalize_schema_identifiers(schema, CasePolicy::Lowercase, false)?;
-        let pks_lc: Vec<String> = pk_columns.iter().map(|k| k.to_ascii_lowercase()).collect();
-        let plan = plan_sink_table_schema(ex_norm.as_deref(), in_norm.as_ref(), &pks_lc, self.drop_policy, false)?;
-        Ok(self.apply_plan_internal(plan)?)
-    }
-
-    fn write_epoch(&mut self, epoch_id: u64, ts: i64, batches: &[RecordBatch], pk_columns: &[String]) -> Result<SinkCommitReceipt, ConnectorError> {
-        let mut schema_changed = false;
-        if let Some(first) = batches.first() {
-            schema_changed = self.ensure_table_schema(&first.schema(), pk_columns, ts)?;
-        }
-        if batches.iter().map(RecordBatch::num_rows).sum::<usize>() == 0 {
-            return Ok(SinkCommitReceipt { sink_kind: self.sink_kind(), version_or_epoch: epoch_id, rows_written: 0, schema_changed });
-        }
-        let aligned: Vec<RecordBatch> = batches.iter().map(|b| self.align_batch(b)).collect::<Result<_, _>>()?;
-        let receipt = self.committer.commit_epoch_batches(epoch_id, &aligned)?;
-        Ok(SinkCommitReceipt {
-            sink_kind: self.sink_kind(),
-            version_or_epoch: receipt.epoch_id,
-            rows_written: if receipt.skipped_duplicate { 0 } else { receipt.rows_loaded },
-            schema_changed,
-        })
     }
 }

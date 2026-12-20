@@ -21,12 +21,20 @@ use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchR
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::{decode_manifest_file, decode_manifest_list};
 use crate::lakehouse::iceberg_backend::load_latest_metadata_from_backend;
-use crate::lakehouse::iceberg_model::{IcebergTableState, TableMetadataV2, PARQUET_FIELD_ID_KEY};
+use crate::lakehouse::iceberg_model::{
+    IcebergDataFileTask, IcebergEqDeleteRef, IcebergSplitPayload, IcebergTableState,
+    TableMetadataV2, PARQUET_FIELD_ID_KEY,
+};
 use crate::lakehouse::iceberg_parquet_scan::{
     iceberg_schema_to_arrow, project_parquet_batch_by_field_id,
 };
-use crate::lakehouse::iceberg_source::{IcebergDataFileTask, IcebergEqDeleteRef, IcebergSplitPayload};
 use crate::lakehouse::storage::SyncObjectBackend;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum IcebergScanRange {
+    LatestOrPinned(Option<i64>),
+    Incremental { from_excl: Option<i64>, to_incl: i64 },
+}
 
 /// Pure-sync backend-agnostic Iceberg v2 source (`LocalFsBackend` or `S3SyncBackend`).
 pub struct SyncIcebergV2Source {
@@ -34,7 +42,8 @@ pub struct SyncIcebergV2Source {
     table_id: TableId,
     pk_columns: Vec<String>,
     metadata: TableMetadataV2,
-    from_snapshot_excl: Option<i64>,
+    scan_range: IcebergScanRange,
+    initial_from_snapshot: Option<i64>,
     batch_size: usize,
     planned: Option<Vec<IcebergDataFileTask>>,
 }
@@ -43,48 +52,74 @@ impl SyncIcebergV2Source {
     pub fn open(backend: Arc<dyn SyncObjectBackend>, table_id: TableId) -> Result<Self, LakehouseError> {
         let (_, metadata, _) = load_latest_metadata_from_backend(backend.as_ref())?
             .ok_or_else(|| LakehouseError::InvalidInput(format!("no Iceberg metadata at '{}'", backend.root_uri())))?;
-        Ok(Self { backend, table_id, pk_columns: Vec::new(), metadata, from_snapshot_excl: None, batch_size: 4096, planned: None })
+        Ok(Self::from_metadata(backend, table_id, metadata))
     }
 
     pub fn from_metadata(backend: Arc<dyn SyncObjectBackend>, table_id: TableId, metadata: TableMetadataV2) -> Self {
-        Self { backend, table_id, pk_columns: Vec::new(), metadata, from_snapshot_excl: None, batch_size: 4096, planned: None }
+        Self {
+            backend, table_id, pk_columns: Vec::new(), metadata,
+            scan_range: IcebergScanRange::LatestOrPinned(None), initial_from_snapshot: None,
+            batch_size: 4096, planned: None,
+        }
     }
 
     pub fn with_pk_columns(mut self, pks: Vec<String>) -> Self { self.pk_columns = pks; self }
     pub fn with_batch_size(mut self, bs: usize) -> Self { self.batch_size = bs.max(1); self }
-    pub fn with_initial_from_snapshot(mut self, sid: Option<i64>) -> Self { self.from_snapshot_excl = sid; self }
+    pub fn with_initial_from_snapshot(mut self, sid: Option<i64>) -> Self { self.initial_from_snapshot = sid; self }
+
+    pub fn at_snapshot(mut self, snapshot_id: i64) -> Self {
+        self.scan_range = IcebergScanRange::LatestOrPinned(Some(snapshot_id));
+        self.planned = None;
+        self
+    }
+
+    pub fn incremental_between(mut self, from_snapshot_excl: Option<i64>, to_snapshot_incl: i64) -> Self {
+        self.scan_range = IcebergScanRange::Incremental {
+            from_excl: from_snapshot_excl,
+            to_incl: to_snapshot_incl,
+        };
+        self.planned = None;
+        self
+    }
+
+    pub fn metadata(&self) -> &TableMetadataV2 { &self.metadata }
 
     fn ensure_planned(&mut self) -> Result<&[IcebergDataFileTask], LakehouseError> {
         if self.planned.is_none() {
-            self.planned = Some(plan_backend_tasks(self.backend.as_ref(), &self.metadata, self.from_snapshot_excl)?);
+            self.planned = Some(plan_backend_tasks(self.backend.as_ref(), &self.metadata, self.scan_range)?);
         }
         Ok(self.planned.as_deref().expect("planned"))
     }
 }
 
-pub(crate) fn plan_backend_tasks(
+fn plan_backend_tasks(
     backend: &dyn SyncObjectBackend,
     meta: &TableMetadataV2,
-    from_excl: Option<i64>,
+    range: IcebergScanRange,
 ) -> Result<Vec<IcebergDataFileTask>, LakehouseError> {
-    let Some(cur_sid) = meta.current_snapshot_id else { return Ok(Vec::new()); };
-    if from_excl == Some(cur_sid) { return Ok(Vec::new()); }
-    let allowed: Option<HashSet<i64>> = if let Some(fe) = from_excl {
-        let mut chain = HashSet::new();
-        let mut cur = Some(cur_sid);
-        let mut found = false;
-        while let Some(sid) = cur {
-            if sid == fe { found = true; break; }
-            let sn = meta.snapshots.iter().find(|s| s.snapshot_id == sid)
-                .ok_or_else(|| LakehouseError::InvalidInput(format!("missing snapshot {sid}")))?;
-            chain.insert(sid);
-            cur = sn.parent_snapshot_id;
+    let (target_sid, allowed): (i64, Option<HashSet<i64>>) = match range {
+        IcebergScanRange::LatestOrPinned(pinned) => {
+            let Some(sid) = pinned.or(meta.current_snapshot_id) else { return Ok(Vec::new()); };
+            (sid, None)
         }
-        if !found { return Err(LakehouseError::InvalidInput(format!("snapshot {fe} not ancestor of {cur_sid}"))); }
-        Some(chain)
-    } else { None };
-    let snap = meta.snapshots.iter().find(|s| s.snapshot_id == cur_sid)
-        .ok_or_else(|| LakehouseError::InvalidInput("missing current snapshot".into()))?;
+        IcebergScanRange::Incremental { from_excl, to_incl } => {
+            if from_excl == Some(to_incl) { return Ok(Vec::new()); }
+            let mut chain = HashSet::new();
+            let mut cur = Some(to_incl);
+            let mut found = from_excl.is_none();
+            while let Some(sid) = cur {
+                if Some(sid) == from_excl { found = true; break; }
+                let sn = meta.snapshots.iter().find(|s| s.snapshot_id == sid)
+                    .ok_or_else(|| LakehouseError::InvalidInput(format!("missing snapshot {sid}")))?;
+                chain.insert(sid);
+                cur = sn.parent_snapshot_id;
+            }
+            if !found { return Err(LakehouseError::InvalidInput(format!("snapshot {from_excl:?} not ancestor of {to_incl}"))); }
+            (to_incl, Some(chain))
+        }
+    };
+    let snap = meta.snapshots.iter().find(|s| s.snapshot_id == target_sid)
+        .ok_or_else(|| LakehouseError::InvalidInput(format!("target snapshot {target_sid} not found")))?;
     let ml_rel = IcebergTableState::manifest_rel_path_from_uri(&meta.location, &snap.manifest_list)?;
     let ml_entries = decode_manifest_list(&backend.get(&ml_rel)?)?;
     let (mut data_files, mut eq_dels) = (Vec::new(), Vec::new());
@@ -103,8 +138,18 @@ pub(crate) fn plan_backend_tasks(
                     }
                 }
                 2 => {
+                    if allowed.as_ref().is_some_and(|a| a.contains(&eff_snap)) {
+                        return Err(LakehouseError::InvalidInput(format!(
+                            "incremental append scan encountered equality-delete manifest in snapshot {eff_snap}"
+                        )));
+                    }
                     let ids = e.data_file.equality_ids.unwrap_or_default();
                     if !ids.is_empty() { eq_dels.push((f_rel, eff_seq, ids)); }
+                }
+                1 => {
+                    return Err(LakehouseError::InvalidInput(
+                        "Iceberg v2 position-delete files (content=1) are not supported by SyncIcebergV2Source".into(),
+                    ));
                 }
                 _ => {}
             }
@@ -223,10 +268,31 @@ impl SourceMetadata for SyncIcebergV2Source {
     }
     fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { Ok(vec![self.table_id.clone()]) }
     fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
-        if table != &self.table_id { return Err(ConnectorError::InvalidInput("table mismatch".into())); }
-        let active = self.metadata.schemas.iter().find(|s| s.schema_id == self.metadata.current_schema_id)
+        if table != &self.table_id {
+            return Err(ConnectorError::InvalidInput(format!(
+                "SyncIcebergV2Source bound to '{}' queried for '{table}'",
+                self.table_id
+            )));
+        }
+        let target_snap_id = match self.scan_range {
+            IcebergScanRange::LatestOrPinned(pinned) => pinned.or(self.metadata.current_snapshot_id),
+            IcebergScanRange::Incremental { to_incl, .. } => Some(to_incl),
+        };
+        let target_schema_id = match target_snap_id {
+            Some(sid) => {
+                self.metadata.snapshots.iter().find(|s| s.snapshot_id == sid)
+                    .ok_or_else(|| ConnectorError::InvalidInput(format!("snapshot {sid} not found")))?
+                    .schema_id
+            }
+            None => self.metadata.current_schema_id,
+        };
+        let active = self.metadata.schemas.iter().find(|s| s.schema_id == target_schema_id)
             .ok_or_else(|| ConnectorError::Protocol("missing active Iceberg schema".into()))?;
-        Ok(TableSpec::new(self.table_id.clone(), iceberg_schema_to_arrow(active)?, self.pk_columns.clone()))
+        let mut spec = TableSpec::new(self.table_id.clone(), iceberg_schema_to_arrow(active)?, self.pk_columns.clone());
+        if let Some(sid) = target_snap_id {
+            spec.properties.insert("iceberg.snapshot_id".into(), sid.to_string());
+        }
+        Ok(spec)
     }
 }
 
@@ -252,8 +318,18 @@ impl SplitEnumerator for SyncIcebergV2Source {
         Ok(self.metadata.current_snapshot_id.map(|id| OpaqueCursor::from_u64(id as u64)))
     }
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
-        self.from_snapshot_excl = since.and_then(OpaqueCursor::to_u64).map(|v| v as i64).or(self.from_snapshot_excl);
-        self.planned = None;
+        let from_id = since.and_then(OpaqueCursor::to_u64).map(|v| v as i64).or(self.initial_from_snapshot);
+        match (from_id, self.metadata.current_snapshot_id) {
+            (Some(prev), Some(cur)) if prev == cur => {
+                self.scan_range = IcebergScanRange::Incremental { from_excl: Some(prev), to_incl: cur };
+                self.planned = Some(Vec::new());
+            }
+            (Some(prev), Some(cur)) => {
+                self.scan_range = IcebergScanRange::Incremental { from_excl: Some(prev), to_incl: cur };
+                self.planned = None;
+            }
+            _ => {}
+        }
         Ok(())
     }
 }

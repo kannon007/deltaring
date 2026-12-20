@@ -18,7 +18,7 @@
 
 1. **确认单表 Ring 分片（2-B）当前不应提前做**：即使带 100 万级键结构的有状态 VWAP Ring（含每轮 Parquet 状态暂存），`ring_compute` 占比也只有 **10.4%**（远低于 50% 触发门槛）。
 2. **定位出真正的头号瓶颈**：
-   - `SyncIcebergTransactionalSink` / `IcebergTransactionalSink` 当前在 `prepare_epoch` 中仅缓存操作列表，`commit_epoch` 才执行 `fold_ordered_keyed_ops`、Parquet 编码、Avro 清单编码与文件落盘上传，导致 64%~87% 耗时堆在串行提交阶段（`sink_prepare = 0.0%`）。
+   - `SyncIcebergTransactionalSink`（本地盘与 S3 现已统一至 `SyncObjectBackend` 实现）在 S0 阶段于 `prepare_epoch` 中仅缓存操作列表，`commit_epoch` 才执行 `fold_ordered_keyed_ops`、Parquet 编码、Avro 清单编码与文件落盘上传，导致 64%~87% 耗时堆在串行提交阶段（`sink_prepare = 0.0%`）。
    - 把不可变 Parquet 数据/删除/清单文件的编码与上传前移到 `prepare_epoch`（`commit_epoch` 仅执行轻量元数据原子 CAS，`abort_by_label` 清理未提交文件），即可将多表 `ring_compute + lowering + fingerprint + sink_prepare` 全部纳入 S1 按表并行池；同时单大表可在 `prepare_epoch` 内按分区/分块并行编码。
 
 ---
@@ -31,7 +31,7 @@
 | `TableFingerprintSession` | `deltaring-connector/src/runner/fingerprint_io.rs` | 已满足 | 持有 `VNodeFingerprintTracker` 与 `Option<Arc<dyn StateStore>>` |
 | `PgTransactionalSink<PgQueryClient>` | `deltaring-connectors/src/postgres/sink.rs` | 已满足 | 纯 Safe Rust TCP/TLS 客户端，全字段 `Send` |
 | `MysqlTransactionalSink<MysqlWireClient>` | `deltaring-connectors/src/mysql/sink.rs` | 已满足 | 纯 Safe Rust TCP/TLS 客户端，全字段 `Send` |
-| `SyncIcebergTransactionalSink` / `IcebergTransactionalSink` / `IcebergRestSink` / `ObjectStoreFilesSink` | `deltaring-connectors/src/lakehouse/` | 已满足 | 基于 `Arc<dyn SyncObjectBackend>` (`Send + Sync`) 与 `ureq::Agent` |
+| `SyncIcebergTransactionalSink` / `IcebergRestSink` / `ObjectStoreFilesSink` | `deltaring-connectors/src/lakehouse/` | 已满足 | 基于 `Arc<dyn SyncObjectBackend>` (`Send + Sync`) 与 `ureq::Agent`（统一覆盖本地 `LocalFsBackend` 与 S3） |
 | `OlapTableSink` / `ClickHouseSink` / `KafkaTransactionalSink` | `deltaring-connectors/src/{olap,clickhouse,kafka}/` | 已满足 | 共享 `ureq::Agent` 或纯 Rust TCP 客户端，无 `Rc`/`RefCell` |
 | `IpcSidecarBridge` / `MongoSidecarConnector` / `AdbcDialectSink` | `deltaring-connector/src/bridges/`, `deltaring-connectors/src/{mongodb,dialects}/` | 已满足 | `SidecarTransport: Send`、`SidecarSpawner: Send`、`RdbmsDialect: Send + Sync` |
 | `ShadowDiffSink` | `deltaring-connector/src/runner/shadow_sink.rs` | 已满足 | 仅持有标准集合与 Arrow 缓冲 |

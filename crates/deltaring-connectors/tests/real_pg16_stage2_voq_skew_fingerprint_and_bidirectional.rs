@@ -10,7 +10,7 @@
 //!    `(10^12+1 ..= 10^12+10000)`) into PostgreSQL 16, enumerates splits lazily via `PgCatalogSplitAdapter`
 //!    (`target_rows = 2500` -> exact 6 balanced splits, zero empty gap splits!), writes to Iceberg v2,
 //!    applies live `Upsert + DeleteByKey` via Equality Delete (`content = 2`), and syncs
-//!    `LocalIcebergV2Source -> PgTransactionalSink` (`Prepared2Pc` real `PREPARE TRANSACTION` + `COMMIT PREPARED`!).
+//!    `SyncIcebergV2Source -> PgTransactionalSink` (`Prepared2Pc` real `PREPARE TRANSACTION` + `COMMIT PREPARED`!).
 //! 3. **`VNode` mod `2^64` Homomorphic Fingerprint Tamper Detection (`VNode 同态指纹秒级抓篡改`)**:
 //!    Verifies 64-VNode rolling fingerprints match bit-for-bit between source stream and target PG 16
 //!    despite different batch sizes, then tampers 1 single row out of 14,999 rows directly in target PG 16
@@ -30,16 +30,17 @@ use std::time::{Duration, Instant};
 use arrow_array::{Int64Array, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
-    with_logical_type, CdcEvent, ChangelogBatch, DbLogConfig, DbLogCursor, DbLogWatermarkMachine,
-    FingerprintMode, LogicalType, OpaqueCursor, SinkSchemaAdmin, SinkWriteOp, SourceMetadata,
-    SplitEnumerator, SplitReader, TableId, TableSchemaPlan, TableVoqState, TransactionalTableSink,
+    align_sink_table_schema, with_logical_type, CdcEvent, ChangelogBatch, DbLogConfig, DbLogCursor,
+    DbLogWatermarkMachine, DropColumnPolicy, FingerprintMode, LogicalType, OpaqueCursor,
+    SinkSchemaAdmin, SinkWriteOp, SourceCapabilities, SourceMetadata, SplitEnumerator, SplitReader,
+    SyncRunnerConfig, TableId, TableSchemaPlan, TableSpec, TableVoqState, TransactionalTableSink,
     VNodeFingerprintTracker, VoqConfig, VoqCoordinator, WriteMode,
 };
 use deltaring_connectors::{
-    discover_database_tables, IcebergTransactionalSink, LocalIcebergV2Committer,
-    LocalIcebergV2Source, MultiTableWalMultiplexer, PgCatalogSplitAdapter, PgCommitMode,
-    PgQueryClient, PgReplicationClient, PgReplicationClientConfig, PgTransactionalSink,
-    PgWalDbLogBridge, TableRegistration,
+    discover_database_tables, LocalFsBackend, MultiTableWalMultiplexer, PgCatalogSplitAdapter,
+    PgCommitMode, PgQueryClient, PgReplicationClient, PgReplicationClientConfig,
+    PgTransactionalSink, PgWalDbLogBridge, SyncIcebergTransactionalSink, SyncIcebergV2Committer,
+    SyncIcebergV2Source, TableRegistration,
 };
 use deltaring_core::{FrameEnvelope, FrameKind, DeltaBatch};
 use deltaring_ring::{
@@ -264,9 +265,18 @@ fn real_pg16_101_table_voq_async_ddl_15k_skewed_splits_iceberg_eq_delete_2pc_pg_
         let ready = voq.drain_ready_batches(&src_t);
         assert!(!ready.is_empty());
         let last_cur = ready.last().unwrap().0.clone();
-        let mut pg_sink = PgTransactionalSink::new(&mut sink_conn, dst_t, vec!["id".into()]);
+        let mut pg_sink = PgTransactionalSink::new(&mut sink_conn, dst_t.clone(), vec!["id".into()]);
         let batches: Vec<RecordBatch> = ready.iter().map(|(_, cb)| cb.batch.payload.clone()).collect();
-        deltaring_connector::LakehouseTableSink::write_epoch(&mut pg_sink, 1, 1_000, &batches, &["id".into()]).unwrap();
+        let cfg_align = SyncRunnerConfig { write_mode: WriteMode::Upsert, drop_policy: DropColumnPolicy::KeepNullable, ..Default::default() };
+        let spec_t = TableSpec::new(dst_t, batches[0].schema(), vec!["id".into()]);
+        align_sink_table_schema(SourceCapabilities::default(), &spec_t, &mut pg_sink, &cfg_align).unwrap();
+        let lbl = format!("voq_{i:03}_e1");
+        pg_sink.begin_epoch(&lbl, 1, WriteMode::Upsert).unwrap();
+        for b in &batches {
+            if b.num_rows() > 0 { pg_sink.write_op(SinkWriteOp::Upsert { batch: b, changed_cols_mask: None }).unwrap(); }
+        }
+        let tok = pg_sink.prepare_epoch(&lbl, 1).unwrap();
+        pg_sink.commit_epoch(&tok).unwrap();
         voq.mark_table_committed(&src_t, last_cur);
     }
     assert_eq!(pg.psql("SELECT count(*) FROM dst_voq.tbl_050"), "2");
@@ -281,8 +291,17 @@ fn real_pg16_101_table_voq_async_ddl_15k_skewed_splits_iceberg_eq_delete_2pc_pg_
     assert_eq!(t0_ready.len(), replayed);
     {
         let batches: Vec<RecordBatch> = t0_ready.iter().map(|(_, cb)| cb.batch.payload.clone()).collect();
-        let mut pg_sink = PgTransactionalSink::new(&mut sink_conn, TableId::new("dst_voq", "tbl_000"), vec!["id".into()]);
-        deltaring_connector::LakehouseTableSink::write_epoch(&mut pg_sink, 1, 1_000, &batches, &["id".into()]).unwrap();
+        let dst0 = TableId::new("dst_voq", "tbl_000");
+        let mut pg_sink = PgTransactionalSink::new(&mut sink_conn, dst0.clone(), vec!["id".into()]);
+        let cfg_align = SyncRunnerConfig { write_mode: WriteMode::Upsert, drop_policy: DropColumnPolicy::KeepNullable, ..Default::default() };
+        let spec0 = TableSpec::new(dst0, batches[0].schema(), vec!["id".into()]);
+        align_sink_table_schema(SourceCapabilities::default(), &spec0, &mut pg_sink, &cfg_align).unwrap();
+        pg_sink.begin_epoch("voq_000_e1", 1, WriteMode::Upsert).unwrap();
+        for b in &batches {
+            if b.num_rows() > 0 { pg_sink.write_op(SinkWriteOp::Upsert { batch: b, changed_cols_mask: None }).unwrap(); }
+        }
+        let tok = pg_sink.prepare_epoch("voq_000_e1", 1).unwrap();
+        pg_sink.commit_epoch(&tok).unwrap();
     }
     assert_eq!(pg.psql("SELECT count(*) FROM dst_voq.tbl_000"), "2");
     let voq_sink_ms = t_voq_sink.elapsed().as_secs_f64() * 1_000.0;
@@ -313,8 +332,9 @@ fn real_pg16_101_table_voq_async_ddl_15k_skewed_splits_iceberg_eq_delete_2pc_pg_
     assert_eq!(spec.pk_columns, vec!["region_id", "order_id"]);
 
     let ice_dir = tmp.path().join("skew_iceberg");
-    let ice_committer = LocalIcebergV2Committer::open_or_create(&ice_dir, "orders_ice").unwrap();
-    let mut ice_sink = IcebergTransactionalSink::new(src_tbl.clone(), spec.pk_columns.clone(), ice_committer);
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).unwrap());
+    let ice_committer = SyncIcebergV2Committer::open_or_create(ice_be, "orders_ice", Vec::new()).unwrap();
+    let mut ice_sink = SyncIcebergTransactionalSink::new(src_tbl.clone(), spec.pk_columns.clone(), ice_committer);
     ice_sink.set_commit_timestamp_ms(1_700_000_100_000);
     ice_sink
         .apply_plan(
@@ -474,9 +494,9 @@ print("PYICEBERG_EQUALITY_DELETE_INTEROP=OK")
         "PyIceberg Equality Delete verification failed:\nSTDOUT:\n{py_stdout}\nSTDERR:\n{py_stderr}"
     );
 
-    // Sync `LocalIcebergV2Source -> PgTransactionalSink` (`PgCommitMode::Prepared2Pc` real `PREPARE TRANSACTION`!)
+    // Sync `SyncIcebergV2Source -> PgTransactionalSink` (`PgCommitMode::Prepared2Pc` real `PREPARE TRANSACTION`!)
     let dst_tbl = TableId::new("skew_test", "orders_dst");
-    let mut ice_src = LocalIcebergV2Source::open(&ice_dir, src_tbl.clone())
+    let mut ice_src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_dir).unwrap()), src_tbl.clone())
         .unwrap()
         .with_pk_columns(spec.pk_columns.clone());
     let ice_spec = ice_src.table_spec(&src_tbl).unwrap();
@@ -768,10 +788,17 @@ print("PYICEBERG_EQUALITY_DELETE_INTEROP=OK")
     )
     .unwrap();
     {
-        let mut part_sink = PgTransactionalSink::new(&mut bulk_conn, TableId::new("skew_test", "part_orders"), vec!["id".into()]);
-        let rec = deltaring_connector::LakehouseTableSink::write_epoch(&mut part_sink, 1, 1_000, &[part_rb], &["id".into()]).unwrap();
-        assert!(rec.schema_changed, "partitioned table dropped NOT NULL column must trigger DROP NOT NULL evolution");
-        assert_eq!(rec.rows_written, 80);
+        let part_tbl = TableId::new("skew_test", "part_orders");
+        let mut part_sink = PgTransactionalSink::new(&mut bulk_conn, part_tbl.clone(), vec!["id".into()]);
+        let cfg_align = SyncRunnerConfig { write_mode: WriteMode::Upsert, drop_policy: DropColumnPolicy::KeepNullable, ..Default::default() };
+        let part_spec = TableSpec::new(part_tbl, Arc::clone(&evolved_part_schema), vec!["id".into()]);
+        let (_, schema_changed) = align_sink_table_schema(SourceCapabilities::default(), &part_spec, &mut part_sink, &cfg_align).unwrap();
+        assert!(schema_changed, "partitioned table dropped NOT NULL column must trigger DROP NOT NULL evolution");
+        part_sink.begin_epoch("part_orders_e1", 1, WriteMode::Upsert).unwrap();
+        part_sink.write_op(SinkWriteOp::Upsert { batch: &part_rb, changed_cols_mask: None }).unwrap();
+        let tok = part_sink.prepare_epoch("part_orders_e1", 1).unwrap();
+        let rec = part_sink.commit_epoch(&tok).unwrap();
+        assert_eq!(rec.physical_rows_written, 80);
     }
     assert_eq!(pg.psql("SELECT count(*) FROM skew_test.part_orders WHERE dropped_nn IS NULL"), "80");
 

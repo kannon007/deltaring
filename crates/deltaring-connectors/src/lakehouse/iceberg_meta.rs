@@ -19,7 +19,7 @@ pub use crate::lakehouse::iceberg_model::{
     IcebergPartitionSpec, IcebergSchema, IcebergSnapshot, IcebergSnapshotLogEntry,
     IcebergSnapshotRef, IcebergSortOrder, TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
-pub(crate) use crate::lakehouse::iceberg_model::{default_sort_orders, IcebergTableState};
+pub(crate) use crate::lakehouse::iceberg_model::default_sort_orders;
 use crate::lakehouse::iceberg_stats::{
     arrow_type_to_iceberg, extract_iceberg_file_stats, normalize_batch_for_iceberg,
     normalize_schema_for_iceberg,

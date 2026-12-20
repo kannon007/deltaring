@@ -29,7 +29,7 @@ use deltaring_connector::{
     VNodeFingerprintTracker, FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
 };
 use deltaring_connectors::{
-    IcebergCommitRequest, IcebergEqualityCommitRequest, LocalIcebergV2Committer,
+    IcebergCommitRequest, IcebergEqualityCommitRequest, LocalFsBackend, SyncIcebergV2Committer,
 };
 use deltaring_state::{FjallStateStore, ScopedTempDir, StateStore};
 
@@ -143,7 +143,12 @@ fn real_c1_reconcile_and_hot_repair_e2e() {
         src_rows.push((i, format!("ACCT-{i:04}"), i128::from(i) * 10_000));
     }
     let borrowed: Vec<(i64, &str, i128)> = src_rows.iter().map(|(a, b, c)| (*a, b.as_str(), *c)).collect();
-    let mut src_c = LocalIcebergV2Committer::open_or_create(&src_dir, "default.accounts").unwrap();
+    let mut src_c = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&src_dir).unwrap()),
+        "default.accounts",
+        Vec::new(),
+    )
+    .unwrap();
     let sb = [make_ledger_batch(&borrowed)];
     src_c
         .commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1_000, batches: &sb })
@@ -222,7 +227,12 @@ state:
     //   - Delete id=7 ($700.00 missing)
     //   - Modify id=15 ($1500.00 -> $9999.00)
     //   - Insert rogue id=9999 ($50.00 extra)
-    let mut dst_c = LocalIcebergV2Committer::open_or_create(&dst_dir, "default.accounts").unwrap();
+    let mut dst_c = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dst_dir).unwrap()),
+        "default.accounts",
+        Vec::new(),
+    )
+    .unwrap();
     let del_keys = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
         vec![Arc::new(Int64Array::from(vec![7, 15]))],

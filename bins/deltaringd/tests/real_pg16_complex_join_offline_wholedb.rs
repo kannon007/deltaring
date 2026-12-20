@@ -34,7 +34,8 @@ use deltaring_connectors::pg_wal::{
     TableRegistration,
 };
 use deltaring_connectors::{
-    DbLogConfig, DbLogCursor, DbLogWatermarkMachine, IcebergCommitRequest, LocalIcebergV2Committer,
+    DbLogConfig, DbLogCursor, DbLogWatermarkMachine, IcebergCommitRequest, LocalFsBackend,
+    SyncIcebergV2Committer,
 };
 use deltaring_core::{FrameEnvelope, FrameKind, DeltaBatch};
 use deltaring_plan::{
@@ -920,7 +921,7 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
     assert_eq!(got_3w, exp_3w, "3-table wide join mismatch vs live PG 16 SQL");
     assert_eq!(got_3w.len(), 3, "expected 3 surviving joined line-items (1002 on 101/Alice/vip, 1004 on 102/Alice/vip, 1003 on 103/Carol/silver)");
 
-    // Commit net 3-table wide result into LocalIcebergV2Committer and verify Parquet readback
+    // Commit net 3-table wide result into SyncIcebergV2Committer and verify Parquet readback
     let wide_schema = Arc::new(Schema::new(vec![
         Field::new("order_id", DataType::Int64, false),
         Field::new("user_id", DataType::Int64, false),
@@ -946,7 +947,8 @@ fn real_pg16_multitable_stream_join_2table_and_3table_on_fjall_reconciled_with_s
     )
     .expect("wide batch");
     let ice_dir = work.path().join("wide_3way_iceberg");
-    let mut committer = LocalIcebergV2Committer::open_or_create(&ice_dir, "orders_users_items").expect("open iceberg");
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).expect("open iceberg backend"));
+    let mut committer = SyncIcebergV2Committer::open_or_create(ice_be, "orders_users_items", Vec::new()).expect("open iceberg");
     let receipt = committer
         .commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1_750_000_002_000, batches: &[wide_batch] })
         .expect("commit wide iceberg");
@@ -1184,10 +1186,11 @@ fn real_pg16_offline_batch_pull_cdc_parity_and_parquet_historical_backfill() {
     qclient.close().expect("close qclient");
     drop(pg);
 
-    // Commit Snapshot v1 to LocalIcebergV2Committer
+    // Commit Snapshot v1 to SyncIcebergV2Committer
     let work = ScopedTempDir::new("s4_offline_backfill_iceberg");
     let ice_dir = work.path().join("ledger_iceberg");
-    let mut committer = LocalIcebergV2Committer::open_or_create(&ice_dir, "ledger").expect("open iceberg");
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).expect("open iceberg backend"));
+    let mut committer = SyncIcebergV2Committer::open_or_create(ice_be, "ledger", Vec::new()).expect("open iceberg");
     let r1 = committer
         .commit_epoch(&IcebergCommitRequest {
             epoch_id: 1,
@@ -1441,7 +1444,7 @@ fn real_pg16_whole_database_sync_for_all_tables_multishema_dynamic_ddl_and_per_t
     assert_eq!(batches_by_tid.len(), 11, "every one of the 11 tables must have captured batches");
     assert_eq!(total_rows, 26, "expected exact 26 total rows across all 11 tables");
 
-    // Commit each of the 11 tables into its own LocalIcebergV2Committer & reconcile 100% against live PG 16!
+    // Commit each of the 11 tables into its own SyncIcebergV2Committer & reconcile 100% against live PG 16!
     let work = ScopedTempDir::new("s5_wholedb_11_iceberg_tables");
     let mut all_tables = mux.registered_tables();
     all_tables.sort_by_key(|t| t.0);
@@ -1450,7 +1453,8 @@ fn real_pg16_whole_database_sync_for_all_tables_multishema_dynamic_ddl_and_per_t
     for (tid, ns, name) in &all_tables {
         let tbl_batches = batches_by_tid.get(tid).unwrap_or_else(|| panic!("missing batches for {ns}.{name}"));
         let ice_dir = work.path().join(format!("{ns}__{name}"));
-        let mut committer = LocalIcebergV2Committer::open_or_create(&ice_dir, format!("{ns}_{name}")).expect("open iceberg");
+        let ice_be = Arc::new(LocalFsBackend::open_or_create(&ice_dir).expect("open iceberg backend"));
+        let mut committer = SyncIcebergV2Committer::open_or_create(ice_be, format!("{ns}_{name}"), Vec::new()).expect("open iceberg");
         let receipt = committer
             .commit_epoch(&IcebergCommitRequest {
                 epoch_id: 1,

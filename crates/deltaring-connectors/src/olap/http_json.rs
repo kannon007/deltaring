@@ -8,6 +8,7 @@ use arrow_array::{
     UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, TimeUnit};
+use deltaring_core::{civil_from_days, format_decimal128};
 use serde_json::{Map, Number, Value};
 
 use crate::error::LakehouseError;
@@ -93,37 +94,6 @@ fn arrow_cell_to_json(arr: &dyn Array, row: usize) -> Result<Value, LakehouseErr
             )));
         }
     })
-}
-
-fn format_decimal128(val: i128, scale: i8) -> String {
-    let neg = val < 0;
-    let abs = val.unsigned_abs();
-    let sign = if neg { "-" } else { "" };
-    if scale <= 0 {
-        let zeros = "0".repeat((-scale) as usize);
-        return format!("{sign}{abs}{zeros}");
-    }
-    let sc = scale as usize;
-    let s = abs.to_string();
-    if s.len() <= sc {
-        format!("{sign}0.{}{s}", "0".repeat(sc - s.len()))
-    } else {
-        let split = s.len() - sc;
-        format!("{sign}{}.{}", &s[..split], &s[split..])
-    }
-}
-
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (y + i64::from(m <= 2), m, d)
 }
 
 fn format_unix_date(days: i64) -> String {

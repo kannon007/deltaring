@@ -96,6 +96,12 @@ impl LocalFsBackend {
         Ok(Self { root, uri })
     }
 
+    pub fn open_existing(root: impl Into<PathBuf>) -> Result<Self, LakehouseError> {
+        let root = root.into();
+        let uri = local_root_uri(&root)?;
+        Ok(Self { root, uri })
+    }
+
     pub fn root_path(&self) -> &Path {
         &self.root
     }

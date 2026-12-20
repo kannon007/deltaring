@@ -32,7 +32,7 @@ use deltaring_connector::{
     NamespaceFilter, ObservabilityConfig, SinkCapabilities, SourceCapabilities, SourceMetadata,
     TableId, WebhookDispatcher,
 };
-use deltaring_connectors::{IcebergCommitRequest, LocalIcebergV2Committer};
+use deltaring_connectors::{IcebergCommitRequest, LocalFsBackend, SyncIcebergV2Committer};
 use deltaring_state::ScopedTempDir;
 
 fn deltaring_bin() -> PathBuf {
@@ -227,7 +227,12 @@ fn test_status_and_doctor_cli() {
         ],
     )
     .unwrap();
-    let mut c = LocalIcebergV2Committer::open_or_create(&src_dir, "default.items").unwrap();
+    let mut c = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&src_dir).unwrap()),
+        "default.items",
+        Vec::new(),
+    )
+    .unwrap();
     let bs = [batch];
     c.commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1_000, batches: &bs }).unwrap();
 

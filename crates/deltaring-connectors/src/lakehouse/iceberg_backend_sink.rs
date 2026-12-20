@@ -25,7 +25,7 @@ use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
 use crate::lakehouse::iceberg_stream_writer::{
     commit_initial_load_files_atomic, IcebergStreamWriter, IcebergStreamWriterConfig,
 };
-use crate::lakehouse::iceberg_tx_sink::{fold_ordered_keyed_ops, StagedIcebergOp};
+use crate::lakehouse::iceberg_fold::{collect_overwrite_batches, fold_ordered_keyed_ops, StagedIcebergOp};
 
 const PARALLEL_INIT_MIN_ROWS: usize = 32_768;
 
@@ -46,6 +46,7 @@ pub struct SyncIcebergTransactionalSink {
     table_id: TableId,
     pk_columns: Vec<String>,
     committed_at_ms: i64,
+    active_mode: WriteMode,
     committer: SyncIcebergV2Committer,
     staged: Vec<StagedIcebergOp>,
     prepared: Option<(u64, PreparedSinkEpoch)>,
@@ -53,11 +54,24 @@ pub struct SyncIcebergTransactionalSink {
 
 impl SyncIcebergTransactionalSink {
     pub fn new(table_id: TableId, pk_columns: Vec<String>, committer: SyncIcebergV2Committer) -> Self {
-        Self { table_id, pk_columns, committed_at_ms: 0, committer, staged: Vec::new(), prepared: None }
+        Self {
+            table_id, pk_columns, committed_at_ms: 0, active_mode: WriteMode::Append,
+            committer, staged: Vec::new(), prepared: None,
+        }
     }
 
-    pub fn committer(&self) -> &SyncIcebergV2Committer {
-        &self.committer
+    pub fn set_commit_timestamp_ms(&mut self, ts_ms: i64) { self.committed_at_ms = ts_ms; }
+    pub fn committer(&self) -> &SyncIcebergV2Committer { &self.committer }
+    pub fn committer_mut(&mut self) -> &mut SyncIcebergV2Committer { &mut self.committer }
+
+    fn check_table(&self, table: &TableId) -> Result<(), ConnectorError> {
+        if table != &self.table_id {
+            return Err(ConnectorError::InvalidInput(format!(
+                "SyncIcebergTransactionalSink bound to '{}' cannot operate on '{table}'",
+                self.table_id
+            )));
+        }
+        Ok(())
     }
 
     fn abort_prepared(&mut self) {
@@ -66,15 +80,14 @@ impl SyncIcebergTransactionalSink {
                 self.committer.abort_staged_backend(*s);
             }
             Some((_, PreparedSinkEpoch::InitialLoad { written_rels, .. })) => {
-                for rel in &written_rels {
-                    let _ = self.committer.backend().delete(rel);
-                }
+                for rel in &written_rels { let _ = self.committer.backend().delete(rel); }
             }
             _ => {}
         }
     }
 
     fn can_use_initial_load_stream(&self, ops: &[StagedIcebergOp]) -> bool {
+        if self.committed_at_ms != 0 || self.active_mode == WriteMode::OverwriteTable { return false; }
         let meta = self.committer.current_metadata();
         let is_empty_table = meta.and_then(|m| m.current_snapshot_id).is_none();
         let is_unpartitioned = self.committer.partition_specs.is_empty()
@@ -136,9 +149,7 @@ impl SyncIcebergTransactionalSink {
                 }
             }
             if let Ok(objs) = backend.list_prefix(&format!("data/{base_prefix}_")) {
-                for obj in objs {
-                    let _ = backend.delete(&obj.key);
-                }
+                for obj in objs { let _ = backend.delete(&obj.key); }
             }
             return Err(err);
         }
@@ -253,12 +264,14 @@ impl SinkSchemaAdmin for SyncIcebergTransactionalSink {
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
 
     fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
+        self.check_table(table)?;
         let Some(meta) = self.committer.current_metadata() else { return Ok(None); };
         let Some(act) = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id) else { return Ok(None); };
         Ok(Some(TableSpec::new(table.clone(), iceberg_schema_to_arrow(act)?, self.pk_columns.clone())))
     }
 
-    fn apply_plan(&mut self, _: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError> {
+    fn apply_plan(&mut self, table: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError> {
+        self.check_table(table)?;
         match plan {
             TableSchemaPlan::NoOp => Ok(()),
             TableSchemaPlan::CreateTable { schema, pk_columns } => {
@@ -282,9 +295,10 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
     fn table_id(&self) -> &TableId { &self.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
 
-    fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
+    fn begin_epoch(&mut self, _: &str, _: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         self.abort_prepared();
         self.staged.clear();
+        self.active_mode = mode;
         Ok(())
     }
 
@@ -296,11 +310,13 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
                 Ok(n)
             }
             SinkWriteOp::Upsert { batch, .. } => {
+                if self.pk_columns.is_empty() { return Err(ConnectorError::InvalidInput("Upsert requires primary key".into())); }
                 let n = batch.num_rows() as u64;
                 if n > 0 { self.staged.push(StagedIcebergOp::Upsert(batch.clone())); }
                 Ok(n)
             }
             SinkWriteOp::DeleteByKey(k) => {
+                if self.pk_columns.is_empty() { return Err(ConnectorError::InvalidInput("DeleteByKey requires primary key".into())); }
                 let n = k.num_rows() as u64;
                 if n > 0 { self.staged.push(StagedIcebergOp::DeleteKeys(k.clone())); }
                 Ok(n)
@@ -311,10 +327,14 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
 
     fn prepare_epoch(&mut self, _: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
         let ops = std::mem::take(&mut self.staged);
-        let outcome = if ops.is_empty() {
+        let overwrite = self.active_mode == WriteMode::OverwriteTable;
+        let outcome = if ops.is_empty() && !overwrite {
             PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop { version: self.committer.current_version() })
         } else if self.committer.find_epoch_snapshot(epoch_id).is_some() {
             PreparedSinkEpoch::Backend(PreparedBackendOutcome::AlreadyCommitted { version: self.committer.current_version() })
+        } else if overwrite {
+            let batches = collect_overwrite_batches(ops, &self.pk_columns)?;
+            PreparedSinkEpoch::Backend(self.committer.prepare_overwrite_epoch(epoch_id, self.committed_at_ms, &batches)?)
         } else if self.can_use_initial_load_stream(&ops) {
             match self.try_prepare_initial_load_stream(epoch_id, &ops)? {
                 Some(init_prepared) => init_prepared,
@@ -325,28 +345,19 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
         };
         let noop = matches!(outcome, PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop { .. }));
         self.prepared = Some((epoch_id, outcome));
-        Ok(PreparedToken(
-            serde_json::to_vec(&SyncIcebergToken { epoch_id, noop })
-                .map_err(|e| ConnectorError::Protocol(e.to_string()))?,
-        ))
+        let tok = serde_json::to_vec(&SyncIcebergToken { epoch_id, noop }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        Ok(PreparedToken(tok))
     }
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
-        let t: SyncIcebergToken = serde_json::from_slice(&token.0)
-            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let t: SyncIcebergToken = serde_json::from_slice(&token.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         if self.committer.find_epoch_snapshot(t.epoch_id).is_some() {
             self.abort_prepared();
-            return Ok(SinkReceipt {
-                sink_kind: "iceberg-v2", epoch_or_version: self.committer.current_version(),
-                physical_rows_written: 0, skipped_duplicate: true,
-            });
+            return Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: self.committer.current_version(), physical_rows_written: 0, skipped_duplicate: true });
         }
         if t.noop {
             self.prepared = None;
-            return Ok(SinkReceipt {
-                sink_kind: "iceberg-v2", epoch_or_version: self.committer.current_version(),
-                physical_rows_written: 0, skipped_duplicate: false,
-            });
+            return Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: self.committer.current_version(), physical_rows_written: 0, skipped_duplicate: false });
         }
         let (_, outcome) = self.prepared.take().ok_or_else(|| ConnectorError::Transport("missing staged epoch".into()))?;
         match outcome {
@@ -358,17 +369,11 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
             }),
             PreparedSinkEpoch::Backend(PreparedBackendOutcome::Staged(staged)) => {
                 let rec = self.committer.commit_staged_backend(*staged)?;
-                Ok(SinkReceipt {
-                    sink_kind: "iceberg-v2", epoch_or_version: rec.metadata_version,
-                    physical_rows_written: rec.added_records, skipped_duplicate: false,
-                })
+                Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: rec.metadata_version, physical_rows_written: rec.added_records, skipped_duplicate: false })
             }
             PreparedSinkEpoch::InitialLoad { data_files, .. } => {
                 let rec = commit_initial_load_files_atomic(&mut self.committer, data_files, t.epoch_id, true)?;
-                Ok(SinkReceipt {
-                    sink_kind: "iceberg-v2", epoch_or_version: rec.metadata_version,
-                    physical_rows_written: rec.added_records, skipped_duplicate: false,
-                })
+                Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: rec.metadata_version, physical_rows_written: rec.added_records, skipped_duplicate: false })
             }
         }
     }

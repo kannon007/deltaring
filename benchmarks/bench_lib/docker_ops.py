@@ -195,6 +195,92 @@ def wait_pg_ready(container: str, timeout_s: float = 60.0) -> None:
     raise TimeoutError(f"PostgreSQL container '{container}' did not become ready within {timeout_s}s")
 
 
+def mysql_exec(container: str, sql: str, database: str = "bench", timeout: float = 900.0) -> str:
+    proc = run_cmd(
+        [
+            "docker",
+            "exec",
+            "-i",
+            container,
+            "mysql",
+            "-h",
+            "127.0.0.1",
+            "-P",
+            "3306",
+            "-uroot",
+            "-D",
+            database,
+            "--batch",
+            "--raw",
+            "--skip-column-names",
+        ],
+        input_text=sql,
+        timeout=timeout,
+    )
+    return proc.stdout.strip()
+
+
+def wait_mysql_ready(container: str, database: str = "bench", timeout_s: float = 90.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    consecutive_ok = 0
+    while time.monotonic() < deadline:
+        assert_container_running(container)
+        proc = run_cmd(
+            [
+                "docker",
+                "exec",
+                container,
+                "mysql",
+                "-h",
+                "127.0.0.1",
+                "-P",
+                "3306",
+                "-uroot",
+                "-D",
+                database,
+                "-e",
+                "SELECT 1",
+            ],
+            check=False,
+            timeout=5.0,
+        )
+        if proc.returncode == 0:
+            consecutive_ok += 1
+            if consecutive_ok >= 2:
+                return
+            time.sleep(1.0)
+            continue
+        consecutive_ok = 0
+        time.sleep(0.5)
+    raise TimeoutError(f"MySQL container '{container}' did not become ready within {timeout_s}s")
+
+
+def docker_host_port(container: str, container_port: str) -> int:
+    proc = run_cmd(["docker", "port", container, container_port], timeout=10.0)
+    first_line = proc.stdout.strip().splitlines()[0].strip()
+    return int(first_line.rsplit(":", 1)[-1])
+
+
+def create_s3_bucket(endpoint_url: str, bucket: str, timeout_s: float = 30.0) -> None:
+    url = f"{endpoint_url.rstrip('/')}/{bucket}"
+    req = urllib.request.Request(url, data=b"", headers={"Content-Length": "0"}, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            if resp.status not in (200, 201, 204):
+                raise RuntimeError(f"PUT bucket '{bucket}' failed: HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 409:
+            return
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"PUT bucket '{bucket}' failed: HTTP {exc.code}: {body}") from exc
+
+
+def list_s3_prefix(endpoint_url: str, bucket: str, prefix: str, timeout_s: float = 30.0) -> str:
+    url = f"{endpoint_url.rstrip('/')}/{bucket}?list-type=2&prefix={prefix}"
+    with urllib.request.urlopen(url, timeout=timeout_s) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
 def ch_query(container: str, sql: str, database: str = "analytics", timeout: float = 120.0) -> str:
     proc = run_cmd(
         ["docker", "exec", container, "clickhouse-client", "--database", database, "--query", sql],

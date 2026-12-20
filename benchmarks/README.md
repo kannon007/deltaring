@@ -14,6 +14,10 @@ Zero-dependency Python 3 benchmark suite measuring **end-to-end throughput, live
 | **`pg-to-iceberg-multi`** | PostgreSQL 16 (**32 tables**, 1 slot) -> **DeltaRing** (`table_parallelism: 0` S1 parallel + Group-Commit) -> Apache Iceberg v2 | Multi-table parallel prepare + atomic Group-Commit throughput, interleaved CDC catch-up across 32 tables, JVM-free compaction, and peak RSS |
 | **`pg-to-clickhouse-multi`** | PostgreSQL 16 (**32 tables**, 1 slot) -> **DeltaRing** (`table_parallelism: 0`) -> ClickHouse 24 (`CollapsingMergeTree`) | Multi-table parallel ClickHouse `ArrowStream` sync, 32-table `reconcile`, aggregate exact parity, and peak RSS |
 | **`baseline-debezium-clickhouse-multi`** | PostgreSQL 16 (**32 tables**) -> **Kafka 3.9 KRaft + Debezium 3.7.1 + ClickHouse Connect 1.7.0 (`tasks.max=4`)** -> ClickHouse 24 (`ReplacingMergeTree`) | Fair multi-table head-to-head baseline (32 topics, 4 parallel sink tasks) on identical interleaved multi-table CDC workload |
+| **`mysql-to-clickhouse`** (`extra`) | MySQL 8.0 (GTID Binlog, 1 table) -> **DeltaRing** -> ClickHouse 24 (`CollapsingMergeTree`) | Full `O(1)`-range snapshot throughput, live mixed Binlog CDC catch-up via sentinel row, 65,536-VNode `deltaring reconcile`, exact MySQL vs ClickHouse `COUNT(*)`/`SUM(amount)` parity, and peak RSS |
+| **`pg-to-iceberg-s3`** (`extra`) | PostgreSQL 16 (1 table) -> **DeltaRing** -> Apache Iceberg v2 on **SeaweedFS S3** | Full snapshot + live CDC over S3 (`If-None-Match` CAS), WAL LSN flush (`confirmed_flush_lsn`), JVM-free S3 `deltaring compact`, S3 Iceberg metadata verification, 5-term Iron Ledger balance, and peak RSS |
+
+> **Track group aliases (`--tracks`)**: `all` runs the 6 core PostgreSQL/Debezium tracks (`single` + `multi`); `extra` runs `mysql-to-clickhouse` and `pg-to-iceberg-s3`; or pass any comma-separated subset of track names.
 
 ---
 
@@ -35,6 +39,9 @@ Requires Docker and Python 3.9+ (standard library only, no `pip install`):
 # Run DeltaRing tracks locally (100k snapshot + 20k live CDC mutations)
 python3 benchmarks/run_bench.py --preset smoke --tracks pg-to-iceberg,pg-to-clickhouse
 
+# Run the MySQL 8.0 -> ClickHouse and PostgreSQL -> Iceberg on S3 tracks
+python3 benchmarks/run_bench.py --preset smoke --tracks extra
+
 # Optional: include the Debezium + Kafka + ClickHouse baseline (requires >= 6 GB RAM for Docker)
 python3 benchmarks/run_bench.py --preset smoke --tracks all
 ```
@@ -53,8 +60,11 @@ cd deltaring
 bash benchmarks/gcp_setup.sh
 newgrp docker
 
-# Run single-table + 32-table tracks (or select --tracks single / --tracks multi)
+# Run single-table + 32-table core tracks (or select --tracks single / --tracks multi)
 python3 benchmarks/run_bench.py --preset prod --tracks all
+
+# Run MySQL 8.0 -> ClickHouse and PostgreSQL -> Iceberg on S3 tracks
+python3 benchmarks/run_bench.py --preset medium --tracks extra
 
 # Or run only the 32-table head-to-head comparison (faster one-shot run)
 python3 benchmarks/run_bench.py --preset medium --tracks multi --multi-tables 32

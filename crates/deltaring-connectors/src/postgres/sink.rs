@@ -4,13 +4,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
-use arrow_select::concat::concat_batches;
 use deltaring_connector::{
-    apply_evolutions_to_schema, deterministic_txn_label, plan_sink_table_schema, CommitGuarantee,
-    ConnectorError, DropColumnPolicy, LakehouseTableSink, PreparedToken, SinkCapabilities,
-    SinkCommitReceipt, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
+    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, DropColumnPolicy, PreparedToken,
+    SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
     TableSpec, TransactionalTableSink, WriteMode,
 };
 use deltaring_core::deterministic_hash64;
@@ -62,6 +59,7 @@ impl<E: PgSqlExecutor> PgTransactionalSink<E> {
     pub fn with_commit_mode(mut self, mode: PgCommitMode) -> Self { self.commit_mode = mode; self }
     pub fn with_pipeline_id(mut self, pipeline_id: u32) -> Self { self.pipeline_id = pipeline_id; self }
     pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
+    pub fn drop_policy(&self) -> DropColumnPolicy { self.drop_policy }
     pub fn with_chunk_rows(mut self, chunk_rows: usize) -> Self { self.chunk_rows = chunk_rows.max(1); self }
     pub fn with_copy_binary_threshold(mut self, rows: usize) -> Self { self.copy_binary_threshold = rows.max(1); self }
     pub fn executor(&self) -> &E { &self.exec }
@@ -344,54 +342,5 @@ impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
         self.abort_active_tx()?;
         if self.commit_mode == PgCommitMode::Prepared2Pc { self.rollback_prepared_if_exists(txn_label)?; }
         Ok(())
-    }
-}
-
-impl<E: PgSqlExecutor> LakehouseTableSink for PgTransactionalSink<E> {
-    fn sink_kind(&self) -> &'static str { "postgres" }
-
-    fn ensure_table_schema(&mut self, schema: &SchemaRef, pk_columns: &[String], _ts: i64) -> Result<bool, ConnectorError> {
-        self.refresh_live_schema_if_needed()?;
-        if !pk_columns.is_empty() && self.pk_columns != pk_columns {
-            self.pk_columns = pk_columns.to_vec();
-        }
-        let plan = plan_sink_table_schema(self.target_schema.as_deref(), schema.as_ref(), &self.pk_columns, self.drop_policy, true)?;
-        self.apply_plan_internal(&plan)
-    }
-
-    fn write_epoch(&mut self, epoch_id: u64, ts: i64, batches: &[RecordBatch], pk_columns: &[String]) -> Result<SinkCommitReceipt, ConnectorError> {
-        let mut schema_changed = false;
-        if let Some(first) = batches.first() {
-            schema_changed = self.ensure_table_schema(&first.schema(), pk_columns, ts)?;
-        }
-        let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
-        let total_rows: usize = non_empty.iter().map(|b| b.num_rows()).sum();
-        if total_rows == 0 {
-            return Ok(SinkCommitReceipt { sink_kind: "postgres", version_or_epoch: epoch_id, rows_written: 0, schema_changed });
-        }
-        let use_upsert = !self.pk_columns.is_empty();
-        let label = deterministic_txn_label(self.pipeline_id, self.table_ord, epoch_id);
-        let mode = if use_upsert { WriteMode::Upsert } else { WriteMode::Append };
-        TransactionalTableSink::begin_epoch(self, &label, epoch_id, mode)?;
-        let write_res: Result<(), ConnectorError> = (|| {
-            if non_empty.len() > 1 && total_rows >= self.copy_binary_threshold && self.exec.supports_copy_binary() {
-                let owned: Vec<RecordBatch> = non_empty.iter().map(|&b| b.clone()).collect();
-                let merged = concat_batches(&owned[0].schema(), &owned).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-                let op = if use_upsert { SinkWriteOp::Upsert { batch: &merged, changed_cols_mask: None } } else { SinkWriteOp::Append(&merged) };
-                self.write_op(op)?;
-            } else {
-                for b in non_empty {
-                    let op = if use_upsert { SinkWriteOp::Upsert { batch: b, changed_cols_mask: None } } else { SinkWriteOp::Append(b) };
-                    self.write_op(op)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            return Err(self.chain_abort(e));
-        }
-        let tok = self.prepare_epoch(&label, epoch_id)?;
-        let rec = self.commit_epoch(&tok)?;
-        Ok(SinkCommitReceipt { sink_kind: "postgres", version_or_epoch: epoch_id, rows_written: rec.physical_rows_written, schema_changed })
     }
 }

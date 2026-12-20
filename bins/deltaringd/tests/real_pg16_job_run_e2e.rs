@@ -6,13 +6,14 @@
 //!   2. `IncrementalBatch` PG16 -> PG16 (`Prepared2Pc`) + tail pickup.
 //!   3. `SnapshotThenCdc` PG16 -> Local Iceberg v2 + live `INSERT`/`UPDATE`/`ALTER TABLE`
 //!      + live `reload.trigger` Wasm hot-reload + graceful `stop.trigger` (`exit(0)`)
-//!      + real `LocalIcebergV2Source` readback verifying live rows, evolved `note` column, Wasm v2 `5.0x`, and balanced 5-term Iron Ledger!
+//!      + real `SyncIcebergV2Source` readback verifying live rows, evolved `note` column, Wasm v2 `5.0x`, and balanced 5-term Iron Ledger!
 
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,9 @@ use arrow_array::{Array, Float64Array, Int64Array, StringViewArray};
 use deltaring_connector::{
     JobExitSummary, JobRunState, JobStatus, SourceMetadata, SplitEnumerator, SplitReader, TableId,
 };
-use deltaring_connectors::{LocalIcebergV2Source, PgQueryClient, PgReplicationClientConfig};
+use deltaring_connectors::{
+    LocalFsBackend, PgQueryClient, PgReplicationClientConfig, SyncIcebergV2Source,
+};
 use deltaring_state::ScopedTempDir;
 
 const PG_IMAGE: &str = "postgres:16-alpine";
@@ -329,9 +332,9 @@ state:
     assert!(final_st.wasm_generation >= 2);
     assert!(final_st.iron_ledger.verify_conservation().is_ok());
 
-    // Read back real LocalIcebergV2Source to verify live row 5, evolved `note`, and Wasm v2 5.0x (`scaled == 1000.0`)!
+    // Read back real SyncIcebergV2Source to verify live row 5, evolved `note`, and Wasm v2 5.0x (`scaled == 1000.0`)!
     let tid = TableId::new("public", "orders");
-    let mut ice_src = LocalIcebergV2Source::open(&ice_cdc, tid.clone()).unwrap();
+    let mut ice_src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_cdc).unwrap()), tid.clone()).unwrap();
     let spec = ice_src.table_spec(&tid).unwrap();
     assert!(spec.schema.column_with_name("note").is_some(), "Iceberg sink must have evolved 'note' column");
     assert!(spec.schema.column_with_name("scaled").is_some(), "Iceberg sink must retain Wasm 'scaled' column");

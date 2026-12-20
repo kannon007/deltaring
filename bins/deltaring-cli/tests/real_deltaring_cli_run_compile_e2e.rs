@@ -14,7 +14,7 @@ use deltaring_connector::{
     JobExitSummary, JobRunState, SourceMetadata, SplitEnumerator, SplitReader, TableId,
 };
 use deltaring_connectors::{
-    IcebergCommitRequest, LocalIcebergV2Committer, LocalIcebergV2Source,
+    IcebergCommitRequest, LocalFsBackend, SyncIcebergV2Committer, SyncIcebergV2Source,
 };
 use deltaring_state::ScopedTempDir;
 
@@ -51,7 +51,12 @@ fn real_deltaring_cli_compile_job_pb_inspect_and_run_sql_transform() {
         ],
     )
     .unwrap();
-    let mut c = LocalIcebergV2Committer::open_or_create(&src_dir, "default.ticks").unwrap();
+    let mut c = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&src_dir).unwrap()),
+        "default.ticks",
+        Vec::new(),
+    )
+    .unwrap();
     let batches = [batch];
     c.commit_epoch(&IcebergCommitRequest {
         epoch_id: 1,
@@ -187,7 +192,11 @@ state:
     assert_eq!(pb_sum.sink_committed_rows, 2);
 
     let tid = TableId::new("default", "big_ticks_pb");
-    let mut out_src = LocalIcebergV2Source::open(dst_pb_base.join(secret_val), tid.clone()).unwrap();
+    let mut out_src = SyncIcebergV2Source::open(
+        Arc::new(LocalFsBackend::open_existing(dst_pb_base.join(secret_val)).unwrap()),
+        tid.clone(),
+    )
+    .unwrap();
     let spec = out_src.table_spec(&tid).unwrap();
     let mut ids = Vec::new();
     let mut cur = None;

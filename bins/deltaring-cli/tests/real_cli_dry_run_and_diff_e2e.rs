@@ -23,7 +23,7 @@ use deltaring_connector::{
     BatchTransformStage, ChangelogBatch, FsSyncCheckpointStore, JobExitSummary,
     PersistedSyncCheckpoint, RingTransformStage, SyncCheckpointStore, TableId,
 };
-use deltaring_connectors::{IcebergCommitRequest, LocalIcebergV2Committer};
+use deltaring_connectors::{IcebergCommitRequest, LocalFsBackend, SyncIcebergV2Committer};
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaring_ring::{CausalVwapCartridge, CheckpointCoordinator, DeterministicRingRuntime};
 use deltaring_state::ScopedTempDir;
@@ -80,7 +80,12 @@ fn real_cli_dry_run_and_diff_e2e() {
         ],
     )
     .unwrap();
-    let mut committer = LocalIcebergV2Committer::open_or_create(&src_dir, "default.orders").unwrap();
+    let mut committer = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&src_dir).unwrap()),
+        "default.orders",
+        Vec::new(),
+    )
+    .unwrap();
     let batches = [batch];
     committer
         .commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1_000, batches: &batches })
@@ -171,7 +176,12 @@ state:
         ],
     )
     .unwrap();
-    let mut nc = LocalIcebergV2Committer::open_or_create(&narrow_dst, "default.orders_narrow").unwrap();
+    let mut nc = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&narrow_dst).unwrap()),
+        "default.orders_narrow",
+        Vec::new(),
+    )
+    .unwrap();
     let nb = [seed_narrow];
     nc.commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 500, batches: &nb }).unwrap();
 

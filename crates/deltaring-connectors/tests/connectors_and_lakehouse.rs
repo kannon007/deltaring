@@ -23,9 +23,9 @@ use deltaring_connectors::{
     decode_manifest_file, decode_manifest_list, starrocks_txn_label, AdbcBatchIngress,
     AdbcPortConfig, AdbcPortError, BeginEpochOutcome, BeginTxnResponse, IcebergCommitRequest,
     KafkaPartitionCursor, KafkaPartitionIngestor, KafkaPortConfig, KafkaPortError, KafkaRecord,
-    LakehouseError, LocalIcebergV2Committer, SidecarAck, SidecarError, SidecarFrame,
-    SidecarFrameReader, SidecarFrameWriter, StarRocks2PcCommitter, StarRocksTransport,
-    StarRocksTxnState, TableMetadataV2, PARQUET_FIELD_ID_KEY,
+    LakehouseError, LocalFsBackend, SidecarAck, SidecarError, SidecarFrame, SidecarFrameReader,
+    SidecarFrameWriter, StarRocks2PcCommitter, StarRocksTransport, StarRocksTxnState,
+    SyncIcebergTransactionalSink, SyncIcebergV2Committer, TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
 use deltaring_core::{
     assert_view_invariant, deterministic_hash64, frame_flags, CoreError, DlqEntry, DlqErrorCode,
@@ -303,7 +303,12 @@ fn kafka_port_offset_zero_dedup_pipelined_epochs_null_key_dlq_and_crash_recovery
 fn iceberg_v2_local_multi_epoch_alp_parquet_schema_evolution_and_cas_conflict() {
     let _tmp = ScopedTempDir::new("iceberg_local");
     let dir = _tmp.path().to_path_buf();
-    let mut w1 = LocalIcebergV2Committer::open_or_create(&dir, "ticks").expect("open w1");
+    let mut w1 = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be1")),
+        "ticks",
+        Vec::new(),
+    )
+    .expect("open w1");
 
     let s1 = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
@@ -327,7 +332,12 @@ fn iceberg_v2_local_multi_epoch_alp_parquet_schema_evolution_and_cas_conflict() 
     assert_eq!(r1.added_records, 3);
 
     // Open a stale concurrent writer at v1 BEFORE w1 commits v2
-    let mut stale_w2 = LocalIcebergV2Committer::open_or_create(&dir, "ticks").expect("open w2");
+    let mut stale_w2 = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be2")),
+        "ticks",
+        Vec::new(),
+    )
+    .expect("open w2");
     assert_eq!(stale_w2.current_version(), 1);
 
     // Epoch 2 evolves schema with new column `fee` -> must preserve field IDs 1..=3 and assign 4
@@ -562,7 +572,12 @@ fn iceberg_v2_local_cumulative_manifests_sort_orders_and_hint_recovery() {
         .expect("batch")
     };
 
-    let mut w = LocalIcebergV2Committer::open_or_create(&dir, "ticks").expect("open");
+    let mut w = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be")),
+        "ticks",
+        Vec::new(),
+    )
+    .expect("open");
     let r1 = w.commit_epoch(&IcebergCommitRequest { epoch_id: 1, committed_at_ms: 1000, batches: &[mk_batch(1, 1.5)] }).expect("v1");
     let r2 = w.commit_epoch(&IcebergCommitRequest { epoch_id: 2, committed_at_ms: 2000, batches: &[mk_batch(2, 2.5)] }).expect("v2");
     let r3 = w.commit_epoch(&IcebergCommitRequest { epoch_id: 3, committed_at_ms: 3000, batches: &[mk_batch(3, 3.5)] }).expect("v3");
@@ -577,7 +592,12 @@ fn iceberg_v2_local_cumulative_manifests_sort_orders_and_hint_recovery() {
     // Stale version-hint.text -> must probe forward to v3 and preserve 3 active manifests
     let hint_path = dir.join("metadata").join("version-hint.text");
     std::fs::write(&hint_path, "1\n").expect("stale hint");
-    let mut recovered = LocalIcebergV2Committer::open_or_create(&dir, "ticks").expect("reopen stale");
+    let mut recovered = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be stale")),
+        "ticks",
+        Vec::new(),
+    )
+    .expect("reopen stale");
     assert_eq!(recovered.current_version(), 3);
     let r4 = recovered.commit_epoch(&IcebergCommitRequest { epoch_id: 4, committed_at_ms: 4000, batches: &[mk_batch(4, 4.5)] }).expect("v4");
     assert_eq!(r4.metadata_version, 4);
@@ -586,7 +606,12 @@ fn iceberg_v2_local_cumulative_manifests_sort_orders_and_hint_recovery() {
 
     // Missing version-hint.text -> must probe from v1..=v4 and commit v5 with 5 manifests
     std::fs::remove_file(&hint_path).expect("remove hint");
-    let mut no_hint = LocalIcebergV2Committer::open_or_create(&dir, "ticks").expect("reopen missing");
+    let mut no_hint = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be missing")),
+        "ticks",
+        Vec::new(),
+    )
+    .expect("reopen missing");
     assert_eq!(no_hint.current_version(), 4);
     let r5 = no_hint.commit_epoch(&IcebergCommitRequest { epoch_id: 5, committed_at_ms: 5000, batches: &[mk_batch(5, 5.5)] }).expect("v5");
     assert_eq!(r5.metadata_version, 5);
@@ -726,7 +751,12 @@ fn adbc_schema_drift_guard_and_sidecar_control_frame_rejection() {
 fn iceberg_type_conflict_starrocks_precommitted_retry_and_kafka_watermark_monotonicity() {
     // 1. Iceberg v2 rejects incompatible column type mutation + emits file:/// + total-data-files
     let _tmp = ScopedTempDir::new("iceberg_type_lock");
-    let mut committer = LocalIcebergV2Committer::open_or_create(_tmp.path(), "orders").expect("open");
+    let mut committer = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(_tmp.path()).expect("be")),
+        "orders",
+        Vec::new(),
+    )
+    .expect("open");
     let s1 = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("sym", DataType::Utf8View, false),
@@ -833,9 +863,13 @@ fn iceberg_type_conflict_starrocks_precommitted_retry_and_kafka_watermark_monoto
 fn iceberg_v2_type_normalization_nan_bounds_decimal_and_float_encoding_switch() {
     let _tmp = ScopedTempDir::new("iceberg_norm_stats");
     let dir = _tmp.path().to_path_buf();
-    let mut w = LocalIcebergV2Committer::open_or_create(&dir, "norm_tbl")
-        .expect("open")
-        .with_float_encoding(ParquetFloatEncoding::Alp);
+    let mut w = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be")),
+        "norm_tbl",
+        Vec::new(),
+    )
+    .expect("open")
+    .with_float_encoding(ParquetFloatEncoding::Alp);
     assert_eq!(w.float_encoding(), ParquetFloatEncoding::Alp);
 
     let schema = Arc::new(Schema::new(vec![
@@ -942,7 +976,12 @@ fn iceberg_v2_type_normalization_nan_bounds_decimal_and_float_encoding_switch() 
 fn iceberg_v2_time64_roundtrip_time32_normalization_and_invalid_time_rejections() {
     let _tmp = ScopedTempDir::new("iceberg_time_v2");
     let dir = _tmp.path().to_path_buf();
-    let mut w = LocalIcebergV2Committer::open_or_create(&dir, "times_tbl").expect("open");
+    let mut w = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be")),
+        "times_tbl",
+        Vec::new(),
+    )
+    .expect("open");
 
     let schema = Arc::new(Schema::new(vec![
         Field::new("t_us", DataType::Time64(TimeUnit::Microsecond), true),
@@ -1015,7 +1054,12 @@ fn iceberg_v2_time64_roundtrip_time32_normalization_and_invalid_time_rejections(
 fn iceberg_v2_decimal_widening_drop_readd_fresh_field_id_and_empty_table_ensure_schema() {
     let _tmp = ScopedTempDir::new("iceberg_ddl_evolve");
     let dir = _tmp.path().to_path_buf();
-    let mut w = LocalIcebergV2Committer::open_or_create(&dir, "evolve_tbl").expect("open");
+    let mut w = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be")),
+        "evolve_tbl",
+        Vec::new(),
+    )
+    .expect("open");
 
     // 1. Auto-create 0-row empty table via ensure_schema -> v1 with current_snapshot_id = None
     let s1 = Arc::new(Schema::new(vec![
@@ -1033,7 +1077,12 @@ fn iceberg_v2_decimal_widening_drop_readd_fresh_field_id_and_empty_table_ensure_
     assert_eq!((v_same, changed_same), (1, false));
 
     // Reopen empty table from disk cleanly
-    let mut w = LocalIcebergV2Committer::open_or_create(&dir, "evolve_tbl").expect("reopen empty");
+    let mut w = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&dir).expect("be reopen")),
+        "evolve_tbl",
+        Vec::new(),
+    )
+    .expect("reopen empty");
     assert_eq!(w.current_version(), 1);
     assert_eq!(w.current_metadata().unwrap().current_snapshot_id, None);
 
@@ -1096,9 +1145,11 @@ fn iceberg_v2_decimal_widening_drop_readd_fresh_field_id_and_empty_table_ensure_
 
 #[test]
 fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically() {
-    use deltaring_connectors::{
-        DropColumnPolicy, LakehouseTableSink, OlapDdlExecutor, OlapDialect, OlapTableSink,
+    use deltaring_connector::{
+        align_sink_table_schema, ManagedTableSink, SinkWriteOp, SourceCapabilities,
+        SyncRunnerConfig, TableId, TableSpec, WriteMode,
     };
+    use deltaring_connectors::{DropColumnPolicy, OlapDdlExecutor, OlapDialect, OlapTableSink};
 
     struct RecordingDdl { stmts: Vec<String> }
     impl OlapDdlExecutor for RecordingDdl {
@@ -1126,17 +1177,27 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
     }
 
     // Generic orchestration function completely agnostic to Iceberg vs StarRocks vs Doris!
-    fn run_multi_round_sync(sink: &mut dyn LakehouseTableSink) -> (u64, u64) {
+    fn run_multi_round_sync(
+        sink: &mut dyn ManagedTableSink,
+        drop_policy: DropColumnPolicy,
+    ) -> (&'static str, u64, u64) {
         let pks = vec!["id".to_string()];
+        let cfg = SyncRunnerConfig {
+            write_mode: WriteMode::Append,
+            drop_policy,
+            ..Default::default()
+        };
         let s1 = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("qty", DataType::Int32, true),
             Field::new("amt", DataType::Decimal128(10, 2), true),
             Field::new("obsolete", DataType::Utf8View, true),
         ]));
+        let tbl_id = sink.table_id().clone();
+        let spec1 = TableSpec::new(tbl_id.clone(), Arc::clone(&s1), pks.clone());
         // Round 0: auto-create empty table
-        assert!(sink.ensure_table_schema(&s1, &pks, 1_000).expect("auto create"));
-        assert!(!sink.ensure_table_schema(&s1, &pks, 1_500).expect("idempotent"));
+        assert!(align_sink_table_schema(SourceCapabilities::default(), &spec1, sink, &cfg).expect("auto create").1);
+        assert!(!align_sink_table_schema(SourceCapabilities::default(), &spec1, sink, &cfg).expect("idempotent").1);
 
         // Round 1: initial data load
         let b1 = RecordBatch::try_new(
@@ -1148,7 +1209,10 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
                 Arc::new(StringViewArray::from(vec![Some("a"), Some("b")])),
             ],
         ).unwrap();
-        let r1 = sink.write_epoch(1, 2_000, &[b1], &pks).expect("round 1");
+        sink.begin_epoch("swap_e1", 1, WriteMode::Append).expect("begin 1");
+        sink.write_op(SinkWriteOp::Append(&b1)).expect("write 1");
+        let t1 = sink.prepare_epoch("swap_e1", 1).expect("prep 1");
+        let r1 = sink.commit_epoch(&t1).expect("round 1");
 
         // Round 2: ADD region, widen qty (Int32->Int64) & amt (10,2->18,2), DROP obsolete
         let s2 = Arc::new(Schema::new(vec![
@@ -1157,6 +1221,9 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
             Field::new("amt", DataType::Decimal128(18, 2), true),
             Field::new("region", DataType::Utf8View, true),
         ]));
+        let spec2 = TableSpec::new(tbl_id, Arc::clone(&s2), pks);
+        let (_, changed2) = align_sink_table_schema(SourceCapabilities::default(), &spec2, sink, &cfg).expect("evolve 2");
+        assert!(changed2);
         let b2 = RecordBatch::try_new(
             Arc::clone(&s2),
             vec![
@@ -1166,17 +1233,24 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
                 Arc::new(StringViewArray::from(vec![Some("APAC")])),
             ],
         ).unwrap();
-        let r2 = sink.write_epoch(2, 3_000, &[b2], &pks).expect("round 2");
-        assert!(r2.schema_changed);
-        (r1.rows_written, r2.rows_written)
+        sink.begin_epoch("swap_e2", 2, WriteMode::Append).expect("begin 2");
+        sink.write_op(SinkWriteOp::Append(&b2)).expect("write 2");
+        let t2 = sink.prepare_epoch("swap_e2", 2).expect("prep 2");
+        let r2 = sink.commit_epoch(&t2).expect("round 2");
+        (r2.sink_kind, r1.physical_rows_written, r2.physical_rows_written)
     }
 
     // 1. Iceberg v2 sink
     let _tmp = ScopedTempDir::new("swap_iceberg");
-    let mut ice_sink = LocalIcebergV2Committer::open_or_create(_tmp.path(), "orders").unwrap();
-    assert_eq!(ice_sink.sink_kind(), "iceberg-v2");
-    assert_eq!(run_multi_round_sync(&mut ice_sink), (2, 1));
-    assert_eq!(ice_sink.current_version(), 3); // v1 empty + v2 r1 + v3 r2
+    let ice_be = Arc::new(LocalFsBackend::open_or_create(_tmp.path()).unwrap());
+    let ice_committer = SyncIcebergV2Committer::open_or_create(ice_be, "orders", Vec::new()).unwrap();
+    let mut ice_sink = SyncIcebergTransactionalSink::new(
+        TableId::new("analytics", "orders"),
+        vec!["id".into()],
+        ice_committer,
+    );
+    assert_eq!(run_multi_round_sync(&mut ice_sink, DropColumnPolicy::KeepNullable), ("iceberg-v2", 2, 1));
+    assert_eq!(ice_sink.committer().current_metadata().unwrap().snapshots.len(), 2);
 
     // 2. StarRocks sink (PRIMARY KEY + KeepNullable default on dropped column)
     let mut sr_sink = OlapTableSink::new(
@@ -1184,8 +1258,7 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
         StarRocks2PcCommitter::new(11, MemOlapTransport { next_txn: 0, committed_rows: 0, committed_batches: vec![] }),
         RecordingDdl { stmts: vec![] },
     );
-    assert_eq!(sr_sink.sink_kind(), "starrocks");
-    assert_eq!(run_multi_round_sync(&mut sr_sink), (2, 1));
+    assert_eq!(run_multi_round_sync(&mut sr_sink, DropColumnPolicy::KeepNullable), ("starrocks", 2, 1));
     assert!(sr_sink.ddl().stmts[0].contains("PRIMARY KEY(`id`)"));
     assert!(sr_sink.ddl().stmts.iter().any(|s| s.contains("MODIFY COLUMN `qty` BIGINT NULL")));
     assert!(sr_sink.ddl().stmts.iter().any(|s| s.contains("MODIFY COLUMN `amt` DECIMAL(18, 2) NULL")));
@@ -1200,8 +1273,7 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
         StarRocks2PcCommitter::new(12, MemOlapTransport { next_txn: 0, committed_rows: 0, committed_batches: vec![] }),
         RecordingDdl { stmts: vec![] },
     ).with_drop_policy(DropColumnPolicy::Apply);
-    assert_eq!(doris_sink.sink_kind(), "doris");
-    assert_eq!(run_multi_round_sync(&mut doris_sink), (2, 1));
+    assert_eq!(run_multi_round_sync(&mut doris_sink, DropColumnPolicy::Apply), ("doris", 2, 1));
     assert!(doris_sink.ddl().stmts[0].contains("UNIQUE KEY(`id`)"));
     assert!(doris_sink.ddl().stmts[0].contains("enable_unique_key_merge_on_write"));
     assert!(doris_sink.ddl().stmts.iter().any(|s| s.contains("DROP COLUMN `obsolete`")));

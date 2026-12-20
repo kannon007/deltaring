@@ -37,7 +37,7 @@ use deltaring_connector::{
     TableSyncProgress, TokenBucketLimiter, VoqConfig, VoqCoordinator,
 };
 use deltaring_connectors::{
-    factory, IcebergCommitRequest, LocalIcebergV2Committer, LocalIcebergV2Source,
+    factory, IcebergCommitRequest, LocalFsBackend, SyncIcebergV2Committer, SyncIcebergV2Source,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaring_state::{FjallStateStore, ScopedTempDir, StateStore};
@@ -71,7 +71,8 @@ fn make_events_batch(ids: &[i64], tag: &str) -> RecordBatch {
 }
 
 fn seed_multi_split_iceberg(root: &Path, table_name: &str, splits: usize, rows_per_split: usize) {
-    let mut c = LocalIcebergV2Committer::open_or_create(root, table_name).unwrap();
+    let be = Arc::new(LocalFsBackend::open_or_create(root).unwrap());
+    let mut c = SyncIcebergV2Committer::open_or_create(be, table_name, Vec::new()).unwrap();
     let mut next_id = 1i64;
     for s in 1..=splits {
         let ids: Vec<i64> = (next_id..next_id + rows_per_split as i64).collect();
@@ -160,7 +161,7 @@ struct MultiIcebergCdcHost {
 }
 
 struct MultiIcebergBatchSource {
-    sources: Vec<(TableId, LocalIcebergV2Source)>,
+    sources: Vec<(TableId, SyncIcebergV2Source)>,
 }
 
 impl SourceMetadata for MultiIcebergBatchSource {
@@ -262,7 +263,8 @@ impl JobConnectorHost for MultiIcebergCdcHost {
     ) -> Result<Box<dyn ManagedBatchSource>, ConnectorError> {
         let mut sources = Vec::new();
         for (tid, dir) in &self.tables_dirs {
-            let s = LocalIcebergV2Source::open(dir, tid.clone())?.with_pk_columns(vec!["id".into()]);
+            let be = Arc::new(LocalFsBackend::open_existing(dir)?);
+            let s = SyncIcebergV2Source::open(be, tid.clone())?.with_pk_columns(vec!["id".into()]);
             sources.push((tid.clone(), s));
         }
         Ok(Box::new(MultiIcebergBatchSource { sources }))
@@ -363,8 +365,8 @@ state:
     }
 
     let tid = TableId::new("default", "events");
-    let mut r1 = LocalIcebergV2Source::open(&dst_p1, tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
-    let mut r4 = LocalIcebergV2Source::open(&dst_p4, tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
+    let mut r1 = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&dst_p1).unwrap()), tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
+    let mut r4 = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&dst_p4).unwrap()), tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
     let fp1 = scan_table_vnode_fingerprints(&mut r1, &tid, None, 1024, 64).unwrap();
     let fp4 = scan_table_vnode_fingerprints(&mut r4, &tid, None, 1024, 64).unwrap();
     assert_eq!(fp1, fp4, "P=4 parallel split pool MUST produce bit-identical fingerprints to P=1");

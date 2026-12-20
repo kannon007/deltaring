@@ -8,6 +8,7 @@ use arrow_array::{
     UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::DataType;
+use deltaring_core::format_decimal128;
 use serde_json::{Map, Number, Value};
 
 pub fn encode_arrow_row_to_json(
@@ -79,32 +80,6 @@ fn hex_bytes(bytes: &[u8]) -> String {
     for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
-}
-
-fn format_decimal128(val: i128, scale: i8) -> String {
-    if scale <= 0 {
-        return val.to_string();
-    }
-    let neg = val < 0;
-    let digits = val.unsigned_abs().to_string();
-    let sc = scale as usize;
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    if digits.len() <= sc {
-        out.push_str("0.");
-        for _ in 0..(sc - digits.len()) {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    } else {
-        let split = digits.len() - sc;
-        out.push_str(&digits[..split]);
-        out.push('.');
-        out.push_str(&digits[split..]);
     }
     out
 }

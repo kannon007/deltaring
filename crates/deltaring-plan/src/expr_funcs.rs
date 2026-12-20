@@ -10,7 +10,10 @@ use arrow_array::{
     TimestampSecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
-use deltaring_core::{DeltaBatch, DlqErrorCode};
+use deltaring_core::{
+    civil_from_days as core_civil_from_days, days_from_civil as core_days_from_civil, DeltaBatch,
+    DlqErrorCode,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
@@ -64,48 +67,15 @@ pub enum ScalarFunc {
     JsonGet,
 }
 
-/// Howard Hinnant's exact civil-date-to-days-since-epoch formula (proleptic Gregorian).
 #[inline]
-pub(crate) fn days_from_civil(y: i32, m: u32, d: u32) -> Option<i32> {
-    if !(1..=12).contains(&m) || d == 0 {
-        return None;
-    }
-    let max_d = days_in_month(y, m);
-    if d > max_d {
-        return None;
-    }
-    let y = i64::from(y) - i64::from(m <= 2);
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    i32::try_from(era * 146_097 + (doe as i64) - 719_468).ok()
-}
-
-/// Howard Hinnant's exact days-since-epoch-to-civil `(year, month, day)`.
-#[inline]
-pub(crate) fn civil_from_days(z: i32) -> (i32, u32, u32) {
-    let z = i64::from(z) + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    ((y + i64::from(m <= 2)) as i32, m, d)
+fn days_from_civil(y: i32, m: u32, d: u32) -> Option<i32> {
+    core_days_from_civil(i64::from(y), m, d)
 }
 
 #[inline]
-fn days_in_month(y: i32, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) { 29 } else { 28 },
-        _ => 0,
-    }
+fn civil_from_days(z: i32) -> (i32, u32, u32) {
+    let (y, m, d) = core_civil_from_days(i64::from(z));
+    (y as i32, m, d)
 }
 
 /// Parses `"YYYY-MM-DD"` into `Date32` (days since 1970-01-01).

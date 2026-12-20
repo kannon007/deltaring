@@ -103,7 +103,8 @@ pub fn open_batch_source(
 
         #[cfg(feature = "lakehouse")]
         SourceConfig::Iceberg { path, namespace, table, pk_columns, from_snapshot_id, batch_size, .. } => {
-            let src = crate::lakehouse::LocalIcebergV2Source::open(path, TableId::new(namespace, table))?
+            let backend = std::sync::Arc::new(crate::lakehouse::LocalFsBackend::open_existing(path)?);
+            let src = crate::lakehouse::SyncIcebergV2Source::open(backend, TableId::new(namespace, table))?
                 .with_pk_columns(pk_columns.clone())
                 .with_batch_size(*batch_size)
                 .with_initial_from_snapshot(*from_snapshot_id);

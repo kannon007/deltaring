@@ -15,7 +15,7 @@
 //!   resurrection!) + incompatible DDL (`brand_new_rates.mid NUMERIC(12,6) -> TEXT`) accurately
 //!   rejected with `SchemaConflict`.
 //! - Pluggable Downstream Swap: Replays the exact PG 16 offline batches through a single generic
-//!   `&mut dyn LakehouseTableSink` helper targeting `Iceberg v2`, `StarRocks`, and `Apache Doris`.
+//!   `&mut dyn ManagedTableSink` helper targeting `Iceberg v2`, `StarRocks`, and `Apache Doris`.
 //! - External Verification: Real **PyIceberg + PyArrow + DuckDB** via ephemeral `uv` cache verifies
 //!   empty table readability (`empty_audit` v1 == 0 rows, v2 == 2 rows), widened columns across all
 //!   3 epochs (`qty > i32::MAX`, `Decimal(18,2)`), and ZERO resurrected deleted values on `legacy_tag`.
@@ -28,17 +28,22 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
+use deltaring_connector::{
+    align_sink_table_schema, ManagedTableSink, SinkWriteOp, SourceCapabilities, SyncRunnerConfig,
+    TableId, TableSpec, WriteMode,
+};
 use deltaring_connectors::pg_wal::{
     discover_database_tables, fetch_table_batches_offline, PgQueryClient, PgReplicationClientConfig,
 };
 use deltaring_connectors::{
-    BeginTxnResponse, ConnectorError, DropColumnPolicy, LakehouseError, LakehouseTableSink,
-    LocalIcebergV2Committer, OlapDdlExecutor, OlapDialect, OlapTableSink, StarRocks2PcCommitter,
-    StarRocksTransport,
+    BeginTxnResponse, ConnectorError, DropColumnPolicy, LakehouseError, LocalFsBackend,
+    OlapDdlExecutor, OlapDialect, OlapTableSink, StarRocks2PcCommitter, StarRocksTransport,
+    SyncIcebergTransactionalSink, SyncIcebergV2Committer,
 };
 use deltaring_core::CoreError;
 use deltaring_state::ScopedTempDir;
@@ -131,18 +136,32 @@ fn sync_pg_table_to_sink(
     table: &deltaring_connectors::DiscoveredPgTable,
     where_clause: Option<&str>,
     epoch_id: u64,
-    ts_ms: i64,
-    sink: &mut dyn LakehouseTableSink,
+    drop_policy: DropColumnPolicy,
+    sink: &mut dyn ManagedTableSink,
 ) -> Result<(bool, u64), ConnectorError> {
     let schema = table.to_arrow_schema();
     let batches = fetch_table_batches_offline(pg, table, where_clause, 2)
         .map_err(|e| ConnectorError::Transport(e.to_string()))?;
+    let spec = TableSpec::new(sink.table_id().clone(), schema, table.pk_columns.clone());
+    let cfg = SyncRunnerConfig {
+        write_mode: WriteMode::Append,
+        drop_policy,
+        ..Default::default()
+    };
+    let (_, changed) = align_sink_table_schema(SourceCapabilities::default(), &spec, sink, &cfg)?;
     if batches.is_empty() {
-        let changed = sink.ensure_table_schema(&schema, &table.pk_columns, ts_ms)?;
         return Ok((changed, 0));
     }
-    let receipt = sink.write_epoch(epoch_id, ts_ms, &batches, &table.pk_columns)?;
-    Ok((receipt.schema_changed, receipt.rows_written))
+    let label = format!("off_e{epoch_id}");
+    sink.begin_epoch(&label, epoch_id, WriteMode::Append)?;
+    for b in &batches {
+        if b.num_rows() > 0 {
+            sink.write_op(SinkWriteOp::Append(b))?;
+        }
+    }
+    let tok = sink.prepare_epoch(&label, epoch_id)?;
+    let rec = sink.commit_epoch(&tok)?;
+    Ok((changed, rec.physical_rows_written))
 }
 
 #[test]
@@ -183,18 +202,26 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
     let tables_r1 = discover_database_tables(&mut q, Some(&["public"])).expect("discover r1");
     assert_eq!(tables_r1.len(), 2);
 
-    let mut ice_sinks: BTreeMap<String, LocalIcebergV2Committer> = BTreeMap::new();
+    let mut ice_sinks: BTreeMap<String, SyncIcebergTransactionalSink> = BTreeMap::new();
     for tbl in &tables_r1 {
-        let mut sink = LocalIcebergV2Committer::open_or_create(ice_root.join(&tbl.name), &tbl.name).unwrap();
-        let (changed, rows) = sync_pg_table_to_sink(&mut q, tbl, None, 1, 1_760_000_001_000, &mut sink).unwrap();
+        let be = Arc::new(LocalFsBackend::open_or_create(ice_root.join(&tbl.name)).unwrap());
+        let cm = SyncIcebergV2Committer::open_or_create(be, &tbl.name, Vec::new()).unwrap();
+        let mut sink = SyncIcebergTransactionalSink::new(
+            TableId::new("public", &tbl.name),
+            tbl.pk_columns.clone(),
+            cm,
+        );
+        sink.set_commit_timestamp_ms(1_760_000_001_000);
+        let (changed, rows) =
+            sync_pg_table_to_sink(&mut q, tbl, None, 1, DropColumnPolicy::KeepNullable, &mut sink).unwrap();
         assert!(changed, "table {} must auto-create on Round 1", tbl.name);
         if tbl.name == "orders_off" {
             assert_eq!(rows, 3);
         } else {
             assert_eq!(tbl.name, "empty_audit");
             assert_eq!(rows, 0);
-            assert_eq!(sink.current_version(), 1);
-            assert_eq!(sink.current_metadata().unwrap().current_snapshot_id, None);
+            assert_eq!(sink.committer().current_version(), 1);
+            assert_eq!(sink.committer().current_metadata().unwrap().current_snapshot_id, None);
         }
         ice_sinks.insert(tbl.name.clone(), sink);
     }
@@ -227,8 +254,8 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
     ).with_drop_policy(DropColumnPolicy::Apply);
 
     let orders_r1 = tables_r1.iter().find(|t| t.name == "orders_off").unwrap();
-    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r1, None, 1, 1_760_000_001_000, &mut sr_sink).unwrap(), (true, 3));
-    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r1, None, 1, 1_760_000_001_000, &mut doris_sink).unwrap(), (true, 3));
+    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r1, None, 1, sr_sink.drop_policy(), &mut sr_sink).unwrap(), (true, 3));
+    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r1, None, 1, doris_sink.drop_policy(), &mut doris_sink).unwrap(), (true, 3));
 
     // =========================================================================
     // DDL STORM on live PG 16 between Round 1 and Round 2
@@ -265,21 +292,37 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
     for tbl in &tables_r2 {
         let where_inc = if tbl.name == "orders_off" { Some("id > 3") } else { None };
         let sink = ice_sinks.entry(tbl.name.clone()).or_insert_with(|| {
-            LocalIcebergV2Committer::open_or_create(ice_root.join(&tbl.name), &tbl.name).unwrap()
+            let be = Arc::new(LocalFsBackend::open_or_create(ice_root.join(&tbl.name)).unwrap());
+            let cm = SyncIcebergV2Committer::open_or_create(be, &tbl.name, Vec::new()).unwrap();
+            SyncIcebergTransactionalSink::new(TableId::new("public", &tbl.name), tbl.pk_columns.clone(), cm)
         });
-        let (changed, rows) = sync_pg_table_to_sink(&mut q, tbl, where_inc, 2, 1_760_000_002_000, sink).unwrap();
+        sink.set_commit_timestamp_ms(1_760_000_002_000);
+        let (changed, rows) =
+            sync_pg_table_to_sink(&mut q, tbl, where_inc, 2, DropColumnPolicy::KeepNullable, sink).unwrap();
         match tbl.name.as_str() {
-            "orders_off" => { assert!(changed); assert_eq!(rows, 2); assert_eq!(sink.current_version(), 2); }
-            "empty_audit" => { assert!(!changed); assert_eq!(rows, 2); assert_eq!(sink.current_version(), 2); }
-            "brand_new_rates" => { assert!(changed); assert_eq!(rows, 2); assert_eq!(sink.current_version(), 1); }
+            "orders_off" => {
+                assert!(changed);
+                assert_eq!(rows, 2);
+                assert_eq!(sink.committer().current_metadata().unwrap().snapshots.len(), 2);
+            }
+            "empty_audit" => {
+                assert!(!changed);
+                assert_eq!(rows, 2);
+                assert_eq!(sink.committer().current_version(), 2);
+            }
+            "brand_new_rates" => {
+                assert!(changed);
+                assert_eq!(rows, 2);
+                assert_eq!(sink.committer().current_metadata().unwrap().snapshots.len(), 1);
+            }
             other => panic!("unexpected table {other}"),
         }
     }
 
     // Same Round 2 incremental PG pull fed into StarRocks & Doris sinks!
     let orders_r2 = tables_r2.iter().find(|t| t.name == "orders_off").unwrap();
-    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r2, Some("id > 3"), 2, 1_760_000_002_000, &mut sr_sink).unwrap(), (true, 2));
-    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r2, Some("id > 3"), 2, 1_760_000_002_000, &mut doris_sink).unwrap(), (true, 2));
+    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r2, Some("id > 3"), 2, sr_sink.drop_policy(), &mut sr_sink).unwrap(), (true, 2));
+    assert_eq!(sync_pg_table_to_sink(&mut q, orders_r2, Some("id > 3"), 2, doris_sink.drop_policy(), &mut doris_sink).unwrap(), (true, 2));
 
     assert!(sr_sink.ddl().stmts[0].contains("PRIMARY KEY(`id`)"));
     assert!(sr_sink.ddl().stmts.iter().any(|s| s.contains("MODIFY COLUMN `qty` BIGINT NULL")));
@@ -304,16 +347,18 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
     let tables_r3 = discover_database_tables(&mut q, Some(&["public"])).expect("discover r3");
     let orders_r3 = tables_r3.iter().find(|t| t.name == "orders_off").unwrap();
     let orders_ice = ice_sinks.get_mut("orders_off").unwrap();
+    orders_ice.set_commit_timestamp_ms(1_760_000_003_000);
     let (changed_r3, rows_r3) =
-        sync_pg_table_to_sink(&mut q, orders_r3, Some("id > 5"), 3, 1_760_000_003_000, orders_ice).unwrap();
+        sync_pg_table_to_sink(&mut q, orders_r3, Some("id > 5"), 3, DropColumnPolicy::KeepNullable, orders_ice).unwrap();
     assert!(changed_r3);
     assert_eq!(rows_r3, 1);
-    assert_eq!(orders_ice.current_version(), 3);
+    assert_eq!(orders_ice.committer().current_metadata().unwrap().snapshots.len(), 3);
 
     // Incompatible DDL (DECIMAL(12,6) -> TEXT on brand_new_rates.mid) MUST be rejected with SchemaConflict!
     let rates_r3 = tables_r3.iter().find(|t| t.name == "brand_new_rates").unwrap();
     let rates_ice = ice_sinks.get_mut("brand_new_rates").unwrap();
-    let bad = sync_pg_table_to_sink(&mut q, rates_r3, None, 3, 1_760_000_003_000, rates_ice);
+    rates_ice.set_commit_timestamp_ms(1_760_000_003_000);
+    let bad = sync_pg_table_to_sink(&mut q, rates_r3, None, 3, DropColumnPolicy::KeepNullable, rates_ice);
     assert!(
         matches!(bad, Err(ConnectorError::Core(CoreError::SchemaConflict { .. }))),
         "expected SchemaConflict on decimal->string mutation, got {bad:?}"
@@ -346,6 +391,10 @@ def load_arrow(meta_path: pathlib.Path):
             ).scan().to_arrow()
         raise
 
+def latest_meta(tbl_dir: pathlib.Path) -> pathlib.Path:
+    ver = int((tbl_dir / "metadata" / "version-hint.text").read_text().strip())
+    return tbl_dir / "metadata" / f"v{ver}.metadata.json"
+
 # 1. Verify 0-row empty table v1 metadata is readable by PyIceberg!
 arr_empty_v1 = load_arrow(ice_root / "empty_audit" / "metadata" / "v1.metadata.json")
 assert arr_empty_v1.num_rows == 0, f"expected 0 rows in empty_audit v1, got {arr_empty_v1.num_rows}"
@@ -356,8 +405,8 @@ arr_empty_v2 = load_arrow(ice_root / "empty_audit" / "metadata" / "v2.metadata.j
 assert arr_empty_v2.num_rows == 2
 assert arr_empty_v2.column("actor").to_pylist() == ["alice", "bob"]
 
-# 3. Verify orders_off v3 across ALL 3 rounds of schema evolution!
-arr_ord = load_arrow(ice_root / "orders_off" / "metadata" / "v3.metadata.json").sort_by("id")
+# 3. Verify orders_off latest version across ALL 3 rounds of schema evolution!
+arr_ord = load_arrow(latest_meta(ice_root / "orders_off")).sort_by("id")
 assert arr_ord.num_rows == 6, f"expected 6 total rows, got {arr_ord.num_rows}"
 assert arr_ord.column("id").to_pylist() == [1, 2, 3, 4, 5, 6]
 assert arr_ord.column("qty").to_pylist() == [10, 20, 30, 3000000004, 3000000005, 3000000006]
@@ -376,8 +425,8 @@ assert arr_ord.column("legacy_tag").to_pylist() == [None, None, None, None, None
     f"old deleted TEXT column must NOT resurrect: got {arr_ord.column('legacy_tag').to_pylist()}"
 )
 
-# 4. Verify brand_new_rates v1 (auto-created on Round 2) via PyIceberg + DuckDB
-arr_rates = load_arrow(ice_root / "brand_new_rates" / "metadata" / "v1.metadata.json").sort_by("ccy")
+# 4. Verify brand_new_rates latest version (auto-created on Round 2) via PyIceberg + DuckDB
+arr_rates = load_arrow(latest_meta(ice_root / "brand_new_rates")).sort_by("ccy")
 assert arr_rates.column("ccy").to_pylist() == ["EURUSD", "USDJPY"]
 assert arr_rates.column("mid").to_pylist() == [decimal.Decimal("1.087654"), decimal.Decimal("152.123456")]
 

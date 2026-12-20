@@ -2,16 +2,12 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    apply_evolutions_to_schema, deterministic_txn_label, normalize_schema_identifiers,
-    plan_sink_table_schema, CasePolicy, CommitGuarantee, ConnectorError, DropColumnPolicy,
-    LakehouseTableSink, PreparedToken, SinkCapabilities, SinkCommitReceipt, SinkReceipt,
-    SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink,
-    WriteMode,
+    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, DropColumnPolicy, PreparedToken,
+    SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
+    TableSpec, TransactionalTableSink, WriteMode,
 };
-use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
 
 use super::sink_sql::{
@@ -38,7 +34,7 @@ struct MysqlPreparedPayload {
 fn my_err(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
 
 pub struct MysqlTransactionalSink<E: MysqlSqlExecutor> {
-    exec: E, pipeline_id: u32, table_ord: u32, table_id: TableId, pk_columns: Vec<String>,
+    exec: E, pipeline_id: u32, table_id: TableId, pk_columns: Vec<String>,
     commit_mode: MysqlCommitMode, drop_policy: DropColumnPolicy, chunk_rows: usize, max_chunk_bytes: usize,
     target_schema: Option<SchemaRef>, ledger_ensured: bool, tx_state: ActiveMysqlTx,
     active_label: String, skip_duplicate_epoch: bool, epoch_rows: u64, last_delivered_label: Option<String>,
@@ -46,9 +42,8 @@ pub struct MysqlTransactionalSink<E: MysqlSqlExecutor> {
 
 impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     pub fn new(exec: E, table_id: TableId, pk_columns: Vec<String>) -> Self {
-        let ord = ((deterministic_hash64(table_id.canonical_key().as_bytes()) as u32) & 0x7FFF_FFFF).max(1);
         Self {
-            exec, pipeline_id: 1, table_ord: ord, table_id, pk_columns,
+            exec, pipeline_id: 1, table_id, pk_columns,
             commit_mode: MysqlCommitMode::SingleTxnLedger, drop_policy: DropColumnPolicy::KeepNullable,
             chunk_rows: DEFAULT_MYSQL_CHUNK_ROWS, max_chunk_bytes: DEFAULT_MYSQL_MAX_CHUNK_BYTES, target_schema: None, ledger_ensured: false,
             tx_state: ActiveMysqlTx::None, active_label: String::new(), skip_duplicate_epoch: false,
@@ -59,6 +54,8 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     pub fn with_commit_mode(mut self, mode: MysqlCommitMode) -> Self { self.commit_mode = mode; self }
     pub fn with_pipeline_id(mut self, pipeline_id: u32) -> Self { self.pipeline_id = pipeline_id; self }
     pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
+    pub fn pipeline_id(&self) -> u32 { self.pipeline_id }
+    pub fn drop_policy(&self) -> DropColumnPolicy { self.drop_policy }
     pub fn with_chunk_rows(mut self, chunk_rows: usize) -> Self { self.chunk_rows = chunk_rows.max(1); self }
     pub fn with_max_chunk_bytes(mut self, bytes: usize) -> Self { self.max_chunk_bytes = bytes.max(256); self }
     pub fn executor(&self) -> &E { &self.exec }
@@ -348,48 +345,5 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
             self.rollback_xa_prepared_if_exists(clean)?;
         }
         Ok(())
-    }
-}
-
-impl<E: MysqlSqlExecutor> LakehouseTableSink for MysqlTransactionalSink<E> {
-    fn sink_kind(&self) -> &'static str { "mysql" }
-    fn ensure_table_schema(&mut self, schema: &SchemaRef, pk_columns: &[String], _ts: i64) -> Result<bool, ConnectorError> {
-        self.refresh_live_schema_if_needed()?;
-        if !pk_columns.is_empty() && self.pk_columns != pk_columns {
-            self.pk_columns = pk_columns.to_vec();
-        }
-        let ex_norm = self.target_schema.as_ref().map(|s| normalize_schema_identifiers(s, CasePolicy::Lowercase, false)).transpose()?;
-        let in_norm = normalize_schema_identifiers(schema, CasePolicy::Lowercase, false)?;
-        let pks_lc: Vec<String> = self.pk_columns.iter().map(|k| k.to_ascii_lowercase()).collect();
-        let plan = plan_sink_table_schema(ex_norm.as_deref(), in_norm.as_ref(), &pks_lc, self.drop_policy, false)?;
-        self.apply_plan_internal(&plan)
-    }
-
-    fn write_epoch(&mut self, epoch_id: u64, ts: i64, batches: &[RecordBatch], pk_columns: &[String]) -> Result<SinkCommitReceipt, ConnectorError> {
-        let mut schema_changed = false;
-        if let Some(first) = batches.first() {
-            schema_changed = self.ensure_table_schema(&first.schema(), pk_columns, ts)?;
-        }
-        let non_empty: Vec<&RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).collect();
-        if non_empty.is_empty() {
-            return Ok(SinkCommitReceipt { sink_kind: "mysql", version_or_epoch: epoch_id, rows_written: 0, schema_changed });
-        }
-        let use_upsert = !self.pk_columns.is_empty();
-        let label = deterministic_txn_label(self.pipeline_id, self.table_ord, epoch_id);
-        let mode = if use_upsert { WriteMode::Upsert } else { WriteMode::Append };
-        TransactionalTableSink::begin_epoch(self, &label, epoch_id, mode)?;
-        let mut written = 0u64;
-        for b in non_empty {
-            let op = if use_upsert { SinkWriteOp::Upsert { batch: b, changed_cols_mask: None } } else { SinkWriteOp::Append(b) };
-            written += self.write_op(op)?;
-        }
-        let tok = self.prepare_epoch(&label, epoch_id)?;
-        let rec = self.commit_epoch(&tok)?;
-        Ok(SinkCommitReceipt {
-            sink_kind: rec.sink_kind,
-            version_or_epoch: rec.epoch_or_version,
-            rows_written: if rec.skipped_duplicate { 0 } else { written },
-            schema_changed,
-        })
     }
 }

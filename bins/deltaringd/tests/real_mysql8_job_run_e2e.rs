@@ -4,7 +4,7 @@
 //! - Verifies real `deltaringd run <job.yaml>`:
 //!   1. `IncrementalBatch` MySQL8 -> MySQL8 (`Xa2Pc`) + tail pickup.
 //!   2. `SnapshotThenCdc` MySQL8 -> Local Iceberg v2 + live binlog DML + `ALTER TABLE ADD COLUMN`
-//!      + graceful `stop.trigger` (`exit(0)`) + real `LocalIcebergV2Source` readback verifying evolved `tag` column, live row 4, and balanced 5-term Iron Ledger!
+//!      + graceful `stop.trigger` (`exit(0)`) + real `SyncIcebergV2Source` readback verifying evolved `tag` column, live row 4, and balanced 5-term Iron Ledger!
 
 #![forbid(unsafe_code)]
 
@@ -12,6 +12,7 @@ use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,9 @@ use arrow_array::{Array, Int64Array, StringViewArray};
 use deltaring_connector::{
     JobExitSummary, JobRunState, JobStatus, SourceMetadata, SplitEnumerator, SplitReader, TableId,
 };
-use deltaring_connectors::{LocalIcebergV2Source, MysqlClientConfig, MysqlWireClient};
+use deltaring_connectors::{
+    LocalFsBackend, MysqlClientConfig, MysqlWireClient, SyncIcebergV2Source,
+};
 use deltaring_state::ScopedTempDir;
 
 fn deltaringd_bin() -> PathBuf {
@@ -233,9 +236,9 @@ state:
     assert_eq!(final_st.state, JobRunState::Stopped);
     assert!(final_st.iron_ledger.verify_conservation().is_ok());
 
-    // Read back real LocalIcebergV2Source verifying live row 4 and evolved `tag` column!
+    // Read back real SyncIcebergV2Source verifying live row 4 and evolved `tag` column!
     let tid = TableId::new("qsrc", "items");
-    let mut ice_src = LocalIcebergV2Source::open(&ice_cdc, tid.clone()).unwrap();
+    let mut ice_src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&ice_cdc).unwrap()), tid.clone()).unwrap();
     let spec = ice_src.table_spec(&tid).unwrap();
     assert!(spec.schema.column_with_name("tag").is_some(), "Iceberg sink must have evolved 'tag' column");
     let mut found_row4 = None;

@@ -12,6 +12,7 @@ pub mod batch;
 pub mod dlq;
 pub mod envelope;
 pub mod error;
+pub mod fmt_util;
 pub mod ledger;
 pub mod view_norm;
 pub mod zset;
@@ -23,6 +24,7 @@ pub use dlq::{
 };
 pub use envelope::{frame_flags, FrameEnvelope, FrameKind};
 pub use error::CoreError;
+pub use fmt_util::{civil_from_days, days_from_civil, format_decimal128, is_leap_year};
 pub use ledger::EpochIronLedger;
 pub use view_norm::{assert_view_invariant, normalize_schema_to_views, normalize_to_views};
 pub use zset::{consolidate_z_batch, deterministic_hash64, DeterministicHasher64};

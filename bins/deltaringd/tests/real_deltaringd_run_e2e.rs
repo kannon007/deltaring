@@ -29,7 +29,8 @@ use deltaring_connector::{
     WriteMode,
 };
 use deltaring_connectors::{
-    IcebergCommitRequest, IcebergTransactionalSink, LocalIcebergV2Committer, LocalIcebergV2Source,
+    IcebergCommitRequest, LocalFsBackend, SyncIcebergTransactionalSink, SyncIcebergV2Committer,
+    SyncIcebergV2Source,
 };
 use deltaring_plan::{encode_compiled_job, CompiledJob};
 use deltaring_ring::{
@@ -88,7 +89,12 @@ fn make_ticks_batch(ids: &[i64], syms: &[&str], prices: &[f64], vols: &[f64]) ->
 }
 
 fn append_iceberg_snapshot(root: &Path, table_name: &str, epoch_id: u64, ts_ms: i64, batch: RecordBatch) {
-    let mut c = LocalIcebergV2Committer::open_or_create(root, table_name).unwrap();
+    let mut c = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(root).unwrap()),
+        table_name,
+        Vec::new(),
+    )
+    .unwrap();
     let batches = [batch];
     c.commit_epoch(&IcebergCommitRequest {
         epoch_id,
@@ -100,7 +106,7 @@ fn append_iceberg_snapshot(root: &Path, table_name: &str, epoch_id: u64, ts_ms: 
 
 fn read_all_iceberg_batches(root: &Path, ns: &str, table: &str) -> Vec<RecordBatch> {
     let tid = TableId::new(ns, table);
-    let mut src = LocalIcebergV2Source::open(root, tid.clone()).unwrap();
+    let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(root).unwrap()), tid.clone()).unwrap();
     let spec = src.table_spec(&tid).unwrap();
     let mut cur = None;
     let mut out = Vec::new();
@@ -341,9 +347,9 @@ fn real_window1_and_window2_child_kill_stateful_ring_recovery() {
         let dst_dir = PathBuf::from(std::env::var("DR_CRASH_DST").unwrap());
         let ckpt_dir = PathBuf::from(std::env::var("DR_CRASH_CKPT").unwrap());
         let tid = TableId::new("default", "ticks");
-        let mut src = LocalIcebergV2Source::open(&src_dir, tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
-        let committer = LocalIcebergV2Committer::open_or_create(&dst_dir, "default.ticks").unwrap();
-        let mut sink = IcebergTransactionalSink::new(tid.clone(), vec!["id".into()], committer);
+        let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&src_dir).unwrap()), tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
+        let committer = SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&dst_dir).unwrap()), "default.ticks", Vec::new()).unwrap();
+        let mut sink = SyncIcebergTransactionalSink::new(tid.clone(), vec!["id".into()], committer);
         let mut ckpt_store = FsSyncCheckpointStore::new(&ckpt_dir).unwrap();
         let mut stage = build_stateful_vwap_stage(&ckpt_dir, 77, 1);
 
@@ -426,9 +432,9 @@ fn real_window1_and_window2_child_kill_stateful_ring_recovery() {
 
     let run_to_completion = |dst_dir: &Path, ckpt_dir: &Path| -> Vec<f64> {
         let tid = TableId::new("default", "ticks");
-        let mut src = LocalIcebergV2Source::open(&src_dir, tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
-        let committer = LocalIcebergV2Committer::open_or_create(dst_dir, "default.ticks").unwrap();
-        let mut sink = IcebergTransactionalSink::new(tid.clone(), vec!["id".into()], committer);
+        let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(&src_dir).unwrap()), tid.clone()).unwrap().with_pk_columns(vec!["id".into()]);
+        let committer = SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(dst_dir).unwrap()), "default.ticks", Vec::new()).unwrap();
+        let mut sink = SyncIcebergTransactionalSink::new(tid.clone(), vec!["id".into()], committer);
         let mut ckpt_store = FsSyncCheckpointStore::new(ckpt_dir).unwrap();
         let mut stage = build_stateful_vwap_stage(ckpt_dir, 77, 1);
         let cfg = SyncRunnerConfig {
@@ -698,11 +704,11 @@ fn real_multitable_cdc_only_stateful_transform_table2_ordinal_restart_and_live_d
         let ord2 = driver.allocate_table_ordinal(&t2);
         assert_eq!((ord1, ord2), (1, 2));
 
-        let sink1 = Box::new(IcebergTransactionalSink::new(
-            t1.clone(), vec!["id".into()], LocalIcebergV2Committer::open_or_create(&dst_t1, "public.t1").unwrap(),
+        let sink1 = Box::new(SyncIcebergTransactionalSink::new(
+            t1.clone(), vec!["id".into()], SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&dst_t1).unwrap()), "public.t1", Vec::new()).unwrap(),
         ));
-        let sink2 = Box::new(IcebergTransactionalSink::new(
-            t2.clone(), vec!["id".into()], LocalIcebergV2Committer::open_or_create(&dst_t2, "public.t2").unwrap(),
+        let sink2 = Box::new(SyncIcebergTransactionalSink::new(
+            t2.clone(), vec!["id".into()], SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&dst_t2).unwrap()), "public.t2", Vec::new()).unwrap(),
         ));
         let stage2 = build_stateful_vwap_stage(&ckpt_dir, 88, ord2);
         driver.register_table_sink_with_transform(spec1.clone(), sink1, WriteMode::Upsert, None).unwrap();
@@ -730,11 +736,11 @@ fn real_multitable_cdc_only_stateful_transform_table2_ordinal_restart_and_live_d
         let ord2 = driver.allocate_table_ordinal(&t2);
         assert_eq!((ord1, ord2), (1, 2));
 
-        let sink1 = Box::new(IcebergTransactionalSink::new(
-            t1.clone(), vec!["id".into()], LocalIcebergV2Committer::open_or_create(&dst_t1, "public.t1").unwrap(),
+        let sink1 = Box::new(SyncIcebergTransactionalSink::new(
+            t1.clone(), vec!["id".into()], SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&dst_t1).unwrap()), "public.t1", Vec::new()).unwrap(),
         ));
-        let sink2 = Box::new(IcebergTransactionalSink::new(
-            t2.clone(), vec!["id".into()], LocalIcebergV2Committer::open_or_create(&dst_t2, "public.t2").unwrap(),
+        let sink2 = Box::new(SyncIcebergTransactionalSink::new(
+            t2.clone(), vec!["id".into()], SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&dst_t2).unwrap()), "public.t2", Vec::new()).unwrap(),
         ));
         let stage2 = build_stateful_vwap_stage(&ckpt_dir, 88, ord2);
         driver.register_table_sink_with_transform(spec1, sink1, WriteMode::Upsert, None).unwrap();
@@ -803,8 +809,8 @@ fn real_multitable_cdc_only_stateful_transform_table2_ordinal_restart_and_live_d
     let fjall2: Arc<dyn StateStore> = Arc::new(FjallStateStore::open(&ddl_fjall, 4 * 1024 * 1024).unwrap());
     let ckpt_store2 = FsSyncCheckpointStore::new(&ddl_ckpt).unwrap();
     let mut driver2 = MultiTableVoqDriver::new(99, SourceCapabilities::default(), VoqConfig::default(), fjall2, ckpt_store2).unwrap();
-    let sink_ddl = Box::new(IcebergTransactionalSink::new(
-        tid.clone(), vec!["id".into()], LocalIcebergV2Committer::open_or_create(&ddl_dst, "public.orders").unwrap(),
+    let sink_ddl = Box::new(SyncIcebergTransactionalSink::new(
+        tid.clone(), vec!["id".into()], SyncIcebergV2Committer::open_or_create(Arc::new(LocalFsBackend::open_or_create(&ddl_dst).unwrap()), "public.orders", Vec::new()).unwrap(),
     ));
     driver2
         .register_table_sink_with_transform(
@@ -872,7 +878,7 @@ fn real_multitable_cdc_only_stateful_transform_table2_ordinal_restart_and_live_d
     let rep3 = driver2.step_cdc_round(&mut cdc3, 32).unwrap();
     assert_eq!(rep3.table_epochs_committed, 1);
 
-    // Read back real LocalIcebergV2Source verifying BOTH evolved DDL columns AND Wasm `scaled` survived!
+    // Read back real SyncIcebergV2Source verifying BOTH evolved DDL columns AND Wasm `scaled` survived!
     let batches = read_all_iceberg_batches(&ddl_dst, "public", "orders");
     let mut seen: Vec<(i64, Option<String>, Option<String>, f64)> = Vec::new();
     for b in batches {

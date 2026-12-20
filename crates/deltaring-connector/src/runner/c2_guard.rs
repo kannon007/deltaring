@@ -14,7 +14,7 @@ use arrow_schema::Schema;
 use crate::coordinator::TableVoqState;
 use crate::job::JobSpec;
 use crate::model::{
-    ConnectorError, ReadMode, SyncPhase, TableId, TableSpec, TableSyncProgress,
+    ConnectorError, ReadMode, SourceCapabilities, SyncPhase, TableId, TableSpec, TableSyncProgress,
 };
 use crate::new_column_guard::{
     evaluate_new_columns, guard_rejection_error, NewColumnAction, NewColumnGuardConfig,
@@ -281,10 +281,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     /// Re-attaches a rebuilt transform, re-runs C2 new-column guard, and aligns sink schema for a
     /// quarantined table BEFORE `--online` background backfill starts (closing restart-quarantine
     /// transform loss and C2 bypass).
-    pub fn prepare_table_for_online_recovery(
-        &mut self,
-        source_spec: TableSpec,
-        mut transform: Option<Box<dyn BatchTransformStage>>,
+    pub fn prepare_table_for_online_recovery(&mut self, source_spec: TableSpec, transform: Option<Box<dyn BatchTransformStage>>) -> Result<TableSpec, ConnectorError> {
+        self.prepare_table_for_online_recovery_with_caps(source_spec, transform, None)
+    }
+
+    pub(crate) fn prepare_table_for_online_recovery_with_caps(
+        &mut self, source_spec: TableSpec, mut transform: Option<Box<dyn BatchTransformStage>>, source_caps: Option<SourceCapabilities>,
     ) -> Result<TableSpec, ConnectorError> {
         let tid = source_spec.id.clone();
         if !self.tables.contains_key(&tid) {
@@ -323,8 +325,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             drop_policy: self.drop_policy,
             ..Default::default()
         };
+        let eff_caps = source_caps.unwrap_or(entry.source_caps);
         let (new_sink_spec, _) =
-            align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
+            align_sink_table_schema(eff_caps, &eff_spec, &mut *entry.sink, &cfg)?;
+        entry.source_caps = eff_caps;
         entry.source_spec = source_spec;
         entry.sink_spec = new_sink_spec;
         if let Some(tr) = transform {

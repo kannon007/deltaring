@@ -188,6 +188,18 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
 
     // Stage 4: Lowering, coercion & payload hash.
     let t_low = Instant::now();
+    let has_omitted_partial = eff_batches.iter().any(|b| {
+        b.batch.num_rows() > 0
+            && b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit))
+    });
+    if has_omitted_partial && !can_partial {
+        abort_on_err!(Err(ConnectorError::PreflightRejected(format!(
+            "table '{}': partial-column CDC update omits unchanged columns (changed_cols_mask \
+             has false bits) while sink/mode cannot execute partial-column updates; enable full \
+             row image (e.g. REPLICA IDENTITY FULL / updateLookup) or partial-update Upsert",
+            sink.table_id()
+        ))));
+    }
     let any_partial = can_partial && eff_batches.iter().any(|b| b.changed_cols_mask.is_some());
     let bundle = abort_on_err!(prepare_epoch_bundle(
         eff_batches,
@@ -219,9 +231,6 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
             f.name().eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN)
         }
     });
-    let has_omitted_partial = eff_batches
-        .iter()
-        .any(|b| b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit)));
     let mut invalidate_fingerprint = has_omitted_partial
         || match &plan {
             PreparedEpochPlan::Partial(f) => {

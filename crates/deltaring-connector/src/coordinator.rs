@@ -348,28 +348,26 @@ impl VoqCoordinator {
         }
     }
 
-    pub fn requeue_segment_front(&mut self, table: &TableId, seg: TableVoqSegment) {
-        let fallback_seq = self.next_ingest_seq;
-        if let Some(slot) = self.tables.get_mut(table) {
-            if !matches!(slot.state, TableVoqState::Quarantined { .. }) {
-                let mut used_fallback = false;
-                let prior = slot.inflight_prior_safe.take().unwrap_or_else(|| {
-                    used_fallback = true;
-                    slot.committed_cursor.clone().map(|c| (fallback_seq, c.without_sub_seq()))
-                });
-                if used_fallback {
-                    self.next_ingest_seq = self.next_ingest_seq.saturating_add(1);
-                }
-                match seg {
-                    TableVoqSegment::Control(ev) => slot.queue.push_front(QueuedSlotItem { prior_safe: prior, payload: SlotPayload::Control(ev) }),
-                    TableVoqSegment::Data(items) => {
-                        for (c, b) in items.into_iter().rev() {
-                            slot.queue.push_front(QueuedSlotItem { prior_safe: prior.clone(), payload: SlotPayload::Data(c, b) });
-                        }
-                    }
-                }
-            }
+    pub(crate) fn requeue_segment_front_with_prior(&mut self, table: &TableId, seg: TableVoqSegment, prior: PriorSafeMark) {
+        let Some(slot) = self.tables.get_mut(table) else { return; };
+        if matches!(slot.state, TableVoqState::Quarantined { .. }) { return; }
+        match seg {
+            TableVoqSegment::Control(ev) => slot.queue.push_front(QueuedSlotItem { prior_safe: prior, payload: SlotPayload::Control(ev) }),
+            TableVoqSegment::Data(items) => for (c, b) in items.into_iter().rev() {
+                slot.queue.push_front(QueuedSlotItem { prior_safe: prior.clone(), payload: SlotPayload::Data(c, b) });
+            },
         }
+    }
+
+    pub(crate) fn take_requeue_prior(&mut self, table: &TableId) -> PriorSafeMark {
+        let slot = self.tables.get_mut(table)?;
+        if matches!(slot.state, TableVoqState::Quarantined { .. }) { return None; }
+        slot.inflight_prior_safe.take().unwrap_or_else(|| slot.committed_cursor.clone().map(|c| (0, c.without_sub_seq())))
+    }
+
+    pub fn requeue_segment_front(&mut self, table: &TableId, seg: TableVoqSegment) {
+        let prior = self.take_requeue_prior(table);
+        self.requeue_segment_front_with_prior(table, seg, prior);
     }
 
     pub fn has_spilled_backlog(&self, table: &TableId) -> bool {

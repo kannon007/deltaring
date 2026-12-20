@@ -284,7 +284,7 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
         if let Some(queued) = self.decoder.pop_queued_event() { return Ok(Some(queued)); }
-        if let Some(tid) = self.decoder.pop_pending_refresh() {
+        while let Some(tid) = self.decoder.pop_pending_refresh() {
             if let Some(ev) = self.refresh_table_schema(tid)? { return Ok(Some(ev)); }
         }
         if !self.dump_active && !self.decoder.has_active_payload() { self.negotiate_checksum_and_start_dump()?; }
@@ -301,6 +301,9 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
             }
             if !self.dump_active { self.negotiate_checksum_and_start_dump()?; }
             if let Some(queued) = self.decoder.pop_queued_event() { return Ok(Some(queued)); }
+            while let Some(tid) = self.decoder.pop_pending_refresh() {
+                if let Some(ev) = self.refresh_table_schema(tid)? { return Ok(Some(ev)); }
+            }
             match self.client.read_binlog_packet() {
                 Ok(Some(pkt)) => {
                     let is_hb = is_heartbeat_event(&pkt);
@@ -1645,5 +1648,166 @@ mod tests {
             min_cur.pos, 520,
             "VoqCoordinator global_min_cursor must advance to 520 with zero leaked staged_txns, got {min_cur:?}"
         );
+    }
+
+    #[test]
+    fn rename_table_drains_remaining_pending_refreshes_when_first_table_returns_none() {
+        use arrow_array::{Int64Array, StringViewArray};
+        use crate::mysql::types::DiscoveredMysqlColumn;
+
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let mk_tmap_enum = |table_id: u64, tbl: &str| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&table_id.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(tbl.len() as u8); b.extend_from_slice(tbl.as_bytes()); b.push(0);
+            b.push(2); // 2 cols: id BIGINT, status ENUM(...)
+            b.push(8);
+            b.push(254);
+            b.push(2);
+            b.extend_from_slice(&[247, 1]);
+            b.push(0x02);
+            b
+        };
+        let mk_wrow_enum = |table_id: u64, id: i64, enum_ord: u8| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&table_id.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.extend_from_slice(&2u16.to_le_bytes());
+            b.push(2);
+            b.push(0x03);
+            b.push(0x00);
+            b.extend_from_slice(&id.to_le_bytes());
+            b.push(enum_ord);
+            b
+        };
+        let mk_stale_disc = |tbl: &str| DiscoveredMysqlTable {
+            database: "app".into(),
+            name: tbl.into(),
+            columns: vec![
+                DiscoveredMysqlColumn {
+                    name: "id".into(), data_type: "bigint".into(), column_type: "bigint".into(),
+                    nullable: false, char_max_len: None, num_precision: Some(19), num_scale: Some(0),
+                    charset_name: None,
+                },
+                DiscoveredMysqlColumn {
+                    name: "status".into(), data_type: "enum".into(), column_type: "enum('old_a','old_b')".into(),
+                    nullable: true, char_max_len: Some(5), num_precision: None, num_scale: None,
+                    charset_name: Some("latin1".into()),
+                },
+            ],
+            pk_columns: vec!["id".into()],
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s_dump, _) = listener.accept().unwrap();
+            let h_dump = thread::spawn(move || {
+                let _ = handshake_and_accept_queries(&mut s_dump);
+                // (a) 2-table RENAME TABLE where t1 is already gone (Ok(None)), followed immediately by InnoDB BEGIN + t2 DML!
+                write_pkt(&mut s_dump, 1, &wrap_binlog_ev(2, 120, &mk_query_body("RENAME TABLE app.t1_new TO app.t1, app.t2_new TO app.t2")));
+                write_pkt(&mut s_dump, 2, &wrap_binlog_ev(2, 160, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_dump, 3, &wrap_binlog_ev(19, 200, &mk_tmap_enum(201, "t2")));
+                write_pkt(&mut s_dump, 4, &wrap_binlog_ev(30, 240, &mk_wrow_enum(201, 501, 3)));
+                write_pkt(&mut s_dump, 5, &wrap_binlog_ev(16, 280, &777u64.to_le_bytes()));
+                // (b) 2-table RENAME TABLE where s1 is already gone (Ok(None)), followed immediately by standalone s2 DML!
+                write_pkt(&mut s_dump, 6, &wrap_binlog_ev(2, 320, &mk_query_body("RENAME TABLE app.s1_new TO app.s1, app.s2_new TO app.s2")));
+                write_pkt(&mut s_dump, 7, &wrap_binlog_ev(19, 360, &mk_tmap_enum(202, "s2")));
+                write_pkt(&mut s_dump, 8, &wrap_binlog_ev(30, 400, &mk_wrow_enum(202, 602, 1)));
+                let mut drain = [0u8; 1];
+                let _ = s_dump.read(&mut drain);
+            });
+
+            let (mut s_meta, _) = listener.accept().unwrap();
+            drop(listener);
+            do_mysql_handshake_and_startup(&mut s_meta);
+            loop {
+                let mut hdr = [0u8; 4];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+                let mut pkt = vec![0u8; len];
+                if len > 0 && s_meta.read_exact(&mut pkt).is_err() { break; }
+                if pkt.first() != Some(&0x03) { break; }
+                let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                if sql.contains("information_schema.COLUMNS") {
+                    if sql.contains("'t1'") || sql.contains("'s1'") {
+                        // Table 1 already dropped/renamed away -> discover_single_mysql_table returns Ok(None)
+                        write_mysql_rows(&mut s_meta, &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"], &[]);
+                    } else if sql.contains("'t2'") {
+                        write_mysql_rows(
+                            &mut s_meta,
+                            &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"],
+                            &[
+                                &[Some(b"id"), Some(b"bigint"), Some(b"bigint"), Some(b"NO"), None, Some(b"19"), Some(b"0"), None, None],
+                                &[Some(b"status"), Some(b"enum"), Some(b"enum('open','closed','archived')"), Some(b"YES"), Some(b"8"), None, None, Some(b"latin1"), Some(b"latin1_swedish_ci")],
+                            ],
+                        );
+                    } else if sql.contains("'s2'") {
+                        write_mysql_rows(
+                            &mut s_meta,
+                            &["c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"],
+                            &[
+                                &[Some(b"id"), Some(b"bigint"), Some(b"bigint"), Some(b"NO"), None, Some(b"19"), Some(b"0"), None, None],
+                                &[Some(b"status"), Some(b"enum"), Some(b"enum('new_x','new_y','new_z')"), Some(b"YES"), Some(b"5"), None, None, Some(b"latin1"), Some(b"latin1_swedish_ci")],
+                            ],
+                        );
+                    }
+                } else if sql.contains("KEY_COLUMN_USAGE") {
+                    write_mysql_rows(&mut s_meta, &["COLUMN_NAME"], &[&[Some(b"id")]]);
+                } else {
+                    write_pkt(&mut s_meta, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                }
+            }
+            h_dump.join().unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let meta = MysqlWireClient::connect(&cfg).unwrap();
+        let init_cur = MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None };
+        let mut stream = MysqlBinlogStream::new(client, 110, init_cur).with_metadata_client(meta);
+        for tbl in ["t1", "t2", "s1", "s2"] {
+            stream.register_discovered_table(&mk_stale_disc(tbl));
+        }
+
+        // (a) SchemaChanged(app.t2) MUST drain with xid: None BEFORE BEGIN!
+        let ev1 = stream.next_event().unwrap().expect("SchemaChanged(t2) before Begin");
+        assert!(
+            matches!(ev1, CdcEvent::SchemaChanged { xid: None, ref table, .. } if table == &TableId::new("app", "t2")),
+            "t2 SchemaChanged must drain BEFORE BEGIN with xid: None, got {ev1:?}"
+        );
+        let ev2 = stream.next_event().unwrap().expect("Begin");
+        let CdcEvent::Begin { xid: tx1, .. } = ev2 else { panic!("expected Begin after t2 SchemaChanged, got {ev2:?}"); };
+        let ev3 = stream.next_event().unwrap().expect("Data(t2)");
+        let CdcEvent::Data { xid: d_xid, table: d_tbl, batch: d_batch, .. } = ev3 else { panic!("expected Data(t2), got {ev3:?}"); };
+        assert_eq!(d_xid, Some(tx1));
+        assert_eq!(d_tbl, TableId::new("app", "t2"));
+        assert_eq!(d_batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 501);
+        assert_eq!(d_batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "archived");
+        let ev4 = stream.next_event().unwrap().expect("Commit");
+        assert!(matches!(ev4, CdcEvent::Commit { xid, .. } if xid == tx1));
+
+        // (b) Standalone DML: SchemaChanged(app.s2) MUST drain BEFORE WRITE_ROWS(s2) so ENUM decodes as "new_x" (not stale "old_a")!
+        let ev5 = stream.next_event().unwrap().expect("SchemaChanged(s2) before standalone DML");
+        assert!(
+            matches!(ev5, CdcEvent::SchemaChanged { xid: None, ref table, .. } if table == &TableId::new("app", "s2")),
+            "s2 SchemaChanged must drain BEFORE standalone WRITE_ROWS, got {ev5:?}"
+        );
+        let ev6 = stream.next_event().unwrap().expect("Data(s2)");
+        let CdcEvent::Data { xid: s_xid, table: s_tbl, batch: s_batch, .. } = ev6 else { panic!("expected Data(s2), got {ev6:?}"); };
+        assert_eq!(s_xid, None);
+        assert_eq!(s_tbl, TableId::new("app", "s2"));
+        assert_eq!(s_batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 602);
+        assert_eq!(s_batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "new_x");
+
+        drop(stream);
+        srv.join().unwrap();
     }
 }

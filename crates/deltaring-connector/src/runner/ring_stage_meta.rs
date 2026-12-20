@@ -22,10 +22,14 @@ fn find_schema_col_index(schema: &Schema, name: &str) -> Option<usize> {
     })
 }
 
+const MAX_ALIGNMENT_FRONTIER: usize = 64;
+const MAX_ALIGNMENT_STATES: usize = 262_144;
+
 /// Validates incoming partial-column CDC masks (`changed_cols_mask` containing `false` bits)
 /// BEFORE stepping any batch into the ring: rejects non-1:1/SQL/Wasm/stateful stages and any
-/// active privacy rule, dynamic fail-closed column, enricher input, or watermark column whose
-/// mask bit is `false`.
+/// enricher input, active privacy rule, dynamic fail-closed column, or watermark column whose
+/// mask bit is `false` (excluding `enricher_output_col` from post-enricher ring/watermark checks
+/// because `pre_enricher` populates it before the ring runs).
 pub(crate) fn validate_partial_mask_batches(
     batches: &[ChangelogBatch],
     preserve_row_meta: bool,
@@ -33,6 +37,7 @@ pub(crate) fn validate_partial_mask_batches(
     fail_closed_cols: Option<&Arc<RwLock<BTreeSet<String>>>>,
     watermark_col: Option<&str>,
     enricher_inputs: &[String],
+    enricher_output_col: Option<&str>,
 ) -> Result<(), ConnectorError> {
     let any_omitted = batches
         .iter()
@@ -50,19 +55,22 @@ pub(crate) fn validate_partial_mask_batches(
     }
     let dyn_fc: Option<BTreeSet<String>> =
         fail_closed_cols.map(|h| h.read().unwrap_or_else(|p| p.into_inner()).clone());
+    let is_enriched_out = |name: &str| {
+        enricher_output_col.is_some_and(|eo| eo.eq_ignore_ascii_case(name))
+    };
     for cb in batches {
         let Some(mask) = cb.changed_cols_mask.as_deref() else { continue };
         if !mask.iter().any(|&bit| !bit) {
             continue;
         }
         let schema = cb.batch.payload.schema();
-        let read_iter = static_read_cols
+        let post_enrich_reads = static_read_cols
             .iter()
             .map(String::as_str)
             .chain(dyn_fc.iter().flat_map(|s| s.iter().map(String::as_str)))
             .chain(watermark_col)
-            .chain(enricher_inputs.iter().map(String::as_str));
-        for col_name in read_iter {
+            .filter(|col_name| !is_enriched_out(col_name));
+        for col_name in enricher_inputs.iter().map(String::as_str).chain(post_enrich_reads) {
             if let Some(idx) = find_schema_col_index(schema.as_ref(), col_name) {
                 if mask.get(idx) == Some(&false) {
                     return Err(ConnectorError::PreflightRejected(format!(
@@ -78,11 +86,13 @@ pub(crate) fn validate_partial_mask_batches(
 }
 
 /// Maps an input batch's `changed_cols_mask` onto `out_schema` by column name (newly added columns
-/// default to `true`, untouched omitted columns preserve `false`).
+/// and any pre-ring `enricher_output_col` replaced in place force `true`; untouched omitted
+/// columns preserve `false`).
 pub(crate) fn map_changed_cols_mask(
     in_schema: &Schema,
     out_schema: &Schema,
     in_mask: Option<&[bool]>,
+    enricher_output_col: Option<&str>,
 ) -> Option<Vec<bool>> {
     let sm = in_mask?;
     Some(
@@ -90,6 +100,9 @@ pub(crate) fn map_changed_cols_mask(
             .fields()
             .iter()
             .map(|out_f| {
+                if enricher_output_col.is_some_and(|col| out_f.name().eq_ignore_ascii_case(col)) {
+                    return true;
+                }
                 find_schema_col_index(in_schema, out_f.name())
                     .is_none_or(|si| sm.get(si).copied().unwrap_or(true))
             })
@@ -143,13 +156,22 @@ pub(crate) fn filter_kinds_after_ring_dlq(
         return Some(ScalarBuffer::from(ks.to_vec()));
     }
     if !has_mixed_row_kinds(ks) {
-        return Some(ScalarBuffer::from(vec![ks[0]; n_out]));
+        let &k0 = ks.first()?;
+        return Some(ScalarBuffer::from(vec![k0; n_out]));
     }
     let clean = in_frame?;
     let n_dlq: usize = step_dlq.iter().map(|(b, _)| b.num_rows()).sum();
-    if n_out + n_dlq != ks.len() || step_dlq.len() != 1 {
+    if n_dlq == 0 && n_out == ks.len() {
+        return Some(ScalarBuffer::from(ks.to_vec()));
+    }
+    if n_out + n_dlq != ks.len()
+        || step_dlq.len() != 1
+        || clean.num_rows() != ks.len()
+        || out_weights.is_some_and(|w| w.len() != n_out)
+    {
         return None;
     }
+    let n_out_u32 = u32::try_from(n_out).ok()?;
     let dlq_rb = &step_dlq[0].0;
     let dyn_fc = fail_closed_cols.map(|h| h.read().unwrap_or_else(|p| p.into_inner()).clone());
     let is_modified = |name: &str| {
@@ -198,56 +220,65 @@ pub(crate) fn filter_kinds_after_ring_dlq(
     let match_d = |r: usize, di: usize| -> bool {
         di < n_dlq && conv_pair.as_ref().is_none_or(|(cr, _, dr)| cr.row(r) == dr.row(di))
     };
-    let can_finish = |start_r: usize, start_vi: usize, start_di: usize| -> bool {
-        let (mut vi, mut di) = (start_vi, start_di);
-        for rr in start_r..ks.len() {
-            let mv = match_v(rr, vi);
-            let md = match_d(rr, di);
-            if mv && !md {
-                vi += 1;
-            } else if md && !mv {
-                di += 1;
-            } else if mv {
-                vi += 1;
-            } else {
-                return false;
+    // Exact bounded forward reachability DP over `(r, vi)` (`di = r - vi`).
+    let n = ks.len();
+    let mut fwd: Vec<Vec<u32>> = Vec::with_capacity(n + 1);
+    fwd.push(vec![0]);
+    let mut total_states = 1usize;
+    for r in 0..n {
+        let prev = &fwd[r];
+        let mut next: Vec<u32> = Vec::with_capacity(prev.len().min(MAX_ALIGNMENT_FRONTIER));
+        for &vi_u32 in prev {
+            let (vi, di) = (vi_u32 as usize, r - vi_u32 as usize);
+            if di < n_dlq && match_d(r, di) && next.last() != Some(&vi_u32) {
+                next.push(vi_u32);
+            }
+            if vi < n_out && match_v(r, vi) && next.last() != Some(&(vi_u32 + 1)) {
+                next.push(vi_u32 + 1);
+            }
+            if next.len() > MAX_ALIGNMENT_FRONTIER {
+                return None;
             }
         }
-        vi == n_out && di == n_dlq
-    };
+        total_states = total_states.saturating_add(next.len());
+        if next.is_empty() || total_states > MAX_ALIGNMENT_STATES {
+            return None;
+        }
+        fwd.push(next);
+    }
+    if fwd[n].binary_search(&n_out_u32).is_err() {
+        return None;
+    }
 
-    let (mut vi, mut di) = (0usize, 0usize);
-    let mut out_kinds = Vec::with_capacity(n_out);
-    for (r, &k) in ks.iter().enumerate() {
-        let mv = match_v(r, vi);
-        let md = match_d(r, di);
-        match (mv, md) {
-            (true, false) => {
-                out_kinds.push(k);
-                vi += 1;
-            }
-            (false, true) => di += 1,
-            (true, true) => {
-                let take_v_ok = can_finish(r + 1, vi + 1, di);
-                let take_d_ok = can_finish(r + 1, vi, di + 1);
-                if take_v_ok && !take_d_ok {
-                    out_kinds.push(k);
-                    vi += 1;
-                } else if take_d_ok && !take_v_ok {
-                    di += 1;
-                } else if take_v_ok
-                    && ks[r..].iter().enumerate().all(|(off, &ok)| !match_v(r + off, vi) || ok == k)
-                {
-                    out_kinds.push(k);
-                    vi += 1;
-                } else {
-                    return None;
+    // Exact backward reachability pass: fail closed (`None`) if any `out[vi]` can receive
+    // distinct `RowKind`s across valid `(0, 0) -> (n, n_out)` alignments.
+    let mut live_next: Vec<u32> = vec![n_out_u32];
+    let mut out_kinds: Vec<Option<u8>> = vec![None; n_out];
+    for r in (0..n).rev() {
+        let k = ks[r];
+        let mut live_curr: Vec<u32> = Vec::with_capacity(fwd[r].len());
+        for &vi_u32 in &fwd[r] {
+            let (vi, di) = (vi_u32 as usize, r - vi_u32 as usize);
+            let can_d = di < n_dlq && match_d(r, di) && live_next.binary_search(&vi_u32).is_ok();
+            let can_v =
+                vi < n_out && match_v(r, vi) && live_next.binary_search(&(vi_u32 + 1)).is_ok();
+            if can_v {
+                match out_kinds[vi] {
+                    None => out_kinds[vi] = Some(k),
+                    Some(prev) if prev != k => return None,
+                    Some(_) => {}
                 }
             }
-            (false, false) => return None,
+            if can_d || can_v {
+                live_curr.push(vi_u32);
+            }
         }
+        if live_curr.is_empty() {
+            return None;
+        }
+        live_next = live_curr;
     }
-    (vi == n_out && di == n_dlq).then(|| ScalarBuffer::from(out_kinds))
+    out_kinds.into_iter().collect::<Option<Vec<u8>>>().map(ScalarBuffer::from)
 }
 
 pub(crate) struct StepMetaContext<'a> {
@@ -258,6 +289,7 @@ pub(crate) struct StepMetaContext<'a> {
     pub(crate) in_schema: &'a Schema,
     pub(crate) in_mask: Option<&'a [bool]>,
     pub(crate) in_key_only: bool,
+    pub(crate) enricher_output_col: Option<&'a str>,
     pub(crate) clean_ref: Option<&'a DeltaBatch>,
     pub(crate) surviving_kinds: Option<&'a [u8]>,
     pub(crate) static_read_cols: &'a BTreeSet<String>,
@@ -314,7 +346,9 @@ impl EpochOutputCollector {
                 env.flags |= frame_flags::KEY_ONLY_DELETES;
             }
             let out_mask = if ctx.preserve_row_meta {
-                map_changed_cols_mask(ctx.in_schema, rb.schema().as_ref(), ctx.in_mask)
+                map_changed_cols_mask(
+                    ctx.in_schema, rb.schema().as_ref(), ctx.in_mask, ctx.enricher_output_col,
+                )
             } else {
                 None
             };

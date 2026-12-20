@@ -120,6 +120,7 @@ impl RingTransformStage {
             self.fail_closed_mask_cols.as_ref(),
             self.watermark_cfg.as_ref().map(|w| w.event_time_column.as_str()),
             self.pre_enricher.as_deref().map_or(&[], PreRingBatchEnricher::input_columns),
+            self.pre_enricher.as_deref().and_then(PreRingBatchEnricher::output_column_name),
         )?;
         let mut last_schema: Option<SchemaRef> = None;
         let frame_tid = self.src_table_ids.get(table).copied().unwrap_or(self.table_ord);
@@ -149,14 +150,16 @@ impl RingTransformStage {
             let surviving_kinds = filter_pre_ring_row_kinds(
                 self.preserve_row_meta, cb.row_kinds.as_ref(), &frame,
             );
+            let enricher_output_col =
+                self.pre_enricher.as_deref().and_then(PreRingBatchEnricher::output_column_name);
             let next_frame = if self.pre_enricher.is_some() || frame.dlq_count() > 0 {
-                let col_name = self.pre_enricher.as_deref().and_then(PreRingBatchEnricher::output_column_name);
                 let default_code = if self.pre_enricher.is_some() {
                     DlqErrorCode::ExternalCalloutDegraded
                 } else {
                     DlqErrorCode::MalformedPayload
                 };
-                let (clean_opt, pre_dlq) = split_pre_ring_dlq(frame, default_code, col_name)?;
+                let (clean_opt, pre_dlq) =
+                    split_pre_ring_dlq(frame, default_code, enricher_output_col)?;
                 if let Some((rb, codes, cols)) = pre_dlq {
                     out.push_pre_dlq(rb, codes, cols);
                 }
@@ -176,7 +179,7 @@ impl RingTransformStage {
                 let meta_ctx = StepMetaContext {
                     pipeline_id: self.pipeline_id, table_ord: self.table_ord, epoch_id,
                     preserve_row_meta: self.preserve_row_meta, in_schema: in_schema.as_ref(),
-                    in_mask, in_key_only, clean_ref: clean_ref.as_ref(),
+                    in_mask, in_key_only, enricher_output_col, clean_ref: clean_ref.as_ref(),
                     surviving_kinds: surviving_kinds.as_deref(),
                     static_read_cols: &self.partial_mask_read_cols,
                     fail_closed_cols: self.fail_closed_mask_cols.as_ref(),

@@ -352,7 +352,10 @@ impl VoqCoordinator {
 
     pub fn cancel_async_ddl(&mut self, table: &TableId, pre_segs: Vec<TableVoqSegment>) -> Result<(), ConnectorError> {
         self.finish_async_ddl(table)?;
-        for seg in pre_segs.into_iter().rev() { self.requeue_segment_front(table, seg); }
+        let prior = self.take_requeue_prior(table);
+        for seg in pre_segs.into_iter().rev() {
+            self.requeue_segment_front_with_prior(table, seg, prior.clone());
+        }
         Ok(())
     }
 

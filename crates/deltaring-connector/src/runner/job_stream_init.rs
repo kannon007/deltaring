@@ -11,7 +11,7 @@ use std::sync::Arc;
 use deltaring_state::StateStore;
 
 use crate::job::{JobSpec, JobStatus, TablesFilter};
-use crate::model::{ConnectorError, TableId, TableSpec, WriteMode};
+use crate::model::{ConnectorError, SourceCapabilities, TableId, TableSpec, WriteMode};
 use crate::runner::checkpoint_store::{
     FsSyncCheckpointStore, PersistedSyncCheckpoint, SyncCheckpointStore,
 };
@@ -118,7 +118,7 @@ pub(crate) fn register_streaming_tables_and_cleanup_orphans(
     spec: &JobSpec,
     matched: &[TableSpec],
     transform_target: Option<&TableId>,
-    table_before_image: &BTreeMap<TableId, bool>,
+    table_caps: &BTreeMap<TableId, SourceCapabilities>,
     host: &mut dyn JobConnectorHost,
     driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>,
     fjall: &Arc<dyn StateStore>,
@@ -172,18 +172,16 @@ pub(crate) fn register_streaming_tables_and_cleanup_orphans(
                 status.wasm_generation = status.wasm_generation.max(tr.wasm_generation());
             }
             let sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
-            driver.register_table_sink_with_transform(
+            let tbl_caps = table_caps.get(&tspec.id).copied().unwrap_or(driver.source_caps);
+            driver.register_table_sink_with_transform_and_caps(
                 tspec.clone(),
                 sink,
                 write_mode.clone(),
                 transform,
+                tbl_caps,
             )?;
-            let full_before = table_before_image
-                .get(&tspec.id)
-                .copied()
-                .unwrap_or(driver.source_caps.emits_full_before_image);
             maybe_attach_driver_fingerprint(
-                spec, driver, fjall, &eff_spec, &target_tbl, ord, full_before,
+                spec, driver, fjall, &eff_spec, &target_tbl, ord, tbl_caps.emits_full_before_image,
             )?;
         }
     }

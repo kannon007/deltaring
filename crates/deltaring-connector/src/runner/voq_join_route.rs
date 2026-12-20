@@ -14,8 +14,8 @@ use arrow_schema::Schema;
 
 use crate::coordinator::TableVoqState;
 use crate::model::{
-    deterministic_txn_label, ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SyncPhase,
-    TableId, TableSpec, TableSyncProgress, WriteMode,
+    deterministic_txn_label, ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode,
+    SourceCapabilities, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::new_column_guard::{
     evaluate_new_columns, guard_rejection_error, NewColumnAction, NewColumnGuardConfig,
@@ -115,6 +115,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         sink: Box<dyn ManagedTableSink>,
         ord: u32,
         write_mode: WriteMode,
+        source_caps: SourceCapabilities,
         reason: String,
     ) -> Result<(), ConnectorError> {
         let sink_key = sink.table_id().canonical_key();
@@ -147,6 +148,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             source_spec.id.clone(),
             crate::runner::voq_driver::RegisteredTableEntry {
                 table_ord: ord,
+                source_caps,
                 source_spec,
                 sink_spec: fb,
                 write_mode,

@@ -35,7 +35,8 @@ pub trait PreRingBatchEnricher: Send {
         Ok(false)
     }
 
-    /// Output column name attached by this enricher (used to tag `ExternalCalloutDegraded` DLQ rows).
+    /// Output column name attached or replaced in place by this enricher (used both to tag
+    /// `ExternalCalloutDegraded` DLQ rows and to force its `changed_cols_mask` bit to `true`).
     fn output_column_name(&self) -> Option<&str> {
         None
     }

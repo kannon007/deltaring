@@ -136,6 +136,7 @@ impl PgMultiplexedCdcStream {
         let slot_lsn = self.with_meta_query_retry(|m| ensure_pg_slot(m, &slot, create_slot))?.unwrap_or(0);
         if self.start_lsn == 0 {
             self.start_lsn = slot_lsn;
+            self.last_committed_end_lsn = self.last_committed_end_lsn.max(self.start_lsn);
         }
         let binary_ok = !self.force_text_mode
             && !self.tables.is_empty()
@@ -201,7 +202,8 @@ impl PgMultiplexedCdcStream {
 
     /// Performs an in-stream sticky downgrade from `binary 'true'` to text mode (`binary = false`),
     /// aborting open in-flight txns, clearing wire-session metadata, and reconnecting `self.repl`
-    /// in-place from `durable_flush_lsn` (or `received_lsn` when idle during `register_table_schema`).
+    /// in-place from `last_committed_end_lsn.max(durable_flush_lsn).max(start_lsn)` (or
+    /// `received_lsn` when idle during `register_table_schema`).
     pub(super) fn downgrade_to_text_mode(
         &mut self,
         resume_from_received_if_idle: bool,
@@ -235,7 +237,10 @@ impl PgMultiplexedCdcStream {
             t.staged_toast.clear();
             t.staged_toast_bytes = 0;
         }
-        let base_lsn = self.durable_flush_lsn.max(self.start_lsn);
+        let base_lsn = self
+            .last_committed_end_lsn
+            .max(self.durable_flush_lsn)
+            .max(self.start_lsn);
         let resume_lsn = if resume_from_received_if_idle && was_idle {
             self.received_lsn.max(base_lsn)
         } else {
@@ -247,6 +252,7 @@ impl PgMultiplexedCdcStream {
         self.binary_active = false;
         self.force_text_mode = true;
         self.started = false;
+        self.start_lsn = self.start_lsn.max(resume_lsn);
         self.received_lsn = resume_lsn;
         self.reconnect_repl_and_start(resume_lsn, false)
     }

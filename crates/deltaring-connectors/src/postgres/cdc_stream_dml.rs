@@ -263,6 +263,7 @@ pub(super) fn handle_relation(
     } else if let Some(old_rel) = entry.active_rel.as_ref() {
         entry.toast_cache.remap(old_rel, &normalized_rel);
         remap_staged_toast_tagged(&mut entry.staged_toast, old_rel, &normalized_rel);
+        entry.staged_toast_bytes = entry.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
     }
     entry.pk_row_conv = build_pk_row_conv(&new_spec);
     entry.set_spec(new_spec.clone());

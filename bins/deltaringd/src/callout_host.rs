@@ -301,19 +301,110 @@ pub(crate) fn build_callout_pre_enricher(
     }
 }
 
-#[cfg(all(test, feature = "callout"))]
+#[cfg(test)]
 mod tests {
-    use super::*;
-    use deltaring_state::ScopedTempDir;
+    #[cfg(feature = "callout")]
+    mod callout_tests {
+        use super::super::*;
+        use arrow_array::{Float64Array, Int64Array, RecordBatch, StringViewArray};
+        use arrow_schema::DataType;
+        use deltaring_connector::{BatchTransformStage, ChangelogBatch, RingTransformStage, TableId};
+        use deltaring_core::{DeltaBatch, FrameEnvelope};
+        use deltaring_gateway::{
+            AsyncBatchConfig, CachedResponse, DegradePolicy, L0DeterministicCache,
+            OutputColumnType, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
+        };
+        use deltaring_ring::DeterministicRingRuntime;
+        use deltaring_state::ScopedTempDir;
 
-    #[test]
-    fn multi_table_callout_registry_shares_single_cache_arc_and_lock() {
-        let dir = ScopedTempDir::new("callout_registry_share");
-        let path = dir.join("callout_l0.bin");
-        let mut reg = CalloutCacheRegistry::default();
-        let (c1, l1) = reg.inner.get_or_open(&path, 128, 64 * 1024).unwrap();
-        let (c2, l2) = reg.inner.get_or_open(&path, 128, 64 * 1024).unwrap();
-        assert!(Arc::ptr_eq(&c1, &c2), "multi-table job must share one Arc<L0DeterministicCache>");
-        assert!(Arc::ptr_eq(&l1, &l2), "multi-table job must share one flush Mutex");
+        #[test]
+        fn multi_table_callout_registry_shares_single_cache_arc_and_lock() {
+            let dir = ScopedTempDir::new("callout_registry_share");
+            let path = dir.join("callout_l0.bin");
+            let mut reg = CalloutCacheRegistry::default();
+            let (c1, l1) = reg.inner.get_or_open(&path, 128, 64 * 1024).unwrap();
+            let (c2, l2) = reg.inner.get_or_open(&path, 128, 64 * 1024).unwrap();
+            assert!(Arc::ptr_eq(&c1, &c2), "multi-table job must share one Arc<L0DeterministicCache>");
+            assert!(Arc::ptr_eq(&l1, &l2), "multi-table job must share one flush Mutex");
+        }
+
+        #[test]
+        fn replay_callout_inplace_column_replacement_sets_partial_mask_bit_true() {
+            struct FixedScore;
+            impl SyncBatchCalloutProvider for FixedScore {
+                fn call_json_batch(
+                    &self,
+                    _: &[String],
+                    items: &[serde_json::Map<String, serde_json::Value>],
+                    _: OutputColumnType,
+                ) -> Result<Vec<Option<CachedResponse>>, String> {
+                    Ok(vec![Some(CachedResponse::Float64(0.99)); items.len()])
+                }
+            }
+            let dir = ScopedTempDir::new("callout_inplace_mask");
+            let cache_path = dir.join("l0.bin");
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("symbol", DataType::Utf8View, true),
+                Field::new("risk_score", DataType::Float64, true),
+                Field::new("bio", DataType::Utf8View, true),
+            ]));
+            let rb = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from(vec![1])),
+                    Arc::new(StringViewArray::from(vec![Some("NVDA")])),
+                    Arc::new(Float64Array::from(vec![None::<f64>])),
+                    Arc::new(StringViewArray::from(vec![None::<&str>])),
+                ],
+            )
+            .unwrap();
+            let frame = DeltaBatch::try_new(
+                FrameEnvelope::new_data(87, 1, 0, 1, 10, 1, 1),
+                rb,
+                None,
+                None,
+            )
+            .unwrap();
+            let rec_cache = Arc::new(L0DeterministicCache::new(64, 64 * 1024));
+            let rec_exec = SyncBatchCalloutExecutor::try_new(
+                AsyncBatchConfig {
+                    input_columns: vec!["symbol".into()],
+                    output_column: "risk_score".into(),
+                    output_type: OutputColumnType::Float64,
+                    max_in_flight_batches: 1,
+                    batch_timeout_ms: 1000,
+                    max_session_calls: 10,
+                    max_session_items: 100,
+                    degrade_policy: DegradePolicy::MarkDlq,
+                },
+                16,
+                Arc::new(FixedScore),
+                Arc::clone(&rec_cache),
+            )
+            .unwrap();
+            let _ = rec_exec.enrich_batch(frame.clone()).unwrap();
+            rec_exec.flush_cache_to_path(&cache_path).unwrap();
+
+            let cfg: CalloutTransformConfig = serde_json::from_value(serde_json::json!({
+                "url": "http://127.0.0.1:9/unused",
+                "input_columns": ["symbol"],
+                "output_column": "risk_score",
+                "output_type": "float64",
+                "replay_cache_path": cache_path,
+            }))
+            .unwrap();
+            let mut reg = CalloutCacheRegistry::default();
+            let enr = build_callout_pre_enricher(&cfg, dir.path(), false, true, None, &mut reg).unwrap();
+            assert_eq!(enr.output_column_name(), Some("risk_score"));
+
+            let cb = ChangelogBatch::from_deltaring(frame).with_changed_cols(vec![true, true, false, false]);
+            let rt = DeterministicRingRuntime::new(None, Vec::new(), None);
+            let mut stage = RingTransformStage::new(87, 1, false, rt, None).with_pre_enricher(enr);
+            let tr = stage.transform_and_stage_epoch(&TableId::new("public", "orders"), 1, &[cb]).unwrap();
+            assert_eq!(tr.batches[0].changed_cols_mask.as_deref(), Some(&[true, true, true, false][..]));
+            let scores = tr.batches[0].batch.payload.column(2).as_any().downcast_ref::<Float64Array>().unwrap();
+            assert!((scores.value(0) - 0.99).abs() < 1e-9);
+        }
     }
 }

@@ -37,6 +37,7 @@ impl<T: SinkSchemaAdmin + TransactionalTableSink + Send> ManagedTableSink for T 
 
 pub(crate) struct RegisteredTableEntry {
     pub(crate) table_ord: u32,
+    pub(crate) source_caps: SourceCapabilities,
     pub(crate) source_spec: TableSpec,
     pub(crate) sink_spec: TableSpec,
     pub(crate) write_mode: WriteMode,
@@ -113,9 +114,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         })
     }
 
-    pub fn stage_timings(&self) -> &PipelineStageTimings {
-        &self.stage_timings
-    }
+    pub fn stage_timings(&self) -> &PipelineStageTimings { &self.stage_timings }
 
     pub fn with_bubble_transient_disconnects(mut self, enabled: bool) -> Self {
         self.bubble_transient_disconnects = enabled;
@@ -132,44 +131,36 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self.fingerprints.insert(table, fp);
     }
 
-    pub fn register_table_fingerprint_with_caps(
-        &mut self,
-        table: TableId,
-        mut fp: TableFingerprintSession,
-        emits_full_before_image: bool,
-    ) {
+    pub fn register_table_fingerprint_with_caps(&mut self, table: TableId, mut fp: TableFingerprintSession, emits_full_before_image: bool) {
         fp.set_emits_full_before_image(emits_full_before_image);
         self.fingerprints.insert(table, fp);
     }
 
-    pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self {
-        self.drop_policy = policy;
-        self
-    }
+    pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
+    pub fn set_initial_safe_cursor(&mut self, cursor: Option<OpaqueCursor>) { self.voq.set_initial_safe_cursor(cursor); }
+    pub fn allocate_table_ordinal(&mut self, sink_table: &TableId) -> u32 { self.ckpt.allocate_table_ordinal(&sink_table.canonical_key()) }
 
-    pub fn set_initial_safe_cursor(&mut self, cursor: Option<OpaqueCursor>) {
-        self.voq.set_initial_safe_cursor(cursor);
-    }
-
-    pub fn allocate_table_ordinal(&mut self, sink_table: &TableId) -> u32 {
-        self.ckpt.allocate_table_ordinal(&sink_table.canonical_key())
-    }
-
-    pub fn register_table_sink(
-        &mut self,
-        source_spec: TableSpec,
-        sink: Box<dyn ManagedTableSink>,
-        write_mode: WriteMode,
-    ) -> Result<(), ConnectorError> {
-        self.register_table_sink_with_transform(source_spec, sink, write_mode, None)
+    pub fn register_table_sink(&mut self, source_spec: TableSpec, sink: Box<dyn ManagedTableSink>, write_mode: WriteMode) -> Result<(), ConnectorError> {
+        self.register_table_sink_with_transform_and_caps(source_spec, sink, write_mode, None, self.source_caps)
     }
 
     pub fn register_table_sink_with_transform(
         &mut self,
         source_spec: TableSpec,
+        sink: Box<dyn ManagedTableSink>,
+        write_mode: WriteMode,
+        transform: Option<Box<dyn BatchTransformStage>>,
+    ) -> Result<(), ConnectorError> {
+        self.register_table_sink_with_transform_and_caps(source_spec, sink, write_mode, transform, self.source_caps)
+    }
+
+    pub fn register_table_sink_with_transform_and_caps(
+        &mut self,
+        source_spec: TableSpec,
         mut sink: Box<dyn ManagedTableSink>,
         write_mode: WriteMode,
         mut transform: Option<Box<dyn BatchTransformStage>>,
+        source_caps: SourceCapabilities,
     ) -> Result<(), ConnectorError> {
         if self.tables.contains_key(&source_spec.id)
             || self.tables.values().any(|e| e.sink.table_id() == sink.table_id())
@@ -197,6 +188,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     source_spec.id.clone(),
                     RegisteredTableEntry {
                         table_ord: ord,
+                        source_caps,
                         source_spec,
                         sink_spec: fb,
                         write_mode,
@@ -222,7 +214,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             transform.as_mut(),
         ) {
             if let ConnectorError::PreflightRejected(reason) = err {
-                return self.quarantine_on_startup_rejection(source_spec, sink, ord, write_mode, reason);
+                return self.quarantine_on_startup_rejection(source_spec, sink, ord, write_mode, source_caps, reason);
             }
             return Err(err);
         }
@@ -239,7 +231,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             drop_policy: self.drop_policy,
             ..Default::default()
         };
-        let (sink_spec, _) = align_sink_table_schema(self.source_caps, &effective_spec, &mut *sink, &cfg)?;
+        let (sink_spec, _) = align_sink_table_schema(source_caps, &effective_spec, &mut *sink, &cfg)?;
         self.voq.register_table(source_spec.id.clone(), saved_cur);
         if let Some(tr) = transform {
             self.transforms.insert(source_spec.id.clone(), tr);
@@ -248,6 +240,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             source_spec.id.clone(),
             RegisteredTableEntry {
                 table_ord: ord,
+                source_caps,
                 source_spec,
                 sink_spec,
                 write_mode,

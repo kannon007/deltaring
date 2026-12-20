@@ -38,7 +38,7 @@ pub struct PgMultiplexedCdcStream {
     poll_timeout: Duration, pub(super) pipeline_id: u32,
     fold_partitioned_tables: bool, heartbeat_interval: Duration, heartbeat_emit_supported: bool,
     pub(super) streaming_v2: bool, pubviaroot: bool, pub(super) binary_active: bool, pub(super) force_text_mode: bool, pub(super) started: bool,
-    pub(super) start_lsn: u64, pub(super) received_lsn: u64, pub(super) durable_flush_lsn: u64, pub(super) last_server_ts_us: i64,
+    pub(super) start_lsn: u64, pub(super) received_lsn: u64, pub(super) durable_flush_lsn: u64, pub(super) last_committed_end_lsn: u64, pub(super) last_server_ts_us: i64,
     started_at: Instant, pub(super) last_heartbeat_at: Instant,
     pub(super) active_regular_xid: Option<u64>, pub(super) pending_regular_begin: Option<CdcEvent>,
     pub(super) open_stream_xids: BTreeSet<u64>, pub(super) in_stream_xid: Option<u64>, pub(super) current_stream_subxid: Option<u64>,
@@ -73,7 +73,7 @@ impl PgMultiplexedCdcStream {
             poll_timeout: poll_timeout.max(Duration::from_millis(10)),
             pipeline_id, fold_partitioned_tables: true, heartbeat_interval: Duration::from_secs(30),
             heartbeat_emit_supported: true, streaming_v2: true, pubviaroot, binary_active: false, force_text_mode: false, started: false, start_lsn,
-            received_lsn: start_lsn, durable_flush_lsn: start_lsn, last_server_ts_us: 0,
+            received_lsn: start_lsn, durable_flush_lsn: start_lsn, last_committed_end_lsn: start_lsn, last_server_ts_us: 0,
             started_at: now, last_heartbeat_at: now, active_regular_xid: None,
             pending_regular_begin: None, open_stream_xids: BTreeSet::new(), in_stream_xid: None,
             current_stream_subxid: None, queued: VecDeque::new(), pending_wal: None,
@@ -103,7 +103,7 @@ impl PgMultiplexedCdcStream {
 
     fn handle_pgoutput(&mut self, subxid_opt: Option<u32>, msg: PgOutputMessage<'_>, wal_lsn: u64, prev_max_lsn: u64) -> Result<(), ConnectorError> {
         let cur = OpaqueCursor::from_u64(wal_lsn);
-        if matches!(msg, PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. } | PgOutputMessage::Truncate { .. } | PgOutputMessage::Message { .. }) {
+        if matches!(msg, PgOutputMessage::Relation(..) | PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. } | PgOutputMessage::Truncate { .. } | PgOutputMessage::Message { .. }) {
             self.maybe_switch_stream_subxid(subxid_opt)?;
         }
         if !matches!(msg, PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. } | PgOutputMessage::Commit { .. }) {
@@ -145,6 +145,7 @@ impl PgMultiplexedCdcStream {
                 if self.in_stream_xid == Some(xid64) { (self.in_stream_xid, self.current_stream_subxid) = (None, None); }
                 for t in self.tables.values_mut() { t.apply_commit(xid64); }
                 self.received_lsn = self.received_lsn.max(end_lsn);
+                self.last_committed_end_lsn = self.last_committed_end_lsn.max(end_lsn);
                 self.last_server_ts_us = self.last_server_ts_us.max(commit_ts_us);
                 self.queued.push_back(CdcEvent::Commit { xid: xid64, cursor: OpaqueCursor::from_u64(end_lsn), commit_ts_ms: pg_ts_us_to_unix_us(commit_ts_us) / 1000 });
             }
@@ -213,6 +214,7 @@ impl PgMultiplexedCdcStream {
                 let xid = self.active_regular_xid.take().unwrap_or(0);
                 for t in self.tables.values_mut() { t.apply_commit(xid); }
                 self.received_lsn = self.received_lsn.max(end_lsn);
+                self.last_committed_end_lsn = self.last_committed_end_lsn.max(end_lsn);
                 self.last_server_ts_us = self.last_server_ts_us.max(commit_ts_us);
                 let (commit_cur, commit_ts_ms) = (OpaqueCursor::from_u64(end_lsn), pg_ts_us_to_unix_us(commit_ts_us) / 1000);
                 if self.pending_regular_begin.is_some() && self.open_stream_xids.is_empty() {
@@ -230,6 +232,7 @@ impl PgMultiplexedCdcStream {
                 let adv = lsn.max(wal_lsn);
                 self.received_lsn = self.received_lsn.max(adv);
                 if self.is_idle_no_open_txns() && adv > prev_max_lsn {
+                    self.last_committed_end_lsn = self.last_committed_end_lsn.max(self.received_lsn);
                     self.cross_txn.flush_committed(&mut self.queued)?;
                     self.queued.push_back(CdcEvent::Commit { xid: 0, cursor: OpaqueCursor::from_u64(self.received_lsn), commit_ts_ms: pg_ts_us_to_unix_us(self.last_server_ts_us) / 1000 });
                 }
@@ -248,6 +251,7 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
         if self.start_lsn == 0 { self.start_lsn = slot_lsn.min(cur_lsn); }
         self.received_lsn = self.received_lsn.max(self.start_lsn);
         self.durable_flush_lsn = self.durable_flush_lsn.max(self.start_lsn);
+        self.last_committed_end_lsn = self.last_committed_end_lsn.max(self.start_lsn);
         Ok(CursorFence::DrainedWatermark { cursor: OpaqueCursor::from_u64(cur_lsn) })
     }
 
@@ -283,6 +287,7 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
                     let mut idle_advance = false;
                     if self.is_idle_no_open_txns() && ka.wal_end > self.received_lsn.max(self.durable_flush_lsn) {
                         self.received_lsn = ka.wal_end;
+                        self.last_committed_end_lsn = self.last_committed_end_lsn.max(ka.wal_end);
                         idle_advance = true;
                     }
                     if ka.reply_requested { self.send_status()?; }
@@ -1756,6 +1761,461 @@ mod tests {
         assert_eq!(seen_tx1_ip.as_deref(), Some("10.20.30.40"));
         assert_eq!(seen_tx2_val.as_deref(), Some("dropped_ip"));
         assert!(!stream.binary_active && stream.force_text_mode);
+
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn downgrade_to_text_mode_resumes_from_last_committed_end_lsn_without_duplicate_tx1_and_survives_transient_reconnect_failure() {
+        use std::sync::Arc;
+        use deltaring_connector::{TableControlEvent, TableVoqSegment, VoqConfig, VoqCoordinator};
+        use deltaring_state::MemStateStore;
+        use crate::pg_wal::pgoutput::encode_pgoutput;
+        use crate::pg_wal::wire::{encode_xlog_data, XLogData};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rel_orders = PgRelation {
+            rel_id: 901, namespace: "public".into(), name: "orders".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "amount".into(), type_oid: 23, atttypmod: -1 },
+            ],
+        };
+        let rel_docs_v1 = PgRelation {
+            rel_id: 902, namespace: "public".into(), name: "docs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "v".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let rel_docs_inet = PgRelation {
+            rel_id: 902, namespace: "public".into(), name: "docs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "v".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "ip".into(), type_oid: 869, atttypmod: -1 },
+            ],
+        };
+        let rel_orders_srv = rel_orders.clone();
+        let rel_docs_inet_srv = rel_docs_inet.clone();
+
+        let srv = thread::spawn(move || {
+            let mut s_repl1 = accept_pg_conn(&listener);
+            let mut s_meta = accept_pg_conn(&listener);
+            let h_meta = thread::spawn(move || loop {
+                let mut hdr = [0u8; 5];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                if hdr[0] != b'Q' { break; }
+                let sql = std::str::from_utf8(&body).unwrap_or("");
+                if sql.contains("pg_replication_slots") {
+                    write_pg_query_rows(&mut s_meta, &["lsn"], &[&["0/10"]]);
+                } else if sql.contains("FROM pg_catalog.pg_class c") {
+                    write_pg_query_rows(&mut s_meta, &["oid", "relkind", "relreplident"], &[&["902", "r", "d"]]);
+                } else if sql.contains("FROM pg_catalog.pg_attribute a") {
+                    write_pg_query_rows(
+                        &mut s_meta,
+                        &["attname", "atttypid", "atttypmod", "attnotnull"],
+                        &[&["id", "20", "-1", "t"], &["v", "25", "-1", "t"], &["ip", "869", "-1", "f"]],
+                    );
+                } else if sql.contains("FROM pg_catalog.pg_index") {
+                    write_pg_query_rows(&mut s_meta, &["attname"], &[&["id"]]);
+                } else {
+                    write_pg_frame(&mut s_meta, b'C', b"SELECT 0\0");
+                    write_pg_frame(&mut s_meta, b'Z', b"I");
+                }
+            });
+
+            let read_query = |s: &mut TcpStream| -> String {
+                let mut hdr = [0u8; 5];
+                s.read_exact(&mut hdr).unwrap();
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut q = vec![0u8; len - 4];
+                s.read_exact(&mut q).unwrap();
+                std::str::from_utf8(&q).unwrap().to_string()
+            };
+            let send_wal = |s: &mut TcpStream, lsn: u64, msg: &PgOutputMessage<'_>| {
+                let p = encode_pgoutput(msg);
+                let xd = encode_xlog_data(&XLogData { wal_start: lsn, wal_end: lsn + 1, server_ts_us: 200, payload: &p });
+                write_pg_frame(s, b'd', &xd);
+            };
+
+            // Conn 1 (binary 'true' at 0/10): Tx1 commits into cross_txn (end_lsn=0x18), Tx2 triggers downgrade!
+            let q1 = read_query(&mut s_repl1);
+            assert!(q1.contains("binary 'true'") && q1.contains("LOGICAL 0/10"), "unexpected q1: {q1}");
+            write_pg_frame(&mut s_repl1, b'W', &[0, 0, 0]);
+            let id1 = 1i64.to_be_bytes();
+            let amt1 = 100i32.to_be_bytes();
+            send_wal(&mut s_repl1, 0x14, &PgOutputMessage::Begin { final_lsn: 0x18, commit_ts_us: 100, xid: 1 });
+            send_wal(&mut s_repl1, 0x15, &PgOutputMessage::Relation(rel_orders_srv));
+            send_wal(&mut s_repl1, 0x16, &PgOutputMessage::Insert {
+                rel_id: 901, tuple: vec![TupleField::Binary(&id1), TupleField::Binary(&amt1)],
+            });
+            send_wal(&mut s_repl1, 0x18, &PgOutputMessage::Commit { flags: 0, commit_lsn: 0x17, end_lsn: 0x18, commit_ts_us: 100 });
+            send_wal(&mut s_repl1, 0x20, &PgOutputMessage::Begin { final_lsn: 0x24, commit_ts_us: 200, xid: 2 });
+            send_wal(&mut s_repl1, 0x21, &PgOutputMessage::Relation(rel_docs_inet_srv.clone()));
+            let mut buf = [0u8; 64];
+            while s_repl1.read(&mut buf).unwrap_or(0) > 0 {}
+            drop(s_repl1);
+
+            // Conns 2..=7: simulate transient 55006 slot-active rejection exhausting reconnect_repl_and_start's 6 attempts!
+            let mut err_55006 = Vec::new();
+            err_55006.extend_from_slice(b"SERROR\0C55006\0Mreplication slot \"dr_slot\" is active for PID 999\0\0");
+            for attempt in 0..6 {
+                let mut s_fail = accept_pg_conn(&listener);
+                let qf = read_query(&mut s_fail);
+                assert!(!qf.contains("binary 'true'"), "attempt {attempt} must request text mode: {qf}");
+                assert!(qf.contains("LOGICAL 0/18"), "attempt {attempt} must resume at last_committed_end_lsn 0/18, got: {qf}");
+                write_pg_frame(&mut s_fail, b'E', &err_55006);
+                write_pg_frame(&mut s_fail, b'Z', b"I");
+                while s_fail.read(&mut buf).unwrap_or(0) > 0 {}
+            }
+
+            // Conn 8: subsequent retry via start_replication_if_needed() MUST still resume at 0/18 (NEVER rewind to 0/10!)
+            let mut s_repl_ok = accept_pg_conn(&listener);
+            drop(listener);
+            let q_ok = read_query(&mut s_repl_ok);
+            assert!(!q_ok.contains("binary 'true'"), "retry must stay in text mode: {q_ok}");
+            assert!(q_ok.contains("LOGICAL 0/18"), "retry after transient 55006 must NOT rewind below 0/18: {q_ok}");
+            write_pg_frame(&mut s_repl_ok, b'W', &[0, 0, 0]);
+
+            // PG skips Tx1 (commit_lsn < 0x18 <= start_lsn 0/18) and replays only Tx2 in text mode + StreamCommit(3, 0x30)
+            send_wal(&mut s_repl_ok, 0x20, &PgOutputMessage::Begin { final_lsn: 0x24, commit_ts_us: 200, xid: 2 });
+            send_wal(&mut s_repl_ok, 0x21, &PgOutputMessage::Relation(rel_docs_inet_srv));
+            send_wal(&mut s_repl_ok, 0x22, &PgOutputMessage::Insert {
+                rel_id: 902, tuple: vec![TupleField::Text(b"10"), TupleField::Text(b"hello"), TupleField::Text(b"10.0.0.1")],
+            });
+            send_wal(&mut s_repl_ok, 0x24, &PgOutputMessage::Commit { flags: 0, commit_lsn: 0x24, end_lsn: 0x26, commit_ts_us: 200 });
+            send_wal(&mut s_repl_ok, 0x28, &PgOutputMessage::StreamStart { xid: 3, first_segment: true });
+            send_wal(&mut s_repl_ok, 0x29, &PgOutputMessage::StreamStop);
+            send_wal(&mut s_repl_ok, 0x30, &PgOutputMessage::StreamCommit { flags: 0, xid: 3, commit_lsn: 0x2F, end_lsn: 0x30, commit_ts_us: 300 });
+            let mut drain = [0u8; 1];
+            let _ = s_repl_ok.read(&mut drain);
+            h_meta.join().unwrap();
+        });
+
+        let tid_orders = TableId::new("public", "orders");
+        let tid_docs = TableId::new("public", "docs");
+        let spec_orders = TableSpec::new(tid_orders.clone(), rel_orders.to_arrow_schema().unwrap(), vec!["id".into()]);
+        let spec_docs = TableSpec::new(tid_docs.clone(), rel_docs_v1.to_arrow_schema().unwrap(), vec!["id".into()]);
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut stream = PgMultiplexedCdcStream::connect(
+            &cfg, "dr_slot", "dr_pub", false, 1, &[spec_orders, spec_docs],
+            Some(&OpaqueCursor::from_u64(0x10)), Duration::from_millis(20),
+        ).unwrap();
+
+        let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+        voq.set_initial_safe_cursor(Some(OpaqueCursor::from_u64(0x10)));
+        voq.register_table(tid_orders.clone(), None);
+        voq.register_table(tid_docs.clone(), None);
+
+        // Drive ingest round WITHOUT calling ack_cursor() (durable_flush_lsn remains 0x10!)
+        let mut saw_transient_err = false;
+        for _ in 0..32 {
+            match stream.next_event() {
+                Ok(Some(ev)) => {
+                    voq.ingest_event(ev).unwrap();
+                    if stream.last_committed_end_lsn >= 0x30 && stream.queued.is_empty() { break; }
+                }
+                Ok(None) => {
+                    if stream.last_committed_end_lsn >= 0x30 && stream.queued.is_empty() { break; }
+                }
+                Err(ConnectorError::Transport(_)) if !saw_transient_err => {
+                    saw_transient_err = true;
+                    assert_eq!(stream.start_lsn, 0x18, "start_lsn must advance to resume_lsn BEFORE reconnect_repl_and_start");
+                    assert_eq!(stream.last_committed_end_lsn, 0x18);
+                    assert_eq!(stream.durable_flush_lsn, 0x10, "durable_flush_lsn was never acked");
+                    assert!(stream.force_text_mode && !stream.binary_active && !stream.started);
+                }
+                Err(e) => panic!("unexpected error: {e:?}"),
+            }
+        }
+        assert!(saw_transient_err, "test must exercise transient 55006 reconnect failure + retry");
+        assert_eq!(stream.last_committed_end_lsn, 0x30, "StreamCommit must advance last_committed_end_lsn");
+
+        // Verify orders received Tx1 EXACTLY ONCE (zero duplicate delivery!)
+        let mut order_rows = Vec::new();
+        while let Some(seg) = voq.pop_next_segment(&tid_orders) {
+            if let TableVoqSegment::Data(items) = seg {
+                for (_, cb) in items {
+                    let ids = cb.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                    let amts = cb.batch.payload.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+                    for r in 0..cb.batch.num_rows() { order_rows.push((ids.value(r), amts.value(r))); }
+                }
+            }
+        }
+        assert_eq!(order_rows, vec![(1, 100)], "committed Tx1 must be delivered exactly once across text downgrade");
+
+        // Verify docs received SchemaChanged(3 cols) followed by Tx2 text-mode row cleanly
+        assert!(matches!(
+            voq.pop_next_segment(&tid_docs),
+            Some(TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, .. })) if new_spec.schema.fields().len() == 3
+        ));
+        let Some(TableVoqSegment::Data(doc_items)) = voq.pop_next_segment(&tid_docs) else { panic!("expected docs Data"); };
+        assert_eq!(doc_items.len(), 1);
+        assert_eq!(doc_items[0].1.batch.dlq_count(), 0);
+        assert_eq!(doc_items[0].1.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+        assert_eq!(doc_items[0].1.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "hello");
+        assert_eq!(doc_items[0].1.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "10.0.0.1");
+        assert!(voq.pop_next_segment(&tid_docs).is_none());
+
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn pgoutput_v2_relation_switches_stream_subxid_preventing_savepoint_ddl_leak_and_segment_desync() {
+        use std::sync::Arc;
+        use deltaring_connector::{TableControlEvent, TableVoqSegment, VoqConfig, VoqCoordinator};
+        use deltaring_state::MemStateStore;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let _s_repl = accept_pg_conn(&listener);
+            let mut s_meta = accept_pg_conn(&listener);
+            drop(listener);
+            loop {
+                let mut hdr = [0u8; 5];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                if hdr[0] != b'Q' { break; }
+                let sql = std::str::from_utf8(&body).unwrap_or("");
+                if sql.contains("FROM pg_catalog.pg_class c") {
+                    write_pg_query_rows(&mut s_meta, &["oid", "relkind", "relreplident"], &[&["600", "r", "d"]]);
+                } else if sql.contains("FROM pg_catalog.pg_attribute a") {
+                    write_pg_query_rows(&mut s_meta, &["attname", "atttypid", "atttypmod", "attnotnull"], &[&["id", "23", "-1", "t"]]);
+                } else if sql.contains("FROM pg_catalog.pg_index") {
+                    write_pg_query_rows(&mut s_meta, &["attname"], &[&["id"]]);
+                } else {
+                    write_pg_frame(&mut s_meta, b'C', b"SELECT 0\0");
+                    write_pg_frame(&mut s_meta, b'Z', b"I");
+                }
+            }
+        });
+
+        let rel_v1 = PgRelation {
+            rel_id: 600, namespace: "public".into(), name: "orders".into(), replica_identity: b'd',
+            columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 }],
+        };
+        let rel_v2 = PgRelation {
+            rel_id: 600, namespace: "public".into(), name: "orders".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "ghost".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let rel_v3 = PgRelation {
+            rel_id: 600, namespace: "public".into(), name: "orders".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "ghost".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "real_col".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let tid = TableId::new("public", "orders");
+        let spec_v1 = TableSpec::new(tid.clone(), rel_v1.to_arrow_schema().unwrap(), vec!["id".into()]);
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut stream = PgMultiplexedCdcStream::connect(&cfg, "dr_slot", "dr_pub", false, 1, &[spec_v1], None, Duration::from_millis(20)).unwrap();
+
+        let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+        voq.set_initial_safe_cursor(Some(OpaqueCursor::from_u64(1)));
+        voq.register_table(tid.clone(), None);
+
+        let drain_into_voq = |s: &mut PgMultiplexedCdcStream, v: &mut VoqCoordinator| -> Vec<CdcEvent> {
+            let evs: Vec<CdcEvent> = s.queued.drain(..).collect();
+            for ev in &evs { v.ingest_event(ev.clone()).unwrap(); }
+            evs
+        };
+
+        // Part 1: Rolled-back savepoint DDL leak.
+        // Relation(v2) arrives with subxid=16 inside SAVEPOINT s1 -> SubBegin(15, 16) MUST precede SchemaChanged(v2)!
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 15, first_segment: true }, 10, 0).unwrap();
+        stream.handle_pgoutput(Some(16), PgOutputMessage::Relation(rel_v2.clone()), 11, 10).unwrap();
+        stream.handle_pgoutput(Some(16), PgOutputMessage::Insert { rel_id: 600, tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"rolled_back")] }, 12, 11).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 13, 12).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamAbort { xid: 15, subxid: 16 }, 14, 13).unwrap();
+        let evs_sp = drain_into_voq(&mut stream, &mut voq);
+        let sub_pos = evs_sp.iter().position(|e| matches!(e, CdcEvent::SubBegin { xid: 15, subxid: 16 })).expect("Relation(subxid=16) must emit SubBegin(15, 16)");
+        let sc_pos = evs_sp.iter().position(|e| matches!(e, CdcEvent::SchemaChanged { xid: Some(15), .. })).expect("Relation(v2) must emit SchemaChanged");
+        assert!(sub_pos < sc_pos, "SubBegin(15, 16) must precede SchemaChanged so SubAbort discards rolled-back savepoint DDL");
+        let key = ("public".to_string(), "orders".to_string());
+        assert!(!stream.tables.get(&key).unwrap().pending_schema_emitted.contains_key(&15), "StreamAbort(15, 16) must clear subxid-scoped pending_schema_emitted[15]");
+
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 15, commit_lsn: 15, end_lsn: 16, commit_ts_us: 100 }, 16, 14).unwrap();
+        let _ = drain_into_voq(&mut stream, &mut voq);
+        assert!(voq.pop_next_segment(&tid).is_none(), "rolled-back savepoint DDL MUST NOT leak when top-level tx 15 commits");
+
+        // Part 2: Cross-segment StreamStop desync.
+        // Segment 1 ends inside subxid=26 (VoqCoordinator.active_subxid == Some(26));
+        // Segment 2 starts with top-level Relation(v3, subxid=Some(25)) -> MUST emit SubBegin(25, 25) BEFORE SchemaChanged(v3)
+        // so aborting subxid=26 does NOT discard top-level SchemaChanged(v3)!
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 25, first_segment: true }, 20, 16).unwrap();
+        stream.handle_pgoutput(Some(26), PgOutputMessage::Insert { rel_id: 600, tuple: vec![TupleField::Text(b"2"), TupleField::Text(b"sub26_aborted")] }, 21, 20).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 22, 21).unwrap();
+        let _ = drain_into_voq(&mut stream, &mut voq);
+
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 25, first_segment: false }, 23, 22).unwrap();
+        stream.handle_pgoutput(Some(25), PgOutputMessage::Relation(rel_v3), 24, 23).unwrap();
+        stream.handle_pgoutput(Some(25), PgOutputMessage::Insert {
+            rel_id: 600, tuple: vec![TupleField::Text(b"3"), TupleField::Text(b"kept"), TupleField::Text(b"top_ok")],
+        }, 25, 24).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 26, 25).unwrap();
+        let evs_seg2 = drain_into_voq(&mut stream, &mut voq);
+        let top_sub_pos = evs_seg2.iter().position(|e| matches!(e, CdcEvent::SubBegin { xid: 25, subxid: 25 })).expect("top-level Relation in seg2 must emit SubBegin(25, 25)");
+        let sc3_pos = evs_seg2.iter().position(|e| matches!(e, CdcEvent::SchemaChanged { xid: Some(25), new_spec, .. } if new_spec.schema.fields().len() == 3)).expect("seg2 SchemaChanged(v3)");
+        assert!(top_sub_pos < sc3_pos, "SubBegin(25, 25) must precede SchemaChanged(v3) across StreamStop");
+
+        stream.handle_pgoutput(None, PgOutputMessage::StreamAbort { xid: 25, subxid: 26 }, 27, 26).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 25, commit_lsn: 28, end_lsn: 30, commit_ts_us: 200 }, 30, 27).unwrap();
+        let _ = drain_into_voq(&mut stream, &mut voq);
+
+        assert!(matches!(
+            voq.pop_next_segment(&tid),
+            Some(TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, .. })) if new_spec.schema.fields().len() == 3
+        ), "top-level SchemaChanged(v3) must survive StreamAbort(25, 26)");
+        let Some(TableVoqSegment::Data(items)) = voq.pop_next_segment(&tid) else { panic!("expected top-level Data(v3)"); };
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].1.batch.payload.column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0), 3);
+        assert_eq!(items[0].1.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "top_ok");
+        assert!(voq.pop_next_segment(&tid).is_none());
+
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn handle_relation_recomputes_staged_toast_bytes_preventing_budget_leak_on_drop_or_type_change() {
+        use arrow_array::Array;
+        use crate::pg_wal::toast_cache::{staged_toast_op_bytes, DEFAULT_TOAST_CACHE_MAX_BYTES};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let _s_repl = accept_pg_conn(&listener);
+            let mut s_meta = accept_pg_conn(&listener);
+            drop(listener);
+            loop {
+                let mut hdr = [0u8; 5];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                if hdr[0] != b'Q' { break; }
+                let sql = std::str::from_utf8(&body).unwrap_or("");
+                if sql.contains("FROM pg_catalog.pg_class c") {
+                    write_pg_query_rows(&mut s_meta, &["oid", "relkind", "relreplident"], &[&["700", "r", "d"]]);
+                } else if sql.contains("FROM pg_catalog.pg_attribute a") {
+                    write_pg_query_rows(&mut s_meta, &["attname", "atttypid", "atttypmod", "attnotnull"], &[&["id", "23", "-1", "t"]]);
+                } else if sql.contains("FROM pg_catalog.pg_index") {
+                    write_pg_query_rows(&mut s_meta, &["attname"], &[&["id"]]);
+                } else {
+                    write_pg_frame(&mut s_meta, b'C', b"SELECT 0\0");
+                    write_pg_frame(&mut s_meta, b'Z', b"I");
+                }
+            }
+        });
+
+        let rel_with_extra_text = PgRelation {
+            rel_id: 700, namespace: "public".into(), name: "docs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "extra".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let rel_dropped_extra = PgRelation {
+            rel_id: 700, namespace: "public".into(), name: "docs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let rel_extra_jsonb = PgRelation {
+            rel_id: 700, namespace: "public".into(), name: "docs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "extra".into(), type_oid: 3802, atttypmod: -1 },
+            ],
+        };
+
+        let spec = TableSpec::new(TableId::new("public", "docs"), rel_with_extra_text.to_arrow_schema().unwrap(), vec!["id".into()]);
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut stream = PgMultiplexedCdcStream::connect(&cfg, "dr_slot", "dr_pub", false, 1, &[spec], None, Duration::from_millis(20)).unwrap();
+        let key = ("public".to_string(), "docs".to_string());
+        let one_mb = "X".repeat(1_000_000);
+
+        // Case A: Stage ~4 MiB in `extra TEXT`, then DDL drops `extra` before Tx1 commits!
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 20, commit_ts_us: 100, xid: 1 }, 10, 0).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_with_extra_text.clone()), 11, 10).unwrap();
+        for i in 1..=4 {
+            let id_s = i.to_string();
+            stream.handle_pgoutput(None, PgOutputMessage::Insert {
+                rel_id: 700, tuple: vec![TupleField::Text(id_s.as_bytes()), TupleField::Text(b"ok"), TupleField::Text(one_mb.as_bytes())],
+            }, 11 + i, 10 + i).unwrap();
+        }
+        assert!(stream.tables.get(&key).unwrap().staged_toast_bytes >= 4_000_000);
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_dropped_extra), 16, 15).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            let exact: usize = e.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
+            assert_eq!(e.staged_toast_bytes, exact, "staged_toast_bytes must recompute immediately after column drop");
+            assert!(e.staged_toast_bytes < 1024);
+        }
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 19, end_lsn: 20, commit_ts_us: 100 }, 20, 16).unwrap();
+        assert_eq!(stream.tables.get(&key).unwrap().staged_toast_bytes, 0, "no residual byte leak after Tx1 commit");
+
+        // Case B: Stage ~4 MiB in `extra TEXT`, then DDL incompatibly alters `extra TEXT -> JSONB` (CachedCol::Unknown = 0 B)!
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 40, commit_ts_us: 200, xid: 2 }, 30, 20).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_with_extra_text), 31, 30).unwrap();
+        for i in 11..=14 {
+            let id_s = i.to_string();
+            stream.handle_pgoutput(None, PgOutputMessage::Insert {
+                rel_id: 700, tuple: vec![TupleField::Text(id_s.as_bytes()), TupleField::Text(b"ok"), TupleField::Text(one_mb.as_bytes())],
+            }, 21 + i, 20 + i).unwrap();
+        }
+        assert!(stream.tables.get(&key).unwrap().staged_toast_bytes >= 4_000_000);
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_extra_jsonb), 36, 35).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            let exact: usize = e.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
+            assert_eq!(e.staged_toast_bytes, exact, "staged_toast_bytes must recompute immediately after incompatible type change");
+            assert!(e.staged_toast_bytes < 1024);
+        }
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 39, end_lsn: 40, commit_ts_us: 200 }, 40, 36).unwrap();
+        assert_eq!(stream.tables.get(&key).unwrap().staged_toast_bytes, 0, "no residual byte leak after Tx2 commit");
+
+        // Follow-up Tx3: Insert a 256 KiB TOASTable `body` (would overflow 4 MiB budget if Tx1/Tx2 leaked!) and UPDATE with UnchangedToast!
+        let big_body = "B".repeat(256 * 1024);
+        assert!(4_000_000 + big_body.len() > DEFAULT_TOAST_CACHE_MAX_BYTES);
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 50, commit_ts_us: 300, xid: 3 }, 45, 40).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Insert {
+            rel_id: 700, tuple: vec![TupleField::Text(b"99"), TupleField::Text(big_body.as_bytes()), TupleField::Text(br#"{"v":1}"#)],
+        }, 46, 45).unwrap();
+        assert!(stream.tables.get(&key).unwrap().staged_toast_bytes >= big_body.len(), "Tx3 must not be blocked by leaked staged_toast_bytes");
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
+            rel_id: 700, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"99"), TupleField::UnchangedToast, TupleField::Text(br#"{"v":2}"#)],
+        }, 47, 46).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 49, end_lsn: 50, commit_ts_us: 300 }, 50, 47).unwrap();
+        stream.cross_txn.flush_committed(&mut stream.queued).unwrap();
+
+        let bodies: Vec<String> = stream.queued.iter().filter_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => {
+                let col = batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+                Some((0..col.len()).map(|r| col.value(r).to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(bodies, vec![big_body.clone(), big_body], "UnchangedToast must resolve cleanly after prior DDL remaps");
 
         drop(stream);
         srv.join().unwrap();

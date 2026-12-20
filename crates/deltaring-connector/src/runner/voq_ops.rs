@@ -93,7 +93,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 ..Default::default()
             };
             let (new_sink_spec, _) =
-                align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
+                align_sink_table_schema(entry.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
             entry.source_spec = new_source_spec;
             entry.sink_spec = new_sink_spec;
             return self.invalidate_table_fingerprint_and_checksums(source_table, persist_ckpt);
@@ -245,18 +245,20 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             }
             TableVoqSegment::Control(TableControlEvent::SchemaChanged { new_spec, cursor }) => {
                 let mut ckpt_dirty = self.apply_table_schema_evolution(tid, new_spec, false)?;
-                self.voq.mark_table_committed(tid, cursor.clone());
-                if !self.voq.has_queued_items(tid) {
-                    if let Some(key) = self.progress_key_for_source(tid) {
-                        let prog = build_progress(self.ckpt.state.table_progress.get(&key), &Some(cursor));
-                        self.ckpt.state.table_progress.insert(key, prog);
-                        self.ckpt_store.save(&self.ckpt)?;
-                        ckpt_dirty = false;
-                    }
-                }
+                let staged_prog = (!self.voq.has_queued_items(tid))
+                    .then(|| self.progress_key_for_source(tid))
+                    .flatten()
+                    .map(|key| {
+                        ckpt_dirty = true;
+                        (key.clone(), build_progress(self.ckpt.state.table_progress.get(&key), &Some(cursor.clone())))
+                    });
                 if ckpt_dirty {
-                    self.ckpt_store.save(&self.ckpt)?;
+                    let mut staged = self.ckpt.clone();
+                    if let Some((key, prog)) = staged_prog { staged.state.table_progress.insert(key, prog); }
+                    self.ckpt_store.save(&staged)?;
+                    self.ckpt = staged;
                 }
+                self.voq.mark_table_committed(tid, cursor);
                 Ok((true, Vec::new()))
             }
         }

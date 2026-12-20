@@ -13,7 +13,7 @@ use crate::job::{
     parse_job_yaml_expanded, redact_secrets, JobReadMode, JobRunState, JobSpec, JobStatus,
     WebhookDispatcher,
 };
-use crate::model::{ConnectorError, OpaqueCursor, TableId, TableSpec, WriteMode};
+use crate::model::{ConnectorError, OpaqueCursor, SourceCapabilities, TableId, TableSpec, WriteMode};
 use crate::runner::backfill_bg::{BackgroundBackfillManager, BackfillMsg};
 use crate::runner::checkpoint_store::FsSyncCheckpointStore;
 use crate::runner::job_runner::JobConnectorHost;
@@ -142,10 +142,9 @@ fn reload_table_filter(
             }
             start_background_table_backfill(
                 current, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(),
-                false, caps.emits_full_before_image, transform,
+                false, caps, transform,
             )?;
         } else {
-            cdc.register_table_schema(tspec)?;
             let target_tbl = current.sink.target_table_for(&tspec.id);
             let ord = driver.allocate_table_ordinal(&target_tbl);
             let mut transform = if table_needs_transform(current, transform_target.as_ref(), &tspec.id) {
@@ -156,7 +155,8 @@ fn reload_table_filter(
                 None => tspec.clone(),
             };
             let sink = host.open_table_sink(&current.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
-            driver.register_table_sink_with_transform(tspec.clone(), sink, write_mode.clone(), transform)?;
+            driver.register_table_sink_with_transform_and_caps(tspec.clone(), sink, write_mode.clone(), transform, caps)?;
+            cdc.register_table_schema(tspec)?;
             maybe_attach_driver_fingerprint(
                 current, driver, fjall, &eff_spec, &target_tbl, ord, caps.emits_full_before_image,
             )?;
@@ -171,7 +171,7 @@ pub(crate) fn start_background_table_backfill(
     spec: &JobSpec, tspec: &TableSpec, host: &mut dyn JobConnectorHost, cdc: &mut dyn MultiplexedCdcStream,
     driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>, bg_backfill: &mut BackgroundBackfillManager,
     fjall: &Arc<dyn StateStore>, write_mode: WriteMode, is_recovery: bool,
-    emits_full_before_image: bool, mut transform: Option<Box<dyn BatchTransformStage>>,
+    source_caps: SourceCapabilities, mut transform: Option<Box<dyn BatchTransformStage>>,
 ) -> Result<(), ConnectorError> {
     let pipeline_id = spec.resolved_pipeline_id();
     let fence = cdc.fence_cursor()?;
@@ -189,28 +189,28 @@ pub(crate) fn start_background_table_backfill(
         )));
     }
     let low_fence = fence.cursor().clone();
-    cdc.register_table_schema(tspec)?;
     let target_tbl = spec.sink.target_table_for(&tspec.id);
     let ord = driver.allocate_table_ordinal(&target_tbl);
     if is_recovery {
         invalidate_table_fingerprint_state(
             &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, Some(fjall.as_ref()),
         )?;
-        let _ = driver.prepare_table_for_online_recovery(tspec.clone(), transform)?;
+        let _ = driver.prepare_table_for_online_recovery_with_caps(tspec.clone(), transform, Some(source_caps))?;
     } else {
         let eff_spec = match transform.as_deref_mut() {
             Some(tr) => tr.output_table_spec(tspec)?,
             None => tspec.clone(),
         };
         let sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
-        driver.register_table_sink_with_transform(tspec.clone(), sink, write_mode, transform)?;
+        driver.register_table_sink_with_transform_and_caps(tspec.clone(), sink, write_mode, transform, source_caps)?;
         if driver.quarantined_table_ids().contains(&tspec.id) {
             return Ok(());
         }
         maybe_attach_driver_fingerprint(
-            spec, driver, fjall, &eff_spec, &target_tbl, ord, emits_full_before_image,
+            spec, driver, fjall, &eff_spec, &target_tbl, ord, source_caps.emits_full_before_image,
         )?;
     }
+    cdc.register_table_schema(tspec)?;
     driver.begin_table_backfill(&tspec.id, low_fence.clone())?;
 
     let mut enumerator = host.open_batch_source(&spec.source, pipeline_id)?;
@@ -331,6 +331,10 @@ pub(crate) fn handle_online_recover_requests(
     for req in requests {
         let Some(tspec) = find_table_by_name(&matched, req) else { continue; };
         if !driver.quarantined_table_ids().contains(&tspec.id) { continue; }
+        let caps = match src.table_capabilities(&tspec.id) {
+            Ok(c) => c,
+            Err(e) => { status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets)); continue; }
+        };
         let target_tbl = spec.sink.target_table_for(&tspec.id);
         let ord = driver.allocate_table_ordinal(&target_tbl);
         let transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
@@ -340,7 +344,7 @@ pub(crate) fn handle_online_recover_requests(
             }
         } else { None };
         if let Err(e) = start_background_table_backfill(
-            spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, false, transform,
+            spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, caps, transform,
         ) {
             status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets));
         }

@@ -212,4 +212,8 @@ pub struct ConnectorCheckpointState {
     pub pending_sink_tokens: Vec<PendingSinkCommit>,
     #[serde(default)]
     pub inflight_epoch_fences: BTreeMap<String, InFlightEpochFence>,
+    /// Optional owning source [`TableId`] per `inflight_epoch_fences` sink key (populated for
+    /// routed 2-table joins so sibling legs cannot steal or clear a crashed leg's fence).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inflight_fence_owners: BTreeMap<String, TableId>,
 }

@@ -26,8 +26,8 @@ pub use crate::lakehouse::iceberg_compact_gc::{count_live_small_files, sort_batc
 use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState, PARQUET_FIELD_ID_KEY};
 use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, project_parquet_batch_by_field_id};
 use crate::lakehouse::iceberg_partition::{
-    decode_partitioned_manifest_file, format_partition_dir, parse_partition_fields_from_spec,
-    IcebergPartitionField, PartitionValue,
+    decode_partitioned_manifest_file, format_partition_dir,
+    parse_partition_fields_from_spec_with_schemas, IcebergPartitionField, PartitionValue,
 };
 use crate::lakehouse::storage::SyncObjectBackend;
 
@@ -150,10 +150,10 @@ pub fn compact_iceberg_table(
         let field_ids: Vec<i32> = active_ice.fields.iter().map(|f| f.id).collect();
         let pspec = meta.partition_specs.iter().find(|s| s.spec_id == meta.default_spec_id).cloned()
             .unwrap_or(IcebergPartitionSpec { spec_id: 0, fields: Vec::new() });
-        let part_fields = parse_partition_fields_from_spec(active_ice, &pspec)?;
+        let part_fields = parse_partition_fields_from_spec_with_schemas(active_ice, &meta.schemas, &pspec)?;
         let mut spec_fields_map: BTreeMap<i32, Vec<IcebergPartitionField>> = BTreeMap::new();
         for ps in &meta.partition_specs {
-            spec_fields_map.insert(ps.spec_id, parse_partition_fields_from_spec(active_ice, ps)?);
+            spec_fields_map.insert(ps.spec_id, parse_partition_fields_from_spec_with_schemas(active_ice, &meta.schemas, ps)?);
         }
         spec_fields_map.entry(pspec.spec_id).or_insert_with(|| part_fields.clone());
 
@@ -377,6 +377,7 @@ mod tests {
     use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
     use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
     use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
+    use crate::lakehouse::iceberg_partition::parse_partition_fields_from_spec;
     use crate::lakehouse::storage::{LocalFsBackend, ObjectMetaInfo};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
@@ -821,6 +822,203 @@ mod tests {
         assert_eq!(r2.input_delete_files_dropped, 1);
         assert_eq!(r2.input_delete_files_retained, 0);
         assert_eq!(read_all_ids(), vec![2, 20]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_preserves_dropped_column_historical_partition_spec_avro_and_reads_back() {
+        use arrow_array::{Int32Array, StringViewArray};
+        use deltaring_connector::IcebergPartitionFieldSpec;
+        use crate::lakehouse::iceberg_model::{IcebergField, IcebergSchema};
+
+        let dir = temp_dir("dropped_col_part_evo");
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let pspec0 = vec![IcebergPartitionFieldSpec {
+            column: "tenant_id".into(), transform: "identity".into(), name: Some("tenant_id".into()),
+        }];
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "drop_part", pspec0).unwrap();
+        let schema0 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant_id", DataType::Int32, false),
+            Field::new("region", DataType::Utf8View, false),
+        ]));
+        let b1 = RecordBatch::try_new(Arc::clone(&schema0), vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![7])),
+            Arc::new(StringViewArray::from(vec!["us"])),
+        ]).unwrap();
+        let b2 = RecordBatch::try_new(Arc::clone(&schema0), vec![
+            Arc::new(Int64Array::from(vec![2])),
+            Arc::new(Int32Array::from(vec![7])),
+            Arc::new(StringViewArray::from(vec!["eu"])),
+        ]).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[b1]).unwrap();
+        committer.commit_append_batches(2, 1_700_000_001_000, &[b2]).unwrap();
+
+        // Evolve to Schema 1 (dropping tenant_id field_id=2) and Spec 1 (identity(region)).
+        // Schema 0 remains in meta.schemas.
+        let (v_cur, mut meta, _) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        meta.schemas.push(IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: 1,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: "long".into() },
+                IcebergField { id: 3, name: "region".into(), required: true, field_type: "string".into() },
+            ],
+        });
+        meta.current_schema_id = 1;
+        meta.partition_specs.push(IcebergPartitionSpec {
+            spec_id: 1,
+            fields: vec![serde_json::json!({"source-id": 3, "field-id": 1001, "name": "region", "transform": "identity"})],
+        });
+        meta.default_spec_id = 1;
+        meta.last_partition_id = 1001;
+        let v_next = v_cur + 1;
+        fs_be.put(&format!("metadata/v{v_next}.metadata.json"), &serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        fs_be.put("metadata/version-hint.text", format!("{v_next}\n").as_bytes()).unwrap();
+
+        let report = compact_iceberg_table(&fs_be, "drop_part", &IcebergCompactionConfig {
+            min_input_files: 2, committed_at_ms: Some(1_700_000_002_000), ..Default::default()
+        }).unwrap();
+        assert_eq!(report.output_data_files, 1);
+        assert_eq!(report.output_rows, 2);
+
+        // Verify newly written spec-0 manifest encodes r102 tenant_id as Avro "int" and decodes Int(7)!
+        let (_, post_meta, post_manifests) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        assert_eq!(post_manifests.len(), 1);
+        let mf_rel = IcebergTableState::manifest_rel_path_from_uri(&post_meta.location, &post_manifests[0].manifest_path).unwrap();
+        let (hdr, entries) = decode_partitioned_manifest_file(&fs_be.get(&mf_rel).unwrap()).unwrap();
+        let avro_schema = std::str::from_utf8(&hdr["avro.schema"]).unwrap();
+        assert!(avro_schema.contains(r#"["null","int"]"#), "spec-0 r102 schema must stay int, got {avro_schema}");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, vec![PartitionValue::Int(7)]);
+
+        // Read back compacted table via SyncIcebergV2Source to verify intact Avro & Parquet rows!
+        let tid = TableId::new("default", "drop_part");
+        let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut rows = Vec::new();
+        while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+            for item in src.read_split(&spec, &sp).unwrap() {
+                let db = item.unwrap();
+                let ids = db.payload.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                let regs = db.payload.column_by_name("region").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+                for r in 0..db.payload.num_rows() {
+                    rows.push((ids.value(r), regs.value(r).to_string()));
+                }
+            }
+            cur = Some(nc);
+        }
+        rows.sort();
+        assert_eq!(rows, vec![(1, "us".to_string()), (2, "eu".to_string())]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_handles_iceberg_v2_void_partition_transform_on_dropped_column() {
+        use arrow_array::{Int32Array, StringViewArray};
+        use deltaring_connector::IcebergPartitionFieldSpec;
+        use crate::lakehouse::iceberg_model::{IcebergField, IcebergSchema};
+
+        let dir = temp_dir("void_transform_compact");
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let pspec0 = vec![IcebergPartitionFieldSpec {
+            column: "tenant_id".into(), transform: "identity".into(), name: Some("tenant_id".into()),
+        }];
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "void_part", pspec0).unwrap();
+        let schema0 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant_id", DataType::Int32, false),
+            Field::new("region", DataType::Utf8View, false),
+        ]));
+        let b1 = RecordBatch::try_new(Arc::clone(&schema0), vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(Int32Array::from(vec![7])),
+            Arc::new(StringViewArray::from(vec!["us"])),
+        ]).unwrap();
+        let b2 = RecordBatch::try_new(Arc::clone(&schema0), vec![
+            Arc::new(Int64Array::from(vec![2])),
+            Arc::new(Int32Array::from(vec![7])),
+            Arc::new(StringViewArray::from(vec!["us"])),
+        ]).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[b1]).unwrap();
+        committer.commit_append_batches(2, 1_700_000_001_000, &[b2]).unwrap();
+
+        // Standard Iceberg v2 partition evolution: drop tenant_id column and mark field-id 1000 as "void",
+        // adding identity(region) as field-id 1001!
+        let (v_cur, mut meta, _) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        meta.schemas.push(IcebergSchema {
+            schema_type: "struct".into(),
+            schema_id: 1,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: "long".into() },
+                IcebergField { id: 3, name: "region".into(), required: true, field_type: "string".into() },
+            ],
+        });
+        meta.current_schema_id = 1;
+        meta.partition_specs.push(IcebergPartitionSpec {
+            spec_id: 1,
+            fields: vec![
+                serde_json::json!({"source-id": 2, "field-id": 1000, "name": "tenant_id", "transform": "void"}),
+                serde_json::json!({"source-id": 3, "field-id": 1001, "name": "region", "transform": "identity"}),
+            ],
+        });
+        meta.default_spec_id = 1;
+        meta.last_partition_id = 1001;
+        let v_next = v_cur + 1;
+        fs_be.put(&format!("metadata/v{v_next}.metadata.json"), &serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        fs_be.put("metadata/version-hint.text", format!("{v_next}\n").as_bytes()).unwrap();
+
+        // Write two new batches under the evolved Spec 1 containing "void" transform for dropped column!
+        let mut committer2 = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "void_part", Vec::new()).unwrap();
+        let schema1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8View, false),
+        ]));
+        let b3 = RecordBatch::try_new(Arc::clone(&schema1), vec![
+            Arc::new(Int64Array::from(vec![3])),
+            Arc::new(StringViewArray::from(vec!["us"])),
+        ]).unwrap();
+        let b4 = RecordBatch::try_new(Arc::clone(&schema1), vec![
+            Arc::new(Int64Array::from(vec![4])),
+            Arc::new(StringViewArray::from(vec!["us"])),
+        ]).unwrap();
+        committer2.commit_append_batches(3, 1_700_000_002_000, &[b3]).unwrap();
+        committer2.commit_append_batches(4, 1_700_000_003_000, &[b4]).unwrap();
+
+        // Compaction must parse & compact BOTH Spec 0 (historical int) and Spec 1 (void + region)!
+        let report = compact_iceberg_table(&fs_be, "void_part", &IcebergCompactionConfig {
+            min_input_files: 2, committed_at_ms: Some(1_700_000_004_000), ..Default::default()
+        }).unwrap();
+        assert_eq!(report.partitions_compacted, 2);
+        assert_eq!(report.output_data_files, 2);
+        assert_eq!(report.output_rows, 4);
+
+        // Verify Spec 1 manifest holds [PartitionValue::Null, PartitionValue::String("us")]!
+        let (_, post_meta, post_manifests) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        let s1_mle = post_manifests.iter().find(|m| m.partition_spec_id == 1).expect("spec 1 manifest");
+        let s1_rel = IcebergTableState::manifest_rel_path_from_uri(&post_meta.location, &s1_mle.manifest_path).unwrap();
+        let (_, s1_entries) = decode_partitioned_manifest_file(&fs_be.get(&s1_rel).unwrap()).unwrap();
+        assert_eq!(s1_entries.len(), 1);
+        assert_eq!(s1_entries[0].1, vec![PartitionValue::Null, PartitionValue::String("us".into())]);
+
+        // Read back full table with SyncIcebergV2Source -> all 4 rows intact!
+        let tid = TableId::new("default", "void_part");
+        let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut ids = Vec::new();
+        while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+            for item in src.read_split(&spec, &sp).unwrap() {
+                let db = item.unwrap();
+                let c = db.payload.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                ids.extend_from_slice(c.values());
+            }
+            cur = Some(nc);
+        }
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2, 3, 4]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

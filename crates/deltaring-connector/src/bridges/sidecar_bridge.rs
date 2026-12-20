@@ -307,9 +307,10 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
     }
 
     fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
-        let advance = self.committed_cdc_cursor.as_ref().is_none_or(|prev| {
-            self.open_cdc_xids.is_empty() && min_committed.compare_monotonic(prev) == Some(std::cmp::Ordering::Greater)
-        });
+        let advance = self.open_cdc_xids.is_empty()
+            && self.committed_cdc_cursor.as_ref().is_none_or(|prev| {
+                min_committed.compare_monotonic(prev) == Some(std::cmp::Ordering::Greater)
+            });
         if advance { self.committed_cdc_cursor = Some(min_committed.clone()); }
         let _ = self.rpc(SidecarControlReq::AckCursor { cursor: min_committed.clone() }, None, true)?;
         Ok(())

@@ -275,6 +275,7 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
         let mut fields = Map::new();
         let mut unset_fields = Vec::new();
         let mut row_partial = false;
+        let mut overflow_col_idx: Option<usize> = None;
         for (c_idx, f) in schema.fields().iter().enumerate() {
             if f.name() == "_id" || changed_cols_mask.is_some_and(|m| !m[c_idx]) {
                 continue;
@@ -282,47 +283,52 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
             if is_partial && pk_indices.contains(&c_idx) {
                 continue;
             }
-            let col = batch.column(c_idx);
             if f.name() == OVERFLOW_JSON_COLUMN {
-                if !col.is_null(r) {
-                    let s = fmts[c_idx]
-                        .as_ref()
-                        .ok_or_else(|| ConnectorError::Protocol("`_overflow_json` column must be string".into()))?
-                        .value(r)
-                        .try_to_string()
-                        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-                    match serde_json::from_str::<Value>(&s) {
-                        Ok(Value::Object(ov)) => {
-                            for (k, v) in ov {
-                                if k == "_id" {
-                                    continue;
-                                }
-                                if k == OVERFLOW_PARTIAL_SENTINEL {
-                                    row_partial = row_partial || v.as_bool().unwrap_or(true);
-                                    continue;
-                                }
-                                if k == OVERFLOW_UNSET_SENTINEL {
-                                    row_partial = true;
-                                    if let Value::Array(arr) = v {
-                                        for item in arr {
-                                            if let Some(uk) = item.as_str() {
-                                                if uk != "_id" {
-                                                    unset_fields.push(uk.to_string());
-                                                }
+                overflow_col_idx = Some(c_idx);
+                continue;
+            }
+            let col = batch.column(c_idx);
+            fields.insert(f.name().clone(), cell_to_json_value(col.as_ref(), fmts[c_idx].as_ref(), f, r)?);
+        }
+
+        if let Some(c_idx) = overflow_col_idx {
+            let col = batch.column(c_idx);
+            if !col.is_null(r) {
+                let s = fmts[c_idx]
+                    .as_ref()
+                    .ok_or_else(|| ConnectorError::Protocol("`_overflow_json` column must be string".into()))?
+                    .value(r)
+                    .try_to_string()
+                    .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+                match serde_json::from_str::<Value>(&s) {
+                    Ok(Value::Object(ov)) => {
+                        for (k, v) in ov {
+                            if k == "_id" {
+                                continue;
+                            }
+                            if k == OVERFLOW_PARTIAL_SENTINEL {
+                                row_partial = row_partial || v.as_bool().unwrap_or(true);
+                                continue;
+                            }
+                            if k == OVERFLOW_UNSET_SENTINEL {
+                                row_partial = true;
+                                if let Value::Array(arr) = v {
+                                    for item in arr {
+                                        if let Some(uk) = item.as_str() {
+                                            if uk != "_id" {
+                                                unset_fields.push(uk.to_string());
                                             }
                                         }
                                     }
-                                    continue;
                                 }
-                                fields.insert(k, v);
+                                continue;
                             }
+                            fields.insert(k, v);
                         }
-                        _ => return Err(ConnectorError::Protocol("`_overflow_json` must be a JSON object".into())),
                     }
+                    _ => return Err(ConnectorError::Protocol("`_overflow_json` must be a JSON object".into())),
                 }
-                continue;
             }
-            fields.insert(f.name().clone(), cell_to_json_value(col.as_ref(), fmts[c_idx].as_ref(), f, r)?);
         }
 
         for uk in &unset_fields {
@@ -413,5 +419,61 @@ mod tests {
         assert_eq!(doc["dec128"], serde_json::json!({"$numberDecimal": "-123.45"}));
         assert_eq!(doc["dec_var"], serde_json::json!({"$numberDecimal": "99999999999999999999.125"}));
         assert_eq!(doc["ref_oid"], serde_json::json!({"$oid": "65f0000000000000000000ab"}));
+    }
+
+    #[test]
+    fn overflow_json_merges_after_evolved_columns_without_null_clobber_or_unset_leak() {
+        use crate::mongodb::doc_normalizer::decode_mongo_docs_to_batch;
+        use deltaring_connector::{apply_evolutions_to_schema, with_logical_type, ColumnEvolution};
+
+        // Base ControlledFlatten schema: [_id, a, _overflow_json]
+        let base = Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, false),
+            Field::new("a", DataType::Int64, true),
+            with_logical_type(Field::new(OVERFLOW_JSON_COLUMN, DataType::Utf8View, true), LogicalType::Json),
+        ]);
+        // Evolve by appending `b` (Int64) and `dec_col` (DecimalVar) AFTER `_overflow_json`!
+        let evolved = apply_evolutions_to_schema(
+            Some(&base),
+            &[
+                ColumnEvolution::AddColumn { field: Field::new("b", DataType::Int64, true) },
+                ColumnEvolution::AddColumn {
+                    field: with_logical_type(Field::new("dec_col", DataType::Utf8View, true), LogicalType::DecimalVar),
+                },
+            ],
+        );
+        assert_eq!(evolved.field(2).name(), OVERFLOW_JSON_COLUMN);
+        assert_eq!(evolved.field(3).name(), "b");
+        assert_eq!(evolved.field(4).name(), "dec_col");
+
+        // Doc 1: polymorphic string value in `b` + non-decimal object in `dec_col` -> Arrow cols are NULL,
+        // preserved inside `_overflow_json`. Round-trip through bulk_write MUST NOT wipe them to null!
+        // Doc 2: `$deltaring_unset` targeting evolved column `b` MUST remove `b` from `set_fields` and emit it in `unset_fields`!
+        let docs = vec![
+            r#"{"_id":"d1","a":10,"b":"poly_str","dec_col":{"nested":true}}"#.to_string(),
+            r#"{"_id":"d2","a":20,"_overflow_json":{"$deltaring_unset":["b"]}}"#.to_string(),
+        ];
+        let qb = decode_mongo_docs_to_batch(&evolved, &docs, None, 1).unwrap();
+        assert_eq!(qb.dlq_count(), 0);
+        assert!(qb.payload.column(3).is_null(0));
+        assert!(qb.payload.column(4).is_null(0));
+
+        let ops = batch_to_mongo_bulk_ops_multi(&qb.payload, &["_id".into()], false, None).unwrap();
+        assert_eq!(ops.len(), 2);
+        let MongoBulkOp::ReplaceOne { id: id1, doc: d1 } = &ops[0] else {
+            panic!("expected ReplaceOne for d1, got {:?}", ops[0]);
+        };
+        assert_eq!(id1, "d1");
+        assert_eq!(d1["a"], serde_json::json!(10));
+        assert_eq!(d1["b"], serde_json::json!("poly_str"), "evolved col after _overflow_json must not clobber overflowed value");
+        assert_eq!(d1["dec_col"], serde_json::json!({"nested": true}));
+
+        let MongoBulkOp::UpdateSet { id: id2, set_fields, unset_fields } = &ops[1] else {
+            panic!("expected UpdateSet for d2, got {:?}", ops[1]);
+        };
+        assert_eq!(id2, "d2");
+        assert_eq!(set_fields["a"], serde_json::json!(20));
+        assert!(!set_fields.contains_key("b"), "unset evolved col must be removed from set_fields");
+        assert_eq!(unset_fields, &vec!["b".to_string()]);
     }
 }

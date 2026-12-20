@@ -153,6 +153,11 @@ pub fn recover_quarantined_table(
     signals: &JobControlSignals,
 ) -> Result<RecoverTableReport, ConnectorError> {
     spec.validate()?;
+    if spec.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
+        return Err(ConnectorError::PreflightRejected(
+            "offline recover-table is not supported for transform.join_route streaming join jobs".into(),
+        ));
+    }
     let _daemon_lock = acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir)?;
     let pipeline_id = spec.resolved_pipeline_id();
     let write_mode = spec.write_mode.parse_write_mode()?;
@@ -235,6 +240,7 @@ pub fn recover_quarantined_table(
     // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table.
     ckpt.state.table_progress.remove(&tbl_key);
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);
+    ckpt.state.inflight_fence_owners.remove(&tbl_key);
     ckpt.table_numeric_checksums.remove(&tbl_key);
     ckpt_store.save(&ckpt)?;
 

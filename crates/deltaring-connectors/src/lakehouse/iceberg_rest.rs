@@ -30,7 +30,7 @@ use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
 use crate::lakehouse::iceberg_meta::{align_batch_to_schema, evolve_fields_from_specs, unify_arrow_fields};
 use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, TableMetadataV2};
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
-use crate::lakehouse::iceberg_partition::{parse_partition_fields_from_spec, resolve_partition_fields};
+use crate::lakehouse::iceberg_partition::{parse_partition_fields_from_spec_with_schemas, resolve_partition_fields};
 use crate::lakehouse::iceberg_rest_auth::VendedStorageOpts;
 pub use crate::lakehouse::iceberg_rest_client::{
     IcebergRestClient, IcebergRestClientConfig, RestCatalogConfigResponse, RestLoadTableResponse,
@@ -246,7 +246,7 @@ impl IcebergRestSink {
         } else { active_ice };
         let pspec = meta.partition_specs.iter().find(|s| s.spec_id == meta.default_spec_id).cloned()
             .unwrap_or(IcebergPartitionSpec { spec_id: 0, fields: Vec::new() });
-        let part_fields = parse_partition_fields_from_spec(&eff_schema, &pspec)?;
+        let part_fields = parse_partition_fields_from_spec_with_schemas(&eff_schema, &meta.schemas, &pspec)?;
         let backend = self.require_backend()?;
         let written = write_partitioned_parquet_files(
             backend.as_ref(), meta.location.trim_end_matches('/'), &combined, &field_ids, &part_fields,

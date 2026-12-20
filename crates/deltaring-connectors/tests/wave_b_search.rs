@@ -1496,3 +1496,148 @@ fn source_incremental_empty_fence_blocks_unbounded_scan_and_non_pit_doc_fallback
     let np_cur: SearchIncrementalCursor = serde_json::from_slice(np_hw.raw_bytes()).unwrap();
     assert_eq!((np_cur.watermark, np_cur.last_id), (json!(100), json!("z")));
 }
+
+#[test]
+fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagination() {
+    use deltaring_connectors::search::SearchIncrementalCursor;
+
+    // 1) Incremental composite PK ["tenant_id", "order_id"] with watermark_field="updated_at":
+    //    Run 1 commits (100, "t1", 1) with _id="t1|1". Then (100, "t1", 2) with _id="t1|2" arrives
+    //    sharing the SAME watermark AND SAME leading PK column "t1". Falling back to unique _id
+    //    tiebreaking MUST NOT drop order_id=2 or falsely set incremental_empty=true!
+    type CompDoc = (String, String, i64, i64);
+    let inc_docs: Arc<Mutex<Vec<CompDoc>>> = Arc::new(Mutex::new(vec![
+        ("t1|1".into(), "t1".into(), 1, 100),
+    ]));
+    let id_bg = Arc::clone(&inc_docs);
+    let srv_inc = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/comp_inc/_mapping") => MockResp::json(200, &json!({
+            "comp_inc": { "mappings": { "properties": {
+                "tenant_id": { "type": "keyword" }, "order_id": { "type": "long" }, "updated_at": { "type": "long" }
+            } } }
+        })),
+        ("POST", p) if p.starts_with("/comp_inc/_pit") => MockResp::json(200, &json!({ "id": "pit_comp" })),
+        ("DELETE", "/_pit") => MockResp::json(200, &json!({ "succeeded": true })),
+        ("POST", "/comp_inc/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["sort"], json!([{ "updated_at": "desc" }]), "composite PK must NOT sort by leading PK column alone");
+            let list = id_bg.lock().unwrap().clone();
+            let max_wm = list.iter().map(|d| d.3).max().unwrap();
+            let first = list.iter().find(|d| d.3 == max_wm).unwrap();
+            MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": first.0, "sort": [max_wm] }] } }))
+        }
+        ("POST", "/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let list = id_bg.lock().unwrap().clone();
+            if b.get("_source") == Some(&json!(false)) {
+                let target_wm = b["query"]["term"]["updated_at"].as_i64().unwrap();
+                let start = b.get("search_after").and_then(Value::as_array)
+                    .and_then(|a| a.first()).and_then(Value::as_u64).map_or(0, |s| (s as usize) + 1);
+                let hits: Vec<Value> = list.iter().enumerate()
+                    .filter(|(i, d)| d.3 == target_wm && *i >= start)
+                    .map(|(i, d)| json!({ "_id": d.0, "sort": [i] }))
+                    .collect();
+                return MockResp::json(200, &json!({ "hits": { "hits": hits } }));
+            }
+            // Verify range query does NOT filter on tenant_id alone!
+            let q_str = b.get("query").map(Value::to_string).unwrap_or_default();
+            assert!(!q_str.contains("tenant_id"), "composite PK incremental query must not drop ties via tenant_id range: {q_str}");
+            if b.get("search_after").is_some() {
+                return MockResp::json(200, &json!({ "hits": { "hits": [] } }));
+            }
+            let hits: Vec<Value> = list.iter().enumerate()
+                .map(|(i, (id, t, oid, wm))| json!({
+                    "_id": id,
+                    "_source": { "tenant_id": t, "order_id": oid, "updated_at": wm },
+                    "sort": [wm, i]
+                }))
+                .collect();
+            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut inc_cfg = base_source_cfg(vec![srv_inc.url()], "comp_inc");
+    inc_cfg.watermark_field = Some("updated_at".into());
+    inc_cfg.pk_columns = vec!["tenant_id".into(), "order_id".into()];
+    inc_cfg.slices = 1;
+    let mut inc_src = ElasticsearchSource::from_config(&inc_cfg, 1).unwrap();
+    let inc_tid = TableId::new("elasticsearch", "comp_inc");
+    let inc_spec = inc_src.table_spec(&inc_tid).unwrap();
+
+    // Run 1: commits (100, "t1", 1) -> cursor (100, "t1|1")
+    inc_src.configure_incremental_from(&inc_tid, None).unwrap();
+    let hw1 = inc_src.incremental_high_water(&inc_tid).unwrap().expect("hw1");
+    let c1: SearchIncrementalCursor = serde_json::from_slice(hw1.raw_bytes()).unwrap();
+    assert_eq!((c1.watermark, c1.last_id), (json!(100), json!("t1|1")));
+    let (sp1, _) = inc_src.next_split(&inc_spec, None, 100).unwrap().expect("sp1");
+    let mut r1_oids = Vec::new();
+    for b in inc_src.read_split(&inc_spec, &sp1).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("order_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        r1_oids.extend_from_slice(col.values());
+    }
+    assert_eq!(r1_oids, vec![1]);
+
+    // Run 2: doc (100, "t1", 2) arrives at SAME watermark=100 and SAME tenant_id="t1" -> MUST NOT be skipped!
+    inc_docs.lock().unwrap().push(("t1|2".into(), "t1".into(), 2, 100));
+    inc_src.configure_incremental_from(&inc_tid, Some(&hw1)).unwrap();
+    let hw2 = inc_src.incremental_high_water(&inc_tid).unwrap().expect("hw2");
+    let c2: SearchIncrementalCursor = serde_json::from_slice(hw2.raw_bytes()).unwrap();
+    assert_eq!((c2.watermark, c2.last_id), (json!(100), json!("t1|2")));
+    let (sp2, _) = inc_src.next_split(&inc_spec, None, 100).unwrap().expect("sp2 must NOT be None");
+    let mut r2_oids = Vec::new();
+    for b in inc_src.read_split(&inc_spec, &sp2).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("order_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        r2_oids.extend_from_slice(col.values());
+    }
+    assert_eq!(r2_oids, vec![2], "composite PK doc (100, t1, 2) must be emitted on Run 2");
+
+    // 2) Non-PIT snapshot pagination with composite PK ["tenant_id", "order_id"] and page_size=1:
+    //    All 3 docs share tenant_id="t1". Must sort by [{"_id":"asc"}] and return ALL 3 docs across pages!
+    let srv_np = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/comp_np/_mapping") => MockResp::json(200, &json!({
+            "comp_np": { "mappings": { "properties": {
+                "tenant_id": { "type": "keyword" }, "order_id": { "type": "long" }
+            } } }
+        })),
+        ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "pit disabled" })),
+        ("POST", "/comp_np/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["sort"], json!([{ "_id": "asc" }]), "non-PIT composite PK must paginate on unique _id");
+            let all = [("t1|1", "t1", 1i64), ("t1|2", "t1", 2), ("t1|3", "t1", 3)];
+            let after = b.get("search_after").and_then(Value::as_array)
+                .and_then(|a| a.first()).and_then(Value::as_str);
+            let sz = b["size"].as_u64().unwrap_or(1) as usize;
+            let hits: Vec<Value> = all.iter()
+                .filter(|(id, _, _)| after.is_none_or(|a| *id > a))
+                .take(sz)
+                .map(|(id, t, oid)| json!({
+                    "_id": id,
+                    "_source": { "tenant_id": t, "order_id": oid },
+                    "sort": [id]
+                }))
+                .collect();
+            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut np_cfg = base_source_cfg(vec![srv_np.url()], "comp_np");
+    np_cfg.pk_columns = vec!["tenant_id".into(), "order_id".into()];
+    np_cfg.page_size = 1; // Forces search_after across every doc sharing tenant_id="t1"
+    let mut np_src = ElasticsearchSource::from_config(&np_cfg, 1).unwrap();
+    let np_tid = TableId::new("elasticsearch", "comp_np");
+    let np_spec = np_src.table_spec(&np_tid).unwrap();
+    let (sp_np, _) = np_src.next_split(&np_spec, None, 100).unwrap().expect("non-PIT split");
+    let mut got_oids = Vec::new();
+    for b in np_src.read_split(&np_spec, &sp_np).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("order_id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        got_oids.extend_from_slice(col.values());
+    }
+    assert_eq!(got_oids, vec![1, 2, 3], "non-PIT composite PK pagination must return all docs sharing tenant_id=t1");
+}

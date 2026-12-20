@@ -253,64 +253,70 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         let mut had_table_error = false;
         let table_ids = self.all_registered_source_tables();
-        for tid in table_ids {
-            if !matches!(self.voq.table_state(&tid), Some(TableVoqState::ActiveInMemory)) {
-                continue;
-            }
-            if let Err(e) = self.drain_window2_pending_for_table(&tid) {
-                if self.bubble_transient_disconnects && is_transient_error(&e) {
-                    return Err(e);
+        loop {
+            let (mut deferred, mut cleared_fence) = (false, false);
+            for tid in &table_ids {
+                if !matches!(self.voq.table_state(tid), Some(TableVoqState::ActiveInMemory)) {
+                    continue;
                 }
-                had_table_error = true;
-                let msg = e.to_string();
-                if self.voq.record_table_error(&tid, &msg)? {
-                    self.persist_quarantine(&tid, msg)?;
-                    rep.newly_quarantined.push(tid);
+                if self.is_blocked_by_sibling_fence(tid) {
+                    deferred = true;
+                    continue;
                 }
-                continue;
-            }
-
-            loop {
-                if self.voq.has_spilled_backlog(&tid) {
-                    self.voq.pump_table_spill_backlog(&tid)?;
-                }
-                let cap_cur = self
-                    .sink_table_id_for_source(&tid)
-                    .and_then(|sink_id| self.ckpt.inflight_fence_for(sink_id))
-                    .and_then(|f| f.upper_cursor.clone());
-                let t_deq = Instant::now();
-                let seg_opt = self.voq.pop_next_segment_capped(&tid, cap_cur.as_ref());
-                let deq_us = t_deq.elapsed().as_micros() as u64;
-                let Some(seg) = seg_opt else {
-                    break;
-                };
-                self.stage_timings.record_voq_dequeue(Some(&tid.qualified_name()), deq_us);
-                let backup = seg.clone();
-                match self.execute_single_segment(&tid, seg) {
-                    Ok((is_ddl, dlqs)) => {
-                        if is_ddl {
-                            rep.ddl_evolutions_applied += 1;
-                        } else {
-                            rep.table_epochs_committed += 1;
-                        }
-                        for d in dlqs {
-                            rep.dlq_batches.push((tid.clone(), d));
-                        }
+                if let Err(e) = self.drain_window2_pending_for_table(tid) {
+                    if self.bubble_transient_disconnects && is_transient_error(&e) {
+                        return Err(e);
                     }
-                    Err(e) => {
-                        if self.bubble_transient_disconnects && is_transient_error(&e) {
-                            if !self.has_pending_w2_for_source(&tid) {
-                                self.voq.requeue_segment_front(&tid, backup);
+                    had_table_error = true;
+                    let msg = e.to_string();
+                    if self.voq.record_table_error(tid, &msg)? {
+                        self.persist_quarantine(tid, msg)?;
+                        rep.newly_quarantined.push(tid.clone());
+                    }
+                    continue;
+                }
+                let had_fence = self
+                    .sink_table_id_for_source(tid)
+                    .is_some_and(|s| self.ckpt.inflight_fence_for(s).is_some());
+                loop {
+                    if self.voq.has_spilled_backlog(tid) {
+                        self.voq.pump_table_spill_backlog(tid)?;
+                    }
+                    let cap_cur = self
+                        .sink_table_id_for_source(tid)
+                        .filter(|sink_id| self.ckpt.inflight_fence_owner(sink_id).is_none_or(|o| o == tid))
+                        .and_then(|sink_id| self.ckpt.inflight_fence_for(sink_id))
+                        .and_then(|f| f.upper_cursor.clone());
+                    let t_deq = Instant::now();
+                    let seg_opt = self.voq.pop_next_segment_capped(tid, cap_cur.as_ref());
+                    let deq_us = t_deq.elapsed().as_micros() as u64;
+                    let Some(seg) = seg_opt else { break };
+                    self.stage_timings.record_voq_dequeue(Some(&tid.qualified_name()), deq_us);
+                    let backup = seg.clone();
+                    match self.execute_single_segment(tid, seg) {
+                        Ok((is_ddl, dlqs)) => {
+                            if is_ddl { rep.ddl_evolutions_applied += 1; } else { rep.table_epochs_committed += 1; }
+                            for d in dlqs { rep.dlq_batches.push((tid.clone(), d)); }
+                        }
+                        Err(e) => {
+                            if self.bubble_transient_disconnects && is_transient_error(&e) {
+                                if !self.has_pending_w2_for_source(tid) {
+                                    self.voq.requeue_segment_front(tid, backup);
+                                }
+                                return Err(e);
                             }
-                            return Err(e);
+                            had_table_error = true;
+                            let force_q = matches!(e, ConnectorError::PreflightRejected(_));
+                            self.record_seg_err(tid, e.to_string(), Some(backup), force_q, rep)?;
+                            break;
                         }
-                        had_table_error = true;
-                        let force_q = matches!(e, ConnectorError::PreflightRejected(_));
-                        self.record_seg_err(&tid, e.to_string(), Some(backup), force_q, rep)?;
-                        break;
                     }
                 }
+                if had_fence && self.sink_table_id_for_source(tid).is_none_or(|s| self.ckpt.inflight_fence_for(s).is_none()) {
+                    cleared_fence = true;
+                }
             }
+            if !deferred || !cleared_fence { break; }
         }
         Ok(had_table_error)
     }

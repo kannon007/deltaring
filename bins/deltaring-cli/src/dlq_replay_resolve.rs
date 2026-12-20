@@ -99,12 +99,52 @@ fn has_explicit_privacy_entry(
         || lookup_table_config(&priv_cfg.declared_columns, tid).is_some()
 }
 
+enum ResolveMatch {
+    Unique(TableId),
+    None,
+    Ambiguous(Vec<TableId>),
+}
+
+fn ambiguous_source_err(tbl_name: &str, cands: &[TableId]) -> ConnectorError {
+    let names: Vec<String> = cands.iter().map(TableId::qualified_name).collect();
+    ConnectorError::PreflightRejected(format!(
+        "DLQ replay refused: sink table '{tbl_name}' ambiguously maps to multiple source tables [{}]; narrow tables.include/namespaces or configure explicit per-table privacy/baseline metadata",
+        names.join(", ")
+    ))
+}
+
+fn select_unique(
+    spec: &JobSpec,
+    ckpt: &PersistedSyncCheckpoint,
+    mut matches: Vec<TableId>,
+) -> ResolveMatch {
+    matches.sort();
+    matches.dedup();
+    match matches.len() {
+        0 => ResolveMatch::None,
+        1 => ResolveMatch::Unique(matches.pop().expect("len 1")),
+        _ => {
+            let mut narrowed: Vec<TableId> = matches
+                .iter()
+                .filter(|id| has_explicit_privacy_entry(spec, ckpt, id))
+                .cloned()
+                .collect();
+            if narrowed.len() == 1 {
+                ResolveMatch::Unique(narrowed.pop().expect("len 1"))
+            } else {
+                ResolveMatch::Ambiguous(matches)
+            }
+        }
+    }
+}
+
 fn resolve_with_identity_policy(
     spec: &JobSpec,
+    ckpt: &PersistedSyncCheckpoint,
     tbl_name: &str,
     candidates: &[TableId],
     forbid_unproven_sink_identity: bool,
-) -> Option<TableId> {
+) -> ResolveMatch {
     let parsed = parse_table_ref(tbl_name);
     let renames = sink_renames_targets(spec) || spec.sink.target_table_for(&parsed) != parsed;
     let parsed_is_sink_target = sink_renames_targets(spec) && spec.sink.target_table_for(&parsed) == parsed;
@@ -114,26 +154,55 @@ fn resolve_with_identity_policy(
             || tgt.qualified_name() == tbl_name
             || format!("{}.{}", tgt.namespace, tgt.name) == tbl_name
     };
-    let pick = |ids: &[&TableId], allow_identity: bool| -> Option<TableId> {
+    let pick = |ids: &[&TableId], allow_identity: bool| -> ResolveMatch {
         if renames {
-            if let Some(id) = ids.iter().find(|id| target_matches(id) && ***id != parsed) {
-                return Some((*id).clone());
+            let non_id: Vec<TableId> = ids
+                .iter()
+                .filter(|id| target_matches(id) && ***id != parsed)
+                .map(|id| (*id).clone())
+                .collect();
+            if !non_id.is_empty() {
+                return select_unique(spec, ckpt, non_id);
             }
             if !allow_identity {
-                return None;
+                return ResolveMatch::None;
             }
         }
-        ids.iter()
-            .find(|id| ***id == parsed || id.qualified_name() == tbl_name)
-            .or_else(|| ids.iter().find(|id| target_matches(id)))
-            .or_else(|| (!renames).then(|| ids.iter().find(|id| id.name == parsed.name)).flatten())
+        let exact: Vec<TableId> = ids
+            .iter()
+            .filter(|id| ***id == parsed || id.qualified_name() == tbl_name)
             .map(|id| (*id).clone())
+            .collect();
+        if !exact.is_empty() {
+            return select_unique(spec, ckpt, exact);
+        }
+        let by_tgt: Vec<TableId> = ids
+            .iter()
+            .filter(|id| target_matches(id))
+            .map(|id| (*id).clone())
+            .collect();
+        if !by_tgt.is_empty() {
+            return select_unique(spec, ckpt, by_tgt);
+        }
+        if !renames {
+            let by_name: Vec<TableId> = ids
+                .iter()
+                .filter(|id| id.name == parsed.name)
+                .map(|id| (*id).clone())
+                .collect();
+            if !by_name.is_empty() {
+                return select_unique(spec, ckpt, by_name);
+            }
+        }
+        ResolveMatch::None
     };
 
     let matched: Vec<&TableId> = candidates.iter().filter(|id| spec.tables.matches(id)).collect();
     let allow_id = !(forbid_unproven_sink_identity && parsed_is_sink_target);
-    if let Some(id) = pick(&matched, allow_id) {
-        return Some(id);
+    match pick(&matched, allow_id) {
+        ResolveMatch::Unique(id) => return ResolveMatch::Unique(id),
+        ResolveMatch::Ambiguous(cands) => return ResolveMatch::Ambiguous(cands),
+        ResolveMatch::None => {}
     }
     let all: Vec<&TableId> = candidates
         .iter()
@@ -166,17 +235,29 @@ pub(crate) fn resolve_replay_source(
     if let Some(s) = src_opt.as_deref_mut() {
         let ns = NamespaceFilter { catalog: None, namespaces: spec.tables.namespaces.clone() };
         if let Ok(all_ids) = s.list_tables(&ns) {
-            if let Some(src_id) = resolve_with_identity_policy(spec, tbl_name, &all_ids, forbid_sink_id) {
-                let tspec = s.table_spec(&src_id).ok();
-                return Ok((src_id, tspec));
+            match resolve_with_identity_policy(spec, ckpt, tbl_name, &all_ids, forbid_sink_id) {
+                ResolveMatch::Unique(src_id) => {
+                    let tspec = s.table_spec(&src_id).ok();
+                    return Ok((src_id, tspec));
+                }
+                ResolveMatch::Ambiguous(cands) => {
+                    return Err(ambiguous_source_err(tbl_name, &cands));
+                }
+                ResolveMatch::None => {}
             }
         }
     }
 
     let offline = collect_offline_source_candidates(spec, ckpt, &parsed_tid);
-    if let Some(src_id) = resolve_with_identity_policy(spec, tbl_name, &offline, forbid_sink_id) {
-        let tspec = src_opt.and_then(|s| s.table_spec(&src_id).ok());
-        return Ok((src_id, tspec));
+    match resolve_with_identity_policy(spec, ckpt, tbl_name, &offline, forbid_sink_id) {
+        ResolveMatch::Unique(src_id) => {
+            let tspec = src_opt.and_then(|s| s.table_spec(&src_id).ok());
+            return Ok((src_id, tspec));
+        }
+        ResolveMatch::Ambiguous(cands) => {
+            return Err(ambiguous_source_err(tbl_name, &cands));
+        }
+        ResolveMatch::None => {}
     }
 
     if privacy_requires_source_mapping(spec) && (renames || unmatched) {
@@ -193,7 +274,16 @@ pub(crate) fn resolve_replay_source_table_id(
     tbl_name: &str,
     candidates: &[TableId],
 ) -> Option<TableId> {
-    resolve_with_identity_policy(spec, tbl_name, candidates, false)
+    match resolve_with_identity_policy(
+        spec,
+        &PersistedSyncCheckpoint::default(),
+        tbl_name,
+        candidates,
+        false,
+    ) {
+        ResolveMatch::Unique(id) => Some(id),
+        ResolveMatch::None | ResolveMatch::Ambiguous(_) => None,
+    }
 }
 
 #[cfg(test)]
@@ -319,5 +409,94 @@ mod tests {
         let ckpt = PersistedSyncCheckpoint::default();
         let err = resolve_replay_source(&spec, &ckpt, "masked.mystery_table", None).unwrap_err();
         assert!(matches!(err, ConnectorError::PreflightRejected(_)), "unmappable renamed sink must fail closed, got {err}");
+    }
+
+    #[test]
+    fn r3_p0_3a_same_db_table_name_rename_never_picks_unrelated_sibling_or_fails_open() {
+        let key = ephem_priv_key();
+        let mut src: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::new("public", "audit_log"),
+                TableId::new("public", "users"),
+                TableId::new("public", "users_masked"),
+            ],
+        });
+        let ckpt = PersistedSyncCheckpoint::default();
+
+        // Case (i): explicit privacy rule on public.users uniquely narrows [audit_log, users] -> public.users
+        // (previously `.find(...)` picked `public.audit_log` alphabetically, bypassing privacy rules!).
+        let yaml_narrowed = format!(
+            "version: 1\nname: r3_p0_3_narrow\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  table_name: users_masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_narrowed = parse_job_yaml_expanded(&yaml_narrowed).unwrap();
+        let (tid, _) = resolve_replay_source(&spec_narrowed, &ckpt, "public.users_masked", Some(&mut src)).unwrap();
+        assert_eq!(tid, TableId::new("public", "users"));
+
+        // Case (ii): wildcard-only privacy policy with no per-table metadata MUST fail closed on ambiguity!
+        let yaml_ambig = format!(
+            "version: 1\nname: r3_p0_3_ambig\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  table_name: users_masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    rules:\n      \"*\":\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_ambig = parse_job_yaml_expanded(&yaml_ambig).unwrap();
+        let err = resolve_replay_source(&spec_ambig, &ckpt, "public.users_masked", Some(&mut src)).unwrap_err();
+        assert!(matches!(err, ConnectorError::PreflightRejected(_)), "ambiguous table_name rename must fail closed, got {err}");
+
+        // Case (iii): both audit_log and users have authoritative metadata -> still ambiguous -> fail closed!
+        let mut ckpt_both = PersistedSyncCheckpoint::default();
+        ckpt_both.baseline_declared_columns.insert(
+            TableId::new("public", "audit_log").canonical_key(),
+            vec!["id".into(), "email".into()],
+        );
+        let err_both = resolve_replay_source(&spec_narrowed, &ckpt_both, "public.users_masked", Some(&mut src)).unwrap_err();
+        assert!(matches!(err_both, ConnectorError::PreflightRejected(_)), "multiple narrowed candidates must fail closed, got {err_both}");
+    }
+
+    #[test]
+    fn r3_p0_3b_target_namespace_and_kafka_ambiguous_sources_fail_closed() {
+        let key = ephem_priv_key();
+        let ckpt = PersistedSyncCheckpoint::default();
+
+        // Ambiguous target_namespace: both app.users and public.users map to masked.users.
+        let mut src_ns: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::new("app", "users"),
+                TableId::new("public", "users"),
+            ],
+        });
+        let yaml_ns = format!(
+            "version: 1\nname: r3_p0_3_ns\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    rules:\n      users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_ns = parse_job_yaml_expanded(&yaml_ns).unwrap();
+        let err_ns = resolve_replay_source(&spec_ns, &ckpt, "masked.users", Some(&mut src_ns)).unwrap_err();
+        assert!(matches!(err_ns, ConnectorError::PreflightRejected(_)), "ambiguous target_namespace must fail closed, got {err_ns}");
+
+        // Ambiguous Kafka sink: all source tables map to kafka.events.
+        let mut src_k: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::new("public", "audit_log"),
+                TableId::new("public", "users"),
+            ],
+        });
+        let yaml_k = format!(
+            "version: 1\nname: r3_p0_3_kafka\nread_mode: full_snapshot\nwrite_mode: append\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: kafka\n  brokers: [\"127.0.0.1:9092\"]\n  topic: events\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: mask_default\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_k = parse_job_yaml_expanded(&yaml_k).unwrap();
+        let err_k = resolve_replay_source(&spec_k, &ckpt, "kafka.events", Some(&mut src_k)).unwrap_err();
+        assert!(matches!(err_k, ConnectorError::PreflightRejected(_)), "ambiguous kafka topic must fail closed, got {err_k}");
     }
 }

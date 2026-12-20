@@ -95,6 +95,13 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
             entry.source_spec = new_source_spec;
             entry.sink_spec = new_sink_spec;
+        } else if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
+            self.drain_window2_pending_for_table(source_table)?;
+            self.enforce_new_column_guard_for_routed(
+                source_table,
+                &target_sink_id,
+                new_source_spec.schema.as_ref(),
+            )?;
         }
         self.voq.finish_async_ddl(source_table)
     }
@@ -149,7 +156,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let prev_cur = self.voq.table_committed_cursor(source_table).cloned();
         if let Some(sink_id) = self.sink_table_id_for_source(source_table).cloned() {
             let fence_key = sink_id.canonical_key();
-            self.ckpt.state.inflight_epoch_fences.remove(&fence_key);
+            if self.ckpt.inflight_fence_owner(&sink_id).is_none_or(|o| o == source_table) {
+                self.ckpt.state.inflight_epoch_fences.remove(&fence_key);
+                self.ckpt.state.inflight_fence_owners.remove(&fence_key);
+            }
             let prog_key = self.progress_key_for_source(source_table).unwrap_or(fence_key);
             let prog = TableSyncProgress {
                 phase: SyncPhase::Quarantined { reason },

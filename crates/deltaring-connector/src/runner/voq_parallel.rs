@@ -134,8 +134,16 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     continue;
                 }
                 if self.route_to_table.contains_key(tid) {
+                    if self.is_blocked_by_sibling_fence(tid) {
+                        continue;
+                    }
+                    let had_fence = self.sink_table_id_for_source(tid)
+                        .is_some_and(|s| self.ckpt.inflight_fence_for(s).is_some());
                     if self.flush_one_table_serial(tid, rep)? {
                         had_table_error = true;
+                    }
+                    if had_fence && self.sink_table_id_for_source(tid).is_none_or(|s| self.ckpt.inflight_fence_for(s).is_none()) {
+                        made_serial_progress = true;
                     }
                     continue;
                 }
@@ -358,11 +366,15 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     ) -> Result<bool, ConnectorError> {
         let mut had_err = false;
         loop {
+            if self.is_blocked_by_sibling_fence(tid) {
+                break;
+            }
             if self.voq.has_spilled_backlog(tid) {
                 self.voq.pump_table_spill_backlog(tid)?;
             }
             let cap_cur = self
                 .sink_table_id_for_source(tid)
+                .filter(|sink_id| self.ckpt.inflight_fence_owner(sink_id).is_none_or(|o| o == tid))
                 .and_then(|sink_id| self.ckpt.inflight_fence_for(sink_id))
                 .and_then(|f| f.upper_cursor.clone());
             let t_deq = Instant::now();

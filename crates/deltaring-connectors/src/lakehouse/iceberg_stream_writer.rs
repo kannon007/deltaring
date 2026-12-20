@@ -32,8 +32,8 @@ use crate::lakehouse::iceberg_model::{
     IcebergSnapshot, IcebergSnapshotLogEntry, IcebergSnapshotRef, IcebergTableState, TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
 use crate::lakehouse::iceberg_partition::{
-    compute_partition_summaries, encode_partitioned_manifest_file, parse_partition_fields_from_spec,
-    resolve_partition_fields, PartitionValue,
+    compute_partition_summaries, parse_partition_fields_from_spec_with_schemas,
+    resolve_partition_fields, try_encode_partitioned_manifest_file, PartitionValue,
 };
 use crate::lakehouse::iceberg_stats::{
     arrow_type_to_iceberg, encode_iceberg_decimal_unscaled, extract_iceberg_file_stats, normalize_batch_for_iceberg,
@@ -269,7 +269,7 @@ pub fn commit_initial_load_files_atomic(
             .ok_or_else(|| LakehouseError::InvalidInput("missing active Iceberg schema".into()))?;
         let ps = pm.partition_specs.iter().find(|s| s.spec_id == pm.default_spec_id).cloned()
             .unwrap_or(IcebergPartitionSpec { spec_id: 0, fields: Vec::new() });
-        let pfs = parse_partition_fields_from_spec(active_ice, &ps)?;
+        let pfs = parse_partition_fields_from_spec_with_schemas(active_ice, &pm.schemas, &ps)?;
         (pm.schemas.clone(), pm.current_schema_id, pm.last_column_id, pfs, pm.partition_specs.clone(), pm.last_partition_id, pm.default_spec_id)
     } else {
         let arrow_schema = match in_memory_schema {
@@ -327,7 +327,7 @@ pub fn commit_initial_load_files_atomic(
     let mf_entries: Vec<(ManifestEntryRecord, Vec<PartitionValue>)> = data_files.into_iter()
         .map(|df| (ManifestEntryRecord { status: 1, snapshot_id: Some(snap_id), sequence_number: None, file_sequence_number: None, data_file: df }, Vec::new()))
         .collect();
-    let mf_avro = encode_partitioned_manifest_file(&mf_entries, &active_schema_json, cur_sid, def_spec_id, &part_fields, b"data");
+    let mf_avro = try_encode_partitioned_manifest_file(&mf_entries, &active_schema_json, cur_sid, def_spec_id, &part_fields, b"data")?;
     let mf_rel = format!("metadata/{:016x}-m0.avro", hash_commit_artifact(b"mf:", &table_uuid, seq, snap_id, &mf_avro));
     let mut active_manifests = committer.state.active_manifests.clone();
     active_manifests.push(ManifestListEntry {

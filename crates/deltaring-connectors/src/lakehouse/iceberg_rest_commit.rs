@@ -27,8 +27,8 @@ use crate::lakehouse::iceberg_model::{
 };
 use crate::lakehouse::iceberg_parquet_scan::iceberg_type_to_arrow;
 use crate::lakehouse::iceberg_partition::{
-    compute_partition_summaries, encode_partitioned_manifest_file, parse_partition_fields_from_spec,
-    IcebergPartitionField,
+    compute_partition_summaries, parse_partition_fields_from_spec_with_schemas,
+    try_encode_partitioned_manifest_file, IcebergPartitionField,
 };
 use crate::lakehouse::iceberg_rest_client::{
     IcebergRestClient, RestCommitOutcome, RestLoadTableResponse,
@@ -197,7 +197,7 @@ fn reconcile_schema_on_retry(
         schema_id: next_schema_id,
         fields: merged_ice,
     };
-    let next_part_fields = parse_partition_fields_from_spec(&next_eff_schema, &pspec)?;
+    let next_part_fields = parse_partition_fields_from_spec_with_schemas(&next_eff_schema, &meta.schemas, &pspec)?;
 
     if refreshed_batch_fids != st.written_field_ids || pspec.spec_id != st.pspec_id {
         let old_rels = std::mem::take(&mut st.written.written_rels);
@@ -289,14 +289,14 @@ where
             e.snapshot_id = Some(snap_id);
         }
 
-        let mf_avro = encode_partitioned_manifest_file(
+        let mf_avro = try_encode_partitioned_manifest_file(
             &st.written.mf_entries,
             &serde_json::to_string(&st.eff_schema)?,
             eff_sid,
             st.pspec_id,
             &st.part_fields,
             b"data",
-        );
+        )?;
         let mf_rel = format!("metadata/{:016x}-m0.avro", hash_commit_artifact(b"mf:", &meta.table_uuid, seq, snap_id, &mf_avro));
         backend.put(&mf_rel, &mf_avro)?;
         manifests.push(ManifestListEntry {

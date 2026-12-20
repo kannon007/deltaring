@@ -70,13 +70,20 @@ fn align_fast<'a>(rel_meta: &BTreeMap<u32, PgRelation>, rel_id: u32, parent_rel:
 }
 
 #[inline]
-fn pg_col_min_heap_bytes(field: Option<&Field>) -> usize {
+fn pg_oid_is_structured_varlena(oid: u32) -> bool {
+    !matches!(oid, 16..=21 | 23..=29 | 114 | 142 | 600 | 601 | 603 | 628 | 700..=704 | 718
+        | 774 | 790 | 829 | 1033 | 1042 | 1043 | 1082 | 1083 | 1114 | 1184 | 1186 | 1266
+        | 2202..=2206 | 2950 | 3220 | 3734 | 3769 | 4089 | 4096 | 4191 | 5069)
+}
+
+#[inline]
+fn pg_col_min_heap_bytes(field: Option<&Field>, oid: Option<u32>) -> usize {
     let Some(f) = field else { return 8; };
-    match f.metadata().get(PG_OID_META_KEY).and_then(|v| v.parse::<u32>().ok()) {
-        Some(19) => 64,
-        Some(601 | 603) => 32,
-        Some(628 | 718 | 869 | 650) => 24,
+    match oid {
+        Some(19) => 64, Some(604) => 56, Some(601..=603) => 32,
+        Some(628 | 718 | 869 | 650 | 3802 | 3614 | 3615) => 24,
         Some(600 | 1186 | 2950 | 1266) => 16,
+        Some(o) if pg_oid_is_structured_varlena(o) => 28,
         _ => if matches!(f.data_type(), DataType::Decimal128(_, _)) { 24 } else { 8 },
     }
 }
@@ -90,9 +97,12 @@ fn slice_may_toast(lens: impl ExactSizeIterator<Item = Option<usize>>, schema: O
         let Some(n) = opt_n else { continue; };
         if n >= TOAST_CACHE_MIN_COL_BYTES { return true; }
         let field = schema.and_then(|s| s.fields().get(i).map(AsRef::as_ref));
-        let is_jsonb = field.and_then(|f| f.metadata().get(PG_OID_META_KEY)).map(String::as_str) == Some("3802");
-        if n >= TOAST_MIN_VARLENA_BYTES || (is_jsonb && n >= 6) { has_varlena = true; }
-        total = total.saturating_add(n.max(pg_col_min_heap_bytes(field)).saturating_add(4));
+        let oid = field.and_then(|f| f.metadata().get(PG_OID_META_KEY)).and_then(|v| v.parse::<u32>().ok());
+        let is_struct = oid.is_some_and(pg_oid_is_structured_varlena);
+        if n >= TOAST_MIN_VARLENA_BYTES || (is_struct && n >= 2) { has_varlena = true; }
+        let min_b = pg_col_min_heap_bytes(field, oid);
+        let est = if is_struct { n.saturating_mul(4).max(min_b) } else { n.max(min_b) };
+        total = total.saturating_add(est.saturating_add(4));
     }
     has_varlena && total >= TOAST_CACHE_MIN_TUPLE_BYTES
 }
@@ -110,9 +120,7 @@ fn tuple_may_trigger_toast_with_schema(fields: &[TupleField<'_>], schema: Option
 
 #[cfg(test)]
 #[inline]
-fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool {
-    tuple_may_trigger_toast_with_schema(fields, None)
-}
+fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool { tuple_may_trigger_toast_with_schema(fields, None) }
 
 #[inline]
 fn cached_may_trigger_toast(cols: &[CachedCol], schema: Option<&Schema>) -> bool {
@@ -712,5 +720,68 @@ mod tests {
         let mut sub_toast = vec![TupleField::Text(b"0"); 13];
         sub_toast.push(TupleField::Text(&[b'z'; 17]));
         assert!(!tuple_may_trigger_toast(&sub_toast));
+    }
+
+    #[test]
+    fn structured_varlena_oids_int4_array_polygon_int8range_and_5b_jsonb_resolve_unchanged_toast() {
+        // Every structured varlena below has text < 18B yet on-disk VARSIZE > 18B (TOAST_POINTER_SIZE):
+        //   INT4[] (OID 1007): "{1}" (n=3, 28B), POLYGON (OID 604): "((0,0))" (n=7, 56B),
+        //   INT8RANGE (OID 3926): "[1,2)" (n=5, 25B), JSONB (OID 3802): "[0,0]" (n=5, 24B).
+        for (idx, (tbl_name, type_oid, literal)) in [
+            ("sv_int4_arr", 1007u32, "{1}"),
+            ("sv_polygon", 604u32, "((0,0))"),
+            ("sv_int8range", 3926u32, "[1,2)"),
+            ("sv_jsonb_5b", 3802u32, "[0,0]"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rel_id = 40u32 + idx as u32;
+            let mut cols = vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }];
+            for i in 1..10 {
+                cols.push(PgColumn { flags: 0, name: format!("b{i}"), type_oid: 20, atttypmod: -1 });
+            }
+            cols.push(PgColumn { flags: 0, name: "sv".into(), type_oid, atttypmod: -1 });
+            let (mut rel, mut entry) = make_tracked_table(tbl_name, rel_id, cols, &["id"]);
+            rel.replica_identity = b'd';
+            entry.active_rel = Some(rel.clone());
+            let key = ("public".to_string(), tbl_name.to_string());
+            let mut tables = BTreeMap::from([(key.clone(), entry)]);
+            let rel_to_key = BTreeMap::from([(rel_id, key)]);
+            let rel_meta = BTreeMap::from([(rel_id, rel)]);
+            let (mut pending, mut queued) = (None, VecDeque::new());
+
+            let mut ins = vec![TupleField::Text(b"11")];
+            for _ in 1..10 { ins.push(TupleField::Text(b"0")); }
+            ins.push(TupleField::Text(literal.as_bytes()));
+            dispatch_insert(
+                &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+                &mut queued, rel_id, &ins, OpaqueCursor::from_u64(1),
+            ).unwrap();
+
+            let mut upd = vec![TupleField::Text(b"11"), TupleField::Text(b"99")];
+            for _ in 2..10 { upd.push(TupleField::Text(b"0")); }
+            upd.push(TupleField::UnchangedToast);
+            dispatch_update(
+                &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+                &mut queued, rel_id, None, &upd, OpaqueCursor::from_u64(2),
+            ).unwrap();
+            flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
+
+            let CdcEvent::Data { batch, .. } = queued.pop_front().unwrap() else { panic!("expected Data"); };
+            assert_eq!(batch.batch.num_rows(), 2);
+            let sv = batch.batch.payload.column(10).as_any().downcast_ref::<StringViewArray>().unwrap();
+            assert_eq!(sv.value(1), literal, "{tbl_name}: UnchangedToast must resolve cleanly");
+        }
+
+        // Compact 3-column table (id BIGINT + 2x POLYGON "((0,0))" = 24 + 8 + 56 + 56 = 144B > 128B toast_tuple_target):
+        // verifies pg_col_min_heap_bytes accounts for POLYGON's 56B heap size even with few columns!
+        let poly_schema = Schema::new(vec![
+            pg_col_to_arrow_field("id", 20, -1, false),
+            pg_col_to_arrow_field("p1", 604, -1, true),
+            pg_col_to_arrow_field("p2", 604, -1, true),
+        ]);
+        let poly_tuple = [TupleField::Text(b"1"), TupleField::Text(b"((0,0))"), TupleField::Text(b"((0,0))")];
+        assert!(tuple_may_trigger_toast_with_schema(&poly_tuple, Some(&poly_schema)));
     }
 }

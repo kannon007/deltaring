@@ -150,6 +150,15 @@ impl PersistedSyncCheckpoint {
         self.state.inflight_epoch_fences.get(&table.canonical_key())
     }
 
+    pub fn inflight_fence_owner(&self, table: &TableId) -> Option<&TableId> {
+        let key = table.canonical_key();
+        self.state
+            .inflight_epoch_fences
+            .contains_key(&key)
+            .then(|| self.state.inflight_fence_owners.get(&key))
+            .flatten()
+    }
+
     pub fn compute_checksum(&self) -> Result<u64, ConnectorError> {
         let mut copy = self.clone();
         copy.checksum_u64 = 0;

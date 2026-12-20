@@ -180,6 +180,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         split_cursor: prog.split_cursor.clone(),
                     },
                 );
+                staged.state.inflight_fence_owners.remove(&prep.tbl_key);
             }
             accepted.push(AcceptedGroupTable {
                 canonical_idx, tid, sink_tid, backup, last_cur, final_prog: prog, rotated_dlq, pending_dlq_unlinks, prep,
@@ -244,6 +245,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         .retain(|p| !(p.table == acc.sink_tid && p.epoch_id == acc.prep.epoch_id));
                 } else {
                     staged.state.inflight_epoch_fences.remove(&acc.prep.tbl_key);
+                    staged.state.inflight_fence_owners.remove(&acc.prep.tbl_key);
                     staged.committed_epoch = staged.committed_epoch.saturating_add(1);
                     staged.table_epochs.insert(acc.prep.tbl_key.clone(), acc.prep.epoch_id);
                     staged.iron_ledger.merge(&acc.prep.epoch_ledger)?;

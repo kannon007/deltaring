@@ -104,6 +104,10 @@ pub(crate) fn build_prepare_inputs(
     let prior_fence = ckpt
         .inflight_fence_for(sink_table)
         .filter(|f| f.epoch_id == epoch_id)
+        .filter(|_| {
+            ckpt.inflight_fence_owner(sink_table)
+                .is_none_or(|owner| cfg.source_table_id.as_ref() == Some(owner))
+        })
         .cloned();
     let prev_checksums = ckpt
         .table_numeric_checksums
@@ -208,6 +212,11 @@ where
             upper_cursor: final_prog.committed_cursor.clone(),
             split_desc: fenced_split_desc, split_cursor: final_prog.split_cursor.clone(),
         });
+        if let Some(ref src_tid) = cfg.source_table_id {
+            fenced.state.inflight_fence_owners.insert(prep.tbl_key.clone(), src_tid.clone());
+        } else {
+            fenced.state.inflight_fence_owners.remove(&prep.tbl_key);
+        }
         if let Err(save_err) = ckpt_store.save(&fenced) {
             ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
             let chained = abort_and_chain(sink, &prep.active_label, Some(&prep.token), save_err);
@@ -226,6 +235,7 @@ where
         }
         let mut committed = fenced;
         committed.state.inflight_epoch_fences.remove(&prep.tbl_key);
+        committed.state.inflight_fence_owners.remove(&prep.tbl_key);
         committed.committed_epoch = committed.committed_epoch.saturating_add(1);
         committed.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
         committed.iron_ledger = preview_ledger;

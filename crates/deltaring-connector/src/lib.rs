@@ -114,7 +114,7 @@ pub use runner::{
     fingerprint_file_path, fingerprint_staged_path, invalidate_table_fingerprint_state,
     is_transient_error, json_payloads_to_replay_batch, list_dlq_parquet_files,
     load_shadow_samples, plan_sink_table_schema, probe_daemon_lock_non_mutating,
-    purge_table_fingerprint_keys, read_dlq_records,
+    purge_table_fingerprint_keys, read_dlq_records, read_fingerprint_file_readonly,
     reconcile_split_with_dblog_window,
     reconcile_staged_fingerprint_file, record_batch_row_to_json, recover_quarantined_table,
     recover_table_crash_window, render_reconcile_csv, request_online_table_recovery,

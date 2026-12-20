@@ -498,4 +498,41 @@ state:
         assert_eq!(del_same_rep["removed_keys_count"], 0, "{tag}");
         assert_eq!(del_same_rep["ledgers_balanced"], true, "{tag}");
     }
+
+    // 8. Round 3 P0 #1: Stateful SQL shadow-diff with prod `state.checkpoint_mirror` MUST NOT
+    //    write or delete any files inside the production S2 mirror directory!
+    let prod_mirror = dir.join("prod_s2_mirror");
+    fs::create_dir_all(&prod_mirror).unwrap();
+    fs::write(prod_mirror.join("sentinel.json"), b"{\"keep\":true}").unwrap();
+    let mirror_before = snapshot_dir_bytes(&prod_mirror);
+    let mir_yaml = dir.join("stateful_mirror.yaml");
+    fs::write(
+        &mir_yaml,
+        format!(
+            "version: 1\nname: r3_stateful_mirror\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  path: \"{}\"\n  format: parquet\n  table: orders\n  pk_columns: [\"id\"]\n\
+             transform:\n  sql: \"SELECT id, sym, ts, price FROM (SELECT id, sym, ts, price, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM orders) WHERE rn = 1\"\n\
+             sink:\n  kind: files\n  path: \"{}\"\n  format: parquet\n\
+             state:\n  checkpoint_dir: \"{}\"\n  checkpoint_mirror:\n    dir: \"{}\"\n",
+            yaml_path(&src_dir), yaml_path(&sink_dir), yaml_path(&dir.join("mir_ckpt")), yaml_path(&prod_mirror),
+        ),
+    ).unwrap();
+    let mir_out = Command::new(deltaring_bin())
+        .args([
+            "shadow-diff", "--baseline", mir_yaml.to_str().unwrap(),
+            "--candidate", mir_yaml.to_str().unwrap(),
+            "--sample-source", sample_pq.to_str().unwrap(),
+            "--format", "json", "--fail-on-diff",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        mir_out.status.code(), Some(0),
+        "stateful shadow-diff with checkpoint_mirror must exit 0:\nstderr={}",
+        String::from_utf8_lossy(&mir_out.stderr)
+    );
+    assert_eq!(
+        snapshot_dir_bytes(&prod_mirror), mirror_before,
+        "shadow-diff MUST leave production S2 checkpoint_mirror 100% byte-identical"
+    );
 }

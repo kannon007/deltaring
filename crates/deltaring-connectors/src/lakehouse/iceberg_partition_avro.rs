@@ -17,8 +17,28 @@ pub fn encode_partitioned_manifest_file(
     part_fields: &[IcebergPartitionField],
     content_kind: &[u8],
 ) -> Vec<u8> {
+    try_encode_partitioned_manifest_file(
+        entries, schema_json, schema_id, part_spec_id, part_fields, content_kind,
+    )
+    .expect("Iceberg partition values must match r102 partition schema")
+}
+
+pub fn try_encode_partitioned_manifest_file(
+    entries: &[(ManifestEntryRecord, Vec<PartitionValue>)],
+    schema_json: &str,
+    schema_id: i32,
+    part_spec_id: i32,
+    part_fields: &[IcebergPartitionField],
+    content_kind: &[u8],
+) -> Result<Vec<u8>, LakehouseError> {
     let mut body = Vec::new();
     for (e, pvals) in entries {
+        if pvals.len() > part_fields.len() {
+            return Err(LakehouseError::InvalidInput(format!(
+                "manifest entry for '{}' has {} partition values for {} spec fields (spec_id={part_spec_id})",
+                e.data_file.file_path, pvals.len(), part_fields.len()
+            )));
+        }
         put_int(&mut body, e.status);
         put_opt(&mut body, e.snapshot_id, put_long);
         put_opt(&mut body, e.sequence_number, put_long);
@@ -28,7 +48,7 @@ pub fn encode_partitioned_manifest_file(
         put_str(&mut body, &d.file_path);
         put_str(&mut body, &d.file_format);
         for (idx, pf) in part_fields.iter().enumerate() {
-            encode_part_val_avro(&mut body, pvals.get(idx).unwrap_or(&PartitionValue::Null), &pf.avro_type);
+            encode_part_val_avro(&mut body, pvals.get(idx).unwrap_or(&PartitionValue::Null), pf)?;
         }
         put_long(&mut body, d.record_count);
         put_long(&mut body, d.file_size_in_bytes);
@@ -79,20 +99,53 @@ pub fn encode_partitioned_manifest_file(
         ("format-version", b"2"),
         ("content", content_kind),
     ];
-    write_ocf(&meta, entries.len(), &body)
+    Ok(write_ocf(&meta, entries.len(), &body))
 }
 
-fn encode_part_val_avro(buf: &mut Vec<u8>, v: &PartitionValue, avro_ty: &str) {
-    match v {
-        PartitionValue::Null => put_long(buf, 0),
-        PartitionValue::Bool(b) => { put_long(buf, 1); put_bool(buf, *b); }
-        PartitionValue::Int(i) => {
-            put_long(buf, 1);
-            if avro_ty == "long" { put_long(buf, i64::from(*i)); } else { put_int(buf, *i); }
+fn encode_part_val_avro(
+    buf: &mut Vec<u8>,
+    v: &PartitionValue,
+    pf: &IcebergPartitionField,
+) -> Result<(), LakehouseError> {
+    match (v, pf.avro_type.as_str()) {
+        (PartitionValue::Null, "boolean" | "int" | "long" | "string" | "bytes") => {
+            put_long(buf, 0);
+            Ok(())
         }
-        PartitionValue::Long(l) => { put_long(buf, 1); put_long(buf, *l); }
-        PartitionValue::String(s) => { put_long(buf, 1); put_str(buf, s); }
-        PartitionValue::Binary(b) => { put_long(buf, 1); put_bytes(buf, b); }
+        (PartitionValue::Bool(b), "boolean") => {
+            put_long(buf, 1);
+            put_bool(buf, *b);
+            Ok(())
+        }
+        (PartitionValue::Int(i), "int") => {
+            put_long(buf, 1);
+            put_int(buf, *i);
+            Ok(())
+        }
+        (PartitionValue::Int(i), "long") => {
+            put_long(buf, 1);
+            put_long(buf, i64::from(*i));
+            Ok(())
+        }
+        (PartitionValue::Long(l), "long") => {
+            put_long(buf, 1);
+            put_long(buf, *l);
+            Ok(())
+        }
+        (PartitionValue::String(s), "string") => {
+            put_long(buf, 1);
+            put_str(buf, s);
+            Ok(())
+        }
+        (PartitionValue::Binary(b), "bytes") => {
+            put_long(buf, 1);
+            put_bytes(buf, b);
+            Ok(())
+        }
+        _ => Err(LakehouseError::InvalidInput(format!(
+            "partition field '{}' (field-id {}, source-id {}) value {v:?} does not match Avro type '{}'",
+            pf.name, pf.field_id, pf.source_id, pf.avro_type
+        ))),
     }
 }
 
@@ -273,7 +326,8 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_non_primitive_r102_partition_type() {
-        let pf = vec![IcebergPartitionField {
+        // 1) Encoder explicitly refuses mismatched / unsupported partition value types instead of writing wire-corrupt Avro!
+        let bad_double = vec![IcebergPartitionField {
             source_id: 2,
             source_name: "score".into(),
             field_id: 1000,
@@ -281,14 +335,53 @@ mod tests {
             transform: PartitionTransform::Identity,
             avro_type: "double".into(),
         }];
-        let bytes = encode_partitioned_manifest_file(
+        let enc_err = try_encode_partitioned_manifest_file(
             &[(sample_entry(), vec![PartitionValue::Long(42)])],
             r#"{"type":"struct","schema-id":0,"fields":[]}"#,
             0,
             0,
-            &pf,
+            &bad_double,
+            b"data",
+        )
+        .unwrap_err();
+        assert!(enc_err.to_string().contains("does not match Avro type 'double'"), "unexpected err: {enc_err}");
+
+        let mismatched_str = vec![IcebergPartitionField {
+            source_id: 2,
+            source_name: "tenant_id".into(),
+            field_id: 1000,
+            name: "tenant_id".into(),
+            transform: PartitionTransform::Identity,
+            avro_type: "string".into(),
+        }];
+        let mismatch_err = try_encode_partitioned_manifest_file(
+            &[(sample_entry(), vec![PartitionValue::Int(7)])],
+            r#"{"type":"struct","schema-id":0,"fields":[]}"#,
+            0,
+            0,
+            &mismatched_str,
+            b"data",
+        )
+        .unwrap_err();
+        assert!(
+            mismatch_err.to_string().contains("does not match Avro type 'string'"),
+            "unexpected err: {mismatch_err}"
+        );
+
+        // 2) Decoder rejects externally produced Avro OCF manifests carrying unsupported r102 types (e.g. "double").
+        //    "string" and "double" are both 6 ASCII bytes so exact-length header substitution preserves OCF framing.
+        let mut bytes = encode_partitioned_manifest_file(
+            &[(sample_entry(), vec![PartitionValue::String("x".into())])],
+            r#"{"type":"struct","schema-id":0,"fields":[]}"#,
+            0,
+            0,
+            &mismatched_str,
             b"data",
         );
+        let needle = br#"["null","string"]"#;
+        let repl = br#"["null","double"]"#;
+        let pos = bytes.windows(needle.len()).position(|w| w == needle).expect("r102 string branch");
+        bytes[pos..pos + needle.len()].copy_from_slice(repl);
         let err = decode_partitioned_manifest_file(&bytes).unwrap_err();
         assert!(
             err.to_string().contains("unsupported partition field type 'double'"),

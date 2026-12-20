@@ -22,6 +22,7 @@ use crate::http_sync::uri_encode_component;
 use crate::lakehouse::avro_ocf::PartitionFieldSummary;
 pub use crate::lakehouse::iceberg_partition_avro::{
     decode_partitioned_manifest_file, encode_partitioned_manifest_file,
+    try_encode_partitioned_manifest_file,
 };
 use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema};
 use crate::lakehouse::iceberg_stats::encode_iceberg_decimal_unscaled;
@@ -50,16 +51,17 @@ pub fn iceberg_murmur3_32(data: &[u8]) -> i32 {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum PartitionTransform { Identity, Bucket(i32), Truncate(i32), Year, Month, Day, Hour }
+pub enum PartitionTransform { Identity, Bucket(i32), Truncate(i32), Year, Month, Day, Hour, Void }
 
 impl PartitionTransform {
     pub fn parse(raw: &str) -> Result<Self, LakehouseError> {
         let s = raw.trim().to_ascii_lowercase();
-        if s == "identity" { return Ok(Self::Identity); }
-        if s == "year" { return Ok(Self::Year); }
-        if s == "month" { return Ok(Self::Month); }
-        if s == "day" { return Ok(Self::Day); }
-        if s == "hour" { return Ok(Self::Hour); }
+        match s.as_str() {
+            "identity" => return Ok(Self::Identity), "year" => return Ok(Self::Year),
+            "month" => return Ok(Self::Month), "day" => return Ok(Self::Day),
+            "hour" => return Ok(Self::Hour), "void" => return Ok(Self::Void),
+            _ => {}
+        }
         if let Some(inner) = s.strip_prefix("bucket[").and_then(|r| r.strip_suffix(']')) {
             let n: i32 = inner.trim().parse().map_err(|_| LakehouseError::InvalidInput(format!("bad bucket transform '{raw}'")))?;
             if n <= 0 { return Err(LakehouseError::InvalidInput("bucket[N] requires N > 0".into())); }
@@ -75,20 +77,17 @@ impl PartitionTransform {
 
     pub fn as_iceberg_str(self) -> String {
         match self {
-            Self::Identity => "identity".into(),
-            Self::Bucket(n) => format!("bucket[{n}]"),
-            Self::Truncate(w) => format!("truncate[{w}]"),
-            Self::Year => "year".into(),
-            Self::Month => "month".into(),
-            Self::Day => "day".into(),
-            Self::Hour => "hour".into(),
+            Self::Identity => "identity".into(), Self::Bucket(n) => format!("bucket[{n}]"),
+            Self::Truncate(w) => format!("truncate[{w}]"), Self::Year => "year".into(),
+            Self::Month => "month".into(), Self::Day => "day".into(),
+            Self::Hour => "hour".into(), Self::Void => "void".into(),
         }
     }
 
     pub fn avro_type_for(self, src_iceberg_type: &str) -> &'static str {
         match self {
             Self::Bucket(_) | Self::Year | Self::Month | Self::Day | Self::Hour => "int",
-            Self::Identity | Self::Truncate(_) => match src_iceberg_type {
+            Self::Identity | Self::Truncate(_) | Self::Void => match src_iceberg_type {
                 "boolean" => "boolean",
                 "int" | "date" => "int",
                 "long" | "time" | "timestamp" | "timestamptz" => "long",
@@ -101,23 +100,12 @@ impl PartitionTransform {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IcebergPartitionField {
-    pub source_id: i32,
-    pub source_name: String,
-    pub field_id: i32,
-    pub name: String,
-    pub transform: PartitionTransform,
-    pub avro_type: String,
+    pub source_id: i32, pub source_name: String, pub field_id: i32,
+    pub name: String, pub transform: PartitionTransform, pub avro_type: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum PartitionValue {
-    Null,
-    Bool(bool),
-    Int(i32),
-    Long(i64),
-    String(String),
-    Binary(Vec<u8>),
-}
+pub enum PartitionValue { Null, Bool(bool), Int(i32), Long(i64), String(String), Binary(Vec<u8>) }
 
 impl PartitionValue {
     pub fn format_dir_value(&self, transform: PartitionTransform) -> String {
@@ -184,6 +172,7 @@ pub fn resolve_partition_fields(
             PartitionTransform::Month => format!("{}_month", src.name),
             PartitionTransform::Day => format!("{}_day", src.name),
             PartitionTransform::Hour => format!("{}_hour", src.name),
+            PartitionTransform::Void => format!("{}_void", src.name),
         });
         let avro_type = tf.avro_type_for(&src.field_type).to_string();
         json_fields.push(serde_json::json!({
@@ -197,8 +186,13 @@ pub fn resolve_partition_fields(
     Ok((fields, IcebergPartitionSpec { spec_id: 0, fields: json_fields }, next_pid - 1))
 }
 
-pub fn parse_partition_fields_from_spec(
-    schema: &IcebergSchema,
+pub fn parse_partition_fields_from_spec(schema: &IcebergSchema, spec: &IcebergPartitionSpec) -> Result<Vec<IcebergPartitionField>, LakehouseError> {
+    parse_partition_fields_from_spec_with_schemas(schema, &[], spec)
+}
+
+pub fn parse_partition_fields_from_spec_with_schemas(
+    active_schema: &IcebergSchema,
+    all_schemas: &[IcebergSchema],
     spec: &IcebergPartitionSpec,
 ) -> Result<Vec<IcebergPartitionField>, LakehouseError> {
     let mut out = Vec::with_capacity(spec.fields.len());
@@ -208,18 +202,21 @@ pub fn parse_partition_fields_from_spec(
         let name = v["name"].as_str().ok_or_else(|| LakehouseError::InvalidInput("bad partition name".into()))?.to_string();
         let tf_str = v["transform"].as_str().ok_or_else(|| LakehouseError::InvalidInput("bad partition transform".into()))?;
         let transform = PartitionTransform::parse(tf_str)?;
-        let src = schema.fields.iter().find(|f| f.id == source_id);
+        let src = active_schema.fields.iter().find(|f| f.id == source_id).or_else(|| {
+            all_schemas.iter().filter_map(|s| s.fields.iter().find(|f| f.id == source_id).map(|f| (s.schema_id, f)))
+                .max_by_key(|(sid, _)| *sid).map(|(_, f)| f)
+        });
         let (src_name, src_ty) = src.map_or((name.as_str(), "string"), |f| (f.name.as_str(), f.field_type.as_str()));
-        let avro_type = transform.avro_type_for(src_ty).to_string();
         out.push(IcebergPartitionField {
-            source_id, source_name: src_name.to_string(), field_id, name, transform, avro_type,
+            source_id, source_name: src_name.to_string(), field_id, name, transform,
+            avro_type: transform.avro_type_for(src_ty).to_string(),
         });
     }
     Ok(out)
 }
 
 pub fn eval_partition_value(col: &dyn Array, row: usize, tf: PartitionTransform) -> Result<PartitionValue, LakehouseError> {
-    if col.is_null(row) { return Ok(PartitionValue::Null); }
+    if tf == PartitionTransform::Void || col.is_null(row) { return Ok(PartitionValue::Null); }
     match tf {
         PartitionTransform::Identity => eval_identity(col, row),
         PartitionTransform::Bucket(n) => {
@@ -234,6 +231,7 @@ pub fn eval_partition_value(col: &dyn Array, row: usize, tf: PartitionTransform)
         }
         PartitionTransform::Day => Ok(PartitionValue::Int(extract_days(col, row)? as i32)),
         PartitionTransform::Hour => Ok(PartitionValue::Int(extract_hours(col, row)? as i32)),
+        PartitionTransform::Void => Ok(PartitionValue::Null),
     }
 }
 
@@ -316,17 +314,20 @@ pub fn format_partition_dir(vals: &[PartitionValue], fields: &[IcebergPartitionF
 
 pub(crate) type PartitionIndexGroup = (Vec<PartitionValue>, String, Vec<u32>);
 
-pub(crate) fn group_partition_indices(
-    batch: &RecordBatch,
-    fields: &[IcebergPartitionField],
-) -> Result<Vec<PartitionIndexGroup>, LakehouseError> {
-    let col_idx: Vec<usize> = fields
-        .iter()
-        .map(|f| batch.schema().index_of(&f.source_name).map_err(|_| LakehouseError::InvalidInput(format!("partition column '{}' missing", f.source_name))))
-        .collect::<Result<_, _>>()?;
+pub(crate) fn group_partition_indices(batch: &RecordBatch, fields: &[IcebergPartitionField]) -> Result<Vec<PartitionIndexGroup>, LakehouseError> {
+    let col_idx: Vec<Option<usize>> = fields.iter().map(|f| {
+        if f.transform == PartitionTransform::Void { Ok(None) } else {
+            batch.schema().index_of(&f.source_name).map(Some)
+                .map_err(|_| LakehouseError::InvalidInput(format!("partition column '{}' missing", f.source_name)))
+        }
+    }).collect::<Result<_, _>>()?;
     if fields.len() == 1 {
-        let col = batch.column(col_idx[0]).as_ref();
-        let tf = fields[0].transform;
+        let Some(c0) = col_idx[0] else {
+            if batch.num_rows() == 0 { return Ok(Vec::new()); }
+            let t = vec![PartitionValue::Null];
+            return Ok(vec![(t.clone(), format_partition_dir(&t, fields), (0..batch.num_rows() as u32).collect())]);
+        };
+        let (col, tf) = (batch.column(c0).as_ref(), fields[0].transform);
         let mut g1: BTreeMap<PartitionValue, Vec<u32>> = BTreeMap::new();
         if tf == PartitionTransform::Identity {
             if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
@@ -343,28 +344,23 @@ pub(crate) fn group_partition_indices(
     let mut groups: BTreeMap<Vec<PartitionValue>, Vec<u32>> = BTreeMap::new();
     for r in 0..batch.num_rows() {
         let mut tuple = Vec::with_capacity(fields.len());
-        for (&ci, pf) in col_idx.iter().zip(fields) { tuple.push(eval_partition_value(batch.column(ci).as_ref(), r, pf.transform)?); }
+        for (&ci, pf) in col_idx.iter().zip(fields) {
+            tuple.push(ci.map_or(Ok(PartitionValue::Null), |i| eval_partition_value(batch.column(i).as_ref(), r, pf.transform))?);
+        }
         groups.entry(tuple).or_default().push(r as u32);
     }
     Ok(groups.into_iter().map(|(t, idxs)| { let d = format_partition_dir(&t, fields); (t, d, idxs) }).collect())
 }
 
-pub fn split_batch_by_partition(
-    batch: &RecordBatch,
-    fields: &[IcebergPartitionField],
-) -> Result<Vec<(Vec<PartitionValue>, String, RecordBatch)>, LakehouseError> {
+pub fn split_batch_by_partition(batch: &RecordBatch, fields: &[IcebergPartitionField]) -> Result<Vec<(Vec<PartitionValue>, String, RecordBatch)>, LakehouseError> {
     if fields.is_empty() { return Ok(vec![(Vec::new(), String::new(), batch.clone())]); }
-    group_partition_indices(batch, fields)?
-        .into_iter()
-        .map(|(t, d, idxs)| Ok((t, d, take_record_batch(batch, &UInt32Array::from(idxs))?)))
-        .collect()
+    group_partition_indices(batch, fields)?.into_iter()
+        .map(|(t, d, idxs)| Ok((t, d, take_record_batch(batch, &UInt32Array::from(idxs))?))).collect()
 }
 
 pub fn compute_partition_summaries(tuples: &[Vec<PartitionValue>], fields: &[IcebergPartitionField]) -> Vec<PartitionFieldSummary> {
     fields.iter().enumerate().map(|(i, _)| {
-        let mut contains_null = false;
-        let mut min_v: Option<&PartitionValue> = None;
-        let mut max_v: Option<&PartitionValue> = None;
+        let (mut contains_null, mut min_v, mut max_v) = (false, None::<&PartitionValue>, None::<&PartitionValue>);
         for t in tuples {
             match t.get(i) {
                 Some(PartitionValue::Null) | None => contains_null = true,
@@ -375,8 +371,7 @@ pub fn compute_partition_summaries(tuples: &[Vec<PartitionValue>], fields: &[Ice
             }
         }
         PartitionFieldSummary {
-            contains_null,
-            contains_nan: Some(false),
+            contains_null, contains_nan: Some(false),
             lower_bound: min_v.and_then(PartitionValue::to_bound_bytes),
             upper_bound: max_v.and_then(PartitionValue::to_bound_bytes),
         }
@@ -447,5 +442,47 @@ mod tests {
         assert_eq!(dec.len(), 1);
         assert_eq!(dec[0].0, entry);
         assert_eq!(dec[0].1, vec![PartitionValue::String("us".into())]);
+    }
+
+    #[test]
+    fn void_transform_evaluates_to_null_and_resolves_historical_schemas_newest_first() {
+        use crate::lakehouse::iceberg_model::IcebergField;
+
+        assert_eq!(PartitionTransform::parse("void").unwrap(), PartitionTransform::Void);
+        assert_eq!(PartitionTransform::Void.as_iceberg_str(), "void");
+        let ints = Int32Array::from(vec![7, 9]);
+        assert_eq!(eval_partition_value(&ints, 0, PartitionTransform::Void).unwrap(), PartitionValue::Null);
+
+        let s0 = IcebergSchema {
+            schema_type: "struct".into(), schema_id: 0,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: "long".into() },
+                IcebergField { id: 2, name: "tenant_id".into(), required: false, field_type: "int".into() },
+                IcebergField { id: 3, name: "region".into(), required: false, field_type: "string".into() },
+            ],
+        };
+        let s1 = IcebergSchema {
+            schema_type: "struct".into(), schema_id: 1,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: "long".into() },
+                IcebergField { id: 2, name: "tenant_id".into(), required: false, field_type: "long".into() },
+                IcebergField { id: 3, name: "region".into(), required: false, field_type: "string".into() },
+            ],
+        };
+        let s2 = IcebergSchema {
+            schema_type: "struct".into(), schema_id: 2,
+            fields: vec![
+                IcebergField { id: 1, name: "id".into(), required: true, field_type: "long".into() },
+                IcebergField { id: 3, name: "region".into(), required: false, field_type: "string".into() },
+            ],
+        };
+        let spec = IcebergPartitionSpec {
+            spec_id: 0,
+            fields: vec![serde_json::json!({"source-id": 2, "field-id": 1000, "name": "tenant_id", "transform": "identity"})],
+        };
+        // Passing s0 and s1 (out of order) must pick newest schema_id=1 ("long") over schema_id=0 ("int")!
+        let pfs = parse_partition_fields_from_spec_with_schemas(&s2, &[s1, s0], &spec).unwrap();
+        assert_eq!(pfs[0].avro_type, "long");
+        assert_eq!(pfs[0].source_name, "tenant_id");
     }
 }

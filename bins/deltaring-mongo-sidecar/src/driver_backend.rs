@@ -323,7 +323,7 @@ impl MongoCollectionBackend for OfficialMongoBackend {
     }
 
     fn ack_resume_cursor(&mut self, cursor: &OpaqueCursor) -> Result<(), ConnectorError> {
-        if !cursor.raw_bytes().is_empty() {
+        if self.cs_last_resume_token.is_none() && !cursor.raw_bytes().is_empty() {
             self.cs_last_resume_token = Some(cursor.raw_bytes().to_vec());
         }
         Ok(())
@@ -375,5 +375,76 @@ impl MongoCollectionBackend for OfficialMongoBackend {
             .map_err(|_| ConnectorError::Transport("MongoDB ledger commit timed out".into()))?
             .map_err(|e| self.scrub_err("MongoDB ledger commit failed", e))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use mongodb::options::{ClientOptions, ServerAddress};
+
+    use super::*;
+    use crate::config::SidecarTlsEnv;
+
+    fn offline_backend() -> OfficialMongoBackend {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let opts = ClientOptions::builder()
+            .hosts(vec![ServerAddress::Tcp { host: "127.0.0.1".into(), port: Some(27017) }])
+            .direct_connection(Some(true))
+            .build();
+        let client = {
+            let _enter = rt.enter();
+            Client::with_options(opts).unwrap()
+        };
+        let cfg = SidecarMongoConfig {
+            host: "127.0.0.1".into(),
+            port: 27017,
+            database: "testdb".into(),
+            username: None,
+            password: None,
+            auth_source: "admin".into(),
+            connect_timeout: Duration::from_secs(1),
+            io_timeout: Duration::from_secs(1),
+            change_stream_max_await_ms: 100,
+            schema_mode: MongoSchemaMode::default(),
+            full_document_update_lookup: true,
+            tls: SidecarTlsEnv::default(),
+        };
+        OfficialMongoBackend {
+            cs_stream: None,
+            client,
+            rt,
+            cfg,
+            _pem_guard: TempPemGuard::default(),
+            replica_set_name: Some("rs0".into()),
+            is_writable_primary: true,
+            max_bson_object_size: DEFAULT_MAX_BSON_OBJECT_SIZE,
+            cs_last_resume_token: None,
+            cs_seek_after: None,
+            cs_start_after_invalidate: false,
+            cs_event_seq: 0,
+        }
+    }
+
+    #[test]
+    fn r3_p1_8b_ack_resume_cursor_seeds_when_none_and_never_regresses_live_token() {
+        let mut backend = offline_backend();
+        let empty = OpaqueCursor::opaque_token(Vec::new());
+        let c1 = OpaqueCursor::opaque_token(b"resume_tok_1".to_vec());
+        let c2 = OpaqueCursor::opaque_token(b"resume_tok_2".to_vec());
+
+        backend.ack_resume_cursor(&empty).unwrap();
+        assert_eq!(backend.cs_last_resume_token, None, "empty cursor must not seed token");
+
+        backend.ack_resume_cursor(&c1).unwrap();
+        assert_eq!(backend.cs_last_resume_token.as_deref(), Some(b"resume_tok_1".as_slice()));
+
+        // Advance live Change Stream frontier to c2, then receive lagging ack(c1):
+        backend.cs_last_resume_token = Some(c2.raw_bytes().to_vec());
+        backend.ack_resume_cursor(&c1).unwrap();
+        assert_eq!(
+            backend.cs_last_resume_token.as_deref(),
+            Some(b"resume_tok_2".as_slice()),
+            "ack_resume_cursor MUST NOT regress live cs_last_resume_token"
+        );
     }
 }

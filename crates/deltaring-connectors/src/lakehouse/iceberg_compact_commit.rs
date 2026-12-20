@@ -16,7 +16,7 @@ use crate::lakehouse::iceberg_model::{
     IcebergSnapshotRef, TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
 use crate::lakehouse::iceberg_partition::{
-    compute_partition_summaries, encode_partitioned_manifest_file, IcebergPartitionField,
+    compute_partition_summaries, try_encode_partitioned_manifest_file, IcebergPartitionField,
     PartitionValue,
 };
 use crate::lakehouse::storage::SyncObjectBackend;
@@ -93,9 +93,9 @@ pub(crate) fn write_compaction_manifests_and_metadata(
         }
         let tuples: Vec<Vec<PartitionValue>> = entries.iter().map(|(_, p)| p.clone()).collect();
         let min_seq = entries.iter().filter_map(|(e, _)| e.sequence_number).min().unwrap_or(inp.new_seq);
-        let mf_avro = encode_partitioned_manifest_file(
+        let mf_avro = try_encode_partitioned_manifest_file(
             &entries, inp.active_schema_json, inp.meta.current_schema_id, spec_id, pfields, b"data",
-        );
+        )?;
         let mf_hash = hash_commit_artifact(b"mf-c:", &inp.meta.table_uuid, inp.new_seq, snap_id, &mf_avro);
         let mf_rel = format!("metadata/{mf_hash:016x}-mc{m_idx}.avro");
         backend.put(&mf_rel, &mf_avro)?;
@@ -141,9 +141,9 @@ pub(crate) fn write_compaction_manifests_and_metadata(
             let del_entries: Vec<(ManifestEntryRecord, Vec<PartitionValue>)> =
                 items.into_iter().map(|(e, p, _)| (e, p)).collect();
             let tuples: Vec<Vec<PartitionValue>> = del_entries.iter().map(|(_, p)| p.clone()).collect();
-            let dmf_avro = encode_partitioned_manifest_file(
+            let dmf_avro = try_encode_partitioned_manifest_file(
                 &del_entries, inp.active_schema_json, inp.meta.current_schema_id, spec_id, pfields, b"deletes",
-            );
+            )?;
             let tag: &[u8] = if is_global { b"dmf-cg:" } else { b"dmf-c:" };
             let dmf_hash = hash_commit_artifact(tag, &inp.meta.table_uuid, inp.new_seq, snap_id, &dmf_avro);
             let dmf_rel = format!("metadata/{dmf_hash:016x}-dmc{d_idx}.avro");

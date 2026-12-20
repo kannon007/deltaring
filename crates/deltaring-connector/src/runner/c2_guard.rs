@@ -140,6 +140,7 @@ pub(crate) fn quarantine_table_in_checkpoint<C: SyncCheckpointStore>(
         .get(&tbl_key)
         .and_then(|p| p.committed_cursor.clone());
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);
+    ckpt.state.inflight_fence_owners.remove(&tbl_key);
     ckpt.state.table_progress.insert(
         tbl_key,
         TableSyncProgress {
@@ -207,21 +208,47 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
     }
 
-    /// Loads saved per-leg progress for a routed 2-table join, falling back to legacy shared
-    /// `sink_key` progress only when neither source leg has an independent entry yet.
+    /// Loads saved per-leg progress for a routed 2-table join, materializing legacy shared
+    /// `sink_key` progress onto both `left_id` and `right_id` (and removing distinct `sink_key`)
+    /// so committing one leg never drops the sibling leg's `committed_cursor` across restarts.
     pub(crate) fn routed_join_saved_leg_progress(
-        &self,
+        &mut self,
         left_id: &TableId,
         right_id: &TableId,
         sink_key: &str,
     ) -> (Option<TableSyncProgress>, Option<TableSyncProgress>) {
-        let left_p = self.ckpt.state.table_progress.get(&left_id.canonical_key()).cloned();
-        let right_p = self.ckpt.state.table_progress.get(&right_id.canonical_key()).cloned();
+        let left_key = left_id.canonical_key();
+        let right_key = right_id.canonical_key();
+        let left_p = self.ckpt.state.table_progress.get(&left_key).cloned();
+        let right_p = self.ckpt.state.table_progress.get(&right_key).cloned();
         if left_p.is_none() && right_p.is_none() {
-            let legacy = self.ckpt.state.table_progress.get(sink_key).cloned();
-            return (legacy.clone(), legacy);
+            if let Some(legacy) = self.ckpt.state.table_progress.get(sink_key).cloned() {
+                if sink_key != left_key && sink_key != right_key {
+                    self.ckpt.state.table_progress.remove(sink_key);
+                }
+                self.ckpt.state.table_progress.insert(left_key, legacy.clone());
+                self.ckpt.state.table_progress.insert(right_key, legacy.clone());
+                return (Some(legacy.clone()), Some(legacy));
+            }
         }
         (left_p, right_p)
+    }
+
+    /// Returns `true` if `source_table`'s shared sink currently holds a pending non-2PC
+    /// `InFlightEpochFence` owned by a different sibling source table.
+    pub(crate) fn is_blocked_by_sibling_fence(&self, source_table: &TableId) -> bool {
+        let Some(sink_id) = self.sink_table_id_for_source(source_table) else {
+            return false;
+        };
+        let Some(fence) = self.ckpt.inflight_fence_for(sink_id) else {
+            return false;
+        };
+        let next_ep = self.ckpt.next_table_epoch(&sink_id.canonical_key());
+        fence.epoch_id == next_ep
+            && self
+                .ckpt
+                .inflight_fence_owner(sink_id)
+                .is_some_and(|owner| owner != source_table)
     }
 
     /// Returns `true` if `source_table` (direct OR routed join) has a persisted Window-2 2PC token.

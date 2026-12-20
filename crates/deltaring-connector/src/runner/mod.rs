@@ -75,7 +75,8 @@ pub use epoch_writer::plan_sink_table_schema;
 pub use fingerprint_io::{
     accumulate_batch_column_checksums, decode_fingerprint_file, decode_key_delta,
     encode_fingerprint_file, encode_key_delta, fingerprint_delta_path, fingerprint_file_path,
-    fingerprint_staged_path, reconcile_staged_fingerprint_file, LoadedFingerprintFile,
+    fingerprint_staged_path, read_fingerprint_file_readonly, reconcile_staged_fingerprint_file,
+    LoadedFingerprintFile,
     TableFingerprintSession, FP_MAGIC,
 };
 pub use job_runner::{JobConnectorHost, JobRunner};

@@ -104,9 +104,18 @@ impl<C: SyncCheckpointStore> SyncCheckpointStore for TableScopedMutexCheckpointS
         match ckpt.state.inflight_epoch_fences.get(&self.tbl_key) {
             Some(f) => {
                 merged.state.inflight_epoch_fences.insert(self.tbl_key.clone(), f.clone());
+                match ckpt.state.inflight_fence_owners.get(&self.tbl_key) {
+                    Some(owner) => {
+                        merged.state.inflight_fence_owners.insert(self.tbl_key.clone(), owner.clone());
+                    }
+                    None => {
+                        merged.state.inflight_fence_owners.remove(&self.tbl_key);
+                    }
+                }
             }
             None => {
                 merged.state.inflight_epoch_fences.remove(&self.tbl_key);
+                merged.state.inflight_fence_owners.remove(&self.tbl_key);
             }
         }
         merged.state.pending_sink_tokens.retain(|p| p.table != self.target_table);

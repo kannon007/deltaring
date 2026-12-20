@@ -18,7 +18,8 @@ use crate::runner::c2_guard::{
 use crate::runner::checkpoint_store::{SyncCheckpointStore, SyncIronLedger};
 use crate::runner::coercion::align_batch_to_sink_spec;
 use crate::runner::fingerprint_io::{
-    accumulate_batch_column_checksums, reconcile_staged_fingerprint_file,
+    accumulate_batch_column_checksums, read_fingerprint_file_readonly,
+    reconcile_staged_fingerprint_file,
 };
 use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
@@ -209,13 +210,15 @@ pub fn run_job_reconcile(
     let ckpt_opt = ckpt_store.load()?;
     let iron_ledger = ckpt_opt.as_ref().map(|c| c.iron_ledger.clone()).unwrap_or_default();
 
-    let key_store: Option<Arc<dyn StateStore>> = if spec.state.checkpoint_dir.join("fjall").exists() {
-        FjallStateStore::open(spec.state.checkpoint_dir.join("fjall"), 8 * 1024 * 1024)
-            .ok()
-            .map(|s| Arc::new(s) as Arc<dyn StateStore>)
-    } else {
-        None
-    };
+    let key_store: Option<Arc<dyn StateStore>> =
+        if opts.repair && spec.state.checkpoint_dir.join("fjall").exists() {
+            Some(Arc::new(FjallStateStore::open(
+                spec.state.checkpoint_dir.join("fjall"),
+                8 * 1024 * 1024,
+            )?) as Arc<dyn StateStore>)
+        } else {
+            None
+        };
 
     let mut source = host.open_batch_source(&spec.source, pipeline_id)?;
     let mut matched = discover_matched_tables(&mut *source, &spec.tables)?;
@@ -268,10 +271,12 @@ pub fn run_job_reconcile(
         let expected_table_epoch =
             ckpt_opt.as_ref().and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
         let ckpt_fp = if opts.mode != ReconcileMode::Live && expected_table_epoch > 0 {
-            reconcile_staged_fingerprint_file(
-                &spec.state.checkpoint_dir, ord, expected_table_epoch, key_store.as_deref(),
-            )?
-            .filter(|f| f.table_epoch == expected_table_epoch && f.vnode_count == vnode_count)
+            let loaded = if opts.repair {
+                reconcile_staged_fingerprint_file(&spec.state.checkpoint_dir, ord, expected_table_epoch, key_store.as_deref())?
+            } else {
+                read_fingerprint_file_readonly(&spec.state.checkpoint_dir, ord, expected_table_epoch)?
+            };
+            loaded.filter(|f| f.table_epoch == expected_table_epoch && f.vnode_count == vnode_count)
         } else {
             None
         };

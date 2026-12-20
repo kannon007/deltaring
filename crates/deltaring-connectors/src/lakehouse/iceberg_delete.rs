@@ -36,6 +36,7 @@ use crate::lakehouse::iceberg_meta::{
 use crate::lakehouse::iceberg_model::default_sort_orders;
 pub use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, iceberg_type_to_arrow};
 use crate::lakehouse::iceberg_parquet_scan::sanitize_upserts_against_deletes;
+use crate::lakehouse::iceberg_partition::PartitionTransform;
 use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
 
 pub struct IcebergEqualityCommitRequest<'a> {
@@ -222,7 +223,7 @@ pub(crate) fn prepare_iceberg_equality_commit(
     let current_schema_json = serde_json::to_string(active_ice)?;
     let mut part_plan = resolve_table_partition_plan(prev, active_ice, init_partition_specs)?;
     let del_can_partition = !part_plan.part_fields.is_empty()
-        && part_plan.part_fields.iter().all(|pf| eq_ids.contains(&pf.source_id));
+        && part_plan.part_fields.iter().all(|pf| pf.transform == PartitionTransform::Void || eq_ids.contains(&pf.source_id));
     let del_part_fields = if del_can_partition { part_plan.part_fields.as_slice() } else { &[] };
 
     let data_prefix = format!("epoch_{:020}_v{next_version}", req.epoch_id);
@@ -274,7 +275,7 @@ pub(crate) fn prepare_iceberg_equality_commit(
         let (files, mf_rel, mf_avro, mle, bytes_sz) = build_manifest_for_parts(
             data_parts, trimmed_loc, &table_uuid, snapshot_id, sequence_number, &current_schema_json,
             current_schema_id, part_plan.default_spec_id, &part_plan.part_fields, 0, None,
-        );
+        )?;
         active_manifests.push(mle);
         data_files = files;
         data_manifest = Some((mf_rel, mf_avro));
@@ -291,7 +292,7 @@ pub(crate) fn prepare_iceberg_equality_commit(
         let (files, mf_rel, mf_avro, mle, bytes_sz) = build_manifest_for_parts(
             del_parts, trimmed_loc, &table_uuid, snapshot_id, sequence_number, &current_schema_json,
             current_schema_id, del_spec_id, del_fields, 2, Some(&eq_ids),
-        );
+        )?;
         active_manifests.push(mle);
         delete_files = files;
         delete_manifest = Some((mf_rel, mf_avro));

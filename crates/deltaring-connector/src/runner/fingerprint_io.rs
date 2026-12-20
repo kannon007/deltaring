@@ -123,8 +123,7 @@ pub fn decode_key_delta(bytes: &[u8]) -> Result<StagedKeyDelta, ConnectorError> 
         return Err(ConnectorError::Protocol("truncated staged.delta".into()));
     }
     let count = u32::from_le_bytes(bytes[0..4].try_into().expect("4B")) as usize;
-    let mut pos = 4usize;
-    let mut out = Vec::with_capacity(count.min(65_536));
+    let (mut pos, mut out) = (4usize, Vec::with_capacity(count.min(65_536)));
     for _ in 0..count {
         if pos + 6 > bytes.len() {
             return Err(ConnectorError::Protocol("truncated staged.delta entry".into()));
@@ -136,24 +135,41 @@ pub fn decode_key_delta(bytes: &[u8]) -> Result<StagedKeyDelta, ConnectorError> 
             return Err(ConnectorError::Protocol("truncated staged.delta key".into()));
         }
         let pk = bytes[pos..pos + klen].to_vec();
-        pos += klen;
-        let tag = bytes[pos];
-        pos += 1;
+        let tag = bytes[pos + klen];
+        pos += klen + 1;
         let val = match tag {
             0 => None,
-            1 => {
-                if pos + 8 > bytes.len() {
-                    return Err(ConnectorError::Protocol("truncated staged.delta hash".into()));
-                }
+            1 if pos + 8 <= bytes.len() => {
                 let h = u64::from_le_bytes(bytes[pos..pos + 8].try_into().expect("8B"));
                 pos += 8;
                 Some(h)
             }
+            1 => return Err(ConnectorError::Protocol("truncated staged.delta hash".into())),
             _ => return Err(ConnectorError::Protocol("invalid staged.delta tag".into())),
         };
         out.push((vnode, pk, val));
     }
     Ok(out)
+}
+
+/// Read-only fingerprint loader for non-repair `reconcile`: NEVER renames, unlinks, or opens Fjall.
+pub fn read_fingerprint_file_readonly(
+    ckpt_dir: &Path,
+    table_ord: u32,
+    expected_table_epoch: u64,
+) -> Result<Option<LoadedFingerprintFile>, ConnectorError> {
+    if let Ok(raw) = fs::read(fingerprint_staged_path(ckpt_dir, table_ord)) {
+        if let Ok(staged) = decode_fingerprint_file(&raw) {
+            if staged.table_epoch == expected_table_epoch {
+                return Ok(Some(staged));
+            }
+        }
+    }
+    match fs::read(fingerprint_file_path(ckpt_dir, table_ord)) {
+        Ok(bytes) => Ok(Some(decode_fingerprint_file(&bytes)?)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConnectorError::Io(e)),
+    }
 }
 
 /// Reconciles any crash-interrupted `.staged.bin` / `.staged.delta` against `expected_table_epoch`
@@ -173,11 +189,14 @@ pub fn reconcile_staged_fingerprint_file(
         match decode_fingerprint_file(&raw) {
             Ok(staged) if staged.table_epoch == expected_table_epoch => {
                 if delta_p.exists() {
-                    if let Some(store) = key_store {
-                        let dbytes = fs::read(&delta_p)?;
-                        let delta = decode_key_delta(&dbytes)?;
-                        apply_delta_to_store(store, table_ord, &delta)?;
-                    }
+                    let Some(store) = key_store else {
+                        return Err(ConnectorError::PreflightRejected(format!(
+                            "cannot promote staged key-tracked fingerprint t{table_ord} at epoch {expected_table_epoch} without open Fjall key_store"
+                        )));
+                    };
+                    let dbytes = fs::read(&delta_p)?;
+                    let delta = decode_key_delta(&dbytes)?;
+                    apply_delta_to_store(store, table_ord, &delta)?;
                     let _ = fs::remove_file(&delta_p);
                 }
                 fs::rename(&staged_p, &live_p)?;
@@ -195,9 +214,7 @@ pub fn reconcile_staged_fingerprint_file(
     if !live_p.exists() {
         return Ok(None);
     }
-    let bytes = fs::read(&live_p)?;
-    let loaded = decode_fingerprint_file(&bytes)?;
-    Ok(Some(loaded))
+    Ok(Some(decode_fingerprint_file(&fs::read(&live_p)?)?))
 }
 
 fn apply_delta_to_store(
@@ -315,32 +332,23 @@ impl TableFingerprintSession {
 
 /// Accumulates exact `1e6` fixed-point `z_weight`-signed checksums (lossless on `Decimal128` & ints).
 pub fn accumulate_batch_column_checksums(
-    sums: &mut BTreeMap<String, i128>,
-    target_cols: &[String],
-    qbatch: &DeltaBatch,
+    sums: &mut BTreeMap<String, i128>, target_cols: &[String], qbatch: &DeltaBatch,
 ) {
     let rb = &qbatch.payload;
-    if rb.num_rows() == 0 {
-        return;
-    }
+    if rb.num_rows() == 0 { return; }
     let schema = rb.schema();
     for (ci, field) in schema.fields().iter().enumerate() {
-        if !target_cols.is_empty() && !target_cols.iter().any(|c| c.eq_ignore_ascii_case(field.name())) {
-            continue;
-        }
-        if !is_checksum_numeric_type(field.data_type()) {
+        if (!target_cols.is_empty() && !target_cols.iter().any(|c| c.eq_ignore_ascii_case(field.name())))
+            || !is_checksum_numeric_type(field.data_type())
+        {
             continue;
         }
         let col = rb.column(ci);
         let entry = sums.entry(field.name().to_ascii_lowercase()).or_insert(0);
         for r in 0..rb.num_rows() {
-            if !qbatch.is_row_valid(r) || col.is_null(r) {
-                continue;
-            }
+            if !qbatch.is_row_valid(r) || col.is_null(r) { continue; }
             let w = i128::from(qbatch.z_weight(r));
-            if w == 0 {
-                continue;
-            }
+            if w == 0 { continue; }
             if let Some(scaled) = numeric_cell_scaled_1e6(col.as_ref(), r) {
                 *entry = entry.wrapping_add(scaled.wrapping_mul(w));
             }

@@ -92,7 +92,8 @@ impl ElasticsearchSource {
     pub fn client(&self) -> &SearchHttpClient { &self.client }
 
     fn tiebreaker_pk(&self) -> Option<String> {
-        self.pk_columns.iter().find(|c| c.as_str() != "_id").cloned()
+        (self.pk_columns.len() == 1 && self.pk_columns[0] != "_id")
+            .then(|| self.pk_columns[0].clone())
     }
 
     fn resolve_schema(&mut self) -> Result<SchemaRef, ConnectorError> {

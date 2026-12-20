@@ -77,6 +77,7 @@ pub(crate) fn sync_repaired_table_fingerprints(
     let tbl_key = target_tbl.canonical_key();
     let fp_path = fingerprint_file_path(&spec.state.checkpoint_dir, table_ord);
 
+    let mut fp_updated = false;
     if let Some(&cur_ep) = ck.table_epochs.get(&tbl_key) {
         if spec.reconcile.key_tracked_fingerprints {
             if let (true, Some(store)) = (prior_fp_aligned, key_store) {
@@ -89,6 +90,7 @@ pub(crate) fn sync_repaired_table_fingerprints(
                 )?;
                 let encoded = encode_fingerprint_file(cur_ep, post_src_buckets)?;
                 write_file_atomic(&fp_path, &encoded)?;
+                fp_updated = true;
             } else {
                 // Avoid leaving a repaired t{ord}.bin backed by stale/missing Fjall PK hashes.
                 clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);
@@ -99,6 +101,7 @@ pub(crate) fn sync_repaired_table_fingerprints(
         } else if vnode_count == spec.reconcile.vnode_buckets {
             let encoded = encode_fingerprint_file(cur_ep, post_src_buckets)?;
             write_file_atomic(&fp_path, &encoded)?;
+            fp_updated = true;
         } else {
             clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);
             if let Some(store) = key_store {
@@ -106,8 +109,24 @@ pub(crate) fn sync_repaired_table_fingerprints(
             }
         }
     }
-    if !post_src_checksums.is_empty() {
+    if fp_updated && !post_src_checksums.is_empty() {
         ck.table_numeric_checksums.insert(tbl_key, post_src_checksums.clone());
+        ckpt_store.save(&ck)?;
+    } else if ck.table_numeric_checksums.remove(&tbl_key).is_some() {
+        ckpt_store.save(&ck)?;
+    }
+    Ok(())
+}
+
+/// Removes stale persisted `table_numeric_checksums` for `target_tbl` from `sync_manifest.json`.
+pub(crate) fn clear_table_numeric_checksums(
+    ckpt_store: &mut FsSyncCheckpointStore,
+    target_tbl: &TableId,
+) -> Result<(), ConnectorError> {
+    let Some(mut ck) = ckpt_store.load()? else {
+        return Ok(());
+    };
+    if ck.table_numeric_checksums.remove(&target_tbl.canonical_key()).is_some() {
         ckpt_store.save(&ck)?;
     }
     Ok(())

@@ -113,8 +113,10 @@ pub fn run_shadow_diff(
 
     let mut base_spec = baseline.clone();
     base_spec.state.checkpoint_dir = fork.baseline_dir.path().to_path_buf();
+    base_spec.state.checkpoint_mirror = None;
     let mut cand_spec = candidate.clone();
     cand_spec.state.checkpoint_dir = fork.candidate_dir.path().to_path_buf();
+    cand_spec.state.checkpoint_mirror = None;
 
     let mut base_arm = prepare_arm(&base_spec, baseline_host, &source_spec, &target_tbl, table_ord, base_table_epoch, fork.base_watermark_ts, &base_baselines, false)?;
     let mut cand_arm = prepare_arm(&cand_spec, candidate_host, &source_spec, &target_tbl, table_ord, base_table_epoch, fork.base_watermark_ts, &cand_baselines, opts.allow_cold_candidate)?;
@@ -155,6 +157,7 @@ fn prepare_arm(
                 let fresh = ScopedTempDir::new("shadow_diff_cold_cand");
                 let mut cold_spec = spec.clone();
                 cold_spec.state.checkpoint_dir = fresh.path().to_path_buf();
+                cold_spec.state.checkpoint_mirror = None;
                 stage = host.build_table_transform(&cold_spec, source_spec, table_ord)?;
                 cold_started = true;
                 eff_base_epoch = 0;

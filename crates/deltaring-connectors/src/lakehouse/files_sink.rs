@@ -15,9 +15,10 @@ use std::sync::{Arc, Mutex};
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    CommitGuarantee, ConnectorError, FilesCompressionSpec, FilesFormatSpec, FilesSinkConfig,
-    PreparedToken, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId,
-    TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
+    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, FilesCompressionSpec,
+    FilesFormatSpec, FilesSinkConfig, PreparedToken, SinkCapabilities, SinkReceipt,
+    SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink,
+    WriteMode,
 };
 use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
@@ -197,7 +198,13 @@ impl SinkSchemaAdmin for ObjectStoreFilesSink {
         Ok(self.schema.as_ref().map(|s| TableSpec::new(table.clone(), Arc::clone(s), Vec::new())))
     }
     fn apply_plan(&mut self, _: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError> {
-        if let TableSchemaPlan::CreateTable { schema, .. } = plan { self.schema = Some(Arc::clone(schema)); }
+        match plan {
+            TableSchemaPlan::NoOp => {}
+            TableSchemaPlan::CreateTable { schema, .. } => self.schema = Some(Arc::clone(schema)),
+            TableSchemaPlan::Evolve(actions) => {
+                self.schema = Some(apply_evolutions_to_schema(self.schema.as_deref(), actions));
+            }
+        }
         Ok(())
     }
 }
@@ -284,5 +291,102 @@ impl TransactionalTableSink for ObjectStoreFilesSink {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use arrow_array::{Int32Array, Int64Array, StringArray, StringViewArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use bytes::Bytes;
+    use deltaring_connector::{
+        align_batch_to_sink_spec, align_sink_table_schema, SourceCapabilities, SyncRunnerConfig,
+    };
+    use deltaring_core::{DeltaBatch, FrameEnvelope};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    use crate::lakehouse::storage::LocalFsBackend;
+
+    #[test]
+    fn apply_plan_evolve_updates_schema_for_added_and_widened_columns() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let dir = std::env::temp_dir().join(format!("deltaring_files_evolve_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let tid = TableId::new("public", "orders");
+        let mut sink = ObjectStoreFilesSink::new(
+            Arc::clone(&backend),
+            ObjectStoreFilesSinkConfig {
+                table_id: tid.clone(), prefix: "orders".into(), format: FilesFormatSpec::Parquet,
+                partition_by: Vec::new(), max_rows_per_file: 1000, max_bytes_per_file: 1024 * 1024,
+                delimiter: b',', write_header: true, null_literal: None, pipeline_id: 1,
+            },
+        );
+
+        let schema_v1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("amount", DataType::Int32, true),
+        ]));
+        let spec_v1 = TableSpec::new(tid.clone(), Arc::clone(&schema_v1), vec!["id".into()]);
+        let cfg = SyncRunnerConfig::default();
+        let (aligned_v1, changed_v1) = align_sink_table_schema(SourceCapabilities::default(), &spec_v1, &mut sink, &cfg).unwrap();
+        assert!(changed_v1);
+        assert_eq!(aligned_v1.schema.fields().len(), 2);
+
+        // Online DDL: widen `amount` Int32 -> Int64 and ADD COLUMN `extra` Utf8View
+        let schema_v2 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("amount", DataType::Int64, true),
+            Field::new("extra", DataType::Utf8View, true),
+        ]));
+        let spec_v2 = TableSpec::new(tid.clone(), Arc::clone(&schema_v2), vec!["id".into()]);
+        let (aligned_v2, changed_v2) = align_sink_table_schema(SourceCapabilities::default(), &spec_v2, &mut sink, &cfg).unwrap();
+        assert!(changed_v2, "TableSchemaPlan::Evolve must update ObjectStoreFilesSink schema");
+        assert_eq!(aligned_v2.schema.fields().len(), 3);
+        assert_eq!(aligned_v2.schema.field_with_name("amount").unwrap().data_type(), &DataType::Int64);
+        assert_eq!(aligned_v2.schema.field_with_name("extra").unwrap().data_type(), &DataType::Utf8View);
+
+        // Second alignment with same schema must now be a NoOp!
+        let (_, changed_again) = align_sink_table_schema(SourceCapabilities::default(), &spec_v2, &mut sink, &cfg).unwrap();
+        assert!(!changed_again, "evolved schema must persist so repeated align is a NoOp");
+
+        // Align and commit a batch containing widened i64 > i32::MAX and the newly added `extra` column!
+        let big_amt = i64::from(i32::MAX) + 500;
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema_v2),
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![Some(big_amt)])),
+                Arc::new(StringViewArray::from(vec![Some("note_v2")])),
+            ],
+        ).unwrap();
+        let db = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 2, 1), rb, None, None).unwrap();
+        let (aligned_db, _) = align_batch_to_sink_spec(&db, &aligned_v2, None, false).unwrap();
+        assert_eq!(aligned_db.dlq_count(), 0, "widened Int64 must NOT be routed to DLQ");
+
+        sink.begin_epoch("e1", 1, WriteMode::Append).unwrap();
+        sink.write_op(SinkWriteOp::Append(&aligned_db.payload)).unwrap();
+        let tok = sink.prepare_epoch("e1", 1).unwrap();
+        let receipt = sink.commit_epoch(&tok).unwrap();
+        assert_eq!(receipt.physical_rows_written, 1);
+
+        let key = &sink.last_written_keys()[0];
+        let pq_bytes = Bytes::from(backend.get(key).unwrap());
+        let mut reader = ParquetRecordBatchReaderBuilder::try_new(pq_bytes).unwrap().build().unwrap();
+        let out = reader.next().unwrap().unwrap();
+        assert_eq!(out.num_columns(), 3);
+        assert_eq!(out.column_by_name("amount").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0), big_amt);
+        let extra_col = out.column_by_name("extra").unwrap();
+        let extra_val = extra_col
+            .as_any()
+            .downcast_ref::<StringViewArray>()
+            .map(|a| a.value(0))
+            .or_else(|| extra_col.as_any().downcast_ref::<StringArray>().map(|a| a.value(0)))
+            .expect("extra string column");
+        assert_eq!(extra_val, "note_v2");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

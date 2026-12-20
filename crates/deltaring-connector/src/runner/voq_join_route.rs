@@ -127,6 +127,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self.voq.register_table(source_spec.id.clone(), saved_cur.clone());
         self.voq.restore_quarantined(&source_spec.id, reason.clone())?;
         self.ckpt.state.inflight_epoch_fences.remove(&sink_key);
+        self.ckpt.state.inflight_fence_owners.remove(&sink_key);
         self.ckpt.state.table_progress.insert(
             sink_key,
             TableSyncProgress {
@@ -322,6 +323,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         override_mode: Option<WriteMode>,
         explicit_cursor: Option<OpaqueCursor>,
     ) -> Result<Vec<RecordBatch>, ConnectorError> {
+        if self.is_blocked_by_sibling_fence(source_table) {
+            return Err(ConnectorError::Transport(format!(
+                "routed join sink '{}' has a pending inflight epoch fence owned by sibling source table",
+                target_sink_id.qualified_name()
+            )));
+        }
         let last_cur = explicit_cursor.or_else(|| drained.last().map(|(c, _)| c.clone()));
         let batches: Vec<_> = drained.into_iter().map(|(_, b)| b).collect();
         let Some(slot) = self.routed_sinks.get_mut(target_sink_id) else {

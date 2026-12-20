@@ -4,8 +4,11 @@
 
 pub mod avro_ocf;
 pub mod checkpoint_fs_obj;
+pub mod doctor;
+pub mod files_hive;
 pub mod files_sink;
 pub mod files_source;
+pub mod files_writer;
 pub mod iceberg_backend;
 pub mod iceberg_backend_sink;
 mod iceberg_backend_stage;
@@ -21,9 +24,11 @@ mod iceberg_parquet_scan;
 pub mod iceberg_partition;
 pub mod iceberg_partition_avro;
 pub mod iceberg_rest;
+pub mod iceberg_rest_auth;
 pub mod iceberg_rest_client;
 pub mod iceberg_stats;
 pub mod iceberg_stream_writer;
+pub mod s3_auth;
 pub mod s3_sigv4;
 pub mod s3_sync;
 pub mod storage;
@@ -68,9 +73,11 @@ pub use iceberg_rest::{
     IcebergRestClient, IcebergRestClientConfig, IcebergRestSink, IcebergRestSource,
     RestCatalogConfigResponse, RestLoadTableResponse,
 };
+pub use iceberg_rest_auth::RestAuthProvider;
 pub use iceberg_stats::{
     encode_iceberg_decimal_unscaled, extract_iceberg_file_stats, normalize_batch_for_iceberg,
     normalize_schema_for_iceberg, IcebergFileStats,
 };
+pub use s3_auth::{AwsCredentials, S3CredProvider};
 pub use s3_sync::{sign_s3_v4, S3SyncBackend, S3SyncConfig, SigV4Headers};
 pub use storage::{LocalFsBackend, ObjectMetaInfo, SyncObjectBackend};

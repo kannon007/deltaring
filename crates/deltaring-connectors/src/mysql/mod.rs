@@ -10,7 +10,9 @@ pub mod binlog_row;
 pub mod binlog_sql;
 pub mod binlog_stream;
 mod binlog_xa;
+pub mod doctor_cloud;
 pub mod fast_snapshot;
+pub mod flavor;
 pub mod gtid;
 mod json_bin;
 mod rsa_oaep;
@@ -26,6 +28,7 @@ pub use binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder, My
 pub use binlog_compress::StreamingPayloadEventReader;
 pub use binlog_row::{MysqlTableMapEntry, RegisteredMysqlTable};
 pub use binlog_sql::ShadowTableFilter;
+pub use flavor::{detect_mysql_flavor, MysqlServerFlavor};
 pub use gtid::{
     decode_mariadb_gtid_event, decode_mariadb_gtid_list_event, is_binlog_purged_error,
     MariaDbGtidEvent, MariaDbGtidSet, MysqlGtidSet,

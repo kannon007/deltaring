@@ -728,6 +728,8 @@ fn real_mongo7_sidecar_scram_splits_overflow_cdc_respawn_bulkwrite_doctor_and_re
         require_exact_once: false,
         connect_timeout_ms: 200,
         io_timeout_ms: 200,
+        startup_options: None,
+        flavor: Default::default(),
         tls: None,
     };
     let pg_caps = deltaring_connector::sink_capabilities_for_config(&pg_sink_cfg, true);

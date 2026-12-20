@@ -370,7 +370,7 @@ fn real_clickhouse24_collapsing_versioned_replacing_dedup_ddl_splits_and_reconci
             path: Some(files_dir.clone()), s3: None, prefix: String::new(), glob: Some("*.parquet".into()),
             format: FilesFormatSpec::Parquet, namespace: "testdb".into(), table: "zero_win".into(),
             schema: vec![], pk_columns: vec!["id".into()], delimiter: None, has_header: true,
-            null_literal: None, batch_size: 16,
+            null_literal: None, infer_hive_partitions: false, batch_size: 16,
         }),
         tables: TablesFilter::default(), transform: None,
         sink: SinkConfig::Clickhouse(ClickHouseSinkConfig {

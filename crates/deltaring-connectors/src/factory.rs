@@ -22,12 +22,16 @@ fn pg_client_cfg(
     database: &str,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    startup_options: Option<&str>,
+    flavor: deltaring_connector::PgFlavorSpec,
     tls: Option<&TlsConfigSpec>,
 ) -> crate::postgres::PgReplicationClientConfig {
     let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
     cfg.auth_credential = password.map(|p| p.as_str().to_string());
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.startup_options = startup_options.map(str::to_string);
+    cfg.flavor = flavor;
     cfg.tls = tls.cloned();
     cfg
 }
@@ -68,9 +72,9 @@ pub fn open_batch_source(
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
             host, port, user, password, database, connect_timeout_ms, io_timeout_ms,
-            fold_partitioned_tables, tls, ..
+            fold_partitioned_tables, startup_options, flavor, tls, ..
         } => {
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor, tls.as_ref());
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::postgres::PgCatalogSplitAdapter::new(client, pipeline_id, false)
@@ -150,7 +154,7 @@ pub fn open_cdc_stream(
         SourceConfig::Postgres {
             host, port, user, password, database, slot_name, publication, create_slot,
             connect_timeout_ms, io_timeout_ms, fold_partitioned_tables, heartbeat_interval_ms,
-            streaming_v2, tls, ..
+            streaming_v2, startup_options, flavor, tls, ..
         } => {
             let slot = slot_name.as_deref().ok_or_else(|| {
                 ConnectorError::InvalidInput("PostgreSQL CDC requires source.slot_name".into())
@@ -158,7 +162,7 @@ pub fn open_cdc_stream(
             let pub_name = publication.as_deref().ok_or_else(|| {
                 ConnectorError::InvalidInput("PostgreSQL CDC requires source.publication".into())
             })?;
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor, tls.as_ref());
             let stream = crate::postgres::PgMultiplexedCdcStream::connect(
                 &pcfg, slot, pub_name, *create_slot, pipeline_id, tables, resume_cursor, poll_timeout,
             )?
@@ -256,9 +260,10 @@ pub fn open_table_sink(
     match cfg {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
-            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, tls, ..
+            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms,
+            startup_options, flavor, tls, ..
         } => {
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor, tls.as_ref());
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let cm = match commit_mode {
@@ -333,10 +338,11 @@ pub fn validate_cdc_table_add(cfg: &SourceConfig, table: &TableId) -> Result<(),
     match cfg {
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
-            host, port, user, password, database, publication, connect_timeout_ms, io_timeout_ms, tls, ..
+            host, port, user, password, database, publication, connect_timeout_ms, io_timeout_ms,
+            startup_options, flavor, tls, ..
         } => {
             let Some(pub_name) = publication.as_deref() else { return Ok(()); };
-            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref());
+            let pcfg = pg_client_cfg(host, *port, user, password.as_ref(), database, *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor, tls.as_ref());
             let mut client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let esc = |s: &str| s.replace('\'', "''");

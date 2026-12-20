@@ -11,6 +11,7 @@ pub(crate) use super::auth_codec::{
     build_handshake_response41, caching_sha2_scramble, mysql_native_scramble, parse_column_def41,
     parse_err_packet, parse_handshake_v10, read_lenenc_bytes, read_lenenc_int,
 };
+use super::flavor::{apply_startup_session_setup, detect_mysql_flavor, MysqlServerFlavor};
 use super::gtid::MysqlGtidSet;
 use super::rsa_oaep::encrypt_caching_sha2_rsa;
 use crate::tcp_util::connect_sync_tcp;
@@ -71,7 +72,7 @@ pub struct MysqlQueryResult { pub columns: Vec<MysqlQueryColumn>, pub rows: Vec<
 
 pub struct MysqlWireClient {
     cfg: MysqlClientConfig, stream: BufferedTransport, server_version: String,
-    server_caps: u32, closed: bool, ensured_ledgers: HashSet<String>,
+    flavor: MysqlServerFlavor, server_caps: u32, closed: bool, ensured_ledgers: HashSet<String>,
 }
 
 impl MysqlWireClient {
@@ -110,27 +111,27 @@ impl MysqlWireClient {
             }
             _ => SyncTransport::plain(raw),
         };
+        let flavor = detect_mysql_flavor(&hs.server_version);
         let mut client = Self {
             cfg: cfg.clone(), stream: BufferedTransport::new(transport), server_version: hs.server_version,
-            server_caps: hs.server_caps, closed: false, ensured_ledgers: HashSet::new(),
+            flavor, server_caps: hs.server_caps, closed: false, ensured_ledgers: HashSet::new(),
         };
         client.finish_handshake(cfg, flags, next_seq, has_plugin_auth, &hs.plugin_name, hs.seed)?;
-        client.execute(
-            "SET NAMES utf8mb4, time_zone = '+00:00', \
-             sql_mode = TRIM(BOTH ',' FROM REPLACE(CONCAT(',', @@sql_mode, ','), ',NO_BACKSLASH_ESCAPES,', ','))",
-        )?;
+        apply_startup_session_setup(&mut client)?;
         Ok(client)
     }
 
     pub fn is_closed(&self) -> bool { self.closed }
     pub fn is_tls(&self) -> bool { self.stream.is_tls() }
     pub fn server_version(&self) -> &str { &self.server_version }
-    pub fn is_mariadb(&self) -> bool { self.server_version.to_ascii_lowercase().contains("mariadb") }
+    pub fn server_flavor(&self) -> MysqlServerFlavor { self.flavor }
+    pub fn is_mariadb(&self) -> bool { self.flavor.uses_mariadb_gtid() }
     pub fn config(&self) -> &MysqlClientConfig { &self.cfg }
     pub fn open_sibling(&self) -> Result<Self, MysqlError> { Self::connect(&self.cfg) }
     pub fn reconnect(&mut self) -> Result<(), MysqlError> {
         let fresh = Self::connect(&self.cfg)?;
-        (self.stream, self.server_version, self.server_caps, self.closed) = (fresh.stream, fresh.server_version, fresh.server_caps, false);
+        (self.stream, self.server_version, self.flavor, self.server_caps, self.closed) =
+            (fresh.stream, fresh.server_version, fresh.flavor, fresh.server_caps, false);
         Ok(())
     }
     pub fn reconnect_to(&mut self, host: &str, port: u16) -> Result<(), MysqlError> {
@@ -238,22 +239,15 @@ impl MysqlWireClient {
     /// Streams a `COM_QUERY` text result set row-by-row reusing a single packet buffer,
     /// passing zero-copy cell slices directly to `on_row` with zero per-cell heap allocations.
     pub fn query_rows_streaming<F>(&mut self, sql: &str, on_row: F) -> Result<Vec<MysqlColumnMeta>, ConnectorError>
-    where
-        F: FnMut(&[Option<&[u8]>]) -> Result<(), ConnectorError>,
-    {
+    where F: FnMut(&[Option<&[u8]>]) -> Result<(), ConnectorError> {
         Ok(self.stream_query_inner(sql, Self::read_packet_into, wire_to_conn, on_row)?.0)
     }
 
     fn stream_query_inner<E, F>(
-        &mut self,
-        sql: &str,
-        read_pkt: fn(&mut Self, &mut Vec<u8>) -> Result<(), E>,
-        map_err: fn(MysqlError) -> E,
-        mut on_row: F,
+        &mut self, sql: &str, read_pkt: fn(&mut Self, &mut Vec<u8>) -> Result<(), E>,
+        map_err: fn(MysqlError) -> E, mut on_row: F,
     ) -> Result<(Vec<MysqlQueryColumn>, u64), E>
-    where
-        F: FnMut(&[Option<&[u8]>]) -> Result<(), E>,
-    {
+    where F: FnMut(&[Option<&[u8]>]) -> Result<(), E> {
         if self.closed { return Err(map_err(MysqlError::Protocol("MysqlWireClient is closed".into()))); }
         let mut cmd = Vec::with_capacity(1 + sql.len());
         cmd.push(0x03);
@@ -326,15 +320,12 @@ impl MysqlWireClient {
     pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
         write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; })
     }
-
     pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> {
         read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; })
     }
-
     fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> {
         read_packet_raw_into(&mut self.stream, buf).inspect_err(|_| { self.closed = true; }).map(|_| ())
     }
-
     fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> {
         self.read_packet_into_mysql(buf).map_err(wire_to_conn)
     }

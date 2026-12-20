@@ -3,9 +3,10 @@
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
 use std::time::Duration;
 
+#[cfg(feature = "postgres")]
+use deltaring_connector::{PgFlavorSpec, PgSinkCommitMode};
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
-use deltaring_connector::{SinkConfig, TlsConfigSpec};
-use deltaring_connector::{DoctorCheck, JobSpec};
+use deltaring_connector::{DoctorCheck, JobSpec, SinkConfig, TlsConfigSpec};
 
 #[cfg(feature = "postgres")]
 #[allow(clippy::too_many_arguments)]
@@ -21,6 +22,8 @@ pub(crate) fn check_pg_source(
     create_slot: bool,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    startup_options: Option<&str>,
+    flavor: PgFlavorSpec,
     tls: Option<&TlsConfigSpec>,
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
@@ -29,6 +32,8 @@ pub(crate) fn check_pg_source(
     cfg.auth_credential = password.map(str::to_string);
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.startup_options = startup_options.map(str::to_string);
+    cfg.flavor = flavor;
     cfg.tls = tls.cloned();
     let mut client = match crate::postgres::PgQueryClient::connect(&cfg) {
         Ok(c) => {
@@ -40,6 +45,7 @@ pub(crate) fn check_pg_source(
             return;
         }
     };
+    crate::postgres::doctor_cloud::check_pg_source_cloud(spec, &mut client, host, port, user, flavor, checks);
     if !spec.read_mode.is_streaming() {
         return;
     }
@@ -57,19 +63,7 @@ pub(crate) fn check_pg_source(
         }
     }
 
-    if let Ok(r) = client.query_rows("SELECT rolreplication, rolsuper FROM pg_roles WHERE rolname = current_user") {
-        let repl = cell_str(&r.rows, 0, 0).as_deref() == Some("t");
-        let sup = cell_str(&r.rows, 0, 1).as_deref() == Some("t");
-        if repl || sup {
-            checks.push(DoctorCheck::pass("source.pg.replication_priv", format!("role '{user}' has REPLICATION privilege")));
-        } else {
-            checks.push(DoctorCheck::fail(
-                "source.pg.replication_priv",
-                format!("role '{user}' lacks REPLICATION privilege"),
-                Some(format!("ALTER ROLE \"{}\" WITH REPLICATION;", user.replace('"', "\"\""))),
-            ));
-        }
-    }
+    crate::postgres::doctor_cloud::check_pg_replication_priv(&mut client, user, flavor, checks);
 
     if let Some(pub_name) = publication {
         let esc = pub_name.replace('\'', "''");
@@ -142,14 +136,17 @@ pub(crate) fn check_pg_source(
 
 #[cfg(feature = "postgres")]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn check_pg_sink_2pc(
+pub(crate) fn check_pg_sink(
     host: &str,
     port: u16,
     user: &str,
     password: Option<&str>,
     database: &str,
+    commit_mode: PgSinkCommitMode,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
+    startup_options: Option<&str>,
+    flavor: PgFlavorSpec,
     tls: Option<&TlsConfigSpec>,
     checks: &mut Vec<DoctorCheck>,
 ) {
@@ -157,20 +154,25 @@ pub(crate) fn check_pg_sink_2pc(
     cfg.auth_credential = password.map(str::to_string);
     cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
     cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
+    cfg.startup_options = startup_options.map(str::to_string);
+    cfg.flavor = flavor;
     cfg.tls = tls.cloned();
     if let Ok(mut c) = crate::postgres::PgQueryClient::connect(&cfg) {
-        if let Ok(r) = c.query_rows("SHOW max_prepared_transactions") {
-            let mpt: u64 = cell_str(&r.rows, 0, 0).and_then(|s| s.parse().ok()).unwrap_or(0);
-            if mpt > 0 {
-                checks.push(DoctorCheck::pass("sink.pg.prepared_2pc", format!("max_prepared_transactions = {mpt}")));
-            } else {
-                checks.push(DoctorCheck::fail(
-                    "sink.pg.prepared_2pc",
-                    "max_prepared_transactions is 0 (Prepared2Pc will fail)",
-                    Some("ALTER SYSTEM SET max_prepared_transactions = 64; -- restart PostgreSQL".into()),
-                ));
+        if commit_mode == PgSinkCommitMode::Prepared2Pc {
+            if let Ok(r) = c.query_rows("SHOW max_prepared_transactions") {
+                let mpt: u64 = cell_str(&r.rows, 0, 0).and_then(|s| s.parse().ok()).unwrap_or(0);
+                if mpt > 0 {
+                    checks.push(DoctorCheck::pass("sink.pg.prepared_2pc", format!("max_prepared_transactions = {mpt}")));
+                } else {
+                    checks.push(DoctorCheck::fail(
+                        "sink.pg.prepared_2pc",
+                        "max_prepared_transactions is 0 (Prepared2Pc will fail)",
+                        Some("ALTER SYSTEM SET max_prepared_transactions = 64; -- restart PostgreSQL".into()),
+                    ));
+                }
             }
         }
+        crate::postgres::doctor_cloud::check_pg_sink_cloud(&mut c, host, port, flavor, commit_mode, checks);
     }
 }
 
@@ -204,6 +206,7 @@ pub(crate) fn check_mysql_source(
             return;
         }
     };
+    crate::mysql::doctor_cloud::check_mysql_source_cloud(spec, &mut client, checks);
     if !spec.read_mode.is_streaming() {
         return;
     }

@@ -9,12 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::{DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
 use crate::job::kafka_spec::ColumnSpec;
+pub use crate::job::s3_spec::{
+    IcebergPartitionFieldSpec, IcebergRestAuthMode, IcebergRestSinkConfig, IcebergRestSourceConfig,
+    S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3Config, S3EndpointSpec,
+};
 use crate::job::tls_config::{validate_opt_tls_http_url, validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 
 fn d_conn_ms() -> u64 { 5_000 }
 fn d_io_ms() -> u64 { 30_000 }
-fn d_s3_region() -> String { "us-east-1".into() }
 fn d_default_ns() -> String { "default".into() }
 fn d_files_tbl() -> String { "files".into() }
 fn d_batch_size() -> usize { 4_096 }
@@ -32,98 +35,18 @@ fn d_compact_small_mb() -> u64 { 64 }
 fn d_compact_min_files() -> usize { 4 }
 fn d_compact_keep_snaps() -> usize { 5 }
 fn d_orphan_min_age_ms() -> u64 { 86_400_000 }
-fn d_identity() -> String { "identity".into() }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct S3EndpointSpec {
-    pub endpoint: String,
-    pub bucket: String,
-    #[serde(default)] pub prefix: String,
-    #[serde(default = "d_s3_region")] pub region: String,
-    #[serde(default)] pub access_key: Option<String>,
-    #[serde(default)] pub secret_key: Option<RedactedString>,
-    #[serde(default)] pub session_token: Option<RedactedString>,
-    #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
-    #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
-    #[serde(default)] pub tls: Option<TlsConfigSpec>,
-}
-
-impl S3EndpointSpec {
-    pub fn validate(&self, ctx: &str) -> Result<(), ConnectorError> {
-        if self.endpoint.trim().is_empty() || self.bucket.trim().is_empty() {
-            return Err(ConnectorError::InvalidInput(format!("{ctx}.s3 requires non-empty endpoint and bucket")));
-        }
-        if self.connect_timeout_ms == 0 || self.io_timeout_ms == 0 {
-            return Err(ConnectorError::InvalidInput(format!("{ctx}.s3 timeouts must be > 0")));
-        }
-        validate_opt_tls_http_url(self.tls.as_ref(), &format!("{ctx}.s3"), &self.endpoint)
-    }
-
-    pub fn push_secrets<'a>(&'a self, out: &mut Vec<&'a str>) {
-        if let Some(ref s) = self.secret_key { if !s.as_str().is_empty() { out.push(s.as_str()); } }
-        if let Some(ref t) = self.session_token { if !t.as_str().is_empty() { out.push(t.as_str()); } }
-    }
-}
-
-/// Declarative Iceberg v2 hidden partition field (`identity`, `bucket[N]`, `truncate[W]`, `year`/`month`/`day`/`hour`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IcebergPartitionFieldSpec {
-    pub column: String,
-    #[serde(default = "d_identity")] pub transform: String,
-    #[serde(default)] pub name: Option<String>,
-}
-
-/// Iceberg REST Catalog Source config (`kind: iceberg_rest`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IcebergRestSourceConfig {
-    pub uri: String,
-    #[serde(default)] pub warehouse: Option<String>,
-    #[serde(default)] pub prefix: Option<String>,
-    #[serde(default)] pub token: Option<RedactedString>,
-    #[serde(default)] pub user: Option<String>,
-    #[serde(default)] pub password: Option<RedactedString>,
-    #[serde(default = "d_default_ns")] pub namespace: String,
-    pub table: String,
-    #[serde(default)] pub s3: Option<S3EndpointSpec>,
-    #[serde(default)] pub local_warehouse_dir: Option<PathBuf>,
-    #[serde(default)] pub pk_columns: Vec<String>,
-    #[serde(default)] pub from_snapshot_id: Option<i64>,
-    #[serde(default = "d_batch_size")] pub batch_size: usize,
-    #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
-    #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
-    #[serde(default)] pub tls: Option<TlsConfigSpec>,
-}
-
-/// Iceberg REST Catalog Sink config (`kind: iceberg_rest`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IcebergRestSinkConfig {
-    pub uri: String,
-    #[serde(default)] pub warehouse: Option<String>,
-    #[serde(default)] pub prefix: Option<String>,
-    #[serde(default)] pub token: Option<RedactedString>,
-    #[serde(default)] pub user: Option<String>,
-    #[serde(default)] pub password: Option<RedactedString>,
-    #[serde(default)] pub target_namespace: Option<String>,
-    #[serde(default)] pub table_name: Option<String>,
-    #[serde(default)] pub s3: Option<S3EndpointSpec>,
-    #[serde(default)] pub local_warehouse_dir: Option<PathBuf>,
-    #[serde(default)] pub partition_by: Vec<IcebergPartitionFieldSpec>,
-    #[serde(default)] pub drop_column_policy: DropPolicySpec,
-    #[serde(default)] pub require_exact_once: bool,
-    #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
-    #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
-    #[serde(default)] pub tls: Option<TlsConfigSpec>,
-}
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FilesFormatSpec { #[default] Parquet, Csv }
+pub enum FilesFormatSpec { #[default] Parquet, Csv, Jsonl }
 
-/// Native Local FS / S3 Parquet & CSV Source (`kind: files`).
+pub type FileFormat = FilesFormatSpec;
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilesCompressionSpec { #[default] Zstd, Snappy, None }
+
+/// Native Local FS / S3 Parquet, JSONL & CSV Source (`kind: files`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesSourceConfig {
@@ -139,10 +62,11 @@ pub struct FilesSourceConfig {
     #[serde(default)] pub delimiter: Option<String>,
     #[serde(default = "d_true")] pub has_header: bool,
     #[serde(default)] pub null_literal: Option<String>,
+    #[serde(default)] pub infer_hive_partitions: bool,
     #[serde(default = "d_batch_size")] pub batch_size: usize,
 }
 
-/// Native Local FS / S3 Parquet & CSV Sink (`kind: files`).
+/// Native Local FS / S3 Parquet, JSONL & CSV Sink (`kind: files`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilesSinkConfig {
@@ -150,9 +74,11 @@ pub struct FilesSinkConfig {
     #[serde(default)] pub s3: Option<S3EndpointSpec>,
     #[serde(default)] pub prefix: String,
     #[serde(default)] pub format: FilesFormatSpec,
+    #[serde(default)] pub compression: FilesCompressionSpec,
     #[serde(default)] pub target_namespace: Option<String>,
     #[serde(default)] pub table_name: Option<String>,
     #[serde(default)] pub partition_by: Vec<String>,
+    #[serde(default)] pub exclude_partition_cols: bool,
     #[serde(default = "d_max_rows_file")] pub max_rows_per_file: usize,
     #[serde(default = "d_max_bytes_file")] pub max_bytes_per_file: usize,
     #[serde(default)] pub delimiter: Option<String>,
@@ -276,15 +202,7 @@ pub(crate) fn validate_m2_source(src: &SourceConfig, is_streaming: bool) -> Resu
     };
     match src {
         SourceConfig::Iceberg { s3: Some(s), .. } => s.validate("source.iceberg"),
-        SourceConfig::IcebergRest(c) => {
-            if c.uri.trim().is_empty() || c.table.trim().is_empty() {
-                return Err(ConnectorError::InvalidInput("iceberg_rest source requires non-empty uri and table".into()));
-            }
-            reject_stream("iceberg_rest")?;
-            validate_opt_tls_http_url(c.tls.as_ref(), "source.iceberg_rest", &c.uri)?;
-            if let Some(ref s) = c.s3 { s.validate("source.iceberg_rest")?; }
-            Ok(())
-        }
+        SourceConfig::IcebergRest(c) => { reject_stream("iceberg_rest")?; c.validate() }
         SourceConfig::Files(c) => {
             if c.path.is_none() == c.s3.is_none() {
                 return Err(ConnectorError::InvalidInput("files source requires exactly one of 'path' or 's3'".into()));
@@ -314,12 +232,7 @@ pub(crate) fn validate_m2_source(src: &SourceConfig, is_streaming: bool) -> Resu
 pub(crate) fn validate_m2_sink(sink: &SinkConfig) -> Result<(), ConnectorError> {
     match sink {
         SinkConfig::Iceberg { s3: Some(s), .. } => s.validate("sink.iceberg"),
-        SinkConfig::IcebergRest(c) => {
-            if c.uri.trim().is_empty() { return Err(ConnectorError::InvalidInput("iceberg_rest sink requires non-empty uri".into())); }
-            validate_opt_tls_http_url(c.tls.as_ref(), "sink.iceberg_rest", &c.uri)?;
-            if let Some(ref s) = c.s3 { s.validate("sink.iceberg_rest")?; }
-            Ok(())
-        }
+        SinkConfig::IcebergRest(c) => c.validate(),
         SinkConfig::Files(c) => {
             if c.path.is_none() == c.s3.is_none() {
                 return Err(ConnectorError::InvalidInput("files sink requires exactly one of 'path' or 's3'".into()));
@@ -348,7 +261,7 @@ fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
 pub(crate) fn push_m2_secrets<'a>(src: &'a SourceConfig, sink: &'a SinkConfig, out: &mut Vec<&'a str>) {
     match src {
         SourceConfig::Iceberg { s3: Some(s), .. } => s.push_secrets(out),
-        SourceConfig::IcebergRest(c) => { push_opt(&c.token, out); push_opt(&c.password, out); if let Some(ref s) = c.s3 { s.push_secrets(out); } }
+        SourceConfig::IcebergRest(c) => { push_opt(&c.token, out); push_opt(&c.password, out); push_opt(&c.oauth2_client_secret, out); if let Some(ref s) = c.s3 { s.push_secrets(out); } }
         SourceConfig::Files(c) => { if let Some(ref s) = c.s3 { s.push_secrets(out); } }
         SourceConfig::Starrocks(c) | SourceConfig::Doris(c) => push_opt(&c.password, out),
         SourceConfig::Clickhouse(c) => push_opt(&c.password, out),
@@ -356,7 +269,7 @@ pub(crate) fn push_m2_secrets<'a>(src: &'a SourceConfig, sink: &'a SinkConfig, o
     }
     match sink {
         SinkConfig::Iceberg { s3: Some(s), .. } => s.push_secrets(out),
-        SinkConfig::IcebergRest(c) => { push_opt(&c.token, out); push_opt(&c.password, out); if let Some(ref s) = c.s3 { s.push_secrets(out); } }
+        SinkConfig::IcebergRest(c) => { push_opt(&c.token, out); push_opt(&c.password, out); push_opt(&c.oauth2_client_secret, out); if let Some(ref s) = c.s3 { s.push_secrets(out); } }
         SinkConfig::Files(c) => { if let Some(ref s) = c.s3 { s.push_secrets(out); } }
         SinkConfig::Clickhouse(c) => push_opt(&c.password, out),
         _ => {}

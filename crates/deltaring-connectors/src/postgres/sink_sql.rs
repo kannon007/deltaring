@@ -19,7 +19,8 @@ pub use crate::pg_wal::sink_ddl::{
     field_to_pg_sql, render_pg_alter_table_sql, render_pg_create_table_sql,
 };
 pub(crate) use crate::pg_wal::sink_ddl::{
-    normalize_created_pg_schema, quote_pg_ident, target_cast_type, validate_txn_label,
+    normalize_created_pg_schema, pg_text_literal_cast_suffix, quote_pg_ident, target_cast_type,
+    validate_txn_label,
 };
 use crate::pg_wal::wire::PgWalError;
 
@@ -106,25 +107,7 @@ fn format_cell_literal(
         return Err(PgWalError::Protocol(format!("PostgreSQL text literal on '{}' cannot contain NUL byte", field.name())));
     }
     let esc = raw.replace('\'', "''");
-    let cast_suffix = match (eff_lt, eff_oid) {
-        (Some(LogicalType::Uuid), _) | (_, Some(2950)) => "::pg_catalog.uuid",
-        (_, Some(114)) => "::pg_catalog.json",
-        (Some(LogicalType::Json | LogicalType::Bson | LogicalType::Variant), _) | (_, Some(3802)) => "::pg_catalog.jsonb",
-        (Some(LogicalType::TimeTz), _) | (_, Some(1266)) => "::pg_catalog.timetz",
-        (Some(LogicalType::TimestampLtz), _) | (_, Some(1184)) => "::pg_catalog.timestamptz",
-        (_, Some(650)) => "::pg_catalog.cidr",
-        (Some(LogicalType::Inet), _) | (_, Some(869)) => "::pg_catalog.inet",
-        (Some(LogicalType::Xml), _) | (_, Some(142)) => "::pg_catalog.xml",
-        (Some(LogicalType::DecimalVar | LogicalType::UInt64), _) | (_, Some(1700)) => "::pg_catalog.numeric",
-        _ => match field.data_type() {
-            D::Decimal128(_, _) => "::pg_catalog.numeric",
-            D::Date32 | D::Date64 => "::pg_catalog.date",
-            D::Time32(_) | D::Time64(_) => "::pg_catalog.time",
-            D::Timestamp(_, Some(tz)) if !tz.is_empty() => "::pg_catalog.timestamptz",
-            D::Timestamp(_, _) => "::pg_catalog.timestamp",
-            _ => "",
-        },
-    };
+    let cast_suffix = pg_text_literal_cast_suffix(field, target_field);
     Ok(format!("'{esc}'{cast_suffix}"))
 }
 

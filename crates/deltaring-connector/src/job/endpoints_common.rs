@@ -79,3 +79,16 @@ pub enum MysqlSinkCommitMode {
     #[serde(rename = "xa_2pc")]
     Xa2Pc,
 }
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PgFlavorSpec {
+    #[default]
+    Auto,
+    Postgres,
+    Rds,
+    Polardb,
+    Supabase,
+    Neon,
+    Opengauss,
+}

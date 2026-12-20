@@ -1,14 +1,10 @@
 //! Live Database & Environment Preflight Inspector (`deltaring doctor <job.yaml>`, `B6.2`).
 
-use std::fs;
-
 use deltaring_connector::{
     normalize_table_spec, plan_sink_table_schema, preflight_validate_pipeline, redact_secrets,
     run_local_doctor_checks, CasePolicy, DoctorCheck, DoctorReport, JobSpec, NamespaceFilter,
     SinkConfig, SourceConfig, TableSpec,
 };
-#[cfg(feature = "postgres")]
-use deltaring_connector::PgSinkCommitMode;
 
 use crate::factory::{open_batch_source, open_table_sink};
 
@@ -33,11 +29,12 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
         #[cfg(feature = "postgres")]
         SourceConfig::Postgres {
             host, port, user, password, database, slot_name, publication, create_slot,
-            connect_timeout_ms, io_timeout_ms, tls, ..
+            connect_timeout_ms, io_timeout_ms, startup_options, flavor, tls, ..
         } => crate::doctor_db::check_pg_source(
             spec, host, *port, user, password.as_ref().map(|p| p.as_str()), database,
             slot_name.as_deref(), publication.as_deref(), *create_slot,
-            *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), &mut checks, &scrub,
+            *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor,
+            tls.as_ref(), &mut checks, &scrub,
         ),
         #[cfg(feature = "mysql")]
         SourceConfig::Mysql {
@@ -46,22 +43,18 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
             spec, host, *port, user, password.as_ref().map(|p| p.as_str()), database.as_deref(),
             *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), &mut checks, &scrub,
         ),
+        #[cfg(feature = "lakehouse")]
         SourceConfig::Iceberg { path, s3, namespace, table, .. } => {
-            if s3.is_some() {
-                checks.push(DoctorCheck::pass("source.iceberg.s3", format!("S3 Iceberg source '{namespace}.{table}' configured")));
-            } else if path.join("metadata").is_dir() {
-                checks.push(DoctorCheck::pass(
-                    "source.iceberg",
-                    format!("Iceberg table '{namespace}.{table}' metadata found at {}", path.display()),
-                ));
-            } else {
-                checks.push(DoctorCheck::fail(
-                    "source.iceberg",
-                    format!("missing Iceberg metadata/ directory at {}", path.display()),
-                    None,
-                ));
-            }
+            crate::lakehouse::doctor::check_iceberg_source(path, s3.as_ref(), namespace, table, &mut checks, &scrub);
         }
+        #[cfg(feature = "lakehouse")]
+        SourceConfig::IcebergRest(c) => crate::lakehouse::doctor::check_iceberg_rest_source(c, &mut checks, &scrub),
+        #[cfg(feature = "lakehouse")]
+        SourceConfig::Files(c) => crate::lakehouse::doctor::check_files_source(c, &mut checks, &scrub),
+        #[cfg(all(feature = "olap", feature = "mysql"))]
+        SourceConfig::Starrocks(c) => crate::mysql::doctor_cloud::check_olap_source_fe("starrocks", c, &mut checks, &scrub),
+        #[cfg(all(feature = "olap", feature = "mysql"))]
+        SourceConfig::Doris(c) => crate::mysql::doctor_cloud::check_olap_source_fe("doris", c, &mut checks, &scrub),
         #[cfg(feature = "kafka")]
         SourceConfig::Kafka { .. } => crate::kafka::factory_wiring::check_kafka_source_doctor(&spec.source, &mut checks, &scrub),
         SourceConfig::Oracle(_)
@@ -135,20 +128,35 @@ fn check_sink(
     match &spec.sink {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
-            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, tls, ..
-        } if *commit_mode == PgSinkCommitMode::Prepared2Pc => crate::doctor_db::check_pg_sink_2pc(
-            host, *port, user, password.as_ref().map(|p| p.as_str()), database,
-            *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks,
+            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms,
+            startup_options, flavor, tls, ..
+        } => crate::doctor_db::check_pg_sink(
+            host, *port, user, password.as_ref().map(|p| p.as_str()), database, *commit_mode,
+            *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor,
+            tls.as_ref(), checks,
         ),
+        #[cfg(feature = "mysql")]
+        SinkConfig::Mysql {
+            host, port, user, password, database, commit_mode, connect_timeout_ms, io_timeout_ms, tls, ..
+        } => crate::mysql::doctor_cloud::check_mysql_sink_cloud(
+            host, *port, user, password.as_ref().map(|p| p.as_str()), database.as_deref(), *commit_mode,
+            *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub,
+        ),
+        #[cfg(feature = "lakehouse")]
         SinkConfig::Iceberg { path, s3, .. } => {
-            if s3.is_some() {
-                checks.push(DoctorCheck::pass("sink.iceberg.s3", "S3 Iceberg sink configured"));
-            } else {
-                match fs::create_dir_all(path) {
-                    Ok(()) => checks.push(DoctorCheck::pass("sink.iceberg.path", format!("writable: {}", path.display()))),
-                    Err(e) => checks.push(DoctorCheck::fail("sink.iceberg.path", scrub(e.to_string()), None)),
-                }
-            }
+            crate::lakehouse::doctor::check_iceberg_sink(path, s3.as_ref(), checks, scrub);
+        }
+        #[cfg(feature = "lakehouse")]
+        SinkConfig::IcebergRest(c) => crate::lakehouse::doctor::check_iceberg_rest_sink(c, checks, scrub),
+        #[cfg(feature = "lakehouse")]
+        SinkConfig::Files(c) => crate::lakehouse::doctor::check_files_sink(c, checks, scrub),
+        #[cfg(all(feature = "olap", feature = "mysql"))]
+        SinkConfig::Starrocks { fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, .. } => {
+            crate::mysql::doctor_cloud::check_olap_sink_fe("starrocks", fe_http_addr, *fe_mysql_port, user, password.as_ref().map(|p| p.as_str()), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub);
+        }
+        #[cfg(all(feature = "olap", feature = "mysql"))]
+        SinkConfig::Doris { fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, .. } => {
+            crate::mysql::doctor_cloud::check_olap_sink_fe("doris", fe_http_addr, *fe_mysql_port, user, password.as_ref().map(|p| p.as_str()), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub);
         }
         #[cfg(feature = "olap")]
         SinkConfig::Clickhouse(c) => crate::doctor_db::check_clickhouse_sink(c, tables, spec, checks, scrub),
@@ -158,6 +166,7 @@ fn check_sink(
         | SinkConfig::Mssql(_)
         | SinkConfig::Mongodb(_)
         | SinkConfig::Sidecar(_) => crate::doctor_m3::check_m3_sink(spec, checks, scrub),
+        #[allow(unreachable_patterns)]
         _ => {}
     }
 

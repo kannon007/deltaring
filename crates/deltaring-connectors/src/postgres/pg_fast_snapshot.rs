@@ -6,6 +6,7 @@ use deltaring_core::DeltaBatch;
 
 use super::adapter_keyless::format_typed_pg_literal;
 use super::catalog::{quote_pg_ident, DiscoveredPgTable};
+use super::cloud_compat::query_rows_soft;
 use super::pg_copy_binary::{supports_binary_copy_schema, PgCopyBinaryDecoder, PgCopyTextDecoder};
 use super::pgoutput::PgColumn;
 use super::query_wire::PgQueryClient;
@@ -211,17 +212,20 @@ pub fn plan_pk_ranges_from_pg_stats(client: &mut PgQueryClient, table: &Discover
         "SELECT histogram_bounds::text FROM pg_catalog.pg_stats WHERE schemaname = '{}' AND tablename = '{}' AND attname = '{}' AND histogram_bounds IS NOT NULL LIMIT 1",
         escape_pg_literal(&table.namespace), escape_pg_literal(&table.name), escape_pg_literal(&pk_col.name),
     );
-    let stats = client.query_rows(&stats_sql)?;
-    if let Some(raw_bounds) = stats.rows.first().and_then(|r| parse_optional_utf8(r, 0).ok().flatten()) {
-        let bounds = parse_pg_histogram_bounds(raw_bounds);
+    if let Some(raw_bounds) = query_rows_soft(client, &stats_sql)?
+        .and_then(|s| s.rows.into_iter().next())
+        .and_then(|r| parse_optional_utf8(&r, 0).ok().flatten().map(str::to_string))
+    {
+        let bounds = parse_pg_histogram_bounds(&raw_bounds);
         if !bounds.is_empty() { return Ok(build_pk_ranges_from_bounds(&pk_col.name, pk_col.type_oid, &bounds, desired_ranges, est_rows)); }
     }
     if table.pk_columns.len() == 1 && matches!(pk_col.type_oid, 20 | 21 | 23 | 26) {
         let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
         let q_pk = quote_pg_ident(&pk_col.name);
-        let mm = client.query_rows(&format!("SELECT MIN({q_pk})::text, MAX({q_pk})::text FROM {fqn}"))?;
-        if let Some(row) = mm.rows.first() {
-            if let (Some(lo), Some(hi)) = (parse_optional_utf8(row, 0)?, parse_optional_utf8(row, 1)?) {
+        if let Some(row) = query_rows_soft(client, &format!("SELECT MIN({q_pk})::text, MAX({q_pk})::text FROM {fqn}"))?
+            .and_then(|mm| mm.rows.into_iter().next())
+        {
+            if let (Some(lo), Some(hi)) = (parse_optional_utf8(&row, 0)?, parse_optional_utf8(&row, 1)?) {
                 if let (Ok(min_v), Ok(max_v)) = (lo.parse::<i128>(), hi.parse::<i128>()) {
                     return Ok(build_numeric_pk_ranges(&pk_col.name, pk_col.type_oid, min_v, max_v, desired_ranges, est_rows));
                 }

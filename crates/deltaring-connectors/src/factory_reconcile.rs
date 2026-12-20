@@ -22,12 +22,15 @@ pub fn open_sink_as_batch_source(
     match cfg {
         #[cfg(feature = "postgres")]
         SinkConfig::Postgres {
-            host, port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
+            host, port, user, password, database, connect_timeout_ms, io_timeout_ms,
+            startup_options, flavor, tls, ..
         } => {
             let mut pcfg = crate::postgres::PgReplicationClientConfig::new(host, *port, user, database);
             pcfg.auth_credential = password.as_ref().map(|p| p.as_str().to_string());
             pcfg.connect_timeout = Duration::from_millis((*connect_timeout_ms).max(100));
             pcfg.io_timeout = Duration::from_millis((*io_timeout_ms).max(100));
+            pcfg.startup_options = startup_options.clone();
+            pcfg.flavor = *flavor;
             pcfg.tls = tls.clone();
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
@@ -88,18 +91,7 @@ pub fn open_sink_as_batch_source(
         }
         #[cfg(feature = "lakehouse")]
         SinkConfig::IcebergRest(c) => {
-            let client = crate::factory_m2::build_rest_client(
-                &c.uri, c.warehouse.as_deref(), c.prefix.as_deref(),
-                c.token.as_ref(), c.user.as_deref(), c.password.as_ref(),
-                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
-            )?;
-            let backend = crate::factory_m2::build_rest_storage_backend(
-                c.s3.as_ref(), c.local_warehouse_dir.as_deref(), target_table,
-            )?;
-            let src = crate::lakehouse::IcebergRestSource::open(
-                &client, backend, target_table.clone(), pk_columns.to_vec(), 4096, None,
-            )?;
-            Ok(Box::new(src))
+            Ok(Box::new(crate::lakehouse::IcebergRestSource::open_from_sink_config(c, target_table, pk_columns)?))
         }
         #[cfg(not(feature = "lakehouse"))]
         SinkConfig::IcebergRest(_) => Err(ConnectorError::InvalidInput("IcebergRest readback requires 'lakehouse'".into())),
@@ -112,14 +104,7 @@ pub fn open_sink_as_batch_source(
             } else {
                 return Err(ConnectorError::InvalidInput("files readback requires path or s3".into()));
             };
-            let delim = c.delimiter.as_deref().and_then(|s| s.as_bytes().first().copied()).unwrap_or(b',');
-            let fcfg = crate::lakehouse::ObjectStoreFilesSourceConfig {
-                table_id: target_table.clone(), prefix: c.prefix.clone(), glob: None,
-                format: c.format, explicit_schema: None, pk_columns: pk_columns.to_vec(),
-                delimiter: delim, has_header: c.write_header, null_literal: c.null_literal.clone(),
-                batch_size: 4096, pipeline_id,
-            };
-            Ok(Box::new(crate::lakehouse::ObjectStoreFilesSource::new(backend, fcfg)))
+            Ok(Box::new(crate::lakehouse::ObjectStoreFilesSource::from_sink_config(backend, c, target_table, pk_columns, pipeline_id)?))
         }
         #[cfg(not(feature = "lakehouse"))]
         SinkConfig::Files(_) => Err(ConnectorError::InvalidInput("Files readback requires 'lakehouse'".into())),

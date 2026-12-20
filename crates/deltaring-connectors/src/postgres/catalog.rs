@@ -12,6 +12,9 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_core::DeltaBatch;
 
+use crate::pg_wal::cloud_compat::{
+    build_pg_catalog_pk_sql, build_pg_single_table_pk_sql, PgServerCapabilities,
+};
 use crate::pg_wal::pg_types::pg_col_to_arrow_field;
 use crate::pg_wal::pgoutput::PgColumn;
 use crate::pg_wal::query_wire::{PgQueryClient, PgQueryResult};
@@ -68,9 +71,7 @@ fn validate_schema_ident(ident: &str) -> Result<(), PgWalError> {
     let mut chars = ident.chars();
     let first = chars.next().unwrap_or('\0');
     if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(PgWalError::Protocol(format!(
-            "invalid schema '{ident}': only ASCII [A-Za-z0-9_] allowed"
-        )));
+        return Err(PgWalError::Protocol(format!("invalid schema '{ident}': only ASCII [A-Za-z0-9_] allowed")));
     }
     Ok(())
 }
@@ -79,16 +80,12 @@ pub(crate) fn quote_pg_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-#[cfg(test)]
-fn build_table_filter_clause(schemas: Option<&[&str]>) -> Result<Option<String>, PgWalError> {
-    build_table_filter_clause_opts(schemas, false)
-}
-
 fn build_table_filter_clause_opts(
     schemas: Option<&[&str]>,
     fold_partitioned_tables: bool,
+    caps: &PgServerCapabilities,
 ) -> Result<Option<String>, PgWalError> {
-    let kind_pred = if fold_partitioned_tables {
+    let kind_pred = if fold_partitioned_tables && caps.supports_pg12_catalog() {
         "((c.relkind = 'r' AND NOT c.relispartition) OR (c.relkind = 'p' AND NOT c.relispartition))"
     } else {
         "c.relkind = 'r'"
@@ -138,7 +135,8 @@ pub fn discover_database_tables_with_options(
     schemas: Option<&[&str]>,
     fold_partitioned_tables: bool,
 ) -> Result<Vec<DiscoveredPgTable>, PgWalError> {
-    let Some(filter) = build_table_filter_clause_opts(schemas, fold_partitioned_tables)? else {
+    let caps = client.capabilities().clone();
+    let Some(filter) = build_table_filter_clause_opts(schemas, fold_partitioned_tables, &caps)? else {
         return Ok(Vec::new());
     };
 
@@ -165,15 +163,13 @@ pub fn discover_database_tables_with_options(
         tables.push((oid, ns, name, relkind, replica_identity));
     }
 
-    let col_sql = format!(
-        "SELECT c.oid, a.attname, a.atttypid, a.atttypmod \
-         FROM pg_catalog.pg_class c \
+    let gen_pred = if caps.supports_pg12_catalog() { " AND a.attgenerated = ''" } else { "" };
+    let col_res = client.query_rows(&format!(
+        "SELECT c.oid, a.attname, a.atttypid, a.atttypmod FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
-         WHERE {filter} AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
-         ORDER BY c.oid, a.attnum"
-    );
-    let col_res = client.query_rows(&col_sql)?;
+         WHERE {filter} AND a.attnum > 0 AND NOT a.attisdropped{gen_pred} ORDER BY c.oid, a.attnum"
+    ))?;
     let mut cols_by_oid: BTreeMap<u32, Vec<(String, u32, i32)>> = BTreeMap::new();
     for row in &col_res.rows {
         let oid = cell_str(row, 0, "pg_attribute")?.parse::<u32>()
@@ -186,17 +182,7 @@ pub fn discover_database_tables_with_options(
         cols_by_oid.entry(oid).or_default().push((col_name, type_oid, atttypmod));
     }
 
-    let pk_sql = format!(
-        "SELECT c.oid, a.attname \
-         FROM pg_catalog.pg_class c \
-         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary \
-         CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
-         WHERE {filter} AND k.ord <= i.indnkeyatts AND a.attnum > 0 AND NOT a.attisdropped \
-         ORDER BY c.oid, k.ord"
-    );
-    let pk_res = client.query_rows(&pk_sql)?;
+    let pk_res = client.query_rows(&build_pg_catalog_pk_sql(&filter, &caps))?;
     let mut pks_by_oid: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for row in &pk_res.rows {
         let oid = cell_str(row, 0, "pg_index")?.parse::<u32>()
@@ -248,18 +234,13 @@ pub fn discover_single_pg_table(
     let relkind = first.get(1).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'r');
     let replica_identity = first.get(2).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'd');
 
+    let caps = client.capabilities().clone();
+    let gen_pred = if caps.supports_pg12_catalog() { " AND a.attgenerated = ''" } else { "" };
     let col_res = client.query_rows(&format!(
         "SELECT a.attname, a.atttypid, a.atttypmod, a.attnotnull FROM pg_catalog.pg_attribute a \
-         WHERE a.attrelid = {rel_oid} AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
-         ORDER BY a.attnum"
+         WHERE a.attrelid = {rel_oid} AND a.attnum > 0 AND NOT a.attisdropped{gen_pred} ORDER BY a.attnum"
     ))?;
-    let pk_res = client.query_rows(&format!(
-        "SELECT a.attname FROM pg_catalog.pg_index i \
-         CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum \
-         WHERE i.indrelid = {rel_oid} AND i.indisprimary AND k.ord <= i.indnkeyatts \
-           AND a.attnum > 0 AND NOT a.attisdropped ORDER BY k.ord"
-    ))?;
+    let pk_res = client.query_rows(&build_pg_single_table_pk_sql(rel_oid, &caps))?;
     let mut pk_columns = Vec::with_capacity(pk_res.rows.len());
     for r in &pk_res.rows { pk_columns.push(cell_str(r, 0, "pg_index")?.to_string()); }
     let pk_set: HashSet<&str> = pk_columns.iter().map(String::as_str).collect();
@@ -396,6 +377,10 @@ mod tests {
 
     use super::*;
     use crate::pg_wal::client::PgReplicationClientConfig;
+
+    fn build_table_filter_clause(schemas: Option<&[&str]>) -> Result<Option<String>, PgWalError> {
+        build_table_filter_clause_opts(schemas, false, &PgServerCapabilities::default())
+    }
 
     fn write_frame(s: &mut TcpStream, tag: u8, body: &[u8]) {
         let len = (body.len() + 4) as i32;

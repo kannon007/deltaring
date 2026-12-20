@@ -11,13 +11,59 @@ use deltaring_connector::TlsModeSpec;
 
 use crate::auth_crypto::{hex_lower, md5_digest};
 use crate::pg_wal::client::PgReplicationClientConfig;
+use crate::pg_wal::cloud_compat::PgServerCapabilities;
 use crate::pg_wal::wire::PgWalError;
 use crate::scram::ScramSha256Client;
 use crate::tcp_util::connect_sync_tcp;
 use crate::tls_transport::{BufferedTransport, SyncTransport};
 
+const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_AUTH_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const PG_SSL_REQUEST_CODE: i32 = 80_877_103; // 0x04D2_162F
+
+/// Result of the PostgreSQL v3 startup handshake (`ReadyForQuery` + detected capabilities).
+#[derive(Clone, Debug)]
+pub(crate) struct PgStartupOutcome {
+    pub tx_status: u8,
+    pub capabilities: PgServerCapabilities,
+}
+
+/// Encodes a PostgreSQL v3 `StartupMessage` packet from `base_params` plus optional `"options"`
+/// (e.g. Neon `endpoint=<ep-id>`), rejecting embedded NUL bytes.
+pub(crate) fn build_pg_startup_packet(
+    base_params: &[(&str, &str)],
+    startup_options: Option<&str>,
+) -> Result<Vec<u8>, PgWalError> {
+    let mut body = Vec::with_capacity(192);
+    body.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
+    for &(k, v) in base_params {
+        if k.as_bytes().contains(&0) || v.as_bytes().contains(&0) {
+            return Err(PgWalError::Protocol(format!("PostgreSQL startup parameter '{k}' contains NUL byte")));
+        }
+        body.extend_from_slice(k.as_bytes());
+        body.push(0);
+        body.extend_from_slice(v.as_bytes());
+        body.push(0);
+    }
+    if let Some(raw_opts) = startup_options {
+        if raw_opts.as_bytes().contains(&0) {
+            return Err(PgWalError::Protocol("PostgreSQL startup_options must not contain NUL bytes".into()));
+        }
+        let trimmed = raw_opts.trim();
+        if !trimmed.is_empty() {
+            body.extend_from_slice(b"options\0");
+            body.extend_from_slice(trimmed.as_bytes());
+            body.push(0);
+        }
+    }
+    body.push(0);
+    let total_len = i32::try_from(body.len() + 4)
+        .map_err(|_| PgWalError::Protocol("startup packet too large".into()))?;
+    let mut packet = Vec::with_capacity(total_len as usize);
+    packet.extend_from_slice(&total_len.to_be_bytes());
+    packet.extend_from_slice(&body);
+    Ok(packet)
+}
 
 /// Connects TCP, performs optional `SSLRequest` -> `rustls` TLS upgrade strictly BEFORE attaching
 /// the 64 KiB [`BufferedTransport`], and returns the ready buffered transport.
@@ -78,13 +124,16 @@ pub(crate) fn compute_pg_md5_password(user: &str, password: &str, salt: &[u8; 4]
 }
 
 /// Drives the PostgreSQL v3 startup handshake (`'R'`, `'S'`, `'K'`, `'N'`, `'E'`, `'Z'`) through
-/// `ReadyForQuery` (`'Z'`) directly on `stream`, returning the backend `tx_status` byte.
+/// `ReadyForQuery` (`'Z'`) directly on `stream`, capturing `ParameterStatus` server capabilities.
 pub(crate) fn run_pg_startup_auth<S: Read + Write>(
     stream: &mut S,
-    user: &str,
-    auth_credential: Option<&str>,
-) -> Result<u8, PgWalError> {
+    cfg: &PgReplicationClientConfig,
+) -> Result<PgStartupOutcome, PgWalError> {
+    let user = cfg.user.as_str();
+    let auth_credential = cfg.auth_credential.as_deref();
     let mut scram_client: Option<ScramSha256Client> = None;
+    let mut server_version: Option<String> = None;
+    let mut server_version_num: Option<u32> = None;
     loop {
         let (tag, body) = read_startup_frame(stream)?;
         match tag {
@@ -176,14 +225,37 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                     }
                 }
             }
-            b'S' | b'K' | b'N' => {}
+            b'S' => {
+                if let Some((k, v)) = parse_parameter_status(&body) {
+                    if k == "server_version" {
+                        server_version = Some(v.to_string());
+                    } else if k == "server_version_num" {
+                        if let Ok(num) = v.trim().parse::<u32>() {
+                            if num > 0 {
+                                server_version_num = Some(num);
+                            }
+                        }
+                    }
+                }
+            }
+            b'K' | b'N' => {}
             b'E' => {
                 return Err(PgWalError::Protocol(format!(
                     "PostgreSQL startup error: {}",
                     parse_pg_error_fields(&body)
                 )));
             }
-            b'Z' => return Ok(body.first().copied().unwrap_or(b'I')),
+            b'Z' => {
+                let tx_status = body.first().copied().unwrap_or(b'I');
+                let capabilities = PgServerCapabilities::detect(
+                    cfg.flavor,
+                    &cfg.host,
+                    server_version.as_deref(),
+                    server_version_num,
+                    cfg.startup_options.as_deref(),
+                );
+                return Ok(PgStartupOutcome { tx_status, capabilities });
+            }
             other => {
                 return Err(PgWalError::Protocol(format!(
                     "unexpected backend tag 0x{other:02x} during startup"
@@ -226,6 +298,15 @@ fn send_startup_frame<S: Write>(stream: &mut S, tag: u8, payload: &[u8]) -> Resu
         .write_all(&frame)
         .and_then(|()| stream.flush())
         .map_err(|e| PgWalError::Protocol(format!("TCP write auth frame failed: {e}")))
+}
+
+fn parse_parameter_status(body: &[u8]) -> Option<(&str, &str)> {
+    let nul1 = body.iter().position(|&b| b == 0)?;
+    let name = std::str::from_utf8(&body[..nul1]).ok()?;
+    let rest = &body[nul1 + 1..];
+    let val_slice = rest.iter().position(|&b| b == 0).map_or(rest, |n| &rest[..n]);
+    let val = std::str::from_utf8(val_slice).ok()?;
+    Some((name, val))
 }
 
 fn parse_sasl_mechanisms(raw: &[u8]) -> Vec<String> {

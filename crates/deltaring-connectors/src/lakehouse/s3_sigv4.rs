@@ -1,8 +1,14 @@
-//! AWS SigV4 Request Signing & S3 ListObjectsV2 XML Parsing (`lakehouse::s3_sigv4`).
+//! AWS SigV4 Request Signing, Cloud Addressing Helpers & S3 XML Parsing (`lakehouse::s3_sigv4`).
+
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
+
+use deltaring_connector::{S3AddressingStyle, S3CasHeaderMode};
 
 use crate::auth_crypto::{hex_lower, hmac_sha256, sha256_digest};
+use crate::http_sync::uri_encode_component;
 use crate::lakehouse::storage::ObjectMetaInfo;
 
 /// Output of pure Safe-Rust AWS Signature Version 4 signing (exposed for deterministic tests).
@@ -14,12 +20,13 @@ pub struct SigV4Headers {
     pub authorization: String,
 }
 
-/// Computes AWS Signature Version 4 headers deterministically.
+/// General AWS Signature Version 4 request signer supporting any AWS service (`s3`, `glue`,
+/// `s3tables`, `execute-api`, `es`, `aoss`, etc.) and optional STS `session_token`.
 ///
-/// Strictly normalizes all signed header names (including `if-none-match` on CAS requests!)
-/// to lowercase and sorts them lexicographically in both `CanonicalHeaders` and `SignedHeaders`.
+/// Strictly normalizes all signed header names to lowercase and sorts them lexicographically
+/// in both `CanonicalHeaders` and `SignedHeaders`.
 #[allow(clippy::too_many_arguments)]
-pub fn sign_s3_v4(
+pub fn sign_aws_v4(
     method: &str,
     encoded_uri_path: &str,
     canonical_query: &str,
@@ -29,6 +36,7 @@ pub fn sign_s3_v4(
     amz_date: &str,
     date_stamp: &str,
     region: &str,
+    service: &str,
     access_key: &str,
     secret_key: &str,
     session_token: Option<&str>,
@@ -38,12 +46,15 @@ pub fn sign_s3_v4(
     canon_map.insert("host".into(), host_header.trim().to_string());
     canon_map.insert("x-amz-content-sha256".into(), payload_hash.clone());
     canon_map.insert("x-amz-date".into(), amz_date.to_string());
-    if let Some(tok) = session_token {
-        canon_map.insert("x-amz-security-token".into(), tok.trim().to_string());
+    if let Some(tok) = session_token.map(str::trim).filter(|t| !t.is_empty()) {
+        canon_map.insert("x-amz-security-token".into(), tok.to_string());
     }
     for (k, v) in extra_headers {
         let lk = k.trim().to_ascii_lowercase();
-        if lk != "authorization" {
+        if !matches!(
+            lk.as_str(),
+            "authorization" | "host" | "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token"
+        ) {
             canon_map.insert(lk, v.trim().to_string());
         }
     }
@@ -61,7 +72,7 @@ pub fn sign_s3_v4(
     let canonical_request = format!(
         "{method}\n{encoded_uri_path}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
     );
-    let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
     let string_to_sign = format!(
         "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
         hex_lower(&sha256_digest(canonical_request.as_bytes()))
@@ -72,13 +83,119 @@ pub fn sign_s3_v4(
     k_secret.extend_from_slice(secret_key.as_bytes());
     let k_date = hmac_sha256(&k_secret, date_stamp.as_bytes());
     let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
     let authorization = format!(
         "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
     );
     SigV4Headers { payload_hash, canonical_headers, signed_headers, authorization }
+}
+
+/// Computes AWS Signature Version 4 headers specifically for Amazon S3 (`service = "s3"`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_v4(
+    method: &str,
+    encoded_uri_path: &str,
+    canonical_query: &str,
+    host_header: &str,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+    amz_date: &str,
+    date_stamp: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+) -> SigV4Headers {
+    sign_aws_v4(
+        method,
+        encoded_uri_path,
+        canonical_query,
+        host_header,
+        extra_headers,
+        body,
+        amz_date,
+        date_stamp,
+        region,
+        "s3",
+        access_key,
+        secret_key,
+        session_token,
+    )
+}
+
+/// Resolves `S3AddressingStyle::Auto` into concrete `VirtualHosted` vs `Path` based on host.
+///
+/// Uses `VirtualHosted` for `*.amazonaws.com(.cn)`, `*.aliyuncs.com`, `*.myqcloud.com`;
+/// uses `Path` for IP literals, `localhost`, Cloudflare R2, MinIO, SeaweedFS, and custom hosts.
+pub fn resolve_s3_addressing_style(style: S3AddressingStyle, host: &str) -> S3AddressingStyle {
+    match style {
+        S3AddressingStyle::Path => S3AddressingStyle::Path,
+        S3AddressingStyle::VirtualHosted => S3AddressingStyle::VirtualHosted,
+        S3AddressingStyle::Auto => {
+            let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+            if h.is_empty() || h == "localhost" || h.parse::<IpAddr>().is_ok() {
+                return S3AddressingStyle::Path;
+            }
+            if h.ends_with(".amazonaws.com")
+                || h == "amazonaws.com"
+                || h.ends_with(".amazonaws.com.cn")
+                || h.ends_with(".aliyuncs.com")
+                || h.ends_with(".myqcloud.com")
+            {
+                S3AddressingStyle::VirtualHosted
+            } else {
+                S3AddressingStyle::Path
+            }
+        }
+    }
+}
+
+/// Resolves `S3CasHeaderMode::Auto` into `OssForbidOverwrite` for Aliyun OSS (`*.aliyuncs.com`),
+/// or standard `IfNoneMatch` for AWS S3, Tencent COS, R2, MinIO, and SeaweedFS.
+pub fn resolve_s3_cas_header_mode(mode: S3CasHeaderMode, host: &str) -> S3CasHeaderMode {
+    match mode {
+        S3CasHeaderMode::IfNoneMatch => S3CasHeaderMode::IfNoneMatch,
+        S3CasHeaderMode::OssForbidOverwrite => S3CasHeaderMode::OssForbidOverwrite,
+        S3CasHeaderMode::Auto => {
+            if host.trim().to_ascii_lowercase().ends_with(".aliyuncs.com") {
+                S3CasHeaderMode::OssForbidOverwrite
+            } else {
+                S3CasHeaderMode::IfNoneMatch
+            }
+        }
+    }
+}
+
+/// Returns the `(header_name, header_value)` pair for conditional `put_if_absent` CAS writes.
+pub fn cas_header_pair(mode: S3CasHeaderMode) -> (&'static str, &'static str) {
+    match mode {
+        S3CasHeaderMode::OssForbidOverwrite => ("x-oss-forbid-overwrite", "true"),
+        S3CasHeaderMode::IfNoneMatch | S3CasHeaderMode::Auto => ("If-None-Match", "*"),
+    }
+}
+
+/// Detects AWS/OSS/MinIO expired STS security-token responses eligible for single credential refresh.
+pub(crate) fn is_expired_token_response(status: u16, body: &[u8]) -> bool {
+    if !matches!(status, 400 | 403) {
+        return false;
+    }
+    let text = String::from_utf8_lossy(body);
+    text.contains("ExpiredToken")
+        || text.contains("TokenRefreshRequired")
+        || text.contains("InvalidToken")
+        || text.contains("SecurityToken.Expired")
+}
+
+/// Encodes and lexicographically sorts query parameters into AWS SigV4 canonical query form.
+pub(crate) fn canonical_query_string(query_params: &[(&str, &str)]) -> String {
+    let mut sorted_q: Vec<(String, String)> = query_params
+        .iter()
+        .map(|(k, v)| (uri_encode_component(k), uri_encode_component(v)))
+        .collect();
+    sorted_q.sort();
+    sorted_q.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
 }
 
 pub(crate) fn format_amz_date(unix_secs: i64) -> (String, String) {
@@ -99,7 +216,7 @@ pub(crate) fn format_amz_date(unix_secs: i64) -> (String, String) {
     (full, ds)
 }
 
-fn xml_unescape(s: &str) -> String {
+pub(crate) fn xml_unescape(s: &str) -> String {
     s.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
@@ -107,7 +224,7 @@ fn xml_unescape(s: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+pub(crate) fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
@@ -115,9 +232,9 @@ fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[start..start + end])
 }
 
-fn parse_iso8601_ms(raw: &str) -> Option<i64> {
+pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 {
+    if s.len() < 19 || s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
         return None;
     }
     let y: i64 = s.get(0..4)?.parse().ok()?;
@@ -126,6 +243,9 @@ fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let hh: i64 = s.get(11..13)?.parse().ok()?;
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 || ss > 60 {
+        return None;
+    }
     let y_adj = y - i64::from(m <= 2);
     let era = y_adj.div_euclid(400);
     let yoe = y_adj.rem_euclid(400) as u64;
@@ -169,7 +289,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sigv4_includes_lowercase_if_none_match_in_sorted_headers() {
+    fn sigv4_includes_lowercase_if_none_match_and_general_service() {
         let sig = sign_s3_v4(
             "PUT",
             "/bucket/metadata/v2.metadata.json",
@@ -186,7 +306,28 @@ mod tests {
         );
         assert_eq!(sig.signed_headers, "host;if-none-match;x-amz-content-sha256;x-amz-date");
         assert!(sig.canonical_headers.contains("if-none-match:*\n"));
-        assert!(sig.authorization.contains("SignedHeaders=host;if-none-match;x-amz-content-sha256;x-amz-date"));
+        assert!(sig.authorization.contains("/us-east-1/s3/aws4_request"));
+
+        let glue = sign_aws_v4(
+            "GET",
+            "/iceberg/v1/config",
+            "warehouse=123456789012",
+            "glue.us-east-1.amazonaws.com",
+            &[("Accept", "application/json")],
+            b"",
+            "20261220T080000Z",
+            "20261220",
+            "us-east-1",
+            "glue",
+            "ASIAEXAMPLE",
+            "SECRETKEY123",
+            Some("TOK_SESSION"),
+        );
+        assert_eq!(
+            glue.signed_headers,
+            "accept;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+        );
+        assert!(glue.authorization.contains("/us-east-1/glue/aws4_request"));
     }
 
     #[test]

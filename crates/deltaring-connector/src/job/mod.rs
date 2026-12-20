@@ -15,6 +15,7 @@ pub mod env_expand;
 pub mod http_agent;
 pub mod kafka_spec;
 pub mod metrics_http;
+pub mod s3_spec;
 pub mod spec;
 pub mod status;
 pub mod tls_config;
@@ -30,15 +31,16 @@ pub use config_m3::{CalloutDegradePolicySpec, CalloutOutputTypeSpec, CalloutTran
 pub use diff::{diff_job_specs, parse_canonical_table_key, DiffEntry, DiffImpact, JobDiffReport, RingSnapshotCompat};
 pub use doctor::{query_available_disk_bytes, run_local_doctor_checks, DoctorCheck, DoctorReport, DoctorStatus};
 pub use endpoints::{
-    DropPolicySpec, MysqlSinkCommitMode, PgSinkCommitMode, RedactedString, SinkConfig,
-    SourceConfig,
+    DropPolicySpec, MysqlSinkCommitMode, PgFlavorSpec, PgSinkCommitMode, RedactedString,
+    SinkConfig, SourceConfig,
 };
 pub use endpoints_m2::{
     ClickHouseEngineSpec, ClickHouseSinkConfig, ClickHouseSourceConfig, CompactJobConfig,
-    FilesFormatSpec, FilesSinkConfig, FilesSourceConfig, IcebergPartitionFieldSpec,
-    IcebergRestSinkConfig, IcebergRestSourceConfig, OlapDateGranularitySpec, OlapDatePartitionSpec,
-    OlapSourceConfig, S3EndpointSpec,
+    FileFormat, FilesCompressionSpec, FilesFormatSpec, FilesSinkConfig, FilesSourceConfig,
+    IcebergPartitionFieldSpec, IcebergRestAuthMode, IcebergRestSinkConfig, IcebergRestSourceConfig,
+    OlapDateGranularitySpec, OlapDatePartitionSpec, OlapSourceConfig,
 };
+pub use s3_spec::{S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3Config, S3EndpointSpec};
 pub use endpoints_m3::{
     MongoSchemaModeSpec, MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig, MssqlSourceConfig,
     OracleSinkConfig, OracleSourceConfig, SidecarLimitsConfig, SidecarSinkConfig,

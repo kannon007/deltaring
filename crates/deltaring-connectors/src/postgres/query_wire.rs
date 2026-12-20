@@ -8,12 +8,14 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 
-use crate::pg_wal::auth::{connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth};
+use crate::pg_wal::auth::{
+    build_pg_startup_packet, connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth,
+};
 use crate::pg_wal::client::PgReplicationClientConfig;
+use crate::pg_wal::cloud_compat::PgServerCapabilities;
 use crate::pg_wal::wire::PgWalError;
 use crate::tls_transport::BufferedTransport;
 
-const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 #[inline]
@@ -39,6 +41,7 @@ pub struct PgQueryResult {
 pub struct PgQueryClient {
     stream: BufferedTransport,
     tx_status: u8,
+    capabilities: PgServerCapabilities,
     closed: bool,
     ensured_ledgers: HashSet<String>,
 }
@@ -50,16 +53,23 @@ impl PgQueryClient {
         let mut client = Self {
             stream,
             tx_status: b'I',
+            capabilities: PgServerCapabilities::default(),
             closed: false,
             ensured_ledgers: HashSet::new(),
         };
         client.send_startup(cfg)?;
-        client.finish_startup(&cfg.user, cfg.auth_credential.as_deref())?;
+        client.finish_startup(cfg)?;
         Ok(client)
     }
 
     /// Returns `true` if this query connection is encrypted with `rustls` TLS.
     #[inline] pub fn is_tls(&self) -> bool { self.stream.is_tls() }
+
+    /// Returns `true` if this query connection was closed or poisoned by a framing/transport error.
+    #[inline] pub fn is_closed(&self) -> bool { self.closed }
+
+    /// Returns server capabilities detected from startup `ParameterStatus` & flavor config.
+    #[inline] pub fn capabilities(&self) -> &PgServerCapabilities { &self.capabilities }
 
     /// Returns the last PostgreSQL transaction status byte reported by `ReadyForQuery` (`'I'`, `'T'`, `'E'`).
     #[inline] pub fn tx_status(&self) -> u8 { self.tx_status }
@@ -244,27 +254,22 @@ impl PgQueryClient {
     }
 
     fn send_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
-        let mut body = Vec::with_capacity(192);
-        body.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
-        for (k, v) in [
-            ("user", cfg.user.as_str()), ("database", cfg.database.as_str()),
-            ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"),
-            ("TimeZone", "UTC"), ("bytea_output", "hex"), ("standard_conforming_strings", "on"),
-        ] {
-            body.extend_from_slice(k.as_bytes()); body.push(0);
-            body.extend_from_slice(v.as_bytes()); body.push(0);
-        }
-        body.push(0);
-        let total_len = i32::try_from(body.len() + 4).map_err(|_| proto("startup packet too large"))?;
-        let mut packet = Vec::with_capacity(total_len as usize);
-        packet.extend_from_slice(&total_len.to_be_bytes());
-        packet.extend_from_slice(&body);
+        let packet = build_pg_startup_packet(
+            &[
+                ("user", cfg.user.as_str()), ("database", cfg.database.as_str()),
+                ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"),
+                ("TimeZone", "UTC"), ("bytea_output", "hex"), ("standard_conforming_strings", "on"),
+            ],
+            cfg.startup_options.as_deref(),
+        )?;
         self.write_all_flushed(&packet)
     }
 
-    fn finish_startup(&mut self, user: &str, auth_credential: Option<&str>) -> Result<(), PgWalError> {
-        self.tx_status = run_pg_startup_auth(&mut self.stream, user, auth_credential)
+    fn finish_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
+        let outcome = run_pg_startup_auth(&mut self.stream, cfg)
             .inspect_err(|_| { self.closed = true; })?;
+        self.tx_status = outcome.tx_status;
+        self.capabilities = outcome.capabilities;
         Ok(())
     }
 
@@ -384,6 +389,8 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    const PG_PROTOCOL_V3: i32 = 196_608;
 
     fn write_frame(s: &mut TcpStream, tag: u8, body: &[u8]) {
         let len = (body.len() + 4) as i32;

@@ -10,8 +10,12 @@ use deltaring_connector::{
 };
 
 use super::binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder};
-use super::binlog_fence::{fence_mysql_binlog, map_dump_err, parse_host_port, query_master_cursor};
+use super::binlog_fence::{
+    fence_mysql_binlog, map_dump_err, parse_host_port, query_master_cursor,
+    send_binlog_dump_blocking, start_mariadb_gtid_dump,
+};
 use super::binlog_sql::ShadowTableFilter;
+use super::flavor::MysqlServerFlavor;
 use super::gtid::is_binlog_purged_error;
 use super::source::{discover_single_mysql_table, DiscoveredMysqlTable};
 use super::wire::{MysqlError, MysqlWireClient};
@@ -29,18 +33,6 @@ fn is_timeout_io_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
     lower.contains("timed out") || lower.contains("would block")
         || lower.contains("os error 10060") || lower.contains("os error 11") || lower.contains("os error 35")
-}
-
-/// Sends blocking `COM_BINLOG_DUMP (0x12)` with `flags = 0x0000` to keep the session open on idle.
-fn send_binlog_dump_blocking(client: &mut MysqlWireClient, server_id: u32, file: &str, pos: u32) -> Result<(), MysqlError> {
-    if client.is_closed() { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-    let mut pkt = Vec::with_capacity(11 + file.len());
-    pkt.push(0x12);
-    pkt.extend_from_slice(&pos.max(4).to_le_bytes());
-    pkt.extend_from_slice(&0x0000u16.to_le_bytes());
-    pkt.extend_from_slice(&server_id.to_le_bytes());
-    pkt.extend_from_slice(file.as_bytes());
-    client.write_packet(0, &pkt)
 }
 
 pub struct MysqlBinlogStream {
@@ -119,6 +111,7 @@ impl MysqlBinlogStream {
 
     pub fn cursor(&self) -> &MysqlBinlogCursor { &self.decoder.cursor }
     pub fn decoder(&self) -> &MysqlBinlogDecoder { &self.decoder }
+    pub fn server_flavor(&self) -> MysqlServerFlavor { self.client.server_flavor() }
     pub fn is_mariadb(&self) -> bool { self.client.is_mariadb() }
     pub fn active_endpoint(&self) -> (&str, u16) {
         (&self.client.config().host, self.client.config().port)
@@ -165,20 +158,8 @@ impl MysqlBinlogStream {
             self.checksum_negotiated = true;
         }
 
-        if self.use_gtid && self.client.is_mariadb() {
-            // MariaDB GTID dump handshake: capability=4 + @slave_connect_state + blocking COM_BINLOG_DUMP("", 4)
-            self.client
-                .execute("SET @mariadb_slave_capability = 4")
-                .map_err(|e| ConnectorError::Transport(format!("MariaDB slave capability failed: {e}")))?;
-            let state = self.decoder.executed_mariadb_gtids().to_text();
-            if !state.is_empty() {
-                let esc = state.replace('\'', "''");
-                self.client
-                    .execute(&format!("SET @slave_connect_state = '{esc}'"))
-                    .map_err(|e| ConnectorError::Transport(format!("MariaDB @slave_connect_state failed: {e}")))?;
-            }
-            send_binlog_dump_blocking(&mut self.client, self.server_id, "", 4)
-                .map_err(map_dump_err)?;
+        if self.use_gtid && self.client.server_flavor().uses_mariadb_gtid() {
+            start_mariadb_gtid_dump(&mut self.client, &mut self.decoder, self.server_id)?;
         } else if self.use_gtid && self.server_gtid_mode_on() && !self.decoder.executed_mysql_gtids().is_empty() {
             // MySQL 8.0 blocking COM_BINLOG_DUMP_GTID (0x1E) using strictly committed executed_gtid_set!
             let gtid_set = self.decoder.executed_mysql_gtids().clone();

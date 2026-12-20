@@ -106,13 +106,14 @@ pub use mongodb::{
 #[cfg(feature = "mysql")]
 pub use mysql::{
     decode_mariadb_gtid_event, decode_mariadb_gtid_list_event, decode_mysql_text_rows,
-    discover_single_mysql_table, field_to_mysql_sql, is_binlog_purged_error,
+    detect_mysql_flavor, discover_single_mysql_table, field_to_mysql_sql, is_binlog_purged_error,
     mysql_col_to_arrow_field, render_mysql_alter_table_sql, render_mysql_create_table_sql,
     DiscoveredMysqlColumn, DiscoveredMysqlTable, MariaDbGtidEvent, MariaDbGtidSet,
     MysqlBinlogCursor, MysqlBinlogDecoder, MysqlBinlogStream, MysqlCatalogSplitAdapter,
     MysqlClientConfig, MysqlCommitMode, MysqlError, MysqlGtidSet, MysqlPkToken, MysqlQueryColumn,
-    MysqlQueryResult, MysqlSplitBound, MysqlSplitCursor, MysqlSqlExecutor, MysqlTableMapEntry,
-    MysqlTransactionalSink, MysqlWireClient, ShadowTableFilter, StreamingPayloadEventReader,
+    MysqlQueryResult, MysqlServerFlavor, MysqlSplitBound, MysqlSplitCursor, MysqlSqlExecutor,
+    MysqlTableMapEntry, MysqlTransactionalSink, MysqlWireClient, ShadowTableFilter,
+    StreamingPayloadEventReader,
 };
 
 #[cfg(feature = "formats")]
@@ -141,7 +142,7 @@ pub use lakehouse::{
     format_partition_dir, iceberg_murmur3_32, iceberg_schema_to_arrow, iceberg_type_to_arrow,
     load_latest_metadata_from_backend, maybe_auto_compact_iceberg_sink,
     parse_partition_fields_from_spec, resolve_partition_fields, sign_s3_v4,
-    sort_batch_with_row_converter, split_batch_by_partition, IcebergCommitReceipt,
+    sort_batch_with_row_converter, split_batch_by_partition, AwsCredentials, IcebergCommitReceipt,
     IcebergCommitRequest, IcebergCompactionConfig, IcebergCompactionReport, IcebergDataFileTask,
     IcebergEqDeleteRef, IcebergEqualityCommitReceipt, IcebergEqualityCommitRequest, IcebergField,
     IcebergFileStats, IcebergGcReport, IcebergMetadataLogEntry, IcebergPartitionField,
@@ -151,10 +152,10 @@ pub use lakehouse::{
     ManifestListEntry, ObjectMetaInfo, ObjectStoreCheckpointFs, ObjectStoreFilesSink,
     ObjectStoreFilesSinkConfig,
     ObjectStoreFilesSource, ObjectStoreFilesSourceConfig, PartitionFieldSummary,
-    PartitionTransform, PartitionValue, RestCatalogConfigResponse, RestLoadTableResponse,
-    S3SyncBackend, S3SyncConfig, SigV4Headers, SyncIcebergTransactionalSink,
-    SyncIcebergV2Committer, SyncIcebergV2Source, SyncObjectBackend, TableMetadataV2,
-    PARQUET_FIELD_ID_KEY,
+    PartitionTransform, PartitionValue, RestAuthProvider, RestCatalogConfigResponse,
+    RestLoadTableResponse, S3CredProvider, S3SyncBackend, S3SyncConfig, SigV4Headers,
+    SyncIcebergTransactionalSink, SyncIcebergV2Committer, SyncIcebergV2Source, SyncObjectBackend,
+    TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
 
 #[cfg(feature = "olap")]

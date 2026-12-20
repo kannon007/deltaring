@@ -1,18 +1,43 @@
 //! Pure Safe-Rust Apache Iceberg REST Catalog OpenAPI v1 HTTP Client
 //! (`deltaring-connectors::lakehouse::iceberg_rest_client`).
+//!
+//! Supports `none`/`bearer`/`basic`/`oauth2`/`sigv4` auth via [`RestAuthProvider`],
+//! `X-Iceberg-Access-Delegation: vended-credentials`, `%1F` multi-level namespaces,
+//! `GET /v1/config` prefix discovery, and automatic single retry on `401`/`403 ExpiredToken`.
+
+#![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use deltaring_connector::TlsConfigSpec;
+use deltaring_connector::{IcebergRestSinkConfig, IcebergRestSourceConfig, TlsConfigSpec};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::error::LakehouseError;
 use crate::http_sync::{
-    uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient,
+    uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient,
 };
-use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, TableMetadataV2};
+use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, IcebergSnapshot, TableMetadataV2};
+use crate::lakehouse::iceberg_rest_auth::RestAuthProvider;
+
+const VENDED_DELEGATION_HDR: (&str, &str) = ("X-Iceberg-Access-Delegation", "vended-credentials");
+
+/// Splits a dot-delimited (or `\x1f`-delimited) Iceberg namespace into ordered levels.
+pub fn split_namespace_levels(namespace: &str) -> Vec<&str> {
+    let trimmed = namespace.trim();
+    if trimmed.is_empty() { return Vec::new(); }
+    if trimmed.contains('\x1f') {
+        trimmed.split('\x1f').filter(|s| !s.is_empty()).collect()
+    } else {
+        trimmed.split('.').filter(|s| !s.is_empty()).collect()
+    }
+}
+
+/// Encodes a single- or multi-level namespace for Iceberg REST URLs, joining levels by `%1F`.
+pub fn encode_rest_namespace(namespace: &str) -> String {
+    split_namespace_levels(namespace).into_iter().map(uri_encode_component).collect::<Vec<_>>().join("%1F")
+}
 
 #[derive(Clone, Debug)]
 pub struct IcebergRestClientConfig {
@@ -20,6 +45,8 @@ pub struct IcebergRestClientConfig {
     pub warehouse: Option<String>,
     pub prefix: Option<String>,
     pub auth: HttpAuth,
+    pub auth_provider: Option<RestAuthProvider>,
+    pub vended_credentials: bool,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub max_commit_retries: usize,
@@ -29,16 +56,48 @@ pub struct IcebergRestClientConfig {
 impl IcebergRestClientConfig {
     pub fn new(uri: impl Into<String>) -> Self {
         Self {
-            uri: uri.into(),
-            warehouse: None,
-            prefix: None,
-            auth: HttpAuth::None,
-            connect_timeout: Duration::from_secs(5),
-            io_timeout: Duration::from_secs(30),
-            max_commit_retries: 4,
-            tls: None,
+            uri: uri.into(), warehouse: None, prefix: None, auth: HttpAuth::None,
+            auth_provider: None, vended_credentials: false, connect_timeout: Duration::from_secs(5),
+            io_timeout: Duration::from_secs(30), max_commit_retries: 4, tls: None,
         }
     }
+
+    pub fn with_auth_provider(mut self, provider: RestAuthProvider) -> Self { self.auth_provider = Some(provider); self }
+    pub fn with_vended_credentials(mut self, enabled: bool) -> Self { self.vended_credentials = enabled; self }
+
+    pub fn from_source_config(c: &IcebergRestSourceConfig) -> Result<Self, LakehouseError> {
+        let http = build_http_client(c.connect_timeout_ms, c.io_timeout_ms, c.tls.clone())?;
+        let provider = RestAuthProvider::from_source_config(c, http)?;
+        Ok(Self::from_parts(&c.uri, c.warehouse.clone(), c.prefix.clone(), provider, c.vended_credentials, c.connect_timeout_ms, c.io_timeout_ms, c.tls.clone()))
+    }
+
+    pub fn from_sink_config(c: &IcebergRestSinkConfig) -> Result<Self, LakehouseError> {
+        let http = build_http_client(c.connect_timeout_ms, c.io_timeout_ms, c.tls.clone())?;
+        let provider = RestAuthProvider::from_sink_config(c, http)?;
+        Ok(Self::from_parts(&c.uri, c.warehouse.clone(), c.prefix.clone(), provider, c.vended_credentials, c.connect_timeout_ms, c.io_timeout_ms, c.tls.clone()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_parts(
+        uri: &str, warehouse: Option<String>, prefix: Option<String>, provider: RestAuthProvider,
+        vended: bool, conn_ms: u64, io_ms: u64, tls: Option<TlsConfigSpec>,
+    ) -> Self {
+        let mut cfg = Self::new(uri).with_auth_provider(provider).with_vended_credentials(vended);
+        cfg.warehouse = warehouse;
+        cfg.prefix = prefix;
+        cfg.connect_timeout = Duration::from_millis(conn_ms.max(100));
+        cfg.io_timeout = Duration::from_millis(io_ms.max(100));
+        cfg.tls = tls;
+        cfg
+    }
+}
+
+fn build_http_client(conn_ms: u64, io_ms: u64, tls: Option<TlsConfigSpec>) -> Result<SyncHttpClient, LakehouseError> {
+    SyncHttpClient::new(HttpClientConfig {
+        connect_timeout: Duration::from_millis(conn_ms.max(100)),
+        io_timeout: Duration::from_millis(io_ms.max(100)),
+        tls, ..HttpClientConfig::default()
+    })
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -50,57 +109,93 @@ pub struct RestCatalogConfigResponse {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct RestStorageCredential {
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub config: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct RestLoadTableResponse {
     #[serde(rename = "metadata-location", default)]
     pub metadata_location: Option<String>,
     pub metadata: TableMetadataV2,
     #[serde(default)]
     pub config: BTreeMap<String, String>,
+    #[serde(rename = "storage-credentials", default)]
+    pub storage_credentials: Vec<RestStorageCredential>,
+}
+
+impl RestLoadTableResponse {
+    /// Merges matching `storage-credentials` (longest prefix match) with top-level `config`.
+    pub fn effective_storage_config(&self) -> BTreeMap<String, String> {
+        let mut merged = BTreeMap::new();
+        if let Some(best) = self.storage_credentials.iter()
+            .filter(|sc| sc.prefix.is_empty() || self.metadata.location.starts_with(&sc.prefix))
+            .max_by_key(|sc| sc.prefix.len())
+        {
+            merged.extend(best.config.clone());
+        }
+        merged.extend(self.config.clone());
+        merged
+    }
+}
+
+#[derive(Deserialize)]
+struct ListNamespacesResponse {
+    #[serde(default)]
+    namespaces: Vec<Vec<String>>,
 }
 
 #[derive(Clone, Debug)]
 pub struct IcebergRestClient {
     base_uri: String,
     prefix: Option<String>,
-    auth: HttpAuth,
+    auth: RestAuthProvider,
+    vended_credentials: bool,
     http: SyncHttpClient,
     max_commit_retries: usize,
 }
 
 impl IcebergRestClient {
     pub fn connect(cfg: IcebergRestClientConfig) -> Result<Self, LakehouseError> {
+        let warehouse = cfg.warehouse.clone();
+        let mut client = Self::connect_without_config_probe(cfg)?;
+        if let Ok(cat_cfg) = client.fetch_config(warehouse.as_deref()) {
+            client.apply_discovered_config(&cat_cfg);
+        }
+        Ok(client)
+    }
+
+    /// Constructs the client without silently swallowing `/v1/config` failures (for live doctor).
+    pub fn connect_without_config_probe(cfg: IcebergRestClientConfig) -> Result<Self, LakehouseError> {
         let base_uri = cfg.uri.trim().trim_end_matches('/').to_string();
         if base_uri.is_empty() {
             return Err(LakehouseError::InvalidInput("Iceberg REST uri must be non-empty".into()));
         }
         let http = SyncHttpClient::new(HttpClientConfig {
-            connect_timeout: cfg.connect_timeout,
-            io_timeout: cfg.io_timeout,
-            tls: cfg.tls.clone(),
+            connect_timeout: cfg.connect_timeout, io_timeout: cfg.io_timeout, tls: cfg.tls.clone(),
             ..HttpClientConfig::default()
         })?;
-        let mut client = Self {
-            base_uri,
-            prefix: cfg.prefix.clone(),
-            auth: cfg.auth,
-            http,
-            max_commit_retries: cfg.max_commit_retries.max(1),
-        };
-        if let Ok(cat_cfg) = client.fetch_config(cfg.warehouse.as_deref()) {
-            if client.prefix.is_none() {
-                client.prefix = cat_cfg
-                    .overrides
-                    .get("prefix")
-                    .or_else(|| cat_cfg.defaults.get("prefix"))
-                    .cloned();
-            }
-        }
-        Ok(client)
+        let auth = cfg.auth_provider.unwrap_or_else(|| RestAuthProvider::from_http_auth(cfg.auth));
+        Ok(Self {
+            base_uri, prefix: cfg.prefix.filter(|p| !p.trim().is_empty()), auth,
+            vended_credentials: cfg.vended_credentials, http, max_commit_retries: cfg.max_commit_retries.max(1),
+        })
     }
 
-    pub fn max_commit_retries(&self) -> usize {
-        self.max_commit_retries
+    pub fn apply_discovered_config(&mut self, cat_cfg: &RestCatalogConfigResponse) {
+        if self.prefix.is_none() {
+            self.prefix = cat_cfg.overrides.get("prefix").or_else(|| cat_cfg.defaults.get("prefix"))
+                .map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        }
     }
+
+    pub fn max_commit_retries(&self) -> usize { self.max_commit_retries }
+    pub fn discovered_prefix(&self) -> Option<&str> { self.prefix.as_deref() }
+    pub fn vended_credentials_enabled(&self) -> bool { self.vended_credentials }
+    pub fn auth_mode_name(&self) -> &'static str { self.auth.mode_name() }
 
     fn api_url(&self, suffix: &str) -> String {
         match self.prefix.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
@@ -109,34 +204,77 @@ impl IcebergRestClient {
         }
     }
 
+    fn send_authed(
+        &self, method: HttpMethod, url: &str, extra_headers: &[(&str, &str)], body: &[u8],
+    ) -> Result<HttpResponse, LakehouseError> {
+        for attempt in 0..2 {
+            let auth_hdrs = self.auth.headers_for_request(method, url, extra_headers, body)?;
+            let mut all_hdrs: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + auth_hdrs.len());
+            all_hdrs.extend_from_slice(extra_headers);
+            for (k, v) in &auth_hdrs { all_hdrs.push((k.as_str(), v.as_str())); }
+            let resp = self.http.send(method, url, &HttpAuth::None, &all_hdrs, body)?;
+            if attempt == 0 && self.auth.should_retry_status(resp.status, &resp.body) {
+                self.auth.invalidate();
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(LakehouseError::Transport("Iceberg REST request failed after auth token refresh".into()))
+    }
+
     pub fn fetch_config(&self, warehouse: Option<&str>) -> Result<RestCatalogConfigResponse, LakehouseError> {
-        let url = match warehouse.filter(|w| !w.trim().is_empty()) {
+        let url = match warehouse.map(str::trim).filter(|w| !w.is_empty()) {
             Some(w) => format!("{}/v1/config?warehouse={}", self.base_uri, uri_encode_component(w)),
             None => format!("{}/v1/config", self.base_uri),
         };
-        let resp = self.http.send(HttpMethod::Get, &url, &self.auth, &[("Accept", "application/json")], b"")?;
+        let resp = self.send_authed(HttpMethod::Get, &url, &[("Accept", "application/json")], b"")?;
         if resp.status != 200 {
             return Err(LakehouseError::Transport(format!("Iceberg REST /v1/config HTTP {}: {}", resp.status, resp.body_lossy())));
         }
         Ok(serde_json::from_slice(&resp.body)?)
     }
 
-    pub fn ensure_namespace(&self, namespace: &str) -> Result<(), LakehouseError> {
-        let url = self.api_url("namespaces");
-        let body = serde_json::to_vec(&json!({ "namespace": [namespace], "properties": {} }))?;
-        let resp = self.http.send(
-            HttpMethod::Post, &url, &self.auth,
-            &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
-        )?;
-        if matches!(resp.status, 200 | 201 | 409) {
-            return Ok(());
+    pub fn list_namespaces(&self) -> Result<Vec<Vec<String>>, LakehouseError> {
+        let resp = self.send_authed(HttpMethod::Get, &self.api_url("namespaces"), &[("Accept", "application/json")], b"")?;
+        if resp.status != 200 {
+            return Err(LakehouseError::Transport(format!("Iceberg REST list namespaces HTTP {}: {}", resp.status, resp.body_lossy())));
         }
-        Err(LakehouseError::Transport(format!("Iceberg REST create namespace '{namespace}' HTTP {}: {}", resp.status, resp.body_lossy())))
+        Ok(serde_json::from_slice::<ListNamespacesResponse>(&resp.body)?.namespaces)
+    }
+
+    pub fn namespace_exists(&self, namespace: &str) -> Result<bool, LakehouseError> {
+        let url = self.api_url(&format!("namespaces/{}", encode_rest_namespace(namespace)));
+        let resp = self.send_authed(HttpMethod::Get, &url, &[("Accept", "application/json")], b"")?;
+        match resp.status {
+            200 | 204 => Ok(true),
+            404 => Ok(false),
+            st => Err(LakehouseError::Transport(format!("Iceberg REST namespace '{namespace}' HTTP {st}: {}", resp.body_lossy()))),
+        }
+    }
+
+    pub fn ensure_namespace(&self, namespace: &str) -> Result<(), LakehouseError> {
+        let levels = split_namespace_levels(namespace);
+        if levels.is_empty() {
+            return Err(LakehouseError::InvalidInput("Iceberg REST namespace must be non-empty".into()));
+        }
+        let url = self.api_url("namespaces");
+        for end in 1..=levels.len() {
+            let body = serde_json::to_vec(&json!({ "namespace": &levels[..end], "properties": {} }))?;
+            let resp = self.send_authed(
+                HttpMethod::Post, &url, &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
+            )?;
+            if !matches!(resp.status, 200 | 201 | 409) {
+                return Err(LakehouseError::Transport(format!("Iceberg REST create namespace '{namespace}' HTTP {}: {}", resp.status, resp.body_lossy())));
+            }
+        }
+        Ok(())
     }
 
     pub fn load_table(&self, namespace: &str, table: &str) -> Result<Option<RestLoadTableResponse>, LakehouseError> {
-        let url = self.api_url(&format!("namespaces/{}/tables/{}", uri_encode_component(namespace), uri_encode_component(table)));
-        let resp = self.http.send(HttpMethod::Get, &url, &self.auth, &[("Accept", "application/json")], b"")?;
+        let url = self.api_url(&format!("namespaces/{}/tables/{}", encode_rest_namespace(namespace), uri_encode_component(table)));
+        let mut hdrs = vec![("Accept", "application/json")];
+        if self.vended_credentials { hdrs.push(VENDED_DELEGATION_HDR); }
+        let resp = self.send_authed(HttpMethod::Get, &url, &hdrs, b"")?;
         match resp.status {
             200 => Ok(Some(serde_json::from_slice(&resp.body)?)),
             404 => Ok(None),
@@ -145,46 +283,84 @@ impl IcebergRestClient {
     }
 
     pub fn create_table(
-        &self,
-        namespace: &str,
-        table: &str,
-        schema: &IcebergSchema,
-        partition_spec: Option<&IcebergPartitionSpec>,
-        location: Option<&str>,
+        &self, namespace: &str, table: &str, schema: &IcebergSchema,
+        partition_spec: Option<&IcebergPartitionSpec>, location: Option<&str>,
     ) -> Result<RestLoadTableResponse, LakehouseError> {
         let _ = self.ensure_namespace(namespace);
-        let url = self.api_url(&format!("namespaces/{}/tables", uri_encode_component(namespace)));
+        let url = self.api_url(&format!("namespaces/{}/tables", encode_rest_namespace(namespace)));
         let mut payload = json!({ "name": table, "schema": schema });
         if let Some(ps) = partition_spec { payload["partition-spec"] = serde_json::to_value(ps)?; }
         if let Some(loc) = location { payload["location"] = Value::String(loc.to_string()); }
         let body = serde_json::to_vec(&payload)?;
-        let resp = self.http.send(
-            HttpMethod::Post, &url, &self.auth,
-            &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
-        )?;
-        if matches!(resp.status, 200 | 201) {
-            return Ok(serde_json::from_slice(&resp.body)?);
-        }
+        let mut hdrs = vec![("Content-Type", "application/json"), ("Accept", "application/json")];
+        if self.vended_credentials { hdrs.push(VENDED_DELEGATION_HDR); }
+        let resp = self.send_authed(HttpMethod::Post, &url, &hdrs, &body)?;
+        if matches!(resp.status, 200 | 201) { return Ok(serde_json::from_slice(&resp.body)?); }
         Err(LakehouseError::Transport(format!("Iceberg REST create table HTTP {}: {}", resp.status, resp.body_lossy())))
     }
 
     pub fn commit_table(
-        &self,
-        namespace: &str,
-        table: &str,
-        requirements: &[Value],
-        updates: &[Value],
+        &self, namespace: &str, table: &str, requirements: &[Value], updates: &[Value],
     ) -> Result<RestLoadTableResponse, LakehouseError> {
-        let url = self.api_url(&format!("namespaces/{}/tables/{}", uri_encode_component(namespace), uri_encode_component(table)));
+        let url = self.api_url(&format!("namespaces/{}/tables/{}", encode_rest_namespace(namespace), uri_encode_component(table)));
         let body = serde_json::to_vec(&json!({ "requirements": requirements, "updates": updates }))?;
-        let resp = self.http.send(
-            HttpMethod::Post, &url, &self.auth,
-            &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
+        let resp = self.send_authed(
+            HttpMethod::Post, &url, &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
         )?;
         match resp.status {
             200 | 201 => Ok(serde_json::from_slice(&resp.body)?),
             409 | 412 => Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 }),
             st => Err(LakehouseError::Transport(format!("Iceberg REST commit HTTP {st}: {}", resp.body_lossy()))),
         }
+    }
+}
+
+pub(crate) fn build_schema_evolution_commit(
+    table_uuid: &str,
+    new_schema: &IcebergSchema,
+    last_col_id: i32,
+) -> (Vec<Value>, Vec<Value>) {
+    (
+        vec![json!({ "type": "assert-table-uuid", "uuid": table_uuid })],
+        vec![
+            json!({ "action": "add-schema", "schema": new_schema, "last-column-id": last_col_id }),
+            json!({ "action": "set-current-schema", "schema-id": new_schema.schema_id }),
+        ],
+    )
+}
+
+pub(crate) fn build_snapshot_commit(
+    table_uuid: &str,
+    parent_sid: Option<i64>,
+    schema_update: Option<(&IcebergSchema, i32)>,
+    snap: &IcebergSnapshot,
+) -> (Vec<Value>, Vec<Value>) {
+    let reqs = vec![
+        json!({ "type": "assert-table-uuid", "uuid": table_uuid }),
+        json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_sid }),
+    ];
+    let mut updates = Vec::with_capacity(4);
+    if let Some((schema, last_col_id)) = schema_update {
+        updates.push(json!({ "action": "add-schema", "schema": schema, "last-column-id": last_col_id }));
+        updates.push(json!({ "action": "set-current-schema", "schema-id": schema.schema_id }));
+    }
+    updates.push(json!({ "action": "add-snapshot", "snapshot": snap }));
+    updates.push(json!({ "action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snap.snapshot_id }));
+    (reqs, updates)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_append_snapshot(
+    snap_id: i64, parent_sid: Option<i64>, seq: i64, ts_ms: i64,
+    manifest_list: String, files: usize, rows: u64, bytes: u64, ep_s: String, schema_id: i32,
+) -> IcebergSnapshot {
+    IcebergSnapshot {
+        snapshot_id: snap_id, parent_snapshot_id: parent_sid, sequence_number: seq,
+        timestamp_ms: ts_ms, manifest_list, schema_id,
+        summary: BTreeMap::from([
+            ("operation".into(), "append".into()), ("added-data-files".into(), files.to_string()),
+            ("added-records".into(), rows.to_string()), ("added-files-size".into(), bytes.to_string()),
+            ("deltaring.epoch_id".into(), ep_s),
+        ]),
     }
 }

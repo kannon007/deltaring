@@ -8,13 +8,15 @@
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
-use deltaring_connector::TlsConfigSpec;
+use deltaring_connector::{PgFlavorSpec, TlsConfigSpec};
 
-use crate::pg_wal::auth::{connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth};
+use crate::pg_wal::auth::{
+    build_pg_startup_packet, connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth,
+};
+use crate::pg_wal::cloud_compat::PgServerCapabilities;
 use crate::pg_wal::wire::PgWalError;
 use crate::tls_transport::BufferedTransport;
 
-const PG_PROTOCOL_V3: i32 = 196_608;
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Parses a PostgreSQL LSN string (`"X/Y"`, uppercase or lowercase hex) into a `u64`.
@@ -61,6 +63,8 @@ pub struct PgReplicationClientConfig {
     pub auth_credential: Option<String>,
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
+    pub startup_options: Option<String>,
+    pub flavor: PgFlavorSpec,
     pub tls: Option<TlsConfigSpec>,
 }
 
@@ -68,7 +72,8 @@ impl PgReplicationClientConfig {
     pub fn new(host: impl Into<String>, port: u16, user: impl Into<String>, database: impl Into<String>) -> Self {
         Self {
             host: host.into(), port, user: user.into(), database: database.into(), auth_credential: None,
-            connect_timeout: Duration::from_secs(5), io_timeout: Duration::from_secs(10), tls: None,
+            connect_timeout: Duration::from_secs(5), io_timeout: Duration::from_secs(10),
+            startup_options: None, flavor: PgFlavorSpec::Auto, tls: None,
         }
     }
 }
@@ -87,6 +92,7 @@ pub struct IdentifySystemInfo {
 pub struct PgReplicationClient {
     stream: BufferedTransport,
     io_timeout: Duration,
+    capabilities: PgServerCapabilities,
     in_copy_both: bool,
     closed: bool,
 }
@@ -115,11 +121,21 @@ impl PgReplicationClient {
     /// Connects to PostgreSQL over TCP/TLS using `replication=database` startup parameters.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
         let stream = connect_pg_transport(cfg)?;
-        let mut client = Self { stream, io_timeout: cfg.io_timeout, in_copy_both: false, closed: false };
+        let mut client = Self {
+            stream,
+            io_timeout: cfg.io_timeout,
+            capabilities: PgServerCapabilities::default(),
+            in_copy_both: false,
+            closed: false,
+        };
         client.send_startup(cfg)?;
-        client.finish_startup(&cfg.user, cfg.auth_credential.as_deref())?;
+        client.finish_startup(cfg)?;
         Ok(client)
     }
+
+    /// Returns server capabilities detected from startup `ParameterStatus` & flavor config.
+    #[inline]
+    pub fn capabilities(&self) -> &PgServerCapabilities { &self.capabilities }
 
     /// Returns `true` if this replication connection is encrypted with `rustls` TLS.
     #[inline]
@@ -136,33 +152,23 @@ impl PgReplicationClient {
     }
 
     fn send_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
-        let mut body = Vec::with_capacity(128);
-        body.extend_from_slice(&PG_PROTOCOL_V3.to_be_bytes());
-        for (k, v) in [
-            ("user", cfg.user.as_str()),
-            ("database", cfg.database.as_str()),
-            ("replication", "database"),
-            ("client_encoding", "UTF8"),
-        ] {
-            body.extend_from_slice(k.as_bytes());
-            body.push(0);
-            body.extend_from_slice(v.as_bytes());
-            body.push(0);
-        }
-        body.push(0);
-
-        let total_len = i32::try_from(body.len() + 4)
-            .map_err(|_| PgWalError::Protocol("startup packet too large".into()))?;
-        let mut packet = Vec::with_capacity(total_len as usize);
-        packet.extend_from_slice(&total_len.to_be_bytes());
-        packet.extend_from_slice(&body);
+        let packet = build_pg_startup_packet(
+            &[
+                ("user", cfg.user.as_str()),
+                ("database", cfg.database.as_str()),
+                ("replication", "database"),
+                ("client_encoding", "UTF8"),
+            ],
+            cfg.startup_options.as_deref(),
+        )?;
         self.write_all_flushed(&packet)
     }
 
-    fn finish_startup(&mut self, user: &str, auth_credential: Option<&str>) -> Result<(), PgWalError> {
-        let _ = run_pg_startup_auth(&mut self.stream, user, auth_credential).inspect_err(|_| {
+    fn finish_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
+        let outcome = run_pg_startup_auth(&mut self.stream, cfg).inspect_err(|_| {
             self.closed = true;
         })?;
+        self.capabilities = outcome.capabilities;
         Ok(())
     }
 

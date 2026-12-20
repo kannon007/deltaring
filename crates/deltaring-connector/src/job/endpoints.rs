@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 pub use crate::job::endpoints_common::{
-    DropPolicySpec, MysqlSinkCommitMode, PgSinkCommitMode, RedactedString,
+    DropPolicySpec, MysqlSinkCommitMode, PgFlavorSpec, PgSinkCommitMode, RedactedString,
 };
 pub(crate) use crate::job::endpoints_common::{de_opt_u16_or_str, de_u16_or_str};
 use crate::job::endpoints_m2::{
@@ -37,6 +37,7 @@ fn d_io_ms() -> u64 { 10_000 }
 fn d_default_ns() -> String { "default".into() }
 fn d_batch_size() -> usize { 4_096 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SourceConfig {
@@ -64,6 +65,10 @@ pub enum SourceConfig {
         heartbeat_interval_ms: u64,
         #[serde(default = "d_true")]
         streaming_v2: bool,
+        #[serde(default)]
+        startup_options: Option<String>,
+        #[serde(default)]
+        flavor: PgFlavorSpec,
         #[serde(default)]
         tls: Option<TlsConfigSpec>,
     },
@@ -127,6 +132,10 @@ pub enum SourceConfig {
         #[serde(default = "d_io_ms")]
         io_timeout_ms: u64,
         #[serde(default)]
+        startup_options: Option<String>,
+        #[serde(default)]
+        flavor: PgFlavorSpec,
+        #[serde(default)]
         tls: Option<TlsConfigSpec>,
     },
     Iceberg {
@@ -155,6 +164,7 @@ pub enum SourceConfig {
     Sidecar(SidecarSourceConfig),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SinkConfig {
@@ -181,6 +191,10 @@ pub enum SinkConfig {
         #[serde(default = "d_io_ms")]
         io_timeout_ms: u64,
         #[serde(default)]
+        startup_options: Option<String>,
+        #[serde(default)]
+        flavor: PgFlavorSpec,
+        #[serde(default)]
         tls: Option<TlsConfigSpec>,
     },
     Mysql {
@@ -206,6 +220,10 @@ pub enum SinkConfig {
         connect_timeout_ms: u64,
         #[serde(default = "d_io_ms")]
         io_timeout_ms: u64,
+        #[serde(default)]
+        startup_options: Option<String>,
+        #[serde(default)]
+        flavor: PgFlavorSpec,
         #[serde(default)]
         tls: Option<TlsConfigSpec>,
     },

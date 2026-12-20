@@ -20,15 +20,7 @@ use deltaring_connector::{
 
 #[cfg(feature = "lakehouse")]
 pub fn build_s3_backend(spec: &S3EndpointSpec) -> Result<Arc<dyn crate::lakehouse::SyncObjectBackend>, ConnectorError> {
-    let mut cfg = crate::lakehouse::S3SyncConfig::new(&spec.endpoint, &spec.bucket).with_prefix(&spec.prefix);
-    cfg.region = spec.region.clone();
-    cfg.access_key = spec.access_key.clone();
-    cfg.secret_key = spec.secret_key.as_ref().map(|s| s.as_str().to_string());
-    cfg.session_token = spec.session_token.as_ref().map(|s| s.as_str().to_string());
-    cfg.connect_timeout = Duration::from_millis(spec.connect_timeout_ms.max(100));
-    cfg.io_timeout = Duration::from_millis(spec.io_timeout_ms.max(100));
-    cfg.tls = spec.tls.clone();
-    Ok(Arc::new(crate::lakehouse::S3SyncBackend::new(cfg)?))
+    Ok(Arc::new(crate::lakehouse::S3SyncBackend::from_endpoint_spec(spec)?))
 }
 
 #[cfg(feature = "lakehouse")]
@@ -144,17 +136,7 @@ pub(crate) fn open_m2_batch_source(
         }
         #[cfg(feature = "lakehouse")]
         SourceConfig::IcebergRest(c) => {
-            let tid = TableId::new(&c.namespace, &c.table);
-            let client = build_rest_client(
-                &c.uri, c.warehouse.as_deref(), c.prefix.as_deref(),
-                c.token.as_ref(), c.user.as_deref(), c.password.as_ref(),
-                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
-            )?;
-            let backend = build_rest_storage_backend(c.s3.as_ref(), c.local_warehouse_dir.as_deref(), &tid)?;
-            let src = crate::lakehouse::IcebergRestSource::open(
-                &client, backend, tid, c.pk_columns.clone(), c.batch_size, c.from_snapshot_id,
-            )?;
-            Ok(Some(Box::new(src)))
+            Ok(Some(Box::new(crate::lakehouse::IcebergRestSource::open_from_source_config(c)?)))
         }
         #[cfg(not(feature = "lakehouse"))]
         SourceConfig::IcebergRest(_) => Err(ConnectorError::InvalidInput("IcebergRest source requires feature 'lakehouse'".into())),
@@ -167,14 +149,7 @@ pub(crate) fn open_m2_batch_source(
             } else {
                 return Err(ConnectorError::InvalidInput("files source requires path or s3".into()));
             };
-            let explicit_schema = if c.schema.is_empty() { None } else { Some(deltaring_connector::columns_to_arrow_schema(&c.schema)?) };
-            let delim = c.delimiter.as_deref().and_then(|s| s.as_bytes().first().copied()).unwrap_or(b',');
-            let fcfg = crate::lakehouse::ObjectStoreFilesSourceConfig {
-                table_id: TableId::new(&c.namespace, &c.table), prefix: c.prefix.clone(), glob: c.glob.clone(),
-                format: c.format, explicit_schema, pk_columns: c.pk_columns.clone(), delimiter: delim,
-                has_header: c.has_header, null_literal: c.null_literal.clone(), batch_size: c.batch_size, pipeline_id,
-            };
-            Ok(Some(Box::new(crate::lakehouse::ObjectStoreFilesSource::new(backend, fcfg))))
+            Ok(Some(Box::new(crate::lakehouse::ObjectStoreFilesSource::from_source_config(backend, c, pipeline_id)?)))
         }
         #[cfg(not(feature = "lakehouse"))]
         SourceConfig::Files(_) => Err(ConnectorError::InvalidInput("Files source requires feature 'lakehouse'".into())),
@@ -246,15 +221,7 @@ pub(crate) fn open_m2_table_sink(
         )),
         #[cfg(feature = "lakehouse")]
         SinkConfig::IcebergRest(c) => {
-            let client = build_rest_client(
-                &c.uri, c.warehouse.as_deref(), c.prefix.as_deref(),
-                c.token.as_ref(), c.user.as_deref(), c.password.as_ref(),
-                c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
-            )?;
-            let backend = build_rest_storage_backend(c.s3.as_ref(), c.local_warehouse_dir.as_deref(), target_table)?;
-            Ok(Some(Box::new(crate::lakehouse::IcebergRestSink::new(
-                client, backend, target_table.clone(), pk_columns.to_vec(), c.partition_by.clone(),
-            ))))
+            Ok(Some(Box::new(crate::lakehouse::IcebergRestSink::from_sink_config(c, target_table, pk_columns)?)))
         }
         #[cfg(not(feature = "lakehouse"))]
         SinkConfig::IcebergRest(_) => Err(ConnectorError::InvalidInput("IcebergRest sink requires feature 'lakehouse'".into())),
@@ -267,14 +234,7 @@ pub(crate) fn open_m2_table_sink(
             } else {
                 return Err(ConnectorError::InvalidInput("files sink requires path or s3".into()));
             };
-            let delim = c.delimiter.as_deref().and_then(|s| s.as_bytes().first().copied()).unwrap_or(b',');
-            let fcfg = crate::lakehouse::ObjectStoreFilesSinkConfig {
-                table_id: target_table.clone(), prefix: c.prefix.clone(), format: c.format,
-                partition_by: c.partition_by.clone(), max_rows_per_file: c.max_rows_per_file,
-                max_bytes_per_file: c.max_bytes_per_file, delimiter: delim, write_header: c.write_header,
-                null_literal: c.null_literal.clone(), pipeline_id,
-            };
-            Ok(Some(Box::new(crate::lakehouse::ObjectStoreFilesSink::new(backend, fcfg))))
+            Ok(Some(Box::new(crate::lakehouse::ObjectStoreFilesSink::from_sink_config(backend, c, target_table, pipeline_id)?)))
         }
         #[cfg(not(feature = "lakehouse"))]
         SinkConfig::Files(_) => Err(ConnectorError::InvalidInput("Files sink requires feature 'lakehouse'".into())),

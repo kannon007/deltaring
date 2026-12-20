@@ -322,8 +322,19 @@ pub(crate) fn format_canonical_type(dt: &DataType) -> Result<String, PlanError> 
         DataType::Binary | DataType::BinaryView | DataType::LargeBinary => "BinaryView".into(),
         DataType::Date32 => "Date32".into(),
         DataType::Time64(TimeUnit::Microsecond) => "Time64(Microsecond)".into(),
-        DataType::Timestamp(_, None) => "Timestamp(Microsecond)".into(),
-        DataType::Timestamp(_, Some(_)) => "Timestamptz".into(),
+        DataType::Timestamp(u, None) => format!("Timestamp({u:?})"),
+        DataType::Timestamp(u, Some(tz)) => {
+            if tz.trim().is_empty() {
+                return Err(PlanError::SqlCompile(
+                    "empty timezone in stream_join right Timestamp column".into(),
+                ));
+            }
+            if tz.as_ref() == "None" || tz.starts_with("Some(") || tz.starts_with('"') {
+                format!("Timestamp({u:?}, Some(\"{tz}\"))")
+            } else {
+                format!("Timestamp({u:?}, {tz})")
+            }
+        }
         DataType::Decimal128(p, s) => format!("Decimal128({p}, {s})"),
         other => return Err(PlanError::SqlCompile(format!("unsupported stream_join right column type {other:?}"))),
     })

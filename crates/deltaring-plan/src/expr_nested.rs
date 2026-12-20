@@ -41,7 +41,12 @@ pub(crate) fn eval_struct_field_named(
     let child = st
         .column_by_name(field_name)
         .ok_or_else(|| PlanError::ExprEval(format!("struct has no field '{field_name}'")))?;
-    let out = if st.null_count() == 0 {
+    let out = if st.null_count() == 0
+        || matches!(
+            child.data_type(),
+            DataType::Null | DataType::Union(_, _) | DataType::RunEndEncoded(_, _)
+        )
+    {
         Arc::clone(child)
     } else {
         let merged = NullBuffer::union(st.nulls(), child.nulls());

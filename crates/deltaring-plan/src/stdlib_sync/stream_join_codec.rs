@@ -99,10 +99,43 @@ pub(crate) fn save_bloom(
     blob
 }
 
+fn parse_time_unit(s: &str) -> Option<TimeUnit> {
+    match s.trim() {
+        "Second" => Some(TimeUnit::Second),
+        "Millisecond" => Some(TimeUnit::Millisecond),
+        "Microsecond" => Some(TimeUnit::Microsecond),
+        "Nanosecond" => Some(TimeUnit::Nanosecond),
+        _ => None,
+    }
+}
+
+fn parse_timestamp_type(other: &str) -> Option<DataType> {
+    if let Some(inner) = other.strip_prefix("Timestamptz(").and_then(|s| s.strip_suffix(')')) {
+        return parse_time_unit(inner).map(|u| DataType::Timestamp(u, Some(Arc::from("UTC"))));
+    }
+    let inner = other.strip_prefix("Timestamp(")?.strip_suffix(')')?;
+    let Some((unit_s, tz_s)) = inner.split_once(',') else {
+        return parse_time_unit(inner).map(|u| DataType::Timestamp(u, None));
+    };
+    let unit = parse_time_unit(unit_s)?;
+    let tz_raw = tz_s.trim();
+    if tz_raw == "None" {
+        return Some(DataType::Timestamp(unit, None));
+    }
+    let unwrapped = match tz_raw.strip_prefix("Some(") {
+        Some(rest) => rest.strip_suffix(')')?.trim(),
+        None => tz_raw,
+    };
+    let tz = match unwrapped.strip_prefix('"') {
+        Some(rest) => rest.strip_suffix('"')?,
+        None => unwrapped,
+    };
+    (!tz.trim().is_empty()).then(|| DataType::Timestamp(unit, Some(Arc::from(tz))))
+}
+
 /// Parses a canonical Arrow type name supported by `StreamJoinConfig::right_value_types`.
 pub(crate) fn parse_canonical_arrow_type(name: &str) -> Result<DataType, String> {
-    let trimmed = name.trim();
-    match trimmed {
+    match name.trim() {
         "Boolean" => Ok(DataType::Boolean),
         "Int8" => Ok(DataType::Int8),
         "Int16" => Ok(DataType::Int16),
@@ -118,13 +151,16 @@ pub(crate) fn parse_canonical_arrow_type(name: &str) -> Result<DataType, String>
         "BinaryView" => Ok(DataType::BinaryView),
         "Date32" => Ok(DataType::Date32),
         "Time64(Microsecond)" => Ok(DataType::Time64(TimeUnit::Microsecond)),
-        "Timestamp(Microsecond)" | "Timestamp(Microsecond, None)" => Ok(DataType::Timestamp(TimeUnit::Microsecond, None)),
-        "Timestamptz" | "Timestamptz(Microsecond)" | "Timestamp(Microsecond, UTC)"
-        | "Timestamp(Microsecond, Some(\"UTC\"))" => Ok(DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))),
+        "Timestamptz" => Ok(DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC")))),
         other => {
+            if let Some(ts) = parse_timestamp_type(other) {
+                return Ok(ts);
+            }
             if let Some((p_s, s_s)) = other.strip_prefix("Decimal128(").and_then(|s| s.strip_suffix(')')).and_then(|i| i.split_once(',')) {
                 if let (Ok(p), Ok(s)) = (p_s.trim().parse::<u8>(), s_s.trim().parse::<i8>()) {
-                    if (1..=38).contains(&p) && s >= 0 && (s as u8) <= p { return Ok(DataType::Decimal128(p, s)); }
+                    if (1..=38).contains(&p) && (-38..=(p as i8)).contains(&s) {
+                        return Ok(DataType::Decimal128(p, s));
+                    }
                 }
             }
             Err(format!("unsupported stream_join right_value_types entry '{other}'"))
@@ -158,63 +194,28 @@ pub(crate) fn build_configured_right_schema(
 
 /// Extracts a projected `Schema` containing only `indices` from `src_schema`.
 pub(crate) fn extract_projected_schema(src_schema: &Schema, indices: &[usize]) -> SchemaRef {
-    let fields: Vec<Arc<Field>> = indices
-        .iter()
-        .map(|&i| Arc::new(src_schema.field(i).clone()))
-        .collect();
-    Arc::new(Schema::new(fields))
+    Arc::new(Schema::new(indices.iter().map(|&i| Arc::new(src_schema.field(i).clone())).collect::<Vec<_>>()))
 }
 
 /// Encodes the projected `indices` columns of `payload` into `arrow-row` bytes.
-pub(crate) fn encode_projected_rows(
-    payload: &RecordBatch,
-    indices: &[usize],
-) -> Result<Rows, CoreError> {
-    let fields: Vec<SortField> = indices
-        .iter()
-        .map(|&i| SortField::new(payload.column(i).data_type().clone()))
-        .collect();
-    let cols: Vec<ArrayRef> = indices
-        .iter()
-        .map(|&i| Arc::clone(payload.column(i)))
-        .collect();
-    let conv = RowConverter::new(fields)?;
-    Ok(conv.convert_columns(&cols)?)
+pub(crate) fn encode_projected_rows(payload: &RecordBatch, indices: &[usize]) -> Result<Rows, CoreError> {
+    let fields: Vec<SortField> = indices.iter().map(|&i| SortField::new(payload.column(i).data_type().clone())).collect();
+    let cols: Vec<ArrayRef> = indices.iter().map(|&i| Arc::clone(payload.column(i))).collect();
+    Ok(RowConverter::new(fields)?.convert_columns(&cols)?)
 }
 
 /// Promotes every field of `schema` to `nullable = true` for canonical DLQ-safe output.
 pub(crate) fn promote_nullable_schema(schema: &Schema) -> SchemaRef {
-    let fields: Vec<Arc<Field>> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            Arc::new(
-                Field::new(f.name(), f.data_type().clone(), true)
-                    .with_metadata(f.metadata().clone()),
-            )
-        })
+    let fields: Vec<Arc<Field>> = schema.fields().iter()
+        .map(|f| Arc::new(Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone())))
         .collect();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Builds a nullable `Schema` where each right value column is prefixed with `output_prefix`.
-pub(crate) fn build_prefixed_nullable_schema(
-    right_val_schema: &Schema,
-    output_prefix: &str,
-) -> SchemaRef {
-    let fields: Vec<Arc<Field>> = right_val_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            Arc::new(
-                Field::new(
-                    format!("{output_prefix}{}", f.name()),
-                    f.data_type().clone(),
-                    true,
-                )
-                .with_metadata(f.metadata().clone()),
-            )
-        })
+pub(crate) fn build_prefixed_nullable_schema(right_val_schema: &Schema, output_prefix: &str) -> SchemaRef {
+    let fields: Vec<Arc<Field>> = right_val_schema.fields().iter()
+        .map(|f| Arc::new(Field::new(format!("{output_prefix}{}", f.name()), f.data_type().clone(), true).with_metadata(f.metadata().clone())))
         .collect();
     Arc::new(Schema::new(fields))
 }
@@ -400,19 +401,33 @@ mod tests {
         assert_eq!(parse_canonical_arrow_type("UInt64").unwrap(), DataType::UInt64);
         assert_eq!(parse_canonical_arrow_type("Date32").unwrap(), DataType::Date32);
         assert_eq!(parse_canonical_arrow_type("Time64(Microsecond)").unwrap(), DataType::Time64(TimeUnit::Microsecond));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Second)").unwrap(), DataType::Timestamp(TimeUnit::Second, None));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Millisecond)").unwrap(), DataType::Timestamp(TimeUnit::Millisecond, None));
         assert_eq!(parse_canonical_arrow_type("Timestamp(Microsecond)").unwrap(), DataType::Timestamp(TimeUnit::Microsecond, None));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Nanosecond)").unwrap(), DataType::Timestamp(TimeUnit::Nanosecond, None));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Millisecond, None)").unwrap(), DataType::Timestamp(TimeUnit::Millisecond, None));
         assert_eq!(parse_canonical_arrow_type("Timestamp(Microsecond, None)").unwrap(), DataType::Timestamp(TimeUnit::Microsecond, None));
         assert_eq!(parse_canonical_arrow_type("Timestamptz").unwrap(), DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))));
+        assert_eq!(parse_canonical_arrow_type("Timestamptz(Millisecond)").unwrap(), DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))));
         assert_eq!(parse_canonical_arrow_type("Timestamptz(Microsecond)").unwrap(), DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Millisecond, UTC)").unwrap(), DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))));
         assert_eq!(parse_canonical_arrow_type("Timestamp(Microsecond, UTC)").unwrap(), DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))));
         assert_eq!(parse_canonical_arrow_type("Timestamp(Microsecond, Some(\"UTC\"))").unwrap(), DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Nanosecond, America/New_York)").unwrap(), DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("America/New_York"))));
+        assert_eq!(parse_canonical_arrow_type("Timestamp(Second, Some(\"+08:00\"))").unwrap(), DataType::Timestamp(TimeUnit::Second, Some(Arc::from("+08:00"))));
         assert_eq!(parse_canonical_arrow_type("Decimal128(10, 2)").unwrap(), DataType::Decimal128(10, 2));
         assert_eq!(parse_canonical_arrow_type("Decimal128(38,0)").unwrap(), DataType::Decimal128(38, 0));
+        assert_eq!(parse_canonical_arrow_type("Decimal128(5, -1)").unwrap(), DataType::Decimal128(5, -1));
+        assert_eq!(parse_canonical_arrow_type("Decimal128(38, -38)").unwrap(), DataType::Decimal128(38, -38));
 
+        assert!(parse_canonical_arrow_type("Timestamp(Bogus)").is_err());
+        assert!(parse_canonical_arrow_type("Timestamp(Microsecond, )").is_err());
+        assert!(parse_canonical_arrow_type("Timestamp(Microsecond, Some(\"\"))").is_err());
+        assert!(parse_canonical_arrow_type("Timestamp(Microsecond, Some(\"UTC\")").is_err());
         assert!(parse_canonical_arrow_type("Decimal128").is_err());
         assert!(parse_canonical_arrow_type("Decimal128(0, 0)").is_err());
         assert!(parse_canonical_arrow_type("Decimal128(39, 2)").is_err());
-        assert!(parse_canonical_arrow_type("Decimal128(5, -1)").is_err());
+        assert!(parse_canonical_arrow_type("Decimal128(5, -39)").is_err());
         assert!(parse_canonical_arrow_type("Decimal128(5, 6)").is_err());
     }
 }

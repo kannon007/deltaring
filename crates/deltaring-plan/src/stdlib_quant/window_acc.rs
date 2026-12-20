@@ -6,14 +6,18 @@ use std::sync::Arc;
 use arrow_array::{ArrayRef, Float64Array, Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use deltaring_core::{deterministic_hash64, CoreError, DlqEntry, DlqErrorCode, FrameEnvelope};
+use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch, DlqEntry, DlqErrorCode, FrameEnvelope};
 use deltaring_ring::OperatorStateSchema;
-use deltaring_state::{VNodePagedColumn, VNodeState};
+use deltaring_state::{VNodeBlobColumn, VNodePagedColumn, VNodeState};
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
 use crate::stdlib_quant::event_time_window::EventTimeWindowConfig;
-use crate::stdlib_quant::window_extremes::{COL_EXTREMES, COL_EXT_BLK, COL_EXT_FLAGS, COL_MAX, COL_MIN};
+use crate::stdlib_quant::window_extremes::{
+    ExtremesCols, COL_EXTREMES, COL_EXT_BLK, COL_EXT_FLAGS, COL_MAX, COL_MIN,
+};
+use crate::stdlib_sync::common::build_dlq_mask;
+use crate::stdlib_sync::row_codec::{relax_dict_nullability, restore_decoded_column};
 
 pub(crate) const MAX_SLIDING_PANES_PER_EVENT: i128 = 1024;
 const SCALAR_PIPELINE_ID: &str = "__win_pipeline_id";
@@ -222,8 +226,8 @@ pub(crate) fn build_window_output_schema(key_schema: &Schema, aggs: &[WindowAggK
 pub(crate) fn build_window_output_batch(
     key_schema: &SchemaRef,
     aggs: &[WindowAggKind],
-    flushed: Vec<FlushedWindow>,
-    dirty_rows: Vec<(Vec<u8>, DlqErrorCode)>,
+    flushed: &[FlushedWindow],
+    dirty_rows: &[(Vec<u8>, DlqErrorCode)],
 ) -> Result<(RecordBatch, Vec<bool>, Vec<DlqEntry>), CoreError> {
     let total = flushed.len() + dirty_rows.len();
     let out_schema = build_window_output_schema(key_schema, aggs);
@@ -239,13 +243,13 @@ pub(crate) fn build_window_output_batch(
     let sort_fields: Vec<SortField> = key_schema
         .fields()
         .iter()
-        .map(|f| SortField::new(f.data_type().clone()))
+        .map(|f| SortField::new(relax_dict_nullability(f.data_type())))
         .collect();
     let converter = RowConverter::new(sort_fields)?;
     let parser = converter.parser();
     let mut parsed_keys = Vec::with_capacity(total);
 
-    for w in &flushed {
+    for w in flushed {
         parsed_keys.push(parser.parse(&w.key_bytes));
         starts.push(w.w_start);
         ends.push(w.w_end);
@@ -254,7 +258,7 @@ pub(crate) fn build_window_output_batch(
         }
         out_dlq.push(false);
     }
-    for (kb, code) in &dirty_rows {
+    for (kb, code) in dirty_rows {
         out_entries.push(DlqEntry { row_offset: parsed_keys.len() as u32, code: *code });
         parsed_keys.push(parser.parse(kb));
         starts.push(0);
@@ -265,7 +269,11 @@ pub(crate) fn build_window_output_batch(
         out_dlq.push(true);
     }
 
-    let mut cols: Vec<ArrayRef> = converter.convert_rows(parsed_keys)?;
+    let decoded_keys = converter.convert_rows(parsed_keys)?;
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(out_schema.fields().len());
+    for (col, key_field) in decoded_keys.into_iter().zip(key_schema.fields()) {
+        cols.push(restore_decoded_column(col, key_field)?);
+    }
     cols.push(Arc::new(Int64Array::from(starts)));
     cols.push(Arc::new(Int64Array::from(ends)));
     for buf in agg_bufs {
@@ -274,6 +282,51 @@ pub(crate) fn build_window_output_batch(
     let opts = RecordBatchOptions::new().with_row_count(Some(total));
     let payload = RecordBatch::try_new_with_options(out_schema, cols, &opts)?;
     Ok((payload, out_dlq, out_entries))
+}
+
+/// Collects and canonically sorts all closed windows ready for output without mutating state.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_flushed_windows(
+    to_close: &[(i64, u32)],
+    close_cutoff: i64,
+    ttl_cutoff: Option<i64>,
+    w_start_col: &VNodePagedColumn<i64>,
+    count_col: &VNodePagedColumn<i64>,
+    sum_col: &VNodePagedColumn<f64>,
+    key_row_col: &VNodeBlobColumn,
+    ext_cols: Option<&ExtremesCols>,
+) -> Vec<FlushedWindow> {
+    let mut flushed = Vec::with_capacity(to_close.len());
+    for &(w_end, eid) in to_close {
+        let count = count_col.get(eid);
+        let expired_silent = w_end > close_cutoff && ttl_cutoff.is_some_and(|tc| w_end <= tc);
+        if count > 0 && !expired_silent {
+            if let Some(kb) = key_row_col.get_bytes(eid) {
+                let (min_val, max_val) = ext_cols.map_or((0.0, 0.0), |ec| ec.compute_min_max(eid));
+                flushed.push(FlushedWindow {
+                    w_end, w_start: w_start_col.get(eid), key_bytes: kb.to_vec(), count,
+                    sum: sum_col.get(eid), min_val, max_val,
+                });
+            }
+        }
+    }
+    flushed.sort_by(|a, b| (a.w_end, a.w_start, a.key_bytes.as_slice()).cmp(&(b.w_end, b.w_start, b.key_bytes.as_slice())));
+    flushed
+}
+
+/// Builds and validates a complete window output `DeltaBatch` before retiring closed state slots.
+pub(crate) fn build_window_delta_batch(
+    key_schema: &SchemaRef,
+    aggs: &[WindowAggKind],
+    flushed: &[FlushedWindow],
+    dirty_rows: &[(Vec<u8>, DlqErrorCode)],
+    envelope: FrameEnvelope,
+) -> Result<DeltaBatch, CoreError> {
+    let (payload, out_dlq, out_entries) =
+        build_window_output_batch(key_schema, aggs, flushed, dirty_rows)?;
+    let mut out = DeltaBatch::try_new(envelope, payload, build_dlq_mask(&out_dlq), None)?;
+    out.dlq_entries = out_entries;
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

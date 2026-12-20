@@ -7,13 +7,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_cast::cast;
 use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use arrow_select::concat::concat_batches;
 use deltaring_core::CoreError;
 use deltaring_state::VNodeState;
 use serde::{Deserialize, Serialize};
+
+pub(crate) use crate::stdlib_sync::row_restore::{relax_dict_nullability, restore_decoded_column};
 
 pub(crate) const META_ROW_SCHEMAS: &str = "__row_schemas";
 pub(crate) const COL_ROW_BLOB: &str = "__row_blob";
@@ -58,6 +59,15 @@ fn schema_to_desc(schema: &Schema) -> SchemaDesc {
 
 fn converter_for_types(types: impl IntoIterator<Item = DataType>) -> Result<RowConverter, CoreError> {
     Ok(RowConverter::new(types.into_iter().map(SortField::new).collect())?)
+}
+
+fn decode_converter_for_types(types: impl IntoIterator<Item = DataType>) -> Result<RowConverter, CoreError> {
+    Ok(RowConverter::new(
+        types
+            .into_iter()
+            .map(|dt| SortField::new(relax_dict_nullability(&dt)))
+            .collect(),
+    )?)
 }
 
 /// Encodes all columns of `payload` in a single vectorized `RowConverter::convert_columns` call.
@@ -112,15 +122,15 @@ pub(crate) fn decode_emitted_rows(
         return Ok(RecordBatch::new_empty(Arc::clone(target_schema)));
     }
     if emitted.all_cur {
-        let conv = converter_for_types(target_schema.fields().iter().map(|f| f.data_type().clone()))?;
+        let conv = decode_converter_for_types(target_schema.fields().iter().map(|f| f.data_type().clone()))?;
         let parser = conv.parser();
         let parsed: Vec<_> = emitted.ranges.iter().map(|&(_, s, e)| parser.parse(&emitted.bytes[s..e])).collect();
-        let mut cols = conv.convert_rows(parsed)?;
-        for (col, tf) in cols.iter_mut().zip(target_schema.fields()) {
-            if col.data_type() != tf.data_type() {
-                *col = cast(col, tf.data_type())?;
-            }
-        }
+        let cols = conv
+            .convert_rows(parsed)?
+            .into_iter()
+            .zip(target_schema.fields())
+            .map(|(col, tf)| restore_decoded_column(col, tf))
+            .collect::<Result<Vec<_>, _>>()?;
         let opts = RecordBatchOptions::new().with_row_count(Some(emitted.len()));
         return Ok(RecordBatch::try_new_with_options(Arc::clone(target_schema), cols, &opts)?);
     }
@@ -142,7 +152,7 @@ pub(crate) fn decode_emitted_rows(
                 let desc = schemas
                     .get(sid as usize)
                     .ok_or_else(|| corrupt_err(&format!("unknown schema_id {sid} in __row_schemas")))?;
-                let conv = converter_for_types(desc.iter().map(|(_, dt, _)| dt.clone()))?;
+                let conv = decode_converter_for_types(desc.iter().map(|(_, dt, _)| dt.clone()))?;
                 e.insert((desc, conv))
             }
         };
@@ -153,8 +163,7 @@ pub(crate) fn decode_emitted_rows(
         let mut aligned: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
         for tf in target_schema.fields() {
             if let Some(src_idx) = desc.iter().position(|(name, _, _)| name == tf.name()) {
-                let col = &decoded_cols[src_idx];
-                aligned.push(if col.data_type() == tf.data_type() { Arc::clone(col) } else { cast(col, tf.data_type())? });
+                aligned.push(restore_decoded_column(Arc::clone(&decoded_cols[src_idx]), tf)?);
             } else if tf.is_nullable() {
                 aligned.push(new_null_array(tf.data_type(), run_len));
             } else {

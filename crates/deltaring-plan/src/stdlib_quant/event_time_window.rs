@@ -18,13 +18,13 @@ use serde::{Deserialize, Serialize};
 use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_quant::window_acc::{
-    assign_windows, build_window_output_batch, check_panes_finite, persist_window_envelope_meta,
-    read_window_envelope_meta, validate_window_config, window_state_signature, FlushedWindow,
-    WindowAggKind, WindowKind,
+    assign_windows, build_window_delta_batch, check_panes_finite, collect_flushed_windows,
+    persist_window_envelope_meta, read_window_envelope_meta, validate_window_config,
+    window_state_signature, WindowAggKind, WindowKind,
 };
 use crate::stdlib_quant::window_extremes::ExtremesCols;
 use crate::stdlib_sync::common::{
-    build_dlq_mask, encode_key_rows, has_null_in_cols, parse_strict_config, prepare_null_masks,
+    encode_key_rows, has_null_in_cols, parse_strict_config, prepare_null_masks,
     resolve_column_indices,
 };
 use crate::stdlib_sync::row_codec::{decode_schema_json, encode_schema_json};
@@ -129,18 +129,6 @@ impl EventTimeWindowCartridge {
         Ok(())
     }
 
-    fn resolve_key_schema(&mut self, state: &VNodeState) -> Result<Option<SchemaRef>, CoreError> {
-        let (key, cur_tag) = ((state.vnode_id, state.slot_id), state.state_tag());
-        if let Some(s) = self.open_cache.get(&key).filter(|c| c.tag == cur_tag).and_then(|c| c.key_schema.as_ref()) {
-            return Ok(Some(Arc::clone(s)));
-        }
-        let schema = state.get_meta_blob(META_KEY_SCHEMA).map(decode_schema_json).transpose()?;
-        if let (Some(c), Some(s)) = (self.open_cache.get_mut(&key).filter(|c| c.tag == cur_tag), &schema) {
-            c.key_schema = Some(Arc::clone(s));
-        }
-        Ok(schema)
-    }
-
     fn build_window_key(buf: &mut Vec<u8>, w_end: i64, w_start: i64, kb: &[u8]) {
         buf.clear();
         buf.push(WIN_KEY_TAG);
@@ -149,16 +137,17 @@ impl EventTimeWindowCartridge {
         buf.extend_from_slice(kb);
     }
 
-    fn flush_closed_windows(&mut self, state: &mut VNodeState, wm: i64) -> Result<Vec<FlushedWindow>, CoreError> {
-        if wm == i64::MIN {
-            return Ok(Vec::new());
-        }
+    fn flush_closed_and_build(
+        &mut self,
+        state: &mut VNodeState,
+        wm: i64,
+        key_schema: Option<&SchemaRef>,
+        dirty_rows: &[(Vec<u8>, DlqErrorCode)],
+        envelope_for: impl FnOnce(usize) -> FrameEnvelope,
+    ) -> Result<(Option<DeltaBatch>, usize), CoreError> {
         let pre_tag = state.state_tag();
         let prev = state.get_scalar_i64(SCALAR_WM).unwrap_or(i64::MIN);
         let effective_wm = prev.max(wm);
-        if effective_wm != prev {
-            state.set_scalar_i64(SCALAR_WM, effective_wm);
-        }
 
         let (mut w_start_col, mut w_end_col) = (state.take_i64_col(COL_W_START), state.take_i64_col(COL_W_END));
         let (mut count_col, mut sum_col) = (state.take_i64_col(COL_COUNT), state.take_f64_col(COL_SUM));
@@ -166,34 +155,46 @@ impl EventTimeWindowCartridge {
         let mut ext_cols = self.needs_extremes.then(|| ExtremesCols::take(state));
         let cache_key = (state.vnode_id, state.slot_id);
 
-        let res: Result<Vec<FlushedWindow>, CoreError> = (|| {
+        let res: Result<(Option<DeltaBatch>, usize), CoreError> = (|| {
             let close_cutoff = effective_wm.saturating_sub(self.config.allowed_lateness);
             let ttl_cutoff = self.config.max_open_window_ttl.map(|t| effective_wm.saturating_sub(t));
             let max_cutoff = ttl_cutoff.map_or(close_cutoff, |t| close_cutoff.max(t));
-            let open_set = &mut self.ensure_cached_state(state, pre_tag, &w_end_col, &key_row_col)?.open_set;
-            let to_close: Vec<(i64, u32)> = open_set.range(..=(max_cutoff, u32::MAX)).copied().collect();
-            let mut flushed = Vec::with_capacity(to_close.len());
+            let (to_close, cached_schema) = {
+                let cached = self.ensure_cached_state(state, pre_tag, &w_end_col, &key_row_col)?;
+                (
+                    cached.open_set.range(..=(max_cutoff, u32::MAX)).copied().collect::<Vec<_>>(),
+                    cached.key_schema.clone(),
+                )
+            };
 
+            let flushed = collect_flushed_windows(
+                &to_close, close_cutoff, ttl_cutoff,
+                &w_start_col, &count_col, &sum_col, &key_row_col, ext_cols.as_ref(),
+            );
+
+            // Decode and validate the output batch BEFORE retiring any closed window slots or advancing SCALAR_WM.
+            let effective_schema = key_schema.cloned().or(cached_schema);
+            let built = if key_schema.is_some() || (!flushed.is_empty() && effective_schema.is_some()) {
+                let ks = effective_schema.as_ref().expect("effective_schema checked");
+                Some(build_window_delta_batch(
+                    ks, &self.config.aggregations, &flushed, dirty_rows, envelope_for(flushed.len()),
+                )?)
+            } else {
+                None
+            };
+
+            let open_set = &mut self.open_cache.get_mut(&cache_key).expect("open_cache").open_set;
             for (w_end, eid) in to_close {
                 open_set.remove(&(w_end, eid));
-                let count = count_col.get(eid);
-                let expired_silent = w_end > close_cutoff && ttl_cutoff.is_some_and(|tc| w_end <= tc);
-                if count > 0 && !expired_silent {
-                    if let Some(kb) = key_row_col.get_bytes(eid) {
-                        let (min_val, max_val) = ext_cols.as_ref().map_or((0.0, 0.0), |ec| ec.compute_min_max(eid));
-                        flushed.push(FlushedWindow {
-                            w_end, w_start: w_start_col.get(eid), key_bytes: kb.to_vec(), count,
-                            sum: sum_col.get(eid), min_val, max_val,
-                        });
-                    }
-                }
                 w_start_col.reset_slot(eid); w_end_col.reset_slot(eid);
                 count_col.reset_slot(eid); sum_col.reset_slot(eid); key_row_col.reset_slot(eid);
                 if let Some(ref mut ec) = ext_cols { ec.retire_window(state, eid); }
                 state.index.retire_entity(eid);
             }
-            flushed.sort_by(|a, b| (a.w_end, a.w_start, a.key_bytes.as_slice()).cmp(&(b.w_end, b.w_start, b.key_bytes.as_slice())));
-            Ok(flushed)
+            if effective_wm != prev {
+                state.set_scalar_i64(SCALAR_WM, effective_wm);
+            }
+            Ok((built, flushed.len()))
         })();
 
         state.put_i64_col(COL_W_START, w_start_col); state.put_i64_col(COL_W_END, w_end_col);
@@ -350,13 +351,14 @@ impl OperatorCartridge for EventTimeWindowCartridge {
             loop_res?;
         }
 
-        let flushed = if is_final_slice { self.flush_closed_windows(state, ctx.watermark_ts)? } else { Vec::new() };
-        ctx.synthesized_rows += flushed.len() as u64;
-        let (payload, out_dlq, out_entries) =
-            build_window_output_batch(&key_schema, &self.config.aggregations, flushed, dirty_rows)?;
-        let mut out = DeltaBatch::try_new(batch.envelope, payload, build_dlq_mask(&out_dlq), None)?;
-        out.dlq_entries = out_entries;
-        Ok(out)
+        if is_final_slice && ctx.watermark_ts != i64::MIN {
+            let (out, flushed_n) = self.flush_closed_and_build(
+                state, ctx.watermark_ts, Some(&key_schema), &dirty_rows, |_| batch.envelope,
+            )?;
+            ctx.synthesized_rows += flushed_n as u64;
+            return Ok(out.expect("process always builds output batch"));
+        }
+        build_window_delta_batch(&key_schema, &self.config.aggregations, &[], &dirty_rows, batch.envelope)
     }
 
     fn on_watermark(
@@ -366,22 +368,22 @@ impl OperatorCartridge for EventTimeWindowCartridge {
         vnode_id: u16,
         state: &mut VNodeState,
     ) -> Result<Vec<DeltaBatch>, CoreError> {
-        let flushed = self.flush_closed_windows(state, watermark_ts)?;
-        if flushed.is_empty() {
+        if watermark_ts == i64::MIN {
             return Ok(Vec::new());
         }
-        let Some(key_schema) = self.resolve_key_schema(state)? else {
-            return Ok(Vec::new());
-        };
-        let n = flushed.len();
-        ctx.synthesized_rows += n as u64;
-        let (payload, _, _) =
-            build_window_output_batch(&key_schema, &self.config.aggregations, flushed, Vec::new())?;
         let (pipeline_id, table_id, schema_ver) = read_window_envelope_meta(state);
-        let env = FrameEnvelope::new_data(
-            pipeline_id, table_id, vnode_id, ctx.epoch_id, watermark_ts, schema_ver, n as u32,
-        );
-        Ok(vec![DeltaBatch::try_new(env, payload, None, None)?])
+        let (built, n) = self.flush_closed_and_build(state, watermark_ts, None, &[], |cnt| {
+            FrameEnvelope::new_data(
+                pipeline_id, table_id, vnode_id, ctx.epoch_id, watermark_ts, schema_ver, cnt as u32,
+            )
+        })?;
+        Ok(match built {
+            Some(batch) => {
+                ctx.synthesized_rows += n as u64;
+                vec![batch]
+            }
+            None => Vec::new(),
+        })
     }
 }
 

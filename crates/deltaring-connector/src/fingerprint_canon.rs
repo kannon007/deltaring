@@ -296,3 +296,92 @@ fn numeric_cell_scaled_1e6(col: &dyn Array, row: usize) -> Option<i128> {
         _ => None,
     }
 }
+
+impl crate::fingerprint::VNodeFingerprintTracker {
+    /// Verifies BEFORE mutating `self` whether `proj_zsets` forms an exact paired-Z-set delta
+    /// against committed/staged key hashes (rejecting unpaired `+1` overwrites of existing PKs,
+    /// key-only/`NULL`-non-PK deletes, mismatched `-1` retractions, NULL PKs, or `|w| > 1`).
+    pub(crate) fn check_keyed_zsets_exact(
+        &self,
+        proj_zsets: &[DeltaBatch],
+        has_keyed_ops: bool,
+    ) -> Result<bool, ConnectorError> {
+        let Some((store, operator_id, table_ord)) = self.mode.tracked_store() else {
+            return Ok(false);
+        };
+        if has_keyed_ops && proj_zsets.iter().all(|qb| qb.num_rows() == 0) {
+            return Ok(false);
+        }
+        let mut sim: BTreeMap<Vec<u8>, Option<u64>> = BTreeMap::new();
+        for qb in proj_zsets {
+            let key_only_flag =
+                (qb.envelope.flags & deltaring_core::frame_flags::KEY_ONLY_DELETES) != 0;
+            let (clean, valid_weights, _dlq) = deltaring_core::split_valid_and_dlq_with_weights(
+                &qb.payload,
+                qb.dlq_mask.as_ref(),
+                qb.z_weights.as_ref(),
+            )?;
+            let rows = clean.num_rows();
+            if rows == 0 {
+                continue;
+            }
+            if clean.columns().len() != self.view_schema.fields().len() {
+                return Ok(false);
+            }
+            let clean = normalize_to_views(clean)?;
+            let norm_cols: Vec<ArrayRef> = clean
+                .columns()
+                .iter()
+                .enumerate()
+                .map(|(i, c)| canonicalize_hash_column(c, self.view_schema.field(i)))
+                .collect();
+            let pk_cols: Vec<ArrayRef> =
+                self.pk_indices.iter().map(|&i| Arc::clone(&norm_cols[i])).collect();
+            let has_pk_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
+            let pk_rows = self.pk_converter.convert_columns(&pk_cols)?;
+            let full_rows = self.full_converter.convert_columns(&norm_cols)?;
+            let weights_slice = valid_weights.as_deref();
+
+            for r in 0..rows {
+                let weight = weights_slice.map_or(1i32, |w| w[r]);
+                if weight == 0 {
+                    continue;
+                }
+                if (has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r)))
+                    || (weight != 1 && weight != -1)
+                {
+                    return Ok(false);
+                }
+                let pk_bytes = pk_rows.row(r);
+                let row_hash = deltaring_core::deterministic_hash64(full_rows.row(r).as_ref());
+                let cur = match sim.get(pk_bytes.as_ref()) {
+                    Some(v) => *v,
+                    None => {
+                        let vnode = self.vnode_for_key(pk_bytes.as_ref());
+                        Self::lookup_prior_hash(
+                            store.as_ref(),
+                            operator_id,
+                            table_ord,
+                            &self.staged_keys,
+                            vnode,
+                            pk_bytes.as_ref(),
+                            self.pending_overwrite,
+                        )?
+                    }
+                };
+                if weight == 1 {
+                    if cur.is_some() {
+                        return Ok(false);
+                    }
+                    sim.insert(pk_bytes.as_ref().to_vec(), Some(row_hash));
+                } else {
+                    if key_only_flag || cur != Some(row_hash) {
+                        return Ok(false);
+                    }
+                    sim.insert(pk_bytes.as_ref().to_vec(), None);
+                }
+            }
+        }
+        Ok(true)
+    }
+}

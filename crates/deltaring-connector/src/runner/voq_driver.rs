@@ -127,7 +127,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self
     }
 
-    pub fn register_table_fingerprint(&mut self, table: TableId, fp: TableFingerprintSession) {
+    pub fn register_table_fingerprint(&mut self, table: TableId, mut fp: TableFingerprintSession) {
+        fp.set_emits_full_before_image(self.source_caps.emits_full_before_image);
         self.fingerprints.insert(table, fp);
     }
 

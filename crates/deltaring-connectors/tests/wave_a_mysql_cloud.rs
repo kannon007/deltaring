@@ -1296,6 +1296,11 @@ fn mariadb_v1_row_events_and_xa_prepare_event_38_disconnect_replay() {
     assert_eq!(dec.executed_mariadb_gtids().to_text(), "0-7-10");
 
     // 2. Binary XA_PREPARE_LOG_EVENT (38) two-phase + replay of XA START 'xa38' must emit exact 1x rows (no 2x!)
+    let mut voq = deltaring_connector::VoqCoordinator::new(
+        deltaring_connector::VoqConfig::default(),
+        Arc::new(deltaring_state::MemStateStore::new()),
+    ).unwrap();
+    voq.register_table(tid.clone(), None);
     let mk_query = |q: &str| -> Vec<u8> {
         let mut b = vec![0u8; 13];
         b.push(0);
@@ -1314,39 +1319,181 @@ fn mariadb_v1_row_events_and_xa_prepare_event_38_disconnect_replay() {
     w2.extend_from_slice(&77i64.to_le_bytes());
     w2.push(2); w2.extend_from_slice(b"xa");
 
+    let ev_b = dec.decode_event(&wrap_binlog_ev(2, 7, 320, &mk_query("XA START 'xa38'"))[1..]).unwrap().expect("XA Begin");
+    let CdcEvent::Begin { xid: xa38_xid, .. } = ev_b else { panic!("expected Begin") };
+    voq.ingest_event(ev_b).unwrap();
+    let ev_d = dec.decode_event(&wrap_binlog_ev(30, 7, 360, &w2)[1..]).unwrap().expect("XA Data");
+    assert!(matches!(ev_d, CdcEvent::Data { xid: Some(x), .. } if x == xa38_xid));
+    voq.ingest_event(ev_d).unwrap();
+    assert!(dec.decode_event(&wrap_binlog_ev(38, 7, 400, &mk_xa_prep(0, b"xa38"))[1..]).unwrap().is_none());
+    // Replay XA START 'xa38' + WRITE_ROWS + XA_PREPARE (simulating file+pos re-seek!) -> suppressed (0 duplicates)!
     assert!(dec.decode_event(&wrap_binlog_ev(2, 7, 320, &mk_query("XA START 'xa38'"))[1..]).unwrap().is_none());
     assert!(dec.decode_event(&wrap_binlog_ev(30, 7, 360, &w2)[1..]).unwrap().is_none());
     assert!(dec.decode_event(&wrap_binlog_ev(38, 7, 400, &mk_xa_prep(0, b"xa38"))[1..]).unwrap().is_none());
-    // Replay XA START 'xa38' + WRITE_ROWS + XA_PREPARE (simulating file+pos re-seek!)
-    assert!(dec.decode_event(&wrap_binlog_ev(2, 7, 320, &mk_query("XA START 'xa38'"))[1..]).unwrap().is_none());
-    assert!(dec.decode_event(&wrap_binlog_ev(30, 7, 360, &w2)[1..]).unwrap().is_none());
-    assert!(dec.decode_event(&wrap_binlog_ev(38, 7, 400, &mk_xa_prep(0, b"xa38"))[1..]).unwrap().is_none());
-    // XA COMMIT 'xa38' -> MUST emit exact 1 Data batch (1 row), NOT 2!
-    let mut emitted_xa = Vec::new();
-    if let Some(ev) = dec.decode_event(&wrap_binlog_ev(2, 7, 440, &mk_query("XA COMMIT 'xa38'"))[1..]).unwrap() {
-        emitted_xa.push(ev);
-    }
-    while let Some(ev) = dec.pop_queued_event() {
-        emitted_xa.push(ev);
-    }
-    let data_rows: usize = emitted_xa.iter().filter_map(|e| match e {
-        CdcEvent::Data { batch, .. } => Some(batch.batch.num_rows()),
-        _ => None,
-    }).sum();
-    assert_eq!(data_rows, 1, "replayed XA START must replace prior staged ops, emitting 1 row (not 2)");
+    // XA COMMIT 'xa38' -> emits Commit(xa38_xid) and VoqCoordinator drains exact 1 Data batch (1 row), NOT 2!
+    let ev_c38 = dec.decode_event(&wrap_binlog_ev(2, 7, 440, &mk_query("XA COMMIT 'xa38'"))[1..]).unwrap().expect("XA Commit");
+    assert!(matches!(ev_c38, CdcEvent::Commit { xid, .. } if xid == xa38_xid));
+    voq.ingest_event(ev_c38).unwrap();
+    let drained_38 = voq.drain_ready_batches(&tid);
+    let data_rows: usize = drained_38.iter().map(|(_, b)| b.batch.num_rows()).sum();
+    assert_eq!(data_rows, 1, "replayed XA START must suppress duplicate replay, emitting 1 row (not 2)");
 
-    // 3. One-phase XA_PREPARE_LOG_EVENT (38, one_phase=1) emits committed transaction immediately!
-    assert!(dec.decode_event(&wrap_binlog_ev(2, 7, 480, &mk_query("XA START 'xa1p'"))[1..]).unwrap().is_none());
-    assert!(dec.decode_event(&wrap_binlog_ev(30, 7, 520, &w2)[1..]).unwrap().is_none());
-    let mut emitted_1p = Vec::new();
-    if let Some(ev) = dec.decode_event(&wrap_binlog_ev(38, 7, 560, &mk_xa_prep(1, b"xa1p"))[1..]).unwrap() {
-        emitted_1p.push(ev);
+    // 3. One-phase XA_PREPARE_LOG_EVENT (38, one_phase=1) emits native Begin -> Data -> Commit!
+    let b_1p = dec.decode_event(&wrap_binlog_ev(2, 7, 480, &mk_query("XA START 'xa1p'"))[1..]).unwrap().expect("1P Begin");
+    let CdcEvent::Begin { xid: xa1p_xid, .. } = b_1p else { panic!("expected Begin") };
+    let d_1p = dec.decode_event(&wrap_binlog_ev(30, 7, 520, &w2)[1..]).unwrap().expect("1P Data");
+    assert!(matches!(d_1p, CdcEvent::Data { xid: Some(x), .. } if x == xa1p_xid));
+    let c_1p = dec.decode_event(&wrap_binlog_ev(38, 7, 560, &mk_xa_prep(1, b"xa1p"))[1..]).unwrap().expect("1P Commit");
+    assert!(matches!(c_1p, CdcEvent::Commit { xid, .. } if xid == xa1p_xid));
+    assert!(dec.pop_queued_event().is_none());
+}
+
+#[test]
+fn concurrent_normal_and_xa_txns_never_drop_during_xa_prepare_and_pin_global_min_cursor() {
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::{TableId, TableSpec, TableVoqSegment, VoqConfig, VoqCoordinator};
+    use deltaring_connectors::mysql::MysqlBinlogDecoder;
+    use deltaring_state::MemStateStore;
+
+    let uuid = "11111111-1111-1111-1111-111111111111";
+    let uuid_bytes: [u8; 16] = [0x11; 16];
+    let mk_gtid = |gno: i64| -> Vec<u8> {
+        let mut b = vec![0u8];
+        b.extend_from_slice(&uuid_bytes);
+        b.extend_from_slice(&gno.to_le_bytes());
+        b
+    };
+    let mk_query = |q: &str| -> Vec<u8> {
+        let mut b = vec![0u8; 13];
+        b.push(0);
+        b.extend_from_slice(q.as_bytes());
+        b
+    };
+    let mk_tmap = || -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&10u64.to_le_bytes()[..6]);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.push(2); b.extend_from_slice(b"db\0");
+        b.push(1); b.extend_from_slice(b"t\0");
+        b.push(1); b.push(8); b.push(0); b.push(0);
+        b
+    };
+    let mk_wrow = |id: i64| -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&10u64.to_le_bytes()[..6]);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&2u16.to_le_bytes());
+        b.push(1); b.push(0x01); b.push(0x00);
+        b.extend_from_slice(&id.to_le_bytes());
+        b
+    };
+
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let tid = TableId::new("db", "t");
+    let init = MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None };
+    let mut dec = MysqlBinlogDecoder::new(init.clone());
+    dec.register_table_schema(tid.clone(), Arc::clone(&schema));
+    dec.set_checksum_crc32(true);
+
+    let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+    voq.set_initial_safe_cursor(Some(init.to_opaque()));
+    voq.register_table(tid.clone(), None);
+
+    let feed = |dec: &mut MysqlBinlogDecoder, voq: &mut VoqCoordinator, pkt: Vec<u8>| {
+        if let Some(ev) = dec.decode_event(&pkt[1..]).unwrap() {
+            voq.ingest_event(ev).unwrap();
+        }
+        while let Some(ev) = dec.pop_queued_event() {
+            voq.ingest_event(ev).unwrap();
+        }
+    };
+    let drain_ids = |voq: &mut VoqCoordinator| -> Vec<i64> {
+        let mut ids = Vec::new();
+        while let Some(seg) = voq.pop_next_segment(&tid) {
+            match seg {
+                TableVoqSegment::Data(items) => {
+                    let last = items.last().unwrap().0.clone();
+                    for (_, cb) in items {
+                        let col = cb.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                        for r in 0..col.len() { ids.push(col.value(r)); }
+                    }
+                    voq.mark_table_committed(&tid, last);
+                }
+                TableVoqSegment::Control(ctrl) => {
+                    let c = match ctrl {
+                        deltaring_connector::TableControlEvent::Truncated { cursor }
+                        | deltaring_connector::TableControlEvent::SchemaChanged { cursor, .. } => cursor,
+                    };
+                    voq.mark_table_committed(&tid, c);
+                }
+            }
+        }
+        ids
+    };
+
+    // 1) Normal txn T0 commits row id=10 at pos=100 (gtid: uuid:1)
+    feed(&mut dec, &mut voq, wrap_binlog_ev(33, 1, 60, &mk_gtid(1)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 70, &mk_query("BEGIN")));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(19, 1, 80, &mk_tmap()));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(30, 1, 90, &mk_wrow(10)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(16, 1, 100, &1u64.to_le_bytes()));
+    assert_eq!(drain_ids(&mut voq), vec![10]);
+    let min0 = MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap();
+    assert_eq!(min0.pos, 100);
+    assert_eq!(min0.gtid.as_deref(), Some(format!("{uuid}:1").as_str()));
+
+    // 2) XA PREPARE 'x1' (row id=1001, gtid: uuid:2) stays open and pins global_min_cursor to pos=100 (uuid:1)!
+    feed(&mut dec, &mut voq, wrap_binlog_ev(33, 1, 110, &mk_gtid(2)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 120, &mk_query("XA START 'x1'")));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(19, 1, 130, &mk_tmap()));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(30, 1, 150, &mk_wrow(1001)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 160, &mk_query("XA END 'x1'")));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 180, &mk_query("XA PREPARE 'x1'")));
+    assert_eq!(dec.cursor.pos, 100, "raw decoder reconnect cursor must pin to oldest XA start_cursor");
+    assert!(drain_ids(&mut voq).is_empty(), "prepared XA must not drain before XA COMMIT");
+
+    // 3) Three concurrent normal txns (T1=20, T2=30, T3=40) AND a second XA ('x2'=2002) commit while 'x1' is prepared:
+    //    VoqCoordinator MUST deliver 100% of rows (zero dropped commits!) while pinning global_min_cursor at pos=100!
+    let mut concurrent_ids = Vec::new();
+    for (gno, base_pos, row_id, xid_hw) in [(3i64, 210u32, 20i64, 2u64), (4, 260, 30, 3), (5, 310, 40, 4)] {
+        feed(&mut dec, &mut voq, wrap_binlog_ev(33, 1, base_pos, &mk_gtid(gno)));
+        feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, base_pos + 10, &mk_query("BEGIN")));
+        feed(&mut dec, &mut voq, wrap_binlog_ev(30, 1, base_pos + 20, &mk_wrow(row_id)));
+        feed(&mut dec, &mut voq, wrap_binlog_ev(16, 1, base_pos + 40, &xid_hw.to_le_bytes()));
+        concurrent_ids.extend(drain_ids(&mut voq));
     }
-    while let Some(ev) = dec.pop_queued_event() {
-        emitted_1p.push(ev);
-    }
-    assert_eq!(emitted_1p.len(), 3, "one-phase XA_PREPARE_LOG_EVENT must emit Begin + Data + Commit");
-    assert!(matches!(emitted_1p[0], CdcEvent::Begin { .. }));
-    assert!(matches!(emitted_1p[1], CdcEvent::Data { .. }));
-    assert!(matches!(emitted_1p[2], CdcEvent::Commit { .. }));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(33, 1, 360, &mk_gtid(6)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 370, &mk_query("XA START 'x2'")));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(30, 1, 380, &mk_wrow(2002)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 390, &mk_query("XA END 'x2'")));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 400, &mk_query("XA PREPARE 'x2'")));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(33, 1, 410, &mk_gtid(7)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 420, &mk_query("XA COMMIT 'x2'")));
+    concurrent_ids.extend(drain_ids(&mut voq));
+
+    assert_eq!(concurrent_ids, vec![20, 30, 40, 2002], "100% of concurrent normal & XA commits must survive open XA PREPARE");
+    assert_eq!(dec.cursor.pos, 100);
+    let min_during = MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap();
+    assert_eq!(min_during.pos, 100, "global_min_cursor must stay pinned to X1 prior_safe (pos=100)");
+    assert_eq!(min_during.gtid.as_deref(), Some(format!("{uuid}:1").as_str()), "global_min_cursor GTID must not include prepared X1");
+
+    // 4) Standalone ALTER TABLE SchemaChanged { xid: None, cursor: pos=450 } while 'x1' is still prepared MUST NOT advance global_min_cursor!
+    let sc_cur = MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 450, gtid: Some(format!("{uuid}:1-8")) };
+    voq.ingest_event(CdcEvent::SchemaChanged {
+        xid: None, table: tid.clone(), new_spec: TableSpec::new(tid.clone(), Arc::clone(&schema), vec!["id".into()]),
+        cursor: sc_cur.to_opaque(),
+    }).unwrap();
+    let _ = drain_ids(&mut voq);
+    let min_after_ddl = MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap();
+    assert_eq!(min_after_ddl.pos, 100, "standalone DDL while XA PREPARE is open must NOT advance global_min_cursor");
+    assert_eq!(min_after_ddl.gtid.as_deref(), Some(format!("{uuid}:1").as_str()));
+
+    // 5) XA COMMIT 'x1' at pos=500 delivers row 1001 and releases both dec.cursor and global_min_cursor to pos=500!
+    feed(&mut dec, &mut voq, wrap_binlog_ev(33, 1, 490, &mk_gtid(9)));
+    feed(&mut dec, &mut voq, wrap_binlog_ev(2, 1, 500, &mk_query("XA COMMIT 'x1'")));
+    assert_eq!(drain_ids(&mut voq), vec![1001]);
+    assert_eq!(dec.cursor.pos, 500);
+    let min_final = MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap();
+    assert_eq!(min_final.pos, 500, "global_min_cursor must advance to 500 after XA COMMIT 'x1'");
 }

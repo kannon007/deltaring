@@ -142,7 +142,11 @@ enum ColBuilder {
 impl ColBuilder {
     fn from_field(field: &Field, cap: usize) -> Result<Self, PgWalError> {
         let oid = field.metadata().get(PG_OID_META_KEY).map(String::as_str);
-        let kind = match oid { Some("2950") => StrWireKind::Uuid, Some("3802") => StrWireKind::Jsonb, Some("1700") => StrWireKind::NumericText, _ => StrWireKind::Utf8 };
+        let str_kind = || match oid {
+            Some("2950") => Ok(StrWireKind::Uuid), Some("3802") => Ok(StrWireKind::Jsonb),
+            Some("1700") => Ok(StrWireKind::NumericText), None | Some("19" | "25" | "114" | "1042" | "1043") => Ok(StrWireKind::Utf8),
+            Some(other) => Err(proto(format!("unsupported PG OID '{other}' in COPY BINARY"))),
+        };
         Ok(match field.data_type() {
             DataType::Boolean => Self::Bool(BooleanBuilder::with_capacity(cap)),
             DataType::Int16 => Self::I16(Int16Builder::with_capacity(cap)),
@@ -154,8 +158,8 @@ impl ColBuilder {
             DataType::Date32 => Self::Date32(Date32Builder::with_capacity(cap)),
             DataType::Time64(TimeUnit::Microsecond) => Self::TimeUs(Time64MicrosecondBuilder::with_capacity(cap)),
             DataType::Timestamp(TimeUnit::Microsecond, tz) => Self::TsUs { b: TimestampMicrosecondBuilder::with_capacity(cap), tz: tz.clone() },
-            DataType::Utf8View => Self::Utf8View { b: StringViewBuilder::with_capacity(cap), kind },
-            DataType::Utf8 => Self::Utf8 { b: StringBuilder::with_capacity(cap, cap * 16), kind },
+            DataType::Utf8View => Self::Utf8View { b: StringViewBuilder::with_capacity(cap), kind: str_kind()? },
+            DataType::Utf8 => Self::Utf8 { b: StringBuilder::with_capacity(cap, cap * 16), kind: str_kind()? },
             DataType::BinaryView => Self::BinView(BinaryViewBuilder::with_capacity(cap)),
             DataType::Binary => Self::Bin(BinaryBuilder::with_capacity(cap, cap * 16)),
             other => return Err(proto(format!("unsupported Arrow type {other:?} in COPY BINARY"))),

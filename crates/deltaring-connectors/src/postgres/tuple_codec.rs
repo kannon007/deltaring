@@ -13,6 +13,7 @@ use arrow_select::concat::concat_batches;
 use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder, DeltaBatch};
 
 use deltaring_connector::dblog::DbLogConfig;
+use deltaring_connector::LOGICAL_TYPE_META_KEY;
 use crate::pg_wal::pg_copy_binary::{
     format_pg_binary_numeric_text, parse_pg_binary_jsonb, parse_pg_binary_numeric,
     parse_pg_binary_uuid,
@@ -281,7 +282,8 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
                     Some("2950") => parse_pg_binary_uuid(b),
                     Some("3802") => parse_pg_binary_jsonb(b).and_then(|j| std::str::from_utf8(j).ok()).map(str::to_owned),
                     Some("1700") => format_pg_binary_numeric_text(b),
-                    _ => std::str::from_utf8(b).ok().map(str::to_owned),
+                    None | Some("19" | "25" | "114" | "1042" | "1043") => std::str::from_utf8(b).ok().map(str::to_owned),
+                    Some(_) => None,
                 };
                 match parsed {
                     Some(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s.as_str())])), false)),
@@ -348,13 +350,15 @@ pub(crate) fn build_parse_dlq_batch(
     Ok(qb)
 }
 
-/// Checks whether two schemas have identical column count, names, and data types (ignoring nullability).
+/// Checks whether two schemas have identical column count, names, data types, and PG wire/logical metadata (ignoring nullability).
 pub(crate) fn schemas_same_columns(a: &SchemaRef, b: &SchemaRef) -> bool {
     a.fields().len() == b.fields().len()
-        && a.fields()
-            .iter()
-            .zip(b.fields().iter())
-            .all(|(fa, fb)| fa.name() == fb.name() && fa.data_type() == fb.data_type())
+        && a.fields().iter().zip(b.fields().iter()).all(|(fa, fb)| {
+            fa.name() == fb.name()
+                && fa.data_type() == fb.data_type()
+                && fa.metadata().get(PG_OID_META_KEY) == fb.metadata().get(PG_OID_META_KEY)
+                && fa.metadata().get(LOGICAL_TYPE_META_KEY) == fb.metadata().get(LOGICAL_TYPE_META_KEY)
+        })
 }
 
 #[cfg(test)]
@@ -483,5 +487,63 @@ mod tests {
         assert_eq!(row.batch.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "550e8400-e29b-41d4-a716-446655440000");
         assert_eq!(row.batch.column(2).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), r#"{"ok":true}"#);
         assert_eq!(row.batch.column(3).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "-1234.50");
+    }
+
+    #[test]
+    fn schemas_same_columns_checks_pg_oid_and_logical_type_and_rejects_nonstandard_binary_utf8() {
+        use crate::pg_wal::wal_columnar::{nullable_schema, ColumnarWalCols};
+
+        let s_text = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 25, -1, true)]));
+        let s_jsonb = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 3802, -1, true)]));
+        let s_json = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 114, -1, true)]));
+        let s_uuid = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 2950, -1, true)]));
+        let s_numvar = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 1700, -1, true)]));
+        let s_i8 = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 20, -1, true)]));
+        let s_oid = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 26, -1, true)]));
+        let s_vc32 = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 1043, 36, true)]));
+        let s_vc64 = Arc::new(Schema::new(vec![pg_col_to_arrow_field("v", 1043, 68, true)]));
+
+        assert!(!schemas_same_columns(&s_text, &s_jsonb));
+        assert!(!schemas_same_columns(&s_text, &s_uuid));
+        assert!(!schemas_same_columns(&s_text, &s_numvar));
+        assert!(!schemas_same_columns(&s_json, &s_jsonb));
+        assert!(!schemas_same_columns(&s_i8, &s_oid));
+        assert!(!schemas_same_columns(&s_vc32, &s_vc64));
+        assert!(schemas_same_columns(&s_jsonb, &s_jsonb));
+
+        // Non-standard binary OIDs (INET 869, INT4[] 1007, INTERVAL 1186) whose raw bytes are all < 0x80 (valid ASCII)
+        // MUST be rejected to ParseError DLQ instead of silently corrupting to control-byte strings!
+        let s_nonstd = Arc::new(Schema::new(vec![
+            pg_col_to_arrow_field("ip", 869, -1, true),
+            pg_col_to_arrow_field("tags", 1007, -1, true),
+            pg_col_to_arrow_field("dur", 1186, -1, true),
+        ]));
+        let inet_bin = vec![2u8, 32, 0, 4, 10, 20, 30, 40]; // 10.20.30.40 - all ASCII < 0x80!
+        let int4_arr_bin = vec![0u8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 23, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 42];
+        let interval_bin = vec![0u8; 16];
+
+        let row = decode_cached_cols_to_row(
+            &s_nonstd,
+            &[
+                CachedCol::Binary(inet_bin.clone()),
+                CachedCol::Binary(int4_arr_bin.clone()),
+                CachedCol::Binary(interval_bin.clone()),
+            ],
+        ).unwrap();
+        assert!(row.has_parse_error, "non-standard binary OIDs must trigger parse error, not UTF-8 passthrough");
+        assert!(row.batch.column(0).is_null(0));
+        assert!(row.batch.column(1).is_null(0));
+        assert!(row.batch.column(2).is_null(0));
+
+        let mut wal_cols = ColumnarWalCols::from_dlq_schema(nullable_schema(&s_nonstd), 1).unwrap();
+        wal_cols.push_tuple(
+            &[TupleField::Binary(&inet_bin), TupleField::Binary(&int4_arr_bin), TupleField::Binary(&interval_bin)],
+            None,
+        ).unwrap();
+        let db = wal_cols.finish(1, 1, 0).unwrap();
+        assert_eq!(db.dlq_count(), 1, "WalColBuf::Utf8 must isolate non-standard binary OIDs to DLQ");
+        assert!(db.payload.column(0).is_null(0));
+        assert!(db.payload.column(1).is_null(0));
+        assert!(db.payload.column(2).is_null(0));
     }
 }

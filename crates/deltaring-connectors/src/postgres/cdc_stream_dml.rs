@@ -5,16 +5,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_buffer::ScalarBuffer;
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::SchemaRef;
-use deltaring_connector::{CdcEvent, ChangelogBatch, ConnectorError, OpaqueCursor, RowKind, TableSpec};
-use deltaring_core::{deterministic_hash64, DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
+use deltaring_connector::{CdcEvent, ConnectorError, OpaqueCursor, RowKind, TableSpec};
+use deltaring_core::deterministic_hash64;
 
 use crate::pg_wal::catalog::discover_single_pg_table;
 use crate::pg_wal::cdc_stream_meta::{
-    lookup_partition_root_by_oid, normalize_child_relation_to_parent, permute_tuple_to_parent,
+    build_changelog, lookup_partition_root_by_oid, normalize_child_relation_to_parent,
+    permute_tuple_to_parent, should_query_pg_pk, with_pg_meta_retry,
 };
+use crate::pg_wal::client::PgReplicationClientConfig;
+use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
+use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::pgoutput::{OldTuple, PgRelation, TupleField};
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::{
@@ -26,7 +29,7 @@ use crate::pg_wal::tuple_codec::{
     schemas_same_columns,
 };
 use crate::pg_wal::wal_columnar::nullable_schema;
-use crate::pg_wal::wire::{pg_ts_us_to_unix_us, PgWalError};
+use crate::pg_wal::wire::PgWalError;
 
 pub(super) fn pg_err(e: PgWalError) -> ConnectorError {
     ConnectorError::Transport(e.to_string())
@@ -153,33 +156,6 @@ pub(super) fn stage_toast(entry: &mut PgTrackedTable, xid: Option<u64>, subxid: 
     }
 }
 
-pub(super) fn build_changelog(
-    pipeline_id: u32, table_ord: u32, last_server_ts_us: i64, batch: RecordBatch,
-    kind: RowKind, has_parse_error: bool, changed_mask: Option<Vec<bool>>,
-) -> Result<ChangelogBatch, ConnectorError> {
-    let ts = pg_ts_us_to_unix_us(last_server_ts_us);
-    let env = FrameEnvelope::new_data(pipeline_id, table_ord, 0, 1, ts, 1, 1);
-    let (dlq_mask, dlq_entries) = if has_parse_error {
-        let mut b = LazyDlqBuilder::new(1);
-        b.mark_dirty(0, DlqErrorCode::ParseError);
-        b.finish()
-    } else {
-        (None, Vec::new())
-    };
-    let weight = match kind {
-        RowKind::Insert | RowKind::UpdateAfter => 1i32,
-        RowKind::UpdateBefore | RowKind::Delete => -1i32,
-    };
-    let mut db = DeltaBatch::try_new(env, batch, dlq_mask, Some(ScalarBuffer::from(vec![weight])))
-        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-    db.dlq_entries = dlq_entries;
-    let mut cb = ChangelogBatch::from_deltaring(db).with_row_kinds(ScalarBuffer::from(vec![kind as u8]));
-    if let Some(m) = changed_mask {
-        cb = cb.with_changed_cols(m);
-    }
-    Ok(cb)
-}
-
 pub(super) struct RelationRoutingCtx<'a> {
     pub(super) tables: &'a mut BTreeMap<(String, String), PgTrackedTable>,
     pub(super) rel_to_key: &'a mut BTreeMap<u32, (String, String)>,
@@ -187,8 +163,10 @@ pub(super) struct RelationRoutingCtx<'a> {
     pub(super) rel_is_child: &'a mut BTreeSet<u32>,
     pub(super) child_to_root: &'a mut BTreeMap<(String, String), (String, String)>,
     pub(super) meta: &'a mut PgQueryClient,
+    pub(super) cfg: &'a PgReplicationClientConfig,
     pub(super) fold_partitioned: bool,
     pub(super) pubviaroot: bool,
+    pub(super) binary_active: bool,
 }
 
 pub(super) fn handle_relation(
@@ -201,9 +179,8 @@ pub(super) fn handle_relation(
     } else if ctx.fold_partitioned && !ctx.pubviaroot {
         let resolved = match ctx.child_to_root.get(&raw_key).cloned() {
             Some(r) => Some(r),
-            None => lookup_partition_root_by_oid(ctx.meta, rel.rel_id)?.inspect(|r| {
-                ctx.child_to_root.insert(raw_key.clone(), r.clone());
-            }),
+            None => with_pg_meta_retry(ctx.meta, ctx.cfg, |m| lookup_partition_root_by_oid(m, rel.rel_id))?
+                .inspect(|r| { ctx.child_to_root.insert(raw_key.clone(), r.clone()); }),
         };
         match resolved {
             Some(root_key) if ctx.tables.contains_key(&root_key) => (root_key, true),
@@ -213,29 +190,55 @@ pub(super) fn handle_relation(
         return Ok(());
     };
 
+    let is_reemission = ctx.rel_meta.contains_key(&rel.rel_id);
+    let (same_cols, check_pk, normalized_rel, new_schema) = {
+        let entry = ctx.tables.get(&target_key).expect("tracked");
+        let parent_cols: Vec<String> = entry.spec.schema.fields().iter().map(|f| f.name().clone()).collect();
+        let norm_rel = if is_child { normalize_child_relation_to_parent(&rel, &parent_cols) } else { rel.clone() };
+        let new_schema = norm_rel.to_arrow_schema().map_err(pg_err)?;
+        if ctx.binary_active && !schema_supports_binary_wal(&new_schema) {
+            return Err(ConnectorError::Transport(format!(
+                "PostgreSQL relation '{}.{}' requires text-mode WAL reconnect (non-standard binary OID)",
+                target_key.0, target_key.1
+            )));
+        }
+        let same_cols = schemas_same_columns(&entry.spec.schema, &new_schema);
+        let check_pk = should_query_pg_pk(
+            same_cols, is_child, is_reemission, entry.active_rel.as_ref(), &norm_rel, &entry.spec.pk_columns,
+        );
+        (same_cols, check_pk, norm_rel, new_schema)
+    };
+    let discovered_pks = if check_pk {
+        with_pg_meta_retry(ctx.meta, ctx.cfg, |m| {
+            discover_single_pg_table(m, &target_key.0, &target_key.1).map_err(pg_err)
+        })?.map(|d| d.pk_columns)
+    } else {
+        None
+    };
+
     ctx.rel_to_key.insert(rel.rel_id, target_key.clone());
-    ctx.rel_meta.insert(rel.rel_id, rel.clone());
-    if is_child { ctx.rel_is_child.insert(rel.rel_id); }
+    ctx.rel_meta.insert(rel.rel_id, rel);
+    if is_child { ctx.rel_is_child.insert(normalized_rel.rel_id); }
 
     let entry = ctx.tables.get_mut(&target_key).expect("tracked");
-    let parent_col_names: Vec<String> = entry.spec.schema.fields().iter().map(|f| f.name().clone()).collect();
-    let normalized_rel = if is_child { normalize_child_relation_to_parent(&rel, &parent_col_names) } else { rel };
-    let new_schema = normalized_rel.to_arrow_schema().map_err(pg_err)?;
-    if schemas_same_columns(&entry.spec.schema, &new_schema) {
+    let new_pks = match discovered_pks {
+        Some(pks) => pks,
+        None => entry.spec.pk_columns.iter().filter(|pk| new_schema.field_with_name(pk).is_ok()).cloned().collect(),
+    };
+    if same_cols && new_pks == entry.spec.pk_columns {
         if entry.active_rel.is_none() || !is_child {
             entry.rel_id = Some(normalized_rel.rel_id);
             entry.active_rel = Some(normalized_rel);
         }
         return Ok(());
     }
-    let new_pks = discover_single_pg_table(ctx.meta, &target_key.0, &target_key.1)
-        .ok().flatten().map(|d| d.pk_columns).filter(|p| !p.is_empty())
-        .unwrap_or_else(|| entry.spec.pk_columns.clone());
     let new_spec = TableSpec::new(entry.spec.id.clone(), new_schema, new_pks);
     let pk_key_changed = new_spec.pk_columns != entry.spec.pk_columns
         || new_spec.pk_columns.iter().any(|pk| {
-            entry.spec.schema.field_with_name(pk).ok().map(|f| f.data_type())
-                != new_spec.schema.field_with_name(pk).ok().map(|f| f.data_type())
+            let old_f = entry.spec.schema.field_with_name(pk).ok();
+            let new_f = new_spec.schema.field_with_name(pk).ok();
+            old_f.map(|f| (f.data_type(), f.metadata().get(PG_OID_META_KEY)))
+                != new_f.map(|f| (f.data_type(), f.metadata().get(PG_OID_META_KEY)))
         });
     if pk_key_changed {
         entry.toast_cache.clear();

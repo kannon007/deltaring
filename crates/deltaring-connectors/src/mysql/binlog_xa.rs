@@ -1,25 +1,29 @@
-//! Bounded In-Flight MySQL XA Transaction Staging Tracker (`mysql::binlog_xa`).
+//! In-Flight MySQL XA Transaction Lifecycle Tracker (`mysql::binlog_xa`).
+//!
+//! Tracks open and prepared MySQL XA branches (`XA START / END / PREPARE / COMMIT / ROLLBACK`)
+//! with synthetic concurrent transaction IDs (`xid`) so `VoqCoordinator.staged_txns` stages
+//! XA operations natively, pins `global_min_cursor` via `prior_safe`, and lets concurrent
+//! non-XA transactions commit with strictly monotonic cursors.
 
-use std::collections::{BTreeMap, VecDeque};
-
-use deltaring_connector::{CdcEvent, ChangelogBatch, OpaqueCursor, TableId};
+use std::collections::BTreeMap;
 
 use super::binlog::MysqlBinlogCursor;
-use super::wire::MysqlError;
 
 pub(crate) const DEFAULT_MAX_STAGED_XA_BYTES: usize = 64 * 1024 * 1024;
 
-pub(crate) enum StagedXaOp {
-    Data(TableId, Box<ChangelogBatch>),
-    Truncate(TableId),
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum XaStartAction {
+    Begin(u64),
+    Replace { abort_xid: u64, begin_xid: u64 },
+    SuppressReplay,
 }
 
-struct StagedXaTxn {
+struct TrackedXaTxn {
+    xid: u64,
     start_seq: u64,
     start_cursor: MysqlBinlogCursor,
     prepared: bool,
-    approx_bytes: usize,
-    ops: Vec<StagedXaOp>,
+    replaying: bool,
 }
 
 /// Decodes MySQL `XA_PREPARE_LOG_EVENT` (type `38`) -> `(one_phase, canonical_xid_key)`.
@@ -50,64 +54,101 @@ pub(crate) fn decode_xa_prepare_event_body(body: &[u8]) -> Option<(bool, String)
 
 pub(crate) struct XaStager {
     active_key: Option<String>,
-    staged: BTreeMap<String, StagedXaTxn>,
-    staged_bytes: usize,
-    max_bytes: usize,
+    tracked: BTreeMap<String, TrackedXaTxn>,
 }
 
 impl XaStager {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+    pub(crate) fn new(_max_bytes: usize) -> Self {
         Self {
             active_key: None,
-            staged: BTreeMap::new(),
-            staged_bytes: 0,
-            max_bytes: max_bytes.max(1),
+            tracked: BTreeMap::new(),
         }
     }
 
-    pub(crate) fn set_max_bytes(&mut self, max_bytes: usize) {
-        self.max_bytes = max_bytes.max(1);
-    }
+    pub(crate) fn set_max_bytes(&mut self, _max_bytes: usize) {}
 
     pub(crate) fn is_active(&self) -> bool {
         self.active_key.is_some()
     }
 
-    pub(crate) fn on_transport_disconnect(&mut self) {
+    pub(crate) fn active_xid(&self) -> Option<u64> {
+        self.active_key
+            .as_deref()
+            .and_then(|k| self.tracked.get(k))
+            .map(|tx| tx.xid)
+    }
+
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.active_key
+            .as_deref()
+            .and_then(|k| self.tracked.get(k))
+            .is_some_and(|tx| tx.replaying)
+    }
+
+    /// Drops unprepared XA branches on disconnect (returning their `xid`s to abort) while
+    /// preserving prepared XA branches so `XA COMMIT` after reconnect matches staged ops.
+    pub(crate) fn on_transport_disconnect(&mut self) -> Vec<u64> {
         self.active_key = None;
-        let mut dropped_bytes = 0usize;
-        self.staged.retain(|_, tx| {
+        let mut aborted = Vec::new();
+        self.tracked.retain(|_, tx| {
+            tx.replaying = false;
             if tx.prepared {
                 true
             } else {
-                dropped_bytes = dropped_bytes.saturating_add(tx.approx_bytes);
+                aborted.push(tx.xid);
                 false
             }
         });
-        self.staged_bytes = self.staged_bytes.saturating_sub(dropped_bytes);
+        aborted
     }
 
     pub(crate) fn oldest_start_cursor(&self) -> Option<&MysqlBinlogCursor> {
-        self.staged.values().min_by_key(|t| t.start_seq).map(|t| &t.start_cursor)
+        self.tracked.values().min_by_key(|t| t.start_seq).map(|t| &t.start_cursor)
     }
 
-    pub(crate) fn start(&mut self, key: String, seq: u64, start_cursor: MysqlBinlogCursor) {
-        if let Some(prev) = self.staged.remove(&key) {
-            self.staged_bytes = self.staged_bytes.saturating_sub(prev.approx_bytes);
+    pub(crate) fn start(
+        &mut self,
+        key: String,
+        seq: u64,
+        start_cursor: MysqlBinlogCursor,
+        synthetic_xid: &mut u64,
+    ) -> XaStartAction {
+        if let Some(existing) = self.tracked.get_mut(&key) {
+            if existing.prepared {
+                existing.replaying = true;
+                self.active_key = Some(key);
+                return XaStartAction::SuppressReplay;
+            }
+            let abort_xid = existing.xid;
+            let begin_xid = *synthetic_xid;
+            *synthetic_xid += 1;
+            existing.xid = begin_xid;
+            existing.start_seq = seq;
+            existing.start_cursor = start_cursor;
+            existing.prepared = false;
+            existing.replaying = false;
+            self.active_key = Some(key);
+            return XaStartAction::Replace { abort_xid, begin_xid };
         }
+        let begin_xid = *synthetic_xid;
+        *synthetic_xid += 1;
         self.active_key = Some(key.clone());
-        self.staged.insert(key, StagedXaTxn {
+        self.tracked.insert(key, TrackedXaTxn {
+            xid: begin_xid,
             start_seq: seq,
             start_cursor,
             prepared: false,
-            approx_bytes: 0,
-            ops: Vec::new(),
+            replaying: false,
         });
+        XaStartAction::Begin(begin_xid)
     }
 
     pub(crate) fn end(&mut self, key: &str) {
         if self.active_key.as_deref() == Some(key) {
             self.active_key = None;
+        }
+        if let Some(tx) = self.tracked.get_mut(key) {
+            tx.replaying = false;
         }
     }
 
@@ -117,137 +158,71 @@ impl XaStager {
             if self.active_key.as_deref() == Some(k.as_str()) {
                 self.active_key = None;
             }
-            if let Some(tx) = self.staged.get_mut(k) {
+            if let Some(tx) = self.tracked.get_mut(k) {
                 tx.prepared = true;
+                tx.replaying = false;
             }
         } else {
             self.active_key = None;
         }
     }
 
-    pub(crate) fn rollback(&mut self, key: &str) {
+    pub(crate) fn rollback(&mut self, key: &str) -> Option<u64> {
         self.end(key);
-        if let Some(removed) = self.staged.remove(key) {
-            self.staged_bytes = self.staged_bytes.saturating_sub(removed.approx_bytes);
-        }
+        self.tracked.remove(key).map(|tx| tx.xid)
     }
 
-    pub(crate) fn push_truncate(&mut self, tid: TableId) -> bool {
-        let Some(ref xkey) = self.active_key else { return false };
-        if let Some(tx) = self.staged.get_mut(xkey) {
-            tx.ops.push(StagedXaOp::Truncate(tid));
-        }
-        true
-    }
-
-    pub(crate) fn push_data(
-        &mut self,
-        tid: TableId,
-        batch: ChangelogBatch,
-    ) -> Result<Option<ChangelogBatch>, MysqlError> {
-        let Some(ref xkey) = self.active_key else { return Ok(Some(batch)) };
-        let add = batch.batch.payload.get_array_memory_size().max(64);
-        if self.staged_bytes.saturating_add(add) > self.max_bytes {
-            return Err(MysqlError::Protocol(format!(
-                "MySQL binlog staged XA buffer exceeds {}B cap",
-                self.max_bytes
-            )));
-        }
-        if let Some(tx) = self.staged.get_mut(xkey) {
-            tx.approx_bytes = tx.approx_bytes.saturating_add(add);
-            self.staged_bytes = self.staged_bytes.saturating_add(add);
-            tx.ops.push(StagedXaOp::Data(tid, Box::new(batch)));
-        }
-        Ok(None)
-    }
-
-    pub(crate) fn take_staged(&mut self, key: &str) -> Vec<StagedXaOp> {
+    pub(crate) fn take_xid(&mut self, key: &str) -> Option<u64> {
         self.end(key);
-        let Some(txn) = self.staged.remove(key) else { return Vec::new() };
-        self.staged_bytes = self.staged_bytes.saturating_sub(txn.approx_bytes);
-        txn.ops
-    }
-
-    pub(crate) fn emit_committed(
-        ops: Vec<StagedXaOp>,
-        synthetic_xid: &mut u64,
-        cur: OpaqueCursor,
-        commit_ts_ms: i64,
-        ready_queue: &mut VecDeque<CdcEvent>,
-    ) {
-        if ops.is_empty() {
-            return;
-        }
-        let xid = *synthetic_xid;
-        *synthetic_xid += 1;
-        ready_queue.push_back(CdcEvent::Begin { xid, cursor: cur.clone(), commit_ts_ms });
-        for op in ops {
-            match op {
-                StagedXaOp::Data(table, batch) => {
-                    ready_queue.push_back(CdcEvent::Data { xid: Some(xid), table, cursor: cur.clone(), batch: *batch });
-                }
-                StagedXaOp::Truncate(t) => {
-                    ready_queue.push_back(CdcEvent::Truncate { xid: Some(xid), tables: vec![t], cursor: cur.clone() });
-                }
-            }
-        }
-        ready_queue.push_back(CdcEvent::Commit { xid, cursor: cur, commit_ts_ms });
+        self.tracked.remove(key).map(|tx| tx.xid)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use arrow_array::{Int64Array, RecordBatch};
-    use arrow_schema::{DataType, Field, Schema};
-    use deltaring_core::{DeltaBatch, FrameEnvelope};
     use super::*;
 
-    fn mk_cb(id: i64) -> ChangelogBatch {
-        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![id]))]).unwrap();
-        let env = FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 1);
-        ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, None).unwrap())
-    }
-
     #[test]
-    fn xa_stager_disconnect_drops_unprepared_keeps_prepared_and_start_replaces_on_replay() {
+    fn xa_stager_disconnect_aborts_unprepared_keeps_prepared_and_suppresses_prepared_replay() {
         let mut stager = XaStager::new(1024 * 1024);
         let cur1 = MysqlBinlogCursor { file: "bin.000001".into(), pos: 100, gtid: None };
         let cur2 = MysqlBinlogCursor { file: "bin.000001".into(), pos: 200, gtid: None };
-        let tid = TableId::new("shop", "orders");
+        let mut next_xid = 10u64;
 
         // 1) Start unprepared XA 'u1' and prepared XA 'p1'
-        stager.start("7531::1".into(), 1, cur1.clone());
-        assert!(stager.push_data(tid.clone(), mk_cb(1)).unwrap().is_none());
-        let bytes_u1 = stager.staged_bytes;
-        assert!(bytes_u1 > 0);
+        assert_eq!(stager.start("7531::1".into(), 1, cur1.clone(), &mut next_xid), XaStartAction::Begin(10));
+        assert_eq!(stager.active_xid(), Some(10));
+        assert!(!stager.is_replaying());
         stager.end("7531::1"); // XA END only -> NOT prepared!
 
-        stager.start("7031::1".into(), 2, cur2.clone());
-        assert!(stager.push_data(tid.clone(), mk_cb(2)).unwrap().is_none());
-        let bytes_both = stager.staged_bytes;
-        assert!(bytes_both > bytes_u1);
+        assert_eq!(stager.start("7031::1".into(), 2, cur2.clone(), &mut next_xid), XaStartAction::Begin(11));
+        assert_eq!(stager.active_xid(), Some(11));
         stager.mark_prepared(Some("7031::1"));
+        assert_eq!(stager.active_xid(), None);
 
-        // 2) Transport disconnect drops unprepared 'u1', frees its bytes, and retains prepared 'p1'
-        stager.on_transport_disconnect();
+        // 2) Transport disconnect drops unprepared 'u1' (returning xid=10 to abort) and retains prepared 'p1' (xid=11)
+        let aborted = stager.on_transport_disconnect();
+        assert_eq!(aborted, vec![10]);
         assert!(!stager.is_active());
-        assert_eq!(stager.staged_bytes, bytes_both - bytes_u1);
         assert_eq!(stager.oldest_start_cursor(), Some(&cur2), "cursor must no longer be pinned by dropped unprepared XA");
-        assert!(stager.take_staged("7531::1").is_empty());
+        assert_eq!(stager.take_xid("7531::1"), None);
 
-        // 3) Replay of prepared 'p1' (e.g. file+pos re-seek) replaces existing entry instead of duplicating ops/bytes!
-        let bytes_p1 = stager.staged_bytes;
-        stager.start("7031::1".into(), 3, cur2.clone());
-        assert_eq!(stager.staged_bytes, 0, "start() replacement must subtract prior approx_bytes");
-        assert!(stager.push_data(tid, mk_cb(2)).unwrap().is_none());
-        assert_eq!(stager.staged_bytes, bytes_p1, "replayed staged_bytes must match 1x (not 2x)");
+        // 3) Replay of prepared 'p1' (e.g. file+pos re-seek) suppresses duplicate emission while preserving xid=11!
+        assert_eq!(stager.start("7031::1".into(), 3, cur2.clone(), &mut next_xid), XaStartAction::SuppressReplay);
+        assert!(stager.is_replaying());
+        assert_eq!(stager.active_xid(), Some(11));
         stager.mark_prepared(Some("7031::1"));
-        let ops = stager.take_staged("7031::1");
-        assert_eq!(ops.len(), 1, "XA COMMIT after replay must emit exact 1x ops, not 2x");
-        assert_eq!(stager.staged_bytes, 0);
+        assert!(!stager.is_replaying());
+        assert_eq!(stager.take_xid("7031::1"), Some(11));
         assert!(stager.oldest_start_cursor().is_none());
+
+        // 4) Duplicate unprepared XA key emits Replace { abort_xid, begin_xid }
+        assert_eq!(stager.start("6162::1".into(), 4, cur1.clone(), &mut next_xid), XaStartAction::Begin(12));
+        assert_eq!(
+            stager.start("6162::1".into(), 5, cur2, &mut next_xid),
+            XaStartAction::Replace { abort_xid: 12, begin_xid: 13 }
+        );
+        assert_eq!(stager.rollback("6162::1"), Some(13));
     }
 
     #[test]

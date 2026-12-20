@@ -8,9 +8,7 @@ use deltaring_connector::{CdcEvent, ConnectorError, OpaqueCursor, TableId};
 use serde::{Deserialize, Serialize};
 
 use super::binlog_compress::StreamingPayloadEventReader;
-use super::binlog_row::{
-    parse_table_map_body, MysqlTableMapEntry, RegisteredMysqlTable,
-};
+use super::binlog_row::{MysqlTableMapEntry, RegisteredMysqlTable};
 use super::binlog_sql::ShadowTableFilter;
 pub use super::binlog_stream::MysqlBinlogStream;
 use super::binlog_xa::{XaStager, DEFAULT_MAX_STAGED_XA_BYTES};
@@ -70,7 +68,7 @@ pub struct MysqlBinlogDecoder {
     pub(super) pending_gtid: Option<PendingGtid>,
     checksum_bytes: usize,
     pub(super) table_maps: BTreeMap<u64, MysqlTableMapEntry>,
-    last_col_types: BTreeMap<TableId, Vec<u8>>,
+    pub(super) last_col_types: BTreeMap<TableId, Vec<u8>>,
     pub(super) registered_tables: BTreeMap<TableId, RegisteredMysqlTable>,
     pub(super) shadow_filter: ShadowTableFilter,
     pub(super) current_xid: Option<u64>,
@@ -165,18 +163,21 @@ impl MysqlBinlogDecoder {
         self.pending_cursor = cur;
     }
 
-    /// Discards any uncommitted GTID & Zstd payload on transport drop and emits `Abort` for open txn.
+    /// Discards any uncommitted GTID & Zstd payload on transport drop and emits `Abort` for open txns.
     pub(crate) fn on_transport_disconnect(&mut self) {
         self.pending_gtid = None;
         self.active_payload = None;
         self.table_maps.clear();
-        self.xa.on_transport_disconnect();
+        for xid in self.xa.on_transport_disconnect() {
+            self.ready_queue.push_back(CdcEvent::Abort { xid });
+        }
         if let Some(xid) = self.current_xid.take() {
             self.ready_queue.push_back(CdcEvent::Abort { xid });
         }
         self.pending_cursor = self.cursor.clone();
     }
 
+    pub(crate) fn active_xid(&self) -> Option<u64> { self.xa.active_xid().or(self.current_xid) }
     pub(crate) fn pending_opaque_cursor(&self) -> OpaqueCursor { self.pending_cursor.to_opaque() }
 
     fn committed_gtid_string(&self) -> Option<String> {
@@ -361,35 +362,11 @@ impl MysqlBinlogDecoder {
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Commit {
                     xid,
-                    cursor: self.cursor.to_opaque(),
+                    cursor: self.last_txn_boundary_cursor.to_opaque(),
                     commit_ts_ms: ts_sec * 1_000,
                 })))
             }
-            19 => {
-                let entry = parse_table_map_body(body)?;
-                if self.shadow_filter.is_shadow_table(&entry.table) {
-                    return Ok(DecodedBinlogOutcome::None);
-                }
-                let tbl_key = TableId::new(&entry.database, &entry.table);
-                let count_diff = self
-                    .registered_tables
-                    .get(&tbl_key)
-                    .is_some_and(|reg| reg.schema.fields().len() != entry.col_types.len());
-                let types_diff = self
-                    .last_col_types
-                    .get(&tbl_key)
-                    .is_some_and(|prev| prev != &entry.col_types);
-                let col_types = entry.col_types.clone();
-                self.table_maps.insert(entry.table_id, entry);
-                if self.registered_tables.contains_key(&tbl_key) {
-                    self.last_col_types.insert(tbl_key.clone(), col_types);
-                }
-                if count_diff || types_diff {
-                    Ok(DecodedBinlogOutcome::NeedsSchemaRefresh(tbl_key))
-                } else {
-                    Ok(DecodedBinlogOutcome::None)
-                }
-            }
+            19 => self.handle_table_map_event(body),
             23..=25 | 30..=32 => self.handle_rows_event(event_type, body),
             _ => Ok(DecodedBinlogOutcome::None),
         }

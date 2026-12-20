@@ -487,24 +487,40 @@ fn review_group_b_mysql8_json_opaque_binary_pad_enum_xa_minimal_utf8_sql_hex_pk_
     write_row.extend_from_slice(&(jbin.len() as u32).to_le_bytes());
     write_row.extend_from_slice(&jbin);
 
-    // Rolled-back XA branch `'xa_roll'` MUST NOT emit events!
-    assert!(dec.decode_event(&make_binlog_pkt(2, 210, &make_query_body("shop", "XA START 'xa_roll'"))).unwrap().is_none());
-    assert!(dec.decode_event(&make_binlog_pkt(30, 250, &write_row)).unwrap().is_none());
+    // Rolled-back XA branch `'xa_roll'` emits native `Begin -> Data -> Abort` (0 rows committed in VoqCoordinator)!
+    let mut xa_voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+    let rich_tid = TableId::new("shop", "rich_my");
+    xa_voq.register_table(rich_tid.clone(), None);
+    let b_roll = dec.decode_event(&make_binlog_pkt(2, 210, &make_query_body("shop", "XA START 'xa_roll'"))).unwrap().expect("XA Begin");
+    let CdcEvent::Begin { xid: roll_xid, .. } = b_roll else { panic!("expected XA Begin, got {b_roll:?}") };
+    xa_voq.ingest_event(b_roll).unwrap();
+    let d_roll = dec.decode_event(&make_binlog_pkt(30, 250, &write_row)).unwrap().expect("XA Data");
+    assert!(matches!(d_roll, CdcEvent::Data { xid: Some(x), .. } if x == roll_xid));
+    xa_voq.ingest_event(d_roll).unwrap();
     assert_eq!(dec.cursor.pos, 150, "B-03: committed cursor must NOT advance mid-XA transaction");
     assert!(dec.decode_event(&make_binlog_pkt(2, 260, &make_query_body("shop", "XA END 'xa_roll'"))).unwrap().is_none());
     assert!(dec.decode_event(&make_binlog_pkt(38, 270, &[0u8; 8])).unwrap().is_none());
-    assert!(dec.decode_event(&make_binlog_pkt(2, 280, &make_query_body("shop", "XA ROLLBACK 'xa_roll'"))).unwrap().is_none());
-    assert!(dec.pop_queued_event().is_none(), "B-03: XA ROLLBACK must discard staged XA rows");
+    let ab_roll = dec.decode_event(&make_binlog_pkt(2, 280, &make_query_body("shop", "XA ROLLBACK 'xa_roll'"))).unwrap().expect("XA Abort");
+    assert!(matches!(ab_roll, CdcEvent::Abort { xid } if xid == roll_xid));
+    xa_voq.ingest_event(ab_roll).unwrap();
+    assert!(xa_voq.drain_ready_batches(&rich_tid).is_empty(), "B-03: XA ROLLBACK must discard staged XA rows");
 
-    // Committed XA branch `'xa_commit'` MUST emit `Begin -> Data -> Commit`!
-    assert!(dec.decode_event(&make_binlog_pkt(2, 290, &make_query_body("shop", "XA START 'xa_commit'"))).unwrap().is_none());
-    assert!(dec.decode_event(&make_binlog_pkt(30, 320, &write_row)).unwrap().is_none());
+    // Committed XA branch `'xa_commit'` emits native `Begin -> Data -> Commit`!
+    let b_com = dec.decode_event(&make_binlog_pkt(2, 290, &make_query_body("shop", "XA START 'xa_commit'"))).unwrap().expect("XA Begin");
+    let CdcEvent::Begin { xid: com_xid, .. } = b_com else { panic!("expected XA Begin, got {b_com:?}") };
+    xa_voq.ingest_event(b_com).unwrap();
+    let d_com = dec.decode_event(&make_binlog_pkt(30, 320, &write_row)).unwrap().expect("XA Data");
+    assert!(matches!(d_com, CdcEvent::Data { xid: Some(x), .. } if x == com_xid));
+    xa_voq.ingest_event(d_com).unwrap();
     assert!(dec.decode_event(&make_binlog_pkt(2, 330, &make_query_body("shop", "XA END 'xa_commit'"))).unwrap().is_none());
     assert!(dec.decode_event(&make_binlog_pkt(2, 340, &make_query_body("shop", "XA PREPARE 'xa_commit'"))).unwrap().is_none());
-    let first_xa = dec.decode_event(&make_binlog_pkt(2, 350, &make_query_body("shop", "XA COMMIT 'xa_commit'"))).unwrap();
-    assert!(matches!(first_xa, Some(CdcEvent::Begin { .. })));
-    let Some(CdcEvent::Data { batch: xa_cb, .. }) = dec.pop_queued_event() else { panic!("expected XA Data") };
-    assert!(matches!(dec.pop_queued_event(), Some(CdcEvent::Commit { .. })));
+    assert!(xa_voq.drain_ready_batches(&rich_tid).is_empty(), "prepared XA must not drain before XA COMMIT");
+    let c_com = dec.decode_event(&make_binlog_pkt(2, 350, &make_query_body("shop", "XA COMMIT 'xa_commit'"))).unwrap().expect("XA Commit");
+    assert!(matches!(c_com, CdcEvent::Commit { xid, .. } if xid == com_xid));
+    xa_voq.ingest_event(c_com).unwrap();
+    let drained = xa_voq.drain_ready_batches(&rich_tid);
+    assert_eq!(drained.len(), 1);
+    let xa_cb = &drained[0].1;
     let bkey_col = xa_cb.batch.payload.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap();
     let st_col = xa_cb.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
     let j_col = xa_cb.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap();
@@ -1241,13 +1257,18 @@ fn review_group_e_reaudit_p0_p1_regressions() {
 
     // 4. NEW-P0-04: MySQL prepared XA holds back `dec.cursor` until `XA COMMIT` and separates `bqual` branches!
     let mut dec = MysqlBinlogDecoder::new(MysqlBinlogCursor { file: "mysql-bin.000003".into(), pos: 100, gtid: None });
-    assert!(dec.decode_event(&make_binlog_pkt(2, 200, &make_query_body("shop", "XA START 'gx', 'b1', 1"))).unwrap().is_none());
+    let Some(CdcEvent::Begin { xid: b1_xid, .. }) = dec.decode_event(&make_binlog_pkt(2, 200, &make_query_body("shop", "XA START 'gx', 'b1', 1"))).unwrap() else {
+        panic!("expected Begin for XA branch 'b1'");
+    };
     assert!(dec.decode_event(&make_binlog_pkt(2, 240, &make_query_body("shop", "XA END 'gx', 'b1', 1"))).unwrap().is_none());
     assert!(dec.decode_event(&make_binlog_pkt(2, 280, &make_query_body("shop", "XA PREPARE 'gx', 'b1', 1"))).unwrap().is_none());
     assert_eq!(dec.cursor.pos, 100, "NEW-P0-04: prepared-but-uncommitted XA must hold back reconnect cursor at pos=100");
     assert!(dec.decode_event(&make_binlog_pkt(2, 320, &make_query_body("shop", "XA ROLLBACK 'gx', 'b2', 1"))).unwrap().is_none());
     assert_eq!(dec.cursor.pos, 100, "NEW-P0-04: rolling back branch 'b2' must NOT discard branch 'b1'");
-    assert!(dec.decode_event(&make_binlog_pkt(2, 360, &make_query_body("shop", "XA COMMIT 'gx', 'b1', 1"))).unwrap().is_none());
+    assert!(matches!(
+        dec.decode_event(&make_binlog_pkt(2, 360, &make_query_body("shop", "XA COMMIT 'gx', 'b1', 1"))).unwrap(),
+        Some(CdcEvent::Commit { xid, .. }) if xid == b1_xid
+    ));
     assert_eq!(dec.cursor.pos, 360, "NEW-P0-04: committing branch 'b1' must release held-back cursor to 360");
 
     // 5. NEW-P0-05: MongoDB `ControlledFlatten` partial update touching ALL schema columns + `_overflow_json`

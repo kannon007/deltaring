@@ -1,14 +1,18 @@
 //! PostgreSQL Partitioned-Table Parent/Child Routing Fold & Idle Logical Heartbeat Helpers
 //! (`postgres::cdc_stream_meta`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use deltaring_connector::ConnectorError;
+use arrow_array::RecordBatch;
+use arrow_buffer::ScalarBuffer;
+use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind};
+use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
 use super::cdc_stream_dml::pg_err;
-use super::client::parse_pg_lsn;
+use super::client::{parse_pg_lsn, PgReplicationClientConfig};
 use super::pgoutput::{PgRelation, TupleField};
 use super::query_wire::PgQueryClient;
+use super::wire::pg_ts_us_to_unix_us;
 
 /// Prefix emitted by non-transactional `pg_logical_emit_message` heartbeats on idle databases.
 pub const HEARTBEAT_MESSAGE_PREFIX: &str = "deltaring.heartbeat";
@@ -211,4 +215,104 @@ pub(crate) fn query_current_wal_lsn(meta: &mut PgQueryClient) -> Result<u64, Con
     let raw = res.rows.first().and_then(|r| cell_utf8(r, 0))
         .ok_or_else(|| ConnectorError::Protocol("pg_current_wal_lsn() returned no row".into()))?;
     parse_pg_lsn(raw).map_err(pg_err)
+}
+
+pub(crate) fn is_pg_disconnect_err(err: &ConnectorError) -> bool {
+    let msg = err.to_string();
+    msg.contains("57P01") || msg.contains("57P02") || msg.contains("57P05")
+        || msg.contains("08006") || msg.contains("08003") || msg.contains("08000")
+        || msg.contains("terminating connection")
+}
+
+/// Builds a 1-row [`ChangelogBatch`] with 1-bit `DlqErrorCode::ParseError` isolation.
+pub(crate) fn build_changelog(
+    pipeline_id: u32, table_ord: u32, last_server_ts_us: i64, batch: RecordBatch,
+    kind: RowKind, has_parse_error: bool, changed_mask: Option<Vec<bool>>,
+) -> Result<ChangelogBatch, ConnectorError> {
+    let ts = pg_ts_us_to_unix_us(last_server_ts_us);
+    let env = FrameEnvelope::new_data(pipeline_id, table_ord, 0, 1, ts, 1, 1);
+    let (dlq_mask, dlq_entries) = if has_parse_error {
+        let mut b = LazyDlqBuilder::new(1);
+        b.mark_dirty(0, DlqErrorCode::ParseError);
+        b.finish()
+    } else {
+        (None, Vec::new())
+    };
+    let weight = match kind {
+        RowKind::Insert | RowKind::UpdateAfter => 1i32,
+        RowKind::UpdateBefore | RowKind::Delete => -1i32,
+    };
+    let mut db = DeltaBatch::try_new(env, batch, dlq_mask, Some(ScalarBuffer::from(vec![weight])))
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    db.dlq_entries = dlq_entries;
+    let mut cb = ChangelogBatch::from_deltaring(db).with_row_kinds(ScalarBuffer::from(vec![kind as u8]));
+    if let Some(m) = changed_mask { cb = cb.with_changed_cols(m); }
+    Ok(cb)
+}
+
+/// Reconnects `meta` using `cfg` when the socket was closed or poisoned.
+pub(crate) fn ensure_pg_meta_client(
+    meta: &mut PgQueryClient,
+    cfg: &PgReplicationClientConfig,
+) -> Result<(), ConnectorError> {
+    if meta.is_closed() {
+        *meta = PgQueryClient::connect(cfg).map_err(pg_err)?;
+    }
+    Ok(())
+}
+
+/// Runs a metadata query on `meta`, reconnecting and retrying once on closed/idle-dropped transport errors.
+pub(crate) fn with_pg_meta_retry<T>(
+    meta: &mut PgQueryClient,
+    cfg: &PgReplicationClientConfig,
+    mut op: impl FnMut(&mut PgQueryClient) -> Result<T, ConnectorError>,
+) -> Result<T, ConnectorError> {
+    ensure_pg_meta_client(meta, cfg)?;
+    match op(meta) {
+        Ok(v) => Ok(v),
+        Err(e) if meta.is_closed() || is_pg_disconnect_err(&e) => {
+            *meta = PgQueryClient::connect(cfg).map_err(pg_err)?;
+            op(meta)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn key_flags_match_spec(rel: &PgRelation, pk_columns: &[String]) -> bool {
+    if rel.replica_identity != b'd' {
+        return false;
+    }
+    let rel_keys: BTreeSet<&str> = rel
+        .columns
+        .iter()
+        .filter(|c| (c.flags & 1) != 0)
+        .map(|c| c.name.as_str())
+        .collect();
+    let spec_pks: BTreeSet<&str> = pk_columns.iter().map(String::as_str).collect();
+    rel_keys == spec_pks
+}
+
+/// Returns `true` when a `Relation` (`'R'`) message may reflect column, PK, or replica-identity DDL.
+pub(crate) fn should_query_pg_pk(
+    same_cols: bool,
+    is_child: bool,
+    is_reemission: bool,
+    active_rel: Option<&PgRelation>,
+    normalized_rel: &PgRelation,
+    spec_pks: &[String],
+) -> bool {
+    let rel_key_or_ri_changed = active_rel.is_some_and(|prev| {
+        prev.replica_identity != normalized_rel.replica_identity
+            || prev.columns.len() != normalized_rel.columns.len()
+            || prev
+                .columns
+                .iter()
+                .zip(normalized_rel.columns.iter())
+                .any(|(a, b)| a.name != b.name || (a.flags & 1) != (b.flags & 1))
+    });
+    !same_cols
+        || rel_key_or_ri_changed
+        || is_reemission
+        || (!is_child && active_rel.is_some())
+        || (active_rel.is_none() && !key_flags_match_spec(normalized_rel, spec_pks))
 }

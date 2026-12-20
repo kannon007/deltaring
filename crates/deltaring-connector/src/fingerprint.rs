@@ -73,16 +73,16 @@ type StagedKeyMap = BTreeMap<u16, BTreeMap<Vec<u8>, Option<u64>>>;
 pub struct VNodeFingerprintTracker {
     vnode_count: u32,
     vnode_mask: Option<u64>,
-    view_schema: SchemaRef,
+    pub(crate) view_schema: SchemaRef,
     buckets: Vec<u64>,
     committed_buckets: Vec<u64>,
     pk_names: Vec<String>,
-    pk_indices: Vec<usize>,
-    pk_converter: RowConverter,
-    full_converter: RowConverter,
-    mode: FingerprintMode,
-    staged_keys: StagedKeyMap,
-    pending_overwrite: bool,
+    pub(crate) pk_indices: Vec<usize>,
+    pub(crate) pk_converter: RowConverter,
+    pub(crate) full_converter: RowConverter,
+    pub(crate) mode: FingerprintMode,
+    pub(crate) staged_keys: StagedKeyMap,
+    pub(crate) pending_overwrite: bool,
 }
 
 impl VNodeFingerprintTracker {
@@ -141,6 +141,7 @@ impl VNodeFingerprintTracker {
 
     pub fn vnode_count(&self) -> u32 { self.vnode_count }
     pub fn buckets(&self) -> &[u64] { &self.buckets }
+    pub(crate) fn is_pending_overwrite(&self) -> bool { self.pending_overwrite }
     pub(crate) fn tracked_store(&self) -> Option<&Arc<dyn StateStore>> {
         self.mode.tracked_store().map(|(store, _, _)| store)
     }
@@ -249,7 +250,7 @@ impl VNodeFingerprintTracker {
         self.vnode_from_hash(deterministic_hash64(key_bytes))
     }
 
-    fn lookup_prior_hash(
+    pub(crate) fn lookup_prior_hash(
         store: &dyn StateStore, operator_id: u16, table_ord: Option<u32>, staged: &StagedKeyMap, vnode: u16, pk_bytes: &[u8], skip_store: bool,
     ) -> Result<Option<u64>, ConnectorError> {
         if let Some(entry) = staged.get(&vnode).and_then(|m| m.get(pk_bytes)) {

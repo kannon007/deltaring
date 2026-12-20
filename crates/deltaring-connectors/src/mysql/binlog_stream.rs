@@ -246,7 +246,10 @@ impl MysqlBinlogStream {
             let spec = TableSpec::new(tid.clone(), disc.to_source_arrow_schema(), disc.pk_columns.clone());
             self.decoder.register_discovered_table(&disc);
             return Ok(Some(CdcEvent::SchemaChanged {
-                xid: None, table: tid, new_spec: spec, cursor: self.decoder.pending_opaque_cursor(),
+                xid: self.decoder.active_xid(),
+                table: tid,
+                new_spec: spec,
+                cursor: self.decoder.pending_opaque_cursor(),
             }));
         }
         Ok(None)
@@ -1229,6 +1232,130 @@ mod tests {
         let CdcEvent::Data { batch, .. } = ev2 else { panic!("expected Data, got {ev2:?}"); };
         assert_eq!(batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 77);
         assert_eq!(batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "closed");
+
+        drop(stream);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn mid_txn_and_mid_xa_table_map_schema_refresh_binds_active_xid_in_voq() {
+        use arrow_schema::{DataType, Field, Schema};
+        use deltaring_connector::{TableVoqSegment, VoqConfig, VoqCoordinator};
+        use deltaring_state::MemStateStore;
+
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let mk_tmap_v2 = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(6); b.extend_from_slice(b"orders\0");
+            b.push(2); // 2 cols (triggers NeedsSchemaRefresh!)
+            b.push(8);
+            b.push(254);
+            b.push(2);
+            b.extend_from_slice(&[247, 1]);
+            b.push(0x02);
+            b
+        };
+        let mk_tmap_v3 = || -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(&100u64.to_le_bytes()[..6]);
+            b.extend_from_slice(&0u16.to_le_bytes());
+            b.push(3); b.extend_from_slice(b"app\0");
+            b.push(6); b.extend_from_slice(b"orders\0");
+            b.push(3); // 3 cols (expanded from 2 -> triggers NeedsSchemaRefresh inside XA!)
+            b.push(8);
+            b.push(254);
+            b.push(15);
+            b.push(4);
+            b.extend_from_slice(&[247, 1]);
+            b.extend_from_slice(&255u16.to_le_bytes());
+            b.push(0x06);
+            b
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s_dump, _) = listener.accept().unwrap();
+            let h_dump = thread::spawn(move || {
+                let _ = handshake_and_accept_queries(&mut s_dump);
+                // 1) Normal BEGIN -> TABLE_MAP(v2) -> ROLLBACK
+                write_pkt(&mut s_dump, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_dump, 2, &wrap_binlog_ev(19, 160, &mk_tmap_v2()));
+                write_pkt(&mut s_dump, 3, &wrap_binlog_ev(2, 200, &mk_query_body("ROLLBACK")));
+                // 2) XA START 'xa_tm' -> TABLE_MAP(v3) -> XA END -> XA PREPARE -> XA COMMIT
+                write_pkt(&mut s_dump, 4, &wrap_binlog_ev(2, 240, &mk_query_body("XA START 'xa_tm'")));
+                write_pkt(&mut s_dump, 5, &wrap_binlog_ev(19, 280, &mk_tmap_v3()));
+                write_pkt(&mut s_dump, 6, &wrap_binlog_ev(2, 320, &mk_query_body("XA END 'xa_tm'")));
+                write_pkt(&mut s_dump, 7, &wrap_binlog_ev(2, 360, &mk_query_body("XA PREPARE 'xa_tm'")));
+                write_pkt(&mut s_dump, 8, &wrap_binlog_ev(2, 400, &mk_query_body("XA COMMIT 'xa_tm'")));
+                let mut drain = [0u8; 1];
+                let _ = s_dump.read(&mut drain);
+            });
+            let (mut s_meta, _) = listener.accept().unwrap();
+            drop(listener);
+            do_mysql_handshake_and_startup(&mut s_meta);
+            serve_meta_enum_schema(&mut s_meta);
+            h_dump.join().unwrap();
+        });
+
+        let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let meta = MysqlWireClient::connect(&cfg).unwrap();
+        let init_cur = MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None };
+        let mut stream = MysqlBinlogStream::new(client, 108, init_cur.clone()).with_metadata_client(meta);
+        let tid = TableId::new("app", "orders");
+        stream.register_table_schema(tid.clone(), Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])));
+
+        let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+        voq.set_initial_safe_cursor(Some(init_cur.to_opaque()));
+        voq.register_table(tid.clone(), None);
+
+        // 1) Normal BEGIN + TABLE_MAP refresh -> SchemaChanged MUST carry xid: Some(tx1), rolled back by Abort!
+        let ev_b1 = stream.next_event().unwrap().expect("Begin tx1");
+        let CdcEvent::Begin { xid: tx1, .. } = ev_b1 else { panic!("expected Begin, got {ev_b1:?}"); };
+        voq.ingest_event(ev_b1).unwrap();
+        let ev_sc1 = stream.next_event().unwrap().expect("SchemaChanged in tx1");
+        assert!(
+            matches!(ev_sc1, CdcEvent::SchemaChanged { xid: Some(x), .. } if x == tx1),
+            "mid-txn TABLE_MAP refresh must bind xid=Some({tx1}), got {ev_sc1:?}"
+        );
+        voq.ingest_event(ev_sc1).unwrap();
+        assert_eq!(
+            MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap().pos, 4,
+            "mid-txn SchemaChanged must NOT advance global_min_cursor"
+        );
+        let ev_ab1 = stream.next_event().unwrap().expect("Abort tx1");
+        assert!(matches!(ev_ab1, CdcEvent::Abort { xid } if xid == tx1));
+        voq.ingest_event(ev_ab1).unwrap();
+        assert!(voq.pop_next_segment(&tid).is_none(), "rolled-back mid-txn SchemaChanged must not leak");
+
+        // 2) XA START + TABLE_MAP refresh -> SchemaChanged MUST carry xid: Some(xa_xid), pinned until XA COMMIT!
+        let ev_b2 = stream.next_event().unwrap().expect("Begin xa_tm");
+        let CdcEvent::Begin { xid: xa_xid, .. } = ev_b2 else { panic!("expected XA Begin, got {ev_b2:?}"); };
+        voq.ingest_event(ev_b2).unwrap();
+        let ev_sc2 = stream.next_event().unwrap().expect("SchemaChanged in xa_tm");
+        assert!(
+            matches!(ev_sc2, CdcEvent::SchemaChanged { xid: Some(x), .. } if x == xa_xid),
+            "mid-XA TABLE_MAP refresh must bind xid=Some({xa_xid}), got {ev_sc2:?}"
+        );
+        voq.ingest_event(ev_sc2).unwrap();
+        assert!(voq.pop_next_segment(&tid).is_none(), "mid-XA SchemaChanged must stay staged until XA COMMIT");
+        assert_eq!(
+            MysqlBinlogCursor::from_opaque(&voq.compute_global_min_cursor().unwrap()).unwrap().pos, 4,
+            "mid-XA SchemaChanged must NOT advance global_min_cursor past prior_safe"
+        );
+        let ev_c2 = stream.next_event().unwrap().expect("Commit xa_tm");
+        assert!(matches!(ev_c2, CdcEvent::Commit { xid, .. } if xid == xa_xid));
+        voq.ingest_event(ev_c2).unwrap();
+        assert!(matches!(voq.pop_next_segment(&tid), Some(TableVoqSegment::Control(_))));
 
         drop(stream);
         srv.join().unwrap();

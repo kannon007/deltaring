@@ -153,6 +153,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             if let Some(fp) = self.fingerprints.get_mut(source_table) {
                 fp.publish_staged_if_pending()?;
             }
+            if self.fingerprints.get(source_table).is_some_and(|f| !f.is_enabled()) {
+                self.fingerprints.remove(source_table);
+            }
             if let Some(stage) = self.transforms.get_mut(source_table) {
                 stage.publish_pending_w2_epoch()?;
             }

@@ -17,12 +17,14 @@ use arrow_array::{Array, Decimal128Array, Int64Array, RecordBatch, StringViewArr
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
     CdcEvent, MultiplexedCdcStream, SinkSchemaAdmin, SinkWriteOp, SourceMetadata, SplitEnumerator,
-    SplitReader, TableId, TableSchemaPlan, TransactionalTableSink, WriteMode,
+    SplitReader, TableId, TableSchemaPlan, TransactionalTableSink, VoqConfig, VoqCoordinator,
+    WriteMode,
 };
 use deltaring_connectors::{
     MysqlBinlogCursor, MysqlBinlogStream, MysqlCatalogSplitAdapter, MysqlClientConfig,
     MysqlCommitMode, MysqlTransactionalSink, MysqlWireClient,
 };
+use deltaring_state::MemStateStore;
 
 struct EphemeralMysql8 {
     container_name: String,
@@ -157,26 +159,35 @@ fn real_mysql8_skewed_splits_binlog_gtid_row_v2_and_xa_2pc_sink() {
     admin.execute("UPDATE qtest.orders_src SET note = 'live_upd', amount = -12.3400, meta = '{\"tag\":\"upd\",\"price\":12.34}' WHERE region = 1 AND seq_u64 = 1").unwrap();
     admin.execute("DELETE FROM qtest.orders_src WHERE region = 1 AND seq_u64 = 2").unwrap();
 
+    let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
+    voq.register_table(src_tbl.clone(), None);
+    let mut saw_xa_abort = false;
+    while let Some(ev) = cdc.next_event().unwrap() {
+        if matches!(ev, CdcEvent::Abort { .. }) {
+            saw_xa_abort = true;
+        }
+        voq.ingest_event(ev).unwrap();
+    }
+    assert!(saw_xa_abort, "B-03: rolled-back source XA must emit CdcEvent::Abort");
+
     let mut z_sum = 0i32;
     let mut saw_neg_dec = false;
     let mut saw_json_upd = false;
-    while let Some(ev) = cdc.next_event().unwrap() {
-        if let CdcEvent::Data { batch, .. } = ev {
-            assert_eq!(batch.batch.dlq_count(), 0, "valid MySQL 8.0 YEAR + JSON rows must decode with 0 DLQ");
-            for &w in batch.batch.z_weights.as_ref().unwrap().iter() {
-                z_sum += w;
+    for (_, batch) in voq.drain_ready_batches(&src_tbl) {
+        assert_eq!(batch.batch.dlq_count(), 0, "valid MySQL 8.0 YEAR + JSON rows must decode with 0 DLQ");
+        for &w in batch.batch.z_weights.as_ref().unwrap().iter() {
+            z_sum += w;
+        }
+        let notes = batch.batch.payload.column(3).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let decs = batch.batch.payload.column(2).as_any().downcast_ref::<Decimal128Array>().unwrap();
+        let jsons = batch.batch.payload.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
+        for r in 0..decs.len() {
+            assert_ne!(notes.value(r), "rolled_back_xa", "B-03: rolled-back source XA row must never leak downstream");
+            if decs.value(r) == -123_400 {
+                saw_neg_dec = true;
             }
-            let notes = batch.batch.payload.column(3).as_any().downcast_ref::<StringViewArray>().unwrap();
-            let decs = batch.batch.payload.column(2).as_any().downcast_ref::<Decimal128Array>().unwrap();
-            let jsons = batch.batch.payload.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
-            for r in 0..decs.len() {
-                assert_ne!(notes.value(r), "rolled_back_xa", "B-03: rolled-back source XA row must never leak downstream");
-                if decs.value(r) == -123_400 {
-                    saw_neg_dec = true;
-                }
-                if jsons.value(r).contains("\"tag\":\"upd\"") && jsons.value(r).contains("\"price\":12.34") {
-                    saw_json_upd = true;
-                }
+            if jsons.value(r).contains("\"tag\":\"upd\"") && jsons.value(r).contains("\"price\":12.34") {
+                saw_json_upd = true;
             }
         }
     }

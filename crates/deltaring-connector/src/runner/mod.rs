@@ -11,6 +11,7 @@ mod dlq_codec;
 mod dlq_store;
 mod dry_run;
 mod epoch_writer;
+mod fingerprint_check;
 mod fingerprint_io;
 mod iron_ledger;
 mod job_runner;
@@ -74,10 +75,10 @@ pub use dry_run::{
 pub use epoch_writer::plan_sink_table_schema;
 pub use fingerprint_io::{
     accumulate_batch_column_checksums, decode_fingerprint_file, decode_key_delta,
-    encode_fingerprint_file, encode_key_delta, fingerprint_delta_path, fingerprint_file_path,
-    fingerprint_staged_path, read_fingerprint_file_readonly, reconcile_staged_fingerprint_file,
-    LoadedFingerprintFile,
-    TableFingerprintSession, FP_MAGIC,
+    decode_key_delta_framed, encode_fingerprint_file, encode_key_delta, encode_key_delta_framed,
+    fingerprint_delta_path, fingerprint_file_path, fingerprint_staged_path,
+    read_fingerprint_file_readonly, reconcile_staged_fingerprint_file, LoadedFingerprintFile,
+    TableFingerprintSession, FP_MAGIC, KD_MAGIC,
 };
 pub use job_runner::{JobConnectorHost, JobRunner};
 pub use job_stream_ops::table_needs_transform;

@@ -104,6 +104,7 @@ pub struct PgReplicationClient {
     io_timeout: Duration,
     capabilities: PgServerCapabilities,
     in_copy_both: bool,
+    binary_active: bool,
     closed: bool,
 }
 
@@ -136,6 +137,7 @@ impl PgReplicationClient {
             io_timeout: cfg.io_timeout,
             capabilities: PgServerCapabilities::default(),
             in_copy_both: false,
+            binary_active: false,
             closed: false,
         };
         client.send_startup(cfg)?;
@@ -155,9 +157,14 @@ impl PgReplicationClient {
     #[inline]
     pub fn is_closed(&self) -> bool { self.closed }
 
+    /// Returns `true` if `START_REPLICATION` negotiated `pgoutput` binary wire mode (`binary 'true'`).
+    #[inline]
+    pub fn is_binary_active(&self) -> bool { self.binary_active }
+
     fn poison_err(&mut self, msg: impl Into<String>) -> PgWalError {
         self.closed = true;
         self.in_copy_both = false;
+        self.binary_active = false;
         PgWalError::Protocol(msg.into())
     }
 
@@ -233,7 +240,7 @@ impl PgReplicationClient {
             loop {
                 let (tag, body) = self.read_backend_frame_blocking()?;
                 match tag {
-                    b'W' => { self.in_copy_both = true; return Ok(*is_v2); }
+                    b'W' => { self.in_copy_both = true; self.binary_active = cmd.contains("binary 'true'"); return Ok(*is_v2); }
                     b'N' => {}
                     b'E' => {
                         let msg = parse_pg_error_fields(&body);
@@ -263,10 +270,11 @@ impl PgReplicationClient {
             match self.read_backend_frame_maybe_timeout()? {
                 None => return Ok(None),
                 Some((b'd', payload)) => return Ok(Some(payload)),
-                Some((b'c', _)) => { self.in_copy_both = false; return Ok(None); }
+                Some((b'c', _)) => { self.in_copy_both = false; self.binary_active = false; return Ok(None); }
                 Some((b'N', _)) => continue,
                 Some((b'E', body)) => {
                     self.in_copy_both = false;
+                    self.binary_active = false;
                     return Err(PgWalError::Protocol(format!("replication stream error: {}", parse_pg_error_fields(&body))));
                 }
                 Some((other, _)) => return Err(self.poison_err(format!("unexpected backend tag 0x{other:02x} during CopyBoth"))),
@@ -287,7 +295,7 @@ impl PgReplicationClient {
     /// Gracefully terminates the replication session (`CopyDone` + `Terminate`).
     pub fn close(mut self) -> Result<(), PgWalError> {
         if !self.closed {
-            if self.in_copy_both { let _ = self.send_frontend_frame(b'c', &[]); self.in_copy_both = false; }
+            if self.in_copy_both { let _ = self.send_frontend_frame(b'c', &[]); self.in_copy_both = false; self.binary_active = false; }
             let _ = self.send_frontend_frame(b'X', &[]);
             self.closed = true;
         }

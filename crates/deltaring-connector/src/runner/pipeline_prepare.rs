@@ -18,7 +18,7 @@ use deltaring_ring::StagedRingEpoch;
 
 use crate::model::{
     deterministic_txn_label_attempt, ChangelogBatch, CommitGuarantee, ConnectorError,
-    InFlightEpochFence, TableId, TableSpec, WriteMode,
+    InFlightEpochFence, ReadMode, TableId, TableSpec, WriteMode,
 };
 use crate::runner::checkpoint_store::SyncIronLedger;
 use crate::runner::crash_recovery::{abort_and_chain, chain_err};
@@ -65,6 +65,21 @@ pub(crate) struct PreparedTableEpoch {
     pub(crate) structured_dlq: Vec<StructuredDlqBatch>,
     pub(crate) staged_ring: Option<StagedRingEpoch>,
     pub(crate) timing: StageTimingMicros,
+}
+
+/// Applies staged numeric checksum updates/removals atomically onto a checkpoint map.
+pub(crate) fn apply_epoch_checksums(
+    table_numeric_checksums: &mut BTreeMap<String, BTreeMap<String, i128>>,
+    prep: &mut PreparedTableEpoch,
+) {
+    if prep.invalidate_fingerprint {
+        table_numeric_checksums.remove(&prep.tbl_key);
+    } else if !prep.preview_checksums.is_empty() {
+        table_numeric_checksums
+            .insert(prep.tbl_key.clone(), std::mem::take(&mut prep.preview_checksums));
+    } else if prep.replace_checksums {
+        table_numeric_checksums.remove(&prep.tbl_key);
+    }
 }
 
 /// Aborts any staged fingerprint & ring state cleanly when an error occurs before commit.
@@ -193,7 +208,7 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     };
 
     // Stage 5: C1 fingerprint staging & numeric column checksums.
-    let replace_checksums = inputs.effective_mode == WriteMode::OverwriteTable;
+    let mut replace_checksums = inputs.effective_mode == WriteMode::OverwriteTable;
     let has_overflow_col = sink_spec.schema.fields().iter().any(|f| {
         if sink_caps.case_sensitive_identifiers {
             f.name() == crate::schema_planner::OVERFLOW_JSON_COLUMN
@@ -201,7 +216,7 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
             f.name().eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN)
         }
     });
-    let invalidate_fingerprint = match &plan {
+    let mut invalidate_fingerprint = match &plan {
         PreparedEpochPlan::Partial(f) => {
             f.upserts.iter().any(|(_, m)| m.iter().any(|&b| !b))
                 || eff_batches
@@ -218,40 +233,73 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     };
     if !invalidate_fingerprint {
         if let Some(fp) = fp_session.as_deref_mut() {
-            let t_fp = Instant::now();
-            if replace_checksums {
-                fp.begin_overwrite_epoch();
-            }
-            let mut up_refs: Vec<&RecordBatch> = Vec::new();
-            let mut del_refs: Vec<&RecordBatch> = Vec::new();
-            match &plan {
-                PreparedEpochPlan::Lowered(l) => {
-                    if let Some(ref u) = l.upsert_batch {
-                        up_refs.push(u);
+            if !fp.is_enabled() {
+                preview_checksums.clear();
+            } else {
+                let t_fp = Instant::now();
+                let is_overwrite = inputs.effective_mode == WriteMode::OverwriteTable;
+                let has_valid_rows =
+                    bundle.aligned_batches.iter().any(|qb| qb.num_rows() > qb.dlq_count());
+                let any_neg_weight = bundle.aligned_batches.iter().any(|qb| {
+                    (0..qb.num_rows()).any(|r| qb.is_row_valid(r) && qb.z_weight(r) < 0)
+                });
+                let has_dup_pos_upsert =
+                    matches!(&plan, PreparedEpochPlan::Lowered(l) if l.ledger.cancelled_rows > 0)
+                        && !any_neg_weight;
+                let had_prior = inputs.epoch_id > 1 || fp.has_prior_rows();
+                let inc_upsert_rerun = inputs.cfg.read_mode == ReadMode::IncrementalBatch
+                    && inputs.effective_mode == WriteMode::Upsert
+                    && has_valid_rows
+                    && had_prior;
+                let cdc_untagged_upsert = inputs.cfg.read_mode == ReadMode::CdcOnly
+                    && inputs.effective_mode == WriteMode::Upsert
+                    && !fp.emits_full_before_image()
+                    && has_valid_rows
+                    && had_prior
+                    && eff_batches
+                        .iter()
+                        .any(|cb| cb.row_kinds.is_none() && cb.batch.num_rows() > cb.batch.dlq_count());
+                let mut up_refs: Vec<&RecordBatch> = Vec::new();
+                let mut del_refs: Vec<&RecordBatch> = Vec::new();
+                match &plan {
+                    PreparedEpochPlan::Lowered(l) => {
+                        if let Some(ref u) = l.upsert_batch { up_refs.push(u); }
+                        up_refs.extend(l.append_batches.iter());
+                        if let Some(ref d) = l.delete_key_batch { del_refs.push(d); }
                     }
-                    up_refs.extend(l.append_batches.iter());
-                    if let Some(ref d) = l.delete_key_batch {
-                        del_refs.push(d);
+                    PreparedEpochPlan::Partial(f) => {
+                        for (u, _) in &f.upserts { up_refs.push(u); }
+                        if let Some(ref d) = f.delete_keys { del_refs.push(d); }
                     }
                 }
-                PreparedEpochPlan::Partial(f) => {
-                    for (u, _) in &f.upserts {
-                        up_refs.push(u);
-                    }
-                    if let Some(ref d) = f.delete_keys {
-                        del_refs.push(d);
-                    }
+                let uses_stateless = !fp.is_key_tracked() || (up_refs.is_empty() && del_refs.is_empty());
+                let force_stateless_invalidate =
+                    uses_stateless && (inc_upsert_rerun || cdc_untagged_upsert || has_dup_pos_upsert);
+                if is_overwrite {
+                    fp.begin_overwrite_epoch();
                 }
+                let zrefs: Vec<&_> = bundle.aligned_batches.iter().collect();
+                let rk_refs: Vec<Option<&[u8]>> =
+                    eff_batches.iter().map(|cb| cb.row_kinds.as_deref()).collect();
+                let outcome = abort_on_err!(fp.stage_epoch_upsert_delete_checked(
+                    inputs.epoch_id,
+                    &up_refs,
+                    &del_refs,
+                    &zrefs,
+                    &rk_refs,
+                    &mut preview_checksums,
+                    force_stateless_invalidate,
+                ));
+                if outcome.invalidate_session {
+                    fp.abort_staged();
+                    invalidate_fingerprint = true;
+                    preview_checksums.clear();
+                } else if outcome.invalidate_checksums {
+                    replace_checksums = true;
+                    preview_checksums.clear();
+                }
+                timing.fingerprint_us = t_fp.elapsed().as_micros() as u64;
             }
-            let zrefs: Vec<&_> = bundle.aligned_batches.iter().collect();
-            abort_on_err!(fp.stage_epoch_upsert_delete(
-                inputs.epoch_id,
-                &up_refs,
-                &del_refs,
-                &zrefs,
-                &mut preview_checksums,
-            ));
-            timing.fingerprint_us = t_fp.elapsed().as_micros() as u64;
         }
     }
 

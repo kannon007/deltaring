@@ -6,11 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use deltaring_connector::{
-    lookup_table_config, parse_canonical_table_key, ConnectorError, JobSpec, ManagedBatchSource,
-    NamespaceFilter, NewColumnPolicy, PersistedSyncCheckpoint, TableId, TableSpec,
+    parse_canonical_table_key, ConnectorError, JobSpec, ManagedBatchSource, NamespaceFilter,
+    NewColumnPolicy, PersistedSyncCheckpoint, TableId, TableSpec,
 };
 
 pub(crate) fn parse_table_ref(raw: &str) -> TableId {
@@ -84,6 +84,13 @@ pub(crate) fn collect_offline_source_candidates(
     set.into_iter().collect()
 }
 
+fn has_qualified_table_config<T>(map: &BTreeMap<String, T>, tid: &TableId) -> bool {
+    let canon = tid.canonical_key();
+    let qn = tid.qualified_name();
+    let ns_name = format!("{}.{}", tid.namespace, tid.name);
+    map.contains_key(&canon) || map.contains_key(&qn) || map.contains_key(&ns_name)
+}
+
 fn has_explicit_privacy_entry(
     spec: &JobSpec,
     ckpt: &PersistedSyncCheckpoint,
@@ -95,8 +102,8 @@ fn has_explicit_privacy_entry(
     let Some(priv_cfg) = spec.transform.as_ref().and_then(|t| t.privacy.as_ref()) else {
         return false;
     };
-    lookup_table_config(&priv_cfg.rules, tid).is_some()
-        || lookup_table_config(&priv_cfg.declared_columns, tid).is_some()
+    has_qualified_table_config(&priv_cfg.rules, tid)
+        || has_qualified_table_config(&priv_cfg.declared_columns, tid)
 }
 
 enum ResolveMatch {
@@ -695,5 +702,83 @@ mod tests {
         );
         let err_cat_ambig = resolve_replay_source(&spec_cat_c2, &ckpt_cat, "public.users", Some(&mut src_cat_both)).unwrap_err();
         assert!(matches!(err_cat_ambig, ConnectorError::PreflightRejected(_)));
+    }
+
+    #[test]
+    fn r6_p0_1_bare_privacy_keys_never_prove_renamed_sink_namespace_identity() {
+        let key = ephem_priv_key();
+
+        // Repro (a): target_namespace=masked, tables.include=["*"], bare rules={users: ...},
+        // persisted baseline on mydb.public.users, and mydb.public.users retired/absent from live DB
+        // while same-DB sink mydb.masked.users exists -> MUST resolve via offline baseline to
+        // mydb.public.users instead of failing open onto mydb.masked.users!
+        let mut src_only_sink: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![TableId::with_catalog("mydb", "masked", "users")],
+        });
+        let yaml_a = format!(
+            "version: 1\nname: r6_p0_1a\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             tables:\n  include: [\"*\"]\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    rules:\n      users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_a = parse_job_yaml_expanded(&yaml_a).unwrap();
+        let mut ckpt_a = PersistedSyncCheckpoint::default();
+        ckpt_a.baseline_declared_columns.insert(
+            TableId::with_catalog("mydb", "public", "users").canonical_key(),
+            vec!["id".into(), "email".into()],
+        );
+        let (tid_a, tspec_a) =
+            resolve_replay_source(&spec_a, &ckpt_a, "masked.users", Some(&mut src_only_sink)).unwrap();
+        assert_eq!(
+            tid_a,
+            TableId::with_catalog("mydb", "public", "users"),
+            "repro (a): bare privacy rule must NOT fail open onto mydb.masked.users"
+        );
+        assert!(tspec_a.is_none(), "retired mydb.public.users has no live table_spec");
+
+        // Repro (b): bare declared_columns={users: ...} + qualified rules={public.users: ...},
+        // source retired while mydb.masked.users exists -> MUST resolve to public.users so
+        // qualified rules['public.users'] still redact email!
+        let yaml_b = format!(
+            "version: 1\nname: r6_p0_1b\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             tables:\n  include: [\"*\"]\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    declared_columns:\n      users: [\"id\", \"email\"]\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_b = parse_job_yaml_expanded(&yaml_b).unwrap();
+        let (tid_b, _) = resolve_replay_source(
+            &spec_b,
+            &PersistedSyncCheckpoint::default(),
+            "masked.users",
+            Some(&mut src_only_sink),
+        )
+        .unwrap();
+        assert_eq!(
+            tid_b,
+            TableId::new("public", "users"),
+            "repro (b): bare declared_columns must NOT fail open onto mydb.masked.users"
+        );
+
+        // Repro (c): live DB has BOTH mydb.public.users (with persisted baseline) and mydb.masked.users,
+        // plus bare rules={users: ...} -> MUST uniquely resolve to mydb.public.users instead of
+        // falsely failing with Ambiguous!
+        let mut src_both: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::with_catalog("mydb", "public", "users"),
+                TableId::with_catalog("mydb", "masked", "users"),
+            ],
+        });
+        let (tid_c, tspec_c) =
+            resolve_replay_source(&spec_a, &ckpt_a, "masked.users", Some(&mut src_both)).unwrap();
+        assert_eq!(
+            tid_c,
+            TableId::with_catalog("mydb", "public", "users"),
+            "repro (c): bare rule must NOT cause false Ambiguous conflict with mydb.masked.users"
+        );
+        assert_eq!(tspec_c.unwrap().id, TableId::with_catalog("mydb", "public", "users"));
     }
 }

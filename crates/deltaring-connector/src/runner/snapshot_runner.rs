@@ -82,20 +82,14 @@ where
 
 /// Extended snapshot/incremental batch sync supporting optional [`BatchTransformStage`],
 /// graceful stop checks between splits, and `FullSnapshot`/`IncrementalBatch` cycle semantics.
-pub fn run_table_snapshot_sync_with_options<S, K, C>(
-    source: &mut S,
-    source_table: &TableId,
-    sink: &mut K,
-    ckpt_store: &mut C,
-    high_fence: Option<OpaqueCursor>,
-    cfg: &SyncRunnerConfig,
-    mut opts: SnapshotRunOptions<'_>,
-) -> Result<(SyncRunReport, bool), ConnectorError>
-where
+pub fn run_table_snapshot_sync_with_options<
     S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
     K: SinkSchemaAdmin + TransactionalTableSink + ?Sized,
     C: SyncCheckpointStore,
-{
+>(
+    source: &mut S, source_table: &TableId, sink: &mut K, ckpt_store: &mut C,
+    high_fence: Option<OpaqueCursor>, cfg: &SyncRunnerConfig, mut opts: SnapshotRunOptions<'_>,
+) -> Result<(SyncRunReport, bool), ConnectorError> {
     let (mut ckpt, recovered, aborted) =
         recover_table_crash_window(sink, ckpt_store, cfg.pipeline_id, cfg.table_ord)?;
     let tbl_key = sink.table_id().canonical_key();
@@ -131,6 +125,9 @@ where
         None => src_spec.clone(),
     };
     let src_caps = SourceMetadata::table_capabilities(source, source_table)?;
+    if let Some(fp) = opts.fingerprint.as_deref_mut() {
+        fp.set_emits_full_before_image(src_caps.emits_full_before_image);
+    }
     let (sink_spec, evolved) = align_sink_table_schema(src_caps, &effective_src_spec, sink, cfg)?;
     let mut report = SyncRunReport {
         recovered_pending_commits: recovered,

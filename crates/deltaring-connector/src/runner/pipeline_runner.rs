@@ -19,7 +19,8 @@ pub(crate) use crate::runner::crash_recovery::{
 pub use crate::runner::epoch_writer::align_sink_table_schema;
 use crate::runner::fingerprint_io::TableFingerprintSession;
 pub(crate) use crate::runner::pipeline_prepare::{
-    abort_staged_state, prepare_table_epoch, PrepareEpochInputs, PreparedTableEpoch,
+    abort_staged_state, apply_epoch_checksums, prepare_table_epoch, PrepareEpochInputs,
+    PreparedTableEpoch,
 };
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::stage_timing::StageTimingMicros;
@@ -177,13 +178,7 @@ where
         staged.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
         staged.iron_ledger = preview_ledger;
         staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(rotated_dlq);
-        if prep.invalidate_fingerprint {
-            staged.table_numeric_checksums.remove(&prep.tbl_key);
-        } else if !prep.preview_checksums.is_empty() {
-            staged.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
-        } else if prep.replace_checksums {
-            staged.table_numeric_checksums.remove(&prep.tbl_key);
-        }
+        apply_epoch_checksums(&mut staged.table_numeric_checksums, &mut prep);
         staged.state.table_progress.insert(progress_key, final_prog);
         staged.state.pending_sink_tokens.push(PendingSinkCommit {
             table: sink.table_id().clone(), epoch_id: prep.epoch_id,
@@ -196,6 +191,16 @@ where
         }
         ckpt_store.commit_dlq_rotations(&pending_dlq_unlinks);
         *ckpt = staged.clone();
+        if prep.invalidate_fingerprint {
+            if let Some(fp) = fp_session.as_deref_mut() {
+                if let Err(inv_err) = fp.invalidate_and_disable() {
+                    if let (Some(s), Some(sr)) = (stage.as_deref_mut(), prep.staged_ring.take()) {
+                        s.stash_pending_w2_epoch(sr);
+                    }
+                    return Err(inv_err);
+                }
+            }
+        }
         let w2_res = if cfg.fault_hook == SyncFaultHook::CrashAfterManifestBeforeCommit {
             Err(ConnectorError::Transport("injected fault: CrashAfterManifestBeforeCommit".into()))
         } else {
@@ -247,13 +252,7 @@ where
         committed.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
         committed.iron_ledger = preview_ledger;
         committed.rotated_dlq_rows = committed.rotated_dlq_rows.saturating_add(rotated_dlq);
-        if prep.invalidate_fingerprint {
-            committed.table_numeric_checksums.remove(&prep.tbl_key);
-        } else if !prep.preview_checksums.is_empty() {
-            committed.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
-        } else if prep.replace_checksums {
-            committed.table_numeric_checksums.remove(&prep.tbl_key);
-        }
+        apply_epoch_checksums(&mut committed.table_numeric_checksums, &mut prep);
         committed.state.table_progress.insert(progress_key, final_prog);
         if let Err(save2_err) = ckpt_store.save(&committed) {
             ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
@@ -265,7 +264,9 @@ where
 
     if let Some(fp) = fp_session {
         if prep.invalidate_fingerprint {
-            fp.invalidate_and_disable()?;
+            if !prep.is_2pc {
+                fp.invalidate_and_disable()?;
+            }
         } else {
             fp.publish_staged()?;
         }
@@ -284,20 +285,11 @@ where
 
 /// Commits one atomic epoch of [`ChangelogBatch`]es with `TwoPhase` or fenced non-2PC persistence.
 #[allow(clippy::too_many_arguments)]
-pub fn commit_changelog_epoch<K, C>(
-    batches: &[ChangelogBatch],
-    sink_spec: &TableSpec,
-    sink: &mut K,
-    ckpt: &mut PersistedSyncCheckpoint,
-    ckpt_store: &mut C,
-    effective_mode: WriteMode,
-    progress_after: TableSyncProgress,
-    cfg: &SyncRunnerConfig,
-) -> Result<(SyncIronLedger, Vec<RecordBatch>), ConnectorError>
-where
-    K: TransactionalTableSink + ?Sized,
-    C: SyncCheckpointStore,
-{
+pub fn commit_changelog_epoch<K: TransactionalTableSink + ?Sized, C: SyncCheckpointStore>(
+    batches: &[ChangelogBatch], sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut PersistedSyncCheckpoint, ckpt_store: &mut C, effective_mode: WriteMode,
+    progress_after: TableSyncProgress, cfg: &SyncRunnerConfig,
+) -> Result<(SyncIronLedger, Vec<RecordBatch>), ConnectorError> {
     commit_changelog_epoch_with_stage(
         batches, sink_spec, sink, ckpt, ckpt_store, effective_mode, progress_after, cfg, None,
     )
@@ -306,21 +298,12 @@ where
 /// Commits one atomic epoch through an optional [`BatchTransformStage`] with crash-safe 2-step
 /// staged ring publish (`stage_epoch` -> `sync_manifest.json` -> `publish_staged_epoch`).
 #[allow(clippy::too_many_arguments)]
-pub fn commit_changelog_epoch_with_stage<K, C>(
-    batches: &[ChangelogBatch],
-    sink_spec: &TableSpec,
-    sink: &mut K,
-    ckpt: &mut PersistedSyncCheckpoint,
-    ckpt_store: &mut C,
-    effective_mode: WriteMode,
-    progress_after: TableSyncProgress,
-    cfg: &SyncRunnerConfig,
+pub fn commit_changelog_epoch_with_stage<K: TransactionalTableSink + ?Sized, C: SyncCheckpointStore>(
+    batches: &[ChangelogBatch], sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut PersistedSyncCheckpoint, ckpt_store: &mut C, effective_mode: WriteMode,
+    progress_after: TableSyncProgress, cfg: &SyncRunnerConfig,
     stage: Option<&mut (dyn BatchTransformStage + 'static)>,
-) -> Result<(SyncIronLedger, Vec<RecordBatch>), ConnectorError>
-where
-    K: TransactionalTableSink + ?Sized,
-    C: SyncCheckpointStore,
-{
+) -> Result<(SyncIronLedger, Vec<RecordBatch>), ConnectorError> {
     commit_changelog_epoch_with_hooks(
         batches, sink_spec, sink, ckpt, ckpt_store, effective_mode, progress_after, cfg, stage,
         None,
@@ -330,22 +313,13 @@ where
 /// Full atomic epoch commit supporting optional [`BatchTransformStage`] and optional 2-step
 /// staged C1 [`TableFingerprintSession`] (`stage -> sync_manifest.json -> publish`).
 #[allow(clippy::too_many_arguments)]
-pub fn commit_changelog_epoch_with_hooks<K, C>(
-    batches: &[ChangelogBatch],
-    sink_spec: &TableSpec,
-    sink: &mut K,
-    ckpt: &mut PersistedSyncCheckpoint,
-    ckpt_store: &mut C,
-    effective_mode: WriteMode,
-    progress_after: TableSyncProgress,
-    cfg: &SyncRunnerConfig,
+pub fn commit_changelog_epoch_with_hooks<K: TransactionalTableSink + ?Sized, C: SyncCheckpointStore>(
+    batches: &[ChangelogBatch], sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut PersistedSyncCheckpoint, ckpt_store: &mut C, effective_mode: WriteMode,
+    progress_after: TableSyncProgress, cfg: &SyncRunnerConfig,
     stage: Option<&mut (dyn BatchTransformStage + 'static)>,
     fp_session: Option<&mut TableFingerprintSession>,
-) -> Result<(SyncIronLedger, Vec<RecordBatch>), ConnectorError>
-where
-    K: TransactionalTableSink + ?Sized,
-    C: SyncCheckpointStore,
-{
+) -> Result<(SyncIronLedger, Vec<RecordBatch>), ConnectorError> {
     let (ledger, dlq, _) = commit_changelog_epoch_timed(
         batches, sink_spec, sink, ckpt, ckpt_store, effective_mode, progress_after, cfg, stage,
         fp_session,

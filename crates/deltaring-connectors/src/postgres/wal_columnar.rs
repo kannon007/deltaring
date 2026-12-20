@@ -164,7 +164,8 @@ impl WalColBuf {
                         Some(2950) => parse_pg_binary_uuid(raw).map(|u| data.extend_from_slice(u.as_bytes())).is_some(),
                         Some(3802) => parse_pg_binary_jsonb(raw).and_then(|s| std::str::from_utf8(s).ok()).map(|s| data.extend_from_slice(s.as_bytes())).is_some(),
                         Some(1700) => format_pg_binary_numeric_text(raw).map(|s| data.extend_from_slice(s.as_bytes())).is_some(),
-                        _ => std::str::from_utf8(raw).map(|s| data.extend_from_slice(s.as_bytes())).is_ok(),
+                        None | Some(19 | 25 | 114 | 1042 | 1043) => std::str::from_utf8(raw).map(|s| data.extend_from_slice(s.as_bytes())).is_ok(),
+                        Some(_) => false,
                     };
                     if ok { spans.push(Some((st, data.len()))); false } else { data.truncate(st); spans.push(None); true }
                 }

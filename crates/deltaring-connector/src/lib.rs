@@ -106,8 +106,9 @@ pub use runner::{
     canonical_dlq_schema, combine_ring_and_sink_ledgers, commit_changelog_epoch,
     commit_changelog_epoch_timed, commit_changelog_epoch_with_hooks,
     commit_changelog_epoch_with_stage, count_parquet_rows,
-    decode_fingerprint_file, decode_key_delta, dlq_error_code_name, dlq_parquet_filename,
-    encode_fingerprint_file, encode_key_delta, enforce_job_new_column_guard_on_ckpt,
+    decode_fingerprint_file, decode_key_delta, decode_key_delta_framed, dlq_error_code_name,
+    dlq_parquet_filename, encode_fingerprint_file, encode_key_delta, encode_key_delta_framed,
+    enforce_job_new_column_guard_on_ckpt,
     enforce_job_new_column_guard_readonly, enforce_job_new_column_guard_with_store,
     ensure_no_live_daemon_lock,
     evaluate_disk_hysteresis, export_dlq_records_to_parquet, fingerprint_delta_path,
@@ -140,6 +141,7 @@ pub use runner::{
     TableFingerprintSession, TableReconcileReport, TableWorkExecutor, TokenBucketLimiter,
     TrackedKeyState,
     TransformedEpoch, VoqRoundReport, WasmReloadFn, DEFAULT_SHADOW_MAX_TRACKED_KEYS, FP_MAGIC,
+    KD_MAGIC,
 };
 pub use schema_planner::{
     apply_evolutions_to_schema, cap_dynamic_document_columns, diff_table_schema,

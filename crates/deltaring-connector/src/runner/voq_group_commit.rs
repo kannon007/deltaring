@@ -19,7 +19,9 @@ use crate::model::{
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::crash_recovery::abort_and_chain;
-use crate::runner::pipeline_runner::{abort_staged_state, PreparedTableEpoch, SyncRunnerConfig};
+use crate::runner::pipeline_runner::{
+    abort_staged_state, apply_epoch_checksums, PreparedTableEpoch, SyncRunnerConfig,
+};
 use crate::runner::retry::is_transient_error;
 use crate::runner::voq_driver::{MultiTableVoqDriver, RegisteredTableEntry, VoqRoundReport};
 use crate::sink_api::PreparedToken;
@@ -154,15 +156,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 staged.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
                 staged.iron_ledger = preview_ledger;
                 staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(rotated_dlq);
-                if prep.invalidate_fingerprint {
-                    staged.table_numeric_checksums.remove(&prep.tbl_key);
-                } else if !prep.preview_checksums.is_empty() {
-                    staged
-                        .table_numeric_checksums
-                        .insert(prep.tbl_key.clone(), std::mem::take(&mut prep.preview_checksums));
-                } else if prep.replace_checksums {
-                    staged.table_numeric_checksums.remove(&prep.tbl_key);
-                }
+                apply_epoch_checksums(&mut staged.table_numeric_checksums, &mut prep);
                 staged.state.table_progress.insert(prep.tbl_key.clone(), prog.clone());
                 staged.state.pending_sink_tokens.push(PendingSinkCommit {
                     table: sink_tid.clone(),
@@ -206,12 +200,28 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         self.ckpt = staged.clone();
         if is_2pc {
+            let mut inv_err: Option<ConnectorError> = None;
             for acc in &mut accepted {
                 self.ckpt_store.commit_dlq_rotations(&acc.pending_dlq_unlinks);
                 acc.pending_dlq_unlinks.clear();
                 if let Some(ref c) = acc.last_cur {
                     self.voq.mark_table_committed(&acc.tid, c.clone());
                 }
+                if acc.prep.invalidate_fingerprint {
+                    if let Some(mut fp) = self.fingerprints.remove(&acc.tid) {
+                        if let Err(e) = fp.invalidate_and_disable() {
+                            inv_err.get_or_insert(e);
+                        }
+                    }
+                }
+            }
+            if let Some(e) = inv_err {
+                for mut acc in accepted {
+                    if let (Some(st), Some(sr)) = (self.transforms.get_mut(&acc.tid), acc.prep.staged_ring.take()) {
+                        st.stash_pending_w2_epoch(sr);
+                    }
+                }
+                return Err(e);
             }
         }
         let phase_a_us = t_phase_a.elapsed().as_micros() as u64;
@@ -254,15 +264,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     staged.table_epochs.insert(acc.prep.tbl_key.clone(), acc.prep.epoch_id);
                     staged.iron_ledger.merge(&acc.prep.epoch_ledger)?;
                     staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(acc.rotated_dlq);
-                    if acc.prep.invalidate_fingerprint {
-                        staged.table_numeric_checksums.remove(&acc.prep.tbl_key);
-                    } else if !acc.prep.preview_checksums.is_empty() {
-                        staged
-                            .table_numeric_checksums
-                            .insert(acc.prep.tbl_key.clone(), std::mem::take(&mut acc.prep.preview_checksums));
-                    } else if acc.prep.replace_checksums {
-                        staged.table_numeric_checksums.remove(&acc.prep.tbl_key);
-                    }
+                    apply_epoch_checksums(&mut staged.table_numeric_checksums, &mut acc.prep);
                     staged.state.table_progress.insert(acc.prep.tbl_key.clone(), acc.final_prog.clone());
                 }
             }

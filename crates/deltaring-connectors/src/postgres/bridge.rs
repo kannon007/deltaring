@@ -553,4 +553,29 @@ mod tests {
         assert!(live_ids.contains(&0), "dirty PK update must NOT falsely delete fallback row id=0: {live_ids:?}");
         assert!(live_ids.contains(&2), "untouched row id=2 must survive: {live_ids:?}");
     }
+
+    #[test]
+    fn handle_relation_detects_oid_only_text_to_jsonb_change_and_decodes_binary_jsonb() {
+        let rel_v1 = PgRelation {
+            rel_id: 300, namespace: "public".into(), name: "jdocs".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "v".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let mut bridge = make_bridge(&rel_v1);
+        let mut rel_v2 = rel_v1;
+        rel_v2.columns[1].type_oid = 3802; // TEXT(25) -> JSONB(3802), same Utf8View Arrow DataType!
+        let ddl = bridge.on_pgoutput(PgOutputMessage::Relation(rel_v2)).unwrap();
+        assert_eq!(ddl.len(), 1, "TEXT->JSONB OID change must emit SchemaEvolution");
+        bridge.on_pgoutput(PgOutputMessage::Begin { final_lsn: 20, commit_ts_us: 100, xid: 1 }).unwrap();
+        let id_bin = 7i64.to_be_bytes();
+        bridge.on_pgoutput(PgOutputMessage::Insert {
+            rel_id: 300, tuple: vec![TupleField::Binary(&id_bin), TupleField::Binary(b"\x01{\"k\":1}")],
+        }).unwrap();
+        let out = bridge.on_pgoutput(PgOutputMessage::Commit { flags: 0, commit_lsn: 20, end_lsn: 25, commit_ts_us: 100 }).unwrap();
+        assert_eq!(out[0].dlq_count(), 0);
+        let vs = out[0].payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(vs.value(0), "{\"k\":1}", "bridge must strip JSONB 0x01 header after OID evolution");
+    }
 }

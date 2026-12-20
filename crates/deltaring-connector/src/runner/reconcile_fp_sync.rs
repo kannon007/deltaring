@@ -6,16 +6,20 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
 
 use deltaring_core::deterministic_hash64;
-use deltaring_state::{write_file_atomic, StateStore};
+use deltaring_state::{write_file_atomic, FjallStateStore, StateStore};
 
-use crate::fingerprint::{encode_tracked_key, FINGERPRINT_OPERATOR_ID};
+use crate::fingerprint::{
+    encode_tracked_key, with_store_commit_lock, FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
+};
 use crate::job::JobSpec;
 use crate::model::{ConnectorError, TableId};
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
 use crate::runner::fingerprint_io::{
-    encode_fingerprint_file, fingerprint_file_path, reconcile_staged_fingerprint_file,
+    encode_fingerprint_file, fingerprint_file_path, reconcile_staged_fingerprint_file, FP_MAGIC,
 };
 use crate::runner::recover::clear_table_fingerprint_files;
 
@@ -88,12 +92,18 @@ pub(crate) fn sync_repaired_table_fingerprints(
             } else {
                 // Avoid leaving a repaired t{ord}.bin backed by stale/missing Fjall PK hashes.
                 clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);
+                if let Some(store) = key_store {
+                    purge_table_fingerprint_keys(store, table_ord, vnode_count.max(spec.reconcile.vnode_buckets))?;
+                }
             }
         } else if vnode_count == spec.reconcile.vnode_buckets {
             let encoded = encode_fingerprint_file(cur_ep, post_src_buckets)?;
             write_file_atomic(&fp_path, &encoded)?;
         } else {
             clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);
+            if let Some(store) = key_store {
+                purge_table_fingerprint_keys(store, table_ord, vnode_count.max(spec.reconcile.vnode_buckets))?;
+            }
         }
     }
     if !post_src_checksums.is_empty() {
@@ -117,10 +127,77 @@ fn sync_key_tracked_vnodes(
         by_vnode.entry(vnode).or_default().push((pk.as_slice(), row_hash));
     }
 
-    let mut wrote = false;
-    for &vnode in drifted_vnodes {
+    with_store_commit_lock(store, || -> Result<(), ConnectorError> {
+        let mut wrote = false;
+        for &vnode in drifted_vnodes {
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut stale_keys: Vec<Vec<u8>> = Vec::new();
+            loop {
+                let page = store.scan_prefix_page(
+                    vnode,
+                    FINGERPRINT_OPERATOR_ID,
+                    &prefix,
+                    cursor.as_deref(),
+                    KEY_SYNC_PAGE_ITEMS,
+                    KEY_SYNC_PAGE_BYTES,
+                )?;
+                for (phys_k, _) in page.items {
+                    if let Some(pk) = phys_k.strip_prefix(&prefix) {
+                        if !repaired_pk_hashes.contains_key(pk) {
+                            stale_keys.push(phys_k);
+                        }
+                    }
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            for chunk in stale_keys.chunks(KEY_SYNC_PAGE_ITEMS) {
+                let batch: Vec<(&[u8], Option<&[u8]>)> =
+                    chunk.iter().map(|k| (k.as_slice(), None)).collect();
+                store.write_batch(vnode, FINGERPRINT_OPERATOR_ID, &batch)?;
+                wrote = true;
+            }
+            if let Some(entries) = by_vnode.get(&vnode) {
+                for chunk in entries.chunks(KEY_SYNC_PAGE_ITEMS) {
+                    let encoded: Vec<(Vec<u8>, [u8; 8])> = chunk
+                        .iter()
+                        .map(|(pk, h)| (encode_tracked_key(Some(table_ord), pk), h.to_le_bytes()))
+                        .collect();
+                    let batch: Vec<(&[u8], Option<&[u8]>)> = encoded
+                        .iter()
+                        .map(|(k, v)| (k.as_slice(), Some(v.as_slice())))
+                        .collect();
+                    store.write_batch(vnode, FINGERPRINT_OPERATOR_ID, &batch)?;
+                    wrote = true;
+                }
+            }
+        }
+        if wrote {
+            let next_ep = store.committed_epoch()?.saturating_add(1);
+            store.commit_epoch(next_ep)?;
+            store.flush_durable()?;
+        }
+        Ok(())
+    })
+}
+
+/// Purges all `KeyTracked` per-PK hashes for `table_ord` under [`FINGERPRINT_OPERATOR_ID`]
+/// across `0..vnode_count` without touching sibling tables.
+pub fn purge_table_fingerprint_keys(
+    store: &dyn StateStore,
+    table_ord: u32,
+    vnode_count: u32,
+) -> Result<usize, ConnectorError> {
+    let prefix = table_ord.to_be_bytes();
+    let limit = vnode_count.clamp(1, MAX_FINGERPRINT_BUCKETS);
+    let mut to_delete: Vec<(u16, Vec<Vec<u8>>)> = Vec::new();
+    let mut total = 0usize;
+    for v in 0..limit {
+        let vnode = v as u16;
         let mut cursor: Option<Vec<u8>> = None;
-        let mut stale_keys: Vec<Vec<u8>> = Vec::new();
+        let mut keys = Vec::new();
         loop {
             let page = store.scan_prefix_page(
                 vnode,
@@ -131,42 +208,61 @@ fn sync_key_tracked_vnodes(
                 KEY_SYNC_PAGE_BYTES,
             )?;
             for (phys_k, _) in page.items {
-                if let Some(pk) = phys_k.strip_prefix(&prefix) {
-                    if !repaired_pk_hashes.contains_key(pk) {
-                        stale_keys.push(phys_k);
-                    }
-                }
+                keys.push(phys_k);
             }
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
             }
         }
-        for chunk in stale_keys.chunks(KEY_SYNC_PAGE_ITEMS) {
-            let batch: Vec<(&[u8], Option<&[u8]>)> =
-                chunk.iter().map(|k| (k.as_slice(), None)).collect();
-            store.write_batch(vnode, FINGERPRINT_OPERATOR_ID, &batch)?;
-            wrote = true;
-        }
-        if let Some(entries) = by_vnode.get(&vnode) {
-            for chunk in entries.chunks(KEY_SYNC_PAGE_ITEMS) {
-                let encoded: Vec<(Vec<u8>, [u8; 8])> = chunk
-                    .iter()
-                    .map(|(pk, h)| (encode_tracked_key(Some(table_ord), pk), h.to_le_bytes()))
-                    .collect();
-                let batch: Vec<(&[u8], Option<&[u8]>)> = encoded
-                    .iter()
-                    .map(|(k, v)| (k.as_slice(), Some(v.as_slice())))
-                    .collect();
-                store.write_batch(vnode, FINGERPRINT_OPERATOR_ID, &batch)?;
-                wrote = true;
-            }
+        if !keys.is_empty() {
+            total = total.saturating_add(keys.len());
+            to_delete.push((vnode, keys));
         }
     }
-    if wrote {
+    if to_delete.is_empty() {
+        return Ok(0);
+    }
+    with_store_commit_lock(store, || -> Result<(), ConnectorError> {
+        for (vnode, keys) in &to_delete {
+            for chunk in keys.chunks(KEY_SYNC_PAGE_ITEMS) {
+                let batch: Vec<(&[u8], Option<&[u8]>)> =
+                    chunk.iter().map(|k| (k.as_slice(), None)).collect();
+                store.write_batch(*vnode, FINGERPRINT_OPERATOR_ID, &batch)?;
+            }
+        }
         let next_ep = store.committed_epoch()?.saturating_add(1);
         store.commit_epoch(next_ep)?;
         store.flush_durable()?;
+        Ok(())
+    })?;
+    Ok(total)
+}
+
+/// Deletes `fingerprints/t{ord}.*` AND purges all `table_ord` keys from Fjall
+/// [`FINGERPRINT_OPERATOR_ID`] (opening `<checkpoint_dir>/fjall` only if `key_store` is `None`
+/// and the directory exists) so stale per-PK hashes never poison subsequent epochs.
+pub fn invalidate_table_fingerprint_state(
+    checkpoint_dir: &Path,
+    table_ord: u32,
+    vnode_buckets: u32,
+    key_store: Option<&dyn StateStore>,
+) -> Result<(), ConnectorError> {
+    let existing_vnodes = fs::read(fingerprint_file_path(checkpoint_dir, table_ord))
+        .ok()
+        .filter(|b| b.len() >= 16 && b[0..4] == FP_MAGIC)
+        .map(|b| u32::from_le_bytes(b[12..16].try_into().expect("4B")))
+        .unwrap_or(0);
+    let purge_vnodes = vnode_buckets.max(existing_vnodes).clamp(1, MAX_FINGERPRINT_BUCKETS);
+    clear_table_fingerprint_files(checkpoint_dir, table_ord);
+    if let Some(store) = key_store {
+        let _ = purge_table_fingerprint_keys(store, table_ord, purge_vnodes)?;
+    } else {
+        let fjall_dir = checkpoint_dir.join("fjall");
+        if fjall_dir.exists() {
+            let store = FjallStateStore::open(&fjall_dir, 8 * 1024 * 1024)?;
+            let _ = purge_table_fingerprint_keys(&store, table_ord, purge_vnodes)?;
+        }
     }
     Ok(())
 }

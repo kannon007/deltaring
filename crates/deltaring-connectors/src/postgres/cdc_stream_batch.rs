@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use arrow_buffer::ScalarBuffer;
+use arrow_schema::{DataType, Field, Schema};
 #[cfg(test)]
 use arrow_schema::SchemaRef;
 use deltaring_connector::{CdcEvent, ChangelogBatch, ConnectorError, OpaqueCursor, RowKind, TableId};
@@ -14,6 +15,7 @@ use deltaring_core::DeltaBatch;
 
 use crate::pg_wal::cdc_stream_dml::{handle_delete, handle_insert, handle_update, pg_err, stage_toast, PgTrackedTable};
 use crate::pg_wal::cdc_stream_meta::permute_tuple_to_parent;
+use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::pgoutput::{OldTuple, PgRelation, TupleField};
 use crate::pg_wal::toast_cache::{CachedCol, CachedRow, StagedToastOp};
 use crate::pg_wal::wal_columnar::{encode_pk_from_cells, ColumnarWalCols, WalCell};
@@ -24,7 +26,7 @@ use crate::pg_wal::wire::PgWalError;
 pub(super) const WAL_MICRO_BATCH_MAX_ROWS: usize = 4096;
 const TOAST_CACHE_MIN_COL_BYTES: usize = 128;
 const TOAST_CACHE_MIN_TUPLE_BYTES: usize = 128;
-const TOAST_MIN_VARLENA_BYTES: usize = 19;
+const TOAST_MIN_VARLENA_BYTES: usize = 18;
 const PG_HEAP_TUPLE_HDR_BYTES: usize = 24;
 pub(crate) const DEFAULT_IDLE_FLUSH_WINDOW_MS: u64 = 5;
 
@@ -68,35 +70,62 @@ fn align_fast<'a>(rel_meta: &BTreeMap<u32, PgRelation>, rel_id: u32, parent_rel:
 }
 
 #[inline]
-fn slice_may_toast(lens: impl Iterator<Item = usize>) -> bool {
-    let (mut total, mut has_varlena) = (PG_HEAP_TUPLE_HDR_BYTES, false);
-    for n in lens {
+fn pg_col_min_heap_bytes(field: Option<&Field>) -> usize {
+    let Some(f) = field else { return 8; };
+    match f.metadata().get(PG_OID_META_KEY).and_then(|v| v.parse::<u32>().ok()) {
+        Some(19) => 64,
+        Some(601 | 603) => 32,
+        Some(628 | 718 | 869 | 650) => 24,
+        Some(600 | 1186 | 2950 | 1266) => 16,
+        _ => if matches!(f.data_type(), DataType::Decimal128(_, _)) { 24 } else { 8 },
+    }
+}
+
+#[inline]
+fn slice_may_toast(lens: impl ExactSizeIterator<Item = Option<usize>>, schema: Option<&Schema>) -> bool {
+    let ncols = lens.len();
+    let null_bitmap = if ncols == 0 { 0 } else { ncols.div_ceil(8).next_multiple_of(8) };
+    let (mut total, mut has_varlena) = (PG_HEAP_TUPLE_HDR_BYTES.saturating_add(null_bitmap), false);
+    for (i, opt_n) in lens.enumerate() {
+        let Some(n) = opt_n else { continue; };
         if n >= TOAST_CACHE_MIN_COL_BYTES { return true; }
-        if n >= TOAST_MIN_VARLENA_BYTES { has_varlena = true; }
-        total = total.saturating_add(n);
+        let field = schema.and_then(|s| s.fields().get(i).map(AsRef::as_ref));
+        let is_jsonb = field.and_then(|f| f.metadata().get(PG_OID_META_KEY)).map(String::as_str) == Some("3802");
+        if n >= TOAST_MIN_VARLENA_BYTES || (is_jsonb && n >= 6) { has_varlena = true; }
+        total = total.saturating_add(n.max(pg_col_min_heap_bytes(field)).saturating_add(4));
     }
     has_varlena && total >= TOAST_CACHE_MIN_TUPLE_BYTES
 }
 
 #[inline]
+fn tuple_may_trigger_toast_with_schema(fields: &[TupleField<'_>], schema: Option<&Schema>) -> bool {
+    fields.iter().any(|f| matches!(f, TupleField::UnchangedToast)) || slice_may_toast(
+        fields.iter().map(|f| match f {
+            TupleField::Text(b) | TupleField::Binary(b) => Some(b.len()),
+            TupleField::Null | TupleField::UnchangedToast => None,
+        }),
+        schema,
+    )
+}
+
+#[cfg(test)]
+#[inline]
 fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool {
-    slice_may_toast(fields.iter().map(|f| match f {
-        TupleField::Text(b) | TupleField::Binary(b) => b.len(),
-        TupleField::Null | TupleField::UnchangedToast => 0,
-    }))
+    tuple_may_trigger_toast_with_schema(fields, None)
 }
 
 #[inline]
-fn cached_may_trigger_toast(cols: &[CachedCol]) -> bool {
+fn cached_may_trigger_toast(cols: &[CachedCol], schema: Option<&Schema>) -> bool {
     slice_may_toast(cols.iter().map(|c| match c {
-        CachedCol::Text(b) | CachedCol::Binary(b) => b.len(),
-        CachedCol::Null => 0,
-    }))
+        CachedCol::Text(b) | CachedCol::Binary(b) => Some(b.len()),
+        CachedCol::Null => None,
+    }), schema)
 }
 
 #[inline]
 fn tuple_needs_toast_track(entry: &PgTrackedTable, fields: &[TupleField<'_>]) -> bool {
-    entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty() || tuple_may_trigger_toast(fields)
+    entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty()
+        || tuple_may_trigger_toast_with_schema(fields, Some(entry.spec.schema.as_ref()))
 }
 
 fn materialize_cached_row(fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>) -> CachedRow {
@@ -155,7 +184,9 @@ fn maybe_stage_tuple_upsert(
     entry: &mut PgTrackedTable, xid: Option<u64>, subxid: Option<u64>,
     fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>,
 ) -> Result<(), ConnectorError> {
-    if tuple_needs_toast_track(entry, fields) || fallback.is_some_and(cached_may_trigger_toast) {
+    if tuple_needs_toast_track(entry, fields)
+        || fallback.is_some_and(|fb| cached_may_trigger_toast(fb, Some(entry.spec.schema.as_ref())))
+    {
         if let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback.and_then(|fb| fb.get(i))))? {
             stage_toast(entry, xid, subxid, StagedToastOp::Upsert(pk, materialize_cached_row(fields, fallback)));
         }
@@ -612,5 +643,74 @@ mod tests {
         // 3) Narrow binary OLTP tuple (id: 8B, val: 8B) -> stays off TOAST cache fast path!
         let narrow = [TupleField::Binary(&[0u8; 8]), TupleField::Binary(&[1u8; 8])];
         assert!(!tuple_may_trigger_toast(&narrow));
+    }
+
+    #[test]
+    fn pgoutput_text_bigint_wide_row_and_18b_external_varlena_resolve_unchanged_toast() {
+        // Case A & B: 13 BIGINT cols ("0" = 1B text, 8B PG heap each) + 1 TEXT col (20B and 18B!).
+        // PG heap size is 24 + 104 + 19..21 = 147..149B > 128 (toast_tuple_target=128) and
+        // 18B + 1B short header = 19B > TOAST_POINTER_SIZE (18B) under STORAGE EXTERNAL.
+        for (tbl_name, rel_id, payload) in [
+            ("low_tgt_20b", 30u32, "T".repeat(20)),
+            ("ext_18b", 31u32, "E".repeat(18)),
+        ] {
+            let mut cols = vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }];
+            for i in 1..13 {
+                cols.push(PgColumn { flags: 0, name: format!("b{i}"), type_oid: 20, atttypmod: -1 });
+            }
+            cols.push(PgColumn { flags: 0, name: "txt".into(), type_oid: 25, atttypmod: -1 });
+            let (mut rel, mut entry) = make_tracked_table(tbl_name, rel_id, cols, &["id"]);
+            rel.replica_identity = b'd';
+            entry.active_rel = Some(rel.clone());
+            let key = ("public".to_string(), tbl_name.to_string());
+            let mut tables = BTreeMap::from([(key.clone(), entry)]);
+            let rel_to_key = BTreeMap::from([(rel_id, key)]);
+            let rel_meta = BTreeMap::from([(rel_id, rel)]);
+            let (mut pending, mut queued) = (None, VecDeque::new());
+
+            let mut ins = vec![TupleField::Text(b"7")];
+            for _ in 1..13 { ins.push(TupleField::Text(b"0")); }
+            ins.push(TupleField::Text(payload.as_bytes()));
+            dispatch_insert(
+                &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+                &mut queued, rel_id, &ins, OpaqueCursor::from_u64(1),
+            ).unwrap();
+
+            let mut upd = vec![TupleField::Text(b"7"), TupleField::Text(b"9")];
+            for _ in 2..13 { upd.push(TupleField::Text(b"0")); }
+            upd.push(TupleField::UnchangedToast);
+            dispatch_update(
+                &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+                &mut queued, rel_id, None, &upd, OpaqueCursor::from_u64(2),
+            ).unwrap();
+            flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
+
+            let CdcEvent::Data { batch, .. } = queued.pop_front().unwrap() else { panic!("expected Data"); };
+            assert_eq!(batch.batch.num_rows(), 2);
+            let txt = batch.batch.payload.column(13).as_any().downcast_ref::<StringViewArray>().unwrap();
+            assert_eq!(txt.value(1), payload.as_str(), "{tbl_name}: UnchangedToast must resolve cleanly");
+        }
+
+        // Case C: 6 INTERVAL cols (OID 1186, 16B fixed PG heap, 2B text) + 18B TEXT -> triggers with schema!
+        let iv_schema = Schema::new(vec![
+            pg_col_to_arrow_field("i0", 1186, -1, true),
+            pg_col_to_arrow_field("i1", 1186, -1, true),
+            pg_col_to_arrow_field("i2", 1186, -1, true),
+            pg_col_to_arrow_field("i3", 1186, -1, true),
+            pg_col_to_arrow_field("i4", 1186, -1, true),
+            pg_col_to_arrow_field("i5", 1186, -1, true),
+            pg_col_to_arrow_field("txt", 25, -1, true),
+        ]);
+        let iv_tuple = [
+            TupleField::Text(b"0s"), TupleField::Text(b"0s"), TupleField::Text(b"0s"),
+            TupleField::Text(b"0s"), TupleField::Text(b"0s"), TupleField::Text(b"0s"),
+            TupleField::Text(&[b'x'; 18]),
+        ];
+        assert!(tuple_may_trigger_toast_with_schema(&iv_tuple, Some(&iv_schema)));
+
+        // Case D: 17B varlena (17 + 1 = 18 <= TOAST_POINTER_SIZE) stays off TOAST cache fast path!
+        let mut sub_toast = vec![TupleField::Text(b"0"); 13];
+        sub_toast.push(TupleField::Text(&[b'z'; 17]));
+        assert!(!tuple_may_trigger_toast(&sub_toast));
     }
 }

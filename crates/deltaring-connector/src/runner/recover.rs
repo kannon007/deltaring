@@ -22,6 +22,7 @@ use crate::runner::fingerprint_io::{
 use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
+use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
 use crate::runner::snapshot_runner::{run_table_snapshot_sync_with_options, SnapshotRunOptions};
 use crate::runner::split_pool::TokenBucketLimiter;
@@ -237,7 +238,9 @@ pub fn recover_quarantined_table(
     ckpt.table_numeric_checksums.remove(&tbl_key);
     ckpt_store.save(&ckpt)?;
 
-    clear_table_fingerprint_files(&spec.state.checkpoint_dir, ord);
+    invalidate_table_fingerprint_state(
+        &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None,
+    )?;
     let eff_pk = match transform.as_deref_mut() {
         Some(tr) => tr.output_table_spec(&tspec)?.pk_columns,
         None => tspec.pk_columns.clone(),

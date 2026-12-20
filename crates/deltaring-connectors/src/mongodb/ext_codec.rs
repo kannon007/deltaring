@@ -245,28 +245,35 @@ pub(crate) fn decode_string_or_ext_col(
             }
             continue;
         }
+        if is_dec_var {
+            let parsed = match cell {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Number(num)) => Ok(Some(num.to_string())),
+                Some(Value::Object(o)) => parse_ext_num_str(
+                    o,
+                    &["$numberDecimal", "$numberLong", "$numberInt"],
+                )
+                .map(|s| Some(s.to_string()))
+                .ok_or(()),
+                Some(_) => Err(()),
+            };
+            match parsed {
+                Ok(opt) => v.push(opt),
+                Err(()) => {
+                    if let (true, Some(other)) = (has_overflow, cell) {
+                        overflow_per_row[r].insert(name.into(), other.clone());
+                    } else {
+                        dlq.mark_dirty(r, DlqErrorCode::ParseError);
+                    }
+                    v.push(None);
+                }
+            }
+            continue;
+        }
         match cell {
             None | Some(Value::Null) => v.push(None),
             Some(Value::String(s)) => {
                 v.push(if is_json { serde_json::to_string(s).ok() } else { Some(s.clone()) })
-            }
-            Some(Value::Number(num)) if is_dec_var => v.push(Some(num.to_string())),
-            Some(Value::Object(o))
-                if is_dec_var && o.len() == 1
-                    && (o.contains_key("$numberDecimal")
-                        || o.contains_key("$numberLong")
-                        || o.contains_key("$numberInt")) =>
-            {
-                let inner = o.values().next().and_then(Value::as_str).map(str::to_string);
-                v.push(inner.or_else(|| serde_json::to_string(o).ok()));
-            }
-            Some(other) if is_dec_var => {
-                if has_overflow {
-                    overflow_per_row[r].insert(name.into(), other.clone());
-                } else {
-                    dlq.mark_dirty(r, DlqErrorCode::ParseError);
-                }
-                v.push(None);
             }
             Some(other) => v.push(serde_json::to_string(other).ok()),
         }

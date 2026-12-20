@@ -162,7 +162,7 @@ fn query_leaf_heap_partitions(client: &mut PgQueryClient, parent_rel_oid: u32) -
          GREATEST(COALESCE(c.reltuples, 0), 0)::bigint FROM parts p JOIN pg_catalog.pg_class c ON c.oid = p.oid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'r' ORDER BY c.oid"
     );
-    let res = client.query_rows(&sql)?;
+    let Some(res) = query_rows_soft(client, &sql)? else { return Ok(Vec::new()); };
     let mut leaves = Vec::with_capacity(res.rows.len());
     for row in &res.rows {
         let oid = u32::try_from(parse_u64_cell(row, 0, 0)?).map_err(|_| proto("leaf partition OID overflows u32"))?;
@@ -195,9 +195,8 @@ pub fn plan_pk_ranges_from_pg_stats(client: &mut PgQueryClient, table: &Discover
             "SELECT COALESCE(pg_catalog.pg_relation_size({oid}), 0)::bigint, GREATEST(COALESCE(reltuples, 0), 0)::bigint FROM pg_catalog.pg_class WHERE oid = {oid}",
             oid = table.rel_oid
         );
-        let meta = client.query_rows(&meta_sql)?;
-        match meta.rows.first() {
-            Some(row) => (parse_u64_cell(row, 0, 0)?, parse_u64_cell(row, 1, 0)?),
+        match query_rows_soft(client, &meta_sql)?.and_then(|m| m.rows.into_iter().next()) {
+            Some(row) => (parse_u64_cell(&row, 0, 0)?, parse_u64_cell(&row, 1, 0)?),
             None => (0, 0),
         }
     };
@@ -246,7 +245,7 @@ pub fn plan_ctid_ranges(client: &mut PgQueryClient, table: &DiscoveredPgTable, t
         "SELECT COALESCE(pg_catalog.pg_relation_size({oid}), 0)::bigint, current_setting('block_size')::bigint, GREATEST(COALESCE(reltuples, 0), 0)::bigint FROM pg_catalog.pg_class WHERE oid = {oid}",
         oid = table.rel_oid
     );
-    let res = client.query_rows(&sql)?;
+    let Some(res) = query_rows_soft(client, &sql)? else { return Ok(Vec::new()); };
     let (rel_bytes, block_size, est_rows) = match res.rows.first() {
         Some(row) => (parse_u64_cell(row, 0, 0)?, parse_u64_cell(row, 1, 8192)?.max(1), parse_u64_cell(row, 2, 0)?),
         None => (0, 8192, 0),

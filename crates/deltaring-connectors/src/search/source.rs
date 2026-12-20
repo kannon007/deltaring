@@ -27,7 +27,7 @@ use crate::search::mapping::{
 };
 use crate::search::pit_query::{
     build_incremental_query, cmp_json_sort_val, is_after_until, is_at_or_before_since,
-    is_wm_after_until, open_pit, PitGuard,
+    is_wm_after_until, open_pit, resolve_max_id_at_watermark, PitGuard,
 };
 
 /// Composite `(watermark, last_id)` cursor persisted inside [`OpaqueCursor`] for `IncrementalBatch`.
@@ -53,7 +53,7 @@ pub struct ElasticsearchSource {
     watermark_field: Option<String>, pit_keep_alive: String, slices: usize, page_size: usize,
     pipeline_id: u32, explicit_schema: Option<SchemaRef>, cached_schema: Option<SchemaRef>,
     incremental_since: Option<SearchIncrementalCursor>, incremental_until: Option<SearchIncrementalCursor>,
-    active_pit: Option<Arc<PitGuard>>,
+    incremental_empty: bool, active_pit: Option<Arc<PitGuard>>,
 }
 
 impl ElasticsearchSource {
@@ -66,7 +66,8 @@ impl ElasticsearchSource {
             pk_columns: cfg.pk_columns.clone(),
             watermark_field: cfg.watermark_field.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
             pit_keep_alive: cfg.pit_keep_alive.clone(), slices: cfg.slices.max(1), page_size: cfg.page_size.max(1),
-            pipeline_id, explicit_schema, cached_schema: None, incremental_since: None, incremental_until: None, active_pit: None,
+            pipeline_id, explicit_schema, cached_schema: None, incremental_since: None, incremental_until: None,
+            incremental_empty: false, active_pit: None,
         })
     }
 
@@ -83,7 +84,8 @@ impl ElasticsearchSource {
         Ok(Self {
             client, table_id: target.clone(), index, pk_columns: pks, watermark_field: None,
             pit_keep_alive: "5m".into(), slices: 1, page_size: 4_096, pipeline_id,
-            explicit_schema: None, cached_schema: None, incremental_since: None, incremental_until: None, active_pit: None,
+            explicit_schema: None, cached_schema: None, incremental_since: None, incremental_until: None,
+            incremental_empty: false, active_pit: None,
         })
     }
 
@@ -135,6 +137,7 @@ impl SplitEnumerator for ElasticsearchSource {
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
         self.active_pit = None;
         self.incremental_until = None;
+        self.incremental_empty = false;
         self.incremental_since = since.map(|cur| {
             serde_json::from_slice(cur.raw_bytes()).map_err(|e| ConnectorError::Protocol(format!("corrupt search incremental cursor: {e}")))
         }).transpose()?;
@@ -161,10 +164,19 @@ impl SplitEnumerator for ElasticsearchSource {
             return Err(ConnectorError::Transport(format!("search high-water query failed with HTTP {}: {}", resp.status, resp.body_lossy())));
         }
         let val: Value = serde_json::from_slice(&resp.body).map_err(|e| ConnectorError::Protocol(format!("invalid high-water JSON: {e}")))?;
-        let Some(hit) = val.pointer("/hits/hits/0") else { return encode_opt_inc_cursor(self.incremental_since.as_ref()); };
+        let Some(hit) = val.pointer("/hits/hits/0") else {
+            self.incremental_until = None;
+            self.incremental_empty = true;
+            return encode_opt_inc_cursor(self.incremental_since.as_ref());
+        };
         let sort_arr = hit.get("sort").and_then(Value::as_array);
         let wm_val = sort_arr.and_then(|a| a.first()).cloned()
             .ok_or_else(|| ConnectorError::Protocol("search high-water hit missing sort[0] watermark".into()))?;
+        if self.incremental_since.as_ref().is_some_and(|s| cmp_json_sort_val(&wm_val, &s.watermark).is_lt()) {
+            self.incremental_until = None;
+            self.incremental_empty = true;
+            return encode_opt_inc_cursor(self.incremental_since.as_ref());
+        }
         let last_id = if tie_pk.is_some() {
             sort_arr
                 .and_then(|a| a.get(1))
@@ -172,21 +184,22 @@ impl SplitEnumerator for ElasticsearchSource {
                 .or_else(|| hit.get("_id").and_then(Value::as_str).map(|s| Value::String(s.to_string())))
                 .unwrap_or(Value::Null)
         } else {
-            hit.get("_id")
-                .and_then(Value::as_str)
-                .map(|s| Value::String(s.to_string()))
-                .or_else(|| sort_arr.and_then(|a| a.get(1)).cloned())
-                .unwrap_or(Value::Null)
+            let init_id = hit.get("_id").and_then(Value::as_str).map(String::from);
+            resolve_max_id_at_watermark(
+                &self.client, &self.index, &self.pit_keep_alive, self.page_size, wm, &wm_val, init_id,
+            )?
         };
         if self.incremental_since.as_ref().is_some_and(|s| {
-            cmp_json_sort_val(&wm_val, &s.watermark).is_lt()
-                || (cmp_json_sort_val(&wm_val, &s.watermark).is_eq()
-                    && cmp_json_sort_val(&last_id, &s.last_id).is_le())
+            cmp_json_sort_val(&wm_val, &s.watermark).is_eq()
+                && cmp_json_sort_val(&last_id, &s.last_id).is_le()
         }) {
+            self.incremental_until = None;
+            self.incremental_empty = true;
             return encode_opt_inc_cursor(self.incremental_since.as_ref());
         }
         let hw = SearchIncrementalCursor { watermark: wm_val, last_id };
         self.incremental_until = Some(hw.clone());
+        self.incremental_empty = false;
         encode_opt_inc_cursor(Some(&hw))
     }
 
@@ -196,6 +209,9 @@ impl SplitEnumerator for ElasticsearchSource {
     }
 
     fn next_split(&mut self, _: &TableSpec, cursor: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        if self.watermark_field.is_some() && self.incremental_empty {
+            return Ok(None);
+        }
         let (pit_id, slice_id, max_slices, search_after) = match cursor {
             None => {
                 self.active_pit = None;

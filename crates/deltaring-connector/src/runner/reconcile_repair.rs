@@ -41,9 +41,9 @@ use crate::runner::pipeline_runner::{
 };
 use crate::runner::reconcile::scan_table_buckets_and_checksums;
 use crate::runner::reconcile_fp_sync::{
-    is_prior_fingerprint_aligned, sync_repaired_table_fingerprints,
+    invalidate_table_fingerprint_state, is_prior_fingerprint_aligned,
+    sync_repaired_table_fingerprints,
 };
-use crate::runner::recover::clear_table_fingerprint_files;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
 
@@ -144,7 +144,9 @@ pub(crate) fn repair_drifted_table(
             drifted_vnodes, &repaired_pk_hashes, &post_src.buckets, &post_src.checksums,
         )?;
     } else if (total_upserts + total_deletes > 0) && spec.reconcile.track_fingerprints {
-        clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);
+        invalidate_table_fingerprint_state(
+            &spec.state.checkpoint_dir, table_ord, vnode_count.max(spec.reconcile.vnode_buckets), key_store,
+        )?;
     }
 
     Ok(RepairSummary {

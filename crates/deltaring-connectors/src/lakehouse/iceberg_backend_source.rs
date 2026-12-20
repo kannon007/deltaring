@@ -127,6 +127,7 @@ fn plan_backend_tasks(
     for mle in &ml_entries {
         let mf_rel = IcebergTableState::manifest_rel_path_from_uri(&meta.location, &mle.manifest_path)?;
         let (_, entries) = decode_partitioned_manifest_file(&backend.get(&mf_rel)?)?;
+        let spec_id = mle.partition_spec_id;
         for (e, pvals) in entries {
             if e.status == 2 { continue; }
             let eff_seq = e.sequence_number.unwrap_or(mle.sequence_number);
@@ -135,7 +136,7 @@ fn plan_backend_tasks(
             match e.data_file.content {
                 0 => {
                     if allowed.as_ref().is_none_or(|a| a.contains(&eff_snap)) {
-                        data_files.push((f_rel, eff_seq, e.data_file.record_count.max(0) as u64, pvals));
+                        data_files.push((f_rel, eff_seq, e.data_file.record_count.max(0) as u64, spec_id, pvals));
                     }
                 }
                 2 => {
@@ -145,7 +146,7 @@ fn plan_backend_tasks(
                         )));
                     }
                     let ids = e.data_file.equality_ids.unwrap_or_default();
-                    if !ids.is_empty() { eq_dels.push((f_rel, eff_seq, ids, pvals)); }
+                    if !ids.is_empty() { eq_dels.push((f_rel, eff_seq, ids, spec_id, pvals)); }
                 }
                 1 => {
                     return Err(LakehouseError::InvalidInput(
@@ -156,11 +157,13 @@ fn plan_backend_tasks(
             }
         }
     }
-    Ok(data_files.into_iter().map(|(rel, dseq, recs, dpvals)| {
+    Ok(data_files.into_iter().map(|(rel, dseq, recs, data_spec_id, dpvals)| {
         let dels = eq_dels
             .iter()
-            .filter(|(_, q, _, del_pvals)| *q > dseq && (del_pvals.is_empty() || *del_pvals == dpvals))
-            .map(|(r, _, ids, _)| IcebergEqDeleteRef { rel_path: r.clone(), equality_ids: ids.clone() })
+            .filter(|(_, q, _, del_spec_id, del_pvals)| {
+                *q > dseq && (del_pvals.is_empty() || *del_spec_id != data_spec_id || *del_pvals == dpvals)
+            })
+            .map(|(r, _, ids, _, _)| IcebergEqDeleteRef { rel_path: r.clone(), equality_ids: ids.clone() })
             .collect();
         IcebergDataFileTask { data_rel_path: rel, record_count: recs, equality_deletes: dels }
     }).collect())
@@ -554,6 +557,176 @@ mod tests {
             got,
             vec![(1, "eu".into()), (2, "eu".into()), (2, "us".into())],
             "partitioned equality delete for region=us must NOT delete id=1 in region=eu!"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evolved_partition_spec_equality_delete_applies_to_older_spec_data_files() {
+        use arrow_array::{Date32Array, StringViewArray};
+        use deltaring_connector::IcebergPartitionFieldSpec;
+        use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
+        use crate::lakehouse::avro_ocf::{
+            encode_manifest_list, ManifestDataFile, ManifestEntryRecord, ManifestListEntry,
+        };
+        use crate::lakehouse::iceberg_model::{
+            IcebergPartitionSpec, IcebergSnapshot, IcebergSnapshotLogEntry,
+        };
+        use crate::lakehouse::iceberg_partition::{
+            encode_partitioned_manifest_file, parse_partition_fields_from_spec, PartitionValue,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_evolved_spec_del_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let part_specs = vec![IcebergPartitionFieldSpec {
+            column: "region".into(), transform: "identity".into(), name: Some("region".into()),
+        }];
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "evo_tbl", part_specs).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8View, false),
+            Field::new("dt", DataType::Date32, false),
+        ]));
+        // Spec 0 ([region]): id=1,2 in region="us" and id=1,2 in region="eu"
+        let b0 = RecordBatch::try_new(Arc::clone(&schema), vec![
+            Arc::new(Int64Array::from(vec![1, 2, 1, 2])),
+            Arc::new(StringViewArray::from(vec!["us", "us", "eu", "eu"])),
+            Arc::new(Date32Array::from(vec![20_000, 20_000, 20_000, 20_000])),
+        ]).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[b0]).unwrap();
+
+        // Evolve partition spec -> spec 1 ([region, day(dt)]), add spec-1 data + spec-1 equality delete (region="us", day=20001)
+        let (v1, mut meta, mut manifests) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        let act_schema = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id).unwrap().clone();
+        let spec1 = IcebergPartitionSpec {
+            spec_id: 1,
+            fields: vec![
+                serde_json::json!({"source-id": 2, "field-id": 1000, "name": "region", "transform": "identity"}),
+                serde_json::json!({"source-id": 3, "field-id": 1001, "name": "dt_day", "transform": "day"}),
+            ],
+        };
+        meta.partition_specs.push(spec1.clone());
+        meta.default_spec_id = 1;
+        meta.last_partition_id = 1001;
+        let pfields1 = parse_partition_fields_from_spec(&act_schema, &spec1).unwrap();
+        let trimmed_loc = meta.location.trim_end_matches('/').to_string();
+
+        let data_arrow = iceberg_schema_to_arrow(&act_schema).unwrap();
+        let make_pq = |ids: Vec<i64>, regs: Vec<&str>, dts: Vec<i32>| -> Vec<u8> {
+            let rb = RecordBatch::try_new(Arc::clone(&data_arrow), vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringViewArray::from(regs)),
+                Arc::new(Date32Array::from(dts)),
+            ]).unwrap();
+            export_batches_to_parquet_with_metadata(&[rb], ParquetFloatEncoding::Plain, false).unwrap().unwrap().0
+        };
+        let d_us = make_pq(vec![3], vec!["us"], vec![20_001]);
+        let d_eu = make_pq(vec![3], vec!["eu"], vec![20_001]);
+        fs_be.put("data/region=us/dt_day=2024-10-05/s1_us.parquet", &d_us).unwrap();
+        fs_be.put("data/region=eu/dt_day=2024-10-05/s1_eu.parquet", &d_eu).unwrap();
+
+        let seq2 = meta.last_sequence_number + 1;
+        let snap2 = meta.current_snapshot_id.unwrap() + 100;
+        let mk_entry = |rel: &str, bytes_len: usize, snap: i64, seq: i64| ManifestEntryRecord {
+            status: 1, snapshot_id: Some(snap), sequence_number: Some(seq), file_sequence_number: Some(seq),
+            data_file: ManifestDataFile {
+                content: 0, file_path: format!("{trimmed_loc}/{rel}"), file_format: "PARQUET".into(),
+                record_count: 1, file_size_in_bytes: bytes_len as i64,
+                column_sizes: None, value_counts: None, null_value_counts: None, nan_value_counts: None,
+                lower_bounds: None, upper_bounds: None, key_metadata: None, split_offsets: None,
+                equality_ids: None, sort_order_id: Some(0),
+            },
+        };
+        let mf2 = encode_partitioned_manifest_file(
+            &[
+                (mk_entry("data/region=us/dt_day=2024-10-05/s1_us.parquet", d_us.len(), snap2, seq2),
+                 vec![PartitionValue::String("us".into()), PartitionValue::Int(20_001)]),
+                (mk_entry("data/region=eu/dt_day=2024-10-05/s1_eu.parquet", d_eu.len(), snap2, seq2),
+                 vec![PartitionValue::String("eu".into()), PartitionValue::Int(20_001)]),
+            ],
+            &serde_json::to_string(&act_schema).unwrap(), act_schema.schema_id, 1, &pfields1, b"data",
+        );
+        fs_be.put("metadata/s1-data-m0.avro", &mf2).unwrap();
+        manifests.push(ManifestListEntry {
+            manifest_path: format!("{trimmed_loc}/metadata/s1-data-m0.avro"), manifest_length: mf2.len() as i64,
+            partition_spec_id: 1, content: 0, sequence_number: seq2, min_sequence_number: seq2,
+            added_snapshot_id: snap2, added_files_count: 2, existing_files_count: 0, deleted_files_count: 0,
+            added_rows_count: 2, existing_rows_count: 0, deleted_rows_count: 0, partitions: None, key_metadata: None,
+        });
+
+        // Spec-1 equality delete in partition ("us", 20001) deleting id IN (1, 3):
+        // MUST apply to ALL spec-0 files (different spec_id -> deletes id=1 in both us & eu)
+        // AND ONLY to matching spec-1 partition ("us", 20001) (deletes id=3 in us, preserves id=3 in eu)!
+        let del_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false)
+                .with_metadata(std::collections::HashMap::from([(PARQUET_FIELD_ID_KEY.into(), "1".into())])),
+        ]));
+        let del_rb = RecordBatch::try_new(del_schema, vec![Arc::new(Int64Array::from(vec![1, 3]))]).unwrap();
+        let (del_bytes, _) = export_batches_to_parquet_with_metadata(&[del_rb], ParquetFloatEncoding::Plain, false).unwrap().unwrap();
+        fs_be.put("data/region=us/dt_day=2024-10-05/eq_del_s1.parquet", &del_bytes).unwrap();
+        let seq3 = seq2 + 1;
+        let snap3 = snap2 + 100;
+        let del_entry = ManifestEntryRecord {
+            status: 1, snapshot_id: Some(snap3), sequence_number: Some(seq3), file_sequence_number: Some(seq3),
+            data_file: ManifestDataFile {
+                content: 2, file_path: format!("{trimmed_loc}/data/region=us/dt_day=2024-10-05/eq_del_s1.parquet"),
+                file_format: "PARQUET".into(), record_count: 2, file_size_in_bytes: del_bytes.len() as i64,
+                column_sizes: None, value_counts: None, null_value_counts: None, nan_value_counts: None,
+                lower_bounds: None, upper_bounds: None, key_metadata: None, split_offsets: None,
+                equality_ids: Some(vec![1]), sort_order_id: Some(0),
+            },
+        };
+        let dmf = encode_partitioned_manifest_file(
+            &[(del_entry, vec![PartitionValue::String("us".into()), PartitionValue::Int(20_001)])],
+            &serde_json::to_string(&act_schema).unwrap(), act_schema.schema_id, 1, &pfields1, b"deletes",
+        );
+        fs_be.put("metadata/s1-del-m0.avro", &dmf).unwrap();
+        manifests.push(ManifestListEntry {
+            manifest_path: format!("{trimmed_loc}/metadata/s1-del-m0.avro"), manifest_length: dmf.len() as i64,
+            partition_spec_id: 1, content: 1, sequence_number: seq3, min_sequence_number: seq3,
+            added_snapshot_id: snap3, added_files_count: 1, existing_files_count: 0, deleted_files_count: 0,
+            added_rows_count: 2, existing_rows_count: 0, deleted_rows_count: 0, partitions: None, key_metadata: None,
+        });
+        let ml_avro = encode_manifest_list(&manifests, snap3, meta.current_snapshot_id, seq3);
+        let ml_rel = format!("metadata/snap-{snap3}-ml.avro");
+        fs_be.put(&ml_rel, &ml_avro).unwrap();
+        meta.last_sequence_number = seq3;
+        meta.current_snapshot_id = Some(snap3);
+        meta.snapshots.push(IcebergSnapshot {
+            snapshot_id: snap3, parent_snapshot_id: meta.snapshots.last().map(|s| s.snapshot_id),
+            sequence_number: seq3, timestamp_ms: 1_700_000_000_900,
+            manifest_list: format!("{trimmed_loc}/{ml_rel}"), schema_id: act_schema.schema_id,
+            summary: std::collections::BTreeMap::from([("operation".into(), "delete".into())]),
+        });
+        meta.snapshot_log.push(IcebergSnapshotLogEntry { timestamp_ms: 1_700_000_000_900, snapshot_id: snap3 });
+        let v2 = v1 + 1;
+        fs_be.put(&format!("metadata/v{v2}.metadata.json"), &serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        fs_be.put("metadata/version-hint.text", format!("{v2}\n").as_bytes()).unwrap();
+
+        let tid = TableId::new("default", "evo_tbl");
+        let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut got: Vec<(i64, String)> = Vec::new();
+        while let Some((split, next_cur)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+            for item in src.read_split(&spec, &split).unwrap() {
+                let rb = item.unwrap().payload;
+                let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let regs = rb.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+                for r in 0..rb.num_rows() { got.push((ids.value(r), regs.value(r).to_string())); }
+            }
+            cur = Some(next_cur);
+        }
+        got.sort();
+        assert_eq!(
+            got,
+            vec![(2, "eu".into()), (2, "us".into()), (3, "eu".into())],
+            "spec-1 equality delete must apply across spec-0 files AND narrow scope within spec-1"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

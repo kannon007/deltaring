@@ -181,43 +181,47 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         let sink_key = sink_id.canonical_key();
         let ord = self.ckpt.allocate_table_ordinal(&sink_key);
+        let (left_prog, right_prog) =
+            self.routed_join_saved_leg_progress(&left_spec.id, &right_spec.id, &sink_key);
+        let left_q = left_prog.as_ref().and_then(|p| match &p.phase {
+            SyncPhase::Quarantined { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        let right_q = right_prog.as_ref().and_then(|p| match &p.phase {
+            SyncPhase::Quarantined { reason } => Some(reason.clone()),
+            _ => None,
+        });
+        let left_cur = left_prog.and_then(|p| p.committed_cursor);
+        let right_cur = right_prog.and_then(|p| p.committed_cursor);
+        let both_q = left_q.is_some() && right_q.is_some() && !self.ckpt.has_pending_token_for(&sink_id);
         self.ckpt_store.save(&self.ckpt)?;
 
-        let (recovered_ckpt, _, _) =
-            recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
-        self.ckpt = recovered_ckpt;
-        let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
-        transform.reconcile_on_startup(cur_table_epoch)?;
-        self.enforce_new_column_guard_with_stage(
-            &left_spec.id,
-            left_spec.schema.as_ref(),
-            Some(&mut transform),
-        )?;
-        self.enforce_new_column_guard_with_stage(
-            &right_spec.id,
-            right_spec.schema.as_ref(),
-            Some(&mut transform),
-        )?;
-        let out_spec = transform.output_table_spec(&left_spec)?;
-        let eff_spec = TableSpec::new(sink_id.clone(), out_spec.schema, out_spec.pk_columns);
-        let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id,
-            table_ord: ord,
-            read_mode: ReadMode::CdcOnly,
-            write_mode: write_mode.clone(),
-            drop_policy: self.drop_policy,
-            ..Default::default()
+        let sink_spec = if both_q {
+            TableSpec::new(sink_id.clone(), left_spec.schema.clone(), left_spec.pk_columns.clone())
+        } else {
+            let (recovered_ckpt, _, _) =
+                recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
+            self.ckpt = recovered_ckpt;
+            let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
+            transform.reconcile_on_startup(cur_table_epoch)?;
+            if left_q.is_none() {
+                self.enforce_new_column_guard_with_stage(&left_spec.id, left_spec.schema.as_ref(), Some(&mut transform))?;
+            }
+            if right_q.is_none() {
+                self.enforce_new_column_guard_with_stage(&right_spec.id, right_spec.schema.as_ref(), Some(&mut transform))?;
+            }
+            let out_spec = transform.output_table_spec(&left_spec)?;
+            let eff_spec = TableSpec::new(sink_id.clone(), out_spec.schema, out_spec.pk_columns);
+            let cfg = SyncRunnerConfig {
+                pipeline_id: self.pipeline_id, table_ord: ord, read_mode: ReadMode::CdcOnly,
+                write_mode: write_mode.clone(), drop_policy: self.drop_policy, ..Default::default()
+            };
+            align_sink_table_schema(self.source_caps, &eff_spec, &mut *sink, &cfg)?.0
         };
-        let (sink_spec, _) =
-            align_sink_table_schema(self.source_caps, &eff_spec, &mut *sink, &cfg)?;
-        let saved_cur = self
-            .ckpt
-            .state
-            .table_progress
-            .get(&sink_key)
-            .and_then(|p| p.committed_cursor.clone());
-        self.voq.register_table(left_spec.id.clone(), saved_cur.clone());
-        self.voq.register_table(right_spec.id.clone(), saved_cur);
+        self.voq.register_table(left_spec.id.clone(), left_cur);
+        self.voq.register_table(right_spec.id.clone(), right_cur);
+        if let Some(reason) = left_q { self.voq.restore_quarantined(&left_spec.id, reason)?; }
+        if let Some(reason) = right_q { self.voq.restore_quarantined(&right_spec.id, reason)?; }
         self.route_to_table.insert(left_spec.id, sink_id.clone());
         self.route_to_table.insert(right_spec.id, sink_id.clone());
         self.routed_sinks.insert(
@@ -343,13 +347,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             source_table_id: Some(source_table.clone()),
             ..Default::default()
         };
-        let prog = TableSyncProgress {
-            phase: SyncPhase::LiveStreaming,
-            split_cursor: None,
-            inflight_splits: Vec::new(),
-            high_fence: None,
-            committed_cursor: last_cur.clone(),
-        };
+        let prev_prog = self.ckpt.state.table_progress.get(&source_table.canonical_key());
+        let eff_cur = last_cur.clone().or_else(|| prev_prog.and_then(|p| p.committed_cursor.clone()));
+        let prog = crate::runner::voq_group_commit::build_progress(prev_prog, &eff_cur);
         let mode = override_mode.unwrap_or_else(|| slot.write_mode.clone());
         let res = commit_changelog_epoch_timed(
             &batches,

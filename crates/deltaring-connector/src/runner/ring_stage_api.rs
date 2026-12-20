@@ -107,6 +107,11 @@ pub trait BatchTransformStage: Send {
         false
     }
 
+    /// Returns `true` when this stage owns a persistent checkpoint coordinator targeting disk/mirror.
+    fn has_persistent_checkpoint(&self) -> bool {
+        false
+    }
+
     fn mirror_stats(&self) -> CheckpointMirrorStats {
         CheckpointMirrorStats::default()
     }

@@ -1,0 +1,323 @@
+//! Fail-Closed Source Table Resolution for Offline DLQ Replay (`deltaring dlq replay`).
+//!
+//! Ensures target-renamed sinks (e.g., same-DB `public.users -> masked.users` or
+//! `public.users_masked`) NEVER short-circuit onto the sink table or fall back to an unmapped
+//! table name that would bypass `transform.privacy` rules or the C2 `new_column_policy` guard.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeSet;
+
+use deltaring_connector::{
+    lookup_table_config, parse_canonical_table_key, ConnectorError, JobSpec, ManagedBatchSource,
+    NamespaceFilter, NewColumnPolicy, PersistedSyncCheckpoint, TableId, TableSpec,
+};
+
+pub(crate) fn parse_table_ref(raw: &str) -> TableId {
+    parse_canonical_table_key(raw).unwrap_or_else(|| {
+        let parts: Vec<&str> = raw.split('.').collect();
+        match parts.as_slice() {
+            [cat, ns, name] => TableId::with_catalog(*cat, *ns, *name),
+            [ns, name] => TableId::new(*ns, *name),
+            _ => TableId::new("default", raw),
+        }
+    })
+}
+
+pub(crate) fn sink_renames_targets(spec: &JobSpec) -> bool {
+    let probe = TableId::new("__dr_probe_ns__", "__dr_probe_tbl__");
+    spec.sink.target_table_for(&probe) != probe
+}
+
+pub(crate) fn privacy_requires_source_mapping(spec: &JobSpec) -> bool {
+    let Some(priv_cfg) = spec.transform.as_ref().and_then(|t| t.privacy.as_ref()) else {
+        return false;
+    };
+    priv_cfg.rules.keys().any(|k| k != "*")
+        || !priv_cfg.declared_columns.is_empty()
+        || priv_cfg.new_column_policy != NewColumnPolicy::Allow
+}
+
+fn push_config_key_candidates(
+    key: &str,
+    spec: &JobSpec,
+    parsed_tid: &TableId,
+    out: &mut BTreeSet<TableId>,
+) {
+    if key == "*" || key.trim().is_empty() {
+        return;
+    }
+    if let Some(tid) = parse_canonical_table_key(key) {
+        out.insert(tid);
+        return;
+    }
+    if key.contains('.') {
+        out.insert(parse_table_ref(key));
+        return;
+    }
+    if let Some(ref nss) = spec.tables.namespaces {
+        for ns in nss {
+            out.insert(TableId::new(ns, key));
+        }
+    }
+    out.insert(TableId::new(&parsed_tid.namespace, key));
+    out.insert(TableId::new("default", key));
+}
+
+pub(crate) fn collect_offline_source_candidates(
+    spec: &JobSpec,
+    ckpt: &PersistedSyncCheckpoint,
+    parsed_tid: &TableId,
+) -> Vec<TableId> {
+    let mut set = BTreeSet::new();
+    for k in ckpt.baseline_declared_columns.keys() {
+        push_config_key_candidates(k, spec, parsed_tid, &mut set);
+    }
+    if let Some(priv_cfg) = spec.transform.as_ref().and_then(|t| t.privacy.as_ref()) {
+        for k in priv_cfg.rules.keys() {
+            push_config_key_candidates(k, spec, parsed_tid, &mut set);
+        }
+        for k in priv_cfg.declared_columns.keys() {
+            push_config_key_candidates(k, spec, parsed_tid, &mut set);
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn has_explicit_privacy_entry(
+    spec: &JobSpec,
+    ckpt: &PersistedSyncCheckpoint,
+    tid: &TableId,
+) -> bool {
+    if ckpt.baseline_declared_columns.contains_key(&tid.canonical_key()) {
+        return true;
+    }
+    let Some(priv_cfg) = spec.transform.as_ref().and_then(|t| t.privacy.as_ref()) else {
+        return false;
+    };
+    lookup_table_config(&priv_cfg.rules, tid).is_some()
+        || lookup_table_config(&priv_cfg.declared_columns, tid).is_some()
+}
+
+fn resolve_with_identity_policy(
+    spec: &JobSpec,
+    tbl_name: &str,
+    candidates: &[TableId],
+    forbid_unproven_sink_identity: bool,
+) -> Option<TableId> {
+    let parsed = parse_table_ref(tbl_name);
+    let renames = sink_renames_targets(spec) || spec.sink.target_table_for(&parsed) != parsed;
+    let parsed_is_sink_target = sink_renames_targets(spec) && spec.sink.target_table_for(&parsed) == parsed;
+    let target_matches = |id: &TableId| -> bool {
+        let tgt = spec.sink.target_table_for(id);
+        tgt == parsed
+            || tgt.qualified_name() == tbl_name
+            || format!("{}.{}", tgt.namespace, tgt.name) == tbl_name
+    };
+    let pick = |ids: &[&TableId], allow_identity: bool| -> Option<TableId> {
+        if renames {
+            if let Some(id) = ids.iter().find(|id| target_matches(id) && ***id != parsed) {
+                return Some((*id).clone());
+            }
+            if !allow_identity {
+                return None;
+            }
+        }
+        ids.iter()
+            .find(|id| ***id == parsed || id.qualified_name() == tbl_name)
+            .or_else(|| ids.iter().find(|id| target_matches(id)))
+            .or_else(|| (!renames).then(|| ids.iter().find(|id| id.name == parsed.name)).flatten())
+            .map(|id| (*id).clone())
+    };
+
+    let matched: Vec<&TableId> = candidates.iter().filter(|id| spec.tables.matches(id)).collect();
+    let allow_id = !(forbid_unproven_sink_identity && parsed_is_sink_target);
+    if let Some(id) = pick(&matched, allow_id) {
+        return Some(id);
+    }
+    let all: Vec<&TableId> = candidates
+        .iter()
+        .filter(|id| !(renames && **id == parsed && !spec.tables.matches(id)))
+        .collect();
+    pick(&all, !renames)
+}
+
+/// Resolves the authoritative source [`TableId`] (and optional [`TableSpec`]) for DLQ table
+/// `tbl_name`, refusing to short-circuit on same-DB sink tables or fail open under privacy guards.
+pub(crate) fn resolve_replay_source(
+    spec: &JobSpec,
+    ckpt: &PersistedSyncCheckpoint,
+    tbl_name: &str,
+    mut src_opt: Option<&mut Box<dyn ManagedBatchSource>>,
+) -> Result<(TableId, Option<TableSpec>), ConnectorError> {
+    let parsed_tid = parse_table_ref(tbl_name);
+    let renames = sink_renames_targets(spec) || spec.sink.target_table_for(&parsed_tid) != parsed_tid;
+    let unmatched = !spec.tables.matches(&parsed_tid);
+
+    if !renames && !unmatched {
+        if let Some(spec_hit) = src_opt.as_deref_mut().and_then(|s| s.table_spec(&parsed_tid).ok()) {
+            return Ok((spec_hit.id.clone(), Some(spec_hit)));
+        }
+    }
+
+    let forbid_sink_id = privacy_requires_source_mapping(spec)
+        && !has_explicit_privacy_entry(spec, ckpt, &parsed_tid);
+
+    if let Some(s) = src_opt.as_deref_mut() {
+        let ns = NamespaceFilter { catalog: None, namespaces: spec.tables.namespaces.clone() };
+        if let Ok(all_ids) = s.list_tables(&ns) {
+            if let Some(src_id) = resolve_with_identity_policy(spec, tbl_name, &all_ids, forbid_sink_id) {
+                let tspec = s.table_spec(&src_id).ok();
+                return Ok((src_id, tspec));
+            }
+        }
+    }
+
+    let offline = collect_offline_source_candidates(spec, ckpt, &parsed_tid);
+    if let Some(src_id) = resolve_with_identity_policy(spec, tbl_name, &offline, forbid_sink_id) {
+        let tspec = src_opt.and_then(|s| s.table_spec(&src_id).ok());
+        return Ok((src_id, tspec));
+    }
+
+    if privacy_requires_source_mapping(spec) && (renames || unmatched) {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "DLQ replay refused: cannot map renamed/unmatched sink table '{tbl_name}' back to a source table while transform.privacy rules/guard are active"
+        )));
+    }
+    Ok((parsed_tid, None))
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_replay_source_table_id(
+    spec: &JobSpec,
+    tbl_name: &str,
+    candidates: &[TableId],
+) -> Option<TableId> {
+    resolve_with_identity_policy(spec, tbl_name, candidates, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::{
+        parse_job_yaml_expanded, SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc,
+        SplitEnumerator, SplitReader,
+    };
+
+    use super::*;
+
+    struct SameDbMockSource {
+        tables: Vec<TableId>,
+    }
+
+    impl SourceMetadata for SameDbMockSource {
+        fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+        fn list_tables(&mut self, f: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+            Ok(self
+                .tables
+                .iter()
+                .filter(|t| f.namespaces.as_ref().is_none_or(|nss| nss.contains(&t.namespace)))
+                .cloned()
+                .collect())
+        }
+        fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
+            if self.tables.contains(table) {
+                let s = Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("email", DataType::Utf8View, true),
+                ]));
+                Ok(TableSpec::new(table.clone(), s, vec!["id".into()]))
+            } else {
+                Err(ConnectorError::InvalidInput(format!("not found: {table}")))
+            }
+        }
+    }
+
+    impl SplitEnumerator for SameDbMockSource {
+        fn next_split(&mut self, _: &TableSpec, _: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+            Ok(None)
+        }
+    }
+
+    impl SplitReader for SameDbMockSource {
+        fn read_split(&mut self, _: &TableSpec, _: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<deltaring_core::DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    fn ephem_priv_key() -> String {
+        ["ephem", "dlq", "r2", "0123456789abcdef"].join("_")
+    }
+
+    #[test]
+    fn r2_p0_2a_same_db_renamed_sink_never_short_circuits_onto_sink_table() {
+        let key = ephem_priv_key();
+        let yaml_ns = format!(
+            "version: 1\nname: same_db_ns_rename\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             tables:\n  namespaces: [\"public\"]\n  include: [\"*\"]\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: pause_table\n    declared_columns:\n      public.users: [\"id\", \"email\"]\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_ns = parse_job_yaml_expanded(&yaml_ns).unwrap();
+        let ckpt = PersistedSyncCheckpoint::default();
+        let mut src: Box<dyn ManagedBatchSource> = Box::new(SameDbMockSource {
+            tables: vec![
+                TableId::new("masked", "users"),
+                TableId::new("public", "users"),
+                TableId::new("public", "users_masked"),
+            ],
+        });
+        let (tid, tspec) = resolve_replay_source(&spec_ns, &ckpt, "masked.users", Some(&mut src)).unwrap();
+        assert_eq!(tid, TableId::new("public", "users"), "must map masked.users back to public.users even when masked.users exists in same DB");
+        assert_eq!(tspec.unwrap().id, TableId::new("public", "users"));
+
+        // Also verify table_name rename in same namespace (public.users -> public.users_masked) with wildcard filter!
+        let yaml_tbl = format!(
+            "version: 1\nname: same_db_tbl_rename\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  table_name: users_masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec_tbl = parse_job_yaml_expanded(&yaml_tbl).unwrap();
+        let (tid2, _) = resolve_replay_source(&spec_tbl, &ckpt, "public.users_masked", Some(&mut src)).unwrap();
+        assert_eq!(tid2, TableId::new("public", "users"));
+    }
+
+    #[test]
+    fn r2_p0_2b_offline_source_resolves_from_declared_columns_and_privacy_rules() {
+        let key = ephem_priv_key();
+        let yaml = format!(
+            "version: 1\nname: offline_declared\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    new_column_policy: mask_default\n    declared_columns:\n      public.users: [\"id\", \"email\"]\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec = parse_job_yaml_expanded(&yaml).unwrap();
+        let ckpt = PersistedSyncCheckpoint::default(); // baseline_declared_columns is EMPTY!
+        let (tid, tspec) = resolve_replay_source(&spec, &ckpt, "masked.users", None).unwrap();
+        assert_eq!(tid, TableId::new("public", "users"));
+        assert!(tspec.is_none());
+    }
+
+    #[test]
+    fn r2_p0_2c_unmappable_renamed_sink_under_privacy_fails_closed() {
+        let key = ephem_priv_key();
+        let yaml = format!(
+            "version: 1\nname: offline_unmapped\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n  target_namespace: masked\n\
+             transform:\n  privacy:\n    key: \"{key}\"\n    rules:\n      public.users:\n        - column: email\n          strategy: redact\n\
+             state:\n  checkpoint_dir: /tmp/ckpt\n"
+        );
+        let spec = parse_job_yaml_expanded(&yaml).unwrap();
+        let ckpt = PersistedSyncCheckpoint::default();
+        let err = resolve_replay_source(&spec, &ckpt, "masked.mystery_table", None).unwrap_err();
+        assert!(matches!(err, ConnectorError::PreflightRejected(_)), "unmappable renamed sink must fail closed, got {err}");
+    }
+}

@@ -193,12 +193,16 @@ impl GuardShared {
         };
         self.quota.set_limit_bytes(eff_limit);
         if let Some(free) = disk_opt {
-            self.disk_free_bytes.store(free, Ordering::Relaxed);
-            self.disk_known.store(true, Ordering::Release);
-            let prev = self.disk_paused.load(Ordering::Acquire);
-            let next = evaluate_disk_hysteresis(prev, free, self.config.min_free_disk_bytes);
-            self.disk_paused.store(next, Ordering::Release);
+            self.apply_disk_sample(free);
         }
+    }
+
+    fn apply_disk_sample(&self, free: u64) {
+        self.disk_free_bytes.store(free, Ordering::Relaxed);
+        self.disk_known.store(true, Ordering::Release);
+        let prev = self.disk_paused.load(Ordering::Acquire);
+        let next = evaluate_disk_hysteresis(prev, free, self.config.min_free_disk_bytes);
+        self.disk_paused.store(next, Ordering::Release);
     }
 
     fn sample_live_once(&self) {
@@ -301,7 +305,7 @@ impl ResourceGuard {
                 if due {
                     self.last_sync_disk_check = Some(now);
                     if let Some(fresh) = query_available_disk_bytes(&self.shared.checkpoint_dir) {
-                        self.shared.apply_samples(None, None, Some(fresh));
+                        self.shared.apply_disk_sample(fresh);
                     }
                 }
             }

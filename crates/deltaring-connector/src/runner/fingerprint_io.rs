@@ -19,10 +19,12 @@ use deltaring_core::{deterministic_hash64, DeltaBatch};
 use deltaring_state::{sync_parent_dir, write_file_atomic, StateStore};
 
 use crate::fingerprint::{
-    encode_tracked_key, FingerprintMode, StagedKeyDelta, VNodeFingerprintTracker,
-    FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
+    encode_tracked_key, with_store_commit_lock, FingerprintMode, StagedKeyDelta,
+    VNodeFingerprintTracker, FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
 };
 use crate::model::{ConnectorError, TableSpec};
+use crate::runner::reconcile_fp_sync::purge_table_fingerprint_keys;
+use crate::runner::recover::clear_table_fingerprint_files;
 
 pub const FP_MAGIC: [u8; 4] = *b"DRFP";
 const FP_HEADER_LEN: usize = 24;
@@ -91,17 +93,11 @@ pub fn decode_fingerprint_file(bytes: &[u8]) -> Result<LoadedFingerprintFile, Co
         .read_to_end(&mut raw)
         .map_err(|e| ConnectorError::Protocol(format!("zstd decode fingerprint: {e}")))?;
     if raw.len() != expected_raw_len {
-        return Err(ConnectorError::Protocol(format!(
-            "DRFP raw length {} != expected {}",
-            raw.len(),
-            expected_raw_len
-        )));
+        return Err(ConnectorError::Protocol(format!("DRFP raw length {} != expected {expected_raw_len}", raw.len())));
     }
     let actual_hash = deterministic_hash64(&raw);
     if actual_hash != expected_hash {
-        return Err(ConnectorError::Protocol(format!(
-            "DRFP checksum mismatch: expected {expected_hash:#018x}, got {actual_hash:#018x}"
-        )));
+        return Err(ConnectorError::Protocol(format!("DRFP checksum mismatch: expected {expected_hash:#018x}, got {actual_hash:#018x}")));
     }
     let buckets = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
     Ok(LoadedFingerprintFile { table_epoch, vnode_count, buckets })
@@ -115,10 +111,7 @@ pub fn encode_key_delta(delta: &StagedKeyDelta) -> Vec<u8> {
         out.extend_from_slice(&(pk.len() as u32).to_le_bytes());
         out.extend_from_slice(pk);
         match val_opt {
-            Some(h) => {
-                out.push(1);
-                out.extend_from_slice(&h.to_le_bytes());
-            }
+            Some(h) => { out.push(1); out.extend_from_slice(&h.to_le_bytes()); }
             None => out.push(0),
         }
     }
@@ -212,20 +205,20 @@ fn apply_delta_to_store(
     table_ord: u32,
     delta: &StagedKeyDelta,
 ) -> Result<(), ConnectorError> {
-    if delta.is_empty() {
-        return Ok(());
-    }
-    for (vnode, pk, val_opt) in delta {
-        let phys = encode_tracked_key(Some(table_ord), pk);
-        match val_opt {
-            Some(h) => store.write_batch(*vnode, FINGERPRINT_OPERATOR_ID, &[(&phys, Some(&h.to_le_bytes()))])?,
-            None => store.write_batch(*vnode, FINGERPRINT_OPERATOR_ID, &[(&phys, None)])?,
+    if delta.is_empty() { return Ok(()); }
+    with_store_commit_lock(store, || -> Result<(), ConnectorError> {
+        for (vnode, pk, val_opt) in delta {
+            let phys = encode_tracked_key(Some(table_ord), pk);
+            match val_opt {
+                Some(h) => store.write_batch(*vnode, FINGERPRINT_OPERATOR_ID, &[(&phys, Some(&h.to_le_bytes()))])?,
+                None => store.write_batch(*vnode, FINGERPRINT_OPERATOR_ID, &[(&phys, None)])?,
+            }
         }
-    }
-    let next_ep = store.committed_epoch()?.saturating_add(1);
-    store.commit_epoch(next_ep)?;
-    store.flush_durable()?;
-    Ok(())
+        let next_ep = store.committed_epoch()?.saturating_add(1);
+        store.commit_epoch(next_ep)?;
+        store.flush_durable()?;
+        Ok(())
+    })
 }
 
 /// Per-table 2-step crash-safe fingerprint & numeric checksum session plugged into `commit_changelog_epoch`.
@@ -236,41 +229,41 @@ pub struct TableFingerprintSession {
     key_tracked: bool,
     checksum_columns: Vec<String>,
     has_pending_staged: bool,
+    enabled: bool,
 }
 
 impl TableFingerprintSession {
+    pub fn is_enabled(&self) -> bool { self.enabled }
+
     pub fn open_or_init(
-        ckpt_dir: &Path,
-        table_ord: u32,
-        expected_table_epoch: u64,
-        spec: &TableSpec,
-        vnode_count: u32,
-        key_store: Option<Arc<dyn StateStore>>,
-        checksum_columns: Vec<String>,
+        ckpt_dir: &Path, table_ord: u32, expected_table_epoch: u64, spec: &TableSpec,
+        vnode_count: u32, key_store: Option<Arc<dyn StateStore>>, checksum_columns: Vec<String>,
     ) -> Result<Self, ConnectorError> {
         let key_tracked = key_store.is_some() && !spec.pk_columns.is_empty();
         let loaded = reconcile_staged_fingerprint_file(ckpt_dir, table_ord, expected_table_epoch, key_store.as_deref())?;
-        let mode = match (key_tracked, key_store) {
+        let exact = loaded.as_ref().filter(|f| f.table_epoch == expected_table_epoch && f.vnode_count == vnode_count);
+        let enabled = expected_table_epoch == 0 || exact.is_some();
+        if !enabled {
+            let purge_vn = loaded.as_ref().map_or(vnode_count, |f| f.vnode_count.max(vnode_count));
+            clear_table_fingerprint_files(ckpt_dir, table_ord);
+            if let Some(ref store) = key_store {
+                let _ = purge_table_fingerprint_keys(store.as_ref(), table_ord, purge_vn)?;
+            }
+        }
+        let mode = match (enabled && key_tracked, key_store) {
             (true, Some(store)) => FingerprintMode::key_tracked_for_table(store, table_ord),
             _ => FingerprintMode::StatelessFullImage,
         };
         let mut tracker = VNodeFingerprintTracker::with_bucket_count(&spec.schema, &spec.pk_columns, vnode_count, mode)?;
-        if let Some(f) = loaded {
-            if f.table_epoch == expected_table_epoch && f.vnode_count == vnode_count {
-                tracker.restore_buckets(&f.buckets)?;
-            }
-        }
-        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, tracker, key_tracked, checksum_columns, has_pending_staged: false })
+        if let Some(f) = exact { tracker.restore_buckets(&f.buckets)?; }
+        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, tracker, key_tracked, checksum_columns, has_pending_staged: false, enabled })
     }
 
     pub fn stage_epoch_upsert_delete(
-        &mut self,
-        epoch_id: u64,
-        upserts: &[&RecordBatch],
-        deletes: &[&RecordBatch],
-        zset_fallback: &[&DeltaBatch],
-        running_checksums: &mut BTreeMap<String, i128>,
+        &mut self, epoch_id: u64, upserts: &[&RecordBatch], deletes: &[&RecordBatch],
+        zset_fallback: &[&DeltaBatch], running_checksums: &mut BTreeMap<String, i128>,
     ) -> Result<(), ConnectorError> {
+        if !self.enabled { return Ok(()); }
         if self.key_tracked && (!upserts.is_empty() || !deletes.is_empty()) {
             for b in deletes { self.tracker.observe_keyed_delete(b)?; }
             for b in upserts { self.tracker.observe_keyed_upsert(b)?; }
@@ -289,6 +282,7 @@ impl TableFingerprintSession {
     }
 
     pub fn publish_staged(&mut self) -> Result<(), ConnectorError> {
+        if !self.enabled { return Ok(()); }
         let _ = self.tracker.commit_epoch()?;
         let staged_p = fingerprint_staged_path(&self.ckpt_dir, self.table_ord);
         let live_p = fingerprint_file_path(&self.ckpt_dir, self.table_ord);

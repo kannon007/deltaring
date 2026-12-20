@@ -312,11 +312,12 @@ fn run_batch_job(
             let cur_ep = ckpt_store.load()?
                 .and_then(|c| c.table_epochs.get(&target_tbl.canonical_key()).copied())
                 .unwrap_or(0);
-            Some(TableFingerprintSession::open_or_init(
+            let fp = TableFingerprintSession::open_or_init(
                 &spec.state.checkpoint_dir, ord, cur_ep, &eff_spec,
                 spec.reconcile.vnode_buckets, fp_fjall.clone(),
                 spec.reconcile.checksum_columns.clone(),
-            )?)
+            )?;
+            fp.is_enabled().then_some(fp)
         } else {
             None
         };

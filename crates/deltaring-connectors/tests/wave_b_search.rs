@@ -1092,9 +1092,22 @@ fn source_incremental_pit_id_only_no_early_truncate_and_keyword_numeric_string_p
             MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": "m", "sort": [100] }] } }))
         }
         ("POST", "/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            if b.get("_source") == Some(&json!(false)) {
+                // High-water tie-scan for term: { updated_at: 100 } BEFORE concurrent doc "z" arrives:
+                // docs at wm=100 are ["a", "b", "m"], so true lexicographic max _id is "m".
+                if b.get("search_after").is_some() {
+                    return MockResp::json(200, &json!({ "hits": { "hits": [] } }));
+                }
+                return MockResp::json(200, &json!({ "hits": { "hits": [
+                    { "_id": "a", "sort": [0] },
+                    { "_id": "b", "sort": [1] },
+                    { "_id": "m", "sort": [2] }
+                ] } }));
+            }
             let n = pc_bg.fetch_add(1, Ordering::Relaxed);
             if n == 0 {
-                // First hit in _shard_doc order has _id="z" > "m" at wm=100!
+                // First hit in _shard_doc order has concurrent doc _id="z" > "m" at wm=100!
                 MockResp::json(200, &json!({ "hits": { "hits": [
                     { "_id": "z", "_source": { "updated_at": 100, "val": 9 }, "sort": [100, 0] }
                 ] } }))
@@ -1210,4 +1223,276 @@ fn source_incremental_pit_id_only_no_early_truncate_and_keyword_numeric_string_p
     }
     assert!(saw_string_range.load(Ordering::Acquire), "range query must preserve JSON string '10', not integer 10");
     assert_eq!(run2_codes, vec!["2"]);
+}
+
+#[test]
+fn source_incremental_id_only_true_max_id_tie_scan_and_no_infinite_dup_loop() {
+    use deltaring_connector::{
+        run_table_snapshot_sync, MemorySyncCheckpointStore, ReadMode, SyncRunnerConfig,
+    };
+
+    // Exact Trigger (A) repro: docs {"_id":"a", updated_at:100}, {"_id":"m", updated_at:100},
+    // {"_id":"z", updated_at:100} with _id-only PK (tiebreaker_pk() == None).
+    // Step 1 high_water arbitrarily returns middle tie "_id":"m"; Step 2 PIT tie-scan MUST
+    // paginate with _source:false + [_shard_doc:asc], rotate/close PIT, and compute true max "z".
+    let src_docs: Arc<Mutex<Vec<(String, i64, i64)>>> = Arc::new(Mutex::new(vec![
+        ("m".into(), 100, 2),
+        ("a".into(), 100, 1),
+        ("z".into(), 100, 3),
+    ]));
+    let dst_appended: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let closed_pits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let pit_seq = Arc::new(AtomicUsize::new(0));
+    let data_search_calls = Arc::new(AtomicUsize::new(0));
+    let (sd_bg, da_bg, cp_bg, ps_bg, ds_bg) = (
+        Arc::clone(&src_docs),
+        Arc::clone(&dst_appended),
+        Arc::clone(&closed_pits),
+        Arc::clone(&pit_seq),
+        Arc::clone(&data_search_calls),
+    );
+
+    let srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/ties_src/_mapping") => MockResp::json(200, &json!({
+            "ties_src": { "mappings": { "properties": { "updated_at": { "type": "long" }, "val": { "type": "long" } } } }
+        })),
+        ("GET", "/ties_dst/_mapping") => MockResp::json(200, &json!({
+            "ties_dst": { "mappings": { "properties": { "updated_at": { "type": "long" }, "val": { "type": "long" } } } }
+        })),
+        ("POST", p) if p.starts_with("/ties_src/_pit") => {
+            let n = ps_bg.fetch_add(1, Ordering::Relaxed) + 1;
+            MockResp::json(200, &json!({ "id": format!("pit_{n}") }))
+        }
+        ("DELETE", "/_pit") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            cp_bg.lock().unwrap().push(b["id"].as_str().unwrap().to_string());
+            MockResp::json(200, &json!({ "succeeded": true }))
+        }
+        ("POST", "/ties_src/_search") => {
+            // Deliberately return arbitrary middle tie "_id":"m" for max_wm!
+            let list = sd_bg.lock().unwrap().clone();
+            let max_wm = list.iter().map(|d| d.1).max().unwrap();
+            MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": "m", "sort": [max_wm] }] } }))
+        }
+        ("POST", "/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let list = sd_bg.lock().unwrap().clone();
+            if b.get("_source") == Some(&json!(false)) {
+                // Dedicated PIT tie-scan: query = { term: { updated_at: max_wm } }, sort = [{ _shard_doc: asc }]
+                let target_wm = b["query"]["term"]["updated_at"].as_i64().expect("term updated_at");
+                let matching: Vec<(usize, String)> = list.iter().enumerate()
+                    .filter(|(_, (_, wm, _))| *wm == target_wm)
+                    .map(|(idx, (id, _, _))| (idx, id.clone()))
+                    .collect();
+                let start = b.get("search_after").and_then(Value::as_array)
+                    .and_then(|a| a.first()).and_then(Value::as_u64).map_or(0, |s| (s as usize) + 1);
+                let size = b["size"].as_u64().unwrap_or(2) as usize;
+                let hits: Vec<Value> = matching.into_iter()
+                    .filter(|(idx, _)| *idx >= start)
+                    .take(size)
+                    .map(|(idx, id)| json!({ "_id": id, "sort": [idx] }))
+                    .collect();
+                let cur_pit = b["pit"]["id"].as_str().unwrap();
+                let rot_pit = format!("{cur_pit}_rot");
+                return MockResp::json(200, &json!({ "pit_id": rot_pit, "hits": { "hits": hits } }));
+            }
+            // Data split scan (PIT with sort [updated_at asc, _shard_doc asc])
+            ds_bg.fetch_add(1, Ordering::Relaxed);
+            let mut indexed: Vec<(usize, String, i64, i64)> = list.into_iter().enumerate()
+                .map(|(i, (id, wm, v))| (i, id, wm, v)).collect();
+            indexed.sort_by_key(|(i, _, wm, _)| (*wm, *i));
+            let after_wm_doc = b.get("search_after").and_then(Value::as_array)
+                .map(|a| (a[0].as_i64().unwrap(), a[1].as_u64().unwrap() as usize));
+            let size = b["size"].as_u64().unwrap_or(2) as usize;
+            let hits: Vec<Value> = indexed.into_iter()
+                .filter(|(i, _, wm, _)| after_wm_doc.is_none_or(|(aw, ai)| (*wm, *i) > (aw, ai)))
+                .take(size)
+                .map(|(i, id, wm, v)| json!({
+                    "_id": id,
+                    "_source": { "updated_at": wm, "val": v },
+                    "sort": [wm, i]
+                }))
+                .collect();
+            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+        }
+        ("POST", p) if p.starts_with("/_bulk") => {
+            let txt = String::from_utf8_lossy(&req.body);
+            let lines: Vec<&str> = txt.lines().filter(|l| !l.is_empty()).collect();
+            let mut items = Vec::new();
+            let mut i = 0;
+            while i + 1 < lines.len() {
+                let meta: Value = serde_json::from_str(lines[i]).unwrap();
+                let doc: Value = serde_json::from_str(lines[i + 1]).unwrap();
+                i += 2;
+                let id = meta["index"]["_id"].as_str().unwrap().to_string();
+                da_bg.lock().unwrap().push((id.clone(), doc));
+                items.push(json!({ "index": { "_id": id, "status": 201 } }));
+            }
+            MockResp::json(200, &json!({ "errors": false, "items": items }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut scfg = base_source_cfg(vec![srv.url()], "ties_src");
+    scfg.watermark_field = Some("updated_at".into());
+    scfg.pk_columns = vec!["_id".into()];
+    scfg.slices = 1;
+    scfg.page_size = 2; // Forces multi-page PIT tie-scan across 3 tied docs!
+    let mut source = ElasticsearchSource::from_config(&scfg, 1).unwrap();
+    let kcfg = base_sink_cfg(vec![srv.url()], Some("ties_dst"));
+    let dst_tid = TableId::new("elasticsearch", "ties_dst");
+    let mut sink = ElasticsearchSink::from_config(&kcfg, &dst_tid, &[], 1).unwrap();
+    let mut ckpt = MemorySyncCheckpointStore::default();
+    let runner_cfg = SyncRunnerConfig {
+        pipeline_id: 1,
+        table_ord: 1,
+        read_mode: ReadMode::IncrementalBatch,
+        write_mode: WriteMode::Append,
+        ..Default::default()
+    };
+    let src_tid = TableId::new("elasticsearch", "ties_src");
+
+    // Run 1: must compute true max _id="z" (NOT arbitrary "m"), sync all 3 docs ["m","a","z"], and close rotated tie-scan PIT!
+    let r1 = run_table_snapshot_sync(&mut source, &src_tid, &mut sink, &mut ckpt, None, &runner_cfg).unwrap();
+    assert_eq!(r1.iron_ledger.sink_committed_rows, 3);
+    assert_eq!(dst_appended.lock().unwrap().len(), 3);
+    assert!(closed_pits.lock().unwrap().iter().any(|p| p.contains("_rot")), "rotated tie-scan PIT must be closed on drop");
+
+    // Run 2 (no new docs): hw == (100, "z") <= since (100, "z") -> incremental_empty=true -> ZERO data scans, ZERO dupes!
+    let data_calls_before_r2 = data_search_calls.load(Ordering::Relaxed);
+    let r2 = run_table_snapshot_sync(&mut source, &src_tid, &mut sink, &mut ckpt, None, &runner_cfg).unwrap();
+    assert_eq!(r2.iron_ledger.sink_committed_rows, 3, "Run 2 MUST commit 0 new rows (no infinite dup loop!)");
+    assert_eq!(dst_appended.lock().unwrap().len(), 3);
+    assert_eq!(data_search_calls.load(Ordering::Relaxed), data_calls_before_r2, "Run 2 MUST NOT execute data _search");
+
+    // Run 3 (new tie "_id":"zz" arrives at SAME watermark 100!): must advance cursor to (100, "zz") and emit ONLY "zz"!
+    src_docs.lock().unwrap().push(("zz".into(), 100, 4));
+    let r3 = run_table_snapshot_sync(&mut source, &src_tid, &mut sink, &mut ckpt, None, &runner_cfg).unwrap();
+    assert_eq!(r3.iron_ledger.sink_committed_rows, 4);
+    assert_eq!(dst_appended.lock().unwrap().len(), 4);
+    assert_eq!(dst_appended.lock().unwrap()[3].1["val"], json!(4));
+
+    // Run 4 (no new docs): still 0 new rows!
+    let r4 = run_table_snapshot_sync(&mut source, &src_tid, &mut sink, &mut ckpt, None, &runner_cfg).unwrap();
+    assert_eq!(r4.iron_ledger.sink_committed_rows, 4);
+    assert_eq!(dst_appended.lock().unwrap().len(), 4);
+}
+
+#[test]
+fn source_incremental_empty_fence_blocks_unbounded_scan_and_non_pit_doc_fallback() {
+    use deltaring_connectors::search::SearchIncrementalCursor;
+
+    // 1) Trigger (B): PK tiebreaker & empty-index incremental_empty fence.
+    //    When incremental_high_water sees empty hits OR hw <= since, next_split MUST return Ok(None)
+    //    without opening a PIT or scanning — even if a new doc arrives right after incremental_high_water!
+    let docs: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let pit_opens = Arc::new(AtomicUsize::new(0));
+    let (d_bg, po_bg) = (Arc::clone(&docs), Arc::clone(&pit_opens));
+
+    let srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/fence_idx/_mapping") => MockResp::json(200, &json!({
+            "fence_idx": { "mappings": { "properties": { "order_id": { "type": "long" }, "updated_at": { "type": "long" } } } }
+        })),
+        ("POST", p) if p.starts_with("/fence_idx/_pit") => {
+            po_bg.fetch_add(1, Ordering::Relaxed);
+            MockResp::json(200, &json!({ "id": "pit_fence" }))
+        }
+        ("DELETE", "/_pit") => MockResp::json(200, &json!({ "succeeded": true })),
+        ("POST", "/fence_idx/_search") => {
+            let mut list = d_bg.lock().unwrap().clone();
+            list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+            let hits: Vec<Value> = list.into_iter().take(1)
+                .map(|(oid, wm)| json!({ "_id": format!("d{oid}"), "sort": [wm, oid] })).collect();
+            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+        }
+        ("POST", "/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            if b.get("search_after").is_some() {
+                return MockResp::json(200, &json!({ "hits": { "hits": [] } }));
+            }
+            let mut list = d_bg.lock().unwrap().clone();
+            list.sort_by_key(|&(oid, wm)| (wm, oid));
+            let hits: Vec<Value> = list.into_iter().enumerate()
+                .map(|(i, (oid, wm))| json!({ "_id": format!("d{oid}"), "_source": { "order_id": oid, "updated_at": wm }, "sort": [wm, oid, i] }))
+                .collect();
+            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut cfg = base_source_cfg(vec![srv.url()], "fence_idx");
+    cfg.watermark_field = Some("updated_at".into());
+    cfg.pk_columns = vec!["order_id".into()];
+    cfg.slices = 1;
+    let mut src = ElasticsearchSource::from_config(&cfg, 1).unwrap();
+    let tid = TableId::new("elasticsearch", "fence_idx");
+    let spec = src.table_spec(&tid).unwrap();
+
+    // Case 1a: empty index -> incremental_high_water returns None and sets incremental_empty=true.
+    src.configure_incremental_from(&tid, None).unwrap();
+    assert!(src.incremental_high_water(&tid).unwrap().is_none());
+    // Even if a doc arrives between incremental_high_water and next_split, next_split MUST short-circuit!
+    docs.lock().unwrap().push((10, 100));
+    assert!(src.next_split(&spec, None, 100).unwrap().is_none());
+    assert_eq!(pit_opens.load(Ordering::Relaxed), 0, "empty fence must NOT open PIT");
+
+    // Case 1b: next run resets incremental_empty in configure_incremental_from -> syncs (10, 100)
+    src.configure_incremental_from(&tid, None).unwrap();
+    let hw1 = src.incremental_high_water(&tid).unwrap().expect("hw1");
+    let (sp1, _) = src.next_split(&spec, None, 100).unwrap().expect("split 1");
+    let rows1: usize = src.read_split(&spec, &sp1).unwrap().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows1, 1);
+    assert_eq!(pit_opens.load(Ordering::Relaxed), 1);
+
+    // Case 1c: hw <= since -> incremental_empty=true blocks unbounded scan even if (20, 200) arrives right after!
+    src.configure_incremental_from(&tid, Some(&hw1)).unwrap();
+    let hw2 = src.incremental_high_water(&tid).unwrap().expect("hw2 == hw1");
+    assert_eq!(hw2, hw1);
+    docs.lock().unwrap().push((20, 200));
+    assert!(src.next_split(&spec, None, 100).unwrap().is_none(), "hw <= since MUST short-circuit next_split");
+    assert_eq!(pit_opens.load(Ordering::Relaxed), 1, "hw <= since must NOT open PIT");
+
+    // Case 1d: subsequent run resets incremental_empty and cleanly ingests (20, 200)
+    src.configure_incremental_from(&tid, Some(&hw2)).unwrap();
+    let hw3 = src.incremental_high_water(&tid).unwrap().expect("hw3");
+    let hw3_cur: SearchIncrementalCursor = serde_json::from_slice(hw3.raw_bytes()).unwrap();
+    assert_eq!((hw3_cur.watermark, hw3_cur.last_id), (json!(200), json!(20)));
+    let (sp3, _) = src.next_split(&spec, None, 100).unwrap().expect("split 3");
+    let rows3: usize = src.read_split(&spec, &sp3).unwrap().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows3, 1);
+
+    // 2) Non-PIT fallback when _id fielddata is disabled (400 on _id sort -> _doc pagination tie-scan)
+    let srv_nopit = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "pit disabled" })),
+        ("POST", "/nopit/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let sort_s = b["sort"].to_string();
+            if sort_s.contains("\"_id\"") {
+                return MockResp::json(400, &json!({ "error": "Fielddata access on the _id field is disallowed" }));
+            }
+            if sort_s.contains("\"_doc\"") {
+                let all = ["m", "a", "z"];
+                let from = b["from"].as_u64().unwrap_or(0) as usize;
+                let size = b["size"].as_u64().unwrap_or(2) as usize;
+                let hits: Vec<Value> = all.iter().skip(from).take(size)
+                    .map(|id| json!({ "_id": id, "sort": [0] })).collect();
+                return MockResp::json(200, &json!({ "hits": { "hits": hits } }));
+            }
+            MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": "m", "sort": [100] }] } }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+    let mut np_cfg = base_source_cfg(vec![srv_nopit.url()], "nopit");
+    np_cfg.watermark_field = Some("updated_at".into());
+    np_cfg.pk_columns = vec!["_id".into()];
+    np_cfg.page_size = 2;
+    let mut np_src = ElasticsearchSource::from_config(&np_cfg, 1).unwrap();
+    let np_tid = TableId::new("elasticsearch", "nopit");
+    np_src.configure_incremental_from(&np_tid, None).unwrap();
+    let np_hw = np_src.incremental_high_water(&np_tid).unwrap().expect("np_hw");
+    let np_cur: SearchIncrementalCursor = serde_json::from_slice(np_hw.raw_bytes()).unwrap();
+    assert_eq!((np_cur.watermark, np_cur.last_id), (json!(100), json!("z")));
 }

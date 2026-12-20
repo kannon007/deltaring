@@ -243,10 +243,11 @@ fn prepare_table(
     let sink = host.open_table_sink(&ctx.spec.sink, &target_tbl, &eff_spec.pk_columns, ctx.pipeline_id)?;
     let fp_session = if ctx.spec.reconcile.track_fingerprints {
         let cur_ep = ckpt_store.load()?.and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
-        Some(TableFingerprintSession::open_or_init(
+        let fp = TableFingerprintSession::open_or_init(
             &ctx.spec.state.checkpoint_dir, ord, cur_ep, &eff_spec, ctx.spec.reconcile.vnode_buckets,
             ctx.init_fp_fjall.clone(), ctx.spec.reconcile.checksum_columns.clone(),
-        )?)
+        )?;
+        fp.is_enabled().then_some(fp)
     } else { None };
     let tc = tbl_src.table_capabilities(&tspec.id)?;
     let allow_p = split_par > 1

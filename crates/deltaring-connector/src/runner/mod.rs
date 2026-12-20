@@ -89,6 +89,7 @@ pub use reconcile::{
     render_reconcile_csv, run_job_reconcile, ColumnChecksumDiff, ReconcileMode, ReconcileOptions,
     ReconcileReport, TableReconcileReport,
 };
+pub use reconcile_fp_sync::{invalidate_table_fingerprint_state, purge_table_fingerprint_keys};
 pub use reconcile_repair::RepairSummary;
 pub use recover::{
     acquire_daemon_lock, acquire_daemon_lock_and_probe_fjall, clear_table_fingerprint_files,

@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 #[cfg(feature = "postgres")]
-use deltaring_connector::{PgFlavorSpec, PgSinkCommitMode};
+use deltaring_connector::{PgFlavorSpec, PgSinkCommitMode, SinkConfig};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-use deltaring_connector::{SinkConfig, TlsConfigSpec};
+use deltaring_connector::TlsConfigSpec;
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "olap"))]
 use deltaring_connector::{DoctorCheck, JobSpec};
 

@@ -123,11 +123,7 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
         e
     }
 
-    fn alloc_split_id(&mut self) -> u64 {
-        let id = self.next_split_id;
-        self.next_split_id = self.next_split_id.saturating_add(1);
-        id
-    }
+    fn alloc_split_id(&mut self) -> u64 { let id = self.next_split_id; self.next_split_id = id.saturating_add(1); id }
 
     fn try_next_planned_pk_split(
         &mut self,
@@ -267,8 +263,8 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
         }
 
         let lower_tuple = match parsed_cur { Some(PgSplitCursor::AfterKeyTuple(v)) => Some(v), _ => None };
-        if let Some(planned) = self.try_next_planned_pk_split(spec, &discovered, lower_tuple.as_deref())? {
-            return Ok(Some(planned));
+        if let Some(p) = self.try_next_planned_pk_split(spec, &discovered, lower_tuple.as_deref()).map_err(|e| self.rollback_snapshot_tx_on_err(e))? {
+            return Ok(Some(p));
         }
 
         let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
@@ -280,7 +276,8 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
         let fqn = format!("{}.{}", quote_pg_ident(&spec.id.namespace), quote_pg_ident(&spec.id.name));
 
         let sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_pks} LIMIT 1 OFFSET {}", step - 1);
-        let res = self.client.borrow_mut().query_rows(&sql).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let res = self.client.borrow_mut().query_rows(&sql).map_err(|e| ConnectorError::Protocol(e.to_string()));
+        let res = match res { Ok(r) => r, Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)) };
         if let Some(row) = res.rows.first() {
             let upper_tuple = extract_pg_pk_row(row)?;
             let bound = PgSplitBound { lower_excl: lower_tuple, upper_incl: Some(upper_tuple.clone()), ..Default::default() };
@@ -291,7 +288,8 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
         } else {
             let order_desc = pk_cols.iter().map(|c| format!("{} DESC", quote_pg_ident(&c.name))).collect::<Vec<_>>().join(", ");
             let tail_sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_desc} LIMIT 1");
-            let tail_res = self.client.borrow_mut().query_rows(&tail_sql).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            let tail_res = self.client.borrow_mut().query_rows(&tail_sql).map_err(|e| ConnectorError::Protocol(e.to_string()));
+            let tail_res = match tail_res { Ok(r) => r, Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)) };
             let Some(tail_row) = tail_res.rows.first() else {
                 self.close_snapshot_tx_commit(false)?;
                 return Ok(None);
@@ -698,6 +696,157 @@ mod tests {
             assert!(adapter.next_split(&spec, Some(&done_cur), 100).unwrap().is_none());
             assert_eq!(adapter.snapshot_tx, SnapshotTxMode::None);
         }
+        client.close().unwrap();
+        srv.join().unwrap();
+    }
+
+    fn write_pg_err(s: &mut TcpStream, code: &str, msg: &str, tx_status: u8) {
+        let mut body = Vec::new();
+        body.push(b'S'); body.extend_from_slice(b"ERROR\0");
+        body.push(b'C'); body.extend_from_slice(code.as_bytes()); body.push(0);
+        body.push(b'M'); body.extend_from_slice(msg.as_bytes()); body.push(0);
+        body.push(0);
+        write_frame(s, b'E', &body);
+        write_frame(s, b'Z', &[tx_status]);
+    }
+
+    #[test]
+    fn exported_pinned_survives_pg_stats_size_sql_error_and_rolls_back_on_keyed_split_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut s = accept_pg_startup(&listener);
+
+            // 1) Pin exported snapshot #1 -> ExportedPinned ('T')
+            let (_, q_beg) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_beg).unwrap().contains("REPEATABLE READ"));
+            write_frame(&mut s, b'C', b"BEGIN\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_snap) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_snap).unwrap().contains("SET TRANSACTION SNAPSHOT"));
+            write_frame(&mut s, b'C', b"SET\0"); write_frame(&mut s, b'Z', b"T");
+
+            // 2) Single-PK table: plan_pk_ranges_from_pg_stats runs pg_relation_size inside SAVEPOINT,
+            //    receives 42501 permission denied -> rolls back SAVEPOINT -> tx stays 'T'!
+            let (_, q_sp) = read_frontend_frame(&mut s);
+            assert_eq!(q_sp, b"SAVEPOINT _dr_soft_probe\0");
+            write_frame(&mut s, b'C', b"SAVEPOINT\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_sz) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_sz).unwrap().contains("pg_relation_size"));
+            write_pg_err(&mut s, "42501", "permission denied for function pg_relation_size", b'E');
+            let (_, q_rb_sp) = read_frontend_frame(&mut s);
+            assert_eq!(q_rb_sp, b"ROLLBACK TO SAVEPOINT _dr_soft_probe\0");
+            write_frame(&mut s, b'C', b"ROLLBACK\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_rel_sp) = read_frontend_frame(&mut s);
+            assert_eq!(q_rel_sp, b"RELEASE SAVEPOINT _dr_soft_probe\0");
+            write_frame(&mut s, b'C', b"RELEASE\0"); write_frame(&mut s, b'Z', b"T");
+            // probe_single_pk_max runs via query_rows_soft (SAVEPOINT -> SELECT -> RELEASE) on healthy 'T' tx!
+            let (_, q_sp_m1) = read_frontend_frame(&mut s);
+            assert_eq!(q_sp_m1, b"SAVEPOINT _dr_soft_probe\0");
+            write_frame(&mut s, b'C', b"SAVEPOINT\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_max) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_max).unwrap().contains("ORDER BY \"id\" DESC LIMIT 1"));
+            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"42")]));
+            write_frame(&mut s, b'C', b"SELECT 1\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_rel_m1) = read_frontend_frame(&mut s);
+            assert_eq!(q_rel_m1, b"RELEASE SAVEPOINT _dr_soft_probe\0");
+            write_frame(&mut s, b'C', b"RELEASE\0"); write_frame(&mut s, b'Z', b"T");
+
+            // 3) Partitioned table (relkind='p'): pg_inherits inside SAVEPOINT returns 42P01 -> tx stays 'T'!
+            let (_, q_sp2) = read_frontend_frame(&mut s);
+            assert_eq!(q_sp2, b"SAVEPOINT _dr_soft_probe\0");
+            write_frame(&mut s, b'C', b"SAVEPOINT\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_inh) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_inh).unwrap().contains("pg_catalog.pg_inherits"));
+            write_pg_err(&mut s, "42P01", "relation disappeared", b'E');
+            let (_, _) = read_frontend_frame(&mut s); // ROLLBACK TO SAVEPOINT
+            write_frame(&mut s, b'C', b"ROLLBACK\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, _) = read_frontend_frame(&mut s); // RELEASE SAVEPOINT
+            write_frame(&mut s, b'C', b"RELEASE\0"); write_frame(&mut s, b'Z', b"T");
+            // probe_single_pk_max SAVEPOINT itself fails (error in try_next_planned_pk_split at line 270)
+            // -> adapter MUST emit ROLLBACK; and reset tx_status='I'!
+            let (_, q_sp_fail) = read_frontend_frame(&mut s);
+            assert_eq!(q_sp_fail, b"SAVEPOINT _dr_soft_probe\0");
+            write_pg_err(&mut s, "57014", "statement timeout on savepoint", b'E');
+            let (_, q_rb1) = read_frontend_frame(&mut s);
+            assert_eq!(q_rb1, b"ROLLBACK;\0");
+            write_frame(&mut s, b'C', b"ROLLBACK\0"); write_frame(&mut s, b'Z', b"I");
+
+            // 4) Pin exported snapshot #2 + composite-PK keyed next_split error at line 283 -> MUST ROLLBACK;!
+            let (_, _) = read_frontend_frame(&mut s);
+            write_frame(&mut s, b'C', b"BEGIN\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, _) = read_frontend_frame(&mut s);
+            write_frame(&mut s, b'C', b"SET\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_comp) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_comp).unwrap().contains("LIMIT 1 OFFSET"));
+            write_pg_err(&mut s, "42501", "permission denied for composite table", b'E');
+            let (_, q_rb2) = read_frontend_frame(&mut s);
+            assert_eq!(q_rb2, b"ROLLBACK;\0");
+            write_frame(&mut s, b'C', b"ROLLBACK\0"); write_frame(&mut s, b'Z', b"I");
+
+            // 5) Pin exported snapshot #3 + composite-PK tail query error at line 294 -> MUST ROLLBACK;!
+            let (_, _) = read_frontend_frame(&mut s);
+            write_frame(&mut s, b'C', b"BEGIN\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, _) = read_frontend_frame(&mut s);
+            write_frame(&mut s, b'C', b"SET\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, _) = read_frontend_frame(&mut s); // LIMIT 1 OFFSET returns 0 rows
+            write_frame(&mut s, b'C', b"SELECT 0\0"); write_frame(&mut s, b'Z', b"T");
+            let (_, q_tail) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_tail).unwrap().contains("DESC LIMIT 1"));
+            write_pg_err(&mut s, "57014", "canceling statement due to statement timeout", b'E');
+            let (_, q_rb3) = read_frontend_frame(&mut s);
+            assert_eq!(q_rb3, b"ROLLBACK;\0");
+            write_frame(&mut s, b'C', b"ROLLBACK\0"); write_frame(&mut s, b'Z', b"I");
+
+            let (x, _) = read_frontend_frame(&mut s);
+            assert_eq!(x, b'X');
+        });
+
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "pguser", "testdb");
+        let mut client = PgQueryClient::connect(&cfg).unwrap();
+        {
+            let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            let tbl_single = DiscoveredPgTable {
+                rel_oid: 16400, namespace: "public".into(), name: "orders".into(),
+                relkind: b'r', replica_identity: b'd',
+                columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }],
+                pk_columns: vec!["id".into()],
+            };
+            let tbl_part = DiscoveredPgTable {
+                rel_oid: 16401, namespace: "public".into(), name: "parts".into(),
+                relkind: b'p', replica_identity: b'd',
+                columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }],
+                pk_columns: vec!["id".into()],
+            };
+            let tbl_comp = DiscoveredPgTable {
+                rel_oid: 16402, namespace: "public".into(), name: "comp".into(),
+                relkind: b'r', replica_identity: b'd',
+                columns: vec![
+                    PgColumn { flags: 1, name: "k1".into(), type_oid: 20, atttypmod: -1 },
+                    PgColumn { flags: 1, name: "k2".into(), type_oid: 20, atttypmod: -1 },
+                ],
+                pk_columns: vec!["k1".into(), "k2".into()],
+            };
+            adapter.cache_by_ns.insert("public".into(), vec![tbl_single.clone(), tbl_part.clone(), tbl_comp.clone()]);
+            let spec_s = TableSpec::new(TableId::new("public", "orders"), tbl_single.to_arrow_schema(), vec!["id".into()]);
+            let spec_p = TableSpec::new(TableId::new("public", "parts"), tbl_part.to_arrow_schema(), vec!["id".into()]);
+            let spec_c = TableSpec::new(TableId::new("public", "comp"), tbl_comp.to_arrow_schema(), vec!["k1".into(), "k2".into()]);
+
+            adapter.pin_exported_snapshot("00000003-00000001-1").unwrap();
+            assert!(adapter.next_split(&spec_s, None, 100).unwrap().is_some());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::ExportedPinned, "soft pg_relation_size error must keep ExportedPinned healthy");
+
+            assert!(adapter.next_split(&spec_p, None, 100).is_err());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::None, "keyed probe_single_pk_max error must roll back ExportedPinned");
+
+            adapter.pin_exported_snapshot("00000003-00000001-2").unwrap();
+            assert!(adapter.next_split(&spec_c, None, 100).is_err());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::None, "composite keyed OFFSET error must roll back ExportedPinned");
+
+            adapter.pin_exported_snapshot("00000003-00000001-3").unwrap();
+            assert!(adapter.next_split(&spec_c, None, 100).is_err());
+            assert_eq!(adapter.snapshot_tx, SnapshotTxMode::None, "composite keyed tail error must roll back ExportedPinned");
+        }
+        assert_eq!(client.tx_status(), b'I');
         client.close().unwrap();
         srv.join().unwrap();
     }

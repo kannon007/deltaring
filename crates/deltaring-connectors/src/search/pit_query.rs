@@ -5,11 +5,11 @@
 use std::sync::Mutex;
 
 use deltaring_connector::ConnectorError;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::http_sync::{uri_encode_component, HttpMethod};
 use crate::search::client::{SearchDistribution, SearchHttpClient};
-use crate::search::mapping::SearchHitSlice;
+use crate::search::mapping::{extract_search_response, SearchHitSlice};
 
 pub(super) struct PitGuard {
     client: SearchHttpClient,
@@ -203,4 +203,129 @@ pub(super) fn build_incremental_query(
         1 => filters.pop(),
         _ => Some(json!({ "bool": { "filter": filters } })),
     }
+}
+
+fn update_max_id(max_id: &mut Option<String>, candidate: Option<&str>) {
+    if let Some(id) = candidate {
+        if max_id.as_deref().is_none_or(|cur| id > cur) {
+            *max_id = Some(id.to_string());
+        }
+    }
+}
+
+/// Computes the true lexicographic maximum `_id` among all docs matching `term: { wm: wm_val }`.
+///
+/// Uses a dedicated PIT (`sort: [{"_shard_doc": "asc"}]`, `_source: false`) when supported so
+/// ES 8 / OpenSearch 2 never require `_id` fielddata, and falls back cleanly when PIT is absent.
+pub(super) fn resolve_max_id_at_watermark(
+    client: &SearchHttpClient,
+    index: &str,
+    keep_alive: &str,
+    page_size: usize,
+    wm: &str,
+    wm_val: &Value,
+    initial_id: Option<String>,
+) -> Result<Value, ConnectorError> {
+    if wm_val.is_null() {
+        return Ok(initial_id.map(Value::String).unwrap_or(Value::Null));
+    }
+    let mut max_id = initial_id;
+    let page = page_size.max(1);
+    let dist = client.detect_distribution()?;
+    if let Some(mut pit_id) = open_pit(client, dist, index, keep_alive)? {
+        let pit_guard = PitGuard::new(client.clone(), dist, pit_id.clone());
+        let mut search_after: Option<Vec<Value>> = None;
+        loop {
+            let mut body = Map::from_iter([
+                ("size".into(), json!(page)),
+                ("_source".into(), json!(false)),
+                ("pit".into(), json!({ "id": pit_id, "keep_alive": keep_alive })),
+                ("query".into(), json!({ "term": { wm: wm_val } })),
+                ("sort".into(), json!([{ "_shard_doc": "asc" }])),
+            ]);
+            if let Some(ref sa) = search_after {
+                body.insert("search_after".into(), Value::Array(sa.clone()));
+            }
+            let req = serde_json::to_vec(&Value::Object(body)).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            let resp = client.request_json(HttpMethod::Post, "/_search", &req)?;
+            if !(200..300).contains(&resp.status) {
+                return Err(ConnectorError::Transport(format!(
+                    "search high-water tie-scan POST /_search failed with HTTP {}: {}",
+                    resp.status,
+                    resp.body_lossy()
+                )));
+            }
+            let txt = std::str::from_utf8(&resp.body)
+                .map_err(|_| ConnectorError::Protocol("search tie-scan response is not valid UTF-8".into()))?;
+            let (rotated_pit, hits) = extract_search_response(txt)?;
+            if let Some(np) = rotated_pit {
+                pit_guard.update(&np);
+                pit_id = np;
+            }
+            if hits.is_empty() { break; }
+            let next_sa = hits.last().and_then(|h| h.sort_raw).and_then(|sr| serde_json::from_str::<Vec<Value>>(sr).ok());
+            for h in &hits { update_max_id(&mut max_id, h.id.as_deref()); }
+            if next_sa.is_none() || next_sa == search_after { break; }
+            search_after = next_sa;
+        }
+        return Ok(max_id.map(Value::String).unwrap_or(Value::Null));
+    }
+
+    // Non-PIT fallback: try O(1) descending _id tiebreak first; if _id fielddata is disabled (400),
+    // scan matching ties with _doc ordering within ES's default result window.
+    let path = SearchHttpClient::index_path(index, "/_search");
+    let req = serde_json::to_vec(&json!({
+        "size": 1, "_source": false,
+        "query": { "term": { wm: wm_val } },
+        "sort": [{ wm: "desc" }, { "_id": "desc" }]
+    })).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    let resp = client.request_json(HttpMethod::Post, &path, &req)?;
+    if (200..300).contains(&resp.status) {
+        let txt = std::str::from_utf8(&resp.body)
+            .map_err(|_| ConnectorError::Protocol("search tie-scan response is not valid UTF-8".into()))?;
+        let (_, hits) = extract_search_response(txt)?;
+        if let Some(h) = hits.first() {
+            let wm_matches = h.sort_raw
+                .and_then(|sr| serde_json::from_str::<Vec<Value>>(sr).ok())
+                .and_then(|sv| sv.into_iter().next())
+                .is_none_or(|v| cmp_json_sort_val(&v, wm_val).is_eq());
+            if wm_matches { update_max_id(&mut max_id, h.id.as_deref()); }
+        }
+        return Ok(max_id.map(Value::String).unwrap_or(Value::Null));
+    }
+    if resp.status != 400 {
+        return Err(ConnectorError::Transport(format!(
+            "search high-water tie-scan POST {path} failed with HTTP {}: {}",
+            resp.status,
+            resp.body_lossy()
+        )));
+    }
+    const MAX_WINDOW: usize = 10_000;
+    let mut from = 0usize;
+    while from < MAX_WINDOW {
+        let sz = page.min(MAX_WINDOW - from);
+        let scan_req = serde_json::to_vec(&json!({
+            "from": from, "size": sz, "_source": false,
+            "query": { "term": { wm: wm_val } },
+            "sort": [{ "_doc": "asc" }]
+        })).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let sresp = client.request_json(HttpMethod::Post, &path, &scan_req)?;
+        if !(200..300).contains(&sresp.status) {
+            return Err(ConnectorError::Transport(format!(
+                "search high-water _doc tie-scan POST {path} failed with HTTP {}: {}",
+                sresp.status,
+                sresp.body_lossy()
+            )));
+        }
+        let txt = std::str::from_utf8(&sresp.body)
+            .map_err(|_| ConnectorError::Protocol("search _doc tie-scan response is not valid UTF-8".into()))?;
+        let (_, hits) = extract_search_response(txt)?;
+        let n = hits.len();
+        for h in &hits { update_max_id(&mut max_id, h.id.as_deref()); }
+        if n < sz { return Ok(max_id.map(Value::String).unwrap_or(Value::Null)); }
+        from += n;
+    }
+    Err(ConnectorError::Protocol(
+        "Elasticsearch high-water _id tie-scan exceeded 10000-doc window without PIT; enable PIT or configure a non-_id PK tiebreaker".into(),
+    ))
 }

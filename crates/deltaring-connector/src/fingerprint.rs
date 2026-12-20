@@ -6,7 +6,7 @@
 //!   [`Self::commit_epoch`], preventing crash-recovery tearing between `Fjall` and `manifest.json`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_row::{RowConverter, SortField};
@@ -168,27 +168,33 @@ impl VNodeFingerprintTracker {
     }
 
     /// Atomically flushes staged `KeyTracked` row hashes into `StateStore` (batched per vnode)
-    /// and seals `committed_buckets`.
+    /// and seals `committed_buckets`. Serializes `(write_batch, committed_epoch, commit_epoch,
+    /// flush_durable)` per store instance so concurrent multi-table backfills never race.
     pub fn commit_epoch(&mut self) -> Result<&[u64], ConnectorError> {
         if let Some((store, operator_id, table_ord)) = self.mode.tracked_store() {
-            let mut wrote = false;
-            for (vnode, entries) in std::mem::take(&mut self.staged_keys) {
-                if entries.is_empty() { continue; }
-                let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
-                    .into_iter()
-                    .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, &pk_bytes), val_opt.map(u64::to_le_bytes)))
-                    .collect();
-                let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
-                    .iter()
-                    .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
-                    .collect();
-                store.write_batch(vnode, operator_id, &batch_refs)?;
-                wrote = true;
-            }
-            if wrote && table_ord.is_some() {
-                let next_ep = store.committed_epoch()?.saturating_add(1);
-                store.commit_epoch(next_ep)?;
-                store.flush_durable()?;
+            let staged = std::mem::take(&mut self.staged_keys);
+            if staged.values().any(|entries| !entries.is_empty()) {
+                let store = Arc::clone(store);
+                with_store_commit_lock(store.as_ref(), || -> Result<(), ConnectorError> {
+                    for (vnode, entries) in staged {
+                        if entries.is_empty() { continue; }
+                        let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
+                            .into_iter()
+                            .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, &pk_bytes), val_opt.map(u64::to_le_bytes)))
+                            .collect();
+                        let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
+                            .iter()
+                            .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
+                            .collect();
+                        store.write_batch(vnode, operator_id, &batch_refs)?;
+                    }
+                    if table_ord.is_some() {
+                        let next_ep = store.committed_epoch()?.saturating_add(1);
+                        store.commit_epoch(next_ep)?;
+                        store.flush_durable()?;
+                    }
+                    Ok(())
+                })?;
             }
         } else {
             self.staged_keys.clear();
@@ -337,4 +343,15 @@ pub(crate) fn encode_tracked_key(table_ord: Option<u32>, pk_bytes: &[u8]) -> Vec
         }
         None => pk_bytes.to_vec(),
     }
+}
+
+/// Serializes `(write_batch, committed_epoch, commit_epoch, flush_durable)` per concrete
+/// [`StateStore`] allocation so concurrent multi-table fingerprint commits never race.
+pub(crate) fn with_store_commit_lock<T>(store: &dyn StateStore, f: impl FnOnce() -> T) -> T {
+    static STRIPES: OnceLock<[Mutex<()>; 64]> = OnceLock::new();
+    let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    let addr = std::ptr::from_ref(store).cast::<()>() as usize;
+    let idx = (addr.wrapping_shr(4) ^ addr.wrapping_shr(10)) & 63;
+    let _guard = stripes[idx].lock().unwrap_or_else(|p| p.into_inner());
+    f()
 }

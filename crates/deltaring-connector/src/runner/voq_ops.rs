@@ -148,8 +148,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     ) -> Result<(), ConnectorError> {
         let prev_cur = self.voq.table_committed_cursor(source_table).cloned();
         if let Some(sink_id) = self.sink_table_id_for_source(source_table).cloned() {
-            let tbl_key = sink_id.canonical_key();
-            self.ckpt.state.inflight_epoch_fences.remove(&tbl_key);
+            let fence_key = sink_id.canonical_key();
+            self.ckpt.state.inflight_epoch_fences.remove(&fence_key);
+            let prog_key = self.progress_key_for_source(source_table).unwrap_or(fence_key);
             let prog = TableSyncProgress {
                 phase: SyncPhase::Quarantined { reason },
                 split_cursor: None,
@@ -157,7 +158,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 high_fence: None,
                 committed_cursor: prev_cur,
             };
-            self.ckpt.state.table_progress.insert(tbl_key, prog);
+            self.ckpt.state.table_progress.insert(prog_key, prog);
             self.ckpt_store.save(&self.ckpt)?;
         }
         Ok(())
@@ -244,8 +245,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 }
                 self.voq.mark_table_committed(tid, cursor.clone());
                 if !self.voq.has_queued_items(tid) {
-                    if let Some(entry) = self.tables.get(tid) {
-                        let key = entry.sink.table_id().canonical_key();
+                    if let Some(key) = self.progress_key_for_source(tid) {
                         let prog = build_progress(self.ckpt.state.table_progress.get(&key), &Some(cursor));
                         self.ckpt.state.table_progress.insert(key, prog);
                         self.ckpt_store.save(&self.ckpt)?;

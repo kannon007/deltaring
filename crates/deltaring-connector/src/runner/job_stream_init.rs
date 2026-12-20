@@ -208,7 +208,9 @@ pub(crate) fn maybe_attach_driver_fingerprint(
         key_store,
         spec.reconcile.checksum_columns.clone(),
     )?;
-    driver.register_table_fingerprint(src_spec.id.clone(), fp);
+    if fp.is_enabled() {
+        driver.register_table_fingerprint(src_spec.id.clone(), fp);
+    }
     Ok(())
 }
 

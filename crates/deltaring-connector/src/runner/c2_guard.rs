@@ -194,6 +194,36 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
     }
 
+    /// Resolves the `table_progress` checkpoint key for `source_table`:
+    /// routed join legs persist independent per-source progress (`source_table.canonical_key()`),
+    /// while direct tables persist under their sink table's canonical key.
+    pub(crate) fn progress_key_for_source(&self, source_table: &TableId) -> Option<String> {
+        if self.route_to_table.contains_key(source_table) {
+            Some(source_table.canonical_key())
+        } else {
+            self.tables
+                .get(source_table)
+                .map(|e| e.sink.table_id().canonical_key())
+        }
+    }
+
+    /// Loads saved per-leg progress for a routed 2-table join, falling back to legacy shared
+    /// `sink_key` progress only when neither source leg has an independent entry yet.
+    pub(crate) fn routed_join_saved_leg_progress(
+        &self,
+        left_id: &TableId,
+        right_id: &TableId,
+        sink_key: &str,
+    ) -> (Option<TableSyncProgress>, Option<TableSyncProgress>) {
+        let left_p = self.ckpt.state.table_progress.get(&left_id.canonical_key()).cloned();
+        let right_p = self.ckpt.state.table_progress.get(&right_id.canonical_key()).cloned();
+        if left_p.is_none() && right_p.is_none() {
+            let legacy = self.ckpt.state.table_progress.get(sink_key).cloned();
+            return (legacy.clone(), legacy);
+        }
+        (left_p, right_p)
+    }
+
     /// Returns `true` if `source_table` (direct OR routed join) has a persisted Window-2 2PC token.
     pub(crate) fn has_pending_w2_for_source(&self, source_table: &TableId) -> bool {
         self.sink_table_id_for_source(source_table)
@@ -209,7 +239,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 let TableVoqState::Quarantined { reason, .. } = self.voq.table_state(&tid)? else {
                     return None;
                 };
-                let key = self.sink_table_id_for_source(&tid)?.canonical_key();
+                let key = self.progress_key_for_source(&tid)?;
                 let persisted = self
                     .ckpt
                     .state
@@ -276,6 +306,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             self.transforms.remove(&tid);
         }
         self.fingerprints.remove(&tid);
+        if self.ckpt.table_numeric_checksums.remove(&sink_key).is_some() {
+            self.ckpt_store.save(&self.ckpt)?;
+        }
         Ok(eff_spec)
     }
 }

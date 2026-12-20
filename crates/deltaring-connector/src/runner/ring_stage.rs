@@ -370,6 +370,7 @@ impl BatchTransformStage for RingTransformStage {
 
     fn wasm_generation(&self) -> u64 { self.wasm_generation }
     fn is_stateful(&self) -> bool { self.is_stateful }
+    fn has_persistent_checkpoint(&self) -> bool { self.checkpoint_coord.is_some() }
     fn mirror_stats(&self) -> deltaring_state::CheckpointMirrorStats {
         self.checkpoint_coord.as_ref().map_or_else(Default::default, CheckpointCoordinator::mirror_stats)
     }

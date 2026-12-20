@@ -146,6 +146,7 @@ fn reconcile_schema_on_retry(
     st: &mut StagedRestEpoch,
     backend: &dyn SyncObjectBackend,
     epoch_id: u64,
+    attempt: usize,
 ) -> Result<(i32, bool), LakehouseError> {
     let active = meta
         .schemas
@@ -207,9 +208,9 @@ fn reconcile_schema_on_retry(
             &re_aligned,
             &merged_fids,
             &next_part_fields,
-            &format!("epoch_{epoch_id:020}_r{}", refreshed_last_col_id),
+            &format!("epoch_{epoch_id:020}_a{attempt}_r{}", refreshed_last_col_id),
             ParquetFloatEncoding::ByteStreamSplit,
-            epoch_id ^ (refreshed_last_col_id as u64),
+            epoch_id ^ ((attempt as u64) << 32) ^ (refreshed_last_col_id as u64),
             DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
             0,
         )?;
@@ -259,7 +260,7 @@ where
         let (eff_sid, schema_changed) = if attempt == 0 {
             (st.eff_schema.schema_id, st.schema_changed)
         } else {
-            reconcile_schema_on_retry(&meta, st, backend.as_ref(), epoch_id)?
+            reconcile_schema_on_retry(&meta, st, backend.as_ref(), epoch_id, attempt)?
         };
         let (seq, parent_sid, trimmed_loc) = (
             meta.last_sequence_number + 1,

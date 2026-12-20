@@ -120,13 +120,16 @@ pub fn diff_job_specs(old: &JobSpec, new: &JobSpec) -> Result<JobDiffReport, Con
         });
     }
     if old.tables != new.tables {
+        let has_join_route = old.transform.as_ref().is_some_and(|t| t.join_route.is_some())
+            || new.transform.as_ref().is_some_and(|t| t.join_route.is_some());
         changes.push(DiffEntry {
             field: "tables".into(),
-            impact: DiffImpact::ReloadSafe,
+            impact: if has_join_route { DiffImpact::RestartRequired } else { DiffImpact::ReloadSafe },
             detail: format!(
-                "include {:?} -> {:?}, exclude {:?} -> {:?}, namespaces {:?} -> {:?}",
+                "include {:?} -> {:?}, exclude {:?} -> {:?}, namespaces {:?} -> {:?}{}",
                 old.tables.include, new.tables.include, old.tables.exclude, new.tables.exclude,
-                old.tables.namespaces, new.tables.namespaces
+                old.tables.namespaces, new.tables.namespaces,
+                if has_join_route { " (join_route active: requires restart)" } else { "" }
             ),
         });
     }

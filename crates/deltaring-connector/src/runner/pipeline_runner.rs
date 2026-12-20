@@ -159,6 +159,11 @@ where
     let fenced_split_desc = final_prog.inflight_splits.first().cloned();
     final_prog.inflight_splits.clear();
 
+    let progress_key = cfg
+        .source_table_id
+        .as_ref()
+        .map_or_else(|| prep.tbl_key.clone(), TableId::canonical_key);
+
     if prep.is_2pc {
         let mut staged = ckpt.clone();
         staged.committed_epoch = staged.committed_epoch.saturating_add(1);
@@ -168,7 +173,7 @@ where
         if !prep.preview_checksums.is_empty() {
             staged.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
         }
-        staged.state.table_progress.insert(prep.tbl_key, final_prog);
+        staged.state.table_progress.insert(progress_key, final_prog);
         staged.state.pending_sink_tokens.push(PendingSinkCommit {
             table: sink.table_id().clone(), epoch_id: prep.epoch_id,
             txn_label: prep.active_label.clone(), token_bytes: prep.token.0.clone(),
@@ -228,7 +233,7 @@ where
         if !prep.preview_checksums.is_empty() {
             committed.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
         }
-        committed.state.table_progress.insert(prep.tbl_key, final_prog);
+        committed.state.table_progress.insert(progress_key, final_prog);
         if let Err(save2_err) = ckpt_store.save(&committed) {
             ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
             return Err(abort_staged_state(save2_err, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));

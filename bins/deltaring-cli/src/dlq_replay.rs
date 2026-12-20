@@ -11,20 +11,21 @@ use std::fs;
 use std::process::ExitCode;
 
 use deltaring_connector::runner::{
-    acquire_daemon_lock_and_probe_fjall, clear_table_fingerprint_files,
-    enforce_job_new_column_guard_on_ckpt, open_job_checkpoint_store, table_needs_transform,
+    acquire_daemon_lock_and_probe_fjall, enforce_job_new_column_guard_on_ckpt,
+    invalidate_table_fingerprint_state, open_job_checkpoint_store, table_needs_transform,
 };
 use deltaring_connector::{
-    commit_changelog_epoch_with_hooks, json_payloads_to_replay_batch, parse_canonical_table_key,
-    read_dlq_records, ChangelogBatch, DlqRecordRow, DlqReplayIndex, JobConnectorHost, JobSpec,
-    NamespaceFilter, PersistedSyncCheckpoint, ReadMode, SyncCheckpointStore, SyncFaultHook,
-    SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress, WriteMode,
+    commit_changelog_epoch_with_hooks, json_payloads_to_replay_batch, read_dlq_records,
+    ChangelogBatch, DlqRecordRow, DlqReplayIndex, JobConnectorHost, JobSpec,
+    PersistedSyncCheckpoint, ReadMode, SyncCheckpointStore, SyncFaultHook, SyncIronLedger,
+    SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
 use serde::Serialize;
 
 use crate::cli_ops::DlqReplayArgs;
+use crate::dlq_replay_resolve::resolve_replay_source;
 
 #[derive(Serialize)]
 struct DlqReplayReport {
@@ -37,16 +38,6 @@ struct DlqReplayReport {
     iron_ledger: SyncIronLedger,
 }
 
-fn parse_table_ref(raw: &str) -> TableId {
-    parse_canonical_table_key(raw).unwrap_or_else(|| {
-        if let Some((ns, name)) = raw.split_once('.') {
-            TableId::new(ns, name)
-        } else {
-            TableId::new("default", raw)
-        }
-    })
-}
-
 pub(crate) fn safe_dlq_replay_write_mode(configured: &WriteMode, pk_columns: &[String]) -> WriteMode {
     match configured {
         WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) => {
@@ -54,33 +45,6 @@ pub(crate) fn safe_dlq_replay_write_mode(configured: &WriteMode, pk_columns: &[S
         }
         other => other.clone(),
     }
-}
-
-pub(crate) fn resolve_replay_source_table_id(
-    spec: &JobSpec,
-    tbl_name: &str,
-    candidates: &[TableId],
-) -> Option<TableId> {
-    let parsed = parse_table_ref(tbl_name);
-    let pick = |ids: &[&TableId]| -> Option<TableId> {
-        ids.iter()
-            .find(|id| ***id == parsed || id.qualified_name() == tbl_name)
-            .or_else(|| {
-                ids.iter().find(|id| {
-                    let tgt = spec.sink.target_table_for(id);
-                    tgt == parsed
-                        || tgt.qualified_name() == tbl_name
-                        || format!("{}.{}", tgt.namespace, tgt.name) == tbl_name
-                })
-            })
-            .or_else(|| ids.iter().find(|id| id.name == parsed.name))
-            .map(|id| (*id).clone())
-    };
-    let matched: Vec<&TableId> = candidates.iter().filter(|id| spec.tables.matches(id)).collect();
-    pick(&matched).or_else(|| {
-        let all: Vec<&TableId> = candidates.iter().collect();
-        pick(&all)
-    })
 }
 
 fn privacy_replay_spec(spec: &JobSpec, src_tid: &TableId) -> Option<JobSpec> {
@@ -220,25 +184,14 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
         if payloads.is_empty() {
             continue;
         }
-        let parsed_tid = parse_table_ref(&tbl_name);
-        let src_spec_opt = src_opt.as_mut().and_then(|s| {
-            s.table_spec(&parsed_tid).ok().or_else(|| {
-                let ns = NamespaceFilter { catalog: None, namespaces: spec.tables.namespaces.clone() };
-                let all_ids = s.list_tables(&ns).ok()?;
-                resolve_replay_source_table_id(spec, &tbl_name, &all_ids)
-                    .and_then(|id| s.table_spec(&id).ok())
-            })
-        });
-        let baseline_ids: Vec<TableId> = ckpt
-            .baseline_declared_columns
-            .keys()
-            .filter_map(|k| parse_canonical_table_key(k))
-            .collect();
-        let src_tid = src_spec_opt
-            .as_ref()
-            .map(|s| s.id.clone())
-            .or_else(|| resolve_replay_source_table_id(spec, &tbl_name, &baseline_ids))
-            .unwrap_or_else(|| parsed_tid.clone());
+        let (src_tid, src_spec_opt) = match resolve_replay_source(spec, &ckpt, &tbl_name, src_opt.as_mut()) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let je = map_connector_err(spec, e);
+                eprintln!("error: {je}");
+                return ExitCode::from(je.exit_code);
+            }
+        };
         let target_tid = spec.sink.target_table_for(&src_tid);
         let target_key = target_tid.canonical_key();
         let ord = ckpt.allocate_table_ordinal(&target_key);
@@ -310,7 +263,12 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
                 high_fence: None,
                 committed_cursor: None,
             });
-        clear_table_fingerprint_files(&spec.state.checkpoint_dir, ord);
+        if let Err(e) = invalidate_table_fingerprint_state(
+            &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None,
+        ) {
+            eprintln!("error: {}", map_connector_err(spec, e));
+            return ExitCode::FAILURE;
+        }
         ckpt.table_numeric_checksums.remove(&target_key);
 
         match commit_changelog_epoch_with_hooks(
@@ -374,6 +332,7 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dlq_replay_resolve::resolve_replay_source_table_id;
     use deltaring_connector::parse_job_yaml_expanded;
 
     #[test]

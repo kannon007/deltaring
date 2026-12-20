@@ -15,6 +15,9 @@ use deltaring_state::ScopedTempDir;
 use crate::job::JobSpec;
 use crate::lowering::lower_epoch_batches_with_kinds;
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec, WriteMode};
+use crate::runner::c2_guard::{
+    enforce_job_new_column_guard_readonly, read_persisted_baselines_readonly,
+};
 use crate::runner::checkpoint_store::SyncIronLedger;
 use crate::runner::coercion::align_batch_to_sink_spec_with_meta;
 use crate::runner::dlq_store::dlq_error_code_name;
@@ -96,13 +99,25 @@ pub fn run_shadow_diff(
     let target_tbl = baseline.sink.target_table_for(&source_spec.id);
     let (table_ord, base_table_epoch) = resolve_table_ord_and_epoch(&fork, &target_tbl);
 
+    let base_baselines = if fork.baseline_dir.join("sync_manifest.json").is_file() {
+        read_persisted_baselines_readonly(fork.baseline_dir.path())
+    } else {
+        read_persisted_baselines_readonly(&baseline.state.checkpoint_dir)
+    };
+    let cand_baselines = if fork.candidate_dir.join("sync_manifest.json").is_file() {
+        read_persisted_baselines_readonly(fork.candidate_dir.path())
+    } else {
+        let cb = read_persisted_baselines_readonly(&candidate.state.checkpoint_dir);
+        if cb.is_empty() { base_baselines.clone() } else { cb }
+    };
+
     let mut base_spec = baseline.clone();
     base_spec.state.checkpoint_dir = fork.baseline_dir.path().to_path_buf();
     let mut cand_spec = candidate.clone();
     cand_spec.state.checkpoint_dir = fork.candidate_dir.path().to_path_buf();
 
-    let mut base_arm = prepare_arm(&base_spec, baseline_host, &source_spec, &target_tbl, table_ord, base_table_epoch, fork.base_watermark_ts, false)?;
-    let mut cand_arm = prepare_arm(&cand_spec, candidate_host, &source_spec, &target_tbl, table_ord, base_table_epoch, fork.base_watermark_ts, opts.allow_cold_candidate)?;
+    let mut base_arm = prepare_arm(&base_spec, baseline_host, &source_spec, &target_tbl, table_ord, base_table_epoch, fork.base_watermark_ts, &base_baselines, false)?;
+    let mut cand_arm = prepare_arm(&cand_spec, candidate_host, &source_spec, &target_tbl, table_ord, base_table_epoch, fork.base_watermark_ts, &cand_baselines, opts.allow_cold_candidate)?;
 
     let (schema_diff, common_cols) = compute_schema_diff(&base_arm.sink_spec, &cand_arm.sink_spec);
     let base_out = execute_arm(&mut base_arm, &source_spec.id, &sample_batches, &common_cols)?;
@@ -117,14 +132,9 @@ pub fn run_shadow_diff(
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_arm(
-    spec: &JobSpec,
-    host: &mut dyn JobConnectorHost,
-    source_spec: &TableSpec,
-    target_tbl: &TableId,
-    table_ord: u32,
-    base_table_epoch: u64,
-    fork_wm: i64,
-    allow_cold: bool,
+    spec: &JobSpec, host: &mut dyn JobConnectorHost, source_spec: &TableSpec, target_tbl: &TableId,
+    table_ord: u32, base_table_epoch: u64, fork_wm: i64,
+    persisted_baselines: &BTreeMap<String, Vec<String>>, allow_cold: bool,
 ) -> Result<ShadowArmSetup, ConnectorError> {
     let mut stage = host.build_table_transform(spec, source_spec, table_ord)?;
     let mut cold_started = false;
@@ -154,6 +164,9 @@ fn prepare_arm(
             }
         }
     }
+    enforce_job_new_column_guard_readonly(
+        spec, &source_spec.id, source_spec.schema.as_ref(), persisted_baselines, stage.as_mut(),
+    )?;
 
     let eff_src = match stage.as_deref_mut() {
         Some(tr) => tr.output_table_spec(source_spec)?,

@@ -109,20 +109,14 @@ impl IpcSidecarBridge {
         }
         t.flush().map_err(Err)?;
 
-        let Some(first) = t.read_frame().map_err(Err)? else {
-            return Err(Err(SidecarError::UnexpectedEof));
-        };
-        let SidecarFrame::Control(resp_bytes) = first else {
-            return Err(Ok(ConnectorError::Protocol("expected SidecarFrame::Control response".into())));
-        };
+        let Some(first) = t.read_frame().map_err(Err)? else { return Err(Err(SidecarError::UnexpectedEof)); };
+        let SidecarFrame::Control(resp_bytes) = first else { return Err(Ok(ConnectorError::Protocol("expected SidecarFrame::Control response".into()))); };
         let resp: SidecarControlResp = serde_json::from_slice(&resp_bytes)
             .map_err(|e| Ok(ConnectorError::Protocol(format!("decode SidecarControlResp: {e}"))))?;
         let expected_batches = match &resp {
             SidecarControlResp::SplitBatches { batch_count } => {
                 if *batch_count > MAX_SPLIT_BATCHES {
-                    return Err(Ok(ConnectorError::Protocol(format!(
-                        "sidecar SplitBatches batch_count {batch_count} exceeds limit {MAX_SPLIT_BATCHES}"
-                    ))));
+                    return Err(Ok(ConnectorError::Protocol(format!("sidecar SplitBatches batch_count {batch_count} exceeds limit {MAX_SPLIT_BATCHES}"))));
                 }
                 *batch_count
             }
@@ -313,7 +307,10 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
     }
 
     fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
-        self.committed_cdc_cursor = Some(min_committed.clone());
+        let advance = self.committed_cdc_cursor.as_ref().is_none_or(|prev| {
+            self.open_cdc_xids.is_empty() && min_committed.compare_monotonic(prev) == Some(std::cmp::Ordering::Greater)
+        });
+        if advance { self.committed_cdc_cursor = Some(min_committed.clone()); }
         let _ = self.rpc(SidecarControlReq::AckCursor { cursor: min_committed.clone() }, None, true)?;
         Ok(())
     }

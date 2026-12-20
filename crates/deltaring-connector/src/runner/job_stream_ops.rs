@@ -21,7 +21,7 @@ use crate::runner::job_stream_init::{
     discover_matched_tables, find_table_by_name, maybe_attach_driver_fingerprint,
     validate_matched_tables,
 };
-use crate::runner::recover::clear_table_fingerprint_files;
+use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
 use crate::runner::resource_guard::ResourceGuard;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::MultiTableVoqDriver;
@@ -105,6 +105,9 @@ fn reload_table_filter(
     let raw = fs::read_to_string(yaml_path)?;
     let updated = parse_job_yaml_expanded(&raw)?;
     current.validate_reload_compat(&updated)?;
+    if current.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
+        return Ok(());
+    }
     let pipeline_id = current.resolved_pipeline_id();
     let write_mode = current.write_mode.parse_write_mode()?;
 
@@ -187,7 +190,9 @@ pub(crate) fn start_background_table_backfill(
     let target_tbl = spec.sink.target_table_for(&tspec.id);
     let ord = driver.allocate_table_ordinal(&target_tbl);
     if is_recovery {
-        clear_table_fingerprint_files(&spec.state.checkpoint_dir, ord);
+        invalidate_table_fingerprint_state(
+            &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, Some(fjall.as_ref()),
+        )?;
         let _ = driver.prepare_table_for_online_recovery(tspec.clone(), transform)?;
     } else {
         let eff_spec = match transform.as_deref_mut() {

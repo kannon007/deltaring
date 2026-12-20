@@ -17,7 +17,7 @@
 #![cfg(feature = "nats")]
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -70,6 +70,21 @@ struct MockConsumer {
     opt_start_seq: u64,
     next_seq: u64,
     ack_floor: u64,
+    delivered_max: u64,
+    ack_pending: BTreeSet<u64>,
+    acked: BTreeSet<u64>,
+}
+
+impl MockConsumer {
+    fn compute_ack_floor(&self) -> u64 {
+        match self.ack_pending.first().copied() {
+            Some(min_pending) => {
+                let hi_below = self.acked.range(..min_pending).next_back().copied().unwrap_or(0);
+                hi_below.max(self.ack_floor).min(min_pending.saturating_sub(1))
+            }
+            None => self.acked.last().copied().unwrap_or(0).max(self.ack_floor),
+        }
+    }
 }
 
 type MockStreamEntry = (Vec<String>, Vec<StoredMsg>, HashMap<String, u64>);
@@ -324,7 +339,9 @@ fn handle_mock_pub<W: Write>(
                 let parts: Vec<&str> = subj.split('.').collect();
                 if parts.len() >= 4 {
                     if let Some(c) = g.consumers.get_mut(&(parts[2].to_string(), parts[3].to_string())) {
-                        c.ack_floor = c.ack_floor.max(meta.stream_seq);
+                        c.ack_pending.remove(&meta.stream_seq);
+                        c.acked.insert(meta.stream_seq);
+                        c.ack_floor = c.compute_ack_floor();
                     }
                 }
             }
@@ -372,8 +389,8 @@ fn handle_mock_pub<W: Write>(
                     "durable_name": c.durable, "ack_policy": c.ack_policy,
                     "deliver_subject": c.deliver_subject, "filter_subject": c.filter_subject,
                 },
-                "delivered": { "stream_seq": c.next_seq.saturating_sub(1) },
-                "ack_floor": { "stream_seq": c.ack_floor },
+                "delivered": { "stream_seq": c.delivered_max },
+                "ack_floor": { "stream_seq": c.compute_ack_floor() },
                 "num_pending": 0
             }),
             None => serde_json::json!({ "error": { "code": 404, "err_code": 10014, "description": "consumer not found" } }),
@@ -411,6 +428,7 @@ fn handle_mock_pub<W: Write>(
             stream: stream.clone(), durable: durable.clone(), ack_policy: ack_policy.clone(),
             deliver_subject: None, filter_subject: filter.clone(), opt_start_seq: opt_start,
             next_seq: start, ack_floor: start.saturating_sub(1),
+            delivered_max: 0, ack_pending: BTreeSet::new(), acked: BTreeSet::new(),
         });
         let body = serde_json::json!({
             "stream_name": stream, "name": cname,
@@ -431,6 +449,17 @@ fn handle_mock_pub<W: Write>(
             if !g.custom_pull_batches.is_empty() { Some(g.custom_pull_batches.remove(0)) } else { None }
         };
         if let Some(custom_items) = custom_opt {
+            {
+                let mut g = state.lock().unwrap();
+                if let Some(c) = g.consumers.get_mut(&(stream.to_string(), durable.to_string())) {
+                    if c.ack_policy == "explicit" {
+                        for &(seq, _) in &custom_items {
+                            c.delivered_max = c.delivered_max.max(seq);
+                            if !c.acked.contains(&seq) { c.ack_pending.insert(seq); }
+                        }
+                    }
+                }
+            }
             let n = custom_items.len();
             for (seq, pl) in custom_items {
                 let ts_ns = 1_700_000_000_000_000_000i64 + (seq as i64) * 1_000_000_000;
@@ -454,6 +483,10 @@ fn handle_mock_pub<W: Write>(
             for m in msgs_clone {
                 if m.seq >= c.next_seq && batch_out.len() < batch {
                     c.next_seq = m.seq + 1;
+                    if c.ack_policy == "explicit" {
+                        c.delivered_max = c.delivered_max.max(m.seq);
+                        if !c.acked.contains(&m.seq) { c.ack_pending.insert(m.seq); }
+                    }
                     batch_out.push((m, 0));
                 }
             }
@@ -917,10 +950,12 @@ fn doctor_live_checks_pass_fail_modes_and_secret_scrubbing() {
     st.consumers.insert(("ORDERS".into(), "pull_ok".into()), MockConsumer {
         stream: "ORDERS".into(), durable: "pull_ok".into(), ack_policy: "explicit".into(),
         deliver_subject: None, filter_subject: "orders.v1".into(), opt_start_seq: 0, next_seq: 1, ack_floor: 0,
+        delivered_max: 0, ack_pending: BTreeSet::new(), acked: BTreeSet::new(),
     });
     st.consumers.insert(("ORDERS".into(), "push_bad".into()), MockConsumer {
         stream: "ORDERS".into(), durable: "push_bad".into(), ack_policy: "explicit".into(),
         deliver_subject: Some("push.inbox".into()), filter_subject: "orders.v1".into(), opt_start_seq: 0, next_seq: 1, ack_floor: 0,
+        delivered_max: 0, ack_pending: BTreeSet::new(), acked: BTreeSet::new(),
     });
     let srv = MockNatsServer::start(st, None);
 
@@ -1196,4 +1231,96 @@ fn cdc_filtered_subject_gaps_commit_xid_prevents_premature_ack_and_bounds_seen_c
     assert_eq!(cdc.acked_seq(), 30);
     assert_eq!(cdc.seen_committed_len(), 0);
     assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 3));
+}
+
+#[test]
+fn cdc_fast_crash_restart_clamps_watermark_with_ack_floor_and_preserves_pending_redeliveries() {
+    // Repro for Trigger (B): Run 1 commits [1, 2], pulls [3, 4] (unacked on NATS, ack_wait pending),
+    // and crashes. Run 2 restarts fast on the SAME durable consumer, pulls & commits [5, 6] while
+    // [3, 4] are still server-side ack_pending.
+    //  - In Run 2: ack_cursor([5, 6]) MUST query CONSUMER.INFO, see ack_floor=2, and keep
+    //    committed_watermark at 2 (NEVER jump to 6!).
+    //  - In Run 3 (restarted with persisted cursor=6 while [3, 4] are still pending): open_cdc_stream
+    //    MUST inspect ConsumerInfo (delivered=6, ack_floor=2), clamp committed_watermark to 2, and
+    //    emit redelivered [3, 4] cleanly with strictly monotonic cursor > cur_56!
+    let mut st = MockNatsState::new_js();
+    st.add_stream("CRASH", &["crash.>"]);
+    for i in 1..=8 {
+        st.seed_msg("CRASH", "crash.v1", format!(r#"{{"id":{i},"item":"m{i}"}}"#).as_bytes());
+    }
+    let srv = MockNatsServer::start(st, None);
+    let mut cfg = src_cfg(&srv.addr, "CRASH", "crash.v1", "cdc_crash");
+    cfg.batch_size = 2;
+
+    let drain_ids_and_cur = |c: &mut deltaring_connectors::nats::NatsJetStreamCdcStream| -> (Vec<i64>, OpaqueCursor) {
+        assert!(matches!(c.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        let ids = match c.next_event().unwrap() {
+            Some(CdcEvent::Data { batch, .. }) => {
+                let col = batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                (0..col.len()).map(|i| col.value(i)).collect::<Vec<_>>()
+            }
+            other => panic!("expected Data, got {other:?}"),
+        };
+        let cur = match c.next_event().unwrap() {
+            Some(CdcEvent::Commit { cursor, .. }) => cursor,
+            other => panic!("expected Commit, got {other:?}"),
+        };
+        (ids, cur)
+    };
+
+    // Run 1: commits [1, 2], pulls [3, 4] without acking, then crashes.
+    let mut cdc1 = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], None, Duration::from_millis(50)).unwrap();
+    let (ids12, cur12) = drain_ids_and_cur(&mut cdc1);
+    assert_eq!(ids12, vec![1, 2]);
+    cdc1.ack_cursor(&cur12).unwrap();
+    assert_eq!(cdc1.acked_seq(), 2);
+    let (ids34_unacked, _) = drain_ids_and_cur(&mut cdc1);
+    assert_eq!(ids34_unacked, vec![3, 4]);
+    drop(cdc1); // SIGKILL before ack_cursor([3, 4])!
+
+    // Run 2: fast restart with cur12; pulls & commits [5, 6] while [3, 4] remain server-side ack_pending.
+    let mut cdc2 = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], Some(&cur12), Duration::from_millis(50)).unwrap();
+    assert_eq!(cdc2.acked_seq(), 2);
+    let (ids56, cur56) = drain_ids_and_cur(&mut cdc2);
+    assert_eq!(ids56, vec![5, 6]);
+    assert_eq!(cur56.to_u64(), Some(6));
+    cdc2.ack_cursor(&cur56).unwrap();
+    assert_eq!(cdc2.acked_seq(), 2, "Run 2 MUST NOT jump committed_watermark to 6 while [3,4] are server-pending");
+    assert_eq!(cdc2.seen_committed_len(), 2, "[5,6] retained in seen_committed until [3,4] finish");
+
+    // Verify in-process Run 2 also does NOT drop/false-ack if [3, 4] redeliver right now,
+    // first test Run 3 crash-recovery with persisted cur56 (seq=6) while [3, 4] are still pending!
+    drop(cdc2);
+    let mut cdc3 = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], Some(&cur56), Duration::from_millis(50)).unwrap();
+    assert_eq!(cdc3.acked_seq(), 2, "open_cdc_stream MUST clamp resume_seq=6 down to ConsumerInfo ack_floor=2");
+
+    // Simulate ack_wait expiry redelivering [3, 4] to Run 3:
+    {
+        let mut g = srv.state.lock().unwrap();
+        g.custom_pull_batches.push(vec![
+            (3, br#"{"id":3,"item":"m3"}"#.to_vec()),
+            (4, br#"{"id":4,"item":"m4"}"#.to_vec()),
+        ]);
+    }
+    let (ids34, cur34) = drain_ids_and_cur(&mut cdc3);
+    assert_eq!(ids34, vec![3, 4], "redelivered [3,4] MUST be emitted (never silently dropped or falsely +ACKed!)");
+    assert_eq!(
+        cur56.compare_monotonic(&cur34),
+        Some(std::cmp::Ordering::Less),
+        "Run 3 redelivery cursor must stay strictly monotonic > persisted cur56 so VOQ driver still calls ack_cursor"
+    );
+    cdc3.ack_cursor(&cur34).unwrap();
+    assert_eq!(cdc3.acked_seq(), 4);
+
+    // Next batch [7, 8] commits & acks: server ack_floor jumps to 8 (since 1..=6 are all acked), pruning seen_committed!
+    let (ids78, cur78) = drain_ids_and_cur(&mut cdc3);
+    assert_eq!(ids78, vec![7, 8]);
+    cdc3.ack_cursor(&cur78).unwrap();
+    assert_eq!(cdc3.acked_seq(), 8);
+    assert_eq!(cdc3.seen_committed_len(), 0);
+    assert!(wait_until(Duration::from_secs(2), || {
+        let g = srv.state.lock().unwrap();
+        let c = &g.consumers[&("CRASH".into(), "cdc_crash".into())];
+        c.ack_pending.is_empty() && c.acked.len() == 8 && c.compute_ack_floor() == 8
+    }));
 }

@@ -26,7 +26,8 @@ pub use crate::lakehouse::iceberg_compact_gc::{count_live_small_files, sort_batc
 use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState, PARQUET_FIELD_ID_KEY};
 use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, project_parquet_batch_by_field_id};
 use crate::lakehouse::iceberg_partition::{
-    decode_partitioned_manifest_file, format_partition_dir, parse_partition_fields_from_spec, PartitionValue,
+    decode_partitioned_manifest_file, format_partition_dir, parse_partition_fields_from_spec,
+    IcebergPartitionField, PartitionValue,
 };
 use crate::lakehouse::storage::SyncObjectBackend;
 
@@ -60,13 +61,13 @@ pub struct IcebergCompactionReport {
 
 #[derive(Clone)]
 pub(crate) struct LiveDataFile {
-    pub rel_path: String, pub entry: ManifestEntryRecord, pub pvals: Vec<PartitionValue>,
+    pub rel_path: String, pub entry: ManifestEntryRecord, pub spec_id: i32, pub pvals: Vec<PartitionValue>,
     pub data_seq: i64, pub size_bytes: u64, pub record_count: u64,
 }
 
 #[derive(Clone)]
 pub(crate) struct LiveDeleteFile {
-    pub rel_path: String, pub entry: ManifestEntryRecord, pub pvals: Vec<PartitionValue>,
+    pub rel_path: String, pub entry: ManifestEntryRecord, pub spec_id: i32, pub pvals: Vec<PartitionValue>,
     pub del_seq: i64, pub equality_ids: Vec<i32>,
 }
 
@@ -74,8 +75,10 @@ fn now_epoch_ms(override_ms: Option<i64>) -> i64 {
     override_ms.unwrap_or_else(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64)
 }
 
-fn delete_applies_to_partition(del_pvals: &[PartitionValue], data_pvals: &[PartitionValue]) -> bool {
-    del_pvals.is_empty() || del_pvals == data_pvals
+fn delete_applies_to_partition(
+    del_spec_id: i32, del_pvals: &[PartitionValue], data_spec_id: i32, data_pvals: &[PartitionValue],
+) -> bool {
+    del_pvals.is_empty() || del_spec_id != data_spec_id || del_pvals == data_pvals
 }
 
 type EqDelEntry = (Vec<usize>, RowConverter, HashMap<Vec<u8>, i64>);
@@ -148,11 +151,17 @@ pub fn compact_iceberg_table(
         let pspec = meta.partition_specs.iter().find(|s| s.spec_id == meta.default_spec_id).cloned()
             .unwrap_or(IcebergPartitionSpec { spec_id: 0, fields: Vec::new() });
         let part_fields = parse_partition_fields_from_spec(active_ice, &pspec)?;
+        let mut spec_fields_map: BTreeMap<i32, Vec<IcebergPartitionField>> = BTreeMap::new();
+        for ps in &meta.partition_specs {
+            spec_fields_map.insert(ps.spec_id, parse_partition_fields_from_spec(active_ice, ps)?);
+        }
+        spec_fields_map.entry(pspec.spec_id).or_insert_with(|| part_fields.clone());
 
         let (mut live_data, mut live_dels) = (Vec::new(), Vec::new());
         for mle in &active_manifests {
             let mf_rel = IcebergTableState::manifest_rel_path_from_uri(&meta.location, &mle.manifest_path)?;
             let (_, entries) = decode_partitioned_manifest_file(&backend.get(&mf_rel)?)?;
+            let spec_id = mle.partition_spec_id;
             for (mut e, pvals) in entries {
                 if e.status == 2 { continue; }
                 let eff_seq = e.sequence_number.unwrap_or(mle.sequence_number);
@@ -165,7 +174,8 @@ pub fn compact_iceberg_table(
                 match e.data_file.content {
                     0 => live_data.push(LiveDataFile {
                         rel_path: f_rel, size_bytes: e.data_file.file_size_in_bytes.max(0) as u64,
-                        record_count: e.data_file.record_count.max(0) as u64, data_seq: eff_seq, entry: e, pvals,
+                        record_count: e.data_file.record_count.max(0) as u64, data_seq: eff_seq,
+                        entry: e, spec_id, pvals,
                     }),
                     1 => {
                         return Err(LakehouseError::InvalidInput(
@@ -175,7 +185,9 @@ pub fn compact_iceberg_table(
                     2 => {
                         let ids = e.data_file.equality_ids.clone().unwrap_or_default();
                         if !ids.is_empty() {
-                            live_dels.push(LiveDeleteFile { rel_path: f_rel, del_seq: eff_seq, equality_ids: ids, entry: e, pvals });
+                            live_dels.push(LiveDeleteFile {
+                                rel_path: f_rel, del_seq: eff_seq, equality_ids: ids, entry: e, spec_id, pvals,
+                            });
                         }
                     }
                     _ => {}
@@ -183,18 +195,20 @@ pub fn compact_iceberg_table(
             }
         }
 
-        let mut by_part: BTreeMap<Vec<PartitionValue>, Vec<LiveDataFile>> = BTreeMap::new();
-        for df in live_data { by_part.entry(df.pvals.clone()).or_default().push(df); }
+        let mut by_part: BTreeMap<(i32, Vec<PartitionValue>), Vec<LiveDataFile>> = BTreeMap::new();
+        for df in live_data { by_part.entry((df.spec_id, df.pvals.clone())).or_default().push(df); }
 
-        let mut planned_parts: Vec<(Vec<PartitionValue>, Vec<LiveDataFile>)> = Vec::new();
+        let mut planned_parts: Vec<(i32, Vec<PartitionValue>, Vec<LiveDataFile>)> = Vec::new();
         let mut uncompacted_data: Vec<LiveDataFile> = Vec::new();
         let (mut input_files, mut input_rows, mut bytes_before) = (0usize, 0u64, 0u64);
 
-        for (pvals, mut files) in by_part {
+        for ((data_spec_id, pvals), mut files) in by_part {
             files.sort_by(|a, b| a.data_seq.cmp(&b.data_seq).then(a.size_bytes.cmp(&b.size_bytes)).then(a.rel_path.cmp(&b.rel_path)));
             let (mut cands, mut rest, mut any_has_del) = (Vec::new(), Vec::new(), false);
             for f in files {
-                let has_del = live_dels.iter().any(|d| delete_applies_to_partition(&d.pvals, &pvals) && d.del_seq > f.data_seq);
+                let has_del = live_dels.iter().any(|d| {
+                    delete_applies_to_partition(d.spec_id, &d.pvals, data_spec_id, &pvals) && d.del_seq > f.data_seq
+                });
                 let eligible = f.size_bytes < cfg.small_file_threshold_bytes || has_del;
                 if eligible && cfg.max_input_files_per_partition.is_none_or(|cap| cands.len() < cap) {
                     any_has_del |= has_del; cands.push(f);
@@ -203,14 +217,16 @@ pub fn compact_iceberg_table(
             if cands.len() >= cfg.min_input_files || (any_has_del && !cands.is_empty()) {
                 input_files += cands.len();
                 for c in &cands { input_rows += c.record_count; bytes_before += c.size_bytes; }
-                planned_parts.push((pvals, cands)); uncompacted_data.extend(rest);
+                planned_parts.push((data_spec_id, pvals, cands)); uncompacted_data.extend(rest);
             } else { uncompacted_data.extend(cands); uncompacted_data.extend(rest); }
         }
 
         // Safe Equality-Delete drop rule: keep any delete at `del_seq` needed by ANY uncompacted data file with `data_seq < del_seq`!
         let (mut retained_dels, mut dropped_del_count) = (Vec::new(), 0usize);
         for d in &live_dels {
-            if uncompacted_data.iter().any(|u| delete_applies_to_partition(&d.pvals, &u.pvals) && u.data_seq < d.del_seq) {
+            if uncompacted_data.iter().any(|u| {
+                delete_applies_to_partition(d.spec_id, &d.pvals, u.spec_id, &u.pvals) && u.data_seq < d.del_seq
+            }) {
                 retained_dels.push(d.clone());
             } else { dropped_del_count += 1; }
         }
@@ -242,16 +258,19 @@ pub fn compact_iceberg_table(
         let mem_budget = if cfg.max_memory_bytes == 0 { 256 * 1024 * 1024 } else { cfg.max_memory_bytes };
         let flush_budget = cfg.target_file_size_bytes.min(mem_budget / 2).max(64 * 1024);
 
-        let mut new_data_entries: Vec<(ManifestEntryRecord, Vec<PartitionValue>)> = Vec::new();
+        let mut new_data_entries: Vec<(i32, ManifestEntryRecord, Vec<PartitionValue>)> = Vec::new();
         let mut uploaded_rels: Vec<String> = Vec::new();
         let (mut output_rows, mut bytes_after, mut hash_mix, mut out_idx) = (0u64, 0u64, next_v ^ (attempt as u64), 0u32);
 
         let build_res = (|| -> Result<_, LakehouseError> {
-            for (pvals, cands) in &planned_parts {
-                let pdir = format_partition_dir(pvals, &part_fields);
+            for (data_spec_id, pvals, cands) in &planned_parts {
+                let cur_pfields = spec_fields_map.get(data_spec_id).map(Vec::as_slice).unwrap_or(&part_fields);
+                let pdir = format_partition_dir(pvals, cur_pfields);
                 let (mut buffered, mut buf_bytes, mut del_mem_bytes) = (Vec::new(), 0u64, 0u64);
                 let mut by_eq: BTreeMap<Vec<i32>, EqDelEntry> = BTreeMap::new();
-                for d in live_dels.iter().filter(|d| delete_applies_to_partition(&d.pvals, pvals)) {
+                for d in live_dels.iter().filter(|d| {
+                    delete_applies_to_partition(d.spec_id, &d.pvals, *data_spec_id, pvals)
+                }) {
                     if delete_pruned_by_bounds(d, cands, &target_schema) { continue; }
                     stream_delete_file_into_map(backend.as_ref(), d, &target_schema, &mut by_eq, &mut del_mem_bytes, mem_budget)?;
                 }
@@ -281,7 +300,7 @@ pub fn compact_iceberg_table(
                             out_idx += 1; buf_bytes = 0; output_rows += nrows; bytes_after += nbytes;
                             hash_mix ^= ch.rotate_left(out_idx % 31);
                             uploaded_rels.push(rel);
-                            new_data_entries.push((ent, pvals.clone()));
+                            new_data_entries.push((*data_spec_id, ent, pvals.clone()));
                         }
                     }
                 }
@@ -294,7 +313,7 @@ pub fn compact_iceberg_table(
                     out_idx += 1; output_rows += nrows; bytes_after += nbytes;
                     hash_mix ^= ch.rotate_left(out_idx % 31);
                     uploaded_rels.push(rel);
-                    new_data_entries.push((ent, pvals.clone()));
+                    new_data_entries.push((*data_spec_id, ent, pvals.clone()));
                 }
             }
 
@@ -302,8 +321,9 @@ pub fn compact_iceberg_table(
                 backend.as_ref(),
                 CompactSnapshotInput {
                     cur_v, meta: &meta, active_schema_json: &active_schema_json, pspec: &pspec,
-                    part_fields: &part_fields, new_seq, ts_ms, hash_mix, input_files, output_rows,
-                    bytes_after, uncompacted_data, new_data_entries, retained_dels: &retained_dels,
+                    part_fields: &part_fields, spec_fields_map: &spec_fields_map, new_seq, ts_ms, hash_mix,
+                    input_files, output_rows, bytes_after, uncompacted_data, new_data_entries,
+                    retained_dels: &retained_dels,
                 },
                 &mut uploaded_rels,
             )
@@ -667,6 +687,140 @@ mod tests {
             matches!(err, LakehouseError::InvalidInput(ref m) if m.contains("position-delete")),
             "expected InvalidInput rejecting content=1 position deletes, got {err:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_applies_and_retains_evolved_spec_equality_deletes() {
+        use arrow_array::{Date32Array, StringViewArray};
+        use deltaring_connector::IcebergPartitionFieldSpec;
+        use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
+        use crate::lakehouse::avro_ocf::{encode_manifest_list, ManifestDataFile, ManifestListEntry};
+        use crate::lakehouse::iceberg_model::{IcebergSnapshot, IcebergSnapshotLogEntry};
+        use crate::lakehouse::iceberg_partition::encode_partitioned_manifest_file;
+
+        let dir = temp_dir("evolved_spec_compact");
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let pspec0 = vec![IcebergPartitionFieldSpec {
+            column: "region".into(), transform: "identity".into(), name: Some("region".into()),
+        }];
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "evo_cmp", pspec0).unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("region", DataType::Utf8View, false),
+            Field::new("dt", DataType::Date32, false),
+        ]));
+        // Two spec-0 files per partition so max_input_files_per_partition=1 leaves one uncompacted!
+        let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringViewArray::from(vec!["us", "us"])),
+            Arc::new(Date32Array::from(vec![20_000, 20_000])),
+        ]).unwrap();
+        let b2 = RecordBatch::try_new(Arc::clone(&schema), vec![
+            Arc::new(Int64Array::from(vec![10, 20])),
+            Arc::new(StringViewArray::from(vec!["us", "us"])),
+            Arc::new(Date32Array::from(vec![20_000, 20_000])),
+        ]).unwrap();
+        committer.commit_append_batches(1, 1_700_000_000_000, &[b1]).unwrap();
+        committer.commit_append_batches(2, 1_700_000_001_000, &[b2]).unwrap();
+
+        // Evolve to spec 1 ([region, day(dt)]) and add spec-1 equality delete deleting id IN (1, 10)
+        let (v_cur, mut meta, mut manifests) = load_latest_metadata_from_backend(fs_be.as_ref()).unwrap().unwrap();
+        let act_schema = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id).unwrap().clone();
+        let spec1 = IcebergPartitionSpec {
+            spec_id: 1,
+            fields: vec![
+                serde_json::json!({"source-id": 2, "field-id": 1000, "name": "region", "transform": "identity"}),
+                serde_json::json!({"source-id": 3, "field-id": 1001, "name": "dt_day", "transform": "day"}),
+            ],
+        };
+        meta.partition_specs.push(spec1.clone());
+        meta.default_spec_id = 1;
+        meta.last_partition_id = 1001;
+        let pfields1 = parse_partition_fields_from_spec(&act_schema, &spec1).unwrap();
+        let trimmed_loc = meta.location.trim_end_matches('/').to_string();
+
+        let del_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false)
+                .with_metadata(HashMap::from([(PARQUET_FIELD_ID_KEY.into(), "1".into())])),
+        ]));
+        let del_rb = RecordBatch::try_new(del_schema, vec![Arc::new(Int64Array::from(vec![1, 10]))]).unwrap();
+        let (del_bytes, _) = export_batches_to_parquet_with_metadata(&[del_rb], ParquetFloatEncoding::Plain, false).unwrap().unwrap();
+        fs_be.put("data/region=us/dt_day=2024-10-05/eq_del_s1.parquet", &del_bytes).unwrap();
+        let seq_del = meta.last_sequence_number + 1;
+        let snap_del = meta.current_snapshot_id.unwrap() + 100;
+        let del_entry = ManifestEntryRecord {
+            status: 1, snapshot_id: Some(snap_del), sequence_number: Some(seq_del), file_sequence_number: Some(seq_del),
+            data_file: ManifestDataFile {
+                content: 2, file_path: format!("{trimmed_loc}/data/region=us/dt_day=2024-10-05/eq_del_s1.parquet"),
+                file_format: "PARQUET".into(), record_count: 2, file_size_in_bytes: del_bytes.len() as i64,
+                column_sizes: None, value_counts: None, null_value_counts: None, nan_value_counts: None,
+                lower_bounds: None, upper_bounds: None, key_metadata: None, split_offsets: None,
+                equality_ids: Some(vec![1]), sort_order_id: Some(0),
+            },
+        };
+        let dmf = encode_partitioned_manifest_file(
+            &[(del_entry, vec![PartitionValue::String("us".into()), PartitionValue::Int(20_001)])],
+            &serde_json::to_string(&act_schema).unwrap(), act_schema.schema_id, 1, &pfields1, b"deletes",
+        );
+        fs_be.put("metadata/s1-del-m0.avro", &dmf).unwrap();
+        manifests.push(ManifestListEntry {
+            manifest_path: format!("{trimmed_loc}/metadata/s1-del-m0.avro"), manifest_length: dmf.len() as i64,
+            partition_spec_id: 1, content: 1, sequence_number: seq_del, min_sequence_number: seq_del,
+            added_snapshot_id: snap_del, added_files_count: 1, existing_files_count: 0, deleted_files_count: 0,
+            added_rows_count: 2, existing_rows_count: 0, deleted_rows_count: 0, partitions: None, key_metadata: None,
+        });
+        let ml_avro = encode_manifest_list(&manifests, snap_del, meta.current_snapshot_id, seq_del);
+        let ml_rel = format!("metadata/snap-{snap_del}-ml.avro");
+        fs_be.put(&ml_rel, &ml_avro).unwrap();
+        meta.last_sequence_number = seq_del;
+        meta.current_snapshot_id = Some(snap_del);
+        meta.snapshots.push(IcebergSnapshot {
+            snapshot_id: snap_del, parent_snapshot_id: meta.snapshots.last().map(|s| s.snapshot_id),
+            sequence_number: seq_del, timestamp_ms: 1_700_000_002_000,
+            manifest_list: format!("{trimmed_loc}/{ml_rel}"), schema_id: act_schema.schema_id,
+            summary: BTreeMap::from([("operation".into(), "delete".into())]),
+        });
+        meta.snapshot_log.push(IcebergSnapshotLogEntry { timestamp_ms: 1_700_000_002_000, snapshot_id: snap_del });
+        let v_next = v_cur + 1;
+        fs_be.put(&format!("metadata/v{v_next}.metadata.json"), &serde_json::to_vec_pretty(&meta).unwrap()).unwrap();
+        fs_be.put("metadata/version-hint.text", format!("{v_next}\n").as_bytes()).unwrap();
+
+        let read_all_ids = || -> Vec<i64> {
+            let tid = TableId::new("default", "evo_cmp");
+            let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+            let spec = src.table_spec(&tid).unwrap();
+            let mut cur = None;
+            let mut ids = Vec::new();
+            while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+                for item in src.read_split(&spec, &sp).unwrap() {
+                    let c = item.unwrap().payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().clone();
+                    ids.extend_from_slice(c.values());
+                }
+                cur = Some(nc);
+            }
+            ids.sort_unstable();
+            ids
+        };
+
+        // Pass 1: compact ONLY 1 of the 2 spec-0 files -> MUST apply spec-1 delete to compacted file
+        // AND retain spec-1 delete for the remaining uncompacted spec-0 file!
+        let r1 = compact_iceberg_table(&fs_be, "evo_cmp", &IcebergCompactionConfig {
+            min_input_files: 1, max_input_files_per_partition: Some(1),
+            committed_at_ms: Some(1_700_000_003_000), ..Default::default()
+        }).unwrap();
+        assert_eq!(r1.output_rows, 1, "id=1 in first spec-0 file must be deleted by spec-1 eq delete");
+        assert_eq!(r1.input_delete_files_retained, 1, "spec-1 eq delete must be retained for uncompacted spec-0 file");
+        assert_eq!(r1.input_delete_files_dropped, 0);
+        assert_eq!(read_all_ids(), vec![2, 20], "uncompacted spec-0 row id=10 must remain deleted");
+
+        // Pass 2: compact remaining spec-0 file -> applies spec-1 delete to id=10 and drops delete cleanly!
+        let r2 = compact_iceberg_table(&fs_be, "evo_cmp", &IcebergCompactionConfig {
+            min_input_files: 1, committed_at_ms: Some(1_700_000_004_000), ..Default::default()
+        }).unwrap();
+        assert_eq!(r2.input_delete_files_dropped, 1);
+        assert_eq!(r2.input_delete_files_retained, 0);
+        assert_eq!(read_all_ids(), vec![2, 20]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

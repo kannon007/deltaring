@@ -438,9 +438,13 @@ fn fast_snapshot_pg_stats_permission_denied_falls_back_without_aborting_open_tx(
         assert_eq!(read_query_sql(&mut s), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         send_cmd_ok(&mut s, "BEGIN", b'T');
 
+        assert_eq!(read_query_sql(&mut s), "SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "SAVEPOINT", b'T');
         let q_meta_tx = read_query_sql(&mut s);
         assert!(q_meta_tx.contains("pg_relation_size"));
         send_rows(&mut s, &[("sz", 20, -1), ("rt", 20, -1)], &[vec![Some(b"268435456"), Some(b"1000")]], b'T');
+        assert_eq!(read_query_sql(&mut s), "RELEASE SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "RELEASE", b'T');
 
         assert_eq!(read_query_sql(&mut s), "SAVEPOINT _dr_soft_probe");
         send_cmd_ok(&mut s, "SAVEPOINT", b'T');
@@ -479,8 +483,12 @@ fn fast_snapshot_pg_stats_permission_denied_falls_back_without_aborting_open_tx(
         // Case D (open tx where BOTH pg_stats AND MIN/MAX fail): outer tx stays 'T', 1 unbounded range!
         assert_eq!(read_query_sql(&mut s), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
         send_cmd_ok(&mut s, "BEGIN", b'T');
+        assert_eq!(read_query_sql(&mut s), "SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "SAVEPOINT", b'T');
         let _ = read_query_sql(&mut s);
         send_rows(&mut s, &[("sz", 20, -1), ("rt", 20, -1)], &[vec![Some(b"268435456"), Some(b"1000")]], b'T');
+        assert_eq!(read_query_sql(&mut s), "RELEASE SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "RELEASE", b'T');
         assert_eq!(read_query_sql(&mut s), "SAVEPOINT _dr_soft_probe");
         send_cmd_ok(&mut s, "SAVEPOINT", b'T');
         let _ = read_query_sql(&mut s);
@@ -493,6 +501,21 @@ fn fast_snapshot_pg_stats_permission_denied_falls_back_without_aborting_open_tx(
         send_cmd_ok(&mut s, "SAVEPOINT", b'T');
         let _ = read_query_sql(&mut s);
         send_pg_error(&mut s, "42501", "permission denied for table orders", b'E');
+        assert_eq!(read_query_sql(&mut s), "ROLLBACK TO SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "ROLLBACK", b'T');
+        assert_eq!(read_query_sql(&mut s), "RELEASE SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "RELEASE", b'T');
+        assert_eq!(read_query_sql(&mut s), "COMMIT");
+        send_cmd_ok(&mut s, "COMMIT", b'I');
+
+        // Case E (open tx where pg_relation_size itself returns 42501): SAVEPOINT rolls back cleanly!
+        assert_eq!(read_query_sql(&mut s), "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        send_cmd_ok(&mut s, "BEGIN", b'T');
+        assert_eq!(read_query_sql(&mut s), "SAVEPOINT _dr_soft_probe");
+        send_cmd_ok(&mut s, "SAVEPOINT", b'T');
+        let q_sz_err = read_query_sql(&mut s);
+        assert!(q_sz_err.contains("pg_relation_size"));
+        send_pg_error(&mut s, "42501", "permission denied for function pg_relation_size", b'E');
         assert_eq!(read_query_sql(&mut s), "ROLLBACK TO SAVEPOINT _dr_soft_probe");
         send_cmd_ok(&mut s, "ROLLBACK", b'T');
         assert_eq!(read_query_sql(&mut s), "RELEASE SAVEPOINT _dr_soft_probe");
@@ -552,6 +575,14 @@ fn fast_snapshot_pg_stats_permission_denied_falls_back_without_aborting_open_tx(
     client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").unwrap();
     let ranges_d = plan_pk_ranges_from_pg_stats(&mut client, &int_table, 64 * 1024 * 1024, 16).unwrap();
     assert_eq!(ranges_d.len(), 1);
+    assert_eq!(client.tx_status(), b'T');
+    client.execute("COMMIT").unwrap();
+    assert_eq!(client.tx_status(), b'I');
+
+    // Case E: pg_relation_size itself denied inside open tx -> savepoint rolls back, outer tx stays 'T'!
+    client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").unwrap();
+    let ranges_e = plan_pk_ranges_from_pg_stats(&mut client, &int_table, 64 * 1024 * 1024, 16).unwrap();
+    assert_eq!(ranges_e.len(), 1);
     assert_eq!(client.tx_status(), b'T');
     client.execute("COMMIT").unwrap();
     assert_eq!(client.tx_status(), b'I');

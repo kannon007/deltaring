@@ -317,9 +317,12 @@ impl TransactionalTableSink for ClickHouseSink {
         }
         let ipc_buf = self.ingester.ipc_buf();
         let (_, chunks) = self.prepared_chunks.as_ref().expect("checked");
-        let res: Result<(), LakehouseError> = if chunks.len() <= 1 {
-            if let Some(c) = chunks.first().filter(|c| !c.delivered.load(Ordering::Acquire)) {
-                send_chunk(&mut self.client, &p.txn_label, 0, c, ipc_buf)?;
+        let sequential = chunks.len() <= 1
+            || matches!(self.engine, ClickHouseEngine::CollapsingMergeTree { .. });
+        let res: Result<(), LakehouseError> = if sequential {
+            for (i, c) in chunks.iter().enumerate() {
+                if c.delivered.load(Ordering::Acquire) { continue; }
+                send_chunk(&mut self.client, &p.txn_label, i, c, ipc_buf)?;
                 c.delivered.store(true, Ordering::Release);
             }
             Ok(())
@@ -738,6 +741,103 @@ mod tests {
             rep_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: Some(&[true, true]) }).unwrap(),
             2,
             "all-true mask is a full-row upsert and must succeed"
+        );
+    }
+
+    #[test]
+    fn collapsing_mergetree_commits_multi_chunk_epochs_strictly_sequentially() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (inf_s, max_s, ord_s) = (Arc::clone(&in_flight), Arc::clone(&max_in_flight), Arc::clone(&order));
+
+        // Server accepts 3 concurrent connections via handler threads; chunk 0 sleeps 60ms before 200 OK.
+        // Parallel dispatch would overlap chunks (max_in_flight >= 2) and reorder responses;
+        // sequential CollapsingMergeTree dispatch MUST keep max_in_flight == 1 and strict index order!
+        let srv = thread::spawn(move || {
+            let mut handles = Vec::new();
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let (inf, maxf, ord) = (Arc::clone(&inf_s), Arc::clone(&max_s), Arc::clone(&ord_s));
+                handles.push(thread::spawn(move || {
+                    let cur = inf.fetch_add(1, Ordering::SeqCst) + 1;
+                    maxf.fetch_max(cur, Ordering::SeqCst);
+                    let mut raw = Vec::new();
+                    let mut hdr_end = None;
+                    let mut buf = [0u8; 4096];
+                    while hdr_end.is_none() {
+                        let n = stream.read(&mut buf).expect("read");
+                        raw.extend_from_slice(&buf[..n]);
+                        hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                    }
+                    let end = hdr_end.unwrap();
+                    let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                    let req_line = hdr.lines().next().unwrap_or("").to_string();
+                    let clen: usize = hdr.lines().find_map(|l| {
+                        l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                    }).unwrap_or(0);
+                    while raw.len() < end + clen {
+                        let n = stream.read(&mut buf).expect("body");
+                        raw.extend_from_slice(&buf[..n]);
+                    }
+                    let tok = req_line
+                        .split("insert_deduplication_token=")
+                        .nth(1)
+                        .and_then(|s| s.split(['&', ' ']).next())
+                        .unwrap_or("")
+                        .to_string();
+                    if tok == "cmt_ep" {
+                        thread::sleep(Duration::from_millis(60));
+                    } else if tok == "cmt_ep_s1" {
+                        thread::sleep(Duration::from_millis(30));
+                    }
+                    ord.lock().unwrap().push(tok);
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }));
+            }
+            for h in handles { h.join().unwrap(); }
+        });
+
+        let client = ClickHouseHttpClient::new(
+            ClickHouseClientConfig::new(vec![format!("http://{addr}")], "default"),
+        ).unwrap();
+        let mut sink = ClickHouseSink::new(
+            client,
+            TableId::new("analytics", "orders_collapse"),
+            vec!["id".into()],
+            ClickHouseEngine::CollapsingMergeTree { sign_column: "sign".into() },
+        );
+        sink.ingester = ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig {
+            target_batch_rows: 2,
+            target_batch_bytes: 1024 * 1024,
+            initial_ipc_buf_bytes: 2048,
+            max_retained_ipc_buf_bytes: 4096,
+        });
+        sink.begin_epoch("cmt_ep", 11, WriteMode::Upsert).unwrap();
+        for i in 0..3 {
+            let rb = make_batch(i * 2 + 1, 2);
+            sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
+        }
+        let tok = sink.prepare_epoch("cmt_ep", 11).unwrap();
+        assert_eq!(sink.prepared_chunks.as_ref().unwrap().1.len(), 3);
+
+        let receipt = sink.commit_epoch(&tok).unwrap();
+        assert_eq!(receipt.physical_rows_written, 6);
+        srv.join().unwrap();
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst), 1,
+            "CollapsingMergeTree multi-chunk commit MUST NOT upload chunks concurrently"
+        );
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["cmt_ep".to_string(), "cmt_ep_s1".to_string(), "cmt_ep_s2".to_string()],
+            "CollapsingMergeTree chunks must be committed strictly in index order"
         );
     }
 }

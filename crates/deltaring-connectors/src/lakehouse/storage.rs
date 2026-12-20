@@ -228,6 +228,17 @@ fn walk_local_dir(
         let path = ent.path();
         let meta = ent.metadata()?;
         if meta.is_dir() {
+            if !prefix.is_empty() {
+                let rel_dir = path
+                    .strip_prefix(root)
+                    .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let dir_slash = format!("{rel_dir}/");
+                if !dir_slash.starts_with(prefix) && !prefix.starts_with(&dir_slash) {
+                    continue;
+                }
+            }
             walk_local_dir(root, &path, prefix, out)?;
         } else if meta.is_file() {
             let rel = path
@@ -317,7 +328,7 @@ impl SyncObjectBackend for LocalFsBackend {
             if p.is_dir() { p } else { return Ok(Vec::new()); }
         } else {
             let p = self.root.join(&norm_prefix);
-            if p.is_dir() { p } else { p.parent().unwrap_or(&self.root).to_path_buf() }
+            p.parent().unwrap_or(&self.root).to_path_buf()
         };
         let mut out = Vec::new();
         walk_local_dir(&self.root, &start_dir, &norm_prefix, &mut out)?;
@@ -395,6 +406,37 @@ mod tests {
         be.put("data/part_01.parquet", b"p1").unwrap();
         let parts: Vec<String> = be.list_prefix("data/part_").unwrap().into_iter().map(|m| m.key).collect();
         assert_eq!(parts, vec!["data/part_01.parquet"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_prefix_without_trailing_slash_matches_s3_semantics_when_dir_exists() {
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_list_pfx_sib_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let be = LocalFsBackend::open_or_create(&dir).unwrap();
+        be.put("orders/a.parquet", b"a").unwrap();
+        be.put("orders_2026.parquet", b"s1").unwrap();
+        be.put("orders_archive/b.parquet", b"s2").unwrap();
+        be.put("other/c.parquet", b"other").unwrap();
+        be.put("sub/orders/x.parquet", b"x").unwrap();
+        be.put("sub/orders_2.parquet", b"x2").unwrap();
+        be.put("sub/orders_old/y.parquet", b"y").unwrap();
+        be.put("sub/other/z.parquet", b"z").unwrap();
+
+        let no_slash: Vec<String> = be.list_prefix("orders").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(no_slash, vec!["orders/a.parquet", "orders_2026.parquet", "orders_archive/b.parquet"]);
+
+        let with_slash: Vec<String> = be.list_prefix("orders/").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(with_slash, vec!["orders/a.parquet"]);
+
+        let nested_no_slash: Vec<String> = be.list_prefix("sub/orders").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(nested_no_slash, vec!["sub/orders/x.parquet", "sub/orders_2.parquet", "sub/orders_old/y.parquet"]);
+
+        let nested_slash: Vec<String> = be.list_prefix("sub/orders/").unwrap().into_iter().map(|m| m.key).collect();
+        assert_eq!(nested_slash, vec!["sub/orders/x.parquet"]);
         let _ = fs::remove_dir_all(&dir);
     }
 }

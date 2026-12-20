@@ -61,28 +61,33 @@ impl NatsJetStreamSource {
     ) -> Result<NatsJetStreamCdcStream, ConnectorError> {
         cfg.validate()?;
         let (codec, default_schema) = build_stream_codec(&cfg.format)?;
-        let resume_seq = match resume_cursor {
+        let (resume_seq, resume_sub_seq) = match resume_cursor {
             Some(c) if !c.raw_bytes().is_empty() || !c.meta_bytes().is_empty() => {
-                NatsJetStreamCursor::from_opaque(c, &cfg.stream)?.last_stream_seq
+                (NatsJetStreamCursor::from_opaque(c, &cfg.stream)?.last_stream_seq, c.sub_seq())
             }
-            _ => 0,
+            _ => (0, 0),
         };
         let start_seq = (resume_seq > 0).then(|| resume_seq.saturating_add(1));
         let mut js = JetStreamClient::connect(&NatsConnectOptions::from_source(cfg))?;
-        let _ = js.ensure_pull_consumer(&cfg.stream, &cfg.durable_consumer, &cfg.subject, cfg.ack_wait_ms, start_seq)?;
-        let init_wm = if resume_seq > 0 {
+        let cinfo = js.ensure_pull_consumer(&cfg.stream, &cfg.durable_consumer, &cfg.subject, cfg.ack_wait_ms, start_seq)?;
+        let mut init_wm = if resume_seq > 0 {
             resume_seq
         } else {
             js.stream_info(&cfg.stream).ok().map_or(0, |si| si.first_seq.saturating_sub(1))
         };
+        if cinfo.delivered_stream_seq > 0 {
+            init_wm = init_wm.min(cinfo.ack_floor_stream_seq);
+        }
+        let init_emitted_wm = resume_seq.max(init_wm);
+        let init_sub_seq = if resume_seq > 0 { resume_sub_seq } else { 0 };
         let default_tid = TableId::new(cfg.namespace.clone(), cfg.table.clone().unwrap_or_else(|| cfg.stream.clone()));
         let table_id = tables.first().map(|t| t.id.clone()).unwrap_or(default_tid);
         let table_schemas = tables.iter().map(|t| (t.id.clone(), Arc::clone(&t.schema))).collect();
         Ok(NatsJetStreamCdcStream {
             cfg: cfg.clone(), pipeline_id, table_id, js, codec, default_schema, table_schemas,
             poll_timeout: poll_timeout.max(Duration::from_millis(10)),
-            emitted_watermark: init_wm, committed_watermark: init_wm, max_committed_seq: init_wm,
-            same_wm_sub_seq: 0, seen_in_flight: BTreeSet::new(), seen_committed: BTreeSet::new(),
+            emitted_watermark: init_emitted_wm, committed_watermark: init_wm, max_committed_seq: init_wm,
+            same_wm_sub_seq: init_sub_seq, seen_in_flight: BTreeSet::new(), seen_committed: BTreeSet::new(),
             unacked: BTreeMap::new(), pending_commit_seqs: VecDeque::new(),
             pending_events: VecDeque::new(), next_xid: 1, next_epoch: 1,
         })
@@ -236,7 +241,14 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
         let slices: Vec<(&[u8], i64)> = fresh.iter().map(|m| (m.payload.as_slice(), m.timestamp_ms)).collect();
         let schema = self.table_schemas.get(&self.table_id).cloned().unwrap_or_else(|| Arc::clone(&self.default_schema));
         let ep = self.next_epoch;
-        let batch = self.codec.decode_batch(&slices, &schema, self.pipeline_id, 1, ep)?;
+        let batch = match self.codec.decode_batch(&slices, &schema, self.pipeline_id, 1, ep) {
+            Ok(b) => b,
+            Err(e) => {
+                let nak_replies: Vec<String> = fresh.iter().filter_map(|m| m.ack_reply.clone()).collect();
+                if !nak_replies.is_empty() { let _ = self.js.nak_batch(&nak_replies); }
+                return Err(e);
+            }
+        };
 
         let (mut max_ts, mut batch_max_seq, mut batch_seqs) = (0i64, 0u64, Vec::with_capacity(fresh.len()));
         for m in &fresh {
@@ -302,11 +314,25 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
             self.max_committed_seq = self.max_committed_seq.max(seq);
             if seq > self.committed_watermark { self.seen_committed.insert(seq); }
         }
-        let new_wm = match self.seen_in_flight.first().copied() {
+        while self.seen_committed.remove(&(self.committed_watermark.saturating_add(1))) {
+            self.committed_watermark = self.committed_watermark.saturating_add(1);
+        }
+        let mut new_wm = match self.seen_in_flight.first().copied() {
             Some(min_inf) => self.max_committed_seq.min(min_inf.saturating_sub(1)),
             None => self.max_committed_seq,
         };
-        if new_wm > self.committed_watermark { self.committed_watermark = new_wm; }
+        if new_wm > self.committed_watermark {
+            new_wm = match self.js.consumer_info(&self.cfg.stream, &self.cfg.durable_consumer) {
+                Ok(Some(info)) => new_wm.min(info.ack_floor_stream_seq),
+                _ => self.committed_watermark,
+            };
+        }
+        if new_wm > self.committed_watermark {
+            self.committed_watermark = new_wm;
+            while self.seen_committed.remove(&(self.committed_watermark.saturating_add(1))) {
+                self.committed_watermark = self.committed_watermark.saturating_add(1);
+            }
+        }
         let wm = self.committed_watermark;
         self.seen_committed.retain(|&s| s > wm);
         Ok(())
@@ -352,12 +378,13 @@ mod tests {
     }
 
     #[test]
-    fn cdc_decode_batch_error_does_not_poison_in_flight_or_drop_redelivery() {
+    fn cdc_decode_batch_error_sends_nak_and_pending_gap_never_drops_redelivery() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let stop = Arc::new(AtomicBool::new(false));
         let acks = Arc::new(AtomicUsize::new(0));
-        let (stop_bg, acks_bg) = (Arc::clone(&stop), Arc::clone(&acks));
+        let naks = Arc::new(AtomicUsize::new(0));
+        let (stop_bg, acks_bg, naks_bg) = (Arc::clone(&stop), Arc::clone(&acks), Arc::clone(&naks));
 
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
@@ -371,6 +398,17 @@ mod tests {
             let _ = s.write_all(b"INFO {\"server_id\":\"M\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"jetstream\":true}\r\n");
             let _ = s.flush();
             let mut subs = std::collections::HashMap::<u64, String>::new();
+            let mut pending = BTreeSet::<u64>::new();
+            let mut acked = BTreeSet::<u64>::new();
+            let mut delivered_max = 0u64;
+            // Pull 1 delivers [1, 2] (fails decode_batch -> client MUST send -NAK);
+            // Pull 2 delivers [3, 4] BEFORE [1, 2] redeliver (simulates ack_wait race);
+            // Pull 3 redelivers [1, 2] (MUST NOT be dropped or falsely +ACKed!).
+            let mut pulls: VecDeque<Vec<(u64, &[u8])>> = VecDeque::from(vec![
+                vec![(1, br#"{"id":1}"#.as_slice()), (2, br#"{"id":2}"#.as_slice())],
+                vec![(3, br#"{"id":3}"#.as_slice()), (4, br#"{"id":4}"#.as_slice())],
+                vec![(1, br#"{"id":1}"#.as_slice()), (2, br#"{"id":2}"#.as_slice())],
+            ]);
             let read_line = |io: &mut std::net::TcpStream| -> Option<String> {
                 let mut buf = Vec::new();
                 let mut b = [0u8; 1];
@@ -399,22 +437,44 @@ mod tests {
                     };
                     let mut body = vec![0u8; len + 2];
                     if s.read_exact(&mut body).is_err() { break; }
-                    if subj.starts_with("$JS.ACK.") { acks_bg.fetch_add(1, Ordering::Relaxed); continue; }
+                    let pl_bytes = &body[..len];
+                    if subj.starts_with("$JS.ACK.") {
+                        if pl_bytes == b"+ACK" {
+                            acks_bg.fetch_add(1, Ordering::Relaxed);
+                            if let Some(meta) = super::super::jetstream::parse_js_ack_reply(subj) {
+                                pending.remove(&meta.stream_seq);
+                                acked.insert(meta.stream_seq);
+                            }
+                        } else if pl_bytes == b"-NAK" {
+                            naks_bg.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
                     let Some(rep) = reply else { continue };
                     let Some(&sid) = subs.iter().find_map(|(k, v)| (v == rep).then_some(k)) else { continue };
                     if subj.starts_with("$JS.API.CONSUMER.MSG.NEXT.") {
-                        for (seq, pl) in [(7u64, br#"{"id":7}"#.as_slice()), (8u64, br#"{"id":8}"#.as_slice())] {
-                            let ack = format!("$JS.ACK.S.C.1.{seq}.{seq}.1700000000000000000.0");
-                            let head = format!("MSG s.v1 {sid} {ack} {}\r\n", pl.len());
-                            let _ = s.write_all(head.as_bytes()); let _ = s.write_all(pl); let _ = s.write_all(b"\r\n");
+                        if let Some(batch_msgs) = pulls.pop_front() {
+                            for (seq, pl) in batch_msgs {
+                                delivered_max = delivered_max.max(seq);
+                                if !acked.contains(&seq) { pending.insert(seq); }
+                                let ack = format!("$JS.ACK.S.C.1.{seq}.{seq}.1700000000000000000.0");
+                                let head = format!("MSG s.v1 {sid} {ack} {}\r\n", pl.len());
+                                let _ = s.write_all(head.as_bytes()); let _ = s.write_all(pl); let _ = s.write_all(b"\r\n");
+                            }
                         }
                         let hdr = "NATS/1.0 408 Request Timeout\r\n\r\n";
                         let _ = s.write_all(format!("HMSG {rep} {sid} {} {}\r\n{hdr}\r\n", hdr.len(), hdr.len()).as_bytes());
                     } else {
+                        let ack_floor = match pending.first().copied() {
+                            Some(min_p) => acked.range(..min_p).next_back().copied().unwrap_or(0),
+                            None => acked.last().copied().unwrap_or(0),
+                        };
                         let resp = if subj.starts_with("$JS.API.STREAM.INFO.") {
-                            r#"{"config":{"name":"S","subjects":["s.>"]},"state":{"messages":2,"first_seq":1,"last_seq":8}}"#
+                            r#"{"config":{"name":"S","subjects":["s.>"]},"state":{"messages":4,"first_seq":1,"last_seq":4}}"#.to_string()
                         } else {
-                            r#"{"stream_name":"S","name":"C","config":{"durable_name":"C","ack_policy":"explicit"}}"#
+                            format!(
+                                "{{\"stream_name\":\"S\",\"name\":\"C\",\"config\":{{\"durable_name\":\"C\",\"ack_policy\":\"explicit\"}},\"delivered\":{{\"stream_seq\":{delivered_max}}},\"ack_floor\":{{\"stream_seq\":{ack_floor}}}}}"
+                            )
                         };
                         let _ = s.write_all(format!("MSG {rep} {sid} {}\r\n{resp}\r\n", resp.len()).as_bytes());
                     }
@@ -433,20 +493,36 @@ mod tests {
         let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], None, Duration::from_millis(50)).unwrap();
         cdc.codec = Arc::new(FailOnceCodec { failed_once: AtomicBool::new(false), inner: JsonlCodec });
 
-        // First pull fails in decode_batch (SR 503): tracking maps MUST remain untouched!
+        // Pull 1 ([1, 2]) fails in decode_batch (SR 503): tracking maps untouched AND immediate -NAK sent!
         assert!(matches!(cdc.next_event(), Err(ConnectorError::Transport(_))));
         assert!(cdc.seen_in_flight.is_empty(), "decode_batch Err must NOT insert into seen_in_flight");
         assert!(cdc.unacked.is_empty(), "decode_batch Err must NOT insert into unacked");
         assert_eq!(acks.load(Ordering::Relaxed), 0);
 
-        // Redelivered seqs 7 & 8 MUST be decoded and emitted cleanly on retry!
+        // Pull 2 delivers [3, 4] while [1, 2] are still server-side ack_pending; committing [3, 4] MUST NOT
+        // jump committed_watermark to 4 (server ack_floor is still 0)!
         assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
-        let Some(CdcEvent::Data { batch, .. }) = cdc.next_event().unwrap() else { panic!("expected Data") };
-        let ids = batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-        assert_eq!((ids.value(0), ids.value(1)), (7, 8));
-        let Some(CdcEvent::Commit { cursor, .. }) = cdc.next_event().unwrap() else { panic!("expected Commit") };
-        cdc.ack_cursor(&cursor).unwrap();
-        assert_eq!(cdc.acked_seq(), 8);
+        let Some(CdcEvent::Data { batch: b34, .. }) = cdc.next_event().unwrap() else { panic!("expected Data 3,4") };
+        let ids34 = b34.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!((ids34.value(0), ids34.value(1)), (3, 4));
+        let Some(CdcEvent::Commit { cursor: cur34, .. }) = cdc.next_event().unwrap() else { panic!("expected Commit 3,4") };
+        cdc.ack_cursor(&cur34).unwrap();
+        assert_eq!(naks.load(Ordering::Relaxed), 2, "decode_batch error MUST immediately -NAK both messages");
+        assert_eq!(acks.load(Ordering::Relaxed), 2, "only seqs 3 & 4 should be +ACKed");
+        assert_eq!(cdc.acked_seq(), 0, "committed_watermark MUST stay bounded by server ack_floor=0 while [1,2] are pending");
+        assert_eq!(cdc.seen_committed_len(), 2);
+
+        // Pull 3 redelivers [1, 2]: MUST be decoded & emitted (NEVER dropped or falsely +ACKed!).
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        let Some(CdcEvent::Data { batch: b12, .. }) = cdc.next_event().unwrap() else { panic!("expected Data 1,2") };
+        let ids12 = b12.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!((ids12.value(0), ids12.value(1)), (1, 2));
+        let Some(CdcEvent::Commit { cursor: cur12, .. }) = cdc.next_event().unwrap() else { panic!("expected Commit 1,2") };
+        cdc.ack_cursor(&cur12).unwrap();
+        assert_eq!(cdc.acked_seq(), 4, "committed_watermark advances contiguously to 4 once [1,2] commit");
+        assert_eq!(cdc.seen_committed_len(), 0, "seen_committed pruned cleanly");
+        cdc.js.ping().unwrap();
+        assert_eq!(acks.load(Ordering::Relaxed), 4);
 
         stop.store(true, Ordering::Relaxed);
         drop(cdc);

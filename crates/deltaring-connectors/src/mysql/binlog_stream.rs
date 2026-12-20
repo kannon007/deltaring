@@ -325,6 +325,13 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                 }
                 Err(MysqlError::Io(ref msg)) if is_timeout_io_error(msg) => {
                     if self.client.is_closed() {
+                        if self.max_failover_attempts > 0 && self.use_gtid {
+                            self.attempt_failover_reconnect()?;
+                            if let Some(abort_ev) = self.decoder.pop_queued_event() {
+                                return Ok(Some(abort_ev));
+                            }
+                            continue;
+                        }
                         self.dump_active = false;
                         self.decoder.on_transport_disconnect();
                         return Ok(self.decoder.pop_queued_event());
@@ -623,5 +630,135 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2);
         drop(stream);
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn mid_packet_read_timeout_triggers_gtid_ha_failover_rotation() {
+        let mk_query_body = |q: &str| -> Vec<u8> {
+            let mut b = vec![0u8; 13];
+            b.push(0);
+            b.extend_from_slice(q.as_bytes());
+            b
+        };
+        let do_handshake = |s: &mut TcpStream| {
+            let mut hs = vec![10u8];
+            hs.extend_from_slice(b"8.0.36-mock\0");
+            hs.extend_from_slice(&1u32.to_le_bytes());
+            hs.extend_from_slice(b"12345678\0");
+            hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+            hs.push(45);
+            hs.extend_from_slice(&0x0002u16.to_le_bytes());
+            hs.extend_from_slice(&0x0008u16.to_le_bytes());
+            hs.push(21);
+            hs.extend_from_slice(&[0u8; 10]);
+            hs.extend_from_slice(b"123456789012\0");
+            hs.extend_from_slice(b"mysql_native_password\0");
+            write_pkt(s, 0, &hs);
+            let (cseq, _) = read_pkt(s);
+            write_pkt(s, cseq.wrapping_add(1), &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+        };
+
+        let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let standby_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let standby_port = standby_listener.local_addr().unwrap().port();
+
+        let primary_accepts = Arc::new(AtomicUsize::new(0));
+        let standby_accepts = Arc::new(AtomicUsize::new(0));
+        let pa = Arc::clone(&primary_accepts);
+        let sa = Arc::clone(&standby_accepts);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+
+        let primary_srv = thread::spawn(move || {
+            let (mut s1, _) = primary_listener.accept().unwrap();
+            pa.fetch_add(1, Ordering::SeqCst);
+            let _ = handshake_and_accept_queries(&mut s1);
+            // Send BEGIN, then stall mid-header (2 partial header bytes) past io_timeout!
+            write_pkt(&mut s1, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+            s1.write_all(&[0x12, 0x00]).unwrap();
+            s1.flush().unwrap();
+            let _ = done_rx.recv();
+        });
+
+        let standby_srv = thread::spawn(move || {
+            // Connection 1: main failover connection (reconnect_to + negotiate_checksum_and_start_dump)
+            let (mut s_main, _) = standby_listener.accept().unwrap();
+            sa.fetch_add(1, Ordering::SeqCst);
+            let h_main = thread::spawn(move || {
+                do_handshake(&mut s_main);
+                loop {
+                    let (_seq, pkt) = read_pkt(&mut s_main);
+                    if pkt[0] == 0x03 {
+                        write_pkt(&mut s_main, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                    } else if pkt[0] == 0x12 || pkt[0] == 0x1E {
+                        break;
+                    }
+                }
+                write_pkt(&mut s_main, 1, &wrap_binlog_ev(2, 120, &mk_query_body("BEGIN")));
+                write_pkt(&mut s_main, 2, &wrap_binlog_ev(16, 180, &555u64.to_le_bytes()));
+                let mut drain = [0u8; 1];
+                let _ = s_main.read(&mut drain);
+            });
+            // Connection 2: sibling metadata connection (open_sibling)
+            let (mut s_sib, _) = standby_listener.accept().unwrap();
+            do_handshake(&mut s_sib);
+            let mut hdr = [0u8; 4];
+            while s_sib.read_exact(&mut hdr).is_ok() {
+                let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+                let mut buf = vec![0u8; len];
+                if len > 0 && s_sib.read_exact(&mut buf).is_err() { break; }
+                if buf.first() == Some(&0x03) {
+                    write_pkt(&mut s_sib, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                } else {
+                    break;
+                }
+            }
+            h_main.join().unwrap();
+        });
+
+        let mut cfg = MysqlClientConfig::new("127.0.0.1", primary_port, "root", None);
+        cfg.io_timeout = Duration::from_millis(60);
+        let client = MysqlWireClient::connect(&cfg).unwrap();
+        let mut stream = MysqlBinlogStream::new(
+            client,
+            104,
+            MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None },
+        )
+        .with_edge_options(
+            vec![format!("127.0.0.1:{standby_port}")],
+            true,
+            Vec::new(),
+            2,
+            Duration::from_millis(20),
+        );
+
+        let ev1 = stream.next_event().unwrap().expect("Begin from primary");
+        let CdcEvent::Begin { xid: primary_xid, .. } = ev1 else { panic!("expected Begin, got {ev1:?}"); };
+        assert_eq!(stream.active_endpoint(), ("127.0.0.1", primary_port));
+
+        // Mid-packet timeout MUST rotate to standby via attempt_failover_reconnect() AND emit Abort!
+        let ev_abort = stream.next_event().unwrap();
+        assert!(
+            matches!(ev_abort, Some(CdcEvent::Abort { xid }) if xid == primary_xid),
+            "expected Abort for interrupted primary txn, got {ev_abort:?}"
+        );
+        assert_eq!(
+            stream.active_endpoint(),
+            ("127.0.0.1", standby_port),
+            "mid-packet timeout must fail over to standby replica"
+        );
+        assert_eq!(standby_accepts.load(Ordering::SeqCst), 1);
+        assert_eq!(primary_accepts.load(Ordering::SeqCst), 1, "must NOT reconnect to stalled primary");
+
+        let ev_beg2 = stream.next_event().unwrap().expect("Begin from standby");
+        let CdcEvent::Begin { xid: standby_xid, .. } = ev_beg2 else { panic!("expected Begin, got {ev_beg2:?}"); };
+        assert_ne!(standby_xid, primary_xid);
+        let ev_com2 = stream.next_event().unwrap();
+        assert!(matches!(ev_com2, Some(CdcEvent::Commit { xid, .. }) if xid == standby_xid));
+
+        let _ = done_tx.send(());
+        drop(stream);
+        standby_srv.join().unwrap();
+        primary_srv.join().unwrap();
     }
 }

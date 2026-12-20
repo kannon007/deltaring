@@ -885,7 +885,7 @@ fn r1_p0_5b_routed_join_2pc_w1_failure_sets_window1_abort_and_aborts_orphan() {
 #[test]
 fn r1_p0_5c_routed_join_persist_quarantine_and_unregister_table_drain() {
     // 1. Quarantine durability on routed source table.
-    let Routed2PcFixture { mut driver, left, joined, sink_st, .. } = setup_routed_2pc_driver(1);
+    let Routed2PcFixture { mut driver, left, right, joined: _, sink_st, .. } = setup_routed_2pc_driver(1);
     sink_st.lock().unwrap().fail_next_prepares = 5;
     let evs = Arc::new(Mutex::new(VecDeque::from(vec![CdcEvent::Data {
         xid: None, table: left.clone(), cursor: OpaqueCursor::from_u64(10),
@@ -896,8 +896,12 @@ fn r1_p0_5c_routed_join_persist_quarantine_and_unregister_table_drain() {
     let rep2 = driver.step_cdc_round(&mut cdc, 16).unwrap();
     assert_eq!(rep2.newly_quarantined, vec![left.clone()]);
     assert!(
-        matches!(driver.checkpoint().state.table_progress.get(&joined.canonical_key()).map(|p| &p.phase), Some(SyncPhase::Quarantined { .. })),
-        "routed table quarantine must persist to sync_manifest"
+        matches!(driver.checkpoint().state.table_progress.get(&left.canonical_key()).map(|p| &p.phase), Some(SyncPhase::Quarantined { .. })),
+        "routed table quarantine must persist under independent source-leg key in sync_manifest"
+    );
+    assert!(
+        !driver.checkpoint().state.table_progress.contains_key(&right.canonical_key()),
+        "sibling join leg progress must stay independent of quarantined leg"
     );
 
     // 2. unregister_table drains queued routed segments and cleans up routed_sinks when last source leaves.

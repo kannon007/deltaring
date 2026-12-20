@@ -138,7 +138,7 @@ pub struct IcebergRestSink {
     committed_at_ms: i64,
     staged: Vec<RecordBatch>,
     prepared: Option<PreparedRestEpoch>,
-    last_ambiguous_parent: Option<(u64, Option<i64>)>,
+    last_ambiguous_attempt: Option<(u64, Option<i64>, Vec<String>)>,
     last_conflict_retries: usize,
 }
 
@@ -156,7 +156,7 @@ impl IcebergRestSink {
         Self {
             client, backend, vended_backend: None, vended_opts, table_id, pk_columns,
             partition_specs, committed_at_ms: 0, staged: Vec::new(), prepared: None,
-            last_ambiguous_parent: None, last_conflict_retries: 0,
+            last_ambiguous_attempt: None, last_conflict_retries: 0,
         }
     }
 
@@ -296,7 +296,7 @@ impl TransactionalTableSink for IcebergRestSink {
     fn table_id(&self) -> &TableId { &self.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
     fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
-        self.staged.clear(); self.prepared = None; self.last_ambiguous_parent = None; Ok(())
+        self.staged.clear(); self.prepared = None; self.last_ambiguous_attempt = None; Ok(())
     }
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
         match op {
@@ -330,7 +330,7 @@ impl TransactionalTableSink for IcebergRestSink {
                     },
                 );
                 self.last_conflict_retries = retries;
-                self.last_ambiguous_parent = ambig_parent.map(|ps| (p.epoch_id, ps));
+                self.last_ambiguous_attempt = ambig_parent.map(|ps| (p.epoch_id, ps, st.written.written_rels));
                 let (ver, rows, dup) = res?;
                 Ok(SinkReceipt { sink_kind: "iceberg-rest", epoch_or_version: ver, physical_rows_written: rows, skipped_duplicate: dup })
             }
@@ -348,34 +348,39 @@ impl TransactionalTableSink for IcebergRestSink {
                 for rel in &local_rels { let _ = be.delete(rel); }
             }
         }
-        let mut token_rels = Vec::new();
-        let (mut epoch_id, mut expected_parent) = (None, None);
-        if let Some(tok) = token {
-            if let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) {
-                epoch_id = Some(p.epoch_id);
-                expected_parent = match self.last_ambiguous_parent {
-                    Some((ep, ps)) if ep == p.epoch_id => Some(ps),
-                    _ if p.has_base_snapshot => Some(p.base_snapshot_id),
-                    _ => None,
-                };
-                for r in p.staged_rels {
-                    if !local_rels.contains(&r) && !token_rels.contains(&r) { token_rels.push(r); }
-                }
-            }
+        let Some(tok) = token else { return Ok(()); };
+        let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) else { return Ok(()); };
+        let Some((ep, expected_parent, ambig_rels)) = self.last_ambiguous_attempt.take() else {
+            return Ok(());
+        };
+        if ep != p.epoch_id {
+            self.last_ambiguous_attempt = Some((ep, expected_parent, ambig_rels));
+            return Ok(());
         }
-        if token_rels.is_empty() { return Ok(()); }
-        let safe_to_delete = match self.client.load_table(&self.table_id.namespace, &self.table_id.name) {
+        let mut del_rels = Vec::new();
+        for r in ambig_rels.iter().chain(p.staged_rels.iter()) {
+            if !local_rels.contains(r) && !del_rels.contains(r) { del_rels.push(r.clone()); }
+        }
+        if del_rels.is_empty() { return Ok(()); }
+        match self.client.load_table(&self.table_id.namespace, &self.table_id.name) {
             Ok(Some(loaded)) => {
                 let _ = self.refresh_backend(&loaded);
-                !epoch_id.is_some_and(|ep| has_epoch_snapshot(&loaded.metadata, ep))
-                    && expected_parent.is_some_and(|ps| loaded.metadata.current_snapshot_id != ps)
+                if has_epoch_snapshot(&loaded.metadata, ep) { return Ok(()); }
+                if loaded.metadata.current_snapshot_id != expected_parent {
+                    if let Some(ref be) = self.backend {
+                        for rel in &del_rels { let _ = be.delete(rel); }
+                    }
+                } else {
+                    self.last_ambiguous_attempt = Some((ep, expected_parent, ambig_rels));
+                }
             }
-            Ok(None) => true,
-            Err(_) => false,
-        };
-        if safe_to_delete {
-            if let Some(ref be) = self.backend {
-                for rel in &token_rels { let _ = be.delete(rel); }
+            Ok(None) => {
+                if let Some(ref be) = self.backend {
+                    for rel in &del_rels { let _ = be.delete(rel); }
+                }
+            }
+            Err(_) => {
+                self.last_ambiguous_attempt = Some((ep, expected_parent, ambig_rels));
             }
         }
         Ok(())

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_core::{normalize_schema_to_views, DeltaBatch};
-use deltaring_state::{FjallStateStore, StateStore};
+use deltaring_state::{FjallStateStore, ScopedTempDir, StateStore};
 use serde::Serialize;
 
 use crate::fingerprint::{FingerprintMode, VNodeFingerprintTracker, MAX_FINGERPRINT_BUCKETS};
@@ -123,6 +123,15 @@ pub(crate) fn scan_table_buckets_and_checksums<S>(
 where
     S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
 {
+    if transform
+        .as_deref()
+        .is_some_and(|tr| tr.is_stateful() || tr.has_persistent_checkpoint())
+    {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "live reconciliation scan on '{}' is rejected for stateful/checkpoint-backed transforms; use --mode checkpoint with persisted fingerprints",
+            table.qualified_name()
+        )));
+    }
     let native_spec = reader.table_spec(table)?;
     let mut tracker = VNodeFingerprintTracker::with_bucket_count(
         &canonical_spec.schema,
@@ -220,19 +229,18 @@ pub fn run_job_reconcile(
     let transform_target = validate_matched_tables(spec, &matched)?;
     let limiter = TokenBucketLimiter::new(spec.limits.max_rows_per_sec, spec.limits.max_bytes_per_sec);
 
+    let _tx_ro_dir = ScopedTempDir::new("reconcile_tx_ro");
+    let mut tx_ro_spec = spec.clone();
+    tx_ro_spec.state.checkpoint_dir = _tx_ro_dir.path().to_path_buf();
+    tx_ro_spec.state.checkpoint_mirror = None;
     let mut table_reports = Vec::with_capacity(matched.len());
     for (idx, tspec) in matched.iter().enumerate() {
         let target_tbl = spec.sink.target_table_for(&tspec.id);
         let tbl_key = target_tbl.canonical_key();
-        let ord = ckpt_opt
-            .as_ref()
-            .and_then(|c| c.state.table_ordinals.get(&tbl_key).copied())
-            .unwrap_or((idx + 1) as u32);
+        let ord = ckpt_opt.as_ref().and_then(|c| c.state.table_ordinals.get(&tbl_key).copied()).unwrap_or((idx + 1) as u32);
         let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
-            host.build_table_transform(spec, tspec, ord)?
-        } else {
-            None
-        };
+            host.build_table_transform(&tx_ro_spec, tspec, ord)?
+        } else { None };
         if opts.repair {
             enforce_job_new_column_guard_with_store(
                 spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt_store, pipeline_id, transform.as_mut(),
@@ -298,6 +306,12 @@ pub fn run_job_reconcile(
         let mut repair_summary = None;
 
         if opts.repair && !drifted.is_empty() {
+            if transform.as_deref().is_some_and(|tr| tr.is_stateful() || tr.has_persistent_checkpoint()) {
+                return Err(ConnectorError::PreflightRejected(format!(
+                    "single-VNode hot repair on '{}' is not supported for stateful/checkpoint-backed transforms",
+                    tspec.id.qualified_name()
+                )));
+            }
             if eff_spec.pk_columns.is_empty() {
                 return Err(ConnectorError::PreflightRejected(format!(
                     "single-VNode hot repair on '{}' requires primary key columns",
@@ -347,25 +361,14 @@ pub fn run_job_reconcile(
     })
 }
 
-fn compute_checksum_diffs(
-    src: &BTreeMap<String, i128>,
-    dst: &BTreeMap<String, i128>,
-) -> Vec<ColumnChecksumDiff> {
+fn compute_checksum_diffs(src: &BTreeMap<String, i128>, dst: &BTreeMap<String, i128>) -> Vec<ColumnChecksumDiff> {
     let mut keys: Vec<String> = src.keys().chain(dst.keys()).cloned().collect();
     keys.sort();
     keys.dedup();
-    keys.into_iter()
-        .map(|col| {
-            let s = src.get(&col).copied().unwrap_or(0);
-            let d = dst.get(&col).copied().unwrap_or(0);
-            ColumnChecksumDiff {
-                column: col,
-                source_scaled_1e6: s,
-                sink_scaled_1e6: d,
-                diff_scaled_1e6: s.wrapping_sub(d),
-            }
-        })
-        .collect()
+    keys.into_iter().map(|col| {
+        let (s, d) = (src.get(&col).copied().unwrap_or(0), dst.get(&col).copied().unwrap_or(0));
+        ColumnChecksumDiff { column: col, source_scaled_1e6: s, sink_scaled_1e6: d, diff_scaled_1e6: s.wrapping_sub(d) }
+    }).collect()
 }
 
 /// Renders a [`ReconcileReport`] as an auditable CSV reconciliation sheet.
@@ -377,13 +380,8 @@ pub fn render_reconcile_csv(report: &ReconcileReport) -> String {
         let status = if t.matched { "MATCHED" } else { "DRIFTED" };
         let sr = t.source_rows.map_or_else(|| "checkpoint".into(), |v| v.to_string());
         let drifted_str = t.drifted_vnodes.iter().map(u16::to_string).collect::<Vec<_>>().join(";");
-        let csum_str = t
-            .column_checksums
-            .iter()
-            .filter(|c| c.diff_scaled_1e6 != 0)
-            .map(|c| format!("{}={}", c.column, c.diff_scaled_1e6))
-            .collect::<Vec<_>>()
-            .join(";");
+        let csum_str = t.column_checksums.iter().filter(|c| c.diff_scaled_1e6 != 0)
+            .map(|c| format!("{}={}", c.column, c.diff_scaled_1e6)).collect::<Vec<_>>().join(";");
         let (up, del) = t.repair.as_ref().map_or((0, 0), |r| (r.upserts_applied, r.deletes_applied));
         out.push_str(&format!(
             "\"{}\",\"{}\",{},{},{},{},{},{},\"{}\",\"{}\",{},{}\n",

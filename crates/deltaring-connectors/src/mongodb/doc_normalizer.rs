@@ -493,4 +493,64 @@ mod tests {
         let poly_s = infer_mongo_arrow_schema(&poly_docs, MongoSchemaMode::default());
         assert!(poly_s.column_with_name("ref").is_none(), "$oid vs plain String must route to _overflow_json");
     }
+
+    #[test]
+    fn decimal_var_routes_plain_strings_and_non_string_wrappers_to_overflow_or_dlq() {
+        use crate::mongodb::bulk_write::MongoBulkOp;
+        use arrow_array::Array;
+
+        // Sampled schema infers `price` as LogicalType::DecimalVar
+        let sample = vec![r#"{"_id":"1","price":{"$numberDecimal":"19.99"}}"#.to_string()];
+        let schema_ov = infer_mongo_arrow_schema(&sample, MongoSchemaMode::default());
+        assert_eq!(
+            extract_logical_type(schema_ov.field_with_name("price").unwrap()),
+            Some(LogicalType::DecimalVar)
+        );
+
+        let docs = vec![
+            r#"{"_id":"1","price":{"$numberDecimal":"19.99"}}"#.to_string(),
+            r#"{"_id":"2","price":42}"#.to_string(),
+            r#"{"_id":"3","price":"TBD"}"#.to_string(),
+            r#"{"_id":"4","price":"12.50"}"#.to_string(),
+            r#"{"_id":"5","price":{"$numberDecimal":123}}"#.to_string(),
+            r#"{"_id":"6","price":{"$numberLong":99}}"#.to_string(),
+        ];
+
+        // 1) ControlledFlatten (with _overflow_json): invalid/plain-string values route to _overflow_json, 0 DLQ
+        let qb_ov = decode_mongo_docs_to_batch(&schema_ov, &docs, None, 1).unwrap();
+        assert_eq!(qb_ov.dlq_count(), 0);
+        let price = qb_ov.payload.column_by_name("price").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        let ov = qb_ov.payload.column_by_name(OVERFLOW_JSON_COLUMN).unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(price.value(0), "19.99");
+        assert_eq!(price.value(1), "42");
+        assert!(ov.is_null(0) && ov.is_null(1));
+        for r in 2..6 {
+            assert!(price.is_null(r), "row {r} must be NULL in DecimalVar column");
+            assert!(!ov.is_null(r), "row {r} must spill into _overflow_json");
+        }
+        assert_eq!(serde_json::from_str::<Value>(ov.value(2)).unwrap(), serde_json::json!({"price": "TBD"}));
+        assert_eq!(serde_json::from_str::<Value>(ov.value(3)).unwrap(), serde_json::json!({"price": "12.50"}));
+        assert_eq!(serde_json::from_str::<Value>(ov.value(4)).unwrap(), serde_json::json!({"price": {"$numberDecimal": 123}}));
+        assert_eq!(serde_json::from_str::<Value>(ov.value(5)).unwrap(), serde_json::json!({"price": {"$numberLong": 99}}));
+
+        // Sink bulk_write roundtrip preserves exact BSON types without emitting {"$numberDecimal": "TBD"}!
+        let ops = batch_to_mongo_bulk_ops_multi(&qb_ov.payload, &["_id".into()], false, None).unwrap();
+        let MongoBulkOp::ReplaceOne { doc: d0, .. } = &ops[0] else { panic!("ReplaceOne") };
+        let MongoBulkOp::ReplaceOne { doc: d2, .. } = &ops[2] else { panic!("ReplaceOne") };
+        let MongoBulkOp::ReplaceOne { doc: d3, .. } = &ops[3] else { panic!("ReplaceOne") };
+        assert_eq!(d0["price"], serde_json::json!({"$numberDecimal": "19.99"}));
+        assert_eq!(d2["price"], serde_json::json!("TBD"));
+        assert_eq!(d3["price"], serde_json::json!("12.50"));
+
+        // 2) Strict schema (NO _overflow_json): rows 2..6 isolate cleanly into 1-bit dlq_mask!
+        let strict = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, false),
+            with_logical_type(Field::new("price", DataType::Utf8View, true), LogicalType::DecimalVar),
+        ]));
+        let qb_strict = decode_mongo_docs_to_batch(&strict, &docs, None, 1).unwrap();
+        assert_eq!(qb_strict.dlq_count(), 4);
+        assert!(qb_strict.is_row_valid(0) && qb_strict.is_row_valid(1));
+        assert!(!qb_strict.is_row_valid(2) && !qb_strict.is_row_valid(3));
+        assert!(!qb_strict.is_row_valid(4) && !qb_strict.is_row_valid(5));
+    }
 }

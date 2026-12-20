@@ -59,6 +59,7 @@ impl PgQueryClient {
         };
         client.send_startup(cfg)?;
         client.finish_startup(cfg)?;
+        client.apply_session_gucs()?;
         Ok(client)
     }
 
@@ -255,29 +256,26 @@ impl PgQueryClient {
 
     fn send_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
         let packet = build_pg_startup_packet(
-            &[
-                ("user", cfg.user.as_str()), ("database", cfg.database.as_str()),
-                ("client_encoding", "UTF8"), ("DateStyle", "ISO, MDY"),
-                ("TimeZone", "UTC"), ("bytea_output", "hex"), ("standard_conforming_strings", "on"),
-            ],
+            &[("user", cfg.user.as_str()), ("database", cfg.database.as_str()), ("client_encoding", "UTF8")],
             cfg.startup_options.as_deref(),
         )?;
         self.write_all_flushed(&packet)
     }
 
-    fn finish_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
-        let outcome = run_pg_startup_auth(&mut self.stream, cfg)
-            .inspect_err(|_| { self.closed = true; })?;
-        self.tx_status = outcome.tx_status;
-        self.capabilities = outcome.capabilities;
-        Ok(())
+    fn apply_session_gucs(&mut self) -> Result<(), PgWalError> {
+        self.execute(
+            "SET DateStyle = 'ISO, MDY'; SET TimeZone = 'UTC'; SET bytea_output = 'hex'; SET standard_conforming_strings = 'on'",
+        )
     }
 
-    fn send_cstr_frame(&mut self, tag: u8, text: &str) -> Result<(), PgWalError> {
+    pub(crate) fn send_cstr_frame(&mut self, tag: u8, text: &str) -> Result<(), PgWalError> {
         let mut payload = Vec::with_capacity(text.len() + 1);
         payload.extend_from_slice(text.as_bytes()); payload.push(0);
         self.send_frontend_frame(tag, &payload)
     }
+
+    #[inline] pub(crate) fn set_tx_status(&mut self, tx: u8) { self.tx_status = tx; }
+    #[inline] pub(crate) fn mark_closed(&mut self) { self.closed = true; }
 
     fn send_frontend_frame(&mut self, tag: u8, payload: &[u8]) -> Result<(), PgWalError> {
         let len = i32::try_from(payload.len() + 4).map_err(|_| proto("frontend frame too large"))?;
@@ -300,7 +298,14 @@ impl PgQueryClient {
         Ok((tag, body))
     }
 
-    fn read_backend_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<u8, PgWalError> {
+    pub(crate) fn finish_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
+        let outcome = run_pg_startup_auth(&mut self.stream, cfg).inspect_err(|_| { self.closed = true; })?;
+        self.tx_status = outcome.tx_status;
+        self.capabilities = outcome.capabilities;
+        Ok(())
+    }
+
+    pub(crate) fn read_backend_frame_into(&mut self, buf: &mut Vec<u8>) -> Result<u8, PgWalError> {
         let mut hdr = [0u8; 5];
         if let Err(e) = self.stream.read_exact(&mut hdr) {
             self.closed = true;
@@ -459,9 +464,8 @@ mod tests {
             let kv: Vec<(&str, &str)> = params.as_chunks::<2>().0.iter().map(|c| (c[0], c[1])).collect();
             assert!(!kv.iter().any(|(k, _)| *k == "replication"));
             assert!(kv.contains(&("client_encoding", "UTF8")));
-            assert!(kv.contains(&("DateStyle", "ISO, MDY")));
-            assert!(kv.contains(&("TimeZone", "UTC")));
-            assert!(kv.contains(&("bytea_output", "hex")));
+            assert!(!kv.iter().any(|(k, _)| matches!(*k, "DateStyle" | "TimeZone" | "bytea_output" | "standard_conforming_strings")),
+                "PgBouncer/Supavisor reject non-standard startup GUCs: {kv:?}");
 
             write_frame(&mut s, b'R', &3i32.to_be_bytes());
             let (tag, pbody) = read_frontend_frame(&mut s);
@@ -470,6 +474,16 @@ mod tests {
             write_frame(&mut s, b'R', &0i32.to_be_bytes());
             write_frame(&mut s, b'S', b"server_version\x0016.2\0");
             write_frame(&mut s, b'K', &[0; 8]);
+            write_frame(&mut s, b'Z', b"I");
+
+            // Post-startup session GUCs sent via Simple Query (PgBouncer/Supavisor-compatible)
+            let (guc_tag, guc_body) = read_frontend_frame(&mut s);
+            assert_eq!(guc_tag, b'Q');
+            let guc_sql = std::str::from_utf8(&guc_body[..guc_body.len() - 1]).unwrap();
+            assert!(guc_sql.contains("SET DateStyle = 'ISO, MDY'"));
+            assert!(guc_sql.contains("SET TimeZone = 'UTC'"));
+            assert!(guc_sql.contains("SET bytea_output = 'hex'"));
+            write_frame(&mut s, b'C', b"SET\0");
             write_frame(&mut s, b'Z', b"I");
 
             // Query 1: ErrorResponse + NoticeResponse + ReadyForQuery ('Z')
@@ -531,6 +545,10 @@ mod tests {
             s.read_exact(&mut sbody).unwrap();
             write_frame(&mut s, b'R', &0i32.to_be_bytes());
             write_frame(&mut s, b'Z', b"I");
+            let (g_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(g_tag, b'Q');
+            write_frame(&mut s, b'C', b"SET\0");
+            write_frame(&mut s, b'Z', b"I");
             let (x_tag, x_body) = read_frontend_frame(&mut s);
             assert_eq!(x_tag, b'X');
             assert!(x_body.is_empty());
@@ -560,6 +578,10 @@ mod tests {
             let mut sbody = vec![0u8; slen - 4];
             s.read_exact(&mut sbody).unwrap();
             write_frame(&mut s, b'R', &0i32.to_be_bytes());
+            write_frame(&mut s, b'Z', b"I");
+            let (g_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(g_tag, b'Q');
+            write_frame(&mut s, b'C', b"SET\0");
             write_frame(&mut s, b'Z', b"I");
 
             // 1. Happy-path binary COPY (`'G'` format=1 -> `'d'` x 2 -> `'c'` -> `'C'` -> `'Z'`)
@@ -630,6 +652,10 @@ mod tests {
             let mut sbody = vec![0u8; slen - 4];
             s.read_exact(&mut sbody).unwrap();
             write_frame(&mut s, b'R', &0i32.to_be_bytes());
+            write_frame(&mut s, b'Z', b"I");
+            let (g_tag, _) = read_frontend_frame(&mut s);
+            assert_eq!(g_tag, b'Q');
+            write_frame(&mut s, b'C', b"SET\0");
             write_frame(&mut s, b'Z', b"I");
 
             // 1. Happy-path COPY OUT ('H' -> 'd' x 2 -> 'c' -> 'C' -> 'Z')

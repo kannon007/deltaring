@@ -6,13 +6,13 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use deltaring_connector::{
     IcebergRestAuthMode, IcebergRestSinkConfig, IcebergRestSourceConfig, RedactedString,
-    S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3EndpointSpec, TlsConfigSpec,
+    S3EndpointSpec, TlsConfigSpec,
 };
 use serde::Deserialize;
 
@@ -20,21 +20,33 @@ use crate::error::LakehouseError;
 use crate::http_sync::{
     parse_http_url, uri_encode_component, uri_encode_path, HttpAuth, HttpMethod, SyncHttpClient,
 };
+pub use crate::lakehouse::iceberg_rest_vended::{
+    build_vended_s3_backend, parse_s3_location, VendedStorageOpts,
+};
 use crate::lakehouse::s3_auth::S3CredProvider;
 use crate::lakehouse::s3_sigv4::{format_amz_date, is_expired_token_response, sign_aws_v4};
-use crate::lakehouse::s3_sync::{S3SyncBackend, S3SyncConfig};
-use crate::lakehouse::storage::SyncObjectBackend;
 
 const OAUTH2_REFRESH_SKEW_SECS: i64 = 60;
 const DEFAULT_OAUTH2_TTL_SECS: i64 = 3600;
 
 /// OAuth2 Client Credentials parameters for Iceberg REST catalogs (Polaris, Lakekeeper, Unity).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OAuth2ClientConfig {
     pub token_uri: String,
     pub client_id: String,
     pub client_secret: String,
     pub scope: Option<String>,
+}
+
+impl fmt::Debug for OAuth2ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuth2ClientConfig")
+            .field("token_uri", &self.token_uri)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"[REDACTED]")
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 /// AWS SigV4 REST signing configuration (AWS Glue Iceberg REST, S3 Tables, API Gateway).
@@ -45,10 +57,19 @@ pub struct SigV4RestConfig {
     pub creds: S3CredProvider,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct CachedOAuthToken {
     access_token: String,
     expires_at_secs: i64,
+}
+
+impl fmt::Debug for CachedOAuthToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedOAuthToken")
+            .field("access_token", &"[REDACTED]")
+            .field("expires_at_secs", &self.expires_at_secs)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -85,12 +106,27 @@ struct OAuth2State {
 #[derive(Clone, Debug)]
 pub struct RestAuthProvider(RestAuthKind);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum RestAuthKind {
     None,
     Static(HttpAuth),
     OAuth2(Arc<OAuth2State>),
     SigV4(SigV4RestConfig),
+}
+
+impl fmt::Debug for RestAuthKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Static(HttpAuth::None) => f.write_str("Static(None)"),
+            Self::Static(HttpAuth::Basic { user, .. }) => {
+                f.debug_struct("StaticBasic").field("user", user).field("password", &"[REDACTED]").finish()
+            }
+            Self::Static(HttpAuth::Bearer(_)) => f.write_str("Static(Bearer([REDACTED]))"),
+            Self::OAuth2(st) => f.debug_tuple("OAuth2").field(st).finish(),
+            Self::SigV4(cfg) => f.debug_tuple("SigV4").field(cfg).finish(),
+        }
+    }
 }
 
 impl RestAuthProvider {
@@ -288,79 +324,29 @@ fn canonicalize_pre_encoded_query(raw_query: &str) -> String {
     pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
 }
 
-/// Optional base storage settings inherited when dynamically constructing a vended S3 backend.
-#[derive(Clone, Debug)]
-pub struct VendedStorageOpts {
-    pub fallback_s3: Option<S3EndpointSpec>,
-    pub connect_timeout: Duration,
-    pub io_timeout: Duration,
-    pub tls: Option<TlsConfigSpec>,
-}
-
-impl Default for VendedStorageOpts {
-    fn default() -> Self {
-        Self { fallback_s3: None, connect_timeout: Duration::from_secs(5), io_timeout: Duration::from_secs(30), tls: None }
-    }
-}
-
-impl VendedStorageOpts {
-    pub(crate) fn from_parts(s3: Option<&S3EndpointSpec>, conn_ms: u64, io_ms: u64, tls: Option<&TlsConfigSpec>) -> Self {
-        Self {
-            fallback_s3: s3.cloned(), connect_timeout: Duration::from_millis(conn_ms.max(100)),
-            io_timeout: Duration::from_millis(io_ms.max(100)), tls: tls.cloned(),
-        }
-    }
-}
-
-/// Parses `s3://bucket/prefix` (also `s3a://`, `s3n://`) into `(bucket, prefix)`.
-pub fn parse_s3_location(location: &str) -> Option<(String, String)> {
-    let t = location.trim();
-    let rest = t.strip_prefix("s3://").or_else(|| t.strip_prefix("s3a://")).or_else(|| t.strip_prefix("s3n://"))?;
-    let (bucket, prefix) = match rest.split_once('/') { Some((b, p)) => (b.trim(), p.trim_matches('/')), None => (rest.trim(), "") };
-    (!bucket.is_empty()).then(|| (bucket.to_string(), prefix.to_string()))
-}
-
-/// Builds a fresh [`S3SyncBackend`] from Iceberg REST vended table `config` properties
-/// (`s3.access-key-id`, `s3.secret-access-key`, `s3.session-token`, `client.region`,
-/// `s3.endpoint`, `s3.path-style-access`) with zero static `s3:` keys required.
-pub fn build_vended_s3_backend(
-    location: &str,
-    config: &BTreeMap<String, String>,
-    opts: &VendedStorageOpts,
-) -> Result<Option<Arc<dyn SyncObjectBackend>>, LakehouseError> {
-    let Some(ak) = config.get("s3.access-key-id").map(|s| s.trim()).filter(|s| !s.is_empty()) else { return Ok(None); };
-    let Some(sk) = config.get("s3.secret-access-key").map(|s| s.trim()).filter(|s| !s.is_empty()) else { return Ok(None); };
-    let (bucket, prefix) = match parse_s3_location(location) {
-        Some(bp) => bp,
-        None => match opts.fallback_s3.as_ref() {
-            Some(fb) => (fb.bucket.clone(), fb.prefix.clone()),
-            None => return Err(LakehouseError::InvalidInput(format!("vended S3 credentials require s3:// location, got '{location}'"))),
-        },
-    };
-    let region = config.get("client.region").or_else(|| config.get("s3.region"))
-        .map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string)
-        .or_else(|| opts.fallback_s3.as_ref().map(|s| s.region.clone()))
-        .unwrap_or_else(|| "us-east-1".into());
-    let endpoint = config.get("s3.endpoint").map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_string)
-        .or_else(|| opts.fallback_s3.as_ref().map(|s| s.endpoint.clone()))
-        .unwrap_or_else(|| format!("https://s3.{region}.amazonaws.com"));
-    let addressing_style = match config.get("s3.path-style-access").map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("true" | "1") => S3AddressingStyle::Path,
-        Some("false" | "0") => S3AddressingStyle::VirtualHosted,
-        _ => opts.fallback_s3.as_ref().map_or(S3AddressingStyle::Auto, |s| s.addressing_style),
-    };
-    let mut cfg = S3SyncConfig::new(endpoint, bucket).with_prefix(prefix)
-        .with_credentials(ak, sk, region).with_addressing_style(addressing_style).with_auth_mode(S3AuthMode::Static)
-        .with_cas_header_mode(opts.fallback_s3.as_ref().map_or(S3CasHeaderMode::Auto, |s| s.cas_header_mode));
-    if let Some(tok) = config.get("s3.session-token").map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        cfg.session_token = Some(tok.to_string());
-    }
-    cfg.connect_timeout = opts.connect_timeout;
-    cfg.io_timeout = opts.io_timeout;
-    cfg.tls = opts.fallback_s3.as_ref().and_then(|s| s.tls.clone()).or_else(|| opts.tls.clone());
-    Ok(Some(Arc::new(S3SyncBackend::new(cfg)?)))
-}
-
 fn now_unix_secs() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_and_cached_token_debug_redact_secrets() {
+        let cfg = OAuth2ClientConfig {
+            token_uri: "https://cat/v1/oauth/tokens".into(),
+            client_id: "polaris_cli".into(),
+            client_secret: "SUPER_SECRET_OAUTH_PW".into(),
+            scope: Some("PRINCIPAL_ROLE:ALL".into()),
+        };
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(!dbg_cfg.contains("SUPER_SECRET_OAUTH_PW"));
+        assert!(dbg_cfg.contains("[REDACTED]"));
+
+        let tok = CachedOAuthToken { access_token: "JWT_LIVE_TOKEN_999".into(), expires_at_secs: 1234 };
+        let dbg_tok = format!("{tok:?}");
+        assert!(!dbg_tok.contains("JWT_LIVE_TOKEN_999"));
+        assert!(dbg_tok.contains("[REDACTED]"));
+    }
 }

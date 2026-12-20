@@ -902,3 +902,171 @@ fn e2e_snapshot_runner_iron_ledger_whole_chunk_503_retry_ordered_and_abort() {
     let ab_tok = sink.prepare_epoch("ab_ep", 11).unwrap();
     sink.abort_by_label("ab_ep", Some(&ab_tok)).unwrap();
 }
+
+#[test]
+fn source_incremental_pit_pk_tiebreaker_rotation_close_and_sigv4_debug_redaction() {
+    let closed_pits = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cp_bg = Arc::clone(&closed_pits);
+    let saw_valid_bool_query = Arc::new(AtomicBool::new(false));
+    let q_bg = Arc::clone(&saw_valid_bool_query);
+
+    let srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
+        ("GET", "/inc_pit/_mapping") => MockResp::json(200, &json!({
+            "inc_pit": { "mappings": { "properties": {
+                "order_id": { "type": "long" },
+                "updated_at": { "type": "long" },
+                "val": { "type": "double" }
+            } } }
+        })),
+        ("POST", p) if p.starts_with("/inc_pit/_pit") => MockResp::json(200, &json!({ "id": "pit_v1" })),
+        ("DELETE", "/_pit") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            cp_bg.lock().unwrap().push(b["id"].as_str().unwrap().to_string());
+            MockResp::json(200, &json!({ "succeeded": true }))
+        }
+        ("POST", "/inc_pit/_search") => {
+            // high_water query (no PIT): MUST NOT sort by _id when pk_columns=["order_id"]
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let sort_str = b["sort"].to_string();
+            assert!(!sort_str.contains("\"_id\""), "incremental high_water must use configured PK tiebreaker, not _id: {sort_str}");
+            MockResp::json(200, &json!({ "hits": { "hits": [{ "_id": "doc3", "sort": [200, 30] }] } }))
+        }
+        ("POST", "/_search") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let sort_arr = b["sort"].as_array().expect("sort array");
+            // Strictly enforce ES 8 PIT rules: no _id sort, 3 sort keys [wm, order_id, _shard_doc]
+            assert_eq!(sort_arr.len(), 3, "incremental PIT sort must be [wm, pk, _shard_doc]");
+            assert!(!b["sort"].to_string().contains("\"_id\""));
+            if let Some(sa) = b.get("search_after").and_then(Value::as_array) {
+                assert_eq!(sa.len(), 3, "PIT search_after MUST have 3 elements matching [wm, pk, _shard_doc]");
+                // Page 2: exhausted
+                MockResp::json(200, &json!({ "pit_id": "pit_v2", "hits": { "hits": [] } }))
+            } else {
+                // Page 1: verify bool.should ((wm > since_wm) OR (wm == since_wm AND pk > since_pk))
+                let q_str = b["query"].to_string();
+                assert!(q_str.contains("\"should\"") && q_str.contains("\"order_id\""), "expected bool.should PK tiebreak query: {q_str}");
+                q_bg.store(true, Ordering::Release);
+                // Rotate pit_v1 -> pit_v2!
+                MockResp::json(200, &json!({
+                    "pit_id": "pit_v2",
+                    "hits": { "hits": [
+                        { "_id": "doc2", "_source": { "order_id": 20, "updated_at": 200, "val": 2.0 }, "sort": [200, 20, 0] },
+                        { "_id": "doc3", "_source": { "order_id": 30, "updated_at": 200, "val": 3.0 }, "sort": [200, 30, 1] }
+                    ] }
+                }))
+            }
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut cfg = base_source_cfg(vec![srv.url()], "inc_pit");
+    cfg.watermark_field = Some("updated_at".into());
+    cfg.pk_columns = vec!["order_id".into()];
+    cfg.slices = 1;
+    let mut src = ElasticsearchSource::from_config(&cfg, 1).unwrap();
+    let tid = TableId::new("elasticsearch", "inc_pit");
+    let spec = src.table_spec(&tid).unwrap();
+
+    let since = deltaring_connector::OpaqueCursor::opaque_token(
+        serde_json::to_vec(&deltaring_connectors::search::SearchIncrementalCursor {
+            watermark: json!(200),
+            last_id: "10".into(),
+        }).unwrap(),
+    );
+    src.configure_incremental_from(&tid, Some(&since)).unwrap();
+    let _hw = src.incremental_high_water(&tid).unwrap().expect("hw");
+    let (split, _) = src.next_split(&spec, None, 100).unwrap().expect("split");
+    let rows: usize = src.read_split(&spec, &split).unwrap().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows, 2);
+    assert!(saw_valid_bool_query.load(Ordering::Acquire));
+    // PIT must already be closed (even BEFORE `src` drops!) with the ROTATED id "pit_v2"!
+    assert_eq!(*closed_pits.lock().unwrap(), vec!["pit_v2".to_string()]);
+    drop(src);
+
+    // Redacted Debug + SigV4 canonical query string avoids double-encoding %20
+    let mut s_cfg = base_source_cfg(vec![srv.url()], "inc_pit");
+    s_cfg.auth_mode = SearchAuthMode::Sigv4;
+    s_cfg.aws_access_key_id = Some("AKIA_TEST_KEY".into());
+    s_cfg.aws_secret_access_key = Some(RedactedString::new("super_secret_aws_key"));
+    s_cfg.aws_session_token = Some(RedactedString::new("super_secret_aws_sess"));
+    let cli = SearchHttpClient::from_source_config(&s_cfg).unwrap();
+    let dbg = format!("{cli:?}");
+    assert!(!dbg.contains("super_secret_aws_key") && !dbg.contains("super_secret_aws_sess") && !dbg.contains("AKIA_TEST_KEY"));
+}
+
+#[test]
+fn sink_preserves_same_doc_id_order_across_429_parallel_workers_abort_and_refresh_before_overwrite() {
+    let ops_log = Arc::new(Mutex::new(Vec::<String>::new()));
+    let docs = Arc::new(Mutex::new(HashMap::<String, Value>::new()));
+    let injected_429 = Arc::new(AtomicBool::new(false));
+    let (ol, ds, f429) = (Arc::clone(&ops_log), Arc::clone(&docs), Arc::clone(&injected_429));
+
+    let srv = MockHttpServer::start(move |req| {
+        if req.path.ends_with("/_refresh") {
+            ol.lock().unwrap().push("refresh".into());
+            return MockResp::json(200, &json!({ "_shards": { "successful": 1 } }));
+        }
+        if req.path.contains("_delete_by_query") {
+            ol.lock().unwrap().push("delete_by_query".into());
+            ds.lock().unwrap().clear();
+            return MockResp::json(200, &json!({ "deleted": 0 }));
+        }
+        let txt = String::from_utf8_lossy(&req.body);
+        let lines: Vec<&str> = txt.lines().filter(|l| !l.is_empty()).collect();
+        let mut items = Vec::new();
+        let mut i = 0;
+        let mut d = ds.lock().unwrap();
+        while i < lines.len() {
+            let meta: Value = serde_json::from_str(lines[i]).unwrap();
+            i += 1;
+            if let Some(del) = meta.get("delete") {
+                let id = del["_id"].as_str().unwrap().to_string();
+                d.remove(&id);
+                ol.lock().unwrap().push(format!("del:{id}"));
+                items.push(json!({ "delete": { "_id": id, "status": 200 } }));
+            } else {
+                let id = meta["index"]["_id"].as_str().unwrap().to_string();
+                let doc: Value = serde_json::from_str(lines[i]).unwrap();
+                i += 1;
+                if id == "1" && !f429.swap(true, Ordering::AcqRel) {
+                    ol.lock().unwrap().push("429:1".into());
+                    items.push(json!({ "index": { "_id": id, "status": 429 } }));
+                } else {
+                    d.insert(id.clone(), doc);
+                    ol.lock().unwrap().push(format!("idx:{id}"));
+                    items.push(json!({ "index": { "_id": id, "status": 201 } }));
+                }
+            }
+        }
+        let has_err = items.iter().any(|it| it.as_object().unwrap().values().next().unwrap()["status"].as_u64().unwrap() >= 400);
+        MockResp::json(200, &json!({ "errors": has_err, "items": items }))
+    });
+
+    let mut cfg = base_sink_cfg(vec![srv.url()], Some("ord_idx"));
+    cfg.max_bulk_docs = 2;
+    cfg.parallel_workers = 4;
+    let tid = TableId::new("elasticsearch", "ord_idx");
+    let mut sink = ElasticsearchSink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+
+    // Epoch: OverwriteTable + Upsert(id=1,2,3,4,5) followed by DeleteByKey(id=1) in same epoch
+    // Even with 429 on index(id=1) AND parallel_workers=4, delete(id=1) MUST execute strictly AFTER retried index(id=1)!
+    sink.begin_epoch("ep_ord", 1, WriteMode::OverwriteTable).unwrap();
+    let b = sample_orders_batch(&[1, 2, 3, 4, 5], &["a", "b", "c", "d", "e"], &[1.0, 2.0, 3.0, 4.0, 5.0]);
+    sink.write_op(SinkWriteOp::Upsert { batch: &b, changed_cols_mask: None }).unwrap();
+    let del_rb = sample_orders_batch(&[1], &["a"], &[1.0]);
+    sink.write_op(SinkWriteOp::DeleteByKey(&del_rb)).unwrap();
+    let tok = sink.prepare_epoch("ep_ord", 1).unwrap();
+    let rep = sink.commit_epoch(&tok).unwrap();
+    assert_eq!(rep.physical_rows_written, 6);
+
+    // 1) _refresh called strictly BEFORE _delete_by_query
+    let log = ops_log.lock().unwrap();
+    assert_eq!(&log[0..2], &["refresh".to_string(), "delete_by_query".to_string()]);
+    // 2) For id=1: 429:1 -> idx:1 -> del:1 in exact causal order; final doc "1" MUST remain deleted!
+    let pos_429 = log.iter().position(|x| x == "429:1").unwrap();
+    let pos_idx1 = log.iter().position(|x| x == "idx:1").unwrap();
+    let pos_del1 = log.iter().position(|x| x == "del:1").unwrap();
+    assert!(pos_429 < pos_idx1 && pos_idx1 < pos_del1, "same-_id ordering violated: {log:?}");
+    assert!(!docs.lock().unwrap().contains_key("1"), "deleted doc 1 must NOT be resurrected by 429 retry");
+}

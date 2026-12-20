@@ -3,7 +3,7 @@
 //! Reads local FS or S3 Iceberg v2 tables lazily with Equality Delete cancellation (`delete_seq > data_seq`),
 //! `PARQUET:field_id` schema projection onto `Utf8View`/`BinaryView`, and incremental snapshot-chain scans.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, UInt32Array};
@@ -196,7 +196,8 @@ struct BackendSplitIter {
     split_id: u64,
     seq: u32,
     pending: VecDeque<IcebergDataFileTask>,
-    active: Option<(ParquetRecordBatchReader, Vec<LoadedEqDeleteSet>)>,
+    eq_delete_cache: HashMap<(String, Vec<i32>), Arc<LoadedEqDeleteSet>>,
+    active: Option<(ParquetRecordBatchReader, Vec<Arc<LoadedEqDeleteSet>>)>,
     done: bool,
 }
 
@@ -209,10 +210,20 @@ impl Iterator for BackendSplitIter {
                 let Some(task) = self.pending.pop_front() else { self.done = true; return None; };
                 let mut dels = Vec::with_capacity(task.equality_deletes.len());
                 for d in &task.equality_deletes {
-                    match load_backend_eq_delete_set(self.backend.as_ref(), d, &self.target) {
-                        Ok(s) => dels.push(s),
-                        Err(e) => { self.done = true; return Some(Err(e.into())); }
-                    }
+                    let cache_key = (d.rel_path.clone(), d.equality_ids.clone());
+                    let loaded = if let Some(cached) = self.eq_delete_cache.get(&cache_key) {
+                        Arc::clone(cached)
+                    } else {
+                        match load_backend_eq_delete_set(self.backend.as_ref(), d, &self.target) {
+                            Ok(s) => {
+                                let arc = Arc::new(s);
+                                self.eq_delete_cache.insert(cache_key, Arc::clone(&arc));
+                                arc
+                            }
+                            Err(e) => { self.done = true; return Some(Err(e.into())); }
+                        }
+                    };
+                    dels.push(loaded);
                 }
                 let raw = match self.backend.get(&task.data_rel_path) {
                     Ok(b) => Bytes::from(b),
@@ -231,7 +242,8 @@ impl Iterator for BackendSplitIter {
                 Some(Ok(raw)) => {
                     let res = (|| -> Result<Option<DeltaBatch>, ConnectorError> {
                         let mut b = project_parquet_batch_by_field_id(&raw, &self.target)?;
-                        for (cidx, conv, dkeys) in &dels {
+                        for entry in &dels {
+                            let (cidx, conv, dkeys) = entry.as_ref();
                             if b.num_rows() == 0 || dkeys.is_empty() { continue; }
                             let kcols: Vec<ArrayRef> = cidx.iter().map(|&i| Arc::clone(b.column(i))).collect();
                             let rows = conv.convert_columns(&kcols)?;
@@ -340,7 +352,84 @@ impl SplitReader for SyncIcebergV2Source {
         Ok(Box::new(BackendSplitIter {
             backend: Arc::clone(&self.backend), target: Arc::clone(&spec.schema),
             batch_size: self.batch_size, split_id: split.split_id, seq: 1,
-            pending: VecDeque::from(p.files), active: None, done: false,
+            pending: VecDeque::from(p.files), eq_delete_cache: HashMap::new(), active: None, done: false,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field};
+
+    use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
+    use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
+    use crate::lakehouse::storage::{LocalFsBackend, ObjectMetaInfo};
+
+    #[derive(Debug)]
+    struct CountingGetBackend {
+        inner: LocalFsBackend,
+        gets: Mutex<Vec<String>>,
+    }
+
+    impl SyncObjectBackend for CountingGetBackend {
+        fn root_uri(&self) -> &str { self.inner.root_uri() }
+        fn get(&self, rel: &str) -> Result<Vec<u8>, LakehouseError> {
+            self.gets.lock().unwrap().push(rel.to_string());
+            self.inner.get(rel)
+        }
+        fn get_if_exists(&self, rel: &str) -> Result<Option<Vec<u8>>, LakehouseError> { self.inner.get_if_exists(rel) }
+        fn head(&self, rel: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> { self.inner.head(rel) }
+        fn put(&self, rel: &str, bytes: &[u8]) -> Result<(), LakehouseError> { self.inner.put(rel, bytes) }
+        fn put_if_absent(&self, rel: &str, bytes: &[u8], ev: u64, nv: u64) -> Result<(), LakehouseError> {
+            self.inner.put_if_absent(rel, bytes, ev, nv)
+        }
+        fn delete(&self, rel: &str) -> Result<(), LakehouseError> { self.inner.delete(rel) }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> { self.inner.list_prefix(prefix) }
+    }
+
+    #[test]
+    fn split_reader_caches_equality_delete_sets_across_multiple_data_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_eq_cache_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "cache_tbl", Vec::new()).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        for ep in 1..=3u64 {
+            let start = (ep as i64 - 1) * 10 + 1;
+            let b = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from((start..start + 5).collect::<Vec<_>>()))]).unwrap();
+            committer.commit_append_batches(ep, 1_700_000_000_000 + ep as i64, &[b]).unwrap();
+        }
+        let del = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![1, 11, 21]))]).unwrap();
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 4, committed_at_ms: 1_700_000_000_010,
+            upsert_batches: &[], delete_key_batches: &[del], equality_columns: &["id".into()],
+        }).unwrap();
+
+        let spy = Arc::new(CountingGetBackend { inner: LocalFsBackend::open_or_create(&dir).unwrap(), gets: Mutex::new(Vec::new()) });
+        let tid = TableId::new("default", "cache_tbl");
+        let mut src = SyncIcebergV2Source::open(spy.clone(), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let (split, _) = src.next_split(&spec, None, 1000).unwrap().expect("single split with 3 data files");
+        spy.gets.lock().unwrap().clear();
+
+        let mut got = Vec::new();
+        for item in src.read_split(&spec, &split).unwrap() {
+            let rb = item.unwrap().payload;
+            let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            got.extend_from_slice(ids.values());
+        }
+        assert_eq!(got.len(), 12);
+        let del_gets = spy.gets.lock().unwrap().iter().filter(|k| k.contains("eq_del_")).count();
+        assert_eq!(del_gets, 1, "equality-delete Parquet must be fetched once across 3 data files, got {del_gets}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

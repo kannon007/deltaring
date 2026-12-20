@@ -1,28 +1,36 @@
 //! Snowflake SQL REST API v2 (`/api/v2/statements`) Key-Pair RS256 JWT Client (`snowflake::client`).
 //!
 //! Pure Safe Rust (`#![forbid(unsafe_code)]`, zero `tokio`, zero `gzip`):
-//! - Key-Pair RS256 JWT (`X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`) with 55m cache,
-//!   60s pre-expiry skew refresh, and automatic `401 Unauthorized` invalidation + single retry.
+//! - Cached parsed RS256 `SigningKey` (`X-Snowflake-Authorization-Token-Type: KEYPAIR_JWT`),
+//!   55m cache, 60s skew refresh, race-free `401` `invalidate_if_matches` retry.
 //! - Deterministic RFC 4122 UUID `requestId` derived from `deterministic_hash64(txn_label, stmt_idx)`.
-//! - `Accept-Encoding: identity`, `202` async polling, and `partition=0..N` result streaming.
+//! - Same-origin & HTTPS validation on `statementStatusUrl`, full `io_timeout` `202` partition polling.
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deltaring_connector::{ConnectorError, SnowflakeSinkConfig, SnowflakeSourceConfig, TlsConfigSpec};
 use deltaring_core::deterministic_hash64;
+use rsa::pkcs1v15::SigningKey;
 use serde_json::{json, Map, Value};
+use sha2::Sha256;
 
 use crate::auth_jwt::{
-    read_pem_from_path_or_inline, rsa_public_key_sha256_fp, sign_rs256_jwt, unix_epoch_secs,
-    CachedBearerToken, DEFAULT_TOKEN_REFRESH_SKEW,
+    read_pem_from_path_or_inline, rsa_signing_key_and_sha256_fp, scrub_error_text,
+    sign_rs256_jwt_with_key, unix_epoch_secs, CachedBearerToken, DEFAULT_TOKEN_REFRESH_SKEW,
 };
 use crate::http_sync::{
-    uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient,
+    parse_http_url, resolve_redirect_url, uri_encode_component, validate_followup_url, HttpAuth,
+    HttpClientConfig, HttpMethod, HttpResponse, ParsedHttpUrl, SyncHttpClient,
     DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+};
+pub use crate::snowflake::client_wire::{SnowflakeColumnMeta, StatementResult, StatementStats};
+use crate::snowflake::client_wire::{
+    parse_async_handle, parse_partition_data, parse_statement_result, snowflake_http_error,
 };
 
 const JWT_LIFETIME_SECS: u64 = 55 * 60;
@@ -30,11 +38,32 @@ const MAX_TRANSIENT_RETRIES: usize = 3;
 const INITIAL_POLL_MS: u64 = 15;
 const MAX_POLL_MS: u64 = 500;
 
+fn is_region_or_cloud_segment(seg: &str) -> bool {
+    seg.contains('-')
+        || matches!(
+            seg.to_ascii_lowercase().as_str(),
+            "global" | "privatelink" | "aws" | "gcp" | "azure" | "gov"
+        )
+}
+
 /// Normalizes a Snowflake account identifier for Key-Pair JWT `iss`/`sub` claims:
-/// strips any region/cloud suffix starting at the first `.` and converts to ASCII uppercase.
+/// - `locator.region[.cloud]` (e.g. `xy12345.us-east-1.aws`) -> `XY12345`
+/// - `orgname.account_name` (e.g. `myorg.my_acct`) -> `MYORG-MY_ACCT`
+/// - `orgname-account_name` -> `ORGNAME-ACCOUNT_NAME`
 pub fn normalize_snowflake_account(account: &str) -> String {
     let trimmed = account.trim();
-    trimmed.split('.').next().unwrap_or(trimmed).to_ascii_uppercase()
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() >= 3 {
+        parts[0].to_ascii_uppercase()
+    } else if parts.len() == 2 {
+        if is_region_or_cloud_segment(parts[1]) {
+            parts[0].to_ascii_uppercase()
+        } else {
+            format!("{}-{}", parts[0].to_ascii_uppercase(), parts[1].to_ascii_uppercase())
+        }
+    } else {
+        trimmed.to_ascii_uppercase()
+    }
 }
 
 /// Computes a deterministic RFC 4122 v5-shaped UUID `requestId` for Snowflake `/api/v2/statements`
@@ -54,7 +83,7 @@ pub fn deterministic_request_id(txn_label: &str, stmt_idx: u64) -> String {
     )
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SnowflakeClientConfig {
     pub account: String,
     pub user: String,
@@ -67,6 +96,23 @@ pub struct SnowflakeClientConfig {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub tls: Option<TlsConfigSpec>,
+}
+
+impl fmt::Debug for SnowflakeClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnowflakeClientConfig")
+            .field("account", &self.account)
+            .field("user", &self.user)
+            .field("role", &self.role)
+            .field("warehouse", &self.warehouse)
+            .field("database", &self.database)
+            .field("schema", &self.schema)
+            .field("base_url", &self.base_url)
+            .field("private_key_pem", &"***REDACTED***")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .finish()
+    }
 }
 
 impl SnowflakeClientConfig {
@@ -114,39 +160,36 @@ impl SnowflakeClientConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SnowflakeColumnMeta {
-    pub name: String, pub sf_type: String, pub nullable: bool,
-    pub precision: Option<u8>, pub scale: Option<i8>, pub length: Option<u32>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct StatementStats {
-    pub num_rows_inserted: u64, pub num_rows_updated: u64,
-    pub num_rows_deleted: u64, pub num_duplicate_rows_updated: u64,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct StatementResult {
-    pub statement_handle: String, pub num_rows: u64, pub total_partitions: usize,
-    pub partition_row_counts: Vec<u64>, pub columns: Vec<SnowflakeColumnMeta>,
-    pub data: Vec<Vec<Option<String>>>, pub stats: StatementStats,
-}
-
 /// Pure Safe-Rust pooled HTTPS client for Snowflake SQL REST API v2.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SnowflakeClient {
     cfg: Arc<SnowflakeClientConfig>,
+    origin: ParsedHttpUrl,
     http: SyncHttpClient,
+    signing_key: Arc<SigningKey<Sha256>>,
     token_cache: CachedBearerToken,
     norm_account: String,
     norm_user: String,
     public_key_fp: String,
 }
 
+impl fmt::Debug for SnowflakeClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SnowflakeClient")
+            .field("cfg", &self.cfg)
+            .field("norm_account", &self.norm_account)
+            .field("norm_user", &self.norm_user)
+            .field("public_key_fp", &self.public_key_fp)
+            .field("signing_key", &"***REDACTED***")
+            .field("token_cache", &self.token_cache)
+            .finish()
+    }
+}
+
 impl SnowflakeClient {
     pub fn new(cfg: SnowflakeClientConfig) -> Result<Self, ConnectorError> {
-        let public_key_fp = rsa_public_key_sha256_fp(&cfg.private_key_pem)?;
+        let origin = parse_http_url(&cfg.base_url).map_err(|e| ConnectorError::InvalidInput(e.to_string()))?;
+        let (signing_key, public_key_fp) = rsa_signing_key_and_sha256_fp(&cfg.private_key_pem)?;
         let norm_account = normalize_snowflake_account(&cfg.account);
         let norm_user = cfg.user.trim().to_ascii_uppercase();
         if norm_account.is_empty() || norm_user.is_empty() {
@@ -157,7 +200,7 @@ impl SnowflakeClient {
             max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES, max_redirects: 4, tls: cfg.tls.clone(),
         })?;
         Ok(Self {
-            cfg: Arc::new(cfg), http,
+            cfg: Arc::new(cfg), origin, http, signing_key,
             token_cache: CachedBearerToken::with_skew(DEFAULT_TOKEN_REFRESH_SKEW),
             norm_account, norm_user, public_key_fp,
         })
@@ -178,7 +221,7 @@ impl SnowflakeClient {
     pub fn schema(&self) -> &str { &self.cfg.schema }
     pub fn base_url(&self) -> &str { &self.cfg.base_url }
 
-    /// Returns a cached RS256 Key-Pair JWT (`55m` lifetime, `60s` refresh skew), minting on miss.
+    /// Returns a cached RS256 Key-Pair JWT (`55m` lifetime, `60s` refresh skew), minting via cached SigningKey.
     pub fn mint_jwt(&self) -> Result<String, ConnectorError> {
         self.token_cache.get_or_refresh(|| {
             let iat = unix_epoch_secs();
@@ -187,14 +230,19 @@ impl SnowflakeClient {
             let iss = format!("{sub}.{}", self.public_key_fp);
             let header = json!({ "alg": "RS256", "typ": "JWT" });
             let claims = json!({ "iss": iss, "sub": sub, "iat": iat, "exp": exp });
-            let jwt = sign_rs256_jwt(&header.to_string(), &claims.to_string(), &self.cfg.private_key_pem)?;
+            let jwt = sign_rs256_jwt_with_key(&header.to_string(), &claims.to_string(), &self.signing_key);
             Ok((jwt, Duration::from_secs(JWT_LIFETIME_SECS)))
         })
     }
 
-    /// Executes a SQL statement via `POST /api/v2/statements`, handling `401` JWT refresh retry,
-    /// `429`/`503` transient backoff, and `202 Accepted` async statement polling until `200 OK`.
     pub fn execute_sql(&self, sql: &str, request_id: Option<&str>) -> Result<StatementResult, ConnectorError> {
+        self.execute_sql_retryable(sql, request_id, false)
+    }
+
+    /// Executes a SQL statement via `POST /api/v2/statements`, passing `&retry=true` on replay.
+    pub fn execute_sql_retryable(
+        &self, sql: &str, request_id: Option<&str>, is_retry: bool,
+    ) -> Result<StatementResult, ConnectorError> {
         let mut payload = Map::from_iter([
             ("statement".into(), Value::String(sql.to_string())),
             ("timeout".into(), json!(self.cfg.io_timeout.as_secs().max(1))),
@@ -206,49 +254,55 @@ impl SnowflakeClient {
         let body = serde_json::to_vec(&Value::Object(payload))
             .map_err(|e| ConnectorError::Protocol(format!("serialize Snowflake statement body: {e}")))?;
 
-        let resp = self.send_statement_post(request_id, &body)?;
+        let (resp, used_jwt) = self.send_statement_post(request_id, is_retry, &body)?;
         match resp.status {
             200 => parse_statement_result(&resp.body),
             202 => {
                 let (handle, status_url) = parse_async_handle(&resp.body)?;
                 self.poll_statement(&handle, status_url.as_deref())
             }
-            _ => Err(snowflake_http_error("POST /api/v2/statements", &resp)),
+            _ => Err(snowflake_http_error("POST /api/v2/statements", &resp, &used_jwt)),
         }
     }
 
-    /// Streams a specific result partition (`GET /api/v2/statements/{handle}?partition={idx}`).
+    /// Streams a specific result partition (`GET /api/v2/statements/{handle}?partition={idx}`),
+    /// polling `202 Accepted` until `io_timeout` deadline.
     pub fn fetch_partition(&self, handle: &str, partition_idx: usize) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
         let url = format!("{}/api/v2/statements/{}?partition={partition_idx}", self.cfg.base_url, uri_encode_component(handle));
         let deadline = Instant::now() + self.cfg.io_timeout;
-        let mut backoff_ms = INITIAL_POLL_MS;
-        for attempt in 0..=MAX_TRANSIENT_RETRIES {
-            let resp = self.send_authed(HttpMethod::Get, &url, b"")?;
+        let (mut backoff_ms, mut transient_attempts) = (INITIAL_POLL_MS, 0usize);
+        loop {
+            let (resp, used_jwt) = self.send_authed(HttpMethod::Get, &url, b"")?;
             match resp.status {
                 200 => return parse_partition_data(&resp.body),
                 202 if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(backoff_ms));
                     backoff_ms = (backoff_ms * 2).min(MAX_POLL_MS);
                 }
-                429 | 503 if attempt < MAX_TRANSIENT_RETRIES => {
-                    std::thread::sleep(Duration::from_millis(25u64 << attempt));
+                202 => return Err(ConnectorError::Transport(format!("Snowflake partition {partition_idx} timed out for '{handle}'"))),
+                429 | 503 if transient_attempts < MAX_TRANSIENT_RETRIES && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(25u64 << transient_attempts));
+                    transient_attempts += 1;
                 }
-                _ => return Err(snowflake_http_error("GET /api/v2/statements partition", &resp)),
+                _ => return Err(snowflake_http_error("GET /api/v2/statements partition", &resp, &used_jwt)),
             }
         }
-        Err(ConnectorError::Transport(format!("Snowflake partition {partition_idx} fetch exhausted retries for '{handle}'")))
     }
 
     fn poll_statement(&self, handle: &str, status_url: Option<&str>) -> Result<StatementResult, ConnectorError> {
-        let poll_url = match status_url {
-            Some(u) if u.starts_with("http://") || u.starts_with("https://") => u.to_string(),
-            Some(u) if u.starts_with('/') => format!("{}{u}", self.cfg.base_url),
-            _ => format!("{}/api/v2/statements/{}", self.cfg.base_url, uri_encode_component(handle)),
+        let poll_url = match status_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                let resolved = resolve_redirect_url(&self.origin, u).map_err(|e| ConnectorError::Transport(e.to_string()))?;
+                let parsed = validate_followup_url(&self.origin, &self.origin, &resolved, false, "Snowflake statementStatusUrl")
+                    .map_err(|e| ConnectorError::Transport(e.to_string()))?;
+                format!("{}://{}{}", parsed.scheme.as_str(), parsed.host_header, parsed.path_and_query)
+            }
+            None => format!("{}/api/v2/statements/{}", self.cfg.base_url, uri_encode_component(handle)),
         };
         let deadline = Instant::now() + self.cfg.io_timeout;
         let mut sleep_ms = INITIAL_POLL_MS;
         loop {
-            let resp = self.send_authed(HttpMethod::Get, &poll_url, b"")?;
+            let (resp, used_jwt) = self.send_authed(HttpMethod::Get, &poll_url, b"")?;
             match resp.status {
                 200 => return parse_statement_result(&resp.body),
                 202 | 429 | 503 if Instant::now() < deadline => {
@@ -256,29 +310,31 @@ impl SnowflakeClient {
                     sleep_ms = (sleep_ms * 2).min(MAX_POLL_MS);
                 }
                 202 => return Err(ConnectorError::Transport(format!("Snowflake async statement '{handle}' timed out"))),
-                _ => return Err(snowflake_http_error("GET /api/v2/statements poll", &resp)),
+                _ => return Err(snowflake_http_error("GET /api/v2/statements poll", &resp, &used_jwt)),
             }
         }
     }
 
-    fn send_statement_post(&self, request_id: Option<&str>, body: &[u8]) -> Result<HttpResponse, ConnectorError> {
+    fn send_statement_post(
+        &self, request_id: Option<&str>, is_retry: bool, body: &[u8],
+    ) -> Result<(HttpResponse, String), ConnectorError> {
         for attempt in 0..=MAX_TRANSIENT_RETRIES {
-            let url = match (request_id, attempt > 0) {
+            let url = match (request_id, is_retry || attempt > 0) {
                 (Some(rid), true) => format!("{}/api/v2/statements?requestId={}&retry=true", self.cfg.base_url, uri_encode_component(rid)),
                 (Some(rid), false) => format!("{}/api/v2/statements?requestId={}", self.cfg.base_url, uri_encode_component(rid)),
                 (None, _) => format!("{}/api/v2/statements", self.cfg.base_url),
             };
-            let resp = self.send_authed(HttpMethod::Post, &url, body)?;
+            let (resp, jwt) = self.send_authed(HttpMethod::Post, &url, body)?;
             if matches!(resp.status, 429 | 503) && attempt < MAX_TRANSIENT_RETRIES {
                 std::thread::sleep(Duration::from_millis(25u64 << attempt));
                 continue;
             }
-            return Ok(resp);
+            return Ok((resp, jwt));
         }
         Err(ConnectorError::Transport("Snowflake statement request exhausted retries".into()))
     }
 
-    fn send_authed(&self, method: HttpMethod, url: &str, body: &[u8]) -> Result<HttpResponse, ConnectorError> {
+    fn send_authed(&self, method: HttpMethod, url: &str, body: &[u8]) -> Result<(HttpResponse, String), ConnectorError> {
         for attempt in 0..2 {
             let jwt = self.mint_jwt()?;
             let mut hdrs = vec![
@@ -288,79 +344,14 @@ impl SnowflakeClient {
                 ("User-Agent", "DeltaRing/0.4"),
             ];
             if method == HttpMethod::Post { hdrs.push(("Content-Type", "application/json")); }
-            let resp = self.http.send(method, url, &HttpAuth::Bearer(jwt), &hdrs, body)
-                .map_err(|e| ConnectorError::Transport(format!("Snowflake HTTP error: {e}")))?;
+            let resp = self.http.send(method, url, &HttpAuth::Bearer(jwt.clone()), &hdrs, body)
+                .map_err(|e| ConnectorError::Transport(scrub_error_text(format!("Snowflake HTTP error: {e}"), &[&jwt])))?;
             if resp.status == 401 && attempt == 0 {
-                self.token_cache.invalidate();
+                self.token_cache.invalidate_if_matches(&jwt);
                 continue;
             }
-            return Ok(resp);
+            return Ok((resp, jwt));
         }
         Err(ConnectorError::Transport("Snowflake auth retry exhausted".into()))
-    }
-}
-
-fn parse_async_handle(body: &[u8]) -> Result<(String, Option<String>), ConnectorError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake 202 JSON: {e}")))?;
-    let handle = v.get("statementHandle").and_then(Value::as_str).filter(|s| !s.is_empty())
-        .ok_or_else(|| ConnectorError::Protocol("Snowflake 202 response missing statementHandle".into()))?.to_string();
-    Ok((handle, v.get("statementStatusUrl").and_then(Value::as_str).map(String::from)))
-}
-
-fn parse_data_matrix(val: &Value) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
-    let Some(rows_arr) = val.get("data").and_then(Value::as_array) else { return Ok(Vec::new()); };
-    rows_arr.iter().map(|r| {
-        let cells = r.as_array().ok_or_else(|| ConnectorError::Protocol("Snowflake data row is not a JSON array".into()))?;
-        Ok(cells.iter().map(|c| match c {
-            Value::Null => None, Value::String(s) => Some(s.clone()), other => Some(other.to_string()),
-        }).collect())
-    }).collect()
-}
-
-fn parse_partition_data(body: &[u8]) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake partition JSON: {e}")))?;
-    parse_data_matrix(&v)
-}
-
-fn parse_statement_result(body: &[u8]) -> Result<StatementResult, ConnectorError> {
-    let v: Value = serde_json::from_slice(body).map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake statement JSON: {e}")))?;
-    let statement_handle = v.get("statementHandle").and_then(Value::as_str).unwrap_or_default().to_string();
-    let data = parse_data_matrix(&v)?;
-    let meta = v.get("resultSetMetaData");
-    let num_rows = meta.and_then(|m| m.get("numRows")).and_then(Value::as_u64).unwrap_or(data.len() as u64);
-    let partition_row_counts: Vec<u64> = meta.and_then(|m| m.get("partitionInfo")).and_then(Value::as_array)
-        .map(|arr| arr.iter().map(|p| p.get("rowCount").and_then(Value::as_u64).unwrap_or(0)).collect())
-        .unwrap_or_default();
-    let total_partitions = if !partition_row_counts.is_empty() { partition_row_counts.len() } else if !data.is_empty() { 1 } else { 0 };
-    let columns = meta.and_then(|m| m.get("rowType")).and_then(Value::as_array).map(|arr| {
-        arr.iter().map(|c| SnowflakeColumnMeta {
-            name: c.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
-            sf_type: c.get("type").and_then(Value::as_str).unwrap_or("text").to_string(),
-            nullable: c.get("nullable").and_then(Value::as_bool).unwrap_or(true),
-            precision: c.get("precision").and_then(Value::as_u64).and_then(|x| u8::try_from(x).ok()),
-            scale: c.get("scale").and_then(Value::as_i64).and_then(|x| i8::try_from(x).ok()),
-            length: c.get("length").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()),
-        }).collect()
-    }).unwrap_or_default();
-    let sv = v.get("stats");
-    let stat = |k| sv.and_then(|s| s.get(k)).and_then(Value::as_u64).unwrap_or(0);
-    let stats = StatementStats {
-        num_rows_inserted: stat("numRowsInserted"), num_rows_updated: stat("numRowsUpdated"),
-        num_rows_deleted: stat("numRowsDeleted"), num_duplicate_rows_updated: stat("numDuplicateRowsUpdated"),
-    };
-    Ok(StatementResult { statement_handle, num_rows, total_partitions, partition_row_counts, columns, data, stats })
-}
-
-fn snowflake_http_error(ctx: &str, resp: &HttpResponse) -> ConnectorError {
-    let detail = serde_json::from_slice::<Value>(&resp.body).ok().map(|v| format!(
-        "code={} sqlState={} message={}",
-        v.get("code").and_then(Value::as_str).unwrap_or(""),
-        v.get("sqlState").and_then(Value::as_str).unwrap_or(""),
-        v.get("message").and_then(Value::as_str).unwrap_or(""),
-    )).unwrap_or_else(|| resp.body_lossy());
-    if resp.status >= 500 || matches!(resp.status, 401 | 403 | 429) {
-        ConnectorError::Transport(format!("Snowflake {ctx} failed HTTP {}: {detail}", resp.status))
-    } else {
-        ConnectorError::Protocol(format!("Snowflake {ctx} failed HTTP {}: {detail}", resp.status))
     }
 }

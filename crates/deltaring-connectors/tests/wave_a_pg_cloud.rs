@@ -184,6 +184,11 @@ fn handshake_with_params(s: &mut TcpStream, params: &[(&str, &str)]) -> Vec<(Str
         send_param_status(s, k, v);
     }
     write_pg_frame(s, b'Z', b"I");
+    if !kvs.iter().any(|(k, _)| k == "replication") {
+        let guc_sql = read_query_sql(s);
+        assert!(guc_sql.contains("SET DateStyle"), "expected post-startup SET GUCs, got: {guc_sql}");
+        send_cmd_ok(s, "SET", b'I');
+    }
     kvs
 }
 
@@ -265,9 +270,16 @@ fn startup_options_and_parameter_status_capabilities_wire_roundtrip() {
     assert_eq!(q3.capabilities().server_version_num, 110_022);
     assert!(!q3.capabilities().supports_pg12_catalog());
     assert!(!q3.capabilities().supports_attgenerated);
-    assert!(!q3.capabilities().supports_indnkeyatts);
-    assert!(!q3.capabilities().supports_relispartition);
+    assert!(q3.capabilities().supports_indnkeyatts, "PG 11 supports pg_index.indnkeyatts");
+    assert!(q3.capabilities().supports_relispartition, "PG 10+ supports pg_class.relispartition");
     q3.close().unwrap();
+
+    // PG 10.23 supports relispartition but NOT indnkeyatts or attgenerated
+    let pg10_caps = PgServerCapabilities::detect(PgFlavorSpec::Auto, "127.0.0.1", Some("10.23"), None, None);
+    assert!(pg10_caps.supports_relispartition);
+    assert!(!pg10_caps.supports_indnkeyatts);
+    assert!(!pg10_caps.supports_attgenerated);
+    assert!(!pg10_caps.supports_pg12_catalog());
 
     let cfg4 = PgReplicationClientConfig::new("127.0.0.1", port, "og", "db");
     let q4 = PgQueryClient::connect(&cfg4).unwrap();
@@ -308,17 +320,18 @@ fn catalog_omits_pg12_columns_on_pg11_and_opengauss_while_preserving_pg16() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let srv = thread::spawn(move || {
-        for &(version, expect_pg12) in &[
-            ("16.4", true),
-            ("11.22", false),
-            ("9.2.4 (openGauss 5.0.0 build a07d57c3)", false),
+        for &(version, expect_relispart, expect_indnkey, expect_attgen) in &[
+            ("16.4", true, true, true),
+            ("11.22", true, true, false),
+            ("10.23", true, false, false),
+            ("9.2.4 (openGauss 5.0.0 build a07d57c3)", false, false, false),
         ] {
             let (mut s, _) = listener.accept().unwrap();
             let _ = handshake_with_params(&mut s, &[("server_version", version)]);
 
             // 1. discover_database_tables_with_options(..., fold_partitioned_tables = true)
             let q_tbl = read_query_sql(&mut s);
-            assert_eq!(q_tbl.contains("relispartition"), expect_pg12, "version={version} q_tbl={q_tbl}");
+            assert_eq!(q_tbl.contains("relispartition"), expect_relispart, "version={version} q_tbl={q_tbl}");
             send_rows(
                 &mut s,
                 &[("oid", 26, -1), ("nspname", 19, -1), ("relname", 19, -1), ("relkind", 18, -1), ("relreplident", 18, -1)],
@@ -327,8 +340,8 @@ fn catalog_omits_pg12_columns_on_pg11_and_opengauss_while_preserving_pg16() {
             );
 
             let q_col = read_query_sql(&mut s);
-            assert_eq!(q_col.contains("attgenerated"), expect_pg12, "version={version} q_col={q_col}");
-            assert_eq!(q_col.contains("relispartition"), expect_pg12, "version={version} q_col={q_col}");
+            assert_eq!(q_col.contains("attgenerated"), expect_attgen, "version={version} q_col={q_col}");
+            assert_eq!(q_col.contains("relispartition"), expect_relispart, "version={version} q_col={q_col}");
             send_rows(
                 &mut s,
                 &[("oid", 26, -1), ("attname", 19, -1), ("atttypid", 26, -1), ("atttypmod", 23, -1)],
@@ -340,8 +353,8 @@ fn catalog_omits_pg12_columns_on_pg11_and_opengauss_while_preserving_pg16() {
             );
 
             let q_pk = read_query_sql(&mut s);
-            assert_eq!(q_pk.contains("indnkeyatts"), expect_pg12, "version={version} q_pk={q_pk}");
-            assert_eq!(q_pk.contains("WITH ORDINALITY"), expect_pg12, "version={version} q_pk={q_pk}");
+            assert_eq!(q_pk.contains("indnkeyatts"), expect_indnkey, "version={version} q_pk={q_pk}");
+            assert_eq!(q_pk.contains("WITH ORDINALITY"), expect_indnkey, "version={version} q_pk={q_pk}");
             send_rows(
                 &mut s,
                 &[("oid", 26, -1), ("attname", 19, -1)],
@@ -361,7 +374,7 @@ fn catalog_omits_pg12_columns_on_pg11_and_opengauss_while_preserving_pg16() {
                 b'I',
             );
             let q_s_col = read_query_sql(&mut s);
-            assert_eq!(q_s_col.contains("attgenerated"), expect_pg12, "version={version} q_s_col={q_s_col}");
+            assert_eq!(q_s_col.contains("attgenerated"), expect_attgen, "version={version} q_s_col={q_s_col}");
             send_rows(
                 &mut s,
                 &[("attname", 19, -1), ("atttypid", 26, -1), ("atttypmod", 23, -1), ("attnotnull", 16, -1)],
@@ -372,7 +385,7 @@ fn catalog_omits_pg12_columns_on_pg11_and_opengauss_while_preserving_pg16() {
                 b'I',
             );
             let q_s_pk = read_query_sql(&mut s);
-            assert_eq!(q_s_pk.contains("indnkeyatts"), expect_pg12, "version={version} q_s_pk={q_s_pk}");
+            assert_eq!(q_s_pk.contains("indnkeyatts"), expect_indnkey, "version={version} q_s_pk={q_s_pk}");
             send_rows(
                 &mut s,
                 &[("attname", 19, -1)],
@@ -384,7 +397,7 @@ fn catalog_omits_pg12_columns_on_pg11_and_opengauss_while_preserving_pg16() {
         }
     });
 
-    for _ in 0..3 {
+    for _ in 0..4 {
         let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "u", "db");
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         let tables = discover_database_tables_with_options(&mut client, Some(&["public"]), true).unwrap();

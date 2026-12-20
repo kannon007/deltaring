@@ -120,29 +120,46 @@ impl RedisClusterClient {
         Ok(client)
     }
 
-    /// Queries `CLUSTER SLOTS` and rebuilds the sorted slot ownership table.
+    /// Queries `CLUSTER SLOTS` across known live masters (falling back to seed) and rebuilds slot map.
     pub fn refresh_slots(&mut self) -> Result<(), ConnectorError> {
-        let (sh, sp) = (self.seed_cfg.host.clone(), self.seed_cfg.port);
-        let reply = self.conn_for(&sh, sp)?.exec_str_cmd(&["CLUSTER", "SLOTS"])?;
-        RedisClient::check_reply_ok(&reply, "CLUSTER SLOTS")?;
-        let items = reply
-            .into_array()
-            .ok_or_else(|| ConnectorError::Protocol("Redis CLUSTER SLOTS returned non-array".into()))?;
-        let mut parsed = Vec::with_capacity(items.len());
-        for entry in items {
-            let Some(arr) = entry.as_array().filter(|a| a.len() >= 3) else { continue };
-            let (Some(s), Some(e)) = (arr[0].as_i64(), arr[1].as_i64()) else { continue };
-            let Some(m) = arr[2].as_array().filter(|m| m.len() >= 2) else { continue };
-            let raw_host = m[0].as_str().unwrap_or("").trim();
-            let host = if raw_host.is_empty() { sh.clone() } else { raw_host.to_string() };
-            let Some(port) = m[1].as_i64().and_then(|p| u16::try_from(p).ok()) else { continue };
-            if (0..16_384).contains(&s) && (s..16_384).contains(&e) {
-                parsed.push(SlotRange { start: s as u16, end: e as u16, host, port });
+        let mut candidates = self.master_endpoints();
+        let seed = (self.seed_cfg.host.clone(), self.seed_cfg.port);
+        if !candidates.contains(&seed) { candidates.push(seed); }
+        let mut last_err = None;
+        for (h, p) in candidates {
+            let reply = match self.conn_for(&h, p).and_then(|c| c.exec_str_cmd(&["CLUSTER", "SLOTS"])) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.evict_conn(&h, p);
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+            if let Err(e) = RedisClient::check_reply_ok(&reply, "CLUSTER SLOTS") {
+                last_err = Some(e);
+                continue;
             }
+            let Some(items) = reply.into_array() else {
+                last_err = Some(ConnectorError::Protocol("Redis CLUSTER SLOTS returned non-array".into()));
+                continue;
+            };
+            let mut parsed = Vec::with_capacity(items.len());
+            for entry in items {
+                let Some(arr) = entry.as_array().filter(|a| a.len() >= 3) else { continue };
+                let (Some(s), Some(e)) = (arr[0].as_i64(), arr[1].as_i64()) else { continue };
+                let Some(m) = arr[2].as_array().filter(|m| m.len() >= 2) else { continue };
+                let raw_host = m[0].as_str().unwrap_or("").trim();
+                let host = if raw_host.is_empty() { h.clone() } else { raw_host.to_string() };
+                let Some(port) = m[1].as_i64().and_then(|pt| u16::try_from(pt).ok()) else { continue };
+                if (0..16_384).contains(&s) && (s..16_384).contains(&e) {
+                    parsed.push(SlotRange { start: s as u16, end: e as u16, host, port });
+                }
+            }
+            parsed.sort_by_key(|r| r.start);
+            self.slots = parsed;
+            return Ok(());
         }
-        parsed.sort_by_key(|r| r.start);
-        self.slots = parsed;
-        Ok(())
+        Err(last_err.unwrap_or_else(|| ConnectorError::Transport("Redis CLUSTER SLOTS failed on all nodes".into())))
     }
 
     pub fn slot_ranges(&self) -> &[SlotRange] {
@@ -167,8 +184,15 @@ impl RedisClusterClient {
         uniq
     }
 
+    pub fn evict_conn(&mut self, host: &str, port: u16) {
+        self.conns.remove(&(host.to_string(), port));
+    }
+
     pub fn conn_for(&mut self, host: &str, port: u16) -> Result<&mut RedisClient, ConnectorError> {
         let key = (host.to_string(), port);
+        if self.conns.get(&key).is_some_and(RedisClient::is_poisoned) {
+            self.conns.remove(&key);
+        }
         if !self.conns.contains_key(&key) {
             let conn = RedisClient::connect(self.seed_cfg.with_endpoint(host, port))?;
             self.conns.insert(key.clone(), conn);
@@ -273,17 +297,18 @@ impl RedisClusterClient {
 
     #[allow(clippy::too_many_arguments)]
     fn flush_chunk(
-        &mut self,
-        host: &str,
-        port: u16,
-        wire_buf: &[u8],
-        wire_cmds: usize,
-        sent_meta: &[(usize, bool)],
-        results: &mut [Option<RespValue>],
-        next_pending: &mut Vec<(usize, String, u16, bool)>,
-        saw_moved: &mut bool,
+        &mut self, host: &str, port: u16, wire_buf: &[u8], wire_cmds: usize, sent_meta: &[(usize, bool)],
+        results: &mut [Option<RespValue>], next_pending: &mut Vec<(usize, String, u16, bool)>, saw_moved: &mut bool,
     ) -> Result<(), ConnectorError> {
-        let replies = self.conn_for(host, port)?.exec_pipeline(wire_buf, wire_cmds)?;
+        let replies = match self.conn_for(host, port).and_then(|c| c.exec_pipeline(wire_buf, wire_cmds)) {
+            Ok(r) => r,
+            Err(e) => {
+                if matches!(e, ConnectorError::Transport(_) | ConnectorError::Io(_)) {
+                    self.evict_conn(host, port);
+                }
+                return Err(e);
+            }
+        };
         let mut r_iter = replies.into_iter();
         for &(idx, ask) in sent_meta {
             if ask {
@@ -311,67 +336,10 @@ impl RedisClusterClient {
         }
         Ok(())
     }
-}
-
-/// Unified Standalone or Cluster Redis session shared by Sink, Source, CDC, and Doctor.
-pub enum RedisSession {
-    Standalone(RedisClient),
-    Cluster(RedisClusterClient),
-}
-
-impl RedisSession {
-    pub fn connect(cfg: RedisClientConfig) -> Result<Self, ConnectorError> {
-        if cfg.cluster_mode {
-            Ok(Self::Cluster(RedisClusterClient::connect(cfg)?))
-        } else {
-            Ok(Self::Standalone(RedisClient::connect(cfg)?))
-        }
-    }
-
-    #[inline]
-    pub fn is_cluster(&self) -> bool {
-        matches!(self, Self::Cluster(_))
-    }
-
-    pub fn scan_nodes(&self) -> Vec<(String, u16)> {
-        match self {
-            Self::Standalone(c) => vec![(c.endpoint().0.to_string(), c.endpoint().1)],
-            Self::Cluster(cl) => cl.master_endpoints(),
-        }
-    }
-
-    pub fn conn_for(&mut self, host: &str, port: u16) -> Result<&mut RedisClient, ConnectorError> {
-        match self {
-            Self::Standalone(c) => Ok(c),
-            Self::Cluster(cl) => cl.conn_for(host, port),
-        }
-    }
-
-    pub fn exec_keyed_cmd(&mut self, key: &[u8], args: &[&[u8]]) -> Result<RespValue, ConnectorError> {
-        match self {
-            Self::Standalone(c) => c.exec_cmd(args),
-            Self::Cluster(cl) => cl.exec_keyed_cmd(key, args),
-        }
-    }
-
-    pub fn group_keys_by_owner(&self, keys: &[String]) -> Vec<((String, u16), Vec<String>)> {
-        match self {
-            Self::Standalone(c) => vec![((c.endpoint().0.to_string(), c.endpoint().1), keys.to_vec())],
-            Self::Cluster(cl) => {
-                let mut groups: BTreeMap<(String, u16), Vec<String>> = BTreeMap::new();
-                for k in keys {
-                    let (h, p) = cl.slot_owner(hash_slot(k.as_bytes()));
-                    groups.entry((h.to_string(), p)).or_default().push(k.clone());
-                }
-                groups.into_iter().collect()
-            }
-        }
-    }
 
     pub fn set_read_timeout_all(&mut self, dur: Option<Duration>) -> Result<(), ConnectorError> {
-        match self {
-            Self::Standalone(c) => c.set_read_timeout(dur),
-            Self::Cluster(cl) => cl.conns.values().try_for_each(|c| c.set_read_timeout(dur)),
-        }
+        self.conns.values_mut().try_for_each(|c| c.set_read_timeout(dur))
     }
 }
+
+pub use super::session::RedisSession;

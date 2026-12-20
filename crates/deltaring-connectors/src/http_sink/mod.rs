@@ -10,6 +10,7 @@ pub mod codec;
 pub mod doctor;
 pub mod sink;
 
+use std::fmt;
 use std::time::Duration;
 
 use deltaring_connector::{
@@ -29,7 +30,7 @@ pub(crate) const HTTP_SINK_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const ERROR_BODY_SNIPPET_BYTES: usize = 512;
 
 /// Pre-validated auth, headers, and redaction table shared by [`HttpBulkSink`] and live doctor.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct ResolvedHttpMeta {
     pub(crate) auth: HttpAuth,
     pub(crate) base_headers: Vec<(String, String)>,
@@ -38,6 +39,21 @@ pub(crate) struct ResolvedHttpMeta {
     pub(crate) hmac_secret: Option<Vec<u8>>,
     pub(crate) idempotency_header: Option<String>,
     pub(crate) secrets: Vec<String>,
+}
+
+impl fmt::Debug for ResolvedHttpMeta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let header_names: Vec<&str> = self.base_headers.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("ResolvedHttpMeta")
+            .field("auth", &self.auth)
+            .field("header_names", &header_names)
+            .field("has_custom_content_type", &self.has_custom_content_type)
+            .field("hmac_header", &self.hmac_header)
+            .field("hmac_secret", &self.hmac_secret.as_ref().map(|_| "***REDACTED***"))
+            .field("idempotency_header", &self.idempotency_header)
+            .field("secrets_count", &self.secrets.len())
+            .finish()
+    }
 }
 
 impl ResolvedHttpMeta {
@@ -58,6 +74,10 @@ impl ResolvedHttpMeta {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
+        push_url_secrets(&cfg.url, &mut secrets);
+        if let Some(ref hu) = cfg.health_url {
+            push_url_secrets(hu, &mut secrets);
+        }
 
         let mut base_headers: Vec<(String, String)> = Vec::with_capacity(cfg.headers.len() + 2);
         let mut has_custom_content_type = false;
@@ -212,6 +232,54 @@ pub(crate) fn sanitize_url_for_log(raw: &str) -> String {
             format!("{}://{}{}", p.scheme.as_str(), host_clean, path_only)
         }
         Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+fn push_url_secrets(raw: &str, secrets: &mut Vec<String>) {
+    let t = raw.trim();
+    if t.is_empty() {
+        return;
+    }
+    let after_scheme = t.split_once("://").map_or(t, |(_, r)| r);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let has_userinfo = authority.contains('@');
+    let query = t.split_once('?').map(|(_, q)| q.split_once('#').map_or(q, |(qq, _)| qq));
+    if has_userinfo || query.is_some() {
+        secrets.push(t.to_string());
+    }
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        if !userinfo.is_empty() {
+            secrets.push(format!("{userinfo}@"));
+            if let Some((_, pw)) = userinfo.split_once(':') {
+                if !pw.is_empty() {
+                    secrets.push(pw.to_string());
+                }
+            }
+        }
+    }
+    if let Some(q) = query {
+        if !q.is_empty() {
+            secrets.push(format!("?{q}"));
+            for pair in q.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    if !v.is_empty() {
+                        secrets.push(pair.to_string());
+                        let kl = k.to_ascii_lowercase();
+                        let looks_secret = kl.contains("token")
+                            || kl.contains("key")
+                            || kl.contains("secret")
+                            || kl.contains("pass")
+                            || kl.contains("auth")
+                            || kl.contains("sig")
+                            || kl.contains("pwd")
+                            || kl.contains("cred");
+                        if looks_secret || v.len() >= 4 {
+                            secrets.push(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

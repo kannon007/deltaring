@@ -5,9 +5,10 @@
 //! hot-path message decoding performs **zero HTTP requests** after the first message per schema ID.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deltaring_connector::{
     ConnectorError, DoctorCheck, SchemaRegistryAuthMode, SchemaRegistryConfig,
@@ -22,6 +23,8 @@ use crate::http_sync::{
 const SR_ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/json";
 const SR_CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
 const MAX_SR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const NEG_CACHE_MAX_ENTRIES: usize = 1024;
+const NEG_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Immutable schema record returned by Confluent / Redpanda / Karapace Schema Registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,9 +57,7 @@ struct RegisterSchemaRequest<'a> {
 }
 
 #[derive(Deserialize)]
-struct RegisterSchemaResponse {
-    id: u32,
-}
+struct RegisterSchemaResponse { id: u32 }
 
 /// Normalizes Schema Registry `schemaType` strings to canonical `"AVRO"`, `"PROTOBUF"`, or `"JSON"`.
 pub fn normalize_schema_type(raw: Option<&str>) -> String {
@@ -76,51 +77,46 @@ pub fn normalize_schema_type(raw: Option<&str>) -> String {
 }
 
 /// Computes the Schema Registry subject name according to Confluent subject naming strategy.
-pub fn subject_name(
-    strategy: SchemaRegistrySubjectStrategy,
-    topic: &str,
-    record_name: Option<&str>,
-) -> Result<String, ConnectorError> {
+pub fn subject_name(strategy: SchemaRegistrySubjectStrategy, topic: &str, record_name: Option<&str>) -> Result<String, ConnectorError> {
     let clean_topic = topic.trim();
+    let req_rec = |msg: &str| record_name.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput(msg.into()));
     match strategy {
         SchemaRegistrySubjectStrategy::TopicName => {
-            if clean_topic.is_empty() {
-                return Err(ConnectorError::InvalidInput("topic must be non-empty for topic_name strategy".into()));
-            }
+            if clean_topic.is_empty() { return Err(ConnectorError::InvalidInput("topic must be non-empty for topic_name strategy".into())); }
             Ok(format!("{clean_topic}-value"))
         }
-        SchemaRegistrySubjectStrategy::RecordName => {
-            let rec = record_name.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                ConnectorError::InvalidInput(
-                    "subject_strategy=record_name requires schema_registry.record_name".into(),
-                )
-            })?;
-            Ok(rec.to_string())
-        }
+        SchemaRegistrySubjectStrategy::RecordName => Ok(req_rec("subject_strategy=record_name requires schema_registry.record_name")?.to_string()),
         SchemaRegistrySubjectStrategy::TopicRecordName => {
-            if clean_topic.is_empty() {
-                return Err(ConnectorError::InvalidInput(
-                    "topic must be non-empty for topic_record_name strategy".into(),
-                ));
-            }
-            let rec = record_name.map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                ConnectorError::InvalidInput(
-                    "subject_strategy=topic_record_name requires schema_registry.record_name".into(),
-                )
-            })?;
-            Ok(format!("{clean_topic}-{rec}"))
+            if clean_topic.is_empty() { return Err(ConnectorError::InvalidInput("topic must be non-empty for topic_record_name strategy".into())); }
+            Ok(format!("{clean_topic}-{}", req_rec("subject_strategy=topic_record_name requires schema_registry.record_name")?))
         }
     }
 }
 
 /// Pooled, thread-safe, multi-URL Schema Registry HTTP client with immutable `schema_id` cache.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SchemaRegistryClient {
     urls: Vec<String>,
     http: SyncHttpClient,
     auth: HttpAuth,
     active_idx: Arc<AtomicUsize>,
     by_id: Arc<RwLock<HashMap<u32, Arc<RegisteredSchema>>>>,
+    not_found_by_id: Arc<RwLock<HashMap<u32, Instant>>>,
+}
+
+impl fmt::Debug for SchemaRegistryClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let auth_mode = match &self.auth {
+            HttpAuth::None => "none",
+            HttpAuth::Basic { .. } => "basic(REDACTED)",
+            HttpAuth::Bearer(_) => "bearer(REDACTED)",
+        };
+        f.debug_struct("SchemaRegistryClient")
+            .field("urls_count", &self.urls.len())
+            .field("auth", &auth_mode)
+            .field("cached_schemas", &self.cached_schema_count())
+            .finish()
+    }
 }
 
 impl SchemaRegistryClient {
@@ -155,19 +151,14 @@ impl SchemaRegistryClient {
             auth,
             active_idx: Arc::new(AtomicUsize::new(0)),
             by_id: Arc::new(RwLock::new(HashMap::new())),
+            not_found_by_id: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
-    pub fn urls(&self) -> &[String] {
-        &self.urls
-    }
+    pub fn urls(&self) -> &[String] { &self.urls }
 
     /// Computes subject name from strategy, topic, and optional record name.
-    pub fn subject_name(
-        strategy: SchemaRegistrySubjectStrategy,
-        topic: &str,
-        record_name: Option<&str>,
-    ) -> Result<String, ConnectorError> {
+    pub fn subject_name(strategy: SchemaRegistrySubjectStrategy, topic: &str, record_name: Option<&str>) -> Result<String, ConnectorError> {
         subject_name(strategy, topic, record_name)
     }
 
@@ -184,9 +175,27 @@ impl SchemaRegistryClient {
         if let Some(cached) = self.by_id.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
             return Ok(Arc::clone(cached));
         }
+        if let Some(&exp) = self.not_found_by_id.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
+            if Instant::now() < exp {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "schema registry schema_id {id} not found (HTTP 404, cached)"
+                )));
+            }
+        }
         let path = format!("/schemas/ids/{id}");
         let resp = self.send_with_failover(HttpMethod::Get, &path, &[("Accept", SR_ACCEPT)], b"")?;
         if resp.status == 404 {
+            let now = Instant::now();
+            let mut neg = self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner());
+            if neg.len() >= NEG_CACHE_MAX_ENTRIES {
+                neg.retain(|_, exp| *exp > now);
+                if neg.len() >= NEG_CACHE_MAX_ENTRIES {
+                    if let Some(&oldest) = neg.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k) {
+                        neg.remove(&oldest);
+                    }
+                }
+            }
+            neg.insert(id, now + NEG_CACHE_TTL);
             return Err(ConnectorError::InvalidInput(format!(
                 "schema registry schema_id {id} not found (HTTP 404)"
             )));
@@ -200,6 +209,7 @@ impl SchemaRegistryClient {
             schema_type: normalize_schema_type(parsed.schema_type.as_deref()),
             schema: parsed.schema,
         });
+        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
         let mut guard = self.by_id.write().unwrap_or_else(|e| e.into_inner());
         let entry = guard.entry(id).or_insert_with(|| Arc::clone(&reg));
         Ok(Arc::clone(entry))
@@ -231,42 +241,25 @@ impl SchemaRegistryClient {
             schema_type: normalize_schema_type(parsed.schema_type.as_deref()),
             schema: parsed.schema,
         });
+        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&reg.id);
         let mut guard = self.by_id.write().unwrap_or_else(|e| e.into_inner());
         guard.entry(reg.id).or_insert_with(|| Arc::clone(&reg));
         Ok(Some(reg))
     }
 
     /// Registers a schema under `subject` (`POST /subjects/{subject}/versions`) and caches its ID.
-    pub fn register_schema(
-        &self,
-        subject: &str,
-        schema_type: &str,
-        schema_str: &str,
-    ) -> Result<u32, ConnectorError> {
+    pub fn register_schema(&self, subject: &str, schema_type: &str, schema_str: &str) -> Result<u32, ConnectorError> {
         let norm_type = normalize_schema_type(Some(schema_type));
-        let enc = uri_encode_component(subject);
-        let path = format!("/subjects/{enc}/versions");
-        let body = serde_json::to_vec(&RegisterSchemaRequest {
-            schema: schema_str,
-            schema_type: &norm_type,
-        })
-        .map_err(|e| ConnectorError::InvalidInput(format!("failed to serialize SR register payload: {e}")))?;
-        let headers = [("Content-Type", SR_CONTENT_TYPE), ("Accept", SR_ACCEPT)];
-        let resp = self.send_with_failover(HttpMethod::Post, &path, &headers, &body)?;
+        let path = format!("/subjects/{}/versions", uri_encode_component(subject));
+        let body = serde_json::to_vec(&RegisterSchemaRequest { schema: schema_str, schema_type: &norm_type })
+            .map_err(|e| ConnectorError::InvalidInput(format!("failed to serialize SR register payload: {e}")))?;
+        let resp = self.send_with_failover(HttpMethod::Post, &path, &[("Content-Type", SR_CONTENT_TYPE), ("Accept", SR_ACCEPT)], &body)?;
         check_sr_status("POST", &path, &resp)?;
-        let parsed: RegisterSchemaResponse = serde_json::from_slice(&resp.body).map_err(|e| {
-            ConnectorError::Protocol(format!("invalid Schema Registry JSON for POST {path}: {e}"))
-        })?;
-        let reg = Arc::new(RegisteredSchema {
-            id: parsed.id,
-            schema_type: norm_type,
-            schema: schema_str.to_string(),
-        });
-        self.by_id
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(parsed.id)
-            .or_insert(reg);
+        let parsed: RegisterSchemaResponse = serde_json::from_slice(&resp.body)
+            .map_err(|e| ConnectorError::Protocol(format!("invalid Schema Registry JSON for POST {path}: {e}")))?;
+        let reg = Arc::new(RegisteredSchema { id: parsed.id, schema_type: norm_type, schema: schema_str.to_string() });
+        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&parsed.id);
+        self.by_id.write().unwrap_or_else(|e| e.into_inner()).entry(parsed.id).or_insert(reg);
         Ok(parsed.id)
     }
 
@@ -339,7 +332,9 @@ fn check_sr_status(method: &str, path: &str, resp: &HttpResponse) -> Result<(), 
 fn body_snippet(body: &[u8]) -> String {
     let s = String::from_utf8_lossy(body);
     let trimmed = s.trim();
-    if trimmed.len() <= 200 { trimmed.to_string() } else { format!("{}...", &trimmed[..200]) }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(200).collect();
+    if chars.next().is_some() { format!("{prefix}...") } else { prefix }
 }
 
 /// Runs live Schema Registry `doctor` checks (`GET /subjects`, auth, and subject existence when `auto_register == false`).
@@ -358,7 +353,7 @@ pub fn check_sr_doctor(
         match SchemaRegistryClient::subject_name(sr.subject_strategy, topic, sr.record_name.as_deref()) {
             Ok(subj) if subjects.iter().any(|s| s == &subj) => checks.push(DoctorCheck::pass(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' registered in Schema Registry"))),
             Ok(subj) if sr.auto_register => checks.push(DoctorCheck::pass(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' absent (auto_register=true)"))),
-            Ok(subj) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' not found in Schema Registry and auto_register=false"), Some(format!("POST {}/subjects/{subj}/versions or set schema_registry.auto_register: true", sr.urls[0])))),
+            Ok(subj) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' not found in Schema Registry and auto_register=false"), Some(scrub(format!("POST {}/subjects/{subj}/versions or set schema_registry.auto_register: true", sr.urls[0]))))),
             Err(e) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{topic}"), scrub(e.to_string()), None)),
         }
     }

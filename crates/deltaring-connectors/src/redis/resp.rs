@@ -5,13 +5,33 @@
 //! Array `*`, Null `_`, Boolean `#`, Double `,`, Map `%`, Set `~`, VerbatimString `=`,
 //! Attribute `|`, and Push `>`.
 
-use std::io::{BufRead, ErrorKind, Write};
+use std::io::{BufRead, ErrorKind, Read as _, Write};
 
 use deltaring_connector::ConnectorError;
 
 const MAX_RESP_DEPTH: usize = 32;
+const MAX_RESP_LINE_BYTES: u64 = 65_537;
 const MAX_RESP_BULK_LEN: usize = 64 * 1024 * 1024;
+const MAX_RESP_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESP_ELEMENTS: usize = 4 * 1024 * 1024;
+const INITIAL_BULK_CAP: usize = 64 * 1024;
+
+struct FrameBudget {
+    rem_bytes: usize,
+    rem_elements: usize,
+}
+
+impl FrameBudget {
+    fn new() -> Self { Self { rem_bytes: MAX_RESP_FRAME_BYTES, rem_elements: MAX_RESP_ELEMENTS } }
+    fn charge_elem(&mut self, n: usize) -> Result<(), ConnectorError> {
+        self.rem_elements = self.rem_elements.checked_sub(n).ok_or_else(|| ConnectorError::Protocol("RESP frame element budget exceeded".into()))?;
+        Ok(())
+    }
+    fn charge_bytes(&mut self, n: usize) -> Result<(), ConnectorError> {
+        self.rem_bytes = self.rem_bytes.checked_sub(n).ok_or_else(|| ConnectorError::Protocol("RESP frame byte budget exceeded".into()))?;
+        Ok(())
+    }
+}
 
 /// Decoded RESP2 / RESP3 protocol value.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,80 +154,35 @@ pub fn write_command<W: Write>(w: &mut W, args: &[&[u8]]) -> Result<(), Connecto
 /// Appends any [`RespValue`] encoded in RESP2/RESP3 wire format into `buf`.
 pub fn encode_resp_value(buf: &mut Vec<u8>, val: &RespValue) {
     match val {
-        RespValue::SimpleString(s) => {
-            buf.push(b'+');
-            buf.extend_from_slice(s.as_bytes());
-            buf.extend_from_slice(b"\r\n");
-        }
-        RespValue::Error(s) => {
-            buf.push(b'-');
-            buf.extend_from_slice(s.as_bytes());
-            buf.extend_from_slice(b"\r\n");
-        }
+        RespValue::SimpleString(s) => { buf.push(b'+'); buf.extend_from_slice(s.as_bytes()); buf.extend_from_slice(b"\r\n"); }
+        RespValue::Error(s) => { buf.push(b'-'); buf.extend_from_slice(s.as_bytes()); buf.extend_from_slice(b"\r\n"); }
         RespValue::Integer(n) => {
             buf.push(b':');
-            if *n < 0 {
-                buf.push(b'-');
-            }
+            if *n < 0 { buf.push(b'-'); }
             push_u64_ascii(buf, n.unsigned_abs());
             buf.extend_from_slice(b"\r\n");
         }
-        RespValue::BulkString(b) => {
-            push_prefixed_len(buf, b'$', b.len());
-            buf.extend_from_slice(b);
-            buf.extend_from_slice(b"\r\n");
-        }
-        RespValue::Array(items) => {
-            push_prefixed_len(buf, b'*', items.len());
-            for item in items {
-                encode_resp_value(buf, item);
-            }
-        }
+        RespValue::BulkString(b) => { push_prefixed_len(buf, b'$', b.len()); buf.extend_from_slice(b); buf.extend_from_slice(b"\r\n"); }
+        RespValue::Array(items) => { push_prefixed_len(buf, b'*', items.len()); for item in items { encode_resp_value(buf, item); } }
         RespValue::Null => buf.extend_from_slice(b"_\r\n"),
         RespValue::Boolean(b) => buf.extend_from_slice(if *b { b"#t\r\n" } else { b"#f\r\n" }),
         RespValue::Double(d) => {
             buf.push(b',');
-            if d.is_nan() {
-                buf.extend_from_slice(b"nan");
-            } else if *d == f64::INFINITY {
-                buf.extend_from_slice(b"inf");
-            } else if *d == f64::NEG_INFINITY {
-                buf.extend_from_slice(b"-inf");
-            } else {
-                buf.extend_from_slice(d.to_string().as_bytes());
-            }
+            if d.is_nan() { buf.extend_from_slice(b"nan"); }
+            else if *d == f64::INFINITY { buf.extend_from_slice(b"inf"); }
+            else if *d == f64::NEG_INFINITY { buf.extend_from_slice(b"-inf"); }
+            else { buf.extend_from_slice(d.to_string().as_bytes()); }
             buf.extend_from_slice(b"\r\n");
         }
-        RespValue::Map(pairs) => {
-            push_prefixed_len(buf, b'%', pairs.len());
-            for (k, v) in pairs {
-                encode_resp_value(buf, k);
-                encode_resp_value(buf, v);
-            }
-        }
-        RespValue::Set(items) => {
-            push_prefixed_len(buf, b'~', items.len());
-            for item in items {
-                encode_resp_value(buf, item);
-            }
-        }
+        RespValue::Map(pairs) => { push_prefixed_len(buf, b'%', pairs.len()); for (k, v) in pairs { encode_resp_value(buf, k); encode_resp_value(buf, v); } }
+        RespValue::Set(items) => { push_prefixed_len(buf, b'~', items.len()); for item in items { encode_resp_value(buf, item); } }
         RespValue::VerbatimString { encoding, data } => {
             let mut enc = [b' '; 3];
-            for (dst, src) in enc.iter_mut().zip(encoding.as_bytes()) {
-                *dst = *src;
-            }
+            for (dst, src) in enc.iter_mut().zip(encoding.as_bytes()) { *dst = *src; }
             push_prefixed_len(buf, b'=', 4 + data.len());
-            buf.extend_from_slice(&enc);
-            buf.push(b':');
-            buf.extend_from_slice(data);
-            buf.extend_from_slice(b"\r\n");
+            buf.extend_from_slice(&enc); buf.push(b':'); buf.extend_from_slice(data); buf.extend_from_slice(b"\r\n");
         }
-        RespValue::Push(items) => {
-            push_prefixed_len(buf, b'>', items.len());
-            for item in items {
-                encode_resp_value(buf, item);
-            }
-        }
+        RespValue::Push(items) => { push_prefixed_len(buf, b'>', items.len()); for item in items { encode_resp_value(buf, item); } }
     }
 }
 
@@ -222,16 +197,21 @@ pub fn write_resp_value<W: Write>(w: &mut W, val: &RespValue) -> Result<(), Conn
 /// Streaming RESP2 / RESP3 decoder over any `BufRead`.
 pub fn read_resp_value<R: BufRead>(r: &mut R) -> Result<RespValue, ConnectorError> {
     let mut line = Vec::with_capacity(128);
-    read_resp_inner(r, &mut line, 0)
+    let mut budget = FrameBudget::new();
+    read_resp_inner(r, &mut line, 0, &mut budget)
 }
 
 fn read_crlf_line<R: BufRead>(r: &mut R, line: &mut Vec<u8>) -> Result<(), ConnectorError> {
     line.clear();
-    if r.read_until(b'\n', line)? == 0 {
+    let n = r.take(MAX_RESP_LINE_BYTES).read_until(b'\n', line)?;
+    if n == 0 {
         return Err(ConnectorError::Io(std::io::Error::new(
             ErrorKind::UnexpectedEof,
             "unexpected EOF while reading RESP frame",
         )));
+    }
+    if !line.ends_with(b"\n") {
+        return Err(ConnectorError::Protocol("RESP header line exceeds 64 KiB limit".into()));
     }
     if line.len() < 2 || line[line.len() - 2] != b'\r' {
         return Err(ConnectorError::Protocol("RESP frame missing CRLF terminator".into()));
@@ -247,12 +227,23 @@ fn parse_len(raw: &[u8]) -> Result<isize, ConnectorError> {
         .map_err(|_| ConnectorError::Protocol(format!("invalid RESP length '{s}'")))
 }
 
-fn read_bulk_bytes<R: BufRead>(r: &mut R, len: usize) -> Result<Vec<u8>, ConnectorError> {
+fn read_bulk_bytes<R: BufRead>(r: &mut R, len: usize, budget: &mut FrameBudget) -> Result<Vec<u8>, ConnectorError> {
     if len > MAX_RESP_BULK_LEN {
         return Err(ConnectorError::Protocol(format!("RESP bulk length {len} exceeds limit")));
     }
-    let mut data = vec![0u8; len];
-    r.read_exact(&mut data)?;
+    budget.charge_bytes(len)?;
+    let mut data = Vec::with_capacity(len.min(INITIAL_BULK_CAP));
+    let mut rem = len;
+    let mut chunk = [0u8; 8192];
+    while rem > 0 {
+        let want = rem.min(chunk.len());
+        match r.read(&mut chunk[..want]) {
+            Ok(0) => return Err(ConnectorError::Io(std::io::Error::new(ErrorKind::UnexpectedEof, "unexpected EOF in RESP bulk payload"))),
+            Ok(n) => { data.extend_from_slice(&chunk[..n]); rem -= n; }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ConnectorError::Io(e)),
+        }
+    }
     let mut crlf = [0u8; 2];
     r.read_exact(&mut crlf)?;
     if crlf != *b"\r\n" {
@@ -261,35 +252,37 @@ fn read_bulk_bytes<R: BufRead>(r: &mut R, len: usize) -> Result<Vec<u8>, Connect
     Ok(data)
 }
 
-fn read_seq<R: BufRead>(r: &mut R, line: &mut Vec<u8>, count: usize, depth: usize) -> Result<Vec<RespValue>, ConnectorError> {
-    if count > MAX_RESP_ELEMENTS {
+fn read_seq<R: BufRead>(r: &mut R, line: &mut Vec<u8>, count: usize, depth: usize, budget: &mut FrameBudget) -> Result<Vec<RespValue>, ConnectorError> {
+    if count > MAX_RESP_ELEMENTS || count > budget.rem_elements {
         return Err(ConnectorError::Protocol(format!("RESP collection length {count} exceeds limit")));
     }
     let mut out = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        out.push(read_resp_inner(r, line, depth + 1)?);
+        out.push(read_resp_inner(r, line, depth + 1, budget)?);
     }
     Ok(out)
 }
 
-fn read_pairs<R: BufRead>(r: &mut R, line: &mut Vec<u8>, count: usize, depth: usize) -> Result<Vec<(RespValue, RespValue)>, ConnectorError> {
-    if count > MAX_RESP_ELEMENTS {
+fn read_pairs<R: BufRead>(r: &mut R, line: &mut Vec<u8>, count: usize, depth: usize, budget: &mut FrameBudget) -> Result<Vec<(RespValue, RespValue)>, ConnectorError> {
+    if count > MAX_RESP_ELEMENTS || count.saturating_mul(2) > budget.rem_elements {
         return Err(ConnectorError::Protocol(format!("RESP map length {count} exceeds limit")));
     }
     let mut pairs = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        let k = read_resp_inner(r, line, depth + 1)?;
-        let v = read_resp_inner(r, line, depth + 1)?;
+        let k = read_resp_inner(r, line, depth + 1, budget)?;
+        let v = read_resp_inner(r, line, depth + 1, budget)?;
         pairs.push((k, v));
     }
     Ok(pairs)
 }
 
-fn read_resp_inner<R: BufRead>(r: &mut R, line: &mut Vec<u8>, depth: usize) -> Result<RespValue, ConnectorError> {
+fn read_resp_inner<R: BufRead>(r: &mut R, line: &mut Vec<u8>, depth: usize, budget: &mut FrameBudget) -> Result<RespValue, ConnectorError> {
     if depth > MAX_RESP_DEPTH {
         return Err(ConnectorError::Protocol("RESP nesting depth exceeded".into()));
     }
+    budget.charge_elem(1)?;
     read_crlf_line(r, line)?;
+    budget.charge_bytes(line.len())?;
     let Some((&prefix, rest)) = line.split_first() else {
         return Err(ConnectorError::Protocol("empty RESP frame header".into()));
     };
@@ -303,15 +296,15 @@ fn read_resp_inner<R: BufRead>(r: &mut R, line: &mut Vec<u8>, depth: usize) -> R
         }
         b'$' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Null),
-            n => Ok(RespValue::BulkString(read_bulk_bytes(r, n as usize)?)),
+            n => Ok(RespValue::BulkString(read_bulk_bytes(r, n as usize, budget)?)),
         },
         b'!' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Error(String::new())),
-            n => Ok(RespValue::Error(String::from_utf8_lossy(&read_bulk_bytes(r, n as usize)?).into_owned())),
+            n => Ok(RespValue::Error(String::from_utf8_lossy(&read_bulk_bytes(r, n as usize, budget)?).into_owned())),
         },
         b'*' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Null),
-            n => Ok(RespValue::Array(read_seq(r, line, n as usize, depth)?)),
+            n => Ok(RespValue::Array(read_seq(r, line, n as usize, depth, budget)?)),
         },
         b'_' if rest.is_empty() => Ok(RespValue::Null),
         b'#' => match rest {
@@ -331,21 +324,18 @@ fn read_resp_inner<R: BufRead>(r: &mut R, line: &mut Vec<u8>, depth: usize) -> R
         }
         b'%' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Null),
-            n => Ok(RespValue::Map(read_pairs(r, line, n as usize, depth)?)),
+            n => Ok(RespValue::Map(read_pairs(r, line, n as usize, depth, budget)?)),
         },
         b'~' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Null),
-            n => Ok(RespValue::Set(read_seq(r, line, n as usize, depth)?)),
+            n => Ok(RespValue::Set(read_seq(r, line, n as usize, depth, budget)?)),
         },
         b'=' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Null),
             n => {
-                let raw = read_bulk_bytes(r, n as usize)?;
+                let raw = read_bulk_bytes(r, n as usize, budget)?;
                 if raw.len() >= 4 && raw[3] == b':' {
-                    Ok(RespValue::VerbatimString {
-                        encoding: String::from_utf8_lossy(&raw[..3]).into_owned(),
-                        data: raw[4..].to_vec(),
-                    })
+                    Ok(RespValue::VerbatimString { encoding: String::from_utf8_lossy(&raw[..3]).into_owned(), data: raw[4..].to_vec() })
                 } else {
                     Ok(RespValue::VerbatimString { encoding: String::new(), data: raw })
                 }
@@ -353,14 +343,12 @@ fn read_resp_inner<R: BufRead>(r: &mut R, line: &mut Vec<u8>, depth: usize) -> R
         },
         b'>' => match parse_len(rest)? {
             n if n < 0 => Ok(RespValue::Push(Vec::new())),
-            n => Ok(RespValue::Push(read_seq(r, line, n as usize, depth)?)),
+            n => Ok(RespValue::Push(read_seq(r, line, n as usize, depth, budget)?)),
         },
         b'|' => {
             let n = parse_len(rest)?;
-            if n > 0 {
-                let _ = read_pairs(r, line, n as usize, depth)?;
-            }
-            read_resp_inner(r, line, depth + 1)
+            if n > 0 { let _ = read_pairs(r, line, n as usize, depth, budget)?; }
+            read_resp_inner(r, line, depth + 1, budget)
         }
         other => Err(ConnectorError::Protocol(format!("unsupported RESP prefix 0x{other:02x}"))),
     }

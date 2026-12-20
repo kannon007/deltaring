@@ -85,17 +85,22 @@ impl StreamingPayloadEventReader {
             if field_type == OTW_HEADER_END_MARK {
                 break;
             }
-            let field_len = read_lenenc_int(body, &mut off)?.ok_or_else(|| {
+            let field_len_u64 = read_lenenc_int(body, &mut off)?.ok_or_else(|| {
                 MysqlError::Protocol("NULL field_len in Transaction_payload_event header".into())
-            })? as usize;
-            if off + field_len > body.len() {
-                return Err(MysqlError::Protocol("truncated Transaction_payload_event TLV field".into()));
-            }
+            })?;
+            let field_len = usize::try_from(field_len_u64)
+                .map_err(|_| MysqlError::Protocol("Transaction_payload_event field_len overflow".into()))?;
+            let field_end = off.checked_add(field_len).filter(|&e| e <= body.len()).ok_or_else(|| {
+                MysqlError::Protocol("truncated Transaction_payload_event TLV field".into())
+            })?;
             let mut val_off = off;
-            let field_slice = &body[..off + field_len];
+            let field_slice = &body[..field_end];
             match field_type {
                 OTW_PAYLOAD_SIZE_FIELD => {
-                    payload_size = read_lenenc_int(field_slice, &mut val_off)?.map(|v| v as usize);
+                    payload_size = match read_lenenc_int(field_slice, &mut val_off)? {
+                        Some(v) => Some(usize::try_from(v).map_err(|_| MysqlError::Protocol("payload_size overflow".into()))?),
+                        None => None,
+                    };
                 }
                 OTW_COMPRESSION_TYPE_FIELD => {
                     comp_type = read_lenenc_int(field_slice, &mut val_off)?.unwrap_or(COMP_TYPE_ZSTD);
@@ -105,7 +110,7 @@ impl StreamingPayloadEventReader {
                 }
                 _ => {} // Forward-compatible skip of unknown TLV fields
             }
-            off += field_len;
+            off = field_end;
         }
         if let Some(u) = uncompressed_size {
             if u > MAX_CUMULATIVE_DECOMPRESSED_BYTES {
@@ -223,5 +228,12 @@ mod tests {
         let e2 = reader.next_event().unwrap().unwrap();
         assert_eq!(e2[4], 16);
         assert!(reader.next_event().unwrap().is_none());
+    }
+
+    #[test]
+    fn tlv_header_rejects_huge_field_len_without_overflow_panic() {
+        let mut bad = vec![1u8, 0xFE];
+        bad.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(StreamingPayloadEventReader::open(&bad, 100).is_err());
     }
 }

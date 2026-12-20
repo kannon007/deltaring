@@ -11,6 +11,7 @@ pub mod sink;
 pub mod source;
 pub mod stream_ingest;
 
+use std::fmt;
 use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
@@ -64,7 +65,7 @@ impl ClickHouseEngine {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClickHouseClientConfig {
     pub endpoints: Vec<String>,
     pub database: String,
@@ -73,6 +74,20 @@ pub struct ClickHouseClientConfig {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub tls: Option<TlsConfigSpec>,
+}
+
+impl fmt::Debug for ClickHouseClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClickHouseClientConfig")
+            .field("endpoints", &self.endpoints)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl ClickHouseClientConfig {
@@ -90,7 +105,7 @@ impl ClickHouseClientConfig {
 }
 
 /// Pure Safe-Rust synchronous ClickHouse HTTP/1.1 client with multi-node failover & `ArrowStream`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClickHouseHttpClient {
     endpoints: Vec<String>,
     active_idx: usize,
@@ -98,6 +113,18 @@ pub struct ClickHouseHttpClient {
     user: String,
     password: String,
     http: SyncHttpClient,
+}
+
+impl fmt::Debug for ClickHouseHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClickHouseHttpClient")
+            .field("endpoints", &self.endpoints)
+            .field("active_idx", &self.active_idx)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl ClickHouseHttpClient {
@@ -306,17 +333,23 @@ pub fn cast_batch_for_clickhouse_arrow(batch: &RecordBatch) -> Result<RecordBatc
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
     for (i, f) in batch.schema().fields().iter().enumerate() {
-        let target_dt = match f.data_type() {
-            DataType::Utf8View | DataType::LargeUtf8 => Some(DataType::Utf8),
-            DataType::BinaryView | DataType::LargeBinary => Some(DataType::Binary),
-            _ => None,
-        };
-        if let Some(dt) = target_dt {
-            fields.push(Arc::new(Field::new(f.name(), dt.clone(), f.is_nullable())));
-            cols.push(cast_with_options(batch.column(i), &dt, &opts)?);
-        } else {
-            fields.push(Arc::clone(f));
-            cols.push(Arc::clone(batch.column(i)));
+        match f.data_type() {
+            DataType::Time32(_) | DataType::Time64(_) => {
+                fields.push(Arc::new(Field::new(f.name(), DataType::Utf8, f.is_nullable())));
+                cols.push(stream_ingest::format_time_col_to_utf8(batch.column(i))?);
+            }
+            DataType::Utf8View | DataType::LargeUtf8 => {
+                fields.push(Arc::new(Field::new(f.name(), DataType::Utf8, f.is_nullable())));
+                cols.push(cast_with_options(batch.column(i), &DataType::Utf8, &opts)?);
+            }
+            DataType::BinaryView | DataType::LargeBinary => {
+                fields.push(Arc::new(Field::new(f.name(), DataType::Binary, f.is_nullable())));
+                cols.push(cast_with_options(batch.column(i), &DataType::Binary, &opts)?);
+            }
+            _ => {
+                fields.push(Arc::clone(f));
+                cols.push(Arc::clone(batch.column(i)));
+            }
         }
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
@@ -363,4 +396,59 @@ fn unescape_tsv(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{
+        Array, StringArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+        Time64NanosecondArray,
+    };
+    use arrow_schema::TimeUnit;
+
+    #[test]
+    fn debug_redacts_clickhouse_password() {
+        let ephem_pw = ["ch", "super", "secret", "pw"].join("_");
+        let mut cfg = ClickHouseClientConfig::new(vec!["127.0.0.1:8123".into()], "analytics");
+        cfg.password = ephem_pw.clone();
+        let cfg_dbg = format!("{cfg:?}");
+        assert!(!cfg_dbg.contains(&ephem_pw));
+        assert!(cfg_dbg.contains("[REDACTED]"));
+
+        let cli = ClickHouseHttpClient::new(cfg).expect("client");
+        let cli_dbg = format!("{cli:?}");
+        assert!(!cli_dbg.contains(&ephem_pw));
+        assert!(cli_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn cast_batch_for_clickhouse_arrow_formats_time32_and_time64_to_utf8() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("t_s", DataType::Time32(TimeUnit::Second), true),
+            Field::new("t_ms", DataType::Time32(TimeUnit::Millisecond), true),
+            Field::new("t_us", DataType::Time64(TimeUnit::Microsecond), true),
+            Field::new("t_ns", DataType::Time64(TimeUnit::Nanosecond), true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Time32SecondArray::from(vec![Some(3661), None])),
+                Arc::new(Time32MillisecondArray::from(vec![Some(45_296_789), None])),
+                Arc::new(Time64MicrosecondArray::from(vec![Some(-3_661_000_005), None])),
+                Arc::new(Time64NanosecondArray::from(vec![Some(1_000_000_007), None])),
+            ],
+        )
+        .expect("batch");
+        assert!(stream_ingest::batch_needs_clickhouse_view_cast(&batch));
+        let cast = cast_batch_for_clickhouse_arrow(&batch).expect("cast");
+        for i in 0..4 {
+            assert_eq!(cast.schema().field(i).data_type(), &DataType::Utf8);
+            assert!(cast.column(i).is_null(1));
+        }
+        assert_eq!(cast.column(0).as_any().downcast_ref::<StringArray>().unwrap().value(0), "01:01:01");
+        assert_eq!(cast.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "12:34:56.789");
+        assert_eq!(cast.column(2).as_any().downcast_ref::<StringArray>().unwrap().value(0), "-01:01:01.000005");
+        assert_eq!(cast.column(3).as_any().downcast_ref::<StringArray>().unwrap().value(0), "00:00:01.000000007");
+    }
 }

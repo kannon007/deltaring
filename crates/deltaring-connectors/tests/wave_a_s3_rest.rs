@@ -1082,3 +1082,344 @@ fn iceberg_rest_sigv4_403_expired_token_retry_and_storage_credentials_v18() {
     assert_eq!(eff.get("s3.access-key-id").map(String::as_str), Some("ASIA_S3T_VENDED"));
     assert_eq!(eff.get("s3.session-token").map(String::as_str), Some("TOK_S3T_VENDED"));
 }
+
+#[test]
+fn s3_auth_auto_recovers_from_imds_blip_single_flight_and_fail_closed_expiration() {
+    use std::sync::Barrier;
+
+    // 1. IMDS fails initially -> S3AuthMode::Auto falls back to anonymous -> IMDS recovers ->
+    //    S3 returns 403 to anonymous request -> S3SyncBackend invalidates (even when creds=None) & retries -> 200!
+    let imds_up = Arc::new(AtomicBool::new(false));
+    let imds_hits = Arc::new(AtomicUsize::new(0));
+    let iu = Arc::clone(&imds_up);
+    let ih = Arc::clone(&imds_hits);
+    let imds_srv = MockHttpServer::start(move |req| {
+        if !iu.load(Ordering::SeqCst) {
+            return MockResp::text(503, "imds transient blip");
+        }
+        if req.method == "PUT" && req.target == "/latest/api/token" {
+            return MockResp::text(200, "TOK_RECOVERED");
+        }
+        if req.target == "/latest/meta-data/iam/security-credentials/" {
+            return MockResp::text(200, "ec2-role");
+        }
+        ih.fetch_add(1, Ordering::SeqCst);
+        // Also exercise non-Z ISO-8601 offset (+08:00)!
+        let exp = iso_utc_from_unix(now_secs() + 8 * 3600 + 3600).replace('Z', "+08:00");
+        MockResp::json(200, format!(
+            r#"{{"AccessKeyId":"ASIA_REC","SecretAccessKey":"SK_REC","Token":"SESS_REC","Expiration":"{exp}"}}"#
+        ))
+    });
+
+    let dir = ScopedTempDir::new("p1_13_auto_recover");
+    let prov = S3CredProvider::default_chain("us-east-1", None)
+        .unwrap()
+        .with_endpoints(S3CredEndpoints {
+            imds_base_url: Some(imds_srv.base_url()),
+            imds_timeout: Some(Duration::from_millis(300)),
+            credentials_file: Some(dir.0.join("missing_creds")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(prov.resolve().unwrap(), None, "initial IMDS blip falls back to anonymous");
+
+    // Bring IMDS back online; S3 rejects anonymous with 403 -> S3SyncBackend must invalidate & retry!
+    imds_up.store(true, Ordering::SeqCst);
+    let s3_srv = MockHttpServer::start(|req| {
+        if !req.headers.contains_key("authorization") {
+            return MockResp::xml(403, "<Error><Code>AccessDenied</Code></Error>");
+        }
+        verify_sigv4_on_req(&req, "us-east-1", "s3", "ASIA_REC", "SK_REC", Some("SESS_REC"));
+        MockResp::bin(200, b"recovered-ok".to_vec())
+    });
+    let s3 = S3SyncBackend::new(S3SyncConfig::new(s3_srv.base_url(), "bkt").with_cred_provider(prov.clone())).unwrap();
+    assert_eq!(s3.get("k.bin").unwrap(), b"recovered-ok");
+    assert_eq!(imds_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Single-flight concurrent refresh: 8 threads resolving after invalidate hit IMDS exactly once!
+    prov.invalidate();
+    let barrier = Arc::new(Barrier::new(8));
+    let got: Vec<String> = thread::scope(|s| {
+        let hs: Vec<_> = (0..8).map(|_| {
+            let p = prov.clone();
+            let b = Arc::clone(&barrier);
+            s.spawn(move || { b.wait(); p.resolve().unwrap().unwrap().access_key })
+        }).collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert!(got.iter().all(|k| k == "ASIA_REC"));
+    assert_eq!(imds_hits.load(Ordering::SeqCst), 2, "single-flight refresh must issue only 1 IMDS fetch across 8 threads");
+
+    // 3. Unparseable IMDS Expiration must fail closed (never cache forever)!
+    let bad_exp_imds = MockHttpServer::start(|req| {
+        if req.method == "PUT" { return MockResp::text(200, "T"); }
+        if req.target.ends_with('/') { return MockResp::text(200, "r"); }
+        MockResp::json(200, r#"{"AccessKeyId":"AK","SecretAccessKey":"SK","Token":"T","Expiration":"GARBAGE_DATE"}"#)
+    });
+    let mut bad_spec = s3_spec("http://127.0.0.1:9000", "bkt", "", "");
+    bad_spec.auth_mode = S3AuthMode::Imdsv2;
+    bad_spec.access_key = None;
+    bad_spec.secret_key = None;
+    let bad_prov = S3CredProvider::from_spec(&bad_spec).unwrap()
+        .with_endpoints(S3CredEndpoints { imds_base_url: Some(bad_exp_imds.base_url()), ..Default::default() })
+        .unwrap();
+    assert!(bad_prov.resolve().is_err(), "unparseable Expiration must fail closed");
+}
+
+#[test]
+fn iceberg_rest_p0_3_and_p1_14_regressions() {
+    use deltaring_connectors::lakehouse::iceberg_rest_client::RestStorageCredential;
+
+    // 1. effective_storage_config: storage-credentials overrides top-level config + '/' boundary prefix match!
+    let make_meta = |loc: &str| TableMetadataV2 {
+        format_version: 2, table_uuid: "33333333-3333-4333-8333-333333333333".into(),
+        location: loc.into(), last_sequence_number: 0, last_updated_ms: 1000,
+        last_column_id: 2, current_schema_id: 0, schemas: Vec::new(), default_spec_id: 0,
+        partition_specs: Vec::new(), last_partition_id: 999, default_sort_order_id: 0,
+        sort_orders: Vec::new(), properties: BTreeMap::new(), current_snapshot_id: None,
+        refs: BTreeMap::new(), snapshots: Vec::new(), snapshot_log: Vec::new(), metadata_log: Vec::new(),
+    };
+    let resp_wh2 = deltaring_connectors::lakehouse::iceberg_rest::RestLoadTableResponse {
+        metadata_location: None,
+        metadata: make_meta("s3://b/wh2/tbl"),
+        config: BTreeMap::from([("s3.access-key-id".into(), "TOP_DEFAULT".into())]),
+        storage_credentials: vec![RestStorageCredential {
+            prefix: "s3://b/wh".into(),
+            config: BTreeMap::from([("s3.access-key-id".into(), "WRONG_PREFIX".into())]),
+        }],
+    };
+    assert_eq!(
+        resp_wh2.effective_storage_config().get("s3.access-key-id").map(String::as_str),
+        Some("TOP_DEFAULT"),
+        "prefix 's3://b/wh' must NOT match 's3://b/wh2/tbl'"
+    );
+    let resp_scoped = deltaring_connectors::lakehouse::iceberg_rest::RestLoadTableResponse {
+        metadata_location: None,
+        metadata: make_meta("s3://b/wh/ns/tbl"),
+        config: BTreeMap::from([
+            ("s3.access-key-id".into(), "TOP_STALE".into()),
+            ("client.region".into(), "us-east-1".into()),
+        ]),
+        storage_credentials: vec![RestStorageCredential {
+            prefix: "s3://b/wh".into(),
+            config: BTreeMap::from([("s3.access-key-id".into(), "SCOPED_FRESH".into())]),
+        }],
+    };
+    let eff = resp_scoped.effective_storage_config();
+    assert_eq!(eff.get("s3.access-key-id").map(String::as_str), Some("SCOPED_FRESH"));
+    assert_eq!(eff.get("client.region").map(String::as_str), Some("us-east-1"));
+
+    // 2. /v1/config propagates 401/403/500 while gracefully skipping 404!
+    for code in [401u16, 403, 500] {
+        let err_srv = MockHttpServer::start(move |_| MockResp::json(code, r#"{"error":"denied"}"#));
+        assert!(
+            IcebergRestClient::connect(IcebergRestClientConfig::new(err_srv.base_url())).is_err(),
+            "/v1/config HTTP {code} must propagate error"
+        );
+    }
+    let srv_404 = MockHttpServer::start(|_| MockResp::text(404, "not implemented"));
+    assert!(IcebergRestClient::connect(IcebergRestClientConfig::new(srv_404.base_url())).is_ok());
+
+    // 3. Ambiguous 500 after server commit, real committed_at_ms, restart vended abort_by_label,
+    //    409 schema-evolution field-ID collision, and vended s3.session-token-expires-at-ms / 403 reload!
+    let s3_store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let s3_gen_required = Arc::new(AtomicUsize::new(1));
+    let s3_st = Arc::clone(&s3_store);
+    let s3_gr = Arc::clone(&s3_gen_required);
+    let s3_srv = MockHttpServer::start(move |req| {
+        let req_gen = s3_gr.load(Ordering::SeqCst);
+        let tok = req.headers.get("x-amz-security-token").map(String::as_str).unwrap_or("");
+        if tok != format!("TOK_V{req_gen}") {
+            return MockResp::xml(403, "<Error><Code>ExpiredToken</Code></Error>");
+        }
+        let mut g = s3_st.lock().unwrap();
+        match req.method.as_str() {
+            "PUT" => { g.insert(req.target, req.body); MockResp::text(200, "") }
+            "GET" => match g.get(&req.target) {
+                Some(b) => MockResp::bin(200, b.clone()),
+                None => MockResp::xml(404, "<Error><Code>NoSuchKey</Code></Error>"),
+            },
+            "DELETE" => { g.remove(&req.target); MockResp::text(204, "") }
+            _ => MockResp::text(405, ""),
+        }
+    });
+
+    let s3_ep = s3_srv.base_url();
+    let table_loc = "s3://vended-p03/wh/ns/tbl";
+    let meta_state: Arc<Mutex<Option<TableMetadataV2>>> = Arc::new(Mutex::new(None));
+    let commit_mode = Arc::new(AtomicUsize::new(0)); // 0=normal, 1=commit-then-500, 2=400-reject, 3=409-ddl-collision
+    let vended_gen = Arc::new(AtomicUsize::new(1));
+    let ms = Arc::clone(&meta_state);
+    let cm = Arc::clone(&commit_mode);
+    let vg = Arc::clone(&vended_gen);
+    let rest_srv = MockHttpServer::start(move |req| {
+        let gnum = vg.load(Ordering::SeqCst);
+        let exp_ms = (now_secs() + 3600) * 1000;
+        let vcfg = serde_json::json!({
+            "s3.access-key-id": format!("AK_V{gnum}"),
+            "s3.secret-access-key": format!("SK_V{gnum}"),
+            "s3.session-token": format!("TOK_V{gnum}"),
+            "s3.session-token-expires-at-ms": exp_ms.to_string(),
+            "client.region": "us-east-1",
+            "s3.endpoint": &s3_ep,
+            "s3.path-style-access": "true"
+        });
+        if req.target.starts_with("/v1/config") { return MockResp::json(200, r#"{"defaults":{},"overrides":{}}"#); }
+        if req.method == "POST" && req.target == "/v1/namespaces" { return MockResp::json(200, r#"{"namespace":["ns"],"properties":{}}"#); }
+        if req.method == "GET" && req.target == "/v1/namespaces/ns/tables/tbl" {
+            let g = ms.lock().unwrap();
+            return match &*g {
+                Some(m) => MockResp::json(200, serde_json::json!({"metadata": m, "config": vcfg}).to_string()),
+                None => MockResp::json(404, r#"{"error":{"message":"not found"}}"#),
+            };
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/ns/tables" {
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let schema: IcebergSchema = serde_json::from_value(v["schema"].clone()).unwrap();
+            let last_col = schema.fields.iter().map(|f| f.id).max().unwrap_or(0);
+            let meta = TableMetadataV2 {
+                format_version: 2, table_uuid: "44444444-4444-4444-8444-444444444444".into(),
+                location: table_loc.into(), last_sequence_number: 0, last_updated_ms: 1000,
+                last_column_id: last_col, current_schema_id: schema.schema_id, schemas: vec![schema],
+                default_spec_id: 0, partition_specs: vec![IcebergPartitionSpec { spec_id: 0, fields: Vec::new() }],
+                last_partition_id: 999, default_sort_order_id: 0, sort_orders: Vec::new(),
+                properties: BTreeMap::new(), current_snapshot_id: None, refs: BTreeMap::new(),
+                snapshots: Vec::new(), snapshot_log: Vec::new(), metadata_log: Vec::new(),
+            };
+            *ms.lock().unwrap() = Some(meta.clone());
+            return MockResp::json(200, serde_json::json!({"metadata": meta, "config": vcfg}).to_string());
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/ns/tables/tbl" {
+            let mode = cm.swap(0, Ordering::SeqCst);
+            if mode == 2 {
+                return MockResp::json(400, r#"{"error":{"message":"bad requirement","code":400}}"#);
+            }
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let mut g = ms.lock().unwrap();
+            let m = g.as_mut().expect("table exists");
+            if mode == 3 {
+                // Concurrent writer adds column `concurrent_b` with field-id 3 before returning 409!
+                let mut flds = m.schemas.last().unwrap().fields.clone();
+                flds.push(deltaring_connectors::lakehouse::IcebergField {
+                    id: m.last_column_id + 1, name: "concurrent_b".into(), required: false, field_type: "string".into(),
+                });
+                m.last_column_id += 1;
+                let ns = m.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1;
+                m.schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: ns, fields: flds });
+                m.current_schema_id = ns;
+                m.last_sequence_number += 1;
+                return MockResp::json(409, r#"{"error":{"message":"concurrent schema evolution","code":409}}"#);
+            }
+            for upd in v["updates"].as_array().into_iter().flatten() {
+                match upd["action"].as_str() {
+                    Some("add-schema") => {
+                        let s: IcebergSchema = serde_json::from_value(upd["schema"].clone()).unwrap();
+                        if let Some(lc) = upd["last-column-id"].as_i64() { m.last_column_id = m.last_column_id.max(lc as i32); }
+                        m.schemas.push(s);
+                    }
+                    Some("set-current-schema") => { m.current_schema_id = upd["schema-id"].as_i64().unwrap() as i32; }
+                    Some("add-snapshot") => {
+                        let snap: IcebergSnapshot = serde_json::from_value(upd["snapshot"].clone()).unwrap();
+                        assert!(snap.timestamp_ms > 1_700_000_000_000, "snapshot timestamp-ms must be real epoch ms, got {}", snap.timestamp_ms);
+                        m.last_sequence_number = m.last_sequence_number.max(snap.sequence_number);
+                        m.snapshots.push(snap);
+                    }
+                    Some("set-snapshot-ref") => {
+                        let sid = upd["snapshot-id"].as_i64().unwrap();
+                        m.current_snapshot_id = Some(sid);
+                        m.refs.insert("main".into(), IcebergSnapshotRef { snapshot_id: sid, ref_type: "branch".into() });
+                    }
+                    _ => {}
+                }
+            }
+            if mode == 1 {
+                // Server committed snapshot, then proxy returned HTTP 500!
+                return MockResp::json(500, r#"{"error":"upstream timeout after commit"}"#);
+            }
+            return MockResp::json(200, serde_json::json!({"metadata": &*m, "config": vcfg}).to_string());
+        }
+        MockResp::text(404, "not found")
+    });
+
+    let client = IcebergRestClient::connect(
+        IcebergRestClientConfig::new(rest_srv.base_url()).with_vended_credentials(true),
+    ).unwrap();
+    let tid = TableId::new("ns", "tbl");
+    let s_base = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8View, false),
+    ]));
+    let mut sink = IcebergRestSink::new_vended(client.clone(), tid.clone(), vec!["id".into()], Vec::new());
+    sink.apply_plan(&tid, &TableSchemaPlan::CreateTable { schema: Arc::clone(&s_base), pk_columns: vec!["id".into()] }).unwrap();
+
+    // (a) Ambiguous 500 after server commit: MUST NOT delete staged Parquet/manifests and recovers via load_table!
+    let b1 = RecordBatch::try_new(Arc::clone(&s_base), vec![
+        Arc::new(Int64Array::from(vec![1, 2])),
+        Arc::new(StringViewArray::from(vec!["a", "b"])),
+    ]).unwrap();
+    sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let tok1 = sink.prepare_epoch("ep1", 1).unwrap();
+    commit_mode.store(1, Ordering::SeqCst);
+    let rec1 = sink.commit_epoch(&tok1).expect("500-after-commit must recover via load_table without deleting files");
+    assert_eq!(rec1.physical_rows_written, 2);
+    let pq_count_1 = s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count();
+    assert_eq!(pq_count_1, 1, "committed Parquet file must survive 500-after-commit");
+
+    // (b) Deterministic 400 rejection: MUST delete staged Parquet & manifests!
+    sink.begin_epoch("ep2", 2, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let tok2 = sink.prepare_epoch("ep2", 2).unwrap();
+    commit_mode.store(2, Ordering::SeqCst);
+    assert!(sink.commit_epoch(&tok2).is_err());
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 1,
+        "deterministic 400 rejection must clean up staged Parquet"
+    );
+
+    // (c) Restart abort_by_label in vended mode (fresh sink with backend == None!):
+    //     Uncommitted tok3 deleted; ALREADY-COMMITTED tok1 preserved!
+    sink.begin_epoch("ep3", 3, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let tok3 = sink.prepare_epoch("ep3", 3).unwrap();
+    assert_eq!(s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 2);
+    let mut restarted_sink = IcebergRestSink::new_vended(client.clone(), tid.clone(), vec!["id".into()], Vec::new());
+    restarted_sink.abort_by_label("ep3", Some(&tok3)).unwrap();
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 1,
+        "restarted vended sink abort_by_label must refresh vended backend and delete uncommitted files"
+    );
+    restarted_sink.abort_by_label("ep1", Some(&tok1)).unwrap();
+    assert_eq!(
+        s3_store.lock().unwrap().keys().filter(|k| k.ends_with(".parquet")).count(), 1,
+        "restarted vended sink abort_by_label must NEVER delete already-committed epoch files"
+    );
+
+    // (d) 409 concurrent schema evolution field-ID collision + vended token rotation (403 ExpiredToken reload)!
+    vended_gen.store(2, Ordering::SeqCst);
+    s3_gen_required.store(2, Ordering::SeqCst);
+    let s_evolve = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8View, false),
+        Field::new("new_c", DataType::Int64, true),
+    ]));
+    let b4 = RecordBatch::try_new(Arc::clone(&s_evolve), vec![
+        Arc::new(Int64Array::from(vec![3, 4])),
+        Arc::new(StringViewArray::from(vec!["c", "d"])),
+        Arc::new(Int64Array::from(vec![Some(300), Some(400)])),
+    ]).unwrap();
+    sink.begin_epoch("ep4", 4, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b4)).unwrap();
+    let tok4 = sink.prepare_epoch("ep4", 4).unwrap();
+    commit_mode.store(3, Ordering::SeqCst);
+    let rec4 = sink.commit_epoch(&tok4).expect("409 schema-evolution retry must re-assign field IDs cleanly");
+    assert_eq!(rec4.physical_rows_written, 2);
+    let final_meta = meta_state.lock().unwrap().clone().unwrap();
+    let cur_schema = final_meta.schemas.iter().find(|s| s.schema_id == final_meta.current_schema_id).unwrap();
+    let id_b = cur_schema.fields.iter().find(|f| f.name == "concurrent_b").map(|f| f.id);
+    let id_c = cur_schema.fields.iter().find(|f| f.name == "new_c").map(|f| f.id);
+    assert_eq!(id_b, Some(3), "concurrently added column 'concurrent_b' must be preserved with id=3");
+    assert_eq!(id_c, Some(4), "'new_c' must be re-assigned id=4 above refreshed last_column_id");
+    assert_eq!(final_meta.last_column_id, 4);
+}
+

@@ -15,7 +15,7 @@ use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder, DeltaBatch};
 
 use crate::mysql::wire::MysqlError;
 
-fn days_from_civil_mysql(year: i64, month: u32, day: u32) -> Option<i32> {
+pub(crate) fn days_from_civil_mysql(year: i64, month: u32, day: u32) -> Option<i32> {
     let leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
     let max_d = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,

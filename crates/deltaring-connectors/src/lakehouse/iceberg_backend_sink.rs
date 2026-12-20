@@ -15,11 +15,12 @@ use deltaring_connector::{
 use serde::{Deserialize, Serialize};
 
 use crate::lakehouse::avro_ocf::ManifestDataFile;
-use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
+use crate::lakehouse::iceberg_backend::{load_latest_metadata_from_backend, SyncIcebergV2Committer};
 use crate::lakehouse::iceberg_backend_stage::PreparedBackendOutcome;
 use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
 use crate::lakehouse::iceberg_meta::{evolve_fields_from_specs, unify_arrow_fields};
 use crate::lakehouse::iceberg_model::IcebergTableState;
+use crate::lakehouse::iceberg_parallel_put::write_initial_load_parallel;
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
 use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
 use crate::lakehouse::iceberg_stream_writer::{
@@ -33,12 +34,14 @@ const PARALLEL_INIT_MIN_ROWS: usize = 32_768;
 struct SyncIcebergToken {
     epoch_id: u64,
     noop: bool,
+    #[serde(default)]
+    written_rels: Vec<String>,
 }
 
 #[derive(Debug)]
 enum PreparedSinkEpoch {
     Backend(PreparedBackendOutcome),
-    InitialLoad { data_files: Vec<ManifestDataFile>, written_rels: Vec<String> },
+    InitialLoad { data_files: Vec<ManifestDataFile>, schema: SchemaRef, written_rels: Vec<String> },
 }
 
 #[derive(Debug)]
@@ -98,64 +101,6 @@ impl SyncIcebergTransactionalSink {
         is_empty_table && is_unpartitioned && !has_deletes
     }
 
-    fn write_initial_load_parallel(
-        &self,
-        norm: &[RecordBatch],
-        writer_schema: &SchemaRef,
-        base_prefix: &str,
-        cfg: &IcebergStreamWriterConfig,
-        workers: usize,
-    ) -> Result<Vec<ManifestDataFile>, ConnectorError> {
-        let backend = self.committer.backend();
-        let (base, rem) = (norm.len() / workers, norm.len() % workers);
-        let mut results: Vec<Result<Vec<ManifestDataFile>, ConnectorError>> = Vec::with_capacity(workers);
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(workers);
-            let mut start = 0usize;
-            for idx in 0..workers {
-                let len = base + usize::from(idx < rem);
-                let slice = &norm[start..start + len];
-                start += len;
-                let (be, schema, wcfg) = (Arc::clone(backend), Arc::clone(writer_schema), cfg.clone());
-                let prefix = format!("{base_prefix}_w{idx}");
-                handles.push(s.spawn(move || -> Result<Vec<ManifestDataFile>, ConnectorError> {
-                    let mut writer = IcebergStreamWriter::new(be, schema, "data", prefix, wcfg)?;
-                    for b in slice {
-                        writer.push_batch(b)?;
-                    }
-                    Ok(writer.finish()?)
-                }));
-            }
-            for h in handles {
-                results.push(
-                    h.join().unwrap_or_else(|_| Err(ConnectorError::Transport("initial-load parquet worker panicked".into()))),
-                );
-            }
-        });
-        let mut all_files = Vec::new();
-        let mut first_err: Option<ConnectorError> = None;
-        for res in results {
-            match res {
-                Ok(files) => all_files.extend(files),
-                Err(e) if first_err.is_none() => first_err = Some(e),
-                Err(_) => {}
-            }
-        }
-        if let Some(err) = first_err {
-            let root_uri = backend.root_uri();
-            for df in &all_files {
-                if let Ok(rel) = IcebergTableState::manifest_rel_path_from_uri(root_uri, &df.file_path) {
-                    let _ = backend.delete(&rel);
-                }
-            }
-            if let Ok(objs) = backend.list_prefix(&format!("data/{base_prefix}_")) {
-                for obj in objs { let _ = backend.delete(&obj.key); }
-            }
-            return Err(err);
-        }
-        Ok(all_files)
-    }
-
     fn try_prepare_initial_load_stream(
         &self,
         epoch_id: u64,
@@ -202,16 +147,20 @@ impl SyncIcebergTransactionalSink {
         let base_prefix = format!("epoch_{epoch_id:020}_init");
         let total_rows: usize = norm.iter().map(RecordBatch::num_rows).sum();
         let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4).min(norm.len());
-        let data_files = if norm.len() > 1 && total_rows >= PARALLEL_INIT_MIN_ROWS && workers > 1 {
-            self.write_initial_load_parallel(&norm, &writer_schema, &base_prefix, &cfg, workers)?
+        let (data_files, committed_schema) = if norm.len() > 1 && total_rows >= PARALLEL_INIT_MIN_ROWS && workers > 1 {
+            let files = write_initial_load_parallel(
+                self.committer.backend(), &norm, &writer_schema, &base_prefix, &cfg, workers,
+            )?;
+            (files, writer_schema)
         } else {
             let mut writer = IcebergStreamWriter::new(
                 Arc::clone(self.committer.backend()), writer_schema, "data", base_prefix, cfg,
             )?;
+            let eff_schema = Arc::clone(writer.schema());
             for b in &norm {
                 writer.push_batch(b)?;
             }
-            writer.finish()?
+            (writer.finish()?, eff_schema)
         };
         if data_files.is_empty() {
             return Ok(Some(PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop {
@@ -223,7 +172,7 @@ impl SyncIcebergTransactionalSink {
             .iter()
             .filter_map(|df| IcebergTableState::manifest_rel_path_from_uri(root_uri, &df.file_path).ok())
             .collect();
-        Ok(Some(PreparedSinkEpoch::InitialLoad { data_files, written_rels }))
+        Ok(Some(PreparedSinkEpoch::InitialLoad { data_files, schema: committed_schema, written_rels }))
     }
 
     fn prepare_standard_epoch(&self, epoch_id: u64, ops: Vec<StagedIcebergOp>) -> Result<PreparedSinkEpoch, ConnectorError> {
@@ -344,8 +293,14 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
             self.prepare_standard_epoch(epoch_id, ops)?
         };
         let noop = matches!(outcome, PreparedSinkEpoch::Backend(PreparedBackendOutcome::Noop { .. }));
+        let written_rels = match &outcome {
+            PreparedSinkEpoch::Backend(PreparedBackendOutcome::Staged(s)) => s.written_rels.clone(),
+            PreparedSinkEpoch::InitialLoad { written_rels, .. } => written_rels.clone(),
+            _ => Vec::new(),
+        };
         self.prepared = Some((epoch_id, outcome));
-        let tok = serde_json::to_vec(&SyncIcebergToken { epoch_id, noop }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let tok = serde_json::to_vec(&SyncIcebergToken { epoch_id, noop, written_rels })
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         Ok(PreparedToken(tok))
     }
 
@@ -371,16 +326,40 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
                 let rec = self.committer.commit_staged_backend(*staged)?;
                 Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: rec.metadata_version, physical_rows_written: rec.added_records, skipped_duplicate: false })
             }
-            PreparedSinkEpoch::InitialLoad { data_files, .. } => {
-                let rec = commit_initial_load_files_atomic(&mut self.committer, data_files, t.epoch_id, true)?;
+            PreparedSinkEpoch::InitialLoad { data_files, schema, .. } => {
+                let rec = commit_initial_load_files_atomic(&mut self.committer, data_files, Some(&schema), t.epoch_id, true)?;
                 Ok(SinkReceipt { sink_kind: "iceberg-v2", epoch_or_version: rec.metadata_version, physical_rows_written: rec.added_records, skipped_duplicate: false })
             }
         }
     }
 
-    fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
+    fn abort_by_label(&mut self, _: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.staged.clear();
+        let had_prepared = self.prepared.is_some();
         self.abort_prepared();
+        if !had_prepared {
+            if let Some(tok) = token {
+                if let Ok(parsed) = serde_json::from_slice::<SyncIcebergToken>(&tok.0) {
+                    if !parsed.written_rels.is_empty() {
+                        let safe_to_delete = match load_latest_metadata_from_backend(self.committer.backend().as_ref()) {
+                            Ok(Some((_, m, _))) => {
+                                let ep_s = parsed.epoch_id.to_string();
+                                !m.snapshots.iter().any(|s| {
+                                    s.summary.get("deltaring.epoch_id").map(String::as_str) == Some(ep_s.as_str())
+                                })
+                            }
+                            Ok(None) => true,
+                            Err(_) => false,
+                        };
+                        if safe_to_delete {
+                            for rel in &parsed.written_rels {
+                                let _ = self.committer.backend().delete(rel);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -584,6 +563,44 @@ mod tests {
             inner.list_prefix("data").unwrap().is_empty(),
             "all uploaded Parquet files must be deleted when any parallel worker fails"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_abort_by_label_cleans_uncommitted_written_rels_and_preserves_committed() {
+        let dir = temp_dir("restart_abort_token");
+        let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let tid = TableId::new("default", "orders_restart");
+
+        // Epoch 1: prepare -> commit
+        let c1 = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "orders_restart", Vec::new()).unwrap();
+        let mut sink1 = SyncIcebergTransactionalSink::new(tid.clone(), Vec::new(), c1);
+        sink1.set_commit_timestamp_ms(1_700_000_000_000);
+        let b1 = make_range_batch(1, 5);
+        sink1.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+        sink1.write_op(SinkWriteOp::Append(&b1)).unwrap();
+        let tok1 = sink1.prepare_epoch("ep1", 1).unwrap();
+        sink1.commit_epoch(&tok1).unwrap();
+        let files_after_ep1 = backend.list_prefix("data").unwrap().len();
+        assert_eq!(files_after_ep1, 1);
+
+        // Epoch 2: prepare ONLY, then simulate process crash (drop sink1 without calling commit_epoch)
+        let b2 = make_range_batch(10, 5);
+        sink1.begin_epoch("ep2", 2, WriteMode::Append).unwrap();
+        sink1.write_op(SinkWriteOp::Append(&b2)).unwrap();
+        let tok2 = sink1.prepare_epoch("ep2", 2).unwrap();
+        drop(sink1);
+        assert_eq!(backend.list_prefix("data").unwrap().len(), 2, "epoch 2 staged file exists on disk");
+
+        // Fresh sink after restart (prepared == None): abort_by_label(tok2) MUST delete epoch 2's orphaned files!
+        let c2 = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "orders_restart", Vec::new()).unwrap();
+        let mut sink2 = SyncIcebergTransactionalSink::new(tid.clone(), Vec::new(), c2);
+        sink2.abort_by_label("ep2", Some(&tok2)).unwrap();
+        assert_eq!(backend.list_prefix("data").unwrap().len(), 1, "restart abort_by_label must clean uncommitted written_rels");
+
+        // Calling abort_by_label with ALREADY-COMMITTED tok1 must NOT delete committed data files!
+        sink2.abort_by_label("ep1", Some(&tok1)).unwrap();
+        assert_eq!(backend.list_prefix("data").unwrap().len(), 1, "abort_by_label must never delete committed epoch files");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

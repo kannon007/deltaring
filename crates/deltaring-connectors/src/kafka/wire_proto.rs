@@ -4,6 +4,7 @@
 //! (`SaslHandshake v1` + `SaslAuthenticate v0`), `Metadata v4`, `ListOffsets v2`, `Fetch v4`,
 //! `CreateTopics v0`, and `CreatePartitions v0`. Zero `rdkafka` / C crypto / TLS / `tokio`.
 
+use std::fmt;
 use std::io::{Read, Write};
 use std::time::Duration;
 
@@ -21,55 +22,48 @@ pub(crate) use super::wire_codec::{
 
 const MAX_KAFKA_FRAME_BYTES: usize = 128 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SaslAuthConfig {
     pub mechanism: KafkaSaslMechanism,
     pub username: String,
     pub password: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct BrokerNode {
-    pub node_id: i32,
-    pub host: String,
-    pub port: i32,
-}
-
-impl BrokerNode {
-    pub fn addr(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+impl fmt::Debug for SaslAuthConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaslAuthConfig")
+            .field("mechanism", &self.mechanism).field("username", &self.username)
+            .field("password", &"[REDACTED]").finish()
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PartitionMeta {
-    pub error_code: i16,
-    pub partition_id: i32,
-    pub leader_id: i32,
+#[inline]
+pub(super) fn bounded_wire_count(raw: i32, rem: usize, min_bytes: usize) -> Result<usize, ConnectorError> {
+    if raw <= 0 { return Ok(0); }
+    let n = raw as usize;
+    if n > rem / min_bytes.max(1) {
+        return Err(ConnectorError::Protocol(format!("Kafka wire count {n} exceeds remaining payload ({rem} B)")));
+    }
+    Ok(n)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TopicMeta {
-    pub error_code: i16,
-    pub name: String,
-    pub is_internal: bool,
-    pub partitions: Vec<PartitionMeta>,
-}
+pub struct BrokerNode { pub node_id: i32, pub host: String, pub port: i32 }
+impl BrokerNode { pub fn addr(&self) -> String { format!("{}:{}", self.host, self.port) } }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionMeta { pub error_code: i16, pub partition_id: i32, pub leader_id: i32 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopicMeta { pub error_code: i16, pub name: String, pub is_internal: bool, pub partitions: Vec<PartitionMeta> }
 
 #[derive(Clone, Debug, Default)]
-pub struct ClusterMetadata {
-    pub brokers: Vec<BrokerNode>,
-    pub controller_id: i32,
-    pub topics: Vec<TopicMeta>,
-}
+pub struct ClusterMetadata { pub brokers: Vec<BrokerNode>, pub controller_id: i32, pub topics: Vec<TopicMeta> }
 
 #[derive(Clone, Debug)]
 pub struct PartitionFetchResponse {
-    pub error_code: i16,
-    pub high_watermark: i64,
-    pub last_stable_offset: i64,
-    pub aborted_txns: Vec<AbortedTxnRange>,
-    pub record_bytes: Vec<u8>,
+    pub error_code: i16, pub high_watermark: i64, pub last_stable_offset: i64,
+    pub aborted_txns: Vec<AbortedTxnRange>, pub record_bytes: Vec<u8>,
 }
 
 pub struct KafkaBrokerConn {
@@ -247,8 +241,8 @@ impl KafkaBrokerConn {
         let resp = self.send_and_recv(3, 4, &req)?;
         let mut off = 0usize;
         let _throttle_ms = read_i32(&resp, &mut off)?;
-        let broker_cnt = read_i32(&resp, &mut off)?.max(0) as usize;
-        let mut brokers = Vec::with_capacity(broker_cnt);
+        let broker_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 12)?;
+        let mut brokers = Vec::with_capacity(broker_cnt.min(4096));
         for _ in 0..broker_cnt {
             let node_id = read_i32(&resp, &mut off)?;
             let host = read_kstr(&resp, &mut off)?;
@@ -258,21 +252,21 @@ impl KafkaBrokerConn {
         }
         let _cluster_id = read_nullable_kstr(&resp, &mut off)?;
         let controller_id = read_i32(&resp, &mut off)?;
-        let topic_cnt = read_i32(&resp, &mut off)?.max(0) as usize;
-        let mut out_topics = Vec::with_capacity(topic_cnt);
+        let topic_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 9)?;
+        let mut out_topics = Vec::with_capacity(topic_cnt.min(4096));
         for _ in 0..topic_cnt {
             let error_code = read_i16(&resp, &mut off)?;
             let name = read_kstr(&resp, &mut off)?;
             let is_internal = read_u8(&resp, &mut off)? != 0;
-            let part_cnt = read_i32(&resp, &mut off)?.max(0) as usize;
-            let mut partitions = Vec::with_capacity(part_cnt);
+            let part_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 18)?;
+            let mut partitions = Vec::with_capacity(part_cnt.min(4096));
             for _ in 0..part_cnt {
                 let p_err = read_i16(&resp, &mut off)?;
                 let partition_id = read_i32(&resp, &mut off)?;
                 let leader_id = read_i32(&resp, &mut off)?;
-                let rep_cnt = read_i32(&resp, &mut off)?.max(0) as usize;
+                let rep_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 4)?;
                 for _ in 0..rep_cnt { let _ = read_i32(&resp, &mut off)?; }
-                let isr_cnt = read_i32(&resp, &mut off)?.max(0) as usize;
+                let isr_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 4)?;
                 for _ in 0..isr_cnt { let _ = read_i32(&resp, &mut off)?; }
                 partitions.push(PartitionMeta { error_code: p_err, partition_id, leader_id });
             }
@@ -301,11 +295,11 @@ impl KafkaBrokerConn {
         let resp = self.send_and_recv(2, 2, &req)?;
         let mut off = 0usize;
         let _throttle = read_i32(&resp, &mut off)?;
-        let tcnt = read_i32(&resp, &mut off)?.max(0) as usize;
+        let tcnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 6)?;
         let mut out = Vec::new();
         for _ in 0..tcnt {
             let _tname = read_kstr(&resp, &mut off)?;
-            let pcnt = read_i32(&resp, &mut off)?.max(0) as usize;
+            let pcnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 22)?;
             for _ in 0..pcnt {
                 let p = read_i32(&resp, &mut off)?;
                 let err = read_i16(&resp, &mut off)?;
@@ -367,14 +361,12 @@ impl KafkaBrokerConn {
         let high_watermark = read_i64(&resp, &mut off)?;
         let last_stable_offset = read_i64(&resp, &mut off)?;
         let _log_start_offset = read_i64(&resp, &mut off)?;
-        let aborted_cnt = read_i32(&resp, &mut off)?;
-        let mut aborted_txns = Vec::new();
-        if aborted_cnt > 0 {
-            for _ in 0..aborted_cnt {
-                let producer_id = read_i64(&resp, &mut off)?;
-                let first_offset = read_i64(&resp, &mut off)?;
-                aborted_txns.push(AbortedTxnRange { producer_id, first_offset });
-            }
+        let aborted_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 16)?;
+        let mut aborted_txns = Vec::with_capacity(aborted_cnt.min(4096));
+        for _ in 0..aborted_cnt {
+            let producer_id = read_i64(&resp, &mut off)?;
+            let first_offset = read_i64(&resp, &mut off)?;
+            aborted_txns.push(AbortedTxnRange { producer_id, first_offset });
         }
         let record_bytes = read_nullable_kbytes(&resp, &mut off)?;
         Ok(PartitionFetchResponse {
@@ -384,5 +376,26 @@ impl KafkaBrokerConn {
             aborted_txns,
             record_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sasl_auth_config_debug_redacts_password_and_bounded_wire_count_rejects_forged_counts() {
+        let ephem_pw = ["super", "secret", "kafka", "pw"].join("_");
+        let auth = SaslAuthConfig {
+            mechanism: KafkaSaslMechanism::ScramSha256,
+            username: "svc_kafka".into(),
+            password: ephem_pw.clone(),
+        };
+        let dbg = format!("{auth:?}");
+        assert!(!dbg.contains(&ephem_pw));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(bounded_wire_count(i32::MAX, 64, 12).is_err());
+        assert_eq!(bounded_wire_count(2, 64, 12).unwrap(), 2);
+        assert_eq!(bounded_wire_count(-1, 64, 12).unwrap(), 0);
     }
 }

@@ -347,7 +347,7 @@ impl MysqlBinlogDecoder {
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }
-            38 => { self.xa.clear_active(); self.seal_committed_cursor(); Ok(DecodedBinlogOutcome::None) }
+            38 => { self.commit_pending_gtid(); self.xa.clear_active(); self.seal_committed_cursor(); Ok(DecodedBinlogOutcome::None) }
             40 => {
                 // MySQL 8.0 Transaction_payload_event (Zstd): open lazy 1-event-at-a-time stream!
                 self.active_payload = Some(StreamingPayloadEventReader::open(body, next_pos)?);

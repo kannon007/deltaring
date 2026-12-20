@@ -11,10 +11,13 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod auth;
 pub mod client;
 pub mod doctor;
+pub(crate) mod encode;
 pub mod sink;
 pub mod source;
+pub(crate) mod sql;
 pub mod types;
 
 pub use client::{
@@ -27,5 +30,5 @@ pub use source::{BigQuerySource, BqWatermarkCursor};
 pub use types::{
     arrow_field_to_bq_field, arrow_schema_to_bq_fields, arrow_type_to_bq_type,
     bq_field_to_arrow_field, bq_schema_to_arrow_schema, decode_bq_rows_to_delta_batch,
-    parse_bq_timestamp, BqFieldSpec, BQ_STAGING_OP_COLUMN,
+    parse_bq_timestamp, BqFieldSpec, BQ_STAGING_OP_COLUMN, BQ_STAGING_SEQ_COLUMN,
 };

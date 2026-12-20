@@ -14,6 +14,7 @@ pub mod cdc_stream_meta;
 pub mod client;
 pub mod cloud_compat;
 mod commit_tx;
+mod copy_stream;
 pub mod doctor_cloud;
 mod egress_queue;
 pub mod multiplexer;
@@ -33,6 +34,7 @@ mod toast_cache;
 pub mod tuple_codec;
 mod tuple_text_builder;
 pub mod vnode_scatter;
+mod wal_columnar;
 pub mod wire;
 
 pub use adapter::{PgCatalogSplitAdapter, PgSplitBound, PgSplitCursor};

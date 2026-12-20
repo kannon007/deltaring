@@ -12,6 +12,7 @@ use ureq::Agent;
 use crate::job::config_ext::ObservabilityConfig;
 use crate::job::http_agent::build_ureq_agent;
 use crate::job::status::JobStatus;
+use crate::model::ConnectorError;
 
 const MAX_DRAIN_RESPONSE_BYTES: u64 = 64 * 1024;
 
@@ -49,20 +50,25 @@ pub struct WebhookDispatcher {
 }
 
 impl WebhookDispatcher {
-    pub fn from_config(cfg: &ObservabilityConfig) -> Self {
+    /// Builds a [`WebhookDispatcher`] from `ObservabilityConfig`, failing loudly on invalid URL
+    /// scheme or TLS CA/mTLS PEM configuration instead of silently disabling alerting.
+    pub fn try_from_config(cfg: &ObservabilityConfig) -> Result<Self, ConnectorError> {
         let Some(ref raw_url) = cfg.webhook_url else {
-            return Self::disabled();
+            return Ok(Self::disabled());
         };
         let url = raw_url.trim().to_string();
-        if !(url.starts_with("http://") && url.len() > 7)
-            && !(url.starts_with("https://") && url.len() > 8)
+        let lower = url.to_ascii_lowercase();
+        if !(lower.starts_with("http://") && url.len() > 7)
+            && !(lower.starts_with("https://") && url.len() > 8)
         {
-            return Self::disabled();
+            return Err(ConnectorError::InvalidInput(
+                "observability.webhook_url must start with http:// or https://".into(),
+            ));
         }
         let timeout = Duration::from_millis(cfg.webhook_timeout_ms.max(100));
-        let Ok(agent) = build_ureq_agent(cfg.tls.as_ref(), timeout, timeout, Some(timeout)) else {
-            return Self::disabled();
-        };
+        let agent = build_ureq_agent(cfg.tls.as_ref(), timeout, timeout, Some(timeout)).map_err(|e| {
+            ConnectorError::InvalidInput(format!("observability webhook TLS/HTTP config invalid: {e}"))
+        })?;
         let auth_header = cfg.webhook_auth_header.as_ref().map(|s| s.as_str().to_string());
         let (tx, rx) = mpsc::sync_channel::<WebhookPayload>(8);
         let handle = thread::Builder::new()
@@ -73,7 +79,7 @@ impl WebhookDispatcher {
                 }
             })
             .ok();
-        Self {
+        Ok(Self {
             tx: handle.is_some().then_some(tx),
             handle,
             cooldown: Duration::from_millis(cfg.webhook_cooldown_ms),
@@ -81,6 +87,16 @@ impl WebhookDispatcher {
             dlq_threshold: cfg.webhook_dlq_threshold,
             lag_ms_threshold: cfg.webhook_lag_ms_threshold,
             last_dlq_observed: 0,
+        })
+    }
+
+    pub fn from_config(cfg: &ObservabilityConfig) -> Self {
+        match Self::try_from_config(cfg) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("WARN: webhook dispatcher disabled due to configuration error: {e}");
+                Self::disabled()
+            }
         }
     }
 

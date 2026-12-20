@@ -40,6 +40,9 @@ pub(crate) type PartitionRootMap = BTreeMap<(String, String), (String, String)>;
 pub(crate) fn discover_partition_roots(
     meta: &mut PgQueryClient,
 ) -> Result<PartitionRootMap, ConnectorError> {
+    if !meta.capabilities().supports_relispartition {
+        return Ok(BTreeMap::new());
+    }
     let sql = "\
         WITH RECURSIVE inh(child_oid, root_oid) AS ( \
             SELECT i.inhrelid, i.inhparent \
@@ -74,6 +77,9 @@ pub(crate) fn lookup_partition_root_by_oid(
     meta: &mut PgQueryClient,
     rel_oid: u32,
 ) -> Result<Option<(String, String)>, ConnectorError> {
+    if !meta.capabilities().supports_relispartition {
+        return Ok(None);
+    }
     let sql = format!(
         "WITH RECURSIVE inh(root_oid) AS ( \
             SELECT i.inhparent FROM pg_catalog.pg_inherits i \

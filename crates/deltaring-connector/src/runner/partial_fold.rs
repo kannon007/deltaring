@@ -15,12 +15,17 @@ use arrow_row::{RowConverter, SortField};
 use arrow_schema::{Field, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take;
-use deltaring_core::{frame_flags, normalize_schema_to_views, split_valid_and_dlq_with_weights};
+use deltaring_core::{
+    frame_flags, normalize_schema_to_views, split_valid_and_dlq_with_weights, DeltaBatch,
+    DlqErrorCode,
+};
 
 use crate::lowering::LoweringLedger;
 use crate::model::{ChangelogBatch, ConnectorError, RowKind, TableSpec};
 use crate::runner::checkpoint_store::SyncIronLedger;
-use crate::runner::coercion::{align_batch_to_sink_spec, is_pk_col, lookup_source_col_index};
+use crate::runner::coercion::{
+    align_batch_to_sink_spec_with_meta, is_pk_col, lookup_source_col_index,
+};
 use crate::runner::epoch_writer::{hash_record_batches, rebind_strict_schema_if_clean};
 use crate::sink_api::{SinkWriteOp, TransactionalTableSink};
 
@@ -38,10 +43,13 @@ struct PartialPkBucket {
     abs_in: u64,
 }
 
+pub(crate) type PartialDlqMeta = (RecordBatch, Vec<DlqErrorCode>, Vec<Option<String>>);
+
 /// Pure pre-`begin_epoch` folded result for partial-column Z-set updates.
 pub(crate) struct FoldedPartialEpoch {
     pub(crate) delete_keys: Option<RecordBatch>,
     pub(crate) upserts: Vec<(RecordBatch, Vec<bool>)>,
+    pub(crate) aligned_batches: Vec<DeltaBatch>,
     pub(crate) payload_hash: u64,
     pub(crate) epoch_ledger: SyncIronLedger,
 }
@@ -51,7 +59,7 @@ pub(crate) fn fold_partial_mask_epoch(
     batches: &[ChangelogBatch],
     sink_spec: &TableSpec,
     case_sensitive: bool,
-    dlq_out: &mut Vec<RecordBatch>,
+    dlq_out: &mut Vec<PartialDlqMeta>,
 ) -> Result<FoldedPartialEpoch, ConnectorError> {
     let mut epoch_ledger = SyncIronLedger::default();
     let ncols = sink_spec.schema.fields().len();
@@ -64,6 +72,7 @@ pub(crate) fn fold_partial_mask_epoch(
     let carrier_schema = Arc::new(Schema::new(carrier_fields));
 
     let (mut raw_in, mut dlq_cnt) = (0u64, 0u64);
+    let mut aligned_batches = Vec::with_capacity(batches.len());
     let mut clean_batches = Vec::new();
     let mut all_weights = Vec::new();
     let mut all_kinds: Vec<Option<u8>> = Vec::new();
@@ -72,15 +81,16 @@ pub(crate) fn fold_partial_mask_epoch(
 
     for cb in batches {
         raw_in += cb.batch.num_rows() as u64;
-        let (aligned, dlq_rb) = align_batch_to_sink_spec(
+        let (aligned, dlq_meta) = align_batch_to_sink_spec_with_meta(
             &cb.batch,
             sink_spec,
             cb.changed_cols_mask.as_deref(),
             case_sensitive,
         )?;
-        if let Some(d) = dlq_rb {
-            dlq_out.push(d);
+        if let Some(meta) = dlq_meta {
+            dlq_out.push(meta);
         }
+        aligned_batches.push(aligned.clone());
         let (clean, ws, dlq_part) = split_valid_and_dlq_with_weights(
             &aligned.payload,
             aligned.dlq_mask.as_ref(),
@@ -137,6 +147,7 @@ pub(crate) fn fold_partial_mask_epoch(
         return Ok(FoldedPartialEpoch {
             delete_keys: None,
             upserts: Vec::new(),
+            aligned_batches,
             payload_hash,
             epoch_ledger,
         });
@@ -333,7 +344,7 @@ pub(crate) fn fold_partial_mask_epoch(
         refs.push(rb);
     }
     let payload_hash = hash_record_batches(&refs)?;
-    Ok(FoldedPartialEpoch { delete_keys, upserts, payload_hash, epoch_ledger })
+    Ok(FoldedPartialEpoch { delete_keys, upserts, aligned_batches, payload_hash, epoch_ledger })
 }
 
 /// Dispatches an already-folded [`FoldedPartialEpoch`] to an opened sink transaction.

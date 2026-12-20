@@ -39,6 +39,9 @@ pub fn extract_batch_date_days(batch: &RecordBatch, column: &str) -> Result<Vec<
 
 fn parse_iso_date_days(raw: &str) -> Result<i64, LakehouseError> {
     let s = raw.trim();
+    if s.len() < 10 || s.as_bytes()[4] != b'-' || s.as_bytes()[7] != b'-' {
+        return Err(LakehouseError::InvalidInput(format!("invalid ISO date '{raw}'")));
+    }
     let (Some(ys), Some(ms), Some(ds)) = (s.get(0..4), s.get(5..7), s.get(8..10)) else {
         return Err(LakehouseError::InvalidInput(format!("invalid ISO date '{raw}'")));
     };
@@ -47,6 +50,19 @@ fn parse_iso_date_days(raw: &str) -> Result<i64, LakehouseError> {
         ms.parse().map_err(|_| LakehouseError::InvalidInput(format!("bad month in '{raw}'")))?,
         ds.parse().map_err(|_| LakehouseError::InvalidInput(format!("bad day in '{raw}'")))?,
     );
+    if !(1..=12).contains(&m) {
+        return Err(LakehouseError::InvalidInput(format!("invalid month {m} in ISO date '{raw}'")));
+    }
+    let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let max_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap { 29 } else { 28 },
+        _ => 0,
+    };
+    if d == 0 || d > max_day {
+        return Err(LakehouseError::InvalidInput(format!("invalid day {d} in ISO date '{raw}'")));
+    }
     let y_adj = y - i64::from(m <= 2);
     let era = y_adj.div_euclid(400);
     let yoe = y_adj.rem_euclid(400) as u64;
@@ -71,6 +87,7 @@ pub(crate) fn olap_civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(feature = "mysql")]
 mod mysql_fe {
+    use std::sync::Arc;
     use std::time::Duration;
 
     use deltaring_connector::{
@@ -81,7 +98,7 @@ mod mysql_fe {
     use serde::{Deserialize, Serialize};
 
     use crate::mysql::{
-        decode_mysql_text_rows, MysqlCatalogSplitAdapter, MysqlClientConfig, MysqlWireClient,
+        MysqlCatalogSplitAdapter, MysqlClientConfig, MysqlColumnarTextBuilder, MysqlWireClient,
     };
 
     /// Parses `"host:port"` (defaulting to port 9030) and connects across a list of FE MySQL endpoints
@@ -136,16 +153,10 @@ mod mysql_fe {
         )))
     }
 
-    fn split_host_port(raw: &str, default_port: u16) -> Result<(&str, u16), ConnectorError> {
+    fn split_host_port(raw: &str, default_port: u16) -> Result<(String, u16), ConnectorError> {
         let s = raw.trim().strip_prefix("mysql://").unwrap_or_else(|| raw.trim());
-        if let Some((h, ps)) = s.rsplit_once(':') {
-            let p = ps.parse::<u16>().map_err(|_| {
-                ConnectorError::InvalidInput(format!("invalid FE MySQL port in '{raw}'"))
-            })?;
-            Ok((h, p))
-        } else {
-            Ok((s, default_port))
-        }
+        crate::tcp_util::split_host_port(s, default_port)
+            .map_err(|e| ConnectorError::InvalidInput(format!("invalid FE MySQL address '{raw}': {e}")))
     }
 
     #[derive(Serialize, Deserialize)]
@@ -203,10 +214,10 @@ mod mysql_fe {
             Ok(Self { adapter, partition_client: c2, pipeline_id, cached_partitions: None })
         }
 
-        fn discover_partitions(&mut self, table: &TableId) -> Vec<String> {
+        fn discover_partitions(&mut self, table: &TableId) -> Result<Vec<String>, ConnectorError> {
             if let Some((ref tid, ref parts)) = self.cached_partitions {
                 if tid == table {
-                    return parts.clone();
+                    return Ok(parts.clone());
                 }
             }
             let sql = format!(
@@ -214,26 +225,36 @@ mod mysql_fe {
                 table.namespace.replace('`', "``"),
                 table.name.replace('`', "``")
             );
+            let qr = match self.partition_client.query(&sql) {
+                Ok(qr) => qr,
+                Err(e) if e.to_string().to_ascii_lowercase().contains("not partitioned") => {
+                    self.cached_partitions = Some((table.clone(), Vec::new()));
+                    return Ok(Vec::new());
+                }
+                Err(e) => {
+                    return Err(ConnectorError::Transport(format!(
+                        "OLAP SHOW PARTITIONS failed for '{table}': {e}"
+                    )));
+                }
+            };
+            let name_idx = qr
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case("PartitionName"))
+                .unwrap_or(1);
             let mut parts = Vec::new();
-            if let Ok(qr) = self.partition_client.query(&sql) {
-                let name_idx = qr
-                    .columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case("PartitionName"))
-                    .unwrap_or(1);
-                for row in &qr.rows {
-                    if let Some(Some(bytes)) = row.get(name_idx) {
-                        if let Ok(name) = std::str::from_utf8(bytes) {
-                            let trimmed = name.trim();
-                            if !trimmed.is_empty() {
-                                parts.push(trimmed.to_string());
-                            }
+            for row in &qr.rows {
+                if let Some(Some(bytes)) = row.get(name_idx) {
+                    if let Ok(name) = std::str::from_utf8(bytes) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            parts.push(trimmed.to_string());
                         }
                     }
                 }
             }
             self.cached_partitions = Some((table.clone(), parts.clone()));
-            parts
+            Ok(parts)
         }
     }
 
@@ -261,7 +282,7 @@ mod mysql_fe {
             cursor: Option<&SplitCursor>,
             target_rows: usize,
         ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
-            let parts = self.discover_partitions(&spec.id);
+            let parts = self.discover_partitions(&spec.id)?;
             if parts.len() > 1 {
                 let idx = cursor.map_or(Ok(0usize), |c| {
                     c.0.as_slice()
@@ -309,22 +330,32 @@ mod mysql_fe {
                     spec.id.name.replace('`', "``"),
                     ps.partition_name.replace('`', "``")
                 );
-                let qr = self
-                    .partition_client
-                    .query(&sql)
-                    .map_err(|e| ConnectorError::Transport(format!("OLAP partition read failed: {e}")))?;
-                if qr.rows.is_empty() {
-                    return Ok(Box::new(std::iter::empty()));
-                }
-                let qb = decode_mysql_text_rows(
-                    &spec.schema,
-                    &qr.rows,
+                let mut builder = MysqlColumnarTextBuilder::new(
+                    Arc::clone(&spec.schema),
+                    4096,
                     self.pipeline_id,
                     1,
                     split.split_id.saturating_add(1),
-                )
-                .map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))?;
-                return Ok(Box::new(std::iter::once(Ok(qb))));
+                );
+                let mut batches = Vec::new();
+                self.partition_client
+                    .query_rows_streaming(&sql, |row| {
+                        if let Some(qb) = builder
+                            .push_row(row)
+                            .map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))?
+                        {
+                            batches.push(qb);
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| ConnectorError::Transport(format!("OLAP partition read failed: {e}")))?;
+                if let Some(qb) = builder
+                    .flush_batch()
+                    .map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))?
+                {
+                    batches.push(qb);
+                }
+                return Ok(Box::new(batches.into_iter().map(Ok)));
             }
             self.adapter.read_split(spec, split)
         }
@@ -333,3 +364,20 @@ mod mysql_fe {
 
 #[cfg(feature = "mysql")]
 pub use mysql_fe::{connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_iso_date_days_validates_civil_bounds_and_leap_years() {
+        assert_eq!(parse_iso_date_days("1970-01-01").unwrap(), 0);
+        assert_eq!(parse_iso_date_days("2024-02-29").unwrap(), 19_782);
+        assert!(parse_iso_date_days("2025-02-29").is_err(), "non-leap Feb 29 must fail");
+        assert!(parse_iso_date_days("2026-00-10").is_err(), "month 0 must fail");
+        assert!(parse_iso_date_days("2026-13-01").is_err(), "month 13 must fail");
+        assert!(parse_iso_date_days("2026-01-00").is_err(), "day 0 must not underflow");
+        assert!(parse_iso_date_days("2026-04-31").is_err(), "April 31 must fail");
+        assert!(parse_iso_date_days("2026/01/01").is_err(), "bad separators must fail");
+    }
+}

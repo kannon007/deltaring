@@ -79,9 +79,55 @@ pub fn decode_resume_token(bytes: &[u8]) -> Result<ResumeToken, ConnectorError> 
         .map_err(|e| ConnectorError::Protocol(format!("deserialize MongoDB ResumeToken failed: {e}")))
 }
 
-/// Estimates encoded BSON byte length of a [`Document`] for bulk command batch-size fencing.
+fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
+fn estimate_bson_value_bytes(val: &Bson) -> usize {
+    match val {
+        Bson::Double(_) | Bson::Int64(_) | Bson::DateTime(_) | Bson::Timestamp(_) => 8,
+        Bson::Int32(_) => 4,
+        Bson::Boolean(_) => 1,
+        Bson::Null | Bson::Undefined | Bson::MinKey | Bson::MaxKey => 0,
+        Bson::ObjectId(_) => 12,
+        Bson::Decimal128(_) => 16,
+        Bson::String(s) | Bson::JavaScriptCode(s) | Bson::Symbol(s) => 4 + s.len() + 1,
+        Bson::Binary(b) => {
+            4 + 1
+                + b.bytes.len()
+                + usize::from(matches!(b.subtype, bson::spec::BinarySubtype::BinaryOld)) * 4
+        }
+        Bson::RegularExpression(r) => {
+            r.pattern.as_str().len() + 1 + r.options.as_str().len() + 1
+        }
+        Bson::JavaScriptCodeWithScope(c) => {
+            4 + 4 + c.code.len() + 1 + estimate_doc_bson_bytes(&c.scope)
+        }
+        Bson::Document(d) => estimate_doc_bson_bytes(d),
+        Bson::Array(arr) => {
+            5usize.saturating_add(
+                arr.iter()
+                    .enumerate()
+                    .map(|(i, v)| 1 + decimal_digits(i) + 1 + estimate_bson_value_bytes(v))
+                    .sum::<usize>(),
+            )
+        }
+        Bson::DbPointer(_) => 64,
+    }
+}
+
+/// Computes exact encoded BSON byte length of a [`Document`] without heap allocation or serialization.
 pub fn estimate_doc_bson_bytes(doc: &Document) -> usize {
-    bson::serialize_to_vec(doc).map_or(256, |v| v.len())
+    5usize.saturating_add(
+        doc.iter()
+            .map(|(k, v)| 1 + k.len() + 1 + estimate_bson_value_bytes(v))
+            .sum::<usize>(),
+    )
 }
 
 /// Checks a MongoDB `update`/`delete` command reply document for `writeErrors`.
@@ -319,5 +365,26 @@ mod tests {
         assert!(u.get_document("$set").unwrap().get("_id").is_none());
         assert!(u.get_document("$unset").unwrap().get("_id").is_none());
         assert!(u.get_document("$unset").unwrap().get("stale").is_some());
+    }
+
+    #[test]
+    fn estimate_doc_bson_bytes_matches_exact_wire_size_without_allocating() {
+        let mut doc = Document::new();
+        doc.insert("_id", bson::oid::ObjectId::new());
+        doc.insert("str", "hello_deltaring_zero_alloc");
+        doc.insert("i32", 42i32);
+        doc.insert("i64", 9_000_000_001i64);
+        doc.insert("f64", 12.75f64);
+        doc.insert("bool", true);
+        doc.insert("null", Bson::Null);
+        doc.insert("dec", "12345.6789".parse::<bson::Decimal128>().unwrap());
+        doc.insert("dt", bson::DateTime::from_millis(1_700_000_000_123));
+        doc.insert("ts", bson::Timestamp { time: 100, increment: 7 });
+        doc.insert("bin", bson::Binary { subtype: bson::spec::BinarySubtype::Generic, bytes: vec![1, 2, 3, 4, 5] });
+        doc.insert("arr", vec![Bson::Int32(1), Bson::String("nested".into()), Bson::Document(doc! { "k": 9i64 })]);
+        doc.insert("sub", doc! { "a": "b", "c": [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32, 9i32, 10i32, 11i32] });
+
+        let actual = bson::serialize_to_vec(&doc).unwrap().len();
+        assert_eq!(estimate_doc_bson_bytes(&doc), actual);
     }
 }

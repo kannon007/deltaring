@@ -196,7 +196,6 @@ where
 
     let (task_tx, task_rx) = mpsc::sync_channel::<SplitTask>(chan_cap);
     let task_rx = Arc::new(Mutex::new(task_rx));
-    let (res_tx, res_rx) = mpsc::sync_channel::<Result<CompletedSplit, ConnectorError>>(chan_cap);
 
     let mut enum_cur = initial_cursor.clone();
     let mut committed_cur = initial_cursor;
@@ -211,6 +210,7 @@ where
     let mut first_err: Option<ConnectorError> = None;
 
     thread::scope(|s| {
+        let (res_tx, res_rx) = mpsc::sync_channel::<Result<CompletedSplit, ConnectorError>>(chan_cap);
         for mut wsrc in workers.drain(..) {
             let rx = Arc::clone(&task_rx);
             let tx = res_tx.clone();
@@ -264,6 +264,7 @@ where
             });
         }
         drop(res_tx);
+        drop(task_rx);
 
         loop {
             if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
@@ -272,6 +273,8 @@ where
                 break;
             }
             while !exhausted
+                && !cancel.load(Ordering::Acquire)
+                && !stop_flag.is_some_and(|f| f.load(Ordering::Acquire))
                 && inflight < max_inflight
                 && (reorder_bytes < mem_cap || !reorder.contains_key(&next_commit_seq) && inflight == 0)
             {
@@ -352,6 +355,7 @@ where
         }
         cancel.store(true, Ordering::Release);
         drop(task_tx);
+        drop(res_rx);
     });
 
     if let Some(e) = first_err {

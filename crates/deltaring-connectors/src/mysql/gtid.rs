@@ -154,19 +154,24 @@ impl MysqlGtidSet {
         if body.len() < 8 {
             return Err(MysqlError::Protocol("truncated PREVIOUS_GTIDS_EVENT header".into()));
         }
-        let n_sids = u64::from_le_bytes(body[0..8].try_into().expect("8B")) as usize;
+        let n_sids = usize::try_from(u64::from_le_bytes(body[0..8].try_into().expect("8B")))
+            .map_err(|_| MysqlError::Protocol("PREVIOUS_GTIDS SID count overflow".into()))?;
+        if n_sids.checked_mul(24).and_then(|b| 8usize.checked_add(b)).is_none_or(|min| min > body.len()) {
+            return Err(MysqlError::Protocol("truncated PREVIOUS_GTIDS SIDs".into()));
+        }
         let mut off = 8usize;
         let mut set = Self::default();
         for _ in 0..n_sids {
-            if off + 24 > body.len() {
+            if off.checked_add(24).is_none_or(|end| end > body.len()) {
                 return Err(MysqlError::Protocol("truncated PREVIOUS_GTIDS SID header".into()));
             }
             let mut sid = [0u8; 16];
             sid.copy_from_slice(&body[off..off + 16]);
             off += 16;
-            let n_iv = u64::from_le_bytes(body[off..off + 8].try_into().expect("8B")) as usize;
+            let n_iv = usize::try_from(u64::from_le_bytes(body[off..off + 8].try_into().expect("8B")))
+                .map_err(|_| MysqlError::Protocol("PREVIOUS_GTIDS interval count overflow".into()))?;
             off += 8;
-            if off + n_iv.saturating_mul(16) > body.len() {
+            if n_iv.checked_mul(16).and_then(|b| off.checked_add(b)).is_none_or(|end| end > body.len()) {
                 return Err(MysqlError::Protocol("truncated PREVIOUS_GTIDS intervals".into()));
             }
             for _ in 0..n_iv {
@@ -278,7 +283,7 @@ pub fn decode_mariadb_gtid_list_event(body: &[u8]) -> Result<MariaDbGtidSet, Mys
         return Err(MysqlError::Protocol("truncated MariaDB GTID_LIST_EVENT (0xA3)".into()));
     }
     let count = (u32::from_le_bytes(body[0..4].try_into().expect("4B")) & 0x0FFF_FFFF) as usize;
-    if 4 + count.saturating_mul(16) > body.len() {
+    if count.checked_mul(16).and_then(|b| 4usize.checked_add(b)).is_none_or(|end| end > body.len()) {
         return Err(MysqlError::Protocol("truncated MariaDB GTID_LIST_EVENT entries".into()));
     }
     let mut set = MariaDbGtidSet::default();
@@ -379,5 +384,15 @@ mod tests {
         list_body.extend_from_slice(&55u64.to_le_bytes());
         let set = decode_mariadb_gtid_list_event(&list_body).unwrap();
         assert_eq!(set.to_text(), "0-1-100,2-9-55");
+
+        // Overflowing interval count must reject cleanly without wrapping panic
+        let mut bad_prev = Vec::new();
+        bad_prev.extend_from_slice(&1u64.to_le_bytes());
+        bad_prev.extend_from_slice(&[0x11u8; 16]);
+        bad_prev.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(MysqlGtidSet::decode_previous_gtids_body(&bad_prev).is_err());
+
+        let bad_md = 0x0FFF_FFFFu32.to_le_bytes();
+        assert!(decode_mariadb_gtid_list_event(&bad_md).is_err());
     }
 }

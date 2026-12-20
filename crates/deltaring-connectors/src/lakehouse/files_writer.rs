@@ -86,15 +86,17 @@ impl PartCtx<'_> {
 
     fn upload_cas(&self, fidx: u32, rows: usize, payload: &[u8], st: &mut PartUploadState) -> Result<(), LakehouseError> {
         let rel = self.key_for(fidx);
-        if self.backend.head(&rel)?.is_none() {
-            match self.backend.put_if_absent(&rel, payload, self.params.epoch_id.saturating_sub(1), self.params.epoch_id) {
-                Ok(()) => {
-                    self.created_registry.lock().unwrap_or_else(|e| e.into_inner()).push(rel.clone());
-                    st.newly_created_keys.push(rel.clone());
-                    st.physical_rows_written = st.physical_rows_written.saturating_add(rows as u64);
-                }
-                Err(LakehouseError::OptimisticLockConflict { .. }) => {}
-                Err(e) => return Err(e),
+        match self.backend.put_if_absent(&rel, payload, self.params.epoch_id.saturating_sub(1), self.params.epoch_id) {
+            Ok(()) => {
+                self.created_registry.lock().unwrap_or_else(|e| e.into_inner()).push(rel.clone());
+                st.newly_created_keys.push(rel.clone());
+                st.physical_rows_written = st.physical_rows_written.saturating_add(rows as u64);
+            }
+            Err(LakehouseError::OptimisticLockConflict { .. }) => {}
+            Err(e) => {
+                // Track attempted key for rollback in case the PUT landed before a timeout/reset.
+                self.created_registry.lock().unwrap_or_else(|e| e.into_inner()).push(rel);
+                return Err(e);
             }
         }
         st.all_keys.push(rel);

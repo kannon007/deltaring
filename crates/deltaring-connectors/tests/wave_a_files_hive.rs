@@ -673,3 +673,149 @@ fn typed_hive_partition_roundtrip_timestamp_decimal_bool_int_on_windows_safe_pat
     assert_eq!(got[&200], (2026, false, -50, ts_val));
 }
 
+#[test]
+fn files_source_hive_watermark_no_double_get_and_writer_zero_pre_head() {
+    use std::sync::Mutex;
+
+    #[derive(Debug)]
+    struct SpyFsBackend {
+        inner: LocalFsBackend,
+        heads: Mutex<Vec<String>>,
+        gets: Mutex<Vec<String>>,
+        fail_put_once: AtomicBool,
+    }
+
+    impl SyncObjectBackend for SpyFsBackend {
+        fn root_uri(&self) -> &str { self.inner.root_uri() }
+        fn get(&self, rel: &str) -> Result<Vec<u8>, LakehouseError> {
+            self.gets.lock().unwrap().push(rel.to_string());
+            self.inner.get(rel)
+        }
+        fn get_if_exists(&self, rel: &str) -> Result<Option<Vec<u8>>, LakehouseError> { self.inner.get_if_exists(rel) }
+        fn head(&self, rel: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> {
+            self.heads.lock().unwrap().push(rel.to_string());
+            self.inner.head(rel)
+        }
+        fn put(&self, rel: &str, bytes: &[u8]) -> Result<(), LakehouseError> { self.inner.put(rel, bytes) }
+        fn put_if_absent(&self, rel: &str, bytes: &[u8], ev: u64, nv: u64) -> Result<(), LakehouseError> {
+            if self.fail_put_once.swap(false, Ordering::SeqCst) {
+                // Simulate ambiguous timeout AFTER object was written on server!
+                self.inner.put(rel, bytes)?;
+                return Err(LakehouseError::Transport("simulated PUT timeout after server write".into()));
+            }
+            self.inner.put_if_absent(rel, bytes, ev, nv)
+        }
+        fn delete(&self, rel: &str) -> Result<(), LakehouseError> { self.inner.delete(rel) }
+        fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> { self.inner.list_prefix(prefix) }
+    }
+
+    let dir = ScopedTempDir::new("p1_15_files_hive_wm");
+    let spy = Arc::new(SpyFsBackend {
+        inner: LocalFsBackend::open_or_create(dir.path()).unwrap(),
+        heads: Mutex::new(Vec::new()),
+        gets: Mutex::new(Vec::new()),
+        fail_put_once: AtomicBool::new(false),
+    });
+    let backend: Arc<dyn SyncObjectBackend> = spy.clone();
+    let tid = TableId::new("lake", "events_wm");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("dt", DataType::Utf8View, false),
+    ]));
+
+    // 1. Writer does ZERO pre-HEAD calls before put_if_absent, and cleans up timed-out PUT key on error!
+    let mut sink = ObjectStoreFilesSink::new(Arc::clone(&backend), ObjectStoreFilesSinkConfig {
+        table_id: tid.clone(), prefix: "wh".into(), format: FilesFormatSpec::Parquet,
+        partition_by: vec!["dt".into()], max_rows_per_file: 100, max_bytes_per_file: 64 * 1024,
+        delimiter: b',', write_header: true, null_literal: None, pipeline_id: 1,
+    });
+    let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![
+        Arc::new(Int64Array::from(vec![1, 2])),
+        Arc::new(StringViewArray::from(vec!["2026-12-20", "2026-12-21"])),
+    ]).unwrap();
+    spy.fail_put_once.store(true, Ordering::SeqCst);
+    sink.begin_epoch("ep_fail", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    assert!(sink.prepare_epoch("ep_fail", 1).is_err());
+    assert!(
+        backend.list_prefix("wh").unwrap().is_empty(),
+        "timed-out PUT key that landed on server must be rolled back"
+    );
+
+    // Now succeed epoch 1 writing dt=2026-12-20 and dt=2026-12-21 with ZERO HEAD calls!
+    spy.heads.lock().unwrap().clear();
+    sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let tok1 = sink.prepare_epoch("ep1", 1).unwrap();
+    sink.commit_epoch(&tok1).unwrap();
+    assert!(spy.heads.lock().unwrap().is_empty(), "files_writer must skip redundant pre-HEAD before CAS put_if_absent");
+
+    // 2. Read epoch 1 with schema inference: file 0 MUST be fetched only ONCE across table_spec() + read_split()!
+    spy.gets.lock().unwrap().clear();
+    let mut src1 = ObjectStoreFilesSource::new(Arc::clone(&backend), ObjectStoreFilesSourceConfig {
+        table_id: tid.clone(), prefix: "wh".into(), glob: None, format: FilesFormatSpec::Parquet,
+        explicit_schema: None, pk_columns: vec!["id".into()], delimiter: b',', has_header: true,
+        null_literal: None, batch_size: 16, pipeline_id: 1,
+    });
+    let rows1: Vec<i64> = read_all_source_batches(&mut src1, &tid)
+        .into_iter()
+        .flat_map(|db| db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+        .collect();
+    assert_eq!(rows1.len(), 2);
+    let gets = spy.gets.lock().unwrap().clone();
+    assert_eq!(gets.len(), 2, "expected exactly 1 GET per file (no double download of file 0): {gets:?}");
+    let hw1 = src1.incremental_high_water(&tid).unwrap().expect("hw1");
+
+    // 3. Epoch 2 writes a new file into EARLIER partition dt=2026-12-20 AND brand-new earlier partition dt=2026-12-19!
+    let b2 = RecordBatch::try_new(Arc::clone(&schema), vec![
+        Arc::new(Int64Array::from(vec![3, 4])),
+        Arc::new(StringViewArray::from(vec!["2026-12-20", "2026-12-19"])),
+    ]).unwrap();
+    sink.begin_epoch("ep2", 2, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b2)).unwrap();
+    let tok2 = sink.prepare_epoch("ep2", 2).unwrap();
+    sink.commit_epoch(&tok2).unwrap();
+
+    let mut src2 = ObjectStoreFilesSource::new(Arc::clone(&backend), ObjectStoreFilesSourceConfig {
+        table_id: tid.clone(), prefix: "wh".into(), glob: None, format: FilesFormatSpec::Parquet,
+        explicit_schema: None, pk_columns: vec!["id".into()], delimiter: b',', has_header: true,
+        null_literal: None, batch_size: 16, pipeline_id: 1,
+    });
+    src2.configure_incremental_from(&tid, Some(&hw1)).unwrap();
+    let mut rows2: Vec<i64> = read_all_source_batches(&mut src2, &tid)
+        .into_iter()
+        .flat_map(|db| db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().to_vec())
+        .collect();
+    rows2.sort_unstable();
+    assert_eq!(rows2, vec![3, 4], "earlier Hive partitions (2026-12-19, 2026-12-20) must NOT be skipped by watermark!");
+}
+
+#[cfg(feature = "formats")]
+#[test]
+fn files_source_csv_no_header_generates_col_names_and_streams_chunks() {
+    let dir = ScopedTempDir::new("p1_15_csv_no_hdr");
+    let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(dir.path()).unwrap());
+    let tid = TableId::new("raw", "csv_no_hdr");
+    let mut csv = String::new();
+    for i in 1..=10 {
+        csv.push_str(&format!("{i},item_{i},val_{i}\n"));
+    }
+    backend.put("csv_data/batch.csv", csv.as_bytes()).unwrap();
+
+    let mut src = ObjectStoreFilesSource::new(Arc::clone(&backend), ObjectStoreFilesSourceConfig {
+        table_id: tid.clone(), prefix: "csv_data".into(), glob: None, format: FilesFormatSpec::Csv,
+        explicit_schema: None, pk_columns: Vec::new(), delimiter: b',', has_header: false,
+        null_literal: None, batch_size: 3, pipeline_id: 1,
+    });
+    let spec = src.table_spec(&tid).unwrap();
+    let cols: Vec<&str> = spec.schema.fields().iter().map(|f| f.name().as_str()).collect();
+    assert_eq!(cols, vec!["col_0", "col_1", "col_2"], "has_header=false must generate col_0..col_N");
+
+    let batches = read_all_source_batches(&mut src, &tid);
+    let chunk_sizes: Vec<usize> = batches.iter().map(|b| b.num_rows()).collect();
+    assert_eq!(chunk_sizes, vec![3, 3, 3, 1], "CSV must stream in batch_size=3 chunks without dropping row 0");
+    let first_val = batches[0].payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0);
+    assert_eq!(first_val, "1", "row 0 must be preserved as data, not consumed as header");
+}
+
+

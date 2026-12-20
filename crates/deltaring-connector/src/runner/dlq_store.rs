@@ -102,9 +102,11 @@ pub fn dlq_parquet_filename(pipeline_id: u32, table_ord: u32, epoch_id: u64) -> 
     format!("dlq_p{pipeline_id}_t{table_ord}_e{epoch_id:08}.parquet")
 }
 
-/// Atomically writes one epoch's structured DLQ rows as Zstd Parquet and applies `max_dlq_bytes`
-/// disk-quota rotation, returning the exact count of rotated-out historical DLQ rows.
-pub fn write_structured_dlq_parquet(
+/// Atomically writes one epoch's structured DLQ rows as Zstd Parquet and plans `max_dlq_bytes`
+/// disk-quota rotation WITHOUT unlinking excess files yet (so callers commit `rotated_dlq_rows`
+/// in `sync_manifest.json` BEFORE deleting old Parquet files).
+#[allow(clippy::too_many_arguments)]
+pub fn write_structured_dlq_parquet_staged(
     dlq_dir: &Path,
     pipeline_id: u32,
     table_ord: u32,
@@ -112,10 +114,11 @@ pub fn write_structured_dlq_parquet(
     batches: &[StructuredDlqBatch],
     max_dlq_bytes: u64,
     secrets: &[&str],
-) -> Result<u64, ConnectorError> {
+    already_staged: &BTreeSet<PathBuf>,
+) -> Result<(u64, Vec<PathBuf>), ConnectorError> {
     let total_rows: usize = batches.iter().map(|b| b.rows.num_rows()).sum();
     if total_rows == 0 {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     fs::create_dir_all(dlq_dir)?;
 
@@ -188,26 +191,68 @@ pub fn write_structured_dlq_parquet(
     fs::rename(&tmp, &dst)?;
     sync_parent_dir(&dst)?;
 
-    rotate_dlq_quota(dlq_dir, &dst, max_dlq_bytes)
+    plan_dlq_quota_rotation(dlq_dir, &dst, max_dlq_bytes, already_staged)
 }
 
-fn rotate_dlq_quota(dlq_dir: &Path, keep_file: &Path, max_bytes: u64) -> Result<u64, ConnectorError> {
+/// Atomically writes one epoch's structured DLQ rows as Zstd Parquet and applies `max_dlq_bytes`
+/// disk-quota rotation immediately, returning the exact count of rotated-out historical DLQ rows.
+pub fn write_structured_dlq_parquet(
+    dlq_dir: &Path,
+    pipeline_id: u32,
+    table_ord: u32,
+    epoch_id: u64,
+    batches: &[StructuredDlqBatch],
+    max_dlq_bytes: u64,
+    secrets: &[&str],
+) -> Result<u64, ConnectorError> {
+    let empty = BTreeSet::new();
+    let (rows, to_remove) = write_structured_dlq_parquet_staged(
+        dlq_dir, pipeline_id, table_ord, epoch_id, batches, max_dlq_bytes, secrets, &empty,
+    )?;
+    for p in to_remove {
+        fs::remove_file(&p)?;
+    }
+    Ok(rows)
+}
+
+pub(crate) fn dlq_filename_sort_key(path: &Path) -> (u64, u32, u32, String) {
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+    if let Some(stem) = name.strip_prefix("dlq_p").and_then(|s| s.strip_suffix(".parquet")) {
+        let mut parts = stem.split('_');
+        if let (Some(p), Some(t), Some(e)) = (parts.next(), parts.next(), parts.next()) {
+            if let (Ok(pid), Some(ts), Some(es)) = (p.parse::<u32>(), t.strip_prefix('t'), e.strip_prefix('e')) {
+                if let (Ok(ord), Ok(ep)) = (ts.parse::<u32>(), es.parse::<u64>()) {
+                    return (ep, ord, pid, name.to_string());
+                }
+            }
+        }
+    }
+    (u64::MAX, u32::MAX, u32::MAX, name.to_string())
+}
+
+fn plan_dlq_quota_rotation(
+    dlq_dir: &Path,
+    keep_file: &Path,
+    max_bytes: u64,
+    already_staged: &BTreeSet<PathBuf>,
+) -> Result<(u64, Vec<PathBuf>), ConnectorError> {
     let mut entries: Vec<(PathBuf, u64)> = Vec::new();
     let mut total_bytes = 0u64;
     for ent in fs::read_dir(dlq_dir)? {
         let ent = ent?;
         let p = ent.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("parquet") {
+        if p.extension().and_then(|e| e.to_str()) == Some("parquet") && !already_staged.contains(&p) {
             let sz = ent.metadata()?.len();
             total_bytes = total_bytes.saturating_add(sz);
             entries.push((p, sz));
         }
     }
     if total_bytes <= max_bytes || entries.len() <= 1 {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
-    entries.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
+    entries.sort_by_key(|(p, _)| dlq_filename_sort_key(p));
     let mut rotated_rows = 0u64;
+    let mut to_remove = Vec::new();
     for (p, sz) in entries {
         if total_bytes <= max_bytes {
             break;
@@ -216,10 +261,10 @@ fn rotate_dlq_quota(dlq_dir: &Path, keep_file: &Path, max_bytes: u64) -> Result<
             continue;
         }
         rotated_rows = rotated_rows.saturating_add(count_parquet_rows(&p)?);
-        fs::remove_file(&p)?;
+        to_remove.push(p);
         total_bytes = total_bytes.saturating_sub(sz);
     }
-    Ok(rotated_rows)
+    Ok((rotated_rows, to_remove))
 }
 
 pub fn count_parquet_rows(path: &Path) -> Result<u64, ConnectorError> {
@@ -239,7 +284,7 @@ pub fn list_dlq_parquet_files(dlq_dir: &Path) -> Result<Vec<PathBuf>, ConnectorE
         .map(|e| e.path())
         .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("parquet"))
         .collect();
-    files.sort();
+    files.sort_by_key(|p| dlq_filename_sort_key(p));
     Ok(files)
 }
 

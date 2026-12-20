@@ -319,3 +319,156 @@ fn deterministic_fuzz_all_codecs_never_panic() {
     let p_out = proto.decode_batch(&refs, &p_schema, 1, 1, 1).expect("proto fuzz decode never fails");
     assert_eq!(p_out.batch.num_rows(), refs.len());
 }
+
+#[test]
+fn protobuf_skip_overflow_packed_repeated_nan_inf_and_proto_text_hardening() {
+    use arrow_array::Float32Array;
+    use deltaring_connectors::formats::proto_text::{
+        compile_proto_text_to_codec, compile_proto_text_to_descriptor,
+    };
+
+    // 1) Crafted skip_wire_field with unknown tag #99 (wire_type=2) and u64::MAX length -> instant DLQ, no hang/panic
+    let desc_bytes = build_proto_descriptor_bytes();
+    let proto = ProtobufCodec::from_descriptor_set_bytes(&desc_bytes, "acme.market.TradeEvent").unwrap();
+    let p_schema = proto.default_schema();
+    // tag=(99<<3)|2 = 794 => [0x9A, 0x06], varint u64::MAX => 9x0xFF + 0x01
+    let crafted_len_overflow: Vec<u8> = vec![
+        0x9A, 0x06, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+    ];
+    let crafted_fixed64_eof: Vec<u8> = vec![0x99, 0x06, 0x01, 0x02]; // tag #99 wire_type=1, only 2 bytes
+    let res = proto
+        .decode_batch(
+            &[(crafted_len_overflow.as_slice(), 1), (crafted_fixed64_eof.as_slice(), 2)],
+            &p_schema,
+            1,
+            1,
+            1,
+        )
+        .expect("crafted protobuf overflow must DLQ, never hang or panic");
+    assert_eq!(res.batch.num_rows(), 2);
+    assert_eq!(res.batch.dlq_count(), 2);
+
+    // 2) Proto3 packed repeated scalars (wire_type=2) + direct typed append preserving NaN/Inf
+    let packed_proto = r#"
+        syntax = "proto3";
+        message Metrics {
+            repeated int32 scores = 1;
+            double ratio = 2;
+            float fval = 3;
+        }
+    "#;
+    let (m_codec, m_schema, _) = compile_proto_text_to_codec(packed_proto, None).expect("compile metrics");
+    let mut wire = Vec::new();
+    // field 1 packed (tag = (1<<3)|2 = 0x0A), len=3, values=[10, 20, 30]
+    wire.extend_from_slice(&[0x0A, 0x03, 10, 20, 30]);
+    // field 2 double NaN (tag = (2<<3)|1 = 0x11)
+    wire.push(0x11);
+    wire.extend_from_slice(&f64::NAN.to_le_bytes());
+    // field 3 float +Inf (tag = (3<<3)|5 = 0x1D)
+    wire.push(0x1D);
+    wire.extend_from_slice(&f32::INFINITY.to_le_bytes());
+
+    let dec_scalar = m_codec.decode_batch(&[(wire.as_slice(), 10)], &m_schema, 1, 1, 1).unwrap();
+    assert_eq!(dec_scalar.batch.dlq_count(), 0, "packed repeated + NaN/Inf must decode cleanly");
+    assert_eq!(dec_scalar.batch.payload.column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0), 30);
+    assert!(dec_scalar.batch.payload.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0).is_nan());
+    assert!(dec_scalar.batch.payload.column(2).as_any().downcast_ref::<Float32Array>().unwrap().value(0).is_infinite());
+
+    // Packed repeated decoded into Utf8View preserves all elements as JSON array
+    let json_schema = Arc::new(Schema::new(vec![
+        Field::new("scores", DataType::Utf8View, true),
+        Field::new("ratio", DataType::Float64, true),
+        Field::new("fval", DataType::Float32, true),
+    ]));
+    let dec_json = m_codec.decode_batch(&[(wire.as_slice(), 10)], &json_schema, 1, 1, 2).unwrap();
+    assert_eq!(dec_json.batch.dlq_count(), 0);
+    assert_eq!(
+        dec_json.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+        "[10,20,30]"
+    );
+
+    // 3) proto_text hardening: non-ASCII escape (no slice panic), MAX_PROTO_DEPTH=32, missing '}'
+    let non_ascii_proto = "syntax = \"proto3\"; option note = \"hi\\中ok\"; message Ok { int64 id = 1; }";
+    assert!(compile_proto_text_to_descriptor(non_ascii_proto, "na.proto").is_ok());
+
+    let mut deep = String::from("syntax = \"proto3\";\n");
+    for i in 0..35 {
+        deep.push_str(&format!("message M{i} {{\n"));
+    }
+    deep.push_str("int64 x = 1;\n");
+    for _ in 0..35 {
+        deep.push_str("}\n");
+    }
+    assert!(compile_proto_text_to_descriptor(&deep, "deep.proto").is_err(), "depth > 32 must error");
+
+    assert!(
+        compile_proto_text_to_descriptor("syntax = \"proto3\"; message Unclosed { int64 id = 1;", "bad.proto").is_err(),
+        "missing closing brace on message must error"
+    );
+    assert!(
+        compile_proto_text_to_descriptor("syntax = \"proto3\"; enum E { A = 0; message M { int64 id = 1; }", "bad_enum.proto").is_err(),
+        "missing closing brace on enum must error"
+    );
+}
+
+#[test]
+fn arrow_ipc_encode_filters_dlq_mask_and_decode_preserves_deferred_corrupt_frames() {
+    use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8View, true),
+    ]));
+    let rb = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 999, 30])),
+            Arc::new(StringViewArray::from(vec![Some("ok0"), Some("DIRTY"), Some("ok2")])),
+        ],
+    )
+    .unwrap();
+    let mut dlq = LazyDlqBuilder::new(3);
+    dlq.mark_dirty(1, DlqErrorCode::ParseError);
+    let (mask, entries) = dlq.finish();
+    let env = FrameEnvelope::new_data(1, 1, 0, 1, 9000, 1, 3);
+    let mut db = DeltaBatch::try_new(env, rb, mask, None).unwrap();
+    db.dlq_entries = entries;
+    let cb = ChangelogBatch::from_deltaring(db)
+        .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8; 3]));
+
+    // Encode MUST filter out DLQ-masked row 1 (id=999)
+    let ipc = ArrowIpcCodec;
+    let enc = ipc.encode_batch(&cb, &["id".into()]).expect("encode filtered ipc");
+    assert_eq!(enc.len(), 1);
+    let valid_frame = enc[0].value.as_deref().unwrap();
+
+    // Decode with EMPTY target_schema when corrupt frames arrive BEFORE the first valid IPC frame
+    let empty_schema = Arc::new(Schema::empty());
+    let dec = ipc
+        .decode_batch(
+            &[
+                (b"CORRUPT_BEFORE_SCHEMA_1".as_slice(), 100),
+                (b"CORRUPT_BEFORE_SCHEMA_2".as_slice(), 101),
+                (valid_frame, 102),
+            ],
+            &empty_schema,
+            1,
+            1,
+            2,
+        )
+        .expect("decode deferred corrupt + valid");
+    assert_eq!(dec.batch.num_rows(), 4, "2 leading DLQ rows + 2 valid rows");
+    assert_eq!(dec.batch.dlq_count(), 2);
+    assert!(!dec.batch.is_row_valid(0));
+    assert!(!dec.batch.is_row_valid(1));
+    assert!(dec.batch.is_row_valid(2));
+    assert!(dec.batch.is_row_valid(3));
+    let ids = dec.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!((ids.value(2), ids.value(3)), (10, 30));
+
+    // Entirely corrupt unschematized batch must return Protocol error instead of silently dropping
+    let err = ipc
+        .decode_batch(&[(b"ONLY_CORRUPT".as_slice(), 200)], &empty_schema, 1, 1, 3)
+        .expect_err("all-corrupt unschematized batch must return error");
+    assert!(matches!(err, deltaring_connector::ConnectorError::Protocol(_)));
+}

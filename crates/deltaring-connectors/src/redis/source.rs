@@ -23,7 +23,7 @@ use crate::formats::{JsonlCodec, StreamFormatCodec};
 
 pub use super::cdc::{RedisCdcStream, RedisStreamCursor};
 use super::client::RedisClientConfig;
-use super::cluster::RedisSession;
+use super::cluster::{hash_slot, PreparedClusterBatch, RedisSession};
 use super::codec::{
     append_resp_cell, default_stream_schema, fallback_scan_schema, key_template_to_glob,
     schema_col_map,
@@ -157,9 +157,8 @@ impl RedisSource {
         let mut cols = BTreeSet::new();
         match self.cfg.mode {
             RedisSourceMode::ScanHash => {
-                let mut buf = Vec::new();
-                for k in &sample_keys { encode_command_strs(&mut buf, &["HGETALL", k]); }
-                for rep in self.session.conn_for(&nh, np)?.exec_pipeline(&buf, sample_keys.len())? {
+                let reps = self.fetch_hash_chunk(&nh, np, &sample_keys)?;
+                for rep in reps {
                     if let Some(pairs) = rep.into_map_pairs() {
                         for (k, _) in pairs {
                             if let Some(name) = k.as_str() { cols.insert(name.to_string()); }
@@ -191,22 +190,37 @@ impl RedisSource {
         Ok(Arc::new(Schema::new(fields)))
     }
 
-    fn fetch_json_chunk(&mut self, host: &str, port: u16, keys: &[String]) -> Result<Vec<RespValue>, ConnectorError> {
-        let mut buf = Vec::with_capacity(keys.len() * 24);
+    fn fetch_hash_chunk(&mut self, host: &str, port: u16, keys: &[String]) -> Result<Vec<RespValue>, ConnectorError> {
         if self.session.is_cluster() {
-            for k in keys { encode_command_strs(&mut buf, &["GET", k]); }
-            self.session.conn_for(host, port)?.exec_pipeline(&buf, keys.len())
-        } else {
-            let mut args: Vec<&[u8]> = Vec::with_capacity(1 + keys.len());
-            args.push(b"MGET");
-            for k in keys { args.push(k.as_bytes()); }
-            encode_command(&mut buf, &args);
-            let first = self.session.conn_for(host, port)?.exec_pipeline(&buf, 1)?.pop().unwrap_or(RespValue::Null);
-            if let RespValue::Error(e) = first {
-                return Err(ConnectorError::Protocol(format!("Redis MGET failed: {e}")));
+            let mut batch = PreparedClusterBatch::default();
+            for k in keys {
+                batch.push_encoded(hash_slot(k.as_bytes()), &[b"HGETALL", k.as_bytes()]);
             }
-            Ok(first.into_array().unwrap_or_default())
+            return self.session.exec_prepared_batch(&batch, self.cfg.pipeline_batch.max(1), 1024 * 1024);
         }
+        let mut buf = Vec::with_capacity(keys.len() * 32);
+        for k in keys { encode_command_strs(&mut buf, &["HGETALL", k]); }
+        self.session.conn_for(host, port)?.exec_pipeline(&buf, keys.len())
+    }
+
+    fn fetch_json_chunk(&mut self, host: &str, port: u16, keys: &[String]) -> Result<Vec<RespValue>, ConnectorError> {
+        if self.session.is_cluster() {
+            let mut batch = PreparedClusterBatch::default();
+            for k in keys {
+                batch.push_encoded(hash_slot(k.as_bytes()), &[b"GET", k.as_bytes()]);
+            }
+            return self.session.exec_prepared_batch(&batch, self.cfg.pipeline_batch.max(1), 1024 * 1024);
+        }
+        let mut buf = Vec::with_capacity(keys.len() * 24);
+        let mut args: Vec<&[u8]> = Vec::with_capacity(1 + keys.len());
+        args.push(b"MGET");
+        for k in keys { args.push(k.as_bytes()); }
+        encode_command(&mut buf, &args);
+        let first = self.session.conn_for(host, port)?.exec_pipeline(&buf, 1)?.pop().unwrap_or(RespValue::Null);
+        if let RespValue::Error(e) = first {
+            return Err(ConnectorError::Protocol(format!("Redis MGET failed: {e}")));
+        }
+        Ok(first.into_array().unwrap_or_default())
     }
 
     fn decode_hash_chunk(&mut self, schema: &SchemaRef, keys: &[String], replies: Vec<RespValue>) -> Result<Option<DeltaBatch>, ConnectorError> {
@@ -343,9 +357,7 @@ impl SplitReader for RedisSource {
         for chunk in info.keys.chunks(self.cfg.pipeline_batch.max(1)) {
             let maybe = match self.cfg.mode {
                 RedisSourceMode::ScanHash => {
-                    let mut buf = Vec::with_capacity(chunk.len() * 32);
-                    for k in chunk { encode_command_strs(&mut buf, &["HGETALL", k]); }
-                    let reps = self.session.conn_for(&info.node_host, info.node_port)?.exec_pipeline(&buf, chunk.len())?;
+                    let reps = self.fetch_hash_chunk(&info.node_host, info.node_port, chunk)?;
                     self.decode_hash_chunk(&spec.schema, chunk, reps)?
                 }
                 RedisSourceMode::ScanJson => {

@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::coordinator::TableVoqSegment;
@@ -70,6 +71,7 @@ struct AcceptedGroupTable {
     last_cur: Option<OpaqueCursor>,
     final_prog: TableSyncProgress,
     rotated_dlq: u64,
+    pending_dlq_unlinks: Vec<PathBuf>,
     prep: PreparedTableEpoch,
 }
 
@@ -129,13 +131,13 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 self.record_seg_err(&tid, err.to_string(), Some(backup), false, rep)?;
                 continue;
             }
-            let rotated_dlq = match self.ckpt_store.persist_structured_dlq(
+            let (rotated_dlq, pending_dlq_unlinks) = match self.ckpt_store.stage_structured_dlq(
                 cfg.pipeline_id,
                 prep.eff_ord,
                 prep.epoch_id,
                 &prep.structured_dlq,
             ) {
-                Ok(n) => n,
+                Ok(pair) => pair,
                 Err(e) => {
                     let err = self.abort_one_staged_table(&tid, &mut prep, e);
                     had_table_error = true;
@@ -180,7 +182,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 );
             }
             accepted.push(AcceptedGroupTable {
-                canonical_idx, tid, sink_tid, backup, last_cur, final_prog: prog, rotated_dlq, prep,
+                canonical_idx, tid, sink_tid, backup, last_cur, final_prog: prog, rotated_dlq, pending_dlq_unlinks, prep,
             });
         }
 
@@ -190,6 +192,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
 
         if let Err(save_err) = self.ckpt_store.save(&staged) {
             for mut acc in accepted {
+                self.ckpt_store.abort_dlq_rotations(&acc.pending_dlq_unlinks);
                 let reason = ConnectorError::Transport("group Window-1 manifest save failed".into());
                 let _ = self.abort_one_staged_table(&acc.tid, &mut acc.prep, reason);
                 self.voq.requeue_segment_front(&acc.tid, acc.backup);
@@ -198,7 +201,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         self.ckpt = staged.clone();
         if is_2pc {
-            for acc in &accepted {
+            for acc in &mut accepted {
+                self.ckpt_store.commit_dlq_rotations(&acc.pending_dlq_unlinks);
+                acc.pending_dlq_unlinks.clear();
                 if let Some(ref c) = acc.last_cur {
                     self.voq.mark_table_committed(&acc.tid, c.clone());
                 }
@@ -253,43 +258,64 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             }
         }
         if any_committed {
-            self.ckpt_store.save(&staged)?;
+            if let Err(save_err) = self.ckpt_store.save(&staged) {
+                for mut acc in accepted {
+                    self.ckpt_store.abort_dlq_rotations(&acc.pending_dlq_unlinks);
+                    if is_2pc {
+                        if let (Some(st), Some(sr)) = (self.transforms.get_mut(&acc.tid), acc.prep.staged_ring.take()) {
+                            st.stash_pending_w2_epoch(sr);
+                        }
+                    } else {
+                        let _ = abort_staged_state(
+                            ConnectorError::Transport("group Window-2 save failed".into()),
+                            self.fingerprints.get_mut(&acc.tid),
+                            self.transforms.get_mut(&acc.tid).map(|b| b.as_mut()),
+                            &mut acc.prep.staged_ring,
+                        );
+                        self.voq.requeue_segment_front(&acc.tid, acc.backup);
+                    }
+                }
+                return Err(save_err);
+            }
             self.ckpt = staged;
         }
         let phase_c_us = t_phase_c.elapsed().as_micros() as u64;
         let shared_manifest_us = (phase_a_us + phase_c_us) / (accepted.len().max(1) as u64);
 
+        let mut first_err: Option<ConnectorError> = None;
         let mut first_transient: Option<ConnectorError> = None;
         for (mut acc, (res, commit_us)) in accepted.into_iter().zip(results_ordered) {
             match res {
                 Ok(()) => {
                     if !is_2pc {
+                        self.ckpt_store.commit_dlq_rotations(&acc.pending_dlq_unlinks);
                         if let Some(ref c) = acc.last_cur {
                             self.voq.mark_table_committed(&acc.tid, c.clone());
                         }
                     }
                     if let Some(fp) = self.fingerprints.get_mut(&acc.tid) {
-                        fp.publish_staged()?;
+                        if let Err(e) = fp.publish_staged() { first_err.get_or_insert(e); }
                     }
                     if let Some(stage) = self.transforms.get_mut(&acc.tid) {
                         if let Some(sr) = acc.prep.staged_ring.take() {
-                            stage.publish_staged_epoch(sr)?;
+                            if let Err(e) = stage.publish_staged_epoch(sr) { first_err.get_or_insert(e); }
                         }
-                        stage.commit_side_effects()?;
+                        if let Err(e) = stage.commit_side_effects() { first_err.get_or_insert(e); }
                     }
                     acc.prep.timing.commit_ack_us = commit_us.saturating_add(shared_manifest_us);
                     acc.prep.timing.epochs_timed = 1;
-                    self.last_table_work_us
-                        .insert(acc.tid.clone(), acc.prep.timing.per_table_work_us());
-                    self.stage_timings
-                        .record_table_epoch(&acc.tid.qualified_name(), &acc.prep.timing);
+                    self.last_table_work_us.insert(acc.tid.clone(), acc.prep.timing.per_table_work_us());
+                    self.stage_timings.record_table_epoch(&acc.tid.qualified_name(), &acc.prep.timing);
                     rep.table_epochs_committed += 1;
-                    for d in acc.prep.dlq_batches {
-                        rep.dlq_batches.push((acc.tid.clone(), d));
-                    }
+                    for d in acc.prep.dlq_batches { rep.dlq_batches.push((acc.tid.clone(), d)); }
                 }
                 Err(e) => {
-                    if !is_2pc {
+                    if is_2pc {
+                        if let (Some(stage), Some(sr)) = (self.transforms.get_mut(&acc.tid), acc.prep.staged_ring.take()) {
+                            stage.stash_pending_w2_epoch(sr);
+                        }
+                    } else {
+                        self.ckpt_store.abort_dlq_rotations(&acc.pending_dlq_unlinks);
                         let _ = abort_staged_state(
                             ConnectorError::Transport("non-2PC commit failed; rollback staged side state".into()),
                             self.fingerprints.get_mut(&acc.tid),
@@ -298,25 +324,20 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         );
                     }
                     if self.bubble_transient_disconnects && is_transient_error(&e) {
-                        if !is_2pc {
-                            self.voq.requeue_segment_front(&acc.tid, acc.backup);
-                        }
-                        if first_transient.is_none() {
-                            first_transient = Some(e);
-                        }
+                        if !is_2pc { self.voq.requeue_segment_front(&acc.tid, acc.backup); }
+                        first_transient.get_or_insert(e);
                     } else {
                         had_table_error = true;
                         let force_q = matches!(e, ConnectorError::PreflightRejected(_));
                         let req_backup = if is_2pc { None } else { Some(acc.backup) };
-                        self.record_seg_err(&acc.tid, e.to_string(), req_backup, force_q, rep)?;
+                        if let Err(re) = self.record_seg_err(&acc.tid, e.to_string(), req_backup, force_q, rep) {
+                            first_err.get_or_insert(re);
+                        }
                     }
                 }
             }
         }
-
-        if let Some(err) = first_transient {
-            return Err(err);
-        }
+        if let Some(err) = first_err.or(first_transient) { return Err(err); }
         Ok(had_table_error)
     }
 

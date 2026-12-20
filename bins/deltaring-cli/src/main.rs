@@ -7,6 +7,7 @@ mod cli;
 mod cli_ops;
 mod compact_cmd;
 mod dlq_cmd;
+mod dlq_replay;
 mod job_cmd;
 mod ops_cmd;
 mod reconcile_cmd;

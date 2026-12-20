@@ -6,14 +6,37 @@
 #![forbid(unsafe_code)]
 
 use crate::job::endpoints::{SinkConfig, SourceConfig};
+use crate::job::endpoints_m5_bq::BigQueryWriteStrategy;
 use crate::job::endpoints_m5_http::HttpSinkBodyFormat;
+use crate::job::spec::JobReadMode;
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 use crate::schema_planner::DropColumnPolicy;
 
-pub(crate) fn validate_m5_source(src: &SourceConfig, is_streaming: bool) -> Result<(), ConnectorError> {
+pub(crate) fn validate_m5_source(src: &SourceConfig, read_mode: JobReadMode) -> Result<(), ConnectorError> {
+    let is_streaming = read_mode.is_streaming();
     match src {
-        SourceConfig::BigQuery(c) => c.validate(is_streaming),
-        SourceConfig::Snowflake(c) => c.validate(is_streaming),
+        SourceConfig::BigQuery(c) => {
+            c.validate(is_streaming)?;
+            if read_mode == JobReadMode::IncrementalBatch
+                && c.watermark_column.as_deref().map(str::trim).unwrap_or("").is_empty()
+            {
+                return Err(ConnectorError::PreflightRejected(
+                    "source.bigquery with read_mode=incremental_batch requires non-empty watermark_column".into(),
+                ));
+            }
+            Ok(())
+        }
+        SourceConfig::Snowflake(c) => {
+            c.validate(is_streaming)?;
+            if read_mode == JobReadMode::IncrementalBatch
+                && c.watermark_column.as_deref().map(str::trim).unwrap_or("").is_empty()
+            {
+                return Err(ConnectorError::PreflightRejected(
+                    "source.snowflake with read_mode=incremental_batch requires non-empty watermark_column".into(),
+                ));
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -43,17 +66,24 @@ pub(crate) fn push_m5_secrets<'a>(src: &'a SourceConfig, sink: &'a SinkConfig, o
 
 pub(crate) fn sink_capabilities_m5(cfg: &SinkConfig, has_pk: bool) -> Option<SinkCapabilities> {
     match cfg {
-        SinkConfig::BigQuery(_) => Some(SinkCapabilities {
-            commit_guarantee: CommitGuarantee::IdempotentReplay,
-            accepts_ordered_op_stream: false,
-            supports_upsert: has_pk,
-            supports_delete_by_key: has_pk,
-            supports_exact_keyless_delete: false,
-            supports_partial_column_update: false,
-            supports_partition_overwrite: false,
-            supports_online_ddl: true,
-            case_sensitive_identifiers: false,
-        }),
+        SinkConfig::BigQuery(c) => {
+            let is_streaming = c.write_strategy == BigQueryWriteStrategy::StreamingInsert;
+            Some(SinkCapabilities {
+                commit_guarantee: if is_streaming {
+                    CommitGuarantee::AtLeastOnce
+                } else {
+                    CommitGuarantee::IdempotentReplay
+                },
+                accepts_ordered_op_stream: false,
+                supports_upsert: has_pk && !is_streaming,
+                supports_delete_by_key: has_pk && !is_streaming,
+                supports_exact_keyless_delete: false,
+                supports_partial_column_update: false,
+                supports_partition_overwrite: false,
+                supports_online_ddl: true,
+                case_sensitive_identifiers: false,
+            })
+        }
         SinkConfig::Snowflake(_) => Some(SinkCapabilities {
             commit_guarantee: CommitGuarantee::IdempotentReplay,
             accepts_ordered_op_stream: false,
@@ -171,7 +201,7 @@ mod tests {
             concat!(
                 "version: 1\nname: wave_c_sf_bq\nread_mode: incremental_batch\nwrite_mode: upsert\n",
                 "source:\n  kind: snowflake\n  account: xy12345.us-east-1\n  user: svc_dr\n",
-                "  database: ANALYTICS\n  schema: PUBLIC\n  private_key_pem: {0}\n",
+                "  database: ANALYTICS\n  schema: PUBLIC\n  watermark_column: updated_at\n  private_key_pem: {0}\n",
                 "sink:\n  kind: bigquery\n  project_id: proj2\n  dataset: ds2\n",
                 "  auth_mode: gce_metadata\n",
                 "state:\n  checkpoint_dir: /tmp/ckpt_wc2\n"
@@ -183,5 +213,42 @@ mod tests {
         assert!(matches!(s2.source, SourceConfig::Snowflake(_)));
         assert!(matches!(s2.sink, SinkConfig::BigQuery(_)));
         assert!(s2.secret_values().contains(&sf_pem.as_str()));
+
+        // IncrementalBatch without watermark_column must be rejected for both BigQuery and Snowflake
+        let y_no_wm = format!(
+            concat!(
+                "version: 1\nname: wave_c_sf_no_wm\nread_mode: incremental_batch\nwrite_mode: append\n",
+                "source:\n  kind: snowflake\n  account: xy12345.us-east-1\n  user: svc_dr\n",
+                "  database: ANALYTICS\n  schema: PUBLIC\n  private_key_pem: {0}\n",
+                "sink:\n  kind: bigquery\n  project_id: proj2\n  dataset: ds2\n  auth_mode: gce_metadata\n",
+                "state:\n  checkpoint_dir: /tmp/ckpt_wc3\n"
+            ),
+            sf_pem
+        );
+        assert!(parse_job_yaml_expanded(&y_no_wm).is_err(), "snowflake incremental_batch without watermark_column must fail");
+
+        let y_bq_no_wm = concat!(
+            "version: 1\nname: wave_c_bq_no_wm\nread_mode: incremental_batch\nwrite_mode: append\n",
+            "source:\n  kind: bigquery\n  project_id: p1\n  dataset: d1\n  table: t1\n  auth_mode: gce_metadata\n",
+            "sink:\n  kind: bigquery\n  project_id: p2\n  dataset: d2\n  auth_mode: gce_metadata\n",
+            "state:\n  checkpoint_dir: /tmp/ckpt_wc4\n"
+        );
+        assert!(parse_job_yaml_expanded(y_bq_no_wm).is_err(), "bigquery incremental_batch without watermark_column must fail");
+    }
+
+    #[test]
+    fn bigquery_streaming_insert_caps_disable_upsert_and_delete() {
+        let y = concat!(
+            "version: 1\nname: bq_stream_caps\nread_mode: full_snapshot\nwrite_mode: append\n",
+            "source:\n  kind: bigquery\n  project_id: p1\n  dataset: d1\n  table: t1\n  auth_mode: gce_metadata\n",
+            "sink:\n  kind: bigquery\n  project_id: p2\n  dataset: d2\n  auth_mode: gce_metadata\n",
+            "  write_strategy: streaming_insert\n",
+            "state:\n  checkpoint_dir: /tmp/ckpt_wc5\n"
+        );
+        let spec = parse_job_yaml_expanded(y).expect("parse streaming_insert");
+        let caps = super::sink_capabilities_m5(&spec.sink, true).expect("bq caps");
+        assert!(!caps.supports_upsert);
+        assert!(!caps.supports_delete_by_key);
+        assert_eq!(caps.commit_guarantee, crate::model::CommitGuarantee::AtLeastOnce);
     }
 }

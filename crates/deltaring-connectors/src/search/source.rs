@@ -20,10 +20,14 @@ use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::http_sync::{uri_encode_component, HttpMethod};
-use crate::search::client::{SearchDistribution, SearchHttpClient};
+use crate::http_sync::HttpMethod;
+use crate::search::client::SearchHttpClient;
 use crate::search::mapping::{
     decode_hits_to_delta_batch, es_mapping_response_to_arrow_schema, extract_search_response,
+};
+use crate::search::pit_query::{
+    build_incremental_query, cmp_tie, is_after_until, is_at_or_before_since, open_pit,
+    value_to_tie_str, PitGuard,
 };
 
 /// Composite `(watermark, _id)` cursor persisted inside [`OpaqueCursor`] for `IncrementalBatch`.
@@ -33,45 +37,14 @@ pub struct SearchIncrementalCursor { pub watermark: Value, pub last_id: String }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SearchSplitPayload {
     pit_id: Option<String>, slice_id: usize, max_slices: usize, search_after: Option<Vec<Value>>,
-    since_watermark: Option<Value>, until_watermark: Option<Value>, until_id: Option<String>,
+    since_watermark: Option<Value>, since_id: Option<String>,
+    until_watermark: Option<Value>, until_id: Option<String>,
+    tiebreaker_pk: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SearchSplitCursor {
     pit_id: Option<String>, slice_id: usize, max_slices: usize, search_after: Option<Vec<Value>>, exhausted: bool,
-}
-
-struct PitGuard { client: SearchHttpClient, dist: SearchDistribution, pit_id: String }
-
-impl Drop for PitGuard {
-    fn drop(&mut self) { let _ = close_pit(&self.client, self.dist, &self.pit_id); }
-}
-
-fn open_pit(
-    client: &SearchHttpClient, dist: SearchDistribution, index: &str, keep_alive: &str,
-) -> Result<Option<String>, ConnectorError> {
-    let ka = uri_encode_component(keep_alive);
-    let path = match dist {
-        SearchDistribution::Elasticsearch => SearchHttpClient::index_path(index, &format!("/_pit?keep_alive={ka}")),
-        SearchDistribution::OpenSearch => SearchHttpClient::index_path(index, &format!("/_search/point_in_time?keep_alive={ka}")),
-    };
-    let resp = client.request(HttpMethod::Post, &path, None, b"")?;
-    if matches!(resp.status, 400 | 404 | 405 | 501) { return Ok(None); }
-    if !(200..300).contains(&resp.status) {
-        return Err(ConnectorError::Transport(format!("search open PIT ({path}) failed with HTTP {}: {}", resp.status, resp.body_lossy())));
-    }
-    let val: Value = serde_json::from_slice(&resp.body).map_err(|e| ConnectorError::Protocol(format!("invalid PIT response JSON: {e}")))?;
-    Ok(val.get("id").or_else(|| val.get("pit_id")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from))
-}
-
-fn close_pit(client: &SearchHttpClient, dist: SearchDistribution, pit_id: &str) -> Result<(), ConnectorError> {
-    let (path, body) = match dist {
-        SearchDistribution::Elasticsearch => ("/_pit", serde_json::to_vec(&json!({ "id": pit_id }))),
-        SearchDistribution::OpenSearch => ("/_search/point_in_time", serde_json::to_vec(&json!({ "pit_id": [pit_id] }))),
-    };
-    let bytes = body.map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-    let _ = client.request_json(HttpMethod::Delete, path, &bytes)?;
-    Ok(())
 }
 
 /// Pure Safe-Rust Elasticsearch / OpenSearch snapshot, incremental, and reconcile readback source.
@@ -115,6 +88,10 @@ impl ElasticsearchSource {
     }
 
     pub fn client(&self) -> &SearchHttpClient { &self.client }
+
+    fn tiebreaker_pk(&self) -> Option<String> {
+        self.pk_columns.iter().find(|c| c.as_str() != "_id").cloned()
+    }
 
     fn resolve_schema(&mut self) -> Result<SchemaRef, ConnectorError> {
         if let Some(ref s) = self.explicit_schema { return Ok(Arc::clone(s)); }
@@ -166,9 +143,13 @@ impl SplitEnumerator for ElasticsearchSource {
 
     fn incremental_high_water(&mut self, _: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
         let Some(ref wm) = self.watermark_field else { return Ok(None); };
+        let tie_pk = self.tiebreaker_pk();
+        let sort = match tie_pk.as_deref() {
+            Some(pk) => json!([{ wm: "desc" }, { pk: "desc" }]),
+            None => json!([{ wm: "desc" }]),
+        };
         let mut body = Map::from_iter([
-            ("size".into(), json!(1)), ("_source".into(), json!(false)),
-            ("sort".into(), json!([{ wm: "desc" }, { "_id": "desc" }])),
+            ("size".into(), json!(1)), ("_source".into(), json!(false)), ("sort".into(), sort),
         ]);
         if let Some(ref since) = self.incremental_since {
             body.insert("query".into(), json!({ "range": { wm: { "gte": since.watermark } } }));
@@ -184,9 +165,16 @@ impl SplitEnumerator for ElasticsearchSource {
         let sort_arr = hit.get("sort").and_then(Value::as_array);
         let wm_val = sort_arr.and_then(|a| a.first()).cloned()
             .ok_or_else(|| ConnectorError::Protocol("search high-water hit missing sort[0] watermark".into()))?;
-        let last_id = hit.get("_id").and_then(Value::as_str)
-            .or_else(|| sort_arr.and_then(|a| a.get(1)).and_then(Value::as_str)).unwrap_or("").to_string();
-        if self.incremental_since.as_ref().is_some_and(|s| wm_val == s.watermark && last_id <= s.last_id) {
+        let last_id = if tie_pk.is_some() {
+            sort_arr.and_then(|a| a.get(1)).map(value_to_tie_str)
+                .or_else(|| hit.get("_id").and_then(Value::as_str).map(String::from))
+                .unwrap_or_default()
+        } else {
+            hit.get("_id").and_then(Value::as_str).map(String::from)
+                .or_else(|| sort_arr.and_then(|a| a.get(1)).map(value_to_tie_str))
+                .unwrap_or_default()
+        };
+        if self.incremental_since.as_ref().is_some_and(|s| wm_val == s.watermark && cmp_tie(&last_id, &s.last_id).is_le()) {
             return encode_opt_inc_cursor(self.incremental_since.as_ref());
         }
         let hw = SearchIncrementalCursor { watermark: wm_val, last_id };
@@ -194,8 +182,9 @@ impl SplitEnumerator for ElasticsearchSource {
         encode_opt_inc_cursor(Some(&hw))
     }
 
-    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        self.watermark_field.is_none().then(|| OpaqueCursor::opaque_token(cursor.0.clone()))
+    fn extract_incremental_resume_cursor(&self, _cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        self.watermark_field.as_ref()?;
+        encode_opt_inc_cursor(self.incremental_until.as_ref()).ok().flatten()
     }
 
     fn next_split(&mut self, _: &TableSpec, cursor: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
@@ -205,12 +194,12 @@ impl SplitEnumerator for ElasticsearchSource {
                 let dist = self.client.detect_distribution()?;
                 let pid = open_pit(&self.client, dist, &self.index, &self.pit_keep_alive)?;
                 if let Some(ref id) = pid {
-                    self.active_pit = Some(Arc::new(PitGuard { client: self.client.clone(), dist, pit_id: id.clone() }));
+                    self.active_pit = Some(Arc::new(PitGuard::new(self.client.clone(), dist, id.clone())));
                 }
                 let is_inc = self.watermark_field.is_some();
                 let max_s = if !is_inc && pid.is_some() { self.slices.max(1) } else { 1 };
-                let sa = is_inc.then(|| self.incremental_since.as_ref().map(|c| vec![c.watermark.clone(), Value::String(c.last_id.clone())])).flatten();
-                (pid, 0usize, max_s, sa)
+                // Never inject a 2-element initial search_after for incremental queries; use strict bool query DSL instead.
+                (pid, 0usize, max_s, None)
             }
             Some(c) => {
                 let st: SearchSplitCursor = serde_json::from_slice(&c.0)
@@ -222,8 +211,10 @@ impl SplitEnumerator for ElasticsearchSource {
         let payload = serde_json::to_vec(&SearchSplitPayload {
             pit_id: pit_id.clone(), slice_id, max_slices, search_after: search_after.clone(),
             since_watermark: self.incremental_since.as_ref().map(|c| c.watermark.clone()),
+            since_id: self.incremental_since.as_ref().map(|c| c.last_id.clone()),
             until_watermark: self.incremental_until.as_ref().map(|c| c.watermark.clone()),
             until_id: self.incremental_until.as_ref().map(|c| c.last_id.clone()),
+            tiebreaker_pk: self.tiebreaker_pk(),
         }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let next = serde_json::to_vec(&SearchSplitCursor {
             pit_id, slice_id: slice_id + 1, max_slices, search_after, exhausted: slice_id + 1 >= max_slices,
@@ -234,9 +225,10 @@ impl SplitEnumerator for ElasticsearchSource {
 
 struct SearchSplitIter {
     client: SearchHttpClient, index: String, schema: SchemaRef, watermark_field: Option<String>,
-    pit_keep_alive: String, pit_id: Option<String>, _pit_guard: Option<Arc<PitGuard>>,
+    tiebreaker_pk: Option<String>, pit_keep_alive: String, pit_id: Option<String>, _pit_guard: Option<Arc<PitGuard>>,
     slice_id: usize, max_slices: usize, page_size: usize, search_after: Option<Vec<Value>>,
-    since_watermark: Option<Value>, until_watermark: Option<Value>, until_id: Option<String>,
+    since_watermark: Option<Value>, since_id: Option<String>,
+    until_watermark: Option<Value>, until_id: Option<String>,
     pipeline_id: u32, split_id: u64, done: bool,
 }
 
@@ -247,47 +239,58 @@ impl SearchSplitIter {
             body.insert("pit".into(), json!({ "id": pid, "keep_alive": self.pit_keep_alive }));
             if self.max_slices > 1 { body.insert("slice".into(), json!({ "id": self.slice_id, "max": self.max_slices })); }
         }
-        let sort = match &self.watermark_field {
-            Some(wm) => json!([{ wm: "asc" }, { "_id": "asc" }]),
-            None if self.pit_id.is_some() => json!([{ "_shard_doc": "asc" }]),
-            None => json!([{ "_id": "asc" }]),
+        let sort = match (&self.watermark_field, &self.tiebreaker_pk, self.pit_id.is_some()) {
+            (Some(wm), Some(pk), true) => json!([{ wm: "asc" }, { pk: "asc" }, { "_shard_doc": "asc" }]),
+            (Some(wm), Some(pk), false) => json!([{ wm: "asc" }, { pk: "asc" }]),
+            (Some(wm), None, true) => json!([{ wm: "asc" }, { "_shard_doc": "asc" }]),
+            (Some(wm), None, false) => json!([{ wm: "asc" }, { "_id": "asc" }]),
+            (None, _, true) => json!([{ "_shard_doc": "asc" }]),
+            (None, Some(pk), false) => json!([{ pk: "asc" }]),
+            (None, None, false) => json!([{ "_id": "asc" }]),
         };
         body.insert("sort".into(), sort);
         if let Some(ref sa) = self.search_after { body.insert("search_after".into(), Value::Array(sa.clone())); }
         if let Some(ref wm) = self.watermark_field {
-            let mut rng = Map::new();
-            if let Some(ref lo) = self.since_watermark { rng.insert("gte".into(), lo.clone()); }
-            if let Some(ref hi) = self.until_watermark { rng.insert("lte".into(), hi.clone()); }
-            if !rng.is_empty() { body.insert("query".into(), json!({ "range": { wm: Value::Object(rng) } })); }
+            if let Some(q) = build_incremental_query(wm, self.tiebreaker_pk.as_deref(), self.since_watermark.as_ref(), self.since_id.as_deref(), self.until_watermark.as_ref()) {
+                body.insert("query".into(), q);
+            }
         }
         serde_json::to_vec(&Value::Object(body)).map_err(|e| ConnectorError::Protocol(e.to_string()))
     }
 
     fn fetch_next_page(&mut self) -> Result<Option<DeltaBatch>, ConnectorError> {
-        let path = if self.pit_id.is_some() { "/_search".into() } else { SearchHttpClient::index_path(&self.index, "/_search") };
-        let resp = self.client.request_json(HttpMethod::Post, &path, &self.build_request_body()?)?;
-        if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!("search POST {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
-        }
-        let body_str = std::str::from_utf8(&resp.body).map_err(|_| ConnectorError::Protocol("search response is not valid UTF-8".into()))?;
-        let (rotated_pit, mut hits) = extract_search_response(body_str)?;
-        if let Some(np) = rotated_pit { self.pit_id = Some(np); }
-        if hits.is_empty() { self.done = true; return Ok(None); }
-
-        let mut reached_upper = false;
-        if let (Some(ref until_wm), Some(ref until_id)) = (&self.until_watermark, &self.until_id) {
-            if let Some(cut) = hits.iter().position(|h| {
-                h.sort_raw.and_then(|sr| serde_json::from_str::<Vec<Value>>(sr).ok())
-                    .is_some_and(|sv| sv.first() == Some(until_wm) && h.id.as_deref().is_some_and(|id| id > until_id.as_str()))
-            }) {
-                hits.truncate(cut);
-                reached_upper = true;
+        loop {
+            let path = if self.pit_id.is_some() { "/_search".into() } else { SearchHttpClient::index_path(&self.index, "/_search") };
+            let resp = self.client.request_json(HttpMethod::Post, &path, &self.build_request_body()?)?;
+            if !(200..300).contains(&resp.status) {
+                return Err(ConnectorError::Transport(format!("search POST {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
             }
+            let body_str = std::str::from_utf8(&resp.body).map_err(|_| ConnectorError::Protocol("search response is not valid UTF-8".into()))?;
+            let (rotated_pit, mut hits) = extract_search_response(body_str)?;
+            if let Some(np) = rotated_pit {
+                if let Some(ref g) = self._pit_guard { g.update(&np); }
+                self.pit_id = Some(np);
+            }
+            if hits.is_empty() { self.done = true; return Ok(None); }
+            let next_sa = hits.last().and_then(|h| h.sort_raw).and_then(|sr| serde_json::from_str::<Vec<Value>>(sr).ok());
+            let mut reached_upper = false;
+            if let (Some(ref swm), Some(ref sid)) = (&self.since_watermark, &self.since_id) {
+                let has_pk = self.tiebreaker_pk.is_some();
+                hits.retain(|h| !is_at_or_before_since(h, swm, sid, has_pk));
+            }
+            if let (Some(ref uwm), Some(ref uid)) = (&self.until_watermark, &self.until_id) {
+                let has_pk = self.tiebreaker_pk.is_some();
+                if let Some(cut) = hits.iter().position(|h| is_after_until(h, uwm, uid, has_pk)) {
+                    hits.truncate(cut);
+                    reached_upper = true;
+                }
+            }
+            if reached_upper || next_sa.is_none() { self.done = true; } else { self.search_after = next_sa; }
+            if !hits.is_empty() {
+                return Ok(Some(decode_hits_to_delta_batch(&hits, &self.schema, self.pipeline_id, self.split_id)?));
+            }
+            if self.done { return Ok(None); }
         }
-        let next_sa = hits.last().and_then(|h| h.sort_raw).and_then(|sr| serde_json::from_str::<Vec<Value>>(sr).ok());
-        if reached_upper || next_sa.is_none() { self.done = true; } else { self.search_after = next_sa; }
-        if hits.is_empty() { self.done = true; return Ok(None); }
-        Ok(Some(decode_hits_to_delta_batch(&hits, &self.schema, self.pipeline_id, self.split_id)?))
     }
 }
 
@@ -307,12 +310,14 @@ impl SplitReader for ElasticsearchSource {
     fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
         let p: SearchSplitPayload = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("corrupt search SplitDesc: {e}")))?;
+        let pit_guard = if p.slice_id + 1 >= p.max_slices { self.active_pit.take() } else { self.active_pit.clone() };
         Ok(Box::new(SearchSplitIter {
             client: self.client.clone(), index: self.index.clone(), schema: Arc::clone(&spec.schema),
-            watermark_field: self.watermark_field.clone(), pit_keep_alive: self.pit_keep_alive.clone(),
-            pit_id: p.pit_id, _pit_guard: self.active_pit.clone(), slice_id: p.slice_id,
-            max_slices: p.max_slices, page_size: self.page_size, search_after: p.search_after,
-            since_watermark: p.since_watermark, until_watermark: p.until_watermark, until_id: p.until_id,
+            watermark_field: self.watermark_field.clone(), tiebreaker_pk: p.tiebreaker_pk,
+            pit_keep_alive: self.pit_keep_alive.clone(), pit_id: p.pit_id, _pit_guard: pit_guard,
+            slice_id: p.slice_id, max_slices: p.max_slices, page_size: self.page_size, search_after: p.search_after,
+            since_watermark: p.since_watermark, since_id: p.since_id,
+            until_watermark: p.until_watermark, until_id: p.until_id,
             pipeline_id: self.pipeline_id, split_id: split.split_id, done: false,
         }))
     }

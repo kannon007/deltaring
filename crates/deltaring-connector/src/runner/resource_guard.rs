@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const MIN_SYNC_DISK_RECHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 use deltaring_ring::{
     AtomicQuotaTracker, BackpressureAction, CreditBackpressureController, MemoryQuotaMonitor,
@@ -211,6 +213,7 @@ pub struct ResourceGuard {
     shared: Arc<GuardShared>,
     controller: CreditBackpressureController,
     handle: Option<JoinHandle<()>>,
+    last_sync_disk_check: Option<Instant>,
 }
 
 impl ResourceGuard {
@@ -264,6 +267,7 @@ impl ResourceGuard {
             shared,
             controller,
             handle,
+            last_sync_disk_check: None,
         }
     }
 
@@ -290,8 +294,15 @@ impl ResourceGuard {
         if min_free > 0 && self.shared.disk_known.load(Ordering::Acquire) {
             let cached = self.shared.disk_free_bytes.load(Ordering::Relaxed);
             if cached < min_free.saturating_mul(2) {
-                if let Some(fresh) = query_available_disk_bytes(&self.shared.checkpoint_dir) {
-                    self.shared.apply_samples(None, None, Some(fresh));
+                let now = Instant::now();
+                let due = self.last_sync_disk_check.is_none_or(|prev| {
+                    now.duration_since(prev) >= MIN_SYNC_DISK_RECHECK_INTERVAL
+                });
+                if due {
+                    self.last_sync_disk_check = Some(now);
+                    if let Some(fresh) = query_available_disk_bytes(&self.shared.checkpoint_dir) {
+                        self.shared.apply_samples(None, None, Some(fresh));
+                    }
                 }
             }
         }

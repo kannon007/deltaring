@@ -12,6 +12,7 @@ use arrow_ipc::writer::StreamWriter;
 use serde::{Deserialize, Serialize};
 
 use crate::bridges::ipc_sidecar::{SidecarFrame, SidecarFrameReader, SidecarFrameWriter};
+use crate::coordinator::PriorSafeMark;
 use crate::model::{ChangelogBatch, ConnectorError, OpaqueCursor, TableId, TableSpec};
 
 const TAG_TXN_DATA: u8 = 0;
@@ -100,10 +101,11 @@ pub(crate) fn voq_key(table_ord: u32, seq: u64) -> [u8; 12] {
     out
 }
 
-fn write_opt_cursor(buf: &mut Vec<u8>, cur: Option<&OpaqueCursor>) {
-    match cur {
-        Some(c) => {
+fn write_opt_prior_mark(buf: &mut Vec<u8>, prior: &PriorSafeMark) {
+    match prior {
+        Some((seq, c)) => {
             buf.push(1);
+            buf.extend_from_slice(&seq.to_le_bytes());
             let w = c.encode_wire();
             buf.extend_from_slice(&(w.len() as u32).to_le_bytes());
             buf.extend_from_slice(&w);
@@ -113,30 +115,25 @@ fn write_opt_cursor(buf: &mut Vec<u8>, cur: Option<&OpaqueCursor>) {
 }
 
 fn read_u32(data: &[u8], p: &mut usize) -> Result<usize, ConnectorError> {
-    if *p + 4 > data.len() {
-        return Err(ConnectorError::Protocol("truncated spilled u32".into()));
-    }
+    if *p + 4 > data.len() { return Err(ConnectorError::Protocol("truncated spilled u32".into())); }
     let v = u32::from_le_bytes(data[*p..*p + 4].try_into().expect("4B")) as usize;
     *p += 4;
     Ok(v)
 }
 
-fn read_opt_cursor(data: &[u8], p: &mut usize) -> Result<Option<OpaqueCursor>, ConnectorError> {
-    if *p >= data.len() {
-        return Err(ConnectorError::Protocol("truncated opt cursor tag".into()));
-    }
+fn read_opt_prior_mark(data: &[u8], p: &mut usize) -> Result<PriorSafeMark, ConnectorError> {
+    if *p >= data.len() { return Err(ConnectorError::Protocol("truncated opt cursor tag".into())); }
     let tag = data[*p];
     *p += 1;
-    if tag == 0 {
-        return Ok(None);
-    }
+    if tag == 0 { return Ok(None); }
+    if *p + 8 > data.len() { return Err(ConnectorError::Protocol("truncated prior seq".into())); }
+    let seq = u64::from_le_bytes(data[*p..*p + 8].try_into().expect("8B"));
+    *p += 8;
     let len = read_u32(data, p)?;
-    if *p + len > data.len() {
-        return Err(ConnectorError::Protocol("truncated opt cursor body".into()));
-    }
+    if *p + len > data.len() { return Err(ConnectorError::Protocol("truncated opt cursor body".into())); }
     let cur = OpaqueCursor::decode_wire(&data[*p..*p + len])?;
     *p += len;
-    Ok(Some(cur))
+    Ok(Some((seq, cur)))
 }
 
 pub(crate) fn encode_spilled_changelog(
@@ -233,24 +230,24 @@ pub(crate) fn decode_spilled_changelog(
 }
 
 pub(crate) fn encode_spilled_voq_item(
-    prior_safe: Option<&OpaqueCursor>,
+    prior_safe: &PriorSafeMark,
     item: &SpilledVoqPayload,
 ) -> Result<Vec<u8>, ConnectorError> {
     let mut out = Vec::new();
     match item {
         SpilledVoqPayload::Data(cur, cb) => {
             out.push(TAG_VOQ_DATA);
-            write_opt_cursor(&mut out, prior_safe);
+            write_opt_prior_mark(&mut out, prior_safe);
             out.extend_from_slice(&encode_spilled_changelog(cur, cb)?);
         }
         SpilledVoqPayload::Truncated(cur) => {
             out.push(TAG_VOQ_TRUNCATE);
-            write_opt_cursor(&mut out, prior_safe);
+            write_opt_prior_mark(&mut out, prior_safe);
             out.extend_from_slice(&cur.encode_wire());
         }
         SpilledVoqPayload::SchemaChanged(spec, cur) => {
             out.push(TAG_VOQ_SCHEMA_CHANGED);
-            write_opt_cursor(&mut out, prior_safe);
+            write_opt_prior_mark(&mut out, prior_safe);
             let cw = cur.encode_wire();
             out.extend_from_slice(&(cw.len() as u32).to_le_bytes());
             out.extend_from_slice(&cw);
@@ -262,12 +259,12 @@ pub(crate) fn encode_spilled_voq_item(
 
 pub(crate) fn decode_spilled_voq_item(
     raw: &[u8],
-) -> Result<(Option<OpaqueCursor>, SpilledVoqPayload), ConnectorError> {
+) -> Result<(PriorSafeMark, SpilledVoqPayload), ConnectorError> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Err(ConnectorError::Protocol("empty spilled VOQ item".into()));
     };
     let mut pos = 0usize;
-    let prior_safe = read_opt_cursor(rest, &mut pos)?;
+    let prior_safe = read_opt_prior_mark(rest, &mut pos)?;
     let tail = &rest[pos..];
     let payload = match tag {
         TAG_VOQ_DATA => {

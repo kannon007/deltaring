@@ -250,58 +250,53 @@ impl KafkaClusterClient {
 
     /// Produces `RecordBatch v2` payloads grouped by partition leader with leader-move retry.
     pub fn produce_to_leaders(
-        &mut self,
-        transactional_id: Option<&str>,
-        topic: &str,
-        partition_batches: &[(i32, Vec<u8>)],
+        &mut self, transactional_id: Option<&str>, topic: &str, partition_batches: &[(i32, Vec<u8>)],
     ) -> Result<Vec<PartitionProduceResult>, ConnectorError> {
+        let (results, res) = self.produce_to_leaders_partial(transactional_id, topic, partition_batches);
+        res.map(|()| results)
+    }
+
+    /// Produces `RecordBatch v2` payloads grouped by leader, returning all succeeded partitions even on partial error.
+    pub fn produce_to_leaders_partial(
+        &mut self, transactional_id: Option<&str>, topic: &str, partition_batches: &[(i32, Vec<u8>)],
+    ) -> (Vec<PartitionProduceResult>, Result<(), ConnectorError>) {
         let mut results = Vec::with_capacity(partition_batches.len());
         let mut pending: Vec<(i32, &[u8])> = partition_batches.iter().map(|(p, b)| (*p, b.as_slice())).collect();
         for attempt in 0..4 {
-            let mut by_leader: HashMap<i32, Vec<(i32, &[u8])>> = HashMap::new();
+            let mut by_leader: BTreeMap<i32, Vec<(i32, &[u8])>> = BTreeMap::new();
             for &(p, b) in &pending {
-                let lid = self.leader_id_for(topic, p)?;
+                let lid = match self.leader_id_for(topic, p) {
+                    Ok(l) => l,
+                    Err(e) => return (results, Err(e)),
+                };
                 by_leader.entry(lid).or_default().push((p, b));
             }
             let mut retry_parts = Vec::new();
             for (lid, items) in by_leader {
-                let call = self
-                    .ensure_broker_conn(lid)
-                    .and_then(|c| c.produce_v7(transactional_id, -1, 10_000, topic, &items));
+                let call = self.ensure_broker_conn(lid).and_then(|c| c.produce_v7(transactional_id, -1, 10_000, topic, &items));
                 match call {
                     Ok(res_list) => {
                         for r in res_list {
                             if r.error_code == 0 {
                                 results.push(r);
                             } else if is_retriable_kafka_error(r.error_code) && attempt < 3 {
-                                if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) {
-                                    retry_parts.push(orig);
-                                }
+                                if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) { retry_parts.push(orig); }
                             } else {
-                                return Err(ConnectorError::Protocol(format!(
-                                    "Kafka Produce {topic}[{}] error_code={}",
-                                    r.partition, r.error_code
-                                )));
+                                return (results, Err(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code))));
                             }
                         }
                     }
-                    Err(e) if attempt < 3 => {
-                        self.conns.remove(&lid);
-                        retry_parts.extend(items);
-                        let _ = e;
-                    }
-                    Err(e) => return Err(e),
+                    Err(_) if attempt < 3 => { self.conns.remove(&lid); retry_parts.extend(items); }
+                    Err(e) => return (results, Err(e)),
                 }
             }
-            if retry_parts.is_empty() {
-                return Ok(results);
-            }
+            if retry_parts.is_empty() { return (results, Ok(())); }
             let ts = [topic.to_string()];
             let _ = self.refresh_metadata(Some(&ts));
             thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
             pending = retry_parts;
         }
-        Err(ConnectorError::Transport(format!("Kafka Produce retries exhausted for '{topic}'")))
+        (results, Err(ConnectorError::Transport(format!("Kafka Produce retries exhausted for '{topic}'"))))
     }
 
     /// Calls `InitProducerId v0` on any live broker (idempotent non-transactional mode) with retry

@@ -193,6 +193,12 @@ impl<'a> AvroReader<'a> {
     pub(crate) fn read_bool(&mut self) -> Result<bool, LakehouseError> {
         match self.read_u8()? { 0 => Ok(false), 1 => Ok(true), b => Err(Self::err(format!("avro: bad bool {b:#04x}"))) }
     }
+    pub(crate) fn read_fixed(&mut self, n: usize) -> Result<Vec<u8>, LakehouseError> {
+        if n > MAX_AVRO_FIELD_BYTES || n > self.remaining() {
+            return Err(Self::err("avro: fixed len out of bounds"));
+        }
+        Ok(self.read_exact(n)?.to_vec())
+    }
     pub(crate) fn read_bytes(&mut self) -> Result<Vec<u8>, LakehouseError> {
         let n = usize::try_from(self.read_long()?).map_err(|_| Self::err("avro: bad bytes len"))?;
         if n > MAX_AVRO_FIELD_BYTES || n > self.remaining() { return Err(Self::err("avro: bytes len out of bounds")); }

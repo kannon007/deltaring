@@ -120,7 +120,11 @@ pub(crate) fn render_key_template(
                 let ci = schema
                     .index_of(name)
                     .map_err(|_| ConnectorError::InvalidInput(format!("key_template column '{name}' missing")))?;
-                let _ = write_arrow_cell_text(out, rb.column(ci).as_ref(), row)?;
+                if !write_arrow_cell_text(out, rb.column(ci).as_ref(), row)? {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "NULL value in Redis key_template column '{name}' at row {row}"
+                    )));
+                }
             }
         }
     }
@@ -165,6 +169,7 @@ pub(crate) fn key_template_to_glob(tpl: &str, table_name: &str, pk_columns: &[St
 pub(crate) struct ExtractedFields<'a> {
     pub(crate) names: Vec<&'a [u8]>,
     pub(crate) vals: Vec<String>,
+    pub(crate) null_names: Vec<&'a [u8]>,
     pub(crate) has_op: bool,
 }
 
@@ -175,9 +180,10 @@ pub(crate) fn extract_non_null_fields<'a>(
     val_buf: &mut String,
 ) -> Result<ExtractedFields<'a>, ConnectorError> {
     let schema = rb.schema_ref();
-    let (mut names, mut vals, mut has_op) = (
+    let (mut names, mut vals, mut null_names, mut has_op) = (
         Vec::with_capacity(rb.num_columns()),
         Vec::with_capacity(rb.num_columns()),
+        Vec::new(),
         false,
     );
     for c in 0..rb.num_columns() {
@@ -195,9 +201,11 @@ pub(crate) fn extract_non_null_fields<'a>(
         if write_arrow_cell_text(val_buf, rb.column(c).as_ref(), row)? {
             names.push(name.as_bytes());
             vals.push(val_buf.clone());
+        } else {
+            null_names.push(name.as_bytes());
         }
     }
-    Ok(ExtractedFields { names, vals, has_op })
+    Ok(ExtractedFields { names, vals, null_names, has_op })
 }
 
 pub(crate) fn write_row_json_zero_dom(out: &mut Vec<u8>, rb: &RecordBatch, row: usize) -> Result<(), ConnectorError> {

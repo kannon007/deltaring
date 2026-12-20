@@ -6,13 +6,14 @@
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, UInt8Array};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt8Array};
 use arrow_buffer::ScalarBuffer;
 use arrow_cast::cast;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
+use arrow_select::filter::filter_record_batch;
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
 use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
@@ -85,31 +86,46 @@ impl StreamFormatCodec for ArrowIpcCodec {
         let mut total_rows = 0usize;
         let mut max_ts = 0i64;
         let mut effective_schema = Arc::clone(target_schema);
+        let mut deferred_corrupt = 0usize;
 
         for &(raw, ts_ms) in records {
             max_ts = max_ts.max(ts_ms);
             let parsed = StreamReader::try_new(Cursor::new(raw), None).and_then(|reader| {
+                let stream_schema = reader.schema();
                 let mut local = Vec::new();
                 for item in reader {
                     local.push(item?);
                 }
-                Ok(local)
+                Ok((stream_schema, local))
             });
             match parsed {
-                Ok(rbs) if !rbs.is_empty() => {
+                Ok((stream_schema, rbs)) => {
+                    if effective_schema.fields().is_empty() && !stream_schema.fields().is_empty() {
+                        let non_op: Vec<Arc<Field>> = stream_schema
+                            .fields()
+                            .iter()
+                            .filter(|f| f.name() != ORDERED_OP_COLUMN)
+                            .cloned()
+                            .collect();
+                        effective_schema = Arc::new(Schema::new_with_metadata(
+                            non_op,
+                            stream_schema.metadata().clone(),
+                        ));
+                        for _ in 0..deferred_corrupt {
+                            batches.push(make_single_null_row(&effective_schema)?);
+                            dlq_rows.push(total_rows);
+                            weights.push(1);
+                            kinds.push(RowKind::Insert as u8);
+                            total_rows += 1;
+                        }
+                        deferred_corrupt = 0;
+                    }
+                    if rbs.is_empty() {
+                        continue;
+                    }
                     let mut frame_ok = true;
                     let mut aligned_local = Vec::with_capacity(rbs.len());
                     for rb in rbs {
-                        if effective_schema.fields().is_empty() {
-                            let non_op: Vec<Arc<Field>> = rb
-                                .schema()
-                                .fields()
-                                .iter()
-                                .filter(|f| f.name() != ORDERED_OP_COLUMN)
-                                .cloned()
-                                .collect();
-                            effective_schema = Arc::new(Schema::new(non_op));
-                        }
                         match align_ipc_batch_to_schema(&rb, &effective_schema) {
                             Ok(pair) => aligned_local.push(pair),
                             Err(_) => {
@@ -144,18 +160,27 @@ impl StreamFormatCodec for ArrowIpcCodec {
                         weights.push(1);
                         kinds.push(RowKind::Insert as u8);
                         total_rows += 1;
+                    } else {
+                        deferred_corrupt += 1;
                     }
                 }
-                _ => {
+                Err(_) => {
                     if !effective_schema.fields().is_empty() {
                         batches.push(make_single_null_row(&effective_schema)?);
                         dlq_rows.push(total_rows);
                         weights.push(1);
                         kinds.push(RowKind::Insert as u8);
                         total_rows += 1;
+                    } else {
+                        deferred_corrupt += 1;
                     }
                 }
             }
+        }
+        if deferred_corrupt > 0 {
+            return Err(ConnectorError::Protocol(format!(
+                "Arrow IPC decode received {deferred_corrupt} corrupt frame(s) with no resolvable schema"
+            )));
         }
 
         let nullable_fields: Vec<Arc<Field>> = effective_schema
@@ -212,7 +237,7 @@ impl StreamFormatCodec for ArrowIpcCodec {
         if rb.num_rows() == 0 {
             return Ok(Vec::new());
         }
-        let to_write = if rb.schema().index_of(ORDERED_OP_COLUMN).is_ok() {
+        let with_op = if rb.schema().index_of(ORDERED_OP_COLUMN).is_ok() {
             rb.clone()
         } else if let Some(ref kinds) = batch.row_kinds {
             let ops: Vec<u8> = kinds
@@ -223,9 +248,26 @@ impl StreamFormatCodec for ArrowIpcCodec {
             fields.push(Arc::new(Field::new(ORDERED_OP_COLUMN, DataType::UInt8, false)));
             let mut cols = rb.columns().to_vec();
             cols.push(Arc::new(UInt8Array::from(ops)));
-            RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?
+            let opts = RecordBatchOptions::new().with_row_count(Some(rb.num_rows()));
+            RecordBatch::try_new_with_options(
+                Arc::new(Schema::new_with_metadata(fields, rb.schema().metadata().clone())),
+                cols,
+                &opts,
+            )?
         } else {
             rb.clone()
+        };
+        let to_write = if batch.batch.dlq_mask.is_some() {
+            let valid_mask: BooleanArray = (0..with_op.num_rows())
+                .map(|r| Some(batch.batch.is_row_valid(r)))
+                .collect();
+            let filtered = filter_record_batch(&with_op, &valid_mask)?;
+            if filtered.num_rows() == 0 {
+                return Ok(Vec::new());
+            }
+            filtered
+        } else {
+            with_op
         };
         let mut buf = Vec::new();
         {

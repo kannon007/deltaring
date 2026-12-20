@@ -106,24 +106,27 @@ impl XaStager {
         Ok(None)
     }
 
-    pub(crate) fn commit(
-        &mut self,
-        key: &str,
+    pub(crate) fn take_staged(&mut self, key: &str) -> Vec<StagedXaOp> {
+        self.end_or_prepare(key);
+        let Some(txn) = self.staged.remove(key) else { return Vec::new() };
+        self.staged_bytes = self.staged_bytes.saturating_sub(txn.approx_bytes);
+        txn.ops
+    }
+
+    pub(crate) fn emit_committed(
+        ops: Vec<StagedXaOp>,
         synthetic_xid: &mut u64,
         cur: OpaqueCursor,
         commit_ts_ms: i64,
         ready_queue: &mut VecDeque<CdcEvent>,
     ) {
-        self.end_or_prepare(key);
-        let Some(txn) = self.staged.remove(key) else { return };
-        self.staged_bytes = self.staged_bytes.saturating_sub(txn.approx_bytes);
-        if txn.ops.is_empty() {
+        if ops.is_empty() {
             return;
         }
         let xid = *synthetic_xid;
         *synthetic_xid += 1;
         ready_queue.push_back(CdcEvent::Begin { xid, cursor: cur.clone(), commit_ts_ms });
-        for op in txn.ops {
+        for op in ops {
             match op {
                 StagedXaOp::Data(table, batch) => {
                     ready_queue.push_back(CdcEvent::Data { xid: Some(xid), table, cursor: cur.clone(), batch: *batch });

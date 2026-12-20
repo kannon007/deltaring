@@ -3,7 +3,8 @@
 //! Two-phase `ArrowStream` pipeline: `prepare_epoch` encodes staged Arrow batches into
 //! reusable-buffer IPC chunks and drops raw `RecordBatch` memory; `commit_epoch` only sends HTTP.
 
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc};
+use std::collections::VecDeque;
+use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, Arc};
 
 use arrow_array::{ArrayRef, Int8Array, RecordBatch, UInt32Array, UInt64Array, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -32,7 +33,10 @@ struct ClickHousePreparedPayload {
 
 #[derive(Debug)]
 struct PreparedChunk {
-    query: String, rows: u64, body: Option<Vec<u8>>, // None => zero-copy in ingester.ipc_buf()
+    query: String,
+    rows: u64,
+    body: Option<Vec<u8>>, // None => zero-copy in ingester.ipc_buf()
+    delivered: AtomicBool,
 }
 
 #[derive(Debug)]
@@ -48,6 +52,7 @@ pub struct ClickHouseSink {
     active_epoch: Option<(String, u64, WriteMode)>,
     staged_batches: Vec<RecordBatch>,
     prepared_chunks: Option<(u64, Vec<PreparedChunk>)>,
+    prepared_truncated: bool,
     row_seq: u64,
     ingester: ClickHouseStreamIngester,
 }
@@ -58,7 +63,7 @@ impl ClickHouseSink {
             client, table_id, pk_columns, engine, order_by: Vec::new(),
             non_replicated_dedup_window: 1_000, drop_policy: DropColumnPolicy::KeepNullable,
             target_schema: None, active_epoch: None, staged_batches: Vec::new(),
-            prepared_chunks: None, row_seq: 1,
+            prepared_chunks: None, prepared_truncated: false, row_seq: 1,
             ingester: ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig::default()),
         }
     }
@@ -78,14 +83,20 @@ impl ClickHouseSink {
         }
     }
 
-    fn next_version_slice(&mut self, epoch_id: u64, count: usize) -> Vec<u64> {
-        let base = epoch_id.wrapping_shl(20);
+    fn next_version_slice(&mut self, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
+        if count == 0 { return Ok(Vec::new()); }
+        let last_seq = self.row_seq.checked_add((count - 1) as u64)
+            .filter(|&end| end <= u64::from(u32::MAX))
+            .ok_or_else(|| LakehouseError::InvalidInput(format!(
+                "ClickHouse epoch {epoch_id} row_seq exceeds u32::MAX ({})", self.row_seq
+            )))?;
+        let base = epoch_id.wrapping_shl(32);
         let mut out = Vec::with_capacity(count);
-        for _ in 0..count {
-            out.push(base | (self.row_seq & 0xF_FFFF));
-            self.row_seq = self.row_seq.saturating_add(1);
+        for seq in self.row_seq..=last_seq {
+            out.push(base | seq);
         }
-        out
+        self.row_seq = last_seq + 1;
+        Ok(out)
     }
 
     fn lower_ordered_changelog(&mut self, cb: &ChangelogBatch, epoch_id: u64) -> Result<Option<RecordBatch>, LakehouseError> {
@@ -145,10 +156,22 @@ impl ClickHouseSink {
                 append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some)
             }
             ClickHouseEngine::VersionedCollapsingMergeTree { sign_column, version_column } => {
-                self.apply_versioned_collapsing(batch, epoch_id, sign_column, version_column, signs)
+                if batch.schema().index_of(&version_column).is_ok() {
+                    return append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some);
+                }
+                if signs.iter().any(|&s| s < 0) {
+                    return Err(LakehouseError::InvalidInput(format!(
+                        "VersionedCollapsingMergeTree requires input version column '{version_column}' for -1 retractions"
+                    )));
+                }
+                let vers = self.next_version_slice(epoch_id, batch.num_rows())?;
+                append_columns(batch, vec![
+                    (sign_column, DataType::Int8, Arc::new(Int8Array::from(signs))),
+                    (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
+                ]).map(Some)
             }
             ClickHouseEngine::ReplacingMergeTree { version_column, is_deleted_column } => {
-                let vers = self.next_version_slice(epoch_id, batch.num_rows());
+                let vers = self.next_version_slice(epoch_id, batch.num_rows())?;
                 let del = is_del_flags.unwrap_or_else(|| vec![0; batch.num_rows()]);
                 append_columns(batch, vec![
                     (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
@@ -158,58 +181,40 @@ impl ClickHouseSink {
         }
     }
 
-    fn apply_versioned_collapsing(
-        &mut self, batch: &RecordBatch, epoch_id: u64, sign_column: String, version_column: String, signs: Vec<i8>,
-    ) -> Result<Option<RecordBatch>, LakehouseError> {
-        if batch.schema().index_of(&version_column).is_ok() {
-            return append_columns(batch, vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))]).map(Some);
-        }
-        if signs.iter().any(|&s| s < 0) {
-            return Err(LakehouseError::InvalidInput(format!(
-                "VersionedCollapsingMergeTree requires input version column '{version_column}' for -1 retractions so ClickHouse collapses matching (sorting_key, version) pairs (or use CollapsingMergeTree)"
-            )));
-        }
-        let vers = self.next_version_slice(epoch_id, batch.num_rows());
-        append_columns(batch, vec![
-            (sign_column, DataType::Int8, Arc::new(Int8Array::from(signs))),
-            (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-        ]).map(Some)
-    }
-
-    fn prepare_chunks(&mut self, batches: &[RecordBatch]) -> Result<Vec<PreparedChunk>, LakehouseError> {
+    fn prepare_chunks(&mut self, batches: Vec<RecordBatch>) -> Result<Vec<PreparedChunk>, LakehouseError> {
         let cfg = self.ingester.config().clone();
         let (max_rows, max_bytes) = (cfg.target_batch_rows.max(1), cfg.target_batch_bytes.max(1));
+        let mut q = VecDeque::from(batches);
         let mut chunks = Vec::new();
-        let mut start = 0usize;
-        while start < batches.len() {
-            if batches[start].num_rows() == 0 { start += 1; continue; }
-            let anchor = batches[start].schema();
-            let (mut rows, mut bytes) = (batches[start].num_rows(), batches[start].get_array_memory_size());
-            let mut end = start + 1;
-            while end < batches.len() {
-                let next = &batches[end];
-                if next.num_rows() == 0 { end += 1; continue; }
+        while let Some(front) = q.front() {
+            if front.num_rows() == 0 { q.pop_front(); continue; }
+            let anchor = front.schema();
+            let (mut rows, mut bytes, mut take_n) = (front.num_rows(), front.get_array_memory_size(), 1usize);
+            while take_n < q.len() {
+                let next = &q[take_n];
+                if next.num_rows() == 0 { take_n += 1; continue; }
                 if !same_wire_schema(anchor.as_ref(), next.schema().as_ref()) { break; }
                 let (nr, nb) = (next.num_rows(), next.get_array_memory_size());
                 if rows.saturating_add(nr) > max_rows || bytes.saturating_add(nb) > max_bytes { break; }
                 rows += nr;
                 bytes += nb;
-                end += 1;
+                take_n += 1;
             }
-            let (wire_schema, encoded_rows) = match self.ingester.encode_batches_into_buf(&batches[start..end]) {
+            let group: Vec<RecordBatch> = q.drain(..take_n).collect();
+            let (wire_schema, encoded_rows) = match self.ingester.encode_batches_into_buf(&group) {
                 Ok(v) => v,
                 Err(e) => { self.ingester.reset_buf(); return Err(e); }
             };
-            let has_more = batches[end..].iter().any(|b| b.num_rows() > 0);
+            drop(group);
+            let has_more = q.iter().any(|b| b.num_rows() > 0);
             if encoded_rows > 0 {
                 let query = build_insert_arrow_stream_sql(&self.table_id.namespace, &self.table_id.name, wire_schema.as_ref());
                 let body = if has_more { Some(self.ingester.ipc_buf().to_vec()) } else { None };
                 if has_more { self.ingester.reset_buf(); }
-                chunks.push(PreparedChunk { query, rows: encoded_rows as u64, body });
+                chunks.push(PreparedChunk { query, rows: encoded_rows as u64, body, delivered: AtomicBool::new(false) });
             } else {
                 self.ingester.reset_buf();
             }
-            start = end;
         }
         Ok(chunks)
     }
@@ -287,7 +292,8 @@ impl TransactionalTableSink for ClickHouseSink {
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
-        self.staged_batches.clear(); self.prepared_chunks = None; self.ingester.reset_buf(); self.row_seq = 1;
+        self.staged_batches.clear(); self.prepared_chunks = None;
+        self.prepared_truncated = false; self.ingester.reset_buf(); self.row_seq = 1;
         Ok(())
     }
 
@@ -316,11 +322,11 @@ impl TransactionalTableSink for ClickHouseSink {
             self.ingester.reset_buf();
             Vec::new()
         } else {
-            self.prepare_chunks(&batches)?
+            self.prepare_chunks(batches)?
         };
-        drop(batches);
         let noop = chunks.is_empty() && !trunc;
         self.prepared_chunks = Some((epoch_id, chunks));
+        self.prepared_truncated = false;
         let payload = ClickHousePreparedPayload {
             txn_label: txn_label.to_string(), epoch_id, noop, truncate_before_insert: trunc,
         };
@@ -330,47 +336,61 @@ impl TransactionalTableSink for ClickHouseSink {
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
         let p: ClickHousePreparedPayload = serde_json::from_slice(&token.0)
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        self.active_epoch = None;
         if p.noop {
-            self.prepared_chunks = None;
-            self.ingester.reset_buf();
+            self.active_epoch = None; self.prepared_chunks = None; self.prepared_truncated = false; self.ingester.reset_buf();
             return Ok(SinkReceipt { sink_kind: "clickhouse", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
-        if p.truncate_before_insert {
+        if !self.prepared_chunks.as_ref().is_some_and(|(eid, _)| *eid == p.epoch_id) {
+            return Err(ConnectorError::Transport("ClickHouse prepared chunks missing; replay epoch".into()));
+        }
+        if p.truncate_before_insert && !self.prepared_truncated {
             let sql = format!("TRUNCATE TABLE IF EXISTS `{}`.`{}`", self.table_id.namespace.replace('`', "``"), self.table_id.name.replace('`', "``"));
             self.client.execute(&sql)?;
+            self.prepared_truncated = true;
         }
-        let (_, chunks) = self.prepared_chunks.take().filter(|(eid, _)| *eid == p.epoch_id)
-            .ok_or_else(|| ConnectorError::Transport("ClickHouse prepared chunks missing; replay epoch".into()))?;
         let ipc_buf = self.ingester.ipc_buf();
-        let res: Result<u64, LakehouseError> = if chunks.len() <= 1 {
-            chunks.first().map_or(Ok(0), |c| send_chunk(&mut self.client, &p.txn_label, 0, c, ipc_buf))
+        let (_, chunks) = self.prepared_chunks.as_ref().expect("checked");
+        let res: Result<(), LakehouseError> = if chunks.len() <= 1 {
+            if let Some(c) = chunks.first().filter(|c| !c.delivered.load(Ordering::Acquire)) {
+                send_chunk(&mut self.client, &p.txn_label, 0, c, ipc_buf)?;
+                c.delivered.store(true, Ordering::Release);
+            }
+            Ok(())
         } else {
-            let next = AtomicUsize::new(0);
+            let (next, cancel) = (AtomicUsize::new(0), AtomicBool::new(false));
             std::thread::scope(|s| {
                 let hs: Vec<_> = (0..chunks.len().min(4)).map(|_| {
-                    let (mut cli, cs, nxt, lbl) = (self.client.clone(), &chunks, &next, p.txn_label.as_str());
-                    s.spawn(move || -> Result<u64, LakehouseError> {
-                        let mut rows = 0u64;
-                        loop {
+                    let (mut cli, cs, nxt, cnl, lbl) = (self.client.clone(), chunks.as_slice(), &next, &cancel, p.txn_label.as_str());
+                    s.spawn(move || -> Result<(), LakehouseError> {
+                        while !cnl.load(Ordering::Acquire) {
                             let i = nxt.fetch_add(1, Ordering::Relaxed);
-                            let Some(c) = cs.get(i) else { return Ok(rows); };
-                            rows += send_chunk(&mut cli, lbl, i, c, ipc_buf)?;
+                            let Some(c) = cs.get(i) else { return Ok(()); };
+                            if c.delivered.load(Ordering::Acquire) { continue; }
+                            match send_chunk(&mut cli, lbl, i, c, ipc_buf) {
+                                Ok(_) => c.delivered.store(true, Ordering::Release),
+                                Err(e) => { cnl.store(true, Ordering::Release); return Err(e); }
+                            }
                         }
+                        Ok(())
                     })
                 }).collect();
-                hs.into_iter().try_fold(0u64, |acc, h| {
-                    Ok(acc + h.join().map_err(|_| LakehouseError::Transport("clickhouse chunk thread panicked".into()))??)
-                })
+                let mut first_err: Option<LakehouseError> = None;
+                for h in hs {
+                    let r = h.join().unwrap_or_else(|_| Err(LakehouseError::Transport("clickhouse chunk thread panicked".into())));
+                    if let Err(e) = r { first_err.get_or_insert(e); }
+                }
+                first_err.map_or(Ok(()), Err)
             })
         };
-        self.ingester.reset_buf();
-        let total_rows = res?;
+        res?;
+        let total_rows: u64 = self.prepared_chunks.take().map_or(0, |(_, cs)| cs.iter().map(|c| c.rows).sum());
+        self.active_epoch = None; self.prepared_truncated = false; self.ingester.reset_buf();
         Ok(SinkReceipt { sink_kind: "clickhouse", epoch_or_version: p.epoch_id, physical_rows_written: total_rows, skipped_duplicate: false })
     }
 
     fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
-        self.active_epoch = None; self.staged_batches.clear(); self.prepared_chunks = None; self.ingester.reset_buf(); Ok(())
+        self.active_epoch = None; self.staged_batches.clear(); self.prepared_chunks = None;
+        self.prepared_truncated = false; self.ingester.reset_buf(); Ok(())
     }
 }
 
@@ -577,5 +597,86 @@ mod tests {
         assert!(sink.staged_batches.is_empty());
         assert!(sink.prepared_chunks.is_none());
         assert!(sink.ingester.ipc_buf().is_empty());
+    }
+
+    #[test]
+    fn version_slice_uses_32bit_packing_and_rejects_u32_overflow() {
+        let mut sink = make_sink("http://127.0.0.1:1".into());
+        sink.row_seq = 1_048_575;
+        let vers = sink.next_version_slice(7, 3).expect("must not wrap at 2^20");
+        assert_eq!(vers, vec![(7u64 << 32) | 1_048_575, (7u64 << 32) | 1_048_576, (7u64 << 32) | 1_048_577]);
+        assert!(vers[1] > vers[0] && vers[2] > vers[1]);
+
+        sink.row_seq = u64::from(u32::MAX);
+        assert_eq!(sink.next_version_slice(7, 1).expect("exact max"), vec![(7u64 << 32) | u64::from(u32::MAX)]);
+        assert!(sink.next_version_slice(7, 1).is_err(), "overflow past u32::MAX must fail");
+    }
+
+    #[test]
+    fn commit_retains_prepared_chunks_on_partial_failure_and_retries_only_undelivered() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut failed_s1_once = false;
+            // Expect: chunk 0 OK, chunk 1 fails (400), retry sends ONLY chunk 1 OK.
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = stream.read(&mut buf).expect("read");
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let req_line = hdr.lines().next().unwrap_or("").to_string();
+                let clen: usize = hdr.lines().find_map(|l| {
+                    l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                }).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = stream.read(&mut buf).expect("body");
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let is_s1 = req_line.contains("insert_deduplication_token=retry_ep_s1");
+                seen.push(req_line);
+                if is_s1 && !failed_s1_once {
+                    failed_s1_once = true;
+                    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail").unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+            seen
+        });
+
+        let mut sink = make_sink(format!("http://{addr}"));
+        sink.ingester = ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig {
+            target_batch_rows: 2,
+            target_batch_bytes: 1024 * 1024,
+            initial_ipc_buf_bytes: 2048,
+            max_retained_ipc_buf_bytes: 4096,
+        });
+        sink.begin_epoch("retry_ep", 3, WriteMode::Append).expect("begin");
+        sink.write_op(SinkWriteOp::Append(&make_batch(1, 2))).expect("w1");
+        sink.write_op(SinkWriteOp::Append(&make_batch(3, 2))).expect("w2");
+        let tok = sink.prepare_epoch("retry_ep", 3).expect("prepare");
+
+        // Attempt 1 fails on chunk 1; prepared_chunks & ipc_buf must stay intact!
+        assert!(sink.commit_epoch(&tok).is_err());
+        assert!(sink.prepared_chunks.is_some());
+        assert!(!sink.ingester.ipc_buf().is_empty());
+
+        // Attempt 2 retries ONLY undelivered chunk 1 and succeeds.
+        let receipt = sink.commit_epoch(&tok).expect("retry commit");
+        assert_eq!(receipt.physical_rows_written, 4);
+        assert!(sink.prepared_chunks.is_none());
+
+        let seen = handle.join().expect("srv");
+        assert_eq!(seen.len(), 3, "chunk 0 must not be resent on retry: {seen:?}");
+        assert_eq!(seen.iter().filter(|r| !r.contains("_s1")).count(), 1);
+        assert_eq!(seen.iter().filter(|r| r.contains("_s1")).count(), 2);
     }
 }

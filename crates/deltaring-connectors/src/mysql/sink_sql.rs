@@ -1,20 +1,16 @@
 //! MySQL 8.0 DDL & Batched DML (`AS _qn ON DUPLICATE KEY UPDATE`, Partial-Mask `UPDATE + INSERT`, & `DELETE`) Renderer.
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeBinaryArray,
-    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray, StringViewArray, Time64MicrosecondArray,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, ArrayRef, LargeStringArray, RecordBatch, StringArray, StringViewArray, UInt32Array,
 };
-use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_row::{RowConverter, SortField};
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take_record_batch;
 
+pub(crate) use super::sink_cell::{append_mysql_cell, build_formatters, validate_mysql_txn_label};
 pub use super::sink_ddl::{
     field_to_mysql_sql, render_mysql_alter_table_sql, render_mysql_create_table_sql,
 };
@@ -22,128 +18,7 @@ use super::source::quote_mysql_ident;
 use super::wire::MysqlError;
 
 pub(crate) const DEFAULT_MYSQL_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-
-pub(crate) fn validate_mysql_txn_label(label: &str) -> Result<&str, MysqlError> {
-    if label.is_empty()
-        || label.len() > 64
-        || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
-    {
-        return Err(MysqlError::Protocol(format!("unsafe MySQL XA/ledger label '{label}'")));
-    }
-    Ok(label)
-}
-
-fn append_hex_literal(out: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.reserve(bytes.len() * 2 + 3);
-    out.push_str("X'");
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out.push('\'');
-}
-
-fn append_escaped_mysql_str(out: &mut String, s: &str, replace_t: bool) {
-    out.reserve(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        match ch {
-            'T' if replace_t => out.push(' '),
-            '\0' => out.push_str("\\0"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\x1a' => out.push_str("\\Z"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("''"),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-}
-
-pub(crate) fn append_mysql_cell(
-    out: &mut String,
-    array: &dyn Array,
-    fmt_opt: Option<&ArrayFormatter<'_>>,
-    row: usize,
-    scratch: &mut String,
-) -> Result<(), MysqlError> {
-    if array.is_null(row) {
-        out.push_str("NULL");
-        return Ok(());
-    }
-    use DataType as D;
-    match array.data_type() {
-        D::Boolean => out.push(if array.as_any().downcast_ref::<BooleanArray>().unwrap().value(row) { '1' } else { '0' }),
-        D::Int8 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<Int8Array>().unwrap().value(row)); }
-        D::Int16 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<Int16Array>().unwrap().value(row)); }
-        D::Int32 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<Int32Array>().unwrap().value(row)); }
-        D::Int64 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<Int64Array>().unwrap().value(row)); }
-        D::UInt8 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<UInt8Array>().unwrap().value(row)); }
-        D::UInt16 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<UInt16Array>().unwrap().value(row)); }
-        D::UInt32 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<UInt32Array>().unwrap().value(row)); }
-        D::UInt64 => { let _ = write!(out, "{}", array.as_any().downcast_ref::<UInt64Array>().unwrap().value(row)); }
-        D::Float32 => {
-            let v = array.as_any().downcast_ref::<Float32Array>().unwrap().value(row);
-            if !v.is_finite() { return Err(MysqlError::Protocol("MySQL FLOAT rejects NaN/Inf".into())); }
-            let _ = write!(out, "{v}");
-        }
-        D::Float64 => {
-            let v = array.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
-            if !v.is_finite() { return Err(MysqlError::Protocol("MySQL DOUBLE rejects NaN/Inf".into())); }
-            let _ = write!(out, "{v}");
-        }
-        D::Time64(TimeUnit::Microsecond) => {
-            let us = array.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row);
-            let sign = if us < 0 { "-" } else { "" };
-            let abs = us.unsigned_abs();
-            let (secs, fus) = (abs / 1_000_000, abs % 1_000_000);
-            let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-            let _ = write!(out, "'{sign}{h:02}:{m:02}:{s:02}.{fus:06}'");
-        }
-        D::Utf8 => append_escaped_mysql_str(out, array.as_any().downcast_ref::<StringArray>().unwrap().value(row), false),
-        D::LargeUtf8 => append_escaped_mysql_str(out, array.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row), false),
-        D::Utf8View => append_escaped_mysql_str(out, array.as_any().downcast_ref::<StringViewArray>().unwrap().value(row), false),
-        D::Binary => append_hex_literal(out, array.as_any().downcast_ref::<BinaryArray>().unwrap().value(row)),
-        D::LargeBinary => append_hex_literal(out, array.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row)),
-        D::BinaryView => append_hex_literal(out, array.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row)),
-        D::FixedSizeBinary(_) => append_hex_literal(out, array.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(row)),
-        dt => {
-            let formatter = fmt_opt.ok_or_else(|| MysqlError::Protocol("missing Arrow formatter".into()))?;
-            scratch.clear();
-            formatter.value(row).write(scratch).map_err(|e| MysqlError::Protocol(e.to_string()))?;
-            if matches!(dt, D::Timestamp(_, _) | D::Date64) {
-                append_escaped_mysql_str(out, scratch.trim_end_matches('Z'), true);
-            } else {
-                append_escaped_mysql_str(out, scratch, false);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn build_formatters(batch: &RecordBatch) -> Result<Vec<Option<ArrayFormatter<'_>>>, MysqlError> {
-    let opts = FormatOptions::default();
-    let mut out = Vec::with_capacity(batch.num_columns());
-    for (col, f) in batch.columns().iter().zip(batch.schema().fields().iter()) {
-        use DataType as D;
-        let needs = !matches!(
-            f.data_type(),
-            D::Boolean | D::Int8 | D::Int16 | D::Int32 | D::Int64
-                | D::UInt8 | D::UInt16 | D::UInt32 | D::UInt64
-                | D::Float32 | D::Float64 | D::Time64(TimeUnit::Microsecond)
-                | D::Utf8 | D::LargeUtf8 | D::Utf8View
-                | D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_)
-        );
-        out.push(if needs {
-            Some(ArrayFormatter::try_new(col.as_ref(), &opts).map_err(|e| MysqlError::Protocol(e.to_string()))?)
-        } else {
-            None
-        });
-    }
-    Ok(out)
-}
+pub(crate) const MYSQL_COLLATION_META_KEY: &str = "deltaring:mysql_collation";
 
 fn lower_string_col_for_mysql_dedup(col: &ArrayRef) -> ArrayRef {
     match col.data_type() {
@@ -163,7 +38,19 @@ fn lower_string_col_for_mysql_dedup(col: &ArrayRef) -> ArrayRef {
     }
 }
 
-pub(crate) fn dedup_mysql_batch(batch: &RecordBatch, pk_columns: &[String]) -> Result<RecordBatch, MysqlError> {
+fn field_is_case_insensitive_collation(field: &Field, target_schema: Option<&Schema>) -> bool {
+    let coll = target_schema
+        .and_then(|ts| ts.fields().iter().find(|tf| tf.name().eq_ignore_ascii_case(field.name())))
+        .and_then(|tf| tf.metadata().get(MYSQL_COLLATION_META_KEY))
+        .or_else(|| field.metadata().get(MYSQL_COLLATION_META_KEY));
+    coll.is_some_and(|c| c.trim().to_ascii_lowercase().ends_with("_ci"))
+}
+
+pub(crate) fn dedup_mysql_batch(
+    batch: &RecordBatch,
+    pk_columns: &[String],
+    target_schema: Option<&Schema>,
+) -> Result<RecordBatch, MysqlError> {
     if batch.num_rows() <= 1 { return Ok(batch.clone()); }
     let schema = batch.schema();
     let mut sfs = Vec::with_capacity(pk_columns.len());
@@ -174,7 +61,12 @@ pub(crate) fn dedup_mysql_batch(batch: &RecordBatch, pk_columns: &[String]) -> R
             .iter()
             .position(|f| f.name().eq_ignore_ascii_case(pk))
             .ok_or_else(|| MysqlError::Protocol(format!("PK '{pk}' missing")))?;
-        let norm_col = lower_string_col_for_mysql_dedup(batch.column(idx));
+        let raw_col = batch.column(idx);
+        let norm_col = if field_is_case_insensitive_collation(schema.field(idx), target_schema) {
+            lower_string_col_for_mysql_dedup(raw_col)
+        } else {
+            Arc::clone(raw_col)
+        };
         sfs.push(SortField::new(norm_col.data_type().clone()));
         cols.push(norm_col);
     }
@@ -191,6 +83,7 @@ pub(crate) fn dedup_mysql_batch(batch: &RecordBatch, pk_columns: &[String]) -> R
 pub(crate) fn render_mysql_insert_or_upsert_chunks(
     db: &str, table: &str, raw_batch: &RecordBatch, pk_columns: &[String],
     is_upsert: bool, changed_cols_mask: Option<&[bool]>, chunk_rows: usize, max_chunk_bytes: usize,
+    use_row_alias: bool, target_schema: Option<&Schema>,
 ) -> Result<(Vec<String>, u64), MysqlError> {
     if raw_batch.num_rows() == 0 { return Ok((Vec::new(), 0)); }
     if changed_cols_mask.is_some_and(|m| m.len() != raw_batch.num_columns()) {
@@ -204,9 +97,9 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
             .collect();
         let partial = keep.len() < raw_batch.num_columns();
         let deduped = if partial {
-            dedup_mysql_batch(&raw_batch.project(&keep).map_err(|e| MysqlError::Protocol(e.to_string()))?, pk_columns)?
+            dedup_mysql_batch(&raw_batch.project(&keep).map_err(|e| MysqlError::Protocol(e.to_string()))?, pk_columns, target_schema)?
         } else {
-            dedup_mysql_batch(raw_batch, pk_columns)?
+            dedup_mysql_batch(raw_batch, pk_columns, target_schema)?
         };
         (Some(deduped), partial)
     } else {
@@ -272,10 +165,16 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
         let prefix = format!("INSERT INTO {qdb}.{qtbl} ({col_list}) VALUES ");
         let tail = if !is_upsert {
             String::new()
+        } else if use_row_alias {
+            if non_pk.is_empty() {
+                format!(" AS _qn ON DUPLICATE KEY UPDATE {} = _qn.{}", qcols[0], qcols[0])
+            } else {
+                format!(" AS _qn ON DUPLICATE KEY UPDATE {}", non_pk.iter().map(|&i| format!("{} = _qn.{}", qcols[i], qcols[i])).collect::<Vec<_>>().join(", "))
+            }
         } else if non_pk.is_empty() {
-            format!(" AS _qn ON DUPLICATE KEY UPDATE {} = _qn.{}", qcols[0], qcols[0])
+            format!(" ON DUPLICATE KEY UPDATE {} = VALUES({})", qcols[0], qcols[0])
         } else {
-            format!(" AS _qn ON DUPLICATE KEY UPDATE {}", non_pk.iter().map(|&i| format!("{} = _qn.{}", qcols[i], qcols[i])).collect::<Vec<_>>().join(", "))
+            format!(" ON DUPLICATE KEY UPDATE {}", non_pk.iter().map(|&i| format!("{} = VALUES({})", qcols[i], qcols[i])).collect::<Vec<_>>().join(", "))
         };
         let mut r = 0usize;
         while r < total_rows {
@@ -304,11 +203,12 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
 }
 
 pub(crate) fn render_mysql_delete_by_key_chunks(
-    db: &str, table: &str, raw_keys: &RecordBatch, pk_columns: &[String], chunk_rows: usize, max_chunk_bytes: usize,
+    db: &str, table: &str, raw_keys: &RecordBatch, pk_columns: &[String], chunk_rows: usize,
+    max_chunk_bytes: usize, target_schema: Option<&Schema>,
 ) -> Result<(Vec<String>, u64), MysqlError> {
     if raw_keys.num_rows() == 0 { return Ok((Vec::new(), 0)); }
     if pk_columns.is_empty() { return Err(MysqlError::Protocol("MySQL DeleteByKey requires pk_columns".into())); }
-    let keys = dedup_mysql_batch(raw_keys, pk_columns)?;
+    let keys = dedup_mysql_batch(raw_keys, pk_columns, target_schema)?;
     let (phys, total_rows, schema) = (keys.num_rows() as u64, keys.num_rows(), keys.schema());
     let (qdb, qtbl) = (quote_mysql_ident(db)?, quote_mysql_ident(table)?);
     let (mut pk_idx, mut qpks) = (Vec::with_capacity(pk_columns.len()), Vec::with_capacity(pk_columns.len()));
@@ -350,7 +250,10 @@ pub(crate) fn render_mysql_delete_by_key_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::{Date32Array, TimestampMicrosecondArray};
+    use arrow_array::{
+        BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, Time64MicrosecondArray,
+        TimestampMicrosecondArray,
+    };
     use arrow_schema::{Field, Schema};
 
     #[test]
@@ -397,16 +300,19 @@ mod tests {
         assert!(append_mysql_cell(&mut out, &f64_bad, None, 1, &mut scratch).is_err());
 
         let ts = TimestampMicrosecondArray::from(vec![0i64]).with_timezone("+00:00");
-        let opts = FormatOptions::default();
-        let fmt = ArrayFormatter::try_new(&ts, &opts).unwrap();
         out.clear();
-        append_mysql_cell(&mut out, &ts, Some(&fmt), 0, &mut scratch).unwrap();
+        append_mysql_cell(&mut out, &ts, None, 0, &mut scratch).unwrap();
         assert_eq!(out, "'1970-01-01 00:00:00'");
 
-        let dt = Date32Array::from(vec![0i32]);
-        let dfmt = ArrayFormatter::try_new(&dt, &opts).unwrap();
+        // Non-UTC timezone offset (+08:00) MUST normalize directly to UTC without trailing +08:00!
+        let ts_sh = TimestampMicrosecondArray::from(vec![1_700_000_000_123_456i64]).with_timezone("+08:00");
         out.clear();
-        append_mysql_cell(&mut out, &dt, Some(&dfmt), 0, &mut scratch).unwrap();
+        append_mysql_cell(&mut out, &ts_sh, None, 0, &mut scratch).unwrap();
+        assert_eq!(out, "'2023-11-14 22:13:20.123456'");
+
+        let dt = Date32Array::from(vec![0i32]);
+        out.clear();
+        append_mysql_cell(&mut out, &dt, None, 0, &mut scratch).unwrap();
         assert_eq!(out, "'1970-01-01'");
     }
 
@@ -427,7 +333,7 @@ mod tests {
         .unwrap();
         // chunk_rows=2048 would keep all 5 rows in 1 statement, but 320-byte budget forces split!
         let (stmts, rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &[], false, None, 2048, 320,
+            "db", "t", &batch, &[], false, None, 2048, 320, true, None,
         )
         .unwrap();
         assert_eq!(rows, 5);
@@ -446,24 +352,42 @@ mod tests {
         )
         .unwrap();
         let (wide_stmts, wide_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &wide_batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
+            "db", "t", &wide_batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, true, None,
         )
         .unwrap();
         assert_eq!(wide_rows, 4);
         assert_eq!(wide_stmts.len(), 2);
+        assert!(wide_stmts[0].contains("AS _qn ON DUPLICATE KEY UPDATE"));
         for s in &wide_stmts {
             assert!(s.len() <= DEFAULT_MYSQL_MAX_CHUNK_BYTES);
         }
+        // Portable VALUES(col) when use_row_alias = false (MariaDB / TiDB / OceanBase / MySQL < 8.0.19)
+        let (port_stmts, _) = render_mysql_insert_or_upsert_chunks(
+            "db", "t", &batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, None,
+        )
+        .unwrap();
+        assert!(!port_stmts[0].contains("AS _qn"), "non-8.0.19+ must not emit AS _qn: {}", port_stmts[0]);
+        assert!(port_stmts[0].contains("ON DUPLICATE KEY UPDATE `payload` = VALUES(`payload`)"));
     }
 
     #[test]
-    fn append_skips_dedup_while_upsert_and_delete_dedup_by_pk() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("k", DataType::Utf8, false),
+    fn append_skips_dedup_while_upsert_and_delete_respect_collation() {
+        let ci_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false).with_metadata(HashMap::from([(
+                MYSQL_COLLATION_META_KEY.to_string(),
+                "utf8mb4_0900_ai_ci".to_string(),
+            )])),
+            Field::new("v", DataType::Int64, false),
+        ]));
+        let bin_schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, false).with_metadata(HashMap::from([(
+                MYSQL_COLLATION_META_KEY.to_string(),
+                "utf8mb4_bin".to_string(),
+            )])),
             Field::new("v", DataType::Int64, false),
         ]));
         let batch = RecordBatch::try_new(
-            schema,
+            Arc::clone(&ci_schema),
             vec![
                 Arc::new(StringArray::from(vec!["A", "a", "B"])),
                 Arc::new(Int64Array::from(vec![1, 2, 3])),
@@ -471,27 +395,33 @@ mod tests {
         )
         .unwrap();
         let (app_stmts, app_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["k".into()], false, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
+            "db", "t", &batch, &["k".into()], false, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, Some(&ci_schema),
         )
         .unwrap();
         assert_eq!(app_rows, 3);
-        assert_eq!(app_stmts.len(), 1);
         assert!(app_stmts[0].contains("('A', 1), ('a', 2), ('B', 3)"));
 
-        let (ups_stmts, ups_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
+        // Case-insensitive collation collapses 'A' and 'a' (last wins)
+        let (ups_ci, ups_ci_rows) = render_mysql_insert_or_upsert_chunks(
+            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, true, Some(&ci_schema),
         )
         .unwrap();
-        assert_eq!(ups_rows, 2);
-        assert_eq!(ups_stmts.len(), 1);
-        assert!(ups_stmts[0].contains("('a', 2), ('B', 3)"));
+        assert_eq!(ups_ci_rows, 2);
+        assert!(ups_ci[0].contains("('a', 2), ('B', 3)"));
+
+        // Binary / case-sensitive collation preserves 'A' and 'a' as distinct keys!
+        let (ups_bin, ups_bin_rows) = render_mysql_insert_or_upsert_chunks(
+            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, Some(&bin_schema),
+        )
+        .unwrap();
+        assert_eq!(ups_bin_rows, 3);
+        assert!(ups_bin[0].contains("('A', 1), ('a', 2), ('B', 3)"));
 
         let (del_stmts, del_rows) = render_mysql_delete_by_key_chunks(
-            "db", "t", &batch, &["k".into()], 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
+            "db", "t", &batch, &["k".into()], 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, Some(&ci_schema),
         )
         .unwrap();
         assert_eq!(del_rows, 2);
-        assert_eq!(del_stmts.len(), 1);
         assert_eq!(del_stmts[0], "DELETE FROM `db`.`t` WHERE `k` IN ('a', 'B')");
     }
 
@@ -513,7 +443,7 @@ mod tests {
         )
         .unwrap();
         let (stmts, rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["id".into()], true, Some(&[true, true, false]), 2048, 380,
+            "db", "t", &batch, &["id".into()], true, Some(&[true, true, false]), 2048, 380, false, None,
         )
         .unwrap();
         assert_eq!(rows, 4);
@@ -521,7 +451,7 @@ mod tests {
         assert!(stmts.iter().all(|q| !q.contains("ignored") && q.len() <= 380));
 
         let (del_stmts, del_rows) = render_mysql_delete_by_key_chunks(
-            "db", "t", &batch, &["id".into(), "a".into()], 2048, 280,
+            "db", "t", &batch, &["id".into(), "a".into()], 2048, 280, None,
         )
         .unwrap();
         assert_eq!(del_rows, 4);

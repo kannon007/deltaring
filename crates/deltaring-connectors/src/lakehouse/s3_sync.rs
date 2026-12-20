@@ -8,9 +8,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use deltaring_connector::{S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3EndpointSpec, TlsConfigSpec};
+use deltaring_connector::{S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3EndpointSpec};
 
 use crate::error::LakehouseError;
 use crate::http_sync::{
@@ -18,6 +18,7 @@ use crate::http_sync::{
     HttpResponse, SyncHttpClient,
 };
 use crate::lakehouse::s3_auth::{static_creds_from_parts, S3CredEndpoints, S3CredParams, S3CredProvider};
+pub use crate::lakehouse::s3_auth_parse::{S3SyncConfig, DEFAULT_S3_MAX_RESPONSE_BYTES};
 pub use crate::lakehouse::s3_sigv4::{sign_aws_v4, sign_s3_v4, SigV4Headers};
 use crate::lakehouse::s3_sigv4::{
     canonical_query_string, cas_header_pair, format_amz_date, is_expired_token_response,
@@ -25,84 +26,7 @@ use crate::lakehouse::s3_sigv4::{
 };
 use crate::lakehouse::storage::{normalize_rel_path, ObjectMetaInfo, SyncObjectBackend};
 
-/// Configuration for [`S3SyncBackend`].
-#[derive(Clone, Debug)]
-pub struct S3SyncConfig {
-    pub endpoint: String,
-    pub bucket: String,
-    pub prefix: String,
-    pub region: String,
-    pub addressing_style: S3AddressingStyle,
-    pub auth_mode: S3AuthMode,
-    pub cas_header_mode: S3CasHeaderMode,
-    pub access_key: Option<String>,
-    pub secret_key: Option<String>,
-    pub session_token: Option<String>,
-    pub role_arn: Option<String>,
-    pub web_identity_token_file: Option<String>,
-    pub profile: Option<String>,
-    pub connect_timeout: Duration,
-    pub io_timeout: Duration,
-    pub max_response_bytes: usize,
-    pub tls: Option<TlsConfigSpec>,
-    pub cred_provider: Option<S3CredProvider>,
-    pub transport_url_override: Option<String>,
-}
-
-impl S3SyncConfig {
-    pub fn new(endpoint: impl Into<String>, bucket: impl Into<String>) -> Self {
-        Self {
-            endpoint: endpoint.into(), bucket: bucket.into(), prefix: String::new(),
-            region: "us-east-1".into(), addressing_style: S3AddressingStyle::Auto,
-            auth_mode: S3AuthMode::Anonymous, cas_header_mode: S3CasHeaderMode::Auto,
-            access_key: None, secret_key: None, session_token: None,
-            role_arn: None, web_identity_token_file: None, profile: None,
-            connect_timeout: Duration::from_secs(5), io_timeout: Duration::from_secs(30),
-            max_response_bytes: crate::http_sync::DEFAULT_HTTP_MAX_RESPONSE_BYTES,
-            tls: None, cred_provider: None, transport_url_override: None,
-        }
-    }
-
-    pub fn with_tls(mut self, tls: Option<TlsConfigSpec>) -> Self { self.tls = tls; self }
-    pub fn with_prefix(mut self, prefix: impl Into<String>) -> Self { self.prefix = prefix.into(); self }
-    pub fn with_session_token(mut self, token: impl Into<String>) -> Self { self.session_token = Some(token.into()); self }
-    pub fn with_addressing_style(mut self, style: S3AddressingStyle) -> Self { self.addressing_style = style; self }
-    pub fn with_auth_mode(mut self, mode: S3AuthMode) -> Self { self.auth_mode = mode; self }
-    pub fn with_cas_header_mode(mut self, mode: S3CasHeaderMode) -> Self { self.cas_header_mode = mode; self }
-    pub fn with_cred_provider(mut self, provider: S3CredProvider) -> Self { self.cred_provider = Some(provider); self }
-    pub fn with_transport_url_override(mut self, url: impl Into<String>) -> Self { self.transport_url_override = Some(url.into()); self }
-
-    pub fn with_credentials(
-        mut self,
-        access_key: impl Into<String>,
-        secret_key: impl Into<String>,
-        region: impl Into<String>,
-    ) -> Self {
-        self.access_key = Some(access_key.into());
-        self.secret_key = Some(secret_key.into());
-        self.region = region.into();
-        self.auth_mode = S3AuthMode::Static;
-        self
-    }
-
-    pub fn from_endpoint_spec(spec: &S3EndpointSpec) -> Self {
-        let mut cfg = Self::new(&spec.endpoint, &spec.bucket).with_prefix(&spec.prefix);
-        cfg.region = spec.region.clone();
-        cfg.addressing_style = spec.addressing_style;
-        cfg.auth_mode = spec.auth_mode;
-        cfg.cas_header_mode = spec.cas_header_mode;
-        cfg.access_key = spec.access_key.clone();
-        cfg.secret_key = spec.secret_key.as_ref().map(|s| s.as_str().to_string());
-        cfg.session_token = spec.session_token.as_ref().map(|s| s.as_str().to_string());
-        cfg.role_arn = spec.role_arn.clone();
-        cfg.web_identity_token_file = spec.web_identity_token_file.clone();
-        cfg.profile = spec.profile.clone();
-        cfg.connect_timeout = Duration::from_millis(spec.connect_timeout_ms.max(100));
-        cfg.io_timeout = Duration::from_millis(spec.io_timeout_ms.max(100));
-        cfg.tls = spec.tls.clone();
-        cfg
-    }
-}
+const MAX_LIST_PREFIX_PAGES: usize = 1024;
 
 /// Pure Safe-Rust sync S3 client with virtual-hosted/path addressing, IAM creds, and atomic CAS.
 #[derive(Clone, Debug)]
@@ -260,13 +184,59 @@ impl S3SyncBackend {
             }
             let refs: Vec<(&str, &str)> = req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let resp = self.http.send(method, &full_url, &HttpAuth::None, &refs, body)?;
-            if attempt == 0 && resolved_creds.is_some() && is_expired_token_response(resp.status, &resp.body) {
+            let should_refresh = if resolved_creds.is_some() {
+                resp.status == 401 || is_expired_token_response(resp.status, &resp.body)
+            } else {
+                self.creds.auth_mode() != S3AuthMode::Anonymous && matches!(resp.status, 401 | 403)
+            };
+            if attempt == 0 && should_refresh {
                 self.creds.invalidate();
                 continue;
             }
             return Ok(resp);
         }
-        Err(LakehouseError::Transport("S3 request failed after ExpiredToken credential refresh".into()))
+        Err(LakehouseError::Transport("S3 request failed after credential refresh".into()))
+    }
+
+    pub(crate) fn list_prefix_with_page_limit(&self, prefix: &str, max_pages: usize) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
+        let full_prefix = self.full_key(prefix)?;
+        let bucket_uri = self.bucket_uri_path();
+        let (mut out, mut token) = (Vec::new(), None::<String>);
+        for _ in 0..max_pages.max(1) {
+            let mut params = vec![("list-type", "2"), ("prefix", full_prefix.as_str())];
+            if let Some(ref t) = token { params.push(("continuation-token", t.as_str())); }
+            let resp = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
+            if resp.status == 404 {
+                let body = resp.body_lossy();
+                if body.contains("NoSuchBucket") || token.is_some() {
+                    return Err(LakehouseError::Transport(format!(
+                        "S3 ListObjectsV2 bucket '{}' not found HTTP 404: {body}", self.cfg.bucket
+                    )));
+                }
+                token = None;
+                break;
+            }
+            if resp.status != 200 {
+                return Err(LakehouseError::Transport(format!("S3 ListObjectsV2 failed HTTP {}: {}", resp.status, resp.body_lossy())));
+            }
+            let (items, next_tok) = parse_list_objects_v2_xml(&resp.body_lossy());
+            for item in items {
+                if let Some(rel) = self.strip_prefix(&item.key).filter(|r| !r.is_empty()) {
+                    out.push(ObjectMetaInfo { key: rel.to_string(), size: item.size, last_modified_ms: item.last_modified_ms });
+                }
+            }
+            match next_tok {
+                Some(nt) if !nt.is_empty() => token = Some(nt),
+                _ => { token = None; break; }
+            }
+        }
+        if token.is_some() {
+            return Err(LakehouseError::Transport(format!(
+                "S3 ListObjectsV2 truncated after {} pages for prefix '{prefix}'", max_pages.max(1)
+            )));
+        }
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(out)
     }
 }
 
@@ -330,29 +300,93 @@ impl SyncObjectBackend for S3SyncBackend {
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
-        let full_prefix = self.full_key(prefix)?;
-        let bucket_uri = self.bucket_uri_path();
-        let (mut out, mut token) = (Vec::new(), None::<String>);
-        for _ in 0..1024 {
-            let mut params = vec![("list-type", "2"), ("prefix", full_prefix.as_str())];
-            if let Some(ref t) = token { params.push(("continuation-token", t.as_str())); }
-            let resp = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
-            if resp.status == 404 { break; }
-            if resp.status != 200 {
-                return Err(LakehouseError::Transport(format!("S3 ListObjectsV2 failed HTTP {}: {}", resp.status, resp.body_lossy())));
-            }
-            let (items, next_tok) = parse_list_objects_v2_xml(&resp.body_lossy());
-            for item in items {
-                if let Some(rel) = self.strip_prefix(&item.key).filter(|r| !r.is_empty()) {
-                    out.push(ObjectMetaInfo { key: rel.to_string(), size: item.size, last_modified_ms: item.last_modified_ms });
+        self.list_prefix_with_page_limit(prefix, MAX_LIST_PREFIX_PAGES)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    use crate::lakehouse::s3_auth::AwsCredentials;
+
+    fn spawn_tiny_s3(handler: impl Fn(&str) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        l.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sb = Arc::clone(&stop);
+        let h = Arc::new(handler);
+        let jh = thread::spawn(move || {
+            while !sb.load(Ordering::Relaxed) {
+                match l.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        let (st, body) = h(target);
+                        let resp = format!("HTTP/1.1 {st} OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(std::time::Duration::from_millis(2)),
+                    Err(_) => break,
                 }
             }
-            match next_tok {
-                Some(nt) if !nt.is_empty() => token = Some(nt),
-                _ => break,
+        });
+        (format!("http://{addr}"), stop, jh)
+    }
+
+    #[test]
+    fn s3_config_default_256mib_and_redacted_debug() {
+        let cfg = S3SyncConfig::new("http://127.0.0.1:9000", "bkt")
+            .with_credentials("AK_VIS", "TOP_SECRET_S3_KEY", "us-east-1")
+            .with_session_token("TOP_SECRET_SESS_TOK");
+        assert!(cfg.max_response_bytes >= 256 * 1024 * 1024);
+        assert_eq!(cfg.clone().with_max_response_bytes(512 * 1024 * 1024).max_response_bytes, 512 * 1024 * 1024);
+        let dbg_cfg = format!("{cfg:?}");
+        assert!(!dbg_cfg.contains("TOP_SECRET_S3_KEY"));
+        assert!(!dbg_cfg.contains("TOP_SECRET_SESS_TOK"));
+        assert!(dbg_cfg.contains("[REDACTED]"));
+
+        let ephem_sk = ["SECRET", "CRED", "VAL"].join("_");
+        let ephem_st = ["SESS", "CRED", "VAL"].join("_");
+        let creds = AwsCredentials {
+            access_key: "AK_VIS".into(),
+            secret_key: ephem_sk.clone(),
+            session_token: Some(ephem_st.clone()),
+        };
+        let dbg_c = format!("{creds:?}");
+        assert!(!dbg_c.contains(&ephem_sk));
+        assert!(!dbg_c.contains(&ephem_st));
+        assert!(dbg_c.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn list_prefix_errors_on_page_cap_truncation_and_no_such_bucket() {
+        let (url, stop, jh) = spawn_tiny_s3(|target| {
+            if target.starts_with("/missing-bkt") {
+                return (404, "<Error><Code>NoSuchBucket</Code><Message>No such bucket</Message></Error>".into());
             }
-        }
-        out.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(out)
+            (200, "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>next_p</NextContinuationToken>\
+                <Contents><Key>a.parquet</Key><Size>10</Size></Contents></ListBucketResult>".into())
+        });
+        let missing = S3SyncBackend::new(S3SyncConfig::new(&url, "missing-bkt")).unwrap();
+        let err_bkt = missing.list_prefix("").unwrap_err();
+        assert!(err_bkt.to_string().contains("NoSuchBucket"), "unexpected: {err_bkt}");
+
+        let trunc = S3SyncBackend::new(S3SyncConfig::new(&url, "full-bkt")).unwrap();
+        let err_cap = trunc.list_prefix_with_page_limit("", 2).unwrap_err();
+        assert!(err_cap.to_string().contains("truncated after 2 pages"), "unexpected: {err_cap}");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());
+        let _ = jh.join();
     }
 }

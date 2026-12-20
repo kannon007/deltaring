@@ -4,11 +4,16 @@
 //! skips `arrow_cast` when a [`RecordBatch`] already uses standard ClickHouse Arrow wire types,
 //! and coalesces schema-compatible batches with deterministic `insert_deduplication_token` replay.
 
+use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::builder::StringBuilder;
+use arrow_array::{
+    Array, ArrayRef, RecordBatch, Time32MillisecondArray, Time32SecondArray,
+    Time64MicrosecondArray, Time64NanosecondArray,
+};
 use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Schema};
+use arrow_schema::{DataType, Schema, TimeUnit};
 
 use crate::clickhouse::{cast_batch_for_clickhouse_arrow, ClickHouseHttpClient};
 use crate::error::LakehouseError;
@@ -34,16 +39,61 @@ impl Default for ClickHouseStreamIngestConfig {
 }
 
 /// Returns `true` if `batch` contains any Arrow type requiring ClickHouse 24/25 wire-casting
-/// (`Utf8View`, `BinaryView`, `LargeUtf8`, or `LargeBinary`). Standard `Utf8`/`Binary`/numeric
-/// batches return `false` and bypass `arrow_cast` with zero column copies.
+/// (`Utf8View`, `BinaryView`, `LargeUtf8`, `LargeBinary`, `Time32`, or `Time64`).
 #[inline]
 pub fn batch_needs_clickhouse_view_cast(batch: &RecordBatch) -> bool {
     batch.schema().fields().iter().any(|f| {
         matches!(
             f.data_type(),
-            DataType::Utf8View | DataType::BinaryView | DataType::LargeUtf8 | DataType::LargeBinary
+            DataType::Utf8View
+                | DataType::BinaryView
+                | DataType::LargeUtf8
+                | DataType::LargeBinary
+                | DataType::Time32(_)
+                | DataType::Time64(_)
         )
     })
+}
+
+/// Formats Arrow `Time32`/`Time64` columns directly to standard `Utf8` strings (`HH:MM:SS[.frac]`)
+/// matching `arrow_type_to_clickhouse_sql` (`String`), including negative or `>= 24h` durations.
+pub(crate) fn format_time_col_to_utf8(col: &ArrayRef) -> Result<ArrayRef, LakehouseError> {
+    let n = col.len();
+    let mut b = StringBuilder::with_capacity(n, n * 16);
+    let mut scratch = String::with_capacity(24);
+    let mut push_hms = |b: &mut StringBuilder, total_units: i64, div: u64, width: usize| {
+        scratch.clear();
+        let sign = if total_units < 0 { "-" } else { "" };
+        let abs = total_units.unsigned_abs();
+        let (secs, frac) = (abs / div, abs % div);
+        let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+        if width == 0 {
+            let _ = write!(&mut scratch, "{sign}{h:02}:{m:02}:{s:02}");
+        } else {
+            let _ = write!(&mut scratch, "{sign}{h:02}:{m:02}:{s:02}.{frac:0width$}");
+        }
+        b.append_value(&scratch);
+    };
+    match col.data_type() {
+        DataType::Time32(TimeUnit::Second) => {
+            let a = col.as_any().downcast_ref::<Time32SecondArray>().unwrap();
+            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, i64::from(a.value(i)), 1, 0); } }
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            let a = col.as_any().downcast_ref::<Time32MillisecondArray>().unwrap();
+            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, i64::from(a.value(i)), 1_000, 3); } }
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let a = col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
+            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, a.value(i), 1_000_000, 6); } }
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let a = col.as_any().downcast_ref::<Time64NanosecondArray>().unwrap();
+            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, a.value(i), 1_000_000_000, 9); } }
+        }
+        other => return Err(LakehouseError::InvalidInput(format!("unexpected Time type for ClickHouse cast: {other:?}"))),
+    }
+    Ok(Arc::new(b.finish()))
 }
 
 /// Formats a deterministic range snapshot deduplication token:
@@ -239,7 +289,7 @@ fn maybe_cast_batch(batch: &RecordBatch) -> Result<Option<RecordBatch>, Lakehous
 #[inline]
 fn wire_data_type(dt: &DataType) -> &DataType {
     match dt {
-        DataType::Utf8View | DataType::LargeUtf8 => &DataType::Utf8,
+        DataType::Utf8View | DataType::LargeUtf8 | DataType::Time32(_) | DataType::Time64(_) => &DataType::Utf8,
         DataType::BinaryView | DataType::LargeBinary => &DataType::Binary,
         other => other,
     }

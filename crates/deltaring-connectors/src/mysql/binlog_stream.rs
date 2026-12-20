@@ -158,7 +158,10 @@ impl MysqlBinlogStream {
             self.checksum_negotiated = true;
         }
 
-        if self.use_gtid && self.client.server_flavor().uses_mariadb_gtid() {
+        let mariadb_gtid_ready = self.use_gtid
+            && self.client.server_flavor().uses_mariadb_gtid()
+            && (!self.decoder.executed_mariadb_gtids().is_empty() || self.decoder.cursor.file.is_empty());
+        if mariadb_gtid_ready {
             start_mariadb_gtid_dump(&mut self.client, &mut self.decoder, self.server_id)?;
         } else if self.use_gtid && self.server_gtid_mode_on() && !self.decoder.executed_mysql_gtids().is_empty() {
             // MySQL 8.0 blocking COM_BINLOG_DUMP_GTID (0x1E) using strictly committed executed_gtid_set!

@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use deltaring_core::DeltaBatch;
 
@@ -17,6 +18,7 @@ use crate::model::{
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::pipeline_runner::{commit_changelog_epoch_with_hooks, SyncRunnerConfig};
+use crate::runner::snapshot_runner::effective_split_write_mode;
 use crate::runner::split_pool::{
     run_parallel_split_pool, AdaptiveChunkController, TokenBucketLimiter,
 };
@@ -43,22 +45,40 @@ pub enum BackfillMsg {
 struct ActiveBackfillTask {
     low_fence: OpaqueCursor,
     stop: Arc<AtomicBool>,
+    rx: Option<mpsc::Receiver<BackfillMsg>>,
     handle: Option<JoinHandle<()>>,
+}
+
+fn send_or_stop(
+    tx: &mpsc::SyncSender<BackfillMsg>,
+    mut msg: BackfillMsg,
+    stop: &AtomicBool,
+) -> bool {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(msg) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(m)) => {
+                msg = m;
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
 }
 
 /// Manages live background snapshot backfills for tables dynamically added via `SIGHUP`
 /// or recovered via `--online` `recover-table`.
 pub struct BackgroundBackfillManager {
-    tx: mpsc::SyncSender<BackfillMsg>,
-    rx: mpsc::Receiver<BackfillMsg>,
     tasks: BTreeMap<TableId, ActiveBackfillTask>,
     limiter: Arc<TokenBucketLimiter>,
 }
 
 impl BackgroundBackfillManager {
     pub fn new(limiter: Arc<TokenBucketLimiter>) -> Self {
-        let (tx, rx) = mpsc::sync_channel(4);
-        Self { tx, rx, tasks: BTreeMap::new(), limiter }
+        Self { tasks: BTreeMap::new(), limiter }
     }
 
     pub fn active_tables(&self) -> Vec<TableId> {
@@ -92,7 +112,7 @@ impl BackgroundBackfillManager {
         let table_id = src_spec.id.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
-        let tx = self.tx.clone();
+        let (tx, rx) = mpsc::sync_channel(4);
         let limiter = Arc::clone(&self.limiter);
         let t_name = format!("deltaring-bg-bf-{}", table_id.name);
 
@@ -128,24 +148,32 @@ impl BackgroundBackfillManager {
                                 next_cursor: done.next_cursor,
                                 batches: done.batches,
                             };
-                            Ok(tx.send(msg).is_err() || stop_bg.load(Ordering::Acquire))
+                            Ok(!send_or_stop(&tx, msg, &stop_bg))
                         },
                     )
                 };
 
                 match run_res {
                     Ok((final_cur, false)) => {
-                        let _ = tx.send(BackfillMsg::Finished {
-                            table: src_spec.id,
-                            final_split_cursor: final_cur,
-                        });
+                        let _ = send_or_stop(
+                            &tx,
+                            BackfillMsg::Finished {
+                                table: src_spec.id,
+                                final_split_cursor: final_cur,
+                            },
+                            &stop_bg,
+                        );
                     }
                     Ok((_, true)) => {}
                     Err(e) => {
-                        let _ = tx.send(BackfillMsg::Failed {
-                            table: src_spec.id,
-                            error: e.to_string(),
-                        });
+                        let _ = send_or_stop(
+                            &tx,
+                            BackfillMsg::Failed {
+                                table: src_spec.id,
+                                error: e.to_string(),
+                            },
+                            &stop_bg,
+                        );
                     }
                 }
             })
@@ -153,18 +181,26 @@ impl BackgroundBackfillManager {
 
         self.tasks.insert(
             table_id,
-            ActiveBackfillTask { low_fence, stop, handle: Some(handle) },
+            ActiveBackfillTask { low_fence, stop, rx: Some(rx), handle: Some(handle) },
         );
         Ok(())
     }
 
     pub fn try_recv(&self) -> Option<BackfillMsg> {
-        self.rx.try_recv().ok()
+        for task in self.tasks.values() {
+            if let Some(ref rx) = task.rx {
+                if let Ok(msg) = rx.try_recv() {
+                    return Some(msg);
+                }
+            }
+        }
+        None
     }
 
     pub fn complete_task(&mut self, table: &TableId) {
         if let Some(mut task) = self.tasks.remove(table) {
             task.stop.store(true, Ordering::Release);
+            let _ = task.rx.take();
             if let Some(h) = task.handle.take() {
                 let _ = h.join();
             }
@@ -172,14 +208,17 @@ impl BackgroundBackfillManager {
     }
 
     pub fn shutdown_all(&mut self) {
-        for task in self.tasks.values() {
+        let tasks = std::mem::take(&mut self.tasks);
+        let mut handles = Vec::with_capacity(tasks.len());
+        for mut task in tasks.into_values() {
             task.stop.store(true, Ordering::Release);
+            let _ = task.rx.take();
+            if let Some(h) = task.handle.take() {
+                handles.push(h);
+            }
         }
-        // Drain channel briefly so blocked senders exit promptly.
-        while self.rx.try_recv().is_ok() {}
-        let keys: Vec<TableId> = self.tasks.keys().cloned().collect();
-        for k in keys {
-            self.complete_task(&k);
+        for h in handles {
+            let _ = h.join();
         }
     }
 }
@@ -213,15 +252,16 @@ fn run_inline_bg_splits(
         if limiter.acquire(rows, bytes, Some(stop)) {
             return Ok((cur, true));
         }
-        if tx
-            .send(BackfillMsg::Chunk {
+        if !send_or_stop(
+            tx,
+            BackfillMsg::Chunk {
                 table: src_spec.id.clone(),
                 split_desc,
                 next_cursor: next_cur.clone(),
                 batches,
-            })
-            .is_err()
-        {
+            },
+            stop,
+        ) {
             return Ok((cur, true));
         }
         cur = Some(next_cur);
@@ -266,6 +306,14 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         low_fence: &OpaqueCursor,
     ) -> Result<(), ConnectorError> {
         let Some(entry) = self.tables.get_mut(source_table) else { return Ok(()); };
+        let tbl_key = entry.sink.table_id().canonical_key();
+        let first_split = self
+            .ckpt
+            .state
+            .table_progress
+            .get(&tbl_key)
+            .and_then(|p| p.split_cursor.as_ref())
+            .is_none();
         let cbs: Vec<ChangelogBatch> = batches.into_iter().map(ChangelogBatch::from_deltaring).collect();
         let cfg = SyncRunnerConfig {
             pipeline_id: self.pipeline_id,
@@ -276,6 +324,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             low_fence: Some(low_fence.clone()),
             ..Default::default()
         };
+        let eff_mode = effective_split_write_mode(first_split, &cfg, &entry.sink_spec);
         let prog = TableSyncProgress {
             phase: SyncPhase::EnumeratingSplits,
             split_cursor: Some(next_cursor),
@@ -287,7 +336,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let fp = self.fingerprints.get_mut(source_table);
         let _ = commit_changelog_epoch_with_hooks(
             &cbs, &entry.sink_spec, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store,
-            entry.write_mode.clone(), prog, &cfg, stage, fp,
+            eff_mode, prog, &cfg, stage, fp,
         )?;
         Ok(())
     }

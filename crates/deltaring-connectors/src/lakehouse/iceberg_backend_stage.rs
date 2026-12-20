@@ -25,12 +25,12 @@ use crate::lakehouse::iceberg_model::{
     default_sort_orders, IcebergCommitReceipt, IcebergMetadataLogEntry, IcebergPartitionSpec,
     IcebergSchema, IcebergSnapshot, IcebergSnapshotLogEntry, IcebergSnapshotRef, TableMetadataV2,
 };
+pub(crate) use crate::lakehouse::iceberg_parallel_put::put_immutable_files_parallel;
 use crate::lakehouse::iceberg_partition::{
     compute_partition_summaries, encode_partitioned_manifest_file, parse_partition_fields_from_spec,
     resolve_partition_fields,
 };
 use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
-use crate::lakehouse::storage::SyncObjectBackend;
 
 /// Tracks strictly monotonic single-`Int64` primary keys on a fresh empty Iceberg table so
 /// disjoint initial-snapshot splits avoid writing redundant Equality Delete files.
@@ -109,38 +109,22 @@ pub(crate) enum PreparedBackendOutcome {
     Staged(Box<StagedIcebergBackendCommit>),
 }
 
-pub(crate) fn put_immutable_files_parallel(
-    backend: &dyn SyncObjectBackend,
-    files: &[(&str, &[u8])],
-) -> Result<(), LakehouseError> {
-    if files.len() <= 1 {
-        for &(rel, bytes) in files {
-            backend.put(rel, bytes)?;
-        }
-        return Ok(());
-    }
-    let results: Vec<Result<(), LakehouseError>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = files
-            .iter()
-            .map(|&(rel, bytes)| scope.spawn(move || backend.put(rel, bytes)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or_else(|_| Err(LakehouseError::Transport("upload thread panicked".into()))))
-            .collect()
-    });
-    for r in results {
-        r?;
-    }
-    Ok(())
-}
-
 impl SyncIcebergV2Committer {
     pub(crate) fn prepare_append_batches(
         &self,
         epoch_id: u64,
         committed_at_ms: i64,
         batches: &[RecordBatch],
+    ) -> Result<PreparedBackendOutcome, LakehouseError> {
+        self.prepare_append_or_overwrite_batches(epoch_id, committed_at_ms, batches, false)
+    }
+
+    pub(crate) fn prepare_append_or_overwrite_batches(
+        &self,
+        epoch_id: u64,
+        committed_at_ms: i64,
+        batches: &[RecordBatch],
+        overwrite: bool,
     ) -> Result<PreparedBackendOutcome, LakehouseError> {
         if self.find_epoch_snapshot(epoch_id).is_some() {
             return Ok(PreparedBackendOutcome::AlreadyCommitted { version: self.current_version() });
@@ -215,7 +199,7 @@ impl SyncIcebergV2Committer {
         let mf_hash = hash_commit_artifact(b"mf:", &table_uuid, seq, snap_id, &mf_avro);
         let mf_rel = format!("metadata/{mf_hash:016x}-m0.avro");
 
-        let mut active_manifests = self.state.active_manifests.clone();
+        let mut active_manifests = if overwrite { Vec::with_capacity(1) } else { self.state.active_manifests.clone() };
         active_manifests.push(ManifestListEntry {
             manifest_path: format!("{trimmed_loc}/{mf_rel}"), manifest_length: mf_avro.len() as i64,
             partition_spec_id: def_spec_id, content: 0, sequence_number: seq, min_sequence_number: seq,
@@ -227,7 +211,10 @@ impl SyncIcebergV2Committer {
         let ml_avro = encode_manifest_list(&active_manifests, snap_id, parent_sid, seq);
         let ml_hash = hash_commit_artifact(b"ml:", &table_uuid, seq, snap_id, &ml_avro);
         let ml_rel = format!("metadata/snap-{snap_id}-1-{ml_hash:016x}.avro");
-        put_immutable_files_parallel(self.backend.as_ref(), &[(&mf_rel, &mf_avro), (&ml_rel, &ml_avro)])?;
+        if let Err(e) = put_immutable_files_parallel(self.backend.as_ref(), &[(&mf_rel, &mf_avro), (&ml_rel, &ml_avro)]) {
+            for rel in &written.written_rels { let _ = self.backend.delete(rel); }
+            return Err(e);
+        }
         written.written_rels.push(mf_rel.clone());
         written.written_rels.push(ml_rel.clone());
 
@@ -235,14 +222,26 @@ impl SyncIcebergV2Committer {
         let parent_snap = prev.and_then(|m| parent_sid.and_then(|pid| m.snapshots.iter().find(|s| s.snapshot_id == pid)));
         let psum = |k: &str| parent_snap.and_then(|s| s.summary.get(k)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
         let added_files = written.mf_entries.len() as u64;
+        let (op_name, tot_df, tot_del_f, tot_rows, tot_eq_del, tot_bytes) = if overwrite {
+            ("overwrite", added_files, 0u64, total_rows, 0u64, written.added_bytes)
+        } else {
+            (
+                "append",
+                psum("total-data-files").saturating_add(added_files),
+                psum("total-delete-files"),
+                psum("total-records").saturating_add(total_rows),
+                psum("total-equality-deletes"),
+                psum("total-files-size").saturating_add(written.added_bytes),
+            )
+        };
         let summary = BTreeMap::from([
-            ("operation".into(), "append".into()), ("added-data-files".into(), added_files.to_string()),
+            ("operation".into(), op_name.into()), ("added-data-files".into(), added_files.to_string()),
             ("added-records".into(), total_rows.to_string()), ("added-files-size".into(), written.added_bytes.to_string()),
-            ("total-data-files".into(), psum("total-data-files").saturating_add(added_files).to_string()),
-            ("total-delete-files".into(), psum("total-delete-files").to_string()),
-            ("total-records".into(), psum("total-records").saturating_add(total_rows).to_string()),
-            ("total-equality-deletes".into(), psum("total-equality-deletes").to_string()),
-            ("total-files-size".into(), psum("total-files-size").saturating_add(written.added_bytes).to_string()),
+            ("total-data-files".into(), tot_df.to_string()),
+            ("total-delete-files".into(), tot_del_f.to_string()),
+            ("total-records".into(), tot_rows.to_string()),
+            ("total-equality-deletes".into(), tot_eq_del.to_string()),
+            ("total-files-size".into(), tot_bytes.to_string()),
             ("deltaring.epoch_id".into(), epoch_id.to_string()),
         ]);
         let mut snapshots = prev.map_or_else(Vec::new, |m| m.snapshots.clone());
@@ -297,17 +296,19 @@ impl SyncIcebergV2Committer {
         }
         let Some(prep) = prepare_iceberg_equality_commit(
             &self.state.table_name, &self.state.location, self.state.current_version,
-            self.state.current_metadata.as_ref(), &self.state.active_manifests, req, self.float_encoding,
+            self.state.current_metadata.as_ref(), &self.state.active_manifests,
+            &self.partition_specs, req, self.float_encoding,
         )? else {
             return Ok(PreparedBackendOutcome::Noop { version: self.current_version() });
         };
 
-        let mut uploads: Vec<(&str, &[u8])> = Vec::with_capacity(5);
-        let mut written_rels: Vec<String> = Vec::with_capacity(5);
-        for (r, b) in [&prep.data_file, &prep.delete_file, &prep.data_manifest, &prep.delete_manifest]
-            .into_iter()
-            .flatten()
-        {
+        let mut uploads: Vec<(&str, &[u8])> = Vec::with_capacity(prep.data_files.len() + prep.delete_files.len() + 3);
+        let mut written_rels: Vec<String> = Vec::with_capacity(prep.data_files.len() + prep.delete_files.len() + 3);
+        for (r, b) in prep.data_files.iter().chain(prep.delete_files.iter()) {
+            uploads.push((r.as_str(), b.as_slice()));
+            written_rels.push(r.clone());
+        }
+        for (r, b) in [&prep.data_manifest, &prep.delete_manifest].into_iter().flatten() {
             uploads.push((r.as_str(), b.as_slice()));
             written_rels.push(r.clone());
         }
@@ -315,9 +316,9 @@ impl SyncIcebergV2Committer {
         written_rels.push(prep.manifest_list_rel_path.clone());
         put_immutable_files_parallel(self.backend.as_ref(), &uploads)?;
 
-        let added_bytes = prep.data_file.as_ref().map_or(0, |(_, b)| b.len() as u64)
-            + prep.delete_file.as_ref().map_or(0, |(_, b)| b.len() as u64);
-        let first_data_rel = prep.data_file.as_ref().map_or_else(String::new, |(r, _)| r.clone());
+        let added_bytes: u64 = prep.data_files.iter().map(|(_, b)| b.len() as u64).sum::<u64>()
+            + prep.delete_files.iter().map(|(_, b)| b.len() as u64).sum::<u64>();
+        let first_data_rel = prep.data_files.first().map_or_else(String::new, |(r, _)| r.clone());
         let mf_rel = prep.data_manifest.as_ref().map_or_else(String::new, |(r, _)| r.clone());
         Ok(PreparedBackendOutcome::Staged(Box::new(StagedIcebergBackendCommit {
             next_version: prep.next_version, snapshot_id: prep.receipt.snapshot_id,
@@ -343,7 +344,10 @@ impl SyncIcebergV2Committer {
             MonotonicPkUpdate::Advance { col, max_pk } => MonotonicPkTracker::Tracking { col, max_pk },
             MonotonicPkUpdate::Disable => MonotonicPkTracker::Disabled,
         };
-        let _ = self.backend.put("metadata/version-hint.text", format!("{}\n", staged.next_version).as_bytes());
+        let hint_bytes = format!("{}\n", staged.next_version);
+        if self.backend.put("metadata/version-hint.text", hint_bytes.as_bytes()).is_err() {
+            let _ = self.backend.put("metadata/version-hint.text", hint_bytes.as_bytes());
+        }
         Ok(IcebergCommitReceipt {
             metadata_version: staged.next_version, snapshot_id: staged.snapshot_id,
             sequence_number: staged.sequence_number, data_file_path: staged.first_data_rel,

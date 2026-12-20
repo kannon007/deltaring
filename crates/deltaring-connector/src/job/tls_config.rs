@@ -110,11 +110,11 @@ impl TlsConfigSpec {
     /// Validates HTTP TLS settings together with the target URL scheme (`http://` vs `https://`).
     pub fn validate_for_http_url(&self, ctx: &str, url: &str) -> Result<(), ConnectorError> {
         self.validate_for_http(ctx)?;
-        let trimmed = url.trim();
-        if self.mode == TlsModeSpec::Disable && trimmed.starts_with("https://") {
+        let lower = url.trim().to_ascii_lowercase();
+        if self.mode == TlsModeSpec::Disable && lower.starts_with("https://") {
             return Err(ConnectorError::InvalidInput(format!("{ctx}.tls.mode='disable' conflicts with https:// URL")));
         }
-        if self.mode.is_enabled() && trimmed.starts_with("http://") {
+        if self.mode.is_enabled() && !lower.starts_with("https://") {
             return Err(ConnectorError::InvalidInput(format!(
                 "{ctx}.tls.mode='{}' requires an https:// URL", self.mode.as_str()
             )));
@@ -170,6 +170,14 @@ mod tests {
 
         let disabled = TlsConfigSpec { mode: TlsModeSpec::Disable, ..Default::default() };
         assert!(disabled.validate_for_http_url("webhook", "https://example.com").is_err());
+        assert!(disabled.validate_for_http_url("webhook", "HTTPS://example.com").is_err());
         assert!(disabled.validate_for_http_url("webhook", "http://example.com").is_ok());
+
+        let strict = TlsConfigSpec { mode: TlsModeSpec::VerifyFull, ..Default::default() };
+        assert!(strict.validate_for_http_url("webhook", "https://example.com").is_ok());
+        assert!(strict.validate_for_http_url("webhook", "HTTPS://example.com").is_ok());
+        assert!(strict.validate_for_http_url("webhook", "http://example.com").is_err());
+        assert!(strict.validate_for_http_url("webhook", "HTTP://example.com").is_err());
+        assert!(strict.validate_for_http_url("webhook", "host:8080").is_err());
     }
 }

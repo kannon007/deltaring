@@ -11,6 +11,7 @@ mod dlq_store;
 mod dry_run;
 mod epoch_writer;
 mod fingerprint_io;
+mod iron_ledger;
 mod job_runner;
 mod job_stream;
 pub(crate) mod job_stream_backfill;
@@ -26,6 +27,7 @@ pub mod resource_guard;
 mod retry;
 mod ring_stage;
 mod ring_stage_api;
+mod scoped_ckpt_store;
 mod shadow_diff;
 mod shadow_fork;
 mod shadow_report;
@@ -71,6 +73,7 @@ pub use fingerprint_io::{
     TableFingerprintSession, FP_MAGIC,
 };
 pub use job_runner::{JobConnectorHost, JobRunner};
+pub use job_stream_ops::table_needs_transform;
 pub use pipeline_runner::{
     align_sink_table_schema, commit_changelog_epoch, commit_changelog_epoch_timed,
     commit_changelog_epoch_with_hooks, commit_changelog_epoch_with_stage,
@@ -82,7 +85,8 @@ pub use reconcile::{
 };
 pub use reconcile_repair::RepairSummary;
 pub use recover::{
-    acquire_daemon_lock, ensure_no_live_daemon_lock, recover_quarantined_table,
+    acquire_daemon_lock, acquire_daemon_lock_and_probe_fjall, clear_table_fingerprint_files,
+    ensure_no_live_daemon_lock, open_job_checkpoint_store, recover_quarantined_table,
     request_online_table_recovery, RecoverTableReport,
 };
 pub use resource_guard::{

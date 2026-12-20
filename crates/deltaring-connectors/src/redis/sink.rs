@@ -128,7 +128,7 @@ impl RedisSink {
                     let op_arr = rb.schema().index_of(ORDERED_OP_COLUMN).ok()
                         .and_then(|i| rb.column(i).as_any().downcast_ref::<UInt8Array>());
                     for r in 0..rb.num_rows() {
-                        if !cb.batch.is_row_valid(r) { continue; }
+                        if !cb.batch.is_row_valid(r) || row_is_zero_weight(cb, r) { continue; }
                         row_seq += 1;
                         let is_del = row_is_delete(cb, op_arr, r);
                         self.encode_row(&mut enc, rb, r, is_del, cb.changed_cols_mask.as_deref(), txn_label, row_seq, ttl_str.as_deref(), maxlen_str.as_deref(), &mut key_buf, &mut val_buf, &mut json_buf)?;
@@ -158,17 +158,25 @@ impl RedisSink {
                     return Ok(());
                 }
                 let ef = extract_non_null_fields(rb, row, changed_cols, val_buf)?;
-                let mut args: Vec<&[u8]> = Vec::with_capacity(2 + ef.names.len() * 2);
-                args.extend_from_slice(&[b"HSET", key_bytes]);
-                if ef.names.is_empty() {
-                    args.extend_from_slice(&[b"_empty", b""]);
-                } else {
-                    for (f, v) in ef.names.iter().zip(ef.vals.iter()) {
-                        args.push(f);
-                        args.push(v.as_bytes());
+                if !ef.names.is_empty() || ef.null_names.is_empty() {
+                    let mut args: Vec<&[u8]> = Vec::with_capacity(2 + ef.names.len() * 2);
+                    args.extend_from_slice(&[b"HSET", key_bytes]);
+                    if ef.names.is_empty() {
+                        args.extend_from_slice(&[b"_empty", b""]);
+                    } else {
+                        for (f, v) in ef.names.iter().zip(ef.vals.iter()) {
+                            args.push(f);
+                            args.push(v.as_bytes());
+                        }
                     }
+                    enc.push(slot, &args);
                 }
-                enc.push(slot, &args);
+                if !ef.null_names.is_empty() {
+                    let mut hdel_args: Vec<&[u8]> = Vec::with_capacity(2 + ef.null_names.len());
+                    hdel_args.extend_from_slice(&[b"HDEL", key_bytes]);
+                    hdel_args.extend(ef.null_names.iter().copied());
+                    enc.push(slot, &hdel_args);
+                }
                 if let Some(ttl) = ttl_str {
                     enc.push(slot, &[b"EXPIRE", key_bytes, ttl.as_bytes()]);
                 }
@@ -229,12 +237,19 @@ impl RedisSink {
         let schema = rb.schema();
         let pk_idx: Vec<usize> = self.pk_columns.iter().filter_map(|p| schema.index_of(p).ok()).collect();
         if pk_idx.len() == 1 && self.pk_columns[0] == "_key" {
-            let _ = write_arrow_cell_text(out, rb.column(pk_idx[0]).as_ref(), row)?;
+            if !write_arrow_cell_text(out, rb.column(pk_idx[0]).as_ref(), row)? {
+                return Err(ConnectorError::InvalidInput(format!("NULL value in Redis '_key' column at row {row}")));
+            }
         } else if !pk_idx.is_empty() {
             out.push_str(&self.table_id.name);
             for ci in pk_idx {
                 out.push(':');
-                let _ = write_arrow_cell_text(out, rb.column(ci).as_ref(), row)?;
+                if !write_arrow_cell_text(out, rb.column(ci).as_ref(), row)? {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "NULL value in Redis PK column '{}' at row {row}",
+                        schema.field(ci).name()
+                    )));
+                }
             }
         } else {
             let _ = write!(out, "{}:{txn_label}:{row_seq}", self.table_id.name);
@@ -269,6 +284,11 @@ impl TransactionalTableSink for RedisSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if mode == WriteMode::OverwriteTable {
+            return Err(ConnectorError::PreflightRejected(
+                "Redis sink does not support WriteMode::OverwriteTable (use Append or Upsert)".into(),
+            ));
+        }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_ops.clear();
         self.prepared = None;
@@ -296,7 +316,9 @@ impl TransactionalTableSink for RedisSink {
                 Ok(n)
             }
             SinkWriteOp::OrderedChangelog(cb) => {
-                let n = (0..cb.batch.num_rows()).filter(|&r| cb.batch.is_row_valid(r)).count() as u64;
+                let n = (0..cb.batch.num_rows())
+                    .filter(|&r| cb.batch.is_row_valid(r) && !row_is_zero_weight(cb, r))
+                    .count() as u64;
                 if n > 0 { self.staged_ops.push(StagedOp::OrderedChangelog(cb.clone())); }
                 Ok(n)
             }
@@ -352,6 +374,10 @@ impl TransactionalTableSink for RedisSink {
         self.prepared = None;
         Ok(())
     }
+}
+
+fn row_is_zero_weight(cb: &ChangelogBatch, r: usize) -> bool {
+    cb.batch.z_weights.as_ref().is_some_and(|w| w[r] == 0)
 }
 
 fn row_is_delete(cb: &ChangelogBatch, op_arr: Option<&UInt8Array>, r: usize) -> bool {

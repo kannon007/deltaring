@@ -63,6 +63,9 @@ struct MockRedisState {
     asking_count: usize,
     scan_page_size: usize,
     xread_resp3_map: bool,
+    delay_next_ping_ms: u64,
+    reject_crossslot_xread: bool,
+    raw_non_utf8_stream_entry: bool,
 }
 
 impl MockRedisState {
@@ -156,7 +159,7 @@ fn serve_conn<S: Read + Write>(stream: &mut S, state: &Arc<Mutex<MockRedisState>
             break;
         }
         let op = args[0].to_ascii_uppercase();
-        let (push_frame, reply) = {
+        let (push_frame, delay_ms, reply) = {
             let mut st = state.lock().unwrap();
             st.commands_seen.push(args.clone());
             let push = if op != "HELLO" && op != "AUTH" && op != "SELECT" {
@@ -164,9 +167,17 @@ fn serve_conn<S: Read + Write>(stream: &mut S, state: &Arc<Mutex<MockRedisState>
             } else {
                 None
             };
+            let delay = if op == "PING" && st.delay_next_ping_ms > 0 {
+                std::mem::take(&mut st.delay_next_ping_ms)
+            } else {
+                0
+            };
             let rep = handle_cmd(&mut st, &op, &args, &mut authed, &mut next_asking);
-            (push, rep)
+            (push, delay, rep)
         };
+        if delay_ms > 0 {
+            thread::sleep(Duration::from_millis(delay_ms));
+        }
         if let Some(p) = push_frame {
             if write_resp_value(reader.get_mut(), &p).is_err() {
                 break;
@@ -231,7 +242,11 @@ fn handle_cmd(
             if !*authed {
                 return RespValue::Error("NOAUTH Authentication required".into());
             }
-            RespValue::SimpleString("PONG".into())
+            if let Some(msg) = args.get(1) {
+                RespValue::BulkString(msg.as_bytes().to_vec())
+            } else {
+                RespValue::SimpleString("PONG".into())
+            }
         }
         "INFO" => {
             let sec = args.get(1).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
@@ -283,6 +298,24 @@ fn handle_cmd(
                 }
             }
             RespValue::Integer(added)
+        }
+        "HDEL" => {
+            let key = &args[1];
+            if let Some(&(slot, ref h, p)) = st.moved_keys.get(key) {
+                return RespValue::Error(format!("MOVED {slot} {h}:{p}"));
+            }
+            if !was_asking {
+                if let Some(&(slot, ref h, p)) = st.ask_keys.get(key) {
+                    return RespValue::Error(format!("ASK {slot} {h}:{p}"));
+                }
+            }
+            let mut removed = 0i64;
+            if let Some(entry) = st.hashes.get_mut(key) {
+                for f in &args[2..] {
+                    if entry.remove(f).is_some() { removed += 1; }
+                }
+            }
+            RespValue::Integer(removed)
         }
         "EXPIRE" => {
             let key = &args[1];
@@ -380,6 +413,14 @@ fn handle_cmd(
         }
         "HGETALL" => {
             let key = &args[1];
+            if let Some(&(slot, ref h, p)) = st.moved_keys.get(key) {
+                return RespValue::Error(format!("MOVED {slot} {h}:{p}"));
+            }
+            if !was_asking {
+                if let Some(&(slot, ref h, p)) = st.ask_keys.get(key) {
+                    return RespValue::Error(format!("ASK {slot} {h}:{p}"));
+                }
+            }
             match st.hashes.get(key) {
                 Some(map) if st.resp3_enabled => RespValue::Map(
                     map.iter()
@@ -406,12 +447,26 @@ fn handle_cmd(
                 })
                 .collect(),
         ),
-        "GET" => match st.strings.get(&args[1]) {
-            Some(v) => RespValue::BulkString(v.as_bytes().to_vec()),
-            None => RespValue::Null,
-        },
+        "GET" => {
+            let key = &args[1];
+            if let Some(&(slot, ref h, p)) = st.moved_keys.get(key) {
+                return RespValue::Error(format!("MOVED {slot} {h}:{p}"));
+            }
+            if !was_asking {
+                if let Some(&(slot, ref h, p)) = st.ask_keys.get(key) {
+                    return RespValue::Error(format!("ASK {slot} {h}:{p}"));
+                }
+            }
+            match st.strings.get(key) {
+                Some(v) => RespValue::BulkString(v.as_bytes().to_vec()),
+                None => RespValue::Null,
+            }
+        }
         "XINFO" if args.get(1).is_some_and(|s| s.eq_ignore_ascii_case("STREAM")) => {
             let key = &args[2];
+            if let Some(&(slot, ref h, p)) = st.moved_keys.get(key) {
+                return RespValue::Error(format!("MOVED {slot} {h}:{p}"));
+            }
             match st.streams.get(key) {
                 Some(entries) => {
                     let last = entries.last().map(|(id, _)| id.as_str()).unwrap_or("0-0");
@@ -430,6 +485,12 @@ fn handle_cmd(
             let rest = &args[pos + 1..];
             let half = rest.len() / 2;
             let (streams, ids) = (&rest[..half], &rest[half..]);
+            if st.reject_crossslot_xread && streams.len() > 1 {
+                let first_slot = hash_slot(streams[0].as_bytes());
+                if streams.iter().any(|s| hash_slot(s.as_bytes()) != first_slot) {
+                    return RespValue::Error("CROSSSLOT Keys in request don't hash to the same slot".into());
+                }
+            }
             let mut blocks = Vec::new();
             for (sname, since_s) in streams.iter().zip(ids.iter()) {
                 let since = parse_id(since_s);
@@ -438,7 +499,11 @@ fn handle_cmd(
                         .iter()
                         .filter(|(id, _)| parse_id(id) > since)
                         .map(|(id, fields)| {
-                            let mut flat = Vec::with_capacity(fields.len() * 2);
+                            let mut flat = Vec::with_capacity(fields.len() * 2 + 2);
+                            if st.raw_non_utf8_stream_entry {
+                                flat.push(RespValue::BulkString(vec![0xFF, 0xFE]));
+                                flat.push(RespValue::BulkString(b"bad".to_vec()));
+                            }
                             for (k, v) in fields {
                                 flat.push(RespValue::BulkString(k.as_bytes().to_vec()));
                                 flat.push(RespValue::BulkString(v.as_bytes().to_vec()));
@@ -1134,11 +1199,13 @@ state:
 
 #[test]
 fn cluster_multi_master_scan_and_resp2_xread_and_sink_abort_pk_fallback() {
-    // Two cluster masters each holding distinct JSON keys; verify RedisSource scans both masters.
+    // Two cluster masters each holding distinct JSON keys in their real owned slot ranges; verify RedisSource scans both masters.
+    let key_a = (1..200).map(|i| format!("item:{i}")).find(|k| hash_slot(k.as_bytes()) < 8192).unwrap();
+    let key_b = (1..200).map(|i| format!("item:{i}")).find(|k| hash_slot(k.as_bytes()) >= 8192).unwrap();
     let mut st_a = MockRedisState::new();
-    st_a.strings.insert("item:1".into(), r#"{"id":1,"tenant":"a","amount":1.5}"#.into());
+    st_a.strings.insert(key_a, r#"{"id":1,"tenant":"a","amount":1.5}"#.into());
     let mut st_b = MockRedisState::new();
-    st_b.strings.insert("item:2".into(), r#"{"id":2,"tenant":"b","amount":2.5}"#.into());
+    st_b.strings.insert(key_b, r#"{"id":2,"tenant":"b","amount":2.5}"#.into());
     st_b.xread_resp3_map = false; // exercise RESP2 Array XREAD decoding
     st_b.streams.insert(
         "s_resp2".into(),
@@ -1209,4 +1276,196 @@ fn cluster_multi_master_scan_and_resp2_xread_and_sink_abort_pk_fallback() {
     let tok2 = sink.prepare_epoch("ep_pk", 2).unwrap();
     assert_eq!(sink.commit_epoch(&tok2).unwrap().physical_rows_written, 1);
     assert!(srv_a.state.lock().unwrap().hashes.contains_key("items:77"));
+}
+
+#[test]
+fn resp_dos_bounds_client_poison_reconnect_and_redacted_debug() {
+    // 1) Overlong RESP header line (> 64 KiB) rejected cleanly without OOM
+    let mut overlong = vec![b'+'];
+    overlong.resize(70_000, b'A');
+    overlong.extend_from_slice(b"\r\n");
+    let mut cur = BufReader::new(Cursor::new(overlong));
+    assert!(matches!(read_resp_value(&mut cur), Err(deltaring_connector::ConnectorError::Protocol(_))));
+
+    // 2) Huge bulk length followed by immediate EOF fails cleanly without blind 64 MiB alloc
+    let mut eof_bulk = BufReader::new(Cursor::new(b"$67108864\r\n".as_slice()));
+    assert!(read_resp_value(&mut eof_bulk).is_err());
+
+    // 3) Client timeout poisons socket and auto-reconnects cleanly on next command (zero desync!)
+    let mut st = MockRedisState::new();
+    st.delay_next_ping_ms = 250;
+    let srv = MockRedisServer::start(st, None);
+    let cli_cfg = RedisClientConfig {
+        host: "127.0.0.1".into(),
+        port: srv.addr.port(),
+        username: Some("u".into()),
+        password: Some("super_secret_redis_pw".into()),
+        db: 0,
+        cluster_mode: false,
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_millis(80),
+        tls: None,
+    };
+    let dbg = format!("{cli_cfg:?}");
+    assert!(!dbg.contains("super_secret_redis_pw"), "RedisClientConfig Debug must redact password");
+
+    let mut cli = RedisClient::connect(RedisClientConfig { password: None, ..cli_cfg }).unwrap();
+    let timeout_res = cli.exec_str_cmd(&["PING"]);
+    assert!(timeout_res.is_err(), "delayed PING must time out");
+    assert!(cli.is_poisoned(), "client must be poisoned after read timeout");
+    // Subsequent PING with distinct payload transparently reconnects (proves zero stale PONG desync!)
+    assert_eq!(
+        cli.exec_str_cmd(&["PING", "after-reconnect"]).unwrap(),
+        RespValue::BulkString(b"after-reconnect".to_vec())
+    );
+    assert!(!cli.is_poisoned());
+}
+
+#[test]
+fn cluster_xread_slot_grouping_read_split_moved_doctor_session_and_sink_correctness() {
+    use arrow_buffer::ScalarBuffer;
+    use deltaring_connector::{ChangelogBatch, ConnectorError};
+    use deltaring_core::{DeltaBatch, FrameEnvelope};
+
+    // 1) Multi-stream Cluster XREAD groups by hash_slot (zero -CROSSSLOT) + doctor uses RedisSession + non-UTF8 field 0 JSON no leading comma
+    let mut s_same_master = Vec::new();
+    for i in 1..200 {
+        let name = format!("stream_{i}");
+        let sl = hash_slot(name.as_bytes());
+        if sl < 8192 && s_same_master.iter().all(|(_, psl)| *psl != sl) {
+            s_same_master.push((name, sl));
+            if s_same_master.len() == 2 { break; }
+        }
+    }
+    let s_other_master = (1..200).map(|i| format!("stream_{i}")).find(|s| hash_slot(s.as_bytes()) >= 8192).unwrap();
+    let moved_hash_key = (1..200).map(|i| format!("mh:{i}")).find(|k| hash_slot(k.as_bytes()) < 8192).unwrap();
+
+    let mut st_b = MockRedisState::new();
+    st_b.streams.insert(s_other_master.clone(), vec![("1700000000001-0".into(), vec![("id".into(), "7".into())])]);
+    st_b.hashes.insert(moved_hash_key.clone(), BTreeMap::from([("id".into(), "42".into())]));
+    let srv_b = MockRedisServer::start(st_b, None);
+
+    let mut st_a = MockRedisState::new();
+    st_a.reject_crossslot_xread = true;
+    st_a.raw_non_utf8_stream_entry = true;
+    st_a.streams.insert(s_same_master[0].0.clone(), vec![("1700000000001-0".into(), vec![("id".into(), "1".into())])]);
+    st_a.streams.insert(s_same_master[1].0.clone(), vec![("1700000000002-0".into(), vec![("id".into(), "2".into())])]);
+    // Key returned by SCAN on srv_a but -MOVED to srv_b!
+    st_a.hashes.insert(moved_hash_key.clone(), BTreeMap::new());
+    st_a.moved_keys.insert(moved_hash_key.clone(), (hash_slot(moved_hash_key.as_bytes()), "127.0.0.1".into(), srv_b.addr.port()));
+    let srv_a = MockRedisServer::start(st_a, None);
+
+    let slots = vec![
+        (0, 8191, "127.0.0.1".into(), srv_a.addr.port()),
+        (8192, 16383, "127.0.0.1".into(), srv_b.addr.port()),
+    ];
+    srv_a.state.lock().unwrap().cluster_slots = slots.clone();
+    srv_b.state.lock().unwrap().cluster_slots = slots;
+
+    // XREAD across 2 different-slot streams on srv_a must NOT trigger -CROSSSLOT, and _payload JSON has no leading comma
+    let mut cdc_cfg = base_source_cfg(srv_a.addr, RedisSourceMode::StreamCdc);
+    cdc_cfg.cluster_mode = true;
+    cdc_cfg.streams = vec![s_same_master[0].0.clone(), s_same_master[1].0.clone()];
+    let mut cdc = RedisSource::open_cdc_stream(&cdc_cfg, 1, &[], None, Duration::from_millis(100)).unwrap();
+    let mut batches_seen = 0usize;
+    for _ in 0..6 {
+        if let Some(CdcEvent::Data { batch, .. }) = cdc.next_event().unwrap() {
+            batches_seen += 1;
+            let pj = batch.batch.payload.column_by_name("_payload").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+            assert!(!pj.value(0).starts_with("{,"), "leading comma bug when field 0 non-UTF8: {}", pj.value(0));
+        }
+    }
+    assert_eq!(batches_seen, 2, "both different-slot streams read without -CROSSSLOT");
+
+    // Cluster ScanHash read_split transparently follows -MOVED via PreparedClusterBatch (0 DLQ!)
+    let mut sh_cfg = base_source_cfg(srv_a.addr, RedisSourceMode::ScanHash);
+    sh_cfg.cluster_mode = true;
+    sh_cfg.key_pattern = "mh:*".into();
+    sh_cfg.schema = vec![ColumnSpec::new("_key", "string", false), ColumnSpec::new("id", "i64", false)];
+    let mut src = RedisSource::from_config(&sh_cfg, 1).unwrap();
+    let spec = src.table_spec(&TableId::new("redis", "mh")).unwrap();
+    let (split, _) = src.next_split(&spec, None, 10).unwrap().expect("split");
+    let db = src.read_split(&spec, &split).unwrap().next().unwrap().unwrap();
+    assert_eq!(db.dlq_count(), 0, "-MOVED in read_split must redirect instead of DLQ");
+    assert_eq!(db.payload.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 42);
+
+    // Doctor uses RedisSession so XINFO STREAM routes to non-seed master srv_b cleanly
+    let mut doc_cfg = base_source_cfg(srv_a.addr, RedisSourceMode::StreamCdc);
+    doc_cfg.cluster_mode = true;
+    doc_cfg.streams = vec![s_other_master.clone()];
+    let mut doc_checks = Vec::new();
+    let dummy_yaml = format!(
+        "version: 1\nname: d\nread_mode: cdc_only\nwrite_mode: append\nsource:\n  kind: redis\n  host: 127.0.0.1\n  port: {}\n  mode: stream_cdc\n  streams: [\"{}\"]\nsink:\n  kind: redis\n  host: 127.0.0.1\n  port: {}\n  data_type: hash\n  key_template: \"k:{{id}}\"\nstate:\n  checkpoint_dir: \"./tmp_ckpt\"\n",
+        srv_a.addr.port(), s_other_master, srv_a.addr.port()
+    );
+    let dummy_spec = parse_job_yaml_expanded(&dummy_yaml).unwrap();
+    check_redis_source(&dummy_spec, &doc_cfg, &mut doc_checks, &|s| s);
+    assert!(doc_checks.iter().any(|c| c.name == format!("source.redis.stream.{s_other_master}") && c.status == DoctorStatus::Pass));
+
+    // 2) Sink correctness: skip z_weight==0, HDEL null cols on Hash upsert, reject null PK/template, reject OverwriteTable
+    let srv_s = MockRedisServer::start(MockRedisState::new(), None);
+    let sink_cfg = base_sink_cfg(srv_s.addr, RedisSinkDataType::Hash);
+    let tid = TableId::new("redis", "orders");
+    let mut sink = RedisSink::from_config(&sink_cfg, &tid, &["id".into()], 1).unwrap();
+
+    // Reject OverwriteTable explicitly
+    assert!(matches!(
+        sink.begin_epoch("ep_ow", 1, WriteMode::OverwriteTable),
+        Err(ConnectorError::PreflightRejected(_))
+    ));
+
+    // Seed row 1 with note="old", then full-row upsert with note=NULL -> HDEL removes stale "note"
+    let nullable_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("note", DataType::Utf8View, true),
+    ]));
+    let rb1 = RecordBatch::try_new(
+        Arc::clone(&nullable_schema),
+        vec![Arc::new(Int64Array::from(vec![Some(1)])), Arc::new(StringViewArray::from(vec![Some("old")]))],
+    ).unwrap();
+    sink.begin_epoch("ep_h1", 1, WriteMode::Upsert).unwrap();
+    sink.write_op(SinkWriteOp::Upsert { batch: &rb1, changed_cols_mask: None }).unwrap();
+    let t1 = sink.prepare_epoch("ep_h1", 1).unwrap();
+    sink.commit_epoch(&t1).unwrap();
+    assert_eq!(srv_s.state.lock().unwrap().hashes["orders:1"].get("note").map(String::as_str), Some("old"));
+
+    let rb_null_note = RecordBatch::try_new(
+        Arc::clone(&nullable_schema),
+        vec![Arc::new(Int64Array::from(vec![Some(1)])), Arc::new(StringViewArray::from(vec![None::<&str>]))],
+    ).unwrap();
+    sink.begin_epoch("ep_h2", 2, WriteMode::Upsert).unwrap();
+    sink.write_op(SinkWriteOp::Upsert { batch: &rb_null_note, changed_cols_mask: None }).unwrap();
+    let t2 = sink.prepare_epoch("ep_h2", 2).unwrap();
+    sink.commit_epoch(&t2).unwrap();
+    assert!(!srv_s.state.lock().unwrap().hashes["orders:1"].contains_key("note"), "NULL col must emit HDEL");
+
+    // Skip z_weight == 0 in OrderedChangelog
+    let rb_z = RecordBatch::try_new(
+        Arc::clone(&nullable_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![Some(10), Some(11), Some(12)])),
+            Arc::new(StringViewArray::from(vec![Some("a"), Some("zero_skip"), Some("c")])),
+        ],
+    ).unwrap();
+    let db_z = DeltaBatch::try_new(
+        FrameEnvelope::new_data(1, 1, 0, 3, 0, 1, 3),
+        rb_z,
+        None,
+        Some(ScalarBuffer::from(vec![1i32, 0, 1])),
+    ).unwrap();
+    let cb_z = ChangelogBatch::from_deltaring(db_z);
+    sink.begin_epoch("ep_z", 3, WriteMode::Upsert).unwrap();
+    assert_eq!(sink.write_op(SinkWriteOp::OrderedChangelog(&cb_z)).unwrap(), 2);
+    let tz = sink.prepare_epoch("ep_z", 3).unwrap();
+    assert_eq!(sink.commit_epoch(&tz).unwrap().physical_rows_written, 2);
+    assert!(!srv_s.state.lock().unwrap().hashes.contains_key("orders:11"), "z_weight==0 row must be skipped");
+
+    // NULL template/PK cell errors cleanly instead of colliding on "orders:"
+    let rb_null_pk = RecordBatch::try_new(
+        nullable_schema,
+        vec![Arc::new(Int64Array::from(vec![None::<i64>])), Arc::new(StringViewArray::from(vec![Some("x")]))],
+    ).unwrap();
+    sink.begin_epoch("ep_npk", 4, WriteMode::Upsert).unwrap();
+    sink.write_op(SinkWriteOp::Upsert { batch: &rb_null_pk, changed_cols_mask: None }).unwrap();
+    assert!(sink.prepare_epoch("ep_npk", 4).is_err(), "NULL key_template cell must fail");
 }

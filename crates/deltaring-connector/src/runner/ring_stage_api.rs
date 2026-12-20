@@ -64,6 +64,15 @@ pub trait BatchTransformStage: Send {
     /// Aborts a staged ring epoch if sink preparation or `sync_manifest.json` save fails BEFORE commit.
     fn abort_staged_epoch(&mut self, staged: StagedRingEpoch) -> Result<(), ConnectorError>;
 
+    /// Stashes a 2PC Window-2 staged ring epoch whose sink `commit_epoch` failed without crashing,
+    /// so it is published cleanly once `drain_pending_2pc_for_table` completes Window-2.
+    fn stash_pending_w2_epoch(&mut self, _staged: StagedRingEpoch) {}
+
+    /// Publishes any previously stashed 2PC Window-2 staged ring epoch after sink commit succeeds.
+    fn publish_pending_w2_epoch(&mut self) -> Result<(), ConnectorError> {
+        Ok(())
+    }
+
     /// Flushes post-commit side effects (e.g., `<checkpoint_dir>/callout_l0.bin`) strictly AFTER
     /// epoch durability for both stateful AND stateless pipelines.
     fn commit_side_effects(&mut self) -> Result<(), ConnectorError> {

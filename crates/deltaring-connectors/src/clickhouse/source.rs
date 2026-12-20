@@ -5,6 +5,8 @@
 //! `FINAL` collapsing/dedup reads (compatible with C1 `reconcile` against Collapsing & Replacing
 //! MergeTree sinks!), and `read_rows_by_pks` fast point-lookups.
 
+use std::collections::VecDeque;
+
 use arrow_array::{
     Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray,
     StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
@@ -95,13 +97,20 @@ impl ClickHouseSource {
             .map(|c| format!("`{}` = 0", c.replace('`', "``")))
     }
 
-    fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> String {
+    fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> Result<String, ConnectorError> {
+        if pks.is_empty() || pks.len() != vals.len() {
+            return Err(ConnectorError::Protocol(format!(
+                "ClickHouse PK predicate arity mismatch: {} cols vs {} values",
+                pks.len(),
+                vals.len()
+            )));
+        }
         if pks.len() == 1 {
-            format!("`{}` {op} {}", pks[0].replace('`', "``"), vals[0])
+            Ok(format!("`{}` {op} {}", pks[0].replace('`', "``"), vals[0]))
         } else {
             let lhs = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
             let rhs = vals.join(", ");
-            format!("({lhs}) {op} ({rhs})")
+            Ok(format!("({lhs}) {op} ({rhs})"))
         }
     }
 
@@ -154,7 +163,7 @@ impl SourceMetadata for ClickHouseSource {
         let db = self.client.database().to_string();
         let rows = self.client.query_tsv(&format!(
             "SELECT database, name FROM system.tables WHERE database = '{}' AND NOT is_temporary ORDER BY name",
-            db.replace('\'', "\\'")
+            db.replace('\\', "\\\\").replace('\'', "\\'")
         ))?;
         let mut out = Vec::new();
         for r in rows {
@@ -214,7 +223,7 @@ impl SplitEnumerator for ClickHouseSource {
         if let Some(bp) = self.base_where_pred() { preds.push(bp); }
         let low_excl = prev_state.as_ref().map(|s| s.last_pk.clone());
         if let Some(ref low) = low_excl {
-            preds.push(Self::format_pk_cmp(&pks, low, ">"));
+            preds.push(Self::format_pk_cmp(&pks, low, ">")?);
         }
         let where_sql = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
         let limit = target_rows.max(1);
@@ -227,6 +236,13 @@ impl SplitEnumerator for ClickHouseSource {
         let Some(bound_row) = rows.first() else {
             return Ok(None);
         };
+        if bound_row.len() != pk_types.len() {
+            return Err(ConnectorError::Protocol(format!(
+                "ClickHouse boundary query returned {} columns, expected {} PK columns",
+                bound_row.len(),
+                pk_types.len()
+            )));
+        }
         let high_lits: Vec<String> = bound_row
             .iter()
             .zip(&pk_types)
@@ -236,7 +252,7 @@ impl SplitEnumerator for ClickHouseSource {
         // Check if any row exists beyond `high_lits`
         let mut more_preds = Vec::new();
         if let Some(bp) = self.base_where_pred() { more_preds.push(bp); }
-        more_preds.push(Self::format_pk_cmp(&pks, &high_lits, ">"));
+        more_preds.push(Self::format_pk_cmp(&pks, &high_lits, ">")?);
         let more_rows = self.client.query_tsv(&format!(
             "SELECT 1 FROM {from} WHERE {} LIMIT 1",
             more_preds.join(" AND ")
@@ -280,8 +296,8 @@ impl SplitReader for ClickHouseSource {
         let mut preds = Vec::new();
         if let Some(bp) = self.base_where_pred() { preds.push(bp); }
         if !p.full_scan {
-            if let Some(ref low) = p.low_excl { preds.push(Self::format_pk_cmp(pks, low, ">")); }
-            if let Some(ref high) = p.high_incl { preds.push(Self::format_pk_cmp(pks, high, "<=")); }
+            if let Some(ref low) = p.low_excl { preds.push(Self::format_pk_cmp(pks, low, ">")?); }
+            if let Some(ref high) = p.high_incl { preds.push(Self::format_pk_cmp(pks, high, "<=")?); }
         }
         let where_sql = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
         let order_sql = if pks.is_empty() {
@@ -290,18 +306,18 @@ impl SplitReader for ClickHouseSource {
             let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
             format!("ORDER BY {pk_sel}")
         };
-        let sql = format!("SELECT {cols_sql} FROM {from} {where_sql} {order_sql}");
-        let batches = self.client.query_arrow_stream(&sql)?;
-        let mut out = Vec::with_capacity(batches.len());
-        let mut seq = 1u32;
-        for rb in batches {
-            let env = FrameEnvelope::new_data(
-                self.pipeline_id, 1, 0, split.split_id.saturating_add(1), 0, seq, rb.num_rows() as u32,
-            );
-            seq = seq.saturating_add(1);
-            out.push(Ok(DeltaBatch::try_new(env, rb, None, None)?));
-        }
-        Ok(Box::new(out.into_iter()))
+        let base_sql = format!("SELECT {cols_sql} FROM {from} {where_sql} {order_sql}");
+        Ok(Box::new(ChChunkedSplitIter {
+            client: &mut self.client,
+            base_sql,
+            pipeline_id: self.pipeline_id,
+            epoch_id: split.split_id.saturating_add(1),
+            page_rows: self.batch_size.max(1),
+            offset: 0,
+            seq: 1,
+            pending: VecDeque::new(),
+            done: false,
+        }))
     }
 
     fn read_rows_by_pks(
@@ -337,5 +353,134 @@ impl SplitReader for ClickHouseSource {
             out.push(DeltaBatch::try_new(env, rb, None, None)?);
         }
         Ok(Some(out))
+    }
+}
+
+struct ChChunkedSplitIter<'a> {
+    client: &'a mut ClickHouseHttpClient,
+    base_sql: String,
+    pipeline_id: u32,
+    epoch_id: u64,
+    page_rows: usize,
+    offset: usize,
+    seq: u32,
+    pending: VecDeque<RecordBatch>,
+    done: bool,
+}
+
+impl Iterator for ChChunkedSplitIter<'_> {
+    type Item = Result<DeltaBatch, ConnectorError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            if let Some(rb) = self.pending.pop_front() {
+                let env = FrameEnvelope::new_data(
+                    self.pipeline_id, 1, 0, self.epoch_id, 0, self.seq, rb.num_rows() as u32,
+                );
+                self.seq = self.seq.saturating_add(1);
+                return Some(DeltaBatch::try_new(env, rb, None, None).map_err(Into::into));
+            }
+            if self.done { return None; }
+            let page_sql = format!("{} LIMIT {} OFFSET {}", self.base_sql, self.page_rows, self.offset);
+            match self.client.query_arrow_stream(&page_sql) {
+                Ok(batches) => {
+                    let fetched: usize = batches.iter().map(RecordBatch::num_rows).sum();
+                    self.offset = self.offset.saturating_add(fetched);
+                    if fetched < self.page_rows { self.done = true; }
+                    if fetched == 0 { return None; }
+                    self.pending.extend(batches);
+                }
+                Err(e) => { self.done = true; return Some(Err(e.into())); }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clickhouse::ClickHouseClientConfig;
+    use arrow_ipc::writer::StreamWriter;
+    use arrow_schema::{Field, Schema};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    #[test]
+    fn format_pk_cmp_validates_arity() {
+        assert!(ClickHouseSource::format_pk_cmp(&[], &[], ">").is_err());
+        assert!(ClickHouseSource::format_pk_cmp(&["id".into()], &[], ">").is_err());
+        assert!(ClickHouseSource::format_pk_cmp(&["a".into(), "b".into()], &["1".into()], ">").is_err());
+        assert_eq!(ClickHouseSource::format_pk_cmp(&["id".into()], &["42".into()], ">").unwrap(), "`id` > 42");
+    }
+
+    #[test]
+    fn source_escapes_backslash_in_db_and_paginates_large_splits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut queries = Vec::new();
+            let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+            for _ in 0..5 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let clen: usize = hdr.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let q = String::from_utf8_lossy(&raw[end..end + clen]).into_owned();
+                queries.push(q.clone());
+                let body: Vec<u8> = if q.contains("FROM system.tables WHERE database =") && q.contains("NOT is_temporary") {
+                    b"a\\b\tev\n".to_vec()
+                } else if q.contains("FROM system.tables") {
+                    b"MergeTree\tCREATE TABLE t\n".to_vec()
+                } else if q.contains("FROM system.columns") {
+                    b"id\tInt64\t1\t1\n".to_vec()
+                } else {
+                    let vals = if q.contains("OFFSET 0") { vec![1i64, 2] } else { vec![3i64] };
+                    let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vals))]).unwrap();
+                    let mut ipc = Vec::new();
+                    let mut w = StreamWriter::try_new(&mut ipc, schema.as_ref()).unwrap();
+                    w.write(&rb).unwrap();
+                    w.finish().unwrap();
+                    ipc
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+            queries
+        });
+
+        let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], r"a\b'c")).unwrap();
+        let mut src = ClickHouseSource::new(cli, 1).with_batch_size(2);
+        let tbls = src.list_tables(&NamespaceFilter::default()).unwrap();
+        assert_eq!(tbls.len(), 1);
+
+        let spec = TableSpec::new(
+            TableId::new("a\\b", "ev"),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec!["id".into()],
+        );
+        let split = SplitDesc {
+            split_id: 1,
+            payload: serde_json::to_vec(&ChSplitPayload { low_excl: None, high_incl: Some(vec!["3".into()]), full_scan: false }).unwrap(),
+        };
+        let rows: usize = src.read_split(&spec, &split).unwrap().map(|r| r.unwrap().payload.num_rows()).sum();
+        assert_eq!(rows, 3);
+        let qs = h.join().unwrap();
+        assert!(qs[0].contains(r"database = 'a\\b\'c'"), "must escape backslash & quote: {}", qs[0]);
+        assert!(qs[3].contains("LIMIT 2 OFFSET 0"));
+        assert!(qs[4].contains("LIMIT 2 OFFSET 2"));
     }
 }

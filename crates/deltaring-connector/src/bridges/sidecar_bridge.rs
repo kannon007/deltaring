@@ -2,8 +2,13 @@
 //! Binds any external sidecar worker (`stdin`/`stdout` subprocess or duplex byte stream) to all
 //! six unified engine traits with dead-child cleanup and transaction-safe respawn.
 
+use std::collections::{BTreeSet, VecDeque};
+
 use arrow_buffer::ScalarBuffer;
 use deltaring_core::{FrameEnvelope, DeltaBatch};
+
+const MAX_SPLIT_BATCHES: usize = 1024;
+const MAX_SPLIT_CUMULATIVE_BYTES: usize = 256 * 1024 * 1024;
 
 use crate::bridges::ipc_sidecar::{SidecarError, SidecarFrame};
 use crate::bridges::sidecar_rpc::{
@@ -27,8 +32,9 @@ use crate::source_api::{
 pub struct IpcSidecarBridge {
     spawner: SidecarSpawner, active: Option<Box<dyn SidecarTransport>>, sink_kind: &'static str,
     sink_table: TableId, source_caps: SourceCapabilities, sink_caps: SinkCapabilities,
-    in_epoch_write: bool, respawn_count: u64, max_respawns: u64, committed_cdc_cursor: Option<OpaqueCursor>,
-    cdc_stream_positioned: bool, open_cdc_xid: Option<u64>, pending_synthetic_abort: Option<u64>,
+    in_epoch_write: bool, has_spawned: bool, respawn_count: u64, max_respawns: u64,
+    committed_cdc_cursor: Option<OpaqueCursor>, cdc_stream_positioned: bool,
+    open_cdc_xids: BTreeSet<u64>, pending_synthetic_aborts: VecDeque<u64>,
 }
 
 impl IpcSidecarBridge {
@@ -38,9 +44,10 @@ impl IpcSidecarBridge {
     ) -> Self {
         Self {
             spawner, active: None, sink_kind, sink_table, source_caps, sink_caps,
-            in_epoch_write: false, respawn_count: 0, max_respawns: DEFAULT_SIDECAR_MAX_RESPAWNS,
-            committed_cdc_cursor: None, cdc_stream_positioned: false, open_cdc_xid: None,
-            pending_synthetic_abort: None,
+            in_epoch_write: false, has_spawned: false, respawn_count: 0,
+            max_respawns: DEFAULT_SIDECAR_MAX_RESPAWNS, committed_cdc_cursor: None,
+            cdc_stream_positioned: false, open_cdc_xids: BTreeSet::new(),
+            pending_synthetic_aborts: VecDeque::new(),
         }
     }
     pub fn with_max_respawns(mut self, max_respawns: u64) -> Self { self.max_respawns = max_respawns; self }
@@ -66,11 +73,25 @@ impl IpcSidecarBridge {
     fn teardown_active(&mut self) {
         if let Some(mut t) = self.active.take() { t.terminate(); }
         self.cdc_stream_positioned = false;
-        if let Some(xid) = self.open_cdc_xid.take() { self.pending_synthetic_abort = Some(xid); }
+        for xid in std::mem::take(&mut self.open_cdc_xids) {
+            self.pending_synthetic_aborts.push_back(xid);
+        }
     }
 
     fn ensure_transport(&mut self) -> Result<&mut dyn SidecarTransport, ConnectorError> {
-        if self.active.is_none() { self.active = Some((self.spawner)()?); }
+        if self.active.is_none() {
+            if self.has_spawned {
+                if self.respawn_count >= self.max_respawns {
+                    return Err(ConnectorError::Transport(format!(
+                        "sidecar max_respawns ({}) exceeded",
+                        self.max_respawns
+                    )));
+                }
+                self.respawn_count = self.respawn_count.saturating_add(1);
+            }
+            self.active = Some((self.spawner)()?);
+            self.has_spawned = true;
+        }
         Ok(self.active.as_deref_mut().expect("sidecar transport initialized"))
     }
 
@@ -97,50 +118,46 @@ impl IpcSidecarBridge {
         let resp: SidecarControlResp = serde_json::from_slice(&resp_bytes)
             .map_err(|e| Ok(ConnectorError::Protocol(format!("decode SidecarControlResp: {e}"))))?;
         let expected_batches = match &resp {
-            SidecarControlResp::SplitBatches { batch_count } => *batch_count,
+            SidecarControlResp::SplitBatches { batch_count } => {
+                if *batch_count > MAX_SPLIT_BATCHES {
+                    return Err(Ok(ConnectorError::Protocol(format!(
+                        "sidecar SplitBatches batch_count {batch_count} exceeds limit {MAX_SPLIT_BATCHES}"
+                    ))));
+                }
+                *batch_count
+            }
             SidecarControlResp::Cdc(SidecarCdcWire::Data { .. }) => 1,
             _ => 0,
         };
-        let mut batches = Vec::with_capacity(expected_batches);
+        let mut batches = Vec::with_capacity(expected_batches.min(64));
+        let mut cumulative_bytes = 0usize;
         for _ in 0..expected_batches {
-            let Some(bf) = t.read_frame().map_err(Err)? else {
-                return Err(Err(SidecarError::UnexpectedEof));
-            };
+            let Some(bf) = t.read_frame().map_err(Err)? else { return Err(Err(SidecarError::UnexpectedEof)); };
             let SidecarFrame::Batch(qb) = bf else {
                 return Err(Ok(ConnectorError::Protocol("expected trailing SidecarFrame::Batch".into())));
             };
+            cumulative_bytes = cumulative_bytes.saturating_add(qb.payload.get_array_memory_size());
+            if cumulative_bytes > MAX_SPLIT_CUMULATIVE_BYTES {
+                return Err(Ok(ConnectorError::Protocol(format!(
+                    "sidecar SplitBatches cumulative bytes {cumulative_bytes} exceeds limit {MAX_SPLIT_CUMULATIVE_BYTES}"
+                ))));
+            }
             batches.push(qb);
         }
         Ok((resp, batches))
     }
 
     fn rpc(
-        &mut self,
-        req: SidecarControlReq,
-        req_batch: Option<&DeltaBatch>,
-        allow_respawn_retry: bool,
+        &mut self, req: SidecarControlReq, req_batch: Option<&DeltaBatch>, allow_respawn_retry: bool,
     ) -> Result<(SidecarControlResp, Vec<DeltaBatch>), ConnectorError> {
         match self.exchange_once(&req, req_batch) {
-            Ok((SidecarControlResp::Error { message }, _)) => {
-                self.in_epoch_write = false;
-                Err(ConnectorError::Transport(message))
-            }
+            Ok((SidecarControlResp::Error { message }, _)) => { self.in_epoch_write = false; Err(ConnectorError::Transport(message)) }
             Ok(ok) => Ok(ok),
-            Err(Ok(app_err)) => {
-                self.teardown_active();
-                self.in_epoch_write = false;
-                Err(app_err)
-            }
+            Err(Ok(app_err)) => { self.teardown_active(); self.in_epoch_write = false; Err(app_err) }
             Err(Err(io_err)) => {
-                let is_crash = matches!(
-                    io_err,
-                    SidecarError::Io(_) | SidecarError::UnexpectedEof | SidecarError::Timeout(_)
-                );
-                if is_crash {
-                    self.teardown_active();
-                }
+                let is_crash = matches!(io_err, SidecarError::Io(_) | SidecarError::UnexpectedEof | SidecarError::Timeout(_));
+                self.teardown_active();
                 if is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count < self.max_respawns {
-                    self.respawn_count = self.respawn_count.saturating_add(1);
                     match self.exchange_once(&req, req_batch) {
                         Ok((SidecarControlResp::Error { message }, _)) => Err(ConnectorError::Transport(message)),
                         Ok(ok) => Ok(ok),
@@ -151,16 +168,10 @@ impl IpcSidecarBridge {
                         }
                     }
                 } else {
-                    if !is_crash {
-                        self.teardown_active();
-                    }
                     let tripped = is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count >= self.max_respawns;
                     self.in_epoch_write = false;
                     if tripped {
-                        Err(ConnectorError::Transport(format!(
-                            "sidecar max_respawns ({}) exceeded: {io_err}",
-                            self.max_respawns
-                        )))
+                        Err(ConnectorError::Transport(format!("sidecar max_respawns ({}) exceeded: {io_err}", self.max_respawns)))
                     } else {
                         Err(ConnectorError::Transport(format!("sidecar error: {io_err}")))
                     }
@@ -232,7 +243,7 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
     }
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
-        if let Some(aborted_xid) = self.pending_synthetic_abort.take() {
+        if let Some(aborted_xid) = self.pending_synthetic_aborts.pop_front() {
             return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
         }
         let (mut last_err, mut out) = (None, None);
@@ -241,12 +252,19 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
             match self.rpc(SidecarControlReq::NextCdcEvent { after_cursor: seek_cur }, None, false) {
                 Ok(pair) => { out = Some(pair); break; }
                 Err(e) => {
-                    if let Some(aborted_xid) = self.pending_synthetic_abort.take() {
-                        self.respawn_count = self.respawn_count.saturating_add(1);
-                        return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
+                    if !self.pending_synthetic_aborts.is_empty() {
+                        if self.respawn_count >= self.max_respawns {
+                            self.pending_synthetic_aborts.clear();
+                            return Err(ConnectorError::Transport(format!(
+                                "sidecar max_respawns ({}) exceeded during open CDC txn: {e}",
+                                self.max_respawns
+                            )));
+                        }
+                        if let Some(aborted_xid) = self.pending_synthetic_aborts.pop_front() {
+                            return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
+                        }
                     }
                     if attempt == 0 && self.active.is_none() && self.respawn_count < self.max_respawns {
-                        self.respawn_count = self.respawn_count.saturating_add(1);
                         last_err = Some(e);
                         continue;
                     }
@@ -262,7 +280,7 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
         Ok(match ev {
             SidecarCdcWire::None => None,
             SidecarCdcWire::Begin { xid, cursor, ts_ms } => {
-                self.open_cdc_xid = Some(xid);
+                self.open_cdc_xids.insert(xid);
                 Some(CdcEvent::Begin { xid, cursor, commit_ts_ms: ts_ms })
             }
             SidecarCdcWire::Data { xid, table, cursor, row_kinds, changed_cols_mask } => {
@@ -270,43 +288,25 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
                 let mut cb = ChangelogBatch::from_deltaring(qb);
                 if let Some(rk) = row_kinds { cb = cb.with_row_kinds(ScalarBuffer::from(rk)); }
                 if let Some(m) = changed_cols_mask { cb = cb.with_changed_cols(m); }
-                if let Some(tx) = xid {
-                    self.open_cdc_xid = Some(tx);
-                } else {
-                    self.committed_cdc_cursor = Some(cursor.clone());
-                }
+                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::Data { xid, table, cursor, batch: cb })
             }
             SidecarCdcWire::Commit { xid, cursor, ts_ms } => {
-                if self.open_cdc_xid == Some(xid) {
-                    self.open_cdc_xid = None;
-                }
+                self.open_cdc_xids.remove(&xid);
                 self.committed_cdc_cursor = Some(cursor.clone());
                 Some(CdcEvent::Commit { xid, cursor, commit_ts_ms: ts_ms })
             }
             SidecarCdcWire::Abort { xid, cursor } => {
-                if self.open_cdc_xid == Some(xid) {
-                    self.open_cdc_xid = None;
-                }
-                if let Some(c) = cursor {
-                    self.committed_cdc_cursor = Some(c);
-                }
+                self.open_cdc_xids.remove(&xid);
+                if let Some(c) = cursor { self.committed_cdc_cursor = Some(c); }
                 Some(CdcEvent::Abort { xid })
             }
             SidecarCdcWire::Truncate { xid, tables, cursor } => {
-                if let Some(tx) = xid {
-                    self.open_cdc_xid = Some(tx);
-                } else {
-                    self.committed_cdc_cursor = Some(cursor.clone());
-                }
+                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::Truncate { xid, tables, cursor })
             }
             SidecarCdcWire::SchemaChanged { xid, table, spec, cursor } => {
-                if let Some(tx) = xid {
-                    self.open_cdc_xid = Some(tx);
-                } else {
-                    self.committed_cdc_cursor = Some(cursor.clone());
-                }
+                if let Some(tx) = xid { self.open_cdc_xids.insert(tx); } else { self.committed_cdc_cursor = Some(cursor.clone()); }
                 Some(CdcEvent::SchemaChanged { xid, table, new_spec: spec.to_spec(), cursor })
             }
         })

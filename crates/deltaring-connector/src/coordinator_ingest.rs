@@ -14,6 +14,8 @@ use crate::coordinator_spill::{
 use crate::model::{ConnectorError, OpaqueCursor, TableId};
 use crate::source_api::CdcEvent;
 
+const STAGED_OP_STRUCT_OVERHEAD_BYTES: usize = 512;
+
 impl VoqCoordinator {
     fn is_table_eligible(&self, table: &TableId) -> bool {
         self.tables
@@ -30,6 +32,7 @@ impl VoqCoordinator {
         }
         let seq = self.next_ingest_seq;
         self.next_ingest_seq = self.next_ingest_seq.saturating_add(1);
+        self.has_ingested = true;
         self.last_safe_mark = Some((seq, base));
     }
 
@@ -53,58 +56,64 @@ impl VoqCoordinator {
                 return Ok(());
             }
         }
-        match (&slot.state, item) {
-            (TableVoqState::ActiveInMemory, payload) => {
-                if matches!(payload, SlotPayload::Control(TableControlEvent::Truncated { .. })) {
+        let spilling = matches!(
+            slot.state,
+            TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. }
+        ) || (slot.state == TableVoqState::ActiveInMemory && slot.drained_spill_seq < slot.next_spill_seq);
+        if matches!(slot.state, TableVoqState::Quarantined { .. }) {
+            return Ok(());
+        }
+        if !spilling {
+            if matches!(item, SlotPayload::Control(TableControlEvent::Truncated { .. })) {
+                slot.queue.retain(|it| {
+                    matches!(it.payload, SlotPayload::Control(TableControlEvent::SchemaChanged { .. }))
+                });
+                Self::purge_slot_spill(self.store.as_ref(), slot)?;
+            }
+            slot.queue.push_back(QueuedSlotItem { prior_safe: prior, payload: item });
+        } else {
+            match item {
+                SlotPayload::Data(c, cb) => {
+                    spill_voq_item_scratch(
+                        self.store.as_ref(),
+                        slot,
+                        &prior,
+                        &SpilledVoqPayload::Data(c, Box::new(cb)),
+                    )?;
+                }
+                SlotPayload::Control(TableControlEvent::Truncated { cursor: c }) => {
                     slot.queue.retain(|it| {
                         matches!(it.payload, SlotPayload::Control(TableControlEvent::SchemaChanged { .. }))
                     });
-                    Self::purge_slot_spill(self.store.as_ref(), slot)?;
+                    compact_spilled_for_truncate_scratch(self.store.as_ref(), slot)?;
+                    spill_voq_item_scratch(
+                        self.store.as_ref(),
+                        slot,
+                        &prior,
+                        &SpilledVoqPayload::Truncated(c),
+                    )?;
                 }
-                slot.queue.push_back(QueuedSlotItem { prior_safe: prior, payload });
+                SlotPayload::Control(TableControlEvent::SchemaChanged { new_spec, cursor: c }) => {
+                    spill_voq_item_scratch(
+                        self.store.as_ref(),
+                        slot,
+                        &prior,
+                        &SpilledVoqPayload::SchemaChanged(new_spec, c),
+                    )?;
+                }
             }
-            (TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. }, SlotPayload::Data(c, cb)) => {
-                spill_voq_item_scratch(
-                    self.store.as_ref(),
-                    slot,
-                    &prior,
-                    &SpilledVoqPayload::Data(c, Box::new(cb)),
-                )?;
-            }
-            (
-                TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. },
-                SlotPayload::Control(TableControlEvent::Truncated { cursor: c }),
-            ) => {
-                compact_spilled_for_truncate_scratch(self.store.as_ref(), slot)?;
-                spill_voq_item_scratch(
-                    self.store.as_ref(),
-                    slot,
-                    &prior,
-                    &SpilledVoqPayload::Truncated(c),
-                )?;
-            }
-            (
-                TableVoqState::DdlBacklogSpilling | TableVoqState::Backfilling { .. },
-                SlotPayload::Control(TableControlEvent::SchemaChanged { new_spec, cursor: c }),
-            ) => {
-                spill_voq_item_scratch(
-                    self.store.as_ref(),
-                    slot,
-                    &prior,
-                    &SpilledVoqPayload::SchemaChanged(new_spec, c),
-                )?;
-            }
-            (TableVoqState::Quarantined { .. }, _) => {}
         }
-        if matches!(slot.state, TableVoqState::Backfilling { .. })
-            && slot.spilled_bytes > self.max_backfill_spill_bytes
+        if matches!(
+            slot.state,
+            TableVoqState::Backfilling { .. } | TableVoqState::DdlBacklogSpilling
+        ) && slot.spilled_bytes > self.max_backfill_spill_bytes
         {
             slot.queue.clear();
             slot.inflight_prior_safe = None;
             Self::purge_slot_spill(self.store.as_ref(), slot)?;
             slot.state = TableVoqState::Quarantined {
                 reason: format!(
-                    "backfill CDC spill exceeded max_backfill_spill_bytes ({})",
+                    "CDC spill backlog exceeded max_backfill_spill_bytes ({})",
                     self.max_backfill_spill_bytes
                 ),
                 quarantined_at: slot.committed_cursor.clone(),
@@ -177,7 +186,11 @@ impl VoqCoordinator {
             }
             CdcEvent::Data { xid: Some(xid), table, cursor, batch } => {
                 if self.is_table_eligible(&table) {
-                    let approx = batch.batch.payload.get_array_memory_size();
+                    let approx = batch
+                        .batch
+                        .payload
+                        .get_array_memory_size()
+                        .saturating_add(STAGED_OP_STRUCT_OVERHEAD_BYTES);
                     self.stage_txn_op(
                         xid,
                         StagedTxnOp::Data { table, cursor, batch: Box::new(batch) },
@@ -207,7 +220,10 @@ impl VoqCoordinator {
                 let keep: Vec<TableId> =
                     tables.into_iter().filter(|t| self.is_table_eligible(t)).collect();
                 if !keep.is_empty() {
-                    let approx = keep.len() * 64;
+                    let approx = keep
+                        .len()
+                        .saturating_mul(64)
+                        .saturating_add(STAGED_OP_STRUCT_OVERHEAD_BYTES);
                     self.stage_txn_op(xid, StagedTxnOp::Truncate { tables: keep }, approx)?;
                 }
             }
@@ -237,7 +253,11 @@ impl VoqCoordinator {
             }
             CdcEvent::SchemaChanged { xid: Some(xid), table, new_spec, .. } => {
                 if self.is_table_eligible(&table) {
-                    self.stage_txn_op(xid, StagedTxnOp::SchemaChanged { table, new_spec }, 256)?;
+                    self.stage_txn_op(
+                        xid,
+                        StagedTxnOp::SchemaChanged { table, new_spec },
+                        STAGED_OP_STRUCT_OVERHEAD_BYTES,
+                    )?;
                 }
             }
             CdcEvent::SchemaChanged { xid: None, table, new_spec, cursor } => {

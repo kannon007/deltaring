@@ -40,22 +40,25 @@ pub(crate) fn read_lenenc_int(buf: &[u8], off: &mut usize) -> Result<Option<u64>
         0..=250 => Ok(Some(u64::from(first))),
         0xFB => Ok(None),
         0xFC => {
-            if *off + 2 > buf.len() { return Err(MysqlError::Protocol("truncated lenenc u16".into())); }
+            let end = off.checked_add(2).filter(|&e| e <= buf.len())
+                .ok_or_else(|| MysqlError::Protocol("truncated lenenc u16".into()))?;
             let v = u16::from_le_bytes([buf[*off], buf[*off + 1]]);
-            *off += 2;
+            *off = end;
             Ok(Some(u64::from(v)))
         }
         0xFD => {
-            if *off + 3 > buf.len() { return Err(MysqlError::Protocol("truncated lenenc u24".into())); }
+            let end = off.checked_add(3).filter(|&e| e <= buf.len())
+                .ok_or_else(|| MysqlError::Protocol("truncated lenenc u24".into()))?;
             let v = u32::from(buf[*off]) | (u32::from(buf[*off + 1]) << 8) | (u32::from(buf[*off + 2]) << 16);
-            *off += 3;
+            *off = end;
             Ok(Some(u64::from(v)))
         }
         0xFE => {
-            if *off + 8 > buf.len() { return Err(MysqlError::Protocol("truncated lenenc u64".into())); }
+            let end = off.checked_add(8).filter(|&e| e <= buf.len())
+                .ok_or_else(|| MysqlError::Protocol("truncated lenenc u64".into()))?;
             let mut b = [0u8; 8];
-            b.copy_from_slice(&buf[*off..*off + 8]);
-            *off += 8;
+            b.copy_from_slice(&buf[*off..end]);
+            *off = end;
             Ok(Some(u64::from_le_bytes(b)))
         }
         0xFF => Err(MysqlError::Protocol("invalid 0xFF lenenc int".into())),
@@ -101,8 +104,10 @@ pub(crate) fn parse_column_def41(pkt: &[u8]) -> Result<MysqlQueryColumn, MysqlEr
     let name_bytes = read_lenenc_bytes(pkt, &mut off)?.unwrap_or(b"");
     let name = String::from_utf8_lossy(name_bytes).into_owned();
     let _ = read_lenenc_bytes(pkt, &mut off)?;
-    let fixed_len = read_lenenc_int(pkt, &mut off)?.unwrap_or(0) as usize;
-    if fixed_len < 12 || off + fixed_len > pkt.len() {
+    let fixed_len_u64 = read_lenenc_int(pkt, &mut off)?.unwrap_or(0);
+    let fixed_len = usize::try_from(fixed_len_u64)
+        .map_err(|_| MysqlError::Protocol("ColumnDefinition41 fixed_len overflow".into()))?;
+    if fixed_len < 12 || off.checked_add(fixed_len).is_none_or(|end| end > pkt.len()) {
         return Err(MysqlError::Protocol("truncated ColumnDefinition41 fixed fields".into()));
     }
     let col_type = pkt[off + 6];
@@ -133,8 +138,8 @@ pub(crate) fn parse_handshake_v10(init: &[u8]) -> Result<ParsedHandshakeV10, Mys
         .ok_or_else(|| MysqlError::Protocol("unterminated server_version".into()))?
         + 1;
     let server_version = String::from_utf8_lossy(&init[1..ver_nul]).into_owned();
-    let mut off = ver_nul + 1 + 4;
-    if off + 27 > init.len() {
+    let mut off = ver_nul.checked_add(5).ok_or_else(|| MysqlError::Protocol("HandshakeV10 offset overflow".into()))?;
+    if off.checked_add(27).is_none_or(|end| end > init.len()) {
         return Err(MysqlError::Protocol("truncated MySQL HandshakeV10".into()));
     }
     let mut seed = Vec::with_capacity(20);
@@ -148,7 +153,7 @@ pub(crate) fn parse_handshake_v10(init: &[u8]) -> Result<ParsedHandshakeV10, Mys
     off += 13;
     if (server_caps & CAP_SECURE_CONN) != 0 {
         let part2_total = auth_len.saturating_sub(8).max(13);
-        if off + part2_total > init.len() {
+        if off.checked_add(part2_total).is_none_or(|end| end > init.len()) {
             return Err(MysqlError::Protocol("truncated auth_plugin_data_part_2".into()));
         }
         seed.extend_from_slice(&init[off..off + part2_total.min(12)]);
@@ -212,5 +217,13 @@ mod tests {
         assert!(mysql_native_scramble("", &[1u8; 20]).is_empty());
         assert_eq!(mysql_native_scramble("test_cred", &[7u8; 20]).len(), 20);
         assert_eq!(caching_sha2_scramble("test_cred", &[7u8; 20]).len(), 32);
+    }
+
+    #[test]
+    fn column_def41_rejects_u64_max_fixed_len_without_overflow_panic() {
+        let mut pkt = vec![0u8; 6]; // 6 empty lenenc strings
+        pkt.push(0xFE);
+        pkt.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(parse_column_def41(&pkt).is_err());
     }
 }

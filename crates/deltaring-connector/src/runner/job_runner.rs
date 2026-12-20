@@ -23,7 +23,7 @@ use crate::runner::job_stream::run_streaming_job;
 pub(crate) use crate::runner::job_stream_init::{
     allocate_or_load_table_ord, discover_matched_tables, validate_matched_tables,
 };
-use crate::runner::job_stream_ops::table_needs_transform;
+pub(crate) use crate::runner::job_stream_ops::table_needs_transform;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
 use crate::runner::recover::acquire_daemon_lock;
 use crate::runner::retry::{is_transient_error, sleep_interruptible, RetryPolicy};
@@ -169,7 +169,7 @@ impl JobRunner {
             Some(bind) => Some(MetricsHttpServer::start(bind, Arc::clone(&shared_status))?),
             None => None,
         };
-        let mut webhook = WebhookDispatcher::from_config(&spec.observability);
+        let mut webhook = WebhookDispatcher::try_from_config(&spec.observability)?;
         let _ = SyncManifestRetention::sweep_stray_tmp_files(&spec.state.checkpoint_dir);
         let reaper = Arc::new(AsyncCheckpointReaper::spawn());
 

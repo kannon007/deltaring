@@ -227,7 +227,11 @@ pub fn decode_record_batches_v2(
         }
         if read_committed && is_transactional && active_aborted.contains(&producer_id) { continue; }
 
-        out.records.reserve(rec_count as usize);
+        let max_possible = records_payload.len() / 6;
+        if (rec_count as usize) > max_possible {
+            return Err(ConnectorError::Protocol(format!("Kafka RecordBatch claims {rec_count} records in {} bytes", records_payload.len())));
+        }
+        out.records.reserve(max_possible.min(rec_count as usize));
         let mut roff = 0usize;
         for _ in 0..rec_count {
             let rec_len = read_varint_signed(&records_payload, &mut roff)?;
@@ -419,5 +423,17 @@ mod tests {
             raw[last] ^= 0x01;
             assert!(decode_record_batches_v2("orders", 2, &raw, true, &[]).is_err());
         }
+    }
+
+    #[test]
+    fn crafted_huge_rec_count_returns_protocol_error_without_oom_reserve() {
+        let items = vec![(Some(b"k".as_slice()), Some(b"v".as_slice()), 1000)];
+        let mut raw = encode_record_batch_v2(1000, &items, &RecordBatchEncodeMeta::default()).unwrap();
+        // Forge rec_count = i32::MAX at bytes 57..61 and recompute valid CRC32C at 17..21
+        raw[57..61].copy_from_slice(&i32::MAX.to_be_bytes());
+        let crc = crc32c(&raw[21..]);
+        raw[17..21].copy_from_slice(&crc.to_be_bytes());
+        let err = decode_record_batches_v2("orders", 0, &raw, false, &[]).expect_err("forged rec_count rejected");
+        assert!(matches!(err, ConnectorError::Protocol(_)));
     }
 }

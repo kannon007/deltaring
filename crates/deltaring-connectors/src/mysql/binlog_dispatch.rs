@@ -5,6 +5,7 @@ use deltaring_connector::{CdcEvent, TableId};
 use super::binlog::{DecodedBinlogOutcome, MysqlBinlogDecoder};
 use super::binlog_row::decode_rows_event_v2;
 use super::binlog_sql::{classify_binlog_query_sql, BinlogSqlAction};
+use super::binlog_xa::XaStager;
 use super::wire::MysqlError;
 
 impl MysqlBinlogDecoder {
@@ -51,23 +52,29 @@ impl MysqlBinlogDecoder {
                 self.xa.start(xkey, self.epoch_seq, self.last_txn_boundary_cursor.clone());
                 Ok(DecodedBinlogOutcome::None)
             }
-            BinlogSqlAction::XaEnd(xkey) | BinlogSqlAction::XaPrepare(xkey) => {
+            BinlogSqlAction::XaEnd(xkey) => {
+                self.xa.end_or_prepare(&xkey);
+                self.seal_committed_cursor();
+                Ok(DecodedBinlogOutcome::None)
+            }
+            BinlogSqlAction::XaPrepare(xkey) => {
+                self.commit_pending_gtid();
                 self.xa.end_or_prepare(&xkey);
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }
             BinlogSqlAction::XaRollback(xkey) => {
+                self.commit_pending_gtid();
                 self.xa.rollback(&xkey);
-                self.pending_gtid = None;
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }
             BinlogSqlAction::XaCommit(xkey) => {
                 self.commit_pending_gtid();
-                self.xa.end_or_prepare(&xkey);
-                let cur_before = self.cursor.to_opaque();
-                self.xa.commit(&xkey, &mut self.synthetic_xid, cur_before, ts_sec * 1_000, &mut self.ready_queue);
+                let ops = self.xa.take_staged(&xkey);
                 self.seal_committed_cursor();
+                let cur_after = self.cursor.to_opaque();
+                XaStager::emit_committed(ops, &mut self.synthetic_xid, cur_after, ts_sec * 1_000, &mut self.ready_queue);
                 Ok(match self.ready_queue.pop_front() {
                     Some(ev) => DecodedBinlogOutcome::Event(Box::new(ev)),
                     None => DecodedBinlogOutcome::None,
@@ -126,22 +133,36 @@ impl MysqlBinlogDecoder {
         event_type: u8,
         body: &[u8],
     ) -> Result<DecodedBinlogOutcome, MysqlError> {
-        if body.len() < 6 { return Ok(DecodedBinlogOutcome::None); }
+        if body.len() < 8 { return Ok(DecodedBinlogOutcome::None); }
         let mut tid = [0u8; 8];
         tid[..6].copy_from_slice(&body[0..6]);
         let table_id = u64::from_le_bytes(tid);
-        let Some(tmap) = self.table_maps.get(&table_id) else { return Ok(DecodedBinlogOutcome::None); };
+        let stmt_end = (u16::from_le_bytes([body[6], body[7]]) & 0x0001) != 0;
+        let standalone = self.current_xid.is_none() && !self.xa.is_active();
+        let Some(tmap) = self.table_maps.get(&table_id) else {
+            if standalone && stmt_end {
+                self.commit_pending_gtid();
+                self.seal_committed_cursor();
+            }
+            return Ok(DecodedBinlogOutcome::None);
+        };
         let tbl_key = TableId::new(&tmap.database, &tmap.table);
-        let Some(reg) = self.registered_tables.get(&tbl_key) else { return Ok(DecodedBinlogOutcome::None); };
+        let Some(reg) = self.registered_tables.get(&tbl_key) else {
+            if standalone && stmt_end {
+                self.commit_pending_gtid();
+                self.seal_committed_cursor();
+            }
+            return Ok(DecodedBinlogOutcome::None);
+        };
         self.epoch_seq += 1;
         let batch = decode_rows_event_v2(event_type, body, tmap, reg, self.epoch_seq)?;
         let Some(batch) = self.xa.push_data(tbl_key.clone(), batch)? else {
             return Ok(DecodedBinlogOutcome::None);
         };
-        if self.current_xid.is_none() && !self.xa.is_active() {
+        if standalone && stmt_end {
             self.commit_pending_gtid();
+            self.seal_committed_cursor();
         }
-        self.seal_committed_cursor();
         Ok(DecodedBinlogOutcome::Event(Box::new(CdcEvent::Data {
             xid: self.current_xid, table: tbl_key, cursor: self.pending_cursor.to_opaque(), batch,
         })))

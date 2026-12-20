@@ -18,12 +18,10 @@ use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::encode_manifest_list;
 use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
 use crate::lakehouse::iceberg_backend_stage::{
-    put_immutable_files_parallel, MonotonicPkUpdate, PreparedBackendOutcome,
-    StagedIcebergBackendCommit,
+    MonotonicPkUpdate, PreparedBackendOutcome, StagedIcebergBackendCommit,
 };
 use crate::lakehouse::iceberg_meta::{
-    align_batch_to_schema, deterministic_uuid, hash_commit_artifact, prepare_iceberg_commit,
-    unify_arrow_fields,
+    align_batch_to_schema, deterministic_uuid, hash_commit_artifact, unify_arrow_fields,
 };
 use crate::lakehouse::iceberg_model::{
     default_sort_orders, IcebergCommitReceipt, IcebergCommitRequest, IcebergMetadataLogEntry,
@@ -229,47 +227,7 @@ impl SyncIcebergV2Committer {
         }
         let non_empty: Vec<RecordBatch> = batches.iter().filter(|b| b.num_rows() > 0).cloned().collect();
         if !non_empty.is_empty() {
-            let req = IcebergCommitRequest { epoch_id, committed_at_ms, batches: &non_empty };
-            let mut prepared = prepare_iceberg_commit(
-                &self.state.table_name, &self.state.location, self.state.current_version,
-                self.state.current_metadata.as_ref(), &[], &req, self.float_encoding,
-            )?;
-            if let Some(snap) = prepared.metadata.snapshots.last_mut() {
-                snap.summary.insert("operation".into(), "overwrite".into());
-                snap.summary.insert("total-data-files".into(), "1".into());
-                snap.summary.insert("total-delete-files".into(), "0".into());
-                snap.summary.insert("total-records".into(), prepared.receipt.added_records.to_string());
-                snap.summary.insert("total-equality-deletes".into(), "0".into());
-                snap.summary.insert("total-files-size".into(), prepared.receipt.added_file_size_bytes.to_string());
-            }
-            prepared.metadata_json = serde_json::to_vec_pretty(&prepared.metadata)?;
-            let uploads = [
-                (prepared.data_rel_path.as_str(), prepared.parquet_bytes.as_slice()),
-                (prepared.manifest_file_rel_path.as_str(), prepared.manifest_file_avro.as_slice()),
-                (prepared.manifest_list_rel_path.as_str(), prepared.manifest_list_avro.as_slice()),
-            ];
-            put_immutable_files_parallel(self.backend.as_ref(), &uploads)?;
-            let written_rels = vec![
-                prepared.data_rel_path.clone(),
-                prepared.manifest_file_rel_path.clone(),
-                prepared.manifest_list_rel_path.clone(),
-            ];
-            return Ok(PreparedBackendOutcome::Staged(Box::new(StagedIcebergBackendCommit {
-                next_version: prepared.next_version,
-                snapshot_id: prepared.receipt.snapshot_id,
-                sequence_number: prepared.receipt.sequence_number,
-                metadata_rel_path: prepared.metadata_rel_path,
-                metadata_json: prepared.metadata_json,
-                metadata: prepared.metadata,
-                active_manifests: prepared.active_manifests,
-                added_records: prepared.receipt.added_records,
-                added_bytes: prepared.receipt.added_file_size_bytes,
-                first_data_rel: prepared.data_rel_path,
-                manifest_file_rel: prepared.manifest_file_rel_path,
-                manifest_list_rel: prepared.manifest_list_rel_path,
-                written_rels,
-                next_monotonic_pk: MonotonicPkUpdate::Disable,
-            })));
+            return self.prepare_append_or_overwrite_batches(epoch_id, committed_at_ms, &non_empty, true);
         }
 
         let prev = self.state.current_metadata.as_ref();

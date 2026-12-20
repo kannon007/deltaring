@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::{self, JoinHandle};
 
+use deltaring_state::CheckpointFs;
+
 use crate::model::ConnectorError;
 
 const REAPER_QUEUE_CAP: usize = 16;
@@ -107,6 +109,13 @@ fn remove_paths_best_effort(paths: &[PathBuf]) {
     }
 }
 
+fn parse_history_epoch(name: &str) -> Option<u64> {
+    name.strip_prefix("sync_manifest_e")?
+        .strip_suffix(".json")?
+        .parse::<u64>()
+        .ok()
+}
+
 /// Archives prior `sync_manifest.json` snapshots into `<ckpt_dir>/history/sync_manifest_e{ep:08}.json`
 /// and prunes excess historical manifests + stray `*.tmp` files while keeping `retain_checkpoints`.
 pub struct SyncManifestRetention;
@@ -145,24 +154,42 @@ impl SyncManifestRetention {
         let Ok(entries) = fs::read_dir(&hist_dir) else {
             return;
         };
-        let mut files: Vec<PathBuf> = entries
+        let mut files: Vec<(u64, PathBuf)> = entries
             .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| {
-                p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.starts_with("sync_manifest_e") && n.ends_with(".json"))
+            .filter_map(|e| {
+                let p = e.path();
+                let ep = p.file_name().and_then(|s| s.to_str()).and_then(parse_history_epoch)?;
+                Some((ep, p))
             })
             .collect();
-        files.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let keep = retain_checkpoints.saturating_sub(1);
         if files.len() <= keep {
             return;
         }
-        let excess = files.drain(..files.len() - keep).collect::<Vec<_>>();
+        let excess: Vec<PathBuf> = files.drain(..files.len() - keep).map(|(_, p)| p).collect();
         match reaper {
             Some(r) => r.enqueue(excess),
             None => remove_paths_best_effort(&excess),
+        }
+    }
+
+    /// Prunes excess `history/sync_manifest_e*.json` entries through [`CheckpointFs`] (local + mirror).
+    pub fn prune_via_fs(fs_impl: &dyn CheckpointFs, retain_checkpoints: usize) {
+        let Ok(names) = fs_impl.list_dir("history") else {
+            return;
+        };
+        let mut hist: Vec<(u64, String)> = names
+            .into_iter()
+            .filter_map(|n| parse_history_epoch(&n).map(|ep| (ep, n)))
+            .collect();
+        hist.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let keep = retain_checkpoints.saturating_sub(1);
+        if hist.len() <= keep {
+            return;
+        }
+        for (_, name) in hist.drain(..hist.len() - keep) {
+            let _ = fs_impl.remove(&format!("history/{name}"));
         }
     }
 

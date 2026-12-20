@@ -88,6 +88,11 @@ struct MockNatsState {
     published_msg_ids: Vec<String>,
     acks_received: Vec<String>,
     naks_received: Vec<String>,
+    ephemeral_consumers_created: usize,
+    deleted_consumers: Vec<String>,
+    custom_pull_batches: Vec<Vec<(u64, Vec<u8>)>>,
+    fail_first_pub_timeout: bool,
+    pub_reply_inboxes: Vec<String>,
 }
 
 impl MockNatsState {
@@ -377,21 +382,39 @@ fn handle_mock_pub<W: Write>(
         return;
     }
 
+    if let Some(rest) = subj.strip_prefix("$JS.API.CONSUMER.DELETE.") {
+        if let Some((stream, cname)) = rest.split_once('.') {
+            let mut g = state.lock().unwrap();
+            g.consumers.remove(&(stream.to_string(), cname.to_string()));
+            g.deleted_consumers.push(cname.to_string());
+        }
+        send_msg(io, rep_subj, sid, None, br#"{"success":true}"#);
+        return;
+    }
+
     if let Some(rest) = subj.strip_prefix("$JS.API.CONSUMER.CREATE.") {
-        let Some((stream, durable)) = rest.split_once('.') else { return };
         let req: serde_json::Value = serde_json::from_slice(payload).unwrap_or_default();
         let opt_start = req.pointer("/config/opt_start_seq").and_then(|v| v.as_u64()).unwrap_or(0);
         let filter = req.pointer("/config/filter_subject").and_then(|v| v.as_str()).unwrap_or(">").to_string();
+        let ack_policy = req.pointer("/config/ack_policy").and_then(|v| v.as_str()).unwrap_or("explicit").to_string();
         let mut g = state.lock().unwrap();
+        let (stream, cname, durable) = match rest.split_once('.') {
+            Some((s, d)) => (s.to_string(), d.to_string(), d.to_string()),
+            None => {
+                g.ephemeral_consumers_created += 1;
+                let en = format!("ephem_{}", g.ephemeral_consumers_created);
+                (rest.to_string(), en, String::new())
+            }
+        };
         let start = opt_start.max(1);
-        g.consumers.insert((stream.to_string(), durable.to_string()), MockConsumer {
-            stream: stream.to_string(), durable: durable.to_string(), ack_policy: "explicit".into(),
+        g.consumers.insert((stream.clone(), cname.clone()), MockConsumer {
+            stream: stream.clone(), durable: durable.clone(), ack_policy: ack_policy.clone(),
             deliver_subject: None, filter_subject: filter.clone(), opt_start_seq: opt_start,
             next_seq: start, ack_floor: start.saturating_sub(1),
         });
         let body = serde_json::json!({
-            "stream_name": stream, "name": durable,
-            "config": { "durable_name": durable, "ack_policy": "explicit", "filter_subject": filter },
+            "stream_name": stream, "name": cname,
+            "config": { "durable_name": durable, "ack_policy": ack_policy, "filter_subject": filter },
             "delivered": { "stream_seq": 0 }, "ack_floor": { "stream_seq": 0 }, "num_pending": 0
         });
         send_msg(io, rep_subj, sid, None, body.to_string().as_bytes());
@@ -403,6 +426,23 @@ fn handle_mock_pub<W: Write>(
         let req: serde_json::Value = serde_json::from_slice(payload).unwrap_or_default();
         let batch = req.get("batch").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
         let no_wait = req.get("no_wait").and_then(|v| v.as_bool()).unwrap_or(false);
+        let custom_opt = {
+            let mut g = state.lock().unwrap();
+            if !g.custom_pull_batches.is_empty() { Some(g.custom_pull_batches.remove(0)) } else { None }
+        };
+        if let Some(custom_items) = custom_opt {
+            let n = custom_items.len();
+            for (seq, pl) in custom_items {
+                let ts_ns = 1_700_000_000_000_000_000i64 + (seq as i64) * 1_000_000_000;
+                let ack_rep = format!("$JS.ACK.{stream}.{durable}.1.{seq}.{seq}.{ts_ns}.0");
+                send_msg(io, rep_subj, sid, Some(&ack_rep), &pl);
+            }
+            if n < batch {
+                if no_wait { send_status_hmsg(io, rep_subj, sid, 404, "No Messages"); }
+                else { send_status_hmsg(io, rep_subj, sid, 408, "Request Timeout"); }
+            }
+            return;
+        }
         let to_send: Vec<(StoredMsg, u64)> = {
             let mut g = state.lock().unwrap();
             let msgs_clone = g.streams.get(stream).map(|(_, m, _)| m.clone()).unwrap_or_default();
@@ -433,6 +473,11 @@ fn handle_mock_pub<W: Write>(
 
     // Stream publish -> JetStream PubAck with Nats-Msg-Id dedup
     let mut g = state.lock().unwrap();
+    g.pub_reply_inboxes.push(rep_subj.to_string());
+    if g.fail_first_pub_timeout {
+        g.fail_first_pub_timeout = false;
+        return; // simulate lost PubAck -> client timeout
+    }
     if let Some(mid) = msg_id { g.published_msg_ids.push(mid.to_string()); }
     let matched_stream = g.streams.iter().find_map(|(name, (subjs, _, _))| {
         subjs.iter().any(|pat| pat == subj || pat == ">" || pat.strip_suffix(".>").is_some_and(|p| subj.starts_with(p)))
@@ -760,10 +805,17 @@ fn source_snapshot_incremental_pull_dlq_isolation_and_ack() {
     let b2: Vec<DeltaBatch> = src.read_split(&spec, &sp2).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(b2[0].num_rows(), 2);
     assert_eq!(b2[0].dlq_count(), 0);
-    assert!(
-        wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 5),
-        "expected 5 +ACKs received"
-    );
+    // SplitReader uses ephemeral ack_policy="none" consumers (zero premature +ACK before sink commit!)
+    // and re-reading sp1 replays the exact same 3 rows without data loss!
+    let b1_replay: Vec<DeltaBatch> = src.read_split(&spec, &sp1).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(b1_replay[0].num_rows(), 3);
+    assert_eq!(b1_replay[0].dlq_count(), 1);
+    {
+        let g = srv.state.lock().unwrap();
+        assert_eq!(g.acks_received.len(), 0, "SplitReader must NEVER prematurely +ACK durable consumer");
+        assert_eq!(g.ephemeral_consumers_created, 3);
+        assert_eq!(g.deleted_consumers.len(), 3);
+    }
 
     // Incremental pull: seed seq 6, 7 and resume strictly after seq 5
     let hw_prev = NatsJetStreamCursor::new("ORDERS", 5).to_opaque().unwrap();
@@ -971,8 +1023,114 @@ fn e2e_nats_source_to_nats_sink_iron_ledger_and_dlq_conservation() {
     assert_eq!(report.iron_ledger.source_rows, 4);
     assert_eq!(report.iron_ledger.sink_committed_rows, 3);
     assert_eq!(report.iron_ledger.aux_dlq_rows, 1);
-    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 4));
     let g = srv.state.lock().unwrap();
+    assert_eq!(g.acks_received.len(), 0, "snapshot SplitReader uses ephemeral ack_policy=none");
     assert_eq!(g.streams["DST_ORDERS"].1.len(), 3);
     assert_eq!(g.streams["DST_ORDERS"].1[0].subject, "dst.orders.v1");
+}
+
+#[test]
+fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_hardening() {
+    // 1) CDC out-of-order redelivery: resume_seq=50, JetStream delivers [53, 54] before unacked [51, 52]
+    let mut st = MockNatsState::new_js();
+    st.add_stream("OOO", &["ooo.>"]);
+    st.custom_pull_batches = vec![
+        vec![
+            (53, br#"{"id":53,"item":"m53"}"#.to_vec()),
+            (54, br#"{"id":54,"item":"m54"}"#.to_vec()),
+        ],
+        vec![
+            (51, br#"{"id":51,"item":"m51"}"#.to_vec()),
+            (52, br#"{"id":52,"item":"m52"}"#.to_vec()),
+        ],
+    ];
+    let srv = MockNatsServer::start(st, None);
+    let resume_cur = NatsJetStreamCursor::new("OOO", 50).to_opaque().unwrap();
+    let cfg = src_cfg(&srv.addr, "OOO", "ooo.v1", "cdc_ooo");
+    let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], Some(&resume_cur), Duration::from_millis(50)).unwrap();
+
+    // First batch: [53, 54] -> committed_watermark stays 50, cursor=50, 53&54 get ACKed on ack_cursor
+    assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+    let _ = cdc.next_event().unwrap();
+    let cur1 = match cdc.next_event().unwrap() {
+        Some(CdcEvent::Commit { cursor, .. }) => cursor,
+        other => panic!("expected Commit, got {other:?}"),
+    };
+    assert_eq!(cur1.to_u64(), Some(50), "contiguous watermark must NOT leap over unacked gap 51..52");
+    cdc.ack_cursor(&cur1).unwrap();
+    assert_eq!(cdc.acked_seq(), 50);
+    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 2));
+
+    // Second batch: redelivered [51, 52] MUST be emitted (never dropped+ACKed!), advancing watermark to 54
+    assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+    match cdc.next_event().unwrap() {
+        Some(CdcEvent::Data { batch, .. }) => {
+            assert_eq!(batch.batch.num_rows(), 2);
+            let ids = batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            assert_eq!((ids.value(0), ids.value(1)), (51, 52));
+        }
+        other => panic!("expected Data for redelivered 51..52, got {other:?}"),
+    }
+    let cur2 = match cdc.next_event().unwrap() {
+        Some(CdcEvent::Commit { cursor, .. }) => cursor,
+        other => panic!("expected Commit, got {other:?}"),
+    };
+    assert_eq!(cur2.to_u64(), Some(54), "closing gap 51..52 advances contiguous watermark to 54");
+    cdc.ack_cursor(&cur2).unwrap();
+    assert_eq!(cdc.acked_seq(), 54);
+    assert!(wait_until(Duration::from_secs(2), || srv.state.lock().unwrap().acks_received.len() == 4));
+
+    // 2) Sink Iron Ledger logical rows for ArrowIpcCodec + empty-chunk token verify + fresh inbox retry + max_payload + redacted Debug
+    let mut sst = MockNatsState::new_js();
+    sst.add_stream("IPC_S", &["ipc.>"]);
+    sst.fail_first_pub_timeout = true;
+    let ssrv = MockNatsServer::start(sst, None);
+
+    let mut ipc_cfg = sink_cfg(&ssrv.addr, Some("IPC_S"), "ipc.v1");
+    ipc_cfg.io_timeout_ms = 120;
+    ipc_cfg.format = StreamFormatConfig::ArrowIpc { columns: order_columns() };
+    let tid = TableId::new("nats", "ipc.v1");
+    let mut sink = NatsJetStreamSink::from_config(&ipc_cfg, &tid, &["id".into()], 1).unwrap();
+
+    // Empty prepared_chunks still verifies PreparedToken
+    sink.begin_epoch("ep_empty", 1, WriteMode::Append).unwrap();
+    let _empty_tok = sink.prepare_epoch("ep_empty", 1).unwrap();
+    let bad_tok = deltaring_connector::PreparedToken(b"wrong_token:999".to_vec());
+    assert!(sink.commit_epoch(&bad_tok).is_err(), "mismatched token must fail even on empty chunks");
+
+    // 5-row ArrowIpc batch encodes as 1 NATS msg; timeout retry allocates fresh reply_inbox; receipt reports 5 logical rows!
+    let b5 = order_batch(&[1, 2, 3, 4, 5], &["a", "b", "c", "d", "e"]);
+    sink.begin_epoch("ep_ipc", 2, WriteMode::Append).unwrap();
+    assert_eq!(sink.write_op(SinkWriteOp::Append(&b5)).unwrap(), 5);
+    let tok5 = sink.prepare_epoch("ep_ipc", 2).unwrap();
+    assert!(sink.commit_epoch(&tok5).is_err(), "first attempt times out");
+    let rep = sink.commit_epoch(&tok5).expect("retry with fresh inbox succeeds");
+    assert_eq!(rep.physical_rows_written, 5, "Iron Ledger must count 5 logical rows, not 1 IPC frame");
+    {
+        let g = ssrv.state.lock().unwrap();
+        assert_eq!(g.pub_reply_inboxes.len(), 2);
+        assert_ne!(g.pub_reply_inboxes[0], g.pub_reply_inboxes[1], "retry must regenerate fresh reply_inbox");
+    }
+
+    // max_payload check (> 1 MiB mock max_payload fails cleanly in prepare_epoch)
+    let huge = "x".repeat(1_200_000);
+    let big_b = order_batch(&[1], &[&huge]);
+    sink.begin_epoch("ep_big", 3, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&big_b)).unwrap();
+    assert!(sink.prepare_epoch("ep_big", 3).is_err(), "payload > max_payload must be rejected");
+
+    // Redacted Debug on NatsConnectOptions
+    let opts = NatsConnectOptions {
+        servers: vec![ssrv.addr.clone()],
+        auth_mode: NatsAuthMode::UserPass,
+        user: Some("u1".into()),
+        password: Some("super_secret_nats_pw".into()),
+        token: Some("super_secret_nats_tok".into()),
+        connect_timeout: Duration::from_secs(1),
+        io_timeout: Duration::from_secs(1),
+        tls: None,
+        client_name: "dbg".into(),
+    };
+    let dbg = format!("{opts:?}");
+    assert!(!dbg.contains("super_secret_nats_pw") && !dbg.contains("super_secret_nats_tok"));
 }

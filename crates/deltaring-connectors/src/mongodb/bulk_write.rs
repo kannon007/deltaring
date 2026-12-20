@@ -4,6 +4,7 @@ use arrow_array::{
     Array, BooleanArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
     Int8Array, RecordBatch, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
+use arrow_buffer::BooleanBuffer;
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::Field;
 use deltaring_connector::{extract_logical_type, ConnectorError, LogicalType, OVERFLOW_JSON_COLUMN};
@@ -25,6 +26,17 @@ pub enum MongoBulkOp {
         unset_fields: Vec<String>,
     },
     DeleteOne { id: String },
+}
+
+fn float_to_extjson(v: f64) -> Value {
+    if let Some(n) = Number::from_f64(v) {
+        Value::Number(n)
+    } else {
+        let tag = if v.is_nan() { "NaN" } else if v.is_sign_positive() { "Infinity" } else { "-Infinity" };
+        let mut m = Map::with_capacity(1);
+        m.insert("$numberDouble".into(), Value::String(tag.into()));
+        Value::Object(m)
+    }
 }
 
 fn cell_to_json_value(
@@ -64,14 +76,10 @@ fn cell_to_json_value(
         return Ok(Value::Number(a.value(row).into()));
     }
     if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
-        return Number::from_f64(f64::from(a.value(row)))
-            .map(Value::Number)
-            .ok_or_else(|| ConnectorError::InvalidInput("MongoDB rejects non-finite Float32".into()));
+        return Ok(float_to_extjson(f64::from(a.value(row))));
     }
     if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
-        return Number::from_f64(a.value(row))
-            .map(Value::Number)
-            .ok_or_else(|| ConnectorError::InvalidInput("MongoDB rejects non-finite Float64".into()));
+        return Ok(float_to_extjson(a.value(row)));
     }
     let s = fmt.value(row).try_to_string().map_err(|e| ConnectorError::Protocol(e.to_string()))?;
     if extract_logical_type(field) == Some(LogicalType::Json) {
@@ -98,6 +106,16 @@ pub fn batch_to_mongo_bulk_ops_multi(
     pk_columns: &[String],
     is_delete: bool,
     changed_cols_mask: Option<&[bool]>,
+) -> Result<Vec<MongoBulkOp>, ConnectorError> {
+    batch_to_mongo_bulk_ops_filtered(batch, pk_columns, is_delete, changed_cols_mask, None)
+}
+
+pub(crate) fn batch_to_mongo_bulk_ops_filtered(
+    batch: &RecordBatch,
+    pk_columns: &[String],
+    is_delete: bool,
+    changed_cols_mask: Option<&[bool]>,
+    dlq_mask: Option<&BooleanBuffer>,
 ) -> Result<Vec<MongoBulkOp>, ConnectorError> {
     let schema = batch.schema();
     let effective_pks: Vec<String> = if !pk_columns.is_empty() {
@@ -130,6 +148,9 @@ pub fn batch_to_mongo_bulk_ops_multi(
     let mut ops = Vec::with_capacity(batch.num_rows());
 
     for r in 0..batch.num_rows() {
+        if dlq_mask.is_some_and(|m| m.value(r)) {
+            continue;
+        }
         let (canonical_id, id_val) = if native_id_pk {
             let idx = pk_indices[0];
             if batch.column(idx).is_null(r) {
@@ -254,4 +275,40 @@ pub fn batch_to_mongo_bulk_ops_multi(
         }
     }
     Ok(ops)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::StringViewArray;
+    use arrow_schema::{DataType, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn non_finite_floats_encode_cleanly_as_extjson_and_dlq_mask_skips_dirty_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, true),
+            Field::new("f32", DataType::Float32, true),
+            Field::new("f64", DataType::Float64, true),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(vec![Some("1"), Some("2"), None])),
+                Arc::new(Float32Array::from(vec![Some(f32::NAN), Some(f32::NEG_INFINITY), Some(1.0)])),
+                Arc::new(Float64Array::from(vec![Some(f64::INFINITY), Some(2.5), Some(3.0)])),
+            ],
+        )
+        .unwrap();
+        // Row 2 has NULL _id but is masked in dlq_mask -> cleanly skipped; rows 0 & 1 emit ExtJSON $numberDouble!
+        let mask = BooleanBuffer::from(vec![false, false, true]);
+        let ops = batch_to_mongo_bulk_ops_filtered(&rb, &["_id".into()], false, None, Some(&mask)).unwrap();
+        assert_eq!(ops.len(), 2);
+        let MongoBulkOp::ReplaceOne { doc: d0, .. } = &ops[0] else { panic!("expected ReplaceOne") };
+        assert_eq!(d0["f32"], serde_json::json!({"$numberDouble": "NaN"}));
+        assert_eq!(d0["f64"], serde_json::json!({"$numberDouble": "Infinity"}));
+        let MongoBulkOp::ReplaceOne { doc: d1, .. } = &ops[1] else { panic!("expected ReplaceOne") };
+        assert_eq!(d1["f32"], serde_json::json!({"$numberDouble": "-Infinity"}));
+        assert_eq!(d1["f64"], serde_json::json!(2.5));
+    }
 }

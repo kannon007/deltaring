@@ -1,8 +1,9 @@
 //! Pure Safe Rust MySQL 8.0 Transactional Table Sink (`MysqlTransactionalSink`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, DropColumnPolicy, PreparedToken,
     SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
@@ -13,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::sink_sql::{
     render_mysql_alter_table_sql, render_mysql_create_table_sql, render_mysql_delete_by_key_chunks,
     render_mysql_insert_or_upsert_chunks, validate_mysql_txn_label, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
+    MYSQL_COLLATION_META_KEY,
 };
 use super::source::{escape_mysql_str, quote_mysql_ident, MysqlSqlExecutor};
 use super::wire::MysqlError;
@@ -38,6 +40,20 @@ pub struct MysqlTransactionalSink<E: MysqlSqlExecutor> {
     commit_mode: MysqlCommitMode, drop_policy: DropColumnPolicy, chunk_rows: usize, max_chunk_bytes: usize,
     target_schema: Option<SchemaRef>, ledger_ensured: bool, tx_state: ActiveMysqlTx,
     active_label: String, skip_duplicate_epoch: bool, epoch_rows: u64, last_delivered_label: Option<String>,
+}
+
+fn attach_collations(schema: SchemaRef, collations: &HashMap<String, String>) -> SchemaRef {
+    if collations.is_empty() { return schema; }
+    let fields: Vec<Field> = schema.fields().iter().map(|f| {
+        if let Some(coll) = collations.get(&f.name().to_ascii_lowercase()) {
+            let mut m = f.metadata().clone();
+            m.insert(MYSQL_COLLATION_META_KEY.to_string(), coll.clone());
+            Field::new(f.name(), f.data_type().clone(), f.is_nullable()).with_metadata(m)
+        } else {
+            f.as_ref().clone()
+        }
+    }).collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
@@ -162,11 +178,15 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
 
     fn refresh_live_schema_if_needed(&mut self) -> Result<(), ConnectorError> {
         if self.target_schema.is_none() {
-            if let Some(disc) = self.exec.inspect_mysql_table(&self.table_id.namespace, &self.table_id.name).map_err(my_err)? {
+            if let Some((disc, colls)) = self
+                .exec
+                .inspect_mysql_table_with_collations(&self.table_id.namespace, &self.table_id.name)
+                .map_err(my_err)?
+            {
                 if self.pk_columns.is_empty() && !disc.pk_columns.is_empty() {
                     self.pk_columns.clone_from(&disc.pk_columns);
                 }
-                self.target_schema = Some(disc.to_sink_arrow_schema());
+                self.target_schema = Some(attach_collations(disc.to_sink_arrow_schema(), &colls));
             }
         }
         Ok(())
@@ -202,15 +222,17 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     }
 
     fn write_op_inner(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
+        let use_alias = self.exec.supports_insert_row_alias();
+        let tschema = self.target_schema.as_deref();
         let (stmts, count) = match op {
             SinkWriteOp::Append(b) => render_mysql_insert_or_upsert_chunks(
-                &self.table_id.namespace, &self.table_id.name, b, &self.pk_columns, false, None, self.chunk_rows, self.max_chunk_bytes,
+                &self.table_id.namespace, &self.table_id.name, b, &self.pk_columns, false, None, self.chunk_rows, self.max_chunk_bytes, use_alias, tschema,
             ).map_err(my_err)?,
             SinkWriteOp::Upsert { batch, changed_cols_mask } => render_mysql_insert_or_upsert_chunks(
-                &self.table_id.namespace, &self.table_id.name, batch, &self.pk_columns, true, changed_cols_mask, self.chunk_rows, self.max_chunk_bytes,
+                &self.table_id.namespace, &self.table_id.name, batch, &self.pk_columns, true, changed_cols_mask, self.chunk_rows, self.max_chunk_bytes, use_alias, tschema,
             ).map_err(my_err)?,
             SinkWriteOp::DeleteByKey(keys) => render_mysql_delete_by_key_chunks(
-                &self.table_id.namespace, &self.table_id.name, keys, &self.pk_columns, self.chunk_rows, self.max_chunk_bytes,
+                &self.table_id.namespace, &self.table_id.name, keys, &self.pk_columns, self.chunk_rows, self.max_chunk_bytes, tschema,
             ).map_err(my_err)?,
             _ => return Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for MySQL".into())),
         };
@@ -222,8 +244,8 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
 impl<E: MysqlSqlExecutor> SinkSchemaAdmin for MysqlTransactionalSink<E> {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
     fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
-        let Some(disc) = self.exec.inspect_mysql_table(&table.namespace, &table.name).map_err(my_err)? else { return Ok(None); };
-        let schema = disc.to_sink_arrow_schema();
+        let Some((disc, colls)) = self.exec.inspect_mysql_table_with_collations(&table.namespace, &table.name).map_err(my_err)? else { return Ok(None); };
+        let schema = attach_collations(disc.to_sink_arrow_schema(), &colls);
         if table == &self.table_id {
             if self.pk_columns.is_empty() && !disc.pk_columns.is_empty() { self.pk_columns.clone_from(&disc.pk_columns); }
             self.target_schema = Some(Arc::clone(&schema));

@@ -7,10 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::hash_map::RandomState;
 use std::env;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::hash::{BuildHasher, Hasher};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -192,20 +194,44 @@ fn prepare_client_cert_key(
             })?;
             combined.extend_from_slice(&key_bytes);
 
-            let seq = TEMP_PEM_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = env::temp_dir().join(format!(
-                "deltaring-mongo-mtls-{}-{seq}.pem",
-                std::process::id()
-            ));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
+            let mut open_result = None;
+            let mut last_err = None;
+            for _ in 0..16 {
+                let seq = TEMP_PEM_SEQ.fetch_add(1, Ordering::Relaxed);
+                let n0 = RandomState::new().build_hasher().finish();
+                let n1 = RandomState::new().build_hasher().finish();
+                let candidate = env::temp_dir().join(format!(
+                    "deltaring-mongo-mtls-{}-{seq}-{n0:016x}{n1:016x}.pem",
+                    std::process::id()
+                ));
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => {
+                        open_result = Some((candidate, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                        last_err = Some(e);
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(ConnectorError::Transport(format!(
+                            "failed to create ephemeral mTLS PEM: {e}"
+                        )));
+                    }
+                }
             }
-            let mut f = opts.open(&tmp_path).map_err(|e| {
-                ConnectorError::Transport(format!("failed to create ephemeral mTLS PEM: {e}"))
+            let (tmp_path, mut f) = open_result.ok_or_else(|| {
+                ConnectorError::Transport(format!(
+                    "failed to allocate unique ephemeral mTLS PEM: {}",
+                    last_err.map_or_else(|| "collision".into(), |e| e.to_string())
+                ))
             })?;
             f.write_all(&combined).map_err(|e| {
                 let _ = fs::remove_file(&tmp_path);
@@ -442,6 +468,16 @@ mod tests {
             assert!(matches!(tls_mtls, Some(Tls::Enabled(_))));
             let p = guard.path().expect("combined temp pem").to_path_buf();
             assert!(p.is_file());
+            let (_, guard2) = resolve_mongo_tls(&SidecarTlsEnv {
+                mode: Some("verify_full".into()),
+                client_cert_path: Some(cert_p.clone()),
+                client_key_path: Some(key_p.clone()),
+                ..Default::default()
+            })
+            .unwrap();
+            let p2 = guard2.path().expect("second combined temp pem").to_path_buf();
+            assert_ne!(p, p2, "ephemeral mTLS PEM paths must use unique nonces");
+            assert!(p.file_name().unwrap().to_string_lossy().len() > 50, "must embed random nonce");
             p
         };
         assert!(!combined_path.exists(), "TempPemGuard must remove combined PEM on drop");

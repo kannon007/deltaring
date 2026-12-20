@@ -1151,3 +1151,91 @@ fn basic_auth_base64_scrubbed_and_retry_exhaustion_is_transient() {
     assert!(matches!(err503, ConnectorError::Transport(_)));
     assert!(is_transient_error(&err503), "exhausted 503 must classify as transient");
 }
+
+
+#[test]
+fn p1_http_sink_partial_chunk_retry_skips_delivered_chunks_and_rejects_overwrite_and_zero_weight() {
+    // 1. Partial-chunk retry (both sequential & parallel) skips already-2xx chunks!
+    let seen_chunks = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sc = Arc::clone(&seen_chunks);
+    let fail_chunk1_once = Arc::new(AtomicBool::new(true));
+    let fc1 = Arc::clone(&fail_chunk1_once);
+    let srv = MockHttpServer::start(move |req| {
+        let key = req.headers.get("idempotency-key").cloned().unwrap_or_default();
+        sc.lock().unwrap().push(key.clone());
+        if key.ends_with(":1") && fc1.swap(false, Ordering::SeqCst) {
+            return MockResp::status(503, "transient chunk 1 fail").with_header("Retry-After", "0");
+        }
+        MockResp::ok("ok")
+    });
+
+    let tbl = TableId::new("public", "events");
+    let batch = sample_batch(&[1, 2, 3], &[Some("a"), Some("b"), Some("c")], &[1.0, 2.0, 3.0]);
+    for workers in [1usize, 2usize] {
+        seen_chunks.lock().unwrap().clear();
+        fail_chunk1_once.store(true, Ordering::SeqCst);
+        let mut cfg = base_http_cfg(srv.url("/ingest"));
+        cfg.max_batch_rows = 1;
+        cfg.parallel_workers = workers;
+        cfg.max_retries = 0; // force commit_epoch to return Err on chunk 1 so we exercise retry!
+        let mut sink = HttpBulkSink::from_config(&cfg, &tbl, &[], 1).unwrap();
+        let lbl = format!("ep_w{workers}");
+        sink.begin_epoch(&lbl, 1, WriteMode::Append).unwrap();
+        sink.write_op(SinkWriteOp::Append(&batch)).unwrap();
+        let tok = sink.prepare_epoch(&lbl, 1).unwrap();
+        assert!(sink.commit_epoch(&tok).is_err(), "first commit fails on chunk 1");
+        let rec = sink.commit_epoch(&tok).unwrap();
+        assert_eq!(rec.physical_rows_written, 3);
+        let log = seen_chunks.lock().unwrap().clone();
+        assert_eq!(
+            log.iter().filter(|k| k.ends_with(":0")).count(),
+            1,
+            "chunk 0 already succeeded and must NOT be re-sent on retry (workers={workers}): {log:?}"
+        );
+        assert_eq!(
+            log.iter().filter(|k| k.ends_with(":2")).count(),
+            1,
+            "chunk 2 must be sent exactly once (workers={workers}): {log:?}"
+        );
+    }
+
+    // 2. WriteMode::OverwriteTable is explicitly rejected
+    let cfg_ow = base_http_cfg(srv.url("/ingest"));
+    let mut sink_ow = HttpBulkSink::from_config(&cfg_ow, &tbl, &[], 1).unwrap();
+    assert!(sink_ow.begin_epoch("e_ow", 1, WriteMode::OverwriteTable).is_err());
+
+    // 3. OrderedChangelog __op arm skips rows with z_weight == 0
+    let rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new(ORDERED_OP_COLUMN, DataType::UInt8, false),
+        ])),
+        vec![
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+            Arc::new(UInt8Array::from(vec![0u8, 1u8, 0u8])),
+        ],
+    )
+    .unwrap();
+    let zw = ScalarBuffer::from(vec![1i32, 0, -1]);
+    let db = DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, 3), rb, None, Some(zw)).unwrap();
+    let cb = ChangelogBatch::from_deltaring(db);
+    let mut enc = HttpChunkEncoder::new(HttpSinkBodyFormat::CdcJson, "public.t", 10, 4096, None);
+    enc.encode_ordered_changelog(&cb).unwrap();
+    let chunks = enc.finish();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0].row_count, 2, "z_weight == 0 row must be skipped in __op arm");
+
+    // 4. URL query token & userinfo credentials scrubbed from transport error messages
+    let dead_port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let query_tok = ephemeral_secret("qtok");
+    let mut cfg_url = base_http_cfg(format!("http://127.0.0.1:{dead_port}/ingest?token={query_tok}"));
+    cfg_url.max_retries = 0;
+    cfg_url.connect_timeout_ms = 200;
+    cfg_url.io_timeout_ms = 200;
+    let mut sink_url = HttpBulkSink::from_config(&cfg_url, &tbl, &[], 1).unwrap();
+    sink_url.begin_epoch("e_url", 1, WriteMode::Append).unwrap();
+    sink_url.write_op(SinkWriteOp::Append(&batch.slice(0, 1))).unwrap();
+    let tok_u = sink_url.prepare_epoch("e_url", 1).unwrap();
+    let err_u = sink_url.commit_epoch(&tok_u).unwrap_err().to_string();
+    assert!(!err_u.contains(&query_tok), "URL query token leaked in transport error: {err_u}");
+}

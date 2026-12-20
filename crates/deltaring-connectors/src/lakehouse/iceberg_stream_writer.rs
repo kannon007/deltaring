@@ -241,9 +241,12 @@ impl IcebergStreamWriter {
 
 /// Atomically commits pre-written Parquet [`ManifestDataFile`]s into 1 Avro Manifest +
 /// 1 CAS `v{N+1}.metadata.json` snapshot (rejects non-empty table when `require_empty_table == true`).
+///
+/// Passing `in_memory_schema: Some(&schema)` avoids re-downloading the first Parquet file from
+/// object storage just to read its Arrow schema.
 pub fn commit_initial_load_files_atomic(
     committer: &mut SyncIcebergV2Committer, data_files: Vec<ManifestDataFile>,
-    epoch_id: u64, require_empty_table: bool,
+    in_memory_schema: Option<&SchemaRef>, epoch_id: u64, require_empty_table: bool,
 ) -> Result<IcebergCommitReceipt, LakehouseError> {
     if let Some(ex) = committer.find_epoch_snapshot(epoch_id) {
         let v = committer.current_version();
@@ -269,8 +272,13 @@ pub fn commit_initial_load_files_atomic(
         let pfs = parse_partition_fields_from_spec(active_ice, &ps)?;
         (pm.schemas.clone(), pm.current_schema_id, pm.last_column_id, pfs, pm.partition_specs.clone(), pm.last_partition_id, pm.default_spec_id)
     } else {
-        let first_rel = IcebergTableState::manifest_rel_path_from_uri(&trimmed_loc, &data_files[0].file_path)?;
-        let arrow_schema = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(committer.backend.get(&first_rel)?))?.schema().clone();
+        let arrow_schema = match in_memory_schema {
+            Some(s) => Arc::clone(s),
+            None => {
+                let first_rel = IcebergTableState::manifest_rel_path_from_uri(&trimmed_loc, &data_files[0].file_path)?;
+                ParquetRecordBatchReaderBuilder::try_new(Bytes::from(committer.backend.get(&first_rel)?))?.schema().clone()
+            }
+        };
         let norm = normalize_schema_for_iceberg(&arrow_schema)?;
         let parsed_ids: Option<Vec<i32>> = norm.fields().iter()
             .map(|f| f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()).filter(|&id| id > 0))
@@ -487,7 +495,7 @@ mod tests {
         let mut committer = SyncIcebergV2Committer::open_or_create(
             Arc::clone(&backend), "orders", Vec::new(),
         ).unwrap();
-        let receipt = commit_initial_load_files_atomic(&mut committer, files.clone(), 1, true).unwrap();
+        let receipt = commit_initial_load_files_atomic(&mut committer, files.clone(), Some(&b0.schema()), 1, true).unwrap();
         assert_eq!(receipt.metadata_version, 1);
         assert_eq!(receipt.added_records, 600);
         assert_eq!(committer.active_manifests().len(), 1);
@@ -509,7 +517,7 @@ mod tests {
         got_ids.sort_unstable();
         assert_eq!(got_ids, (1..=600).collect::<Vec<i64>>());
 
-        let err = commit_initial_load_files_atomic(&mut committer, files, 2, true).unwrap_err();
+        let err = commit_initial_load_files_atomic(&mut committer, files, Some(&b0.schema()), 2, true).unwrap_err();
         assert!(
             matches!(err, LakehouseError::InvalidInput(ref msg) if msg.contains("DisjointInitialLoad rejected: target Iceberg table is non-empty")),
             "unexpected error: {err:?}"
@@ -536,7 +544,7 @@ mod tests {
         let mut committer = SyncIcebergV2Committer::open_or_create(
             Arc::clone(&backend), "orders_part", pspec,
         ).unwrap();
-        let err = commit_initial_load_files_atomic(&mut committer, files, 1, true).unwrap_err();
+        let err = commit_initial_load_files_atomic(&mut committer, files, Some(&b0.schema()), 1, true).unwrap_err();
         assert!(
             matches!(err, LakehouseError::InvalidInput(ref msg) if msg.contains("does not support partitioned tables yet")),
             "expected partitioned table rejection, got {err:?}"
@@ -558,18 +566,18 @@ mod tests {
         let mut committer = SyncIcebergV2Committer::open_or_create(
             Arc::clone(&backend), "orders_idem", Vec::new(),
         ).unwrap();
-        let first = commit_initial_load_files_atomic(&mut committer, files.clone(), 7, true).unwrap();
+        let first = commit_initial_load_files_atomic(&mut committer, files.clone(), Some(&b0.schema()), 7, true).unwrap();
         assert_eq!(first.metadata_version, 1);
         assert_eq!(first.added_records, 50);
 
         // Retry with same epoch_id after CAS succeeded must return idempotent Ok instead of rejecting non-empty table.
-        let retry = commit_initial_load_files_atomic(&mut committer, files.clone(), 7, true).unwrap();
+        let retry = commit_initial_load_files_atomic(&mut committer, files.clone(), Some(&b0.schema()), 7, true).unwrap();
         assert_eq!(retry.metadata_version, first.metadata_version);
         assert_eq!(retry.snapshot_id, first.snapshot_id);
         assert_eq!(retry.added_records, 0);
 
         // A new epoch_id on the now non-empty table must still be rejected.
-        let err = commit_initial_load_files_atomic(&mut committer, files, 8, true).unwrap_err();
+        let err = commit_initial_load_files_atomic(&mut committer, files, Some(&b0.schema()), 8, true).unwrap_err();
         assert!(
             matches!(err, LakehouseError::InvalidInput(ref msg) if msg.contains("DisjointInitialLoad rejected: target Iceberg table is non-empty")),
             "expected non-empty rejection for new epoch, got {err:?}"
@@ -600,17 +608,52 @@ mod tests {
         let mut writer = IcebergStreamWriter::new(
             Arc::clone(&backend), schema, "data", "fids", IcebergStreamWriterConfig::default(),
         ).unwrap();
+        let writer_schema = writer.schema().clone();
         writer.push_batch(&batch).unwrap();
         let files = writer.finish().unwrap();
 
         let mut committer = SyncIcebergV2Committer::open_or_create(
             Arc::clone(&backend), "orders_fids", Vec::new(),
         ).unwrap();
-        commit_initial_load_files_atomic(&mut committer, files, 1, true).unwrap();
+        commit_initial_load_files_atomic(&mut committer, files, Some(&writer_schema), 1, true).unwrap();
         let meta = committer.current_metadata().unwrap();
         assert_eq!(meta.last_column_id, 42);
         let ids: Vec<i32> = meta.schemas[0].fields.iter().map(|f| f.id).collect();
         assert_eq!(ids, vec![10, 25, 42]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_initial_load_with_in_memory_schema_does_zero_parquet_gets() {
+        use crate::lakehouse::storage::ObjectMetaInfo;
+        #[derive(Debug)]
+        struct NoGetBackend { inner: LocalFsBackend, gets: Mutex<Vec<String>> }
+        impl SyncObjectBackend for NoGetBackend {
+            fn root_uri(&self) -> &str { self.inner.root_uri() }
+            fn get(&self, rel: &str) -> Result<Vec<u8>, LakehouseError> {
+                self.gets.lock().unwrap().push(rel.to_string());
+                self.inner.get(rel)
+            }
+            fn get_if_exists(&self, rel: &str) -> Result<Option<Vec<u8>>, LakehouseError> { self.inner.get_if_exists(rel) }
+            fn head(&self, rel: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> { self.inner.head(rel) }
+            fn put(&self, rel: &str, bytes: &[u8]) -> Result<(), LakehouseError> { self.inner.put(rel, bytes) }
+            fn put_if_absent(&self, rel: &str, bytes: &[u8], ev: u64, nv: u64) -> Result<(), LakehouseError> {
+                self.inner.put_if_absent(rel, bytes, ev, nv)
+            }
+            fn delete(&self, rel: &str) -> Result<(), LakehouseError> { self.inner.delete(rel) }
+            fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> { self.inner.list_prefix(prefix) }
+        }
+        let dir = temp_dir("zero_get");
+        let spy = Arc::new(NoGetBackend { inner: LocalFsBackend::open_or_create(&dir).unwrap(), gets: Mutex::new(Vec::new()) });
+        let be: Arc<dyn SyncObjectBackend> = spy.clone();
+        let b0 = make_batch(1, 32);
+        let mut writer = IcebergStreamWriter::new(Arc::clone(&be), b0.schema(), "data", "zero", IcebergStreamWriterConfig::default()).unwrap();
+        let wschema = writer.schema().clone();
+        writer.push_batch(&b0).unwrap();
+        let files = writer.finish().unwrap();
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&be), "zero_tbl", Vec::new()).unwrap();
+        commit_initial_load_files_atomic(&mut committer, files, Some(&wschema), 1, true).unwrap();
+        assert!(spy.gets.lock().unwrap().is_empty(), "expected zero GETs during atomic initial load commit");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

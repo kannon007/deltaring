@@ -22,14 +22,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::bigquery::client::{BigQueryClient, BqQueryParam, BqTableMeta};
+use crate::bigquery::sql::{
+    esc_ident, fq_table, normalize_watermark_param, unique_bq_job_id,
+};
 use crate::bigquery::types::{
     arrow_type_to_bq_type, bq_schema_to_arrow_schema, decode_bq_rows_to_delta_batch,
-    parse_bq_timestamp,
 };
 
 /// Watermark cursor serialized inside [`OpaqueCursor`] for BigQuery `IncrementalBatch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BqWatermarkCursor { pub value: String, pub bq_type: String }
+pub struct BqWatermarkCursor {
+    pub value: String,
+    pub bq_type: String,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum BqSplitPayload {
@@ -109,7 +114,7 @@ impl BigQuerySource {
     }
 
     fn fq_table(&self) -> String {
-        format!("`{}.{}.{}`", esc_ident(self.client.project_id()), esc_ident(&self.dataset), esc_ident(&self.bq_table))
+        fq_table(self.client.project_id(), &self.dataset, &self.bq_table)
     }
 
     fn watermark_bq_type(&mut self, wm_col: &str) -> Result<String, ConnectorError> {
@@ -124,8 +129,8 @@ impl BigQuerySource {
     }
 
     fn next_query_job_id(&mut self, tag: &str) -> String {
-        self.query_seq += 1;
-        format!("deltaring_{tag}_p{}_{}", self.pipeline_id, self.query_seq)
+        self.query_seq = self.query_seq.saturating_add(1);
+        unique_bq_job_id(&format!("{tag}_p{}", self.pipeline_id))
     }
 }
 
@@ -157,6 +162,11 @@ fn encode_wm_cursor(c: Option<&BqWatermarkCursor>) -> Result<Option<OpaqueCursor
 
 impl SplitEnumerator for BigQuerySource {
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
+        if self.watermark_column.is_none() {
+            return Err(ConnectorError::PreflightRejected(
+                "BigQuery IncrementalBatch requires a non-empty watermark_column".into(),
+            ));
+        }
         self.incremental_until = None;
         self.incremental_empty = false;
         self.incremental_since = since.map(|c| {
@@ -203,8 +213,8 @@ impl SplitEnumerator for BigQuerySource {
         }
     }
 
-    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        self.watermark_column.is_none().then(|| OpaqueCursor::opaque_token(cursor.0.clone()))
+    fn extract_incremental_resume_cursor(&self, _cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        None
     }
 
     fn next_split(&mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, target_rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
@@ -257,8 +267,16 @@ impl SplitEnumerator for BigQuerySource {
 }
 
 struct BqTableDataIter {
-    client: BigQueryClient, dataset: String, table: String, schema: SchemaRef,
-    next_index: u64, remaining: u64, page_rows: usize, pipeline_id: u32, epoch_id: u64, done: bool,
+    client: BigQueryClient,
+    dataset: String,
+    table: String,
+    schema: SchemaRef,
+    next_index: u64,
+    remaining: u64,
+    page_rows: usize,
+    pipeline_id: u32,
+    epoch_id: u64,
+    done: bool,
 }
 
 impl Iterator for BqTableDataIter {
@@ -268,36 +286,69 @@ impl Iterator for BqTableDataIter {
         let want = (self.remaining as usize).min(self.page_rows.max(1));
         match self.client.list_table_data(&self.dataset, &self.table, self.next_index, want) {
             Ok(page) => {
-                if page.rows.is_empty() { self.done = true; return None; }
+                if page.rows.is_empty() {
+                    self.done = true;
+                    return None;
+                }
                 let got = page.rows.len() as u64;
                 self.next_index = self.next_index.saturating_add(got);
                 self.remaining = self.remaining.saturating_sub(got);
-                if (got as usize) < want { self.done = true; }
+                // BigQuery caps tabledata.list responses at ~10 MB even when `got < want`;
+                // continue whenever `page_token` is present or `next_index < total_rows`.
+                let at_table_eof = page.page_token.is_none()
+                    && page.total_rows.is_none_or(|t| self.next_index >= t)
+                    && (got as usize) < want;
+                if self.remaining == 0 || at_table_eof {
+                    self.done = true;
+                }
                 Some(decode_bq_rows_to_delta_batch(&page.rows, &self.schema, self.pipeline_id, self.epoch_id))
             }
-            Err(e) => { self.done = true; Some(Err(e)) }
+            Err(e) => {
+                self.done = true;
+                Some(Err(e))
+            }
         }
     }
 }
 
 struct BqQueryPageIter {
-    client: BigQueryClient, job_id: String, schema: SchemaRef, page_rows: usize,
-    page_token: Option<String>, pipeline_id: u32, epoch_id: u64, done: bool,
+    client: BigQueryClient,
+    job_id: String,
+    schema: SchemaRef,
+    page_rows: usize,
+    page_token: Option<String>,
+    pipeline_id: u32,
+    epoch_id: u64,
+    done: bool,
 }
 
 impl Iterator for BqQueryPageIter {
     type Item = Result<DeltaBatch, ConnectorError>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done { return None; }
-        match self.client.get_query_results(&self.job_id, self.page_rows, self.page_token.as_deref()) {
-            Ok(page) => {
-                self.page_token = page.page_token;
-                if self.page_token.is_none() { self.done = true; }
-                if page.rows.is_empty() { self.done = true; return None; }
-                Some(decode_bq_rows_to_delta_batch(&page.rows, &self.schema, self.pipeline_id, self.epoch_id))
+        while !self.done {
+            let prev_token = self.page_token.clone();
+            match self.client.get_query_results(&self.job_id, self.page_rows, prev_token.as_deref()) {
+                Ok(page) => {
+                    self.page_token = page.page_token;
+                    if self.page_token.is_none() {
+                        self.done = true;
+                    }
+                    if page.rows.is_empty() {
+                        if self.page_token == prev_token {
+                            self.done = true;
+                            return None;
+                        }
+                        continue;
+                    }
+                    return Some(decode_bq_rows_to_delta_batch(&page.rows, &self.schema, self.pipeline_id, self.epoch_id));
+                }
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
             }
-            Err(e) => { self.done = true; Some(Err(e)) }
         }
+        None
     }
 }
 
@@ -318,24 +369,4 @@ impl SplitReader for BigQuerySource {
             })),
         }
     }
-}
-
-fn esc_ident(name: &str) -> String { name.replace('`', "\\`") }
-
-fn normalize_watermark_param(raw: &str, bq_type: &str) -> String {
-    if bq_type.eq_ignore_ascii_case("TIMESTAMP") && !raw.contains('-') {
-        if let Some(us) = parse_bq_timestamp(raw, arrow_schema::TimeUnit::Microsecond) {
-            let secs = us.div_euclid(1_000_000);
-            let rem_us = us.rem_euclid(1_000_000) as u32;
-            let (y, m, d) = deltaring_core::civil_from_days(secs.div_euclid(86_400));
-            let rem = secs.rem_euclid(86_400) as u32;
-            let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-            return if rem_us == 0 {
-                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-            } else {
-                format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{rem_us:06}Z")
-            };
-        }
-    }
-    raw.to_string()
 }

@@ -230,10 +230,11 @@ pub fn render_olap_create_table_sql_with_partition(
     };
     let mut prop_items: Vec<String> = match dialect {
         OlapDialect::StarRocks => vec![r#""replication_num" = "1""#.into()],
-        OlapDialect::Doris => vec![
+        OlapDialect::Doris if !key_cols.is_empty() => vec![
             r#""enable_unique_key_merge_on_write" = "true""#.into(),
             r#""replication_num" = "1""#.into(),
         ],
+        OlapDialect::Doris => vec![r#""replication_num" = "1""#.into()],
     };
     let part_clause = if let Some(dp) = date_partition {
         let pcol = validate_olap_ident(&dp.column)?;
@@ -355,4 +356,24 @@ pub fn render_olap_alter_table_sql(
         }
     }
     Ok(stmts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn doris_keyless_duplicate_key_omits_merge_on_write_property() {
+        let schema = Schema::new(vec![
+            Field::new("ts", DataType::Int64, false),
+            Field::new("msg", DataType::Utf8View, true),
+        ]);
+        let keyless = render_olap_create_table_sql(OlapDialect::Doris, "db", "logs", &schema, &[]).unwrap();
+        assert!(keyless.contains("DUPLICATE KEY(`ts`)"), "got {keyless}");
+        assert!(!keyless.contains("enable_unique_key_merge_on_write"), "keyless Doris must omit MOW: {keyless}");
+
+        let keyed = render_olap_create_table_sql(OlapDialect::Doris, "db", "users", &schema, &["ts".into()]).unwrap();
+        assert!(keyed.contains("UNIQUE KEY(`ts`)"), "got {keyed}");
+        assert!(keyed.contains("enable_unique_key_merge_on_write"), "keyed Doris must emit MOW: {keyed}");
+    }
 }

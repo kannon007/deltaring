@@ -4,9 +4,9 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
-    Float64Array, Int16Array, Int32Array, Int64Array, RecordBatch, RecordBatchOptions,
-    StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
+    new_null_array, Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
+    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, RecordBatch,
+    RecordBatchOptions, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::concat::concat_batches;
@@ -84,6 +84,53 @@ pub(crate) fn decode_tuple_to_row(
         }
     }
     decode_cached_cols_to_row(schema, &resolved)
+}
+
+/// Decodes ONLY `pk_columns` of `fields` into a 1-row Arrow batch (using 1-row NULL arrays for
+/// non-PK columns) so `REPLICA IDENTITY DEFAULT` TOAST probes avoid decoding the full tuple twice.
+pub(crate) fn decode_pk_only_tuple(
+    schema: &SchemaRef,
+    pk_columns: &[String],
+    fields: &[TupleField<'_>],
+) -> Result<(RecordBatch, bool), PgWalError> {
+    if fields.len() != schema.fields().len() {
+        return Err(PgWalError::Protocol(format!(
+            "tuple column count {} != schema column count {}",
+            fields.len(), schema.fields().len()
+        )));
+    }
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+    let mut out_fields: Vec<Arc<Field>> = Vec::with_capacity(fields.len());
+    let mut has_pk_parse_err = false;
+    for (field, tf) in schema.fields().iter().zip(fields.iter()) {
+        if pk_columns.iter().any(|pk| pk == field.name()) {
+            let raw = match tf {
+                TupleField::Text(b) => CachedCol::Text(b.to_vec()),
+                TupleField::Binary(b) => CachedCol::Binary(b.to_vec()),
+                TupleField::Null | TupleField::UnchangedToast => CachedCol::Null,
+            };
+            let (arr, err) = decode_single_col(field, &raw)?;
+            has_pk_parse_err |= err;
+            if arr.null_count() > 0 && !field.is_nullable() {
+                out_fields.push(Arc::new(
+                    Field::new(field.name(), field.data_type().clone(), true)
+                        .with_metadata(field.metadata().clone()),
+                ));
+            } else {
+                out_fields.push(Arc::clone(field));
+            }
+            arrays.push(arr);
+        } else {
+            out_fields.push(Arc::new(
+                Field::new(field.name(), field.data_type().clone(), true)
+                    .with_metadata(field.metadata().clone()),
+            ));
+            arrays.push(new_null_array(field.data_type(), 1));
+        }
+    }
+    let row_schema = Arc::new(Schema::new_with_metadata(out_fields, schema.metadata().clone()));
+    let batch = RecordBatch::try_new_with_options(row_schema, arrays, &RecordBatchOptions::new().with_row_count(Some(1)))?;
+    Ok((batch, has_pk_parse_err))
 }
 
 /// Decodes resolved [`CachedCol`] values into a 1-row Arrow `RecordBatch`, flagging parse errors

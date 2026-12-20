@@ -6,8 +6,8 @@
 use deltaring_connector::ConnectorError;
 
 use super::wire_proto::{
-    push_kbytes, push_kstr, push_nullable_kstr, read_i16, read_i32, read_i64, read_kstr,
-    read_nullable_kstr, BrokerNode, KafkaBrokerConn,
+    bounded_wire_count, push_kbytes, push_kstr, push_nullable_kstr, read_i16, read_i32, read_i64,
+    read_kstr, read_nullable_kstr, BrokerNode, KafkaBrokerConn,
 };
 
 /// Returns `true` if a Kafka wire error code indicates a transient leader / coordinator move.
@@ -45,11 +45,11 @@ impl KafkaBrokerConn {
         }
         let resp = self.send_and_recv(0, 7, &req)?;
         let mut off = 0usize;
-        let tcnt = read_i32(&resp, &mut off)?.max(0) as usize;
+        let tcnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 6)?;
         let mut out = Vec::with_capacity(partition_batches.len());
         for _ in 0..tcnt {
             let _tname = read_kstr(&resp, &mut off)?;
-            let pcnt = read_i32(&resp, &mut off)?.max(0) as usize;
+            let pcnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 30)?;
             for _ in 0..pcnt {
                 let partition = read_i32(&resp, &mut off)?;
                 let error_code = read_i16(&resp, &mut off)?;
@@ -126,11 +126,11 @@ impl KafkaBrokerConn {
         let resp = self.send_and_recv(24, 0, &req)?;
         let mut off = 0usize;
         let _throttle = read_i32(&resp, &mut off)?;
-        let tcnt = read_i32(&resp, &mut off)?.max(0) as usize;
+        let tcnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 6)?;
         let mut out = Vec::new();
         for _ in 0..tcnt {
             let _tname = read_kstr(&resp, &mut off)?;
-            let pcnt = read_i32(&resp, &mut off)?.max(0) as usize;
+            let pcnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 6)?;
             for _ in 0..pcnt {
                 let p = read_i32(&resp, &mut off)?;
                 let err = read_i16(&resp, &mut off)?;

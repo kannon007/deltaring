@@ -2,52 +2,80 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, UInt8Array};
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
     apply_evolutions_to_schema, BigQueryLoadFormat, BigQuerySinkConfig, BigQueryWriteStrategy,
-    ChangelogBatch, ColumnEvolution, CommitGuarantee, ConnectorError, PreparedToken, RowKind,
-    SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
-    TableSpec, TransactionalTableSink, WriteMode, ORDERED_OP_COLUMN,
+    ColumnEvolution, CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities, SinkReceipt,
+    SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink,
+    WriteMode,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::auth_jwt::unix_epoch_secs;
 use crate::bigquery::client::BigQueryClient;
-use crate::bigquery::types::{
-    arrow_schema_to_bq_fields, bq_schema_to_arrow_schema, build_staging_schema,
-    encode_batches_to_ndjson, encode_batches_to_parquet, write_bq_row_json_fields, BqStagedBatch,
-    BQ_STAGING_OP_COLUMN,
+use crate::bigquery::encode::{
+    build_staging_schema, encode_batches_to_ndjson, encode_batches_to_parquet,
+    encode_streaming_chunks, extract_ordered_signs, BqStagedBatch,
 };
-use crate::lakehouse::files_writer::write_json_escaped_str;
-
-const STREAMING_CHUNK_MAX_ROWS: usize = 500;
-const STREAMING_CHUNK_MAX_BYTES: usize = 2 * 1024 * 1024;
+use crate::bigquery::sql::{
+    build_merge_sql, esc_ident, fq_table, merge_job_id_for_label, sanitize_bq_job_id,
+    staging_table_for_label, unique_bq_job_id,
+};
+use crate::bigquery::types::{arrow_schema_to_bq_fields, bq_schema_to_arrow_schema, BqFieldSpec};
 
 #[derive(Serialize, Deserialize)]
 enum BqPreparedStrategy {
     NoOp,
     TruncateOnly { job_id: String },
-    DirectLoad { load_job_id: String, was_duplicate: bool },
+    DirectLoad { load_job_id: String },
     StagingMerge { staging_table: String, merge_job_id: String, columns: Vec<String>, pk_columns: Vec<String> },
     StreamingInsert { overwrite_job_id: Option<String> },
 }
 
 #[derive(Serialize, Deserialize)]
 struct BqPreparedPayload {
-    txn_label: String, epoch_id: u64, physical_rows: u64, strategy: BqPreparedStrategy,
+    txn_label: String,
+    epoch_id: u64,
+    physical_rows: u64,
+    strategy: BqPreparedStrategy,
+}
+
+struct PreparedDirectLoad {
+    txn_label: String,
+    epoch_id: u64,
+    load_job_id: String,
+    src_fmt: &'static str,
+    write_disposition: &'static str,
+    fields: Vec<BqFieldSpec>,
+    payload: Vec<u8>,
+}
+
+struct PreparedStreaming {
+    txn_label: String,
+    epoch_id: u64,
+    chunks: Vec<Vec<u8>>,
+    delivered: usize,
+    overwrite_done: bool,
 }
 
 /// Pure Safe-Rust Google BigQuery transactional sink (`LoadJob` Parquet/NDJSON + `MERGE` / `insertAll`).
 pub struct BigQuerySink {
-    client: BigQueryClient, table_id: TableId, dataset: String, bq_table: String,
-    pk_columns: Vec<String>, load_format: BigQueryLoadFormat, write_strategy: BigQueryWriteStrategy,
-    staging_expiration_secs: u64, target_schema: Option<SchemaRef>,
-    active_epoch: Option<(String, u64, WriteMode)>, staged_ops: Vec<BqStagedBatch>,
-    has_keyed_mutation: bool, prepared_streaming: Option<(u64, Vec<Vec<u8>>)>,
+    client: BigQueryClient,
+    table_id: TableId,
+    dataset: String,
+    bq_table: String,
+    pk_columns: Vec<String>,
+    load_format: BigQueryLoadFormat,
+    write_strategy: BigQueryWriteStrategy,
+    staging_expiration_secs: u64,
+    target_schema: Option<SchemaRef>,
+    active_epoch: Option<(String, u64, WriteMode)>,
+    staged_ops: Vec<BqStagedBatch>,
+    has_keyed_mutation: bool,
+    prepared_direct_load: Option<PreparedDirectLoad>,
+    prepared_streaming: Option<PreparedStreaming>,
 }
 
 impl BigQuerySink {
@@ -63,7 +91,7 @@ impl BigQuerySink {
             bq_table, pk_columns: pk_columns.to_vec(), load_format: cfg.load_format,
             write_strategy: cfg.write_strategy, staging_expiration_secs: cfg.staging_expiration_secs,
             target_schema: None, active_epoch: None, staged_ops: Vec::new(),
-            has_keyed_mutation: false, prepared_streaming: None,
+            has_keyed_mutation: false, prepared_direct_load: None, prepared_streaming: None,
         })
     }
 
@@ -74,12 +102,18 @@ impl BigQuerySink {
     pub fn bq_table_name(&self) -> &str { &self.bq_table }
 
     fn sink_caps(&self) -> SinkCapabilities {
+        let is_streaming = self.write_strategy == BigQueryWriteStrategy::StreamingInsert;
         let has_pk = !self.pk_columns.is_empty();
         SinkCapabilities {
-            commit_guarantee: CommitGuarantee::IdempotentReplay, accepts_ordered_op_stream: false,
-            supports_upsert: has_pk, supports_delete_by_key: has_pk, supports_exact_keyless_delete: false,
-            supports_partial_column_update: false, supports_partition_overwrite: false,
-            supports_online_ddl: true, case_sensitive_identifiers: false,
+            commit_guarantee: if is_streaming { CommitGuarantee::AtLeastOnce } else { CommitGuarantee::IdempotentReplay },
+            accepts_ordered_op_stream: false,
+            supports_upsert: has_pk && !is_streaming,
+            supports_delete_by_key: has_pk && !is_streaming,
+            supports_exact_keyless_delete: false,
+            supports_partial_column_update: false,
+            supports_partition_overwrite: false,
+            supports_online_ddl: true,
+            case_sensitive_identifiers: false,
         }
     }
 
@@ -101,46 +135,7 @@ impl BigQuerySink {
     }
 
     fn fq_table(&self, table: &str) -> String {
-        format!("`{}.{}.{}`", esc_ident(self.client.project_id()), esc_ident(&self.dataset), esc_ident(table))
-    }
-
-    fn encode_streaming_chunks(
-        &self, txn_label: &str, target_schema: &SchemaRef, staged: &[BqStagedBatch],
-    ) -> Result<(Vec<Vec<u8>>, u64), ConnectorError> {
-        let (mut chunks, mut total_rows, mut row_seq) = (Vec::new(), 0u64, 0u64);
-        let (mut cur, mut cur_rows) = (Vec::new(), 0usize);
-        let (mut item, mut id_buf) = (Vec::with_capacity(512), String::with_capacity(64));
-        let start_chunk = |buf: &mut Vec<u8>| {
-            buf.clear();
-            buf.extend_from_slice(br#"{"kind":"bigquery#tableDataInsertAllRequest","skipInvalidRows":false,"ignoreUnknownValues":false,"rows":["#);
-        };
-        start_chunk(&mut cur);
-        for st in staged {
-            if st.is_delete || st.signs.as_ref().is_some_and(|sv| sv.iter().any(|&s| s < 0)) {
-                return Err(ConnectorError::InvalidInput("BigQuery write_strategy=streaming_insert does not support deletes; use load_job".into()));
-            }
-            let col_map: Vec<Option<usize>> = target_schema.fields().iter()
-                .map(|f| st.batch.schema().fields().iter().position(|sf| sf.name().eq_ignore_ascii_case(f.name()))).collect();
-            for r in 0..st.batch.num_rows() {
-                if st.signs.as_ref().is_some_and(|sv| sv[r] == 0) { continue; }
-                item.clear(); id_buf.clear();
-                let _ = write!(&mut id_buf, "{txn_label}:{row_seq}");
-                row_seq += 1;
-                item.extend_from_slice(br#"{"insertId":"#);
-                write_json_escaped_str(&mut item, &id_buf);
-                item.extend_from_slice(br#","json":{"#);
-                write_bq_row_json_fields(&mut item, &st.batch, target_schema, &col_map, r)?;
-                item.extend_from_slice(b"}}");
-                if cur_rows > 0 && (cur_rows >= STREAMING_CHUNK_MAX_ROWS || cur.len() + item.len() + 4 > STREAMING_CHUNK_MAX_BYTES) {
-                    cur.extend_from_slice(b"]}"); chunks.push(std::mem::take(&mut cur)); start_chunk(&mut cur); cur_rows = 0;
-                }
-                if cur_rows > 0 { cur.push(b','); }
-                cur.extend_from_slice(&item);
-                cur_rows += 1; total_rows += 1;
-            }
-        }
-        if cur_rows > 0 { cur.extend_from_slice(b"]}"); chunks.push(cur); }
-        Ok((chunks, total_rows))
+        fq_table(self.client.project_id(), &self.dataset, table)
     }
 }
 
@@ -168,15 +163,15 @@ impl SinkSchemaAdmin for BigQuerySink {
             TableSchemaPlan::Evolve(actions) => {
                 if self.target_schema.is_none() { let _ = self.inspect_table(table)?; }
                 let (fq, mut needs_patch) = (self.fq_table(&self.bq_table), false);
-                for (i, act) in actions.iter().enumerate() {
+                for act in actions {
                     match act {
                         ColumnEvolution::DropColumn { name } => {
                             let sql = format!("ALTER TABLE {fq} DROP COLUMN IF EXISTS `{}`", esc_ident(name));
-                            self.client.run_query_job(&format!("deltaring_ddl_drop_{}_{i}", unix_epoch_secs()), &sql, &[])?;
+                            self.client.run_query_job(&unique_bq_job_id("ddl_drop"), &sql, &[])?;
                         }
                         ColumnEvolution::RenameColumn { from, to } => {
                             let sql = format!("ALTER TABLE {fq} RENAME COLUMN `{}` TO `{}`", esc_ident(from), esc_ident(to));
-                            self.client.run_query_job(&format!("deltaring_ddl_ren_{}_{i}", unix_epoch_secs()), &sql, &[])?;
+                            self.client.run_query_job(&unique_bq_job_id("ddl_ren"), &sql, &[])?;
                         }
                         _ => needs_patch = true,
                     }
@@ -198,7 +193,10 @@ impl TransactionalTableSink for BigQuerySink {
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
-        self.staged_ops.clear(); self.has_keyed_mutation = false; self.prepared_streaming = None;
+        self.staged_ops.clear();
+        self.has_keyed_mutation = false;
+        self.prepared_direct_load = None;
+        self.prepared_streaming = None;
         Ok(())
     }
 
@@ -223,14 +221,27 @@ impl TransactionalTableSink for BigQuerySink {
         let staged = std::mem::take(&mut self.staged_ops);
         let has_mutation = std::mem::take(&mut self.has_keyed_mutation);
         if staged.iter().all(|s| s.batch.num_rows() == 0) {
-            let st = if mode == WriteMode::OverwriteTable { BqPreparedStrategy::TruncateOnly { job_id: merge_job_id_for_label(txn_label) } } else { BqPreparedStrategy::NoOp };
+            let st = if mode == WriteMode::OverwriteTable {
+                BqPreparedStrategy::TruncateOnly { job_id: merge_job_id_for_label(txn_label) }
+            } else {
+                BqPreparedStrategy::NoOp
+            };
             return encode_token(txn_label, epoch_id, 0, st);
         }
         let target_schema = self.resolve_target_schema(&staged)?;
         if self.write_strategy == BigQueryWriteStrategy::StreamingInsert {
-            let (chunks, rows) = self.encode_streaming_chunks(txn_label, &target_schema, &staged)?;
+            let has_delete = staged.iter().any(|s| s.is_delete || s.signs.as_ref().is_some_and(|sv| sv.iter().any(|&v| v < 0)));
+            if has_delete {
+                return Err(ConnectorError::InvalidInput("BigQuery write_strategy=streaming_insert does not support deletes; use load_job".into()));
+            }
+            if mode == WriteMode::Upsert || has_mutation {
+                return Err(ConnectorError::InvalidInput("BigQuery write_strategy=streaming_insert does not support upserts; use load_job".into()));
+            }
+            let (chunks, rows) = encode_streaming_chunks(txn_label, &target_schema, &staged)?;
             drop(staged);
-            self.prepared_streaming = Some((epoch_id, chunks));
+            self.prepared_streaming = Some(PreparedStreaming {
+                txn_label: txn_label.to_string(), epoch_id, chunks, delivered: 0, overwrite_done: false,
+            });
             let ow = (mode == WriteMode::OverwriteTable).then(|| merge_job_id_for_label(txn_label));
             return encode_token(txn_label, epoch_id, rows, BqPreparedStrategy::StreamingInsert { overwrite_job_id: ow });
         }
@@ -243,9 +254,13 @@ impl TransactionalTableSink for BigQuerySink {
             };
             drop(staged);
             let fields = arrow_schema_to_bq_fields(&target_schema);
-            let disp = if mode == WriteMode::OverwriteTable { "WRITE_TRUNCATE" } else { "WRITE_APPEND" };
-            let out = self.client.upload_load_job(&load_job_id, &self.dataset, &self.bq_table, src_fmt, disp, Some(&fields), &payload)?;
-            return encode_token(txn_label, epoch_id, rows, BqPreparedStrategy::DirectLoad { load_job_id: out.job_id, was_duplicate: out.was_duplicate });
+            let write_disposition = if mode == WriteMode::OverwriteTable { "WRITE_TRUNCATE" } else { "WRITE_APPEND" };
+            // Defer DirectLoad upload to commit_epoch so abort_by_label never leaves a mutated target table.
+            self.prepared_direct_load = Some(PreparedDirectLoad {
+                txn_label: txn_label.to_string(), epoch_id, load_job_id: load_job_id.clone(),
+                src_fmt, write_disposition, fields, payload,
+            });
+            return encode_token(txn_label, epoch_id, rows, BqPreparedStrategy::DirectLoad { load_job_id });
         }
         if self.pk_columns.is_empty() {
             return Err(ConnectorError::InvalidInput("BigQuery Upsert/DeleteByKey requires non-empty pk_columns".into()));
@@ -277,7 +292,22 @@ impl TransactionalTableSink for BigQuerySink {
                 let out = self.client.run_query_job(&job_id, &format!("TRUNCATE TABLE {}", self.fq_table(&self.bq_table)), &[])?;
                 Ok(receipt(p.epoch_id, 0, out.was_duplicate))
             }
-            BqPreparedStrategy::DirectLoad { was_duplicate, .. } => Ok(receipt(p.epoch_id, p.physical_rows, was_duplicate)),
+            BqPreparedStrategy::DirectLoad { load_job_id } => {
+                if let Some(ref dl) = self.prepared_direct_load {
+                    if dl.epoch_id == p.epoch_id && dl.txn_label == p.txn_label {
+                        let out = self.client.upload_load_job(
+                            &dl.load_job_id, &self.dataset, &self.bq_table, dl.src_fmt,
+                            dl.write_disposition, Some(&dl.fields), &dl.payload,
+                        )?;
+                        self.prepared_direct_load = None;
+                        return Ok(receipt(p.epoch_id, p.physical_rows, out.was_duplicate));
+                    }
+                }
+                if self.client.poll_job_if_exists(&load_job_id)?.is_some() {
+                    return Ok(receipt(p.epoch_id, 0, true));
+                }
+                Err(ConnectorError::Transport("BigQuery direct load payload missing; replay epoch".into()))
+            }
             BqPreparedStrategy::StagingMerge { staging_table, merge_job_id, columns, pk_columns } => {
                 let sql = build_merge_sql(&self.fq_table(&self.bq_table), &self.fq_table(&staging_table), &columns, &pk_columns);
                 let out = self.client.run_query_job(&merge_job_id, &sql, &[])?;
@@ -285,19 +315,32 @@ impl TransactionalTableSink for BigQuerySink {
                 Ok(receipt(p.epoch_id, p.physical_rows, out.was_duplicate))
             }
             BqPreparedStrategy::StreamingInsert { overwrite_job_id } => {
-                if let Some(jid) = overwrite_job_id {
-                    self.client.run_query_job(&jid, &format!("TRUNCATE TABLE {}", self.fq_table(&self.bq_table)), &[])?;
-                }
-                let (_, chunks) = self.prepared_streaming.take().filter(|(eid, _)| *eid == p.epoch_id)
+                let prep = self.prepared_streaming.as_mut()
+                    .filter(|ps| ps.epoch_id == p.epoch_id && ps.txn_label == p.txn_label)
                     .ok_or_else(|| ConnectorError::Transport("BigQuery streaming chunks missing; replay epoch".into()))?;
-                for chunk in &chunks { self.client.streaming_insert_all(&self.dataset, &self.bq_table, chunk)?; }
+                if let Some(jid) = overwrite_job_id {
+                    if !prep.overwrite_done {
+                        let fq = fq_table(self.client.project_id(), &self.dataset, &self.bq_table);
+                        self.client.run_query_job(&jid, &format!("TRUNCATE TABLE {fq}"), &[])?;
+                        prep.overwrite_done = true;
+                    }
+                }
+                while prep.delivered < prep.chunks.len() {
+                    self.client.streaming_insert_all(&self.dataset, &self.bq_table, &prep.chunks[prep.delivered])?;
+                    prep.delivered += 1;
+                }
+                self.prepared_streaming = None;
                 Ok(receipt(p.epoch_id, p.physical_rows, false))
             }
         }
     }
 
     fn abort_by_label(&mut self, txn_label: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
-        self.active_epoch = None; self.staged_ops.clear(); self.has_keyed_mutation = false; self.prepared_streaming = None;
+        self.active_epoch = None;
+        self.staged_ops.clear();
+        self.has_keyed_mutation = false;
+        self.prepared_direct_load = None;
+        self.prepared_streaming = None;
         let stg = token.and_then(|t| serde_json::from_slice::<BqPreparedPayload>(&t.0).ok())
             .and_then(|p| match p.strategy { BqPreparedStrategy::StagingMerge { staging_table, .. } => Some(staging_table), _ => None })
             .unwrap_or_else(|| staging_table_for_label(txn_label));
@@ -307,57 +350,17 @@ impl TransactionalTableSink for BigQuerySink {
 }
 
 fn receipt(epoch_id: u64, rows: u64, skipped_duplicate: bool) -> SinkReceipt {
-    SinkReceipt { sink_kind: "bigquery", epoch_or_version: epoch_id, physical_rows_written: rows, skipped_duplicate }
-}
-fn encode_token(txn_label: &str, epoch_id: u64, physical_rows: u64, strategy: BqPreparedStrategy) -> Result<PreparedToken, ConnectorError> {
-    Ok(PreparedToken(serde_json::to_vec(&BqPreparedPayload { txn_label: txn_label.to_string(), epoch_id, physical_rows, strategy }).map_err(|e| ConnectorError::Protocol(e.to_string()))?))
-}
-pub(crate) fn sanitize_bq_job_id(label: &str) -> String {
-    let mut out: String = label.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
-    if out.is_empty() { out.push_str("deltaring_job"); }
-    out.truncate(1024);
-    out
-}
-pub(crate) fn staging_table_for_label(txn_label: &str) -> String {
-    let clean = sanitize_bq_job_id(txn_label).replace('-', "_");
-    clean.strip_prefix("deltaring_").map_or_else(|| format!("_deltaring_stg_{clean}"), |r| format!("_deltaring_stg_{r}"))
-}
-pub(crate) fn merge_job_id_for_label(txn_label: &str) -> String {
-    let clean = sanitize_bq_job_id(txn_label);
-    clean.strip_prefix("deltaring_").map_or_else(|| format!("deltaring_m_{clean}"), |r| format!("deltaring_m_{r}"))
-}
-fn esc_ident(name: &str) -> String { name.replace('`', "\\`") }
-
-fn build_merge_sql(target_fq: &str, staging_fq: &str, columns: &[String], pk_columns: &[String]) -> String {
-    let on = pk_columns.iter().map(|pk| format!("T.`{0}` = S.`{0}`", esc_ident(pk))).collect::<Vec<_>>().join(" AND ");
-    let non_pk: Vec<&String> = columns.iter().filter(|c| !pk_columns.iter().any(|pk| pk.eq_ignore_ascii_case(c))).collect();
-    let upd = if non_pk.is_empty() { String::new() } else {
-        format!(" WHEN MATCHED THEN UPDATE SET {}", non_pk.iter().map(|c| format!("T.`{0}` = S.`{0}`", esc_ident(c))).collect::<Vec<_>>().join(", "))
-    };
-    let ins_c = columns.iter().map(|c| format!("`{}`", esc_ident(c))).collect::<Vec<_>>().join(", ");
-    let ins_v = columns.iter().map(|c| format!("S.`{}`", esc_ident(c))).collect::<Vec<_>>().join(", ");
-    format!("MERGE INTO {target_fq} AS T USING {staging_fq} AS S ON {on} WHEN MATCHED AND S.`{BQ_STAGING_OP_COLUMN}` < 0 THEN DELETE{upd} WHEN NOT MATCHED AND S.`{BQ_STAGING_OP_COLUMN}` > 0 THEN INSERT ({ins_c}) VALUES ({ins_v})")
-}
-
-fn extract_ordered_signs(cb: &ChangelogBatch) -> Result<Option<(RecordBatch, Vec<i8>, u64)>, ConnectorError> {
-    let (src, nrows) = (&cb.batch.payload, cb.batch.payload.num_rows());
-    if nrows == 0 { return Ok(None); }
-    let op_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
-    let op_arr = op_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-    let (mut signs, mut count) = (Vec::with_capacity(nrows), 0u64);
-    for r in 0..nrows {
-        let s = if !cb.batch.is_row_valid(r) { 0 } else if let Some(ref zw) = cb.batch.z_weights {
-            if zw[r] > 0 { 1 } else if zw[r] < 0 { -1 } else { 0 }
-        } else if let Some(ref rk) = cb.row_kinds {
-            match rk[r] { k if k == RowKind::Insert as u8 || k == RowKind::UpdateAfter as u8 => 1, k if k == RowKind::UpdateBefore as u8 || k == RowKind::Delete as u8 => -1, _ => 0 }
-        } else if let Some(arr) = op_arr { if arr.value(r) == 1 { -1 } else { 1 } } else { 1 };
-        signs.push(s);
-        if s != 0 { count += 1; }
+    SinkReceipt {
+        sink_kind: "bigquery",
+        epoch_or_version: epoch_id,
+        physical_rows_written: if skipped_duplicate { 0 } else { rows },
+        skipped_duplicate,
     }
-    if count == 0 { return Ok(None); }
-    let base = match op_idx {
-        Some(di) => src.project(&(0..src.num_columns()).filter(|&i| i != di).collect::<Vec<_>>())?,
-        None => src.clone(),
-    };
-    Ok(Some((base, signs, count)))
+}
+
+fn encode_token(txn_label: &str, epoch_id: u64, physical_rows: u64, strategy: BqPreparedStrategy) -> Result<PreparedToken, ConnectorError> {
+    Ok(PreparedToken(
+        serde_json::to_vec(&BqPreparedPayload { txn_label: txn_label.to_string(), epoch_id, physical_rows, strategy })
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?,
+    ))
 }

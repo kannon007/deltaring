@@ -151,7 +151,8 @@ fn validate_binlog_row_settings(qr: &MysqlQueryResult) -> Result<(), ConnectorEr
 }
 
 fn drain_innodb_trx_if_accessible(client: &mut MysqlWireClient) -> Result<(), ConnectorError> {
-    for _ in 0..25 {
+    let mut remaining = 0u64;
+    for attempt in 0..25 {
         let trx_qr = match client.query("SELECT COUNT(*) FROM information_schema.innodb_trx") {
             Ok(qr) => qr,
             Err(ref e) if is_innodb_trx_inaccessible_error(e) => return Ok(()),
@@ -168,11 +169,16 @@ fn drain_innodb_trx_if_accessible(client: &mut MysqlWireClient) -> Result<(), Co
             .parse::<u64>()
             .map_err(|e| ConnectorError::Protocol(format!("invalid innodb_trx count: {e}")))?;
         if active == 0 {
-            break;
+            return Ok(());
         }
-        thread::sleep(Duration::from_millis(20));
+        remaining = active;
+        if attempt + 1 < 25 {
+            thread::sleep(Duration::from_millis(20));
+        }
     }
-    Ok(())
+    Err(ConnectorError::Transport(format!(
+        "InnoDB active transactions did not drain before fence timeout ({remaining} active trx remaining; retry fence)"
+    )))
 }
 
 pub(super) fn fence_mysql_binlog(

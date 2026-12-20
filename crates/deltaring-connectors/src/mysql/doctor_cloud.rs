@@ -234,7 +234,8 @@ pub fn check_olap_sink_fe(
     if let Some(mysql_port) = fe_mysql_port {
         let mut mysql_addrs = Vec::new();
         for raw in &http_addrs {
-            if let Ok(parsed) = parse_http_url(raw) {
+            let base = normalize_http_base(raw);
+            if let Ok(parsed) = parse_http_url(&base) {
                 let target = format!("{}:{mysql_port}", parsed.host);
                 if !mysql_addrs.contains(&target) { mysql_addrs.push(target); }
             }

@@ -18,6 +18,7 @@ pub(super) struct ProtoFieldDef {
     pub(super) pb_type: PbType,
     pub(super) arrow_type: DataType,
     pub(super) nullable: bool,
+    pub(super) repeated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -31,6 +32,7 @@ pub(super) enum DecodedVal<'a> {
     F64(f64),
     Str(&'a str),
     Bytes(&'a [u8]),
+    Repeated(Vec<DecodedVal<'a>>),
 }
 
 pub(super) fn pb_type_to_arrow(t: PbType) -> Result<DataType, ConnectorError> {
@@ -76,16 +78,55 @@ pub(super) fn write_varint(out: &mut Vec<u8>, mut v: u64) {
 pub(super) fn skip_wire_field(buf: &[u8], pos: &mut usize, wire_type: u8) -> Result<(), ()> {
     match wire_type {
         0 => { let _ = read_varint(buf, pos)?; Ok(()) }
-        1 => { if *pos + 8 > buf.len() { return Err(()); } *pos += 8; Ok(()) }
-        2 => {
-            let len = usize::try_from(read_varint(buf, pos)?).map_err(|_| ())?;
-            if *pos + len > buf.len() { return Err(()); }
-            *pos += len;
+        1 => {
+            *pos = pos.checked_add(8).filter(|&e| e <= buf.len()).ok_or(())?;
             Ok(())
         }
-        5 => { if *pos + 4 > buf.len() { return Err(()); } *pos += 4; Ok(()) }
+        2 => {
+            let len = usize::try_from(read_varint(buf, pos)?).map_err(|_| ())?;
+            *pos = pos.checked_add(len).filter(|&e| e <= buf.len()).ok_or(())?;
+            Ok(())
+        }
+        5 => {
+            *pos = pos.checked_add(4).filter(|&e| e <= buf.len()).ok_or(())?;
+            Ok(())
+        }
         _ => Err(()),
     }
+}
+
+pub(super) fn packable_scalar_wire_type(pb_type: PbType) -> Option<u8> {
+    match pb_type {
+        PbType::Bool
+        | PbType::Int32
+        | PbType::Int64
+        | PbType::Uint32
+        | PbType::Uint64
+        | PbType::Sint32
+        | PbType::Sint64
+        | PbType::Enum => Some(0),
+        PbType::Fixed64 | PbType::Sfixed64 | PbType::Double => Some(1),
+        PbType::Fixed32 | PbType::Sfixed32 | PbType::Float => Some(5),
+        PbType::String | PbType::Bytes | PbType::Message | PbType::Group => None,
+    }
+}
+
+pub(super) fn decode_packed_wire_values<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    pb_type: PbType,
+    out: &mut Vec<DecodedVal<'a>>,
+) -> Result<(), ()> {
+    let elem_wt = packable_scalar_wire_type(pb_type).ok_or(())?;
+    let len = usize::try_from(read_varint(buf, pos)?).map_err(|_| ())?;
+    let end = pos.checked_add(len).filter(|&e| e <= buf.len()).ok_or(())?;
+    let slice = &buf[..end];
+    let mut cur = *pos;
+    while cur < end {
+        out.push(decode_wire_value(slice, &mut cur, elem_wt, pb_type)?);
+    }
+    *pos = end;
+    Ok(())
 }
 
 pub(super) fn decode_wire_value<'a>(
@@ -142,25 +183,102 @@ fn take_fixed<const N: usize>(buf: &[u8], pos: &mut usize) -> Result<[u8; N], ()
 }
 
 pub(super) fn append_decoded_val(col: &mut ColumnBuilder, val: &DecodedVal<'_>) -> bool {
-    match val {
-        DecodedVal::Bool(v) => col.append_bool(*v),
-        DecodedVal::I32(v) => col.append_str(&v.to_string()),
-        DecodedVal::I64(v) => col.append_str(&v.to_string()),
-        DecodedVal::U32(v) => col.append_str(&v.to_string()),
-        DecodedVal::U64(v) => col.append_str(&v.to_string()),
-        DecodedVal::F32(v) => col.append_str(&v.to_string()),
-        DecodedVal::F64(v) => col.append_str(&v.to_string()),
-        DecodedVal::Str(s) => col.append_str(s),
-        DecodedVal::Bytes(b) => col.append_bytes(b),
+    match (val, col) {
+        (DecodedVal::Bool(v), c) => c.append_bool(*v),
+        (DecodedVal::I32(v), ColumnBuilder::I32(b)) => { b.append_value(*v); true }
+        (DecodedVal::I32(v), ColumnBuilder::I64(b)) => { b.append_value(i64::from(*v)); true }
+        (DecodedVal::I32(v), ColumnBuilder::I16(b)) => i16::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::I32(v), ColumnBuilder::I8(b)) => i8::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::I32(v), ColumnBuilder::U32(b)) => u32::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::I32(v), ColumnBuilder::U64(b)) => u64::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::I32(v), ColumnBuilder::F32(b)) => { b.append_value(*v as f32); true }
+        (DecodedVal::I32(v), ColumnBuilder::F64(b)) => { b.append_value(f64::from(*v)); true }
+        (DecodedVal::I32(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
+        (DecodedVal::I64(v), ColumnBuilder::I64(b)) => { b.append_value(*v); true }
+        (DecodedVal::I64(v), ColumnBuilder::I32(b)) => i32::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::I64(v), ColumnBuilder::U64(b)) => u64::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::I64(v), ColumnBuilder::F64(b)) => { b.append_value(*v as f64); true }
+        (DecodedVal::I64(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
+        (DecodedVal::U32(v), ColumnBuilder::U32(b)) => { b.append_value(*v); true }
+        (DecodedVal::U32(v), ColumnBuilder::U64(b)) => { b.append_value(u64::from(*v)); true }
+        (DecodedVal::U32(v), ColumnBuilder::I64(b)) => { b.append_value(i64::from(*v)); true }
+        (DecodedVal::U32(v), ColumnBuilder::I32(b)) => i32::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::U32(v), ColumnBuilder::F32(b)) => { b.append_value(*v as f32); true }
+        (DecodedVal::U32(v), ColumnBuilder::F64(b)) => { b.append_value(f64::from(*v)); true }
+        (DecodedVal::U32(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
+        (DecodedVal::U64(v), ColumnBuilder::U64(b)) => { b.append_value(*v); true }
+        (DecodedVal::U64(v), ColumnBuilder::U32(b)) => u32::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::U64(v), ColumnBuilder::I64(b)) => i64::try_from(*v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (DecodedVal::U64(v), ColumnBuilder::F64(b)) => { b.append_value(*v as f64); true }
+        (DecodedVal::U64(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
+        (DecodedVal::F32(v), ColumnBuilder::F32(b)) => { b.append_value(*v); true }
+        (DecodedVal::F32(v), ColumnBuilder::F64(b)) => { b.append_value(f64::from(*v)); true }
+        (DecodedVal::F32(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
+        (DecodedVal::F64(v), ColumnBuilder::F64(b)) => { b.append_value(*v); true }
+        (DecodedVal::F64(v), ColumnBuilder::F32(b)) => { b.append_value(*v as f32); true }
+        (DecodedVal::F64(v), ColumnBuilder::Utf8View(b)) => { b.append_value(v.to_string()); true }
+        (DecodedVal::Str(s), c) => c.append_str(s),
+        (DecodedVal::Bytes(b), c) => c.append_bytes(b),
+        (DecodedVal::Repeated(items), ColumnBuilder::Utf8View(b)) => {
+            if items.len() == 1 {
+                if let DecodedVal::Str(s) = items[0] {
+                    b.append_value(s);
+                    return true;
+                }
+            }
+            b.append_value(format_repeated_json(items));
+            true
+        }
+        (DecodedVal::Repeated(items), c) => match items.last() {
+            Some(last) => append_decoded_val(c, last),
+            None => { c.append_null(); true }
+        },
+        _ => false,
     }
 }
 
+fn format_repeated_json(items: &[DecodedVal<'_>]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[");
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        match it {
+            DecodedVal::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            DecodedVal::I32(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::I64(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::U32(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::U64(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::F32(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
+            DecodedVal::F64(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
+            DecodedVal::Str(s) => {
+                let mut tmp = Vec::with_capacity(s.len() + 2);
+                super::scalar_parse::write_json_escaped_str(&mut tmp, s);
+                out.push_str(&String::from_utf8_lossy(&tmp));
+            }
+            DecodedVal::Bytes(b) => {
+                out.push('"');
+                out.push_str(&super::scalar_parse::format_binary_hex(b));
+                out.push('"');
+            }
+            DecodedVal::Repeated(sub) => out.push_str(&format_repeated_json(sub)),
+        }
+    }
+    out.push(']');
+    out
+}
+
 pub(super) fn append_zero_default(col: &mut ColumnBuilder, dt: &DataType) -> bool {
-    match dt {
-        DataType::Boolean => col.append_bool(false),
-        DataType::Utf8View => col.append_str(""),
-        DataType::BinaryView => col.append_bytes(&[]),
-        _ => col.append_str("0"),
+    match (dt, col) {
+        (DataType::Boolean, c) => c.append_bool(false),
+        (DataType::Utf8View, c) => c.append_str(""),
+        (DataType::BinaryView, c) => c.append_bytes(&[]),
+        (_, ColumnBuilder::I32(b)) => { b.append_value(0); true }
+        (_, ColumnBuilder::I64(b)) => { b.append_value(0); true }
+        (_, ColumnBuilder::U32(b)) => { b.append_value(0); true }
+        (_, ColumnBuilder::U64(b)) => { b.append_value(0); true }
+        (_, ColumnBuilder::F32(b)) => { b.append_value(0.0); true }
+        (_, ColumnBuilder::F64(b)) => { b.append_value(0.0); true }
+        (_, c) => c.append_str("0"),
     }
 }
 

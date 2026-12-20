@@ -4,8 +4,9 @@
 //!   returned `partition=0..N` splits (`StatementPartition { handle, partition_idx, total_partitions }`)
 //!   with zero double-scanning (partition 0 served directly from initial 200 payload).
 //! - `IncrementalBatch`: watermark cursor (`WHERE "wm" > ... [AND "wm" <= ...] ORDER BY "wm"`)
-//!   persisted in [`OpaqueCursor`].
-//! - Reconcile readback (`from_sink_config`) + `1-bit dlq_mask` on malformed cells.
+//!   persisted in [`OpaqueCursor`] with nanosecond precision & empty-table watermark tracking.
+//! - Reconcile readback (`from_sink_config`) + multi-partition `list_tables`/`read_rows_by_pks`
+//!   (chunked `IN <= 16,384`) + `1-bit dlq_mask` on malformed cells.
 
 #![forbid(unsafe_code)]
 
@@ -21,12 +22,15 @@ use deltaring_connector::{
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
-use crate::snowflake::client::SnowflakeClient;
+use crate::snowflake::client::{SnowflakeClient, StatementResult};
 use crate::snowflake::sql::{
     build_inspect_columns_sql, decode_sf_rows_to_delta_batch, escape_sql_string,
-    format_arrow_sql_literal, format_watermark_sql_literal, parse_info_schema_columns,
-    qualify_table, quote_snowflake_ident,
+    format_arrow_sql_literal, parse_info_schema_columns, qualify_table, quote_snowflake_ident,
+    try_format_watermark_sql_literal,
 };
+use crate::snowflake::stage_upload::find_col_ci;
+
+const SF_MAX_IN_LIST: usize = 16_384;
 
 /// Monotonic watermark cursor stored inside [`OpaqueCursor`] for `IncrementalBatch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,15 +48,26 @@ pub struct StatementPartition {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct SnowflakeSplitCursorState {
-    handle: String, next_partition: usize, total_partitions: usize, exhausted: bool,
+    handle: String,
+    next_partition: usize,
+    total_partitions: usize,
+    exhausted: bool,
 }
 
 /// Pure Safe-Rust Snowflake SQL REST API v2 partition-streaming & incremental batch source.
 pub struct SnowflakeSource {
-    client: SnowflakeClient, database: String, schema: String, configured_table: Option<String>,
-    reconcile_override: Option<(TableId, String)>, pk_columns: Vec<String>, watermark_column: Option<String>,
-    pipeline_id: u32, cached_schema: Option<(TableId, SchemaRef)>,
-    incremental_since: Option<SnowflakeWatermarkCursor>, incremental_until: Option<SnowflakeWatermarkCursor>,
+    client: SnowflakeClient,
+    database: String,
+    schema: String,
+    configured_table: Option<String>,
+    reconcile_override: Option<(TableId, String)>,
+    pk_columns: Vec<String>,
+    watermark_column: Option<String>,
+    pipeline_id: u32,
+    cached_schema: Option<(TableId, SchemaRef)>,
+    incremental_since: Option<SnowflakeWatermarkCursor>,
+    incremental_until: Option<SnowflakeWatermarkCursor>,
+    incremental_empty: bool,
     cached_part0: Option<(String, Vec<Vec<Option<String>>>)>,
 }
 
@@ -65,7 +80,8 @@ impl SnowflakeSource {
             client, database: cfg.database.trim().to_string(), schema: cfg.schema.trim().to_string(),
             configured_table: clean(cfg.table.as_deref()), reconcile_override: None,
             pk_columns: cfg.pk_columns.clone(), watermark_column: clean(cfg.watermark_column.as_deref()),
-            pipeline_id, cached_schema: None, incremental_since: None, incremental_until: None, cached_part0: None,
+            pipeline_id, cached_schema: None, incremental_since: None, incremental_until: None,
+            incremental_empty: false, cached_part0: None,
         })
     }
 
@@ -80,7 +96,8 @@ impl SnowflakeSource {
             client, database: cfg.database.trim().to_string(), schema: cfg.schema.trim().to_string(),
             configured_table: Some(sf_table.clone()), reconcile_override: Some((target.clone(), sf_table)),
             pk_columns: pk_columns.to_vec(), watermark_column: None, pipeline_id,
-            cached_schema: None, incremental_since: None, incremental_until: None, cached_part0: None,
+            cached_schema: None, incremental_since: None, incremental_until: None,
+            incremental_empty: false, cached_part0: None,
         })
     }
 
@@ -98,9 +115,23 @@ impl SnowflakeSource {
         (db, sch, tbl)
     }
 
-    fn resolve_wm_type(&self, schema: &SchemaRef, wm: &str) -> DataType {
-        schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(wm))
-            .map(|f| f.data_type().clone()).unwrap_or(DataType::Utf8View)
+    fn resolve_wm_col(&self, schema: &SchemaRef, wm: &str) -> (String, DataType) {
+        find_col_ci(schema, wm)
+            .map(|i| {
+                let f = schema.field(i);
+                (f.name().clone(), f.data_type().clone())
+            })
+            .unwrap_or_else(|| (wm.to_string(), DataType::Utf8View))
+    }
+
+    fn collect_all_partitions(&self, res: StatementResult) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
+        let mut rows = res.data;
+        if res.total_partitions > 1 && !res.statement_handle.is_empty() {
+            for p in 1..res.total_partitions {
+                rows.extend(self.client.fetch_partition(&res.statement_handle, p)?);
+            }
+        }
+        Ok(rows)
     }
 }
 
@@ -137,8 +168,10 @@ impl SourceMetadata for SnowflakeSource {
              WHERE UPPER(TABLE_SCHEMA) = UPPER('{}') AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
             quote_snowflake_ident(&self.database), escape_sql_string(&self.schema)
         );
+        let res = self.client.execute_sql(&sql, None)?;
+        let rows = self.collect_all_partitions(res)?;
         let mut out = Vec::new();
-        for row in self.client.execute_sql(&sql, None)?.data {
+        for row in rows {
             if let (Some(sch), Some(name)) = (row.first().and_then(|c| c.as_deref()), row.get(1).and_then(|c| c.as_deref())) {
                 if filter.namespaces.as_ref().is_some_and(|ns| !ns.iter().any(|n| n.eq_ignore_ascii_case(sch))) { continue; }
                 out.push(TableId::with_catalog(&self.database, sch, name));
@@ -153,7 +186,8 @@ impl SourceMetadata for SnowflakeSource {
         }
         let (db, sch, tbl) = self.resolve_target(table);
         let res = self.client.execute_sql(&build_inspect_columns_sql(db, sch, tbl), None)?;
-        let sc = parse_info_schema_columns(&res.data)
+        let rows = self.collect_all_partitions(res)?;
+        let sc = parse_info_schema_columns(&rows)
             .ok_or_else(|| ConnectorError::InvalidInput(format!("Snowflake table '{db}.{sch}.{tbl}' not found")))?;
         self.cached_schema = Some((table.clone(), Arc::clone(&sc)));
         Ok(TableSpec::new(table.clone(), sc, self.pk_columns.clone()))
@@ -162,8 +196,14 @@ impl SourceMetadata for SnowflakeSource {
 
 impl SplitEnumerator for SnowflakeSource {
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
+        if self.watermark_column.is_none() {
+            return Err(ConnectorError::PreflightRejected(
+                "Snowflake IncrementalBatch requires a non-empty watermark_column".into(),
+            ));
+        }
         self.cached_part0 = None;
         self.incremental_until = None;
+        self.incremental_empty = false;
         self.incremental_since = since.map(|cur| {
             serde_json::from_slice(cur.raw_bytes()).map_err(|e| ConnectorError::Protocol(format!("corrupt Snowflake watermark cursor: {e}")))
         }).transpose()?;
@@ -173,25 +213,27 @@ impl SplitEnumerator for SnowflakeSource {
     fn incremental_high_water(&mut self, table: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
         let Some(wm) = self.watermark_column.clone() else { return Ok(None); };
         let spec = self.table_spec(table)?;
-        let wm_dt = self.resolve_wm_type(&spec.schema, &wm);
+        let (wm_col, wm_dt) = self.resolve_wm_col(&spec.schema, &wm);
         let (db, sch, tbl) = self.resolve_target(table);
-        let (q_wm, fq) = (quote_snowflake_ident(&wm), qualify_table(db, sch, tbl));
+        let (q_wm, fq) = (quote_snowflake_ident(&wm_col), qualify_table(db, sch, tbl));
         let where_sql = match &self.incremental_since {
-            Some(lo) => format!(" WHERE {q_wm} > {}", format_watermark_sql_literal(&lo.value, &wm_dt)),
+            Some(lo) => format!(" WHERE {q_wm} > {}", try_format_watermark_sql_literal(&lo.value, &wm_dt)?),
             None => String::new(),
         };
         let res = self.client.execute_sql(&format!("SELECT MAX({q_wm}) FROM {fq}{where_sql}"), None)?;
         let Some(val) = res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()) else {
             self.incremental_until = self.incremental_since.clone();
+            self.incremental_empty = true;
             return encode_opt_wm(self.incremental_since.as_ref());
         };
         let hw = SnowflakeWatermarkCursor { value: val.to_string() };
         self.incremental_until = Some(hw.clone());
+        self.incremental_empty = false;
         encode_opt_wm(Some(&hw))
     }
 
-    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        self.watermark_column.is_none().then(|| OpaqueCursor::opaque_token(cursor.0.clone()))
+    fn extract_incremental_resume_cursor(&self, _cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        None
     }
 
     fn next_split(&mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
@@ -201,17 +243,24 @@ impl SplitEnumerator for SnowflakeSource {
             if st.exhausted || st.next_partition >= st.total_partitions { return Ok(None); }
             return Ok(Some(encode_partition_pair(st.handle, st.next_partition, st.total_partitions)?));
         }
-        if self.watermark_column.is_some() && self.incremental_since.is_some() && self.incremental_since == self.incremental_until {
+        if self.watermark_column.is_some()
+            && (self.incremental_empty || (self.incremental_since.is_some() && self.incremental_since == self.incremental_until))
+        {
             return Ok(None);
         }
         let (db, sch, tbl) = self.resolve_target(&spec.id);
         let cols = spec.schema.fields().iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
         let mut sql = format!("SELECT {cols} FROM {}", qualify_table(db, sch, tbl));
         if let Some(ref wm) = self.watermark_column {
-            let (wm_dt, q_wm) = (self.resolve_wm_type(&spec.schema, wm), quote_snowflake_ident(wm));
+            let (wm_col, wm_dt) = self.resolve_wm_col(&spec.schema, wm);
+            let q_wm = quote_snowflake_ident(&wm_col);
             let mut preds = Vec::new();
-            if let Some(ref lo) = self.incremental_since { preds.push(format!("{q_wm} > {}", format_watermark_sql_literal(&lo.value, &wm_dt))); }
-            if let Some(ref hi) = self.incremental_until { preds.push(format!("{q_wm} <= {}", format_watermark_sql_literal(&hi.value, &wm_dt))); }
+            if let Some(ref lo) = self.incremental_since {
+                preds.push(format!("{q_wm} > {}", try_format_watermark_sql_literal(&lo.value, &wm_dt)?));
+            }
+            if let Some(ref hi) = self.incremental_until {
+                preds.push(format!("{q_wm} <= {}", try_format_watermark_sql_literal(&hi.value, &wm_dt)?));
+            }
             if !preds.is_empty() { sql.push_str(&format!(" WHERE {}", preds.join(" AND "))); }
             sql.push_str(&format!(" ORDER BY {q_wm} ASC"));
         }
@@ -244,21 +293,40 @@ impl SplitReader for SnowflakeSource {
         let (db, sch, tbl) = self.resolve_target(&spec.id);
         let cols = spec.schema.fields().iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
         let psc = pk_batch.schema();
+        let pk_batch_idxs: Vec<usize> = spec.pk_columns.iter().enumerate().map(|(pos, pk)| {
+            if let Some(ci) = find_col_ci(&psc, pk) {
+                Ok(ci)
+            } else if pk_batch.num_columns() == spec.pk_columns.len() {
+                Ok(pos)
+            } else {
+                Err(ConnectorError::InvalidInput(format!("Snowflake PK column '{pk}' missing in pk_batch")))
+            }
+        }).collect::<Result<_, _>>()?;
+        let canonical_pks: Vec<String> = spec.pk_columns.iter()
+            .map(|pk| find_col_ci(&spec.schema, pk).map_or_else(|| pk.clone(), |i| spec.schema.field(i).name().clone()))
+            .collect();
         let mut tuples = Vec::with_capacity(pk_batch.num_rows());
         for r in 0..pk_batch.num_rows() {
-            let vals: Vec<String> = (0..pk_batch.num_columns())
-                .map(|c| format_arrow_sql_literal(pk_batch.column(c).as_ref(), r, psc.field(c), false))
+            let vals: Vec<String> = pk_batch_idxs.iter()
+                .map(|&ci| format_arrow_sql_literal(pk_batch.column(ci).as_ref(), r, psc.field(ci), false))
                 .collect::<Result<_, _>>()?;
             tuples.push(if vals.len() == 1 { vals[0].clone() } else { format!("({})", vals.join(", ")) });
         }
-        let lhs = if spec.pk_columns.len() == 1 {
-            quote_snowflake_ident(&spec.pk_columns[0])
+        let lhs = if canonical_pks.len() == 1 {
+            quote_snowflake_ident(&canonical_pks[0])
         } else {
-            format!("({})", spec.pk_columns.iter().map(|k| quote_snowflake_ident(k)).collect::<Vec<_>>().join(", "))
+            format!("({})", canonical_pks.iter().map(|k| quote_snowflake_ident(k)).collect::<Vec<_>>().join(", "))
         };
-        let sql = format!("SELECT {cols} FROM {} WHERE {lhs} IN ({})", qualify_table(db, sch, tbl), tuples.join(", "));
-        let res = self.client.execute_sql(&sql, None)?;
-        if res.data.is_empty() { return Ok(Some(Vec::new())); }
-        Ok(Some(vec![decode_sf_rows_to_delta_batch(&res.data, &spec.schema, self.pipeline_id, 1, 1)?]))
+        let fq = qualify_table(db, sch, tbl);
+        let mut out_batches = Vec::new();
+        for (chunk_idx, chunk) in tuples.chunks(SF_MAX_IN_LIST).enumerate() {
+            let sql = format!("SELECT {cols} FROM {fq} WHERE {lhs} IN ({})", chunk.join(", "));
+            let res = self.client.execute_sql(&sql, None)?;
+            let rows = self.collect_all_partitions(res)?;
+            if !rows.is_empty() {
+                out_batches.push(decode_sf_rows_to_delta_batch(&rows, &spec.schema, self.pipeline_id, 1, (chunk_idx + 1) as u32)?);
+            }
+        }
+        Ok(Some(out_batches))
     }
 }

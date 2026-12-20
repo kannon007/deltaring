@@ -4,6 +4,7 @@
 pub mod adbc_bridge;
 pub mod adbc_session;
 pub mod ipc_sidecar;
+mod ipc_zstd_guard;
 pub mod sidecar_bridge;
 pub mod sidecar_rpc;
 pub mod sidecar_transport;

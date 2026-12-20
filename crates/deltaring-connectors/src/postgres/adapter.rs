@@ -21,12 +21,12 @@ use crate::pg_wal::adapter_keyless::{
     read_keyless_split_in_tx, resolve_pk_pg_columns,
 };
 use crate::pg_wal::catalog::{
-    discover_database_tables_with_options, fetch_table_deltaring_batches_offline, quote_pg_ident,
-    DiscoveredPgTable,
+    discover_database_tables_with_options, fetch_table_deltaring_batches_offline_with_tx,
+    quote_pg_ident, DiscoveredPgTable,
 };
+use crate::pg_wal::copy_stream::{extract_single_bound, probe_single_pk_max, PgRangeCopyIter};
 use crate::pg_wal::pg_fast_snapshot::{
-    execute_range_copy_short_tx, plan_pk_ranges_from_pg_stats, FastSnapshotRangeConfig,
-    PgSnapshotRange, SnapshotRangeKind,
+    plan_pk_ranges_from_pg_stats, FastSnapshotRangeConfig, PgSnapshotRange, SnapshotRangeKind,
 };
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::vnode_scatter::scatter_batch_by_key_columns;
@@ -156,13 +156,16 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
                 _ => None,
             })
         });
-        let Some((lo, hi)) = matched else { return Ok(None); };
-        let bound = PgSplitBound {
-            lower_excl: lo.map(|s| vec![s]), upper_incl: hi.clone().map(|s| vec![s]), ..Default::default()
-        };
-        let next_cur = match hi {
+        let Some((lo, mut hi)) = matched else { return Ok(None); };
+        let next_cur = match hi.clone() {
             Some(upper) => PgSplitCursor::AfterKeyTuple(vec![upper]),
-            None => PgSplitCursor::Exhausted,
+            None => match probe_single_pk_max(self.client.borrow_mut(), &spec.id, &spec.pk_columns[0])? {
+                Some(max_v) => { hi = Some(max_v.clone()); PgSplitCursor::ExhaustedAtKeyTuple(vec![max_v]) }
+                None => lo.as_ref().map_or(PgSplitCursor::Exhausted, |p| PgSplitCursor::ExhaustedAtKeyTuple(vec![p.clone()])),
+            },
+        };
+        let bound = PgSplitBound {
+            lower_excl: lo.map(|s| vec![s]), upper_incl: hi.map(|s| vec![s]), ..Default::default()
         };
         let payload = serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let cur_bytes = serde_json::to_vec(&next_cur).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
@@ -288,7 +291,10 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
             let order_desc = pk_cols.iter().map(|c| format!("{} DESC", quote_pg_ident(&c.name))).collect::<Vec<_>>().join(", ");
             let tail_sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_desc} LIMIT 1");
             let tail_res = self.client.borrow_mut().query_rows(&tail_sql).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-            let Some(tail_row) = tail_res.rows.first() else { return Ok(None); };
+            let Some(tail_row) = tail_res.rows.first() else {
+                self.close_snapshot_tx_commit()?;
+                return Ok(None);
+            };
             let tail_pk = extract_pg_pk_row(tail_row)?;
             let bound = PgSplitBound { lower_excl: lower_tuple, upper_incl: Some(tail_pk.clone()), ..Default::default() };
             let payload = serde_json::to_vec(&bound).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
@@ -326,44 +332,43 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
         let bound: PgSplitBound = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("invalid PgSplitBound payload: {e}")))?;
 
+        if !spec.pk_columns.is_empty() && !self.snapshot_tx_open && spec.pk_columns.len() == 1 {
+            let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
+            let range = PgSnapshotRange {
+                range_id: split.split_id,
+                kind: SnapshotRangeKind::PkRange {
+                    pk_col: pk_cols[0].name.clone(), pk_type_oid: pk_cols[0].type_oid,
+                    lower_excl: extract_single_bound(&bound.lower_excl)?, upper_incl: extract_single_bound(&bound.upper_incl)?,
+                },
+                estimated_rows: 0,
+            };
+            let scatter = self.scatter_vnodes.then(|| spec.pk_columns.clone());
+            return Ok(Box::new(PgRangeCopyIter::start(
+                self.client.borrow_mut(), &discovered, &range, &self.fast_snap_cfg,
+                self.pipeline_id, discovered.rel_oid, 1, 0, scatter,
+            )?));
+        }
+
         let raw_batches = if spec.pk_columns.is_empty() {
             self.ensure_snapshot_tx()?;
             match read_keyless_split_in_tx(self.client.borrow_mut(), &discovered, &bound, self.pipeline_id) {
                 Ok(bs) => bs,
                 Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)),
             }
-        } else if !self.snapshot_tx_open && spec.pk_columns.len() == 1 {
-            let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
-            let one = |opt: &Option<Vec<String>>| -> Result<Option<String>, ConnectorError> {
-                match opt {
-                    None => Ok(None),
-                    Some(v) if v.len() == 1 => Ok(Some(v[0].clone())),
-                    Some(v) => Err(ConnectorError::Protocol(format!("split bound tuple arity mismatch: expected 1, got {}", v.len()))),
-                }
-            };
-            let range = PgSnapshotRange {
-                range_id: split.split_id,
-                kind: SnapshotRangeKind::PkRange {
-                    pk_col: pk_cols[0].name.clone(), pk_type_oid: pk_cols[0].type_oid,
-                    lower_excl: one(&bound.lower_excl)?, upper_incl: one(&bound.upper_incl)?,
-                },
-                estimated_rows: 0,
-            };
-            let mut batches = Vec::new();
-            execute_range_copy_short_tx(
-                self.client.borrow_mut(), &discovered, &range, &self.fast_snap_cfg,
-                self.pipeline_id, discovered.rel_oid, 1, 0, |b| { batches.push(b); Ok(()) },
-            )
-            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-            batches
         } else {
             let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
             let where_clause = build_tuple_bound_where(&pk_cols, &bound)?;
-            fetch_table_deltaring_batches_offline(
+            let in_open_tx = self.snapshot_tx_open;
+            match fetch_table_deltaring_batches_offline_with_tx(
                 self.client.borrow_mut(), &discovered, where_clause.as_deref(),
-                4096, self.pipeline_id, discovered.rel_oid, 1, 0,
-            )
-            .map_err(|e| ConnectorError::Protocol(e.to_string()))?
+                4096, self.pipeline_id, discovered.rel_oid, 1, 0, in_open_tx,
+            ) {
+                Ok(bs) => bs,
+                Err(e) => {
+                    let err = ConnectorError::Protocol(e.to_string());
+                    return Err(if in_open_tx { self.rollback_snapshot_tx_on_err(err) } else { err });
+                }
+            }
         };
 
         if !self.scatter_vnodes || spec.pk_columns.is_empty() {
@@ -426,6 +431,10 @@ mod tests {
         s.read_exact(&mut sbody).unwrap();
         write_frame(&mut s, b'R', &0i32.to_be_bytes());
         write_frame(&mut s, b'Z', b"I");
+        let (t, _) = read_frontend_frame(&mut s);
+        assert_eq!(t, b'Q');
+        write_frame(&mut s, b'C', b"SET\0");
+        write_frame(&mut s, b'Z', b"I");
         s
     }
 
@@ -467,7 +476,15 @@ mod tests {
             write_frame(&mut s, b'C', b"SELECT 1\0");
             write_frame(&mut s, b'Z', b"I");
 
-            // 3) read_split on split 0: short-tx COPY (no ORDER BY LIMIT/OFFSET!)
+            // 2b) Final planned range probes O(1) index tail PK for ExhaustedAtKeyTuple incremental resume
+            let (t, q) = read_frontend_frame(&mut s);
+            assert_eq!(t, b'Q');
+            assert!(std::str::from_utf8(&q).unwrap().contains("ORDER BY \"id\" DESC LIMIT 1"));
+            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"450")]));
+            write_frame(&mut s, b'C', b"SELECT 1\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            // 3) read_split on split 0: streaming short-tx COPY (no ORDER BY LIMIT/OFFSET!)
             let (t, q) = read_frontend_frame(&mut s);
             assert_eq!(t, b'Q');
             assert_eq!(q, b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY\0");
@@ -514,7 +531,7 @@ mod tests {
             adapter.cache_by_ns.insert("public".into(), vec![tbl.clone()]);
             let spec = TableSpec::new(TableId::new("public", "orders"), tbl.to_arrow_schema(), vec!["id".into()]);
 
-            // Enumerate all 4 zero-scan splits without any ORDER BY LIMIT/OFFSET queries.
+            // Enumerate all 4 zero-scan splits and preserve ExhaustedAtKeyTuple for incremental resume!
             let mut splits = Vec::new();
             let mut cur = None;
             while let Some((split, next_cur)) = adapter.next_split(&spec, cur.as_ref(), 4096).unwrap() {
@@ -522,14 +539,101 @@ mod tests {
                 cur = Some(next_cur);
             }
             assert_eq!(splits.len(), 4);
+            let final_cur = cur.as_ref().unwrap();
+            let resume = adapter.extract_incremental_resume_cursor(final_cur).expect("must preserve incremental resume cursor");
+            assert_eq!(
+                serde_json::from_slice::<PgSplitCursor>(resume.raw_bytes()).unwrap(),
+                PgSplitCursor::AfterKeyTuple(vec!["450".into()])
+            );
 
-            // Read split 0 via short-tx COPY.
+            // Read split 0 via streaming short-tx COPY.
             let batches: Vec<DeltaBatch> = adapter.read_split(&spec, &splits[0]).unwrap().collect::<Result<_, _>>().unwrap();
             assert_eq!(batches.len(), 1);
             let ids = batches[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
             assert_eq!(ids.values(), &[10, 20]);
         }
 
+        client.close().unwrap();
+        srv.join().unwrap();
+    }
+
+    fn encode_row_desc(cols: &[(&str, u32, i32)]) -> Vec<u8> {
+        let mut td = Vec::new();
+        td.extend_from_slice(&(cols.len() as i16).to_be_bytes());
+        for &(name, oid, typmod) in cols {
+            td.extend_from_slice(name.as_bytes()); td.push(0);
+            td.extend_from_slice(&0u32.to_be_bytes());
+            td.extend_from_slice(&0i16.to_be_bytes());
+            td.extend_from_slice(&oid.to_be_bytes());
+            td.extend_from_slice(&(-1i16).to_be_bytes());
+            td.extend_from_slice(&typmod.to_be_bytes());
+            td.extend_from_slice(&0i16.to_be_bytes());
+        }
+        td
+    }
+
+    #[test]
+    fn exported_snapshot_on_keyed_table_preserves_pinned_tx_across_multiple_splits() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let mut s = accept_pg_startup(&listener);
+            // 1) pin_exported_snapshot -> BEGIN ... + SET TRANSACTION SNAPSHOT
+            let (_, q_beg) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_beg).unwrap().contains("REPEATABLE READ"));
+            write_frame(&mut s, b'C', b"BEGIN\0");
+            write_frame(&mut s, b'Z', b"T");
+            let (_, q_snap) = read_frontend_frame(&mut s);
+            assert!(std::str::from_utf8(&q_snap).unwrap().contains("SET TRANSACTION SNAPSHOT '00000003-00000001-1'"));
+            write_frame(&mut s, b'C', b"SET\0");
+            write_frame(&mut s, b'Z', b"T");
+
+            // 2) Split 0 & Split 1 reads MUST NOT emit BEGIN or COMMIT!
+            for expected_val in [b"10".as_slice(), b"20".as_slice()] {
+                let (t, q) = read_frontend_frame(&mut s);
+                assert_eq!(t, b'Q');
+                let sql = std::str::from_utf8(&q).unwrap();
+                assert!(sql.starts_with("SELECT \"id\" FROM \"public\".\"orders\""), "unexpected nested tx stmt: {sql}");
+                write_frame(&mut s, b'T', &encode_row_desc(&[("id", 20, -1)]));
+                write_frame(&mut s, b'D', &encode_data_row(&[Some(expected_val)]));
+                write_frame(&mut s, b'C', b"SELECT 1\0");
+                write_frame(&mut s, b'Z', b"T");
+            }
+
+            // 3) Exhausted cursor closes pinned snapshot tx cleanly via COMMIT
+            let (_, q_fin) = read_frontend_frame(&mut s);
+            assert_eq!(q_fin, b"COMMIT;\0");
+            write_frame(&mut s, b'C', b"COMMIT\0");
+            write_frame(&mut s, b'Z', b"I");
+
+            let (x, _) = read_frontend_frame(&mut s);
+            assert_eq!(x, b'X');
+        });
+
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "pguser", "testdb");
+        let mut client = PgQueryClient::connect(&cfg).unwrap();
+        {
+            let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            let tbl = DiscoveredPgTable {
+                rel_oid: 16384, namespace: "public".into(), name: "orders".into(),
+                relkind: b'r', replica_identity: b'd',
+                columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }],
+                pk_columns: vec!["id".into()],
+            };
+            adapter.cache_by_ns.insert("public".into(), vec![tbl.clone()]);
+            let spec = TableSpec::new(TableId::new("public", "orders"), tbl.to_arrow_schema(), vec!["id".into()]);
+
+            adapter.pin_exported_snapshot("00000003-00000001-1").unwrap();
+            let s0 = SplitDesc { split_id: 0, payload: serde_json::to_vec(&PgSplitBound { upper_incl: Some(vec!["10".into()]), ..Default::default() }).unwrap() };
+            let s1 = SplitDesc { split_id: 1, payload: serde_json::to_vec(&PgSplitBound { lower_excl: Some(vec!["10".into()]), upper_incl: Some(vec!["20".into()]), ..Default::default() }).unwrap() };
+
+            let b0: Vec<_> = adapter.read_split(&spec, &s0).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(b0[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+            let b1: Vec<_> = adapter.read_split(&spec, &s1).unwrap().collect::<Result<_, _>>().unwrap();
+            assert_eq!(b1[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 20);
+            let done_cur = SplitCursor(serde_json::to_vec(&PgSplitCursor::Exhausted).unwrap());
+            assert!(adapter.next_split(&spec, Some(&done_cur), 100).unwrap().is_none());
+        }
         client.close().unwrap();
         srv.join().unwrap();
     }

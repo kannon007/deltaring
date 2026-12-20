@@ -143,29 +143,15 @@ where
     let mut preview_ledger = ckpt.iron_ledger.clone();
     if let Err(e) = preview_ledger.merge(&prep.epoch_ledger) {
         let chained = abort_and_chain(sink, &prep.active_label, Some(&prep.token), e);
-        return Err(abort_staged_state(
-            chained,
-            fp_session.as_deref_mut(),
-            stage.as_deref_mut(),
-            &mut prep.staged_ring,
-        ));
+        return Err(abort_staged_state(chained, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
     }
-
-    let rotated_dlq = match ckpt_store.persist_structured_dlq(
-        cfg.pipeline_id,
-        prep.eff_ord,
-        prep.epoch_id,
-        &prep.structured_dlq,
+    let (rotated_dlq, pending_dlq_unlinks) = match ckpt_store.stage_structured_dlq(
+        cfg.pipeline_id, prep.eff_ord, prep.epoch_id, &prep.structured_dlq,
     ) {
-        Ok(n) => n,
+        Ok(pair) => pair,
         Err(e) => {
             let chained = abort_and_chain(sink, &prep.active_label, Some(&prep.token), e);
-            return Err(abort_staged_state(
-                chained,
-                fp_session.as_deref_mut(),
-                stage.as_deref_mut(),
-                &mut prep.staged_ring,
-            ));
+            return Err(abort_staged_state(chained, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
         }
     };
 
@@ -180,76 +166,59 @@ where
         staged.iron_ledger = preview_ledger;
         staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(rotated_dlq);
         if !prep.preview_checksums.is_empty() {
-            staged
-                .table_numeric_checksums
-                .insert(prep.tbl_key.clone(), prep.preview_checksums);
+            staged.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
         }
         staged.state.table_progress.insert(prep.tbl_key, final_prog);
         staged.state.pending_sink_tokens.push(PendingSinkCommit {
-            table: sink.table_id().clone(),
-            epoch_id: prep.epoch_id,
-            txn_label: prep.active_label.clone(),
-            token_bytes: prep.token.0.clone(),
+            table: sink.table_id().clone(), epoch_id: prep.epoch_id,
+            txn_label: prep.active_label.clone(), token_bytes: prep.token.0.clone(),
         });
         if let Err(save_err) = ckpt_store.save(&staged) {
+            ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
             let chained = abort_and_chain(sink, &prep.active_label, Some(&prep.token), save_err);
-            return Err(abort_staged_state(
-                chained,
-                fp_session.as_deref_mut(),
-                stage.as_deref_mut(),
-                &mut prep.staged_ring,
-            ));
+            return Err(abort_staged_state(chained, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
         }
+        ckpt_store.commit_dlq_rotations(&pending_dlq_unlinks);
         *ckpt = staged.clone();
-        if cfg.fault_hook == SyncFaultHook::CrashAfterManifestBeforeCommit {
-            return Err(ConnectorError::Transport(
-                "injected fault: CrashAfterManifestBeforeCommit".into(),
-            ));
+        let w2_res = if cfg.fault_hook == SyncFaultHook::CrashAfterManifestBeforeCommit {
+            Err(ConnectorError::Transport("injected fault: CrashAfterManifestBeforeCommit".into()))
+        } else {
+            sink.commit_epoch(&prep.token).and_then(|_| {
+                staged.state.pending_sink_tokens.retain(|p| !(p.table == *sink.table_id() && p.epoch_id == prep.epoch_id));
+                ckpt_store.save(&staged)
+            })
+        };
+        if let Err(w2_err) = w2_res {
+            if let (Some(s), Some(sr)) = (stage.as_deref_mut(), prep.staged_ring.take()) {
+                s.stash_pending_w2_epoch(sr);
+            }
+            return Err(w2_err);
         }
-        sink.commit_epoch(&prep.token)?;
-        staged
-            .state
-            .pending_sink_tokens
-            .retain(|p| !(p.table == *sink.table_id() && p.epoch_id == prep.epoch_id));
-        ckpt_store.save(&staged)?;
         *ckpt = staged;
     } else {
         let mut fenced = ckpt.clone();
-        fenced.state.inflight_epoch_fences.insert(
-            prep.tbl_key.clone(),
-            InFlightEpochFence {
-                table: sink.table_id().clone(),
-                epoch_id: prep.epoch_id,
-                txn_label: prep.active_label.clone(),
-                attempt: prep.next_attempt,
-                payload_hash: prep.payload_hash,
-                upper_cursor: final_prog.committed_cursor.clone(),
-                split_desc: fenced_split_desc,
-                split_cursor: final_prog.split_cursor.clone(),
-            },
-        );
+        fenced.state.inflight_epoch_fences.insert(prep.tbl_key.clone(), InFlightEpochFence {
+            table: sink.table_id().clone(), epoch_id: prep.epoch_id, txn_label: prep.active_label.clone(),
+            attempt: prep.next_attempt, payload_hash: prep.payload_hash,
+            upper_cursor: final_prog.committed_cursor.clone(),
+            split_desc: fenced_split_desc, split_cursor: final_prog.split_cursor.clone(),
+        });
         if let Err(save_err) = ckpt_store.save(&fenced) {
+            ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
             let chained = abort_and_chain(sink, &prep.active_label, Some(&prep.token), save_err);
-            return Err(abort_staged_state(
-                chained,
-                fp_session.as_deref_mut(),
-                stage.as_deref_mut(),
-                &mut prep.staged_ring,
-            ));
+            return Err(abort_staged_state(chained, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
         }
         *ckpt = fenced.clone();
         if cfg.fault_hook == SyncFaultHook::CrashAfterManifestBeforeCommit {
-            let fault =
-                ConnectorError::Transport("injected fault: CrashAfterManifestBeforeCommit".into());
+            ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
+            let fault = ConnectorError::Transport("injected fault: CrashAfterManifestBeforeCommit".into());
             let chained = abort_and_chain(sink, &prep.active_label, Some(&prep.token), fault);
-            return Err(abort_staged_state(
-                chained,
-                fp_session.as_deref_mut(),
-                stage.as_deref_mut(),
-                &mut prep.staged_ring,
-            ));
+            return Err(abort_staged_state(chained, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
         }
-        sink.commit_epoch(&prep.token)?;
+        if let Err(commit_err) = sink.commit_epoch(&prep.token) {
+            ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
+            return Err(abort_staged_state(commit_err, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
+        }
         let mut committed = fenced;
         committed.state.inflight_epoch_fences.remove(&prep.tbl_key);
         committed.committed_epoch = committed.committed_epoch.saturating_add(1);
@@ -257,12 +226,14 @@ where
         committed.iron_ledger = preview_ledger;
         committed.rotated_dlq_rows = committed.rotated_dlq_rows.saturating_add(rotated_dlq);
         if !prep.preview_checksums.is_empty() {
-            committed
-                .table_numeric_checksums
-                .insert(prep.tbl_key.clone(), prep.preview_checksums);
+            committed.table_numeric_checksums.insert(prep.tbl_key.clone(), prep.preview_checksums);
         }
         committed.state.table_progress.insert(prep.tbl_key, final_prog);
-        ckpt_store.save(&committed)?;
+        if let Err(save2_err) = ckpt_store.save(&committed) {
+            ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
+            return Err(abort_staged_state(save2_err, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
+        }
+        ckpt_store.commit_dlq_rotations(&pending_dlq_unlinks);
         *ckpt = committed;
     }
 
@@ -370,7 +341,15 @@ where
     K: TransactionalTableSink + ?Sized,
     C: SyncCheckpointStore,
 {
-    let _ = drain_pending_2pc_for_table(sink, ckpt, ckpt_store)?;
+    let drained = drain_pending_2pc_for_table(sink, ckpt, ckpt_store)?;
+    if drained > 0 {
+        if let Some(fp) = fp_session.as_deref_mut() {
+            fp.publish_staged_if_pending()?;
+        }
+        if let Some(s) = stage.as_deref_mut() {
+            s.publish_pending_w2_epoch()?;
+        }
+    }
     let inputs = build_prepare_inputs(
         sink.table_id(),
         ckpt,

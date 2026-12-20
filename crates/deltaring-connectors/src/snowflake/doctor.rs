@@ -13,7 +13,7 @@ use deltaring_connector::{
 
 use crate::lakehouse::S3SyncBackend;
 use crate::snowflake::client::SnowflakeClient;
-use crate::snowflake::sql::{build_inspect_columns_sql, parse_info_schema_columns};
+use crate::snowflake::sql::{build_inspect_columns_sql, parse_info_schema_columns, render_list_stage_sql};
 
 pub fn check_snowflake_source(
     cfg: &SnowflakeSourceConfig,
@@ -78,16 +78,22 @@ pub fn check_snowflake_sink(
                 Some("Set sink.snowflake.external_stage to a Snowflake S3 external stage name.".into()),
             ));
         } else {
-            let list_sql = format!("LIST @{stage}");
-            match client.execute_sql(&list_sql, None) {
-                Ok(res) => checks.push(DoctorCheck::pass(
-                    "sink.snowflake.external_stage",
-                    scrub(format!("LIST @{stage} succeeded ({} object(s) visible)", res.data.len())),
-                )),
+            match render_list_stage_sql(stage) {
+                Ok(list_sql) => match client.execute_sql(&list_sql, None) {
+                    Ok(res) => checks.push(DoctorCheck::pass(
+                        "sink.snowflake.external_stage",
+                        scrub(format!("{list_sql} succeeded ({} object(s) visible)", res.data.len())),
+                    )),
+                    Err(e) => checks.push(DoctorCheck::fail(
+                        "sink.snowflake.external_stage",
+                        scrub(e.to_string()),
+                        Some(format!("GRANT USAGE ON STAGE {stage} TO ROLE <role>;")),
+                    )),
+                },
                 Err(e) => checks.push(DoctorCheck::fail(
                     "sink.snowflake.external_stage",
                     scrub(e.to_string()),
-                    Some(format!("GRANT USAGE ON STAGE {stage} TO ROLE <role>;")),
+                    Some("Set sink.snowflake.external_stage to a valid Snowflake stage identifier.".into()),
                 )),
             }
         }

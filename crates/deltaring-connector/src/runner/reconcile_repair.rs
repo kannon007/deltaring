@@ -85,23 +85,17 @@ pub(crate) fn repair_drifted_table(
     let (sink_spec, _) = align_sink_table_schema(source.capabilities(), eff_spec, &mut *sink, &cfg)?;
     let (mut total_upserts, mut total_deletes, mut used_fast) = (0u64, 0u64, false);
 
-    // 1. Optional bounded paginated KeyTracked Fjall index fast path (`scan_prefix_page` + `read_rows_by_pks`).
+    // 1. Optional bounded per-page KeyTracked Fjall index fast path (`scan_prefix_page` + `read_rows_by_pks`),
+    // applying any active transform (e.g. PII privacy masking) to `src_fast` before writing!
     if let Some(store) = key_store {
-        if let Some(pk_batch) = collect_key_tracked_pks_paginated(store, table_ord, drifted_vnodes, canon_spec)? {
-            if let (Some(src_fast), Some(dst_fast)) = (
-                source.read_rows_by_pks(src_native_spec, &pk_batch)?,
-                sink_reader.read_rows_by_pks(&sink_spec, &pk_batch)?,
-            ) {
-                used_fast = true;
-                let src_coll = collect_rows_from_batches(&src_fast, canon_spec, vnode_count, &drifted_set)?;
-                let dst_coll = collect_rows_from_batches(&dst_fast, canon_spec, vnode_count, &drifted_set)?;
-                let (u, d) = apply_bucket_delta(
-                    &src_coll, &dst_coll, canon_spec, &sink_spec, &mut *sink, ckpt_store, &cfg, pipeline_id,
-                )?;
-                total_upserts += u;
-                total_deletes += d;
-            }
-        }
+        let (u, d, ran) = run_key_tracked_fast_path(
+            store, table_ord, drifted_vnodes, &drifted_set, vnode_count,
+            source, sink_reader, &mut *sink, ckpt_store, src_native_spec,
+            canon_spec, &sink_spec, &cfg, pipeline_id, transform.as_deref_mut(),
+        )?;
+        used_fast = ran;
+        total_upserts += u;
+        total_deletes += d;
     }
 
     // 2. Universal streaming bucket-filtered pass (re-open sink reader if Step 1 committed).
@@ -162,48 +156,68 @@ pub(crate) fn repair_drifted_table(
     })
 }
 
-/// R1-bounded paginated Fjall prefix scan (`scan_prefix_page`) collecting PK rows strictly inside `drifted_vnodes`.
-fn collect_key_tracked_pks_paginated(
-    store: &dyn StateStore,
-    table_ord: u32,
-    drifted_vnodes: &[u16],
-    canon_spec: &TableSpec,
-) -> Result<Option<RecordBatch>, ConnectorError> {
+/// R1-bounded per-page Fjall prefix scan (`scan_prefix_page`) applying `read_rows_by_pks`
+/// and optional `BatchTransformStage` one page (`<= 1024` PKs / `<= 4 MiB`) at a time.
+#[allow(clippy::too_many_arguments)]
+fn run_key_tracked_fast_path(
+    store: &dyn StateStore, table_ord: u32, drifted_vnodes: &[u16], drifted_set: &HashSet<u16>,
+    vnode_count: u32, source: &mut dyn ManagedBatchSource, sink_reader: &mut dyn ManagedBatchSource,
+    sink: &mut dyn crate::runner::ManagedTableSink, ckpt_store: &mut FsSyncCheckpointStore,
+    src_native_spec: &TableSpec, canon_spec: &TableSpec, sink_spec: &TableSpec,
+    cfg: &SyncRunnerConfig, pipeline_id: u32,
+    mut transform: Option<&mut (dyn BatchTransformStage + 'static)>,
+) -> Result<(u64, u64, bool), ConnectorError> {
     let prefix = table_ord.to_be_bytes();
-    let pk_fields: Vec<SortField> = canon_spec
-        .pk_columns
-        .iter()
-        .map(|k| {
-            let idx = canon_spec.schema.index_of(k)?;
-            Ok(SortField::new(canonical_fingerprint_type(canon_spec.schema.field(idx))))
-        })
-        .collect::<Result<_, ConnectorError>>()?;
+    let pk_fields: Vec<SortField> = canon_spec.pk_columns.iter().map(|k| {
+        let idx = canon_spec.schema.index_of(k)?;
+        Ok(SortField::new(canonical_fingerprint_type(canon_spec.schema.field(idx))))
+    }).collect::<Result<_, ConnectorError>>()?;
     let conv = RowConverter::new(pk_fields)?;
-    let mut raw_keys: Vec<Vec<u8>> = Vec::new();
-    for &vnode in drifted_vnodes {
+    let (mut upserts, mut deletes, mut used_fast, mut ep) = (0u64, 0u64, false, 1u64);
+    'vnodes: for &vnode in drifted_vnodes {
         let mut cursor: Option<Vec<u8>> = None;
         loop {
             let page = store.scan_prefix_page(
                 vnode, FINGERPRINT_OPERATOR_ID, &prefix, cursor.as_deref(), KEY_SCAN_PAGE_ITEMS, KEY_SCAN_PAGE_BYTES,
             )?;
-            for (k, _) in page.items {
-                if let Some(pk) = k.strip_prefix(&prefix) { raw_keys.push(pk.to_vec()); }
-            }
+            let raw_keys: Vec<Vec<u8>> = page.items.into_iter()
+                .filter_map(|(k, _)| k.strip_prefix(&prefix).map(|pk| pk.to_vec()))
+                .collect();
             cursor = page.next_cursor;
+            if !raw_keys.is_empty() {
+                let parser = conv.parser();
+                let rows: Vec<_> = raw_keys.iter().map(|b| parser.parse(b)).collect();
+                let arrays = conv.convert_rows(rows)?;
+                let fields: Vec<arrow_schema::Field> = canon_spec.pk_columns.iter().zip(arrays.iter())
+                    .map(|(name, arr)| arrow_schema::Field::new(name, arr.data_type().clone(), true))
+                    .collect();
+                let pk_batch = RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)?;
+                let (Some(src_raw), Some(dst_fast)) = (
+                    source.read_rows_by_pks(src_native_spec, &pk_batch)?,
+                    sink_reader.read_rows_by_pks(sink_spec, &pk_batch)?,
+                ) else {
+                    break 'vnodes;
+                };
+                used_fast = true;
+                let src_eff = if let Some(tr) = transform.as_deref_mut() {
+                    let cbs: Vec<_> = src_raw.into_iter().map(ChangelogBatch::from_deltaring).collect();
+                    let out = tr.transform_and_stage_epoch(&src_native_spec.id, ep, &cbs)?;
+                    if let Some(sr) = out.staged_ring { let _ = tr.abort_staged_epoch(sr); }
+                    ep += 1;
+                    out.batches.into_iter().map(|c| c.batch).collect()
+                } else {
+                    src_raw
+                };
+                let src_coll = collect_rows_from_batches(&src_eff, canon_spec, vnode_count, drifted_set)?;
+                let dst_coll = collect_rows_from_batches(&dst_fast, canon_spec, vnode_count, drifted_set)?;
+                let (u, d) = apply_bucket_delta(&src_coll, &dst_coll, canon_spec, sink_spec, sink, ckpt_store, cfg, pipeline_id)?;
+                upserts += u;
+                deletes += d;
+            }
             if cursor.is_none() { break; }
         }
     }
-    if raw_keys.is_empty() { return Ok(None); }
-    let parser = conv.parser();
-    let rows: Vec<_> = raw_keys.iter().map(|b| parser.parse(b)).collect();
-    let arrays = conv.convert_rows(rows)?;
-    let fields: Vec<arrow_schema::Field> = canon_spec
-        .pk_columns
-        .iter()
-        .zip(arrays.iter())
-        .map(|(name, arr)| arrow_schema::Field::new(name, arr.data_type().clone(), true))
-        .collect();
-    Ok(Some(RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), arrays)?))
+    Ok((upserts, deletes, used_fast))
 }
 
 struct BucketRowCollector {

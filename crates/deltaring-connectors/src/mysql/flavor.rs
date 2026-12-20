@@ -93,6 +93,28 @@ impl fmt::Display for MysqlServerFlavor {
     }
 }
 
+/// Parses leading `major.minor.patch` numeric version tuple from a MySQL server banner
+/// (e.g. `"8.0.36-0ubuntu0"`, `"5.7.44-log"`, `"8.0.19"`).
+pub fn parse_mysql_version_tuple(server_version: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = server_version.trim().split('.');
+    let parse_leading = |s: &str| -> Option<u32> {
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        (!digits.is_empty()).then(|| digits.parse::<u32>().ok())?
+    };
+    let major = parse_leading(parts.next()?)?;
+    let minor = parse_leading(parts.next()?)?;
+    let patch = parts.next().and_then(parse_leading).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// Returns `true` strictly for upstream MySQL `>= 8.0.19` where `VALUES (...) AS _qn` row-alias
+/// syntax is supported. MariaDB, TiDB, OceanBase, PolarDB, and MySQL `< 8.0.19` must use portable
+/// `VALUES(col)`.
+pub fn supports_insert_row_alias(flavor: MysqlServerFlavor, server_version: &str) -> bool {
+    flavor == MysqlServerFlavor::Mysql8
+        && parse_mysql_version_tuple(server_version).is_some_and(|v| v >= (8, 0, 19))
+}
+
 /// Detects MySQL wire-compatible server flavor from the handshake `server_version` banner.
 pub fn detect_mysql_flavor(server_version: &str) -> MysqlServerFlavor {
     let lower = server_version.to_ascii_lowercase();
@@ -186,5 +208,18 @@ mod tests {
         assert!(!is_tolerable_startup_server_error(&ok_err(1053)));
         assert!(!is_tolerable_startup_server_error(&ok_err(2006)));
         assert!(!is_tolerable_startup_server_error(&MysqlError::Io("eof".into())));
+    }
+
+    #[test]
+    fn insert_row_alias_strictly_gated_to_mysql_8_0_19_plus() {
+        assert!(supports_insert_row_alias(MysqlServerFlavor::Mysql8, "8.0.19"));
+        assert!(supports_insert_row_alias(MysqlServerFlavor::Mysql8, "8.0.36-0ubuntu0"));
+        assert!(supports_insert_row_alias(MysqlServerFlavor::Mysql8, "8.4.3-Percona"));
+        assert!(!supports_insert_row_alias(MysqlServerFlavor::Mysql8, "8.0.18"));
+        assert!(!supports_insert_row_alias(MysqlServerFlavor::Mysql8, "5.7.44-log"));
+        assert!(!supports_insert_row_alias(MysqlServerFlavor::MariaDb, "11.4.2-MariaDB"));
+        assert!(!supports_insert_row_alias(MysqlServerFlavor::TiDb, "8.0.11-TiDB-v8.1.0"));
+        assert!(!supports_insert_row_alias(MysqlServerFlavor::OceanBase, "5.7.25-OceanBase_CE-v4.2.1.0"));
+        assert!(!supports_insert_row_alias(MysqlServerFlavor::PolarDb, "8.0.2-X-Cluster-8.4.19"));
     }
 }

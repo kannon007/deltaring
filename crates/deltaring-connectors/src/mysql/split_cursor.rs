@@ -84,6 +84,12 @@ pub(crate) fn build_mysql_lex_predicate(
     op: &str,
     inclusive: bool,
 ) -> Result<String, MysqlError> {
+    if qpks.is_empty() || qpks.len() != spec.pk_columns.len() || vals.len() != qpks.len() {
+        return Err(MysqlError::Protocol(format!(
+            "MySQL PK bound arity mismatch: pk_columns={}, qpks={}, vals={}",
+            spec.pk_columns.len(), qpks.len(), vals.len()
+        )));
+    }
     let mut lits = Vec::with_capacity(qpks.len());
     for (pk_name, tok) in spec.pk_columns.iter().zip(vals.iter()) {
         let (_, f) = spec.schema.column_with_name(pk_name).ok_or_else(|| MysqlError::Protocol(format!("missing PK '{pk_name}'")))?;
@@ -103,4 +109,24 @@ pub(crate) fn build_mysql_lex_predicate(
         disj.push(format!("({})", eq.join(" AND ")));
     }
     Ok(format!("({})", disj.join(" OR ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::TableId;
+    use super::*;
+
+    #[test]
+    fn lex_predicate_rejects_mismatched_pk_bound_arity() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let spec = TableSpec::new(TableId::new("db", "t"), schema, vec!["a".into(), "b".into()]);
+        let qpks = vec!["`a`".to_string(), "`b`".to_string()];
+        assert!(build_mysql_lex_predicate(&spec, &qpks, &[MysqlPkToken::Text("1".into())], ">", false).is_err());
+        assert!(build_mysql_lex_predicate(&spec, &[], &[], ">", false).is_err());
+    }
 }

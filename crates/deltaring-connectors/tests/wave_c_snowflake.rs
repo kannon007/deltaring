@@ -814,7 +814,7 @@ fn sink_external_s3_stage_parquet_copy_merge_and_abort_cleanup() {
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 1))
         && s.contains("COPY INTO \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\"")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 2))
-        && s.contains("MERGE INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" AS t USING \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\" AS s")));
+        && s.contains("MERGE INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" AS t USING (SELECT * FROM \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\" QUALIFY ROW_NUMBER() OVER (PARTITION BY \"id\" ORDER BY \"_dr_seq\" DESC) = 1) AS s ON EQUAL_NULL(t.\"id\", s.\"id\")")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 3))
         && s.contains("DROP TABLE IF EXISTS \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\"")));
 }
@@ -1036,7 +1036,7 @@ fn ordered_changelog_composite_pk_and_s3_overwrite_table() {
     assert_eq!(res[0].num_rows(), 1);
 
     let log = sqls.lock().unwrap();
-    assert!(log.iter().any(|s| s.contains("ON t.\"tenant_id\" = s.\"tenant_id\" AND t.\"order_id\" = s.\"order_id\"")
+    assert!(log.iter().any(|s| s.contains("ON EQUAL_NULL(t.\"tenant_id\", s.\"tenant_id\") AND EQUAL_NULL(t.\"order_id\", s.\"order_id\")")
         && !s.contains("skip_dlq")));
     let trunc_pos = log.iter().position(|s| s.starts_with("TRUNCATE TABLE")).expect("truncate emitted");
     let stg_pos = log.iter().position(|s| s.contains("_DELTARING_STG_txn_s3_ovw")).expect("staging emitted");
@@ -1075,3 +1075,281 @@ fn sql_error_422_table_discovery_and_pkcs1_pem_support() {
     assert!(msg.contains("422") && msg.contains("001003") && msg.contains("42000"), "err: {msg}");
 }
 
+
+
+#[test]
+fn p0_p1_snowflake_security_account_url_status_url_and_202_partition_poll() {
+    let (_, pem) = gen_ephemeral_rsa();
+
+    // 1. Account normalization & TLS hostname mapping + injection rejection
+    assert_eq!(normalize_snowflake_account("myorg.my_acct"), "MYORG-MY_ACCT");
+    assert_eq!(normalize_snowflake_account("xy12345.us-east-1"), "XY12345");
+    let mut cfg_org = base_source_cfg("", &pem, Some("T"));
+    cfg_org.endpoint_override = None;
+    cfg_org.account = "my_org.my_acct".into();
+    assert_eq!(cfg_org.resolved_base_url(), "https://my-org-my-acct.snowflakecomputing.com");
+    cfg_org.account = "evil.com@attacker".into();
+    assert!(cfg_org.validate(false).is_err());
+
+    // Malicious external_stage rejected by config validation & doctor
+    let mut bad_stage_cfg = base_sink_cfg("https://acct.snowflakecomputing.com", &pem, SnowflakeLoadMode::ExternalS3Stage, None);
+    bad_stage_cfg.external_stage = Some("MY_STAGE; DROP TABLE x".into());
+    assert!(bad_stage_cfg.validate().is_err());
+
+    // 2. Cross-origin statementStatusUrl rejected without sending JWT to third-party server
+    let evil_hits = Arc::new(AtomicUsize::new(0));
+    let eh = Arc::clone(&evil_hits);
+    let evil_srv = MockHttpServer::start(move |_| {
+        eh.fetch_add(1, Ordering::SeqCst);
+        MockResp::json(200, &json!({ "statementHandle": "h", "data": [] }))
+    });
+    let evil_url = format!("{}/steal", evil_srv.url());
+    let part_202_count = Arc::new(AtomicUsize::new(0));
+    let p202 = Arc::clone(&part_202_count);
+    let sf_srv = MockHttpServer::start(move |req| {
+        if req.method == "POST" {
+            let sql = extract_sql(&req);
+            if sql == "SELECT EVIL_STATUS" {
+                return MockResp::json(202, &json!({
+                    "statementHandle": "h-evil",
+                    "statementStatusUrl": evil_url
+                }));
+            }
+            if sql == "SELECT HUGE_ERR" {
+                return MockResp::json(500, &json!({ "code": "500", "message": "Z".repeat(2000) }));
+            }
+            return MockResp::json(200, &json!({ "statementHandle": "h-ok", "data": [] }));
+        }
+        if req.method == "GET" && req.path.contains("partition=1") {
+            let n = p202.fetch_add(1, Ordering::SeqCst);
+            if n < 6 {
+                // 6 consecutive 202 responses (exceeds old 4-iteration bug!)
+                return MockResp::json(202, &json!({ "code": "333334" }));
+            }
+            return MockResp::json(200, &json!({ "data": [["42"]] }));
+        }
+        MockResp::empty(404)
+    });
+
+    let cfg = base_source_cfg(&sf_srv.url(), &pem, Some("T"));
+    let client = SnowflakeClient::from_source_config(&cfg).unwrap();
+    // Redacted Debug never leaks private_key_pem or JWT
+    let _ = client.mint_jwt().unwrap();
+    let dbg = format!("{client:?}");
+    assert!(!dbg.contains("BEGIN PRIVATE KEY"), "SnowflakeClient Debug leaked PEM: {dbg}");
+    assert!(dbg.contains("REDACTED"));
+
+    let err_ss = client.execute_sql("SELECT EVIL_STATUS", None).unwrap_err();
+    assert!(err_ss.to_string().contains("cross-origin"), "must reject cross-origin statementStatusUrl: {err_ss}");
+    assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+
+    let err_big = client.execute_sql("SELECT HUGE_ERR", None).unwrap_err().to_string();
+    assert!(err_big.len() < 700, "Snowflake error snippet must be capped <= 512B: len={}", err_big.len());
+
+    let part_rows = client.fetch_partition("h-part", 1).expect("6 x 202 partition polling must succeed");
+    assert_eq!(part_rows, vec![vec![Some("42".to_string())]]);
+    assert_eq!(part_202_count.load(Ordering::SeqCst), 7);
+}
+
+#[test]
+fn p0_p1_snowflake_uppercase_casing_retry_abort_watermark_and_multipartition_regressions() {
+    let (_, pem) = gen_ephemeral_rsa();
+    let (s3_srv, s3_store) = start_mock_s3();
+    let seen = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let seen_bg = Arc::clone(&seen);
+    let fail_stmt1_once = Arc::new(AtomicBool::new(true));
+    let fs1 = Arc::clone(&fail_stmt1_once);
+
+    let sf_srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.path.contains("/statements/h-list?partition=1") {
+            return MockResp::json(200, &json!({ "data": [["PUBLIC", "TBL_B"]] }));
+        }
+        if req.method == "GET" && req.path.contains("/statements/h-pk?partition=1") {
+            return MockResp::json(200, &json!({ "data": [["2", "beta", "1704067260.123456789"]] }));
+        }
+        let sql = extract_sql(&req);
+        seen_bg.lock().unwrap().push((req.path.clone(), sql.clone()));
+        if sql.contains("INFORMATION_SCHEMA.TABLES") {
+            return MockResp::json(200, &json!({
+                "statementHandle": "h-list",
+                "resultSetMetaData": { "partitionInfo": [{ "rowCount": 1 }, { "rowCount": 1 }] },
+                "data": [["PUBLIC", "TBL_A"]]
+            }));
+        }
+        if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+            // Standard UPPERCASE Snowflake columns + TABLE_SCHEMA/TABLE_NAME
+            return MockResp::json(200, &json!({
+                "statementHandle": "h-meta",
+                "data": [
+                    ["ID", "NUMBER", "NO", "38", "0", "PUBLIC", "ORDERS"],
+                    ["NAME", "VARCHAR", "YES", null, null, "PUBLIC", "ORDERS"],
+                    ["UPDATED_AT", "TIMESTAMP_NTZ", "YES", null, null, "PUBLIC", "ORDERS"]
+                ]
+            }));
+        }
+        if sql.contains("SELECT MAX(") {
+            // Empty table returns NULL max
+            return MockResp::json(200, &json!({ "statementHandle": "h-max", "data": [[null]] }));
+        }
+        if sql.contains("WHERE \"ID\" IN") {
+            return MockResp::json(200, &json!({
+                "statementHandle": "h-pk",
+                "resultSetMetaData": { "partitionInfo": [{ "rowCount": 1 }, { "rowCount": 1 }] },
+                "data": [["1", "alpha", "1704067260.000000000"]]
+            }));
+        }
+        // Fail 2nd INSERT chunk once with 422 (non-auto-retried by client) to test commit_epoch resume + retry=true
+        if sql.starts_with("INSERT INTO") && req.path.contains(&deterministic_request_id("txn_retry_sf", 1))
+            && fs1.swap(false, Ordering::SeqCst)
+        {
+            return MockResp::json(422, &json!({ "code": "000604", "message": "temporary fail" }));
+        }
+        MockResp::json(200, &json!({ "statementHandle": "h-ok", "data": [] }))
+    });
+
+    // 1. UPPERCASE Snowflake columns matched cleanly from lowercase Arrow input + commit_epoch retry resumes at stmt 1 with &retry=true
+    let tid = TableId::with_catalog("ANALYTICS", "PUBLIC", "orders");
+    let mut sink_cfg = base_sink_cfg(&sf_srv.url(), &pem, SnowflakeLoadMode::DirectSql, None);
+    sink_cfg.table_name = Some("orders".into());
+    sink_cfg.max_sql_rows_per_stmt = 1;
+    let mut sink = SnowflakeSink::from_config(&sink_cfg, &tid, &["id".into()], 1).unwrap();
+    let _ = sink.inspect_table(&tid).unwrap().expect("inspect uppercase table");
+
+    let lower_sc = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8View, true),
+    ]));
+    let rb = RecordBatch::try_new(
+        Arc::clone(&lower_sc),
+        vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(StringViewArray::from(vec!["a", "b"]))],
+    ).unwrap();
+    sink.begin_epoch("txn_retry_sf", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
+    let tok = sink.prepare_epoch("txn_retry_sf", 1).unwrap();
+    assert!(sink.commit_epoch(&tok).is_err(), "stmt 1 fails once");
+    assert_eq!(sink.commit_epoch(&tok).unwrap().physical_rows_written, 2, "retry resumes at stmt 1");
+
+    // Upsert with lowercase input against UPPERCASE Snowflake target emits "ID", "NAME", EQUAL_NULL(t."ID", s."ID")
+    sink.begin_epoch("txn_upper_mrg", 2, WriteMode::Upsert).unwrap();
+    sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: None }).unwrap();
+    let tok_m = sink.prepare_epoch("txn_upper_mrg", 2).unwrap();
+    sink.commit_epoch(&tok_m).unwrap();
+
+    // 2. ExternalS3Stage abort_by_label drops leaked _DELTARING_STG_<label>
+    let s3_cfg = base_sink_cfg(&sf_srv.url(), &pem, SnowflakeLoadMode::ExternalS3Stage, Some(base_s3_spec(&s3_srv.url())));
+    let mut s3_sink = SnowflakeSink::from_config(&s3_cfg, &tid, &["id".into()], 1).unwrap();
+    s3_sink.begin_epoch("txn_drop_stg", 3, WriteMode::Upsert).unwrap();
+    s3_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: None }).unwrap();
+    let tok_ab = s3_sink.prepare_epoch("txn_drop_stg", 3).unwrap();
+    s3_sink.abort_by_label("txn_drop_stg", Some(&tok_ab)).unwrap();
+    assert!(s3_store.lock().unwrap().live.is_empty());
+
+    // 3. Source: multi-partition list_tables & read_rows_by_pks, reject IncrementalBatch w/o wm, empty-table incremental_empty, nanosecond watermark & SQLi rejection
+    let src_no_wm_cfg = base_source_cfg(&sf_srv.url(), &pem, None);
+    let mut src_no_wm = SnowflakeSource::from_config(&src_no_wm_cfg, 1).unwrap();
+    assert!(src_no_wm.configure_incremental_from(&tid, None).is_err());
+    let tbls = src_no_wm.list_tables(&NamespaceFilter::default()).unwrap();
+    assert_eq!(tbls.len(), 2, "list_tables must iterate partition 1..N");
+
+    let spec = src_no_wm.table_spec(&tid).unwrap();
+    let pk_rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    ).unwrap();
+    let by_pk = src_no_wm.read_rows_by_pks(&spec, &pk_rb).unwrap().unwrap();
+    assert_eq!(by_pk[0].num_rows(), 2, "read_rows_by_pks must iterate all partitions");
+
+    // Empty table Run 1 sets incremental_empty=true -> next_split returns None without scanning!
+    let mut wm_cfg = base_source_cfg(&sf_srv.url(), &pem, Some("ORDERS"));
+    wm_cfg.watermark_column = Some("updated_at".into());
+    let mut wm_src = SnowflakeSource::from_config(&wm_cfg, 1).unwrap();
+    wm_src.configure_incremental_from(&tid, None).unwrap();
+    assert!(wm_src.incremental_high_water(&tid).unwrap().is_none());
+    assert!(wm_src.next_split(&spec, None, 100).unwrap().is_none(), "empty table must short-circuit next_split");
+
+    // Watermark literal validation & nanosecond precision
+    assert!(deltaring_connectors::snowflake::sql::try_format_watermark_sql_literal("1 OR 1=1", &DataType::Int64).is_err());
+    let ns_lit = deltaring_connectors::snowflake::sql::try_format_watermark_sql_literal(
+        "1704067260.123456789",
+        &DataType::Timestamp(TimeUnit::Microsecond, None),
+    ).unwrap();
+    assert_eq!(ns_lit, "TO_TIMESTAMP_NTZ('2024-01-01T00:01:00.123456789')");
+
+    let log = seen.lock().unwrap();
+    let rid0 = deterministic_request_id("txn_retry_sf", 0);
+    let rid1 = deterministic_request_id("txn_retry_sf", 1);
+    assert_eq!(log.iter().filter(|(p, _)| p.contains(&rid0)).count(), 1, "stmt 0 must NOT re-execute on commit_epoch retry");
+    assert!(log.iter().any(|(p, _)| p.contains(&rid1) && p.contains("retry=true")), "retried stmt 1 must send &retry=true");
+    assert!(log.iter().any(|(_, s)| s.contains("INSERT INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" (\"ID\", \"NAME\")")), "Append must use canonical UPPERCASE Snowflake identifiers");
+    assert!(log.iter().any(|(_, s)| s.contains("ON EQUAL_NULL(t.\"ID\", s.\"ID\")")), "MERGE must use canonical UPPERCASE PK with EQUAL_NULL");
+    assert!(log.iter().any(|(_, s)| s.contains("DROP TABLE IF EXISTS \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_drop_stg\"")), "abort_by_label must drop transient staging table");
+}
+
+
+#[test]
+fn p1_snowflake_s3_stage_parallel_upload_rollback_cancels_and_cleans_prefix() {
+    let (_, pem) = gen_ephemeral_rsa();
+    let put_count = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&put_count);
+    let live = Arc::new(Mutex::new(HashMap::<String, Vec<u8>>::new()));
+    let live_bg = Arc::clone(&live);
+
+    // Mock S3 where PUT #2 fails with 500 AFTER PUT #1 succeeded (and simulates partial server persistence)
+    let s3_srv = MockHttpServer::start(move |req| {
+        let (path_only, query) = req.path.split_once('?').unwrap_or((&req.path, ""));
+        let mut g = live_bg.lock().unwrap();
+        if req.method == "GET" && query.contains("list-type=2") {
+            let pfx = query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix("prefix="))
+                .map(|v| v.replace("%2F", "/").replace("%2f", "/"))
+                .unwrap_or_default();
+            let mut items = String::new();
+            for (k, v) in g.iter().filter(|(k, _)| k.starts_with(&pfx)) {
+                items.push_str(&format!("<Contents><Key>{k}</Key><Size>{}</Size></Contents>", v.len()));
+            }
+            return MockResp::xml(
+                200,
+                format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult><IsTruncated>false</IsTruncated>{items}</ListBucketResult>"),
+            );
+        }
+        let key = path_only.trim_start_matches("/sf-stage-bucket/").to_string();
+        match req.method.as_str() {
+            "PUT" => {
+                let n = pc.fetch_add(1, Ordering::SeqCst);
+                // Persist even on the failing PUT to simulate timeout-after-server-persistence!
+                g.insert(key, req.body);
+                if n == 1 {
+                    return MockResp::empty(500);
+                }
+                MockResp::empty(200)
+            }
+            "DELETE" => {
+                g.remove(&key);
+                MockResp::empty(204)
+            }
+            _ => MockResp::empty(404),
+        }
+    });
+    let sf_srv = MockHttpServer::start(|_| MockResp::json(200, &json!({ "statementHandle": "h", "data": [] })));
+
+    let cfg = base_sink_cfg(
+        &sf_srv.url(),
+        &pem,
+        SnowflakeLoadMode::ExternalS3Stage,
+        Some(base_s3_spec(&s3_srv.url())),
+    );
+    let tid = TableId::with_catalog("ANALYTICS", "PUBLIC", "ORDERS");
+    let mut sink = SnowflakeSink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+    let sc = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let rb = RecordBatch::try_new(sc, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    sink.begin_epoch("txn_s3_rb", 1, WriteMode::Append).unwrap();
+    for _ in 0..4 {
+        sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
+    }
+    assert!(sink.prepare_epoch("txn_s3_rb", 1).is_err(), "partial S3 failure must fail prepare_epoch");
+    assert!(
+        live.lock().unwrap().is_empty(),
+        "upload_parquet_parallel rollback must delete both confirmed & server-persisted timed-out objects"
+    );
+}

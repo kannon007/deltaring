@@ -8,8 +8,8 @@ use std::time::Instant;
 use deltaring_core::DeltaBatch;
 
 use crate::model::{
-    ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SplitCursor, SplitDesc, SyncPhase,
-    TableId, TableSpec, TableSyncProgress, WriteMode,
+    ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor, ReadMode, SplitCursor,
+    SplitDesc, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 pub use crate::runner::crash_recovery::reconcile_split_with_dblog_window;
@@ -27,6 +27,7 @@ use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, Spl
 
 const PARALLEL_MICRO_BATCH_ROWS: usize = 262_144;
 const PARALLEL_MICRO_BATCH_BYTES: usize = 32 * 1024 * 1024;
+const MAX_REPORT_DLQ_BATCHES: usize = 16;
 
 #[derive(Default)]
 struct PendingParallelBatch {
@@ -116,7 +117,7 @@ where
     if cfg.read_mode == ReadMode::SnapshotThenCdc
         && (src_spec.pk_columns.is_empty() || cfg.write_mode == WriteMode::Append)
         && cfg.low_fence.is_some()
-        && cfg.low_fence != high_fence
+        && (high_fence.is_none() || cfg.low_fence != high_fence)
     {
         return Err(ConnectorError::PreflightRejected(format!(
             "live SnapshotThenCdc on '{}' with overlap (low_fence != high_fence) and non-idempotent {} requires exported snapshot",
@@ -179,7 +180,9 @@ where
         let fenced_first = ckpt
             .inflight_fence_for(sink.table_id())
             .and_then(|f| Some((f.split_desc.clone()?, f.split_cursor.clone()?)));
-        let allow_micro_batch = matches!(cfg.write_mode, WriteMode::Append | WriteMode::Upsert | WriteMode::OverwriteTable);
+        let is_2pc = TransactionalTableSink::capabilities(sink).commit_guarantee == CommitGuarantee::TwoPhase;
+        let allow_micro_batch = is_2pc
+            && matches!(cfg.write_mode, WriteMode::Append | WriteMode::Upsert | WriteMode::OverwriteTable);
         let mut pending = PendingParallelBatch::default();
         let (final_cur, was_interrupted) = run_parallel_split_pool(
             source, opts.parallel_workers, &src_spec, split_cur.clone(), fenced_first,
@@ -281,7 +284,10 @@ where
             &cbs, &sink_spec, sink, &mut ckpt, ckpt_store, mode, prog, cfg,
             opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(),
         )?;
-        report.dlq_batches.extend(dlqs);
+        if report.dlq_batches.len() < MAX_REPORT_DLQ_BATCHES {
+            let room = MAX_REPORT_DLQ_BATCHES - report.dlq_batches.len();
+            report.dlq_batches.extend(dlqs.into_iter().take(room));
+        }
         report.epochs_committed += 1;
         report.splits_committed += 1;
         report.iron_ledger = ckpt.iron_ledger.clone();
@@ -291,7 +297,7 @@ where
     }
 }
 
-fn effective_split_write_mode(first_split: bool, cfg: &SyncRunnerConfig, sink_spec: &TableSpec) -> WriteMode {
+pub(crate) fn effective_split_write_mode(first_split: bool, cfg: &SyncRunnerConfig, sink_spec: &TableSpec) -> WriteMode {
     if first_split && cfg.write_mode == WriteMode::OverwriteTable {
         WriteMode::OverwriteTable
     } else if cfg.write_mode == WriteMode::OverwriteTable {
@@ -362,8 +368,7 @@ where
     };
     let has_overlap = cfg.read_mode == ReadMode::SnapshotThenCdc
         && cfg.low_fence.is_some()
-        && high_fence.is_some()
-        && cfg.low_fence != high_fence;
+        && (high_fence.is_none() || cfg.low_fence != high_fence);
     let final_prog = TableSyncProgress {
         phase: if has_overlap { SyncPhase::CatchingUpToFence } else { SyncPhase::LiveStreaming },
         split_cursor: split_cur,

@@ -217,11 +217,46 @@ pub(crate) fn format_amz_date(unix_secs: i64) -> (String, String) {
 }
 
 pub(crate) fn xml_unescape(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        let mut decoded = None;
+        if let Some(semi) = after.find(';') {
+            if semi <= 12 {
+                let ent = &after[..semi];
+                decoded = match ent {
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "amp" => Some('&'),
+                    _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                        u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                    }
+                    _ if ent.starts_with('#') => {
+                        ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                    }
+                    _ => None,
+                };
+                if let Some(ch) = decoded {
+                    out.push(ch);
+                    rest = &after[semi + 1..];
+                    continue;
+                }
+            }
+        }
+        if decoded.is_none() {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -232,9 +267,31 @@ pub(crate) fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
     Some(&xml[start..start + end])
 }
 
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
 pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
-    if s.len() < 19 || s.as_bytes().get(4) != Some(&b'-') || s.as_bytes().get(7) != Some(&b'-') {
+    let b = s.as_bytes();
+    if s.len() < 19
+        || b.get(4) != Some(&b'-')
+        || b.get(7) != Some(&b'-')
+        || !matches!(b.get(10), Some(b'T' | b't' | b' '))
+        || b.get(13) != Some(&b':')
+        || b.get(16) != Some(&b':')
+    {
         return None;
     }
     let y: i64 = s.get(0..4)?.parse().ok()?;
@@ -243,9 +300,47 @@ pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let hh: i64 = s.get(11..13)?.parse().ok()?;
     let mm: i64 = s.get(14..16)?.parse().ok()?;
     let ss: i64 = s.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh >= 24 || mm >= 60 || ss > 60 {
+    if !(1..=12).contains(&m) || d == 0 || d > days_in_month(y, m) || hh >= 24 || mm >= 60 || ss > 60 {
         return None;
     }
+    let mut rest = &s[19..];
+    let mut ms: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            return None;
+        }
+        let frac = &after_dot[..digits_len];
+        let mut mul = 100i64;
+        for ch in frac.bytes().take(3) {
+            ms += i64::from(ch - b'0') * mul;
+            mul /= 10;
+        }
+        rest = &after_dot[digits_len..];
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else {
+        let sign = rest.as_bytes().first().and_then(|&c| match c {
+            b'+' => Some(1i64),
+            b'-' => Some(-1i64),
+            _ => None,
+        })?;
+        let off = &rest[1..];
+        let (tz_h_str, tz_m_str) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+            (&off[0..2], &off[3..5])
+        } else if off.len() == 4 {
+            (&off[0..2], &off[2..4])
+        } else {
+            return None;
+        };
+        let tz_h: i64 = tz_h_str.parse().ok()?;
+        let tz_m: i64 = tz_m_str.parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    };
     let y_adj = y - i64::from(m <= 2);
     let era = y_adj.div_euclid(400);
     let yoe = y_adj.rem_euclid(400) as u64;
@@ -253,7 +348,8 @@ pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe as i64 - 719_468;
-    Some((days * 86_400 + hh * 3600 + mm * 60 + ss) * 1000)
+    let utc_secs = days * 86_400 + hh * 3600 + mm * 60 + ss - tz_offset_secs;
+    utc_secs.checked_mul(1000)?.checked_add(ms)
 }
 
 pub(crate) fn parse_list_objects_v2_xml(xml: &str) -> (Vec<ObjectMetaInfo>, Option<String>) {
@@ -340,5 +436,28 @@ mod tests {
         assert_eq!(items[0].size, 4096);
         assert!(items[0].last_modified_ms.is_some());
         assert_eq!(next.as_deref(), Some("tok1"));
+    }
+
+    #[test]
+    fn xml_unescape_handles_amp_last_and_numeric_entities() {
+        assert_eq!(xml_unescape("&amp;lt;tag&amp;gt;"), "&lt;tag&gt;");
+        assert_eq!(xml_unescape("a&amp;b&lt;c&gt;&quot;d&quot;&apos;e&apos;"), "a&b<c>\"d\"'e'");
+        assert_eq!(xml_unescape("&#65;&#x42;&#X43;"), "ABC");
+        assert_eq!(xml_unescape("&#38;lt;"), "&lt;");
+        assert_eq!(xml_unescape("&amp;#65;"), "&#65;");
+        assert_eq!(xml_unescape("literal & unknown &foo;"), "literal & unknown &foo;");
+    }
+
+    #[test]
+    fn parse_iso8601_ms_handles_tz_offsets_fractional_and_rejects_bad() {
+        let utc = parse_iso8601_ms("2026-01-15T12:00:00Z").unwrap();
+        assert_eq!(parse_iso8601_ms("2026-01-15T20:00:00+08:00"), Some(utc));
+        assert_eq!(parse_iso8601_ms("2026-01-15T07:00:00-05:00"), Some(utc));
+        assert_eq!(parse_iso8601_ms("2026-01-15T20:00:00+0800"), Some(utc));
+        assert_eq!(parse_iso8601_ms("2026-01-15T12:00:00.25Z"), Some(utc + 250));
+        assert_eq!(parse_iso8601_ms("2026-02-30T12:00:00Z"), None);
+        assert_eq!(parse_iso8601_ms("2026-01-15T12:00:00+25:00"), None);
+        assert_eq!(parse_iso8601_ms("2026-01-15T12:00:00Zextra"), None);
+        assert_eq!(parse_iso8601_ms("not-a-timestamp"), None);
     }
 }

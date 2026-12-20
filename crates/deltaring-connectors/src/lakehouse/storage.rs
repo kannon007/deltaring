@@ -153,35 +153,53 @@ fn write_cas_hardlink(
             Err(conflict())
         }
         Err(e) if e.kind() == ErrorKind::Unsupported => {
-            let claim = target
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(format!(".cas_v{next_v}_{tag:08x}.claim"));
-            if let Err(e2) = fs::create_dir(&claim) {
-                let _ = fs::remove_file(&tmp);
-                return Err(if e2.kind() == ErrorKind::AlreadyExists {
-                    conflict()
-                } else {
-                    LakehouseError::Io(e2)
-                });
-            }
-            let res = if target.exists() {
-                let _ = fs::remove_file(&tmp);
-                Err(conflict())
-            } else if let Err(e2) = fs::rename(&tmp, target) {
-                let _ = fs::remove_file(&tmp);
-                Err(LakehouseError::Io(e2))
-            } else {
-                sync_parent_dir(target).map_err(LakehouseError::Io)
-            };
-            let _ = fs::remove_dir(&claim);
-            res
+            write_cas_dir_claim(target, &tmp, expected_v, next_v)
         }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(LakehouseError::Io(e))
         }
     }
+}
+
+pub(crate) fn cas_claim_dir_path(target: &Path) -> PathBuf {
+    let name = target.file_name().and_then(|s| s.to_str()).unwrap_or("deltaring");
+    target
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".cas_{name}.claim"))
+}
+
+pub(crate) fn write_cas_dir_claim(
+    target: &Path,
+    tmp: &Path,
+    expected_v: u64,
+    next_v: u64,
+) -> Result<(), LakehouseError> {
+    let conflict = || LakehouseError::OptimisticLockConflict {
+        expected_version: expected_v,
+        next_version: next_v,
+    };
+    let claim = cas_claim_dir_path(target);
+    if let Err(e2) = fs::create_dir(&claim) {
+        let _ = fs::remove_file(tmp);
+        return Err(if e2.kind() == ErrorKind::AlreadyExists {
+            conflict()
+        } else {
+            LakehouseError::Io(e2)
+        });
+    }
+    let res = if target.exists() {
+        let _ = fs::remove_file(tmp);
+        Err(conflict())
+    } else if let Err(e2) = fs::rename(tmp, target) {
+        let _ = fs::remove_file(tmp);
+        Err(LakehouseError::Io(e2))
+    } else {
+        sync_parent_dir(target).map_err(LakehouseError::Io)
+    };
+    let _ = fs::remove_dir(&claim);
+    res
 }
 
 fn walk_local_dir(
@@ -292,5 +310,52 @@ impl SyncObjectBackend for LocalFsBackend {
         walk_local_dir(&self.root, &start_dir, &norm_prefix, &mut out)?;
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn cas_dir_claim_is_target_keyed_and_mutually_exclusive() {
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_cas_claim_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("v1.metadata.json");
+        assert_eq!(cas_claim_dir_path(&target), dir.join(".cas_v1.metadata.json.claim"));
+
+        let workers = 8usize;
+        let barrier = Arc::new(Barrier::new(workers));
+        let results: Vec<Result<(), LakehouseError>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|i| {
+                    let b = Arc::clone(&barrier);
+                    let t = target.clone();
+                    let d = dir.clone();
+                    s.spawn(move || {
+                        let tmp = d.join(format!(".tmp_{i}"));
+                        fs::write(&tmp, format!("writer-{i}").as_bytes()).unwrap();
+                        b.wait();
+                        write_cas_dir_claim(&t, &tmp, 0, 1)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+        let winners = results.iter().filter(|r| r.is_ok()).count();
+        let conflicts = results
+            .iter()
+            .filter(|r| matches!(r, Err(LakehouseError::OptimisticLockConflict { .. })))
+            .count();
+        assert_eq!(winners, 1, "exactly one concurrent CAS writer may win: {results:?}");
+        assert_eq!(conflicts, workers - 1, "all losing writers must observe OptimisticLockConflict");
+        assert!(!cas_claim_dir_path(&target).exists(), "claim dir must be cleaned up");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

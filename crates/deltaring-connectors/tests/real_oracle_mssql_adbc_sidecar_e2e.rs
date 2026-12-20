@@ -187,8 +187,16 @@ impl Statement for RealAdbcStmt {
             return Ok(Box::new(RecordBatchIterator::new(rows, s)));
         }
         if sql.contains("DBMS_LOB.SUBSTR(") || sql.contains("SUBSTRING(") {
-            let pk_id = bound.as_ref().unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0);
-            let (chunk_sz, offset_1based) = parse_lob_slice_args(&sql);
+            let b = bound.as_ref().unwrap();
+            let pk_id = b.column_by_name("pk0").unwrap_or_else(|| b.column(0))
+                .as_any().downcast_ref::<Int64Array>().unwrap().value(0);
+            let (chunk_sz, offset_1based) = match (b.column_by_name("lob_len"), b.column_by_name("lob_off")) {
+                (Some(lc), Some(oc)) => (
+                    lc.as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize,
+                    oc.as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize,
+                ),
+                _ => parse_lob_slice_args(&sql),
+            };
             let blob = st.lob_blobs.get(&pk_id).cloned().unwrap_or_default();
             let start = offset_1based.saturating_sub(1).min(blob.len());
             let end = start.saturating_add(chunk_sz).min(blob.len());

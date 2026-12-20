@@ -5,48 +5,37 @@ use std::sync::Arc;
 use arrow_array::builder::{Float32Builder, Float64Builder, PrimitiveBuilder};
 use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::ArrayRef;
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
 
-use super::json_bin::{decode_mysql_json_binary, decode_newdecimal_str};
+use super::decimal_bin::{decode_newdecimal_i128, decode_newdecimal_str};
+use super::json_bin::decode_mysql_json_binary;
+use super::types::days_from_civil_mysql;
 use super::wire::MysqlError;
 
 fn read_frac_us(buf: &[u8], off: &mut usize, fsp: u8) -> Result<i64, MysqlError> {
-    if fsp > 6 {
-        return Err(MysqlError::Protocol(format!("invalid MySQL temporal2 fsp {fsp} > 6")));
-    }
+    if fsp > 6 { return Err(MysqlError::Protocol(format!("invalid MySQL temporal2 fsp {fsp} > 6"))); }
     let n = usize::from(fsp).div_ceil(2);
     if n == 0 { return Ok(0); }
-    if *off + n > buf.len() { return Err(MysqlError::Protocol("truncated temporal2 frac".into())); }
+    if off.checked_add(n).is_none_or(|e| e > buf.len()) { return Err(MysqlError::Protocol("truncated temporal2 frac".into())); }
     let mut v = 0i64;
     for &b in &buf[*off..*off + n] { v = (v << 8) | i64::from(b); }
     *off += n;
     Ok(if fsp % 2 == 1 { (v / 10) * (10i64.pow(6 - u32::from(fsp))) } else { v * (10i64.pow(6 - u32::from(fsp))) })
 }
 
-fn decode_time2_str(buf: &[u8], off: &mut usize, fsp: u8) -> Result<String, MysqlError> {
-    if fsp > 6 {
-        return Err(MysqlError::Protocol(format!("invalid TIME2 fsp {fsp}")));
-    }
+fn decode_time2_parts(buf: &[u8], off: &mut usize, fsp: u8) -> Result<(bool, u64, u64, u64, u64), MysqlError> {
+    if fsp > 6 { return Err(MysqlError::Protocol(format!("invalid TIME2 fsp {fsp}"))); }
     let frac_bytes = usize::from(fsp).div_ceil(2);
     let total = 3 + frac_bytes;
-    if *off + total > buf.len() {
-        return Err(MysqlError::Protocol("truncated TIME2".into()));
-    }
+    if off.checked_add(total).is_none_or(|e| e > buf.len()) { return Err(MysqlError::Protocol("truncated TIME2".into())); }
     let mut v48 = 0u64;
-    for &b in &buf[*off..*off + total] {
-        v48 = (v48 << 8) | u64::from(b);
-    }
+    for &b in &buf[*off..*off + total] { v48 = (v48 << 8) | u64::from(b); }
     *off += total;
     v48 <<= (6 - total) * 8;
     let neg = (v48 & 0x8000_0000_0000) == 0;
-    let abs48 = if neg {
-        0x8000_0000_0000u64.wrapping_sub(v48)
-    } else {
-        v48 ^ 0x8000_0000_0000
-    };
-    let int_part = abs48 >> 24;
-    let frac_raw = abs48 & 0xFF_FFFF;
+    let abs48 = if neg { 0x8000_0000_0000u64.wrapping_sub(v48) } else { v48 ^ 0x8000_0000_0000 };
+    let (int_part, frac_raw) = (abs48 >> 24, abs48 & 0xFF_FFFF);
     let fus = if frac_bytes == 0 {
         0u64
     } else {
@@ -54,30 +43,22 @@ fn decode_time2_str(buf: &[u8], off: &mut usize, fsp: u8) -> Result<String, Mysq
         if fsp % 2 == 1 { (top / 10) * 10u64.pow(6 - u32::from(fsp)) } else { top * 10u64.pow(6 - u32::from(fsp)) }
     };
     let (h, m, s) = ((int_part >> 12) & 0x3FF, (int_part >> 6) & 0x3F, int_part & 0x3F);
-    let sign = if neg && (int_part != 0 || fus != 0) { "-" } else { "" };
-    Ok(format!("{sign}{h:02}:{m:02}:{s:02}.{fus:06}"))
+    Ok((neg && (int_part != 0 || fus != 0), h, m, s, fus))
 }
 
 fn format_unix_ts_utc(mut sec: i64, us: i64) -> String {
     if us < 0 { sec -= 1; }
-    let days = sec.div_euclid(86_400);
-    let sod = sec.rem_euclid(86_400);
+    let (days, sod) = (sec.div_euclid(86_400), sec.rem_euclid(86_400));
     let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
+    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097));
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(m <= 2);
     let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
-    if us == 0 {
-        format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}")
-    } else {
-        format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{us:06}")
-    }
+    if us == 0 { format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}") }
+    else { format!("{year:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{us:06}") }
 }
 
 fn read_le_u64(buf: &[u8], off: &mut usize, nbytes: usize, ctx: &str) -> Result<u64, MysqlError> {
@@ -96,6 +77,11 @@ pub(crate) enum BinlogCellValue<'a> {
     UInt64(u64),
     Float32(f32),
     Float64(f64),
+    Date32(i32),
+    Time64Us(i64),
+    TimestampUs(i64),
+    Decimal128 { val: i128, scale: i8 },
+    InvalidTemporal,
     Bytes(&'a [u8]),
     OwnedBytes(Vec<u8>),
 }
@@ -113,9 +99,10 @@ impl<'a> BinlogCellValue<'a> {
 
 fn read_var_borrow<'a>(buf: &'a [u8], off: &mut usize, len_bytes: usize, ctx: &str) -> Result<&'a [u8], MysqlError> {
     let len = read_le_u64(buf, off, len_bytes, ctx)? as usize;
-    if *off + len > buf.len() { return Err(MysqlError::Protocol(format!("truncated {ctx} data"))); }
-    let out = &buf[*off..*off + len];
-    *off += len;
+    let end = off.checked_add(len).filter(|&e| e <= buf.len())
+        .ok_or_else(|| MysqlError::Protocol(format!("truncated {ctx} data")))?;
+    let out = &buf[*off..end];
+    *off = end;
     Ok(out)
 }
 
@@ -195,16 +182,41 @@ pub(crate) fn decode_row_v2_cell_native<'a>(
         }
         246 => {
             let (p, s) = ((meta >> 8) as usize, (meta & 0xFF) as usize);
-            Ok(BinlogCellValue::OwnedBytes(decode_newdecimal_str(buf, off, p, s)?.into_bytes()))
+            if matches!(arrow_dt, Some(DataType::Decimal128(_, _))) && p <= 38 && s <= p {
+                match decode_newdecimal_i128(buf, off, p, s)? {
+                    Some(val) => Ok(BinlogCellValue::Decimal128 { val, scale: s as i8 }),
+                    None => Ok(BinlogCellValue::InvalidTemporal),
+                }
+            } else {
+                Ok(BinlogCellValue::OwnedBytes(decode_newdecimal_str(buf, off, p, s)?.into_bytes()))
+            }
         }
         10 | 14 => {
             if *off + 3 > buf.len() { return Err(MysqlError::Protocol("truncated DATE".into())); }
             let v = u32::from(buf[*off]) | (u32::from(buf[*off + 1]) << 8) | (u32::from(buf[*off + 2]) << 16);
             *off += 3;
             let (day, month, year) = (v & 31, (v >> 5) & 15, v >> 9);
-            Ok(BinlogCellValue::OwnedBytes(format!("{year:04}-{month:02}-{day:02}").into_bytes()))
+            if matches!(arrow_dt, Some(DataType::Date32)) {
+                Ok(days_from_civil_mysql(i64::from(year), month, day)
+                    .map_or(BinlogCellValue::InvalidTemporal, BinlogCellValue::Date32))
+            } else {
+                Ok(BinlogCellValue::OwnedBytes(format!("{year:04}-{month:02}-{day:02}").into_bytes()))
+            }
         }
-        19 => Ok(BinlogCellValue::OwnedBytes(decode_time2_str(buf, off, (meta & 0xFF) as u8)?.into_bytes())),
+        19 => {
+            let (neg, h, m, s, fus) = decode_time2_parts(buf, off, (meta & 0xFF) as u8)?;
+            if matches!(arrow_dt, Some(DataType::Time64(TimeUnit::Microsecond))) {
+                if h <= 838 && m <= 59 && s <= 59 && fus < 1_000_000 {
+                    let mag = (h as i64 * 3600 + m as i64 * 60 + s as i64) * 1_000_000 + fus as i64;
+                    Ok(BinlogCellValue::Time64Us(if neg { -mag } else { mag }))
+                } else {
+                    Ok(BinlogCellValue::InvalidTemporal)
+                }
+            } else {
+                let sign = if neg { "-" } else { "" };
+                Ok(BinlogCellValue::OwnedBytes(format!("{sign}{h:02}:{m:02}:{s:02}.{fus:06}").into_bytes()))
+            }
+        }
         18 => {
             if *off + 5 > buf.len() { return Err(MysqlError::Protocol("truncated DATETIME2".into())); }
             let mut v = 0u64;
@@ -215,16 +227,30 @@ pub(crate) fn decode_row_v2_cell_native<'a>(
             let ym = v >> 22;
             let (year, month) = (ym / 13, ym % 13);
             let (day, h, m, s) = ((v >> 17) & 31, (v >> 12) & 31, (v >> 6) & 63, v & 63);
-            Ok(BinlogCellValue::OwnedBytes(
-                format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}.{fus:06}").into_bytes(),
-            ))
+            if matches!(arrow_dt, Some(DataType::Timestamp(TimeUnit::Microsecond, _))) {
+                let ts_opt = days_from_civil_mysql(year as i64, month as u32, day as u32)
+                    .filter(|_| h <= 23 && m <= 59 && s <= 59 && (0..1_000_000).contains(&fus))
+                    .and_then(|days| {
+                        let tod = (i128::from(h) * 3600 + i128::from(m) * 60 + i128::from(s)) * 1_000_000 + i128::from(fus);
+                        i64::try_from(i128::from(days) * 86_400_000_000i128 + tod).ok()
+                    });
+                Ok(ts_opt.map_or(BinlogCellValue::InvalidTemporal, BinlogCellValue::TimestampUs))
+            } else {
+                Ok(BinlogCellValue::OwnedBytes(
+                    format!("{year:04}-{month:02}-{day:02} {h:02}:{m:02}:{s:02}.{fus:06}").into_bytes(),
+                ))
+            }
         }
         17 => {
             if *off + 4 > buf.len() { return Err(MysqlError::Protocol("truncated TIMESTAMP2".into())); }
             let sec = i64::from(u32::from_be_bytes([buf[*off], buf[*off + 1], buf[*off + 2], buf[*off + 3]]));
             *off += 4;
             let fus = read_frac_us(buf, off, (meta & 0xFF) as u8)?;
-            Ok(BinlogCellValue::OwnedBytes(format_unix_ts_utc(sec, fus).into_bytes()))
+            if matches!(arrow_dt, Some(DataType::Timestamp(TimeUnit::Microsecond, _))) {
+                Ok(BinlogCellValue::TimestampUs(sec * 1_000_000 + fus))
+            } else {
+                Ok(BinlogCellValue::OwnedBytes(format_unix_ts_utc(sec, fus).into_bytes()))
+            }
         }
         15 | 253 => {
             let raw = read_var_borrow(buf, off, if meta < 256 { 1 } else { 2 }, "VARCHAR")?;
@@ -371,6 +397,34 @@ impl<'a> BinlogCellValue<'a> {
             Self::UInt64(v) => Some(v.to_string().into_bytes()),
             Self::Float32(v) => Some(v.to_string().into_bytes()),
             Self::Float64(v) => Some(v.to_string().into_bytes()),
+            Self::Date32(days) => {
+                let s = format_unix_ts_utc(i64::from(*days) * 86_400, 0);
+                Some(s.as_bytes()[..10].to_vec())
+            }
+            Self::Time64Us(us) => {
+                let sign = if *us < 0 { "-" } else { "" };
+                let abs = us.unsigned_abs();
+                let (secs, fus) = (abs / 1_000_000, abs % 1_000_000);
+                Some(format!("{sign}{:02}:{:02}:{:02}.{fus:06}", secs / 3600, (secs % 3600) / 60, secs % 60).into_bytes())
+            }
+            Self::TimestampUs(us) => {
+                let sec = us.div_euclid(1_000_000);
+                let fus = us.rem_euclid(1_000_000);
+                Some(format_unix_ts_utc(sec, fus).into_bytes())
+            }
+            Self::Decimal128 { val, scale } => {
+                let sc = (*scale).max(0) as u32;
+                let neg = *val < 0;
+                let abs = val.unsigned_abs();
+                let sign = if neg { "-" } else { "" };
+                if sc == 0 {
+                    Some(format!("{sign}{abs}").into_bytes())
+                } else {
+                    let div = 10u128.pow(sc);
+                    Some(format!("{sign}{}.{:0width$}", abs / div, abs % div, width = sc as usize).into_bytes())
+                }
+            }
+            Self::InvalidTemporal => Some(b"0000-00-00".to_vec()),
             Self::Bytes(b) => Some(b.to_vec()),
             Self::OwnedBytes(b) => Some(b.clone()),
         }

@@ -10,6 +10,7 @@
 //! - `RawBytesCodec`: zero-parse raw payload passthrough (`payload: BinaryView, ts_ms: Int64`)
 
 pub mod arrow_ipc;
+mod avro_encode;
 pub mod avro_wire;
 pub(crate) mod columnar;
 pub mod csv_codec;
@@ -21,6 +22,7 @@ mod protobuf_wire;
 mod scalar_parse;
 pub mod schema_registry;
 pub mod sr_codec;
+mod sr_schema;
 
 use std::sync::Arc;
 

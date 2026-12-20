@@ -235,6 +235,7 @@ where
                 RowKind::UpdateBefore | RowKind::Delete => on_event(b'd', Some(r), None)?,
             }
         } else if let Some(arr) = op_arr {
+            if cb.batch.z_weight(r) == 0 { r += 1; continue; }
             if !arr.is_null(r) && arr.value(r) == 1 { on_event(b'd', Some(r), None)?; }
             else { on_event(b'u', None, Some(r))?; }
         } else if let Some(ref zw) = cb.batch.z_weights {

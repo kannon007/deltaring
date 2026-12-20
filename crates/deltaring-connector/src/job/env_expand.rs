@@ -81,19 +81,64 @@ fn validate_env_placeholders(val: &Value) -> Result<(), ConnectorError> {
     Ok(())
 }
 
+fn replace_env_spans(s: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find("${ENV:") {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 6..];
+        if let Some(end) = after.find('}') {
+            out.push_str(replacement);
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[idx..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 fn replace_placeholders_for_syntax_check(val: &mut Value) {
     match val {
         Value::Object(map) => {
+            let tls_disabled = map
+                .get("tls")
+                .and_then(|t| t.get("mode"))
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.eq_ignore_ascii_case("disable"));
+            let url_placeholder = if tls_disabled {
+                "http://placeholder.example.invalid"
+            } else {
+                "https://placeholder.example.invalid"
+            };
             for (k, v) in map.iter_mut() {
-                if matches!(k.as_str(), "port" | "fe_mysql_port") {
-                    if let Value::String(s) = v {
-                        if s.contains("${ENV:") {
-                            *v = Value::String("5432".into());
-                            continue;
+                match v {
+                    Value::String(s) if s.contains("${ENV:") => match k.as_str() {
+                        "port" | "fe_mysql_port" => *v = Value::String("5432".into()),
+                        "account" => *v = Value::String(replace_env_spans(s, "placeholder_acct")),
+                        "external_stage" => {
+                            *v = Value::String(replace_env_spans(s, "PLACEHOLDER_STAGE"));
                         }
-                    }
+                        "stage_prefix" => {
+                            *v = Value::String(replace_env_spans(s, "placeholder_prefix"));
+                        }
+                        "url" | "health_url" | "endpoint_override" | "api_base_url"
+                        | "fe_http_addr" => {
+                            let trimmed = s.trim();
+                            let whole_env = trimmed.starts_with("${ENV:")
+                                && trimmed.ends_with('}')
+                                && trimmed.matches("${ENV:").count() == 1;
+                            *v = Value::String(if whole_env {
+                                url_placeholder.into()
+                            } else {
+                                replace_env_spans(s, "placeholder.invalid")
+                            });
+                        }
+                        _ => {}
+                    },
+                    _ => replace_placeholders_for_syntax_check(v),
                 }
-                replace_placeholders_for_syntax_check(v);
             }
         }
         Value::Array(arr) => {
@@ -138,11 +183,76 @@ pub fn parse_job_json_expanded(json_bytes: &[u8]) -> Result<JobSpec, ConnectorEr
 }
 
 pub fn redact_secrets(msg: &str, secrets: &[&str]) -> String {
+    let mut ordered: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
+    if ordered.is_empty() {
+        return msg.to_string();
+    }
+    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ordered.dedup();
     let mut out = msg.to_string();
-    for s in secrets {
-        if !s.is_empty() {
+    for s in ordered {
+        if out.contains(s) {
             out = out.replace(s, "***");
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_sorts_longest_first_to_prevent_substring_leak() {
+        let msg = "err token=v1_secret999 hdr=v1";
+        let scrubbed = redact_secrets(msg, &["v1", "v1_secret999", "v1"]);
+        assert_eq!(scrubbed, "err token=*** hdr=***");
+        assert!(!scrubbed.contains("secret999"));
+    }
+
+    #[test]
+    fn unexpanded_yaml_allows_snowflake_env_placeholders_but_rejects_bad_literals() {
+        let yaml = r#"
+version: 1
+name: sf_env_test
+pipeline_id: 11
+read_mode: full_snapshot
+write_mode: upsert
+source:
+  kind: snowflake
+  account: "${ENV:SNOWFLAKE_ACCOUNT}"
+  user: "${ENV:SNOWFLAKE_USER}"
+  database: ANALYTICS
+  schema: PUBLIC
+  private_key_pem: "${ENV:SNOWFLAKE_KEY}"
+tables:
+  include:
+    - PUBLIC.ORDERS
+sink:
+  kind: snowflake
+  account: "${ENV:SNOWFLAKE_ACCOUNT}"
+  user: "${ENV:SNOWFLAKE_USER}"
+  database: ANALYTICS
+  schema: PUBLIC
+  private_key_pem: "${ENV:SNOWFLAKE_KEY}"
+  load_mode: external_s3_stage
+  external_stage: "@ANALYTICS.PUBLIC.${ENV:SNOWFLAKE_STAGE}"
+  s3:
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    bucket: "${ENV:SF_BUCKET}"
+    region: us-east-1
+state:
+  checkpoint_dir: /tmp/sf_env_test
+"#;
+        let (_spec, canonical) = parse_job_yaml_unexpanded(yaml).expect("env placeholders valid");
+        let canonical_str = String::from_utf8(canonical).unwrap();
+        assert!(canonical_str.contains("${ENV:SNOWFLAKE_ACCOUNT}"));
+        assert!(canonical_str.contains("${ENV:SNOWFLAKE_STAGE}"));
+
+        let bad_yaml = yaml.replace(
+            "account: \"${ENV:SNOWFLAKE_ACCOUNT}\"",
+            "account: \"evil@${ENV:SNOWFLAKE_ACCOUNT}\"",
+        );
+        assert!(parse_job_yaml_unexpanded(&bad_yaml).is_err());
+    }
 }

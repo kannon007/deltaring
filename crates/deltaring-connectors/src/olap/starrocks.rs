@@ -156,7 +156,7 @@ impl<T: StarRocksTransport> StarRocks2PcCommitter<T> {
         }
         let resp = match self.transport.begin(label)? {
             BeginTxnResponse::ExistingUncommitted { txn_id } => {
-                self.transport.abort(label, Some(txn_id))?;
+                self.transport.abort(label, (txn_id > 0).then_some(txn_id))?;
                 self.aborted_txns = self.aborted_txns.saturating_add(1);
                 match self.transport.begin(label)? {
                     BeginTxnResponse::ExistingUncommitted { txn_id: again } => {

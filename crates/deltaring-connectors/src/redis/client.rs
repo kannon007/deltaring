@@ -4,6 +4,7 @@
 //! negotiates `HELLO 3 [AUTH user pass]` with clean fallback to `AUTH [user] pass` + `SELECT db`,
 //! and provides single-RTT pipelined `exec_pipeline`.
 
+use std::fmt;
 use std::io::{BufReader, Write};
 use std::time::Duration;
 
@@ -15,7 +16,7 @@ use crate::tls_transport::{BufferedTransport, SyncTransport, DEFAULT_READ_BUF_BY
 use super::resp::{encode_command, encode_command_strs, read_resp_value, RespValue};
 
 /// Connection parameters for a single synchronous Redis / Valkey endpoint.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RedisClientConfig {
     pub host: String,
     pub port: u16,
@@ -26,6 +27,22 @@ pub struct RedisClientConfig {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub tls: Option<TlsConfigSpec>,
+}
+
+impl fmt::Debug for RedisClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RedisClientConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("db", &self.db)
+            .field("cluster_mode", &self.cluster_mode)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .field("tls", &self.tls.is_some())
+            .finish()
+    }
 }
 
 impl RedisClientConfig {
@@ -72,6 +89,8 @@ pub struct RedisClient {
     stream: BufReader<BufferedTransport>,
     resp3: bool,
     cmd_buf: Vec<u8>,
+    poisoned: bool,
+    custom_read_timeout: Option<Duration>,
 }
 
 impl RedisClient {
@@ -102,9 +121,16 @@ impl RedisClient {
             stream,
             resp3: false,
             cmd_buf: Vec::with_capacity(1024),
+            poisoned: false,
+            custom_read_timeout: None,
         };
         client.handshake()?;
         Ok(client)
+    }
+
+    #[inline]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     #[inline]
@@ -126,7 +152,8 @@ impl RedisClient {
         &self.cfg
     }
 
-    pub fn set_read_timeout(&self, dur: Option<Duration>) -> Result<(), ConnectorError> {
+    pub fn set_read_timeout(&mut self, dur: Option<Duration>) -> Result<(), ConnectorError> {
+        self.custom_read_timeout = dur;
         self.stream
             .get_ref()
             .set_read_timeout(dur)
@@ -138,6 +165,10 @@ impl RedisClient {
         let fresh = Self::connect(self.cfg.clone())?;
         self.stream = fresh.stream;
         self.resp3 = fresh.resp3;
+        self.poisoned = false;
+        if let Some(dur) = self.custom_read_timeout {
+            let _ = self.stream.get_ref().set_read_timeout(Some(dur));
+        }
         Ok(())
     }
 
@@ -213,7 +244,13 @@ impl RedisClient {
 
     fn read_next_reply(&mut self) -> Result<RespValue, ConnectorError> {
         loop {
-            let val = read_resp_value(&mut self.stream)?;
+            let val = match read_resp_value(&mut self.stream) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+            };
             if matches!(val, RespValue::Push(_)) {
                 continue;
             }
@@ -221,26 +258,44 @@ impl RedisClient {
         }
     }
 
+    fn write_and_flush_buf(&mut self, data: &[u8]) -> Result<(), ConnectorError> {
+        if let Err(e) = self.stream.get_mut().write_all(data).and_then(|()| self.stream.get_mut().flush()) {
+            self.poisoned = true;
+            return Err(ConnectorError::Io(e));
+        }
+        Ok(())
+    }
+
     /// Executes a single binary-safe Redis command using the reusable internal encode buffer.
     pub fn exec_cmd(&mut self, args: &[&[u8]]) -> Result<RespValue, ConnectorError> {
-        self.cmd_buf.clear();
-        encode_command(&mut self.cmd_buf, args);
-        self.stream.get_mut().write_all(&self.cmd_buf)?;
-        self.stream.get_mut().flush()?;
+        if self.poisoned {
+            self.reconnect()?;
+        }
+        let mut buf = std::mem::take(&mut self.cmd_buf);
+        buf.clear();
+        encode_command(&mut buf, args);
+        let wres = self.write_and_flush_buf(&buf);
+        self.cmd_buf = buf;
+        wres?;
         self.read_next_reply()
     }
 
     /// Executes a single UTF-8 Redis command using the reusable internal encode buffer.
     pub fn exec_str_cmd(&mut self, args: &[&str]) -> Result<RespValue, ConnectorError> {
-        self.cmd_buf.clear();
-        encode_command_strs(&mut self.cmd_buf, args);
-        self.stream.get_mut().write_all(&self.cmd_buf)?;
-        self.stream.get_mut().flush()?;
+        if self.poisoned {
+            self.reconnect()?;
+        }
+        let mut buf = std::mem::take(&mut self.cmd_buf);
+        buf.clear();
+        encode_command_strs(&mut buf, args);
+        let wres = self.write_and_flush_buf(&buf);
+        self.cmd_buf = buf;
+        wres?;
         self.read_next_reply()
     }
 
     /// Sends one pre-encoded RESP pipeline buffer in a single `write_all + flush` and drains
-    /// `cmd_count` replies in 1 RTT (returning per-command `RespValue`s including any `Error`).
+    /// `cmd_count` replies in 1 RTT (poisons socket on any mid-pipeline read/write error).
     pub fn exec_pipeline(
         &mut self,
         encoded_buf: &[u8],
@@ -249,8 +304,10 @@ impl RedisClient {
         if cmd_count == 0 {
             return Ok(Vec::new());
         }
-        self.stream.get_mut().write_all(encoded_buf)?;
-        self.stream.get_mut().flush()?;
+        if self.poisoned {
+            self.reconnect()?;
+        }
+        self.write_and_flush_buf(encoded_buf)?;
         let mut replies = Vec::with_capacity(cmd_count);
         for _ in 0..cmd_count {
             replies.push(self.read_next_reply()?);

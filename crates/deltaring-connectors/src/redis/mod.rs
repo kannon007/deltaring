@@ -6,6 +6,7 @@ pub mod cluster;
 mod codec;
 pub mod doctor;
 pub mod resp;
+mod session;
 pub mod sink;
 pub mod source;
 

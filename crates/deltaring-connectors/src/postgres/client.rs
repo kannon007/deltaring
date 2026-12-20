@@ -5,6 +5,7 @@
 //! yields raw CopyData (`'w'` / `'k'`) payloads directly for [`crate::pg_wal::PgWalDbLogBridge`] or
 //! [`crate::pg_wal::MultiTableWalMultiplexer`], and writes back 34-byte `'r'` `StandbyStatusUpdate` frames.
 
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
@@ -14,8 +15,7 @@ use crate::pg_wal::auth::{
     build_pg_startup_packet, connect_pg_transport, parse_pg_error_fields, run_pg_startup_auth,
 };
 use crate::pg_wal::cloud_compat::PgServerCapabilities;
-use crate::pg_wal::wire::PgWalError;
-use crate::tls_transport::BufferedTransport;
+use crate::pg_wal::wire::{PgWalError, ReplicStream};
 
 const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
@@ -54,7 +54,7 @@ pub(crate) fn validate_pg_ident(ident: &str, label: &str) -> Result<(), PgWalErr
 }
 
 /// Connection settings for [`PgReplicationClient`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PgReplicationClientConfig {
     pub host: String,
     pub port: u16,
@@ -66,6 +66,16 @@ pub struct PgReplicationClientConfig {
     pub startup_options: Option<String>,
     pub flavor: PgFlavorSpec,
     pub tls: Option<TlsConfigSpec>,
+}
+
+impl fmt::Debug for PgReplicationClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PgReplicationClientConfig")
+            .field("host", &self.host).field("port", &self.port).field("user", &self.user)
+            .field("database", &self.database).field("auth_credential", &self.auth_credential.as_ref().map(|_| "[REDACTED]"))
+            .field("connect_timeout", &self.connect_timeout).field("io_timeout", &self.io_timeout)
+            .field("startup_options", &self.startup_options).field("flavor", &self.flavor).field("tls", &self.tls).finish()
+    }
 }
 
 impl PgReplicationClientConfig {
@@ -90,7 +100,7 @@ pub struct IdentifySystemInfo {
 
 /// Pure Safe Rust TCP/TLS client for PostgreSQL logical replication (`CopyBoth` streaming).
 pub struct PgReplicationClient {
-    stream: BufferedTransport,
+    stream: ReplicStream,
     io_timeout: Duration,
     capabilities: PgServerCapabilities,
     in_copy_both: bool,
@@ -120,7 +130,7 @@ fn is_replication_option_fallback_err(msg: &str) -> bool {
 impl PgReplicationClient {
     /// Connects to PostgreSQL over TCP/TLS using `replication=database` startup parameters.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
-        let stream = connect_pg_transport(cfg)?;
+        let stream = ReplicStream::new(connect_pg_transport(cfg)?, cfg.io_timeout);
         let mut client = Self {
             stream,
             io_timeout: cfg.io_timeout,
@@ -199,27 +209,14 @@ impl PgReplicationClient {
         Ok(IdentifySystemInfo { system_id, timeline, xlogpos, xlogpos_str, db_name: cols.get(3).cloned().flatten() })
     }
 
-    /// Enters `CopyBoth` logical replication streaming via `pgoutput` v1 with `messages 'true'`.
     pub fn start_logical_replication(&mut self, slot_name: &str, start_lsn: u64, publication_names: &[&str]) -> Result<(), PgWalError> {
-        let _ = self.start_logical_replication_v2(slot_name, start_lsn, publication_names, false)?;
-        Ok(())
+        let _ = self.start_logical_replication_v2(slot_name, start_lsn, publication_names, false)?; Ok(())
     }
-
-    /// Enters `CopyBoth` logical replication streaming using safe text wire format by default.
-    /// Returns `Ok(true)` if `pgoutput` v2 streaming is active.
     pub fn start_logical_replication_v2(&mut self, slot_name: &str, start_lsn: u64, publication_names: &[&str], streaming: bool) -> Result<bool, PgWalError> {
         self.start_logical_replication_v2_with_binary(slot_name, start_lsn, publication_names, streaming, false)
     }
-
-    /// Enters `CopyBoth` logical replication streaming; when `binary == true`, tries `binary 'true'`
-    /// first (falling back to text / v1 if the server rejects newer options). Returns `Ok(true)` if v2 streaming is active.
     pub fn start_logical_replication_v2_with_binary(
-        &mut self,
-        slot_name: &str,
-        start_lsn: u64,
-        publication_names: &[&str],
-        streaming: bool,
-        binary: bool,
+        &mut self, slot_name: &str, start_lsn: u64, publication_names: &[&str], streaming: bool, binary: bool,
     ) -> Result<bool, PgWalError> {
         self.ensure_not_copy_both("start_logical_replication")?;
         validate_pg_ident(slot_name, "slot_name")?;
@@ -259,7 +256,9 @@ impl PgReplicationClient {
         if self.closed { return Err(PgWalError::Protocol("PgReplicationClient is closed or poisoned".into())); }
         if timeout.is_zero() { return Err(PgWalError::Protocol("read_copy_data timeout must be non-zero".into())); }
         if !self.in_copy_both { return Err(PgWalError::Protocol("read_copy_data called before start_logical_replication".into())); }
-        self.stream.set_read_timeout(Some(timeout)).map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
+        if self.stream.buffer_len() == 0 {
+            self.stream.ensure_read_timeout(timeout).map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
+        }
         loop {
             match self.read_backend_frame_maybe_timeout()? {
                 None => return Ok(None),
@@ -324,8 +323,10 @@ impl PgReplicationClient {
     }
 
     fn read_backend_frame_blocking(&mut self) -> Result<(u8, Vec<u8>), PgWalError> {
-        self.stream.set_read_timeout(Some(self.io_timeout))
-            .map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
+        if self.stream.buffer_len() == 0 {
+            self.stream.ensure_read_timeout(self.io_timeout)
+                .map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
+        }
         match self.read_backend_frame_maybe_timeout()? {
             Some(frame) => Ok(frame),
             None => Err(self.poison_err("timed out waiting for PostgreSQL backend response")),
@@ -344,11 +345,8 @@ impl PgReplicationClient {
                 Err(e) => return Err(self.poison_err(format!("TCP read tag failed: {e}"))),
             }
         }
-        self.stream.set_read_timeout(Some(self.io_timeout))
-            .map_err(|e| self.poison_err(format!("restore set_read_timeout failed: {e}")))?;
         let mut len_buf = [0u8; 4];
-        self.stream.read_exact(&mut len_buf)
-            .map_err(|e| self.poison_err(format!("TCP read frame length failed: {e}")))?;
+        self.read_exact_with_io_timeout(&mut len_buf, "frame length")?;
         let len = i32::from_be_bytes(len_buf);
         if len < 4 { return Err(self.poison_err(format!("invalid PostgreSQL frame length {len}"))); }
         let body_len = (len as usize) - 4;
@@ -356,11 +354,16 @@ impl PgReplicationClient {
             return Err(self.poison_err(format!("PostgreSQL frame {body_len}B exceeds {MAX_BACKEND_FRAME_BYTES}B limit")));
         }
         let mut body = vec![0u8; body_len];
-        if body_len > 0 {
-            self.stream.read_exact(&mut body)
-                .map_err(|e| self.poison_err(format!("TCP read frame body ({body_len}B) failed: {e}")))?;
-        }
+        if body_len > 0 { self.read_exact_with_io_timeout(&mut body, "frame body")?; }
         Ok(Some((tag_buf[0], body)))
+    }
+
+    fn read_exact_with_io_timeout(&mut self, dst: &mut [u8], label: &str) -> Result<(), PgWalError> {
+        if self.stream.buffer_len() < dst.len() {
+            self.stream.ensure_read_timeout(self.io_timeout)
+                .map_err(|e| self.poison_err(format!("restore set_read_timeout failed: {e}")))?;
+        }
+        self.stream.read_exact(dst).map_err(|e| self.poison_err(format!("TCP read {label} failed: {e}")))
     }
 }
 
@@ -550,5 +553,54 @@ mod tests {
         let (res, seen) = run_mock_negotiation(vec!["replication slot \"dr_slot\" does not exist"], true);
         assert!(res.is_err());
         assert_eq!(seen.len(), 1);
+    }
+
+    #[test]
+    fn debug_redacts_credential_and_buffered_copy_data_skips_redundant_setsockopt() {
+        let mut cfg = PgReplicationClientConfig::new("127.0.0.1", 5432, "u", "db");
+        cfg.auth_credential = Some("super_secret_pg_pw_999".into());
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"), "Debug must redact auth_credential: {dbg}");
+        assert!(!dbg.contains("super_secret_pg_pw_999"), "Debug leaked secret: {dbg}");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            sock.read_exact(&mut len_buf).unwrap();
+            let slen = i32::from_be_bytes(len_buf) as usize - 4;
+            let mut startup = vec![0u8; slen];
+            sock.read_exact(&mut startup).unwrap();
+            write_pg_frame(&mut sock, b'R', &0i32.to_be_bytes());
+            write_pg_frame(&mut sock, b'Z', b"I");
+            let _ = read_pg_query(&mut sock);
+            // Send CopyBothResponse + 5 CopyData frames coalesced in a single write
+            let mut burst = Vec::new();
+            let push_f = |out: &mut Vec<u8>, tag: u8, body: &[u8]| {
+                out.push(tag);
+                out.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+                out.extend_from_slice(body);
+            };
+            push_f(&mut burst, b'W', &[0, 0, 0]);
+            for i in 0u8..5 { push_f(&mut burst, b'd', &[b'w', i]); }
+            sock.write_all(&burst).unwrap();
+            sock.flush().unwrap();
+            let _ = sock.read(&mut [0u8; 64]);
+        });
+        let ccfg = PgReplicationClientConfig::new("127.0.0.1", port, "u", "db");
+        let mut client = PgReplicationClient::connect(&ccfg).unwrap();
+        client.start_logical_replication("dr_slot", 0, &["dr_pub"]).unwrap();
+        let poll = Duration::from_millis(25);
+        for i in 0u8..5 {
+            assert_eq!(client.read_copy_data(poll).unwrap(), Some(vec![b'w', i]));
+        }
+        assert!(
+            client.stream.timeout_syscalls <= 1,
+            "buffered WAL frames must skip setsockopt, saw {} calls",
+            client.stream.timeout_syscalls
+        );
+        let _ = client.close();
+        srv.join().unwrap();
     }
 }

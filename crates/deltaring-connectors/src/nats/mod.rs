@@ -5,6 +5,7 @@
 pub mod connector;
 pub mod doctor;
 pub mod jetstream;
+mod sink;
 pub mod wire;
 
 use std::sync::Arc;

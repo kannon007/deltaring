@@ -1,116 +1,196 @@
-//! Arrow `RecordBatch` -> StarRocks / Apache Doris JSON Lines (`read_json_by_line: true`) Serializer.
+//! Zero-DOM Arrow `RecordBatch` -> StarRocks / Apache Doris JSON Lines (`read_json_by_line: true`) Serializer.
+
+use std::io::Write as _;
 
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, LargeBinaryArray,
-    LargeStringArray, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, Time32MillisecondArray,
+    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, TimeUnit};
-use deltaring_core::{civil_from_days, format_decimal128};
-use serde_json::{Map, Number, Value};
+use deltaring_core::civil_from_days;
 
 use crate::error::LakehouseError;
 
 /// Serializes an Arrow [`RecordBatch`] into UTF-8 newline-delimited JSON objects (JSON Lines)
 /// suitable for StarRocks/Doris HTTP Stream Load (`format: json`, `read_json_by_line: true`).
 pub fn record_batch_to_json_lines(batch: &RecordBatch) -> Result<Vec<u8>, LakehouseError> {
-    let schema = batch.schema();
     let mut out = Vec::with_capacity(batch.num_rows().saturating_mul(64));
-    for row in 0..batch.num_rows() {
-        let mut obj = Map::with_capacity(schema.fields().len());
-        for (col_idx, field) in schema.fields().iter().enumerate() {
-            let val = arrow_cell_to_json(batch.column(col_idx).as_ref(), row)?;
-            obj.insert(field.name().clone(), val);
-        }
-        serde_json::to_writer(&mut out, &Value::Object(obj))
-            .map_err(|e| LakehouseError::InvalidInput(format!("JSON serialize error: {e}")))?;
-        out.push(b'\n');
-    }
+    write_record_batch_to_json_lines_into(batch, &mut out)?;
     Ok(out)
 }
 
-fn arrow_cell_to_json(arr: &dyn Array, row: usize) -> Result<Value, LakehouseError> {
-    if arr.is_null(row) {
-        return Ok(Value::Null);
+/// Zero-DOM streaming NDJSON encoder appending directly into a reusable `Vec<u8>` buffer.
+pub(crate) fn write_record_batch_to_json_lines_into(
+    batch: &RecordBatch,
+    out: &mut Vec<u8>,
+) -> Result<(), LakehouseError> {
+    let schema = batch.schema();
+    let ncols = schema.fields().len();
+    let mut key_prefixes: Vec<Vec<u8>> = Vec::with_capacity(ncols);
+    for (i, field) in schema.fields().iter().enumerate() {
+        let mut p = Vec::with_capacity(field.name().len() + 4);
+        if i > 0 { p.push(b','); }
+        push_json_escaped_str(&mut p, field.name());
+        p.push(b':');
+        key_prefixes.push(p);
     }
-    Ok(match arr.data_type() {
-        DataType::Boolean => Value::Bool(arr.as_any().downcast_ref::<BooleanArray>().unwrap().value(row)),
-        DataType::Int8 => Value::Number(Number::from(arr.as_any().downcast_ref::<Int8Array>().unwrap().value(row))),
-        DataType::Int16 => Value::Number(Number::from(arr.as_any().downcast_ref::<Int16Array>().unwrap().value(row))),
-        DataType::Int32 => Value::Number(Number::from(arr.as_any().downcast_ref::<Int32Array>().unwrap().value(row))),
-        DataType::Int64 => Value::Number(Number::from(arr.as_any().downcast_ref::<Int64Array>().unwrap().value(row))),
-        DataType::UInt8 => Value::Number(Number::from(arr.as_any().downcast_ref::<UInt8Array>().unwrap().value(row))),
-        DataType::UInt16 => Value::Number(Number::from(arr.as_any().downcast_ref::<UInt16Array>().unwrap().value(row))),
-        DataType::UInt32 => Value::Number(Number::from(arr.as_any().downcast_ref::<UInt32Array>().unwrap().value(row))),
-        DataType::UInt64 => Value::Number(Number::from(arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(row))),
-        DataType::Float32 => {
-            let v = f64::from(arr.as_any().downcast_ref::<Float32Array>().unwrap().value(row));
-            Number::from_f64(v).map_or(Value::Null, Value::Number)
+    let cols = batch.columns();
+    for row in 0..batch.num_rows() {
+        out.push(b'{');
+        for (col_idx, col) in cols.iter().enumerate() {
+            out.extend_from_slice(&key_prefixes[col_idx]);
+            write_arrow_cell_json(out, col.as_ref(), row)?;
         }
-        DataType::Float64 => {
-            let v = arr.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
-            Number::from_f64(v).map_or(Value::Null, Value::Number)
-        }
-        DataType::Decimal128(_, scale) => {
-            let raw = arr.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
-            Value::String(format_decimal128(raw, *scale))
-        }
-        DataType::Date32 => {
-            let days = arr.as_any().downcast_ref::<Date32Array>().unwrap().value(row);
-            Value::String(format_unix_date(i64::from(days)))
-        }
-        DataType::Date64 => {
-            let ms = arr.as_any().downcast_ref::<Date64Array>().unwrap().value(row);
-            Value::String(format_unix_date(ms.div_euclid(86_400_000)))
-        }
-        DataType::Timestamp(TimeUnit::Second, _) => {
-            let s = arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(row);
-            Value::String(format_unix_timestamp(s, 0, 0))
-        }
-        DataType::Timestamp(TimeUnit::Millisecond, _) => {
-            let ms = arr.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row);
-            Value::String(format_unix_timestamp(ms.div_euclid(1_000), ms.rem_euclid(1_000) as u32, 3))
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let us = arr.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row);
-            Value::String(format_unix_timestamp(us.div_euclid(1_000_000), us.rem_euclid(1_000_000) as u32, 6))
-        }
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-            let ns = arr.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row);
-            let us = ns.div_euclid(1_000);
-            Value::String(format_unix_timestamp(us.div_euclid(1_000_000), us.rem_euclid(1_000_000) as u32, 6))
-        }
-        DataType::Utf8 => Value::String(arr.as_any().downcast_ref::<StringArray>().unwrap().value(row).to_string()),
-        DataType::LargeUtf8 => Value::String(arr.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row).to_string()),
-        DataType::Utf8View => Value::String(arr.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).to_string()),
-        DataType::Binary => Value::String(hex::encode(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
-        DataType::LargeBinary => Value::String(hex::encode(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
-        DataType::BinaryView => Value::String(hex::encode(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
-        other => {
-            return Err(LakehouseError::InvalidInput(format!(
-                "unsupported Arrow type for StarRocks JSON Lines: {other:?}"
-            )));
-        }
-    })
+        out.extend_from_slice(b"}\n");
+    }
+    Ok(())
 }
 
-fn format_unix_date(days: i64) -> String {
+fn push_json_escaped_str(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc: Option<&[u8]> = match b {
+            b'"' => Some(b"\\\""),
+            b'\\' => Some(b"\\\\"),
+            b'\x08' => Some(b"\\b"),
+            b'\x0c' => Some(b"\\f"),
+            b'\n' => Some(b"\\n"),
+            b'\r' => Some(b"\\r"),
+            b'\t' => Some(b"\\t"),
+            0..=0x1f => None,
+            _ => continue,
+        };
+        if i > last { out.extend_from_slice(&bytes[last..i]); }
+        if let Some(seq) = esc {
+            out.extend_from_slice(seq);
+        } else {
+            let _ = write!(out, "\\u{b:04x}");
+        }
+        last = i + 1;
+    }
+    if last < bytes.len() { out.extend_from_slice(&bytes[last..]); }
+    out.push(b'"');
+}
+
+fn push_hex_json_str(out: &mut Vec<u8>, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.reserve(bytes.len() * 2 + 2);
+    out.push(b'"');
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize]);
+        out.push(HEX[(b & 0x0f) as usize]);
+    }
+    out.push(b'"');
+}
+
+fn push_decimal128_json_str(out: &mut Vec<u8>, raw: i128, scale: i8) {
+    out.push(b'"');
+    if raw < 0 { out.push(b'-'); }
+    let mag = raw.unsigned_abs();
+    if scale == 0 {
+        let _ = write!(out, "{mag}");
+    } else if scale > 0 {
+        let sc = scale as u32;
+        if sc <= 38 {
+            let div = 10u128.pow(sc);
+            let _ = write!(out, "{}.{:0width$}", mag / div, mag % div, width = sc as usize);
+        } else {
+            let _ = write!(out, "{mag}");
+        }
+    } else {
+        let _ = write!(out, "{mag}");
+        for _ in 0..scale.unsigned_abs() { out.push(b'0'); }
+    }
+    out.push(b'"');
+}
+
+fn write_unix_date(out: &mut Vec<u8>, days: i64) {
     let (y, m, d) = civil_from_days(days);
-    format!("{y:04}-{m:02}-{d:02}")
+    let _ = write!(out, "\"{y:04}-{m:02}-{d:02}\"");
 }
 
-fn format_unix_timestamp(secs: i64, frac: u32, frac_width: usize) -> String {
+fn write_unix_timestamp(out: &mut Vec<u8>, secs: i64, frac: u32, frac_width: usize) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400) as u32;
     let (y, m, d) = civil_from_days(days);
     let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     match frac_width {
-        0 => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}"),
-        3 => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:03}"),
-        _ => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:06}"),
+        0 => { let _ = write!(out, "\"{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}\""); }
+        3 => { let _ = write!(out, "\"{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:03}\""); }
+        _ => { let _ = write!(out, "\"{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:06}\""); }
     }
+}
+
+fn write_time_units(out: &mut Vec<u8>, total: i64, div: u64, width: usize) {
+    let sign = if total < 0 { "-" } else { "" };
+    let abs = total.unsigned_abs();
+    let (secs, frac) = (abs / div, abs % div);
+    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    if width == 0 {
+        let _ = write!(out, "\"{sign}{h:02}:{m:02}:{s:02}\"");
+    } else {
+        let _ = write!(out, "\"{sign}{h:02}:{m:02}:{s:02}.{frac:0width$}\"");
+    }
+}
+
+fn write_arrow_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usize) -> Result<(), LakehouseError> {
+    if arr.is_null(row) {
+        out.extend_from_slice(b"null");
+        return Ok(());
+    }
+    match arr.data_type() {
+        DataType::Boolean => out.extend_from_slice(if arr.as_any().downcast_ref::<BooleanArray>().unwrap().value(row) { b"true" } else { b"false" }),
+        DataType::Int8 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<Int8Array>().unwrap().value(row)); }
+        DataType::Int16 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<Int16Array>().unwrap().value(row)); }
+        DataType::Int32 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<Int32Array>().unwrap().value(row)); }
+        DataType::Int64 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<Int64Array>().unwrap().value(row)); }
+        DataType::UInt8 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<UInt8Array>().unwrap().value(row)); }
+        DataType::UInt16 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<UInt16Array>().unwrap().value(row)); }
+        DataType::UInt32 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<UInt32Array>().unwrap().value(row)); }
+        DataType::UInt64 => { let _ = write!(out, "{}", arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(row)); }
+        DataType::Float32 => {
+            let v = arr.as_any().downcast_ref::<Float32Array>().unwrap().value(row);
+            if v.is_finite() { let _ = write!(out, "{v}"); } else { out.extend_from_slice(b"null"); }
+        }
+        DataType::Float64 => {
+            let v = arr.as_any().downcast_ref::<Float64Array>().unwrap().value(row);
+            if v.is_finite() { let _ = write!(out, "{v}"); } else { out.extend_from_slice(b"null"); }
+        }
+        DataType::Decimal128(_, scale) => push_decimal128_json_str(out, arr.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row), *scale),
+        DataType::Date32 => write_unix_date(out, i64::from(arr.as_any().downcast_ref::<Date32Array>().unwrap().value(row))),
+        DataType::Date64 => write_unix_date(out, arr.as_any().downcast_ref::<Date64Array>().unwrap().value(row).div_euclid(86_400_000)),
+        DataType::Time32(TimeUnit::Second) => write_time_units(out, i64::from(arr.as_any().downcast_ref::<Time32SecondArray>().unwrap().value(row)), 1, 0),
+        DataType::Time32(TimeUnit::Millisecond) => write_time_units(out, i64::from(arr.as_any().downcast_ref::<Time32MillisecondArray>().unwrap().value(row)), 1_000, 3),
+        DataType::Time64(TimeUnit::Microsecond) => write_time_units(out, arr.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row), 1_000_000, 6),
+        DataType::Time64(TimeUnit::Nanosecond) => write_time_units(out, arr.as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(row), 1_000_000_000, 9),
+        DataType::Timestamp(TimeUnit::Second, _) => write_unix_timestamp(out, arr.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(row), 0, 0),
+        DataType::Timestamp(TimeUnit::Millisecond, _) => {
+            let ms = arr.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row);
+            write_unix_timestamp(out, ms.div_euclid(1_000), ms.rem_euclid(1_000) as u32, 3);
+        }
+        DataType::Timestamp(TimeUnit::Microsecond, _) => {
+            let us = arr.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row);
+            write_unix_timestamp(out, us.div_euclid(1_000_000), us.rem_euclid(1_000_000) as u32, 6);
+        }
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+            let us = arr.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row).div_euclid(1_000);
+            write_unix_timestamp(out, us.div_euclid(1_000_000), us.rem_euclid(1_000_000) as u32, 6);
+        }
+        DataType::Utf8 => push_json_escaped_str(out, arr.as_any().downcast_ref::<StringArray>().unwrap().value(row)),
+        DataType::LargeUtf8 => push_json_escaped_str(out, arr.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row)),
+        DataType::Utf8View => push_json_escaped_str(out, arr.as_any().downcast_ref::<StringViewArray>().unwrap().value(row)),
+        DataType::Binary => push_hex_json_str(out, arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row)),
+        DataType::LargeBinary => push_hex_json_str(out, arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row)),
+        DataType::BinaryView => push_hex_json_str(out, arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row)),
+        other => return Err(LakehouseError::InvalidInput(format!("unsupported Arrow type for StarRocks JSON Lines: {other:?}"))),
+    }
+    Ok(())
 }
 
 /// Optional StarRocks / Doris FE MySQL-wire DDL & `DESCRIBE` executor (FE port 9030).
@@ -147,7 +227,7 @@ impl crate::olap::OlapDdlExecutor for MysqlOlapDdlExecutor {
         );
         let qr = match self.client.query(&sql) {
             Ok(res) => res,
-            Err(crate::mysql::MysqlError::Server { code: 1146 | 1064 | 5064, .. }) => return Ok(None),
+            Err(crate::mysql::MysqlError::Server { code: 1146 | 5064, .. }) => return Ok(None),
             Err(e) if e.to_string().to_ascii_lowercase().contains("does not exist") => return Ok(None),
             Err(e) => return Err(LakehouseError::Transport(format!("OLAP DESCRIBE failed: {e}"))),
         };
@@ -174,5 +254,53 @@ impl crate::olap::OlapDdlExecutor for NoopOlapDdlExecutor {
         Err(LakehouseError::InvalidInput(format!(
             "OLAP DDL required ('{sql}') but fe_mysql_port is not configured"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{Field, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn zero_dom_ndjson_encodes_time_decimal_escapes_and_binary() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("t_s", DataType::Time32(TimeUnit::Second), true),
+            Field::new("t_us", DataType::Time64(TimeUnit::Microsecond), true),
+            Field::new("amt", DataType::Decimal128(10, 2), true),
+            Field::new("txt", DataType::Utf8View, true),
+            Field::new("bin", DataType::BinaryView, true),
+            Field::new("f", DataType::Float64, true),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Time32SecondArray::from(vec![Some(3661), None])),
+                Arc::new(Time64MicrosecondArray::from(vec![Some(45_296_123_456), None])),
+                Arc::new(Decimal128Array::from(vec![Some(-50), Some(12345)]).with_precision_and_scale(10, 2).unwrap()),
+                Arc::new(StringViewArray::from(vec![Some("a\"b\\c\n\x01"), None])),
+                Arc::new(BinaryViewArray::from(vec![Some(&[0xdeu8, 0xad][..]), None])),
+                Arc::new(Float64Array::from(vec![Some(1.5), Some(f64::NAN)])),
+            ],
+        ).unwrap();
+        let bytes = record_batch_to_json_lines(&rb).unwrap();
+        let lines: Vec<serde_json::Value> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["id"], 1);
+        assert_eq!(lines[0]["t_s"], "01:01:01");
+        assert_eq!(lines[0]["t_us"], "12:34:56.123456");
+        assert_eq!(lines[0]["amt"], "-0.50");
+        assert_eq!(lines[0]["txt"], "a\"b\\c\n\x01");
+        assert_eq!(lines[0]["bin"], "dead");
+        assert_eq!(lines[0]["f"], 1.5);
+        assert!(lines[1]["t_s"].is_null() && lines[1]["f"].is_null());
+        assert_eq!(lines[1]["amt"], "123.45");
     }
 }

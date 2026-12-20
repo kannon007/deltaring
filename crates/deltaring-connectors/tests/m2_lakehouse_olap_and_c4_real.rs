@@ -697,3 +697,168 @@ fn test_orphan_gc_is_fail_closed_on_missing_or_corrupt_manifest() {
     assert!(backend.head(&rec.data_file_path).unwrap().is_some());
     assert!(backend.head("data/unreferenced_orphan.parquet").unwrap().is_none());
 }
+
+#[test]
+fn test_p0_1_partition_spec_preserved_across_schema_evolve_equality_upsert_delete_and_overwrite() {
+    use std::collections::BTreeSet;
+    use deltaring_connectors::{PartitionValue, SyncIcebergTransactionalSink};
+
+    let dir = ScopedTempDir::new("p0_1_part_preserve");
+    let backend: Arc<dyn SyncObjectBackend> =
+        Arc::new(LocalFsBackend::open_or_create(dir.path()).expect("local backend"));
+    let tid = TableId::new("analytics", "part_orders");
+    let part_specs = vec![IcebergPartitionFieldSpec {
+        column: "region".into(),
+        transform: "identity".into(),
+        name: None,
+    }];
+    let committer = SyncIcebergV2Committer::open_or_create(
+        Arc::clone(&backend), "part_orders", part_specs,
+    ).unwrap();
+    let mut sink = SyncIcebergTransactionalSink::new(tid.clone(), vec!["id".into()], committer);
+    sink.set_commit_timestamp_ms(1_700_000_000_000);
+
+    let s1 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8View, false),
+        Field::new("amount", DataType::Int64, false),
+    ]));
+    sink.apply_plan(&tid, &TableSchemaPlan::CreateTable {
+        schema: Arc::clone(&s1), pk_columns: vec!["id".into()],
+    }).unwrap();
+    let meta_v1 = sink.committer().current_metadata().unwrap().clone();
+    assert_eq!(meta_v1.partition_specs[0].fields.len(), 1);
+    assert_eq!(meta_v1.last_partition_id, 1000);
+
+    // 1. Schema evolution (add column `note`) MUST preserve partition_specs & last_partition_id!
+    let s2 = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8View, false),
+        Field::new("amount", DataType::Int64, false),
+        Field::new("note", DataType::Utf8View, true),
+    ]));
+    sink.committer_mut().ensure_schema(s2.as_ref(), 1_700_000_001_000).unwrap();
+    let meta_v2 = sink.committer().current_metadata().unwrap();
+    assert_eq!(meta_v2.default_spec_id, meta_v1.default_spec_id);
+    assert_eq!(meta_v2.partition_specs, meta_v1.partition_specs);
+    assert_eq!(meta_v2.last_partition_id, 1000);
+
+    // 2. Append initial rows across 2 partitions (`us`, `eu`)
+    let b1 = RecordBatch::try_new(Arc::clone(&s2), vec![
+        Arc::new(Int64Array::from(vec![1, 2, 3])),
+        Arc::new(StringViewArray::from(vec!["us", "eu", "us"])),
+        Arc::new(Int64Array::from(vec![10, 20, 30])),
+        Arc::new(StringViewArray::from(vec![Some("a"), Some("b"), None])),
+    ]).unwrap();
+    sink.begin_epoch("e1", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let t1 = sink.prepare_epoch("e1", 1).unwrap();
+    sink.commit_epoch(&t1).unwrap();
+
+    // 3. Equality Upsert + Delete on partitioned table MUST preserve partitioning and write r102 data manifest!
+    let b_up = RecordBatch::try_new(Arc::clone(&s2), vec![
+        Arc::new(Int64Array::from(vec![2, 4])),
+        Arc::new(StringViewArray::from(vec!["eu", "ap"])),
+        Arc::new(Int64Array::from(vec![200, 400])),
+        Arc::new(StringViewArray::from(vec![Some("upd"), Some("new")])),
+    ]).unwrap();
+    let b_del = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![1]))],
+    ).unwrap();
+    sink.begin_epoch("e2", 2, WriteMode::Upsert).unwrap();
+    sink.write_op(SinkWriteOp::Upsert { batch: &b_up, changed_cols_mask: None }).unwrap();
+    sink.write_op(SinkWriteOp::DeleteByKey(&b_del)).unwrap();
+    let t2 = sink.prepare_epoch("e2", 2).unwrap();
+    sink.commit_epoch(&t2).unwrap();
+
+    let meta_v4 = sink.committer().current_metadata().unwrap();
+    assert_eq!(meta_v4.default_spec_id, meta_v1.default_spec_id);
+    assert_eq!(meta_v4.last_partition_id, 1000);
+    assert!(meta_v4.partition_specs.iter().any(|s| s.spec_id == meta_v1.default_spec_id && s.fields.len() == 1));
+    // Verify newly written data manifest encodes non-empty r102 partition values!
+    let data_mf = sink.committer().active_manifests().iter().rev().find(|m| m.content == 0).unwrap();
+    assert_eq!(data_mf.partition_spec_id, meta_v1.default_spec_id);
+    let data_mf_rel = data_mf
+        .manifest_path
+        .strip_prefix(&format!("{}/", meta_v4.location.trim_end_matches('/')))
+        .unwrap();
+    let (_, mf_entries) = decode_partitioned_manifest_file(&backend.get(data_mf_rel).unwrap()).unwrap();
+    let pvals: BTreeSet<String> = mf_entries.iter().map(|(_, pv)| match &pv[0] {
+        PartitionValue::String(s) => s.clone(),
+        other => panic!("expected String partition value, got {other:?}"),
+    }).collect();
+    assert_eq!(pvals, BTreeSet::from(["ap".to_string(), "eu".to_string()]));
+
+    // Verify exact readback after equality upsert+delete: id=1 deleted, id=2 updated to 200, id=3 kept, id=4 inserted!
+    let mut src = SyncIcebergV2Source::open(Arc::clone(&backend), tid.clone()).unwrap();
+    let spec = src.table_spec(&tid).unwrap();
+    let mut rows = BTreeMap::new();
+    let mut cur = None;
+    while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+        cur = Some(nc);
+        for item in src.read_split(&spec, &sp).unwrap() {
+            let rb = item.unwrap().payload;
+            let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            let amts = rb.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+            for r in 0..rb.num_rows() { rows.insert(ids.value(r), amts.value(r)); }
+        }
+    }
+    assert_eq!(rows, BTreeMap::from([(2, 200), (3, 30), (4, 400)]));
+
+    // 4. Non-empty OverwriteTable across 2 partitions MUST preserve partition_specs & write partitioned manifest!
+    let b_ovw = RecordBatch::try_new(Arc::clone(&s2), vec![
+        Arc::new(Int64Array::from(vec![10, 20])),
+        Arc::new(StringViewArray::from(vec!["us", "jp"])),
+        Arc::new(Int64Array::from(vec![1000, 2000])),
+        Arc::new(StringViewArray::from(vec![Some("o1"), Some("o2")])),
+    ]).unwrap();
+    sink.begin_epoch("e3", 3, WriteMode::OverwriteTable).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b_ovw)).unwrap();
+    let t3 = sink.prepare_epoch("e3", 3).unwrap();
+    sink.commit_epoch(&t3).unwrap();
+
+    let meta_v5 = sink.committer().current_metadata().unwrap();
+    assert_eq!(meta_v5.default_spec_id, meta_v1.default_spec_id);
+    assert_eq!(meta_v5.last_partition_id, 1000);
+    assert_eq!(sink.committer().active_manifests().len(), 1);
+    let ovw_mf = &sink.committer().active_manifests()[0];
+    assert_eq!(ovw_mf.partition_spec_id, meta_v1.default_spec_id);
+    assert_eq!(ovw_mf.added_files_count, 2, "overwrite across 2 partitions must produce 2 partitioned Parquet files");
+}
+
+#[test]
+fn test_p0_5_gc_advances_lagging_version_hint_and_loader_recovers_from_404_hint() {
+    let dir = ScopedTempDir::new("p0_5_version_hint_gc");
+    let backend: Arc<dyn SyncObjectBackend> =
+        Arc::new(LocalFsBackend::open_or_create(dir.path()).expect("local backend"));
+    let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "hint_tbl", Vec::new()).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    for ep in 1..=3u64 {
+        let b = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![ep as i64]))]).unwrap();
+        committer.commit_append_batches(ep, 1_700_000_000_000 + ep as i64, &[b]).unwrap();
+    }
+    assert_eq!(committer.current_version(), 3);
+
+    // 1. Simulate lagging `version-hint.text` stuck at v1 while cur_v = v3, then run GC!
+    backend.put("metadata/version-hint.text", b"1\n").unwrap();
+    let rep = expire_snapshots_and_gc_orphans(&backend, 1, true, 0, 1_700_000_010_000, false, 2).unwrap();
+    assert!(rep.expired_snapshots >= 2);
+    // GC MUST advance version-hint.text to the latest version AND retain metadata_log / v{1..=cur_v}
+    let hint_after = String::from_utf8(backend.get("metadata/version-hint.text").unwrap()).unwrap();
+    let hint_num: u64 = hint_after.trim().parse().unwrap();
+    assert!(hint_num >= 4, "expected version-hint.text advanced to >=4, got {hint_num}");
+    assert!(backend.head("metadata/v1.metadata.json").unwrap().is_some(), "v1 in metadata_log/hint range must survive GC");
+    let (loaded_v, _, _) = load_latest_metadata_from_backend(backend.as_ref()).unwrap().expect("table must remain readable");
+    assert_eq!(loaded_v, hint_num);
+
+    // 2. Simulate stale hint pointing to a deleted 404 version -> loader MUST recover via list_prefix("metadata/")!
+    backend.put("metadata/version-hint.text", b"1\n").unwrap();
+    backend.delete("metadata/v1.metadata.json").unwrap();
+    backend.delete("metadata/v2.metadata.json").unwrap();
+    backend.delete("metadata/v3.metadata.json").unwrap();
+    let (recovered_v, recovered_meta, _) =
+        load_latest_metadata_from_backend(backend.as_ref()).unwrap().expect("must recover latest version via list_prefix fallback");
+    assert_eq!(recovered_v, hint_num);
+    assert!(recovered_meta.current_snapshot_id.is_some());
+}

@@ -18,27 +18,25 @@ use arrow_row::{RowConverter, SortField};
 use arrow_schema::{Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
+use deltaring_connector::IcebergPartitionFieldSpec;
 use deltaring_core::deterministic_hash64;
-use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
+use deltaring_ring::ParquetFloatEncoding;
 
 use crate::error::LakehouseError;
-use crate::lakehouse::avro_ocf::{
-    encode_delete_manifest_file, encode_manifest_file, encode_manifest_list, ManifestDataFile,
-    ManifestEntryRecord, ManifestListEntry,
+use crate::lakehouse::avro_ocf::{encode_manifest_list, ManifestListEntry};
+use crate::lakehouse::iceberg_delete_part::{
+    build_manifest_for_parts, encode_batches_by_partition, ensure_unpartitioned_spec,
+    resolve_table_partition_plan, EncodedFilePart,
 };
 use crate::lakehouse::iceberg_meta::{
     align_batch_to_schema, deterministic_uuid, evolve_fields_from_specs, hash_commit_artifact,
-    unify_arrow_fields, IcebergMetadataLogEntry, IcebergPartitionSpec, IcebergSchema,
-    IcebergSnapshot, IcebergSnapshotLogEntry, IcebergSnapshotRef, TableMetadataV2,
+    unify_arrow_fields, IcebergMetadataLogEntry, IcebergSchema, IcebergSnapshot,
+    IcebergSnapshotLogEntry, IcebergSnapshotRef, TableMetadataV2,
 };
 use crate::lakehouse::iceberg_model::default_sort_orders;
 pub use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, iceberg_type_to_arrow};
 use crate::lakehouse::iceberg_parquet_scan::sanitize_upserts_against_deletes;
-use crate::lakehouse::iceberg_stats::{
-    extract_iceberg_file_stats, normalize_batch_for_iceberg, IcebergFileStats,
-};
-
-type EncodedEqPart = Result<Option<(String, Vec<u8>, IcebergFileStats, u64)>, LakehouseError>;
+use crate::lakehouse::iceberg_stats::normalize_batch_for_iceberg;
 
 pub struct IcebergEqualityCommitRequest<'a> {
     pub epoch_id: u64,
@@ -60,8 +58,8 @@ pub struct IcebergEqualityCommitReceipt {
 
 pub(crate) struct PreparedEqualityCommit {
     pub next_version: u64,
-    pub data_file: Option<(String, Vec<u8>)>,
-    pub delete_file: Option<(String, Vec<u8>)>,
+    pub data_files: Vec<(String, Vec<u8>)>,
+    pub delete_files: Vec<(String, Vec<u8>)>,
     pub data_manifest: Option<(String, Vec<u8>)>,
     pub delete_manifest: Option<(String, Vec<u8>)>,
     pub manifest_list_rel_path: String,
@@ -127,12 +125,14 @@ fn project_and_dedup_eq_keys(
         .map_err(|e| LakehouseError::InvalidInput(e.to_string()))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_iceberg_equality_commit(
     table_name: &str,
     location: &str,
     current_version: u64,
     prev: Option<&TableMetadataV2>,
     prior_manifests: &[ManifestListEntry],
+    init_partition_specs: &[IcebergPartitionFieldSpec],
     req: &IcebergEqualityCommitRequest<'_>,
     float_encoding: ParquetFloatEncoding,
 ) -> Result<Option<PreparedEqualityCommit>, LakehouseError> {
@@ -218,28 +218,26 @@ pub(crate) fn prepare_iceberg_equality_commit(
             0
         }
     };
-    let current_schema_json =
-        serde_json::to_string(schemas.iter().find(|s| s.schema_id == current_schema_id).expect("schema"))?;
+    let active_ice = schemas.iter().find(|s| s.schema_id == current_schema_id).expect("schema");
+    let current_schema_json = serde_json::to_string(active_ice)?;
+    let mut part_plan = resolve_table_partition_plan(prev, active_ice, init_partition_specs)?;
+    let del_can_partition = !part_plan.part_fields.is_empty()
+        && part_plan.part_fields.iter().all(|pf| eq_ids.contains(&pf.source_id));
+    let del_part_fields = if del_can_partition { part_plan.part_fields.as_slice() } else { &[] };
 
-    let encode_data = || -> EncodedEqPart {
-        if aligned_upserts.is_empty() { return Ok(None); }
-        let (p_bytes, p_meta) = export_batches_to_parquet_with_metadata(&aligned_upserts, float_encoding, true)?
-            .ok_or_else(|| LakehouseError::InvalidInput("empty data parquet".into()))?;
-        let ch = deterministic_hash64(&p_bytes);
-        let stats = extract_iceberg_file_stats(&aligned_upserts, &field_ids, &p_meta)?;
-        let rel = format!("data/epoch_{:020}_v{next_version}_{ch:016x}.parquet", req.epoch_id);
-        Ok(Some((rel, p_bytes, stats, ch)))
+    let data_prefix = format!("epoch_{:020}_v{next_version}", req.epoch_id);
+    let del_prefix = format!("eq_del_epoch_{:020}_v{next_version}", req.epoch_id);
+    let encode_data = || -> Result<Vec<EncodedFilePart>, LakehouseError> {
+        encode_batches_by_partition(
+            &aligned_upserts, &target_schema, &field_ids, &part_plan.part_fields, &data_prefix, float_encoding,
+        )
     };
     let has_del = dedup_eq_batch.is_some();
-    let encode_del = || -> EncodedEqPart {
-        let Some(eq_rb) = dedup_eq_batch else { return Ok(None); };
-        let eq_slice = [eq_rb];
-        let (p_bytes, p_meta) = export_batches_to_parquet_with_metadata(&eq_slice, float_encoding, true)?
-            .ok_or_else(|| LakehouseError::InvalidInput("empty equality-delete parquet".into()))?;
-        let ch = deterministic_hash64(&p_bytes);
-        let stats = extract_iceberg_file_stats(&eq_slice, &eq_ids, &p_meta)?;
-        let rel = format!("data/eq_del_epoch_{:020}_v{next_version}_{ch:016x}.parquet", req.epoch_id);
-        Ok(Some((rel, p_bytes, stats, ch)))
+    let encode_del = || -> Result<Vec<EncodedFilePart>, LakehouseError> {
+        let Some(eq_rb) = dedup_eq_batch else { return Ok(Vec::new()); };
+        encode_batches_by_partition(
+            &[eq_rb], &eq_schema, &eq_ids, del_part_fields, &del_prefix, float_encoding,
+        )
     };
     let (data_res, del_res) = if !aligned_upserts.is_empty() && has_del {
         std::thread::scope(|s| {
@@ -251,9 +249,15 @@ pub(crate) fn prepare_iceberg_equality_commit(
     } else {
         (encode_data(), encode_del())
     };
+    let data_parts = data_res?;
+    let del_parts = del_res?;
     let mut hash_mix = req.epoch_id;
-    let data_out = data_res?.map(|(rel, bytes, stats, ch)| { hash_mix ^= ch; (rel, bytes, stats) });
-    let del_out = del_res?.map(|(rel, bytes, stats, ch)| { hash_mix ^= ch.rotate_left(17); (rel, bytes, stats) });
+    for (i, p) in data_parts.iter().enumerate() {
+        hash_mix ^= p.content_hash.rotate_left((i as u32) % 31);
+    }
+    for (i, p) in del_parts.iter().enumerate() {
+        hash_mix ^= p.content_hash.rotate_left(((i as u32) + 17) % 31);
+    }
 
     let mut snap_seed = Vec::with_capacity(table_uuid.len() + 24);
     snap_seed.extend_from_slice(table_uuid.as_bytes());
@@ -265,68 +269,33 @@ pub(crate) fn prepare_iceberg_equality_commit(
     }
 
     let mut active_manifests = prior_manifests.to_vec();
-    let (mut data_file, mut data_manifest, mut added_data_bytes) = (None, None, 0u64);
-    if let Some((rel, p_bytes, stats)) = data_out {
-        added_data_bytes = p_bytes.len() as u64;
-        let entry = ManifestEntryRecord {
-            status: 1, snapshot_id: Some(snapshot_id), sequence_number: None, file_sequence_number: None,
-            data_file: ManifestDataFile {
-                content: 0, file_path: format!("{trimmed_loc}/{rel}"), file_format: "PARQUET".into(),
-                record_count: added_data_records as i64, file_size_in_bytes: added_data_bytes as i64,
-                column_sizes: (!stats.column_sizes.is_empty()).then_some(stats.column_sizes),
-                value_counts: (!stats.value_counts.is_empty()).then_some(stats.value_counts),
-                null_value_counts: (!stats.null_value_counts.is_empty()).then_some(stats.null_value_counts),
-                nan_value_counts: (!stats.nan_value_counts.is_empty()).then_some(stats.nan_value_counts),
-                lower_bounds: (!stats.lower_bounds.is_empty()).then_some(stats.lower_bounds),
-                upper_bounds: (!stats.upper_bounds.is_empty()).then_some(stats.upper_bounds),
-                key_metadata: None, split_offsets: (!stats.split_offsets.is_empty()).then_some(stats.split_offsets),
-                equality_ids: None, sort_order_id: Some(0),
-            },
-        };
-        let mf_avro = encode_manifest_file(&[entry], &current_schema_json, current_schema_id);
-        let mf_hash = hash_commit_artifact(b"mf-d:", &table_uuid, sequence_number, snapshot_id, &mf_avro);
-        let mf_rel = format!("metadata/{mf_hash:016x}-m0.avro");
-        active_manifests.push(ManifestListEntry {
-            manifest_path: format!("{trimmed_loc}/{mf_rel}"), manifest_length: mf_avro.len() as i64,
-            partition_spec_id: 0, content: 0, sequence_number, min_sequence_number: sequence_number,
-            added_snapshot_id: snapshot_id, added_files_count: 1, existing_files_count: 0, deleted_files_count: 0,
-            added_rows_count: added_data_records as i64, existing_rows_count: 0, deleted_rows_count: 0,
-            partitions: Some(Vec::new()), key_metadata: None,
-        });
-        data_file = Some((rel, p_bytes));
+    let (mut data_files, mut data_manifest, mut added_data_bytes) = (Vec::new(), None, 0u64);
+    if !data_parts.is_empty() {
+        let (files, mf_rel, mf_avro, mle, bytes_sz) = build_manifest_for_parts(
+            data_parts, trimmed_loc, &table_uuid, snapshot_id, sequence_number, &current_schema_json,
+            current_schema_id, part_plan.default_spec_id, &part_plan.part_fields, 0, None,
+        );
+        active_manifests.push(mle);
+        data_files = files;
         data_manifest = Some((mf_rel, mf_avro));
+        added_data_bytes = bytes_sz;
     }
 
-    let (mut delete_file, mut delete_manifest, mut added_del_bytes) = (None, None, 0u64);
-    if let Some((rel, p_bytes, stats)) = del_out {
-        added_del_bytes = p_bytes.len() as u64;
-        let entry = ManifestEntryRecord {
-            status: 1, snapshot_id: Some(snapshot_id), sequence_number: None, file_sequence_number: None,
-            data_file: ManifestDataFile {
-                content: 2, file_path: format!("{trimmed_loc}/{rel}"), file_format: "PARQUET".into(),
-                record_count: added_eq_deletes as i64, file_size_in_bytes: added_del_bytes as i64,
-                column_sizes: (!stats.column_sizes.is_empty()).then_some(stats.column_sizes),
-                value_counts: (!stats.value_counts.is_empty()).then_some(stats.value_counts),
-                null_value_counts: (!stats.null_value_counts.is_empty()).then_some(stats.null_value_counts),
-                nan_value_counts: (!stats.nan_value_counts.is_empty()).then_some(stats.nan_value_counts),
-                lower_bounds: (!stats.lower_bounds.is_empty()).then_some(stats.lower_bounds),
-                upper_bounds: (!stats.upper_bounds.is_empty()).then_some(stats.upper_bounds),
-                key_metadata: None, split_offsets: (!stats.split_offsets.is_empty()).then_some(stats.split_offsets),
-                equality_ids: Some(eq_ids), sort_order_id: None,
-            },
+    let (mut delete_files, mut delete_manifest, mut added_del_bytes) = (Vec::new(), None, 0u64);
+    if !del_parts.is_empty() {
+        let (del_spec_id, del_fields) = if part_plan.part_fields.is_empty() || del_can_partition {
+            (part_plan.default_spec_id, part_plan.part_fields.as_slice())
+        } else {
+            (ensure_unpartitioned_spec(&mut part_plan.partition_specs), [].as_slice())
         };
-        let mf_avro = encode_delete_manifest_file(&[entry], &current_schema_json, current_schema_id);
-        let mf_hash = hash_commit_artifact(b"mf-eq:", &table_uuid, sequence_number, snapshot_id, &mf_avro);
-        let mf_rel = format!("metadata/{mf_hash:016x}-dm0.avro");
-        active_manifests.push(ManifestListEntry {
-            manifest_path: format!("{trimmed_loc}/{mf_rel}"), manifest_length: mf_avro.len() as i64,
-            partition_spec_id: 0, content: 1, sequence_number, min_sequence_number: sequence_number,
-            added_snapshot_id: snapshot_id, added_files_count: 1, existing_files_count: 0, deleted_files_count: 0,
-            added_rows_count: added_eq_deletes as i64, existing_rows_count: 0, deleted_rows_count: 0,
-            partitions: Some(Vec::new()), key_metadata: None,
-        });
-        delete_file = Some((rel, p_bytes));
+        let (files, mf_rel, mf_avro, mle, bytes_sz) = build_manifest_for_parts(
+            del_parts, trimmed_loc, &table_uuid, snapshot_id, sequence_number, &current_schema_json,
+            current_schema_id, del_spec_id, del_fields, 2, Some(&eq_ids),
+        );
+        active_manifests.push(mle);
+        delete_files = files;
         delete_manifest = Some((mf_rel, mf_avro));
+        added_del_bytes = bytes_sz;
     }
 
     let manifest_list_avro = encode_manifest_list(&active_manifests, snapshot_id, parent_snapshot_id, sequence_number);
@@ -341,8 +310,8 @@ pub(crate) fn prepare_iceberg_equality_commit(
     };
     let parent_snap = prev.and_then(|m| parent_snapshot_id.and_then(|pid| m.snapshots.iter().find(|s| s.snapshot_id == pid)));
     let parse_sum = |k: &str| parent_snap.and_then(|s| s.summary.get(k)).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let add_df = u64::from(data_file.is_some());
-    let add_del_f = u64::from(delete_file.is_some());
+    let add_df = data_files.len() as u64;
+    let add_del_f = delete_files.len() as u64;
     let summary = BTreeMap::from([
         ("operation".into(), op.into()),
         ("added-data-files".into(), add_df.to_string()),
@@ -379,9 +348,10 @@ pub(crate) fn prepare_iceberg_equality_commit(
     let metadata = TableMetadataV2 {
         format_version: 2, table_uuid, location: trimmed_loc.to_string(),
         last_sequence_number: sequence_number, last_updated_ms: req.committed_at_ms,
-        last_column_id, current_schema_id, schemas, default_spec_id: 0,
-        partition_specs: vec![IcebergPartitionSpec { spec_id: 0, fields: Vec::new() }],
-        last_partition_id: 999,
+        last_column_id, current_schema_id, schemas,
+        default_spec_id: part_plan.default_spec_id,
+        partition_specs: part_plan.partition_specs,
+        last_partition_id: part_plan.last_partition_id,
         default_sort_order_id: prev.map_or(0, |m| m.default_sort_order_id),
         sort_orders: prev.map_or_else(default_sort_orders, |m| m.sort_orders.clone()),
         properties: prev.map_or_else(BTreeMap::new, |m| m.properties.clone()),
@@ -393,7 +363,7 @@ pub(crate) fn prepare_iceberg_equality_commit(
         added_data_records, added_equality_deletes: added_eq_deletes, skipped_duplicate: false,
     };
     Ok(Some(PreparedEqualityCommit {
-        next_version, data_file, delete_file, data_manifest, delete_manifest,
+        next_version, data_files, delete_files, data_manifest, delete_manifest,
         manifest_list_rel_path, manifest_list_avro, metadata_rel_path, metadata_json,
         metadata, active_manifests, receipt,
     }))

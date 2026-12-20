@@ -14,10 +14,15 @@ use std::io::{self, BufReader, BufWriter};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
+use std::time::{Duration, Instant};
+
 use arrow_array::{Array, BinaryViewArray, Float64Array, RecordBatch, StringViewArray};
 use arrow_buffer::{BooleanBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema};
-use deltaring_connector::{SidecarAck, SidecarError, SidecarFrame, SidecarFrameReader, SidecarFrameWriter};
+use deltaring_connector::{
+    ChildProcessSidecarTransport, SidecarAck, SidecarError, SidecarFrame, SidecarFrameReader,
+    SidecarFrameWriter, SidecarLimits, SidecarTransport,
+};
 use deltaring_core::{
     assert_view_invariant, frame_flags, DlqEntry, DlqErrorCode, FrameEnvelope, FrameKind,
     DeltaBatch,
@@ -222,12 +227,52 @@ fn test_real_subprocess_abrupt_crash_returns_unexpected_eof() {
     assert!(!status.success(), "crash worker must exit non-zero");
 }
 
+fn run_flood_worker() {
+    let stdout = io::stdout();
+    let mut writer = SidecarFrameWriter::new(BufWriter::new(stdout.lock()));
+    for ep in 1..=24u64 {
+        if writer
+            .write_ack(&SidecarAck { epoch_id: ep, cursor_bytes: vec![ep as u8; 32] })
+            .is_err()
+        {
+            break;
+        }
+        if writer.flush().is_err() {
+            break;
+        }
+    }
+    std::thread::sleep(Duration::from_secs(10));
+}
+
+fn test_child_transport_terminate_with_full_channel_never_deadlocks() {
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = Command::new(exe);
+    cmd.env("DELTARING_SIDECAR_WORKER", "flood");
+    let mut limits = SidecarLimits::default();
+    limits.extra_envs.push(("DELTARING_SIDECAR_WORKER".into(), "flood".into()));
+    let mut transport =
+        ChildProcessSidecarTransport::spawn_bounded(&mut cmd, &limits).expect("spawn flood worker");
+    // Give the reader thread time to fill the bounded sync_channel(8) and block in tx.send().
+    std::thread::sleep(Duration::from_millis(120));
+    let t0 = Instant::now();
+    transport.terminate();
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "terminate() must drop rx before join and never deadlock"
+    );
+}
+
 fn main() {
     if let Ok(mode) = std::env::var("DELTARING_SIDECAR_WORKER") {
-        run_sidecar_worker(mode == "crash");
+        if mode == "flood" {
+            run_flood_worker();
+        } else {
+            run_sidecar_worker(mode == "crash");
+        }
         return;
     }
     test_real_subprocess_pipe_roundtrip();
     test_real_subprocess_abrupt_crash_returns_unexpected_eof();
-    println!("real_ipc_sidecar_subprocess: 2 real OS pipe tests passed.");
+    test_child_transport_terminate_with_full_channel_never_deadlocks();
+    println!("real_ipc_sidecar_subprocess: 3 real OS pipe tests passed.");
 }

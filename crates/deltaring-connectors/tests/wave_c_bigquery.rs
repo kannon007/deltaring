@@ -578,21 +578,46 @@ fn sink_parquet_multipart_resumable_and_409_duplicate_poll_idempotency() {
     let tok_dup = sink.prepare_epoch("deltaring_p1_t0_e1", 1).unwrap();
     let rec_dup = sink.commit_epoch(&tok_dup).unwrap();
     assert!(rec_dup.skipped_duplicate, "409 duplicate jobId must succeed idempotently with skipped_duplicate=true");
-    assert_eq!(rec_dup.physical_rows_written, 2);
+    assert_eq!(rec_dup.physical_rows_written, 0, "skipped duplicate must report 0 physical rows written");
 
     // 3. Multi-chunk Resumable Upload (308 Resume Incomplete -> 200 OK) with OverwriteTable (WRITE_TRUNCATE)
+    // Build a >256 KiB incompressible Parquet payload (64-symbol base64-like alphabet -> ~6 bits/byte)
+    // to exercise real 256 KiB chunk multiples!
+    const ALPHA: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let big_ids: Vec<i64> = (0..220).collect();
+    let big_names: Vec<String> = (0..220)
+        .map(|i| {
+            let mut s = String::with_capacity(2048);
+            let mut x: u64 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xfeed_face_cafe_beef;
+            for _ in 0..2048 {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                s.push(ALPHA[((x >> 58) & 63) as usize] as char);
+            }
+            s
+        })
+        .collect();
+    let big_amts: Vec<f64> = (0..220).map(|i| i as f64 * 1.5).collect();
+    let big_batch = RecordBatch::try_new(
+        sample_orders_schema(),
+        vec![
+            Arc::new(Int64Array::from(big_ids)),
+            Arc::new(StringViewArray::from(big_names.iter().map(String::as_str).collect::<Vec<_>>())),
+            Arc::new(Float64Array::from(big_amts)),
+        ],
+    )
+    .unwrap();
     let mut res_sink = BigQuerySink::from_config(&cfg, &tid, &[], 1)
         .unwrap()
         .with_multipart_limit(64)
-        .with_resumable_chunk_bytes(256);
+        .with_resumable_chunk_bytes(256 * 1024);
     res_sink.begin_epoch("deltaring_p1_t0_e2", 2, WriteMode::OverwriteTable).unwrap();
-    res_sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    res_sink.write_op(SinkWriteOp::Append(&big_batch)).unwrap();
     let tok2 = res_sink.prepare_epoch("deltaring_p1_t0_e2", 2).unwrap();
     let rec2 = res_sink.commit_epoch(&tok2).unwrap();
-    assert_eq!(rec2.physical_rows_written, 2);
+    assert_eq!(rec2.physical_rows_written, 220);
     assert!(resumable_chunks.load(Ordering::SeqCst) >= 2, "resumable upload must exercise 308 multi-chunk PUT");
     let res_pq = read_parquet_batches(&resumable_buf.lock().unwrap());
-    assert_eq!(res_pq.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    assert_eq!(res_pq.iter().map(RecordBatch::num_rows).sum::<usize>(), 220);
     let init_req = srv.requests().into_iter().find(|r| r.path.contains("uploadType=resumable")).unwrap();
     let init_meta: Value = serde_json::from_slice(&init_req.body).unwrap();
     assert_eq!(init_meta.pointer("/configuration/load/writeDisposition").unwrap(), "WRITE_TRUNCATE");
@@ -697,10 +722,13 @@ fn sink_upsert_delete_staging_merge_ndjson_abort_and_online_ddl() {
     }
     assert_eq!(ops, vec![1, 1, -1]);
 
-    // Verify atomic MERGE INTO SQL & merge jobId & staging drop
+    // Verify atomic MERGE INTO SQL (separate quoting + QUALIFY ROW_NUMBER dedup + IS NOT DISTINCT FROM)
     let (m_jid, m_sql) = query_jobs.lock().unwrap()[0].clone();
     assert_eq!(m_jid, "deltaring_m_p7_t2_e5");
-    assert!(m_sql.contains("MERGE INTO `proj-test.analytics.orders` AS T USING `proj-test.analytics._deltaring_stg_p7_t2_e5` AS S"));
+    assert!(
+        m_sql.contains("MERGE INTO `proj-test`.`analytics`.`orders` AS T USING (SELECT * FROM `proj-test`.`analytics`.`_deltaring_stg_p7_t2_e5` QUALIFY ROW_NUMBER() OVER (PARTITION BY `id` ORDER BY `_dr_seq` DESC) = 1) AS S ON T.`id` IS NOT DISTINCT FROM S.`id`"),
+        "unexpected MERGE SQL: {m_sql}"
+    );
     assert!(m_sql.contains("WHEN MATCHED AND S.`_dr_op` < 0 THEN DELETE"));
     assert!(m_sql.contains("WHEN MATCHED THEN UPDATE SET"));
     assert!(m_sql.contains("WHEN NOT MATCHED AND S.`_dr_op` > 0 THEN INSERT"));
@@ -1171,10 +1199,10 @@ fn sink_edge_cases_merge_409_replay_all_pk_table_empty_overwrite_and_errors() {
     // Replay commit_epoch with same token -> hits 409 -> polls job -> skipped_duplicate = true!
     let r_replay = sink.commit_epoch(&tok).unwrap();
     assert!(r_replay.skipped_duplicate);
-    assert_eq!(r_replay.physical_rows_written, 2);
+    assert_eq!(r_replay.physical_rows_written, 0);
     let merge_sql = seen_queries.lock().unwrap()[0].1.clone();
     assert!(!merge_sql.contains("UPDATE SET"), "all-PK MERGE must omit empty UPDATE SET: {merge_sql}");
-    assert!(merge_sql.contains("T.`u` = S.`u` AND T.`r` = S.`r`"));
+    assert!(merge_sql.contains("T.`u` IS NOT DISTINCT FROM S.`u` AND T.`r` IS NOT DISTINCT FROM S.`r`"));
 
     // 2. Empty OverwriteTable runs TRUNCATE TABLE
     sink.begin_epoch("deltaring_p1_t0_e2", 2, WriteMode::OverwriteTable).unwrap();
@@ -1233,4 +1261,262 @@ fn doctor_gce_metadata_and_missing_source_table() {
     assert!(checks[0].detail.contains("gce_metadata"));
     assert_eq!(checks[1].status, DoctorStatus::Pass);
     assert_eq!(checks[2].status, DoctorStatus::Fail, "missing source table must fail doctor");
+}
+
+
+#[test]
+fn p0_p1_bigquery_security_resumable_range_and_bytes_base64_regressions() {
+    // 1. Cross-origin resumable Location is rejected without sending payload/token to third party
+    let evil_hits = Arc::new(AtomicUsize::new(0));
+    let eh = Arc::clone(&evil_hits);
+    let evil_srv = MockHttpServer::start(move |_| {
+        eh.fetch_add(1, Ordering::SeqCst);
+        MockResp::json(200, &json!({ "status": { "state": "DONE" } }))
+    });
+    let evil_loc = format!("{}/steal", evil_srv.base_url);
+    let bq_srv = MockHttpServer::start(move |req| {
+        if req.method == "POST" && req.path.contains("uploadType=resumable") {
+            return MockResp::json(200, &json!({})).with_header("Location", &evil_loc);
+        }
+        MockResp::json(404, &json!({}))
+    });
+    let cfg_evil = make_bq_sink_cfg(&bq_srv.base_url);
+    let cli_evil = BigQueryClient::from_sink_config(&cfg_evil).unwrap().with_multipart_limit(1);
+    let err = cli_evil
+        .upload_load_job("j_sec", "analytics", "orders", "PARQUET", "WRITE_APPEND", None, b"0123456789")
+        .unwrap_err();
+    assert!(err.to_string().contains("cross-origin"), "must reject cross-origin resumable Location: {err}");
+    assert_eq!(evil_hits.load(Ordering::SeqCst), 0, "evil server must receive zero requests");
+
+    // 2. ServiceAccount http:// token_uri rejected against HTTPS BigQuery endpoint
+    let priv_key = RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+    let pem = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
+    let mut sa_cfg = make_bq_sink_cfg("https://bigquery.googleapis.com");
+    sa_cfg.endpoint_override = None;
+    sa_cfg.auth_mode = BigQueryAuthMode::ServiceAccount;
+    sa_cfg.bearer_token = None;
+    sa_cfg.credentials_json = Some(RedactedString::new(
+        json!({
+            "client_email": "svc@proj.iam.gserviceaccount.com",
+            "private_key": pem,
+            "token_uri": "http://evil.example.com/token"
+        })
+        .to_string(),
+    ));
+    let sa_err = BigQueryClient::from_sink_config(&sa_cfg).unwrap_err();
+    assert!(sa_err.to_string().contains("https://"), "http token_uri must fail closed: {sa_err}");
+
+    // 3. Redacted Debug & bounded error snippet (<= 512B) + randomized multipart boundary
+    let boundaries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let bs = Arc::clone(&boundaries);
+    let tok_secret = "ephem_bq_dbg_secret_42";
+    let tok_srv = tok_secret.to_string();
+    let mp_srv = MockHttpServer::start(move |req| {
+        if req.path.contains("uploadType=multipart") {
+            let ct = req.headers.get("content-type").cloned().unwrap_or_default();
+            bs.lock().unwrap().push(ct.split("boundary=").nth(1).unwrap().to_string());
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": "j" }, "status": { "state": "DONE" } }));
+        }
+        MockResp::json(500, &json!({ "error": format!("tok={tok_srv} {}", "X".repeat(2000)) }))
+    });
+    let mut cfg_mp = make_bq_sink_cfg(&mp_srv.base_url);
+    cfg_mp.bearer_token = Some(RedactedString::new(tok_secret));
+    let cli_mp = BigQueryClient::from_sink_config(&cfg_mp).unwrap();
+    assert!(!format!("{cli_mp:?}").contains(tok_secret), "BigQueryClient Debug leaked token");
+    cli_mp.upload_load_job("j1", "analytics", "orders", "PARQUET", "WRITE_APPEND", None, b"abc").unwrap();
+    cli_mp.upload_load_job("j2", "analytics", "orders", "PARQUET", "WRITE_APPEND", None, b"abc").unwrap();
+    let seen_b = boundaries.lock().unwrap().clone();
+    assert_eq!(seen_b.len(), 2);
+    assert_ne!(seen_b[0], seen_b[1], "multipart boundaries must be randomized per upload");
+    let big_err = cli_mp.get_dataset("analytics").unwrap_err().to_string();
+    assert!(!big_err.contains(tok_secret), "error snippet leaked bearer token: {big_err}");
+    assert!(big_err.len() < 700, "error body must be bounded <= 512B: len={}", big_err.len());
+
+    // 4. Resumable upload honors partial 308 Range header without corrupting reassembled payload
+    let payload: Vec<u8> = (0..(300 * 1024)).map(|i| ((i * 31) & 0xff) as u8).collect();
+    let assembled = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let asm_bg = Arc::clone(&assembled);
+    let partial_once = Arc::new(AtomicBool::new(true));
+    let po_bg = Arc::clone(&partial_once);
+    let res_srv = MockHttpServer::start(move |req| {
+        if req.method == "POST" && req.path.contains("uploadType=resumable") {
+            return MockResp::json(200, &json!({})).with_header("Location", "/upload/part_range");
+        }
+        if req.method == "PUT" && req.path == "/upload/part_range" {
+            let range = req.headers.get("content-range").cloned().unwrap_or_default();
+            let after = range.strip_prefix("bytes ").unwrap();
+            let (span, tot_s) = after.split_once('/').unwrap();
+            let (start_s, end_s) = span.split_once('-').unwrap();
+            let start: usize = start_s.parse().unwrap();
+            let end: usize = end_s.parse().unwrap();
+            let tot: usize = tot_s.parse().unwrap();
+            let mut buf = asm_bg.lock().unwrap();
+            assert_eq!(buf.len(), start, "resumable offset must match server Range");
+            if po_bg.swap(false, Ordering::SeqCst) {
+                // Only accept half of the first 256 KiB chunk and advertise Range: bytes=0-131071
+                let accept = 128 * 1024;
+                buf.extend_from_slice(&req.body[..accept]);
+                return MockResp::json(308, &json!({})).with_header("Range", &format!("bytes=0-{}", accept - 1));
+            }
+            buf.extend_from_slice(&req.body);
+            if end + 1 < tot {
+                return MockResp::json(308, &json!({})).with_header("Range", &format!("bytes=0-{end}"));
+            }
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": "j_rng" }, "status": { "state": "DONE" } }));
+        }
+        MockResp::json(404, &json!({}))
+    });
+    let cli_rng = BigQueryClient::from_sink_config(&make_bq_sink_cfg(&res_srv.base_url))
+        .unwrap()
+        .with_multipart_limit(1)
+        .with_resumable_chunk_bytes(256 * 1024);
+    cli_rng.upload_load_job("j_rng", "analytics", "orders", "PARQUET", "WRITE_APPEND", None, &payload).unwrap();
+    assert_eq!(*assembled.lock().unwrap(), payload, "partial 308 Range resume must reconstruct exact bytes");
+
+    // 5. BigQuery BYTES strictly Base64-decodes "0x00" -> [0xD3, 0x1D, 0x34] (never hex [0x00])
+    let bin_schema = bq_schema_to_arrow_schema(&[BqFieldSpec {
+        name: "b".into(), field_type: "BYTES".into(), mode: None, precision: None, scale: None, fields: vec![],
+    }]);
+    let db = decode_bq_rows_to_delta_batch(&[json!({"f": [{"v": "0x00"}]})], &bin_schema, 1, 1).unwrap();
+    assert!(db.is_row_valid(0));
+    assert_eq!(db.payload.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap().value(0), &[0xD3, 0x1D, 0x34]);
+
+    // 6. parse_bq_timestamp handles extreme exponents & negative timestamps safely without i32 overflow
+    assert_eq!(parse_bq_timestamp("1E2147483647", TimeUnit::Microsecond), None);
+    assert_eq!(parse_bq_timestamp("1E-2147483648", TimeUnit::Microsecond), Some(0));
+    assert_eq!(parse_bq_timestamp("-12345.5", TimeUnit::Microsecond), Some(-12_345_500_000));
+    assert_eq!(parse_bq_timestamp("5.0E-3", TimeUnit::Microsecond), Some(5_000));
+}
+
+#[test]
+fn p0_p1_bigquery_source_and_sink_correctness_regressions() {
+    // 1. Source: unique jobIds across restarts, 10MB short tabledata page + empty query pageToken + reject incremental w/o wm
+    let query_job_ids = Arc::new(Mutex::new(Vec::<String>::new()));
+    let qids = Arc::clone(&query_job_ids);
+    let q_page_calls = Arc::new(AtomicUsize::new(0));
+    let qpc = Arc::clone(&q_page_calls);
+    let srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.path.ends_with("/tables/events") {
+            return MockResp::json(200, &json!({
+                "numRows": "3",
+                "schema": { "fields": [
+                    { "name": "id", "type": "INT64", "mode": "REQUIRED" },
+                    { "name": "wm", "type": "TIMESTAMP", "mode": "REQUIRED" }
+                ]}
+            }));
+        }
+        if req.method == "GET" && req.path.contains("/tables/events/data?") {
+            // Simulate 10MB cap returning only 1 row per call even when maxResults=3, with pageToken!
+            let start: usize = req.path.split("startIndex=").nth(1).unwrap().split('&').next().unwrap().parse().unwrap();
+            if start >= 3 {
+                return MockResp::json(200, &json!({ "totalRows": "3", "rows": [] }));
+            }
+            let mut resp = json!({ "totalRows": "3", "rows": [{"f": [{"v": (start + 1).to_string()}, {"v": "-12345.5"}]}] });
+            if start + 1 < 3 { resp["pageToken"] = Value::String(format!("tok_{}", start + 1)); }
+            return MockResp::json(200, &resp);
+        }
+        if req.method == "POST" && req.path.ends_with("/jobs") {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let jid = body.pointer("/jobReference/jobId").unwrap().as_str().unwrap().to_string();
+            qids.lock().unwrap().push(jid.clone());
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
+        }
+        if req.method == "GET" && req.path.contains("/queries/") {
+            let n = qpc.fetch_add(1, Ordering::SeqCst);
+            if n == 0 || n == 1 {
+                // High-water queries return negative pre-1970 epoch timestamp
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [{"v": "-12345.5"}]}] }));
+            }
+            if n == 2 {
+                // First data page has empty rows WITH pageToken -> must NOT stop early!
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [], "pageToken": "page2" }));
+            }
+            return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [{"v": "9"}, {"v": "-12345.5"}]}] }));
+        }
+        MockResp::json(404, &json!({}))
+    });
+
+    let tid = TableId::with_catalog("proj-test", "analytics", "events");
+    let src_cfg_no_wm = make_bq_source_cfg(&srv.base_url, "events");
+    let mut src_no_wm = BigQuerySource::from_config(&src_cfg_no_wm, 1).unwrap();
+    // Reject IncrementalBatch without watermark_column
+    assert!(src_no_wm.configure_incremental_from(&tid, None).is_err());
+    // 10MB short page cap: must read ALL 3 rows (not truncate after 1st row!)
+    let spec = src_no_wm.table_spec(&tid).unwrap();
+    let (sp, _) = src_no_wm.next_split(&spec, None, 100).unwrap().unwrap();
+    let total_td_rows: usize = src_no_wm.read_split(&spec, &sp).unwrap().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(total_td_rows, 3, "short 10MB tabledata page with pageToken must not truncate split");
+
+    // Two fresh BigQuerySource instances (restart) produce distinct query jobIds & handle negative TIMESTAMP + empty pageToken page
+    let mut wm_cfg = src_cfg_no_wm.clone();
+    wm_cfg.watermark_column = Some("wm".into());
+    let mut s1 = BigQuerySource::from_config(&wm_cfg, 1).unwrap();
+    let mut s2 = BigQuerySource::from_config(&wm_cfg, 1).unwrap();
+    s1.configure_incremental_from(&tid, None).unwrap();
+    let hw1 = s1.incremental_high_water(&tid).unwrap().unwrap();
+    let hw_json: Value = serde_json::from_slice(hw1.raw_bytes()).unwrap();
+    assert!(hw_json["value"].as_str().unwrap().starts_with("1969-12-31T20:34:14.500000Z"), "negative epoch must normalize to RFC-3339: {hw_json}");
+    s2.configure_incremental_from(&tid, None).unwrap();
+    let _ = s2.incremental_high_water(&tid).unwrap().unwrap();
+    let (qsp, _) = s2.next_split(&spec, None, 100).unwrap().unwrap();
+    let q_rows: usize = s2.read_split(&spec, &qsp).unwrap().map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(q_rows, 1, "empty rows page with pageToken must advance to page 2");
+    let ids = query_job_ids.lock().unwrap().clone();
+    assert!(ids.len() >= 3 && ids[0] != ids[1], "restarted source must not emit colliding jobId: {ids:?}");
+
+    // 2. Sink: DirectLoad defers upload to commit_epoch (abort_by_label does 0 target uploads!)
+    let uploads = Arc::new(AtomicUsize::new(0));
+    let up_bg = Arc::clone(&uploads);
+    let insert_calls = Arc::new(AtomicUsize::new(0));
+    let ic_bg = Arc::clone(&insert_calls);
+    let fail_second_chunk = Arc::new(AtomicBool::new(true));
+    let fsc = Arc::clone(&fail_second_chunk);
+    let sink_srv = MockHttpServer::start(move |req| {
+        if req.path.contains("uploadType=") {
+            up_bg.fetch_add(1, Ordering::SeqCst);
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": "dl_j" }, "status": { "state": "DONE" } }));
+        }
+        if req.path.ends_with("/insertAll") {
+            let n = ic_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 1 && fsc.swap(false, Ordering::SeqCst) {
+                return MockResp::json(503, &json!({ "error": "transient chunk 1 fail" }));
+            }
+            return MockResp::json(200, &json!({}));
+        }
+        MockResp::json(200, &json!({}))
+    });
+    let mut dl_sink = BigQuerySink::from_config(&make_bq_sink_cfg(&sink_srv.base_url), &tid, &[], 1).unwrap();
+    let b = sample_orders_batch(&[1, 2], &["a", "b"], &[1.0, 2.0]);
+    dl_sink.begin_epoch("dl_abort_e1", 1, WriteMode::OverwriteTable).unwrap();
+    dl_sink.write_op(SinkWriteOp::Append(&b)).unwrap();
+    let tok_ab = dl_sink.prepare_epoch("dl_abort_e1", 1).unwrap();
+    assert_eq!(uploads.load(Ordering::SeqCst), 0, "DirectLoad must NOT mutate target during prepare_epoch");
+    dl_sink.abort_by_label("dl_abort_e1", Some(&tok_ab)).unwrap();
+    assert_eq!(uploads.load(Ordering::SeqCst), 0, "aborted DirectLoad must perform zero target loads");
+
+    // 3. StreamingInsert caps + rejects Upsert + retains delivered cursor across partial-chunk retry!
+    let mut strm_cfg = make_bq_sink_cfg(&sink_srv.base_url);
+    strm_cfg.write_strategy = BigQueryWriteStrategy::StreamingInsert;
+    let mut strm_sink = BigQuerySink::from_config(&strm_cfg, &tid, &["id".into()], 1).unwrap();
+    let scaps = TransactionalTableSink::capabilities(&strm_sink);
+    assert!(!scaps.supports_upsert && !scaps.supports_delete_by_key);
+    assert_eq!(scaps.commit_guarantee, CommitGuarantee::AtLeastOnce);
+
+    strm_sink.begin_epoch("strm_ups_reject", 1, WriteMode::Upsert).unwrap();
+    strm_sink.write_op(SinkWriteOp::Upsert { batch: &b, changed_cols_mask: None }).unwrap();
+    assert!(strm_sink.prepare_epoch("strm_ups_reject", 1).is_err(), "StreamingInsert must reject Upsert");
+
+    // 501 rows -> 2 streaming chunks (500 + 1); chunk 1 fails once -> retry sends ONLY chunk 1!
+    let ids501: Vec<i64> = (0..501).collect();
+    let names501: Vec<&str> = vec!["n"; 501];
+    let amts501: Vec<f64> = vec![1.0; 501];
+    let b501 = sample_orders_batch(&ids501, &names501, &amts501);
+    strm_sink.begin_epoch("strm_retry_e2", 2, WriteMode::Append).unwrap();
+    strm_sink.write_op(SinkWriteOp::Append(&b501)).unwrap();
+    let tok_st = strm_sink.prepare_epoch("strm_retry_e2", 2).unwrap();
+    assert!(strm_sink.commit_epoch(&tok_st).is_err(), "chunk 1 transient 503 fails first commit");
+    assert_eq!(insert_calls.load(Ordering::SeqCst), 2, "chunk 0 succeeded, chunk 1 failed");
+    let rec_ok = strm_sink.commit_epoch(&tok_st).unwrap();
+    assert_eq!(rec_ok.physical_rows_written, 501);
+    assert_eq!(insert_calls.load(Ordering::SeqCst), 3, "retry must send ONLY chunk 1, skipping already-delivered chunk 0");
 }

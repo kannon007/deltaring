@@ -78,7 +78,7 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
             supports_upsert: self.has_unique_key,
             supports_delete_by_key: self.has_unique_key,
             supports_exact_keyless_delete: false,
-            supports_partial_column_update: self.has_unique_key,
+            supports_partial_column_update: false,
             supports_partition_overwrite: false,
             supports_online_ddl: true,
             case_sensitive_identifiers: false,
@@ -140,6 +140,12 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
             return Ok(false);
         }
         if !self.epoch_txn_started {
+            if self.pending_overwrite {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "OlapTableSink '{}' 2PC cannot perform non-atomic OverwriteTable TRUNCATE with staged writes; use 0-row OverwriteTable for TRUNCATE or Upsert/Append",
+                    self.table_id
+                )));
+            }
             let (label, epoch_id) = self
                 .pending_epoch
                 .clone()
@@ -151,15 +157,6 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
             self.epoch_txn_started = true;
             if self.epoch_already_committed {
                 return Ok(false);
-            }
-            if self.pending_overwrite {
-                let sql = format!(
-                    "TRUNCATE TABLE `{}`.`{}`",
-                    self.table_id.namespace.replace('`', "``"),
-                    self.table_id.name.replace('`', "``")
-                );
-                self.ddl.execute_ddl(&sql)?;
-                self.pending_overwrite = false;
             }
         }
         Ok(true)
@@ -238,10 +235,16 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
                 }
                 build_ordered_op_batch(cb, self.target_schema.as_ref())?
             }
-            SinkWriteOp::Upsert { batch, .. } => {
+            SinkWriteOp::Upsert { batch, changed_cols_mask } => {
                 if !self.has_unique_key {
                     return Err(ConnectorError::InvalidInput(format!(
                         "keyless DUPLICATE KEY OLAP table '{}' does not support Upsert",
+                        self.table_id
+                    )));
+                }
+                if changed_cols_mask.is_some_and(|m| m.iter().any(|&c| !c)) {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "OlapTableSink '{}' does not support partial-column Upsert masks (supports_partial_column_update = false)",
                         self.table_id
                     )));
                 }
@@ -367,5 +370,49 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         };
         self.committer.abort_label(txn_label, txn_id)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::olap::starrocks::BeginTxnResponse;
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+
+    struct DummyTr;
+    impl StarRocksTransport for DummyTr {
+        fn begin(&mut self, _: &str) -> Result<BeginTxnResponse, LakehouseError> { Ok(BeginTxnResponse::Started { txn_id: 1 }) }
+        fn load(&mut self, _: &str, _: i64, b: &RecordBatch) -> Result<u64, LakehouseError> { Ok(b.num_rows() as u64) }
+        fn pre_commit(&mut self, _: &str, _: i64) -> Result<(), LakehouseError> { Ok(()) }
+        fn commit(&mut self, _: &str, _: i64) -> Result<(), LakehouseError> { Ok(()) }
+        fn abort(&mut self, _: &str, _: Option<i64>) -> Result<(), LakehouseError> { Ok(()) }
+    }
+    struct DummyDdl(Vec<String>);
+    impl OlapDdlExecutor for DummyDdl {
+        fn execute_ddl(&mut self, sql: &str) -> Result<(), LakehouseError> { self.0.push(sql.to_string()); Ok(()) }
+    }
+
+    #[test]
+    fn rejects_non_atomic_overwrite_table_and_partial_column_upsert_mask() {
+        let mut sink = OlapTableSink::new(
+            OlapDialect::StarRocks, "db", "t",
+            StarRocks2PcCommitter::new(1, DummyTr), DummyDdl(Vec::new()),
+        );
+        let rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("v", DataType::Int64, true),
+            ])),
+            vec![Arc::new(Int64Array::from(vec![1])), Arc::new(Int64Array::from(vec![Some(2)]))],
+        ).unwrap();
+        assert!(!TransactionalTableSink::capabilities(&sink).supports_partial_column_update);
+        sink.begin_epoch("lbl_ow", 1, WriteMode::OverwriteTable).unwrap();
+        assert!(sink.write_op(SinkWriteOp::Append(&rb)).is_err(), "non-empty OverwriteTable must fail without truncating");
+        assert!(sink.ddl().0.is_empty(), "must never run premature TRUNCATE in write_op");
+        sink.abort_by_label("lbl_ow", None).unwrap();
+
+        sink.begin_epoch("lbl_u", 2, WriteMode::Upsert).unwrap();
+        assert!(sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: Some(&[true, false]) }).is_err());
     }
 }

@@ -20,6 +20,7 @@ use super::protobuf::ProtobufCodec;
 use super::protobuf_wire::{read_varint, write_varint};
 
 const MAX_MSG_INDEX_DEPTH: i32 = 64;
+const MAX_PROTO_DEPTH: usize = 32;
 
 fn inv(msg: impl Into<String>) -> ConnectorError { ConnectorError::InvalidInput(msg.into()) }
 fn qualify(pfx: &str, name: &str) -> String { if pfx.is_empty() { name.to_string() } else { format!("{pfx}.{name}") } }
@@ -145,9 +146,22 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ConnectorError> {
                 let q = b[i]; i += 1;
                 let (mut s, mut seg, mut closed) = (String::new(), i, false);
                 while i < b.len() {
-                    if b[i] == b'\\' && i + 1 < b.len() { s.push_str(&src[seg..i]); s.push(b[i + 1] as char); i += 2; seg = i; }
-                    else if b[i] == q { s.push_str(&src[seg..i]); i += 1; closed = true; break; }
-                    else { i += 1; }
+                    if b[i] == b'\\' {
+                        s.push_str(&src[seg..i]);
+                        let Some(ch) = src[i + 1..].chars().next() else {
+                            return Err(inv("unterminated escape sequence in .proto string literal"));
+                        };
+                        s.push(ch);
+                        i += 1 + ch.len_utf8();
+                        seg = i;
+                    } else if b[i] == q {
+                        s.push_str(&src[seg..i]);
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
                 }
                 if !closed { return Err(inv("unclosed string literal in .proto")); }
                 out.push(Tok::Str(s));
@@ -158,7 +172,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ConnectorError> {
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'_' | b'.' | b'-' | b'+')) { i += 1; }
                 out.push(Tok::Ident(src[st..i].to_string()));
             }
-            other => return Err(inv(format!("unexpected character '{}' in .proto", other as char))),
+            other => {
+                let ch = src[i..].chars().next().unwrap_or(other as char);
+                return Err(inv(format!("unexpected character '{ch}' in .proto")));
+            }
         }
     }
     Ok(out)
@@ -198,9 +215,10 @@ impl ProtoParser {
         let name = self.expect_ident()?;
         self.expect_sym(b'{')?;
         let mut value = Vec::new();
+        let mut closed = false;
         while let Some(tok) = self.peek().cloned() {
             match tok {
-                Tok::Sym(b'}') => { self.pos += 1; break; } Tok::Sym(b';') => { self.pos += 1; }
+                Tok::Sym(b'}') => { self.pos += 1; closed = true; break; } Tok::Sym(b';') => { self.pos += 1; }
                 Tok::Ident(ref k) if k == "option" || k == "reserved" => self.skip_until_semi(),
                 Tok::Ident(vname) => {
                     self.pos += 1; self.expect_sym(b'=')?;
@@ -212,17 +230,22 @@ impl ProtoParser {
                 o => return Err(inv(format!("unexpected token {o:?} in enum {name}"))),
             }
         }
+        if !closed { return Err(inv(format!("unclosed enum '{name}' (missing '}}')"))); }
         Ok(EnumDescriptorProto { name: Some(name), value, ..Default::default() })
     }
 
-    fn parse_message(&mut self) -> Result<DescriptorProto, ConnectorError> {
+    fn parse_message(&mut self, depth: usize) -> Result<DescriptorProto, ConnectorError> {
+        if depth >= MAX_PROTO_DEPTH {
+            return Err(inv(format!("nested .proto message depth exceeds {MAX_PROTO_DEPTH}")));
+        }
         let name = self.expect_ident()?;
         self.expect_sym(b'{')?;
         let mut desc = DescriptorProto { name: Some(name.clone()), ..Default::default() };
+        let mut closed = false;
         while let Some(tok) = self.peek().cloned() {
             match tok {
-                Tok::Sym(b'}') => { self.pos += 1; break; } Tok::Sym(b';') => { self.pos += 1; }
-                Tok::Ident(ref k) if k == "message" => { self.pos += 1; desc.nested_type.push(self.parse_message()?); }
+                Tok::Sym(b'}') => { self.pos += 1; closed = true; break; } Tok::Sym(b';') => { self.pos += 1; }
+                Tok::Ident(ref k) if k == "message" => { self.pos += 1; desc.nested_type.push(self.parse_message(depth + 1)?); }
                 Tok::Ident(ref k) if k == "enum" => { self.pos += 1; desc.enum_type.push(self.parse_enum()?); }
                 Tok::Ident(ref k) if matches!(k.as_str(), "option" | "reserved" | "extensions") => self.skip_until_semi(),
                 Tok::Ident(ref k) if k == "oneof" => {
@@ -241,6 +264,7 @@ impl ProtoParser {
                 o => return Err(inv(format!("unexpected token {o:?} in message {name}"))),
             }
         }
+        if !closed { return Err(inv(format!("unclosed message '{name}' (missing '}}')"))); }
         Ok(desc)
     }
 
@@ -281,7 +305,7 @@ fn compile_proto_text_to_fds(proto_src: &str, file_name: &str) -> Result<FileDes
             Tok::Ident(ref k) if k == "import" || k == "option" => p.skip_until_semi(),
             Tok::Ident(ref k) if k == "service" || k == "extend" => { p.pos += 1; let _ = p.expect_ident()?; p.skip_delimited(b'{', b'}')?; }
             Tok::Ident(ref k) if k == "enum" => { p.pos += 1; file.enum_type.push(p.parse_enum()?); }
-            Tok::Ident(ref k) if k == "message" => { p.pos += 1; file.message_type.push(p.parse_message()?); }
+            Tok::Ident(ref k) if k == "message" => { p.pos += 1; file.message_type.push(p.parse_message(0)?); }
             o => return Err(inv(format!("unexpected top-level token {o:?} in .proto"))),
         }
     }

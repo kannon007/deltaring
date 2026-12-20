@@ -99,6 +99,7 @@ fn encode_ipc_batch(batch: &RecordBatch) -> Result<Vec<u8>, SidecarError> {
 }
 
 fn decode_ipc_batch(bytes: &[u8], max_frame_bytes: usize) -> Result<RecordBatch, SidecarError> {
+    crate::bridges::ipc_zstd_guard::prevalidate_ipc_stream_bounds(bytes, max_frame_bytes)?;
     let mut reader = StreamReader::try_new(Cursor::new(bytes), None).map_err(CoreError::from)?;
     let schema = reader.schema();
     let Some(first) = reader.next() else { return Ok(RecordBatch::new_empty(schema)); };
@@ -106,10 +107,12 @@ fn decode_ipc_batch(bytes: &[u8], max_frame_bytes: usize) -> Result<RecordBatch,
     if reader.next().is_some() {
         return Err(SidecarError::MalformedSection("IPC stream contains multiple batches"));
     }
-    let max_uncompressed = max_frame_bytes.saturating_mul(8);
-    let actual_mem = batch.get_array_memory_size();
-    if actual_mem > max_uncompressed {
-        return Err(SidecarError::FrameTooLarge { requested: actual_mem, limit: max_uncompressed });
+    if max_frame_bytes < usize::MAX {
+        let max_uncompressed = max_frame_bytes.saturating_mul(8);
+        let actual_mem = batch.get_array_memory_size();
+        if actual_mem > max_uncompressed {
+            return Err(SidecarError::FrameTooLarge { requested: actual_mem, limit: max_uncompressed });
+        }
     }
     Ok(batch)
 }

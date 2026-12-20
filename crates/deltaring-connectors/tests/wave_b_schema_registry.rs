@@ -57,6 +57,7 @@ struct MockSrState {
     list_subjects_hits: AtomicUsize,
     required_auth: Mutex<Option<String>>,
     force_503: AtomicBool,
+    custom_500_body: Mutex<Option<String>>,
     stop: AtomicBool,
 }
 
@@ -81,6 +82,7 @@ impl MockSrServer {
             list_subjects_hits: AtomicUsize::new(0),
             required_auth: Mutex::new(None),
             force_503: AtomicBool::new(false),
+            custom_500_body: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
         let st = Arc::clone(&state);
@@ -107,6 +109,10 @@ impl MockSrServer {
 
     fn set_force_503(&self, v: bool) {
         self.state.force_503.store(v, Ordering::Relaxed);
+    }
+
+    fn set_custom_500_body(&self, body: Option<String>) {
+        *self.state.custom_500_body.lock().unwrap() = body;
     }
 
     fn seed_schema(&self, subject: Option<&str>, id: u32, schema_type: &str, schema: &str) {
@@ -186,7 +192,9 @@ fn handle_http_conn(mut stream: TcpStream, st: &MockSrState) {
     }
     let body = &raw[header_end..(header_end + content_len).min(raw.len())];
 
-    let (status, resp_body) = if st.force_503.load(Ordering::Relaxed) {
+    let (status, resp_body) = if let Some(ref custom) = *st.custom_500_body.lock().unwrap() {
+        (500, custom.clone())
+    } else if st.force_503.load(Ordering::Relaxed) {
         (503, r#"{"error_code":50001,"message":"backend unavailable"}"#.to_string())
     } else if let Some(ref want) = *st.required_auth.lock().unwrap() {
         if auth_hdr.as_deref() != Some(want.as_str()) {
@@ -1035,4 +1043,194 @@ fn deterministic_fuzz_sr_codecs_never_panic() {
         let out = codec.decode_batch(&refs, &schema, 1, 1, 1).expect("fuzz decode never fails");
         assert!(out.batch.num_rows() <= refs.len() * 2 + 64);
     }
+}
+
+#[test]
+fn avro_amplification_cap_neg_block_validation_decimal_rescale_3union_and_autoregister_types() {
+    use arrow_array::{Date64Array, TimestampNanosecondArray, UInt32Array, UInt64Array};
+
+    // 1) Zero-byte Avro Array(Null) amplification DoS -> capped at 1 MiB -> DLQ isolated
+    let amp_schema = r#"{"type":"record","name":"Amp","fields":[{"name":"a","type":{"type":"array","items":"null"}}]}"#;
+    let amp_codec = AvroWireCodec::from_schema_json(amp_schema).unwrap();
+    // zigzag(500_000) = 1_000_000 = 0xF4240 -> varint [0xC0, 0x84, 0x3D], followed by block terminator 0x00
+    let amp_wire = vec![0xC0u8, 0x84, 0x3D, 0x00];
+    let amp_dec = amp_codec
+        .decode_batch(&[(amp_wire.as_slice(), 1)], &amp_codec.arrow_schema(), 1, 1, 1)
+        .expect("amplification must isolate cleanly");
+    assert_eq!(amp_dec.batch.num_rows(), 1);
+    assert_eq!(amp_dec.batch.dlq_count(), 1, "500k null array > 1 MiB JSON cap must DLQ");
+
+    // 2) Negative-count Avro array block byte_size validation (valid vs mismatched)
+    let int_arr_schema = r#"{"type":"record","name":"Arr","fields":[{"name":"xs","type":{"type":"array","items":"int"}}]}"#;
+    let int_arr_codec = AvroWireCodec::from_schema_json(int_arr_schema).unwrap();
+    // count = -2 -> zigzag(-2)=3 (0x03); items = [1 (zz=2), 2 (zz=4)] => 2 bytes -> byte_size=2 (zz=4=0x04); end=0x00
+    let neg_ok = vec![0x03u8, 0x04, 0x02, 0x04, 0x00];
+    // same items (2 bytes), but bogus byte_size=99 (zz=198 -> [0xC6, 0x01])
+    let neg_bad = vec![0x03u8, 0xC6, 0x01, 0x02, 0x04, 0x00];
+    let neg_dec = int_arr_codec
+        .decode_batch(
+            &[(neg_ok.as_slice(), 1), (neg_bad.as_slice(), 2)],
+            &int_arr_codec.arrow_schema(),
+            1,
+            1,
+            2,
+        )
+        .unwrap();
+    assert_eq!(neg_dec.batch.num_rows(), 2);
+    assert!(neg_dec.batch.is_row_valid(0));
+    assert!(!neg_dec.batch.is_row_valid(1), "mismatched negative block byte_size must DLQ");
+    assert_eq!(
+        neg_dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+        "[1,2]"
+    );
+
+    // 3) Decimal128 (p, s) rescaling & precision check on encode
+    let dec4_schema = r#"{"type":"record","name":"Dec","fields":[{"name":"amt","type":{"type":"bytes","logicalType":"decimal","precision":12,"scale":4}}]}"#;
+    let dec4_codec = AvroWireCodec::from_schema_json(dec4_schema).unwrap();
+    let src_s2 = Arc::new(Schema::new(vec![Field::new("amt", DataType::Decimal128(10, 2), false)]));
+    let rb_s2 = RecordBatch::try_new(
+        Arc::clone(&src_s2),
+        vec![Arc::new(Decimal128Array::from(vec![12_345i128]).with_precision_and_scale(10, 2).unwrap())],
+    )
+    .unwrap();
+    let enc_dec = dec4_codec.encode_batch(&make_cb(rb_s2, 10), &[]).expect("rescale scale 2 -> 4");
+    let dec_out = dec4_codec
+        .decode_batch(&[(enc_dec[0].value.as_deref().unwrap(), 10)], &dec4_codec.arrow_schema(), 1, 1, 3)
+        .unwrap();
+    assert_eq!(dec_out.batch.dlq_count(), 0);
+    assert_eq!(
+        dec_out.batch.payload.column(0).as_any().downcast_ref::<Decimal128Array>().unwrap().value(0),
+        1_234_500,
+        "123.45 at scale 2 must rescale to 123.4500 at scale 4"
+    );
+    // Lossy scale-down (123.45 -> scale 1) must error instead of silently corrupting scale
+    let dec1_codec = AvroWireCodec::from_schema_json(
+        r#"{"type":"record","name":"Dec1","fields":[{"name":"amt","type":{"type":"bytes","logicalType":"decimal","precision":10,"scale":1}}]}"#,
+    )
+    .unwrap();
+    let rb_lossy = RecordBatch::try_new(
+        src_s2,
+        vec![Arc::new(Decimal128Array::from(vec![12_345i128]).with_precision_and_scale(10, 2).unwrap())],
+    )
+    .unwrap();
+    assert!(dec1_codec.encode_batch(&make_cb(rb_lossy, 10), &[]).is_err());
+
+    // 4) 3-branch Union(["null", "int", "string"]) decodes Null branch as Arrow NULL (not "null")
+    let u3_schema = r#"{"type":"record","name":"U3","fields":[{"name":"v","type":["null","int","string"]}]}"#;
+    let u3_codec = AvroWireCodec::from_schema_json(u3_schema).unwrap();
+    let wire_null = vec![0x00u8]; // branch 0 = null
+    let wire_int = vec![0x02u8, 0x54]; // branch 1 = int 42 (zz=84=0x54)
+    let u3_dec = u3_codec
+        .decode_batch(
+            &[(wire_null.as_slice(), 1), (wire_int.as_slice(), 2)],
+            &u3_codec.arrow_schema(),
+            1,
+            1,
+            4,
+        )
+        .unwrap();
+    assert_eq!(u3_dec.batch.dlq_count(), 0);
+    assert!(u3_dec.batch.payload.column(0).is_null(0), "Union Null branch must be Arrow NULL");
+    assert_eq!(u3_dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(1), "42");
+
+    // 5) auto_register Avro encode succeeds for UInt32, UInt64, Date64, Timestamp(Nanosecond)
+    let sr = MockSrServer::start();
+    let cfg = base_sr_cfg(vec![sr.url().into()], true);
+    let extra_schema = Arc::new(Schema::new(vec![
+        Field::new("u32_c", DataType::UInt32, false),
+        Field::new("u64_c", DataType::UInt64, false),
+        Field::new("d64_c", DataType::Date64, false),
+        Field::new("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, Some(Arc::from("UTC"))), false),
+    ]));
+    let extra_rb = RecordBatch::try_new(
+        Arc::clone(&extra_schema),
+        vec![
+            Arc::new(UInt32Array::from(vec![7u32])),
+            Arc::new(UInt64Array::from(vec![9_999_999_999u64])),
+            Arc::new(Date64Array::from(vec![86_400_000i64])),
+            Arc::new(TimestampNanosecondArray::from(vec![1_700_000_000_000_000_123i64]).with_timezone("UTC")),
+        ],
+    )
+    .unwrap();
+    let (sc, _) = SchemaRegistryCodec::from_config(&cfg, SchemaRegistryType::Avro, "extra-types-value", None).unwrap();
+    let enc = sc.encode_batch(&make_cb(extra_rb, 100), &[]).expect("auto_register UInt/Date64/TsNs encode");
+    assert_eq!(enc.len(), 1);
+}
+
+#[test]
+fn sr_non_ascii_error_404_neg_cache_transport_propagation_merge_utf8_and_scrub_url() {
+    use std::collections::HashMap as StdMap;
+
+    // 1) Non-ASCII HTTP 500 body straddling byte 200 never panics body_snippet
+    let err_sr = MockSrServer::start();
+    let long_utf8 = format!("{}中文字符超出两百字节边界测试", "a".repeat(199));
+    err_sr.set_custom_500_body(Some(long_utf8));
+    let err_client = SchemaRegistryClient::from_config(&base_sr_cfg(vec![err_sr.url().into()], false)).unwrap();
+    let err = err_client.list_subjects().expect_err("500 returns Transport error");
+    assert!(matches!(err, deltaring_connector::ConnectorError::Transport(_)));
+
+    // 2) Negative cache for 404 schema_id (100 rows across 2 batches -> EXACTLY 1 HTTP GET)
+    let sr = MockSrServer::start();
+    sr.seed_schema(Some("neg-value"), 1, "AVRO", r#"{"type":"record","name":"N","fields":[{"name":"id","type":"long"}]}"#);
+    sr.seed_schema(None, 2, "JSON", r#"{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"}}}"#);
+    sr.seed_schema(None, 3, "AVRO", r#"{"type":"record","name":"M","fields":[{"name":"id","type":"long"},{"name":"name","type":"string"}]}"#);
+    let cfg = base_sr_cfg(vec![sr.url().into()], false);
+    let (codec, schema) = SchemaRegistryCodec::from_config(&cfg, SchemaRegistryType::Auto, "neg-value", None).unwrap();
+
+    let mut bad_404 = Vec::new();
+    write_wire_header(&mut bad_404, 8888);
+    bad_404.extend_from_slice(&[0x02]);
+    let rows50: Vec<(&[u8], i64)> = (0..50).map(|i| (bad_404.as_slice(), i)).collect();
+    let d1 = codec.decode_batch(&rows50, &schema, 1, 1, 1).unwrap();
+    let d2 = codec.decode_batch(&rows50, &schema, 1, 1, 2).unwrap();
+    assert_eq!((d1.batch.dlq_count(), d2.batch.dlq_count()), (50, 50));
+    assert_eq!(sr.get_by_id_hits_for(8888), 1, "negative TTL cache + per-batch cache must prevent 404 storm");
+
+    // 3) Transient SR 503 outage MUST propagate ConnectorError::Transport (NEVER silently DLQ)
+    sr.set_force_503(true);
+    let mut uncached = Vec::new();
+    write_wire_header(&mut uncached, 7777);
+    uncached.extend_from_slice(&[0x02]);
+    let t_err = codec
+        .decode_batch(&[(uncached.as_slice(), 1)], &schema, 1, 1, 3)
+        .expect_err("SR 503 must propagate Transport error");
+    assert!(matches!(t_err, deltaring_connector::ConnectorError::Transport(_)));
+    sr.set_force_503(false);
+
+    // 4) merge_batches with Utf8/Binary target schema + metadata succeeds without type mismatch
+    let mut f_meta = StdMap::new();
+    f_meta.insert("pii".into(), "true".into());
+    let mut s_meta = StdMap::new();
+    s_meta.insert("source".into(), "sr_mixed".into());
+    let utf8_target = Arc::new(Schema::new_with_metadata(
+        vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, true).with_metadata(f_meta),
+        ],
+        s_meta,
+    ));
+    let mut m_json = Vec::new();
+    write_wire_header(&mut m_json, 2);
+    m_json.extend_from_slice(br#"{"id":1,"name":"alice"}"#);
+    let mut m_avro = Vec::new();
+    write_wire_header(&mut m_avro, 3);
+    // id=2 (zz=4), name="bob" (len=3 -> zz=6, b"bob")
+    m_avro.extend_from_slice(&[0x04, 0x06, b'b', b'o', b'b']);
+    let merged = codec
+        .decode_batch(&[(m_json.as_slice(), 10), (m_avro.as_slice(), 11)], &utf8_target, 1, 1, 4)
+        .expect("merge_batches with Utf8 schema must normalize to Utf8View and preserve metadata");
+    assert_eq!(merged.batch.num_rows(), 2);
+    assert_eq!(merged.batch.dlq_count(), 0);
+    assert_eq!(merged.batch.payload.schema().metadata().get("source").map(String::as_str), Some("sr_mixed"));
+    assert_eq!(merged.batch.payload.schema().field(1).metadata().get("pii").map(String::as_str), Some("true"));
+
+    // 5) Doctor hint scrubs sr.urls[0]
+    let mut scrub_cfg = base_sr_cfg(vec![sr.url().into()], false);
+    scrub_cfg.auto_register = false;
+    let url_tok = sr.url().to_string();
+    let scrub = |s: String| s.replace(&url_tok, "http://REDACTED");
+    let mut checks = Vec::new();
+    check_sr_doctor("source", &scrub_cfg, &["missing_subj".into()], &mut checks, &scrub);
+    let fail = checks.iter().find(|c| c.status == DoctorStatus::Fail).expect("missing subject fail");
+    assert!(!fail.fix_sql.as_deref().unwrap_or("").contains(&url_tok), "sr.urls[0] must be scrubbed in fix_sql");
 }

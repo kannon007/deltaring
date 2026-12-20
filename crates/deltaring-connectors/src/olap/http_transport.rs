@@ -4,6 +4,7 @@
 //! Supports automatic dead-FE -> live-FE rotation across `failover_fe_http_addrs` and preserves
 //! `307`/`308` FE -> BE redirect handling on `begin`, `load`, `prepare`, `commit`, and `rollback`.
 
+use std::fmt;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
@@ -11,12 +12,13 @@ use deltaring_connector::TlsConfigSpec;
 
 use crate::error::LakehouseError;
 use crate::http_sync::{HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
-use crate::olap::http_json::record_batch_to_json_lines;
+use crate::olap::http_json::write_record_batch_to_json_lines_into;
 use crate::olap::starrocks::{BeginTxnResponse, StarRocksTransport};
 
 const MAX_STARROCKS_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RETAINED_JSON_BUF_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HttpStarRocksConfig {
     pub fe_http_addr: String,
     pub failover_fe_http_addrs: Vec<String>,
@@ -27,6 +29,22 @@ pub struct HttpStarRocksConfig {
     pub connect_timeout: Duration,
     pub io_timeout: Duration,
     pub tls: Option<TlsConfigSpec>,
+}
+
+impl fmt::Debug for HttpStarRocksConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpStarRocksConfig")
+            .field("fe_http_addr", &self.fe_http_addr)
+            .field("failover_fe_http_addrs", &self.failover_fe_http_addrs)
+            .field("database", &self.database)
+            .field("table", &self.table)
+            .field("user", &self.user)
+            .field("password", &"[REDACTED]")
+            .field("connect_timeout", &self.connect_timeout)
+            .field("io_timeout", &self.io_timeout)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 
 impl HttpStarRocksConfig {
@@ -56,13 +74,24 @@ impl HttpStarRocksConfig {
     }
 }
 
-#[derive(Debug)]
 pub struct HttpStarRocksTransport {
     cfg: HttpStarRocksConfig,
     endpoints: Vec<String>,
     active_idx: usize,
     auth: HttpAuth,
     http: SyncHttpClient,
+    json_buf: Vec<u8>,
+}
+
+impl fmt::Debug for HttpStarRocksTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpStarRocksTransport")
+            .field("cfg", &self.cfg)
+            .field("endpoints", &self.endpoints)
+            .field("active_idx", &self.active_idx)
+            .field("auth", &"[REDACTED]")
+            .finish()
+    }
 }
 
 impl HttpStarRocksTransport {
@@ -86,9 +115,10 @@ impl HttpStarRocksTransport {
             max_response_bytes: MAX_STARROCKS_HTTP_RESPONSE_BYTES,
             max_redirects: 4,
             tls: cfg.tls.clone(),
-        })?;
+        })?
+        .with_cross_origin_redirect_auth(true);
         let auth = HttpAuth::Basic { user: cfg.user.clone(), password: cfg.password.clone() };
-        Ok(Self { cfg, endpoints, active_idx: 0, auth, http })
+        Ok(Self { cfg, endpoints, active_idx: 0, auth, http, json_buf: Vec::new() })
     }
 
     /// Returns the currently pinned healthy FE HTTP endpoint.
@@ -101,12 +131,13 @@ impl HttpStarRocksTransport {
         path: &str,
         extra_headers: &[(&str, &str)],
         body: &[u8],
+        allow_failover_retry: bool,
     ) -> Result<serde_json::Value, LakehouseError> {
-        let count = self.endpoints.len();
+        let count = if allow_failover_retry { self.endpoints.len() } else { 1 };
         let mut last_err: Option<LakehouseError> = None;
 
         for step in 0..count {
-            let idx = (self.active_idx + step) % count;
+            let idx = (self.active_idx + step) % self.endpoints.len();
             let url = format!("{}{path}", self.endpoints[idx]);
             match self.http.send(HttpMethod::Put, &url, &self.auth, extra_headers, body) {
                 Ok(resp) if resp.status == 200 => {
@@ -149,6 +180,7 @@ impl StarRocksTransport for HttpStarRocksTransport {
             "/api/transaction/begin",
             &[("db", &db), ("table", &tbl), ("label", label)],
             b"",
+            true,
         )?;
         match v["Status"].as_str().unwrap_or("") {
             "OK" => {
@@ -158,7 +190,8 @@ impl StarRocksTransport for HttpStarRocksTransport {
                 Ok(BeginTxnResponse::Started { txn_id })
             }
             "LABEL_ALREADY_EXISTS" => {
-                if v["ExistingJobStatus"].as_str() == Some("VISIBLE") {
+                let st = v["ExistingJobStatus"].as_str().unwrap_or("");
+                if st.eq_ignore_ascii_case("VISIBLE") || st.eq_ignore_ascii_case("COMMITTED") {
                     Ok(BeginTxnResponse::AlreadyCommitted)
                 } else {
                     Ok(BeginTxnResponse::ExistingUncommitted { txn_id: v["TxnId"].as_i64().unwrap_or(0) })
@@ -172,18 +205,21 @@ impl StarRocksTransport for HttpStarRocksTransport {
     }
 
     fn load(&mut self, label: &str, txn_id: i64, batch: &RecordBatch) -> Result<u64, LakehouseError> {
-        let body = record_batch_to_json_lines(batch)?;
+        let mut buf = std::mem::take(&mut self.json_buf);
+        buf.clear();
+        let enc_res = write_record_batch_to_json_lines_into(batch, &mut buf);
+        if let Err(e) = enc_res {
+            buf.clear();
+            if buf.capacity() > MAX_RETAINED_JSON_BUF_BYTES { buf.shrink_to(MAX_RETAINED_JSON_BUF_BYTES); }
+            self.json_buf = buf;
+            return Err(e);
+        }
         let txn_s = txn_id.to_string();
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
-        let cols = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| f.name().as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let v = self.put_follow_307(
+        let cols = batch.schema().fields().iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(",");
+        // Never auto-retry ambiguous /api/transaction/load on a second FE inside the same txn_id.
+        let send_res = self.put_follow_307(
             "/api/transaction/load",
             &[
                 ("db", &db),
@@ -192,12 +228,24 @@ impl StarRocksTransport for HttpStarRocksTransport {
                 ("txn_id", &txn_s),
                 ("format", "json"),
                 ("read_json_by_line", "true"),
+                ("max_filter_ratio", "0"),
                 ("columns", &cols),
             ],
-            &body,
-        )?;
+            &buf,
+            false,
+        );
+        buf.clear();
+        if buf.capacity() > MAX_RETAINED_JSON_BUF_BYTES { buf.shrink_to(MAX_RETAINED_JSON_BUF_BYTES); }
+        self.json_buf = buf;
+        let v = send_res?;
         if v["Status"].as_str() != Some("OK") {
             return Err(LakehouseError::Transport(format!("StarRocks load failed: {v}")));
+        }
+        let filtered = v["NumberFilteredRows"].as_u64().unwrap_or(0);
+        if filtered > 0 {
+            return Err(LakehouseError::Transport(format!(
+                "StarRocks/Doris load filtered {filtered} rows (Iron Ledger violation): {v}"
+            )));
         }
         Ok(v["NumberLoadedRows"].as_u64().unwrap_or(batch.num_rows() as u64))
     }
@@ -210,6 +258,7 @@ impl StarRocksTransport for HttpStarRocksTransport {
             "/api/transaction/prepare",
             &[("db", &db), ("table", &tbl), ("label", label), ("txn_id", &txn_s)],
             b"",
+            true,
         )?;
         if v["Status"].as_str() != Some("OK") {
             return Err(LakehouseError::Transport(format!("StarRocks prepare failed: {v}")));
@@ -221,30 +270,53 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let txn_s = txn_id.to_string();
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
-        let v = self.put_follow_307(
-            "/api/transaction/commit",
-            &[("db", &db), ("table", &tbl), ("label", label), ("txn_id", &txn_s)],
-            b"",
-        )?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("StarRocks commit failed: {v}")));
+        let mut hdrs = vec![("db", db.as_str()), ("table", tbl.as_str()), ("label", label)];
+        if txn_id > 0 { hdrs.push(("txn_id", txn_s.as_str())); }
+        let v = self.put_follow_307("/api/transaction/commit", &hdrs, b"", true)?;
+        let status = v["Status"].as_str().unwrap_or("");
+        let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
+        if status == "OK"
+            || status.eq_ignore_ascii_case("Publish Timeout")
+            || msg_low.contains("publish timeout")
+            || msg_low.contains("already committed")
+            || msg_low.contains("already visible")
+        {
+            return Ok(());
         }
-        Ok(())
+        if status == "TXN_NOT_EXISTS" && !msg_low.contains("aborted") {
+            if let Ok(resp) = self.begin(label) {
+                match resp {
+                    BeginTxnResponse::AlreadyCommitted => return Ok(()),
+                    BeginTxnResponse::Started { txn_id: probe_id } => {
+                        let _ = self.abort(label, (probe_id > 0).then_some(probe_id));
+                    }
+                    BeginTxnResponse::ExistingUncommitted { .. } => {}
+                }
+            }
+        }
+        Err(LakehouseError::Transport(format!("StarRocks commit failed: {v}")))
     }
 
     fn abort(&mut self, label: &str, txn_id: Option<i64>) -> Result<(), LakehouseError> {
-        let txn_s = txn_id.map(|id| id.to_string());
+        let txn_s = txn_id.filter(|&id| id > 0).map(|id| id.to_string());
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
         let mut hdrs = vec![("db", db.as_str()), ("table", tbl.as_str()), ("label", label)];
         if let Some(ref ts) = txn_s {
             hdrs.push(("txn_id", ts.as_str()));
         }
-        let v = self.put_follow_307("/api/transaction/rollback", &hdrs, b"")?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("StarRocks rollback failed: {v}")));
+        let v = self.put_follow_307("/api/transaction/rollback", &hdrs, b"", true)?;
+        let status = v["Status"].as_str().unwrap_or("");
+        let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
+        if status == "OK"
+            || status == "TXN_NOT_EXISTS"
+            || msg_low.contains("not exist")
+            || msg_low.contains("not found")
+            || msg_low.contains("already aborted")
+        {
+            return Ok(());
         }
-        Ok(())
+        Err(LakehouseError::Transport(format!("StarRocks rollback failed: {v}")))
     }
 }
 
@@ -257,5 +329,104 @@ fn normalize_http_base(addr: &str) -> String {
         trimmed.to_string()
     } else {
         format!("http://{trimmed}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    fn read_req(s: &mut std::net::TcpStream) -> String {
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 4096];
+        let mut hdr_end = None;
+        while hdr_end.is_none() {
+            let n = s.read(&mut buf).unwrap();
+            raw.extend_from_slice(&buf[..n]);
+            hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+        }
+        let end = hdr_end.unwrap();
+        let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+        let clen: usize = hdr.lines().find_map(|l| {
+            l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+        }).unwrap_or(0);
+        while raw.len() < end + clen {
+            let n = s.read(&mut buf).unwrap();
+            raw.extend_from_slice(&buf[..n]);
+        }
+        hdr
+    }
+
+    #[test]
+    fn debug_redacts_olap_password() {
+        let cfg = HttpStarRocksConfig::new("127.0.0.1:8030", "db", "t", "root", "olap_secret_pw");
+        assert!(!format!("{cfg:?}").contains("olap_secret_pw"));
+        assert!(format!("{cfg:?}").contains("[REDACTED]"));
+        let tr = HttpStarRocksTransport::new(cfg).unwrap();
+        assert!(!format!("{tr:?}").contains("olap_secret_pw"));
+        assert!(format!("{tr:?}").contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn handles_committed_status_publish_timeout_txn_not_exists_filtered_rows_and_no_load_failover() {
+        let fe1 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fe2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a1, a2) = (fe1.local_addr().unwrap(), fe2.local_addr().unwrap());
+
+        let h1 = thread::spawn(move || {
+            let mut seen_hdrs = Vec::new();
+            let responses = [
+                (200, r#"{"Status":"LABEL_ALREADY_EXISTS","ExistingJobStatus":"COMMITTED"}"#),
+                (200, r#"{"Status":"OK","NumberLoadedRows":1,"NumberFilteredRows":1}"#),
+                (503, "ambiguous overload"),
+                (200, r#"{"Status":"Publish Timeout","Message":"publish timeout"}"#),
+                (200, r#"{"Status":"TXN_NOT_EXISTS","Message":"txn not exist"}"#),
+            ];
+            for (code, body) in responses {
+                let (mut s, _) = fe1.accept().unwrap();
+                seen_hdrs.push(read_req(&mut s));
+                let r = format!("HTTP/1.1 {code} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                s.write_all(r.as_bytes()).unwrap();
+            }
+            seen_hdrs
+        });
+        let fe2_hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fe2_hit_srv = Arc::clone(&fe2_hit);
+        fe2.set_nonblocking(true).unwrap();
+
+        let cfg = HttpStarRocksConfig::new(format!("http://{a1}"), "db", "t", "root", "")
+            .with_failover_fe_addrs(vec![format!("http://{a2}")]);
+        let mut tr = HttpStarRocksTransport::new(cfg).unwrap();
+
+        // 1. COMMITTED -> AlreadyCommitted
+        assert_eq!(tr.begin("lbl_c").unwrap(), BeginTxnResponse::AlreadyCommitted);
+
+        // 2. NumberFilteredRows > 0 fails even on Status: OK + sends max_filter_ratio: 0
+        let rb = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        ).unwrap();
+        assert!(tr.load("lbl_f", 10, &rb).is_err());
+
+        // 3. 503 on /api/transaction/load MUST NOT fail over to fe2!
+        assert!(tr.load("lbl_503", 10, &rb).is_err());
+        if fe2.accept().is_ok() { fe2_hit_srv.store(true, std::sync::atomic::Ordering::SeqCst); }
+        assert!(!fe2_hit.load(std::sync::atomic::Ordering::SeqCst), "load must never auto-retry on failover FE");
+
+        // 4. Publish Timeout on commit -> Ok(())
+        tr.commit("lbl_pt", 10).unwrap();
+
+        // 5. abort with Some(0) omits txn_id header and accepts TXN_NOT_EXISTS
+        tr.abort("lbl_ab", Some(0)).unwrap();
+
+        let hdrs = h1.join().unwrap();
+        assert!(hdrs[1].to_ascii_lowercase().contains("max_filter_ratio: 0"));
+        assert!(!hdrs[4].to_ascii_lowercase().contains("txn_id:"), "must omit txn_id <= 0: {}", hdrs[4]);
     }
 }

@@ -38,11 +38,8 @@ impl OracleLogMinerCursor {
     }
 
     pub fn decode_opaque(cur: &OpaqueCursor) -> Result<Self, ConnectorError> {
-        let s = std::str::from_utf8(cur.raw_bytes())
-            .map_err(|_| ConnectorError::Protocol("OracleLogMinerCursor must be valid UTF-8".into()))?;
-        let rest = s
-            .strip_prefix("ora_lm:")
-            .ok_or_else(|| ConnectorError::Protocol(format!("invalid OracleLogMinerCursor '{s}'")))?;
+        let s = std::str::from_utf8(cur.raw_bytes()).map_err(|_| ConnectorError::Protocol("OracleLogMinerCursor must be valid UTF-8".into()))?;
+        let rest = s.strip_prefix("ora_lm:").ok_or_else(|| ConnectorError::Protocol(format!("invalid OracleLogMinerCursor '{s}'")))?;
         let mut parts = rest.splitn(3, ':');
         let (Some(scn_s), Some(rs_id), Some(ssn_s)) = (parts.next(), parts.next(), parts.next()) else {
             return Err(ConnectorError::Protocol(format!("truncated OracleLogMinerCursor '{s}'")));
@@ -111,14 +108,9 @@ impl MssqlCdcCursor {
     }
 
     pub fn decode_opaque(cur: &OpaqueCursor) -> Result<Self, ConnectorError> {
-        let s = std::str::from_utf8(cur.raw_bytes())
-            .map_err(|_| ConnectorError::Protocol("MssqlCdcCursor must be valid UTF-8".into()))?;
-        let rest = s
-            .strip_prefix("mssql_cdc:")
-            .ok_or_else(|| ConnectorError::Protocol(format!("invalid MssqlCdcCursor '{s}'")))?;
-        let (lsn, seq) = rest
-            .split_once(':')
-            .ok_or_else(|| ConnectorError::Protocol(format!("truncated MssqlCdcCursor '{s}'")))?;
+        let s = std::str::from_utf8(cur.raw_bytes()).map_err(|_| ConnectorError::Protocol("MssqlCdcCursor must be valid UTF-8".into()))?;
+        let rest = s.strip_prefix("mssql_cdc:").ok_or_else(|| ConnectorError::Protocol(format!("invalid MssqlCdcCursor '{s}'")))?;
+        let (lsn, seq) = rest.split_once(':').ok_or_else(|| ConnectorError::Protocol(format!("truncated MssqlCdcCursor '{s}'")))?;
         Self::new(lsn, seq)
     }
 }
@@ -157,32 +149,40 @@ impl MssqlCtCursor {
     }
 
     pub fn decode_opaque(cur: &OpaqueCursor) -> Result<Self, ConnectorError> {
-        let s = std::str::from_utf8(cur.raw_bytes())
-            .map_err(|_| ConnectorError::Protocol("MssqlCtCursor must be valid UTF-8".into()))?;
-        let rest = s
-            .strip_prefix("mssql_ct:")
-            .ok_or_else(|| ConnectorError::Protocol(format!("invalid MssqlCtCursor '{s}'")))?;
-        let v = rest.parse::<u64>().map_err(|_| ConnectorError::Protocol(format!("invalid MssqlCtCursor '{rest}'")))?;
-        Ok(Self { sys_change_version: v })
+        let s = std::str::from_utf8(cur.raw_bytes()).map_err(|_| ConnectorError::Protocol("MssqlCtCursor must be valid UTF-8".into()))?;
+        let rest = s.strip_prefix("mssql_ct:").ok_or_else(|| ConnectorError::Protocol(format!("invalid MssqlCtCursor '{s}'")))?;
+        Ok(Self { sys_change_version: rest.parse::<u64>().map_err(|_| ConnectorError::Protocol(format!("invalid MssqlCtCursor '{rest}'")))? })
     }
 }
 
-/// Builds a validated SQL Server Change Tracking `CHANGETABLE(CHANGES ...)` polling query.
+/// Builds a validated SQL Server Change Tracking `CHANGETABLE(CHANGES ...)` polling query,
+/// coalescing PK columns from `ct` so `DELETE ('D')` rows preserve their primary keys.
 pub fn build_mssql_ct_poll_sql(spec: &TableSpec, last_sync_version: u64) -> Result<String, ConnectorError> {
     let (ns, tbl) = (validate_mssql_ident(&spec.id.namespace)?, validate_mssql_ident(&spec.id.name)?);
     if spec.pk_columns.is_empty() {
         return Err(ConnectorError::InvalidInput("MSSQL Change Tracking requires primary key columns".into()));
     }
-    let join_conds: Vec<String> = spec
-        .pk_columns
-        .iter()
+    let join_conds: Vec<String> = spec.pk_columns.iter()
         .map(|pk| validate_mssql_ident(pk).map(|q| format!("ct.[{q}] = t.[{q}]")))
         .collect::<Result<_, _>>()?;
+    let mut select_cols = Vec::with_capacity(spec.schema.fields().len().max(spec.pk_columns.len()));
+    for f in spec.schema.fields() {
+        let q = validate_mssql_ident(f.name())?;
+        if spec.pk_columns.iter().any(|pk| pk.eq_ignore_ascii_case(f.name())) {
+            select_cols.push(format!("COALESCE(t.[{q}], ct.[{q}]) AS [{q}]"));
+        } else {
+            select_cols.push(format!("t.[{q}]"));
+        }
+    }
+    for pk in &spec.pk_columns {
+        if !spec.schema.fields().iter().any(|f| f.name().eq_ignore_ascii_case(pk)) {
+            let q = validate_mssql_ident(pk)?;
+            select_cols.push(format!("ct.[{q}] AS [{q}]"));
+        }
+    }
     Ok(format!(
-        "SELECT ct.SYS_CHANGE_VERSION, ct.SYS_CHANGE_OPERATION, t.* \
-         FROM CHANGETABLE(CHANGES [{ns}].[{tbl}], {last_sync_version}) AS ct \
-         LEFT OUTER JOIN [{ns}].[{tbl}] AS t ON ({}) ORDER BY ct.SYS_CHANGE_VERSION;",
-        join_conds.join(" AND ")
+        "SELECT ct.SYS_CHANGE_VERSION, ct.SYS_CHANGE_OPERATION, {} FROM CHANGETABLE(CHANGES [{ns}].[{tbl}], {last_sync_version}) AS ct LEFT OUTER JOIN [{ns}].[{tbl}] AS t ON ({}) ORDER BY ct.SYS_CHANGE_VERSION;",
+        select_cols.join(", "), join_conds.join(" AND ")
     ))
 }
 
@@ -395,4 +395,29 @@ fn encode_cdc_event(
             return Err(ConnectorError::InvalidInput("subtransaction events unsupported on RDBMS sidecar wire".into()));
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn mssql_ct_poll_sql_coalesces_pks_from_ct_for_deletes() {
+        let spec = TableSpec::new(
+            TableId::new("dbo", "orders"),
+            Arc::new(Schema::new(vec![
+                Field::new("tenant_id", DataType::Int64, false),
+                Field::new("order_id", DataType::Int64, false),
+                Field::new("amount", DataType::Int64, true),
+            ])),
+            vec!["tenant_id".into(), "order_id".into()],
+        );
+        let sql = build_mssql_ct_poll_sql(&spec, 42).unwrap();
+        assert!(sql.contains("COALESCE(t.[tenant_id], ct.[tenant_id]) AS [tenant_id]"), "got {sql}");
+        assert!(sql.contains("COALESCE(t.[order_id], ct.[order_id]) AS [order_id]"), "got {sql}");
+        assert!(sql.contains("t.[amount]"), "got {sql}");
+        assert!(!sql.contains("t.*"), "must never use t.* which nulls deleted PKs: {sql}");
+    }
 }

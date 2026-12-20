@@ -2,13 +2,14 @@
 //! (`dialects::adbc_lob`), paired with [`super::adbc_exec`].
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use arrow_array::{
-    Array, BinaryArray, BinaryViewArray, LargeBinaryArray, LargeStringArray, ListArray,
-    RecordBatch, StringArray, StringViewArray, StructArray,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, Int64Array, LargeBinaryArray, LargeStringArray,
+    ListArray, RecordBatch, StringArray, StringViewArray, StructArray,
 };
 use arrow_buffer::BooleanBuffer;
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{ConnectorError, TableId};
 use deltaring_core::{DeltaBatch, DlqEntry, DlqErrorCode, LazyDlqBuilder};
 
@@ -22,6 +23,66 @@ pub struct LobGuardedBatch {
     pub dlq_entries: Vec<DlqEntry>,
 }
 
+/// Builds a parameterized chunked CLOB/BLOB slice query (`:lob_len`/`:lob_off` or `@lob_off`/`@lob_len`)
+/// so repeated LOB chunk reads reuse a single prepared statement in `stmt_cache`.
+pub fn build_lob_chunk_sql_parameterized(
+    dialect: AdbcSessionDialectKind,
+    table: &TableId,
+    lob_col: &str,
+    pk_cols: &[String],
+) -> Result<String, ConnectorError> {
+    if pk_cols.is_empty() {
+        return Err(ConnectorError::InvalidInput("build_lob_chunk_sql_parameterized requires non-empty pk_cols".into()));
+    }
+    match dialect {
+        AdbcSessionDialectKind::Oracle => {
+            let ns = format!("\"{}\"", validate_oracle_ident(&table.namespace)?);
+            let tbl = format!("\"{}\"", validate_oracle_ident(&table.name)?);
+            let col = format!("\"{}\"", validate_oracle_ident(lob_col)?);
+            let conds: Vec<String> = pk_cols.iter().enumerate()
+                .map(|(i, pk)| validate_oracle_ident(pk).map(|q| format!("\"{q}\" = :pk{i}")))
+                .collect::<Result<_, _>>()?;
+            Ok(format!("SELECT DBMS_LOB.SUBSTR({col}, :lob_len, :lob_off) FROM {ns}.{tbl} WHERE {}", conds.join(" AND ")))
+        }
+        AdbcSessionDialectKind::Mssql | AdbcSessionDialectKind::Generic => {
+            let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
+            let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
+            let col = format!("[{}]", validate_mssql_ident(lob_col)?);
+            let conds: Vec<String> = pk_cols.iter().enumerate()
+                .map(|(i, pk)| validate_mssql_ident(pk).map(|q| format!("[{q}] = @pk{i}")))
+                .collect::<Result<_, _>>()?;
+            Ok(format!("SELECT SUBSTRING({col}, @lob_off, @lob_len) FROM {ns}.{tbl} WHERE {}", conds.join(" AND ")))
+        }
+    }
+}
+
+/// Renames `pk_row` columns to `pk0..pkN` and appends `lob_off` / `lob_len` bind parameters.
+pub(crate) fn build_lob_chunk_params(
+    pk_cols: &[String],
+    pk_row: &RecordBatch,
+    offset_1based: usize,
+    chunk_units: usize,
+) -> Result<RecordBatch, ConnectorError> {
+    if pk_row.num_rows() != 1 || pk_row.num_columns() != pk_cols.len() {
+        return Err(ConnectorError::InvalidInput(format!(
+            "stream_chunked_lob pk_row mismatch: expected 1 row x {} PK cols, got {}x{}",
+            pk_cols.len(), pk_row.num_rows(), pk_row.num_columns()
+        )));
+    }
+    let off_i64 = i64::try_from(offset_1based).map_err(|_| ConnectorError::InvalidInput("LOB offset overflow".into()))?;
+    let len_i64 = i64::try_from(chunk_units).map_err(|_| ConnectorError::InvalidInput("LOB chunk size overflow".into()))?;
+    let mut fields = Vec::with_capacity(pk_cols.len() + 2);
+    let mut cols: Vec<ArrayRef> = Vec::with_capacity(pk_cols.len() + 2);
+    for (i, f) in pk_row.schema().fields().iter().enumerate() {
+        fields.push(Field::new(format!("pk{i}"), f.data_type().clone(), f.is_nullable()));
+        cols.push(Arc::clone(pk_row.column(i)));
+    }
+    fields.push(Field::new("lob_off", DataType::Int64, false));
+    cols.push(Arc::new(Int64Array::from(vec![off_i64])));
+    fields.push(Field::new("lob_len", DataType::Int64, false));
+    cols.push(Arc::new(Int64Array::from(vec![len_i64])));
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| ConnectorError::Protocol(e.to_string()))
+}
 /// Builds a chunked CLOB/BLOB slice query (`DBMS_LOB.SUBSTR` / `SUBSTRING`) for drivers that
 /// truncate >32 KiB LOBs on standard row fetches.
 pub fn build_lob_chunk_sql(
@@ -130,21 +191,29 @@ pub fn guard_delta_batch_lobs(qb: DeltaBatch, max_lob_bytes: usize) -> Result<De
     Ok(out)
 }
 
-pub(crate) fn extract_first_lob_bytes(batches: &[RecordBatch]) -> Result<Option<Vec<u8>>, ConnectorError> {
+/// Extracts the first LOB chunk bytes together with the SQL offset unit advance:
+/// characters (Oracle) / UTF-16 code units (MSSQL) for CLOB strings, or raw byte length for BLOBs.
+pub(crate) fn extract_first_lob_chunk(
+    dialect: AdbcSessionDialectKind,
+    batches: &[RecordBatch],
+) -> Result<Option<(Vec<u8>, usize)>, ConnectorError> {
     let Some(b) = batches.iter().find(|b| b.num_rows() > 0 && b.num_columns() > 0) else { return Ok(None); };
     let col = b.column(0);
     if col.is_null(0) { return Ok(None); }
-    let slice: &[u8] = match col.data_type() {
-        DataType::Utf8 => col.as_any().downcast_ref::<StringArray>().map(|a| a.value(0).as_bytes()),
-        DataType::LargeUtf8 => col.as_any().downcast_ref::<LargeStringArray>().map(|a| a.value(0).as_bytes()),
-        DataType::Utf8View => col.as_any().downcast_ref::<StringViewArray>().map(|a| a.value(0).as_bytes()),
-        DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().map(|a| a.value(0)),
-        DataType::LargeBinary => col.as_any().downcast_ref::<LargeBinaryArray>().map(|a| a.value(0)),
-        DataType::BinaryView => col.as_any().downcast_ref::<BinaryViewArray>().map(|a| a.value(0)),
+    let clob_units = |s: &str| match dialect {
+        AdbcSessionDialectKind::Mssql => s.encode_utf16().count(),
+        _ => s.chars().count(),
+    };
+    let res: Option<(Vec<u8>, usize)> = match col.data_type() {
+        DataType::Utf8 => col.as_any().downcast_ref::<StringArray>().map(|a| { let s = a.value(0); (s.as_bytes().to_vec(), clob_units(s)) }),
+        DataType::LargeUtf8 => col.as_any().downcast_ref::<LargeStringArray>().map(|a| { let s = a.value(0); (s.as_bytes().to_vec(), clob_units(s)) }),
+        DataType::Utf8View => col.as_any().downcast_ref::<StringViewArray>().map(|a| { let s = a.value(0); (s.as_bytes().to_vec(), clob_units(s)) }),
+        DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len()) }),
+        DataType::LargeBinary => col.as_any().downcast_ref::<LargeBinaryArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len()) }),
+        DataType::BinaryView => col.as_any().downcast_ref::<BinaryViewArray>().map(|a| { let d = a.value(0); (d.to_vec(), d.len()) }),
         other => return Err(ConnectorError::Protocol(format!("unexpected LOB chunk column type {other:?}"))),
-    }
-    .ok_or_else(|| ConnectorError::Protocol("failed to downcast LOB chunk column".into()))?;
-    Ok(Some(slice.to_vec()))
+    };
+    Ok(Some(res.ok_or_else(|| ConnectorError::Protocol("failed to downcast LOB chunk column".into()))?))
 }
 
 fn str_cell(arr: &dyn Array, idx: usize) -> Option<String> {

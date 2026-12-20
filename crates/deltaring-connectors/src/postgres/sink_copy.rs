@@ -110,7 +110,9 @@ fn classify_target_wire_kind(tf: &Field) -> Option<PgBinaryWireKind> {
             (Some(LogicalType::Json | LogicalType::Bson | LogicalType::Variant), _) | (_, Some(3802)) => {
                 PgBinaryWireKind::Jsonb
             }
-            (None | Some(LogicalType::Varchar(_) | LogicalType::Char(_) | LogicalType::Geometry), None) => {
+            (None | Some(LogicalType::Char(_)), Some(1042))
+            | (None | Some(LogicalType::Varchar(_) | LogicalType::Char(_) | LogicalType::Geometry), None)
+            | (None | Some(LogicalType::Varchar(_)), Some(25 | 1043)) => {
                 PgBinaryWireKind::Text
             }
             _ => return None,
@@ -368,5 +370,48 @@ pub(crate) fn plan_pg_copy_op(
             }))
         }
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use arrow_array::{Int64Array, StringViewArray};
+    use arrow_schema::Schema;
+    use super::*;
+    use crate::pg_wal::pg_types::pg_col_to_arrow_field;
+
+    #[test]
+    fn char_n_with_oid_1042_stays_on_direct_copy() {
+        let schema = Arc::new(Schema::new(vec![
+            pg_col_to_arrow_field("id", 20, -1, false),
+            pg_col_to_arrow_field("code", 1042, 4 + 4, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringViewArray::from(vec!["ABCD", "EFGH"])),
+            ],
+        )
+        .unwrap();
+        let ctx = PgStageContext {
+            namespace: "public",
+            table: "codes",
+            pk_columns: &["id".to_string()],
+            target_schema: Some(&schema),
+            commit_mode: PgCommitMode::SingleTxnLedger,
+            threshold_rows: 1,
+            sink_nonce: 1,
+            pipeline_id: 1,
+            table_ord: 1,
+            txn_label: "lbl_1",
+        };
+        let mut seq = 0u64;
+        let plan = plan_pg_copy_op(&ctx, &mut seq, &SinkWriteOp::Append(&batch)).unwrap().unwrap();
+        assert!(
+            matches!(plan, PgCopyExecutionPlan::DirectCopy { .. }),
+            "CHAR(n) with OID 1042 must stay on DirectCopy, not demote to StagedMerge"
+        );
     }
 }

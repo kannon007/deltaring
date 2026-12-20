@@ -325,13 +325,20 @@ pub fn build_range_copy_sql(table: &DiscoveredPgTable, range: &PgSnapshotRange, 
     })
 }
 
-enum CopyDecoder { Binary(PgCopyBinaryDecoder), Text(PgCopyTextDecoder) }
+pub(crate) enum CopyDecoder { Binary(PgCopyBinaryDecoder), Text(PgCopyTextDecoder) }
 
 impl CopyDecoder {
-    fn feed_chunk(&mut self, chunk: &[u8], out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
+    pub(crate) fn new(table: &DiscoveredPgTable, fmt: PgCopyFormat, cfg: &FastSnapshotRangeConfig) -> Self {
+        let schema = table.to_arrow_schema();
+        match fmt {
+            PgCopyFormat::Binary => Self::Binary(PgCopyBinaryDecoder::new(schema, cfg.batch_rows, cfg.use_string_view)),
+            PgCopyFormat::Text => Self::Text(PgCopyTextDecoder::new(schema, cfg.batch_rows, cfg.use_string_view)),
+        }
+    }
+    pub(crate) fn feed_chunk(&mut self, chunk: &[u8], out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
         match self { Self::Binary(d) => d.feed_chunk(chunk, out), Self::Text(d) => d.feed_chunk(chunk, out) }
     }
-    fn finish(&mut self, out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
+    pub(crate) fn finish(&mut self, out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
         match self { Self::Binary(d) => d.finish(out), Self::Text(d) => d.finish(out) }
     }
 }
@@ -355,11 +362,7 @@ where
 {
     let fmt = select_copy_format(table, cfg.force_text);
     let sql = build_range_copy_sql(table, range, fmt)?;
-    let schema = table.to_arrow_schema();
-    let mut decoder = match fmt {
-        PgCopyFormat::Binary => CopyDecoder::Binary(PgCopyBinaryDecoder::new(schema, cfg.batch_rows, cfg.use_string_view)),
-        PgCopyFormat::Text => CopyDecoder::Text(PgCopyTextDecoder::new(schema, cfg.batch_rows, cfg.use_string_view)),
-    };
+    let mut decoder = CopyDecoder::new(table, fmt, cfg);
 
     client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
     let (mut pending, mut total_rows) = (Vec::new(), 0u64);
@@ -442,6 +445,10 @@ mod tests {
         let mut sbody = vec![0u8; slen - 4];
         s.read_exact(&mut sbody).unwrap();
         write_frame(&mut s, b'R', &0i32.to_be_bytes());
+        write_frame(&mut s, b'Z', b"I");
+        let (t, _) = read_frontend_frame(&mut s);
+        assert_eq!(t, b'Q');
+        write_frame(&mut s, b'C', b"SET\0");
         write_frame(&mut s, b'Z', b"I");
         s
     }

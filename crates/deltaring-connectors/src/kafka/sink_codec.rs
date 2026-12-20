@@ -1,5 +1,6 @@
 //! `SinkWriteOp` -> `ChangelogBatch` Normalization Helpers for Kafka Sink (`kafka::sink_codec`).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, UInt8Array};
@@ -9,6 +10,31 @@ use deltaring_connector::{
     ChangelogBatch, ConnectorError, RowKind, SinkWriteOp, ORDERED_OP_COLUMN,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
+
+use crate::formats::EncodedMessage;
+
+/// Target cap (`900 KiB`) per Kafka `RecordBatch v2` to stay safely under default `1 MiB` `max.message.bytes`.
+pub(super) const MAX_KAFKA_RECORD_BATCH_BYTES: usize = 900 * 1024;
+
+/// Splits a partition's encoded messages into chunks of `<= MAX_KAFKA_RECORD_BATCH_BYTES`.
+pub(super) fn chunk_partition_messages(msgs: Vec<EncodedMessage>) -> VecDeque<Vec<EncodedMessage>> {
+    let mut chunks = VecDeque::new();
+    let mut cur = Vec::new();
+    let mut cur_bytes = 61usize; // RecordBatch v2 header
+    for m in msgs {
+        let est = 32 + m.key.as_ref().map_or(0, Vec::len) + m.value.as_ref().map_or(0, Vec::len);
+        if !cur.is_empty() && cur_bytes.saturating_add(est) > MAX_KAFKA_RECORD_BATCH_BYTES {
+            chunks.push_back(std::mem::take(&mut cur));
+            cur_bytes = 61;
+        }
+        cur_bytes = cur_bytes.saturating_add(est);
+        cur.push(m);
+    }
+    if !cur.is_empty() {
+        chunks.push_back(cur);
+    }
+    chunks
+}
 
 pub(super) fn sink_op_to_changelog(
     op: SinkWriteOp<'_>,
@@ -79,4 +105,26 @@ fn strip_ordered_op_column(
     );
     let db = DeltaBatch::try_new(env, stripped, cb.batch.dlq_mask.clone(), Some(ScalarBuffer::from(weights)))?;
     Ok(ChangelogBatch::from_deltaring(db).with_row_kinds(ScalarBuffer::from(kinds)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_partition_messages_respects_900kib_cap() {
+        // 5 messages x 300 KiB = 1.5 MiB -> must split into chunks <= 900 KiB
+        let msgs: Vec<EncodedMessage> = (0..5)
+            .map(|i| EncodedMessage {
+                key: Some(format!("k{i}").into_bytes()),
+                value: Some(vec![b'x'; 300 * 1024]),
+                timestamp_ms: Some(1000),
+            })
+            .collect();
+        let chunks = chunk_partition_messages(msgs);
+        assert_eq!(chunks.len(), 3, "2 + 2 + 1 = 3 chunks <= 900 KiB each");
+        assert_eq!(chunks[0].len(), 2);
+        assert_eq!(chunks[1].len(), 2);
+        assert_eq!(chunks[2].len(), 1);
+    }
 }

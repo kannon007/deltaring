@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
@@ -20,13 +21,25 @@ use crate::tls_transport::{BufferedTransport, SyncTransport};
 const DEFAULT_NATS_PORT: u16 = 4222;
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+const INITIAL_BODY_CAP: usize = 64 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct NatsConnectOptions {
     pub servers: Vec<String>, pub auth_mode: NatsAuthMode, pub user: Option<String>,
     pub password: Option<String>, pub token: Option<String>,
     pub connect_timeout: Duration, pub io_timeout: Duration,
     pub tls: Option<TlsConfigSpec>, pub client_name: String,
+}
+
+impl fmt::Debug for NatsConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NatsConnectOptions")
+            .field("servers", &self.servers).field("auth_mode", &self.auth_mode)
+            .field("user", &self.user).field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("connect_timeout", &self.connect_timeout).field("io_timeout", &self.io_timeout)
+            .field("tls", &self.tls.is_some()).field("client_name", &self.client_name).finish()
+    }
 }
 
 impl NatsConnectOptions {
@@ -97,23 +110,17 @@ fn validate_tok(field: &str, val: &str) -> Result<(), ConnectorError> {
     }
     Ok(())
 }
-
-/// Appends `SUB <subject> <sid>` + optional `UNSUB <sid> <max>` directly into `buf`.
 pub fn append_sub_unsub(buf: &mut Vec<u8>, subject: &str, sid: u64, auto_unsub: Option<u64>) -> Result<(), ConnectorError> {
     validate_tok("subject", subject)?;
     let _ = write!(buf, "SUB {subject} {sid}\r\n");
     if let Some(max) = auto_unsub { let _ = write!(buf, "UNSUB {sid} {max}\r\n"); }
     Ok(())
 }
-
-/// Appends `PUB <subject> [reply_to] <len>\r\n<payload>\r\n` directly into `buf`.
 pub fn append_pub_frame(buf: &mut Vec<u8>, subject: &str, reply_to: Option<&str>, payload: &[u8]) -> Result<(), ConnectorError> {
     validate_tok("subject", subject)?;
     if let Some(r) = reply_to { validate_tok("reply_to", r)?; let _ = write!(buf, "PUB {subject} {r} {}\r\n", payload.len()); }
     else { let _ = write!(buf, "PUB {subject} {}\r\n", payload.len()); }
-    buf.extend_from_slice(payload);
-    buf.extend_from_slice(b"\r\n");
-    Ok(())
+    buf.extend_from_slice(payload); buf.extend_from_slice(b"\r\n"); Ok(())
 }
 
 /// Appends a pipelined `HPUB` frame with NATS/1.0 headers directly into reusable `buf`.
@@ -228,8 +235,11 @@ impl NatsWireConn {
     }
 
     fn wait_for_pong(&mut self) -> Result<(), ConnectorError> {
+        let deadline = Instant::now() + self.io_timeout;
         loop {
-            match self.read_frame(None)? {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() { return Err(ConnectorError::Transport("NATS timed out waiting for PONG".into())); }
+            match self.read_frame(Some(rem))? {
                 Some(NatsFrame::Pong) => return Ok(()),
                 Some(NatsFrame::Ping) => self.write_raw_and_flush(b"PONG\r\n")?,
                 Some(NatsFrame::Info(info)) => self.server_info = info,
@@ -292,12 +302,12 @@ impl NatsWireConn {
             return Err(ConnectorError::Protocol(format!("invalid NATS frame length hdr={hl} total={tl}")));
         }
         let sid = sid_s.parse::<u64>().map_err(|_| ConnectorError::Protocol(format!("invalid sid '{sid_s}'")))?;
-        let (mut raw_hdr, mut payload, mut crlf) = (vec![0u8; hl], vec![0u8; tl - hl], [0u8; 2]);
-        if hl > 0 { self.io.read_exact(&mut raw_hdr).map_err(|e| ConnectorError::Transport(format!("read NATS hdr: {e}")))?; }
-        if !payload.is_empty() { self.io.read_exact(&mut payload).map_err(|e| ConnectorError::Transport(format!("read NATS body: {e}")))?; }
+        let raw_hdr = if hl > 0 { read_exact_streaming(&mut self.io, hl, "hdr")? } else { Vec::new() };
+        let payload = if tl > hl { read_exact_streaming(&mut self.io, tl - hl, "body")? } else { Vec::new() };
+        let mut crlf = [0u8; 2];
         self.io.read_exact(&mut crlf).map_err(|e| ConnectorError::Transport(format!("read NATS CRLF: {e}")))?;
         if crlf != *b"\r\n" { return Err(ConnectorError::Protocol("missing CRLF after NATS payload".into())); }
-        let (status, status_description, headers) = if has_headers { parse_nats_headers(&raw_hdr)? } else { (None, None, Vec::new()) };
+        let (status, status_description, headers) = if has_headers && hl > 0 { parse_nats_headers(&raw_hdr)? } else { (None, None, Vec::new()) };
         Ok(NatsMessage { subject: subj.to_string(), sid, reply_to, status, status_description, headers, payload })
     }
 }
@@ -361,6 +371,20 @@ fn read_line_crlf<R: Read>(r: &mut R, out: &mut Vec<u8>, allow_idle_timeout: boo
             Err(e) => return Err(ConnectorError::Transport(format!("NATS read failed: {e}"))),
         }
     }
+}
+
+fn read_exact_streaming<R: Read>(r: &mut R, len: usize, label: &str) -> Result<Vec<u8>, ConnectorError> {
+    let (mut out, mut rem, mut chunk) = (Vec::with_capacity(len.min(INITIAL_BODY_CAP)), len, [0u8; 8192]);
+    while rem > 0 {
+        let want = rem.min(chunk.len());
+        match r.read(&mut chunk[..want]) {
+            Ok(0) => return Err(ConnectorError::Transport(format!("read NATS {label}: unexpected EOF"))),
+            Ok(n) => { out.extend_from_slice(&chunk[..n]); rem -= n; }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ConnectorError::Transport(format!("read NATS {label}: {e}"))),
+        }
+    }
+    Ok(out)
 }
 
 #[inline] fn strip_ci<'a>(s: &'a str, p: &str) -> Option<&'a str> { s.get(..p.len()).filter(|h| h.eq_ignore_ascii_case(p)).map(|_| &s[p.len()..]) }

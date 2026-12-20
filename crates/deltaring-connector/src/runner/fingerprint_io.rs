@@ -235,6 +235,7 @@ pub struct TableFingerprintSession {
     tracker: VNodeFingerprintTracker,
     key_tracked: bool,
     checksum_columns: Vec<String>,
+    has_pending_staged: bool,
 }
 
 impl TableFingerprintSession {
@@ -259,7 +260,7 @@ impl TableFingerprintSession {
                 tracker.restore_buckets(&f.buckets)?;
             }
         }
-        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, tracker, key_tracked, checksum_columns })
+        Ok(Self { ckpt_dir: ckpt_dir.to_path_buf(), table_ord, tracker, key_tracked, checksum_columns, has_pending_staged: false })
     }
 
     pub fn stage_epoch_upsert_delete(
@@ -283,6 +284,7 @@ impl TableFingerprintSession {
             let delta_bytes = encode_key_delta(&self.tracker.staged_delta());
             write_file_atomic(&fingerprint_delta_path(&self.ckpt_dir, self.table_ord), &delta_bytes)?;
         }
+        self.has_pending_staged = true;
         Ok(())
     }
 
@@ -300,10 +302,17 @@ impl TableFingerprintSession {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(ConnectorError::Io(e)),
         }
+        self.has_pending_staged = false;
+        Ok(())
+    }
+
+    pub fn publish_staged_if_pending(&mut self) -> Result<(), ConnectorError> {
+        if self.has_pending_staged { self.publish_staged()?; }
         Ok(())
     }
 
     pub fn abort_staged(&mut self) {
+        self.has_pending_staged = false;
         self.tracker.abort_epoch();
         let _ = fs::remove_file(fingerprint_staged_path(&self.ckpt_dir, self.table_ord));
         let _ = fs::remove_file(fingerprint_delta_path(&self.ckpt_dir, self.table_ord));
@@ -348,17 +357,9 @@ pub fn accumulate_batch_column_checksums(
 pub fn is_checksum_numeric_type(dt: &DataType) -> bool {
     matches!(
         dt,
-        DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Decimal128(_, _)
+        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+            | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
+            | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _)
     )
 }
 

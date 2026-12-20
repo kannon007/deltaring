@@ -10,12 +10,16 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind};
 use deltaring_core::DlqErrorCode;
 use prost::Message as _;
-use prost_types::{field_descriptor_proto::Type as PbType, DescriptorProto, FileDescriptorSet};
+use prost_types::{
+    field_descriptor_proto::{Label, Type as PbType},
+    DescriptorProto, FileDescriptorSet,
+};
 
 use super::columnar::RowBatchBuilder;
 use super::protobuf_wire::{
-    append_decoded_val, append_zero_default, decode_wire_value, encode_arrow_field,
-    pb_type_to_arrow, read_varint, skip_wire_field, DecodedVal, ProtoFieldDef,
+    append_decoded_val, append_zero_default, decode_packed_wire_values, decode_wire_value,
+    encode_arrow_field, packable_scalar_wire_type, pb_type_to_arrow, read_varint, skip_wire_field,
+    DecodedVal, ProtoFieldDef,
 };
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
 
@@ -59,6 +63,7 @@ impl ProtobufCodec {
                 ConnectorError::InvalidInput(format!("unsupported protobuf field type on '{name}'"))
             })?;
             let arrow_type = pb_type_to_arrow(pb_type)?;
+            let repeated = f.label == Some(Label::Repeated as i32);
             let idx = fields.len();
             by_tag.insert(num as u32, idx);
             by_name.insert(name.clone(), idx);
@@ -69,6 +74,7 @@ impl ProtobufCodec {
                 pb_type,
                 arrow_type,
                 nullable: true,
+                repeated,
             });
         }
         Ok(Self {
@@ -106,8 +112,42 @@ impl ProtobufCodec {
                 continue;
             };
             let def = &self.fields[idx];
-            let val = decode_wire_value(raw, &mut pos, wire_type, def.pb_type)?;
-            slot_values[idx] = Some(val);
+            if def.repeated && wire_type == 2 && packable_scalar_wire_type(def.pb_type).is_some() {
+                let items = match slot_values[idx].take() {
+                    Some(DecodedVal::Repeated(mut v)) => {
+                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v)?;
+                        v
+                    }
+                    Some(prev) => {
+                        let mut v = vec![prev];
+                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v)?;
+                        v
+                    }
+                    None => {
+                        let mut v = Vec::new();
+                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v)?;
+                        v
+                    }
+                };
+                slot_values[idx] = Some(DecodedVal::Repeated(items));
+            } else {
+                let val = decode_wire_value(raw, &mut pos, wire_type, def.pb_type)?;
+                if def.repeated {
+                    match &mut slot_values[idx] {
+                        Some(DecodedVal::Repeated(v)) => v.push(val),
+                        slot => {
+                            let mut v = Vec::with_capacity(2);
+                            if let Some(prev) = slot.take() {
+                                v.push(prev);
+                            }
+                            v.push(val);
+                            *slot = Some(DecodedVal::Repeated(v));
+                        }
+                    }
+                } else {
+                    slot_values[idx] = Some(val);
+                }
+            }
         }
         Ok(())
     }
@@ -141,9 +181,10 @@ impl StreamFormatCodec for ProtobufCodec {
         let mut row_kinds = Vec::with_capacity(records.len());
         let mut max_ts = 0i64;
 
+        let mut vals: Vec<Option<DecodedVal<'_>>> = vec![None; self.fields.len()];
         for &(raw, ts_ms) in records {
             max_ts = max_ts.max(ts_ms);
-            let mut vals: Vec<Option<DecodedVal<'_>>> = vec![None; self.fields.len()];
+            vals.fill(None);
             if self.decode_one_message(raw, &mut vals).is_err() {
                 builder.push_null_row(Some(DlqErrorCode::ParseError));
                 row_kinds.push(RowKind::Insert as u8);

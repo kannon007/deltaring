@@ -99,30 +99,41 @@ pub(crate) fn purge_slot_spill_scratch(
     Ok(())
 }
 
-/// Replays spilled VOQ backlog items from unbuffered scratch storage into `slot.queue`.
-pub(crate) fn drain_slot_spill_scratch(
+/// Replays spilled VOQ backlog items from unbuffered scratch storage into `slot.queue`,
+/// stopping once decoded in-RAM payload bytes reach `max_bytes` (after at least 1 item) so
+/// large backlogs never OOM the host.
+pub(crate) fn drain_slot_spill_scratch_bounded(
     store: &dyn StateStore,
     slot: &mut PerTableSlot,
+    max_bytes: usize,
 ) -> Result<usize, ConnectorError> {
     let mut replayed = 0usize;
+    let mut drained_ram = 0usize;
     let mut del_keys: Vec<[u8; 12]> = Vec::with_capacity(SCRATCH_PAGE_KEYS);
     while slot.drained_spill_seq < slot.next_spill_seq {
+        if replayed > 0 && drained_ram >= max_bytes {
+            break;
+        }
         let key = voq_key(slot.ord_id, slot.drained_spill_seq);
         if let Some(raw) = store.scratch_get(VOQ_BACKLOG_OPERATOR_ID, &key)? {
-            let (prior_cur, payload) = decode_spilled_voq_item(&raw)?;
-            let item_payload = match payload {
-                SpilledVoqPayload::Data(cur, cb) => SlotPayload::Data(cur, *cb),
+            let raw_len = raw.len();
+            let (prior_safe, payload) = decode_spilled_voq_item(&raw)?;
+            let (item_ram, item_payload) = match payload {
+                SpilledVoqPayload::Data(cur, cb) => {
+                    let mem = cb.batch.payload.get_array_memory_size().max(raw_len);
+                    (mem, SlotPayload::Data(cur, *cb))
+                }
                 SpilledVoqPayload::Truncated(cur) => {
-                    SlotPayload::Control(TableControlEvent::Truncated { cursor: cur })
+                    (raw_len.max(64), SlotPayload::Control(TableControlEvent::Truncated { cursor: cur }))
                 }
-                SpilledVoqPayload::SchemaChanged(new_spec, cur) => {
-                    SlotPayload::Control(TableControlEvent::SchemaChanged { new_spec, cursor: cur })
-                }
+                SpilledVoqPayload::SchemaChanged(new_spec, cur) => (
+                    raw_len.max(256),
+                    SlotPayload::Control(TableControlEvent::SchemaChanged { new_spec, cursor: cur }),
+                ),
             };
-            slot.queue.push_back(QueuedSlotItem {
-                prior_safe: prior_cur.map(|c| (0, c)),
-                payload: item_payload,
-            });
+            slot.queue.push_back(QueuedSlotItem { prior_safe, payload: item_payload });
+            slot.spilled_bytes = slot.spilled_bytes.saturating_sub(raw_len);
+            drained_ram = drained_ram.saturating_add(item_ram);
             del_keys.push(key);
             replayed += 1;
             if del_keys.len() >= SCRATCH_PAGE_KEYS {
@@ -137,19 +148,26 @@ pub(crate) fn drain_slot_spill_scratch(
         let refs: Vec<&[u8]> = del_keys.iter().map(|k| k.as_slice()).collect();
         store.scratch_delete_batch(VOQ_BACKLOG_OPERATOR_ID, &refs)?;
     }
-    (slot.drained_spill_seq, slot.next_spill_seq, slot.spilled_bytes, slot.oldest_spilled_prior_safe) = (0, 0, 0, None);
+    if slot.drained_spill_seq >= slot.next_spill_seq {
+        (slot.drained_spill_seq, slot.next_spill_seq, slot.spilled_bytes, slot.oldest_spilled_prior_safe) = (0, 0, 0, None);
+    } else {
+        let next_key = voq_key(slot.ord_id, slot.drained_spill_seq);
+        if let Some(raw) = store.scratch_get(VOQ_BACKLOG_OPERATOR_ID, &next_key)? {
+            let (next_prior, _) = decode_spilled_voq_item(&raw)?;
+            slot.oldest_spilled_prior_safe = Some(next_prior);
+        }
+    }
     Ok(replayed)
 }
 
-/// Appends one VOQ backlog item to unbuffered scratch storage for a `DdlBacklogSpilling` slot.
+/// Appends one VOQ backlog item to unbuffered scratch storage for a spilling or draining slot.
 pub(crate) fn spill_voq_item_scratch(
     store: &dyn StateStore,
     slot: &mut PerTableSlot,
     prior: &PriorSafeMark,
     payload: &SpilledVoqPayload,
 ) -> Result<(), ConnectorError> {
-    let prior_cur = prior.as_ref().map(|(_, c)| c);
-    let raw = encode_spilled_voq_item(prior_cur, payload)?;
+    let raw = encode_spilled_voq_item(prior, payload)?;
     store.scratch_put(VOQ_BACKLOG_OPERATOR_ID, &voq_key(slot.ord_id, slot.next_spill_seq), &raw)?;
     slot.spilled_bytes = slot.spilled_bytes.saturating_add(raw.len());
     if slot.oldest_spilled_prior_safe.is_none() {
@@ -171,7 +189,7 @@ pub(crate) fn compact_spilled_for_truncate_scratch(
         if let Some(raw) = store.scratch_get(VOQ_BACKLOG_OPERATOR_ID, &key)? {
             let (p, item) = decode_spilled_voq_item(&raw)?;
             if matches!(item, SpilledVoqPayload::SchemaChanged(_, _)) {
-                kept_ddls.push((p.map(|c| (0, c)), item));
+                kept_ddls.push((p, item));
             }
         }
         seq += 1;
@@ -321,15 +339,19 @@ impl VoqCoordinator {
     }
 
     pub fn begin_table_backfill(&mut self, table: &TableId, low_fence: OpaqueCursor) -> Result<(), ConnectorError> {
+        let seq = self.next_ingest_seq;
+        self.next_ingest_seq = self.next_ingest_seq.saturating_add(1);
         let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
         slot.queue.clear();
         slot.inflight_prior_safe = None;
         Self::purge_slot_spill(self.store.as_ref(), slot)?;
-        let floor = Some((0, low_fence.without_sub_seq()));
+        let floor = Some((seq, low_fence.without_sub_seq()));
         slot.committed_cursor = Some(low_fence.clone());
         slot.state = TableVoqState::Backfilling { low_fence, backfill_floor_prior: floor };
-        if self.next_ingest_seq == 1 {
-            self.last_safe_mark = self.compute_registered_floor().map(|c| (0, c));
+        if !self.has_ingested {
+            if let Some(floor_cur) = self.compute_registered_floor() {
+                self.last_safe_mark = Some((1, floor_cur));
+            }
         }
         Ok(())
     }
@@ -339,8 +361,9 @@ impl VoqCoordinator {
     }
 
     pub fn finish_async_ddl(&mut self, table: &TableId) -> Result<usize, ConnectorError> {
+        let budget = self.config.max_txn_mem_bytes.max(1);
         let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
-        let n = drain_slot_spill_scratch(self.store.as_ref(), slot)?;
+        let n = drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, budget)?;
         slot.state = TableVoqState::ActiveInMemory;
         Ok(n)
     }

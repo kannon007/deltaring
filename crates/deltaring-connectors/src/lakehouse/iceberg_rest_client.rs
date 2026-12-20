@@ -18,7 +18,7 @@ use crate::error::LakehouseError;
 use crate::http_sync::{
     uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient,
 };
-use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, IcebergSnapshot, TableMetadataV2};
+use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, TableMetadataV2};
 use crate::lakehouse::iceberg_rest_auth::RestAuthProvider;
 
 const VENDED_DELEGATION_HDR: (&str, &str) = ("X-Iceberg-Access-Delegation", "vended-credentials");
@@ -127,19 +127,33 @@ pub struct RestLoadTableResponse {
     pub storage_credentials: Vec<RestStorageCredential>,
 }
 
+fn prefix_matches_location(location: &str, prefix: &str) -> bool {
+    let p = prefix.trim().trim_end_matches('/');
+    if p.is_empty() { return true; }
+    let loc = location.trim().trim_end_matches('/');
+    loc == p || loc.strip_prefix(p).is_some_and(|rest| rest.starts_with('/'))
+}
+
 impl RestLoadTableResponse {
-    /// Merges matching `storage-credentials` (longest prefix match) with top-level `config`.
+    /// Merges top-level `config` with the longest `/`-boundary matching `storage-credentials`
+    /// entry so scoped credentials always take precedence over top-level defaults.
     pub fn effective_storage_config(&self) -> BTreeMap<String, String> {
-        let mut merged = BTreeMap::new();
+        let mut merged = self.config.clone();
         if let Some(best) = self.storage_credentials.iter()
-            .filter(|sc| sc.prefix.is_empty() || self.metadata.location.starts_with(&sc.prefix))
-            .max_by_key(|sc| sc.prefix.len())
+            .filter(|sc| prefix_matches_location(&self.metadata.location, &sc.prefix))
+            .max_by_key(|sc| sc.prefix.trim().trim_end_matches('/').len())
         {
             merged.extend(best.config.clone());
         }
-        merged.extend(self.config.clone());
         merged
     }
+}
+
+pub(crate) enum RestCommitOutcome {
+    Committed(Box<RestLoadTableResponse>),
+    Conflict,
+    Rejected4xx(LakehouseError),
+    Ambiguous(LakehouseError),
 }
 
 #[derive(Deserialize)]
@@ -162,7 +176,7 @@ impl IcebergRestClient {
     pub fn connect(cfg: IcebergRestClientConfig) -> Result<Self, LakehouseError> {
         let warehouse = cfg.warehouse.clone();
         let mut client = Self::connect_without_config_probe(cfg)?;
-        if let Ok(cat_cfg) = client.fetch_config(warehouse.as_deref()) {
+        if let Some(cat_cfg) = client.fetch_config_for_connect(warehouse.as_deref())? {
             client.apply_discovered_config(&cat_cfg);
         }
         Ok(client)
@@ -222,12 +236,24 @@ impl IcebergRestClient {
         Err(LakehouseError::Transport("Iceberg REST request failed after auth token refresh".into()))
     }
 
-    pub fn fetch_config(&self, warehouse: Option<&str>) -> Result<RestCatalogConfigResponse, LakehouseError> {
-        let url = match warehouse.map(str::trim).filter(|w| !w.is_empty()) {
+    fn config_url(&self, warehouse: Option<&str>) -> String {
+        match warehouse.map(str::trim).filter(|w| !w.is_empty()) {
             Some(w) => format!("{}/v1/config?warehouse={}", self.base_uri, uri_encode_component(w)),
             None => format!("{}/v1/config", self.base_uri),
-        };
-        let resp = self.send_authed(HttpMethod::Get, &url, &[("Accept", "application/json")], b"")?;
+        }
+    }
+
+    fn fetch_config_for_connect(&self, warehouse: Option<&str>) -> Result<Option<RestCatalogConfigResponse>, LakehouseError> {
+        let resp = self.send_authed(HttpMethod::Get, &self.config_url(warehouse), &[("Accept", "application/json")], b"")?;
+        match resp.status {
+            200 => Ok(Some(serde_json::from_slice(&resp.body)?)),
+            404 | 405 | 501 => Ok(None),
+            st => Err(LakehouseError::Transport(format!("Iceberg REST /v1/config HTTP {st}: {}", resp.body_lossy()))),
+        }
+    }
+
+    pub fn fetch_config(&self, warehouse: Option<&str>) -> Result<RestCatalogConfigResponse, LakehouseError> {
+        let resp = self.send_authed(HttpMethod::Get, &self.config_url(warehouse), &[("Accept", "application/json")], b"")?;
         if resp.status != 200 {
             return Err(LakehouseError::Transport(format!("Iceberg REST /v1/config HTTP {}: {}", resp.status, resp.body_lossy())));
         }
@@ -299,68 +325,42 @@ impl IcebergRestClient {
         Err(LakehouseError::Transport(format!("Iceberg REST create table HTTP {}: {}", resp.status, resp.body_lossy())))
     }
 
+    pub(crate) fn commit_table_classified(
+        &self, namespace: &str, table: &str, requirements: &[Value], updates: &[Value],
+    ) -> RestCommitOutcome {
+        let url = self.api_url(&format!("namespaces/{}/tables/{}", encode_rest_namespace(namespace), uri_encode_component(table)));
+        let body = match serde_json::to_vec(&json!({ "requirements": requirements, "updates": updates })) {
+            Ok(b) => b,
+            Err(e) => return RestCommitOutcome::Rejected4xx(LakehouseError::from(e)),
+        };
+        let resp = match self.send_authed(
+            HttpMethod::Post, &url, &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
+        ) {
+            Ok(r) => r,
+            Err(e) => return RestCommitOutcome::Ambiguous(e),
+        };
+        match resp.status {
+            200 | 201 => match serde_json::from_slice(&resp.body) {
+                Ok(parsed) => RestCommitOutcome::Committed(Box::new(parsed)),
+                Err(e) => RestCommitOutcome::Ambiguous(LakehouseError::from(e)),
+            },
+            409 | 412 => RestCommitOutcome::Conflict,
+            400 | 404 | 422 => RestCommitOutcome::Rejected4xx(LakehouseError::Transport(
+                format!("Iceberg REST commit HTTP {}: {}", resp.status, resp.body_lossy()),
+            )),
+            st => RestCommitOutcome::Ambiguous(LakehouseError::Transport(
+                format!("Iceberg REST commit HTTP {st}: {}", resp.body_lossy()),
+            )),
+        }
+    }
+
     pub fn commit_table(
         &self, namespace: &str, table: &str, requirements: &[Value], updates: &[Value],
     ) -> Result<RestLoadTableResponse, LakehouseError> {
-        let url = self.api_url(&format!("namespaces/{}/tables/{}", encode_rest_namespace(namespace), uri_encode_component(table)));
-        let body = serde_json::to_vec(&json!({ "requirements": requirements, "updates": updates }))?;
-        let resp = self.send_authed(
-            HttpMethod::Post, &url, &[("Content-Type", "application/json"), ("Accept", "application/json")], &body,
-        )?;
-        match resp.status {
-            200 | 201 => Ok(serde_json::from_slice(&resp.body)?),
-            409 | 412 => Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 }),
-            st => Err(LakehouseError::Transport(format!("Iceberg REST commit HTTP {st}: {}", resp.body_lossy()))),
+        match self.commit_table_classified(namespace, table, requirements, updates) {
+            RestCommitOutcome::Committed(r) => Ok(*r),
+            RestCommitOutcome::Conflict => Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 }),
+            RestCommitOutcome::Rejected4xx(e) | RestCommitOutcome::Ambiguous(e) => Err(e),
         }
-    }
-}
-
-pub(crate) fn build_schema_evolution_commit(
-    table_uuid: &str,
-    new_schema: &IcebergSchema,
-    last_col_id: i32,
-) -> (Vec<Value>, Vec<Value>) {
-    (
-        vec![json!({ "type": "assert-table-uuid", "uuid": table_uuid })],
-        vec![
-            json!({ "action": "add-schema", "schema": new_schema, "last-column-id": last_col_id }),
-            json!({ "action": "set-current-schema", "schema-id": new_schema.schema_id }),
-        ],
-    )
-}
-
-pub(crate) fn build_snapshot_commit(
-    table_uuid: &str,
-    parent_sid: Option<i64>,
-    schema_update: Option<(&IcebergSchema, i32)>,
-    snap: &IcebergSnapshot,
-) -> (Vec<Value>, Vec<Value>) {
-    let reqs = vec![
-        json!({ "type": "assert-table-uuid", "uuid": table_uuid }),
-        json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_sid }),
-    ];
-    let mut updates = Vec::with_capacity(4);
-    if let Some((schema, last_col_id)) = schema_update {
-        updates.push(json!({ "action": "add-schema", "schema": schema, "last-column-id": last_col_id }));
-        updates.push(json!({ "action": "set-current-schema", "schema-id": schema.schema_id }));
-    }
-    updates.push(json!({ "action": "add-snapshot", "snapshot": snap }));
-    updates.push(json!({ "action": "set-snapshot-ref", "ref-name": "main", "type": "branch", "snapshot-id": snap.snapshot_id }));
-    (reqs, updates)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn build_append_snapshot(
-    snap_id: i64, parent_sid: Option<i64>, seq: i64, ts_ms: i64,
-    manifest_list: String, files: usize, rows: u64, bytes: u64, ep_s: String, schema_id: i32,
-) -> IcebergSnapshot {
-    IcebergSnapshot {
-        snapshot_id: snap_id, parent_snapshot_id: parent_sid, sequence_number: seq,
-        timestamp_ms: ts_ms, manifest_list, schema_id,
-        summary: BTreeMap::from([
-            ("operation".into(), "append".into()), ("added-data-files".into(), files.to_string()),
-            ("added-records".into(), rows.to_string()), ("added-files-size".into(), bytes.to_string()),
-            ("deltaring.epoch_id".into(), ep_s),
-        ]),
     }
 }

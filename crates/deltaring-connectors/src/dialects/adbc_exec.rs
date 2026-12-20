@@ -20,9 +20,10 @@ use deltaring_core::DlqErrorCode;
 
 use super::adapter::{align_params_to_sql_placeholders, AdbcDialectExecutor};
 pub use super::adbc_lob::{
-    apply_lob_size_guard, build_lob_chunk_sql, guard_delta_batch_lobs, LobGuardedBatch,
+    apply_lob_size_guard, build_lob_chunk_sql, build_lob_chunk_sql_parameterized,
+    guard_delta_batch_lobs, LobGuardedBatch,
 };
-use super::adbc_lob::{extract_first_lob_bytes, parse_adbc_objects};
+use super::adbc_lob::{build_lob_chunk_params, extract_first_lob_chunk, parse_adbc_objects};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AdbcSessionDialectKind { Oracle, Mssql, Generic }
@@ -139,8 +140,9 @@ impl<C: Connection> AdbcSessionExecutor<C> {
         self.stmt_cache.push_back((sql.to_string(), stmt));
     }
 
-    /// Lazily reads a CLOB/BLOB in `lob_chunk_bytes` increments, stopping early and returning
-    /// `Ok(Err(DlqErrorCode::MalformedPayload))` if total bytes exceed `max_lob_bytes`.
+    /// Lazily reads a CLOB/BLOB using a single parameterized query (`:lob_len`/`:lob_off` or `@lob_off`/`@lob_len`),
+    /// advancing CLOB offsets by Unicode character / UTF-16 code-unit count (bytes for BLOBs), stopping only on
+    /// empty/NULL chunks, and returning `Ok(Err(DlqErrorCode::MalformedPayload))` if total bytes exceed `max_lob_bytes`.
     pub fn stream_chunked_lob(
         &mut self,
         table: &TableId,
@@ -148,19 +150,18 @@ impl<C: Connection> AdbcSessionExecutor<C> {
         pk_cols: &[String],
         pk_row: &RecordBatch,
     ) -> Result<Result<Vec<u8>, DlqErrorCode>, ConnectorError> {
-        let (chunk_sz, max_sz, mut out, mut offset) = (self.config.lob_chunk_bytes, self.config.max_lob_bytes, Vec::new(), 1usize);
+        let sql = build_lob_chunk_sql_parameterized(self.dialect, table, lob_col, pk_cols)?;
+        let (chunk_sz, max_sz, mut out, mut offset) = (self.config.lob_chunk_bytes.max(1), self.config.max_lob_bytes, Vec::new(), 1usize);
         loop {
-            let sql = build_lob_chunk_sql(self.dialect, table, lob_col, pk_cols, offset, chunk_sz)?;
-            let batches = self.query_batches(&sql, Some(pk_row))?;
-            let Some(bytes) = extract_first_lob_bytes(&batches)? else { break };
-            if bytes.is_empty() { break; }
+            let params = build_lob_chunk_params(pk_cols, pk_row, offset, chunk_sz)?;
+            let batches = self.query_batches(&sql, Some(&params))?;
+            let Some((bytes, unit_advance)) = extract_first_lob_chunk(self.dialect, &batches)? else { break };
+            if bytes.is_empty() || unit_advance == 0 { break; }
             if out.len().saturating_add(bytes.len()) > max_sz {
                 return Ok(Err(DlqErrorCode::MalformedPayload));
             }
-            let got = bytes.len();
             out.extend_from_slice(&bytes);
-            if got < chunk_sz { break; }
-            offset = offset.saturating_add(got);
+            offset = offset.saturating_add(unit_advance);
         }
         Ok(Ok(out))
     }
@@ -269,4 +270,129 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
     }
 
     fn max_lob_bytes(&self) -> Option<usize> { Some(self.config.max_lob_bytes) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use adbc_core::error::{Error as AdbcError, Result as AdbcResult, Status as AdbcStatus};
+    use adbc_core::options::{OptionStatement as OptStmt, OptionValue as OptVal};
+    use arrow_array::{Int64Array, RecordBatchIterator, RecordBatchReader, StringViewArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    struct LobMockConn {
+        clob: String,
+        server_cap_units: usize,
+        utf16_units: bool,
+    }
+    struct LobMockStmt {
+        clob: String,
+        server_cap_units: usize,
+        utf16_units: bool,
+        bound: Option<RecordBatch>,
+    }
+    impl Optionable for LobMockStmt {
+        type Option = OptStmt;
+        fn set_option(&mut self, _: Self::Option, _: OptVal) -> AdbcResult<()> { Ok(()) }
+        fn get_option_string(&self, _: Self::Option) -> AdbcResult<String> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_option_bytes(&self, _: Self::Option) -> AdbcResult<Vec<u8>> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_option_int(&self, _: Self::Option) -> AdbcResult<i64> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_option_double(&self, _: Self::Option) -> AdbcResult<f64> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+    }
+    impl Statement for LobMockStmt {
+        fn bind(&mut self, batch: RecordBatch) -> AdbcResult<()> { self.bound = Some(batch); Ok(()) }
+        fn bind_stream(&mut self, _: Box<dyn RecordBatchReader + Send>) -> AdbcResult<()> { Ok(()) }
+        fn prepare(&mut self) -> AdbcResult<()> { Ok(()) }
+        fn set_sql_query(&mut self, _: impl AsRef<str>) -> AdbcResult<()> { Ok(()) }
+        fn set_substrait_plan(&mut self, _: impl AsRef<[u8]>) -> AdbcResult<()> { Ok(()) }
+        fn execute_schema(&mut self) -> AdbcResult<Schema> { Ok(Schema::empty()) }
+        fn execute_partitions(&mut self) -> AdbcResult<adbc_core::PartitionedResult> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_parameter_schema(&self) -> AdbcResult<Schema> { Ok(Schema::empty()) }
+        fn execute_update(&mut self) -> AdbcResult<Option<i64>> { Ok(Some(0)) }
+        fn execute(&mut self) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            let b = self.bound.take().expect("bound params");
+            assert_eq!(b.column_by_name("pk0").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0), 77);
+            let off = b.column_by_name("lob_off").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize;
+            let len = (b.column_by_name("lob_len").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0) as usize).min(self.server_cap_units);
+            let slice = if self.utf16_units {
+                let u16s: Vec<u16> = self.clob.encode_utf16().collect();
+                let start = off.saturating_sub(1).min(u16s.len());
+                let end = start.saturating_add(len).min(u16s.len());
+                String::from_utf16(&u16s[start..end]).unwrap()
+            } else {
+                self.clob.chars().skip(off.saturating_sub(1)).take(len).collect()
+            };
+            let s = Arc::new(Schema::new(vec![Field::new("chunk", DataType::Utf8View, true)]));
+            let rb = RecordBatch::try_new(Arc::clone(&s), vec![Arc::new(StringViewArray::from(vec![slice]))]).unwrap();
+            Ok(Box::new(RecordBatchIterator::new(vec![Ok(rb)], s)))
+        }
+    }
+    impl Optionable for LobMockConn {
+        type Option = OptionConnection;
+        fn set_option(&mut self, _: Self::Option, _: OptVal) -> AdbcResult<()> { Ok(()) }
+        fn get_option_string(&self, _: Self::Option) -> AdbcResult<String> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_option_bytes(&self, _: Self::Option) -> AdbcResult<Vec<u8>> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_option_int(&self, _: Self::Option) -> AdbcResult<i64> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+        fn get_option_double(&self, _: Self::Option) -> AdbcResult<f64> { Err(AdbcError::with_message_and_status("na", AdbcStatus::NotImplemented)) }
+    }
+    impl Connection for LobMockConn {
+        type StatementType = LobMockStmt;
+        fn new_statement(&mut self) -> AdbcResult<Self::StatementType> {
+            Ok(LobMockStmt { clob: self.clob.clone(), server_cap_units: self.server_cap_units, utf16_units: self.utf16_units, bound: None })
+        }
+        fn cancel(&mut self) -> AdbcResult<()> { Ok(()) }
+        fn get_info(&self, _: Option<std::collections::HashSet<adbc_core::options::InfoCode>>) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
+        }
+        fn get_objects(&self, _: ObjectDepth, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: Option<Vec<&str>>, _: Option<&str>) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
+        }
+        fn get_table_schema(&self, _: Option<&str>, _: Option<&str>, _: &str) -> AdbcResult<Schema> { Ok(Schema::empty()) }
+        fn get_table_types(&self) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
+        }
+        fn get_statistic_names(&self) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
+        }
+        fn get_statistics(&self, _: Option<&str>, _: Option<&str>, _: Option<&str>, _: bool) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
+        }
+        fn commit(&mut self) -> AdbcResult<()> { Ok(()) }
+        fn rollback(&mut self) -> AdbcResult<()> { Ok(()) }
+        fn read_partition(&self, _: impl AsRef<[u8]>) -> AdbcResult<Box<dyn RecordBatchReader + Send + 'static>> {
+            Ok(Box::new(RecordBatchIterator::new(Vec::<Result<RecordBatch, arrow_schema::ArrowError>>::new(), Arc::new(Schema::empty()))))
+        }
+    }
+
+    #[test]
+    fn stream_chunked_lob_advances_clob_by_chars_and_utf16_renames_pk_and_hits_stmt_cache() {
+        let text = "中文测试🚀数据拼接完整";
+        // Original PK column name is "order_id" (NOT "pk0"); server caps chunks at 2 units (< chunk_sz=1024).
+        let pk_row = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("order_id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![77]))],
+        ).unwrap();
+        let cfg = AdbcSessionConfig::in_process("oracle://host/db").with_lob_bounds(1024, 4096);
+
+        let mut ora = AdbcSessionExecutor::new(
+            LobMockConn { clob: text.into(), server_cap_units: 2, utf16_units: false },
+            AdbcSessionDialectKind::Oracle,
+            cfg.clone(),
+        ).unwrap();
+        let got_ora = ora.stream_chunked_lob(&TableId::new("FIN", "DOCS"), "BODY", &["order_id".into()], &pk_row).unwrap().unwrap();
+        assert_eq!(String::from_utf8(got_ora).unwrap(), text);
+        assert_eq!(ora.stmt_cache_stats().misses, 1, "parameterized LOB SQL must prepare only once");
+        assert!(ora.stmt_cache_stats().hits >= 5, "subsequent chunks must hit stmt_cache");
+
+        // MSSQL UTF-16 code units (rocket emoji = 2 UTF-16 code units -> server_cap_units = 3 splits cleanly at code points)
+        let ms_text = "中文测试ABC数据拼接";
+        let mut ms = AdbcSessionExecutor::new(
+            LobMockConn { clob: ms_text.into(), server_cap_units: 3, utf16_units: true },
+            AdbcSessionDialectKind::Mssql,
+            cfg,
+        ).unwrap();
+        let got_ms = ms.stream_chunked_lob(&TableId::new("dbo", "docs"), "body", &["order_id".into()], &pk_row).unwrap().unwrap();
+        assert_eq!(String::from_utf8(got_ms).unwrap(), ms_text);
+        assert_eq!(ms.stmt_cache_stats().misses, 1);
+    }
 }

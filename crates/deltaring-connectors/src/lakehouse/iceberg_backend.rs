@@ -5,20 +5,15 @@
 //! with ZERO `tokio`, full hidden-partition support (`r102` + `PartitionFieldSummary`), Equality
 //! Deletes (`content = 2`), parallel chunk/partition Parquet encoding, and atomic CAS.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arrow_array::{RecordBatch, UInt32Array};
+use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use arrow_select::take::take_record_batch;
 use deltaring_connector::IcebergPartitionFieldSpec;
-use deltaring_core::deterministic_hash64;
-use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
+use deltaring_ring::ParquetFloatEncoding;
 
 use crate::error::LakehouseError;
-use crate::lakehouse::avro_ocf::{
-    decode_manifest_list, ManifestDataFile, ManifestEntryRecord, ManifestListEntry,
-};
+use crate::lakehouse::avro_ocf::{decode_manifest_list, ManifestListEntry};
 pub use crate::lakehouse::iceberg_backend_sink::SyncIcebergTransactionalSink;
 use crate::lakehouse::iceberg_backend_stage::{MonotonicPkTracker, PreparedBackendOutcome};
 use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
@@ -26,15 +21,21 @@ use crate::lakehouse::iceberg_meta::prepare_iceberg_schema_only;
 use crate::lakehouse::iceberg_model::{
     IcebergCommitReceipt, IcebergSnapshot, IcebergTableState, TableMetadataV2,
 };
-use crate::lakehouse::iceberg_partition::{
-    group_partition_indices, resolve_partition_fields, IcebergPartitionField, PartitionValue,
+pub(crate) use crate::lakehouse::iceberg_parallel_put::{
+    write_partitioned_parquet_files, WrittenPartitionedData,
 };
-use crate::lakehouse::iceberg_stats::extract_iceberg_file_stats;
+use crate::lakehouse::iceberg_partition::resolve_partition_fields;
 use crate::lakehouse::storage::SyncObjectBackend;
 
 /// Default single-partition chunk threshold (`65,536` rows): batches at or above `2 * chunk`
 /// automatically split into contiguous `32,768`-row slices encoded & uploaded in parallel (`T5.3`).
 pub const DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS: usize = 32_768;
+
+fn parse_metadata_version_from_key(key: &str) -> Option<u64> {
+    let fname = key.strip_prefix("metadata/")?;
+    let ver_str = fname.strip_prefix('v')?.strip_suffix(".metadata.json")?;
+    ver_str.parse::<u64>().ok().filter(|&v| v > 0)
+}
 
 pub fn load_latest_metadata_from_backend(
     backend: &dyn SyncObjectBackend,
@@ -59,6 +60,25 @@ pub fn load_latest_metadata_from_backend(
         latest_bytes = Some(bytes);
         probe_v = probe_v.saturating_add(1);
     }
+    if latest_bytes.is_none() {
+        let max_listed = backend
+            .list_prefix("metadata/")?
+            .iter()
+            .filter_map(|m| parse_metadata_version_from_key(&m.key))
+            .max();
+        if let Some(mv) = max_listed {
+            if let Some(bytes) = backend.get_if_exists(&format!("metadata/v{mv}.metadata.json"))? {
+                latest_v = mv;
+                latest_bytes = Some(bytes);
+                let mut next_probe = mv.saturating_add(1);
+                while let Some(nb) = backend.get_if_exists(&format!("metadata/v{next_probe}.metadata.json"))? {
+                    latest_v = next_probe;
+                    latest_bytes = Some(nb);
+                    next_probe = next_probe.saturating_add(1);
+                }
+            }
+        }
+    }
     let Some(meta_bytes) = latest_bytes else { return Ok(None); };
     let meta: TableMetadataV2 = serde_json::from_slice(&meta_bytes)?;
     let manifests = match meta.current_snapshot_id {
@@ -74,175 +94,6 @@ pub fn load_latest_metadata_from_backend(
         None => Vec::new(),
     };
     Ok(Some((latest_v, meta, manifests)))
-}
-
-pub(crate) struct WrittenPartitionedData {
-    pub mf_entries: Vec<(ManifestEntryRecord, Vec<PartitionValue>)>,
-    pub tuples: Vec<Vec<PartitionValue>>,
-    pub added_bytes: u64,
-    pub hash_mix: u64,
-    pub first_data_rel: String,
-    pub written_rels: Vec<String>,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_and_put_partition(
-    backend: &dyn SyncObjectBackend,
-    trimmed_loc: &str,
-    field_ids: &[i32],
-    file_tag: &str,
-    float_encoding: ParquetFloatEncoding,
-    pi: usize,
-    tuple: Vec<PartitionValue>,
-    dir: String,
-    sub: RecordBatch,
-) -> Result<(ManifestEntryRecord, Vec<PartitionValue>, u64, u64, String), LakehouseError> {
-    let slice = [sub];
-    let (pbytes, pmeta) = export_batches_to_parquet_with_metadata(&slice, float_encoding, true)?
-        .ok_or_else(|| LakehouseError::InvalidInput("empty parquet".into()))?;
-    let ch = deterministic_hash64(&pbytes);
-    let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
-    let rel = if dir.is_empty() {
-        format!("data/{file_tag}_{pi:04}_{ch:016x}.parquet")
-    } else {
-        format!("data/{dir}/{file_tag}_{pi:04}_{ch:016x}.parquet")
-    };
-    backend.put(&rel, &pbytes)?;
-    let entry = ManifestEntryRecord {
-        status: 1,
-        snapshot_id: None,
-        sequence_number: None,
-        file_sequence_number: None,
-        data_file: ManifestDataFile {
-            content: 0,
-            file_path: format!("{trimmed_loc}/{rel}"),
-            file_format: "PARQUET".into(),
-            record_count: slice[0].num_rows() as i64,
-            file_size_in_bytes: pbytes.len() as i64,
-            column_sizes: (!stats.column_sizes.is_empty()).then_some(stats.column_sizes),
-            value_counts: (!stats.value_counts.is_empty()).then_some(stats.value_counts),
-            null_value_counts: (!stats.null_value_counts.is_empty()).then_some(stats.null_value_counts),
-            nan_value_counts: (!stats.nan_value_counts.is_empty()).then_some(stats.nan_value_counts),
-            lower_bounds: (!stats.lower_bounds.is_empty()).then_some(stats.lower_bounds),
-            upper_bounds: (!stats.upper_bounds.is_empty()).then_some(stats.upper_bounds),
-            key_metadata: None,
-            split_offsets: (!stats.split_offsets.is_empty()).then_some(stats.split_offsets),
-            equality_ids: None,
-            sort_order_id: Some(0),
-        },
-    };
-    Ok((entry, tuple, pbytes.len() as u64, ch, rel))
-}
-
-enum PartSlice { Range(usize, usize), Indices(Vec<u32>) }
-
-fn build_partition_tasks(
-    combined: &RecordBatch,
-    part_fields: &[IcebergPartitionField],
-    chunk_rows: usize,
-) -> Result<Vec<(Vec<PartitionValue>, String, PartSlice)>, LakehouseError> {
-    let min_split = chunk_rows.saturating_mul(2);
-    let mut out = Vec::new();
-    if part_fields.is_empty() {
-        let total = combined.num_rows();
-        if chunk_rows == 0 || total < min_split {
-            out.push((Vec::new(), String::new(), PartSlice::Range(0, total)));
-        } else {
-            let mut off = 0usize;
-            while off < total {
-                let len = (total - off).min(chunk_rows);
-                out.push((Vec::new(), String::new(), PartSlice::Range(off, len)));
-                off += len;
-            }
-        }
-        return Ok(out);
-    }
-    for (tuple, dir, idxs) in group_partition_indices(combined, part_fields)? {
-        if chunk_rows == 0 || idxs.len() < min_split {
-            out.push((tuple, dir, PartSlice::Indices(idxs)));
-        } else {
-            for ch in idxs.chunks(chunk_rows) {
-                out.push((tuple.clone(), dir.clone(), PartSlice::Indices(ch.to_vec())));
-            }
-        }
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn write_partitioned_parquet_files(
-    backend: &dyn SyncObjectBackend,
-    trimmed_loc: &str,
-    combined: &RecordBatch,
-    field_ids: &[i32],
-    part_fields: &[IcebergPartitionField],
-    file_tag: &str,
-    float_encoding: ParquetFloatEncoding,
-    seed_mix: u64,
-    parallel_chunk_rows: usize,
-    max_workers: usize,
-) -> Result<WrittenPartitionedData, LakehouseError> {
-    let parts = build_partition_tasks(combined, part_fields, parallel_chunk_rows)?;
-    let n = parts.len();
-    let eff_workers = if max_workers == 0 {
-        std::thread::available_parallelism().map_or(8, |p| p.get()).min(16)
-    } else {
-        max_workers
-    };
-    let run_one = |pi: usize, tuple: Vec<PartitionValue>, dir: String, slice: PartSlice| {
-        let sub = match slice {
-            PartSlice::Range(o, l) => combined.slice(o, l),
-            PartSlice::Indices(idxs) => take_record_batch(combined, &UInt32Array::from(idxs))?,
-        };
-        encode_and_put_partition(backend, trimmed_loc, field_ids, file_tag, float_encoding, pi, tuple, dir, sub)
-    };
-    let ordered = if n <= 1 || eff_workers <= 1 {
-        parts.into_iter().enumerate().map(|(pi, (t, d, s))| run_one(pi, t, d, s)).collect::<Result<Vec<_>, _>>()?
-    } else {
-        type PartInput = (Vec<PartitionValue>, String, PartSlice);
-        type PartOutput = (ManifestEntryRecord, Vec<PartitionValue>, u64, u64, String);
-        let tasks: Mutex<Vec<Option<PartInput>>> = Mutex::new(parts.into_iter().map(Some).collect());
-        let results: Mutex<Vec<Option<Result<PartOutput, LakehouseError>>>> = Mutex::new((0..n).map(|_| None).collect());
-        let cursor = AtomicUsize::new(0);
-        let workers = n.min(eff_workers);
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| loop {
-                    let pi = cursor.fetch_add(1, Ordering::Relaxed);
-                    if pi >= n { break; }
-                    let Some((t, d, sl)) = tasks.lock().unwrap_or_else(|e| e.into_inner())[pi].take() else { continue };
-                    let res = run_one(pi, t, d, sl);
-                    results.lock().unwrap_or_else(|e| e.into_inner())[pi] = Some(res);
-                });
-            }
-        });
-        results.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter()
-            .map(|slot| slot.unwrap_or_else(|| Err(LakehouseError::Transport("missing partition upload result".into()))))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-
-    let (mut mf_entries, mut tuples, mut written_rels) =
-        (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
-    let (mut added_bytes, mut hash_mix) = (0u64, seed_mix);
-    let mut first_data_rel = String::new();
-    for (pi, (entry, tuple, len, ch, rel)) in ordered.into_iter().enumerate() {
-        hash_mix ^= ch.rotate_left((pi as u32) % 31);
-        if first_data_rel.is_empty() {
-            first_data_rel = rel.clone();
-        }
-        written_rels.push(rel);
-        added_bytes += len;
-        tuples.push(tuple.clone());
-        mf_entries.push((entry, tuple));
-    }
-    Ok(WrittenPartitionedData {
-        mf_entries,
-        tuples,
-        added_bytes,
-        hash_mix,
-        first_data_rel,
-        written_rels,
-    })
 }
 
 /// Pure-sync backend-agnostic Iceberg v2 committer with hidden partitions & atomic CAS.

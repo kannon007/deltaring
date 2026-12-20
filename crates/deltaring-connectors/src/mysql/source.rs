@@ -1,5 +1,6 @@
 //! MySQL 8.0 `information_schema` Catalog Discovery & Skew-Proof Composite-PK Split Source (`mysql::source`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -10,7 +11,8 @@ use deltaring_connector::{
 use deltaring_core::DeltaBatch;
 
 use super::binlog_sql::ShadowTableFilter;
-use super::fast_snapshot::{is_numeric_arrow_pk, plan_mysql_numeric_pk_ranges};
+use super::fast_snapshot::{is_numeric_arrow_pk, plan_mysql_numeric_pk_ranges_with_max};
+use super::flavor::supports_insert_row_alias;
 use super::types::{decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
 
@@ -62,12 +64,16 @@ impl DiscoveredMysqlTable {
     }
 }
 
+pub type DiscoveredMysqlTableWithCollations = (DiscoveredMysqlTable, HashMap<String, String>);
+
 pub trait MysqlSqlExecutor {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError>;
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { Ok(self.query_mysql(sql)?.affected_rows) }
-    fn inspect_mysql_table(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
-        discover_single_mysql_table(self, db, table)
+    fn inspect_mysql_table(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { discover_single_mysql_table(self, db, table) }
+    fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> {
+        Ok(self.inspect_mysql_table(db, table)?.map(|t| (t, HashMap::new())))
     }
+    fn supports_insert_row_alias(&self) -> bool { false }
     fn is_ledger_ensured(&self, _db: &str) -> bool { false }
     fn record_ledger_ensured(&mut self, _db: &str) {}
 }
@@ -75,6 +81,8 @@ pub trait MysqlSqlExecutor {
 impl MysqlSqlExecutor for MysqlWireClient {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { self.query(sql) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { self.execute(sql) }
+    fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { discover_single_mysql_table_with_collations(self, db, table) }
+    fn supports_insert_row_alias(&self) -> bool { supports_insert_row_alias(self.server_flavor(), self.server_version()) }
     fn is_ledger_ensured(&self, db: &str) -> bool { MysqlWireClient::is_ledger_ensured(self, db) }
     fn record_ledger_ensured(&mut self, db: &str) { MysqlWireClient::record_ledger_ensured(self, db); }
 }
@@ -83,6 +91,8 @@ impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { (**self).query_mysql(sql) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { (**self).execute_mysql(sql) }
     fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { (**self).inspect_mysql_table(db, tbl) }
+    fn inspect_mysql_table_with_collations(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { (**self).inspect_mysql_table_with_collations(db, tbl) }
+    fn supports_insert_row_alias(&self) -> bool { (**self).supports_insert_row_alias() }
     fn is_ledger_ensured(&self, db: &str) -> bool { (**self).is_ledger_ensured(db) }
     fn record_ledger_ensured(&mut self, db: &str) { (**self).record_ledger_ensured(db); }
 }
@@ -92,25 +102,32 @@ fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<String> {
 }
 
 pub fn discover_single_mysql_table<E: MysqlSqlExecutor + ?Sized>(
-    exec: &mut E,
-    db: &str,
-    table: &str,
+    exec: &mut E, db: &str, table: &str,
 ) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
+    Ok(discover_single_mysql_table_with_collations(exec, db, table)?.map(|(t, _)| t))
+}
+
+pub(crate) fn discover_single_mysql_table_with_collations<E: MysqlSqlExecutor + ?Sized>(
+    exec: &mut E, db: &str, table: &str,
+) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> {
     let (edb, etbl) = (escape_mysql_str(db)?, escape_mysql_str(table)?);
     let col_res = exec.query_mysql(&format!(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, \
-                CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_SET_NAME \
+                CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_SET_NAME, COLLATION_NAME \
          FROM information_schema.COLUMNS \
          WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = {etbl} \
          ORDER BY ORDINAL_POSITION"
     ))?;
-    if col_res.rows.is_empty() {
-        return Ok(None);
-    }
+    if col_res.rows.is_empty() { return Ok(None); }
     let mut columns = Vec::with_capacity(col_res.rows.len());
+    let mut collations = HashMap::new();
     for r in &col_res.rows {
+        let name = cell_utf8(r, 0).unwrap_or_default();
+        if let Some(coll) = cell_utf8(r, 8).filter(|s| !s.is_empty()) {
+            collations.insert(name.to_ascii_lowercase(), coll);
+        }
         columns.push(DiscoveredMysqlColumn {
-            name: cell_utf8(r, 0).unwrap_or_default(),
+            name,
             data_type: cell_utf8(r, 1).unwrap_or_default(),
             column_type: cell_utf8(r, 2).unwrap_or_default(),
             nullable: cell_utf8(r, 3).is_none_or(|s| s.eq_ignore_ascii_case("YES")),
@@ -126,12 +143,7 @@ pub fn discover_single_mysql_table<E: MysqlSqlExecutor + ?Sized>(
          ORDER BY ORDINAL_POSITION"
     ))?;
     let pk_columns = pk_res.rows.iter().filter_map(|r| cell_utf8(r, 0)).collect();
-    Ok(Some(DiscoveredMysqlTable {
-        database: db.to_string(),
-        name: table.to_string(),
-        columns,
-        pk_columns,
-    }))
+    Ok(Some((DiscoveredMysqlTable { database: db.to_string(), name: table.to_string(), columns, pk_columns }, collations)))
 }
 
 pub use super::split_cursor::{MysqlPkToken, MysqlSplitBound, MysqlSplitCursor};
@@ -141,7 +153,7 @@ fn my_err(e: MysqlError) -> ConnectorError {
     ConnectorError::Transport(e.to_string())
 }
 
-type PlannedRangeCache = (TableId, Vec<(Option<String>, Option<String>)>, usize);
+type PlannedRangeCache = (TableId, Vec<(Option<String>, Option<String>)>, usize, String);
 
 pub struct MysqlCatalogSplitAdapter<E: MysqlSqlExecutor> {
     exec: E, pipeline_id: u32, table_id: u32, next_split_id: u64,
@@ -188,13 +200,14 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
             return Ok(None);
         }
         if is_start {
-            self.planned_ranges = plan_mysql_numeric_pk_ranges(
+            self.planned_ranges = plan_mysql_numeric_pk_ranges_with_max(
                 &mut self.exec, &spec.id.namespace, &spec.id.name, pk_name, step, 256,
-            )?.filter(|r| !r.is_empty()).map(|r| (spec.id.clone(), r, 0));
+            )?.filter(|(r, _)| !r.is_empty()).map(|(r, max_pk)| (spec.id.clone(), r, 0, max_pk));
         }
-        let Some((tid, ranges, idx)) = self.planned_ranges.as_mut() else { return Ok(None); };
+        let Some((tid, ranges, idx, max_pk)) = self.planned_ranges.as_mut() else { return Ok(None); };
         if *tid != spec.id || *idx >= ranges.len() { self.planned_ranges = None; return Ok(None); }
         let (lo, hi) = ranges[*idx].clone();
+        let max_pk_str = max_pk.clone();
         let cursor_matches = match lo.as_deref() {
             None => prev.last_pk.is_none(),
             Some(lo_s) => matches!(prev.last_pk.as_deref(), Some([MysqlPkToken::Text(t)]) if t == lo_s),
@@ -205,7 +218,11 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
         if exhausted { self.planned_ranges = None; }
         let lower_excl = lo.map(|s| vec![MysqlPkToken::Text(s)]);
         let upper_incl = hi.map(|s| vec![MysqlPkToken::Text(s)]);
-        let cursor_pk = upper_incl.clone().or_else(|| lower_excl.clone());
+        let cursor_pk = if exhausted {
+            Some(vec![MysqlPkToken::Text(max_pk_str)])
+        } else {
+            upper_incl.clone().or_else(|| lower_excl.clone())
+        };
         self.next_split_id += 1;
         let bound = MysqlSplitBound { lower_excl, upper_incl, keyless_limit_offset: None };
         let next_cur = MysqlSplitCursor { last_pk: cursor_pk, keyless_next_offset: 0, exhausted };
@@ -412,6 +429,10 @@ mod tests {
         assert_eq!(bounds.len(), 4);
         assert!(bounds[0].0.is_none());
         assert!(bounds[3].1.is_none());
+        let inc_cur = adapter.extract_incremental_resume_cursor(cur.as_ref().unwrap()).expect("must preserve table max_pk");
+        let parsed_inc: MysqlSplitCursor = serde_json::from_slice(inc_cur.raw_bytes()).unwrap();
+        assert_eq!(parsed_inc.last_pk, Some(vec![MysqlPkToken::Text("100".into())]));
+        assert!(!parsed_inc.exhausted);
         assert!(
             mock.queries.iter().all(|q| !q.contains("LIMIT 2 OFFSET")),
             "O(1) planned ranges must eliminate LIMIT 2 OFFSET scans: {:?}",

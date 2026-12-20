@@ -32,9 +32,10 @@ pub(crate) fn append_callout_output_field(
 
 #[cfg(feature = "callout")]
 mod imp {
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
     use deltaring_connector::{
@@ -53,6 +54,33 @@ mod imp {
     use deltaring_ring::{EvalContext, OperatorCartridge};
     use deltaring_state::VNodeState;
     use serde_json::{Map, Value};
+
+    #[derive(Default)]
+    pub(super) struct CalloutCacheRegistryInner {
+        by_path: BTreeMap<PathBuf, (Arc<L0DeterministicCache>, Arc<Mutex<()>>)>,
+    }
+
+    impl CalloutCacheRegistryInner {
+        pub(super) fn get_or_open(
+            &mut self,
+            path: &Path,
+            max_entries: usize,
+            max_bytes: usize,
+        ) -> Result<(Arc<L0DeterministicCache>, Arc<Mutex<()>>), ConnectorError> {
+            if let Some((cache, lock)) = self.by_path.get(path) {
+                return Ok((Arc::clone(cache), Arc::clone(lock)));
+            }
+            let cache = SyncBatchCalloutExecutor::<HttpCalloutProviderAdapter>::load_or_new_cache(
+                path,
+                max_entries,
+                max_bytes,
+            )?;
+            let lock = Arc::new(Mutex::new(()));
+            self.by_path
+                .insert(path.to_path_buf(), (Arc::clone(&cache), Arc::clone(&lock)));
+            Ok((cache, lock))
+        }
+    }
 
     struct HttpCalloutProviderAdapter(SyncHttpCalloutClient);
 
@@ -91,6 +119,7 @@ mod imp {
     struct LiveCalloutPreRingEnricher {
         executor: SyncBatchCalloutExecutor<HttpCalloutProviderAdapter>,
         cache_path: Option<PathBuf>,
+        flush_lock: Option<Arc<Mutex<()>>>,
         output_column: String,
     }
 
@@ -101,6 +130,7 @@ mod imp {
 
         fn flush_cache(&mut self) -> Result<bool, ConnectorError> {
             let Some(ref path) = self.cache_path else { return Ok(false); };
+            let _guard = self.flush_lock.as_ref().map(|m| m.lock().unwrap_or_else(|p| p.into_inner()));
             Ok(self.executor.flush_cache_to_path(path)?)
         }
 
@@ -158,6 +188,7 @@ mod imp {
         dry_run_mode: bool,
         shadow_replay_mode: bool,
         shadow_callout_cache_path: Option<&Path>,
+        cache_registry: &mut CalloutCacheRegistryInner,
     ) -> Result<Box<dyn PreRingBatchEnricher>, ConnectorError> {
         let async_cfg = to_async_batch_config(cfg);
         if shadow_replay_mode || cfg.replay_cache_path.is_some() {
@@ -181,13 +212,15 @@ mod imp {
         }
 
         let cache_path = (!dry_run_mode).then(|| checkpoint_dir.join("callout_l0.bin"));
-        let cache = match &cache_path {
-            Some(p) => SyncBatchCalloutExecutor::<HttpCalloutProviderAdapter>::load_or_new_cache(
-                p,
-                cfg.cache_max_entries,
-                cfg.cache_max_bytes,
-            )?,
-            None => Arc::new(L0DeterministicCache::new(cfg.cache_max_entries, cfg.cache_max_bytes)),
+        let (cache, flush_lock) = match &cache_path {
+            Some(p) => {
+                let (c, lk) = cache_registry.get_or_open(p, cfg.cache_max_entries, cfg.cache_max_bytes)?;
+                (c, Some(lk))
+            }
+            None => (
+                Arc::new(L0DeterministicCache::new(cfg.cache_max_entries, cfg.cache_max_bytes)),
+                None,
+            ),
         };
         let total = Duration::from_millis(cfg.batch_timeout_ms.max(1));
         let http_cfg = HttpCalloutConfig {
@@ -213,9 +246,19 @@ mod imp {
         Ok(Box::new(LiveCalloutPreRingEnricher {
             executor,
             cache_path,
+            flush_lock,
             output_column: cfg.output_column.clone(),
         }))
     }
+}
+
+/// Shared host-scoped L0 callout cache registry so multi-table jobs share ONE
+/// `Arc<L0DeterministicCache>` + flush lock per `<checkpoint_dir>/callout_l0.bin`
+/// instead of clobbering each other's recorded entries on flush.
+#[derive(Default)]
+pub(crate) struct CalloutCacheRegistry {
+    #[cfg(feature = "callout")]
+    inner: imp::CalloutCacheRegistryInner,
 }
 
 pub(crate) fn build_callout_pre_enricher(
@@ -224,6 +267,7 @@ pub(crate) fn build_callout_pre_enricher(
     dry_run_mode: bool,
     shadow_replay_mode: bool,
     shadow_callout_cache_path: Option<&Path>,
+    cache_registry: &mut CalloutCacheRegistry,
 ) -> Result<Box<dyn PreRingBatchEnricher>, ConnectorError> {
     #[cfg(feature = "callout")]
     {
@@ -233,13 +277,31 @@ pub(crate) fn build_callout_pre_enricher(
             dry_run_mode,
             shadow_replay_mode,
             shadow_callout_cache_path,
+            &mut cache_registry.inner,
         )
     }
     #[cfg(not(feature = "callout"))]
     {
-        let _ = (cfg, checkpoint_dir, dry_run_mode, shadow_replay_mode, shadow_callout_cache_path);
+        let _ = (cfg, checkpoint_dir, dry_run_mode, shadow_replay_mode, shadow_callout_cache_path, cache_registry);
         Err(ConnectorError::InvalidInput(
             "transform.callout requires deltaringd built with feature 'callout'".into(),
         ))
+    }
+}
+
+#[cfg(all(test, feature = "callout"))]
+mod tests {
+    use super::*;
+    use deltaring_state::ScopedTempDir;
+
+    #[test]
+    fn multi_table_callout_registry_shares_single_cache_arc_and_lock() {
+        let dir = ScopedTempDir::new("callout_registry_share");
+        let path = dir.join("callout_l0.bin");
+        let mut reg = CalloutCacheRegistry::default();
+        let (c1, l1) = reg.inner.get_or_open(&path, 128, 64 * 1024).unwrap();
+        let (c2, l2) = reg.inner.get_or_open(&path, 128, 64 * 1024).unwrap();
+        assert!(Arc::ptr_eq(&c1, &c2), "multi-table job must share one Arc<L0DeterministicCache>");
+        assert!(Arc::ptr_eq(&l1, &l2), "multi-table job must share one flush Mutex");
     }
 }

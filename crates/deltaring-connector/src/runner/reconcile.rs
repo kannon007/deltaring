@@ -12,13 +12,16 @@ use serde::Serialize;
 use crate::fingerprint::{FingerprintMode, VNodeFingerprintTracker, MAX_FINGERPRINT_BUCKETS};
 use crate::job::JobSpec;
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
-use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore, SyncIronLedger};
+use crate::runner::checkpoint_store::{SyncCheckpointStore, SyncIronLedger};
 use crate::runner::coercion::align_batch_to_sink_spec;
 use crate::runner::fingerprint_io::{
     accumulate_batch_column_checksums, reconcile_staged_fingerprint_file,
 };
-use crate::runner::job_runner::{discover_matched_tables, validate_matched_tables, JobConnectorHost};
+use crate::runner::job_runner::{
+    discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
+};
 use crate::runner::reconcile_repair::{repair_drifted_table, RepairSummary};
+use crate::runner::recover::{acquire_daemon_lock_and_probe_fjall, open_job_checkpoint_store};
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::split_pool::TokenBucketLimiter;
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
@@ -172,6 +175,11 @@ pub fn run_job_reconcile(
     opts: &ReconcileOptions,
 ) -> Result<ReconcileReport, ConnectorError> {
     spec.validate()?;
+    let _daemon_lock = if opts.repair {
+        Some(acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir)?)
+    } else {
+        None
+    };
     let pipeline_id = spec.resolved_pipeline_id();
     let vnode_count = opts.vnode_buckets.unwrap_or(spec.reconcile.vnode_buckets);
     if vnode_count == 0 || vnode_count > MAX_FINGERPRINT_BUCKETS {
@@ -185,11 +193,7 @@ pub fn run_job_reconcile(
         opts.checksum_columns.clone()
     };
 
-    let secrets: Vec<String> = spec.secret_values().into_iter().map(str::to_string).collect();
-    let mut ckpt_store = FsSyncCheckpointStore::new(&spec.state.checkpoint_dir)?
-        .with_dlq_dir(spec.state.resolved_dlq_dir())
-        .with_max_dlq_bytes(spec.state.max_dlq_bytes)
-        .with_secrets(secrets);
+    let mut ckpt_store = open_job_checkpoint_store(spec, host)?;
     let ckpt_opt = ckpt_store.load()?;
     let iron_ledger = ckpt_opt.as_ref().map(|c| c.iron_ledger.clone()).unwrap_or_default();
 
@@ -221,7 +225,7 @@ pub fn run_job_reconcile(
             .as_ref()
             .and_then(|c| c.state.table_ordinals.get(&tbl_key).copied())
             .unwrap_or((idx + 1) as u32);
-        let mut transform = if transform_target.as_ref() == Some(&tspec.id) {
+        let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
             host.build_table_transform(spec, tspec, ord)?
         } else {
             None
@@ -369,18 +373,9 @@ pub fn render_reconcile_csv(report: &ReconcileReport) -> String {
         let (up, del) = t.repair.as_ref().map_or((0, 0), |r| (r.upserts_applied, r.deletes_applied));
         out.push_str(&format!(
             "\"{}\",\"{}\",{},{},{},{},{},{},\"{}\",\"{}\",{},{}\n",
-            t.source_table.replace('"', "\"\""),
-            t.target_table.replace('"', "\"\""),
-            t.mode_used,
-            status,
-            sr,
-            t.sink_rows,
-            t.vnode_count,
-            t.drifted_vnodes.len(),
-            drifted_str,
-            csum_str,
-            up,
-            del,
+            t.source_table.replace('"', "\"\""), t.target_table.replace('"', "\"\""),
+            t.mode_used, status, sr, t.sink_rows, t.vnode_count, t.drifted_vnodes.len(),
+            drifted_str, csum_str, up, del,
         ));
     }
     out

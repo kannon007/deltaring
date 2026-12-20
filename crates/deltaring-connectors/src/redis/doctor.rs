@@ -9,7 +9,7 @@ use deltaring_connector::{
 };
 
 use super::client::{RedisClient, RedisClientConfig};
-use super::cluster::RedisClusterClient;
+use super::cluster::{RedisClusterClient, RedisSession};
 use super::resp::RespValue;
 
 const MEMORY_WARN_PCT: u64 = 85;
@@ -24,15 +24,21 @@ pub fn check_redis_source(
     let Some(mut client) = probe_common("source.redis", &cli_cfg, checks, scrub) else {
         return;
     };
-    if cfg.cluster_mode {
-        probe_cluster("source.redis", &cli_cfg, checks, scrub);
-    }
+    let cluster_opt = if cfg.cluster_mode {
+        probe_cluster("source.redis", &cli_cfg, checks, scrub)
+    } else {
+        None
+    };
     probe_acl_whoami("source.redis", &mut client, checks, scrub);
+    let mut session = match cluster_opt {
+        Some(cl) => RedisSession::Cluster(cl),
+        None => RedisSession::Standalone(client),
+    };
 
     match cfg.mode {
         RedisSourceMode::StreamCdc => {
             for stream in &cfg.streams {
-                match client.exec_str_cmd(&["XINFO", "STREAM", stream]) {
+                match session.exec_keyed_cmd(stream.as_bytes(), &[b"XINFO", b"STREAM", stream.as_bytes()]) {
                     Ok(RespValue::Error(ref e)) if e.to_ascii_lowercase().contains("no such key") => {
                         checks.push(DoctorCheck::warn(
                             format!("source.redis.stream.{stream}"),
@@ -72,7 +78,15 @@ pub fn check_redis_source(
             }
         }
         RedisSourceMode::ScanHash | RedisSourceMode::ScanJson => {
-            match client.exec_str_cmd(&["SCAN", "0", "MATCH", &cfg.key_pattern, "COUNT", "1"]) {
+            let (nh, np) = session
+                .scan_nodes()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| (cli_cfg.host.clone(), cli_cfg.port));
+            match session
+                .conn_for(&nh, np)
+                .and_then(|c| c.exec_str_cmd(&["SCAN", "0", "MATCH", &cfg.key_pattern, "COUNT", "1"]))
+            {
                 Ok(RespValue::Error(e)) => checks.push(DoctorCheck::fail(
                     "source.redis.scan",
                     scrub(format!("SCAN permission/command check failed: {e}")),
@@ -102,7 +116,7 @@ pub fn check_redis_sink(
         return;
     };
     if cfg.cluster_mode {
-        probe_cluster("sink.redis", &cli_cfg, checks, scrub);
+        let _ = probe_cluster("sink.redis", &cli_cfg, checks, scrub);
     }
     probe_acl_whoami("sink.redis", &mut client, checks, scrub);
 
@@ -228,7 +242,7 @@ fn probe_cluster(
     cfg: &RedisClientConfig,
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
-) {
+) -> Option<RedisClusterClient> {
     match RedisClusterClient::connect(cfg.clone()) {
         Ok(mut cl) => {
             let masters = cl.master_endpoints().len();
@@ -239,7 +253,7 @@ fn probe_cluster(
                     "CLUSTER SLOTS returned 0 slot ranges",
                     None,
                 ));
-                return;
+                return None;
             }
             let info_ok = cl
                 .conn_for(&cfg.host, cfg.port)
@@ -266,12 +280,16 @@ fn probe_cluster(
                     format!("CLUSTER SLOTS healthy ({masters} master(s), {ranges} slot range(s))"),
                 ));
             }
+            Some(cl)
         }
-        Err(e) => checks.push(DoctorCheck::fail(
-            format!("{prefix}.cluster"),
-            scrub(e.to_string()),
-            None,
-        )),
+        Err(e) => {
+            checks.push(DoctorCheck::fail(
+                format!("{prefix}.cluster"),
+                scrub(e.to_string()),
+                None,
+            ));
+            None
+        }
     }
 }
 

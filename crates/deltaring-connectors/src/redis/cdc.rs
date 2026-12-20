@@ -77,9 +77,11 @@ impl RedisCdcStream {
         poll_timeout: Duration,
     ) -> Result<Self, ConnectorError> {
         cfg.validate(true)?;
-        let mut session = RedisSession::connect(RedisClientConfig::from_source_config(cfg))?;
+        let mut cli_cfg = RedisClientConfig::from_source_config(cfg);
         let block_ms = cfg.xread_block_ms.min(poll_timeout.as_millis().max(1) as u64);
         let read_to = Duration::from_millis(cfg.io_timeout_ms.max(block_ms.saturating_add(1_000)));
+        cli_cfg.io_timeout = read_to;
+        let mut session = RedisSession::connect(cli_cfg)?;
         session.set_read_timeout_all(Some(read_to))?;
 
         let emitted_cursor = match resume_cursor {
@@ -122,7 +124,8 @@ impl RedisCdcStream {
     }
 
     fn poll_xread(&mut self) -> Result<(), ConnectorError> {
-        let groups = self.session.group_keys_by_owner(&self.cfg.streams);
+        // Group Cluster XREAD strictly by hash_slot so multi-stream XREAD never hits -CROSSSLOT.
+        let groups = self.session.group_keys_by_slot(&self.cfg.streams);
         let per_group_block = if groups.len() > 1 { self.cfg.xread_block_ms.min(50) } else { self.cfg.xread_block_ms };
         let count_s = self.cfg.pipeline_batch.max(1).to_string();
         let block_s = per_group_block.to_string();
@@ -140,10 +143,20 @@ impl RedisCdcStream {
             args.extend(streams.iter().map(String::as_str));
             args.extend(ids.iter().map(String::as_str));
 
-            let reply = match self.session.conn_for(&host, port)?.exec_str_cmd(&args) {
+            let reply = match self.session.conn_for(&host, port).and_then(|c| c.exec_str_cmd(&args)) {
                 Ok(v) => v,
-                Err(ConnectorError::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => continue,
-                Err(e) => return Err(e),
+                Err(ConnectorError::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    // Client is already poisoned on read timeout; evict/reconnect to prevent RESP desync!
+                    self.session.evict_conn(&host, port);
+                    if let RedisSession::Standalone(ref mut c) = self.session {
+                        let _ = c.reconnect();
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    self.session.evict_conn(&host, port);
+                    return Err(e);
+                }
             };
             if reply.is_null() {
                 continue;
@@ -193,10 +206,12 @@ impl RedisCdcStream {
             };
             let (mut z_w, mut rk, expected, mut dirty) = (1i32, RowKind::Insert as u8, builder.rows + 1, false);
             let mut payload_json = col_map.contains_key("_payload").then(|| vec![b'{']);
-            for (idx, (fk, fv)) in kv_pairs.iter().enumerate() {
+            let mut pj_emitted = 0usize;
+            for (fk, fv) in &kv_pairs {
                 let Some(fname) = fk.as_str() else { dirty = true; continue; };
                 if let Some(ref mut pj) = payload_json {
-                    if idx > 0 { pj.push(b','); }
+                    if pj_emitted > 0 { pj.push(b','); }
+                    pj_emitted += 1;
                     write_json_escaped(pj, fname);
                     pj.push(b':');
                     write_json_escaped(pj, fv.as_str().unwrap_or(""));

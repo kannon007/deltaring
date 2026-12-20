@@ -140,6 +140,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     continue;
                 }
 
+                if self.voq.has_spilled_backlog(tid) {
+                    self.voq.pump_table_spill_backlog(tid)?;
+                }
                 let cap_cur = self
                     .tables
                     .get(tid)
@@ -362,6 +365,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     ) -> Result<bool, ConnectorError> {
         let mut had_err = false;
         loop {
+            if self.voq.has_spilled_backlog(tid) {
+                self.voq.pump_table_spill_backlog(tid)?;
+            }
             let cap_cur = self
                 .tables
                 .get(tid)

@@ -1,7 +1,5 @@
 //! Per-Table Segment Execution, Quarantine Persistence & Async-DDL Helpers for [`MultiTableVoqDriver`].
 
-use std::cmp::Ordering;
-
 use arrow_array::RecordBatch;
 
 use crate::coordinator::{TableControlEvent, TableVoqSegment};
@@ -15,6 +13,7 @@ use crate::runner::pipeline_runner::{
     SyncRunnerConfig,
 };
 use crate::runner::voq_driver::{MultiTableVoqDriver, VoqRoundReport};
+use crate::runner::voq_group_commit::build_progress;
 use crate::sink_api::TransactionalTableSink;
 use crate::source_api::MultiplexedCdcStream;
 
@@ -83,13 +82,21 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let Some(entry) = self.tables.get_mut(source_table) else {
             return Ok(());
         };
-        let _ = drain_pending_2pc_for_table(&mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+        let drained = drain_pending_2pc_for_table(&mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store)?;
         if entry.needs_window1_abort {
             let tbl_key = entry.sink.table_id().canonical_key();
             let orphan_epoch = self.ckpt.next_table_epoch(&tbl_key);
             let lbl = deterministic_txn_label(self.pipeline_id, entry.table_ord, orphan_epoch);
             entry.sink.abort_by_label(&lbl, None)?;
             entry.needs_window1_abort = false;
+        }
+        if drained > 0 {
+            if let Some(fp) = self.fingerprints.get_mut(source_table) {
+                fp.publish_staged_if_pending()?;
+            }
+            if let Some(stage) = self.transforms.get_mut(source_table) {
+                stage.publish_pending_w2_epoch()?;
+            }
         }
         Ok(())
     }
@@ -191,21 +198,15 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         align_sink_table_schema(self.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
                     entry.source_spec = new_spec;
                     entry.sink_spec = ns;
+                } else if let Some(target_sink_id) = self.route_to_table.get(tid).cloned() {
+                    self.enforce_new_column_guard_for_routed(tid, &target_sink_id, new_spec.schema.as_ref())?;
                 }
                 self.voq.mark_table_committed(tid, cursor.clone());
                 if !self.voq.has_queued_items(tid) {
                     if let Some(entry) = self.tables.get(tid) {
-                        let prog = TableSyncProgress {
-                            phase: SyncPhase::LiveStreaming,
-                            split_cursor: None,
-                            inflight_splits: Vec::new(),
-                            high_fence: None,
-                            committed_cursor: Some(cursor),
-                        };
-                        self.ckpt
-                            .state
-                            .table_progress
-                            .insert(entry.sink.table_id().canonical_key(), prog);
+                        let key = entry.sink.table_id().canonical_key();
+                        let prog = build_progress(self.ckpt.state.table_progress.get(&key), &Some(cursor));
+                        self.ckpt.state.table_progress.insert(key, prog);
                         self.ckpt_store.save(&self.ckpt)?;
                     }
                 }
@@ -245,26 +246,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             ..Default::default()
         };
         let prev_prog = self.ckpt.state.table_progress.get(&entry.sink.table_id().canonical_key());
-        let (phase, kept_high_fence) = match prev_prog {
-            Some(p) if p.phase == SyncPhase::CatchingUpToFence => {
-                let caught_up = match (&last_cur, &p.high_fence) {
-                    (Some(c), Some(hf)) => matches!(
-                        c.compare_monotonic(hf),
-                        Some(Ordering::Greater | Ordering::Equal)
-                    ),
-                    _ => true,
-                };
-                if caught_up { (SyncPhase::LiveStreaming, None) } else { (SyncPhase::CatchingUpToFence, p.high_fence.clone()) }
-            }
-            _ => (SyncPhase::LiveStreaming, None),
-        };
-        let prog = TableSyncProgress {
-            phase,
-            split_cursor: None,
-            inflight_splits: Vec::new(),
-            high_fence: kept_high_fence,
-            committed_cursor: last_cur.clone(),
-        };
+        let prog = build_progress(prev_prog, &last_cur);
         let mode = override_mode.unwrap_or_else(|| entry.write_mode.clone());
         let stage = self.transforms.get_mut(source_table).map(|b| b.as_mut());
         let fp = self.fingerprints.get_mut(source_table);
@@ -300,7 +282,13 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             return Ok(());
         }
         self.drain_window2_pending_for_table(source_table)?;
-        while let Some(seg) = self.voq.pop_next_segment_capped(source_table, None) {
+        loop {
+            if self.voq.has_spilled_backlog(source_table) {
+                self.voq.pump_table_spill_backlog(source_table)?;
+            }
+            let Some(seg) = self.voq.pop_next_segment_capped(source_table, None) else {
+                break;
+            };
             let backup = seg.clone();
             if let Err(e) = self.execute_single_segment(source_table, seg) {
                 let in_w2 = self

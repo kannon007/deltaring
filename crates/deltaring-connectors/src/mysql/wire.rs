@@ -43,11 +43,22 @@ impl fmt::Display for MysqlError {
 }
 impl std::error::Error for MysqlError {}
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct MysqlClientConfig {
     pub host: String, pub port: u16, pub user: String, pub auth_credential: Option<String>,
     pub database: Option<String>, pub allow_cleartext_auth: bool,
     pub connect_timeout: Duration, pub io_timeout: Duration, pub tls: Option<TlsConfigSpec>,
+}
+
+impl fmt::Debug for MysqlClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MysqlClientConfig")
+            .field("host", &self.host).field("port", &self.port).field("user", &self.user)
+            .field("auth_credential", &self.auth_credential.as_ref().map(|_| "[REDACTED]"))
+            .field("database", &self.database).field("allow_cleartext_auth", &self.allow_cleartext_auth)
+            .field("connect_timeout", &self.connect_timeout).field("io_timeout", &self.io_timeout)
+            .field("tls", &self.tls).finish()
+    }
 }
 
 impl MysqlClientConfig {
@@ -286,15 +297,15 @@ impl MysqlWireClient {
             if col_count <= 64 {
                 let mut cells = [None::<&[u8]>; 64];
                 for slot in &mut cells[..col_count] {
-                    *slot = read_lenenc_bytes(&pkt, &mut roff).map_err(map_err)?;
+                    *slot = read_lenenc_bytes(&pkt, &mut roff).map_err(|e| { self.closed = true; map_err(e) })?;
                 }
-                on_row(&cells[..col_count])?;
+                if let Err(e) = on_row(&cells[..col_count]) { self.closed = true; return Err(e); }
             } else {
                 let mut cells = Vec::with_capacity(col_count);
                 for _ in 0..col_count {
-                    cells.push(read_lenenc_bytes(&pkt, &mut roff).map_err(map_err)?);
+                    cells.push(read_lenenc_bytes(&pkt, &mut roff).map_err(|e| { self.closed = true; map_err(e) })?);
                 }
-                on_row(&cells)?;
+                if let Err(e) = on_row(&cells) { self.closed = true; return Err(e); }
             }
         }
         Ok((columns, 0))
@@ -465,6 +476,48 @@ mod tests {
                 (Some("102".into()), None),
             ]
         );
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn debug_redacts_credential_and_on_row_err_poisons_connection() {
+        let mut cfg = MysqlClientConfig::new("127.0.0.1", 3306, "u", None);
+        cfg.auth_credential = Some("secret_mysql_pass_777".into());
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("secret_mysql_pass_777"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut hs = vec![10u8];
+            hs.extend_from_slice(b"8.0.36\0");
+            hs.extend_from_slice(&1u32.to_le_bytes());
+            hs.extend_from_slice(&[1u8; 8]); hs.push(0);
+            hs.extend_from_slice(&0xF7FFu16.to_le_bytes()); hs.push(45);
+            hs.extend_from_slice(&0x0002u16.to_le_bytes());
+            hs.extend_from_slice(&0x0008u16.to_le_bytes()); hs.push(21);
+            hs.extend_from_slice(&[0u8; 10]); hs.extend_from_slice(&[2u8; 12]); hs.push(0);
+            hs.extend_from_slice(b"mysql_native_password\0");
+            write_packet_raw(&mut s, 0, &hs).unwrap();
+            let (seq, _) = read_packet_raw(&mut s).unwrap();
+            write_packet_raw(&mut s, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
+            let (_, _) = read_packet_raw(&mut s).unwrap();
+            write_packet_raw(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
+            let (_, _) = read_packet_raw(&mut s).unwrap();
+            write_packet_raw(&mut s, 1, &[1]).unwrap();
+            write_packet_raw(&mut s, 2, &make_col_def("id")).unwrap();
+            write_packet_raw(&mut s, 3, &[0xFE, 0, 0, 2, 0]).unwrap();
+            let mut r1 = Vec::new(); encode_lenenc_str(&mut r1, b"1");
+            write_packet_raw(&mut s, 4, &r1).unwrap();
+            write_packet_raw(&mut s, 5, &[0xFE, 0, 0, 2, 0]).unwrap();
+        });
+        let mut client = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", port, "root", None)).unwrap();
+        let err = client.query_rows_streaming("SELECT id FROM t", |_| Err(ConnectorError::Protocol("abort mid-stream".into()))).unwrap_err();
+        assert!(err.to_string().contains("abort mid-stream"));
+        assert!(client.is_closed(), "mid-stream on_row error must mark client closed to prevent TCP desync");
+        assert!(client.query("SELECT 1").is_err());
         srv.join().unwrap();
     }
 }

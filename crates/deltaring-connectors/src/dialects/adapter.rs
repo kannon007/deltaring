@@ -243,6 +243,20 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> 
         }
         Ok((self.pinned_scn, self.rowversion_low, self.rowversion_high))
     }
+
+    fn close_snapshot_tx_if_open(&mut self) -> Result<(), ConnectorError> {
+        if self.snapshot_tx_started {
+            self.snapshot_tx_started = false;
+            self.exec.execute_sql("COMMIT TRANSACTION;")?;
+        }
+        Ok(())
+    }
+}
+
+impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> Drop for AdbcDialectSource<D, E> {
+    fn drop(&mut self) {
+        let _ = self.close_snapshot_tx_if_open();
+    }
 }
 
 impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SourceMetadata for AdbcDialectSource<D, E> {
@@ -264,7 +278,10 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitEnumerator for Adbc
                 last_rowversion: None, rowid_range: false,
             },
         };
-        if prev.exhausted { return Ok(None); }
+        if prev.exhausted {
+            self.close_snapshot_tx_if_open()?;
+            return Ok(None);
+        }
         let (scn, rv_low, rv_high) = self.ensure_snapshot_context(prev.snapshot_scn)?;
         let rv_col = self.dialect.rowversion_column_name().map(str::to_string);
         let mk_bounds = |lo: bool, hi: bool, rowid: bool| DialectSplitBounds {
@@ -369,5 +386,63 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitReader for AdbcDial
             }
         }
         Ok(Box::new(qbs.into_iter().map(Ok)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialects::SqlServerDialect;
+    use std::sync::{Arc, Mutex};
+
+    struct MockMsExec(Arc<Mutex<Vec<String>>>);
+    impl AdbcDialectExecutor for MockMsExec {
+        fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { Ok(Vec::new()) }
+        fn inspect_table(&mut self, _: &dyn RdbmsDialect, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(None) }
+        fn query_batches(&mut self, _: &str, _: Option<&RecordBatch>) -> Result<Vec<RecordBatch>, ConnectorError> { Ok(Vec::new()) }
+        fn execute_sql(&mut self, sql: &str) -> Result<(), ConnectorError> {
+            self.0.lock().unwrap().push(sql.to_string());
+            Ok(())
+        }
+        fn bulk_load_stage(&mut self, _: &str, _: &RecordBatch) -> Result<u64, ConnectorError> { Ok(0) }
+        fn begin_tx(&mut self) -> Result<(), ConnectorError> { Ok(()) }
+        fn commit_tx(&mut self) -> Result<(), ConnectorError> { Ok(()) }
+        fn rollback_tx(&mut self) -> Result<(), ConnectorError> { Ok(()) }
+    }
+
+    #[test]
+    fn mssql_snapshot_tx_commits_on_exhausted_and_on_drop() {
+        let spec = TableSpec::new(
+            TableId::new("dbo", "t"),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec!["id".into()],
+        );
+        let cfg = AdbcPortConfig { pipeline_id: 1, table_id: 1, schema_ver: 1, vnode_count: 4, pk_columns: vec!["id".into()] };
+
+        // 1. Commits on exhausted cursor call
+        let log1 = Arc::new(Mutex::new(Vec::new()));
+        let mut src1 = AdbcDialectSource::new(
+            SqlServerDialect::new().with_snapshot_isolation(true),
+            MockMsExec(Arc::clone(&log1)),
+            cfg.clone(),
+        ).unwrap().with_consistent_snapshot(true);
+        let (_, cur) = src1.next_split(&spec, None, 10).unwrap().unwrap();
+        assert!(src1.next_split(&spec, Some(&cur), 10).unwrap().is_none());
+        drop(src1);
+        let s1 = log1.lock().unwrap().clone();
+        assert_eq!(s1.iter().filter(|q| q.contains("COMMIT TRANSACTION")).count(), 1, "expected 1 commit: {s1:?}");
+
+        // 2. Commits on Drop if dropped early before exhausted cursor call
+        let log2 = Arc::new(Mutex::new(Vec::new()));
+        {
+            let mut src2 = AdbcDialectSource::new(
+                SqlServerDialect::new().with_snapshot_isolation(true),
+                MockMsExec(Arc::clone(&log2)),
+                cfg,
+            ).unwrap().with_consistent_snapshot(true);
+            let _ = src2.next_split(&spec, None, 10).unwrap().unwrap();
+        }
+        let s2 = log2.lock().unwrap().clone();
+        assert_eq!(s2.iter().filter(|q| q.contains("COMMIT TRANSACTION")).count(), 1, "Drop must commit snapshot tx: {s2:?}");
     }
 }

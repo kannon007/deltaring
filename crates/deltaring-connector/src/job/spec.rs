@@ -349,12 +349,16 @@ impl JobSpec {
         validate_m2_source(&self.source, self.read_mode.is_streaming())?;
         validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming())?;
         validate_m4_source(&self.source, self.read_mode.is_streaming())?;
-        validate_m5_source(&self.source, self.read_mode.is_streaming())?;
+        validate_m5_source(&self.source, self.read_mode)?;
         match &self.sink {
             SinkConfig::Postgres { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.postgres", true)?,
             SinkConfig::Mysql { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.mysql", true)?,
-            SinkConfig::Starrocks { fe_http_addr, tls, .. } | SinkConfig::Doris { fe_http_addr, tls, .. } => {
+            SinkConfig::Starrocks { fe_http_addr, failover_fe_http_addrs, tls, .. }
+            | SinkConfig::Doris { fe_http_addr, failover_fe_http_addrs, tls, .. } => {
                 validate_opt_tls_http_url(tls.as_ref(), "sink.olap", fe_http_addr)?;
+                for addr in failover_fe_http_addrs.iter().filter(|a| !a.trim().is_empty()) {
+                    validate_opt_tls_http_url(tls.as_ref(), "sink.olap.failover_fe_http_addrs", addr)?;
+                }
             }
             SinkConfig::Kafka { brokers, topic, commit_mode, transactional_id, sasl_mechanism, sasl_username, format, connect_timeout_ms, io_timeout_ms, tls, .. } => {
                 validate_kafka_sink(brokers, topic, *commit_mode, transactional_id.as_deref(), *sasl_mechanism, sasl_username.as_deref(), format, *connect_timeout_ms, *io_timeout_ms)?;
@@ -403,5 +407,18 @@ mod tests {
         assert!(!f_excl.matches(&tid));
         let f_ns_miss = TablesFilter { namespaces: Some(vec!["dst".into()]), include: vec!["*".into()], exclude: vec![] };
         assert!(!f_ns_miss.matches(&tid));
+    }
+
+    #[test]
+    fn olap_failover_fe_http_addrs_enforces_tls_policy() {
+        let y = concat!(
+            "version: 1\nname: olap_failover_tls\nread_mode: full_snapshot\nwrite_mode: append\n",
+            "source:\n  kind: bigquery\n  project_id: p\n  dataset: d\n  table: t\n  auth_mode: gce_metadata\n",
+            "sink:\n  kind: starrocks\n  fe_http_addr: \"https://fe1.internal:8030\"\n",
+            "  failover_fe_http_addrs: [\"http://fe2.internal:8030\"]\n",
+            "  database: analytics\n  user: root\n  tls:\n    mode: verify_full\n",
+            "state:\n  checkpoint_dir: /tmp/ckpt_olap_tls\n"
+        );
+        assert!(crate::job::parse_job_yaml_expanded(y).is_err(), "plaintext failover FE must fail under verify_full");
     }
 }

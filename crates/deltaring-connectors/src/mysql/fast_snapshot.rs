@@ -109,6 +109,18 @@ pub fn plan_mysql_numeric_pk_ranges<E: MysqlSqlExecutor + ?Sized>(
     target_rows_per_range: usize,
     max_ranges: usize,
 ) -> Result<Option<Vec<MysqlPkRangeBounds>>, ConnectorError> {
+    Ok(plan_mysql_numeric_pk_ranges_with_max(exec, db, tbl, pk_col, target_rows_per_range, max_ranges)?
+        .map(|(ranges, _)| ranges))
+}
+
+pub(crate) fn plan_mysql_numeric_pk_ranges_with_max<E: MysqlSqlExecutor + ?Sized>(
+    exec: &mut E,
+    db: &str,
+    tbl: &str,
+    pk_col: &str,
+    target_rows_per_range: usize,
+    max_ranges: usize,
+) -> Result<Option<(Vec<MysqlPkRangeBounds>, String)>, ConnectorError> {
     let qdb = quote_mysql_ident(db).map_err(|e| ConnectorError::Transport(e.to_string()))?;
     let qtbl = quote_mysql_ident(tbl).map_err(|e| ConnectorError::Transport(e.to_string()))?;
     let qpk = quote_mysql_ident(pk_col).map_err(|e| ConnectorError::Transport(e.to_string()))?;
@@ -138,7 +150,7 @@ pub fn plan_mysql_numeric_pk_ranges<E: MysqlSqlExecutor + ?Sized>(
         .unwrap_or(cap)
         .clamp(1, cap);
 
-    Ok(Some(build_numeric_pk_ranges_mysql(min_val, max_val, desired)))
+    Ok(Some((build_numeric_pk_ranges_mysql(min_val, max_val, desired), max_val.to_string())))
 }
 
 fn estimate_table_rows<E: MysqlSqlExecutor + ?Sized>(

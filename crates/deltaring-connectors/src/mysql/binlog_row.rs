@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BinaryViewBuilder, BooleanBuilder, Decimal128Builder, PrimitiveBuilder, StringViewBuilder,
+    BinaryViewBuilder, BooleanBuilder, Decimal128Builder, StringViewBuilder,
 };
 use arrow_array::types::{
-    ArrowPrimitiveType, Date32Type, Int16Type, Int32Type, Int64Type, Int8Type,
-    Time64MicrosecondType, TimestampMicrosecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
+    Date32Type, Int16Type, Int32Type, Int64Type, Int8Type, Time64MicrosecondType,
+    TimestampMicrosecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_buffer::ScalarBuffer;
@@ -16,9 +16,10 @@ use deltaring_connector::{ChangelogBatch, RowKind};
 use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
 use super::binlog_cell::{
-    append_null_or_default, build_float32_col, build_float64_col, build_int_col,
-    decode_row_v2_cell_native, BinlogCellValue,
+    build_float32_col, build_float64_col, build_int_col, decode_row_v2_cell_native,
+    BinlogCellValue,
 };
+use super::decimal_bin::{build_mapped_col, decode_col_metadata, rescale_decimal128};
 use super::source::DiscoveredMysqlTable;
 use super::types::{
     parse_enum_or_set_variants, parse_mysql_date, parse_mysql_decimal128, parse_mysql_time_us,
@@ -98,68 +99,18 @@ pub(crate) fn parse_table_map_body(body: &[u8]) -> Result<MysqlTableMapEntry, My
     if off + tbl_len + 1 > body.len() { return Err(MysqlError::Protocol("truncated TABLE_MAP table".into())); }
     let table = String::from_utf8_lossy(&body[off..off + tbl_len]).into_owned();
     off += tbl_len + 1;
-    let ncols = read_lenenc_int(body, &mut off)?.unwrap_or(0) as usize;
-    if off + ncols > body.len() { return Err(MysqlError::Protocol("truncated TABLE_MAP col_types".into())); }
-    let col_types = body[off..off + ncols].to_vec();
-    off += ncols;
-    let meta_len = read_lenenc_int(body, &mut off)?.unwrap_or(0) as usize;
-    if off + meta_len > body.len() { return Err(MysqlError::Protocol("truncated TABLE_MAP meta".into())); }
-    let col_meta = decode_col_metadata(&col_types, &body[off..off + meta_len]);
+    let ncols = usize::try_from(read_lenenc_int(body, &mut off)?.unwrap_or(0))
+        .map_err(|_| MysqlError::Protocol("TABLE_MAP ncols overflow".into()))?;
+    let col_end = off.checked_add(ncols).filter(|&e| e <= body.len())
+        .ok_or_else(|| MysqlError::Protocol("truncated TABLE_MAP col_types".into()))?;
+    let col_types = body[off..col_end].to_vec();
+    off = col_end;
+    let meta_len = usize::try_from(read_lenenc_int(body, &mut off)?.unwrap_or(0))
+        .map_err(|_| MysqlError::Protocol("TABLE_MAP meta_len overflow".into()))?;
+    let meta_end = off.checked_add(meta_len).filter(|&e| e <= body.len())
+        .ok_or_else(|| MysqlError::Protocol("truncated TABLE_MAP meta".into()))?;
+    let col_meta = decode_col_metadata(&col_types, &body[off..meta_end]);
     Ok(MysqlTableMapEntry { table_id, database, table, col_types, col_meta })
-}
-
-fn decode_col_metadata(col_types: &[u8], meta: &[u8]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(col_types.len());
-    let mut m = 0usize;
-    for &ct in col_types {
-        let val = match ct {
-            4 | 5 | 17 | 18 | 19 | 245 | 252 | 255 => {
-                let v = meta.get(m).copied().unwrap_or(0);
-                m += 1;
-                u16::from(v)
-            }
-            15 | 16 | 253 => {
-                let lo = meta.get(m).copied().unwrap_or(0);
-                let hi = meta.get(m + 1).copied().unwrap_or(0);
-                m += 2;
-                u16::from_le_bytes([lo, hi])
-            }
-            246 | 254 => {
-                let b0 = meta.get(m).copied().unwrap_or(0);
-                let b1 = meta.get(m + 1).copied().unwrap_or(0);
-                m += 2;
-                u16::from_be_bytes([b0, b1])
-            }
-            _ => 0,
-        };
-        out.push(val);
-    }
-    out
-}
-
-fn build_mapped_str_col<T>(
-    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool,
-    dlq: &mut LazyDlqBuilder, map_fn: impl Fn(&str) -> Option<T::Native>,
-) -> PrimitiveBuilder<T>
-where
-    T: ArrowPrimitiveType,
-    T::Native: Default,
-{
-    let mut b = PrimitiveBuilder::<T>::with_capacity(n);
-    for r in 0..n {
-        let cell = if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null };
-        if matches!(cell, BinlogCellValue::Null) {
-            if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); }
-            append_null_or_default(&mut b, nl);
-            continue;
-        }
-        let parsed = cell.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(&map_fn);
-        match parsed {
-            Some(v) => b.append_value(v),
-            None => { dlq.mark_dirty(r, DlqErrorCode::ParseError); append_null_or_default(&mut b, nl); }
-        }
-    }
-    b
 }
 
 fn build_native_binlog_batch(
@@ -215,8 +166,10 @@ fn build_native_binlog_batch(
                         continue;
                     }
                     let parsed = match cell {
-                        BinlogCellValue::Int64(v) => parse_mysql_decimal128(&v.to_string(), *p, *s),
-                        BinlogCellValue::UInt64(v) => parse_mysql_decimal128(&v.to_string(), *p, *s),
+                        BinlogCellValue::Decimal128 { val, scale } => rescale_decimal128(*val, *scale, *p, *s),
+                        BinlogCellValue::Int64(v) => rescale_decimal128(i128::from(*v), 0, *p, *s),
+                        BinlogCellValue::UInt64(v) => rescale_decimal128(i128::from(*v), 0, *p, *s),
+                        BinlogCellValue::InvalidTemporal => None,
                         c => c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|st| parse_mysql_decimal128(st, *p, *s)),
                     };
                     match parsed {
@@ -226,10 +179,22 @@ fn build_native_binlog_batch(
                 }
                 Arc::new(b.finish().with_precision_and_scale(*p, *s).map_err(|e| MysqlError::Protocol(e.to_string()))?)
             }
-            D::Date32 => Arc::new(build_mapped_str_col::<Date32Type>(cells, n, ncols, c_idx, nl, &mut dlq, parse_mysql_date).finish()),
-            D::Time64(TimeUnit::Microsecond) => Arc::new(build_mapped_str_col::<Time64MicrosecondType>(cells, n, ncols, c_idx, nl, &mut dlq, parse_mysql_time_us).finish()),
+            D::Date32 => Arc::new(build_mapped_col::<Date32Type>(
+                cells, n, ncols, c_idx, nl, &mut dlq,
+                |c| match c { BinlogCellValue::Date32(d) => Some(Some(*d)), BinlogCellValue::InvalidTemporal => Some(None), _ => None },
+                parse_mysql_date,
+            ).finish()),
+            D::Time64(TimeUnit::Microsecond) => Arc::new(build_mapped_col::<Time64MicrosecondType>(
+                cells, n, ncols, c_idx, nl, &mut dlq,
+                |c| match c { BinlogCellValue::Time64Us(u) => Some(Some(*u)), BinlogCellValue::InvalidTemporal => Some(None), _ => None },
+                parse_mysql_time_us,
+            ).finish()),
             D::Timestamp(TimeUnit::Microsecond, tz) => {
-                let arr = build_mapped_str_col::<TimestampMicrosecondType>(cells, n, ncols, c_idx, nl, &mut dlq, parse_mysql_timestamp_us).finish();
+                let arr = build_mapped_col::<TimestampMicrosecondType>(
+                    cells, n, ncols, c_idx, nl, &mut dlq,
+                    |c| match c { BinlogCellValue::TimestampUs(u) => Some(Some(*u)), BinlogCellValue::InvalidTemporal => Some(None), _ => None },
+                    parse_mysql_timestamp_us,
+                ).finish();
                 if let Some(t) = tz { Arc::new(arr.with_timezone(Arc::clone(t))) } else { Arc::new(arr) }
             }
             D::Binary | D::LargeBinary | D::BinaryView => {
@@ -243,6 +208,7 @@ fn build_native_binlog_batch(
                         BinlogCellValue::UInt64(v) => b.append_value(v.to_string().as_bytes()),
                         BinlogCellValue::Float32(v) => b.append_value(v.to_string().as_bytes()),
                         BinlogCellValue::Float64(v) => b.append_value(v.to_string().as_bytes()),
+                        _ => { dlq.mark_dirty(r, DlqErrorCode::ParseError); if nl { b.append_null(); } else { b.append_value([]); } }
                     }
                 }
                 Arc::new(b.finish())
@@ -290,24 +256,32 @@ pub(crate) fn decode_rows_event_v2<'a>(
         return Err(MysqlError::Protocol("invalid ROWS_EVENT_V2 extra_data_len".into()));
     }
     let mut off = 8 + extra_len;
-    let ncols = read_lenenc_int(body, &mut off)?.unwrap_or(0) as usize;
+    let ncols = usize::try_from(read_lenenc_int(body, &mut off)?.unwrap_or(0))
+        .map_err(|_| MysqlError::Protocol("ROWS_EVENT_V2 ncols overflow".into()))?;
+    if ncols == 0 { return Err(MysqlError::Protocol("ROWS_EVENT_V2 ncols == 0".into())); }
     let bm_len = ncols.div_ceil(8);
-    if off + bm_len > body.len() { return Err(MysqlError::Protocol("truncated present_bitmap1".into())); }
-    let bm1 = &body[off..off + bm_len];
-    off += bm_len;
+    let bm1_end = off.checked_add(bm_len).filter(|&e| e <= body.len())
+        .ok_or_else(|| MysqlError::Protocol("truncated present_bitmap1".into()))?;
+    let bm1 = &body[off..bm1_end];
+    off = bm1_end;
     let bm2 = if event_type == 31 {
-        if off + bm_len > body.len() { return Err(MysqlError::Protocol("truncated present_bitmap2".into())); }
-        let s = &body[off..off + bm_len];
-        off += bm_len;
+        let bm2_end = off.checked_add(bm_len).filter(|&e| e <= body.len())
+            .ok_or_else(|| MysqlError::Protocol("truncated present_bitmap2".into()))?;
+        let s = &body[off..bm2_end];
+        off = bm2_end;
         s
     } else { bm1 };
 
     let read_image = |buf: &'a [u8], off: &mut usize, present: &[u8], out: &mut Vec<BinlogCellValue<'a>>| -> Result<(), MysqlError> {
         let present_cnt = (0..ncols).filter(|&i| (present[i / 8] & (1 << (i % 8))) != 0).count();
+        if present_cnt == 0 {
+            return Err(MysqlError::Protocol("ROWS_EVENT_V2 present_bitmap has 0 bits set".into()));
+        }
         let null_len = present_cnt.div_ceil(8);
-        if *off + null_len > buf.len() { return Err(MysqlError::Protocol("truncated row null_bitmap".into())); }
-        let null_bm = &buf[*off..*off + null_len];
-        *off += null_len;
+        let null_end = off.checked_add(null_len).filter(|&e| e <= buf.len())
+            .ok_or_else(|| MysqlError::Protocol("truncated row null_bitmap".into()))?;
+        let null_bm = &buf[*off..null_end];
+        *off = null_end;
         let mut p_idx = 0usize;
         for col_i in 0..ncols {
             if (present[col_i / 8] & (1 << (col_i % 8))) == 0 {
@@ -334,6 +308,7 @@ pub(crate) fn decode_rows_event_v2<'a>(
     let mut weights = Vec::new();
     let mut kinds = Vec::new();
     while off < body.len() {
+        let start_off = off;
         match event_type {
             30 => {
                 read_image(body, &mut off, bm1, &mut cells)?;
@@ -364,6 +339,9 @@ pub(crate) fn decode_rows_event_v2<'a>(
                 kinds.push(RowKind::Delete as u8);
             }
             _ => return Err(MysqlError::Protocol(format!("unexpected rows event {event_type}"))),
+        }
+        if off <= start_off {
+            return Err(MysqlError::Protocol("ROWS_EVENT_V2 made zero forward progress".into()));
         }
     }
     let schema_cols = reg.schema.fields().len();
@@ -615,5 +593,21 @@ mod tests {
         for c in 0..3 {
             assert_eq!(upd.batch.payload.column(c).to_data(), leg_upd.payload.column(c).to_data());
         }
+    }
+
+    #[test]
+    fn rows_event_rejects_zero_ncols_and_zero_bit_present_bitmap_without_oom() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let tmap = MysqlTableMapEntry {
+            table_id: 1, database: "db".into(), table: "t".into(),
+            col_types: vec![8], col_meta: vec![0],
+        };
+        let reg = RegisteredMysqlTable::from_schema(schema);
+        // ncols = 0 with trailing byte -> must return Err, never infinite loop!
+        let bad_zero_cols = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0xFF];
+        assert!(decode_rows_event_v2(30, &bad_zero_cols, &tmap, &reg, 1).is_err());
+        // ncols = 1, present_bitmap = 0x00, trailing byte -> must return Err, never infinite loop!
+        let bad_zero_bm = [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0x00, 0xFF];
+        assert!(decode_rows_event_v2(30, &bad_zero_bm, &tmap, &reg, 1).is_err());
     }
 }

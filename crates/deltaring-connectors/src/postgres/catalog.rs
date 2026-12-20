@@ -85,7 +85,7 @@ fn build_table_filter_clause_opts(
     fold_partitioned_tables: bool,
     caps: &PgServerCapabilities,
 ) -> Result<Option<String>, PgWalError> {
-    let kind_pred = if fold_partitioned_tables && caps.supports_pg12_catalog() {
+    let kind_pred = if fold_partitioned_tables && caps.supports_relispartition {
         "((c.relkind = 'r' AND NOT c.relispartition) OR (c.relkind = 'p' AND NOT c.relispartition))"
     } else {
         "c.relkind = 'r'"
@@ -163,7 +163,7 @@ pub fn discover_database_tables_with_options(
         tables.push((oid, ns, name, relkind, replica_identity));
     }
 
-    let gen_pred = if caps.supports_pg12_catalog() { " AND a.attgenerated = ''" } else { "" };
+    let gen_pred = if caps.supports_attgenerated { " AND a.attgenerated = ''" } else { "" };
     let col_res = client.query_rows(&format!(
         "SELECT c.oid, a.attname, a.atttypid, a.atttypmod FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -235,7 +235,7 @@ pub fn discover_single_pg_table(
     let replica_identity = first.get(2).and_then(Option::as_deref).and_then(|b| b.first().copied()).unwrap_or(b'd');
 
     let caps = client.capabilities().clone();
-    let gen_pred = if caps.supports_pg12_catalog() { " AND a.attgenerated = ''" } else { "" };
+    let gen_pred = if caps.supports_attgenerated { " AND a.attgenerated = ''" } else { "" };
     let col_res = client.query_rows(&format!(
         "SELECT a.attname, a.atttypid, a.atttypmod, a.attnotnull FROM pg_catalog.pg_attribute a \
          WHERE a.attrelid = {rel_oid} AND a.attnum > 0 AND NOT a.attisdropped{gen_pred} ORDER BY a.attnum"
@@ -295,6 +295,23 @@ pub fn fetch_table_deltaring_batches_offline(
     epoch_id: u64,
     watermark_ts: i64,
 ) -> Result<Vec<DeltaBatch>, PgWalError> {
+    fetch_table_deltaring_batches_offline_with_tx(
+        client, table, where_clause, chunk_rows, pipeline_id, table_id, epoch_id, watermark_ts, false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fetch_table_deltaring_batches_offline_with_tx(
+    client: &mut PgQueryClient,
+    table: &DiscoveredPgTable,
+    where_clause: Option<&str>,
+    chunk_rows: usize,
+    pipeline_id: u32,
+    table_id: u32,
+    epoch_id: u64,
+    watermark_ts: i64,
+    in_open_tx: bool,
+) -> Result<Vec<DeltaBatch>, PgWalError> {
     if chunk_rows == 0 { return Err(PgWalError::Protocol("chunk_rows must be > 0".into())); }
     if table.columns.is_empty() { return Ok(Vec::new()); }
     let schema = table.to_arrow_schema();
@@ -314,7 +331,9 @@ pub fn fetch_table_deltaring_batches_offline(
         quote_pg_ident(&table.namespace), quote_pg_ident(&table.name),
     );
 
-    client.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?;
+    if !in_open_tx {
+        client.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?;
+    }
     let fetch_res = (|| -> Result<Vec<DeltaBatch>, PgWalError> {
         let mut out = Vec::new();
         let mut offset = 0usize;
@@ -337,6 +356,9 @@ pub fn fetch_table_deltaring_batches_offline(
         Ok(out)
     })();
 
+    if in_open_tx {
+        return fetch_res;
+    }
     match fetch_res {
         Ok(batches) => {
             if let Err(e) = client.execute("COMMIT;") {
@@ -406,6 +428,9 @@ mod tests {
         let mut sbody = vec![0u8; slen - 4];
         s.read_exact(&mut sbody).unwrap();
         write_frame(s, b'R', &0i32.to_be_bytes());
+        write_frame(s, b'Z', b"I");
+        let _ = read_query(s);
+        write_frame(s, b'C', b"SET\0");
         write_frame(s, b'Z', b"I");
     }
 

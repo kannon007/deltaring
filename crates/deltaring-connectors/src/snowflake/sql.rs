@@ -1,19 +1,26 @@
-//! Snowflake SQL Quoting, Bidirectional Type Mapping, DDL, DML/COPY Builders & REST Row Decoder
-//! (`snowflake::sql`).
+//! Snowflake SQL Quoting, Bidirectional Type Mapping, DDL & DML/COPY Builders (`snowflake::sql`).
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::{Array, Float32Array, Float64Array, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, Float32Array, Float64Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{
     extract_logical_type, with_logical_type, ColumnEvolution, ConnectorError, LogicalType,
 };
-use deltaring_core::{civil_from_days, DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
-use crate::formats::columnar::{write_arrow_cell_text, ColumnBuilder};
+use crate::formats::columnar::write_arrow_cell_text;
+
+pub use crate::snowflake::decode::{
+    decode_sf_rows_to_delta_batch, format_watermark_sql_literal, parse_snowflake_timestamp,
+    try_format_watermark_sql_literal,
+};
+
+/// Internal staging column storing DBSP Z-set operation (`0=upsert, 1=delete`).
+pub const SF_STAGING_OP_COLUMN: &str = "_dr_op";
+/// Internal staging column storing monotonic per-epoch row order for `QUALIFY ROW_NUMBER()` dedup.
+pub const SF_STAGING_SEQ_COLUMN: &str = "_dr_seq";
 
 /// Safely double-quotes a Snowflake SQL identifier (`"` escaped as `""`).
 pub fn quote_snowflake_ident(ident: &str) -> String {
@@ -41,6 +48,59 @@ pub fn escape_sql_string(s: &str) -> String {
 /// Sanitizes a label into a safe ASCII `[A-Za-z0-9_-]` Snowflake/S3 token.
 pub fn sanitize_stage_token(raw: &str) -> String {
     raw.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect()
+}
+
+fn is_plain_sf_ident(seg: &str) -> bool {
+    !seg.is_empty()
+        && (seg.as_bytes()[0].is_ascii_alphabetic() || seg.as_bytes()[0] == b'_')
+        && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+}
+
+fn is_valid_stage_subpath(pfx: &str) -> bool {
+    !pfx.is_empty()
+        && !pfx.split('/').any(|s| s.is_empty() || s == "." || s == "..")
+        && pfx.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/'))
+}
+
+/// Strictly validates a Snowflake `@[db.schema.]stage[/prefix]` reference and returns the
+/// canonical `@...` SQL token (prevents SQL injection in `COPY INTO` and `LIST @stage`).
+pub fn validate_stage_location(external_stage: &str, stage_prefix: &str) -> Result<String, ConnectorError> {
+    let raw = external_stage.trim().trim_start_matches('@').trim_end_matches('/');
+    if raw.is_empty() || raw.contains('\r') || raw.contains('\n') || raw.contains('\0') {
+        return Err(ConnectorError::InvalidInput("Snowflake external_stage must be non-empty".into()));
+    }
+    let (stage_part, inline_pfx) = match raw.split_once('/') {
+        Some((s, p)) => (s, Some(p.trim_matches('/'))),
+        None => (raw, None),
+    };
+    let segs: Vec<&str> = stage_part.split('.').collect();
+    if segs.is_empty() || segs.len() > 3 || !segs.iter().all(|s| is_plain_sf_ident(s)) {
+        return Err(ConnectorError::InvalidInput(
+            "Snowflake external_stage contains invalid identifier characters".into(),
+        ));
+    }
+    let mut loc = format!("@{}", segs.join("."));
+    if let Some(ip) = inline_pfx.filter(|s| !s.is_empty()) {
+        if !is_valid_stage_subpath(ip) {
+            return Err(ConnectorError::InvalidInput("Snowflake external_stage contains invalid prefix".into()));
+        }
+        loc.push('/');
+        loc.push_str(ip);
+    }
+    let extra = stage_prefix.trim().trim_matches('/');
+    if !extra.is_empty() {
+        if !is_valid_stage_subpath(extra) {
+            return Err(ConnectorError::InvalidInput("Snowflake stage_prefix contains invalid path characters".into()));
+        }
+        loc.push('/');
+        loc.push_str(extra);
+    }
+    Ok(loc)
+}
+
+/// Validates `external_stage` and renders `LIST @<stage>` safely for live doctor checks.
+pub fn render_list_stage_sql(external_stage: &str) -> Result<String, ConnectorError> {
+    Ok(format!("LIST {}", validate_stage_location(external_stage, "")?))
 }
 
 pub fn is_variant_field(field: &Field) -> bool {
@@ -110,10 +170,10 @@ pub fn snowflake_type_to_arrow_field(
     }
 }
 
-/// Builds an `INFORMATION_SCHEMA.COLUMNS` reflection query for online DDL & schema discovery.
+/// Builds an `INFORMATION_SCHEMA.COLUMNS` reflection query for online DDL & canonical case discovery.
 pub fn build_inspect_columns_sql(db: &str, schema: &str, table: &str) -> String {
     format!(
-        "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, NUMERIC_PRECISION, NUMERIC_SCALE \
+        "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, NUMERIC_PRECISION, NUMERIC_SCALE, TABLE_SCHEMA, TABLE_NAME \
          FROM {}.INFORMATION_SCHEMA.COLUMNS \
          WHERE UPPER(TABLE_SCHEMA) = UPPER('{}') AND UPPER(TABLE_NAME) = UPPER('{}') \
          ORDER BY ORDINAL_POSITION",
@@ -132,6 +192,14 @@ pub fn parse_info_schema_columns(rows: &[Vec<Option<String>>]) -> Option<SchemaR
         Some(snowflake_type_to_arrow_field(name, dt, prec, scale, nullable))
     }).collect();
     (!fields.is_empty()).then(|| Arc::new(Schema::new(fields)))
+}
+
+/// Extracts optional canonical `(TABLE_SCHEMA, TABLE_NAME)` returned by [`build_inspect_columns_sql`].
+pub(crate) fn parse_info_schema_table_names(rows: &[Vec<Option<String>>]) -> Option<(String, String)> {
+    let first = rows.first()?;
+    let sch = first.get(5).and_then(|c| c.as_deref()).filter(|s| !s.is_empty())?;
+    let tbl = first.get(6).and_then(|c| c.as_deref()).filter(|s| !s.is_empty())?;
+    Some((sch.to_string(), tbl.to_string()))
 }
 
 /// Renders `CREATE [TRANSIENT] TABLE IF NOT EXISTS` DDL for Snowflake.
@@ -179,7 +247,7 @@ pub fn format_arrow_sql_literal(arr: &dyn Array, row: usize, field: &Field, wrap
         | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
         | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => txt,
         DataType::Date32 | DataType::Date64 => format!("DATE '{}'", escape_sql_string(&txt)),
-        DataType::Time64(TimeUnit::Microsecond) => format!("TIME '{}'", escape_sql_string(&txt)),
+        DataType::Time32(_) | DataType::Time64(_) => format!("TIME '{}'", escape_sql_string(&txt)),
         DataType::Timestamp(_, tz) => format!("{}('{}')", if tz.is_some() { "TO_TIMESTAMP_TZ" } else { "TO_TIMESTAMP_NTZ" }, escape_sql_string(&txt)),
         DataType::Binary | DataType::LargeBinary | DataType::BinaryView => format!("TO_BINARY('{}', 'HEX')", txt.strip_prefix("0x").unwrap_or(&txt)),
         _ if wrap_variant && is_variant_field(field) => format!("PARSE_JSON('{}')", escape_sql_string(&txt)),
@@ -211,26 +279,41 @@ pub fn render_direct_merge_sql(
         let q = quote_snowflake_ident(f.name());
         if is_variant_field(f) { format!("PARSE_JSON(${}) AS {q}", i + 1) } else { format!("${} AS {q}", i + 1) }
     }).collect();
-    sel.push(format!("${} AS \"_dr_op\"", fields.len() + 1));
+    sel.push(format!("${} AS \"{SF_STAGING_OP_COLUMN}\"", fields.len() + 1));
     let vals = rows_sql.iter().map(|(c, op)| format!("({}, {op})", c.join(", "))).collect::<Vec<_>>().join(", ");
     render_merge_body(&fq, &format!("(SELECT {} FROM VALUES {vals})", sel.join(", ")), fields, pk_columns)
 }
 
-/// Renders an atomic `MERGE INTO` from a transient staging table containing `_dr_op` (`0=upsert, 1=delete`).
+/// Renders an atomic, deduplicating `MERGE INTO` from a transient staging table containing `_dr_op`
+/// (`0=upsert, 1=delete`) and monotonic `_dr_seq`, using `QUALIFY ROW_NUMBER()` and `EQUAL_NULL`.
 pub fn render_stage_merge_sql(
     db: &str, schema: &str, target_table: &str, stg_table: &str, fields: &[Arc<Field>], pk_columns: &[String],
 ) -> String {
-    render_merge_body(&qualify_table(db, schema, target_table), &qualify_table(db, schema, stg_table), fields, pk_columns)
+    let fq_stg = qualify_table(db, schema, stg_table);
+    let part_pks = pk_columns.iter().map(|pk| quote_snowflake_ident(pk)).collect::<Vec<_>>().join(", ");
+    let dedup_src = format!(
+        "(SELECT * FROM {fq_stg} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_pks} ORDER BY \"{SF_STAGING_SEQ_COLUMN}\" DESC) = 1)"
+    );
+    render_merge_body(&qualify_table(db, schema, target_table), &dedup_src, fields, pk_columns)
 }
 
 fn render_merge_body(fq_target: &str, using_src: &str, fields: &[Arc<Field>], pk_columns: &[String]) -> String {
-    let on = pk_columns.iter().map(|pk| { let q = quote_snowflake_ident(pk); format!("t.{q} = s.{q}") }).collect::<Vec<_>>().join(" AND ");
-    let non_pks: Vec<String> = fields.iter().filter(|f| !pk_columns.iter().any(|pk| pk.eq_ignore_ascii_case(f.name())))
-        .map(|f| { let q = quote_snowflake_ident(f.name()); format!("t.{q} = s.{q}") }).collect();
+    let on = pk_columns.iter().map(|pk| {
+        let q = quote_snowflake_ident(pk);
+        format!("EQUAL_NULL(t.{q}, s.{q})")
+    }).collect::<Vec<_>>().join(" AND ");
+    let non_pks: Vec<String> = fields.iter()
+        .filter(|f| !pk_columns.iter().any(|pk| pk.eq_ignore_ascii_case(f.name())))
+        .map(|f| { let q = quote_snowflake_ident(f.name()); format!("t.{q} = s.{q}") })
+        .collect();
     let ins_cols = fields.iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
     let ins_vals = fields.iter().map(|f| format!("s.{}", quote_snowflake_ident(f.name()))).collect::<Vec<_>>().join(", ");
-    let upd = if non_pks.is_empty() { String::new() } else { format!(" WHEN MATCHED AND s.\"_dr_op\" = 0 THEN UPDATE SET {}", non_pks.join(", ")) };
-    format!("MERGE INTO {fq_target} AS t USING {using_src} AS s ON {on} WHEN MATCHED AND s.\"_dr_op\" = 1 THEN DELETE{upd} WHEN NOT MATCHED AND s.\"_dr_op\" = 0 THEN INSERT ({ins_cols}) VALUES ({ins_vals})")
+    let upd = if non_pks.is_empty() { String::new() } else { format!(" WHEN MATCHED AND s.\"{SF_STAGING_OP_COLUMN}\" = 0 THEN UPDATE SET {}", non_pks.join(", ")) };
+    format!(
+        "MERGE INTO {fq_target} AS t USING {using_src} AS s ON {on} \
+         WHEN MATCHED AND s.\"{SF_STAGING_OP_COLUMN}\" = 1 THEN DELETE{upd} \
+         WHEN NOT MATCHED AND s.\"{SF_STAGING_OP_COLUMN}\" = 0 THEN INSERT ({ins_cols}) VALUES ({ins_vals})"
+    )
 }
 
 /// Renders a batched `DELETE FROM` by primary key tuple(s) for `direct_sql` delete-only chunks.
@@ -246,128 +329,28 @@ pub fn render_delete_by_key_sql(db: &str, schema: &str, table: &str, pk_columns:
     }
 }
 
-/// Renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix` SQL.
+/// Validates stage/prefix and renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix` SQL.
+pub fn try_render_copy_into_parquet_sql(
+    db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str,
+) -> Result<String, ConnectorError> {
+    let loc = validate_stage_location(external_stage, stage_prefix)?;
+    Ok(format!(
+        "COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
+        qualify_table(db, schema, table)
+    ))
+}
+
+/// Renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix` SQL (quotes/sanitizes unsafe input
+/// defensively when called directly without prior validation).
 pub fn render_copy_into_parquet_sql(db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str) -> String {
-    let (stg, pfx) = (external_stage.trim().trim_start_matches('@').trim_end_matches('/'), stage_prefix.trim().trim_matches('/'));
-    let loc = if pfx.is_empty() { format!("@{stg}") } else { format!("@{stg}/{pfx}") };
+    if let Ok(sql) = try_render_copy_into_parquet_sql(db, schema, table, external_stage, stage_prefix) {
+        return sql;
+    }
+    let stg = quote_snowflake_ident(external_stage.trim().trim_start_matches('@'));
+    let pfx: Vec<String> = stage_prefix.trim().trim_matches('/').split('/')
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .map(sanitize_stage_token)
+        .collect();
+    let loc = if pfx.is_empty() { format!("@{stg}") } else { format!("@{stg}/{}", pfx.join("/")) };
     format!("COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE", qualify_table(db, schema, table))
-}
-
-/// Formats a Snowflake watermark cursor value for `WHERE "wm" > ...` according to its Arrow type.
-pub fn format_watermark_sql_literal(raw: &str, dt: &DataType) -> String {
-    let s = raw.trim();
-    match dt {
-        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-        | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-        | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => s.to_string(),
-        DataType::Date32 | DataType::Date64 => match s.parse::<i64>() {
-            Ok(days) => { let (y, m, d) = civil_from_days(days); format!("DATE '{y:04}-{m:02}-{d:02}'") }
-            Err(_) => format!("DATE '{}'", escape_sql_string(s)),
-        },
-        DataType::Timestamp(_, tz) => {
-            let iso = parse_snowflake_timestamp(s, TimeUnit::Microsecond).map(|us| format_timestamp_us_iso(us, tz.is_some())).unwrap_or_else(|| s.to_string());
-            format!("{}('{}')", if tz.is_some() { "TO_TIMESTAMP_TZ" } else { "TO_TIMESTAMP_NTZ" }, escape_sql_string(&iso))
-        }
-        _ => format!("'{}'", escape_sql_string(s)),
-    }
-}
-
-fn parse_sec_frac_nanos(raw: &str) -> Option<(bool, i128, i128)> {
-    let (neg, body) = match raw.as_bytes().first()? { b'-' => (true, &raw[1..]), b'+' => (false, &raw[1..]), _ => (false, raw) };
-    let (sec_str, frac_str) = match body.split_once('.') { Some((a, b)) => (a, Some(b)), None => (body, None) };
-    if sec_str.is_empty() || !sec_str.bytes().all(|b| b.is_ascii_digit()) { return None; }
-    let secs = sec_str.parse::<i128>().ok()?;
-    let mut nanos = 0i128;
-    if let Some(f) = frac_str {
-        if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        let mut scale = 100_000_000i128;
-        for b in f.bytes().take(9) { nanos += i128::from(b - b'0') * scale; scale /= 10; }
-    }
-    Some((neg, secs, nanos))
-}
-
-/// Parses Snowflake SQL REST v2 epoch-seconds timestamps (`"1704067200.123456000"` or
-/// `"1704067200.123456000 1440"`) using exact integer arithmetic.
-pub fn parse_snowflake_timestamp(raw: &str, unit: TimeUnit) -> Option<i64> {
-    let s = raw.trim();
-    if s.is_empty() || s.contains(['T', 't']) || s.get(4..5) == Some("-") { return None; }
-    let (epoch_part, tz_part) = match s.split_once(' ') { Some((a, b)) => (a, Some(b.trim())), None => (s, None) };
-    if let Some(tz) = tz_part { tz.parse::<i32>().ok()?; }
-    let (neg, secs, nanos) = parse_sec_frac_nanos(epoch_part)?;
-    let signed_ns = { let m = secs.checked_mul(1_000_000_000)?.checked_add(nanos)?; if neg { -m } else { m } };
-    let scaled = match unit {
-        TimeUnit::Second => if neg { -secs } else { secs },
-        TimeUnit::Millisecond => signed_ns / 1_000_000,
-        TimeUnit::Microsecond => signed_ns / 1_000,
-        TimeUnit::Nanosecond => signed_ns,
-    };
-    i64::try_from(scaled).ok()
-}
-
-fn format_timestamp_us_iso(us: i64, has_tz: bool) -> String {
-    let (secs, rem_us) = (us.div_euclid(1_000_000), us.rem_euclid(1_000_000) as u32);
-    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
-    let rem = secs.rem_euclid(86_400) as u32;
-    let mut out = String::with_capacity(32);
-    let _ = write!(&mut out, "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}", rem / 3600, (rem % 3600) / 60, rem % 60);
-    if rem_us > 0 { let _ = write!(&mut out, ".{rem_us:06}"); }
-    if has_tz { out.push('Z'); }
-    out
-}
-
-/// Decodes Snowflake SQL REST API v2 `data: [[Option<String>]]` directly into a typed [`DeltaBatch`]
-/// with strict per-row `1-bit dlq_mask` error isolation (never batch-killing on malformed cells).
-pub fn decode_sf_rows_to_delta_batch(
-    rows: &[Vec<Option<String>>], schema: &SchemaRef, pipeline_id: u32, epoch_id: u64, seq: u32,
-) -> Result<DeltaBatch, ConnectorError> {
-    let ncols = schema.fields().len();
-    let mut builders: Vec<ColumnBuilder> = schema.fields().iter().map(|f| ColumnBuilder::new(f.data_type(), rows.len())).collect::<Result<_, _>>()?;
-    let mut dlq = LazyDlqBuilder::new(rows.len());
-    for (r_idx, row) in rows.iter().enumerate() {
-        let mut dirty = row.len() != ncols;
-        for (c_idx, b) in builders.iter_mut().enumerate() {
-            match row.get(c_idx).and_then(|c| c.as_deref()) {
-                None => b.append_null(),
-                Some(raw) => if !append_sf_cell(b, raw) { dirty = true; },
-            }
-        }
-        if dirty { dlq.mark_dirty(r_idx, DlqErrorCode::ParseError); }
-    }
-    let (mut arrays, mut out_fields) = (Vec::with_capacity(ncols), Vec::with_capacity(ncols));
-    for (f, b) in schema.fields().iter().zip(builders) {
-        let arr = b.finish();
-        let nullable = f.is_nullable() || arr.null_count() > 0;
-        out_fields.push(Arc::new(Field::new(f.name(), arr.data_type().clone(), nullable).with_metadata(f.metadata().clone())));
-        arrays.push(arr);
-    }
-    let out_schema = Arc::new(Schema::new_with_metadata(out_fields, schema.metadata().clone()));
-    let payload = RecordBatch::try_new_with_options(out_schema, arrays, &RecordBatchOptions::new().with_row_count(Some(rows.len())))?;
-    let (dlq_mask, dlq_entries) = dlq.finish();
-    let env = FrameEnvelope::new_data(pipeline_id, 1, 0, epoch_id, 0, seq, rows.len() as u32);
-    let mut db = DeltaBatch::try_new(env, payload, dlq_mask, None)?;
-    db.dlq_entries = dlq_entries;
-    Ok(db)
-}
-
-fn append_sf_cell(builder: &mut ColumnBuilder, raw: &str) -> bool {
-    match builder {
-        ColumnBuilder::Timestamp { unit, values, .. } => match parse_snowflake_timestamp(raw, *unit) {
-            Some(v) => { values.push(Some(v)); true }
-            None => builder.append_str(raw),
-        },
-        ColumnBuilder::Time64Us(b) => {
-            if !raw.contains(':') {
-                if let Some((false, secs, nanos)) = parse_sec_frac_nanos(raw.trim()) {
-                    if (0..86_400).contains(&secs) { b.append_value((secs * 1_000_000 + nanos / 1_000) as i64); return true; }
-                }
-            }
-            builder.append_str(raw)
-        }
-        ColumnBuilder::BinaryView(b) => {
-            let t = raw.trim();
-            let s = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).or_else(|| t.strip_prefix("\\x")).unwrap_or(t);
-            match hex::decode(s) { Ok(bytes) => { b.append_value(&bytes); true } Err(_) => { b.append_null(); false } }
-        }
-        _ => builder.append_str(raw),
-    }
 }

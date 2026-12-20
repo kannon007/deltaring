@@ -17,8 +17,8 @@ use crate::pg_wal::toast_cache::{
     DEFAULT_TOAST_CACHE_MAX_BYTES,
 };
 use crate::pg_wal::tuple_codec::{
-    decode_cached_cols_to_row, decode_tuple_to_row, overlay_key_tuple_on_cached,
-    schemas_same_columns,
+    decode_cached_cols_to_row, decode_pk_only_tuple, decode_tuple_to_row,
+    overlay_key_tuple_on_cached, schemas_same_columns,
 };
 use crate::pg_wal::wire::{
     decode_copy_data, encode_standby_status_update, pg_ts_us_to_unix_us, CopyDataMessage,
@@ -289,21 +289,36 @@ impl PgWalDbLogBridge {
                 Ok(out)
             }
             None => {
-                let probe = decode_cached_cols_to_row(&schema, &overlay_key_tuple_on_cached(new_tuple, None))?;
-                let old_pk = self.encode_single_pk(&probe.batch)?;
-                let cached = old_pk.as_deref().and_then(|p| self.resolve_cached_row(xid, p));
+                let has_toast = new_tuple.iter().any(|f| matches!(f, TupleField::UnchangedToast));
+                let (probe_batch, probe_pk_err, old_pk, cached) = if has_toast {
+                    let (pb, pk_err) = decode_pk_only_tuple(&schema, &self.dblog.config().pk_columns, new_tuple)?;
+                    let pk = self.encode_single_pk(&pb)?;
+                    let c = pk.as_deref().and_then(|p| self.resolve_cached_row(xid, p));
+                    (Some(pb), pk_err, pk, c)
+                } else {
+                    (None, false, None, None)
+                };
                 let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_deref())?;
                 if new_d.has_parse_error {
+                    let eff_pk = match old_pk {
+                        Some(p) => Some(p),
+                        None => self.encode_single_pk(&new_d.batch)?,
+                    };
                     let mut out = Vec::new();
-                    if !self.dblog.cursor().backfill_complete && !probe.has_parse_error && old_pk.is_some() {
-                        self.check_staged_budget(xid, 2)?;
-                        out = self.dblog.on_wal_mutation(WalMutation::DeleteByKey { xid, key_row: probe.batch })?;
+                    if !self.dblog.cursor().backfill_complete && !probe_pk_err && eff_pk.is_some() {
+                        if let Some(pb) = probe_batch {
+                            self.check_staged_budget(xid, 2)?;
+                            out = self.dblog.on_wal_mutation(WalMutation::DeleteByKey { xid, key_row: pb })?;
+                        }
                     }
-                    self.stage_parse_dlq(xid, old_pk, new_d.batch)?;
+                    self.stage_parse_dlq(xid, eff_pk, new_d.batch)?;
                     return Ok(out);
                 }
                 self.check_staged_budget(xid, 1)?;
-                let new_pk = self.encode_single_pk(&new_d.batch)?;
+                let new_pk = match old_pk {
+                    Some(p) => Some(p),
+                    None => self.encode_single_pk(&new_d.batch)?,
+                };
                 let out = self.dblog.on_wal_mutation(WalMutation::Upsert { xid, row: new_d.batch })?;
                 self.stage_toast_replace(xid, None, new_pk, new_d.raw_cols);
                 Ok(out)

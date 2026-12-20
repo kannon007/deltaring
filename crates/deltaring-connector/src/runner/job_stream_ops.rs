@@ -18,8 +18,9 @@ use crate::runner::backfill_bg::{BackgroundBackfillManager, BackfillMsg};
 use crate::runner::checkpoint_store::FsSyncCheckpointStore;
 use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::job_runner::JobConnectorHost;
-use crate::runner::job_stream_init::discover_matched_tables;
+use crate::runner::job_stream_init::{discover_matched_tables, validate_matched_tables};
 use crate::runner::resource_guard::ResourceGuard;
+use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::MultiTableVoqDriver;
 use crate::source_api::{CursorFence, MultiplexedCdcStream};
 
@@ -106,29 +107,26 @@ fn reload_table_filter(
 
     let mut src = host.open_batch_source(&current.source, pipeline_id)?;
     let desired = discover_matched_tables(&mut *src, &updated.tables)?;
+    let transform_target = validate_matched_tables(current, &desired)?;
     let desired_ids: BTreeSet<TableId> = desired.iter().map(|t| t.id.clone()).collect();
-    let active_ids: BTreeSet<TableId> = driver.active_table_ids().into_iter().collect();
+    let registered_ids: BTreeSet<TableId> = driver.all_registered_source_tables().into_iter().collect();
 
-    for removed in active_ids.difference(&desired_ids) {
+    for removed in registered_ids.difference(&desired_ids) {
         bg_backfill.complete_task(removed);
         driver.unregister_table(removed)?;
     }
-    let added: Vec<&TableSpec> = desired.iter().filter(|t| !active_ids.contains(&t.id)).collect();
+    let added: Vec<&TableSpec> = desired.iter().filter(|t| !registered_ids.contains(&t.id)).collect();
     for tspec in added {
         host.validate_cdc_table_add(&current.source, &tspec.id)?;
         let caps = src.table_capabilities(&tspec.id)?;
         if current.read_mode == JobReadMode::SnapshotThenCdc {
-            // Enforce exact SnapshotThenCdc overlap preflight on SIGHUP table add (#37/#38 P0 #1).
-            let has_targeted_transform = current.transform.as_ref().is_some_and(|tr| {
-                tr.table.as_deref().is_some_and(|n| {
-                    n == tspec.id.qualified_name()
-                        || n == format!("{}.{}", tspec.id.namespace, tspec.id.name)
-                        || n == tspec.id.name
-                })
-            });
-            if (tspec.pk_columns.is_empty()
-                || write_mode == WriteMode::Append
-                || has_targeted_transform)
+            let target_tbl = current.sink.target_table_for(&tspec.id);
+            let ord = driver.allocate_table_ordinal(&target_tbl);
+            let transform = if table_needs_transform(current, transform_target.as_ref(), &tspec.id) {
+                host.build_table_transform(current, tspec, ord)?
+            } else { None };
+            let is_stateful_tr = transform.as_deref().is_some_and(BatchTransformStage::is_stateful);
+            if (tspec.pk_columns.is_empty() || write_mode == WriteMode::Append || is_stateful_tr)
                 && !caps.supports_exported_snapshot
             {
                 return Err(ConnectorError::PreflightRejected(format!(
@@ -137,15 +135,22 @@ fn reload_table_filter(
                 )));
             }
             start_background_table_backfill(
-                current, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), false,
+                current, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), false, transform,
             )?;
         } else {
             cdc.register_table_schema(tspec)?;
             let target_tbl = current.sink.target_table_for(&tspec.id);
             let ord = driver.allocate_table_ordinal(&target_tbl);
-            let sink = host.open_table_sink(&current.sink, &target_tbl, &tspec.pk_columns, pipeline_id)?;
-            driver.register_table_sink(tspec.clone(), sink, write_mode.clone())?;
-            maybe_attach_driver_fingerprint(current, driver, fjall, tspec, &target_tbl, ord)?;
+            let mut transform = if table_needs_transform(current, transform_target.as_ref(), &tspec.id) {
+                host.build_table_transform(current, tspec, ord)?
+            } else { None };
+            let eff_spec = match transform.as_deref_mut() {
+                Some(tr) => tr.output_table_spec(tspec)?,
+                None => tspec.clone(),
+            };
+            let sink = host.open_table_sink(&current.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
+            driver.register_table_sink_with_transform(tspec.clone(), sink, write_mode.clone(), transform)?;
+            maybe_attach_driver_fingerprint(current, driver, fjall, &eff_spec, &target_tbl, ord)?;
         }
     }
     Ok(())
@@ -154,15 +159,10 @@ fn reload_table_filter(
 /// Starts B2.1 non-blocking background backfill for a newly added or `--online`-recovered table.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_background_table_backfill(
-    spec: &JobSpec,
-    tspec: &TableSpec,
-    host: &mut dyn JobConnectorHost,
-    cdc: &mut dyn MultiplexedCdcStream,
-    driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>,
-    bg_backfill: &mut BackgroundBackfillManager,
-    fjall: &Arc<dyn StateStore>,
-    write_mode: WriteMode,
-    is_recovery: bool,
+    spec: &JobSpec, tspec: &TableSpec, host: &mut dyn JobConnectorHost, cdc: &mut dyn MultiplexedCdcStream,
+    driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>, bg_backfill: &mut BackgroundBackfillManager,
+    fjall: &Arc<dyn StateStore>, write_mode: WriteMode, is_recovery: bool,
+    mut transform: Option<Box<dyn BatchTransformStage>>,
 ) -> Result<(), ConnectorError> {
     let pipeline_id = spec.resolved_pipeline_id();
     let fence = cdc.fence_cursor()?;
@@ -170,14 +170,27 @@ pub(crate) fn start_background_table_backfill(
         CursorFence::ExportedSnapshot { snapshot_id, .. } => Some(snapshot_id.clone()),
         CursorFence::DrainedWatermark { .. } => None,
     };
+    let is_stateful_tr = transform.as_deref().is_some_and(BatchTransformStage::is_stateful);
+    if exported_sid.is_none()
+        && (tspec.pk_columns.is_empty() || write_mode == WriteMode::Append || is_stateful_tr)
+    {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "background backfill of '{}' without exported snapshot requires keyed stateless Upsert",
+            tspec.id.qualified_name()
+        )));
+    }
     let low_fence = fence.cursor().clone();
     cdc.register_table_schema(tspec)?;
     if !is_recovery {
         let target_tbl = spec.sink.target_table_for(&tspec.id);
         let ord = driver.allocate_table_ordinal(&target_tbl);
-        let sink = host.open_table_sink(&spec.sink, &target_tbl, &tspec.pk_columns, pipeline_id)?;
-        driver.register_table_sink(tspec.clone(), sink, write_mode)?;
-        maybe_attach_driver_fingerprint(spec, driver, fjall, tspec, &target_tbl, ord)?;
+        let eff_spec = match transform.as_deref_mut() {
+            Some(tr) => tr.output_table_spec(tspec)?,
+            None => tspec.clone(),
+        };
+        let sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
+        driver.register_table_sink_with_transform(tspec.clone(), sink, write_mode, transform)?;
+        maybe_attach_driver_fingerprint(spec, driver, fjall, &eff_spec, &target_tbl, ord)?;
     }
     driver.begin_table_backfill(&tspec.id, low_fence.clone())?;
 
@@ -241,7 +254,7 @@ pub(crate) fn poll_background_backfill(
             }
             BackfillMsg::Finished { table, .. } => {
                 if let Some(lf) = bg_backfill.low_fence_of(&table).cloned() {
-                    let hf = cdc.fence_cursor().ok().map(|f| f.cursor().clone());
+                    let hf = Some(cdc.fence_cursor()?.cursor().clone());
                     let _ = driver.complete_table_backfill(&table, lf, hf)?;
                 }
                 bg_backfill.complete_task(&table);
@@ -273,25 +286,35 @@ pub(crate) fn handle_online_recover_requests(
         return;
     }
     let pipeline_id = spec.resolved_pipeline_id();
-    let Ok(write_mode) = spec.write_mode.parse_write_mode() else { return };
-    let Ok(mut src) = host.open_batch_source(&spec.source, pipeline_id) else { return };
-    let Ok(matched) = discover_matched_tables(&mut *src, &spec.tables) else { return };
-    for req in requests {
-        let Some(tspec) = matched.iter().find(|t| {
-            t.id.qualified_name() == *req
-                || format!("{}.{}", t.id.namespace, t.id.name) == *req
-                || t.id.name == *req
-        }) else {
-            continue;
-        };
-        if !driver.quarantined_table_ids().contains(&tspec.id) {
-            continue;
+    let secrets = spec.secret_values();
+    let write_mode = match spec.write_mode.parse_write_mode() {
+        Ok(m) => m,
+        Err(e) => {
+            status.last_reload_error = Some(redact_secrets(&format!("online recover write_mode: {e}"), &secrets));
+            return;
         }
+    };
+    let mut src = match host.open_batch_source(&spec.source, pipeline_id) {
+        Ok(s) => s,
+        Err(e) => {
+            status.last_reload_error = Some(redact_secrets(&format!("online recover open_batch_source: {e}"), &secrets));
+            return;
+        }
+    };
+    let matched = match discover_matched_tables(&mut *src, &spec.tables) {
+        Ok(m) => m,
+        Err(e) => {
+            status.last_reload_error = Some(redact_secrets(&format!("online recover discover_tables: {e}"), &secrets));
+            return;
+        }
+    };
+    for req in requests {
+        let Some(tspec) = find_table_by_name(&matched, req) else { continue; };
+        if !driver.quarantined_table_ids().contains(&tspec.id) { continue; }
         if let Err(e) = start_background_table_backfill(
-            spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true,
+            spec, tspec, host, cdc, driver, bg_backfill, fjall, write_mode.clone(), true, None,
         ) {
-            let secrets = spec.secret_values();
-            status.last_reload_error = Some(redact_secrets(&format!("online recover '{}': {e}", req), &secrets));
+            status.last_reload_error = Some(redact_secrets(&format!("online recover '{req}': {e}"), &secrets));
         }
     }
     sync_status_from_driver(status, driver);
@@ -349,7 +372,7 @@ pub(crate) fn poll_resource_guard_step(
 }
 
 /// Resolves whether a matched table should receive a transform stage under `spec.transform`.
-pub(crate) fn table_needs_transform(
+pub fn table_needs_transform(
     spec: &JobSpec,
     transform_target: Option<&TableId>,
     table: &TableId,

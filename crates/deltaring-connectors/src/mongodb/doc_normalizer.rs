@@ -265,6 +265,7 @@ pub fn decode_mongo_docs_to_batch(
             continue;
         }
         let is_dec_var = extract_logical_type(f) == Some(LogicalType::DecimalVar);
+        let is_json = extract_logical_type(f) == Some(LogicalType::Json);
         match f.data_type() {
             DataType::Boolean => {
                 let mut v = Vec::with_capacity(n);
@@ -359,13 +360,11 @@ pub fn decode_mongo_docs_to_batch(
                 for e in &parsed_maps {
                     match e.as_ref().and_then(|(_, m)| m.get(name)) {
                         None | Some(Value::Null) => v.push(None),
-                        Some(Value::String(s)) => v.push(Some(s.clone())),
+                        Some(Value::String(s)) => v.push(if is_json { serde_json::to_string(s).ok() } else { Some(s.clone()) }),
                         Some(Value::Number(num)) if is_dec_var => v.push(Some(num.to_string())),
                         Some(Value::Object(o))
-                            if o.len() == 1
-                                && (o.contains_key("$oid")
-                                    || o.contains_key("$date")
-                                    || o.contains_key("$numberDecimal")
+                            if !is_json && o.len() == 1
+                                && (o.contains_key("$oid") || o.contains_key("$date") || o.contains_key("$numberDecimal")
                                     || (is_dec_var && (o.contains_key("$numberLong") || o.contains_key("$numberInt")))) =>
                         {
                             let inner = o.values().next().and_then(Value::as_str).map(str::to_string);
@@ -386,7 +385,6 @@ pub fn decode_mongo_docs_to_batch(
             .collect();
         cols.insert(ov_idx, Arc::new(StringViewArray::from(ov_vals)));
     }
-
     let rb = RecordBatch::try_new(Arc::clone(schema), cols).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
     let (mask, entries) = dlq.finish();
     let env = FrameEnvelope::new_data(1, 1, 0, epoch_id, 0, 1, n as u32);
@@ -394,4 +392,29 @@ pub fn decode_mongo_docs_to_batch(
         .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
     qb.dlq_entries = entries;
     Ok(qb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mongodb::bulk_write::batch_to_mongo_bulk_ops_multi;
+
+    #[test]
+    fn json_logical_column_preserves_oid_and_date_wrappers_as_valid_json() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, false),
+            with_logical_type(Field::new("meta", DataType::Utf8View, true), LogicalType::Json),
+        ]));
+        let docs = vec![
+            r#"{"_id":"1","meta":{"$oid":"507f1f77bcf86cd799439011"}}"#.to_string(),
+            r#"{"_id":"2","meta":{"$date":"2026-01-01T00:00:00Z"}}"#.to_string(),
+        ];
+        let qb = decode_mongo_docs_to_batch(&schema, &docs, None, 1).unwrap();
+        let meta = qb.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(meta.value(0), r#"{"$oid":"507f1f77bcf86cd799439011"}"#);
+        assert_eq!(meta.value(1), r#"{"$date":"2026-01-01T00:00:00Z"}"#);
+        // Must round-trip cleanly into bulkWrite without JSON parse errors!
+        let ops = batch_to_mongo_bulk_ops_multi(&qb.payload, &["_id".into()], false, None).unwrap();
+        assert_eq!(ops.len(), 2);
+    }
 }

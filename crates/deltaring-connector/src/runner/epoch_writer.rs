@@ -348,22 +348,19 @@ pub(crate) fn prepare_epoch_bundle(
         })
     } else {
         let mut part_dlq = Vec::new();
-        let folded = fold_partial_mask_epoch(eff_batches, sink_spec, cs, &mut part_dlq)?;
-        for drb in part_dlq {
-            let nr = drb.num_rows();
+        let mut folded = fold_partial_mask_epoch(eff_batches, sink_spec, cs, &mut part_dlq)?;
+        for (drb, row_codes, row_columns) in part_dlq {
             raw_dlq.push(drb.clone());
             structured_dlq.push(StructuredDlqBatch {
                 table_name: table_id.qualified_name(),
                 source_cursor: source_cursor.clone(),
                 ts_unix_ms: 0,
                 rows: drb,
-                row_codes: vec![deltaring_core::DlqErrorCode::CastOrNumericOverflow; nr],
-                row_columns: vec![None; nr],
+                row_codes,
+                row_columns,
             });
         }
-        for cb in eff_batches {
-            aligned_batches.push(cb.batch.clone());
-        }
+        aligned_batches = std::mem::take(&mut folded.aligned_batches);
         let payload_hash = folded.payload_hash;
         let sink_ledger = folded.epoch_ledger.clone();
         Ok(PreparedEpochBundle {

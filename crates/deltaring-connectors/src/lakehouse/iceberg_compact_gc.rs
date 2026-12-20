@@ -205,10 +205,27 @@ pub fn expire_snapshots_and_gc_orphans(
         return Ok(IcebergGcReport { expired_snapshots, deleted_orphan_files: 0 });
     }
 
-    // 2. Build exact reachable relative-path set across ALL retained snapshots
+    // 2. Build exact reachable relative-path set across ALL retained snapshots,
+    // `metadata_log` entries, and `v{hint..=cur_v}` so a lagging `version-hint.text` can never brick the table.
+    let prior_hint_v: Option<u64> = backend
+        .get_if_exists("metadata/version-hint.text")?
+        .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(|s| s.trim().parse::<u64>().ok()))
+        .filter(|&v| v > 0);
     let mut live_paths: HashSet<String> = HashSet::new();
     live_paths.insert("metadata/version-hint.text".into());
     live_paths.insert(format!("metadata/v{cur_v}.metadata.json"));
+    for entry in &meta.metadata_log {
+        if let Ok(rel) = IcebergTableState::manifest_rel_path_from_uri(&meta.location, &entry.metadata_file) {
+            live_paths.insert(rel);
+        }
+    }
+    if let Some(hv) = prior_hint_v {
+        if hv <= cur_v {
+            for v in hv..=cur_v {
+                live_paths.insert(format!("metadata/v{v}.metadata.json"));
+            }
+        }
+    }
 
     let retained_snaps: Vec<_> = if dry_run && expired_snapshots > 0 {
         let mut pinned: HashSet<i64> = HashSet::new();
@@ -244,6 +261,12 @@ pub fn expire_snapshots_and_gc_orphans(
                 }
             }
         }
+    }
+
+    // Advance `version-hint.text` to `cur_v` BEFORE deleting any older metadata/orphan files so a
+    // lagging hint can never point at a deleted version. Fail closed if the hint cannot be advanced.
+    if !dry_run && prior_hint_v != Some(cur_v) {
+        backend.put("metadata/version-hint.text", format!("{cur_v}\n").as_bytes())?;
     }
 
     // 3. Scan `data/` and `metadata/` and delete unreferenced orphan files older than `orphan_min_age_ms`

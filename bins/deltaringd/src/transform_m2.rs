@@ -215,7 +215,7 @@ pub(crate) fn build_routed_join_stage(
         let store = Arc::new(FjallStateStore::open_with_max_undo(
             &fjall_dir,
             cache_bytes,
-            retain.max(4),
+            retain.max(32),
         )?);
         runtime = runtime.with_mode_b(store);
         let ckpt_fs = wrap_ring_checkpoint_fs(spec, &ring_dir, &format!("ring/t{sink_ord}"))?;

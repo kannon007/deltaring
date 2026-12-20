@@ -56,7 +56,9 @@ pub struct PubAck {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct PublishBatchReport { pub total_acked: u64, pub duplicate_count: u64, pub max_seq: u64 }
+pub struct PublishBatchReport {
+    pub total_acked: u64, pub duplicate_count: u64, pub max_seq: u64, pub dup_flags: Vec<bool>,
+}
 
 #[derive(Deserialize)]
 struct StreamInfoResp {
@@ -96,6 +98,13 @@ struct ConsumerCreateCfg<'a> {
     durable_name: &'a str, ack_policy: &'static str, ack_wait: u64,
     filter_subject: &'a str, deliver_policy: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")] opt_start_seq: Option<u64>,
+}
+#[derive(Serialize)]
+struct EphemeralConsumerReq<'a> { stream_name: &'a str, config: EphemeralConsumerCfg<'a> }
+#[derive(Serialize)]
+struct EphemeralConsumerCfg<'a> {
+    ack_policy: &'static str, filter_subject: &'a str,
+    deliver_policy: &'static str, opt_start_seq: u64, inactive_threshold: u64,
 }
 #[derive(Serialize)]
 struct PullNextReq {
@@ -153,7 +162,16 @@ impl JetStreamClient {
 
     fn alloc_sid(&mut self) -> u64 { let s = self.next_sid; self.next_sid = self.next_sid.wrapping_add(1).max(1); s }
 
+    pub fn check_max_payload(&self, wire_payload_bytes: usize) -> Result<(), ConnectorError> {
+        let limit = self.conn.server_info().max_payload;
+        if limit > 0 && wire_payload_bytes > limit {
+            return Err(ConnectorError::InvalidInput(format!("NATS payload size {wire_payload_bytes} exceeds server max_payload {limit}")));
+        }
+        Ok(())
+    }
+
     fn request_raw(&mut self, subject: &str, body: &[u8]) -> Result<Vec<u8>, ConnectorError> {
+        self.check_max_payload(body.len())?;
         let (sid, inbox) = (self.alloc_sid(), self.alloc_reply_inbox("api"));
         self.tx_buf.clear();
         append_sub_unsub(&mut self.tx_buf, &inbox, sid, Some(1))?;
@@ -219,6 +237,25 @@ impl JetStreamClient {
     ) -> Result<ConsumerInfo, ConnectorError> {
         if let Some(existing) = self.consumer_info(stream, durable)? { return Ok(existing); }
         self.create_pull_consumer(stream, durable, filter_subject, ack_wait_ms, start_seq)
+    }
+
+    /// Creates an ephemeral ordered pull consumer (`ack_policy: "none"`, `opt_start_seq`) for snapshot splits.
+    pub fn create_ephemeral_pull_consumer(&mut self, stream: &str, filter_subject: &str, start_seq: u64) -> Result<String, ConnectorError> {
+        let req = EphemeralConsumerReq {
+            stream_name: stream,
+            config: EphemeralConsumerCfg { ack_policy: "none", filter_subject, deliver_policy: "by_start_sequence", opt_start_seq: start_seq.max(1), inactive_threshold: 30_000_000_000 },
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| ConnectorError::Protocol(format!("serialize ephemeral CONSUMER.CREATE: {e}")))?;
+        let raw = self.request_raw(&format!("$JS.API.CONSUMER.CREATE.{stream}"), &body)?;
+        let resp: ConsumerInfoResp = serde_json::from_slice(&raw).map_err(|e| ConnectorError::Protocol(format!("parse ephemeral CONSUMER.CREATE: {e}")))?;
+        check_js_err(&format!("CONSUMER.CREATE.{stream}"), resp.error.as_ref())?;
+        if resp.name.is_empty() { return Err(ConnectorError::Protocol(format!("JetStream ephemeral CONSUMER.CREATE.{stream} returned empty name"))); }
+        Ok(resp.name)
+    }
+
+    pub fn delete_consumer(&mut self, stream: &str, consumer: &str) -> Result<(), ConnectorError> {
+        let _ = self.request_raw(&format!("$JS.API.CONSUMER.DELETE.{stream}.{consumer}"), b"{}")?;
+        Ok(())
     }
 
     /// Pulls up to `batch_size` messages via `$JS.API.CONSUMER.MSG.NEXT.<stream>.<durable>`,
@@ -287,25 +324,29 @@ impl JetStreamClient {
         self.tx_buf.extend_from_slice(hpub_wire_bytes);
         self.conn.write_raw_and_flush(&self.tx_buf)?;
 
-        let timeout = self.conn.io_timeout();
-        let mut rep = PublishBatchReport::default();
-        for idx in 0..msg_count {
-            let msg = match self.conn.next_msg_for_sid(sid, Some(timeout)) {
-                Ok(Some(m)) => m,
-                Ok(None) => { let _ = self.conn.unsub(sid, None); return Err(ConnectorError::Transport(format!("JetStream PubAck timed out at {idx}/{msg_count}"))); }
-                Err(e) => { let _ = self.conn.unsub(sid, None); return Err(e); }
-            };
-            if msg.status == Some(503) {
-                let _ = self.conn.unsub(sid, None);
-                return Err(ConnectorError::Protocol("JetStream publish 503 No Responders".into()));
+        let deadline = Instant::now() + self.conn.io_timeout();
+        let mut rep = PublishBatchReport { dup_flags: Vec::with_capacity(msg_count), ..Default::default() };
+        let res = (|| -> Result<(), ConnectorError> {
+            for idx in 0..msg_count {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() { return Err(ConnectorError::Transport(format!("JetStream PubAck timed out at {idx}/{msg_count}"))); }
+                let msg = self.conn.next_msg_for_sid(sid, Some(rem))?
+                    .ok_or_else(|| ConnectorError::Transport(format!("JetStream PubAck timed out at {idx}/{msg_count}")))?;
+                if msg.status == Some(503) { return Err(ConnectorError::Protocol("JetStream publish 503 No Responders".into())); }
+                if let Some(st) = msg.status.filter(|&s| s >= 400) {
+                    return Err(ConnectorError::Protocol(format!("JetStream publish status={st} ({})", msg.status_description.as_deref().unwrap_or(""))));
+                }
+                let ack: PubAck = serde_json::from_slice(&msg.payload)
+                    .map_err(|e| ConnectorError::Protocol(format!("invalid JetStream PubAck JSON: {e}")))?;
+                check_js_err("PubAck", ack.error.as_ref())?;
+                rep.total_acked += 1;
+                if ack.duplicate { rep.duplicate_count += 1; }
+                rep.dup_flags.push(ack.duplicate);
+                rep.max_seq = rep.max_seq.max(ack.seq);
             }
-            let ack: PubAck = serde_json::from_slice(&msg.payload)
-                .map_err(|e| ConnectorError::Protocol(format!("invalid JetStream PubAck JSON: {e}")))?;
-            if let Err(e) = check_js_err("PubAck", ack.error.as_ref()) { let _ = self.conn.unsub(sid, None); return Err(e); }
-            rep.total_acked += 1;
-            if ack.duplicate { rep.duplicate_count += 1; }
-            rep.max_seq = rep.max_seq.max(ack.seq);
-        }
+            Ok(())
+        })();
+        if let Err(e) = res { let _ = self.conn.unsub(sid, None); return Err(e); }
         Ok(rep)
     }
 
@@ -313,6 +354,8 @@ impl JetStreamClient {
         let inbox = self.alloc_reply_inbox("pub");
         let mut framed = Vec::with_capacity(items.len() * 96);
         for &(msg_id, payload) in items {
+            let hdr_est = 12 + "Nats-Msg-Id".len() + 2 + msg_id.len() + 2;
+            self.check_max_payload(hdr_est.saturating_add(payload.len()))?;
             append_hpub_frame(&mut framed, subject, Some(&inbox), &[("Nats-Msg-Id", msg_id)], payload)?;
         }
         self.publish_preframed_chunk(&inbox, items.len(), &framed)

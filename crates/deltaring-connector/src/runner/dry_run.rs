@@ -15,7 +15,9 @@ use crate::runner::checkpoint_store::SyncIronLedger;
 use crate::runner::coercion::align_batch_to_sink_spec_with_meta;
 use crate::runner::dlq_codec::record_batch_row_to_json;
 use crate::runner::dlq_store::dlq_error_code_name;
-use crate::runner::job_runner::{discover_matched_tables, validate_matched_tables, JobConnectorHost};
+use crate::runner::job_runner::{
+    discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
+};
 use crate::runner::ring_stage::combine_ring_and_sink_ledgers;
 use crate::schema_planner::{normalize_table_spec, CasePolicy};
 
@@ -182,7 +184,7 @@ pub fn run_job_dry_run(
     for (idx, tspec) in matched.iter().enumerate() {
         let target_tbl = spec.sink.target_table_for(&tspec.id);
         let ord = (idx + 1) as u32;
-        let mut transform = if transform_target.as_ref() == Some(&tspec.id) {
+        let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
             host.build_table_transform(spec, tspec, ord)?
         } else {
             None

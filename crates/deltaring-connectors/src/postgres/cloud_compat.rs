@@ -54,14 +54,14 @@ impl PgServerCapabilities {
             .filter(|&n| n > 0)
             .or_else(|| parse_pg_server_version_num(&ver_str))
             .unwrap_or(if flavor == PgFlavorSpec::Opengauss { 90_204 } else { 160_000 });
-        let pg12 = flavor != PgFlavorSpec::Opengauss && version_num >= 120_000;
+        let not_og = flavor != PgFlavorSpec::Opengauss;
         Self {
             flavor,
             server_version: ver_str,
             server_version_num: version_num,
-            supports_attgenerated: pg12,
-            supports_indnkeyatts: pg12,
-            supports_relispartition: pg12,
+            supports_attgenerated: not_og && version_num >= 120_000,
+            supports_indnkeyatts: not_og && version_num >= 110_000,
+            supports_relispartition: not_og && version_num >= 100_000,
         }
     }
 
@@ -174,9 +174,9 @@ pub fn detect_pooler_endpoint(host: &str, port: u16, flavor: PgFlavorSpec) -> Op
 }
 
 /// Builds the multi-table `pg_index` PK query, omitting `indnkeyatts` (and `WITH ORDINALITY`)
-/// when `!caps.supports_pg12_catalog()` (PG < 12 / openGauss).
+/// when `!caps.supports_indnkeyatts` (PG < 11 / openGauss).
 pub(crate) fn build_pg_catalog_pk_sql(filter: &str, caps: &PgServerCapabilities) -> String {
-    if caps.supports_pg12_catalog() {
+    if caps.supports_indnkeyatts {
         format!(
             "SELECT c.oid, a.attname FROM pg_catalog.pg_class c \
              JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -198,9 +198,9 @@ pub(crate) fn build_pg_catalog_pk_sql(filter: &str, caps: &PgServerCapabilities)
 }
 
 /// Builds the single-table `pg_index` PK query, omitting `indnkeyatts` (and `WITH ORDINALITY`)
-/// when `!caps.supports_pg12_catalog()` (PG < 12 / openGauss).
+/// when `!caps.supports_indnkeyatts` (PG < 11 / openGauss).
 pub(crate) fn build_pg_single_table_pk_sql(rel_oid: u32, caps: &PgServerCapabilities) -> String {
-    if caps.supports_pg12_catalog() {
+    if caps.supports_indnkeyatts {
         format!(
             "SELECT a.attname FROM pg_catalog.pg_index i \
              CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \

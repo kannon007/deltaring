@@ -5,7 +5,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use deltaring_state::{write_file_atomic, FjallStateStore};
+use deltaring_state::{
+    write_file_atomic, CheckpointFs, FjallStateStore, LocalCheckpointFs, MirroredCheckpointFs,
+};
 use serde::Serialize;
 
 use crate::job::{
@@ -13,8 +15,12 @@ use crate::job::{
 };
 use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, WriteMode};
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
+use crate::runner::fingerprint_io::{
+    fingerprint_delta_path, fingerprint_file_path, fingerprint_staged_path,
+};
 use crate::runner::job_runner::{
-    allocate_or_load_table_ord, discover_matched_tables, validate_matched_tables, JobConnectorHost,
+    allocate_or_load_table_ord, discover_matched_tables, table_needs_transform,
+    validate_matched_tables, JobConnectorHost,
 };
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
 use crate::runner::snapshot_runner::{run_table_snapshot_sync_with_options, SnapshotRunOptions};
@@ -56,9 +62,9 @@ pub fn acquire_daemon_lock(checkpoint_dir: &Path) -> Result<File, ConnectorError
     Ok(file)
 }
 
-/// Verifies no live streaming `deltaringd` holds `<checkpoint_dir>` via OS kernel lock
-/// (`daemon.lock` + `fjall` directory probe, auto-released by OS kernel on `SIGKILL`).
-pub fn ensure_no_live_daemon_lock(checkpoint_dir: &Path) -> Result<(), ConnectorError> {
+/// Acquires the OS-kernel exclusive lock on `<checkpoint_dir>/daemon.lock`, verifies no live
+/// daemon holds the Fjall store, and returns the lock [`File`] so offline writers hold it until completion.
+pub fn acquire_daemon_lock_and_probe_fjall(checkpoint_dir: &Path) -> Result<File, ConnectorError> {
     let lock = acquire_daemon_lock(checkpoint_dir)?;
     let fjall_dir = checkpoint_dir.join("fjall");
     if fjall_dir.exists() {
@@ -70,8 +76,46 @@ pub fn ensure_no_live_daemon_lock(checkpoint_dir: &Path) -> Result<(), Connector
         })?;
         drop(store);
     }
-    drop(lock);
+    Ok(lock)
+}
+
+/// Verifies no live streaming `deltaringd` holds `<checkpoint_dir>` via OS kernel lock
+/// (`daemon.lock` + `fjall` directory probe, auto-released by OS kernel on `SIGKILL`).
+pub fn ensure_no_live_daemon_lock(checkpoint_dir: &Path) -> Result<(), ConnectorError> {
+    let _lock = acquire_daemon_lock_and_probe_fjall(checkpoint_dir)?;
     Ok(())
+}
+
+/// Opens an [`FsSyncCheckpointStore`] configured with `dlq_dir`, `max_dlq_bytes`,
+/// `retain_checkpoints`, secret redaction, and optional S2 [`MirroredCheckpointFs`].
+pub fn open_job_checkpoint_store(
+    spec: &JobSpec,
+    host: &mut dyn JobConnectorHost,
+) -> Result<FsSyncCheckpointStore, ConnectorError> {
+    let secrets: Vec<String> = spec.secret_values().into_iter().map(str::to_string).collect();
+    let mut store = FsSyncCheckpointStore::new(&spec.state.checkpoint_dir)?
+        .with_dlq_dir(spec.state.resolved_dlq_dir())
+        .with_max_dlq_bytes(spec.state.max_dlq_bytes)
+        .with_retain_checkpoints(spec.state.retention.retain_checkpoints)
+        .with_secrets(secrets);
+    if let Some(mirror_fs) = host.open_checkpoint_mirror_fs(spec, "")? {
+        let policy = spec
+            .state
+            .checkpoint_mirror
+            .as_ref()
+            .map_or_else(Default::default, |m| m.on_mirror_error);
+        let primary: Arc<dyn CheckpointFs> = Arc::new(LocalCheckpointFs::new(&spec.state.checkpoint_dir));
+        store = store.with_checkpoint_fs(Arc::new(MirroredCheckpointFs::new(primary, mirror_fs, policy)));
+    }
+    Ok(store)
+}
+
+/// Removes persisted and staged fingerprint files (`fingerprints/t{ord}.*`) after out-of-band
+/// table mutations (offline recovery or DLQ replay) so startup never trusts stale buckets.
+pub fn clear_table_fingerprint_files(checkpoint_dir: &Path, table_ord: u32) {
+    let _ = fs::remove_file(fingerprint_file_path(checkpoint_dir, table_ord));
+    let _ = fs::remove_file(fingerprint_staged_path(checkpoint_dir, table_ord));
+    let _ = fs::remove_file(fingerprint_delta_path(checkpoint_dir, table_ord));
 }
 
 /// Signals a running streaming job to recover a quarantined table via `<checkpoint_dir>/recover_table.trigger`.
@@ -108,14 +152,10 @@ pub fn recover_quarantined_table(
     signals: &JobControlSignals,
 ) -> Result<RecoverTableReport, ConnectorError> {
     spec.validate()?;
-    ensure_no_live_daemon_lock(&spec.state.checkpoint_dir)?;
+    let _daemon_lock = acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir)?;
     let pipeline_id = spec.resolved_pipeline_id();
     let write_mode = spec.write_mode.parse_write_mode()?;
-    let secrets: Vec<String> = spec.secret_values().into_iter().map(str::to_string).collect();
-    let mut ckpt_store = FsSyncCheckpointStore::new(&spec.state.checkpoint_dir)?
-        .with_dlq_dir(spec.state.resolved_dlq_dir())
-        .with_max_dlq_bytes(spec.state.max_dlq_bytes)
-        .with_secrets(secrets);
+    let mut ckpt_store = open_job_checkpoint_store(spec, host)?;
 
     let mut ckpt = ckpt_store.load()?.ok_or_else(|| {
         ConnectorError::PreflightRejected("no existing sync_manifest.json found in checkpoint_dir".into())
@@ -181,13 +221,15 @@ pub fn recover_quarantined_table(
         None
     };
 
-    // Clear quarantined progress so snapshot runner performs a clean full re-sync of ONLY this table.
+    // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table.
     ckpt.state.table_progress.remove(&tbl_key);
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);
+    ckpt.table_numeric_checksums.remove(&tbl_key);
     ckpt_store.save(&ckpt)?;
 
     let ord = allocate_or_load_table_ord(&mut ckpt_store, pipeline_id, &target_tbl)?;
-    let mut transform = if transform_target.as_ref() == Some(&tspec.id) {
+    clear_table_fingerprint_files(&spec.state.checkpoint_dir, ord);
+    let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
         host.build_table_transform(spec, &tspec, ord)?
     } else {
         None
@@ -271,6 +313,7 @@ pub fn recover_quarantined_table(
         None => low_fence.clone(),
     };
     let mut final_ckpt = ckpt_store.load()?.unwrap_or(ckpt);
+    final_ckpt.table_numeric_checksums.remove(&tbl_key);
     final_ckpt.state.global_min_cursor = preserved_global.or_else(|| low_fence.clone());
     if let Some(prog) = final_ckpt.state.table_progress.get_mut(&tbl_key) {
         prog.high_fence = high_fence.clone();

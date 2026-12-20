@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::fmt;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,12 +14,12 @@ use deltaring_connector::{
     build_ureq_agent, ConnectorError, RedactedString, SearchAuthMode, SearchSinkConfig,
     SearchSourceConfig, TlsConfigSpec,
 };
-use deltaring_core::civil_from_days;
 
 use crate::http_sync::{
     parse_http_url, read_ureq_response, uri_encode_component, uri_encode_path, HttpAuth,
     HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
 };
+use crate::search::sigv4::{canonical_query_string, format_amz_date, sign_search_sigv4};
 
 const DIST_UNKNOWN: u8 = 0;
 const DIST_ELASTICSEARCH: u8 = 1;
@@ -48,19 +49,28 @@ pub struct SearchClusterInfo {
     pub cluster_name: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum SearchAuth {
     None,
     Basic { user: String, password: String },
     ApiKey(String),
     Bearer(String),
-    Sigv4 {
-        service: String,
-        region: String,
-        access_key: String,
-        secret_key: String,
-        session_token: Option<String>,
-    },
+    Sigv4 { service: String, region: String, access_key: String, secret_key: String, session_token: Option<String> },
+}
+
+impl fmt::Debug for SearchAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => write!(f, "SearchAuth::None"),
+            Self::Basic { user, .. } => f.debug_struct("Basic").field("user", user).field("password", &"[REDACTED]").finish(),
+            Self::ApiKey(_) => write!(f, "SearchAuth::ApiKey([REDACTED])"),
+            Self::Bearer(_) => write!(f, "SearchAuth::Bearer([REDACTED])"),
+            Self::Sigv4 { service, region, session_token, .. } => f.debug_struct("Sigv4")
+                .field("service", service).field("region", region)
+                .field("access_key", &"[REDACTED]").field("secret_key", &"[REDACTED]")
+                .field("session_token", &session_token.as_ref().map(|_| "[REDACTED]")).finish(),
+        }
+    }
 }
 
 fn opt_nonempty(opt: Option<&str>) -> Option<String> {
@@ -131,7 +141,7 @@ impl SearchAuth {
 }
 
 /// Multi-endpoint pooled HTTP client shared across parallel `_bulk` workers and PIT source splits.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SearchHttpClient {
     endpoints: Vec<String>,
     http: SyncHttpClient,
@@ -140,6 +150,16 @@ pub struct SearchHttpClient {
     rr_cursor: Arc<AtomicUsize>,
     dist_cache: Arc<AtomicU8>,
     max_response_bytes: usize,
+}
+
+impl fmt::Debug for SearchHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchHttpClient")
+            .field("endpoints_count", &self.endpoints.len())
+            .field("auth", &self.auth)
+            .field("cached_distribution", &self.cached_distribution())
+            .finish()
+    }
 }
 
 impl SearchHttpClient {
@@ -302,70 +322,5 @@ impl SearchHttpClient {
         for &(k, v) in headers { req = req.header(k, v); }
         let resp = req.send(body).map_err(|e| ConnectorError::Transport(e.to_string()))?;
         read_ureq_response(resp, false, self.max_response_bytes).map_err(Into::into)
-    }
-}
-
-fn canonical_query_string(raw_query: &str) -> String {
-    if raw_query.is_empty() { return String::new(); }
-    let mut pairs: Vec<(String, String)> = raw_query.split('&').filter(|s| !s.is_empty()).map(|p| {
-        p.split_once('=').map_or_else(
-            || (uri_encode_component(p), String::new()),
-            |(k, v)| (uri_encode_component(k), uri_encode_component(v)),
-        )
-    }).collect();
-    pairs.sort();
-    pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
-}
-
-fn format_amz_date(unix_secs: i64) -> (String, String) {
-    let (days, rem) = (unix_secs.div_euclid(86_400), unix_secs.rem_euclid(86_400) as u32);
-    let (y, m, d) = civil_from_days(days);
-    let ds = format!("{y:04}{m:02}{d:02}");
-    (format!("{ds}T{:02}{:02}{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60), ds)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sign_search_sigv4(
-    method: &str, encoded_uri_path: &str, canonical_query: &str, host_header: &str,
-    extra_headers: &[(&str, &str)], body: &[u8], amz_date: &str, date_stamp: &str,
-    region: &str, service: &str, access_key: &str, secret_key: &str, session_token: Option<&str>,
-) -> (String, String) {
-    #[cfg(feature = "lakehouse")]
-    {
-        let sig = crate::lakehouse::s3_sigv4::sign_aws_v4(
-            method, encoded_uri_path, canonical_query, host_header, extra_headers,
-            body, amz_date, date_stamp, region, service, access_key, secret_key, session_token,
-        );
-        (sig.payload_hash, sig.authorization)
-    }
-    #[cfg(not(feature = "lakehouse"))]
-    {
-        use std::collections::BTreeMap;
-        use crate::auth_crypto::{hex_lower, hmac_sha256, sha256_digest};
-        let payload_hash = hex_lower(&sha256_digest(body));
-        let mut canon = BTreeMap::from([
-            ("host".to_string(), host_header.trim().to_string()),
-            ("x-amz-content-sha256".to_string(), payload_hash.clone()),
-            ("x-amz-date".to_string(), amz_date.to_string()),
-        ]);
-        if let Some(tok) = session_token.map(str::trim).filter(|t| !t.is_empty()) {
-            canon.insert("x-amz-security-token".into(), tok.into());
-        }
-        for &(k, v) in extra_headers {
-            let lk = k.trim().to_ascii_lowercase();
-            if !matches!(lk.as_str(), "authorization" | "host" | "x-amz-date" | "x-amz-content-sha256" | "x-amz-security-token") {
-                canon.insert(lk, v.trim().into());
-            }
-        }
-        let (mut ch, mut sn) = (String::new(), Vec::with_capacity(canon.len()));
-        for (k, v) in &canon { ch.push_str(k); ch.push(':'); ch.push_str(v); ch.push('\n'); sn.push(k.as_str()); }
-        let sh = sn.join(";");
-        let creq = format!("{method}\n{encoded_uri_path}\n{canonical_query}\n{ch}\n{sh}\n{payload_hash}");
-        let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-        let sts = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex_lower(&sha256_digest(creq.as_bytes())));
-        let k_sec = [b"AWS4".as_slice(), secret_key.as_bytes()].concat();
-        let k_sign = hmac_sha256(&hmac_sha256(&hmac_sha256(&hmac_sha256(&k_sec, date_stamp.as_bytes()), region.as_bytes()), service.as_bytes()), b"aws4_request");
-        let sig = hex_lower(&hmac_sha256(&k_sign, sts.as_bytes()));
-        (payload_hash, format!("AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={sh}, Signature={sig}"))
     }
 }

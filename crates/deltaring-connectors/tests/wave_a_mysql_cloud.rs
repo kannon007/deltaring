@@ -39,12 +39,24 @@ use deltaring_connector::{CdcEvent, CursorFence, MultiplexedCdcStream};
 // Minimal deterministic MySQL wire v10 mock server helpers
 // ---------------------------------------------------------------------------
 
-fn write_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
+fn encode_mysql_pkt(seq: u8, payload: &[u8]) -> Vec<u8> {
     let n = payload.len();
-    let hdr = [(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n >> 16) & 0xFF) as u8, seq];
-    s.write_all(&hdr).unwrap();
-    s.write_all(payload).unwrap();
+    let mut frame = Vec::with_capacity(4 + n);
+    frame.extend_from_slice(&[(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n >> 16) & 0xFF) as u8, seq]);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn write_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
+    let frame = encode_mysql_pkt(seq, payload);
+    s.write_all(&frame).unwrap();
     s.flush().unwrap();
+}
+
+fn try_write_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
+    let frame = encode_mysql_pkt(seq, payload);
+    let _ = s.write_all(&frame);
+    let _ = s.flush();
 }
 
 fn read_pkt(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
@@ -421,7 +433,7 @@ fn mariadb_fresh_start_seeds_gtid_current_pos_and_advances_strictly_on_commit() 
                 g2.push(0x00);
                 write_pkt(&mut s, 3, &wrap_binlog_ev(0xA2, 7, 200, &g2));
                 write_pkt(&mut s, 4, &wrap_binlog_ev(16, 7, 240, &88u64.to_le_bytes()));
-                write_pkt(&mut s, 5, &[0xFE, 0, 0, 2, 0]); // EOF
+                try_write_pkt(&mut s, 5, &[0xFE, 0, 0, 2, 0]); // EOF
                 break;
             }
         }
@@ -492,7 +504,7 @@ fn mariadb_fresh_start_with_empty_gtid_current_pos_still_sets_slave_connect_stat
                     write_pkt(&mut s, 1, &ok_pkt());
                 }
             } else if pkt[0] == 0x12 {
-                write_pkt(&mut s, 1, &[0xFE, 0, 0, 2, 0]);
+                try_write_pkt(&mut s, 1, &[0xFE, 0, 0, 2, 0]);
                 break;
             }
         }
@@ -946,9 +958,11 @@ fn mariadb_failover_replays_uncommitted_txn_without_reseeding_gtid_current_pos()
                 g2.extend_from_slice(&44u64.to_le_bytes());
                 g2.extend_from_slice(&0u32.to_le_bytes());
                 g2.push(0x00);
-                write_pkt(&mut s, 1, &wrap_binlog_ev(0xA2, 7, 180, &g2));
-                write_pkt(&mut s, 2, &wrap_binlog_ev(16, 7, 220, &12u64.to_le_bytes()));
-                write_pkt(&mut s, 3, &[0xFE, 0, 0, 2, 0]);
+                let mut burst = encode_mysql_pkt(1, &wrap_binlog_ev(0xA2, 7, 180, &g2));
+                burst.extend_from_slice(&encode_mysql_pkt(2, &wrap_binlog_ev(16, 7, 220, &12u64.to_le_bytes())));
+                burst.extend_from_slice(&encode_mysql_pkt(3, &[0xFE, 0, 0, 2, 0]));
+                let _ = s.write_all(&burst);
+                let _ = s.flush();
                 break;
             }
         }
@@ -1088,4 +1102,127 @@ fn mysql_source_and_sink_cloud_doctor_additional_branches() {
     assert!(!tidb_sink_checks.iter().any(|c| c.status == DoctorStatus::Fail));
     assert_eq!(find_check(&tidb_sink_checks, "sink.mysql.commit_mode").status, DoctorStatus::Pass);
     h_tidb.join().unwrap();
+}
+
+#[test]
+fn p0_p1_mysql_regressions_mariadb_file_pos_innodb_timeout_xa_gtid_and_fe_http_norm() {
+    // 1. MariaDB with explicit file/pos and gtid: None MUST use COM_BINLOG_DUMP(file, pos), NOT @@global.gtid_current_pos!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let saw_dump_file = Arc::new(Mutex::new(String::new()));
+    let saw_gtid_seed = Arc::new(Mutex::new(false));
+    let (f_srv, g_srv) = (Arc::clone(&saw_dump_file), Arc::clone(&saw_gtid_seed));
+    let srv = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        send_handshake_and_auth_ok(&mut s, "11.4.2-MariaDB");
+        while let Some((_seq, pkt)) = read_pkt(&mut s) {
+            if pkt[0] == 0x03 {
+                let sql = String::from_utf8_lossy(&pkt[1..]);
+                if sql.contains("gtid_current_pos") { *g_srv.lock().unwrap() = true; }
+                write_pkt(&mut s, 1, &ok_pkt());
+            } else if pkt[0] == 0x12 {
+                let pos = u32::from_le_bytes([pkt[1], pkt[2], pkt[3], pkt[4]]);
+                assert_eq!(pos, 1234);
+                *f_srv.lock().unwrap() = String::from_utf8_lossy(&pkt[11..]).into_owned();
+                try_write_pkt(&mut s, 1, &[0xFE, 0, 0, 2, 0]);
+                break;
+            }
+        }
+    });
+    let client = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", port, "repl", None)).unwrap();
+    let cur = MysqlBinlogCursor { file: "mariadb-bin.000009".into(), pos: 1234, gtid: None };
+    let mut stream = MysqlBinlogStream::new(client, 700, cur)
+        .with_edge_options(Vec::new(), true, Vec::new(), 0, Duration::from_millis(50));
+    assert!(stream.next_event().unwrap().is_none());
+    srv.join().unwrap();
+    assert_eq!(*saw_dump_file.lock().unwrap(), "mariadb-bin.000009");
+    assert!(!*saw_gtid_seed.lock().unwrap(), "must not jump to @@global.gtid_current_pos when file/pos cursor has gtid=None");
+
+    // 2. InnoDB drain timeout while active trx remain (> 0) MUST return Err instead of silent Ok!
+    let (p_busy, _, h_busy) = spawn_query_mock("8.0.36", |sql| match sql {
+        "SELECT @@binlog_format, @@binlog_row_image" => {
+            MockReply::Rows(vec!["f".into(), "i".into()], vec![vec![Some("ROW".into()), Some("FULL".into())]])
+        }
+        "SHOW BINARY LOG STATUS" | "SHOW MASTER STATUS" => MockReply::Rows(
+            vec!["File".into(), "Position".into(), "Binlog_Do_DB".into(), "Binlog_Ignore_DB".into(), "Executed_Gtid_Set".into()],
+            vec![vec![Some("bin.001".into()), Some("4".into()), Some("".into()), Some("".into()), Some("".into())]],
+        ),
+        s if s.contains("information_schema.innodb_trx") => {
+            MockReply::Rows(vec!["c".into()], vec![vec![Some("3".into())]])
+        }
+        _ => MockReply::Ok,
+    });
+    let c_busy = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", p_busy, "r", None)).unwrap();
+    let mut s_busy = MysqlBinlogStream::new(c_busy, 701, MysqlBinlogCursor::default());
+    assert!(s_busy.fence_cursor().is_err(), "fence_cursor must fail if active InnoDB txns never drain");
+    drop(s_busy);
+    h_busy.join().unwrap();
+
+    // 3. XA_PREPARE / XA_ROLLBACK / filtered standalone GTIDs + XaCommit post-commit cursor + STMT_END_F!
+    let uuid = "11111111-1111-1111-1111-111111111111";
+    let uuid_bytes: [u8; 16] = [0x11; 16];
+    let mk_gtid = |gno: i64| -> Vec<u8> {
+        let mut b = vec![0u8];
+        b.extend_from_slice(&uuid_bytes);
+        b.extend_from_slice(&gno.to_le_bytes());
+        b
+    };
+    let mk_query = |q: &str| -> Vec<u8> {
+        let mut b = vec![0u8; 13];
+        b.push(0); // db NUL
+        b.extend_from_slice(q.as_bytes());
+        b
+    };
+    let mut dec = deltaring_connectors::MysqlBinlogDecoder::new(MysqlBinlogCursor::default());
+    // 3a. XA START -> XA END -> XA PREPARE (gno=1) records gno=1 in executed_mysql_gtids
+    let _ = dec.decode_event(&wrap_binlog_ev(33, 1, 100, &mk_gtid(1))[1..]).unwrap();
+    let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 120, &mk_query("XA START 'x1'"))[1..]).unwrap();
+    let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 140, &mk_query("XA END 'x1'"))[1..]).unwrap();
+    let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 160, &mk_query("XA PREPARE 'x1'"))[1..]).unwrap();
+    assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1"));
+    // 3b. XA COMMIT 'x1' (gno=2) emits Commit with POST-commit cursor containing :1-2 (not pre-commit :1)!
+    let _ = dec.decode_event(&wrap_binlog_ev(33, 1, 180, &mk_gtid(2))[1..]).unwrap();
+    let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 200, &mk_query("XA COMMIT 'x1'"))[1..]).unwrap();
+    assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1-2"));
+    assert_eq!(dec.cursor.gtid.as_deref(), Some(format!("{uuid}:1-2").as_str()));
+    // 3c. XA ROLLBACK 'x2' (gno=3) records gno=3 without GTID hole!
+    let _ = dec.decode_event(&wrap_binlog_ev(33, 1, 220, &mk_gtid(3))[1..]).unwrap();
+    let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 240, &mk_query("XA ROLLBACK 'x2'"))[1..]).unwrap();
+    assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1-3"));
+    // 3d. Filtered standalone ROWS_EVENT (unregistered table_id=999): first chunk flags=0 must NOT commit gno=4; second chunk STMT_END_F (flags=1) MUST commit gno=4!
+    let _ = dec.decode_event(&wrap_binlog_ev(33, 1, 260, &mk_gtid(4))[1..]).unwrap();
+    let mut r_mid = vec![0u8; 10];
+    r_mid[..6].copy_from_slice(&999u64.to_le_bytes()[..6]);
+    r_mid[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags = 0 (not STMT_END_F)
+    let _ = dec.decode_event(&wrap_binlog_ev(30, 1, 280, &r_mid)[1..]).unwrap();
+    assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1-3"), "must not commit standalone GTID before STMT_END_F");
+    let mut r_end = r_mid.clone();
+    r_end[6..8].copy_from_slice(&1u16.to_le_bytes()); // flags = STMT_END_F
+    let _ = dec.decode_event(&wrap_binlog_ev(30, 1, 300, &r_end)[1..]).unwrap();
+    assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1-4"), "STMT_END_F must commit standalone GTID without hole");
+
+    // 4. doctor_cloud check_olap_sink_fe with bare host:port (no http:// prefix) derives FE MySQL host cleanly!
+    let (p_fe_my, _, h_fe_my) = spawn_query_mock("5.1.0-StarRocks", |_| MockReply::Ok);
+    let mut fe_routes = BTreeMap::new();
+    fe_routes.insert("/api/bootstrap".into(), (200, r#"{"status":"OK","msg":"Success"}"#.into()));
+    let (p_fe_http, _, h_fe_http) = spawn_mock_http_fe(None, fe_routes, 1);
+    let mut olap_checks = Vec::new();
+    let scrub = |s: String| s;
+    check_olap_sink_fe(
+        "starrocks",
+        &format!("127.0.0.1:{p_fe_http}"),
+        Some(p_fe_my),
+        "root",
+        None,
+        "db",
+        1_000,
+        1_000,
+        None,
+        &mut olap_checks,
+        &scrub,
+    );
+    assert_eq!(find_check(&olap_checks, "sink.starrocks.fe_http").status, DoctorStatus::Pass);
+    assert_eq!(find_check(&olap_checks, "sink.starrocks.fe_mysql").status, DoctorStatus::Pass);
+    h_fe_http.join().unwrap();
+    h_fe_my.join().unwrap();
 }

@@ -46,12 +46,23 @@ pub fn encode_partitioned_manifest_file(
     let avro_schema = if part_fields.is_empty() {
         MANIFEST_ENTRY_AVRO_SCHEMA.to_string()
     } else {
-        let r102_fields: Vec<String> = part_fields.iter().map(|f| {
-            format!(r#"{{"name":"{}","type":["null","{}"],"default":null,"field-id":{}}}"#, f.name, f.avro_type, f.field_id)
-        }).collect();
+        let r102_fields: Vec<serde_json::Value> = part_fields
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "name": f.name,
+                    "type": ["null", f.avro_type],
+                    "default": null,
+                    "field-id": f.field_id,
+                })
+            })
+            .collect();
+        let fields_json = serde_json::to_string(&r102_fields).unwrap_or_else(|_| "[]".into());
         MANIFEST_ENTRY_AVRO_SCHEMA.replace(
             r#"{"name":"partition","type":{"type":"record","name":"r102","fields":[]},"field-id":102}"#,
-            &format!(r#"{{"name":"partition","type":{{"type":"record","name":"r102","fields":[{}]}},"field-id":102}}"#, r102_fields.join(",")),
+            &format!(
+                r#"{{"name":"partition","type":{{"type":"record","name":"r102","fields":{fields_json}}},"field-id":102}}"#
+            ),
         )
     };
     let pspec_json = serde_json::to_string(&part_fields.iter().map(|f| serde_json::json!({
@@ -85,17 +96,68 @@ fn encode_part_val_avro(buf: &mut Vec<u8>, v: &PartitionValue, avro_ty: &str) {
     }
 }
 
-fn extract_r102_avro_types(hdr: &AvroHeaderMetadata) -> Vec<String> {
-    let Some(raw) = hdr.get("avro.schema") else { return Vec::new() };
-    let Ok(v) = serde_json::from_slice::<serde_json::Value>(raw) else { return Vec::new() };
-    let Some(df) = v["fields"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == "data_file")) else { return Vec::new() };
-    let Some(pf) = df["type"]["fields"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == "partition")) else { return Vec::new() };
-    let Some(r102) = pf["type"]["fields"].as_array() else { return Vec::new() };
-    r102.iter().map(|f| {
-        f["type"].as_array().and_then(|a| a.iter().find(|t| t.as_str() != Some("null")))
-            .and_then(|t| t.as_str().or_else(|| t["type"].as_str()))
-            .unwrap_or("string").to_string()
-    }).collect()
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum R102FieldType {
+    Boolean,
+    Int,
+    Long,
+    String,
+    Bytes,
+    Fixed(usize),
+    Unsupported(String),
+}
+
+fn parse_r102_branch_type(branch: &serde_json::Value) -> R102FieldType {
+    if let Some(s) = branch.as_str() {
+        return match s {
+            "boolean" => R102FieldType::Boolean,
+            "int" => R102FieldType::Int,
+            "long" => R102FieldType::Long,
+            "string" => R102FieldType::String,
+            "bytes" => R102FieldType::Bytes,
+            other => R102FieldType::Unsupported(other.to_string()),
+        };
+    }
+    if let Some(obj) = branch.as_object() {
+        if let Some(ty) = obj.get("type").and_then(serde_json::Value::as_str) {
+            return match ty {
+                "boolean" => R102FieldType::Boolean,
+                "int" => R102FieldType::Int,
+                "long" => R102FieldType::Long,
+                "string" => R102FieldType::String,
+                "bytes" => R102FieldType::Bytes,
+                "fixed" => match obj.get("size").and_then(serde_json::Value::as_u64) {
+                    Some(sz) if sz > 0 && sz <= (4 * 1024 * 1024) => R102FieldType::Fixed(sz as usize),
+                    _ => R102FieldType::Unsupported("fixed(invalid-size)".into()),
+                },
+                other => R102FieldType::Unsupported(other.to_string()),
+            };
+        }
+    }
+    R102FieldType::Unsupported(branch.to_string())
+}
+
+fn extract_r102_avro_types(hdr: &AvroHeaderMetadata) -> Result<Vec<R102FieldType>, LakehouseError> {
+    let Some(raw) = hdr.get("avro.schema") else { return Ok(Vec::new()); };
+    let v: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| AvroReader::err(format!("avro: invalid avro.schema json: {e}")))?;
+    let Some(df) = v["fields"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == "data_file")) else {
+        return Ok(Vec::new());
+    };
+    let Some(pf) = df["type"]["fields"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == "partition")) else {
+        return Ok(Vec::new());
+    };
+    let Some(r102) = pf["type"]["fields"].as_array() else { return Ok(Vec::new()); };
+    Ok(r102
+        .iter()
+        .map(|f| {
+            f["type"]
+                .as_array()
+                .and_then(|a| a.iter().find(|t| t.as_str() != Some("null")))
+                .map(parse_r102_branch_type)
+                .unwrap_or_else(|| R102FieldType::Unsupported(f["type"].to_string()))
+        })
+        .collect())
 }
 
 pub type PartitionedManifestEntry = (ManifestEntryRecord, Vec<PartitionValue>);
@@ -103,9 +165,12 @@ pub type PartitionedManifestEntry = (ManifestEntryRecord, Vec<PartitionValue>);
 pub fn decode_partitioned_manifest_file(
     bytes: &[u8],
 ) -> Result<(AvroHeaderMetadata, Vec<PartitionedManifestEntry>), LakehouseError> {
-    let mut cached_types: Option<Vec<String>> = None;
+    let mut cached_types: Option<Vec<R102FieldType>> = None;
     read_ocf_with_header(bytes, |hdr, r| {
-        let ptypes = cached_types.get_or_insert_with(|| extract_r102_avro_types(hdr));
+        if cached_types.is_none() {
+            cached_types = Some(extract_r102_avro_types(hdr)?);
+        }
+        let ptypes = cached_types.as_deref().unwrap_or(&[]);
         let status = r.read_int()?;
         let snapshot_id = r.read_opt(AvroReader::read_long)?;
         let sequence_number = r.read_opt(AvroReader::read_long)?;
@@ -117,12 +182,18 @@ pub fn decode_partitioned_manifest_file(
         for ty in ptypes.iter() {
             let val = match r.read_long()? {
                 0 => PartitionValue::Null,
-                1 => match ty.as_str() {
-                    "boolean" => PartitionValue::Bool(r.read_bool()?),
-                    "int" => PartitionValue::Int(r.read_int()?),
-                    "long" => PartitionValue::Long(r.read_long()?),
-                    "bytes" => PartitionValue::Binary(r.read_bytes()?),
-                    _ => PartitionValue::String(r.read_str()?),
+                1 => match ty {
+                    R102FieldType::Boolean => PartitionValue::Bool(r.read_bool()?),
+                    R102FieldType::Int => PartitionValue::Int(r.read_int()?),
+                    R102FieldType::Long => PartitionValue::Long(r.read_long()?),
+                    R102FieldType::String => PartitionValue::String(r.read_str()?),
+                    R102FieldType::Bytes => PartitionValue::Binary(r.read_bytes()?),
+                    R102FieldType::Fixed(n) => PartitionValue::Binary(r.read_fixed(*n)?),
+                    R102FieldType::Unsupported(name) => {
+                        return Err(AvroReader::err(format!(
+                            "avro: unsupported partition field type '{name}'"
+                        )));
+                    }
                 },
                 u => return Err(AvroReader::err(format!("avro: bad partition union {u}"))),
             };
@@ -139,4 +210,89 @@ pub fn decode_partitioned_manifest_file(
         };
         Ok((ManifestEntryRecord { status, snapshot_id, sequence_number, file_sequence_number, data_file }, pvals))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lakehouse::iceberg_partition::PartitionTransform;
+
+    fn sample_entry() -> ManifestEntryRecord {
+        ManifestEntryRecord {
+            status: 1,
+            snapshot_id: Some(1),
+            sequence_number: Some(1),
+            file_sequence_number: Some(1),
+            data_file: ManifestDataFile {
+                content: 0,
+                file_path: "s3://b/data/f1.parquet".into(),
+                file_format: "PARQUET".into(),
+                record_count: 1,
+                file_size_in_bytes: 128,
+                column_sizes: None,
+                value_counts: None,
+                null_value_counts: None,
+                nan_value_counts: None,
+                lower_bounds: None,
+                upper_bounds: None,
+                key_metadata: None,
+                split_offsets: None,
+                equality_ids: None,
+                sort_order_id: Some(0),
+            },
+        }
+    }
+
+    #[test]
+    fn encodes_escaped_partition_field_names_as_valid_json() {
+        let pf = vec![IcebergPartitionField {
+            source_id: 2,
+            source_name: "reg\"\\ion".into(),
+            field_id: 1000,
+            name: "reg\"\\ion".into(),
+            transform: PartitionTransform::Identity,
+            avro_type: "string".into(),
+        }];
+        let bytes = encode_partitioned_manifest_file(
+            &[(sample_entry(), vec![PartitionValue::String("us".into())])],
+            r#"{"type":"struct","schema-id":0,"fields":[]}"#,
+            0,
+            0,
+            &pf,
+            b"data",
+        );
+        let (hdr, entries) = decode_partitioned_manifest_file(&bytes).expect("decode escaped r102");
+        let schema_json: serde_json::Value =
+            serde_json::from_slice(&hdr["avro.schema"]).expect("valid avro.schema json");
+        let df = schema_json["fields"].as_array().unwrap().iter().find(|f| f["name"] == "data_file").unwrap();
+        let part = df["type"]["fields"].as_array().unwrap().iter().find(|f| f["name"] == "partition").unwrap();
+        assert_eq!(part["type"]["fields"][0]["name"].as_str(), Some("reg\"\\ion"));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1, vec![PartitionValue::String("us".into())]);
+    }
+
+    #[test]
+    fn rejects_unsupported_non_primitive_r102_partition_type() {
+        let pf = vec![IcebergPartitionField {
+            source_id: 2,
+            source_name: "score".into(),
+            field_id: 1000,
+            name: "score".into(),
+            transform: PartitionTransform::Identity,
+            avro_type: "double".into(),
+        }];
+        let bytes = encode_partitioned_manifest_file(
+            &[(sample_entry(), vec![PartitionValue::Long(42)])],
+            r#"{"type":"struct","schema-id":0,"fields":[]}"#,
+            0,
+            0,
+            &pf,
+            b"data",
+        );
+        let err = decode_partitioned_manifest_file(&bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported partition field type 'double'"),
+            "unexpected err: {err}"
+        );
+    }
 }

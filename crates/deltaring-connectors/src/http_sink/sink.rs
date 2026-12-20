@@ -37,7 +37,12 @@ struct HttpPreparedTokenPayload {
     txn_label: String, epoch_id: u64, chunk_count: usize, total_rows: u64, noop: bool,
 }
 
-struct PreparedEpochChunks { txn_label: String, epoch_id: u64, chunks: Vec<EncodedHttpChunk> }
+struct PreparedEpochChunks {
+    txn_label: String,
+    epoch_id: u64,
+    chunks: Vec<EncodedHttpChunk>,
+    delivered: Vec<AtomicBool>,
+}
 
 /// Parses a numeric `Retry-After` header (integer seconds), capped at [`MAX_RETRY_AFTER_SECS`].
 pub fn parse_retry_after(raw: &str) -> Option<Duration> {
@@ -134,6 +139,11 @@ impl TransactionalTableSink for HttpBulkSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::InvalidInput(
+                "HTTP bulk sink does not support OverwriteTable/OverwritePartition (use append or upsert with body_format=cdc_json)".into(),
+            ));
+        }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_ops.clear();
         self.prepared = None;
@@ -192,7 +202,8 @@ impl TransactionalTableSink for HttpBulkSink {
             txn_label: txn_label.to_string(), epoch_id,
             chunk_count: chunks.len(), total_rows, noop: chunks.is_empty(),
         };
-        self.prepared = Some(PreparedEpochChunks { txn_label: txn_label.to_string(), epoch_id, chunks });
+        let delivered = (0..chunks.len()).map(|_| AtomicBool::new(false)).collect();
+        self.prepared = Some(PreparedEpochChunks { txn_label: txn_label.to_string(), epoch_id, chunks, delivered });
         Ok(PreparedToken(serde_json::to_vec(&payload)
             .map_err(|e| ConnectorError::Protocol(format!("serialize HTTP prepared token: {e}")))?))
     }
@@ -221,9 +232,19 @@ impl TransactionalTableSink for HttpBulkSink {
             max_retries: self.cfg.max_retries, txn_label: &prep.txn_label,
         };
         let total_rows = if prep.chunks.len() <= 1 || self.cfg.parallel_workers <= 1 {
-            prep.chunks.iter().try_fold(0u64, |acc, c| Ok::<u64, ConnectorError>(acc + send_chunk_with_retry(&self.client, &ctx, c)?))?
+            let mut acc = 0u64;
+            for (idx, c) in prep.chunks.iter().enumerate() {
+                if prep.delivered[idx].load(Ordering::Acquire) {
+                    acc += c.row_count;
+                    continue;
+                }
+                let n = send_chunk_with_retry(&self.client, &ctx, c)?;
+                prep.delivered[idx].store(true, Ordering::Release);
+                acc += n;
+            }
+            acc
         } else {
-            send_chunks_parallel(&self.client, &ctx, &prep.chunks, self.cfg.parallel_workers)?
+            send_chunks_parallel(&self.client, &ctx, &prep.chunks, &prep.delivered, self.cfg.parallel_workers)?
         };
         self.prepared = None;
         self.last_committed = Some((p.txn_label, p.epoch_id));
@@ -244,7 +265,8 @@ struct SendCtx<'a> {
 }
 
 fn send_chunks_parallel(
-    client: &SyncHttpClient, ctx: &SendCtx<'_>, chunks: &[EncodedHttpChunk], parallel_workers: usize,
+    client: &SyncHttpClient, ctx: &SendCtx<'_>, chunks: &[EncodedHttpChunk],
+    delivered: &[AtomicBool], parallel_workers: usize,
 ) -> Result<u64, ConnectorError> {
     let (next, aborted) = (AtomicUsize::new(0), AtomicBool::new(false));
     let workers = chunks.len().min(parallel_workers.max(1));
@@ -254,9 +276,14 @@ fn send_chunks_parallel(
             s.spawn(move || -> Result<u64, ConnectorError> {
                 let mut rows = 0u64;
                 while !stop.load(Ordering::Acquire) {
-                    let Some(chunk) = chunks.get(nxt.fetch_add(1, Ordering::Relaxed)) else { break };
+                    let idx = nxt.fetch_add(1, Ordering::Relaxed);
+                    let Some(chunk) = chunks.get(idx) else { break };
+                    if delivered[idx].load(Ordering::Acquire) {
+                        rows += chunk.row_count;
+                        continue;
+                    }
                     match send_chunk_with_retry(&cli, ctx, chunk) {
-                        Ok(n) => rows += n,
+                        Ok(n) => { delivered[idx].store(true, Ordering::Release); rows += n; }
                         Err(e) => { stop.store(true, Ordering::Release); return Err(e); }
                     }
                 }

@@ -12,7 +12,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use deltaring_connector::{
-    resolve_callout_cache_path, run_shadow_diff, ShadowDiffOptions, ShadowDiffReport,
+    redact_secrets, resolve_callout_cache_path, run_shadow_diff, ShadowDiffOptions,
+    ShadowDiffReport,
 };
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
 
@@ -172,7 +173,7 @@ pub fn cmd_shadow_diff(args: &ShadowDiffArgs) -> ExitCode {
             }
         }
         Err(e) => {
-            let je = map_connector_err(&base_bundle.spec, e);
+            let je = redact_shadow_err(&base_bundle.spec, &cand_bundle.spec, e);
             eprintln!("error: {je}");
             ExitCode::from(je.exit_code)
         }
@@ -218,4 +219,37 @@ fn render_shadow_text(r: &ShadowDiffReport) -> String {
         r.guarantees.prod_sink_writes, r.guarantees.external_http_calls, r.guarantees.snapshot_mutated
     ));
     out
+}
+
+fn redact_shadow_err(
+    base_spec: &deltaring_connector::JobSpec,
+    cand_spec: &deltaring_connector::JobSpec,
+    err: deltaring_connector::ConnectorError,
+) -> deltaringd::JobRunError {
+    let mut je = map_connector_err(base_spec, err);
+    let cand_secrets = cand_spec.secret_values();
+    je.message = redact_secrets(&je.message, &cand_secrets);
+    je
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltaring_connector::{parse_job_yaml_expanded, ConnectorError};
+
+    #[test]
+    fn shadow_diff_error_redacts_both_baseline_and_candidate_secrets() {
+        let mk = |pw: &str| {
+            parse_job_yaml_expanded(&format!(
+                "version: 1\nname: sh\nread_mode: full_snapshot\nwrite_mode: append\nsource:\n  kind: postgres\n  host: 127.0.0.1\n  database: db\n  user: u\n  password: '{pw}'\nsink:\n  kind: files\n  format: parquet\n  path: /tmp/out\nstate:\n  checkpoint_dir: /tmp/ckpt\n"
+            ))
+            .unwrap()
+        };
+        let base = mk("BASE_SUPER_SECRET_111");
+        let cand = mk("CAND_ROTATED_SECRET_222");
+        let err = ConnectorError::Transport("auth failed: BASE_SUPER_SECRET_111 vs CAND_ROTATED_SECRET_222".into());
+        let je = redact_shadow_err(&base, &cand, err);
+        assert!(!je.message.contains("BASE_SUPER_SECRET_111"));
+        assert!(!je.message.contains("CAND_ROTATED_SECRET_222"));
+    }
 }

@@ -1,184 +1,22 @@
 //! Atomic Sync Checkpoint Persistence, Durable DLQ Archive & 5-Item Iron Ledger
 //! (`deltaring-connector::runner::checkpoint_store`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use deltaring_core::{deterministic_hash64, DlqErrorCode};
+use deltaring_core::DlqErrorCode;
 use deltaring_state::{CheckpointFs, CheckpointMirrorStats, LocalCheckpointFs};
-use serde::{Deserialize, Serialize};
 
-use crate::lowering::LoweringLedger;
-use crate::model::{ConnectorCheckpointState, ConnectorError, InFlightEpochFence, TableId};
+use crate::model::{ConnectorError, TableId};
 use crate::runner::checkpoint_gc::{AsyncCheckpointReaper, SyncManifestRetention};
 use crate::runner::dlq_codec::wrap_plain_dlq_batch;
-use crate::runner::dlq_store::{write_structured_dlq_parquet, StructuredDlqBatch};
-
-/// Five-item epoch & cumulative conservation ledger (`AGENTS.md` §2.3):
-/// `source_rows + synthesized_rows == sink_committed_rows + filtered_rows + aux_dlq_rows`.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SyncIronLedger {
-    pub source_rows: u64,
-    pub synthesized_rows: u64,
-    pub sink_committed_rows: u64,
-    pub filtered_rows: u64,
-    pub aux_dlq_rows: u64,
-}
-
-fn checked_u64_add(a: u64, b: u64, label: &str) -> Result<u64, ConnectorError> {
-    a.checked_add(b)
-        .ok_or_else(|| ConnectorError::Protocol(format!("Iron Ledger '{label}' u64 overflow")))
-}
-
-impl SyncIronLedger {
-    pub fn verify_conservation(&self) -> Result<(), ConnectorError> {
-        let lhs = u128::from(self.source_rows) + u128::from(self.synthesized_rows);
-        let rhs = u128::from(self.sink_committed_rows)
-            + u128::from(self.filtered_rows)
-            + u128::from(self.aux_dlq_rows);
-        if lhs != rhs {
-            return Err(ConnectorError::Protocol(format!(
-                "5-item Iron Ledger violation: source({}) + synthesized({}) != sink({}) + filtered({}) + dlq({})",
-                self.source_rows,
-                self.synthesized_rows,
-                self.sink_committed_rows,
-                self.filtered_rows,
-                self.aux_dlq_rows
-            )));
-        }
-        Ok(())
-    }
-
-    pub fn absorb_lowering(
-        &mut self,
-        raw_input_rows: u64,
-        lowering: &LoweringLedger,
-    ) -> Result<(), ConnectorError> {
-        if !lowering.is_balanced() {
-            return Err(ConnectorError::Protocol(format!(
-                "unbalanced LoweringLedger: {lowering:?}"
-            )));
-        }
-        let clean_rows = raw_input_rows
-            .checked_sub(lowering.dlq_bypassed_rows)
-            .ok_or_else(|| ConnectorError::Protocol("dlq_bypassed_rows exceeds raw_input_rows".into()))?;
-        let clean_nonzero = clean_rows
-            .checked_sub(lowering.zero_weight_dropped_rows)
-            .ok_or_else(|| ConnectorError::Protocol("zero_weight_dropped_rows exceeds clean_rows".into()))?;
-        let synth_delta = lowering
-            .logical_in_rows
-            .checked_sub(clean_nonzero)
-            .ok_or_else(|| ConnectorError::Protocol("logical_in_rows smaller than clean_nonzero".into()))?;
-        let sink_delta = checked_u64_add(lowering.ordered_stream_rows, lowering.physical_upsert_rows, "sink")
-            .and_then(|v| checked_u64_add(v, lowering.physical_delete_rows, "sink"))
-            .and_then(|v| checked_u64_add(v, lowering.physical_append_rows, "sink"))?;
-        let filtered_delta =
-            checked_u64_add(lowering.cancelled_rows, lowering.zero_weight_dropped_rows, "filtered")?;
-
-        let next = Self {
-            source_rows: checked_u64_add(self.source_rows, raw_input_rows, "source_rows")?,
-            synthesized_rows: checked_u64_add(self.synthesized_rows, synth_delta, "synthesized_rows")?,
-            sink_committed_rows: checked_u64_add(self.sink_committed_rows, sink_delta, "sink_committed_rows")?,
-            filtered_rows: checked_u64_add(self.filtered_rows, filtered_delta, "filtered_rows")?,
-            aux_dlq_rows: checked_u64_add(self.aux_dlq_rows, lowering.dlq_bypassed_rows, "aux_dlq_rows")?,
-        };
-        next.verify_conservation()?;
-        *self = next;
-        Ok(())
-    }
-
-    pub fn merge(&mut self, other: &Self) -> Result<(), ConnectorError> {
-        let next = Self {
-            source_rows: checked_u64_add(self.source_rows, other.source_rows, "source_rows")?,
-            synthesized_rows: checked_u64_add(self.synthesized_rows, other.synthesized_rows, "synthesized_rows")?,
-            sink_committed_rows: checked_u64_add(self.sink_committed_rows, other.sink_committed_rows, "sink_committed_rows")?,
-            filtered_rows: checked_u64_add(self.filtered_rows, other.filtered_rows, "filtered_rows")?,
-            aux_dlq_rows: checked_u64_add(self.aux_dlq_rows, other.aux_dlq_rows, "aux_dlq_rows")?,
-        };
-        next.verify_conservation()?;
-        *self = next;
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PersistedSyncCheckpoint {
-    pub pipeline_id: u32,
-    pub committed_epoch: u64,
-    #[serde(default)]
-    pub table_epochs: BTreeMap<String, u64>,
-    pub iron_ledger: SyncIronLedger,
-    #[serde(default)]
-    pub rotated_dlq_rows: u64,
-    #[serde(default)]
-    pub table_numeric_checksums: BTreeMap<String, BTreeMap<String, i128>>,
-    /// Commercial C2 durable per-table baseline column allowlists (fail-closed across restarts).
-    #[serde(default)]
-    pub baseline_declared_columns: BTreeMap<String, Vec<String>>,
-    pub state: ConnectorCheckpointState,
-    pub checksum_u64: u64,
-}
-
-impl PersistedSyncCheckpoint {
-    pub fn next_table_epoch(&self, table_canonical_key: &str) -> u64 {
-        self.table_epochs
-            .get(table_canonical_key)
-            .copied()
-            .unwrap_or(0)
-            .saturating_add(1)
-    }
-
-    /// Returns a stable persisted ordinal for `table_canonical_key` across restarts & table-set changes.
-    pub fn allocate_table_ordinal(&mut self, table_canonical_key: &str) -> u32 {
-        if let Some(&ord) = self.state.table_ordinals.get(table_canonical_key) {
-            return ord;
-        }
-        let next = self
-            .state
-            .table_ordinals
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        self.state.table_ordinals.insert(table_canonical_key.to_string(), next);
-        next
-    }
-
-    pub fn has_pending_token_for(&self, table: &TableId) -> bool {
-        self.state.pending_sink_tokens.iter().any(|p| &p.table == table)
-    }
-
-    pub fn inflight_fence_for(&self, table: &TableId) -> Option<&InFlightEpochFence> {
-        self.state.inflight_epoch_fences.get(&table.canonical_key())
-    }
-
-    pub fn compute_checksum(&self) -> Result<u64, ConnectorError> {
-        let mut copy = self.clone();
-        copy.checksum_u64 = 0;
-        let bytes = serde_json::to_vec(&copy).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        Ok(deterministic_hash64(&bytes))
-    }
-
-    pub fn seal_checksum(&mut self) -> Result<(), ConnectorError> {
-        self.checksum_u64 = self.compute_checksum()?;
-        Ok(())
-    }
-
-    pub fn verify_checksum(&self) -> Result<(), ConnectorError> {
-        let expected = self.compute_checksum()?;
-        if self.checksum_u64 != expected {
-            return Err(ConnectorError::Protocol(format!(
-                "sync checkpoint checksum mismatch: expected 0x{expected:016x}, got 0x{:016x}",
-                self.checksum_u64
-            )));
-        }
-        Ok(())
-    }
-}
+use crate::runner::dlq_store::{
+    write_structured_dlq_parquet, write_structured_dlq_parquet_staged, StructuredDlqBatch,
+};
+pub use crate::runner::iron_ledger::{PersistedSyncCheckpoint, SyncIronLedger};
 
 pub trait SyncCheckpointStore {
     fn load(&self) -> Result<Option<PersistedSyncCheckpoint>, ConnectorError>;
@@ -196,23 +34,28 @@ pub trait SyncCheckpointStore {
         Ok(())
     }
 
-    /// Durably persists structured Parquet DLQ rows with error codes/columns/redaction and
-    /// disk-quota rotation, returning the count of historical DLQ rows rotated out.
     fn persist_structured_dlq(
-        &mut self,
-        pipeline_id: u32,
-        table_ord: u32,
-        epoch_id: u64,
-        batches: &[StructuredDlqBatch],
+        &mut self, pipeline_id: u32, table_ord: u32, epoch_id: u64, batches: &[StructuredDlqBatch],
     ) -> Result<u64, ConnectorError> {
         let plain: Vec<RecordBatch> = batches.iter().map(|b| b.rows.clone()).collect();
         self.persist_dlq_batches(pipeline_id, table_ord, epoch_id, &plain)?;
         Ok(0)
     }
 
-    fn mirror_stats(&self) -> CheckpointMirrorStats {
-        CheckpointMirrorStats::default()
+    fn stage_structured_dlq(
+        &mut self, pipeline_id: u32, table_ord: u32, epoch_id: u64, batches: &[StructuredDlqBatch],
+    ) -> Result<(u64, Vec<PathBuf>), ConnectorError> {
+        let rows = self.persist_structured_dlq(pipeline_id, table_ord, epoch_id, batches)?;
+        Ok((rows, Vec::new()))
     }
+
+    fn commit_dlq_rotations(&mut self, paths: &[PathBuf]) {
+        for p in paths { let _ = fs::remove_file(p); }
+    }
+
+    fn abort_dlq_rotations(&mut self, _paths: &[PathBuf]) {}
+
+    fn mirror_stats(&self) -> CheckpointMirrorStats { CheckpointMirrorStats::default() }
 }
 
 /// Crash-atomic filesystem checkpoint store (`.tmp` write -> `sync_all` -> `rename` -> dir `fsync`).
@@ -226,6 +69,7 @@ pub struct FsSyncCheckpointStore {
     retain_checkpoints: usize,
     reaper: Option<Arc<AsyncCheckpointReaper>>,
     last_saved_epoch: Option<u64>,
+    staged_dlq_unlinks: BTreeSet<PathBuf>,
 }
 
 impl FsSyncCheckpointStore {
@@ -243,6 +87,7 @@ impl FsSyncCheckpointStore {
             retain_checkpoints: 1,
             reaper: None,
             last_saved_epoch: None,
+            staged_dlq_unlinks: BTreeSet::new(),
         })
     }
 
@@ -275,16 +120,30 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
     }
 
     fn save(&mut self, ckpt: &PersistedSyncCheckpoint) -> Result<(), ConnectorError> {
-        if self.retain_checkpoints > 1 && self.fs.exists("sync_manifest.json")? {
-            if let Ok(prev_bytes) = self.fs.read("sync_manifest.json") {
-                let prev_ep = self.last_saved_epoch.unwrap_or_else(|| {
-                    serde_json::from_slice::<PersistedSyncCheckpoint>(&prev_bytes).ok().map_or(0, |c| c.committed_epoch)
-                });
-                if !self.fs.is_mirrored() {
-                    SyncManifestRetention::archive_current_before_save(&self.dir, prev_ep, self.retain_checkpoints)?;
-                } else {
-                    let hist_rel = format!("history/sync_manifest_e{prev_ep:08}.json");
-                    if !self.fs.exists(&hist_rel).unwrap_or(false) { let _ = self.fs.write_atomic(&hist_rel, &prev_bytes); }
+        let mut epoch_advanced = false;
+        if self.retain_checkpoints > 1 {
+            let (prev_ep, cached_bytes) = match self.last_saved_epoch {
+                Some(ep) => (Some(ep), None),
+                None if self.fs.exists("sync_manifest.json")? => {
+                    let raw = self.fs.read("sync_manifest.json").ok();
+                    let ep = raw.as_deref()
+                        .and_then(|b| serde_json::from_slice::<PersistedSyncCheckpoint>(b).ok())
+                        .map(|c| c.committed_epoch);
+                    (ep, raw)
+                }
+                None => (None, None),
+            };
+            if let Some(prev) = prev_ep {
+                if ckpt.committed_epoch > prev {
+                    epoch_advanced = true;
+                    if !self.fs.is_mirrored() {
+                        SyncManifestRetention::archive_current_before_save(&self.dir, prev, self.retain_checkpoints)?;
+                    } else if let Some(prev_bytes) = cached_bytes.or_else(|| self.fs.read("sync_manifest.json").ok()) {
+                        let hist_rel = format!("history/sync_manifest_e{prev:08}.json");
+                        if !self.fs.exists(&hist_rel).unwrap_or(false) {
+                            let _ = self.fs.write_atomic(&hist_rel, &prev_bytes);
+                        }
+                    }
                 }
             }
         }
@@ -298,51 +157,58 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
         if st.mirror_lagging && st.mirror_write_errors_total == mirror_errs_before {
             let _ = self.fs.catchup_mirror(&["sync_manifest.json".to_string()]);
         }
-        if self.retain_checkpoints > 1 && !self.fs.is_mirrored() {
-            SyncManifestRetention::prune_after_save(&self.dir, self.retain_checkpoints, self.reaper.as_deref());
+        if self.retain_checkpoints > 1 && epoch_advanced {
+            if !self.fs.is_mirrored() {
+                SyncManifestRetention::prune_after_save(&self.dir, self.retain_checkpoints, self.reaper.as_deref());
+            } else {
+                SyncManifestRetention::prune_via_fs(self.fs.as_ref(), self.retain_checkpoints);
+            }
         }
         Ok(())
     }
 
     fn persist_dlq_batches(
-        &mut self,
-        pipeline_id: u32,
-        table_ord: u32,
-        epoch_id: u64,
-        batches: &[RecordBatch],
+        &mut self, pipeline_id: u32, table_ord: u32, epoch_id: u64, batches: &[RecordBatch],
     ) -> Result<(), ConnectorError> {
         let tid = TableId::new("default", format!("t{table_ord}"));
-        let structured: Vec<StructuredDlqBatch> = batches
-            .iter()
-            .filter(|b| b.num_rows() > 0)
-            .map(|b| wrap_plain_dlq_batch(&tid, None, 0, b.clone(), DlqErrorCode::ParseError, None))
-            .collect();
+        let structured: Vec<StructuredDlqBatch> = batches.iter().filter(|b| b.num_rows() > 0)
+            .map(|b| wrap_plain_dlq_batch(&tid, None, 0, b.clone(), DlqErrorCode::ParseError, None)).collect();
         let _ = self.persist_structured_dlq(pipeline_id, table_ord, epoch_id, &structured)?;
         Ok(())
     }
 
     fn persist_structured_dlq(
-        &mut self,
-        pipeline_id: u32,
-        table_ord: u32,
-        epoch_id: u64,
-        batches: &[StructuredDlqBatch],
+        &mut self, pipeline_id: u32, table_ord: u32, epoch_id: u64, batches: &[StructuredDlqBatch],
     ) -> Result<u64, ConnectorError> {
         let secret_refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
         write_structured_dlq_parquet(
-            &self.dlq_dir,
-            pipeline_id,
-            table_ord,
-            epoch_id,
-            batches,
-            self.max_dlq_bytes,
-            &secret_refs,
+            &self.dlq_dir, pipeline_id, table_ord, epoch_id, batches, self.max_dlq_bytes, &secret_refs,
         )
     }
 
-    fn mirror_stats(&self) -> CheckpointMirrorStats {
-        self.fs.mirror_stats()
+    fn stage_structured_dlq(
+        &mut self, pipeline_id: u32, table_ord: u32, epoch_id: u64, batches: &[StructuredDlqBatch],
+    ) -> Result<(u64, Vec<PathBuf>), ConnectorError> {
+        let secret_refs: Vec<&str> = self.secrets.iter().map(String::as_str).collect();
+        let (rows, paths) = write_structured_dlq_parquet_staged(
+            &self.dlq_dir, pipeline_id, table_ord, epoch_id, batches, self.max_dlq_bytes, &secret_refs, &self.staged_dlq_unlinks,
+        )?;
+        for p in &paths { self.staged_dlq_unlinks.insert(p.clone()); }
+        Ok((rows, paths))
     }
+
+    fn commit_dlq_rotations(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.staged_dlq_unlinks.remove(p);
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    fn abort_dlq_rotations(&mut self, paths: &[PathBuf]) {
+        for p in paths { self.staged_dlq_unlinks.remove(p); }
+    }
+
+    fn mirror_stats(&self) -> CheckpointMirrorStats { self.fs.mirror_stats() }
 }
 
 /// Deterministic in-memory checkpoint store with durable DLQ archive for fault-injection tests.

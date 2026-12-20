@@ -60,15 +60,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         transform: Option<&mut Box<dyn BatchTransformStage>>,
     ) -> Result<(), ConnectorError> {
         let decision = evaluate_new_columns(
-            source_table,
-            observed_schema,
-            &self.new_column_guard,
-            &self.ckpt.baseline_declared_columns,
+            source_table, observed_schema, &self.new_column_guard, &self.ckpt.baseline_declared_columns,
         );
         if let Some(baseline) = decision.baseline_to_persist {
-            self.ckpt
-                .baseline_declared_columns
-                .insert(source_table.canonical_key(), baseline);
+            self.ckpt.baseline_declared_columns.insert(source_table.canonical_key(), baseline);
             self.ckpt_store.save(&self.ckpt)?;
         }
         match decision.action {
@@ -77,8 +72,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 Some(tr) => tr.register_fail_closed_mask_columns(&cols),
                 None => Err(guard_rejection_error(format!(
                     "C2 new_column_policy=mask_default for '{}' requires an active privacy_mask transform stage (undeclared columns {:?})",
-                    source_table.qualified_name(),
-                    cols
+                    source_table.qualified_name(), cols
                 ))),
             },
             NewColumnAction::PauseTable { reason } => Err(guard_rejection_error(reason)),
@@ -91,30 +85,25 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         source_table: &TableId,
         observed_schema: &Schema,
     ) -> Result<(), ConnectorError> {
-        let decision = evaluate_new_columns(
-            source_table,
-            observed_schema,
-            &self.new_column_guard,
-            &self.ckpt.baseline_declared_columns,
+        let mut tr = self.transforms.remove(source_table);
+        let res = self.enforce_new_column_guard_with_stage(source_table, observed_schema, tr.as_mut());
+        if let Some(t) = tr { self.transforms.insert(source_table.clone(), t); }
+        res
+    }
+
+    /// Evaluates the C2 guard for a routed join source table against the shared routed transform.
+    pub(crate) fn enforce_new_column_guard_for_routed(
+        &mut self,
+        source_table: &TableId,
+        target_sink_id: &TableId,
+        observed_schema: &Schema,
+    ) -> Result<(), ConnectorError> {
+        let mut slot = self.routed_sinks.remove(target_sink_id);
+        let res = self.enforce_new_column_guard_with_stage(
+            source_table, observed_schema, slot.as_mut().map(|s| &mut s.transform),
         );
-        if let Some(baseline) = decision.baseline_to_persist {
-            self.ckpt
-                .baseline_declared_columns
-                .insert(source_table.canonical_key(), baseline);
-            self.ckpt_store.save(&self.ckpt)?;
-        }
-        match decision.action {
-            NewColumnAction::Allow => Ok(()),
-            NewColumnAction::MaskColumns(cols) => match self.transforms.get_mut(source_table) {
-                Some(tr) => tr.register_fail_closed_mask_columns(&cols),
-                None => Err(guard_rejection_error(format!(
-                    "C2 new_column_policy=mask_default for '{}' requires an active privacy_mask transform stage (undeclared columns {:?})",
-                    source_table.qualified_name(),
-                    cols
-                ))),
-            },
-            NewColumnAction::PauseTable { reason } => Err(guard_rejection_error(reason)),
-        }
+        if let Some(s) = slot { self.routed_sinks.insert(target_sink_id.clone(), s); }
+        res
     }
 
     /// Quarantines a table during startup registration (e.g. offline `ALTER TABLE ADD COLUMN`
@@ -199,6 +188,16 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self.ckpt = recovered_ckpt;
         let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
         transform.reconcile_on_startup(cur_table_epoch)?;
+        self.enforce_new_column_guard_with_stage(
+            &left_spec.id,
+            left_spec.schema.as_ref(),
+            Some(&mut transform),
+        )?;
+        self.enforce_new_column_guard_with_stage(
+            &right_spec.id,
+            right_spec.schema.as_ref(),
+            Some(&mut transform),
+        )?;
         let out_spec = transform.output_table_spec(&left_spec)?;
         let eff_spec = TableSpec::new(sink_id.clone(), out_spec.schema, out_spec.pk_columns);
         let cfg = SyncRunnerConfig {
@@ -324,13 +323,16 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let Some(slot) = self.routed_sinks.get_mut(target_sink_id) else {
             return Ok(Vec::new());
         };
-        let _ = drain_pending_2pc_for_table(&mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+        let drained = drain_pending_2pc_for_table(&mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store)?;
         if slot.needs_window1_abort {
             let tbl_key = slot.sink.table_id().canonical_key();
             let orphan_epoch = self.ckpt.next_table_epoch(&tbl_key);
             let lbl = deterministic_txn_label(self.pipeline_id, slot.table_ord, orphan_epoch);
             slot.sink.abort_by_label(&lbl, None)?;
             slot.needs_window1_abort = false;
+        }
+        if drained > 0 {
+            slot.transform.publish_pending_w2_epoch()?;
         }
         let cfg = SyncRunnerConfig {
             pipeline_id: self.pipeline_id,

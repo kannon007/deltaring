@@ -44,6 +44,7 @@ pub struct OfficialMongoBackend {
     max_bson_object_size: usize,
     cs_last_resume_token: Option<Vec<u8>>,
     cs_seek_after: Option<Vec<u8>>,
+    cs_start_after_invalidate: bool,
     cs_event_seq: u64,
 }
 
@@ -102,6 +103,7 @@ impl OfficialMongoBackend {
             cs_stream: None,
             cs_last_resume_token: None,
             cs_seek_after: None,
+            cs_start_after_invalidate: false,
             cs_event_seq: 0,
         })
     }
@@ -113,6 +115,11 @@ impl OfficialMongoBackend {
     fn scrub_err(&self, context: &str, err: impl std::fmt::Display) -> ConnectorError {
         let refs: Vec<&str> = self.cfg.password.as_deref().into_iter().collect();
         ConnectorError::Transport(redact_secrets(&format!("{context}: {err}"), &refs))
+    }
+
+    fn change_stream_timeout(&self) -> Duration {
+        let max_await = Duration::from_millis(u64::from(self.cfg.change_stream_max_await_ms));
+        self.cfg.io_timeout.max(max_await.saturating_add(Duration::from_secs(1)))
     }
 
     fn ensure_replset_for_cdc(&self) -> Result<(), ConnectorError> {
@@ -131,7 +138,11 @@ impl OfficialMongoBackend {
         }
     }
 
-    fn open_change_stream(&mut self, resume_after: Option<&[u8]>) -> Result<(), ConnectorError> {
+    fn open_change_stream(
+        &mut self,
+        resume_after: Option<&[u8]>,
+        use_start_after: bool,
+    ) -> Result<(), ConnectorError> {
         self.ensure_replset_for_cdc()?;
         self.close_change_stream();
         let db = self.client.database(&self.cfg.database);
@@ -141,24 +152,35 @@ impl OfficialMongoBackend {
         };
         let update_lookup = self.cfg.full_document_update_lookup;
         let max_await = Duration::from_millis(u64::from(self.cfg.change_stream_max_await_ms));
+        let op_timeout = self.change_stream_timeout();
 
         let stream = self
             .rt
             .block_on(async {
-                let mut watch = db.watch().max_await_time(max_await);
-                if update_lookup {
-                    watch = watch.full_document(FullDocumentType::UpdateLookup);
-                }
-                if let Some(tok) = resume_tok {
-                    watch = watch.resume_after(tok);
-                }
-                watch.await
+                tokio::time::timeout(op_timeout, async {
+                    let mut watch = db.watch().max_await_time(max_await);
+                    if update_lookup {
+                        watch = watch.full_document(FullDocumentType::UpdateLookup);
+                    }
+                    if let Some(tok) = resume_tok {
+                        watch = if use_start_after {
+                            watch.start_after(tok)
+                        } else {
+                            watch.resume_after(tok)
+                        };
+                    }
+                    watch.await
+                })
+                .await
             })
+            .map_err(|_| ConnectorError::Transport("MongoDB Change Stream watch timed out".into()))?
             .map_err(|e| self.scrub_err("MongoDB Change Stream watch failed", e))?;
 
         if let Some(tok) = stream.resume_token() {
             self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
         }
+        self.cs_seek_after = None;
+        self.cs_start_after_invalidate = false;
         self.cs_stream = Some(stream);
         Ok(())
     }
@@ -176,9 +198,11 @@ impl MongoCollectionBackend for OfficialMongoBackend {
     fn list_collections(&mut self) -> Result<Vec<TableId>, ConnectorError> {
         let db_name = self.cfg.database.clone();
         let db = self.client.database(&db_name);
+        let io_timeout = self.cfg.io_timeout;
         let names = self
             .rt
-            .block_on(async { db.list_collection_names().await })
+            .block_on(async { tokio::time::timeout(io_timeout, db.list_collection_names()).await })
+            .map_err(|_| ConnectorError::Transport("MongoDB list_collection_names timed out".into()))?
             .map_err(|e| self.scrub_err("MongoDB list_collection_names failed", e))?;
         let mut out: Vec<TableId> = names
             .into_iter()
@@ -192,12 +216,8 @@ impl MongoCollectionBackend for OfficialMongoBackend {
     fn sample_docs(&mut self, coll: &TableId, limit: usize) -> Result<Vec<String>, ConnectorError> {
         let opts = FindOptions::builder().limit(limit.max(1) as i64).build();
         let docs = run_find_docs(
-            &self.rt,
-            &self.client,
-            self.cfg.password.as_deref(),
-            coll,
-            doc! {},
-            opts,
+            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
+            coll, doc! {}, opts,
         )?;
         docs.into_iter().map(doc_to_canonical_extjson_string).collect()
     }
@@ -209,12 +229,8 @@ impl MongoCollectionBackend for OfficialMongoBackend {
         target_rows: usize,
     ) -> Result<(Option<String>, bool), ConnectorError> {
         find_next_id_bound(
-            &self.rt,
-            &self.client,
-            self.cfg.password.as_deref(),
-            coll,
-            after_id,
-            target_rows,
+            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
+            coll, after_id, target_rows,
         )
     }
 
@@ -225,12 +241,8 @@ impl MongoCollectionBackend for OfficialMongoBackend {
         upper_incl: Option<&str>,
     ) -> Result<Vec<String>, ConnectorError> {
         scan_collection_id_range(
-            &self.rt,
-            &self.client,
-            self.cfg.password.as_deref(),
-            coll,
-            lower_excl,
-            upper_incl,
+            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
+            coll, lower_excl, upper_incl,
         )
     }
 
@@ -241,7 +253,7 @@ impl MongoCollectionBackend for OfficialMongoBackend {
     fn latest_resume_cursor(&mut self) -> Result<OpaqueCursor, ConnectorError> {
         self.ensure_replset_for_cdc()?;
         if self.cs_last_resume_token.is_none() {
-            self.open_change_stream(None)?;
+            self.open_change_stream(None, false)?;
         }
         let tok = self.cs_last_resume_token.clone().ok_or_else(|| {
             ConnectorError::Protocol("MongoDB Change Stream missing postBatchResumeToken".into())
@@ -254,29 +266,46 @@ impl MongoCollectionBackend for OfficialMongoBackend {
             return Ok(());
         }
         self.cs_seek_after = Some(cursor.raw_bytes().to_vec());
-        self.open_change_stream(Some(cursor.raw_bytes()))
+        self.cs_start_after_invalidate = false;
+        self.open_change_stream(Some(cursor.raw_bytes()), false)
     }
 
     fn next_change(&mut self) -> Result<Option<MongoChangeRecord>, ConnectorError> {
         if self.cs_stream.is_none() {
+            let use_start_after = self.cs_start_after_invalidate;
             let resume = self.cs_seek_after.clone().or_else(|| self.cs_last_resume_token.clone());
-            self.open_change_stream(resume.as_deref())?;
+            self.open_change_stream(resume.as_deref(), use_start_after)?;
         }
+        let cs_timeout = self.change_stream_timeout();
         loop {
-            let next_res = {
+            let timed_res = {
                 let Some(stream) = self.cs_stream.as_mut() else { return Ok(None); };
-                let res = self.rt.block_on(stream.next_if_any());
+                let res = self.rt.block_on(async {
+                    tokio::time::timeout(cs_timeout, stream.next_if_any()).await
+                });
                 (res, stream.resume_token())
             };
-            if let Some(tok) = next_res.1 {
+            if let Some(tok) = timed_res.1 {
                 self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
             }
-            let Some(ev) = next_res.0.map_err(|e| self.scrub_err("MongoDB Change Stream getMore failed", e))? else {
+            let next_res = match timed_res.0 {
+                Ok(r) => r,
+                Err(_) => {
+                    self.close_change_stream();
+                    return Err(ConnectorError::Transport("MongoDB Change Stream getMore timed out".into()));
+                }
+            };
+            let Some(ev) = next_res.map_err(|e| {
+                self.close_change_stream();
+                self.scrub_err("MongoDB Change Stream getMore failed", e)
+            })? else {
                 return Ok(None);
             };
             let ev_tok = encode_resume_token(&ev.id)?;
             self.cs_last_resume_token = Some(ev_tok.clone());
             if ev.operation_type == OperationType::Invalidate {
+                self.cs_start_after_invalidate = true;
+                self.cs_seek_after = None;
                 self.close_change_stream();
                 return Ok(None);
             }
@@ -302,41 +331,48 @@ impl MongoCollectionBackend for OfficialMongoBackend {
 
     fn truncate_collection(&mut self, coll: &TableId) -> Result<(), ConnectorError> {
         let collection = self.client.database(&coll.namespace).collection::<Document>(&coll.name);
+        let io_timeout = self.cfg.io_timeout;
         self.rt
-            .block_on(async { collection.delete_many(doc! {}).await })
+            .block_on(async { tokio::time::timeout(io_timeout, collection.delete_many(doc! {})).await })
+            .map_err(|_| ConnectorError::Transport("MongoDB truncate delete_many timed out".into()))?
             .map_err(|e| self.scrub_err("MongoDB truncate delete_many failed", e))?;
         Ok(())
     }
 
     fn execute_bulk_write(&mut self, coll: &TableId, ops: &[MongoBulkOp]) -> Result<u64, ConnectorError> {
         execute_ordered_bulk_write(
-            &self.rt,
-            &self.client,
-            self.cfg.password.as_deref(),
-            self.max_bson_object_size,
-            coll,
-            ops,
+            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
+            self.max_bson_object_size, coll, ops,
         )
     }
 
     fn is_epoch_committed(&mut self, db: &str, label: &str) -> Result<bool, ConnectorError> {
         let collection = self.client.database(db).collection::<Document>(MONGO_LEDGER_COLLECTION);
+        let io_timeout = self.cfg.io_timeout;
         let found = self
             .rt
-            .block_on(async { collection.find_one(doc! { "_id": label }).await })
+            .block_on(async {
+                tokio::time::timeout(io_timeout, collection.find_one(doc! { "_id": label })).await
+            })
+            .map_err(|_| ConnectorError::Transport("MongoDB ledger lookup timed out".into()))?
             .map_err(|e| self.scrub_err("MongoDB ledger lookup failed", e))?;
         Ok(found.is_some())
     }
 
     fn record_epoch_committed(&mut self, db: &str, label: &str) -> Result<(), ConnectorError> {
         let collection = self.client.database(db).collection::<Document>(MONGO_LEDGER_COLLECTION);
+        let io_timeout = self.cfg.io_timeout;
         self.rt
             .block_on(async {
-                collection
-                    .replace_one(doc! { "_id": label }, doc! { "_id": label, "committed": true })
-                    .upsert(true)
-                    .await
+                tokio::time::timeout(
+                    io_timeout,
+                    collection
+                        .replace_one(doc! { "_id": label }, doc! { "_id": label, "committed": true })
+                        .upsert(true),
+                )
+                .await
             })
+            .map_err(|_| ConnectorError::Transport("MongoDB ledger commit timed out".into()))?
             .map_err(|e| self.scrub_err("MongoDB ledger commit failed", e))?;
         Ok(())
     }

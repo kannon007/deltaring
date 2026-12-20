@@ -20,6 +20,7 @@ pub const DEFAULT_SIDECAR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_SIDECAR_MAX_RESPAWNS: u64 = 5;
 pub const DEFAULT_SIDECAR_MAX_STDERR_BYTES: usize = 64 * 1024;
 pub const DEFAULT_SIDECAR_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
+const RSS_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 pub fn default_sidecar_env_allowlist() -> Vec<String> {
     vec![
@@ -65,13 +66,14 @@ pub trait SidecarTransport: Send {
 
 pub struct ChildProcessSidecarTransport {
     child: Child,
-    rx: Receiver<Result<Option<SidecarFrame>, SidecarError>>,
+    rx: Option<Receiver<Result<Option<SidecarFrame>, SidecarError>>>,
     reader_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     writer: SidecarFrameWriter<BufWriter<ChildStdin>>,
     rpc_timeout: Duration,
     max_memory_bytes: Option<u64>,
+    last_rss_check: Option<Instant>,
     terminated: bool,
 }
 
@@ -154,13 +156,14 @@ impl ChildProcessSidecarTransport {
 
         Ok(Self {
             child,
-            rx,
+            rx: Some(rx),
             reader_thread: Some(reader_thread),
             stderr_thread,
             stderr_tail,
             writer: SidecarFrameWriter::with_max_frame_bytes(BufWriter::new(stdin), max_frame),
             rpc_timeout: limits.rpc_timeout.max(Duration::from_millis(10)),
             max_memory_bytes: limits.max_memory_bytes,
+            last_rss_check: None,
             terminated: false,
         })
     }
@@ -173,6 +176,11 @@ impl ChildProcessSidecarTransport {
 
     fn check_rss_limit(&mut self) -> Result<(), SidecarError> {
         let Some(limit) = self.max_memory_bytes else { return Ok(()); };
+        let now = Instant::now();
+        if self.last_rss_check.is_some_and(|prev| now.duration_since(prev) < RSS_CHECK_INTERVAL) {
+            return Ok(());
+        }
+        self.last_rss_check = Some(now);
         if let Some(rss) = read_child_rss_bytes(self.child.id()) {
             if rss > limit {
                 self.terminate();
@@ -201,7 +209,10 @@ impl SidecarTransport for ChildProcessSidecarTransport {
                 return Err(SidecarError::Timeout(self.rpc_timeout));
             }
             let slice = (deadline - now).min(Duration::from_millis(50));
-            match self.rx.recv_timeout(slice) {
+            let Some(rx) = self.rx.as_ref() else {
+                return Ok(None);
+            };
+            match rx.recv_timeout(slice) {
                 Ok(res) => return res,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return Ok(None),
@@ -211,6 +222,7 @@ impl SidecarTransport for ChildProcessSidecarTransport {
     fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
+            let _ = self.rx.take();
             let _ = self.child.kill();
             let _ = self.child.wait();
             if let Some(h) = self.reader_thread.take() {

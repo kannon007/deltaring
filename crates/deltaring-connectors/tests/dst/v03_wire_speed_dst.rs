@@ -177,13 +177,28 @@ pub fn verify_iceberg_stream_and_concurrent_compact_cas_gc(seed: u64) {
         Vec::new(),
     )
     .unwrap();
-    let receipt = commit_initial_load_files_atomic(&mut committer, init_files.clone(), 1, true).unwrap();
+    let test_schema = iceberg_test_schema();
+    let receipt = commit_initial_load_files_atomic(
+        &mut committer,
+        init_files.clone(),
+        Some(&test_schema),
+        1,
+        true,
+    )
+    .unwrap();
     assert_eq!(receipt.metadata_version, 1);
     assert_eq!(receipt.added_records, 600);
     assert_eq!(committer.current_metadata().unwrap().snapshots.len(), 1);
 
     // 2. Reject second require_empty_table=true commit on non-empty table.
-    let err = commit_initial_load_files_atomic(&mut committer, init_files, 2, true).unwrap_err();
+    let err = commit_initial_load_files_atomic(
+        &mut committer,
+        init_files,
+        Some(&test_schema),
+        2,
+        true,
+    )
+    .unwrap_err();
     assert!(
         matches!(err, LakehouseError::InvalidInput(ref m) if m.contains("non-empty")),
         "expected non-empty guard error, got {err:?}"

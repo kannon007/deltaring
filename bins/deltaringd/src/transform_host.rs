@@ -22,7 +22,9 @@ use deltaring_ring::{
 use deltaring_state::{CheckpointFs, FjallStateStore, VNodeState};
 use deltaring_wasm::{WasmHotSwapHandle, WasmRuntimeEngine, DEFAULT_BASE_FUEL};
 
-use crate::callout_host::{append_callout_output_field, build_callout_pre_enricher};
+use crate::callout_host::{
+    append_callout_output_field, build_callout_pre_enricher, CalloutCacheRegistry,
+};
 use crate::transform_m2::{
     append_wasm_output_fields, build_privacy_cartridge_for_table, build_routed_join_stage,
     build_standalone_wasm_cartridge, make_wasm_reload_fn, open_job_checkpoint_mirror_fs,
@@ -47,6 +49,7 @@ pub struct DefaultJobHost {
     shadow_replay_mode: bool,
     shadow_callout_cache_path: Option<PathBuf>,
     gc_reaper: Arc<AsyncCheckpointReaper>,
+    callout_caches: CalloutCacheRegistry,
 }
 
 impl DefaultJobHost {
@@ -61,6 +64,7 @@ impl DefaultJobHost {
             shadow_replay_mode: false,
             shadow_callout_cache_path: None,
             gc_reaper: Arc::new(AsyncCheckpointReaper::spawn()),
+            callout_caches: CalloutCacheRegistry::default(),
         }
     }
 
@@ -227,6 +231,7 @@ impl JobConnectorHost for DefaultJobHost {
                 self.dry_run_mode,
                 self.shadow_replay_mode,
                 self.shadow_callout_cache_path.as_deref(),
+                &mut self.callout_caches,
             )?),
             None => None,
         };
@@ -255,12 +260,14 @@ impl JobConnectorHost for DefaultJobHost {
             wasm_engine = Some(eng);
         }
 
+        let mut standalone_wasm = false;
         if let Some(ref wcfg) = tx.wasm {
             if handles.is_empty() {
                 let (cart, handle, eng) = build_standalone_wasm_cartridge(wcfg, self.embedded_wasm.as_deref())?;
                 operators.push(cart);
                 handles.push(handle);
                 wasm_engine = Some(eng);
+                standalone_wasm = true;
             }
         }
         if let Some(ref priv_cfg) = tx.privacy {
@@ -282,7 +289,7 @@ impl JobConnectorHost for DefaultJobHost {
             let store = Arc::new(FjallStateStore::open_with_max_undo(
                 &fjall_dir,
                 cache_bytes,
-                retain.max(4),
+                retain.max(32),
             )?);
             runtime = runtime.with_mode_b(store);
             let ckpt_fs = wrap_ring_checkpoint_fs(spec, &ring_dir, &format!("ring/t{table_ord}"))?;
@@ -331,8 +338,10 @@ impl JobConnectorHost for DefaultJobHost {
             if let Some(ref t) = topo_probe {
                 s = probe_topology_schema(t, &s)?;
             }
-            if let Some(ref w) = wasm_probe {
-                s = append_wasm_output_fields(&s, w)?;
+            if standalone_wasm {
+                if let Some(ref w) = wasm_probe {
+                    s = append_wasm_output_fields(&s, w)?;
+                }
             }
             Ok(s)
         }));

@@ -2,10 +2,13 @@
 //! Strictly deterministic, zero-wall-clock, `#![forbid(unsafe_code)]`.
 
 use std::fmt;
+use std::io::{self, BufReader, Read, Write};
+use std::time::Duration;
 
 use deltaring_core::CoreError;
 
 use deltaring_connector::dblog::DbLogError;
+use crate::tls_transport::{BufferedTransport, DEFAULT_READ_BUF_BYTES};
 
 /// Microseconds between Unix epoch (`1970-01-01`) and PostgreSQL epoch (`2000-01-01`).
 pub const PG_EPOCH_UNIX_OFFSET_US: i64 = 946_684_800_000_000;
@@ -187,6 +190,47 @@ pub fn encode_primary_keepalive(msg: &PrimaryKeepalive) -> [u8; 18] {
     out[9..17].copy_from_slice(&msg.server_ts_us.to_be_bytes());
     out[17] = u8::from(msg.reply_requested);
     out
+}
+
+/// Buffered replication stream tracking buffered unread bytes & current `SO_RCVTIMEO`
+/// so hot-path WAL frame reads skip redundant `setsockopt(SO_RCVTIMEO)` syscalls.
+pub(crate) struct ReplicStream {
+    reader: BufReader<BufferedTransport>,
+    cur_read_timeout: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) timeout_syscalls: usize,
+}
+
+impl ReplicStream {
+    pub(crate) fn new(transport: BufferedTransport, initial_timeout: Duration) -> Self {
+        Self {
+            reader: BufReader::with_capacity(DEFAULT_READ_BUF_BYTES, transport),
+            cur_read_timeout: Some(initial_timeout),
+            #[cfg(test)]
+            timeout_syscalls: 0,
+        }
+    }
+    #[inline] pub(crate) fn is_tls(&self) -> bool { self.reader.get_ref().is_tls() }
+    #[inline] pub(crate) fn buffer_len(&self) -> usize { self.reader.buffer().len() }
+    pub(crate) fn ensure_read_timeout(&mut self, dur: Duration) -> io::Result<()> {
+        if self.cur_read_timeout == Some(dur) {
+            return Ok(());
+        }
+        self.reader.get_ref().set_read_timeout(Some(dur))?;
+        self.cur_read_timeout = Some(dur);
+        #[cfg(test)]
+        { self.timeout_syscalls += 1; }
+        Ok(())
+    }
+}
+
+impl Read for ReplicStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.reader.read(buf) }
+}
+
+impl Write for ReplicStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> { self.reader.get_mut().write(buf) }
+    fn flush(&mut self) -> io::Result<()> { self.reader.get_mut().flush() }
 }
 
 #[cfg(test)]

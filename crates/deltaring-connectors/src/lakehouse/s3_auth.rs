@@ -2,64 +2,35 @@
 //!
 //! Pure Safe-Rust synchronous credential chain (zero `tokio`) supporting:
 //! `static -> env -> EKS IRSA (STS AssumeRoleWithWebIdentity) -> ECS metadata -> EC2 IMDSv2 (1s) -> ~/.aws/credentials -> anonymous`,
-//! with thread-safe `Arc<Mutex<Option<CachedAwsCreds>>>` 60s pre-expiry caching (0 HTTP on hot path)
-//! and `invalidate()` refresh on `403 ExpiredToken`.
+//! with single-flight refresh locking, generation-guarded caching (60s pre-expiry, 15s anonymous TTL),
+//! and `invalidate()` refresh on `401`/`403`.
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deltaring_connector::{S3AuthMode, S3EndpointSpec, TlsConfigSpec};
-use serde::Deserialize;
 
 use crate::error::LakehouseError;
 use crate::http_sync::{uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
+pub use crate::lakehouse::s3_auth_parse::{AwsCredentials, S3CredEndpoints};
+pub(crate) use crate::lakehouse::s3_auth_parse::{
+    parse_aws_credentials_ini, parse_metadata_creds_json, static_creds_from_parts, CachedAwsCreds,
+    S3CredParams, ANONYMOUS_FALLBACK_TTL_SECS, REFRESH_SKEW_SECS,
+};
 use crate::lakehouse::s3_sigv4::{extract_xml_tag, parse_iso8601_ms, xml_unescape};
 
-const REFRESH_SKEW_SECS: i64 = 60;
 const DEFAULT_IMDS_BASE: &str = "http://169.254.169.254";
 const DEFAULT_ECS_BASE: &str = "http://169.254.170.2";
 const IMDS_TOKEN_TTL_SECS: &str = "21600";
 
-/// Resolved AWS / S3-compatible signing credentials.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AwsCredentials {
-    pub access_key: String,
-    pub secret_key: String,
-    pub session_token: Option<String>,
-}
-
-/// Optional endpoint & environment overrides for deterministic offline tests and custom clouds.
-#[derive(Clone, Debug, Default)]
-pub struct S3CredEndpoints {
-    pub imds_base_url: Option<String>,
-    pub ecs_base_url: Option<String>,
-    pub sts_endpoint: Option<String>,
-    pub credentials_file: Option<PathBuf>,
-    pub imds_timeout: Option<Duration>,
-    pub env_overrides: BTreeMap<String, String>,
-}
-
-#[derive(Clone, Debug)]
-struct CachedAwsCreds {
-    creds: Option<AwsCredentials>,
-    expires_at_secs: Option<i64>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct S3CredParams {
-    pub auth_mode: S3AuthMode,
-    pub region: String,
-    pub static_creds: Option<AwsCredentials>,
-    pub role_arn: Option<String>,
-    pub web_identity_token_file: Option<String>,
-    pub profile: Option<String>,
-    pub tls: Option<TlsConfigSpec>,
-    pub endpoints: S3CredEndpoints,
+#[derive(Default, Debug)]
+struct CredCacheState {
+    entry: Option<CachedAwsCreds>,
+    generation: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -73,19 +44,8 @@ struct ProviderInner {
 #[derive(Clone, Debug)]
 pub struct S3CredProvider {
     inner: Arc<ProviderInner>,
-    cache: Arc<Mutex<Option<CachedAwsCreds>>>,
-}
-
-#[derive(Deserialize)]
-struct MetadataCredsJson {
-    #[serde(rename = "AccessKeyId")]
-    access_key_id: String,
-    #[serde(rename = "SecretAccessKey")]
-    secret_access_key: String,
-    #[serde(rename = "Token", alias = "SessionToken", default)]
-    token: Option<String>,
-    #[serde(rename = "Expiration", default)]
-    expiration: Option<String>,
+    cache: Arc<Mutex<CredCacheState>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl S3CredProvider {
@@ -129,7 +89,11 @@ impl S3CredProvider {
             connect_timeout: imds_timeout, io_timeout: imds_timeout,
             max_response_bytes: 256 * 1024, max_redirects: 1, tls: None,
         })?;
-        Ok(Self { inner: Arc::new(ProviderInner { params, sts_http, meta_http }), cache: Arc::new(Mutex::new(None)) })
+        Ok(Self {
+            inner: Arc::new(ProviderInner { params, sts_http, meta_http }),
+            cache: Arc::new(Mutex::new(CredCacheState::default())),
+            refresh_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Returns a new provider with injectable IMDS/ECS/STS endpoints and env overrides (for offline tests).
@@ -141,7 +105,8 @@ impl S3CredProvider {
 
     pub fn auth_mode(&self) -> S3AuthMode { self.inner.params.auth_mode }
 
-    /// Resolves signing credentials with zero HTTP I/O on the hot path until 60s before `Expiration`.
+    /// Resolves signing credentials with zero HTTP I/O on the hot path until pre-expiry skew,
+    /// using single-flight refresh locking and generation-checked cache writes.
     pub fn resolve(&self) -> Result<Option<AwsCredentials>, LakehouseError> {
         if self.inner.params.auth_mode == S3AuthMode::Anonymous {
             return Ok(None);
@@ -149,21 +114,40 @@ impl S3CredProvider {
         let now = now_unix_secs();
         {
             let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref entry) = *guard {
-                if entry.expires_at_secs.is_none_or(|exp| now + REFRESH_SKEW_SECS < exp) {
+            if let Some(ref entry) = guard.entry {
+                if entry.refresh_at_secs.is_none_or(|refresh_at| now < refresh_at) {
                     return Ok(entry.creds.clone());
                 }
             }
         }
+        let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let pre_fetch_gen = {
+            let now2 = now_unix_secs();
+            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref entry) = guard.entry {
+                if entry.refresh_at_secs.is_none_or(|refresh_at| now2 < refresh_at) {
+                    return Ok(entry.creds.clone());
+                }
+            }
+            guard.generation
+        };
         let fresh = self.fetch_fresh()?;
         let out = fresh.creds.clone();
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
+        {
+            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.generation == pre_fetch_gen {
+                guard.entry = Some(fresh);
+                guard.generation = guard.generation.wrapping_add(1);
+            }
+        }
         Ok(out)
     }
 
-    /// Evicts cached credentials so the next [`Self::resolve`] forces a fresh fetch (e.g. `403 ExpiredToken`).
+    /// Evicts cached credentials so the next [`Self::resolve`] forces a fresh fetch (e.g. `401`/`403`).
     pub fn invalidate(&self) {
-        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entry = None;
+        guard.generation = guard.generation.wrapping_add(1);
     }
 
     fn get_env(&self, key: &str) -> Option<String> {
@@ -175,9 +159,9 @@ impl S3CredProvider {
 
     fn fetch_fresh(&self) -> Result<CachedAwsCreds, LakehouseError> {
         match self.inner.params.auth_mode {
-            S3AuthMode::Anonymous => Ok(CachedAwsCreds { creds: None, expires_at_secs: None }),
+            S3AuthMode::Anonymous => Ok(CachedAwsCreds { creds: None, refresh_at_secs: None }),
             S3AuthMode::Static => self.inner.params.static_creds.clone()
-                .map(|c| CachedAwsCreds { creds: Some(c), expires_at_secs: None })
+                .map(|c| CachedAwsCreds { creds: Some(c), refresh_at_secs: None })
                 .ok_or_else(|| LakehouseError::InvalidInput("S3 auth_mode=static requires access_key and secret_key".into())),
             S3AuthMode::Env => self.resolve_env()
                 .ok_or_else(|| LakehouseError::InvalidInput("S3 auth_mode=env requires AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY".into())),
@@ -192,7 +176,9 @@ impl S3CredProvider {
     }
 
     fn resolve_auto_chain(&self) -> Result<CachedAwsCreds, LakehouseError> {
-        if let Some(ref c) = self.inner.params.static_creds { return Ok(CachedAwsCreds { creds: Some(c.clone()), expires_at_secs: None }); }
+        if let Some(ref c) = self.inner.params.static_creds {
+            return Ok(CachedAwsCreds { creds: Some(c.clone()), refresh_at_secs: None });
+        }
         if let Some(env_c) = self.resolve_env() { return Ok(env_c); }
         let has_irsa = self.inner.params.role_arn.is_some() || self.inner.params.web_identity_token_file.is_some()
             || (self.get_env("AWS_ROLE_ARN").is_some() && self.get_env("AWS_WEB_IDENTITY_TOKEN_FILE").is_some());
@@ -203,7 +189,10 @@ impl S3CredProvider {
             if let Ok(imds) = self.resolve_imdsv2() { return Ok(imds); }
         }
         if let Some(prof) = self.resolve_profile()? { return Ok(prof); }
-        Ok(CachedAwsCreds { creds: None, expires_at_secs: None })
+        Ok(CachedAwsCreds {
+            creds: None,
+            refresh_at_secs: Some(now_unix_secs().saturating_add(ANONYMOUS_FALLBACK_TTL_SECS)),
+        })
     }
 
     fn resolve_env(&self) -> Option<CachedAwsCreds> {
@@ -211,7 +200,7 @@ impl S3CredProvider {
         let sk = self.get_env("AWS_SECRET_ACCESS_KEY")?;
         Some(CachedAwsCreds {
             creds: Some(AwsCredentials { access_key: ak, secret_key: sk, session_token: self.get_env("AWS_SESSION_TOKEN") }),
-            expires_at_secs: None,
+            refresh_at_secs: None,
         })
     }
 
@@ -249,8 +238,15 @@ impl S3CredProvider {
         let sk = extract_xml_tag(block, "SecretAccessKey").map(xml_unescape)
             .ok_or_else(|| LakehouseError::Transport("STS response missing SecretAccessKey".into()))?;
         let st = extract_xml_tag(block, "SessionToken").map(xml_unescape).filter(|s| !s.is_empty());
-        let exp = extract_xml_tag(block, "Expiration").and_then(parse_iso8601_ms).map(|ms| ms / 1000);
-        Ok(CachedAwsCreds { creds: Some(AwsCredentials { access_key: ak, secret_key: sk, session_token: st }), expires_at_secs: exp })
+        let raw_exp = extract_xml_tag(block, "Expiration")
+            .ok_or_else(|| LakehouseError::Transport("STS response missing Expiration".into()))?;
+        let exp_ms = parse_iso8601_ms(raw_exp).ok_or_else(|| {
+            LakehouseError::Transport(format!("STS response unparseable Expiration '{raw_exp}'"))
+        })?;
+        Ok(CachedAwsCreds {
+            creds: Some(AwsCredentials { access_key: ak, secret_key: sk, session_token: st }),
+            refresh_at_secs: Some((exp_ms / 1000).saturating_sub(REFRESH_SKEW_SECS)),
+        })
     }
 
     fn resolve_ecs(&self) -> Result<CachedAwsCreds, LakehouseError> {
@@ -311,56 +307,8 @@ impl S3CredProvider {
             .or_else(|| self.get_env("HOME").or_else(|| self.get_env("USERPROFILE")).map(|h| PathBuf::from(h).join(".aws").join("credentials")));
         let Some(p) = path else { return Ok(None); };
         let Ok(raw) = fs::read_to_string(&p) else { return Ok(None); };
-        Ok(parse_aws_credentials_ini(&raw, &profile).map(|c| CachedAwsCreds { creds: Some(c), expires_at_secs: None }))
+        Ok(parse_aws_credentials_ini(&raw, &profile).map(|c| CachedAwsCreds { creds: Some(c), refresh_at_secs: None }))
     }
-}
-
-pub(crate) fn static_creds_from_parts(ak: Option<&str>, sk: Option<&str>, st: Option<&str>) -> Option<AwsCredentials> {
-    let ak = ak.map(str::trim).filter(|s| !s.is_empty())?;
-    let sk = sk.map(str::trim).filter(|s| !s.is_empty())?;
-    Some(AwsCredentials {
-        access_key: ak.to_string(), secret_key: sk.to_string(),
-        session_token: st.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
-    })
-}
-
-fn parse_metadata_creds_json(body: &[u8]) -> Result<CachedAwsCreds, LakehouseError> {
-    let parsed: MetadataCredsJson = serde_json::from_slice(body)?;
-    if parsed.access_key_id.trim().is_empty() || parsed.secret_access_key.trim().is_empty() {
-        return Err(LakehouseError::Transport("metadata credentials missing access/secret key".into()));
-    }
-    let exp = parsed.expiration.as_deref().and_then(parse_iso8601_ms).map(|ms| ms / 1000);
-    Ok(CachedAwsCreds {
-        creds: Some(AwsCredentials {
-            access_key: parsed.access_key_id, secret_key: parsed.secret_access_key,
-            session_token: parsed.token.filter(|s| !s.trim().is_empty()),
-        }),
-        expires_at_secs: exp,
-    })
-}
-
-pub(crate) fn parse_aws_credentials_ini(raw: &str, target_profile: &str) -> Option<AwsCredentials> {
-    let (mut in_sec, mut ak, mut sk, mut st) = (false, None, None, None);
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') { continue; }
-        if let Some(sec) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            if in_sec { break; }
-            in_sec = sec.trim() == target_profile;
-            continue;
-        }
-        if !in_sec { continue; }
-        if let Some((k, v)) = t.split_once('=') {
-            let val = v.trim();
-            match k.trim().to_ascii_lowercase().as_str() {
-                "aws_access_key_id" if !val.is_empty() => ak = Some(val.to_string()),
-                "aws_secret_access_key" if !val.is_empty() => sk = Some(val.to_string()),
-                "aws_session_token" if !val.is_empty() => st = Some(val.to_string()),
-                _ => {}
-            }
-        }
-    }
-    Some(AwsCredentials { access_key: ak?, secret_key: sk?, session_token: st })
 }
 
 fn now_unix_secs() -> i64 {

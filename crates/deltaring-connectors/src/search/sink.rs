@@ -7,30 +7,27 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
 
-use arrow_array::{RecordBatch, UInt8Array};
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    apply_evolutions_to_schema, ChangelogBatch, CommitGuarantee, ConnectorError, PreparedToken,
-    RowKind, SearchSinkConfig, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
-    TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode, ORDERED_OP_COLUMN,
+    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SearchSinkConfig,
+    SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
+    TableSpec, TransactionalTableSink, WriteMode,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::http_sync::HttpMethod;
+use crate::search::bulk::{
+    extract_ordered_signs, fnv1a_64, send_bulk_chunk_with_retry, LaneBuilder, PreparedBulkChunk,
+};
 use crate::search::client::SearchHttpClient;
 use crate::search::mapping::{
     arrow_create_index_body, es_mapping_response_to_arrow_schema, evolution_to_es_mapping_update,
     extract_doc_id, write_bulk_action_line, write_index_doc_line, write_partial_update_doc_line,
 };
-
-const MAX_BULK_RETRIES: usize = 5;
-const BASE_BACKOFF_MS: u64 = 20;
-const MAX_BACKOFF_MS: u64 = 2_000;
 
 #[derive(Serialize, Deserialize)]
 struct SearchPreparedPayload { txn_label: String, epoch_id: u64, overwrite_table: bool, noop: bool }
@@ -39,15 +36,13 @@ struct StagedBatch {
     batch: RecordBatch, signs: Option<Vec<i8>>, all_delete: bool, force_append_id: bool, col_mask: Option<Vec<bool>>,
 }
 
-struct PreparedBulkChunk { ndjson: Vec<u8>, item_spans: Vec<(usize, usize, bool)> }
-
 /// Pure Safe-Rust parallel `_bulk` Elasticsearch / OpenSearch transactional sink.
 pub struct ElasticsearchSink {
     client: SearchHttpClient, table_id: TableId, index: String, id_columns: Vec<String>,
     id_delimiter: String, partial_update: bool, refresh: String, max_bulk_docs: usize,
     max_bulk_bytes: usize, parallel_workers: usize, target_schema: Option<SchemaRef>,
     active_epoch: Option<(String, u64, WriteMode)>, staged_ops: Vec<StagedBatch>,
-    prepared_chunks: Option<(u64, Vec<PreparedBulkChunk>)>,
+    prepared_lanes: Option<(u64, Vec<Vec<PreparedBulkChunk>>)>,
 }
 
 impl ElasticsearchSink {
@@ -64,7 +59,7 @@ impl ElasticsearchSink {
             partial_update: cfg.partial_update, refresh: cfg.refresh.clone(),
             max_bulk_docs: cfg.max_bulk_docs.max(1), max_bulk_bytes: cfg.max_bulk_bytes.max(1024),
             parallel_workers: cfg.parallel_workers.max(1), target_schema: None, active_epoch: None,
-            staged_ops: Vec::new(), prepared_chunks: None,
+            staged_ops: Vec::new(), prepared_lanes: None,
         })
     }
 
@@ -88,9 +83,14 @@ impl ElasticsearchSink {
         }).collect()
     }
 
-    fn encode_staged_chunks(&self, txn_label: &str, staged: Vec<StagedBatch>) -> Result<Vec<PreparedBulkChunk>, ConnectorError> {
-        let mut chunks = Vec::new();
-        let (mut cur_ndjson, mut cur_spans) = (Vec::with_capacity(self.max_bulk_bytes.min(65_536)), Vec::new());
+    fn encode_staged_lanes(&self, txn_label: &str, staged: Vec<StagedBatch>) -> Result<Vec<Vec<PreparedBulkChunk>>, ConnectorError> {
+        let est_rows: usize = staged.iter().map(|s| s.batch.num_rows()).sum();
+        let num_lanes = if est_rows <= self.max_bulk_docs || self.parallel_workers <= 1 {
+            1
+        } else {
+            self.parallel_workers.min(est_rows.div_ceil(self.max_bulk_docs))
+        };
+        let mut lanes: Vec<LaneBuilder> = (0..num_lanes).map(|_| LaneBuilder::default()).collect();
         let (mut item_buf, mut id_buf, mut row_seq) = (Vec::with_capacity(512), String::with_capacity(64), 0u64);
         for st in staged {
             let id_cols = self.resolve_id_indices(&st.batch, st.force_append_id)?;
@@ -114,104 +114,29 @@ impl ElasticsearchSink {
                     write_bulk_action_line(&mut item_buf, "index", &self.index, &id_buf);
                     write_index_doc_line(&mut item_buf, &st.batch, r)?;
                 }
-                if !cur_spans.is_empty()
-                    && (cur_spans.len() >= self.max_bulk_docs || cur_ndjson.len().saturating_add(item_buf.len()) > self.max_bulk_bytes)
+                let lane_idx = if num_lanes == 1 { 0 } else { (fnv1a_64(id_buf.as_bytes()) as usize) % num_lanes };
+                let lane = &mut lanes[lane_idx];
+                // Flush chunk boundary on duplicate doc_id OR size cap so 429 retries never reorder same-_id ops!
+                if !lane.cur_spans.is_empty()
+                    && (lane.cur_ids.contains(&id_buf)
+                        || lane.cur_spans.len() >= self.max_bulk_docs
+                        || lane.cur_ndjson.len().saturating_add(item_buf.len()) > self.max_bulk_bytes)
                 {
-                    chunks.push(PreparedBulkChunk { ndjson: std::mem::take(&mut cur_ndjson), item_spans: std::mem::take(&mut cur_spans) });
+                    lane.flush();
                 }
-                let start = cur_ndjson.len();
-                cur_ndjson.extend_from_slice(&item_buf);
-                cur_spans.push((start, cur_ndjson.len(), is_del));
+                let start = lane.cur_ndjson.len();
+                lane.cur_ndjson.extend_from_slice(&item_buf);
+                lane.cur_spans.push((start, lane.cur_ndjson.len(), is_del));
+                lane.cur_ids.insert(id_buf.clone());
             }
         }
-        if !cur_spans.is_empty() { chunks.push(PreparedBulkChunk { ndjson: cur_ndjson, item_spans: cur_spans }); }
-        Ok(chunks)
+        let mut out = Vec::with_capacity(num_lanes);
+        for mut lane in lanes {
+            lane.flush();
+            if !lane.chunks.is_empty() { out.push(lane.chunks); }
+        }
+        Ok(out)
     }
-}
-
-fn extract_ordered_signs(cb: &ChangelogBatch) -> Result<Option<(RecordBatch, Vec<i8>, u64)>, ConnectorError> {
-    let (src, nrows) = (&cb.batch.payload, cb.batch.payload.num_rows());
-    if nrows == 0 { return Ok(None); }
-    let op_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
-    let op_arr = op_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-    let (mut signs, mut count) = (Vec::with_capacity(nrows), 0u64);
-    for r in 0..nrows {
-        let s = if !cb.batch.is_row_valid(r) { 0 } else if let Some(ref zw) = cb.batch.z_weights {
-            if zw[r] > 0 { 1 } else if zw[r] < 0 { -1 } else { 0 }
-        } else if let Some(ref rk) = cb.row_kinds {
-            match rk[r] {
-                k if k == RowKind::Insert as u8 || k == RowKind::UpdateAfter as u8 => 1,
-                k if k == RowKind::UpdateBefore as u8 || k == RowKind::Delete as u8 => -1,
-                _ => 0,
-            }
-        } else if let Some(arr) = op_arr { if arr.value(r) == 1 { -1 } else { 1 } } else { 1 };
-        signs.push(s);
-        if s != 0 { count += 1; }
-    }
-    if count == 0 { return Ok(None); }
-    let base = match op_idx {
-        Some(di) => src.project(&(0..src.num_columns()).filter(|&i| i != di).collect::<Vec<_>>())?,
-        None => src.clone(),
-    };
-    Ok(Some((base, signs, count)))
-}
-
-fn send_bulk_chunk_with_retry(client: &SearchHttpClient, bulk_path: &str, chunk: &PreparedBulkChunk) -> Result<u64, ConnectorError> {
-    let (mut committed, mut owned_ndjson, mut owned_spans) = (0u64, None::<Vec<u8>>, None::<Vec<(usize, usize, bool)>>);
-    for attempt in 0..=MAX_BULK_RETRIES {
-        let cur_bytes = owned_ndjson.as_deref().unwrap_or(&chunk.ndjson);
-        let cur_spans = owned_spans.as_deref().unwrap_or(&chunk.item_spans);
-        if cur_spans.is_empty() { return Ok(committed); }
-        let resp = client.request(HttpMethod::Post, bulk_path, Some("application/x-ndjson"), cur_bytes)?;
-        if matches!(resp.status, 429 | 503) {
-            if attempt == MAX_BULK_RETRIES {
-                return Err(ConnectorError::Transport(format!("Elasticsearch _bulk HTTP {} persisted after {} retries: {}", resp.status, MAX_BULK_RETRIES, resp.body_lossy())));
-            }
-            sleep_backoff(attempt);
-            continue;
-        }
-        if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!("Elasticsearch _bulk failed with HTTP {}: {}", resp.status, resp.body_lossy())));
-        }
-        let val: Value = serde_json::from_slice(&resp.body).map_err(|e| ConnectorError::Protocol(format!("invalid _bulk response JSON: {e}")))?;
-        if val.get("errors").and_then(Value::as_bool) == Some(false) {
-            return Ok(committed + cur_spans.len() as u64);
-        }
-        let items = val.get("items").and_then(Value::as_array)
-            .ok_or_else(|| ConnectorError::Protocol("Elasticsearch _bulk response missing 'items'".into()))?;
-        if items.len() != cur_spans.len() {
-            return Err(ConnectorError::Protocol(format!("Elasticsearch _bulk items length mismatch: expected {}, got {}", cur_spans.len(), items.len())));
-        }
-        let (mut retry_ndjson, mut retry_spans) = (Vec::new(), Vec::new());
-        for (item, &(start, end, is_del)) in items.iter().zip(cur_spans) {
-            let (action, obj) = item.as_object().and_then(|m| m.iter().next())
-                .ok_or_else(|| ConnectorError::Protocol("malformed _bulk item object".into()))?;
-            let status = obj.get("status").and_then(Value::as_u64).unwrap_or(500) as u16;
-            if (200..300).contains(&status) || (status == 404 && (is_del || action == "delete")) {
-                committed += 1;
-            } else if matches!(status, 429 | 503) {
-                let ns = retry_ndjson.len();
-                retry_ndjson.extend_from_slice(&cur_bytes[start..end]);
-                retry_spans.push((ns, retry_ndjson.len(), is_del));
-            } else {
-                let reason = obj.get("error").map(Value::to_string).unwrap_or_else(|| "unknown error".into());
-                return Err(ConnectorError::Protocol(format!("Elasticsearch _bulk {action} item failed (HTTP {status}): {reason}")));
-            }
-        }
-        if retry_spans.is_empty() { return Ok(committed); }
-        if attempt == MAX_BULK_RETRIES {
-            return Err(ConnectorError::Transport(format!("Elasticsearch _bulk {} item(s) still returning 429/503 after {} retries", retry_spans.len(), MAX_BULK_RETRIES)));
-        }
-        sleep_backoff(attempt);
-        owned_ndjson = Some(retry_ndjson);
-        owned_spans = Some(retry_spans);
-    }
-    Ok(committed)
-}
-
-fn sleep_backoff(attempt: usize) {
-    let ms = BASE_BACKOFF_MS.saturating_mul(1u64 << (attempt as u32).min(10)).min(MAX_BACKOFF_MS);
-    std::thread::sleep(Duration::from_millis(ms));
 }
 
 impl SinkSchemaAdmin for ElasticsearchSink {
@@ -268,7 +193,7 @@ impl TransactionalTableSink for ElasticsearchSink {
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_ops.clear();
-        self.prepared_chunks = None;
+        self.prepared_lanes = None;
         Ok(())
     }
 
@@ -309,10 +234,10 @@ impl TransactionalTableSink for ElasticsearchSink {
     fn prepare_epoch(&mut self, txn_label: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
         let mode = self.active_epoch.as_ref().map(|(_, _, m)| m.clone()).unwrap_or(WriteMode::Append);
         let staged = std::mem::take(&mut self.staged_ops);
-        let chunks = self.encode_staged_chunks(txn_label, staged)?;
+        let lanes = self.encode_staged_lanes(txn_label, staged)?;
         let overwrite_table = mode == WriteMode::OverwriteTable;
-        let noop = chunks.is_empty() && !overwrite_table;
-        self.prepared_chunks = Some((epoch_id, chunks));
+        let noop = lanes.is_empty() && !overwrite_table;
+        self.prepared_lanes = Some((epoch_id, lanes));
         let payload = SearchPreparedPayload { txn_label: txn_label.to_string(), epoch_id, overwrite_table, noop };
         Ok(PreparedToken(serde_json::to_vec(&payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?))
     }
@@ -321,30 +246,42 @@ impl TransactionalTableSink for ElasticsearchSink {
         let p: SearchPreparedPayload = serde_json::from_slice(&token.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         self.active_epoch = None;
         if p.noop {
-            self.prepared_chunks = None;
+            self.prepared_lanes = None;
             return Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
         if p.overwrite_table {
+            let ref_path = SearchHttpClient::index_path(&self.index, "/_refresh");
+            let ref_resp = self.client.request(HttpMethod::Post, &ref_path, None, b"")?;
+            if !(200..300).contains(&ref_resp.status) && ref_resp.status != 404 {
+                return Err(ConnectorError::Transport(format!("Elasticsearch _refresh failed with HTTP {}: {}", ref_resp.status, ref_resp.body_lossy())));
+            }
             let del_path = SearchHttpClient::index_path(&self.index, "/_delete_by_query?conflicts=proceed");
             let resp = self.client.request_json(HttpMethod::Post, &del_path, br#"{"query":{"match_all":{}}}"#)?;
             if !(200..300).contains(&resp.status) && resp.status != 404 {
                 return Err(ConnectorError::Transport(format!("Elasticsearch _delete_by_query failed with HTTP {}: {}", resp.status, resp.body_lossy())));
             }
         }
-        let (_, chunks) = self.prepared_chunks.take().filter(|(eid, _)| *eid == p.epoch_id)
+        let (_, lanes) = self.prepared_lanes.take().filter(|(eid, _)| *eid == p.epoch_id)
             .ok_or_else(|| ConnectorError::Transport("Elasticsearch prepared chunks missing; replay epoch".into()))?;
         let bulk_path = if self.refresh == "false" { "/_bulk".to_string() } else { format!("/_bulk?refresh={}", self.refresh) };
-        let total_rows = if chunks.len() <= 1 {
-            chunks.first().map_or(Ok(0), |c| send_bulk_chunk_with_retry(&self.client, &bulk_path, c))?
+        let aborted = AtomicBool::new(false);
+        let total_rows = if lanes.len() <= 1 {
+            let mut rows = 0u64;
+            if let Some(chunks) = lanes.first() {
+                for c in chunks { rows += send_bulk_chunk_with_retry(&self.client, &bulk_path, c, &aborted)?; }
+            }
+            rows
         } else {
-            let (next, workers) = (AtomicUsize::new(0), chunks.len().min(self.parallel_workers));
             std::thread::scope(|s| {
-                let handles: Vec<_> = (0..workers).map(|_| {
-                    let (cli, cs, nxt, bp) = (self.client.clone(), &chunks, &next, bulk_path.as_str());
+                let handles: Vec<_> = lanes.iter().map(|lane_chunks| {
+                    let (cli, bp, ab) = (self.client.clone(), bulk_path.as_str(), &aborted);
                     s.spawn(move || -> Result<u64, ConnectorError> {
                         let mut rows = 0u64;
-                        while let Some(c) = cs.get(nxt.fetch_add(1, Ordering::Relaxed)) {
-                            rows += send_bulk_chunk_with_retry(&cli, bp, c)?;
+                        for c in lane_chunks {
+                            match send_bulk_chunk_with_retry(&cli, bp, c, ab) {
+                                Ok(n) => rows += n,
+                                Err(e) => { ab.store(true, Ordering::Release); return Err(e); }
+                            }
                         }
                         Ok(rows)
                     })
@@ -358,6 +295,6 @@ impl TransactionalTableSink for ElasticsearchSink {
     }
 
     fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
-        self.active_epoch = None; self.staged_ops.clear(); self.prepared_chunks = None; Ok(())
+        self.active_epoch = None; self.staged_ops.clear(); self.prepared_lanes = None; Ok(())
     }
 }

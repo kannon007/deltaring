@@ -19,34 +19,27 @@ use deltaring_connector::{
     SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, SourceCapabilities, SourceMetadata, SplitCursor,
     SplitDesc, SplitEnumerator, SplitReader, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
-use deltaring_core::{deterministic_hash64, DeltaBatch};
+use deltaring_core::DeltaBatch;
 use deltaring_ring::ParquetFloatEncoding;
-use serde::{Deserialize, Serialize};
 
 use crate::error::LakehouseError;
-use crate::lakehouse::avro_ocf::{decode_manifest_list, encode_manifest_list, ManifestListEntry};
 use crate::lakehouse::iceberg_backend::{
-    write_partitioned_parquet_files, WrittenPartitionedData, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
+    write_partitioned_parquet_files, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
 };
 use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
-use crate::lakehouse::iceberg_meta::{
-    align_batch_to_schema, evolve_fields_from_specs, hash_commit_artifact, unify_arrow_fields,
-};
-use crate::lakehouse::iceberg_model::{
-    IcebergPartitionSpec, IcebergSchema, IcebergTableState, TableMetadataV2,
-};
+use crate::lakehouse::iceberg_meta::{align_batch_to_schema, evolve_fields_from_specs, unify_arrow_fields};
+use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, TableMetadataV2};
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
-use crate::lakehouse::iceberg_partition::{
-    compute_partition_summaries, encode_partitioned_manifest_file, parse_partition_fields_from_spec,
-    resolve_partition_fields, IcebergPartitionField,
-};
-use crate::lakehouse::iceberg_rest_auth::{build_vended_s3_backend, VendedStorageOpts};
-use crate::lakehouse::iceberg_rest_client::{
-    build_append_snapshot, build_schema_evolution_commit, build_snapshot_commit,
-};
+use crate::lakehouse::iceberg_partition::{parse_partition_fields_from_spec, resolve_partition_fields};
+use crate::lakehouse::iceberg_rest_auth::VendedStorageOpts;
 pub use crate::lakehouse::iceberg_rest_client::{
     IcebergRestClient, IcebergRestClientConfig, RestCatalogConfigResponse, RestLoadTableResponse,
 };
+use crate::lakehouse::iceberg_rest_commit::{
+    build_schema_evolution_commit, commit_rest_staged_with_retry, has_epoch_snapshot,
+    PreparedRestEpoch, RestTokenPayload, StagedRestEpoch,
+};
+use crate::lakehouse::iceberg_rest_vended::VendedS3Backend;
 use crate::lakehouse::iceberg_stats::{normalize_batch_for_iceberg, normalize_schema_for_iceberg};
 use crate::lakehouse::storage::SyncObjectBackend;
 
@@ -74,7 +67,15 @@ fn open_rest_source(
 ) -> Result<IcebergRestSource, ConnectorError> {
     let loaded = client.load_table(&tid.namespace, &tid.name)?
         .ok_or_else(|| ConnectorError::InvalidInput(format!("REST table '{tid}' not found")))?;
-    let vended_be = if vended { build_vended_s3_backend(&loaded.metadata.location, &loaded.effective_storage_config(), opts)? } else { None };
+    let vended_be: Option<Arc<dyn SyncObjectBackend>> = if vended {
+        VendedS3Backend::try_new(
+            client.clone(), &tid.namespace, &tid.name, &loaded.metadata.location,
+            &loaded.effective_storage_config(), opts.clone(),
+        )?
+        .map(|b| b as Arc<dyn SyncObjectBackend>)
+    } else {
+        None
+    };
     let backend = match vended_be { Some(be) => be, None => crate::factory_m2::build_rest_storage_backend(s3, local_dir, &tid)? };
     let inner = SyncIcebergV2Source::from_metadata(backend, tid, loaded.metadata)
         .with_pk_columns(pk).with_batch_size(batch).with_initial_from_snapshot(from_snap);
@@ -88,7 +89,12 @@ impl IcebergRestSource {
     pub fn open(client: &IcebergRestClient, backend: Arc<dyn SyncObjectBackend>, table_id: TableId, pk_columns: Vec<String>, batch_size: usize, from_snapshot_id: Option<i64>) -> Result<Self, LakehouseError> {
         let loaded = client.load_table(&table_id.namespace, &table_id.name)?.ok_or_else(|| LakehouseError::InvalidInput(format!("REST table '{table_id}' not found")))?;
         let eff_be = if client.vended_credentials_enabled() {
-            build_vended_s3_backend(&loaded.metadata.location, &loaded.effective_storage_config(), &VendedStorageOpts::default())?.unwrap_or(backend)
+            VendedS3Backend::try_new(
+                client.clone(), &table_id.namespace, &table_id.name, &loaded.metadata.location,
+                &loaded.effective_storage_config(), VendedStorageOpts::default(),
+            )?
+            .map(|b| b as Arc<dyn SyncObjectBackend>)
+            .unwrap_or(backend)
         } else { backend };
         Ok(Self { inner: SyncIcebergV2Source::from_metadata(eff_be, table_id, loaded.metadata).with_pk_columns(pk_columns).with_batch_size(batch_size).with_initial_from_snapshot(from_snapshot_id) })
     }
@@ -118,22 +124,21 @@ impl SplitReader for IcebergRestSource {
     fn read_split(&mut self, s: &TableSpec, sp: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> { self.inner.read_split(s, sp) }
 }
 
-#[derive(Serialize, Deserialize)]
-struct RestTokenPayload { epoch_id: u64, noop: bool, #[serde(default)] staged_rels: Vec<String> }
-
-struct StagedRestEpoch {
-    total_rows: u64, base_meta: TableMetadataV2, written: WrittenPartitionedData,
-    eff_schema: IcebergSchema, schema_changed: bool, last_col_id: i32, pspec_id: i32, part_fields: Vec<IcebergPartitionField>,
-}
-enum PreparedRestEpoch { AlreadyCommitted { version: u64 }, Staged(Box<StagedRestEpoch>) }
-
 /// Pure-sync Iceberg REST Catalog Transactional Sink: stages Parquet in `prepare_epoch`,
-/// retries ONLY manifest+commit on `409`, supports vended S3 credentials, and cleans up on abort.
+/// retries manifest+commit on `409` (reconciling schema field IDs on concurrent DDL),
+/// supports auto-refreshing vended S3 credentials, and cleans up safely on abort.
 pub struct IcebergRestSink {
-    client: IcebergRestClient, backend: Option<Arc<dyn SyncObjectBackend>>,
-    vended_opts: VendedStorageOpts, table_id: TableId, pk_columns: Vec<String>,
-    partition_specs: Vec<IcebergPartitionFieldSpec>, committed_at_ms: i64,
-    staged: Vec<RecordBatch>, prepared: Option<PreparedRestEpoch>, last_conflict_retries: usize,
+    client: IcebergRestClient,
+    backend: Option<Arc<dyn SyncObjectBackend>>,
+    vended_backend: Option<Arc<VendedS3Backend>>,
+    vended_opts: VendedStorageOpts,
+    table_id: TableId,
+    pk_columns: Vec<String>,
+    partition_specs: Vec<IcebergPartitionFieldSpec>,
+    committed_at_ms: i64,
+    staged: Vec<RecordBatch>,
+    prepared: Option<PreparedRestEpoch>,
+    last_conflict_retries: usize,
 }
 
 impl IcebergRestSink {
@@ -147,7 +152,10 @@ impl IcebergRestSink {
     }
 
     fn build(client: IcebergRestClient, backend: Option<Arc<dyn SyncObjectBackend>>, vended_opts: VendedStorageOpts, table_id: TableId, pk_columns: Vec<String>, partition_specs: Vec<IcebergPartitionFieldSpec>) -> Self {
-        Self { client, backend, vended_opts, table_id, pk_columns, partition_specs, committed_at_ms: 0, staged: Vec::new(), prepared: None, last_conflict_retries: 0 }
+        Self {
+            client, backend, vended_backend: None, vended_opts, table_id, pk_columns,
+            partition_specs, committed_at_ms: 0, staged: Vec::new(), prepared: None, last_conflict_retries: 0,
+        }
     }
 
     pub fn from_sink_config(c: &IcebergRestSinkConfig, target: &TableId, pk_columns: &[String]) -> Result<Self, ConnectorError> {
@@ -161,12 +169,22 @@ impl IcebergRestSink {
         Ok(Self::build(client, backend, opts, target.clone(), pk_columns.to_vec(), c.partition_by.clone()))
     }
 
+    pub fn set_commit_timestamp_ms(&mut self, ts_ms: i64) { self.committed_at_ms = ts_ms; }
     pub fn last_conflict_retries(&self) -> usize { self.last_conflict_retries }
 
     fn refresh_backend(&mut self, resp: &RestLoadTableResponse) -> Result<(), LakehouseError> {
         if !self.client.vended_credentials_enabled() && self.backend.is_some() { return Ok(()); }
-        if let Some(v) = build_vended_s3_backend(&resp.metadata.location, &resp.effective_storage_config(), &self.vended_opts)? {
-            self.backend = Some(v);
+        let eff_cfg = resp.effective_storage_config();
+        if let Some(ref existing) = self.vended_backend {
+            existing.update_from_config(&resp.metadata.location, &eff_cfg)?;
+            return Ok(());
+        }
+        if let Some(v) = VendedS3Backend::try_new(
+            self.client.clone(), &self.table_id.namespace, &self.table_id.name,
+            &resp.metadata.location, &eff_cfg, self.vended_opts.clone(),
+        )? {
+            self.backend = Some(Arc::clone(&v) as Arc<dyn SyncObjectBackend>);
+            self.vended_backend = Some(v);
         }
         Ok(())
     }
@@ -207,12 +225,12 @@ impl IcebergRestSink {
             Some(r) => { self.refresh_backend(&r)?; r.metadata }
             None => self.ensure_rest_schema(norm[0].schema().as_ref())?,
         };
-        let ep_s = epoch_id.to_string();
-        if meta.snapshots.iter().any(|s| s.summary.get("deltaring.epoch_id").map(String::as_str) == Some(ep_s.as_str())) {
+        if has_epoch_snapshot(&meta, epoch_id) {
             self.prepared = Some(PreparedRestEpoch::AlreadyCommitted { version: meta.last_sequence_number.max(0) as u64 });
             return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new() });
         }
-        let (target_schema, ice_fields, field_ids, last_col_id) = evolve_fields_from_specs(Some(&meta), unify_arrow_fields(&norm)?)?;
+        let unified_specs = unify_arrow_fields(&norm)?;
+        let (target_schema, ice_fields, field_ids, last_col_id) = evolve_fields_from_specs(Some(&meta), unified_specs.clone())?;
         let aligned: Vec<RecordBatch> = norm.iter().map(|b| align_batch_to_schema(b, &target_schema)).collect::<Result<_, _>>()?;
         let combined = concat_batches(&target_schema, &aligned)?;
         let active_ice = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id).cloned()
@@ -231,76 +249,10 @@ impl IcebergRestSink {
         )?;
         let staged_rels = written.written_rels.clone();
         self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch {
-            total_rows, base_meta: meta, written, eff_schema, schema_changed, last_col_id, pspec_id: pspec.spec_id, part_fields,
+            epoch_id, total_rows, base_meta: meta, combined, unified_specs, written_field_ids: field_ids,
+            written, eff_schema, schema_changed, last_col_id, pspec_id: pspec.spec_id, part_fields,
         })));
         Ok(RestTokenPayload { epoch_id, noop: false, staged_rels })
-    }
-
-    fn commit_staged_with_retry(&mut self, epoch_id: u64, st: &mut StagedRestEpoch) -> Result<(u64, u64, bool), LakehouseError> {
-        self.last_conflict_retries = 0;
-        let ep_s = epoch_id.to_string();
-        for attempt in 0..self.client.max_commit_retries() {
-            let meta = if attempt == 0 { st.base_meta.clone() } else {
-                let loaded = self.client.load_table(&self.table_id.namespace, &self.table_id.name)?
-                    .ok_or_else(|| LakehouseError::InvalidInput(format!("REST table '{}' vanished", self.table_id)))?;
-                self.refresh_backend(&loaded)?;
-                loaded.metadata
-            };
-            let backend = self.require_backend()?;
-            if meta.snapshots.iter().any(|s| s.summary.get("deltaring.epoch_id").map(String::as_str) == Some(ep_s.as_str())) {
-                delete_staged_rels(backend.as_ref(), &st.written.written_rels);
-                return Ok((meta.last_sequence_number.max(0) as u64, 0, true));
-            }
-            let (eff_sid, schema_changed) = if !st.schema_changed { (st.eff_schema.schema_id, false) }
-            else if let Some(cur) = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id && s.fields == st.eff_schema.fields) { (cur.schema_id, false) }
-            else { let ns = meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1; st.eff_schema.schema_id = ns; (ns, true) };
-            let (seq, parent_sid, trimmed_loc) = (meta.last_sequence_number + 1, meta.current_snapshot_id, meta.location.trim_end_matches('/'));
-            let mut manifests = match parent_sid {
-                Some(pid) => {
-                    let ps = meta.snapshots.iter().find(|s| s.snapshot_id == pid).ok_or_else(|| LakehouseError::InvalidInput("missing parent snapshot".into()))?;
-                    decode_manifest_list(&backend.get(&IcebergTableState::manifest_rel_path_from_uri(&meta.location, &ps.manifest_list)?)?)?
-                }
-                None => Vec::new(),
-            };
-            let seed = [meta.table_uuid.as_bytes(), &seq.to_le_bytes(), &st.written.hash_mix.to_le_bytes()].concat();
-            let mut snap_id = (deterministic_hash64(&seed) & (i64::MAX as u64)) as i64;
-            if snap_id == 0 || Some(snap_id) == parent_sid { snap_id = snap_id.saturating_add(1); }
-            for (e, _) in &mut st.written.mf_entries { e.snapshot_id = Some(snap_id); }
-
-            let mf_avro = encode_partitioned_manifest_file(&st.written.mf_entries, &serde_json::to_string(&st.eff_schema)?, eff_sid, st.pspec_id, &st.part_fields, b"data");
-            let mf_rel = format!("metadata/{:016x}-m0.avro", hash_commit_artifact(b"mf:", &meta.table_uuid, seq, snap_id, &mf_avro));
-            backend.put(&mf_rel, &mf_avro)?;
-            manifests.push(ManifestListEntry {
-                manifest_path: format!("{trimmed_loc}/{mf_rel}"), manifest_length: mf_avro.len() as i64,
-                partition_spec_id: st.pspec_id, content: 0, sequence_number: seq, min_sequence_number: seq,
-                added_snapshot_id: snap_id, added_files_count: st.written.mf_entries.len() as i32,
-                existing_files_count: 0, deleted_files_count: 0, added_rows_count: st.total_rows as i64,
-                existing_rows_count: 0, deleted_rows_count: 0,
-                partitions: Some(compute_partition_summaries(&st.written.tuples, &st.part_fields)), key_metadata: None,
-            });
-            let ml_avro = encode_manifest_list(&manifests, snap_id, parent_sid, seq);
-            let ml_rel = format!("metadata/snap-{snap_id}-1-{:016x}.avro", hash_commit_artifact(b"ml:", &meta.table_uuid, seq, snap_id, &ml_avro));
-            backend.put(&ml_rel, &ml_avro)?;
-
-            let snap = build_append_snapshot(
-                snap_id, parent_sid, seq, self.committed_at_ms, format!("{trimmed_loc}/{ml_rel}"),
-                st.written.mf_entries.len(), st.total_rows, st.written.added_bytes, ep_s.clone(), eff_sid,
-            );
-            let (reqs, updates) = build_snapshot_commit(&meta.table_uuid, parent_sid, schema_changed.then_some((&st.eff_schema, st.last_col_id)), &snap);
-            match self.client.commit_table(&self.table_id.namespace, &self.table_id.name, &reqs, &updates) {
-                Ok(resp) => { self.refresh_backend(&resp)?; return Ok((resp.metadata.last_sequence_number.max(0) as u64, st.total_rows, false)); }
-                Err(LakehouseError::OptimisticLockConflict { .. }) if attempt + 1 < self.client.max_commit_retries() => {
-                    let _ = backend.delete(&mf_rel); let _ = backend.delete(&ml_rel);
-                    self.last_conflict_retries += 1;
-                }
-                Err(e) => {
-                    delete_staged_rels(backend.as_ref(), &st.written.written_rels);
-                    let _ = backend.delete(&mf_rel); let _ = backend.delete(&ml_rel);
-                    return Err(e);
-                }
-            }
-        }
-        Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 })
     }
 
     fn caps(&self) -> SinkCapabilities {
@@ -311,10 +263,6 @@ impl IcebergRestSink {
             supports_online_ddl: true, case_sensitive_identifiers: true,
         }
     }
-}
-
-fn delete_staged_rels(backend: &dyn SyncObjectBackend, rels: &[String]) {
-    for rel in rels { let _ = backend.delete(rel); }
 }
 
 impl SinkSchemaAdmin for IcebergRestSink {
@@ -359,7 +307,21 @@ impl TransactionalTableSink for IcebergRestSink {
         match self.prepared.take() {
             Some(PreparedRestEpoch::AlreadyCommitted { version }) => Ok(SinkReceipt { sink_kind: "iceberg-rest", epoch_or_version: version, physical_rows_written: 0, skipped_duplicate: true }),
             Some(PreparedRestEpoch::Staged(mut st)) => {
-                let (ver, rows, dup) = self.commit_staged_with_retry(p.epoch_id, &mut st)?;
+                let client = self.client.clone();
+                let tid = self.table_id.clone();
+                let cfg_ts = self.committed_at_ms;
+                let mut retries = 0usize;
+                let res = commit_rest_staged_with_retry(
+                    &client, &tid, cfg_ts, p.epoch_id, &mut st, &mut retries,
+                    |r| {
+                        if let Some(resp) = r {
+                            self.refresh_backend(resp)?;
+                        }
+                        self.require_backend()
+                    },
+                );
+                self.last_conflict_retries = retries;
+                let (ver, rows, dup) = res?;
                 Ok(SinkReceipt { sink_kind: "iceberg-rest", epoch_or_version: ver, physical_rows_written: rows, skipped_duplicate: dup })
             }
             None => Err(ConnectorError::Transport("missing staged REST epoch".into())),
@@ -368,9 +330,35 @@ impl TransactionalTableSink for IcebergRestSink {
     fn abort_by_label(&mut self, _: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.staged.clear();
         let mut rels = Vec::new();
-        if let Some(PreparedRestEpoch::Staged(st)) = self.prepared.take() { rels.extend(st.written.written_rels); }
-        if let Some(tok) = token { if let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) { for r in p.staged_rels { if !rels.contains(&r) { rels.push(r); } } } }
-        if let Some(ref be) = self.backend { for rel in &rels { let _ = be.delete(rel); } }
+        let mut epoch_id = None;
+        let was_local_unattempted = match self.prepared.take() {
+            Some(PreparedRestEpoch::Staged(st)) => {
+                epoch_id = Some(st.epoch_id);
+                rels.extend(st.written.written_rels);
+                true
+            }
+            _ => false,
+        };
+        if let Some(tok) = token {
+            if let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) {
+                epoch_id = epoch_id.or(Some(p.epoch_id));
+                for r in p.staged_rels { if !rels.contains(&r) { rels.push(r); } }
+            }
+        }
+        if rels.is_empty() { return Ok(()); }
+        let safe_to_delete = match self.client.load_table(&self.table_id.namespace, &self.table_id.name) {
+            Ok(Some(loaded)) => {
+                let _ = self.refresh_backend(&loaded);
+                !epoch_id.is_some_and(|ep| has_epoch_snapshot(&loaded.metadata, ep))
+            }
+            Ok(None) => true,
+            Err(_) => was_local_unattempted,
+        };
+        if safe_to_delete {
+            if let Some(ref be) = self.backend {
+                for rel in &rels { let _ = be.delete(rel); }
+            }
+        }
         Ok(())
     }
 }

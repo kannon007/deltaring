@@ -9,7 +9,8 @@ use deltaring_state::StateStore;
 
 use crate::coordinator_codec::StagedTxnItem;
 use crate::coordinator_spill::{
-    purge_scratch_operator, purge_slot_spill_scratch, PendingSpilledCommit,
+    drain_slot_spill_scratch_bounded, purge_scratch_operator, purge_slot_spill_scratch,
+    PendingSpilledCommit,
 };
 use crate::model::{ChangelogBatch, ConnectorError, OpaqueCursor, TableId, TableSpec};
 
@@ -95,6 +96,7 @@ pub struct VoqCoordinator {
     pub(crate) next_spill_batch_id: u64,
     pub(crate) pending_spilled_commits: VecDeque<PendingSpilledCommit>,
     pub(crate) next_ingest_seq: u64,
+    pub(crate) has_ingested: bool,
     pub(crate) initial_safe_cursor: Option<OpaqueCursor>,
     pub(crate) last_safe_mark: PriorSafeMark,
     pub(crate) max_backfill_spill_bytes: usize,
@@ -105,7 +107,7 @@ impl VoqCoordinator {
         for op_id in [TXN_SPILL_OPERATOR_ID, VOQ_BACKLOG_OPERATOR_ID] {
             purge_scratch_operator(store.as_ref(), op_id)?;
         }
-        let max_bf = config.max_txn_mem_bytes.saturating_mul(4).max(1);
+        let max_bf = config.max_txn_mem_bytes.saturating_mul(4).max(64 * 1024 * 1024);
         Ok(Self {
             config,
             store,
@@ -115,7 +117,8 @@ impl VoqCoordinator {
             total_staged_txn_bytes: 0,
             next_spill_batch_id: 1,
             pending_spilled_commits: VecDeque::new(),
-            next_ingest_seq: 1,
+            next_ingest_seq: 2,
+            has_ingested: false,
             initial_safe_cursor: None,
             last_safe_mark: None,
             max_backfill_spill_bytes: max_bf,
@@ -129,8 +132,8 @@ impl VoqCoordinator {
 
     pub fn set_initial_safe_cursor(&mut self, cursor: Option<OpaqueCursor>) {
         self.initial_safe_cursor = cursor.map(|c| c.without_sub_seq());
-        if self.next_ingest_seq == 1 {
-            self.last_safe_mark = self.compute_registered_floor().map(|c| (0, c));
+        if !self.has_ingested {
+            self.last_safe_mark = self.compute_registered_floor().map(|c| (1, c));
         }
     }
 
@@ -142,8 +145,8 @@ impl VoqCoordinator {
             consecutive_errors: 0, queue: VecDeque::new(), inflight_prior_safe: None,
             oldest_spilled_prior_safe: None, next_spill_seq: 0, drained_spill_seq: 0, spilled_bytes: 0,
         });
-        if self.next_ingest_seq == 1 {
-            self.last_safe_mark = self.compute_registered_floor().map(|c| (0, c));
+        if !self.has_ingested {
+            self.last_safe_mark = self.compute_registered_floor().map(|c| (1, c));
         }
     }
 
@@ -189,8 +192,8 @@ impl VoqCoordinator {
             Self::purge_slot_spill(self.store.as_ref(), slot)?;
             slot.state = TableVoqState::Quarantined { reason: reason.into(), quarantined_at: slot.committed_cursor.clone() };
         }
-        if self.next_ingest_seq == 1 {
-            self.last_safe_mark = self.compute_registered_floor().map(|c| (0, c));
+        if !self.has_ingested {
+            self.last_safe_mark = self.compute_registered_floor().map(|c| (1, c));
         }
         Ok(())
     }
@@ -233,7 +236,7 @@ impl VoqCoordinator {
         match b_cur.compare_monotonic(&a_cur) {
             Some(Ordering::Less) => Some((*b_seq, b_cur.clone())),
             Some(_) => Some((a_seq, a_cur)),
-            None => Some((*b_seq, b_cur.clone())),
+            None => None,
         }
     }
 
@@ -257,8 +260,12 @@ impl VoqCoordinator {
     }
 
     pub fn drain_ready_batches(&mut self, table: &TableId) -> Vec<(OpaqueCursor, ChangelogBatch)> {
+        let budget = self.config.max_txn_mem_bytes.max(1);
         let Some(slot) = self.tables.get_mut(table) else { return Vec::new(); };
         if slot.state != TableVoqState::ActiveInMemory { return Vec::new(); }
+        if slot.queue.is_empty() && slot.drained_spill_seq < slot.next_spill_seq {
+            let _ = drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, budget);
+        }
         let (mut out, mut kept) = (Vec::new(), VecDeque::new());
         for it in slot.queue.drain(..) {
             match it.payload {
@@ -293,8 +300,12 @@ impl VoqCoordinator {
     pub fn pop_next_segment(&mut self, table: &TableId) -> Option<TableVoqSegment> { self.pop_next_segment_capped(table, None) }
 
     pub fn pop_next_segment_capped(&mut self, table: &TableId, max_cursor: Option<&OpaqueCursor>) -> Option<TableVoqSegment> {
+        let budget = self.config.max_txn_mem_bytes.max(1);
         let slot = self.tables.get_mut(table)?;
         if slot.state != TableVoqState::ActiveInMemory { return None; }
+        if slot.queue.is_empty() && slot.drained_spill_seq < slot.next_spill_seq {
+            let _ = drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, budget);
+        }
         let mut exact_cap_in_run = false;
         if let (Some(cap), Some(QueuedSlotItem { payload: SlotPayload::Data(_, _), .. })) = (max_cursor, slot.queue.front()) {
             exact_cap_in_run = slot.queue.iter()
@@ -333,9 +344,17 @@ impl VoqCoordinator {
     }
 
     pub fn requeue_segment_front(&mut self, table: &TableId, seg: TableVoqSegment) {
+        let fallback_seq = self.next_ingest_seq;
         if let Some(slot) = self.tables.get_mut(table) {
             if !matches!(slot.state, TableVoqState::Quarantined { .. }) {
-                let prior = slot.inflight_prior_safe.take().unwrap_or_else(|| slot.committed_cursor.clone().map(|c| (0, c.without_sub_seq())));
+                let mut used_fallback = false;
+                let prior = slot.inflight_prior_safe.take().unwrap_or_else(|| {
+                    used_fallback = true;
+                    slot.committed_cursor.clone().map(|c| (fallback_seq, c.without_sub_seq()))
+                });
+                if used_fallback {
+                    self.next_ingest_seq = self.next_ingest_seq.saturating_add(1);
+                }
                 match seg {
                     TableVoqSegment::Control(ev) => slot.queue.push_front(QueuedSlotItem { prior_safe: prior, payload: SlotPayload::Control(ev) }),
                     TableVoqSegment::Data(items) => {
@@ -346,6 +365,22 @@ impl VoqCoordinator {
                 }
             }
         }
+    }
+
+    pub fn has_spilled_backlog(&self, table: &TableId) -> bool {
+        self.tables.get(table).is_some_and(|s| s.drained_spill_seq < s.next_spill_seq)
+    }
+
+    pub fn pump_table_spill_backlog(&mut self, table: &TableId) -> Result<usize, ConnectorError> {
+        let budget = self.config.max_txn_mem_bytes.max(1);
+        let Some(slot) = self.tables.get_mut(table) else { return Ok(0); };
+        if slot.state != TableVoqState::ActiveInMemory
+            || !slot.queue.is_empty()
+            || slot.drained_spill_seq >= slot.next_spill_seq
+        {
+            return Ok(0);
+        }
+        drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, budget)
     }
 
     pub fn has_pending_active_control(&self) -> bool {

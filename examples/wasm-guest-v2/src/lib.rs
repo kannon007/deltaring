@@ -19,6 +19,7 @@ const ARENA_BASE_OFFSET: usize = 64;
 
 #[repr(align(16))]
 struct ArenaBuf(UnsafeCell<[u8; ARENA_BYTES]>);
+// SAFETY: Wasm32 linear-memory guests execute single-threaded per sandbox instance.
 unsafe impl Sync for ArenaBuf {}
 
 static ARENA: ArenaBuf = ArenaBuf(UnsafeCell::new([0u8; ARENA_BYTES]));
@@ -36,6 +37,7 @@ pub extern "C" fn deltaring_abi_version() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn deltaring_reset_arena() {
+    // SAFETY: Single-threaded Wasm guest resets bump cursor between host-driven tile calls.
     unsafe { BUMP = ARENA_BASE_OFFSET; }
 }
 
@@ -45,6 +47,7 @@ pub extern "C" fn deltaring_alloc(len: i32) -> i32 {
         return 0;
     }
     let req = ((len as usize) + 7) & !7;
+    // SAFETY: Single-threaded bump allocator bounds-checked against `ARENA_BYTES`.
     unsafe {
         let cur = (BUMP + 7) & !7;
         let next = cur.saturating_add(req);
@@ -91,6 +94,8 @@ pub extern "C" fn deltaring_process_batch_v2(in_ptr: i32, out_ptr: i32) -> i32 {
     if in_ptr <= 0 || out_ptr <= 0 {
         return 1;
     }
+    // SAFETY: Host ABI v2 guarantees valid 8B-aligned descriptors and non-overlapping tile buffers
+    // allocated via `deltaring_alloc` for `in_desc.num_rows` elements across `num_cols >= 2`.
     unsafe {
         let in_desc = &*(in_ptr as usize as *const BatchDescV2);
         let out_desc = &mut *(out_ptr as usize as *mut BatchDescV2);

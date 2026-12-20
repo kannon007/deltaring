@@ -89,7 +89,6 @@ pub(crate) fn handle_streaming_reload(
     sync_status_from_driver(status, driver);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn reload_table_filter(
     current: &JobSpec,
     yaml_path: &Path,

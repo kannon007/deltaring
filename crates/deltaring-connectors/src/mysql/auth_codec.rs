@@ -163,7 +163,6 @@ pub(crate) fn parse_handshake_v10(init: &[u8]) -> Result<ParsedHandshakeV10, Mys
     Ok(ParsedHandshakeV10 { server_version, server_caps, seed, plugin_name })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_handshake_response41(
     flags: u32,
     max_packet: u32,

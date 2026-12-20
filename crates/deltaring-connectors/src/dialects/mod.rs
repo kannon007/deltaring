@@ -1,5 +1,5 @@
 //! Thin `RdbmsDialect` Reference Adapters for Traditional Enterprise Databases
-//! (`SqlServerDialect` & `OracleDialect`) mounted onto `deltaring-connector::AdbcSqlBridge`.
+//! (`SqlServerDialect` & `OracleDialect`) mounted onto `deltaring-connector` ADBC ports.
 //!
 //! Enforces:
 //! - Full composite primary-key lexicographic pagination & `ON` predicates (zero single-PK truncation).
@@ -27,8 +27,7 @@ use deltaring_connector::{ConnectorError, RdbmsDialect, TableSpec};
 use serde::{Deserialize, Serialize};
 
 pub use adapter::{
-    align_params_to_sql_placeholders, execute_adbc_statement_query, AdbcDialectExecutor,
-    AdbcDialectSource,
+    align_params_to_sql_placeholders, AdbcDialectExecutor, AdbcDialectSource,
 };
 pub use adbc_exec::{
     apply_lob_size_guard, build_lob_chunk_sql, build_session_prologue_sql, guard_delta_batch_lobs,

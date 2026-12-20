@@ -4,37 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::SchemaRef;
 use deltaring_core::CoreError;
+pub use deltaring_core::normalize_schema_to_views;
 
 use crate::dblog::routing::{ActiveChunkState, StagedOp};
 use crate::dblog::types::DbLogError;
-
-/// Upgrades legacy `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary` schema fields to view types.
-pub fn normalize_schema_to_views(schema: &SchemaRef) -> SchemaRef {
-    let needs_upgrade = schema.fields().iter().any(|f| {
-        matches!(
-            f.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-        )
-    });
-    if !needs_upgrade {
-        return Arc::clone(schema);
-    }
-    let fields: Vec<Arc<Field>> = schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let dt = match f.data_type() {
-                DataType::Utf8 | DataType::LargeUtf8 => DataType::Utf8View,
-                DataType::Binary | DataType::LargeBinary => DataType::BinaryView,
-                other => other.clone(),
-            };
-            Arc::new(Field::new(f.name(), dt, f.is_nullable()).with_metadata(f.metadata().clone()))
-        })
-        .collect();
-    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
-}
 
 /// Validates column count, names, and data types against `expected` (allowing `is_nullable` differences).
 pub(crate) fn validate_batch_columns(

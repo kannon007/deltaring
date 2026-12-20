@@ -34,7 +34,7 @@ pub mod source_api;
 pub use bridges::{
     build_command_spawner, decode_batch_from_aux, default_sidecar_env_allowlist, encode_batch_aux,
     validate_adbc_isolation_level, validate_adbc_timezone, AdbcBatchIngress, AdbcBatchSink,
-    AdbcIsolationMode, AdbcPortConfig, AdbcPortError, AdbcSessionConfig, AdbcSqlBridge,
+    AdbcIsolationMode, AdbcPortConfig, AdbcPortError, AdbcSessionConfig,
     ChildProcessSidecarTransport, DmlKind, EncodedBatchAux, IpcSidecarBridge, RdbmsDialect,
     SidecarAck, SidecarCdcWire, SidecarControlReq, SidecarControlResp, SidecarDataTypeWire,
     SidecarError, SidecarEvolutionWire, SidecarFieldWire, SidecarFrame, SidecarFrameKind,

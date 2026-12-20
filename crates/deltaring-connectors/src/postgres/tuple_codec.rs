@@ -23,7 +23,7 @@ use crate::pg_wal::pg_types::{
 };
 use crate::pg_wal::pgoutput::{PgRelation, TupleField};
 use crate::pg_wal::toast_cache::CachedCol;
-use crate::pg_wal::tuple_text_builder::decode_text_rows_columnar;
+use crate::pg_wal::tuple_text_builder::{decode_text_rows_columnar, nullable_schema_clone};
 use crate::pg_wal::wire::{PgWalError, PG_EPOCH_UNIX_OFFSET_US};
 
 /// Single-row Arrow decode outcome carrying resolved raw columns and row-level parse fault flag.
@@ -252,15 +252,6 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
         },
         other => Err(PgWalError::Protocol(format!("unsupported Arrow target type {other:?}"))),
     }
-}
-
-fn nullable_schema_clone(schema: &SchemaRef) -> SchemaRef {
-    let fields: Vec<Arc<Field>> = schema
-        .fields()
-        .iter()
-        .map(|f| Arc::new(Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone())))
-        .collect();
-    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Decodes raw PostgreSQL text-format SQL `DataRow`s into a single [`DeltaBatch`] with

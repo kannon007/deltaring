@@ -75,11 +75,12 @@ tables:
 | `iceberg` | 批读 | 支持 | 本地 `path` 或 `s3: { endpoint, bucket, prefix, region, access_key, secret_key }`；目标端支持 `partition_by: [{ column, transform }]`（`identity`/`bucket[N]`/`truncate[W]`/`year`/`month`/`day`/`hour`） |
 | `iceberg_rest` | 批读 | 支持 | `uri`、`warehouse`、`token` 或 `user`+`password`、`s3` 或 `local_warehouse_dir` |
 | `clickhouse` | 批读 | 支持 | `endpoints: [...]`、`database`、`user`、`engine`（`replacing_merge_tree` \| `collapsing_merge_tree` \| `versioned_collapsing_merge_tree` \| `merge_tree`）、`sign_column`、`order_by` |
-| `doris` / `starrocks` | 批读 | 支持 | 源端：`fe_mysql_addr`、`user`、`database`；目标端：`fe_http_addr`、`failover_fe_http_addrs`、`fe_mysql_port`、`user`、`database`，可选 `partition_by_date: { column, granularity: day|month, precreate_units, retention_units }` |
-| `kafka` | 流读 | 支持 | `brokers`、`topics`(源) / `topic`(汇)、`sasl_mechanism`、`format`（`cdc_json`/`jsonl`/`csv`/`arrow_ipc`/`protobuf`） |
-| `files` | 批读 | 支持 | `path` 与 `s3` 二选一，`format: parquet | csv` |
+| `doris` / `starrocks` | 批读 | 支持 | 源端：`fe_mysql_addr`、`user`、`database`；目标端：`fe_http_addr`、`failover_fe_http_addrs`、`fe_mysql_port`、`user`、`database`，可选 `partition_by_date: { column, granularity: day \| month, precreate_units, retention_units }` |
+| `kafka` | 流读 | 支持 | `brokers`、`topics`(源) / `topic`(汇)、`sasl_mechanism`、`format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf, ... }` |
+| `files` | 批读 | 支持 | `path` 与 `s3` 二选一，`format: parquet \| csv` |
 | `mongodb` | 支持 | 支持 | `host`、`port`(27017)、`database`、`sidecar_bin`、`schema_mode`、`full_document_update_lookup` |
-| `oracle` / `mssql` / `sidecar` | 支持 | 支持 | `uri` + ADBC/IPC Sidecar 配置 |
+| `oracle` / `mssql` | 支持 | 支持 | `uri` + ADBC/IPC `sidecar_limits` 配置 |
+| `sidecar` | 支持 | 支持 | `program`，可选 `args`、`env` 与 `limits`（`SidecarLimitsConfig`） |
 
 各主力链路的完整生产配置模板见 [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs)。
 
@@ -97,7 +98,7 @@ transform:
   wasm:                                               # 无状态 Arrow C ABI v2 Wasm
     path: /etc/deltaring/transforms/enrich.wasm
     input_columns: ["price", "qty"]
-    output_columns: [{ name: "fee", data_type: "f64" }]
+    output_columns: [{ name: "fee", type: "float64" }]
     max_memory_mb: 64
   privacy:                                            # C2 零拷贝跨表脱敏
     key: "${ENV:PRIVACY_HMAC_KEY}"
@@ -153,7 +154,7 @@ state:
 
 limits:
   snapshot_parallelism: 4                             # 1..=64（默认 1）
-  table_parallelism: 0                                # 0=自动 min(CPU核数, 8)，1=串行，2..=64=按表并行工作线程数
+  table_parallelism: 0                                # 0=自动 min(16, max(1, CPU核数 - 2))，1=串行，2..=64=按表并行工作线程数
   split_target_rows: 10000                            # 默认 10000
   max_rows_per_sec: 100000                            # 可选：源库保护限速（行/秒）
   max_bytes_per_sec: 52428800                         # 可选：源库保护限速（字节/秒）

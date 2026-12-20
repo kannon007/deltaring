@@ -73,7 +73,7 @@ pub use postgres as pg_wal;
 
 pub use deltaring_connector::{
     diff_table_schema, diff_table_schema_with_renames, AdbcBatchIngress, AdbcBatchSink,
-    AdbcPortConfig, AdbcPortError, AdbcSqlBridge, ChunkPlanner, ChunkSpec, ColumnEvolution,
+    AdbcPortConfig, AdbcPortError, ChunkPlanner, ChunkSpec, ColumnEvolution,
     ConnectorError, DbLogConfig, DbLogCursor, DbLogError, DbLogMetrics, DbLogWatermarkMachine,
     DropColumnPolicy, LakehouseTableSink, SidecarAck, SidecarError, SidecarFrame, SidecarFrameKind,
     SidecarFrameReader, SidecarFrameWriter, SinkCommitReceipt, TableSchemaPlan, WalMutation,
@@ -84,7 +84,7 @@ pub use deltaring_connector::{
 pub use dialects::{
     align_params_to_sql_placeholders, apply_lob_size_guard, build_lob_chunk_sql,
     build_mssql_cdc_poll_sql, build_mssql_ct_poll_sql, build_session_prologue_sql,
-    execute_adbc_statement_query, guard_delta_batch_lobs, map_adbc_driver_error,
+    guard_delta_batch_lobs, map_adbc_driver_error,
     map_mssql_cdc_operation, map_oracle_logminer_op, serve_rdbms_cdc_sidecar_loop,
     AdbcDialectExecutor, AdbcDialectSink, AdbcDialectSource, AdbcSessionDialectKind,
     AdbcSessionExecutor, AdbcStmtCacheStats, DialectSplitBounds, EnterpriseRdbmsDialect,

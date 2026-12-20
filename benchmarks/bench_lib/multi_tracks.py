@@ -11,8 +11,6 @@ import json
 import os
 import pathlib
 import time
-import urllib.error
-import urllib.request
 from typing import Any, Callable
 
 from .docker_ops import (
@@ -22,6 +20,7 @@ from .docker_ops import (
     ch_query,
     cleanup_resources,
     pg_exec,
+    post_connector,
     run_cmd,
     wait_ch_ready,
     wait_http_ok,
@@ -37,23 +36,6 @@ from .workload import (
     build_multi_seed_sql,
     multi_table_names,
 )
-
-
-def _post_connector_json(connect_url: str, payload: dict[str, Any]) -> None:
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        f"{connect_url}/connectors",
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
-            if resp.status not in (200, 201):
-                raise RuntimeError(f"POST connector '{payload.get('name')}' failed: HTTP {resp.status}")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"POST connector '{payload.get('name')}' failed: HTTP {exc.code}: {body}") from exc
 
 
 def _ch_multi_count_sql(n_tables: int, where_clause: str = "") -> str:
@@ -400,12 +382,11 @@ def run_baseline_debezium_clickhouse_multi(
         pg_table_mib = round(pg_table_bytes / (1024.0 * 1024.0), 2)
         ch_exec_script(ch_c, build_multi_debezium_ch_ddl(n_tables))
 
+        t_boot = time.monotonic()
         run_cmd(["docker", "compose", "-p", project, "-f", compose_file, "up", "-d", "kafka", "connect"], env=env)
         sampler.start()
-        cold_start_s = round(
-            wait_http_ok("http://127.0.0.1:18083/connectors", timeout_s=180.0, watch_containers=[kafka_c, connect_c]),
-            3,
-        )
+        wait_http_ok("http://127.0.0.1:18083/connectors", timeout_s=180.0, watch_containers=[kafka_c, connect_c])
+        cold_start_s = round(time.monotonic() - t_boot, 3)
 
         pg_src_cfg = json.loads((base_dir / "pg-source-connector.json").read_text(encoding="utf-8"))
         pg_src_cfg["config"]["table.include.list"] = ",".join(f"public.{t}" for t in names)
@@ -417,8 +398,8 @@ def run_baseline_debezium_clickhouse_multi(
         ch_sink_cfg["config"]["topic2TableMap"] = ",".join(f"pgbench.public.{t}={t}" for t in names)
 
         t_snap = time.monotonic()
-        _post_connector_json("http://127.0.0.1:18083", ch_sink_cfg)
-        _post_connector_json("http://127.0.0.1:18083", pg_src_cfg)
+        post_connector("http://127.0.0.1:18083", ch_sink_cfg)
+        post_connector("http://127.0.0.1:18083", pg_src_cfg)
 
         snap_count_sql = _ch_multi_count_sql(n_tables, "__deleted = 'false'")
         deadline = t_snap + 3600.0

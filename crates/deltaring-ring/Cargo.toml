@@ -20,9 +20,6 @@ rtrb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
-[dev-dependencies]
-parquet.workspace = true
-
 [[bench]]
 name = "phase0_gates"
 harness = false

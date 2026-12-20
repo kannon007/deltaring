@@ -205,19 +205,6 @@ impl ClickHouseHttpClient {
         Ok(rows)
     }
 
-    /// Streams an Arrow [`RecordBatch`] into ClickHouse via `FORMAT ArrowStream` with optional
-    /// `insert_deduplicate=1&insert_deduplication_token=<token>` replay idempotency.
-    pub fn insert_arrow_stream(
-        &mut self,
-        database: &str,
-        table: &str,
-        batch: &RecordBatch,
-        dedup_token: Option<&str>,
-    ) -> Result<(), LakehouseError> {
-        let _ = self.insert_arrow_stream_batches(database, table, std::slice::from_ref(batch), dedup_token)?;
-        Ok(())
-    }
-
     /// Coalesces multiple Arrow [`RecordBatch`]es into ONE multi-batch `FORMAT ArrowStream` IPC
     /// HTTP POST per epoch (splitting only if wire schemas differ), returning total rows sent.
     pub fn insert_arrow_stream_batches(

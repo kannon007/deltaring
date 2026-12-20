@@ -8,11 +8,11 @@ DeltaRing 严格采用 **一作业 = 一进程** 模型——不需要 JVM、不
 
 ### 方式一：下载 Linux 预编译二进制（x86_64 / aarch64）
 
-每个发布压缩包内含 `deltaring`（全功能 CLI 与执行器）、`deltaringd`（轻量执行器）以及 `deltaring-mongo-sidecar`，使用 `--profile release-max` 与 Linux `jemalloc` 构建（兼容 glibc 2.36+：Debian 12+、Ubuntu 24.04+、Fedora、Arch）。
+每个发布压缩包内含 `deltaring`（全功能 CLI 与执行器）、`deltaringd`（轻量执行器）以及 `deltaring-mongo-sidecar`，统一使用 `--profile release-max` 构建（其中 `deltaring` 与 `deltaringd` 在 Linux 默认启用 `jemalloc`；兼容 glibc 2.36+：Debian 12+、Ubuntu 24.04+、Fedora、Arch）。
 
 ```bash
 # 可在 https://github.com/kannon007/deltaring/releases 查看最新版本号
-TAG=v0.2.0
+TAG=v0.3.0
 ARCH=$(uname -m)   # x86_64 或 aarch64
 
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
@@ -51,7 +51,7 @@ docker compose up -d
    ```bash
    docker compose exec deltaring deltaring status /etc/deltaring/job.yaml --json
    ```
-   输出中可以看到 `source_rows: 3`、`sink_committed_rows: 3` 与 `ledger_balanced: true`。
+   输出中 `live_status.iron_ledger` 下可以看到 `source_rows: 3`、`sink_committed_rows: 3` 与 `aux_dlq_rows: 0`（满足五项行数守恒账本）。
 
 2. **在 Postgres 实时写入 `INSERT` / `UPDATE` / `DELETE`**：
    ```bash

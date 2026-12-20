@@ -39,7 +39,7 @@ pub fn format_pg_lsn(lsn: u64) -> String {
     format!("{:X}/{:X}", (lsn >> 32) as u32, lsn as u32)
 }
 
-fn validate_pg_ident(ident: &str, label: &str) -> Result<(), PgWalError> {
+pub(crate) fn validate_pg_ident(ident: &str, label: &str) -> Result<(), PgWalError> {
     if ident.is_empty() || ident.len() > 63 {
         return Err(PgWalError::Protocol(format!("invalid {label} '{ident}': length must be 1..=63")));
     }

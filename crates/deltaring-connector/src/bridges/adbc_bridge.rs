@@ -259,36 +259,3 @@ impl AdbcBatchIngress {
         DeltaBatch::new_control(env, schema)
     }
 }
-
-/// Generic host bridge binding an [`RdbmsDialect`] onto [`AdbcBatchIngress`] for split reads and DML generation.
-#[derive(Debug)]
-pub struct AdbcSqlBridge<D: RdbmsDialect> {
-    pub dialect: D,
-    pub ingress: AdbcBatchIngress,
-}
-
-impl<D: RdbmsDialect> AdbcSqlBridge<D> {
-    pub fn new(dialect: D, ingress: AdbcBatchIngress) -> Self {
-        Self { dialect, ingress }
-    }
-
-    pub fn execute_split<S: adbc_core::Statement>(
-        &mut self,
-        stmt: &mut S,
-        spec: &TableSpec,
-        split: &SplitDesc,
-        epoch_id: u64,
-        watermark_ts: i64,
-    ) -> Result<Vec<DeltaBatch>, ConnectorError> {
-        let sql = self.dialect.build_read_split_query(spec, split)?;
-        stmt.set_sql_query(&sql)
-            .map_err(|e| ConnectorError::Transport(format!("ADBC set_sql_query failed: {e}")))?;
-        self.ingress
-            .ingest_statement(stmt, epoch_id, watermark_ts)
-            .map_err(|e| ConnectorError::Transport(e.to_string()))
-    }
-
-    pub fn render_dml(&self, spec: &TableSpec, kind: DmlKind) -> Result<String, ConnectorError> {
-        self.dialect.build_dml_sql(spec, kind)
-    }
-}

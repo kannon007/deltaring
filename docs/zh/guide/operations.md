@@ -35,8 +35,8 @@ sudo systemctl enable --now deltaring@orders_cdc
 
 - **优雅停机（`SIGTERM` / `SIGINT`）**：执行 `systemctl stop deltaring@orders_cdc` 后，进程停止拉取新数据、刷完在途批次并原子落盘检查点后 `exit(0)` 退出。
 - **在线热重载（`SIGHUP`）**：执行 `systemctl reload deltaring@orders_cdc`，在下一个 `EpochBarrier`（`< 5 ms`）完成重载。
-  - 支持热改项：`tables` 黑白名单、`transform.wasm` 替换、`limits`、`observability`、`compact`。
-  - 不可热改项（需停机重启）：`pipeline_id`、`read_mode`、`write_mode`、`source`、`sink`、`state.checkpoint_dir`。
+  - 支持热改项：`tables` 表过滤（`namespaces` / `include` / `exclude`）与 `transform.wasm` 插件包热替换。
+  - 需重启生效项：`limits`、`observability`、`reconcile`、`compact`、非 Wasm `transform` 变更以及不可热改字段（`pipeline_id`、`read_mode`、`write_mode`、`source`、`sink`、`state.checkpoint_dir`，变更前可先执行 `deltaring diff` 预检）。
 
 ---
 
@@ -77,7 +77,7 @@ deltaring shadow-diff --baseline orders_v1.yaml --candidate orders_v2.yaml --fai
   - 7 段微秒耗时：`deltaring_stage_duration_microseconds_total{stage="source_decode|voq_dequeue|ring_compute|lowering|fingerprint|sink_prepare|commit_ack"}` 与 `deltaring_stage_epochs_timed_total`（`status.json` 同步输出按表明细）。
   - 检查点镜像状态：`deltaring_checkpoint_repairs_total`（自动修复次数）、`deltaring_checkpoint_mirror_lagging`（副盘落后标志）与 `deltaring_checkpoint_mirror_write_errors_total`。
 - `GET /healthz`：存活探针（主循环正常时返回 `200 OK`）。
-- `GET /readyz`：就绪探针（完成初始化/快照后返回 `200 OK`）。
+- `GET /readyz`：就绪探针（作业处于 `Backfilling`、`Streaming` 或 `Completed` 状态时返回 `200 OK`；`Starting`、`Reconnecting`、`PausedBackpressure` 或 `Failed` 时返回 `503`）。
 
 配置 `observability.webhook_url` 与 `webhook_dlq_threshold`、`webhook_lag_ms_threshold` 可在异常时推送 HTTPS 告警。
 

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Memory backpressure watermark action polled every 10ms by the control plane.
+/// Memory backpressure watermark action polled periodically by the host resource guard.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BackpressureAction {
     Normal,

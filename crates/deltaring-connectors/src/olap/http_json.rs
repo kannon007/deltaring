@@ -84,9 +84,9 @@ fn arrow_cell_to_json(arr: &dyn Array, row: usize) -> Result<Value, LakehouseErr
         DataType::Utf8 => Value::String(arr.as_any().downcast_ref::<StringArray>().unwrap().value(row).to_string()),
         DataType::LargeUtf8 => Value::String(arr.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row).to_string()),
         DataType::Utf8View => Value::String(arr.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).to_string()),
-        DataType::Binary => Value::String(encode_hex(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
-        DataType::LargeBinary => Value::String(encode_hex(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
-        DataType::BinaryView => Value::String(encode_hex(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
+        DataType::Binary => Value::String(hex::encode(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
+        DataType::LargeBinary => Value::String(hex::encode(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
+        DataType::BinaryView => Value::String(hex::encode(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
         other => {
             return Err(LakehouseError::InvalidInput(format!(
                 "unsupported Arrow type for StarRocks JSON Lines: {other:?}"
@@ -141,16 +141,6 @@ fn format_unix_timestamp(secs: i64, frac: u32, frac_width: usize) -> String {
         3 => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:03}"),
         _ => format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{frac:06}"),
     }
-}
-
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
 }
 
 /// Optional StarRocks / Doris FE MySQL-wire DDL & `DESCRIBE` executor (FE port 9030).

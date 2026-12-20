@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import pathlib
 import re
 import subprocess
 import threading
@@ -9,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from typing import Any
 
 
 def run_cmd(
@@ -227,6 +230,28 @@ def wait_ch_ready(container: str, timeout_s: float = 60.0) -> None:
         consecutive_ok = 0
         time.sleep(0.5)
     raise TimeoutError(f"ClickHouse container '{container}' did not become ready within {timeout_s}s")
+
+
+def post_connector(connect_url: str, payload: pathlib.Path | dict[str, Any]) -> None:
+    if isinstance(payload, pathlib.Path):
+        data = payload.read_bytes()
+        label = payload.name
+    else:
+        data = json.dumps(payload).encode("utf-8")
+        label = f"connector '{payload.get('name')}'"
+    req = urllib.request.Request(
+        f"{connect_url}/connectors",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            if resp.status not in (200, 201):
+                raise RuntimeError(f"POST {label} failed: HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"POST {label} failed: HTTP {exc.code}: {body}") from exc
 
 
 def wait_http_ok(

@@ -165,17 +165,6 @@ impl PrivacyMaskCartridge {
     pub fn fail_closed_columns_handle(&self) -> Arc<RwLock<BTreeSet<String>>> {
         Arc::clone(&self.fail_closed_columns)
     }
-
-    /// Registers undeclared columns for immediate fail-closed masking.
-    pub fn add_fail_closed_columns(&self, cols: &[String]) {
-        let mut guard = self
-            .fail_closed_columns
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        for c in cols {
-            guard.insert(c.clone());
-        }
-    }
 }
 
 fn validate_rule_kind(kind: &MaskRuleKind) -> Result<(), PlanError> {

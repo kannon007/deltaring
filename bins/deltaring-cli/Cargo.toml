@@ -18,7 +18,6 @@ deltaringd = { path = "../deltaringd" }
 deltaring-core.workspace = true
 deltaring-connector.workspace = true
 deltaring-connectors.workspace = true
-deltaring-gateway = { workspace = true, default-features = false }
 deltaring-plan = { workspace = true, features = ["sql-compiler", "wasm-jit"] }
 deltaring-wasm = { workspace = true, features = ["jit"] }
 arrow-schema.workspace = true
@@ -30,7 +29,6 @@ tikv-jemallocator = { workspace = true, optional = true }
 
 [dev-dependencies]
 arrow-array.workspace = true
-arrow-buffer.workspace = true
 deltaring-ring.workspace = true
 deltaring-state.workspace = true
 parquet.workspace = true

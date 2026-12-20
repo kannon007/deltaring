@@ -9,7 +9,6 @@
 #![forbid(unsafe_code)]
 
 pub mod batch;
-pub mod batch_wire;
 pub mod dlq;
 pub mod envelope;
 pub mod error;
@@ -18,7 +17,6 @@ pub mod view_norm;
 pub mod zset;
 
 pub use batch::DeltaBatch;
-pub use batch_wire::{decode_batch_from_aux, encode_batch_aux, EncodedBatchAux};
 pub use dlq::{
     split_valid_and_dlq, split_valid_and_dlq_with_weights, DlqEntry, DlqErrorCode,
     EgressSplitWithWeights, LazyDlqBuilder,

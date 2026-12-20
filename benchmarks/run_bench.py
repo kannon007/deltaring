@@ -14,8 +14,6 @@ import os
 import pathlib
 import sys
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
 from bench_lib.docker_ops import (
@@ -24,6 +22,7 @@ from bench_lib.docker_ops import (
     ch_query,
     cleanup_resources,
     pg_exec,
+    post_connector,
     run_cmd,
     wait_ch_ready,
     wait_http_ok,
@@ -50,7 +49,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 BENCH_DIR = REPO_ROOT / "benchmarks"
 PG_IMAGE = "postgres:16-alpine"
 CH_IMAGE = "clickhouse/clickhouse-server:24-alpine"
-KAFKA_IMAGE = "apache/kafka:3.9.0"
 SINGLE_TRACKS = ["pg-to-iceberg", "pg-to-clickhouse", "baseline-debezium-clickhouse"]
 MULTI_TRACKS = ["pg-to-iceberg-multi", "pg-to-clickhouse-multi", "baseline-debezium-clickhouse-multi"]
 ALL_TRACKS = SINGLE_TRACKS + MULTI_TRACKS
@@ -458,23 +456,6 @@ def run_deltaring_pg_to_clickhouse(
         cleanup_resources([dr_c, ch_c, pg_c], [dr_v, ch_v, pg_v], net)
 
 
-def _post_connector(connect_url: str, json_path: pathlib.Path) -> None:
-    data = json_path.read_bytes()
-    req = urllib.request.Request(
-        f"{connect_url}/connectors",
-        data=data,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
-            if resp.status not in (200, 201):
-                raise RuntimeError(f"POST {json_path.name} failed: HTTP {resp.status}")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"POST {json_path.name} failed: HTTP {exc.code}: {body}") from exc
-
-
 def run_baseline_debezium_clickhouse(
     *,
     snapshot_rows: int,
@@ -524,15 +505,13 @@ def run_baseline_debezium_clickhouse(
         t_boot = time.monotonic()
         run_cmd(["docker", "compose", "-p", project, "-f", compose_file, "up", "-d", "kafka", "connect"], env=env)
         sampler.start()
-        cold_start_s = round(
-            wait_http_ok("http://127.0.0.1:18083/connectors", timeout_s=180.0, watch_containers=[kafka_c, connect_c]),
-            3,
-        )
+        wait_http_ok("http://127.0.0.1:18083/connectors", timeout_s=180.0, watch_containers=[kafka_c, connect_c])
+        cold_start_s = round(time.monotonic() - t_boot, 3)
 
         # 3. Register Debezium Postgres Source + ClickHouse Sink connectors and time full snapshot
         t_snap = time.monotonic()
-        _post_connector("http://127.0.0.1:18083", base_dir / "ch-sink-connector.json")
-        _post_connector("http://127.0.0.1:18083", base_dir / "pg-source-connector.json")
+        post_connector("http://127.0.0.1:18083", base_dir / "ch-sink-connector.json")
+        post_connector("http://127.0.0.1:18083", base_dir / "pg-source-connector.json")
 
         deadline = t_snap + 3600.0
         while time.monotonic() < deadline:

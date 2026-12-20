@@ -12,7 +12,7 @@ pub const MODE_B_HEADER_BYTES: usize = 4;
 pub const SCRATCH_HEADER_BYTES: usize = 2;
 pub const DEFAULT_MAX_UNDO_EPOCHS: usize = 64;
 pub(crate) type UndoEntry = (Vec<u8>, Option<Vec<u8>>);
-pub(crate) type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
+pub type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Bounded page returned by [`StateStore::scan_prefix_page`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,7 +38,6 @@ pub trait StateStore: Send + Sync + 'static {
         keys: &[&[u8]],
         out: &mut Vec<Option<Vec<u8>>>,
     ) -> Result<(), CoreError>;
-    #[allow(clippy::type_complexity)]
     fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError>;
 
     /// Paginated prefix scan bounded by both `max_items` and `max_bytes` (returns at least 1

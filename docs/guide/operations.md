@@ -35,8 +35,8 @@ sudo systemctl enable --now deltaring@orders_cdc
 
 - **Stop (`SIGTERM` / `SIGINT`)**: `systemctl stop deltaring@orders_cdc` stops pulling new rows, drains in-flight batches, commits the checkpoint cleanly, and exits `0`.
 - **Hot-reload (`SIGHUP`)**: `systemctl reload deltaring@orders_cdc` reloads `job.yaml` at the next `EpochBarrier` (`< 5 ms`).
-  - Allowed live changes: `tables` include/exclude filters, `transform.wasm` artifact swap, `limits`, `observability`, `compact`.
-  - Immutable fields (require restart): `pipeline_id`, `read_mode`, `write_mode`, `source`, `sink`, `state.checkpoint_dir`.
+  - Allowed live changes: `tables` filters (`namespaces` / `include` / `exclude`) and `transform.wasm` artifact swap.
+  - Restart-required changes: `limits`, `observability`, `reconcile`, `compact`, non-Wasm `transform` edits, and immutable fields (`pipeline_id`, `read_mode`, `write_mode`, `source`, `sink`, `state.checkpoint_dir` — verify impact first with `deltaring diff`).
 
 ---
 
@@ -77,7 +77,7 @@ When `observability.metrics_bind` is configured (e.g., `"127.0.0.1:9101"`), Delt
   - 7-stage microsecond breakdown: `deltaring_stage_duration_microseconds_total{stage="source_decode|voq_dequeue|ring_compute|lowering|fingerprint|sink_prepare|commit_ack"}` and `deltaring_stage_epochs_timed_total` (also available per-table in `status.json`).
   - Checkpoint mirror health: `deltaring_checkpoint_repairs_total`, `deltaring_checkpoint_mirror_lagging`, and `deltaring_checkpoint_mirror_write_errors_total`.
 - `GET /healthz` — Liveness probe (`200 OK` while process loop is healthy).
-- `GET /readyz` — Readiness probe (`200 OK` once initial bootstrap/snapshot reaches steady state).
+- `GET /readyz` — Readiness probe (`200 OK` while in `Backfilling`, `Streaming`, or `Completed` state; `503` during `Starting`, `Reconnecting`, `PausedBackpressure`, or `Failed`).
 
 Configure `observability.webhook_url` with `webhook_dlq_threshold` and `webhook_lag_ms_threshold` for push alerts over HTTPS.
 

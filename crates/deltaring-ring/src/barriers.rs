@@ -63,20 +63,6 @@ impl IdleSourceLeaseTracker {
         );
     }
 
-    pub fn record_pipeline_data_arrival(
-        &mut self,
-        pipeline_id: u32,
-        table_id: u32,
-        vnode_id: u16,
-        now_mono_ms: u64,
-        watermark_ts: i64,
-    ) {
-        if let Some(p) = self.partitions.get_mut(&(pipeline_id, table_id, vnode_id)) {
-            p.last_activity_mono_ms = now_mono_ms;
-            p.last_watermark_ts = p.last_watermark_ts.max(watermark_ts);
-        }
-    }
-
     pub fn record_data_arrival(
         &mut self,
         table_id: u32,

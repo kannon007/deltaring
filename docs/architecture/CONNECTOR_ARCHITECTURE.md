@@ -2,7 +2,7 @@
 
 > **定位**：定义支持关系型库（PostgreSQL / MySQL / SQL Server / Oracle）、文档库（MongoDB）、消息队列（Kafka）、数据湖（Iceberg v2 / 对象存储文件）与分析型库（StarRocks / Doris / ClickHouse）双向离线与实时 CDC 同步的统一连接器架构。
 > **核心超越点**：吸收 Flink FLIP-27 动态游标分片与两阶段提交精华，同时通过 **Arrow 列存零拷贝快路径、统一原生 `rustls` TLS/HTTPS 与 Keep-Alive 连接池、交换机 VOQ 表级虚拟队列异步 DDL 隔离、1-bit 旁路死信、VNode 加性同态内容指纹**，根治传统 JVM 同步工具“吃内存、拆封包慢、一表改表全库卡停、单行异常炸流、跑完不敢信数据对不对”五大顽疾。
-> **关联文档**：[DIRECTORY_DESIGN.md](DIRECTORY_DESIGN.md) · [deltaring_v3_0.md](deltaring_v3_0.md) · [REQUIREMENTS_AND_ROADMAP.md](../REQUIREMENTS_AND_ROADMAP.md)
+> **关联文档**：[DIRECTORY_DESIGN.md](DIRECTORY_DESIGN.md) · [REQUIREMENTS_AND_ROADMAP.md](../REQUIREMENTS_AND_ROADMAP.md) · [历史设计原稿（已归档）](deltaring_v3_0.md)
 
 ---
 
@@ -34,19 +34,20 @@ crates/
 │   ├── fingerprint.rs      # 按 VNode 桶（2^k 位掩码快路径）的 u64 模 2^64 加减可逆内容指纹
 │   ├── schema_planner.rs   # 列名大小写归一、列扩宽校验、异步单表 DDL 切换、行镜像预检与新列策略
 │   ├── dblog/              # 纯算法高低水位无锁状态机与复合主键编码辅助
-│   ├── bridges/            # 通用 AdbcSqlBridge(配 RdbmsDialect) + 通用 IpcSidecarBridge(DIPC v1)
+│   ├── bridges/            # 通用 adbc_bridge(配 RdbmsDialect / AdbcSessionConfig) + 通用 IpcSidecarBridge(DIPC v1)
 │   ├── job/                # yaml-rust2 严格 YAML 1.2、TlsConfigSpec、共享 ureq Keep-Alive http_agent、webhook、status/metrics
-│   └── runner/             # 端到端同步编排、跨引擎安全转型、双窗口 2PC 恢复、死信仓、对账修复与影子沙盒
+│   └── runner/             # 端到端同步编排、8 路多表并行回填、跨引擎安全转型、双窗口 2PC 恢复、死信仓、对账修复与影子沙盒
 │
 ├── deltaring-connectors/     # [L2 具体 Source / Sink 薄插件集合，按 Cargo Feature 编译，默认 0 tokio]
 │   ├── tls_transport.rs    # 统一 SyncTransport（rustls ring 后端）与 TLS 升级后 64 KiB BufReader
 │   ├── auth_crypto.rs      # 硬件加速 SCRAM-SHA-256 / MD5 / RSA-OAEP / CRC32C 认证与校验
 │   ├── http_sync.rs        # 复用共享 ureq Keep-Alive 连接池的同步 HTTP/HTTPS 客户端（含 http_callout.rs）
-│   ├── postgres/           # 原生 PG Source(TLS SSLRequest + 列式文本解码 + 游标分片 + pgoutput v1/v2) + PG Sink(COPY BINARY 2PC)
-│   ├── mysql/              # 原生 MySQL Source(TLS CLIENT_SSL + 游标分片 + Binlog/GTID/Zstd) + MySQL Sink(XA 2PC)
-│   ├── lakehouse/          # 原生 Iceberg v2 / REST / S3 Files(HTTPS SigV4 并发多分区上传 + 隐藏分区 + C4 合并器)
+│   ├── cdc_buffered.rs     # 通用双线程有界队列 BufferedCdcStream（解耦 WAL/Binlog 读套接字与下游解码提交）
+│   ├── postgres/           # 原生 PG Source(TLS SSLRequest + pg_stats 直方图/COPY BINARY/TEXT 快读 + pgoutput v1/v2 二进制白名单) + PG Sink(COPY BINARY 2PC)
+│   ├── mysql/              # 原生 MySQL Source(TLS CLIENT_SSL + O(1) 范围分片 + 阻塞长连接直写 Arrow Binlog/GTID/Zstd) + MySQL Sink(XA 2PC)
+│   ├── lakehouse/          # 原生 Iceberg v2 / REST / S3 Files(4 路并行流式 Parquet 写入器 + HTTPS SigV4 + 隐藏分区 + 有界内存 C4 合并器)
 │   ├── olap/               # StarRocks / Doris (多 FE HA + DESCRIBE 反射 + HTTPS Keep-Alive 2PC __op 直写)
-│   ├── clickhouse/         # 原生 ClickHouse(HTTPS 合批 ArrowStream POST + CollapsingMergeTree Z-set Sign 直映)
+│   ├── clickhouse/         # 原生 ClickHouse(prepare 预编码 + 4 路并行 ArrowStream POST + CollapsingMergeTree Z-set Sign 直映)
 │   ├── kafka/              # 纯 Rust Kafka 线协议 Source/Sink(TLS + SASL + 4 压缩 + 5 编解码 + 缓冲复用)
 │   ├── mongodb/            # 轻量 Sidecar 适配壳与受控展开/原样模型（重驱动完全隔离在 bins/deltaring-mongo-sidecar）
 │   └── dialects/           # SQL Server / Oracle 的轻量 RdbmsDialect 方言模板
@@ -191,11 +192,11 @@ stateDiagram-v2
 
 | 系统类别 | Source 薄插件实现范围 | Sink 薄插件实现范围 | 接入轨道 |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16** | `SSLRequest` TLS + `pg_catalog` + 索引游标/`ctid` 分片 + 列式文本解码 + `pgoutput` v1/v2 | 微批多值 SQL + 大批 `COPY (FORMAT BINARY)`（`TEMP` / `UNLOGGED` 暂存表）+ `SingleTxnLedger` / `Prepared2Pc` | 原生 Safe Rust |
-| **MySQL 8 / MariaDB** | `CLIENT_SSL` TLS + `information_schema` + 索引游标分片 + Binlog Row v2 / GTID / Zstd | DDL 置事务外 + `ON DUPLICATE KEY UPDATE` / 局部列更新 / `DELETE` + 单事务账本或 `XA` 2PC | 原生 Safe Rust |
+| **PostgreSQL 16** | `SSLRequest` TLS + `pg_catalog` + `pg_stats` 直方图/`ctid` 范围分片 + 流式 `COPY (FORMAT BINARY/TEXT)` + `pgoutput` v1/v2（列 OID 白名单二进制解码）+ `BufferedCdcStream` | 微批多值 SQL + 大批 `COPY (FORMAT BINARY)`（`TEMP` / `UNLOGGED` 暂存表）+ `SingleTxnLedger` / `Prepared2Pc` | 原生 Safe Rust |
+| **MySQL 8 / MariaDB** | `CLIENT_SSL` TLS + `information_schema` + `O(1)` 主键范围分片 + 阻塞长连接直写 Arrow Binlog Row v2 / GTID / Zstd + `BufferedCdcStream` | DDL 置事务外 + `ON DUPLICATE KEY UPDATE` / 局部列更新 / `DELETE` + 单事务账本或 `XA` 2PC | 原生 Safe Rust |
 | **Kafka 3.9+** | 纯 Rust 线协议 + TLS + `SASL/PLAIN`/`SCRAM-SHA-256` + 4 压缩 + 5 类流编解码 | 幂等/事务 `Produce`（缓冲复用）+ `InFlightEpochFence` | 原生 Safe Rust |
-| **Iceberg v2 / Files** | 本地盘 / HTTPS S3 SigV4 / REST Catalog / 隐藏分区 / MoR 读取 / Parquet & CSV 文件 | 并发多分区 S3 上传 Parquet 数据与 Equality Delete 文件 + CAS 提交 + `C4` 合并器 | 原生 Safe Rust |
+| **Iceberg v2 / Files** | 本地盘 / HTTPS S3 SigV4 / REST Catalog / 隐藏分区 / MoR 读取 / Parquet & CSV 文件 | 4 路并行流式 Parquet 数据与 Equality Delete 写入上传 + CAS 提交 + 有界内存 `C4` 合并器 | 原生 Safe Rust |
 | **StarRocks / Doris** | 并行分片 `OlapSource`（TLS） | 多 FE HA + `DESCRIBE` 反射 + 动态日期分区 + Keep-Alive HTTP/HTTPS 2PC `__op` 直写 | 原生 Safe Rust |
-| **ClickHouse 24+** | HTTPS 键集分片 `ClickHouseSource`（`ArrowStream`） | 合批 `ArrowStream` POST + Z-set `+1/-1` 直映 `CollapsingMergeTree` `Sign` + 去重令牌 | 原生 Safe Rust |
+| **ClickHouse 24+** | HTTPS 键集分片 `ClickHouseSource`（`ArrowStream`） | `prepare_epoch` 预编码 + 4 路并行 `ArrowStream` POST + Z-set `+1/-1` 直映 `CollapsingMergeTree` `Sign` + 去重令牌 | 原生 Safe Rust |
 | **MongoDB 7** | 独立 `deltaring-mongo-sidecar`（官方 `mongodb = "=3.6.0"` + `bson 3.1` + TLS + `--doctor`） | 幂等有序 `bulkWrite(ReplaceOne/UpdateOne/DeleteOne)` + `InFlightEpochFence` | 独立 IPC Sidecar |
-| **Oracle / SQL Server** | 离线走 `AdbcSqlBridge + RdbmsDialect`（默认子进程隔离 + 分块 LOB）；CDC 走 `IpcSidecarBridge` | `AdbcSqlBridge + RdbmsDialect`（`MERGE INTO` / `DELETE` / 暂存表） | ADBC + Sidecar |
+| **Oracle / SQL Server** | 离线走 `AdbcDialectSource + RdbmsDialect`（默认子进程隔离 + 分块 LOB）；CDC 走 `IpcSidecarBridge` | `AdbcDialectSink + RdbmsDialect`（`MERGE INTO` / `DELETE` / 暂存表） | ADBC + Sidecar |

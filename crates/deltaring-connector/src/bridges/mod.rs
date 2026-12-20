@@ -1,4 +1,4 @@
-//! Host Bridges for Traditional RDBMS (`AdbcSqlBridge` + `RdbmsDialect`) and Out-of-Process
+//! Host Bridges for Traditional RDBMS (`AdbcBatchIngress` + `RdbmsDialect`) and Out-of-Process
 //! Sidecars (`ipc_sidecar`).
 
 pub mod adbc_bridge;
@@ -9,8 +9,7 @@ pub mod sidecar_rpc;
 pub mod sidecar_transport;
 
 pub use adbc_bridge::{
-    AdbcBatchIngress, AdbcBatchSink, AdbcPortConfig, AdbcPortError, AdbcSqlBridge, DmlKind,
-    RdbmsDialect,
+    AdbcBatchIngress, AdbcBatchSink, AdbcPortConfig, AdbcPortError, DmlKind, RdbmsDialect,
 };
 pub use adbc_session::{
     validate_adbc_isolation_level, validate_adbc_timezone, AdbcIsolationMode, AdbcSessionConfig,

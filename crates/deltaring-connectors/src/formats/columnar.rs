@@ -262,7 +262,6 @@ impl RowBatchBuilder {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish(
         self,
         pipeline_id: u32,

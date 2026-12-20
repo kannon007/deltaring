@@ -6,7 +6,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::time::Duration;
 
 use rustls::crypto::CryptoProvider;
@@ -19,6 +19,7 @@ use crate::job::tls_config::{TlsConfigSpec, TlsModeSpec};
 use crate::model::ConnectorError;
 
 static RING_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+static WARN_INSECURE_HTTP_ONCE: Once = Once::new();
 
 /// Returns the process-shared `rustls` `ring` cryptographic provider (zero `aws-lc-rs`).
 #[allow(deprecated)]
@@ -101,9 +102,11 @@ pub fn build_ureq_agent(
             }
             TlsModeSpec::InsecureSkipVerify => {
                 https_only = true;
-                eprintln!(
-                    "[deltaring][WARN] TLS certificate verification disabled (insecure_skip_verify) for HTTP client"
-                );
+                WARN_INSECURE_HTTP_ONCE.call_once(|| {
+                    eprintln!(
+                        "[deltaring][WARN] TLS certificate verification disabled (insecure_skip_verify) for HTTP client"
+                    );
+                });
                 tls_builder = tls_builder
                     .root_certs(RootCerts::WebPki)
                     .disable_verification(true);

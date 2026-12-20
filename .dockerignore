@@ -1,6 +1,14 @@
 .git
 .gitignore
 .github
+.agents
+.claude
+.brain-project.json
+CLAUDE.md
+AGENTS.md
+CHANGELOG.md
+CONTRIBUTING.md
+README.zh-CN.md
 target
 scratch
 data
@@ -8,6 +16,7 @@ docs
 scripts
 deploy
 examples
+benchmarks
 .env
 .env.*
 *.log

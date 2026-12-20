@@ -55,23 +55,6 @@ impl RingConsumer {
     }
 }
 
-/// Computes the target micro-batch row count from ring queue utilization (`0.0..=1.0`),
-/// scaling smoothly from `64` rows (low-latency stream) to `16,384` (`1024 * 16` FastLanes batch).
-#[inline]
-pub fn adaptive_target_batch_rows(queued_frames: usize, ring_capacity: usize) -> usize {
-    if ring_capacity == 0 || queued_frames <= 1 {
-        return MIN_STREAM_BATCH_ROWS;
-    }
-    let ratio_num = queued_frames.min(ring_capacity) as u128;
-    let cap = ring_capacity as u128;
-    if ratio_num * 8 < cap {
-        return MIN_STREAM_BATCH_ROWS;
-    }
-    let raw = (((MAX_BATCH_ROWS as u128) * ratio_num) / cap) as usize;
-    let aligned = (raw / FASTLANES_VECTOR_STRIDE) * FASTLANES_VECTOR_STRIDE;
-    aligned.clamp(FASTLANES_VECTOR_STRIDE, MAX_BATCH_ROWS)
-}
-
 /// Slices a large `RecordBatch` (and optional `z_weights`) into deterministic `DeltaBatch` frames
 /// of at most `chunk_rows` rows using zero-copy Arrow buffer slicing (`RecordBatch::slice`).
 pub fn slice_into_deltaring_frames(

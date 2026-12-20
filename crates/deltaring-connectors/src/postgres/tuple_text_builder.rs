@@ -21,7 +21,7 @@ use crate::pg_wal::pg_types::{
 };
 use crate::pg_wal::wire::PgWalError;
 
-fn nullable_schema_clone(schema: &SchemaRef) -> SchemaRef {
+pub(super) fn nullable_schema_clone(schema: &SchemaRef) -> SchemaRef {
     let fields: Vec<Arc<Field>> = schema
         .fields()
         .iter()

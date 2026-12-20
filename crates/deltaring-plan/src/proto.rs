@@ -7,7 +7,7 @@ use prost::Message;
 
 use crate::error::PlanError;
 
-/// Unified physical operator DAG compiled on client/control-plane from YAML, ANSI SQL, Python, or Rust SDK.
+/// Unified physical operator DAG compiled from YAML, ANSI SQL, or the Rust SDK.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PipelineTopology {
     #[prost(uint32, tag = "1")]

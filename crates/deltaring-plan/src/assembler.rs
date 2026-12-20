@@ -79,17 +79,6 @@ impl OperatorRegistry {
         self
     }
 
-    /// Attaches or replaces the `WasmNodeLoader` in place.
-    pub fn set_wasm_loader<F>(&mut self, loader: F)
-    where
-        F: Fn(&OperatorNode, &[u8]) -> Result<Box<dyn OperatorCartridge>, PlanError>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.wasm_loader = Some(Box::new(loader));
-    }
-
     /// Registers (or overrides) a factory for the given `operator_kind`.
     pub fn register<F>(&mut self, kind: impl Into<String>, factory: F)
     where

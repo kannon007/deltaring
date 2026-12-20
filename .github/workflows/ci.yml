@@ -28,6 +28,9 @@ jobs:
   check-and-test:
     name: Build, Clippy & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Pin CI strictly to the installed toolchain regardless of local rust-toolchain.toml (`channel = "stable"`).
+      RUSTUP_TOOLCHAIN: "1.99.1"
     strategy:
       fail-fast: false
       matrix:
@@ -98,3 +101,4 @@ jobs:
           done
           "target/release-max/deltaringd${EXT}" --self-check
           "target/release-max/deltaring${EXT}" --version
+          "target/release-max/deltaring-mongo-sidecar${EXT}" --version

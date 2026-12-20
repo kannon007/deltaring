@@ -100,23 +100,6 @@ pub fn align_params_to_sql_placeholders(sql: &str, params: &RecordBatch) -> Resu
     RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| ConnectorError::Protocol(e.to_string()))
 }
 
-/// Executes a parameterized SQL query over any `adbc_core::Statement`.
-pub fn execute_adbc_statement_query<S: adbc_core::Statement>(
-    stmt: &mut S,
-    sql: &str,
-    params: Option<&RecordBatch>,
-) -> Result<Vec<RecordBatch>, ConnectorError> {
-    stmt.set_sql_query(sql).map_err(|e| ConnectorError::Transport(format!("ADBC set_sql_query: {e}")))?;
-    if let Some(p) = params {
-        let aligned = align_params_to_sql_placeholders(sql, p)?;
-        stmt.bind(aligned).map_err(|e| ConnectorError::Transport(format!("ADBC bind: {e}")))?;
-    }
-    let reader = stmt.execute().map_err(|e| ConnectorError::Transport(format!("ADBC execute: {e}")))?;
-    let mut out = Vec::new();
-    for b in reader { out.push(b.map_err(|e| ConnectorError::Protocol(e.to_string()))?); }
-    Ok(out)
-}
-
 fn encode_single_row_ipc(batch: &RecordBatch) -> Result<Vec<u8>, ConnectorError> {
     let mut buf = Vec::new();
     let mut w = StreamWriter::try_new(&mut buf, batch.schema().as_ref()).map_err(|e| ConnectorError::Protocol(e.to_string()))?;

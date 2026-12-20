@@ -8,11 +8,11 @@ DeltaRing runs strictly as **one job per OS process**—no JVM, no Kafka broker,
 
 ### Option A: Prebuilt Linux Binaries (x86_64 & aarch64)
 
-Each release archive bundles `deltaring` (CLI + runner), `deltaringd` (minimal runner), and `deltaring-mongo-sidecar`, built with `--profile release-max` and Linux `jemalloc` (glibc 2.36+ compatible: Debian 12+, Ubuntu 24.04+, Fedora/Arch).
+Each release archive bundles `deltaring` (CLI + runner), `deltaringd` (minimal runner), and `deltaring-mongo-sidecar`, built with `--profile release-max` (with Linux `jemalloc` enabled on `deltaring` and `deltaringd`; glibc 2.36+ compatible: Debian 12+, Ubuntu 24.04+, Fedora/Arch).
 
 ```bash
 # Replace TAG with a release tag from https://github.com/kannon007/deltaring/releases
-TAG=v0.2.0
+TAG=v0.3.0
 ARCH=$(uname -m)   # x86_64 or aarch64
 
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
@@ -53,7 +53,7 @@ docker compose up -d
    ```bash
    docker compose exec deltaring deltaring status /etc/deltaring/job.yaml --json
    ```
-   You should see `source_rows: 3`, `sink_committed_rows: 3`, and `ledger_balanced: true`.
+   Under `live_status.iron_ledger`, you should see `source_rows: 3`, `sink_committed_rows: 3`, and `aux_dlq_rows: 0` (satisfying the 5-term Iron Ledger).
 
 2. **Stream live `INSERT`, `UPDATE`, and `DELETE` changes from Postgres**:
    ```bash

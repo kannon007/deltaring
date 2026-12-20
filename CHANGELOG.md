@@ -2,13 +2,37 @@
 
 All notable changes to DeltaRing are documented in this file.
 
+## [0.3.0] - 2026-12-19
+
+### Performance & Engine Upgrades
+- **PostgreSQL Snapshot & CDC Pipeline**:
+  - Replaced row-by-row snapshot queries with wire-speed `COPY (FORMAT BINARY / TEXT)` streaming and `pg_stats` histogram-based range splitting, avoiding expensive `COUNT(*)` / full-index scans when planning splits.
+  - Added `BufferedCdcStream` to decouple logical WAL socket reads from downstream decode and sink commits.
+- **MySQL 8.0 Snapshot & Native Binlog**:
+  - Switched MySQL snapshot split planning to `O(1)` PK range probes and tightened native Binlog Row v2 decoding.
+  - Verified on isolated 3-container MySQL 8.0 -> ClickHouse 24 E2E (`1M` snapshot + `50k` mixed Binlog CDC): `903,805 rows/s` (`1.11 s`), CDC catch-up `110.1 ms`, `14.3 MiB` RSS, exact row/sum match (`1,015,001 rows, sum=50,009,801.00`).
+- **ClickHouse High-Throughput Ingest**:
+  - Pre-encoded `ArrowStream` buffers during `prepare_epoch` with reusable ingest buffers and 4-way parallel chunk HTTP POST, lifting single-table PG -> ClickHouse snapshot throughput to `795,718 rows/s` (`12.57 s`, `112.71 MiB/s`) and 32-table throughput to `1,503,146 rows/s` (`6.65 s`, `200.26 MiB/s`).
+- **Iceberg v2 Streaming Writer & Bounded-Memory Compaction**:
+  - Replaced full-batch in-memory buffering with a unified 4-way parallel streaming Parquet writer and bounded-memory `deltaring compact`.
+  - Cut single-table 10M-row Iceberg peak RSS `5.2x` from `1,724.4 MiB` down to `330.8 MiB`, shortened single-table compaction from `14.70 s` to `5.31 s` (`5.69 s` on 32 tables), and raised snapshot throughput to `646,891 rows/s` (1 table) and `1,421,607 rows/s` (32 tables).
+- **Multi-Table Parallel Backfill & Batched Snapshot Commits**:
+  - Added 8-way multi-table parallel backfill and batched parallel snapshot commits in the runner, cutting 32-table snapshot wall time from `27.23–33.18 s` down to `6.65–7.03 s`.
+
+### Verified Cloud Benchmarks (`v0.3.0`, commit `83e656a`)
+- Measured on 8-vCPU `AMD EPYC 9754` / `30.5 GiB` RAM Linux 6.8 / Docker 29.10 (`10,000,000` snapshot rows + `500,000` mixed live CDC, exact Oracle parity PASS across all tracks):
+  - **PG -> ClickHouse (32 tables)**: `1,503,146 rows/s` (`6.65 s`, `28.1x` vs Debezium), `907.0 ms` CDC catch-up (`7.8x` faster), `325.4 MiB` peak RSS (`16.7x` less RAM), `22.33 s` 65,536-VNode reconcile.
+  - **PG -> ClickHouse (1 table)**: `795,718 rows/s` (`12.57 s`, `14.4x` vs Debezium), `3,109.9 ms` CDC catch-up, `189.2 MiB` peak RSS (`21.3x` less RAM), `34.60 s` reconcile.
+  - **PG -> Iceberg v2 (32 tables)**: `1,421,607 rows/s` (`7.03 s`), `1,164.5 ms` CDC catch-up, `372.8 MiB` peak RSS, `5.69 s` compaction.
+  - **PG -> Iceberg v2 (1 table)**: `646,891 rows/s` (`15.46 s`), `2,863.5 ms` CDC catch-up, `330.8 MiB` peak RSS, `5.31 s` compaction.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added
 - **7-Stage Microsecond Profiling (`S0`)**:
   - Track `source_decode`, `voq_dequeue`, `ring_compute`, `lowering`, `fingerprint`, `sink_prepare`, and `commit_ack` microsecond timings per table in `status.json` and Prometheus `deltaring_stage_duration_microseconds_total` / `deltaring_stage_epochs_timed_total` (zero wall-clock reads inside `deltaring-ring`).
 - **Multi-Table Parallel Prepare, Group-Commit & Parallel Partition Encoding (`S1`)**:
-  - New `limits.table_parallelism` (`0` = auto `min(CPUs, 8)`, `1` = serial, `2..=64` = scoped sync thread pool) executing independent table stages in parallel with LPT dispatch while preserving canonical-order manifests and bit-identical Iron Ledgers (`5.00x` CPU / `6.13x` disk speedup on 8 workers).
+  - New `limits.table_parallelism` (`0` = auto `min(16, max(1, CPUs - 2))`, `1` = serial, `2..=64` = scoped sync thread pool) executing independent table stages in parallel with LPT dispatch while preserving canonical-order manifests and bit-identical Iron Ledgers (`5.00x` CPU / `6.13x` disk speedup on 8 workers).
   - Atomic Group-Commit collapses `2 * M` serial `sync_manifest.json` fsyncs per round down to 2 atomic saves for both `TwoPhase` and `AtomicCas` / `IdempotentReplay` sinks with parallel `sink.commit_epoch`.
   - Moved Iceberg Parquet/Avro encoding & uploads into `prepare_epoch` with zero-alloc partition grouping and parallel wide-table partition encoding (`4.13x` CPU / `3.13x` disk speedup on 8 partitions), and skipped redundant Arrow IPC payload hashing outside `IdempotentReplay + Upsert`.
 - **Self-Healing Mirrored Checkpoints (`S2`)**:

@@ -75,11 +75,12 @@ Matches catalog-qualified, `schema.table`, or bare `table` names with `*` globs.
 | `iceberg` | Batch | Yes | Local `path` OR `s3: { endpoint, bucket, prefix, region, access_key, secret_key }`; sink supports `partition_by: [{ column, transform }]` (`identity`, `bucket[N]`, `truncate[W]`, `year`/`month`/`day`/`hour`) |
 | `iceberg_rest` | Batch | Yes | `uri`, `warehouse`, `token` / `user`+`password`, `s3` or `local_warehouse_dir` |
 | `clickhouse` | Batch | Yes | `endpoints: [...]`, `database`, `user`, `engine` (`replacing_merge_tree` \| `collapsing_merge_tree` \| `versioned_collapsing_merge_tree` \| `merge_tree`), `sign_column`, `order_by` |
-| `doris` / `starrocks` | Batch | Yes | Source: `fe_mysql_addr`, `user`, `database`; Sink: `fe_http_addr`, `failover_fe_http_addrs`, `fe_mysql_port`, `user`, `database`, optional `partition_by_date: { column, granularity: day|month, precreate_units, retention_units }` |
-| `kafka` | Stream | Yes | `brokers`, `topics` (source) / `topic` (sink), `sasl_mechanism`, `format` (`cdc_json`/`jsonl`/`csv`/`arrow_ipc`/`protobuf`) |
-| `files` | Batch | Yes | Exactly one of `path` or `s3`, `format: parquet | csv` |
+| `doris` / `starrocks` | Batch | Yes | Source: `fe_mysql_addr`, `user`, `database`; Sink: `fe_http_addr`, `failover_fe_http_addrs`, `fe_mysql_port`, `user`, `database`, optional `partition_by_date: { column, granularity: day \| month, precreate_units, retention_units }` |
+| `kafka` | Stream | Yes | `brokers`, `topics` (source) / `topic` (sink), `sasl_mechanism`, `format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf, ... }` |
+| `files` | Batch | Yes | Exactly one of `path` or `s3`, `format: parquet \| csv` |
 | `mongodb` | Yes | Yes | `host`, `port` (27017), `database`, `sidecar_bin`, `schema_mode`, `full_document_update_lookup` |
-| `oracle` / `mssql` / `sidecar` | Yes | Yes | `uri` + ADBC/IPC sidecar config |
+| `oracle` / `mssql` | Yes | Yes | `uri` + ADBC/IPC `sidecar_limits` config |
+| `sidecar` | Yes | Yes | `program`, optional `args`, `env`, and `limits` (`SidecarLimitsConfig`) |
 
 Working production templates for major pairs live in [examples/jobs/](https://github.com/kannon007/deltaring/tree/main/examples/jobs).
 
@@ -97,7 +98,7 @@ transform:
   wasm:                                               # Stateless Arrow C ABI v2 Wasm
     path: /etc/deltaring/transforms/enrich.wasm
     input_columns: ["price", "qty"]
-    output_columns: [{ name: "fee", data_type: "f64" }]
+    output_columns: [{ name: "fee", type: "float64" }]
     max_memory_mb: 64
   privacy:                                            # C2 zero-copy cross-table masking
     key: "${ENV:PRIVACY_HMAC_KEY}"
@@ -153,7 +154,7 @@ state:
 
 limits:
   snapshot_parallelism: 4                             # 1..=64 (default 1)
-  table_parallelism: 0                                # 0 = auto min(CPUs, 8), 1 = serial, 2..=64 = parallel workers
+  table_parallelism: 0                                # 0 = auto min(16, max(1, CPUs - 2)), 1 = serial, 2..=64 = parallel workers
   split_target_rows: 10000                            # Default: 10000
   max_rows_per_sec: 100000                            # Optional source protection throttle
   max_bytes_per_sec: 52428800                         # Optional source protection throttle

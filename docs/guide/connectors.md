@@ -85,7 +85,7 @@ Template: [examples/jobs/mysql_to_doris.yaml](https://github.com/kannon007/delta
 
 - Grant `SELECT`, `LOAD`, `CREATE`, and `ALTER` privileges on the target database to the sync user.
 - Provide `fe_http_addr` (e.g., `https://doris-fe1.internal:8030`) plus `failover_fe_http_addrs` for automatic multi-FE HA failover, and `fe_mysql_port` (`9030`) for live `DESCRIBE` schema reflection and dynamic date partition management.
-- DeltaRing maps CDC rows directly to the `__op` Stream Load column using `TwoPhase` (`2PC`) commits—zero JVM, zero Flink cluster, and bounded single-process RAM even when multiplexing 200+ MySQL tables over one binlog connection.
+- DeltaRing maps CDC rows directly to the `__op` Stream Load column using `TwoPhase` (`2PC`) commits—zero JVM, zero Flink cluster, and bounded single-process RAM via `limits.resource_guard.max_rss_bytes` even when multiplexing 200+ MySQL tables over one binlog connection.
 - Configure `partition_by_date` (`granularity: day | month`, `precreate_units`, `retention_units`) to let DeltaRing automatically pre-create and expire date partitions.
 
 ---

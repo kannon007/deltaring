@@ -56,6 +56,6 @@ pub use skew_combiner::{
     DEFAULT_DEACTIVATE_RATIO, DEFAULT_MISRA_GRIES_SLOTS, DEFAULT_WINDOW_ROWS,
 };
 pub use spsc::{
-    adaptive_target_batch_rows, create_spsc_ring, slice_into_deltaring_frames, RingConsumer,
-    RingProducer, FASTLANES_VECTOR_STRIDE, MAX_BATCH_ROWS, MIN_STREAM_BATCH_ROWS,
+    create_spsc_ring, slice_into_deltaring_frames, RingConsumer, RingProducer,
+    FASTLANES_VECTOR_STRIDE, MAX_BATCH_ROWS, MIN_STREAM_BATCH_ROWS,
 };

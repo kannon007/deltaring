@@ -345,18 +345,4 @@ impl VNodeState {
 impl StaggeredStateShardMap {
     /// Removes and returns the `Mode A` [`VNodeState`] shard without marking its group dirty (rollback-safe).
     pub fn remove_shard(&mut self, vnode_id: u16) -> Option<VNodeState> { self.shards.remove(&vnode_id) }
-
-    /// Retires `vnode_id` on migration cutover and pins its snapshot group dirty (even if Mode-B only).
-    pub fn retire_vnode_group(&mut self, vnode_id: u16) -> Option<VNodeState> {
-        self.mark_group_dirty(vnode_id);
-        self.shards.remove(&vnode_id)
-    }
-
-    /// Installs a `Mode A` [`VNodeState`] shard, binding `Mode B` if configured, and marks its group dirty.
-    pub fn install_shard(&mut self, vnode_id: u16, mut state: VNodeState) -> Option<VNodeState> {
-        if let Some(ref store) = self.mode_b { state.set_mode_b(Arc::clone(store)); }
-        let prev = self.shards.insert(vnode_id, state);
-        self.mark_group_dirty(vnode_id);
-        prev
-    }
 }

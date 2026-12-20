@@ -18,7 +18,7 @@ Every message on `stdin` (host → worker) and `stdout` (worker → host) is fra
 | `74` | `4 B` | `m_len` | `dlq_mask` packed bitset length (`ceil(rows / 8)` bytes; `0` for `Control`/`Ack`) |
 | `78` | `4 B` | `e_len` | `dlq_entries` length (`5 B` per entry: `row_offset: u32 LE` + `code: u8`, strictly increasing) |
 | `82` | `4 B` | `ipc_len` | Payload length: JSON UTF-8 for `Control`, cursor bytes for `Ack`, Zstd-compressed **Arrow IPC Stream (`60.2`, Metadata V5)** for `Batch` |
-| `86` | `z+m+e+ipc` | `body` | Concatenated `[z_weights | dlq_mask | dlq_entries | ipc_or_json]` |
+| `86` | `z+m+e+ipc` | `body` | Concatenated `[z_weights \| dlq_mask \| dlq_entries \| ipc_or_json]` |
 | `end-8` | `8 B` | `hash64` | `deterministic_hash64(frame[0..end-8])` (`u64` LE); mismatch aborts frame immediately |
 
 - **Frame Budget**: Default `max_frame_bytes = 64 MiB` (`DEFAULT_MAX_SIDECAR_FRAME_BYTES`); decompressed Arrow IPC memory is hard-capped at `8 × max_frame_bytes` to block zip-bomb OOMs.

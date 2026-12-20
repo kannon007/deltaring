@@ -85,7 +85,6 @@ pub(crate) fn abort_staged_state(
 
 /// Executes per-table stages 3..=6 (Ring compute, lowering, fingerprint staging, sink prepare)
 /// and records exact microsecond timings for each stage.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     batches: &[ChangelogBatch],
     sink_spec: &TableSpec,

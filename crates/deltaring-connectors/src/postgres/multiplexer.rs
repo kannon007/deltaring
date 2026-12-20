@@ -130,7 +130,7 @@ impl MultiTableWalMultiplexer {
     #[inline] pub fn durable_flush_lsn(&self) -> u64 { self.durable_flush_lsn }
     #[inline] pub fn pending_len(&self) -> usize { self.egress.len() }
 
-    /// Explicit control-plane poll of the memory quota monitor (`75%` eviction / `88%` freeze).
+    /// Explicit host poll of the memory quota monitor (`75%` eviction / `88%` freeze).
     pub fn poll_backpressure(&mut self) -> Result<BackpressureAction, CoreError> { self.backpressure.poll_and_update() }
     /// Drains any spilled frames from `egress` into `ring_tx` in strict FIFO order.
     pub fn flush_pending(&mut self) -> usize { self.egress.flush(&mut self.backpressure) }

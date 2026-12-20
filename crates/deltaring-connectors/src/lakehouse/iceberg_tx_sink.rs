@@ -239,7 +239,9 @@ impl SinkSchemaAdmin for IcebergTransactionalSink {
             TableSchemaPlan::Evolve(actions) => {
                 let cur = match self.committer.current_metadata() {
                     Some(m) => {
-                        let act = m.schemas.iter().find(|s| s.schema_id == m.current_schema_id).expect("schema");
+                        let act = m.schemas.iter().find(|s| s.schema_id == m.current_schema_id).ok_or_else(|| {
+                            ConnectorError::Protocol(format!("Iceberg metadata missing current_schema_id {}", m.current_schema_id))
+                        })?;
                         Some(iceberg_schema_to_arrow(act)?)
                     }
                     None => None,

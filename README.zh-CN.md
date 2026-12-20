@@ -29,7 +29,7 @@ DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 
 
 ```bash
 # Linux x86_64 / aarch64 预编译包（兼容 glibc 2.36+，内含 deltaring / deltaringd / deltaring-mongo-sidecar）
-TAG=v0.2.0
+TAG=v0.3.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
@@ -80,7 +80,7 @@ docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --form
 | **Apache Doris / StarRocks** | 并行分片 `OlapSource`（TLS） | 多 FE 自动故障切换、实时 `DESCRIBE` 反射、自动动态日期分区、零哈希 `__op` 连接池 HTTP/HTTPS `TwoPhase` Stream Load | 原生 Safe Rust |
 | **Apache Kafka 3.9+** | 纯 Rust 线协议 + TLS（零 `rdkafka`）、`SASL/PLAIN` 与 `SCRAM-SHA-256`、`None/Snappy/LZ4/Zstd`、动态扩分区、`READ_COMMITTED`、5 类列存编解码 | 幂等与事务 `Produce`（`IdempotentReplay` + `InFlightEpochFence`） | 原生 Safe Rust |
 | **MongoDB 7** | 独立 `deltaring-mongo-sidecar`（官方驱动 `mongodb = "=3.6.0"` + `bson 3.1`、TLS、`SCRAM-SHA-256`、ExtJSON v2 与 `Decimal128`、`--doctor`）、混合 `_id` 分片、Change Streams `resumeAfter` | 幂等有序 `bulkWrite` + `InFlightEpochFence` | 独立 IPC Sidecar |
-| **Oracle / SQL Server** | `AdbcSqlBridge`（子进程隔离）、Oracle `AS OF SCN`/`ROWID`、MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`、分块 LOB + 1-bit 死信、CDC Sidecar 协议 | 方言 `MERGE INTO` / `DELETE` / 暂存表（`AdbcDialectSink`） | ADBC + IPC Sidecar |
+| **Oracle / SQL Server** | `AdbcDialectSource`（子进程隔离）、Oracle `AS OF SCN`/`ROWID`、MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`、分块 LOB + 1-bit 死信、CDC Sidecar 协议 | 方言 `MERGE INTO` / `DELETE` / 暂存表（`AdbcDialectSink`） | ADBC + IPC Sidecar |
 
 ### 内置计算、合规与运维模块
 
@@ -113,18 +113,18 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ## 原生 Linux 云机实测对比（`1,000` 万行全量 + `50` 万次实时 CDC）
 
-以下端到端数据在 **8 核 `AMD EPYC 9754` / 30 GiB 内存 Linux 云机**（`Ubuntu 24.04`、Docker `29.10.2`、通用可移植构建 `TARGET_CPU=none`）上实测，源库为开启 `REPLICA IDENTITY FULL` 的 **PostgreSQL 16**，覆盖 `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
+以下端到端数据在 **8 核 `AMD EPYC 9754` / `30.5 GiB` 内存 Linux 云机**（`Ubuntu 24.04`、Linux `6.8`、Docker `29.10`、DeltaRing **`v0.3.0`** commit `83e656a`、通用可移植构建 `TARGET_CPU=none`）上实测，源库为开启 `REPLICA IDENTITY FULL` 的 **PostgreSQL 16**，覆盖 `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
 
 | 跑道（`prod`：`1,000` 万快照 + `50` 万实时 CDC） | 容器数 | 冷启动 | 全量吞吐 | CDC 尾部追平延迟 | 峰值同步内存 | 均值同步内存 | 精确核对 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.17 s` | **`300,613 rows/s`**（`33.3 s`） | **`3,066 ms`**（`103.7k/s`） | `1,724 MiB`\* | `396 MiB` | ✅ PASS（`compact 14.7 s`） |
-| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.67 s`** | **`414,806 rows/s`**（`24.1 s`） | **`2,040 ms`**（`100.2k/s`） | **`68.1 MiB`** | **`47.7 MiB`** | ✅ PASS（`reconcile 35.1 s`） |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表）** | `2` | `11.95 s` | `55,366 rows/s`（`180.6 s`） | `8,108 ms`（`47.7k/s`） | `4,026 MiB` | `3,404 MiB` | ✅ PASS |
-| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.89 s` | **`301,386 rows/s`**（`33.2 s`） | **`876 ms`**（`108.2k/s`） | **`185.8 MiB`** | **`77.0 MiB`** | ✅ PASS（`compact 10.9 s`） |
-| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.84 s` | **`367,300 rows/s`**（`27.2 s`） | **`1,297 ms`**（`96.8k/s`） | **`105.7 MiB`** | **`59.0 MiB`** | ✅ PASS（`reconcile 22.6 s`） |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`）** | `2` | `12.00 s` | `53,414 rows/s`（`187.2 s`） | `7,110 ms`（`41.8k/s`） | `5,425 MiB` | `3,838 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.18 s` | **`646,891 rows/s`**（`15.46 s`，`91.63 MiB/s`） | **`2,863.5 ms`**（`105.5k/s`） | **`330.8 MiB`** | `199.7 MiB` | ✅ PASS（`compact 5.31 s`） |
+| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.67 s`** | **`795,718 rows/s`**（`12.57 s`，`112.71 MiB/s`） | **`3,109.9 ms`**（`101.6k/s`） | **`189.2 MiB`** | **`68.5 MiB`** | ✅ PASS（`reconcile 34.60 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表）** | `2` | `11.95 s` | `55,366 rows/s`（`180.62 s`） | `8,108.1 ms`（`47.7k/s`） | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.87 s` | **`1,421,607 rows/s`**（`7.03 s`，`189.39 MiB/s`） | **`1,164.5 ms`**（`107.5k/s`） | **`372.8 MiB`** | `178.0 MiB` | ✅ PASS（`compact 5.69 s`） |
+| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.82 s` | **`1,503,146 rows/s`**（`6.65 s`，`200.26 MiB/s`） | **`907.0 ms`**（`109.0k/s`） | **`325.4 MiB`** | `228.6 MiB` | ✅ PASS（`reconcile 22.33 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`）** | `2` | `12.00 s` | `53,414 rows/s`（`187.22 s`） | `7,109.9 ms`（`41.8k/s`） | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
 
-<sub>\* 单表 Iceberg 的 `1,724 MiB` 峰值出现在最后 `14.7 s` 免 Spark 合并 1,015 万行阶段；32 表含合并在内全程峰值仅 `185.8 MiB`。同目标 ClickHouse 对比：DeltaRing **全量快 `7.49x`（32 表 `6.88x`）、实时 CDC 追平快 `3.97x`–`5.48x`、峰值内存省 `59.1x`（32 表省 `51.3x`）**，峰值 CPU 不足 `1` 核（对比 Kafka + Connect 约 `7` 核）。</sub>
+<sub>同目标 ClickHouse 对比（`v0.3.0`）：32 表场景下 DeltaRing **全量吞吐快 `28.1x`、峰值内存省 `16.7x`、实时 CDC 追平快 `7.8x`**；单表场景下 **全量吞吐快 `14.4x`、峰值内存省 `21.3x`**。单表 Iceberg 峰值内存较 `v0.2.0` 的 `1,724 MiB` 下降 **`5.2x`** 至 `330.8 MiB`，且免 Spark 合并仅耗时 `5.31 s`。<br/>**MySQL 8.0 -> ClickHouse 24**（独立 3 容器端到端实测，100 万全量快照 + 5 万混合 Binlog CDC）：**`903,805 rows/s`**（`1.11 s`），CDC 追平 **`110.1 ms`**，内存占用 **`14.3 MiB`**，端到端精确核对通过（`1,015,001 rows, sum=50,009,801.00`）。</sub>
 
 ### 微内核、多核扩展与确定性仿真验证
 
@@ -152,7 +152,7 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ### 架构设计与贡献者指南
 - [贡献指南](CONTRIBUTING.md) · [更新日志](CHANGELOG.md) · [内核不变量指南](AGENTS.md)
-- [目录架构与依赖 DAG](docs/architecture/DIRECTORY_DESIGN.md) · [异构连接器架构](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [核心引擎设计](docs/architecture/deltaring_v3_0.md)
+- [目录架构与依赖 DAG](docs/architecture/DIRECTORY_DESIGN.md) · [异构连接器架构](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [需求规格与研发路线](docs/REQUIREMENTS_AND_ROADMAP.md)
 - [Sidecar IPC 协议（`DIPC` v1）](docs/SIDECAR_PROTOCOL.md) · [真实集成测试方案](docs/REAL_INTEGRATION_TEST_PLAN.md)
 
 ```bash

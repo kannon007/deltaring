@@ -2,11 +2,8 @@
 //!
 //! Pure Safe-Rust (`#![forbid(unsafe_code)]`), zero `tokio`: builds atop
 //! [`deltaring_connector::build_ureq_agent`] (Keep-Alive pooling + native `rustls` TLS) with
-//! strict connect/read/write/total-deadline enforcement, `8 MiB` response cap, 64-row coalescing,
-//! and bounded concurrency via `std::thread::scope`.
+//! strict connect/read/write/total-deadline enforcement, `8 MiB` response cap, and 64-row coalescing.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use deltaring_connector::{build_ureq_agent, RedactedString, TlsConfigSpec};
@@ -20,8 +17,6 @@ use crate::http_sync::{parse_http_url, read_ureq_response, HttpResponse};
 pub const DEFAULT_CALLOUT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CALLOUT_BATCH_SIZE: usize = 64;
 pub const MAX_CALLOUT_BATCH_SIZE: usize = 1024;
-
-pub type CalloutChunkResult = Result<Vec<Option<CalloutValue>>, LakehouseError>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CalloutValueKind { Float64, Int64, Utf8View, BinaryView }
@@ -125,39 +120,6 @@ impl SyncHttpCalloutClient {
             return Err(LakehouseError::Transport(format!("callout endpoint returned HTTP {}", resp.status)));
         }
         parse_callout_json_response(&resp.body, items.len(), &self.cfg.response_field, expected)
-    }
-
-    /// Dispatches chunks with `<= max_in_flight_batches` via `std::thread::scope` in ascending order.
-    pub fn call_chunks_bounded(
-        &self,
-        columns: &[String],
-        chunks: &[&[Map<String, Value>]],
-        expected: CalloutValueKind,
-    ) -> Vec<CalloutChunkResult> {
-        if chunks.is_empty() { return Vec::new(); }
-        if chunks.len() == 1 || self.cfg.max_in_flight_batches <= 1 {
-            return chunks.iter().map(|c| self.call_json_batch(columns, c, expected)).collect();
-        }
-        let cursor = AtomicUsize::new(0);
-        let results: Mutex<Vec<Option<CalloutChunkResult>>> =
-            Mutex::new((0..chunks.len()).map(|_| None).collect());
-        let workers = chunks.len().min(self.cfg.max_in_flight_batches);
-        std::thread::scope(|s| {
-            for _ in 0..workers {
-                s.spawn(|| loop {
-                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
-                    if idx >= chunks.len() { break; }
-                    let res = self.call_json_batch(columns, chunks[idx], expected);
-                    results.lock().unwrap_or_else(|e| e.into_inner())[idx] = Some(res);
-                });
-            }
-        });
-        results
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner())
-            .into_iter()
-            .map(|slot| slot.unwrap_or_else(|| Err(LakehouseError::Transport("missing chunk result".into()))))
-            .collect()
     }
 
     fn post_with_deadline(&self, body: &[u8]) -> Result<HttpResponse, LakehouseError> {

@@ -34,18 +34,6 @@ impl ShadowTableFilter {
         Self { patterns }
     }
 
-    pub fn default_online_ddl() -> Self {
-        Self {
-            patterns: vec![
-                "_*_gho".into(),
-                "_*_ghc".into(),
-                "_*_del".into(),
-                "_*_new".into(),
-                "_*_old".into(),
-            ],
-        }
-    }
-
     pub fn is_shadow_table(&self, table_name: &str) -> bool {
         let lower = table_name.to_ascii_lowercase();
         self.patterns.iter().any(|p| glob_ci(p, &lower))

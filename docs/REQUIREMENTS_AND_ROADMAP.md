@@ -1,8 +1,10 @@
 # DeltaRing — 结构化需求规格与“核心优先”总体研发计划（Master Plan）
 
-> **架构母本**：[docs/architecture/deltaring_v3_0.md](architecture/deltaring_v3_0.md) · **目录与依赖 DAG**：[docs/architecture/DIRECTORY_DESIGN.md](architecture/DIRECTORY_DESIGN.md)
-> **Phase-0 实测台账**：[docs/PHASE0_FALSIFICATION.md](PHASE0_FALSIFICATION.md)（`Gate 0.1 ~ 0.4` 已全部实测通过）
-> **排期总原则（Core-First, Plumbing-Last）**：按技术壁垒密度与不可替代性严格排序（`P0 -> P4`），先把微内核的计算表达、有状态算子、无锁水位状态机与持久恢复做到极致且 100% 离线确定性可测，最后再挂外围协议与长尾连接器。
+> **目录与依赖 DAG**：[docs/architecture/DIRECTORY_DESIGN.md](architecture/DIRECTORY_DESIGN.md) · **异构连接器架构**：[docs/architecture/CONNECTOR_ARCHITECTURE.md](architecture/CONNECTOR_ARCHITECTURE.md) · **历史设计原稿（已归档）**：[docs/architecture/deltaring_v3_0.md](architecture/deltaring_v3_0.md)
+> **Phase-0 实测验证摘要（已全部通过，复现：`cargo bench -p deltaring-ring --bench phase0_gates`）**：
+> - `Gate 0.1–0.2`：`FrameEnvelope` 精确 `64B` 零尾部填充，`StringView` 过滤零堆重分配；全列 $\mathbb{Z}$-set 撤回抵消率 `99.99%`；流态 `batch=64` 与批态 `batch=16,384` 输出逐比特一致且五项守恒账本零误差。
+> - `Gate 0.3–0.4`：`VNodePagedColumn<T>` 改为页级 CoW 保障 `Read-Your-Writes`（并发随机写页拷贝 `2.73% < 3%`），跨线程 `rtrb` SPSC 环网微秒级延迟远低于 `< 2 ms` 红线；百万活跃 Key SoA + `ROF` 预取单核吞吐达数百万行/秒。
+> **排期总原则（Core-First, Plumbing-Last）**：按技术壁垒密度与不可替代性严格排序（`P0 -> P6`），先把微内核的计算表达、有状态算子、无锁水位状态机与持久恢复做到极致且 100% 离线确定性可测，最后再挂外围协议、异构连接器与线速性能演进。
 
 ---
 
@@ -28,7 +30,7 @@
 ## 二、 核心量化红线（SLA / SLO）
 
 - **高效低耗底座**：单作业进程空载物理 RSS `< 40 MB`，`4C8G` 单机混流承载 `> 200` 张表；统一采用 `--profile release-max` 与 Linux 默认 `jemalloc` 榨干吞吐；同步层与非 SQL 运行态严守零 `tokio`、零 `mongodb`。
-- **极致吞吐与低延迟**：实时流态环网端到端 `P99 < 2 ms`（基线实测 `P50 = 3.90 µs`, `P99 = 5.10 µs`）；百万活跃 Key 有状态计算单核吞吐达数百万行/秒；连接器直通、列式解码、Keep-Alive HTTP 与硬件加速 HMAC/CRC 持续追求极致速度。
+- **极致吞吐与低延迟**：实时流态环网端到端 `P99 < 2 ms`（基线实测 `P50 = 4.10 µs`, `P99 = 4.70–5.30 µs`）；百万活跃 Key 有状态计算单核吞吐达数百万行/秒（`5.73 M rows/s` 中位数）；连接器直通、列式解码、Keep-Alive HTTP 与硬件加速 HMAC/CRC 持续追求极致速度。
 - **流批 100% 逐比特确定性**：同一算子拓扑在 `batch=64` 与 `batch=16,384` 下输出字节哈希（`0x9486fd006a4258e9`）与内部状态位模式 `100%` 一致。
 - **五项行数守恒账本**：每个 `EpochBarrier` 强制核验 `Source + Synthesized == SinkCommitted + Filtered + AuxDLQ`、算子级局部守恒及核心数值列带权（`z_weight * scaled_value`，跳过 `NULL`）定点校验和。
 - **生产零停机免疫**：在线 `ALTER TABLE` 加列、单行脏数据 `1-bit DLQ` 旁路、冷表水位心跳、单算子 `.wasm` 热更均实现 `0` 秒全局停机。
@@ -82,9 +84,9 @@
   - 统一 `TlsConfigSpec` 与共享 `ureq` Keep-Alive 池覆盖 PG、MySQL、Kafka、S3、Iceberg REST、ClickHouse、StarRocks/Doris、HTTP Callout 与 Webhook；
   - `deltaring-connector::bridges::{ipc_sidecar, adbc_bridge}` 支撑 Oracle/MSSQL 与独立 `bins/deltaring-mongo-sidecar`（官方 `mongodb = "=3.6.0"` + `bson 3.1` + `--doctor` 探针）；
   - `deltaring-connectors::kafka`（纯 Rust 线协议 + TLS + SASL）、`lakehouse`（并发多分区 S3 上传 + Iceberg v2 CAS + `C4` 合并器）与 `clickhouse`（合并 `ArrowStream` POST）。
-- **`T4.3` · 倾斜预聚合、Fugue 状态机与生产交付模板**：
-  - `deltaring-ring::skew_combiner` 与 `deltaring-ring::fugue` 保持纯同步确定性内核实现；
-  - 交付多阶段 `Dockerfile`（`--profile release-max`、可选 `TARGET_CPU`、非 root 用户与 CA 证书）、`deploy/systemd/deltaring@.service` 与 5 套经 `examples_yaml_validate` 自动校验的 `examples/jobs/*.yaml` 生产模板。
+- **`T4.3` · 倾斜预聚合、Fugue 迁移屏障与生产交付模板**：
+  - `deltaring-ring::skew_combiner` 与 `FrameKind::VNodeMigration` 路由迁移屏障（`deltaring-ring::executor` / `executor_catchup`，单测 `tests/fugue_and_skew_determinism.rs`）保持纯同步确定性内核实现；
+  - 交付多阶段 `Dockerfile`（`--profile release-max`、可选 `TARGET_CPU`、非 root 用户与 CA 证书）、`deploy/systemd/deltaring@.service` 与 6 套经 `examples_yaml_validate` 自动校验的 `examples/jobs/*.yaml` 生产模板及 2 套 `examples/quickstart/` 3 分钟本地 Demo。
 
 ---
 
@@ -103,3 +105,12 @@
   - 在 `crates/deltaring-connectors/tests/dst/` 下构建确定性伪随机数（`SimRng`）、虚拟对象存储（`SimObjectBackend`）、可注错虚拟文件系统（`SimMirroredDiskPair`）、可回退多表 CDC 流（`SimCdcSource`）及带提交前后掉包/断连注入的事务汇聚层（`SimFaultSink`）；
   - 通过单 `u64` 种子（`DELTARING_DST_SEED` / `DELTARING_DST_SEEDS`）驱动乱序并发准备、2PC/AtomicCas 掉应答、镜盘断连与主盘损坏崩溃重启，并与无故障串行基线逐行比对；
   - 32 种子默认集与 200 种子压测集（三类混沌场景共 600 组仿真，`--release` 耗时 `92.23s`）全部 `4/4` 通过，行级结果、五项账本与隔离表状态 `100%` 一致。
+
+---
+
+### 阶段 `P6`（`v0.3.0`）：线速二进制快照/CDC、有界内存流式湖仓与 8 路多表回填
+
+- **PostgreSQL 线速快照与缓冲 WAL 流**：使用 `pg_stats` 直方图区间切分 + 流式 `COPY (FORMAT BINARY / TEXT)` 替代逐行查询；按表列 OID 白名单安全启用 `pgoutput` 二进制解码；引入双线程有界队列 `BufferedCdcStream` 解耦网络读与下游写入。
+- **MySQL 8.0 `O(1)` 范围分片与直写 Arrow Binlog**：切换至 `O(1)` 主键范围探测与阻塞式带心跳长连接，Binlog Row v2 二进制直接解码至列式 Arrow 数组（免中间文本转换）；3 容器独立实测 `1M + 50k` 达 `903,805 rows/s`、`110.1 ms` 追平、`14.3 MiB` RSS。
+- **ClickHouse 4 路并行 `ArrowStream` 与 Iceberg v2 流式写入 / 有界合并**：ClickHouse `prepare_epoch` 预编码可复用缓冲 + 4 路并行分块 POST；Iceberg v2 全面切换至 4 路并行流式 Parquet 写入器与有界内存 `deltaring compact`（单表 1,000 万行峰值内存由 `1,724 MiB` 降至 `330.8 MiB`，合并耗时 `5.31 s`）。
+- **8 路多表并行回填与合批快照提交**：Runner 引入 8 路多表并发回填与批量并行快照提交，8 核云机 32 表 PG 1,000 万行快照吞吐达 `1,503,146 rows/s`（ClickHouse，对比 Debezium+Kafka 快 `28.1x`、省 `16.7x` 峰值内存）与 `1,421,607 rows/s`（Iceberg v2），并补充 `dst/v03_wire_speed_dst.rs` 确定性仿真覆盖。

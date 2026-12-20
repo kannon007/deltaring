@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, StringViewArray};
-use arrow_row::{RowConverter, SortField};
+use arrow_array::{Array, StringViewArray};
 use hashbrown::HashTable;
 use deltaring_core::{deterministic_hash64, CoreError};
 
@@ -224,40 +223,6 @@ impl VNodeEntityIndex {
             };
             out.push(eid);
         }
-    }
-
-    /// Composite multi-column key batch resolver backed by `arrow-row` deterministic encoding.
-    pub fn resolve_composite_columns(
-        &mut self,
-        key_cols: &[ArrayRef],
-        out: &mut Vec<u32>,
-    ) -> Result<(), CoreError> {
-        let Some(first) = key_cols.first() else {
-            out.clear();
-            return Ok(());
-        };
-        let len = first.len();
-        let fields: Vec<SortField> = key_cols
-            .iter()
-            .map(|c| SortField::new(c.data_type().clone()))
-            .collect();
-        let converter = RowConverter::new(fields)?;
-        let rows = converter.convert_columns(key_cols)?;
-
-        out.clear();
-        out.reserve(len);
-        self.hashes_scratch.clear();
-        self.hashes_scratch.reserve(len);
-        for r in 0..len {
-            self.hashes_scratch
-                .push(deterministic_hash64(rows.row(r).as_ref()));
-        }
-        for r in 0..len {
-            let h = self.hashes_scratch[r];
-            let eid = self.resolve_hashed(h, rows.row(r).as_ref());
-            out.push(eid);
-        }
-        Ok(())
     }
 
     #[inline]

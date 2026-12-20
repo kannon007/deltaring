@@ -362,7 +362,10 @@ fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
         for pair in mark_pairs {
             replay_idx.replayed_epochs.insert(pair);
         }
-        let _ = replay_idx.save(&dlq_dir);
+        if let Err(e) = replay_idx.save(&dlq_dir) {
+            eprintln!("error: failed to save DLQ replay index: {}", map_connector_err(spec, e));
+            return ExitCode::FAILURE;
+        }
     }
 
     let report = DlqReplayReport {

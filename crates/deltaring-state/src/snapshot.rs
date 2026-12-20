@@ -11,7 +11,6 @@ use crate::mode_b::{MemStateStore, StateStore};
 use crate::paged_column::VNodePagedColumn;
 pub use crate::snapshot_parquet::{FrozenGroupSnapshot, FrozenVNodeSnapshot};
 
-pub const TOTAL_VNODES: usize = 65_536;
 pub const SNAPSHOT_GROUPS: usize = 32;
 const _: () = assert!(SNAPSHOT_GROUPS == 32);
 

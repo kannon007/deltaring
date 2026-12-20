@@ -16,5 +16,5 @@ pub use cache::{CacheStats, CachedResponse, InputHash128, L0DeterministicCache};
 pub use replay_cartridge::DeterministicCacheEnrichCartridge;
 pub use sync_executor::{
     encode_arrow_row_to_json, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
-    SyncCalloutMetricsSnapshot, DEFAULT_SYNC_CALLOUT_BATCH_SIZE, MAX_SYNC_CALLOUT_BATCH_SIZE,
+    SyncCalloutMetricsSnapshot, MAX_SYNC_CALLOUT_BATCH_SIZE,
 };

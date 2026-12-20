@@ -223,7 +223,12 @@ fn all_benchmark_job_yamls_parse_and_validate() {
         .join("..")
         .join("benchmarks")
         .join("configs");
-    for name in ["pg_to_iceberg.yaml", "pg_to_clickhouse.yaml"] {
+    for name in [
+        "pg_to_iceberg.yaml",
+        "pg_to_clickhouse.yaml",
+        "pg_to_iceberg_multi.yaml",
+        "pg_to_clickhouse_multi.yaml",
+    ] {
         let path = bench_dir.join(name);
         let raw = fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));

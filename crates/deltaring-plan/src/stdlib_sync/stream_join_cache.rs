@@ -131,7 +131,6 @@ pub(crate) fn prepare_schema_update(
 
 /// Persists dirty Blooms and pending schema blobs, updates `__sj_gen`, and reinserts the handles
 /// into the transient VNode cache with exact stored `Arc<[u8]>` pointer identities.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_and_reinsert_vnode_handles(
     cache: &mut BTreeMap<(u16, u16), CachedVNodeHandles>,
     state: &mut VNodeState,

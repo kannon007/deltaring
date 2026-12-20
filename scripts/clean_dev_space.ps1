@@ -24,7 +24,17 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 $TargetDir = Join-Path $RepoRoot "target"
 $DriveLetter = ($RepoRoot.Path.Substring(0, 1))
-$env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")
+if ($IsWindows -or $env:OS -eq "Windows_NT") {
+    $regEntries = @(
+        [System.Environment]::GetEnvironmentVariable("Path", "Machine"),
+        [System.Environment]::GetEnvironmentVariable("Path", "User")
+    ) -join ";" -split ";" | Where-Object { $_ -and $_.Trim() }
+    $curEntries = @($env:Path -split ";" | Where-Object { $_ -and $_.Trim() })
+    $missing = @($regEntries | Where-Object { $curEntries -notcontains $_ })
+    if ($missing.Count -gt 0) {
+        $env:Path = ($curEntries + $missing) -join ";"
+    }
+}
 
 function Get-DriveFreeGB([string]$Letter) {
     $d = Get-PSDrive -Name $Letter -ErrorAction SilentlyContinue

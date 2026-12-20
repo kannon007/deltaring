@@ -1,7 +1,11 @@
 # DeltaRing 架构设计说明书
 **—— 基于 Rust 的流批一体全增量同步与极致计算微内核引擎**
 
-* **文档版本**：v3.0 Final（实用主义微内核定型版）
+> [!NOTE]
+> **Historical v3.0 Design RFC (Archived)** — 本文为项目早期架构蓝图原稿，现已归档保留作设计背景参考。现行单一事实源（SSOT）请以 [AGENTS.md](../../AGENTS.md)、[DIRECTORY_DESIGN.md](DIRECTORY_DESIGN.md)、[CONNECTOR_ARCHITECTURE.md](CONNECTOR_ARCHITECTURE.md) 与 [REQUIREMENTS_AND_ROADMAP.md](../REQUIREMENTS_AND_ROADMAP.md) 为准。
+> 已演进/取代项摘要：取消 `< 25 MB` 边缘体积上限（切换为速度优先 `--profile release-max`）；永久禁用原稿提及的 `rdkafka` / `pg_replicate` / `mysql_cdc` / `vortex`（全原生纯 Safe Rust 实现）；接入层与连接器为纯同步零 `tokio`；移除多租户 `PG Wire` / `Arrow Flight SQL` 守护面（收敛为一作业一进程模型）；`FrameEnvelope` 与 `VNodePagedColumn` 已在 Phase-0 升级为零填充 `64B` 与页级 CoW `Read-Your-Writes`；CLI `eject` 实际签名为 `deltaring eject (--plan|--sql|--spec)`（无 Python SDK 或 `#[cartridge]` 宏）。
+
+* **文档版本**：v3.0 Final（历史设计原稿 / 已归档）
 * **系统定位**：单二进制、零序列化、代码为核心（Code-First）的新一代统一数据同步与高维有状态计算底座
 * **工程策略**：85% 复用经过生产验证的顶级开源组件 + 约 1.3 万行纯安全（Safe Rust）核心自研闭环
 

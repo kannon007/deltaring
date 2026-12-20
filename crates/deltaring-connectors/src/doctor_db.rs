@@ -339,11 +339,3 @@ pub(crate) fn check_clickhouse_sink(
         }
     }
 }
-
-pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub: &dyn Fn(String) -> String) {
-    crate::doctor_m3::check_m3_source(spec, checks, scrub);
-}
-
-pub(crate) fn check_m3_sink(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub: &dyn Fn(String) -> String) {
-    crate::doctor_m3::check_m3_sink(spec, checks, scrub);
-}

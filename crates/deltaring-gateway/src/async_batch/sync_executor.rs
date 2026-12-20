@@ -29,7 +29,6 @@ use crate::async_batch::column::{
 };
 pub use crate::async_batch::json_row::encode_arrow_row_to_json;
 
-pub const DEFAULT_SYNC_CALLOUT_BATCH_SIZE: usize = 64;
 pub const MAX_SYNC_CALLOUT_BATCH_SIZE: usize = 1024;
 
 type GrantedChunk = (Vec<InputHash128>, Vec<Map<String, Value>>);

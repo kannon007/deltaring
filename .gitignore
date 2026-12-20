@@ -16,6 +16,8 @@ CLAUDE.md
 
 # Rust & Wasm build artifacts
 /target/
+examples/wasm-guest-v2/target/
+examples/wasm-guest-v2/Cargo.lock
 **/*.rs.bk
 *.wasm
 *.pdb
@@ -25,7 +27,7 @@ perf.data*
 flamegraph*.svg
 criterion/
 
-# Python SDK / tooling caches
+# Python benchmark & tooling caches
 __pycache__/
 *.py[cod]
 .venv/

@@ -8,12 +8,13 @@
 
 ```text
 deltaring/
-├── .github/workflows/ci.yml        # GitHub Actions 跨平台 CI（Ubuntu + Windows，含依赖守卫、Clippy、全测与 release-max 自检）
+├── .github/workflows/              # GitHub Actions：ci.yml（Ubuntu+Windows 依赖守卫/Clippy/全测/自检）、release.yml（多架构发版与 GHCR）、docs.yml（VitePress 部署）
 ├── Dockerfile / .dockerignore      # 多阶段 Debian 精简镜像（--profile release-max、可选 TARGET_CPU、非 root 与 CA 证书）
 ├── deploy/systemd/deltaring@.service # 生产加固 systemd 单作业模板（SIGTERM 停机排空 + SIGHUP 热重载）
 ├── LICENSE                         # Apache-2.0 开源许可证
-├── README.md / README.zh-CN.md     # 中英文项目概览、单作业快速上手与全量 CLI 手册
-├── AGENTS.md / CLAUDE.md           # AI 与贡献者最高架构不变量规范
+├── README.md / README.zh-CN.md     # 中英文项目概览、单作业快速上手、云机基准与全量 CLI 手册
+├── CHANGELOG.md / CONTRIBUTING.md  # 版本变更日志与开源贡献指南
+├── AGENTS.md                       # AI 与贡献者最高架构不变量规范
 ├── Cargo.toml / rust-toolchain.toml# Workspace 唯一锁版本与 [profile.release-max] 速度优先发布配置
 ├── proto/
 │   └── deltaring_plan.proto        # 物理拓扑 PipelineTopology 与 b"DRJ1" CompiledJob 协议
@@ -29,25 +30,29 @@ deltaring/
 │   ├── deltaring-connector/        # [L2 连接器底座] 零具体数据库协议：model/cursor/source_api/sink_api、VoqCoordinator(PART_SCRATCH+因果FIFO)、lowering(+lowering_compact)、
 │   │                               #                 fingerprint(65,536桶位掩码快路径)、schema_planner + new_column_guard(C2)、dblog/、bridges/(ADBC隔离+Sidecar)、
 │   │                               #                 job/(yaml-rust2严格YAML1.2 + TlsConfigSpec + 共享ureq连接池http_agent + 脱敏 + status.json)、
-│   │                               #                 runner/(stage_timing七段计时 + table_executor/voq_parallel按表并行池 + pipeline_prepare + checkpoint_store)
-│   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离：tls_transport(rustls+64KiB BufReader)、硬件加速 auth_crypto/scram、http_sync/http_callout(ureq)、
-│   │                               #                 formats/(5类流编解码)、postgres/(TLS+列式解码+pgoutput v2+COPY BINARY 2PC)、mysql/(TLS+GTID/Zstd/XA)、
-│   │                               #                 kafka/(纯Rust线协议+TLS+SASL+压缩+事务)、lakehouse/(Iceberg v2 prepare阶段并发编码上传/REST/HTTPS S3/隐藏分区/C4合并/checkpoint_fs_obj)、
-│   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(合批ArrowStream+CollapsingMergeTree)、dialects/(Oracle/MSSQL)、
-│   │                               #                 tests/{s3_dst_simulation.rs,dst/}(S3 确定性故障注入仿真套件)
+│   │                               #                 runner/(stage_timing七段计时 + table_executor/voq_parallel按表并行池 + 8路并行回填 + pipeline_prepare + checkpoint_store)
+│   ├── deltaring-connectors/       # [L2 薄插件集合] 互不引用、Feature 隔离：tls_transport(rustls+64KiB BufReader)、硬件加速 auth_crypto/scram、http_sync/http_callout(ureq)、cdc_buffered、
+│   │                               #                 formats/(5类流编解码)、postgres/(TLS+pg_stats/COPY BINARY/TEXT快读+pgoutput v1/v2二进制白名单+COPY BINARY 2PC)、
+│   │                               #                 mysql/(TLS+O(1)范围快读+直写Arrow Binlog/GTID/Zstd/XA)、kafka/(纯Rust线协议+TLS+SASL+压缩+事务)、
+│   │                               #                 lakehouse/(Iceberg v2 4路并行流式写入器/REST/HTTPS S3/隐藏分区/有界内存C4合并/checkpoint_fs_obj)、
+│   │                               #                 olap/(StarRocks/Doris HA)、clickhouse/(4路并行ArrowStream+CollapsingMergeTree)、dialects/(Oracle/MSSQL)、
+│   │                               #                 tests/{s3_dst_simulation.rs,dst/{...,v03_wire_speed_dst.rs}}(S3/v0.3 确定性故障注入仿真套件)
 │   └── deltaring-gateway/          # [L2 外呼内核层] 专注 async_batch/(3-Pass微批执行器+L0录播缓存+预算封顶；已彻底删除 pgwire_srv 与 flight_mesh 死代码)
 ├── bins/
 │   ├── deltaringd/                 # [L3 单作业执行器] `deltaringd run <job.yaml|job.pb>`（全功能默认+Linux jemalloc；--no-default-features --features wasm-jit,callout 零 tokio）
 │   ├── deltaring-cli/              # [L3 完整工具链] `deltaring run/dry-run/diff/status/doctor/recover-table/dlq/reconcile/compact/shadow-diff/compile/inspect/eject/validate-wasm`（含 alloc.rs Linux jemalloc）
 │   └── deltaring-mongo-sidecar/    # [L3 独立 Sidecar] 基于官方 `mongodb = "=3.6.0"` + `bson 3.1` 的进程外 MongoDB Worker（TLS + Change Streams + bulkWrite + `--doctor` JSON 探针）
 ├── examples/
-│   ├── jobs/                       # 5 套经 `examples_yaml_validate` 自动校验的生产模板（PG->Iceberg TLS、MySQL->CH、Kafka->PG 脱敏、Mongo->Iceberg、PG 对账+外呼）
+│   ├── jobs/                       # 6 套经 `examples_yaml_validate` 自动校验的生产模板（PG->Iceberg TLS、MySQL->CH、MySQL->Doris、Kafka->PG 脱敏、Mongo->Iceberg、PG 对账+外呼）
+│   ├── quickstart/                 # 2 套 3 分钟 Docker Compose 本地实时 CDC Demo（pg-to-iceberg、pg-to-clickhouse）
 │   └── wasm-guest-v2/              # Wasm 多列 ABI v2 极简 Rust 客户机示例模板
+├── benchmarks/                     # 零依赖 Python 3 端到端压测套件（单表/32表 PG->Iceberg/ClickHouse 对比 Debezium+Kafka）与 GCP 一键环境脚本
 ├── scripts/
 │   ├── verify_release_gates.ps1    # 全自动发版门禁（静态红线、依赖守卫、Clippy、全测、release-max 三二进制自检、T4 长稳、T5 基准与 6 大真容器）
 │   ├── release_gate_thresholds.json# 性能与静态指标防退化阈值
-│   └── run_all_local_real_tests.ps1# 本地全量真实测试（含 real_tls_e2e、examples_yaml_validate、Mongo Sidecar 与 `--tmpfs` 容器清理）
-└── docs/                           # [单一事实源 SSOT] 架构规范、产品成熟度清单、Sidecar 协议与真实集成测试台账
+│   ├── run_all_local_real_tests.ps1# 本地全量真实测试（含 real_tls_e2e、examples_yaml_validate、Mongo Sidecar 与 `--tmpfs` 容器清理）
+│   └── clean_dev_space.ps1         # 本地开发缓存与临时产物清理脚本
+└── docs/                           # VitePress 双语文档站（guide/、zh/guide/、.vitepress/）与单一事实源（SSOT）架构/协议/路线/测试台账
 ```
 
 ---
@@ -60,17 +65,19 @@ deltaring/
 flowchart TD
     CLI["bins/deltaring-cli (L3)"] --> DAEMON["bins/deltaringd (L3)"]
     CLI --> PLAN["deltaring-plan (L2)"]
-    CLI --> GW["deltaring-gateway (L2)"]
+    CLI --> CONNS["deltaring-connectors (L2)"]
+    CLI --> CONN["deltaring-connector (L2)"]
+    CLI --> WASM["deltaring-wasm (L2)"]
     CLI --> CORE["deltaring-core (L0)"]
 
-    SIDE["bins/deltaring-mongo-sidecar (L3 · mongodb 3.6.0)"] --> CONN["deltaring-connector (L2)"]
-    SIDE --> CORE
+    SIDE["bins/deltaring-mongo-sidecar (L3 · mongodb 3.6.0)"] --> CONNS
+    SIDE --> CONN
 
     DAEMON --> PLAN
-    DAEMON --> CONNS["deltaring-connectors (L2)"]
+    DAEMON --> CONNS
     DAEMON --> CONN
-    DAEMON -. "optional: callout" .-> GW
-    DAEMON --> WASM["deltaring-wasm (L2)"]
+    DAEMON -. "optional: callout" .-> GW["deltaring-gateway (L2)"]
+    DAEMON --> WASM
     DAEMON --> RING["deltaring-ring (L1)"]
     DAEMON --> STATE["deltaring-state (L1)"]
     DAEMON --> CORE
@@ -109,7 +116,8 @@ flowchart TD
 3. **单一底座锁死与永久禁用依赖**：
    - 全 Workspace 唯一锁定 `arrow-*` / `parquet = 60.2`、`datafusion-* = 56.0.0`、`object_store = 0.14.2`（`CORE_SPLITS=0`），`fjall = 2.11.2`、`slatedb = 0.18.1`、`foyer = 0.22`、`wasmtime = 34.0.2`、`adbc_core = 0.25`、`prost / prost-types = 0.14`；
    - 统一纯 Rust TLS/HTTP 与加速基础库：`rustls = 0.23`（仅 `ring` 后端）、`ureq = 3.6`（`rustls-no-provider` + `rustls-webpki-roots`，禁 `gzip`）、`sha2`/`sha1`/`md-5`/`hmac`/`pbkdf2`/`rsa`/`subtle`/`crc32c`/`crc32fast`、`yaml-rust2 = 0.13`；
-   - **全仓 `--all-features` 永久禁止**：`aws-lc-rs`、`aws-lc-sys`、`openssl-sys`、`rdkafka-sys`、`tonic`、`arrow-flight`、`iceberg`、`apache-avro`、`pgwire`、`serde_yaml`、`reqwest`、`hyper`；
+   - **全仓 `--all-features` 硬门禁永久禁止（`FORBIDDEN_ALL=0`）**：`aws-lc-rs`、`aws-lc-sys`、`openssl-sys`、`rdkafka-sys`、`tonic`、`arrow-flight`；
+   - **禁止直接引入（零直连依赖）**：`iceberg`、`apache-avro`、`pgwire`、`serde_yaml`（仅可选 `cloud-slatedb` 经上游间接传递，默认构建与核心层零引入）、`reqwest`、`hyper`；
    - **严格进程与 Crate 隔离**：`deltaring-core`、`deltaring-ring`、`deltaring-connector`、`deltaring-connectors`、`deltaring-gateway` 与 `deltaringd --no-default-features --features wasm-jit,callout` 的普通依赖树保持 **0 `tokio`/`mongodb`/`tonic`/`arrow-flight`**；默认 `deltaringd` 与 `deltaring-cli` 保持 **0 `mongodb`/`tonic`/`arrow-flight`**（官方 `mongodb = "=3.6.0"` + `bson 3.1` 仅存在于 `bins/deltaring-mongo-sidecar`）。
 
 ### Feature 与构建隔离矩阵

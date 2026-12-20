@@ -13,8 +13,6 @@ cloud-slatedb = ["dep:slatedb", "dep:foyer", "dep:object_store", "dep:tokio"]
 [dependencies]
 deltaring-core.workspace = true
 arrow-array.workspace = true
-arrow-buffer.workspace = true
-arrow-row.workspace = true
 arrow-schema.workspace = true
 bytes.workspace = true
 hashbrown.workspace = true

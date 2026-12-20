@@ -23,15 +23,6 @@ pub(crate) use crate::pg_wal::sink_ddl::{
 };
 use crate::pg_wal::wire::PgWalError;
 
-fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
-}
-
 fn field_pg_oid(field: &Field) -> Option<u32> {
     field.metadata().get(PG_OID_META_KEY).and_then(|v| v.parse::<u32>().ok())
 }
@@ -90,7 +81,7 @@ fn format_cell_literal(
         }
         D::FixedSizeBinary(16) if matches!(eff_lt, Some(LogicalType::Uuid)) || eff_oid == Some(2950) => {
             let b = col.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(row);
-            return Ok(format!("'{}'::pg_catalog.uuid", hex_encode(b)));
+            return Ok(format!("'{}'::pg_catalog.uuid", hex::encode(b)));
         }
         D::Binary | D::LargeBinary | D::BinaryView | D::FixedSizeBinary(_) => {
             let b = extract_binary_slice(col, row).unwrap();
@@ -104,7 +95,7 @@ fn format_cell_literal(
                 let cast = if eff_oid == Some(114) { "::pg_catalog.json" } else { "::pg_catalog.jsonb" };
                 return Ok(format!("'{}'{cast}", s.replace('\'', "''")));
             }
-            return Ok(format!("pg_catalog.decode('{}', 'hex')", hex_encode(b)));
+            return Ok(format!("pg_catalog.decode('{}', 'hex')", hex::encode(b)));
         }
         _ => {}
     }

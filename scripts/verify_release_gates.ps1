@@ -35,13 +35,15 @@ function Assert-NoForbiddenDeps {
         [string]$ForbiddenPattern
     )
     $treeOut = & cargo @CargoArgs
-    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    if ($LASTEXITCODE -ne 0) {
+        throw "cargo $($CargoArgs -join ' ') failed ($LASTEXITCODE) while checking $Label"
+    }
     $hits = $treeOut | Select-String -Pattern $ForbiddenPattern
     $count = ($hits | Measure-Object).Count
     Write-Host "DEP_GUARD[$Label]=$count"
     if ($count -gt 0) {
         $hits | ForEach-Object { Write-Error "Forbidden dep in ${Label}: $_" }
-        exit 1
+        throw "Forbidden dep(s) detected in $Label (count=$count)"
     }
 }
 
@@ -63,8 +65,8 @@ try {
         }
         Write-Host "OVER_400_COUNT=$($over400.Count) (max_prod_lines=$maxProd)"
         if ($over400.Count -gt 0) {
-            $over400 | ForEach-Object { Write-Error "Exceeds 400L cap: $_" }
-            exit 1
+            $over400 | ForEach-Object { Write-Error "Exceeds $($Thresholds.max_prod_lines_per_file)L cap: $_" }
+            throw "Found $($over400.Count) file(s) exceeding $($Thresholds.max_prod_lines_per_file) prod lines"
         }
 
         # Unsafe audit (strictly 2 allowed modules: prefetch.rs & ffi_guard.rs <= 150L)
@@ -116,27 +118,27 @@ try {
         Write-Host "RING_FORBIDDEN_HITS=$($ringHits.Count)"
         if ($ringHits.Count -gt 0) {
             $ringHits | ForEach-Object { Write-Error $_ }
-            exit 1
+            throw "Found $($ringHits.Count) forbidden await/clock hit(s) in deltaring-ring"
         }
 
         # Single locked Arrow/Parquet/DataFusion/object_store stack check
         $dupOut = cargo tree -d --workspace --all-features
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { return }
         $coreSplits = $dupOut | Select-String -Pattern '^(arrow-|parquet |datafusion-|object_store )'
         Write-Host "CORE_SPLITS=$(($coreSplits | Measure-Object).Count)"
         if (($coreSplits | Measure-Object).Count -gt 0) {
             $coreSplits | ForEach-Object { Write-Error "Core crate split: $_" }
-            exit 1
+            throw "Core columnar crate version split detected"
         }
 
         # Global workspace --all-features forbidden dependency guard
         $allTree = cargo tree --prefix none --workspace --all-features
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { return }
         $forbiddenAll = $allTree | Select-String -Pattern '^(aws-lc-rs|aws-lc-sys|openssl-sys|rdkafka-sys|tonic|arrow-flight) '
         Write-Host "FORBIDDEN_ALL=$(($forbiddenAll | Measure-Object).Count)"
         if (($forbiddenAll | Measure-Object).Count -gt 0) {
             $forbiddenAll | ForEach-Object { Write-Error "Forbidden workspace dep: $_" }
-            exit 1
+            throw "Forbidden workspace dependency detected"
         }
 
         # Strict zero tokio/mongodb/tonic/arrow-flight normal-dep guard on core/connector/gateway & non-SQL daemon
@@ -163,7 +165,7 @@ try {
     # 2. Strict Clippy (Workspace All-Features + Non-SQL Daemon Feature Set)
     Invoke-Gate "Cargo Clippy (Workspace --all-features + deltaringd --no-default-features --features wasm-jit,callout)" {
         cargo clippy -j 2 --workspace --all-targets --all-features -- -D warnings
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { return }
         cargo clippy -j 2 -p deltaringd --no-default-features --features wasm-jit,callout --all-targets -- -D warnings
     }
 
@@ -176,7 +178,7 @@ try {
     Invoke-Gate "Release-Max Binaries (deltaringd + deltaring + deltaring-mongo-sidecar) & --self-check" {
         foreach ($pkg in @("deltaringd", "deltaring-cli", "deltaring-mongo-sidecar")) {
             cargo build -j 2 --profile release-max -p $pkg
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { return }
         }
 
         $exeSuffix = if ($IsWindows -or $env:OS -eq "Windows_NT") { ".exe" } else { "" }
@@ -193,15 +195,25 @@ try {
         Write-Host ("RELEASE_MAX_DELTARING_CLI_BYTES={0} ({1:N2} MiB)" -f $cliBytes, ($cliBytes / 1MB))
         Write-Host ("RELEASE_MAX_MONGO_SIDECAR_BYTES={0} ({1:N2} MiB)" -f $mongoBytes, ($mongoBytes / 1MB))
 
+        $expectedEnvelope = "FrameEnvelope=$($Thresholds.phase0_gates.frame_envelope_bytes)B"
         $scOut = & $daemonBin --self-check
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { return }
         Write-Host "SELF_CHECK: $scOut"
-        if ($scOut -notmatch 'FrameEnvelope=64B' -or $scOut -notmatch 'phase4_ok=true') {
+        if ($scOut -notmatch [regex]::Escape($expectedEnvelope) -or $scOut -notmatch 'phase4_ok=true') {
             throw "Unexpected --self-check output: $scOut"
         }
         $verOut = & $cliBin --version
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        if ($LASTEXITCODE -ne 0) { return }
         Write-Host "CLI_VERSION: $verOut"
+        $prevEap = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $mongoVerOut = (& $mongoBin --version 2>&1) -join "`n"
+        } finally {
+            $ErrorActionPreference = $prevEap
+        }
+        if ($LASTEXITCODE -ne 0) { return }
+        Write-Host "MONGO_SIDECAR_VERSION: $mongoVerOut"
         $global:LASTEXITCODE = 0
     }
 
@@ -210,10 +222,11 @@ try {
         Invoke-Gate "T5 Release Benchmarks (phase0_gates + connector_stage2_bench)" {
             $tol = [double]$Thresholds.regression_tolerance_factor
             $p0Out = cargo bench -j 2 -p deltaring-ring --bench phase0_gates
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { return }
             $p0Text = $p0Out -join "`n"
             Write-Host $p0Text
-            if ($p0Text -notmatch 'FrameEnvelope=64B' -or $p0Text -notmatch '100% MATCH') {
+            $expectedEnvelope = "FrameEnvelope=$($Thresholds.phase0_gates.frame_envelope_bytes)B"
+            if ($p0Text -notmatch [regex]::Escape($expectedEnvelope) -or $p0Text -notmatch '100% MATCH') {
                 throw "phase0_gates Gate 0.1/0.2 invariant missing"
             }
             if ($p0Text -match 'P99=([0-9.]+) us') {
@@ -237,7 +250,7 @@ try {
             } else { throw "Could not parse Gate 0.4 VWAP throughput" }
 
             $c2Out = cargo bench -j 2 -p deltaring-connectors --bench connector_stage2_bench
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) { return }
             $c2Text = $c2Out -join "`n"
             Write-Host $c2Text
             $checks = @(

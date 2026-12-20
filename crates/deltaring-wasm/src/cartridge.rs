@@ -145,7 +145,7 @@ impl HotSwappableWasmCartridge {
         self.slot.hot_swap(plugin)
     }
 
-    /// Returns a cloneable handle allowing external control planes to trigger live hot-swaps.
+    /// Returns a cloneable handle allowing host reload loops (e.g. `SIGHUP`) to trigger live hot-swaps.
     pub fn hot_swap_handle(&self) -> WasmHotSwapHandle {
         self.slot.clone()
     }

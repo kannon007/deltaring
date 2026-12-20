@@ -239,7 +239,7 @@ jobs:
           cat > release-notes.md <<EOF
           ### Install Prebuilt Linux Binaries
 
-          Each archive includes \`deltaring\`, \`deltaringd\`, and \`deltaring-mongo-sidecar\` (compiled with \`--profile release-max\` and Linux \`jemalloc\`, glibc 2.36+ compatible):
+          Each archive includes \`deltaring\`, \`deltaringd\`, and \`deltaring-mongo-sidecar\` (compiled with \`--profile release-max\`, Linux \`jemalloc\` on \`deltaring\`/\`deltaringd\`, glibc 2.36+ compatible):
 
           \`\`\`bash
           # Linux x86_64

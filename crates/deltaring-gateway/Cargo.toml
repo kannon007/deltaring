@@ -13,14 +13,13 @@ deltaring-core.workspace = true
 deltaring-state.workspace = true
 deltaring-ring.workspace = true
 arrow-array.workspace = true
-arrow-buffer.workspace = true
-arrow-cast.workspace = true
-arrow-ipc.workspace = true
 arrow-row.workspace = true
 arrow-schema.workspace = true
-arrow-select.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+arrow-buffer.workspace = true
 
 [lints]
 workspace = true

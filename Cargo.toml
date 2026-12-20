@@ -13,9 +13,10 @@ members = [
     "bins/deltaring-cli",
     "bins/deltaring-mongo-sidecar",
 ]
+exclude = ["examples/wasm-guest-v2"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -90,7 +91,7 @@ tikv-jemallocator = "0.7"
 # Phase-3 Wasmtime Sandbox (MSRV 1.85, native AOT base; Cranelift+WAT via deltaring-wasm/jit)
 wasmtime = { version = "34.0.2", default-features = false, features = ["runtime", "std"] }
 
-# Phase-4 Control Plane & ADBC
+# Protobuf Types, Futures & ADBC
 prost-types = "0.14"
 futures = { version = "0.3", default-features = false, features = ["std", "alloc"] }
 adbc_core = "0.25"

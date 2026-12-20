@@ -306,17 +306,6 @@ impl MysqlWireClient {
         Ok((columns, 0))
     }
 
-    pub fn send_binlog_dump_nonblock(&mut self, server_id: u32, binlog_file: &str, binlog_pos: u32) -> Result<(), MysqlError> {
-        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-        let mut pkt = Vec::with_capacity(11 + binlog_file.len());
-        pkt.push(0x12);
-        pkt.extend_from_slice(&binlog_pos.max(4).to_le_bytes());
-        pkt.extend_from_slice(&0x0001u16.to_le_bytes());
-        pkt.extend_from_slice(&server_id.to_le_bytes());
-        pkt.extend_from_slice(binlog_file.as_bytes());
-        self.write_packet(0, &pkt)
-    }
-
     pub fn send_binlog_dump_gtid(&mut self, server_id: u32, gtid_set: &MysqlGtidSet, nonblock: bool) -> Result<(), MysqlError> {
         if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
         let pkt = gtid_set.encode_binlog_dump_gtid_packet(server_id, nonblock);

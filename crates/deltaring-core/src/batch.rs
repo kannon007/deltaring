@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, Float64Array, Int64Array, RecordBatch, RecordBatchOptions,
-    StringViewArray,
+    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
 };
 use arrow_buffer::{BooleanBuffer, ScalarBuffer};
 use arrow_cast::{cast, cast_with_options, CastOptions};
@@ -140,18 +139,6 @@ impl DeltaBatch {
             CoreError::TypeMismatch {
                 column: name.to_string(),
                 expected: "Utf8View",
-                actual: format!("{:?}", col.data_type()),
-            }
-        })
-    }
-
-    /// Lifetime-free `BinaryViewArray` handle clone (`O(1)` `Arc` bump).
-    pub fn col_bin_view(&self, name: &str) -> Result<BinaryViewArray, CoreError> {
-        let col = self.lookup_column(name)?;
-        col.as_any().downcast_ref::<BinaryViewArray>().cloned().ok_or_else(|| {
-            CoreError::TypeMismatch {
-                column: name.to_string(),
-                expected: "BinaryView",
                 actual: format!("{:?}", col.data_type()),
             }
         })

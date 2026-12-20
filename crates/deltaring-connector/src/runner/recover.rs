@@ -45,7 +45,6 @@ pub fn acquire_daemon_lock(checkpoint_dir: &Path) -> Result<File, ConnectorError
     #[cfg(not(windows))]
     let file = {
         let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path)?;
-        #[allow(clippy::incompatible_msrv)]
         f.try_lock().map_err(|e| {
             ConnectorError::PreflightRejected(format!(
                 "checkpoint '{}' is locked by an already running deltaring daemon ({e}); stop it or pass --online",

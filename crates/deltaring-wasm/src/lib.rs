@@ -2,7 +2,8 @@
 //!
 //! Safety & Determinism Invariants:
 //! - Sole `unsafe` boundary is isolated inside `ffi_guard.rs` (`<= 150` total lines).
-//! - All sibling modules (`abi`, `engine`, `cartridge`, `tile_exec`) enforce `#![forbid(unsafe_code)]`.
+//! - All sibling modules (`abi`, `abi_v2`, `engine`, `cartridge`, `tile_exec`, `tile_exec_v2`,
+//!   `tile_readback_v2`) enforce `#![forbid(unsafe_code)]`.
 //! - Zero `.await`, zero system wall-clock reads, deterministic fuel metering, and RAII
 //!   `MemoryGrowLock` preventing guest `memory.grow` during host slice borrows.
 

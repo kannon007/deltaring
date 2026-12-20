@@ -245,7 +245,7 @@ fn wire_data_type(dt: &DataType) -> &DataType {
     }
 }
 
-fn same_wire_schema(a: &Schema, b: &Schema) -> bool {
+pub(super) fn same_wire_schema(a: &Schema, b: &Schema) -> bool {
     let (af, bf) = (a.fields(), b.fields());
     af.len() == bf.len()
         && af.iter().zip(bf.iter()).all(|(fa, fb)| {
@@ -255,7 +255,7 @@ fn same_wire_schema(a: &Schema, b: &Schema) -> bool {
         })
 }
 
-fn build_insert_arrow_stream_sql(database: &str, table: &str, schema: &Schema) -> String {
+pub(super) fn build_insert_arrow_stream_sql(database: &str, table: &str, schema: &Schema) -> String {
     let cols_sql = schema
         .fields()
         .iter()

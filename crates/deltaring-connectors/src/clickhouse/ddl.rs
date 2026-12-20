@@ -178,7 +178,6 @@ pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), Lakehouse
 /// Renders ClickHouse `CREATE TABLE IF NOT EXISTS` for MergeTree / Collapsing / VersionedCollapsing /
 /// ReplacingMergeTree engines, strictly emitting `SETTINGS non_replicated_deduplication_window = <N>`
 /// on non-replicated engines so `insert_deduplication_token` suppresses duplicate epoch replays!
-#[allow(clippy::too_many_arguments)]
 pub fn render_clickhouse_create_table_sql(
     database: &str,
     table: &str,

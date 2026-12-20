@@ -1351,15 +1351,13 @@ checksum = "46c4cf71a36b46dcfc00e5014c0c20ccad2b1b6a008304d7d57d2749b2d41b3d"
 
 [[package]]
 name = "deltaring-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-schema",
  "deltaring-connector",
  "deltaring-connectors",
  "deltaring-core",
- "deltaring-gateway",
  "deltaring-plan",
  "deltaring-ring",
  "deltaring-state",
@@ -1373,7 +1371,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-connector"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -1391,21 +1389,16 @@ dependencies = [
  "parquet",
  "rcgen",
  "rustls",
- "rustls-native-certs",
- "rustls-pemfile",
- "rustls-pki-types",
- "rustls-webpki",
  "serde",
  "serde_json",
  "ureq",
- "webpki-roots",
  "yaml-rust2",
  "zstd 0.14.5",
 ]
 
 [[package]]
 name = "deltaring-connectors"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "adbc_core",
  "arrow-array",
@@ -1454,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1467,15 +1460,12 @@ dependencies = [
 
 [[package]]
 name = "deltaring-gateway"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
- "arrow-cast",
- "arrow-ipc",
  "arrow-row",
  "arrow-schema",
- "arrow-select",
  "deltaring-core",
  "deltaring-ring",
  "deltaring-state",
@@ -1485,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-mongo-sidecar"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -1500,7 +1490,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-plan"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1531,7 +1521,7 @@ dependencies = [
 
 [[package]]
 name = "deltaring-ring"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -1550,11 +1540,9 @@ dependencies = [
 
 [[package]]
 name = "deltaring-state"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
- "arrow-row",
  "arrow-schema",
  "bytes",
  "deltaring-core",
@@ -1572,28 +1560,24 @@ dependencies = [
 
 [[package]]
 name = "deltaring-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
- "arrow-data",
  "arrow-schema",
  "deltaring-core",
  "deltaring-ring",
  "deltaring-state",
  "serde",
- "serde_json",
  "wasmtime",
 ]
 
 [[package]]
 name = "deltaringd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "arrow-array",
- "arrow-buffer",
  "arrow-schema",
- "arrow-select",
  "bytes",
  "ctrlc",
  "deltaring-connector",

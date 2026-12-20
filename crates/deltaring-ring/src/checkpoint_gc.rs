@@ -272,20 +272,6 @@ impl CheckpointCoordinator {
             .collect())
     }
 
-    pub fn sweep_gc_sync(&mut self) -> Result<usize, CoreError> {
-        let rels = self.collect_gc_rel_candidates()?;
-        let mut removed = 0usize;
-        for rel in rels {
-            match self.fs.remove(&rel) {
-                Ok(()) => removed += 1,
-                Err(e) => {
-                    self.last_gc_error = Some(format!("gc remove {rel}: {e}"));
-                }
-            }
-        }
-        Ok(removed)
-    }
-
     /// Re-syncs all live referenced files + `manifest.json` from primary to mirror when lagging
     /// and the current publish succeeded without a fresh mirror error.
     pub(crate) fn maybe_catchup_lagging_mirror(&mut self, mirror_errs_before: u64) {

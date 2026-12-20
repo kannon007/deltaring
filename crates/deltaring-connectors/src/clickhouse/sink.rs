@@ -19,6 +19,7 @@ use crate::clickhouse::ddl::{
     inspect_clickhouse_table, render_clickhouse_alter_table_sql,
     render_clickhouse_create_table_sql, table_info_to_spec,
 };
+use crate::clickhouse::stream_ingest::{build_insert_arrow_stream_sql, same_wire_schema};
 use crate::clickhouse::{
     ClickHouseEngine, ClickHouseHttpClient, ClickHouseStreamIngestConfig, ClickHouseStreamIngester,
 };
@@ -212,26 +213,6 @@ impl ClickHouseSink {
         }
         Ok(chunks)
     }
-}
-
-fn same_wire_schema(a: &Schema, b: &Schema) -> bool {
-    fn norm(dt: &DataType) -> &DataType {
-        match dt {
-            DataType::Utf8View | DataType::LargeUtf8 => &DataType::Utf8,
-            DataType::BinaryView | DataType::LargeBinary => &DataType::Binary,
-            other => other,
-        }
-    }
-    let (af, bf) = (a.fields(), b.fields());
-    af.len() == bf.len()
-        && af.iter().zip(bf.iter()).all(|(x, y)| {
-            x.name() == y.name() && x.is_nullable() == y.is_nullable() && norm(x.data_type()) == norm(y.data_type())
-        })
-}
-
-fn build_insert_arrow_stream_sql(database: &str, table: &str, schema: &Schema) -> String {
-    let cols_sql = schema.fields().iter().map(|f| format!("`{}`", f.name().replace('`', "``"))).collect::<Vec<_>>().join(", ");
-    format!("INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream", database.replace('`', "``"), table.replace('`', "``"))
 }
 
 fn append_columns(base: &RecordBatch, extras: Vec<(String, DataType, ArrayRef)>) -> Result<RecordBatch, LakehouseError> {

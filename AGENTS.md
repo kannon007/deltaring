@@ -7,11 +7,11 @@
 ## 1. Document-First Authority (SSOT)
 
 1. Always keep authoritative architecture specifications aligned before modifying wire protocols, state formats, or crate boundaries:
-   - Requirements & Roadmap: [docs/REQUIREMENTS_AND_ROADMAP.md](docs/REQUIREMENTS_AND_ROADMAP.md)
-   - Phase-0 Falsification & Benchmark Ledger: [docs/PHASE0_FALSIFICATION.md](docs/PHASE0_FALSIFICATION.md)
+   - Requirements & Roadmap (incl. Phase-0 Gate Summary): [docs/REQUIREMENTS_AND_ROADMAP.md](docs/REQUIREMENTS_AND_ROADMAP.md)
    - Workspace Layout & Dependency DAG: [docs/architecture/DIRECTORY_DESIGN.md](docs/architecture/DIRECTORY_DESIGN.md)
    - Heterogeneous Connector Architecture: [docs/architecture/CONNECTOR_ARCHITECTURE.md](docs/architecture/CONNECTOR_ARCHITECTURE.md)
-   - Core Engine Design Specification: [docs/architecture/deltaring_v3_0.md](docs/architecture/deltaring_v3_0.md)
+   - Sidecar IPC Protocol (`DIPC` v1): [docs/SIDECAR_PROTOCOL.md](docs/SIDECAR_PROTOCOL.md)
+   - Historical v3.0 Design RFC (archived; superseded by the specs above): [docs/architecture/deltaring_v3_0.md](docs/architecture/deltaring_v3_0.md)
 2. Keep temporary scripts, flamegraphs, and local benchmark datasets inside `scratch/` and `data/` (both gitignored) — never pollute `crates/` or `bins/`.
 
 ---

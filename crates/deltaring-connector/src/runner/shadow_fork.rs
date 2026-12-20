@@ -45,7 +45,6 @@ pub fn probe_daemon_lock_non_mutating(snapshot_dir: &Path) -> Result<(), Connect
                 )));
             }
         };
-        #[allow(clippy::incompatible_msrv)]
         file.try_lock().map_err(|e| {
             ConnectorError::PreflightRejected(format!(
                 "snapshot_dir '{}' is locked by an active deltaring daemon (daemon.lock held: {e}); stop daemon or pass --allow-live-snapshot-copy",

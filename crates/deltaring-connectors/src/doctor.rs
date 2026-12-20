@@ -67,7 +67,7 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
         SourceConfig::Oracle(_)
         | SourceConfig::Mssql(_)
         | SourceConfig::Mongodb(_)
-        | SourceConfig::Sidecar(_) => crate::doctor_db::check_m3_source(spec, &mut checks, &scrub),
+        | SourceConfig::Sidecar(_) => crate::doctor_m3::check_m3_source(spec, &mut checks, &scrub),
         #[allow(unreachable_patterns)]
         _ => {}
     }
@@ -157,7 +157,7 @@ fn check_sink(
         SinkConfig::Oracle(_)
         | SinkConfig::Mssql(_)
         | SinkConfig::Mongodb(_)
-        | SinkConfig::Sidecar(_) => crate::doctor_db::check_m3_sink(spec, checks, scrub),
+        | SinkConfig::Sidecar(_) => crate::doctor_m3::check_m3_sink(spec, checks, scrub),
         _ => {}
     }
 

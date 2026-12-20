@@ -47,11 +47,6 @@ impl OpaqueCursor {
         }
     }
 
-    /// Creates a monotonically comparable cursor from caller-verified big-endian bytes (e.g. MSSQL 10-byte LSN).
-    pub fn from_big_endian_bytes(be_bytes: Vec<u8>) -> Self {
-        Self { monotonic: true, order_key_be: be_bytes, sub_seq: 0, meta_bytes: Vec::new() }
-    }
-
     /// Creates a fixed-width monotonically ordered cursor carrying auxiliary metadata (e.g. MySQL `(file_seq, pos)` + GTID JSON).
     pub fn from_big_endian_with_meta(be_bytes: Vec<u8>, meta_bytes: Vec<u8>) -> Self {
         Self { monotonic: true, order_key_be: be_bytes, sub_seq: 0, meta_bytes }

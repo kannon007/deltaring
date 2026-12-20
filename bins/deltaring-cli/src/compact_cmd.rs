@@ -14,7 +14,8 @@ use deltaring_connectors::{
 };
 use deltaringd::{load_job_bundle, map_connector_err};
 
-use crate::cli::{next_flag_val, next_val, Command};
+use crate::cli::{next_flag_val, Command};
+use crate::cli_ops::{parse_u64_flag, parse_usize_flag};
 
 #[derive(Debug)]
 pub struct CompactArgs {
@@ -29,16 +30,6 @@ pub struct CompactArgs {
     pub orphan_min_age_ms: Option<u64>,
     pub dry_run: bool,
     pub json: bool,
-}
-
-fn parse_u64_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
-    let raw = next_val(iter, flag)?;
-    raw.parse::<u64>().map_err(|_| format!("invalid u64 for {flag}: '{raw}'"))
-}
-
-fn parse_usize_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, String> {
-    let raw = next_val(iter, flag)?;
-    raw.parse::<usize>().map_err(|_| format!("invalid integer for {flag}: '{raw}'"))
 }
 
 pub fn parse_compact(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {

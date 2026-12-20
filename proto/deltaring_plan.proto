@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package deltaring.plan.v3;
 
-// Unified physical operator DAG compiled on client/control-plane from YAML, ANSI SQL, Python, or Rust SDK.
+// Unified physical operator DAG compiled from YAML or ANSI SQL by the DeltaRing CLI/planner.
 message PipelineTopology {
   uint32 pipeline_id = 1;
   string name = 2;

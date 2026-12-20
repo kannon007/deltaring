@@ -11,7 +11,7 @@ use std::fs::File;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use deltaring_connector::{ring_crypto_provider, TlsConfigSpec, TlsModeSpec};
@@ -25,6 +25,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
 /// Default read buffer size (`64 KiB`) attached strictly AFTER TLS upgrade.
 pub const DEFAULT_READ_BUF_BYTES: usize = 64 * 1024;
+static WARN_INSECURE_TCP_ONCE: Once = Once::new();
 
 /// Synchronous byte stream supporting plaintext TCP or in-band / direct `rustls` TLS.
 pub enum SyncTransport {
@@ -167,7 +168,9 @@ pub(crate) fn build_rustls_client_config(tls: &TlsConfigSpec) -> io::Result<Arc<
             base.dangerous().with_custom_certificate_verifier(Arc::new(VerifyCaVerifier { roots, algs }))
         }
         TlsModeSpec::InsecureSkipVerify => {
-            eprintln!("[deltaring][WARN] TLS certificate verification disabled (insecure_skip_verify) for TCP transport");
+            WARN_INSECURE_TCP_ONCE.call_once(|| {
+                eprintln!("[deltaring][WARN] TLS certificate verification disabled (insecure_skip_verify) for TCP transport");
+            });
             base.dangerous().with_custom_certificate_verifier(Arc::new(InsecureSkipVerifier { algs }))
         }
         TlsModeSpec::Disable => return Err(io::Error::new(ErrorKind::InvalidInput, "TLS mode is disable")),

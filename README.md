@@ -29,7 +29,7 @@ DeltaRing is a zero-serialization, streaming + batch incremental sync and statef
 
 ```bash
 # Linux x86_64 or aarch64 prebuilt binary (glibc 2.36+, includes deltaring / deltaringd / deltaring-mongo-sidecar)
-TAG=v0.2.0
+TAG=v0.3.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
@@ -63,7 +63,7 @@ docker compose exec clickhouse clickhouse-client --database analytics \
 docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --format json
 ```
 
-See the full walkthrough in [docs/guide/quickstart.md](docs/guide/quickstart.md).
+See the full walkthrough in [docs/guide/quickstart.md](docs/guide/quickstart.md) or the [online docs](https://kannon007.github.io/deltaring/guide/quickstart).
 
 ---
 
@@ -80,7 +80,7 @@ All database, broker, lakehouse, webhook, and HTTP callout endpoints support uni
 | **Apache Doris / StarRocks** | Parallel split `OlapSource` (TLS) | Multi-FE HA failover, live `DESCRIBE` reflection, automatic dynamic date partitions, zero-HashMap `__op` pooled HTTP/HTTPS `TwoPhase` Stream Load | Native Safe Rust |
 | **Apache Kafka 3.9+** | Pure-Rust wire + TLS (zero `rdkafka`), `SASL/PLAIN` & `SCRAM-SHA-256`, `None/Snappy/LZ4/Zstd`, dynamic partitions, `READ_COMMITTED`, 5 columnar codecs (`CDC JSON`/`JSONL`/`CSV`/`Arrow IPC`/`Protobuf`) | Idempotent & transactional `Produce` (`IdempotentReplay` + `InFlightEpochFence`) | Native Safe Rust |
 | **MongoDB 7** | Isolated `deltaring-mongo-sidecar` using official `mongodb = "=3.6.0"` + `bson 3.1` (TLS, `SCRAM-SHA-256`, Canonical ExtJSON v2 & `Decimal128`, `--doctor`), mixed `_id` splits, Change Streams `resumeAfter` | Idempotent ordered `bulkWrite` + `InFlightEpochFence` | Isolated IPC Sidecar |
-| **Oracle / SQL Server** | `AdbcSqlBridge` (`SubprocessSidecar` isolation), Oracle `AS OF SCN`/`ROWID`, MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`, chunked LOB + 1-bit DLQ, CDC sidecar framing | Dialect `MERGE INTO` / `DELETE` / staging (`AdbcDialectSink`) | ADBC + IPC Sidecar |
+| **Oracle / SQL Server** | `AdbcDialectSource` (`SubprocessSidecar` isolation), Oracle `AS OF SCN`/`ROWID`, MSSQL `SNAPSHOT`/`MIN_ACTIVE_ROWVERSION()-1`, chunked LOB + 1-bit DLQ, CDC sidecar framing | Dialect `MERGE INTO` / `DELETE` / staging (`AdbcDialectSink`) | ADBC + IPC Sidecar |
 
 ### Built-In Compute, Compliance & Day-2 Ops
 
@@ -113,18 +113,18 @@ Production YAML templates: [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_iceberg_
 
 ## End-to-End Cloud Benchmarks (`10M` Rows + `500k` Live CDC)
 
-Measured on an isolated **8-vCPU `AMD EPYC 9754` / 30 GiB RAM Linux VM** (`Ubuntu 24.04`, Docker `29.10.2`, portable `TARGET_CPU=none` build) running **PostgreSQL 16 (`REPLICA IDENTITY FULL`)** with `10,000,000` snapshot rows + `500,000` mixed `INSERT`/`UPDATE`/`DELETE` live CDC mutations, verified for exact `COUNT(*)` and `SUM(amount)` parity. Full methodology and one-command reproducer: [benchmarks/README.md](benchmarks/README.md).
+Measured on an isolated **8-vCPU `AMD EPYC 9754` / `30.5 GiB` RAM Linux VM** (`Ubuntu 24.04`, Linux `6.8`, Docker `29.10`, DeltaRing **`v0.3.0`** commit `83e656a`, portable `TARGET_CPU=none` build) running **PostgreSQL 16 (`REPLICA IDENTITY FULL`)** with `10,000,000` snapshot rows + `500,000` mixed `INSERT`/`UPDATE`/`DELETE` live CDC mutations, verified for exact `COUNT(*)` and `SUM(amount)` parity. Full methodology and one-command reproducer: [benchmarks/README.md](benchmarks/README.md).
 
 | Track (`prod`: `10M` Snapshot + `500k` Live CDC) | Containers | Cold Start | Snapshot Throughput | CDC Tail Catch-Up | Peak Sync RSS | Avg Sync RSS | Exact Parity |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DeltaRing: PG -> Iceberg v2 (1 table)** | `1` | `4.17 s` | **`300,613 rows/s`** (`33.3 s`) | **`3,066 ms`** (`103.7k/s`) | `1,724 MiB`\* | `396 MiB` | ✅ PASS (`compact 14.7 s`) |
-| **DeltaRing: PG -> ClickHouse (1 table)** | `1` | **`0.67 s`** | **`414,806 rows/s`** (`24.1 s`) | **`2,040 ms`** (`100.2k/s`) | **`68.1 MiB`** | **`47.7 MiB`** | ✅ PASS (`reconcile 35.1 s`) |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (1 table)** | `2` | `11.95 s` | `55,366 rows/s` (`180.6 s`) | `8,108 ms` (`47.7k/s`) | `4,026 MiB` | `3,404 MiB` | ✅ PASS |
-| **DeltaRing: PG -> Iceberg v2 (32 tables)** | `1` | `2.89 s` | **`301,386 rows/s`** (`33.2 s`) | **`876 ms`** (`108.2k/s`) | **`185.8 MiB`** | **`77.0 MiB`** | ✅ PASS (`compact 10.9 s`) |
-| **DeltaRing: PG -> ClickHouse (32 tables)** | `1` | `2.84 s` | **`367,300 rows/s`** (`27.2 s`) | **`1,297 ms`** (`96.8k/s`) | **`105.7 MiB`** | **`59.0 MiB`** | ✅ PASS (`reconcile 22.6 s`) |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (32 tables, `tasks.max=4`)** | `2` | `12.00 s` | `53,414 rows/s` (`187.2 s`) | `7,110 ms` (`41.8k/s`) | `5,425 MiB` | `3,838 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2 (1 table)** | `1` | `4.18 s` | **`646,891 rows/s`** (`15.46 s`, `91.63 MiB/s`) | **`2,863.5 ms`** (`105.5k/s`) | **`330.8 MiB`** | `199.7 MiB` | ✅ PASS (`compact 5.31 s`) |
+| **DeltaRing: PG -> ClickHouse (1 table)** | `1` | **`0.67 s`** | **`795,718 rows/s`** (`12.57 s`, `112.71 MiB/s`) | **`3,109.9 ms`** (`101.6k/s`) | **`189.2 MiB`** | **`68.5 MiB`** | ✅ PASS (`reconcile 34.60 s`) |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (1 table)** | `2` | `11.95 s` | `55,366 rows/s` (`180.62 s`) | `8,108.1 ms` (`47.7k/s`) | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2 (32 tables)** | `1` | `2.87 s` | **`1,421,607 rows/s`** (`7.03 s`, `189.39 MiB/s`) | **`1,164.5 ms`** (`107.5k/s`) | **`372.8 MiB`** | `178.0 MiB` | ✅ PASS (`compact 5.69 s`) |
+| **DeltaRing: PG -> ClickHouse (32 tables)** | `1` | `2.82 s` | **`1,503,146 rows/s`** (`6.65 s`, `200.26 MiB/s`) | **`907.0 ms`** (`109.0k/s`) | **`325.4 MiB`** | `228.6 MiB` | ✅ PASS (`reconcile 22.33 s`) |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (32 tables, `tasks.max=4`)** | `2` | `12.00 s` | `53,414 rows/s` (`187.22 s`) | `7,109.9 ms` (`41.8k/s`) | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
 
-<sub>\* Single-table Iceberg peak RSS (`1,724 MiB`) occurs briefly during the `14.7 s` JVM-free 10M-row `deltaring compact` rewrite; on 32 tables, peak RSS including compaction is `185.8 MiB`. Head-to-head on ClickHouse: DeltaRing is **`7.49x` faster on snapshot** (`6.88x` on 32 tables), **`3.97x`–`5.48x` faster on live CDC tail catch-up**, and uses **`59.1x` (`51.3x` on 32 tables) less peak RAM** with `< 1` CPU core vs `~7` CPU cores for Kafka + Connect.</sub>
+<sub>Head-to-head on ClickHouse (`v0.3.0`): on 32 tables, DeltaRing delivers **`28.1x` higher snapshot throughput**, uses **`16.7x` less peak RAM**, and catches up live CDC **`7.8x` faster**; on 1 table, **`14.4x` higher snapshot throughput** and **`21.3x` less peak RAM**. Single-table Iceberg peak RSS dropped **`5.2x`** from `1,724 MiB` (`v0.2.0`) to `330.8 MiB` with `5.31 s` JVM-free compaction.<br/>**MySQL 8.0 -> ClickHouse 24** (isolated 3-container E2E, `1M` snapshot + `50k` mixed Binlog CDC): **`903,805 rows/s`** (`1.11 s`), CDC catch-up **`110.1 ms`**, RSS **`14.3 MiB`**, exact Oracle match (`1,015,001 rows, sum=50,009,801.00`).</sub>
 
 ### Microkernel, Parallel Scaling & DST Gates
 
@@ -152,7 +152,7 @@ Measured on an isolated **8-vCPU `AMD EPYC 9754` / 30 GiB RAM Linux VM** (`Ubunt
 
 ### Architecture & Contributor Docs
 - [Contributing Guide](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Contributor Invariants](AGENTS.md)
-- [Workspace Layout & Dependency DAG](docs/architecture/DIRECTORY_DESIGN.md) · [Connector Architecture](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [Core Engine Spec](docs/architecture/deltaring_v3_0.md)
+- [Workspace Layout & Dependency DAG](docs/architecture/DIRECTORY_DESIGN.md) · [Connector Architecture](docs/architecture/CONNECTOR_ARCHITECTURE.md) · [Requirements & Roadmap](docs/REQUIREMENTS_AND_ROADMAP.md)
 - [Sidecar IPC Protocol (`DIPC` v1)](docs/SIDECAR_PROTOCOL.md) · [Real Integration Test Plan](docs/REAL_INTEGRATION_TEST_PLAN.md)
 
 ```bash

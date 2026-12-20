@@ -106,12 +106,12 @@ pub struct ReconcileArgs {
     pub repair: bool,
 }
 
-fn parse_u64_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
+pub(crate) fn parse_u64_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
     let raw = next_val(iter, flag)?;
     raw.parse::<u64>().map_err(|_| format!("invalid u64 for {flag}: '{raw}'"))
 }
 
-fn parse_usize_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, String> {
+pub(crate) fn parse_usize_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, String> {
     let raw = next_val(iter, flag)?;
     raw.parse::<usize>().map_err(|_| format!("invalid integer for {flag}: '{raw}'"))
 }

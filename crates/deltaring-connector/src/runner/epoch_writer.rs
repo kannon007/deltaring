@@ -293,7 +293,6 @@ pub(crate) struct PreparedEpochBundle {
 
 /// Pure pre-`begin_epoch` preparation: aligns batches, tracks per-row DLQ codes/columns, lowers/folds,
 /// stream-hashes, and builds balanced sink ledger without touching the sink.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_epoch_bundle(
     eff_batches: &[ChangelogBatch],
     sink_spec: &TableSpec,

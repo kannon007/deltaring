@@ -10,5 +10,5 @@ pub use async_batch::{
     encode_arrow_row_to_json, AsyncBatchConfig, BudgetSnapshot, CacheStats, CachedResponse,
     DegradePolicy, DeterministicCacheEnrichCartridge, InputHash128, L0DeterministicCache,
     OutputColumnType, SessionBudgetGuard, SyncBatchCalloutExecutor, SyncBatchCalloutProvider,
-    SyncCalloutMetricsSnapshot, DEFAULT_SYNC_CALLOUT_BATCH_SIZE, MAX_SYNC_CALLOUT_BATCH_SIZE,
+    SyncCalloutMetricsSnapshot, MAX_SYNC_CALLOUT_BATCH_SIZE,
 };

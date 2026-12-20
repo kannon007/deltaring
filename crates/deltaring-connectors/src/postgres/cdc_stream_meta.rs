@@ -171,17 +171,8 @@ fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<&str> {
 }
 
 pub(crate) fn validate_pg_ident(ident: &str, label: &str) -> Result<(), ConnectorError> {
-    if ident.is_empty() || ident.len() > 63 {
-        return Err(ConnectorError::InvalidInput(format!("invalid PostgreSQL {label} '{ident}'")));
-    }
-    let mut chars = ident.chars();
-    let first = chars.next().unwrap_or('\0');
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(ConnectorError::InvalidInput(format!("invalid PostgreSQL {label} '{ident}'")));
-    }
-    Ok(())
+    crate::pg_wal::client::validate_pg_ident(ident, label)
+        .map_err(|_| ConnectorError::InvalidInput(format!("invalid PostgreSQL {label} '{ident}'")))
 }
 
 pub(crate) fn ensure_pg_slot(

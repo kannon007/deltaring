@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::job::{
     write_status_atomic, JobControlSignals, JobReadMode, JobRunState, JobSpec, JobStatus,
 };
-use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, WriteMode};
+use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, TableSyncProgress, WriteMode};
 use crate::runner::c2_guard::enforce_job_new_column_guard_on_ckpt;
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
 use crate::runner::fingerprint_io::{
@@ -212,11 +212,7 @@ pub fn recover_quarantined_table(
     let mut cdc_opt = if spec.read_mode.is_streaming() {
         let poll = Duration::from_millis(spec.state.poll_interval_ms);
         let mut cdc = host.open_cdc_stream(
-            &spec.source,
-            pipeline_id,
-            std::slice::from_ref(&tspec),
-            preserved_global.as_ref(),
-            poll,
+            &spec.source, pipeline_id, std::slice::from_ref(&tspec), preserved_global.as_ref(), poll,
         )?;
         let fence = cdc.fence_cursor()?;
         if let crate::source_api::CursorFence::ExportedSnapshot { ref snapshot_id, .. } = fence {
@@ -234,9 +230,14 @@ pub fn recover_quarantined_table(
     } else {
         None
     };
+    let eff_spec = match transform.as_deref_mut() {
+        Some(tr) => tr.output_table_spec(&tspec)?,
+        None => tspec.clone(),
+    };
     if spec.read_mode.is_streaming()
         && exported_snap_id.is_none()
         && (tspec.pk_columns.is_empty()
+            || eff_spec.pk_columns.is_empty()
             || write_mode == WriteMode::Append
             || transform.as_deref().is_some_and(BatchTransformStage::is_stateful))
     {
@@ -249,20 +250,28 @@ pub fn recover_quarantined_table(
         spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt, transform.as_mut(),
     )?;
 
-    // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table.
-    ckpt.state.table_progress.remove(&tbl_key);
+    // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table,
+    // persisting low_fence upfront so mid-snapshot interruption never drops CDC events.
+    let snap_high_fence = exported_snap_id.as_ref().and_then(|_| low_fence.clone());
+    ckpt.state.global_min_cursor = preserved_global.clone().or_else(|| low_fence.clone());
+    if spec.read_mode.is_streaming() {
+        ckpt.state.table_progress.insert(
+            tbl_key.clone(),
+            TableSyncProgress {
+                phase: SyncPhase::EnumeratingSplits, split_cursor: None, inflight_splits: Vec::new(),
+                high_fence: snap_high_fence.clone(), committed_cursor: low_fence.clone(),
+            },
+        );
+    } else {
+        ckpt.state.table_progress.remove(&tbl_key);
+    }
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);
     ckpt.state.inflight_fence_owners.remove(&tbl_key);
     ckpt.table_numeric_checksums.remove(&tbl_key);
     ckpt_store.save(&ckpt)?;
 
-    invalidate_table_fingerprint_state(
-        &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None,
-    )?;
-    let eff_pk = match transform.as_deref_mut() {
-        Some(tr) => tr.output_table_spec(&tspec)?.pk_columns,
-        None => tspec.pk_columns.clone(),
-    };
+    invalidate_table_fingerprint_state(&spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None)?;
+    let eff_pk = eff_spec.pk_columns;
     let mut sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_pk, pipeline_id)?;
     let eff_write_mode = if eff_pk.is_empty() && write_mode == WriteMode::Append {
         WriteMode::OverwriteTable
@@ -270,37 +279,26 @@ pub fn recover_quarantined_table(
         write_mode
     };
     let cfg = SyncRunnerConfig {
-        pipeline_id,
-        table_ord: ord,
+        pipeline_id, table_ord: ord,
         read_mode: if spec.read_mode == JobReadMode::CdcOnly {
             ReadMode::SnapshotThenCdc
         } else {
             spec.read_mode.into_read_mode()
         },
-        write_mode: eff_write_mode,
-        split_target_rows: spec.limits.split_target_rows,
-        drop_policy: spec.sink.drop_policy(),
-        require_exact_once: spec.sink.require_exact_once(),
-        low_fence: low_fence.clone(),
-        fault_hook: SyncFaultHook::None,
-        source_table_id: None,
+        write_mode: eff_write_mode, split_target_rows: spec.limits.split_target_rows,
+        drop_policy: spec.sink.drop_policy(), require_exact_once: spec.sink.require_exact_once(),
+        low_fence: low_fence.clone(), fault_hook: SyncFaultHook::None, source_table_id: None,
     };
 
     let mut parallel_workers = Vec::new();
     let eff_p = if spec.limits.snapshot_parallelism > 1 && !tspec.pk_columns.is_empty() {
         spec.limits.snapshot_parallelism
-    } else {
-        1
-    };
-    if let Some(ref sid) = exported_snap_id {
-        source.pin_exported_snapshot(sid)?;
-    }
+    } else { 1 };
+    if let Some(ref sid) = exported_snap_id { source.pin_exported_snapshot(sid)?; }
     if eff_p > 1 {
         for _ in 0..eff_p {
             let mut w = host.open_batch_source(&spec.source, pipeline_id)?;
-            if let Some(ref sid) = exported_snap_id {
-                w.pin_exported_snapshot(sid)?;
-            }
+            if let Some(ref sid) = exported_snap_id { w.pin_exported_snapshot(sid)?; }
             parallel_workers.push(w);
         }
     }
@@ -310,7 +308,6 @@ pub fn recover_quarantined_table(
         spec.limits.max_bytes_per_sec,
     ));
     let stop_arc = signals.shutdown_flag();
-    let snap_high_fence = exported_snap_id.as_ref().and_then(|_| low_fence.clone());
     let (rep, interrupted) = run_table_snapshot_sync_with_options(
         &mut *source,
         &tspec.id,

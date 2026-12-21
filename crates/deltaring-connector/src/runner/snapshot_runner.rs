@@ -108,33 +108,29 @@ pub fn run_table_snapshot_sync_with_options<
             src_spec.id
         )));
     }
-    if cfg.read_mode == ReadMode::SnapshotThenCdc
-        && (src_spec.pk_columns.is_empty() || cfg.write_mode == WriteMode::Append)
-        && cfg.low_fence.is_some()
-        && (high_fence.is_none() || cfg.low_fence != high_fence)
-    {
-        return Err(ConnectorError::PreflightRejected(format!(
-            "live SnapshotThenCdc on '{}' with overlap (low_fence != high_fence) and non-idempotent {} requires exported snapshot",
-            src_spec.id,
-            if src_spec.pk_columns.is_empty() { "keyless table" } else { "WriteMode::Append" }
-        )));
-    }
-
     let effective_src_spec = match opts.transform.as_deref_mut() {
         Some(stage) => stage.output_table_spec(&src_spec)?,
         None => src_spec.clone(),
     };
-    let src_caps = SourceMetadata::table_capabilities(source, source_table)?;
-    if let Some(fp) = opts.fingerprint.as_deref_mut() {
-        fp.set_emits_full_before_image(src_caps.emits_full_before_image);
+    if cfg.read_mode == ReadMode::SnapshotThenCdc
+        && (src_spec.pk_columns.is_empty()
+            || effective_src_spec.pk_columns.is_empty()
+            || cfg.write_mode == WriteMode::Append
+            || opts.transform.as_deref().is_some_and(BatchTransformStage::is_stateful))
+        && cfg.low_fence.is_some()
+        && (high_fence.is_none() || cfg.low_fence != high_fence)
+    {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "live SnapshotThenCdc on '{}' with overlap (low_fence != high_fence) and non-keyed/Append/stateful mode requires exported snapshot",
+            src_spec.id,
+        )));
     }
+    let src_caps = SourceMetadata::table_capabilities(source, source_table)?;
+    if let Some(fp) = opts.fingerprint.as_deref_mut() { fp.set_emits_full_before_image(src_caps.emits_full_before_image); }
     let (sink_spec, evolved) = align_sink_table_schema(src_caps, &effective_src_spec, sink, cfg)?;
     let mut report = SyncRunReport {
-        recovered_pending_commits: recovered,
-        aborted_orphan_2pc: aborted,
-        schema_evolutions: usize::from(evolved),
-        iron_ledger: ckpt.iron_ledger.clone(),
-        ..Default::default()
+        recovered_pending_commits: recovered, aborted_orphan_2pc: aborted,
+        schema_evolutions: usize::from(evolved), iron_ledger: ckpt.iron_ledger.clone(), ..Default::default()
     };
 
     let existing_prog = ckpt.state.table_progress.get(&tbl_key).cloned();
@@ -154,17 +150,15 @@ pub fn run_table_snapshot_sync_with_options<
         };
         (initial_cur, existing_prog.is_none(), 0usize)
     } else if prev_completed && opts.fresh_full_snapshot_if_completed {
-        if let Some(fp) = opts.fingerprint.as_deref_mut() {
-            fp.reset_for_fresh_snapshot()?;
-        }
-        if ckpt.table_numeric_checksums.remove(&tbl_key).is_some() {
-            ckpt_store.save(&ckpt)?;
-        }
+        if let Some(fp) = opts.fingerprint.as_deref_mut() { fp.reset_for_fresh_snapshot()?; }
+        if ckpt.table_numeric_checksums.remove(&tbl_key).is_some() { ckpt_store.save(&ckpt)?; }
         (None, true, 0usize)
     } else if prev_completed {
         return Ok((report, false));
     } else {
-        (existing_prog.as_ref().and_then(|p| p.split_cursor.clone()), existing_prog.is_none(), 0usize)
+        let prior_split = existing_prog.as_ref().and_then(|p| p.split_cursor.clone());
+        let is_first = prior_split.is_none();
+        (prior_split, is_first, 0usize)
     };
     let mut last_non_exhausted_cur = existing_prog.as_ref().and_then(|p| p.committed_cursor.clone());
     let resume_cur = cfg.low_fence.clone().or_else(|| high_fence.clone());
@@ -279,9 +273,7 @@ pub fn run_table_snapshot_sync_with_options<
             split_cursor: Some(next_cur.clone()),
             inflight_splits: vec![split_desc],
             high_fence: high_fence.clone(),
-            committed_cursor: (cfg.read_mode == ReadMode::IncrementalBatch)
-                .then(|| last_non_exhausted_cur.clone())
-                .flatten(),
+            committed_cursor: split_progress_committed_cursor(cfg, &last_non_exhausted_cur),
         };
         let (_, dlqs) = commit_changelog_epoch_with_hooks(
             &cbs, &sink_spec, sink, &mut ckpt, ckpt_store, mode, prog, cfg,
@@ -310,6 +302,14 @@ pub(crate) fn effective_split_write_mode(first_split: bool, cfg: &SyncRunnerConf
     }
 }
 
+fn split_progress_committed_cursor(cfg: &SyncRunnerConfig, inc_cur: &Option<OpaqueCursor>) -> Option<OpaqueCursor> {
+    match cfg.read_mode {
+        ReadMode::IncrementalBatch => inc_cur.clone(),
+        ReadMode::SnapshotThenCdc => cfg.low_fence.clone(),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_parallel_batch<K, C>(
     pending: &mut PendingParallelBatch, sink_spec: &TableSpec, sink: &mut K,
@@ -335,9 +335,7 @@ where
         split_cursor: pending.last_cursor.take(),
         inflight_splits,
         high_fence: high_fence.clone(),
-        committed_cursor: (cfg.read_mode == ReadMode::IncrementalBatch)
-            .then(|| last_non_exhausted_cur.clone())
-            .flatten(),
+        committed_cursor: split_progress_committed_cursor(cfg, last_non_exhausted_cur),
     };
     let (_, dlqs) = commit_changelog_epoch_with_hooks(
         &cbs, sink_spec, sink, ckpt, ckpt_store, mode, prog, cfg, transform, fingerprint,

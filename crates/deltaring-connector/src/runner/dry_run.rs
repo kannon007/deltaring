@@ -167,6 +167,11 @@ pub fn run_job_dry_run(
     opts: &DryRunOptions,
 ) -> Result<DryRunReport, ConnectorError> {
     spec.validate()?;
+    if spec.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
+        return Err(ConnectorError::PreflightRejected(
+            "dry-run is not supported for transform.join_route streaming join jobs".into(),
+        ));
+    }
     let limit = opts.limit.max(1);
     let pipeline_id = spec.resolved_pipeline_id();
     let write_mode = spec.write_mode.parse_write_mode()?;

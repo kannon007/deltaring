@@ -128,11 +128,14 @@ fn reload_table_filter(
         if current.read_mode == JobReadMode::SnapshotThenCdc {
             let target_tbl = current.sink.target_table_for(&tspec.id);
             let ord = driver.allocate_table_ordinal(&target_tbl);
-            let transform = if table_needs_transform(current, transform_target.as_ref(), &tspec.id) {
+            let mut transform = if table_needs_transform(current, transform_target.as_ref(), &tspec.id) {
                 host.build_table_transform(current, tspec, ord)?
             } else { None };
+            let eff_pk_empty = transform.as_deref_mut().map_or(Ok(tspec.pk_columns.is_empty()), |tr| {
+                tr.output_table_spec(tspec).map(|s| s.pk_columns.is_empty())
+            })?;
             let is_stateful_tr = transform.as_deref().is_some_and(BatchTransformStage::is_stateful);
-            if (tspec.pk_columns.is_empty() || write_mode == WriteMode::Append || is_stateful_tr)
+            if (tspec.pk_columns.is_empty() || eff_pk_empty || write_mode == WriteMode::Append || is_stateful_tr)
                 && !caps.supports_exported_snapshot
             {
                 return Err(ConnectorError::PreflightRejected(format!(
@@ -179,9 +182,13 @@ pub(crate) fn start_background_table_backfill(
         CursorFence::ExportedSnapshot { snapshot_id, .. } => Some(snapshot_id.clone()),
         CursorFence::DrainedWatermark { .. } => None,
     };
+    let eff_spec = match transform.as_deref_mut() {
+        Some(tr) => tr.output_table_spec(tspec)?,
+        None => tspec.clone(),
+    };
     let is_stateful_tr = transform.as_deref().is_some_and(BatchTransformStage::is_stateful);
     if exported_sid.is_none()
-        && (tspec.pk_columns.is_empty() || write_mode == WriteMode::Append || is_stateful_tr)
+        && (tspec.pk_columns.is_empty() || eff_spec.pk_columns.is_empty() || write_mode == WriteMode::Append || is_stateful_tr)
     {
         return Err(ConnectorError::PreflightRejected(format!(
             "background backfill of '{}' without exported snapshot requires keyed stateless Upsert",
@@ -213,10 +220,6 @@ pub(crate) fn start_background_table_backfill(
         )?;
         let _ = driver.prepare_table_for_online_recovery_with_caps(tspec.clone(), transform, Some(source_caps))?;
     } else {
-        let eff_spec = match transform.as_deref_mut() {
-            Some(tr) => tr.output_table_spec(tspec)?,
-            None => tspec.clone(),
-        };
         let sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
         driver.register_table_sink_with_transform_and_caps(tspec.clone(), sink, write_mode, transform, source_caps)?;
         if driver.quarantined_table_ids().contains(&tspec.id) { return Ok(()); }

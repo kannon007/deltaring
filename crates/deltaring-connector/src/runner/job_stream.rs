@@ -79,15 +79,24 @@ pub(crate) fn run_streaming_job(
     } else {
         Vec::new()
     };
+    let backfill_tables: &[TableSpec] = if spec.read_mode == JobReadMode::SnapshotThenCdc {
+        &matched
+    } else {
+        &cdc_resume_tables
+    };
     let prior_global_cur = existing_ckpt
         .as_ref()
         .and_then(|c| c.state.global_min_cursor.clone())
         .or_else(|| {
-            cdc_resume_tables
+            backfill_tables
                 .iter()
                 .filter_map(|ts| {
                     let key = spec.sink.target_table_for(&ts.id).canonical_key();
-                    existing_ckpt.as_ref()?.state.table_progress.get(&key)?.committed_cursor.clone()
+                    let prog = existing_ckpt.as_ref()?.state.table_progress.get(&key)?;
+                    if matches!(prog.phase, SyncPhase::Quarantined { .. }) {
+                        return None;
+                    }
+                    prog.committed_cursor.clone()
                 })
                 .reduce(|a, b| {
                     if matches!(b.compare_monotonic(&a), Some(std::cmp::Ordering::Less)) { b } else { a }
@@ -108,11 +117,6 @@ pub(crate) fn run_streaming_job(
     let mut low_fence: Option<OpaqueCursor> = prior_global_cur.clone();
     let (mut backfill_epochs, mut backfill_splits) = (0u64, 0usize);
 
-    let backfill_tables: &[TableSpec] = if spec.read_mode == JobReadMode::SnapshotThenCdc {
-        &matched
-    } else {
-        &cdc_resume_tables
-    };
     if !backfill_tables.is_empty() {
         let out = run_initial_backfill_tables(
             spec,

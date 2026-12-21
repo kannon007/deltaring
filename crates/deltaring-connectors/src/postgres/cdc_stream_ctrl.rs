@@ -22,7 +22,8 @@ use crate::pg_wal::wire::{encode_standby_status_update, StandbyStatusUpdate};
 ///
 /// When an in-flight `Upsert(pk, _)` exceeds `DEFAULT_TOAST_CACHE_MAX_BYTES`, downgrades it to
 /// `Evict(pk)` if `pk` currently resolves to a cached entry so rollback preserves prior state
-/// while commit and subsequent intra-txn lookups never serve stale TOAST bytes.
+/// while commit and subsequent intra-txn lookups never serve stale TOAST bytes. Direct
+/// `Evict(pk)` ops are likewise skipped when `pk` does not resolve to any cached entry.
 pub(super) fn stage_toast(
     entry: &mut PgTrackedTable,
     xid: Option<u64>,
@@ -35,6 +36,12 @@ pub(super) fn stage_toast(
             StagedToastOp::Upsert(pk, _)
                 if entry.staged_toast_bytes.saturating_add(sz) > DEFAULT_TOAST_CACHE_MAX_BYTES =>
             {
+                if entry.resolve_cached(Some(x), &pk).is_none() {
+                    return;
+                }
+                (pk.len(), StagedToastOp::Evict(pk))
+            }
+            StagedToastOp::Evict(pk) => {
                 if entry.resolve_cached(Some(x), &pk).is_none() {
                     return;
                 }

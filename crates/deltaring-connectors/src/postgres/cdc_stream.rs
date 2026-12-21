@@ -2617,4 +2617,256 @@ mod tests {
         drop(stream);
         srv.join().unwrap();
     }
+
+    #[test]
+    fn stage_toast_bulk_deletes_skip_never_cached_keys_and_preserve_cached_evict_semantics() {
+        use crate::pg_wal::pgoutput::OldTuple;
+        use crate::pg_wal::toast_cache::DEFAULT_TOAST_CACHE_MAX_BYTES;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let _s_repl = accept_pg_conn(&listener);
+            let mut s_meta = accept_pg_conn(&listener);
+            drop(listener);
+            loop {
+                let mut hdr = [0u8; 5];
+                if s_meta.read_exact(&mut hdr).is_err() { break; }
+                let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                let mut body = vec![0u8; len.saturating_sub(4)];
+                if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                if hdr[0] != b'Q' { break; }
+                write_pg_frame(&mut s_meta, b'C', b"SELECT 0\0");
+                write_pg_frame(&mut s_meta, b'Z', b"I");
+            }
+        });
+
+        let rel = PgRelation {
+            rel_id: 970, namespace: "public".into(), name: "events".into(), replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "tag".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let spec = TableSpec::new(TableId::new("public", "events"), rel.to_arrow_schema().unwrap(), vec!["id".into()]);
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut stream = PgMultiplexedCdcStream::connect(
+            &cfg, "dr_slot", "dr_pub", false, 1, &[spec], None, Duration::from_millis(20),
+        ).unwrap();
+        let key = ("public".to_string(), "events".to_string());
+        let pad = "P".repeat(4080);
+        let bulk_n: usize = 1_100;
+        assert!(bulk_n * pad.len() > DEFAULT_TOAST_CACHE_MAX_BYTES);
+
+        // Register relation with empty toast_cache.
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 12, commit_ts_us: 100, xid: 1 }, 10, 0).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Relation(rel), 11, 10).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 11, end_lsn: 12, commit_ts_us: 100 }, 12, 11).unwrap();
+        assert_eq!(stream.tables.get(&key).unwrap().toast_cache.used_bytes(), 0);
+
+        // 1) Bulk OldTuple::Key deletes of never-cached keys (> 4 MiB total PK bytes) in streamed Tx10
+        //    must leave staged_toast empty and staged_toast_bytes == 0 so concurrent Tx11 is never starved!
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 10, first_segment: true }, 20, 12).unwrap();
+        for i in 0..bulk_n {
+            let pk_str = format!("k{i:06}_{pad}");
+            let lsn = 21 + i as u64;
+            stream.handle_pgoutput(Some(10), PgOutputMessage::Delete {
+                rel_id: 970,
+                old_tuple: OldTuple::Key(vec![TupleField::Text(pk_str.as_bytes()), TupleField::Null, TupleField::Null]),
+            }, lsn, lsn - 1).unwrap();
+        }
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.staged_toast.is_empty(), "bulk OldTuple::Key deletes of never-cached keys must leave staged_toast empty");
+            assert_eq!(e.staged_toast_bytes, 0, "bulk OldTuple::Key deletes must keep staged_toast_bytes == 0");
+        }
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 2000, 1999).unwrap();
+
+        let body_h = "H".repeat(4096);
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 11, first_segment: true }, 2001, 2000).unwrap();
+        stream.handle_pgoutput(Some(11), PgOutputMessage::Insert {
+            rel_id: 970, tuple: vec![TupleField::Text(b"hot_1"), TupleField::Text(body_h.as_bytes()), TupleField::Text(b"v1")],
+        }, 2002, 2001).unwrap();
+        stream.handle_pgoutput(Some(11), PgOutputMessage::Update {
+            rel_id: 970, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"hot_1"), TupleField::UnchangedToast, TupleField::Text(b"v2")],
+        }, 2003, 2002).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 2004, 2003).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 11, commit_lsn: 2005, end_lsn: 2006, commit_ts_us: 200 }, 2006, 2004).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 10, commit_lsn: 2007, end_lsn: 2008, commit_ts_us: 200 }, 2008, 2006).unwrap();
+        let tx11_bodies: Vec<String> = stream.queued.iter().filter_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => {
+                let bodies = batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+                let tags = batch.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap();
+                Some((0..batch.batch.num_rows()).filter(|&r| tags.value(r) == "v2").map(|r| bodies.value(r).to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(tx11_bodies, vec![body_h.clone()]);
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.toast_cache.used_bytes() >= body_h.len());
+            assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0);
+        }
+
+        // 2) Bulk OldTuple::Full deletes of never-cached keys while toast_cache is non-empty (hot_1 cached)
+        //    must also leave staged_toast empty and staged_toast_bytes == 0 so concurrent Tx21 is never starved!
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 20, first_segment: true }, 3000, 2008).unwrap();
+        for i in 0..bulk_n {
+            let pk_str = format!("f{i:06}_{pad}");
+            let lsn = 3001 + i as u64;
+            stream.handle_pgoutput(Some(20), PgOutputMessage::Delete {
+                rel_id: 970,
+                old_tuple: OldTuple::Full(vec![TupleField::Text(pk_str.as_bytes()), TupleField::Text(b"s"), TupleField::Text(b"t")]),
+            }, lsn, lsn - 1).unwrap();
+        }
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.staged_toast.is_empty(), "bulk OldTuple::Full deletes of never-cached keys must leave staged_toast empty");
+            assert_eq!(e.staged_toast_bytes, 0, "bulk OldTuple::Full deletes must keep staged_toast_bytes == 0");
+        }
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 5000, 4999).unwrap();
+
+        let body_k = "K".repeat(4096);
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 21, first_segment: true }, 5001, 5000).unwrap();
+        stream.handle_pgoutput(Some(21), PgOutputMessage::Insert {
+            rel_id: 970, tuple: vec![TupleField::Text(b"hot_2"), TupleField::Text(body_k.as_bytes()), TupleField::Text(b"k1")],
+        }, 5002, 5001).unwrap();
+        stream.handle_pgoutput(Some(21), PgOutputMessage::Update {
+            rel_id: 970, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"hot_2"), TupleField::UnchangedToast, TupleField::Text(b"k2")],
+        }, 5003, 5002).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 5004, 5003).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 21, commit_lsn: 5005, end_lsn: 5006, commit_ts_us: 300 }, 5006, 5004).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 20, commit_lsn: 5007, end_lsn: 5008, commit_ts_us: 300 }, 5008, 5006).unwrap();
+        let tx21_bodies: Vec<String> = stream.queued.iter().filter_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => {
+                let bodies = batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+                let tags = batch.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap();
+                Some((0..batch.batch.num_rows()).filter(|&r| tags.value(r) == "k2").map(|r| bodies.value(r).to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(tx21_bodies, vec![body_k.clone()]);
+
+        // 3) Cached key delete (OldTuple::Key) stages Evict, blocks intra-txn UnchangedToast, and full Abort restores hot_1!
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 30, first_segment: true }, 6000, 5008).unwrap();
+        stream.handle_pgoutput(Some(30), PgOutputMessage::Delete {
+            rel_id: 970, old_tuple: OldTuple::Key(vec![TupleField::Text(b"hot_1"), TupleField::Null, TupleField::Null]),
+        }, 6001, 6000).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.staged_toast.contains_key(&30) && e.staged_toast_bytes > 0, "cached key delete must stage Evict");
+        }
+        let intra_err = stream.handle_pgoutput(Some(30), PgOutputMessage::Update {
+            rel_id: 970, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"hot_1"), TupleField::UnchangedToast, TupleField::Text(b"intra")],
+        }, 6002, 6001).unwrap_err();
+        assert!(intra_err.to_string().contains("unchanged TOAST ('u') for events.body"), "got: {intra_err}");
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 6003, 6002).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamAbort { xid: 30, subxid: 30 }, 6004, 6003).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0);
+        }
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 6012, commit_ts_us: 400, xid: 31 }, 6010, 6004).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
+            rel_id: 970, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"hot_1"), TupleField::UnchangedToast, TupleField::Text(b"after_full_abort")],
+        }, 6011, 6010).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 6011, end_lsn: 6012, commit_ts_us: 400 }, 6012, 6011).unwrap();
+        stream.cross_txn.flush_committed(&mut stream.queued).unwrap();
+        let after_full_abort: Vec<String> = stream.queued.iter().filter_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => {
+                let bodies = batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+                let tags = batch.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap();
+                Some((0..batch.batch.num_rows()).filter(|&r| tags.value(r) == "after_full_abort").map(|r| bodies.value(r).to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(after_full_abort, vec![body_h.clone()]);
+
+        // 4) Cached key delete (OldTuple::Full) in savepoint subxid=400 + StreamAbort subabort restores hot_1!
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 40, first_segment: true }, 7000, 6012).unwrap();
+        stream.handle_pgoutput(Some(400), PgOutputMessage::Delete {
+            rel_id: 970,
+            old_tuple: OldTuple::Full(vec![TupleField::Text(b"hot_1"), TupleField::Text(body_h.as_bytes()), TupleField::Text(b"after_full_abort")]),
+        }, 7001, 7000).unwrap();
+        assert!(stream.tables.get(&key).unwrap().staged_toast_bytes > 0);
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 7002, 7001).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamAbort { xid: 40, subxid: 400 }, 7003, 7002).unwrap();
+        assert_eq!(stream.tables.get(&key).unwrap().staged_toast_bytes, 0);
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 40, first_segment: false }, 7004, 7003).unwrap();
+        stream.handle_pgoutput(Some(40), PgOutputMessage::Update {
+            rel_id: 970, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"hot_1"), TupleField::UnchangedToast, TupleField::Text(b"after_subabort")],
+        }, 7005, 7004).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 7006, 7005).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 40, commit_lsn: 7007, end_lsn: 7008, commit_ts_us: 500 }, 7008, 7006).unwrap();
+        let after_subabort: Vec<String> = stream.queued.iter().filter_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => {
+                let bodies = batch.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+                let tags = batch.batch.payload.column(2).as_any().downcast_ref::<StringViewArray>().unwrap();
+                Some((0..batch.batch.num_rows()).filter(|&r| tags.value(r) == "after_subabort").map(|r| bodies.value(r).to_string()).collect::<Vec<_>>())
+            }
+            _ => None,
+        }).flatten().collect();
+        assert_eq!(after_subabort, vec![body_h]);
+
+        // 5) Committed deletes (OldTuple::Key for hot_1, OldTuple::Full for hot_2) evict both from toast_cache!
+        stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 8004, commit_ts_us: 600, xid: 50 }, 8000, 7008).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Delete {
+            rel_id: 970, old_tuple: OldTuple::Key(vec![TupleField::Text(b"hot_1"), TupleField::Null, TupleField::Null]),
+        }, 8001, 8000).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::Delete {
+            rel_id: 970,
+            old_tuple: OldTuple::Full(vec![TupleField::Text(b"hot_2"), TupleField::Text(body_k.as_bytes()), TupleField::Text(b"k2")]),
+        }, 8002, 8001).unwrap();
+        assert!(stream.tables.get(&key).unwrap().staged_toast_bytes > 0);
+        stream.handle_pgoutput(None, PgOutputMessage::Commit { flags: 0, commit_lsn: 8003, end_lsn: 8004, commit_ts_us: 600 }, 8004, 8002).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0);
+            assert_eq!(e.toast_cache.used_bytes(), 0, "committed deletes of cached keys must evict toast_cache");
+        }
+        for (xid, pk, lsn) in [(51u32, b"hot_1".as_slice(), 8010u64), (52u32, b"hot_2".as_slice(), 8020u64)] {
+            stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: lsn + 2, commit_ts_us: 700, xid }, lsn, lsn - 1).unwrap();
+            let err = stream.handle_pgoutput(None, PgOutputMessage::Update {
+                rel_id: 970, old_tuple: None,
+                new_tuple: vec![TupleField::Text(pk), TupleField::UnchangedToast, TupleField::Text(b"post_evict")],
+            }, lsn + 1, lsn).unwrap_err();
+            assert!(err.to_string().contains("unchanged TOAST ('u') for events.body"), "got: {err}");
+        }
+
+        // 6) Intra-txn Insert followed by Delete of the same key stages Evict (resolving staged Upsert)
+        //    so intra-txn UnchangedToast fails and Commit leaves toast_cache empty.
+        let body_i = "I".repeat(4096);
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 60, first_segment: true }, 9000, 8021).unwrap();
+        stream.handle_pgoutput(Some(60), PgOutputMessage::Insert {
+            rel_id: 970, tuple: vec![TupleField::Text(b"intra_1"), TupleField::Text(body_i.as_bytes()), TupleField::Text(b"i1")],
+        }, 9001, 9000).unwrap();
+        stream.handle_pgoutput(Some(60), PgOutputMessage::Delete {
+            rel_id: 970, old_tuple: OldTuple::Key(vec![TupleField::Text(b"intra_1"), TupleField::Null, TupleField::Null]),
+        }, 9002, 9001).unwrap();
+        let err = stream.handle_pgoutput(Some(60), PgOutputMessage::Update {
+            rel_id: 970, old_tuple: None,
+            new_tuple: vec![TupleField::Text(b"intra_1"), TupleField::UnchangedToast, TupleField::Text(b"i2")],
+        }, 9003, 9002).unwrap_err();
+        assert!(err.to_string().contains("unchanged TOAST ('u') for events.body"), "got: {err}");
+        stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 9004, 9003).unwrap();
+        stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 60, commit_lsn: 9005, end_lsn: 9006, commit_ts_us: 800 }, 9006, 9004).unwrap();
+        {
+            let e = stream.tables.get(&key).unwrap();
+            assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0);
+            assert_eq!(e.toast_cache.used_bytes(), 0, "intra-txn insert+delete must commit cleanly to empty toast_cache");
+        }
+
+        drop(stream);
+        srv.join().unwrap();
+    }
 }

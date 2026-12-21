@@ -39,7 +39,8 @@ struct BackfillCtx<'a> {
     transform_target: Option<&'a TableId>,
     init_fp_fjall: Option<Arc<dyn StateStore>>,
     exported_sid: Option<String>,
-    eff_low_fence: OpaqueCursor,
+    fence_cur: OpaqueCursor,
+    prior_global_cur: Option<&'a OpaqueCursor>,
     write_mode: &'a WriteMode,
     pipeline_id: u32,
 }
@@ -53,6 +54,7 @@ struct PreparedTable {
     fp_session: Option<TableFingerprintSession>,
     parallel_workers: Vec<Box<dyn ManagedBatchSource>>,
     cfg: SyncRunnerConfig,
+    snap_hf: Option<OpaqueCursor>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,10 +84,10 @@ pub(crate) fn run_initial_backfill_tables(
         CursorFence::DrainedWatermark { .. } => None,
     };
     let fence_cur = fence.cursor().clone();
-    let low_fence = prior_global_cur.cloned().or_else(|| Some(fence_cur.clone()));
-    let eff_low_fence = low_fence.clone().unwrap_or(fence_cur);
+    let global_low_fence = prior_global_cur.cloned().unwrap_or_else(|| fence_cur.clone());
+    let low_fence = Some(global_low_fence.clone());
     if !missing_hf_keys.is_empty() {
-        record_post_fence(cdc, ckpt_store, None, &eff_low_fence, &missing_hf_keys)?;
+        record_post_fence(cdc, ckpt_store, None, &global_low_fence, &missing_hf_keys)?;
         if pending.is_empty() {
             return Ok(InitialBackfillOutcome { low_fence, backfill_epochs: 0, backfill_splits: 0, interrupted: false });
         }
@@ -106,7 +108,9 @@ pub(crate) fn run_initial_backfill_tables(
         if spec.reconcile.track_fingerprints && spec.reconcile.key_tracked_fingerprints {
             Some(Arc::new(FjallStateStore::open(spec.state.checkpoint_dir.join("fjall"), spec.limits.fjall_cache_bytes as u64)?))
         } else { None };
-    let ctx = BackfillCtx { spec, transform_target, init_fp_fjall, exported_sid, eff_low_fence, write_mode, pipeline_id };
+    let ctx = BackfillCtx {
+        spec, transform_target, init_fp_fjall, exported_sid, fence_cur, prior_global_cur, write_mode, pipeline_id,
+    };
 
     let table_conc = spec.limits.resolved_table_parallelism().min(pending.len()).min(MAX_CONCURRENT_BACKFILL_TABLES);
     let (mut backfill_epochs, mut backfill_splits) = (0u64, 0usize);
@@ -140,7 +144,7 @@ pub(crate) fn run_initial_backfill_tables(
                 let (ep, sp, inter, completed, batch_err) = run_parallel_batch(&ctx, batch_items, ckpt_store, signals, limiter);
                 backfill_epochs += ep; backfill_splits += sp;
                 if let Some(c) = ckpt_store.load()? { status.iron_ledger = c.iron_ledger; }
-                record_post_fence(cdc, ckpt_store, ctx.exported_sid.as_deref(), &ctx.eff_low_fence, &completed)?;
+                record_post_fence(cdc, ckpt_store, ctx.exported_sid.as_deref(), &ctx.fence_cur, &completed)?;
                 if let Some(err) = batch_err { return Err(err); }
                 if inter { return stop_outcome(spec, status, shared_status, low_fence, backfill_epochs, backfill_splits); }
                 publish_status(&spec.state.checkpoint_dir, status, shared_status)?;
@@ -155,15 +159,14 @@ pub(crate) fn run_initial_backfill_tables(
             continue;
         };
         let stop_arc = signals.shutdown_flag();
-        let snap_hf = ctx.exported_sid.as_ref().map(|_| ctx.eff_low_fence.clone());
         let (rep, inter) = run_table_snapshot_sync_with_options(
-            batch_src, &res.tspec.id, &mut *res.sink, ckpt_store, snap_hf, &res.cfg,
+            batch_src, &res.tspec.id, &mut *res.sink, ckpt_store, res.snap_hf, &res.cfg,
             build_snapshot_opts(spec, res.transform.as_deref_mut(), res.fp_session.as_mut(), &stop_arc, res.parallel_workers, limiter),
         )?;
         backfill_epochs += rep.epochs_committed; backfill_splits += rep.splits_committed;
         status.iron_ledger = rep.iron_ledger;
         if inter { return stop_outcome(spec, status, shared_status, low_fence, backfill_epochs, backfill_splits); }
-        record_post_fence(cdc, ckpt_store, ctx.exported_sid.as_deref(), &ctx.eff_low_fence, &[res.tbl_key])?;
+        record_post_fence(cdc, ckpt_store, ctx.exported_sid.as_deref(), &ctx.fence_cur, &[res.tbl_key])?;
         idx += 1;
     }
 
@@ -226,23 +229,58 @@ fn prepare_table(
             }
         }
     }
-    if ctx.exported_sid.is_none()
-        && (tspec.pk_columns.is_empty()
-            || *ctx.write_mode == WriteMode::Append
-            || transform.as_deref().is_some_and(BatchTransformStage::is_stateful))
-    {
-        return Err(ConnectorError::PreflightRejected(format!(
-            "live SnapshotThenCdc on '{}' without exported snapshot requires keyed stateless Upsert",
-            tspec.id.qualified_name()
-        )));
-    }
     let eff_spec = match transform.as_deref_mut() {
         Some(tr) => tr.output_table_spec(tspec)?,
         None => tspec.clone(),
     };
+    let existing_ckpt = ckpt_store.load()?;
+    let existing_prog = existing_ckpt.as_ref().and_then(|c| c.state.table_progress.get(&tbl_key));
+    let inflight_fence = existing_ckpt.as_ref().and_then(|c| c.inflight_fence_for(&target_tbl));
+    let has_prior_split = existing_prog.is_some_and(|p| p.split_cursor.is_some())
+        || inflight_fence.is_some_and(|f| f.split_cursor.is_some());
+    let prior_table_cur = existing_prog
+        .and_then(|p| p.committed_cursor.clone())
+        .or_else(|| inflight_fence.and_then(|f| f.upper_cursor.clone()))
+        .or_else(|| ctx.prior_global_cur.cloned());
+    if has_prior_split && prior_table_cur.is_none() {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "cannot resume split backfill on '{}' without a persisted low_fence cursor; run recover-table",
+            tspec.id.qualified_name()
+        )));
+    }
+    let two_snapshot_overlap = ctx.exported_sid.is_some()
+        && has_prior_split
+        && prior_table_cur.as_ref() != Some(&ctx.fence_cur);
+    if (ctx.exported_sid.is_none() || two_snapshot_overlap)
+        && (tspec.pk_columns.is_empty()
+            || eff_spec.pk_columns.is_empty()
+            || *ctx.write_mode == WriteMode::Append
+            || transform.as_deref().is_some_and(BatchTransformStage::is_stateful))
+    {
+        let mode_desc = if two_snapshot_overlap {
+            "resuming split backfill across two exported snapshots"
+        } else {
+            "live SnapshotThenCdc without exported snapshot"
+        };
+        return Err(ConnectorError::PreflightRejected(format!(
+            "{mode_desc} on '{}' requires keyed stateless Upsert",
+            tspec.id.qualified_name()
+        )));
+    }
+    let (table_low_fence, snap_hf) = if ctx.exported_sid.is_some() {
+        if two_snapshot_overlap {
+            (prior_table_cur.unwrap_or_else(|| ctx.fence_cur.clone()), Some(ctx.fence_cur.clone()))
+        } else {
+            (ctx.fence_cur.clone(), Some(ctx.fence_cur.clone()))
+        }
+    } else if has_prior_split {
+        (prior_table_cur.unwrap_or_else(|| ctx.fence_cur.clone()), None)
+    } else {
+        (ctx.fence_cur.clone(), None)
+    };
     let sink = host.open_table_sink(&ctx.spec.sink, &target_tbl, &eff_spec.pk_columns, ctx.pipeline_id)?;
     let fp_session = if ctx.spec.reconcile.track_fingerprints {
-        let cur_ep = ckpt_store.load()?.and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
+        let cur_ep = existing_ckpt.and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
         let fp = TableFingerprintSession::open_or_init(
             &ctx.spec.state.checkpoint_dir, ord, cur_ep, &eff_spec, ctx.spec.reconcile.vnode_buckets,
             ctx.init_fp_fjall.clone(), ctx.spec.reconcile.checksum_columns.clone(),
@@ -267,9 +305,11 @@ fn prepare_table(
         pipeline_id: ctx.pipeline_id, table_ord: ord, read_mode: ReadMode::SnapshotThenCdc,
         write_mode: ctx.write_mode.clone(), split_target_rows: ctx.spec.limits.split_target_rows,
         drop_policy: ctx.spec.sink.drop_policy(), require_exact_once: ctx.spec.sink.require_exact_once(),
-        low_fence: Some(ctx.eff_low_fence.clone()), fault_hook: SyncFaultHook::None, source_table_id: None,
+        low_fence: Some(table_low_fence), fault_hook: SyncFaultHook::None, source_table_id: None,
     };
-    Ok(Some(PreparedTable { tspec: tspec.clone(), target_tbl, tbl_key, sink, transform, fp_session, parallel_workers, cfg }))
+    Ok(Some(PreparedTable {
+        tspec: tspec.clone(), target_tbl, tbl_key, sink, transform, fp_session, parallel_workers, cfg, snap_hf,
+    }))
 }
 
 fn run_parallel_batch(
@@ -282,15 +322,14 @@ fn run_parallel_batch(
     };
     let shared = Mutex::new(SharedCheckpointState { store: ckpt_store, latest });
     let stop_arc = signals.shutdown_flag();
-    let snap_hf = ctx.exported_sid.as_ref().map(|_| ctx.eff_low_fence.clone());
 
     let results: Vec<Result<(String, SyncRunReport, bool), ConnectorError>> = thread::scope(|scope| {
         let handles: Vec<_> = batch_items.into_iter().map(|(mut tbl_src, mut res)| {
-            let (shared_ref, stop_ref, lim, hf) = (&shared, &stop_arc, Arc::clone(limiter), snap_hf.clone());
+            let (shared_ref, stop_ref, lim) = (&shared, &stop_arc, Arc::clone(limiter));
             scope.spawn(move || {
                 let mut scoped = TableScopedMutexCheckpointStore::new(shared_ref, res.target_tbl);
                 let (rep, inter) = run_table_snapshot_sync_with_options(
-                    &mut *tbl_src, &res.tspec.id, &mut *res.sink, &mut scoped, hf, &res.cfg,
+                    &mut *tbl_src, &res.tspec.id, &mut *res.sink, &mut scoped, res.snap_hf, &res.cfg,
                     build_snapshot_opts(ctx.spec, res.transform.as_deref_mut(), res.fp_session.as_mut(), stop_ref, res.parallel_workers, &lim),
                 )?;
                 Ok((res.tbl_key, rep, inter))
@@ -329,7 +368,7 @@ fn table_missing_post_fence(ckpt: Option<&PersistedSyncCheckpoint>, tbl_key: &st
 
 fn record_post_fence(
     cdc: &mut dyn MultiplexedCdcStream, ckpt_store: &mut FsSyncCheckpointStore,
-    exported_sid: Option<&str>, eff_low_fence: &OpaqueCursor, completed_keys: &[String],
+    exported_sid: Option<&str>, fallback_low_fence: &OpaqueCursor, completed_keys: &[String],
 ) -> Result<(), ConnectorError> {
     if exported_sid.is_some() || completed_keys.is_empty() { return Ok(()); }
     let post_f = cdc.fence_cursor()?;
@@ -337,7 +376,8 @@ fn record_post_fence(
     if let Some(mut c) = ckpt_store.load()? {
         for key in completed_keys {
             if let Some(p) = c.state.table_progress.get_mut(key) {
-                if hf != *eff_low_fence {
+                let table_lf = p.committed_cursor.as_ref().unwrap_or(fallback_low_fence);
+                if hf != *table_lf {
                     p.high_fence = Some(hf.clone());
                     p.phase = SyncPhase::CatchingUpToFence;
                 } else {

@@ -805,7 +805,7 @@ impl JobConnectorHost for PanicIfCalledHost {
 fn r3_p1_6_offline_recover_rejects_join_route_upfront() {
     let dir = ScopedTempDir::new("r3_p1_6_recover_join");
     let yaml = format!(
-        "version: 1\nname: r3_join_recover\nread_mode: snapshot_then_cdc\nwrite_mode: upsert\n\
+        "version: 1\nname: r3_join_recover\nread_mode: cdc_only\nwrite_mode: upsert\n\
          source:\n  kind: postgres\n  host: 127.0.0.1\n  database: db\n  user: u\n  slot_name: dr_slot\n  publication: dr_pub\n\
          sink:\n  kind: files\n  format: parquet\n  path: \"{}\"\n\
          transform:\n  sql: \"SELECT l.id, r.val FROM customers l JOIN orders r ON l.id = r.id\"\n  join_route:\n    tables: [\"public.customers\", \"public.orders\"]\n    target_table: public.joined_out\n\

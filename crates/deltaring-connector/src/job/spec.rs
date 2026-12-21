@@ -292,15 +292,9 @@ impl JobSpec {
     }
 
     pub fn validate(&self) -> Result<(), ConnectorError> {
-        if self.version != 1 {
-            return Err(ConnectorError::InvalidInput(format!("unsupported job version {} (expected 1)", self.version)));
-        }
-        if self.name.trim().is_empty() {
-            return Err(ConnectorError::InvalidInput("job 'name' must be non-empty".into()));
-        }
-        if let Some(0) = self.pipeline_id {
-            return Err(ConnectorError::InvalidInput("job 'pipeline_id' must be >= 1".into()));
-        }
+        if self.version != 1 { return Err(ConnectorError::InvalidInput(format!("unsupported job version {} (expected 1)", self.version))); }
+        if self.name.trim().is_empty() { return Err(ConnectorError::InvalidInput("job 'name' must be non-empty".into())); }
+        if let Some(0) = self.pipeline_id { return Err(ConnectorError::InvalidInput("job 'pipeline_id' must be >= 1".into())); }
         let _ = self.write_mode.parse_write_mode()?;
         if self.limits.split_target_rows == 0 || self.limits.max_events_per_round == 0 || self.limits.max_txn_mem_bytes == 0 || self.limits.max_backfill_spill_bytes == Some(0) {
             return Err(ConnectorError::InvalidInput("limits values must be > 0".into()));
@@ -348,8 +342,7 @@ impl JobSpec {
         }
         validate_m2_source(&self.source, self.read_mode.is_streaming())?;
         validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming())?;
-        validate_m4_source(&self.source, self.read_mode.is_streaming())?;
-        validate_m5_source(&self.source, self.read_mode)?;
+        validate_m4_source(&self.source, self.read_mode.is_streaming())?; validate_m5_source(&self.source, self.read_mode)?;
         match &self.sink {
             SinkConfig::Postgres { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.postgres", true)?,
             SinkConfig::Mysql { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.mysql", true)?,
@@ -366,12 +359,16 @@ impl JobSpec {
             }
             _ => {}
         }
-        validate_m2_sink(&self.sink)?;
-        validate_m3_sink(&self.sink)?;
-        validate_m4_sink(&self.sink)?;
-        validate_m5_sink(&self.sink)?;
+        validate_m2_sink(&self.sink)?; validate_m3_sink(&self.sink)?;
+        validate_m4_sink(&self.sink)?; validate_m5_sink(&self.sink)?;
         if let Some(ref tr) = self.transform {
             crate::job::config_m2::validate_transform_m2(tr)?;
+            if tr.join_route.is_some() && self.read_mode != JobReadMode::CdcOnly {
+                return Err(ConnectorError::PreflightRejected(format!(
+                    "transform.join_route is only supported with read_mode: cdc_only (got {})",
+                    self.read_mode.as_str()
+                )));
+            }
         }
         Ok(())
     }

@@ -11,6 +11,7 @@ mod pk_dedup_ttl;
 mod project_filter;
 pub(crate) mod row_codec;
 pub(crate) mod row_restore;
+mod row_restore_dict;
 mod scd_type2;
 mod stream_join;
 mod stream_join_cache;

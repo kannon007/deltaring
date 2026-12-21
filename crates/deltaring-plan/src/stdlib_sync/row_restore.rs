@@ -4,19 +4,15 @@
 
 use std::sync::Arc;
 
-use arrow_array::types::{
-    ArrowDictionaryKeyType, Int16Type, Int32Type, Int64Type, Int8Type, UInt16Type, UInt32Type,
-    UInt64Type, UInt8Type,
-};
 use arrow_array::{
-    new_null_array, Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray,
-    GenericListViewArray, MapArray, OffsetSizeTrait, PrimitiveArray, StructArray,
+    new_null_array, Array, ArrayRef, FixedSizeListArray, GenericListArray, GenericListViewArray,
+    MapArray, OffsetSizeTrait, StructArray,
 };
-use arrow_buffer::ArrowNativeType;
 use arrow_cast::cast;
 use arrow_schema::{ArrowError, DataType, Field, Fields};
-use arrow_select::concat::concat;
 use deltaring_core::CoreError;
+
+use super::row_restore_dict::{restore_dictionary, restore_run_end_encoded, unpack_encoded};
 
 /// Relaxes `nullable = false` on nested `Dictionary` child fields for `arrow-row` / `arrow-cast`
 /// intermediate containers before key-level nulls are rewritten into dictionary value-null slots.
@@ -24,6 +20,9 @@ pub(crate) fn relax_dict_nullability(dt: &DataType) -> DataType {
     match dt {
         DataType::Dictionary(k, v) => {
             DataType::Dictionary(k.clone(), Box::new(relax_dict_nullability(v)))
+        }
+        DataType::RunEndEncoded(r, v) => {
+            DataType::RunEndEncoded(Arc::clone(r), Arc::new(relax_field(v)))
         }
         DataType::Struct(fs) => {
             DataType::Struct(fs.iter().map(|f| Arc::new(relax_field(f))).collect())
@@ -41,29 +40,18 @@ pub(crate) fn relax_dict_nullability(dt: &DataType) -> DataType {
 /// Restores a column decoded by `arrow-row` (or aligned across schema versions) to exact
 /// `target_field` type and nullability, rewriting key-level nulls on non-nullable `Dictionary`
 /// columns (including recursively inside `Struct`/`List`/`Map`) into dictionary value-null slots.
+///
+/// Never passes an unvalidated target `Struct` schema to `arrow_cast::cast`, preventing silent
+/// positional cross-field aliasing during schema evolution.
 pub(crate) fn restore_decoded_column(
     col: ArrayRef,
     target_field: &Field,
 ) -> Result<ArrayRef, CoreError> {
     let target_dt = target_field.data_type();
     match target_dt {
-        DataType::Dictionary(k_dt, v_dt) => {
-            let nested_dict = contains_dict(v_dt);
-            let cast_dt = if nested_dict {
-                DataType::Dictionary(k_dt.clone(), Box::new(relax_dict_nullability(v_dt)))
-            } else {
-                target_dt.clone()
-            };
-            let dict_col = if col.data_type() == &cast_dt {
-                col
-            } else {
-                cast(&col, &cast_dt)?
-            };
-            if nested_dict || (!target_field.is_nullable() && dict_col.null_count() > 0) {
-                restore_dictionary_array(&dict_col, k_dt, v_dt, !target_field.is_nullable())
-            } else {
-                Ok(dict_col)
-            }
+        DataType::Dictionary(k_dt, v_dt) => restore_dictionary(col, target_field, k_dt, v_dt),
+        DataType::RunEndEncoded(idx_field, val_field) => {
+            restore_run_end_encoded(col, target_dt, idx_field, val_field)
         }
         DataType::Struct(target_fields) => restore_struct(col, target_dt, target_fields, false),
         DataType::List(item) => restore_generic_list::<i32>(col, target_dt, item),
@@ -82,9 +70,10 @@ pub(crate) fn restore_decoded_column(
     }
 }
 
-fn contains_dict(dt: &DataType) -> bool {
+pub(super) fn contains_dict(dt: &DataType) -> bool {
     match dt {
         DataType::Dictionary(_, _) => true,
+        DataType::RunEndEncoded(_, f) => contains_dict(f.data_type()),
         DataType::Struct(fs) => fs.iter().any(|f| contains_dict(f.data_type())),
         DataType::List(f)
         | DataType::LargeList(f)
@@ -102,6 +91,23 @@ fn relax_field(field: &Field) -> Field {
     field.clone().with_data_type(dt).with_nullable(nullable)
 }
 
+fn list_source_item_field(dt: &DataType, allow_nullable: bool) -> Arc<Field> {
+    match dt {
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f) => {
+            if allow_nullable && !f.is_nullable() {
+                Arc::new(f.as_ref().clone().with_nullable(true))
+            } else {
+                Arc::clone(f)
+            }
+        }
+        other => Arc::new(Field::new("item", other.clone(), true)),
+    }
+}
+
 fn restore_struct(
     col: ArrayRef,
     target_dt: &DataType,
@@ -111,15 +117,26 @@ fn restore_struct(
     if col.data_type() == target_dt && !contains_dict(target_dt) {
         return Ok(col);
     }
-    let src = if col.as_any().is::<StructArray>() {
-        col
+    let col = unpack_encoded(col)?;
+    let src = if matches!(col.data_type(), DataType::Null) {
+        let nulled = new_null_array(target_dt, col.len());
+        if !contains_dict(target_dt) {
+            return Ok(nulled);
+        }
+        nulled
     } else {
-        cast(&col, &relax_dict_nullability(target_dt))?
+        col
     };
-    let s = src
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .ok_or_else(|| type_err("expected StructArray after cast"))?;
+    if src.data_type() == target_dt && !contains_dict(target_dt) {
+        return Ok(src);
+    }
+    let s = src.as_any().downcast_ref::<StructArray>().ok_or_else(|| {
+        CoreError::Arrow(ArrowError::CastError(format!(
+            "cannot restore {:?} column into Struct target {:?}",
+            src.data_type(),
+            target_dt
+        )))
+    })?;
     if target_fields.is_empty() {
         return Ok(Arc::new(StructArray::new_empty_fields(
             s.len(),
@@ -180,10 +197,20 @@ fn restore_generic_list<O: OffsetSizeTrait>(
     if col.data_type() == target_dt && !contains_dict(target_dt) {
         return Ok(col);
     }
+    let col = unpack_encoded(col)?;
+    if matches!(col.data_type(), DataType::Null) {
+        return Ok(new_null_array(target_dt, col.len()));
+    }
     let src = if col.as_any().is::<GenericListArray<O>>() {
         col
     } else {
-        cast(&col, &relax_dict_nullability(target_dt))?
+        let src_item = list_source_item_field(col.data_type(), false);
+        let container_dt = if O::IS_LARGE {
+            DataType::LargeList(src_item)
+        } else {
+            DataType::List(src_item)
+        };
+        cast(&col, &container_dt)?
     };
     let list = src
         .as_any()
@@ -207,9 +234,21 @@ fn restore_fixed_list(
     if col.data_type() == target_dt && !contains_dict(target_dt) {
         return Ok(col);
     }
-    let src = match col.data_type() {
-        DataType::FixedSizeList(_, n) if *n == size => col,
-        _ => cast(&col, &relax_dict_nullability(target_dt))?,
+    let col = unpack_encoded(col)?;
+    let src = if matches!(col.data_type(), DataType::Null) {
+        let nulled = new_null_array(target_dt, col.len());
+        if !contains_dict(target_dt) || col.is_empty() || size == 0 {
+            return Ok(nulled);
+        }
+        nulled
+    } else {
+        match col.data_type() {
+            DataType::FixedSizeList(_, n) if *n == size => col,
+            _ => {
+                let src_item = list_source_item_field(col.data_type(), true);
+                cast(&col, &DataType::FixedSizeList(src_item, size))?
+            }
+        }
     };
     let list = src
         .as_any()
@@ -233,10 +272,20 @@ fn restore_generic_list_view<O: OffsetSizeTrait>(
     if col.data_type() == target_dt && !contains_dict(target_dt) {
         return Ok(col);
     }
+    let col = unpack_encoded(col)?;
+    if matches!(col.data_type(), DataType::Null) {
+        return Ok(new_null_array(target_dt, col.len()));
+    }
     let src = if col.as_any().is::<GenericListViewArray<O>>() {
         col
     } else {
-        cast(&col, &relax_dict_nullability(target_dt))?
+        let src_item = list_source_item_field(col.data_type(), false);
+        let container_dt = if O::IS_LARGE {
+            DataType::LargeListView(src_item)
+        } else {
+            DataType::ListView(src_item)
+        };
+        cast(&col, &container_dt)?
     };
     let list = src
         .as_any()
@@ -261,15 +310,20 @@ fn restore_map(
     if col.data_type() == target_dt && !contains_dict(target_dt) {
         return Ok(col);
     }
-    let src = if matches!(col.data_type(), DataType::Map(_, _)) {
-        col
-    } else {
-        cast(&col, &relax_dict_nullability(target_dt))?
-    };
-    let m = src
-        .as_any()
-        .downcast_ref::<MapArray>()
-        .ok_or_else(|| type_err("expected MapArray after cast"))?;
+    let col = unpack_encoded(col)?;
+    if matches!(col.data_type(), DataType::Null) {
+        return Ok(new_null_array(target_dt, col.len()));
+    }
+    if col.data_type() == target_dt && !contains_dict(target_dt) {
+        return Ok(col);
+    }
+    let m = col.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
+        CoreError::Arrow(ArrowError::CastError(format!(
+            "cannot restore {:?} column into Map target {:?}",
+            col.data_type(),
+            target_dt
+        )))
+    })?;
     let restored_entries = match entries_field.data_type() {
         DataType::Struct(entry_fields) => restore_struct(
             Arc::new(m.entries().clone()),
@@ -293,74 +347,7 @@ fn restore_map(
     )?))
 }
 
-fn restore_dictionary_array(
-    col: &ArrayRef,
-    k_dt: &DataType,
-    v_dt: &DataType,
-    move_nulls_to_values: bool,
-) -> Result<ArrayRef, CoreError> {
-    match k_dt {
-        DataType::Int8 => restore_typed_dict::<Int8Type>(col, v_dt, move_nulls_to_values),
-        DataType::Int16 => restore_typed_dict::<Int16Type>(col, v_dt, move_nulls_to_values),
-        DataType::Int32 => restore_typed_dict::<Int32Type>(col, v_dt, move_nulls_to_values),
-        DataType::Int64 => restore_typed_dict::<Int64Type>(col, v_dt, move_nulls_to_values),
-        DataType::UInt8 => restore_typed_dict::<UInt8Type>(col, v_dt, move_nulls_to_values),
-        DataType::UInt16 => restore_typed_dict::<UInt16Type>(col, v_dt, move_nulls_to_values),
-        DataType::UInt32 => restore_typed_dict::<UInt32Type>(col, v_dt, move_nulls_to_values),
-        DataType::UInt64 => restore_typed_dict::<UInt64Type>(col, v_dt, move_nulls_to_values),
-        other => Err(type_err(&format!("unsupported Dictionary key type: {other:?}"))),
-    }
-}
-
-fn restore_typed_dict<K: ArrowDictionaryKeyType>(
-    col: &ArrayRef,
-    v_dt: &DataType,
-    move_nulls_to_values: bool,
-) -> Result<ArrayRef, CoreError> {
-    let dict = col
-        .as_any()
-        .downcast_ref::<DictionaryArray<K>>()
-        .ok_or_else(|| type_err("expected DictionaryArray matching key type"))?;
-    let mut values = Arc::clone(dict.values());
-    let mut values_changed = false;
-    if values.data_type() != v_dt || contains_dict(v_dt) {
-        let val_field = Field::new("value", v_dt.clone(), true);
-        values = restore_decoded_column(values, &val_field)?;
-        values_changed = true;
-    }
-    let keys = dict.keys();
-    if !move_nulls_to_values || keys.null_count() == 0 {
-        return if values_changed {
-            Ok(Arc::new(DictionaryArray::<K>::try_new(keys.clone(), values)?))
-        } else {
-            Ok(Arc::clone(col))
-        };
-    }
-
-    let existing_null = (values.null_count() > 0)
-        .then(|| (0..values.len()).find(|&i| values.is_null(i)))
-        .flatten();
-    let (new_values, null_idx) = if let Some(idx) = existing_null {
-        (values, idx)
-    } else {
-        let one_null = new_null_array(values.data_type(), 1);
-        let idx = values.len();
-        let extended = concat(&[values.as_ref(), one_null.as_ref()])?;
-        (extended, idx)
-    };
-    let null_key = K::Native::from_usize(null_idx).ok_or_else(|| {
-        CoreError::Arrow(ArrowError::CastError(format!(
-            "dictionary value null index {null_idx} overflows key type {:?}",
-            K::DATA_TYPE
-        )))
-    })?;
-    let new_keys = PrimitiveArray::<K>::from_iter_values(
-        (0..keys.len()).map(|i| if keys.is_null(i) { null_key } else { keys.value(i) }),
-    );
-    Ok(Arc::new(DictionaryArray::<K>::try_new(new_keys, new_values)?))
-}
-
-fn type_err(msg: &str) -> CoreError {
+pub(super) fn type_err(msg: &str) -> CoreError {
     CoreError::Arrow(ArrowError::InvalidArgumentError(msg.to_string()))
 }
 
@@ -838,5 +825,480 @@ mod tests {
         assert_eq!(mv.fields()[1].name(), "a");
         assert_eq!(mv.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[999, 888]);
         assert_eq!(mv.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[10, 20]);
+    }
+
+    fn i64_struct_fields(names: &[&str]) -> Fields {
+        Fields::from(
+            names
+                .iter()
+                .map(|n| Arc::new(Field::new(*n, DataType::Int64, false)))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn mk_i64_struct(names: &[&str], cols: Vec<Vec<i64>>, nulls: Option<NullBuffer>) -> StructArray {
+        let arrays: Vec<ArrayRef> = cols
+            .into_iter()
+            .map(|v| Arc::new(Int64Array::from(v)) as ArrayRef)
+            .collect();
+        StructArray::try_new(i64_struct_fields(names), arrays, nulls).unwrap()
+    }
+
+    fn assert_cast_err(res: Result<ArrayRef, CoreError>, ctx: &str) {
+        let err = res.expect_err(ctx);
+        assert!(
+            matches!(err, CoreError::Arrow(ArrowError::CastError(_))),
+            "{ctx}: expected CastError, got {err:?}"
+        );
+    }
+
+    fn mk_pk_meta_batch(id: i64, meta_field: Field, meta_col: ArrayRef) -> deltaring_core::DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            meta_field,
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(vec![id])) as ArrayRef, meta_col],
+        )
+        .unwrap();
+        deltaring_core::DeltaBatch::try_new(
+            deltaring_core::FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, 1),
+            rb,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn dict_struct_drop_add_fails_closed_direct_flattened_and_row_codec_roundtrip() {
+        use arrow_array::types::Int64Type;
+        use deltaring_state::VNodeState;
+
+        use crate::stdlib_sync::row_codec::{
+            decode_emitted_rows, encode_full_rows, register_schema, EmittedRowBuf,
+        };
+
+        let ab = mk_i64_struct(&["a", "b"], vec![vec![10, 20], vec![999, 888]], None);
+        let dict_ab = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), Some(1)]),
+            Arc::new(ab.clone()),
+        )
+        .unwrap();
+        let dict_ac_dt = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Struct(i64_struct_fields(&["a", "c"]))),
+        );
+        let dict_bc_dt = DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::Struct(i64_struct_fields(&["b", "c"]))),
+        );
+
+        // 1) Direct DictionaryArray<Int32, Struct {a,b}> -> Dictionary(Int32/Int64, Struct {a,c}/{b,c}) fails closed.
+        assert_cast_err(
+            restore_decoded_column(Arc::new(dict_ab.clone()), &Field::new("m", dict_ac_dt.clone(), true)),
+            "direct Dictionary(Int32, {a,b}) -> Dictionary(Int32, {a,c})",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::new(dict_ab.clone()), &Field::new("m", dict_bc_dt, true)),
+            "direct Dictionary(Int32, {a,b}) -> Dictionary(Int32, {b,c})",
+        );
+        let dict_i64_ac_dt = DataType::Dictionary(
+            Box::new(DataType::Int64),
+            Box::new(DataType::Struct(i64_struct_fields(&["a", "c"]))),
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::new(dict_ab), &Field::new("m", dict_i64_ac_dt, false)),
+            "direct Dictionary(Int32, {a,b}) -> Dictionary(Int64, {a,c})",
+        );
+
+        // 2) Flattened StructArray {a,b} -> Dictionary(Int32, Struct {a,c}) fails closed.
+        assert_cast_err(
+            restore_decoded_column(Arc::new(ab), &Field::new("m", dict_ac_dt.clone(), true)),
+            "flattened Struct {a,b} -> Dictionary(Int32, {a,c})",
+        );
+
+        // 3) Positive: valid reorder + key widening + non-nullable key-null rewrite on DictionaryArray and flattened Struct.
+        let dict_ab_with_null = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None]),
+            Arc::new(mk_i64_struct(&["a", "b"], vec![vec![10], vec![999]], None)),
+        )
+        .unwrap();
+        let target_i64_ba = Field::new(
+            "m",
+            DataType::Dictionary(
+                Box::new(DataType::Int64),
+                Box::new(DataType::Struct(i64_struct_fields(&["b", "a"]))),
+            ),
+            false,
+        );
+        let restored_d = restore_decoded_column(Arc::new(dict_ab_with_null), &target_i64_ba).unwrap();
+        assert_eq!(restored_d.null_count(), 0);
+        let ln = restored_d.logical_nulls().unwrap();
+        assert!(!ln.is_null(0) && ln.is_null(1));
+        let d64 = restored_d.as_any().downcast_ref::<DictionaryArray<Int64Type>>().unwrap();
+        let sv = d64.values().as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(sv.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 999);
+        assert_eq!(sv.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+        RecordBatch::try_new(Arc::new(Schema::new(vec![target_i64_ba])), vec![restored_d]).unwrap();
+
+        let flat_with_null = mk_i64_struct(
+            &["a", "b"],
+            vec![vec![10, 0], vec![999, 0]],
+            Some(NullBuffer::from(vec![true, false])),
+        );
+        let target_i32_ba = Field::new(
+            "m",
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Struct(i64_struct_fields(&["b", "a"]))),
+            ),
+            false,
+        );
+        let restored_flat = restore_decoded_column(Arc::new(flat_with_null), &target_i32_ba).unwrap();
+        assert_eq!(restored_flat.null_count(), 0);
+        let fln = restored_flat.logical_nulls().unwrap();
+        assert!(!fln.is_null(0) && fln.is_null(1));
+        RecordBatch::try_new(Arc::new(Schema::new(vec![target_i32_ba.clone()])), vec![restored_flat]).unwrap();
+
+        // 4) End-to-end row_codec::decode_emitted_rows: stored Wave 1 Struct {a:10, b:999}
+        //    decoded against Dictionary(Int32, Struct {a,c}) MUST fail closed with CastError,
+        //    while Dictionary(Int32, Struct {b,a}) succeeds with exact swapped values!
+        let mut state = VNodeState::new(0);
+        let wave1_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("meta", DataType::Struct(i64_struct_fields(&["a", "b"])), false),
+        ]));
+        let wave1_rb = RecordBatch::try_new(
+            Arc::clone(&wave1_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1])) as ArrayRef,
+                Arc::new(mk_i64_struct(&["a", "b"], vec![vec![10], vec![999]], None)),
+            ],
+        )
+        .unwrap();
+        let sid0 = register_schema(&mut state, &wave1_schema).unwrap();
+        let rows = encode_full_rows(&wave1_rb).unwrap();
+
+        let mut emitted = EmittedRowBuf::with_capacity(sid0 + 1, 1);
+        emitted.push(sid0, rows.row(0).as_ref());
+
+        let bad_target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("meta", dict_ac_dt, false),
+        ]));
+        let err = decode_emitted_rows(&state, &bad_target_schema, &emitted)
+            .expect_err("row_codec decode into Dictionary(Int32, {a,c}) must fail closed");
+        assert!(
+            matches!(err, CoreError::Arrow(ArrowError::CastError(_))),
+            "expected CastError, got {err:?}"
+        );
+
+        let ok_target_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("meta", target_i32_ba.data_type().clone(), false),
+        ]));
+        let decoded = decode_emitted_rows(&state, &ok_target_schema, &emitted).unwrap();
+        let out_dict = decoded
+            .column(1)
+            .as_any()
+            .downcast_ref::<DictionaryArray<Int32Type>>()
+            .unwrap();
+        let out_struct = out_dict.values().as_any().downcast_ref::<StructArray>().unwrap();
+        let k0 = out_dict.keys().value(0) as usize;
+        assert_eq!(out_struct.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(k0), 999);
+        assert_eq!(out_struct.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(k0), 10);
+    }
+
+    #[test]
+    fn dict_to_struct_and_dict_map_to_map_fail_closed_and_allow_valid_reorder() {
+        let ab = mk_i64_struct(&["a", "b"], vec![vec![10, 20], vec![999, 888]], None);
+        let dict_ab = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0), None, Some(1)]),
+            Arc::new(ab.clone()),
+        )
+        .unwrap();
+
+        // 1) Dictionary(Int32, Struct {a,b}) -> Struct {a,c} fails closed.
+        let ac_field = Field::new("s", DataType::Struct(i64_struct_fields(&["a", "c"])), true);
+        assert_cast_err(
+            restore_decoded_column(Arc::new(dict_ab.clone()), &ac_field),
+            "Dictionary(Int32, Struct {a,b}) -> Struct {a,c}",
+        );
+
+        // 2) Dictionary(Int32, Struct {a,b}) -> Struct {b,a} succeeds and preserves nulls.
+        let ba_field = Field::new("s", DataType::Struct(i64_struct_fields(&["b", "a"])), true);
+        let unpacked = restore_decoded_column(Arc::new(dict_ab), &ba_field).unwrap();
+        let sa = unpacked.as_any().downcast_ref::<StructArray>().unwrap();
+        assert!(sa.is_valid(0) && sa.is_null(1) && sa.is_valid(2));
+        assert_eq!(sa.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 999);
+        assert_eq!(sa.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+        assert_eq!(sa.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(2), 888);
+        assert_eq!(sa.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(2), 20);
+
+        // 3) Dictionary(Int32, Map<K, Struct {a,b}>) -> Map<K, Struct {a,c}> fails closed.
+        let map_entries = StructArray::try_new(
+            Fields::from(vec![
+                Arc::new(Field::new("key", DataType::Utf8View, false)),
+                Arc::new(Field::new("value", ab.data_type().clone(), false)),
+            ]),
+            vec![
+                Arc::new(StringViewArray::from(vec!["k1", "k2"])) as ArrayRef,
+                Arc::new(ab),
+            ],
+            None,
+        )
+        .unwrap();
+        let src_map = arrow_array::MapArray::try_new(
+            Arc::new(Field::new("entries", map_entries.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 2].into()),
+            map_entries,
+            None,
+            false,
+        )
+        .unwrap();
+        let dict_map = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![Some(0)]),
+            Arc::new(src_map),
+        )
+        .unwrap();
+
+        let map_target = |v_names: &[&str]| {
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        Arc::new(Field::new("k", DataType::Utf8View, false)),
+                        Arc::new(Field::new("v", DataType::Struct(i64_struct_fields(v_names)), false)),
+                    ])),
+                    false,
+                )),
+                false,
+            )
+        };
+        assert_cast_err(
+            restore_decoded_column(Arc::new(dict_map.clone()), &Field::new("m", map_target(&["a", "c"]), true)),
+            "Dictionary(Int32, Map<K, {a,b}>) -> Map<K, {a,c}>",
+        );
+        let dict_map_ac_dt = DataType::Dictionary(Box::new(DataType::Int32), Box::new(map_target(&["a", "c"])));
+        assert_cast_err(
+            restore_decoded_column(Arc::new(dict_map.clone()), &Field::new("m", dict_map_ac_dt, true)),
+            "Dictionary(Int32, Map<K, {a,b}>) -> Dictionary(Int32, Map<K, {a,c}>)",
+        );
+
+        // 4) Dictionary(Int32, Map<K, Struct {a,b}>) -> Map<K, Struct {b,a}> succeeds!
+        let ok_map = restore_decoded_column(Arc::new(dict_map), &Field::new("m", map_target(&["b", "a"]), true))
+            .unwrap();
+        let ma = ok_map.as_any().downcast_ref::<arrow_array::MapArray>().unwrap();
+        let mv = ma.values().as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(mv.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[999, 888]);
+        assert_eq!(mv.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[10, 20]);
+    }
+
+    #[test]
+    fn cross_container_list_and_ree_struct_evolution_fails_closed_and_allows_valid_reorder() {
+        use arrow_array::{LargeListArray, ListViewArray, NullArray, RunArray};
+        use deltaring_ring::{EvalContext, OperatorCartridge};
+        use deltaring_state::VNodeState;
+
+        use crate::stdlib_sync::{PkDeduplicateUpsertCartridge, PkDeduplicateUpsertConfig};
+
+        let ab = mk_i64_struct(&["a", "b"], vec![vec![10], vec![999]], None);
+        let item_ab = Arc::new(Field::new("item", ab.data_type().clone(), false));
+        let item_ac = Arc::new(Field::new("item", DataType::Struct(i64_struct_fields(&["a", "c"])), false));
+        let item_ba = Arc::new(Field::new("item", DataType::Struct(i64_struct_fields(&["b", "a"])), false));
+
+        let src_list: ArrayRef = Arc::new(
+            ListArray::try_new(
+                Arc::clone(&item_ab),
+                OffsetBuffer::new(vec![0, 1].into()),
+                Arc::new(ab.clone()),
+                None,
+            )
+            .unwrap(),
+        );
+        let src_fsl: ArrayRef = Arc::new(
+            FixedSizeListArray::try_new(Arc::clone(&item_ab), 1, Arc::new(ab.clone()), None).unwrap(),
+        );
+
+        // 1) All cross-container {a,b} -> {a,c} casts MUST fail closed with CastError.
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::LargeList(Arc::clone(&item_ac)), false)),
+            "List<{a,b}> -> LargeList<{a,c}>",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::FixedSizeList(Arc::clone(&item_ac), 1), false)),
+            "List<{a,b}> -> FixedSizeList<{a,c}, 1>",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::ListView(Arc::clone(&item_ac)), false)),
+            "List<{a,b}> -> ListView<{a,c}>",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::LargeListView(Arc::clone(&item_ac)), false)),
+            "List<{a,b}> -> LargeListView<{a,c}>",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_fsl), &Field::new("l", DataType::List(Arc::clone(&item_ac)), false)),
+            "FixedSizeList<{a,b}, 1> -> List<{a,c}>",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_fsl), &Field::new("s", DataType::Struct(i64_struct_fields(&["a", "c"])), false)),
+            "FixedSizeList<{a,b}, 1> -> Struct {a,c}",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::new(ab.clone()), &Field::new("l", DataType::List(Arc::clone(&item_ac)), false)),
+            "scalar Struct {a,b} -> List<{a,c}>",
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::new(ab.clone()), &Field::new("l", DataType::FixedSizeList(Arc::clone(&item_ac), 1), false)),
+            "scalar Struct {a,b} -> FixedSizeList<{a,c}, 1>",
+        );
+        let dict_list: ArrayRef = Arc::new(
+            DictionaryArray::<Int32Type>::try_new(Int32Array::from(vec![0]), Arc::clone(&src_list)).unwrap(),
+        );
+        assert_cast_err(
+            restore_decoded_column(dict_list, &Field::new("l", DataType::LargeList(Arc::clone(&item_ac)), false)),
+            "Dictionary(Int32, List<{a,b}>) -> LargeList<{a,c}>",
+        );
+
+        // 2) Positive cross-container reorders {a,b} -> {b,a} succeed cleanly.
+        let ll = restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::LargeList(Arc::clone(&item_ba)), false)).unwrap();
+        let ll_vals = ll.as_any().downcast_ref::<LargeListArray>().unwrap().values().as_any().downcast_ref::<StructArray>().unwrap().clone();
+        assert_eq!(ll_vals.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 999);
+        assert_eq!(ll_vals.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+
+        let fsl = restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::FixedSizeList(Arc::clone(&item_ba), 1), false)).unwrap();
+        let fsl_vals = fsl.as_any().downcast_ref::<FixedSizeListArray>().unwrap().values().as_any().downcast_ref::<StructArray>().unwrap().clone();
+        assert_eq!(fsl_vals.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 999);
+        assert_eq!(fsl_vals.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+
+        let lv = restore_decoded_column(Arc::clone(&src_list), &Field::new("l", DataType::ListView(Arc::clone(&item_ba)), false)).unwrap();
+        let lv_vals = lv.as_any().downcast_ref::<ListViewArray>().unwrap().values().as_any().downcast_ref::<StructArray>().unwrap().clone();
+        assert_eq!(lv_vals.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 999);
+        assert_eq!(lv_vals.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 10);
+
+        // 3) RunEndEncoded(Int32, Struct {a,b}) -> RunEndEncoded(Int32, Struct {a,c}) / Struct {a,c} fails closed.
+        let src_ree: ArrayRef = Arc::new(RunArray::<Int32Type>::try_new(&Int32Array::from(vec![1]), &ab).unwrap());
+        let ree_ac_dt = DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Struct(i64_struct_fields(&["a", "c"])), true)),
+        );
+        assert_cast_err(
+            restore_decoded_column(Arc::clone(&src_ree), &Field::new("r", ree_ac_dt, false)),
+            "RunEndEncoded(Int32, {a,b}) -> RunEndEncoded(Int32, {a,c})",
+        );
+        assert_cast_err(
+            restore_decoded_column(src_ree, &Field::new("s", DataType::Struct(i64_struct_fields(&["a", "c"])), true)),
+            "RunEndEncoded(Int32, {a,b}) -> Struct {a,c}",
+        );
+
+        // 4) NullArray restores cleanly across Dictionary (non-nullable), Struct, Map, LargeList, FixedSizeList.
+        let nulls: ArrayRef = Arc::new(NullArray::new(2));
+        let dict_ac_nn = Field::new(
+            "d",
+            DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Struct(i64_struct_fields(&["a", "c"]))),
+            ),
+            false,
+        );
+        let null_dict = restore_decoded_column(Arc::clone(&nulls), &dict_ac_nn).unwrap();
+        assert_eq!(null_dict.null_count(), 0);
+        assert_eq!(null_dict.logical_nulls().unwrap().null_count(), 2);
+        assert_eq!(
+            restore_decoded_column(Arc::clone(&nulls), &Field::new("s", DataType::Struct(i64_struct_fields(&["a", "c"])), true))
+                .unwrap()
+                .null_count(),
+            2
+        );
+        assert_eq!(
+            restore_decoded_column(nulls, &Field::new("l", DataType::FixedSizeList(Arc::clone(&item_ac), 1), true))
+                .unwrap()
+                .null_count(),
+            2
+        );
+
+        // 5) End-to-end PkDeduplicateUpsertCartridge: List<{a,b}> -> LargeList<{a,c}> and FixedSizeList<{a,c}, 1>.
+        let cfg = PkDeduplicateUpsertConfig {
+            key_columns: vec!["id".into()],
+            value_columns: vec![],
+            weight_column: None,
+            order_by_column: None,
+            order_desc: true,
+            state_ttl: None,
+        };
+        let ac = mk_i64_struct(&["a", "c"], vec![vec![10], vec![42]], None);
+        for (label, wave2_col) in [
+            (
+                "LargeList",
+                Arc::new(
+                    LargeListArray::try_new(
+                        Arc::clone(&item_ac),
+                        OffsetBuffer::new(vec![0i64, 1].into()),
+                        Arc::new(ac.clone()),
+                        None,
+                    )
+                    .unwrap(),
+                ) as ArrayRef,
+            ),
+            (
+                "FixedSizeList",
+                Arc::new(FixedSizeListArray::try_new(Arc::clone(&item_ac), 1, Arc::new(ac), None).unwrap())
+                    as ArrayRef,
+            ),
+        ] {
+            let mut op = PkDeduplicateUpsertCartridge::new(cfg.clone()).unwrap();
+            let mut state = VNodeState::new(0);
+            let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+            let w1_field = Field::new("meta", src_list.data_type().clone(), false);
+            op.process(&mut ctx, mk_pk_meta_batch(1, w1_field, Arc::clone(&src_list)), &mut state).unwrap();
+            let w2_field = Field::new("meta", wave2_col.data_type().clone(), false);
+            let err = op
+                .process(&mut ctx, mk_pk_meta_batch(1, w2_field, wave2_col), &mut state)
+                .expect_err(&format!("end-to-end List<{{a,b}}> -> {label}<{{a,c}}> must fail closed"));
+            assert!(
+                matches!(err, CoreError::Arrow(ArrowError::CastError(_))),
+                "{label}: expected CastError, got {err:?}"
+            );
+        }
+
+        // 6) End-to-end positive PkDeduplicateUpsertCartridge: List<{a:10, b:999}> -> LargeList<{b:55, a:20}>
+        //    emits exact (-1, {b:999, a:10}) retraction + (+1, {b:55, a:20}) upsert!
+        let mut op_ok = PkDeduplicateUpsertCartridge::new(cfg).unwrap();
+        let mut state_ok = VNodeState::new(0);
+        let mut ctx_ok = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+        op_ok
+            .process(
+                &mut ctx_ok,
+                mk_pk_meta_batch(1, Field::new("meta", src_list.data_type().clone(), false), src_list),
+                &mut state_ok,
+            )
+            .unwrap();
+        let ba_w2 = mk_i64_struct(&["b", "a"], vec![vec![55], vec![20]], None);
+        let ll_w2: ArrayRef = Arc::new(
+            LargeListArray::try_new(
+                Arc::clone(&item_ba),
+                OffsetBuffer::new(vec![0i64, 1].into()),
+                Arc::new(ba_w2),
+                None,
+            )
+            .unwrap(),
+        );
+        let out = op_ok
+            .process(
+                &mut ctx_ok,
+                mk_pk_meta_batch(1, Field::new("meta", ll_w2.data_type().clone(), false), ll_w2),
+                &mut state_ok,
+            )
+            .unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert_eq!(out.z_weight(0), -1);
+        assert_eq!(out.z_weight(1), 1);
+        let out_ll = out.payload.column(1).as_any().downcast_ref::<LargeListArray>().unwrap();
+        let out_s = out_ll.values().as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(out_s.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[999, 55]);
+        assert_eq!(out_s.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[10, 20]);
     }
 }

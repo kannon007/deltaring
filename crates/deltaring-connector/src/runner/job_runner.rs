@@ -22,7 +22,8 @@ use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore
 use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::job_stream::run_streaming_job;
 pub(crate) use crate::runner::job_stream_init::{
-    allocate_or_load_table_ord, discover_matched_tables, validate_matched_tables,
+    allocate_or_load_table_ord, discover_matched_tables, reject_stateful_fresh_rescan,
+    validate_matched_tables,
 };
 pub(crate) use crate::runner::job_stream_ops::table_needs_transform;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
@@ -297,9 +298,15 @@ fn run_batch_job(
         let ord = allocate_or_load_table_ord(&mut ckpt_store, pipeline_id, &target_tbl)?;
         let mut transform = if table_needs_transform(spec, transform_target.as_ref(), &tspec.id) {
             host.build_table_transform(spec, tspec, ord)?
-        } else {
-            None
-        };
+        } else { None };
+        let (tbl_key, ck_pre) = (target_tbl.canonical_key(), ckpt_store.load()?);
+        let fresh = read_mode == ReadMode::FullSnapshot
+            && ck_pre.as_ref().and_then(|c| c.state.table_progress.get(&tbl_key))
+                .is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
+        let cur_ep = ck_pre.as_ref().and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
+        if fresh {
+            reject_stateful_fresh_rescan("fresh full_snapshot re-run", &tspec.id, transform.as_deref(), cur_ep)?;
+        }
         enforce_job_new_column_guard_with_store(
             spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt_store, pipeline_id, transform.as_mut(),
         )?;
@@ -309,18 +316,12 @@ fn run_batch_job(
         };
         let mut sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
         let mut fp_session = if spec.reconcile.track_fingerprints {
-            let ck = ckpt_store.load()?;
-            let tbl_key = target_tbl.canonical_key();
-            let fresh = read_mode == ReadMode::FullSnapshot
-                && ck.as_ref().and_then(|c| c.state.table_progress.get(&tbl_key))
-                    .is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
             let fp = if fresh {
                 TableFingerprintSession::open_fresh(
                     &spec.state.checkpoint_dir, ord, &eff_spec, spec.reconcile.vnode_buckets,
                     fp_fjall.clone(), spec.reconcile.checksum_columns.clone(),
                 )?
             } else {
-                let cur_ep = ck.and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
                 TableFingerprintSession::open_or_init(
                     &spec.state.checkpoint_dir, ord, cur_ep, &eff_spec, spec.reconcile.vnode_buckets,
                     fp_fjall.clone(), spec.reconcile.checksum_columns.clone(),

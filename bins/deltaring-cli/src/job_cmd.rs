@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    parse_job_yaml_expanded, parse_job_yaml_unexpanded, NamespaceFilter,
+    parse_job_yaml_expanded, parse_job_yaml_unexpanded, NamespaceFilter, TableId,
 };
 use deltaring_connectors::factory::open_batch_source;
 use deltaring_plan::{
@@ -41,8 +42,17 @@ pub fn cmd_compile_job(args: &CompileJobArgs) -> Result<(), String> {
     let mut topology = None;
     if let Some(ref tx) = preview_spec.transform {
         if let Some(ref sql) = tx.sql {
-            let mut tables = load_table_schemas(&args.schemas, &args.inline_tables)?;
-            if tables.is_empty() && args.discover_schemas {
+            let mut compile_tables: Vec<CompileTable> =
+                load_table_schemas(&args.schemas, &args.inline_tables)?
+                    .into_iter()
+                    .map(|(name, schema)| CompileTable {
+                        id: None,
+                        name,
+                        schema,
+                        pk_columns: Vec::new(),
+                    })
+                    .collect();
+            if compile_tables.is_empty() && args.discover_schemas {
                 let expanded = parse_job_yaml_expanded(&raw_yaml)
                     .map_err(|e| format!("discover-schemas requires valid env vars: {e}"))?;
                 let mut src = open_batch_source(&expanded.source, expanded.resolved_pipeline_id())
@@ -51,32 +61,33 @@ pub fn cmd_compile_job(args: &CompileJobArgs) -> Result<(), String> {
                     catalog: None,
                     namespaces: expanded.tables.namespaces.clone(),
                 };
-                let all_tables = src
+                let mut all_tables = src
                     .list_tables(&ns_filter)
                     .map_err(|e| format!("discover-schemas list_tables failed: {e}"))?;
+                all_tables.sort();
+                all_tables.dedup();
                 for tid in all_tables {
                     if expanded.tables.matches(&tid) {
                         let spec = src
                             .table_spec(&tid)
                             .map_err(|e| format!("discover-schemas table_spec({tid}) failed: {e}"))?;
-                        tables.insert(tid.name.clone(), Arc::clone(&spec.schema));
+                        compile_tables.push(CompileTable {
+                            name: tid.name.clone(),
+                            id: Some(tid),
+                            schema: Arc::clone(&spec.schema),
+                            pk_columns: spec.pk_columns,
+                        });
                     }
                 }
             }
-            if tables.is_empty() {
+            if compile_tables.is_empty() {
                 return Err(
                     "`compile <job.yaml>` with `transform.sql` requires `--schema <FILE.json>`, `--table <name>:<col:type,...>`, or `--discover-schemas`"
                         .into(),
                 );
             }
             let mut compiler = SqlCompiler::new();
-            for (name, schema) in &tables {
-                compiler.register_table(name, Arc::clone(schema));
-            }
-            if tables.len() == 1 && !tables.contains_key("input") {
-                let (_, only_schema) = tables.iter().next().expect("1 table");
-                compiler.register_table("input", Arc::clone(only_schema));
-            }
+            register_tables_for_compile(&mut compiler, tx, &compile_tables)?;
             let topo = compiler
                 .compile_sql(preview_spec.resolved_pipeline_id(), &preview_spec.name, 1, sql)
                 .map_err(|e| format!("compile transform.sql failed: {e}"))?;
@@ -167,4 +178,178 @@ fn write_out(path: &PathBuf, bytes: &[u8]) -> Result<(), String> {
         }
     }
     fs::write(path, bytes).map_err(|e| format!("failed to write '{}': {e}", path.display()))
+}
+
+struct CompileTable {
+    id: Option<TableId>,
+    name: String,
+    schema: SchemaRef,
+    pk_columns: Vec<String>,
+}
+
+impl CompileTable {
+    fn bare_name(&self) -> &str {
+        self.id
+            .as_ref()
+            .map_or_else(|| self.name.rsplit('.').next().unwrap_or(&self.name), |id| id.name.as_str())
+    }
+}
+
+fn register_tables_for_compile(
+    compiler: &mut SqlCompiler,
+    tx: &deltaring_connector::TransformSpec,
+    compile_tables: &[CompileTable],
+) -> Result<(), String> {
+    if let Some(ref jr) = tx.join_route {
+        if jr.tables.len() != 2 {
+            return Err(format!("join_route requires exactly 2 tables, got {}", jr.tables.len()));
+        }
+        let left = find_compile_table(compile_tables, &jr.tables[0]).ok_or_else(|| {
+            format!("join_route left table '{}' not found in compile schemas", jr.tables[0])
+        })?;
+        let right = find_compile_table(compile_tables, &jr.tables[1]).ok_or_else(|| {
+            format!("join_route right table '{}' not found in compile schemas", jr.tables[1])
+        })?;
+        compiler.register_table_with_pk(
+            left.bare_name(),
+            1,
+            Arc::clone(&left.schema),
+            left.pk_columns.clone(),
+        );
+        compiler.register_table_with_pk(
+            right.bare_name(),
+            2,
+            Arc::clone(&right.schema),
+            right.pk_columns.clone(),
+        );
+    } else {
+        for (idx, tbl) in compile_tables.iter().enumerate() {
+            compiler.register_table_with_pk(
+                tbl.bare_name(),
+                (idx as u32) + 1,
+                Arc::clone(&tbl.schema),
+                tbl.pk_columns.clone(),
+            );
+        }
+        if compile_tables.len() == 1
+            && !compile_tables.iter().any(|t| t.bare_name().eq_ignore_ascii_case("input"))
+        {
+            let only = &compile_tables[0];
+            compiler.register_table_with_pk(
+                "input",
+                1,
+                Arc::clone(&only.schema),
+                only.pk_columns.clone(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn find_compile_table<'a>(tables: &'a [CompileTable], target: &str) -> Option<&'a CompileTable> {
+    if let Some(exact) = tables.iter().find(|t| {
+        t.id.as_ref().is_some_and(|id| {
+            id.qualified_name() == target || format!("{}.{}", id.namespace, id.name) == target
+        }) || t.name == target
+    }) {
+        return Some(exact);
+    }
+    let target_bare = target.rsplit('.').next().unwrap_or(target);
+    tables.iter().find(|t| {
+        t.id.as_ref().is_some_and(|id| id.name == target || id.name == target_bare)
+            || t.bare_name() == target_bare
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::{JoinRouteConfig, TransformSpec};
+
+    #[test]
+    fn r11_p1_6_join_route_compile_assigns_route_order_table_ids_and_preserves_pks() {
+        let alpha_schema = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+        let cust_schema = Arc::new(Schema::new(vec![
+            Field::new("cust_id", DataType::Int64, false),
+            Field::new("cust_pk", DataType::Int64, false),
+            Field::new("cname", DataType::Utf8View, true),
+        ]));
+        let orders_schema = Arc::new(Schema::new(vec![
+            Field::new("order_pk", DataType::Int64, false),
+            Field::new("cust_id", DataType::Int64, false),
+            Field::new("amount", DataType::Int64, false),
+        ]));
+        let discovered = vec![
+            CompileTable {
+                id: Some(TableId::new("public", "alpha_unused")),
+                name: "alpha_unused".into(),
+                schema: alpha_schema,
+                pk_columns: vec!["x".into()],
+            },
+            CompileTable {
+                id: Some(TableId::new("public", "customers")),
+                name: "customers".into(),
+                schema: cust_schema,
+                pk_columns: vec!["cust_pk".into()],
+            },
+            CompileTable {
+                id: Some(TableId::new("public", "orders")),
+                name: "orders".into(),
+                schema: orders_schema,
+                pk_columns: vec!["order_pk".into()],
+            },
+        ];
+        // jr.tables[0] = orders (> customers alphabetically!) -> MUST get table_id 1;
+        // jr.tables[1] = customers -> MUST get table_id 2!
+        let tx = TransformSpec {
+            sql: Some(
+                "SELECT o.order_pk, o.amount, c.cname FROM orders o JOIN customers c ON o.cust_id = c.cust_id"
+                    .into(),
+            ),
+            join_route: Some(JoinRouteConfig {
+                tables: vec!["public.orders".into(), "public.customers".into()],
+                target_table: "public.joined_out".into(),
+            }),
+            ..Default::default()
+        };
+        let mut compiler = SqlCompiler::new();
+        register_tables_for_compile(&mut compiler, &tx, &discovered).unwrap();
+        assert_eq!(compiler.resolved_table_id("orders"), 1);
+        assert_eq!(compiler.resolved_table_id("customers"), 2);
+
+        let topo = compiler
+            .compile_sql(77, "join_test", 1, tx.sql.as_deref().unwrap())
+            .expect("compile join sql");
+        let join_node = topo
+            .nodes
+            .iter()
+            .find(|n| n.operator_kind == "stream_join")
+            .expect("stream_join node present");
+        let cfg: deltaring_plan::StreamJoinConfig =
+            serde_json::from_slice(&join_node.config_payload).unwrap();
+        assert_eq!(cfg.right_table_id, Some(2), "customers (tables[1]) MUST be right_table_id=2");
+        assert_eq!(cfg.left_pk_columns, vec!["order_pk"], "orders custom PK MUST be preserved");
+        assert_eq!(cfg.right_pk_columns, vec!["cust_pk"], "customers custom PK MUST be preserved");
+
+        // Also verify reverse SQL join order (`FROM customers JOIN orders`) maps right_table_id=1 (orders)!
+        let rev_topo = compiler
+            .compile_sql(
+                77,
+                "join_test_rev",
+                1,
+                "SELECT c.cust_pk, c.cname, o.amount FROM customers c JOIN orders o ON c.cust_id = o.cust_id",
+            )
+            .expect("compile reverse join sql");
+        let rev_node = rev_topo
+            .nodes
+            .iter()
+            .find(|n| n.operator_kind == "stream_join")
+            .expect("stream_join node present");
+        let rev_cfg: deltaring_plan::StreamJoinConfig =
+            serde_json::from_slice(&rev_node.config_payload).unwrap();
+        assert_eq!(rev_cfg.right_table_id, Some(1), "orders (tables[0]) MUST be right_table_id=1 when on SQL right");
+        assert_eq!(rev_cfg.left_pk_columns, vec!["cust_pk"]);
+        assert_eq!(rev_cfg.right_pk_columns, vec!["order_pk"]);
+    }
 }

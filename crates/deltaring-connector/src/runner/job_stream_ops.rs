@@ -19,7 +19,7 @@ use crate::runner::checkpoint_store::FsSyncCheckpointStore;
 use crate::runner::job_runner::JobConnectorHost;
 use crate::runner::job_stream_init::{
     discover_matched_tables, find_table_by_name, maybe_attach_driver_fingerprint,
-    validate_matched_tables,
+    reject_stateful_fresh_rescan, validate_matched_tables,
 };
 use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
 use crate::runner::resource_guard::ResourceGuard;
@@ -195,6 +195,12 @@ pub(crate) fn start_background_table_backfill(
             tspec.id.qualified_name()
         )));
     }
+    let target_tbl = spec.sink.target_table_for(&tspec.id);
+    let cur_ep = driver.checkpoint().table_epochs.get(&target_tbl.canonical_key()).copied().unwrap_or(0);
+    reject_stateful_fresh_rescan(
+        if is_recovery { "online recover-table" } else { "background backfill" },
+        &tspec.id, transform.as_deref(), cur_ep,
+    )?;
     let low_fence = fence.cursor().clone();
     // Open enumerator + parallel workers and pin exported snapshot BEFORE mutating driver/CDC.
     let mut enumerator = host.open_batch_source(&spec.source, pipeline_id)?;
@@ -211,7 +217,6 @@ pub(crate) fn start_background_table_backfill(
         }
     }
 
-    let target_tbl = spec.sink.target_table_for(&tspec.id);
     let ord = driver.allocate_table_ordinal(&target_tbl);
     let mut attached_eff_spec = None;
     if is_recovery {

@@ -10,14 +10,17 @@ use std::sync::Arc;
 
 use deltaring_state::StateStore;
 
-use crate::job::{JobSpec, JobStatus, TablesFilter};
-use crate::model::{ConnectorError, SourceCapabilities, TableId, TableSpec, WriteMode};
+use crate::job::{JobReadMode, JobSpec, JobStatus, TablesFilter};
+use crate::model::{
+    ConnectorError, OpaqueCursor, SourceCapabilities, SyncPhase, TableId, TableSpec, WriteMode,
+};
 use crate::runner::checkpoint_store::{
     FsSyncCheckpointStore, PersistedSyncCheckpoint, SyncCheckpointStore,
 };
 use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::job_runner::JobConnectorHost;
 use crate::runner::job_stream_ops::table_needs_transform;
+use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::MultiTableVoqDriver;
 use crate::source_api::{ManagedBatchSource, NamespaceFilter};
 
@@ -228,4 +231,154 @@ pub(crate) fn find_table_by_name<'a>(matched: &'a [TableSpec], name: &str) -> Op
             || format!("{}.{}", t.id.namespace, t.id.name) == name
             || t.id.name == name
     })
+}
+
+fn min_monotonic_cursor(a: OpaqueCursor, b: OpaqueCursor) -> Option<OpaqueCursor> {
+    let (a, b) = (a.without_sub_seq(), b.without_sub_seq());
+    if a == b {
+        return Some(a);
+    }
+    match b.compare_monotonic(&a) {
+        Some(std::cmp::Ordering::Less) => Some(b),
+        Some(_) => Some(a),
+        None => None,
+    }
+}
+
+/// Resolves `(prior_global_cur, allow_persist_global_floor)` across all non-quarantined tables.
+/// Never leaps ahead of healthy siblings or unseeded `CdcOnly` tables when `global_min_cursor` is `None`.
+pub(crate) fn compute_stream_resume_floor(
+    spec: &JobSpec,
+    ckpt: Option<&PersistedSyncCheckpoint>,
+    matched: &[TableSpec],
+    backfill_tables: &[TableSpec],
+) -> (Option<OpaqueCursor>, bool) {
+    if let Some(g) = ckpt.and_then(|c| c.state.global_min_cursor.clone()) {
+        return (Some(g), true);
+    }
+    let is_join = spec.transform.as_ref().is_some_and(|t| t.join_route.is_some());
+    let mut min_cur: Option<OpaqueCursor> = None;
+    let (mut has_unseeded, mut has_unseeded_non_backfill, mut incomparable) = (false, false, false);
+
+    for ts in matched {
+        let key = if is_join { ts.id.canonical_key() } else { spec.sink.target_table_for(&ts.id).canonical_key() };
+        let prog = ckpt.and_then(|c| c.state.table_progress.get(&key));
+        if prog.is_some_and(|p| matches!(p.phase, SyncPhase::Quarantined { .. })) {
+            continue;
+        }
+        match prog.and_then(|p| p.committed_cursor.as_ref()) {
+            Some(c) => {
+                let base = c.without_sub_seq();
+                min_cur = match min_cur {
+                    None => Some(base),
+                    Some(prev) => match min_monotonic_cursor(prev, base) {
+                        Some(m) => Some(m),
+                        None => { incomparable = true; None }
+                    },
+                };
+            }
+            None => {
+                let will_backfill = backfill_tables.iter().any(|b| b.id == ts.id)
+                    && !prog.is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming | SyncPhase::CatchingUpToFence));
+                if spec.read_mode == JobReadMode::CdcOnly || !will_backfill {
+                    has_unseeded = true;
+                    if !will_backfill { has_unseeded_non_backfill = true; }
+                }
+            }
+        }
+    }
+    if incomparable {
+        return (None, false);
+    }
+    if has_unseeded {
+        return (None, !has_unseeded_non_backfill);
+    }
+    (min_cur, true)
+}
+
+/// Computes the safe `global_min_cursor` during offline `recover-table` without leapfrogging healthy siblings.
+pub(crate) fn resolve_recover_global_cursor(
+    spec: &JobSpec,
+    ckpt: &PersistedSyncCheckpoint,
+    matched: &[TableSpec],
+    recover_tbl_key: &str,
+    low_fence: Option<&OpaqueCursor>,
+) -> Option<OpaqueCursor> {
+    if let Some(ref g) = ckpt.state.global_min_cursor {
+        return Some(g.clone());
+    }
+    let mut min_cur = low_fence.map(OpaqueCursor::without_sub_seq);
+    for ts in matched {
+        let key = spec.sink.target_table_for(&ts.id).canonical_key();
+        if key == recover_tbl_key { continue; }
+        let prog = ckpt.state.table_progress.get(&key);
+        if prog.is_some_and(|p| matches!(p.phase, SyncPhase::Quarantined { .. })) {
+            continue;
+        }
+        match prog.and_then(|p| p.committed_cursor.as_ref()) {
+            Some(c) => {
+                let base = c.without_sub_seq();
+                min_cur = match min_cur {
+                    None => Some(base),
+                    Some(prev) => min_monotonic_cursor(prev, base),
+                };
+                min_cur.as_ref()?;
+            }
+            None => {
+                let unseeded_live = spec.read_mode == JobReadMode::CdcOnly
+                    || prog.is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming | SyncPhase::CatchingUpToFence));
+                if unseeded_live { return None; }
+            }
+        }
+    }
+    min_cur
+}
+
+/// Guards non-truncate live CDC flushes against destructive `OverwriteTable` / `OverwritePartition`.
+pub(crate) fn resolve_cdc_flush_write_mode(
+    table: &TableId,
+    entry_mode: &WriteMode,
+    override_mode: Option<WriteMode>,
+) -> Result<WriteMode, ConnectorError> {
+    if let Some(m) = override_mode {
+        return Ok(m);
+    }
+    if matches!(entry_mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "live CDC flush on '{}' forbids destructive write_mode {entry_mode:?}; use Upsert or Append",
+            table.qualified_name()
+        )));
+    }
+    Ok(entry_mode.clone())
+}
+
+/// Rejects fresh full-snapshot re-scans on stateful/checkpoint-backed transforms when prior state exists.
+pub(crate) fn reject_stateful_fresh_rescan(
+    op_name: &str,
+    table: &TableId,
+    transform: Option<&dyn BatchTransformStage>,
+    cur_table_epoch: u64,
+) -> Result<(), ConnectorError> {
+    if let Some(tr) = transform {
+        if tr.is_stateful() || tr.has_persistent_checkpoint() {
+            let ring_ep = tr.checkpoint_committed_epoch()?;
+            if cur_table_epoch > 0 || ring_ep > 0 {
+                return Err(ConnectorError::PreflightRejected(format!(
+                    "{op_name} on '{}' with stateful/checkpoint-backed transform is rejected when prior state exists (table_epoch={cur_table_epoch}, ring_epoch={ring_ep}) to prevent 2x double-counting",
+                    table.qualified_name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Rejects `transform.join_route` upfront for operations that only support single-table pipelines.
+pub(crate) fn reject_join_route(op_name: &str, spec: &JobSpec) -> Result<(), ConnectorError> {
+    if spec.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "{op_name} is not supported for transform.join_route streaming join jobs"
+        )));
+    }
+    Ok(())
 }

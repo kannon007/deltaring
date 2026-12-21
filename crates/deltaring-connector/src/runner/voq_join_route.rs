@@ -23,6 +23,7 @@ use crate::new_column_guard::{
 use crate::runner::checkpoint_store::{
     PersistedSyncCheckpoint, SyncCheckpointStore, SyncIronLedger,
 };
+use crate::runner::job_stream_init::resolve_cdc_flush_write_mode;
 use crate::runner::pipeline_runner::{
     align_sink_table_schema, commit_changelog_epoch_timed, drain_pending_2pc_for_table,
     recover_table_crash_window, SyncRunnerConfig,
@@ -359,7 +360,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let prev_prog = self.ckpt.state.table_progress.get(&source_table.canonical_key());
         let eff_cur = last_cur.clone().or_else(|| prev_prog.and_then(|p| p.committed_cursor.clone()));
         let prog = crate::runner::voq_group_commit::build_progress(prev_prog, &eff_cur);
-        let mode = override_mode.unwrap_or_else(|| slot.write_mode.clone());
+        let mode = resolve_cdc_flush_write_mode(source_table, &slot.write_mode, override_mode)?;
         let res = commit_changelog_epoch_timed(
             &batches,
             &slot.sink_spec,

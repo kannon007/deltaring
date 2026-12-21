@@ -295,16 +295,18 @@ impl JobSpec {
         if self.version != 1 { return Err(ConnectorError::InvalidInput(format!("unsupported job version {} (expected 1)", self.version))); }
         if self.name.trim().is_empty() { return Err(ConnectorError::InvalidInput("job 'name' must be non-empty".into())); }
         if let Some(0) = self.pipeline_id { return Err(ConnectorError::InvalidInput("job 'pipeline_id' must be >= 1".into())); }
-        let _ = self.write_mode.parse_write_mode()?;
-        if self.limits.split_target_rows == 0 || self.limits.max_events_per_round == 0 || self.limits.max_txn_mem_bytes == 0 || self.limits.max_backfill_spill_bytes == Some(0) {
-            return Err(ConnectorError::InvalidInput("limits values must be > 0".into()));
+        let parsed_wm = self.write_mode.parse_write_mode()?;
+        if self.read_mode.is_streaming()
+            && matches!(parsed_wm, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_))
+        {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "write_mode '{}' is not supported for streaming read_mode '{}'; use upsert or append",
+                self.write_mode.0, self.read_mode.as_str()
+            )));
         }
-        if self.limits.snapshot_parallelism == 0 || self.limits.snapshot_parallelism > 64 || self.limits.table_parallelism > 64 {
-            return Err(ConnectorError::InvalidInput("limits parallelism must be <= 64 (snapshot_parallelism >= 1)".into()));
-        }
-        if self.limits.min_split_target_rows == 0 || self.limits.split_target_latency_ms == 0 {
-            return Err(ConnectorError::InvalidInput("limits split latency and min rows must be > 0".into()));
-        }
+        if self.limits.split_target_rows == 0 || self.limits.max_events_per_round == 0 || self.limits.max_txn_mem_bytes == 0 || self.limits.max_backfill_spill_bytes == Some(0) { return Err(ConnectorError::InvalidInput("limits values must be > 0".into())); }
+        if self.limits.snapshot_parallelism == 0 || self.limits.snapshot_parallelism > 64 || self.limits.table_parallelism > 64 { return Err(ConnectorError::InvalidInput("limits parallelism must be <= 64 (snapshot_parallelism >= 1)".into())); }
+        if self.limits.min_split_target_rows == 0 || self.limits.split_target_latency_ms == 0 { return Err(ConnectorError::InvalidInput("limits split latency and min rows must be > 0".into())); }
         if self.limits.max_rows_per_sec == Some(0) || self.limits.max_bytes_per_sec == Some(0) {
             return Err(ConnectorError::InvalidInput("rate limits must be >= 1 when set".into()));
         }

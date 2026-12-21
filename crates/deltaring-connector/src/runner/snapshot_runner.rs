@@ -14,6 +14,7 @@ use crate::model::{
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 pub use crate::runner::crash_recovery::reconcile_split_with_dblog_window;
 use crate::runner::fingerprint_io::TableFingerprintSession;
+use crate::runner::job_stream_init::reject_stateful_fresh_rescan;
 use crate::runner::pipeline_runner::{
     align_sink_table_schema, commit_changelog_epoch_with_hooks, recover_table_crash_window,
     SyncFaultHook, SyncRunReport, SyncRunnerConfig,
@@ -94,9 +95,15 @@ pub fn run_table_snapshot_sync_with_options<
         recover_table_crash_window(sink, ckpt_store, cfg.pipeline_id, cfg.table_ord)?;
     let tbl_key = sink.table_id().canonical_key();
     let cur_table_epoch = ckpt.table_epochs.get(&tbl_key).copied().unwrap_or(0);
-    if let Some(stage) = opts.transform.as_deref_mut() {
-        stage.reconcile_on_startup(cur_table_epoch)?;
-    }
+    let existing_prog = ckpt.state.table_progress.get(&tbl_key).cloned();
+    let prev_completed = existing_prog.as_ref().is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
+    let fresh_rescan = cfg.read_mode != ReadMode::IncrementalBatch
+        && ((prev_completed && opts.fresh_full_snapshot_if_completed)
+            || (!prev_completed
+                && existing_prog.as_ref().and_then(|p| p.split_cursor.as_ref()).is_none()
+                && ckpt.inflight_fence_for(sink.table_id()).and_then(|f| f.split_cursor.as_ref()).is_none()));
+    if fresh_rescan { reject_stateful_fresh_rescan("fresh full snapshot", source_table, opts.transform.as_deref(), cur_table_epoch)?; }
+    if let Some(stage) = opts.transform.as_deref_mut() { stage.reconcile_on_startup(cur_table_epoch)?; }
 
     let src_spec = source.table_spec(source_table)?;
     if cfg.read_mode == ReadMode::IncrementalBatch
@@ -133,8 +140,6 @@ pub fn run_table_snapshot_sync_with_options<
         schema_evolutions: usize::from(evolved), iron_ledger: ckpt.iron_ledger.clone(), ..Default::default()
     };
 
-    let existing_prog = ckpt.state.table_progress.get(&tbl_key).cloned();
-    let prev_completed = existing_prog.as_ref().is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming));
     if prev_completed && cfg.read_mode == ReadMode::SnapshotThenCdc { return Ok((report, false)); }
 
     let mut inc_high_water: Option<OpaqueCursor> = None;

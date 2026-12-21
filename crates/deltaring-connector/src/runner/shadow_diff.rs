@@ -24,6 +24,7 @@ use crate::runner::dlq_store::dlq_error_code_name;
 use crate::runner::dry_run::sink_capabilities_for_config;
 use crate::runner::epoch_writer::dispatch_lowered_to_sink;
 use crate::runner::job_runner::JobConnectorHost;
+use crate::runner::job_stream_init::reject_join_route;
 use crate::runner::resource_guard::sample_process_rss_and_limit;
 use crate::runner::ring_stage::{combine_ring_and_sink_ledgers, BatchTransformStage};
 use crate::runner::shadow_fork::ShadowForkEnv;
@@ -81,14 +82,14 @@ struct ShadowArmOutcome {
 
 /// Runs isolated read-only baseline vs candidate shadow replay and computes the diff report.
 pub fn run_shadow_diff(
-    baseline: &JobSpec,
-    candidate: &JobSpec,
-    baseline_host: &mut dyn JobConnectorHost,
-    candidate_host: &mut dyn JobConnectorHost,
+    baseline: &JobSpec, candidate: &JobSpec,
+    baseline_host: &mut dyn JobConnectorHost, candidate_host: &mut dyn JobConnectorHost,
     opts: &ShadowDiffOptions,
 ) -> Result<ShadowDiffReport, ConnectorError> {
     baseline.validate()?;
     candidate.validate()?;
+    reject_join_route("shadow-diff", baseline)?;
+    reject_join_route("shadow-diff", candidate)?;
 
     let fork = ShadowForkEnv::create(opts.snapshot_dir.as_deref(), opts.allow_live_snapshot_copy)?;
     let (source_spec, sample_batches) = load_shadow_samples(

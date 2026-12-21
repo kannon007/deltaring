@@ -22,6 +22,9 @@ use crate::runner::fingerprint_io::{
 use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
+use crate::runner::job_stream_init::{
+    reject_join_route, reject_stateful_fresh_rescan, resolve_recover_global_cursor,
+};
 use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
@@ -154,11 +157,7 @@ pub fn recover_quarantined_table(
     signals: &JobControlSignals,
 ) -> Result<RecoverTableReport, ConnectorError> {
     spec.validate()?;
-    if spec.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
-        return Err(ConnectorError::PreflightRejected(
-            "offline recover-table is not supported for transform.join_route streaming join jobs".into(),
-        ));
-    }
+    reject_join_route("offline recover-table", spec)?;
     let _daemon_lock = acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir)?;
     let pipeline_id = spec.resolved_pipeline_id();
     let write_mode = spec.write_mode.parse_write_mode()?;
@@ -230,6 +229,8 @@ pub fn recover_quarantined_table(
     } else {
         None
     };
+    let cur_table_epoch = ckpt.table_epochs.get(&tbl_key).copied().unwrap_or(0);
+    reject_stateful_fresh_rescan("offline recover-table", &tspec.id, transform.as_deref(), cur_table_epoch)?;
     let eff_spec = match transform.as_deref_mut() {
         Some(tr) => tr.output_table_spec(&tspec)?,
         None => tspec.clone(),
@@ -253,8 +254,9 @@ pub fn recover_quarantined_table(
     // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table,
     // persisting low_fence upfront so mid-snapshot interruption never drops CDC events.
     let snap_high_fence = exported_snap_id.as_ref().and_then(|_| low_fence.clone());
-    ckpt.state.global_min_cursor = preserved_global.clone().or_else(|| low_fence.clone());
-    if spec.read_mode.is_streaming() {
+    let effective_global = if spec.read_mode.is_streaming() {
+        let g = resolve_recover_global_cursor(spec, &ckpt, &matched, &tbl_key, low_fence.as_ref());
+        ckpt.state.global_min_cursor = g.clone();
         ckpt.state.table_progress.insert(
             tbl_key.clone(),
             TableSyncProgress {
@@ -262,9 +264,11 @@ pub fn recover_quarantined_table(
                 high_fence: snap_high_fence.clone(), committed_cursor: low_fence.clone(),
             },
         );
+        g
     } else {
         ckpt.state.table_progress.remove(&tbl_key);
-    }
+        preserved_global.clone()
+    };
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);
     ckpt.state.inflight_fence_owners.remove(&tbl_key);
     ckpt.table_numeric_checksums.remove(&tbl_key);
@@ -341,15 +345,17 @@ pub fn recover_quarantined_table(
     };
     let mut final_ckpt = ckpt_store.load()?.unwrap_or(ckpt);
     final_ckpt.table_numeric_checksums.remove(&tbl_key);
-    final_ckpt.state.global_min_cursor = preserved_global.or_else(|| low_fence.clone());
-    if let Some(prog) = final_ckpt.state.table_progress.get_mut(&tbl_key) {
-        prog.high_fence = high_fence.clone();
-        prog.committed_cursor = low_fence.clone();
-        prog.phase = if low_fence.is_some() && high_fence.is_some() && low_fence != high_fence {
-            SyncPhase::CatchingUpToFence
-        } else {
-            SyncPhase::LiveStreaming
-        };
+    if spec.read_mode.is_streaming() {
+        final_ckpt.state.global_min_cursor = effective_global;
+        if let Some(prog) = final_ckpt.state.table_progress.get_mut(&tbl_key) {
+            prog.high_fence = high_fence.clone();
+            prog.committed_cursor = low_fence.clone();
+            prog.phase = if low_fence.is_some() && high_fence.is_some() && low_fence != high_fence {
+                SyncPhase::CatchingUpToFence
+            } else {
+                SyncPhase::LiveStreaming
+            };
+        }
     }
     final_ckpt.iron_ledger.verify_conservation()?;
     ckpt_store.save(&final_ckpt)?;

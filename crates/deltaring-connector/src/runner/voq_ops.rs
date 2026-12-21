@@ -8,6 +8,7 @@ use crate::model::{
     ReadMode, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
+use crate::runner::job_stream_init::resolve_cdc_flush_write_mode;
 use crate::runner::pipeline_runner::{
     align_sink_table_schema, commit_changelog_epoch_timed, drain_pending_2pc_for_table,
     SyncRunnerConfig,
@@ -296,7 +297,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         };
         let prev_prog = self.ckpt.state.table_progress.get(&entry.sink.table_id().canonical_key());
         let prog = build_progress(prev_prog, &last_cur);
-        let mode = override_mode.unwrap_or_else(|| entry.write_mode.clone());
+        let mode = resolve_cdc_flush_write_mode(source_table, &entry.write_mode, override_mode)?;
         let stage = self.transforms.get_mut(source_table).map(|b| b.as_mut());
         let fp = self.fingerprints.get_mut(source_table);
         let res = commit_changelog_epoch_timed(

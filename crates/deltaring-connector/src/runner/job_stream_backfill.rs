@@ -15,7 +15,7 @@ use crate::runner::checkpoint_store::{
 };
 use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::job_runner::{publish_status, JobConnectorHost};
-use crate::runner::job_stream_init::allocate_or_load_table_ord;
+use crate::runner::job_stream_init::{allocate_or_load_table_ord, reject_stateful_fresh_rescan};
 use crate::runner::job_stream_ops::table_needs_transform;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunReport, SyncRunnerConfig};
 use crate::runner::ring_stage::BatchTransformStage;
@@ -63,7 +63,8 @@ pub(crate) fn run_initial_backfill_tables(
     host: &mut dyn JobConnectorHost, batch_src: &mut dyn ManagedBatchSource,
     cdc: &mut dyn MultiplexedCdcStream, signals: &JobControlSignals,
     ckpt_store: &mut FsSyncCheckpointStore, limiter: &Arc<TokenBucketLimiter>,
-    prior_global_cur: Option<&OpaqueCursor>, write_mode: &WriteMode, pipeline_id: u32,
+    prior_global_cur: Option<&OpaqueCursor>, allow_persist_global_floor: bool,
+    write_mode: &WriteMode, pipeline_id: u32,
     status: &mut JobStatus, shared_status: &Arc<RwLock<JobStatus>>,
 ) -> Result<InitialBackfillOutcome, ConnectorError> {
     let existing_ckpt = ckpt_store.load()?;
@@ -85,7 +86,7 @@ pub(crate) fn run_initial_backfill_tables(
     };
     let fence_cur = fence.cursor().clone();
     let global_low_fence = prior_global_cur.cloned().unwrap_or_else(|| fence_cur.clone());
-    let low_fence = Some(global_low_fence.clone());
+    let low_fence = allow_persist_global_floor.then(|| global_low_fence.clone());
     if !missing_hf_keys.is_empty() {
         record_post_fence(cdc, ckpt_store, None, &global_low_fence, &missing_hf_keys)?;
         if pending.is_empty() {
@@ -94,7 +95,7 @@ pub(crate) fn run_initial_backfill_tables(
     }
 
     let mut pre_ckpt = existing_ckpt.unwrap_or_else(|| PersistedSyncCheckpoint { pipeline_id, ..Default::default() });
-    if pre_ckpt.state.global_min_cursor.is_none() {
+    if pre_ckpt.state.global_min_cursor.is_none() && low_fence.is_some() {
         pre_ckpt.state.global_min_cursor = low_fence.clone();
         ckpt_store.save(&pre_ckpt)?;
     }
@@ -238,6 +239,10 @@ fn prepare_table(
     let inflight_fence = existing_ckpt.as_ref().and_then(|c| c.inflight_fence_for(&target_tbl));
     let has_prior_split = existing_prog.is_some_and(|p| p.split_cursor.is_some())
         || inflight_fence.is_some_and(|f| f.split_cursor.is_some());
+    let cur_ep = existing_ckpt.as_ref().and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
+    if !has_prior_split {
+        reject_stateful_fresh_rescan("initial backfill", &tspec.id, transform.as_deref(), cur_ep)?;
+    }
     let prior_table_cur = existing_prog
         .and_then(|p| p.committed_cursor.clone())
         .or_else(|| inflight_fence.and_then(|f| f.upper_cursor.clone()))
@@ -280,7 +285,6 @@ fn prepare_table(
     };
     let sink = host.open_table_sink(&ctx.spec.sink, &target_tbl, &eff_spec.pk_columns, ctx.pipeline_id)?;
     let fp_session = if ctx.spec.reconcile.track_fingerprints {
-        let cur_ep = existing_ckpt.and_then(|c| c.table_epochs.get(&tbl_key).copied()).unwrap_or(0);
         let fp = TableFingerprintSession::open_or_init(
             &ctx.spec.state.checkpoint_dir, ord, cur_ep, &eff_spec, ctx.spec.reconcile.vnode_buckets,
             ctx.init_fp_fjall.clone(), ctx.spec.reconcile.checksum_columns.clone(),

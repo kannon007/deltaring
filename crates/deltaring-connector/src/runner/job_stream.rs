@@ -21,7 +21,8 @@ use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore
 use crate::runner::job_runner::{publish_status, JobConnectorHost};
 use crate::runner::job_stream_backfill::run_initial_backfill_tables;
 use crate::runner::job_stream_init::{
-    discover_matched_tables, register_streaming_tables_and_cleanup_orphans, validate_matched_tables,
+    compute_stream_resume_floor, discover_matched_tables,
+    register_streaming_tables_and_cleanup_orphans, validate_matched_tables,
 };
 use crate::runner::job_stream_ops::{
     handle_online_recover_requests, handle_streaming_reload, poll_background_backfill,
@@ -84,24 +85,8 @@ pub(crate) fn run_streaming_job(
     } else {
         &cdc_resume_tables
     };
-    let prior_global_cur = existing_ckpt
-        .as_ref()
-        .and_then(|c| c.state.global_min_cursor.clone())
-        .or_else(|| {
-            backfill_tables
-                .iter()
-                .filter_map(|ts| {
-                    let key = spec.sink.target_table_for(&ts.id).canonical_key();
-                    let prog = existing_ckpt.as_ref()?.state.table_progress.get(&key)?;
-                    if matches!(prog.phase, SyncPhase::Quarantined { .. }) {
-                        return None;
-                    }
-                    prog.committed_cursor.clone()
-                })
-                .reduce(|a, b| {
-                    if matches!(b.compare_monotonic(&a), Some(std::cmp::Ordering::Less)) { b } else { a }
-                })
-        });
+    let (prior_global_cur, allow_global_floor) =
+        compute_stream_resume_floor(spec, existing_ckpt.as_ref(), &matched, backfill_tables);
     let poll_sleep = Duration::from_millis(spec.state.poll_interval_ms);
     let mut cdc = host.open_cdc_stream(
         &spec.source,
@@ -129,6 +114,7 @@ pub(crate) fn run_streaming_job(
             &mut ckpt_store,
             &limiter,
             prior_global_cur.as_ref(),
+            allow_global_floor,
             &write_mode,
             pipeline_id,
             status,

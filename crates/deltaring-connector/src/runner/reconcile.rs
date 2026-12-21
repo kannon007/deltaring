@@ -24,6 +24,7 @@ use crate::runner::fingerprint_io::{
 use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
+use crate::runner::job_stream_init::reject_join_route;
 use crate::runner::reconcile_fp_sync::filter_checksums;
 pub use crate::runner::reconcile_fp_sync::render_reconcile_csv;
 use crate::runner::reconcile_repair::{repair_drifted_table, RepairSummary};
@@ -166,16 +167,13 @@ where
 
 /// Runs C1 reconciliation (`--mode auto|checkpoint|live`) and optional surgical single-VNode `--repair`.
 pub fn run_job_reconcile(
-    spec: &JobSpec,
-    host: &mut dyn JobConnectorHost,
-    opts: &ReconcileOptions,
+    spec: &JobSpec, host: &mut dyn JobConnectorHost, opts: &ReconcileOptions,
 ) -> Result<ReconcileReport, ConnectorError> {
     spec.validate()?;
+    reject_join_route("reconcile", spec)?;
     let _daemon_lock = if opts.repair {
         Some(acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir)?)
-    } else {
-        None
-    };
+    } else { None };
     let pipeline_id = spec.resolved_pipeline_id();
     let vnode_count = opts.vnode_buckets.unwrap_or(spec.reconcile.vnode_buckets);
     if vnode_count == 0 || vnode_count > MAX_FINGERPRINT_BUCKETS {

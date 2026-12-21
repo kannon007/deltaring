@@ -257,12 +257,13 @@ impl BatchTransformStage for RingTransformStage {
             Some(probe) => probe(&source_spec.schema)?,
             None => Arc::clone(&source_spec.schema),
         };
-        let pk_columns: Vec<String> = source_spec
-            .pk_columns
-            .iter()
-            .filter(|pk| out_schema.column_with_name(pk).is_some())
-            .cloned()
-            .collect();
+        let pk_columns = if !source_spec.pk_columns.is_empty()
+            && source_spec.pk_columns.iter().all(|pk| out_schema.column_with_name(pk).is_some())
+        {
+            source_spec.pk_columns.clone()
+        } else {
+            Vec::new()
+        };
         Ok(TableSpec::new(source_spec.id.clone(), out_schema, pk_columns))
     }
 

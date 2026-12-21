@@ -213,3 +213,82 @@ state:
     ids.sort_unstable();
     assert_eq!(ids, vec![2, 4]);
 }
+
+#[test]
+fn real_deltaring_cli_compile_join_route_preserves_route_table_ids() {
+    let dir = ScopedTempDir::new("deltaring_cli_compile_join_route_r11");
+    let job_yaml = dir.join("join_job.yaml");
+    let job_pb = dir.join("join_job.pb");
+    fs::write(
+        &job_yaml,
+        format!(
+            r#"version: 1
+name: r11_join_compile
+pipeline_id: 911
+read_mode: cdc_only
+write_mode: upsert
+source:
+  kind: postgres
+  host: 127.0.0.1
+  database: db
+  user: u
+  slot_name: s1
+  publication: p1
+transform:
+  sql: "SELECT o.order_id, o.amount, c.cname FROM orders o JOIN customers c ON o.cust_id = c.cust_id"
+  join_route:
+    tables: ["public.orders", "public.customers"]
+    target_table: public.joined_out
+sink:
+  kind: files
+  format: parquet
+  path: "{}"
+state:
+  checkpoint_dir: "{}"
+"#,
+            yaml_path(&dir.join("out")),
+            yaml_path(&dir.join("ckpt")),
+        ),
+    )
+    .unwrap();
+
+    // Pass 3 inline tables including alphabetically earlier `alpha_extra` and `customers` before `orders`!
+    let comp = Command::new(deltaring_bin())
+        .args([
+            "compile",
+            job_yaml.to_str().unwrap(),
+            "-o",
+            job_pb.to_str().unwrap(),
+            "--table",
+            "public.alpha_extra:k:i64",
+            "--table",
+            "public.customers:cust_id:i64,cname:utf8",
+            "--table",
+            "public.orders:order_id:i64,cust_id:i64,amount:i64",
+        ])
+        .output()
+        .expect("spawn deltaring compile join_route");
+    assert!(
+        comp.status.success(),
+        "deltaring compile join_route failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&comp.stdout),
+        String::from_utf8_lossy(&comp.stderr)
+    );
+
+    let bundle = deltaring_plan::decode_compiled_job(&fs::read(&job_pb).unwrap()).unwrap();
+    let topo = bundle.topology.expect("compiled topology present");
+    let join_node = topo
+        .nodes
+        .iter()
+        .find(|n| n.operator_kind == "stream_join")
+        .expect("stream_join node present");
+    let cfg: deltaring_plan::StreamJoinConfig =
+        serde_json::from_slice(&join_node.config_payload).unwrap();
+    assert_eq!(
+        cfg.right_table_id,
+        Some(2),
+        "customers (join_route.tables[1]) MUST be right_table_id=2 even when alpha_extra & customers precede orders"
+    );
+    assert_eq!(cfg.left_pk_columns, vec!["order_id"]);
+    assert_eq!(cfg.right_pk_columns, vec!["cust_id"]);
+}

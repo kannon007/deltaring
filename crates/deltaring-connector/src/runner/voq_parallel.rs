@@ -16,6 +16,7 @@ use crate::model::{
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::fingerprint_io::TableFingerprintSession;
+use crate::runner::job_stream_init::resolve_cdc_flush_write_mode;
 use crate::runner::pipeline_runner::{
     build_prepare_inputs, finalize_table_epoch, prepare_table_epoch, PrepareEpochInputs,
     PreparedTableEpoch, SyncFaultHook, SyncRunnerConfig,
@@ -167,33 +168,28 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 match seg {
                     TableVoqSegment::Data(drained) => {
                         let backup = TableVoqSegment::Data(drained.clone());
+                        if let Some(en) = self.tables.get(tid) {
+                            if let Err(e) = resolve_cdc_flush_write_mode(tid, &en.write_mode, None) {
+                                had_table_error = true;
+                                self.record_seg_err(tid, e.to_string(), Some(backup), true, rep)?;
+                                continue;
+                            }
+                        }
                         let last_cur = drained.last().map(|(c, _)| c.clone());
-                        let batches: Vec<ChangelogBatch> =
-                            drained.into_iter().map(|(_, b)| b).collect();
+                        let batches: Vec<ChangelogBatch> = drained.into_iter().map(|(_, b)| b).collect();
                         let Some(entry) = self.tables.remove(tid) else { continue };
-                        let transform = self.transforms.remove(tid);
-                        let fp = self.fingerprints.remove(tid);
+                        let (transform, fp) = (self.transforms.remove(tid), self.fingerprints.remove(tid));
                         let cfg = SyncRunnerConfig {
-                            pipeline_id: self.pipeline_id,
-                            table_ord: entry.table_ord,
-                            read_mode: ReadMode::CdcOnly,
-                            write_mode: entry.write_mode.clone(),
-                            drop_policy: self.drop_policy,
-                            ..Default::default()
+                            pipeline_id: self.pipeline_id, table_ord: entry.table_ord,
+                            read_mode: ReadMode::CdcOnly, write_mode: entry.write_mode.clone(),
+                            drop_policy: self.drop_policy, ..Default::default()
                         };
                         let prog = build_progress(
-                            self.ckpt
-                                .state
-                                .table_progress
-                                .get(&entry.sink.table_id().canonical_key()),
+                            self.ckpt.state.table_progress.get(&entry.sink.table_id().canonical_key()),
                             &last_cur,
                         );
                         let inputs = build_prepare_inputs(
-                            entry.sink.table_id(),
-                            &mut self.ckpt,
-                            entry.write_mode.clone(),
-                            last_cur.as_ref(),
-                            &cfg,
+                            entry.sink.table_id(), &mut self.ckpt, entry.write_mode.clone(), last_cur.as_ref(), &cfg,
                         );
                         let prev_us = self.last_table_work_us.get(tid).copied().unwrap_or(0);
                         work_batch.push((prev_us, ParallelTableWork {

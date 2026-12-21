@@ -20,6 +20,7 @@ use crate::new_column_guard::{
     evaluate_new_columns, guard_rejection_error, NewColumnAction, NewColumnGuardConfig,
 };
 use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
+use crate::runner::job_stream_init::reject_stateful_fresh_rescan;
 use crate::runner::pipeline_runner::{align_sink_table_schema, SyncRunnerConfig};
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::MultiTableVoqDriver;
@@ -304,6 +305,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             .table_id()
             .canonical_key();
         let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
+        reject_stateful_fresh_rescan("online recover-table", &tid, transform.as_deref(), cur_table_epoch)?;
         if let Some(ref mut tr) = transform {
             tr.reconcile_on_startup(cur_table_epoch)?;
         }

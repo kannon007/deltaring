@@ -9,8 +9,11 @@ use arrow_array::{
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema};
 use arrow_select::take::take_record_batch;
+use deltaring_connector::{extract_logical_type, LogicalType};
 
-pub(crate) use super::sink_cell::{append_mysql_cell, build_formatters, validate_mysql_txn_label};
+pub(crate) use super::sink_cell::{
+    append_mysql_cell, append_mysql_decimal_var_cell, build_formatters, validate_mysql_txn_label,
+};
 pub use super::sink_ddl::{
     field_to_mysql_sql, render_mysql_alter_table_sql, render_mysql_create_table_sql,
 };
@@ -44,6 +47,13 @@ fn field_is_case_insensitive_collation(field: &Field, target_schema: Option<&Sch
         .and_then(|tf| tf.metadata().get(MYSQL_COLLATION_META_KEY))
         .or_else(|| field.metadata().get(MYSQL_COLLATION_META_KEY));
     coll.is_some_and(|c| c.trim().to_ascii_lowercase().ends_with("_ci"))
+}
+
+fn field_is_decimal_var(field: &Field, target_schema: Option<&Schema>) -> bool {
+    extract_logical_type(field) == Some(LogicalType::DecimalVar)
+        || target_schema
+            .and_then(|ts| ts.fields().iter().find(|tf| tf.name().eq_ignore_ascii_case(field.name())))
+            .is_some_and(|tf| extract_logical_type(tf) == Some(LogicalType::DecimalVar))
 }
 
 pub(crate) fn dedup_mysql_batch(
@@ -111,6 +121,7 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
     let qcols: Vec<String> = schema.fields().iter().map(|f| quote_mysql_ident(f.name())).collect::<Result<_, _>>()?;
     let col_list = qcols.join(", ");
     let fmts = build_formatters(batch)?;
+    let dec_var: Vec<bool> = schema.fields().iter().map(|f| field_is_decimal_var(f, target_schema)).collect();
     let (step, max_bytes) = (chunk_rows.max(1), max_chunk_bytes.max(256));
     let (mut stmts, mut scratch) = (Vec::new(), String::new());
     let non_pk: Vec<usize> = schema.fields().iter().enumerate()
@@ -123,7 +134,7 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
         let upd_sets = non_pk.iter().map(|&i| format!("t.{} = s.{}", qcols[i], qcols[i])).collect::<Vec<_>>().join(", ");
         let s_cols = qcols.iter().map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
         let dup_tail = if non_pk.is_empty() {
-            format!(" ON DUPLICATE KEY UPDATE {} = {}", qcols[0], qcols[0])
+            format!(" ON DUPLICATE KEY UPDATE {} = VALUES({})", qcols[0], qcols[0])
         } else {
             format!(" ON DUPLICATE KEY UPDATE {}", non_pk.iter().map(|&i| format!("{} = VALUES({})", qcols[i], qcols[i])).collect::<Vec<_>>().join(", "))
         };
@@ -144,7 +155,11 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
                 src_sub.push_str("SELECT ");
                 for (c_idx, fmt) in fmts.iter().enumerate() {
                     if c_idx > 0 { src_sub.push_str(", "); }
-                    append_mysql_cell(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                    if dec_var[c_idx] {
+                        append_mysql_decimal_var_cell(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                    } else {
+                        append_mysql_cell(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                    }
                     src_sub.push_str(" AS ");
                     src_sub.push_str(&qcols[c_idx]);
                 }
@@ -188,7 +203,11 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
                 sql.push('(');
                 for (c_idx, fmt) in fmts.iter().enumerate() {
                     if c_idx > 0 { sql.push_str(", "); }
-                    append_mysql_cell(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                    if dec_var[c_idx] {
+                        append_mysql_decimal_var_cell(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                    } else {
+                        append_mysql_cell(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                    }
                 }
                 sql.push(')');
                 if in_chunk > 0 && sql.len() + tail.len() > max_bytes { sql.truncate(mark); break; }
@@ -221,6 +240,7 @@ pub(crate) fn render_mysql_delete_by_key_chunks(
     let lhs = if qpks.len() == 1 { qpks[0].clone() } else { format!("({})", qpks.join(", ")) };
     let prefix = format!("DELETE FROM {qdb}.{qtbl} WHERE {lhs} IN (");
     let fmts = build_formatters(&keys)?;
+    let dec_var: Vec<bool> = schema.fields().iter().map(|f| field_is_decimal_var(f, target_schema)).collect();
     let (step, max_bytes) = (chunk_rows.max(1), max_chunk_bytes.max(256));
     let (mut stmts, mut scratch, mut r) = (Vec::new(), String::new(), 0usize);
     while r < total_rows {
@@ -234,7 +254,11 @@ pub(crate) fn render_mysql_delete_by_key_chunks(
             if pk_idx.len() > 1 { sql.push('('); }
             for (pos, &c_idx) in pk_idx.iter().enumerate() {
                 if pos > 0 { sql.push_str(", "); }
-                append_mysql_cell(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch)?;
+                if dec_var[c_idx] {
+                    append_mysql_decimal_var_cell(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch)?;
+                } else {
+                    append_mysql_cell(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch)?;
+                }
             }
             if pk_idx.len() > 1 { sql.push(')'); }
             if in_chunk > 0 && sql.len() + 1 > max_bytes { sql.truncate(mark); break; }

@@ -123,15 +123,43 @@ impl MysqlBinlogStream {
             self.decoder.reset_cursors(c);
         }
         if !self.checksum_negotiated {
-            if self.client.execute("SET @source_binlog_checksum = 'CRC32'").is_ok()
-                || self.client.execute("SET @master_binlog_checksum = 'CRC32'").is_ok()
+            let crc32_ok = if self
+                .client
+                .execute("SET @source_binlog_checksum = 'CRC32', @master_binlog_checksum = 'CRC32'")
+                .is_ok()
             {
-                self.decoder.set_checksum_crc32(true);
+                true
             } else {
-                self.client
-                    .execute("SET @source_binlog_checksum = 'NONE'")
-                    .or_else(|_| self.client.execute("SET @master_binlog_checksum = 'NONE'"))
-                    .map_err(|e| ConnectorError::Transport(format!("binlog checksum negotiation failed: {e}")))?;
+                let s_ok = self.client.execute("SET @source_binlog_checksum = 'CRC32'").is_ok();
+                let m_ok = self.client.execute("SET @master_binlog_checksum = 'CRC32'").is_ok();
+                s_ok || m_ok
+            };
+            if crc32_ok {
+                let use_crc32 = match self.client.query("SELECT @@global.binlog_checksum") {
+                    Ok(qr) => qr
+                        .rows
+                        .first()
+                        .and_then(|r| r.first())
+                        .and_then(Option::as_deref)
+                        .map(|b| !b.trim_ascii().eq_ignore_ascii_case(b"NONE"))
+                        .unwrap_or(true),
+                    Err(MysqlError::Server { code: 1193, .. }) => false,
+                    Err(_) => true,
+                };
+                self.decoder.set_checksum_crc32(use_crc32);
+            } else {
+                let none_ok = self
+                    .client
+                    .execute("SET @source_binlog_checksum = 'NONE', @master_binlog_checksum = 'NONE'")
+                    .is_ok()
+                    || {
+                        let s_ok = self.client.execute("SET @source_binlog_checksum = 'NONE'").is_ok();
+                        let m_ok = self.client.execute("SET @master_binlog_checksum = 'NONE'").is_ok();
+                        s_ok || m_ok
+                    };
+                if !none_ok {
+                    return Err(ConnectorError::Transport("binlog checksum negotiation failed".into()));
+                }
                 self.decoder.set_checksum_crc32(false);
             }
             let hb_ns = self.heartbeat_period_ns();

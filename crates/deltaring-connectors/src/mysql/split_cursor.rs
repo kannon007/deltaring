@@ -1,9 +1,10 @@
 //! MySQL Primary-Key Split Cursor Tokens & Lexicographic Bound Predicates (`mysql::split_cursor`).
 
 use arrow_schema::{DataType, Field};
-use deltaring_connector::TableSpec;
+use deltaring_connector::{extract_logical_type, LogicalType, TableSpec};
 use serde::{Deserialize, Serialize};
 
+use super::sink_cell::is_valid_mysql_decimal_literal;
 use super::source::escape_mysql_str;
 use super::wire::MysqlError;
 
@@ -59,6 +60,14 @@ fn format_hex_token(hex_str: &str) -> Result<String, MysqlError> {
     Ok(format!("X'{hex_str}'"))
 }
 
+fn format_decimal_token(raw: &str) -> Result<String, MysqlError> {
+    let trimmed = raw.trim();
+    if !is_valid_mysql_decimal_literal(trimmed) {
+        return Err(MysqlError::Protocol(format!("invalid DECIMAL PK bound '{raw}'")));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn format_pk_bound_literal(field: &Field, tok: &MysqlPkToken) -> Result<String, MysqlError> {
     match (field.data_type(), tok) {
         (_, MysqlPkToken::RawBytesHex(h)) => format_hex_token(h),
@@ -70,8 +79,16 @@ fn format_pk_bound_literal(field: &Field, tok: &MysqlPkToken) -> Result<String, 
             let v: u64 = s.trim().parse().map_err(|_| MysqlError::Protocol(format!("invalid uint PK '{s}'")))?;
             Ok(v.to_string())
         }
+        (DataType::Decimal128(_, _) | DataType::Decimal256(_, _), MysqlPkToken::Text(s)) => {
+            format_decimal_token(s)
+        }
         (DataType::Binary | DataType::BinaryView | DataType::LargeBinary | DataType::FixedSizeBinary(_), MysqlPkToken::Text(h)) => {
             format_hex_token(h)
+        }
+        (_, MysqlPkToken::Text(s))
+            if extract_logical_type(field) == Some(LogicalType::DecimalVar) =>
+        {
+            format_decimal_token(s)
         }
         (_, MysqlPkToken::Text(s)) => escape_mysql_str(s),
     }

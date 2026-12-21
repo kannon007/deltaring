@@ -280,10 +280,13 @@ impl MysqlBinlogDecoder {
 
         if event_type == 15 {
             self.table_maps.clear();
-            if has_outer_checksum && pkt.len() >= 19 + 57 + 5 && pkt[pkt.len() - 5] == 1 {
+            if has_outer_checksum && pkt.len() >= 19 + 57 + 5 && matches!(pkt[pkt.len() - 5], 0 | 1) {
                 let n = pkt.len();
                 let expected = u32::from_le_bytes([pkt[n - 4], pkt[n - 3], pkt[n - 2], pkt[n - 1]]);
-                if crc32_ieee(&pkt[..n - 4]) == expected { self.checksum_bytes = 4; return Ok(DecodedBinlogOutcome::None); }
+                if crc32_ieee(&pkt[..n - 4]) == expected {
+                    self.checksum_bytes = usize::from(pkt[n - 5] == 1) * 4;
+                    return Ok(DecodedBinlogOutcome::None);
+                }
             }
             if has_outer_checksum && pkt.last() == Some(&0) { self.checksum_bytes = 0; }
             return Ok(DecodedBinlogOutcome::None);

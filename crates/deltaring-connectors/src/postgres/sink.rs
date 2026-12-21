@@ -256,6 +256,11 @@ impl<E: PgSqlExecutor> TransactionalTableSink for PgTransactionalSink<E> {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "PgTransactionalSink does not support WriteMode::OverwritePartition".into(),
+            ));
+        }
         let clean = validate_txn_label(txn_label).map_err(pg_err)?.to_string();
         self.abort_active_tx()?;
         self.ensure_ledger_table()?;

@@ -85,6 +85,48 @@ fn append_escaped_mysql_str(out: &mut String, s: &str, replace_t: bool) {
     out.push('\'');
 }
 
+pub(crate) fn is_valid_mysql_decimal_literal(s: &str) -> bool {
+    let body = s.strip_prefix('-').unwrap_or(s);
+    match body.split_once('.') {
+        Some((int_part, frac_part)) => {
+            !int_part.is_empty()
+                && !frac_part.is_empty()
+                && int_part.bytes().all(|b| b.is_ascii_digit())
+                && frac_part.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()),
+    }
+}
+
+pub(crate) fn append_mysql_decimal_var_cell(
+    out: &mut String,
+    array: &dyn Array,
+    fmt_opt: Option<&ArrayFormatter<'_>>,
+    row: usize,
+    scratch: &mut String,
+) -> Result<(), MysqlError> {
+    if array.is_null(row) {
+        out.push_str("NULL");
+        return Ok(());
+    }
+    let raw_opt = match array.data_type() {
+        DataType::Utf8 => Some(array.as_any().downcast_ref::<StringArray>().unwrap().value(row)),
+        DataType::LargeUtf8 => Some(array.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row)),
+        DataType::Utf8View => Some(array.as_any().downcast_ref::<StringViewArray>().unwrap().value(row)),
+        _ => None,
+    };
+    if let Some(raw) = raw_opt {
+        let trimmed = raw.trim();
+        if !is_valid_mysql_decimal_literal(trimmed) {
+            return Err(MysqlError::Protocol(format!("invalid MySQL DECIMAL literal '{raw}'")));
+        }
+        out.push_str(trimmed);
+        Ok(())
+    } else {
+        append_mysql_cell(out, array, fmt_opt, row, scratch)
+    }
+}
+
 pub(crate) fn append_mysql_cell(
     out: &mut String,
     array: &dyn Array,
@@ -158,6 +200,15 @@ pub(crate) fn append_mysql_cell(
         D::LargeBinary => append_hex_literal(out, array.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row)),
         D::BinaryView => append_hex_literal(out, array.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row)),
         D::FixedSizeBinary(_) => append_hex_literal(out, array.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(row)),
+        D::Decimal128(_, _) | D::Decimal256(_, _) => {
+            let formatter = fmt_opt.ok_or_else(|| MysqlError::Protocol("missing Arrow formatter".into()))?;
+            scratch.clear();
+            formatter.value(row).write(scratch).map_err(|e| MysqlError::Protocol(e.to_string()))?;
+            if !is_valid_mysql_decimal_literal(scratch) {
+                return Err(MysqlError::Protocol(format!("invalid MySQL DECIMAL literal '{scratch}'")));
+            }
+            out.push_str(scratch);
+        }
         dt => {
             let formatter = fmt_opt.ok_or_else(|| MysqlError::Protocol("missing Arrow formatter".into()))?;
             scratch.clear();

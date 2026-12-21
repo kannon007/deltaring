@@ -189,7 +189,7 @@ fn parse_tz_suffix(time_and_tz: &str) -> Option<(&str, i64)> {
         (hh, mm, ss)
     } else if tz_body.len() == 2 {
         (parse_two_digit_u32(tz_body)?, 0, 0)
-    } else if tz_body.len() == 4 {
+    } else if tz_body.len() == 4 && tz_body.is_ascii() {
         (parse_two_digit_u32(&tz_body[..2])?, parse_two_digit_u32(&tz_body[2..])?, 0)
     } else {
         return None;

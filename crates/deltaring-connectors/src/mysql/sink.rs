@@ -270,6 +270,11 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "MysqlTransactionalSink does not support WriteMode::OverwritePartition".into(),
+            ));
+        }
         let clean = validate_mysql_txn_label(txn_label).map_err(my_err)?.to_string();
         self.abort_active_tx()?;
         self.ensure_ledger_table()?;

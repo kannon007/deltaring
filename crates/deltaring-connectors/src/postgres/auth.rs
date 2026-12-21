@@ -132,6 +132,7 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
     let user = cfg.user.as_str();
     let auth_credential = cfg.auth_credential.as_deref();
     let mut scram_client: Option<ScramSha256Client> = None;
+    let mut auth_ok = false;
     let mut server_version: Option<String> = None;
     let mut server_version_num: Option<u32> = None;
     loop {
@@ -151,8 +152,10 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                                 ));
                             }
                         }
+                        auth_ok = true;
                     }
                     3 => {
+                        auth_ok = false;
                         let cred = auth_credential.ok_or_else(|| {
                             PgWalError::Protocol("server requested cleartext auth but none configured".into())
                         })?;
@@ -162,6 +165,7 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         send_startup_frame(stream, b'p', &payload)?;
                     }
                     5 => {
+                        auth_ok = false;
                         if body.len() < 8 {
                             return Err(PgWalError::Protocol("truncated MD5 salt in AuthenticationMD5Password".into()));
                         }
@@ -176,6 +180,7 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         send_startup_frame(stream, b'p', &payload)?;
                     }
                     10 => {
+                        auth_ok = false;
                         let mechs = parse_sasl_mechanisms(&body[4..]);
                         if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
                             return Err(PgWalError::Protocol(format!(
@@ -246,6 +251,11 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                 )));
             }
             b'Z' => {
+                if !auth_ok || scram_client.as_ref().is_some_and(|sc| !sc.is_verified()) {
+                    return Err(PgWalError::Protocol(
+                        "PostgreSQL sent ReadyForQuery before completing authentication".into(),
+                    ));
+                }
                 let tx_status = body.first().copied().unwrap_or(b'I');
                 let capabilities = PgServerCapabilities::detect(
                     cfg.flavor,

@@ -31,7 +31,7 @@ pub(crate) fn days_from_civil_mysql(year: i64, month: u32, day: u32) -> Option<i
     let (m, d) = (i64::from(month), i64::from(day));
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    i32::try_from(era * 146_097 + doe - 719_468).ok()
+    i32::try_from(era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?).ok()
 }
 
 pub(crate) fn parse_mysql_date(s: &str) -> Option<i32> {
@@ -173,7 +173,11 @@ pub fn mysql_col_to_arrow_field(col: &DiscoveredMysqlColumn, force_nullable: boo
             _ => Field::new(&col.name, DataType::Utf8View, nullable),
         },
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" | "bit" => Field::new(&col.name, DataType::BinaryView, nullable),
-        "geometry" | "point" | "linestring" | "polygon" => with_logical_type(Field::new(&col.name, DataType::BinaryView, nullable), LogicalType::Geometry),
+        "geometry" | "point" | "linestring" | "polygon"
+        | "multipoint" | "multilinestring" | "multipolygon"
+        | "geomcollection" | "geometrycollection" => {
+            with_logical_type(Field::new(&col.name, DataType::BinaryView, nullable), LogicalType::Geometry)
+        }
         _ => Field::new(&col.name, DataType::Utf8View, nullable),
     }
 }

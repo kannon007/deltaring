@@ -56,6 +56,7 @@ impl PendingWalBatch {
     fn into_event(self, pipeline_id: u32) -> Result<CdcEvent, ConnectorError> {
         let mut db = self.cols.finish(pipeline_id, self.table_ord, pg_ts_us_to_unix_us(self.last_ts_us)).map_err(pg_err)?;
         db.z_weights = Some(ScalarBuffer::from(self.weights));
+        db.envelope.flags |= deltaring_core::frame_flags::HAS_Z_WEIGHTS;
         Ok(CdcEvent::Data { xid: self.xid, table: self.table_id, cursor: self.last_cur, batch: ChangelogBatch::from_deltaring(db).with_row_kinds(ScalarBuffer::from(self.kinds)) })
     }
 }
@@ -842,5 +843,51 @@ mod tests {
         let d4 = batches[2].column(1).as_any().downcast_ref::<Decimal128Array>().unwrap();
         assert_eq!(d4.data_type(), &DataType::Decimal128(10, 4));
         assert_eq!(d4.value(0), 12_345);
+    }
+
+    #[test]
+    fn pending_wal_batch_into_event_sets_has_z_weights_flag_for_sidecar_ipc() {
+        use std::io::Cursor;
+        use deltaring_connector::{SidecarFrame, SidecarFrameReader, SidecarFrameWriter};
+        use deltaring_core::frame_flags;
+
+        let cols = vec![
+            PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 },
+            PgColumn { flags: 0, name: "val".into(), type_oid: 25, atttypmod: -1 },
+        ];
+        let (rel, entry) = make_tracked_table("items", 77, cols, &["id"]);
+        let key = ("public".to_string(), "items".to_string());
+        let mut tables = BTreeMap::from([(key.clone(), entry)]);
+        let rel_to_key = BTreeMap::from([(77u32, key)]);
+        let rel_meta = BTreeMap::from([(77u32, rel)]);
+        let (mut pending, mut queued) = (None, VecDeque::new());
+
+        dispatch_insert(
+            &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(10), None,
+            &mut queued, 77, &[TupleField::Text(b"1"), TupleField::Text(b"a")],
+            OpaqueCursor::from_u64(10),
+        ).unwrap();
+        dispatch_delete(
+            &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(10), None,
+            &mut queued, 77, &OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"a")]),
+            OpaqueCursor::from_u64(20),
+        ).unwrap();
+        flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
+
+        let CdcEvent::Data { batch, .. } = queued.pop_front().unwrap() else {
+            panic!("expected Data event");
+        };
+        assert_eq!(batch.batch.z_weights.as_ref().unwrap().as_ref(), &[1, -1]);
+        assert_ne!(
+            batch.batch.envelope.flags & frame_flags::HAS_Z_WEIGHTS,
+            0,
+            "PendingWalBatch::into_event must set frame_flags::HAS_Z_WEIGHTS"
+        );
+
+        let mut wire = Vec::new();
+        SidecarFrameWriter::new(&mut wire).write_batch(&batch.batch).unwrap();
+        let frame = SidecarFrameReader::new(Cursor::new(&wire)).read_frame().unwrap().unwrap();
+        let SidecarFrame::Batch(decoded) = frame else { panic!("expected SidecarFrame::Batch"); };
+        assert_eq!(decoded.z_weights.as_ref().unwrap().as_ref(), &[1, -1]);
     }
 }

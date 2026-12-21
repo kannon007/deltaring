@@ -284,6 +284,7 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 
 pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
     let s = raw.trim();
+    if !s.is_ascii() { return None; }
     let b = s.as_bytes();
     if s.len() < 19
         || b.get(4) != Some(&b'-')
@@ -327,6 +328,7 @@ pub(crate) fn parse_iso8601_ms(raw: &str) -> Option<i64> {
             _ => None,
         })?;
         let off = &rest[1..];
+        if !off.is_ascii() { return None; }
         let (tz_h_str, tz_m_str) = if off.len() == 5 && off.as_bytes()[2] == b':' {
             (&off[0..2], &off[3..5])
         } else if off.len() == 4 {
@@ -459,5 +461,10 @@ mod tests {
         assert_eq!(parse_iso8601_ms("2026-01-15T12:00:00+25:00"), None);
         assert_eq!(parse_iso8601_ms("2026-01-15T12:00:00Zextra"), None);
         assert_eq!(parse_iso8601_ms("not-a-timestamp"), None);
+        // Multi-byte UTF-8 timezone strings must return None without char-boundary panics
+        assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00+a\u{00e9}a"), None);
+        assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00+\u{00e9}:00"), None);
+        assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00+00:\u{00e9}"), None);
+        assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00-\u{00e9}a:b"), None);
     }
 }

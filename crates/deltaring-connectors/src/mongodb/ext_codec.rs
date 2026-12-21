@@ -91,6 +91,9 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 /// Pure-Rust RFC3339 / ISO-8601 UTC/offset timestamp parser returning epoch milliseconds.
 pub(crate) fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let s = raw.trim();
+    if !s.is_ascii() {
+        return None;
+    }
     let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
         (-1i64, r)
     } else if let Some(r) = s.strip_prefix('+') {
@@ -138,6 +141,9 @@ pub(crate) fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     } else if tail.starts_with('+') || tail.starts_with('-') {
         let tz_sign = if tail.starts_with('-') { -1i64 } else { 1i64 };
         let tz = &tail[1..];
+        if !tz.is_ascii() {
+            return None;
+        }
         let (th, tm) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
             (tz[0..2].parse::<i64>().ok()?, tz[3..5].parse::<i64>().ok()?)
         } else if tz.len() == 4 {

@@ -20,6 +20,7 @@ const MAX_BACKOFF_MS: u64 = 2_000;
 pub(super) struct PreparedBulkChunk {
     pub(super) ndjson: Vec<u8>,
     pub(super) item_spans: Vec<(usize, usize, bool)>,
+    pub(super) delivered: AtomicBool,
 }
 
 #[derive(Default)]
@@ -36,6 +37,7 @@ impl LaneBuilder {
             self.chunks.push(PreparedBulkChunk {
                 ndjson: std::mem::take(&mut self.cur_ndjson),
                 item_spans: std::mem::take(&mut self.cur_spans),
+                delivered: AtomicBool::new(false),
             });
             self.cur_ids.clear();
         }

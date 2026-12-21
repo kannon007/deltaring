@@ -316,8 +316,13 @@ impl TransactionalTableSink for KafkaTransactionalSink {
         &mut self,
         _txn_label: &str,
         epoch_id: u64,
-        _mode: WriteMode,
+        mode: WriteMode,
     ) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "KafkaTransactionalSink does not support WriteMode::OverwriteTable/OverwritePartition (append-only stream sink)".into(),
+            ));
+        }
         self.active_epoch = Some(epoch_id);
         self.staged_rows = 0;
         self.txn_partitions.clear();
@@ -523,6 +528,14 @@ mod tests {
 
         // 2) Partial multi-leader failure: Leader 1 (part 0) succeeds, Leader 2 (part 1) fails (code 10).
         // next_seq[0] MUST advance to 1 while next_seq[1] remains absent/0.
+        assert!(matches!(
+            sink_ipc.begin_epoch("ow_tbl", 9, WriteMode::OverwriteTable),
+            Err(ConnectorError::PreflightRejected(_))
+        ));
+        assert!(matches!(
+            sink_ipc.begin_epoch("ow_part", 10, WriteMode::OverwritePartition("dt=2026-01-01".into())),
+            Err(ConnectorError::PreflightRejected(_))
+        ));
         err1.store(10, Ordering::Relaxed);
         let mut sink_json = KafkaTransactionalSink::connect(cfg_ipc, Arc::new(JsonlCodec)).unwrap();
         let rb2 = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![10, 20]))]).unwrap();

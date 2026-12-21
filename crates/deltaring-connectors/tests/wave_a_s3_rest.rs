@@ -1716,3 +1716,155 @@ fn iceberg_rest_cold_restart_abort_preserves_live_parquet_after_409_retry_ambigu
     assert_eq!(ids, vec![1, 2, 42, 43], "S3 must remain completely readable after cold-restart abort");
 }
 
+#[test]
+fn p1_iceberg_rest_sink_overwrite_table_replaces_manifests_empty_truncates_and_rejects_partition() {
+    let dir = ScopedTempDir::new("rest_overwrite_p1");
+    let backend: Arc<dyn SyncObjectBackend> =
+        Arc::new(deltaring_connectors::lakehouse::LocalFsBackend::open_or_create(&dir.0).unwrap());
+    let table_loc = backend.root_uri().to_string();
+    let meta_state: Arc<Mutex<Option<TableMetadataV2>>> = Arc::new(Mutex::new(None));
+    let inject_409_on_ep2 = Arc::new(AtomicBool::new(true));
+    let (ms, c409, loc_bg) = (Arc::clone(&meta_state), Arc::clone(&inject_409_on_ep2), table_loc.clone());
+
+    let rest_srv = MockHttpServer::start(move |req| {
+        if req.target.starts_with("/v1/config") {
+            return MockResp::json(200, r#"{"defaults":{},"overrides":{}}"#);
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces" {
+            return MockResp::json(200, r#"{"namespace":["ns"],"properties":{}}"#);
+        }
+        if req.method == "GET" && req.target == "/v1/namespaces/ns/tables/ow_tbl" {
+            let g = ms.lock().unwrap();
+            return match &*g {
+                Some(m) => MockResp::json(200, serde_json::json!({ "metadata": m }).to_string()),
+                None => MockResp::json(404, r#"{"error":{"message":"not found"}}"#),
+            };
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/ns/tables" {
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let schema: IcebergSchema = serde_json::from_value(v["schema"].clone()).unwrap();
+            let pspec: IcebergPartitionSpec = v.get("partition-spec")
+                .and_then(|x| serde_json::from_value(x.clone()).ok())
+                .unwrap_or(IcebergPartitionSpec { spec_id: 0, fields: Vec::new() });
+            let last_col = schema.fields.iter().map(|f| f.id).max().unwrap_or(0);
+            let meta = TableMetadataV2 {
+                format_version: 2, table_uuid: "33333333-3333-4333-8333-333333333333".into(),
+                location: loc_bg.clone(), last_sequence_number: 0, last_updated_ms: 1000,
+                last_column_id: last_col, current_schema_id: schema.schema_id, schemas: vec![schema],
+                default_spec_id: pspec.spec_id, partition_specs: vec![pspec], last_partition_id: 999,
+                default_sort_order_id: 0, sort_orders: Vec::new(), properties: BTreeMap::new(),
+                current_snapshot_id: None, refs: BTreeMap::new(), snapshots: Vec::new(),
+                snapshot_log: Vec::new(), metadata_log: Vec::new(),
+            };
+            *ms.lock().unwrap() = Some(meta.clone());
+            return MockResp::json(200, serde_json::json!({ "metadata": meta }).to_string());
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/ns/tables/ow_tbl" {
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            let mut g = ms.lock().unwrap();
+            let m = g.as_mut().unwrap();
+            let is_ep2 = v["updates"].as_array().into_iter().flatten().any(|u| {
+                u["action"] == "add-snapshot"
+                    && u["snapshot"]["summary"]["deltaring.epoch_id"] == "2"
+            });
+            if is_ep2 && c409.swap(false, Ordering::SeqCst) {
+                m.last_sequence_number += 1;
+                return MockResp::json(409, r#"{"error":{"message":"conflict","code":409}}"#);
+            }
+            for upd in v["updates"].as_array().into_iter().flatten() {
+                if upd["action"] == "add-snapshot" {
+                    let snap: IcebergSnapshot = serde_json::from_value(upd["snapshot"].clone()).unwrap();
+                    m.last_sequence_number = m.last_sequence_number.max(snap.sequence_number);
+                    m.snapshot_log.push(IcebergSnapshotLogEntry { timestamp_ms: snap.timestamp_ms, snapshot_id: snap.snapshot_id });
+                    m.snapshots.push(snap);
+                } else if upd["action"] == "set-snapshot-ref" {
+                    let sid = upd["snapshot-id"].as_i64().unwrap();
+                    m.current_snapshot_id = Some(sid);
+                    m.refs.insert("main".into(), IcebergSnapshotRef { snapshot_id: sid, ref_type: "branch".into() });
+                }
+            }
+            return MockResp::json(200, serde_json::json!({ "metadata": &*m }).to_string());
+        }
+        MockResp::text(404, "not found")
+    });
+
+    let client = IcebergRestClient::connect(IcebergRestClientConfig::new(rest_srv.base_url())).unwrap();
+    let tid = TableId::new("ns", "ow_tbl");
+    let mut sink = IcebergRestSink::new(client.clone(), Arc::clone(&backend), tid.clone(), vec!["id".into()], Vec::new());
+
+    // 1) OverwritePartition must be rejected with PreflightRejected
+    let err_part = sink
+        .begin_epoch("ep_part", 99, WriteMode::OverwritePartition("dt=2026-01-01".into()))
+        .unwrap_err();
+    assert!(matches!(err_part, deltaring_connector::ConnectorError::PreflightRejected(_)), "expected PreflightRejected, got {err_part:?}");
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8View, false),
+    ]));
+    sink.apply_plan(&tid, &TableSchemaPlan::CreateTable { schema: Arc::clone(&schema), pk_columns: vec!["id".into()] }).unwrap();
+
+    let read_ids = || -> Vec<i64> {
+        let mut src = IcebergRestSource::open(&client, Arc::clone(&backend), tid.clone(), vec!["id".into()], 128, None).unwrap();
+        let spec = deltaring_connector::SourceMetadata::table_spec(&mut src, &tid).unwrap();
+        let mut out = Vec::new();
+        let mut cur = None;
+        while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 100).unwrap() {
+            cur = Some(nc);
+            for item in src.read_split(&spec, &sp).unwrap() {
+                let db = item.unwrap();
+                let col = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                out.extend_from_slice(col.values());
+            }
+        }
+        out.sort_unstable();
+        out
+    };
+
+    // 2) Epoch 1: Append [101, 102, 103]
+    let b1 = RecordBatch::try_new(Arc::clone(&schema), vec![
+        Arc::new(Int64Array::from(vec![101, 102, 103])),
+        Arc::new(StringViewArray::from(vec!["a", "b", "c"])),
+    ]).unwrap();
+    sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b1)).unwrap();
+    let tok1 = sink.prepare_epoch("ep1", 1).unwrap();
+    sink.commit_epoch(&tok1).unwrap();
+    assert_eq!(read_ids(), vec![101, 102, 103]);
+
+    // 3) Epoch 2: Non-empty OverwriteTable [201, 202] (with 409 conflict retry) replaces Epoch 1 completely!
+    let b2 = RecordBatch::try_new(Arc::clone(&schema), vec![
+        Arc::new(Int64Array::from(vec![201, 202])),
+        Arc::new(StringViewArray::from(vec!["x", "y"])),
+    ]).unwrap();
+    sink.begin_epoch("ep2", 2, WriteMode::OverwriteTable).unwrap();
+    sink.write_op(SinkWriteOp::Append(&b2)).unwrap();
+    let tok2 = sink.prepare_epoch("ep2", 2).unwrap();
+    let rec2 = sink.commit_epoch(&tok2).unwrap();
+    assert_eq!(rec2.physical_rows_written, 2);
+    assert_eq!(sink.last_conflict_retries(), 1);
+    assert_eq!(read_ids(), vec![201, 202], "OverwriteTable must discard prior manifests");
+    {
+        let m = meta_state.lock().unwrap();
+        let snap = m.as_ref().unwrap().snapshots.last().unwrap();
+        assert_eq!(snap.summary.get("operation").map(String::as_str), Some("overwrite"));
+        assert_eq!(snap.summary.get("total-records").map(String::as_str), Some("2"));
+        assert_eq!(snap.summary.get("total-data-files").map(String::as_str), Some("1"));
+    }
+
+    // 4) Epoch 3: Empty OverwriteTable (0 rows / TRUNCATE) replaces manifests with empty manifest list!
+    sink.begin_epoch("ep3", 3, WriteMode::OverwriteTable).unwrap();
+    let tok3 = sink.prepare_epoch("ep3", 3).unwrap();
+    let rec3 = sink.commit_epoch(&tok3).unwrap();
+    assert_eq!(rec3.physical_rows_written, 0);
+    assert_eq!(read_ids(), Vec::<i64>::new(), "empty OverwriteTable must truncate table to 0 rows");
+    {
+        let m = meta_state.lock().unwrap();
+        let snap = m.as_ref().unwrap().snapshots.last().unwrap();
+        assert_eq!(snap.summary.get("operation").map(String::as_str), Some("overwrite"));
+        assert_eq!(snap.summary.get("total-records").map(String::as_str), Some("0"));
+        assert_eq!(snap.summary.get("total-data-files").map(String::as_str), Some("0"));
+    }
+}
+
+

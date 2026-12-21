@@ -61,6 +61,14 @@ pub(crate) fn merge_job_id_for_label(txn_label: &str) -> String {
         .map_or_else(|| format!("deltaring_m_{clean}"), |r| format!("deltaring_m_{r}"))
 }
 
+pub(crate) fn truncate_job_id_for_label(txn_label: &str) -> String {
+    let clean = sanitize_bq_job_id(txn_label);
+    let raw = clean
+        .strip_prefix("deltaring_")
+        .map_or_else(|| format!("deltaring_t_{clean}"), |r| format!("deltaring_t_{r}"));
+    sanitize_bq_job_id(&raw)
+}
+
 /// Renders an atomic, deduplicating BigQuery `MERGE INTO` statement using `_dr_seq` last-write-wins
 /// `QUALIFY ROW_NUMBER()` and null-safe `IS NOT DISTINCT FROM` PK matching.
 pub(crate) fn build_merge_sql(

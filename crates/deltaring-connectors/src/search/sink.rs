@@ -36,13 +36,20 @@ struct StagedBatch {
     batch: RecordBatch, signs: Option<Vec<i8>>, all_delete: bool, force_append_id: bool, col_mask: Option<Vec<bool>>,
 }
 
+struct PreparedSearchEpoch {
+    txn_label: String,
+    epoch_id: u64,
+    lanes: Vec<Vec<PreparedBulkChunk>>,
+    overwrite_done: bool,
+}
+
 /// Pure Safe-Rust parallel `_bulk` Elasticsearch / OpenSearch transactional sink.
 pub struct ElasticsearchSink {
     client: SearchHttpClient, table_id: TableId, index: String, id_columns: Vec<String>,
     id_delimiter: String, partial_update: bool, refresh: String, max_bulk_docs: usize,
     max_bulk_bytes: usize, parallel_workers: usize, target_schema: Option<SchemaRef>,
     active_epoch: Option<(String, u64, WriteMode)>, staged_ops: Vec<StagedBatch>,
-    prepared_lanes: Option<(u64, Vec<Vec<PreparedBulkChunk>>)>,
+    prepared_lanes: Option<PreparedSearchEpoch>,
 }
 
 impl ElasticsearchSink {
@@ -237,19 +244,24 @@ impl TransactionalTableSink for ElasticsearchSink {
         let lanes = self.encode_staged_lanes(txn_label, staged)?;
         let overwrite_table = mode == WriteMode::OverwriteTable;
         let noop = lanes.is_empty() && !overwrite_table;
-        self.prepared_lanes = Some((epoch_id, lanes));
+        self.prepared_lanes = Some(PreparedSearchEpoch {
+            txn_label: txn_label.to_string(), epoch_id, lanes, overwrite_done: false,
+        });
         let payload = SearchPreparedPayload { txn_label: txn_label.to_string(), epoch_id, overwrite_table, noop };
         Ok(PreparedToken(serde_json::to_vec(&payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?))
     }
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
         let p: SearchPreparedPayload = serde_json::from_slice(&token.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        self.active_epoch = None;
         if p.noop {
+            self.active_epoch = None;
             self.prepared_lanes = None;
             return Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
-        if p.overwrite_table {
+        let prep = self.prepared_lanes.as_mut()
+            .filter(|pl| pl.epoch_id == p.epoch_id && pl.txn_label == p.txn_label)
+            .ok_or_else(|| ConnectorError::Transport("Elasticsearch prepared chunks missing; replay epoch".into()))?;
+        if p.overwrite_table && !prep.overwrite_done {
             let ref_path = SearchHttpClient::index_path(&self.index, "/_refresh");
             let ref_resp = self.client.request(HttpMethod::Post, &ref_path, None, b"")?;
             if !(200..300).contains(&ref_resp.status) && ref_resp.status != 404 {
@@ -260,15 +272,22 @@ impl TransactionalTableSink for ElasticsearchSink {
             if !(200..300).contains(&resp.status) && resp.status != 404 {
                 return Err(ConnectorError::Transport(format!("Elasticsearch _delete_by_query failed with HTTP {}: {}", resp.status, resp.body_lossy())));
             }
+            prep.overwrite_done = true;
         }
-        let (_, lanes) = self.prepared_lanes.take().filter(|(eid, _)| *eid == p.epoch_id)
-            .ok_or_else(|| ConnectorError::Transport("Elasticsearch prepared chunks missing; replay epoch".into()))?;
         let bulk_path = if self.refresh == "false" { "/_bulk".to_string() } else { format!("/_bulk?refresh={}", self.refresh) };
         let aborted = AtomicBool::new(false);
+        let lanes = &prep.lanes;
         let total_rows = if lanes.len() <= 1 {
             let mut rows = 0u64;
             if let Some(chunks) = lanes.first() {
-                for c in chunks { rows += send_bulk_chunk_with_retry(&self.client, &bulk_path, c, &aborted)?; }
+                for c in chunks {
+                    if c.delivered.load(Ordering::Acquire) {
+                        rows += c.item_spans.len() as u64;
+                        continue;
+                    }
+                    rows += send_bulk_chunk_with_retry(&self.client, &bulk_path, c, &aborted)?;
+                    c.delivered.store(true, Ordering::Release);
+                }
             }
             rows
         } else {
@@ -278,8 +297,12 @@ impl TransactionalTableSink for ElasticsearchSink {
                     s.spawn(move || -> Result<u64, ConnectorError> {
                         let mut rows = 0u64;
                         for c in lane_chunks {
+                            if c.delivered.load(Ordering::Acquire) {
+                                rows += c.item_spans.len() as u64;
+                                continue;
+                            }
                             match send_bulk_chunk_with_retry(&cli, bp, c, ab) {
-                                Ok(n) => rows += n,
+                                Ok(n) => { c.delivered.store(true, Ordering::Release); rows += n; }
                                 Err(e) => { ab.store(true, Ordering::Release); return Err(e); }
                             }
                         }
@@ -291,6 +314,8 @@ impl TransactionalTableSink for ElasticsearchSink {
                 })
             })?
         };
+        self.prepared_lanes = None;
+        self.active_epoch = None;
         Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: total_rows, skipped_duplicate: false })
     }
 

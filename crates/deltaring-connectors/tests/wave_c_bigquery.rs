@@ -1676,3 +1676,90 @@ fn r1_wavec_bigquery_p0_p1_regressions() {
     assert!(!err_dyn_gce.contains(&dyn_gce_tok[..12]), "dynamic GCE bearer token leaked: {err_dyn_gce}");
     assert!(err_dyn_gce.contains("***REDACTED***"), "dynamic GCE bearer must be redacted: {err_dyn_gce}");
 }
+
+#[test]
+fn p1_bigquery_overwrite_table_with_keyed_mutations_truncates_idempotently_before_merge() {
+    let seen_queries: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_jobs: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let deleted_tables: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_merge_once = Arc::new(AtomicBool::new(true));
+    let (sq_bg, sj_bg, dt_bg, fm_bg) = (
+        Arc::clone(&seen_queries),
+        Arc::clone(&seen_jobs),
+        Arc::clone(&deleted_tables),
+        Arc::clone(&fail_merge_once),
+    );
+    let srv = MockHttpServer::start(move |req| {
+        if req.method == "POST" && req.path.ends_with("/tables") {
+            return MockResp::json(200, &json!({}));
+        }
+        if req.method == "POST" && req.path.contains("uploadType=") {
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": "load_stg" }, "status": { "state": "DONE" } }));
+        }
+        if req.method == "POST" && req.path.ends_with("/jobs") {
+            let body: Value = serde_json::from_slice(&req.body).unwrap();
+            let jid = body.pointer("/jobReference/jobId").unwrap().as_str().unwrap().to_string();
+            let sql = body.pointer("/configuration/query/query").unwrap().as_str().unwrap().to_string();
+            sq_bg.lock().unwrap().push((jid.clone(), sql.clone()));
+            let mut jobs = sj_bg.lock().unwrap();
+            if jobs.contains_key(&jid) {
+                return MockResp::json(409, &json!({ "error": { "code": 409 } }));
+            }
+            if sql.starts_with("MERGE INTO") && fm_bg.swap(false, Ordering::SeqCst) {
+                return MockResp::json(503, &json!({ "error": "transient merge failure" }));
+            }
+            let done = json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } });
+            jobs.insert(jid, done.clone());
+            return MockResp::json(200, &done);
+        }
+        if req.method == "GET" && req.path.contains("/jobs/") {
+            let jid = req.path.split('?').next().unwrap().rsplit('/').next().unwrap();
+            if let Some(job) = sj_bg.lock().unwrap().get(jid) {
+                return MockResp::json(200, job);
+            }
+            return MockResp::json(404, &json!({}));
+        }
+        if req.method == "DELETE" && req.path.contains("/tables/") {
+            let tbl = req.path.rsplit('/').next().unwrap().to_string();
+            dt_bg.lock().unwrap().push(tbl);
+            return MockResp::json(204, &json!({}));
+        }
+        MockResp::json(404, &json!({}))
+    });
+
+    let cfg = make_bq_sink_cfg(&srv.base_url);
+    let tid = TableId::with_catalog("proj-test", "analytics", "orders");
+    let mut sink = BigQuerySink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+    let b_ups = sample_orders_batch(&[1, 2], &["a", "b"], &[10.0, 20.0]);
+    let b_del = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![2]))],
+    ).unwrap();
+
+    sink.begin_epoch("deltaring_p1_t0_e9", 9, WriteMode::OverwriteTable).unwrap();
+    sink.write_op(SinkWriteOp::Upsert { batch: &b_ups, changed_cols_mask: None }).unwrap();
+    sink.write_op(SinkWriteOp::DeleteByKey(&b_del)).unwrap();
+    let tok = sink.prepare_epoch("deltaring_p1_t0_e9", 9).unwrap();
+
+    // Attempt 1: TRUNCATE succeeds, MERGE hits transient 503; staging table MUST NOT be deleted yet.
+    assert!(sink.commit_epoch(&tok).is_err(), "transient MERGE 503 must fail attempt 1");
+    assert!(deleted_tables.lock().unwrap().is_empty(), "staging table must remain until MERGE succeeds");
+
+    // Attempt 2: TRUNCATE jobId hits 409 (polled DONE, NOT re-executed), MERGE succeeds, staging deleted.
+    let rec = sink.commit_epoch(&tok).unwrap();
+    assert!(!rec.skipped_duplicate);
+    assert_eq!(rec.physical_rows_written, 3);
+    assert_eq!(deleted_tables.lock().unwrap().len(), 1, "staging table must be deleted after MERGE");
+
+    // Attempt 3: Replay of same token -> both jobIds return 409 -> skipped_duplicate = true!
+    let replay = sink.commit_epoch(&tok).unwrap();
+    assert!(replay.skipped_duplicate);
+    assert_eq!(replay.physical_rows_written, 0);
+
+    let qs = seen_queries.lock().unwrap();
+    assert_eq!(qs[0].0, "deltaring_t_p1_t0_e9");
+    assert!(qs[0].1.starts_with("TRUNCATE TABLE `proj-test`.`analytics`.`orders`"), "expected TRUNCATE first: {:?}", qs[0]);
+    assert_eq!(qs[1].0, "deltaring_m_p1_t0_e9");
+    assert!(qs[1].1.starts_with("MERGE INTO `proj-test`.`analytics`.`orders`"), "expected MERGE second: {:?}", qs[1]);
+    assert_ne!(qs[0].0, qs[1].0, "TRUNCATE and MERGE must use distinct deterministic jobIds");
+}

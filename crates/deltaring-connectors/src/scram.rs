@@ -28,13 +28,24 @@ fn escape_scram_username(username: &str) -> Result<String, String> {
 }
 
 /// Pure Safe-Rust `SCRAM-SHA-256` (RFC 7677) client authenticator without channel binding (`n,,`).
-#[derive(Debug)]
 pub struct ScramSha256Client {
     password: String,
     client_nonce: String,
     client_first_bare: String,
     expected_server_sig: Option<[u8; 32]>,
     verified: bool,
+}
+
+impl std::fmt::Debug for ScramSha256Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScramSha256Client")
+            .field("password", &"[REDACTED]")
+            .field("client_nonce", &self.client_nonce)
+            .field("client_first_bare", &self.client_first_bare)
+            .field("expected_server_sig", &self.expected_server_sig.as_ref().map(|_| "[REDACTED]"))
+            .field("verified", &self.verified)
+            .finish()
+    }
 }
 
 impl ScramSha256Client {
@@ -179,5 +190,14 @@ mod tests {
         assert!(c.process_server_first("r=wrong999,s=AAAA,i=4096").is_err());
         assert!(c.process_server_first("r=abc123xyz,s=AAAA,i=99999999").is_err());
         assert!(c.process_server_first("r=abc123xyz,s=AAAA,i=10").is_err());
+    }
+
+    #[test]
+    fn scram_debug_redacts_password() {
+        let ephem_pw = ["ephem", "scram", "secret", "841"].join("_");
+        let client = ScramSha256Client::with_nonce("alice", &ephem_pw, "nonce123".into()).unwrap();
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains(&ephem_pw), "ScramSha256Client Debug leaked password: {dbg}");
+        assert!(dbg.contains("[REDACTED]"), "ScramSha256Client Debug missing redaction marker: {dbg}");
     }
 }

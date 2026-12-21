@@ -896,4 +896,26 @@ fn files_incremental_cursor_legacy_v1_upgrade_no_stall_no_archive_replay_and_pre
     assert_eq!(ids3, vec![4]);
 }
 
+#[test]
+fn p1_files_sink_rejects_overwrite_table_and_overwrite_partition() {
+    use deltaring_connector::ConnectorError;
+
+    let dir = ScopedTempDir::new("files_reject_ow");
+    let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(dir.path()).unwrap());
+    let tid = TableId::new("lake", "events");
+    let mut sink = ObjectStoreFilesSink::new(backend, ObjectStoreFilesSinkConfig {
+        table_id: tid, prefix: "events".into(), format: FilesFormatSpec::Parquet,
+        partition_by: Vec::new(), max_rows_per_file: 1000, max_bytes_per_file: 1024 * 1024,
+        delimiter: b',', write_header: true, null_literal: None, pipeline_id: 1,
+    });
+    assert!(matches!(
+        sink.begin_epoch("ow1", 1, WriteMode::OverwriteTable),
+        Err(ConnectorError::PreflightRejected(_))
+    ));
+    assert!(matches!(
+        sink.begin_epoch("ow2", 2, WriteMode::OverwritePartition("dt=2026-01-01".into())),
+        Err(ConnectorError::PreflightRejected(_))
+    ));
+}
+
 

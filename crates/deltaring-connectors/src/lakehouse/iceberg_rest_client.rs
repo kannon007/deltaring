@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use deltaring_connector::{IcebergRestSinkConfig, IcebergRestSourceConfig, TlsConfigSpec};
@@ -100,23 +101,43 @@ fn build_http_client(conn_ms: u64, io_ms: u64, tls: Option<TlsConfigSpec>) -> Re
     })
 }
 
-#[derive(Clone, Debug, Deserialize)]
+fn is_sensitive_rest_config_key(key: &str) -> bool {
+    let u = key.to_ascii_uppercase();
+    ["SECRET", "TOKEN", "PASSWORD", "KEY", "CREDENTIAL", "AUTH"].iter().any(|p| u.contains(p))
+}
+fn redact_config_map(m: &BTreeMap<String, String>) -> BTreeMap<&str, &str> {
+    m.iter().map(|(k, v)| (k.as_str(), if is_sensitive_rest_config_key(k) { "[REDACTED]" } else { v.as_str() })).collect()
+}
+
+#[derive(Clone, Deserialize)]
 pub struct RestCatalogConfigResponse {
     #[serde(default)]
     pub defaults: BTreeMap<String, String>,
     #[serde(default)]
     pub overrides: BTreeMap<String, String>,
 }
+impl fmt::Debug for RestCatalogConfigResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestCatalogConfigResponse")
+            .field("defaults", &redact_config_map(&self.defaults)).field("overrides", &redact_config_map(&self.overrides)).finish()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct RestStorageCredential {
     #[serde(default)]
     pub prefix: String,
     #[serde(default)]
     pub config: BTreeMap<String, String>,
 }
+impl fmt::Debug for RestStorageCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestStorageCredential")
+            .field("prefix", &self.prefix).field("config", &redact_config_map(&self.config)).finish()
+    }
+}
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct RestLoadTableResponse {
     #[serde(rename = "metadata-location", default)]
     pub metadata_location: Option<String>,
@@ -125,6 +146,13 @@ pub struct RestLoadTableResponse {
     pub config: BTreeMap<String, String>,
     #[serde(rename = "storage-credentials", default)]
     pub storage_credentials: Vec<RestStorageCredential>,
+}
+impl fmt::Debug for RestLoadTableResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RestLoadTableResponse")
+            .field("metadata_location", &self.metadata_location).field("metadata", &self.metadata)
+            .field("config", &redact_config_map(&self.config)).field("storage_credentials", &self.storage_credentials).finish()
+    }
 }
 
 fn prefix_matches_location(location: &str, prefix: &str) -> bool {
@@ -362,5 +390,69 @@ impl IcebergRestClient {
             RestCommitOutcome::Conflict => Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 }),
             RestCommitOutcome::Rejected4xx(e) | RestCommitOutcome::Ambiguous(e) => Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rest_credential_and_load_table_debug_redacts_sensitive_keys() {
+        let ephem_sk = ["ephem", "s3", "sec", "101"].join("_");
+        let ephem_st = ["ephem", "sess", "tok", "202"].join("_");
+        let ephem_pw = ["ephem", "db", "pw", "303"].join("_");
+        let ephem_auth = ["ephem", "hdr", "auth", "404"].join("_");
+        let ephem_cred = ["ephem", "oauth", "cred", "505"].join("_");
+        let ephem_ak = ["ephem", "ak", "val", "606"].join("_");
+
+        let cred = RestStorageCredential {
+            prefix: "s3://lake/wh".into(),
+            config: BTreeMap::from([
+                ("s3.access-key-id".into(), ephem_ak.clone()),
+                ("s3.secret-access-key".into(), ephem_sk.clone()),
+                ("s3.session-token".into(), ephem_st.clone()),
+                ("client.region".into(), "us-east-1".into()),
+            ]),
+        };
+        let cred_dbg = format!("{cred:?}");
+        for s in [&ephem_ak, &ephem_sk, &ephem_st] {
+            assert!(!cred_dbg.contains(s), "RestStorageCredential Debug leaked secret: {cred_dbg}");
+        }
+        assert!(cred_dbg.contains("us-east-1") && cred_dbg.contains("[REDACTED]"));
+
+        let meta = TableMetadataV2 {
+            format_version: 2, table_uuid: "11111111-1111-4111-8111-111111111111".into(),
+            location: "s3://lake/wh/t".into(), last_sequence_number: 0, last_updated_ms: 1,
+            last_column_id: 0, current_schema_id: 0, schemas: Vec::new(), default_spec_id: 0,
+            partition_specs: Vec::new(), last_partition_id: 0, default_sort_order_id: 0,
+            sort_orders: Vec::new(), properties: BTreeMap::new(), current_snapshot_id: None,
+            refs: BTreeMap::new(), snapshots: Vec::new(), snapshot_log: Vec::new(), metadata_log: Vec::new(),
+        };
+        let load = RestLoadTableResponse {
+            metadata_location: Some("s3://lake/wh/t/metadata/v1.json".into()),
+            metadata: meta,
+            config: BTreeMap::from([
+                ("token".into(), ephem_st.clone()),
+                ("jdbc.password".into(), ephem_pw.clone()),
+                ("header.Authorization".into(), ephem_auth.clone()),
+                ("oauth2.credential".into(), ephem_cred.clone()),
+                ("s3.endpoint".into(), "https://s3.example.test".into()),
+            ]),
+            storage_credentials: vec![cred],
+        };
+        let load_dbg = format!("{load:?}");
+        for s in [&ephem_ak, &ephem_sk, &ephem_st, &ephem_pw, &ephem_auth, &ephem_cred] {
+            assert!(!load_dbg.contains(s), "RestLoadTableResponse Debug leaked secret: {load_dbg}");
+        }
+        assert!(load_dbg.contains("https://s3.example.test") && load_dbg.contains("[REDACTED]"));
+
+        let cat = RestCatalogConfigResponse {
+            defaults: BTreeMap::from([("prefix".into(), "wh1".into()), ("token".into(), ephem_st.clone())]),
+            overrides: BTreeMap::from([("s3.secret-access-key".into(), ephem_sk.clone())]),
+        };
+        let cat_dbg = format!("{cat:?}");
+        assert!(!cat_dbg.contains(&ephem_st) && !cat_dbg.contains(&ephem_sk));
+        assert!(cat_dbg.contains("wh1") && cat_dbg.contains("[REDACTED]"));
     }
 }

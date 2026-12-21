@@ -21,7 +21,7 @@ use crate::bigquery::encode::{
 };
 use crate::bigquery::sql::{
     build_merge_sql, esc_ident, fq_table, merge_job_id_for_label, sanitize_bq_job_id,
-    staging_table_for_label, unique_bq_job_id,
+    staging_table_for_label, truncate_job_id_for_label, unique_bq_job_id,
 };
 use crate::bigquery::types::{arrow_schema_to_bq_fields, bq_schema_to_arrow_schema, BqFieldSpec};
 
@@ -30,7 +30,14 @@ enum BqPreparedStrategy {
     NoOp,
     TruncateOnly { job_id: String },
     DirectLoad { load_job_id: String },
-    StagingMerge { staging_table: String, merge_job_id: String, columns: Vec<String>, pk_columns: Vec<String> },
+    StagingMerge {
+        staging_table: String,
+        merge_job_id: String,
+        columns: Vec<String>,
+        pk_columns: Vec<String>,
+        #[serde(default)]
+        overwrite_job_id: Option<String>,
+    },
     StreamingInsert { overwrite_job_id: Option<String> },
 }
 
@@ -277,8 +284,10 @@ impl TransactionalTableSink for BigQuerySink {
         drop(staged);
         self.client.upload_load_job(&load_job_id, &self.dataset, &stg_table, src_fmt, "WRITE_TRUNCATE", Some(&stg_fields), &payload)?;
         let columns = target_schema.fields().iter().map(|f| f.name().clone()).collect();
+        let overwrite_job_id = (mode == WriteMode::OverwriteTable).then(|| truncate_job_id_for_label(txn_label));
         encode_token(txn_label, epoch_id, rows, BqPreparedStrategy::StagingMerge {
-            staging_table: stg_table, merge_job_id: merge_job_id_for_label(txn_label), columns, pk_columns: self.pk_columns.clone(),
+            staging_table: stg_table, merge_job_id: merge_job_id_for_label(txn_label), columns,
+            pk_columns: self.pk_columns.clone(), overwrite_job_id,
         })
     }
 
@@ -308,8 +317,12 @@ impl TransactionalTableSink for BigQuerySink {
                 }
                 Err(ConnectorError::Transport("BigQuery direct load payload missing; replay epoch".into()))
             }
-            BqPreparedStrategy::StagingMerge { staging_table, merge_job_id, columns, pk_columns } => {
-                let sql = build_merge_sql(&self.fq_table(&self.bq_table), &self.fq_table(&staging_table), &columns, &pk_columns);
+            BqPreparedStrategy::StagingMerge { staging_table, merge_job_id, columns, pk_columns, overwrite_job_id } => {
+                let target_fq = self.fq_table(&self.bq_table);
+                if let Some(ow_jid) = overwrite_job_id {
+                    self.client.run_query_job(&ow_jid, &format!("TRUNCATE TABLE {target_fq}"), &[])?;
+                }
+                let sql = build_merge_sql(&target_fq, &self.fq_table(&staging_table), &columns, &pk_columns);
                 let out = self.client.run_query_job(&merge_job_id, &sql, &[])?;
                 let _ = self.client.delete_table(&self.dataset, &staging_table);
                 Ok(receipt(p.epoch_id, p.physical_rows, out.was_duplicate))

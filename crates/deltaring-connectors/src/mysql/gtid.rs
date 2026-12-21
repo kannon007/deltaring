@@ -345,7 +345,7 @@ pub fn format_uuid16(s: &[u8; 16]) -> String {
 
 pub fn parse_uuid16(raw: &str) -> Result<[u8; 16], MysqlError> {
     let hex: String = raw.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 {
+    if hex.len() != 32 || !hex.is_ascii() {
         return Err(MysqlError::Protocol(format!("invalid MySQL UUID '{raw}'")));
     }
     let mut out = [0u8; 16];
@@ -404,5 +404,16 @@ mod tests {
 
         let bad_md = 0x0FFF_FFFFu32.to_le_bytes();
         assert!(decode_mariadb_gtid_list_event(&bad_md).is_err());
+    }
+
+    #[test]
+    fn parse_uuid16_and_gtid_reject_multibyte_utf8_without_panicking() {
+        let mb32 = "\u{554a}\u{554a}\u{554a}\u{554a}\u{554a}\u{554a}\u{554a}\u{554a}\u{554a}\u{554a}ab";
+        assert_eq!(mb32.len(), 32);
+        assert!(parse_uuid16(mb32).is_err());
+        assert!(MysqlGtidSet::parse(&format!("{mb32}:1")).is_err());
+        let latin32 = "a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}a\u{00e9}ab";
+        assert_eq!(latin32.len(), 32);
+        assert!(parse_uuid16(latin32).is_err());
     }
 }

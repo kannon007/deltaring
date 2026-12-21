@@ -121,7 +121,12 @@ impl TransactionalTableSink for NatsJetStreamSink {
     fn table_id(&self) -> &TableId { &self.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
-    fn begin_epoch(&mut self, _txn_label: &str, epoch_id: u64, _mode: WriteMode) -> Result<(), ConnectorError> {
+    fn begin_epoch(&mut self, _txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "NatsJetStreamSink does not support WriteMode::OverwriteTable/OverwritePartition (append-only stream sink)".into(),
+            ));
+        }
         self.active_epoch = Some(epoch_id);
         self.staged_batches.clear();
         self.prepared_payload_buf.clear();

@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use arrow_select::concat::concat_batches;
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, IcebergPartitionFieldSpec, IcebergRestAuthMode,
     IcebergRestSinkConfig, IcebergRestSourceConfig, NamespaceFilter, OpaqueCursor, PreparedToken, S3EndpointSpec,
@@ -20,17 +19,13 @@ use deltaring_connector::{
     SplitDesc, SplitEnumerator, SplitReader, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
 use deltaring_core::DeltaBatch;
-use deltaring_ring::ParquetFloatEncoding;
 
 use crate::error::LakehouseError;
-use crate::lakehouse::iceberg_backend::{
-    write_partitioned_parquet_files, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
-};
 use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
-use crate::lakehouse::iceberg_meta::{align_batch_to_schema, evolve_fields_from_specs, unify_arrow_fields};
-use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergSchema, TableMetadataV2};
+use crate::lakehouse::iceberg_meta::evolve_fields_from_specs;
+use crate::lakehouse::iceberg_model::{IcebergSchema, TableMetadataV2};
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
-use crate::lakehouse::iceberg_partition::{parse_partition_fields_from_spec_with_schemas, resolve_partition_fields};
+use crate::lakehouse::iceberg_partition::resolve_partition_fields;
 use crate::lakehouse::iceberg_rest_auth::VendedStorageOpts;
 pub use crate::lakehouse::iceberg_rest_client::{
     IcebergRestClient, IcebergRestClientConfig, RestCatalogConfigResponse, RestLoadTableResponse,
@@ -39,6 +34,7 @@ use crate::lakehouse::iceberg_rest_commit::{
     build_schema_evolution_commit, commit_rest_staged_with_retry, has_epoch_snapshot,
     PreparedRestEpoch, RestTokenPayload, StagedRestEpoch,
 };
+use crate::lakehouse::iceberg_rest_stage::stage_nonempty_rest_epoch;
 use crate::lakehouse::iceberg_rest_vended::VendedS3Backend;
 use crate::lakehouse::iceberg_stats::{normalize_batch_for_iceberg, normalize_schema_for_iceberg};
 use crate::lakehouse::storage::SyncObjectBackend;
@@ -136,6 +132,7 @@ pub struct IcebergRestSink {
     pk_columns: Vec<String>,
     partition_specs: Vec<IcebergPartitionFieldSpec>,
     committed_at_ms: i64,
+    active_mode: WriteMode,
     staged: Vec<RecordBatch>,
     prepared: Option<PreparedRestEpoch>,
     last_ambiguous_attempt: Option<(u64, Option<i64>, Vec<String>)>,
@@ -155,8 +152,8 @@ impl IcebergRestSink {
     fn build(client: IcebergRestClient, backend: Option<Arc<dyn SyncObjectBackend>>, vended_opts: VendedStorageOpts, table_id: TableId, pk_columns: Vec<String>, partition_specs: Vec<IcebergPartitionFieldSpec>) -> Self {
         Self {
             client, backend, vended_backend: None, vended_opts, table_id, pk_columns,
-            partition_specs, committed_at_ms: 0, staged: Vec::new(), prepared: None,
-            last_ambiguous_attempt: None, last_conflict_retries: 0,
+            partition_specs, committed_at_ms: 0, active_mode: WriteMode::Append, staged: Vec::new(),
+            prepared: None, last_ambiguous_attempt: None, last_conflict_retries: 0,
         }
     }
 
@@ -220,11 +217,27 @@ impl IcebergRestSink {
     }
 
     fn stage_epoch_parquet(&mut self, epoch_id: u64, batches: &[RecordBatch]) -> Result<RestTokenPayload, LakehouseError> {
+        let overwrite = self.active_mode == WriteMode::OverwriteTable;
         let (mut norm, mut total_rows) = (Vec::with_capacity(batches.len()), 0u64);
         for b in batches { if b.num_rows() > 0 { total_rows += b.num_rows() as u64; norm.push(normalize_batch_for_iceberg(b)?); } }
         if total_rows == 0 {
-            self.prepared = None;
-            return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new(), base_snapshot_id: None, has_base_snapshot: false });
+            if !overwrite {
+                self.prepared = None;
+                return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new(), base_snapshot_id: None, has_base_snapshot: false });
+            }
+            let Some(r) = self.client.load_table(&self.table_id.namespace, &self.table_id.name)? else {
+                self.prepared = None;
+                return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new(), base_snapshot_id: None, has_base_snapshot: false });
+            };
+            self.refresh_backend(&r)?;
+            let meta = r.metadata;
+            if has_epoch_snapshot(&meta, epoch_id) {
+                self.prepared = Some(PreparedRestEpoch::AlreadyCommitted { version: meta.last_sequence_number.max(0) as u64 });
+                return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id: meta.current_snapshot_id, has_base_snapshot: true });
+            }
+            let base_snapshot_id = meta.current_snapshot_id;
+            self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch { total_rows: 0, overwrite: true, base_meta: meta, data: None })));
+            return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id, has_base_snapshot: true });
         }
         let meta = match self.client.load_table(&self.table_id.namespace, &self.table_id.name)? {
             Some(r) => { self.refresh_backend(&r)?; r.metadata }
@@ -234,31 +247,10 @@ impl IcebergRestSink {
             self.prepared = Some(PreparedRestEpoch::AlreadyCommitted { version: meta.last_sequence_number.max(0) as u64 });
             return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id: meta.current_snapshot_id, has_base_snapshot: true });
         }
-        let unified_specs = unify_arrow_fields(&norm)?;
-        let (target_schema, ice_fields, field_ids, last_col_id) = evolve_fields_from_specs(Some(&meta), unified_specs.clone())?;
-        let aligned: Vec<RecordBatch> = norm.iter().map(|b| align_batch_to_schema(b, &target_schema)).collect::<Result<_, _>>()?;
-        let combined = concat_batches(&target_schema, &aligned)?;
-        let active_ice = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id).cloned()
-            .unwrap_or(IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: ice_fields.clone() });
-        let schema_changed = active_ice.fields != ice_fields;
-        let eff_schema = if schema_changed {
-            IcebergSchema { schema_type: "struct".into(), schema_id: meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1, fields: ice_fields }
-        } else { active_ice };
-        let pspec = meta.partition_specs.iter().find(|s| s.spec_id == meta.default_spec_id).cloned()
-            .unwrap_or(IcebergPartitionSpec { spec_id: 0, fields: Vec::new() });
-        let part_fields = parse_partition_fields_from_spec_with_schemas(&eff_schema, &meta.schemas, &pspec)?;
         let backend = self.require_backend()?;
-        let written = write_partitioned_parquet_files(
-            backend.as_ref(), meta.location.trim_end_matches('/'), &combined, &field_ids, &part_fields,
-            &format!("epoch_{epoch_id:020}"), ParquetFloatEncoding::ByteStreamSplit, epoch_id, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS, 0,
-        )?;
-        let staged_rels = written.written_rels.clone();
-        let base_snapshot_id = meta.current_snapshot_id;
-        self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch {
-            total_rows, base_meta: meta, combined, unified_specs, written_field_ids: field_ids,
-            written, eff_schema, schema_changed, last_col_id, pspec_id: pspec.spec_id, part_fields,
-        })));
-        Ok(RestTokenPayload { epoch_id, noop: false, staged_rels, base_snapshot_id, has_base_snapshot: true })
+        let (prepared, payload) = stage_nonempty_rest_epoch(meta, backend.as_ref(), epoch_id, total_rows, overwrite, &norm)?;
+        self.prepared = Some(prepared);
+        Ok(payload)
     }
 
     fn caps(&self) -> SinkCapabilities {
@@ -295,8 +287,13 @@ impl SinkSchemaAdmin for IcebergRestSink {
 impl TransactionalTableSink for IcebergRestSink {
     fn table_id(&self) -> &TableId { &self.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
-    fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
-        self.staged.clear(); self.prepared = None; self.last_ambiguous_attempt = None; Ok(())
+    fn begin_epoch(&mut self, _: &str, _: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "IcebergRestSink does not support WriteMode::OverwritePartition".into(),
+            ));
+        }
+        self.active_mode = mode; self.staged.clear(); self.prepared = None; self.last_ambiguous_attempt = None; Ok(())
     }
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
         match op {
@@ -330,7 +327,7 @@ impl TransactionalTableSink for IcebergRestSink {
                     },
                 );
                 self.last_conflict_retries = retries;
-                self.last_ambiguous_attempt = ambig_parent.map(|ps| (p.epoch_id, ps, st.written.written_rels));
+                self.last_ambiguous_attempt = ambig_parent.map(|ps| (p.epoch_id, ps, st.take_written_rels()));
                 let (ver, rows, dup) = res?;
                 Ok(SinkReceipt { sink_kind: "iceberg-rest", epoch_or_version: ver, physical_rows_written: rows, skipped_duplicate: dup })
             }
@@ -338,9 +335,10 @@ impl TransactionalTableSink for IcebergRestSink {
         }
     }
     fn abort_by_label(&mut self, _: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
+        self.active_mode = WriteMode::Append;
         self.staged.clear();
         let local_rels = match self.prepared.take() {
-            Some(PreparedRestEpoch::Staged(st)) => st.written.written_rels,
+            Some(PreparedRestEpoch::Staged(st)) => st.take_written_rels(),
             _ => Vec::new(),
         };
         if !local_rels.is_empty() {

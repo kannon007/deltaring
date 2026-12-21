@@ -553,4 +553,29 @@ mod tests {
         assert!(!qb_strict.is_row_valid(2) && !qb_strict.is_row_valid(3));
         assert!(!qb_strict.is_row_valid(4) && !qb_strict.is_row_valid(5));
     }
+
+    #[test]
+    fn multibyte_utf8_timestamp_tz_does_not_panic_and_isolates_via_dlq_mask() {
+        use arrow_array::TimestampMillisecondArray;
+
+        let docs = vec![
+            "{\"_id\":\"1\",\"ts\":\"2026-01-01T00:00:00+a\u{00e9}a\"}".to_string(),
+            "{\"_id\":\"2\",\"ts\":{\"$date\":\"2026-01-01T00:00:00+\u{00e9}:00\"}}".to_string(),
+            "{\"_id\":\"3\",\"ts\":\"2026-01-01T00:00:00Z\"}".to_string(),
+        ];
+        // Schema inference must not panic on multi-byte UTF-8 $date strings
+        let _inferred = infer_mongo_arrow_schema(&docs, MongoSchemaMode::default());
+
+        // Strict timestamp schema (no _overflow_json): dirty rows MUST isolate via 1-bit dlq_mask
+        let strict = Arc::new(Schema::new(vec![
+            Field::new("_id", DataType::Utf8View, false),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, Some(Arc::from("UTC"))), true),
+        ]));
+        let qb = decode_mongo_docs_to_batch(&strict, &docs, None, 1).unwrap();
+        assert_eq!(qb.num_rows(), 3);
+        assert_eq!(qb.dlq_count(), 2, "multi-byte UTF-8 tz rows must route to 1-bit dlq_mask");
+        assert!(!qb.is_row_valid(0) && !qb.is_row_valid(1) && qb.is_row_valid(2));
+        let ts = qb.payload.column_by_name("ts").unwrap().as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+        assert_eq!(ts.value(2), 1_767_225_600_000);
+    }
 }

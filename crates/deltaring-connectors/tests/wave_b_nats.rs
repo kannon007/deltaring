@@ -1324,3 +1324,23 @@ fn cdc_fast_crash_restart_clamps_watermark_with_ack_floor_and_preserves_pending_
         c.ack_pending.is_empty() && c.acked.len() == 8 && c.compute_ack_floor() == 8
     }));
 }
+
+#[test]
+fn p1_nats_sink_rejects_overwrite_table_and_overwrite_partition() {
+    use deltaring_connector::ConnectorError;
+
+    let mut st = MockNatsState::new_js();
+    st.add_stream("ORDERS", &["orders.>"]);
+    let srv = MockNatsServer::start(st, None);
+    let cfg = sink_cfg(&srv.addr, Some("ORDERS"), "orders.v1");
+    let tid = TableId::new("nats", "ORDERS");
+    let mut sink = NatsJetStreamSink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+    assert!(matches!(
+        sink.begin_epoch("ow1", 1, WriteMode::OverwriteTable),
+        Err(ConnectorError::PreflightRejected(_))
+    ));
+    assert!(matches!(
+        sink.begin_epoch("ow2", 2, WriteMode::OverwritePartition("dt=2026-01-01".into())),
+        Err(ConnectorError::PreflightRejected(_))
+    ));
+}

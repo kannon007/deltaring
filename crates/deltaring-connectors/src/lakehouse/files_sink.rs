@@ -213,7 +213,12 @@ impl TransactionalTableSink for ObjectStoreFilesSink {
     fn table_id(&self) -> &TableId { &self.cfg.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
 
-    fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> {
+    fn begin_epoch(&mut self, _: &str, _: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "ObjectStoreFilesSink does not support WriteMode::OverwriteTable/OverwritePartition (append-only object files sink)".into(),
+            ));
+        }
         self.cleanup_prepared();
         self.staged.clear();
         Ok(())

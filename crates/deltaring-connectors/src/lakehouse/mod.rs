@@ -30,6 +30,7 @@ pub mod iceberg_rest;
 pub mod iceberg_rest_auth;
 pub mod iceberg_rest_client;
 mod iceberg_rest_commit;
+mod iceberg_rest_stage;
 mod iceberg_rest_vended;
 pub mod iceberg_stats;
 pub mod iceberg_stream_writer;

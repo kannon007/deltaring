@@ -1641,3 +1641,96 @@ fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagin
     }
     assert_eq!(got_oids, vec![1, 2, 3], "non-PIT composite PK pagination must return all docs sharing tenant_id=t1");
 }
+
+#[test]
+fn p1_search_commit_validates_prepared_before_overwrite_and_preserves_chunks_on_retry() {
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let del_by_q_calls = Arc::new(AtomicUsize::new(0));
+    let bulk_calls = Arc::new(AtomicUsize::new(0));
+    let fail_second_bulk = Arc::new(AtomicBool::new(true));
+    let docs: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::from([
+        ("stale_0".to_string(), json!({ "id": 999, "name": "stale", "amount": 0.0 })),
+    ])));
+    let (rc_bg, dc_bg, bc_bg, fb_bg, d_bg) = (
+        Arc::clone(&refresh_calls),
+        Arc::clone(&del_by_q_calls),
+        Arc::clone(&bulk_calls),
+        Arc::clone(&fail_second_bulk),
+        Arc::clone(&docs),
+    );
+    let srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/retry_idx/_refresh") => {
+            rc_bg.fetch_add(1, Ordering::SeqCst);
+            MockResp::json(200, &json!({ "_shards": { "total": 1, "successful": 1, "failed": 0 } }))
+        }
+        ("POST", p) if p.starts_with("/retry_idx/_delete_by_query") => {
+            dc_bg.fetch_add(1, Ordering::SeqCst);
+            d_bg.lock().unwrap().clear();
+            MockResp::json(200, &json!({ "deleted": 1 }))
+        }
+        ("POST", p) if p.starts_with("/_bulk") => {
+            let n = bc_bg.fetch_add(1, Ordering::SeqCst);
+            if n == 1 && fb_bg.swap(false, Ordering::SeqCst) {
+                return MockResp::json(500, &json!({ "error": "transient_chunk_2_fail" }));
+            }
+            let body = String::from_utf8_lossy(&req.body);
+            let lines: Vec<&str> = body.lines().collect();
+            let mut items = Vec::new();
+            let mut i = 0;
+            while i < lines.len() {
+                let act: Value = serde_json::from_str(lines[i]).unwrap();
+                let id = act["index"]["_id"].as_str().unwrap().to_string();
+                let doc: Value = serde_json::from_str(lines[i + 1]).unwrap();
+                d_bg.lock().unwrap().insert(id.clone(), doc);
+                items.push(json!({ "index": { "_id": id, "status": 201 } }));
+                i += 2;
+            }
+            MockResp::json(200, &json!({ "errors": false, "items": items }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let mut cfg = base_sink_cfg(vec![srv.url()], Some("retry_idx"));
+    cfg.max_bulk_docs = 1;
+    cfg.parallel_workers = 1;
+    let tid = TableId::new("elasticsearch", "retry_idx");
+
+    // 1) Prepare OverwriteTable with 2 chunks (id=1, id=2)
+    let mut sink = ElasticsearchSink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+    let batch = sample_orders_batch(&[1, 2], &["one", "two"], &[10.0, 20.0]);
+    sink.begin_epoch("ep_ow_1", 1, WriteMode::OverwriteTable).unwrap();
+    sink.write_op(SinkWriteOp::Append(&batch)).unwrap();
+    let tok = sink.prepare_epoch("ep_ow_1", 1).unwrap();
+
+    // 2) Cold-restarted sink (no prepared_lanes) calling commit_epoch(&tok) MUST fail WITHOUT wiping live index!
+    let mut restarted = ElasticsearchSink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+    let err_cold = restarted.commit_epoch(&tok).unwrap_err();
+    assert!(matches!(err_cold, deltaring_connector::ConnectorError::Transport(_)));
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 0, "cold commit must NOT call _refresh");
+    assert_eq!(del_by_q_calls.load(Ordering::SeqCst), 0, "cold commit must NOT wipe live index");
+    assert!(docs.lock().unwrap().contains_key("stale_0"), "live index data must remain intact");
+
+    // 3) Mismatched txn_label on prepared sink MUST fail BEFORE wiping live index!
+    let bad_tok = deltaring_connector::PreparedToken(
+        serde_json::to_vec(&json!({ "txn_label": "wrong_lbl", "epoch_id": 1, "overwrite_table": true, "noop": false })).unwrap(),
+    );
+    assert!(sink.commit_epoch(&bad_tok).is_err());
+    assert_eq!(del_by_q_calls.load(Ordering::SeqCst), 0, "mismatched txn_label must NOT wipe index");
+
+    // 4) Attempt 1 on prepared sink: wipes once, indexes chunk 0, fails on chunk 1 -> retains prepared_lanes!
+    assert!(sink.commit_epoch(&tok).is_err(), "chunk 1 transient 500 must fail attempt 1");
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(del_by_q_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(bulk_calls.load(Ordering::SeqCst), 2);
+    assert!(docs.lock().unwrap().contains_key("1"), "chunk 0 doc must be present after attempt 1");
+
+    // 5) Retry commit_epoch(&tok): MUST NOT re-wipe or re-send chunk 0; sends ONLY chunk 1 and succeeds!
+    let rec = sink.commit_epoch(&tok).expect("retry commit_epoch must succeed");
+    assert_eq!(rec.physical_rows_written, 2);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1, "retry must NOT re-call _refresh");
+    assert_eq!(del_by_q_calls.load(Ordering::SeqCst), 1, "retry must NOT re-wipe already-indexed chunks");
+    assert_eq!(bulk_calls.load(Ordering::SeqCst), 3, "retry must send ONLY undelivered chunk 1");
+    let final_docs = docs.lock().unwrap();
+    assert_eq!(final_docs.len(), 2);
+    assert!(final_docs.contains_key("1") && final_docs.contains_key("2") && !final_docs.contains_key("stale_0"));
+}

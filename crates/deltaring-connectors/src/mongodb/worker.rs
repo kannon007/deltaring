@@ -238,6 +238,11 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                     Ok(SidecarControlResp::Unit)
                 }
                 SidecarControlReq::BeginEpoch { table, txn_label, epoch_id, mode } => {
+                    if matches!(mode, WriteMode::OverwritePartition(_)) {
+                        return Err(ConnectorError::PreflightRejected(
+                            "MongoDB sink does not support WriteMode::OverwritePartition".into(),
+                        ));
+                    }
                     let scoped = scoped_ledger_label(&table.name, &txn_label);
                     let dup = backend.is_epoch_committed(&table.namespace, &scoped)?;
                     prepared_epochs.remove(&(table.namespace.clone(), table.name.clone(), txn_label.clone()));

@@ -3,11 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arrow_array::RecordBatch;
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field, Schema};
 use arrow_select::concat::concat_batches;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,12 +18,11 @@ use crate::lakehouse::iceberg_backend::{
     write_partitioned_parquet_files, WrittenPartitionedData, DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
 };
 use crate::lakehouse::iceberg_meta::{
-    align_batch_to_schema, evolve_fields_from_specs, unify_arrow_fields,
+    align_batch_to_schema, evolve_data_fields_from_specs, unify_arrow_fields,
 };
 use crate::lakehouse::iceberg_model::{
     IcebergPartitionSpec, IcebergSchema, IcebergSnapshot, TableMetadataV2,
 };
-use crate::lakehouse::iceberg_parquet_scan::iceberg_type_to_arrow;
 use crate::lakehouse::iceberg_partition::{
     parse_partition_fields_from_spec_with_schemas, IcebergPartitionField,
 };
@@ -187,26 +187,10 @@ pub(crate) fn reconcile_schema_on_retry(
     attempt: usize,
 ) -> Result<(i32, bool), LakehouseError> {
     let active = meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id);
-    // Merge concurrently added columns from refreshed `meta` with our epoch's columns so we never
-    // drop a concurrent writer's column and always assign fresh field IDs above refreshed `last_column_id`.
-    let mut merged_specs = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    if let Some(act) = active {
-        let batch_names: HashSet<&str> = d.unified_specs.iter().map(|(n, _, _)| n.as_str()).collect();
-        for f in &act.fields {
-            if !batch_names.contains(f.name.as_str()) {
-                merged_specs.push((f.name.clone(), iceberg_type_to_arrow(&f.field_type)?.0, !f.required));
-                seen.insert(f.name.clone());
-            }
-        }
-    }
-    for (n, dt, null) in &d.unified_specs {
-        if seen.insert(n.clone()) {
-            merged_specs.push((n.clone(), dt.clone(), *null));
-        }
-    }
+    // Preserve active schema fields in original order (widening absent required fields to optional)
+    // and append genuinely new batch columns at the end with fresh field IDs above `last_column_id`.
     let (merged_arrow, merged_ice, merged_fids, refreshed_last_col_id) =
-        evolve_fields_from_specs(Some(meta), merged_specs)?;
+        evolve_data_fields_from_specs(Some(meta), d.unified_specs.clone())?;
 
     let mut refreshed_batch_fids = Vec::with_capacity(d.unified_specs.len());
     for (name, _, _) in &d.unified_specs {
@@ -271,13 +255,29 @@ pub(crate) fn stage_nonempty_rest_epoch(
     norm: &[RecordBatch],
 ) -> Result<(PreparedRestEpoch, RestTokenPayload), LakehouseError> {
     let unified_specs = unify_arrow_fields(norm)?;
-    let (target_schema, ice_fields, field_ids, last_col_id) =
-        evolve_fields_from_specs(Some(&meta), unified_specs.clone())?;
-    let aligned: Vec<RecordBatch> = norm
+    let batch_schema = Arc::new(Schema::new(
+        unified_specs
+            .iter()
+            .map(|(n, dt, null)| Field::new(n, dt.clone(), *null))
+            .collect::<Vec<_>>(),
+    ));
+    let batch_aligned: Vec<RecordBatch> = norm
         .iter()
-        .map(|b| align_batch_to_schema(b, &target_schema))
+        .map(|b| align_batch_to_schema(b, &batch_schema))
         .collect::<Result<_, _>>()?;
-    let combined = concat_batches(&target_schema, &aligned)?;
+    let combined = concat_batches(&batch_schema, &batch_aligned)?;
+    let (target_schema, ice_fields, field_ids, last_col_id) =
+        evolve_data_fields_from_specs(Some(&meta), unified_specs.clone())?;
+    let to_write = align_batch_to_schema(&combined, &target_schema)?;
+    let written_field_ids: Vec<i32> = unified_specs
+        .iter()
+        .map(|(name, _, _)| {
+            let idx = target_schema
+                .index_of(name)
+                .map_err(|_| LakehouseError::InvalidInput(format!("staged column '{name}' missing")))?;
+            Ok(field_ids[idx])
+        })
+        .collect::<Result<_, LakehouseError>>()?;
     let active_ice = meta
         .schemas
         .iter()
@@ -308,7 +308,7 @@ pub(crate) fn stage_nonempty_rest_epoch(
     let written = write_partitioned_parquet_files(
         backend,
         meta.location.trim_end_matches('/'),
-        &combined,
+        &to_write,
         &field_ids,
         &part_fields,
         &format!("epoch_{epoch_id:020}"),
@@ -326,7 +326,7 @@ pub(crate) fn stage_nonempty_rest_epoch(
         data: Some(StagedRestData {
             combined,
             unified_specs,
-            written_field_ids: field_ids,
+            written_field_ids,
             written,
             eff_schema,
             schema_changed,

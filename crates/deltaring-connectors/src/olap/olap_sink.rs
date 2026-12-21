@@ -209,6 +209,12 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "OlapTableSink '{}' does not support WriteMode::OverwritePartition",
+                self.table_id
+            )));
+        }
         self.refresh_live_schema_if_needed()?;
         self.pending_epoch = Some((txn_label.to_string(), epoch_id));
         self.pending_overwrite = mode == WriteMode::OverwriteTable;
@@ -225,6 +231,20 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         if self.epoch_already_committed {
             return Ok(0);
         }
+        let check_mask = |mask: Option<&[bool]>, expected: usize| -> Result<(), ConnectorError> {
+            if let Some(m) = mask {
+                if m.len() != expected {
+                    return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+                }
+                if m.iter().any(|&c| !c) {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "OlapTableSink '{}' does not support partial-column masks (supports_partial_column_update = false)",
+                        self.table_id
+                    )));
+                }
+            }
+            Ok(())
+        };
         let payload_batch: Option<RecordBatch> = match op {
             SinkWriteOp::OrderedChangelog(cb) => {
                 if !self.has_unique_key {
@@ -233,6 +253,7 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
                         self.table_id
                     )));
                 }
+                check_mask(cb.changed_cols_mask.as_deref(), cb.batch.payload.num_columns())?;
                 build_ordered_op_batch(cb, self.target_schema.as_ref())?
             }
             SinkWriteOp::Upsert { batch, changed_cols_mask } => {
@@ -242,12 +263,7 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
                         self.table_id
                     )));
                 }
-                if changed_cols_mask.is_some_and(|m| m.iter().any(|&c| !c)) {
-                    return Err(ConnectorError::InvalidInput(format!(
-                        "OlapTableSink '{}' does not support partial-column Upsert masks (supports_partial_column_update = false)",
-                        self.table_id
-                    )));
-                }
+                check_mask(changed_cols_mask, batch.num_columns())?;
                 if batch.num_rows() == 0 { None } else { Some(self.align_batch(batch)?) }
             }
             SinkWriteOp::Append(batch) => {

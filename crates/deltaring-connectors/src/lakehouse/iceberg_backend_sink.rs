@@ -245,6 +245,11 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
     fn capabilities(&self) -> SinkCapabilities { self.caps() }
 
     fn begin_epoch(&mut self, _: &str, _: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(
+                "SyncIcebergTransactionalSink does not support WriteMode::OverwritePartition".into(),
+            ));
+        }
         self.abort_prepared();
         self.staged.clear();
         self.active_mode = mode;
@@ -258,8 +263,19 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
                 if n > 0 { self.staged.push(StagedIcebergOp::Append(b.clone())); }
                 Ok(n)
             }
-            SinkWriteOp::Upsert { batch, .. } => {
+            SinkWriteOp::Upsert { batch, changed_cols_mask } => {
                 if self.pk_columns.is_empty() { return Err(ConnectorError::InvalidInput("Upsert requires primary key".into())); }
+                if let Some(m) = changed_cols_mask {
+                    if m.len() != batch.num_columns() {
+                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+                    }
+                    if m.iter().any(|&c| !c) {
+                        return Err(ConnectorError::InvalidInput(format!(
+                            "SyncIcebergTransactionalSink '{}' does not support partial-column Upsert masks (supports_partial_column_update = false)",
+                            self.table_id
+                        )));
+                    }
+                }
                 let n = batch.num_rows() as u64;
                 if n > 0 { self.staged.push(StagedIcebergOp::Upsert(batch.clone())); }
                 Ok(n)

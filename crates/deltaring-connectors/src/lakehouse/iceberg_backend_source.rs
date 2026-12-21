@@ -108,16 +108,26 @@ fn plan_backend_tasks(
         IcebergScanRange::Incremental { from_excl, to_incl } => {
             if from_excl == Some(to_incl) { return Ok(Vec::new()); }
             let mut chain = HashSet::new();
+            let mut non_append: Option<(i64, Option<&str>)> = None;
             let mut cur = Some(to_incl);
             let mut found = from_excl.is_none();
             while let Some(sid) = cur {
                 if Some(sid) == from_excl { found = true; break; }
                 let sn = meta.snapshots.iter().find(|s| s.snapshot_id == sid)
                     .ok_or_else(|| LakehouseError::InvalidInput(format!("missing snapshot {sid}")))?;
+                if from_excl.is_some() && non_append.is_none() {
+                    let op = sn.summary.get("operation").map(String::as_str);
+                    if op != Some("append") { non_append = Some((sid, op)); }
+                }
                 chain.insert(sid);
                 cur = sn.parent_snapshot_id;
             }
             if !found { return Err(LakehouseError::InvalidInput(format!("snapshot {from_excl:?} not ancestor of {to_incl}"))); }
+            if let Some((sid, op)) = non_append {
+                return Err(LakehouseError::InvalidInput(format!(
+                    "incremental append scan encountered non-append snapshot {sid} (operation={op:?})"
+                )));
+            }
             (to_incl, Some(chain))
         }
     };

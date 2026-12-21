@@ -29,7 +29,7 @@ use crate::lakehouse::iceberg_delete_part::{
     resolve_table_partition_plan, EncodedFilePart,
 };
 use crate::lakehouse::iceberg_meta::{
-    align_batch_to_schema, deterministic_uuid, evolve_fields_from_specs, hash_commit_artifact,
+    align_batch_to_schema, deterministic_uuid, evolve_data_fields_from_specs, hash_commit_artifact,
     unify_arrow_fields, IcebergMetadataLogEntry, IcebergSchema, IcebergSnapshot,
     IcebergSnapshotLogEntry, IcebergSnapshotRef, TableMetadataV2,
 };
@@ -148,7 +148,7 @@ pub(crate) fn prepare_iceberg_equality_commit(
     }
 
     let (target_schema, iceberg_fields, field_ids, last_column_id) = if !norm_upserts.is_empty() {
-        evolve_fields_from_specs(prev, unify_arrow_fields(&norm_upserts)?)?
+        evolve_data_fields_from_specs(prev, unify_arrow_fields(&norm_upserts)?)?
     } else {
         let pm = prev.ok_or_else(|| {
             LakehouseError::InvalidInput("cannot apply equality delete to uninitialized Iceberg table".into())
@@ -207,16 +207,13 @@ pub(crate) fn prepare_iceberg_equality_commit(
     let trimmed_loc = location.trim_end_matches('/');
 
     let mut schemas = prev.map_or_else(Vec::new, |m| m.schemas.clone());
-    let current_schema_id = match schemas.last() {
-        Some(last) if last.fields == iceberg_fields => last.schema_id,
-        Some(last) => {
-            let id = last.schema_id + 1;
+    let active_prev = prev.and_then(|m| m.schemas.iter().find(|s| s.schema_id == m.current_schema_id));
+    let current_schema_id = match active_prev {
+        Some(cur) if cur.fields == iceberg_fields => cur.schema_id,
+        _ => {
+            let id = schemas.iter().map(|s| s.schema_id).max().map_or(0, |m| m + 1);
             schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: id, fields: iceberg_fields });
             id
-        }
-        None => {
-            schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: iceberg_fields });
-            0
         }
     };
     let active_ice = schemas.iter().find(|s| s.schema_id == current_schema_id).expect("schema");

@@ -216,6 +216,9 @@ impl TransactionalTableSink for ClickHouseSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected("ClickHouseSink does not support WriteMode::OverwritePartition".into()));
+        }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_batches.clear(); self.prepared_chunks = None;
         self.prepared_truncated = false; self.ingester.reset_buf(); self.row_seq = 1;
@@ -235,11 +238,16 @@ impl TransactionalTableSink for ClickHouseSink {
                         self.table_id
                     )));
                 }
-                if cb.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&c| !c)) {
-                    return Err(ConnectorError::InvalidInput(format!(
-                        "ClickHouseSink '{}' does not support partial-column masks (supports_partial_column_update = false)",
-                        self.table_id
-                    )));
+                if let Some(m) = cb.changed_cols_mask.as_deref() {
+                    if m.len() != cb.batch.payload.num_columns() {
+                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+                    }
+                    if m.iter().any(|&c| !c) {
+                        return Err(ConnectorError::InvalidInput(format!(
+                            "ClickHouseSink '{}' does not support partial-column masks (supports_partial_column_update = false)",
+                            self.table_id
+                        )));
+                    }
                 }
                 self.lower_ordered_changelog(cb, eid)?
             }

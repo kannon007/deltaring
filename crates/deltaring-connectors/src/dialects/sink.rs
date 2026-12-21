@@ -275,6 +275,21 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> TransactionalTableSink f
     fn table_id(&self) -> &TableId { &self.table_id }
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "AdbcDialectSink ({}) does not support WriteMode::OverwritePartition",
+                self.dialect.dialect_name()
+            )));
+        }
+        let overwrite_del_sql = if mode == WriteMode::OverwriteTable {
+            let (ns, tbl) = (
+                self.dialect.quote_ident(&self.table_id.namespace)?,
+                self.dialect.quote_ident(&self.table_id.name)?,
+            );
+            Some(format!("DELETE FROM {ns}.{tbl}"))
+        } else {
+            None
+        };
         let clean = validate_dialect_txn_label(txn_label)?.to_string();
         let scoped = self.scoped_ledger_key(&clean)?;
         self.abort_tx();
@@ -285,16 +300,15 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> TransactionalTableSink f
             return Ok(());
         }
         self.skip_dup = false;
+        let ledger_ins = self.dialect.render_insert_ledger_sql(&self.table_id.namespace, &scoped, epoch_id)?;
         self.exec.begin_tx()?;
         self.in_tx = true;
-        let ledger_ins = self.dialect.render_insert_ledger_sql(&self.table_id.namespace, &scoped, epoch_id)?;
         if let Err(e) = self.exec.execute_sql(&ledger_ins) {
             self.abort_tx();
             return Err(e);
         }
-        if mode == WriteMode::OverwriteTable {
-            let (ns, tbl) = (self.dialect.quote_ident(&self.table_id.namespace)?, self.dialect.quote_ident(&self.table_id.name)?);
-            if let Err(e) = self.exec.execute_sql(&format!("DELETE FROM {ns}.{tbl}")) {
+        if let Some(del_sql) = overwrite_del_sql {
+            if let Err(e) = self.exec.execute_sql(&del_sql) {
                 self.abort_tx();
                 return Err(e);
             }

@@ -1101,7 +1101,8 @@ fn iceberg_v2_decimal_widening_drop_readd_fresh_field_id_and_empty_table_ensure_
     let old_tag_id = w.current_metadata().unwrap().schemas[0].fields.iter().find(|f| f.name == "legacy_tag").unwrap().id;
     assert_eq!(old_tag_id, 3);
 
-    // 3. Legal Decimal precision widening (10,2 -> 18,2) + DROP legacy_tag -> v3
+    // 3. Legal Decimal precision widening (10,2 -> 18,2) via data commit preserves omitted `legacy_tag`
+    //    (KeepNullable safety), and explicit DDL `ensure_schema(&s3)` drops `legacy_tag` cleanly -> v4!
     let s3 = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int64, false),
         Field::new("amt", DataType::Decimal128(18, 2), true),
@@ -1113,8 +1114,14 @@ fn iceberg_v2_decimal_widening_drop_readd_fresh_field_id_and_empty_table_ensure_
             Arc::new(Decimal128Array::from(vec![Some(99_999_999_999_999)]).with_precision_and_scale(18, 2).unwrap()),
         ],
     ).unwrap();
-    let r3 = w.commit_epoch(&IcebergCommitRequest { epoch_id: 2, committed_at_ms: 1_700_000_004_000, batches: &[b2] }).expect("v3 decimal widen + drop");
+    let r3 = w.commit_epoch(&IcebergCommitRequest { epoch_id: 2, committed_at_ms: 1_700_000_004_000, batches: &[b2] }).expect("v3 decimal widen");
     assert_eq!(r3.metadata_version, 3);
+    assert!(
+        w.current_metadata().unwrap().schemas.last().unwrap().fields.iter().any(|f| f.name == "legacy_tag"),
+        "data append must NOT silently drop absent KeepNullable columns"
+    );
+    let (v3_drop, changed_drop) = w.ensure_schema(&s3, 1_700_000_004_500).expect("explicit DDL drop legacy_tag");
+    assert_eq!((v3_drop, changed_drop), (4, true));
 
     // Narrowing (18,2 -> 10,2) and scale change (18,2 -> 18,4) MUST fail with SchemaConflict
     let s_narrow = Schema::new(vec![
@@ -1135,7 +1142,7 @@ fn iceberg_v2_decimal_widening_drop_readd_fresh_field_id_and_empty_table_ensure_
         Field::new("legacy_tag", DataType::Int64, true),
     ]));
     let (v4, changed4) = w.ensure_schema(&s4, 1_700_000_005_000).expect("re-add dropped col with new type");
-    assert_eq!((v4, changed4), (4, true));
+    assert_eq!((v4, changed4), (5, true));
     let latest_s = w.current_metadata().unwrap().schemas.last().unwrap();
     let new_tag = latest_s.fields.iter().find(|f| f.name == "legacy_tag").unwrap();
     assert_eq!(new_tag.id, 4, "DROP+ADD must allocate fresh field_id to prevent resurrecting old Parquet values");
@@ -1250,7 +1257,11 @@ fn pluggable_lakehouse_table_sink_swaps_iceberg_starrocks_and_doris_identically(
         ice_committer,
     );
     assert_eq!(run_multi_round_sync(&mut ice_sink, DropColumnPolicy::KeepNullable), ("iceberg-v2", 2, 1));
-    assert_eq!(ice_sink.committer().current_metadata().unwrap().snapshots.len(), 2);
+    let ice_meta = ice_sink.committer().current_metadata().unwrap();
+    assert_eq!(ice_meta.snapshots.len(), 2);
+    let ice_active = ice_meta.schemas.iter().find(|s| s.schema_id == ice_meta.current_schema_id).unwrap();
+    let ice_cols: Vec<&str> = ice_active.fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(ice_cols, vec!["id", "qty", "amt", "obsolete", "region"], "Iceberg KeepNullable must preserve `obsolete`");
 
     // 2. StarRocks sink (PRIMARY KEY + KeepNullable default on dropped column)
     let mut sr_sink = OlapTableSink::new(

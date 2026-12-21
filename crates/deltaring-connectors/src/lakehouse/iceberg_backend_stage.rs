@@ -18,7 +18,7 @@ use crate::lakehouse::avro_ocf::{encode_manifest_list, ManifestListEntry};
 use crate::lakehouse::iceberg_backend::{write_partitioned_parquet_files, SyncIcebergV2Committer};
 use crate::lakehouse::iceberg_delete::{prepare_iceberg_equality_commit, IcebergEqualityCommitRequest};
 use crate::lakehouse::iceberg_meta::{
-    align_batch_to_schema, deterministic_uuid, evolve_fields_from_specs, hash_commit_artifact,
+    align_batch_to_schema, deterministic_uuid, evolve_data_fields_from_specs, hash_commit_artifact,
     unify_arrow_fields,
 };
 use crate::lakehouse::iceberg_model::{
@@ -141,7 +141,7 @@ impl SyncIcebergV2Committer {
         }
         let prev = self.state.current_metadata.as_ref();
         let (target_schema, ice_fields, field_ids, last_col_id) =
-            evolve_fields_from_specs(prev, unify_arrow_fields(&norm)?)?;
+            evolve_data_fields_from_specs(prev, unify_arrow_fields(&norm)?)?;
         let aligned: Vec<RecordBatch> =
             norm.iter().map(|b| align_batch_to_schema(b, &target_schema)).collect::<Result<_, _>>()?;
         let combined = if aligned.len() == 1 {
@@ -150,16 +150,13 @@ impl SyncIcebergV2Committer {
             concat_batches(&target_schema, &aligned)?
         };
         let mut schemas = prev.map_or_else(Vec::new, |m| m.schemas.clone());
-        let cur_sid = match schemas.last() {
-            Some(l) if l.fields == ice_fields => l.schema_id,
-            Some(l) => {
-                let id = l.schema_id + 1;
+        let active_prev = prev.and_then(|m| m.schemas.iter().find(|s| s.schema_id == m.current_schema_id));
+        let cur_sid = match active_prev {
+            Some(cur) if cur.fields == ice_fields => cur.schema_id,
+            _ => {
+                let id = schemas.iter().map(|s| s.schema_id).max().map_or(0, |m| m + 1);
                 schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: id, fields: ice_fields });
                 id
-            }
-            None => {
-                schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: ice_fields });
-                0
             }
         };
         let active_ice = schemas.iter().find(|s| s.schema_id == cur_sid).expect("schema");

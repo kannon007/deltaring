@@ -220,7 +220,7 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> 
     }
 
     #[allow(clippy::type_complexity)]
-    fn ensure_snapshot_context(&mut self, cursor_scn: Option<u64>) -> Result<(Option<u64>, Option<u64>, Option<u64>), ConnectorError> {
+    fn ensure_snapshot_context(&mut self, cursor_scn: Option<u64>, cursor_rv_high: Option<u64>) -> Result<(Option<u64>, Option<u64>, Option<u64>), ConnectorError> {
         if let Some(scn) = cursor_scn {
             self.pinned_scn = Some(scn);
         } else if self.consistent_snapshot && self.pinned_scn.is_none() {
@@ -233,12 +233,13 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> 
                 }
             }
         }
-        if self.dialect.rowversion_column_name().is_some() && self.rowversion_high.is_none() {
+        if let Some(hi) = cursor_rv_high {
+            self.rowversion_high = Some(hi);
+            self.rowversion_low.get_or_insert(0);
+        } else if self.dialect.rowversion_column_name().is_some() && self.rowversion_high.is_none() {
             if let Some(hi) = self.dialect.resolve_rowversion_upper(&mut self.exec)? {
                 self.rowversion_high = Some(hi);
-                if self.rowversion_low.is_none() {
-                    self.rowversion_low = Some(0);
-                }
+                self.rowversion_low.get_or_insert(0);
             }
         }
         Ok((self.pinned_scn, self.rowversion_low, self.rowversion_high))
@@ -289,7 +290,7 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitEnumerator for Adbc
         if prev.exhausted {
             return Ok(None);
         }
-        let (scn, rv_low, rv_high) = self.ensure_snapshot_context(prev.snapshot_scn)?;
+        let (scn, rv_low, rv_high) = self.ensure_snapshot_context(prev.snapshot_scn, prev.last_rowversion)?;
         let rv_col = self.dialect.rowversion_column_name().map(str::to_string);
         let mk_bounds = |lo: bool, hi: bool, rowid: bool| DialectSplitBounds {
             has_lower_excl: lo, has_upper_incl: hi, snapshot_scn: scn, rowid_range: rowid,

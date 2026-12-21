@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use deltaring_connector::with_logical_type;
 use deltaring_core::{deterministic_hash64, CoreError};
 
 use crate::error::LakehouseError;
@@ -15,6 +16,7 @@ pub use crate::lakehouse::iceberg_model::{
     IcebergSnapshotRef, IcebergSortOrder, TableMetadataV2, PARQUET_FIELD_ID_KEY,
 };
 pub(crate) use crate::lakehouse::iceberg_model::default_sort_orders;
+use crate::lakehouse::iceberg_parquet_scan::iceberg_type_to_arrow;
 use crate::lakehouse::iceberg_stats::{arrow_type_to_iceberg, normalize_schema_for_iceberg};
 
 pub(crate) struct PreparedSchemaOnlyCommit {
@@ -138,6 +140,88 @@ pub(crate) fn evolve_fields_from_specs(
         arrow_fields.push(Arc::new(Field::new(&name, dt, nullable).with_metadata(meta)));
         ice_fields.push(IcebergField { id: field_id, name, required: !nullable, field_type });
         ids.push(field_id);
+    }
+    Ok((Arc::new(Schema::new(arrow_fields)), ice_fields, ids, last_col_id))
+}
+
+/// Evolves Iceberg table fields for data-writing commits while preserving all existing active
+/// schema fields in their original order (widening absent `required` fields to optional) and
+/// appending genuinely new batch columns at the end. Explicit column drops remain handled via
+/// schema-only DDL (`prepare_iceberg_schema_only` / `ensure_rest_schema`).
+pub(crate) fn evolve_data_fields_from_specs(
+    prev: Option<&TableMetadataV2>,
+    batch_specs: Vec<(String, DataType, bool)>,
+) -> Result<(SchemaRef, Vec<IcebergField>, Vec<i32>, i32), LakehouseError> {
+    let Some(m) = prev else {
+        return evolve_fields_from_specs(None, batch_specs);
+    };
+    let Some(active) = m.schemas.iter().find(|s| s.schema_id == m.current_schema_id) else {
+        return evolve_fields_from_specs(Some(m), batch_specs);
+    };
+    let mut last_col_id = m.last_column_id;
+    for s in &m.schemas {
+        for f in &s.fields {
+            last_col_id = last_col_id.max(f.id);
+        }
+    }
+    let mut batch_order = Vec::with_capacity(batch_specs.len());
+    let mut batch_map: HashMap<String, (DataType, bool)> = HashMap::with_capacity(batch_specs.len());
+    for (name, dt, nullable) in batch_specs {
+        if let std::collections::hash_map::Entry::Vacant(e) = batch_map.entry(name.clone()) {
+            batch_order.push(name);
+            e.insert((dt, nullable));
+        }
+    }
+    let cap = active.fields.len() + batch_map.len();
+    let (mut arrow_fields, mut ice_fields, mut ids) =
+        (Vec::with_capacity(cap), Vec::with_capacity(cap), Vec::with_capacity(cap));
+    for af in &active.fields {
+        if let Some((dt, mut nullable)) = batch_map.remove(&af.name) {
+            let field_type = arrow_type_to_iceberg(&dt)?;
+            if !is_compatible_iceberg_type(&af.field_type, &field_type) {
+                return Err(LakehouseError::Core(CoreError::SchemaConflict {
+                    reason: format!(
+                        "column '{}' Iceberg type conflict: '{}' vs '{field_type}'",
+                        af.name, af.field_type
+                    ),
+                }));
+            }
+            if !af.required {
+                nullable = true;
+            }
+            let meta = HashMap::from([(PARQUET_FIELD_ID_KEY.to_string(), af.id.to_string())]);
+            arrow_fields.push(Arc::new(Field::new(&af.name, dt, nullable).with_metadata(meta)));
+            ice_fields.push(IcebergField { id: af.id, name: af.name.clone(), required: !nullable, field_type });
+            ids.push(af.id);
+        } else {
+            let (dt, lt) = iceberg_type_to_arrow(&af.field_type)?;
+            let mut f = Field::new(&af.name, dt, true);
+            if let Some(l) = lt {
+                f = with_logical_type(f, l);
+            }
+            let mut meta = f.metadata().clone();
+            meta.insert(PARQUET_FIELD_ID_KEY.to_string(), af.id.to_string());
+            f.set_metadata(meta);
+            arrow_fields.push(Arc::new(f));
+            ice_fields.push(IcebergField {
+                id: af.id,
+                name: af.name.clone(),
+                required: false,
+                field_type: af.field_type.clone(),
+            });
+            ids.push(af.id);
+        }
+    }
+    for name in batch_order {
+        if let Some((dt, _)) = batch_map.remove(&name) {
+            let field_type = arrow_type_to_iceberg(&dt)?;
+            last_col_id += 1;
+            let field_id = last_col_id;
+            let meta = HashMap::from([(PARQUET_FIELD_ID_KEY.to_string(), field_id.to_string())]);
+            arrow_fields.push(Arc::new(Field::new(&name, dt, true).with_metadata(meta)));
+            ice_fields.push(IcebergField { id: field_id, name, required: false, field_type });
+            ids.push(field_id);
+        }
     }
     Ok((Arc::new(Schema::new(arrow_fields)), ice_fields, ids, last_col_id))
 }

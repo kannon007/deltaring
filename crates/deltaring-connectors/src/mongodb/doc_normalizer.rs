@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, StringViewArray, UInt64Array,
+    Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, RecordBatchOptions,
+    StringViewArray, UInt64Array,
 };
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -374,7 +375,16 @@ pub fn decode_mongo_docs_to_batch(
             .collect();
         cols.insert(ov_idx, Arc::new(StringViewArray::from(ov_vals)));
     }
-    let rb = RecordBatch::try_new(Arc::clone(schema), cols).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+    let out_fields: Vec<Arc<Field>> = schema.fields().iter().zip(&cols).map(|(f, col)| {
+        if f.is_nullable() || col.null_count() == 0 {
+            Arc::clone(f)
+        } else {
+            Arc::new(Field::new(f.name(), col.data_type().clone(), true).with_metadata(f.metadata().clone()))
+        }
+    }).collect();
+    let out_schema = Arc::new(Schema::new_with_metadata(out_fields, schema.metadata().clone()));
+    let rb = RecordBatch::try_new_with_options(out_schema, cols, &RecordBatchOptions::new().with_row_count(Some(n)))
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
     let (mask, entries) = dlq.finish();
     let env = FrameEnvelope::new_data(1, 1, 0, epoch_id, 0, 1, n as u32);
     let mut qb = DeltaBatch::try_new(env, rb, mask, z_weights.map(ScalarBuffer::from))

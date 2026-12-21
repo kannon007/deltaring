@@ -78,14 +78,23 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     }
 }
 
-fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
-    let y = year - i64::from(month <= 2);
+fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
+    let y = year.checked_sub(i64::from(month <= 2))?;
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let m = i64::from(month);
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
+    era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
+}
+
+fn parse_2digits(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {
+        Some(u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0'))
+    } else {
+        None
+    }
 }
 
 /// Pure-Rust RFC3339 / ISO-8601 UTC/offset timestamp parser returning epoch milliseconds.
@@ -102,24 +111,28 @@ pub(crate) fn parse_iso8601_millis(raw: &str) -> Option<i64> {
         (1i64, s)
     };
     let dash1 = rest.find('-')?;
-    let year_abs: i64 = rest[..dash1].parse().ok()?;
+    let year_str = &rest[..dash1];
+    if year_str.is_empty() || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year_abs: i64 = year_str.parse().ok()?;
     let year = sign.checked_mul(year_abs)?;
     let rem = rest.get(dash1 + 1..)?;
     if rem.len() < 14 {
         return None;
     }
-    let month: u32 = rem.get(0..2)?.parse().ok()?;
+    let month = parse_2digits(rem.get(0..2)?)?;
     if rem.as_bytes().get(2) != Some(&b'-') { return None; }
-    let day: u32 = rem.get(3..5)?.parse().ok()?;
+    let day = parse_2digits(rem.get(3..5)?)?;
     if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
         return None;
     }
     if !matches!(rem.as_bytes().get(5), Some(b'T' | b't' | b' ')) { return None; }
-    let hour: u32 = rem.get(6..8)?.parse().ok()?;
+    let hour = parse_2digits(rem.get(6..8)?)?;
     if rem.as_bytes().get(8) != Some(&b':') { return None; }
-    let minute: u32 = rem.get(9..11)?.parse().ok()?;
+    let minute = parse_2digits(rem.get(9..11)?)?;
     if rem.as_bytes().get(11) != Some(&b':') { return None; }
-    let second: u32 = rem.get(12..14)?.parse().ok()?;
+    let second = parse_2digits(rem.get(12..14)?)?;
     if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
@@ -145,18 +158,18 @@ pub(crate) fn parse_iso8601_millis(raw: &str) -> Option<i64> {
             return None;
         }
         let (th, tm) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-            (tz[0..2].parse::<i64>().ok()?, tz[3..5].parse::<i64>().ok()?)
+            (parse_2digits(&tz[0..2])?, parse_2digits(&tz[3..5])?)
         } else if tz.len() == 4 {
-            (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
+            (parse_2digits(&tz[0..2])?, parse_2digits(&tz[2..4])?)
         } else {
             return None;
         };
         if th > 23 || tm > 59 { return None; }
-        tz_sign * (th * 3600 + tm * 60)
+        tz_sign * (i64::from(th) * 3600 + i64::from(tm) * 60)
     } else {
         return None;
     };
-    let days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day)?;
     let secs = days
         .checked_mul(86_400)?
         .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?

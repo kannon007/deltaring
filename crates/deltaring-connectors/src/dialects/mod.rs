@@ -93,8 +93,25 @@ pub(crate) fn extract_first_u64(batches: &[RecordBatch], label: &str) -> Result<
         return Ok(i64::from(a.value(0)).max(0) as u64);
     }
     if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
-        let v = a.value(0);
-        return u64::try_from(v.max(0)).map_err(|_| ConnectorError::Protocol(format!("{label} out of u64 range")));
+        let non_neg = a.value(0).max(0);
+        let scale = a.scale();
+        let scaled = if scale > 0 {
+            let divisor = 10i128
+                .checked_pow(scale as u32)
+                .ok_or_else(|| ConnectorError::Protocol(format!("{label} decimal scale out of range")))?;
+            non_neg / divisor
+        } else if scale < 0 {
+            let factor = 10i128
+                .checked_pow(u32::from(scale.unsigned_abs()))
+                .ok_or_else(|| ConnectorError::Protocol(format!("{label} decimal scale out of range")))?;
+            non_neg
+                .checked_mul(factor)
+                .ok_or_else(|| ConnectorError::Protocol(format!("{label} out of u64 range")))?
+        } else {
+            non_neg
+        };
+        return u64::try_from(scaled)
+            .map_err(|_| ConnectorError::Protocol(format!("{label} out of u64 range")));
     }
     if let Some(a) = col.as_any().downcast_ref::<Float64Array>() {
         let v = a.value(0);

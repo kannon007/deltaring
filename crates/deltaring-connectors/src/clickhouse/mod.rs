@@ -216,7 +216,6 @@ impl ClickHouseHttpClient {
         let text = self.execute(&full)?;
         let mut rows = Vec::new();
         for line in text.lines() {
-            if line.is_empty() { continue; }
             rows.push(line.split('\t').map(unescape_tsv).collect());
         }
         Ok(rows)

@@ -15,7 +15,7 @@ use arrow_schema::SchemaRef;
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SearchSinkConfig,
     SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
-    TableSpec, TransactionalTableSink, WriteMode,
+    TableSpec, TransactionalTableSink, WriteMode, ORDERED_OP_COLUMN,
 };
 use serde::{Deserialize, Serialize};
 
@@ -198,6 +198,9 @@ impl TransactionalTableSink for ElasticsearchSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected("ElasticsearchSink does not support WriteMode::OverwritePartition".into()));
+        }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_ops.clear();
         self.prepared_lanes = None;
@@ -230,10 +233,28 @@ impl TransactionalTableSink for ElasticsearchSink {
                 if n > 0 { self.staged_ops.push(StagedBatch { batch: b.clone(), signs: None, all_delete: true, force_append_id: false, col_mask: None }); }
                 Ok(n)
             }
-            SinkWriteOp::OrderedChangelog(cb) => match extract_ordered_signs(cb)? {
-                Some((base, signs, cnt)) => { self.staged_ops.push(StagedBatch { batch: base, signs: Some(signs), all_delete: false, force_append_id: false, col_mask: None }); Ok(cnt) }
-                None => Ok(0),
-            },
+            SinkWriteOp::OrderedChangelog(cb) => {
+                let raw_sc = cb.batch.payload.schema();
+                let op_idx = raw_sc.index_of(ORDERED_OP_COLUMN).ok();
+                if let Some(m) = cb.changed_cols_mask.as_deref() {
+                    if m.len() != raw_sc.fields().len() {
+                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+                    }
+                }
+                match extract_ordered_signs(cb)? {
+                    Some((base, signs, cnt)) => {
+                        let col_mask = cb.changed_cols_mask.as_deref().map(|m| {
+                            let sc = base.schema();
+                            m.iter().enumerate().filter(|&(i, _)| Some(i) != op_idx).enumerate()
+                                .map(|(bi, (_, &c))| c || self.id_columns.iter().any(|pk| pk == sc.field(bi).name()))
+                                .collect()
+                        });
+                        self.staged_ops.push(StagedBatch { batch: base, signs: Some(signs), all_delete: false, force_append_id: false, col_mask });
+                        Ok(cnt)
+                    }
+                    None => Ok(0),
+                }
+            }
             _ => Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for ElasticsearchSink".into())),
         }
     }

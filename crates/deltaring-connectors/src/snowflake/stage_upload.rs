@@ -85,6 +85,24 @@ pub(crate) fn resolve_canonical_evolutions(target_schema: Option<&SchemaRef>, ac
     }).collect()
 }
 
+pub(crate) fn validate_full_column_mask(
+    mask: Option<&[bool]>,
+    expected_cols: usize,
+    sink_name: &str,
+) -> Result<(), ConnectorError> {
+    if let Some(m) = mask {
+        if m.len() != expected_cols {
+            return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+        }
+        if m.iter().any(|&c| !c) {
+            return Err(ConnectorError::InvalidInput(format!(
+                "{sink_name} does not support partial-column masks (supports_partial_column_update = false)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_ordered_signs(cb: &ChangelogBatch) -> Result<Option<(RecordBatch, Vec<i8>, u64)>, ConnectorError> {
     let (src, nrows) = (&cb.batch.payload, cb.batch.payload.num_rows());
     if nrows == 0 { return Ok(None); }

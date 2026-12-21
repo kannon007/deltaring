@@ -67,13 +67,18 @@ pub fn try_format_watermark_sql_literal(raw: &str, dt: &DataType) -> Result<Stri
             validate_numeric_watermark(s, dt)?;
             Ok(s.to_string())
         }
-        DataType::Date32 | DataType::Date64 => Ok(match s.parse::<i64>() {
+        DataType::Date32 | DataType::Date64 => match s.parse::<i64>() {
             Ok(days) => {
+                if !(-719_162..=2_932_896).contains(&days) {
+                    return Err(ConnectorError::Protocol(format!(
+                        "Snowflake DATE watermark days out of valid range (0001-01-01..=9999-12-31): {days}"
+                    )));
+                }
                 let (y, m, d) = civil_from_days(days);
-                format!("DATE '{y:04}-{m:02}-{d:02}'")
+                Ok(format!("DATE '{y:04}-{m:02}-{d:02}'"))
             }
-            Err(_) => format!("DATE '{}'", escape_sql_string(s)),
-        }),
+            Err(_) => Ok(format!("DATE '{}'", escape_sql_string(s))),
+        },
         DataType::Timestamp(_, tz) => {
             let iso = parse_snowflake_epoch_secs_nanos(s)
                 .map(|(secs, rem_ns)| format_timestamp_ns_iso(secs, rem_ns, tz.is_some()))

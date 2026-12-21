@@ -17,7 +17,7 @@ use crate::auth_jwt::unix_epoch_secs;
 use crate::bigquery::client::BigQueryClient;
 use crate::bigquery::encode::{
     build_staging_schema, encode_batches_to_ndjson, encode_batches_to_parquet,
-    encode_streaming_chunks, extract_ordered_signs, BqStagedBatch,
+    encode_streaming_chunks, extract_ordered_signs, validate_full_column_mask, BqStagedBatch,
 };
 use crate::bigquery::sql::{
     build_merge_sql, esc_ident, fq_table, merge_job_id_for_label, sanitize_bq_job_id,
@@ -199,6 +199,9 @@ impl TransactionalTableSink for BigQuerySink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
+        if matches!(mode, WriteMode::OverwritePartition(_)) {
+            return Err(ConnectorError::PreflightRejected("BigQuerySink does not support WriteMode::OverwritePartition".into()));
+        }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_ops.clear();
         self.has_keyed_mutation = false;
@@ -213,12 +216,20 @@ impl TransactionalTableSink for BigQuerySink {
         }
         match op {
             SinkWriteOp::Append(b) => { let n = b.num_rows() as u64; if n > 0 { self.staged_ops.push(BqStagedBatch { batch: b.clone(), signs: None, is_delete: false }); } Ok(n) }
-            SinkWriteOp::Upsert { batch, .. } => { let n = batch.num_rows() as u64; if n > 0 { self.has_keyed_mutation = true; self.staged_ops.push(BqStagedBatch { batch: batch.clone(), signs: None, is_delete: false }); } Ok(n) }
+            SinkWriteOp::Upsert { batch, changed_cols_mask } => {
+                validate_full_column_mask(changed_cols_mask, batch.num_columns(), "BigQuerySink")?;
+                let n = batch.num_rows() as u64;
+                if n > 0 { self.has_keyed_mutation = true; self.staged_ops.push(BqStagedBatch { batch: batch.clone(), signs: None, is_delete: false }); }
+                Ok(n)
+            }
             SinkWriteOp::DeleteByKey(b) => { let n = b.num_rows() as u64; if n > 0 { self.has_keyed_mutation = true; self.staged_ops.push(BqStagedBatch { batch: b.clone(), signs: None, is_delete: true }); } Ok(n) }
-            SinkWriteOp::OrderedChangelog(cb) => match extract_ordered_signs(cb)? {
-                Some((base, signs, cnt)) => { self.has_keyed_mutation = true; self.staged_ops.push(BqStagedBatch { batch: base, signs: Some(signs), is_delete: false }); Ok(cnt) }
-                None => Ok(0),
-            },
+            SinkWriteOp::OrderedChangelog(cb) => {
+                validate_full_column_mask(cb.changed_cols_mask.as_deref(), cb.batch.payload.num_columns(), "BigQuerySink")?;
+                match extract_ordered_signs(cb)? {
+                    Some((base, signs, cnt)) => { self.has_keyed_mutation = true; self.staged_ops.push(BqStagedBatch { batch: base, signs: Some(signs), is_delete: false }); Ok(cnt) }
+                    None => Ok(0),
+                }
+            }
             _ => Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for BigQuerySink".into())),
         }
     }

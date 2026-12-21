@@ -325,7 +325,7 @@ fn scrub_non_finite_values(arr: ArrayRef) -> Result<ArrayRef, PlanError> {
             let sliced = la.values().slice(start, la.len() * (n as usize));
             let clean = scrub_non_finite_values(sliced)?;
             Ok(Arc::new(
-                FixedSizeListArray::try_new(f, n, clean, la.nulls().cloned())
+                FixedSizeListArray::try_new_with_length(f, n, clean, la.nulls().cloned(), la.len())
                     .map_err(|e| PlanError::ExprEval(e.to_string()))?,
             ))
         }
@@ -871,5 +871,110 @@ mod tests {
             out_naive[0].as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(0),
             ts_sec
         );
+    }
+
+    #[test]
+    fn r9_p1_3_scrub_non_finite_preserves_size_zero_fixed_size_list_length() {
+        use arrow_buffer::OffsetBuffer;
+
+        let batch = dummy_batch(3);
+        let item_f64 = Arc::new(Field::new("item", DataType::Float64, false));
+
+        // 1) Struct { z: FixedSizeList(Float64, 0) [non-null, len=3], v: Float64 } with NaN in row 0
+        let z1 = FixedSizeListArray::try_new_with_length(
+            Arc::clone(&item_f64),
+            0,
+            Arc::new(Float64Array::from(Vec::<f64>::new())),
+            None,
+            3,
+        )
+        .unwrap();
+        let z2 = FixedSizeListArray::try_new_with_length(
+            Arc::clone(&item_f64),
+            0,
+            Arc::new(Float64Array::from(Vec::<f64>::new())),
+            None,
+            3,
+        )
+        .unwrap();
+        let fields: Fields = vec![
+            Arc::new(Field::new("z", DataType::FixedSizeList(Arc::clone(&item_f64), 0), false)),
+            Arc::new(Field::new("v", DataType::Float64, false)),
+        ]
+        .into();
+        let s1: ArrayRef = Arc::new(StructArray::new(
+            fields.clone(),
+            vec![Arc::new(z1) as ArrayRef, Arc::new(Float64Array::from(vec![f64::NAN, 2.5, 3.5]))],
+            None,
+        ));
+        let s2: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            vec![Arc::new(z2) as ArrayRef, Arc::new(Float64Array::from(vec![10.0, 20.0, 30.0]))],
+            None,
+        ));
+
+        let mut faults = vec![FaultSet::new(), FaultSet::new()];
+        let unified = unify_branch_arrays(vec![s1, s2], &mut faults, &batch)
+            .expect("size==0 non-null FixedSizeList sibling of NaN must not crash batch");
+        assert_eq!(faults[0].get(0), Some(DlqErrorCode::NonFiniteFloat));
+        assert!(!faults[0].has_fault(1) && !faults[0].has_fault(2));
+        assert!(faults[1].is_empty());
+
+        let u0 = unified[0].as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(u0.len(), 3);
+        let u0_z = u0.column(0).as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(u0_z.len(), 3, "size==0 FixedSizeList must preserve len == 3");
+        assert_eq!(u0_z.null_count(), 0);
+        let u0_v = u0.column(1).as_any().downcast_ref::<Float64Array>().unwrap();
+        assert_eq!(u0_v.values().as_ref(), &[0.0, 2.5, 3.5]);
+
+        // 2) Struct { lz: List<FixedSizeList(Float64, 0)> [offsets 0,1,3,5], v: Float64 } with NaN
+        let fsl_5 = FixedSizeListArray::try_new_with_length(
+            Arc::clone(&item_f64),
+            0,
+            Arc::new(Float64Array::from(Vec::<f64>::new())),
+            None,
+            5,
+        )
+        .unwrap();
+        let lz_item = Arc::new(Field::new("item", DataType::FixedSizeList(item_f64, 0), false));
+        let lz1 = ListArray::try_new(
+            Arc::clone(&lz_item),
+            OffsetBuffer::new(vec![0i32, 1, 3, 5].into()),
+            Arc::new(fsl_5.clone()),
+            None,
+        )
+        .unwrap();
+        let lz2 = ListArray::try_new(
+            Arc::clone(&lz_item),
+            OffsetBuffer::new(vec![0i32, 1, 3, 5].into()),
+            Arc::new(fsl_5),
+            None,
+        )
+        .unwrap();
+        let lfields: Fields = vec![
+            Arc::new(Field::new("lz", DataType::List(lz_item), false)),
+            Arc::new(Field::new("v", DataType::Float64, false)),
+        ]
+        .into();
+        let ls1: ArrayRef = Arc::new(StructArray::new(
+            lfields.clone(),
+            vec![Arc::new(lz1) as ArrayRef, Arc::new(Float64Array::from(vec![f64::INFINITY, 1.0, 2.0]))],
+            None,
+        ));
+        let ls2: ArrayRef = Arc::new(StructArray::new(
+            lfields,
+            vec![Arc::new(lz2) as ArrayRef, Arc::new(Float64Array::from(vec![3.0, 4.0, 5.0]))],
+            None,
+        ));
+        let mut lfaults = vec![FaultSet::new(), FaultSet::new()];
+        let lunified = unify_branch_arrays(vec![ls1, ls2], &mut lfaults, &batch)
+            .expect("List<FixedSizeList(Float64, 0)> sibling of Inf must preserve inner len");
+        assert_eq!(lfaults[0].get(0), Some(DlqErrorCode::NonFiniteFloat));
+        assert!(!lfaults[0].has_fault(1) && !lfaults[0].has_fault(2));
+        let lu0 = lunified[0].as_any().downcast_ref::<StructArray>().unwrap();
+        let lu0_lz = lu0.column(0).as_any().downcast_ref::<ListArray>().unwrap();
+        assert_eq!(lu0_lz.len(), 3);
+        assert_eq!(lu0_lz.values().len(), 5);
     }
 }

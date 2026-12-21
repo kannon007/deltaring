@@ -65,7 +65,7 @@ pub(crate) fn restore_decoded_column(
                 Ok(dict_col)
             }
         }
-        DataType::Struct(target_fields) => restore_struct(col, target_dt, target_fields),
+        DataType::Struct(target_fields) => restore_struct(col, target_dt, target_fields, false),
         DataType::List(item) => restore_generic_list::<i32>(col, target_dt, item),
         DataType::LargeList(item) => restore_generic_list::<i64>(col, target_dt, item),
         DataType::FixedSizeList(item, size) => restore_fixed_list(col, target_dt, item, *size),
@@ -106,6 +106,7 @@ fn restore_struct(
     col: ArrayRef,
     target_dt: &DataType,
     target_fields: &Fields,
+    allow_positional_alias: bool,
 ) -> Result<ArrayRef, CoreError> {
     if col.data_type() == target_dt && !contains_dict(target_dt) {
         return Ok(col);
@@ -151,7 +152,7 @@ fn restore_struct(
                 restore_decoded_column(Arc::clone(s.column(pos)), tf)
             })
             .collect::<Result<Vec<_>, _>>()?
-    } else if s.num_columns() == target_fields.len() {
+    } else if allow_positional_alias && s.num_columns() == target_fields.len() {
         s.columns()
             .iter()
             .zip(target_fields.iter())
@@ -159,7 +160,7 @@ fn restore_struct(
             .collect::<Result<Vec<_>, _>>()?
     } else {
         return Err(CoreError::Arrow(ArrowError::CastError(format!(
-            "cannot restore Struct column with {} fields into {} target fields",
+            "cannot restore Struct column with {} fields into {} target fields (unmatched field names)",
             s.num_columns(),
             target_fields.len()
         ))));
@@ -269,7 +270,15 @@ fn restore_map(
         .as_any()
         .downcast_ref::<MapArray>()
         .ok_or_else(|| type_err("expected MapArray after cast"))?;
-    let restored_entries = restore_decoded_column(Arc::new(m.entries().clone()), entries_field)?;
+    let restored_entries = match entries_field.data_type() {
+        DataType::Struct(entry_fields) => restore_struct(
+            Arc::new(m.entries().clone()),
+            entries_field.data_type(),
+            entry_fields,
+            true,
+        )?,
+        _ => restore_decoded_column(Arc::new(m.entries().clone()), entries_field)?,
+    };
     let entries_struct = restored_entries
         .as_any()
         .downcast_ref::<StructArray>()
@@ -366,7 +375,8 @@ mod tests {
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_row::{RowConverter, SortField};
-    use arrow_schema::{DataType, Field, Fields, Schema};
+    use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
+    use deltaring_core::CoreError;
 
     use super::{relax_dict_nullability, restore_decoded_column};
 
@@ -703,5 +713,130 @@ mod tests {
         )
         .unwrap();
         assert_eq!(restored_zero.len(), 3, "size==0 non-null FixedSizeList must preserve len()");
+    }
+
+    #[test]
+    fn same_arity_struct_drop_add_fails_closed_while_map_entry_alias_succeeds() {
+        let src_ab = StructArray::try_new(
+            Fields::from(vec![
+                Arc::new(Field::new("a", DataType::Int64, false)),
+                Arc::new(Field::new("b", DataType::Int64, false)),
+            ]),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])) as ArrayRef,
+                Arc::new(Int64Array::from(vec![999, 888])),
+            ],
+            None,
+        )
+        .unwrap();
+
+        // 1) Drop `b`, add `c` (same arity 2 == 2): must fail closed, never copy b=999 into c!
+        let target_ac = Field::new(
+            "meta",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("a", DataType::Int64, false)),
+                Arc::new(Field::new("c", DataType::Int64, false)),
+            ])),
+            false,
+        );
+        let err_ac = restore_decoded_column(Arc::new(src_ab.clone()), &target_ac)
+            .expect_err("drop b + add c must fail closed");
+        assert!(
+            matches!(err_ac, CoreError::Arrow(ArrowError::CastError(_))),
+            "expected CastError, got {err_ac:?}"
+        );
+
+        // 2) Drop `a`, add `c` (same arity 2 == 2): must fail closed, never shift a->b, b->c!
+        let target_bc = Field::new(
+            "meta",
+            DataType::Struct(Fields::from(vec![
+                Arc::new(Field::new("b", DataType::Int64, false)),
+                Arc::new(Field::new("c", DataType::Int64, false)),
+            ])),
+            false,
+        );
+        let err_bc = restore_decoded_column(Arc::new(src_ab.clone()), &target_bc)
+            .expect_err("drop a + add c must fail closed");
+        assert!(
+            matches!(err_bc, CoreError::Arrow(ArrowError::CastError(_))),
+            "expected CastError, got {err_bc:?}"
+        );
+
+        // 3) Nested Struct inside Map value: Map entry alias {key,value}->{k,v} works,
+        //    but nested Struct drop+add inside Map value STILL fails closed!
+        let map_entries_src = StructArray::try_new(
+            Fields::from(vec![
+                Arc::new(Field::new("key", DataType::Utf8View, false)),
+                Arc::new(Field::new("value", src_ab.data_type().clone(), false)),
+            ]),
+            vec![
+                Arc::new(StringViewArray::from(vec!["k1", "k2"])) as ArrayRef,
+                Arc::new(src_ab),
+            ],
+            None,
+        )
+        .unwrap();
+        let src_map = arrow_array::MapArray::try_new(
+            Arc::new(Field::new("entries", map_entries_src.data_type().clone(), false)),
+            OffsetBuffer::new(vec![0, 2].into()),
+            map_entries_src,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // 3a) Nested drop+add inside Map value -> MUST fail closed!
+        let bad_map_target = Field::new(
+            "m",
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        Arc::new(Field::new("k", DataType::Utf8View, false)),
+                        Arc::new(Field::new("v", target_ac.data_type().clone(), false)),
+                    ])),
+                    false,
+                )),
+                false,
+            ),
+            false,
+        );
+        let err_nested = restore_decoded_column(Arc::new(src_map.clone()), &bad_map_target)
+            .expect_err("nested Struct drop+add inside Map value must fail closed");
+        assert!(
+            matches!(err_nested, CoreError::Arrow(ArrowError::CastError(_))),
+            "expected CastError, got {err_nested:?}"
+        );
+
+        // 3b) Map entry alias {key,value}->{k,v} + nested Struct reorder {a,b}->{b,a} -> succeeds!
+        let ok_map_target = Field::new(
+            "m",
+            DataType::Map(
+                Arc::new(Field::new(
+                    "entries",
+                    DataType::Struct(Fields::from(vec![
+                        Arc::new(Field::new("k", DataType::Utf8View, false)),
+                        Arc::new(Field::new(
+                            "v",
+                            DataType::Struct(Fields::from(vec![
+                                Arc::new(Field::new("b", DataType::Int64, false)),
+                                Arc::new(Field::new("a", DataType::Int64, false)),
+                            ])),
+                            false,
+                        )),
+                    ])),
+                    false,
+                )),
+                false,
+            ),
+            false,
+        );
+        let restored_map = restore_decoded_column(Arc::new(src_map), &ok_map_target).unwrap();
+        let ma = restored_map.as_any().downcast_ref::<arrow_array::MapArray>().unwrap();
+        let mv = ma.values().as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(mv.fields()[0].name(), "b");
+        assert_eq!(mv.fields()[1].name(), "a");
+        assert_eq!(mv.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[999, 888]);
+        assert_eq!(mv.column(1).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[10, 20]);
     }
 }

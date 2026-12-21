@@ -19,7 +19,7 @@ pub(crate) use crate::stdlib_sync::row_restore::{relax_dict_nullability, restore
 pub(crate) const META_ROW_SCHEMAS: &str = "__row_schemas";
 pub(crate) const COL_ROW_BLOB: &str = "__row_blob";
 
-pub(crate) type SchemaDesc = Vec<(String, DataType, bool)>;
+pub(crate) type SchemaDesc = Vec<Field>;
 
 /// Contiguous byte buffer of emitted `[schema_id, row_bytes]` records for single-pass decoding.
 pub(crate) struct EmittedRowBuf {
@@ -54,7 +54,7 @@ impl EmittedRowBuf {
 }
 
 fn schema_to_desc(schema: &Schema) -> SchemaDesc {
-    schema.fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect()
+    schema.fields().iter().map(|f| f.as_ref().clone()).collect()
 }
 
 fn converter_for_types(types: impl IntoIterator<Item = DataType>) -> Result<RowConverter, CoreError> {
@@ -105,7 +105,7 @@ pub(crate) fn register_schema(state: &mut VNodeState, schema: &Schema) -> Result
     schemas.push(desc);
     let dtos: Vec<Vec<FieldDto>> = schemas
         .iter()
-        .map(|s| s.iter().map(|(n, dt, u)| Ok(FieldDto { n: n.clone(), t: DtDto::from_dt(dt)?, u: *u })).collect())
+        .map(|s| s.iter().map(FieldDto::from_field).collect())
         .collect::<Result<_, CoreError>>()?;
     let encoded = serde_json::to_vec(&dtos).map_err(|e| corrupt_err(&e.to_string()))?;
     state.set_meta_blob(META_ROW_SCHEMAS, Arc::from(encoded));
@@ -152,7 +152,7 @@ pub(crate) fn decode_emitted_rows(
                 let desc = schemas
                     .get(sid as usize)
                     .ok_or_else(|| corrupt_err(&format!("unknown schema_id {sid} in __row_schemas")))?;
-                let conv = decode_converter_for_types(desc.iter().map(|(_, dt, _)| dt.clone()))?;
+                let conv = decode_converter_for_types(desc.iter().map(|f| f.data_type().clone()))?;
                 e.insert((desc, conv))
             }
         };
@@ -162,7 +162,7 @@ pub(crate) fn decode_emitted_rows(
         let run_len = end - i;
         let mut aligned: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
         for tf in target_schema.fields() {
-            if let Some(src_idx) = desc.iter().position(|(name, _, _)| name == tf.name()) {
+            if let Some(src_idx) = desc.iter().position(|f| f.name() == tf.name()) {
                 aligned.push(restore_decoded_column(Arc::clone(&decoded_cols[src_idx]), tf)?);
             } else if tf.is_nullable() {
                 aligned.push(new_null_array(tf.data_type(), run_len));
@@ -187,13 +187,7 @@ pub(crate) fn encode_schema_json(schema: &Schema) -> Result<Vec<u8>, CoreError> 
     let dtos: Vec<FieldDto> = schema
         .fields()
         .iter()
-        .map(|f| {
-            Ok(FieldDto {
-                n: f.name().clone(),
-                t: DtDto::from_dt(f.data_type())?,
-                u: f.is_nullable(),
-            })
-        })
+        .map(|f| FieldDto::from_field(f))
         .collect::<Result<_, CoreError>>()?;
     serde_json::to_vec(&dtos).map_err(|e| corrupt_err(&e.to_string()))
 }
@@ -204,7 +198,7 @@ pub(crate) fn decode_schema_json(raw: &[u8]) -> Result<SchemaRef, CoreError> {
         serde_json::from_slice(raw).map_err(|e| corrupt_err(&e.to_string()))?;
     let fields: Vec<Arc<Field>> = dtos
         .into_iter()
-        .map(|f| Arc::new(Field::new(f.n, f.t.into_dt(), f.u)))
+        .map(|f| Arc::new(f.into_field()))
         .collect();
     Ok(Arc::new(Schema::new(fields)))
 }
@@ -214,7 +208,7 @@ fn load_schemas(state: &VNodeState) -> Result<Vec<SchemaDesc>, CoreError> {
         return Ok(Vec::new());
     };
     let dtos: Vec<Vec<FieldDto>> = serde_json::from_slice(raw).map_err(|e| corrupt_err(&e.to_string()))?;
-    Ok(dtos.into_iter().map(|s| s.into_iter().map(|f| (f.n, f.t.into_dt(), f.u)).collect()).collect())
+    Ok(dtos.into_iter().map(|s| s.into_iter().map(FieldDto::into_field).collect()).collect())
 }
 
 fn corrupt_err(msg: &str) -> CoreError {
@@ -222,7 +216,33 @@ fn corrupt_err(msg: &str) -> CoreError {
 }
 
 #[derive(Serialize, Deserialize)]
-struct FieldDto { n: String, t: DtDto, u: bool }
+struct FieldDto {
+    n: String,
+    t: DtDto,
+    u: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    m: BTreeMap<String, String>,
+}
+
+impl FieldDto {
+    fn from_field(f: &Field) -> Result<Self, CoreError> {
+        Ok(Self {
+            n: f.name().clone(),
+            t: DtDto::from_dt(f.data_type())?,
+            u: f.is_nullable(),
+            m: f.metadata().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        })
+    }
+
+    fn into_field(self) -> Field {
+        let field = Field::new(self.n, self.t.into_dt(), self.u);
+        if self.m.is_empty() {
+            field
+        } else {
+            field.with_metadata(self.m.into_iter().collect::<std::collections::HashMap<_, _>>())
+        }
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 enum UnitDto { S, Ms, Us, Ns }
@@ -248,9 +268,7 @@ enum DtDto {
 impl DtDto {
     fn from_dt(dt: &DataType) -> Result<Self, CoreError> {
         use DataType as D;
-        let f_dto = |f: &Field| -> Result<FieldDto, CoreError> {
-            Ok(FieldDto { n: f.name().clone(), t: Self::from_dt(f.data_type())?, u: f.is_nullable() })
-        };
+        let f_dto = |f: &Field| FieldDto::from_field(f);
         Ok(match dt {
             D::Null => Self::Null, D::Boolean => Self::Bool,
             D::Int8 => Self::I8, D::Int16 => Self::I16, D::Int32 => Self::I32, D::Int64 => Self::I64,
@@ -273,7 +291,7 @@ impl DtDto {
 
     fn into_dt(self) -> DataType {
         use DataType as D;
-        let to_f = |f: FieldDto| Arc::new(Field::new(f.n, f.t.into_dt(), f.u));
+        let to_f = |f: FieldDto| Arc::new(f.into_field());
         match self {
             Self::Null => D::Null, Self::Bool => D::Boolean,
             Self::I8 => D::Int8, Self::I16 => D::Int16, Self::I32 => D::Int32, Self::I64 => D::Int64,
@@ -291,5 +309,112 @@ impl DtDto {
             Self::FixedList(f, n) => D::FixedSizeList(to_f(*f), n),
             Self::Struct(fs) => D::Struct(Fields::from(fs.into_iter().map(to_f).collect::<Vec<_>>())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn meta(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
+    }
+
+    #[test]
+    fn field_metadata_roundtrips_deterministically_and_deduplicates_without_legacy_breakage() {
+        // Build two identical schemas with HashMap keys inserted in opposite orders.
+        let mk_schema = |rev: bool| {
+            let mut m_top = HashMap::new();
+            let mut m_nested = HashMap::new();
+            if rev {
+                m_top.insert("z_key".to_string(), "last".to_string());
+                m_top.insert("PARQUET:field_id".to_string(), "10".to_string());
+                m_nested.insert("b_ext".to_string(), "val".to_string());
+                m_nested.insert("PARQUET:field_id".to_string(), "11".to_string());
+            } else {
+                m_top.insert("PARQUET:field_id".to_string(), "10".to_string());
+                m_top.insert("z_key".to_string(), "last".to_string());
+                m_nested.insert("PARQUET:field_id".to_string(), "11".to_string());
+                m_nested.insert("b_ext".to_string(), "val".to_string());
+            }
+            Schema::new(vec![
+                Field::new("plain", DataType::Int64, false),
+                Field::new(
+                    "sym",
+                    DataType::Struct(Fields::from(vec![Arc::new(
+                        Field::new("a", DataType::Int64, false).with_metadata(m_nested),
+                    )])),
+                    false,
+                )
+                .with_metadata(m_top),
+                Field::new(
+                    "ls",
+                    DataType::List(Arc::new(
+                        Field::new("item", DataType::Int64, true)
+                            .with_metadata(meta(&[("PARQUET:field_id", "21")])),
+                    )),
+                    true,
+                ),
+                Field::new(
+                    "lls",
+                    DataType::LargeList(Arc::new(
+                        Field::new("item", DataType::Utf8View, true)
+                            .with_metadata(meta(&[("PARQUET:field_id", "22")])),
+                    )),
+                    true,
+                ),
+                Field::new(
+                    "fsl",
+                    DataType::FixedSizeList(
+                        Arc::new(
+                            Field::new("item", DataType::Float64, false)
+                                .with_metadata(meta(&[("PARQUET:field_id", "23")])),
+                        ),
+                        2,
+                    ),
+                    false,
+                ),
+            ])
+        };
+
+        let s1 = mk_schema(false);
+        let s2 = mk_schema(true);
+        let b1 = encode_schema_json(&s1).unwrap();
+        let b2 = encode_schema_json(&s2).unwrap();
+        assert_eq!(b1, b2, "BTreeMap metadata serialization must produce bit-identical JSON bytes");
+        let s1_json = std::str::from_utf8(&b1).unwrap();
+        assert!(
+            s1_json.contains(r#"{"n":"plain","t":"I64","u":false}"#),
+            "empty metadata must be omitted from serialized JSON: {s1_json}"
+        );
+
+        let decoded = decode_schema_json(&b1).unwrap();
+        assert_eq!(decoded.as_ref(), &s1, "top-level and nested field metadata must roundtrip exactly");
+
+        // Backward compatibility with legacy checkpoints that lack the `m` field.
+        let legacy_single = br#"[{"n":"id","t":"I64","u":false},{"n":"s","t":{"Struct":[{"n":"a","t":"I64","u":false}]},"u":true}]"#;
+        let legacy_schema = decode_schema_json(legacy_single).unwrap();
+        assert_eq!(legacy_schema.fields().len(), 2);
+        assert!(legacy_schema.field(0).metadata().is_empty());
+
+        let mut legacy_state = VNodeState::new(0);
+        let legacy_reg = format!("[{}]", std::str::from_utf8(legacy_single).unwrap());
+        legacy_state.set_meta_blob(META_ROW_SCHEMAS, Arc::from(legacy_reg.as_bytes()));
+        assert_eq!(load_schemas(&legacy_state).unwrap().len(), 1);
+        assert_eq!(register_schema(&mut legacy_state, &legacy_schema).unwrap(), 0);
+        assert_eq!(load_schemas(&legacy_state).unwrap().len(), 1);
+
+        // Repeated register_schema on nested-metadata schema deduplicates to schema_id=0 with zero bloat!
+        let mut st = VNodeState::new(0);
+        let id0 = register_schema(&mut st, &s1).unwrap();
+        assert_eq!(id0, 0);
+        let snap0 = st.get_meta_blob(META_ROW_SCHEMAS).unwrap().to_vec();
+        for _ in 0..5 {
+            assert_eq!(register_schema(&mut st, &s2).unwrap(), 0);
+        }
+        assert_eq!(load_schemas(&st).unwrap().len(), 1);
+        assert_eq!(st.get_meta_blob(META_ROW_SCHEMAS).unwrap(), snap0.as_slice());
     }
 }

@@ -71,7 +71,7 @@ fn extract_str_cell(col: &ArrayRef, row: usize) -> Option<&str> {
     }
 }
 
-fn parse_exact_scaled_i128(raw: &str, target_scale: i8, min_v: i128, max_v: i128) -> Option<i128> {
+pub(crate) fn parse_exact_scaled_i128(raw: &str, target_scale: i8, min_v: i128, max_v: i128) -> Option<i128> {
     let s = raw.trim();
     if s.is_empty() { return None; }
     let (neg, body) = match s.strip_prefix('-') {
@@ -118,7 +118,7 @@ fn parse_exact_scaled_i128(raw: &str, target_scale: i8, min_v: i128, max_v: i128
     (min_v..=max_v).contains(&signed).then_some(signed)
 }
 
-fn max_decimal_unscaled(precision: u8) -> u128 {
+pub(crate) fn max_decimal_unscaled(precision: u8) -> u128 {
     10u128
         .checked_pow(u32::from(precision))
         .map_or(u128::MAX, |v| v - 1)

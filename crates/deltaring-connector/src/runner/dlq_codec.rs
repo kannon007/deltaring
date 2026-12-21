@@ -6,10 +6,12 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal128Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
-    StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
-    TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Decimal128Array, Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatch, StringArray,
+    StringViewArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array,
+    UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_core::DlqErrorCode;
@@ -56,6 +58,10 @@ pub fn arrow_cell_to_json(col: &ArrayRef, row: usize) -> Value {
             let v = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
             Value::String(format_decimal_i128(v, *scale))
         }
+        DataType::Decimal256(_, _) => {
+            let arr = col.as_any().downcast_ref::<Decimal256Array>().unwrap();
+            Value::String(arr.value_as_string(row))
+        }
         DataType::Utf8 => Value::String(col.as_any().downcast_ref::<StringArray>().unwrap().value(row).to_string()),
         DataType::LargeUtf8 => Value::String(col.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row).to_string()),
         DataType::Utf8View => Value::String(col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).to_string()),
@@ -69,6 +75,10 @@ pub fn arrow_cell_to_json(col: &ArrayRef, row: usize) -> Value {
         DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, _) => Value::from(col.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row)),
         DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, _) => Value::from(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row)),
         DataType::Timestamp(arrow_schema::TimeUnit::Nanosecond, _) => Value::from(col.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row)),
+        DataType::Time32(arrow_schema::TimeUnit::Second) => Value::from(col.as_any().downcast_ref::<Time32SecondArray>().unwrap().value(row)),
+        DataType::Time32(arrow_schema::TimeUnit::Millisecond) => Value::from(col.as_any().downcast_ref::<Time32MillisecondArray>().unwrap().value(row)),
+        DataType::Time64(arrow_schema::TimeUnit::Microsecond) => Value::from(col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row)),
+        DataType::Time64(arrow_schema::TimeUnit::Nanosecond) => Value::from(col.as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(row)),
         _ => Value::String(format!("<{:?}>", col.data_type())),
     }
 }
@@ -150,12 +160,12 @@ pub fn json_payloads_to_replay_batch(
     Ok(RecordBatch::try_new(Arc::new(Schema::new(out_fields)), out_cols)?)
 }
 
-fn lookup_case_insensitive<'a>(map: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+pub(crate) fn lookup_case_insensitive<'a>(map: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     map.get(name)
         .or_else(|| map.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v))
 }
 
-fn decode_hex_or_raw(s: &str) -> Result<Vec<u8>, ConnectorError> {
+pub(crate) fn decode_hex_or_raw(s: &str) -> Result<Vec<u8>, ConnectorError> {
     if let Some(hex) = s.strip_prefix("hex:") {
         if !hex.len().is_multiple_of(2) {
             return Err(ConnectorError::InvalidInput("odd-length hex binary in DLQ replay".into()));

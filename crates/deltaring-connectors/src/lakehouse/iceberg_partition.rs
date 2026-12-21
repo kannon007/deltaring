@@ -13,7 +13,7 @@ use arrow_array::{
     Int64Array, RecordBatch, StringArray, StringViewArray, Time64MicrosecondArray,
     TimestampMicrosecondArray, UInt32Array,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use arrow_select::take::take_record_batch;
 use deltaring_connector::IcebergPartitionFieldSpec;
 use deltaring_core::civil_from_days;
@@ -248,8 +248,8 @@ fn eval_identity(col: &dyn Array, row: usize) -> Result<PartitionValue, Lakehous
         DataType::Int32 => PartitionValue::Int(col.as_any().downcast_ref::<Int32Array>().unwrap().value(row)),
         DataType::Date32 => PartitionValue::Int(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row)),
         DataType::Int64 => PartitionValue::Long(col.as_any().downcast_ref::<Int64Array>().unwrap().value(row)),
-        DataType::Timestamp(_, _) => PartitionValue::Long(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row)),
-        DataType::Time64(_) => PartitionValue::Long(col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row)),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => PartitionValue::Long(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row)),
+        DataType::Time64(TimeUnit::Microsecond) => PartitionValue::Long(col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row)),
         DataType::Utf8 => PartitionValue::String(col.as_any().downcast_ref::<StringArray>().unwrap().value(row).to_string()),
         DataType::Utf8View => PartitionValue::String(col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).to_string()),
         DataType::Binary => PartitionValue::Binary(col.as_any().downcast_ref::<BinaryArray>().unwrap().value(row).to_vec()),
@@ -263,8 +263,8 @@ fn eval_murmur3(col: &dyn Array, row: usize) -> Result<i32, LakehouseError> {
         DataType::Int32 => iceberg_murmur3_32(&i64::from(col.as_any().downcast_ref::<Int32Array>().unwrap().value(row)).to_le_bytes()),
         DataType::Date32 => iceberg_murmur3_32(&i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row)).to_le_bytes()),
         DataType::Int64 => iceberg_murmur3_32(&col.as_any().downcast_ref::<Int64Array>().unwrap().value(row).to_le_bytes()),
-        DataType::Time64(_) => iceberg_murmur3_32(&col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row).to_le_bytes()),
-        DataType::Timestamp(_, _) => iceberg_murmur3_32(&col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).to_le_bytes()),
+        DataType::Time64(TimeUnit::Microsecond) => iceberg_murmur3_32(&col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row).to_le_bytes()),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => iceberg_murmur3_32(&col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).to_le_bytes()),
         DataType::Utf8 => iceberg_murmur3_32(col.as_any().downcast_ref::<StringArray>().unwrap().value(row).as_bytes()),
         DataType::Utf8View => iceberg_murmur3_32(col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).as_bytes()),
         DataType::Binary => iceberg_murmur3_32(col.as_any().downcast_ref::<BinaryArray>().unwrap().value(row)),
@@ -291,16 +291,16 @@ fn eval_truncate(col: &dyn Array, row: usize, w: i32) -> Result<PartitionValue, 
 fn extract_days(col: &dyn Array, row: usize) -> Result<i64, LakehouseError> {
     match col.data_type() {
         DataType::Date32 => Ok(i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row))),
-        DataType::Timestamp(_, _) => Ok(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).div_euclid(86_400_000_000)),
-        other => Err(LakehouseError::InvalidInput(format!("temporal partition requires Date32 or Timestamp, got {other:?}"))),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).div_euclid(86_400_000_000)),
+        other => Err(LakehouseError::InvalidInput(format!("temporal partition requires Date32 or Timestamp(Microsecond), got {other:?}"))),
     }
 }
 
 fn extract_hours(col: &dyn Array, row: usize) -> Result<i64, LakehouseError> {
     match col.data_type() {
-        DataType::Timestamp(_, _) => Ok(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).div_euclid(3_600_000_000)),
+        DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row).div_euclid(3_600_000_000)),
         DataType::Date32 => Ok(i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row)) * 24),
-        other => Err(LakehouseError::InvalidInput(format!("hour partition requires Timestamp or Date32, got {other:?}"))),
+        other => Err(LakehouseError::InvalidInput(format!("hour partition requires Timestamp(Microsecond) or Date32, got {other:?}"))),
     }
 }
 

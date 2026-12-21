@@ -9,17 +9,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_connector::runner::{
     acquire_daemon_lock_and_probe_fjall, enforce_job_new_column_guard_on_ckpt,
     invalidate_table_fingerprint_state, open_job_checkpoint_store, table_needs_transform,
 };
 use deltaring_connector::{
-    commit_changelog_epoch_with_hooks, json_payloads_to_replay_batch, read_dlq_records,
-    ChangelogBatch, DlqRecordRow, DlqReplayIndex, JobConnectorHost, JobSpec,
-    PersistedSyncCheckpoint, ReadMode, SinkCapabilities, SyncCheckpointStore, SyncFaultHook,
-    SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress,
-    TransactionalTableSink, WriteMode,
+    commit_changelog_epoch_with_hooks, json_payloads_to_typed_replay_batch, read_dlq_records,
+    BatchTransformStage, ChangelogBatch, ConnectorError, DlqRecordRow, DlqReplayIndex,
+    JobConnectorHost, JobSpec, PersistedSyncCheckpoint, ReadMode, SinkCapabilities,
+    SyncCheckpointStore, SyncFaultHook, SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId,
+    TableSpec, TableSyncProgress, TransactionalTableSink, WriteMode,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
@@ -92,106 +94,117 @@ pub(crate) fn build_replay_frame_envelope(
     FrameEnvelope::new_data(pipeline_id, table_ord, 0, next_epoch, 0, 1, row_count as u32)
 }
 
-pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
-    let bundle = match load_job_bundle(&args.job) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(e.exit_code);
+pub(crate) fn build_replay_decode_schema(src_schema: &Schema, sink_schema: &Schema) -> SchemaRef {
+    let mut fields: Vec<Field> = src_schema.fields().iter().map(|f| (**f).clone()).collect();
+    for sf in sink_schema.fields() {
+        if !fields.iter().any(|f| f.name().eq_ignore_ascii_case(sf.name())) {
+            fields.push(
+                Field::new(sf.name(), sf.data_type().clone(), true)
+                    .with_metadata(sf.metadata().clone()),
+            );
         }
-    };
-    let spec = &bundle.spec;
-    if let Err(e) = validate_dlq_replay_job(spec) {
-        let je = map_connector_err(spec, e);
-        eprintln!("error: {je}");
-        return ExitCode::from(je.exit_code);
     }
-    let _daemon_lock = match acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir) {
-        Ok(lock) => lock,
-        Err(e) => {
-            let je = map_connector_err(spec, e);
-            eprintln!("error: {je}");
-            return ExitCode::from(je.exit_code);
-        }
+    Arc::new(Schema::new_with_metadata(fields, src_schema.metadata().clone()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_replay_transform_and_eff_spec(
+    spec: &JobSpec,
+    host: &mut dyn JobConnectorHost,
+    ckpt: &mut PersistedSyncCheckpoint,
+    ckpt_store: &mut impl SyncCheckpointStore,
+    src_tid: &TableId,
+    probe_tbl: &TableSpec,
+    target_tid: &TableId,
+    ord: u32,
+) -> Result<(Option<Box<dyn BatchTransformStage>>, TableSpec), ConnectorError> {
+    ensure_dlq_replay_table_not_stateful(spec, host, src_tid, probe_tbl, ord)?;
+    let mut tr = if let Some(ref p_spec) = privacy_replay_spec(spec, src_tid) {
+        host.build_table_transform(p_spec, probe_tbl, ord)?
+    } else {
+        None
     };
+    if enforce_job_new_column_guard_on_ckpt(
+        spec,
+        src_tid,
+        probe_tbl.schema.as_ref(),
+        ckpt,
+        tr.as_mut(),
+    )? {
+        ckpt_store.save(ckpt)?;
+    }
+    let mut eff_spec = match tr.as_deref_mut() {
+        Some(t) => t.output_table_spec(probe_tbl)?,
+        None => probe_tbl.clone(),
+    };
+    eff_spec.id = target_tid.clone();
+    Ok((tr, eff_spec))
+}
+
+fn map_job_err(spec: &JobSpec, e: ConnectorError) -> (String, u8) {
+    let je = map_connector_err(spec, e);
+    (je.to_string(), je.exit_code)
+}
+
+pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
+    match run_dlq_replay(args) {
+        Ok(code) => code,
+        Err((msg, exit_code)) => {
+            eprintln!("error: {msg}");
+            ExitCode::from(exit_code)
+        }
+    }
+}
+
+fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
+    let bundle = load_job_bundle(&args.job).map_err(|e| (e.to_string(), e.exit_code))?;
+    let spec = &bundle.spec;
+    validate_dlq_replay_job(spec).map_err(|e| map_job_err(spec, e))?;
+    let _daemon_lock = acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir)
+        .map_err(|e| map_job_err(spec, e))?;
     let dlq_dir = spec.state.resolved_dlq_dir();
-    let mut replay_idx = match DlqReplayIndex::load(&dlq_dir) {
-        Ok(i) => i,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let mut replay_idx = DlqReplayIndex::load(&dlq_dir).map_err(|e| (e.to_string(), 1))?;
 
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut table_mark_pairs: BTreeMap<String, BTreeSet<(u32, u64)>> = BTreeMap::new();
     let mut skipped = 0u64;
 
     if let Some(ref in_path) = args.input {
-        let raw = match fs::read_to_string(in_path) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("error: read --input '{}': {e}", in_path.display());
-                return ExitCode::FAILURE;
-            }
-        };
+        let raw = fs::read_to_string(in_path)
+            .map_err(|e| (format!("read --input '{}': {e}", in_path.display()), 1))?;
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(rec) = serde_json::from_str::<DlqRecordRow>(line) {
                 grouped.entry(rec.table_name).or_default().push(rec.raw_payload);
             } else if let Some(ref tbl) = args.table {
                 grouped.entry(tbl.clone()).or_default().push(line.to_string());
             } else {
-                eprintln!("error: plain JSONL `--input` requires `--table <ns.name>`");
-                return ExitCode::from(2);
+                return Err(("plain JSONL `--input` requires `--table <ns.name>`".into(), 2));
             }
         }
     } else {
-        let records = match read_dlq_records(
+        let records = read_dlq_records(
             &dlq_dir, args.table.as_deref(), args.from_epoch, args.to_epoch, None,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return ExitCode::FAILURE;
-            }
-        };
+        )
+        .map_err(|e| (e.to_string(), 1))?;
         for r in records {
             if !args.force && replay_idx.replayed_epochs.contains(&(r.table_ord, r.epoch_id)) {
                 skipped += 1;
                 continue;
             }
-            table_mark_pairs
-                .entry(r.table_name.clone())
-                .or_default()
-                .insert((r.table_ord, r.epoch_id));
+            table_mark_pairs.entry(r.table_name.clone()).or_default().insert((r.table_ord, r.epoch_id));
             grouped.entry(r.table_name).or_default().push(r.raw_payload);
         }
     }
 
     let mut host = DefaultJobHost::new(bundle.precompiled_topology, bundle.embedded_wasm);
     let pipeline_id = spec.resolved_pipeline_id();
-    let write_mode = match spec.write_mode.parse_write_mode() {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return ExitCode::from(2);
-        }
-    };
-    let mut ckpt_store = match open_job_checkpoint_store(spec, &mut host) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("error: open checkpoint store: {}", map_connector_err(spec, e));
-            return ExitCode::FAILURE;
-        }
-    };
-    let mut ckpt = match ckpt_store.load() {
-        Ok(Some(c)) => c,
-        Ok(None) => PersistedSyncCheckpoint { pipeline_id, ..Default::default() },
-        Err(e) => {
-            eprintln!("error: load checkpoint: {e}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let write_mode = spec.write_mode.parse_write_mode().map_err(|e| (e.to_string(), 2))?;
+    let mut ckpt_store = open_job_checkpoint_store(spec, &mut host)
+        .map_err(|e| (format!("open checkpoint store: {}", map_connector_err(spec, e)), 1))?;
+    let mut ckpt = ckpt_store
+        .load()
+        .map_err(|e| (format!("load checkpoint: {e}"), 1))?
+        .unwrap_or_else(|| PersistedSyncCheckpoint { pipeline_id, ..Default::default() });
 
     let (mut total_replayed, mut total_dlq, mut tables_done) = (0u64, 0u64, 0usize);
     let mut src_opt = host.open_batch_source(&spec.source, pipeline_id).ok();
@@ -200,69 +213,53 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
         if payloads.is_empty() {
             continue;
         }
-        let (src_tid, src_spec_opt) = match resolve_replay_source(spec, &ckpt, &tbl_name, src_opt.as_mut()) {
-            Ok(pair) => pair,
-            Err(e) => {
-                let je = map_connector_err(spec, e);
-                eprintln!("error: {je}");
-                return ExitCode::from(je.exit_code);
-            }
-        };
+        let (src_tid, src_spec_opt) = resolve_replay_source(spec, &ckpt, &tbl_name, src_opt.as_mut())
+            .map_err(|e| map_job_err(spec, e))?;
         let target_tid = spec.sink.target_table_for(&src_tid);
         let target_key = target_tid.canonical_key();
         let ord = ckpt.allocate_table_ordinal(&target_key);
-        let pks = src_spec_opt.as_ref().map(|s| s.pk_columns.clone()).unwrap_or_default();
-        let mut sink = match host.open_table_sink(&spec.sink, &target_tid, &pks, pipeline_id) {
-            Ok(s) => s,
-            Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
-        };
-        let sink_spec = match sink.inspect_table(&target_tid) {
-            Ok(Some(existing)) => existing,
-            Ok(None) => match src_spec_opt.clone() {
-                Some(mut ss) => { ss.id = target_tid.clone(); ss }
-                None => { eprintln!("error: cannot infer schema for DLQ replay table '{tbl_name}'"); return ExitCode::FAILURE; }
-            },
-            Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
-        };
-        let probe_tbl = src_spec_opt.clone().unwrap_or_else(|| {
-            TableSpec::new(src_tid.clone(), sink_spec.schema.clone(), sink_spec.pk_columns.clone())
-        });
-        if let Err(e) = ensure_dlq_replay_table_not_stateful(spec, &mut host, &src_tid, &probe_tbl, ord) {
-            let je = map_connector_err(spec, e);
-            eprintln!("error: {je}");
-            return ExitCode::from(je.exit_code);
-        }
-        let mut transform = if let Some(ref p_spec) = privacy_replay_spec(spec, &src_tid) {
-            let p_tbl = TableSpec::new(src_tid.clone(), sink_spec.schema.clone(), sink_spec.pk_columns.clone());
-            match host.build_table_transform(p_spec, &p_tbl, ord) {
-                Ok(t) => t,
-                Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
+        let (mut sink, sink_spec, probe_tbl, mut transform) = if let Some(probe_tbl) = src_spec_opt {
+            let (tr, eff_spec) = build_replay_transform_and_eff_spec(
+                spec, &mut host, &mut ckpt, &mut ckpt_store, &src_tid, &probe_tbl, &target_tid, ord,
+            )
+            .map_err(|e| map_job_err(spec, e))?;
+            let mut sink = host
+                .open_table_sink(&spec.sink, &target_tid, &eff_spec.pk_columns, pipeline_id)
+                .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
+            let sink_spec = sink
+                .inspect_table(&target_tid)
+                .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?
+                .unwrap_or(eff_spec);
+            (sink, sink_spec, probe_tbl, tr)
+        } else {
+            let mut sink = host
+                .open_table_sink(&spec.sink, &target_tid, &[], pipeline_id)
+                .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
+            let existing = sink
+                .inspect_table(&target_tid)
+                .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?
+                .ok_or_else(|| (format!("cannot infer schema for DLQ replay table '{tbl_name}'"), 1))?;
+            let probe_tbl = TableSpec::new(src_tid.clone(), existing.schema.clone(), existing.pk_columns.clone());
+            let (tr, eff_spec) = build_replay_transform_and_eff_spec(
+                spec, &mut host, &mut ckpt, &mut ckpt_store, &src_tid, &probe_tbl, &target_tid, ord,
+            )
+            .map_err(|e| map_job_err(spec, e))?;
+            if !eff_spec.pk_columns.is_empty() {
+                sink = host
+                    .open_table_sink(&spec.sink, &target_tid, &eff_spec.pk_columns, pipeline_id)
+                    .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
             }
-        } else { None };
-        let baseline_changed = match enforce_job_new_column_guard_on_ckpt(
-            spec, &src_tid, sink_spec.schema.as_ref(), &mut ckpt, transform.as_mut(),
-        ) {
-            Ok(changed) => changed,
-            Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
+            (sink, existing, probe_tbl, tr)
         };
-        if baseline_changed {
-            if let Err(e) = ckpt_store.save(&ckpt) {
-                eprintln!("error: {}", map_connector_err(spec, e));
-                return ExitCode::FAILURE;
-            }
-        }
         let sink_caps = TransactionalTableSink::capabilities(&*sink);
         let eff_write_mode = safe_dlq_replay_write_mode(&write_mode, &sink_spec.pk_columns, sink_caps);
 
-        let rb = match json_payloads_to_replay_batch(&payloads, &sink_spec.schema) {
-            Ok(b) => b,
-            Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
-        };
+        let decode_schema = build_replay_decode_schema(probe_tbl.schema.as_ref(), sink_spec.schema.as_ref());
+        let (rb, dlq_mask, dlq_entries) =
+            json_payloads_to_typed_replay_batch(&payloads, &decode_schema).map_err(|e| (e.to_string(), 1))?;
         let env = build_replay_frame_envelope(pipeline_id, ord, ckpt.committed_epoch + 1, rb.num_rows());
-        let db = match DeltaBatch::try_new(env, rb, None, None) {
-            Ok(b) => b,
-            Err(e) => { eprintln!("error: {e}"); return ExitCode::FAILURE; }
-        };
+        let mut db = DeltaBatch::try_new(env, rb, dlq_mask, None).map_err(|e| (e.to_string(), 1))?;
+        db.dlq_entries = dlq_entries;
         let cb = ChangelogBatch::from_deltaring(db);
         let cfg = SyncRunnerConfig {
             pipeline_id,
@@ -288,43 +285,31 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
                 high_fence: None,
                 committed_cursor: None,
             });
-        if let Err(e) = invalidate_table_fingerprint_state(
+        invalidate_table_fingerprint_state(
             &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None,
-        ) {
-            eprintln!("error: {}", map_connector_err(spec, e));
-            return ExitCode::FAILURE;
-        }
+        )
+        .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
         ckpt.table_numeric_checksums.remove(&target_key);
 
-        match commit_changelog_epoch_with_hooks(
+        let (delta_ledger, dlqs) = commit_changelog_epoch_with_hooks(
             &[cb], &sink_spec, &mut *sink, &mut ckpt, &mut ckpt_store, eff_write_mode, prog,
             &cfg, transform.as_deref_mut(), None,
-        ) {
-            Ok((delta_ledger, dlqs)) => {
-                let table_dlq: u64 = dlqs.iter().map(|d| d.num_rows() as u64).sum();
-                total_replayed += delta_ledger.sink_committed_rows;
-                total_dlq += table_dlq;
-                tables_done += 1;
-                if table_dlq == 0 {
-                    if let Some(pairs) = table_mark_pairs.get(&tbl_name) {
-                        if !pairs.is_empty() {
-                            for &pair in pairs {
-                                replay_idx.replayed_epochs.insert(pair);
-                            }
-                            if let Err(e) = replay_idx.save(&dlq_dir) {
-                                eprintln!(
-                                    "error: failed to save DLQ replay index: {}",
-                                    map_connector_err(spec, e)
-                                );
-                                return ExitCode::FAILURE;
-                            }
-                        }
+        )
+        .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
+        let table_dlq: u64 = dlqs.iter().map(|d| d.num_rows() as u64).sum();
+        total_replayed += delta_ledger.sink_committed_rows;
+        total_dlq += table_dlq;
+        tables_done += 1;
+        if table_dlq == 0 {
+            if let Some(pairs) = table_mark_pairs.get(&tbl_name) {
+                if !pairs.is_empty() {
+                    for &pair in pairs {
+                        replay_idx.replayed_epochs.insert(pair);
                     }
+                    replay_idx
+                        .save(&dlq_dir)
+                        .map_err(|e| (format!("failed to save DLQ replay index: {}", map_connector_err(spec, e)), 1))?;
                 }
-            }
-            Err(e) => {
-                eprintln!("error: {}", map_connector_err(spec, e));
-                return ExitCode::FAILURE;
             }
         }
     }
@@ -347,11 +332,11 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
             report.skipped_already_replayed, report.remaining_dlq_rows, report.ledger_balanced
         );
     }
-    if total_dlq == 0 && report.ledger_balanced {
+    Ok(if total_dlq == 0 && report.ledger_balanced {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    }
+    })
 }
 
 #[cfg(test)]

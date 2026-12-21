@@ -8,9 +8,8 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities,
-    SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan, TableSpec,
-    TransactionalTableSink, WriteMode,
+    CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities, SinkReceipt, SinkSchemaAdmin,
+    SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -233,11 +232,7 @@ impl SinkSchemaAdmin for SyncIcebergTransactionalSink {
                 Ok(())
             }
             TableSchemaPlan::Evolve(actions) => {
-                let cur = self.committer.current_metadata().and_then(|m| {
-                    m.schemas.iter().find(|s| s.schema_id == m.current_schema_id).and_then(|a| iceberg_schema_to_arrow(a).ok())
-                });
-                let next = apply_evolutions_to_schema(cur.as_deref(), actions);
-                self.committer.ensure_schema(next.as_ref(), self.committed_at_ms)?;
+                self.committer.apply_schema_evolutions(actions, self.committed_at_ms)?;
                 Ok(())
             }
         }

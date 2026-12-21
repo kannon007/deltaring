@@ -22,7 +22,7 @@ use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
 use crate::runner::ring_stage::combine_ring_and_sink_ledgers;
-use crate::schema_planner::{normalize_table_spec, CasePolicy};
+use crate::schema_planner::{normalize_table_spec, preflight_validate_pipeline, CasePolicy};
 
 #[derive(Clone, Debug)]
 pub struct DryRunOptions {
@@ -231,6 +231,10 @@ pub fn run_job_dry_run(
             let caps = sink_capabilities_for_config(&spec.sink, !eff_src.pk_columns.is_empty());
             (caps, derive_offline_sink_spec(&eff_src, &target_tbl, caps.case_sensitive_identifiers)?)
         };
+        preflight_validate_pipeline(
+            source.capabilities(), sink_caps, &eff_src, &write_mode,
+            spec.read_mode.is_streaming(), spec.sink.require_exact_once(),
+        )?;
 
         let mut sampled_qbs = Vec::new();
         let mut collected = 0usize;
@@ -365,11 +369,7 @@ pub fn run_job_dry_run(
     })
 }
 
-fn derive_offline_sink_spec(
-    eff_src: &TableSpec,
-    target_tbl: &crate::model::TableId,
-    case_sensitive: bool,
-) -> Result<TableSpec, ConnectorError> {
+fn derive_offline_sink_spec(eff_src: &TableSpec, target_tbl: &crate::model::TableId, case_sensitive: bool) -> Result<TableSpec, ConnectorError> {
     if case_sensitive {
         Ok(TableSpec::new(target_tbl.clone(), eff_src.schema.clone(), eff_src.pk_columns.clone()))
     } else {
@@ -385,16 +385,9 @@ pub fn slice_delta_batch(qb: &DeltaBatch, offset: usize, len: usize) -> Result<D
     let mut env = qb.envelope;
     env.row_count = len as u32;
     let mut out = DeltaBatch::try_new(env, payload, dlq_mask, z_weights)?;
-    out.dlq_entries = qb
-        .dlq_entries
-        .iter()
-        .filter_map(|e| {
-            let r = e.row_offset as usize;
-            (r >= offset && r < offset + len).then_some(DlqEntry {
-                row_offset: (r - offset) as u32,
-                code: e.code,
-            })
-        })
-        .collect();
+    out.dlq_entries = qb.dlq_entries.iter().filter_map(|e| {
+        let r = e.row_offset as usize;
+        (r >= offset && r < offset + len).then_some(DlqEntry { row_offset: (r - offset) as u32, code: e.code })
+    }).collect();
     Ok(out)
 }

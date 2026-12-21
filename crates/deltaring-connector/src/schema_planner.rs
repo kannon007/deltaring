@@ -345,13 +345,9 @@ pub fn preflight_validate_pipeline(
             )));
         }
     }
-    if require_exact_once
-        && spec.pk_columns.is_empty()
-        && *write_mode == WriteMode::Append
-        && sink_caps.commit_guarantee == CommitGuarantee::AtLeastOnce
-    {
+    if require_exact_once && sink_caps.commit_guarantee == CommitGuarantee::AtLeastOnce {
         return Err(ConnectorError::PreflightRejected(format!(
-            "keyless append table '{}' on Tier-3 sink only provides AtLeastOnce, but require_exact_once=true",
+            "table '{}' on sink providing only CommitGuarantee::AtLeastOnce cannot satisfy require_exact_once=true",
             spec.id
         )));
     }

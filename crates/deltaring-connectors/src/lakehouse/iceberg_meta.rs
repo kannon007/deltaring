@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use deltaring_connector::with_logical_type;
+use deltaring_connector::{with_logical_type, ColumnEvolution};
 use deltaring_core::{deterministic_hash64, CoreError};
 
 use crate::error::LakehouseError;
@@ -17,7 +17,9 @@ pub use crate::lakehouse::iceberg_model::{
 };
 pub(crate) use crate::lakehouse::iceberg_model::default_sort_orders;
 use crate::lakehouse::iceberg_parquet_scan::iceberg_type_to_arrow;
-use crate::lakehouse::iceberg_stats::{arrow_type_to_iceberg, normalize_schema_for_iceberg};
+use crate::lakehouse::iceberg_stats::{
+    arrow_type_to_iceberg, normalize_schema_for_iceberg, normalized_iceberg_datatype,
+};
 
 pub(crate) struct PreparedSchemaOnlyCommit {
     pub next_version: u64,
@@ -226,20 +228,80 @@ pub(crate) fn evolve_data_fields_from_specs(
     Ok((Arc::new(Schema::new(arrow_fields)), ice_fields, ids, last_col_id))
 }
 
-pub(crate) fn prepare_iceberg_schema_only(
-    table_name: &str,
-    location: &str,
-    current_version: u64,
+fn schema_conflict(reason: String) -> LakehouseError {
+    LakehouseError::Core(CoreError::SchemaConflict { reason })
+}
+
+/// Applies validated [`ColumnEvolution`] DDL actions onto Iceberg v2 fields while preserving
+/// `PARQUET:field_id` identity across renames/widenings/nullability relaxations and always
+/// allocating fresh monotonic `last_column_id` values for `AddColumn` (never trusting incoming
+/// `PARQUET:field_id` metadata).
+pub fn apply_iceberg_evolutions(
     prev: Option<&TableMetadataV2>,
-    schema: &Schema,
-    committed_at_ms: i64,
-) -> Result<Option<PreparedSchemaOnlyCommit>, LakehouseError> {
-    if schema.fields().is_empty() {
+    actions: &[ColumnEvolution],
+) -> Result<(Vec<IcebergField>, i32), LakehouseError> {
+    let mut last_col_id = prev.map_or(0, |m| m.last_column_id);
+    let mut fields: Vec<IcebergField> = if let Some(m) = prev {
+        for s in &m.schemas {
+            for f in &s.fields { last_col_id = last_col_id.max(f.id); }
+        }
+        m.schemas.iter().find(|s| s.schema_id == m.current_schema_id)
+            .map(|s| s.fields.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for act in actions {
+        match act {
+            ColumnEvolution::DropColumn { name } => fields.retain(|f| f.name != *name),
+            ColumnEvolution::RenameColumn { from, to } => {
+                if from == to { continue; }
+                if fields.iter().any(|f| f.name == *to) {
+                    return Err(schema_conflict(format!("cannot rename column '{from}' onto existing column '{to}'")));
+                }
+                let slot = fields.iter_mut().find(|f| f.name == *from)
+                    .ok_or_else(|| schema_conflict(format!("cannot rename missing column '{from}' to '{to}'")))?;
+                slot.name = to.clone();
+            }
+            ColumnEvolution::AddColumn { field } => {
+                if fields.iter().any(|f| f.name == *field.name()) {
+                    return Err(schema_conflict(format!("cannot add duplicate column '{}'", field.name())));
+                }
+                let field_type = arrow_type_to_iceberg(&normalized_iceberg_datatype(field.data_type())?)?;
+                last_col_id += 1;
+                fields.push(IcebergField { id: last_col_id, name: field.name().clone(), required: false, field_type });
+            }
+            ColumnEvolution::WidenType { name, to, .. } => {
+                let next_ty = arrow_type_to_iceberg(&normalized_iceberg_datatype(to)?)?;
+                let slot = fields.iter_mut().find(|f| f.name == *name)
+                    .ok_or_else(|| schema_conflict(format!("cannot widen missing column '{name}'")))?;
+                if !is_compatible_iceberg_type(&slot.field_type, &next_ty) {
+                    return Err(schema_conflict(format!(
+                        "column '{name}' Iceberg type conflict: '{}' vs '{next_ty}'", slot.field_type
+                    )));
+                }
+                slot.field_type = next_ty;
+            }
+            ColumnEvolution::RelaxNullable { name } => {
+                let slot = fields.iter_mut().find(|f| f.name == *name)
+                    .ok_or_else(|| schema_conflict(format!("cannot relax nullability on missing column '{name}'")))?;
+                slot.required = false;
+            }
+            ColumnEvolution::WidenLength { .. } => {}
+        }
+    }
+    if fields.is_empty() {
         return Err(LakehouseError::InvalidInput("cannot create Iceberg table with zero columns".into()));
     }
-    let norm = normalize_schema_for_iceberg(schema)?;
-    let specs: Vec<_> = norm.fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect();
-    let (_, ice_fields, _, last_column_id) = evolve_fields_from_specs(prev, specs)?;
+    Ok((fields, last_col_id))
+}
+
+fn build_schema_only_commit(
+    table_name: &str, location: &str, current_version: u64, prev: Option<&TableMetadataV2>,
+    ice_fields: Vec<IcebergField>, last_column_id: i32, committed_at_ms: i64,
+) -> Result<Option<PreparedSchemaOnlyCommit>, LakehouseError> {
+    if ice_fields.is_empty() {
+        return Err(LakehouseError::InvalidInput("cannot create Iceberg table with zero columns".into()));
+    }
     if let Some(m) = prev {
         if m.schemas.iter().find(|s| s.schema_id == m.current_schema_id).is_some_and(|s| s.fields == ice_fields) {
             return Ok(None);
@@ -249,10 +311,8 @@ pub(crate) fn prepare_iceberg_schema_only(
     let trimmed_loc = location.trim_end_matches('/');
     let table_uuid = prev.map_or_else(|| deterministic_uuid(table_name, location), |m| m.table_uuid.clone());
     let mut schemas = prev.map_or_else(Vec::new, |m| m.schemas.clone());
-    let current_schema_id = match schemas.last() {
-        Some(last) => { let id = last.schema_id + 1; schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: id, fields: ice_fields }); id }
-        None => { schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: ice_fields }); 0 }
-    };
+    let current_schema_id = schemas.iter().map(|s| s.schema_id).max().map_or(0, |m| m + 1);
+    schemas.push(IcebergSchema { schema_type: "struct".into(), schema_id: current_schema_id, fields: ice_fields });
     let mut metadata_log = prev.map_or_else(Vec::new, |m| m.metadata_log.clone());
     if let Some(pm) = prev {
         metadata_log.push(IcebergMetadataLogEntry {
@@ -281,4 +341,25 @@ pub(crate) fn prepare_iceberg_schema_only(
     Ok(Some(PreparedSchemaOnlyCommit {
         next_version, metadata_rel_path: format!("metadata/v{next_version}.metadata.json"), metadata_json, metadata,
     }))
+}
+
+pub(crate) fn prepare_iceberg_schema_only(
+    table_name: &str, location: &str, current_version: u64,
+    prev: Option<&TableMetadataV2>, schema: &Schema, committed_at_ms: i64,
+) -> Result<Option<PreparedSchemaOnlyCommit>, LakehouseError> {
+    if schema.fields().is_empty() {
+        return Err(LakehouseError::InvalidInput("cannot create Iceberg table with zero columns".into()));
+    }
+    let norm = normalize_schema_for_iceberg(schema)?;
+    let specs: Vec<_> = norm.fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect();
+    let (_, ice_fields, _, last_column_id) = evolve_fields_from_specs(prev, specs)?;
+    build_schema_only_commit(table_name, location, current_version, prev, ice_fields, last_column_id, committed_at_ms)
+}
+
+pub(crate) fn prepare_iceberg_evolutions_only(
+    table_name: &str, location: &str, current_version: u64,
+    prev: Option<&TableMetadataV2>, actions: &[ColumnEvolution], committed_at_ms: i64,
+) -> Result<Option<PreparedSchemaOnlyCommit>, LakehouseError> {
+    let (ice_fields, last_column_id) = apply_iceberg_evolutions(prev, actions)?;
+    build_schema_only_commit(table_name, location, current_version, prev, ice_fields, last_column_id, committed_at_ms)
 }

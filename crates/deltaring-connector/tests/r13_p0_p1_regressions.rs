@@ -99,7 +99,7 @@ enum RecordedOp {
 
 struct CapEnforcingSink {
     tid: TableId,
-    caps: SinkCapabilities,
+    caps: Arc<Mutex<SinkCapabilities>>,
     rows: RecordedRows,
     ops: Arc<Mutex<Vec<RecordedOp>>>,
     staged_rows: Vec<(i64, Option<String>)>,
@@ -113,6 +113,15 @@ impl CapEnforcingSink {
     fn new(
         tid: TableId,
         caps: SinkCapabilities,
+        rows: RecordedRows,
+        ops: Arc<Mutex<Vec<RecordedOp>>>,
+    ) -> Self {
+        Self::new_dynamic(tid, Arc::new(Mutex::new(caps)), rows, ops)
+    }
+
+    fn new_dynamic(
+        tid: TableId,
+        caps: Arc<Mutex<SinkCapabilities>>,
         rows: RecordedRows,
         ops: Arc<Mutex<Vec<RecordedOp>>>,
     ) -> Self {
@@ -139,7 +148,7 @@ impl CapEnforcingSink {
 }
 
 impl SinkSchemaAdmin for CapEnforcingSink {
-    fn capabilities(&self) -> SinkCapabilities { self.caps }
+    fn capabilities(&self) -> SinkCapabilities { *self.caps.lock().unwrap() }
     fn inspect_table(&mut self, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
         Ok(self.spec.lock().unwrap().clone())
     }
@@ -154,7 +163,7 @@ impl SinkSchemaAdmin for CapEnforcingSink {
 
 impl TransactionalTableSink for CapEnforcingSink {
     fn table_id(&self) -> &TableId { &self.tid }
-    fn capabilities(&self) -> SinkCapabilities { self.caps }
+    fn capabilities(&self) -> SinkCapabilities { *self.caps.lock().unwrap() }
     fn begin_epoch(&mut self, _: &str, _: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         self.staged_rows.clear();
         self.staged_mode = mode;
@@ -172,7 +181,7 @@ impl TransactionalTableSink for CapEnforcingSink {
                 Ok(n as u64)
             }
             SinkWriteOp::Upsert { batch, .. } => {
-                if !self.caps.supports_upsert {
+                if !self.caps.lock().unwrap().supports_upsert {
                     return Err(ConnectorError::InvalidInput(
                         "sink does not support SinkWriteOp::Upsert".into(),
                     ));
@@ -896,13 +905,18 @@ fn r13_p1_1_voq_driver_propagates_require_exact_once_across_all_paths() {
         "expected require_exact_once rejection on register_routed_join_tables, got {err_join:?}"
     );
 
-    // (c) Live DDL SchemaChanged dropping PK on AtLeastOnce + Append + require_exact_once(true) is rejected!
+    // (c) Live DDL SchemaChanged dropping PK (dynamic PG/MySQL SingleTxnLedger IdempotentReplay -> AtLeastOnce)
+    //     under require_exact_once(true) is rejected!
     let keyed_id = TableId::new("public", "evol_t");
     let keyed_spec = TableSpec::new(keyed_id.clone(), schema_id_name(), vec!["id".into()]);
-    let evol_sink = Box::new(CapEnforcingSink::new(
-        keyed_id.clone(), tier3_caps, Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())),
+    let keyed_caps = SinkCapabilities { commit_guarantee: CommitGuarantee::IdempotentReplay, ..tier3_caps };
+    let evol_caps = Arc::new(Mutex::new(keyed_caps));
+    let evol_sink = Box::new(CapEnforcingSink::new_dynamic(
+        keyed_id.clone(), Arc::clone(&evol_caps), Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())),
     ));
     driver.register_table_sink(keyed_spec, evol_sink, WriteMode::Append).unwrap();
+    // Simulate PG/MySQL dynamic capability downgrade when PK is dropped on sink:
+    *evol_caps.lock().unwrap() = tier3_caps;
     let dropped_pk_spec = TableSpec::new(keyed_id.clone(), schema_id_name(), Vec::new());
     let err_ddl = driver.complete_async_ddl(&keyed_id, dropped_pk_spec.clone()).unwrap_err();
     assert!(

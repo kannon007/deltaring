@@ -89,8 +89,8 @@ impl KafkaClusterClient {
                         self.apply_metadata(&meta);
                         if let Some(node) = meta.brokers.iter().find(|b| b.addr() == addr) {
                             self.conns.insert(node.node_id, conn);
-                        } else if let Some(first) = meta.brokers.first() {
-                            self.conns.entry(first.node_id).or_insert(conn);
+                        } else if meta.brokers.len() == 1 {
+                            self.conns.entry(meta.brokers[0].node_id).or_insert(conn);
                         }
                         return Ok(meta);
                     }
@@ -104,7 +104,11 @@ impl KafkaClusterClient {
 
     fn apply_metadata(&mut self, meta: &ClusterMetadata) {
         for b in &meta.brokers {
-            self.brokers.insert(b.node_id, b.clone());
+            if let Some(prev) = self.brokers.insert(b.node_id, b.clone()) {
+                if prev.host != b.host || prev.port != b.port {
+                    self.conns.remove(&b.node_id);
+                }
+            }
         }
         for t in &meta.topics {
             if t.error_code != 0 {
@@ -192,6 +196,9 @@ impl KafkaClusterClient {
                     thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
                 }
                 Ok(resp) => {
+                    if is_retriable_kafka_error(resp.error_code) {
+                        self.conns.remove(&leader);
+                    }
                     return Err(ConnectorError::Protocol(format!(
                         "Kafka Fetch {topic}[{partition}]@{fetch_offset} error_code={}",
                         resp.error_code
@@ -242,8 +249,15 @@ impl KafkaClusterClient {
                         for (p, err, off) in res {
                             if err == 0 {
                                 out.insert(p, off);
-                            } else if is_retriable_kafka_error(err) && attempt < 3 {
-                                retry_parts.push(p);
+                            } else if is_retriable_kafka_error(err) {
+                                self.conns.remove(&lid);
+                                if attempt < 3 {
+                                    retry_parts.push(p);
+                                } else {
+                                    return Err(ConnectorError::Protocol(format!(
+                                        "Kafka ListOffsets {topic}[{p}] failed error_code={err}"
+                                    )));
+                                }
                             } else {
                                 return Err(ConnectorError::Protocol(format!(
                                     "Kafka ListOffsets {topic}[{p}] failed error_code={err}"
@@ -306,8 +320,13 @@ impl KafkaClusterClient {
                         for r in res_list {
                             if r.error_code == 0 || r.error_code == KAFKA_ERR_DUPLICATE_SEQUENCE {
                                 results.push(r);
-                            } else if is_retriable_kafka_error(r.error_code) && attempt < 3 {
-                                if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) { retry_parts.push(orig); }
+                            } else if is_retriable_kafka_error(r.error_code) {
+                                self.conns.remove(&lid);
+                                if attempt < 3 {
+                                    if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) { retry_parts.push(orig); }
+                                } else if first_err.is_none() {
+                                    first_err = Some(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code)));
+                                }
                             } else if first_err.is_none() {
                                 first_err = Some(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code)));
                             }

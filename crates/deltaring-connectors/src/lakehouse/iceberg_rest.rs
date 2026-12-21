@@ -13,7 +13,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 use deltaring_connector::{
-    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, IcebergPartitionFieldSpec, IcebergRestAuthMode,
+    ColumnEvolution, CommitGuarantee, ConnectorError, IcebergPartitionFieldSpec, IcebergRestAuthMode,
     IcebergRestSinkConfig, IcebergRestSourceConfig, NamespaceFilter, OpaqueCursor, PreparedToken, S3EndpointSpec,
     SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, SourceCapabilities, SourceMetadata, SplitCursor,
     SplitDesc, SplitEnumerator, SplitReader, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
@@ -22,8 +22,8 @@ use deltaring_core::DeltaBatch;
 
 use crate::error::LakehouseError;
 use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
-use crate::lakehouse::iceberg_meta::evolve_fields_from_specs;
-use crate::lakehouse::iceberg_model::{IcebergSchema, TableMetadataV2};
+use crate::lakehouse::iceberg_meta::{apply_iceberg_evolutions, evolve_fields_from_specs};
+use crate::lakehouse::iceberg_model::{IcebergField, IcebergSchema, TableMetadataV2};
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
 use crate::lakehouse::iceberg_partition::resolve_partition_fields;
 use crate::lakehouse::iceberg_rest_auth::VendedStorageOpts;
@@ -192,28 +192,46 @@ impl IcebergRestSink {
         self.backend.clone().ok_or_else(|| LakehouseError::InvalidInput("iceberg_rest storage backend unavailable (no vended S3 credentials)".into()))
     }
 
-    fn ensure_rest_schema(&mut self, schema: &Schema) -> Result<TableMetadataV2, LakehouseError> {
-        let norm = normalize_schema_for_iceberg(schema)?;
-        let specs: Vec<_> = norm.fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect();
-        if let Some(loaded) = self.client.load_table(&self.table_id.namespace, &self.table_id.name)? {
-            self.refresh_backend(&loaded)?;
-            let meta = loaded.metadata;
-            let (_, ice_fields, _, last_col_id) = evolve_fields_from_specs(Some(&meta), specs)?;
+    fn commit_rest_schema_fields(
+        &mut self, prev: Option<TableMetadataV2>, ice_fields: Vec<IcebergField>, last_col_id: i32,
+    ) -> Result<TableMetadataV2, LakehouseError> {
+        if let Some(meta) = prev {
             if meta.schemas.iter().find(|s| s.schema_id == meta.current_schema_id).is_some_and(|s| s.fields == ice_fields) { return Ok(meta); }
-            let next_sid = meta.schemas.iter().map(|s| s.schema_id).max().unwrap_or(0) + 1;
+            let next_sid = meta.schemas.iter().map(|s| s.schema_id).max().map_or(0, |m| m + 1);
             let new_schema = IcebergSchema { schema_type: "struct".into(), schema_id: next_sid, fields: ice_fields };
             let (reqs, updates) = build_schema_evolution_commit(&meta.table_uuid, &new_schema, last_col_id);
             let updated = self.client.commit_table(&self.table_id.namespace, &self.table_id.name, &reqs, &updates)?;
             self.refresh_backend(&updated)?;
             return Ok(updated.metadata);
         }
-        let (_, ice_fields, _, _) = evolve_fields_from_specs(None, specs)?;
         let ice_schema = IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: ice_fields };
         let (_, pspec, _) = resolve_partition_fields(&ice_schema, &self.partition_specs)?;
         let loc_opt = self.backend.as_ref().map(|b| b.root_uri().to_string());
         let resp = self.client.create_table(&self.table_id.namespace, &self.table_id.name, &ice_schema, Some(&pspec), loc_opt.as_deref())?;
         self.refresh_backend(&resp)?;
         Ok(resp.metadata)
+    }
+
+    fn load_rest_metadata(&mut self) -> Result<Option<TableMetadataV2>, LakehouseError> {
+        match self.client.load_table(&self.table_id.namespace, &self.table_id.name)? {
+            Some(loaded) => { self.refresh_backend(&loaded)?; Ok(Some(loaded.metadata)) }
+            None => Ok(None),
+        }
+    }
+
+    fn ensure_rest_schema(&mut self, schema: &Schema) -> Result<TableMetadataV2, LakehouseError> {
+        if schema.fields().is_empty() { return Err(LakehouseError::InvalidInput("cannot create Iceberg table with zero columns".into())); }
+        let norm = normalize_schema_for_iceberg(schema)?;
+        let specs: Vec<_> = norm.fields().iter().map(|f| (f.name().clone(), f.data_type().clone(), f.is_nullable())).collect();
+        let prev = self.load_rest_metadata()?;
+        let (_, ice_fields, _, last_col_id) = evolve_fields_from_specs(prev.as_ref(), specs)?;
+        self.commit_rest_schema_fields(prev, ice_fields, last_col_id)
+    }
+
+    fn evolve_rest_schema(&mut self, actions: &[ColumnEvolution]) -> Result<TableMetadataV2, LakehouseError> {
+        let prev = self.load_rest_metadata()?;
+        let (ice_fields, last_col_id) = apply_iceberg_evolutions(prev.as_ref(), actions)?;
+        self.commit_rest_schema_fields(prev, ice_fields, last_col_id)
     }
 
     fn stage_epoch_parquet(&mut self, epoch_id: u64, batches: &[RecordBatch]) -> Result<RestTokenPayload, LakehouseError> {
@@ -225,12 +243,10 @@ impl IcebergRestSink {
                 self.prepared = None;
                 return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new(), base_snapshot_id: None, has_base_snapshot: false });
             }
-            let Some(r) = self.client.load_table(&self.table_id.namespace, &self.table_id.name)? else {
+            let Some(meta) = self.load_rest_metadata()? else {
                 self.prepared = None;
                 return Ok(RestTokenPayload { epoch_id, noop: true, staged_rels: Vec::new(), base_snapshot_id: None, has_base_snapshot: false });
             };
-            self.refresh_backend(&r)?;
-            let meta = r.metadata;
             if has_epoch_snapshot(&meta, epoch_id) {
                 self.prepared = Some(PreparedRestEpoch::AlreadyCommitted { version: meta.last_sequence_number.max(0) as u64 });
                 return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id: meta.current_snapshot_id, has_base_snapshot: true });
@@ -239,8 +255,8 @@ impl IcebergRestSink {
             self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch { total_rows: 0, overwrite: true, base_meta: meta, data: None })));
             return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id, has_base_snapshot: true });
         }
-        let meta = match self.client.load_table(&self.table_id.namespace, &self.table_id.name)? {
-            Some(r) => { self.refresh_backend(&r)?; r.metadata }
+        let meta = match self.load_rest_metadata()? {
+            Some(m) => m,
             None => self.ensure_rest_schema(norm[0].schema().as_ref())?,
         };
         if has_epoch_snapshot(&meta, epoch_id) {
@@ -275,11 +291,7 @@ impl SinkSchemaAdmin for IcebergRestSink {
         match plan {
             TableSchemaPlan::NoOp => Ok(()),
             TableSchemaPlan::CreateTable { schema, pk_columns } => { self.pk_columns = pk_columns.clone(); self.ensure_rest_schema(schema.as_ref())?; Ok(()) }
-            TableSchemaPlan::Evolve(actions) => {
-                let tid = self.table_id.clone();
-                let next = apply_evolutions_to_schema(self.inspect_table(&tid)?.map(|s| s.schema).as_deref(), actions);
-                self.ensure_rest_schema(next.as_ref())?; Ok(())
-            }
+            TableSchemaPlan::Evolve(actions) => { self.evolve_rest_schema(actions)?; Ok(()) }
         }
     }
 }

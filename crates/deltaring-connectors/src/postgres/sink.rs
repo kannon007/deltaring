@@ -4,22 +4,24 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use arrow_schema::SchemaRef;
+use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_connector::{
-    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, DropColumnPolicy, PreparedToken,
-    SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
-    TableSpec, TransactionalTableSink, WriteMode,
+    apply_evolutions_to_schema, ColumnEvolution, CommitGuarantee, ConnectorError,
+    DropColumnPolicy, PreparedToken, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
+    TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode, LOGICAL_TYPE_META_KEY,
 };
 use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
 
+use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::sink_copy::{plan_pg_copy_op, PgCopyExecutionPlan, PgStageContext};
+use crate::pg_wal::sink_ddl::PG_TYPE_NAME_META_KEY;
 pub use crate::pg_wal::sink_exec::{PgCommitMode, PgSqlExecutor};
 use crate::pg_wal::sink_exec::cleanup_pg_orphan_staging_tables;
 use crate::pg_wal::sink_sql::{
-    normalize_created_pg_schema, quote_pg_ident, render_pg_alter_table_sql,
-    render_pg_create_table_sql, render_pg_delete_by_key_chunks, render_pg_insert_or_upsert_chunks,
-    validate_txn_label,
+    normalize_created_pg_schema, normalize_pg_created_field, quote_pg_ident,
+    render_pg_alter_table_sql, render_pg_create_table_sql, render_pg_delete_by_key_chunks,
+    render_pg_insert_or_upsert_chunks, validate_txn_label,
 };
 use crate::pg_wal::wire::PgWalError;
 
@@ -34,6 +36,41 @@ struct PgPreparedPayload {
 }
 
 fn pg_err(e: PgWalError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
+
+fn apply_pg_evolutions(existing: &Schema, actions: &[ColumnEvolution]) -> SchemaRef {
+    let mut cur = Arc::new(existing.clone());
+    for act in actions {
+        match act {
+            ColumnEvolution::AddColumn { field } => {
+                let norm = ColumnEvolution::AddColumn { field: normalize_pg_created_field(field) };
+                cur = apply_evolutions_to_schema(Some(cur.as_ref()), &[norm]);
+            }
+            ColumnEvolution::WidenType { name, .. } | ColumnEvolution::WidenLength { name, .. } => {
+                cur = apply_evolutions_to_schema(Some(cur.as_ref()), std::slice::from_ref(act));
+                let strip_lt = matches!(act, ColumnEvolution::WidenType { .. });
+                let fields: Vec<Field> = cur
+                    .fields()
+                    .iter()
+                    .map(|f| {
+                        if f.name() != name {
+                            return f.as_ref().clone();
+                        }
+                        let mut meta = f.metadata().clone();
+                        meta.remove(PG_OID_META_KEY);
+                        meta.remove(PG_TYPE_NAME_META_KEY);
+                        if strip_lt {
+                            meta.remove(LOGICAL_TYPE_META_KEY);
+                        }
+                        Field::new(f.name(), f.data_type().clone(), f.is_nullable()).with_metadata(meta)
+                    })
+                    .collect();
+                cur = Arc::new(Schema::new(fields));
+            }
+            _ => cur = apply_evolutions_to_schema(Some(cur.as_ref()), std::slice::from_ref(act)),
+        }
+    }
+    cur
+}
 
 pub struct PgTransactionalSink<E: PgSqlExecutor> {
     exec: E, sink_nonce: u64, pipeline_id: u32, table_ord: u32, table_id: TableId,
@@ -157,9 +194,12 @@ impl<E: PgSqlExecutor> PgTransactionalSink<E> {
                 Ok(true)
             }
             TableSchemaPlan::Evolve(actions) => {
+                self.refresh_live_schema_if_needed()?;
                 let stmts = render_pg_alter_table_sql(&self.table_id.namespace, &self.table_id.name, actions).map_err(pg_err)?;
                 for sql in &stmts { self.exec.execute_sql(sql).map_err(pg_err)?; }
-                self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), actions));
+                if let Some(existing) = self.target_schema.as_deref() {
+                    self.target_schema = Some(apply_pg_evolutions(existing, actions));
+                }
                 Ok(true)
             }
         }

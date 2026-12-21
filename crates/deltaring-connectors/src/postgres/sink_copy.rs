@@ -14,7 +14,7 @@ use deltaring_core::deterministic_hash64;
 
 use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::sink_copy_codec::{encode_pg_copy_chunks, PgBinaryWireKind};
-use crate::pg_wal::sink_ddl::quote_pg_ident;
+use crate::pg_wal::sink_ddl::{long_tail_pg_type, quote_pg_ident};
 use crate::pg_wal::sink_exec::PgCommitMode;
 use crate::pg_wal::sink_sql::{
     dedup_upsert_batch_last_wins, project_partial_upsert_batch, render_on_conflict_clause,
@@ -72,7 +72,7 @@ fn classify_target_wire_kind(tf: &Field) -> Option<PgBinaryWireKind> {
     use DataType as D;
     let lt = extract_logical_type(tf);
     let oid = field_pg_oid(tf);
-    if oid == Some(26) {
+    if oid == Some(26) || long_tail_pg_type(tf).is_some() {
         return None;
     }
     Some(match tf.data_type() {
@@ -127,6 +127,10 @@ fn classify_column(batch_field: &Field, target_field: Option<&Field>) -> Result<
     // Target schema (when known) is strictly authoritative over source batch metadata (`CONNECTOR_ARCHITECTURE.md` §3).
     let eff_lt = target_field.map_or_else(|| extract_logical_type(batch_field), extract_logical_type);
     let eff_oid = target_field.map_or_else(|| field_pg_oid(batch_field), field_pg_oid);
+
+    if long_tail_pg_type(target_field.unwrap_or(batch_field)).is_some() {
+        return Ok(None);
+    }
 
     if let Some(oid) = eff_oid {
         if !matches!(

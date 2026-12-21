@@ -267,7 +267,6 @@ pub(crate) fn extract_non_null_fields<'a>(
         if name == ORDERED_OP_COLUMN { continue; }
         let m_idx = if mask_excludes_op { data_idx } else { c };
         data_idx += 1;
-        if name == "_op" { has_op = true; }
         if let Some(m) = changed_cols {
             if !*m.get(m_idx).ok_or_else(|| ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()))? {
                 continue;
@@ -275,6 +274,7 @@ pub(crate) fn extract_non_null_fields<'a>(
         }
         val_buf.clear();
         if write_arrow_cell_text(val_buf, rb.column(c).as_ref(), row)? {
+            if name == "_op" { has_op = true; }
             names.push(name.as_bytes());
             vals.push(val_buf.clone());
         } else {

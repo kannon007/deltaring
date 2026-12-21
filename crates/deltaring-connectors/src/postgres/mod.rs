@@ -26,6 +26,7 @@ pub mod pgoutput;
 mod pgoutput_encode;
 pub mod query_wire;
 pub mod sink;
+mod sink_cell;
 pub mod sink_copy;
 mod sink_copy_codec;
 pub mod sink_ddl;

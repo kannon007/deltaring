@@ -12,10 +12,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use arrow_array::RecordBatch;
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, HttpSinkBodyFormat,
     HttpSinkConfig, HttpSinkMethod, PreparedToken, SinkCapabilities, SinkReceipt, SinkSchemaAdmin,
     SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
+    ORDERED_OP_COLUMN,
 };
 use serde::{Deserialize, Serialize};
 
@@ -163,23 +165,25 @@ impl TransactionalTableSink for HttpBulkSink {
             }
             SinkWriteOp::Upsert { batch, changed_cols_mask } => {
                 if !is_cdc { return Err(ConnectorError::InvalidInput("HTTP sink Upsert requires body_format=cdc_json".into())); }
-                let col_mask = match changed_cols_mask {
-                    Some(m) if m.len() == batch.num_columns() => Some(m.to_vec()),
-                    Some(_) => return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into())),
-                    None => None,
-                };
+                validate_full_column_mask(batch, changed_cols_mask)?;
                 let n = batch.num_rows() as u64;
-                if n > 0 { self.staged_ops.push(StagedHttpOp::Upsert { batch: batch.clone(), col_mask }); }
+                if n > 0 { self.staged_ops.push(StagedHttpOp::Upsert { batch: batch.clone(), col_mask: None }); }
                 Ok(n)
             }
-            SinkWriteOp::DeleteByKey(rb) | SinkWriteOp::DeleteExactRows(rb) => {
-                if !is_cdc { return Err(ConnectorError::InvalidInput("HTTP sink Delete requires body_format=cdc_json".into())); }
+            SinkWriteOp::DeleteByKey(rb) => {
+                if !is_cdc { return Err(ConnectorError::InvalidInput("HTTP sink DeleteByKey requires body_format=cdc_json".into())); }
                 let n = rb.num_rows() as u64;
                 if n > 0 { self.staged_ops.push(StagedHttpOp::Delete(rb.clone())); }
                 Ok(n)
             }
+            SinkWriteOp::DeleteExactRows(_) => {
+                Err(ConnectorError::InvalidInput(
+                    "HTTP bulk sink does not support DeleteExactRows (supports_exact_keyless_delete = false)".into(),
+                ))
+            }
             SinkWriteOp::OrderedChangelog(cb) => {
                 if !is_cdc { return Err(ConnectorError::InvalidInput("HTTP sink OrderedChangelog requires body_format=cdc_json".into())); }
+                validate_full_column_mask(&cb.batch.payload, cb.changed_cols_mask.as_deref())?;
                 let n = count_ordered_changelog_events(cb)?;
                 if n > 0 { self.staged_ops.push(StagedHttpOp::OrderedChangelog(cb.clone())); }
                 Ok(n)
@@ -211,16 +215,22 @@ impl TransactionalTableSink for HttpBulkSink {
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
         let p: HttpPreparedTokenPayload = serde_json::from_slice(&token.0)
             .map_err(|e| ConnectorError::Protocol(format!("invalid HTTP prepared token: {e}")))?;
-        self.active_epoch = None;
-        if p.noop {
-            self.prepared = None;
-            self.last_committed = Some((p.txn_label, p.epoch_id));
-            return Ok(SinkReceipt { sink_kind: "http", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
-        }
         if self.prepared.is_none()
             && self.last_committed.as_ref().is_some_and(|(lbl, eid)| *lbl == p.txn_label && *eid == p.epoch_id)
         {
+            self.active_epoch = None;
             return Ok(SinkReceipt { sink_kind: "http", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
+        }
+        if p.noop {
+            if let Some(ref prep) = self.prepared {
+                if prep.epoch_id != p.epoch_id || prep.txn_label != p.txn_label {
+                    return Err(ConnectorError::Transport("HTTP sink prepared chunks mismatch; replay epoch".into()));
+                }
+            }
+            self.active_epoch = None;
+            self.prepared = None;
+            self.last_committed = Some((p.txn_label, p.epoch_id));
+            return Ok(SinkReceipt { sink_kind: "http", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
         let prep = self.prepared.as_ref()
             .filter(|pr| pr.epoch_id == p.epoch_id && pr.txn_label == p.txn_label)
@@ -246,6 +256,7 @@ impl TransactionalTableSink for HttpBulkSink {
         } else {
             send_chunks_parallel(&self.client, &ctx, &prep.chunks, &prep.delivered, self.cfg.parallel_workers)?
         };
+        self.active_epoch = None;
         self.prepared = None;
         self.last_committed = Some((p.txn_label, p.epoch_id));
         Ok(SinkReceipt { sink_kind: "http", epoch_or_version: p.epoch_id, physical_rows_written: total_rows, skipped_duplicate: false })
@@ -360,6 +371,21 @@ fn send_chunk_with_retry(
         }
     }
     unreachable!("retry loop always returns")
+}
+
+fn validate_full_column_mask(rb: &RecordBatch, mask: Option<&[bool]>) -> Result<(), ConnectorError> {
+    let Some(m) = mask else { return Ok(()); };
+    let ncols = rb.num_columns();
+    let has_op = rb.schema().index_of(ORDERED_OP_COLUMN).is_ok();
+    if m.len() != ncols && !(has_op && m.len() + 1 == ncols) {
+        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+    }
+    if m.iter().any(|&c| !c) {
+        return Err(ConnectorError::InvalidInput(
+            "HTTP bulk sink does not support partial-column masks (supports_partial_column_update = false)".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn is_non_retryable_transport(msg: &str) -> bool {

@@ -92,13 +92,14 @@ pub(crate) fn repair_drifted_table(
     )?;
     let (mut total_upserts, mut total_deletes, mut used_fast) = (0u64, 0u64, false);
 
-    // 1. Optional bounded per-page KeyTracked Fjall index fast path (`scan_prefix_page` + `read_rows_by_pks`),
-    // applying any active transform (e.g. PII privacy masking) to `src_fast` before writing!
-    if let Some(store) = key_store {
+    // 1. Optional bounded per-page KeyTracked Fjall index fast path (`scan_prefix_page` + `read_rows_by_pks`).
+    // Skip whenever an active transform is present: Fjall stores post-transform PKs (e.g. HMAC-masked PKs),
+    // which cannot be queried directly against raw source PKs without falsely deleting healthy sink rows.
+    if let (Some(store), true) = (key_store, transform.is_none()) {
         let (u, d, ran) = run_key_tracked_fast_path(
             store, table_ord, drifted_vnodes, &drifted_set, vnode_count,
             source, sink_reader, &mut *sink, ckpt_store, src_native_spec,
-            canon_spec, &sink_spec, &cfg, pipeline_id, transform.as_deref_mut(),
+            canon_spec, &sink_spec, &cfg, pipeline_id,
         )?;
         used_fast = ran;
         total_upserts += u;
@@ -169,7 +170,7 @@ pub(crate) fn repair_drifted_table(
 }
 
 /// R1-bounded per-page Fjall prefix scan (`scan_prefix_page`) applying `read_rows_by_pks`
-/// and optional `BatchTransformStage` one page (`<= 1024` PKs / `<= 4 MiB`) at a time.
+/// one page (`<= 1024` PKs / `<= 4 MiB`) at a time (only when `transform.is_none()`).
 #[allow(clippy::too_many_arguments)]
 fn run_key_tracked_fast_path(
     store: &dyn StateStore, table_ord: u32, drifted_vnodes: &[u16], drifted_set: &HashSet<u16>,
@@ -177,7 +178,6 @@ fn run_key_tracked_fast_path(
     sink: &mut dyn crate::runner::ManagedTableSink, ckpt_store: &mut FsSyncCheckpointStore,
     src_native_spec: &TableSpec, canon_spec: &TableSpec, sink_spec: &TableSpec,
     cfg: &SyncRunnerConfig, pipeline_id: u32,
-    mut transform: Option<&mut (dyn BatchTransformStage + 'static)>,
 ) -> Result<(u64, u64, bool), ConnectorError> {
     let mut dst_native_spec = sink_reader.table_spec(&sink_spec.id)?;
     dst_native_spec.pk_columns = canon_spec.pk_columns.iter().map(|k| {
@@ -189,7 +189,7 @@ fn run_key_tracked_fast_path(
         Ok(SortField::new(canonical_fingerprint_type(canon_spec.schema.field(idx))))
     }).collect::<Result<_, ConnectorError>>()?;
     let conv = RowConverter::new(pk_fields)?;
-    let (mut upserts, mut deletes, mut used_fast, mut ep) = (0u64, 0u64, false, 1u64);
+    let (mut upserts, mut deletes, mut used_fast) = (0u64, 0u64, false);
     'vnodes: for &vnode in drifted_vnodes {
         let mut cursor: Option<Vec<u8>> = None;
         loop {
@@ -211,14 +211,7 @@ fn run_key_tracked_fast_path(
                     sink_reader.read_rows_by_pks(&dst_native_spec, &dst_pk_batch)?,
                 ) else { break 'vnodes; };
                 used_fast = true;
-                let src_eff = if let Some(tr) = transform.as_deref_mut() {
-                    let cbs: Vec<_> = src_raw.into_iter().map(ChangelogBatch::from_deltaring).collect();
-                    let out = tr.transform_and_stage_epoch(&src_native_spec.id, ep, &cbs)?;
-                    if let Some(sr) = out.staged_ring { let _ = tr.abort_staged_epoch(sr); }
-                    ep += 1;
-                    out.batches.into_iter().map(|c| c.batch).collect()
-                } else { src_raw };
-                let src_coll = collect_rows_from_batches(&src_eff, canon_spec, vnode_count, drifted_set)?;
+                let src_coll = collect_rows_from_batches(&src_raw, canon_spec, vnode_count, drifted_set)?;
                 let dst_coll = collect_rows_from_batches(&dst_fast, canon_spec, vnode_count, drifted_set)?;
                 let (u, d) = apply_bucket_delta(&src_coll, &dst_coll, canon_spec, sink_spec, sink, ckpt_store, cfg, pipeline_id)?;
                 upserts += u; deletes += d;

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
-use deltaring_connector::IcebergPartitionFieldSpec;
+use deltaring_connector::{ColumnEvolution, IcebergPartitionFieldSpec};
 use deltaring_ring::ParquetFloatEncoding;
 
 use crate::error::LakehouseError;
@@ -17,7 +17,9 @@ use crate::lakehouse::avro_ocf::{decode_manifest_list, ManifestListEntry};
 pub use crate::lakehouse::iceberg_backend_sink::SyncIcebergTransactionalSink;
 use crate::lakehouse::iceberg_backend_stage::{MonotonicPkTracker, PreparedBackendOutcome};
 use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
-use crate::lakehouse::iceberg_meta::prepare_iceberg_schema_only;
+use crate::lakehouse::iceberg_meta::{
+    prepare_iceberg_evolutions_only, prepare_iceberg_schema_only, PreparedSchemaOnlyCommit,
+};
 use crate::lakehouse::iceberg_model::{
     IcebergCommitReceipt, IcebergSnapshot, IcebergTableState, TableMetadataV2,
 };
@@ -157,18 +159,10 @@ impl SyncIcebergV2Committer {
         })
     }
 
-    pub fn ensure_schema(&mut self, schema: &Schema, committed_at_ms: i64) -> Result<(u64, bool), LakehouseError> {
-        let Some(mut prepared) = prepare_iceberg_schema_only(
-            &self.state.table_name,
-            &self.state.location,
-            self.state.current_version,
-            self.state.current_metadata.as_ref(),
-            schema,
-            committed_at_ms,
-        )?
-        else {
-            return Ok((self.state.current_version, false));
-        };
+    fn commit_prepared_schema_only(
+        &mut self,
+        mut prepared: PreparedSchemaOnlyCommit,
+    ) -> Result<(u64, bool), LakehouseError> {
         if !self.partition_specs.is_empty() && self.state.current_metadata.is_none() {
             let active = prepared.metadata.schemas.last().expect("schema");
             let (_, pspec, last_pid) = resolve_partition_fields(active, &self.partition_specs)?;
@@ -188,6 +182,40 @@ impl SyncIcebergV2Committer {
             .backend
             .put("metadata/version-hint.text", format!("{}\n", prepared.next_version).as_bytes());
         Ok((prepared.next_version, true))
+    }
+
+    pub fn ensure_schema(&mut self, schema: &Schema, committed_at_ms: i64) -> Result<(u64, bool), LakehouseError> {
+        let Some(prepared) = prepare_iceberg_schema_only(
+            &self.state.table_name,
+            &self.state.location,
+            self.state.current_version,
+            self.state.current_metadata.as_ref(),
+            schema,
+            committed_at_ms,
+        )?
+        else {
+            return Ok((self.state.current_version, false));
+        };
+        self.commit_prepared_schema_only(prepared)
+    }
+
+    pub fn apply_schema_evolutions(
+        &mut self,
+        actions: &[ColumnEvolution],
+        committed_at_ms: i64,
+    ) -> Result<(u64, bool), LakehouseError> {
+        let Some(prepared) = prepare_iceberg_evolutions_only(
+            &self.state.table_name,
+            &self.state.location,
+            self.state.current_version,
+            self.state.current_metadata.as_ref(),
+            actions,
+            committed_at_ms,
+        )?
+        else {
+            return Ok((self.state.current_version, false));
+        };
+        self.commit_prepared_schema_only(prepared)
     }
 
     pub fn commit_append_batches(

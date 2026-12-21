@@ -226,12 +226,14 @@ impl TransactionalTableSink for ObjectStoreFilesSink {
 
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
         match op {
-            SinkWriteOp::Append(b) | SinkWriteOp::Upsert { batch: b, .. } => {
+            SinkWriteOp::Append(b) => {
                 let n = b.num_rows() as u64;
                 if n > 0 { self.staged.push(b.clone()); }
                 Ok(n)
             }
-            _ => Err(ConnectorError::InvalidInput("files sink only supports Append/Upsert batches".into())),
+            _ => Err(ConnectorError::InvalidInput(
+                "ObjectStoreFilesSink is append-only (supports_upsert = false)".into(),
+            )),
         }
     }
 

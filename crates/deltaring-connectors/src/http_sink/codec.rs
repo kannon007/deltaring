@@ -102,7 +102,7 @@ impl HttpChunkEncoder {
     }
 
     pub fn encode_append(&mut self, rb: &RecordBatch) -> Result<(), ConnectorError> {
-        let cols = precompute_active_columns(rb, None, None);
+        let cols = precompute_active_columns(rb, None, None)?;
         for row in 0..rb.num_rows() {
             self.row_scratch.clear();
             match self.format {
@@ -124,7 +124,7 @@ impl HttpChunkEncoder {
         if self.format != HttpSinkBodyFormat::CdcJson {
             return Err(ConnectorError::InvalidInput("HTTP sink Upsert/Delete requires body_format=cdc_json".into()));
         }
-        let cols = precompute_active_columns(rb, None, col_mask);
+        let cols = precompute_active_columns(rb, None, col_mask)?;
         for row in 0..rb.num_rows() {
             self.row_scratch.clear();
             let (before, after) = if is_before { (Some(row), None) } else { (None, Some(row)) };
@@ -140,7 +140,7 @@ impl HttpChunkEncoder {
         }
         let rb = &cb.batch.payload;
         let (op_idx, _) = extract_op_column(rb)?;
-        let cols = precompute_active_columns(rb, op_idx, cb.changed_cols_mask.as_deref());
+        let cols = precompute_active_columns(rb, op_idx, cb.changed_cols_mask.as_deref())?;
         visit_ordered_changelog(cb, |op, before, after| {
             self.row_scratch.clear();
             self.write_cdc_envelope(op, rb, before, after, &cols)?;
@@ -274,11 +274,28 @@ fn decode_row_kind(v: u8) -> RowKind {
     }
 }
 
-fn precompute_active_columns(rb: &RecordBatch, skip_col: Option<usize>, col_mask: Option<&[bool]>) -> Vec<(usize, Vec<u8>)> {
+fn precompute_active_columns(
+    rb: &RecordBatch, skip_col: Option<usize>, col_mask: Option<&[bool]>,
+) -> Result<Vec<(usize, Vec<u8>)>, ConnectorError> {
+    let ncols = rb.num_columns();
+    let mask_excludes_skip = if let Some(m) = col_mask {
+        if m.len() == ncols { false }
+        else if skip_col.is_some() && m.len() + 1 == ncols { true }
+        else { return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into())); }
+    } else {
+        false
+    };
     let schema = rb.schema();
-    let mut out = Vec::with_capacity(rb.num_columns());
-    for c in 0..rb.num_columns() {
-        if skip_col == Some(c) || col_mask.is_some_and(|m| !m.get(c).copied().unwrap_or(true)) { continue; }
+    let (mut out, mut data_idx) = (Vec::with_capacity(ncols), 0usize);
+    for c in 0..ncols {
+        if skip_col == Some(c) { continue; }
+        let m_idx = if mask_excludes_skip { data_idx } else { c };
+        data_idx += 1;
+        if let Some(m) = col_mask {
+            if !*m.get(m_idx).ok_or_else(|| ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()))? {
+                continue;
+            }
+        }
         let name = schema.field(c).name();
         let mut prefix = Vec::with_capacity(name.len() + 4);
         if !out.is_empty() { prefix.push(b','); }
@@ -286,7 +303,7 @@ fn precompute_active_columns(rb: &RecordBatch, skip_col: Option<usize>, col_mask
         prefix.push(b':');
         out.push((c, prefix));
     }
-    out
+    Ok(out)
 }
 
 fn write_row_object(out: &mut Vec<u8>, rb: &RecordBatch, row: usize, cols: &[(usize, Vec<u8>)]) -> Result<(), ConnectorError> {

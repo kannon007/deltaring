@@ -183,24 +183,31 @@ pub(crate) fn pg_text_literal_cast_suffix(
     })
 }
 
-/// Normalizes a newly created PostgreSQL target schema so source-only `deltaring:pg_oid` tags
-/// (e.g. PG source `JSON` OID 114 or `OID` 26) do not masquerade as created DDL types (`JSONB`, `BIGINT`),
-/// while preserving long-tail PG OIDs that `field_to_pg_sql` created verbatim.
+/// Normalizes a newly created or evolved PostgreSQL field so source-only `deltaring:pg_oid` tags
+/// (e.g. PG source `JSON` OID 114, `OID` 26, or `CIDR` 650) do not masquerade as created DDL types
+/// (`JSONB`, `BIGINT`, `INET`), while preserving long-tail PG OIDs that `field_to_pg_sql` created verbatim.
+pub(crate) fn normalize_pg_created_field(f: &Field) -> Field {
+    let mut meta = f.metadata().clone();
+    let keep_oid = extract_logical_type(f).is_none()
+        && meta
+            .get(PG_OID_META_KEY)
+            .and_then(|v| v.parse::<u32>().ok())
+            .is_some_and(|oid| long_tail_pg_oid_type(oid).is_some());
+    if !keep_oid {
+        meta.remove(PG_OID_META_KEY);
+    }
+    Field::new(f.name(), f.data_type().clone(), f.is_nullable()).with_metadata(meta)
+}
+
+/// Normalizes a newly created PostgreSQL target schema via [`normalize_pg_created_field`] and PK nullability.
 pub(crate) fn normalize_created_pg_schema(schema: &Schema, pk_columns: &[String]) -> SchemaRef {
     let fields: Vec<Field> = schema
         .fields()
         .iter()
         .map(|f| {
-            let mut meta = f.metadata().clone();
-            let keep_oid = meta
-                .get(PG_OID_META_KEY)
-                .and_then(|v| v.parse::<u32>().ok())
-                .is_some_and(|oid| long_tail_pg_oid_type(oid).is_some());
-            if !keep_oid {
-                meta.remove(PG_OID_META_KEY);
-            }
+            let nf = normalize_pg_created_field(f);
             let not_null = pk_columns.contains(f.name()) || !f.is_nullable();
-            Field::new(f.name(), f.data_type().clone(), !not_null).with_metadata(meta)
+            Field::new(nf.name(), nf.data_type().clone(), !not_null).with_metadata(nf.metadata().clone())
         })
         .collect();
     Arc::new(Schema::new(fields))

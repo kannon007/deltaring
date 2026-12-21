@@ -55,7 +55,7 @@ pub(crate) fn arrow_type_to_iceberg(dt: &DataType) -> Result<String, LakehouseEr
     }
 }
 
-fn normalized_iceberg_datatype(dt: &DataType) -> Result<DataType, LakehouseError> {
+pub(crate) fn normalized_iceberg_datatype(dt: &DataType) -> Result<DataType, LakehouseError> {
     match dt {
         DataType::Boolean
         | DataType::Int32

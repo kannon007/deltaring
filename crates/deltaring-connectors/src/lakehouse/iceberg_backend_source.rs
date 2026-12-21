@@ -308,17 +308,17 @@ impl SourceMetadata for SyncIcebergV2Source {
                 self.table_id
             )));
         }
-        let target_snap_id = match self.scan_range {
-            IcebergScanRange::LatestOrPinned(pinned) => pinned.or(self.metadata.current_snapshot_id),
-            IcebergScanRange::Incremental { to_incl, .. } => Some(to_incl),
-        };
-        let target_schema_id = match target_snap_id {
-            Some(sid) => {
-                self.metadata.snapshots.iter().find(|s| s.snapshot_id == sid)
-                    .ok_or_else(|| ConnectorError::InvalidInput(format!("snapshot {sid} not found")))?
-                    .schema_id
+        let (target_snap_id, target_schema_id) = match self.scan_range {
+            IcebergScanRange::LatestOrPinned(None) => {
+                (self.metadata.current_snapshot_id, self.metadata.current_schema_id)
             }
-            None => self.metadata.current_schema_id,
+            IcebergScanRange::LatestOrPinned(Some(sid))
+            | IcebergScanRange::Incremental { to_incl: sid, .. } => {
+                let schema_id = self.metadata.snapshots.iter().find(|s| s.snapshot_id == sid)
+                    .ok_or_else(|| ConnectorError::InvalidInput(format!("snapshot {sid} not found")))?
+                    .schema_id;
+                (Some(sid), schema_id)
+            }
         };
         let active = self.metadata.schemas.iter().find(|s| s.schema_id == target_schema_id)
             .ok_or_else(|| ConnectorError::Protocol("missing active Iceberg schema".into()))?;

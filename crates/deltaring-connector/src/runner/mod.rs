@@ -9,6 +9,8 @@ mod coercion;
 mod coercion_num;
 mod crash_recovery;
 mod dlq_codec;
+mod dlq_codec_decode;
+mod dlq_codec_temporal;
 mod dlq_store;
 mod dry_run;
 mod epoch_writer;
@@ -66,6 +68,7 @@ pub use dlq_codec::{
     arrow_cell_to_json, export_dlq_records_to_parquet, json_payloads_to_replay_batch,
     record_batch_row_to_json, wrap_plain_dlq_batch,
 };
+pub use dlq_codec_decode::json_payloads_to_typed_replay_batch;
 pub use dlq_store::{
     canonical_dlq_schema, count_parquet_rows, dlq_error_code_name, dlq_parquet_filename,
     list_dlq_parquet_files, read_dlq_records, write_structured_dlq_parquet, DlqRecordRow,

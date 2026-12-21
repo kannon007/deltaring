@@ -329,26 +329,30 @@ pub(super) fn handle_update(
         }
     };
     let new_d = decode_tuple_to_row(&schema, &rel, &aligned_new, fallback.as_deref()).map_err(pg_err)?;
-    let new_pk = if new_d.has_parse_error { None } else { entry.encode_pk(&new_d.batch)? };
+    let pair_err = old_dec.as_ref().is_some_and(|(_, e)| *e) || new_d.has_parse_error;
+    let new_pk = if pair_err { None } else { entry.encode_pk(&new_d.batch)? };
     if let Some((old_batch, old_err)) = old_dec {
-        let pk_changed = old_pk.is_some() && old_pk != new_pk;
-        if pk_changed || old_err {
-            let cb_del = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::Delete, old_err, None)?;
+        let pk_changed = !pair_err && old_pk.is_some() && old_pk != new_pk;
+        if pk_changed {
+            let cb_del = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::Delete, false, None)?;
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_del });
-        } else if matches!(old_tuple, Some(OldTuple::Full(_))) {
-            let cb_before = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::UpdateBefore, false, None)?;
+        } else if old_err || matches!(old_tuple, Some(OldTuple::Full(_))) {
+            let kind = if old_err && matches!(old_tuple, Some(OldTuple::Key(_))) { RowKind::Delete } else { RowKind::UpdateBefore };
+            let cb_before = build_changelog(pipeline_id, ord, last_ts, old_batch, kind, pair_err, None)?;
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_before });
         }
     }
     if let Some(opk) = old_pk {
-        if new_pk.as_deref() != Some(opk.as_slice()) {
+        if pair_err || new_pk.as_deref() != Some(opk.as_slice()) {
             stage_toast(entry, current_xid, current_subxid, StagedToastOp::Evict(opk));
         }
     }
-    if let Some(npk) = new_pk {
-        stage_toast(entry, current_xid, current_subxid, StagedToastOp::Upsert(npk, new_d.raw_cols));
+    if !pair_err {
+        if let Some(npk) = new_pk {
+            stage_toast(entry, current_xid, current_subxid, StagedToastOp::Upsert(npk, new_d.raw_cols));
+        }
     }
-    let cb_new = build_changelog(pipeline_id, ord, last_ts, new_d.batch, RowKind::UpdateAfter, new_d.has_parse_error, Some(changed_mask))?;
+    let cb_new = build_changelog(pipeline_id, ord, last_ts, new_d.batch, RowKind::UpdateAfter, pair_err, Some(changed_mask))?;
     queued.push_back(CdcEvent::Data { xid: current_xid, table: tid, cursor: cur, batch: cb_new });
     Ok(())
 }

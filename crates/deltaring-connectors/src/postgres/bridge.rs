@@ -277,8 +277,10 @@ impl PgWalDbLogBridge {
                 if old_d.has_parse_error { self.stage_parse_dlq(xid, old_pk, old_d.batch)?; return Ok(Vec::new()); }
                 let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, Some(&old_d.raw_cols))?;
                 if new_d.has_parse_error {
-                    self.check_staged_budget(xid, 2)?;
-                    let out = self.dblog.on_wal_mutation(WalMutation::Delete { xid, old_row: old_d.batch })?;
+                    let out = if !self.dblog.cursor().backfill_complete {
+                        self.check_staged_budget(xid, 2)?;
+                        self.dblog.on_wal_mutation(WalMutation::Delete { xid, old_row: old_d.batch })?
+                    } else { Vec::new() };
                     self.stage_parse_dlq(xid, old_pk, new_d.batch)?;
                     return Ok(out);
                 }
@@ -326,8 +328,10 @@ impl PgWalDbLogBridge {
                 let cached = old_pk.as_deref().and_then(|pk| self.resolve_cached_row(xid, pk));
                 let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_deref())?;
                 if new_d.has_parse_error {
-                    self.check_staged_budget(xid, 2)?;
-                    let out = self.dblog.on_wal_mutation(WalMutation::DeleteByKey { xid, key_row: key_d.batch })?;
+                    let out = if !self.dblog.cursor().backfill_complete {
+                        self.check_staged_budget(xid, 2)?;
+                        self.dblog.on_wal_mutation(WalMutation::DeleteByKey { xid, key_row: key_d.batch })?
+                    } else { Vec::new() };
                     self.stage_parse_dlq(xid, old_pk, new_d.batch)?;
                     return Ok(out);
                 }

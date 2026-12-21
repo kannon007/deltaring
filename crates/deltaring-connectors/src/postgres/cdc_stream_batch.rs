@@ -9,8 +9,6 @@ use std::sync::Arc;
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{CdcEvent, ChangelogBatch, ConnectorError, OpaqueCursor, RowKind, TableId};
-#[cfg(test)]
-use deltaring_core::DeltaBatch;
 
 use crate::pg_wal::cdc_stream_ctrl::stage_toast;
 use crate::pg_wal::cdc_stream_dml::{handle_delete, handle_insert, handle_update, pg_err, PgTrackedTable};
@@ -20,8 +18,6 @@ use crate::pg_wal::pgoutput::{OldTuple, PgRelation, TupleField};
 use crate::pg_wal::toast_cache::{CachedCol, CachedRow, StagedToastOp};
 use crate::pg_wal::wal_columnar::{encode_pk_from_cells, ColumnarWalCols, WalCell};
 use crate::pg_wal::wire::pg_ts_us_to_unix_us;
-#[cfg(test)]
-use crate::pg_wal::wire::PgWalError;
 
 pub(super) const WAL_MICRO_BATCH_MAX_ROWS: usize = 4096;
 const TOAST_CACHE_MIN_COL_BYTES: usize = 128;
@@ -29,17 +25,6 @@ const TOAST_CACHE_MIN_TUPLE_BYTES: usize = 128;
 const TOAST_MIN_VARLENA_BYTES: usize = 18;
 const PG_HEAP_TUPLE_HDR_BYTES: usize = 24;
 pub(crate) const DEFAULT_IDLE_FLUSH_WINDOW_MS: u64 = 5;
-
-#[cfg(test)]
-pub(crate) fn decode_cached_rows_columnar(
-    schema: &SchemaRef, rows: &[CachedRow], pipeline_id: u32, table_id: u32, watermark_ts: i64,
-) -> Result<DeltaBatch, PgWalError> {
-    let mut cols = ColumnarWalCols::from_dlq_schema(crate::pg_wal::wal_columnar::nullable_schema(schema), rows.len())?;
-    for row in rows {
-        cols.push_cached_row(row)?;
-    }
-    cols.finish(pipeline_id, table_id, watermark_ts)
-}
 
 pub(super) struct PendingWalBatch {
     table_key: (String, String), table_id: TableId, table_ord: u32,
@@ -118,10 +103,6 @@ fn tuple_may_trigger_toast_with_schema(fields: &[TupleField<'_>], schema: Option
         schema,
     )
 }
-
-#[cfg(test)]
-#[inline]
-fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool { tuple_may_trigger_toast_with_schema(fields, None) }
 
 #[inline]
 fn cached_may_trigger_toast(cols: &[CachedCol], schema: Option<&Schema>) -> bool {
@@ -217,12 +198,14 @@ pub(super) fn dispatch_insert(
         let perm = align_fast(rel_meta, rel_id, parent_rel, tuple);
         let eff = perm.as_deref().unwrap_or(tuple);
         if eff.len() == entry.spec.schema.fields().len() && !eff.iter().any(|f| matches!(f, TupleField::UnchangedToast)) {
-            maybe_stage_tuple_upsert(entry, xid, subxid, eff, None)?;
             let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1)?;
-            buf.cols.push_tuple(eff, None).map_err(pg_err)?;
+            let dirty = buf.cols.push_tuple(eff, None).map_err(pg_err)?;
             buf.weights.push(1);
             buf.kinds.push(RowKind::Insert as u8);
             if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
+            if !dirty {
+                maybe_stage_tuple_upsert(entry, xid, subxid, eff, None)?;
+            }
             return Ok(());
         }
     }
@@ -269,28 +252,40 @@ pub(super) fn dispatch_update(
                     let Some(eq) = cell_eq(i) else { return Ok(false); };
                     if !eq { pk_changed = true; }
                 }
-                if pk_changed && tuple_needs_toast_track(entry, eff_old) {
+                let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 2)?;
+                let old_dirty = buf.cols.push_tuple(eff_old, old_fb.as_deref()).map_err(pg_err)?;
+                let new_dirty = buf.cols.push_tuple(eff_new, new_fb_opt.as_deref()).map_err(pg_err)?;
+                let pair_dirty = old_dirty || new_dirty;
+                if pair_dirty { buf.cols.mark_last_pair_dirty(); }
+                let bk = if pk_changed && !pair_dirty { RowKind::Delete } else { RowKind::UpdateBefore };
+                buf.weights.push(-1); buf.kinds.push(bk as u8);
+                buf.weights.push(1); buf.kinds.push(RowKind::UpdateAfter as u8);
+                if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
+                if (pair_dirty || pk_changed) && tuple_needs_toast_track(entry, eff_old) {
                     if let Some(opk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&eff_old[i], old_fb.as_deref().and_then(|r| r.get(i))))? {
                         stage_toast(entry, xid, subxid, StagedToastOp::Evict(opk));
                     }
                 }
-                maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb_opt.as_deref())?;
-                let bk = if pk_changed { RowKind::Delete } else { RowKind::UpdateBefore };
-                let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 2)?;
-                buf.cols.push_tuple(eff_old, old_fb.as_deref()).map_err(pg_err)?;
-                buf.weights.push(-1); buf.kinds.push(bk as u8);
-                buf.cols.push_tuple(eff_new, new_fb_opt.as_deref()).map_err(pg_err)?;
-                buf.weights.push(1); buf.kinds.push(RowKind::UpdateAfter as u8);
-                if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
+                if !pair_dirty {
+                    maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb_opt.as_deref())?;
+                }
                 Ok(true)
             }
             None => {
                 let Some(new_fb) = resolve_toast_fallback(entry, xid, eff_new, None)? else { return Ok(false); };
-                maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb.as_deref())?;
                 let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 1)?;
-                buf.cols.push_tuple(eff_new, new_fb.as_deref()).map_err(pg_err)?;
+                let new_dirty = buf.cols.push_tuple(eff_new, new_fb.as_deref()).map_err(pg_err)?;
                 buf.weights.push(1); buf.kinds.push(RowKind::UpdateAfter as u8);
                 if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
+                if new_dirty {
+                    if entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty() {
+                        if let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&eff_new[i], new_fb.as_deref().and_then(|r| r.get(i))))? {
+                            stage_toast(entry, xid, subxid, StagedToastOp::Evict(pk));
+                        }
+                    }
+                } else {
+                    maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb.as_deref())?;
+                }
                 Ok(true)
             }
             Some(OldTuple::Key(_)) => Ok(false),
@@ -317,7 +312,7 @@ pub(super) fn dispatch_delete(
                 }
             }
             let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1)?;
-            buf.cols.push_tuple(eff, fb.as_deref()).map_err(pg_err)?;
+            let _ = buf.cols.push_tuple(eff, fb.as_deref()).map_err(pg_err)?;
             buf.weights.push(-1); buf.kinds.push(RowKind::Delete as u8);
             if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
             return Ok(());
@@ -340,18 +335,6 @@ impl CrossTxnMicroBatcher {
     }
     pub(crate) fn stage_batch(&mut self, xid: u64, batch: PendingWalBatch) {
         if !batch.cols.is_empty() { self.inflight.entry(xid).or_default().push(batch); }
-    }
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn stage_row(&mut self, xid: u64, key: &(String, String), entry: &PgTrackedTable, ts_us: i64, cur: OpaqueCursor, row: CachedRow, weight: i32, kind: RowKind) {
-        let batches = self.inflight.entry(xid).or_default();
-        if batches.last().is_none_or(|b| b.table_key != *key || !b.cols.same_dlq_schema(&entry.dlq_schema)) {
-            batches.push(PendingWalBatch::new(key, entry, Some(xid), None, ts_us, cur.clone()).unwrap());
-        }
-        let b = batches.last_mut().expect("non-empty");
-        b.last_ts_us = ts_us; b.last_cur = cur;
-        b.cols.push_cached_row(&row).unwrap();
-        b.weights.push(weight); b.kinds.push(kind as u8);
     }
     pub(crate) fn on_commit(&mut self, xid: u64, commit_cur: OpaqueCursor, commit_ts_ms: i64, now_ms: u64, queued: &mut VecDeque<CdcEvent>) -> Result<(), ConnectorError> {
         let mut tx = self.inflight.remove(&xid).unwrap_or_default();
@@ -407,8 +390,38 @@ mod tests {
     };
     use arrow_schema::Schema;
     use deltaring_connector::TableSpec;
+    use deltaring_core::DeltaBatch;
     use crate::pg_wal::pg_types::pg_col_to_arrow_field;
     use crate::pg_wal::pgoutput::PgColumn;
+    use crate::pg_wal::wire::PgWalError;
+
+    fn decode_cached_rows_columnar(
+        schema: &SchemaRef, rows: &[CachedRow], pipeline_id: u32, table_id: u32, watermark_ts: i64,
+    ) -> Result<DeltaBatch, PgWalError> {
+        let mut cols = ColumnarWalCols::from_dlq_schema(crate::pg_wal::wal_columnar::nullable_schema(schema), rows.len())?;
+        for row in rows {
+            cols.push_cached_row(row)?;
+        }
+        cols.finish(pipeline_id, table_id, watermark_ts)
+    }
+
+    fn tuple_may_trigger_toast(fields: &[TupleField<'_>]) -> bool {
+        tuple_may_trigger_toast_with_schema(fields, None)
+    }
+
+    impl CrossTxnMicroBatcher {
+        #[allow(clippy::too_many_arguments)]
+        fn stage_row(&mut self, xid: u64, key: &(String, String), entry: &PgTrackedTable, ts_us: i64, cur: OpaqueCursor, row: CachedRow, weight: i32, kind: RowKind) {
+            let batches = self.inflight.entry(xid).or_default();
+            if batches.last().is_none_or(|b| b.table_key != *key || !b.cols.same_dlq_schema(&entry.dlq_schema)) {
+                batches.push(PendingWalBatch::new(key, entry, Some(xid), None, ts_us, cur.clone()).unwrap());
+            }
+            let b = batches.last_mut().expect("non-empty");
+            b.last_ts_us = ts_us; b.last_cur = cur;
+            b.cols.push_cached_row(&row).unwrap();
+            b.weights.push(weight); b.kinds.push(kind as u8);
+        }
+    }
 
     fn pack_typmod(p: i32, s: i32) -> i32 { (((p & 0xFFFF) << 16) | (s & 0x7ff)) + 4 }
 
@@ -889,5 +902,57 @@ mod tests {
         let frame = SidecarFrameReader::new(Cursor::new(&wire)).read_frame().unwrap().unwrap();
         let SidecarFrame::Batch(decoded) = frame else { panic!("expected SidecarFrame::Batch"); };
         assert_eq!(decoded.z_weights.as_ref().unwrap().as_ref(), &[1, -1]);
+    }
+
+    #[test]
+    fn dirty_fast_path_update_isolates_pair_and_evicts_stale_toast_instead_of_upserting() {
+        let cols = vec![
+            PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+            PgColumn { flags: 0, name: "dt".into(), type_oid: 1082, atttypmod: -1 },
+            PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+        ];
+        let (rel, entry) = make_tracked_table("docs", 88, cols, &["id"]);
+        let key = ("public".to_string(), "docs".to_string());
+        let mut tables = BTreeMap::from([(key.clone(), entry)]);
+        let rel_to_key = BTreeMap::from([(88u32, key.clone())]);
+        let rel_meta = BTreeMap::from([(88u32, rel)]);
+        let (mut pending, mut queued) = (None, VecDeque::new());
+
+        let big_v1 = "V".repeat(512);
+        let big_dirty = "D".repeat(512);
+        // Seed id=1 and id=2 into TOAST cache via clean inserts
+        for id in [b"1".as_slice(), b"2".as_slice()] {
+            dispatch_insert(
+                &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(1), None,
+                &mut queued, 88, &[TupleField::Text(id), TupleField::Text(b"2026-01-01"), TupleField::Text(big_v1.as_bytes())],
+                OpaqueCursor::from_u64(1),
+            ).unwrap();
+        }
+        tables.get_mut(&key).unwrap().apply_commit(1);
+        flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
+        queued.clear();
+
+        // 1) OldTuple::Full dirty update on id=1 -> marks BOTH rows dirty AND evicts stale TOAST (never upserts big_dirty!)
+        dispatch_update(
+            &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(2), None, &mut queued, 88,
+            Some(&OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"2026-01-01"), TupleField::Text(big_v1.as_bytes())])),
+            &[TupleField::Text(b"1"), TupleField::Text(b"infinity"), TupleField::Text(big_dirty.as_bytes())],
+            OpaqueCursor::from_u64(2),
+        ).unwrap();
+        // 2) OldTuple::None dirty update on id=2 -> marks row dirty AND evicts stale TOAST!
+        dispatch_update(
+            &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(2), None, &mut queued, 88,
+            None, &[TupleField::Text(b"2"), TupleField::Text(b"infinity"), TupleField::Text(big_dirty.as_bytes())],
+            OpaqueCursor::from_u64(3),
+        ).unwrap();
+        tables.get_mut(&key).unwrap().apply_commit(2);
+        flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
+
+        let CdcEvent::Data { batch, .. } = queued.pop_front().unwrap() else { panic!("expected Data"); };
+        assert_eq!(batch.batch.num_rows(), 3);
+        assert_eq!(batch.batch.dlq_count(), 3, "all 3 rows (full pair + default dirty row) must be DLQ-isolated");
+        assert!(!batch.batch.is_row_valid(0) && !batch.batch.is_row_valid(1) && !batch.batch.is_row_valid(2));
+        // Both id=1 and id=2 must be evicted from toast_cache!
+        assert_eq!(tables.get(&key).unwrap().toast_cache.used_bytes(), 0, "stale TOAST for id=1 & id=2 must be evicted");
     }
 }

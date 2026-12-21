@@ -437,14 +437,14 @@ fn bridge_update_parse_error_retracts_old_pk_and_pins_standalone_safe_lsn() {
     assert_eq!(bridge.durable_flush_lsn(), 50);
 
     // Begin xid=2 at LSN 60 -> standalone bridge must pin durable_flush_lsn <= 50 while txn is open!
+    // Post-backfill (backfill_complete == true): dirty OldTuple::Full / OldTuple::Key updates must
+    // route to ParseError DLQ WITHOUT emitting -1 retractions that silently delete live rows!
     bridge.on_copy_data(&xlog_frame(60, 20, &PgOutputMessage::Begin { final_lsn: 100, commit_ts_us: 20, xid: 2 })).unwrap();
-    // 1. OldTuple::Full with bad new_tuple -> stages Delete(id=1) + ParseError DLQ!
     bridge.on_copy_data(&xlog_frame(70, 20, &PgOutputMessage::Update {
         rel_id: 10,
         old_tuple: Some(OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"100")])),
         new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"bad_int")],
     })).unwrap();
-    // 2. OldTuple::Key with bad new_tuple -> stages DeleteByKey(id=2) + ParseError DLQ!
     bridge.on_copy_data(&xlog_frame(80, 20, &PgOutputMessage::Update {
         rel_id: 10,
         old_tuple: Some(OldTuple::Key(vec![TupleField::Text(b"2"), TupleField::Null])),
@@ -467,8 +467,51 @@ fn bridge_update_parse_error_retracts_old_pk_and_pins_standalone_safe_lsn() {
             }
         }
     }
-    assert_eq!(retractions, vec![(1, -1), (2, -1)], "new_tuple ParseError must emit -1 retractions for old_pk");
+    assert!(retractions.is_empty(), "post-backfill dirty updates must NOT emit -1 retractions for live rows: {retractions:?}");
     assert_eq!(dlq_rows, 2, "both malformed new_tuples must route to ParseError DLQ");
+
+    // During active backfill (backfill_complete == false): dirty OldTuple::Full / OldTuple::Key
+    // updates STILL emit -1 retractions to scrub stale snapshot keys while routing dirty rows to DLQ.
+    let mut dblog_bf = DbLogWatermarkMachine::new(make_config(2), Arc::clone(&schema)).unwrap();
+    dblog_bf.on_wal_mutation(WalMutation::Watermark { xid: None, lsn: 10, chunk_id: 0, bound: WatermarkBound::Low }).unwrap();
+    let snap = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![Arc::new(Int64Array::from(vec![1, 2, 3])), Arc::new(Int64Array::from(vec![100, 200, 300]))],
+    ).unwrap();
+    dblog_bf.supply_chunk_snapshot(0, snap, None, true).unwrap();
+    let mut bf_bridge = PgWalDbLogBridge::new(dblog_bf);
+    let rel_bf = PgRelation {
+        rel_id: 10, namespace: "public".into(), name: "scores".into(), replica_identity: b'f',
+        columns: vec![
+            PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+            PgColumn { flags: 0, name: "score".into(), type_oid: 20, atttypmod: -1 },
+        ],
+    };
+    bf_bridge.on_copy_data(&xlog_frame(12, 10, &PgOutputMessage::Relation(rel_bf))).unwrap();
+    bf_bridge.on_copy_data(&xlog_frame(14, 10, &PgOutputMessage::Begin { final_lsn: 18, commit_ts_us: 10, xid: 3 })).unwrap();
+    bf_bridge.on_copy_data(&xlog_frame(15, 10, &PgOutputMessage::Update {
+        rel_id: 10,
+        old_tuple: Some(OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"100")])),
+        new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"bad_int")],
+    })).unwrap();
+    bf_bridge.on_copy_data(&xlog_frame(16, 10, &PgOutputMessage::Update {
+        rel_id: 10,
+        old_tuple: Some(OldTuple::Key(vec![TupleField::Text(b"2"), TupleField::Null])),
+        new_tuple: vec![TupleField::Text(b"2"), TupleField::Text(b"also_bad")],
+    })).unwrap();
+    let mut bf_frames = bf_bridge.on_copy_data(&xlog_frame(18, 10, &PgOutputMessage::Commit { flags: 0, commit_lsn: 17, end_lsn: 18, commit_ts_us: 10 })).unwrap().frames;
+    bf_frames.extend(bf_bridge.dblog_mut().on_wal_mutation(WalMutation::Watermark { xid: None, lsn: 20, chunk_id: 0, bound: WatermarkBound::High }).unwrap());
+    let mut bf_live_ids = Vec::new();
+    let mut bf_dlq = 0usize;
+    for f in &bf_frames {
+        bf_dlq += f.dlq_count();
+        let ids = f.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        for i in 0..f.num_rows() {
+            if f.is_row_valid(i) { bf_live_ids.push(ids.value(i)); }
+        }
+    }
+    assert_eq!(bf_live_ids, vec![3], "during backfill, stale snapshot keys 1 & 2 must be retracted while clean key 3 survives");
+    assert_eq!(bf_dlq, 2, "during backfill, both malformed new_tuples must route to ParseError DLQ");
 }
 
 #[test]

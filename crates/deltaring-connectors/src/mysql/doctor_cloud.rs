@@ -14,6 +14,8 @@ use deltaring_connector::{
     DoctorCheck, JobSpec, MysqlSinkCommitMode, OlapSourceConfig, TlsConfigSpec,
 };
 
+use crate::auth_crypto::base64_encode;
+use crate::auth_jwt::scrub_error_text;
 use crate::http_sync::{parse_http_url, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
 use crate::mysql::flavor::MysqlServerFlavor;
 use crate::mysql::wire::{MysqlClientConfig, MysqlError, MysqlWireClient};
@@ -28,10 +30,7 @@ pub fn check_mysql_source_cloud(spec: &JobSpec, client: &mut MysqlWireClient, ch
 
     if !spec.read_mode.is_streaming() {
         if !flavor.supports_innodb_trx_table() {
-            checks.push(DoctorCheck::pass(
-                "source.mysql.cloud.snapshot_fence",
-                format!("{} snapshot/batch mode supported (non-InnoDB fence fallback active)", flavor.as_str()),
-            ));
+            checks.push(DoctorCheck::pass("source.mysql.cloud.snapshot_fence", format!("{} snapshot/batch mode supported (non-InnoDB fence fallback active)", flavor.as_str())));
         }
         if flavor == MysqlServerFlavor::PolarDb {
             if let Ok(Some(ro)) = query_scalar(client, "SELECT @@read_only") {
@@ -76,17 +75,11 @@ fn check_polardb_source(client: &mut MysqlWireClient, checks: &mut Vec<DoctorChe
         };
         checks.push(chk);
     }
-    check_log_bin_enabled(
-        client, "source.mysql.polardb_log_bin", "PolarDB",
-        "-- Enable loose_polar_log_bin = ON in PolarDB console parameter template and restart cluster", checks,
-    );
+    check_log_bin_enabled(client, "source.mysql.polardb_log_bin", "PolarDB", "-- Enable loose_polar_log_bin = ON in PolarDB console parameter template and restart cluster", checks);
 }
 
 fn check_mariadb_source(client: &mut MysqlWireClient, checks: &mut Vec<DoctorCheck>) {
-    check_log_bin_enabled(
-        client, "source.mysql.mariadb_log_bin", "MariaDB",
-        "-- Add log_bin=mariadb-bin and server_id=1 under [mariadb] in my.cnf and restart MariaDB", checks,
-    );
+    check_log_bin_enabled(client, "source.mysql.mariadb_log_bin", "MariaDB", "-- Add log_bin=mariadb-bin and server_id=1 under [mariadb] in my.cnf and restart MariaDB", checks);
     let gtid_chk = match query_scalar(client, "SELECT @@global.gtid_current_pos") {
         Ok(Some(pos)) if !pos.is_empty() => DoctorCheck::pass("source.mysql.mariadb_gtid", format!("MariaDB @@global.gtid_current_pos = '{pos}'")),
         Ok(_) => DoctorCheck::warn("source.mysql.mariadb_gtid", "MariaDB @@global.gtid_current_pos is empty (no GTID transactions recorded yet)", Some("-- Verify log_bin=ON, server_id > 0, and gtid_strict_mode=ON in my.cnf".into())),
@@ -141,22 +134,15 @@ pub fn check_mysql_sink_cloud(
     checks.push(DoctorCheck::pass("sink.mysql.flavor", format!("detected flavor={} (version={ver})", flavor.as_str())));
 
     if let Ok(Some(ro)) = query_scalar(&mut client, "SELECT @@read_only") {
-        if is_mysql_bool_on(&ro) {
-            checks.push(DoctorCheck::fail(
-                "sink.mysql.read_only",
-                "sink endpoint has read_only=ON (writes will be rejected)",
-                Some("-- Connect to a writable primary MySQL endpoint or run: SET GLOBAL read_only = OFF;".into()),
-            ));
+        checks.push(if is_mysql_bool_on(&ro) {
+            DoctorCheck::fail("sink.mysql.read_only", "sink endpoint has read_only=ON (writes will be rejected)", Some("-- Connect to a writable primary MySQL endpoint or run: SET GLOBAL read_only = OFF;".into()))
         } else {
-            checks.push(DoctorCheck::pass("sink.mysql.read_only", format!("sink endpoint writable (read_only={ro})")));
-        }
+            DoctorCheck::pass("sink.mysql.read_only", format!("sink endpoint writable (read_only={ro})"))
+        });
     }
     if let Ok(Some(sro)) = query_scalar(&mut client, "SELECT @@super_read_only") {
         if is_mysql_bool_on(&sro) {
-            checks.push(DoctorCheck::fail(
-                "sink.mysql.super_read_only", "sink endpoint has super_read_only=ON (writes will be rejected)",
-                Some("SET GLOBAL super_read_only = OFF;".into()),
-            ));
+            checks.push(DoctorCheck::fail("sink.mysql.super_read_only", "sink endpoint has super_read_only=ON (writes will be rejected)", Some("SET GLOBAL super_read_only = OFF;".into())));
         }
     }
 
@@ -167,19 +153,10 @@ pub fn check_mysql_sink_cloud(
             Some("# Set `commit_mode: single_txn_ledger` under `sink:` in job YAML".into()),
         )),
         MysqlSinkCommitMode::Xa2Pc => match client.query("XA RECOVER") {
-            Ok(qr) => checks.push(DoctorCheck::pass(
-                "sink.mysql.xa_2pc",
-                format!("XA 2PC ready on {} (XA RECOVER verified, {} prepared xid(s))", flavor.as_str(), qr.rows.len()),
-            )),
-            Err(e) => checks.push(DoctorCheck::fail(
-                "sink.mysql.xa_2pc",
-                format!("XA RECOVER failed on {}: {}", flavor.as_str(), scrub(e.to_string())),
-                Some(format!("GRANT XA_RECOVER_ADMIN ON *.* TO '{user}'@'%'; -- or set commit_mode: single_txn_ledger")),
-            )),
+            Ok(qr) => checks.push(DoctorCheck::pass("sink.mysql.xa_2pc", format!("XA 2PC ready on {} (XA RECOVER verified, {} prepared xid(s))", flavor.as_str(), qr.rows.len()))),
+            Err(e) => checks.push(DoctorCheck::fail("sink.mysql.xa_2pc", format!("XA RECOVER failed on {}: {}", flavor.as_str(), scrub(e.to_string())), Some(format!("GRANT XA_RECOVER_ADMIN ON *.* TO '{user}'@'%'; -- or set commit_mode: single_txn_ledger")))),
         },
-        MysqlSinkCommitMode::SingleTxnLedger => checks.push(DoctorCheck::pass(
-            "sink.mysql.commit_mode", format!("commit_mode = single_txn_ledger compatible with {}", flavor.as_str()),
-        )),
+        MysqlSinkCommitMode::SingleTxnLedger => checks.push(DoctorCheck::pass("sink.mysql.commit_mode", format!("commit_mode = single_txn_ledger compatible with {}", flavor.as_str()))),
     }
 }
 
@@ -220,10 +197,10 @@ pub fn check_olap_sink_fe(
     let auth = HttpAuth::Basic { user: user.to_string(), password: password.unwrap_or("").to_string() };
     let (mut healthy, mut failed) = (Vec::new(), Vec::new());
     for raw in &http_addrs {
-        let base = normalize_http_base(raw);
-        match probe_single_fe_http(&http, &base, &auth, user) {
-            Ok(path) => healthy.push(format!("{base}{path}")),
-            Err(err) => failed.push(format!("{base}: {}", scrub(err))),
+        let (safe_base, _, secrets) = sanitize_endpoint(raw, true);
+        match probe_single_fe_http(&http, &safe_base, &auth, user) {
+            Ok(path) => healthy.push(format!("{safe_base}{path}")),
+            Err(err) => failed.push(format!("{safe_base}: {}", scrub_endpoint_err(err, &secrets, scrub))),
         }
     }
     record_fe_probe_checks(
@@ -234,8 +211,8 @@ pub fn check_olap_sink_fe(
     if let Some(mysql_port) = fe_mysql_port {
         let mut mysql_addrs = Vec::new();
         for raw in &http_addrs {
-            let base = normalize_http_base(raw);
-            if let Ok(parsed) = parse_http_url(&base) {
+            let (safe_base, _, _) = sanitize_endpoint(raw, true);
+            if let Ok(parsed) = parse_http_url(&safe_base) {
                 let target = format!("{}:{mysql_port}", parsed.host);
                 if !mysql_addrs.contains(&target) { mysql_addrs.push(target); }
             }
@@ -291,13 +268,13 @@ fn probe_olap_fe_mysql_endpoints(
     }
     let (mut healthy, mut failed) = (Vec::new(), Vec::new());
     for raw in addrs {
-        let cleaned = raw.trim().strip_prefix("mysql://").unwrap_or_else(|| raw.trim());
-        match split_host_port(cleaned, DEFAULT_OLAP_MYSQL_PORT).map_err(|e| e.to_string()).and_then(|(h, p)| {
+        let (safe_disp, host_port, secrets) = sanitize_endpoint(raw, false);
+        match split_host_port(&host_port, DEFAULT_OLAP_MYSQL_PORT).map_err(|e| e.to_string()).and_then(|(h, p)| {
             connect_mysql(&h, p, user, password, Some(database), connect_timeout_ms, io_timeout_ms, tls)
                 .and_then(|mut c| c.query("SELECT 1").map(|_| ())).map_err(|e| e.to_string())
         }) {
-            Ok(()) => healthy.push(raw.clone()),
-            Err(e) => failed.push(format!("{raw}: {}", scrub(e))),
+            Ok(()) => healthy.push(safe_disp),
+            Err(e) => failed.push(format!("{safe_disp}: {}", scrub_endpoint_err(e, &secrets, scrub))),
         }
     }
     record_fe_probe_checks(
@@ -315,11 +292,7 @@ fn record_fe_probe_checks(
     } else {
         checks.push(DoctorCheck::pass(name, format!("verified {} healthy {label} endpoint(s): {}", healthy.len(), healthy.join(", "))));
         if !failed.is_empty() {
-            checks.push(DoctorCheck::warn(
-                format!("{name}_failover"),
-                format!("{} {label} endpoint(s) unhealthy (failover active): {}", failed.len(), failed.join("; ")),
-                None,
-            ));
+            checks.push(DoctorCheck::warn(format!("{name}_failover"), format!("{} {label} endpoint(s) unhealthy (failover active): {}", failed.len(), failed.join("; ")), None));
         }
     }
 }
@@ -346,9 +319,55 @@ fn split_unique_addrs(raw: &str) -> Vec<String> {
     out
 }
 
-fn normalize_http_base(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") { trimmed.to_string() } else { format!("http://{trimmed}") }
+fn sanitize_endpoint(raw: &str, default_http_scheme: bool) -> (String, String, Vec<String>) {
+    let t = raw.trim();
+    let (no_frag, frag) = t.split_once('#').map_or((t, None), |(a, b)| (a, Some(b)));
+    let (no_query, query) = no_frag.split_once('?').map_or((no_frag, None), |(a, b)| (a, Some(b)));
+    let (sch_prefix, after_sch) = match no_query.split_once("://") {
+        Some((sch, rest)) => (format!("{sch}://"), rest),
+        None if default_http_scheme => ("http://".to_string(), no_query),
+        None => (String::new(), no_query),
+    };
+    let (raw_auth, path) = after_sch.find('/').map_or((after_sch, ""), |i| (&after_sch[..i], &after_sch[i..]));
+    let (userinfo, hostport) = raw_auth.rsplit_once('@').map_or((None, raw_auth), |(u, hp)| (Some(u), hp));
+    let mut secrets = Vec::new();
+    if userinfo.is_some() || query.is_some() || frag.is_some() { secrets.push(t.to_string()); }
+    if let Some(u) = userinfo.filter(|u| !u.is_empty()) {
+        secrets.extend([format!("{u}@"), u.to_string(), base64_encode(u.as_bytes())]);
+        if let Some((_, pw)) = u.split_once(':').filter(|(_, pw)| !pw.is_empty()) { secrets.push(pw.to_string()); }
+    }
+    if let Some(q) = query.filter(|q| !q.is_empty()) {
+        secrets.extend([format!("?{q}"), q.to_string()]);
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=').filter(|(_, v)| !v.is_empty()) {
+                secrets.push(pair.to_string());
+                let kl = k.to_ascii_lowercase();
+                if v.len() >= 4 || ["token", "key", "secret", "pass", "auth", "pwd"].iter().any(|w| kl.contains(w)) {
+                    secrets.push(v.to_string());
+                }
+            }
+        }
+    }
+    if let Some(f) = frag.filter(|f| !f.is_empty()) {
+        secrets.push(format!("#{f}"));
+        if f.len() >= 4 { secrets.push(f.to_string()); }
+    }
+    let safe_hp = if hostport.is_empty() { "<invalid-endpoint>" } else { hostport };
+    let display = if default_http_scheme {
+        let clean = format!("{sch_prefix}{safe_hp}{}", path.trim_end_matches('/'));
+        match parse_http_url(&clean) {
+            Ok(p) => format!("{}://{}{}", p.scheme.as_str(), p.host_header, p.path_and_query.trim_end_matches('/')),
+            Err(_) => clean,
+        }
+    } else {
+        format!("{sch_prefix}{safe_hp}")
+    };
+    (display, hostport.to_string(), secrets)
+}
+
+fn scrub_endpoint_err(err: String, secrets: &[String], scrub: &dyn Fn(String) -> String) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    scrub(scrub_error_text(err, &refs))
 }
 
 fn query_scalar(client: &mut MysqlWireClient, sql: &str) -> Result<Option<String>, MysqlError> {

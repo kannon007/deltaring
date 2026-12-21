@@ -200,14 +200,20 @@ pub(crate) fn append_mysql_cell(
         D::LargeBinary => append_hex_literal(out, array.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row)),
         D::BinaryView => append_hex_literal(out, array.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row)),
         D::FixedSizeBinary(_) => append_hex_literal(out, array.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(row)),
-        D::Decimal128(_, _) | D::Decimal256(_, _) => {
+        D::Decimal128(_, s) | D::Decimal256(_, s) => {
             let formatter = fmt_opt.ok_or_else(|| MysqlError::Protocol("missing Arrow formatter".into()))?;
             scratch.clear();
             formatter.value(row).write(scratch).map_err(|e| MysqlError::Protocol(e.to_string()))?;
             if !is_valid_mysql_decimal_literal(scratch) {
                 return Err(MysqlError::Protocol(format!("invalid MySQL DECIMAL literal '{scratch}'")));
             }
-            out.push_str(scratch);
+            if *s > 30 {
+                out.push('\'');
+                out.push_str(scratch);
+                out.push('\'');
+            } else {
+                out.push_str(scratch);
+            }
         }
         dt => {
             let formatter = fmt_opt.ok_or_else(|| MysqlError::Protocol("missing Arrow formatter".into()))?;

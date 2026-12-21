@@ -5,6 +5,8 @@
 //! slice panics on CJK identifiers such as ``TRUNCATE `ab表` ``) and enforces delimiter checks after
 //! SQL keywords (preventing `TRUNCATE table_orders` from matching `TABLE`).
 
+use std::borrow::Cow;
+
 use deltaring_connector::TableId;
 
 pub(crate) enum BinlogSqlAction {
@@ -66,22 +68,84 @@ fn glob_ci(pattern: &str, text_lower: &str) -> bool {
     pi == p.len()
 }
 
+/// Unwraps MySQL executable versioned comments (`/*!NNNNN inner */`) in place by locating each
+/// comment's own closing `*/` while ignoring `/*!` inside quoted identifiers, string literals,
+/// and regular comments. Zero-allocation fast path when `raw` contains no `/*!`.
+fn unwrap_mysql_versioned_comments(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("/*!") {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 8);
+    let (mut i, mut seg_start) = (0usize, 0usize);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'`' => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'`' {
+                        i += 1;
+                        if bytes.get(i) == Some(&b'`') { i += 1; continue; }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'\'' | b'"' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 1 + raw[i + 1..].chars().next().map_or(0, char::len_utf8);
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        if bytes.get(i) == Some(&q) { i += 1; continue; }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace()) =>
+            {
+                i = raw[i..].find('\n').map_or(bytes.len(), |nl| i + nl + 1);
+            }
+            b'#' => {
+                i = raw[i..].find('\n').map_or(bytes.len(), |nl| i + nl + 1);
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                if bytes.get(i + 2) == Some(&b'!') {
+                    out.push_str(&raw[seg_start..i]);
+                    let bang_rest = &raw[i + 3..];
+                    if let Some(close) = bang_rest.find("*/") {
+                        let inner = &bang_rest[..close];
+                        let digits_end = inner.find(|c: char| !c.is_ascii_digit()).unwrap_or(inner.len());
+                        out.push(' ');
+                        out.push_str(&inner[digits_end..]);
+                        out.push(' ');
+                        i = i + 3 + close + 2;
+                        seg_start = i;
+                    } else {
+                        seg_start = bytes.len();
+                        break;
+                    }
+                } else {
+                    i = raw[i + 2..].find("*/").map_or(bytes.len(), |c| i + 2 + c + 2);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&raw[seg_start..]);
+    Cow::Owned(out)
+}
+
 fn skip_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(after_open) = s.strip_prefix("/*") {
-            // Do not skip MySQL versioned executable comments `/*!80000 ... */` completely if they wrap DDL;
-            // unwrap `/*!NNNNN inner */` or skip regular comments `/* ... */`.
-            if let Some(bang_rest) = after_open.strip_prefix('!') {
-                let digits_end = bang_rest
-                    .find(|c: char| !c.is_ascii_digit())
-                    .unwrap_or(0);
-                s = bang_rest[digits_end..].trim_end_matches(';').trim_end();
-                if let Some(unwrapped) = s.strip_suffix("*/") {
-                    s = unwrapped;
-                    continue;
-                }
-            }
             if let Some(end_idx) = after_open.find("*/") {
                 s = &after_open[end_idx + 2..];
                 continue;
@@ -108,7 +172,11 @@ fn match_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
     }
     match bytes.get(klen) {
         None => Some(""),
-        Some(&b) if b.is_ascii_whitespace() || matches!(b, b';' | b'`' | b'"' | b'\'') => {
+        Some(&b)
+            if b.is_ascii_whitespace()
+                || matches!(b, b';' | b'`' | b'"' | b'\'')
+                || s[klen..].starts_with("/*") =>
+        {
             Some(skip_ws_and_comments(&s[klen..]))
         }
         _ => None,
@@ -134,6 +202,7 @@ fn parse_one_ident(s: &str) -> Option<(String, &str)> {
     let end = s
         .find(|c: char| c.is_whitespace() || matches!(c, '.' | ';' | '(' | ','))
         .unwrap_or(s.len());
+    let end = end.min(s.find("/*").unwrap_or(end));
     if end == 0 {
         return None;
     }
@@ -229,7 +298,8 @@ fn normalize_xa_xid_arg(rest: &str) -> String {
 }
 
 pub(crate) fn classify_binlog_query_sql(raw_sql: &str, default_db: &str) -> BinlogSqlAction {
-    let s = skip_ws_and_comments(raw_sql).trim_end_matches(';').trim_end();
+    let norm = unwrap_mysql_versioned_comments(raw_sql);
+    let s = skip_ws_and_comments(&norm).trim_end_matches(';').trim_end();
     if s.is_empty() {
         return BinlogSqlAction::Ignore;
     }

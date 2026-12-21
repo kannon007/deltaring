@@ -270,7 +270,7 @@ impl ColumnarWalCols {
     #[inline] pub(crate) fn len(&self) -> usize { self.row_dirty.len() }
     #[inline] pub(crate) fn is_empty(&self) -> bool { self.row_dirty.is_empty() }
 
-    pub(crate) fn push_tuple(&mut self, fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>) -> Result<(), PgWalError> {
+    pub(crate) fn push_tuple(&mut self, fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>) -> Result<bool, PgWalError> {
         if fields.len() != self.cols.len() {
             return Err(PgWalError::Protocol(format!("tuple column count {} != schema {}", fields.len(), self.cols.len())));
         }
@@ -285,7 +285,16 @@ impl ColumnarWalCols {
             dirty |= col.push_cell(cell);
         }
         self.row_dirty.push(dirty);
-        Ok(())
+        Ok(dirty)
+    }
+
+    #[inline]
+    pub(crate) fn mark_last_pair_dirty(&mut self) {
+        let len = self.row_dirty.len();
+        if len >= 2 {
+            self.row_dirty[len - 2] = true;
+            self.row_dirty[len - 1] = true;
+        }
     }
 
     #[cfg(test)]

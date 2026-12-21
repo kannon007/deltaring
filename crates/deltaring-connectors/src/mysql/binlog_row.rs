@@ -10,10 +10,10 @@ use arrow_array::types::{
     TimestampMicrosecondType, UInt16Type, UInt32Type, UInt64Type, UInt8Type,
 };
 use arrow_array::{ArrayRef, RecordBatch};
-use arrow_buffer::ScalarBuffer;
+use arrow_buffer::{BooleanBufferBuilder, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{ChangelogBatch, RowKind};
-use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
+use deltaring_core::{DeltaBatch, DlqEntry, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
 use super::binlog_cell::{
     build_float32_col, build_float64_col, build_int_col, decode_row_v2_cell_native,
@@ -114,7 +114,7 @@ pub(crate) fn parse_table_map_body(body: &[u8]) -> Result<MysqlTableMapEntry, My
 }
 
 fn build_native_binlog_batch(
-    schema: &SchemaRef, cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, epoch_id: u64,
+    schema: &SchemaRef, cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, epoch_id: u64, is_update_pairs: bool,
 ) -> Result<DeltaBatch, MysqlError> {
     let mut dlq = LazyDlqBuilder::new(n);
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
@@ -234,7 +234,30 @@ fn build_native_binlog_batch(
         cols.push(arr);
     }
     let rb = RecordBatch::try_new(Arc::clone(schema), cols).map_err(|e| MysqlError::Protocol(e.to_string()))?;
-    let (mask, entries) = dlq.finish();
+    let (mut mask, mut entries) = dlq.finish();
+    if is_update_pairs {
+        if let Some(m) = mask.take() {
+            let mut bb = BooleanBufferBuilder::new(n);
+            let mut changed = false;
+            for k in 0..(n / 2) {
+                let (a, b) = (2 * k, 2 * k + 1);
+                let (da, db) = (m.value(a), m.value(b));
+                if da != db {
+                    changed = true;
+                    entries.push(DlqEntry { row_offset: if da { b } else { a } as u32, code: DlqErrorCode::ParseError });
+                }
+                bb.append(da || db);
+                bb.append(da || db);
+            }
+            if n % 2 == 1 { bb.append(m.value(n - 1)); }
+            if changed {
+                entries.sort_unstable_by_key(|e| e.row_offset);
+                mask = Some(bb.finish());
+            } else {
+                mask = Some(m);
+            }
+        }
+    }
     let env = FrameEnvelope::new_data(1, 1, 0, epoch_id, 0, 1, n as u32);
     let mut qb = DeltaBatch::try_new(env, rb, mask, None).map_err(|e| MysqlError::Protocol(e.to_string()))?;
     qb.dlq_entries = entries;
@@ -357,7 +380,8 @@ pub(crate) fn decode_rows_event_v2<'a>(
     });
     let target_decode_schema = if has_omitted { &reg.decode_schema } else { &reg.schema };
     let n_rows = weights.len();
-    let mut qb = build_native_binlog_batch(target_decode_schema, &cells, n_rows, ncols, epoch_id)?;
+    let is_update_pairs = matches!(event_type, 24 | 31);
+    let mut qb = build_native_binlog_batch(target_decode_schema, &cells, n_rows, ncols, epoch_id, is_update_pairs)?;
     if !weights.is_empty() {
         qb.z_weights = Some(ScalarBuffer::from(weights));
         qb.envelope.flags |= deltaring_core::frame_flags::HAS_Z_WEIGHTS;

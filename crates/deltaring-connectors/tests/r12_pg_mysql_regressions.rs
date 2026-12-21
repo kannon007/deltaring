@@ -522,6 +522,14 @@ mod mysql_r12 {
         s.flush().unwrap();
     }
 
+    fn try_write_my_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
+        let n = payload.len();
+        let hdr = [(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n >> 16) & 0xFF) as u8, seq];
+        let _ = s.write_all(&hdr);
+        let _ = s.write_all(payload);
+        let _ = s.flush();
+    }
+
     fn read_my_pkt(s: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
         let mut hdr = [0u8; 4];
         s.read_exact(&mut hdr).ok()?;
@@ -846,7 +854,7 @@ mod mysql_r12 {
                 } else if pkt[0] == 0x12 {
                     let xid = build_binlog_event_raw(16, 120, &42u64.to_le_bytes(), true);
                     write_my_pkt(&mut s, 1, &wrap_ok(&xid));
-                    write_my_pkt(&mut s, 2, &[0xFE, 0, 0, 2, 0]);
+                    try_write_my_pkt(&mut s, 2, &[0xFE, 0, 0, 2, 0]);
                     break;
                 }
             }
@@ -858,6 +866,7 @@ mod mysql_r12 {
             MysqlBinlogCursor { file: "mariadb-bin.000001".into(), pos: 4, gtid: None },
         );
         assert!(matches!(stream_a.next_event().unwrap(), Some(CdcEvent::Commit { xid: 42, .. })));
+        assert!(stream_a.next_event().unwrap().is_none());
         drop(stream_a);
         srv_a.join().unwrap();
         let seen_a = queries_a.lock().unwrap();
@@ -897,7 +906,7 @@ mod mysql_r12 {
                     // Unchecksummed XID_EVENT (type=16, NO 4B checksum)
                     let xid = build_binlog_event_raw(16, 150, &77u64.to_le_bytes(), false);
                     write_my_pkt(&mut s, 3, &wrap_ok(&xid));
-                    write_my_pkt(&mut s, 4, &[0xFE, 0, 0, 2, 0]);
+                    try_write_my_pkt(&mut s, 4, &[0xFE, 0, 0, 2, 0]);
                     break;
                 }
             }
@@ -914,6 +923,7 @@ mod mysql_r12 {
             "mysql-bin.000007",
             "unchecksummed fake ROTATE filename must not lose trailing 4 bytes"
         );
+        assert!(stream_b.next_event().unwrap().is_none());
         drop(stream_b);
         srv_b.join().unwrap();
         let seen_b = queries_b.lock().unwrap();

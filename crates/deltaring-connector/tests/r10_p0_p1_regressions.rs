@@ -1145,7 +1145,29 @@ fn r10_p1_3_offline_recover_persists_low_fence_on_mid_snapshot_interruption_when
             Arc::new(Mutex::new(BTreeMap::new())),
             Arc::new(Mutex::new(Vec::new())),
         );
-        let mut ckpt_store = MemorySyncCheckpointStore::default();
+        struct StopOnCommittedCkptStore {
+            inner: MemorySyncCheckpointStore,
+            table_key: String,
+            stop_flag: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl SyncCheckpointStore for StopOnCommittedCkptStore {
+            fn load(&self) -> Result<Option<PersistedSyncCheckpoint>, ConnectorError> {
+                self.inner.load()
+            }
+            fn save(&mut self, ckpt: &PersistedSyncCheckpoint) -> Result<(), ConnectorError> {
+                self.inner.save(ckpt)?;
+                if ckpt.state.table_progress.contains_key(&self.table_key) {
+                    self.stop_flag.store(true, Ordering::Release);
+                }
+                Ok(())
+            }
+        }
+        let stop_ref = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut ckpt_store = StopOnCommittedCkptStore {
+            inner: MemorySyncCheckpointStore::default(),
+            table_key: t1.canonical_key(),
+            stop_flag: Arc::clone(&stop_ref),
+        };
         let cfg = SyncRunnerConfig {
             pipeline_id: 1039,
             table_ord: 1,
@@ -1154,16 +1176,7 @@ fn r10_p1_3_offline_recover_persists_low_fence_on_mid_snapshot_interruption_when
             low_fence: Some(OpaqueCursor::from_u64(77)),
             ..Default::default()
         };
-        let stop_ref = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sr1 = Arc::clone(&stop_ref);
-        let workers = vec![
-            mk_src(Some(Arc::new(move |_, s| {
-                if s == "s1" {
-                    sr1.store(true, Ordering::Release);
-                }
-            }))),
-            mk_src(None),
-        ];
+        let workers = vec![mk_src(None), mk_src(None)];
         let (_, interrupted) = run_table_snapshot_sync_with_options(
             &mut main_src,
             &t1,
@@ -1178,8 +1191,10 @@ fn r10_p1_3_offline_recover_persists_low_fence_on_mid_snapshot_interruption_when
             },
         )
         .unwrap();
+        assert!(interrupted, "parallel split path MUST interrupt after persisting split progress");
         let ck = ckpt_store.load().unwrap().unwrap();
         let prog = &ck.state.table_progress[&t1.canonical_key()];
+        assert_eq!(prog.phase, SyncPhase::EnumeratingSplits);
         assert_eq!(
             prog.committed_cursor,
             Some(OpaqueCursor::from_u64(77)),

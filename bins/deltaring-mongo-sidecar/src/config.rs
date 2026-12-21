@@ -7,21 +7,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::hash_map::RandomState;
 use std::env;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
-use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
 use std::time::Duration;
 
-use deltaring_connector::ConnectorError;
+use deltaring_connector::{
+    extract_uri_password, percent_decode_uri_component, redact_secrets, redact_uri_userinfo,
+    ConnectorError,
+};
 use deltaring_connectors::mongodb::doc_normalizer::MongoSchemaMode;
-use mongodb::options::{ClientOptions, Credential, ServerAddress, Tls, TlsOptions};
+use mongodb::options::{ClientOptions, Credential, ServerAddress};
 
-static TEMP_PEM_SEQ: AtomicU64 = AtomicU64::new(0);
+pub use crate::tls_opts::{resolve_mongo_tls, TempPemGuard};
 
 /// TLS settings parsed from `DELTARING_MONGO_TLS_*` environment variables.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,7 +51,7 @@ pub struct SidecarMongoConfig {
 impl fmt::Debug for SidecarMongoConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SidecarMongoConfig")
-            .field("host", &self.host)
+            .field("host", &redact_uri_userinfo(&self.host))
             .field("port", &self.port)
             .field("database", &self.database)
             .field("username", &self.username)
@@ -69,24 +67,54 @@ impl fmt::Debug for SidecarMongoConfig {
     }
 }
 
-/// RAII cleanup guard for an ephemeral combined client cert+key PEM file when separate paths are supplied.
-#[derive(Debug, Default)]
-pub struct TempPemGuard {
-    path: Option<PathBuf>,
-}
+impl SidecarMongoConfig {
+    /// Collects all sensitive credentials (explicit `password` + raw & percent-decoded embedded URI passwords).
+    pub fn secret_values(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(ref pw) = self.password {
+            if !pw.is_empty() {
+                out.push(pw.clone());
+            }
+        }
+        if let Some(uri_pw) = extract_uri_password(&self.host) {
+            out.push(uri_pw.to_string());
+            if let Some(decoded) = percent_decode_uri_component(uri_pw) {
+                if !decoded.is_empty() {
+                    out.push(decoded);
+                }
+            }
+        }
+        out
+    }
 
-impl TempPemGuard {
-    pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+    /// Redacts all configured credentials and URI userinfo from `msg`.
+    pub fn scrub_text(&self, msg: &str) -> String {
+        let secrets = self.secret_values();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        redact_secrets(msg, &refs)
     }
 }
 
-impl Drop for TempPemGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
+/// Collects credentials directly from `DELTARING_MONGO_PASSWORD` and `DELTARING_MONGO_HOST` env vars
+/// (used when `load_config_from_env()` fails before a `SidecarMongoConfig` exists).
+pub fn env_secret_values() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(pw) = env::var("DELTARING_MONGO_PASSWORD") {
+        if !pw.is_empty() {
+            out.push(pw);
         }
     }
+    if let Ok(host) = env::var("DELTARING_MONGO_HOST") {
+        if let Some(uri_pw) = extract_uri_password(&host) {
+            out.push(uri_pw.to_string());
+            if let Some(decoded) = percent_decode_uri_component(uri_pw) {
+                if !decoded.is_empty() {
+                    out.push(decoded);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn env_non_empty(key: &str) -> Option<String> {
@@ -172,131 +200,6 @@ pub fn is_full_mongo_uri(host: &str) -> bool {
     trimmed.starts_with("mongodb://") || trimmed.starts_with("mongodb+srv://")
 }
 
-fn prepare_client_cert_key(
-    cert_path: Option<&Path>,
-    key_path: Option<&Path>,
-) -> Result<(Option<PathBuf>, TempPemGuard), ConnectorError> {
-    match (cert_path, key_path) {
-        (None, None) => Ok((None, TempPemGuard::default())),
-        (Some(_), None) | (None, Some(_)) => Err(ConnectorError::InvalidInput(
-            "MongoDB mTLS requires both DELTARING_MONGO_TLS_CLIENT_CERT_PATH and DELTARING_MONGO_TLS_CLIENT_KEY_PATH".into(),
-        )),
-        (Some(c), Some(k)) if c == k => Ok((Some(c.to_path_buf()), TempPemGuard::default())),
-        (Some(c), Some(k)) => {
-            let mut combined = fs::read(c).map_err(|e| {
-                ConnectorError::InvalidInput(format!("failed to read MongoDB client cert '{}': {e}", c.display()))
-            })?;
-            if !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            let key_bytes = fs::read(k).map_err(|e| {
-                ConnectorError::InvalidInput(format!("failed to read MongoDB client key '{}': {e}", k.display()))
-            })?;
-            combined.extend_from_slice(&key_bytes);
-
-            let mut open_result = None;
-            let mut last_err = None;
-            for _ in 0..16 {
-                let seq = TEMP_PEM_SEQ.fetch_add(1, Ordering::Relaxed);
-                let n0 = RandomState::new().build_hasher().finish();
-                let n1 = RandomState::new().build_hasher().finish();
-                let candidate = env::temp_dir().join(format!(
-                    "deltaring-mongo-mtls-{}-{seq}-{n0:016x}{n1:016x}.pem",
-                    std::process::id()
-                ));
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                match opts.open(&candidate) {
-                    Ok(f) => {
-                        open_result = Some((candidate, f));
-                        break;
-                    }
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(ConnectorError::Transport(format!(
-                            "failed to create ephemeral mTLS PEM: {e}"
-                        )));
-                    }
-                }
-            }
-            let (tmp_path, mut f) = open_result.ok_or_else(|| {
-                ConnectorError::Transport(format!(
-                    "failed to allocate unique ephemeral mTLS PEM: {}",
-                    last_err.map_or_else(|| "collision".into(), |e| e.to_string())
-                ))
-            })?;
-            f.write_all(&combined).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
-                ConnectorError::Transport(format!("failed to write ephemeral mTLS PEM: {e}"))
-            })?;
-            Ok((
-                Some(tmp_path.clone()),
-                TempPemGuard {
-                    path: Some(tmp_path),
-                },
-            ))
-        }
-    }
-}
-
-/// Maps `DELTARING_MONGO_TLS_*` environment settings onto official `mongodb::options::Tls` with fail-closed validation.
-pub fn resolve_mongo_tls(tls: &SidecarTlsEnv) -> Result<(Option<Tls>, TempPemGuard), ConnectorError> {
-    if tls.server_name.is_some() {
-        return Err(ConnectorError::InvalidInput(
-            "MongoDB rustls driver does not support tls.server_name override; use a hostname matching the server certificate SAN".into(),
-        ));
-    }
-    let mode_norm = tls.mode.as_deref().map(|s| s.trim().to_ascii_lowercase());
-    let has_cert_opts = tls.ca_cert_path.is_some()
-        || tls.client_cert_path.is_some()
-        || tls.client_key_path.is_some();
-
-    let (enabled, allow_invalid) = match mode_norm.as_deref() {
-        None if !has_cert_opts => return Ok((None, TempPemGuard::default())),
-        None => (true, false),
-        Some("disable") => return Ok((Some(Tls::Disabled), TempPemGuard::default())),
-        Some("require" | "verify_full") => (true, false),
-        Some("insecure_skip_verify") => {
-            eprintln!("WARN: deltaring-mongo-sidecar TLS running with insecure_skip_verify (dev/test only)");
-            (true, true)
-        }
-        Some("verify_ca") => {
-            return Err(ConnectorError::InvalidInput(
-                "MongoDB rustls driver requires tls.mode='verify_full' or 'require' ('verify_ca' without hostname check is unsupported)".into(),
-            ));
-        }
-        Some("prefer") => {
-            return Err(ConnectorError::InvalidInput(
-                "MongoDB does not support tls.mode='prefer'".into(),
-            ));
-        }
-        Some(other) => {
-            return Err(ConnectorError::InvalidInput(format!(
-                "unsupported DELTARING_MONGO_TLS_MODE '{other}'"
-            )));
-        }
-    };
-    if !enabled {
-        return Ok((Some(Tls::Disabled), TempPemGuard::default()));
-    }
-    let (cert_key_file_path, guard) =
-        prepare_client_cert_key(tls.client_cert_path.as_deref(), tls.client_key_path.as_deref())?;
-    let tls_opts = TlsOptions::builder()
-        .ca_file_path(tls.ca_cert_path.clone())
-        .cert_key_file_path(cert_key_file_path)
-        .allow_invalid_certificates(Some(allow_invalid))
-        .build();
-    Ok((Some(Tls::Enabled(tls_opts)), guard))
-}
-
 /// Applies timeouts, credentials, direct-connection rules, and TLS onto base `ClientOptions`.
 pub fn apply_common_client_options(
     opts: &mut ClientOptions,
@@ -337,7 +240,7 @@ pub async fn build_client_options(
     }
     let (mut opts, is_plain_host_port) = if is_full_mongo_uri(&cfg.host) {
         let parsed = ClientOptions::parse(cfg.host.trim()).await.map_err(|e| {
-            ConnectorError::InvalidInput(format!("invalid MongoDB connection URI: {e}"))
+            ConnectorError::InvalidInput(cfg.scrub_text(&format!("invalid MongoDB connection URI: {e}")))
         })?;
         (parsed, false)
     } else {
@@ -357,6 +260,8 @@ pub async fn build_client_options(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use mongodb::options::Tls;
     use super::*;
 
     fn sample_cfg(host: &str) -> SidecarMongoConfig {
@@ -483,5 +388,49 @@ mod tests {
         assert!(!combined_path.exists(), "TempPemGuard must remove combined PEM on drop");
         let _ = fs::remove_file(cert_p);
         let _ = fs::remove_file(key_p);
+    }
+
+    #[test]
+    fn r13_p0_5_uri_embedded_credentials_redacted_in_debug_secrets_parse_and_doctor() {
+        let raw_pw = ["ephem", "uri", "tok", "99"].join("_");
+        let enc_pw = format!("{raw_pw}%40bang");
+        let dec_pw = format!("{raw_pw}@bang");
+        let uri = format!("mongodb://app_user:{enc_pw}@127.0.0.1:27017/app_db?badOption=invalid");
+        let mut cfg = sample_cfg(&uri);
+        cfg.password = None;
+
+        // 1) Debug output MUST redact URI userinfo password
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains(&raw_pw), "Debug leaked raw URI password: {dbg}");
+        assert!(!dbg.contains(&enc_pw), "Debug leaked encoded URI password: {dbg}");
+        assert!(!dbg.contains(&dec_pw), "Debug leaked decoded URI password: {dbg}");
+        assert!(dbg.contains("mongodb://app_user:***@127.0.0.1:27017/app_db"), "got {dbg}");
+
+        // 2) secret_values() extracts BOTH raw and percent-decoded URI password
+        let secrets = cfg.secret_values();
+        assert!(secrets.contains(&enc_pw), "missing raw URI secret: {secrets:?}");
+        assert!(secrets.contains(&dec_pw), "missing decoded URI secret: {secrets:?}");
+
+        // 3) scrub_text redacts raw, decoded, and embedded URI forms
+        let msg = format!("err uri={uri} decoded={dec_pw}");
+        let scrubbed = cfg.scrub_text(&msg);
+        assert!(!scrubbed.contains(&raw_pw), "scrub_text leaked secret: {scrubbed}");
+        assert!(!scrubbed.contains(&dec_pw), "scrub_text leaked decoded secret: {scrubbed}");
+
+        // 4) build_client_options scrubs URI parse errors (e.g. invalid port / syntax)
+        let bad_uri = format!("mongodb://app_user:{enc_pw}@127.0.0.1:99999/app_db");
+        let mut bad_cfg = sample_cfg(&bad_uri);
+        bad_cfg.password = None;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(build_client_options(&bad_cfg)).unwrap_err().to_string();
+        assert!(!err.contains(&raw_pw), "build_client_options leaked URI secret: {err}");
+        assert!(!err.contains(&dec_pw), "build_client_options leaked decoded secret: {err}");
+
+        // 5) run_doctor scrubs URI secrets on failure
+        let rep = crate::doctor_mode::run_doctor(bad_cfg);
+        assert!(!rep.ok);
+        let line = rep.to_json_line();
+        assert!(!line.contains(&raw_pw), "doctor JSON leaked URI secret: {line}");
+        assert!(!line.contains(&dec_pw), "doctor JSON leaked decoded secret: {line}");
     }
 }

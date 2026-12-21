@@ -42,7 +42,13 @@ fn de_ascii_byte<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     #[serde(untagged)]
     enum ByteOrStr { Num(u8), Str(String) }
     match ByteOrStr::deserialize(d)? {
-        ByteOrStr::Num(b) => Ok(b),
+        ByteOrStr::Num(b) => {
+            if b.is_ascii() {
+                Ok(b)
+            } else {
+                Err(serde::de::Error::custom(format!("expected single ASCII byte (0..=127), got {b}")))
+            }
+        }
         ByteOrStr::Str(s) => {
             let b = s.as_bytes();
             if b.len() == 1 && b[0].is_ascii() {
@@ -227,8 +233,17 @@ pub fn validate_stream_format(fmt: &StreamFormatConfig) -> Result<(), ConnectorE
     match fmt {
         StreamFormatConfig::Raw => Ok(()),
         StreamFormatConfig::CdcJson { columns, .. }
-        | StreamFormatConfig::Jsonl { columns }
-        | StreamFormatConfig::Csv { columns, .. } => {
+        | StreamFormatConfig::Jsonl { columns } => {
+            if columns.is_empty() {
+                return Err(ConnectorError::InvalidInput("format requires non-empty 'columns' schema".into()));
+            }
+            let _ = columns_to_arrow_schema(columns)?;
+            Ok(())
+        }
+        StreamFormatConfig::Csv { delimiter, quote, columns, .. } => {
+            if !delimiter.is_ascii() || !quote.is_ascii() {
+                return Err(ConnectorError::InvalidInput("csv delimiter and quote must be ASCII bytes (0..=127)".into()));
+            }
             if columns.is_empty() {
                 return Err(ConnectorError::InvalidInput("format requires non-empty 'columns' schema".into()));
             }

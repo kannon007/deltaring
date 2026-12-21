@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
 
 use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Schema};
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, EpochIronLedger};
 use deltaring_ring::StagedRingEpoch;
 use deltaring_state::CheckpointMirrorStats;
@@ -217,4 +219,23 @@ pub(crate) fn split_pre_ring_dlq(
     };
     let dlq_bundle = dlq_rb_opt.and_then(|rb| (rb.num_rows() > 0).then_some((rb, codes, cols)));
     Ok((clean_frame, dlq_bundle))
+}
+
+/// Returns `true` if any candidate PK column was dynamically registered in `fail_closed_cols`
+/// (`NewColumnPolicy::MaskDefault`) and received the non-injective `RedactNull` fallback
+/// (anything other than `Utf8View` from `HmacToken` or `Int64` from `HmacInt64`).
+pub(crate) fn has_non_injective_fail_closed_pk(
+    candidate: &[String],
+    out_schema: &Schema,
+    fail_closed_cols: Option<&Arc<RwLock<BTreeSet<String>>>>,
+) -> bool {
+    fail_closed_cols.is_some_and(|h| {
+        let g = h.read().unwrap_or_else(|p| p.into_inner());
+        candidate.iter().any(|pk| {
+            g.contains(pk)
+                && out_schema
+                    .column_with_name(pk)
+                    .is_some_and(|(_, f)| !matches!(f.data_type(), DataType::Utf8View | DataType::Int64))
+        })
+    })
 }

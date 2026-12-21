@@ -14,7 +14,7 @@ use std::process::ExitCode;
 
 use deltaring_connector::redact_secrets;
 use deltaring_connectors::mongodb::worker::serve_mongo_sidecar_loop;
-use deltaring_mongo_sidecar::config::load_config_from_env;
+use deltaring_mongo_sidecar::config::{env_secret_values, load_config_from_env};
 use deltaring_mongo_sidecar::doctor_mode::{run_doctor, MongoDoctorReport};
 use deltaring_mongo_sidecar::driver_backend::OfficialMongoBackend;
 
@@ -28,8 +28,8 @@ fn main() -> ExitCode {
         let report = match load_config_from_env() {
             Ok(cfg) => run_doctor(cfg),
             Err(e) => {
-                let secret = env::var("DELTARING_MONGO_PASSWORD").ok();
-                let refs: Vec<&str> = secret.as_deref().into_iter().collect();
+                let secrets = env_secret_values();
+                let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
                 MongoDoctorReport::failure(e, &refs)
             }
         };
@@ -44,12 +44,14 @@ fn main() -> ExitCode {
     let cfg = match load_config_from_env() {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("deltaring-mongo-sidecar config error: {e}");
+            let secrets = env_secret_values();
+            let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+            eprintln!("deltaring-mongo-sidecar config error: {}", redact_secrets(&e, &refs));
             return ExitCode::from(2);
         }
     };
-    let secret = cfg.password.clone();
-    let secret_refs: Vec<&str> = secret.as_deref().into_iter().collect();
+    let secrets = cfg.secret_values();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
     let mut backend = match OfficialMongoBackend::connect(cfg) {
         Ok(b) => b,

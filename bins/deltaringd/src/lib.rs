@@ -7,6 +7,7 @@
 
 mod callout_host;
 mod pk_derive;
+mod privacy_host;
 pub mod signals;
 pub mod transform_host;
 mod transform_m2;

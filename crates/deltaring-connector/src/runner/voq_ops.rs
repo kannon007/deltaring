@@ -86,12 +86,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             };
             let entry = self.tables.get_mut(source_table).expect("registered table");
             let cfg = SyncRunnerConfig {
-                pipeline_id: self.pipeline_id,
-                table_ord: entry.table_ord,
-                read_mode: ReadMode::CdcOnly,
-                write_mode: entry.write_mode.clone(),
-                drop_policy: self.drop_policy,
-                ..Default::default()
+                pipeline_id: self.pipeline_id, table_ord: entry.table_ord, read_mode: ReadMode::CdcOnly,
+                write_mode: entry.write_mode.clone(), drop_policy: self.drop_policy,
+                require_exact_once: self.require_exact_once, ..Default::default()
             };
             let (new_sink_spec, _) =
                 align_sink_table_schema(entry.source_caps, &eff_spec, &mut *entry.sink, &cfg)?;
@@ -288,12 +285,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             return Ok(Vec::new());
         };
         let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id,
-            table_ord: entry.table_ord,
-            read_mode: ReadMode::CdcOnly,
-            write_mode: entry.write_mode.clone(),
-            drop_policy: self.drop_policy,
-            ..Default::default()
+            pipeline_id: self.pipeline_id, table_ord: entry.table_ord, read_mode: ReadMode::CdcOnly,
+            write_mode: entry.write_mode.clone(), drop_policy: self.drop_policy,
+            require_exact_once: self.require_exact_once, ..Default::default()
         };
         let prev_prog = self.ckpt.state.table_progress.get(&entry.sink.table_id().canonical_key());
         let prog = build_progress(prev_prog, &last_cur);

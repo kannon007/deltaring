@@ -17,8 +17,9 @@ use deltaring_connector::runner::{
 use deltaring_connector::{
     commit_changelog_epoch_with_hooks, json_payloads_to_replay_batch, read_dlq_records,
     ChangelogBatch, DlqRecordRow, DlqReplayIndex, JobConnectorHost, JobSpec,
-    PersistedSyncCheckpoint, ReadMode, SyncCheckpointStore, SyncFaultHook, SyncIronLedger,
-    SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress, WriteMode,
+    PersistedSyncCheckpoint, ReadMode, SinkCapabilities, SyncCheckpointStore, SyncFaultHook,
+    SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId, TableSpec, TableSyncProgress,
+    TransactionalTableSink, WriteMode,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
@@ -40,10 +41,18 @@ struct DlqReplayReport {
     iron_ledger: SyncIronLedger,
 }
 
-pub(crate) fn safe_dlq_replay_write_mode(configured: &WriteMode, pk_columns: &[String]) -> WriteMode {
+pub(crate) fn safe_dlq_replay_write_mode(
+    configured: &WriteMode,
+    pk_columns: &[String],
+    sink_caps: SinkCapabilities,
+) -> WriteMode {
     match configured {
         WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) => {
-            if pk_columns.is_empty() { WriteMode::Append } else { WriteMode::Upsert }
+            if !pk_columns.is_empty() && sink_caps.supports_upsert {
+                WriteMode::Upsert
+            } else {
+                WriteMode::Append
+            }
         }
         other => other.clone(),
     }
@@ -242,7 +251,8 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        let eff_write_mode = safe_dlq_replay_write_mode(&write_mode, &sink_spec.pk_columns);
+        let sink_caps = TransactionalTableSink::capabilities(&*sink);
+        let eff_write_mode = safe_dlq_replay_write_mode(&write_mode, &sink_spec.pk_columns, sink_caps);
 
         let rb = match json_payloads_to_replay_batch(&payloads, &sink_spec.schema) {
             Ok(b) => b,
@@ -379,13 +389,41 @@ mod tests {
 
     #[test]
     fn safe_dlq_replay_write_mode_remaps_destructive_overwrite_modes() {
+        use deltaring_connector::CommitGuarantee;
         let pks = vec!["id".to_string()];
-        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &pks), WriteMode::Upsert);
-        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &pks), WriteMode::Upsert);
-        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &[]), WriteMode::Append);
-        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &[]), WriteMode::Append);
-        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::Upsert, &pks), WriteMode::Upsert);
-        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::Append, &[]), WriteMode::Append);
+        let caps = |supports_upsert| SinkCapabilities {
+            commit_guarantee: CommitGuarantee::IdempotentReplay,
+            accepts_ordered_op_stream: false,
+            supports_upsert,
+            supports_delete_by_key: supports_upsert,
+            supports_exact_keyless_delete: false,
+            supports_partial_column_update: false,
+            supports_partition_overwrite: false,
+            supports_online_ddl: true,
+            case_sensitive_identifiers: true,
+        };
+        let caps_upsert = caps(true);
+        let caps_append_only = caps(false);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &pks, caps_upsert), WriteMode::Upsert);
+        assert_eq!(
+            safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &pks, caps_upsert),
+            WriteMode::Upsert
+        );
+        assert_eq!(
+            safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &pks, caps_append_only),
+            WriteMode::Append
+        );
+        assert_eq!(
+            safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &pks, caps_append_only),
+            WriteMode::Append
+        );
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::OverwriteTable, &[], caps_upsert), WriteMode::Append);
+        assert_eq!(
+            safe_dlq_replay_write_mode(&WriteMode::OverwritePartition("2026-01".into()), &[], caps_upsert),
+            WriteMode::Append
+        );
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::Upsert, &pks, caps_upsert), WriteMode::Upsert);
+        assert_eq!(safe_dlq_replay_write_mode(&WriteMode::Append, &[], caps_append_only), WriteMode::Append);
     }
 
     #[test]

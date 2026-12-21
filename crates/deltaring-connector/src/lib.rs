@@ -67,9 +67,10 @@ pub use model::{
 };
 pub use job::{
     build_ureq_agent, columns_to_arrow_schema, diff_job_specs, expand_env_in_value,
-    parse_canonical_table_key, parse_column_data_type, parse_job_json_expanded,
-    parse_job_yaml_expanded, parse_job_yaml_unexpanded, parse_yaml_or_json,
-    query_available_disk_bytes, redact_secrets, render_prometheus_metrics, ring_crypto_provider,
+    extract_uri_password, parse_canonical_table_key, parse_column_data_type,
+    parse_job_json_expanded, parse_job_yaml_expanded, parse_job_yaml_unexpanded,
+    parse_yaml_or_json, percent_decode_uri_component, query_available_disk_bytes, redact_secrets,
+    redact_uri_userinfo, render_prometheus_metrics, ring_crypto_provider,
     run_local_doctor_checks, validate_kafka_sink, validate_kafka_source, validate_stream_format,
     write_status_atomic, BigQueryAuthMode, BigQueryLoadFormat, BigQuerySinkConfig,
     BigQuerySourceConfig, BigQueryWriteStrategy, CalloutDegradePolicySpec, CalloutOutputTypeSpec,

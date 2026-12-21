@@ -151,6 +151,7 @@ pub(crate) fn run_streaming_job(
     };
     let mut driver = MultiTableVoqDriver::new(pipeline_id, source_caps, voq_cfg, Arc::clone(&fjall), ckpt_store)?
         .with_drop_policy(spec.sink.drop_policy())
+        .with_require_exact_once(spec.sink.require_exact_once())
         .with_bubble_transient_disconnects(true)
         .with_table_parallelism(spec.limits.resolved_table_parallelism())
         .with_max_backfill_spill_bytes(spec.limits.resolved_max_backfill_spill_bytes());

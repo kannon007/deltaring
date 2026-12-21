@@ -1357,7 +1357,11 @@ fn r9_p1_3_background_backfill_open_or_pin_failure_does_not_wedge_voq_or_global_
                         Ok(None)
                     }
                     _ => {
-                        if self.new_rows.lock().unwrap().contains_key(&50) || self.step > 120 {
+                        let finished = self.new_rows.lock().unwrap().contains_key(&50)
+                            && self.yaml_path.parent().and_then(|d| fs::read_to_string(d.join("status.json")).ok())
+                                .and_then(|raw| serde_json::from_str::<JobStatus>(&raw).ok())
+                                .is_some_and(|st| st.backfilling_tables.is_empty() && st.active_tables.contains(&"public.t_new".to_string()));
+                        if finished || self.step > 400 {
                             self.signals.request_shutdown();
                         }
                         Ok(None)
@@ -1563,7 +1567,12 @@ fn r9_p1_3_background_backfill_open_or_pin_failure_does_not_wedge_voq_or_global_
                         Ok(None)
                     }
                     _ => {
-                        if self.q_rows.lock().unwrap().contains_key(&77) || self.step > 120 {
+                        let finished = self.q_rows.lock().unwrap().contains_key(&77)
+                            && fs::read_to_string(self.dir.join("status.json"))
+                                .ok()
+                                .and_then(|raw| serde_json::from_str::<JobStatus>(&raw).ok())
+                                .is_some_and(|st| st.backfilling_tables.is_empty() && st.quarantined_tables.is_empty());
+                        if finished || self.step > 400 {
                             self.signals.request_shutdown();
                         }
                         Ok(None)

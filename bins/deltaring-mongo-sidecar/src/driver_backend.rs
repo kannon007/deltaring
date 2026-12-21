@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use bson::{doc, Document};
-use deltaring_connector::{redact_secrets, ConnectorError, OpaqueCursor, TableId};
+use deltaring_connector::{ConnectorError, OpaqueCursor, TableId};
 use deltaring_connectors::mongodb::backend::{MongoChangeRecord, MongoCollectionBackend};
 use deltaring_connectors::mongodb::bulk_write::MongoBulkOp;
 use deltaring_connectors::mongodb::doc_normalizer::MongoSchemaMode;
@@ -56,18 +56,12 @@ impl OfficialMongoBackend {
             .build()
             .map_err(|e| ConnectorError::Transport(format!("failed to create sidecar Tokio runtime: {e}")))?;
 
-        let secret_owned = cfg.password.clone();
-        let scrub = |msg: String| -> String {
-            let refs: Vec<&str> = secret_owned.as_deref().into_iter().collect();
-            redact_secrets(&msg, &refs)
-        };
-
         let (opts, pem_guard) = rt.block_on(build_client_options(&cfg))?;
         let client = {
             let _enter = rt.enter();
             Client::with_options(opts)
         }
-        .map_err(|e| ConnectorError::Transport(scrub(format!("MongoDB client init failed: {e}"))))?;
+        .map_err(|e| ConnectorError::Transport(cfg.scrub_text(&format!("MongoDB client init failed: {e}"))))?;
 
         let hello_timeout = cfg.io_timeout.max(cfg.connect_timeout);
         let hello = rt
@@ -78,7 +72,7 @@ impl OfficialMongoBackend {
                 .await
             })
             .map_err(|_| ConnectorError::Transport("MongoDB hello handshake timed out".into()))?
-            .map_err(|e| ConnectorError::Transport(scrub(format!("MongoDB connect/auth failed: {e}"))))?;
+            .map_err(|e| ConnectorError::Transport(cfg.scrub_text(&format!("MongoDB connect/auth failed: {e}"))))?;
 
         let replica_set_name = hello.get_str("setName").ok().map(str::to_string);
         let is_writable_primary = hello
@@ -113,8 +107,7 @@ impl OfficialMongoBackend {
     pub fn is_writable_primary(&self) -> bool { self.is_writable_primary }
 
     fn scrub_err(&self, context: &str, err: impl std::fmt::Display) -> ConnectorError {
-        let refs: Vec<&str> = self.cfg.password.as_deref().into_iter().collect();
-        ConnectorError::Transport(redact_secrets(&format!("{context}: {err}"), &refs))
+        ConnectorError::Transport(self.cfg.scrub_text(&format!("{context}: {err}")))
     }
 
     fn change_stream_timeout(&self) -> Duration {
@@ -238,10 +231,7 @@ impl MongoCollectionBackend for OfficialMongoBackend {
 
     fn sample_docs(&mut self, coll: &TableId, limit: usize) -> Result<Vec<String>, ConnectorError> {
         let opts = FindOptions::builder().limit(limit.max(1) as i64).build();
-        let docs = run_find_docs(
-            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
-            coll, doc! {}, opts,
-        )?;
+        let docs = run_find_docs(&self.rt, &self.client, &self.cfg, coll, doc! {}, opts)?;
         docs.into_iter().map(doc_to_canonical_extjson_string).collect()
     }
 
@@ -251,10 +241,7 @@ impl MongoCollectionBackend for OfficialMongoBackend {
         after_id: Option<&str>,
         target_rows: usize,
     ) -> Result<(Option<String>, bool), ConnectorError> {
-        find_next_id_bound(
-            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
-            coll, after_id, target_rows,
-        )
+        find_next_id_bound(&self.rt, &self.client, &self.cfg, coll, after_id, target_rows)
     }
 
     fn scan_id_range(
@@ -263,10 +250,7 @@ impl MongoCollectionBackend for OfficialMongoBackend {
         lower_excl: Option<&str>,
         upper_incl: Option<&str>,
     ) -> Result<Vec<String>, ConnectorError> {
-        scan_collection_id_range(
-            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
-            coll, lower_excl, upper_incl,
-        )
+        scan_collection_id_range(&self.rt, &self.client, &self.cfg, coll, lower_excl, upper_incl)
     }
 
     fn latest_resume_token(&mut self) -> Result<u64, ConnectorError> { Ok(self.cs_event_seq) }
@@ -360,10 +344,7 @@ impl MongoCollectionBackend for OfficialMongoBackend {
     }
 
     fn execute_bulk_write(&mut self, coll: &TableId, ops: &[MongoBulkOp]) -> Result<u64, ConnectorError> {
-        execute_ordered_bulk_write(
-            &self.rt, &self.client, self.cfg.password.as_deref(), self.cfg.io_timeout,
-            self.max_bson_object_size, coll, ops,
-        )
+        execute_ordered_bulk_write(&self.rt, &self.client, &self.cfg, self.max_bson_object_size, coll, ops)
     }
 
     fn is_epoch_committed(&mut self, db: &str, label: &str) -> Result<bool, ConnectorError> {

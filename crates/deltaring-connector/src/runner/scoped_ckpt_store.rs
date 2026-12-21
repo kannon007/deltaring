@@ -106,6 +106,11 @@ impl<C: SyncCheckpointStore> SyncCheckpointStore for TableScopedMutexCheckpointS
         if let Some(prog) = ckpt.state.table_progress.get(&self.tbl_key) {
             merged.state.table_progress.insert(self.tbl_key.clone(), prog.clone());
         }
+        if ckpt.state.overwrite_first_split_tables.contains(&self.tbl_key) {
+            merged.state.overwrite_first_split_tables.insert(self.tbl_key.clone());
+        } else {
+            merged.state.overwrite_first_split_tables.remove(&self.tbl_key);
+        }
         match ckpt.state.inflight_epoch_fences.get(&self.tbl_key) {
             Some(f) => {
                 merged.state.inflight_epoch_fences.insert(self.tbl_key.clone(), f.clone());

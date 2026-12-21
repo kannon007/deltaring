@@ -18,6 +18,7 @@ use crate::bridges::sidecar_transport::{
 };
 use crate::bridges::DEFAULT_MAX_SIDECAR_FRAME_BYTES;
 use crate::job::endpoints::{de_u16_or_str, DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
+use crate::job::env_expand::extract_uri_password;
 use crate::job::tls_config::{validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 use crate::schema_planner::DropColumnPolicy;
@@ -82,7 +83,7 @@ impl SidecarLimitsConfig {
 }
 
 /// Oracle Database Source config (`kind: oracle`, isolated via ADBC/CDC sidecar).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OracleSourceConfig {
     pub uri: String,
@@ -103,7 +104,7 @@ pub struct OracleSourceConfig {
 }
 
 /// Oracle Database Sink config (`kind: oracle`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OracleSinkConfig {
     pub uri: String,
@@ -126,7 +127,7 @@ pub struct OracleSinkConfig {
 }
 
 /// SQL Server Source config (`kind: mssql`, isolated via ADBC/CDC sidecar).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MssqlSourceConfig {
     pub uri: String,
@@ -148,7 +149,7 @@ pub struct MssqlSourceConfig {
 }
 
 /// SQL Server Sink config (`kind: mssql`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MssqlSinkConfig {
     pub uri: String,
@@ -176,7 +177,7 @@ pub struct MssqlSinkConfig {
 pub enum MongoSchemaModeSpec { #[default] ControlledFlatten, RawDocument }
 
 /// MongoDB Source config (`kind: mongodb`, runs via standalone `deltaring-mongo-sidecar`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MongoSourceConfig {
     pub host: String,
@@ -197,7 +198,7 @@ pub struct MongoSourceConfig {
 }
 
 /// MongoDB Sink config (`kind: mongodb`, runs via standalone `deltaring-mongo-sidecar`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MongoSinkConfig {
     pub host: String,
@@ -301,18 +302,22 @@ fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
     if let Some(ref s) = opt { if !s.as_str().is_empty() { out.push(s.as_str()); } }
 }
 
+fn push_uri_pw<'a>(uri: &'a str, out: &mut Vec<&'a str>) {
+    if let Some(pw) = extract_uri_password(uri) { out.push(pw); }
+}
+
 pub(crate) fn push_m3_secrets<'a>(src: &'a SourceConfig, sink: &'a SinkConfig, out: &mut Vec<&'a str>) {
     match src {
-        SourceConfig::Oracle(c) => push_opt(&c.password, out),
-        SourceConfig::Mssql(c) => push_opt(&c.password, out),
-        SourceConfig::Mongodb(c) => push_opt(&c.password, out),
+        SourceConfig::Oracle(c) => { push_opt(&c.password, out); push_uri_pw(&c.uri, out); }
+        SourceConfig::Mssql(c) => { push_opt(&c.password, out); push_uri_pw(&c.uri, out); }
+        SourceConfig::Mongodb(c) => { push_opt(&c.password, out); push_uri_pw(&c.host, out); }
         SourceConfig::Sidecar(c) => for v in c.env.values() { if !v.as_str().is_empty() { out.push(v.as_str()); } },
         _ => {}
     }
     match sink {
-        SinkConfig::Oracle(c) => push_opt(&c.password, out),
-        SinkConfig::Mssql(c) => push_opt(&c.password, out),
-        SinkConfig::Mongodb(c) => push_opt(&c.password, out),
+        SinkConfig::Oracle(c) => { push_opt(&c.password, out); push_uri_pw(&c.uri, out); }
+        SinkConfig::Mssql(c) => { push_opt(&c.password, out); push_uri_pw(&c.uri, out); }
+        SinkConfig::Mongodb(c) => { push_opt(&c.password, out); push_uri_pw(&c.host, out); }
         SinkConfig::Sidecar(c) => for v in c.env.values() { if !v.as_str().is_empty() { out.push(v.as_str()); } },
         _ => {}
     }

@@ -12,8 +12,9 @@ use crate::model::{
 };
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::pipeline_runner::{commit_changelog_epoch_with_hooks, SyncRunnerConfig};
-use crate::runner::snapshot_runner::effective_split_write_mode;
+use crate::runner::snapshot_commit::effective_split_write_mode;
 use crate::runner::voq_driver::MultiTableVoqDriver;
+use crate::sink_api::TransactionalTableSink;
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     /// Places a newly added or recovered table into `TableVoqState::Backfilling` and durably
@@ -23,12 +24,28 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         source_table: &TableId,
         low_fence: OpaqueCursor,
     ) -> Result<(), ConnectorError> {
+        self.begin_table_backfill_with_recovery(source_table, low_fence, false)
+    }
+
+    /// Places a newly added or `--online`-recovered table into `TableVoqState::Backfilling`,
+    /// durably persisting `overwrite_first_split_tables` when `is_recovery && write_mode == Append`.
+    pub(crate) fn begin_table_backfill_with_recovery(
+        &mut self,
+        source_table: &TableId,
+        low_fence: OpaqueCursor,
+        is_recovery: bool,
+    ) -> Result<(), ConnectorError> {
         if self.voq.table_state(source_table).is_none() {
             return Err(ConnectorError::InvalidInput(format!("unregistered table '{source_table}'")));
         }
         let mut staged = self.ckpt.clone();
         if let Some(entry) = self.tables.get(source_table) {
             let tbl_key = entry.sink.table_id().canonical_key();
+            if is_recovery && entry.write_mode == WriteMode::Append {
+                staged.state.overwrite_first_split_tables.insert(tbl_key.clone());
+            } else {
+                staged.state.overwrite_first_split_tables.remove(&tbl_key);
+            }
             staged.state.table_progress.insert(
                 tbl_key,
                 TableSyncProgress {
@@ -81,22 +98,20 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             .get(&tbl_key)
             .and_then(|p| p.split_cursor.as_ref())
             .is_none();
-        let effective_cfg_mode = if is_recovery && entry.write_mode == WriteMode::Append {
-            WriteMode::OverwriteTable
-        } else {
-            entry.write_mode.clone()
-        };
+        let overwrite_first = is_recovery || self.ckpt.state.overwrite_first_split_tables.contains(&tbl_key);
         let cbs: Vec<ChangelogBatch> = batches.into_iter().map(ChangelogBatch::from_deltaring).collect();
         let cfg = SyncRunnerConfig {
             pipeline_id: self.pipeline_id,
             table_ord: entry.table_ord,
             read_mode: ReadMode::SnapshotThenCdc,
-            write_mode: effective_cfg_mode,
+            write_mode: entry.write_mode.clone(),
             drop_policy: self.drop_policy,
+            require_exact_once: self.require_exact_once,
             low_fence: Some(low_fence.clone()),
             ..Default::default()
         };
-        let eff_mode = effective_split_write_mode(first_split, &cfg, &entry.sink_spec);
+        let sink_caps = TransactionalTableSink::capabilities(&*entry.sink);
+        let eff_mode = effective_split_write_mode(first_split, overwrite_first, &cfg, &entry.sink_spec, sink_caps);
         let prog = TableSyncProgress {
             phase: SyncPhase::EnumeratingSplits,
             split_cursor: Some(next_cursor),
@@ -144,6 +159,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 .get(&tbl_key)
                 .and_then(|p| p.split_cursor.as_ref())
                 .is_none();
+            let overwrite_first = is_recovery || self.ckpt.state.overwrite_first_split_tables.contains(&tbl_key);
             let has_overlap = high_fence.as_ref().is_some_and(|hf| hf != &low_fence);
             final_prog_opt = Some((
                 tbl_key,
@@ -156,7 +172,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 },
             ));
             if no_splits {
-                if is_recovery && entry.write_mode == WriteMode::Append {
+                if overwrite_first && entry.write_mode == WriteMode::Append {
                     empty_overwrite_mode = Some(WriteMode::OverwriteTable);
                 } else if matches!(entry.write_mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
                     empty_overwrite_mode = Some(entry.write_mode.clone());
@@ -171,6 +187,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 read_mode: ReadMode::SnapshotThenCdc,
                 write_mode: ov_mode.clone(),
                 drop_policy: self.drop_policy,
+                require_exact_once: self.require_exact_once,
                 low_fence: Some(low_fence),
                 ..Default::default()
             };
@@ -184,6 +201,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         let replayed = self.voq.finish_table_backfill(source_table)?;
         if let Some((tbl_key, final_prog)) = final_prog_opt {
+            self.ckpt.state.overwrite_first_split_tables.remove(&tbl_key);
             self.ckpt.state.table_progress.insert(tbl_key, final_prog);
             self.ckpt_store.save(&self.ckpt)?;
         }

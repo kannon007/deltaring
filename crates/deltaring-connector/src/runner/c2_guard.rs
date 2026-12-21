@@ -320,12 +320,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         };
         let entry = self.tables.get_mut(&tid).expect("registered table");
         let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id,
-            table_ord: entry.table_ord,
-            read_mode: ReadMode::CdcOnly,
-            write_mode: entry.write_mode.clone(),
-            drop_policy: self.drop_policy,
-            ..Default::default()
+            pipeline_id: self.pipeline_id, table_ord: entry.table_ord, read_mode: ReadMode::CdcOnly,
+            write_mode: entry.write_mode.clone(), drop_policy: self.drop_policy,
+            require_exact_once: self.require_exact_once, ..Default::default()
         };
         let eff_caps = source_caps.unwrap_or(entry.source_caps);
         let (new_sink_spec, _) =

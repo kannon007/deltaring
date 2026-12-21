@@ -190,6 +190,7 @@ where
         staged.rotated_dlq_rows = staged.rotated_dlq_rows.saturating_add(rotated_dlq);
         apply_epoch_checksums(&mut staged.table_numeric_checksums, &mut prep);
         staged.state.table_progress.insert(progress_key, final_prog);
+        staged.state.overwrite_first_split_tables.remove(&prep.tbl_key);
         staged.state.pending_sink_tokens.push(PendingSinkCommit {
             table: sink.table_id().clone(), epoch_id: prep.epoch_id,
             txn_label: prep.active_label.clone(), token_bytes: prep.token.0.clone(),
@@ -264,6 +265,7 @@ where
         committed.rotated_dlq_rows = committed.rotated_dlq_rows.saturating_add(rotated_dlq);
         apply_epoch_checksums(&mut committed.table_numeric_checksums, &mut prep);
         committed.state.table_progress.insert(progress_key, final_prog);
+        committed.state.overwrite_first_split_tables.remove(&prep.tbl_key);
         if let Err(save2_err) = ckpt_store.save(&committed) {
             ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
             return Err(abort_staged_state(save2_err, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));

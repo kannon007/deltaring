@@ -58,8 +58,8 @@ impl MongoDoctorReport {
 
 /// Runs a live MongoDB connectivity + replica-set preflight using the official driver.
 pub fn run_doctor(cfg: SidecarMongoConfig) -> MongoDoctorReport {
-    let secret = cfg.password.clone();
-    let secret_refs: Vec<&str> = secret.as_deref().into_iter().collect();
+    let secrets = cfg.secret_values();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     match OfficialMongoBackend::connect(cfg) {
         Ok(backend) => MongoDoctorReport {
             ok: true,

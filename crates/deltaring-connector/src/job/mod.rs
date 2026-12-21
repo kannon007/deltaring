@@ -11,6 +11,7 @@ pub mod endpoints;
 mod endpoints_common;
 pub mod endpoints_m2;
 pub mod endpoints_m3;
+mod endpoints_m3_debug;
 pub mod endpoints_m4;
 pub mod endpoints_m4_nats;
 pub mod endpoints_m4_redis;
@@ -70,8 +71,8 @@ pub use endpoints_m5_http::{
 };
 pub use endpoints_m5_sf::{SnowflakeLoadMode, SnowflakeSinkConfig, SnowflakeSourceConfig};
 pub use env_expand::{
-    expand_env_in_value, parse_job_json_expanded, parse_job_yaml_expanded,
-    parse_job_yaml_unexpanded, redact_secrets,
+    expand_env_in_value, extract_uri_password, parse_job_json_expanded, parse_job_yaml_expanded,
+    parse_job_yaml_unexpanded, percent_decode_uri_component, redact_secrets, redact_uri_userinfo,
 };
 pub use http_agent::{build_ureq_agent, ring_crypto_provider};
 pub use kafka_spec::{

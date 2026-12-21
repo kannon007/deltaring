@@ -11,3 +11,4 @@ pub mod doctor_mode;
 pub mod driver_backend;
 mod driver_ops;
 pub mod extjson;
+mod tls_opts;

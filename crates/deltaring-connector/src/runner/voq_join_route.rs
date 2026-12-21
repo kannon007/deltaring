@@ -208,7 +208,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             let eff_spec = TableSpec::new(sink_id.clone(), out_spec.schema, out_spec.pk_columns);
             let cfg = SyncRunnerConfig {
                 pipeline_id: self.pipeline_id, table_ord: ord, read_mode: ReadMode::CdcOnly,
-                write_mode: write_mode.clone(), drop_policy: self.drop_policy, ..Default::default()
+                write_mode: write_mode.clone(), drop_policy: self.drop_policy,
+                require_exact_once: self.require_exact_once, ..Default::default()
             };
             align_sink_table_schema(self.source_caps, &eff_spec, &mut *sink, &cfg)?.0
         };
@@ -353,12 +354,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             slot.transform.publish_pending_w2_epoch()?;
         }
         let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id,
-            table_ord: slot.table_ord,
-            read_mode: ReadMode::CdcOnly,
-            write_mode: slot.write_mode.clone(),
-            drop_policy: self.drop_policy,
-            source_table_id: Some(source_table.clone()),
+            pipeline_id: self.pipeline_id, table_ord: slot.table_ord, read_mode: ReadMode::CdcOnly,
+            write_mode: slot.write_mode.clone(), drop_policy: self.drop_policy,
+            require_exact_once: self.require_exact_once, source_table_id: Some(source_table.clone()),
             ..Default::default()
         };
         let prev_prog = self.ckpt.state.table_progress.get(&source_table.canonical_key());

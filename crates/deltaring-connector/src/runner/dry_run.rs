@@ -115,9 +115,9 @@ pub fn sink_capabilities_for_config(cfg: &SinkConfig, has_pk: bool) -> SinkCapab
             accepts_ordered_op_stream: false,
             supports_upsert: has_pk,
             supports_delete_by_key: has_pk,
-            supports_exact_keyless_delete: !has_pk,
+            supports_exact_keyless_delete: false,
             supports_partial_column_update: false,
-            supports_partition_overwrite: true,
+            supports_partition_overwrite: false,
             supports_online_ddl: true,
             case_sensitive_identifiers: true,
         },
@@ -132,17 +132,24 @@ pub fn sink_capabilities_for_config(cfg: &SinkConfig, has_pk: bool) -> SinkCapab
             supports_online_ddl: true,
             case_sensitive_identifiers: false,
         },
-        SinkConfig::Kafka { .. } => SinkCapabilities {
-            commit_guarantee: CommitGuarantee::IdempotentReplay,
-            accepts_ordered_op_stream: true,
-            supports_upsert: true,
-            supports_delete_by_key: true,
-            supports_exact_keyless_delete: true,
-            supports_partial_column_update: false,
-            supports_partition_overwrite: false,
-            supports_online_ddl: true,
-            case_sensitive_identifiers: true,
-        },
+        SinkConfig::Kafka { format, .. } => {
+            let cdc = matches!(
+                format,
+                crate::job::StreamFormatConfig::CdcJson { .. }
+                    | crate::job::StreamFormatConfig::ArrowIpc { .. }
+            );
+            SinkCapabilities {
+                commit_guarantee: CommitGuarantee::IdempotentReplay,
+                accepts_ordered_op_stream: cdc,
+                supports_upsert: cdc,
+                supports_delete_by_key: cdc,
+                supports_exact_keyless_delete: cdc,
+                supports_partial_column_update: false,
+                supports_partition_overwrite: false,
+                supports_online_ddl: true,
+                case_sensitive_identifiers: true,
+            }
+        }
         SinkConfig::IcebergRest(_)
         | SinkConfig::Files(_)
         | SinkConfig::Clickhouse(_)
@@ -210,18 +217,19 @@ pub fn run_job_dry_run(
             Some(tr) => tr.output_table_spec(tspec)?,
             None => tspec.clone(),
         };
-        let sink_caps = sink_capabilities_for_config(&spec.sink, !eff_src.pk_columns.is_empty());
-        let sink_spec = if opts.inspect_sink {
+        let (sink_caps, sink_spec) = if opts.inspect_sink {
             let mut sk = host.open_table_sink(&spec.sink, &target_tbl, &eff_src.pk_columns, pipeline_id)?;
-            match sk.inspect_table(&target_tbl)? {
-                Some(live) if !sink_caps.case_sensitive_identifiers => {
-                    normalize_table_spec(&live, CasePolicy::Lowercase, false)?
-                }
+            let live_opt = sk.inspect_table(&target_tbl)?;
+            let caps = crate::sink_api::SinkSchemaAdmin::capabilities(&*sk);
+            let s = match live_opt {
+                Some(live) if !caps.case_sensitive_identifiers => normalize_table_spec(&live, CasePolicy::Lowercase, false)?,
                 Some(live) => live,
-                None => derive_offline_sink_spec(&eff_src, &target_tbl, sink_caps.case_sensitive_identifiers)?,
-            }
+                None => derive_offline_sink_spec(&eff_src, &target_tbl, caps.case_sensitive_identifiers)?,
+            };
+            (caps, s)
         } else {
-            derive_offline_sink_spec(&eff_src, &target_tbl, sink_caps.case_sensitive_identifiers)?
+            let caps = sink_capabilities_for_config(&spec.sink, !eff_src.pk_columns.is_empty());
+            (caps, derive_offline_sink_spec(&eff_src, &target_tbl, caps.case_sensitive_identifiers)?)
         };
 
         let mut sampled_qbs = Vec::new();

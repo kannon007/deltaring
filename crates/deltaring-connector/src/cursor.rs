@@ -2,7 +2,7 @@
 //! (`deltaring-connector::cursor`).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -216,4 +216,8 @@ pub struct ConnectorCheckpointState {
     /// routed 2-table joins so sibling legs cannot steal or clear a crashed leg's fence).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inflight_fence_owners: BTreeMap<String, TableId>,
+    /// Sink table keys whose split 0 MUST execute `WriteMode::OverwriteTable` even under
+    /// `WriteMode::Append` (persisted by offline/`--online` `recover-table`, cleared once split 0 commits).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub overwrite_first_split_tables: BTreeSet<String>,
 }

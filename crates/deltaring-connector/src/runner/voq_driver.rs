@@ -59,6 +59,7 @@ pub struct MultiTableVoqDriver<C: SyncCheckpointStore> {
     pub(crate) pipeline_id: u32,
     pub(crate) source_caps: SourceCapabilities,
     pub(crate) drop_policy: DropColumnPolicy,
+    pub(crate) require_exact_once: bool,
     pub(crate) voq: VoqCoordinator,
     pub(crate) ckpt: PersistedSyncCheckpoint,
     pub(crate) ckpt_store: C,
@@ -98,6 +99,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             pipeline_id,
             source_caps,
             drop_policy: DropColumnPolicy::KeepNullable,
+            require_exact_once: false,
             voq,
             ckpt,
             ckpt_store,
@@ -137,6 +139,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     }
 
     pub fn with_drop_policy(mut self, policy: DropColumnPolicy) -> Self { self.drop_policy = policy; self }
+    pub fn with_require_exact_once(mut self, enabled: bool) -> Self { self.require_exact_once = enabled; self }
     pub fn set_initial_safe_cursor(&mut self, cursor: Option<OpaqueCursor>) { self.voq.set_initial_safe_cursor(cursor); }
     pub fn allocate_table_ordinal(&mut self, sink_table: &TableId) -> u32 { self.ckpt.allocate_table_ordinal(&sink_table.canonical_key()) }
 
@@ -220,12 +223,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             source_spec.clone()
         };
         let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id,
-            table_ord: ord,
-            read_mode: ReadMode::CdcOnly,
-            write_mode: write_mode.clone(),
-            drop_policy: self.drop_policy,
-            ..Default::default()
+            pipeline_id: self.pipeline_id, table_ord: ord, read_mode: ReadMode::CdcOnly,
+            write_mode: write_mode.clone(), drop_policy: self.drop_policy,
+            require_exact_once: self.require_exact_once, ..Default::default()
         };
         let (sink_spec, _) = align_sink_table_schema(source_caps, &effective_spec, &mut *sink, &cfg)?;
         self.voq.register_table(source_spec.id.clone(), saved_cur);

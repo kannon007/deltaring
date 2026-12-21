@@ -237,7 +237,7 @@ pub(crate) fn start_background_table_backfill(
             )?;
         }
         cdc.register_table_schema(tspec)?;
-        driver.begin_table_backfill(&tspec.id, low_fence.clone())
+        driver.begin_table_backfill_with_recovery(&tspec.id, low_fence.clone(), is_recovery)
     })();
     if let Err(e) = setup_res {
         if !is_recovery { let _ = driver.unregister_table(&tspec.id); }

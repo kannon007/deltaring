@@ -19,7 +19,9 @@ use crate::runner::checkpoint_gc::AsyncCheckpointReaper;
 pub use crate::runner::ring_stage_api::{
     combine_ring_and_sink_ledgers, BatchTransformStage, PreRingBatchEnricher, TransformedEpoch,
 };
-use crate::runner::ring_stage_api::{epoch_ledger_to_sync, split_pre_ring_dlq};
+use crate::runner::ring_stage_api::{
+    epoch_ledger_to_sync, has_non_injective_fail_closed_pk, split_pre_ring_dlq,
+};
 use crate::runner::ring_stage_meta::{
     filter_pre_ring_row_kinds, has_mixed_row_kinds, validate_partial_mask_batches,
     EpochOutputCollector, StepMetaContext,
@@ -259,14 +261,11 @@ impl BatchTransformStage for RingTransformStage {
             Some(probe) => probe(&source_spec.schema)?,
             None => Arc::clone(&source_spec.schema),
         };
-        let candidate = self.output_pk_override.as_deref().unwrap_or(&source_spec.pk_columns);
-        let pk_columns = if !candidate.is_empty()
-            && candidate.iter().all(|pk| out_schema.column_with_name(pk).is_some())
-        {
-            candidate.to_vec()
-        } else {
-            Vec::new()
-        };
+        let cand = self.output_pk_override.as_deref().unwrap_or(&source_spec.pk_columns);
+        let pk_columns = if !cand.is_empty()
+            && !has_non_injective_fail_closed_pk(cand, out_schema.as_ref(), self.fail_closed_mask_cols.as_ref())
+            && cand.iter().all(|pk| out_schema.column_with_name(pk).is_some())
+        { cand.to_vec() } else { Vec::new() };
         Ok(TableSpec::new(source_spec.id.clone(), out_schema, pk_columns))
     }
 

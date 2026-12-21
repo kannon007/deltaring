@@ -9,11 +9,40 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use deltaring_connector::TableSpec;
+use deltaring_connector::{CalloutTransformConfig, TableSpec, WasmTransformConfig};
 use deltaring_plan::{
-    CausalAsOfJoinConfig, DlqSafeExpr, EventTimeWindowConfig, OperatorNode, PipelineTopology,
-    StreamJoinConfig, StreamJoinType, VectorProjectFilterConfig,
+    CausalAsOfJoinConfig, DlqSafeExpr, EventTimeWindowConfig, MaskRuleKind, OperatorNode,
+    PipelineTopology, PkDeduplicateUpsertConfig, PrivacyMaskConfig, ScdType2Config,
+    StreamJoinConfig, StreamJoinType, StringViewJsonExtractConfig, VectorProjectFilterConfig,
 };
+use deltaring_wasm::WasmSandboxConfig;
+
+/// Returns `true` only for deterministic, collision-resistant [`MaskRuleKind`]s that preserve
+/// primary-key uniqueness (`HmacToken`, `HmacInt64`, and `Email { hash_local: true }`).
+pub(crate) fn is_injective_mask_rule(kind: &MaskRuleKind) -> bool {
+    matches!(
+        kind,
+        MaskRuleKind::HmacToken { .. }
+            | MaskRuleKind::HmacInt64 { .. }
+            | MaskRuleKind::Email { hash_local: true, .. }
+    )
+}
+
+/// Strips the derived PK to `Vec::new()` if any PK column is masked by a non-injective rule in `privacy`.
+pub(crate) fn apply_privacy_pk_filter(
+    pk: Vec<String>,
+    privacy: Option<&PrivacyMaskConfig>,
+) -> Vec<String> {
+    let Some(cfg) = privacy else { return pk; };
+    let stripped = pk.iter().any(|c| {
+        cfg.rules
+            .iter()
+            .rev()
+            .find(|r| &r.column == c)
+            .is_some_and(|r| !is_injective_mask_rule(&r.kind))
+    });
+    if stripped { Vec::new() } else { pk }
+}
 
 fn map_col_through_post_nodes(nodes: &[OperatorNode], col: &str) -> Option<String> {
     let mut cur = col.to_string();
@@ -28,7 +57,42 @@ fn map_col_through_post_nodes(nodes: &[OperatorNode], col: &str) -> Option<Strin
                     cur = found.alias.clone();
                 }
             }
-            "min_volume_filter" | "privacy_mask" => {}
+            "min_volume_filter" => {}
+            "privacy_mask" => {
+                let cfg: PrivacyMaskConfig = serde_json::from_slice(&node.config_payload).ok()?;
+                if cfg
+                    .rules
+                    .iter()
+                    .rev()
+                    .find(|r| r.column == cur)
+                    .is_some_and(|r| !is_injective_mask_rule(&r.kind))
+                {
+                    return None;
+                }
+            }
+            "string_view_json_extract" | "json_extract" => {
+                let cfg: StringViewJsonExtractConfig = serde_json::from_slice(&node.config_payload).ok()?;
+                if (cfg.drop_source && cfg.source_column == cur)
+                    || cfg.fields.iter().any(|f| f.alias == cur)
+                {
+                    return None;
+                }
+            }
+            "wasm_sandbox" | "wasm_f64" => {
+                let cfg: WasmSandboxConfig = if node.config_payload.iter().all(u8::is_ascii_whitespace) {
+                    WasmSandboxConfig::default()
+                } else {
+                    serde_json::from_slice(&node.config_payload).ok()?
+                };
+                let overwritten = if !cfg.output_columns.is_empty() {
+                    cfg.output_columns.iter().any(|c| c.name == cur)
+                } else {
+                    cfg.output_column == cur
+                };
+                if overwritten {
+                    return None;
+                }
+            }
             _ => return None,
         }
     }
@@ -55,7 +119,7 @@ pub(crate) fn derive_join_output_pk(
     for (idx, node) in topo.nodes.iter().enumerate() {
         let post = &topo.nodes[idx + 1..];
         match node.operator_kind.as_str() {
-            "causal_asof_join" => {
+            "causal_asof_join" | "asof_join" => {
                 let Ok(cfg) = serde_json::from_slice::<CausalAsOfJoinConfig>(&node.config_payload) else {
                     return Vec::new();
                 };
@@ -70,7 +134,7 @@ pub(crate) fn derive_join_output_pk(
                     .collect();
                 return mapped.map(dedup_preserve_order).unwrap_or_default();
             }
-            "stream_join" => {
+            "stream_join" | "wide_stream_join" => {
                 let Ok(cfg) = serde_json::from_slice::<StreamJoinConfig>(&node.config_payload) else {
                     return Vec::new();
                 };
@@ -136,10 +200,12 @@ pub(crate) fn join_probe_left_binding(
 ) -> (u32, Option<SchemaRef>) {
     for node in &topo.nodes {
         let right_tid = match node.operator_kind.as_str() {
-            "stream_join" => serde_json::from_slice::<StreamJoinConfig>(&node.config_payload)
-                .ok()
-                .and_then(|c| c.right_table_id),
-            "causal_asof_join" => {
+            "stream_join" | "wide_stream_join" => {
+                serde_json::from_slice::<StreamJoinConfig>(&node.config_payload)
+                    .ok()
+                    .and_then(|c| c.right_table_id)
+            }
+            "causal_asof_join" | "asof_join" => {
                 serde_json::from_slice::<CausalAsOfJoinConfig>(&node.config_payload)
                     .ok()
                     .and_then(|c| c.right_table_id)
@@ -153,34 +219,102 @@ pub(crate) fn join_probe_left_binding(
     (1, None)
 }
 
-/// For single-table `event_time_window` (`TUMBLE`/`HOP`), derives PK override as
-/// `(group_keys + window_start)` mapped through post-projections (or `Some(Vec::new())` if
-/// any key or `window_start` is omitted). Returns `None` for non-window topologies.
-pub(crate) fn derive_single_table_output_pk(topo: &PipelineTopology) -> Option<Vec<String>> {
+/// Derives a sound output primary key for a single-table topology:
+/// - `event_time_window` / `event_time_window_agg`: `(key_columns + window_start)` mapped through post nodes.
+/// - `scd_type2` / `scd_type2_tracker`: `(key_columns + valid_from_column)` mapped through post nodes.
+/// - `pk_deduplicate_upsert` / `pk_dedup_upsert`: `key_columns` mapped through post nodes.
+/// - Other topologies: traces `source_pk` through every node via [`map_col_through_post_nodes`]
+///   (stripping PK on non-identity projections, non-injective privacy masks, json/wasm overwrites, or unknown ops).
+pub(crate) fn derive_single_table_output_pk(
+    topo: &PipelineTopology,
+    source_pk: &[String],
+) -> Option<Vec<String>> {
     for (idx, node) in topo.nodes.iter().enumerate() {
-        if node.operator_kind == "event_time_window" {
-            let Ok(cfg) = serde_json::from_slice::<EventTimeWindowConfig>(&node.config_payload) else {
-                return Some(Vec::new());
-            };
-            if cfg.key_columns.is_empty() {
-                return Some(Vec::new());
+        let post = &topo.nodes[idx + 1..];
+        match node.operator_kind.as_str() {
+            "event_time_window" | "event_time_window_agg" => {
+                let Ok(cfg) = serde_json::from_slice::<EventTimeWindowConfig>(&node.config_payload) else {
+                    return Some(Vec::new());
+                };
+                if cfg.key_columns.is_empty() {
+                    return Some(Vec::new());
+                }
+                let mut raw = cfg.key_columns;
+                if !raw.iter().any(|c| c == "window_start") {
+                    raw.push("window_start".into());
+                }
+                let mapped: Option<Vec<String>> =
+                    raw.iter().map(|c| map_col_through_post_nodes(post, c)).collect();
+                return Some(mapped.map(dedup_preserve_order).unwrap_or_default());
             }
-            let post = &topo.nodes[idx + 1..];
-            let mut raw = cfg.key_columns;
-            if !raw.iter().any(|c| c == "window_start") {
-                raw.push("window_start".into());
+            "scd_type2" | "scd_type2_tracker" => {
+                let Ok(cfg) = serde_json::from_slice::<ScdType2Config>(&node.config_payload) else {
+                    return Some(Vec::new());
+                };
+                if cfg.key_columns.is_empty() {
+                    return Some(Vec::new());
+                }
+                let mut raw = cfg.key_columns;
+                if !raw.iter().any(|c| c == &cfg.valid_from_column) {
+                    raw.push(cfg.valid_from_column);
+                }
+                let mapped: Option<Vec<String>> =
+                    raw.iter().map(|c| map_col_through_post_nodes(post, c)).collect();
+                return Some(mapped.map(dedup_preserve_order).unwrap_or_default());
             }
-            let mapped: Option<Vec<String>> = raw
-                .iter()
-                .map(|c| map_col_through_post_nodes(post, c))
-                .collect();
-            return Some(mapped.map(dedup_preserve_order).unwrap_or_default());
+            "pk_deduplicate_upsert" | "pk_dedup_upsert" => {
+                let Ok(cfg) = serde_json::from_slice::<PkDeduplicateUpsertConfig>(&node.config_payload) else {
+                    return Some(Vec::new());
+                };
+                if cfg.key_columns.is_empty() {
+                    return Some(Vec::new());
+                }
+                let mapped: Option<Vec<String>> =
+                    cfg.key_columns.iter().map(|c| map_col_through_post_nodes(post, c)).collect();
+                return Some(mapped.map(dedup_preserve_order).unwrap_or_default());
+            }
+            _ => {}
         }
     }
-    None
+    if source_pk.is_empty() {
+        return Some(Vec::new());
+    }
+    let mapped: Option<Vec<String>> =
+        source_pk.iter().map(|c| map_col_through_post_nodes(&topo.nodes, c)).collect();
+    Some(mapped.map(dedup_preserve_order).unwrap_or_default())
 }
 
-#[cfg(all(test, feature = "sql-compiler"))]
+/// Derives the complete single-table stage output PK across `callout -> topo -> standalone_wasm -> privacy`.
+pub(crate) fn derive_table_stage_output_pk(
+    source_pk: &[String],
+    callout: Option<&CalloutTransformConfig>,
+    topo: Option<&PipelineTopology>,
+    standalone_wasm: Option<&WasmTransformConfig>,
+    privacy: Option<&PrivacyMaskConfig>,
+) -> Vec<String> {
+    let pre_topo_pk: Vec<String> = match callout {
+        Some(co) if source_pk.iter().any(|pk| pk == &co.output_column) => Vec::new(),
+        _ => source_pk.to_vec(),
+    };
+    let mut pk = match topo {
+        Some(t) => derive_single_table_output_pk(t, &pre_topo_pk).unwrap_or_default(),
+        None => pre_topo_pk,
+    };
+    if let Some(w) = standalone_wasm {
+        let overwritten = if !w.output_columns.is_empty() {
+            pk.iter().any(|c| w.output_columns.iter().any(|oc| &oc.name == c))
+        } else {
+            pk.iter().any(|c| c == &w.output_column)
+        };
+        if overwritten {
+            pk.clear();
+        }
+    }
+    apply_privacy_pk_filter(pk, privacy)
+}
+
+#[cfg(test)]
+#[cfg(feature = "sql-compiler")]
 mod tests {
     use arrow_schema::{DataType, Field, Schema};
     use deltaring_connector::{parse_job_yaml_expanded, JobConnectorHost, TableId, TableSpec};
@@ -367,5 +501,52 @@ mod tests {
             st3.output_table_spec(&ticks).unwrap().pk_columns.is_empty(),
             "TUMBLE window omitting window_start MUST NOT reuse source pk [sym]"
         );
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use std::path::PathBuf;
+
+    use deltaring_connector::WasmV2ColumnConfig;
+
+    use super::*;
+
+    #[test]
+    fn r13_p0_4_standalone_wasm_v1_and_v2_pk_overwrite_strips_pk() {
+        let pk = vec!["id".to_string()];
+        let w_v1_hit = WasmTransformConfig {
+            path: PathBuf::from("udf.wasm"),
+            input_column: "price".into(),
+            output_column: "id".into(),
+            input_columns: Vec::new(),
+            output_columns: Vec::new(),
+            max_memory_mb: 16,
+            fuel_per_row: None,
+        };
+        assert!(derive_table_stage_output_pk(&pk, None, None, Some(&w_v1_hit), None).is_empty());
+
+        let w_v1_miss = WasmTransformConfig { output_column: "score".into(), ..w_v1_hit.clone() };
+        assert_eq!(derive_table_stage_output_pk(&pk, None, None, Some(&w_v1_miss), None), vec!["id"]);
+
+        let w_v2_hit = WasmTransformConfig {
+            output_columns: vec![
+                WasmV2ColumnConfig { name: "score".into(), data_type: "float64".into(), precision: None, scale: None },
+                WasmV2ColumnConfig { name: "id".into(), data_type: "int64".into(), precision: None, scale: None },
+            ],
+            ..w_v1_miss.clone()
+        };
+        assert!(derive_table_stage_output_pk(&pk, None, None, Some(&w_v2_hit), None).is_empty());
+
+        let w_v2_miss = WasmTransformConfig {
+            output_columns: vec![WasmV2ColumnConfig {
+                name: "score".into(),
+                data_type: "float64".into(),
+                precision: None,
+                scale: None,
+            }],
+            ..w_v1_hit
+        };
+        assert_eq!(derive_table_stage_output_pk(&pk, None, None, Some(&w_v2_miss), None), vec!["id"]);
     }
 }

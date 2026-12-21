@@ -26,10 +26,10 @@ use deltaring_wasm::{WasmHotSwapHandle, WasmRuntimeEngine, DEFAULT_BASE_FUEL};
 use crate::callout_host::{
     append_callout_output_field, build_callout_pre_enricher, CalloutCacheRegistry,
 };
+use crate::privacy_host::{build_privacy_cartridge_for_table, probe_privacy_schema};
 use crate::transform_m2::{
-    append_wasm_output_fields, build_privacy_cartridge_for_table, build_routed_join_stage,
-    build_standalone_wasm_cartridge, make_wasm_reload_fn, open_job_checkpoint_mirror_fs,
-    wrap_ring_checkpoint_fs,
+    append_wasm_output_fields, build_routed_join_stage, build_standalone_wasm_cartridge,
+    make_wasm_reload_fn, open_job_checkpoint_mirror_fs, wrap_ring_checkpoint_fs,
 };
 
 const STATELESS_OPERATOR_KINDS: &[&str] = &[
@@ -256,6 +256,7 @@ impl JobConnectorHost for DefaultJobHost {
         let mut wasm_engine: Option<Arc<WasmRuntimeEngine>> = None;
         let mut is_stateful = false;
         let mut fail_closed_mask_cols = None;
+        let mut privacy_probe = None;
         let mut privacy_read_cols: BTreeSet<String> = BTreeSet::new();
 
         if let Some(ref topo) = topo_opt {
@@ -278,10 +279,11 @@ impl JobConnectorHost for DefaultJobHost {
             }
         }
         if let Some(ref priv_cfg) = tx.privacy {
-            if let Some((cart, fc_handle, rule_cols)) = build_privacy_cartridge_for_table(priv_cfg, &table.id)? {
-                operators.push(cart);
-                fail_closed_mask_cols = Some(fc_handle);
-                privacy_read_cols.extend(rule_cols);
+            if let Some(built) = build_privacy_cartridge_for_table(priv_cfg, &table.id)? {
+                operators.push(built.cartridge);
+                fail_closed_mask_cols = Some(built.fail_closed_cols);
+                privacy_read_cols.extend(built.rule_cols);
+                privacy_probe = Some(built.config);
             }
         }
         if operators.is_empty() && pre_enricher.is_none() {
@@ -319,9 +321,8 @@ impl JobConnectorHost for DefaultJobHost {
         if let Some(wm) = tx.watermark.as_ref().filter(|_| is_primary) {
             stage = stage.with_watermark(wm.clone());
         }
-        if let Some(fc) = fail_closed_mask_cols {
-            stage = stage.with_fail_closed_mask_cols(fc);
-        }
+        let fc_probe = fail_closed_mask_cols.clone();
+        if let Some(fc) = fail_closed_mask_cols { stage = stage.with_fail_closed_mask_cols(fc); }
         if !is_stateful && topo_opt.is_none() && !standalone_wasm {
             stage = stage.with_partial_mask_passthrough(privacy_read_cols);
         }
@@ -329,33 +330,32 @@ impl JobConnectorHost for DefaultJobHost {
             if !handles.is_empty() {
                 let initial_gen = handles[0].generation();
                 let reload_fn = make_wasm_reload_fn(
-                    wcfg.path.clone(),
-                    (wcfg.max_memory_mb as usize).saturating_mul(1024 * 1024),
-                    DEFAULT_BASE_FUEL,
-                    eng,
-                    handles,
+                    wcfg.path.clone(), (wcfg.max_memory_mb as usize).saturating_mul(1024 * 1024),
+                    DEFAULT_BASE_FUEL, eng, handles,
                 );
                 stage = stage.with_wasm_reload(initial_gen, reload_fn);
             }
         }
-        if let Some(pk_ov) = topo_opt.as_ref().and_then(crate::pk_derive::derive_single_table_output_pk) {
-            stage = stage.with_output_pk_override(pk_ov);
-        }
         let callout_probe = is_primary.then(|| tx.callout.clone()).flatten();
-        let topo_probe = topo_opt;
         let wasm_probe = is_primary.then(|| tx.wasm.clone()).flatten();
+        let derived_pk = crate::pk_derive::derive_table_stage_output_pk(
+            &table.pk_columns,
+            callout_probe.as_ref(),
+            topo_opt.as_ref(),
+            standalone_wasm.then_some(wasm_probe.as_ref()).flatten(),
+            privacy_probe.as_ref(),
+        );
+        stage = stage.with_output_pk_override(derived_pk);
+        let topo_probe = topo_opt;
         stage = stage.with_schema_probe(Box::new(move |in_schema: &SchemaRef| {
             let mut s = match &callout_probe {
                 Some(co) => append_callout_output_field(in_schema, co),
                 None => Arc::clone(in_schema),
             };
-            if let Some(ref t) = topo_probe {
-                s = probe_topology_schema(t, &s, 1)?;
-            }
-            if standalone_wasm {
-                if let Some(ref w) = wasm_probe {
-                    s = append_wasm_output_fields(&s, w)?;
-                }
+            if let Some(ref t) = topo_probe { s = probe_topology_schema(t, &s, 1)?; }
+            if standalone_wasm { if let Some(ref w) = wasm_probe { s = append_wasm_output_fields(&s, w)?; } }
+            if let (Some(ref pcfg), Some(ref fc)) = (&privacy_probe, &fc_probe) {
+                s = probe_privacy_schema(pcfg, fc, &s)?;
             }
             Ok(s)
         }));

@@ -254,6 +254,11 @@ pub fn recover_quarantined_table(
     // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table,
     // persisting low_fence upfront so mid-snapshot interruption never drops CDC events.
     let snap_high_fence = exported_snap_id.as_ref().and_then(|_| low_fence.clone());
+    if write_mode == WriteMode::Append {
+        ckpt.state.overwrite_first_split_tables.insert(tbl_key.clone());
+    } else {
+        ckpt.state.overwrite_first_split_tables.remove(&tbl_key);
+    }
     let effective_global = if spec.read_mode.is_streaming() {
         let g = resolve_recover_global_cursor(spec, &ckpt, &matched, &tbl_key, low_fence.as_ref());
         ckpt.state.global_min_cursor = g.clone();
@@ -266,7 +271,13 @@ pub fn recover_quarantined_table(
         );
         g
     } else {
-        ckpt.state.table_progress.remove(&tbl_key);
+        ckpt.state.table_progress.insert(
+            tbl_key.clone(),
+            TableSyncProgress {
+                phase: SyncPhase::EnumeratingSplits, split_cursor: None, inflight_splits: Vec::new(),
+                high_fence: None, committed_cursor: None,
+            },
+        );
         preserved_global.clone()
     };
     ckpt.state.inflight_epoch_fences.remove(&tbl_key);

@@ -38,6 +38,7 @@ mod shadow_fork;
 mod shadow_report;
 mod shadow_sample;
 mod shadow_sink;
+mod snapshot_commit;
 mod snapshot_runner;
 mod split_pool;
 pub mod stage_timing;

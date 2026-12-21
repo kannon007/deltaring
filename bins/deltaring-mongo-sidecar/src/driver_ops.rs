@@ -2,15 +2,14 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
-
 use bson::{doc, Bson, Document};
-use deltaring_connector::{redact_secrets, ConnectorError, TableId};
+use deltaring_connector::{ConnectorError, TableId};
 use deltaring_connectors::mongodb::bulk_write::MongoBulkOp;
 use mongodb::options::{FindOptions, Hint};
 use mongodb::Client;
 use tokio::runtime::Runtime;
 
+use crate::config::SidecarMongoConfig;
 use crate::extjson::{
     bson_to_canonical_id, bulk_op_to_command_doc, canonical_id_to_bson, check_write_errors,
     doc_to_canonical_extjson_string, estimate_doc_bson_bytes, BulkCommandDoc,
@@ -19,31 +18,30 @@ use crate::extjson::{
 const DEFAULT_BULK_MAX_OPS: usize = 1_000;
 const DEFAULT_BULK_MAX_BYTES: usize = 12 * 1024 * 1024;
 
-fn scrub_transport(password: Option<&str>, context: &str, err: impl std::fmt::Display) -> ConnectorError {
-    let refs: Vec<&str> = password.into_iter().collect();
-    ConnectorError::Transport(redact_secrets(&format!("{context}: {err}"), &refs))
+fn scrub_transport(cfg: &SidecarMongoConfig, context: &str, err: impl std::fmt::Display) -> ConnectorError {
+    ConnectorError::Transport(cfg.scrub_text(&format!("{context}: {err}")))
 }
 
 pub(crate) fn run_find_docs(
     rt: &Runtime,
     client: &Client,
-    password: Option<&str>,
-    io_timeout: Duration,
+    cfg: &SidecarMongoConfig,
     coll: &TableId,
     filter: Document,
     opts: FindOptions,
 ) -> Result<Vec<Document>, ConnectorError> {
     let collection = client.database(&coll.namespace).collection::<Document>(&coll.name);
+    let io_timeout = cfg.io_timeout;
     rt.block_on(async {
         let mut cursor = tokio::time::timeout(io_timeout, collection.find(filter).with_options(opts))
             .await
             .map_err(|_| ConnectorError::Transport("MongoDB find timed out".into()))?
-            .map_err(|e| scrub_transport(password, "MongoDB find failed", e))?;
+            .map_err(|e| scrub_transport(cfg, "MongoDB find failed", e))?;
         let mut docs = Vec::new();
         while tokio::time::timeout(io_timeout, cursor.advance())
             .await
             .map_err(|_| ConnectorError::Transport("MongoDB cursor advance timed out".into()))?
-            .map_err(|e| scrub_transport(password, "MongoDB cursor advance failed", e))?
+            .map_err(|e| scrub_transport(cfg, "MongoDB cursor advance failed", e))?
         {
             let d = cursor
                 .deserialize_current()
@@ -57,8 +55,7 @@ pub(crate) fn run_find_docs(
 pub(crate) fn find_next_id_bound(
     rt: &Runtime,
     client: &Client,
-    password: Option<&str>,
-    io_timeout: Duration,
+    cfg: &SidecarMongoConfig,
     coll: &TableId,
     after_id: Option<&str>,
     target_rows: usize,
@@ -79,7 +76,7 @@ pub(crate) fn find_next_id_bound(
         .hint(hint.clone())
         .min(min_bound.clone())
         .build();
-    let mut batch = run_find_docs(rt, client, password, io_timeout, coll, filter.clone(), opts)?;
+    let mut batch = run_find_docs(rt, client, cfg, coll, filter.clone(), opts)?;
     if !batch.is_empty() {
         let has_more = batch.len() >= 2;
         let id = batch
@@ -97,7 +94,7 @@ pub(crate) fn find_next_id_bound(
         .hint(hint)
         .min(min_bound)
         .build();
-    match run_find_docs(rt, client, password, io_timeout, coll, filter, probe_opts)?.pop() {
+    match run_find_docs(rt, client, cfg, coll, filter, probe_opts)?.pop() {
         Some(mut d) => {
             let id = d
                 .remove("_id")
@@ -112,8 +109,7 @@ pub(crate) fn find_next_id_bound(
 pub(crate) fn scan_collection_id_range(
     rt: &Runtime,
     client: &Client,
-    password: Option<&str>,
-    io_timeout: Duration,
+    cfg: &SidecarMongoConfig,
     coll: &TableId,
     lower_excl: Option<&str>,
     upper_incl: Option<&str>,
@@ -134,13 +130,13 @@ pub(crate) fn scan_collection_id_range(
         .min(min_b)
         .max(max_b)
         .build();
-    let mut out: Vec<String> = run_find_docs(rt, client, password, io_timeout, coll, filter, opts)?
+    let mut out: Vec<String> = run_find_docs(rt, client, cfg, coll, filter, opts)?
         .into_iter()
         .map(doc_to_canonical_extjson_string)
         .collect::<Result<_, _>>()?;
     if let Some(hi_v) = upper_bson {
         let eq_opts = FindOptions::builder().limit(1i64).build();
-        for d in run_find_docs(rt, client, password, io_timeout, coll, doc! { "_id": hi_v }, eq_opts)? {
+        for d in run_find_docs(rt, client, cfg, coll, doc! { "_id": hi_v }, eq_opts)? {
             out.push(doc_to_canonical_extjson_string(d)?);
         }
     }
@@ -151,8 +147,7 @@ pub(crate) fn scan_collection_id_range(
 fn flush_write_batch(
     rt: &Runtime,
     client: &Client,
-    password: Option<&str>,
-    io_timeout: Duration,
+    cfg: &SidecarMongoConfig,
     coll: &TableId,
     cmd_name: &str,
     list_key: &str,
@@ -168,17 +163,16 @@ fn flush_write_batch(
     cmd.insert(list_key, bson_items);
     let db = client.database(&coll.namespace);
     let reply = rt
-        .block_on(async { tokio::time::timeout(io_timeout, db.run_command(cmd)).await })
+        .block_on(async { tokio::time::timeout(cfg.io_timeout, db.run_command(cmd)).await })
         .map_err(|_| ConnectorError::Transport(format!("MongoDB {cmd_name} command timed out")))?
-        .map_err(|e| scrub_transport(password, &format!("MongoDB {cmd_name} command failed"), e))?;
+        .map_err(|e| scrub_transport(cfg, &format!("MongoDB {cmd_name} command failed"), e))?;
     check_write_errors(&reply, cmd_name)
 }
 
 pub(crate) fn execute_ordered_bulk_write(
     rt: &Runtime,
     client: &Client,
-    password: Option<&str>,
-    io_timeout: Duration,
+    cfg: &SidecarMongoConfig,
     max_bson_object_size: usize,
     coll: &TableId,
     ops: &[MongoBulkOp],
@@ -189,11 +183,11 @@ pub(crate) fn execute_ordered_bulk_write(
         match bulk_op_to_command_doc(op)? {
             BulkCommandDoc::NoOp => {}
             BulkCommandDoc::Update(d) => {
-                flush_write_batch(rt, client, password, io_timeout, coll, "delete", "deletes", &mut del)?;
+                flush_write_batch(rt, client, cfg, coll, "delete", "deletes", &mut del)?;
                 del_b = 0;
                 let sz = estimate_doc_bson_bytes(&d);
                 if !upd.is_empty() && (upd.len() >= DEFAULT_BULK_MAX_OPS || upd_b + sz > max_bytes) {
-                    flush_write_batch(rt, client, password, io_timeout, coll, "update", "updates", &mut upd)?;
+                    flush_write_batch(rt, client, cfg, coll, "update", "updates", &mut upd)?;
                     upd_b = 0;
                 }
                 upd_b += sz;
@@ -201,11 +195,11 @@ pub(crate) fn execute_ordered_bulk_write(
                 done += 1;
             }
             BulkCommandDoc::Delete(d) => {
-                flush_write_batch(rt, client, password, io_timeout, coll, "update", "updates", &mut upd)?;
+                flush_write_batch(rt, client, cfg, coll, "update", "updates", &mut upd)?;
                 upd_b = 0;
                 let sz = estimate_doc_bson_bytes(&d);
                 if !del.is_empty() && (del.len() >= DEFAULT_BULK_MAX_OPS || del_b + sz > max_bytes) {
-                    flush_write_batch(rt, client, password, io_timeout, coll, "delete", "deletes", &mut del)?;
+                    flush_write_batch(rt, client, cfg, coll, "delete", "deletes", &mut del)?;
                     del_b = 0;
                 }
                 del_b += sz;
@@ -214,7 +208,7 @@ pub(crate) fn execute_ordered_bulk_write(
             }
         }
     }
-    flush_write_batch(rt, client, password, io_timeout, coll, "update", "updates", &mut upd)?;
-    flush_write_batch(rt, client, password, io_timeout, coll, "delete", "deletes", &mut del)?;
+    flush_write_batch(rt, client, cfg, coll, "update", "updates", &mut upd)?;
+    flush_write_batch(rt, client, cfg, coll, "delete", "deletes", &mut del)?;
     Ok(done)
 }

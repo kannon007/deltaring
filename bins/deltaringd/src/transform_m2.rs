@@ -5,21 +5,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{
-    lookup_table_config, AsyncCheckpointReaper, BatchTransformStage, ConnectorError, JobSpec,
-    PrivacyJobConfig, RingTransformStage, SinkConfig, TableId, TableSpec, WasmTransformConfig,
-    WasmV2ColumnConfig,
+    AsyncCheckpointReaper, BatchTransformStage, ConnectorError, JobSpec, RingTransformStage,
+    SinkConfig, TableId, TableSpec, WasmTransformConfig, WasmV2ColumnConfig,
 };
-use deltaring_plan::{
-    PipelineAssembler, PipelineTopology, PrivacyColumnRule, PrivacyMaskCartridge,
-    PrivacyMaskConfig,
-};
+use deltaring_plan::{PipelineAssembler, PipelineTopology};
 use deltaring_ring::{CheckpointCoordinator, DeterministicRingRuntime, OperatorCartridge};
 use deltaring_state::{
     CheckpointFs, FjallStateStore, LocalCheckpointFs, MirroredCheckpointFs,
@@ -29,8 +25,8 @@ use deltaring_wasm::{
     WasmRuntimeEngine, WasmSandboxConfig, DEFAULT_BASE_FUEL, DEFAULT_FUEL_PER_ROW,
 };
 
-pub(crate) type BuiltPrivacyCartridge =
-    (Box<dyn OperatorCartridge>, Arc<RwLock<BTreeSet<String>>>, BTreeSet<String>);
+use crate::privacy_host::{build_privacy_cartridge_for_join, probe_privacy_schema};
+
 pub(crate) type BuiltWasmCartridge = (Box<dyn OperatorCartridge>, WasmHotSwapHandle, Arc<WasmRuntimeEngine>);
 
 pub(crate) fn build_standalone_wasm_cartridge(
@@ -143,67 +139,6 @@ pub(crate) fn append_wasm_output_fields(in_schema: &SchemaRef, w: &WasmTransform
     Ok(Arc::new(Schema::new_with_metadata(fields, in_schema.metadata().clone())))
 }
 
-/// Builds a stateless [`PrivacyMaskCartridge`] for `table` when `transform.privacy` has rules or
-/// `mask_default` policy active, returning both the operator and its fail-closed column handle.
-pub(crate) fn build_privacy_cartridge_for_table(
-    priv_cfg: &PrivacyJobConfig,
-    table: &TableId,
-) -> Result<Option<BuiltPrivacyCartridge>, ConnectorError> {
-    let raw_rules = priv_cfg.rules_for_table(table);
-    let mut rules: Vec<PrivacyColumnRule> = Vec::new();
-    if let Some(list) = raw_rules {
-        for v in list {
-            let parsed: PrivacyColumnRule = serde_json::from_value(v.clone()).map_err(|e| {
-                ConnectorError::InvalidInput(format!(
-                    "invalid transform.privacy rule for '{}': {e}",
-                    table.qualified_name()
-                ))
-            })?;
-            rules.push(parsed);
-        }
-    }
-    let Some(key) = priv_cfg.resolve_key()? else {
-        return Ok(None);
-    };
-    let rule_cols: BTreeSet<String> = rules.iter().map(|r| r.column.clone()).collect();
-    let cart = PrivacyMaskCartridge::new(PrivacyMaskConfig {
-        key,
-        default_domain: priv_cfg.default_domain.clone(),
-        rules,
-    })
-    .map_err(|e| ConnectorError::InvalidInput(format!("init privacy_mask: {e}")))?;
-    let fc_handle = cart.fail_closed_columns_handle();
-    Ok(Some((Box::new(cart), fc_handle, rule_cols)))
-}
-
-fn build_privacy_cartridge_for_join(
-    priv_cfg: &PrivacyJobConfig, left: &TableId, right: &TableId,
-    raw_target: Option<&TableId>, target_tbl: Option<&TableId>,
-) -> Result<Option<BuiltPrivacyCartridge>, ConnectorError> {
-    let Some(key) = priv_cfg.resolve_key()? else { return Ok(None); };
-    let mut rules: Vec<PrivacyColumnRule> = Vec::new();
-    let mut push_list = |list: Option<&Vec<serde_json::Value>>, label: &str| -> Result<(), ConnectorError> {
-        for v in list.into_iter().flatten() {
-            rules.push(serde_json::from_value(v.clone()).map_err(|e| {
-                ConnectorError::InvalidInput(format!("invalid transform.privacy rule for '{label}': {e}"))
-            })?);
-        }
-        Ok(())
-    };
-    push_list(priv_cfg.rules.get("*"), "*")?;
-    push_list(lookup_table_config(&priv_cfg.rules, left), &left.qualified_name())?;
-    push_list(lookup_table_config(&priv_cfg.rules, right), &right.qualified_name())?;
-    if let Some(rt) = raw_target { push_list(lookup_table_config(&priv_cfg.rules, rt), &rt.qualified_name())?; }
-    if let Some(tt) = target_tbl.filter(|t| Some(*t) != raw_target) {
-        push_list(lookup_table_config(&priv_cfg.rules, tt), &tt.qualified_name())?;
-    }
-    let rule_cols: BTreeSet<String> = rules.iter().map(|r| r.column.clone()).collect();
-    let cart = PrivacyMaskCartridge::new(PrivacyMaskConfig { key, default_domain: priv_cfg.default_domain.clone(), rules })
-        .map_err(|e| ConnectorError::InvalidInput(format!("init join privacy_mask: {e}")))?;
-    let fc_handle = cart.fail_closed_columns_handle();
-    Ok(Some((Box::new(cart), fc_handle, rule_cols)))
-}
-
 /// Compiles & mounts a shared 2-table `route_to_table` streaming join stage (`B4.1`).
 pub(crate) fn build_routed_join_stage(
     spec: &JobSpec,
@@ -239,17 +174,19 @@ pub(crate) fn build_routed_join_stage(
         .map_err(|e| ConnectorError::InvalidInput(format!("assemble join topology: {e}")))?;
     let mut operators = assembled.operators;
     let mut fail_closed_mask_cols = None;
+    let mut privacy_probe_cfg = None;
     if let Some(ref priv_cfg) = tx.privacy {
         let raw_target = tx.join_route.as_ref().map(|jr| match jr.target_table.split_once('.') {
             Some((ns, name)) => TableId::new(ns, name),
             None => TableId::new(&left.id.namespace, &jr.target_table),
         });
         let target_tbl = raw_target.as_ref().map(|rt| spec.sink.target_table_for(rt));
-        if let Some((cart, fc_handle, _)) = build_privacy_cartridge_for_join(
+        if let Some(built) = build_privacy_cartridge_for_join(
             priv_cfg, &left.id, &right.id, raw_target.as_ref(), target_tbl.as_ref(),
         )? {
-            operators.push(cart);
-            fail_closed_mask_cols = Some(fc_handle);
+            operators.push(built.cartridge);
+            fail_closed_mask_cols = Some(built.fail_closed_cols);
+            privacy_probe_cfg = Some(built.config);
         }
     }
     let mut runtime = DeterministicRingRuntime::new(None, operators, None);
@@ -279,13 +216,18 @@ pub(crate) fn build_routed_join_stage(
     src_ids.insert(left.id.clone(), 1);
     src_ids.insert(right.id.clone(), 2);
 
+    let derived_join_pk = crate::pk_derive::apply_privacy_pk_filter(
+        crate::pk_derive::derive_join_output_pk(&topo, left, right),
+        privacy_probe_cfg.as_ref(),
+    );
     let mut stage = RingTransformStage::new(pipeline_id, sink_ord, true, runtime, ckpt_coord)
         .with_source_table_ids(src_ids)
         .with_gc_reaper(reaper)
-        .with_output_pk_override(crate::pk_derive::derive_join_output_pk(&topo, left, right));
+        .with_output_pk_override(derived_join_pk);
     if let Some(ref wm) = tx.watermark {
         stage = stage.with_watermark(wm.clone());
     }
+    let fc_probe = fail_closed_mask_cols.clone();
     if let Some(fc) = fail_closed_mask_cols {
         stage = stage.with_fail_closed_mask_cols(fc);
     }
@@ -293,7 +235,11 @@ pub(crate) fn build_routed_join_stage(
     let probe_topo = topo;
     stage = stage.with_schema_probe(Box::new(move |in_schema: &SchemaRef| {
         let eff_in = probe_override_schema.as_ref().unwrap_or(in_schema);
-        crate::transform_host::probe_topology_schema(&probe_topo, eff_in, probe_tid)
+        let mut s = crate::transform_host::probe_topology_schema(&probe_topo, eff_in, probe_tid)?;
+        if let (Some(ref pcfg), Some(ref fc)) = (&privacy_probe_cfg, &fc_probe) {
+            s = probe_privacy_schema(pcfg, fc, &s)?;
+        }
+        Ok(s)
     }));
     Ok(Box::new(stage))
 }

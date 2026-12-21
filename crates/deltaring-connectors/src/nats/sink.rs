@@ -137,7 +137,10 @@ impl TransactionalTableSink for NatsJetStreamSink {
     }
 
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
-        let cb = sink_op_to_changelog(op, self.pipeline_id, self.active_epoch.unwrap_or(1))?;
+        let Some(ep) = self.active_epoch else {
+            return Err(ConnectorError::InvalidInput("write_op called before begin_epoch".into()));
+        };
+        let cb = sink_op_to_changelog(op, self.pipeline_id, ep, self.accepts_ordered)?;
         let rows = cb.batch.num_rows().saturating_sub(cb.batch.dlq_count()) as u64;
         self.staged_batches.push(cb);
         Ok(rows)

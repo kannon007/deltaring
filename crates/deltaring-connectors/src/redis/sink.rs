@@ -22,8 +22,8 @@ use super::client::{RedisClient, RedisClientConfig};
 use super::cluster::{hash_slot, RedisSession};
 use super::codec::{
     compile_key_template, extract_non_null_fields, render_key_template, row_is_delete,
-    row_is_zero_weight, write_row_json_zero_dom, KeySegment, PipelineEncoder, PreparedCommands,
-    PreparedRedisEpoch,
+    row_is_zero_weight, validate_redis_write_op, write_row_json_zero_dom, KeySegment,
+    PipelineEncoder, PreparedCommands, PreparedRedisEpoch,
 };
 
 enum StagedOp {
@@ -159,7 +159,7 @@ impl RedisSink {
                     return Ok(());
                 }
                 let ef = extract_non_null_fields(rb, row, changed_cols, val_buf)?;
-                if !ef.names.is_empty() || ef.null_names.is_empty() {
+                if !ef.names.is_empty() || (changed_cols.is_none() && ef.null_names.is_empty()) {
                     let mut args: Vec<&[u8]> = Vec::with_capacity(2 + ef.names.len() * 2);
                     args.extend_from_slice(&[b"HSET", key_bytes]);
                     if ef.names.is_empty() {
@@ -300,6 +300,7 @@ impl TransactionalTableSink for RedisSink {
         if self.active_epoch.is_none() {
             return Err(ConnectorError::InvalidInput("write_op called before begin_epoch".into()));
         }
+        validate_redis_write_op(&op, self.cfg.data_type)?;
         match op {
             SinkWriteOp::Append(rb) => {
                 let n = rb.num_rows() as u64;

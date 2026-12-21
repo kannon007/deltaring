@@ -482,10 +482,14 @@ fn kafka_codecs_compression_txns_expansion_sigkill_and_doctor_e2e() {
         ).unwrap();
         s.begin_epoch("fmt", 1, WriteMode::Append).unwrap();
         let rb = make_order_batch(&[(501, "NVDA"), (502, "MSFT")]);
-        let env = FrameEnvelope::new_data(3, 1, 0, 1, 5000, 1, 2);
-        let cb = ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, Some(ScalarBuffer::from(vec![1i32, -1]))).unwrap())
-            .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8, RowKind::Delete as u8]));
-        s.write_op(SinkWriteOp::OrderedChangelog(&cb)).unwrap();
+        if codec.supports_cdc_ops() {
+            let env = FrameEnvelope::new_data(3, 1, 0, 1, 5000, 1, 2);
+            let cb = ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, Some(ScalarBuffer::from(vec![1i32, -1]))).unwrap())
+                .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8, RowKind::Delete as u8]));
+            s.write_op(SinkWriteOp::OrderedChangelog(&cb)).unwrap();
+        } else {
+            s.write_op(SinkWriteOp::Append(&rb)).unwrap();
+        }
         let t = s.prepare_epoch("fmt", 1).unwrap();
         s.commit_epoch(&t).unwrap();
 

@@ -206,17 +206,16 @@ pub fn build_stream_codec(
             quote,
             columns,
         } => {
+            let codec = CsvCodec {
+                delimiter: *delimiter,
+                quote: *quote,
+                escape: None,
+                has_header: *has_header,
+                null_literal: None,
+            };
+            codec.validate()?;
             let schema = columns_to_arrow_schema(columns)?;
-            Ok((
-                Arc::new(CsvCodec {
-                    delimiter: *delimiter,
-                    quote: *quote,
-                    escape: None,
-                    has_header: *has_header,
-                    null_literal: None,
-                }),
-                schema,
-            ))
+            Ok((Arc::new(codec), schema))
         }
         StreamFormatConfig::ArrowIpc { columns } => {
             let schema = columns_to_arrow_schema(columns)?;

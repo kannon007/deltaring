@@ -34,7 +34,9 @@ fn align_ipc_batch_to_schema(
         .map(|arr| (0..arr.len()).map(|i| if arr.is_null(i) { 0 } else { arr.value(i) }).collect::<Vec<u8>>());
 
     if target_schema.fields().is_empty() {
-        return Ok((rb.clone(), op_col));
+        return Err(ConnectorError::Protocol(
+            "Arrow IPC target schema has no data columns".into(),
+        ));
     }
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(target_schema.fields().len());
@@ -112,13 +114,17 @@ impl StreamFormatCodec for ArrowIpcCodec {
             });
             match parsed {
                 Ok((stream_schema, rbs)) => {
-                    if effective_schema.fields().is_empty() && !stream_schema.fields().is_empty() {
+                    if effective_schema.fields().is_empty() {
                         let non_op: Vec<Arc<Field>> = stream_schema
                             .fields()
                             .iter()
                             .filter(|f| f.name() != ORDERED_OP_COLUMN)
                             .cloned()
                             .collect();
+                        if non_op.is_empty() {
+                            deferred_corrupt += 1;
+                            continue;
+                        }
                         effective_schema = Arc::new(Schema::new_with_metadata(
                             non_op,
                             stream_schema.metadata().clone(),

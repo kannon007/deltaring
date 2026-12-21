@@ -26,6 +26,7 @@ use super::record_batch::{
 };
 use super::sink_codec::{
     advance_kafka_seq, chunk_partition_messages, init_producer, sink_op_to_changelog,
+    validate_kafka_write_op,
 };
 use super::wire_txn::is_retriable_kafka_error;
 
@@ -305,7 +306,10 @@ impl TransactionalTableSink for KafkaTransactionalSink {
     }
 
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
-        let ep = self.active_epoch.unwrap_or(1);
+        let Some(ep) = self.active_epoch else {
+            return Err(ConnectorError::InvalidInput("write_op called before begin_epoch".into()));
+        };
+        validate_kafka_write_op(&op, self.codec.supports_cdc_ops(), self.codec.name())?;
         let cb = sink_op_to_changelog(op, self.cfg.pipeline_id, ep)?;
         let valid_rows = cb.batch.num_rows().saturating_sub(cb.batch.dlq_count()) as u64;
         let encoded = self.codec.encode_batch(&cb, &self.cfg.key_columns)?;

@@ -86,7 +86,16 @@ pub(super) fn compile_registered(
         )))),
         "PROTOBUF" => {
             let desc = Arc::new(compile_proto_text_to_descriptor(&reg.schema, "schema.proto")?);
-            let (full, idxs) = find_message_index(&desc, rec)?;
+            let (full, idxs) = match find_message_index(&desc, rec) {
+                Ok(found) => found,
+                Err(orig_err) => match rec {
+                    Some(raw) => {
+                        let (_, _, sanitized) = split_qualified_name(raw);
+                        find_message_index(&desc, Some(&sanitized)).map_err(|_| orig_err)?
+                    }
+                    None => return Err(orig_err),
+                },
+            };
             let codec = Arc::new(ProtobufCodec::from_descriptor_set_bytes(&desc, &full)?);
             Ok(Arc::new(CompiledSchema::Protobuf {
                 desc_bytes: desc,

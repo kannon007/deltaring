@@ -130,6 +130,112 @@ fn run_mongo_sidecar_doctor(
     ))
 }
 
+#[cfg(any(feature = "olap", feature = "mongodb"))]
+fn percent_decode_simple(s: &str) -> Option<String> {
+    if !s.contains('%') { return None; }
+    let (bytes, mut out, mut i) = (s.as_bytes(), Vec::with_capacity(s.len()), 0);
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Some(v) = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).ok().filter(|d| d != s)
+}
+
+#[cfg(any(feature = "olap", feature = "mongodb"))]
+fn redact_inline_uri_credentials(mut text: String) -> String {
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("://") {
+        let after = pos + rel + 3;
+        let end = text[after..]
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | ']'))
+            .map_or(text.len(), |i| after + i);
+        if let Some(at_rel) = text[after..end].rfind('@') {
+            if let Some(col_rel) = text[after..after + at_rel].find(':') {
+                let (ps, pe) = (after + col_rel + 1, after + at_rel);
+                if ps < pe {
+                    text.replace_range(ps..pe, "***REDACTED***");
+                    pos = ps + "***REDACTED***".len();
+                    continue;
+                }
+            }
+        }
+        pos = end;
+    }
+    text
+}
+
+#[cfg(any(feature = "olap", feature = "mongodb"))]
+pub(crate) fn scrub_url_secrets(msg: String, raw_urls: &[&str], scrub: &dyn Fn(String) -> String) -> String {
+    let mut secrets: Vec<String> = Vec::new();
+    for &raw in raw_urls {
+        let t = raw.trim();
+        let after_scheme = t.split_once("://").map_or(t, |(_, r)| r);
+        let auth = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let query = t.split_once('?').map(|(_, q)| q.split_once('#').map_or(q, |(qq, _)| qq));
+        let frag = t.split_once('#').map(|(_, f)| f);
+        if auth.contains('@') || query.is_some() || frag.is_some() { secrets.push(t.to_string()); }
+        if let Some((ui, _)) = auth.rsplit_once('@').filter(|(u, _)| !u.is_empty()) {
+            secrets.push(format!("{ui}@"));
+            secrets.push(ui.to_string());
+            if let Some((_, pw)) = ui.split_once(':').filter(|(_, p)| !p.is_empty()) {
+                secrets.push(pw.to_string());
+                if let Some(dec) = percent_decode_simple(pw) { secrets.push(dec); }
+            }
+        }
+        if let Some(q) = query.filter(|q| !q.is_empty()) {
+            secrets.push(format!("?{q}"));
+            for pair in q.split('&') {
+                if let Some((_, v)) = pair.split_once('=').filter(|(_, v)| !v.is_empty()) {
+                    secrets.push(pair.to_string());
+                    secrets.push(v.to_string());
+                }
+            }
+        }
+        if let Some(f) = frag.filter(|f| !f.is_empty()) { secrets.push(format!("#{f}")); }
+    }
+    let mut out = scrub(msg);
+    if !secrets.is_empty() {
+        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        secrets.dedup();
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        out = deltaring_connector::redact_secrets(&out, &refs);
+    }
+    redact_inline_uri_credentials(out)
+}
+
+#[cfg(feature = "mongodb")]
+fn sanitize_mongo_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let no_q = rest.split_once('#').map_or(rest, |(b, _)| b);
+        let no_q = no_q.split_once('?').map_or(no_q, |(b, _)| b);
+        let (raw_auth, path) = no_q.find('/').map_or((no_q, ""), |i| (&no_q[..i], &no_q[i..]));
+        let hosts = raw_auth.rsplit_once('@').map_or(raw_auth, |(_, h)| h);
+        return if hosts.is_empty() { "<invalid-uri>".into() } else { format!("{scheme}://{hosts}{}", path.trim_end_matches('/')) };
+    }
+    let no_q = trimmed.split_once('#').map_or(trimmed, |(b, _)| b);
+    let no_q = no_q.split_once('?').map_or(no_q, |(b, _)| b);
+    no_q.rsplit_once('@').map_or(no_q, |(_, h)| h).to_string()
+}
+
+#[cfg(feature = "mongodb")]
+fn format_mongo_target(host: &str, port: u16, database: &str) -> String {
+    let safe = sanitize_mongo_host(host);
+    if host.trim().contains("://") { format!("{safe} (db={database})") } else { format!("{safe}:{port}/{database}") }
+}
+
+#[cfg(feature = "mongodb")]
+fn scrub_mongo_detail(msg: String, raw_host: &str, scrub: &dyn Fn(String) -> String) -> String {
+    scrub_url_secrets(msg, &[raw_host], scrub)
+}
+
 #[allow(unused_variables)]
 pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub: &dyn Fn(String) -> String) {
     match &spec.source {
@@ -146,7 +252,7 @@ pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scr
                 let db = c.database.as_deref().unwrap_or("<db>");
                 checks.push(DoctorCheck::pass(
                     "source.mssql.snapshot_isolation",
-                    format!("SNAPSHOT isolation enabled (snapshot_parallelism clamped to 1); ensure ALTER DATABASE [{db}] SET ALLOW_SNAPSHOT_ISOLATION ON;"),
+                    scrub(format!("SNAPSHOT isolation enabled (snapshot_parallelism clamped to 1); ensure ALTER DATABASE [{db}] SET ALLOW_SNAPSHOT_ISOLATION ON;")),
                 ));
             }
         }
@@ -159,7 +265,7 @@ pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scr
                     b
                 }
                 Err(e) => {
-                    checks.push(DoctorCheck::fail("source.mongodb.sidecar_bin", scrub(e.to_string()), None));
+                    checks.push(DoctorCheck::fail("source.mongodb.sidecar_bin", scrub_mongo_detail(e.to_string(), &c.host, scrub), None));
                     return;
                 }
             };
@@ -172,18 +278,20 @@ pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scr
             crate::factory_m3::append_mongo_tls_envs(&mut envs, c.tls.as_ref());
             match run_mongo_sidecar_doctor(&bin, &envs, c.connect_timeout_ms, c.io_timeout_ms) {
                 Ok(reply) if reply.ok => {
+                    let target = format_mongo_target(&c.host, c.port, &c.database);
                     checks.push(DoctorCheck::pass(
                         "source.mongodb.connect",
-                        format!(
-                            "connected to {}:{}/{} (writable_primary={})",
-                            c.host, c.port, c.database, reply.writable_primary
+                        scrub_mongo_detail(
+                            format!("connected to {target} (writable_primary={})", reply.writable_primary),
+                            &c.host,
+                            scrub,
                         ),
                     ));
                     if spec.read_mode.is_streaming() {
                         if let Some(rs) = reply.replica_set.filter(|s| !s.is_empty()) {
                             checks.push(DoctorCheck::pass(
                                 "source.mongodb.replica_set",
-                                format!("replica set '{rs}' active for Change Streams"),
+                                scrub_mongo_detail(format!("replica set '{rs}' active for Change Streams"), &c.host, scrub),
                             ));
                         } else {
                             checks.push(DoctorCheck::fail(
@@ -204,16 +312,16 @@ pub(crate) fn check_m3_source(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scr
                                 c.full_document_update_lookup, mode, spec.read_mode.into_read_mode(), &wm, sink_caps, matches!(spec.sink, SinkConfig::Mongodb(_)),
                             ) {
                                 Ok(()) => checks.push(DoctorCheck::pass("source.mongodb.update_lookup", "Change Stream updateLookup/schema preflight valid")),
-                                Err(e) => checks.push(DoctorCheck::fail("source.mongodb.update_lookup", scrub(e.to_string()), None)),
+                                Err(e) => checks.push(DoctorCheck::fail("source.mongodb.update_lookup", scrub_mongo_detail(e.to_string(), &c.host, scrub), None)),
                             }
                         }
                     }
                 }
                 Ok(reply) => {
                     let msg = reply.error.unwrap_or_else(|| "MongoDB sidecar doctor reported failure".into());
-                    checks.push(DoctorCheck::fail("source.mongodb.connect", scrub(msg), None));
+                    checks.push(DoctorCheck::fail("source.mongodb.connect", scrub_mongo_detail(msg, &c.host, scrub), None));
                 }
-                Err(e) => checks.push(DoctorCheck::fail("source.mongodb.connect", scrub(e), None)),
+                Err(e) => checks.push(DoctorCheck::fail("source.mongodb.connect", scrub_mongo_detail(e, &c.host, scrub), None)),
             }
         }
         _ => {}
@@ -240,7 +348,7 @@ pub(crate) fn check_m3_sink(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub
                     b
                 }
                 Err(e) => {
-                    checks.push(DoctorCheck::fail("sink.mongodb.sidecar_bin", scrub(e.to_string()), None));
+                    checks.push(DoctorCheck::fail("sink.mongodb.sidecar_bin", scrub_mongo_detail(e.to_string(), &c.host, scrub), None));
                     return;
                 }
             };
@@ -251,15 +359,18 @@ pub(crate) fn check_m3_sink(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub
             );
             crate::factory_m3::append_mongo_tls_envs(&mut envs, c.tls.as_ref());
             match run_mongo_sidecar_doctor(&bin, &envs, c.connect_timeout_ms, c.io_timeout_ms) {
-                Ok(reply) if reply.ok => checks.push(DoctorCheck::pass(
-                    "sink.mongodb.connect",
-                    format!("connected to {}:{}/{}", c.host, c.port, c.database),
-                )),
+                Ok(reply) if reply.ok => {
+                    let target = format_mongo_target(&c.host, c.port, &c.database);
+                    checks.push(DoctorCheck::pass(
+                        "sink.mongodb.connect",
+                        scrub_mongo_detail(format!("connected to {target}"), &c.host, scrub),
+                    ));
+                }
                 Ok(reply) => {
                     let msg = reply.error.unwrap_or_else(|| "MongoDB sidecar doctor reported failure".into());
-                    checks.push(DoctorCheck::fail("sink.mongodb.connect", scrub(msg), None));
+                    checks.push(DoctorCheck::fail("sink.mongodb.connect", scrub_mongo_detail(msg, &c.host, scrub), None));
                 }
-                Err(e) => checks.push(DoctorCheck::fail("sink.mongodb.connect", scrub(e), None)),
+                Err(e) => checks.push(DoctorCheck::fail("sink.mongodb.connect", scrub_mongo_detail(e, &c.host, scrub), None)),
             }
         }
         _ => {}

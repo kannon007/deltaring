@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
+use deltaring_connector::{
+    ChangelogBatch, ConnectorError, RedisSinkDataType, RowKind, SinkWriteOp, ORDERED_OP_COLUMN,
+};
 
 use crate::formats::columnar::{write_arrow_cell_json, write_arrow_cell_text, ColumnBuilder};
 
@@ -222,29 +224,54 @@ pub(crate) struct ExtractedFields<'a> {
     pub(crate) has_op: bool,
 }
 
+pub(crate) fn validate_redis_write_op(op: &SinkWriteOp<'_>, dt: RedisSinkDataType) -> Result<(), ConnectorError> {
+    match op {
+        SinkWriteOp::Append(_) => Ok(()),
+        SinkWriteOp::Upsert { batch, changed_cols_mask } => {
+            if dt == RedisSinkDataType::Stream {
+                return Err(ConnectorError::InvalidInput("Redis Stream sink does not support Upsert (supports_upsert = false)".into()));
+            }
+            validate_redis_mask(batch, *changed_cols_mask, dt)
+        }
+        SinkWriteOp::DeleteByKey(_) if dt == RedisSinkDataType::Stream => {
+            Err(ConnectorError::InvalidInput("Redis Stream sink does not support DeleteByKey (supports_delete_by_key = false)".into()))
+        }
+        SinkWriteOp::DeleteByKey(_) => Ok(()),
+        SinkWriteOp::OrderedChangelog(cb) => validate_redis_mask(&cb.batch.payload, cb.changed_cols_mask.as_deref(), dt),
+        _ => Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for Redis sink".into())),
+    }
+}
+
+fn validate_redis_mask(rb: &RecordBatch, mask: Option<&[bool]>, dt: RedisSinkDataType) -> Result<(), ConnectorError> {
+    let Some(m) = mask else { return Ok(()); };
+    let (ncols, has_op) = (rb.num_columns(), rb.schema().index_of(ORDERED_OP_COLUMN).is_ok());
+    if m.len() != ncols && !(has_op && m.len() + 1 == ncols) {
+        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+    }
+    if dt != RedisSinkDataType::Hash && m.iter().any(|&c| !c) {
+        return Err(ConnectorError::InvalidInput("Redis sink only supports partial-column masks when data_type = hash".into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_non_null_fields<'a>(
-    rb: &'a RecordBatch,
-    row: usize,
-    changed_cols: Option<&[bool]>,
-    val_buf: &mut String,
+    rb: &'a RecordBatch, row: usize, changed_cols: Option<&[bool]>, val_buf: &mut String,
 ) -> Result<ExtractedFields<'a>, ConnectorError> {
     let schema = rb.schema_ref();
-    let (mut names, mut vals, mut null_names, mut has_op) = (
-        Vec::with_capacity(rb.num_columns()),
-        Vec::with_capacity(rb.num_columns()),
-        Vec::new(),
-        false,
-    );
+    let has_op_col = schema.index_of(ORDERED_OP_COLUMN).is_ok();
+    let mask_excludes_op = changed_cols.is_some_and(|m| has_op_col && m.len() + 1 == rb.num_columns());
+    let (mut names, mut vals, mut null_names, mut has_op, mut data_idx) =
+        (Vec::with_capacity(rb.num_columns()), Vec::with_capacity(rb.num_columns()), Vec::new(), false, 0usize);
     for c in 0..rb.num_columns() {
         let name = schema.field(c).name();
-        if name == ORDERED_OP_COLUMN {
-            continue;
-        }
-        if name == "_op" {
-            has_op = true;
-        }
-        if changed_cols.is_some_and(|m| !m.get(c).copied().unwrap_or(true)) {
-            continue;
+        if name == ORDERED_OP_COLUMN { continue; }
+        let m_idx = if mask_excludes_op { data_idx } else { c };
+        data_idx += 1;
+        if name == "_op" { has_op = true; }
+        if let Some(m) = changed_cols {
+            if !*m.get(m_idx).ok_or_else(|| ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()))? {
+                continue;
+            }
         }
         val_buf.clear();
         if write_arrow_cell_text(val_buf, rb.column(c).as_ref(), row)? {

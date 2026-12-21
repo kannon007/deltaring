@@ -49,7 +49,15 @@ pub(super) fn bounded_wire_count(raw: i32, rem: usize, min_bytes: usize) -> Resu
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BrokerNode { pub node_id: i32, pub host: String, pub port: i32 }
-impl BrokerNode { pub fn addr(&self) -> String { format!("{}:{}", self.host, self.port) } }
+impl BrokerNode {
+    pub fn addr(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartitionMeta { pub error_code: i16, pub partition_id: i32, pub leader_id: i32 }

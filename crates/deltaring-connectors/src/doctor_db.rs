@@ -275,6 +275,24 @@ fn cell_str(rows: &[Vec<Option<Vec<u8>>>], r: usize, c: usize) -> Option<String>
 }
 
 #[cfg(feature = "olap")]
+fn sanitize_http_endpoint(raw: &str) -> String {
+    match crate::http_sync::parse_http_url(raw) {
+        Ok(p) => {
+            let host_clean = p.host_header.rsplit_once('@').map_or(p.host_header.as_str(), |(_, h)| h);
+            let path_only = p.path_and_query.split_once('?').map_or(p.path_and_query.as_str(), |(path, _)| path);
+            format!("{}://{}{}", p.scheme.as_str(), host_clean, path_only.trim_end_matches('/'))
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
+
+#[cfg(feature = "olap")]
+fn scrub_endpoint_secrets(msg: String, endpoints: &[String], scrub: &dyn Fn(String) -> String) -> String {
+    let refs: Vec<&str> = endpoints.iter().map(String::as_str).collect();
+    crate::doctor_m3::scrub_url_secrets(msg, &refs, scrub)
+}
+
+#[cfg(feature = "olap")]
 pub(crate) fn check_clickhouse_sink(
     cfg: &deltaring_connector::ClickHouseSinkConfig,
     tables: &[deltaring_connector::TableSpec],
@@ -293,17 +311,32 @@ pub(crate) fn check_clickhouse_sink(
     ) {
         Ok(c) => c,
         Err(e) => {
-            checks.push(DoctorCheck::fail("sink.clickhouse.connect", scrub(e.to_string()), None));
+            checks.push(DoctorCheck::fail(
+                "sink.clickhouse.connect",
+                scrub_endpoint_secrets(e.to_string(), &cfg.endpoints, scrub),
+                None,
+            ));
             return;
         }
     };
     match client.execute("SELECT 1") {
-        Ok(_) => checks.push(DoctorCheck::pass(
-            "sink.clickhouse.connect",
-            format!("connected to ClickHouse at {} (db={})", client.active_endpoint(), cfg.database),
-        )),
+        Ok(_) => {
+            let safe_ep = sanitize_http_endpoint(client.active_endpoint());
+            checks.push(DoctorCheck::pass(
+                "sink.clickhouse.connect",
+                scrub_endpoint_secrets(
+                    format!("connected to ClickHouse at {safe_ep} (db={})", cfg.database),
+                    &cfg.endpoints,
+                    scrub,
+                ),
+            ));
+        }
         Err(e) => {
-            checks.push(DoctorCheck::fail("sink.clickhouse.connect", scrub(e.to_string()), None));
+            checks.push(DoctorCheck::fail(
+                "sink.clickhouse.connect",
+                scrub_endpoint_secrets(e.to_string(), &cfg.endpoints, scrub),
+                None,
+            ));
             return;
         }
     }

@@ -1293,7 +1293,7 @@ fn resp_dos_bounds_client_poison_reconnect_and_redacted_debug() {
 
     // 3) Client timeout poisons socket and auto-reconnects cleanly on next command (zero desync!)
     let mut st = MockRedisState::new();
-    st.delay_next_ping_ms = 250;
+    st.delay_next_ping_ms = 900;
     let srv = MockRedisServer::start(st, None);
     let cli_cfg = RedisClientConfig {
         host: "127.0.0.1".into(),
@@ -1303,7 +1303,7 @@ fn resp_dos_bounds_client_poison_reconnect_and_redacted_debug() {
         db: 0,
         cluster_mode: false,
         connect_timeout: Duration::from_secs(2),
-        io_timeout: Duration::from_millis(80),
+        io_timeout: Duration::from_millis(300),
         tls: None,
     };
     let dbg = format!("{cli_cfg:?}");

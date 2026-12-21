@@ -79,6 +79,58 @@ pub(super) fn chunk_partition_messages(msgs: Vec<EncodedMessage>) -> VecDeque<Ve
     chunks
 }
 
+fn validate_full_column_mask(rb: &RecordBatch, mask: Option<&[bool]>) -> Result<(), ConnectorError> {
+    let Some(m) = mask else { return Ok(()); };
+    let ncols = rb.num_columns();
+    let has_op = rb.schema().index_of(ORDERED_OP_COLUMN).is_ok();
+    if m.len() != ncols && !(has_op && m.len() + 1 == ncols) {
+        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
+    }
+    if m.iter().any(|&c| !c) {
+        return Err(ConnectorError::InvalidInput(
+            "KafkaTransactionalSink does not support partial-column masks (supports_partial_column_update = false)".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn validate_kafka_write_op(
+    op: &SinkWriteOp<'_>,
+    supports_cdc: bool,
+    codec_name: &str,
+) -> Result<(), ConnectorError> {
+    match op {
+        SinkWriteOp::Append(_) => Ok(()),
+        SinkWriteOp::OverwritePartition { .. } => Err(ConnectorError::InvalidInput(
+            "KafkaTransactionalSink does not support SinkWriteOp::OverwritePartition".into(),
+        )),
+        SinkWriteOp::Upsert { batch, changed_cols_mask } => {
+            if !supports_cdc {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "KafkaTransactionalSink codec '{codec_name}' does not support Upsert (supports_cdc_ops = false)"
+                )));
+            }
+            validate_full_column_mask(batch, *changed_cols_mask)
+        }
+        SinkWriteOp::DeleteByKey(_) | SinkWriteOp::DeleteExactRows(_) => {
+            if !supports_cdc {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "KafkaTransactionalSink codec '{codec_name}' does not support Delete ops (supports_cdc_ops = false)"
+                )));
+            }
+            Ok(())
+        }
+        SinkWriteOp::OrderedChangelog(cb) => {
+            if !supports_cdc {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "KafkaTransactionalSink codec '{codec_name}' does not support OrderedChangelog (supports_cdc_ops = false)"
+                )));
+            }
+            validate_full_column_mask(&cb.batch.payload, cb.changed_cols_mask.as_deref())
+        }
+    }
+}
+
 pub(super) fn sink_op_to_changelog(
     op: SinkWriteOp<'_>,
     pipeline_id: u32,
@@ -93,12 +145,15 @@ pub(super) fn sink_op_to_changelog(
     };
     match op {
         SinkWriteOp::OrderedChangelog(cb) => strip_ordered_op_column(cb, pipeline_id, epoch_id),
-        SinkWriteOp::Append(rb)
-        | SinkWriteOp::Upsert { batch: rb, .. }
-        | SinkWriteOp::OverwritePartition { batch: rb, .. } => wrap(rb, RowKind::Insert, 1),
+        SinkWriteOp::Append(rb) | SinkWriteOp::Upsert { batch: rb, .. } => {
+            wrap(rb, RowKind::Insert, 1)
+        }
         SinkWriteOp::DeleteByKey(rb) | SinkWriteOp::DeleteExactRows(rb) => {
             wrap(rb, RowKind::Delete, -1)
         }
+        SinkWriteOp::OverwritePartition { .. } => Err(ConnectorError::InvalidInput(
+            "KafkaTransactionalSink does not support SinkWriteOp::OverwritePartition".into(),
+        )),
     }
 }
 

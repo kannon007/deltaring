@@ -35,6 +35,31 @@ impl Default for CsvCodec {
 }
 
 impl CsvCodec {
+    /// Rejects non-ASCII `delimiter`, `quote`, or `escape` bytes which could split multi-byte UTF-8 codepoints.
+    pub fn validate(&self) -> Result<(), ConnectorError> {
+        if !self.delimiter.is_ascii() {
+            return Err(ConnectorError::InvalidInput(format!(
+                "CSV delimiter byte 0x{:02X} must be ASCII (0..=127)",
+                self.delimiter
+            )));
+        }
+        if !self.quote.is_ascii() {
+            return Err(ConnectorError::InvalidInput(format!(
+                "CSV quote byte 0x{:02X} must be ASCII (0..=127)",
+                self.quote
+            )));
+        }
+        if let Some(esc) = self.escape {
+            if !esc.is_ascii() {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "CSV escape byte 0x{:02X} must be ASCII (0..=127)",
+                    esc
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Splits a multi-row CSV buffer into individual logical records (respecting quoted newlines).
     fn parse_rows<'a>(&self, text: &'a str) -> Vec<Result<Vec<Cow<'a, str>>, ()>> {
         let bytes = text.as_bytes();
@@ -221,6 +246,7 @@ impl StreamFormatCodec for CsvCodec {
         table_id: u32,
         epoch_id: u64,
     ) -> Result<ChangelogBatch, ConnectorError> {
+        self.validate()?;
         let mut builder = RowBatchBuilder::new(target_schema, records.len())?;
         let mut row_kinds = Vec::with_capacity(records.len());
         let mut max_ts = 0i64;
@@ -300,6 +326,7 @@ impl StreamFormatCodec for CsvCodec {
         batch: &ChangelogBatch,
         pk_columns: &[String],
     ) -> Result<Vec<EncodedMessage>, ConnectorError> {
+        self.validate()?;
         let rb = &batch.batch.payload;
         let schema = rb.schema();
         let pk_indices: Vec<usize> = pk_columns

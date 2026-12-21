@@ -159,29 +159,11 @@ fn resolve_compact_targets(
             }
             Ok(out)
         }
-        SinkConfig::IcebergRest(c) => {
-            let tbl = table_filter
-                .map(str::to_string)
-                .or_else(|| c.table_name.clone())
-                .unwrap_or_else(|| "default.table".into());
-            let backend: Arc<dyn SyncObjectBackend> = if let Some(ref s3) = c.s3 {
-                build_s3_backend(s3)?
-            } else if let Some(ref dir) = c.local_warehouse_dir {
-                let target_dir = if let Some((ns, t)) = tbl.split_once('.') {
-                    dir.join(ns).join(t)
-                } else {
-                    dir.clone()
-                };
-                Arc::new(LocalFsBackend::open_or_create(target_dir)?)
-            } else {
-                return Err(ConnectorError::InvalidInput(
-                    "iceberg_rest compact requires s3 or local_warehouse_dir".into(),
-                ));
-            };
-            Ok(vec![(tbl, backend)])
-        }
+        SinkConfig::IcebergRest(_) => Err(ConnectorError::PreflightRejected(
+            "`deltaring compact` is not supported for `kind: iceberg_rest` until REST-catalog-coordinated compaction is implemented".into(),
+        )),
         _ => Err(ConnectorError::InvalidInput(
-            "`deltaring compact` requires an Iceberg or Iceberg REST sink in job.yaml".into(),
+            "`deltaring compact` requires an Iceberg (`kind: iceberg`) sink in job.yaml".into(),
         )),
     }
 }
@@ -249,4 +231,40 @@ pub fn cmd_compact(args: &CompactArgs) -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use deltaring_connector::parse_job_yaml_expanded;
+
+    use super::*;
+
+    #[test]
+    fn r12_p0_7_compact_rejects_iceberg_rest_with_preflight_rejected() {
+        let yaml = r#"
+version: 1
+name: compact_iceberg_rest_rej
+read_mode: full_snapshot
+write_mode: append
+source:
+  kind: files
+  format: parquet
+  path: /tmp/in
+sink:
+  kind: iceberg_rest
+  uri: "http://127.0.0.1:8181"
+  local_warehouse_dir: /tmp/wh
+state:
+  checkpoint_dir: /tmp/ckpt
+"#;
+        let spec = parse_job_yaml_expanded(yaml).unwrap();
+        let err = match resolve_compact_targets(&spec.sink, None) {
+            Err(e) => e,
+            Ok(_) => panic!("resolve_compact_targets MUST reject SinkConfig::IcebergRest"),
+        };
+        assert!(
+            matches!(err, ConnectorError::PreflightRejected(_)),
+            "expected PreflightRejected, got {err:?}"
+        );
+    }
 }

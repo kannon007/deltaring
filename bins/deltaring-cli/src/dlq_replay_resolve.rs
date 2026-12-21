@@ -7,10 +7,13 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use deltaring_connector::{
-    parse_canonical_table_key, ConnectorError, JobSpec, ManagedBatchSource, NamespaceFilter,
-    NewColumnPolicy, PersistedSyncCheckpoint, TableId, TableSpec,
+    parse_canonical_table_key, ConnectorError, JobConnectorHost, JobSpec, ManagedBatchSource,
+    NamespaceFilter, NewColumnPolicy, PersistedSyncCheckpoint, TableId, TableSpec,
 };
 
 pub(crate) fn parse_table_ref(raw: &str) -> TableId {
@@ -292,6 +295,73 @@ pub(crate) fn resolve_replay_source(
         )));
     }
     Ok((parsed_tid, None))
+}
+
+struct ProbeTempDir(PathBuf);
+impl ProbeTempDir {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "dr_dlq_probe_{}_{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&p);
+        Self(p)
+    }
+}
+impl Drop for ProbeTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn validate_dlq_replay_job(spec: &JobSpec) -> Result<(), ConnectorError> {
+    if spec.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
+        return Err(ConnectorError::PreflightRejected(
+            "dlq replay is not supported for transform.join_route streaming join jobs".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn ensure_dlq_replay_table_not_stateful(
+    spec: &JobSpec,
+    host: &mut dyn JobConnectorHost,
+    src_tid: &TableId,
+    probe_tbl: &TableSpec,
+    table_ord: u32,
+) -> Result<(), ConnectorError> {
+    let ring_manifest = spec
+        .state
+        .checkpoint_dir
+        .join("ring")
+        .join(format!("t{table_ord}"))
+        .join("manifest.json");
+    if ring_manifest.exists() {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "DLQ replay on '{}' rejected: persistent ring checkpoint '{}' exists; advancing table_epochs would brick startup reconciliation",
+            src_tid.qualified_name(),
+            ring_manifest.display()
+        )));
+    }
+    let tmp = ProbeTempDir::new();
+    let mut probe_spec = spec.clone();
+    probe_spec.state.checkpoint_dir = tmp.0.clone();
+    probe_spec.state.checkpoint_mirror = None;
+    let stage_opt = host.build_table_transform(&probe_spec, probe_tbl, table_ord).map_err(|e| {
+        ConnectorError::PreflightRejected(format!(
+            "DLQ replay on '{}' rejected: could not verify transform statelessness ({e})",
+            src_tid.qualified_name()
+        ))
+    })?;
+    if stage_opt.as_deref().is_some_and(|t| t.is_stateful() || t.has_persistent_checkpoint()) {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "DLQ replay on '{}' is rejected for stateful/checkpoint-backed transforms to prevent ring epoch mismatch",
+            src_tid.qualified_name()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

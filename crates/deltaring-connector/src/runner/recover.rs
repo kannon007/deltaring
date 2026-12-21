@@ -277,7 +277,7 @@ pub fn recover_quarantined_table(
     invalidate_table_fingerprint_state(&spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None)?;
     let eff_pk = eff_spec.pk_columns;
     let mut sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_pk, pipeline_id)?;
-    let eff_write_mode = if eff_pk.is_empty() && write_mode == WriteMode::Append {
+    let eff_write_mode = if write_mode == WriteMode::Append {
         WriteMode::OverwriteTable
     } else {
         write_mode

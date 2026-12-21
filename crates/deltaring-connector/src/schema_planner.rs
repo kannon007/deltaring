@@ -315,6 +315,11 @@ pub fn preflight_validate_pipeline(
     has_cdc_mutations: bool,
     require_exact_once: bool,
 ) -> Result<(), ConnectorError> {
+    if matches!(write_mode, WriteMode::OverwritePartition(_)) && !sink_caps.supports_partition_overwrite {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "table '{}': WriteMode::OverwritePartition requires sink capability supports_partition_overwrite", spec.id
+        )));
+    }
     if has_cdc_mutations
         && !source_caps.emits_unchanged_large_cols
         && !sink_caps.supports_partial_column_update

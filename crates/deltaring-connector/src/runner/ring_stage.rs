@@ -52,6 +52,7 @@ pub struct RingTransformStage {
     fail_closed_mask_cols: Option<Arc<RwLock<BTreeSet<String>>>>,
     preserve_row_meta: bool,
     partial_mask_read_cols: BTreeSet<String>,
+    output_pk_override: Option<Vec<String>>,
 }
 
 impl RingTransformStage {
@@ -67,7 +68,7 @@ impl RingTransformStage {
             last_watermark_ts: i64::MIN, watermark_cfg: None, max_observed_event_ts: i64::MIN,
             last_wm_ood_scaled: 0, prev_epoch_wm: (i64::MIN, i64::MIN, 0), pending_w2_staged: None,
             src_table_ids: BTreeMap::new(), gc_reaper: None, fail_closed_mask_cols: None,
-            preserve_row_meta, partial_mask_read_cols: BTreeSet::new(),
+            preserve_row_meta, partial_mask_read_cols: BTreeSet::new(), output_pk_override: None,
         }
     }
 
@@ -89,6 +90,7 @@ impl RingTransformStage {
         self
     }
     pub fn with_schema_probe(mut self, probe_fn: SchemaProbeFn) -> Self { self.schema_probe_fn = Some(probe_fn); self }
+    pub fn with_output_pk_override(mut self, pk_columns: Vec<String>) -> Self { self.output_pk_override = Some(pk_columns); self }
 
     fn restore_wm_and_runtime_on_err(&mut self, prev_wm: (i64, i64, i64)) {
         (self.last_watermark_ts, self.max_observed_event_ts, self.last_wm_ood_scaled) = prev_wm;
@@ -257,10 +259,11 @@ impl BatchTransformStage for RingTransformStage {
             Some(probe) => probe(&source_spec.schema)?,
             None => Arc::clone(&source_spec.schema),
         };
-        let pk_columns = if !source_spec.pk_columns.is_empty()
-            && source_spec.pk_columns.iter().all(|pk| out_schema.column_with_name(pk).is_some())
+        let candidate = self.output_pk_override.as_deref().unwrap_or(&source_spec.pk_columns);
+        let pk_columns = if !candidate.is_empty()
+            && candidate.iter().all(|pk| out_schema.column_with_name(pk).is_some())
         {
-            source_spec.pk_columns.clone()
+            candidate.to_vec()
         } else {
             Vec::new()
         };

@@ -378,4 +378,20 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         Ok(rep)
     }
+
+    pub(crate) fn check_truncate_allowed(&self, tid: &TableId) -> Result<(), ConnectorError> {
+        if let Some(target_sink_id) = self.route_to_table.get(tid) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "live CDC TRUNCATE on routed join source '{}' -> '{}' is rejected to prevent phantom join state corruption",
+                tid.qualified_name(), target_sink_id.qualified_name()
+            )));
+        }
+        if self.transforms.get(tid).is_some_and(|t| t.is_stateful() || t.has_persistent_checkpoint()) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "live CDC TRUNCATE on '{}' is rejected for stateful/checkpoint-backed transform; rebuild job state",
+                tid.qualified_name()
+            )));
+        }
+        Ok(())
+    }
 }

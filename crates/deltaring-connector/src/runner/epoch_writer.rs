@@ -150,6 +150,15 @@ pub(crate) fn dispatch_lowered_to_sink<K: TransactionalTableSink + ?Sized>(
     epoch_id: u64,
 ) -> Result<(), ConnectorError> {
     if let WriteMode::OverwritePartition(ref part) = write_mode {
+        if !lowered.ordered_op_batches.is_empty()
+            || lowered.upsert_batch.is_some()
+            || lowered.delete_key_batch.is_some()
+            || lowered.delete_exact_batch.is_some()
+        {
+            return Err(ConnectorError::InvalidInput(format!(
+                "WriteMode::OverwritePartition('{part}') only supports unit-positive append batches; got non-append lowered ops"
+            )));
+        }
         for b in &lowered.append_batches {
             let strict = rebind_strict_schema_if_clean(b, &sink_spec.schema)?;
             sink.write_op(SinkWriteOp::OverwritePartition { partition: part, batch: &strict })?;

@@ -177,14 +177,19 @@ pub fn run_job_dry_run(
     let write_mode = spec.write_mode.parse_write_mode()?;
     let mut source = host.open_batch_source(&spec.source, pipeline_id)?;
     let mut matched = discover_matched_tables(&mut *source, &spec.tables)?;
+    let transform_target = validate_matched_tables(spec, &matched)?;
     if let Some(ref tf) = opts.table_filter {
         matched.retain(|t| {
             t.id.qualified_name() == *tf
                 || format!("{}.{}", t.id.namespace, t.id.name) == *tf
                 || t.id.name == *tf
         });
+        if matched.is_empty() {
+            return Err(ConnectorError::InvalidInput(format!(
+                "table filter '{tf}' does not match any discovered source table"
+            )));
+        }
     }
-    let transform_target = validate_matched_tables(spec, &matched)?;
 
     let persisted_baselines = read_persisted_baselines_readonly(&spec.state.checkpoint_dir);
     let mut total_ledger = SyncIronLedger::default();

@@ -147,13 +147,13 @@ fn topology_is_stateful(topo: &PipelineTopology) -> bool {
         .any(|n| !STATELESS_OPERATOR_KINDS.contains(&n.operator_kind.as_str()))
 }
 
-pub(crate) fn probe_topology_schema(topo: &PipelineTopology, in_schema: &SchemaRef) -> Result<SchemaRef, ConnectorError> {
+pub(crate) fn probe_topology_schema(topo: &PipelineTopology, in_schema: &SchemaRef, table_id: u32) -> Result<SchemaRef, ConnectorError> {
     let assembled = PipelineAssembler::with_builtins_and_wasm()
         .map_err(|e| ConnectorError::Protocol(format!("probe assembler: {e}")))?
         .assemble(topo)
         .map_err(|e| ConnectorError::Protocol(format!("probe assemble: {e}")))?;
     let mut frame = DeltaBatch::try_new(
-        FrameEnvelope::new_data(topo.pipeline_id, 1, 0, 1, 0, 1, 0),
+        FrameEnvelope::new_data(topo.pipeline_id, table_id, 0, 1, 0, 1, 0),
         RecordBatch::new_empty(Arc::clone(in_schema)),
         None,
         None,
@@ -338,6 +338,9 @@ impl JobConnectorHost for DefaultJobHost {
                 stage = stage.with_wasm_reload(initial_gen, reload_fn);
             }
         }
+        if let Some(pk_ov) = topo_opt.as_ref().and_then(crate::pk_derive::derive_single_table_output_pk) {
+            stage = stage.with_output_pk_override(pk_ov);
+        }
         let callout_probe = is_primary.then(|| tx.callout.clone()).flatten();
         let topo_probe = topo_opt;
         let wasm_probe = is_primary.then(|| tx.wasm.clone()).flatten();
@@ -347,7 +350,7 @@ impl JobConnectorHost for DefaultJobHost {
                 None => Arc::clone(in_schema),
             };
             if let Some(ref t) = topo_probe {
-                s = probe_topology_schema(t, &s)?;
+                s = probe_topology_schema(t, &s, 1)?;
             }
             if standalone_wasm {
                 if let Some(ref w) = wasm_probe {

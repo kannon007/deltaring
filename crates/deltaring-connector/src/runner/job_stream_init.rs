@@ -258,7 +258,7 @@ pub(crate) fn compute_stream_resume_floor(
     }
     let is_join = spec.transform.as_ref().is_some_and(|t| t.join_route.is_some());
     let mut min_cur: Option<OpaqueCursor> = None;
-    let (mut has_unseeded, mut has_unseeded_non_backfill, mut incomparable) = (false, false, false);
+    let (mut has_unseeded, mut incomparable) = (false, false);
 
     for ts in matched {
         let key = if is_join { ts.id.canonical_key() } else { spec.sink.target_table_for(&ts.id).canonical_key() };
@@ -280,18 +280,14 @@ pub(crate) fn compute_stream_resume_floor(
             None => {
                 let will_backfill = backfill_tables.iter().any(|b| b.id == ts.id)
                     && !prog.is_some_and(|p| matches!(p.phase, SyncPhase::LiveStreaming | SyncPhase::CatchingUpToFence));
-                if spec.read_mode == JobReadMode::CdcOnly || !will_backfill {
+                if !will_backfill {
                     has_unseeded = true;
-                    if !will_backfill { has_unseeded_non_backfill = true; }
                 }
             }
         }
     }
-    if incomparable {
+    if incomparable || has_unseeded {
         return (None, false);
-    }
-    if has_unseeded {
-        return (None, !has_unseeded_non_backfill);
     }
     (min_cur, true)
 }

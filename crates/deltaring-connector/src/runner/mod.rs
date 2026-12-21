@@ -1,6 +1,7 @@
 //! Unified End-to-End Heterogeneous Sync Orchestration (`deltaring-connector::runner`).
 
 mod backfill_bg;
+mod backfill_driver;
 mod c2_guard;
 pub mod checkpoint_gc;
 mod checkpoint_store;

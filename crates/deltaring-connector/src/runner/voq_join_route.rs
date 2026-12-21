@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
 
-use crate::coordinator::TableVoqState;
+use crate::coordinator::{TableControlEvent, TableVoqSegment, TableVoqState};
 use crate::model::{
     deterministic_txn_label, ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode,
     SourceCapabilities, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
@@ -29,7 +29,7 @@ use crate::runner::pipeline_runner::{
     recover_table_crash_window, SyncRunnerConfig,
 };
 use crate::runner::ring_stage::BatchTransformStage;
-use crate::runner::voq_driver::{ManagedTableSink, MultiTableVoqDriver};
+use crate::runner::voq_driver::{ManagedTableSink, MultiTableVoqDriver, VoqRoundReport};
 
 /// Shared physical sink & stateful ring transform slot backing a 2-table streaming join
 /// (`route_to_table`: both source tables share ONE `sink_ord`, ONE `ring/t{sink_ord}/`,
@@ -171,30 +171,20 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         write_mode: WriteMode,
         mut transform: Box<dyn BatchTransformStage>,
     ) -> Result<(), ConnectorError> {
-        let sink_id = sink.table_id().clone();
-        if self.tables.contains_key(&left_spec.id)
-            || self.tables.contains_key(&right_spec.id)
-            || self.route_to_table.contains_key(&left_spec.id)
-            || self.route_to_table.contains_key(&right_spec.id)
+        let (sink_id, sink_key) = (sink.table_id().clone(), sink.table_id().canonical_key());
+        if self.tables.contains_key(&left_spec.id) || self.tables.contains_key(&right_spec.id)
+            || self.route_to_table.contains_key(&left_spec.id) || self.route_to_table.contains_key(&right_spec.id)
             || self.routed_sinks.contains_key(&sink_id)
         {
             return Err(ConnectorError::InvalidInput(format!(
-                "duplicate routed join registration for '{}' / '{}' -> '{}'",
-                left_spec.id, right_spec.id, sink_id
+                "duplicate routed join registration for '{}' / '{}' -> '{}'", left_spec.id, right_spec.id, sink_id
             )));
         }
-        let sink_key = sink_id.canonical_key();
         let ord = self.ckpt.allocate_table_ordinal(&sink_key);
         let (left_prog, right_prog) =
             self.routed_join_saved_leg_progress(&left_spec.id, &right_spec.id, &sink_key);
-        let left_q = left_prog.as_ref().and_then(|p| match &p.phase {
-            SyncPhase::Quarantined { reason } => Some(reason.clone()),
-            _ => None,
-        });
-        let right_q = right_prog.as_ref().and_then(|p| match &p.phase {
-            SyncPhase::Quarantined { reason } => Some(reason.clone()),
-            _ => None,
-        });
+        let left_q = left_prog.as_ref().and_then(|p| match &p.phase { SyncPhase::Quarantined { reason } => Some(reason.clone()), _ => None });
+        let right_q = right_prog.as_ref().and_then(|p| match &p.phase { SyncPhase::Quarantined { reason } => Some(reason.clone()), _ => None });
         let left_cur = left_prog.and_then(|p| p.committed_cursor);
         let right_cur = right_prog.and_then(|p| p.committed_cursor);
         let both_q = left_q.is_some() && right_q.is_some() && !self.ckpt.has_pending_token_for(&sink_id);
@@ -275,35 +265,24 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         ids
     }
 
-    pub fn table_voq_state(&self, source_table: &TableId) -> Option<&TableVoqState> {
-        self.voq.table_state(source_table)
-    }
-
-    pub fn iron_ledger(&self) -> &SyncIronLedger {
-        &self.ckpt.iron_ledger
-    }
-
-    pub fn checkpoint(&self) -> &PersistedSyncCheckpoint {
-        &self.ckpt
-    }
+    pub fn table_voq_state(&self, source_table: &TableId) -> Option<&TableVoqState> { self.voq.table_state(source_table) }
+    pub fn iron_ledger(&self) -> &SyncIronLedger { &self.ckpt.iron_ledger }
+    pub fn checkpoint(&self) -> &PersistedSyncCheckpoint { &self.ckpt }
 
     pub fn active_table_ids(&self) -> Vec<TableId> {
-        self.all_registered_source_tables()
-            .into_iter()
+        self.all_registered_source_tables().into_iter()
             .filter(|tid| !matches!(self.voq.table_state(tid), Some(TableVoqState::Quarantined { .. })))
             .collect()
     }
 
     pub fn quarantined_table_ids(&self) -> Vec<TableId> {
-        self.all_registered_source_tables()
-            .into_iter()
+        self.all_registered_source_tables().into_iter()
             .filter(|tid| matches!(self.voq.table_state(tid), Some(TableVoqState::Quarantined { .. })))
             .collect()
     }
 
     pub fn backfilling_table_ids(&self) -> Vec<TableId> {
-        self.all_registered_source_tables()
-            .into_iter()
+        self.all_registered_source_tables().into_iter()
             .filter(|tid| matches!(self.voq.table_state(tid), Some(TableVoqState::Backfilling { .. })))
             .collect()
     }
@@ -316,6 +295,25 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         Ok(latest)
     }
 
+    pub(crate) fn quarantine_routed_siblings_on_truncate(
+        &mut self, tid: &TableId, msg: &str, seg: Option<&TableVoqSegment>, rep: &mut VoqRoundReport,
+    ) -> Result<(), ConnectorError> {
+        if !matches!(seg, Some(TableVoqSegment::Control(TableControlEvent::Truncated { .. }))) { return Ok(()); }
+        let Some(target_sink_id) = self.route_to_table.get(tid).cloned() else { return Ok(()); };
+        let siblings: Vec<TableId> = self.route_to_table.iter()
+            .filter(|(k, v)| *v == &target_sink_id && *k != tid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for sib in siblings {
+            if !matches!(self.voq.table_state(&sib), Some(TableVoqState::Quarantined { .. })) {
+                self.voq.restore_quarantined(&sib, msg.to_string())?;
+                self.persist_quarantine(&sib, msg.to_string())?;
+                rep.newly_quarantined.push(sib);
+            }
+        }
+        Ok(())
+    }
+
     /// Flushes batches from one side of a 2-table `route_to_table` streaming join through the
     /// shared target sink & shared `RingTransformStage` (`ring/t{sink_ord}/`).
     pub(crate) fn flush_routed_join_batches(
@@ -326,6 +324,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         override_mode: Option<WriteMode>,
         explicit_cursor: Option<OpaqueCursor>,
     ) -> Result<Vec<RecordBatch>, ConnectorError> {
+        if matches!(override_mode, Some(WriteMode::OverwriteTable | WriteMode::OverwritePartition(_))) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "destructive overwrite on routed join '{}' -> '{}' is rejected to prevent phantom join state",
+                source_table.qualified_name(), target_sink_id.qualified_name()
+            )));
+        }
         if self.is_blocked_by_sibling_fence(source_table) {
             return Err(ConnectorError::Transport(format!(
                 "routed join sink '{}' has a pending inflight epoch fence owned by sibling source table",

@@ -284,10 +284,7 @@ pub fn run_table_snapshot_sync_with_options<
             &cbs, &sink_spec, sink, &mut ckpt, ckpt_store, mode, prog, cfg,
             opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(),
         )?;
-        if report.dlq_batches.len() < MAX_REPORT_DLQ_BATCHES {
-            let room = MAX_REPORT_DLQ_BATCHES - report.dlq_batches.len();
-            report.dlq_batches.extend(dlqs.into_iter().take(room));
-        }
+        append_report_dlq(&mut report, dlqs);
         report.epochs_committed += 1;
         report.splits_committed += 1;
         report.iron_ledger = ckpt.iron_ledger.clone();
@@ -298,13 +295,18 @@ pub fn run_table_snapshot_sync_with_options<
 }
 
 pub(crate) fn effective_split_write_mode(first_split: bool, cfg: &SyncRunnerConfig, sink_spec: &TableSpec) -> WriteMode {
-    if first_split && cfg.write_mode == WriteMode::OverwriteTable {
-        WriteMode::OverwriteTable
-    } else if cfg.write_mode == WriteMode::OverwriteTable {
-        if sink_spec.pk_columns.is_empty() { WriteMode::Append } else { WriteMode::Upsert }
-    } else {
-        cfg.write_mode.clone()
+    match &cfg.write_mode {
+        WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) if first_split => cfg.write_mode.clone(),
+        WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) => {
+            if sink_spec.pk_columns.is_empty() { WriteMode::Append } else { WriteMode::Upsert }
+        }
+        other => other.clone(),
     }
+}
+
+fn append_report_dlq(report: &mut SyncRunReport, dlqs: Vec<arrow_array::RecordBatch>) {
+    let room = MAX_REPORT_DLQ_BATCHES.saturating_sub(report.dlq_batches.len());
+    if room > 0 { report.dlq_batches.extend(dlqs.into_iter().take(room)); }
 }
 
 fn split_progress_committed_cursor(cfg: &SyncRunnerConfig, inc_cur: &Option<OpaqueCursor>) -> Option<OpaqueCursor> {
@@ -345,7 +347,7 @@ where
     let (_, dlqs) = commit_changelog_epoch_with_hooks(
         &cbs, sink_spec, sink, ckpt, ckpt_store, mode, prog, cfg, transform, fingerprint,
     )?;
-    report.dlq_batches.extend(dlqs);
+    append_report_dlq(report, dlqs);
     report.epochs_committed += 1;
     report.splits_committed += splits;
     report.iron_ledger = ckpt.iron_ledger.clone();
@@ -382,9 +384,9 @@ where
         high_fence,
         committed_cursor: final_committed_cursor,
     };
-    if first_split && cfg.write_mode == WriteMode::OverwriteTable {
+    if first_split && matches!(cfg.write_mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
         let _ = commit_changelog_epoch_with_hooks(
-            &[], sink_spec, sink, ckpt, ckpt_store, WriteMode::OverwriteTable,
+            &[], sink_spec, sink, ckpt, ckpt_store, cfg.write_mode.clone(),
             final_prog, cfg, transform, fingerprint,
         )?;
         report.epochs_committed += 1;

@@ -219,12 +219,11 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             self.voq.record_table_error(tid, &msg)?
         };
         if quarantined {
-            self.persist_quarantine(tid, msg)?;
+            self.persist_quarantine(tid, msg.clone())?;
             rep.newly_quarantined.push(tid.clone());
+            self.quarantine_routed_siblings_on_truncate(tid, &msg, requeue_seg.as_ref(), rep)?;
         } else if !in_w2 {
-            if let Some(seg) = requeue_seg {
-                self.voq.requeue_segment_front(tid, seg);
-            }
+            if let Some(seg) = requeue_seg { self.voq.requeue_segment_front(tid, seg); }
         }
         Ok(())
     }
@@ -239,6 +238,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 self.flush_batches_for_table(tid, batches, None, None).map(|d| (false, d))
             }
             TableVoqSegment::Control(TableControlEvent::Truncated { cursor }) => {
+                self.check_truncate_allowed(tid)?;
                 self.drain_window2_pending_for_table(tid)?;
                 let _ = self.invalidate_table_fingerprint_and_checksums(tid, true)?;
                 self.flush_batches_for_table(tid, Vec::new(), Some(WriteMode::OverwriteTable), Some(cursor))

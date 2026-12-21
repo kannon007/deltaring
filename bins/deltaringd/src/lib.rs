@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 mod callout_host;
+mod pk_derive;
 pub mod signals;
 pub mod transform_host;
 mod transform_m2;

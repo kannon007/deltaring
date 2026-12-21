@@ -213,14 +213,15 @@ pub fn run_job_reconcile(
 
     let mut source = host.open_batch_source(&spec.source, pipeline_id)?;
     let mut matched = discover_matched_tables(&mut *source, &spec.tables)?;
+    let transform_target = validate_matched_tables(spec, &matched)?;
     if let Some(ref tf) = opts.table_filter {
         matched.retain(|t| {
-            t.id.qualified_name() == *tf
-                || format!("{}.{}", t.id.namespace, t.id.name) == *tf
-                || t.id.name == *tf
+            t.id.qualified_name() == *tf || format!("{}.{}", t.id.namespace, t.id.name) == *tf || t.id.name == *tf
         });
+        if matched.is_empty() {
+            return Err(ConnectorError::InvalidInput(format!("table filter '{tf}' does not match any discovered source table")));
+        }
     }
-    let transform_target = validate_matched_tables(spec, &matched)?;
     let limiter = TokenBucketLimiter::new(spec.limits.max_rows_per_sec, spec.limits.max_bytes_per_sec);
 
     let _tx_ro_dir = ScopedTempDir::new("reconcile_tx_ro");

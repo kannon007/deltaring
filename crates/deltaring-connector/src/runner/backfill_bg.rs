@@ -12,17 +12,10 @@ use std::time::Duration;
 
 use deltaring_core::DeltaBatch;
 
-use crate::model::{
-    ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SplitCursor, SplitDesc, SyncPhase,
-    TableId, TableSpec, TableSyncProgress,
-};
-use crate::runner::checkpoint_store::SyncCheckpointStore;
-use crate::runner::pipeline_runner::{commit_changelog_epoch_with_hooks, SyncRunnerConfig};
-use crate::runner::snapshot_runner::effective_split_write_mode;
+use crate::model::{ConnectorError, OpaqueCursor, SplitCursor, SplitDesc, TableId, TableSpec};
 use crate::runner::split_pool::{
     run_parallel_split_pool, AdaptiveChunkController, TokenBucketLimiter,
 };
-use crate::runner::voq_driver::MultiTableVoqDriver;
 use crate::source_api::ManagedBatchSource;
 
 pub enum BackfillMsg {
@@ -44,6 +37,8 @@ pub enum BackfillMsg {
 
 struct ActiveBackfillTask {
     low_fence: OpaqueCursor,
+    is_recovery: bool,
+    used_exported_snapshot: bool,
     stop: Arc<AtomicBool>,
     rx: Option<mpsc::Receiver<BackfillMsg>>,
     handle: Option<JoinHandle<()>>,
@@ -93,8 +88,35 @@ impl BackgroundBackfillManager {
         self.tasks.get(table).map(|t| &t.low_fence)
     }
 
+    pub fn is_recovery_of(&self, table: &TableId) -> bool {
+        self.tasks.get(table).is_some_and(|t| t.is_recovery)
+    }
+
+    pub fn used_exported_snapshot_of(&self, table: &TableId) -> bool {
+        self.tasks.get(table).is_some_and(|t| t.used_exported_snapshot)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn spawn_table_backfill(
+        &mut self,
+        src_spec: TableSpec,
+        low_fence: OpaqueCursor,
+        enumerator: Box<dyn ManagedBatchSource>,
+        workers: Vec<Box<dyn ManagedBatchSource>>,
+        initial_split_cursor: Option<SplitCursor>,
+        min_rows: usize,
+        max_rows: usize,
+        target_latency_ms: u64,
+        max_reorder_bytes: usize,
+    ) -> Result<(), ConnectorError> {
+        self.spawn_table_backfill_with_flags(
+            src_spec, low_fence, enumerator, workers, initial_split_cursor,
+            min_rows, max_rows, target_latency_ms, max_reorder_bytes, false, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_table_backfill_with_flags(
         &mut self,
         src_spec: TableSpec,
         low_fence: OpaqueCursor,
@@ -105,6 +127,8 @@ impl BackgroundBackfillManager {
         max_rows: usize,
         target_latency_ms: u64,
         max_reorder_bytes: usize,
+        is_recovery: bool,
+        used_exported_snapshot: bool,
     ) -> Result<(), ConnectorError> {
         if self.tasks.contains_key(&src_spec.id) {
             return Ok(());
@@ -181,7 +205,9 @@ impl BackgroundBackfillManager {
 
         self.tasks.insert(
             table_id,
-            ActiveBackfillTask { low_fence, stop, rx: Some(rx), handle: Some(handle) },
+            ActiveBackfillTask {
+                low_fence, is_recovery, used_exported_snapshot, stop, rx: Some(rx), handle: Some(handle),
+            },
         );
         Ok(())
     }
@@ -267,114 +293,4 @@ fn run_inline_bg_splits(
         cur = Some(next_cur);
     }
     Ok((cur, true))
-}
-
-impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
-    /// Places a newly added or recovered table into `TableVoqState::Backfilling` and durably
-    /// persists `SyncPhase::EnumeratingSplits` with `low_fence` BEFORE spawning background reads.
-    pub fn begin_table_backfill(
-        &mut self,
-        source_table: &TableId,
-        low_fence: OpaqueCursor,
-    ) -> Result<(), ConnectorError> {
-        if self.voq.table_state(source_table).is_none() {
-            return Err(ConnectorError::InvalidInput(format!("unregistered table '{source_table}'")));
-        }
-        let mut staged = self.ckpt.clone();
-        if let Some(entry) = self.tables.get(source_table) {
-            let tbl_key = entry.sink.table_id().canonical_key();
-            staged.state.table_progress.insert(
-                tbl_key,
-                TableSyncProgress {
-                    phase: SyncPhase::EnumeratingSplits,
-                    split_cursor: None,
-                    inflight_splits: Vec::new(),
-                    high_fence: None,
-                    committed_cursor: Some(low_fence.clone()),
-                },
-            );
-            self.ckpt_store.save(&staged)?;
-        }
-        self.voq.begin_table_backfill(source_table, low_fence)?;
-        self.ckpt = staged;
-        Ok(())
-    }
-
-    /// Commits one ordered snapshot split chunk delivered from [`BackgroundBackfillManager`]
-    /// on the single-writer main loop.
-    pub fn commit_backfill_chunk(
-        &mut self,
-        source_table: &TableId,
-        split_desc: SplitDesc,
-        next_cursor: SplitCursor,
-        batches: Vec<DeltaBatch>,
-        low_fence: &OpaqueCursor,
-    ) -> Result<(), ConnectorError> {
-        let Some(entry) = self.tables.get_mut(source_table) else { return Ok(()); };
-        let tbl_key = entry.sink.table_id().canonical_key();
-        let first_split = self
-            .ckpt
-            .state
-            .table_progress
-            .get(&tbl_key)
-            .and_then(|p| p.split_cursor.as_ref())
-            .is_none();
-        let cbs: Vec<ChangelogBatch> = batches.into_iter().map(ChangelogBatch::from_deltaring).collect();
-        let cfg = SyncRunnerConfig {
-            pipeline_id: self.pipeline_id,
-            table_ord: entry.table_ord,
-            read_mode: ReadMode::SnapshotThenCdc,
-            write_mode: entry.write_mode.clone(),
-            drop_policy: self.drop_policy,
-            low_fence: Some(low_fence.clone()),
-            ..Default::default()
-        };
-        let eff_mode = effective_split_write_mode(first_split, &cfg, &entry.sink_spec);
-        let prog = TableSyncProgress {
-            phase: SyncPhase::EnumeratingSplits,
-            split_cursor: Some(next_cursor),
-            inflight_splits: vec![split_desc],
-            high_fence: None,
-            committed_cursor: Some(low_fence.clone()),
-        };
-        let stage = self.transforms.get_mut(source_table).map(|b| b.as_mut());
-        let fp = self.fingerprints.get_mut(source_table);
-        let _ = commit_changelog_epoch_with_hooks(
-            &cbs, &entry.sink_spec, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store,
-            eff_mode, prog, &cfg, stage, fp,
-        )?;
-        Ok(())
-    }
-
-    /// Finishes background backfill for `source_table`, draining any Fjall-spilled live CDC backlog
-    /// into `ActiveInMemory` and transitioning to `CatchingUpToFence` or `LiveStreaming`.
-    pub fn complete_table_backfill(
-        &mut self,
-        source_table: &TableId,
-        low_fence: OpaqueCursor,
-        high_fence: Option<OpaqueCursor>,
-    ) -> Result<usize, ConnectorError> {
-        let replayed = self.voq.finish_table_backfill(source_table)?;
-        if let Some(entry) = self.tables.get(source_table) {
-            let tbl_key = entry.sink.table_id().canonical_key();
-            let has_overlap = high_fence.as_ref().is_some_and(|hf| hf != &low_fence);
-            self.ckpt.state.table_progress.insert(
-                tbl_key,
-                TableSyncProgress {
-                    phase: if has_overlap { SyncPhase::CatchingUpToFence } else { SyncPhase::LiveStreaming },
-                    split_cursor: None,
-                    inflight_splits: Vec::new(),
-                    high_fence,
-                    committed_cursor: Some(low_fence),
-                },
-            );
-            self.ckpt_store.save(&self.ckpt)?;
-        }
-        Ok(replayed)
-    }
-
-    pub fn fail_table_backfill(&mut self, source_table: &TableId, reason: String) -> Result<(), ConnectorError> {
-        self.voq.restore_quarantined(source_table, reason.clone())?;
-        self.persist_quarantine(source_table, reason)
-    }
 }

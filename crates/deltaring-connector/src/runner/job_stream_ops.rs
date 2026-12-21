@@ -243,9 +243,10 @@ pub(crate) fn start_background_table_backfill(
         if !is_recovery { let _ = driver.unregister_table(&tspec.id); }
         return Err(e);
     }
-    if let Err(e) = bg_backfill.spawn_table_backfill(
+    if let Err(e) = bg_backfill.spawn_table_backfill_with_flags(
         tspec.clone(), low_fence, enumerator, workers, None, spec.limits.min_split_target_rows,
         spec.limits.split_target_rows, spec.limits.split_target_latency_ms, spec.limits.max_txn_mem_bytes,
+        is_recovery, exported_sid.is_some(),
     ) {
         let _ = driver.fail_table_backfill(&tspec.id, format!("spawn background backfill failed: {e}"));
         if !is_recovery { let _ = driver.unregister_table(&tspec.id); }
@@ -268,9 +269,9 @@ pub(crate) fn poll_background_backfill(
         match msg {
             BackfillMsg::Chunk { table, split_desc, next_cursor, batches } => {
                 if let Some(lf) = bg_backfill.low_fence_of(&table).cloned() {
-                    if let Err(e) = driver.commit_backfill_chunk(&table, split_desc, next_cursor, batches, &lf) {
-                        let reason = format!("background backfill commit failed: {e}");
-                        driver.fail_table_backfill(&table, reason)?;
+                    let is_rec = bg_backfill.is_recovery_of(&table);
+                    if let Err(e) = driver.commit_backfill_chunk_for_recovery(&table, split_desc, next_cursor, batches, &lf, is_rec) {
+                        driver.fail_table_backfill(&table, format!("background backfill commit failed: {e}"))?;
                         bg_backfill.complete_task(&table);
                         sync_status_from_driver(status, driver);
                         webhook.observe_status(status, &[table.qualified_name()]);
@@ -282,8 +283,15 @@ pub(crate) fn poll_background_backfill(
             }
             BackfillMsg::Finished { table, .. } => {
                 if let Some(lf) = bg_backfill.low_fence_of(&table).cloned() {
-                    let hf = Some(cdc.fence_cursor()?.cursor().clone());
-                    let _ = driver.complete_table_backfill(&table, lf, hf)?;
+                    let (is_rec, used_exp) = (bg_backfill.is_recovery_of(&table), bg_backfill.used_exported_snapshot_of(&table));
+                    let hf = if used_exp { Some(lf.clone()) } else { Some(cdc.fence_cursor()?.cursor().clone()) };
+                    if let Err(e) = driver.complete_table_backfill_with_recovery(&table, lf, hf, is_rec) {
+                        driver.fail_table_backfill(&table, format!("background backfill finalize failed: {e}"))?;
+                        bg_backfill.complete_task(&table);
+                        sync_status_from_driver(status, driver);
+                        webhook.observe_status(status, &[table.qualified_name()]);
+                        continue;
+                    }
                 }
                 bg_backfill.complete_task(&table);
             }
@@ -301,18 +309,11 @@ pub(crate) fn poll_background_backfill(
 /// Handles `--online` `recover_table.trigger` requests for quarantined tables.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_online_recover_requests(
-    spec: &JobSpec,
-    requests: &[String],
-    host: &mut dyn JobConnectorHost,
-    cdc: &mut dyn MultiplexedCdcStream,
-    driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>,
-    bg_backfill: &mut BackgroundBackfillManager,
-    fjall: &Arc<dyn StateStore>,
-    status: &mut JobStatus,
+    spec: &JobSpec, requests: &[String], host: &mut dyn JobConnectorHost, cdc: &mut dyn MultiplexedCdcStream,
+    driver: &mut MultiTableVoqDriver<FsSyncCheckpointStore>, bg_backfill: &mut BackgroundBackfillManager,
+    fjall: &Arc<dyn StateStore>, status: &mut JobStatus,
 ) {
-    if requests.is_empty() {
-        return;
-    }
+    if requests.is_empty() { return; }
     let pipeline_id = spec.resolved_pipeline_id();
     let secrets = spec.secret_values();
     let write_mode = match spec.write_mode.parse_write_mode() {

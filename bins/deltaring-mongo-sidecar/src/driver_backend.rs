@@ -184,6 +184,29 @@ impl OfficialMongoBackend {
         self.cs_stream = Some(stream);
         Ok(())
     }
+
+    fn probe_live_resume_token(&self) -> Result<Vec<u8>, ConnectorError> {
+        self.ensure_replset_for_cdc()?;
+        let db = self.client.database(&self.cfg.database);
+        let op_timeout = self.change_stream_timeout();
+        let tok_opt = self
+            .rt
+            .block_on(async {
+                tokio::time::timeout(op_timeout, async {
+                    let stream = db.watch().await?;
+                    let tok = stream.resume_token();
+                    drop(stream);
+                    Ok::<_, mongodb::error::Error>(tok)
+                })
+                .await
+            })
+            .map_err(|_| ConnectorError::Transport("MongoDB Change Stream watch timed out".into()))?
+            .map_err(|e| self.scrub_err("MongoDB Change Stream watch failed", e))?;
+        let tok = tok_opt.ok_or_else(|| {
+            ConnectorError::Protocol("MongoDB Change Stream missing postBatchResumeToken".into())
+        })?;
+        encode_resume_token(&tok)
+    }
 }
 
 impl Drop for OfficialMongoBackend {
@@ -251,13 +274,10 @@ impl MongoCollectionBackend for OfficialMongoBackend {
     fn ack_resume_token(&mut self, _token: u64) -> Result<(), ConnectorError> { Ok(()) }
 
     fn latest_resume_cursor(&mut self) -> Result<OpaqueCursor, ConnectorError> {
-        self.ensure_replset_for_cdc()?;
+        let tok = self.probe_live_resume_token()?;
         if self.cs_last_resume_token.is_none() {
-            self.open_change_stream(None, false)?;
+            self.cs_last_resume_token = Some(tok.clone());
         }
-        let tok = self.cs_last_resume_token.clone().ok_or_else(|| {
-            ConnectorError::Protocol("MongoDB Change Stream missing postBatchResumeToken".into())
-        })?;
         Ok(OpaqueCursor::opaque_token(tok))
     }
 
@@ -446,5 +466,66 @@ mod tests {
             Some(b"resume_tok_2".as_slice()),
             "ack_resume_cursor MUST NOT regress live cs_last_resume_token"
         );
+    }
+
+    #[test]
+    fn r12_p1_1_latest_resume_cursor_always_probes_live_server_without_returning_stale_cache() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let opts = ClientOptions::builder()
+            .hosts(vec![ServerAddress::Tcp { host: "127.0.0.1".into(), port: Some(1) }])
+            .direct_connection(Some(true))
+            .server_selection_timeout(Some(Duration::from_millis(120)))
+            .connect_timeout(Some(Duration::from_millis(100)))
+            .build();
+        let client = {
+            let _enter = rt.enter();
+            Client::with_options(opts).unwrap()
+        };
+        let cfg = SidecarMongoConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            database: "testdb".into(),
+            username: None,
+            password: None,
+            auth_source: "admin".into(),
+            connect_timeout: Duration::from_millis(100),
+            io_timeout: Duration::from_millis(150),
+            change_stream_max_await_ms: 50,
+            schema_mode: MongoSchemaMode::default(),
+            full_document_update_lookup: true,
+            tls: SidecarTlsEnv::default(),
+        };
+        let mut backend = OfficialMongoBackend {
+            cs_stream: None,
+            client,
+            rt,
+            cfg,
+            _pem_guard: TempPemGuard::default(),
+            replica_set_name: Some("rs0".into()),
+            is_writable_primary: true,
+            max_bson_object_size: DEFAULT_MAX_BSON_OBJECT_SIZE,
+            cs_last_resume_token: Some(b"stale_T1".to_vec()),
+            cs_seek_after: None,
+            cs_start_after_invalidate: false,
+            cs_event_seq: 0,
+        };
+
+        // Even with cs_last_resume_token populated, latest_resume_cursor MUST probe MongoDB
+        // (failing with Transport against unreachable port 1 instead of returning stale_T1!),
+        // and MUST NOT wipe/regress cs_last_resume_token.
+        let err = backend
+            .latest_resume_cursor()
+            .expect_err("latest_resume_cursor MUST probe live server rather than return stale cached token");
+        assert!(matches!(err, ConnectorError::Transport(_)), "expected Transport error, got {err:?}");
+        assert_eq!(
+            backend.cs_last_resume_token.as_deref(),
+            Some(b"stale_T1".as_slice()),
+            "probing latest_resume_cursor MUST NOT regress or clear cs_last_resume_token"
+        );
+
+        // Standalone server must still be rejected with PreflightRejected.
+        backend.replica_set_name = None;
+        let err_standalone = backend.latest_resume_cursor().unwrap_err();
+        assert!(matches!(err_standalone, ConnectorError::PreflightRejected(_)), "got {err_standalone:?}");
     }
 }

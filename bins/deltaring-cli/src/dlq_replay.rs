@@ -25,7 +25,9 @@ use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
 use serde::Serialize;
 
 use crate::cli_ops::DlqReplayArgs;
-use crate::dlq_replay_resolve::resolve_replay_source;
+use crate::dlq_replay_resolve::{
+    ensure_dlq_replay_table_not_stateful, resolve_replay_source, validate_dlq_replay_job,
+};
 
 #[derive(Serialize)]
 struct DlqReplayReport {
@@ -90,6 +92,11 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
         }
     };
     let spec = &bundle.spec;
+    if let Err(e) = validate_dlq_replay_job(spec) {
+        let je = map_connector_err(spec, e);
+        eprintln!("error: {je}");
+        return ExitCode::from(je.exit_code);
+    }
     let _daemon_lock = match acquire_daemon_lock_and_probe_fjall(&spec.state.checkpoint_dir) {
         Ok(lock) => lock,
         Err(e) => {
@@ -208,6 +215,14 @@ pub(crate) fn cmd_dlq_replay(args: &DlqReplayArgs) -> ExitCode {
             },
             Err(e) => { eprintln!("error: {}", map_connector_err(spec, e)); return ExitCode::FAILURE; }
         };
+        let probe_tbl = src_spec_opt.clone().unwrap_or_else(|| {
+            TableSpec::new(src_tid.clone(), sink_spec.schema.clone(), sink_spec.pk_columns.clone())
+        });
+        if let Err(e) = ensure_dlq_replay_table_not_stateful(spec, &mut host, &src_tid, &probe_tbl, ord) {
+            let je = map_connector_err(spec, e);
+            eprintln!("error: {je}");
+            return ExitCode::from(je.exit_code);
+        }
         let mut transform = if let Some(ref p_spec) = privacy_replay_spec(spec, &src_tid) {
             let p_tbl = TableSpec::new(src_tid.clone(), sink_spec.schema.clone(), sink_spec.pk_columns.clone());
             match host.build_table_transform(p_spec, &p_tbl, ord) {
@@ -401,5 +416,73 @@ state:
             std::slice::from_ref(&src_users),
         );
         assert_eq!(resolved, Some(src_users));
+    }
+
+    #[test]
+    fn r12_p0_4_dlq_replay_rejects_join_route_ring_manifest_and_stateful_transform() {
+        use arrow_schema::{DataType, Field, Schema};
+        use deltaring_connector::ConnectorError;
+        use deltaring_state::ScopedTempDir;
+        use std::sync::Arc;
+
+        let dir = ScopedTempDir::new("r12_p0_4_dlq_guards");
+        let ckpt_str = dir.path().to_string_lossy().replace('\\', "/");
+
+        // 1) join_route rejected upfront
+        let join_yaml = format!(
+            "version: 1\nname: dlq_join_rej\nread_mode: cdc_only\nwrite_mode: upsert\n\
+             source:\n  kind: postgres\n  host: 127.0.0.1\n  database: db\n  user: u\n  slot_name: s\n  publication: p\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n\
+             transform:\n  join_route:\n    tables: [orders, users]\n    target_table: joined\n  sql: \"SELECT o.id FROM orders o JOIN users u ON o.id = u.id\"\n\
+             state:\n  checkpoint_dir: \"{ckpt_str}\"\n"
+        );
+        let join_spec = parse_job_yaml_expanded(&join_yaml).unwrap();
+        let err_join = validate_dlq_replay_job(&join_spec).unwrap_err();
+        assert!(matches!(err_join, ConnectorError::PreflightRejected(_)), "got {err_join}");
+
+        // 2) Existing ring/t{ord}/manifest.json rejected even if YAML has no transform
+        let plain_yaml = format!(
+            "version: 1\nname: dlq_ring_manifest\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n\
+             state:\n  checkpoint_dir: \"{ckpt_str}\"\n"
+        );
+        let plain_spec = parse_job_yaml_expanded(&plain_yaml).unwrap();
+        let mut host = DefaultJobHost::new(None, None);
+        let tid = TableId::new("public", "ticks");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("sym", DataType::Utf8View, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("vol", DataType::Float64, false),
+        ]));
+        let tspec = TableSpec::new(tid.clone(), Arc::clone(&schema), vec!["sym".into()]);
+        // Without ring manifest -> allowed
+        ensure_dlq_replay_table_not_stateful(&plain_spec, &mut host, &tid, &tspec, 1).unwrap();
+        // With ring/t1/manifest.json -> rejected!
+        let ring_dir = dir.path().join("ring").join("t1");
+        fs::create_dir_all(&ring_dir).unwrap();
+        fs::write(ring_dir.join("manifest.json"), b"{}").unwrap();
+        let err_ring = ensure_dlq_replay_table_not_stateful(&plain_spec, &mut host, &tid, &tspec, 1).unwrap_err();
+        assert!(matches!(err_ring, ConnectorError::PreflightRejected(_)), "got {err_ring}");
+
+        // 3) Stateful transform.sql (TUMBLE) rejected even before ring manifest exists; sibling table allowed!
+        let win_yaml = format!(
+            "version: 1\nname: dlq_stateful_sql\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n\
+             transform:\n  table: public.ticks\n  sql: \"SELECT sym, TUMBLE(ts, INTERVAL '1 minute') AS window_start, SUM(vol) AS total_vol FROM ticks GROUP BY sym, TUMBLE(ts, INTERVAL '1 minute')\"\n\
+             state:\n  checkpoint_dir: \"{ckpt_str}\"\n"
+        );
+        let win_spec = parse_job_yaml_expanded(&win_yaml).unwrap();
+        let err_win = ensure_dlq_replay_table_not_stateful(&win_spec, &mut host, &tid, &tspec, 2).unwrap_err();
+        assert!(
+            matches!(&err_win, ConnectorError::PreflightRejected(m) if m.contains("stateful/checkpoint-backed")),
+            "expected stateful rejection, got {err_win}"
+        );
+
+        let sibling_tid = TableId::new("public", "users");
+        let sibling_spec = TableSpec::new(sibling_tid.clone(), schema, vec!["sym".into()]);
+        ensure_dlq_replay_table_not_stateful(&win_spec, &mut host, &sibling_tid, &sibling_spec, 3)
+            .expect("unrelated sibling table without stateful transform MUST still be allowed");
     }
 }

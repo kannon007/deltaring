@@ -281,16 +281,19 @@ pub(crate) fn build_routed_join_stage(
 
     let mut stage = RingTransformStage::new(pipeline_id, sink_ord, true, runtime, ckpt_coord)
         .with_source_table_ids(src_ids)
-        .with_gc_reaper(reaper);
+        .with_gc_reaper(reaper)
+        .with_output_pk_override(crate::pk_derive::derive_join_output_pk(&topo, left, right));
     if let Some(ref wm) = tx.watermark {
         stage = stage.with_watermark(wm.clone());
     }
     if let Some(fc) = fail_closed_mask_cols {
         stage = stage.with_fail_closed_mask_cols(fc);
     }
+    let (probe_tid, probe_override_schema) = crate::pk_derive::join_probe_left_binding(&topo, right);
     let probe_topo = topo;
     stage = stage.with_schema_probe(Box::new(move |in_schema: &SchemaRef| {
-        crate::transform_host::probe_topology_schema(&probe_topo, in_schema)
+        let eff_in = probe_override_schema.as_ref().unwrap_or(in_schema);
+        crate::transform_host::probe_topology_schema(&probe_topo, eff_in, probe_tid)
     }));
     Ok(Box::new(stage))
 }

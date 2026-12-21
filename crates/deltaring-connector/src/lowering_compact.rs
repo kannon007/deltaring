@@ -141,14 +141,13 @@ pub(crate) fn compact_keyed_pk(
         });
         b.abs_in += mag;
         let rk = kinds.get(r).copied().flatten();
-        if w < 0
-            && rk == Some(RowKind::UpdateBefore as u8)
-            && !non_pk_indices.is_empty()
-            && non_pk_indices.iter().all(|&i| combined.column(i).is_null(r))
-            && r + 1 < weights.len()
-            && weights[r + 1] > 0
-            && pk_key == pk_rows.row(r + 1)
-        {
+        if w < 0 && rk == Some(RowKind::UpdateBefore as u8) {
+            b.variants.zero_positive_weights();
+            if r + 1 < weights.len() && weights[r + 1] > 0 && pk_key == pk_rows.row(r + 1) {
+                continue;
+            }
+            b.last_neg_idx = Some(r as u32);
+            b.tombstone_delete_idx = Some(r as u32);
             continue;
         }
         let full_key = full_rows.row(r);

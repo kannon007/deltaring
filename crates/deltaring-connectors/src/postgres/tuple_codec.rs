@@ -75,6 +75,7 @@ pub(crate) fn decode_tuple_to_row(
             TupleField::Binary(b) => resolved.push(CachedCol::Binary(b.to_vec())),
             TupleField::UnchangedToast => {
                 let prev = fallback_old
+                    .filter(|fb| fb.len() == fields.len())
                     .and_then(|fb| fb.get(i))
                     .filter(|c| !matches!(c, CachedCol::Unknown))
                     .cloned()
@@ -570,5 +571,59 @@ mod tests {
         assert!(db.payload.column(0).is_null(0));
         assert!(db.payload.column(1).is_null(0));
         assert!(db.payload.column(2).is_null(0));
+    }
+
+    #[test]
+    fn decode_tuple_to_row_rejects_mismatched_length_fallback_for_unchanged_toast() {
+        use crate::pg_wal::pgoutput::PgColumn;
+
+        let rel = PgRelation {
+            rel_id: 42,
+            namespace: "public".into(),
+            name: "docs".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "b".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let schema = rel.to_arrow_schema().unwrap();
+        let val_a = "A".repeat(200);
+        let val_b = "B".repeat(200);
+        let stale_3col = vec![
+            CachedCol::Binary(1i64.to_be_bytes().to_vec()),
+            CachedCol::Binary(val_a.as_bytes().to_vec()),
+            CachedCol::Binary(val_b.as_bytes().to_vec()),
+        ];
+
+        // Mismatched 3-col fallback for a 2-col relation (after DROP COLUMN a) MUST fail instead of
+        // silently resolving column `b` (index 1) from dropped column `a`!
+        let err = decode_tuple_to_row(
+            &schema,
+            &rel,
+            &[TupleField::Text(b"1"), TupleField::UnchangedToast],
+            Some(&stale_3col),
+        )
+        .err()
+        .expect("mismatched-length fallback must return UnresolvedToastColumn");
+        assert!(
+            matches!(err, PgWalError::UnresolvedToastColumn { ref relation, ref column } if relation == "docs" && column == "b"),
+            "unexpected error: {err:?}"
+        );
+
+        // Properly remapped 2-col fallback resolves column `b` to `"B"*200` cleanly.
+        let remapped_2col = vec![
+            CachedCol::Binary(1i64.to_be_bytes().to_vec()),
+            CachedCol::Binary(val_b.as_bytes().to_vec()),
+        ];
+        let ok = decode_tuple_to_row(
+            &schema,
+            &rel,
+            &[TupleField::Text(b"1"), TupleField::UnchangedToast],
+            Some(&remapped_2col),
+        )
+        .unwrap();
+        assert!(!ok.has_parse_error);
+        assert_eq!(ok.batch.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), val_b);
     }
 }

@@ -15,7 +15,7 @@ use crate::job::{
     JobControlSignals, JobExitSummary, JobReadMode, JobRunState, JobSpec, JobStatus,
     WebhookDispatcher, EXIT_CODE_OK,
 };
-use crate::model::{ConnectorError, OpaqueCursor, TableId};
+use crate::model::{ConnectorError, OpaqueCursor, SyncPhase, TableId, TableSpec};
 use crate::runner::backfill_bg::BackgroundBackfillManager;
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
 use crate::runner::job_runner::{publish_status, JobConnectorHost};
@@ -63,7 +63,36 @@ pub(crate) fn run_streaming_job(
         }
     }
 
-    let prior_global_cur = ckpt_store.load()?.and_then(|c| c.state.global_min_cursor);
+    let existing_ckpt = ckpt_store.load()?;
+    let cdc_resume_tables: Vec<TableSpec> = if spec.read_mode == JobReadMode::CdcOnly {
+        matched
+            .iter()
+            .filter(|ts| {
+                let key = spec.sink.target_table_for(&ts.id).canonical_key();
+                existing_ckpt.as_ref().and_then(|c| c.state.table_progress.get(&key)).is_some_and(|p| {
+                    matches!(p.phase, SyncPhase::EnumeratingSplits | SyncPhase::ReconcilingSplit)
+                        || (p.phase == SyncPhase::CatchingUpToFence && p.high_fence.is_none())
+                })
+            })
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let prior_global_cur = existing_ckpt
+        .as_ref()
+        .and_then(|c| c.state.global_min_cursor.clone())
+        .or_else(|| {
+            cdc_resume_tables
+                .iter()
+                .filter_map(|ts| {
+                    let key = spec.sink.target_table_for(&ts.id).canonical_key();
+                    existing_ckpt.as_ref()?.state.table_progress.get(&key)?.committed_cursor.clone()
+                })
+                .reduce(|a, b| {
+                    if matches!(b.compare_monotonic(&a), Some(std::cmp::Ordering::Less)) { b } else { a }
+                })
+        });
     let poll_sleep = Duration::from_millis(spec.state.poll_interval_ms);
     let mut cdc = host.open_cdc_stream(
         &spec.source,
@@ -79,10 +108,15 @@ pub(crate) fn run_streaming_job(
     let mut low_fence: Option<OpaqueCursor> = prior_global_cur.clone();
     let (mut backfill_epochs, mut backfill_splits) = (0u64, 0usize);
 
-    if spec.read_mode == JobReadMode::SnapshotThenCdc {
+    let backfill_tables: &[TableSpec] = if spec.read_mode == JobReadMode::SnapshotThenCdc {
+        &matched
+    } else {
+        &cdc_resume_tables
+    };
+    if !backfill_tables.is_empty() {
         let out = run_initial_backfill_tables(
             spec,
-            &matched,
+            backfill_tables,
             transform_target.as_ref(),
             host,
             &mut *batch_src,

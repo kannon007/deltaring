@@ -12,7 +12,8 @@ use deltaring_connector::{CdcEvent, ChangelogBatch, ConnectorError, OpaqueCursor
 #[cfg(test)]
 use deltaring_core::DeltaBatch;
 
-use crate::pg_wal::cdc_stream_dml::{handle_delete, handle_insert, handle_update, pg_err, stage_toast, PgTrackedTable};
+use crate::pg_wal::cdc_stream_ctrl::stage_toast;
+use crate::pg_wal::cdc_stream_dml::{handle_delete, handle_insert, handle_update, pg_err, PgTrackedTable};
 use crate::pg_wal::cdc_stream_meta::permute_tuple_to_parent;
 use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::pgoutput::{OldTuple, PgRelation, TupleField};
@@ -140,7 +141,7 @@ fn materialize_cached_row(fields: &[TupleField<'_>], fallback: Option<&[CachedCo
         TupleField::Null => CachedCol::Null,
         TupleField::Text(b) => CachedCol::Text(b.to_vec()),
         TupleField::Binary(b) => CachedCol::Binary(b.to_vec()),
-        TupleField::UnchangedToast => fallback.and_then(|fb| fb.get(i)).cloned().unwrap_or(CachedCol::Unknown),
+        TupleField::UnchangedToast => fallback.filter(|fb| fb.len() == fields.len()).and_then(|fb| fb.get(i)).cloned().unwrap_or(CachedCol::Unknown),
     }).collect()
 }
 
@@ -151,10 +152,10 @@ fn resolve_toast_fallback(
     if fields.len() != ncols { return Ok(None); }
     let needs_cache = fields.iter().enumerate().any(|(i, f)| {
         matches!(f, TupleField::UnchangedToast)
-            && fallback_old.and_then(|fb| fb.get(i)).is_none_or(|c| matches!(c, CachedCol::Unknown))
+            && fallback_old.filter(|fb| fb.len() == ncols).and_then(|fb| fb.get(i)).is_none_or(|c| matches!(c, CachedCol::Unknown))
     });
     if !needs_cache { return Ok(Some(None)); }
-    let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback_old.and_then(|fb| fb.get(i))))? else {
+    let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback_old.filter(|fb| fb.len() == ncols).and_then(|fb| fb.get(i))))? else {
         return Ok(None);
     };
     let Some(mut cached) = entry.resolve_cached(xid, &pk).filter(|c| c.len() == ncols) else {

@@ -274,9 +274,10 @@ impl ColumnarWalCols {
         if fields.len() != self.cols.len() {
             return Err(PgWalError::Protocol(format!("tuple column count {} != schema {}", fields.len(), self.cols.len())));
         }
+        let fb = fallback.filter(|fb| fb.len() == fields.len());
         let mut dirty = false;
         for (i, (col, f)) in self.cols.iter_mut().zip(fields.iter()).enumerate() {
-            let cell = WalCell::from_tuple(f, fallback.and_then(|fb| fb.get(i)))
+            let cell = WalCell::from_tuple(f, fb.and_then(|r| r.get(i)))
                 .ok_or_else(|| PgWalError::UnresolvedToastColumn {
                     relation: String::new(),
                     column: self.dlq_schema.field(i).name().clone(),

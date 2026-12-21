@@ -23,6 +23,7 @@ use crate::runner::job_runner::{
     discover_matched_tables, table_needs_transform, validate_matched_tables, JobConnectorHost,
 };
 use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
+use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
 use crate::runner::snapshot_runner::{run_table_snapshot_sync_with_options, SnapshotRunOptions};
 use crate::runner::split_pool::TokenBucketLimiter;
@@ -233,6 +234,17 @@ pub fn recover_quarantined_table(
     } else {
         None
     };
+    if spec.read_mode.is_streaming()
+        && exported_snap_id.is_none()
+        && (tspec.pk_columns.is_empty()
+            || write_mode == WriteMode::Append
+            || transform.as_deref().is_some_and(BatchTransformStage::is_stateful))
+    {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "offline recover-table of '{}' in streaming mode without exported snapshot requires keyed stateless Upsert",
+            tspec.id.qualified_name()
+        )));
+    }
     let _ = enforce_job_new_column_guard_on_ckpt(
         spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt, transform.as_mut(),
     )?;
@@ -298,12 +310,13 @@ pub fn recover_quarantined_table(
         spec.limits.max_bytes_per_sec,
     ));
     let stop_arc = signals.shutdown_flag();
+    let snap_high_fence = exported_snap_id.as_ref().and_then(|_| low_fence.clone());
     let (rep, interrupted) = run_table_snapshot_sync_with_options(
         &mut *source,
         &tspec.id,
         &mut *sink,
         &mut ckpt_store,
-        low_fence.clone(),
+        snap_high_fence,
         &cfg,
         SnapshotRunOptions {
             transform: transform.as_deref_mut(),
@@ -321,9 +334,13 @@ pub fn recover_quarantined_table(
         return Err(ConnectorError::Transport("recover-table interrupted by shutdown signal".into()));
     }
 
-    let high_fence = match cdc_opt.as_mut() {
-        Some(cdc) => Some(cdc.fence_cursor()?.cursor().clone()),
-        None => low_fence.clone(),
+    let high_fence = if exported_snap_id.is_some() {
+        low_fence.clone()
+    } else {
+        match cdc_opt.as_mut() {
+            Some(cdc) => Some(cdc.fence_cursor()?.cursor().clone()),
+            None => low_fence.clone(),
+        }
     };
     let mut final_ckpt = ckpt_store.load()?.unwrap_or(ckpt);
     final_ckpt.table_numeric_checksums.remove(&tbl_key);

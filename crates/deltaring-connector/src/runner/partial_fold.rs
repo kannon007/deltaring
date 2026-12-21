@@ -37,11 +37,26 @@ struct PartialVariant {
     mask: Vec<bool>,
 }
 
+#[derive(Default)]
 struct PartialPkBucket {
     variants: BTreeMap<Vec<u8>, PartialVariant>,
     last_neg_row: Option<u32>,
     tombstone_row: Option<u32>,
     abs_in: u64,
+}
+
+impl PartialPkBucket {
+    fn zero_positive_weights(&mut self) {
+        for v in self.variants.values_mut() {
+            if v.net_weight > 0 { v.net_weight = 0; }
+        }
+    }
+
+    fn mark_tombstone(&mut self, r: usize) {
+        self.last_neg_row = Some(r as u32);
+        self.tombstone_row = Some(r as u32);
+        self.zero_positive_weights();
+    }
 }
 
 pub(crate) type PartialDlqMeta = (RecordBatch, Vec<DlqErrorCode>, Vec<Option<String>>);
@@ -184,25 +199,17 @@ pub(crate) fn fold_partial_mask_epoch(
         }
         let mag = i64::from(w).unsigned_abs();
         logical_in += mag;
-        let b = per_key.entry(pk_rows.row(r).as_ref().to_vec()).or_insert_with(|| PartialPkBucket {
-            variants: BTreeMap::new(),
-            last_neg_row: None,
-            tombstone_row: None,
-            abs_in: 0,
-        });
+        let b = per_key.entry(pk_rows.row(r).as_ref().to_vec()).or_default();
         b.abs_in += mag;
         let rk = all_kinds[r];
-        if w < 0 && rk == Some(RowKind::UpdateBefore as u8) && row_is_partial[r] {
+        if w < 0 && rk == Some(RowKind::UpdateBefore as u8) {
             if r + 1 < all_weights.len() && all_weights[r + 1] > 0 && pk_rows.row(r) == pk_rows.row(r + 1) {
+                if !row_is_partial[r + 1] {
+                    b.zero_positive_weights();
+                }
                 continue;
             }
-            b.last_neg_row = Some(r as u32);
-            b.tombstone_row = Some(r as u32);
-            for v in b.variants.values_mut() {
-                if v.net_weight > 0 {
-                    v.net_weight = 0;
-                }
-            }
+            b.mark_tombstone(r);
             continue;
         }
         let mut vkey = full_rows.row(r).as_ref().to_vec();
@@ -216,13 +223,7 @@ pub(crate) fn fold_partial_mask_epoch(
                     && non_pk_indices.iter().all(|&i| combined.column(i).is_null(r))
                     && b.variants.get(&vkey).is_none_or(|v| v.net_weight <= 0)));
         if is_tombstone {
-            b.last_neg_row = Some(r as u32);
-            b.tombstone_row = Some(r as u32);
-            for v in b.variants.values_mut() {
-                if v.net_weight > 0 {
-                    v.net_weight = 0;
-                }
-            }
+            b.mark_tombstone(r);
             continue;
         }
         if w < 0 {

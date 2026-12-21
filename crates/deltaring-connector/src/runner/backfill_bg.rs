@@ -277,21 +277,26 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         source_table: &TableId,
         low_fence: OpaqueCursor,
     ) -> Result<(), ConnectorError> {
-        self.voq.begin_table_backfill(source_table, low_fence.clone())?;
+        if self.voq.table_state(source_table).is_none() {
+            return Err(ConnectorError::InvalidInput(format!("unregistered table '{source_table}'")));
+        }
+        let mut staged = self.ckpt.clone();
         if let Some(entry) = self.tables.get(source_table) {
             let tbl_key = entry.sink.table_id().canonical_key();
-            self.ckpt.state.table_progress.insert(
+            staged.state.table_progress.insert(
                 tbl_key,
                 TableSyncProgress {
                     phase: SyncPhase::EnumeratingSplits,
                     split_cursor: None,
                     inflight_splits: Vec::new(),
                     high_fence: None,
-                    committed_cursor: Some(low_fence),
+                    committed_cursor: Some(low_fence.clone()),
                 },
             );
-            self.ckpt_store.save(&self.ckpt)?;
+            self.ckpt_store.save(&staged)?;
         }
+        self.voq.begin_table_backfill(source_table, low_fence)?;
+        self.ckpt = staged;
         Ok(())
     }
 

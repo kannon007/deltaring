@@ -189,8 +189,24 @@ pub(crate) fn start_background_table_backfill(
         )));
     }
     let low_fence = fence.cursor().clone();
+    // Open enumerator + parallel workers and pin exported snapshot BEFORE mutating driver/CDC.
+    let mut enumerator = host.open_batch_source(&spec.source, pipeline_id)?;
+    if let Some(ref sid) = exported_sid { enumerator.pin_exported_snapshot(sid)?; }
+    let eff_p = if spec.limits.snapshot_parallelism > 1 && !tspec.pk_columns.is_empty() {
+        spec.limits.snapshot_parallelism
+    } else { 1 };
+    let mut workers = Vec::new();
+    if eff_p > 1 {
+        for _ in 0..eff_p {
+            let mut w = host.open_batch_source(&spec.source, pipeline_id)?;
+            if let Some(ref sid) = exported_sid { w.pin_exported_snapshot(sid)?; }
+            workers.push(w);
+        }
+    }
+
     let target_tbl = spec.sink.target_table_for(&tspec.id);
     let ord = driver.allocate_table_ordinal(&target_tbl);
+    let mut attached_eff_spec = None;
     if is_recovery {
         invalidate_table_fingerprint_state(
             &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, Some(fjall.as_ref()),
@@ -203,46 +219,31 @@ pub(crate) fn start_background_table_backfill(
         };
         let sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_spec.pk_columns, pipeline_id)?;
         driver.register_table_sink_with_transform_and_caps(tspec.clone(), sink, write_mode, transform, source_caps)?;
-        if driver.quarantined_table_ids().contains(&tspec.id) {
-            return Ok(());
+        if driver.quarantined_table_ids().contains(&tspec.id) { return Ok(()); }
+        attached_eff_spec = Some(eff_spec);
+    }
+    let setup_res = (|| -> Result<(), ConnectorError> {
+        if let Some(ref eff_spec) = attached_eff_spec {
+            maybe_attach_driver_fingerprint(
+                spec, driver, fjall, eff_spec, &target_tbl, ord, source_caps.emits_full_before_image,
+            )?;
         }
-        maybe_attach_driver_fingerprint(
-            spec, driver, fjall, &eff_spec, &target_tbl, ord, source_caps.emits_full_before_image,
-        )?;
+        cdc.register_table_schema(tspec)?;
+        driver.begin_table_backfill(&tspec.id, low_fence.clone())
+    })();
+    if let Err(e) = setup_res {
+        if !is_recovery { let _ = driver.unregister_table(&tspec.id); }
+        return Err(e);
     }
-    cdc.register_table_schema(tspec)?;
-    driver.begin_table_backfill(&tspec.id, low_fence.clone())?;
-
-    let mut enumerator = host.open_batch_source(&spec.source, pipeline_id)?;
-    if let Some(ref sid) = exported_sid {
-        enumerator.pin_exported_snapshot(sid)?;
+    if let Err(e) = bg_backfill.spawn_table_backfill(
+        tspec.clone(), low_fence, enumerator, workers, None, spec.limits.min_split_target_rows,
+        spec.limits.split_target_rows, spec.limits.split_target_latency_ms, spec.limits.max_txn_mem_bytes,
+    ) {
+        let _ = driver.fail_table_backfill(&tspec.id, format!("spawn background backfill failed: {e}"));
+        if !is_recovery { let _ = driver.unregister_table(&tspec.id); }
+        return Err(e);
     }
-    let eff_p = if spec.limits.snapshot_parallelism > 1 && !tspec.pk_columns.is_empty() {
-        spec.limits.snapshot_parallelism
-    } else {
-        1
-    };
-    let mut workers = Vec::new();
-    if eff_p > 1 {
-        for _ in 0..eff_p {
-            let mut w = host.open_batch_source(&spec.source, pipeline_id)?;
-            if let Some(ref sid) = exported_sid {
-                w.pin_exported_snapshot(sid)?;
-            }
-            workers.push(w);
-        }
-    }
-    bg_backfill.spawn_table_backfill(
-        tspec.clone(),
-        low_fence,
-        enumerator,
-        workers,
-        None,
-        spec.limits.min_split_target_rows,
-        spec.limits.split_target_rows,
-        spec.limits.split_target_latency_ms,
-        spec.limits.max_txn_mem_bytes,
-    )
+    Ok(())
 }
 
 /// Drains ready background backfill messages on the single-writer main loop.

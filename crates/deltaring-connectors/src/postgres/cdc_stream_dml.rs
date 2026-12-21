@@ -11,6 +11,7 @@ use deltaring_connector::{CdcEvent, ConnectorError, OpaqueCursor, RowKind, Table
 use deltaring_core::deterministic_hash64;
 
 use crate::pg_wal::catalog::discover_single_pg_table;
+use crate::pg_wal::cdc_stream_ctrl::stage_toast;
 use crate::pg_wal::cdc_stream_meta::{
     build_changelog, lookup_partition_root_by_oid, normalize_child_relation_to_parent,
     permute_tuple_to_parent, should_query_pg_pk, with_pg_meta_retry,
@@ -147,25 +148,6 @@ impl PgTrackedTable {
     }
 }
 
-pub(super) fn stage_toast(entry: &mut PgTrackedTable, xid: Option<u64>, subxid: Option<u64>, op: StagedToastOp) {
-    if let Some(x) = xid {
-        let sz = staged_toast_op_bytes(&op);
-        if matches!(op, StagedToastOp::Upsert(_, _))
-            && entry.staged_toast_bytes.saturating_add(sz) > DEFAULT_TOAST_CACHE_MAX_BYTES
-        {
-            return;
-        }
-        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_add(sz);
-        entry.staged_toast.entry(x).or_default().push((subxid, op));
-    } else {
-        match op {
-            StagedToastOp::Upsert(k, r) => entry.toast_cache.insert(k, r),
-            StagedToastOp::Evict(k) => { let _ = entry.toast_cache.remove(&k); }
-            StagedToastOp::ClearAll => entry.toast_cache.clear(),
-        }
-    }
-}
-
 pub(super) struct RelationRoutingCtx<'a> {
     pub(super) tables: &'a mut BTreeMap<(String, String), PgTrackedTable>,
     pub(super) rel_to_key: &'a mut BTreeMap<u32, (String, String)>,
@@ -264,6 +246,10 @@ pub(super) fn handle_relation(
         entry.toast_cache.remap(old_rel, &normalized_rel);
         remap_staged_toast_tagged(&mut entry.staged_toast, old_rel, &normalized_rel);
         entry.staged_toast_bytes = entry.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
+    } else {
+        entry.toast_cache.clear();
+        entry.staged_toast.clear();
+        entry.staged_toast_bytes = 0;
     }
     entry.pk_row_conv = build_pk_row_conv(&new_spec);
     entry.set_spec(new_spec.clone());

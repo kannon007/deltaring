@@ -175,29 +175,25 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let saved_prog = self.ckpt.state.table_progress.get(&sink_key).cloned();
         let saved_cur = saved_prog.as_ref().and_then(|p| p.committed_cursor.clone());
 
-        if let Some(SyncPhase::Quarantined { ref reason }) = saved_prog.as_ref().map(|p| &p.phase) {
-            if !self.ckpt.has_pending_token_for(sink.table_id()) {
-                self.voq.register_table(source_spec.id.clone(), saved_cur);
-                self.voq.restore_quarantined(&source_spec.id, reason.clone())?;
-                let fb = TableSpec::new(
-                    sink.table_id().clone(),
-                    Arc::clone(&source_spec.schema),
-                    source_spec.pk_columns.clone(),
+        if let Some(ref prog) = saved_prog {
+            let quarantine_reason = match &prog.phase {
+                SyncPhase::Quarantined { reason } => Some(reason.clone()),
+                SyncPhase::EnumeratingSplits | SyncPhase::ReconcilingSplit => Some(format!(
+                    "unfinished backfill ({:?}) cannot enter live CDC directly; run recover-table",
+                    prog.phase
+                )),
+                _ => None,
+            };
+            if let Some(reason) = quarantine_reason {
+                if self.ckpt.has_pending_token_for(sink.table_id()) {
+                    self.ckpt_store.save(&self.ckpt)?;
+                    let (recovered_ckpt, _, _) =
+                        recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
+                    self.ckpt = recovered_ckpt;
+                }
+                return self.quarantine_on_startup_rejection(
+                    source_spec, sink, ord, write_mode, source_caps, reason,
                 );
-                self.tables.insert(
-                    source_spec.id.clone(),
-                    RegisteredTableEntry {
-                        table_ord: ord,
-                        source_caps,
-                        source_spec,
-                        sink_spec: fb,
-                        write_mode,
-                        needs_window1_abort: false,
-                        sink,
-                    },
-                );
-                self.ckpt_store.save(&self.ckpt)?;
-                return Ok(());
             }
         }
         self.ckpt_store.save(&self.ckpt)?;

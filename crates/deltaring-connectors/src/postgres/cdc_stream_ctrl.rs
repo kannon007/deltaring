@@ -15,7 +15,45 @@ use crate::pg_wal::cdc_stream_meta::{ensure_pg_meta_client, ensure_pg_slot, is_p
 use crate::pg_wal::client::PgReplicationClient;
 use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
 use crate::pg_wal::query_wire::PgQueryClient;
+use crate::pg_wal::toast_cache::{staged_toast_op_bytes, StagedToastOp, DEFAULT_TOAST_CACHE_MAX_BYTES};
 use crate::pg_wal::wire::{encode_standby_status_update, StandbyStatusUpdate};
+
+/// Stages a TOAST cache mutation for `xid` (or applies immediately when `xid` is `None`).
+///
+/// When an in-flight `Upsert(pk, _)` exceeds `DEFAULT_TOAST_CACHE_MAX_BYTES`, downgrades it to
+/// `Evict(pk)` if `pk` currently resolves to a cached entry so rollback preserves prior state
+/// while commit and subsequent intra-txn lookups never serve stale TOAST bytes.
+pub(super) fn stage_toast(
+    entry: &mut PgTrackedTable,
+    xid: Option<u64>,
+    subxid: Option<u64>,
+    op: StagedToastOp,
+) {
+    if let Some(x) = xid {
+        let sz = staged_toast_op_bytes(&op);
+        let (eff_sz, op) = match op {
+            StagedToastOp::Upsert(pk, _)
+                if entry.staged_toast_bytes.saturating_add(sz) > DEFAULT_TOAST_CACHE_MAX_BYTES =>
+            {
+                if entry.resolve_cached(Some(x), &pk).is_none() {
+                    return;
+                }
+                (pk.len(), StagedToastOp::Evict(pk))
+            }
+            other => (sz, other),
+        };
+        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_add(eff_sz);
+        entry.staged_toast.entry(x).or_default().push((subxid, op));
+    } else {
+        match op {
+            StagedToastOp::Upsert(k, r) => entry.toast_cache.insert(k, r),
+            StagedToastOp::Evict(k) => {
+                let _ = entry.toast_cache.remove(&k);
+            }
+            StagedToastOp::ClearAll => entry.toast_cache.clear(),
+        }
+    }
+}
 
 impl PgTrackedTable {
     pub(super) fn clear_pending_schema(&mut self) {
@@ -233,7 +271,8 @@ impl PgMultiplexedCdcStream {
         self.rel_is_child.clear();
         for t in self.tables.values_mut() {
             t.rel_id = None;
-            t.active_rel = None;
+            // Preserve `t.active_rel` alongside retained `t.toast_cache` so post-reconnect `'R'`
+            // accurately remaps cached columns; `rel_to_key` is cleared so no pre-`'R'` DML runs.
             t.staged_toast.clear();
             t.staged_toast_bytes = 0;
         }

@@ -33,6 +33,8 @@ observability: { ... }            # 可选：Prometheus /metrics 与告警 Webho
 | `snapshot_then_cdc` | 并行分片拉全量，无缝衔接重叠窗口，随后前台持续消费实时流 | `postgres`、`mysql`、`mongodb`、`redis`（`mode: stream_cdc`）、`nats`、`oracle`、`mssql`、`sidecar` |
 | `cdc_only` | 从当前位点或已有检查点前台持续消费实时变更流 | `postgres`、`mysql`、`kafka`、`redis`（`mode: stream_cdc`）、`nats`、`mongodb`、`oracle`、`mssql`、`sidecar` |
 
+> `write_mode: overwrite_table` 与 `overwrite_partition:<value>` 仅适用于离线批模式（`full_snapshot`、`incremental_batch`），在实时流模式（`snapshot_then_cdc`、`cdc_only`）下会被启动预检直接拒收（请使用 `upsert` 或 `append`）。
+
 ---
 
 ## 环境变量与统一 TLS（`tls:`）
@@ -77,7 +79,7 @@ tables:
 | `clickhouse` | 批读 | 支持 | `endpoints: [...]`、`database`、`user`、`engine`（`replacing_merge_tree` \| `collapsing_merge_tree` \| `versioned_collapsing_merge_tree` \| `merge_tree`）、`sign_column`、`order_by` |
 | `doris` / `starrocks` | 批读 | 支持 | 源端：`fe_mysql_addr`、`user`、`database`；目标端：`fe_http_addr`、`failover_fe_http_addrs`、`fe_mysql_port`、`user`、`database`，可选 `partition_by_date: { column, granularity: day \| month, precreate_units, retention_units }`（仅支持整行 Upsert、不支持局部列更新，且拒绝非空 `write_mode: overwrite_table`） |
 | `kafka` | 流读 | 支持 | `brokers`、`topics`(源) / `topic`(汇)、`sasl_mechanism`、`format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf \| schema_registry, ... }`，可选 `schema_registry: { urls, auth_mode, subject_strategy, auto_register, record_name, tls }` |
-| `files` | 批读 | 支持 | `path` 与 `s3` 二选一，`format: parquet \| csv \| jsonl`；目标端 `compression`（`zstd` \| `snappy` \| `none`）、Hive `partition_by`、`exclude_partition_cols`；源端 `infer_hive_partitions` |
+| `files` | 批读 | 支持 | `path` 与 `s3` 二选一，`format: parquet \| csv \| jsonl`；目标端 `compression`（`zstd` \| `snappy` \| `none`）、Hive `partition_by`、`exclude_partition_cols`（仅追加写出）；源端 `infer_hive_partitions` |
 | `elasticsearch` / `opensearch` | 批读 | 支持 | `endpoints: [...]`、`index`、`auth_mode`（`none` \| `basic` \| `api_key` \| `bearer` \| `sigv4`）；源端：`watermark_field`、`pit_keep_alive`、`slices`、`page_size`；目标端：`id_columns`、`partial_update`、`refresh`（`false` \| `wait_for` \| `true`）、`max_bulk_docs`、`max_bulk_bytes`、`parallel_workers` |
 | `redis` | 批读 / 流读 | 支持 | `host`、`port`(6379)、`username`、`password`、`db`、`cluster_mode`、`pipeline_batch`；源端：`mode`（`scan_hash` \| `scan_json` \| `stream_cdc`）、`key_pattern`、`streams`、`op_field`；目标端：`data_type`（`hash` \| `json_string` \| `stream`）、`key_template`、`stream_key`、`ttl_seconds`、`stream_maxlen`（拒绝 `write_mode: overwrite_table`） |
 | `nats` | 支持 | 支持 | `servers: [...]`、`stream`、`subject`、`auth_mode`（`none` \| `user_pass` \| `token`）、`format`（`raw` \| `cdc_json` \| `jsonl` \| `csv` \| `arrow_ipc` \| `protobuf`）；源端必填 `durable_consumer`，可选 `batch_size`、`ack_wait_ms`；目标端可选 `key_columns` |

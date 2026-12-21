@@ -29,7 +29,7 @@ DeltaRing is a zero-serialization, streaming + batch incremental sync and statef
 
 ```bash
 # Linux x86_64 or aarch64 prebuilt binary (glibc 2.36+, includes deltaring / deltaringd / deltaring-mongo-sidecar)
-TAG=v0.3.0
+TAG=v0.4.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 

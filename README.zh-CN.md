@@ -29,7 +29,7 @@ DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 
 
 ```bash
 # Linux x86_64 / aarch64 预编译包（兼容 glibc 2.36+，内含 deltaring / deltaringd / deltaring-mongo-sidecar）
-TAG=v0.3.0
+TAG=v0.4.0
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 

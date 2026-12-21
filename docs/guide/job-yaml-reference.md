@@ -33,6 +33,8 @@ observability: { ... }            # Optional; Prometheus /metrics and alert webh
 | `snapshot_then_cdc` | Runs parallel snapshot, bridges overlap window, then stays in foreground streaming CDC | `postgres`, `mysql`, `mongodb`, `redis` (`mode: stream_cdc`), `nats`, `oracle`, `mssql`, `sidecar` |
 | `cdc_only` | Streams live CDC from current or saved cursor in foreground | `postgres`, `mysql`, `kafka`, `redis` (`mode: stream_cdc`), `nats`, `mongodb`, `oracle`, `mssql`, `sidecar` |
 
+> `write_mode: overwrite_table` and `overwrite_partition:<value>` are supported only on batch modes (`full_snapshot`, `incremental_batch`) and are rejected during preflight on streaming modes (`snapshot_then_cdc`, `cdc_only`; use `upsert` or `append`).
+
 ---
 
 ## Environment Variables & TLS (`tls:`)
@@ -77,7 +79,7 @@ Matches catalog-qualified, `schema.table`, or bare `table` names with `*` globs.
 | `clickhouse` | Batch | Yes | `endpoints: [...]`, `database`, `user`, `engine` (`replacing_merge_tree` \| `collapsing_merge_tree` \| `versioned_collapsing_merge_tree` \| `merge_tree`), `sign_column`, `order_by` |
 | `doris` / `starrocks` | Batch | Yes | Source: `fe_mysql_addr`, `user`, `database`; Sink: `fe_http_addr`, `failover_fe_http_addrs`, `fe_mysql_port`, `user`, `database`, optional `partition_by_date: { column, granularity: day \| month, precreate_units, retention_units }` (full-row upsert only, no partial-column updates; rejects non-empty `write_mode: overwrite_table`) |
 | `kafka` | Stream | Yes | `brokers`, `topics` (source) / `topic` (sink), `sasl_mechanism`, `format: { type: raw \| cdc_json \| jsonl \| csv \| arrow_ipc \| protobuf \| schema_registry, ... }`, optional `schema_registry: { urls, auth_mode, subject_strategy, auto_register, record_name, tls }` |
-| `files` | Batch | Yes | Exactly one of `path` or `s3`, `format: parquet \| csv \| jsonl`; sink `compression` (`zstd` \| `snappy` \| `none`), Hive `partition_by`, `exclude_partition_cols`; source `infer_hive_partitions` |
+| `files` | Batch | Yes | Exactly one of `path` or `s3`, `format: parquet \| csv \| jsonl`; sink `compression` (`zstd` \| `snappy` \| `none`), Hive `partition_by`, `exclude_partition_cols` (append-only sink); source `infer_hive_partitions` |
 | `elasticsearch` / `opensearch` | Batch | Yes | `endpoints: [...]`, `index`, `auth_mode` (`none` \| `basic` \| `api_key` \| `bearer` \| `sigv4`); source: `watermark_field`, `pit_keep_alive`, `slices`, `page_size`; sink: `id_columns`, `partial_update`, `refresh` (`false` \| `wait_for` \| `true`), `max_bulk_docs`, `max_bulk_bytes`, `parallel_workers` |
 | `redis` | Batch / Stream | Yes | `host`, `port` (6379), `username`, `password`, `db`, `cluster_mode`, `pipeline_batch`; source: `mode` (`scan_hash` \| `scan_json` \| `stream_cdc`), `key_pattern`, `streams`, `op_field`; sink: `data_type` (`hash` \| `json_string` \| `stream`), `key_template`, `stream_key`, `ttl_seconds`, `stream_maxlen` (rejects `write_mode: overwrite_table`) |
 | `nats` | Yes | Yes | `servers: [...]`, `stream`, `subject`, `auth_mode` (`none` \| `user_pass` \| `token`), `format` (`raw` \| `cdc_json` \| `jsonl` \| `csv` \| `arrow_ipc` \| `protobuf`); source requires `durable_consumer`, optional `batch_size`, `ack_wait_ms`; sink optional `key_columns` |

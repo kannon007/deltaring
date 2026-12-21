@@ -134,9 +134,9 @@ impl StreamingStatsAcc {
 
 fn build_writer_options(schema: &Schema, cfg: &IcebergStreamWriterConfig) -> ArrowWriterOptions {
     let (enc, created_by) = match cfg.float_encoding {
-        ParquetFloatEncoding::ByteStreamSplit => (Encoding::BYTE_STREAM_SPLIT, "DeltaRing-v0.3.0-StreamParquet"),
-        ParquetFloatEncoding::Plain => (Encoding::PLAIN, "DeltaRing-v0.3.0-StreamParquet"),
-        ParquetFloatEncoding::Alp => (Encoding::ALP, "DeltaRing-v0.3.0-StreamParquet-ALP"),
+        ParquetFloatEncoding::ByteStreamSplit => (Encoding::BYTE_STREAM_SPLIT, "DeltaRing-v0.4.0-StreamParquet"),
+        ParquetFloatEncoding::Plain => (Encoding::PLAIN, "DeltaRing-v0.4.0-StreamParquet"),
+        ParquetFloatEncoding::Alp => (Encoding::ALP, "DeltaRing-v0.4.0-StreamParquet-ALP"),
     };
     let mut b = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0).set_compression(Compression::ZSTD(ZstdLevel::default()))

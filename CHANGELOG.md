@@ -2,6 +2,47 @@
 
 All notable changes to DeltaRing are documented in this file.
 
+## [0.4.0] - 2026-12-21
+
+### Added — Connector Ecosystem Expansion (Zero New Third-Party Crates)
+- **Unified Cloud Object Storage & Iceberg REST Catalog**:
+  - Added unified `S3EndpointSpec` across AWS S3, Aliyun OSS, Tencent COS, Cloudflare R2, MinIO, and SeaweedFS with `addressing_style` (`auto | path | virtual_hosted`), full IAM credential chain (`static | env | web_identity | ecs | imdsv2 | profile | anonymous`), and atomic CAS headers (`If-None-Match` / `x-oss-forbid-overwrite`).
+  - Upgraded `iceberg_rest` with OAuth2 Client Credentials auto-refresh, AWS SigV4 REST signing (AWS Glue / S3 Tables), scoped `vended_credentials` with proactive refresh (Apache Polaris / Lakekeeper / Project Nessie / Unity Catalog), live `deltaring doctor` checks, and Iceberg v2 overwrite support.
+  - Upgraded `files` to streaming `ArrowWriter` Parquet (`zstd`/`snappy`/`none`), JSONL, and CSV with Hive `col=val` partitioning (`partition_by`, `exclude_partition_cols`, `infer_hive_partitions`).
+- **Search, Cache & Streaming Ecosystem**:
+  - **Elasticsearch / OpenSearch (`kind: elasticsearch` / `opensearch`)**: Pooled HTTPS parallel `_bulk` NDJSON sink (deterministic `_id`, per-document ordering, `429` partial retry, `partial_update`, `refresh`) and PIT / `search_after` sliced batch source (`none | basic | api_key | bearer | sigv4` for `es`/`aoss`).
+  - **Redis / Valkey (`kind: redis`)**: Pure-Rust synchronous pipelined RESP2/RESP3 TCP + `rustls` client with Redis Cluster CRC16 `-MOVED`/`-ASK` routing, `SCAN` snapshots, Redis Streams `XREAD` CDC, and pipelined `hash` / `json_string` / `stream` sink.
+  - **Kafka Schema Registry (`kind: kafka` + `schema_registry:`)**: Native Confluent / Redpanda / Karapace 5-byte wire header (`0x00 + 4B schema_id`) with pure-Rust **Avro**, **Protobuf**, and **JSON Schema** columnar codecs (zero `apache-avro`).
+  - **NATS JetStream (`kind: nats`)**: Pure-Rust synchronous TCP + `rustls` JetStream Pull source (`durable_consumer`, contiguous watermark acking) and `Nats-Msg-Id`-deduplicated sink.
+- **Pure-HTTPS Cloud Data Warehouses & HTTP Bulk Sink (Zero gRPC)**:
+  - Added shared pure-Rust RS256 JWT signing and token caching (`auth_jwt.rs`).
+  - **Google BigQuery (`kind: bigquery`)**: Service Account RS256 JWT / GCE Metadata / Bearer auth, free multipart/resumable Parquet & NDJSON Load Jobs (`jobId` dedup + atomic staging `MERGE INTO`), append-only `streaming_insert`, and parallel `tabledata.list` / `watermark_column` batch source.
+  - **Snowflake (`kind: snowflake`)**: Key-Pair RS256 JWT over Snowflake SQL REST API v2 (`requestId` dedup + `202` polling), `direct_sql` & high-throughput `external_s3_stage` Parquet `COPY INTO` / `MERGE INTO`, and `watermark_column` batch source.
+  - **Generic HTTP / Webhook Bulk Sink (`kind: http`)**: Parallel pooled HTTPS `POST`/`PUT` sink (`json_array` / `ndjson` / `cdc_json`, Basic / Bearer / API Key / `HMAC-SHA256`, `Idempotency-Key`, configurable `retry_statuses` and `Retry-After` backoff).
+- **Templates & Benchmark Tracks**:
+  - Added 6 new production YAML templates under `examples/jobs/` (12 total, 100% synced with `.env.example` and validated by `examples_yaml_validate`).
+  - Added standardized `mysql-to-clickhouse` and `pg-to-iceberg-s3` benchmark tracks in `benchmarks/`.
+
+### Changed — Cloud Database Compatibility & Tech-Debt Cleanup
+- **Cloud PostgreSQL & MySQL Compatibility**: Hardened TLS, read-replica, and `deltaring doctor` checks across AWS RDS, Alibaba Cloud RDS, PolarDB, Supabase, Neon, openGauss, MariaDB 10/11 GTID, TiDB, and OceanBase (`flavor`, `startup_options`, connection-pooler-safe session setup, version-gated catalog queries, and dialect-aware MySQL upsert syntax).
+- **Unified Iceberg & Core Formatting Cleanup**: Retired legacy `LocalIcebergV2*` and unused `LakehouseTableSink` / `SinkCommitReceipt` (~1,000 lines removed), unifying local and object-store Iceberg onto `SyncIcebergV2*` + `SyncObjectBackend`; consolidated date, timestamp, and decimal formatting utilities into `deltaring-core::fmt_util`.
+
+### Fixed — Reliability, Security & Correctness Hardening
+- **Microkernel, Planner & Checkpoints**:
+  - Hardened staged ring checkpoint persistence and `MirroredCheckpointFs` split-brain / lagging-mirror recovery; bounded `SlateDb` multi-get concurrency and checkpoint history retention.
+  - Rejected plaintext `PrivacyMaskConfig.key` during `deltaring eject` (requiring `${ENV:VAR}` runtime lookup); fixed nested `Struct`/Dictionary/REE/Union edge cases, short-circuit `CASE`/`COALESCE` fault handling, `AS OF JOIN`, `LEFT JOIN`, `EventTimeWindow`, `PkDeduplicateUpsert`, and `OnlineMomentsFaer` incremental Ridge updates.
+  - Enforced 1-bit `dlq_mask` atomic update-pair isolation and exact 5-term Iron Ledger accounting across dirty rows and retractions.
+- **Runner, VOQ, Recovery & Security**:
+  - Eliminated shutdown deadlocks in parallel split/backfill pools and IPC sidecar transport; bounded Fjall VOQ backlog drains and Zstd IPC decompression.
+  - Closed privacy-masking bypasses across `SIGHUP` table additions, `recover-table`, `reconcile --repair`, `dry-run`, and `dlq replay`; enforced `daemon.lock` across maintenance commands; hardened `deltaring-mongo-sidecar` ephemeral mTLS PEM permissions and driver timeouts.
+  - Added preflight rejection of `write_mode: overwrite_table` / `overwrite_partition:<value>` on streaming `snapshot_then_cdc` / `cdc_only` jobs, and expanded secret redaction across CLI output, `doctor`, sidecar, and `Debug` implementations.
+- **Connector Hardening (All 16 Connectors)**:
+  - **PostgreSQL**: Enforced SCRAM-SHA-256 server-signature mutual authentication, `COPY BINARY` fallback for long-tail cast types, recursive SQL `ARRAY[...]` formatting, live `ALTER TABLE` OID normalization, and TOAST/partitioned-table CDC hardening.
+  - **MySQL**: Preserved exact `DECIMAL` primary-key precision, collation-aware PK normalization, MariaDB/PolarDB binlog checksums and GTID/XA fencing, and binary/JSON decoder overflow and DAG-bomb guards.
+  - **Iceberg & Files**: Preserved Iceberg `field_id` across `RenameColumn`/`DropColumn`/`AddColumn`/`WidenType`/`RelaxNullable`, propagated partition specs/manifests across schema evolution and overwrite commits, hardened partition transform timestamp bounds, classified ambiguous REST commit outcomes, and enforced append-only `files` sink writes.
+  - **Streaming, Search, OLAP & Cloud DW**: Hardened Kafka KIP-98 idempotent/transactional durability and multi-broker VIP/leader eviction; NATS contiguous watermark ACK tracking; Redis Cluster slot grouping, Stream `_op` handling, and `overwrite_table` rejection; ClickHouse monotonic `_version` and chunked source pagination; Doris/StarRocks full-row upsert and non-empty `overwrite_table` 2PC guards; BigQuery append-only `streaming_insert` enforcement and `incremental_batch` `watermark_column` requirement; Snowflake `account`/`external_stage` validation; unconditional HTTP `https -> http` redirect downgrade blocking.
+- **Test Verification**: Expanded automated workspace test coverage from `538` to `1,030+` passing tests while maintaining `OVER_400_COUNT=0`, `UNSAFE_SITE_FILES=2`, and zero new third-party dependencies.
+
 ## [0.3.0] - 2026-12-19
 
 ### Performance & Engine Upgrades

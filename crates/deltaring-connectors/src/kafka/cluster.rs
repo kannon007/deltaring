@@ -17,6 +17,7 @@ use super::wire_proto::{
 use super::wire_txn::{is_retriable_kafka_error, PartitionProduceResult};
 
 const MAX_ADAPTIVE_FETCH_BYTES: i32 = 64 * 1024 * 1024;
+const KAFKA_ERR_DUPLICATE_SEQUENCE: i16 = 46;
 
 #[derive(Clone, Debug)]
 pub struct KafkaClusterConfig {
@@ -29,12 +30,12 @@ pub struct KafkaClusterConfig {
 }
 
 pub struct KafkaClusterClient {
-    cfg: KafkaClusterConfig,
-    conns: HashMap<i32, KafkaBrokerConn>,
+    pub(super) cfg: KafkaClusterConfig,
+    pub(super) conns: HashMap<i32, KafkaBrokerConn>,
     brokers: HashMap<i32, BrokerNode>,
     /// `(topic, partition_id) -> leader_node_id`
     leaders: HashMap<String, BTreeMap<i32, i32>>,
-    coordinator_conns: HashMap<String, KafkaBrokerConn>,
+    pub(super) coordinator_conns: HashMap<String, KafkaBrokerConn>,
 }
 
 impl KafkaClusterClient {
@@ -118,7 +119,7 @@ impl KafkaClusterClient {
         }
     }
 
-    fn ensure_broker_conn(&mut self, node_id: i32) -> Result<&mut KafkaBrokerConn, ConnectorError> {
+    pub(super) fn ensure_broker_conn(&mut self, node_id: i32) -> Result<&mut KafkaBrokerConn, ConnectorError> {
         if !self.conns.contains_key(&node_id) {
             let addr = self.brokers.get(&node_id).map(BrokerNode::addr)
                 .ok_or_else(|| ConnectorError::Transport(format!("unknown Kafka broker node_id={node_id}")))?;
@@ -132,7 +133,7 @@ impl KafkaClusterClient {
             .ok_or_else(|| ConnectorError::Transport(format!("missing Kafka conn node_id={node_id}")))
     }
 
-    fn any_live_broker_id(&mut self) -> Result<i32, ConnectorError> {
+    pub(super) fn any_live_broker_id(&mut self) -> Result<i32, ConnectorError> {
         if let Some(&id) = self.conns.keys().next() { return Ok(id); }
         let meta = self.refresh_metadata(None)?;
         meta.brokers.first().map(|b| b.node_id)
@@ -211,7 +212,8 @@ impl KafkaClusterClient {
         Err(ConnectorError::Transport(format!("Kafka Fetch retries exhausted for {topic}[{partition}]")))
     }
 
-    /// Queries `ListOffsets v2` (`timestamp = -2` earliest or `-1` latest) across all leaders for `topic`.
+    /// Queries `ListOffsets v2` (`timestamp = -2` earliest or `-1` latest) across all leaders for
+    /// `topic`, evicting dead broker sockets and retrying transient leader/transport errors.
     pub fn list_offsets_all(
         &mut self,
         topic: &str,
@@ -219,24 +221,57 @@ impl KafkaClusterClient {
         timestamp: i64,
         read_committed: bool,
     ) -> Result<BTreeMap<i32, i64>, ConnectorError> {
-        let mut by_leader: HashMap<i32, Vec<(i32, i64)>> = HashMap::new();
-        for &p in partitions {
-            let lid = self.leader_id_for(topic, p)?;
-            by_leader.entry(lid).or_default().push((p, timestamp));
-        }
         let mut out = BTreeMap::new();
-        for (lid, items) in by_leader {
-            let res = self.ensure_broker_conn(lid)?.list_offsets_v2(topic, &items, read_committed)?;
-            for (p, err, off) in res {
-                if err != 0 {
-                    return Err(ConnectorError::Protocol(format!(
-                        "Kafka ListOffsets {topic}[{p}] failed error_code={err}"
-                    )));
-                }
-                out.insert(p, off);
-            }
+        let mut pending: Vec<i32> = partitions.to_vec();
+        if pending.is_empty() {
+            return Ok(out);
         }
-        Ok(out)
+        for attempt in 0..4 {
+            let mut by_leader: BTreeMap<i32, Vec<(i32, i64)>> = BTreeMap::new();
+            for &p in &pending {
+                let lid = self.leader_id_for(topic, p)?;
+                by_leader.entry(lid).or_default().push((p, timestamp));
+            }
+            let mut retry_parts = Vec::new();
+            for (lid, items) in by_leader {
+                let call = self
+                    .ensure_broker_conn(lid)
+                    .and_then(|c| c.list_offsets_v2(topic, &items, read_committed));
+                match call {
+                    Ok(res) => {
+                        for (p, err, off) in res {
+                            if err == 0 {
+                                out.insert(p, off);
+                            } else if is_retriable_kafka_error(err) && attempt < 3 {
+                                retry_parts.push(p);
+                            } else {
+                                return Err(ConnectorError::Protocol(format!(
+                                    "Kafka ListOffsets {topic}[{p}] failed error_code={err}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.conns.remove(&lid);
+                        if attempt < 3 {
+                            retry_parts.extend(items.into_iter().map(|(p, _)| p));
+                        } else {
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            if retry_parts.is_empty() {
+                return Ok(out);
+            }
+            let ts = [topic.to_string()];
+            let _ = self.refresh_metadata(Some(&ts));
+            thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+            pending = retry_parts;
+        }
+        Err(ConnectorError::Transport(format!(
+            "Kafka ListOffsets retries exhausted for '{topic}'"
+        )))
     }
 
     /// Produces `RecordBatch v2` payloads grouped by partition leader with leader-move retry.
@@ -269,7 +304,7 @@ impl KafkaClusterClient {
                     Ok(res_list) => {
                         let mut first_err: Option<ConnectorError> = None;
                         for r in res_list {
-                            if r.error_code == 0 {
+                            if r.error_code == 0 || r.error_code == KAFKA_ERR_DUPLICATE_SEQUENCE {
                                 results.push(r);
                             } else if is_retriable_kafka_error(r.error_code) && attempt < 3 {
                                 if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) { retry_parts.push(orig); }
@@ -292,93 +327,5 @@ impl KafkaClusterClient {
             pending = retry_parts;
         }
         (results, Err(ConnectorError::Transport(format!("Kafka Produce retries exhausted for '{topic}'"))))
-    }
-
-    /// Calls `InitProducerId v0` on any live broker (idempotent non-transactional mode) with retry
-    /// for transient coordinator initialization codes (e.g. `14 = COORDINATOR_LOAD_IN_PROGRESS`).
-    pub fn init_idempotent_producer(&mut self) -> Result<(i64, i16), ConnectorError> {
-        for attempt in 0..12 {
-            let bid = self.any_live_broker_id()?;
-            let (err, pid, epoch) = self.ensure_broker_conn(bid)?.init_producer_id_v0(None, 60_000)?;
-            if err == 0 { return Ok((pid, epoch)); }
-            if is_retriable_kafka_error(err) && attempt < 11 {
-                thread::sleep(Duration::from_millis(250));
-                continue;
-            }
-            return Err(ConnectorError::Protocol(format!("Kafka InitProducerId error_code={err}")));
-        }
-        Err(ConnectorError::Transport("Kafka InitProducerId retries exhausted".into()))
-    }
-
-    /// Discovers & caches a dedicated connection to the transaction coordinator (`key_type = 1`).
-    pub fn txn_coordinator_conn(
-        &mut self,
-        transactional_id: &str,
-    ) -> Result<&mut KafkaBrokerConn, ConnectorError> {
-        if !self.coordinator_conns.contains_key(transactional_id) {
-            let mut found: Option<BrokerNode> = None;
-            for attempt in 0..10 {
-                let bid = self.any_live_broker_id()?;
-                let (err, node_opt) = match self.ensure_broker_conn(bid).and_then(|c| c.find_coordinator_v1(transactional_id, 1)) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        self.conns.remove(&bid);
-                        if attempt < 9 { thread::sleep(Duration::from_millis(200)); continue; }
-                        return Err(e);
-                    }
-                };
-                if err == 0 {
-                    if let Some(node) = node_opt {
-                        found = Some(node);
-                        break;
-                    }
-                } else if is_retriable_kafka_error(err) && attempt < 9 {
-                    thread::sleep(Duration::from_millis(200));
-                    continue;
-                } else {
-                    return Err(ConnectorError::Protocol(format!(
-                        "Kafka FindCoordinator('{transactional_id}') error_code={err}"
-                    )));
-                }
-            }
-            let node = found.ok_or_else(|| {
-                ConnectorError::Transport(format!("Kafka txn coordinator unavailable for '{transactional_id}'"))
-            })?;
-            let conn = KafkaBrokerConn::connect_with_tls(
-                &node.addr(), &self.cfg.client_id, self.cfg.connect_timeout, self.cfg.io_timeout,
-                self.cfg.sasl.as_ref(), self.cfg.tls.as_ref(),
-            )?;
-            self.coordinator_conns.insert(transactional_id.to_string(), conn);
-        }
-        self.coordinator_conns.get_mut(transactional_id)
-            .ok_or_else(|| ConnectorError::Transport("missing Kafka txn coordinator conn".into()))
-    }
-
-    pub fn invalidate_txn_coordinator(&mut self, transactional_id: &str) {
-        self.coordinator_conns.remove(transactional_id);
-    }
-
-    /// Admin helper: creates a topic via `CreateTopics v0` (ignores `TOPIC_ALREADY_EXISTS = 36`).
-    pub fn create_topic(&mut self, topic: &str, num_partitions: i32, replication_factor: i16) -> Result<(), ConnectorError> {
-        let bid = self.any_live_broker_id()?;
-        let err = self.ensure_broker_conn(bid)?.create_topic_v0(topic, num_partitions, replication_factor, 10_000)?;
-        if err != 0 && err != 36 {
-            return Err(ConnectorError::Protocol(format!("CreateTopics('{topic}') error_code={err}")));
-        }
-        let ts = [topic.to_string()];
-        let _ = self.refresh_metadata(Some(&ts))?;
-        Ok(())
-    }
-
-    /// Admin helper: expands topic partition count via `CreatePartitions v0`.
-    pub fn create_partitions(&mut self, topic: &str, new_total_count: i32) -> Result<(), ConnectorError> {
-        let bid = self.any_live_broker_id()?;
-        let err = self.ensure_broker_conn(bid)?.create_partitions_v0(topic, new_total_count, 10_000)?;
-        if err != 0 {
-            return Err(ConnectorError::Protocol(format!("CreatePartitions('{topic}', {new_total_count}) error_code={err}")));
-        }
-        let ts = [topic.to_string()];
-        let _ = self.refresh_metadata(Some(&ts))?;
-        Ok(())
     }
 }

@@ -80,9 +80,8 @@ fn make_single_null_row(schema: &SchemaRef) -> Result<RecordBatch, ConnectorErro
 }
 
 impl StreamFormatCodec for ArrowIpcCodec {
-    fn name(&self) -> &'static str {
-        "arrow_ipc"
-    }
+    fn name(&self) -> &'static str { "arrow_ipc" }
+    fn supports_cdc_ops(&self) -> bool { true }
 
     fn decode_batch(
         &self,
@@ -250,13 +249,24 @@ impl StreamFormatCodec for ArrowIpcCodec {
         if rb.num_rows() == 0 {
             return Ok(Vec::new());
         }
-        let with_op = if rb.schema().index_of(ORDERED_OP_COLUMN).is_ok() {
-            rb.clone()
+        let synthesized_ops: Option<Vec<u8>> = if rb.schema().index_of(ORDERED_OP_COLUMN).is_ok() {
+            None
         } else if let Some(ref kinds) = batch.row_kinds {
-            let ops: Vec<u8> = kinds
+            Some(
+                kinds
+                    .iter()
+                    .map(|&k| u8::from(k == RowKind::Delete as u8 || k == RowKind::UpdateBefore as u8))
+                    .collect(),
+            )
+        } else if let Some(ref weights) = batch.batch.z_weights {
+            weights
                 .iter()
-                .map(|&k| u8::from(k == RowKind::Delete as u8 || k == RowKind::UpdateBefore as u8))
-                .collect();
+                .any(|&w| w < 0)
+                .then(|| weights.iter().map(|&w| u8::from(w < 0)).collect())
+        } else {
+            None
+        };
+        let with_op = if let Some(ops) = synthesized_ops {
             let mut fields: Vec<Arc<Field>> = rb.schema().fields().iter().cloned().collect();
             fields.push(Arc::new(Field::new(ORDERED_OP_COLUMN, DataType::UInt8, false)));
             let mut cols = rb.columns().to_vec();

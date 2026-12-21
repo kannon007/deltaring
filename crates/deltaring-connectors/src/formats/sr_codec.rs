@@ -86,10 +86,14 @@ impl SchemaRegistryCodec {
             }
             None if auto_register => match explicit_schema {
                 Some(ref exp) => {
-                    let (sr_ty, text) = derive_sr_schema(exp, schema_type, record_name.as_deref().unwrap_or(subject))?;
+                    let (sr_ty, text, derived_rec) = derive_sr_schema(
+                        exp,
+                        schema_type,
+                        record_name.as_deref().unwrap_or(subject),
+                    )?;
+                    let preview = RegisteredSchema { id: 0, schema_type: sr_ty.into(), schema: text.clone() };
+                    let comp = compile_registered(&preview, schema_type, Some(&derived_rec))?;
                     let id = client.register_schema(subject, sr_ty, &text)?;
-                    let reg = RegisteredSchema { id, schema_type: sr_ty.into(), schema: text };
-                    let comp = compile_registered(&reg, schema_type, record_name.as_deref())?;
                     compiled_map.insert(id, Arc::clone(&comp));
                     (Some(SinkBinding { schema_id: id, compiled: comp }), Some(Arc::clone(exp)))
                 }
@@ -137,31 +141,37 @@ impl SchemaRegistryCodec {
         if let Some(ref b) = *self.sink_state.read().unwrap_or_else(|e| e.into_inner()) {
             return Ok((b.schema_id, Arc::clone(&b.compiled)));
         }
-        let reg = if self.auto_register {
+        let (reg_id, comp) = if self.auto_register {
             match self.client.get_latest_opt(&self.subject)? {
-                Some(ex) => (*ex).clone(),
+                Some(ex) => {
+                    let comp = compile_registered(&ex, self.configured_type, self.record_name.as_deref())?;
+                    (ex.id, comp)
+                }
                 None => {
-                    let (sr_ty, text) = derive_sr_schema(
+                    let (sr_ty, text, derived_rec) = derive_sr_schema(
                         batch_schema,
                         self.configured_type,
                         self.record_name.as_deref().unwrap_or(&self.subject),
                     )?;
+                    let preview = RegisteredSchema { id: 0, schema_type: sr_ty.into(), schema: text.clone() };
+                    let comp = compile_registered(&preview, self.configured_type, Some(&derived_rec))?;
                     let id = self.client.register_schema(&self.subject, sr_ty, &text)?;
-                    RegisteredSchema { id, schema_type: sr_ty.into(), schema: text }
+                    (id, comp)
                 }
             }
         } else {
-            (*self.client.get_latest(&self.subject)?).clone()
+            let ex = self.client.get_latest(&self.subject)?;
+            let comp = compile_registered(&ex, self.configured_type, self.record_name.as_deref())?;
+            (ex.id, comp)
         };
-        let comp = compile_registered(&reg, self.configured_type, self.record_name.as_deref())?;
         self.compiled_by_id
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(reg.id)
+            .entry(reg_id)
             .or_insert_with(|| Arc::clone(&comp));
         *self.sink_state.write().unwrap_or_else(|e| e.into_inner()) =
-            Some(SinkBinding { schema_id: reg.id, compiled: Arc::clone(&comp) });
-        Ok((reg.id, comp))
+            Some(SinkBinding { schema_id: reg_id, compiled: Arc::clone(&comp) });
+        Ok((reg_id, comp))
     }
 }
 
@@ -174,6 +184,14 @@ enum RowPlan<'a> {
 
 impl StreamFormatCodec for SchemaRegistryCodec {
     fn name(&self) -> &'static str { "schema_registry" }
+
+    fn supports_cdc_ops(&self) -> bool {
+        self.sink_state
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|b| matches!(b.compiled.as_ref(), CompiledSchema::Json { is_cdc: true, .. }))
+    }
 
     fn decode_batch(
         &self,

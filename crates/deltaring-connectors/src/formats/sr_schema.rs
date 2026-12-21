@@ -157,20 +157,47 @@ fn parse_json_schema(raw: &str) -> Result<(SchemaRef, bool), ConnectorError> {
     Ok((Arc::new(Schema::new(fields)), is_cdc))
 }
 
+fn sanitize_ident(raw: &str, prefix: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
+        format!("{prefix}{safe}")
+    } else {
+        safe
+    }
+}
+
+/// Splits a possibly dotted qualified name (`com.acme.Order`) into `(Some("com.acme"), "Order", "com.acme.Order")`.
+fn split_qualified_name(raw_name: &str) -> (Option<String>, String, String) {
+    let trimmed = raw_name.trim().trim_matches('.');
+    if let Some((raw_ns, raw_msg)) = trimmed.rsplit_once('.') {
+        let ns_parts: Vec<String> = raw_ns
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(|s| sanitize_ident(s, "ns_"))
+            .collect();
+        let msg = sanitize_ident(raw_msg, "Rec_");
+        if ns_parts.is_empty() {
+            (None, msg.clone(), msg)
+        } else {
+            let ns = ns_parts.join(".");
+            let full = format!("{ns}.{msg}");
+            (Some(ns), msg, full)
+        }
+    } else {
+        let msg = sanitize_ident(trimmed, "Rec_");
+        (None, msg.clone(), msg)
+    }
+}
+
 pub(super) fn derive_sr_schema(
     schema: &SchemaRef,
     ty: SchemaRegistryType,
     raw_name: &str,
-) -> Result<(&'static str, String), ConnectorError> {
-    let safe: String = raw_name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
-    let rec = if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
-        format!("Rec_{safe}")
-    } else {
-        safe
-    };
+) -> Result<(&'static str, String, String), ConnectorError> {
+    let (ns_opt, rec, full_name) = split_qualified_name(raw_name);
     match ty {
         SchemaRegistryType::Auto | SchemaRegistryType::Avro => {
             let fields: Vec<Value> = schema
@@ -200,9 +227,19 @@ pub(super) fn derive_sr_schema(
                     json!({"name": f.name(), "type": if f.is_nullable() { json!(["null", base]) } else { base }})
                 })
                 .collect();
-            Ok(("AVRO", json!({"type": "record", "name": rec, "fields": fields}).to_string()))
+            let mut obj = serde_json::Map::new();
+            obj.insert("type".into(), json!("record"));
+            if let Some(ref ns) = ns_opt {
+                obj.insert("namespace".into(), json!(ns));
+            }
+            obj.insert("name".into(), json!(rec));
+            obj.insert("fields".into(), json!(fields));
+            Ok(("AVRO", Value::Object(obj).to_string(), full_name))
         }
-        SchemaRegistryType::Protobuf => Ok(("PROTOBUF", derive_proto_schema_from_arrow(schema, &rec))),
+        SchemaRegistryType::Protobuf => {
+            let proto = derive_proto_schema_from_arrow(schema, &full_name);
+            Ok(("PROTOBUF", proto, full_name))
+        }
         SchemaRegistryType::JsonSchema => {
             let (mut props, mut req) = (serde_json::Map::new(), Vec::new());
             for f in schema.fields() {
@@ -237,7 +274,8 @@ pub(super) fn derive_sr_schema(
             }
             Ok((
                 "JSON",
-                json!({"$schema":"http://json-schema.org/draft-07/schema#","title":rec,"type":"object","properties":props,"required":req}).to_string(),
+                json!({"$schema":"http://json-schema.org/draft-07/schema#","title":full_name,"type":"object","properties":props,"required":req}).to_string(),
+                full_name,
             ))
         }
     }

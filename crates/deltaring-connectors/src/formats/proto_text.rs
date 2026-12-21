@@ -352,8 +352,17 @@ fn parse_scalar_pb_type(s: &str) -> Option<PbType> {
 }
 
 /// Derives a `proto3` message definition from an Arrow [`SchemaRef`] for `auto_register` sinks.
+/// When `msg_name` is dotted (`pkg.Message`), emits `package pkg;\nmessage Message { ... }`.
 pub fn derive_proto_schema_from_arrow(schema: &SchemaRef, msg_name: &str) -> String {
-    let mut s = format!("syntax = \"proto3\";\nmessage {msg_name} {{\n");
+    let mut s = String::from("syntax = \"proto3\";\n");
+    let short_name = match msg_name.rsplit_once('.') {
+        Some((pkg, name)) if !pkg.is_empty() && !name.is_empty() => {
+            s.push_str(&format!("package {pkg};\n"));
+            name
+        }
+        _ => msg_name,
+    };
+    s.push_str(&format!("message {short_name} {{\n"));
     for (i, f) in schema.fields().iter().enumerate() {
         let pt = match f.data_type() {
             DataType::Boolean => "bool", DataType::Int32 | DataType::Int16 | DataType::Int8 => "int32",

@@ -23,6 +23,7 @@ mod scalar_parse;
 pub mod schema_registry;
 pub mod sr_codec;
 mod sr_schema;
+mod sr_scrub;
 
 use std::sync::Arc;
 
@@ -58,6 +59,12 @@ pub struct EncodedMessage {
 /// Unified trait for columnar stream message format codecs.
 pub trait StreamFormatCodec: Send + Sync {
     fn name(&self) -> &'static str;
+
+    /// Returns `true` if this codec preserves changelog operations (`Insert`/`Upsert`/`Delete`)
+    /// on the wire rather than flattening deletes into normal insert records.
+    fn supports_cdc_ops(&self) -> bool {
+        false
+    }
 
     /// Decodes raw `(payload_bytes, record_timestamp_ms)` slices directly into a [`ChangelogBatch`],
     /// isolating malformed records via 1-bit `dlq_mask` instead of failing the batch.

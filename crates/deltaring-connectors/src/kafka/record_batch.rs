@@ -257,10 +257,11 @@ pub fn decode_record_batches_v2(
                 Some(records_payload[roff..vend].to_vec())
             };
             roff = rec_end;
-            out.records.push(KafkaRecord {
-                topic: topic.to_string(), partition, offset: base_offset + off_delta,
-                timestamp_ms: base_ts + ts_delta, key, value,
-            });
+            let offset = base_offset.checked_add(off_delta)
+                .ok_or_else(|| ConnectorError::Protocol(format!("Kafka record offset overflow at {topic}[{partition}]@{base_offset}")))?;
+            let timestamp_ms = base_ts.checked_add(ts_delta)
+                .ok_or_else(|| ConnectorError::Protocol(format!("Kafka record timestamp overflow at {topic}[{partition}]@{base_offset}")))?;
+            out.records.push(KafkaRecord { topic: topic.to_string(), partition, offset, timestamp_ms, key, value });
         }
     }
     Ok(out)

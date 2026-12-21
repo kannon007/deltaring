@@ -2,16 +2,59 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use arrow_array::{Array, RecordBatch, UInt8Array};
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::{Field, Schema};
 use deltaring_connector::{
-    ChangelogBatch, ConnectorError, RowKind, SinkWriteOp, ORDERED_OP_COLUMN,
+    ChangelogBatch, ConnectorError, KafkaSinkCommitMode, RowKind, SinkWriteOp, ORDERED_OP_COLUMN,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 
 use crate::formats::EncodedMessage;
+
+use super::cluster::KafkaClusterClient;
+use super::sink::KafkaSinkRuntimeConfig;
+use super::wire_txn::is_retriable_kafka_error;
+
+/// KIP-98 non-negative 31-bit Kafka idempotent/transactional sequence wrap (`0..=i32::MAX`).
+#[inline]
+pub(super) fn advance_kafka_seq(seq: i32, cnt: i32) -> i32 {
+    ((seq as u32).wrapping_add(cnt as u32) & 0x7FFF_FFFF) as i32
+}
+
+pub(super) fn init_producer(
+    cluster: &mut KafkaClusterClient,
+    cfg: &KafkaSinkRuntimeConfig,
+) -> Result<(i64, i16), ConnectorError> {
+    match cfg.commit_mode {
+        KafkaSinkCommitMode::Idempotent => cluster.init_idempotent_producer(),
+        KafkaSinkCommitMode::Transactional => {
+            let txn_id = cfg.transactional_id.as_deref().ok_or_else(|| {
+                ConnectorError::InvalidInput("transactional Kafka sink requires transactional_id".into())
+            })?;
+            for attempt in 0..10 {
+                let (err, pid, epoch) = match cluster
+                    .txn_coordinator_conn(txn_id)
+                    .and_then(|c| c.init_producer_id_v0(Some(txn_id), cfg.transaction_timeout_ms as i32))
+                {
+                    Ok(v) => v,
+                    Err(e) => { cluster.invalidate_txn_coordinator(txn_id); return Err(e); }
+                };
+                if err == 0 { return Ok((pid, epoch)); }
+                if matches!(err, 15 | 16) { cluster.invalidate_txn_coordinator(txn_id); }
+                if is_retriable_kafka_error(err) && attempt < 9 {
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
+                return Err(ConnectorError::Protocol(format!("Kafka InitProducerId('{txn_id}') error_code={err}")));
+            }
+            Err(ConnectorError::Transport("Kafka transactional InitProducerId retries exhausted".into()))
+        }
+    }
+}
 
 /// Target cap (`900 KiB`) per Kafka `RecordBatch v2` to stay safely under default `1 MiB` `max.message.bytes`.
 pub(super) const MAX_KAFKA_RECORD_BATCH_BYTES: usize = 900 * 1024;

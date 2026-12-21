@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use deltaring_connector::{ConnectorError, ORDERED_OP_COLUMN};
+use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
 
 use crate::formats::columnar::{write_arrow_cell_json, write_arrow_cell_text, ColumnBuilder};
 
@@ -16,6 +16,55 @@ use super::resp::{encode_command, RespValue};
 pub(crate) enum PreparedCommands {
     Standalone(Vec<(Vec<u8>, usize)>),
     Cluster(PreparedClusterBatch),
+}
+
+pub(crate) struct PreparedRedisEpoch {
+    pub(crate) txn_label: String,
+    pub(crate) epoch_id: u64,
+    pub(crate) commands: PreparedCommands,
+    pub(crate) standalone_next_chunk: usize,
+}
+
+pub(crate) fn row_is_zero_weight(cb: &ChangelogBatch, r: usize) -> bool {
+    cb.batch.z_weights.as_ref().is_some_and(|w| w[r] == 0)
+}
+
+pub(crate) fn row_is_delete(cb: &ChangelogBatch, op_arr: Option<&UInt8Array>, r: usize) -> bool {
+    cb.batch.z_weights.as_ref().is_some_and(|w| w[r] < 0)
+        || cb.row_kinds.as_ref().is_some_and(|k| k[r] == RowKind::Delete as u8 || k[r] == RowKind::UpdateBefore as u8)
+        || op_arr.is_some_and(|a| !a.is_null(r) && a.value(r) == 1)
+}
+
+pub(crate) fn parse_stream_op(op: &str) -> (i32, u8) {
+    match op.trim() {
+        "-1" | "delete" | "DELETE" | "d" | "-D" => (-1, RowKind::Delete as u8),
+        "-U" => (-1, RowKind::UpdateBefore as u8),
+        "+U" | "update" | "UPDATE" | "u" => (1, RowKind::UpdateAfter as u8),
+        _ => (1, RowKind::Insert as u8),
+    }
+}
+
+pub(crate) fn parse_xread_stream_blocks(val: RespValue) -> Result<Vec<(String, Vec<RespValue>)>, ConnectorError> {
+    match val {
+        RespValue::Map(pairs) => pairs
+            .into_iter()
+            .map(|(k, v)| {
+                let name = k.as_str().ok_or_else(|| ConnectorError::Protocol("XREAD stream name not UTF-8".into()))?.to_string();
+                Ok((name, v.into_array().unwrap_or_default()))
+            })
+            .collect(),
+        RespValue::Array(items) => items
+            .into_iter()
+            .map(|item| {
+                let mut pair = item.into_array().filter(|a| a.len() == 2)
+                    .ok_or_else(|| ConnectorError::Protocol("malformed RESP2 XREAD stream item".into()))?;
+                let entries = pair.pop().unwrap().into_array().unwrap_or_default();
+                let name = pair[0].as_str().ok_or_else(|| ConnectorError::Protocol("XREAD stream name not UTF-8".into()))?.to_string();
+                Ok((name, entries))
+            })
+            .collect(),
+        _ => Err(ConnectorError::Protocol("unexpected RESP type for XREAD reply".into())),
+    }
 }
 
 pub(crate) struct PipelineEncoder {

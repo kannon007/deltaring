@@ -16,32 +16,41 @@ use super::scalar_parse::write_json_escaped_str;
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
 
 fn build_col_index(schema: &SchemaRef) -> HashMap<&str, usize> {
-    let mut map = HashMap::with_capacity(schema.fields().len());
-    for (idx, f) in schema.fields().iter().enumerate() {
-        map.insert(f.name().as_str(), idx);
-    }
-    map
+    schema.fields().iter().enumerate().map(|(i, f)| (f.name().as_str(), i)).collect()
 }
 
 /// Appends a single JSON token into a `ColumnBuilder`, returning `false` on type/parse mismatch.
 fn append_json_token(col: &mut ColumnBuilder, tok: JsonToken<'_>) -> bool {
     match tok {
-        JsonToken::Null => {
-            col.append_null();
-            true
-        }
+        JsonToken::Null => { col.append_null(); true }
         JsonToken::Bool(v) => col.append_bool(v),
         JsonToken::Number(num_str) => col.append_str(num_str),
         JsonToken::String(s) => col.append_str(s.as_ref()),
         JsonToken::RawJson(raw) => match col {
             ColumnBuilder::Utf8View(_) => col.append_str(raw),
             ColumnBuilder::BinaryView(_) => col.append_bytes(raw.as_bytes()),
-            _ => {
-                col.append_null();
-                false
-            }
+            _ => { col.append_null(); false }
         },
     }
+}
+
+/// Scans one top-level JSON object directly into `builder` for row `expected - 1` without
+/// padding, returning `true` iff syntax and every mapped field parsed cleanly.
+pub(crate) fn scan_json_object_into_row(
+    raw: &str,
+    col_map: &HashMap<&str, usize>,
+    builder: &mut RowBatchBuilder,
+    expected: usize,
+) -> bool {
+    let mut clean = true;
+    let ok = scan_flat_object(raw, &mut |k, tok| {
+        if let Some(&ci) = col_map.get(k) {
+            if builder.cols[ci].len() < expected && !append_json_token(&mut builder.cols[ci], tok) {
+                clean = false;
+            }
+        }
+    });
+    clean && ok.is_ok()
 }
 
 /// Parses one JSON object slice directly into `builder`'s next row, padding missing columns with
@@ -52,17 +61,7 @@ fn decode_json_object_row(
     builder: &mut RowBatchBuilder,
 ) {
     let expected = builder.rows + 1;
-    let mut dirty = false;
-    let ok = scan_flat_object(raw, &mut |k, tok| {
-        if let Some(&ci) = col_map.get(k) {
-            if builder.cols[ci].len() < expected && !append_json_token(&mut builder.cols[ci], tok) {
-                dirty = true;
-            }
-        }
-    });
-    if ok.is_err() {
-        dirty = true;
-    }
+    let dirty = !scan_json_object_into_row(raw, col_map, builder, expected);
     builder.pad_current_row(dirty);
 }
 
@@ -70,9 +69,7 @@ fn write_row_json_object(out: &mut Vec<u8>, rb: &RecordBatch, row: usize) -> Res
     let schema = rb.schema();
     out.push(b'{');
     for c in 0..rb.num_columns() {
-        if c > 0 {
-            out.push(b',');
-        }
+        if c > 0 { out.push(b','); }
         write_json_escaped_str(out, schema.field(c).name());
         out.push(b':');
         write_arrow_cell_json(out, rb.column(c).as_ref(), row)?;
@@ -86,9 +83,7 @@ fn write_row_json_object(out: &mut Vec<u8>, rb: &RecordBatch, row: usize) -> Res
 pub struct JsonlCodec;
 
 impl StreamFormatCodec for JsonlCodec {
-    fn name(&self) -> &'static str {
-        "jsonl"
-    }
+    fn name(&self) -> &'static str { "jsonl" }
 
     fn decode_batch(
         &self,
@@ -143,17 +138,11 @@ impl StreamFormatCodec for JsonlCodec {
         let pk_indices: Vec<usize> = pk_columns.iter().filter_map(|p| schema.index_of(p).ok()).collect();
         let mut out = Vec::with_capacity(rb.num_rows());
         for row in 0..rb.num_rows() {
-            if !batch.batch.is_row_valid(row) {
-                continue;
-            }
+            if !batch.batch.is_row_valid(row) { continue; }
             let key = extract_pk_key_bytes(rb, &pk_indices, row)?;
             let mut payload = Vec::with_capacity(rb.num_columns() * 24);
             write_row_json_object(&mut payload, rb, row)?;
-            out.push(EncodedMessage {
-                key,
-                value: Some(payload),
-                timestamp_ms: Some(batch.batch.envelope.watermark_ts),
-            });
+            out.push(EncodedMessage { key, value: Some(payload), timestamp_ms: Some(batch.batch.envelope.watermark_ts) });
         }
         Ok(out)
     }
@@ -171,19 +160,13 @@ pub struct CdcJsonCodec {
 
 impl Default for CdcJsonCodec {
     fn default() -> Self {
-        Self {
-            op_field: "op".into(),
-            before_field: "before".into(),
-            after_field: "after".into(),
-            ts_field: "ts_ms".into(),
-        }
+        Self { op_field: "op".into(), before_field: "before".into(), after_field: "after".into(), ts_field: "ts_ms".into() }
     }
 }
 
 impl StreamFormatCodec for CdcJsonCodec {
-    fn name(&self) -> &'static str {
-        "cdc_json"
-    }
+    fn name(&self) -> &'static str { "cdc_json" }
+    fn supports_cdc_ops(&self) -> bool { true }
 
     fn decode_batch(
         &self,
@@ -245,12 +228,22 @@ impl StreamFormatCodec for CdcJsonCodec {
                 }
                 "u" | "UPDATE" | "update" => match (env.before, env.after) {
                     (Some(before), Some(after)) => {
+                        let (before_idx, dlq0) = (builder.rows, builder.dlq_indices.len());
                         decode_json_object_row(before, &col_map, &mut builder);
+                        let before_dirty = builder.dlq_indices.len() > dlq0;
                         z_weights.push(-1);
                         row_kinds.push(RowKind::UpdateBefore as u8);
+                        let (after_idx, dlq1) = (builder.rows, builder.dlq_indices.len());
                         decode_json_object_row(after, &col_map, &mut builder);
+                        let after_dirty = builder.dlq_indices.len() > dlq1;
                         z_weights.push(1);
                         row_kinds.push(RowKind::UpdateAfter as u8);
+                        // Isolate half-corrupt (-U, +U) pairs atomically in dlq_mask.
+                        if before_dirty && !after_dirty {
+                            builder.dlq_indices.push((after_idx, DlqErrorCode::ParseError));
+                        } else if after_dirty && !before_dirty {
+                            builder.dlq_indices.insert(dlq1, (before_idx, DlqErrorCode::ParseError));
+                        }
                     }
                     (None, Some(after)) => {
                         decode_json_object_row(after, &col_map, &mut builder);

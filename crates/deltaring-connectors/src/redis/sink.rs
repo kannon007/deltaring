@@ -7,10 +7,10 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use arrow_array::{Array, RecordBatch, UInt8Array};
+use arrow_array::{RecordBatch, UInt8Array};
 use deltaring_connector::{
     apply_evolutions_to_schema, ChangelogBatch, CommitGuarantee, ConnectorError, PreparedToken,
-    RedisSinkConfig, RedisSinkDataType, RowKind, SinkCapabilities, SinkReceipt, SinkSchemaAdmin,
+    RedisSinkConfig, RedisSinkDataType, SinkCapabilities, SinkReceipt, SinkSchemaAdmin,
     SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
     ORDERED_OP_COLUMN,
 };
@@ -21,8 +21,9 @@ use crate::formats::columnar::write_arrow_cell_text;
 use super::client::{RedisClient, RedisClientConfig};
 use super::cluster::{hash_slot, RedisSession};
 use super::codec::{
-    compile_key_template, extract_non_null_fields, render_key_template, write_row_json_zero_dom,
-    KeySegment, PipelineEncoder, PreparedCommands,
+    compile_key_template, extract_non_null_fields, render_key_template, row_is_delete,
+    row_is_zero_weight, write_row_json_zero_dom, KeySegment, PipelineEncoder, PreparedCommands,
+    PreparedRedisEpoch,
 };
 
 enum StagedOp {
@@ -49,7 +50,7 @@ pub struct RedisSink {
     schema: Option<TableSpec>,
     active_epoch: Option<(String, u64, WriteMode)>,
     staged_ops: Vec<StagedOp>,
-    prepared: Option<(u64, PreparedCommands)>,
+    prepared: Option<PreparedRedisEpoch>,
     last_committed_label: Option<String>,
 }
 
@@ -284,9 +285,9 @@ impl TransactionalTableSink for RedisSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
-        if mode == WriteMode::OverwriteTable {
+        if matches!(mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
             return Err(ConnectorError::PreflightRejected(
-                "Redis sink does not support WriteMode::OverwriteTable (use Append or Upsert)".into(),
+                "Redis sink does not support WriteMode::OverwriteTable/OverwritePartition (use Append or Upsert)".into(),
             ));
         }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
@@ -328,42 +329,60 @@ impl TransactionalTableSink for RedisSink {
 
     fn prepare_epoch(&mut self, txn_label: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
         let ops = std::mem::take(&mut self.staged_ops);
-        let (prepared, rows) = self.encode_staged_ops(txn_label, &ops)?;
+        let (commands, rows) = self.encode_staged_ops(txn_label, &ops)?;
         drop(ops);
-        self.prepared = Some((epoch_id, prepared));
+        self.prepared = Some(PreparedRedisEpoch {
+            txn_label: txn_label.to_string(),
+            epoch_id,
+            commands,
+            standalone_next_chunk: 0,
+        });
         let tok = RedisPreparedToken { txn_label: txn_label.to_string(), epoch_id, rows, noop: rows == 0 };
         Ok(PreparedToken(serde_json::to_vec(&tok).map_err(|e| ConnectorError::Protocol(e.to_string()))?))
     }
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
         let tok: RedisPreparedToken = serde_json::from_slice(&token.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        self.active_epoch = None;
         if self.last_committed_label.as_deref() == Some(tok.txn_label.as_str()) {
+            self.active_epoch = None;
             self.prepared = None;
             return Ok(SinkReceipt { sink_kind: "redis", epoch_or_version: tok.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
         }
         if tok.noop {
+            if let Some(ref prep) = self.prepared {
+                if prep.epoch_id != tok.epoch_id || prep.txn_label != tok.txn_label {
+                    return Err(ConnectorError::Transport("Redis prepared pipeline mismatch; replay epoch".into()));
+                }
+            }
+            self.active_epoch = None;
             self.prepared = None;
             self.last_committed_label = Some(tok.txn_label);
             return Ok(SinkReceipt { sink_kind: "redis", epoch_or_version: tok.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
-        let (_, prepared) = self.prepared.take().filter(|(eid, _)| *eid == tok.epoch_id)
+        let prep = self
+            .prepared
+            .as_mut()
+            .filter(|p| p.epoch_id == tok.epoch_id && p.txn_label == tok.txn_label)
             .ok_or_else(|| ConnectorError::Transport("Redis prepared pipeline missing; replay epoch".into()))?;
-        match (&mut self.session, prepared) {
+        match (&mut self.session, &prep.commands) {
             (RedisSession::Standalone(cli), PreparedCommands::Standalone(chunks)) => {
-                for (buf, cnt) in chunks {
-                    for rep in &cli.exec_pipeline(&buf, cnt)? {
+                while prep.standalone_next_chunk < chunks.len() {
+                    let (buf, cnt) = &chunks[prep.standalone_next_chunk];
+                    for rep in &cli.exec_pipeline(buf, *cnt)? {
                         RedisClient::check_reply_ok(rep, "sink pipeline")?;
                     }
+                    prep.standalone_next_chunk += 1;
                 }
             }
             (RedisSession::Cluster(cl), PreparedCommands::Cluster(batch)) => {
-                for rep in &cl.exec_prepared_batch(&batch, self.cfg.pipeline_batch.max(1), self.cfg.max_pipeline_bytes.max(1024))? {
+                for rep in &cl.exec_prepared_batch(batch, self.cfg.pipeline_batch.max(1), self.cfg.max_pipeline_bytes.max(1024))? {
                     RedisClient::check_reply_ok(rep, "cluster sink pipeline")?;
                 }
             }
             _ => return Err(ConnectorError::Protocol("Redis sink session/pipeline mode mismatch".into())),
         }
+        self.prepared = None;
+        self.active_epoch = None;
         self.last_committed_label = Some(tok.txn_label);
         Ok(SinkReceipt { sink_kind: "redis", epoch_or_version: tok.epoch_id, physical_rows_written: tok.rows, skipped_duplicate: false })
     }
@@ -374,14 +393,4 @@ impl TransactionalTableSink for RedisSink {
         self.prepared = None;
         Ok(())
     }
-}
-
-fn row_is_zero_weight(cb: &ChangelogBatch, r: usize) -> bool {
-    cb.batch.z_weights.as_ref().is_some_and(|w| w[r] == 0)
-}
-
-fn row_is_delete(cb: &ChangelogBatch, op_arr: Option<&UInt8Array>, r: usize) -> bool {
-    cb.batch.z_weights.as_ref().is_some_and(|w| w[r] < 0)
-        || cb.row_kinds.as_ref().is_some_and(|k| k[r] == RowKind::Delete as u8 || k[r] == RowKind::UpdateBefore as u8)
-        || op_arr.is_some_and(|a| a.value(r) == 1)
 }

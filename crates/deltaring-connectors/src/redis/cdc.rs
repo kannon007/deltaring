@@ -20,10 +20,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::formats::columnar::RowBatchBuilder;
 
-use super::client::RedisClientConfig;
-use super::cluster::{parse_cluster_redirect, RedisSession};
-use super::codec::{append_resp_cell, default_stream_schema, schema_col_map, write_json_escaped};
-use super::resp::RespValue;
+use super::client::{RedisClient, RedisClientConfig};
+use super::cluster::{parse_cluster_redirect, ClusterRedirect, RedisSession};
+use super::codec::{
+    append_resp_cell, default_stream_schema, parse_stream_op, parse_xread_stream_blocks,
+    schema_col_map, write_json_escaped,
+};
+use super::resp::{encode_command_strs, RespValue};
+
+const MAX_XREAD_REDIRECTS: usize = 5;
 
 /// Monotonic per-stream `(ms, seq)` Redis Streams CDC checkpoint cursor.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,33 +161,9 @@ impl RedisCdcStream {
             args.extend(streams.iter().map(String::as_str));
             args.extend(ids.iter().map(String::as_str));
 
-            let reply = match self.session.conn_for(&host, port).and_then(|c| c.exec_str_cmd(&args)) {
-                Ok(v) => v,
-                Err(ConnectorError::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-                    // Client is already poisoned on read timeout; evict/reconnect to prevent RESP desync!
-                    self.session.evict_conn(&host, port);
-                    if let RedisSession::Standalone(ref mut c) = self.session {
-                        let _ = c.reconnect();
-                    }
-                    continue;
-                }
-                Err(e) => {
-                    self.session.evict_conn(&host, port);
-                    return Err(e);
-                }
-            };
-            if reply.is_null() {
+            let Some(reply) = self.exec_xread_with_redirects(&host, port, &args)? else {
                 continue;
-            }
-            if let RespValue::Error(ref msg) = reply {
-                if parse_cluster_redirect(msg).is_some() {
-                    if let RedisSession::Cluster(ref mut cl) = self.session {
-                        let _ = cl.refresh_slots();
-                    }
-                    continue;
-                }
-                return Err(ConnectorError::Protocol(format!("Redis XREAD failed: {msg}")));
-            }
+            };
             for (stream_name, entries) in parse_xread_stream_blocks(reply)? {
                 if !entries.is_empty() {
                     self.decode_stream_entries(&stream_name, entries)?;
@@ -190,6 +171,83 @@ impl RedisCdcStream {
             }
         }
         Ok(())
+    }
+
+    fn exec_xread_with_redirects(
+        &mut self,
+        init_host: &str,
+        init_port: u16,
+        args: &[&str],
+    ) -> Result<Option<RespValue>, ConnectorError> {
+        let (mut cur_host, mut cur_port, mut ask) = (init_host.to_string(), init_port, false);
+        for attempt in 0..=MAX_XREAD_REDIRECTS {
+            let res = if ask {
+                let mut wire = Vec::with_capacity(128);
+                encode_command_strs(&mut wire, &["ASKING"]);
+                encode_command_strs(&mut wire, args);
+                self.session
+                    .conn_for(&cur_host, cur_port)
+                    .and_then(|c| c.exec_pipeline(&wire, 2))
+                    .and_then(|reps| {
+                        if let Some(ask_rep) = reps.first() {
+                            RedisClient::check_reply_ok(ask_rep, "ASKING")?;
+                        }
+                        Ok(reps.into_iter().nth(1).unwrap_or(RespValue::Null))
+                    })
+            } else {
+                self.session
+                    .conn_for(&cur_host, cur_port)
+                    .and_then(|c| c.exec_str_cmd(args))
+            };
+            let reply = match res {
+                Ok(v) => v,
+                Err(ConnectorError::Io(e))
+                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    // Client is already poisoned on read timeout; evict/reconnect to prevent RESP desync!
+                    self.session.evict_conn(&cur_host, cur_port);
+                    if let RedisSession::Standalone(ref mut c) = self.session {
+                        let _ = c.reconnect();
+                    }
+                    return Ok(None);
+                }
+                Err(e) => {
+                    self.session.evict_conn(&cur_host, cur_port);
+                    return Err(e);
+                }
+            };
+            if reply.is_null() {
+                return Ok(None);
+            }
+            if let RespValue::Error(ref msg) = reply {
+                if let Some(redir) = parse_cluster_redirect(msg) {
+                    if let RedisSession::Cluster(ref mut cl) = self.session {
+                        if attempt == MAX_XREAD_REDIRECTS {
+                            return Err(ConnectorError::Protocol(
+                                "Redis XREAD cluster redirect limit exceeded".into(),
+                            ));
+                        }
+                        match redir {
+                            ClusterRedirect::Ask { host, port, .. } => {
+                                cur_host = host;
+                                cur_port = port;
+                                ask = true;
+                            }
+                            ClusterRedirect::Moved { host, port, .. } => {
+                                let _ = cl.refresh_slots();
+                                cur_host = host;
+                                cur_port = port;
+                                ask = false;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                return Err(ConnectorError::Protocol(format!("Redis XREAD failed: {msg}")));
+            }
+            return Ok(Some(reply));
+        }
+        Ok(None)
     }
 
     fn decode_stream_entries(&mut self, stream_name: &str, entries: Vec<RespValue>) -> Result<(), ConnectorError> {
@@ -337,36 +395,4 @@ fn push_corrupt_row(builder: &mut RowBatchBuilder, z_weights: &mut Vec<i32>, row
 pub(crate) fn parse_stream_id(raw: &str) -> Option<(u64, u64)> {
     let (ms_s, seq_s) = raw.trim().split_once('-')?;
     Some((ms_s.parse::<u64>().ok()?, seq_s.parse::<u64>().ok()?))
-}
-
-fn parse_stream_op(op: &str) -> (i32, u8) {
-    match op.trim() {
-        "-1" | "delete" | "DELETE" | "d" | "-D" => (-1, RowKind::Delete as u8),
-        "-U" => (-1, RowKind::UpdateBefore as u8),
-        "+U" | "update" | "UPDATE" | "u" => (1, RowKind::UpdateAfter as u8),
-        _ => (1, RowKind::Insert as u8),
-    }
-}
-
-fn parse_xread_stream_blocks(val: RespValue) -> Result<Vec<(String, Vec<RespValue>)>, ConnectorError> {
-    match val {
-        RespValue::Map(pairs) => pairs
-            .into_iter()
-            .map(|(k, v)| {
-                let name = k.as_str().ok_or_else(|| ConnectorError::Protocol("XREAD stream name not UTF-8".into()))?.to_string();
-                Ok((name, v.into_array().unwrap_or_default()))
-            })
-            .collect(),
-        RespValue::Array(items) => items
-            .into_iter()
-            .map(|item| {
-                let mut pair = item.into_array().filter(|a| a.len() == 2)
-                    .ok_or_else(|| ConnectorError::Protocol("malformed RESP2 XREAD stream item".into()))?;
-                let entries = pair.pop().unwrap().into_array().unwrap_or_default();
-                let name = pair[0].as_str().ok_or_else(|| ConnectorError::Protocol("XREAD stream name not UTF-8".into()))?.to_string();
-                Ok((name, entries))
-            })
-            .collect(),
-        _ => Err(ConnectorError::Protocol("unexpected RESP type for XREAD reply".into())),
-    }
 }

@@ -20,6 +20,11 @@ use crate::http_sync::{
     uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient,
 };
 
+use super::sr_scrub::{
+    collect_sr_secrets, collect_sr_secrets_from_config, sanitize_sr_url, scrub_sr_body_snippet,
+    scrub_sr_text,
+};
+
 const SR_ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/json";
 const SR_CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
 const MAX_SR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -97,6 +102,8 @@ pub fn subject_name(strategy: SchemaRegistrySubjectStrategy, topic: &str, record
 #[derive(Clone)]
 pub struct SchemaRegistryClient {
     urls: Vec<String>,
+    safe_urls: Vec<String>,
+    secrets: Arc<Vec<String>>,
     http: SyncHttpClient,
     auth: HttpAuth,
     active_idx: Arc<AtomicUsize>,
@@ -145,8 +152,12 @@ impl SchemaRegistryClient {
             max_redirects: 4,
             tls: cfg.tls.clone(),
         })?;
+        let safe_urls: Vec<String> = urls.iter().map(|u| sanitize_sr_url(u)).collect();
+        let secrets = Arc::new(collect_sr_secrets(&urls, &auth));
         Ok(Self {
             urls,
+            safe_urls,
+            secrets,
             http,
             auth,
             active_idx: Arc::new(AtomicUsize::new(0)),
@@ -156,6 +167,9 @@ impl SchemaRegistryClient {
     }
 
     pub fn urls(&self) -> &[String] { &self.urls }
+
+    fn scrub_text(&self, text: String) -> String { scrub_sr_text(text, &self.secrets) }
+    fn scrub_body_snippet(&self, body: &[u8]) -> String { scrub_sr_body_snippet(body, &self.secrets) }
 
     /// Computes subject name from strategy, topic, and optional record name.
     pub fn subject_name(strategy: SchemaRegistrySubjectStrategy, topic: &str, record_name: Option<&str>) -> Result<String, ConnectorError> {
@@ -200,9 +214,9 @@ impl SchemaRegistryClient {
                 "schema registry schema_id {id} not found (HTTP 404)"
             )));
         }
-        check_sr_status("GET", &path, &resp)?;
+        self.check_sr_status("GET", &path, &resp)?;
         let parsed: SchemaByIdResponse = serde_json::from_slice(&resp.body).map_err(|e| {
-            ConnectorError::Protocol(format!("invalid Schema Registry JSON for {path}: {e}"))
+            ConnectorError::Protocol(self.scrub_text(format!("invalid Schema Registry JSON for {path}: {e}")))
         })?;
         let reg = Arc::new(RegisteredSchema {
             id,
@@ -232,9 +246,9 @@ impl SchemaRegistryClient {
         if resp.status == 404 {
             return Ok(None);
         }
-        check_sr_status("GET", &path, &resp)?;
+        self.check_sr_status("GET", &path, &resp)?;
         let parsed: SubjectVersionResponse = serde_json::from_slice(&resp.body).map_err(|e| {
-            ConnectorError::Protocol(format!("invalid Schema Registry JSON for {path}: {e}"))
+            ConnectorError::Protocol(self.scrub_text(format!("invalid Schema Registry JSON for {path}: {e}")))
         })?;
         let reg = Arc::new(RegisteredSchema {
             id: parsed.id,
@@ -254,9 +268,9 @@ impl SchemaRegistryClient {
         let body = serde_json::to_vec(&RegisterSchemaRequest { schema: schema_str, schema_type: &norm_type })
             .map_err(|e| ConnectorError::InvalidInput(format!("failed to serialize SR register payload: {e}")))?;
         let resp = self.send_with_failover(HttpMethod::Post, &path, &[("Content-Type", SR_CONTENT_TYPE), ("Accept", SR_ACCEPT)], &body)?;
-        check_sr_status("POST", &path, &resp)?;
+        self.check_sr_status("POST", &path, &resp)?;
         let parsed: RegisterSchemaResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| ConnectorError::Protocol(format!("invalid Schema Registry JSON for POST {path}: {e}")))?;
+            .map_err(|e| ConnectorError::Protocol(self.scrub_text(format!("invalid Schema Registry JSON for POST {path}: {e}"))))?;
         let reg = Arc::new(RegisteredSchema { id: parsed.id, schema_type: norm_type, schema: schema_str.to_string() });
         self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&parsed.id);
         self.by_id.write().unwrap_or_else(|e| e.into_inner()).entry(parsed.id).or_insert(reg);
@@ -266,9 +280,9 @@ impl SchemaRegistryClient {
     /// Lists all registered subjects (`GET /subjects`) for `deltaring doctor` health & subject checks.
     pub fn list_subjects(&self) -> Result<Vec<String>, ConnectorError> {
         let resp = self.send_with_failover(HttpMethod::Get, "/subjects", &[("Accept", SR_ACCEPT)], b"")?;
-        check_sr_status("GET", "/subjects", &resp)?;
+        self.check_sr_status("GET", "/subjects", &resp)?;
         serde_json::from_slice::<Vec<String>>(&resp.body).map_err(|e| {
-            ConnectorError::Protocol(format!("invalid Schema Registry JSON for GET /subjects: {e}"))
+            ConnectorError::Protocol(self.scrub_text(format!("invalid Schema Registry JSON for GET /subjects: {e}")))
         })
     }
 
@@ -293,74 +307,74 @@ impl SchemaRegistryClient {
                     return Ok(resp);
                 }
                 Ok(resp) => {
-                    last_err = format!("HTTP {} from {}: {}", resp.status, self.urls[idx], body_snippet(&resp.body));
+                    last_err = format!(
+                        "HTTP {} from {}: {}",
+                        resp.status,
+                        self.safe_urls[idx],
+                        self.scrub_body_snippet(&resp.body)
+                    );
                 }
                 Err(e) => {
-                    last_err = format!("{} failed: {e}", self.urls[idx]);
+                    last_err = format!("{} failed: {}", self.safe_urls[idx], self.scrub_text(e.to_string()));
                 }
             }
         }
-        Err(ConnectorError::Transport(format!(
+        Err(ConnectorError::Transport(self.scrub_text(format!(
             "all {n} Schema Registry endpoint(s) failed for {path}: {last_err}"
-        )))
+        ))))
     }
-}
 
-fn check_sr_status(method: &str, path: &str, resp: &HttpResponse) -> Result<(), ConnectorError> {
-    if (200..300).contains(&resp.status) {
-        return Ok(());
-    }
-    let snippet = body_snippet(&resp.body);
-    if matches!(resp.status, 401 | 403) {
-        return Err(ConnectorError::PreflightRejected(format!(
-            "schema registry {method} {path} unauthorized (HTTP {}): {snippet}",
+    fn check_sr_status(&self, method: &str, path: &str, resp: &HttpResponse) -> Result<(), ConnectorError> {
+        if (200..300).contains(&resp.status) {
+            return Ok(());
+        }
+        let snippet = self.scrub_body_snippet(&resp.body);
+        if matches!(resp.status, 401 | 403) {
+            return Err(ConnectorError::PreflightRejected(self.scrub_text(format!(
+                "schema registry {method} {path} unauthorized (HTTP {}): {snippet}",
+                resp.status
+            ))));
+        }
+        if matches!(resp.status, 408 | 429) || resp.status >= 500 {
+            return Err(ConnectorError::Transport(self.scrub_text(format!(
+                "schema registry {method} {path} transient failure (HTTP {}): {snippet}",
+                resp.status
+            ))));
+        }
+        if (400..500).contains(&resp.status) {
+            return Err(ConnectorError::InvalidInput(self.scrub_text(format!(
+                "schema registry {method} {path} rejected (HTTP {}): {snippet}",
+                resp.status
+            ))));
+        }
+        Err(ConnectorError::Transport(self.scrub_text(format!(
+            "schema registry {method} {path} failed (HTTP {}): {snippet}",
             resp.status
-        )));
+        ))))
     }
-    if matches!(resp.status, 408 | 429) || resp.status >= 500 {
-        return Err(ConnectorError::Transport(format!(
-            "schema registry {method} {path} transient failure (HTTP {}): {snippet}",
-            resp.status
-        )));
-    }
-    if (400..500).contains(&resp.status) {
-        return Err(ConnectorError::InvalidInput(format!(
-            "schema registry {method} {path} rejected (HTTP {}): {snippet}",
-            resp.status
-        )));
-    }
-    Err(ConnectorError::Transport(format!(
-        "schema registry {method} {path} failed (HTTP {}): {snippet}",
-        resp.status
-    )))
-}
-
-fn body_snippet(body: &[u8]) -> String {
-    let s = String::from_utf8_lossy(body);
-    let trimmed = s.trim();
-    let mut chars = trimmed.chars();
-    let prefix: String = chars.by_ref().take(200).collect();
-    if chars.next().is_some() { format!("{prefix}...") } else { prefix }
 }
 
 /// Runs live Schema Registry `doctor` checks (`GET /subjects`, auth, and subject existence when `auto_register == false`).
 pub fn check_sr_doctor(
     label: &str, sr: &SchemaRegistryConfig, topics: &[String], checks: &mut Vec<DoctorCheck>, scrub: &dyn Fn(String) -> String,
 ) {
+    let cfg_secrets = collect_sr_secrets_from_config(sr);
+    let clean = |s: String| scrub(scrub_sr_text(s, &cfg_secrets));
     let client = match SchemaRegistryClient::from_config(sr) {
         Ok(c) => c,
-        Err(e) => { checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry"), scrub(e.to_string()), None)); return; }
+        Err(e) => { checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry"), clean(e.to_string()), None)); return; }
     };
     let subjects = match client.list_subjects() {
         Ok(s) => { checks.push(DoctorCheck::pass(format!("{label}.kafka.schema_registry"), format!("connected to Schema Registry ({} subject(s))", s.len()))); s }
-        Err(e) => { checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry"), scrub(e.to_string()), Some("verify schema_registry.urls, auth_mode, credentials, and TLS".into()))); return; }
+        Err(e) => { checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry"), clean(e.to_string()), Some("verify schema_registry.urls, auth_mode, credentials, and TLS".into()))); return; }
     };
+    let safe_base = sr.urls.first().map_or_else(|| "<invalid-url>".to_string(), |u| sanitize_sr_url(u));
     for topic in topics {
         match SchemaRegistryClient::subject_name(sr.subject_strategy, topic, sr.record_name.as_deref()) {
             Ok(subj) if subjects.iter().any(|s| s == &subj) => checks.push(DoctorCheck::pass(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' registered in Schema Registry"))),
             Ok(subj) if sr.auto_register => checks.push(DoctorCheck::pass(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' absent (auto_register=true)"))),
-            Ok(subj) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' not found in Schema Registry and auto_register=false"), Some(scrub(format!("POST {}/subjects/{subj}/versions or set schema_registry.auto_register: true", sr.urls[0]))))),
-            Err(e) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{topic}"), scrub(e.to_string()), None)),
+            Ok(subj) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{subj}"), format!("subject '{subj}' not found in Schema Registry and auto_register=false"), Some(clean(format!("POST {safe_base}/subjects/{subj}/versions or set schema_registry.auto_register: true"))))),
+            Err(e) => checks.push(DoctorCheck::fail(format!("{label}.kafka.schema_registry.subject.{topic}"), clean(e.to_string()), None)),
         }
     }
 }

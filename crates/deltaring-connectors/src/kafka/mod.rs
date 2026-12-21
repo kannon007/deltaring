@@ -3,6 +3,7 @@
 
 pub mod batch_source;
 pub mod cluster;
+mod cluster_txn;
 pub(crate) mod factory_wiring;
 pub mod ingestor;
 pub mod record_batch;

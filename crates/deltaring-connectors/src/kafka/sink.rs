@@ -24,7 +24,9 @@ use super::cluster::{KafkaClusterClient, KafkaClusterConfig};
 use super::record_batch::{
     encode_record_batch_v2, KafkaCompression, ProduceItem, RecordBatchEncodeMeta,
 };
-use super::sink_codec::{chunk_partition_messages, sink_op_to_changelog};
+use super::sink_codec::{
+    advance_kafka_seq, chunk_partition_messages, init_producer, sink_op_to_changelog,
+};
 use super::wire_txn::is_retriable_kafka_error;
 
 #[derive(Clone, Debug)]
@@ -100,12 +102,13 @@ impl KafkaTransactionalSink {
     }
 
     fn sink_caps(&self) -> SinkCapabilities {
+        let cdc = self.codec.supports_cdc_ops();
         SinkCapabilities {
             commit_guarantee: CommitGuarantee::IdempotentReplay,
-            accepts_ordered_op_stream: true,
-            supports_upsert: true,
-            supports_delete_by_key: true,
-            supports_exact_keyless_delete: true,
+            accepts_ordered_op_stream: cdc,
+            supports_upsert: cdc,
+            supports_delete_by_key: cdc,
+            supports_exact_keyless_delete: cdc,
             supports_partial_column_update: false,
             supports_partition_overwrite: false,
             supports_online_ddl: true,
@@ -232,44 +235,13 @@ impl KafkaTransactionalSink {
             for r in &succeeded {
                 if let Some(&cnt) = chunk_counts.get(&r.partition) {
                     let entry = self.next_seq.entry(r.partition).or_insert(0);
-                    *entry = entry.wrapping_add(cnt);
+                    *entry = advance_kafka_seq(*entry, cnt);
                 }
             }
             res?;
         }
         self.staged_rows = self.staged_rows.saturating_add(logical_rows);
         Ok(logical_rows)
-    }
-}
-
-fn init_producer(
-    cluster: &mut KafkaClusterClient,
-    cfg: &KafkaSinkRuntimeConfig,
-) -> Result<(i64, i16), ConnectorError> {
-    match cfg.commit_mode {
-        KafkaSinkCommitMode::Idempotent => cluster.init_idempotent_producer(),
-        KafkaSinkCommitMode::Transactional => {
-            let txn_id = cfg.transactional_id.as_deref().ok_or_else(|| {
-                ConnectorError::InvalidInput("transactional Kafka sink requires transactional_id".into())
-            })?;
-            for attempt in 0..10 {
-                let (err, pid, epoch) = match cluster
-                    .txn_coordinator_conn(txn_id)
-                    .and_then(|c| c.init_producer_id_v0(Some(txn_id), cfg.transaction_timeout_ms as i32))
-                {
-                    Ok(v) => v,
-                    Err(e) => { cluster.invalidate_txn_coordinator(txn_id); return Err(e); }
-                };
-                if err == 0 { return Ok((pid, epoch)); }
-                if matches!(err, 15 | 16) { cluster.invalidate_txn_coordinator(txn_id); }
-                if is_retriable_kafka_error(err) && attempt < 9 {
-                    thread::sleep(Duration::from_millis(200));
-                    continue;
-                }
-                return Err(ConnectorError::Protocol(format!("Kafka InitProducerId('{txn_id}') error_code={err}")));
-            }
-            Err(ConnectorError::Transport("Kafka transactional InitProducerId retries exhausted".into()))
-        }
     }
 }
 
@@ -322,6 +294,9 @@ impl TransactionalTableSink for KafkaTransactionalSink {
             return Err(ConnectorError::PreflightRejected(
                 "KafkaTransactionalSink does not support WriteMode::OverwriteTable/OverwritePartition (append-only stream sink)".into(),
             ));
+        }
+        if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional && !self.txn_partitions.is_empty() {
+            self.finish_txn(false)?;
         }
         self.active_epoch = Some(epoch_id);
         self.staged_rows = 0;
@@ -842,5 +817,48 @@ mod tests {
         drop(sink);
         let _ = h1.join();
         let _ = h2.join();
+    }
+
+    #[test]
+    fn kip98_sequence_wraps_to_zero_without_hitting_negative_i32_min() {
+        assert_eq!(advance_kafka_seq(0, 5), 5);
+        assert_eq!(advance_kafka_seq(i32::MAX, 1), 0);
+        assert_eq!(advance_kafka_seq(i32::MAX - 1, 5), 3);
+
+        // End-to-end check on KafkaTransactionalSink with next_seq near i32::MAX
+        let stop = Arc::new(AtomicBool::new(false));
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err0 = Arc::new(AtomicI16::new(0));
+        let (l0, p0) = spawn_mock_broker(1, Arc::clone(&peers));
+        let h0 = run_mock_broker(l0, 0, Arc::clone(&peers), Arc::clone(&err0), Arc::clone(&stop));
+
+        let cfg = KafkaSinkRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec![format!("127.0.0.1:{p0}")],
+                client_id: "test-seq-wrap".into(),
+                sasl: None,
+                connect_timeout: Duration::from_secs(2),
+                io_timeout: Duration::from_secs(2),
+                tls: None,
+            },
+            topic: "events".into(),
+            compression: KafkaCompression::None,
+            commit_mode: KafkaSinkCommitMode::Idempotent,
+            transactional_id: None,
+            transaction_timeout_ms: 5000,
+            key_columns: vec![],
+            pipeline_id: 1,
+        };
+        let mut sink = KafkaTransactionalSink::connect(cfg, Arc::new(JsonlCodec)).unwrap();
+        sink.next_seq.insert(0, i32::MAX - 1);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
+        sink.begin_epoch("wrap", 1, WriteMode::Append).unwrap();
+        sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
+        assert_eq!(sink.next_seq.get(&0).copied(), Some(1), "KIP-98 31-bit wrap must land at 1, not negative");
+
+        stop.store(true, Ordering::Relaxed);
+        drop(sink);
+        let _ = h0.join();
     }
 }

@@ -87,7 +87,7 @@ impl KafkaMultiplexedCdcStream {
             for p in parts {
                 set.insert(p);
                 if let Some(conf) = emitted_cursor.confirmed_offset(topic, p) {
-                    next_fetch_offsets.insert((topic.clone(), p), conf + 1);
+                    next_fetch_offsets.insert((topic.clone(), p), conf.saturating_add(1).max(0));
                 } else {
                     need_list.push(p);
                 }
@@ -217,7 +217,30 @@ impl KafkaMultiplexedCdcStream {
 
 impl MultiplexedCdcStream for KafkaMultiplexedCdcStream {
     fn fence_cursor(&mut self) -> Result<CursorFence, ConnectorError> {
-        Ok(CursorFence::DrainedWatermark { cursor: self.emitted_cursor.to_opaque()? })
+        let mut fence = self.emitted_cursor.clone();
+        for topic in &self.cfg.topics {
+            let parts: Vec<i32> = self
+                .known_partitions
+                .get(topic)
+                .map(|s| s.iter().copied().collect())
+                .filter(|v: &Vec<i32>| !v.is_empty())
+                .unwrap_or_else(|| self.cluster.topic_partitions(topic));
+            if parts.is_empty() {
+                continue;
+            }
+            let end_offs = self
+                .cluster
+                .list_offsets_all(topic, &parts, -1, self.cfg.read_committed)?;
+            for (p, end_off) in end_offs {
+                let hwm_confirmed = end_off.saturating_sub(1).max(-1);
+                fence
+                    .confirmed_offsets
+                    .entry((topic.clone(), p))
+                    .and_modify(|cur| *cur = (*cur).max(hwm_confirmed))
+                    .or_insert(hwm_confirmed);
+            }
+        }
+        Ok(CursorFence::DrainedWatermark { cursor: fence.to_opaque()? })
     }
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {

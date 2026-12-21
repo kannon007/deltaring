@@ -8,7 +8,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::{ArrayRef, RecordBatch, StringViewArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{
     columns_to_arrow_schema, ConnectorError, NamespaceFilter, OpaqueCursor, RedisSinkConfig,
@@ -19,7 +18,7 @@ use deltaring_core::{DeltaBatch, DlqErrorCode};
 use serde::{Deserialize, Serialize};
 
 use crate::formats::columnar::RowBatchBuilder;
-use crate::formats::{JsonlCodec, StreamFormatCodec};
+use crate::formats::jsonl::scan_json_object_into_row;
 
 pub use super::cdc::{RedisCdcStream, RedisStreamCursor};
 use super::client::RedisClientConfig;
@@ -253,29 +252,30 @@ impl RedisSource {
     }
 
     fn decode_json_chunk(&mut self, schema: &SchemaRef, keys: &[String], replies: Vec<RespValue>) -> Result<Option<DeltaBatch>, ConnectorError> {
-        let (mut live_keys, mut raw_bufs) = (Vec::with_capacity(keys.len()), Vec::with_capacity(keys.len()));
+        let col_map = schema_col_map(schema);
+        let key_ci = col_map.get("_key").copied();
+        let mut builder = RowBatchBuilder::new(schema, keys.len())?;
         for (k, rep) in keys.iter().zip(replies) {
             if rep.is_null() { continue; }
-            live_keys.push(k.as_str());
-            let raw = match rep.as_bytes() {
-                Some(b) if !b.iter().all(|c| c.is_ascii_whitespace()) => b.to_vec(),
-                _ => vec![0xFF], // empty/non-bytes -> isolate via 1-bit dlq_mask
-            };
-            raw_bufs.push(raw);
+            let (expected, mut dirty) = (builder.rows + 1, false);
+            if let Some(ci) = key_ci {
+                if !builder.cols[ci].append_str(k) { dirty = true; }
+            }
+            // Strictly 1:1 per Redis key as a single JSON object (multi-line JSONL / corrupt -> dlq_mask).
+            match rep.as_bytes().and_then(|b| std::str::from_utf8(b).ok()).map(str::trim).filter(|s| !s.is_empty()) {
+                Some(text) => {
+                    if !scan_json_object_into_row(text, &col_map, &mut builder, expected) {
+                        dirty = true;
+                    }
+                }
+                None => dirty = true,
+            }
+            builder.pad_current_row(dirty);
         }
-        if live_keys.is_empty() { return Ok(None); }
-        let slices: Vec<(&[u8], i64)> = raw_bufs.iter().map(|b| (b.as_slice(), 0i64)).collect();
+        if builder.rows == 0 { return Ok(None); }
         let ep = self.epoch_seq;
         self.epoch_seq = self.epoch_seq.saturating_add(1);
-        let mut cb = JsonlCodec.decode_batch(&slices, schema, self.pipeline_id, 1, ep)?;
-        if cb.batch.payload.num_rows() == live_keys.len() {
-            if let Ok(k_ci) = cb.batch.payload.schema().index_of("_key") {
-                let mut cols = cb.batch.payload.columns().to_vec();
-                cols[k_ci] = Arc::new(StringViewArray::from(live_keys)) as ArrayRef;
-                cb.batch.payload = RecordBatch::try_new(cb.batch.payload.schema(), cols)?;
-            }
-        }
-        Ok(Some(cb.batch))
+        Ok(Some(builder.finish(self.pipeline_id, 1, ep, 0, None, None)?.batch))
     }
 }
 

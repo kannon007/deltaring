@@ -74,12 +74,16 @@ pub(crate) fn project_parquet_batch_by_field_id(
     let cast_opts = CastOptions { safe: false, ..CastOptions::default() };
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target.fields().len());
     for tf in target.fields() {
-        let src_idx = tf
-            .metadata()
-            .get(PARQUET_FIELD_ID_KEY)
-            .and_then(|v| v.parse::<i32>().ok())
-            .and_then(|id| by_id.get(&id).copied())
-            .or_else(|| src_schema.index_of(tf.name()).ok());
+        let tf_id = tf.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok());
+        let src_idx = match tf_id {
+            Some(id) => by_id.get(&id).copied().or_else(|| {
+                src_schema
+                    .index_of(tf.name())
+                    .ok()
+                    .filter(|&i| src_schema.field(i).metadata().get(PARQUET_FIELD_ID_KEY).is_none())
+            }),
+            None => src_schema.index_of(tf.name()).ok(),
+        };
         if let Some(i) = src_idx {
             let c = batch.column(i);
             if c.data_type() == tf.data_type() {
@@ -149,4 +153,68 @@ pub(crate) fn sanitize_upserts_against_deletes(
     let mut keep: Vec<u32> = last_by_pk.into_values().collect();
     keep.sort_unstable();
     Ok(vec![take_record_batch(&combined, &UInt32Array::from(keep))?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Array, Int64Array, StringViewArray};
+
+    fn field_with_id(name: &str, dt: DataType, nullable: bool, id: i32) -> Field {
+        Field::new(name, dt, nullable)
+            .with_metadata(HashMap::from([(PARQUET_FIELD_ID_KEY.into(), id.to_string())]))
+    }
+
+    #[test]
+    fn project_by_field_id_blocks_mismatched_id_name_fallback_but_allows_legacy_parquet() {
+        // Source Parquet with Iceberg field_ids: id(1), col_a(2)
+        let src_schema = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("col_a", DataType::Utf8View, true, 2),
+        ]));
+        let src = RecordBatch::try_new(
+            src_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringViewArray::from(vec![Some("old_a1"), Some("999")])),
+            ],
+        )
+        .unwrap();
+
+        // RENAME col_a(2)->col_b(2) + ADD col_a(3, Int64)
+        let target = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("col_b", DataType::Utf8View, true, 2),
+            field_with_id("col_a", DataType::Int64, true, 3),
+        ]));
+        let out = project_parquet_batch_by_field_id(&src, &target).unwrap();
+        let col_b = out.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let col_a = out.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(col_b.value(0), "old_a1");
+        assert_eq!(col_b.value(1), "999");
+        assert!(col_a.is_null(0) && col_a.is_null(1), "new field_id=3 must NOT match source field_id=2 by name");
+
+        // Legacy non-Iceberg Parquet without PARQUET:field_id metadata still matches by name
+        let legacy_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("col_a", DataType::Utf8View, true),
+        ]));
+        let legacy_src = RecordBatch::try_new(
+            legacy_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![7])),
+                Arc::new(StringViewArray::from(vec![Some("legacy")])),
+            ],
+        )
+        .unwrap();
+        let legacy_target = Arc::new(Schema::new(vec![
+            field_with_id("id", DataType::Int64, false, 1),
+            field_with_id("col_a", DataType::Utf8View, true, 9),
+        ]));
+        let legacy_out = project_parquet_batch_by_field_id(&legacy_src, &legacy_target).unwrap();
+        assert_eq!(
+            legacy_out.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+            "legacy"
+        );
+    }
 }

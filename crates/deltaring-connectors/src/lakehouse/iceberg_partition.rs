@@ -217,7 +217,13 @@ pub fn parse_partition_fields_from_spec_with_schemas(
 }
 
 pub fn eval_partition_value(col: &dyn Array, row: usize, tf: PartitionTransform) -> Result<PartitionValue, LakehouseError> {
-    if tf == PartitionTransform::Void || col.is_null(row) { return Ok(PartitionValue::Null); }
+    match tf {
+        PartitionTransform::Bucket(n) if n <= 0 => return Err(LakehouseError::InvalidInput("bucket[N] requires N > 0".into())),
+        PartitionTransform::Truncate(w) if w <= 0 => return Err(LakehouseError::InvalidInput("truncate[W] requires W > 0".into())),
+        PartitionTransform::Void => return Ok(PartitionValue::Null),
+        _ => {}
+    }
+    if col.is_null(row) { return Ok(PartitionValue::Null); }
     match tf {
         PartitionTransform::Identity => eval_identity(col, row),
         PartitionTransform::Bucket(n) => {
@@ -269,10 +275,11 @@ fn eval_murmur3(col: &dyn Array, row: usize) -> Result<i32, LakehouseError> {
 }
 
 fn eval_truncate(col: &dyn Array, row: usize, w: i32) -> Result<PartitionValue, LakehouseError> {
+    if w <= 0 { return Err(LakehouseError::InvalidInput("truncate[W] requires W > 0".into())); }
     let wu = w as usize;
     Ok(match col.data_type() {
-        DataType::Int32 => { let v = col.as_any().downcast_ref::<Int32Array>().unwrap().value(row); PartitionValue::Int(v - v.rem_euclid(w)) }
-        DataType::Int64 => { let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(row); PartitionValue::Long(v - v.rem_euclid(i64::from(w))) }
+        DataType::Int32 => { let v = col.as_any().downcast_ref::<Int32Array>().unwrap().value(row); PartitionValue::Int(v.saturating_sub(v.rem_euclid(w))) }
+        DataType::Int64 => { let v = col.as_any().downcast_ref::<Int64Array>().unwrap().value(row); PartitionValue::Long(v.saturating_sub(v.rem_euclid(i64::from(w)))) }
         DataType::Utf8 => PartitionValue::String(col.as_any().downcast_ref::<StringArray>().unwrap().value(row).chars().take(wu).collect()),
         DataType::Utf8View => PartitionValue::String(col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row).chars().take(wu).collect()),
         DataType::Binary => { let b = col.as_any().downcast_ref::<BinaryArray>().unwrap().value(row); PartitionValue::Binary(b[..b.len().min(wu)].to_vec()) }

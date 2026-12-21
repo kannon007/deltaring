@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities,
@@ -134,9 +134,13 @@ impl SyncIcebergTransactionalSink {
             };
             let active_arrow = iceberg_schema_to_arrow(active_ice)?;
             let fits_existing = norm.iter().all(|b| {
-                b.schema().fields().iter().all(|f| {
-                    active_arrow.field_with_name(f.name()).is_ok_and(|af| af.data_type() == f.data_type())
-                })
+                let bs = b.schema();
+                bs.fields().iter().enumerate().all(|(i, f)| {
+                    active_arrow.field_with_name(f.name()).is_ok_and(|af| {
+                        af.data_type() == f.data_type()
+                            && (af.is_nullable() || (!f.is_nullable() && b.column(i).null_count() == 0))
+                    })
+                }) && active_arrow.fields().iter().all(|af| af.is_nullable() || bs.index_of(af.name()).is_ok())
             });
             if !fits_existing { return Ok(None); }
             active_arrow

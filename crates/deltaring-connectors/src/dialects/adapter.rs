@@ -170,6 +170,8 @@ struct AdbcSplitCursorWire {
     #[serde(default)]
     snapshot_scn: Option<u64>,
     #[serde(default)]
+    rowversion_low: Option<u64>,
+    #[serde(default)]
     last_rowversion: Option<u64>,
     #[serde(default)]
     rowid_range: bool,
@@ -180,6 +182,13 @@ struct AdbcSplitPayload {
     bounds: DialectSplitBounds,
     low_ipc: Option<Vec<u8>>,
     high_ipc: Option<Vec<u8>>,
+}
+
+fn encode_split_pair(split_id: u64, p: &AdbcSplitPayload, c: &AdbcSplitCursorWire) -> Result<(SplitDesc, SplitCursor), ConnectorError> {
+    Ok((
+        SplitDesc { split_id, payload: serde_json::to_vec(p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
+        SplitCursor(serde_json::to_vec(c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
+    ))
 }
 
 pub struct AdbcDialectSource<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> {
@@ -220,7 +229,12 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> 
     }
 
     #[allow(clippy::type_complexity)]
-    fn ensure_snapshot_context(&mut self, cursor_scn: Option<u64>, cursor_rv_high: Option<u64>) -> Result<(Option<u64>, Option<u64>, Option<u64>), ConnectorError> {
+    fn ensure_snapshot_context(
+        &mut self,
+        cursor_scn: Option<u64>,
+        cursor_rv_low: Option<u64>,
+        cursor_rv_high: Option<u64>,
+    ) -> Result<(Option<u64>, Option<u64>, Option<u64>), ConnectorError> {
         if let Some(scn) = cursor_scn {
             self.pinned_scn = Some(scn);
         } else if self.consistent_snapshot && self.pinned_scn.is_none() {
@@ -233,6 +247,7 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> AdbcDialectSource<D, E> 
                 }
             }
         }
+        if let Some(lo) = cursor_rv_low { self.rowversion_low = Some(lo); }
         if let Some(hi) = cursor_rv_high {
             self.rowversion_high = Some(hi);
             self.rowversion_low.get_or_insert(0);
@@ -284,30 +299,30 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitEnumerator for Adbc
                 .map_err(|e| ConnectorError::Protocol(format!("invalid AdbcSplitCursorWire: {e}")))?,
             None => AdbcSplitCursorWire {
                 last_ipc: None, exhausted: false, snapshot_scn: self.pinned_scn,
-                last_rowversion: None, rowid_range: false,
+                rowversion_low: None, last_rowversion: None, rowid_range: false,
             },
         };
         if prev.exhausted {
             return Ok(None);
         }
-        let (scn, rv_low, rv_high) = self.ensure_snapshot_context(prev.snapshot_scn, prev.last_rowversion)?;
+        let (scn, rv_low, rv_high) = self.ensure_snapshot_context(prev.snapshot_scn, prev.rowversion_low, prev.last_rowversion)?;
         let rv_col = self.dialect.rowversion_column_name().map(str::to_string);
         let mk_bounds = |lo: bool, hi: bool, rowid: bool| DialectSplitBounds {
             has_lower_excl: lo, has_upper_incl: hi, snapshot_scn: scn, rowid_range: rowid,
             rowversion_column: rv_col.clone(), rowversion_low: rv_low, rowversion_high: rv_high,
         };
 
-        if spec.pk_columns.is_empty() && !self.rowid_splits {
+        let use_rowid = spec.pk_columns.is_empty() && (self.rowid_splits || prev.rowid_range);
+        if spec.pk_columns.is_empty() && !use_rowid {
             self.next_split_id += 1;
             let p = AdbcSplitPayload { bounds: mk_bounds(false, false, false), low_ipc: None, high_ipc: None };
-            let next_c = AdbcSplitCursorWire { last_ipc: None, exhausted: true, snapshot_scn: scn, last_rowversion: rv_high, rowid_range: false };
-            return Ok(Some((
-                SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
-                SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
-            )));
+            let next_c = AdbcSplitCursorWire {
+                last_ipc: None, exhausted: true, snapshot_scn: scn,
+                rowversion_low: rv_low, last_rowversion: rv_high, rowid_range: false,
+            };
+            return Ok(Some(encode_split_pair(self.next_split_id, &p, &next_c)?));
         }
 
-        let use_rowid = spec.pk_columns.is_empty() && self.rowid_splits;
         let low_rb = prev.last_ipc.as_deref().map(decode_single_row_ipc).transpose()?;
         let bound_low = low_rb.as_ref().map(|b| self.dialect.rename_next_split_params(b)).transpose()?;
         let lookahead_params = append_rv_params(bound_low, rv_low, rv_high)?;
@@ -326,38 +341,21 @@ impl<D: EnterpriseRdbmsDialect, E: AdbcDialectExecutor> SplitEnumerator for Adbc
 
         self.next_split_id += 1;
         let low_ipc = prev.last_ipc;
-        match hi_rb {
+        let (p, next_c) = match hi_rb {
             Some(hi) => {
                 let has_more = total_lookahead >= 2;
                 let hi_ipc = encode_single_row_ipc(&hi)?;
-                let p = AdbcSplitPayload {
-                    bounds: mk_bounds(low_ipc.is_some(), has_more, use_rowid),
-                    low_ipc,
-                    high_ipc: has_more.then(|| hi_ipc.clone()),
-                };
-                let next_c = AdbcSplitCursorWire {
-                    last_ipc: has_more.then_some(hi_ipc),
-                    exhausted: !has_more,
-                    snapshot_scn: scn,
-                    last_rowversion: rv_high,
-                    rowid_range: use_rowid,
-                };
-                Ok(Some((
-                    SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
-                    SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
-                )))
+                (
+                    AdbcSplitPayload { bounds: mk_bounds(low_ipc.is_some(), has_more, use_rowid), low_ipc, high_ipc: has_more.then(|| hi_ipc.clone()) },
+                    AdbcSplitCursorWire { last_ipc: has_more.then_some(hi_ipc), exhausted: !has_more, snapshot_scn: scn, rowversion_low: rv_low, last_rowversion: rv_high, rowid_range: use_rowid },
+                )
             }
-            None => {
-                let p = AdbcSplitPayload { bounds: mk_bounds(low_ipc.is_some(), false, use_rowid), low_ipc, high_ipc: None };
-                let next_c = AdbcSplitCursorWire {
-                    last_ipc: None, exhausted: true, snapshot_scn: scn, last_rowversion: rv_high, rowid_range: use_rowid,
-                };
-                Ok(Some((
-                    SplitDesc { split_id: self.next_split_id, payload: serde_json::to_vec(&p).map_err(|e| ConnectorError::Protocol(e.to_string()))? },
-                    SplitCursor(serde_json::to_vec(&next_c).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
-                )))
-            }
-        }
+            None => (
+                AdbcSplitPayload { bounds: mk_bounds(low_ipc.is_some(), false, use_rowid), low_ipc, high_ipc: None },
+                AdbcSplitCursorWire { last_ipc: None, exhausted: true, snapshot_scn: scn, rowversion_low: rv_low, last_rowversion: rv_high, rowid_range: use_rowid },
+            ),
+        };
+        Ok(Some(encode_split_pair(self.next_split_id, &p, &next_c)?))
     }
 }
 

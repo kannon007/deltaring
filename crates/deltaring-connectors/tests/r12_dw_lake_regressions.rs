@@ -559,15 +559,28 @@ mod p0_8_p1_3_p1_10_dialects {
             Some(OpaqueCursor::opaque_token(b"mssql_rv:499".to_vec()))
         );
 
-        // Restart without explicit with_rowversion_cursor defaults rv_low to 0 while pinning rv_high=499.
+        // Restart without explicit with_rowversion_cursor MUST restore persisted rowversion_low=100 & rv_high=499.
         let mut src3 = AdbcDialectSource::new(
+            SqlServerDialect::new().with_rowversion_column("rv"),
+            MockRvExec { rv_upper: 900, rv_queries: 0, seen_params: Vec::new(), lookahead_rows: vec![] },
+            cfg.clone(),
+        ).unwrap();
+        let _ = src3.next_split(&spec, Some(&cur1), 100).unwrap().unwrap();
+        assert_eq!(src3.executor().rv_queries, 0);
+        assert_eq!(src3.executor().seen_params, vec![(100, 499)]);
+
+        // Backward-compatible legacy cursor JSON (lacking `rowversion_low`) defaults rv_low to 0 while pinning rv_high=499.
+        let mut legacy_val: serde_json::Value = serde_json::from_slice(&cur1.0).unwrap();
+        legacy_val.as_object_mut().unwrap().remove("rowversion_low");
+        let legacy_cur = deltaring_connector::SplitCursor(serde_json::to_vec(&legacy_val).unwrap());
+        let mut src4 = AdbcDialectSource::new(
             SqlServerDialect::new().with_rowversion_column("rv"),
             MockRvExec { rv_upper: 900, rv_queries: 0, seen_params: Vec::new(), lookahead_rows: vec![] },
             cfg,
         ).unwrap();
-        let _ = src3.next_split(&spec, Some(&cur1), 100).unwrap().unwrap();
-        assert_eq!(src3.executor().rv_queries, 0);
-        assert_eq!(src3.executor().seen_params, vec![(0, 499)]);
+        let _ = src4.next_split(&spec, Some(&legacy_cur), 100).unwrap().unwrap();
+        assert_eq!(src4.executor().rv_queries, 0);
+        assert_eq!(src4.executor().seen_params, vec![(0, 499)]);
     }
 
     #[derive(Default)]

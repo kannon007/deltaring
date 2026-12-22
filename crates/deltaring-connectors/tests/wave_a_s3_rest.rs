@@ -1867,4 +1867,114 @@ fn p1_iceberg_rest_sink_overwrite_table_replaces_manifests_empty_truncates_and_r
     }
 }
 
+#[test]
+fn iceberg_rest_sink_treats_negative_one_current_snapshot_sentinel_as_none() {
+    let dir = ScopedTempDir::new("rest_neg1_snap");
+    let backend: Arc<dyn SyncObjectBackend> =
+        Arc::new(deltaring_connectors::lakehouse::storage::LocalFsBackend::open_or_create(dir.0.clone()).unwrap());
+    let loc_uri = backend.root_uri().to_string();
+    let table_uuid = "d76599ff-eb7b-4ae7-88b0-a2728a974015".to_string();
+    let committed_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let committed_reqs_srv = Arc::clone(&committed_reqs);
+    let created = Arc::new(AtomicBool::new(false));
+    let created_srv = Arc::clone(&created);
+    let loc_srv = loc_uri.clone();
+    let uuid_srv = table_uuid.clone();
+
+    let empty_fixture_meta = move || {
+        serde_json::json!({
+            "format-version": 2,
+            "table-uuid": uuid_srv,
+            "location": loc_srv,
+            "last-sequence-number": 0,
+            "last-updated-ms": 1700000000000i64,
+            "last-column-id": 2,
+            "current-schema-id": 0,
+            "schemas": [{
+                "type": "struct",
+                "schema-id": 0,
+                "fields": [
+                    {"id": 1, "name": "order_id", "required": true, "type": "long"},
+                    {"id": 2, "name": "symbol", "required": false, "type": "string"}
+                ]
+            }],
+            "default-spec-id": 0,
+            "partition-specs": [{"spec-id": 0, "fields": []}],
+            "last-partition-id": 999,
+            "default-sort-order-id": 0,
+            "sort-orders": [{"order-id": 0, "fields": []}],
+            "properties": {},
+            "current-snapshot-id": -1,
+            "refs": {},
+            "snapshots": [],
+            "snapshot-log": [],
+            "metadata-log": []
+        })
+    };
+
+    let rest_srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.target == "/v1/config" {
+            return MockResp::json(200, r#"{"defaults":{},"overrides":{}}"#);
+        }
+        if req.method == "GET" && req.target == "/v1/namespaces/lake/tables/orders_rest" {
+            if !created_srv.load(Ordering::SeqCst) {
+                return MockResp::json(404, r#"{"error":{"message":"not found","code":404}}"#);
+            }
+            return MockResp::json(200, serde_json::json!({ "metadata": empty_fixture_meta() }).to_string());
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/lake/tables" {
+            created_srv.store(true, Ordering::SeqCst);
+            return MockResp::json(200, serde_json::json!({ "metadata": empty_fixture_meta() }).to_string());
+        }
+        if req.method == "POST" && req.target == "/v1/namespaces/lake/tables/orders_rest" {
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            committed_reqs_srv.lock().unwrap().push(v["requirements"].clone());
+            let mut m: TableMetadataV2 = serde_json::from_value(empty_fixture_meta()).unwrap();
+            assert_eq!(m.current_snapshot_id, None, "-1 sentinel must deserialize as None");
+            for upd in v["updates"].as_array().into_iter().flatten() {
+                if upd["action"] == "add-snapshot" {
+                    let snap: IcebergSnapshot = serde_json::from_value(upd["snapshot"].clone()).unwrap();
+                    assert_eq!(snap.parent_snapshot_id, None);
+                    m.last_sequence_number = snap.sequence_number;
+                    m.snapshots.push(snap);
+                } else if upd["action"] == "set-snapshot-ref" {
+                    let sid = upd["snapshot-id"].as_i64().unwrap();
+                    m.current_snapshot_id = Some(sid);
+                    m.refs.insert("main".into(), IcebergSnapshotRef { snapshot_id: sid, ref_type: "branch".into() });
+                }
+            }
+            return MockResp::json(200, serde_json::json!({ "metadata": m }).to_string());
+        }
+        MockResp::text(404, "not found")
+    });
+
+    let client = IcebergRestClient::connect(IcebergRestClientConfig::new(rest_srv.base_url())).unwrap();
+    let tid = TableId::new("lake", "orders_rest");
+    let mut sink = IcebergRestSink::new(client, backend, tid.clone(), Vec::new(), Vec::new());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("order_id", DataType::Int64, false),
+        Field::new("symbol", DataType::Utf8View, true),
+    ]));
+    sink.apply_plan(&tid, &TableSchemaPlan::CreateTable { schema: Arc::clone(&schema), pk_columns: Vec::new() }).unwrap();
+    let batch = RecordBatch::try_new(schema, vec![
+        Arc::new(Int64Array::from(vec![1, 2])),
+        Arc::new(StringViewArray::from(vec!["BTC", "ETH"])),
+    ]).unwrap();
+    sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&batch)).unwrap();
+    let tok = sink.prepare_epoch("ep1", 1).unwrap();
+    let rec = sink.commit_epoch(&tok).unwrap();
+    assert_eq!(rec.physical_rows_written, 2);
+    let reqs = committed_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        reqs[0],
+        serde_json::json!([
+            { "type": "assert-table-uuid", "uuid": table_uuid },
+            { "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null }
+        ])
+    );
+}
+
+
 

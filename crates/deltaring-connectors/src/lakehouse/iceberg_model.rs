@@ -65,11 +65,24 @@ pub(crate) fn default_sort_orders() -> Vec<IcebergSortOrder> {
     vec![IcebergSortOrder { order_id: 0, fields: Vec::new() }]
 }
 
+fn deserialize_opt_snapshot_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<i64>::deserialize(deserializer)?;
+    Ok(opt.filter(|&id| id != -1))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IcebergSnapshot {
     #[serde(rename = "snapshot-id")]
     pub snapshot_id: i64,
-    #[serde(rename = "parent-snapshot-id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "parent-snapshot-id",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_snapshot_id"
+    )]
     pub parent_snapshot_id: Option<i64>,
     #[serde(rename = "sequence-number")]
     pub sequence_number: i64,
@@ -134,7 +147,12 @@ pub struct TableMetadataV2 {
     pub sort_orders: Vec<IcebergSortOrder>,
     #[serde(default)]
     pub properties: BTreeMap<String, String>,
-    #[serde(rename = "current-snapshot-id", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "current-snapshot-id",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_opt_snapshot_id"
+    )]
     pub current_snapshot_id: Option<i64>,
     #[serde(default)]
     pub refs: BTreeMap<String, IcebergSnapshotRef>,

@@ -65,15 +65,14 @@ MYSQL_TABLE_BYTES_SQL = (
     "WHERE table_schema = 'bench' AND table_name = 'bench_orders';"
 )
 
-_MYSQL_DIGITS_SETUP_SQL = (
-    "CREATE TEMPORARY TABLE IF NOT EXISTS _bench_digits (n TINYINT PRIMARY KEY);\n"
-    "INSERT IGNORE INTO _bench_digits (n) VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9);"
+_DIGIT_SQL = (
+    "(SELECT 0 AS n UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 "
+    "UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)"
 )
-
 _SEQ_EXPR = "d0.n + d1.n * 10 + d2.n * 100 + d3.n * 1000 + d4.n * 10000"
 _SEQ_FROM = (
-    "_bench_digits d0 CROSS JOIN _bench_digits d1 CROSS JOIN _bench_digits d2 "
-    "CROSS JOIN _bench_digits d3 CROSS JOIN _bench_digits d4"
+    f"{_DIGIT_SQL} d0 CROSS JOIN {_DIGIT_SQL} d1 CROSS JOIN {_DIGIT_SQL} d2 "
+    f"CROSS JOIN {_DIGIT_SQL} d3 CROSS JOIN {_DIGIT_SQL} d4"
 )
 
 
@@ -89,7 +88,7 @@ def _mysql_buffer_pool_size(shared_buffers: str) -> str:
 def build_mysql_seed_sql(snapshot_rows: int, chunk: int = 100_000) -> str:
     """Generates batched InnoDB bulk INSERTs matching the PostgreSQL benchmark dataset."""
     max_chunk = min(max(chunk, 1), 100_000)
-    stmts: list[str] = [_MYSQL_DIGITS_SETUP_SQL]
+    stmts: list[str] = []
     cur = 1
     while cur <= snapshot_rows:
         hi = min(cur + max_chunk - 1, snapshot_rows)
@@ -122,7 +121,7 @@ def build_mysql_cdc_workload_sql(snapshot_rows: int, cdc_events: int, chunk: int
     total_mutations = n_ins + n_upd + n_del + 1
     ins_chunk = min(max(chunk, 1), 100_000)
 
-    stmts: list[str] = [_MYSQL_DIGITS_SETUP_SQL]
+    stmts: list[str] = []
     # 1. Batched INSERTs
     cur = snapshot_rows + 1
     end_ins = snapshot_rows + n_ins

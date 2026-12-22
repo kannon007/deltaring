@@ -41,7 +41,7 @@ pub(crate) fn probe_single_pk_max(
 ) -> Result<Option<String>, ConnectorError> {
     let q_pk = quote_pg_ident(pk_col);
     let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
-    let max_sql = format!("SELECT ({q_pk})::text FROM {fqn} ORDER BY {q_pk} DESC LIMIT 1");
+    let max_sql = format!("SELECT ({q_pk})::text AS \"_dr_pk_max\" FROM {fqn} ORDER BY {fqn}.{q_pk} DESC LIMIT 1");
     Ok(query_rows_soft(client, &max_sql)
         .map_err(proto_err)?
         .and_then(|r| r.rows.into_iter().next())

@@ -213,7 +213,7 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
         );
         sink.set_commit_timestamp_ms(1_760_000_001_000);
         let (changed, rows) =
-            sync_pg_table_to_sink(&mut q, tbl, None, 1, DropColumnPolicy::KeepNullable, &mut sink).unwrap();
+            sync_pg_table_to_sink(&mut q, tbl, None, 1, DropColumnPolicy::Apply, &mut sink).unwrap();
         assert!(changed, "table {} must auto-create on Round 1", tbl.name);
         if tbl.name == "orders_off" {
             assert_eq!(rows, 3);
@@ -298,7 +298,7 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
         });
         sink.set_commit_timestamp_ms(1_760_000_002_000);
         let (changed, rows) =
-            sync_pg_table_to_sink(&mut q, tbl, where_inc, 2, DropColumnPolicy::KeepNullable, sink).unwrap();
+            sync_pg_table_to_sink(&mut q, tbl, where_inc, 2, DropColumnPolicy::Apply, sink).unwrap();
         match tbl.name.as_str() {
             "orders_off" => {
                 assert!(changed);
@@ -349,7 +349,7 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
     let orders_ice = ice_sinks.get_mut("orders_off").unwrap();
     orders_ice.set_commit_timestamp_ms(1_760_000_003_000);
     let (changed_r3, rows_r3) =
-        sync_pg_table_to_sink(&mut q, orders_r3, Some("id > 5"), 3, DropColumnPolicy::KeepNullable, orders_ice).unwrap();
+        sync_pg_table_to_sink(&mut q, orders_r3, Some("id > 5"), 3, DropColumnPolicy::Apply, orders_ice).unwrap();
     assert!(changed_r3);
     assert_eq!(rows_r3, 1);
     assert_eq!(orders_ice.committer().current_metadata().unwrap().snapshots.len(), 3);
@@ -358,7 +358,7 @@ fn real_pg16_offline_auto_create_empty_and_ddl_evolution_plus_pluggable_sinks() 
     let rates_r3 = tables_r3.iter().find(|t| t.name == "brand_new_rates").unwrap();
     let rates_ice = ice_sinks.get_mut("brand_new_rates").unwrap();
     rates_ice.set_commit_timestamp_ms(1_760_000_003_000);
-    let bad = sync_pg_table_to_sink(&mut q, rates_r3, None, 3, DropColumnPolicy::KeepNullable, rates_ice);
+    let bad = sync_pg_table_to_sink(&mut q, rates_r3, None, 3, DropColumnPolicy::Apply, rates_ice);
     assert!(
         matches!(bad, Err(ConnectorError::Core(CoreError::SchemaConflict { .. }))),
         "expected SchemaConflict on decimal->string mutation, got {bad:?}"

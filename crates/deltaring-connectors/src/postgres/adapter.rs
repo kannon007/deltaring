@@ -478,7 +478,8 @@ mod tests {
             // 2b) Final planned range probes O(1) index tail PK for ExhaustedAtKeyTuple incremental resume
             let (t, q) = read_frontend_frame(&mut s);
             assert_eq!(t, b'Q');
-            assert!(std::str::from_utf8(&q).unwrap().contains("ORDER BY \"id\" DESC LIMIT 1"));
+            let qs = std::str::from_utf8(&q).unwrap();
+            assert!(qs.contains("AS \"_dr_pk_max\"") && qs.contains("ORDER BY \"public\".") && qs.contains(".\"id\" DESC LIMIT 1"), "unexpected probe_single_pk_max SQL: {qs}");
             write_frame(&mut s, b'D', &encode_data_row(&[Some(b"450")]));
             write_frame(&mut s, b'C', b"SELECT 1\0");
             write_frame(&mut s, b'Z', b"I");
@@ -744,7 +745,8 @@ mod tests {
             assert_eq!(q_sp_m1, b"SAVEPOINT _dr_soft_probe\0");
             write_frame(&mut s, b'C', b"SAVEPOINT\0"); write_frame(&mut s, b'Z', b"T");
             let (_, q_max) = read_frontend_frame(&mut s);
-            assert!(std::str::from_utf8(&q_max).unwrap().contains("ORDER BY \"id\" DESC LIMIT 1"));
+            let qs = std::str::from_utf8(&q_max).unwrap();
+            assert!(qs.contains("AS \"_dr_pk_max\"") && qs.contains("ORDER BY \"public\".") && qs.contains(".\"id\" DESC LIMIT 1"), "unexpected probe_single_pk_max SQL: {qs}");
             write_frame(&mut s, b'D', &encode_data_row(&[Some(b"42")]));
             write_frame(&mut s, b'C', b"SELECT 1\0"); write_frame(&mut s, b'Z', b"T");
             let (_, q_rel_m1) = read_frontend_frame(&mut s);

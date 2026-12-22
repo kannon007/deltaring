@@ -362,7 +362,11 @@ impl CrossTxnMicroBatcher {
             if tb.cols.len() < self.max_rows { self.committed = Some((tb, now_ms, commit_cur, commit_ts_ms, xid)); return Ok(()); }
             tx.push(tb);
         } else { self.flush_committed(queued)?; }
-        for mut tb in tx { tb.xid = None; queued.push_back(tb.into_event(self.pipeline_id)?); }
+        for (idx, mut tb) in tx.into_iter().enumerate() {
+            tb.xid = None;
+            tb.last_cur = commit_cur.with_sub_seq(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+            queued.push_back(tb.into_event(self.pipeline_id)?);
+        }
         queued.push_back(CdcEvent::Commit { xid, cursor: commit_cur, commit_ts_ms });
         Ok(())
     }
@@ -373,8 +377,12 @@ impl CrossTxnMicroBatcher {
         Ok(false)
     }
     pub(crate) fn flush_committed(&mut self, queued: &mut VecDeque<CdcEvent>) -> Result<(), ConnectorError> {
-        let Some((batch, _, cursor, commit_ts_ms, xid)) = self.committed.take() else { return Ok(()); };
-        if !batch.cols.is_empty() { queued.push_back(batch.into_event(self.pipeline_id)?); }
+        let Some((mut batch, _, cursor, commit_ts_ms, xid)) = self.committed.take() else { return Ok(()); };
+        if !batch.cols.is_empty() {
+            batch.xid = None;
+            batch.last_cur = cursor.clone();
+            queued.push_back(batch.into_event(self.pipeline_id)?);
+        }
         queued.push_back(CdcEvent::Commit { xid, cursor, commit_ts_ms });
         Ok(())
     }
@@ -584,7 +592,8 @@ mod tests {
         batcher.stage_row(11, &key, &entry, 0, OpaqueCursor::from_u64(3), vec![CachedCol::Binary(99i32.to_be_bytes().to_vec())], 1, RowKind::Insert);
         batcher.on_abort(11, &mut q).unwrap();
         assert_eq!(q.len(), 2);
-        let CdcEvent::Data { batch, .. } = q.pop_front().unwrap() else { panic!("expected Data"); };
+        let CdcEvent::Data { cursor, batch, .. } = q.pop_front().unwrap() else { panic!("expected Data"); };
+        assert_eq!(cursor, OpaqueCursor::from_u64(2), "single committed short txn must emit commit end_lsn, not wal_start");
         assert_eq!(batch.batch.num_rows(), 1);
         assert_eq!(batch.batch.payload.column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0), 1);
         assert!(matches!(q.pop_front().unwrap(), CdcEvent::Commit { xid: 10, .. }));
@@ -596,8 +605,9 @@ mod tests {
         batcher.stage_row(21, &key, &entry, 0, OpaqueCursor::from_u64(7), vec![CachedCol::Binary(4i32.to_be_bytes().to_vec())], 1, RowKind::Insert);
         batcher.on_commit(21, OpaqueCursor::from_u64(8), 2001, 21, &mut q).unwrap();
         assert_eq!(q.len(), 2);
-        let CdcEvent::Data { xid, batch, .. } = q.pop_front().unwrap() else { panic!("expected Data"); };
+        let CdcEvent::Data { xid, cursor, batch, .. } = q.pop_front().unwrap() else { panic!("expected Data"); };
         assert!(xid.is_none());
+        assert_eq!(cursor, OpaqueCursor::from_u64(8), "coalesced short txns must emit latest commit end_lsn");
         assert_eq!(batch.batch.num_rows(), 3);
         assert!(matches!(q.pop_front().unwrap(), CdcEvent::Commit { xid: 21, .. }));
 
@@ -614,6 +624,21 @@ mod tests {
         assert!(!batcher.flush_if_idle(54, &mut q).unwrap());
         assert!(batcher.flush_if_idle(55, &mut q).unwrap());
         assert_eq!(q.len(), 2);
+        let CdcEvent::Data { cursor, .. } = q.pop_front().unwrap() else { panic!("expected Data"); };
+        assert_eq!(cursor, OpaqueCursor::from_u64(12));
+        q.clear();
+
+        // Multi-table short txn stamps commit_cur with sequential sub_seq so same-LSN batches never collide
+        let key2 = ("public".to_string(), "t2".to_string());
+        let (_rel2, entry2) = make_tracked_table("t2", 2, vec![PgColumn { flags: 1, name: "id".into(), type_oid: 23, atttypmod: -1 }], &["id"]);
+        batcher.stage_row(50, &key, &entry, 0, OpaqueCursor::from_u64(13), vec![CachedCol::Binary(7i32.to_be_bytes().to_vec())], 1, RowKind::Insert);
+        batcher.stage_row(50, &key2, &entry2, 0, OpaqueCursor::from_u64(13), vec![CachedCol::Binary(8i32.to_be_bytes().to_vec())], 1, RowKind::Insert);
+        batcher.on_commit(50, OpaqueCursor::from_u64(14), 5000, 60, &mut q).unwrap();
+        let CdcEvent::Data { cursor: c1, .. } = q.pop_front().unwrap() else { panic!("expected Data 1"); };
+        let CdcEvent::Data { cursor: c2, .. } = q.pop_front().unwrap() else { panic!("expected Data 2"); };
+        assert_eq!(c1, OpaqueCursor::from_u64(14).with_sub_seq(1));
+        assert_eq!(c2, OpaqueCursor::from_u64(14).with_sub_seq(2));
+        assert!(matches!(q.pop_front().unwrap(), CdcEvent::Commit { xid: 50, .. }));
     }
 
     #[test]

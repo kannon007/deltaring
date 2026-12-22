@@ -309,7 +309,16 @@ impl SourceMetadata for RedisSource {
                 inferred
             }
         };
-        Ok(TableSpec::new(table.clone(), schema, self.cfg.pk_columns.clone()))
+        let pk_columns = if self.cfg.mode == RedisSourceMode::StreamCdc
+            && self.cfg.pk_columns.len() == 1
+            && self.cfg.pk_columns[0] == "_key"
+            && schema.column_with_name("_key").is_none()
+        {
+            if schema.column_with_name("_id").is_some() { vec!["_id".into()] } else { Vec::new() }
+        } else {
+            self.cfg.pk_columns.clone()
+        };
+        Ok(TableSpec::new(table.clone(), schema, pk_columns))
     }
 }
 

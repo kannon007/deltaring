@@ -185,7 +185,7 @@ pub(crate) fn enumerate_keyless_split(
                 None => String::new(),
             };
             let sql = format!(
-                "SELECT tableoid::pg_catalog.oid::text, ctid::text FROM {fqn} {where_sql} ORDER BY tableoid, ctid LIMIT 2 OFFSET {}",
+                "SELECT tableoid::pg_catalog.oid::text AS \"_dr_toid\", ctid::text AS \"_dr_ctid\" FROM {fqn} {where_sql} ORDER BY {fqn}.tableoid, {fqn}.ctid LIMIT 2 OFFSET {}",
                 step - 1
             );
             let qr = client.query_rows(&sql).map_err(pg_proto)?;

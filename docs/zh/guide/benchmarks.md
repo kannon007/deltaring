@@ -6,6 +6,8 @@
 
 ## 独立容器隔离实测数据（`v0.3.0` / `v0.4.0` 基线）
 
+![DeltaRing 与 Debezium + Kafka 端到端性能实测对比图](/images/benchmark-comparison.svg)
+
 **测试机器**：8 核 `AMD EPYC 9754`，各组件分别运行在独立 Docker 容器中。
 - **PostgreSQL 16 跑道**：`1,000` 万行全量快照 + `50` 万次混合 `INSERT / UPDATE / DELETE` 实时 CDC，结束后严格比对总行数与金额汇总。
 - **MySQL 8.0 跑道**：`MySQL 8.0` → `DeltaRing` → `ClickHouse 24` 独立 3 容器隔离，`100` 万行全量 + `5` 万次 Binlog CDC，与 Oracle 基线精确一致。

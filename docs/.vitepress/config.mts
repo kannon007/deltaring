@@ -200,6 +200,17 @@ export default defineConfig({
 
   head: [
     ['meta', { name: 'theme-color', content: '#ea580c' }],
+    ['meta', { property: 'og:type', content: 'website' }],
+    ['meta', { property: 'og:site_name', content: 'DeltaRing' }],
+    ['meta', { property: 'og:title', content: 'DeltaRing — 1.5M rows/s Single-Binary Rust CDC Engine' }],
+    ['meta', { property: 'og:description', content: 'Stream PostgreSQL, MySQL, and 14 more sources to ClickHouse, Apache Iceberg v2, and Cloud DWs in 14–325 MiB RAM. 28.1x faster and 16.7x less RAM than Debezium + Kafka. No Kafka, no Spark, no JVM.' }],
+    ['meta', { property: 'og:image', content: 'https://kannon007.github.io/deltaring/images/og-benchmarks.png' }],
+    ['meta', { property: 'og:image:width', content: '1200' }],
+    ['meta', { property: 'og:image:height', content: '692' }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+    ['meta', { name: 'twitter:title', content: 'DeltaRing — 1.5M rows/s Single-Binary Rust CDC Engine' }],
+    ['meta', { name: 'twitter:description', content: '28.1x faster snapshot and 16.7x less peak RAM than Debezium + Kafka in a single Safe Rust binary. 16 pure-Rust connectors. Reproducible benchmarks.' }],
+    ['meta', { name: 'twitter:image', content: 'https://kannon007.github.io/deltaring/images/og-benchmarks.png' }],
   ],
 
   locales: {
@@ -210,7 +221,8 @@ export default defineConfig({
       description: 'Single-binary Safe Rust streaming + batch CDC engine with 16 pure-Rust connectors for Iceberg v2, ClickHouse, Doris/StarRocks, BigQuery, Snowflake, Kafka, and more.',
       themeConfig: {
         nav: [
-          { text: 'Docs', link: '/guide/introduction', activeMatch: '^/guide/(?!connectors)' },
+          { text: 'Benchmarks', link: '/guide/benchmarks', activeMatch: '^/guide/benchmarks' },
+          { text: 'Docs', link: '/guide/introduction', activeMatch: '^/guide/(?!connectors|benchmarks)' },
           { text: 'Connectors', link: '/guide/connectors', activeMatch: '^/(guide/connectors|connectors/)' },
           { text: 'Blog', link: '/blog/', activeMatch: '^/blog/' },
           {
@@ -247,7 +259,8 @@ export default defineConfig({
       description: '单二进制 Safe Rust 流批一体 CDC 与有状态计算引擎：免 Kafka、免 Spark、免 JVM，内置 16 个纯 Rust 生产连接器。',
       themeConfig: {
         nav: [
-          { text: '文档', link: '/zh/guide/introduction', activeMatch: '^/zh/guide/(?!connectors)' },
+          { text: '性能测试', link: '/zh/guide/benchmarks', activeMatch: '^/zh/guide/benchmarks' },
+          { text: '文档', link: '/zh/guide/introduction', activeMatch: '^/zh/guide/(?!connectors|benchmarks)' },
           { text: '连接器', link: '/zh/guide/connectors', activeMatch: '^/zh/(guide/connectors|connectors/)' },
           { text: '博客文章', link: '/zh/blog/', activeMatch: '^/zh/blog/' },
           {

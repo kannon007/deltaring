@@ -6,6 +6,8 @@ All benchmark numbers below are reproducible from the repository scripts in [`be
 
 ## Reproducible Isolated-Container Results (`v0.3.0` / `v0.4.0` Baseline)
 
+![DeltaRing vs Debezium and Kafka End-to-End Benchmark Comparison](/images/benchmark-comparison.svg)
+
 **Hardware**: 8-vCPU `AMD EPYC 9754`, isolated Docker containers per component.
 - **PostgreSQL 16 tracks**: `10,000,000` snapshot rows + `500,000` mixed `INSERT` / `UPDATE` / `DELETE` live CDC mutations, verified for exact row-count and numeric sum parity.
 - **MySQL 8.0 track**: 3 isolated containers (`MySQL 8.0` → `DeltaRing` → `ClickHouse 24`), `1,000,000` snapshot rows + `50,000` live Binlog CDC mutations, verified for exact Oracle parity.

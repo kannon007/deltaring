@@ -10,11 +10,21 @@
 
 **单个纯 Safe Rust 二进制文件，免 Kafka、免 Spark、免 JVM：把 PostgreSQL / MySQL 实时 CDC 直接同步到 Apache Iceberg v2、ClickHouse 与 Apache Doris / StarRocks。**
 
-DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 代数** 构建的零序列化流批一体增量同步与有状态计算引擎。
+DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 代数** 构建的零序列化流批一体增量同步与有状态计算引擎，单进程内置 **16 类纯 Rust 连接器**。
+
+---
+
+## 一键可复现的性能实测（`1,000` 万行全量 + `50` 万次实时 CDC）
+
+![DeltaRing 与 Debezium + Kafka 端到端性能实测对比图](docs/public/images/benchmark-comparison.svg)
+
+> 在 **8 核 `AMD EPYC 9754` / `30.5 GiB` 内存 Linux 云机**上各组件独立 Docker 容器隔离实测，每条赛道结束后均严格核对 `COUNT(*)` 与 `SUM(amount)` 精确一致；对照组分配充足 JVM 堆（`Kafka -Xmx2g`、`Connect -Xmx4g`、`tasks.max=4`）。一键复现：`python3 benchmarks/run_bench.py --preset prod --tracks all`，详见下方[完整实测明细](#原生-linux-云机实测对比1000-万行全量--50-万次实时-cdc)与 [benchmarks/README.md](benchmarks/README.md)。
 
 ---
 
 ## 为什么选择 DeltaRing？
+
+![传统多组件 JVM 同步链路与 DeltaRing 单二进制架构对比图](docs/public/images/architecture-comparison.svg)
 
 - **单二进制、多核多表高吞吐**：一份 `job.yaml` 直接拉起单个 OS 进程（`deltaring run job.yaml`），无需维护 JVM 堆内存、Kafka 集群或 Flink 作业集群。离线批作业跑完核对账本即 `exit(0)`；实时流作业单进程复用 1 条连接同步同库 `200+` 张表，内置按表并行准备 + Group-Commit 合并落盘（8 核实测提速 **`5.00x` 纯 CPU / `6.13x` 真实落盘**）。
 - **免 JVM 直写 Iceberg v2 + 分区并行编码与合并**：直接向本地或 S3 HTTPS（`If-None-Match` 原子 CAS）并发编码写入多分区 Parquet（宽表 8 分区提速 **`4.13x` CPU / `3.13x` 落盘**）与 Equality Delete 文件，并用 `deltaring compact` 自动合并碎文件与清理过期孤儿文件，无需 Spark。

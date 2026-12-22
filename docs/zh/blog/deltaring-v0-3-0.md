@@ -7,6 +7,8 @@
 
 ## 一、实测结果（一键可复现）
 
+![DeltaRing 与 Debezium + Kafka 端到端性能实测对比图](/images/benchmark-comparison.svg)
+
 | 实测跑道 | 全量吞吐 | 全量耗时 | 实时 CDC 追平 | 同步容器峰值内存 | 对比与说明 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **PG → ClickHouse（32 表）** | **`1,503,146 rows/s`** | **`6.65 s`** | **`907 ms`** | **`325 MiB`** | 对比 Debezium+Kafka：全量快 **28.1x**，内存省 **16.7x** |
@@ -27,6 +29,8 @@ python3 benchmarks/run_bench.py --preset prod --tracks all
 ---
 
 ## 二、核心实现原理
+
+![传统多组件 JVM 同步链路与 DeltaRing 单二进制架构对比图](/images/architecture-comparison.svg)
 
 DeltaRing 在单进程与 `14–325 MiB` 内存占用下实现高吞吐，主要依赖四项设计：
 

@@ -10,11 +10,21 @@
 
 **Stream PostgreSQL & MySQL CDC directly to Apache Iceberg v2, ClickHouse, and Apache Doris / StarRocks — in a single Safe Rust binary. No Kafka. No Spark. No JVM.**
 
-DeltaRing is a zero-serialization, streaming + batch incremental sync and stateful compute engine built on **Safe Rust**, **Apache Arrow (`60.2`)**, and **DBSP $\mathbb{Z}$-set algebra**.
+DeltaRing is a zero-serialization, streaming + batch incremental sync and stateful compute engine built on **Safe Rust**, **Apache Arrow (`60.2`)**, and **DBSP $\mathbb{Z}$-set algebra** — shipping **16 pure-Rust connectors** in one OS process.
+
+---
+
+## Reproducible Benchmarks (`10M` Rows + `500k` Live CDC)
+
+![DeltaRing vs Debezium and Kafka End-to-End Benchmark Comparison](docs/public/images/benchmark-comparison.svg)
+
+> Measured on an isolated **8-vCPU `AMD EPYC 9754` / `30.5 GiB` RAM Linux VM** (`Ubuntu 24.04`, Docker `29.10`, portable `TARGET_CPU=none` build) with each component in its own container, verified for exact SQL `COUNT(*)` and `SUM(amount)` parity. Baseline allocated generous JVM heaps (`Kafka -Xmx2g`, `Connect -Xmx4g`, `tasks.max=4`). Reproduce on any Linux host: `python3 benchmarks/run_bench.py --preset prod --tracks all` — see [full breakdown & multi-host trade-offs](#end-to-end-cloud-benchmarks-10m-rows--500k-live-cdc) and [benchmarks/README.md](benchmarks/README.md).
 
 ---
 
 ## Why DeltaRing?
+
+![Multi-JVM CDC Pipeline vs DeltaRing Single Binary Architecture](docs/public/images/architecture-comparison.svg)
 
 - **Single Binary, Multi-Core Multi-Table Speed**: One declarative `job.yaml` runs one OS process (`deltaring run job.yaml`)—no idle multi-tenant cluster, no JVM heap tuning, and no Kafka/Flink stack to babysit. Batch jobs exit `0` with a JSON ledger summary; streaming jobs multiplex `200+` tables over one replication connection with table-level parallel prepare + atomic Group-Commit (`5.00x` CPU / `6.13x` disk speedup on 8 workers).
 - **JVM-Free Apache Iceberg v2 + Parallel Encoding & Compaction**: Writes multi-partition Parquet data (`4.13x` CPU / `3.13x` disk wide-table speedup) and Equality Deletes straight to local storage or S3 HTTPS (atomic `If-None-Match` CAS), and compacts small files & deletes with `deltaring compact`—no Spark cluster required.

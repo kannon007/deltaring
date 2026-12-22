@@ -3,49 +3,62 @@ layout: home
 
 hero:
   name: DeltaRing
-  text: Single-Binary Safe Rust CDC & Batch Sync Engine
-  tagline: Stream and sync data across 16 databases, lakehouses, OLAP engines, cloud data warehouses, and message brokers in one zero-JVM binary.
+  text: 1.5M rows/s Single-Binary Rust CDC Engine
+  tagline: Stream PostgreSQL, MySQL, and 14 more sources to ClickHouse, Iceberg v2, and Cloud DWs in 14–325 MiB RAM. No Kafka. No Spark. No JVM.
   actions:
     - theme: brand
       text: 3-Minute Quickstart
       link: /guide/quickstart
     - theme: alt
-      text: Connectors (16)
-      link: /guide/connectors
+      text: Benchmarks (28.1x vs Debezium)
+      link: /guide/benchmarks
     - theme: alt
-      text: Blog & Benchmarks
-      link: /blog/
+      text: 16 Connectors
+      link: /guide/connectors
     - theme: alt
       text: GitHub
       link: https://github.com/kannon007/deltaring
 
 features:
-  - title: Single Binary, Multi-Core Speed
-    details: "One declarative job.yaml starts one OS process with zero JVM or Kafka cluster. Verified on 8 vCPU: 1.50M rows/s 32-table PG -> ClickHouse (28.1x faster and 16.7x less peak RAM than Debezium+Kafka) and 904k rows/s MySQL 8 -> ClickHouse in 14.3 MiB RSS."
-  - title: 16 Pure-Rust Connectors, Zero Heavy Dependencies
+  - title: 28.1x Faster, 16.7x Less RAM
+    details: "Verified on 8-vCPU isolated Docker containers: 1.50M rows/s 32-table PG -> ClickHouse in 6.65 s and 325 MiB peak RSS (vs. 53.4k rows/s and 5,425 MiB for Debezium + Kafka); 904k rows/s MySQL 8 -> ClickHouse in 14.3 MiB RSS."
+  - title: 16 Pure-Rust Connectors, Zero Heavy Deps
     details: "PostgreSQL (RDS/PolarDB/Supabase/Neon), MySQL/MariaDB/TiDB, MongoDB, Oracle/MSSQL, Iceberg v2 & REST Catalog, S3/OSS/COS/R2 Files, ClickHouse, Doris/StarRocks, BigQuery, Snowflake, Kafka + Schema Registry, NATS, Elasticsearch/OpenSearch, Redis/Valkey, and HTTP Bulk."
-  - title: Bit-Exact Stream/Batch Determinism & Iron Ledger
-    details: "DBSP Z-set (+1/-1) algebra maps directly to ClickHouse CollapsingMergeTree, Doris/StarRocks 2PC __op, and Iceberg v2 Equality Deletes. Every EpochBarrier enforces exact 5-term row conservation with 1-bit DLQ isolation."
+  - title: Zero-SerDe Arrow + DBSP Z-Set Determinism
+    details: "Direct binary wire protocols into Apache Arrow (60.2) columnar batches with DBSP (+1/-1) weights mapped to ClickHouse CollapsingMergeTree, Doris/StarRocks 2PC __op, and Iceberg v2 Equality Deletes. Every EpochBarrier enforces exact 5-term row conservation."
   - title: Self-Healing Operations Built In
-    details: "Dual-write checkpoint mirroring to disk or S3 with automatic read-repair, JVM-free Iceberg compaction, 65,536-VNode financial reconciliation, shadow-diff testing, doctor preflight checks, and < 5 ms SIGHUP reload."
+    details: "Dual-write checkpoint mirroring to disk or S3 with automatic read-repair, JVM-free Iceberg compaction (5.3 s on 10M rows), 65,536-VNode reconciliation, shadow-diff testing, doctor preflight checks, and < 5 ms SIGHUP reload."
 ---
 
 <div class="dr-home-section">
-  <h2>Featured Articles & Release Stories</h2>
-  <div class="dr-card-grid">
-    <a class="dr-card" href="/deltaring/blog/deltaring-v0-4-0">
-      <span class="dr-card-meta">RELEASE · v0.4.0 · 2026-12-21</span>
-      <span class="dr-card-title">DeltaRing v0.4.0 Release: 16 Pure-Rust Connectors &amp; Production Upgrades</span>
-      <span class="dr-card-desc">Adds S3/OSS/R2 IAM, Iceberg REST, Hive Files, Elasticsearch/OpenSearch, Redis/Valkey, Kafka Schema Registry, NATS, BigQuery, Snowflake, and HTTP Bulk — with zero new third-party dependencies.</span>
+  <h2>Reproducible End-to-End Benchmarks (10M Rows + 500k Live CDC)</h2>
+  <div class="dr-bench-showcase">
+    <p class="dr-bench-lead">
+      Measured on an isolated 8-vCPU <code>AMD EPYC 9754</code> Linux host with each component in its own Docker container. Every track verifies exact SQL <code>COUNT(*)</code> and <code>SUM(amount)</code> parity; the Debezium + Kafka baseline is configured with generous JVM heaps (<code>Kafka -Xmx2g</code>, <code>Connect -Xmx4g</code>, <code>tasks.max=4</code>).
+    </p>
+    <a class="dr-chart-frame" href="/deltaring/guide/benchmarks">
+      <img src="/images/benchmark-comparison.svg" alt="DeltaRing vs Debezium and Kafka End-to-End Benchmark Comparison" />
     </a>
-    <a class="dr-card" href="/deltaring/blog/deltaring-v0-3-0">
-      <span class="dr-card-meta">BENCHMARKS · ARCHITECTURE</span>
-      <span class="dr-card-title">DeltaRing Benchmarks &amp; Core Architecture</span>
-      <span class="dr-card-desc">Reproducible 8-vCPU container benchmark results (1.50M rows/s PG → ClickHouse, 904k rows/s MySQL → ClickHouse) and a concise overview of the zero-copy columnar pipeline.</span>
+    <div class="dr-repro-bar">
+      <span class="dr-repro-cmd">Reproduce on Linux: <code>python3 benchmarks/run_bench.py --preset prod --tracks all</code></span>
+      <div class="dr-repro-links">
+        <a class="dr-repro-link" href="/deltaring/guide/benchmarks">Full Benchmark Tables &amp; Trade-Offs →</a>
+        <a class="dr-repro-link" href="/deltaring/blog/deltaring-v0-3-0">How It Works (4 Core Principles) →</a>
+      </div>
+    </div>
+  </div>
+
+  <h2>How a Single Binary Replaces a Multi-JVM Stack</h2>
+  <div class="dr-bench-showcase">
+    <p class="dr-bench-lead">
+      DeltaRing removes intermediate broker hops, per-row JSON/Avro serialization, and JVM heaps by streaming native binary protocols directly through Apache Arrow columnar memory and DBSP Z-set algebra.
+    </p>
+    <a class="dr-chart-frame" href="/deltaring/blog/deltaring-v0-3-0">
+      <img src="/images/architecture-comparison.svg" alt="Multi-JVM CDC Pipeline vs DeltaRing Single Binary Architecture" />
     </a>
   </div>
 
-  <h2>Connector Ecosystem at a Glance</h2>
+  <h2>Connector Ecosystem (16 Pure-Rust Connectors)</h2>
   <div class="dr-card-grid">
     <div class="dr-card">
       <span class="dr-card-meta">DATABASES</span>
@@ -87,5 +100,19 @@ features:
         <a class="dr-pill" href="/deltaring/connectors/http">HTTP Bulk</a>
       </div>
     </div>
+  </div>
+
+  <h2>Latest Release &amp; Technical Posts</h2>
+  <div class="dr-card-grid">
+    <a class="dr-card" href="/deltaring/blog/deltaring-v0-3-0">
+      <span class="dr-card-meta">BENCHMARKS · ARCHITECTURE</span>
+      <span class="dr-card-title">DeltaRing Benchmarks &amp; Core Architecture</span>
+      <span class="dr-card-desc">Reproducible 8-vCPU container benchmark results (1.50M rows/s PG → ClickHouse, 904k rows/s MySQL → ClickHouse) and a concise overview of the zero-copy columnar pipeline.</span>
+    </a>
+    <a class="dr-card" href="/deltaring/blog/deltaring-v0-4-0">
+      <span class="dr-card-meta">RELEASE · v0.4.0 · 2026-12-21</span>
+      <span class="dr-card-title">DeltaRing v0.4.0 Release: 16 Pure-Rust Connectors &amp; Production Upgrades</span>
+      <span class="dr-card-desc">Adds S3/OSS/R2 IAM, Iceberg REST, Hive Files, Elasticsearch/OpenSearch, Redis/Valkey, Kafka Schema Registry, NATS, BigQuery, Snowflake, and HTTP Bulk — with zero new third-party dependencies.</span>
+    </a>
   </div>
 </div>

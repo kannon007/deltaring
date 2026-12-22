@@ -7,6 +7,8 @@
 
 ## 1. Reproducible Benchmark Results
 
+![DeltaRing vs Debezium and Kafka End-to-End Benchmark Comparison](/images/benchmark-comparison.svg)
+
 | Workload | Snapshot Throughput | Snapshot Time | Live CDC Catch-Up | Peak Sync RSS | Notes / vs Baseline |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **PG → ClickHouse (32 tables)** | **`1,503,146 rows/s`** | **`6.65 s`** | **`907 ms`** | **`325 MiB`** | **28.1x** faster snapshot, **16.7x** less RAM vs Debezium+Kafka |
@@ -27,6 +29,8 @@ python3 benchmarks/run_bench.py --preset prod --tracks all
 ---
 
 ## 2. How It Works (Core Principles)
+
+![Multi-JVM CDC Pipeline vs DeltaRing Single Binary Architecture](/images/architecture-comparison.svg)
 
 DeltaRing reaches high throughput with a `14–325 MiB` memory footprint through four straightforward architectural choices:
 

@@ -254,6 +254,11 @@ impl MysqlWireClient {
         Ok(self.stream_query_inner(sql, Self::read_packet_into, wire_to_conn, on_row)?.0)
     }
 
+    pub(crate) fn query_rows_streaming_mysql<F>(&mut self, sql: &str, on_row: F) -> Result<(), MysqlError>
+    where F: FnMut(&[Option<&[u8]>]) -> Result<(), MysqlError> {
+        self.stream_query_inner(sql, Self::read_packet_into_mysql, |e| e, on_row).map(|_| ())
+    }
+
     fn stream_query_inner<E, F>(
         &mut self, sql: &str, read_pkt: fn(&mut Self, &mut Vec<u8>) -> Result<(), E>,
         map_err: fn(MysqlError) -> E, mut on_row: F,

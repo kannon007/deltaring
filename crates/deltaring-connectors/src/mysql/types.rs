@@ -367,23 +367,32 @@ impl MysqlColumnarTextBuilder {
     }
 }
 
+pub type MysqlRowCallback<'a> = dyn FnMut(&[Option<&[u8]>]) -> Result<(), MysqlError> + 'a;
+
+pub(crate) fn visit_mysql_row_slices(
+    rows: &[Vec<Option<Vec<u8>>>], col_count: Option<usize>, on_row: &mut MysqlRowCallback<'_>,
+) -> Result<(), MysqlError> {
+    let max_cols = col_count.unwrap_or_else(|| rows.iter().map(Vec::len).max().unwrap_or(0));
+    let (mut stack, mut heap) = ([None::<&[u8]>; 64], Vec::new());
+    for row in rows {
+        let n = col_count.unwrap_or(row.len());
+        if max_cols <= 64 {
+            for (i, slot) in stack[..n].iter_mut().enumerate() { *slot = row.get(i).and_then(Option::as_deref); }
+            on_row(&stack[..n])?;
+        } else {
+            heap.clear();
+            heap.extend((0..n).map(|i| row.get(i).and_then(Option::as_deref)));
+            on_row(&heap)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn decode_mysql_text_rows(
     schema: &SchemaRef, rows: &[Vec<Option<Vec<u8>>>], pipeline_id: u32, table_id: u32, epoch_id: u64,
 ) -> Result<DeltaBatch, MysqlError> {
     let mut builder = MysqlColumnarTextBuilder::new(Arc::clone(schema), rows.len().max(1), pipeline_id, table_id, epoch_id);
-    let col_count = schema.fields().len();
-    if col_count <= 64 {
-        let mut buf = [None::<&[u8]>; 64];
-        for row in rows {
-            for (i, slot) in buf[..col_count].iter_mut().enumerate() { *slot = row.get(i).and_then(Option::as_deref); }
-            builder.push_row_inner(&buf[..col_count]);
-        }
-    } else {
-        for row in rows {
-            let slices: Vec<Option<&[u8]>> = (0..col_count).map(|i| row.get(i).and_then(Option::as_deref)).collect();
-            builder.push_row_inner(&slices);
-        }
-    }
+    visit_mysql_row_slices(rows, Some(schema.fields().len()), &mut |s| { builder.push_row_inner(s); Ok(()) })?;
     builder.finish_inner()
 }
 

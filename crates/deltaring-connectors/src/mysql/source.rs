@@ -13,7 +13,7 @@ use deltaring_core::DeltaBatch;
 use super::binlog_sql::ShadowTableFilter;
 use super::fast_snapshot::{is_numeric_arrow_pk, plan_mysql_numeric_pk_ranges_with_max};
 use super::flavor::supports_insert_row_alias;
-use super::types::{decode_mysql_text_rows, mysql_col_to_arrow_field, DiscoveredMysqlColumn};
+use super::types::{mysql_col_to_arrow_field, visit_mysql_row_slices, DiscoveredMysqlColumn, MysqlColumnarTextBuilder, MysqlRowCallback};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
 
 pub(crate) fn quote_mysql_ident(ident: &str) -> Result<String, MysqlError> {
@@ -68,6 +68,9 @@ pub type DiscoveredMysqlTableWithCollations = (DiscoveredMysqlTable, HashMap<Str
 
 pub trait MysqlSqlExecutor {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError>;
+    fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> {
+        visit_mysql_row_slices(&self.query_mysql(sql)?.rows, None, on_row)
+    }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { Ok(self.query_mysql(sql)?.affected_rows) }
     fn inspect_mysql_table(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { discover_single_mysql_table(self, db, table) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> {
@@ -80,6 +83,7 @@ pub trait MysqlSqlExecutor {
 
 impl MysqlSqlExecutor for MysqlWireClient {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { self.query(sql) }
+    fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> { self.query_rows_streaming_mysql(sql, on_row) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { self.execute(sql) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { discover_single_mysql_table_with_collations(self, db, table) }
     fn supports_insert_row_alias(&self) -> bool { supports_insert_row_alias(self.server_flavor(), self.server_version()) }
@@ -89,6 +93,7 @@ impl MysqlSqlExecutor for MysqlWireClient {
 
 impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { (**self).query_mysql(sql) }
+    fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> { (**self).query_mysql_rows_streaming(sql, on_row) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { (**self).execute_mysql(sql) }
     fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { (**self).inspect_mysql_table(db, tbl) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { (**self).inspect_mysql_table_with_collations(db, tbl) }
@@ -382,10 +387,13 @@ impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
             let wh = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
             format!("SELECT {col_list} FROM {qdb}.{qtbl}{wh} ORDER BY {}", qpks.join(", "))
         };
-        let qr = self.exec.query_mysql(&sql).map_err(my_err)?;
-        if qr.rows.is_empty() { return Ok(Box::new(std::iter::empty())); }
-        let qb = decode_mysql_text_rows(&spec.schema, &qr.rows, self.pipeline_id, self.table_id, split.split_id.max(1)).map_err(my_err)?;
-        Ok(Box::new(std::iter::once(Ok(qb))))
+        let mut builder = MysqlColumnarTextBuilder::new(Arc::clone(&spec.schema), 4096, self.pipeline_id, self.table_id, split.split_id.max(1));
+        let mut batches = Vec::new();
+        self.exec.query_mysql_rows_streaming(&sql, &mut |row| {
+            if let Some(qb) = builder.push_row(row)? { batches.push(qb); } Ok(())
+        }).map_err(my_err)?;
+        if let Some(qb) = builder.flush_batch().map_err(my_err)? { batches.push(qb); }
+        Ok(Box::new(batches.into_iter().map(Ok)))
     }
 }
 
@@ -454,5 +462,52 @@ mod tests {
         let b2: MysqlSplitBound = serde_json::from_slice(&sp2.payload).unwrap();
         assert_eq!(b2.lower_excl, Some(vec![MysqlPkToken::Text("50".into())]));
         assert!(mock2.queries.iter().any(|q| q.contains("LIMIT 2 OFFSET")));
+    }
+
+    struct StreamingOnlyMock {
+        streaming_calls: usize,
+        buffered_calls: usize,
+        rows: usize,
+    }
+
+    impl MysqlSqlExecutor for StreamingOnlyMock {
+        fn query_mysql(&mut self, _sql: &str) -> Result<MysqlQueryResult, MysqlError> {
+            self.buffered_calls += 1;
+            Err(MysqlError::Protocol("read_split must use query_mysql_rows_streaming".into()))
+        }
+        fn query_mysql_rows_streaming(&mut self, _sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> {
+            self.streaming_calls += 1;
+            for i in 0..self.rows {
+                let s = i.to_string();
+                let name = if i == 5 { b"alice".as_slice() } else { b"x".as_slice() };
+                on_row(&[Some(s.as_bytes()), Some(name)])?;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_split_streams_zero_copy_into_4096_row_batches() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+        ]));
+        let spec = TableSpec::new(TableId::new("shop", "orders"), schema, vec!["id".into()]);
+        let split = SplitDesc {
+            split_id: 7,
+            payload: serde_json::to_vec(&MysqlSplitBound {
+                lower_excl: None, upper_incl: None, keyless_limit_offset: None,
+            }).unwrap(),
+        };
+        let mut mock = StreamingOnlyMock { streaming_calls: 0, buffered_calls: 0, rows: 4098 };
+        let mut adapter = MysqlCatalogSplitAdapter::new(&mut mock, 1, 2);
+        let batches: Vec<DeltaBatch> = adapter.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
+        assert_eq!(mock.streaming_calls, 1);
+        assert_eq!(mock.buffered_calls, 0);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].num_rows(), 4096);
+        assert_eq!(batches[1].num_rows(), 2);
+        assert_eq!(batches[0].envelope.epoch_id, 7);
+        assert_eq!(batches[1].envelope.epoch_id, 7);
     }
 }

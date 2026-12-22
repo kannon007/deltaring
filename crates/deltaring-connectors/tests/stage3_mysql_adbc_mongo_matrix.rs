@@ -25,11 +25,11 @@ use deltaring_connector::{
     TransactionalTableSink, WriteMode, OVERFLOW_JSON_COLUMN,
 };
 use deltaring_connectors::{
-    decode_mongo_docs_to_batch, decode_mysql_text_rows, infer_mongo_arrow_schema,
-    mysql_col_to_arrow_field, validate_mongo_cdc_preflight, AdbcDialectExecutor, AdbcDialectSink,
-    AdbcDialectSource, DiscoveredMysqlColumn, DiscoveredMysqlTable, MongoSchemaMode,
-    MysqlBinlogCursor, MysqlBinlogDecoder, MysqlCatalogSplitAdapter, MysqlCommitMode, MysqlError,
-    MysqlQueryResult, MysqlSqlExecutor, MysqlTransactionalSink, OracleDialect, SqlServerDialect,
+    decode_mongo_docs_to_batch, infer_mongo_arrow_schema, validate_mongo_cdc_preflight,
+    AdbcDialectExecutor, AdbcDialectSink, AdbcDialectSource, DiscoveredMysqlColumn,
+    DiscoveredMysqlTable, MongoSchemaMode, MysqlBinlogCursor, MysqlBinlogDecoder,
+    MysqlCatalogSplitAdapter, MysqlCommitMode, MysqlError, MysqlQueryResult, MysqlSqlExecutor,
+    MysqlTransactionalSink, OracleDialect, SqlServerDialect,
 };
 
 #[derive(Default)]
@@ -313,9 +313,6 @@ fn mysql_catalog_splits_zero_date_dlq_binlog_row_v2_gtid_and_xa_2pc_sink() {
     assert!(log[..xa_idx].iter().any(|s| s.contains("CREATE TABLE IF NOT EXISTS `shop`.`_deltaring_sink_commits`")), "ledger DDL must run BEFORE XA START");
     assert!(!log[xa_idx..].iter().any(|s| s.contains("TRUNCATE")), "XA tx must never run TRUNCATE");
     assert!(log[xa_idx..].iter().any(|s| s.starts_with("UPDATE `shop`.`orders_my` AS t INNER JOIN") && !s.contains("`must_keep`")));
-
-    let _ = decode_mysql_text_rows;
-    let _ = mysql_col_to_arrow_field;
 }
 
 #[derive(Default)]

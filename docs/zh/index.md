@@ -13,7 +13,7 @@ hero:
       text: 16 个连接器手册
       link: /zh/guide/connectors
     - theme: alt
-      text: 博客与技术复盘
+      text: 博客与性能测试
       link: /zh/blog/
     - theme: alt
       text: GitHub 仓库
@@ -35,13 +35,13 @@ features:
   <div class="dr-card-grid">
     <a class="dr-card" href="/deltaring/zh/blog/deltaring-v0-4-0">
       <span class="dr-card-meta">版本发布 · v0.4.0 · 2026-12-21</span>
-      <span class="dr-card-title">DeltaRing v0.4.0 发布：16 个纯 Rust 连接器、零新增依赖与 1,055 项严苛测试</span>
-      <span class="dr-card-desc">全面覆盖 S3/OSS/R2、Iceberg REST、Elasticsearch、Redis、Kafka Schema Registry、NATS、BigQuery、Snowflake 与 HTTP 批量写入，历经 14 轮全仓多角度审查与加固。</span>
+      <span class="dr-card-title">DeltaRing v0.4.0 发布说明：16 个纯 Rust 连接器与核心升级</span>
+      <span class="dr-card-desc">新增 S3/OSS/R2、Iceberg REST、Hive 文件湖、Elasticsearch/OpenSearch、Redis/Valkey、Kafka Schema Registry、NATS、BigQuery、Snowflake 与 HTTP 批量写入，并升级云数据库兼容与安全稳定性。</span>
     </a>
     <a class="dr-card" href="/deltaring/zh/blog/deltaring-v0-3-0">
-      <span class="dr-card-meta">工程复盘 · v0.3.0 · 实测基准</span>
-      <span class="dr-card-title">150 万行/秒、内存省 16.7 倍：聊聊我们为了不踩生产大坑主动拆掉的 3 个“跑分捷径”</span>
-      <span class="dr-card-desc">8 核独立容器可复现压测数据、PG COPY BINARY / pgoutput 二进制 / MySQL Binlog 深度避坑复盘，以及三机真实网络下的价值与适用边界。</span>
+      <span class="dr-card-meta">性能测试 · 核心原理</span>
+      <span class="dr-card-title">DeltaRing 性能测试报告与核心实现原理</span>
+      <span class="dr-card-desc">8 核独立容器实测数据（PG → ClickHouse 150 万行/秒、MySQL → ClickHouse 90.4 万行/秒）与零拷贝列式同步、原生二进制协议和有界内存核心原理说明。</span>
     </a>
   </div>
 

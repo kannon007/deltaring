@@ -48,4 +48,4 @@ python3 benchmarks/run_bench.py --preset prod --tracks pg-to-iceberg-s3
 3. **同步机成本省约 80%**：`14–325 MiB` 的常驻进程只需 2 核 1 GiB 小规格虚机，替代 16 GiB+ JVM 集群。
 4. **突增流量内存平稳**：有界队列、流式 Parquet 合并（1,000 万行单表峰值 `331 MiB`）和 `limits.resource_guard.max_rss_bytes` 避免 GC 卡顿与 OOM。
 
-关于我们在压测与生产化过程中主动拆掉的 3 个隐患方案，请参阅深度工程复盘：[DeltaRing v0.3.0 工程复盘](/zh/blog/deltaring-v0-3-0)。
+高吞吐与低内存的核心实现原理可参阅 [DeltaRing 性能测试报告与核心实现原理](/zh/blog/deltaring-v0-3-0)。

@@ -48,4 +48,4 @@ Single-host container tests run over loopback with sub-millisecond latency. On a
 3. **~80% lower sync-node cost**: A `14–325 MiB` process runs comfortably on a 2-vCPU / 1 GiB VM instead of a multi-node 16 GiB+ JVM cluster.
 4. **Flat memory under bursts**: Bounded queues, streaming Parquet compaction (`331 MiB` peak on 10M rows), and `limits.resource_guard.max_rss_bytes` prevent JVM GC stalls and OOM kills.
 
-Read the full engineering breakdown of the 3 production pitfalls we fixed while building these numbers in [DeltaRing v0.3.0 Engineering Post-Mortem](/blog/deltaring-v0-3-0).
+See [DeltaRing Benchmarks & Core Architecture](/blog/deltaring-v0-3-0) for a concise overview of how these throughput and memory characteristics are achieved.

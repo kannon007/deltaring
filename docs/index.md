@@ -35,13 +35,13 @@ features:
   <div class="dr-card-grid">
     <a class="dr-card" href="/deltaring/blog/deltaring-v0-4-0">
       <span class="dr-card-meta">RELEASE · v0.4.0 · 2026-12-21</span>
-      <span class="dr-card-title">DeltaRing v0.4.0: 16 Pure-Rust Connectors, Zero New Dependencies, and 1,055 Hardened Tests</span>
-      <span class="dr-card-desc">Full ecosystem expansion across S3/OSS/R2, Iceberg REST, Elasticsearch, Redis, Kafka Schema Registry, NATS, BigQuery, Snowflake, and HTTP Bulk — backed by 14 rounds of adversarial hardening.</span>
+      <span class="dr-card-title">DeltaRing v0.4.0 Release: 16 Pure-Rust Connectors &amp; Production Upgrades</span>
+      <span class="dr-card-desc">Adds S3/OSS/R2 IAM, Iceberg REST, Hive Files, Elasticsearch/OpenSearch, Redis/Valkey, Kafka Schema Registry, NATS, BigQuery, Snowflake, and HTTP Bulk — with zero new third-party dependencies.</span>
     </a>
     <a class="dr-card" href="/deltaring/blog/deltaring-v0-3-0">
-      <span class="dr-card-meta">ENGINEERING · v0.3.0 · BENCHMARKS</span>
-      <span class="dr-card-title">1.5M rows/s PG &amp; 904k rows/s MySQL CDC — and 3 Benchmark Traps We Fixed Before Production</span>
-      <span class="dr-card-desc">Reproducible 8-vCPU isolated container benchmarks, deep post-mortems on PG COPY BINARY / pgoutput OID checks / MySQL Binlog decoding, and honest 3-host network trade-offs.</span>
+      <span class="dr-card-meta">BENCHMARKS · ARCHITECTURE</span>
+      <span class="dr-card-title">DeltaRing Benchmarks &amp; Core Architecture</span>
+      <span class="dr-card-desc">Reproducible 8-vCPU container benchmark results (1.50M rows/s PG → ClickHouse, 904k rows/s MySQL → ClickHouse) and a concise overview of the zero-copy columnar pipeline.</span>
     </a>
   </div>
 

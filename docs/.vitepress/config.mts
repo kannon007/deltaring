@@ -87,8 +87,8 @@ const enBlogSidebar = [
     text: 'Blog & Release Stories',
     items: [
       { text: 'All Articles', link: '/blog/' },
-      { text: 'DeltaRing v0.4.0: 16 Pure-Rust Connectors & 1,055 Hardened Tests', link: '/blog/deltaring-v0-4-0' },
-      { text: 'DeltaRing v0.3.0: 1.5M rows/s CDC & 3 Production Traps We Fixed', link: '/blog/deltaring-v0-3-0' },
+      { text: 'DeltaRing v0.4.0 Release: 16 Pure-Rust Connectors & Upgrades', link: '/blog/deltaring-v0-4-0' },
+      { text: 'DeltaRing Benchmarks & Core Architecture', link: '/blog/deltaring-v0-3-0' },
     ],
   },
 ]
@@ -180,8 +180,8 @@ const zhBlogSidebar = [
     text: '博客与发布文章',
     items: [
       { text: '全部文章', link: '/zh/blog/' },
-      { text: 'DeltaRing v0.4.0 发布：16 个纯 Rust 连接器与 1,055 项严苛测试', link: '/zh/blog/deltaring-v0-4-0' },
-      { text: 'DeltaRing v0.3.0 工程复盘：150 万行/秒背后主动拆掉的 3 个跑分捷径', link: '/zh/blog/deltaring-v0-3-0' },
+      { text: 'DeltaRing v0.4.0 发布说明：16 个纯 Rust 连接器与核心升级', link: '/zh/blog/deltaring-v0-4-0' },
+      { text: 'DeltaRing 性能测试报告与核心实现原理', link: '/zh/blog/deltaring-v0-3-0' },
     ],
   },
 ]

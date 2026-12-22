@@ -4,28 +4,30 @@
 
 ---
 
-## 独立容器隔离实测数据（`v0.3.0` / `v0.4.0` 基线）
+## 独立容器隔离实测数据（`v0.4.1` 基线）
 
 ![DeltaRing 与 Debezium + Kafka 端到端性能实测对比图](/images/benchmark-comparison.svg)
+<sub>上图展示的是 `v0.3.0`（`83e656a`）对比基线；下表已更新为同规格机器上最新实测通过的 `v0.4.1`（`a082821`，`release-max` + `jemalloc`，`TARGET_CPU=none`）数据。</sub>
 
-**测试机器**：8 核 `AMD EPYC 9754`，各组件分别运行在独立 Docker 容器中。
-- **PostgreSQL 16 跑道**：`1,000` 万行全量快照 + `50` 万次混合 `INSERT / UPDATE / DELETE` 实时 CDC，结束后严格比对总行数与金额汇总。
-- **MySQL 8.0 跑道**：`MySQL 8.0` → `DeltaRing` → `ClickHouse 24` 独立 3 容器隔离，`100` 万行全量 + `5` 万次 Binlog CDC，与 Oracle 基线精确一致。
+**测试机器**：8 核 `AMD EPYC 9754` / `30.48 GiB` 内存，Ubuntu 24.04（Linux `6.8`），Docker `29.10.2`，各组件分别运行在独立 Docker 容器中。
+- **PostgreSQL 16 跑道（`prod`）**：`1,000` 万行全量快照 + `50` 万次混合 `INSERT / UPDATE / DELETE` 实时 CDC，结束后严格比对总行数与金额汇总。
+- **MySQL 8.0 跑道（`medium`）**：`MySQL 8.0` → `DeltaRing` → `ClickHouse 24` 独立 3 容器隔离，`100` 万行全量 + `10` 万次 Binlog CDC + 65,536 分桶指纹对账，与 Oracle 基线精确一致。
 
 | 实测跑道 | 全量吞吐 | 全量耗时 | 实时 CDC 追平 | 同步容器峰值内存 | 对比与说明 |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **PG → ClickHouse（32 表）** | **`1,503,146 rows/s`** | **`6.65 s`** | **`907 ms`** | **`325 MiB`** | 比 Debezium+Kafka 快 **28.1x**，内存省 **16.7x** |
-| Debezium + Kafka（32 表） | `53,414 rows/s` | `187.22 s` | `7,110 ms` | `5,425 MiB` | 对照组（充足 JVM 堆 + 多任务并行写入） |
-| **PG → Iceberg v2（32 表）** | **`1,421,607 rows/s`** | **`7.03 s`** | **`1,164.5 ms`** | **`372.8 MiB`** | 免 JVM 原地碎文件合并耗时 **`5.69 s`** |
-| **PG → ClickHouse（单表）** | **`795,718 rows/s`** | **`12.57 s`** | **`3,109.9 ms`** | **`189.2 MiB`**（均值 `68.5 MiB`） | 比 Debezium（`4,026 MiB`）快 **14.4x**，内存省 **21.3x** |
-| **PG → Iceberg v2（单表）** | **`646,891 rows/s`** | **`15.46 s`** | **`2,863.5 ms`** | **`330.8 MiB`** | 峰值内存较 `v0.2.0`（`1,724 MiB`）降 **81%**；合并 `5.31 s` |
-| **MySQL 8.0 → ClickHouse 24**（100 万 + 5 万 CDC） | **`903,805 rows/s`** | **`1.11 s`** | **`110 ms`** | **`14.3 MiB`** | 3 容器独立隔离，结果精确一致 |
+| **PG → ClickHouse（32 表）** | **`1,458,492 rows/s`** | **`6.86 s`** | **`604.1 ms`** | **`480.4 MiB`**（均值 `442.5 MiB`） | 比 Debezium+Kafka 全量快 **27.3x**、CDC 快 **11.8x**、内存省 **11.3x**；对账 `46.09 s` |
+| Debezium + Kafka（32 表，`v0.3.0` 基线） | `53,414 rows/s` | `187.22 s` | `7,109.9 ms` | `5,425.4 MiB` | 对照组（充足 JVM 堆 + 多任务并行写入） |
+| **PG → Iceberg v2（32 表）** | **`1,384,945 rows/s`** | **`7.22 s`** | **`636.9 ms`** | **`489.7 MiB`**（均值 `314.3 MiB`） | 免 JVM 原地碎文件合并耗时 **`5.47 s`** |
+| **PG → ClickHouse（单表）** | **`666,077 rows/s`** | **`15.01 s`** | **`2,429.7 ms`** | **`213.6 MiB`**（均值 `90.8 MiB`） | 比 Debezium（`4,026.0 MiB`）快 **12.0x**、CDC 快 **3.3x**、内存省 **18.8x**；对账 `70.70 s` |
+| **PG → Iceberg v2（单表）** | **`657,061 rows/s`** | **`15.22 s`** | **`2,314.8 ms`** | **`264.4 MiB`**（均值 `198.3 MiB`） | 峰值内存较 `v0.2.0`（`1,724 MiB`）降 **85%**；合并 **`5.00 s`** |
+| **PG → Iceberg S3（单表，SeaweedFS）** | **`528,715 rows/s`** | **`18.91 s`** | **`2,341.6 ms`** | **`358.2 MiB`**（均值 `203.4 MiB`） | 对象存储碎文件合并耗时 **`7.89 s`**；核对一致 |
+| **MySQL 8.0 → ClickHouse 24**（`medium`：100 万 + 10 万 CDC） | **`224,293 rows/s`** | **`4.46 s`** | **`117.7 ms`** | **`37.14 MiB`**（均值 `29.61 MiB`） | 对账 `5.29 s`，精确一致（`1,030,001` 行；早期 `v0.3.0` 100 万 + 5 万 CDC 结果为 `903,805 rows/s`、`14.3 MiB`） |
 
 ---
 
 ## 在自己的机器上复现
 
-`v0.4.0` 已将 `mysql-to-clickhouse` 与 `pg-to-iceberg-s3`（MinIO / SeaweedFS / S3）正式纳入标准化压测脚本：
+`v0.4.1` 已将 `mysql-to-clickhouse` 与 `pg-to-iceberg-s3`（MinIO / SeaweedFS / S3）正式纳入标准化压测脚本：
 
 ```bash
 git clone https://github.com/kannon007/deltaring.git && cd deltaring

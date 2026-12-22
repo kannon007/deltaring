@@ -129,18 +129,19 @@ Production YAML templates (12): [pg_to_iceberg_tls.yaml](examples/jobs/pg_to_ice
 
 ## End-to-End Cloud Benchmarks (`10M` Rows + `500k` Live CDC)
 
-Measured on an isolated **8-vCPU `AMD EPYC 9754` / `30.5 GiB` RAM Linux VM** (`Ubuntu 24.04`, Linux `6.8`, Docker `29.10`, DeltaRing **`v0.3.0`** commit `83e656a`, portable `TARGET_CPU=none` build) running **PostgreSQL 16 (`REPLICA IDENTITY FULL`)** with `10,000,000` snapshot rows + `500,000` mixed `INSERT`/`UPDATE`/`DELETE` live CDC mutations, verified for exact `COUNT(*)` and `SUM(amount)` parity. Full methodology and one-command reproducer: [benchmarks/README.md](benchmarks/README.md).
+Measured on an isolated **8-vCPU `AMD EPYC 9754` / `30.5 GiB` RAM Linux VM** (`Ubuntu 24.04`, Linux `6.8`, Docker `29.10.2`, DeltaRing **`v0.4.1`** commit `a082821`, portable `TARGET_CPU=none` build with `jemalloc`) running **PostgreSQL 16 (`REPLICA IDENTITY FULL`)** with `10,000,000` snapshot rows + `500,000` mixed `INSERT`/`UPDATE`/`DELETE` live CDC mutations, verified for exact `COUNT(*)` and `SUM(amount)` parity. Full methodology and one-command reproducer: [benchmarks/README.md](benchmarks/README.md).
 
 | Track (`prod`: `10M` Snapshot + `500k` Live CDC) | Containers | Cold Start | Snapshot Throughput | CDC Tail Catch-Up | Peak Sync RSS | Avg Sync RSS | Exact Parity |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DeltaRing: PG -> Iceberg v2 (1 table)** | `1` | `4.18 s` | **`646,891 rows/s`** (`15.46 s`, `91.63 MiB/s`) | **`2,863.5 ms`** (`105.5k/s`) | **`330.8 MiB`** | `199.7 MiB` | ✅ PASS (`compact 5.31 s`) |
-| **DeltaRing: PG -> ClickHouse (1 table)** | `1` | **`0.67 s`** | **`795,718 rows/s`** (`12.57 s`, `112.71 MiB/s`) | **`3,109.9 ms`** (`101.6k/s`) | **`189.2 MiB`** | **`68.5 MiB`** | ✅ PASS (`reconcile 34.60 s`) |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (1 table)** | `2` | `11.95 s` | `55,366 rows/s` (`180.62 s`) | `8,108.1 ms` (`47.7k/s`) | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
-| **DeltaRing: PG -> Iceberg v2 (32 tables)** | `1` | `2.87 s` | **`1,421,607 rows/s`** (`7.03 s`, `189.39 MiB/s`) | **`1,164.5 ms`** (`107.5k/s`) | **`372.8 MiB`** | `178.0 MiB` | ✅ PASS (`compact 5.69 s`) |
-| **DeltaRing: PG -> ClickHouse (32 tables)** | `1` | `2.82 s` | **`1,503,146 rows/s`** (`6.65 s`, `200.26 MiB/s`) | **`907.0 ms`** (`109.0k/s`) | **`325.4 MiB`** | `228.6 MiB` | ✅ PASS (`reconcile 22.33 s`) |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (32 tables, `tasks.max=4`)** | `2` | `12.00 s` | `53,414 rows/s` (`187.22 s`) | `7,109.9 ms` (`41.8k/s`) | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2 (1 table)** | `1` | `4.17 s` | **`657,061 rows/s`** (`15.22 s`, `93.07 MiB/s`) | **`2,314.8 ms`** (`117.5k/s`) | **`264.4 MiB`** | `198.3 MiB` | ✅ PASS (`compact 5.00 s`) |
+| **DeltaRing: PG -> Iceberg S3 (1 table, SeaweedFS)** | `1` | **`0.65 s`** | **`528,715 rows/s`** (`18.91 s`, `74.89 MiB/s`) | **`2,341.6 ms`** (`114.8k/s`) | **`358.2 MiB`** | `203.4 MiB` | ✅ PASS (`compact 7.89 s`) |
+| **DeltaRing: PG -> ClickHouse (1 table)** | `1` | **`0.65 s`** | **`666,077 rows/s`** (`15.01 s`, `94.35 MiB/s`) | **`2,429.7 ms`** (`116.7k/s`) | **`213.6 MiB`** | **`90.8 MiB`** | ✅ PASS (`reconcile 70.70 s`) |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (1 table, `v0.3.0` run)** | `2` | `11.95 s` | `55,366 rows/s` (`180.62 s`) | `8,108.1 ms` (`47.7k/s`) | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2 (32 tables)** | `1` | `2.87 s` | **`1,384,945 rows/s`** (`7.22 s`, `184.51 MiB/s`) | **`636.9 ms`** (`123.8k/s`) | **`489.7 MiB`** | `314.3 MiB` | ✅ PASS (`compact 5.47 s`) |
+| **DeltaRing: PG -> ClickHouse (32 tables)** | `1` | `2.82 s` | **`1,458,492 rows/s`** (`6.86 s`, `194.31 MiB/s`) | **`604.1 ms`** (`122.9k/s`) | **`480.4 MiB`** | `442.5 MiB` | ✅ PASS (`reconcile 46.09 s`) |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7 (32 tables, `tasks.max=4`, `v0.3.0` run)** | `2` | `12.00 s` | `53,414 rows/s` (`187.22 s`) | `7,109.9 ms` (`41.8k/s`) | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
 
-<sub>Head-to-head on ClickHouse (`v0.3.0`): on 32 tables, DeltaRing delivers **`28.1x` higher snapshot throughput**, uses **`16.7x` less peak RAM**, and catches up live CDC **`7.8x` faster**; on 1 table, **`14.4x` higher snapshot throughput** and **`21.3x` less peak RAM**. Single-table Iceberg peak RSS dropped **`5.2x`** from `1,724 MiB` (`v0.2.0`) to `330.8 MiB` with `5.31 s` JVM-free compaction.<br/>**MySQL 8.0 -> ClickHouse 24** (isolated 3-container E2E, `1M` snapshot + `50k` mixed Binlog CDC): **`903,805 rows/s`** (`1.11 s`), CDC catch-up **`110.1 ms`**, RSS **`14.3 MiB`**, exact Oracle match (`1,015,001 rows, sum=50,009,801.00`).</sub>
+<sub>Head-to-head on ClickHouse (`v0.4.1`): on 32 tables, DeltaRing delivers **`27.3x` higher snapshot throughput**, uses **`11.3x` less peak RAM**, and catches up live CDC **`11.8x` faster**; on 1 table, **`12.0x` higher snapshot throughput** and **`18.8x` less peak RAM**. Single-table Iceberg peak RSS dropped **`6.5x`** from `1,724 MiB` (`v0.2.0`) to `264.4 MiB` with `5.00 s` JVM-free compaction.<br/>**MySQL 8.0 -> ClickHouse 24** (`medium`: `1M` snapshot + `100k` mixed Binlog CDC): **`224,293 rows/s`** (`4.46 s`), CDC catch-up **`117.7 ms`**, peak RSS **`37.14 MiB`**, reconcile `5.29 s`, exact Oracle match (`1,030,001 rows, sum=1,925,883,450.00`; earlier `v0.3.0` `1M+50k` run reported `903,805 rows/s`, `14.3 MiB`).</sub>
 
 ### Microkernel, Parallel Scaling & DST Gates
 

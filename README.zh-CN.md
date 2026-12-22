@@ -129,18 +129,19 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ## 原生 Linux 云机实测对比（`1,000` 万行全量 + `50` 万次实时 CDC）
 
-以下端到端数据在 **8 核 `AMD EPYC 9754` / `30.5 GiB` 内存 Linux 云机**（`Ubuntu 24.04`、Linux `6.8`、Docker `29.10`、DeltaRing **`v0.3.0`** commit `83e656a`、通用可移植构建 `TARGET_CPU=none`）上实测，源库为开启 `REPLICA IDENTITY FULL` 的 **PostgreSQL 16**，覆盖 `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
+以下端到端数据在 **8 核 `AMD EPYC 9754` / `30.5 GiB` 内存 Linux 云机**（`Ubuntu 24.04`、Linux `6.8`、Docker `29.10.2`、DeltaRing **`v0.4.1`** commit `a082821`、通用可移植构建 `TARGET_CPU=none` + `jemalloc`）上实测，源库为开启 `REPLICA IDENTITY FULL` 的 **PostgreSQL 16**，覆盖 `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
 
 | 跑道（`prod`：`1,000` 万快照 + `50` 万实时 CDC） | 容器数 | 冷启动 | 全量吞吐 | CDC 尾部追平延迟 | 峰值同步内存 | 均值同步内存 | 精确核对 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.18 s` | **`646,891 rows/s`**（`15.46 s`，`91.63 MiB/s`） | **`2,863.5 ms`**（`105.5k/s`） | **`330.8 MiB`** | `199.7 MiB` | ✅ PASS（`compact 5.31 s`） |
-| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.67 s`** | **`795,718 rows/s`**（`12.57 s`，`112.71 MiB/s`） | **`3,109.9 ms`**（`101.6k/s`） | **`189.2 MiB`** | **`68.5 MiB`** | ✅ PASS（`reconcile 34.60 s`） |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表）** | `2` | `11.95 s` | `55,366 rows/s`（`180.62 s`） | `8,108.1 ms`（`47.7k/s`） | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
-| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.87 s` | **`1,421,607 rows/s`**（`7.03 s`，`189.39 MiB/s`） | **`1,164.5 ms`**（`107.5k/s`） | **`372.8 MiB`** | `178.0 MiB` | ✅ PASS（`compact 5.69 s`） |
-| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.82 s` | **`1,503,146 rows/s`**（`6.65 s`，`200.26 MiB/s`） | **`907.0 ms`**（`109.0k/s`） | **`325.4 MiB`** | `228.6 MiB` | ✅ PASS（`reconcile 22.33 s`） |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`）** | `2` | `12.00 s` | `53,414 rows/s`（`187.22 s`） | `7,109.9 ms`（`41.8k/s`） | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.17 s` | **`657,061 rows/s`**（`15.22 s`，`93.07 MiB/s`） | **`2,314.8 ms`**（`117.5k/s`） | **`264.4 MiB`** | `198.3 MiB` | ✅ PASS（`compact 5.00 s`） |
+| **DeltaRing: PG -> Iceberg S3（单表，SeaweedFS）** | `1` | **`0.65 s`** | **`528,715 rows/s`**（`18.91 s`，`74.89 MiB/s`） | **`2,341.6 ms`**（`114.8k/s`） | **`358.2 MiB`** | `203.4 MiB` | ✅ PASS（`compact 7.89 s`） |
+| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.65 s`** | **`666,077 rows/s`**（`15.01 s`，`94.35 MiB/s`） | **`2,429.7 ms`**（`116.7k/s`） | **`213.6 MiB`** | **`90.8 MiB`** | ✅ PASS（`reconcile 70.70 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表，`v0.3.0` 基线）** | `2` | `11.95 s` | `55,366 rows/s`（`180.62 s`） | `8,108.1 ms`（`47.7k/s`） | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.87 s` | **`1,384,945 rows/s`**（`7.22 s`，`184.51 MiB/s`） | **`636.9 ms`**（`123.8k/s`） | **`489.7 MiB`** | `314.3 MiB` | ✅ PASS（`compact 5.47 s`） |
+| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.82 s` | **`1,458,492 rows/s`**（`6.86 s`，`194.31 MiB/s`） | **`604.1 ms`**（`122.9k/s`） | **`480.4 MiB`** | `442.5 MiB` | ✅ PASS（`reconcile 46.09 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`，`v0.3.0` 基线）** | `2` | `12.00 s` | `53,414 rows/s`（`187.22 s`） | `7,109.9 ms`（`41.8k/s`） | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
 
-<sub>同目标 ClickHouse 对比（`v0.3.0`）：32 表场景下 DeltaRing **全量吞吐快 `28.1x`、峰值内存省 `16.7x`、实时 CDC 追平快 `7.8x`**；单表场景下 **全量吞吐快 `14.4x`、峰值内存省 `21.3x`**。单表 Iceberg 峰值内存较 `v0.2.0` 的 `1,724 MiB` 下降 **`5.2x`** 至 `330.8 MiB`，且免 Spark 合并仅耗时 `5.31 s`。<br/>**MySQL 8.0 -> ClickHouse 24**（独立 3 容器端到端实测，100 万全量快照 + 5 万混合 Binlog CDC）：**`903,805 rows/s`**（`1.11 s`），CDC 追平 **`110.1 ms`**，内存占用 **`14.3 MiB`**，端到端精确核对通过（`1,015,001 rows, sum=50,009,801.00`）。</sub>
+<sub>同目标 ClickHouse 对比（`v0.4.1`）：32 表场景下 DeltaRing **全量吞吐快 `27.3x`、峰值内存省 `11.3x`、实时 CDC 追平快 `11.8x`**；单表场景下 **全量吞吐快 `12.0x`、峰值内存省 `18.8x`**。单表 Iceberg 峰值内存较 `v0.2.0` 的 `1,724 MiB` 下降 **`6.5x`** 至 `264.4 MiB`，且免 Spark 合并仅耗时 `5.00 s`。<br/>**MySQL 8.0 -> ClickHouse 24**（`medium`：100 万全量快照 + 10 万混合 Binlog CDC）：**`224,293 rows/s`**（`4.46 s`），CDC 追平 **`117.7 ms`**，峰值内存 **`37.14 MiB`**，对账 `5.29 s`，端到端精确核对通过（`1,030,001 rows, sum=1,925,883,450.00`；早期 `v0.3.0` 100 万 + 5 万 CDC 结果为 `903,805 rows/s`、`14.3 MiB`）。</sub>
 
 ### 微内核、多核扩展与确定性仿真验证
 

@@ -4,28 +4,30 @@ All benchmark numbers below are reproducible from the repository scripts in [`be
 
 ---
 
-## Reproducible Isolated-Container Results (`v0.3.0` / `v0.4.0` Baseline)
+## Reproducible Isolated-Container Results (`v0.4.1` Baseline)
 
 ![DeltaRing vs Debezium and Kafka End-to-End Benchmark Comparison](/images/benchmark-comparison.svg)
+<sub>Chart above plots the `v0.3.0` (`83e656a`) head-to-head comparison; the table below reports the latest verified `v0.4.1` (`a082821`, `release-max` + `jemalloc`, `TARGET_CPU=none`) cloud run on the same host class.</sub>
 
-**Hardware**: 8-vCPU `AMD EPYC 9754`, isolated Docker containers per component.
-- **PostgreSQL 16 tracks**: `10,000,000` snapshot rows + `500,000` mixed `INSERT` / `UPDATE` / `DELETE` live CDC mutations, verified for exact row-count and numeric sum parity.
-- **MySQL 8.0 track**: 3 isolated containers (`MySQL 8.0` → `DeltaRing` → `ClickHouse 24`), `1,000,000` snapshot rows + `50,000` live Binlog CDC mutations, verified for exact Oracle parity.
+**Hardware**: 8-vCPU `AMD EPYC 9754` / `30.48 GiB` RAM, Ubuntu 24.04 (`Linux 6.8`), Docker `29.10.2`, isolated Docker containers per component.
+- **PostgreSQL 16 tracks (`prod`)**: `10,000,000` snapshot rows + `500,000` mixed `INSERT` / `UPDATE` / `DELETE` live CDC mutations, verified for exact row-count and numeric sum parity.
+- **MySQL 8.0 track (`medium`)**: 3 isolated containers (`MySQL 8.0` → `DeltaRing` → `ClickHouse 24`), `1,000,000` snapshot rows + `100,000` live Binlog CDC mutations + 65,536-VNode reconciliation, verified for exact Oracle parity.
 
 | Workload | Snapshot Throughput | Snapshot Time | Live CDC Catch-Up | Peak Sync RSS | Comparison & Notes |
 | :--- | :---: | :---: | :---: | :---: | :--- |
-| **PG → ClickHouse (32 tables)** | **`1,503,146 rows/s`** | **`6.65 s`** | **`907 ms`** | **`325 MiB`** | **28.1x** faster snapshot, **16.7x** less RAM vs Debezium+Kafka |
-| Debezium + Kafka (32 tables) | `53,414 rows/s` | `187.22 s` | `7,110 ms` | `5,425 MiB` | Baseline with generous JVM heaps & multi-task sink |
-| **PG → Iceberg v2 (32 tables)** | **`1,421,607 rows/s`** | **`7.03 s`** | **`1,164.5 ms`** | **`372.8 MiB`** | JVM-free compaction: **`5.69 s`** |
-| **PG → ClickHouse (1 table)** | **`795,718 rows/s`** | **`12.57 s`** | **`3,109.9 ms`** | **`189.2 MiB`** (`68.5 MiB` avg) | **14.4x** faster snapshot, **21.3x** less peak RAM vs Debezium (`4,026 MiB`) |
-| **PG → Iceberg v2 (1 table)** | **`646,891 rows/s`** | **`15.46 s`** | **`2,863.5 ms`** | **`330.8 MiB`** | Peak RAM **-81%** vs `v0.2.0` (`1,724 MiB`); compaction `5.31 s` |
-| **MySQL 8.0 → ClickHouse 24** (`1M` + `50k` CDC) | **`903,805 rows/s`** | **`1.11 s`** | **`110 ms`** | **`14.3 MiB`** | 3 isolated containers; exact Oracle parity |
+| **PG → ClickHouse (32 tables)** | **`1,458,492 rows/s`** | **`6.86 s`** | **`604.1 ms`** | **`480.4 MiB`** (`442.5 MiB` avg) | **27.3x** faster snapshot, **11.8x** faster CDC, **11.3x** less RAM vs Debezium+Kafka; reconcile `46.09 s` |
+| Debezium + Kafka (32 tables, `v0.3.0` run) | `53,414 rows/s` | `187.22 s` | `7,109.9 ms` | `5,425.4 MiB` | Baseline with generous JVM heaps & multi-task sink |
+| **PG → Iceberg v2 (32 tables)** | **`1,384,945 rows/s`** | **`7.22 s`** | **`636.9 ms`** | **`489.7 MiB`** (`314.3 MiB` avg) | JVM-free compaction: **`5.47 s`** |
+| **PG → ClickHouse (1 table)** | **`666,077 rows/s`** | **`15.01 s`** | **`2,429.7 ms`** | **`213.6 MiB`** (`90.8 MiB` avg) | **12.0x** faster snapshot, **3.3x** faster CDC, **18.8x** less RAM vs Debezium (`4,026.0 MiB`); reconcile `70.70 s` |
+| **PG → Iceberg v2 (1 table)** | **`657,061 rows/s`** | **`15.22 s`** | **`2,314.8 ms`** | **`264.4 MiB`** (`198.3 MiB` avg) | Peak RAM **-85%** vs `v0.2.0` (`1,724 MiB`); compaction **`5.00 s`** |
+| **PG → Iceberg S3 (1 table, SeaweedFS)** | **`528,715 rows/s`** | **`18.91 s`** | **`2,341.6 ms`** | **`358.2 MiB`** (`203.4 MiB` avg) | S3-backed compaction: **`7.89 s`**; exact parity |
+| **MySQL 8.0 → ClickHouse 24** (`medium`: `1M` + `100k` CDC) | **`224,293 rows/s`** | **`4.46 s`** | **`117.7 ms`** | **`37.14 MiB`** (`29.61 MiB` avg) | Reconcile `5.29 s`; exact Oracle parity (`1,030,001` rows; earlier `v0.3.0` `1M+50k` run reported `903,805 rows/s`, `14.3 MiB`) |
 
 ---
 
 ## Reproduce on Your Own Machine
 
-`v0.4.0` includes standardized benchmark tracks covering PostgreSQL → ClickHouse, PostgreSQL → Iceberg (local & S3/MinIO/SeaweedFS), and MySQL 8.0 → ClickHouse:
+`v0.4.1` includes standardized benchmark tracks covering PostgreSQL → ClickHouse, PostgreSQL → Iceberg (local & S3/MinIO/SeaweedFS), and MySQL 8.0 → ClickHouse:
 
 ```bash
 git clone https://github.com/kannon007/deltaring.git && cd deltaring

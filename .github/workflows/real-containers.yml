@@ -1,0 +1,50 @@
+name: Real Container E2E (Wave A/B)
+
+on:
+  workflow_dispatch:
+    inputs:
+      only:
+        description: "Comma-separated checks to run (redis,nats,mariadb,elasticsearch,redpanda_sr,iceberg_rest) or 'all'"
+        required: false
+        default: "all"
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  wave-ab-real:
+    name: Real Containers (${{ github.event.inputs.only || 'all' }})
+    runs-on: ubuntu-latest
+    env:
+      RUSTUP_TOOLCHAIN: "1.99.1"
+
+    steps:
+      - name: Free disk space on runner
+        shell: bash
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.99.1)
+        uses: dtolnay/rust-toolchain@1.99.1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build deltaring CLI (release-max)
+        run: cargo build --locked --profile release-max -p deltaring-cli
+
+      - name: Run Wave A/B real-container checks
+        shell: bash
+        env:
+          ONLY: ${{ github.event.inputs.only || 'all' }}
+        run: python3 -u scripts/verify_wave_ab_real.py --bin target/release-max/deltaring --only "${ONLY}"

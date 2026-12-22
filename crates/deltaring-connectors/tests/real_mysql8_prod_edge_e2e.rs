@@ -7,9 +7,9 @@
 //! 3. Configurable shadow-table noise filter (`_*_gho` / `_*_del`) + atomic online-DDL `RENAME TABLE`
 //! 4. Primary/replica failover GTID re-seek (`COM_BINLOG_DUMP_GTID 0x1E`, commit-only GTID merge)
 //!    + `PURGE BINARY LOGS` fast-fail `ConnectorError::PreflightRejected`
-//! 5. MariaDB GTID wire handshake (`@mariadb_slave_capability=4`, `@slave_connect_state`) +
-//!    `GTID_EVENT (0xA2)` / `GTID_LIST_EVENT (0xA3)` decoding
-//! 6. Live `deltaring doctor` (`run_doctor_checks`) & C1 `run_job_reconcile` (`--repair`)
+//! 5. Live `deltaring doctor` (`run_doctor_checks`) & C1 `run_job_reconcile` (`--repair`)
+//!
+//! Real MariaDB 11 GTID E2E (`mariadb:11` -> ClickHouse 24) lives in `scripts/verify_wave_ab_real.py --only mariadb`.
 //!
 //! Run serially:
 //! `cargo test -p deltaring-connectors --test real_mysql8_prod_edge_e2e -- --ignored --nocapture --test-threads=1`
@@ -17,8 +17,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -399,122 +398,4 @@ state:
     assert!(rep2.all_matched, "post-repair MySQL tables must match 100%: {rep2:#?}");
     let _ = std::fs::remove_dir_all(&rec_ckpt);
     println!("REAL_MYSQL8_PROD_EDGE_E2E=PASS");
-}
-
-fn write_my_pkt(s: &mut TcpStream, seq: u8, payload: &[u8]) {
-    let n = payload.len();
-    let hdr = [(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n >> 16) & 0xFF) as u8, seq];
-    s.write_all(&hdr).unwrap();
-    s.write_all(payload).unwrap();
-    s.flush().unwrap();
-}
-
-fn read_my_pkt(s: &mut TcpStream) -> (u8, Vec<u8>) {
-    let mut hdr = [0u8; 4];
-    s.read_exact(&mut hdr).unwrap();
-    let n = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
-    let mut buf = vec![0u8; n];
-    s.read_exact(&mut buf).unwrap();
-    (hdr[3], buf)
-}
-
-#[test]
-#[ignore = "runs alongside Tier-2 MySQL/MariaDB suite to verify MariaDB GTID wire handshake & 0xA2/0xA3 decoding"]
-fn mariadb_gtid_handshake_and_events_wire_e2e() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let srv = thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        // Send MariaDB 10.11 HandshakeV10
-        let mut hs = vec![10u8];
-        hs.extend_from_slice(b"10.11.6-MariaDB\0");
-        hs.extend_from_slice(&1u32.to_le_bytes()); // conn_id
-        hs.extend_from_slice(b"12345678\0"); // seed part 1 + filler
-        hs.extend_from_slice(&0xF7FFu16.to_le_bytes()); // cap_lo
-        hs.push(45); // utf8mb4
-        hs.extend_from_slice(&0x0002u16.to_le_bytes()); // status
-        hs.extend_from_slice(&0x0008u16.to_le_bytes()); // cap_hi (CLIENT_PLUGIN_AUTH)
-        hs.push(21); // auth_len
-        hs.extend_from_slice(&[0u8; 10]);
-        hs.extend_from_slice(b"123456789012\0"); // seed part 2
-        hs.extend_from_slice(b"mysql_native_password\0");
-        write_my_pkt(&mut s, 0, &hs);
-        let (cseq, _resp) = read_my_pkt(&mut s);
-        write_my_pkt(&mut s, cseq.wrapping_add(1), &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]); // OK
-
-        // Expect SET NAMES, SET @source_binlog_checksum, SET @mariadb_slave_capability=4, SET @slave_connect_state, COM_BINLOG_DUMP
-        let mut saw_cap = false;
-        let mut saw_state = false;
-        loop {
-            let (_qseq, pkt) = read_my_pkt(&mut s);
-            if pkt[0] == 0x03 {
-                let sql = std::str::from_utf8(&pkt[1..]).unwrap();
-                if sql.contains("@mariadb_slave_capability = 4") { saw_cap = true; }
-                if sql.contains("@slave_connect_state = '0-1-10'") { saw_state = true; }
-                write_my_pkt(&mut s, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
-            } else if pkt[0] == 0x12 {
-                // COM_BINLOG_DUMP: send GTID_LIST_EVENT (0xA3) + transactional GTID_EVENT (0xA2) + XID (16) + EOF
-                let wrap_ev = |etype: u8, body: &[u8]| -> Vec<u8> {
-                    let total = (19 + body.len() + 4) as u32;
-                    let mut p = vec![0x00]; // binlog OK marker
-                    p.extend_from_slice(&1700000000u32.to_le_bytes());
-                    p.push(etype);
-                    p.extend_from_slice(&7u32.to_le_bytes()); // server_id=7
-                    p.extend_from_slice(&total.to_le_bytes());
-                    p.extend_from_slice(&100u32.to_le_bytes());
-                    p.extend_from_slice(&0u16.to_le_bytes());
-                    p.extend_from_slice(body);
-                    let crc = deltaring_connectors::auth_crypto::crc32_ieee(&p[1..]);
-                    p.extend_from_slice(&crc.to_le_bytes());
-                    p
-                };
-                // 0xA3 GTID_LIST_EVENT: 0-1-10
-                let mut gl = Vec::new();
-                gl.extend_from_slice(&1u32.to_le_bytes());
-                gl.extend_from_slice(&0u32.to_le_bytes());
-                gl.extend_from_slice(&1u32.to_le_bytes());
-                gl.extend_from_slice(&10u64.to_le_bytes());
-                write_my_pkt(&mut s, 1, &wrap_ev(0xA3, &gl));
-
-                // 0xA2 GTID_EVENT: domain=0, seq=11, flags=0 (transactional -> emits Begin!)
-                let mut ge = Vec::new();
-                ge.extend_from_slice(&11u64.to_le_bytes());
-                ge.extend_from_slice(&0u32.to_le_bytes());
-                ge.push(0x00);
-                write_my_pkt(&mut s, 2, &wrap_ev(0xA2, &ge));
-
-                // Subsequent QUERY_EVENT("BEGIN") MUST NOT emit a duplicate Begin!
-                let mut qbegin = vec![0u8; 13];
-                qbegin.push(0); // empty default_db NUL
-                qbegin.extend_from_slice(b"BEGIN");
-                write_my_pkt(&mut s, 3, &wrap_ev(2, &qbegin));
-
-                // XID_EVENT (16) -> commits MariaDB GTID 0-7-11!
-                write_my_pkt(&mut s, 4, &wrap_ev(16, &55u64.to_le_bytes()));
-                write_my_pkt(&mut s, 5, &[0xFE, 0x00, 0x00, 0x02, 0x00]); // EOF
-                break;
-            }
-        }
-        assert!(saw_cap, "MariaDB stream must set @mariadb_slave_capability = 4");
-        assert!(saw_state, "MariaDB stream must set @slave_connect_state");
-    });
-
-    let cfg = MysqlClientConfig::new("127.0.0.1", port, "root", None);
-    let client = MysqlWireClient::connect(&cfg).expect("connect MariaDB wire server");
-    assert!(client.is_mariadb());
-    let mut stream = MysqlBinlogStream::new(
-        client,
-        99,
-        MysqlBinlogCursor { file: String::new(), pos: 4, gtid: Some("0-1-10".into()) },
-    )
-    .with_edge_options(Vec::new(), true, Vec::new(), 0, Duration::from_millis(50));
-
-    let ev1 = stream.next_event().unwrap();
-    assert!(matches!(ev1, Some(CdcEvent::Begin { .. })), "MariaDB transactional 0xA2 must emit Begin");
-    assert_eq!(stream.cursor().gtid.as_deref(), Some("0-1-10"), "uncommitted MariaDB GTID 11 must NOT merge before XID");
-    let ev2 = stream.next_event().unwrap();
-    assert!(matches!(ev2, Some(CdcEvent::Commit { .. })));
-    assert_eq!(stream.cursor().gtid.as_deref(), Some("0-7-11"), "committed MariaDB GTID must merge on XID");
-    srv.join().unwrap();
-    println!("REAL_MARIADB_GTID_WIRE_E2E=PASS");
 }

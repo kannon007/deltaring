@@ -52,3 +52,15 @@
    - `cargo test --workspace --all-features`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
 3. Never commit passwords, API tokens, private keys, or hardcoded local user directory paths in code, tests, or documentation. Use `${ENV:VAR}`, `.env` (gitignored), or runtime-generated ephemeral test tokens only.
+
+---
+
+## 4. Testing, Mock Discipline & Dead-Code Policy
+
+1. **No Fake Servers Masquerading as Real E2E**:
+   - Files named `real_*` must talk to real ephemeral containers/subprocesses/OS sockets (or real loopback TLS/HTTP/blackhole endpoints when testing transport behavior itself), never fake database/catalog wire responders pretending to prove server compatibility.
+   - Any connector with an open-source container image (`postgres`, `mysql`, `mariadb`, `redis`, `nats`, `elasticsearch`, `redpanda`, `iceberg-rest`, `kafka`, `clickhouse`, `mongo`, `seaweedfs`) must pass live-container verification (`scripts/run_all_local_real_tests.ps1` and `scripts/verify_wave_ab_real.py`, wired into `.github/workflows/real-containers.yml` on `workflow_dispatch` and `v*` tags) before release.
+2. **Permitted Scope for In-Memory Mocks**:
+   - Keep mocks strictly for deterministic fault injection (`409`/`401`/`403`/`429`/`503`, timeouts, disconnects, DST crash recovery), malformed-frame/overflow/DoS guards, and cloud-only SaaS signing/retry paths without free local containers (`bigquery`, `snowflake`, AWS IMDSv2/STS/Glue). Do not duplicate pure happy-path tests already covered by live containers.
+3. **Zero Dead Code & Horizontal Sweeps**:
+   - Delete unused code, imports, and `let _ = foo;` placeholders instead of silencing warnings. When adding a faster/safer API or fixing a bug class (e.g., streaming reads, `ORDER BY` alias binding, `-1` snapshot sentinels), sweep all sibling callers in the repo before finishing.

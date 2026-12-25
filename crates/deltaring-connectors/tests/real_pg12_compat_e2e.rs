@@ -41,32 +41,18 @@ impl EphemeralPg12 {
     fn start() -> Self {
         let out = Command::new("docker")
             .args([
-                "run",
-                "-d",
-                "--rm",
-                "--label",
-                "deltaring.ephemeral=true",
-                "-e",
-                "POSTGRES_HOST_AUTH_METHOD=trust",
-                "--tmpfs",
-                "/var/lib/postgresql/data:rw,size=256m",
-                "-p",
-                "127.0.0.1::5432",
+                "run", "-d", "--rm", "--label", "deltaring.ephemeral=true",
+                "-e", "POSTGRES_HOST_AUTH_METHOD=trust",
+                "--tmpfs", "/var/lib/postgresql/data:rw,size=256m",
+                "-p", "127.0.0.1::5432",
                 PG12_IMAGE,
-                "-c",
-                "wal_level=logical",
-                "-c",
-                "max_replication_slots=8",
-                "-c",
-                "max_wal_senders=8",
+                "-c", "wal_level=logical",
+                "-c", "max_replication_slots=8",
+                "-c", "max_wal_senders=8",
             ])
             .output()
             .expect("failed to execute `docker run`; ensure Docker daemon is running");
-        assert!(
-            out.status.success(),
-            "docker run {PG12_IMAGE} failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "docker run {PG12_IMAGE} failed: {}", String::from_utf8_lossy(&out.stderr));
         let container_id = String::from_utf8_lossy(&out.stdout).trim().to_string();
         assert!(!container_id.is_empty(), "empty container id from docker run");
 
@@ -77,20 +63,11 @@ impl EphemeralPg12 {
     }
 
     fn resolve_host_port(&self) -> u16 {
-        let out = Command::new("docker")
-            .args(["port", &self.container_id, "5432/tcp"])
-            .output()
-            .expect("docker port");
-        assert!(
-            out.status.success(),
-            "docker port failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = Command::new("docker").args(["port", &self.container_id, "5432/tcp"]).output().expect("docker port");
+        assert!(out.status.success(), "docker port failed: {}", String::from_utf8_lossy(&out.stderr));
         let text = String::from_utf8_lossy(&out.stdout);
         let first_line = text.lines().next().expect("empty docker port output").trim();
-        let (_, port_s) = first_line
-            .rsplit_once(':')
-            .unwrap_or_else(|| panic!("unexpected docker port line '{first_line}'"));
+        let (_, port_s) = first_line.rsplit_once(':').unwrap_or_else(|| panic!("unexpected docker port line '{first_line}'"));
         port_s.parse::<u16>().expect("valid host port")
     }
 
@@ -99,9 +76,7 @@ impl EphemeralPg12 {
         let cfg = self.cfg();
         while Instant::now() < deadline {
             if let Ok(mut q) = PgQueryClient::connect(&cfg) {
-                if q.query_rows("SELECT 1").is_ok() {
-                    return;
-                }
+                if q.query_rows("SELECT 1").is_ok() { return; }
             }
             thread::sleep(Duration::from_millis(250));
         }
@@ -114,23 +89,13 @@ impl EphemeralPg12 {
 }
 
 impl Drop for EphemeralPg12 {
-    fn drop(&mut self) {
-        let _ = Command::new("docker")
-            .args(["rm", "-f", "-v", &self.container_id])
-            .output();
-    }
+    fn drop(&mut self) { let _ = Command::new("docker").args(["rm", "-f", "-v", &self.container_id]).output(); }
 }
 
 fn query_rows_text(q: &mut PgQueryClient, sql: &str) -> Vec<Vec<String>> {
-    let res = q.query_rows(sql).expect("query_rows");
-    res.rows
-        .into_iter()
-        .map(|row| {
-            row.into_iter()
-                .map(|c| c.map_or_else(|| "<NULL>".to_string(), |b| String::from_utf8(b).unwrap()))
-                .collect()
-        })
-        .collect()
+    q.query_rows(sql).expect("query_rows").rows.into_iter().map(|row| {
+        row.into_iter().map(|c| c.map_or_else(|| "<NULL>".to_string(), |b| String::from_utf8(b).unwrap())).collect()
+    }).collect()
 }
 
 fn snapshot_upsert_round(
@@ -355,17 +320,9 @@ fn real_pg12_capabilities_cdc_snapshot_sink_ddl_and_doctor_e2e() {
     // 4. Live run_doctor_checks & check_pg_source_cloud pass cleanly on PG 12
     // -------------------------------------------------------------------------
     let ckpt = ScopedTempDir::new("real_pg12_doctor");
-    let yaml = format!(
-        "version: 1\nname: pg12_compat_doctor\nread_mode: snapshot_then_cdc\nwrite_mode: upsert\n\
-         source:\n  kind: postgres\n  host: 127.0.0.1\n  port: {}\n  user: postgres\n  database: postgres\n\
-           slot_name: slot_pg12_doc\n  publication: pub_pg12\n  create_slot: true\n\
-         tables:\n  namespaces: [\"public\"]\n  include: [\"public.pg12_events\"]\n\
-         sink:\n  kind: postgres\n  host: 127.0.0.1\n  port: {}\n  user: postgres\n  database: postgres\n\
-           target_namespace: dst\n\
-         state:\n  checkpoint_dir: \"{}\"\n",
+    let yaml = build_pg12_doctor_yaml(
         pg.host_port,
-        pg.host_port,
-        ckpt.path().display().to_string().replace('\\', "/"),
+        &ckpt.path().display().to_string().replace('\\', "/"),
     );
     let job = parse_job_yaml_expanded(&yaml).expect("parse PG12 doctor YAML");
     let report = run_doctor_checks(&job);
@@ -379,4 +336,42 @@ fn real_pg12_capabilities_cdc_snapshot_sink_ddl_and_doctor_e2e() {
     assert!(!cloud_checks.iter().any(|c| c.status == DoctorStatus::Fail), "check_pg_source_cloud failed: {cloud_checks:#?}");
     assert!(cloud_checks.iter().any(|c| c.name == "source.pg.pgoutput_cdc" && c.status == DoctorStatus::Pass));
     println!("REAL_PG12_COMPAT_E2E=PASS");
+}
+
+fn build_pg12_doctor_yaml(port: u16, checkpoint_dir: &str) -> String {
+    format!(
+        r#"version: 1
+name: pg12_compat_doctor
+read_mode: snapshot_then_cdc
+write_mode: upsert
+source:
+  kind: postgres
+  host: 127.0.0.1
+  port: {port}
+  user: postgres
+  database: postgres
+  slot_name: slot_pg12_doc
+  publication: pub_pg12
+  create_slot: true
+tables:
+  namespaces: ["public"]
+  include: ["public.pg12_events"]
+sink:
+  kind: postgres
+  host: 127.0.0.1
+  port: {port}
+  user: postgres
+  database: postgres
+  target_namespace: dst
+state:
+  checkpoint_dir: "{checkpoint_dir}"
+"#
+    )
+}
+
+#[test]
+fn pg12_doctor_yaml_parses_and_validates_offline() {
+    let yaml = build_pg12_doctor_yaml(5432, "./scratch/pg12_doc_unit");
+    let job = parse_job_yaml_expanded(&yaml).expect("parse PG12 doctor YAML");
+    job.validate().expect("validate PG12 doctor JobSpec");
 }

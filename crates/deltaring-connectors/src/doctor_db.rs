@@ -340,6 +340,13 @@ pub(crate) fn check_clickhouse_sink(
             return;
         }
     }
+    let scrub_ep = |s: String| scrub_endpoint_secrets(s, &cfg.endpoints, scrub);
+    let server_caps = crate::clickhouse::compat::check_clickhouse_doctor_version(
+        &mut client, cfg.engine, cfg.require_exact_once, checks, &scrub_ep,
+    );
+    if !server_caps.supports_non_replicated_dedup_window {
+        return;
+    }
     if cfg.non_replicated_deduplication_window == 0 {
         checks.push(DoctorCheck::warn(
             "sink.clickhouse.dedup_window_config",

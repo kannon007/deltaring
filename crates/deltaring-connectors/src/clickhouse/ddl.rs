@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{ColumnEvolution, TableId, TableSpec};
 
-use crate::clickhouse::{ClickHouseEngine, ClickHouseHttpClient};
+use crate::clickhouse::{ClickHouseCapabilities, ClickHouseEngine, ClickHouseHttpClient};
 use crate::error::LakehouseError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,12 +29,7 @@ pub struct ClickHouseTableInfo {
 }
 
 pub(crate) fn validate_ch_ident(ident: &str) -> Result<&str, LakehouseError> {
-    if ident.is_empty()
-        || ident.contains('`')
-        || ident.contains('\0')
-        || ident.contains('\r')
-        || ident.contains('\n')
-    {
+    if ident.is_empty() || ident.contains(['`', '\0', '\r', '\n']) {
         return Err(LakehouseError::InvalidInput(format!("invalid ClickHouse identifier '{ident}'")));
     }
     Ok(ident)
@@ -60,16 +55,11 @@ fn clickhouse_tz_literal(tz: &str) -> Result<&str, LakehouseError> {
 pub fn arrow_type_to_clickhouse_sql(dt: &DataType, nullable: bool) -> Result<String, LakehouseError> {
     let inner = match dt {
         DataType::Boolean => "Bool".to_string(),
-        DataType::Int8 => "Int8".to_string(),
-        DataType::Int16 => "Int16".to_string(),
-        DataType::Int32 => "Int32".to_string(),
-        DataType::Int64 => "Int64".to_string(),
-        DataType::UInt8 => "UInt8".to_string(),
-        DataType::UInt16 => "UInt16".to_string(),
-        DataType::UInt32 => "UInt32".to_string(),
-        DataType::UInt64 => "UInt64".to_string(),
-        DataType::Float32 => "Float32".to_string(),
-        DataType::Float64 => "Float64".to_string(),
+        DataType::Int8 => "Int8".to_string(), DataType::Int16 => "Int16".to_string(),
+        DataType::Int32 => "Int32".to_string(), DataType::Int64 => "Int64".to_string(),
+        DataType::UInt8 => "UInt8".to_string(), DataType::UInt16 => "UInt16".to_string(),
+        DataType::UInt32 => "UInt32".to_string(), DataType::UInt64 => "UInt64".to_string(),
+        DataType::Float32 => "Float32".to_string(), DataType::Float64 => "Float64".to_string(),
         DataType::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && (*s as u8) <= *p => {
             format!("Decimal({p}, {s})")
         }
@@ -123,16 +113,13 @@ pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), Lakehouse
         }
     }
     if let Some(inner) = s.strip_prefix("Decimal32(").and_then(|r| r.strip_suffix(')')) {
-        let sc: i8 = inner.trim().parse().unwrap_or(0);
-        return Ok((DataType::Decimal128(9, sc), nullable));
+        return Ok((DataType::Decimal128(9, inner.trim().parse().unwrap_or(0)), nullable));
     }
     if let Some(inner) = s.strip_prefix("Decimal64(").and_then(|r| r.strip_suffix(')')) {
-        let sc: i8 = inner.trim().parse().unwrap_or(0);
-        return Ok((DataType::Decimal128(18, sc), nullable));
+        return Ok((DataType::Decimal128(18, inner.trim().parse().unwrap_or(0)), nullable));
     }
     if let Some(inner) = s.strip_prefix("Decimal128(").and_then(|r| r.strip_suffix(')')) {
-        let sc: i8 = inner.trim().parse().unwrap_or(0);
-        return Ok((DataType::Decimal128(38, sc), nullable));
+        return Ok((DataType::Decimal128(38, inner.trim().parse().unwrap_or(0)), nullable));
     }
     if let Some(inner) = s.strip_prefix("DateTime64(").and_then(|r| r.strip_suffix(')')) {
         let mut parts = inner.splitn(2, ',');
@@ -158,26 +145,16 @@ pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), Lakehouse
     }
     let dt = match s {
         "Bool" => DataType::Boolean,
-        "Int8" => DataType::Int8,
-        "Int16" => DataType::Int16,
-        "Int32" => DataType::Int32,
-        "Int64" => DataType::Int64,
-        "UInt8" => DataType::UInt8,
-        "UInt16" => DataType::UInt16,
-        "UInt32" => DataType::UInt32,
-        "UInt64" => DataType::UInt64,
-        "Float32" => DataType::Float32,
-        "Float64" => DataType::Float64,
+        "Int8" => DataType::Int8, "Int16" => DataType::Int16, "Int32" => DataType::Int32, "Int64" => DataType::Int64,
+        "UInt8" => DataType::UInt8, "UInt16" => DataType::UInt16, "UInt32" => DataType::UInt32, "UInt64" => DataType::UInt64,
+        "Float32" => DataType::Float32, "Float64" => DataType::Float64,
         "Date" | "Date32" => DataType::Date32,
-        "String" | "UUID" | "IPv4" | "IPv6" => DataType::Utf8View,
         _ => DataType::Utf8View,
     };
     Ok((dt, nullable))
 }
 
-/// Renders ClickHouse `CREATE TABLE IF NOT EXISTS` for MergeTree / Collapsing / VersionedCollapsing /
-/// ReplacingMergeTree engines, strictly emitting `SETTINGS non_replicated_deduplication_window = <N>`
-/// on non-replicated engines so `insert_deduplication_token` suppresses duplicate epoch replays!
+/// Renders ClickHouse `CREATE TABLE IF NOT EXISTS` using T1 ClickHouse `24+` capabilities.
 pub fn render_clickhouse_create_table_sql(
     database: &str,
     table: &str,
@@ -187,9 +164,35 @@ pub fn render_clickhouse_create_table_sql(
     order_by_override: &[String],
     non_replicated_dedup_window: u64,
 ) -> Result<String, LakehouseError> {
+    render_clickhouse_create_table_sql_with_caps(
+        database, table, schema, pk_columns, engine, order_by_override,
+        non_replicated_dedup_window, ClickHouseCapabilities::default(),
+    )
+}
+
+/// Capability-gated ClickHouse `CREATE TABLE IF NOT EXISTS` renderer.
+/// Fails closed on `ReplacingMergeTree` when `!caps.supports_replacing_is_deleted` (`< 23.2`),
+/// and omits `SETTINGS non_replicated_deduplication_window` when `< 22.10`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_clickhouse_create_table_sql_with_caps(
+    database: &str,
+    table: &str,
+    schema: &Schema,
+    pk_columns: &[String],
+    engine: &ClickHouseEngine,
+    order_by_override: &[String],
+    non_replicated_dedup_window: u64,
+    caps: ClickHouseCapabilities,
+) -> Result<String, LakehouseError> {
     let (db, tbl) = (validate_ch_ident(database)?, validate_ch_ident(table)?);
     if schema.fields().is_empty() {
         return Err(LakehouseError::InvalidInput("cannot create ClickHouse table with zero columns".into()));
+    }
+    if !caps.supports_replacing_is_deleted && matches!(engine, ClickHouseEngine::ReplacingMergeTree { .. }) {
+        return Err(LakehouseError::InvalidInput(format!(
+            "ClickHouse {} does not support ReplacingMergeTree with is_deleted column; upgrade to ClickHouse >= 23.2 or use CollapsingMergeTree",
+            caps.version_display()
+        )));
     }
     let order_cols: Vec<String> = if !order_by_override.is_empty() {
         order_by_override.to_vec()
@@ -251,19 +254,19 @@ pub fn render_clickhouse_create_table_sql(
             .join(", ");
         format!("({joined})")
     };
-
+    let settings_sql = if caps.supports_non_replicated_dedup_window {
+        format!(" SETTINGS non_replicated_deduplication_window = {non_replicated_dedup_window}")
+    } else {
+        String::new()
+    };
     Ok(format!(
-        "CREATE TABLE IF NOT EXISTS `{db}`.`{tbl}` ({}) ENGINE = {engine_clause} \
-         ORDER BY {order_sql} SETTINGS non_replicated_deduplication_window = {non_replicated_dedup_window}",
+        "CREATE TABLE IF NOT EXISTS `{db}`.`{tbl}` ({}) ENGINE = {engine_clause} ORDER BY {order_sql}{settings_sql}",
         cols_sql.join(", ")
     ))
 }
 
 pub fn render_clickhouse_alter_table_sql(
-    database: &str,
-    table: &str,
-    existing: Option<&Schema>,
-    actions: &[ColumnEvolution],
+    database: &str, table: &str, existing: Option<&Schema>, actions: &[ColumnEvolution],
 ) -> Result<Vec<String>, LakehouseError> {
     let (db, tbl) = (validate_ch_ident(database)?, validate_ch_ident(table)?);
     let mut stmts = Vec::with_capacity(actions.len());
@@ -304,35 +307,24 @@ pub fn render_clickhouse_alter_table_sql(
 fn esc_sql_lit(s: &str) -> String { s.replace('\\', "\\\\").replace('\'', "\\'") }
 
 pub fn inspect_clickhouse_table(
-    client: &mut ClickHouseHttpClient,
-    database: &str,
-    table: &str,
-    hidden_internal_cols: &[&str],
+    client: &mut ClickHouseHttpClient, database: &str, table: &str, hidden_internal_cols: &[&str],
 ) -> Result<Option<ClickHouseTableInfo>, LakehouseError> {
     let trows = client.query_tsv(&format!(
         "SELECT engine, create_table_query FROM system.tables WHERE database = '{}' AND name = '{}' LIMIT 1",
         esc_sql_lit(database), esc_sql_lit(table)
     ))?;
     let Some(trow) = trows.first() else { return Ok(None); };
-    let engine = trow.first().cloned().unwrap_or_default();
-    let create_sql = trow.get(1).cloned().unwrap_or_default();
-
+    let (engine, create_sql) = (trow.first().cloned().unwrap_or_default(), trow.get(1).cloned().unwrap_or_default());
     let crows = client.query_tsv(&format!(
-        "SELECT name, type, is_in_primary_key, is_in_sorting_key FROM system.columns \
-         WHERE database = '{}' AND table = '{}' ORDER BY position",
+        "SELECT name, type, is_in_primary_key, is_in_sorting_key FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
         esc_sql_lit(database), esc_sql_lit(table)
     ))?;
     if crows.is_empty() { return Ok(None); }
 
-    let mut columns = Vec::with_capacity(crows.len());
-    let mut fields = Vec::new();
-    let mut pks = Vec::new();
-    let mut sort_keys = Vec::new();
+    let (mut columns, mut fields, mut pks, mut sort_keys) = (Vec::with_capacity(crows.len()), Vec::new(), Vec::new(), Vec::new());
     for r in crows {
-        let name = r.first().cloned().unwrap_or_default();
-        let ch_type = r.get(1).cloned().unwrap_or_default();
-        let is_pk = r.get(2).is_some_and(|v| v.trim() == "1");
-        let is_sk = r.get(3).is_some_and(|v| v.trim() == "1");
+        let (name, ch_type) = (r.first().cloned().unwrap_or_default(), r.get(1).cloned().unwrap_or_default());
+        let (is_pk, is_sk) = (r.get(2).is_some_and(|v| v.trim() == "1"), r.get(3).is_some_and(|v| v.trim() == "1"));
         if is_pk { pks.push(name.clone()); }
         if is_sk { sort_keys.push(name.clone()); }
         if !hidden_internal_cols.iter().any(|h| *h == name) {
@@ -343,13 +335,8 @@ pub fn inspect_clickhouse_table(
     }
     if pks.is_empty() { pks = sort_keys.clone(); }
     Ok(Some(ClickHouseTableInfo {
-        table_id: TableId::new(database, table),
-        engine,
-        create_table_query: create_sql,
-        columns,
-        pk_columns: pks,
-        sorting_key_columns: sort_keys,
-        schema: Arc::new(Schema::new(fields)),
+        table_id: TableId::new(database, table), engine, create_table_query: create_sql,
+        columns, pk_columns: pks, sorting_key_columns: sort_keys, schema: Arc::new(Schema::new(fields)),
     }))
 }
 
@@ -360,38 +347,85 @@ pub fn table_info_to_spec(info: &ClickHouseTableInfo) -> TableSpec {
 /// Inspects a ClickHouse table's `non_replicated_deduplication_window` (returns `Some((engine, window))`
 /// for non-replicated `*MergeTree` tables so `deltaring doctor` warns if `window == 0` per #62).
 pub fn query_clickhouse_dedup_window(
-    client: &mut ClickHouseHttpClient,
-    database: &str,
-    table: &str,
+    client: &mut ClickHouseHttpClient, database: &str, table: &str,
 ) -> Result<Option<(String, u64)>, LakehouseError> {
     let rows = client.query_tsv(&format!(
         "SELECT engine, create_table_query FROM system.tables WHERE database = '{}' AND name = '{}' LIMIT 1",
         esc_sql_lit(database), esc_sql_lit(table)
     ))?;
     let Some(row) = rows.first() else { return Ok(None); };
-    let engine = row.first().cloned().unwrap_or_default();
-    let ddl = row.get(1).cloned().unwrap_or_default();
-    if engine.contains("Replicated") || !engine.contains("MergeTree") {
-        return Ok(None);
-    }
+    let (engine, ddl) = (row.first().cloned().unwrap_or_default(), row.get(1).cloned().unwrap_or_default());
+    if engine.contains("Replicated") || !engine.contains("MergeTree") { return Ok(None); }
     if let Some(pos) = ddl.find("non_replicated_deduplication_window") {
-        let tail = &ddl[pos + "non_replicated_deduplication_window".len()..];
-        let digits: String = tail
-            .chars()
-            .skip_while(|c| !c.is_ascii_digit())
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        if let Ok(w) = digits.parse::<u64>() {
-            return Ok(Some((engine, w)));
-        }
+        let digits: String = ddl[pos + "non_replicated_deduplication_window".len()..]
+            .chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(w) = digits.parse::<u64>() { return Ok(Some((engine, w))); }
     }
     let srows = client.query_tsv(
         "SELECT value FROM system.merge_tree_settings WHERE name = 'non_replicated_deduplication_window' LIMIT 1",
     )?;
-    let global_w = srows
-        .first()
-        .and_then(|r| r.first())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let global_w = srows.first().and_then(|r| r.first()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
     Ok(Some((engine, global_w)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_schema() -> Schema {
+        Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+        ])
+    }
+
+    #[test]
+    fn create_table_ddl_gates_dedup_window_and_rejects_replacing_under_23_2() {
+        let schema = sample_schema();
+        let pks = vec!["id".to_string()];
+        let col_eng = ClickHouseEngine::CollapsingMergeTree { sign_column: "sign".into() };
+        let rep_eng = ClickHouseEngine::ReplacingMergeTree {
+            version_column: "_version".into(),
+            is_deleted_column: "_is_deleted".into(),
+        };
+
+        // 22.8 (< 22.10): CollapsingMergeTree omits SETTINGS non_replicated_deduplication_window
+        let c22_8 = ClickHouseCapabilities::from_version_str("22.8.21.38");
+        let sql_22_8 = render_clickhouse_create_table_sql_with_caps(
+            "testdb", "t", &schema, &pks, &col_eng, &[], 1000, c22_8,
+        )
+        .unwrap();
+        assert!(sql_22_8.contains("ENGINE = CollapsingMergeTree(`sign`)"), "got {sql_22_8}");
+        assert!(!sql_22_8.contains("non_replicated_deduplication_window"), "22.8 must omit dedup window: {sql_22_8}");
+
+        // 22.8 & 23.1 (< 23.2): ReplacingMergeTree MUST fail closed with InvalidInput
+        for ver in ["22.8.21.38", "22.10.0", "22.12.0", "23.1.9"] {
+            let caps = ClickHouseCapabilities::from_version_str(ver);
+            let err = render_clickhouse_create_table_sql_with_caps(
+                "testdb", "t", &schema, &pks, &rep_eng, &[], 1000, caps,
+            )
+            .unwrap_err();
+            assert!(matches!(err, LakehouseError::InvalidInput(_)), "ver={ver} err={err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("23.2") && msg.contains("CollapsingMergeTree"), "ver={ver} msg={msg}");
+        }
+
+        // 22.10+: emits SETTINGS non_replicated_deduplication_window = 1000
+        let c22_10 = ClickHouseCapabilities::from_version_str("22.10.1.1");
+        let sql_22_10 = render_clickhouse_create_table_sql_with_caps(
+            "testdb", "t", &schema, &pks, &col_eng, &[], 1000, c22_10,
+        )
+        .unwrap();
+        assert!(sql_22_10.contains("SETTINGS non_replicated_deduplication_window = 1000"), "got {sql_22_10}");
+
+        // 23.2+ and default (24+): ReplacingMergeTree succeeds with SETTINGS
+        for caps in [ClickHouseCapabilities::from_version_str("23.2.0"), ClickHouseCapabilities::default()] {
+            let sql_rep = render_clickhouse_create_table_sql_with_caps(
+                "testdb", "t", &schema, &pks, &rep_eng, &[], 1000, caps,
+            )
+            .unwrap();
+            assert!(sql_rep.contains("ENGINE = ReplacingMergeTree(`_version`, `_is_deleted`)"), "got {sql_rep}");
+            assert!(sql_rep.contains("SETTINGS non_replicated_deduplication_window = 1000"), "got {sql_rep}");
+        }
+    }
 }

@@ -259,7 +259,9 @@ impl ClickHouseStreamIngester {
                 let mut params = vec![("query", query.as_str())];
                 if let Some(ref tok) = tok_owned {
                     params.push(("insert_deduplicate", "1"));
-                    params.push(("insert_deduplication_token", tok.as_str()));
+                    if client.cached_capabilities().is_none_or(|c| c.supports_insert_dedup_token) {
+                        params.push(("insert_deduplication_token", tok.as_str()));
+                    }
                 }
                 let send_res =
                     client.post_with_failover(&params, "application/octet-stream", &self.ipc_buf);

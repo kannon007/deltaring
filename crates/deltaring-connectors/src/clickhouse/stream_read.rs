@@ -145,14 +145,38 @@ impl ClickHouseHttpClient {
         sql: &str,
     ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
         let full = format!("{sql} FORMAT ArrowStream");
-        let suffix = "/?output_format_arrow_compression_method=none";
+        let use_comp_param = !self.arrow_compression_unsupported
+            && self.cached_caps.is_none_or(|c| c.supports_arrow_compression_setting());
+        let suffix = if use_comp_param {
+            "/?output_format_arrow_compression_method=none"
+        } else {
+            "/"
+        };
+        match self.query_arrow_stream_iter_with_suffix(&full, suffix) {
+            Err(LakehouseError::Transport(ref msg))
+                if use_comp_param
+                    && msg.contains("output_format_arrow_compression_method")
+                    && (msg.contains("Unknown setting") || msg.contains("UNKNOWN_SETTING")) =>
+            {
+                self.arrow_compression_unsupported = true;
+                self.query_arrow_stream_iter_with_suffix(&full, "/")
+            }
+            other => other,
+        }
+    }
+
+    fn query_arrow_stream_iter_with_suffix(
+        &mut self,
+        full_sql: &str,
+        suffix: &str,
+    ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
         let count = self.endpoints.len();
         let mut last_err = None;
 
         for step in 0..count {
             let idx = (self.active_idx + step) % count;
             let url = format!("{}{suffix}", self.endpoints[idx]);
-            match self.post_streaming_once(&url, full.as_bytes()) {
+            match self.post_streaming_once(&url, full_sql.as_bytes()) {
                 Ok(resp) if resp.status().as_u16() == 200 => {
                     self.active_idx = idx;
                     let raw_reader: Box<dyn Read + Send> =
@@ -318,5 +342,60 @@ mod tests {
 
         h_bad.join().unwrap();
         h_good.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_arrow_reader_omits_compression_setting_for_pre_23_3_and_falls_back_on_unknown_setting() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut req_lines = Vec::new();
+            // 1: unprobed sends compression param -> 400 Unknown setting
+            // 2: automatic fallback retries POST / -> 200 empty
+            // 3: subsequent call skips compression param directly -> 200 empty
+            for step in 0..3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let req_line = hdr.lines().next().unwrap_or("").to_string();
+                let clen: usize = hdr
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                    .unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                req_lines.push(req_line);
+                if step == 0 {
+                    let err = b"Code: 115. DB::Exception: Unknown setting output_format_arrow_compression_method. (UNKNOWN_SETTING)";
+                    write!(s, "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", err.len()).unwrap();
+                    s.write_all(err).unwrap();
+                } else {
+                    s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+            req_lines
+        });
+
+        let mut cli = ClickHouseHttpClient::new(
+            ClickHouseClientConfig::new(vec![format!("http://{addr}")], "default"),
+        ).unwrap();
+        let r1: Vec<RecordBatch> = cli.query_arrow_stream_iter("SELECT 1").unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(r1.is_empty());
+        let r2: Vec<RecordBatch> = cli.query_arrow_stream_iter("SELECT 2").unwrap().collect::<Result<_, _>>().unwrap();
+        assert!(r2.is_empty());
+        let lines = h.join().unwrap();
+        assert!(lines[0].contains("output_format_arrow_compression_method=none"), "got {}", lines[0]);
+        assert!(!lines[1].contains("output_format_arrow_compression_method"), "got {}", lines[1]);
+        assert!(!lines[2].contains("output_format_arrow_compression_method"), "got {}", lines[2]);
     }
 }

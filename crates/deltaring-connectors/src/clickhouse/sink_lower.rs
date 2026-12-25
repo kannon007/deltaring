@@ -11,6 +11,22 @@ use deltaring_connector::{ChangelogBatch, RowKind, ORDERED_OP_COLUMN};
 use crate::clickhouse::ClickHouseEngine;
 use crate::error::LakehouseError;
 
+pub(crate) fn next_version_slice_from(row_seq: &mut u64, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
+    if count == 0 { return Ok(Vec::new()); }
+    let last_seq = row_seq.checked_add((count - 1) as u64)
+        .filter(|&end| end <= u64::from(u32::MAX))
+        .ok_or_else(|| LakehouseError::InvalidInput(format!(
+            "ClickHouse epoch {epoch_id} row_seq exceeds u32::MAX ({row_seq})"
+        )))?;
+    let base = epoch_id.wrapping_shl(32);
+    let mut out = Vec::with_capacity(count);
+    for seq in *row_seq..=last_seq {
+        out.push(base | seq);
+    }
+    *row_seq = last_seq + 1;
+    Ok(out)
+}
+
 fn row_z_sign(cb: &ChangelogBatch, op_arr: Option<&UInt8Array>, r: usize) -> i8 {
     if let Some(ref zw) = cb.batch.z_weights {
         if zw[r] > 0 { 1 } else if zw[r] < 0 { -1 } else { 0 }

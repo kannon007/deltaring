@@ -121,8 +121,14 @@ pub fn arrow_type_to_olap_sql(dt: &DataType, dialect: OlapDialect) -> Result<Str
         }
         D::Date32 | D::Date64 => "DATE".into(),
         D::Timestamp(TimeUnit::Second, _) => "DATETIME".into(),
-        D::Timestamp(TimeUnit::Millisecond, _) => "DATETIME(3)".into(),
-        D::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => "DATETIME(6)".into(),
+        D::Timestamp(TimeUnit::Millisecond, _) => match dialect {
+            OlapDialect::Doris => "DATETIME(3)".into(),
+            OlapDialect::StarRocks => "DATETIME".into(),
+        },
+        D::Timestamp(TimeUnit::Microsecond | TimeUnit::Nanosecond, _) => match dialect {
+            OlapDialect::Doris => "DATETIME(6)".into(),
+            OlapDialect::StarRocks => "DATETIME".into(),
+        },
         D::Time32(_) | D::Time64(_) | D::Utf8 | D::LargeUtf8 | D::Utf8View => "STRING".into(),
         D::Binary | D::LargeBinary | D::BinaryView => match dialect {
             OlapDialect::StarRocks => "VARBINARY".into(),
@@ -375,5 +381,58 @@ mod tests {
         let keyed = render_olap_create_table_sql(OlapDialect::Doris, "db", "users", &schema, &["ts".into()]).unwrap();
         assert!(keyed.contains("UNIQUE KEY(`ts`)"), "got {keyed}");
         assert!(keyed.contains("enable_unique_key_merge_on_write"), "keyed Doris must emit MOW: {keyed}");
+    }
+
+    #[test]
+    fn starrocks_vs_doris_datetime_precision_ddl() {
+        use std::sync::Arc;
+
+        for (unit, doris_expected) in [
+            (TimeUnit::Second, "DATETIME"),
+            (TimeUnit::Millisecond, "DATETIME(3)"),
+            (TimeUnit::Microsecond, "DATETIME(6)"),
+            (TimeUnit::Nanosecond, "DATETIME(6)"),
+        ] {
+            let dt_naive = DataType::Timestamp(unit, None);
+            let dt_utc = DataType::Timestamp(unit, Some(Arc::from("UTC")));
+            assert_eq!(arrow_type_to_olap_sql(&dt_naive, OlapDialect::StarRocks).unwrap(), "DATETIME");
+            assert_eq!(arrow_type_to_olap_sql(&dt_utc, OlapDialect::StarRocks).unwrap(), "DATETIME");
+            assert_eq!(arrow_type_to_olap_sql(&dt_naive, OlapDialect::Doris).unwrap(), doris_expected);
+            assert_eq!(arrow_type_to_olap_sql(&dt_utc, OlapDialect::Doris).unwrap(), doris_expected);
+        }
+
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ts_s", DataType::Timestamp(TimeUnit::Second, None), true),
+            Field::new("ts_ms", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("ts_us", DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))), false),
+            Field::new("ts_ns", DataType::Timestamp(TimeUnit::Nanosecond, None), true),
+        ]);
+        let sr_ddl = render_olap_create_table_sql(
+            OlapDialect::StarRocks,
+            "analytics",
+            "events",
+            &schema,
+            &["id".into()],
+        )
+        .unwrap();
+        assert!(sr_ddl.contains("`ts_s` DATETIME NULL"), "got {sr_ddl}");
+        assert!(sr_ddl.contains("`ts_ms` DATETIME NULL"), "got {sr_ddl}");
+        assert!(sr_ddl.contains("`ts_us` DATETIME NOT NULL"), "got {sr_ddl}");
+        assert!(sr_ddl.contains("`ts_ns` DATETIME NULL"), "got {sr_ddl}");
+        assert!(!sr_ddl.contains("DATETIME("), "StarRocks must never emit DATETIME(n): {sr_ddl}");
+
+        let doris_ddl = render_olap_create_table_sql(
+            OlapDialect::Doris,
+            "analytics",
+            "events",
+            &schema,
+            &["id".into()],
+        )
+        .unwrap();
+        assert!(doris_ddl.contains("`ts_s` DATETIME NULL"), "got {doris_ddl}");
+        assert!(doris_ddl.contains("`ts_ms` DATETIME(3) NULL"), "got {doris_ddl}");
+        assert!(doris_ddl.contains("`ts_us` DATETIME(6) NOT NULL"), "got {doris_ddl}");
+        assert!(doris_ddl.contains("`ts_ns` DATETIME(6) NULL"), "got {doris_ddl}");
     }
 }

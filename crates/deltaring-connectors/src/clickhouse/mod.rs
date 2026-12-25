@@ -6,6 +6,7 @@
 //! failover, `Utf8View -> Utf8` / `BinaryView -> Binary` wire-boundary casting for ClickHouse
 //! 24/25 server compatibility, and `insert_deduplication_token` idempotent replay.
 
+pub mod compat;
 pub mod ddl;
 pub mod fast_snapshot;
 pub mod sink;
@@ -30,10 +31,12 @@ use crate::http_sync::{
     uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient,
 };
 
+pub use compat::{parse_clickhouse_version, ClickHouseCapabilities};
 pub use ddl::{
     arrow_type_to_clickhouse_sql, clickhouse_type_to_arrow, inspect_clickhouse_table,
     query_clickhouse_dedup_window, render_clickhouse_alter_table_sql,
-    render_clickhouse_create_table_sql, ClickHouseColumnInfo, ClickHouseTableInfo,
+    render_clickhouse_create_table_sql, render_clickhouse_create_table_sql_with_caps,
+    ClickHouseColumnInfo, ClickHouseTableInfo,
 };
 pub use sink::ClickHouseSink;
 pub use source::ClickHouseSource;
@@ -112,6 +115,8 @@ pub struct ClickHouseHttpClient {
     pub(crate) password: String,
     pub(crate) http: SyncHttpClient,
     pub(crate) stream_agent: Agent,
+    pub(crate) cached_caps: Option<ClickHouseCapabilities>,
+    pub(crate) arrow_compression_unsupported: bool,
 }
 
 impl fmt::Debug for ClickHouseHttpClient {
@@ -158,6 +163,7 @@ impl ClickHouseHttpClient {
         Ok(Self {
             endpoints, active_idx: 0, database: cfg.database, user: cfg.user,
             password: cfg.password, http, stream_agent,
+            cached_caps: None, arrow_compression_unsupported: false,
         })
     }
 
@@ -289,7 +295,9 @@ impl ClickHouseHttpClient {
             let mut params = vec![("query", query.as_str())];
             if let Some(ref tok) = tok_owned {
                 params.push(("insert_deduplicate", "1"));
-                params.push(("insert_deduplication_token", tok.as_str()));
+                if self.cached_caps.is_none_or(|c| c.supports_insert_dedup_token) {
+                    params.push(("insert_deduplication_token", tok.as_str()));
+                }
             }
             let _ = self.post_with_failover(&params, "application/octet-stream", &ipc_buf)?;
             start = end;
@@ -374,11 +382,8 @@ fn unescape_tsv(raw: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some('\'') => out.push('\''),
+                Some('t') => out.push('\t'), Some('n') => out.push('\n'), Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'), Some('\'') => out.push('\''),
                 Some(o) => { out.push('\\'); out.push(o); }
                 None => out.push('\\'),
             }

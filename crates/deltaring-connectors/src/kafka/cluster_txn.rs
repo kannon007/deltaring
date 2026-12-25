@@ -112,7 +112,7 @@ impl KafkaClusterClient {
         self.coordinator_conns.remove(transactional_id);
     }
 
-    /// Admin helper: creates a topic via `CreateTopics v0` (ignores `TOPIC_ALREADY_EXISTS = 36`).
+    /// Admin helper: creates a topic via `CreateTopics v2` (Kafka 1.0..4.x+ / Redpanda; ignores `TOPIC_ALREADY_EXISTS = 36`).
     pub fn create_topic(
         &mut self,
         topic: &str,
@@ -120,19 +120,24 @@ impl KafkaClusterClient {
         replication_factor: i16,
     ) -> Result<(), ConnectorError> {
         let bid = self.any_live_broker_id()?;
-        let err = match self
+        let (err, msg) = match self
             .ensure_broker_conn(bid)
-            .and_then(|c| c.create_topic_v0(topic, num_partitions, replication_factor, 10_000))
+            .and_then(|c| c.create_topic_v2(topic, num_partitions, replication_factor, 10_000))
         {
-            Ok(code) => code,
+            Ok(v) => v,
             Err(e) => {
                 self.conns.remove(&bid);
                 return Err(e);
             }
         };
         if err != 0 && err != 36 {
+            let detail = msg
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default();
             return Err(ConnectorError::Protocol(format!(
-                "CreateTopics('{topic}') error_code={err}"
+                "CreateTopics('{topic}') error_code={err}{detail}"
             )));
         }
         let ts = [topic.to_string()];

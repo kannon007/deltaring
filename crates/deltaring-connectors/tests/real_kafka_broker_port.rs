@@ -1,6 +1,6 @@
 //! Real Apache Kafka 3.9.0 (KRaft Single-Node) Docker Integration Tests for `kafka_port`.
 //!
-//! Uses a self-contained pure Safe Rust Kafka Wire Protocol client (`Metadata v0`, `CreateTopics v0`,
+//! Uses a self-contained pure Safe Rust Kafka Wire Protocol client (`Metadata v0`, `CreateTopics v2`,
 //! `Produce v3`, `Fetch v4` with RecordBatch v2 + CRC32C) — ZERO `rdkafka` / C++ FFI!
 //! Every Kafka container runs purely in memory (`--tmpfs /tmp/kraft-combined-logs:rw,size=256m,mode=1777`,
 //! `--rm`, `--label deltaring.ephemeral=true`, `-Xmx256m`) and is forcefully destroyed
@@ -131,7 +131,7 @@ impl Drop for EphemeralKafkaBroker {
 }
 
 // ================================================================================================
-// Pure Safe Rust Kafka Wire Protocol Client (Metadata v0, CreateTopics v0, Produce v3, Fetch v4)
+// Pure Safe Rust Kafka Wire Protocol Client (Metadata v0, CreateTopics v2, Produce v3, Fetch v4)
 // ================================================================================================
 
 fn crc32c(data: &[u8]) -> u32 {
@@ -395,12 +395,19 @@ impl KafkaWireClient {
         body.extend_from_slice(&0i32.to_be_bytes()); // replica_assignment = []
         body.extend_from_slice(&0i32.to_be_bytes()); // configs = []
         body.extend_from_slice(&5_000i32.to_be_bytes()); // timeout_ms
-        let resp = self.send_and_recv(19, 0, &body)?;
+        body.push(0u8); // validate_only = false (CreateTopics v2)
+        let resp = self.send_and_recv(19, 2, &body)?;
         let mut off = 0;
+        let _throttle_ms = read_i32(&resp, &mut off);
         let n = read_i32(&resp, &mut off);
         assert_eq!(n, 1);
         let _t = read_kstr(&resp, &mut off);
         let err_code = read_i16(&resp, &mut off);
+        let msg_len = read_i16(&resp, &mut off);
+        if msg_len > 0 {
+            off += msg_len as usize;
+        }
+        let _ = off;
         if err_code == 0 || err_code == 36 {
             Ok(())
         } else {

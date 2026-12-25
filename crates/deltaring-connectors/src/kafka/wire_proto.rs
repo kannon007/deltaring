@@ -2,7 +2,7 @@
 //!
 //! Covers TCP setup (`configure_sync_tcp`), `SASL/PLAIN` & `SASL/SCRAM-SHA-256` handshake
 //! (`SaslHandshake v1` + `SaslAuthenticate v0`), `Metadata v4`, `ListOffsets v2`, `Fetch v4`,
-//! `CreateTopics v0`, and `CreatePartitions v0`. Zero `rdkafka` / C crypto / TLS / `tokio`.
+//! `CreateTopics v2`, and `CreatePartitions v0`. Zero `rdkafka` / C crypto / TLS / `tokio`.
 
 use std::fmt;
 use std::io::{Read, Write};

@@ -17,12 +17,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::clickhouse::ddl::{
     inspect_clickhouse_table, render_clickhouse_alter_table_sql,
-    render_clickhouse_create_table_sql, table_info_to_spec,
+    render_clickhouse_create_table_sql_with_caps, table_info_to_spec,
 };
-use crate::clickhouse::sink_lower::{attach_engine_columns, lower_ordered_changelog_batch};
+use crate::clickhouse::sink_lower::{
+    attach_engine_columns, lower_ordered_changelog_batch, next_version_slice_from,
+};
 use crate::clickhouse::stream_ingest::{build_insert_arrow_stream_sql, same_wire_schema};
 use crate::clickhouse::{
-    ClickHouseEngine, ClickHouseHttpClient, ClickHouseStreamIngestConfig, ClickHouseStreamIngester,
+    ClickHouseCapabilities, ClickHouseEngine, ClickHouseHttpClient, ClickHouseStreamIngestConfig,
+    ClickHouseStreamIngester,
 };
 use crate::error::LakehouseError;
 
@@ -55,37 +58,60 @@ pub struct ClickHouseSink {
     prepared_truncated: bool,
     row_seq: u64,
     ingester: ClickHouseStreamIngester,
+    server_caps: Option<ClickHouseCapabilities>,
 }
 
 impl ClickHouseSink {
     pub fn new(client: ClickHouseHttpClient, table_id: TableId, pk_columns: Vec<String>, engine: ClickHouseEngine) -> Self {
+        let server_caps = client.cached_capabilities();
         Self {
             client, table_id, pk_columns, engine, order_by: Vec::new(),
             non_replicated_dedup_window: 1_000, drop_policy: DropColumnPolicy::KeepNullable,
             target_schema: None, active_epoch: None, staged_batches: Vec::new(),
             prepared_chunks: None, prepared_truncated: false, row_seq: 1,
             ingester: ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig::default()),
+            server_caps,
         }
     }
 
     pub fn with_order_by(mut self, cols: Vec<String>) -> Self { self.order_by = cols; self }
     pub fn with_non_replicated_dedup_window(mut self, w: u64) -> Self { self.non_replicated_dedup_window = w; self }
     pub fn with_drop_policy(mut self, p: DropColumnPolicy) -> Self { self.drop_policy = p; self }
+    pub fn with_server_capabilities(mut self, caps: ClickHouseCapabilities) -> Self {
+        self.client.set_cached_capabilities(caps); self.server_caps = Some(caps); self
+    }
     pub fn client_mut(&mut self) -> &mut ClickHouseHttpClient { &mut self.client }
+
+    fn detect_server_caps(&mut self) -> Result<ClickHouseCapabilities, LakehouseError> {
+        if let Some(caps) = self.server_caps { return Ok(caps); }
+        let caps = self.client.server_capabilities()?;
+        self.server_caps = Some(caps);
+        Ok(caps)
+    }
+
+    fn check_engine_caps(&self, caps: ClickHouseCapabilities) -> Result<(), ConnectorError> {
+        if !caps.supports_replacing_is_deleted && matches!(self.engine, ClickHouseEngine::ReplacingMergeTree { .. }) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "ClickHouse {} does not support ReplacingMergeTree with is_deleted column (requires >= 23.2); upgrade ClickHouse or use CollapsingMergeTree",
+                caps.version_display()
+            )));
+        }
+        Ok(())
+    }
 
     fn sink_caps(&self) -> SinkCapabilities {
         let ordered = self.engine.is_ordered_changelog();
+        let commit_guarantee = if self.server_caps.is_some_and(|c| !c.supports_insert_dedup_token) {
+            CommitGuarantee::AtLeastOnce
+        } else {
+            CommitGuarantee::IdempotentReplay
+        };
         SinkCapabilities {
-            commit_guarantee: CommitGuarantee::IdempotentReplay, accepts_ordered_op_stream: ordered,
+            commit_guarantee, accepts_ordered_op_stream: ordered,
             supports_upsert: ordered, supports_delete_by_key: ordered, supports_exact_keyless_delete: false,
             supports_partial_column_update: false, supports_partition_overwrite: false,
             supports_online_ddl: true, case_sensitive_identifiers: true,
         }
-    }
-
-    #[cfg(test)]
-    fn next_version_slice(&mut self, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
-        next_version_slice_from(&mut self.row_seq, epoch_id, count)
     }
 
     fn lower_ordered_changelog(&mut self, cb: &ChangelogBatch, epoch_id: u64) -> Result<Option<RecordBatch>, LakehouseError> {
@@ -144,25 +170,14 @@ impl ClickHouseSink {
     }
 }
 
-fn next_version_slice_from(row_seq: &mut u64, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
-    if count == 0 { return Ok(Vec::new()); }
-    let last_seq = row_seq.checked_add((count - 1) as u64)
-        .filter(|&end| end <= u64::from(u32::MAX))
-        .ok_or_else(|| LakehouseError::InvalidInput(format!(
-            "ClickHouse epoch {epoch_id} row_seq exceeds u32::MAX ({row_seq})"
-        )))?;
-    let base = epoch_id.wrapping_shl(32);
-    let mut out = Vec::with_capacity(count);
-    for seq in *row_seq..=last_seq {
-        out.push(base | seq);
-    }
-    *row_seq = last_seq + 1;
-    Ok(out)
-}
-
-fn send_chunk(cli: &mut ClickHouseHttpClient, lbl: &str, idx: usize, c: &PreparedChunk, ipc: &[u8]) -> Result<u64, LakehouseError> {
+fn send_chunk(
+    cli: &mut ClickHouseHttpClient, lbl: &str, idx: usize, c: &PreparedChunk, ipc: &[u8], supports_dedup_token: bool,
+) -> Result<u64, LakehouseError> {
     let suf = (idx > 0).then(|| format!("{lbl}_s{idx}"));
-    let params = [("query", c.query.as_str()), ("insert_deduplicate", "1"), ("insert_deduplication_token", suf.as_deref().unwrap_or(lbl))];
+    let mut params = vec![("query", c.query.as_str()), ("insert_deduplicate", "1")];
+    if supports_dedup_token {
+        params.push(("insert_deduplication_token", suf.as_deref().unwrap_or(lbl)));
+    }
     cli.post_with_failover(&params, "application/octet-stream", c.body.as_deref().unwrap_or(ipc))?;
     Ok(c.rows)
 }
@@ -171,6 +186,7 @@ impl SinkSchemaAdmin for ClickHouseSink {
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
+        let _ = self.detect_server_caps()?;
         let hidden = self.engine.internal_column_names();
         let Some(info) = inspect_clickhouse_table(&mut self.client, &table.namespace, &table.name, &hidden)? else {
             return Ok(None);
@@ -189,10 +205,11 @@ impl SinkSchemaAdmin for ClickHouseSink {
         match plan {
             TableSchemaPlan::NoOp => Ok(()),
             TableSchemaPlan::CreateTable { schema, pk_columns } => {
+                let caps = self.detect_server_caps()?;
                 let eff_pks = if pk_columns.is_empty() { self.pk_columns.clone() } else { pk_columns.clone() };
-                let sql = render_clickhouse_create_table_sql(
+                let sql = render_clickhouse_create_table_sql_with_caps(
                     &table.namespace, &table.name, schema.as_ref(), &eff_pks,
-                    &self.engine, &self.order_by, self.non_replicated_dedup_window,
+                    &self.engine, &self.order_by, self.non_replicated_dedup_window, caps,
                 )?;
                 self.client.execute(&sql)?;
                 self.pk_columns = eff_pks;
@@ -218,6 +235,9 @@ impl TransactionalTableSink for ClickHouseSink {
     fn begin_epoch(&mut self, txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         if matches!(mode, WriteMode::OverwritePartition(_)) {
             return Err(ConnectorError::PreflightRejected("ClickHouseSink does not support WriteMode::OverwritePartition".into()));
+        }
+        if let Ok(caps) = self.detect_server_caps() {
+            self.check_engine_caps(caps)?;
         }
         self.active_epoch = Some((txn_label.to_string(), epoch_id, mode));
         self.staged_batches.clear(); self.prepared_chunks = None;
@@ -318,6 +338,9 @@ impl TransactionalTableSink for ClickHouseSink {
         if !self.prepared_chunks.as_ref().is_some_and(|(eid, _)| *eid == p.epoch_id) {
             return Err(ConnectorError::Transport("ClickHouse prepared chunks missing; replay epoch".into()));
         }
+        let caps = self.detect_server_caps()?;
+        self.check_engine_caps(caps)?;
+        let supports_dedup_token = caps.supports_insert_dedup_token;
         if p.truncate_before_insert && !self.prepared_truncated {
             let sql = format!("TRUNCATE TABLE IF EXISTS `{}`.`{}`", self.table_id.namespace.replace('`', "``"), self.table_id.name.replace('`', "``"));
             self.client.execute(&sql)?;
@@ -330,7 +353,7 @@ impl TransactionalTableSink for ClickHouseSink {
         let res: Result<(), LakehouseError> = if sequential {
             for (i, c) in chunks.iter().enumerate() {
                 if c.delivered.load(Ordering::Acquire) { continue; }
-                send_chunk(&mut self.client, &p.txn_label, i, c, ipc_buf)?;
+                send_chunk(&mut self.client, &p.txn_label, i, c, ipc_buf, supports_dedup_token)?;
                 c.delivered.store(true, Ordering::Release);
             }
             Ok(())
@@ -344,7 +367,7 @@ impl TransactionalTableSink for ClickHouseSink {
                             let i = nxt.fetch_add(1, Ordering::Relaxed);
                             let Some(c) = cs.get(i) else { return Ok(()); };
                             if c.delivered.load(Ordering::Acquire) { continue; }
-                            match send_chunk(&mut cli, lbl, i, c, ipc_buf) {
+                            match send_chunk(&mut cli, lbl, i, c, ipc_buf, supports_dedup_token) {
                                 Ok(_) => c.delivered.store(true, Ordering::Release),
                                 Err(e) => { cnl.store(true, Ordering::Release); return Err(e); }
                             }
@@ -445,6 +468,7 @@ mod tests {
     fn make_sink(endpoint: String) -> ClickHouseSink {
         let client = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![endpoint], "default")).expect("client");
         ClickHouseSink::new(client, TableId::new("analytics", "events"), vec!["id".into()], ClickHouseEngine::MergeTree)
+            .with_server_capabilities(ClickHouseCapabilities::default())
     }
 
     #[test]
@@ -583,13 +607,13 @@ mod tests {
     fn version_slice_uses_32bit_packing_and_rejects_u32_overflow() {
         let mut sink = make_sink("http://127.0.0.1:1".into());
         sink.row_seq = 1_048_575;
-        let vers = sink.next_version_slice(7, 3).expect("must not wrap at 2^20");
+        let vers = next_version_slice_from(&mut sink.row_seq, 7, 3).expect("must not wrap at 2^20");
         assert_eq!(vers, vec![(7u64 << 32) | 1_048_575, (7u64 << 32) | 1_048_576, (7u64 << 32) | 1_048_577]);
         assert!(vers[1] > vers[0] && vers[2] > vers[1]);
 
         sink.row_seq = u64::from(u32::MAX);
-        assert_eq!(sink.next_version_slice(7, 1).expect("exact max"), vec![(7u64 << 32) | u64::from(u32::MAX)]);
-        assert!(sink.next_version_slice(7, 1).is_err(), "overflow past u32::MAX must fail");
+        assert_eq!(next_version_slice_from(&mut sink.row_seq, 7, 1).expect("exact max"), vec![(7u64 << 32) | u64::from(u32::MAX)]);
+        assert!(next_version_slice_from(&mut sink.row_seq, 7, 1).is_err(), "overflow past u32::MAX must fail");
     }
 
     #[test]
@@ -676,7 +700,8 @@ mod tests {
                 version_column: "_version".into(),
                 is_deleted_column: "_is_deleted".into(),
             },
-        );
+        )
+        .with_server_capabilities(ClickHouseCapabilities::default());
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, false),
@@ -737,7 +762,8 @@ mod tests {
                 version_column: "_version".into(),
                 is_deleted_column: "_is_deleted".into(),
             },
-        );
+        )
+        .with_server_capabilities(ClickHouseCapabilities::default());
         rep_sink.begin_epoch("rep_mask", 2, WriteMode::Upsert).unwrap();
         assert!(
             rep_sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: Some(&[true, false]) }).is_err(),
@@ -822,7 +848,8 @@ mod tests {
             TableId::new("analytics", "orders_collapse"),
             vec!["id".into()],
             ClickHouseEngine::CollapsingMergeTree { sign_column: "sign".into() },
-        );
+        )
+        .with_server_capabilities(ClickHouseCapabilities::default());
         sink.ingester = ClickHouseStreamIngester::new(ClickHouseStreamIngestConfig {
             target_batch_rows: 2,
             target_batch_bytes: 1024 * 1024,
@@ -849,5 +876,104 @@ mod tests {
             vec!["cmt_ep".to_string(), "cmt_ep_s1".to_string(), "cmt_ep_s2".to_string()],
             "CollapsingMergeTree chunks must be committed strictly in index order"
         );
+    }
+
+    #[test]
+    fn clickhouse22_sink_omits_dedup_token_downgrades_guarantee_and_rejects_replacing() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // Expect 4 requests total:
+        // 1: Collapsing sink apply_plan -> SELECT version() -> 22.8.21.38
+        // 2: Collapsing sink apply_plan -> CREATE TABLE (no SETTINGS non_replicated_deduplication_window)
+        // 3: Collapsing sink commit_epoch -> ArrowStream POST (insert_deduplicate=1, NO insert_deduplication_token)
+        // 4: Fresh Replacing sink begin_epoch -> SELECT version() -> 22.8.21.38 (fails closed before any write!)
+        let srv = thread::spawn(move || {
+            let mut reqs = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = stream.read(&mut buf).expect("read");
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let req_line = hdr.lines().next().unwrap_or("").to_string();
+                let clen: usize = hdr.lines().find_map(|l| {
+                    l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                }).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = stream.read(&mut buf).expect("body");
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let body = raw[end..end + clen].to_vec();
+                let body_str = String::from_utf8_lossy(&body).into_owned();
+                reqs.push((req_line, body_str.clone()));
+                if body_str.starts_with("SELECT version()") {
+                    let resp = b"22.8.21.38\n";
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", resp.len()).unwrap();
+                    stream.write_all(resp).unwrap();
+                } else {
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+            }
+            reqs
+        });
+
+        let ep = format!("http://{addr}");
+        let tid = TableId::new("testdb", "events_22");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let mut col_sink = ClickHouseSink::new(
+            ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![ep.clone()], "testdb")).unwrap(),
+            tid.clone(),
+            vec!["id".into()],
+            ClickHouseEngine::CollapsingMergeTree { sign_column: "sign".into() },
+        );
+        col_sink.apply_plan(&tid, &TableSchemaPlan::CreateTable {
+            schema: Arc::clone(&schema),
+            pk_columns: vec!["id".into()],
+        }).expect("22.8 collapsing create");
+        assert_eq!(
+            TransactionalTableSink::capabilities(&col_sink).commit_guarantee,
+            CommitGuarantee::AtLeastOnce,
+            "ClickHouse < 22.12 must report AtLeastOnce"
+        );
+        col_sink.begin_epoch("ep22_1", 1, WriteMode::Append).unwrap();
+        col_sink.write_op(SinkWriteOp::Append(&make_batch(1, 2))).unwrap();
+        let tok = col_sink.prepare_epoch("ep22_1", 1).unwrap();
+        let receipt = col_sink.commit_epoch(&tok).unwrap();
+        assert_eq!(receipt.physical_rows_written, 2);
+
+        // Fresh ReplacingMergeTree sink must fail closed on begin_epoch AND apply_plan!
+        let mut rep_sink = ClickHouseSink::new(
+            ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![ep], "testdb")).unwrap(),
+            TableId::new("testdb", "rep_22"),
+            vec!["id".into()],
+            ClickHouseEngine::ReplacingMergeTree {
+                version_column: "_version".into(),
+                is_deleted_column: "_is_deleted".into(),
+            },
+        );
+        let begin_err = rep_sink.begin_epoch("rep_ep", 1, WriteMode::Upsert).unwrap_err();
+        assert!(matches!(begin_err, ConnectorError::PreflightRejected(_)), "got {begin_err:?}");
+        let ddl_err = rep_sink.apply_plan(
+            &TableId::new("testdb", "rep_22"),
+            &TableSchemaPlan::CreateTable { schema, pk_columns: vec!["id".into()] },
+        ).unwrap_err();
+        assert!(matches!(ddl_err, ConnectorError::InvalidInput(_)), "got {ddl_err:?}");
+
+        let reqs = srv.join().unwrap();
+        assert_eq!(reqs.len(), 4);
+        assert!(reqs[0].1.starts_with("SELECT version()"));
+        assert!(!reqs[1].1.contains("non_replicated_deduplication_window"), "22.8 DDL: {}", reqs[1].1);
+        assert!(reqs[2].0.contains("insert_deduplicate=1"), "22.8 insert: {}", reqs[2].0);
+        assert!(!reqs[2].0.contains("insert_deduplication_token"), "22.8 insert must omit token: {}", reqs[2].0);
+        assert!(reqs[3].1.starts_with("SELECT version()"));
     }
 }

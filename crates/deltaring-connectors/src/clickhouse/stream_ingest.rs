@@ -30,10 +30,10 @@ pub struct ClickHouseStreamIngestConfig {
 impl Default for ClickHouseStreamIngestConfig {
     fn default() -> Self {
         Self {
-            target_batch_rows: 65_536,
-            target_batch_bytes: 8 * 1024 * 1024,
+            target_batch_rows: 262_144,
+            target_batch_bytes: 32 * 1024 * 1024,
             initial_ipc_buf_bytes: 4 * 1024 * 1024,
-            max_retained_ipc_buf_bytes: 16 * 1024 * 1024,
+            max_retained_ipc_buf_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -576,5 +576,14 @@ mod tests {
         assert!(reqs[0].contains("insert_deduplicate=1"));
         assert!(reqs[0].contains("insert_deduplication_token=snap_1_t2_r3_c0"));
         assert!(reqs[1].contains("insert_deduplication_token=snap_1_t2_r3_c0_s1"));
+    }
+
+    #[test]
+    fn default_stream_ingest_config_coalesces_large_epochs_into_single_post() {
+        let cfg = ClickHouseStreamIngestConfig::default();
+        assert_eq!(cfg.target_batch_rows, 262_144);
+        assert_eq!(cfg.target_batch_bytes, 32 * 1024 * 1024);
+        assert_eq!(cfg.initial_ipc_buf_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.max_retained_ipc_buf_bytes, 64 * 1024 * 1024);
     }
 }

@@ -3,16 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow_array::{ArrayRef, UInt32Array};
-use arrow_row::{RowConverter, SortField};
-use arrow_schema::{Schema, SchemaRef};
-use arrow_select::take::take_record_batch;
-use bytes::Bytes;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::error::LakehouseError;
@@ -21,10 +15,13 @@ use crate::lakehouse::iceberg_backend::load_latest_metadata_from_backend;
 use crate::lakehouse::iceberg_compact_commit::{
     delete_pruned_by_bounds, write_compaction_manifests_and_metadata, CompactSnapshotInput,
 };
-use crate::lakehouse::iceberg_compact_gc::{expire_snapshots_and_gc_orphans, flush_compacted_chunk};
+use crate::lakehouse::iceberg_compact_exec::{
+    compact_partition_files, stream_delete_file_into_map, EqDeleteFilter, PartitionCompactCtx,
+};
+use crate::lakehouse::iceberg_compact_gc::expire_snapshots_and_gc_orphans;
 pub use crate::lakehouse::iceberg_compact_gc::{count_live_small_files, sort_batch_with_row_converter};
-use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState, PARQUET_FIELD_ID_KEY};
-use crate::lakehouse::iceberg_parquet_scan::{iceberg_schema_to_arrow, project_parquet_batch_by_field_id};
+use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState};
+use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
 use crate::lakehouse::iceberg_partition::{
     decode_partitioned_manifest_file, format_partition_dir, normalize_partition_tuple,
     parse_partition_fields_from_spec_with_schemas, partition_tuples_equal, IcebergPartitionField,
@@ -80,51 +77,6 @@ fn delete_applies_to_partition(
     del_spec_id: i32, del_pvals: &[PartitionValue], data_spec_id: i32, data_pvals: &[PartitionValue],
 ) -> bool {
     del_pvals.is_empty() || del_spec_id != data_spec_id || partition_tuples_equal(del_pvals, data_pvals)
-}
-
-type EqDelEntry = (Vec<usize>, RowConverter, HashMap<Vec<u8>, i64>);
-
-fn stream_delete_file_into_map(
-    backend: &dyn SyncObjectBackend, d: &LiveDeleteFile, target_schema: &SchemaRef,
-    by_eq: &mut BTreeMap<Vec<i32>, EqDelEntry>, del_mem_bytes: &mut u64, mem_budget: u64,
-) -> Result<(), LakehouseError> {
-    let mut dfields = Vec::with_capacity(d.equality_ids.len());
-    let entry = if let Some(e) = by_eq.get_mut(&d.equality_ids) {
-        for &i in &e.0 { dfields.push(target_schema.field(i).clone()); }
-        e
-    } else {
-        let (mut idxes, mut sfields) = (Vec::with_capacity(d.equality_ids.len()), Vec::with_capacity(d.equality_ids.len()));
-        for &fid in &d.equality_ids {
-            let (idx, f) = target_schema.fields().iter().enumerate()
-                .find(|(_, f)| f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()) == Some(fid))
-                .ok_or_else(|| LakehouseError::InvalidInput(format!("eq field_id {fid} missing")))?;
-            idxes.push(idx); dfields.push((**f).clone()); sfields.push(SortField::new(f.data_type().clone()));
-        }
-        by_eq.entry(d.equality_ids.clone()).or_insert((idxes, RowConverter::new(sfields)?, HashMap::new()))
-    };
-    let del_target = Arc::new(Schema::new(dfields));
-    let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(backend.get(&d.rel_path)?))?.with_batch_size(4096).build()?;
-    let overhead = (std::mem::size_of::<(Vec<u8>, i64)>() + 16) as u64;
-    for rb in reader {
-        let proj = project_parquet_batch_by_field_id(&rb?, &del_target)?;
-        let rows = entry.1.convert_columns(proj.columns())?;
-        for r in 0..proj.num_rows() {
-            let row = rows.row(r);
-            let key = row.as_ref();
-            if let Some(prev_seq) = entry.2.get_mut(key) {
-                *prev_seq = (*prev_seq).max(d.del_seq);
-            } else {
-                *del_mem_bytes = del_mem_bytes.saturating_add(key.len() as u64 + overhead);
-                if *del_mem_bytes > mem_budget {
-                    return Err(LakehouseError::InvalidInput(format!(
-                        "compaction memory budget exceeded: delete-key map {} > {} bytes", *del_mem_bytes, mem_budget
-                    )));
-                }
-                entry.2.insert(key.to_vec(), d.del_seq);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Executes partition-aware Iceberg v2 small-file compaction, Equality Delete cancellation,
@@ -259,65 +211,39 @@ pub fn compact_iceberg_table(
         let new_seq = meta.last_sequence_number + 1;
         let trimmed_loc = meta.location.trim_end_matches('/');
         let mem_budget = if cfg.max_memory_bytes == 0 { 256 * 1024 * 1024 } else { cfg.max_memory_bytes };
-        let flush_budget = cfg.target_file_size_bytes.min(mem_budget / 2).max(64 * 1024);
 
         let mut new_data_entries: Vec<(i32, ManifestEntryRecord, Vec<PartitionValue>)> = Vec::new();
         let mut uploaded_rels: Vec<String> = Vec::new();
         let (mut output_rows, mut bytes_after, mut hash_mix, mut out_idx) = (0u64, 0u64, next_v ^ (attempt as u64), 0u32);
 
         let build_res = (|| -> Result<_, LakehouseError> {
-            for (data_spec_id, pvals, cands) in &planned_parts {
+            for (part_idx, (data_spec_id, pvals, cands)) in planned_parts.iter().enumerate() {
                 let cur_pfields = spec_fields_map.get(data_spec_id).map(Vec::as_slice).unwrap_or(&part_fields);
                 let pdir = format_partition_dir(pvals, cur_pfields);
-                let (mut buffered, mut buf_bytes, mut del_mem_bytes) = (Vec::new(), 0u64, 0u64);
-                let mut by_eq: BTreeMap<Vec<i32>, EqDelEntry> = BTreeMap::new();
+                let mut del_mem_bytes = 0u64;
+                let mut by_eq: BTreeMap<Vec<i32>, EqDeleteFilter> = BTreeMap::new();
                 for d in live_dels.iter().filter(|d| {
                     delete_applies_to_partition(d.spec_id, &d.pvals, *data_spec_id, pvals)
                 }) {
                     if delete_pruned_by_bounds(d, cands, &target_schema) { continue; }
                     stream_delete_file_into_map(backend.as_ref(), d, &target_schema, &mut by_eq, &mut del_mem_bytes, mem_budget)?;
                 }
-                let part_del_maps: Vec<EqDelEntry> = by_eq.into_values().collect();
-
-                for df in cands {
-                    let raw = Bytes::from(backend.get(&df.rel_path)?);
-                    let reader = ParquetRecordBatchReaderBuilder::try_new(raw)?.with_batch_size(4096).build()?;
-                    for rb in reader {
-                        let mut b = project_parquet_batch_by_field_id(&rb?, &target_schema)?;
-                        for (cidx, conv, max_seq_map) in &part_del_maps {
-                            if b.num_rows() == 0 || max_seq_map.is_empty() { continue; }
-                            let kcols: Vec<ArrayRef> = cidx.iter().map(|&i| Arc::clone(b.column(i))).collect();
-                            let rows = conv.convert_columns(&kcols)?;
-                            let keep: Vec<u32> = (0..b.num_rows())
-                                .filter(|&r| !max_seq_map.get(rows.row(r).as_ref()).is_some_and(|&ds| ds > df.data_seq))
-                                .map(|r| r as u32)
-                                .collect();
-                            if keep.len() < b.num_rows() { b = take_record_batch(&b, &UInt32Array::from(keep))?; }
-                        }
-                        if b.num_rows() > 0 { buf_bytes += b.get_array_memory_size() as u64; buffered.push(b); }
-                        if buf_bytes >= flush_budget {
-                            let (ent, rel, nbytes, nrows, ch) = flush_compacted_chunk(
-                                backend.as_ref(), trimmed_loc, &pdir, &target_schema, &field_ids,
-                                &cfg.sort_by, &mut buffered, next_v, out_idx,
-                            )?;
-                            out_idx += 1; buf_bytes = 0; output_rows += nrows; bytes_after += nbytes;
-                            hash_mix ^= ch.rotate_left(out_idx % 31);
-                            uploaded_rels.push(rel);
-                            new_data_entries.push((*data_spec_id, ent, pvals.clone()));
-                        }
-                    }
-                }
-                drop(part_del_maps);
-                if !buffered.is_empty() {
-                    let (ent, rel, nbytes, nrows, ch) = flush_compacted_chunk(
-                        backend.as_ref(), trimmed_loc, &pdir, &target_schema, &field_ids,
-                        &cfg.sort_by, &mut buffered, next_v, out_idx,
-                    )?;
-                    out_idx += 1; output_rows += nrows; bytes_after += nbytes;
-                    hash_mix ^= ch.rotate_left(out_idx % 31);
-                    uploaded_rels.push(rel);
-                    new_data_entries.push((*data_spec_id, ent, pvals.clone()));
-                }
+                let part_del_maps: Vec<EqDeleteFilter> = by_eq.into_values().collect();
+                let (p_rows, p_bytes, p_hash) = compact_partition_files(
+                    PartitionCompactCtx {
+                        backend, trimmed_loc, data_spec_id: *data_spec_id, pvals, pdir: &pdir,
+                        cands, part_del_maps: &part_del_maps, target_schema: &target_schema,
+                        field_ids: &field_ids, sort_by: &cfg.sort_by,
+                        target_file_size_bytes: cfg.target_file_size_bytes,
+                        mem_budget, del_mem_bytes, next_v, part_idx,
+                    },
+                    &mut out_idx,
+                    &mut uploaded_rels,
+                    &mut new_data_entries,
+                )?;
+                output_rows += p_rows;
+                bytes_after += p_bytes;
+                hash_mix ^= p_hash;
             }
 
             write_compaction_manifests_and_metadata(
@@ -371,15 +297,17 @@ pub fn compact_iceberg_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::sync::Mutex;
 
     use arrow_array::{Int64Array, RecordBatch};
-    use arrow_schema::{DataType, Field};
+    use arrow_schema::{DataType, Field, Schema};
     use deltaring_connector::{SourceMetadata, SplitEnumerator, SplitReader, TableId};
 
     use crate::lakehouse::iceberg_backend::SyncIcebergV2Committer;
     use crate::lakehouse::iceberg_backend_source::SyncIcebergV2Source;
     use crate::lakehouse::iceberg_delete::IcebergEqualityCommitRequest;
+    use crate::lakehouse::iceberg_model::PARQUET_FIELD_ID_KEY;
     use crate::lakehouse::iceberg_partition::parse_partition_fields_from_spec;
     use crate::lakehouse::storage::{LocalFsBackend, ObjectMetaInfo};
 
@@ -1133,6 +1061,89 @@ mod tests {
         let psum2 = &ml2[0].partitions.as_ref().expect("summaries")[0];
         assert_eq!(psum2.lower_bound.as_deref(), Some(7i64.to_le_bytes().as_slice()));
         assert_eq!(psum2.upper_bound.as_deref(), Some(1000i64.to_le_bytes().as_slice()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_streaming_compaction_handles_typed_int32_utf8view_deletes_in_deterministic_order() {
+        use arrow_array::{Int32Array, StringViewArray};
+
+        let dir = temp_dir("par_stream_typed");
+        let fs_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&fs_be), "typed_cmp", Vec::new()).unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("code", DataType::Utf8View, true),
+            Field::new("k32", DataType::Int32, true),
+            Field::new("seq", DataType::Int64, false),
+        ]));
+        // 6 small input files -> exercises multi-wave parallel read + streaming IcebergStreamWriter!
+        for f in 0..6i32 {
+            let base = f * 10;
+            let codes: Vec<Option<String>> = (0..10).map(|j| {
+                if j == 9 && f == 0 { None } else { Some(format!("k_{:03}", base + j)) }
+            }).collect();
+            let k32s: Vec<Option<i32>> = (0..10).map(|j| {
+                if j == 8 && f == 1 { None } else { Some(base + j) }
+            }).collect();
+            let seqs: Vec<i64> = (0..10).map(|j| i64::from(base + j)).collect();
+            let b = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringViewArray::from(codes)),
+                    Arc::new(Int32Array::from(k32s)),
+                    Arc::new(Int64Array::from(seqs)),
+                ],
+            ).unwrap();
+            committer.commit_append_batches((f + 1) as u64, 1_700_000_000_000 + i64::from(f) * 1000, &[b]).unwrap();
+        }
+
+        // Typed Utf8View equality delete (including NULL!)
+        let del_str = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("code", DataType::Utf8View, true)])),
+            vec![Arc::new(StringViewArray::from(vec![Some("k_005"), Some("k_025"), None]))],
+        ).unwrap();
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 7, committed_at_ms: 1_700_000_010_000,
+            upsert_batches: &[], delete_key_batches: &[del_str], equality_columns: &["code".into()],
+        }).unwrap();
+
+        // Typed Int32 equality delete (including NULL!)
+        let del_i32 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("k32", DataType::Int32, true)])),
+            vec![Arc::new(Int32Array::from(vec![Some(12), Some(44), None]))],
+        ).unwrap();
+        committer.commit_equality_epoch(&IcebergEqualityCommitRequest {
+            epoch_id: 8, committed_at_ms: 1_700_000_011_000,
+            upsert_batches: &[], delete_key_batches: &[del_i32], equality_columns: &["k32".into()],
+        }).unwrap();
+
+        let report = compact_iceberg_table(&fs_be, "typed_cmp", &IcebergCompactionConfig {
+            min_input_files: 2,
+            committed_at_ms: Some(1_700_000_012_000),
+            ..Default::default()
+        }).unwrap();
+        // 60 input rows minus {k_005 (seq=5), k_025 (seq=25), NULL code (seq=9), k32=12 (seq=12), k32=44 (seq=44), NULL k32 (seq=18)} = 54
+        assert_eq!(report.output_rows, 54);
+        assert_eq!(report.input_data_files, 6);
+        assert_eq!(report.input_delete_files_dropped, 2);
+
+        // Verify strict deterministic row order preserved across parallel input waves!
+        let tid = TableId::new("default", "typed_cmp");
+        let mut src = SyncIcebergV2Source::open(Arc::clone(&fs_be), tid.clone()).unwrap();
+        let spec = src.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut got_seqs = Vec::new();
+        while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 1000).unwrap() {
+            for item in src.read_split(&spec, &sp).unwrap() {
+                let rb = item.unwrap().payload;
+                let s = rb.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+                got_seqs.extend_from_slice(s.values());
+            }
+            cur = Some(nc);
+        }
+        let expected: Vec<i64> = (0..60).filter(|x| ![5, 9, 12, 18, 25, 44].contains(x)).collect();
+        assert_eq!(got_seqs, expected, "parallel wave compaction must preserve exact deterministic file/row order");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

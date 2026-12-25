@@ -3,23 +3,19 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use arrow_array::{
-    Array, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int32Array, Int64Array, RecordBatch, StringViewArray, Time64MicrosecondArray, TimestampMicrosecondArray,
-};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use bytes::Bytes;
 use deltaring_core::deterministic_hash64;
 use deltaring_ring::ParquetFloatEncoding;
 use parquet::arrow::{arrow_reader::ParquetRecordBatchReaderBuilder, arrow_writer::ArrowWriterOptions, ArrowWriter};
 use parquet::basic::{Compression, Encoding, ZstdLevel};
-use parquet::file::{metadata::ParquetMetaData, properties::{WriterProperties, WriterVersion}};
+use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 
 use crate::error::LakehouseError;
@@ -36,9 +32,9 @@ use crate::lakehouse::iceberg_partition::{
     resolve_partition_fields, try_encode_partitioned_manifest_file, PartitionValue,
 };
 use crate::lakehouse::iceberg_stats::{
-    arrow_type_to_iceberg, encode_iceberg_decimal_unscaled, extract_iceberg_file_stats, normalize_batch_for_iceberg,
-    normalize_schema_for_iceberg, IcebergFileStats,
+    arrow_type_to_iceberg, normalize_batch_for_iceberg, normalize_schema_for_iceberg,
 };
+use crate::lakehouse::iceberg_stats_fast::{fast_content_hash64, StreamingStatsAcc};
 use crate::lakehouse::storage::SyncObjectBackend;
 
 /// Configuration for [`IcebergStreamWriter`].
@@ -61,85 +57,18 @@ impl Write for SharedBuf {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
-enum ColMinMax { Bool(bool, bool), I32(i32, i32), I64(i64, i64), F32(f32, f32), F64(f64, f64), Dec(i128, i128), Bytes(Vec<u8>, Vec<u8>) }
-
-impl ColMinMax {
-    fn to_bounds(&self) -> (Vec<u8>, Vec<u8>) {
-        match self {
-            Self::Bool(l, h) => (vec![u8::from(*l)], vec![u8::from(*h)]),
-            Self::I32(l, h) => (l.to_le_bytes().to_vec(), h.to_le_bytes().to_vec()),
-            Self::I64(l, h) => (l.to_le_bytes().to_vec(), h.to_le_bytes().to_vec()),
-            Self::F32(l, h) => (l.to_le_bytes().to_vec(), h.to_le_bytes().to_vec()),
-            Self::F64(l, h) => (l.to_le_bytes().to_vec(), h.to_le_bytes().to_vec()),
-            Self::Dec(l, h) => (encode_iceberg_decimal_unscaled(*l), encode_iceberg_decimal_unscaled(*h)),
-            Self::Bytes(l, h) => (l.clone(), h.clone()),
-        }
-    }
+fn default_stream_zstd_level() -> ZstdLevel {
+    ZstdLevel::try_new(1).unwrap_or_default()
 }
 
-#[derive(Default)]
-struct StreamingStatsAcc {
-    value_counts: BTreeMap<i32, i64>, null_value_counts: BTreeMap<i32, i64>,
-    nan_value_counts: BTreeMap<i32, i64>, bounds: BTreeMap<i32, ColMinMax>,
-}
-
-impl StreamingStatsAcc {
-    fn update(&mut self, batch: &RecordBatch, field_ids: &[i32]) -> Result<(), LakehouseError> {
-        macro_rules! ord { ($fid:expr, $a:expr, $v:ident) => { for i in 0..$a.len() { if !$a.is_null(i) { let x = $a.value(i);
-            self.bounds.entry($fid).and_modify(|m| if let ColMinMax::$v(l, h) = m { *l = (*l).min(x); *h = (*h).max(x); }).or_insert(ColMinMax::$v(x, x));
-        }} }; }
-        macro_rules! flt { ($fid:expr, $a:expr, $v:ident) => {{ let nans = self.nan_value_counts.entry($fid).or_insert(0);
-            for i in 0..$a.len() { if !$a.is_null(i) { let x = $a.value(i); if x.is_nan() { *nans += 1; continue; }
-                self.bounds.entry($fid).and_modify(|m| if let ColMinMax::$v(l, h) = m {
-                    if x.total_cmp(l) == Ordering::Less { *l = x; } if x.total_cmp(h) == Ordering::Greater { *h = x; }
-                }).or_insert(ColMinMax::$v(x, x));
-            }} }}; }
-        macro_rules! bytes { ($fid:expr, $a:expr, $f:expr) => { for i in 0..$a.len() { if !$a.is_null(i) { let b: &[u8] = $f($a.value(i));
-            self.bounds.entry($fid).and_modify(|m| if let ColMinMax::Bytes(l, h) = m {
-                if b < l.as_slice() { l.clear(); l.extend_from_slice(b); } if b > h.as_slice() { h.clear(); h.extend_from_slice(b); }
-            }).or_insert_with(|| ColMinMax::Bytes(b.to_vec(), b.to_vec()));
-        }} }; }
-        let rows = batch.num_rows() as i64;
-        for (ci, (&fid, field)) in field_ids.iter().zip(batch.schema().fields().iter()).enumerate() {
-            let col = batch.column(ci);
-            *self.value_counts.entry(fid).or_insert(0) += rows;
-            *self.null_value_counts.entry(fid).or_insert(0) += col.null_count() as i64;
-            match field.data_type() {
-                DataType::Boolean => ord!(fid, col.as_any().downcast_ref::<BooleanArray>().unwrap(), Bool),
-                DataType::Int32 => ord!(fid, col.as_any().downcast_ref::<Int32Array>().unwrap(), I32),
-                DataType::Date32 => ord!(fid, col.as_any().downcast_ref::<Date32Array>().unwrap(), I32),
-                DataType::Int64 => ord!(fid, col.as_any().downcast_ref::<Int64Array>().unwrap(), I64),
-                DataType::Time64(TimeUnit::Microsecond) => ord!(fid, col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap(), I64),
-                DataType::Timestamp(TimeUnit::Microsecond, _) => ord!(fid, col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap(), I64),
-                DataType::Float32 => flt!(fid, col.as_any().downcast_ref::<Float32Array>().unwrap(), F32),
-                DataType::Float64 => flt!(fid, col.as_any().downcast_ref::<Float64Array>().unwrap(), F64),
-                DataType::Decimal128(_, _) => ord!(fid, col.as_any().downcast_ref::<Decimal128Array>().unwrap(), Dec),
-                DataType::Utf8View => bytes!(fid, col.as_any().downcast_ref::<StringViewArray>().unwrap(), str::as_bytes),
-                DataType::BinaryView => bytes!(fid, col.as_any().downcast_ref::<BinaryViewArray>().unwrap(), std::convert::identity::<&[u8]>),
-                other => return Err(LakehouseError::InvalidInput(format!("unsupported Iceberg stats type: {other:?}"))),
-            }
-        }
-        Ok(())
-    }
-
-    fn finalize(self, field_ids: &[i32], pmeta: &ParquetMetaData) -> Result<IcebergFileStats, LakehouseError> {
-        let mut s = extract_iceberg_file_stats(&[], field_ids, pmeta)?;
-        s.value_counts = self.value_counts;
-        s.null_value_counts = self.null_value_counts;
-        s.nan_value_counts = self.nan_value_counts;
-        for (fid, mm) in self.bounds { let (l, h) = mm.to_bounds(); s.lower_bounds.insert(fid, l); s.upper_bounds.insert(fid, h); }
-        Ok(s)
-    }
-}
-
-fn build_writer_options(schema: &Schema, cfg: &IcebergStreamWriterConfig) -> ArrowWriterOptions {
+fn build_writer_options(schema: &Schema, cfg: &IcebergStreamWriterConfig, zstd_level: ZstdLevel) -> ArrowWriterOptions {
     let (enc, created_by) = match cfg.float_encoding {
         ParquetFloatEncoding::ByteStreamSplit => (Encoding::BYTE_STREAM_SPLIT, "DeltaRing-v0.4.0-StreamParquet"),
         ParquetFloatEncoding::Plain => (Encoding::PLAIN, "DeltaRing-v0.4.0-StreamParquet"),
         ParquetFloatEncoding::Alp => (Encoding::ALP, "DeltaRing-v0.4.0-StreamParquet-ALP"),
     };
     let mut b = WriterProperties::builder()
-        .set_writer_version(WriterVersion::PARQUET_1_0).set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_writer_version(WriterVersion::PARQUET_1_0).set_compression(Compression::ZSTD(zstd_level))
         .set_created_by(created_by.to_string());
     for f in schema.fields() {
         if matches!(f.data_type(), DataType::Float32 | DataType::Float64) {
@@ -157,6 +86,7 @@ type ActiveParquetWriter = (ArrowWriter<SharedBuf>, Arc<Mutex<Vec<u8>>>);
 pub struct IcebergStreamWriter {
     backend: Arc<dyn SyncObjectBackend>, schema: SchemaRef, field_ids: Vec<i32>,
     data_prefix: String, file_prefix: String, cfg: IcebergStreamWriterConfig,
+    zstd_level: ZstdLevel,
     active: Option<ActiveParquetWriter>, stats: StreamingStatsAcc,
     file_rows: i64, rg_rows: usize, file_seq: usize, finished_files: Vec<ManifestDataFile>,
 }
@@ -178,11 +108,20 @@ impl IcebergStreamWriter {
         Ok(Self {
             backend, schema: Arc::new(Schema::new_with_metadata(fields, norm.metadata().clone())),
             field_ids, data_prefix: data_prefix.into(), file_prefix: file_prefix.into(), cfg,
+            zstd_level: default_stream_zstd_level(),
             active: None, stats: StreamingStatsAcc::default(), file_rows: 0, rg_rows: 0, file_seq: 0, finished_files: Vec::new(),
         })
     }
 
+    /// Configures the Parquet Zstd compression level (defaults to fast level `1`).
+    pub fn with_zstd_level(mut self, level: i32) -> Result<Self, LakehouseError> {
+        self.zstd_level = ZstdLevel::try_new(level)
+            .map_err(|e| LakehouseError::InvalidInput(format!("invalid Zstd level {level}: {e}")))?;
+        Ok(self)
+    }
+
     pub fn schema(&self) -> &SchemaRef { &self.schema }
+    pub(crate) fn finished_files(&self) -> &[ManifestDataFile] { &self.finished_files }
 
     /// Appends one batch, flushing RowGroups at `row_group_rows` and rolling files at `target_file_bytes`.
     pub fn push_batch(&mut self, batch: &RecordBatch) -> Result<(), LakehouseError> {
@@ -190,7 +129,7 @@ impl IcebergStreamWriter {
         let aligned = align_batch_to_schema(&normalize_batch_for_iceberg(batch)?, &self.schema)?;
         if self.active.is_none() {
             let buf = Arc::new(Mutex::new(Vec::new()));
-            let opts = build_writer_options(&self.schema, &self.cfg);
+            let opts = build_writer_options(&self.schema, &self.cfg, self.zstd_level);
             let w = ArrowWriter::try_new_with_options(SharedBuf(Arc::clone(&buf)), Arc::clone(&self.schema), opts)?;
             self.active = Some((w, buf));
         }
@@ -213,7 +152,7 @@ impl IcebergStreamWriter {
         let pmeta = writer.close()?;
         let pbytes = Arc::try_unwrap(buf).map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
             .unwrap_or_else(|a| a.lock().unwrap_or_else(|e| e.into_inner()).clone());
-        let (ch, stats) = (deterministic_hash64(&pbytes), stats_acc.finalize(&self.field_ids, &pmeta)?);
+        let (ch, stats) = (fast_content_hash64(&pbytes), stats_acc.finalize(&self.field_ids, &pmeta)?);
         let prefix = self.data_prefix.trim_matches('/');
         let rel = if prefix.is_empty() { format!("{}_{:04}_{ch:016x}.parquet", self.file_prefix, self.file_seq) }
             else { format!("{prefix}/{}_{:04}_{ch:016x}.parquet", self.file_prefix, self.file_seq) };
@@ -233,6 +172,11 @@ impl IcebergStreamWriter {
             equality_ids: None, sort_order_id: Some(0),
         });
         Ok(())
+    }
+
+    pub(crate) fn flush_and_take_files(&mut self) -> Result<Vec<ManifestDataFile>, LakehouseError> {
+        self.roll_file()?;
+        Ok(std::mem::take(&mut self.finished_files))
     }
 
     /// Closes any trailing open Parquet file and returns all committed [`ManifestDataFile`] entries.
@@ -654,6 +598,28 @@ mod tests {
         let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&be), "zero_tbl", Vec::new()).unwrap();
         commit_initial_load_files_atomic(&mut committer, files, Some(&wschema), 1, true).unwrap();
         assert!(spy.gets.lock().unwrap().is_empty(), "expected zero GETs during atomic initial load commit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stream_writer_supports_configurable_zstd_level() {
+        let dir = temp_dir("zstd_cfg");
+        let be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(&dir).unwrap());
+        let b0 = make_batch(1, 64);
+        assert!(
+            IcebergStreamWriter::new(Arc::clone(&be), b0.schema(), "data", "bad", IcebergStreamWriterConfig::default())
+                .unwrap()
+                .with_zstd_level(999)
+                .is_err()
+        );
+        let mut writer = IcebergStreamWriter::new(Arc::clone(&be), b0.schema(), "data", "lvl3", IcebergStreamWriterConfig::default())
+            .unwrap()
+            .with_zstd_level(3)
+            .unwrap();
+        writer.push_batch(&b0).unwrap();
+        let files = writer.finish().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].record_count, 64);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -20,19 +20,14 @@ pub struct SigV4Headers {
     pub authorization: String,
 }
 
-/// General AWS Signature Version 4 request signer supporting any AWS service (`s3`, `glue`,
-/// `s3tables`, `execute-api`, `es`, `aoss`, etc.) and optional STS `session_token`.
-///
-/// Strictly normalizes all signed header names to lowercase and sorts them lexicographically
-/// in both `CanonicalHeaders` and `SignedHeaders`.
 #[allow(clippy::too_many_arguments)]
-pub fn sign_aws_v4(
+fn sign_aws_v4_with_payload_hash(
     method: &str,
     encoded_uri_path: &str,
     canonical_query: &str,
     host_header: &str,
     extra_headers: &[(&str, &str)],
-    body: &[u8],
+    payload_hash: String,
     amz_date: &str,
     date_stamp: &str,
     region: &str,
@@ -41,7 +36,6 @@ pub fn sign_aws_v4(
     secret_key: &str,
     session_token: Option<&str>,
 ) -> SigV4Headers {
-    let payload_hash = hex_lower(&sha256_digest(body));
     let mut canon_map: BTreeMap<String, String> = BTreeMap::new();
     canon_map.insert("host".into(), host_header.trim().to_string());
     canon_map.insert("x-amz-content-sha256".into(), payload_hash.clone());
@@ -92,9 +86,10 @@ pub fn sign_aws_v4(
     SigV4Headers { payload_hash, canonical_headers, signed_headers, authorization }
 }
 
-/// Computes AWS Signature Version 4 headers specifically for Amazon S3 (`service = "s3"`).
+/// General AWS Signature Version 4 request signer supporting any AWS service (`s3`, `glue`,
+/// `s3tables`, `execute-api`, `es`, `aoss`, etc.) and optional STS `session_token`.
 #[allow(clippy::too_many_arguments)]
-pub fn sign_s3_v4(
+pub fn sign_aws_v4(
     method: &str,
     encoded_uri_path: &str,
     canonical_query: &str,
@@ -104,24 +99,43 @@ pub fn sign_s3_v4(
     amz_date: &str,
     date_stamp: &str,
     region: &str,
+    service: &str,
     access_key: &str,
     secret_key: &str,
     session_token: Option<&str>,
 ) -> SigV4Headers {
+    sign_aws_v4_with_payload_hash(
+        method, encoded_uri_path, canonical_query, host_header, extra_headers,
+        hex_lower(&sha256_digest(body)), amz_date, date_stamp, region, service,
+        access_key, secret_key, session_token,
+    )
+}
+
+/// Computes AWS Signature Version 4 headers specifically for Amazon S3 (`service = "s3"`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_v4(
+    method: &str, encoded_uri_path: &str, canonical_query: &str, host_header: &str,
+    extra_headers: &[(&str, &str)], body: &[u8], amz_date: &str, date_stamp: &str,
+    region: &str, access_key: &str, secret_key: &str, session_token: Option<&str>,
+) -> SigV4Headers {
     sign_aws_v4(
-        method,
-        encoded_uri_path,
-        canonical_query,
-        host_header,
-        extra_headers,
-        body,
-        amz_date,
-        date_stamp,
-        region,
-        "s3",
-        access_key,
-        secret_key,
-        session_token,
+        method, encoded_uri_path, canonical_query, host_header, extra_headers, body,
+        amz_date, date_stamp, region, "s3", access_key, secret_key, session_token,
+    )
+}
+
+/// Computes AWS S3 SigV4 headers with `x-amz-content-sha256: UNSIGNED-PAYLOAD` (TLS-only).
+/// Strictly skips full-buffer SHA-256 over large Parquet uploads on authenticated `https://` links.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_s3_v4_unsigned_payload(
+    method: &str, encoded_uri_path: &str, canonical_query: &str, host_header: &str,
+    extra_headers: &[(&str, &str)], amz_date: &str, date_stamp: &str,
+    region: &str, access_key: &str, secret_key: &str, session_token: Option<&str>,
+) -> SigV4Headers {
+    sign_aws_v4_with_payload_hash(
+        method, encoded_uri_path, canonical_query, host_header, extra_headers,
+        "UNSIGNED-PAYLOAD".into(), amz_date, date_stamp, region, "s3",
+        access_key, secret_key, session_token,
     )
 }
 
@@ -466,5 +480,43 @@ mod tests {
         assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00+\u{00e9}:00"), None);
         assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00+00:\u{00e9}"), None);
         assert_eq!(parse_iso8601_ms("2026-01-01T00:00:00-\u{00e9}a:b"), None);
+    }
+
+    #[test]
+    fn sigv4_unsigned_payload_signs_literal_unsigned_payload_header_and_canonical_hash() {
+        let u = sign_s3_v4_unsigned_payload(
+            "PUT",
+            "/bucket/data/part.parquet",
+            "",
+            "bucket.s3.us-east-1.amazonaws.com",
+            &[],
+            "20261225T060000Z",
+            "20261225",
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "SECRETKEY123",
+            None,
+        );
+        assert_eq!(u.payload_hash, "UNSIGNED-PAYLOAD");
+        assert!(u.canonical_headers.contains("x-amz-content-sha256:UNSIGNED-PAYLOAD\n"));
+        assert_eq!(u.signed_headers, "host;x-amz-content-sha256;x-amz-date");
+        assert!(u.authorization.starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261225/us-east-1/s3/aws4_request"));
+
+        let h = sign_s3_v4(
+            "PUT",
+            "/bucket/data/part.parquet",
+            "",
+            "bucket.s3.us-east-1.amazonaws.com",
+            &[],
+            b"parquet-bytes",
+            "20261225T060000Z",
+            "20261225",
+            "us-east-1",
+            "AKIAEXAMPLE",
+            "SECRETKEY123",
+            None,
+        );
+        assert_ne!(u.payload_hash, h.payload_hash);
+        assert_ne!(u.authorization, h.authorization);
     }
 }

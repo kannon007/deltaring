@@ -10,7 +10,6 @@ use arrow_array::{RecordBatch, UInt32Array};
 use arrow_schema::SchemaRef;
 use arrow_select::take::take_record_batch;
 use deltaring_connector::ConnectorError;
-use deltaring_core::deterministic_hash64;
 use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
 
 use crate::error::LakehouseError;
@@ -20,6 +19,7 @@ use crate::lakehouse::iceberg_partition::{
     group_partition_indices, IcebergPartitionField, PartitionValue,
 };
 use crate::lakehouse::iceberg_stats::extract_iceberg_file_stats;
+use crate::lakehouse::iceberg_stats_fast::fast_content_hash64;
 use crate::lakehouse::iceberg_stream_writer::{IcebergStreamWriter, IcebergStreamWriterConfig};
 use crate::lakehouse::storage::SyncObjectBackend;
 
@@ -57,7 +57,7 @@ fn encode_and_put_partition(
     if cancel.load(Ordering::Acquire) {
         return Ok(None);
     }
-    let ch = deterministic_hash64(&pbytes);
+    let ch = fast_content_hash64(&pbytes);
     let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
     let rel = if dir.is_empty() {
         format!("data/{file_tag}_{pi:04}_{ch:016x}.parquet")

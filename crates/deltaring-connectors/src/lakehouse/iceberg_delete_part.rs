@@ -7,7 +7,6 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
 use deltaring_connector::IcebergPartitionFieldSpec;
-use deltaring_core::deterministic_hash64;
 use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
 
 use crate::error::LakehouseError;
@@ -20,6 +19,7 @@ use crate::lakehouse::iceberg_partition::{
     IcebergPartitionField, PartitionValue,
 };
 use crate::lakehouse::iceberg_stats::{extract_iceberg_file_stats, IcebergFileStats};
+use crate::lakehouse::iceberg_stats_fast::fast_content_hash64;
 
 pub(crate) struct ResolvedPartitionPlan {
     pub default_spec_id: i32,
@@ -92,7 +92,7 @@ pub(crate) fn encode_batches_by_partition(
         let rows: u64 = batches.iter().map(|b| b.num_rows() as u64).sum();
         let (bytes, pmeta) = export_batches_to_parquet_with_metadata(batches, float_encoding, true)?
             .ok_or_else(|| LakehouseError::InvalidInput("empty parquet".into()))?;
-        let content_hash = deterministic_hash64(&bytes);
+        let content_hash = fast_content_hash64(&bytes);
         let stats = extract_iceberg_file_stats(batches, field_ids, &pmeta)?;
         let rel = format!("data/{file_prefix}_{content_hash:016x}.parquet");
         return Ok(vec![EncodedFilePart {
@@ -114,7 +114,7 @@ pub(crate) fn encode_batches_by_partition(
         let slice = [sub];
         let (bytes, pmeta) = export_batches_to_parquet_with_metadata(&slice, float_encoding, true)?
             .ok_or_else(|| LakehouseError::InvalidInput("empty partitioned parquet".into()))?;
-        let content_hash = deterministic_hash64(&bytes);
+        let content_hash = fast_content_hash64(&bytes);
         let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
         let rel = if pdir.is_empty() {
             format!("data/{file_prefix}_{pi:04}_{content_hash:016x}.parquet")

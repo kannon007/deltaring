@@ -19,7 +19,7 @@ use crate::http_sync::{
 };
 use crate::lakehouse::s3_auth::{static_creds_from_parts, S3CredEndpoints, S3CredParams, S3CredProvider};
 pub use crate::lakehouse::s3_auth_parse::{S3SyncConfig, DEFAULT_S3_MAX_RESPONSE_BYTES};
-pub use crate::lakehouse::s3_sigv4::{sign_aws_v4, sign_s3_v4, SigV4Headers};
+pub use crate::lakehouse::s3_sigv4::{sign_aws_v4, sign_s3_v4, sign_s3_v4_unsigned_payload, SigV4Headers};
 use crate::lakehouse::s3_sigv4::{
     canonical_query_string, cas_header_pair, format_amz_date, is_expired_token_response,
     parse_list_objects_v2_xml, resolve_s3_addressing_style, resolve_s3_cas_header_mode,
@@ -153,6 +153,16 @@ impl S3SyncBackend {
         }
     }
 
+    fn should_use_unsigned_payload(&self, method: HttpMethod) -> bool {
+        if method != HttpMethod::Put || !self.endpoint_base.starts_with("https://") {
+            return false;
+        }
+        match self.cfg.transport_url_override.as_deref() {
+            Some(u) => u.trim().as_bytes().get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://")),
+            None => true,
+        }
+    }
+
     fn signed_request(
         &self,
         method: HttpMethod,
@@ -179,11 +189,19 @@ impl S3SyncBackend {
             if let Some(ref c) = resolved_creds {
                 let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
                 let (amz_date, date_stamp) = format_amz_date(now_secs);
-                let sig = sign_s3_v4(
-                    method.as_str(), encoded_uri_path, &canonical_query, &self.host_header,
-                    extra_headers, body, &amz_date, &date_stamp, &self.cfg.region,
-                    &c.access_key, &c.secret_key, c.session_token.as_deref(),
-                );
+                let sig = if self.should_use_unsigned_payload(method) {
+                    sign_s3_v4_unsigned_payload(
+                        method.as_str(), encoded_uri_path, &canonical_query, &self.host_header,
+                        extra_headers, &amz_date, &date_stamp, &self.cfg.region,
+                        &c.access_key, &c.secret_key, c.session_token.as_deref(),
+                    )
+                } else {
+                    sign_s3_v4(
+                        method.as_str(), encoded_uri_path, &canonical_query, &self.host_header,
+                        extra_headers, body, &amz_date, &date_stamp, &self.cfg.region,
+                        &c.access_key, &c.secret_key, c.session_token.as_deref(),
+                    )
+                };
                 req_headers.push(("x-amz-content-sha256".into(), sig.payload_hash));
                 req_headers.push(("x-amz-date".into(), amz_date));
                 if let Some(ref tok) = c.session_token { req_headers.push(("x-amz-security-token".into(), tok.clone())); }
@@ -424,5 +442,165 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         let _ = std::net::TcpStream::connect(url.strip_prefix("http://").unwrap());
         let _ = jh.join();
+    }
+
+    #[test]
+    fn s3_put_uses_unsigned_payload_only_on_https_and_full_sha256_on_plaintext_http() {
+        use std::sync::Mutex;
+        use deltaring_connector::{ring_crypto_provider, TlsConfigSpec, TlsModeSpec};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::ServerConfig;
+        use crate::auth_crypto::{hex_lower, sha256_digest};
+
+        let payload = b"parquet-tls-vs-http-integrity-payload";
+        let expected_sha = hex_lower(&sha256_digest(payload));
+
+        // 1. Plaintext http:// server captures exact headers for BOTH direct http:// AND https:// + http:// override
+        let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_seen: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let http_seen_s = Arc::clone(&http_seen);
+        let http_srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = http_listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut hdr_end = None;
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let clen: usize = hdr.lines().find_map(|l| {
+                    l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                }).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let sha_hdr = hdr.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("x-amz-content-sha256").then(|| v.trim().to_string())
+                }).unwrap_or_default();
+                let auth_hdr = hdr.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                }).unwrap_or_default();
+                http_seen_s.lock().unwrap().push((sha_hdr, auth_hdr));
+                s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+        });
+
+        let plain_s3 = S3SyncBackend::new(
+            S3SyncConfig::new(format!("http://{http_addr}"), "bkt")
+                .with_credentials("AK_TEST", "SK_TEST", "us-east-1"),
+        ).unwrap();
+        assert!(!plain_s3.should_use_unsigned_payload(HttpMethod::Put));
+        plain_s3.put("obj.parquet", payload).unwrap();
+
+        let override_http_s3 = S3SyncBackend::new(
+            S3SyncConfig::new("https://s3.us-east-1.amazonaws.com", "bkt")
+                .with_credentials("AK_TEST", "SK_TEST", "us-east-1")
+                .with_transport_url_override(format!("http://{http_addr}")),
+        ).unwrap();
+        assert!(!override_http_s3.should_use_unsigned_payload(HttpMethod::Put));
+        override_http_s3.put("obj.parquet", payload).unwrap();
+        http_srv.join().unwrap();
+
+        let plain_hdrs = http_seen.lock().unwrap();
+        assert_eq!(plain_hdrs[0].0, expected_sha, "plaintext http:// PUT must send full SHA-256");
+        assert_eq!(plain_hdrs[1].0, expected_sha, "https:// with http:// transport override must send full SHA-256");
+
+        // 2. Real TLS https:// server verifies PUT sends UNSIGNED-PAYLOAD and GET still uses empty SHA-256
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let tmp_ca = std::env::temp_dir().join(format!(
+            "deltaring_s3_tls_unsigned_{}_{}.pem",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::write(&tmp_ca, cert.cert.pem().as_bytes()).unwrap();
+        let srv_cfg = Arc::new(
+            ServerConfig::builder_with_provider(ring_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert.cert.der().to_vec())],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der())),
+                )
+                .unwrap(),
+        );
+        let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        type TlsCapturedReq = (String, String, String, String);
+        let tls_seen: Arc<Mutex<Vec<TlsCapturedReq>>> = Arc::new(Mutex::new(Vec::new()));
+        let tls_seen_s = Arc::clone(&tls_seen);
+        let tls_srv = thread::spawn(move || {
+            let (mut sock, _) = tls_listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut sock);
+            for _ in 0..2 {
+                let mut raw = Vec::new();
+                let mut byte = [0u8; 1];
+                while !raw.ends_with(b"\r\n\r\n") {
+                    if tls.read(&mut byte).unwrap_or(0) == 0 { break; }
+                    raw.push(byte[0]);
+                }
+                let hdr = String::from_utf8_lossy(&raw).into_owned();
+                let method = hdr.lines().next().and_then(|l| l.split_whitespace().next()).unwrap_or("").to_string();
+                let clen: usize = hdr.lines().find_map(|l| {
+                    l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
+                }).unwrap_or(0);
+                let mut body = vec![0u8; clen];
+                if clen > 0 { tls.read_exact(&mut body).unwrap(); }
+                let get_h = |name: &str| {
+                    hdr.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+                    }).unwrap_or_default()
+                };
+                tls_seen_s.lock().unwrap().push((method, get_h("x-amz-content-sha256"), get_h("x-amz-date"), get_h("authorization")));
+                tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok").unwrap();
+                tls.flush().unwrap();
+            }
+        });
+
+        let https_s3 = S3SyncBackend::new(
+            S3SyncConfig::new(format!("https://localhost:{tls_port}"), "bkt")
+                .with_credentials("AK_TLS", "SK_TLS", "us-east-1")
+                .with_tls(Some(TlsConfigSpec {
+                    mode: TlsModeSpec::VerifyFull,
+                    ca_cert_path: Some(tmp_ca.clone()),
+                    ..Default::default()
+                })),
+        ).unwrap();
+        assert!(https_s3.should_use_unsigned_payload(HttpMethod::Put));
+        assert!(!https_s3.should_use_unsigned_payload(HttpMethod::Get));
+        https_s3.put("obj.parquet", payload).unwrap();
+        assert_eq!(https_s3.get("obj.parquet").unwrap(), b"ok");
+        tls_srv.join().unwrap();
+        let _ = std::fs::remove_file(&tmp_ca);
+
+        let tls_hdrs = tls_seen.lock().unwrap();
+        assert_eq!(tls_hdrs[0].0, "PUT");
+        assert_eq!(tls_hdrs[0].1, "UNSIGNED-PAYLOAD", "https:// PUT must sign UNSIGNED-PAYLOAD");
+        let expected_sig = sign_s3_v4_unsigned_payload(
+            "PUT",
+            "/bkt/obj.parquet",
+            "",
+            &format!("localhost:{tls_port}"),
+            &[],
+            &tls_hdrs[0].2,
+            &tls_hdrs[0].2[..8],
+            "us-east-1",
+            "AK_TLS",
+            "SK_TLS",
+            None,
+        );
+        assert_eq!(tls_hdrs[0].3, expected_sig.authorization);
+        assert_eq!(tls_hdrs[1].0, "GET");
+        assert_eq!(tls_hdrs[1].1, hex_lower(&sha256_digest(b"")));
     }
 }

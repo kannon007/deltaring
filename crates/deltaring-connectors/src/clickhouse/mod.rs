@@ -7,22 +7,23 @@
 //! 24/25 server compatibility, and `insert_deduplication_token` idempotent replay.
 
 pub mod ddl;
+pub mod fast_snapshot;
 pub mod sink;
 mod sink_lower;
 pub mod source;
 pub mod stream_ingest;
+mod stream_read;
 
 use std::fmt;
-use std::io::Cursor;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_cast::{cast_with_options, CastOptions};
-use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema};
-use deltaring_connector::TlsConfigSpec;
+use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
+use ureq::Agent;
 
 use crate::error::LakehouseError;
 use crate::http_sync::{
@@ -37,6 +38,7 @@ pub use ddl::{
 pub use sink::ClickHouseSink;
 pub use source::ClickHouseSource;
 pub use stream_ingest::{ClickHouseStreamIngestConfig, ClickHouseStreamIngester};
+pub use stream_read::ClickHouseArrowStreamIter;
 
 /// Target ClickHouse `*MergeTree` engine strategy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,12 +105,13 @@ impl ClickHouseClientConfig {
 /// Pure Safe-Rust synchronous ClickHouse HTTP/1.1 client with multi-node failover & `ArrowStream`.
 #[derive(Clone)]
 pub struct ClickHouseHttpClient {
-    endpoints: Vec<String>,
-    active_idx: usize,
-    database: String,
-    user: String,
-    password: String,
-    http: SyncHttpClient,
+    pub(crate) endpoints: Vec<String>,
+    pub(crate) active_idx: usize,
+    pub(crate) database: String,
+    pub(crate) user: String,
+    pub(crate) password: String,
+    pub(crate) http: SyncHttpClient,
+    pub(crate) stream_agent: Agent,
 }
 
 impl fmt::Debug for ClickHouseHttpClient {
@@ -145,9 +148,16 @@ impl ClickHouseHttpClient {
             connect_timeout: cfg.connect_timeout, io_timeout: cfg.io_timeout, tls: cfg.tls.clone(),
             ..HttpClientConfig::default()
         })?;
+        let stream_agent = build_ureq_agent(
+            cfg.tls.as_ref(),
+            cfg.connect_timeout,
+            cfg.io_timeout,
+            None,
+        )
+        .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?;
         Ok(Self {
             endpoints, active_idx: 0, database: cfg.database, user: cfg.user,
-            password: cfg.password, http,
+            password: cfg.password, http, stream_agent,
         })
     }
 
@@ -290,25 +300,7 @@ impl ClickHouseHttpClient {
 
     /// Queries ClickHouse with `FORMAT ArrowStream`, normalizing `Utf8 -> Utf8View` & `Binary -> BinaryView`.
     pub fn query_arrow_stream(&mut self, sql: &str) -> Result<Vec<RecordBatch>, LakehouseError> {
-        let full = format!("{sql} FORMAT ArrowStream");
-        let bytes = self.post_with_failover(
-            &[("output_format_arrow_compression_method", "none")],
-            "text/plain; charset=utf-8",
-            full.as_bytes(),
-        )?;
-        if bytes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let reader = StreamReader::try_new(Cursor::new(bytes), None)
-            .map_err(|e| LakehouseError::Transport(format!("ArrowStream decode init: {e}")))?;
-        let mut out = Vec::new();
-        for rb in reader {
-            let batch = rb.map_err(|e| LakehouseError::Transport(format!("ArrowStream decode batch: {e}")))?;
-            if batch.num_rows() > 0 {
-                out.push(normalize_clickhouse_arrow_batch(&batch)?);
-            }
-        }
-        Ok(out)
+        self.query_arrow_stream_iter(sql)?.collect()
     }
 }
 
@@ -345,7 +337,17 @@ pub fn cast_batch_for_clickhouse_arrow(batch: &RecordBatch) -> Result<RecordBatc
 }
 
 /// Normalizes ClickHouse `ArrowStream` output (`Utf8`/`LargeUtf8` -> `Utf8View`, `Binary` -> `BinaryView`).
+/// Short-circuits with zero allocation when no column requires casting.
 pub fn normalize_clickhouse_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch, LakehouseError> {
+    let needs_cast = batch.schema().fields().iter().any(|f| {
+        matches!(
+            f.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+        )
+    });
+    if !needs_cast {
+        return Ok(batch.clone());
+    }
     let opts = CastOptions { safe: false, ..CastOptions::default() };
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
@@ -439,5 +441,25 @@ mod tests {
         assert_eq!(cast.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(0), "12:34:56.789");
         assert_eq!(cast.column(2).as_any().downcast_ref::<StringArray>().unwrap().value(0), "-01:01:01.000005");
         assert_eq!(cast.column(3).as_any().downcast_ref::<StringArray>().unwrap().value(0), "00:00:01.000000007");
+    }
+
+    #[test]
+    fn normalize_clickhouse_arrow_batch_short_circuits_without_alloc_when_no_cast_needed() {
+        use arrow_array::{Int64Array, StringViewArray};
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("label", DataType::Utf8View, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(StringViewArray::from(vec!["x", "y"])),
+            ],
+        )
+        .unwrap();
+        let norm = normalize_clickhouse_arrow_batch(&batch).unwrap();
+        assert!(Arc::ptr_eq(batch.column(0), norm.column(0)));
+        assert!(Arc::ptr_eq(batch.column(1), norm.column(1)));
     }
 }

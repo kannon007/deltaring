@@ -93,6 +93,9 @@ pub(crate) fn unify_arrow_fields(batches: &[RecordBatch]) -> Result<Vec<(String,
 
 pub(crate) fn align_batch_to_schema(batch: &RecordBatch, target: &SchemaRef) -> Result<RecordBatch, CoreError> {
     let (rows, src) = (batch.num_rows(), batch.schema());
+    if Arc::ptr_eq(&src, target) || src.as_ref() == target.as_ref() {
+        return Ok(batch.clone());
+    }
     let cols: Vec<ArrayRef> = target
         .fields()
         .iter()

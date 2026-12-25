@@ -10,7 +10,6 @@ use arrow_schema::SchemaRef;
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use deltaring_connector::{ConnectorError, JobSpec, SinkConfig, TableId};
-use deltaring_core::deterministic_hash64;
 use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncoding};
 
 use crate::error::LakehouseError;
@@ -22,6 +21,7 @@ use crate::lakehouse::iceberg_compact::{compact_iceberg_table, IcebergCompaction
 use crate::lakehouse::iceberg_model::{IcebergMetadataLogEntry, IcebergTableState};
 use crate::lakehouse::iceberg_partition::decode_partitioned_manifest_file;
 use crate::lakehouse::iceberg_stats::extract_iceberg_file_stats;
+use crate::lakehouse::iceberg_stats_fast::fast_content_hash64;
 use crate::lakehouse::storage::{LocalFsBackend, SyncObjectBackend};
 
 /// Sorts an Arrow [`RecordBatch`] by `sort_by` columns using locked `arrow_row::RowConverter` + `take_record_batch`.
@@ -91,7 +91,7 @@ pub(crate) fn flush_compacted_chunk(
     let (pbytes, pmeta) =
         export_batches_to_parquet_with_metadata(&slice, ParquetFloatEncoding::ByteStreamSplit, true)?
             .ok_or_else(|| LakehouseError::InvalidInput("empty compacted parquet".into()))?;
-    let ch = deterministic_hash64(&pbytes);
+    let ch = fast_content_hash64(&pbytes);
     let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
     let rel = if pdir.is_empty() {
         format!("data/compact_v{next_v}_{out_idx:04}_{ch:016x}.parquet")

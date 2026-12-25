@@ -1,11 +1,9 @@
 //! Native Pure Safe-Rust ClickHouse Cursor-Split Batch Source (`clickhouse::source`).
 //!
-//! Implements [`SourceMetadata`], [`SplitEnumerator`], and [`SplitReader`] using zero-`OFFSET`-cliff
-//! keyset cursor splits (`WHERE pk > last_pk ORDER BY pk LIMIT N FORMAT ArrowStream`), optional
-//! `FINAL` collapsing/dedup reads (compatible with C1 `reconcile` against Collapsing & Replacing
-//! MergeTree sinks!), and `read_rows_by_pks` fast point-lookups.
-
-use std::collections::VecDeque;
+//! Implements [`SourceMetadata`], [`SplitEnumerator`], and [`SplitReader`] using O(1) `MIN/MAX`
+//! numeric PK range planning (with automatic keyset boundary fallback for composite/non-numeric
+//! PKs) and true single-query streaming `FORMAT ArrowStream` reads with zero `LIMIT/OFFSET`
+//! amplification, optional `FINAL` collapsing/dedup reads, and `read_rows_by_pks` point-lookups.
 
 use arrow_array::{
     Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray,
@@ -17,26 +15,13 @@ use deltaring_connector::{
     SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
-use serde::{Deserialize, Serialize};
 
 use crate::clickhouse::ddl::{inspect_clickhouse_table, table_info_to_spec, ClickHouseTableInfo};
-use crate::clickhouse::ClickHouseHttpClient;
+use crate::clickhouse::fast_snapshot::{
+    step_planned_numeric_split, ChCursorState, ChSplitPayload, PlannedRangeCache, PlannedSplitStep,
+};
+use crate::clickhouse::{ClickHouseArrowStreamIter, ClickHouseHttpClient};
 use crate::error::LakehouseError;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChSplitPayload {
-    /// Keyset range bounds: `(low_excl_literals, high_incl_literals)` over `pk_columns`.
-    low_excl: Option<Vec<String>>,
-    high_incl: Option<Vec<String>>,
-    /// If true, single full-table scan (for keyless tables).
-    full_scan: bool,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct ChCursorState {
-    last_pk: Vec<String>,
-    exhausted: bool,
-}
 
 /// Pure Safe-Rust ClickHouse batch source compatible with `deltaring run` and C1 `reconcile`.
 pub struct ClickHouseSource {
@@ -47,18 +32,21 @@ pub struct ClickHouseSource {
     is_deleted_filter_col: Option<String>,
     batch_size: usize,
     cached_info: Option<ClickHouseTableInfo>,
+    planned_ranges: Option<PlannedRangeCache>,
 }
 
 impl ClickHouseSource {
     pub fn new(client: ClickHouseHttpClient, pipeline_id: u32) -> Self {
         Self {
             client, pipeline_id, use_final: false, hidden_cols: Vec::new(),
-            is_deleted_filter_col: None, batch_size: 4096, cached_info: None,
+            is_deleted_filter_col: None, batch_size: 65_536, cached_info: None,
+            planned_ranges: None,
         }
     }
 
     pub fn with_use_final(mut self, enabled: bool) -> Self { self.use_final = enabled; self }
     pub fn with_batch_size(mut self, bs: usize) -> Self { self.batch_size = bs.max(1); self }
+    pub fn batch_size(&self) -> usize { self.batch_size }
     pub fn with_hidden_internal_cols(mut self, cols: Vec<String>, is_deleted_col: Option<String>) -> Self {
         self.hidden_cols = cols;
         self.is_deleted_filter_col = is_deleted_col;
@@ -213,6 +201,23 @@ impl SplitEnumerator for ClickHouseSource {
             .map_err(|e| ConnectorError::InvalidInput(format!("ClickHouse PK column missing: {e}")))?;
 
         let from = self.select_from_clause(&spec.id, &info.engine);
+        let base_where = self.base_where_pred();
+        match step_planned_numeric_split(
+            &mut self.client,
+            &mut self.planned_ranges,
+            spec,
+            &from,
+            base_where.as_deref(),
+            &pks,
+            &pk_types,
+            prev_state.as_ref(),
+            target_rows,
+        )? {
+            PlannedSplitStep::Split(desc, next) => return Ok(Some((desc, next))),
+            PlannedSplitStep::Empty => return Ok(None),
+            PlannedSplitStep::Fallback => {}
+        }
+
         let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
         let pk_desc = pks.iter().map(|k| format!("`{}` DESC", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
         let mut preds = Vec::new();
@@ -304,10 +309,12 @@ impl SplitReader for ClickHouseSource {
             format!(" ORDER BY {pk_sel}")
         };
         let base_sql = format!("SELECT {cols_sql} FROM {from}{where_sql}{order_sql}");
-        Ok(Box::new(ChChunkedSplitIter {
-            client: &mut self.client, base_sql, pipeline_id: self.pipeline_id,
-            epoch_id: split.split_id.saturating_add(1), page_rows: self.batch_size.max(1),
-            paginate: !full_scan_no_pk, offset: 0, seq: 1, pending: VecDeque::new(), done: false,
+        let inner = self.client.query_arrow_stream_iter(&base_sql)?;
+        Ok(Box::new(ChStreamingSplitIter {
+            inner,
+            pipeline_id: self.pipeline_id,
+            epoch_id: split.split_id.saturating_add(1),
+            seq: 1,
         }))
     }
 
@@ -347,49 +354,32 @@ impl SplitReader for ClickHouseSource {
     }
 }
 
-struct ChChunkedSplitIter<'a> {
-    client: &'a mut ClickHouseHttpClient,
-    base_sql: String,
+struct ChStreamingSplitIter {
+    inner: ClickHouseArrowStreamIter,
     pipeline_id: u32,
     epoch_id: u64,
-    page_rows: usize,
-    paginate: bool,
-    offset: usize,
     seq: u32,
-    pending: VecDeque<RecordBatch>,
-    done: bool,
 }
 
-impl Iterator for ChChunkedSplitIter<'_> {
+impl Iterator for ChStreamingSplitIter {
     type Item = Result<DeltaBatch, ConnectorError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(rb) = self.pending.pop_front() {
-                let env = FrameEnvelope::new_data(self.pipeline_id, 1, 0, self.epoch_id, 0, self.seq, rb.num_rows() as u32);
+        match self.inner.next()? {
+            Ok(rb) => {
+                let env = FrameEnvelope::new_data(
+                    self.pipeline_id,
+                    1,
+                    0,
+                    self.epoch_id,
+                    0,
+                    self.seq,
+                    rb.num_rows() as u32,
+                );
                 self.seq = self.seq.saturating_add(1);
-                return Some(DeltaBatch::try_new(env, rb, None, None).map_err(Into::into));
+                Some(DeltaBatch::try_new(env, rb, None, None).map_err(Into::into))
             }
-            if self.done { return None; }
-            let query_sql = if self.paginate {
-                format!("{} LIMIT {} OFFSET {}", self.base_sql, self.page_rows, self.offset)
-            } else {
-                self.base_sql.clone()
-            };
-            match self.client.query_arrow_stream(&query_sql) {
-                Ok(batches) => {
-                    let fetched: usize = batches.iter().map(RecordBatch::num_rows).sum();
-                    if self.paginate {
-                        self.offset = self.offset.saturating_add(fetched);
-                        if fetched < self.page_rows { self.done = true; }
-                    } else {
-                        self.done = true;
-                    }
-                    if fetched == 0 { return None; }
-                    self.pending.extend(batches);
-                }
-                Err(e) => { self.done = true; return Some(Err(e.into())); }
-            }
+            Err(e) => Some(Err(e.into())),
         }
     }
 }
@@ -414,13 +404,14 @@ mod tests {
     }
 
     #[test]
-    fn source_escapes_backslash_in_db_and_paginates_large_splits() {
+    fn source_escapes_backslash_in_db_and_streams_split_without_limit_offset() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let h = thread::spawn(move || {
             let mut queries = Vec::new();
             let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-            for _ in 0..5 {
+            // 1: list_tables; 2-3: inspect_table; 4: ONE streaming ArrowStream read_split (2 IPC batches)
+            for _ in 0..4 {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut raw = Vec::new();
                 let mut hdr_end = None;
@@ -446,11 +437,12 @@ mod tests {
                 } else if q.contains("FROM system.columns") {
                     b"id\tInt64\t1\t1\n".to_vec()
                 } else {
-                    let vals = if q.contains("OFFSET 0") { vec![1i64, 2] } else { vec![3i64] };
-                    let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vals))]).unwrap();
+                    let rb1 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![1i64, 2]))]).unwrap();
+                    let rb2 = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(vec![3i64]))]).unwrap();
                     let mut ipc = Vec::new();
                     let mut w = StreamWriter::try_new(&mut ipc, schema.as_ref()).unwrap();
-                    w.write(&rb).unwrap();
+                    w.write(&rb1).unwrap();
+                    w.write(&rb2).unwrap();
                     w.finish().unwrap();
                     ipc
                 };
@@ -462,6 +454,7 @@ mod tests {
 
         let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], r"a\b'c")).unwrap();
         let mut src = ClickHouseSource::new(cli, 1).with_batch_size(2);
+        assert_eq!(src.batch_size(), 2);
         let tbls = src.list_tables(&NamespaceFilter::default()).unwrap();
         assert_eq!(tbls.len(), 1);
 
@@ -474,12 +467,105 @@ mod tests {
             split_id: 1,
             payload: serde_json::to_vec(&ChSplitPayload { low_excl: None, high_incl: Some(vec!["3".into()]), full_scan: false }).unwrap(),
         };
-        let rows: usize = src.read_split(&spec, &split).unwrap().map(|r| r.unwrap().payload.num_rows()).sum();
+        let batches: Vec<DeltaBatch> = src.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
+        assert_eq!(batches.len(), 2);
+        let rows: usize = batches.iter().map(|b| b.payload.num_rows()).sum();
         assert_eq!(rows, 3);
         let qs = h.join().unwrap();
         assert!(qs[0].contains(r"database = 'a\\b\'c'"), "must escape backslash & quote: {}", qs[0]);
-        assert!(qs[3].contains("LIMIT 2 OFFSET 0"));
-        assert!(qs[4].contains("LIMIT 2 OFFSET 2"));
+        assert!(qs[3].contains("WHERE `id` <= 3 ORDER BY `id` FORMAT ArrowStream"), "expected single streaming query: {}", qs[3]);
+        assert!(!qs[3].contains("LIMIT") && !qs[3].contains("OFFSET"), "must NOT emit LIMIT/OFFSET: {}", qs[3]);
+    }
+
+    #[test]
+    fn numeric_pk_uses_o1_min_max_range_planning_and_handles_empty_and_resume_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut queries = Vec::new();
+            // 1-2: inspect t1; 3: MIN/MAX/count -> 1..=100, count=100 (4 splits, 0 extra queries!)
+            // 4-5: inspect empty_t; 6: MIN/MAX/count -> 0, 0, 0 (0 splits!)
+            // 7-8: fresh source inspect t1; 9: keyset boundary fallback from mid-cursor; 10: more check
+            for _ in 0..10 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let clen: usize = hdr.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let q = String::from_utf8_lossy(&raw[end..end + clen]).into_owned();
+                queries.push(q.clone());
+                let body: Vec<u8> = if q.contains("FROM system.tables") {
+                    b"ReplacingMergeTree\tCREATE TABLE t\n".to_vec()
+                } else if q.contains("FROM system.columns") {
+                    b"id\tInt64\t1\t1\n".to_vec()
+                } else if q.contains("SELECT MIN(`id`), MAX(`id`), count()") && q.contains("empty_t") {
+                    b"0\t0\t0\n".to_vec()
+                } else if q.contains("SELECT MIN(`id`), MAX(`id`), count()") {
+                    b"1\t100\t100\n".to_vec()
+                } else if q.contains("ORDER BY `id` DESC LIMIT 1") {
+                    b"100\n".to_vec()
+                } else {
+                    Vec::new()
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+            queries
+        });
+
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], "db")).unwrap();
+        let mut src = ClickHouseSource::new(cli, 1)
+            .with_use_final(true)
+            .with_hidden_internal_cols(vec!["_v".into(), "_d".into()], Some("_d".into()));
+
+        let spec = TableSpec::new(TableId::new("db", "t1"), Arc::clone(&schema), vec!["id".into()]);
+        let mut cur = None;
+        let mut ranges = Vec::new();
+        while let Some((sp, nc)) = src.next_split(&spec, cur.as_ref(), 25).unwrap() {
+            let p: ChSplitPayload = serde_json::from_slice(&sp.payload).unwrap();
+            ranges.push((p.low_excl, p.high_incl));
+            cur = Some(nc);
+        }
+        assert_eq!(
+            ranges,
+            vec![
+                (None, Some(vec!["25".into()])),
+                (Some(vec!["25".into()]), Some(vec!["50".into()])),
+                (Some(vec!["50".into()]), Some(vec!["75".into()])),
+                (Some(vec!["75".into()]), None),
+            ]
+        );
+
+        let empty_spec = TableSpec::new(TableId::new("db", "empty_t"), Arc::clone(&schema), vec!["id".into()]);
+        assert!(src.next_split(&empty_spec, None, 25).unwrap().is_none());
+
+        // Fresh source resuming from mid-table cursor seamlessly falls back to keyset pagination.
+        let cli2 = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], "db")).unwrap();
+        let mut src2 = ClickHouseSource::new(cli2, 1);
+        let mid_cur = SplitCursor(
+            serde_json::to_vec(&ChCursorState { last_pk: vec!["50".into()], exhausted: false }).unwrap(),
+        );
+        let (sp_res, cur_res) = src2.next_split(&spec, Some(&mid_cur), 50).unwrap().unwrap();
+        let p_res: ChSplitPayload = serde_json::from_slice(&sp_res.payload).unwrap();
+        assert_eq!(p_res.low_excl, Some(vec!["50".into()]));
+        assert_eq!(p_res.high_incl, Some(vec!["100".into()]));
+        assert!(src2.next_split(&spec, Some(&cur_res), 50).unwrap().is_none());
+
+        let qs = h.join().unwrap();
+        assert_eq!(qs.iter().filter(|q| q.contains("SELECT MIN(`id`), MAX(`id`), count()")).count(), 2);
+        assert!(qs[2].contains("FINAL WHERE `_d` = 0"), "MIN/MAX planner must honor FINAL & base WHERE: {}", qs[2]);
     }
 
     #[test]

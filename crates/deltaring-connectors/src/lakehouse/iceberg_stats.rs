@@ -14,6 +14,10 @@ use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 
+use crate::lakehouse::iceberg_stats_fast::{
+    array_bin_view_minmax, array_bool_minmax, array_f32_minmax, array_f64_minmax,
+    array_ord_minmax, array_str_view_minmax,
+};
 use crate::lakehouse::LakehouseError;
 
 /// Per-data-file statistics embedded in Iceberg v2 `manifest_entry.data_file`.
@@ -126,6 +130,17 @@ pub fn normalize_schema_for_iceberg(schema: &Schema) -> Result<SchemaRef, Lakeho
 /// non-lossy casts (`safe: false`), rejecting unsupported types or overflows with `InvalidInput`.
 pub fn normalize_batch_for_iceberg(batch: &RecordBatch) -> Result<RecordBatch, LakehouseError> {
     let schema = batch.schema();
+    let mut needs_work = false;
+    for field in schema.fields() {
+        let target_dt = normalized_iceberg_datatype(field.data_type())?;
+        if &target_dt != field.data_type() || target_dt == DataType::Time64(TimeUnit::Microsecond) {
+            needs_work = true;
+            break;
+        }
+    }
+    if !needs_work {
+        return Ok(batch.clone());
+    }
     let cast_opts = CastOptions { safe: false, ..CastOptions::default() };
     let mut new_fields = Vec::with_capacity(schema.fields().len());
     let mut new_cols = Vec::with_capacity(batch.num_columns());
@@ -190,9 +205,10 @@ pub fn encode_iceberg_decimal_unscaled(val: i128) -> Vec<u8> {
 
 type ColumnBounds = (Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
 
-fn update_ord<T: Copy + Ord>(min_v: &mut Option<T>, max_v: &mut Option<T>, v: T) {
-    *min_v = Some(min_v.map_or(v, |cur| cur.min(v)));
-    *max_v = Some(max_v.map_or(v, |cur| cur.max(v)));
+fn merge_ord_pair<T: Copy + Ord>(acc: &mut Option<(T, T)>, next: Option<(T, T)>) {
+    if let Some((bl, bh)) = next {
+        *acc = Some(match *acc { Some((l, h)) => (l.min(bl), h.max(bh)), None => (bl, bh) });
+    }
 }
 
 fn extract_column_bounds(
@@ -202,83 +218,70 @@ fn extract_column_bounds(
 ) -> Result<ColumnBounds, LakehouseError> {
     match dt {
         DataType::Boolean => {
-            let (mut lo, mut hi) = (None::<bool>, None::<bool>);
+            let mut acc = None::<(bool, bool)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<BooleanArray>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) { update_ord(&mut lo, &mut hi, a.value(i)); }
-                }
+                merge_ord_pair(&mut acc, array_bool_minmax(a));
             }
-            Ok((None, lo.map(|v| vec![u8::from(v)]), hi.map(|v| vec![u8::from(v)])))
+            Ok((None, acc.map(|(l, _)| vec![u8::from(l)]), acc.map(|(_, h)| vec![u8::from(h)])))
         }
         DataType::Int32 => {
-            let (mut lo, mut hi) = (None::<i32>, None::<i32>);
+            let mut acc = None::<(i32, i32)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Int32Array>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) { update_ord(&mut lo, &mut hi, a.value(i)); }
-                }
+                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
             }
-            Ok((None, lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
+            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
         }
         DataType::Date32 => {
-            let (mut lo, mut hi) = (None::<i32>, None::<i32>);
+            let mut acc = None::<(i32, i32)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Date32Array>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) { update_ord(&mut lo, &mut hi, a.value(i)); }
-                }
+                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
             }
-            Ok((None, lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
+            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
         }
         DataType::Int64 => {
-            let (mut lo, mut hi) = (None::<i64>, None::<i64>);
+            let mut acc = None::<(i64, i64)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Int64Array>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) { update_ord(&mut lo, &mut hi, a.value(i)); }
-                }
+                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
             }
-            Ok((None, lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
+            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
         }
         DataType::Time64(TimeUnit::Microsecond) => {
-            let (mut lo, mut hi) = (None::<i64>, None::<i64>);
+            let mut acc = None::<(i64, i64)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) {
-                        let v = a.value(i);
-                        if !(0..ICEBERG_TIME_MAX_US_EXCL).contains(&v) {
-                            return Err(LakehouseError::InvalidInput(format!(
-                                "Time64(Microsecond) value {v} out of Iceberg v2 range [0, {ICEBERG_TIME_MAX_US_EXCL})"
-                            )));
-                        }
-                        update_ord(&mut lo, &mut hi, v);
+                if let Some((bl, bh)) = array_ord_minmax(a, a.values()) {
+                    if !(0..ICEBERG_TIME_MAX_US_EXCL).contains(&bl) || !(0..ICEBERG_TIME_MAX_US_EXCL).contains(&bh) {
+                        let bad = if bl < 0 { bl } else { bh };
+                        return Err(LakehouseError::InvalidInput(format!(
+                            "Time64(Microsecond) value {bad} out of Iceberg v2 range [0, {ICEBERG_TIME_MAX_US_EXCL})"
+                        )));
                     }
+                    merge_ord_pair(&mut acc, Some((bl, bh)));
                 }
             }
-            Ok((None, lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
+            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let (mut lo, mut hi) = (None::<i64>, None::<i64>);
+            let mut acc = None::<(i64, i64)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) { update_ord(&mut lo, &mut hi, a.value(i)); }
-                }
+                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
             }
-            Ok((None, lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
+            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
         }
         DataType::Float32 => {
             let (mut nans, mut lo, mut hi) = (0i64, None::<f32>, None::<f32>);
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Float32Array>().unwrap();
-                for i in 0..a.len() {
-                    if a.is_null(i) { continue; }
-                    let v = a.value(i);
-                    if v.is_nan() { nans += 1; continue; }
-                    lo = Some(lo.map_or(v, |c| if v.total_cmp(&c) == Ordering::Less { v } else { c }));
-                    hi = Some(hi.map_or(v, |c| if v.total_cmp(&c) == Ordering::Greater { v } else { c }));
+                let (bn, mm) = array_f32_minmax(a);
+                nans += bn;
+                if let Some((bl, bh)) = mm {
+                    lo = Some(lo.map_or(bl, |c| if bl.total_cmp(&c) == Ordering::Less { bl } else { c }));
+                    hi = Some(hi.map_or(bh, |c| if bh.total_cmp(&c) == Ordering::Greater { bh } else { c }));
                 }
             }
             Ok((Some(nans), lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
@@ -287,51 +290,44 @@ fn extract_column_bounds(
             let (mut nans, mut lo, mut hi) = (0i64, None::<f64>, None::<f64>);
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Float64Array>().unwrap();
-                for i in 0..a.len() {
-                    if a.is_null(i) { continue; }
-                    let v = a.value(i);
-                    if v.is_nan() { nans += 1; continue; }
-                    lo = Some(lo.map_or(v, |c| if v.total_cmp(&c) == Ordering::Less { v } else { c }));
-                    hi = Some(hi.map_or(v, |c| if v.total_cmp(&c) == Ordering::Greater { v } else { c }));
+                let (bn, mm) = array_f64_minmax(a);
+                nans += bn;
+                if let Some((bl, bh)) = mm {
+                    lo = Some(lo.map_or(bl, |c| if bl.total_cmp(&c) == Ordering::Less { bl } else { c }));
+                    hi = Some(hi.map_or(bh, |c| if bh.total_cmp(&c) == Ordering::Greater { bh } else { c }));
                 }
             }
             Ok((Some(nans), lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
         }
         DataType::Decimal128(_, _) => {
-            let (mut lo, mut hi) = (None::<i128>, None::<i128>);
+            let mut acc = None::<(i128, i128)>;
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<Decimal128Array>().unwrap();
-                for i in 0..a.len() {
-                    if !a.is_null(i) { update_ord(&mut lo, &mut hi, a.value(i)); }
-                }
+                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
             }
-            Ok((None, lo.map(encode_iceberg_decimal_unscaled), hi.map(encode_iceberg_decimal_unscaled)))
+            Ok((None, acc.map(|(l, _)| encode_iceberg_decimal_unscaled(l)), acc.map(|(_, h)| encode_iceberg_decimal_unscaled(h))))
         }
         DataType::Utf8View => {
-            let (mut lo, mut hi) = (None::<&str>, None::<&str>);
+            let (mut lo, mut hi) = (None::<&[u8]>, None::<&[u8]>);
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<StringViewArray>().unwrap();
-                for i in 0..a.len() {
-                    if a.is_null(i) { continue; }
-                    let s = a.value(i);
-                    lo = Some(lo.map_or(s, |c| if s < c { s } else { c }));
-                    hi = Some(hi.map_or(s, |c| if s > c { s } else { c }));
+                if let Some((bl, bh)) = array_str_view_minmax(a) {
+                    lo = Some(lo.map_or(bl, |c| if bl < c { bl } else { c }));
+                    hi = Some(hi.map_or(bh, |c| if bh > c { bh } else { c }));
                 }
             }
-            Ok((None, lo.map(|s| s.as_bytes().to_vec()), hi.map(|s| s.as_bytes().to_vec())))
+            Ok((None, lo.map(<[u8]>::to_vec), hi.map(<[u8]>::to_vec)))
         }
         DataType::BinaryView => {
             let (mut lo, mut hi) = (None::<&[u8]>, None::<&[u8]>);
             for b in batches {
                 let a = b.column(col_idx).as_any().downcast_ref::<BinaryViewArray>().unwrap();
-                for i in 0..a.len() {
-                    if a.is_null(i) { continue; }
-                    let s = a.value(i);
-                    lo = Some(lo.map_or(s, |c| if s < c { s } else { c }));
-                    hi = Some(hi.map_or(s, |c| if s > c { s } else { c }));
+                if let Some((bl, bh)) = array_bin_view_minmax(a) {
+                    lo = Some(lo.map_or(bl, |c| if bl < c { bl } else { c }));
+                    hi = Some(hi.map_or(bh, |c| if bh > c { bh } else { c }));
                 }
             }
-            Ok((None, lo.map(|s| s.to_vec()), hi.map(|s| s.to_vec())))
+            Ok((None, lo.map(<[u8]>::to_vec), hi.map(<[u8]>::to_vec)))
         }
         other => Err(LakehouseError::InvalidInput(format!(
             "cannot extract Iceberg v2 bounds for unsupported DataType: {other:?}"

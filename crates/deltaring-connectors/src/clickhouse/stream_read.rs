@@ -148,9 +148,9 @@ impl ClickHouseHttpClient {
         let use_comp_param = !self.arrow_compression_unsupported
             && self.cached_caps.is_none_or(|c| c.supports_arrow_compression_setting());
         let suffix = if use_comp_param {
-            "/?output_format_arrow_compression_method=none"
+            "/?output_format_arrow_compression_method=none&output_format_arrow_string_as_string=1"
         } else {
-            "/"
+            "/?output_format_arrow_string_as_string=1"
         };
         match self.query_arrow_stream_iter_with_suffix(&full, suffix) {
             Err(LakehouseError::Transport(ref msg))
@@ -159,7 +159,10 @@ impl ClickHouseHttpClient {
                     && (msg.contains("Unknown setting") || msg.contains("UNKNOWN_SETTING")) =>
             {
                 self.arrow_compression_unsupported = true;
-                self.query_arrow_stream_iter_with_suffix(&full, "/")
+                self.query_arrow_stream_iter_with_suffix(
+                    &full,
+                    "/?output_format_arrow_string_as_string=1",
+                )
             }
             other => other,
         }
@@ -397,5 +400,8 @@ mod tests {
         assert!(lines[0].contains("output_format_arrow_compression_method=none"), "got {}", lines[0]);
         assert!(!lines[1].contains("output_format_arrow_compression_method"), "got {}", lines[1]);
         assert!(!lines[2].contains("output_format_arrow_compression_method"), "got {}", lines[2]);
+        for line in &lines {
+            assert!(line.contains("output_format_arrow_string_as_string=1"), "got {line}");
+        }
     }
 }

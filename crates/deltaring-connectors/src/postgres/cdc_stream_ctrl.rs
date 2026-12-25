@@ -9,11 +9,17 @@ use std::time::{Duration, Instant};
 use deltaring_connector::{CdcEvent, ConnectorError, OpaqueCursor, TableSpec};
 
 use crate::pg_wal::cdc_stream::PgMultiplexedCdcStream;
-use crate::pg_wal::cdc_stream_batch::flush_pending_wal;
+use crate::pg_wal::cdc_stream_batch::{
+    dispatch_delete, dispatch_insert, dispatch_update, flush_pending_wal,
+};
 use crate::pg_wal::cdc_stream_dml::{pg_err, PgTrackedTable};
 use crate::pg_wal::cdc_stream_meta::{ensure_pg_meta_client, ensure_pg_slot, is_pg_disconnect_err};
 use crate::pg_wal::client::PgReplicationClient;
 use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
+use crate::pg_wal::pgoutput::{
+    decode_pgoutput_v2_scratch, with_resolved_fields, OldTupleKind, OldTupleRef, PgOutputDecoded,
+    TupleField,
+};
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::{staged_toast_op_bytes, StagedToastOp, DEFAULT_TOAST_CACHE_MAX_BYTES};
 use crate::pg_wal::wire::{encode_standby_status_update, StandbyStatusUpdate};
@@ -330,5 +336,61 @@ impl PgMultiplexedCdcStream {
         }
         self.queued.push_back(sc_ev);
         Ok(())
+    }
+
+    pub(super) fn dispatch_dml_insert(&mut self, rel_id: u32, eff_xid: Option<u64>, eff_sub: Option<u64>, tuple: &[TupleField<'_>], cur: OpaqueCursor) -> Result<(), ConnectorError> {
+        self.maybe_emit_pending_schema_for_rel(rel_id, eff_xid, eff_sub, cur.clone())?;
+        let before = self.queued.len();
+        dispatch_insert(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, tuple, cur)?;
+        self.flush_before_new_events(before)
+    }
+
+    pub(super) fn dispatch_dml_update(&mut self, rel_id: u32, eff_xid: Option<u64>, eff_sub: Option<u64>, old_tuple: Option<OldTupleRef<'_>>, new_tuple: &[TupleField<'_>], cur: OpaqueCursor) -> Result<(), ConnectorError> {
+        self.maybe_emit_pending_schema_for_rel(rel_id, eff_xid, eff_sub, cur.clone())?;
+        let before = self.queued.len();
+        dispatch_update(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, old_tuple, new_tuple, cur)?;
+        self.flush_before_new_events(before)
+    }
+
+    pub(super) fn dispatch_dml_delete(&mut self, rel_id: u32, eff_xid: Option<u64>, eff_sub: Option<u64>, old_tuple: OldTupleRef<'_>, cur: OpaqueCursor) -> Result<(), ConnectorError> {
+        self.maybe_emit_pending_schema_for_rel(rel_id, eff_xid, eff_sub, cur.clone())?;
+        let before = self.queued.len();
+        dispatch_delete(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, old_tuple, cur)?;
+        self.flush_before_new_events(before)
+    }
+
+    pub(super) fn handle_xlog_payload(&mut self, payload: &[u8], wal_start: u64, prev_max_lsn: u64) -> Result<(), ConnectorError> {
+        let mut scratch = std::mem::take(&mut self.pgout_scratch);
+        let dec = decode_pgoutput_v2_scratch(payload, self.in_stream_xid.is_some(), &mut scratch);
+        let res = match dec {
+            Err(e) => Err(pg_err(e)),
+            Ok((subxid, PgOutputDecoded::Other(msg))) => self.handle_pgoutput(subxid, msg, wal_start, prev_max_lsn),
+            Ok((subxid, PgOutputDecoded::Insert { rel_id })) => {
+                self.maybe_switch_stream_subxid(subxid)?;
+                let (x, s, cur) = (self.effective_xid(), self.effective_subxid(), OpaqueCursor::from_u64(wal_start));
+                with_resolved_fields(payload, &scratch.new_tuple, |t| self.dispatch_dml_insert(rel_id, x, s, t, cur))
+            }
+            Ok((subxid, PgOutputDecoded::Update { rel_id, old_kind })) => {
+                self.maybe_switch_stream_subxid(subxid)?;
+                let (x, s, cur) = (self.effective_xid(), self.effective_subxid(), OpaqueCursor::from_u64(wal_start));
+                match old_kind {
+                    None => with_resolved_fields(payload, &scratch.new_tuple, |nt| self.dispatch_dml_update(rel_id, x, s, None, nt, cur)),
+                    Some(ok) => with_resolved_fields(payload, &scratch.old_tuple, |ot| {
+                        let oref = match ok { OldTupleKind::Key => OldTupleRef::Key(ot), OldTupleKind::Full => OldTupleRef::Full(ot) };
+                        with_resolved_fields(payload, &scratch.new_tuple, |nt| self.dispatch_dml_update(rel_id, x, s, Some(oref), nt, cur))
+                    }),
+                }
+            }
+            Ok((subxid, PgOutputDecoded::Delete { rel_id, old_kind })) => {
+                self.maybe_switch_stream_subxid(subxid)?;
+                let (x, s, cur) = (self.effective_xid(), self.effective_subxid(), OpaqueCursor::from_u64(wal_start));
+                with_resolved_fields(payload, &scratch.old_tuple, |ot| {
+                    let oref = match old_kind { OldTupleKind::Key => OldTupleRef::Key(ot), OldTupleKind::Full => OldTupleRef::Full(ot) };
+                    self.dispatch_dml_delete(rel_id, x, s, oref, cur)
+                })
+            }
+        };
+        self.pgout_scratch = scratch;
+        res
     }
 }

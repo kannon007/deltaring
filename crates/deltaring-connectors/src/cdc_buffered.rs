@@ -1,14 +1,15 @@
 //! Dual-Thread Bounded-Queue Wrapper for Multiplexed CDC Streams (`BufferedCdcStream`).
 //!
 //! Decouples source WAL reading/decoding from downstream sink execution using pure `std::thread`
-//! + `std::sync::mpsc::sync_channel` (zero `tokio`, `#![forbid(unsafe_code)]`).
+//! and `std::sync::{Mutex, Condvar}` (zero `tokio`, `#![forbid(unsafe_code)]`), providing immediate
+//! sub-microsecond backpressure wakeup and deadlock-free `CtrlCmd` / `ack_cursor` handling.
 
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use deltaring_connector::{
     CdcEvent, ConnectorError, CursorFence, MultiplexedCdcStream, OpaqueCursor, TableSpec,
@@ -19,7 +20,6 @@ pub const DEFAULT_CDC_BUFFER_CAPACITY: usize = 64;
 /// Minimum bounded channel capacity to ensure meaningful read/write overlap.
 pub const MIN_CDC_BUFFER_CAPACITY: usize = 4;
 
-const BACKPRESSURE_POLL_INTERVAL: Duration = Duration::from_millis(2);
 const IDLE_CTRL_WAIT_INTERVAL: Duration = Duration::from_millis(1);
 
 enum CtrlCmd {
@@ -27,21 +27,69 @@ enum CtrlCmd {
     FenceCursor { reply: mpsc::SyncSender<Result<CursorFence, ConnectorError>> },
 }
 
+struct SharedState {
+    queue: VecDeque<Result<CdcEvent, ConnectorError>>,
+    ctrl: VecDeque<CtrlCmd>,
+    pending_ack: Option<OpaqueCursor>,
+    terminal_err: Option<ConnectorError>,
+    consumer_dropped: bool,
+    reader_exited: bool,
+    reader_waiting: bool,
+    consumer_waiting: bool,
+}
+
+struct SharedChannel {
+    capacity: usize,
+    mu: Mutex<SharedState>,
+    wake_consumer: Condvar,
+    wake_reader: Condvar,
+}
+
+impl SharedChannel {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            mu: Mutex::new(SharedState {
+                queue: VecDeque::with_capacity(capacity),
+                ctrl: VecDeque::new(),
+                pending_ack: None,
+                terminal_err: None,
+                consumer_dropped: false,
+                reader_exited: false,
+                reader_waiting: false,
+                consumer_waiting: false,
+            }),
+            wake_consumer: Condvar::new(),
+            wake_reader: Condvar::new(),
+        }
+    }
+
+    #[inline] fn notify_reader(&self, st: &mut SharedState) { if st.reader_waiting { st.reader_waiting = false; self.wake_reader.notify_one(); } }
+    #[inline] fn notify_consumer(&self, st: &mut SharedState) { if st.consumer_waiting { st.consumer_waiting = false; self.wake_consumer.notify_one(); } }
+}
+
+struct ReaderExitGuard { shared: Arc<SharedChannel> }
+
+impl Drop for ReaderExitGuard {
+    fn drop(&mut self) {
+        let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        st.reader_exited = true;
+        st.ctrl.clear();
+        self.shared.wake_consumer.notify_all();
+    }
+}
+
 /// Generic dual-thread bounded-queue wrapper for any [`MultiplexedCdcStream`].
 ///
 /// Lazily spawns the background reader thread on the first `next_event()` call, caps buffered
-/// events via `mpsc::sync_channel(capacity.max(4))`, coalesces `ack_cursor`, and handles
-/// synchronous control commands without deadlocking under backpressure.
+/// events to `capacity.max(4)`, coalesces `ack_cursor`, wakes the reader immediately on slot
+/// release, and handles synchronous control commands without deadlocking under backpressure.
 pub struct BufferedCdcStream<S: MultiplexedCdcStream + Send + 'static> {
     inner: Option<S>,
     capacity: usize,
     poll_timeout: Duration,
-    rx: Option<mpsc::Receiver<Result<CdcEvent, ConnectorError>>>,
-    ctrl_tx: Option<mpsc::Sender<CtrlCmd>>,
-    pending_ack: Arc<Mutex<Option<OpaqueCursor>>>,
-    terminal_err: Arc<Mutex<Option<ConnectorError>>>,
+    shared: Option<Arc<SharedChannel>>,
     delivered_terminal_err: bool,
-    stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -49,10 +97,12 @@ impl<S: MultiplexedCdcStream + Send + 'static> BufferedCdcStream<S> {
     /// Wraps `inner` with a bounded prefetch queue of size `capacity.max(4)`.
     pub fn new(inner: S, capacity: usize, poll_timeout: Duration) -> Self {
         Self {
-            inner: Some(inner), capacity: capacity.max(MIN_CDC_BUFFER_CAPACITY), poll_timeout,
-            rx: None, ctrl_tx: None, pending_ack: Arc::new(Mutex::new(None)),
-            terminal_err: Arc::new(Mutex::new(None)), delivered_terminal_err: false,
-            stop: Arc::new(AtomicBool::new(false)), handle: None,
+            inner: Some(inner),
+            capacity: capacity.max(MIN_CDC_BUFFER_CAPACITY),
+            poll_timeout,
+            shared: None,
+            delivered_terminal_err: false,
+            handle: None,
         }
     }
 
@@ -64,29 +114,23 @@ impl<S: MultiplexedCdcStream + Send + 'static> BufferedCdcStream<S> {
         let inner = self.inner.take().ok_or_else(|| {
             ConnectorError::Transport("buffered cdc stream already closed or failed to start".into())
         })?;
-        let (tx, rx) = mpsc::sync_channel::<Result<CdcEvent, ConnectorError>>(self.capacity);
-        let (ctrl_tx, ctrl_rx) = mpsc::channel::<CtrlCmd>();
-        let (pending_ack, terminal_err, stop) = (
-            Arc::clone(&self.pending_ack),
-            Arc::clone(&self.terminal_err),
-            Arc::clone(&self.stop),
-        );
+        let shared = Arc::new(SharedChannel::new(self.capacity));
+        let worker_shared = Arc::clone(&shared);
         let handle = thread::Builder::new()
             .name("dr-cdc-reader".into())
-            .spawn(move || reader_loop(inner, tx, ctrl_rx, pending_ack, terminal_err, stop))
+            .spawn(move || reader_loop(inner, worker_shared))
             .map_err(|e| ConnectorError::Transport(format!("spawn dr-cdc-reader: {e}")))?;
-        self.rx = Some(rx);
-        self.ctrl_tx = Some(ctrl_tx);
+        self.shared = Some(shared);
         self.handle = Some(handle);
         Ok(())
     }
 
-    fn handle_disconnected(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
-        if let Some(err) = self.terminal_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    fn handle_reader_exited(&mut self, terminal: Option<ConnectorError>) -> Result<Option<CdcEvent>, ConnectorError> {
+        if let Some(err) = terminal {
             self.delivered_terminal_err = true;
             return Err(err);
         }
-        if self.stop.load(Ordering::Acquire) || self.delivered_terminal_err {
+        if self.delivered_terminal_err {
             return Ok(None);
         }
         self.delivered_terminal_err = true;
@@ -95,16 +139,26 @@ impl<S: MultiplexedCdcStream + Send + 'static> BufferedCdcStream<S> {
                 return Err(ConnectorError::Transport("cdc reader thread panicked".into()));
             }
         }
-        if let Some(err) = self.terminal_err.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return Err(err);
+        if let Some(shared) = self.shared.as_ref() {
+            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(err) = st.terminal_err.take() {
+                return Err(err);
+            }
         }
         Err(ConnectorError::Transport("cdc reader thread exited unexpectedly".into()))
     }
 
     fn call_ctrl<T>(&self, op: &str, build: impl FnOnce(mpsc::SyncSender<Result<T, ConnectorError>>) -> CtrlCmd) -> Result<T, ConnectorError> {
-        let ctrl_tx = self.ctrl_tx.as_ref().ok_or_else(|| ConnectorError::Transport("cdc reader control channel unavailable".into()))?;
+        let shared = self.shared.as_ref().ok_or_else(|| ConnectorError::Transport("cdc reader control channel unavailable".into()))?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        ctrl_tx.send(build(reply_tx)).map_err(|_| ConnectorError::Transport("cdc reader thread exited".into()))?;
+        {
+            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.reader_exited {
+                return Err(ConnectorError::Transport("cdc reader thread exited".into()));
+            }
+            st.ctrl.push_back(build(reply_tx));
+            shared.notify_reader(&mut st);
+        }
         reply_rx.recv().map_err(|_| ConnectorError::Transport(format!("cdc reader dropped {op} reply")))?
     }
 }
@@ -116,33 +170,54 @@ impl<S: MultiplexedCdcStream + Send + 'static> MultiplexedCdcStream for Buffered
     }
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
-        if self.delivered_terminal_err && self.rx.is_some() && self.handle.is_none() {
+        if self.delivered_terminal_err && self.shared.is_some() && self.handle.is_none() {
             return Ok(None);
         }
         self.ensure_started()?;
-        let Some(rx) = self.rx.as_ref() else { return Ok(None); };
-        match rx.try_recv() {
-            Ok(Ok(ev)) => Ok(Some(ev)),
-            Ok(Err(e)) => {
-                self.delivered_terminal_err = true;
-                Err(e)
+        let Some(shared) = self.shared.clone() else { return Ok(None); };
+        let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut deadline: Option<Instant> = None;
+        loop {
+            if let Some(item) = st.queue.pop_front() {
+                shared.notify_reader(&mut st);
+                drop(st);
+                return match item {
+                    Ok(ev) => Ok(Some(ev)),
+                    Err(e) => {
+                        self.delivered_terminal_err = true;
+                        Err(e)
+                    }
+                };
             }
-            Err(mpsc::TryRecvError::Disconnected) => self.handle_disconnected(),
-            Err(mpsc::TryRecvError::Empty) => match rx.recv_timeout(self.poll_timeout) {
-                Ok(Ok(ev)) => Ok(Some(ev)),
-                Ok(Err(e)) => {
-                    self.delivered_terminal_err = true;
-                    Err(e)
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-                Err(mpsc::RecvTimeoutError::Disconnected) => self.handle_disconnected(),
-            },
+            if st.reader_exited {
+                let err = st.terminal_err.take();
+                drop(st);
+                return self.handle_reader_exited(err);
+            }
+            let dl = *deadline.get_or_insert_with(|| Instant::now() + self.poll_timeout);
+            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
+                return Ok(None);
+            };
+            if rem.is_zero() {
+                return Ok(None);
+            }
+            st.consumer_waiting = true;
+            let (guard, timeout_res) = shared.wake_consumer.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            st.consumer_waiting = false;
+            if timeout_res.timed_out() && st.queue.is_empty() && !st.reader_exited {
+                return Ok(None);
+            }
         }
     }
 
     fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
         if let Some(inner) = self.inner.as_mut() { return inner.ack_cursor(min_committed); }
-        *self.pending_ack.lock().unwrap_or_else(|e| e.into_inner()) = Some(min_committed.clone());
+        if let Some(shared) = self.shared.as_ref() {
+            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_ack = Some(min_committed.clone());
+            shared.notify_reader(&mut st);
+        }
         Ok(())
     }
 
@@ -154,71 +229,21 @@ impl<S: MultiplexedCdcStream + Send + 'static> MultiplexedCdcStream for Buffered
 
 impl<S: MultiplexedCdcStream + Send + 'static> Drop for BufferedCdcStream<S> {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        drop(self.rx.take());
-        drop(self.ctrl_tx.take());
+        if let Some(shared) = self.shared.take() {
+            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.consumer_dropped = true;
+            st.queue.clear();
+            st.reader_waiting = false;
+            shared.wake_reader.notify_all();
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
-fn record_terminal_err(slot: &Arc<Mutex<Option<ConnectorError>>>, err: ConnectorError) {
-    let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
-        *g = Some(err);
-    }
-}
-
-fn reader_loop<S: MultiplexedCdcStream>(
-    mut inner: S,
-    tx: mpsc::SyncSender<Result<CdcEvent, ConnectorError>>,
-    ctrl_rx: mpsc::Receiver<CtrlCmd>,
-    pending_ack: Arc<Mutex<Option<OpaqueCursor>>>,
-    terminal_err: Arc<Mutex<Option<ConnectorError>>>,
-    stop: Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::Acquire) {
-        if !flush_ack_and_ctrl(&mut inner, &tx, &ctrl_rx, &pending_ack, &terminal_err, &stop) {
-            break;
-        }
-        match inner.next_event() {
-            Ok(Some(ev)) => {
-                if !send_with_backpressure(&mut inner, &tx, &ctrl_rx, &pending_ack, &terminal_err, &stop, Ok(ev)) {
-                    break;
-                }
-            }
-            Ok(None) => {
-                if !flush_ack_and_ctrl(&mut inner, &tx, &ctrl_rx, &pending_ack, &terminal_err, &stop) {
-                    break;
-                }
-                match ctrl_rx.recv_timeout(IDLE_CTRL_WAIT_INTERVAL) {
-                    Ok(cmd) => handle_ctrl_cmd(&mut inner, cmd),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            Err(err) => {
-                let _ = send_with_backpressure(&mut inner, &tx, &ctrl_rx, &pending_ack, &terminal_err, &stop, Err(err));
-                break;
-            }
-        }
-    }
-    if let Err(err) = flush_pending_ack(&mut inner, &pending_ack) {
-        if !stop.load(Ordering::Acquire) {
-            record_terminal_err(&terminal_err, err);
-        }
-    }
-}
-
-fn flush_pending_ack<S: MultiplexedCdcStream>(
-    inner: &mut S,
-    pending_ack: &Arc<Mutex<Option<OpaqueCursor>>>,
-) -> Result<(), ConnectorError> {
-    if let Some(cur) = pending_ack.lock().unwrap_or_else(|e| e.into_inner()).take() {
-        inner.ack_cursor(&cur)?;
-    }
-    Ok(())
+fn record_terminal_err(st: &mut SharedState, err: ConnectorError) {
+    if st.terminal_err.is_none() { st.terminal_err = Some(err); }
 }
 
 fn handle_ctrl_cmd<S: MultiplexedCdcStream>(inner: &mut S, cmd: CtrlCmd) {
@@ -228,81 +253,139 @@ fn handle_ctrl_cmd<S: MultiplexedCdcStream>(inner: &mut S, cmd: CtrlCmd) {
     }
 }
 
-fn flush_ack_and_ctrl<S: MultiplexedCdcStream>(
-    inner: &mut S,
-    tx: &mpsc::SyncSender<Result<CdcEvent, ConnectorError>>,
-    ctrl_rx: &mpsc::Receiver<CtrlCmd>,
-    pending_ack: &Arc<Mutex<Option<OpaqueCursor>>>,
-    terminal_err: &Arc<Mutex<Option<ConnectorError>>>,
-    stop: &Arc<AtomicBool>,
-) -> bool {
-    if let Err(err) = flush_pending_ack(inner, pending_ack) {
-        if let Err(
-            mpsc::TrySendError::Full(Err(unsent)) | mpsc::TrySendError::Disconnected(Err(unsent)),
-        ) = tx.try_send(Err(err))
-        {
-            record_terminal_err(terminal_err, unsent);
+/// Drains pending `ack_cursor` and `CtrlCmd` while holding no lock during `inner` I/O.
+/// Returns `false` if the consumer dropped or `ack_cursor` returned a fatal error.
+fn flush_ack_and_ctrl<S: MultiplexedCdcStream>(inner: &mut S, shared: &SharedChannel) -> bool {
+    loop {
+        let (ack, cmd, dropped) = {
+            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            (st.pending_ack.take(), st.ctrl.pop_front(), st.consumer_dropped)
+        };
+        if dropped {
+            return false;
         }
-        return false;
-    }
-    while !stop.load(Ordering::Acquire) {
-        match ctrl_rx.try_recv() {
-            Ok(cmd) => handle_ctrl_cmd(inner, cmd),
-            Err(mpsc::TryRecvError::Empty) => return true,
-            Err(mpsc::TryRecvError::Disconnected) => return false,
-        }
-    }
-    false
-}
-
-fn send_with_backpressure<S: MultiplexedCdcStream>(
-    inner: &mut S,
-    tx: &mpsc::SyncSender<Result<CdcEvent, ConnectorError>>,
-    ctrl_rx: &mpsc::Receiver<CtrlCmd>,
-    pending_ack: &Arc<Mutex<Option<OpaqueCursor>>>,
-    terminal_err: &Arc<Mutex<Option<ConnectorError>>>,
-    stop: &Arc<AtomicBool>,
-    mut item: Result<CdcEvent, ConnectorError>,
-) -> bool {
-    while !stop.load(Ordering::Acquire) {
-        match tx.try_send(item) {
-            Ok(()) => return true,
-            Err(mpsc::TrySendError::Disconnected(unsent)) => {
-                if let Err(e) = unsent {
-                    record_terminal_err(terminal_err, e);
-                }
+        if let Some(cur) = ack {
+            if let Err(err) = inner.ack_cursor(&cur) {
+                let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                record_terminal_err(&mut st, err);
+                shared.notify_consumer(&mut st);
                 return false;
             }
-            Err(mpsc::TrySendError::Full(unsent)) => {
-                item = unsent;
-                if let Err(err) = flush_pending_ack(inner, pending_ack) {
-                    record_terminal_err(terminal_err, err);
-                    return false;
+        }
+        if let Some(cmd) = cmd {
+            handle_ctrl_cmd(inner, cmd);
+            continue;
+        }
+        return true;
+    }
+}
+
+fn reader_loop<S: MultiplexedCdcStream>(mut inner: S, shared: Arc<SharedChannel>) {
+    let _exit_guard = ReaderExitGuard { shared: Arc::clone(&shared) };
+    loop {
+        if !flush_ack_and_ctrl(&mut inner, &shared) {
+            break;
+        }
+        match inner.next_event() {
+            Ok(Some(ev)) => {
+                if !push_with_backpressure(&mut inner, &shared, Ok(ev)) {
+                    break;
                 }
-                match ctrl_rx.recv_timeout(BACKPRESSURE_POLL_INTERVAL) {
-                    Ok(cmd) => handle_ctrl_cmd(inner, cmd),
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        if let Err(e) = item {
-                            record_terminal_err(terminal_err, e);
-                        }
-                        return false;
+            }
+            Ok(None) => {
+                if !flush_ack_and_ctrl(&mut inner, &shared) {
+                    break;
+                }
+                let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                if st.consumer_dropped {
+                    break;
+                }
+                if st.ctrl.is_empty() && st.pending_ack.is_none() {
+                    st.reader_waiting = true;
+                    let (mut guard, _) = shared
+                        .wake_reader
+                        .wait_timeout(st, IDLE_CTRL_WAIT_INTERVAL)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard.reader_waiting = false;
+                }
+            }
+            Err(err) => {
+                let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.consumer_dropped {
+                    if st.queue.len() < shared.capacity {
+                        st.queue.push_back(Err(err));
+                    } else {
+                        record_terminal_err(&mut st, err);
                     }
+                    shared.notify_consumer(&mut st);
                 }
+                break;
             }
         }
     }
-    if let Err(e) = item {
-        record_terminal_err(terminal_err, e);
+    let last_ack = {
+        let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if st.consumer_dropped { None } else { st.pending_ack.take() }
+    };
+    if let Some(cur) = last_ack {
+        if let Err(err) = inner.ack_cursor(&cur) {
+            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.consumer_dropped {
+                record_terminal_err(&mut st, err);
+                shared.notify_consumer(&mut st);
+            }
+        }
     }
-    false
+}
+
+fn push_with_backpressure<S: MultiplexedCdcStream>(
+    inner: &mut S,
+    shared: &SharedChannel,
+    item: Result<CdcEvent, ConnectorError>,
+) -> bool {
+    let mut item = Some(item);
+    let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if st.consumer_dropped {
+            if let Some(Err(e)) = item.take() {
+                record_terminal_err(&mut st, e);
+            }
+            return false;
+        }
+        if let Some(cur) = st.pending_ack.take() {
+            drop(st);
+            if let Err(err) = inner.ack_cursor(&cur) {
+                let mut g = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                record_terminal_err(&mut g, err);
+                shared.notify_consumer(&mut g);
+                return false;
+            }
+            st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if let Some(cmd) = st.ctrl.pop_front() {
+            drop(st);
+            handle_ctrl_cmd(inner, cmd);
+            st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if st.queue.len() < shared.capacity {
+            st.queue.push_back(item.take().expect("pending item"));
+            shared.notify_consumer(&mut st);
+            return true;
+        }
+        // Channel full: sleep on Condvar and wake immediately when consumer pops, acks, sends CtrlCmd, or drops.
+        st.reader_waiting = true;
+        st = shared.wake_reader.wait(st).unwrap_or_else(|e| e.into_inner());
+        st.reader_waiting = false;
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
 
     use arrow_schema::{DataType, Field, Schema};
@@ -588,5 +671,24 @@ mod tests {
 
         let err = buf.next_event().unwrap_err();
         assert!(err.to_string().contains("panicked"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn backpressure_immediate_wakeup_has_no_polling_sleep_penalty() {
+        let (mock, _state) = MockCdcStream::with_commits(400, Duration::ZERO);
+        let mut buf = BufferedCdcStream::new(mock, 4, Duration::from_millis(50));
+
+        let start = Instant::now();
+        let mut seen = 0usize;
+        while seen < 400 {
+            if buf.next_event().unwrap().is_some() {
+                seen += 1;
+            }
+        }
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "immediate condvar wakeup should drain 400 backpressured events quickly, took {elapsed:?}"
+        );
     }
 }

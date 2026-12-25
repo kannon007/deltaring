@@ -9,6 +9,10 @@ pub use crate::pg_wal::pg_types::{
     pg_col_to_arrow_field, pg_col_to_arrow_type, pg_oid_to_arrow_type, PG_OID_META_KEY,
 };
 pub use crate::pg_wal::pgoutput_encode::{encode_pgoutput, encode_pgoutput_v2};
+pub(crate) use crate::pg_wal::pgoutput_scratch::{
+    decode_pgoutput_v2_scratch, with_resolved_fields, OldTupleKind, PgOutputDecoded,
+    PgOutputScratch,
+};
 use crate::pg_wal::wire::PgWalError;
 
 /// Prefix recognized in `LogicalDecodingMessage` (`'M'`) frames for DBLog watermarks.
@@ -45,7 +49,7 @@ impl PgRelation {
 }
 
 /// Single column value inside a `pgoutput` TupleData payload.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum TupleField<'a> {
     Null,
     UnchangedToast,
@@ -58,6 +62,23 @@ pub enum TupleField<'a> {
 pub enum OldTuple<'a> {
     Key(Vec<TupleField<'a>>),
     Full(Vec<TupleField<'a>>),
+}
+
+/// Borrowed view of [`OldTuple`] enabling zero-allocation scratch-buffer decoding.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OldTupleRef<'a> {
+    Key(&'a [TupleField<'a>]),
+    Full(&'a [TupleField<'a>]),
+}
+
+impl<'a> OldTuple<'a> {
+    #[inline]
+    pub(crate) fn as_ref(&self) -> OldTupleRef<'_> {
+        match self {
+            Self::Key(v) => OldTupleRef::Key(v.as_slice()),
+            Self::Full(v) => OldTupleRef::Full(v.as_slice()),
+        }
+    }
 }
 
 /// Decoded `pgoutput` v1 logical replication message.

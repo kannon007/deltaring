@@ -4,8 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch};
-use arrow_row::{RowConverter, SortField};
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_connector::{CdcEvent, ConnectorError, OpaqueCursor, RowKind, TableSpec};
 use deltaring_core::deterministic_hash64;
@@ -19,10 +18,11 @@ use crate::pg_wal::cdc_stream_meta::{
 use crate::pg_wal::client::PgReplicationClientConfig;
 use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
 use crate::pg_wal::pg_types::PG_OID_META_KEY;
-use crate::pg_wal::pgoutput::{OldTuple, PgRelation, TupleField};
+use crate::pg_wal::pgoutput::{OldTupleRef, PgRelation, TupleField};
+use crate::pg_wal::pk_codec::PgPkCodec;
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::{
-    remap_staged_toast_tagged, staged_toast_op_bytes, BoundedToastCache, CachedCol, CachedRow,
+    remap_staged_toast_tagged, staged_toast_op_bytes, BoundedToastCache, CachedRow, FastHashMap,
     StagedToastOp, DEFAULT_TOAST_CACHE_MAX_BYTES,
 };
 use crate::pg_wal::tuple_codec::{
@@ -43,23 +43,16 @@ pub(super) struct PgTrackedTable {
     pub(super) rel_id: Option<u32>,
     pub(super) active_rel: Option<PgRelation>,
     pub(super) toast_cache: BoundedToastCache,
-    pub(super) staged_toast: BTreeMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
+    pub(super) staged_toast: FastHashMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
     pub(super) staged_toast_bytes: usize,
-    pub(super) pk_row_conv: Option<(Vec<usize>, RowConverter)>,
+    pub(super) pk_row_conv: Option<(Vec<usize>, PgPkCodec)>,
+    pub(super) pk_scratch: Vec<u8>,
     pub(super) pending_schema_spec: Option<TableSpec>,
     pub(super) pending_schema_emitted: BTreeMap<u64, Option<u64>>,
 }
 
-pub(super) fn build_pk_row_conv(spec: &TableSpec) -> Option<(Vec<usize>, RowConverter)> {
-    if spec.pk_columns.is_empty() { return None; }
-    let mut idxs = Vec::with_capacity(spec.pk_columns.len());
-    let mut fields = Vec::with_capacity(spec.pk_columns.len());
-    for pk in &spec.pk_columns {
-        let idx = spec.schema.index_of(pk).ok()?;
-        idxs.push(idx);
-        fields.push(SortField::new(spec.schema.field(idx).data_type().clone()));
-    }
-    Some((idxs, RowConverter::new(fields).ok()?))
+pub(super) fn build_pk_row_conv(spec: &TableSpec) -> Option<(Vec<usize>, PgPkCodec)> {
+    PgPkCodec::from_spec(spec)
 }
 
 impl PgTrackedTable {
@@ -70,7 +63,8 @@ impl PgTrackedTable {
         Self {
             spec, dlq_schema, table_ord: ord, rel_id: None, active_rel: None,
             toast_cache: BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES),
-            staged_toast: BTreeMap::new(), staged_toast_bytes: 0, pk_row_conv,
+            staged_toast: FastHashMap::default(), staged_toast_bytes: 0, pk_row_conv,
+            pk_scratch: Vec::with_capacity(32),
             pending_schema_spec: None, pending_schema_emitted: BTreeMap::new(),
         }
     }
@@ -81,24 +75,18 @@ impl PgTrackedTable {
     }
 
     pub(super) fn encode_pk(&self, batch: &RecordBatch) -> Result<Option<Vec<u8>>, ConnectorError> {
-        if batch.num_rows() == 0 { return Ok(None); }
-        let Some((ref idxs, ref conv)) = self.pk_row_conv else { return Ok(None); };
-        let mut cols: Vec<ArrayRef> = Vec::with_capacity(idxs.len());
-        for &idx in idxs {
-            let Some(col) = batch.columns().get(idx) else { return Ok(None); };
-            if col.is_null(0) { return Ok(None); }
-            cols.push(Arc::clone(col));
-        }
-        let rows = conv.convert_columns(&cols).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        Ok(Some(rows.row(0).as_ref().to_vec()))
+        let Some((ref idxs, ref codec)) = self.pk_row_conv else { return Ok(None); };
+        let mut out = Vec::with_capacity(32);
+        Ok(codec.encode_batch_row0_into(idxs, batch, &mut out)?.then_some(out))
     }
 
-    pub(super) fn resolve_cached(&self, xid: Option<u64>, pk: &[u8]) -> Option<CachedRow> {
+    #[inline]
+    pub(super) fn resolve_cached_ref(&self, xid: Option<u64>, pk: &[u8]) -> Option<&CachedRow> {
         if let Some(x) = xid {
             if let Some(ops) = self.staged_toast.get(&x) {
                 for (_, op) in ops.iter().rev() {
                     match op {
-                        StagedToastOp::Upsert(k, row) if k.as_slice() == pk => return Some(row.clone()),
+                        StagedToastOp::Upsert(k, row) if k.as_slice() == pk => return Some(row),
                         StagedToastOp::Evict(k) if k.as_slice() == pk => return None,
                         StagedToastOp::ClearAll => return None,
                         _ => {}
@@ -106,7 +94,11 @@ impl PgTrackedTable {
                 }
             }
         }
-        self.toast_cache.get(pk).cloned()
+        self.toast_cache.get(pk)
+    }
+
+    pub(super) fn resolve_cached(&self, xid: Option<u64>, pk: &[u8]) -> Option<CachedRow> {
+        self.resolve_cached_ref(xid, pk).cloned()
     }
 
     pub(super) fn apply_commit(&mut self, xid: u64) {
@@ -296,7 +288,7 @@ pub(super) fn handle_update(
     tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>,
     rel_meta: &BTreeMap<u32, PgRelation>, pipeline_id: u32, last_ts: i64,
     current_xid: Option<u64>, current_subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>,
-    rel_id: u32, old_tuple: Option<&OldTuple<'_>>, new_tuple: &[TupleField<'_>], cur: OpaqueCursor,
+    rel_id: u32, old_tuple: Option<OldTupleRef<'_>>, new_tuple: &[TupleField<'_>], cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let Some(key) = rel_to_key.get(&rel_id).cloned() else { return Ok(()); };
     let entry = tables.get_mut(&key).expect("tracked");
@@ -306,15 +298,15 @@ pub(super) fn handle_update(
     let (tid, ord, schema) = (
         entry.spec.id.clone(), entry.table_ord, Arc::clone(&entry.spec.schema),
     );
-    type OldRowState = (Option<(RecordBatch, bool)>, Option<Vec<u8>>, Option<Vec<CachedCol>>);
+    type OldRowState = (Option<(RecordBatch, bool)>, Option<Vec<u8>>, Option<CachedRow>);
     let (old_dec, old_pk, fallback): OldRowState = match old_tuple {
-        Some(OldTuple::Full(fs)) => {
+        Some(OldTupleRef::Full(fs)) => {
             let afs = align_tuple(rel_meta, rel_id, &rel, fs);
             let d = decode_tuple_to_row(&schema, &rel, &afs, None).map_err(pg_err)?;
             let pk = if d.has_parse_error { None } else { entry.encode_pk(&d.batch)? };
             (Some((d.batch, d.has_parse_error)), pk, Some(d.raw_cols))
         }
-        Some(OldTuple::Key(ks)) => {
+        Some(OldTupleRef::Key(ks)) => {
             let aks = align_tuple(rel_meta, rel_id, &rel, ks);
             let d = decode_cached_cols_to_row(&schema, &overlay_key_tuple_on_cached(&aks, None)).map_err(pg_err)?;
             let pk = if d.has_parse_error { None } else { entry.encode_pk(&d.batch)? };
@@ -328,7 +320,7 @@ pub(super) fn handle_update(
             (None, pk, cached)
         }
     };
-    let new_d = decode_tuple_to_row(&schema, &rel, &aligned_new, fallback.as_deref()).map_err(pg_err)?;
+    let new_d = decode_tuple_to_row(&schema, &rel, &aligned_new, fallback.as_ref()).map_err(pg_err)?;
     let pair_err = old_dec.as_ref().is_some_and(|(_, e)| *e) || new_d.has_parse_error;
     let new_pk = if pair_err { None } else { entry.encode_pk(&new_d.batch)? };
     if let Some((old_batch, old_err)) = old_dec {
@@ -336,8 +328,8 @@ pub(super) fn handle_update(
         if pk_changed {
             let cb_del = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::Delete, false, None)?;
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_del });
-        } else if old_err || matches!(old_tuple, Some(OldTuple::Full(_))) {
-            let kind = if old_err && matches!(old_tuple, Some(OldTuple::Key(_))) { RowKind::Delete } else { RowKind::UpdateBefore };
+        } else if old_err || matches!(old_tuple, Some(OldTupleRef::Full(_))) {
+            let kind = if old_err && matches!(old_tuple, Some(OldTupleRef::Key(_))) { RowKind::Delete } else { RowKind::UpdateBefore };
             let cb_before = build_changelog(pipeline_id, ord, last_ts, old_batch, kind, pair_err, None)?;
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_before });
         }
@@ -362,17 +354,17 @@ pub(super) fn handle_delete(
     tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>,
     rel_meta: &BTreeMap<u32, PgRelation>, pipeline_id: u32, last_ts: i64,
     current_xid: Option<u64>, current_subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>,
-    rel_id: u32, old_tuple: &OldTuple<'_>, cur: OpaqueCursor,
+    rel_id: u32, old_tuple: OldTupleRef<'_>, cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let Some(key) = rel_to_key.get(&rel_id).cloned() else { return Ok(()); };
     let entry = tables.get_mut(&key).expect("tracked");
     let rel = entry.active_rel.as_ref().ok_or_else(|| ConnectorError::Protocol("unknown PG rel".into()))?.clone();
     let dec = match old_tuple {
-        OldTuple::Full(fs) => {
+        OldTupleRef::Full(fs) => {
             let afs = align_tuple(rel_meta, rel_id, &rel, fs);
             decode_tuple_to_row(&entry.spec.schema, &rel, &afs, None).map_err(pg_err)?
         }
-        OldTuple::Key(ks) => {
+        OldTupleRef::Key(ks) => {
             let aks = align_tuple(rel_meta, rel_id, &rel, ks);
             decode_cached_cols_to_row(&entry.spec.schema, &overlay_key_tuple_on_cached(&aks, None)).map_err(pg_err)?
         }

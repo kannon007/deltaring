@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -14,9 +15,9 @@ use crate::pg_wal::cdc_stream_ctrl::stage_toast;
 use crate::pg_wal::cdc_stream_dml::{handle_delete, handle_insert, handle_update, pg_err, PgTrackedTable};
 use crate::pg_wal::cdc_stream_meta::permute_tuple_to_parent;
 use crate::pg_wal::pg_types::PG_OID_META_KEY;
-use crate::pg_wal::pgoutput::{OldTuple, PgRelation, TupleField};
-use crate::pg_wal::toast_cache::{CachedCol, CachedRow, StagedToastOp};
-use crate::pg_wal::wal_columnar::{encode_pk_from_cells, ColumnarWalCols, WalCell};
+use crate::pg_wal::pgoutput::{OldTupleRef, PgRelation, TupleField};
+use crate::pg_wal::toast_cache::{CachedColRef, CachedRow, StagedToastOp};
+use crate::pg_wal::wal_columnar::{encode_pk_from_cells_into, ColumnarWalCols, WalCell};
 use crate::pg_wal::wire::pg_ts_us_to_unix_us;
 
 pub(super) const WAL_MICRO_BATCH_MAX_ROWS: usize = 4096;
@@ -105,10 +106,10 @@ fn tuple_may_trigger_toast_with_schema(fields: &[TupleField<'_>], schema: Option
 }
 
 #[inline]
-fn cached_may_trigger_toast(cols: &[CachedCol], schema: Option<&Schema>) -> bool {
-    slice_may_toast(cols.iter().map(|c| match c {
-        CachedCol::Text(b) | CachedCol::Binary(b) => Some(b.len()),
-        CachedCol::Null | CachedCol::Unknown => None,
+fn cached_may_trigger_toast(row: &CachedRow, schema: Option<&Schema>) -> bool {
+    slice_may_toast((0..row.len()).map(|i| match row.get(i) {
+        Some(CachedColRef::Text(b) | CachedColRef::Binary(b)) => Some(b.len()),
+        _ => None,
     }), schema)
 }
 
@@ -118,42 +119,30 @@ fn tuple_needs_toast_track(entry: &PgTrackedTable, fields: &[TupleField<'_>]) ->
         || tuple_may_trigger_toast_with_schema(fields, Some(entry.spec.schema.as_ref()))
 }
 
-fn materialize_cached_row(fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>) -> CachedRow {
-    fields.iter().enumerate().map(|(i, f)| match f {
-        TupleField::Null => CachedCol::Null,
-        TupleField::Text(b) => CachedCol::Text(b.to_vec()),
-        TupleField::Binary(b) => CachedCol::Binary(b.to_vec()),
-        TupleField::UnchangedToast => fallback.filter(|fb| fb.len() == fields.len()).and_then(|fb| fb.get(i)).cloned().unwrap_or(CachedCol::Unknown),
-    }).collect()
-}
-
-fn resolve_toast_fallback(
-    entry: &PgTrackedTable, xid: Option<u64>, fields: &[TupleField<'_>], fallback_old: Option<&[CachedCol]>,
-) -> Result<Option<Option<CachedRow>>, ConnectorError> {
+fn resolve_toast_fallback<'a>(
+    entry: &'a PgTrackedTable, pk_scratch: &mut Vec<u8>, xid: Option<u64>,
+    fields: &[TupleField<'_>], fallback_old: Option<&CachedRow>,
+) -> Option<Option<Cow<'a, CachedRow>>> {
     let ncols = entry.spec.schema.fields().len();
-    if fields.len() != ncols { return Ok(None); }
+    if fields.len() != ncols { return None; }
+    let fb_old = fallback_old.filter(|fb| fb.len() == ncols);
     let needs_cache = fields.iter().enumerate().any(|(i, f)| {
         matches!(f, TupleField::UnchangedToast)
-            && fallback_old.filter(|fb| fb.len() == ncols).and_then(|fb| fb.get(i)).is_none_or(|c| matches!(c, CachedCol::Unknown))
+            && fb_old.and_then(|fb| fb.get(i)).is_none_or(|c| matches!(c, CachedColRef::Unknown))
     });
-    if !needs_cache { return Ok(Some(None)); }
-    let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback_old.filter(|fb| fb.len() == ncols).and_then(|fb| fb.get(i))))? else {
-        return Ok(None);
-    };
-    let Some(mut cached) = entry.resolve_cached(xid, &pk).filter(|c| c.len() == ncols) else {
-        return Ok(None);
-    };
-    if let Some(fb) = fallback_old.filter(|f| f.len() == ncols) {
-        for (i, f) in fields.iter().enumerate() {
-            if matches!(f, TupleField::UnchangedToast) && !matches!(fb[i], CachedCol::Null | CachedCol::Unknown) {
-                cached[i] = fb[i].clone();
-            }
-        }
+    if !needs_cache { return Some(None); }
+    if !encode_pk_from_cells_into(entry, |i| WalCell::from_tuple(&fields[i], fb_old.and_then(|fb| fb.get(i))), pk_scratch) {
+        return None;
     }
-    if fields.iter().enumerate().any(|(i, f)| matches!(f, TupleField::UnchangedToast) && matches!(cached[i], CachedCol::Unknown)) {
-        return Ok(None);
+    let cached = entry.resolve_cached_ref(xid, pk_scratch).filter(|c| c.len() == ncols)?;
+    let eff: Cow<'a, CachedRow> = match fb_old {
+        Some(ov) => Cow::Owned(CachedRow::merge_toast_fallback(cached, ov, fields, entry.active_rel.as_ref())),
+        None => Cow::Borrowed(cached),
+    };
+    if fields.iter().enumerate().any(|(i, f)| matches!(f, TupleField::UnchangedToast) && matches!(eff.get(i), None | Some(CachedColRef::Unknown))) {
+        return None;
     }
-    Ok(Some(Some(cached)))
+    Some(Some(eff))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -176,16 +165,35 @@ fn prepare_pending<'a>(
 
 fn maybe_stage_tuple_upsert(
     entry: &mut PgTrackedTable, xid: Option<u64>, subxid: Option<u64>,
-    fields: &[TupleField<'_>], fallback: Option<&[CachedCol]>,
-) -> Result<(), ConnectorError> {
+    fields: &[TupleField<'_>], fallback: Option<&CachedRow>,
+) {
     if tuple_needs_toast_track(entry, fields)
         || fallback.is_some_and(|fb| cached_may_trigger_toast(fb, Some(entry.spec.schema.as_ref())))
     {
-        if let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&fields[i], fallback.and_then(|fb| fb.get(i))))? {
-            stage_toast(entry, xid, subxid, StagedToastOp::Upsert(pk, materialize_cached_row(fields, fallback)));
+        let mut scratch = std::mem::take(&mut entry.pk_scratch);
+        let ok = encode_pk_from_cells_into(entry, |i| WalCell::from_tuple(&fields[i], fallback.and_then(|fb| fb.get(i))), &mut scratch);
+        if ok {
+            let pk = scratch.clone();
+            let row = CachedRow::from_tuple_varlena(fields, entry.active_rel.as_ref(), fallback);
+            entry.pk_scratch = scratch;
+            stage_toast(entry, xid, subxid, StagedToastOp::Upsert(pk, row));
+        } else {
+            entry.pk_scratch = scratch;
         }
     }
-    Ok(())
+}
+
+fn maybe_stage_tuple_evict(
+    entry: &mut PgTrackedTable, xid: Option<u64>, subxid: Option<u64>,
+    fields: &[TupleField<'_>], fallback: Option<&CachedRow>,
+) {
+    if entry.toast_cache.used_bytes() == 0 && entry.staged_toast.is_empty() { return; }
+    let mut scratch = std::mem::take(&mut entry.pk_scratch);
+    let ok = encode_pk_from_cells_into(entry, |i| WalCell::from_tuple(&fields[i], fallback.and_then(|fb| fb.get(i))), &mut scratch);
+    let hit = ok && entry.resolve_cached_ref(xid, &scratch).is_some();
+    let pk = hit.then(|| scratch.clone());
+    entry.pk_scratch = scratch;
+    if let Some(pk) = pk { stage_toast(entry, xid, subxid, StagedToastOp::Evict(pk)); }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -203,9 +211,7 @@ pub(super) fn dispatch_insert(
             buf.weights.push(1);
             buf.kinds.push(RowKind::Insert as u8);
             if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
-            if !dirty {
-                maybe_stage_tuple_upsert(entry, xid, subxid, eff, None)?;
-            }
+            if !dirty { maybe_stage_tuple_upsert(entry, xid, subxid, eff, None); }
             return Ok(());
         }
     }
@@ -216,7 +222,7 @@ pub(super) fn dispatch_insert(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_update(
     pending: &mut Option<PendingWalBatch>, tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>, rel_meta: &BTreeMap<u32, PgRelation>,
-    pipeline_id: u32, last_ts: i64, xid: Option<u64>, subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>, rel_id: u32, old_tuple: Option<&OldTuple<'_>>, new_tuple: &[TupleField<'_>], cur: OpaqueCursor,
+    pipeline_id: u32, last_ts: i64, xid: Option<u64>, subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>, rel_id: u32, old_tuple: Option<OldTupleRef<'_>>, new_tuple: &[TupleField<'_>], cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let buffered = (|| -> Result<bool, ConnectorError> {
         let (Some(key), Some(entry)) = (rel_to_key.get(&rel_id), rel_to_key.get(&rel_id).and_then(|k| tables.get_mut(k))) else { return Ok(true); };
@@ -225,18 +231,19 @@ pub(super) fn dispatch_update(
         let perm_new = align_fast(rel_meta, rel_id, parent_rel, new_tuple);
         let eff_new = perm_new.as_deref().unwrap_or(new_tuple);
         if eff_new.len() != ncols { return Ok(false); }
-        match old_tuple {
-            Some(OldTuple::Full(old_fs)) => {
+        let mut scratch = std::mem::take(&mut entry.pk_scratch);
+        let res = match old_tuple {
+            Some(OldTupleRef::Full(old_fs)) => {
                 let perm_old = align_fast(rel_meta, rel_id, parent_rel, old_fs);
                 let eff_old = perm_old.as_deref().unwrap_or(old_fs);
-                let Some(old_fb) = resolve_toast_fallback(entry, xid, eff_old, None)? else { return Ok(false); };
-                let Some((ref pk_idxs, _)) = entry.pk_row_conv else { return Ok(false); };
+                let Some(old_fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff_old, None) else { entry.pk_scratch = scratch; return Ok(false); };
+                let Some((ref pk_idxs, _)) = entry.pk_row_conv else { entry.pk_scratch = scratch; return Ok(false); };
                 let old_has_toast = eff_old.iter().any(|f| matches!(f, TupleField::UnchangedToast));
                 let new_has_toast = eff_new.iter().any(|f| matches!(f, TupleField::UnchangedToast));
-                let old_mat = (new_has_toast || old_has_toast).then(|| materialize_cached_row(eff_old, old_fb.as_deref()));
+                let old_mat = (new_has_toast || old_has_toast).then(|| CachedRow::from_tuple_varlena(eff_old, Some(parent_rel), old_fb.as_deref()));
                 let new_fb_opt = if new_has_toast {
-                    let Some(fb) = resolve_toast_fallback(entry, xid, eff_new, old_mat.as_deref())? else { return Ok(false); };
-                    fb.or(old_mat.clone())
+                    let Some(fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff_new, old_mat.as_ref()) else { entry.pk_scratch = scratch; return Ok(false); };
+                    fb.or_else(|| old_mat.as_ref().map(Cow::Borrowed))
                 } else { None };
                 let cell_eq = |i: usize| -> Option<bool> {
                     let a = WalCell::from_tuple(&eff_old[i], old_fb.as_deref().and_then(|r| r.get(i)))?;
@@ -249,7 +256,7 @@ pub(super) fn dispatch_update(
                 };
                 let mut pk_changed = false;
                 for &i in pk_idxs {
-                    let Some(eq) = cell_eq(i) else { return Ok(false); };
+                    let Some(eq) = cell_eq(i) else { entry.pk_scratch = scratch; return Ok(false); };
                     if !eq { pk_changed = true; }
                 }
                 let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 2)?;
@@ -261,35 +268,30 @@ pub(super) fn dispatch_update(
                 buf.weights.push(-1); buf.kinds.push(bk as u8);
                 buf.weights.push(1); buf.kinds.push(RowKind::UpdateAfter as u8);
                 if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
+                let old_fb_owned = (pair_dirty || pk_changed).then(|| old_fb.map(Cow::into_owned)).flatten();
+                let new_fb_owned = (!pair_dirty).then(|| new_fb_opt.map(Cow::into_owned)).flatten();
+                entry.pk_scratch = scratch;
                 if (pair_dirty || pk_changed) && tuple_needs_toast_track(entry, eff_old) {
-                    if let Some(opk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&eff_old[i], old_fb.as_deref().and_then(|r| r.get(i))))? {
-                        stage_toast(entry, xid, subxid, StagedToastOp::Evict(opk));
-                    }
+                    maybe_stage_tuple_evict(entry, xid, subxid, eff_old, old_fb_owned.as_ref());
                 }
-                if !pair_dirty {
-                    maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb_opt.as_deref())?;
-                }
+                if !pair_dirty { maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb_owned.as_ref()); }
                 Ok(true)
             }
             None => {
-                let Some(new_fb) = resolve_toast_fallback(entry, xid, eff_new, None)? else { return Ok(false); };
+                let Some(new_fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff_new, None) else { entry.pk_scratch = scratch; return Ok(false); };
                 let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 1)?;
                 let new_dirty = buf.cols.push_tuple(eff_new, new_fb.as_deref()).map_err(pg_err)?;
                 buf.weights.push(1); buf.kinds.push(RowKind::UpdateAfter as u8);
                 if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
-                if new_dirty {
-                    if entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty() {
-                        if let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&eff_new[i], new_fb.as_deref().and_then(|r| r.get(i))))? {
-                            stage_toast(entry, xid, subxid, StagedToastOp::Evict(pk));
-                        }
-                    }
-                } else {
-                    maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, new_fb.as_deref())?;
-                }
+                let fb_owned = new_fb.map(Cow::into_owned);
+                entry.pk_scratch = scratch;
+                if new_dirty { maybe_stage_tuple_evict(entry, xid, subxid, eff_new, fb_owned.as_ref()); }
+                else { maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, fb_owned.as_ref()); }
                 Ok(true)
             }
-            Some(OldTuple::Key(_)) => Ok(false),
-        }
+            Some(OldTupleRef::Key(_)) => { entry.pk_scratch = scratch; Ok(false) }
+        };
+        res
     })()?;
     if buffered { return Ok(()); }
     flush_pending_wal(pending, pipeline_id, queued)?;
@@ -299,24 +301,24 @@ pub(super) fn dispatch_update(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dispatch_delete(
     pending: &mut Option<PendingWalBatch>, tables: &mut BTreeMap<(String, String), PgTrackedTable>, rel_to_key: &BTreeMap<u32, (String, String)>, rel_meta: &BTreeMap<u32, PgRelation>,
-    pipeline_id: u32, last_ts: i64, xid: Option<u64>, subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>, rel_id: u32, old_tuple: &OldTuple<'_>, cur: OpaqueCursor,
+    pipeline_id: u32, last_ts: i64, xid: Option<u64>, subxid: Option<u64>, queued: &mut VecDeque<CdcEvent>, rel_id: u32, old_tuple: OldTupleRef<'_>, cur: OpaqueCursor,
 ) -> Result<(), ConnectorError> {
     let (Some(key), Some(entry)) = (rel_to_key.get(&rel_id), rel_to_key.get(&rel_id).and_then(|k| tables.get_mut(k))) else { return Ok(()); };
-    if let (OldTuple::Full(old_fs), Some(parent_rel)) = (old_tuple, entry.active_rel.as_ref()) {
+    if let (OldTupleRef::Full(old_fs), Some(parent_rel)) = (old_tuple, entry.active_rel.as_ref()) {
         let perm = align_fast(rel_meta, rel_id, parent_rel, old_fs);
         let eff = perm.as_deref().unwrap_or(old_fs);
-        if let Some(fb) = resolve_toast_fallback(entry, xid, eff, None)? {
-            if entry.toast_cache.used_bytes() > 0 || !entry.staged_toast.is_empty() {
-                if let Some(pk) = encode_pk_from_cells(entry, |i| WalCell::from_tuple(&eff[i], fb.as_deref().and_then(|r| r.get(i))))? {
-                    stage_toast(entry, xid, subxid, StagedToastOp::Evict(pk));
-                }
-            }
+        let mut scratch = std::mem::take(&mut entry.pk_scratch);
+        if let Some(fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff, None) {
             let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1)?;
             let _ = buf.cols.push_tuple(eff, fb.as_deref()).map_err(pg_err)?;
             buf.weights.push(-1); buf.kinds.push(RowKind::Delete as u8);
             if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
+            let fb_owned = fb.map(Cow::into_owned);
+            entry.pk_scratch = scratch;
+            maybe_stage_tuple_evict(entry, xid, subxid, eff, fb_owned.as_ref());
             return Ok(());
         }
+        entry.pk_scratch = scratch;
     }
     flush_pending_wal(pending, pipeline_id, queued)?;
     handle_delete(tables, rel_to_key, rel_meta, pipeline_id, last_ts, xid, subxid, queued, rel_id, old_tuple, cur)
@@ -400,11 +402,14 @@ mod tests {
     use deltaring_connector::TableSpec;
     use deltaring_core::DeltaBatch;
     use crate::pg_wal::pg_types::pg_col_to_arrow_field;
-    use crate::pg_wal::pgoutput::PgColumn;
+    use crate::pg_wal::pgoutput::{OldTuple, PgColumn};
+    use crate::pg_wal::toast_cache::CachedCol;
     use crate::pg_wal::wire::PgWalError;
 
+    type TestCachedRow = Vec<CachedCol>;
+
     fn decode_cached_rows_columnar(
-        schema: &SchemaRef, rows: &[CachedRow], pipeline_id: u32, table_id: u32, watermark_ts: i64,
+        schema: &SchemaRef, rows: &[TestCachedRow], pipeline_id: u32, table_id: u32, watermark_ts: i64,
     ) -> Result<DeltaBatch, PgWalError> {
         let mut cols = ColumnarWalCols::from_dlq_schema(crate::pg_wal::wal_columnar::nullable_schema(schema), rows.len())?;
         for row in rows {
@@ -419,7 +424,7 @@ mod tests {
 
     impl CrossTxnMicroBatcher {
         #[allow(clippy::too_many_arguments)]
-        fn stage_row(&mut self, xid: u64, key: &(String, String), entry: &PgTrackedTable, ts_us: i64, cur: OpaqueCursor, row: CachedRow, weight: i32, kind: RowKind) {
+        fn stage_row(&mut self, xid: u64, key: &(String, String), entry: &PgTrackedTable, ts_us: i64, cur: OpaqueCursor, row: TestCachedRow, weight: i32, kind: RowKind) {
             let batches = self.inflight.entry(xid).or_default();
             if batches.last().is_none_or(|b| b.table_key != *key || !b.cols.same_dlq_schema(&entry.dlq_schema)) {
                 batches.push(PendingWalBatch::new(key, entry, Some(xid), None, ts_us, cur.clone()).unwrap());
@@ -479,7 +484,7 @@ mod tests {
         jb_bin.extend_from_slice(br#"{"k":1}"#);
         let num_bin = encode_pg_numeric(2, 0, 0x4000, 2, &[1234, 5000]); // -1234.50
 
-        let text_row: CachedRow = vec![
+        let text_row: TestCachedRow = vec![
             CachedCol::Text(b"t".to_vec()), CachedCol::Text(b"-42".to_vec()), CachedCol::Text(b"1024".to_vec()),
             CachedCol::Text(b"-9000000000".to_vec()), CachedCol::Text(b"3000000000".to_vec()),
             CachedCol::Text(b"1.5".to_vec()), CachedCol::Text(b"-0.0".to_vec()),
@@ -490,7 +495,7 @@ mod tests {
             CachedCol::Text(br#"{"k":1}"#.to_vec()), CachedCol::Text(b"-1234.50".to_vec()),
             CachedCol::Text(b"-1234.50".to_vec()),
         ];
-        let bin_row: CachedRow = vec![
+        let bin_row: TestCachedRow = vec![
             CachedCol::Binary(vec![1]), CachedCol::Binary((-42i16).to_be_bytes().to_vec()),
             CachedCol::Binary(1024i32.to_be_bytes().to_vec()), CachedCol::Binary((-9_000_000_000i64).to_be_bytes().to_vec()),
             CachedCol::Binary(3_000_000_000u32.to_be_bytes().to_vec()), CachedCol::Binary(1.5f32.to_be_bytes().to_vec()),
@@ -907,7 +912,7 @@ mod tests {
         ).unwrap();
         dispatch_delete(
             &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(10), None,
-            &mut queued, 77, &OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"a")]),
+            &mut queued, 77, OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"a")]).as_ref(),
             OpaqueCursor::from_u64(20),
         ).unwrap();
         flush_pending_wal(&mut pending, 1, &mut queued).unwrap();
@@ -958,9 +963,10 @@ mod tests {
         queued.clear();
 
         // 1) OldTuple::Full dirty update on id=1 -> marks BOTH rows dirty AND evicts stale TOAST (never upserts big_dirty!)
+        let old_full = OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"2026-01-01"), TupleField::Text(big_v1.as_bytes())]);
         dispatch_update(
             &mut pending, &mut tables, &rel_to_key, &rel_meta, 1, 0, Some(2), None, &mut queued, 88,
-            Some(&OldTuple::Full(vec![TupleField::Text(b"1"), TupleField::Text(b"2026-01-01"), TupleField::Text(big_v1.as_bytes())])),
+            Some(old_full.as_ref()),
             &[TupleField::Text(b"1"), TupleField::Text(b"infinity"), TupleField::Text(big_dirty.as_bytes())],
             OpaqueCursor::from_u64(2),
         ).unwrap();

@@ -13,7 +13,7 @@ use crate::pg_wal::pgoutput::{
     TupleField,
 };
 use crate::pg_wal::toast_cache::{
-    remap_staged_toast, BoundedToastCache, CachedRow, StagedToastOp, StagedToastOps,
+    remap_staged_toast, BoundedToastCache, CachedRow, FastHashMap, StagedToastOp, StagedToastOps,
     DEFAULT_TOAST_CACHE_MAX_BYTES,
 };
 use crate::pg_wal::tuple_codec::{
@@ -44,7 +44,7 @@ pub struct PgWalDbLogBridge {
     pub(super) received_lsn: u64,
     durable_flush_lsn: u64,
     pub(super) toast_cache: BoundedToastCache,
-    pub(super) staged_toast: BTreeMap<u64, StagedToastOps>,
+    pub(super) staged_toast: FastHashMap<u64, StagedToastOps>,
     pub(super) staged_dlq: BTreeMap<u64, Vec<RecordBatch>>,
     pub(super) staged_truncates: BTreeMap<u64, u64>,
     pub(super) truncate_count: u64,
@@ -57,7 +57,7 @@ impl PgWalDbLogBridge {
             dblog, target_table: None, target_rel_id: None, active_rel: None, current_xid: None,
             txn_prior_safe_lsn: None, last_server_ts_us: 0, received_lsn: lsn, durable_flush_lsn: lsn,
             toast_cache: BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES),
-            staged_toast: BTreeMap::new(), staged_dlq: BTreeMap::new(),
+            staged_toast: FastHashMap::default(), staged_dlq: BTreeMap::new(),
             staged_truncates: BTreeMap::new(), truncate_count: 0,
         }
     }
@@ -300,7 +300,7 @@ impl PgWalDbLogBridge {
                 } else {
                     (None, false, None, None)
                 };
-                let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_deref())?;
+                let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_ref())?;
                 if new_d.has_parse_error {
                     let (pb, pk_err) = match probe_batch {
                         Some(pb) => (pb, probe_pk_err),
@@ -326,7 +326,7 @@ impl PgWalDbLogBridge {
                 let old_pk = self.encode_single_pk(&key_d.batch)?;
                 if key_d.has_parse_error { self.stage_parse_dlq(xid, old_pk, key_d.batch)?; return Ok(Vec::new()); }
                 let cached = old_pk.as_deref().and_then(|pk| self.resolve_cached_row(xid, pk));
-                let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_deref())?;
+                let new_d = decode_tuple_to_row(&schema, &rel, new_tuple, cached.as_ref())?;
                 if new_d.has_parse_error {
                     let out = if !self.dblog.cursor().backfill_complete {
                         self.check_staged_budget(xid, 2)?;

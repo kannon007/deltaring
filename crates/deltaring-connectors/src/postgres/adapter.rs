@@ -82,6 +82,8 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
 
     pub fn with_fold_partitioned_tables(mut self, fold: bool) -> Self { self.fold_partitioned_tables = fold; self }
     pub fn with_expected_catalog(mut self, catalog: impl Into<String>) -> Self { self.expected_catalog = Some(catalog.into()); self }
+    pub fn with_use_string_view(mut self, use_sv: bool) -> Self { self.fast_snap_cfg.use_string_view = use_sv; self }
+    pub fn set_use_string_view(&mut self, use_sv: bool) { self.fast_snap_cfg.use_string_view = use_sv; }
     pub fn invalidate_cache(&mut self) { self.cache_by_ns.clear(); self.planned_pk_ranges.clear(); }
 
     #[inline]
@@ -515,6 +517,11 @@ mod tests {
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         {
             let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            assert!(adapter.fast_snap_cfg.use_string_view);
+            adapter = adapter.with_use_string_view(false);
+            assert!(!adapter.fast_snap_cfg.use_string_view);
+            adapter.set_use_string_view(true);
+            assert!(adapter.fast_snap_cfg.use_string_view);
             assert_eq!(adapter.fast_snap_cfg.target_range_bytes, 12 * 1024 * 1024);
             assert_eq!(adapter.fast_snap_cfg.batch_rows, 32_768);
             assert_eq!(adapter.fast_snap_cfg.max_ranges, 512);
@@ -624,6 +631,11 @@ mod tests {
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         {
             let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            assert!(adapter.fast_snap_cfg.use_string_view);
+            adapter = adapter.with_use_string_view(false);
+            assert!(!adapter.fast_snap_cfg.use_string_view);
+            adapter.set_use_string_view(true);
+            assert!(adapter.fast_snap_cfg.use_string_view);
             let tbl1 = DiscoveredPgTable {
                 rel_oid: 16384, namespace: "public".into(), name: "orders".into(),
                 relkind: b'r', replica_identity: b'd',
@@ -683,6 +695,11 @@ mod tests {
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         {
             let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            assert!(adapter.fast_snap_cfg.use_string_view);
+            adapter = adapter.with_use_string_view(false);
+            assert!(!adapter.fast_snap_cfg.use_string_view);
+            adapter.set_use_string_view(true);
+            assert!(adapter.fast_snap_cfg.use_string_view);
             let tbl = DiscoveredPgTable {
                 rel_oid: 16390, namespace: "public".into(), name: "logs".into(),
                 relkind: b'r', replica_identity: b'n',
@@ -807,6 +824,11 @@ mod tests {
         let mut client = PgQueryClient::connect(&cfg).unwrap();
         {
             let mut adapter = PgCatalogSplitAdapter::new(&mut client, 7, false);
+            assert!(adapter.fast_snap_cfg.use_string_view);
+            adapter = adapter.with_use_string_view(false);
+            assert!(!adapter.fast_snap_cfg.use_string_view);
+            adapter.set_use_string_view(true);
+            assert!(adapter.fast_snap_cfg.use_string_view);
             let tbl_single = DiscoveredPgTable {
                 rel_oid: 16400, namespace: "public".into(), name: "orders".into(),
                 relkind: b'r', replica_identity: b'd',

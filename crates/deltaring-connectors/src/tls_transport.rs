@@ -4,7 +4,7 @@
 //! `ring_crypto_provider()`, custom CA PEM (`rustls_pemfile`), OS + `webpki-roots` trust store,
 //! `VerifyCa` via `rustls-webpki` (full CA/chain/expiry check skipping hostname), `Require`/
 //! `VerifyFull`, `InsecureSkipVerify`, mTLS client cert+key, `server_name` SNI override, and
-//! [`BufferedTransport`] (`BufReader::with_capacity(64 KiB)`) strictly post-TLS upgrade.
+//! [`BufferedTransport`] (`BufReader::with_capacity(256 KiB)`) strictly post-TLS upgrade.
 
 use std::fmt;
 use std::fs::File;
@@ -23,8 +23,8 @@ use rustls::{
 };
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 
-/// Default read buffer size (`64 KiB`) attached strictly AFTER TLS upgrade.
-pub const DEFAULT_READ_BUF_BYTES: usize = 64 * 1024;
+/// Default read buffer size (`256 KiB`) attached strictly AFTER TLS upgrade.
+pub const DEFAULT_READ_BUF_BYTES: usize = 256 * 1024;
 static WARN_INSECURE_TCP_ONCE: Once = Once::new();
 
 /// Synchronous byte stream supporting plaintext TCP or in-band / direct `rustls` TLS.
@@ -91,7 +91,7 @@ impl Write for SyncTransport {
     }
 }
 
-/// Post-TLS 64 KiB buffered reader + pass-through writer over [`SyncTransport`].
+/// Post-TLS 256 KiB buffered reader + pass-through writer over [`SyncTransport`].
 #[derive(Debug)]
 pub struct BufferedTransport {
     inner: BufReader<SyncTransport>,
@@ -102,6 +102,7 @@ impl BufferedTransport {
         Self { inner: BufReader::with_capacity(DEFAULT_READ_BUF_BYTES, transport) }
     }
     #[inline] pub fn is_tls(&self) -> bool { self.inner.get_ref().is_tls() }
+    #[inline] pub fn buffer_len(&self) -> usize { self.inner.buffer().len() }
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> { self.inner.get_ref().set_read_timeout(dur) }
     pub fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> { self.inner.get_ref().set_write_timeout(dur) }
 }

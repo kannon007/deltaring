@@ -160,9 +160,13 @@ fn my_err(e: MysqlError) -> ConnectorError {
 
 type PlannedRangeCache = (TableId, Vec<(Option<String>, Option<String>)>, usize, String);
 
+/// Default batch size for MySQL snapshot `read_split` streaming materialization.
+pub const DEFAULT_MYSQL_SNAPSHOT_BATCH_ROWS: usize = 16_384;
+
 pub struct MysqlCatalogSplitAdapter<E: MysqlSqlExecutor> {
     exec: E, pipeline_id: u32, table_id: u32, next_split_id: u64,
     consistent_snapshot_open: bool, use_consistent_snapshot: bool,
+    use_string_view: bool, batch_rows: usize,
     shadow_filter: Option<ShadowTableFilter>, planned_ranges: Option<PlannedRangeCache>,
 }
 
@@ -171,21 +175,17 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
         Self {
             exec, pipeline_id, table_id, next_split_id: 0,
             consistent_snapshot_open: false, use_consistent_snapshot: false,
+            use_string_view: true, batch_rows: DEFAULT_MYSQL_SNAPSHOT_BATCH_ROWS,
             shadow_filter: None, planned_ranges: None,
         }
     }
 
-    pub fn with_shadow_patterns(mut self, patterns: Vec<String>) -> Self {
-        self.shadow_filter = (!patterns.is_empty()).then(|| ShadowTableFilter::new(patterns));
-        self
-    }
-
-    /// Wraps snapshot split enumeration & reading inside `START TRANSACTION WITH CONSISTENT SNAPSHOT`
-    /// so all splits share a single repeatable InnoDB MVCC ReadView (`B-07`).
-    pub fn with_consistent_snapshot(mut self, enabled: bool) -> Self {
-        self.use_consistent_snapshot = enabled;
-        self
-    }
+    pub fn with_shadow_patterns(mut self, patterns: Vec<String>) -> Self { self.shadow_filter = (!patterns.is_empty()).then(|| ShadowTableFilter::new(patterns)); self }
+    /// Wraps snapshot split enumeration & reading inside `START TRANSACTION WITH CONSISTENT SNAPSHOT` (`B-07`).
+    pub fn with_consistent_snapshot(mut self, enabled: bool) -> Self { self.use_consistent_snapshot = enabled; self }
+    pub fn with_use_string_view(mut self, use_sv: bool) -> Self { self.use_string_view = use_sv; self }
+    pub fn set_use_string_view(&mut self, use_sv: bool) { self.use_string_view = use_sv; }
+    pub fn with_batch_rows(mut self, batch_rows: usize) -> Self { self.batch_rows = batch_rows.max(1); self }
 
     fn ensure_snapshot_tx(&mut self) -> Result<(), ConnectorError> {
         if self.use_consistent_snapshot && !self.consistent_snapshot_open {
@@ -360,10 +360,8 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
     }
 
     fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        let cur = serde_json::from_slice::<MysqlSplitCursor>(&cursor.0).ok()?;
-        let last_pk = cur.last_pk?;
-        let resume = MysqlSplitCursor { last_pk: Some(last_pk), keyless_next_offset: 0, exhausted: false };
-        serde_json::to_vec(&resume).ok().map(OpaqueCursor::opaque_token)
+        let last_pk = serde_json::from_slice::<MysqlSplitCursor>(&cursor.0).ok()?.last_pk?;
+        serde_json::to_vec(&MysqlSplitCursor { last_pk: Some(last_pk), keyless_next_offset: 0, exhausted: false }).ok().map(OpaqueCursor::opaque_token)
     }
 }
 
@@ -387,7 +385,7 @@ impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
             let wh = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
             format!("SELECT {col_list} FROM {qdb}.{qtbl}{wh} ORDER BY {}", qpks.join(", "))
         };
-        let mut builder = MysqlColumnarTextBuilder::new(Arc::clone(&spec.schema), 4096, self.pipeline_id, self.table_id, split.split_id.max(1));
+        let mut builder = MysqlColumnarTextBuilder::new_with_string_view(Arc::clone(&spec.schema), self.batch_rows, self.use_string_view, self.pipeline_id, self.table_id, split.split_id.max(1));
         let mut batches = Vec::new();
         self.exec.query_mysql_rows_streaming(&sql, &mut |row| {
             if let Some(qb) = builder.push_row(row)? { batches.push(qb); } Ok(())
@@ -487,7 +485,8 @@ mod tests {
     }
 
     #[test]
-    fn read_split_streams_zero_copy_into_4096_row_batches() {
+    fn read_split_streams_zero_copy_into_16384_row_batches_and_supports_utf8_mode() {
+        use arrow_array::StringArray;
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("name", DataType::Utf8View, true),
@@ -499,15 +498,23 @@ mod tests {
                 lower_excl: None, upper_incl: None, keyless_limit_offset: None,
             }).unwrap(),
         };
-        let mut mock = StreamingOnlyMock { streaming_calls: 0, buffered_calls: 0, rows: 4098 };
+        let mut mock = StreamingOnlyMock { streaming_calls: 0, buffered_calls: 0, rows: 16_386 };
         let mut adapter = MysqlCatalogSplitAdapter::new(&mut mock, 1, 2);
         let batches: Vec<DeltaBatch> = adapter.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
         assert_eq!(mock.streaming_calls, 1);
         assert_eq!(mock.buffered_calls, 0);
         assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].num_rows(), 4096);
+        assert_eq!(batches[0].num_rows(), 16_384);
         assert_eq!(batches[1].num_rows(), 2);
         assert_eq!(batches[0].envelope.epoch_id, 7);
         assert_eq!(batches[1].envelope.epoch_id, 7);
+        assert_eq!(batches[0].payload.schema().field(1).data_type(), &DataType::Utf8View);
+
+        let mut mock2 = StreamingOnlyMock { streaming_calls: 0, buffered_calls: 0, rows: 10 };
+        let mut adapter2 = MysqlCatalogSplitAdapter::new(&mut mock2, 1, 2).with_use_string_view(false);
+        let b2: Vec<DeltaBatch> = adapter2.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
+        assert_eq!(b2.len(), 1);
+        assert_eq!(b2[0].payload.schema().field(1).data_type(), &DataType::Utf8);
+        assert_eq!(b2[0].payload.column(1).as_any().downcast_ref::<StringArray>().unwrap().value(5), "alice");
     }
 }

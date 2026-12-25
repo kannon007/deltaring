@@ -48,6 +48,7 @@ pub struct MysqlBinlogStream {
     checksum_negotiated: bool,
     dump_active: bool,
     had_prior_dump: bool,
+    binlog_pkt_buf: Vec<u8>,
 }
 
 impl MysqlBinlogStream {
@@ -58,6 +59,7 @@ impl MysqlBinlogStream {
             decoder: MysqlBinlogDecoder::new(initial), endpoints: vec![primary], endpoint_idx: 0,
             use_gtid: false, max_failover_attempts: 0, failover_backoff: Duration::from_millis(250),
             checksum_negotiated: false, dump_active: false, had_prior_dump: false,
+            binlog_pkt_buf: Vec::with_capacity(64 * 1024),
         }
     }
 
@@ -332,10 +334,13 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
             while let Some(tid) = self.decoder.pop_pending_refresh() {
                 if let Some(ev) = self.refresh_table_schema(tid)? { return Ok(Some(ev)); }
             }
-            match self.client.read_binlog_packet() {
+            if self.binlog_pkt_buf.capacity() > 4 * 1024 * 1024 && self.binlog_pkt_buf.len() < 64 * 1024 {
+                self.binlog_pkt_buf.shrink_to(64 * 1024);
+            }
+            match self.client.read_binlog_packet_into(&mut self.binlog_pkt_buf) {
                 Ok(Some(pkt)) => {
-                    let is_hb = is_heartbeat_event(&pkt);
-                    match self.decoder.decode_event_ext(&pkt) {
+                    let is_hb = is_heartbeat_event(pkt);
+                    match self.decoder.decode_event_ext(pkt) {
                         Ok(DecodedBinlogOutcome::None) => {
                             if let Some(q) = self.decoder.pop_queued_event() { return Ok(Some(q)); }
                             if is_hb { return Ok(None); }

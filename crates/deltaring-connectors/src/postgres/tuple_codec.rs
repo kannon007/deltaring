@@ -15,22 +15,22 @@ use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder, DeltaBatch};
 use deltaring_connector::dblog::DbLogConfig;
 use deltaring_connector::LOGICAL_TYPE_META_KEY;
 use crate::pg_wal::pg_copy_binary::{
-    format_pg_binary_numeric_text, parse_pg_binary_jsonb, parse_pg_binary_numeric,
-    parse_pg_binary_uuid,
+    format_pg_binary_numeric_text, format_pg_binary_uuid_buf, parse_pg_binary_jsonb,
+    parse_pg_binary_numeric,
 };
 use crate::pg_wal::pg_types::{
     parse_pg_bytea, parse_pg_date, parse_pg_decimal128, parse_pg_time_us, parse_pg_timestamp_us,
     parse_pg_timestamptz_us, PG_DATE_UNIX_OFFSET_DAYS, PG_OID_META_KEY, US_PER_DAY,
 };
 use crate::pg_wal::pgoutput::{PgRelation, TupleField};
-use crate::pg_wal::toast_cache::CachedCol;
+use crate::pg_wal::toast_cache::{CachedCol, CachedColRef, CachedRow};
 use crate::pg_wal::tuple_text_builder::{decode_text_rows_columnar, nullable_schema_clone};
 use crate::pg_wal::wire::{PgWalError, PG_EPOCH_UNIX_OFFSET_US};
 
-/// Single-row Arrow decode outcome carrying resolved raw columns and row-level parse fault flag.
+/// Single-row Arrow decode outcome carrying compact varlena-only cached row and parse fault flag.
 pub(crate) struct DecodedRow {
     pub batch: RecordBatch,
-    pub raw_cols: Vec<CachedCol>,
+    pub raw_cols: CachedRow,
     pub has_parse_error: bool,
 }
 
@@ -38,10 +38,15 @@ pub(crate) struct DecodedRow {
 /// wherever the key tuple emits `Null` or `UnchangedToast`.
 pub(crate) fn overlay_key_tuple_on_cached(
     fields: &[TupleField<'_>],
-    cached: Option<&[CachedCol]>,
+    cached: Option<&CachedRow>,
 ) -> Vec<CachedCol> {
     let mut out = match cached {
-        Some(c) if c.len() == fields.len() => c.to_vec(),
+        Some(c) if c.len() == fields.len() => (0..fields.len()).map(|i| match c.get(i) {
+            Some(CachedColRef::Null) => CachedCol::Null,
+            Some(CachedColRef::Text(b)) => CachedCol::Text(b.to_vec()),
+            Some(CachedColRef::Binary(b)) => CachedCol::Binary(b.to_vec()),
+            _ => CachedCol::Unknown,
+        }).collect(),
         _ => vec![CachedCol::Null; fields.len()],
     };
     for (i, f) in fields.iter().enumerate() {
@@ -59,7 +64,7 @@ pub(crate) fn decode_tuple_to_row(
     schema: &SchemaRef,
     rel: &PgRelation,
     fields: &[TupleField<'_>],
-    fallback_old: Option<&[CachedCol]>,
+    fallback_old: Option<&CachedRow>,
 ) -> Result<DecodedRow, PgWalError> {
     if fields.len() != rel.columns.len() || schema.fields().len() != rel.columns.len() {
         return Err(PgWalError::Protocol(format!(
@@ -67,27 +72,36 @@ pub(crate) fn decode_tuple_to_row(
             fields.len(), rel.name, rel.columns.len()
         )));
     }
-    let mut resolved = Vec::with_capacity(fields.len());
-    for (i, f) in fields.iter().enumerate() {
-        match f {
-            TupleField::Null => resolved.push(CachedCol::Null),
-            TupleField::Text(b) => resolved.push(CachedCol::Text(b.to_vec())),
-            TupleField::Binary(b) => resolved.push(CachedCol::Binary(b.to_vec())),
-            TupleField::UnchangedToast => {
-                let prev = fallback_old
-                    .filter(|fb| fb.len() == fields.len())
-                    .and_then(|fb| fb.get(i))
-                    .filter(|c| !matches!(c, CachedCol::Unknown))
-                    .cloned()
-                    .ok_or_else(|| PgWalError::UnresolvedToastColumn {
-                        relation: rel.name.clone(),
-                        column: rel.columns[i].name.clone(),
-                    })?;
-                resolved.push(prev);
-            }
+    let fb = fallback_old.filter(|f| f.len() == fields.len());
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(fields.len());
+    let mut out_fields: Vec<Arc<Field>> = Vec::with_capacity(fields.len());
+    let mut has_parse_error = false;
+    for (i, (field, f)) in schema.fields().iter().zip(fields.iter()).enumerate() {
+        let cell = match f {
+            TupleField::Null => CachedColRef::Null,
+            TupleField::Text(b) => CachedColRef::Text(b),
+            TupleField::Binary(b) => CachedColRef::Binary(b),
+            TupleField::UnchangedToast => fb
+                .and_then(|r| r.get(i))
+                .filter(|c| !matches!(c, CachedColRef::Unknown))
+                .ok_or_else(|| PgWalError::UnresolvedToastColumn {
+                    relation: rel.name.clone(),
+                    column: rel.columns[i].name.clone(),
+                })?,
+        };
+        let (arr, err) = decode_single_col(field, cell)?;
+        has_parse_error |= err;
+        if arr.null_count() > 0 && !field.is_nullable() {
+            out_fields.push(Arc::new(Field::new(field.name(), field.data_type().clone(), true).with_metadata(field.metadata().clone())));
+        } else {
+            out_fields.push(Arc::clone(field));
         }
+        arrays.push(arr);
     }
-    decode_cached_cols_to_row(schema, &resolved)
+    let row_schema = Arc::new(Schema::new_with_metadata(out_fields, schema.metadata().clone()));
+    let batch = RecordBatch::try_new_with_options(row_schema, arrays, &RecordBatchOptions::new().with_row_count(Some(1)))?;
+    let raw_cols = CachedRow::from_tuple_varlena(fields, Some(rel), fb);
+    Ok(DecodedRow { batch, raw_cols, has_parse_error })
 }
 
 /// Decodes ONLY `pk_columns` of `fields` into a 1-row Arrow batch (using 1-row NULL arrays for
@@ -109,26 +123,20 @@ pub(crate) fn decode_pk_only_tuple(
     for (field, tf) in schema.fields().iter().zip(fields.iter()) {
         if pk_columns.iter().any(|pk| pk == field.name()) {
             let raw = match tf {
-                TupleField::Text(b) => CachedCol::Text(b.to_vec()),
-                TupleField::Binary(b) => CachedCol::Binary(b.to_vec()),
-                TupleField::Null | TupleField::UnchangedToast => CachedCol::Null,
+                TupleField::Text(b) => CachedColRef::Text(b),
+                TupleField::Binary(b) => CachedColRef::Binary(b),
+                TupleField::Null | TupleField::UnchangedToast => CachedColRef::Null,
             };
-            let (arr, err) = decode_single_col(field, &raw)?;
+            let (arr, err) = decode_single_col(field, raw)?;
             has_pk_parse_err |= err;
             if arr.null_count() > 0 && !field.is_nullable() {
-                out_fields.push(Arc::new(
-                    Field::new(field.name(), field.data_type().clone(), true)
-                        .with_metadata(field.metadata().clone()),
-                ));
+                out_fields.push(Arc::new(Field::new(field.name(), field.data_type().clone(), true).with_metadata(field.metadata().clone())));
             } else {
                 out_fields.push(Arc::clone(field));
             }
             arrays.push(arr);
         } else {
-            out_fields.push(Arc::new(
-                Field::new(field.name(), field.data_type().clone(), true)
-                    .with_metadata(field.metadata().clone()),
-            ));
+            out_fields.push(Arc::new(Field::new(field.name(), field.data_type().clone(), true).with_metadata(field.metadata().clone())));
             arrays.push(new_null_array(field.data_type(), 1));
         }
     }
@@ -152,53 +160,47 @@ pub(crate) fn decode_cached_cols_to_row(
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(cols.len());
     let mut out_fields: Vec<Arc<Field>> = Vec::with_capacity(cols.len());
     let mut has_parse_error = false;
-
     for (field, raw) in schema.fields().iter().zip(cols.iter()) {
-        let (arr, err) = decode_single_col(field, raw)?;
+        let (arr, err) = decode_single_col(field, raw.as_ref())?;
         has_parse_error |= err;
         if arr.null_count() > 0 && !field.is_nullable() {
-            out_fields.push(Arc::new(
-                Field::new(field.name(), field.data_type().clone(), true)
-                    .with_metadata(field.metadata().clone()),
-            ));
+            out_fields.push(Arc::new(Field::new(field.name(), field.data_type().clone(), true).with_metadata(field.metadata().clone())));
         } else {
             out_fields.push(Arc::clone(field));
         }
         arrays.push(arr);
     }
-
     let row_schema = Arc::new(Schema::new_with_metadata(out_fields, schema.metadata().clone()));
-    let opts = RecordBatchOptions::new().with_row_count(Some(1));
-    let batch = RecordBatch::try_new_with_options(row_schema, arrays, &opts)?;
-    Ok(DecodedRow { batch, raw_cols: cols.to_vec(), has_parse_error })
+    let batch = RecordBatch::try_new_with_options(row_schema, arrays, &RecordBatchOptions::new().with_row_count(Some(1)))?;
+    Ok(DecodedRow { batch, raw_cols: CachedRow::from_cached_cols(cols), has_parse_error })
 }
 
 fn decode_via<T, A: Array + 'static>(
     field_name: &str,
-    raw: &CachedCol,
+    raw: CachedColRef<'_>,
     make: impl Fn(Option<T>) -> Result<A, PgWalError>,
     parse_txt: impl Fn(&str) -> Option<T>,
     parse_bin: impl Fn(&[u8]) -> Option<T>,
 ) -> Result<(ArrayRef, bool), PgWalError> {
     match raw {
-        CachedCol::Null => Ok((Arc::new(make(None)?), false)),
-        CachedCol::Unknown => Err(PgWalError::UnresolvedToastColumn {
+        CachedColRef::Null => Ok((Arc::new(make(None)?), false)),
+        CachedColRef::Unknown => Err(PgWalError::UnresolvedToastColumn {
             relation: String::new(),
             column: field_name.to_string(),
         }),
-        CachedCol::Text(b) => match std::str::from_utf8(b).ok().and_then(parse_txt) {
+        CachedColRef::Text(b) => match std::str::from_utf8(b).ok().and_then(parse_txt) {
             Some(v) => Ok((Arc::new(make(Some(v))?), false)),
             None => Ok((Arc::new(make(None)?), true)),
         },
-        CachedCol::Binary(b) => match parse_bin(b) {
+        CachedColRef::Binary(b) => match parse_bin(b) {
             Some(v) => Ok((Arc::new(make(Some(v))?), false)),
             None => Ok((Arc::new(make(None)?), true)),
         },
     }
 }
 
-fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool), PgWalError> {
-    if matches!(raw, CachedCol::Unknown) {
+fn decode_single_col(field: &Field, raw: CachedColRef<'_>) -> Result<(ArrayRef, bool), PgWalError> {
+    if matches!(raw, CachedColRef::Unknown) {
         return Err(PgWalError::UnresolvedToastColumn {
             relation: String::new(),
             column: field.name().clone(),
@@ -296,31 +298,37 @@ fn decode_single_col(field: &Field, raw: &CachedCol) -> Result<(ArrayRef, bool),
             },
         ),
         DataType::Utf8View => match raw {
-            CachedCol::Null => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), false)),
-            CachedCol::Unknown => unreachable!("handled above"),
-            CachedCol::Text(b) => match std::str::from_utf8(b) {
+            CachedColRef::Null => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), false)),
+            CachedColRef::Unknown => unreachable!("handled above"),
+            CachedColRef::Text(b) => match std::str::from_utf8(b) {
                 Ok(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s)])), false)),
                 Err(_) => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
             },
-            CachedCol::Binary(b) => {
-                let parsed = match field.metadata().get(PG_OID_META_KEY).map(String::as_str) {
-                    Some("2950") => parse_pg_binary_uuid(b),
-                    Some("3802") => parse_pg_binary_jsonb(b).and_then(|j| std::str::from_utf8(j).ok()).map(str::to_owned),
-                    Some("1700") => format_pg_binary_numeric_text(b),
-                    None | Some("19" | "25" | "114" | "1042" | "1043") => std::str::from_utf8(b).ok().map(str::to_owned),
-                    Some(_) => None,
-                };
-                match parsed {
+            CachedColRef::Binary(b) => match field.metadata().get(PG_OID_META_KEY).map(String::as_str) {
+                Some("2950") => match format_pg_binary_uuid_buf(b).and_then(|u| std::str::from_utf8(&u).ok().map(|s| Arc::new(StringViewArray::from(vec![Some(s)])) as ArrayRef)) {
+                    Some(arr) => Ok((arr, false)),
+                    None => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
+                },
+                Some("3802") => match parse_pg_binary_jsonb(b).and_then(|j| std::str::from_utf8(j).ok()) {
+                    Some(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s)])), false)),
+                    None => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
+                },
+                Some("1700") => match format_pg_binary_numeric_text(b) {
                     Some(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s.as_str())])), false)),
                     None => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
-                }
-            }
+                },
+                None | Some("19" | "25" | "114" | "1042" | "1043") => match std::str::from_utf8(b) {
+                    Ok(s) => Ok((Arc::new(StringViewArray::from(vec![Some(s)])), false)),
+                    Err(_) => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
+                },
+                Some(_) => Ok((Arc::new(StringViewArray::from(vec![None::<&str>])), true)),
+            },
         },
         DataType::BinaryView => match raw {
-            CachedCol::Null => Ok((Arc::new(BinaryViewArray::from(vec![None::<&[u8]>])), false)),
-            CachedCol::Unknown => unreachable!("handled above"),
-            CachedCol::Binary(b) => Ok((Arc::new(BinaryViewArray::from(vec![Some(b.as_slice())])), false)),
-            CachedCol::Text(b) => match parse_pg_bytea(b) {
+            CachedColRef::Null => Ok((Arc::new(BinaryViewArray::from(vec![None::<&[u8]>])), false)),
+            CachedColRef::Unknown => unreachable!("handled above"),
+            CachedColRef::Binary(b) => Ok((Arc::new(BinaryViewArray::from(vec![Some(b)])), false)),
+            CachedColRef::Text(b) => match parse_pg_bytea(b) {
                 Some(bytes) => Ok((Arc::new(BinaryViewArray::from(vec![Some(bytes.as_slice())])), false)),
                 None => Ok((Arc::new(BinaryViewArray::from(vec![None::<&[u8]>])), true)),
             },
@@ -590,11 +598,11 @@ mod tests {
         let schema = rel.to_arrow_schema().unwrap();
         let val_a = "A".repeat(200);
         let val_b = "B".repeat(200);
-        let stale_3col = vec![
+        let stale_3col = CachedRow::from_cached_cols(&[
             CachedCol::Binary(1i64.to_be_bytes().to_vec()),
             CachedCol::Binary(val_a.as_bytes().to_vec()),
             CachedCol::Binary(val_b.as_bytes().to_vec()),
-        ];
+        ]);
 
         // Mismatched 3-col fallback for a 2-col relation (after DROP COLUMN a) MUST fail instead of
         // silently resolving column `b` (index 1) from dropped column `a`!
@@ -612,10 +620,10 @@ mod tests {
         );
 
         // Properly remapped 2-col fallback resolves column `b` to `"B"*200` cleanly.
-        let remapped_2col = vec![
+        let remapped_2col = CachedRow::from_cached_cols(&[
             CachedCol::Binary(1i64.to_be_bytes().to_vec()),
             CachedCol::Binary(val_b.as_bytes().to_vec()),
-        ];
+        ]);
         let ok = decode_tuple_to_row(
             &schema,
             &rel,

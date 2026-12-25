@@ -322,29 +322,24 @@ impl MysqlWireClient {
         self.write_packet(0, &pkt)
     }
 
-    pub fn read_binlog_packet(&mut self) -> Result<Option<Vec<u8>>, MysqlError> {
+    pub fn read_binlog_packet_into<'a>(&mut self, pkt: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>, MysqlError> {
         if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-        let mut pkt = Vec::new();
-        read_packet_raw_into(&mut self.stream, &mut pkt).map_err(|(e, ok)| { if !ok { self.closed = true; } e })?;
+        read_packet_raw_into(&mut self.stream, pkt).map_err(|(e, ok)| { if !ok { self.closed = true; } e })?;
         match pkt.first() {
-            Some(&0x00) => Ok(Some(pkt[1..].to_vec())),
+            Some(&0x00) => Ok(Some(&pkt[1..])),
             Some(&0xFE) if pkt.len() < 9 => Ok(None),
-            Some(&0xFF) => Err(parse_err_packet(&pkt)),
+            Some(&0xFF) => Err(parse_err_packet(pkt)),
             other => Err(MysqlError::Protocol(format!("unexpected binlog packet marker {other:?}"))),
         }
     }
-    pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
-        write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; })
+    pub fn read_binlog_packet(&mut self) -> Result<Option<Vec<u8>>, MysqlError> {
+        let mut pkt = Vec::new();
+        if self.read_binlog_packet_into(&mut pkt)?.is_some() { pkt.remove(0); Ok(Some(pkt)) } else { Ok(None) }
     }
-    pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> {
-        read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; })
-    }
-    fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> {
-        read_packet_raw_into(&mut self.stream, buf).map(|_| ()).map_err(|(e, _)| { self.closed = true; e })
-    }
-    fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> {
-        self.read_packet_into_mysql(buf).map_err(wire_to_conn)
-    }
+    pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> { write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; }) }
+    pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> { read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; }) }
+    fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> { read_packet_raw_into(&mut self.stream, buf).map(|_| ()).map_err(|(e, _)| { self.closed = true; e }) }
+    fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> { self.read_packet_into_mysql(buf).map_err(wire_to_conn) }
 }
 
 fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {

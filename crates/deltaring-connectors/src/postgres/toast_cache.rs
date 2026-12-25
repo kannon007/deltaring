@@ -1,22 +1,66 @@
 //! Strictly byte-bounded FIFO cache for PostgreSQL unchanged-TOAST (`'u'`) resolution.
+//!
+//! Stores ONLY PostgreSQL varlena (TOAST-eligible) columns via compact single-allocation
+//! [`CachedRow`] entries backed by `HashMap` with a fast deterministic word-level hasher for
+//! $O(1)$ PK and XID lookups.
 
-use std::collections::{BTreeMap, VecDeque};
+#![forbid(unsafe_code)]
 
-use crate::pg_wal::pgoutput::{PgColumn, PgRelation};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
+
+use crate::pg_wal::pgoutput::PgRelation;
+pub(crate) use crate::pg_wal::toast_row::{CachedCol, CachedColRef, CachedRow};
 
 /// Default byte budget for [`BoundedToastCache`] (`4 MiB`).
 pub const DEFAULT_TOAST_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Owned raw column representation cached for `TupleField::UnchangedToast` (`'u'`) resolution.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum CachedCol {
-    Null,
-    Unknown,
-    Text(Vec<u8>),
-    Binary(Vec<u8>),
+/// Fast deterministic Fx-style 64-bit word hasher for internal PK & XID maps (zero `unsafe`).
+#[derive(Default)]
+pub(crate) struct FastHasher {
+    state: u64,
 }
 
-pub(crate) type CachedRow = Vec<CachedCol>;
+impl FastHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, w: u64) {
+        self.state = (self.state.rotate_left(5) ^ w).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let mut h = self.state;
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^ (h >> 27)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks {
+            self.add_word(u64::from_le_bytes(c));
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.add_word(u64::from_le_bytes(tail));
+        }
+        self.add_word(bytes.len() as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+}
+
+pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 /// Transactionally staged TOAST cache mutation applied atomically on `Commit` and discarded on `Abort`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,15 +73,8 @@ pub(crate) enum StagedToastOp {
 pub(crate) type StagedToastOps = Vec<StagedToastOp>;
 
 #[inline]
-fn entry_bytes(pk: &[u8], row: &[CachedCol]) -> usize {
-    let payload: usize = row
-        .iter()
-        .map(|c| match c {
-            CachedCol::Null | CachedCol::Unknown => 0,
-            CachedCol::Text(b) | CachedCol::Binary(b) => b.len(),
-        })
-        .sum();
-    pk.len().saturating_add(payload)
+fn entry_bytes(pk: &[u8], row: &CachedRow) -> usize {
+    pk.len().saturating_add(row.payload_bytes())
 }
 
 /// Strictly byte-bounded TOAST row cache with deterministic amortized-$O(1)$ FIFO eviction.
@@ -46,7 +83,7 @@ pub(crate) struct BoundedToastCache {
     used_bytes: usize,
     next_seq: u64,
     evictions: u64,
-    entries: BTreeMap<Vec<u8>, (u64, usize, CachedRow)>,
+    entries: FastHashMap<Vec<u8>, (u64, usize, CachedRow)>,
     order: VecDeque<(u64, Vec<u8>)>,
 }
 
@@ -57,7 +94,7 @@ impl BoundedToastCache {
             used_bytes: 0,
             next_seq: 0,
             evictions: 0,
-            entries: BTreeMap::new(),
+            entries: FastHashMap::default(),
             order: VecDeque::new(),
         }
     }
@@ -113,7 +150,7 @@ impl BoundedToastCache {
         let mut oversized: Vec<Vec<u8>> = Vec::new();
         let mut total = 0usize;
         for (pk, (_, bytes, row)) in self.entries.iter_mut() {
-            *row = remap_row_cols(row, old_rel, new_rel);
+            *row = row.remap(old_rel, new_rel);
             let new_bytes = entry_bytes(pk, row);
             if new_bytes > self.max_bytes {
                 oversized.push(pk.clone());
@@ -156,38 +193,16 @@ impl BoundedToastCache {
     }
 }
 
-#[inline]
-fn is_wire_compatible_remap(oc: &PgColumn, nc: &PgColumn) -> bool {
-    (oc.type_oid == nc.type_oid && oc.atttypmod == nc.atttypmod)
-        || matches!((oc.type_oid, nc.type_oid), (1043, 1043) | (1043, 25))
-        || (oc.type_oid == 25 && nc.type_oid == 1043 && nc.atttypmod == -1)
-}
-
-fn remap_row_cols(row: &[CachedCol], old_rel: &PgRelation, new_rel: &PgRelation) -> CachedRow {
-    new_rel
-        .columns
-        .iter()
-        .map(|nc| {
-            old_rel
-                .columns
-                .iter()
-                .position(|oc| oc.name == nc.name && is_wire_compatible_remap(oc, nc))
-                .and_then(|idx| row.get(idx).cloned())
-                .unwrap_or(CachedCol::Unknown)
-        })
-        .collect()
-}
-
 /// Remaps in-flight staged TOAST entries by column name after an online DDL `'R'` frame.
 pub(crate) fn remap_staged_toast(
-    staged_toast: &mut BTreeMap<u64, StagedToastOps>,
+    staged_toast: &mut FastHashMap<u64, StagedToastOps>,
     old_rel: &PgRelation,
     new_rel: &PgRelation,
 ) {
     for ops in staged_toast.values_mut() {
         for op in ops.iter_mut() {
             if let StagedToastOp::Upsert(_, row) = op {
-                *row = remap_row_cols(row, old_rel, new_rel);
+                *row = row.remap(old_rel, new_rel);
             }
         }
     }
@@ -204,15 +219,56 @@ pub(crate) fn staged_toast_op_bytes(op: &StagedToastOp) -> usize {
 
 /// Remaps subtransaction-tagged staged TOAST entries by column name after an online DDL `'R'` frame.
 pub(crate) fn remap_staged_toast_tagged(
-    staged_toast: &mut BTreeMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
+    staged_toast: &mut FastHashMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
     old_rel: &PgRelation,
     new_rel: &PgRelation,
 ) {
     for ops in staged_toast.values_mut() {
         for (_, op) in ops.iter_mut() {
             if let StagedToastOp::Upsert(_, row) = op {
-                *row = remap_row_cols(row, old_rel, new_rel);
+                *row = row.remap(old_rel, new_rel);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pg_wal::pgoutput::{PgColumn, TupleField};
+
+    #[test]
+    fn cached_row_stores_only_varlena_columns_in_single_compact_buffer() {
+        let rel = PgRelation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "t".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "ts".into(), type_oid: 1184, atttypmod: -1 },
+                PgColumn { flags: 0, name: "u".into(), type_oid: 2950, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "jb".into(), type_oid: 3802, atttypmod: -1 },
+                PgColumn { flags: 0, name: "null_txt".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let fields = [
+            TupleField::Text(b"999999"),
+            TupleField::Text(b"2026-01-01 00:00:00+00"),
+            TupleField::Text(b"550e8400-e29b-41d4-a716-446655440000"),
+            TupleField::Text(b"hello_varlena"),
+            TupleField::Binary(b"\x01{\"k\":1}"),
+            TupleField::Null,
+        ];
+        let row = CachedRow::from_tuple_varlena(&fields, Some(&rel), None);
+        assert_eq!(row.len(), 6);
+        assert_eq!(row.get(0), Some(CachedColRef::Unknown));
+        assert_eq!(row.get(1), Some(CachedColRef::Unknown));
+        assert_eq!(row.get(2), Some(CachedColRef::Unknown));
+        assert_eq!(row.get(3), Some(CachedColRef::Text(b"hello_varlena")));
+        assert_eq!(row.get(4), Some(CachedColRef::Binary(b"\x01{\"k\":1}")));
+        assert_eq!(row.get(5), Some(CachedColRef::Null));
+        assert_eq!(row.payload_bytes(), b"hello_varlena".len() + b"\x01{\"k\":1}".len());
     }
 }

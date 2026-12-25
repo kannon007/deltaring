@@ -16,6 +16,7 @@ pub mod fast_snapshot;
 pub mod flavor;
 pub mod gtid;
 mod json_bin;
+mod parse_ascii;
 mod rsa_oaep;
 pub mod sink;
 mod sink_cell;

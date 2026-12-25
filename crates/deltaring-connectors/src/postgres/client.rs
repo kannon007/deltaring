@@ -145,21 +145,10 @@ impl PgReplicationClient {
         Ok(client)
     }
 
-    /// Returns server capabilities detected from startup `ParameterStatus` & flavor config.
-    #[inline]
-    pub fn capabilities(&self) -> &PgServerCapabilities { &self.capabilities }
-
-    /// Returns `true` if this replication connection is encrypted with `rustls` TLS.
-    #[inline]
-    pub fn is_tls(&self) -> bool { self.stream.is_tls() }
-
-    /// Returns `true` if the connection was closed or poisoned by a framing/transport error.
-    #[inline]
-    pub fn is_closed(&self) -> bool { self.closed }
-
-    /// Returns `true` if `START_REPLICATION` negotiated `pgoutput` binary wire mode (`binary 'true'`).
-    #[inline]
-    pub fn is_binary_active(&self) -> bool { self.binary_active }
+    #[inline] pub fn capabilities(&self) -> &PgServerCapabilities { &self.capabilities }
+    #[inline] pub fn is_tls(&self) -> bool { self.stream.is_tls() }
+    #[inline] pub fn is_closed(&self) -> bool { self.closed }
+    #[inline] pub fn is_binary_active(&self) -> bool { self.binary_active }
 
     fn poison_err(&mut self, msg: impl Into<String>) -> PgWalError {
         self.closed = true;
@@ -259,7 +248,9 @@ impl PgReplicationClient {
         unreachable!("build_start_replication_cmds always yields at least one command")
     }
 
-    pub fn read_copy_data(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, PgWalError> {
+    /// Reads the next CopyData (`'d'`) payload into `out` (reusing its allocation).
+    /// Returns `Ok(true)` if a frame was populated in `out`, or `Ok(false)` on timeout / `CopyDone`.
+    pub fn read_copy_data_into(&mut self, timeout: Duration, out: &mut Vec<u8>) -> Result<bool, PgWalError> {
         if self.closed { return Err(PgWalError::Protocol("PgReplicationClient is closed or poisoned".into())); }
         if timeout.is_zero() { return Err(PgWalError::Protocol("read_copy_data timeout must be non-zero".into())); }
         if !self.in_copy_both { return Err(PgWalError::Protocol("read_copy_data called before start_logical_replication".into())); }
@@ -267,19 +258,23 @@ impl PgReplicationClient {
             self.stream.ensure_read_timeout(timeout).map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
         }
         loop {
-            match self.read_backend_frame_maybe_timeout()? {
-                None => return Ok(None),
-                Some((b'd', payload)) => return Ok(Some(payload)),
-                Some((b'c', _)) => { self.in_copy_both = false; self.binary_active = false; return Ok(None); }
-                Some((b'N', _)) => continue,
-                Some((b'E', body)) => {
-                    self.in_copy_both = false;
-                    self.binary_active = false;
-                    return Err(PgWalError::Protocol(format!("replication stream error: {}", parse_pg_error_fields(&body))));
+            match self.read_backend_frame_maybe_timeout_into(out)? {
+                None => return Ok(false),
+                Some(b'd') => return Ok(true),
+                Some(b'c') => { self.in_copy_both = false; self.binary_active = false; return Ok(false); }
+                Some(b'N') => continue,
+                Some(b'E') => {
+                    self.in_copy_both = false; self.binary_active = false;
+                    return Err(PgWalError::Protocol(format!("replication stream error: {}", parse_pg_error_fields(out))));
                 }
-                Some((other, _)) => return Err(self.poison_err(format!("unexpected backend tag 0x{other:02x} during CopyBoth"))),
+                Some(other) => return Err(self.poison_err(format!("unexpected backend tag 0x{other:02x} during CopyBoth"))),
             }
         }
+    }
+
+    pub fn read_copy_data(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, PgWalError> {
+        let mut buf = Vec::new();
+        Ok(if self.read_copy_data_into(timeout, &mut buf)? { Some(buf) } else { None })
     }
 
     /// Sends a 34-byte `StandbyStatusUpdate` (`'r'`) wrapped in a frontend `CopyData` (`'d'`) frame.
@@ -335,13 +330,14 @@ impl PgReplicationClient {
             self.stream.ensure_read_timeout(self.io_timeout)
                 .map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
         }
-        match self.read_backend_frame_maybe_timeout()? {
-            Some(frame) => Ok(frame),
+        let mut body = Vec::new();
+        match self.read_backend_frame_maybe_timeout_into(&mut body)? {
+            Some(tag) => Ok((tag, body)),
             None => Err(self.poison_err("timed out waiting for PostgreSQL backend response")),
         }
     }
 
-    fn read_backend_frame_maybe_timeout(&mut self) -> Result<Option<(u8, Vec<u8>)>, PgWalError> {
+    fn read_backend_frame_maybe_timeout_into(&mut self, out: &mut Vec<u8>) -> Result<Option<u8>, PgWalError> {
         let mut tag_buf = [0u8; 1];
         loop {
             match self.stream.read(&mut tag_buf) {
@@ -361,9 +357,11 @@ impl PgReplicationClient {
         if body_len > MAX_BACKEND_FRAME_BYTES {
             return Err(self.poison_err(format!("PostgreSQL frame {body_len}B exceeds {MAX_BACKEND_FRAME_BYTES}B limit")));
         }
-        let mut body = vec![0u8; body_len];
-        if body_len > 0 { self.read_exact_with_io_timeout(&mut body, "frame body")?; }
-        Ok(Some((tag_buf[0], body)))
+        out.clear();
+        if out.capacity() > 4 * 1024 * 1024 && body_len < 64 * 1024 { out.shrink_to(64 * 1024); }
+        out.resize(body_len, 0);
+        if body_len > 0 { self.read_exact_with_io_timeout(out, "frame body")?; }
+        Ok(Some(tag_buf[0]))
     }
 
     fn read_exact_with_io_timeout(&mut self, dst: &mut [u8], label: &str) -> Result<(), PgWalError> {

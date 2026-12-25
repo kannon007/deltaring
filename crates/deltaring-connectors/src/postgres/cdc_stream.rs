@@ -13,8 +13,8 @@ use deltaring_connector::{
 };
 
 use crate::pg_wal::cdc_stream_batch::{
-    dispatch_delete, dispatch_insert, dispatch_update, flush_pending_wal, CrossTxnMicroBatcher,
-    PendingWalBatch, DEFAULT_IDLE_FLUSH_WINDOW_MS, WAL_MICRO_BATCH_MAX_ROWS,
+    flush_pending_wal, CrossTxnMicroBatcher, PendingWalBatch, DEFAULT_IDLE_FLUSH_WINDOW_MS,
+    WAL_MICRO_BATCH_MAX_ROWS,
 };
 use crate::pg_wal::cdc_stream_ctrl::stage_toast;
 use crate::pg_wal::cdc_stream_dml::{
@@ -27,7 +27,7 @@ use crate::pg_wal::cdc_stream_meta::{
 };
 use crate::pg_wal::client::{PgReplicationClient, PgReplicationClientConfig};
 use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
-use crate::pg_wal::pgoutput::{decode_pgoutput_v2, PgOutputMessage, PgRelation};
+use crate::pg_wal::pgoutput::{PgOutputMessage, PgOutputScratch, PgRelation};
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::StagedToastOp;
 use crate::pg_wal::tuple_codec::schemas_same_columns;
@@ -47,6 +47,7 @@ pub struct PgMultiplexedCdcStream {
     pub(super) tables: BTreeMap<(String, String), PgTrackedTable>, pub(super) rel_to_key: BTreeMap<u32, (String, String)>,
     pub(super) rel_meta: BTreeMap<u32, PgRelation>, pub(super) rel_is_child: BTreeSet<u32>,
     child_to_root: BTreeMap<(String, String), (String, String)>,
+    copy_buf: Vec<u8>, pub(super) pgout_scratch: PgOutputScratch,
 }
 
 impl PgMultiplexedCdcStream {
@@ -81,6 +82,7 @@ impl PgMultiplexedCdcStream {
             cross_txn: CrossTxnMicroBatcher::new(pipeline_id, WAL_MICRO_BATCH_MAX_ROWS, DEFAULT_IDLE_FLUSH_WINDOW_MS),
             tables: map, rel_to_key: BTreeMap::new(), rel_meta: BTreeMap::new(),
             rel_is_child: BTreeSet::new(), child_to_root,
+            copy_buf: Vec::with_capacity(64 * 1024), pgout_scratch: PgOutputScratch::default(),
         })
     }
 
@@ -93,16 +95,16 @@ impl PgMultiplexedCdcStream {
 
     pub fn durable_flush_lsn(&self) -> u64 { self.durable_flush_lsn }
     fn elapsed_ms(&self) -> u64 { self.started_at.elapsed().as_millis() as u64 }
-    fn effective_xid(&self) -> Option<u64> { self.in_stream_xid.or(self.active_regular_xid) }
+    pub(super) fn effective_xid(&self) -> Option<u64> { self.in_stream_xid.or(self.active_regular_xid) }
     pub(super) fn is_idle_no_open_txns(&self) -> bool { self.active_regular_xid.is_none() && self.open_stream_xids.is_empty() }
-    fn effective_subxid(&self) -> Option<u64> {
+    pub(super) fn effective_subxid(&self) -> Option<u64> {
         match (self.in_stream_xid, self.current_stream_subxid) {
             (Some(top), Some(sub)) if sub != top => Some(sub),
             _ => None,
         }
     }
 
-    fn handle_pgoutput(&mut self, subxid_opt: Option<u32>, msg: PgOutputMessage<'_>, wal_lsn: u64, prev_max_lsn: u64) -> Result<(), ConnectorError> {
+    pub(super) fn handle_pgoutput(&mut self, subxid_opt: Option<u32>, msg: PgOutputMessage<'_>, wal_lsn: u64, prev_max_lsn: u64) -> Result<(), ConnectorError> {
         let cur = OpaqueCursor::from_u64(wal_lsn);
         if matches!(msg, PgOutputMessage::Relation(..) | PgOutputMessage::Insert { .. } | PgOutputMessage::Update { .. } | PgOutputMessage::Delete { .. } | PgOutputMessage::Truncate { .. } | PgOutputMessage::Message { .. }) {
             self.maybe_switch_stream_subxid(subxid_opt)?;
@@ -181,22 +183,13 @@ impl PgMultiplexedCdcStream {
                 }
             }
             PgOutputMessage::Insert { rel_id, tuple } => {
-                self.maybe_emit_pending_schema_for_rel(rel_id, eff_xid, eff_sub, cur.clone())?;
-                let before = self.queued.len();
-                dispatch_insert(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &tuple, cur)?;
-                self.flush_before_new_events(before)?;
+                self.dispatch_dml_insert(rel_id, eff_xid, eff_sub, &tuple, cur)?;
             }
             PgOutputMessage::Update { rel_id, old_tuple, new_tuple } => {
-                self.maybe_emit_pending_schema_for_rel(rel_id, eff_xid, eff_sub, cur.clone())?;
-                let before = self.queued.len();
-                dispatch_update(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, old_tuple.as_ref(), &new_tuple, cur)?;
-                self.flush_before_new_events(before)?;
+                self.dispatch_dml_update(rel_id, eff_xid, eff_sub, old_tuple.as_ref().map(|o| o.as_ref()), &new_tuple, cur)?;
             }
             PgOutputMessage::Delete { rel_id, old_tuple } => {
-                self.maybe_emit_pending_schema_for_rel(rel_id, eff_xid, eff_sub, cur.clone())?;
-                let before = self.queued.len();
-                dispatch_delete(&mut self.pending_wal, &mut self.tables, &self.rel_to_key, &self.rel_meta, self.pipeline_id, self.last_server_ts_us, eff_xid, eff_sub, &mut self.queued, rel_id, &old_tuple, cur)?;
-                self.flush_before_new_events(before)?;
+                self.dispatch_dml_delete(rel_id, eff_xid, eff_sub, old_tuple.as_ref(), cur)?;
             }
             PgOutputMessage::Truncate { rel_ids, .. } => {
                 self.cross_txn.on_ddl_or_truncate(&mut self.queued)?;
@@ -260,8 +253,14 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
         if let Some(ev) = self.queued.pop_front() { return Ok(Some(ev)); }
         self.start_replication_if_needed()?;
         loop {
-            let Some(repl) = self.repl.as_mut() else { return Err(ConnectorError::Transport("PostgreSQL replication client is disconnected".into())); };
-            let Some(raw) = repl.read_copy_data(self.poll_timeout).map_err(pg_err)? else {
+            let mut raw = std::mem::take(&mut self.copy_buf);
+            let got = {
+                let Some(repl) = self.repl.as_mut() else { self.copy_buf = raw; return Err(ConnectorError::Transport("PostgreSQL replication client is disconnected".into())); };
+                repl.read_copy_data_into(self.poll_timeout, &mut raw)
+            };
+            let got = match got { Ok(v) => v, Err(e) => { self.copy_buf = raw; return Err(pg_err(e)); } };
+            if !got {
+                self.copy_buf = raw;
                 self.cross_txn.flush_committed(&mut self.queued)?;
                 let before = self.queued.len();
                 flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
@@ -277,9 +276,10 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
                     }
                 }
                 return Ok(None);
-            };
-            match decode_copy_data(&raw).map_err(pg_err)? {
-                CopyDataMessage::PrimaryKeepalive(ka) => {
+            }
+            let step_res = match decode_copy_data(&raw).map_err(pg_err) {
+                Err(e) => Err(e),
+                Ok(CopyDataMessage::PrimaryKeepalive(ka)) => (|| -> Result<Option<Option<CdcEvent>>, ConnectorError> {
                     self.cross_txn.flush_committed(&mut self.queued)?;
                     let before = self.queued.len();
                     flush_pending_wal(&mut self.pending_wal, self.pipeline_id, &mut self.queued)?;
@@ -295,18 +295,22 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
                     if idle_advance {
                         self.queued.push_back(CdcEvent::Commit { xid: 0, cursor: OpaqueCursor::from_u64(self.received_lsn), commit_ts_ms: pg_ts_us_to_unix_us(ka.server_ts_us) / 1000 });
                     }
-                    return Ok(self.queued.pop_front());
-                }
-                CopyDataMessage::XLogData(xlog) => {
+                    Ok(Some(self.queued.pop_front()))
+                })(),
+                Ok(CopyDataMessage::XLogData(xlog)) => (|| -> Result<Option<Option<CdcEvent>>, ConnectorError> {
                     let prev_max_lsn = self.received_lsn.max(self.durable_flush_lsn);
                     self.received_lsn = self.received_lsn.max(xlog.wal_start);
                     self.last_server_ts_us = self.last_server_ts_us.max(xlog.server_ts_us);
-                    let (subxid, msg) = decode_pgoutput_v2(xlog.payload, self.in_stream_xid.is_some()).map_err(pg_err)?;
-                    self.handle_pgoutput(subxid, msg, xlog.wal_start, prev_max_lsn)?;
+                    self.handle_xlog_payload(xlog.payload, xlog.wal_start, prev_max_lsn)?;
                     let now_ms = self.elapsed_ms();
                     let _ = self.cross_txn.flush_if_idle(now_ms, &mut self.queued)?;
-                    if let Some(ev) = self.queued.pop_front() { return Ok(Some(ev)); }
-                }
+                    Ok(self.queued.pop_front().map(Some))
+                })(),
+            };
+            self.copy_buf = raw;
+            match step_res? {
+                Some(ev_opt) => return Ok(ev_opt),
+                None => continue,
             }
         }
     }
@@ -2436,7 +2440,7 @@ mod tests {
         {
             let e = stream.tables.get_mut(&docs_key).unwrap();
             assert!(e.toast_cache.used_bytes() > 0);
-            stage_toast(e, Some(99), None, StagedToastOp::Upsert(vec![1, 2, 3], vec![crate::pg_wal::toast_cache::CachedCol::Text(b"staged".to_vec())]));
+            stage_toast(e, Some(99), None, StagedToastOp::Upsert(vec![1, 2, 3], crate::pg_wal::toast_cache::CachedRow::from_cached_cols(&[crate::pg_wal::toast_cache::CachedCol::Text(b"staged".to_vec())])));
             assert!(e.staged_toast_bytes > 0);
             e.active_rel = None;
         }

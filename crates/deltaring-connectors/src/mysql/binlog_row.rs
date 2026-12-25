@@ -302,22 +302,20 @@ pub(crate) fn decode_rows_event_v2<'a>(
         s
     } else { bm1 };
 
-    let read_image = |buf: &'a [u8], off: &mut usize, present: &[u8], out: &mut Vec<BinlogCellValue<'a>>| -> Result<(), MysqlError> {
-        let present_cnt = (0..ncols).filter(|&i| (present[i / 8] & (1 << (i % 8))) != 0).count();
-        if present_cnt == 0 {
-            return Err(MysqlError::Protocol("ROWS_EVENT_V2 present_bitmap has 0 bits set".into()));
-        }
-        let null_len = present_cnt.div_ceil(8);
+    let count_present = |bm: &[u8]| (0..ncols).filter(|&i| (bm[i / 8] & (1 << (i % 8))) != 0).count();
+    let pcnt1 = count_present(bm1);
+    let is_update = matches!(event_type, 24 | 31);
+    let pcnt2 = if is_update { count_present(bm2) } else { pcnt1 };
+    if pcnt1 == 0 || pcnt2 == 0 { return Err(MysqlError::Protocol("ROWS_EVENT_V2 present_bitmap has 0 bits set".into())); }
+    let read_image = |buf: &'a [u8], off: &mut usize, present: &[u8], pcnt: usize, out: &mut Vec<BinlogCellValue<'a>>| -> Result<(), MysqlError> {
+        let null_len = pcnt.div_ceil(8);
         let null_end = off.checked_add(null_len).filter(|&e| e <= buf.len())
             .ok_or_else(|| MysqlError::Protocol("truncated row null_bitmap".into()))?;
         let null_bm = &buf[*off..null_end];
         *off = null_end;
         let mut p_idx = 0usize;
         for col_i in 0..ncols {
-            if (present[col_i / 8] & (1 << (col_i % 8))) == 0 {
-                out.push(BinlogCellValue::Null);
-                continue;
-            }
+            if (present[col_i / 8] & (1 << (col_i % 8))) == 0 { out.push(BinlogCellValue::Null); continue; }
             let is_null = (null_bm[p_idx / 8] & (1 << (p_idx % 8))) != 0;
             p_idx += 1;
             if is_null {
@@ -334,22 +332,21 @@ pub(crate) fn decode_rows_event_v2<'a>(
         Ok(())
     };
 
-    let mut cells: Vec<BinlogCellValue<'_>> = Vec::new();
-    let mut weights = Vec::new();
-    let mut kinds = Vec::new();
+    let rem_bytes = body.len().saturating_sub(off);
+    let min_ev = pcnt1.div_ceil(8).max(1) + if is_update { pcnt2.div_ceil(8).max(1) } else { 0 };
+    let est_rows = (rem_bytes / ncols.saturating_mul(4).max(min_ev).max(1)).clamp(1, 4096) * if is_update { 2 } else { 1 };
+    let mut cells: Vec<BinlogCellValue<'_>> = Vec::with_capacity(est_rows.saturating_mul(ncols).min(65_536));
+    let mut weights = Vec::with_capacity(est_rows);
+    let mut kinds = Vec::with_capacity(est_rows);
     while off < body.len() {
         let start_off = off;
         match event_type {
-            23 | 30 => {
-                read_image(body, &mut off, bm1, &mut cells)?;
-                weights.push(1i32);
-                kinds.push(RowKind::Insert as u8);
-            }
+            23 | 30 => { read_image(body, &mut off, bm1, pcnt1, &mut cells)?; weights.push(1i32); kinds.push(RowKind::Insert as u8); }
             24 | 31 => {
                 let before_start = cells.len();
-                read_image(body, &mut off, bm1, &mut cells)?;
+                read_image(body, &mut off, bm1, pcnt1, &mut cells)?;
                 let after_start = cells.len();
-                read_image(body, &mut off, bm2, &mut cells)?;
+                read_image(body, &mut off, bm2, pcnt2, &mut cells)?;
                 for col_i in 0..ncols {
                     if (bm2[col_i / 8] & (1 << (col_i % 8))) == 0
                         && (bm1[col_i / 8] & (1 << (col_i % 8))) != 0
@@ -358,21 +355,13 @@ pub(crate) fn decode_rows_event_v2<'a>(
                         cells[after_start + col_i] = cells[before_start + col_i].clone();
                     }
                 }
-                weights.push(-1i32);
-                kinds.push(RowKind::UpdateBefore as u8);
-                weights.push(1i32);
-                kinds.push(RowKind::UpdateAfter as u8);
+                weights.push(-1i32); kinds.push(RowKind::UpdateBefore as u8);
+                weights.push(1i32); kinds.push(RowKind::UpdateAfter as u8);
             }
-            25 | 32 => {
-                read_image(body, &mut off, bm1, &mut cells)?;
-                weights.push(-1i32);
-                kinds.push(RowKind::Delete as u8);
-            }
+            25 | 32 => { read_image(body, &mut off, bm1, pcnt1, &mut cells)?; weights.push(-1i32); kinds.push(RowKind::Delete as u8); }
             _ => return Err(MysqlError::Protocol(format!("unexpected rows event {event_type}"))),
         }
-        if off <= start_off {
-            return Err(MysqlError::Protocol("ROWS_EVENT_V2 made zero forward progress".into()));
-        }
+        if off <= start_off { return Err(MysqlError::Protocol("ROWS_EVENT_V2 made zero forward progress".into())); }
     }
     let schema_cols = reg.schema.fields().len();
     let has_omitted = (0..schema_cols.min(ncols)).any(|i| {

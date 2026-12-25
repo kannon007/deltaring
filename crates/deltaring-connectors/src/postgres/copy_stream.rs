@@ -98,7 +98,7 @@ impl<'a> PgRangeCopyIter<'a> {
             return Err(proto_err(e));
         }
 
-        let mut frame_buf = Vec::with_capacity(4096);
+        let mut frame_buf = Vec::with_capacity(64 * 1024);
         let mut pre_err: Option<String> = None;
         loop {
             let tag = match client.read_backend_frame_into(&mut frame_buf) {

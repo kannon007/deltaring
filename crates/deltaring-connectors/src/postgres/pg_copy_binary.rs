@@ -10,13 +10,13 @@ use arrow_array::builder::{
     Float32Builder, Float64Builder, Int16Builder, Int32Builder, Int64Builder, StringBuilder,
     StringViewBuilder, Time64MicrosecondBuilder, TimestampMicrosecondBuilder,
 };
-use arrow_array::{ArrayRef, BinaryArray, BinaryViewArray, RecordBatch, RecordBatchOptions, StringArray, StringViewArray};
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
 use crate::pg_wal::catalog::DiscoveredPgTable;
+pub use crate::pg_wal::pg_copy_text::PgCopyTextDecoder;
 use crate::pg_wal::pg_types::{PG_DATE_UNIX_OFFSET_DAYS, PG_OID_META_KEY, US_PER_DAY};
-use crate::pg_wal::tuple_text_builder::decode_text_rows_columnar;
 use crate::pg_wal::wire::{PgWalError, PG_EPOCH_UNIX_OFFSET_US};
 
 const PGCOPY_MAGIC: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
@@ -71,8 +71,9 @@ pub fn parse_pg_binary_numeric(bytes: &[u8], target_scale: i8, precision: u8) ->
     if neg { signed.checked_neg() } else { Some(signed) }
 }
 
-/// Converts a 16-byte PostgreSQL binary UUID into a 36-byte lowercase dashed hex string via stack LUT.
-pub fn parse_pg_binary_uuid(bytes: &[u8]) -> Option<String> {
+/// Converts a 16-byte PostgreSQL binary UUID into a 36-byte lowercase dashed ASCII stack buffer.
+#[inline]
+pub(crate) fn format_pg_binary_uuid_buf(bytes: &[u8]) -> Option<[u8; 36]> {
     if bytes.len() != 16 { return None; }
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let (mut out, mut p) = ([0u8; 36], 0usize);
@@ -80,6 +81,12 @@ pub fn parse_pg_binary_uuid(bytes: &[u8]) -> Option<String> {
         if matches!(i, 4 | 6 | 8 | 10) { out[p] = b'-'; p += 1; }
         out[p] = HEX[(b >> 4) as usize]; out[p + 1] = HEX[(b & 0x0f) as usize]; p += 2;
     }
+    Some(out)
+}
+
+/// Converts a 16-byte PostgreSQL binary UUID into a 36-byte lowercase dashed hex string via stack LUT.
+pub fn parse_pg_binary_uuid(bytes: &[u8]) -> Option<String> {
+    let out = format_pg_binary_uuid_buf(bytes)?;
     std::str::from_utf8(&out).ok().map(str::to_owned)
 }
 
@@ -116,7 +123,7 @@ pub(crate) fn format_pg_binary_numeric_text(bytes: &[u8]) -> Option<String> {
     Some(s)
 }
 
-fn normalize_schema(schema: &SchemaRef, use_string_view: bool) -> SchemaRef {
+pub(crate) fn normalize_copy_schema(schema: &SchemaRef, use_string_view: bool) -> SchemaRef {
     let fields: Vec<Arc<Field>> = schema.fields().iter().map(|f| {
         let dt = match (f.data_type(), use_string_view) {
             (DataType::Utf8View, false) => DataType::Utf8, (DataType::BinaryView, false) => DataType::Binary,
@@ -214,7 +221,10 @@ fn decode_str_cell(kind: StrWireKind, raw: &[u8], mut push: impl FnMut(Option<&s
     match kind {
         StrWireKind::Utf8 => match std::str::from_utf8(raw) { Ok(s) => { push(Some(s)); false } Err(_) => { push(None); true } },
         StrWireKind::Jsonb => match parse_pg_binary_jsonb(raw).and_then(|b| std::str::from_utf8(b).ok()) { Some(s) => { push(Some(s)); false } None => { push(None); true } },
-        StrWireKind::Uuid => match parse_pg_binary_uuid(raw) { Some(s) => { push(Some(&s)); false } None => { push(None); true } },
+        StrWireKind::Uuid => match format_pg_binary_uuid_buf(raw).and_then(|u| std::str::from_utf8(&u).ok().map(|s| { push(Some(s)); })) {
+            Some(()) => false,
+            None => { push(None); true }
+        },
         StrWireKind::NumericText => match format_pg_binary_numeric_text(raw) { Some(s) => { push(Some(&s)); false } None => { push(None); true } },
     }
 }
@@ -222,75 +232,126 @@ fn decode_str_cell(kind: StrWireKind, raw: &[u8], mut push: impl FnMut(Option<&s
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum BinState { Header, HeaderExt(usize), RowStart, FieldLen(usize), FieldData { col: usize, len: usize }, Done }
 
-/// Streaming PostgreSQL `COPY ... TO STDOUT (FORMAT binary)` decoder with arbitrary chunk framing.
+/// Streaming PostgreSQL `COPY ... TO STDOUT (FORMAT binary)` decoder with zero-copy slice fast path.
 pub struct PgCopyBinaryDecoder {
     schema: SchemaRef, batch_rows: usize, state: BinState, buf: Vec<u8>, pos: usize,
     builders: Vec<ColBuilder>, buffered_rows: usize, row_dirty: bool, dirty_rows: Vec<usize>,
+    trailing_after_eof: bool,
 }
 
 impl PgCopyBinaryDecoder {
     /// Creates a binary COPY decoder. When `use_string_view` is `false`, `Utf8View`/`BinaryView`
     /// fields are materialized directly as `Utf8`/`Binary` columns.
     pub fn new(schema: SchemaRef, batch_rows: usize, use_string_view: bool) -> Self {
-        Self { schema: normalize_schema(&schema, use_string_view), batch_rows: batch_rows.max(1), state: BinState::Header, buf: Vec::new(), pos: 0, builders: Vec::new(), buffered_rows: 0, row_dirty: false, dirty_rows: Vec::new() }
+        Self { schema: normalize_copy_schema(&schema, use_string_view), batch_rows: batch_rows.max(1), state: BinState::Header, buf: Vec::new(), pos: 0, builders: Vec::new(), buffered_rows: 0, row_dirty: false, dirty_rows: Vec::new(), trailing_after_eof: false }
     }
 
-    /// Feeds an arbitrary `CopyData` (`'d'`) byte slice and emits full `batch_rows` batches into `out`.
-    pub fn feed_chunk(&mut self, chunk: &[u8], out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
-        if chunk.is_empty() { return Ok(()); }
-        if self.state == BinState::Done { return Err(proto("trailing bytes after PGCOPY EOF marker")); }
-        if self.builders.is_empty() && !self.schema.fields().is_empty() { self.reset_builders()?; }
-        self.buf.extend_from_slice(chunk);
+    #[inline]
+    fn needed_bytes(&self) -> usize {
+        match self.state {
+            BinState::Header => 19, BinState::HeaderExt(ext) => ext,
+            BinState::RowStart => 2, BinState::FieldLen(_) => 4,
+            BinState::FieldData { len, .. } => len, BinState::Done => 0,
+        }
+    }
+
+    fn parse_slice(&mut self, data: &[u8], mut pos: usize, out: &mut Vec<DeltaBatch>) -> Result<usize, PgWalError> {
         let ncols = self.schema.fields().len();
         loop {
-            let avail = self.buf.len() - self.pos;
+            let avail = data.len() - pos;
             match self.state {
                 BinState::Header => {
                     if avail < 19 { break; }
-                    let s = &self.buf[self.pos..self.pos + 19];
+                    let s = &data[pos..pos + 19];
                     if &s[..11] != PGCOPY_MAGIC { return Err(proto("invalid PGCOPY binary signature")); }
                     let flags = u32::from_be_bytes([s[11], s[12], s[13], s[14]]);
                     if (flags & 0xFFFF_0000) != 0 { return Err(proto(format!("unsupported PGCOPY flags 0x{flags:08x}"))); }
                     let ext = u32::from_be_bytes([s[15], s[16], s[17], s[18]]) as usize;
-                    self.pos += 19;
+                    pos += 19;
                     self.state = if ext == 0 { BinState::RowStart } else { BinState::HeaderExt(ext) };
                 }
-                BinState::HeaderExt(ext) => { if avail < ext { break; } self.pos += ext; self.state = BinState::RowStart; }
+                BinState::HeaderExt(ext) => { if avail < ext { break; } pos += ext; self.state = BinState::RowStart; }
                 BinState::RowStart => {
                     if avail < 2 { break; }
-                    let n = i16::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-                    self.pos += 2;
-                    if n == -1 { self.state = BinState::Done; if self.pos < self.buf.len() { return Err(proto("trailing bytes after PGCOPY EOF marker")); } break; }
+                    let n = i16::from_be_bytes([data[pos], data[pos + 1]]);
+                    pos += 2;
+                    if n == -1 {
+                        self.state = BinState::Done;
+                        if pos < data.len() { self.trailing_after_eof = true; return Err(proto("trailing bytes after PGCOPY EOF marker")); }
+                        break;
+                    }
                     if n < 0 || (n as usize) != ncols { return Err(proto(format!("PGCOPY tuple column count {n} != schema {ncols}"))); }
                     self.row_dirty = false;
                     if ncols == 0 { self.complete_row(out)?; } else { self.state = BinState::FieldLen(0); }
                 }
                 BinState::FieldLen(col) => {
                     if avail < 4 { break; }
-                    let len = i32::from_be_bytes([self.buf[self.pos], self.buf[self.pos + 1], self.buf[self.pos + 2], self.buf[self.pos + 3]]);
-                    self.pos += 4;
+                    let len = i32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+                    pos += 4;
                     if len == -1 { self.builders[col].append_null(); self.advance_col(col, ncols, out)?; }
                     else if len < -1 { return Err(proto(format!("invalid PGCOPY field length {len}"))); }
                     else { self.state = BinState::FieldData { col, len: len as usize }; }
                 }
                 BinState::FieldData { col, len } => {
                     if avail < len { break; }
-                    let end = self.pos + len;
-                    self.row_dirty |= self.builders[col].append_bin(&self.buf[self.pos..end]);
-                    self.pos = end;
+                    self.row_dirty |= self.builders[col].append_bin(&data[pos..pos + len]);
+                    pos += len;
                     self.advance_col(col, ncols, out)?;
                 }
                 BinState::Done => break,
             }
         }
-        if self.pos == self.buf.len() { self.buf.clear(); self.pos = 0; }
-        else if self.pos >= 4096 || self.pos * 2 >= self.buf.len() { self.buf.drain(..self.pos); self.pos = 0; }
+        Ok(pos)
+    }
+
+    /// Feeds an arbitrary `CopyData` (`'d'`) byte slice and emits full `batch_rows` batches into `out`.
+    /// Parses directly from `chunk` whenever `self.buf` is empty, buffering only incomplete tail bytes.
+    pub fn feed_chunk(&mut self, chunk: &[u8], out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
+        if chunk.is_empty() { return Ok(()); }
+        if self.state == BinState::Done { self.trailing_after_eof = true; return Err(proto("trailing bytes after PGCOPY EOF marker")); }
+        if self.builders.is_empty() && !self.schema.fields().is_empty() { self.reset_builders()?; }
+        let mut off = 0usize;
+        if self.pos < self.buf.len() {
+            let need = self.needed_bytes().saturating_sub(self.buf.len() - self.pos);
+            let take = need.min(chunk.len());
+            self.buf.extend_from_slice(&chunk[..take]);
+            off = take;
+            if self.buf.len() - self.pos < self.needed_bytes() { return Ok(()); }
+            let buf = std::mem::take(&mut self.buf);
+            let start = self.pos;
+            self.pos = 0;
+            let res = self.parse_slice(&buf, start, out);
+            match res {
+                Ok(consumed) => {
+                    let mut b = buf;
+                    if consumed < b.len() { b.drain(..consumed); self.buf = b; } else { if b.capacity() > 1024 * 1024 { b = Vec::new(); } else { b.clear(); } self.buf = b; }
+                }
+                Err(e) => { self.buf = buf; self.pos = start; return Err(e); }
+            }
+            if self.state == BinState::Done {
+                if off < chunk.len() { self.trailing_after_eof = true; return Err(proto("trailing bytes after PGCOPY EOF marker")); }
+                return Ok(());
+            }
+        }
+        if off < chunk.len() {
+            let tail = &chunk[off..];
+            if self.buf.is_empty() {
+                let consumed = self.parse_slice(tail, 0, out)?;
+                if consumed < tail.len() { self.buf.extend_from_slice(&tail[consumed..]); self.pos = 0; }
+            } else {
+                self.buf.extend_from_slice(tail);
+                let buf = std::mem::take(&mut self.buf);
+                let consumed = self.parse_slice(&buf, 0, out)?;
+                let mut b = buf;
+                if consumed < b.len() { b.drain(..consumed); self.buf = b; } else { b.clear(); self.buf = b; }
+            }
+        }
         Ok(())
     }
 
     pub fn finish(&mut self, out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
         if self.state != BinState::Done { return Err(proto("unexpected EOF before PGCOPY binary trailer (-1)")); }
-        if self.pos < self.buf.len() { return Err(proto("trailing bytes after PGCOPY EOF marker")); }
+        if self.trailing_after_eof || self.pos < self.buf.len() { return Err(proto("trailing bytes after PGCOPY EOF marker")); }
         if self.buffered_rows > 0 { self.flush_batch(out)?; }
         Ok(())
     }
@@ -323,76 +384,6 @@ impl PgCopyBinaryDecoder {
         if self.state != BinState::Done && !self.schema.fields().is_empty() { self.reset_builders()?; }
         Ok(())
     }
-}
-
-/// Streaming PostgreSQL `COPY ... TO STDOUT (FORMAT text)` fallback decoder.
-pub struct PgCopyTextDecoder {
-    view_schema: SchemaRef, out_schema: SchemaRef, use_string_view: bool, batch_rows: usize,
-    line_buf: Vec<u8>, rows: Vec<Vec<Option<Vec<u8>>>>, done: bool,
-}
-
-impl PgCopyTextDecoder {
-    /// Creates a streaming text COPY decoder for `schema`.
-    pub fn new(schema: SchemaRef, batch_rows: usize, use_string_view: bool) -> Self {
-        Self { view_schema: normalize_schema(&schema, true), out_schema: normalize_schema(&schema, use_string_view), use_string_view, batch_rows: batch_rows.max(1), line_buf: Vec::new(), rows: Vec::new(), done: false }
-    }
-    /// Feeds an arbitrary byte slice from text `CopyData` (`'d'`) and emits full batches into `out`.
-    pub fn feed_chunk(&mut self, chunk: &[u8], out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
-        if chunk.is_empty() || self.done { return Ok(()); }
-        self.line_buf.extend_from_slice(chunk);
-        let mut start = 0usize;
-        while let Some(rel) = self.line_buf[start..].iter().position(|&b| b == b'\n') {
-            let line = &self.line_buf[start..start + rel]; start += rel + 1;
-            if line == b"\\." { self.done = true; break; }
-            self.rows.push(line.split(|&b| b == b'\t').map(unescape_copy_field).collect());
-            if self.rows.len() >= self.batch_rows { self.flush_batch(out)?; }
-        }
-        if start > 0 { self.line_buf.drain(..start); }
-        Ok(())
-    }
-    /// Flushes any trailing unterminated line and buffered rows into `out`.
-    pub fn finish(&mut self, out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
-        if !self.done && !self.line_buf.is_empty() {
-            let line = std::mem::take(&mut self.line_buf);
-            if line != b"\\." { self.rows.push(line.split(|&b| b == b'\t').map(unescape_copy_field).collect()); }
-        }
-        if !self.rows.is_empty() { self.flush_batch(out)?; }
-        Ok(())
-    }
-    fn flush_batch(&mut self, out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
-        let rows = std::mem::take(&mut self.rows);
-        let mut batch = decode_text_rows_columnar(&self.view_schema, &rows, 0, 0, 0, 0, 0, 0)?;
-        if !self.use_string_view {
-            let cols: Vec<ArrayRef> = batch.payload.columns().iter().map(|col| match col.data_type() {
-                DataType::Utf8View => Arc::new(col.as_any().downcast_ref::<StringViewArray>().unwrap().iter().collect::<StringArray>()) as ArrayRef,
-                DataType::BinaryView => Arc::new(col.as_any().downcast_ref::<BinaryViewArray>().unwrap().iter().collect::<BinaryArray>()) as ArrayRef,
-                _ => Arc::clone(col),
-            }).collect();
-            batch.payload = RecordBatch::try_new_with_options(Arc::clone(&self.out_schema), cols, &RecordBatchOptions::new().with_row_count(Some(batch.payload.num_rows())))?;
-        }
-        out.push(batch);
-        Ok(())
-    }
-}
-
-fn unescape_copy_field(raw: &[u8]) -> Option<Vec<u8>> {
-    if raw == b"\\N" { return None; }
-    if !raw.contains(&b'\\') { return Some(raw.to_vec()); }
-    let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0usize);
-    while i < raw.len() {
-        if raw[i] != b'\\' { out.push(raw[i]); i += 1; continue; }
-        i += 1;
-        if i >= raw.len() { out.push(b'\\'); break; }
-        match raw[i] {
-            b'b' => { out.push(0x08); i += 1; } b'f' => { out.push(0x0C); i += 1; } b'n' => { out.push(b'\n'); i += 1; }
-            b'r' => { out.push(b'\r'); i += 1; } b't' => { out.push(b'\t'); i += 1; } b'v' => { out.push(0x0B); i += 1; }
-            b'\\' => { out.push(b'\\'); i += 1; }
-            b'x' => { i += 1; let (mut v, mut n) = (0u8, 0u8); while n < 2 && i < raw.len() { let Some(d) = (raw[i] as char).to_digit(16) else { break; }; v = (v << 4) | (d as u8); i += 1; n += 1; } out.push(if n > 0 { v } else { b'x' }); }
-            b'0'..=b'7' => { let (mut v, mut n) = (0u8, 0u8); while n < 3 && i < raw.len() && (b'0'..=b'7').contains(&raw[i]) { v = v.wrapping_shl(3) | (raw[i] - b'0'); i += 1; n += 1; } out.push(v); }
-            other => { out.push(other); i += 1; }
-        }
-    }
-    Some(out)
 }
 
 #[cfg(test)]
@@ -532,7 +523,7 @@ mod tests {
         }
         wire.extend_from_slice(&(-1i16).to_be_bytes());
 
-        for chunk_size in [1usize, 7usize] {
+        for chunk_size in [1usize, 2usize, 3usize, 7usize, 19usize, 64usize, wire.len()] {
             let mut dec = PgCopyBinaryDecoder::new(Arc::clone(&schema), 2, true);
             let mut out = Vec::new();
             for chunk in wire.chunks(chunk_size) {

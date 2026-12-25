@@ -5,7 +5,7 @@ use arrow_array::{
 };
 use arrow_buffer::{BooleanBuffer, ScalarBuffer};
 use arrow_cast::{cast, cast_with_options, CastOptions};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::dlq::{
     merge_dlq_masks, split_valid_and_dlq, split_valid_and_dlq_with_weights, DlqEntry, DlqErrorCode,
@@ -105,13 +105,12 @@ impl DeltaBatch {
         self.z_weights.as_ref().map_or(1, |w| w[row])
     }
 
-    fn lookup_column(&self, name: &str) -> Result<ArrayRef, CoreError> {
-        let idx = self
-            .payload
+    #[inline]
+    fn column_index(&self, name: &str) -> Result<usize, CoreError> {
+        self.payload
             .schema()
             .index_of(name)
-            .map_err(|_| CoreError::ColumnNotFound(name.to_string()))?;
-        Ok(Arc::clone(self.payload.column(idx)))
+            .map_err(|_| CoreError::ColumnNotFound(name.to_string()))
     }
 
     fn cast_safe_column(src: &ArrayRef, target: &DataType) -> Result<ArrayRef, CoreError> {
@@ -135,7 +134,7 @@ impl DeltaBatch {
 
     /// Lifetime-free `StringViewArray` handle clone (`O(1)` `Arc` bump, zero string byte copy).
     pub fn col_str_view(&self, name: &str) -> Result<StringViewArray, CoreError> {
-        let col = self.lookup_column(name)?;
+        let col = self.payload.column(self.column_index(name)?);
         col.as_any().downcast_ref::<StringViewArray>().cloned().ok_or_else(|| {
             CoreError::TypeMismatch {
                 column: name.to_string(),
@@ -150,7 +149,13 @@ impl DeltaBatch {
     /// Newly faulted rows set the 1-bit `dlq_mask` and substitute `0.0`; pre-existing dirty rows
     /// are sanitized to `0.0` without duplicating `DlqEntry`.
     pub fn col_f64_or_dlq(&mut self, name: &str) -> Result<Float64Array, CoreError> {
-        let src = self.lookup_column(name)?;
+        let idx = self.column_index(name)?;
+        if let Some(f64_arr) = self.payload.column(idx).as_any().downcast_ref::<Float64Array>() {
+            if f64_arr.null_count() == 0 && f64_arr.values().iter().all(|v| v.is_finite()) {
+                return Ok(f64_arr.clone());
+            }
+        }
+        let src = Arc::clone(self.payload.column(idx));
         let rows = self.num_rows();
         let casted = Self::cast_safe_column(&src, &DataType::Float64)?;
         let f64_arr = casted.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
@@ -197,7 +202,13 @@ impl DeltaBatch {
 
     /// Reads an `Int64Array` column, marking newly faulted `NULL`/unparseable rows into `dlq_mask`.
     pub fn col_i64_or_dlq(&mut self, name: &str) -> Result<Int64Array, CoreError> {
-        let src = self.lookup_column(name)?;
+        let idx = self.column_index(name)?;
+        if let Some(i64_arr) = self.payload.column(idx).as_any().downcast_ref::<Int64Array>() {
+            if i64_arr.null_count() == 0 {
+                return Ok(i64_arr.clone());
+            }
+        }
+        let src = Arc::clone(self.payload.column(idx));
         let rows = self.num_rows();
         let casted = Self::cast_safe_column(&src, &DataType::Int64)?;
         let i64_arr = casted.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
@@ -301,13 +312,36 @@ impl DeltaBatch {
         Ok(self)
     }
 
+    /// Appends a pre-normalized column using a caller-cached `out_schema`, avoiding per-frame
+    /// `Field` / `Schema` / metadata allocations on the hot path.
+    #[inline]
+    pub fn with_prevalidated_column(
+        mut self,
+        out_schema: SchemaRef,
+        col: ArrayRef,
+    ) -> Result<Self, CoreError> {
+        let rows = self.num_rows();
+        if col.len() != rows {
+            return Err(CoreError::MaskLengthMismatch { expected: rows, actual: col.len() });
+        }
+        if matches!(
+            col.data_type(),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+        ) {
+            let name = out_schema.fields().last().map_or_else(String::new, |f| f.name().clone());
+            return Err(CoreError::NonViewColumn { column: name, actual: format!("{:?}", col.data_type()) });
+        }
+        let mut cols = Vec::with_capacity(self.payload.num_columns() + 1);
+        cols.extend_from_slice(self.payload.columns());
+        cols.push(col);
+        let opts = RecordBatchOptions::new().with_row_count(Some(rows));
+        self.payload = RecordBatch::try_new_with_options(out_schema, cols, &opts)?;
+        Ok(self)
+    }
+
     /// Appends or replaces column `name`, preserving existing field nullability on replacement.
     pub fn with_column(self, name: &str, col: ArrayRef) -> Result<Self, CoreError> {
-        let existing_nullable = self
-            .payload
-            .schema()
-            .field_with_name(name)
-            .is_ok_and(|f| f.is_nullable());
+        let existing_nullable = self.payload.schema().field_with_name(name).is_ok_and(|f| f.is_nullable());
         self.with_column_nullable(name, col, existing_nullable)
     }
 
@@ -318,10 +352,27 @@ impl DeltaBatch {
 
     /// Partitions this batch into `(valid_payload, valid_z_weights, optional_dlq_payload)`.
     pub fn split_for_egress_with_weights(&self) -> Result<EgressSplitWithWeights, CoreError> {
-        split_valid_and_dlq_with_weights(
-            &self.payload,
-            self.dlq_mask.as_ref(),
-            self.z_weights.as_ref(),
-        )
+        split_valid_and_dlq_with_weights(&self.payload, self.dlq_mask.as_ref(), self.z_weights.as_ref())
+    }
+
+    /// Owned zero-clone egress partition: moves `payload` and `z_weights` directly without
+    /// cloning when no dirty rows exist, falling back to vectorized DLQ filtering otherwise.
+    #[inline]
+    pub fn into_egress_with_weights(self) -> Result<EgressSplitWithWeights, CoreError> {
+        let rows = self.payload.num_rows();
+        if let Some(ref w) = self.z_weights {
+            if w.len() != rows {
+                return Err(CoreError::MaskLengthMismatch { expected: rows, actual: w.len() });
+            }
+        }
+        match self.dlq_mask {
+            None => Ok((self.payload, self.z_weights, None)),
+            Some(ref mask) if mask.len() == rows && mask.count_set_bits() == 0 => {
+                Ok((self.payload, self.z_weights, None))
+            }
+            Some(ref mask) => split_valid_and_dlq_with_weights(
+                &self.payload, Some(mask), self.z_weights.as_ref(),
+            ),
+        }
     }
 }

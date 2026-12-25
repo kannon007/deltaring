@@ -15,7 +15,7 @@ use crate::mode_b::{
     strip_mode_b_prefix, strip_scratch_prefix, KeyPage, KvBackend, KvPairs, ScanPage, StateStore,
 };
 use crate::overlay_state::{
-    decode_u64_be, decode_undo_key, scan_merged_prefix_page, OverlayState, UndoRecord,
+    decode_u64_be, decode_undo_key, scan_merged_prefix_page, OverlayState, StackKeyBuf, UndoRecord,
     META_COMMITTED_EPOCH, META_UNDO_BASE_EPOCH, META_UNDO_PREFIX,
 };
 use crate::overlay_undo::{
@@ -128,12 +128,13 @@ impl<B: KvBackend> EpochOverlayStore<B> {
 
 impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
     fn get(&self, vnode: u16, slot: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        let phys = encode_mode_b_key(vnode, slot, key);
+        let phys = StackKeyBuf::encode_mode_b(vnode, slot, key);
+        let phys_slice = phys.as_slice();
         let overlay = self.overlay_read()?;
-        if let Some(v_opt) = overlay.lookup(&phys) {
+        if let Some(v_opt) = overlay.lookup(phys_slice) {
             return Ok(v_opt.clone());
         }
-        self.backend.backend_get(&phys)
+        self.backend.backend_get(phys_slice)
     }
 
     fn multi_get(&self, vnode: u16, slot: u16, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> {
@@ -142,11 +143,11 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
         let overlay = self.overlay_read()?;
         let mut misses: Vec<(usize, Vec<u8>)> = Vec::new();
         for (idx, &key) in keys.iter().enumerate() {
-            let phys = encode_mode_b_key(vnode, slot, key);
-            if let Some(v_opt) = overlay.lookup(&phys) {
+            let phys = StackKeyBuf::encode_mode_b(vnode, slot, key);
+            if let Some(v_opt) = overlay.lookup(phys.as_slice()) {
                 out[idx] = v_opt.clone();
             } else {
-                misses.push((idx, phys));
+                misses.push((idx, phys.into_vec()));
             }
         }
         if !misses.is_empty() {
@@ -191,10 +192,12 @@ impl<B: KvBackend> StateStore for EpochOverlayStore<B> {
         scan_merged_prefix_page(&self.backend, &overlay.map, &phys_prefix, after_phys.as_deref(), max_items, max_bytes)
     }
     fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), CoreError> {
-        self.backend.backend_scratch_put(&encode_scratch_key(ns, key), val)
+        let phys = StackKeyBuf::encode_scratch(ns, key);
+        self.backend.backend_scratch_put(phys.as_slice(), val)
     }
     fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.backend.backend_scratch_get(&encode_scratch_key(ns, key))
+        let phys = StackKeyBuf::encode_scratch(ns, key);
+        self.backend.backend_scratch_get(phys.as_slice())
     }
     fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), CoreError> {
         if keys.is_empty() { return Ok(()); }

@@ -76,12 +76,13 @@ pub fn slice_into_deltaring_frames(
     if total == 0 {
         return Ok(Vec::new());
     }
+    let weights_buf: Option<ScalarBuffer<i32>> = z_weights.map(|w| ScalarBuffer::from(w.to_vec()));
     let mut out = Vec::with_capacity(total.div_ceil(chunk_rows));
     let mut offset = 0;
     while offset < total {
         let len = (total - offset).min(chunk_rows);
         let sub_batch = payload.slice(offset, len);
-        let sub_weights = z_weights.map(|w| ScalarBuffer::from(w[offset..offset + len].to_vec()));
+        let sub_weights = weights_buf.as_ref().map(|w| w.slice(offset, len));
         let mut env = base_envelope;
         env.row_count = len as u32;
         if offset + len < total {

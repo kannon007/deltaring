@@ -2,10 +2,28 @@
 
 use std::collections::HashMap;
 
+use arrow_array::RecordBatch;
+use arrow_buffer::ScalarBuffer;
 use deltaring_core::{frame_flags, CoreError, DeltaBatch, DlqErrorCode, EpochIronLedger, FrameKind};
 use deltaring_state::{snapshot_group_of, SNAPSHOT_GROUPS};
 
 use crate::executor::DeterministicRingRuntime;
+
+pub(crate) type SplitEgress =
+    (RecordBatch, Option<ScalarBuffer<i32>>, Option<(RecordBatch, Vec<DlqErrorCode>)>);
+
+/// Owned egress split pairing any DLQ batch with per-row [`DlqErrorCode`]s while avoiding
+/// `RecordBatch` / `ScalarBuffer` clones on clean frames.
+#[inline]
+pub(crate) fn split_egress_owned(batch: DeltaBatch) -> Result<SplitEgress, CoreError> {
+    let dlq_codes = batch
+        .dlq_mask
+        .as_ref()
+        .map(|_| extract_dlq_codes(&batch, batch.dlq_count()));
+    let (v, w, dlq_opt) = batch.into_egress_with_weights()?;
+    let dlq_pair = dlq_opt.map(|b| (b, dlq_codes.unwrap_or_default()));
+    Ok((v, w, dlq_pair))
+}
 
 pub(crate) fn fold_ledger_into(acc: &mut EpochIronLedger, l: &EpochIronLedger) {
     acc.epoch_id = acc.epoch_id.max(l.epoch_id);
@@ -138,16 +156,17 @@ impl DeterministicRingRuntime {
                     }
                     Ok(())
                 } else {
-                    let (pre, existed) =
-                        (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
-                    let r = self.run_data_pipeline(frame, true).map(|_| ());
+                    let (mut mutated, mut existed) = (false, true);
+                    let r = self
+                        .run_data_pipeline(frame, true, &mut mutated, &mut existed)
+                        .map(|_| ());
                     if r.is_err() {
-                        if self.vnode_gen(vid) != pre {
+                        if mutated {
                             self.mark_tainted();
                         } else if !existed {
                             self.state_shards.remove_shard(vid);
                         }
-                    } else if self.vnode_gen(vid) != pre {
+                    } else if mutated {
                         self.state_shards.mark_group_mutated(vid);
                     }
                     r

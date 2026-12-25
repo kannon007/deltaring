@@ -7,7 +7,58 @@ use std::sync::Arc;
 
 use deltaring_core::CoreError;
 
-use crate::mode_b::{next_prefix_bound, strip_mode_b_prefix, KvBackend, ScanPage};
+use crate::mode_b::{
+    encode_mode_b_key, encode_scratch_key, next_prefix_bound, strip_mode_b_prefix, KvBackend,
+    ScanPage, MODE_B_HEADER_BYTES, SCRATCH_HEADER_BYTES,
+};
+
+const STACK_KEY_CAP: usize = 256;
+
+/// Stack-backed physical Mode-B / scratch key avoiding heap allocation for keys `<= 252B`.
+pub(crate) struct StackKeyBuf {
+    stack: [u8; STACK_KEY_CAP],
+    len: usize,
+    heap: Vec<u8>,
+}
+
+impl StackKeyBuf {
+    #[inline]
+    pub(crate) fn encode_mode_b(vnode: u16, slot: u16, user_key: &[u8]) -> Self {
+        let total = MODE_B_HEADER_BYTES + user_key.len();
+        if total <= STACK_KEY_CAP {
+            let mut stack = [0u8; STACK_KEY_CAP];
+            stack[0..2].copy_from_slice(&vnode.to_be_bytes());
+            stack[2..4].copy_from_slice(&slot.to_be_bytes());
+            stack[4..total].copy_from_slice(user_key);
+            Self { stack, len: total, heap: Vec::new() }
+        } else {
+            Self { stack: [0u8; STACK_KEY_CAP], len: 0, heap: encode_mode_b_key(vnode, slot, user_key) }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn encode_scratch(ns: u16, user_key: &[u8]) -> Self {
+        let total = SCRATCH_HEADER_BYTES + user_key.len();
+        if total <= STACK_KEY_CAP {
+            let mut stack = [0u8; STACK_KEY_CAP];
+            stack[0..2].copy_from_slice(&ns.to_be_bytes());
+            stack[2..total].copy_from_slice(user_key);
+            Self { stack, len: total, heap: Vec::new() }
+        } else {
+            Self { stack: [0u8; STACK_KEY_CAP], len: 0, heap: encode_scratch_key(ns, user_key) }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        if self.heap.is_empty() { &self.stack[..self.len] } else { self.heap.as_slice() }
+    }
+
+    #[inline]
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        if self.heap.is_empty() { self.stack[..self.len].to_vec() } else { self.heap }
+    }
+}
 
 pub(crate) const META_COMMITTED_EPOCH: &[u8] = b"__committed_epoch";
 pub(crate) const META_UNDO_BASE_EPOCH: &[u8] = b"__undo_base_epoch";
@@ -139,9 +190,11 @@ impl OverlayState {
     }
     /// Inserts a mutation into the overlay, recording its prior entry if a savepoint is active.
     pub(crate) fn insert_with_undo(&mut self, key: Vec<u8>, val: Option<Vec<u8>>) {
-        let prev = self.map.insert(key.clone(), val);
         if let Some(ref mut log) = self.savepoint_undo {
+            let prev = self.map.insert(key.clone(), val);
             log.push((key, prev));
+        } else {
+            self.map.insert(key, val);
         }
     }
 

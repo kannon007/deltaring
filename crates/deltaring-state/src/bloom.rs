@@ -129,7 +129,12 @@ impl PrefixBloomFilter {
     #[inline]
     fn probe_params(&self, key: &[u8]) -> (usize, usize, usize) {
         let h1 = deterministic_hash64(key);
-        let block_idx = (h1 % (self.blocks.len() as u64)) as usize;
+        let n = self.blocks.len() as u64;
+        let block_idx = if n.is_power_of_two() {
+            (h1 & (n - 1)) as usize
+        } else {
+            (h1 % n) as usize
+        };
         let h2 = splitmix64(h1 ^ 0x9e37_79b9_7f4a_7c15) | 1;
         let a = (h1 >> 32) as usize;
         let b = ((h2 & 0xFFFF_FFFF) | 1) as usize;

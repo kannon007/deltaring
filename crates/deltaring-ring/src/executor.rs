@@ -15,7 +15,7 @@ use deltaring_state::{
 use crate::alp_export::export_batches_to_alp_parquet;
 use crate::barriers::SchemaEvolutionAligner;
 use crate::checkpoint_manifest::SkewCombinerSnapshot;
-use crate::executor_catchup::{extract_dlq_codes, fold_ledger_into};
+use crate::executor_catchup::{fold_ledger_into, split_egress_owned, SplitEgress};
 use crate::export::{accumulate_numeric_checksum, export_batches_to_parquet};
 use crate::operator::{run_checked_process, run_checked_watermark};
 pub use crate::operator::{EvalContext, OperatorCartridge};
@@ -34,8 +34,6 @@ pub struct EpochBarrierMeta {
 /// Maximum recent per-epoch ledgers retained in RAM and `manifest.json` (older epochs fold into `cumulative_ledger`).
 pub const DEFAULT_MAX_RETAINED_SEALED_LEDGERS: usize = 256;
 
-type SplitEgress = (RecordBatch, Option<ScalarBuffer<i32>>, Option<(RecordBatch, Vec<DlqErrorCode>)>);
-
 /// Pure synchronous deterministic compute ring runtime (`deltaring-ring`).
 pub struct DeterministicRingRuntime {
     pub state_shards: StaggeredStateShardMap,
@@ -43,6 +41,8 @@ pub struct DeterministicRingRuntime {
     initial_schema: Option<(SchemaRef, u32)>,
     barrier_meta: BTreeMap<u64, EpochBarrierMeta>,
     operators: Vec<Box<dyn OperatorCartridge>>,
+    all_assoc: bool,
+    force_cancel_enabled: bool,
     checksum_column: Option<String>,
     skew_combiner: Option<AutoSkewCombiner>,
     pub(crate) current_watermark_ts: i64,
@@ -67,9 +67,13 @@ impl DeterministicRingRuntime {
         checksum_column: Option<String>,
     ) -> Self {
         let initial_schema = initial_aligner.as_ref().map(|a| (a.active_schema().clone(), a.active_schema_ver()));
+        let all_assoc = !operators.is_empty() && operators.iter().all(|op| op.contract().is_associative);
+        let force_cancel_enabled =
+            all_assoc && operators.first().is_some_and(|op| op.enable_intra_batch_zset_cancel());
         Self {
             state_shards: StaggeredStateShardMap::new(), schema_aligner: initial_aligner, initial_schema,
-            barrier_meta: BTreeMap::new(), operators, checksum_column, skew_combiner: None,
+            barrier_meta: BTreeMap::new(), operators, all_assoc, force_cancel_enabled,
+            checksum_column, skew_combiner: None,
             current_watermark_ts: i64::MIN,
             current_ledger: EpochIronLedger::new(0), cumulative_ledger: EpochIronLedger::new(0),
             last_sealed_epoch_id: 0, max_retained_sealed_ledgers: DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
@@ -186,12 +190,16 @@ impl DeterministicRingRuntime {
         Ok((out_batches, ctx))
     }
 
-    pub(crate) fn run_data_pipeline(&mut self, mut frame: DeltaBatch, apply_skew_combiner: bool) -> Result<(DeltaBatch, EvalContext), CoreError> {
+    pub(crate) fn run_data_pipeline(
+        &mut self,
+        mut frame: DeltaBatch,
+        apply_skew_combiner: bool,
+        out_mutated: &mut bool,
+        out_existed: &mut bool,
+    ) -> Result<(DeltaBatch, EvalContext), CoreError> {
         if let Some(ref aligner) = self.schema_aligner { frame = aligner.align_batch(frame)?; }
         let mut ctx = EvalContext { epoch_id: frame.envelope.epoch_id, watermark_ts: self.current_watermark_ts, filtered_rows: 0, synthesized_rows: 0 };
-        let all_assoc = !self.operators.is_empty() && self.operators.iter().all(|op| op.contract().is_associative);
-        let force_cancel = self.operators.first().is_some_and(|op| op.enable_intra_batch_zset_cancel()) && all_assoc && frame.z_weights.is_some();
-        if force_cancel {
+        if self.force_cancel_enabled && frame.z_weights.is_some() {
             if apply_skew_combiner {
                 if let Some(ref mut combiner) = self.skew_combiner { combiner.observe_only(&frame)?; }
             }
@@ -199,15 +207,23 @@ impl DeterministicRingRuntime {
             (frame, ctx.filtered_rows) = (consolidated, ctx.filtered_rows + eliminated);
         } else if apply_skew_combiner {
             if let Some(ref mut combiner) = self.skew_combiner {
-                let (next, elim, _) = combiner.maybe_combine(frame, all_assoc)?;
+                let (next, elim, _) = combiner.maybe_combine(frame, self.all_assoc)?;
                 (frame, ctx.filtered_rows) = (next, ctx.filtered_rows + elim);
             }
         }
-        let shard_state = self.state_shards.shard_mut(frame.envelope.vnode_id);
+        if self.operators.is_empty() { return Ok((frame, ctx)); }
+        let (shard_state, existed) = self.state_shards.shard_mut_with_existed(frame.envelope.vnode_id);
+        *out_existed = existed;
+        let pre_gen = shard_state.total_mutation_gen();
+        let mut pipe_res = Ok(frame);
         for (idx, op) in self.operators.iter_mut().enumerate() {
-            frame = run_checked_process(op.as_mut(), &mut ctx, frame, shard_state.slot_mut(idx))?;
+            match pipe_res {
+                Ok(f) => pipe_res = run_checked_process(op.as_mut(), &mut ctx, f, shard_state.slot_mut(idx)),
+                Err(_) => break,
+            }
         }
-        Ok((frame, ctx))
+        *out_mutated = shard_state.total_mutation_gen() != pre_gen;
+        pipe_res.map(|f| (f, ctx))
     }
 
     /// Drains all currently queued frames from a Wait-Free `rtrb` SPSC consumer.
@@ -279,10 +295,8 @@ impl DeterministicRingRuntime {
             let (mut staged_egress, mut total_filtered, mut total_synthesized) = (Vec::new(), 0u64, 0u64);
             for &(vid, _, _) in &pre_gens {
                 let (batches, ctx) = rt.run_watermark_pipeline(vid, epoch_id, wm)?;
-                for batch in &batches {
-                    let (v, w, dlq_opt) = batch.split_for_egress_with_weights()?;
-                    let dlq_pair = dlq_opt.map(|b| { let c = extract_dlq_codes(batch, b.num_rows()); (b, c) });
-                    staged_egress.push((v, w, dlq_pair));
+                for batch in batches {
+                    staged_egress.push(split_egress_owned(batch)?);
                 }
                 total_filtered += ctx.filtered_rows;
                 total_synthesized += ctx.synthesized_rows;
@@ -343,21 +357,19 @@ impl DeterministicRingRuntime {
                 let source_rows = frame.num_rows() as u64;
                 if source_rows == 0 { Ok(()) } else {
                     let vid = frame.envelope.vnode_id;
-                    let (pre_gen, existed) = (self.vnode_gen(vid), self.state_shards.shard(vid).is_some());
+                    let (mut mutated, mut existed) = (false, true);
                     let step_res = self.with_mode_b_savepoint(|rt| {
-                        let (out_frame, ctx) = rt.run_data_pipeline(frame, true)?;
-                        let (v, w, dlq_opt) = out_frame.split_for_egress_with_weights()?;
-                        let dlq_pair = dlq_opt.map(|b| { let c = extract_dlq_codes(&out_frame, b.num_rows()); (b, c) });
-                        rt.apply_split_egress((v, w, dlq_pair));
+                        let (out_frame, ctx) = rt.run_data_pipeline(frame, true, &mut mutated, &mut existed)?;
+                        rt.apply_split_egress(split_egress_owned(out_frame)?);
                         rt.current_ledger.source_rows += source_rows;
                         rt.current_ledger.filtered_rows += ctx.filtered_rows;
                         rt.current_ledger.synthesized_rows += ctx.synthesized_rows;
                         Ok(())
                     });
                     if step_res.is_err() {
-                        if self.vnode_gen(vid) != pre_gen { self.tainted = true; }
+                        if mutated { self.tainted = true; }
                         else if !existed { self.state_shards.remove_shard(vid); }
-                    } else if self.vnode_gen(vid) != pre_gen {
+                    } else if mutated {
                         self.state_shards.mark_group_mutated(vid);
                     }
                     step_res

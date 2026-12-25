@@ -120,11 +120,9 @@ impl KvBackend for FjallBackend {
 
     fn backend_scan_meta_keys(&self, meta_prefix: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
         let mut out = Vec::new();
-        for item in self.meta.keys() {
-            let k = item.map_err(|e| map_fjall_err("meta.keys", e))?;
-            if k.as_ref().starts_with(meta_prefix) {
-                out.push(k.as_ref().to_vec());
-            }
+        for item in self.meta.prefix(meta_prefix) {
+            let (k, _) = item.map_err(|e| map_fjall_err("meta.prefix", e))?;
+            out.push(k.as_ref().to_vec());
         }
         Ok(out)
     }

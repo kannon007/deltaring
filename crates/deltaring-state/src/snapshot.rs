@@ -52,9 +52,9 @@ pub struct VNodeState {
     pub vnode_id: u16,
     pub slot_id: u16,
     pub index: VNodeEntityIndex,
-    pub(crate) f64_cols: BTreeMap<String, VNodePagedColumn<f64>>,
-    pub(crate) i64_cols: BTreeMap<String, VNodePagedColumn<i64>>,
-    pub(crate) blob_cols: BTreeMap<String, VNodeBlobColumn>,
+    pub(crate) f64_cols: Vec<(String, VNodePagedColumn<f64>)>,
+    pub(crate) i64_cols: Vec<(String, VNodePagedColumn<i64>)>,
+    pub(crate) blob_cols: Vec<(String, VNodeBlobColumn)>,
     pub(crate) scalars_i64: BTreeMap<String, i64>,
     pub(crate) meta_blobs: BTreeMap<String, Arc<[u8]>>,
     pub(crate) extra_slots: Vec<VNodeState>,
@@ -101,9 +101,9 @@ impl VNodeState {
             vnode_id,
             slot_id,
             index: VNodeEntityIndex::new(),
-            f64_cols: BTreeMap::new(),
-            i64_cols: BTreeMap::new(),
-            blob_cols: BTreeMap::new(),
+            f64_cols: Vec::new(),
+            i64_cols: Vec::new(),
+            blob_cols: Vec::new(),
             scalars_i64: BTreeMap::new(),
             meta_blobs: BTreeMap::new(),
             extra_slots: Vec::new(),
@@ -197,9 +197,9 @@ impl VNodeState {
         let hwm = self.index.high_water_mark();
         if hwm == 0 { return; }
         let max_eid = hwm - 1;
-        for col in self.f64_cols.values_mut() { col.ensure_capacity(max_eid); }
-        for col in self.i64_cols.values_mut() { col.ensure_capacity(max_eid); }
-        for col in self.blob_cols.values_mut() { col.ensure_capacity(max_eid); }
+        for (_, col) in &mut self.f64_cols { col.ensure_capacity(max_eid); }
+        for (_, col) in &mut self.i64_cols { col.ensure_capacity(max_eid); }
+        for (_, col) in &mut self.blob_cols { col.ensure_capacity(max_eid); }
     }
 
     pub fn is_empty_state(&self) -> bool {
@@ -212,13 +212,45 @@ impl VNodeState {
             && self.extra_slots.iter().all(VNodeState::is_empty_state)
     }
 
+    #[inline]
+    fn ensure_col<'a, V: Default>(cols: &'a mut Vec<(String, V)>, name: &str) -> &'a mut V {
+        let idx = match cols.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+            Ok(i) => i,
+            Err(i) => {
+                cols.insert(i, (name.to_string(), V::default()));
+                i
+            }
+        };
+        &mut cols[idx].1
+    }
+
+    #[inline]
+    fn get_col<'a, V>(cols: &'a [(String, V)], name: &str) -> Option<&'a V> {
+        cols.binary_search_by(|(k, _)| k.as_str().cmp(name))
+            .ok()
+            .map(|i| &cols[i].1)
+    }
+
+    #[inline]
+    fn take_col<V: Default>(cols: &mut [(String, V)], name: &str) -> V {
+        match cols.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+            Ok(i) => std::mem::take(&mut cols[i].1),
+            Err(_) => V::default(),
+        }
+    }
+
+    #[inline]
+    fn put_col<V>(cols: &mut Vec<(String, V)>, name: &str, col: V) {
+        match cols.binary_search_by(|(k, _)| k.as_str().cmp(name)) {
+            Ok(i) => cols[i].1 = col,
+            Err(i) => cols.insert(i, (name.to_string(), col)),
+        }
+    }
+
     pub fn ensure_f64_col(&mut self, name: &str) -> &mut VNodePagedColumn<f64> {
         self.bump_mutation_gen();
         let hwm = self.index.high_water_mark();
-        if !self.f64_cols.contains_key(name) {
-            self.f64_cols.insert(name.to_string(), VNodePagedColumn::default());
-        }
-        let col = self.f64_cols.get_mut(name).expect("inserted");
+        let col = Self::ensure_col(&mut self.f64_cols, name);
         if hwm > 0 { col.ensure_capacity(hwm - 1); }
         col
     }
@@ -226,10 +258,7 @@ impl VNodeState {
     pub fn ensure_i64_col(&mut self, name: &str) -> &mut VNodePagedColumn<i64> {
         self.bump_mutation_gen();
         let hwm = self.index.high_water_mark();
-        if !self.i64_cols.contains_key(name) {
-            self.i64_cols.insert(name.to_string(), VNodePagedColumn::default());
-        }
-        let col = self.i64_cols.get_mut(name).expect("inserted");
+        let col = Self::ensure_col(&mut self.i64_cols, name);
         if hwm > 0 { col.ensure_capacity(hwm - 1); }
         col
     }
@@ -237,17 +266,14 @@ impl VNodeState {
     pub fn ensure_blob_col(&mut self, name: &str) -> &mut VNodeBlobColumn {
         self.bump_mutation_gen();
         let hwm = self.index.high_water_mark();
-        if !self.blob_cols.contains_key(name) {
-            self.blob_cols.insert(name.to_string(), VNodeBlobColumn::default());
-        }
-        let col = self.blob_cols.get_mut(name).expect("inserted");
+        let col = Self::ensure_col(&mut self.blob_cols, name);
         if hwm > 0 { col.ensure_capacity(hwm - 1); }
         col
     }
 
-    pub fn get_f64_col(&self, name: &str) -> Option<&VNodePagedColumn<f64>> { self.f64_cols.get(name) }
-    pub fn get_i64_col(&self, name: &str) -> Option<&VNodePagedColumn<i64>> { self.i64_cols.get(name) }
-    pub fn get_blob_col(&self, name: &str) -> Option<&VNodeBlobColumn> { self.blob_cols.get(name) }
+    pub fn get_f64_col(&self, name: &str) -> Option<&VNodePagedColumn<f64>> { Self::get_col(&self.f64_cols, name) }
+    pub fn get_i64_col(&self, name: &str) -> Option<&VNodePagedColumn<i64>> { Self::get_col(&self.i64_cols, name) }
+    pub fn get_blob_col(&self, name: &str) -> Option<&VNodeBlobColumn> { Self::get_col(&self.blob_cols, name) }
     #[inline]
     pub fn get_scalar_i64(&self, name: &str) -> Option<i64> { self.scalars_i64.get(name).copied() }
     #[inline]
@@ -268,9 +294,9 @@ impl VNodeState {
     pub fn retire_entity(&mut self, eid: u32) -> bool {
         if !self.index.retire_entity(eid) { return false; }
         self.bump_mutation_gen();
-        for col in self.f64_cols.values_mut() { col.reset_slot(eid); }
-        for col in self.i64_cols.values_mut() { col.reset_slot(eid); }
-        for col in self.blob_cols.values_mut() { col.reset_slot(eid); }
+        for (_, col) in &mut self.f64_cols { col.reset_slot(eid); }
+        for (_, col) in &mut self.i64_cols { col.reset_slot(eid); }
+        for (_, col) in &mut self.blob_cols { col.reset_slot(eid); }
         true
     }
 
@@ -298,37 +324,37 @@ impl VNodeState {
     #[inline]
     pub fn take_f64_col(&mut self, name: &str) -> VNodePagedColumn<f64> {
         self.bump_mutation_gen();
-        let mut col = self.f64_cols.remove(name).unwrap_or_default();
+        let mut col = Self::take_col(&mut self.f64_cols, name);
         if self.index.high_water_mark() > 0 { col.ensure_capacity(self.index.high_water_mark() - 1); }
         col
     }
     #[inline]
     pub fn put_f64_col(&mut self, name: &str, col: VNodePagedColumn<f64>) {
         self.bump_mutation_gen();
-        if let Some(s) = self.f64_cols.get_mut(name) { *s = col; } else { self.f64_cols.insert(name.to_string(), col); }
+        Self::put_col(&mut self.f64_cols, name, col);
     }
     #[inline]
     pub fn take_i64_col(&mut self, name: &str) -> VNodePagedColumn<i64> {
         self.bump_mutation_gen();
-        let mut col = self.i64_cols.remove(name).unwrap_or_default();
+        let mut col = Self::take_col(&mut self.i64_cols, name);
         if self.index.high_water_mark() > 0 { col.ensure_capacity(self.index.high_water_mark() - 1); }
         col
     }
     #[inline]
     pub fn put_i64_col(&mut self, name: &str, col: VNodePagedColumn<i64>) {
         self.bump_mutation_gen();
-        if let Some(s) = self.i64_cols.get_mut(name) { *s = col; } else { self.i64_cols.insert(name.to_string(), col); }
+        Self::put_col(&mut self.i64_cols, name, col);
     }
     #[inline]
     pub fn take_blob_col(&mut self, name: &str) -> VNodeBlobColumn {
         self.bump_mutation_gen();
-        let mut col = self.blob_cols.remove(name).unwrap_or_default();
+        let mut col = Self::take_col(&mut self.blob_cols, name);
         if self.index.high_water_mark() > 0 { col.ensure_capacity(self.index.high_water_mark() - 1); }
         col
     }
     #[inline]
     pub fn put_blob_col(&mut self, name: &str, col: VNodeBlobColumn) {
         self.bump_mutation_gen();
-        if let Some(s) = self.blob_cols.get_mut(name) { *s = col; } else { self.blob_cols.insert(name.to_string(), col); }
+        Self::put_col(&mut self.blob_cols, name, col);
     }
 }

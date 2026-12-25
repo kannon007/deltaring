@@ -14,6 +14,7 @@ pub mod checkpoint_fs;
 pub mod checkpoint_mirror;
 mod checkpoint_mirror_sync;
 pub mod entity_index;
+mod entity_table;
 #[cfg(feature = "mode-b-fjall")]
 pub mod fjall_store;
 pub mod free_list;

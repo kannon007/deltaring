@@ -21,13 +21,18 @@ pub(crate) fn unify_and_concat_batches(
     if let [single] = batches {
         return Ok((single.schema(), single.clone()));
     }
+    let first_schema = batches[0].schema();
+    if batches[1..].iter().all(|b| Arc::ptr_eq(&first_schema, &b.schema())) {
+        let merged = concat_batches(&first_schema, batches)?;
+        return Ok((first_schema, merged));
+    }
     let unified_schema = build_unified_export_schema(batches)?;
     let mut normalized = Vec::with_capacity(batches.len());
     for b in batches {
         if b.num_rows() == 0 {
             continue;
         }
-        if b.schema() == unified_schema {
+        if Arc::ptr_eq(&b.schema(), &unified_schema) || b.schema() == unified_schema {
             normalized.push(b.clone());
         } else {
             normalized.push(align_record_batch_to_schema(b, &unified_schema)?);
@@ -116,6 +121,10 @@ pub(crate) fn import_schema_from_parquet(bytes: &[u8]) -> Result<SchemaRef, Core
 }
 
 fn build_unified_export_schema(batches: &[RecordBatch]) -> Result<SchemaRef, CoreError> {
+    let first_schema = batches[0].schema();
+    if batches[1..].iter().all(|b| Arc::ptr_eq(&first_schema, &b.schema())) {
+        return Ok(first_schema);
+    }
     let last_schema = batches.last().expect("non-empty").schema();
     let mut fields: Vec<Arc<Field>> = last_schema.fields().iter().cloned().collect();
 
@@ -188,6 +197,20 @@ fn align_record_batch_to_schema(
     )?)
 }
 
+/// Safe magnitude bound (`|v * 1e6| <= 9e18 < i64::MAX`) where `f64 as i64` (`cvttsd2si`)
+/// is 100% bit-identical to `f64 as i128` without invoking software `__fixdfti`.
+const SAFE_F64_I64_LIMIT: f64 = 9.0e12;
+
+#[inline(always)]
+fn scale_f64_to_i128(v: f64) -> i128 {
+    let scaled = (v * 1_000_000.0).round();
+    if v.abs() <= SAFE_F64_I64_LIMIT {
+        i128::from(scaled as i64)
+    } else {
+        scaled as i128
+    }
+}
+
 /// Accumulates fixed-point (`1e6`) DBSP weight-signed numeric checksum into `checksum`.
 pub(crate) fn accumulate_numeric_checksum(
     checksum: &mut i128,
@@ -205,27 +228,59 @@ pub(crate) fn accumulate_numeric_checksum(
         return;
     };
     let col = valid_out.column(col_idx);
+    let mut acc = *checksum;
     if let Some(f_arr) = col.as_any().downcast_ref::<Float64Array>() {
-        for i in 0..f_arr.len() {
-            if f_arr.is_null(i) {
-                continue;
+        let vals = f_arr.values().as_ref();
+        if f_arr.null_count() == 0 {
+            match valid_weights {
+                None => {
+                    for &v in vals {
+                        if v.is_finite() {
+                            acc = acc.wrapping_add(scale_f64_to_i128(v));
+                        }
+                    }
+                }
+                Some(ws) => {
+                    for (&v, &w) in vals.iter().zip(ws) {
+                        if v.is_finite() {
+                            acc = acc.wrapping_add(scale_f64_to_i128(v).wrapping_mul(i128::from(w)));
+                        }
+                    }
+                }
             }
-            let v = f_arr.value(i);
-            if !v.is_finite() {
-                continue;
+        } else {
+            for (i, &v) in vals.iter().enumerate() {
+                if !f_arr.is_null(i) && v.is_finite() {
+                    let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
+                    acc = acc.wrapping_add(scale_f64_to_i128(v).wrapping_mul(w));
+                }
             }
-            let scaled = (v * 1_000_000.0).round() as i128;
-            let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
-            *checksum = checksum.wrapping_add(scaled.wrapping_mul(w));
         }
     } else if let Some(i_arr) = col.as_any().downcast_ref::<Int64Array>() {
-        for i in 0..i_arr.len() {
-            if i_arr.is_null(i) {
-                continue;
+        let vals = i_arr.values().as_ref();
+        if i_arr.null_count() == 0 {
+            match valid_weights {
+                None => {
+                    for &v in vals {
+                        acc = acc.wrapping_add(i128::from(v).wrapping_mul(1_000_000));
+                    }
+                }
+                Some(ws) => {
+                    for (&v, &w) in vals.iter().zip(ws) {
+                        let scaled = i128::from(v).wrapping_mul(1_000_000);
+                        acc = acc.wrapping_add(scaled.wrapping_mul(i128::from(w)));
+                    }
+                }
             }
-            let scaled = i128::from(i_arr.value(i)).wrapping_mul(1_000_000);
-            let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
-            *checksum = checksum.wrapping_add(scaled.wrapping_mul(w));
+        } else {
+            for (i, &v) in vals.iter().enumerate() {
+                if !i_arr.is_null(i) {
+                    let scaled = i128::from(v).wrapping_mul(1_000_000);
+                    let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
+                    acc = acc.wrapping_add(scaled.wrapping_mul(w));
+                }
+            }
         }
     }
+    *checksum = acc;
 }

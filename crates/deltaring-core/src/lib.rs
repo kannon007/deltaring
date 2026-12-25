@@ -12,11 +12,13 @@ pub mod batch;
 pub mod dlq;
 pub mod envelope;
 pub mod error;
+pub mod fast_hash;
 pub mod fmt_util;
 pub mod ledger;
 pub mod null_mask;
 pub mod view_norm;
 pub mod zset;
+mod zset_col;
 
 pub use batch::DeltaBatch;
 pub use dlq::{
@@ -25,6 +27,7 @@ pub use dlq::{
 };
 pub use envelope::{frame_flags, FrameEnvelope, FrameKind};
 pub use error::CoreError;
+pub use fast_hash::{fast_hash64, fast_hash_u128};
 pub use fmt_util::{civil_from_days, days_from_civil, format_decimal128, is_leap_year};
 pub use ledger::EpochIronLedger;
 pub use null_mask::LogicalNullMask;

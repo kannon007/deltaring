@@ -82,8 +82,24 @@ impl StaggeredStateShardMap {
     }
 
     pub fn shard_mut(&mut self, vnode_id: u16) -> &mut VNodeState {
-        let mode_b = self.mode_b.clone();
-        self.shards.entry(vnode_id).or_insert_with(|| VNodeState::new_with_slot(vnode_id, 0, mode_b))
+        let mode_b = &self.mode_b;
+        self.shards
+            .entry(vnode_id)
+            .or_insert_with(|| VNodeState::new_with_slot(vnode_id, 0, mode_b.clone()))
+    }
+
+    /// Returns `(shard_mut, existed_before)` in a single `BTreeMap` lookup without cloning
+    /// `mode_b` on existing shards.
+    #[inline]
+    pub fn shard_mut_with_existed(&mut self, vnode_id: u16) -> (&mut VNodeState, bool) {
+        let mode_b = &self.mode_b;
+        match self.shards.entry(vnode_id) {
+            std::collections::btree_map::Entry::Occupied(e) => (e.into_mut(), true),
+            std::collections::btree_map::Entry::Vacant(e) => (
+                e.insert(VNodeState::new_with_slot(vnode_id, 0, mode_b.clone())),
+                false,
+            ),
+        }
     }
 
     pub fn shard(&self, vnode_id: u16) -> Option<&VNodeState> { self.shards.get(&vnode_id) }

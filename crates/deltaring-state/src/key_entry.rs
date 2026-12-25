@@ -76,6 +76,25 @@ impl KeyEntry {
             self.bytes[15],
         ]) as usize
     }
+
+    /// Converts this 16-byte descriptor into its canonical little-endian `u128` bit pattern.
+    #[inline(always)]
+    pub const fn to_u128(self) -> u128 {
+        u128::from_le_bytes(self.bytes)
+    }
+
+    /// Reconstructs a [`KeyEntry`] from its canonical little-endian `u128` bit pattern.
+    #[inline(always)]
+    pub const fn from_u128(v: u128) -> Self {
+        Self { bytes: v.to_le_bytes() }
+    }
+}
+
+/// Converts an Arrow `StringView`/`BinaryView` inline `u128` (`len <= 12`) directly into the
+/// exact canonical `u128` bit pattern of [`KeyEntry::inline`] without decoding slices.
+#[inline(always)]
+pub(crate) const fn inline_arrow_view_to_key_u128(view: u128) -> u128 {
+    (view >> 24) | (TAG_INLINE_BASE as u128) | (view & 0x0Fu128)
 }
 
 /// Decoded zero-copy view of an occupied entity key (distinguishing SQL `NULL` from `b""`).

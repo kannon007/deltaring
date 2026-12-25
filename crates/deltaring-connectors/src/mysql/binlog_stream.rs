@@ -193,6 +193,7 @@ impl MysqlBinlogStream {
     }
 
     fn server_gtid_mode_on(&mut self) -> bool {
+        if !self.client.server_capabilities().supports_gtid { return false; }
         self.client
             .query("SELECT @@gtid_mode")
             .ok()

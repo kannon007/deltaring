@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+pub use super::compat::MysqlServerCapabilities;
 use super::wire::{MysqlError, MysqlWireClient};
 
 /// Standalone UTF-8mb4 charset session statement.

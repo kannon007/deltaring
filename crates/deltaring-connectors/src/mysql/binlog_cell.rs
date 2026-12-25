@@ -8,7 +8,9 @@ use arrow_array::ArrayRef;
 use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
 
-use super::decimal_bin::{decode_newdecimal_i128, decode_newdecimal_str};
+use super::decimal_bin::{
+    decode_legacy_temporal_cell, decode_newdecimal_i128, decode_newdecimal_str,
+};
 use super::json_bin::decode_mysql_json_binary;
 use super::types::days_from_civil_mysql;
 use super::wire::MysqlError;
@@ -46,7 +48,7 @@ fn decode_time2_parts(buf: &[u8], off: &mut usize, fsp: u8) -> Result<(bool, u64
     Ok((neg && (int_part != 0 || fus != 0), h, m, s, fus))
 }
 
-fn format_unix_ts_utc(mut sec: i64, us: i64) -> String {
+pub(super) fn format_unix_ts_utc(mut sec: i64, us: i64) -> String {
     if us < 0 { sec -= 1; }
     let (days, sod) = (sec.div_euclid(86_400), sec.rem_euclid(86_400));
     let z = days + 719_468;
@@ -191,6 +193,7 @@ pub(crate) fn decode_row_v2_cell_native<'a>(
                 Ok(BinlogCellValue::OwnedBytes(decode_newdecimal_str(buf, off, p, s)?.into_bytes()))
             }
         }
+        7 | 11 | 12 => decode_legacy_temporal_cell(buf, off, col_type, arrow_dt),
         10 | 14 => {
             if *off + 3 > buf.len() { return Err(MysqlError::Protocol("truncated DATE".into())); }
             let v = u32::from(buf[*off]) | (u32::from(buf[*off + 1]) << 8) | (u32::from(buf[*off + 2]) << 16);

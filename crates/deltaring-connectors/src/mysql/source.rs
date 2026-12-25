@@ -11,8 +11,8 @@ use deltaring_connector::{
 use deltaring_core::DeltaBatch;
 
 use super::binlog_sql::ShadowTableFilter;
+use super::compat::MysqlServerCapabilities;
 use super::fast_snapshot::{is_numeric_arrow_pk, plan_mysql_numeric_pk_ranges_with_max};
-use super::flavor::supports_insert_row_alias;
 use super::types::{mysql_col_to_arrow_field, visit_mysql_row_slices, DiscoveredMysqlColumn, MysqlColumnarTextBuilder, MysqlRowCallback};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
 
@@ -77,6 +77,7 @@ pub trait MysqlSqlExecutor {
         Ok(self.inspect_mysql_table(db, table)?.map(|t| (t, HashMap::new())))
     }
     fn supports_insert_row_alias(&self) -> bool { false }
+    fn server_capabilities(&self) -> MysqlServerCapabilities { MysqlServerCapabilities::default() }
     fn is_ledger_ensured(&self, _db: &str) -> bool { false }
     fn record_ledger_ensured(&mut self, _db: &str) {}
 }
@@ -86,7 +87,8 @@ impl MysqlSqlExecutor for MysqlWireClient {
     fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> { self.query_rows_streaming_mysql(sql, on_row) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { self.execute(sql) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { discover_single_mysql_table_with_collations(self, db, table) }
-    fn supports_insert_row_alias(&self) -> bool { supports_insert_row_alias(self.server_flavor(), self.server_version()) }
+    fn supports_insert_row_alias(&self) -> bool { self.server_capabilities().supports_insert_row_alias }
+    fn server_capabilities(&self) -> MysqlServerCapabilities { MysqlWireClient::server_capabilities(self) }
     fn is_ledger_ensured(&self, db: &str) -> bool { MysqlWireClient::is_ledger_ensured(self, db) }
     fn record_ledger_ensured(&mut self, db: &str) { MysqlWireClient::record_ledger_ensured(self, db); }
 }
@@ -98,6 +100,7 @@ impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { (**self).inspect_mysql_table(db, tbl) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { (**self).inspect_mysql_table_with_collations(db, tbl) }
     fn supports_insert_row_alias(&self) -> bool { (**self).supports_insert_row_alias() }
+    fn server_capabilities(&self) -> MysqlServerCapabilities { (**self).server_capabilities() }
     fn is_ledger_ensured(&self, db: &str) -> bool { (**self).is_ledger_ensured(db) }
     fn record_ledger_ensured(&mut self, db: &str) { (**self).record_ledger_ensured(db); }
 }
@@ -154,9 +157,7 @@ pub(crate) fn discover_single_mysql_table_with_collations<E: MysqlSqlExecutor + 
 pub use super::split_cursor::{MysqlPkToken, MysqlSplitBound, MysqlSplitCursor};
 use super::split_cursor::{build_mysql_lex_predicate, encode_pk_cell_token};
 
-fn my_err(e: MysqlError) -> ConnectorError {
-    ConnectorError::Transport(e.to_string())
-}
+fn my_err(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
 
 type PlannedRangeCache = (TableId, Vec<(Option<String>, Option<String>)>, usize, String);
 
@@ -205,9 +206,8 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
             return Ok(None);
         }
         if is_start {
-            self.planned_ranges = plan_mysql_numeric_pk_ranges_with_max(
-                &mut self.exec, &spec.id.namespace, &spec.id.name, pk_name, step, 256,
-            )?.filter(|(r, _)| !r.is_empty()).map(|(r, max_pk)| (spec.id.clone(), r, 0, max_pk));
+            self.planned_ranges = plan_mysql_numeric_pk_ranges_with_max(&mut self.exec, &spec.id.namespace, &spec.id.name, pk_name, step, 256)?
+                .filter(|(r, _)| !r.is_empty()).map(|(r, max_pk)| (spec.id.clone(), r, 0, max_pk));
         }
         let Some((tid, ranges, idx, max_pk)) = self.planned_ranges.as_mut() else { return Ok(None); };
         if *tid != spec.id || *idx >= ranges.len() { self.planned_ranges = None; return Ok(None); }
@@ -223,11 +223,7 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
         if exhausted { self.planned_ranges = None; }
         let lower_excl = lo.map(|s| vec![MysqlPkToken::Text(s)]);
         let upper_incl = hi.map(|s| vec![MysqlPkToken::Text(s)]);
-        let cursor_pk = if exhausted {
-            Some(vec![MysqlPkToken::Text(max_pk_str)])
-        } else {
-            upper_incl.clone().or_else(|| lower_excl.clone())
-        };
+        let cursor_pk = if exhausted { Some(vec![MysqlPkToken::Text(max_pk_str)]) } else { upper_incl.clone().or_else(|| lower_excl.clone()) };
         self.next_split_id += 1;
         let bound = MysqlSplitBound { lower_excl, upper_incl, keyless_limit_offset: None };
         let next_cur = MysqlSplitCursor { last_pk: cursor_pk, keyless_next_offset: 0, exhausted };

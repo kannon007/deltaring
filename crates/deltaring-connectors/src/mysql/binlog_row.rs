@@ -677,4 +677,90 @@ mod tests {
         assert_eq!(del.row_kinds.as_ref().unwrap().as_ref(), &[RowKind::Delete as u8]);
         assert_eq!(del.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 101);
     }
+
+    #[test]
+    fn legacy_binlog_temporal_types_7_11_12_and_row_v1_zero_dates_dlq() {
+        use arrow_array::{Array, Int64Array, Time64MicrosecondArray, TimestampMicrosecondArray};
+
+        // 1) decode_col_metadata consumes 0 metadata bytes for legacy types 7, 11, 12
+        let meta = decode_col_metadata(&[8, 7, 11, 12, 15], &[0xFF, 0x00]);
+        assert_eq!(meta, vec![0, 0, 0, 0, 255]);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("ts_old", DataType::Timestamp(TimeUnit::Microsecond, Some(Arc::from("UTC"))), true),
+            Field::new("tm_old", DataType::Time64(TimeUnit::Microsecond), true),
+            Field::new("dt_old", DataType::Timestamp(TimeUnit::Microsecond, None), true),
+        ]));
+        let tmap = MysqlTableMapEntry {
+            table_id: 11,
+            database: "legacy".into(),
+            table: "events".into(),
+            col_types: vec![8, 7, 11, 12],
+            col_meta: vec![0, 0, 0, 0],
+        };
+        let reg = RegisteredMysqlTable::from_schema(schema);
+
+        let encode_time24 = |signed: i32| -> [u8; 3] {
+            let b = signed.to_le_bytes();
+            [b[0], b[1], b[2]]
+        };
+
+        // WRITE_ROWS_EVENT_V1 (23): 8B header (NO extra_data_len), ncols=4, bm1=0x0F
+        let mut body = vec![11, 0, 0, 0, 0, 0, 1, 0, 4, 0x0F];
+        // Row 0: valid positive temporal values
+        body.push(0x00);
+        body.extend_from_slice(&1i64.to_le_bytes());
+        body.extend_from_slice(&1_700_000_000u32.to_le_bytes()); // 2023-11-14 22:13:20 UTC
+        body.extend_from_slice(&encode_time24(123_456)); // +12:34:56
+        body.extend_from_slice(&20261219080910u64.to_le_bytes()); // 2026-12-19 08:09:10
+        // Row 1: negative TIME (-01:02:03) & valid 00:00:00 boundary check via row 2
+        body.push(0x00);
+        body.extend_from_slice(&2i64.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes()); // 1970-01-01 00:00:01 UTC
+        body.extend_from_slice(&encode_time24(-10_203)); // -01:02:03
+        body.extend_from_slice(&19700101000000u64.to_le_bytes()); // 1970-01-01 00:00:00
+        // Row 2: zero TIMESTAMP (0) -> DLQ!
+        body.push(0x00);
+        body.extend_from_slice(&3i64.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes()); // 0000-00-00 00:00:00 -> InvalidTemporal
+        body.extend_from_slice(&encode_time24(0)); // 00:00:00 (valid)
+        body.extend_from_slice(&20260101000000u64.to_le_bytes());
+        // Row 3: zero DATETIME (0) -> DLQ!
+        body.push(0x00);
+        body.extend_from_slice(&4i64.to_le_bytes());
+        body.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        body.extend_from_slice(&encode_time24(-8_385_959)); // -838:59:59 (valid min)
+        body.extend_from_slice(&0u64.to_le_bytes()); // 0000-00-00 00:00:00 -> InvalidTemporal
+        // Row 4: invalid TIME (99:99:99) -> DLQ!
+        body.push(0x00);
+        body.extend_from_slice(&5i64.to_le_bytes());
+        body.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+        body.extend_from_slice(&encode_time24(999_999)); // invalid minutes/seconds -> InvalidTemporal
+        body.extend_from_slice(&20260101120000u64.to_le_bytes());
+
+        let cb = decode_rows_event_v2(23, &body, &tmap, &reg, 55).unwrap();
+        assert_eq!(cb.batch.num_rows(), 5);
+        assert_eq!(cb.batch.dlq_count(), 3, "rows 2, 3, 4 must isolate into 1-bit DLQ");
+        let dlq_mask = cb.batch.dlq_mask.as_ref().unwrap();
+        assert!(!dlq_mask.value(0) && !dlq_mask.value(1));
+        assert!(dlq_mask.value(2) && dlq_mask.value(3) && dlq_mask.value(4));
+
+        let ids = cb.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ids.values().as_ref(), &[1, 2, 3, 4, 5]);
+        let ts = cb.batch.payload.column(1).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
+        assert_eq!(ts.value(0), 1_700_000_000_000_000);
+        assert_eq!(ts.value(1), 1_000_000);
+        assert!(ts.is_null(2));
+        let tm = cb.batch.payload.column(2).as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
+        assert_eq!(tm.value(0), (12 * 3600 + 34 * 60 + 56) * 1_000_000);
+        assert_eq!(tm.value(1), -(3600 + 2 * 60 + 3) * 1_000_000);
+        assert_eq!(tm.value(2), 0);
+        assert_eq!(tm.value(3), -(838 * 3600 + 59 * 60 + 59) * 1_000_000);
+        assert!(tm.is_null(4));
+        let dt = cb.batch.payload.column(3).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
+        assert_eq!(dt.value(0), parse_mysql_timestamp_us("2026-12-19 08:09:10").unwrap());
+        assert_eq!(dt.value(1), 0);
+        assert!(dt.is_null(3));
+    }
 }

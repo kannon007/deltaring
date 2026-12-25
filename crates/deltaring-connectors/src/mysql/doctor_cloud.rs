@@ -98,9 +98,13 @@ fn check_log_bin_enabled(client: &mut MysqlWireClient, name: &str, label: &str, 
 }
 
 fn check_binlog_format_and_image(client: &mut MysqlWireClient, checks: &mut Vec<DoctorCheck>) {
-    let (fmt, img) = match client.query("SELECT @@binlog_format, @@binlog_row_image") {
-        Ok(qr) => (cell_str(&qr.rows, 0, 0), cell_str(&qr.rows, 0, 1)),
-        Err(_) => (query_scalar(client, "SELECT @@binlog_format").ok().flatten(), query_scalar(client, "SELECT @@binlog_row_image").ok().flatten()),
+    let (fmt, img) = if client.server_capabilities().supports_binlog_row_image {
+        match client.query("SELECT @@binlog_format, @@binlog_row_image") {
+            Ok(qr) => (cell_str(&qr.rows, 0, 0), cell_str(&qr.rows, 0, 1)),
+            Err(_) => (query_scalar(client, "SELECT @@binlog_format").ok().flatten(), query_scalar(client, "SELECT @@binlog_row_image").ok().flatten()),
+        }
+    } else {
+        (query_scalar(client, "SELECT @@binlog_format").ok().flatten(), None)
     };
     if let Some(f) = fmt {
         checks.push(if f.eq_ignore_ascii_case("ROW") {
@@ -146,10 +150,11 @@ pub fn check_mysql_sink_cloud(
         }
     }
 
+    let caps = client.server_capabilities();
     match commit_mode {
-        MysqlSinkCommitMode::Xa2Pc if !flavor.supports_xa_2pc() => checks.push(DoctorCheck::fail(
+        MysqlSinkCommitMode::Xa2Pc if !caps.supports_persistent_xa => checks.push(DoctorCheck::fail(
             "sink.mysql.xa_2pc",
-            format!("TiDB ({ver}) does not support commit_mode: xa_2pc; switch to single_txn_ledger"),
+            caps.xa_unsupported_reason(),
             Some("# Set `commit_mode: single_txn_ledger` under `sink:` in job YAML".into()),
         )),
         MysqlSinkCommitMode::Xa2Pc => match client.query("XA RECOVER") {

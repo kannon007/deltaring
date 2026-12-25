@@ -11,7 +11,8 @@ pub(crate) use super::auth_codec::{
     build_handshake_response41, caching_sha2_scramble, mysql_native_scramble, parse_column_def41,
     parse_err_packet, parse_handshake_v10, read_lenenc_bytes, read_lenenc_int,
 };
-use super::flavor::{apply_startup_session_setup, detect_mysql_flavor, MysqlServerFlavor};
+use super::compat::MysqlServerCapabilities;
+use super::flavor::{apply_startup_session_setup, MysqlServerFlavor};
 use super::gtid::MysqlGtidSet;
 use super::rsa_oaep::encrypt_caching_sha2_rsa;
 use crate::tcp_util::connect_sync_tcp;
@@ -83,7 +84,7 @@ pub struct MysqlQueryResult { pub columns: Vec<MysqlQueryColumn>, pub rows: Vec<
 
 pub struct MysqlWireClient {
     cfg: MysqlClientConfig, stream: BufferedTransport, server_version: String,
-    flavor: MysqlServerFlavor, server_caps: u32, closed: bool, ensured_ledgers: HashSet<String>,
+    capabilities: MysqlServerCapabilities, server_caps: u32, closed: bool, ensured_ledgers: HashSet<String>,
 }
 
 impl MysqlWireClient {
@@ -122,10 +123,10 @@ impl MysqlWireClient {
             }
             _ => SyncTransport::plain(raw),
         };
-        let flavor = detect_mysql_flavor(&hs.server_version);
+        let capabilities = MysqlServerCapabilities::from_handshake(&hs.server_version);
         let mut client = Self {
             cfg: cfg.clone(), stream: BufferedTransport::new(transport), server_version: hs.server_version,
-            flavor, server_caps: hs.server_caps, closed: false, ensured_ledgers: HashSet::new(),
+            capabilities, server_caps: hs.server_caps, closed: false, ensured_ledgers: HashSet::new(),
         };
         client.finish_handshake(cfg, flags, next_seq, has_plugin_auth, &hs.plugin_name, hs.seed)?;
         apply_startup_session_setup(&mut client)?;
@@ -135,14 +136,15 @@ impl MysqlWireClient {
     pub fn is_closed(&self) -> bool { self.closed }
     pub fn is_tls(&self) -> bool { self.stream.is_tls() }
     pub fn server_version(&self) -> &str { &self.server_version }
-    pub fn server_flavor(&self) -> MysqlServerFlavor { self.flavor }
-    pub fn is_mariadb(&self) -> bool { self.flavor.uses_mariadb_gtid() }
+    pub fn server_flavor(&self) -> MysqlServerFlavor { self.capabilities.flavor }
+    pub fn server_capabilities(&self) -> MysqlServerCapabilities { self.capabilities }
+    pub fn is_mariadb(&self) -> bool { self.capabilities.flavor.uses_mariadb_gtid() }
     pub fn config(&self) -> &MysqlClientConfig { &self.cfg }
     pub fn open_sibling(&self) -> Result<Self, MysqlError> { Self::connect(&self.cfg) }
     pub fn reconnect(&mut self) -> Result<(), MysqlError> {
         let fresh = Self::connect(&self.cfg)?;
-        (self.stream, self.server_version, self.flavor, self.server_caps, self.closed) =
-            (fresh.stream, fresh.server_version, fresh.flavor, fresh.server_caps, false);
+        (self.stream, self.server_version, self.capabilities, self.server_caps, self.closed) =
+            (fresh.stream, fresh.server_version, fresh.capabilities, fresh.server_caps, false);
         Ok(())
     }
     pub fn reconnect_to(&mut self, host: &str, port: u16) -> Result<(), MysqlError> {

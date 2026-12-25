@@ -92,25 +92,32 @@ pub(super) fn is_innodb_trx_inaccessible_error(err: &MysqlError) -> bool {
 }
 
 pub(super) fn query_master_cursor(client: &mut MysqlWireClient) -> Result<MysqlBinlogCursor, ConnectorError> {
-    let qr = client
-        .query("SHOW BINARY LOG STATUS")
-        .or_else(|_| client.query("SHOW MASTER STATUS"))
-        .map_err(|e| ConnectorError::Transport(e.to_string()))?;
+    let (primary, fallback) = if client.server_capabilities().uses_binary_log_status {
+        ("SHOW BINARY LOG STATUS", "SHOW MASTER STATUS")
+    } else {
+        ("SHOW MASTER STATUS", "SHOW BINARY LOG STATUS")
+    };
+    let qr = match client.query(primary) {
+        Ok(r) if !r.columns.is_empty() || !r.rows.is_empty() => r,
+        Ok(_) | Err(_) => client
+            .query(fallback)
+            .map_err(|e| ConnectorError::Transport(e.to_string()))?,
+    };
     let row = qr.rows.first().ok_or_else(|| ConnectorError::Transport("MySQL binary log is not enabled".into()))?;
     let file = row
         .first()
         .and_then(Option::as_deref)
-        .ok_or_else(|| ConnectorError::Protocol("SHOW BINARY LOG STATUS returned NULL file".into()))?;
+        .ok_or_else(|| ConnectorError::Protocol(format!("{primary} returned NULL file")))?;
     let file = std::str::from_utf8(file)
         .map_err(|e| ConnectorError::Protocol(format!("invalid binlog file UTF-8: {e}")))?
         .to_string();
     if file.is_empty() {
-        return Err(ConnectorError::Protocol("SHOW BINARY LOG STATUS returned empty binlog file".into()));
+        return Err(ConnectorError::Protocol(format!("{primary} returned empty binlog file")));
     }
     let pos_raw = row
         .get(1)
         .and_then(Option::as_deref)
-        .ok_or_else(|| ConnectorError::Protocol("SHOW BINARY LOG STATUS returned NULL position".into()))?;
+        .ok_or_else(|| ConnectorError::Protocol(format!("{primary} returned NULL position")))?;
     let pos = std::str::from_utf8(pos_raw)
         .map_err(|e| ConnectorError::Protocol(format!("invalid binlog pos UTF-8: {e}")))?
         .parse::<u32>()
@@ -184,17 +191,25 @@ fn drain_innodb_trx_if_accessible(client: &mut MysqlWireClient) -> Result<(), Co
 pub(super) fn fence_mysql_binlog(
     client: &mut MysqlWireClient,
 ) -> Result<(CursorFence, MysqlBinlogCursor), ConnectorError> {
-    let flavor = client.server_flavor();
-    match client.query("SELECT @@binlog_format, @@binlog_row_image") {
-        Ok(qr) => validate_binlog_row_settings(&qr)?,
-        Err(MysqlError::Server { code: 1193, .. }) if !flavor.supports_innodb_trx_table() => {
-            if let Ok(qr) = client.query("SELECT @@binlog_format") {
+    let caps = client.server_capabilities();
+    if caps.supports_binlog_row_image {
+        match client.query("SELECT @@binlog_format, @@binlog_row_image") {
+            Ok(qr) => validate_binlog_row_settings(&qr)?,
+            Err(MysqlError::Server { code: 1193, .. }) if !caps.flavor.supports_innodb_trx_table() => {
+                let qr = client
+                    .query("SELECT @@binlog_format")
+                    .map_err(|e| ConnectorError::Transport(format!("query binlog_format failed: {e}")))?;
                 validate_binlog_row_settings(&qr)?;
             }
+            Err(e) => return Err(ConnectorError::Transport(format!("query binlog_format failed: {e}"))),
         }
-        Err(e) => return Err(ConnectorError::Transport(format!("query binlog_format failed: {e}"))),
+    } else {
+        let qr = client
+            .query("SELECT @@binlog_format")
+            .map_err(|e| ConnectorError::Transport(format!("query binlog_format failed: {e}")))?;
+        validate_binlog_row_settings(&qr)?;
     }
-    if flavor.supports_innodb_trx_table() {
+    if caps.flavor.supports_innodb_trx_table() {
         drain_innodb_trx_if_accessible(client)?;
     }
     let high = query_master_cursor(client)?;

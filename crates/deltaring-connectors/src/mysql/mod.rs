@@ -10,6 +10,7 @@ pub mod binlog_row;
 pub mod binlog_sql;
 pub mod binlog_stream;
 mod binlog_xa;
+pub mod compat;
 mod decimal_bin;
 pub mod doctor_cloud;
 pub mod fast_snapshot;
@@ -31,6 +32,7 @@ pub use binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder, My
 pub use binlog_compress::StreamingPayloadEventReader;
 pub use binlog_row::{MysqlTableMapEntry, RegisteredMysqlTable};
 pub use binlog_sql::ShadowTableFilter;
+pub use compat::MysqlServerCapabilities;
 pub use flavor::{detect_mysql_flavor, MysqlServerFlavor};
 pub use gtid::{
     decode_mariadb_gtid_event, decode_mariadb_gtid_list_event, is_binlog_purged_error,
@@ -38,7 +40,9 @@ pub use gtid::{
 };
 pub use sink::{MysqlCommitMode, MysqlTransactionalSink};
 pub use sink_sql::{
-    field_to_mysql_sql, render_mysql_alter_table_sql, render_mysql_create_table_sql,
+    field_to_mysql_sql, field_to_mysql_sql_with_caps, render_mysql_alter_table_sql,
+    render_mysql_alter_table_sql_with_caps, render_mysql_create_table_sql,
+    render_mysql_create_table_sql_with_caps,
 };
 pub use source::{
     discover_single_mysql_table, DiscoveredMysqlTable, MysqlCatalogSplitAdapter, MysqlPkToken,

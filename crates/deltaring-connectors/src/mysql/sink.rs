@@ -12,9 +12,9 @@ use deltaring_connector::{
 use serde::{Deserialize, Serialize};
 
 use super::sink_sql::{
-    render_mysql_alter_table_sql, render_mysql_create_table_sql, render_mysql_delete_by_key_chunks,
-    render_mysql_insert_or_upsert_chunks, validate_mysql_txn_label, DEFAULT_MYSQL_MAX_CHUNK_BYTES,
-    MYSQL_COLLATION_META_KEY,
+    render_mysql_alter_table_sql_with_caps, render_mysql_create_table_sql_with_caps,
+    render_mysql_delete_by_key_chunks, render_mysql_insert_or_upsert_chunks,
+    validate_mysql_txn_label, DEFAULT_MYSQL_MAX_CHUNK_BYTES, MYSQL_COLLATION_META_KEY,
 };
 use super::source::{escape_mysql_str, quote_mysql_ident, MysqlSqlExecutor};
 use super::wire::MysqlError;
@@ -199,7 +199,8 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
         match plan {
             TableSchemaPlan::NoOp => Ok(false),
             TableSchemaPlan::CreateTable { schema, pk_columns } => {
-                let sql = render_mysql_create_table_sql(&self.table_id.namespace, &self.table_id.name, schema.as_ref(), pk_columns).map_err(my_err)?;
+                let caps = self.exec.server_capabilities();
+                let sql = render_mysql_create_table_sql_with_caps(&self.table_id.namespace, &self.table_id.name, schema.as_ref(), pk_columns, caps).map_err(my_err)?;
                 self.exec.execute_mysql(&sql).map_err(my_err)?;
                 self.pk_columns.clone_from(pk_columns);
                 self.target_schema = None;
@@ -211,8 +212,9 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
             }
             TableSchemaPlan::Evolve(actions) => {
                 self.refresh_live_schema_if_needed()?;
-                let stmts = render_mysql_alter_table_sql(
-                    &self.table_id.namespace, &self.table_id.name, self.target_schema.as_deref(), &self.pk_columns, actions,
+                let caps = self.exec.server_capabilities();
+                let stmts = render_mysql_alter_table_sql_with_caps(
+                    &self.table_id.namespace, &self.table_id.name, self.target_schema.as_deref(), &self.pk_columns, actions, caps,
                 ).map_err(my_err)?;
                 for sql in &stmts { self.exec.execute_mysql(sql).map_err(my_err)?; }
                 self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), actions));
@@ -274,6 +276,12 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
             return Err(ConnectorError::PreflightRejected(
                 "MysqlTransactionalSink does not support WriteMode::OverwritePartition".into(),
             ));
+        }
+        if self.commit_mode == MysqlCommitMode::Xa2Pc {
+            let caps = self.exec.server_capabilities();
+            if !caps.supports_persistent_xa {
+                return Err(ConnectorError::PreflightRejected(caps.xa_unsupported_reason()));
+            }
         }
         let clean = validate_mysql_txn_label(txn_label).map_err(my_err)?.to_string();
         self.abort_active_tx()?;
@@ -346,6 +354,10 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
             return Ok(SinkReceipt { sink_kind: "mysql", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
         }
         if p.xa_2pc {
+            let caps = self.exec.server_capabilities();
+            if !caps.supports_persistent_xa {
+                return Err(ConnectorError::PreflightRejected(caps.xa_unsupported_reason()));
+            }
             if self.is_label_committed(clean)? {
                 self.last_delivered_label = Some(clean.to_string());
                 return Ok(SinkReceipt { sink_kind: "mysql", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: true });

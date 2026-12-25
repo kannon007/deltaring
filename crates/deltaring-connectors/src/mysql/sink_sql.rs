@@ -15,7 +15,9 @@ pub(crate) use super::sink_cell::{
     append_mysql_cell, append_mysql_decimal_var_cell, build_formatters, validate_mysql_txn_label,
 };
 pub use super::sink_ddl::{
-    field_to_mysql_sql, render_mysql_alter_table_sql, render_mysql_create_table_sql,
+    field_to_mysql_sql, field_to_mysql_sql_with_caps, render_mysql_alter_table_sql,
+    render_mysql_alter_table_sql_with_caps, render_mysql_create_table_sql,
+    render_mysql_create_table_sql_with_caps,
 };
 use super::source::quote_mysql_ident;
 use super::wire::MysqlError;

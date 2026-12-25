@@ -72,7 +72,6 @@ pub fn count_live_small_files(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_compacted_chunk(
     backend: &dyn SyncObjectBackend,
     trimmed_loc: &str,

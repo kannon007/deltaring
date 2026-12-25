@@ -22,7 +22,7 @@ use crate::runner::pipeline_runner::{
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::snapshot_commit::{
     append_report_dlq, effective_split_write_mode, finalize_snapshot_table, flush_parallel_batch,
-    split_progress_committed_cursor, PendingParallelBatch,
+    replay_fenced_splits_if_any, split_progress_committed_cursor, PendingParallelBatch,
 };
 use crate::runner::split_pool::{
     run_parallel_split_pool, AdaptiveChunkController, TokenBucketLimiter,
@@ -167,8 +167,23 @@ pub fn run_table_snapshot_sync_with_options<
     let mut adaptive = AdaptiveChunkController::new(opts.min_split_target_rows, cfg.split_target_rows, opts.split_target_latency_ms);
     let limiter = opts.limiter.unwrap_or_else(|| Arc::new(TokenBucketLimiter::new(None, None)));
 
+    let prefer_std_wire = sink.prefers_standard_arrow_wire();
+    source.set_prefer_standard_arrow_wire(prefer_std_wire);
+    for w in &mut opts.parallel_workers {
+        w.set_prefer_standard_arrow_wire(prefer_std_wire);
+    }
+
+    if replay_fenced_splits_if_any(
+        source, &src_spec, &sink_spec, sink, &mut ckpt, ckpt_store, cfg, &high_fence,
+        &mut last_non_exhausted_cur, &mut split_cur, &mut first_split, overwrite_first,
+        &mut splits_this_run, &mut adaptive, &limiter, opts.stop_flag,
+        opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(), &mut report,
+    )? {
+        return Ok((report, true));
+    }
+
     let use_parallel = opts.parallel_workers.len() > 1
-        && cfg.fault_hook == SyncFaultHook::None
+        && !matches!(cfg.fault_hook, SyncFaultHook::CrashAfterSplits(_))
         && !src_spec.pk_columns.is_empty()
         && !(cfg.read_mode == ReadMode::SnapshotThenCdc
             && !source.table_capabilities(source_table)?.supports_exported_snapshot
@@ -176,23 +191,22 @@ pub fn run_table_snapshot_sync_with_options<
                 || opts.transform.as_deref().is_some_and(BatchTransformStage::is_stateful)));
 
     if use_parallel {
-        let fenced_first = ckpt
-            .inflight_fence_for(sink.table_id())
-            .and_then(|f| Some((f.split_desc.clone()?, f.split_cursor.clone()?)));
-        let is_2pc = TransactionalTableSink::capabilities(sink).commit_guarantee == CommitGuarantee::TwoPhase;
-        let allow_micro_batch = is_2pc
-            && matches!(cfg.write_mode, WriteMode::Append | WriteMode::Upsert | WriteMode::OverwriteTable);
+        let guarantee = TransactionalTableSink::capabilities(sink).commit_guarantee;
+        let allow_micro_batch = matches!(
+            guarantee,
+            CommitGuarantee::TwoPhase | CommitGuarantee::AtomicCas | CommitGuarantee::IdempotentReplay
+        ) && matches!(cfg.write_mode, WriteMode::Append | WriteMode::Upsert | WriteMode::OverwriteTable);
         let mut pending = PendingParallelBatch::default();
         let (final_cur, was_interrupted) = run_parallel_split_pool(
-            source, opts.parallel_workers, &src_spec, split_cur.clone(), fenced_first,
+            source, opts.parallel_workers, &src_spec, split_cur.clone(), None,
             &mut adaptive, Arc::clone(&limiter), opts.max_reorder_bytes, opts.stop_flag,
             |done| -> Result<bool, ConnectorError> {
-                let has_inc = done.incremental_cursor.is_some();
+                let has_inc = cfg.read_mode == ReadMode::IncrementalBatch && done.incremental_cursor.is_some();
                 if let Some(hw) = done.incremental_cursor { last_non_exhausted_cur = Some(hw); }
                 let split_rows: usize = done.batches.iter().map(DeltaBatch::num_rows).sum();
                 pending.rows = pending.rows.saturating_add(split_rows);
                 pending.bytes = pending.bytes.saturating_add(done.approx_bytes);
-                pending.single_split_desc = if pending.splits == 0 { Some(done.split_desc) } else { None };
+                pending.split_descs.push(done.split_desc);
                 pending.splits += 1;
                 pending.last_cursor = Some(done.next_cursor);
                 pending.cbs.extend(done.batches.into_iter().map(ChangelogBatch::from_deltaring));
@@ -207,7 +221,7 @@ pub fn run_table_snapshot_sync_with_options<
                         opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(), &mut report,
                     )?;
                 }
-                Ok(stopped)
+                Ok(stopped || opts.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)))
             },
         )?;
         if pending.splits > 0 {
@@ -217,7 +231,7 @@ pub fn run_table_snapshot_sync_with_options<
                 opts.transform.as_deref_mut(), opts.fingerprint.as_deref_mut(), &mut report,
             )?;
         }
-        if was_interrupted {
+        if was_interrupted || opts.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
             report.iron_ledger = ckpt.iron_ledger.clone();
             return Ok((report, true));
         }

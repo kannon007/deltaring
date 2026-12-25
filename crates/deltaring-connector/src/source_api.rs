@@ -128,6 +128,10 @@ pub trait SplitReader {
     ) -> Result<Option<Vec<DeltaBatch>>, ConnectorError> {
         Ok(None)
     }
+
+    /// Hints whether the downstream sink prefers standard Arrow `Utf8`/`Binary` wire arrays
+    /// instead of `Utf8View`/`BinaryView` arrays (default no-op).
+    fn set_prefer_standard_arrow_wire(&mut self, _prefer: bool) {}
 }
 
 /// Optional Source Trait 3: instance-wide single-connection multi-table CDC stream.

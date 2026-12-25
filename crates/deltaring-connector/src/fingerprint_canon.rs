@@ -13,11 +13,10 @@ use arrow_array::{
     UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use deltaring_core::{normalize_schema_to_views, normalize_to_views, DeltaBatch};
+use deltaring_core::{normalize_schema_to_views, normalize_to_views, DeltaBatch, DeterministicHasher64};
 
+use crate::fingerprint_fast::FastCanonCol;
 use crate::model::{extract_logical_type, ConnectorError, LogicalType, TableSpec};
-
-const SCALE_1E6: i128 = 1_000_000;
 
 /// Builds a case-insensitive cross-engine canonical [`TableSpec`] aligned on view types.
 pub(crate) fn canonical_reconcile_spec(native: &TableSpec) -> TableSpec {
@@ -227,32 +226,7 @@ pub fn accumulate_batch_column_checksums(
     target_cols: &[String],
     qbatch: &DeltaBatch,
 ) {
-    let rb = &qbatch.payload;
-    if rb.num_rows() == 0 {
-        return;
-    }
-    let schema = rb.schema();
-    for (ci, field) in schema.fields().iter().enumerate() {
-        if (!target_cols.is_empty() && !target_cols.iter().any(|c| c.eq_ignore_ascii_case(field.name())))
-            || !is_checksum_numeric_type(field.data_type())
-        {
-            continue;
-        }
-        let col = rb.column(ci);
-        let entry = sums.entry(field.name().to_ascii_lowercase()).or_insert(0);
-        for r in 0..rb.num_rows() {
-            if !qbatch.is_row_valid(r) || col.is_null(r) {
-                continue;
-            }
-            let w = i128::from(qbatch.z_weight(r));
-            if w == 0 {
-                continue;
-            }
-            if let Some(scaled) = numeric_cell_scaled_1e6(col.as_ref(), r) {
-                *entry = entry.wrapping_add(scaled.wrapping_mul(w));
-            }
-        }
-    }
+    crate::fingerprint_checksum::accumulate_batch_column_checksums_fast(sums, target_cols, qbatch);
 }
 
 pub fn is_checksum_numeric_type(dt: &DataType) -> bool {
@@ -262,39 +236,6 @@ pub fn is_checksum_numeric_type(dt: &DataType) -> bool {
             | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
             | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _)
     )
-}
-
-fn numeric_cell_scaled_1e6(col: &dyn Array, row: usize) -> Option<i128> {
-    match col.data_type() {
-        DataType::Int8 => Some(i128::from(col.as_any().downcast_ref::<Int8Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Int16 => Some(i128::from(col.as_any().downcast_ref::<Int16Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Int32 => Some(i128::from(col.as_any().downcast_ref::<Int32Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Int64 => Some(i128::from(col.as_any().downcast_ref::<Int64Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt8 => Some(i128::from(col.as_any().downcast_ref::<UInt8Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt16 => Some(i128::from(col.as_any().downcast_ref::<UInt16Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt32 => Some(i128::from(col.as_any().downcast_ref::<UInt32Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::UInt64 => Some(i128::from(col.as_any().downcast_ref::<UInt64Array>()?.value(row)).wrapping_mul(SCALE_1E6)),
-        DataType::Float32 => {
-            let v = f64::from(col.as_any().downcast_ref::<Float32Array>()?.value(row));
-            v.is_finite().then(|| (v * (SCALE_1E6 as f64)).round() as i128)
-        }
-        DataType::Float64 => {
-            let v = col.as_any().downcast_ref::<Float64Array>()?.value(row);
-            v.is_finite().then(|| (v * (SCALE_1E6 as f64)).round() as i128)
-        }
-        DataType::Decimal128(_, scale) => {
-            let v = col.as_any().downcast_ref::<Decimal128Array>()?.value(row);
-            let diff = 6i32 - i32::from(*scale);
-            if diff >= 0 {
-                let factor = 10i128.checked_pow(diff as u32)?;
-                Some(v.wrapping_mul(factor))
-            } else {
-                let div = 10i128.checked_pow(diff.unsigned_abs())?;
-                Some(v / div)
-            }
-        }
-        _ => None,
-    }
 }
 
 impl crate::fingerprint::VNodeFingerprintTracker {
@@ -313,43 +254,72 @@ impl crate::fingerprint::VNodeFingerprintTracker {
             return Ok(false);
         }
         let mut sim: BTreeMap<Vec<u8>, Option<u64>> = BTreeMap::new();
+        let mut pk_buf = Vec::with_capacity(64);
         for qb in proj_zsets {
             let key_only_flag =
                 (qb.envelope.flags & deltaring_core::frame_flags::KEY_ONLY_DELETES) != 0;
-            let (clean, valid_weights, _dlq) = deltaring_core::split_valid_and_dlq_with_weights(
-                &qb.payload,
-                qb.dlq_mask.as_ref(),
-                qb.z_weights.as_ref(),
-            )?;
-            let rows = clean.num_rows();
-            if rows == 0 {
+            let filtered_storage;
+            let (clean_ref, weights_slice): (&RecordBatch, Option<&[i32]>) = if qb.dlq_mask.is_none() {
+                (&qb.payload, qb.z_weights.as_deref())
+            } else {
+                filtered_storage = deltaring_core::split_valid_and_dlq_with_weights(
+                    &qb.payload, qb.dlq_mask.as_ref(), qb.z_weights.as_ref(),
+                )?;
+                (&filtered_storage.0, filtered_storage.1.as_deref())
+            };
+            let rows = clean_ref.num_rows();
+            if rows == 0 { continue; }
+            if clean_ref.columns().len() != self.view_schema.fields().len() { return Ok(false); }
+
+            if let Some(fast_cols) = clean_ref.columns().iter().enumerate()
+                .map(|(i, c)| FastCanonCol::try_from_array(c.as_ref(), self.view_schema.field(i)))
+                .collect::<Option<Vec<_>>>()
+            {
+                let has_pk_nulls = self.pk_indices.iter().any(|&i| clean_ref.column(i).null_count() > 0);
+                for r in 0..rows {
+                    let weight = weights_slice.map_or(1i32, |w| w[r]);
+                    if weight == 0 { continue; }
+                    if (has_pk_nulls && self.pk_indices.iter().any(|&i| clean_ref.column(i).is_null(r)))
+                        || (weight != 1 && weight != -1)
+                    {
+                        return Ok(false);
+                    }
+                    pk_buf.clear();
+                    for &pi in &self.pk_indices { fast_cols[pi].encode_cell(r, &mut pk_buf); }
+                    let mut full_h = DeterministicHasher64::new();
+                    for col in &fast_cols { col.encode_cell(r, &mut full_h); }
+                    let row_hash = full_h.finish();
+                    let cur = match sim.get(&pk_buf) {
+                        Some(v) => *v,
+                        None => {
+                            let vnode = self.vnode_for_key(&pk_buf);
+                            Self::lookup_prior_hash(
+                                store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, &pk_buf, self.pending_overwrite,
+                            )?
+                        }
+                    };
+                    if weight == 1 {
+                        if cur.is_some() { return Ok(false); }
+                        sim.insert(pk_buf.clone(), Some(row_hash));
+                    } else {
+                        if key_only_flag || cur != Some(row_hash) { return Ok(false); }
+                        sim.insert(pk_buf.clone(), None);
+                    }
+                }
                 continue;
             }
-            if clean.columns().len() != self.view_schema.fields().len() {
-                return Ok(false);
-            }
-            let clean = normalize_to_views(clean)?;
-            let norm_cols: Vec<ArrayRef> = clean
-                .columns()
-                .iter()
-                .enumerate()
-                .map(|(i, c)| canonicalize_hash_column(c, self.view_schema.field(i)))
-                .collect();
-            let pk_cols: Vec<ArrayRef> =
-                self.pk_indices.iter().map(|&i| Arc::clone(&norm_cols[i])).collect();
+
+            let clean = normalize_to_views(clean_ref.clone())?;
+            let norm_cols: Vec<ArrayRef> = clean.columns().iter().enumerate()
+                .map(|(i, c)| canonicalize_hash_column(c, self.view_schema.field(i))).collect();
+            let pk_cols: Vec<ArrayRef> = self.pk_indices.iter().map(|&i| Arc::clone(&norm_cols[i])).collect();
             let has_pk_nulls = pk_cols.iter().any(|c| c.null_count() > 0);
             let pk_rows = self.pk_converter.convert_columns(&pk_cols)?;
             let full_rows = self.full_converter.convert_columns(&norm_cols)?;
-            let weights_slice = valid_weights.as_deref();
-
             for r in 0..rows {
                 let weight = weights_slice.map_or(1i32, |w| w[r]);
-                if weight == 0 {
-                    continue;
-                }
-                if (has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r)))
-                    || (weight != 1 && weight != -1)
-                {
+                if weight == 0 { continue; }
+                if (has_pk_nulls && pk_cols.iter().any(|c| c.is_null(r))) || (weight != 1 && weight != -1) {
                     return Ok(false);
                 }
                 let pk_bytes = pk_rows.row(r);
@@ -359,25 +329,15 @@ impl crate::fingerprint::VNodeFingerprintTracker {
                     None => {
                         let vnode = self.vnode_for_key(pk_bytes.as_ref());
                         Self::lookup_prior_hash(
-                            store.as_ref(),
-                            operator_id,
-                            table_ord,
-                            &self.staged_keys,
-                            vnode,
-                            pk_bytes.as_ref(),
-                            self.pending_overwrite,
+                            store.as_ref(), operator_id, table_ord, &self.staged_keys, vnode, pk_bytes.as_ref(), self.pending_overwrite,
                         )?
                     }
                 };
                 if weight == 1 {
-                    if cur.is_some() {
-                        return Ok(false);
-                    }
+                    if cur.is_some() { return Ok(false); }
                     sim.insert(pk_bytes.as_ref().to_vec(), Some(row_hash));
                 } else {
-                    if key_only_flag || cur != Some(row_hash) {
-                        return Ok(false);
-                    }
+                    if key_only_flag || cur != Some(row_hash) { return Ok(false); }
                     sim.insert(pk_bytes.as_ref().to_vec(), None);
                 }
             }

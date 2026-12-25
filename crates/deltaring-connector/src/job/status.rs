@@ -1,14 +1,16 @@
 //! Single-Job Signal Control, Atomic `status.json` Persistence & Concise Exit Summary.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use deltaring_state::{write_file_atomic, CheckpointMirrorStats};
+use deltaring_state::CheckpointMirrorStats;
 use serde::{Deserialize, Serialize};
+
+static STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use crate::model::ConnectorError;
 use crate::runner::{PipelineStageTimings, SyncIronLedger};
@@ -204,12 +206,28 @@ fn unix_now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Atomically writes `<checkpoint_dir>/status.json` via canonical `fs_atomic::write_file_atomic`.
+/// Atomically writes `<checkpoint_dir>/status.json` via unique temp-file + atomic rename without
+/// blocking `sync_all` fsync (pure observability telemetry; durable state lives in `sync_manifest.json`).
 pub fn write_status_atomic(checkpoint_dir: &Path, status: &mut JobStatus) -> Result<(), ConnectorError> {
     status.touch_timestamp();
     let bytes = serde_json::to_vec_pretty(status)
         .map_err(|e| ConnectorError::Protocol(format!("serialize status.json: {e}")))?;
-    write_file_atomic(&checkpoint_dir.join("status.json"), &bytes)?;
+    fs::create_dir_all(checkpoint_dir)?;
+    let dst = checkpoint_dir.join("status.json");
+    let seq = STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = checkpoint_dir.join(format!(".status.json.{}.{seq}.tmp", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&bytes)
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(ConnectorError::Io(e));
+    }
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(ConnectorError::Io(e));
+    }
     Ok(())
 }
 

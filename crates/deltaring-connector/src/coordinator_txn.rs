@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 
 use crate::coordinator::{
-    PriorSafeMark, StagedTxnBuffer, StagedTxnEntry, VoqCoordinator, TXN_SPILL_OPERATOR_ID,
+    PriorSafeMark, StagedTxnBuffer, StagedTxnEntry, TableVoqState, VoqCoordinator,
+    TXN_SPILL_OPERATOR_ID,
 };
 use crate::coordinator_codec::{encode_staged_txn_item, txn_key, StagedTxnItem, StagedTxnOp};
 use crate::coordinator_spill::{delete_spill_keys_range, PendingSpilledCommit};
-use crate::model::{ConnectorError, OpaqueCursor};
+use crate::model::{ConnectorError, OpaqueCursor, TableId};
 
 impl VoqCoordinator {
     pub(crate) fn alloc_spill_id(&mut self) -> u64 {
@@ -173,5 +174,32 @@ impl VoqCoordinator {
             aborted_subxids: BTreeSet::new(),
         });
         Ok(())
+    }
+
+    /// Pure read-only preview of [`Self::compute_global_min_cursor`] assuming the currently
+    /// in-flight segments of `committed_tables` are atomically committed in this Window-2 save
+    /// (still capping against all queued segments, spilled commits, staged txns, and sibling tables).
+    pub(crate) fn preview_global_min_cursor_assuming_committed(
+        &self,
+        committed_tables: &[&TableId],
+    ) -> Option<OpaqueCursor> {
+        if !self.tables.values().any(|s| !matches!(s.state, TableVoqState::Quarantined { .. })) {
+            return None;
+        }
+        let mut safe = self.last_safe_mark.clone();
+        for tx in self.staged_txns.values() { safe = Self::cap_mark(safe, &tx.prior_safe); }
+        for pending in &self.pending_spilled_commits { safe = Self::cap_mark(safe, &pending.commit_prior); }
+        for (tid, slot) in &self.tables {
+            if matches!(slot.state, TableVoqState::Quarantined { .. }) { continue; }
+            if let TableVoqState::Backfilling { ref backfill_floor_prior, .. } = slot.state {
+                safe = Self::cap_mark(safe, backfill_floor_prior);
+            }
+            if !committed_tables.contains(&tid) {
+                if let Some(ref inf) = slot.inflight_prior_safe { safe = Self::cap_mark(safe, inf); }
+            }
+            if let Some(ref sp) = slot.oldest_spilled_prior_safe { safe = Self::cap_mark(safe, sp); }
+            for it in &slot.queue { safe = Self::cap_mark(safe, &it.prior_safe); }
+        }
+        safe.map(|(_, c)| c.without_sub_seq())
     }
 }

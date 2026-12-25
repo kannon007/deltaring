@@ -25,8 +25,8 @@ use crate::runner::checkpoint_store::{
 };
 use crate::runner::job_stream_init::resolve_cdc_flush_write_mode;
 use crate::runner::pipeline_runner::{
-    align_sink_table_schema, commit_changelog_epoch_timed, drain_pending_2pc_for_table,
-    recover_table_crash_window, SyncRunnerConfig,
+    align_sink_table_schema, commit_changelog_epoch_timed_with_global_cursor,
+    drain_pending_2pc_for_table, recover_table_crash_window, SyncRunnerConfig,
 };
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::{ManagedTableSink, MultiTableVoqDriver, VoqRoundReport};
@@ -339,6 +339,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         let last_cur = explicit_cursor.or_else(|| drained.last().map(|(c, _)| c.clone()));
         let batches: Vec<_> = drained.into_iter().map(|(_, b)| b).collect();
+        let preview_global = last_cur.as_ref().and_then(|_| {
+            self.voq.preview_global_min_cursor_assuming_committed(&[source_table])
+        });
         let Some(slot) = self.routed_sinks.get_mut(target_sink_id) else {
             return Ok(Vec::new());
         };
@@ -363,17 +366,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let eff_cur = last_cur.clone().or_else(|| prev_prog.and_then(|p| p.committed_cursor.clone()));
         let prog = crate::runner::voq_group_commit::build_progress(prev_prog, &eff_cur);
         let mode = resolve_cdc_flush_write_mode(source_table, &slot.write_mode, override_mode)?;
-        let res = commit_changelog_epoch_timed(
-            &batches,
-            &slot.sink_spec,
-            &mut *slot.sink,
-            &mut self.ckpt,
-            &mut self.ckpt_store,
-            mode,
-            prog,
-            &cfg,
-            Some(slot.transform.as_mut()),
-            None,
+        let res = commit_changelog_epoch_timed_with_global_cursor(
+            &batches, &slot.sink_spec, &mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store,
+            mode, prog, &cfg, Some(slot.transform.as_mut()), None, preview_global,
         );
         let sink_tbl = slot.sink.table_id().clone();
         if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {

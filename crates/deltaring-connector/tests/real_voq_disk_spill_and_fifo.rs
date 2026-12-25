@@ -240,6 +240,7 @@ fn real_fs_checkpoint_attempt_fence_and_dblog_watermark_bounds() {
             payload_hash: 0xDEAD_BEEF,
             upper_cursor: Some(OpaqueCursor::from_u64(42)),
             split_desc: None,
+            split_descs: Vec::new(),
             split_cursor: None,
         },
     );

@@ -123,17 +123,13 @@ pub fn read_persisted_baselines_readonly(checkpoint_dir: &Path) -> BTreeMap<Stri
         .unwrap_or_default()
 }
 
-/// Persists `SyncPhase::Quarantined` for `target_tbl` in `ckpt_store` (used when `PauseTable`
+/// Marks `target_tbl` as `SyncPhase::Quarantined` inside `ckpt` (used when `PauseTable`
 /// rejects a table during initial `SnapshotThenCdc` backfill so sibling tables proceed safely).
-pub(crate) fn quarantine_table_in_checkpoint<C: SyncCheckpointStore>(
-    ckpt_store: &mut C,
-    pipeline_id: u32,
+pub(crate) fn apply_quarantine_to_ckpt(
+    ckpt: &mut PersistedSyncCheckpoint,
     target_tbl: &TableId,
     reason: String,
-) -> Result<(), ConnectorError> {
-    let mut ckpt = ckpt_store
-        .load()?
-        .unwrap_or_else(|| PersistedSyncCheckpoint { pipeline_id, ..Default::default() });
+) {
     let tbl_key = target_tbl.canonical_key();
     let prev_cur = ckpt
         .state
@@ -152,8 +148,6 @@ pub(crate) fn quarantine_table_in_checkpoint<C: SyncCheckpointStore>(
             committed_cursor: prev_cur,
         },
     );
-    ckpt_store.save(&ckpt)?;
-    Ok(())
 }
 
 fn apply_guard_action(

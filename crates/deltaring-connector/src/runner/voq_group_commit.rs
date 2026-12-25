@@ -20,7 +20,8 @@ use crate::model::{
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::crash_recovery::abort_and_chain;
 use crate::runner::pipeline_runner::{
-    abort_staged_state, apply_epoch_checksums, PreparedTableEpoch, SyncRunnerConfig,
+    abort_staged_state, apply_epoch_checksums, merge_safe_global_cursor, PreparedTableEpoch,
+    SyncRunnerConfig,
 };
 use crate::runner::retry::is_transient_error;
 use crate::runner::voq_driver::{MultiTableVoqDriver, RegisteredTableEntry, VoqRoundReport};
@@ -149,8 +150,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             };
             dry_ledger = preview_ledger.clone();
 
-            let fenced_split_desc = prog.inflight_splits.first().cloned();
-            prog.inflight_splits.clear();
+            let fenced_split_descs = std::mem::take(&mut prog.inflight_splits);
+            let fenced_split_desc = fenced_split_descs.first().cloned();
             if is_2pc {
                 staged.committed_epoch = staged.committed_epoch.saturating_add(1);
                 staged.table_epochs.insert(prep.tbl_key.clone(), prep.epoch_id);
@@ -159,22 +160,17 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 apply_epoch_checksums(&mut staged.table_numeric_checksums, &mut prep);
                 staged.state.table_progress.insert(prep.tbl_key.clone(), prog.clone());
                 staged.state.pending_sink_tokens.push(PendingSinkCommit {
-                    table: sink_tid.clone(),
-                    epoch_id: prep.epoch_id,
-                    txn_label: prep.active_label.clone(),
-                    token_bytes: prep.token.0.clone(),
+                    table: sink_tid.clone(), epoch_id: prep.epoch_id,
+                    txn_label: prep.active_label.clone(), token_bytes: prep.token.0.clone(),
                 });
             } else {
                 staged.state.inflight_epoch_fences.insert(
                     prep.tbl_key.clone(),
                     InFlightEpochFence {
-                        table: sink_tid.clone(),
-                        epoch_id: prep.epoch_id,
-                        txn_label: prep.active_label.clone(),
-                        attempt: prep.next_attempt,
-                        payload_hash: prep.payload_hash,
-                        upper_cursor: prog.committed_cursor.clone(),
-                        split_desc: fenced_split_desc,
+                        table: sink_tid.clone(), epoch_id: prep.epoch_id,
+                        txn_label: prep.active_label.clone(), attempt: prep.next_attempt,
+                        payload_hash: prep.payload_hash, upper_cursor: prog.committed_cursor.clone(),
+                        split_desc: fenced_split_desc, split_descs: fenced_split_descs,
                         split_cursor: prog.split_cursor.clone(),
                     },
                 );
@@ -270,6 +266,15 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             }
         }
         if any_committed {
+            let committed_tids: Vec<&TableId> = accepted.iter().zip(results_ordered.iter())
+                .filter_map(|(acc, (res, _))| (res.is_ok() && acc.last_cur.is_some()).then_some(&acc.tid))
+                .collect();
+            let preview_global = if is_2pc {
+                self.voq.compute_global_min_cursor()
+            } else {
+                self.voq.preview_global_min_cursor_assuming_committed(&committed_tids)
+            };
+            merge_safe_global_cursor(&mut staged, preview_global);
             if let Err(save_err) = self.ckpt_store.save(&staged) {
                 for mut acc in accepted {
                     self.ckpt_store.abort_dlq_rotations(&acc.pending_dlq_unlinks);

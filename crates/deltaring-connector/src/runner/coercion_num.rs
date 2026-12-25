@@ -18,43 +18,30 @@ use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
 use crate::model::ConnectorError;
 
 pub(crate) fn sanitize_non_finite_and_neg_zero(col: &ArrayRef, dlq: &mut LazyDlqBuilder) -> ArrayRef {
+    macro_rules! clean_floats {
+        ($ty:ty, $prim:ty) => {{
+            let arr = col.as_any().downcast_ref::<$ty>().unwrap();
+            let neg0 = (-0.0 as $prim).to_bits();
+            let clean = if arr.null_count() == 0 {
+                arr.values().iter().all(|&v| v.is_finite() && v.to_bits() != neg0)
+            } else {
+                (0..arr.len()).all(|r| arr.is_null(r) || { let v = arr.value(r); v.is_finite() && v.to_bits() != neg0 })
+            };
+            if clean { return Arc::clone(col); }
+            let mut out = Vec::with_capacity(arr.len());
+            for r in 0..arr.len() {
+                if arr.is_null(r) { out.push(None); } else {
+                    let v = arr.value(r);
+                    if !v.is_finite() { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); out.push(None); }
+                    else { out.push(Some(if v == 0.0 { 0.0 } else { v })); }
+                }
+            }
+            Arc::new(<$ty>::from(out))
+        }};
+    }
     match col.data_type() {
-        DataType::Float64 => {
-            let f64s = col.as_any().downcast_ref::<Float64Array>().unwrap();
-            let mut out = Vec::with_capacity(f64s.len());
-            for r in 0..f64s.len() {
-                if f64s.is_null(r) {
-                    out.push(None);
-                } else {
-                    let v = f64s.value(r);
-                    if !v.is_finite() {
-                        dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat);
-                        out.push(None);
-                    } else {
-                        out.push(Some(if v == 0.0 { 0.0 } else { v }));
-                    }
-                }
-            }
-            Arc::new(Float64Array::from(out))
-        }
-        DataType::Float32 => {
-            let f32s = col.as_any().downcast_ref::<Float32Array>().unwrap();
-            let mut out = Vec::with_capacity(f32s.len());
-            for r in 0..f32s.len() {
-                if f32s.is_null(r) {
-                    out.push(None);
-                } else {
-                    let v = f32s.value(r);
-                    if !v.is_finite() {
-                        dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat);
-                        out.push(None);
-                    } else {
-                        out.push(Some(if v == 0.0 { 0.0 } else { v }));
-                    }
-                }
-            }
-            Arc::new(Float32Array::from(out))
-        }
+        DataType::Float64 => clean_floats!(Float64Array, f64),
+        DataType::Float32 => clean_floats!(Float32Array, f32),
         _ => Arc::clone(col),
     }
 }
@@ -389,9 +376,11 @@ pub(crate) fn cast_column_dlq_safe(
             dst_dt
         ))
     })?;
-    for r in 0..src_col.len() {
-        if !src_col.is_null(r) && casted.is_null(r) {
-            dlq.mark_dirty(r, DlqErrorCode::CastOrNumericOverflow);
+    if casted.null_count() > src_col.null_count() {
+        for r in 0..src_col.len() {
+            if !src_col.is_null(r) && casted.is_null(r) {
+                dlq.mark_dirty(r, DlqErrorCode::CastOrNumericOverflow);
+            }
         }
     }
     Ok(sanitize_non_finite_and_neg_zero(&casted, dlq))

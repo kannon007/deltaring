@@ -207,12 +207,22 @@ pub(crate) fn run_streaming_job(
             );
             publish_status(&spec.state.checkpoint_dir, status, shared_status)?;
         }
+        let prev_state = status.state;
         if poll_resource_guard_step(&mut resource_guard, status, webhook)? {
-            publish_status(&spec.state.checkpoint_dir, status, shared_status)?;
+            if prev_state != status.state || last_flush.elapsed() >= ckpt_interval {
+                publish_status(&spec.state.checkpoint_dir, status, shared_status)?;
+                last_flush = Instant::now();
+            } else {
+                update_shared_status_only(status, shared_status);
+            }
             thread::sleep(poll_sleep);
             continue;
         }
+        let state_transitioned = prev_state != status.state;
 
+        let prev_active_len = status.active_tables.len();
+        let prev_bf_len = status.backfilling_tables.len();
+        let prev_q_len = status.quarantined_tables.len();
         let (bg_ep, bg_sp) = poll_background_backfill(&mut *cdc, &mut driver, &mut bg_backfill, webhook, status)?;
         stream_epochs += bg_ep;
         backfill_splits += bg_sp;
@@ -232,17 +242,24 @@ pub(crate) fn run_streaming_job(
                 bg_backfill.complete_task(qt);
             }
         }
-        if rep.table_epochs_committed > 0
+        let membership_changed = driver.active_table_ids().len() != prev_active_len
+            || driver.backfilling_table_ids().len() != prev_bf_len
+            || driver.quarantined_table_ids().len() != prev_q_len;
+        let urgent_disk_write = state_transitioned
+            || membership_changed
             || rep.ddl_evolutions_applied > 0
             || !rep.newly_quarantined.is_empty()
-            || bg_ep > 0
-            || last_flush.elapsed() >= ckpt_interval
-        {
+            || last_flush.elapsed() >= ckpt_interval;
+        if rep.table_epochs_committed > 0 || bg_ep > 0 || urgent_disk_write {
             let newly_q: Vec<String> = rep.newly_quarantined.iter().map(TableId::qualified_name).collect();
             sync_status_from_driver(status, &driver);
             webhook.observe_status(status, &newly_q);
-            publish_status(&spec.state.checkpoint_dir, status, shared_status)?;
-            last_flush = Instant::now();
+            if urgent_disk_write {
+                publish_status(&spec.state.checkpoint_dir, status, shared_status)?;
+                last_flush = Instant::now();
+            } else {
+                update_shared_status_only(status, shared_status);
+            }
         }
         if rep.cdc_events_ingested == 0 && rep.table_epochs_committed == 0 && bg_ep == 0 {
             thread::sleep(poll_sleep);
@@ -269,4 +286,11 @@ pub(crate) fn run_streaming_job(
         driver.iron_ledger(),
         started.elapsed().as_millis() as u64,
     ))
+}
+
+fn update_shared_status_only(status: &mut JobStatus, shared: &Arc<RwLock<JobStatus>>) {
+    status.touch_timestamp();
+    if let Ok(mut g) = shared.write() {
+        *g = status.clone();
+    }
 }

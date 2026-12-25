@@ -16,6 +16,7 @@ use crate::job::{
 use crate::model::{ConnectorError, OpaqueCursor, ReadMode, SyncPhase, TableSyncProgress, WriteMode};
 use crate::runner::c2_guard::enforce_job_new_column_guard_on_ckpt;
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
+use crate::runner::fingerprint_delta::fingerprint_bucket_delta_path;
 use crate::runner::fingerprint_io::{
     fingerprint_delta_path, fingerprint_file_path, fingerprint_staged_path,
 };
@@ -119,6 +120,7 @@ pub fn open_job_checkpoint_store(
 /// table mutations (offline recovery or DLQ replay) so startup never trusts stale buckets.
 pub fn clear_table_fingerprint_files(checkpoint_dir: &Path, table_ord: u32) {
     let _ = fs::remove_file(fingerprint_file_path(checkpoint_dir, table_ord));
+    let _ = fs::remove_file(fingerprint_bucket_delta_path(checkpoint_dir, table_ord));
     let _ = fs::remove_file(fingerprint_staged_path(checkpoint_dir, table_ord));
     let _ = fs::remove_file(fingerprint_delta_path(checkpoint_dir, table_ord));
 }
@@ -324,19 +326,10 @@ pub fn recover_quarantined_table(
     ));
     let stop_arc = signals.shutdown_flag();
     let (rep, interrupted) = run_table_snapshot_sync_with_options(
-        &mut *source,
-        &tspec.id,
-        &mut *sink,
-        &mut ckpt_store,
-        snap_high_fence,
-        &cfg,
+        &mut *source, &tspec.id, &mut *sink, &mut ckpt_store, snap_high_fence, &cfg,
         SnapshotRunOptions {
-            transform: transform.as_deref_mut(),
-            fingerprint: None,
-            stop_flag: Some(&stop_arc),
-            fresh_full_snapshot_if_completed: true,
-            parallel_workers,
-            limiter: Some(limiter),
+            transform: transform.as_deref_mut(), fingerprint: None, stop_flag: Some(&stop_arc),
+            fresh_full_snapshot_if_completed: true, parallel_workers, limiter: Some(limiter),
             min_split_target_rows: spec.limits.min_split_target_rows,
             split_target_latency_ms: spec.limits.split_target_latency_ms,
             max_reorder_bytes: spec.limits.max_txn_mem_bytes,

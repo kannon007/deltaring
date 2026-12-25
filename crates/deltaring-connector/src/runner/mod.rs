@@ -2,6 +2,7 @@
 
 mod backfill_bg;
 mod backfill_driver;
+mod batch_hash;
 mod c2_guard;
 pub mod checkpoint_gc;
 mod checkpoint_store;
@@ -15,11 +16,13 @@ mod dlq_store;
 mod dry_run;
 mod epoch_writer;
 mod fingerprint_check;
+mod fingerprint_delta;
 mod fingerprint_io;
 mod iron_ledger;
 mod job_runner;
 mod job_stream;
 pub(crate) mod job_stream_backfill;
+mod job_stream_backfill_prep;
 mod job_stream_init;
 mod job_stream_ops;
 mod partial_fold;
@@ -27,6 +30,7 @@ mod pipeline_prepare;
 mod pipeline_runner;
 mod reconcile;
 mod reconcile_fp_sync;
+mod reconcile_parallel;
 mod reconcile_repair;
 mod recover;
 pub mod resource_guard;
@@ -43,6 +47,7 @@ mod shadow_sink;
 mod snapshot_commit;
 mod snapshot_runner;
 mod split_pool;
+mod split_pool_ctrl;
 pub mod stage_timing;
 pub mod table_executor;
 mod voq_driver;
@@ -79,6 +84,10 @@ pub use dry_run::{
     DryRunOptions, DryRunReport, DryRunTableReport,
 };
 pub use epoch_writer::plan_sink_table_schema;
+pub use fingerprint_delta::{
+    decode_bucket_delta, encode_bucket_delta, fingerprint_bucket_delta_path, LoadedBucketDelta,
+    FP_DELTA_MAGIC,
+};
 pub use fingerprint_io::{
     accumulate_batch_column_checksums, decode_fingerprint_file, decode_key_delta,
     decode_key_delta_framed, encode_fingerprint_file, encode_key_delta, encode_key_delta_framed,

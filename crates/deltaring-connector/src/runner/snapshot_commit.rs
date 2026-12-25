@@ -5,6 +5,11 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+use deltaring_core::DeltaBatch;
+
 use crate::model::{
     ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SinkCapabilities, SplitCursor,
     SplitDesc, SyncPhase, TableSpec, TableSyncProgress, WriteMode,
@@ -12,10 +17,12 @@ use crate::model::{
 use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
 use crate::runner::fingerprint_io::TableFingerprintSession;
 use crate::runner::pipeline_runner::{
-    commit_changelog_epoch_with_hooks, SyncRunReport, SyncRunnerConfig,
+    commit_changelog_epoch_with_hooks, SyncFaultHook, SyncRunReport, SyncRunnerConfig,
 };
 use crate::runner::ring_stage::BatchTransformStage;
+use crate::runner::split_pool::{AdaptiveChunkController, TokenBucketLimiter};
 use crate::sink_api::{SinkSchemaAdmin, TransactionalTableSink};
+use crate::source_api::{SourceMetadata, SplitEnumerator, SplitReader};
 
 const MAX_REPORT_DLQ_BATCHES: usize = 16;
 
@@ -25,7 +32,7 @@ pub(crate) struct PendingParallelBatch {
     pub(crate) rows: usize,
     pub(crate) bytes: usize,
     pub(crate) splits: usize,
-    pub(crate) single_split_desc: Option<SplitDesc>,
+    pub(crate) split_descs: Vec<SplitDesc>,
     pub(crate) last_cursor: Option<SplitCursor>,
 }
 
@@ -109,7 +116,7 @@ where
     let splits = std::mem::replace(&mut pending.splits, 0);
     pending.rows = 0;
     pending.bytes = 0;
-    let inflight_splits = pending.single_split_desc.take().into_iter().collect();
+    let inflight_splits = std::mem::take(&mut pending.split_descs);
     let sink_caps = TransactionalTableSink::capabilities(sink);
     let mode = effective_split_write_mode(*first_split, overwrite_first, cfg, sink_spec, sink_caps);
     let prog = TableSyncProgress {
@@ -191,4 +198,91 @@ where
     }
     report.iron_ledger = ckpt.iron_ledger.clone();
     Ok((report, false))
+}
+
+/// Replays any persisted single- or multi-split [`crate::model::InFlightEpochFence`] verbatim into
+/// ONE single fenced epoch with the exact same `epoch_id`, `txn_label`, `split_descs`, and `split_cursor`.
+/// Returns `Ok(true)` if interrupted by `stop_flag` before committing the fenced epoch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay_fenced_splits_if_any<S, K, C>(
+    source: &mut S,
+    src_spec: &TableSpec,
+    sink_spec: &TableSpec,
+    sink: &mut K,
+    ckpt: &mut PersistedSyncCheckpoint,
+    ckpt_store: &mut C,
+    cfg: &SyncRunnerConfig,
+    high_fence: &Option<OpaqueCursor>,
+    last_non_exhausted_cur: &mut Option<OpaqueCursor>,
+    split_cur: &mut Option<SplitCursor>,
+    first_split: &mut bool,
+    overwrite_first: bool,
+    splits_this_run: &mut usize,
+    adaptive: &mut AdaptiveChunkController,
+    limiter: &TokenBucketLimiter,
+    stop_flag: Option<&AtomicBool>,
+    transform: Option<&mut (dyn BatchTransformStage + 'static)>,
+    fingerprint: Option<&mut TableFingerprintSession>,
+    report: &mut SyncRunReport,
+) -> Result<bool, ConnectorError>
+where
+    S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
+    K: SinkSchemaAdmin + TransactionalTableSink + ?Sized,
+    C: SyncCheckpointStore,
+{
+    let Some((fenced_splits, fenced_cur)) = ckpt.inflight_fence_for(sink.table_id()).and_then(|f| {
+        let splits = f.fenced_splits();
+        let cur = f.split_cursor.clone()?;
+        (!splits.is_empty()).then_some((splits, cur))
+    }) else {
+        return Ok(false);
+    };
+    if stop_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        report.iron_ledger = ckpt.iron_ledger.clone();
+        return Ok(true);
+    }
+    if let SyncFaultHook::CrashAfterSplits(limit) = cfg.fault_hook {
+        if *splits_this_run >= limit {
+            return Err(ConnectorError::Transport(format!("injected fault: CrashAfterSplits({limit})")));
+        }
+    }
+    if let Some(hw) = source.extract_incremental_resume_cursor(&fenced_cur) {
+        *last_non_exhausted_cur = Some(hw);
+    }
+    let mut cbs = Vec::new();
+    for split_desc in &fenced_splits {
+        let t0 = Instant::now();
+        let raw_qbs: Vec<DeltaBatch> = source
+            .read_split(src_spec, split_desc)?
+            .collect::<Result<Vec<_>, _>>()?;
+        adaptive.observe_split_latency_ms(t0.elapsed().as_millis() as u64);
+        let rows: u64 = raw_qbs.iter().map(|b| b.num_rows() as u64).sum();
+        let bytes: u64 = raw_qbs.iter().map(|b| b.payload.get_array_memory_size() as u64).sum();
+        if limiter.acquire(rows, bytes, stop_flag) {
+            report.iron_ledger = ckpt.iron_ledger.clone();
+            return Ok(true);
+        }
+        cbs.extend(raw_qbs.into_iter().map(ChangelogBatch::from_deltaring));
+    }
+    let sink_caps = TransactionalTableSink::capabilities(sink);
+    let mode = effective_split_write_mode(*first_split, overwrite_first, cfg, sink_spec, sink_caps);
+    let split_count = fenced_splits.len();
+    let prog = TableSyncProgress {
+        phase: SyncPhase::EnumeratingSplits,
+        split_cursor: Some(fenced_cur.clone()),
+        inflight_splits: fenced_splits,
+        high_fence: high_fence.clone(),
+        committed_cursor: split_progress_committed_cursor(cfg, last_non_exhausted_cur),
+    };
+    let (_, dlqs) = commit_changelog_epoch_with_hooks(
+        &cbs, sink_spec, sink, ckpt, ckpt_store, mode, prog, cfg, transform, fingerprint,
+    )?;
+    append_report_dlq(report, dlqs);
+    report.epochs_committed += 1;
+    report.splits_committed += split_count;
+    report.iron_ledger = ckpt.iron_ledger.clone();
+    *split_cur = Some(fenced_cur);
+    *first_split = false;
+    *splits_this_run += split_count;
+    Ok(false)
 }

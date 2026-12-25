@@ -1,6 +1,7 @@
 //! End-to-End Heterogeneous Sync Pipeline Runner, Dual-Window 2PC & Non-2PC Fenced Recovery
 //! (`deltaring-connector::runner::pipeline_runner`).
 
+use std::cmp::Ordering;
 use std::time::Instant;
 
 use arrow_array::RecordBatch;
@@ -140,18 +141,30 @@ pub(crate) fn build_prepare_inputs(
     }
 }
 
+/// Advances `ckpt.state.global_min_cursor` in-place during Window-2 save when safe (no pending
+/// 2PC tokens or inflight fences and non-regressing against persisted global cursor).
+pub(crate) fn merge_safe_global_cursor(ckpt: &mut PersistedSyncCheckpoint, next_cur: Option<OpaqueCursor>) {
+    let Some(cur) = next_cur else { return };
+    if !ckpt.state.pending_sink_tokens.is_empty() || !ckpt.state.inflight_epoch_fences.is_empty() {
+        return;
+    }
+    let regressed = ckpt.state.global_min_cursor.as_ref().is_some_and(|prev| {
+        matches!(cur.compare_monotonic(prev), Some(Ordering::Less))
+    });
+    if !regressed {
+        ckpt.state.global_min_cursor = Some(cur);
+    }
+}
+
 /// Serial Phase 2: persists structured DLQ, saves 2PC/fence manifest, commits sink epoch,
 /// saves final manifest, and publishes staged fingerprint & ring state.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_table_epoch<K, C>(
-    mut prep: PreparedTableEpoch,
-    sink: &mut K,
-    ckpt: &mut PersistedSyncCheckpoint,
-    ckpt_store: &mut C,
-    progress_after: TableSyncProgress,
-    cfg: &SyncRunnerConfig,
+    mut prep: PreparedTableEpoch, sink: &mut K, ckpt: &mut PersistedSyncCheckpoint, ckpt_store: &mut C,
+    progress_after: TableSyncProgress, cfg: &SyncRunnerConfig,
     mut stage: Option<&mut (dyn BatchTransformStage + 'static)>,
     mut fp_session: Option<&mut TableFingerprintSession>,
+    next_global_cursor: Option<OpaqueCursor>,
 ) -> Result<(SyncIronLedger, Vec<RecordBatch>, StageTimingMicros), ConnectorError>
 where
     K: TransactionalTableSink + ?Sized,
@@ -174,13 +187,9 @@ where
     };
 
     let mut final_prog = progress_after;
-    let fenced_split_desc = final_prog.inflight_splits.first().cloned();
-    final_prog.inflight_splits.clear();
-
-    let progress_key = cfg
-        .source_table_id
-        .as_ref()
-        .map_or_else(|| prep.tbl_key.clone(), TableId::canonical_key);
+    let fenced_split_descs = std::mem::take(&mut final_prog.inflight_splits);
+    let fenced_split_desc = fenced_split_descs.first().cloned();
+    let progress_key = cfg.source_table_id.as_ref().map_or_else(|| prep.tbl_key.clone(), TableId::canonical_key);
 
     if prep.is_2pc {
         let mut staged = ckpt.clone();
@@ -217,6 +226,7 @@ where
         } else {
             sink.commit_epoch(&prep.token).and_then(|_| {
                 staged.state.pending_sink_tokens.retain(|p| !(p.table == *sink.table_id() && p.epoch_id == prep.epoch_id));
+                merge_safe_global_cursor(&mut staged, next_global_cursor);
                 ckpt_store.save(&staged)
             })
         };
@@ -233,7 +243,8 @@ where
             table: sink.table_id().clone(), epoch_id: prep.epoch_id, txn_label: prep.active_label.clone(),
             attempt: prep.next_attempt, payload_hash: prep.payload_hash,
             upper_cursor: final_prog.committed_cursor.clone(),
-            split_desc: fenced_split_desc, split_cursor: final_prog.split_cursor.clone(),
+            split_desc: fenced_split_desc, split_descs: fenced_split_descs,
+            split_cursor: final_prog.split_cursor.clone(),
         });
         if let Some(ref src_tid) = cfg.source_table_id {
             fenced.state.inflight_fence_owners.insert(prep.tbl_key.clone(), src_tid.clone());
@@ -266,6 +277,7 @@ where
         apply_epoch_checksums(&mut committed.table_numeric_checksums, &mut prep);
         committed.state.table_progress.insert(progress_key, final_prog);
         committed.state.overwrite_first_split_tables.remove(&prep.tbl_key);
+        merge_safe_global_cursor(&mut committed, next_global_cursor);
         if let Err(save2_err) = ckpt_store.save(&committed) {
             ckpt_store.abort_dlq_rotations(&pending_dlq_unlinks);
             return Err(abort_staged_state(save2_err, fp_session.as_deref_mut(), stage.as_deref_mut(), &mut prep.staged_ring));
@@ -276,17 +288,13 @@ where
 
     if let Some(fp) = fp_session {
         if prep.invalidate_fingerprint {
-            if !prep.is_2pc {
-                fp.invalidate_and_disable()?;
-            }
+            if !prep.is_2pc { fp.invalidate_and_disable()?; }
         } else {
             fp.publish_staged()?;
         }
     }
     if let Some(s) = stage {
-        if let Some(sr) = prep.staged_ring {
-            s.publish_staged_epoch(sr)?;
-        }
+        if let Some(sr) = prep.staged_ring { s.publish_staged_epoch(sr)?; }
         s.commit_side_effects()?;
     }
 
@@ -341,45 +349,37 @@ pub fn commit_changelog_epoch_with_hooks<K: TransactionalTableSink + ?Sized, C: 
 
 /// Same as [`commit_changelog_epoch_with_hooks`] while returning per-stage microsecond timings.
 #[allow(clippy::too_many_arguments)]
-pub fn commit_changelog_epoch_timed<K, C>(
-    batches: &[ChangelogBatch],
-    sink_spec: &TableSpec,
-    sink: &mut K,
-    ckpt: &mut PersistedSyncCheckpoint,
-    ckpt_store: &mut C,
-    effective_mode: WriteMode,
-    progress_after: TableSyncProgress,
-    cfg: &SyncRunnerConfig,
+pub fn commit_changelog_epoch_timed<K: TransactionalTableSink + ?Sized, C: SyncCheckpointStore>(
+    batches: &[ChangelogBatch], sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut PersistedSyncCheckpoint, ckpt_store: &mut C, effective_mode: WriteMode,
+    progress_after: TableSyncProgress, cfg: &SyncRunnerConfig,
+    stage: Option<&mut (dyn BatchTransformStage + 'static)>,
+    fp_session: Option<&mut TableFingerprintSession>,
+) -> Result<(SyncIronLedger, Vec<RecordBatch>, StageTimingMicros), ConnectorError> {
+    commit_changelog_epoch_timed_with_global_cursor(
+        batches, sink_spec, sink, ckpt, ckpt_store, effective_mode, progress_after, cfg, stage, fp_session, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_changelog_epoch_timed_with_global_cursor<K: TransactionalTableSink + ?Sized, C: SyncCheckpointStore>(
+    batches: &[ChangelogBatch], sink_spec: &TableSpec, sink: &mut K,
+    ckpt: &mut PersistedSyncCheckpoint, ckpt_store: &mut C, effective_mode: WriteMode,
+    progress_after: TableSyncProgress, cfg: &SyncRunnerConfig,
     mut stage: Option<&mut (dyn BatchTransformStage + 'static)>,
     mut fp_session: Option<&mut TableFingerprintSession>,
-) -> Result<(SyncIronLedger, Vec<RecordBatch>, StageTimingMicros), ConnectorError>
-where
-    K: TransactionalTableSink + ?Sized,
-    C: SyncCheckpointStore,
-{
+    next_global_cursor: Option<OpaqueCursor>,
+) -> Result<(SyncIronLedger, Vec<RecordBatch>, StageTimingMicros), ConnectorError> {
     let drained = drain_pending_2pc_for_table(sink, ckpt, ckpt_store)?;
     if drained > 0 {
-        if let Some(fp) = fp_session.as_deref_mut() {
-            fp.publish_staged_if_pending()?;
-        }
-        if let Some(s) = stage.as_deref_mut() {
-            s.publish_pending_w2_epoch()?;
-        }
+        if let Some(fp) = fp_session.as_deref_mut() { fp.publish_staged_if_pending()?; }
+        if let Some(s) = stage.as_deref_mut() { s.publish_pending_w2_epoch()?; }
     }
     let inputs = build_prepare_inputs(
-        sink.table_id(),
-        ckpt,
-        effective_mode,
-        progress_after.committed_cursor.as_ref(),
-        cfg,
+        sink.table_id(), ckpt, effective_mode, progress_after.committed_cursor.as_ref(), cfg,
     );
     let prep = prepare_table_epoch(
-        batches,
-        sink_spec,
-        sink,
-        inputs,
-        stage.as_deref_mut(),
-        fp_session.as_deref_mut(),
+        batches, sink_spec, sink, inputs, stage.as_deref_mut(), fp_session.as_deref_mut(),
     )?;
-    finalize_table_epoch(prep, sink, ckpt, ckpt_store, progress_after, cfg, stage, fp_session)
+    finalize_table_epoch(prep, sink, ckpt, ckpt_store, progress_after, cfg, stage, fp_session, next_global_cursor)
 }

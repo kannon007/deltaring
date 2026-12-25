@@ -982,6 +982,7 @@ fn r3_p1_7b_routed_join_persist_quarantine_scoped_to_fence_owner() {
             payload_hash: 0x5678,
             upper_cursor: Some(OpaqueCursor::from_u64(150)),
             split_desc: None,
+            split_descs: Vec::new(),
             split_cursor: None,
         },
     );
@@ -1048,6 +1049,7 @@ fn r3_p1_7b_routed_join_persist_quarantine_scoped_to_fence_owner() {
             payload_hash: 0x9999,
             upper_cursor: Some(OpaqueCursor::from_u64(150)),
             split_desc: None,
+            split_descs: Vec::new(),
             split_cursor: None,
         },
     );

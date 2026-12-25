@@ -276,11 +276,15 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             while let Some((_, tid, backup, last_cur, prog, cfg, prep_res)) = iter.next() {
                 let commit_res = match prep_res {
                     Ok(prep) => {
+                        let preview_global = last_cur.as_ref().and_then(|_| {
+                            self.voq.preview_global_min_cursor_assuming_committed(&[&tid])
+                        });
                         let entry = self.tables.get_mut(&tid).expect("restored table entry");
                         let stage = self.transforms.get_mut(&tid).map(|b| b.as_mut());
                         let fp = self.fingerprints.get_mut(&tid);
                         let res = finalize_table_epoch(
-                            prep, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store, prog, &cfg, stage, fp,
+                            prep, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store,
+                            prog, &cfg, stage, fp, preview_global,
                         );
                         let sink_tbl = entry.sink.table_id().clone();
                         if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {

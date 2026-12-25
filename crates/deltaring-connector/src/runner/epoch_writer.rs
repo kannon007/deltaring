@@ -5,9 +5,8 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_cast::cast;
-use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use deltaring_core::{DeltaBatch, DeterministicHasher64, FrameEnvelope};
+use deltaring_core::{DeltaBatch, FrameEnvelope};
 
 use crate::lowering::{lower_epoch_batches_with_kinds, LoweredEpochOutput};
 use crate::model::{
@@ -99,13 +98,7 @@ pub(crate) fn is_lossless_sink_superset(desired: &Field, existing: &Field, is_pk
 }
 
 pub(crate) fn hash_record_batches(batches: &[&RecordBatch]) -> Result<u64, ConnectorError> {
-    let mut hasher = DeterministicHasher64::new();
-    for b in batches {
-        let mut w = StreamWriter::try_new(&mut hasher, b.schema().as_ref())?;
-        if b.num_rows() > 0 { w.write(b)?; }
-        w.finish()?;
-    }
-    Ok(hasher.finish())
+    crate::runner::batch_hash::hash_record_batches_direct(batches)
 }
 
 pub(crate) fn hash_lowered_output(lowered: &LoweredEpochOutput) -> Result<u64, ConnectorError> {

@@ -73,6 +73,7 @@ pub struct MultiTableVoqDriver<C: SyncCheckpointStore> {
     pub(crate) stage_timings: PipelineStageTimings,
     pub(crate) last_table_work_us: BTreeMap<TableId, u64>,
     pub(crate) table_executor: TableExecutorKind,
+    pub(crate) last_acked_global_cursor: Option<OpaqueCursor>,
 }
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
@@ -94,25 +95,16 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             None => PersistedSyncCheckpoint { pipeline_id, ..Default::default() },
         };
         let mut voq = VoqCoordinator::new(voq_cfg, store)?;
-        voq.set_initial_safe_cursor(ckpt.state.global_min_cursor.clone());
+        let last_acked_global_cursor = ckpt.state.global_min_cursor.clone();
+        voq.set_initial_safe_cursor(last_acked_global_cursor.clone());
         Ok(Self {
-            pipeline_id,
-            source_caps,
-            drop_policy: DropColumnPolicy::KeepNullable,
-            require_exact_once: false,
-            voq,
-            ckpt,
-            ckpt_store,
-            tables: BTreeMap::new(),
-            transforms: BTreeMap::new(),
-            fingerprints: BTreeMap::new(),
-            bubble_transient_disconnects: false,
-            new_column_guard: NewColumnGuardConfig::default(),
-            route_to_table: BTreeMap::new(),
-            routed_sinks: BTreeMap::new(),
-            stage_timings: PipelineStageTimings::default(),
-            last_table_work_us: BTreeMap::new(),
-            table_executor: TableExecutorKind::default(),
+            pipeline_id, source_caps, drop_policy: DropColumnPolicy::KeepNullable,
+            require_exact_once: false, voq, ckpt, ckpt_store, tables: BTreeMap::new(),
+            transforms: BTreeMap::new(), fingerprints: BTreeMap::new(),
+            bubble_transient_disconnects: false, new_column_guard: NewColumnGuardConfig::default(),
+            route_to_table: BTreeMap::new(), routed_sinks: BTreeMap::new(),
+            stage_timings: PipelineStageTimings::default(), last_table_work_us: BTreeMap::new(),
+            table_executor: TableExecutorKind::default(), last_acked_global_cursor,
         })
     }
 
@@ -366,11 +358,16 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             if regressed {
                 rep.acked_global_cursor = self.ckpt.state.global_min_cursor.clone();
             } else {
-                if self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur) {
+                let needs_save = self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur);
+                let needs_ack = needs_save || self.last_acked_global_cursor.as_ref() != Some(&min_cur);
+                if needs_ack {
                     let t_ack = Instant::now();
-                    self.ckpt.state.global_min_cursor = Some(min_cur.clone());
-                    self.ckpt_store.save(&self.ckpt)?;
+                    if needs_save {
+                        self.ckpt.state.global_min_cursor = Some(min_cur.clone());
+                        self.ckpt_store.save(&self.ckpt)?;
+                    }
                     cdc.ack_cursor(&min_cur)?;
+                    self.last_acked_global_cursor = Some(min_cur.clone());
                     self.stage_timings.record_global_commit_ack(t_ack.elapsed().as_micros() as u64);
                 }
                 rep.acked_global_cursor = Some(min_cur);

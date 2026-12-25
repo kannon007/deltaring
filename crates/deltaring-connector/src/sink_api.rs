@@ -81,4 +81,10 @@ pub trait TransactionalTableSink {
         txn_label: &str,
         token: Option<&PreparedToken>,
     ) -> Result<(), ConnectorError>;
+
+    /// Returns `true` when this sink's wire format prefers standard Arrow `Utf8`/`Binary`
+    /// arrays over `Utf8View`/`BinaryView`, letting compatible sources avoid redundant casts.
+    fn prefers_standard_arrow_wire(&self) -> bool {
+        false
+    }
 }

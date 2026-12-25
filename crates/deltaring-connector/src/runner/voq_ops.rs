@@ -10,8 +10,8 @@ use crate::model::{
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::job_stream_init::resolve_cdc_flush_write_mode;
 use crate::runner::pipeline_runner::{
-    align_sink_table_schema, commit_changelog_epoch_timed, drain_pending_2pc_for_table,
-    SyncRunnerConfig,
+    align_sink_table_schema, commit_changelog_epoch_timed_with_global_cursor,
+    drain_pending_2pc_for_table, SyncRunnerConfig,
 };
 use crate::runner::voq_driver::{MultiTableVoqDriver, VoqRoundReport};
 use crate::runner::voq_group_commit::build_progress;
@@ -281,6 +281,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         self.drain_window2_pending_for_table(source_table)?;
         let last_cur = explicit_cursor.or_else(|| drained.last().map(|(c, _)| c.clone()));
         let batches: Vec<_> = drained.into_iter().map(|(_, b)| b).collect();
+        let preview_global = last_cur.as_ref().and_then(|_| {
+            self.voq.preview_global_min_cursor_assuming_committed(&[source_table])
+        });
         let Some(entry) = self.tables.get_mut(source_table) else {
             return Ok(Vec::new());
         };
@@ -294,17 +297,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let mode = resolve_cdc_flush_write_mode(source_table, &entry.write_mode, override_mode)?;
         let stage = self.transforms.get_mut(source_table).map(|b| b.as_mut());
         let fp = self.fingerprints.get_mut(source_table);
-        let res = commit_changelog_epoch_timed(
-            &batches,
-            &entry.sink_spec,
-            &mut *entry.sink,
-            &mut self.ckpt,
-            &mut self.ckpt_store,
-            mode,
-            prog,
-            &cfg,
-            stage,
-            fp,
+        let res = commit_changelog_epoch_timed_with_global_cursor(
+            &batches, &entry.sink_spec, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store,
+            mode, prog, &cfg, stage, fp, preview_global,
         );
         let sink_tbl = entry.sink.table_id().clone();
         if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {
@@ -380,10 +375,15 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             let regressed = self.ckpt.state.global_min_cursor.as_ref().is_some_and(|prev| {
                 matches!(min_cur.compare_monotonic(prev), Some(std::cmp::Ordering::Less))
             });
-            if !regressed && self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur) {
-                self.ckpt.state.global_min_cursor = Some(min_cur.clone());
-                self.ckpt_store.save(&self.ckpt)?;
-                cdc.ack_cursor(&min_cur)?;
+            if !regressed {
+                if self.ckpt.state.global_min_cursor.as_ref() != Some(&min_cur) {
+                    self.ckpt.state.global_min_cursor = Some(min_cur.clone());
+                    self.ckpt_store.save(&self.ckpt)?;
+                }
+                if self.last_acked_global_cursor.as_ref() != Some(&min_cur) {
+                    cdc.ack_cursor(&min_cur)?;
+                    self.last_acked_global_cursor = Some(min_cur);
+                }
             }
             rep.acked_global_cursor = self.ckpt.state.global_min_cursor.clone();
         }

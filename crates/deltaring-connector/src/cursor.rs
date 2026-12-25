@@ -196,7 +196,20 @@ pub struct InFlightEpochFence {
     pub upper_cursor: Option<OpaqueCursor>,
     #[serde(default)]
     pub split_desc: Option<SplitDesc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub split_descs: Vec<SplitDesc>,
     pub split_cursor: Option<SplitCursor>,
+}
+
+impl InFlightEpochFence {
+    /// Returns the ordered splits fenced by this epoch, falling back to legacy `split_desc`.
+    pub fn fenced_splits(&self) -> Vec<SplitDesc> {
+        if !self.split_descs.is_empty() {
+            self.split_descs.clone()
+        } else {
+            self.split_desc.iter().cloned().collect()
+        }
+    }
 }
 
 /// Unified connector checkpoint state embedded alongside `CheckpointManifest`

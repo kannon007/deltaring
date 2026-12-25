@@ -21,6 +21,7 @@ use crate::fingerprint::{
 use crate::job::JobSpec;
 use crate::model::{ConnectorError, TableId, TableSpec};
 use crate::runner::checkpoint_store::{FsSyncCheckpointStore, SyncCheckpointStore};
+use crate::runner::fingerprint_delta::fingerprint_bucket_delta_path;
 use crate::runner::fingerprint_io::{
     encode_fingerprint_file, fingerprint_file_path, reconcile_staged_fingerprint_file, FP_MAGIC,
 };
@@ -94,6 +95,7 @@ pub(crate) fn sync_repaired_table_fingerprints(
                 )?;
                 let encoded = encode_fingerprint_file(cur_ep, post_src_buckets)?;
                 write_file_atomic(&fp_path, &encoded)?;
+                let _ = fs::remove_file(fingerprint_bucket_delta_path(&spec.state.checkpoint_dir, table_ord));
                 fp_updated = true;
             } else {
                 // Avoid leaving a repaired t{ord}.bin backed by stale/missing Fjall PK hashes.
@@ -105,6 +107,7 @@ pub(crate) fn sync_repaired_table_fingerprints(
         } else if vnode_count == spec.reconcile.vnode_buckets {
             let encoded = encode_fingerprint_file(cur_ep, post_src_buckets)?;
             write_file_atomic(&fp_path, &encoded)?;
+            let _ = fs::remove_file(fingerprint_bucket_delta_path(&spec.state.checkpoint_dir, table_ord));
             fp_updated = true;
         } else {
             clear_table_fingerprint_files(&spec.state.checkpoint_dir, table_ord);

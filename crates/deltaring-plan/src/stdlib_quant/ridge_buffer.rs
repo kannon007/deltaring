@@ -9,8 +9,11 @@ use std::collections::BTreeSet;
 
 use deltaring_core::deterministic_hash64;
 use deltaring_ring::OperatorStateSchema;
+use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
+use faer::linalg::cholesky::llt::factor::{cholesky_in_place, cholesky_in_place_scratch};
+use faer::linalg::cholesky::llt::solve::solve_in_place;
 use faer::linalg::solvers::Solve;
-use faer::{Mat, Side};
+use faer::{Mat, Par, Spec};
 
 use crate::error::PlanError;
 use crate::stdlib_quant::online_moments_faer::OnlineMomentsFaerConfig;
@@ -20,6 +23,7 @@ const HEADER_FIXED_BYTES: usize = 16;
 const REBUILD_INTERVAL: u32 = 256;
 const CANCEL_DROP_RATIO: f64 = 1e-4;
 const MAX_FEATURE_COLS: usize = 16;
+const STACK_CHOLESKY_MAX_P: usize = 8;
 const MAX_ROLLING_WINDOW: usize = 4096;
 const MIN_RIDGE_LAMBDA: f64 = 1e-8;
 
@@ -27,15 +31,22 @@ const MIN_RIDGE_LAMBDA: f64 = 1e-8;
 pub(crate) struct RidgeScratch {
     xtx: Mat<f64>,
     xty: Mat<f64>,
+    llt_mem: MemBuffer,
     cand_xtx: Vec<f64>,
     cand_xty: Vec<f64>,
 }
 
 impl RidgeScratch {
     pub(crate) fn new(p: usize) -> Self {
+        let req = if p > STACK_CHOLESKY_MAX_P {
+            cholesky_in_place_scratch::<f64>(p, Par::Seq, Spec::default())
+        } else {
+            StackReq::EMPTY
+        };
         Self {
             xtx: Mat::<f64>::zeros(p, p),
             xty: Mat::<f64>::zeros(p, 1),
+            llt_mem: MemBuffer::new(req),
             cand_xtx: vec![0.0; p * p],
             cand_xty: vec![0.0; p],
         }
@@ -150,24 +161,83 @@ fn rebuild_gram_from_ring(
     if let Some((cx, cy, cw)) = extra { rank1_add_slice(p, cx, cy, cw, xtx, xty); }
 }
 
+/// Zero-allocation stack Cholesky `L L^T` solver for `p <= 8` matching `faer` ULP conditioning
+/// (`l[j,j] = diag * inv` cancels first-order `sqrt`/`recip` ULP drift during triangular solve).
+fn solve_stack_cholesky(
+    p: usize, ridge_lambda: f64, cand_xtx: &[f64], cand_xty: &[f64], eval_x: &[f64],
+) -> Option<f64> {
+    let mut l = [0.0f64; STACK_CHOLESKY_MAX_P * STACK_CHOLESKY_MAX_P];
+    for j in 0..p {
+        let j_row = j * p;
+        let mut diag = cand_xtx[j_row + j] + ridge_lambda;
+        for k in 0..j { diag = (-l[j_row + k]).mul_add(l[j_row + k], diag); }
+        if !(diag > 0.0 && diag.is_finite()) { return None; }
+        let d = diag.sqrt();
+        if d == 0.0 || !d.is_finite() { return None; }
+        let inv = d.recip();
+        l[j_row + j] = diag * inv;
+        for i in (j + 1)..p {
+            let i_row = i * p;
+            let mut s = cand_xtx[i_row + j];
+            for k in 0..j { s = (-l[j_row + k]).mul_add(l[i_row + k], s); }
+            l[i_row + j] = s * inv;
+        }
+    }
+    let mut inv_l = [0.0f64; STACK_CHOLESKY_MAX_P];
+    for i in 0..p { inv_l[i] = l[i * p + i].recip(); }
+    let mut z = [0.0f64; STACK_CHOLESKY_MAX_P];
+    for i in 0..p {
+        let row = i * p;
+        let mut s = cand_xty[i] * inv_l[i];
+        for k in 0..i { s += (-l[row + k] * inv_l[i]) * z[k]; }
+        z[i] = s;
+    }
+    let mut beta = [0.0f64; STACK_CHOLESKY_MAX_P];
+    for i in (0..p).rev() {
+        let mut s = z[i] * inv_l[i];
+        for k in (i + 1)..p { s += (-l[k * p + i] * inv_l[i]) * beta[k]; }
+        beta[i] = s;
+    }
+    let pred = eval_x.iter().enumerate().fold(0.0, |acc, (i, &xi)| acc + xi * beta[i]);
+    pred.is_finite().then_some(pred)
+}
+
+fn fill_faer_mats(p: usize, ridge_lambda: f64, scratch: &mut RidgeScratch) {
+    for i in 0..p {
+        scratch.xty[(i, 0)] = scratch.cand_xty[i];
+        let row = i * p;
+        for j in 0..p {
+            scratch.xtx[(i, j)] = scratch.cand_xtx[row + j] + if i == j { ridge_lambda } else { 0.0 };
+        }
+    }
+}
+
 fn solve_from_cand(ridge_lambda: f64, eval_x: &[f64], scratch: &mut RidgeScratch) -> f64 {
     let p = eval_x.len();
     if p == 0 { return 0.0; }
     for i in 0..p {
-        let yi = scratch.cand_xty[i];
-        if !yi.is_finite() { return f64::NAN; }
-        scratch.xty[(i, 0)] = yi;
+        if !scratch.cand_xty[i].is_finite() { return f64::NAN; }
         let row = i * p;
         for j in 0..p {
-            let v = scratch.cand_xtx[row + j] + if i == j { ridge_lambda } else { 0.0 };
-            if !v.is_finite() { return f64::NAN; }
-            scratch.xtx[(i, j)] = v;
+            if !(scratch.cand_xtx[row + j] + if i == j { ridge_lambda } else { 0.0 }).is_finite() {
+                return f64::NAN;
+            }
         }
     }
-    let beta = match scratch.xtx.llt(Side::Lower) {
-        Ok(llt) => llt.solve(&scratch.xty),
-        Err(_) => scratch.xtx.full_piv_lu().solve(&scratch.xty),
-    };
+    if p <= STACK_CHOLESKY_MAX_P {
+        if let Some(pred) = solve_stack_cholesky(p, ridge_lambda, &scratch.cand_xtx, &scratch.cand_xty, eval_x) {
+            return pred;
+        }
+    } else {
+        fill_faer_mats(p, ridge_lambda, scratch);
+        if cholesky_in_place(scratch.xtx.as_mut(), Default::default(), Par::Seq, MemStack::new(&mut scratch.llt_mem), Spec::default()).is_ok() {
+            solve_in_place(scratch.xtx.as_ref(), scratch.xty.as_mut(), Par::Seq, MemStack::new(&mut []));
+            let pred = eval_x.iter().enumerate().fold(0.0, |acc, (i, &xi)| xi.mul_add(scratch.xty[(i, 0)], acc));
+            if pred.is_finite() { return pred; }
+        }
+    }
+    fill_faer_mats(p, ridge_lambda, scratch);
+    let beta = scratch.xtx.full_piv_lu().solve(&scratch.xty);
     eval_x.iter().enumerate().fold(0.0, |acc, (i, &xi)| acc + xi * beta[(i, 0)])
 }
 
@@ -297,9 +367,7 @@ pub(crate) fn validate_moments_config(config: &OnlineMomentsFaerConfig) -> Resul
     }
     let mut seen = BTreeSet::new();
     for f in &config.feature_columns {
-        if f.trim().is_empty() || !seen.insert(f.as_str()) {
-            return Err(PlanError::ExprEval(format!("invalid or duplicate feature '{f}'")));
-        }
+        if f.trim().is_empty() || !seen.insert(f.as_str()) { return Err(PlanError::ExprEval(format!("invalid or duplicate feature '{f}'"))); }
     }
     if config.rolling_window == 0 || config.rolling_window > MAX_ROLLING_WINDOW {
         return Err(PlanError::ExprEval(format!("rolling_window must be in 1..={MAX_ROLLING_WINDOW}")));
@@ -311,9 +379,7 @@ pub(crate) fn validate_moments_config(config: &OnlineMomentsFaerConfig) -> Resul
         config.mean_column.as_str(), config.variance_column.as_str(),
         config.z_score_column.as_str(), config.prediction_column.as_str(),
     ];
-    if out_cols.iter().any(|c| c.trim().is_empty()) {
-        return Err(PlanError::ExprEval("output column names must be non-empty".into()));
-    }
+    if out_cols.iter().any(|c| c.trim().is_empty()) { return Err(PlanError::ExprEval("output column names must be non-empty".into())); }
     if out_cols.into_iter().collect::<BTreeSet<_>>().len() != 4 {
         return Err(PlanError::ExprEval("online_moments_faer output column names must be distinct".into()));
     }
@@ -322,18 +388,12 @@ pub(crate) fn validate_moments_config(config: &OnlineMomentsFaerConfig) -> Resul
 
 /// Builds the structural state schema signature for [`OnlineMomentsFaerCartridge`].
 pub(crate) fn online_moments_state_signature(cfg: &OnlineMomentsFaerConfig) -> OperatorStateSchema {
-    let mut cols = vec![
-        "__moments_w_sum:F64".to_string(),
-        "__moments_mean:F64".to_string(),
-        "__moments_m2:F64".to_string(),
-    ];
-    if !cfg.feature_columns.is_empty() { cols.push("__moments_ridge:Blob".to_string()); }
+    let mut cols = vec!["__moments_w_sum:F64".into(), "__moments_mean:F64".into(), "__moments_m2:F64".into()];
+    if !cfg.feature_columns.is_empty() { cols.push("__moments_ridge:Blob".into()); }
     let structural = format!("online_moments_faer_v2|{}|{:?}|{}", cfg.target_column, cfg.feature_columns, cfg.rolling_window);
     OperatorStateSchema {
-        slot_id: 0,
-        operator_kind: "online_moments_faer".to_string(),
-        key_columns: vec![cfg.key_column.clone()],
-        state_columns: cols,
+        slot_id: 0, operator_kind: "online_moments_faer".into(),
+        key_columns: vec![cfg.key_column.clone()], state_columns: cols,
         config_compat_hash: deterministic_hash64(structural.as_bytes()),
     }
 }

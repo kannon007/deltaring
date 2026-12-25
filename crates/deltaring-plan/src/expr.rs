@@ -11,13 +11,14 @@ use {
     datafusion_physical_expr::PhysicalExpr,
     std::sync::Arc,
 };
-use arrow_array::{Array, ArrayRef, BooleanArray};
+use arrow_array::{ArrayRef, BooleanArray};
 use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
-use crate::expr_eval::evaluate_root;
+use crate::expr_eval::{eval_bound_filter_mask, evaluate_root};
+use crate::expr_val::BoundExpr;
 pub use crate::expr_funcs::ScalarFunc;
 
 /// Scalar literal values supported by [`DlqSafeExpr`].
@@ -190,38 +191,8 @@ impl DlqSafeExpr {
         &self,
         batch: &mut DeltaBatch,
     ) -> Result<(BooleanArray, u64), PlanError> {
-        let rows = batch.num_rows();
-        let evaluated = self.evaluate(batch)?;
-        if rows == 0 {
-            return Ok((BooleanArray::from(Vec::<bool>::new()), 0));
-        }
-
-        let bool_arr = if evaluated.data_type() == &DataType::Null {
-            BooleanArray::from(vec![None; rows])
-        } else {
-            evaluated
-                .as_any()
-                .downcast_ref::<BooleanArray>()
-                .ok_or_else(|| {
-                    PlanError::ExprEval(format!(
-                        "filter predicate must evaluate to Boolean, got {:?}",
-                        evaluated.data_type()
-                    ))
-                })?
-                .clone()
-        };
-
-        let mut keep_flags = Vec::with_capacity(rows);
-        let mut dropped_valid = 0u64;
-        for r in 0..rows {
-            if !batch.is_row_valid(r) || (bool_arr.is_valid(r) && bool_arr.value(r)) {
-                keep_flags.push(true);
-            } else {
-                keep_flags.push(false);
-                dropped_valid += 1;
-            }
-        }
-        Ok((BooleanArray::from(keep_flags), dropped_valid))
+        let bound = BoundExpr::bind(self, batch.payload.schema().as_ref())?;
+        eval_bound_filter_mask(&bound, batch)
     }
 
     /// Lowers a `datafusion_expr::Expr` logical expression into a [`DlqSafeExpr`].

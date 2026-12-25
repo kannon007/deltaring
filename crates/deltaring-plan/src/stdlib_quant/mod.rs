@@ -4,6 +4,7 @@
 //! determinism across stream (`batch=64`) and FastLanes batch (`batch=16,384`) execution modes.
 
 mod asof_blocks;
+mod asof_prune;
 mod causal_asof_join;
 mod event_time_window;
 mod online_moments_faer;

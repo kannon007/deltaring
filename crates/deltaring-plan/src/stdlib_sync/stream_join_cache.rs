@@ -15,8 +15,9 @@ use deltaring_state::{next_prefix_bound, PrefixBloomFilter, StateStore, VNodeSta
 
 use crate::stdlib_sync::row_codec::{decode_schema_json, encode_schema_json};
 use crate::stdlib_sync::stream_join_codec::{
-    load_bloom, save_bloom, NullableEmittedRowBuf, META_BLOOM_LEFT, META_BLOOM_RIGHT,
-    META_LEFT_SCHEMA, META_RIGHT_VAL_SCHEMA,
+    load_bloom_with_delta, save_bloom, NullableEmittedRowBuf, META_BLOOM_LEFT,
+    META_BLOOM_LEFT_DELTA, META_BLOOM_RIGHT, META_BLOOM_RIGHT_DELTA, META_LEFT_SCHEMA,
+    META_RIGHT_VAL_SCHEMA,
 };
 
 /// Monotonic per-VNode generation scalar persisted in `VNodeState::scalars_i64`.
@@ -35,10 +36,14 @@ pub(crate) struct CachedVNodeHandles {
     pub(crate) needs_gen_init: bool,
     pub(crate) l_bloom: PrefixBloomFilter,
     pub(crate) r_bloom: PrefixBloomFilter,
+    pub(crate) l_delta_buf: Vec<u8>,
+    pub(crate) r_delta_buf: Vec<u8>,
     pub(crate) left_schema: Option<SchemaRef>,
     pub(crate) right_val_schema: Option<SchemaRef>,
     pub(crate) l_bloom_blob: Option<Arc<[u8]>>,
     pub(crate) r_bloom_blob: Option<Arc<[u8]>>,
+    pub(crate) l_delta_blob: Option<Arc<[u8]>>,
+    pub(crate) r_delta_blob: Option<Arc<[u8]>>,
     pub(crate) left_schema_blob: Option<Arc<[u8]>>,
     pub(crate) right_val_schema_blob: Option<Arc<[u8]>>,
 }
@@ -65,29 +70,19 @@ pub(crate) fn take_or_load_vnode_handles(
     if let Some(cached) = cache.remove(&cache_key) {
         if state_gen == Some(cached.gen)
             && !cached.needs_gen_init
-            && arc_opt_ptr_eq(
-                cached.l_bloom_blob.as_ref(),
-                state.get_meta_blob_arc(META_BLOOM_LEFT),
-            )
-            && arc_opt_ptr_eq(
-                cached.r_bloom_blob.as_ref(),
-                state.get_meta_blob_arc(META_BLOOM_RIGHT),
-            )
-            && arc_opt_ptr_eq(
-                cached.left_schema_blob.as_ref(),
-                state.get_meta_blob_arc(META_LEFT_SCHEMA),
-            )
-            && arc_opt_ptr_eq(
-                cached.right_val_schema_blob.as_ref(),
-                state.get_meta_blob_arc(META_RIGHT_VAL_SCHEMA),
-            )
+            && arc_opt_ptr_eq(cached.l_bloom_blob.as_ref(), state.get_meta_blob_arc(META_BLOOM_LEFT))
+            && arc_opt_ptr_eq(cached.r_bloom_blob.as_ref(), state.get_meta_blob_arc(META_BLOOM_RIGHT))
+            && arc_opt_ptr_eq(cached.l_delta_blob.as_ref(), state.get_meta_blob_arc(META_BLOOM_LEFT_DELTA))
+            && arc_opt_ptr_eq(cached.r_delta_blob.as_ref(), state.get_meta_blob_arc(META_BLOOM_RIGHT_DELTA))
+            && arc_opt_ptr_eq(cached.left_schema_blob.as_ref(), state.get_meta_blob_arc(META_LEFT_SCHEMA))
+            && arc_opt_ptr_eq(cached.right_val_schema_blob.as_ref(), state.get_meta_blob_arc(META_RIGHT_VAL_SCHEMA))
         {
             return Ok(cached);
         }
     }
 
-    let l_bloom = load_bloom(state, META_BLOOM_LEFT, min_bits)?;
-    let r_bloom = load_bloom(state, META_BLOOM_RIGHT, min_bits)?;
+    let (l_bloom, l_delta_buf) = load_bloom_with_delta(state, META_BLOOM_LEFT, META_BLOOM_LEFT_DELTA, min_bits)?;
+    let (r_bloom, r_delta_buf) = load_bloom_with_delta(state, META_BLOOM_RIGHT, META_BLOOM_RIGHT_DELTA, min_bits)?;
     let left_schema = load_meta_schema(state, META_LEFT_SCHEMA)?;
     let right_val_schema = load_meta_schema(state, META_RIGHT_VAL_SCHEMA)?;
     let (gen, needs_gen_init) = match state_gen {
@@ -100,10 +95,14 @@ pub(crate) fn take_or_load_vnode_handles(
         needs_gen_init,
         l_bloom,
         r_bloom,
+        l_delta_buf,
+        r_delta_buf,
         left_schema,
         right_val_schema,
         l_bloom_blob: state.get_meta_blob_arc(META_BLOOM_LEFT).cloned(),
         r_bloom_blob: state.get_meta_blob_arc(META_BLOOM_RIGHT).cloned(),
+        l_delta_blob: state.get_meta_blob_arc(META_BLOOM_LEFT_DELTA).cloned(),
+        r_delta_blob: state.get_meta_blob_arc(META_BLOOM_RIGHT_DELTA).cloned(),
         left_schema_blob: state.get_meta_blob_arc(META_LEFT_SCHEMA).cloned(),
         right_val_schema_blob: state.get_meta_blob_arc(META_RIGHT_VAL_SCHEMA).cloned(),
     })
@@ -129,24 +128,62 @@ pub(crate) fn prepare_schema_update(
     Ok(Some(encoded))
 }
 
-/// Persists dirty Blooms and pending schema blobs, updates `__sj_gen`, and reinserts the handles
-/// into the transient VNode cache with exact stored `Arc<[u8]>` pointer identities.
+#[allow(clippy::too_many_arguments)]
+fn persist_bloom_delta_or_compact(
+    state: &mut VNodeState,
+    base_key: &str,
+    delta_key: &str,
+    bloom: &PrefixBloomFilter,
+    delta_buf: &mut Vec<u8>,
+    base_blob: &mut Option<Arc<[u8]>>,
+    delta_blob: &mut Option<Arc<[u8]>>,
+    new_keys: &[u8],
+    force_compact: bool,
+) -> bool {
+    if new_keys.is_empty() && (!force_compact || delta_buf.is_empty()) {
+        return false;
+    }
+    delta_buf.extend_from_slice(new_keys);
+    let compact_threshold = (bloom.num_bits() / 32).max(256);
+    if force_compact || delta_buf.len() >= compact_threshold {
+        *base_blob = Some(save_bloom(state, base_key, bloom));
+        delta_buf.clear();
+        if delta_blob.is_some() {
+            let empty: Arc<[u8]> = Arc::from(&[][..]);
+            state.set_meta_blob(delta_key, Arc::clone(&empty));
+            *delta_blob = Some(empty);
+        }
+    } else {
+        let blob: Arc<[u8]> = Arc::from(delta_buf.as_slice());
+        state.set_meta_blob(delta_key, Arc::clone(&blob));
+        *delta_blob = Some(blob);
+    }
+    true
+}
+
+/// Persists dirty Bloom deltas (compacting to full Bloom only when delta exceeds threshold or
+/// `force_compact` on watermark), persists pending schema blobs, updates `__sj_gen`, and reinserts.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn commit_and_reinsert_vnode_handles(
     cache: &mut BTreeMap<(u16, u16), CachedVNodeHandles>,
     state: &mut VNodeState,
     mut handles: CachedVNodeHandles,
-    l_bloom_dirty: bool,
-    r_bloom_dirty: bool,
+    l_new_keys: &[u8],
+    r_new_keys: &[u8],
+    force_compact: bool,
     pending_left_schema: Option<Arc<[u8]>>,
     pending_right_schema: Option<Arc<[u8]>>,
 ) {
-    let mut meta_dirty = l_bloom_dirty || r_bloom_dirty;
-    if l_bloom_dirty {
-        handles.l_bloom_blob = Some(save_bloom(state, META_BLOOM_LEFT, &handles.l_bloom));
-    }
-    if r_bloom_dirty {
-        handles.r_bloom_blob = Some(save_bloom(state, META_BLOOM_RIGHT, &handles.r_bloom));
-    }
+    let mut meta_dirty = persist_bloom_delta_or_compact(
+        state, META_BLOOM_LEFT, META_BLOOM_LEFT_DELTA, &handles.l_bloom,
+        &mut handles.l_delta_buf, &mut handles.l_bloom_blob, &mut handles.l_delta_blob,
+        l_new_keys, force_compact,
+    );
+    meta_dirty |= persist_bloom_delta_or_compact(
+        state, META_BLOOM_RIGHT, META_BLOOM_RIGHT_DELTA, &handles.r_bloom,
+        &mut handles.r_delta_buf, &mut handles.r_bloom_blob, &mut handles.r_delta_blob,
+        r_new_keys, force_compact,
+    );
     if let Some(blob) = pending_left_schema {
         state.set_meta_blob(META_LEFT_SCHEMA, Arc::clone(&blob));
         handles.left_schema_blob = Some(blob);
@@ -176,27 +213,16 @@ pub(crate) fn commit_and_reinsert_vnode_handles(
 
 /// Reads `key` through the per-batch local overlay first, falling back to `store.get`.
 pub(crate) fn overlay_get(
-    overlay: &LocalModeBOverlay,
-    store: &dyn StateStore,
-    vnode: u16,
-    slot: u16,
-    key: &[u8],
+    overlay: &LocalModeBOverlay, store: &dyn StateStore, vnode: u16, slot: u16, key: &[u8],
 ) -> Result<Option<Vec<u8>>, CoreError> {
-    if let Some(v_opt) = overlay.get(key) {
-        return Ok(v_opt.clone());
-    }
+    if let Some(v_opt) = overlay.get(key) { return Ok(v_opt.clone()); }
     store.get(vnode, slot, key)
 }
 
 /// Streams paginated `store.scan_prefix_page` merged with uncommitted `overlay` writes for `prefix`
 /// in strict lexicographic order without materializing full opposite-side buckets in RAM.
 pub(crate) fn overlay_visit_prefix_paged<F>(
-    overlay: &LocalModeBOverlay,
-    store: &dyn StateStore,
-    vnode: u16,
-    slot: u16,
-    prefix: &[u8],
-    mut visit: F,
+    overlay: &LocalModeBOverlay, store: &dyn StateStore, vnode: u16, slot: u16, prefix: &[u8], mut visit: F,
 ) -> Result<(), CoreError>
 where
     F: FnMut(&[u8], &[u8]) -> Result<(), CoreError>,
@@ -210,12 +236,7 @@ where
 
     loop {
         let page = store.scan_prefix_page(
-            vnode,
-            slot,
-            prefix,
-            cursor.as_deref(),
-            STREAM_JOIN_SCAN_PAGE_ITEMS,
-            STREAM_JOIN_SCAN_PAGE_BYTES,
+            vnode, slot, prefix, cursor.as_deref(), STREAM_JOIN_SCAN_PAGE_ITEMS, STREAM_JOIN_SCAN_PAGE_BYTES,
         )?;
         let has_more = page.next_cursor.is_some();
         let page_end = page.items.last().map(|(k, _)| k.clone());
@@ -226,48 +247,34 @@ where
                 (None, None) => break,
                 (Some(_), None) => false,
                 (None, Some((ok, _))) => {
-                    if has_more && page_end.as_deref().is_some_and(|pe| ok.as_slice() > pe) {
-                        break;
-                    }
+                    if has_more && page_end.as_deref().is_some_and(|pe| ok.as_slice() > pe) { break; }
                     true
                 }
                 (Some((dk, _)), Some((ok, _))) => ok.as_slice() <= dk.as_slice(),
             };
             if take_ov {
                 let (ok, ov_val) = ov_it.next().expect("ov");
-                if disk_it.peek().is_some_and(|(dk, _)| dk == ok) {
-                    let _ = disk_it.next();
-                }
-                if let Some(v) = ov_val {
-                    visit(ok, v)?;
-                }
+                if disk_it.peek().is_some_and(|(dk, _)| dk == ok) { let _ = disk_it.next(); }
+                if let Some(v) = ov_val { visit(ok, v)?; }
             } else {
                 let (dk, dv) = disk_it.next().expect("disk");
                 visit(&dk, &dv)?;
             }
         }
-
         cursor = page.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
+        if cursor.is_none() { break; }
     }
     Ok(())
 }
 
 fn load_meta_schema(state: &VNodeState, meta_key: &str) -> Result<Option<SchemaRef>, CoreError> {
-    match state.get_meta_blob(meta_key) {
-        Some(raw) => Ok(Some(decode_schema_json(raw)?)),
-        None => Ok(None),
-    }
+    state.get_meta_blob(meta_key).map(decode_schema_json).transpose()
 }
 
 fn schemas_match_fields(a: &Schema, b: &Schema) -> bool {
     a.fields().len() == b.fields().len()
         && a.fields().iter().zip(b.fields().iter()).all(|(fa, fb)| {
-            fa.name() == fb.name()
-                && fa.data_type() == fb.data_type()
-                && fa.is_nullable() == fb.is_nullable()
+            fa.name() == fb.name() && fa.data_type() == fb.data_type() && fa.is_nullable() == fb.is_nullable()
         })
 }
 

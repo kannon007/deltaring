@@ -1,13 +1,12 @@
 //! Shared zero-unsafe helpers for incremental sync stdlib cartridges.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_array::{Array, BooleanArray, RecordBatch};
 use arrow_buffer::{BooleanBuffer, BooleanBufferBuilder, ScalarBuffer};
-use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::Schema;
 use arrow_select::filter::filter_record_batch;
-use deltaring_core::{CoreError, DeltaBatch, DlqEntry, LogicalNullMask};
+use deltaring_core::{CoreError, DeltaBatch, DlqEntry, DlqErrorCode, LogicalNullMask};
 use serde::Deserialize;
 
 use crate::error::PlanError;
@@ -107,35 +106,6 @@ pub(crate) fn filter_deltaring_batch(
     Ok(out)
 }
 
-/// Deterministically encodes `col_indices` into comparable byte rows via `arrow-row`.
-pub(crate) fn encode_key_rows(
-    batch: &RecordBatch,
-    col_indices: &[usize],
-) -> Result<Rows, CoreError> {
-    let fields: Vec<SortField> = col_indices
-        .iter()
-        .map(|&i| SortField::new(batch.column(i).data_type().clone()))
-        .collect();
-    let cols: Vec<ArrayRef> = col_indices
-        .iter()
-        .map(|&i| Arc::clone(batch.column(i)))
-        .collect();
-    let converter = RowConverter::new(fields)?;
-    Ok(converter.convert_columns(&cols)?)
-}
-
-/// Deterministically encodes optional value/tracked `col_indices` into `arrow-row` bytes.
-/// Returns `None` when `col_indices` is empty (every row's value slice is `&[]`).
-pub(crate) fn encode_optional_rows(
-    batch: &RecordBatch,
-    col_indices: &[usize],
-) -> Result<Option<Rows>, CoreError> {
-    if col_indices.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(encode_key_rows(batch, col_indices)?))
-}
-
 /// Precomputes per-column logical NULL masks once outside row loops (`O(1)` per row check).
 pub(crate) fn prepare_null_masks<'a>(
     batch: &'a RecordBatch,
@@ -163,6 +133,49 @@ pub(crate) fn build_dlq_mask(flags: &[bool]) -> Option<BooleanBuffer> {
         builder.append(b);
     }
     Some(builder.finish())
+}
+
+/// O(1) amortized lookup for upstream `dlq_entries`, eliminating O(D^2) scans on dirty batches.
+pub(crate) enum DlqCodeLookup<'a> {
+    Empty,
+    Sorted { entries: &'a [DlqEntry], cursor: usize },
+    Map(HashMap<u32, DlqErrorCode>),
+}
+
+impl<'a> DlqCodeLookup<'a> {
+    pub(crate) fn new(entries: &'a [DlqEntry]) -> Self {
+        if entries.is_empty() {
+            return Self::Empty;
+        }
+        if entries.windows(2).all(|w| w[0].row_offset <= w[1].row_offset) {
+            Self::Sorted { entries, cursor: 0 }
+        } else {
+            let mut map = HashMap::with_capacity(entries.len());
+            for e in entries {
+                map.entry(e.row_offset).or_insert(e.code);
+            }
+            Self::Map(map)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn code_for(&mut self, row: usize) -> DlqErrorCode {
+        let target = row as u32;
+        match self {
+            Self::Empty => DlqErrorCode::MalformedPayload,
+            Self::Sorted { entries, cursor } => {
+                while *cursor < entries.len() && entries[*cursor].row_offset < target {
+                    *cursor += 1;
+                }
+                if *cursor < entries.len() && entries[*cursor].row_offset == target {
+                    entries[*cursor].code
+                } else {
+                    DlqErrorCode::MalformedPayload
+                }
+            }
+            Self::Map(map) => map.get(&target).copied().unwrap_or(DlqErrorCode::MalformedPayload),
+        }
+    }
 }
 
 #[cfg(test)]

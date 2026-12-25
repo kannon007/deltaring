@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchOptions};
 use arrow_buffer::ScalarBuffer;
-use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use deltaring_core::{
     deterministic_hash64, frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqEntry,
     DlqErrorCode,
@@ -21,17 +21,16 @@ use serde::{Deserialize, Serialize};
 use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_sync::common::{
-    build_dlq_mask, encode_key_rows, encode_optional_rows, has_null_in_cols, parse_strict_config,
-    prepare_null_masks, resolve_column_indices,
+    build_dlq_mask, parse_strict_config, resolve_column_indices, DlqCodeLookup,
 };
 use crate::stdlib_sync::pk_dedup_ttl::{
     ensure_pk_ttl_cache, evict_expired_pk_slots, extract_order_keys_i64, pk_dedup_state_signature,
     refresh_order_and_ttl, validate_pk_dedup_config, CachedPkTtl, COL_LAST_TS, COL_ORDER_KEY,
 };
-use crate::stdlib_sync::row_codec::{
-    decode_emitted_rows, encode_full_rows, pack_row_blob, register_schema, unpack_row_blob,
-    EmittedRowBuf, COL_ROW_BLOB,
+use crate::stdlib_sync::row_cache::{
+    CachedRowConverter, HybridEmitBuf, PkKeySource, SchemaRegCache,
 };
+use crate::stdlib_sync::row_codec::{pack_row_blob, unpack_row_blob, COL_ROW_BLOB};
 
 const PK_DEDUP_KEY_TAG: u8 = 0x01;
 const COL_ACTIVE: &str = "__pk_dedup_active";
@@ -60,6 +59,11 @@ pub struct PkDeduplicateUpsertConfig {
 pub struct PkDeduplicateUpsertCartridge {
     config: PkDeduplicateUpsertConfig,
     ttl_cache: BTreeMap<(u16, u16), CachedPkTtl>,
+    schema_cache: SchemaRegCache,
+    key_conv: CachedRowConverter,
+    val_conv: CachedRowConverter,
+    full_conv: CachedRowConverter,
+    weight_schema_cache: Option<(SchemaRef, SchemaRef, Option<usize>)>,
     key_buf: Vec<u8>,
     blob_buf: Vec<u8>,
 }
@@ -71,6 +75,11 @@ impl PkDeduplicateUpsertCartridge {
         Ok(Self {
             config,
             ttl_cache: BTreeMap::new(),
+            schema_cache: SchemaRegCache::default(),
+            key_conv: CachedRowConverter::default(),
+            val_conv: CachedRowConverter::default(),
+            full_conv: CachedRowConverter::default(),
+            weight_schema_cache: None,
             key_buf: Vec::with_capacity(64),
             blob_buf: Vec::with_capacity(128),
         })
@@ -101,7 +110,7 @@ impl PkDeduplicateUpsertCartridge {
     }
 
     fn attach_weight_column(
-        &self,
+        &mut self,
         payload: RecordBatch,
         weights: &[i32],
     ) -> Result<RecordBatch, CoreError> {
@@ -109,25 +118,24 @@ impl PkDeduplicateUpsertCartridge {
             return Ok(payload);
         };
         let orig_schema = payload.schema();
-        let mut fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
+        let hit = self
+            .weight_schema_cache
+            .as_ref()
+            .is_some_and(|(s, _, _)| Arc::ptr_eq(s, &orig_schema));
+        if !hit {
+            let mut fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
+            let w_field = Arc::new(Field::new(w_col, DataType::Int32, false));
+            let pos = fields.iter().position(|f| f.name() == w_col);
+            if let Some(p) = pos { fields[p] = w_field; } else { fields.push(w_field); }
+            let out_s = Arc::new(Schema::new_with_metadata(fields, orig_schema.metadata().clone()));
+            self.weight_schema_cache = Some((Arc::clone(&orig_schema), out_s, pos));
+        }
+        let (_, out_schema, pos) = self.weight_schema_cache.as_ref().expect("weight schema cache");
         let mut cols: Vec<ArrayRef> = payload.columns().to_vec();
         let w_arr: ArrayRef = Arc::new(Int32Array::from(weights.to_vec()));
-        let w_field = Arc::new(Field::new(w_col, DataType::Int32, false));
-
-        if let Some(pos) = fields.iter().position(|f| f.name() == w_col) {
-            fields[pos] = w_field;
-            cols[pos] = w_arr;
-        } else {
-            fields.push(w_field);
-            cols.push(w_arr);
-        }
-
-        let schema = Arc::new(Schema::new_with_metadata(
-            fields,
-            orig_schema.metadata().clone(),
-        ));
+        if let Some(p) = *pos { cols[p] = w_arr; } else { cols.push(w_arr); }
         let opts = RecordBatchOptions::new().with_row_count(Some(payload.num_rows()));
-        Ok(RecordBatch::try_new_with_options(schema, cols, &opts)?)
+        Ok(RecordBatch::try_new_with_options(Arc::clone(out_schema), cols, &opts)?)
     }
 }
 
@@ -193,10 +201,10 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
         }
 
         let pre_tag = state.state_tag();
-        let cur_schema_id = register_schema(state, &src_schema)?;
-        let encoded_keys = encode_key_rows(&batch.payload, &key_indices)?;
-        let encoded_vals = encode_optional_rows(&batch.payload, &val_indices)?;
-        let full_rows = encode_full_rows(&batch.payload)?;
+        let cur_schema_id = self.schema_cache.register_schema(state, &src_schema)?;
+        let pk_source = PkKeySource::build(&batch.payload, &key_indices, &mut self.key_conv)?;
+        let encoded_vals = self.val_conv.encode_optional(&batch.payload, &val_indices)?;
+        let mut full_rows_opt = None;
 
         let mut active_col = state.take_i64_col(COL_ACTIVE);
         let mut hash_col = state.take_i64_col(COL_HASH);
@@ -208,43 +216,39 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
             let _ = ensure_pk_ttl_cache(&mut self.ttl_cache, state, pre_tag, &active_col, ltc);
         }
 
-        let mut emitted = EmittedRowBuf::with_capacity(cur_schema_id, rows);
+        let mut emitted = HybridEmitBuf::with_capacity(cur_schema_id, rows);
         let mut out_dlq: Vec<bool> = Vec::with_capacity(rows);
         let mut out_entries: Vec<DlqEntry> = Vec::new();
         let mut out_weights: Vec<i32> = Vec::with_capacity(rows);
+        let mut dlq_lookup = DlqCodeLookup::new(&batch.dlq_entries);
         let cache_key = (state.vnode_id, state.slot_id);
+        let mut cap_slots = active_col.capacity_slots() as u32;
+        let mut pk_stack = [0u8; 10];
 
-        let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
         let loop_res: Result<(), CoreError> = (|| {
             for r in 0..rows {
-                let full_row = full_rows.row(r);
-                let full_bytes = full_row.as_ref();
                 if !batch.is_row_valid(r) {
-                    let code = batch.dlq_entries.iter().find(|e| e.row_offset == r as u32)
-                        .map_or(DlqErrorCode::MalformedPayload, |e| e.code);
-                    out_entries.push(DlqEntry { row_offset: emitted.len() as u32, code });
-                    emitted.push(cur_schema_id, full_bytes); out_dlq.push(true); out_weights.push(batch.z_weight(r));
+                    out_entries.push(DlqEntry { row_offset: emitted.len() as u32, code: dlq_lookup.code_for(r) });
+                    emitted.push_input(r); out_dlq.push(true); out_weights.push(batch.z_weight(r));
                     continue;
                 }
                 let ord_val = order_keys.as_ref().map(|ks| ks[r]);
-                if has_null_in_cols(&key_nulls, r) || ord_val.is_some_and(|v| v.is_none()) {
+                if pk_source.is_null(r) || ord_val.is_some_and(|v| v.is_none()) {
                     out_entries.push(DlqEntry { row_offset: emitted.len() as u32, code: DlqErrorCode::ConstraintViolation });
-                    emitted.push(cur_schema_id, full_bytes); out_dlq.push(true); out_weights.push(batch.z_weight(r));
+                    emitted.push_input(r); out_dlq.push(true); out_weights.push(batch.z_weight(r));
                     continue;
                 }
                 let w = batch.z_weight(r);
                 if w == 0 { ctx.filtered_rows += 1; continue; }
 
-                self.key_buf.clear();
-                self.key_buf.push(PK_DEDUP_KEY_TAG);
-                self.key_buf.extend_from_slice(encoded_keys.row(r).as_ref());
+                let pk_bytes = pk_source.encode_into(PK_DEDUP_KEY_TAG, r, &mut pk_stack, &mut self.key_buf);
 
                 if w < 0 {
-                    let Some(eid) = state.index.lookup_bytes(&self.key_buf) else { ctx.filtered_rows += 1; continue; };
+                    let Some(eid) = state.index.lookup_bytes(pk_bytes) else { ctx.filtered_rows += 1; continue; };
                     if active_col.get(eid) != 0 {
                         let raw_old = row_blob_col.get_bytes(eid).ok_or_else(|| missing_row_err(eid))?;
                         let (old_sid, old_bytes) = unpack_row_blob(raw_old)?;
-                        emitted.push(old_sid, old_bytes); out_dlq.push(false); out_weights.push(-1);
+                        emitted.push_retracted(old_sid, old_bytes); out_dlq.push(false); out_weights.push(-1);
                         if let (Some(ref mut ltc), Some(c)) = (&mut last_ts_col, self.ttl_cache.get_mut(&cache_key)) {
                             c.ts_set.remove(&(ltc.get(eid), eid));
                             ltc.reset_slot(eid);
@@ -257,11 +261,14 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                         ctx.filtered_rows += 1;
                     }
                 } else {
-                    let eid = state.index.resolve_bytes(&self.key_buf);
-                    active_col.ensure_capacity(eid); hash_col.ensure_capacity(eid);
-                    val_blob_col.ensure_capacity(eid); row_blob_col.ensure_capacity(eid);
-                    if let Some(ref mut oc) = order_col { oc.ensure_capacity(eid); }
-                    if let Some(ref mut ltc) = last_ts_col { ltc.ensure_capacity(eid); }
+                    let eid = state.index.resolve_bytes(pk_bytes);
+                    if eid >= cap_slots {
+                        active_col.ensure_capacity(eid); hash_col.ensure_capacity(eid);
+                        val_blob_col.ensure_capacity(eid); row_blob_col.ensure_capacity(eid);
+                        if let Some(ref mut oc) = order_col { oc.ensure_capacity(eid); }
+                        if let Some(ref mut ltc) = last_ts_col { ltc.ensure_capacity(eid); }
+                        cap_slots = active_col.capacity_slots() as u32;
+                    }
 
                     let is_active = active_col.get(eid) != 0;
                     let val_row = encoded_vals.as_ref().map(|v| v.row(r));
@@ -270,7 +277,11 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                     let new_ord = ord_val.flatten().unwrap_or(0);
 
                     if !is_active {
-                        pack_row_blob(cur_schema_id, full_bytes, &mut self.blob_buf);
+                        if full_rows_opt.is_none() {
+                            full_rows_opt = Some(self.full_conv.encode_all(&batch.payload)?);
+                        }
+                        let full_row = full_rows_opt.as_ref().expect("full rows").row(r);
+                        pack_row_blob(cur_schema_id, full_row.as_ref(), &mut self.blob_buf);
                         active_col.write(eid, 1); hash_col.write(eid, next_hash);
                         val_blob_col.write_bytes(eid, val_bytes); row_blob_col.write_bytes(eid, &self.blob_buf);
                         if let Some(ref mut oc) = order_col { oc.write(eid, new_ord); }
@@ -278,7 +289,7 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                             ltc.write(eid, row_event_ts);
                             c.ts_set.insert((row_event_ts, eid));
                         }
-                        emitted.push(cur_schema_id, full_bytes); out_dlq.push(false); out_weights.push(1);
+                        emitted.push_input(r); out_dlq.push(false); out_weights.push(1);
                     } else {
                         let loses_order = order_col.as_ref().is_some_and(|oc| {
                             let old_ord = oc.get(eid);
@@ -292,12 +303,16 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
                         } else {
                             let raw_old = row_blob_col.get_bytes(eid).ok_or_else(|| missing_row_err(eid))?;
                             let (old_sid, old_bytes) = unpack_row_blob(raw_old)?;
-                            emitted.push(old_sid, old_bytes); out_dlq.push(false); out_weights.push(-1);
-                            pack_row_blob(cur_schema_id, full_bytes, &mut self.blob_buf);
+                            emitted.push_retracted(old_sid, old_bytes); out_dlq.push(false); out_weights.push(-1);
+                            if full_rows_opt.is_none() {
+                                full_rows_opt = Some(self.full_conv.encode_all(&batch.payload)?);
+                            }
+                            let full_row = full_rows_opt.as_ref().expect("full rows").row(r);
+                            pack_row_blob(cur_schema_id, full_row.as_ref(), &mut self.blob_buf);
                             hash_col.write(eid, next_hash); val_blob_col.write_bytes(eid, val_bytes);
                             row_blob_col.write_bytes(eid, &self.blob_buf);
                             refresh_order_and_ttl(eid, new_ord, row_event_ts, &mut order_col, &mut last_ts_col, self.ttl_cache.get_mut(&cache_key));
-                            emitted.push(cur_schema_id, full_bytes); out_dlq.push(false); out_weights.push(1);
+                            emitted.push_input(r); out_dlq.push(false); out_weights.push(1);
                             ctx.synthesized_rows += 1;
                         }
                     }
@@ -329,7 +344,7 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
         }
         loop_res?;
 
-        let merged = decode_emitted_rows(state, &src_schema, &emitted)?;
+        let merged = emitted.finish(state, batch.payload, &mut self.schema_cache)?;
         let out_payload = self.attach_weight_column(merged, &out_weights)?;
         let mut out = DeltaBatch::try_new(batch.envelope, out_payload, build_dlq_mask(&out_dlq), Some(ScalarBuffer::from(out_weights)))?;
         out.dlq_entries = out_entries;

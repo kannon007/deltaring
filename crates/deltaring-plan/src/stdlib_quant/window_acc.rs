@@ -332,64 +332,55 @@ pub(crate) fn build_window_delta_batch(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn check_panes_finite(
-    state: &VNodeState,
-    panes: &[(i64, i64)],
-    allowed_lateness: i64,
-    prev_wm: i64,
-    kb: &[u8],
-    w64: i64,
-    delta_sum: f64,
-    count_col: &VNodePagedColumn<i64>,
-    sum_col: &VNodePagedColumn<f64>,
-    key_buf: &mut Vec<u8>,
-) -> Option<DlqErrorCode> {
-    for &(w_start, w_end) in panes {
-        if w_end.saturating_add(allowed_lateness) <= prev_wm {
-            continue;
-        }
-        key_buf.clear();
-        key_buf.push(0x03);
-        key_buf.extend_from_slice(&w_end.to_le_bytes());
-        key_buf.extend_from_slice(&w_start.to_le_bytes());
-        key_buf.extend_from_slice(kb);
-        if let Some(eid) = state.index.lookup_bytes(key_buf) {
-            if count_col.get(eid).checked_add(w64).is_none() {
-                return Some(DlqErrorCode::CastOrNumericOverflow);
-            }
-            if !(sum_col.get(eid) + delta_sum).is_finite() {
-                return Some(DlqErrorCode::NonFiniteFloat);
+/// Zero-allocation stack iterator yielding assigned `(w_start, w_end)` panes for an event timestamp.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WindowPaneIter {
+    Tumbling(Option<(i64, i64)>),
+    Sliding { cur: i128, last: i128, size: i128, slide: i128 },
+}
+
+impl Iterator for WindowPaneIter {
+    type Item = (i64, i64);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Tumbling(opt) => opt.take(),
+            Self::Sliding { cur, last, size, slide } => {
+                if *cur > *last {
+                    return None;
+                }
+                let (lo, hi) = (i128::from(i64::MIN), i128::from(i64::MAX));
+                let w_start = (*cur).clamp(lo, hi) as i64;
+                let w_end = (*cur + *size).clamp(lo, hi) as i64;
+                *cur += *slide;
+                Some((w_start, w_end))
             }
         }
     }
-    None
 }
 
-pub(crate) fn assign_windows(ts: i64, kind: WindowKind) -> Vec<(i64, i64)> {
+#[inline]
+pub(crate) fn assign_windows_iter(ts: i64, kind: WindowKind) -> WindowPaneIter {
     match kind {
         WindowKind::Tumbling { size } => {
             let start = ts.div_euclid(size).saturating_mul(size);
-            vec![(start, start.saturating_add(size))]
+            WindowPaneIter::Tumbling(Some((start, start.saturating_add(size))))
         }
         WindowKind::Sliding { size, slide } => {
             let (w, s, t) = (i128::from(size), i128::from(slide), i128::from(ts));
-            let (lo, hi) = (i128::from(i64::MIN), i128::from(i64::MAX));
             let x = t - w + 1;
             let rem = x.rem_euclid(s);
             let first_start = x.div_euclid(s) * s + if rem == 0 { 0 } else { s };
             let last_start = t.div_euclid(s) * s;
-            let mut out = Vec::new();
-            let mut cur = first_start;
-            while cur <= last_start {
-                let w_start = cur.clamp(lo, hi) as i64;
-                let w_end = (cur + w).clamp(lo, hi) as i64;
-                out.push((w_start, w_end));
-                cur += s;
-            }
-            out
+            WindowPaneIter::Sliding { cur: first_start, last: last_start, size: w, slide: s }
         }
     }
+}
+
+#[cfg(test)]
+fn assign_windows(ts: i64, kind: WindowKind) -> Vec<(i64, i64)> {
+    assign_windows_iter(ts, kind).collect()
 }
 
 #[cfg(test)]

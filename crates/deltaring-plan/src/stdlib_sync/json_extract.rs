@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::builder::StringViewBuilder;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_core::dlq::merge_dlq_masks;
 use deltaring_core::{
     frame_flags, CartridgeContract, CoreError, DlqErrorCode, LazyDlqBuilder, DeltaBatch,
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_sync::common::parse_strict_config;
-use crate::stdlib_sync::json_scanner::extract_json_object_paths;
+use crate::stdlib_sync::json_scanner::{extract_json_object_paths_into, JsonExtractScratch};
 
 const DEFAULT_REDACT_REPLACEMENT: &str = "[REDACTED]";
 
@@ -46,10 +46,19 @@ pub struct StringViewJsonExtractConfig {
     pub drop_source: bool,
 }
 
+struct CachedJsonSchema {
+    in_schema: SchemaRef,
+    out_schema: SchemaRef,
+    kept_src_indices: Vec<usize>,
+    field_dst_indices: Vec<Option<usize>>,
+}
+
 /// Zero-DOM JSON path extractor over `Utf8View` columns with optional redaction.
 pub struct StringViewJsonExtractCartridge {
     config: StringViewJsonExtractConfig,
     parsed_paths: Vec<Vec<String>>,
+    max_target_depth: usize,
+    schema_cache: Option<CachedJsonSchema>,
 }
 
 impl StringViewJsonExtractCartridge {
@@ -68,6 +77,7 @@ impl StringViewJsonExtractCartridge {
 
         let mut aliases = BTreeSet::new();
         let mut parsed_paths = Vec::with_capacity(config.fields.len());
+        let mut max_target_depth = 0usize;
         for field in &config.fields {
             if field.alias.trim().is_empty() {
                 return Err(PlanError::ExprEval(
@@ -93,12 +103,15 @@ impl StringViewJsonExtractCartridge {
                     field.path
                 )));
             }
+            max_target_depth = max_target_depth.max(segments.len());
             parsed_paths.push(segments);
         }
 
         Ok(Self {
             config,
             parsed_paths,
+            max_target_depth,
+            schema_cache: None,
         })
     }
 
@@ -110,6 +123,47 @@ impl StringViewJsonExtractCartridge {
             reason: err.to_string(),
         })?;
         Ok(Box::new(op))
+    }
+
+    fn ensure_schema_plan(&mut self, orig_schema: &SchemaRef) -> &CachedJsonSchema {
+        let hit = self
+            .schema_cache
+            .as_ref()
+            .is_some_and(|c| Arc::ptr_eq(&c.in_schema, orig_schema));
+        if !hit {
+            let mut out_fields: Vec<Arc<Field>> =
+                Vec::with_capacity(orig_schema.fields().len() + self.config.fields.len());
+            let mut kept_src_indices = Vec::with_capacity(orig_schema.fields().len());
+            for (idx, field) in orig_schema.fields().iter().enumerate() {
+                if self.config.drop_source && field.name() == &self.config.source_column {
+                    continue;
+                }
+                out_fields.push(Arc::clone(field));
+                kept_src_indices.push(idx);
+            }
+            let mut field_dst_indices = Vec::with_capacity(self.config.fields.len());
+            for spec in &self.config.fields {
+                let new_field = Arc::new(Field::new(&spec.alias, DataType::Utf8View, true));
+                if let Some(pos) = out_fields.iter().position(|f| f.name() == &spec.alias) {
+                    out_fields[pos] = new_field;
+                    field_dst_indices.push(Some(pos));
+                } else {
+                    out_fields.push(new_field);
+                    field_dst_indices.push(None);
+                }
+            }
+            let out_schema = Arc::new(Schema::new_with_metadata(
+                out_fields,
+                orig_schema.metadata().clone(),
+            ));
+            self.schema_cache = Some(CachedJsonSchema {
+                in_schema: Arc::clone(orig_schema),
+                out_schema,
+                kept_src_indices,
+                field_dst_indices,
+            });
+        }
+        self.schema_cache.as_ref().expect("schema cache")
     }
 }
 
@@ -150,6 +204,7 @@ impl OperatorCartridge for StringViewJsonExtractCartridge {
             .map(|_| StringViewBuilder::with_capacity(rows))
             .collect();
         let mut dlq = LazyDlqBuilder::new(rows);
+        let mut scratch = JsonExtractScratch::new(self.config.fields.len(), self.max_target_depth);
 
         for r in 0..rows {
             if !batch.is_row_valid(r) || src.is_null(r) {
@@ -159,13 +214,18 @@ impl OperatorCartridge for StringViewJsonExtractCartridge {
                 continue;
             }
 
-            match extract_json_object_paths(src.value(r), &path_refs) {
-                Ok(values) => {
+            match extract_json_object_paths_into(
+                src.value(r),
+                &path_refs,
+                self.max_target_depth,
+                &mut scratch,
+            ) {
+                Ok(()) => {
                     for (field, (builder, val)) in self
                         .config
                         .fields
                         .iter()
-                        .zip(builders.iter_mut().zip(values))
+                        .zip(builders.iter_mut().zip(scratch.results.iter()))
                     {
                         match val {
                             None => builder.append_null(),
@@ -200,38 +260,21 @@ impl OperatorCartridge for StringViewJsonExtractCartridge {
         }
 
         let orig_schema = batch.payload.schema();
-        let mut out_fields: Vec<Arc<Field>> = Vec::with_capacity(
-            orig_schema.fields().len() + self.config.fields.len(),
-        );
-        let mut out_cols: Vec<ArrayRef> = Vec::with_capacity(
-            batch.payload.num_columns() + self.config.fields.len(),
-        );
-
-        for (field, col) in orig_schema.fields().iter().zip(batch.payload.columns()) {
-            if self.config.drop_source && field.name() == &self.config.source_column {
-                continue;
-            }
-            out_fields.push(Arc::clone(field));
-            out_cols.push(Arc::clone(col));
+        let plan = self.ensure_schema_plan(&orig_schema);
+        let mut out_cols: Vec<ArrayRef> = Vec::with_capacity(plan.out_schema.fields().len());
+        for &src_idx in &plan.kept_src_indices {
+            out_cols.push(Arc::clone(batch.payload.column(src_idx)));
         }
-
-        for (spec, mut builder) in self.config.fields.iter().zip(builders) {
+        for (&dst_opt, mut builder) in plan.field_dst_indices.iter().zip(builders) {
             let arr: ArrayRef = Arc::new(builder.finish());
-            // Explicit nullable=true guarantees schema invariance across batch=64 vs batch=16,384.
-            let new_field = Arc::new(Field::new(&spec.alias, DataType::Utf8View, true));
-            if let Some(pos) = out_fields.iter().position(|f| f.name() == &spec.alias) {
-                out_fields[pos] = new_field;
+            if let Some(pos) = dst_opt {
                 out_cols[pos] = arr;
             } else {
-                out_fields.push(new_field);
                 out_cols.push(arr);
             }
         }
 
-        let out_schema = Arc::new(Schema::new_with_metadata(
-            out_fields,
-            orig_schema.metadata().clone(),
-        ));
+        let out_schema = Arc::clone(&plan.out_schema);
         let opts = RecordBatchOptions::new().with_row_count(Some(rows));
         batch.payload = RecordBatch::try_new_with_options(out_schema, out_cols, &opts)?;
         Ok(batch)

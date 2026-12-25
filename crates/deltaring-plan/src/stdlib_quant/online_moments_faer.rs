@@ -254,7 +254,7 @@ impl OperatorCartridge for OnlineMomentsFaerCartridge {
         let mut pred_dlq = LazyDlqBuilder::new(rows);
         let mut x_scratch = vec![0.0f64; num_feats];
         let mut batch_ridge: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
-        let mut index_mutated = false;
+        let mut any_retired = false;
 
         for r in 0..rows {
             if r + ROF_PREFETCH_DISTANCE < rows {
@@ -271,7 +271,7 @@ impl OperatorCartridge for OnlineMomentsFaerCartridge {
             }
 
             let cached_eid = self.eids_scratch[r];
-            let existing_eid = if !index_mutated && cached_eid != NONE_EID {
+            let existing_eid = if !any_retired && cached_eid != NONE_EID {
                 Some(cached_eid)
             } else {
                 self.key_buf.clear();
@@ -318,10 +318,7 @@ impl OperatorCartridge for OnlineMomentsFaerCartridge {
             if w_i32 > 0 {
                 let eid = match existing_eid {
                     Some(e) => e,
-                    None => {
-                        index_mutated = true;
-                        state.index.resolve_bytes(&self.key_buf)
-                    }
+                    None => state.index.resolve_bytes(&self.key_buf),
                 };
                 w_sum_col.write(eid, cw);
                 mean_col.write(eid, cm);
@@ -344,7 +341,7 @@ impl OperatorCartridge for OnlineMomentsFaerCartridge {
                         m2_col.reset_slot(eid);
                         if let Some(ref mut rc) = ridge_col { rc.reset_slot(eid); }
                         state.index.retire_entity(eid);
-                        index_mutated = true;
+                        any_retired = true;
                     } else {
                         w_sum_col.write(eid, cw);
                         mean_col.write(eid, cm);

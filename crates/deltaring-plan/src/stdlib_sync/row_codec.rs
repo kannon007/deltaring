@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_row::{RowConverter, Rows, SortField};
+use arrow_row::{RowConverter, SortField};
 use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use arrow_select::concat::concat_batches;
 use deltaring_core::CoreError;
@@ -38,10 +38,11 @@ impl EmittedRowBuf {
             ranges: Vec::with_capacity(cap_rows),
         }
     }
-    #[inline]
-    pub(crate) fn len(&self) -> usize { self.ranges.len() }
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool { self.ranges.is_empty() }
+    #[inline] pub(crate) fn len(&self) -> usize { self.ranges.len() }
+    #[inline] pub(crate) fn is_empty(&self) -> bool { self.ranges.is_empty() }
+    #[inline] pub(crate) fn all_cur(&self) -> bool { self.all_cur }
+    #[inline] pub(crate) fn bytes(&self) -> &[u8] { &self.bytes }
+    #[inline] pub(crate) fn ranges(&self) -> &[(u32, usize, usize)] { &self.ranges }
     #[inline]
     pub(crate) fn push(&mut self, schema_id: u32, row_bytes: &[u8]) {
         if schema_id != self.cur_schema_id {
@@ -57,10 +58,6 @@ fn schema_to_desc(schema: &Schema) -> SchemaDesc {
     schema.fields().iter().map(|f| f.as_ref().clone()).collect()
 }
 
-fn converter_for_types(types: impl IntoIterator<Item = DataType>) -> Result<RowConverter, CoreError> {
-    Ok(RowConverter::new(types.into_iter().map(SortField::new).collect())?)
-}
-
 fn decode_converter_for_types(types: impl IntoIterator<Item = DataType>) -> Result<RowConverter, CoreError> {
     Ok(RowConverter::new(
         types
@@ -68,12 +65,6 @@ fn decode_converter_for_types(types: impl IntoIterator<Item = DataType>) -> Resu
             .map(|dt| SortField::new(relax_dict_nullability(&dt)))
             .collect(),
     )?)
-}
-
-/// Encodes all columns of `payload` in a single vectorized `RowConverter::convert_columns` call.
-pub(crate) fn encode_full_rows(payload: &RecordBatch) -> Result<Rows, CoreError> {
-    let conv = converter_for_types(payload.schema().fields().iter().map(|f| f.data_type().clone()))?;
-    Ok(conv.convert_columns(payload.columns())?)
 }
 
 /// Packs `[schema_id: u32 LE | row_bytes]` into `buf` for storage in `VNodeBlobColumn`.
@@ -112,26 +103,44 @@ pub(crate) fn register_schema(state: &mut VNodeState, schema: &Schema) -> Result
     Ok(id)
 }
 
-/// Decodes emitted rows into one `RecordBatch` matching `target_schema` (fast path when uniform).
-pub(crate) fn decode_emitted_rows(
+/// Zero-copy slice decoder over `(schema_id, start, end)` ranges referencing `bytes`.
+pub(crate) fn decode_emitted_slice(
     state: &VNodeState,
     target_schema: &SchemaRef,
-    emitted: &EmittedRowBuf,
+    all_cur: bool,
+    bytes: &[u8],
+    ranges: &[(u32, usize, usize)],
+    decode_conv_cache: Option<&mut Option<(SchemaRef, RowConverter)>>,
 ) -> Result<RecordBatch, CoreError> {
-    if emitted.is_empty() {
+    if ranges.is_empty() {
         return Ok(RecordBatch::new_empty(Arc::clone(target_schema)));
     }
-    if emitted.all_cur {
-        let conv = decode_converter_for_types(target_schema.fields().iter().map(|f| f.data_type().clone()))?;
+    if all_cur {
+        let can_cache = !target_schema.fields().iter().any(|f| crate::stdlib_sync::row_cache::has_dictionary_type(f.data_type()));
+        let fresh_conv;
+        let conv: &RowConverter = match (decode_conv_cache, can_cache) {
+            (Some(slot), true) => {
+                let hit = slot.as_ref().is_some_and(|(s, _)| Arc::ptr_eq(s, target_schema) || s.fields() == target_schema.fields());
+                if !hit {
+                    let c = decode_converter_for_types(target_schema.fields().iter().map(|f| f.data_type().clone()))?;
+                    *slot = Some((Arc::clone(target_schema), c));
+                }
+                &slot.as_ref().expect("cached decode conv").1
+            }
+            _ => {
+                fresh_conv = decode_converter_for_types(target_schema.fields().iter().map(|f| f.data_type().clone()))?;
+                &fresh_conv
+            }
+        };
         let parser = conv.parser();
-        let parsed: Vec<_> = emitted.ranges.iter().map(|&(_, s, e)| parser.parse(&emitted.bytes[s..e])).collect();
+        let parsed: Vec<_> = ranges.iter().map(|&(_, s, e)| parser.parse(&bytes[s..e])).collect();
         let cols = conv
             .convert_rows(parsed)?
             .into_iter()
             .zip(target_schema.fields())
             .map(|(col, tf)| restore_decoded_column(col, tf))
             .collect::<Result<Vec<_>, _>>()?;
-        let opts = RecordBatchOptions::new().with_row_count(Some(emitted.len()));
+        let opts = RecordBatchOptions::new().with_row_count(Some(ranges.len()));
         return Ok(RecordBatch::try_new_with_options(Arc::clone(target_schema), cols, &opts)?);
     }
 
@@ -140,10 +149,10 @@ pub(crate) fn decode_emitted_rows(
     let mut run_batches: Vec<RecordBatch> = Vec::new();
     let mut i = 0;
 
-    while i < emitted.ranges.len() {
-        let sid = emitted.ranges[i].0;
+    while i < ranges.len() {
+        let sid = ranges[i].0;
         let mut end = i + 1;
-        while end < emitted.ranges.len() && emitted.ranges[end].0 == sid {
+        while end < ranges.len() && ranges[end].0 == sid {
             end += 1;
         }
         let (desc, conv) = match cache.entry(sid) {
@@ -157,7 +166,7 @@ pub(crate) fn decode_emitted_rows(
             }
         };
         let parser = conv.parser();
-        let parsed: Vec<_> = emitted.ranges[i..end].iter().map(|&(_, s, e)| parser.parse(&emitted.bytes[s..e])).collect();
+        let parsed: Vec<_> = ranges[i..end].iter().map(|&(_, s, e)| parser.parse(&bytes[s..e])).collect();
         let decoded_cols = conv.convert_rows(parsed)?;
         let run_len = end - i;
         let mut aligned: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
@@ -310,6 +319,23 @@ impl DtDto {
             Self::Struct(fs) => D::Struct(Fields::from(fs.into_iter().map(to_f).collect::<Vec<_>>())),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) fn encode_full_rows(payload: &RecordBatch) -> Result<arrow_row::Rows, CoreError> {
+    let conv = RowConverter::new(
+        payload.schema().fields().iter().map(|f| SortField::new(f.data_type().clone())).collect(),
+    )?;
+    Ok(conv.convert_columns(payload.columns())?)
+}
+
+#[cfg(test)]
+pub(crate) fn decode_emitted_rows(
+    state: &VNodeState,
+    target_schema: &SchemaRef,
+    emitted: &EmittedRowBuf,
+) -> Result<RecordBatch, CoreError> {
+    decode_emitted_slice(state, target_schema, emitted.all_cur, &emitted.bytes, &emitted.ranges, None)
 }
 
 #[cfg(test)]

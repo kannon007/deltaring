@@ -4,7 +4,11 @@
 //! Leaf block `[0x02, seq: u64 LE]` -> `COL_BLK` stores `1..=64` sorted `(ts, net_w, vals)`.
 //! Non-empty invariant guarantees `partition_point(|b| b.first_ts <= t_left) - 1` needs zero backtrack.
 
+use std::collections::BTreeSet;
+
 use deltaring_state::{VNodeBlobColumn, VNodeState};
+
+use crate::stdlib_quant::asof_prune::sync_prune_min_ts;
 
 pub(crate) const SYM_KEY_TAG: u8 = 0x01;
 const BLK_KEY_TAG: u8 = 0x02;
@@ -12,12 +16,12 @@ const SCALAR_BLK_SEQ: &str = "__blk_seq";
 pub(crate) const COL_DIR: &str = "__asof_dir";
 pub(crate) const COL_BLK: &str = "__asof_blk";
 
-const DIR_ENTRY_BYTES: usize = 12;
-const MAX_RECS_PER_BLOCK: usize = 64;
-const SPLIT_LEFT_RECS: usize = 32;
+pub(crate) const DIR_ENTRY_BYTES: usize = 12;
+pub(crate) const MAX_RECS_PER_BLOCK: usize = 64;
+pub(crate) const SPLIT_LEFT_RECS: usize = 32;
 
 #[inline]
-fn rec_ts(blk: &[u8], idx: usize, stride: usize) -> i64 {
+pub(crate) fn rec_ts(blk: &[u8], idx: usize, stride: usize) -> i64 {
     let off = idx * stride;
     i64::from_le_bytes(blk[off..off + 8].try_into().expect("8B"))
 }
@@ -34,7 +38,7 @@ fn rec_vals(blk: &[u8], idx: usize, stride: usize) -> &[u8] {
     &blk[off..off + stride - 16]
 }
 
-fn blk_pp(blk: &[u8], stride: usize, pred: impl Fn(i64) -> bool) -> usize {
+pub(crate) fn blk_pp(blk: &[u8], stride: usize, pred: impl Fn(i64) -> bool) -> usize {
     let (mut lo, mut hi) = (0usize, blk.len() / stride);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -44,7 +48,7 @@ fn blk_pp(blk: &[u8], stride: usize, pred: impl Fn(i64) -> bool) -> usize {
 }
 
 #[inline]
-fn dir_entry(dir: &[u8], idx: usize) -> (i64, u32) {
+pub(crate) fn dir_entry(dir: &[u8], idx: usize) -> (i64, u32) {
     let off = idx * DIR_ENTRY_BYTES;
     (
         i64::from_le_bytes(dir[off..off + 8].try_into().expect("8B")),
@@ -61,12 +65,12 @@ fn dir_pp(dir: &[u8], pred: impl Fn(i64) -> bool) -> usize {
     lo
 }
 
-fn decode_dir(raw: Option<&[u8]>) -> Vec<(i64, u32)> {
+pub(crate) fn decode_dir(raw: Option<&[u8]>) -> Vec<(i64, u32)> {
     let Some(b) = raw else { return Vec::new() };
     (0..b.len() / DIR_ENTRY_BYTES).map(|i| dir_entry(b, i)).collect()
 }
 
-fn write_dir(state: &mut VNodeState, dir_col: &mut VNodeBlobColumn, sym_eid: u32, dir: &[(i64, u32)], buf: &mut Vec<u8>) {
+pub(crate) fn write_dir(state: &mut VNodeState, dir_col: &mut VNodeBlobColumn, sym_eid: u32, dir: &[(i64, u32)], buf: &mut Vec<u8>) {
     if dir.is_empty() {
         dir_col.reset_slot(sym_eid);
         state.index.retire_entity(sym_eid);
@@ -81,7 +85,7 @@ fn write_dir(state: &mut VNodeState, dir_col: &mut VNodeBlobColumn, sym_eid: u32
     dir_col.write_bytes(sym_eid, buf);
 }
 
-fn alloc_block(state: &mut VNodeState, blk_col: &mut VNodeBlobColumn, bytes: &[u8]) -> u32 {
+pub(crate) fn alloc_block(state: &mut VNodeState, blk_col: &mut VNodeBlobColumn, bytes: &[u8]) -> u32 {
     let seq = state.get_scalar_i64(SCALAR_BLK_SEQ).unwrap_or(0) as u64;
     state.set_scalar_i64(SCALAR_BLK_SEQ, seq.wrapping_add(1) as i64);
     let mut key = [0u8; 9];
@@ -93,13 +97,13 @@ fn alloc_block(state: &mut VNodeState, blk_col: &mut VNodeBlobColumn, bytes: &[u
 }
 
 #[inline]
-fn retire_block(state: &mut VNodeState, blk_col: &mut VNodeBlobColumn, blk_eid: u32) {
+pub(crate) fn retire_block(state: &mut VNodeState, blk_col: &mut VNodeBlobColumn, blk_eid: u32) {
     blk_col.reset_slot(blk_eid);
     state.index.retire_entity(blk_eid);
 }
 
 #[inline]
-fn encode_rec(ts: i64, weight: i64, vals: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode_rec(ts: i64, weight: i64, vals: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&ts.to_le_bytes());
     out.extend_from_slice(&weight.to_le_bytes());
     out.extend_from_slice(vals);
@@ -152,12 +156,17 @@ pub(crate) fn apply_right_event(
     max_history: usize,
     blk_buf: &mut Vec<u8>,
     dir_buf: &mut Vec<u8>,
+    mut prune_set: Option<&mut BTreeSet<(i64, u32)>>,
 ) {
     if w == 0 {
         return;
     }
     let stride = 16 + vals_bytes.len();
-    let mut dir = decode_dir(dir_col.get_bytes(sym_eid));
+    let raw_dir = dir_col.get_bytes(sym_eid);
+    let old_min = raw_dir
+        .filter(|b| b.len() >= DIR_ENTRY_BYTES)
+        .map(|b| dir_entry(b, 0).0);
+    let mut dir = decode_dir(raw_dir);
 
     // Fast path: monotonic append updates ONLY the tail leaf block unless splitting at > 64.
     if w > 0 && !dir.is_empty() {
@@ -168,6 +177,7 @@ pub(crate) fn apply_right_event(
                 blk_buf.clear();
                 blk_buf.extend_from_slice(tail);
                 encode_rec(ts, w, vals_bytes, blk_buf);
+                let mut dir_changed = false;
                 if n < MAX_RECS_PER_BLOCK {
                     blk_col.write_bytes(last_eid, blk_buf);
                 } else {
@@ -175,9 +185,15 @@ pub(crate) fn apply_right_event(
                     blk_col.write_bytes(last_eid, &blk_buf[..split]);
                     let new_eid = alloc_block(state, blk_col, &blk_buf[split..]);
                     dir.push((rec_ts(&blk_buf[split..], 0, stride), new_eid));
+                    dir_changed = true;
+                }
+                let trimmed = enforce_max_history(
+                    state, dir_col, blk_col, sym_eid, &mut dir, stride, max_history, dir_buf,
+                );
+                if dir_changed && !trimmed {
                     write_dir(state, dir_col, sym_eid, &dir, dir_buf);
                 }
-                enforce_max_history(state, dir_col, blk_col, sym_eid, &mut dir, stride, max_history, dir_buf);
+                sync_prune_min_ts(prune_set, sym_eid, old_min, dir.first().map(|&(t, _)| t));
                 return;
             }
         }
@@ -190,6 +206,7 @@ pub(crate) fn apply_right_event(
             let eid = alloc_block(state, blk_col, blk_buf);
             dir.push((ts, eid));
             write_dir(state, dir_col, sym_eid, &dir, dir_buf);
+            sync_prune_min_ts(prune_set.as_deref_mut(), sym_eid, old_min, Some(ts));
         }
         return;
     }
@@ -234,6 +251,7 @@ pub(crate) fn apply_right_event(
                 }
             }
         }
+        sync_prune_min_ts(prune_set, sym_eid, old_min, dir.first().map(|&(t, _)| t));
         return;
     }
 
@@ -266,11 +284,12 @@ pub(crate) fn apply_right_event(
     encode_rec(ts, w, vals_bytes, &mut rec);
     blk_buf.splice(ins_idx * stride..ins_idx * stride, rec);
 
+    let mut dir_changed = false;
     if blk_buf.len() / stride <= MAX_RECS_PER_BLOCK {
         blk_col.write_bytes(blk_eid, blk_buf);
         if ins_idx == 0 && dir[target_b].0 != ts {
             dir[target_b].0 = ts;
-            write_dir(state, dir_col, sym_eid, &dir, dir_buf);
+            dir_changed = true;
         }
     } else {
         let split = SPLIT_LEFT_RECS * stride;
@@ -278,13 +297,19 @@ pub(crate) fn apply_right_event(
         let new_eid = alloc_block(state, blk_col, &blk_buf[split..]);
         dir[target_b].0 = rec_ts(blk_buf, 0, stride);
         dir.insert(target_b + 1, (rec_ts(&blk_buf[split..], 0, stride), new_eid));
+        dir_changed = true;
+    }
+    let trimmed = enforce_max_history(
+        state, dir_col, blk_col, sym_eid, &mut dir, stride, max_history, dir_buf,
+    );
+    if dir_changed && !trimmed {
         write_dir(state, dir_col, sym_eid, &dir, dir_buf);
     }
-    enforce_max_history(state, dir_col, blk_col, sym_eid, &mut dir, stride, max_history, dir_buf);
+    sync_prune_min_ts(prune_set, sym_eid, old_min, dir.first().map(|&(t, _)| t));
 }
 
 #[allow(clippy::too_many_arguments)]
-fn enforce_max_history(
+pub(crate) fn enforce_max_history(
     state: &mut VNodeState,
     dir_col: &mut VNodeBlobColumn,
     blk_col: &mut VNodeBlobColumn,
@@ -293,13 +318,13 @@ fn enforce_max_history(
     stride: usize,
     max_history: usize,
     dir_buf: &mut Vec<u8>,
-) {
+) -> bool {
     if dir.len().saturating_mul(MAX_RECS_PER_BLOCK) <= max_history {
-        return;
+        return false;
     }
     let total: usize = dir.iter().map(|&(_, e)| blk_col.get_bytes(e).map_or(0, |b| b.len() / stride)).sum();
     if total <= max_history {
-        return;
+        return false;
     }
     let mut to_drop = total - max_history;
     while to_drop > 0 && !dir.is_empty() {
@@ -318,52 +343,5 @@ fn enforce_max_history(
         }
     }
     write_dir(state, dir_col, sym_eid, dir, dir_buf);
-}
-
-/// Prunes all right-table records/blocks with `ts < cutoff_ts` across all symbols in `state`.
-pub(crate) fn prune_before_cutoff(state: &mut VNodeState, cutoff_ts: i64, num_vals: usize) {
-    if state.index.active_entities() == 0 {
-        return;
-    }
-    let stride = 16 + num_vals * 8;
-    let mut dir_col = state.take_blob_col(COL_DIR);
-    let mut blk_col = state.take_blob_col(COL_BLK);
-    let mut dir_buf = Vec::new();
-    for sym_eid in 0..state.index.high_water_mark() {
-        if !state.index.is_occupied(sym_eid)
-            || state.index.key_bytes(sym_eid).and_then(|b| b.first()) != Some(&SYM_KEY_TAG)
-        {
-            continue;
-        }
-        let Some(raw_dir) = dir_col.get_bytes(sym_eid) else { continue };
-        if raw_dir.len() < DIR_ENTRY_BYTES || dir_entry(raw_dir, 0).0 >= cutoff_ts {
-            continue;
-        }
-        let mut dir = decode_dir(Some(raw_dir));
-        let mut changed = false;
-        while !dir.is_empty() {
-            let blk_eid = dir[0].1;
-            let Some(blk) = blk_col.get_bytes(blk_eid) else { dir.remove(0); changed = true; continue };
-            let n = blk.len() / stride;
-            if n == 0 || rec_ts(blk, n - 1, stride) < cutoff_ts {
-                dir.remove(0);
-                retire_block(state, &mut blk_col, blk_eid);
-                changed = true;
-            } else {
-                let keep = blk_pp(blk, stride, |rts| rts < cutoff_ts);
-                if keep > 0 {
-                    let trimmed = blk[keep * stride..].to_vec();
-                    dir[0].0 = rec_ts(&trimmed, 0, stride);
-                    blk_col.write_bytes(blk_eid, &trimmed);
-                    changed = true;
-                }
-                break;
-            }
-        }
-        if changed {
-            write_dir(state, &mut dir_col, sym_eid, &dir, &mut dir_buf);
-        }
-    }
-    state.put_blob_col(COL_DIR, dir_col);
-    state.put_blob_col(COL_BLK, blk_col);
+    true
 }

@@ -9,6 +9,7 @@ pub(crate) mod json_scanner;
 mod pk_dedup;
 mod pk_dedup_ttl;
 mod project_filter;
+pub(crate) mod row_cache;
 pub(crate) mod row_codec;
 pub(crate) mod row_restore;
 mod row_restore_dict;

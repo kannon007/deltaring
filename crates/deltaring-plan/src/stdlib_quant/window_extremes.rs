@@ -7,11 +7,63 @@ use std::collections::BTreeMap;
 
 use deltaring_state::{VNodeBlobColumn, VNodePagedColumn, VNodeState};
 
+pub(crate) const COL_W_START: &str = "__win_start";
+pub(crate) const COL_W_END: &str = "__win_end";
+pub(crate) const COL_COUNT: &str = "__win_count";
+pub(crate) const COL_SUM: &str = "__win_sum";
+pub(crate) const COL_KEY_ROW: &str = "__win_key_row";
 pub(crate) const COL_MIN: &str = "__win_min";
 pub(crate) const COL_MAX: &str = "__win_max";
 pub(crate) const COL_EXT_FLAGS: &str = "__win_ext_flags";
 pub(crate) const COL_EXTREMES: &str = "__win_extremes";
 pub(crate) const COL_EXT_BLK: &str = "__win_ext_blk";
+
+/// Grouped SoA columns taken once per batch/watermark for `EventTimeWindowCartridge`.
+pub(crate) struct WindowCols {
+    pub(crate) w_start_col: VNodePagedColumn<i64>,
+    pub(crate) w_end_col: VNodePagedColumn<i64>,
+    pub(crate) count_col: VNodePagedColumn<i64>,
+    pub(crate) sum_col: VNodePagedColumn<f64>,
+    pub(crate) key_row_col: VNodeBlobColumn,
+    pub(crate) ext_cols: Option<ExtremesCols>,
+}
+
+impl WindowCols {
+    pub(crate) fn take(state: &mut VNodeState, needs_extremes: bool) -> Self {
+        Self {
+            w_start_col: state.take_i64_col(COL_W_START),
+            w_end_col: state.take_i64_col(COL_W_END),
+            count_col: state.take_i64_col(COL_COUNT),
+            sum_col: state.take_f64_col(COL_SUM),
+            key_row_col: state.take_blob_col(COL_KEY_ROW),
+            ext_cols: needs_extremes.then(|| ExtremesCols::take(state)),
+        }
+    }
+
+    pub(crate) fn put(self, state: &mut VNodeState) {
+        state.put_i64_col(COL_W_START, self.w_start_col);
+        state.put_i64_col(COL_W_END, self.w_end_col);
+        state.put_i64_col(COL_COUNT, self.count_col);
+        state.put_f64_col(COL_SUM, self.sum_col);
+        state.put_blob_col(COL_KEY_ROW, self.key_row_col);
+        if let Some(ec) = self.ext_cols {
+            ec.put(state);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reset_and_retire(&mut self, state: &mut VNodeState, eid: u32) {
+        self.w_start_col.reset_slot(eid);
+        self.w_end_col.reset_slot(eid);
+        self.count_col.reset_slot(eid);
+        self.sum_col.reset_slot(eid);
+        self.key_row_col.reset_slot(eid);
+        if let Some(ref mut ec) = self.ext_cols {
+            ec.retire_window(state, eid);
+        }
+        state.index.retire_entity(eid);
+    }
+}
 
 const EXT_BLK_KEY_TAG: u8 = 0x04;
 const SCALAR_EXT_SEQ: &str = "__win_ext_seq";

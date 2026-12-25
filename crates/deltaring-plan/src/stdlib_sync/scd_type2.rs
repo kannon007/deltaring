@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions};
 use arrow_buffer::ScalarBuffer;
-use arrow_schema::{ArrowError, DataType, Field, Schema};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use deltaring_core::{
     deterministic_hash64, CartridgeContract, CoreError, DlqEntry, DlqErrorCode, DeltaBatch,
 };
@@ -20,13 +20,12 @@ use serde::{Deserialize, Serialize};
 use crate::error::PlanError;
 use crate::proto::OperatorNode;
 use crate::stdlib_sync::common::{
-    build_dlq_mask, encode_key_rows, encode_optional_rows, has_null_in_cols, parse_strict_config,
-    prepare_null_masks, resolve_column_indices,
+    build_dlq_mask, parse_strict_config, resolve_column_indices, DlqCodeLookup,
 };
-use crate::stdlib_sync::row_codec::{
-    decode_emitted_rows, encode_full_rows, pack_row_blob, register_schema, unpack_row_blob,
-    EmittedRowBuf, COL_ROW_BLOB,
+use crate::stdlib_sync::row_cache::{
+    CachedRowConverter, HybridEmitBuf, PkKeySource, SchemaRegCache,
 };
+use crate::stdlib_sync::row_codec::{pack_row_blob, unpack_row_blob, COL_ROW_BLOB};
 
 const SCD2_KEY_TAG: u8 = 0x02;
 const COL_ACTIVE: &str = "__scd2_active";
@@ -54,7 +53,7 @@ pub struct ScdType2Config {
 }
 
 struct ScdOutBuf {
-    emitted: EmittedRowBuf,
+    emitted: HybridEmitBuf,
     valid_from: Vec<i64>,
     valid_to: Vec<Option<i64>>,
     is_current: Vec<bool>,
@@ -66,7 +65,7 @@ struct ScdOutBuf {
 impl ScdOutBuf {
     fn with_capacity(cur_schema_id: u32, cap: usize) -> Self {
         Self {
-            emitted: EmittedRowBuf::with_capacity(cur_schema_id, cap),
+            emitted: HybridEmitBuf::with_capacity(cur_schema_id, cap),
             valid_from: Vec::with_capacity(cap),
             valid_to: Vec::with_capacity(cap),
             is_current: Vec::with_capacity(cap),
@@ -77,31 +76,31 @@ impl ScdOutBuf {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn push(
-        &mut self,
-        schema_id: u32,
-        row_bytes: &[u8],
-        vf: i64,
-        vt: Option<i64>,
-        cur: bool,
-        dirty: Option<DlqErrorCode>,
-        weight: i32,
-    ) {
+    fn push_input(&mut self, r: usize, vf: i64, vt: Option<i64>, cur: bool, dirty: Option<DlqErrorCode>, weight: i32) {
         if let Some(code) = dirty {
             self.entries.push(DlqEntry { row_offset: self.emitted.len() as u32, code });
         }
-        self.emitted.push(schema_id, row_bytes);
-        self.valid_from.push(vf);
-        self.valid_to.push(vt);
-        self.is_current.push(cur);
-        self.dlq.push(dirty.is_some());
-        self.weights.push(weight);
+        self.emitted.push_input(r);
+        self.valid_from.push(vf); self.valid_to.push(vt); self.is_current.push(cur);
+        self.dlq.push(dirty.is_some()); self.weights.push(weight);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_retracted(&mut self, sid: u32, row_bytes: &[u8], vf: i64, vt: Option<i64>, cur: bool, weight: i32) {
+        self.emitted.push_retracted(sid, row_bytes);
+        self.valid_from.push(vf); self.valid_to.push(vt); self.is_current.push(cur);
+        self.dlq.push(false); self.weights.push(weight);
     }
 }
 
 /// Pure-SoA stateful SCD Type-2 interval closer backed by `VNodeState`.
 pub struct ScdType2Cartridge {
     config: ScdType2Config,
+    schema_cache: SchemaRegCache,
+    key_conv: CachedRowConverter,
+    val_conv: CachedRowConverter,
+    full_conv: CachedRowConverter,
+    scd_schema_cache: Option<(SchemaRef, SchemaRef, [Option<usize>; 3])>,
     key_buf: Vec<u8>,
     blob_buf: Vec<u8>,
 }
@@ -137,7 +136,16 @@ impl ScdType2Cartridge {
                 "scd_type2 valid_from, valid_to, and is_current column names must be distinct".to_string(),
             ));
         }
-        Ok(Self { config, key_buf: Vec::with_capacity(64), blob_buf: Vec::with_capacity(128) })
+        Ok(Self {
+            config,
+            schema_cache: SchemaRegCache::default(),
+            key_conv: CachedRowConverter::default(),
+            val_conv: CachedRowConverter::default(),
+            full_conv: CachedRowConverter::default(),
+            scd_schema_cache: None,
+            key_buf: Vec::with_capacity(64),
+            blob_buf: Vec::with_capacity(128),
+        })
     }
 
     pub(crate) fn from_node(node: &OperatorNode) -> Result<Box<dyn OperatorCartridge>, PlanError> {
@@ -159,47 +167,49 @@ impl ScdType2Cartridge {
     }
 
     fn attach_scd_columns(
-        &self,
+        &mut self,
         payload: RecordBatch,
         valid_from: Vec<i64>,
         valid_to: Vec<Option<i64>>,
         is_current: Vec<bool>,
     ) -> Result<RecordBatch, CoreError> {
         let orig_schema = payload.schema();
-        let mut fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
-        let mut cols: Vec<ArrayRef> = payload.columns().to_vec();
-
-        // Explicit batch-invariant nullability: valid_from=false, valid_to=true, is_current=false.
-        let additions: [(&str, Arc<Field>, ArrayRef); 3] = [
-            (
-                &self.config.valid_from_column,
-                Arc::new(Field::new(&self.config.valid_from_column, DataType::Int64, false)),
-                Arc::new(Int64Array::from(valid_from)),
-            ),
-            (
-                &self.config.valid_to_column,
-                Arc::new(Field::new(&self.config.valid_to_column, DataType::Int64, true)),
-                Arc::new(Int64Array::from(valid_to)),
-            ),
-            (
-                &self.config.is_current_column,
-                Arc::new(Field::new(&self.config.is_current_column, DataType::Boolean, false)),
-                Arc::new(BooleanArray::from(is_current)),
-            ),
-        ];
-
-        for (name, field, arr) in additions {
-            if let Some(pos) = fields.iter().position(|f| f.name() == name) {
-                fields[pos] = field;
-                cols[pos] = arr;
-            } else {
-                fields.push(field);
-                cols.push(arr);
+        let hit = self
+            .scd_schema_cache
+            .as_ref()
+            .is_some_and(|(s, _, _)| Arc::ptr_eq(s, &orig_schema));
+        if !hit {
+            let mut fields: Vec<Arc<Field>> = orig_schema.fields().iter().cloned().collect();
+            let specs = [
+                (&self.config.valid_from_column, DataType::Int64, false),
+                (&self.config.valid_to_column, DataType::Int64, true),
+                (&self.config.is_current_column, DataType::Boolean, false),
+            ];
+            let mut dst = [None; 3];
+            for (i, (name, dt, nullable)) in specs.into_iter().enumerate() {
+                let field = Arc::new(Field::new(name, dt, nullable));
+                if let Some(pos) = fields.iter().position(|f| f.name() == name) {
+                    fields[pos] = field;
+                    dst[i] = Some(pos);
+                } else {
+                    fields.push(field);
+                }
             }
+            let out_s = Arc::new(Schema::new_with_metadata(fields, orig_schema.metadata().clone()));
+            self.scd_schema_cache = Some((Arc::clone(&orig_schema), out_s, dst));
         }
-        let schema = Arc::new(Schema::new_with_metadata(fields, orig_schema.metadata().clone()));
+        let (_, out_schema, dst) = self.scd_schema_cache.as_ref().expect("scd schema cache");
+        let mut cols: Vec<ArrayRef> = payload.columns().to_vec();
+        let arrs: [ArrayRef; 3] = [
+            Arc::new(Int64Array::from(valid_from)),
+            Arc::new(Int64Array::from(valid_to)),
+            Arc::new(BooleanArray::from(is_current)),
+        ];
+        for (pos_opt, arr) in dst.iter().zip(arrs) {
+            if let Some(pos) = *pos_opt { cols[pos] = arr; } else { cols.push(arr); }
+        }
         let opts = RecordBatchOptions::new().with_row_count(Some(payload.num_rows()));
-        Ok(RecordBatch::try_new_with_options(schema, cols, &opts)?)
+        Ok(RecordBatch::try_new_with_options(Arc::clone(out_schema), cols, &opts)?)
     }
 }
 
@@ -257,10 +267,10 @@ impl OperatorCartridge for ScdType2Cartridge {
         }
 
         let ts = ctx.watermark_ts;
-        let cur_schema_id = register_schema(state, &src_schema)?;
-        let encoded_keys = encode_key_rows(&batch.payload, &key_indices)?;
-        let encoded_vals = encode_optional_rows(&batch.payload, &tracked_indices)?;
-        let full_rows = encode_full_rows(&batch.payload)?;
+        let cur_schema_id = self.schema_cache.register_schema(state, &src_schema)?;
+        let pk_source = PkKeySource::build(&batch.payload, &key_indices, &mut self.key_conv)?;
+        let encoded_vals = self.val_conv.encode_optional(&batch.payload, &tracked_indices)?;
+        let mut full_rows_opt = None;
 
         let mut active_col = state.take_i64_col(COL_ACTIVE);
         let mut hash_col = state.take_i64_col(COL_HASH);
@@ -268,26 +278,18 @@ impl OperatorCartridge for ScdType2Cartridge {
         let mut val_blob_col = state.take_blob_col(COL_VAL_BLOB);
         let mut row_blob_col = state.take_blob_col(COL_ROW_BLOB);
         let mut out = ScdOutBuf::with_capacity(cur_schema_id, rows);
+        let mut dlq_lookup = DlqCodeLookup::new(&batch.dlq_entries);
+        let mut cap_slots = active_col.capacity_slots() as u32;
+        let mut pk_stack = [0u8; 10];
 
-        let key_nulls = prepare_null_masks(&batch.payload, &key_indices);
         let loop_res: Result<(), CoreError> = (|| {
             for r in 0..rows {
-                let full_row = full_rows.row(r);
-                let full_bytes = full_row.as_ref();
                 if !batch.is_row_valid(r) {
-                    let code = batch
-                        .dlq_entries
-                        .iter()
-                        .find(|e| e.row_offset == r as u32)
-                        .map_or(DlqErrorCode::MalformedPayload, |e| e.code);
-                    out.push(cur_schema_id, full_bytes, ts, None, false, Some(code), batch.z_weight(r));
+                    out.push_input(r, ts, None, false, Some(dlq_lookup.code_for(r)), batch.z_weight(r));
                     continue;
                 }
-                if has_null_in_cols(&key_nulls, r) {
-                    out.push(
-                        cur_schema_id, full_bytes, ts, None, false,
-                        Some(DlqErrorCode::ConstraintViolation), batch.z_weight(r),
-                    );
+                if pk_source.is_null(r) {
+                    out.push_input(r, ts, None, false, Some(DlqErrorCode::ConstraintViolation), batch.z_weight(r));
                     continue;
                 }
 
@@ -296,17 +298,15 @@ impl OperatorCartridge for ScdType2Cartridge {
                     ctx.filtered_rows += 1;
                     continue;
                 }
-                self.key_buf.clear();
-                self.key_buf.push(SCD2_KEY_TAG);
-                self.key_buf.extend_from_slice(encoded_keys.row(r).as_ref());
+                let pk_bytes = pk_source.encode_into(SCD2_KEY_TAG, r, &mut pk_stack, &mut self.key_buf);
 
                 if w < 0 {
-                    if let Some(eid) = state.index.lookup_bytes(&self.key_buf) {
+                    if let Some(eid) = state.index.lookup_bytes(pk_bytes) {
                         if active_col.get(eid) != 0 {
                             let old_vf = vf_col.get(eid);
                             let raw_old = row_blob_col.get_bytes(eid).ok_or_else(|| missing_row_err(eid))?;
                             let (old_sid, old_bytes) = unpack_row_blob(raw_old)?;
-                            out.push(old_sid, old_bytes, old_vf, Some(ts), false, None, -1);
+                            out.push_retracted(old_sid, old_bytes, old_vf, Some(ts), false, -1);
 
                             active_col.reset_slot(eid); hash_col.reset_slot(eid); vf_col.reset_slot(eid);
                             val_blob_col.reset_slot(eid); row_blob_col.reset_slot(eid);
@@ -318,21 +318,28 @@ impl OperatorCartridge for ScdType2Cartridge {
                         ctx.filtered_rows += 1;
                     }
                 } else {
-                    let eid = state.index.resolve_bytes(&self.key_buf);
-                    active_col.ensure_capacity(eid); hash_col.ensure_capacity(eid); vf_col.ensure_capacity(eid);
-                    val_blob_col.ensure_capacity(eid); row_blob_col.ensure_capacity(eid);
+                    let eid = state.index.resolve_bytes(pk_bytes);
+                    if eid >= cap_slots {
+                        active_col.ensure_capacity(eid); hash_col.ensure_capacity(eid); vf_col.ensure_capacity(eid);
+                        val_blob_col.ensure_capacity(eid); row_blob_col.ensure_capacity(eid);
+                        cap_slots = active_col.capacity_slots() as u32;
+                    }
                     let is_active = active_col.get(eid) != 0;
                     let val_row = encoded_vals.as_ref().map(|v| v.row(r));
                     let val_bytes: &[u8] = val_row.as_ref().map_or(&[], AsRef::as_ref);
                     let next_hash = deterministic_hash64(val_bytes) as i64;
                     if !is_active {
-                        pack_row_blob(cur_schema_id, full_bytes, &mut self.blob_buf);
+                        if full_rows_opt.is_none() {
+                            full_rows_opt = Some(self.full_conv.encode_all(&batch.payload)?);
+                        }
+                        let full_row = full_rows_opt.as_ref().expect("full rows").row(r);
+                        pack_row_blob(cur_schema_id, full_row.as_ref(), &mut self.blob_buf);
                         active_col.write(eid, 1);
                         hash_col.write(eid, next_hash);
                         vf_col.write(eid, ts);
                         val_blob_col.write_bytes(eid, val_bytes);
                         row_blob_col.write_bytes(eid, &self.blob_buf);
-                        out.push(cur_schema_id, full_bytes, ts, None, true, None, 1);
+                        out.push_input(r, ts, None, true, None, 1);
                     } else if hash_col.get(eid) == next_hash
                         && val_blob_col.get_bytes(eid) == Some(val_bytes)
                     {
@@ -341,15 +348,19 @@ impl OperatorCartridge for ScdType2Cartridge {
                         let old_vf = vf_col.get(eid);
                         let raw_old = row_blob_col.get_bytes(eid).ok_or_else(|| missing_row_err(eid))?;
                         let (old_sid, old_bytes) = unpack_row_blob(raw_old)?;
-                        out.push(old_sid, old_bytes, old_vf, Some(ts), false, None, -1);
+                        out.push_retracted(old_sid, old_bytes, old_vf, Some(ts), false, -1);
 
-                        pack_row_blob(cur_schema_id, full_bytes, &mut self.blob_buf);
+                        if full_rows_opt.is_none() {
+                            full_rows_opt = Some(self.full_conv.encode_all(&batch.payload)?);
+                        }
+                        let full_row = full_rows_opt.as_ref().expect("full rows").row(r);
+                        pack_row_blob(cur_schema_id, full_row.as_ref(), &mut self.blob_buf);
                         hash_col.write(eid, next_hash);
                         vf_col.write(eid, ts);
                         val_blob_col.write_bytes(eid, val_bytes);
                         row_blob_col.write_bytes(eid, &self.blob_buf);
 
-                        out.push(cur_schema_id, full_bytes, ts, None, true, None, 1);
+                        out.push_input(r, ts, None, true, None, 1);
                         ctx.synthesized_rows += 1;
                     }
                 }
@@ -364,7 +375,7 @@ impl OperatorCartridge for ScdType2Cartridge {
         state.put_blob_col(COL_ROW_BLOB, row_blob_col);
         loop_res?;
 
-        let merged = decode_emitted_rows(state, &src_schema, &out.emitted)?;
+        let merged = out.emitted.finish(state, batch.payload, &mut self.schema_cache)?;
         let out_payload = self.attach_scd_columns(merged, out.valid_from, out.valid_to, out.is_current)?;
         let mut qb = DeltaBatch::try_new(
             batch.envelope, out_payload, build_dlq_mask(&out.dlq), Some(ScalarBuffer::from(out.weights)),

@@ -393,6 +393,7 @@ impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
         if let Some(qb) = builder.flush_batch().map_err(my_err)? { batches.push(qb); }
         Ok(Box::new(batches.into_iter().map(Ok)))
     }
+    fn set_prefer_standard_arrow_wire(&mut self, prefer: bool) { self.set_use_string_view(!prefer); }
 }
 
 #[cfg(test)]

@@ -227,7 +227,7 @@ pub(crate) fn prepare_table_with_ckpt<A: CheckpointAccessor>(
         (ctx.fence_cur.clone(), None)
     };
     let sink = host.open_table_sink(&ctx.spec.sink, &target_tbl, &eff_spec.pk_columns, ctx.pipeline_id)?;
-    let prefer_std = sink.prefers_standard_arrow_wire();
+    let prefer_std = sink.prefers_standard_arrow_wire() && transform.is_none();
     tbl_src.set_prefer_standard_arrow_wire(prefer_std);
     let fp_session = if ctx.spec.reconcile.track_fingerprints {
         let fp = TableFingerprintSession::open_or_init(

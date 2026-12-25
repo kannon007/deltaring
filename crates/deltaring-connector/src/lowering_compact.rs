@@ -8,8 +8,8 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BinaryViewArray, Int32Array, Int64Array, RecordBatch, StringViewArray,
-    UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, Int32Array, Int64Array, RecordBatch,
+    StringArray, StringViewArray, UInt32Array, UInt64Array,
 };
 use arrow_row::{Row, RowConverter, SortField};
 use arrow_schema::{DataType, Field, Schema};
@@ -194,6 +194,8 @@ pub(crate) fn compact_keyed_pk(
             DataType::Int32 => dispatch_single_pk!(col.as_any().downcast_ref::<Int32Array>().unwrap()),
             DataType::Int64 => dispatch_single_pk!(col.as_any().downcast_ref::<Int64Array>().unwrap()),
             DataType::UInt64 => dispatch_single_pk!(col.as_any().downcast_ref::<UInt64Array>().unwrap()),
+            DataType::Utf8 => dispatch_single_pk!(col.as_any().downcast_ref::<StringArray>().unwrap()),
+            DataType::Binary => dispatch_single_pk!(col.as_any().downcast_ref::<BinaryArray>().unwrap()),
             DataType::Utf8View => dispatch_single_pk!(col.as_any().downcast_ref::<StringViewArray>().unwrap()),
             DataType::BinaryView => dispatch_single_pk!(col.as_any().downcast_ref::<BinaryViewArray>().unwrap()),
             _ => {}

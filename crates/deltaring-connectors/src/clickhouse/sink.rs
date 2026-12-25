@@ -370,6 +370,8 @@ impl TransactionalTableSink for ClickHouseSink {
         self.active_epoch = None; self.staged_batches.clear(); self.prepared_chunks = None;
         self.prepared_truncated = false; self.ingester.reset_buf(); Ok(())
     }
+
+    fn prefers_standard_arrow_wire(&self) -> bool { true }
 }
 
 #[cfg(test)]

@@ -32,12 +32,23 @@ pub struct DeltaBatch {
 
 impl DeltaBatch {
     pub fn try_new(
-        mut envelope: FrameEnvelope,
+        envelope: FrameEnvelope,
         payload: RecordBatch,
         dlq_mask: Option<BooleanBuffer>,
         z_weights: Option<ScalarBuffer<i32>>,
     ) -> Result<Self, CoreError> {
         let payload = normalize_to_views(payload)?;
+        Self::try_new_preserving_schema(envelope, payload, dlq_mask, z_weights)
+    }
+
+    /// Constructs a [`DeltaBatch`] enforcing all envelope/mask/weight invariants without casting
+    /// `Utf8`/`Binary` columns into `Utf8View`/`BinaryView` (used on standard-wire sink paths).
+    pub fn try_new_preserving_schema(
+        mut envelope: FrameEnvelope,
+        payload: RecordBatch,
+        dlq_mask: Option<BooleanBuffer>,
+        z_weights: Option<ScalarBuffer<i32>>,
+    ) -> Result<Self, CoreError> {
         let rows = payload.num_rows();
         let row_count = u32::try_from(rows).map_err(|_| CoreError::BatchTooLarge { rows })?;
 

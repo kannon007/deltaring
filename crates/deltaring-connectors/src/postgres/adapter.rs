@@ -384,6 +384,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
         }
         Ok(Box::new(scattered.into_iter().map(Ok)))
     }
+    fn set_prefer_standard_arrow_wire(&mut self, prefer: bool) { self.set_use_string_view(!prefer); }
 }
 
 impl<C: BorrowMut<PgQueryClient>> Drop for PgCatalogSplitAdapter<C> {

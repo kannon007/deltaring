@@ -58,7 +58,8 @@ pub(crate) fn lower_ordered_changelog_batch(
     let op_col_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
     let op_arr = op_col_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
     let is_replacing = matches!(engine, ClickHouseEngine::ReplacingMergeTree { .. });
-    let key_rows = if is_replacing { build_dedup_key_rows(src, dedup_keys) } else { None };
+    let has_ub = is_replacing && cb.row_kinds.as_ref().is_some_and(|ks| ks.contains(&(RowKind::UpdateBefore as u8)));
+    let key_rows = if has_ub { build_dedup_key_rows(src, dedup_keys) } else { None };
     let (mut keep_idx, mut signs, mut is_del_flags) = (
         Vec::with_capacity(nrows),
         Vec::with_capacity(nrows),

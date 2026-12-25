@@ -467,6 +467,7 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
         payload_hash: 0xDEAD_BEEF,
         upper_cursor: None,
         split_desc: None,
+        split_descs: Vec::new(),
         split_cursor: None,
     };
     ckpt.state.inflight_epoch_fences.insert(tid.canonical_key(), fence_a1);

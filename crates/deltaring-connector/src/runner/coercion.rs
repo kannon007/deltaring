@@ -266,7 +266,7 @@ pub fn align_batch_to_sink_spec_with_meta(
 
     let mut env = qbatch.envelope;
     env.row_count = n as u32;
-    let mut aligned_qb = DeltaBatch::try_new(
+    let mut aligned_qb = DeltaBatch::try_new_preserving_schema(
         env,
         aligned_rb,
         final_mask,

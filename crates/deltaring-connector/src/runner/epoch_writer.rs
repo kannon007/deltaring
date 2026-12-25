@@ -160,7 +160,7 @@ pub(crate) fn dispatch_lowered_to_sink<K: TransactionalTableSink + ?Sized>(
     }
     for b in &lowered.ordered_op_batches {
         let env = FrameEnvelope::new_data(1, 1, 0, epoch_id, 0, 1, b.num_rows() as u32);
-        let qb = DeltaBatch::try_new(env, b.clone(), None, None)?;
+        let qb = DeltaBatch::try_new_preserving_schema(env, b.clone(), None, None)?;
         let cb = ChangelogBatch::from_deltaring(qb);
         sink.write_op(SinkWriteOp::OrderedChangelog(&cb))?;
     }
@@ -269,13 +269,26 @@ where
     if changed {
         sink.apply_plan(&sink_tbl, &plan)?;
     }
-    let final_spec = match sink.inspect_table(&sink_tbl)? {
+    let mut final_spec = match sink.inspect_table(&sink_tbl)? {
         Some(live) if !sink_caps.case_sensitive_identifiers => {
             normalize_table_spec(&live, CasePolicy::Lowercase, false)?
         }
         Some(live) => live,
         None => desired,
     };
+    if sink.prefers_standard_arrow_wire()
+        && final_spec.schema.fields().iter().any(|f| matches!(f.data_type(), DataType::Utf8View | DataType::BinaryView))
+    {
+        let fields: Vec<Field> = final_spec.schema.fields().iter().map(|f| {
+            let dt = match f.data_type() {
+                DataType::Utf8View => DataType::Utf8,
+                DataType::BinaryView => DataType::Binary,
+                other => other.clone(),
+            };
+            Field::new(f.name(), dt, f.is_nullable()).with_metadata(f.metadata().clone())
+        }).collect();
+        final_spec.schema = Arc::new(Schema::new_with_metadata(fields, final_spec.schema.metadata().clone()));
+    }
     Ok((final_spec, changed))
 }
 

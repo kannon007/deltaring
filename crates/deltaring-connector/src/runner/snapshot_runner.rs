@@ -167,7 +167,7 @@ pub fn run_table_snapshot_sync_with_options<
     let mut adaptive = AdaptiveChunkController::new(opts.min_split_target_rows, cfg.split_target_rows, opts.split_target_latency_ms);
     let limiter = opts.limiter.unwrap_or_else(|| Arc::new(TokenBucketLimiter::new(None, None)));
 
-    let prefer_std_wire = sink.prefers_standard_arrow_wire();
+    let prefer_std_wire = sink.prefers_standard_arrow_wire() && opts.transform.is_none();
     source.set_prefer_standard_arrow_wire(prefer_std_wire);
     for w in &mut opts.parallel_workers {
         w.set_prefer_standard_arrow_wire(prefer_std_wire);

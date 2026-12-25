@@ -41,19 +41,32 @@ impl VNodeFingerprintTracker {
             .collect::<Option<Vec<_>>>()
         {
             let has_pk_nulls = self.pk_indices.iter().any(|&i| clean_ref.column(i).null_count() > 0);
+            let pk_len = self.pk_indices.len();
+            let pk_is_prefix = pk_len > 0 && self.pk_indices.iter().enumerate().all(|(k, &pi)| pi == k);
             for r in 0..rows {
                 if has_pk_nulls && self.pk_indices.iter().any(|&i| clean_ref.column(i).is_null(r)) { continue; }
                 let weight = weights_slice.map_or(1i32, |w| w[r]);
                 if weight == 0 { continue; }
-                let mut full_h = DeterministicHasher64::new();
-                for col in &fast_cols { col.encode_cell(r, &mut full_h); }
-                let row_hash = full_h.finish();
-                let key_hash = if self.pk_indices.is_empty() {
-                    row_hash
+                let (row_hash, key_hash) = if pk_is_prefix {
+                    let mut full_h = DeterministicHasher64::new();
+                    let mut kh = 0u64;
+                    for (ci, col) in fast_cols.iter().enumerate() {
+                        col.encode_cell(r, &mut full_h);
+                        if ci + 1 == pk_len { kh = full_h.clone().finish(); }
+                    }
+                    (full_h.finish(), kh)
                 } else {
-                    let mut pk_h = DeterministicHasher64::new();
-                    for &pi in &self.pk_indices { fast_cols[pi].encode_cell(r, &mut pk_h); }
-                    pk_h.finish()
+                    let mut full_h = DeterministicHasher64::new();
+                    for col in &fast_cols { col.encode_cell(r, &mut full_h); }
+                    let rh = full_h.finish();
+                    let kh = if pk_len == 0 {
+                        rh
+                    } else {
+                        let mut pk_h = DeterministicHasher64::new();
+                        for &pi in &self.pk_indices { fast_cols[pi].encode_cell(r, &mut pk_h); }
+                        pk_h.finish()
+                    };
+                    (rh, kh)
                 };
                 let vnode = self.vnode_from_hash(key_hash);
                 let idx = usize::from(vnode);

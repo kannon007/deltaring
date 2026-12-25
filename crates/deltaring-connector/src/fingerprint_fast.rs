@@ -113,14 +113,41 @@ pub(crate) fn encode_row_var_bytes(sink: &mut impl RowSink, v: Option<&[u8]>) {
     }
 }
 
+const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+
+#[inline]
+fn format_u64_stack(mut v: u64, neg: bool, buf: &mut [u8; 24]) -> &[u8] {
+    let mut pos = buf.len();
+    while v >= 100 {
+        let rem = ((v % 100) as usize) * 2;
+        v /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    }
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[rem];
+        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
+    } else {
+        pos -= 1;
+        buf[pos] = b'0' + (v as u8);
+    }
+    if neg { pos -= 1; buf[pos] = b'-'; }
+    &buf[pos..]
+}
+
 #[inline]
 fn format_u128_stack(mut v: u128, neg: bool, buf: &mut [u8; 64]) -> &[u8] {
-    let mut pos = buf.len();
-    if v == 0 {
-        pos -= 1;
-        buf[pos] = b'0';
-        return &buf[pos..];
+    if v <= u128::from(u64::MAX) {
+        let mut s = [0u8; 24];
+        let out = format_u64_stack(v as u64, neg, &mut s);
+        let start = buf.len() - out.len();
+        buf[start..].copy_from_slice(out);
+        return &buf[start..];
     }
+    let mut pos = buf.len();
     while v > 0 { pos -= 1; buf[pos] = b'0' + (v % 10) as u8; v /= 10; }
     if neg { pos -= 1; buf[pos] = b'-'; }
     &buf[pos..]
@@ -306,24 +333,22 @@ impl<'a> FastCanonCol<'a> {
     pub(crate) fn encode_cell(&self, row: usize, sink: &mut impl RowSink) {
         macro_rules! enc_signed {
             ($a:expr) => {{
-                if $a.is_null(row) {
+                if $a.null_count() > 0 && $a.is_null(row) {
                     encode_row_var_bytes(sink, None);
                 } else {
-                    let v = i128::from($a.value(row));
-                    let mut buf = [0u8; 64];
-                    let s = format_u128_stack(v.unsigned_abs(), v < 0, &mut buf);
-                    encode_row_var_bytes(sink, Some(s));
+                    let v = i64::from($a.value(row));
+                    let mut buf = [0u8; 24];
+                    encode_row_var_bytes(sink, Some(format_u64_stack(v.unsigned_abs(), v < 0, &mut buf)));
                 }
             }};
         }
         macro_rules! enc_unsigned {
             ($a:expr) => {{
-                if $a.is_null(row) {
+                if $a.null_count() > 0 && $a.is_null(row) {
                     encode_row_var_bytes(sink, None);
                 } else {
-                    let mut buf = [0u8; 64];
-                    let s = format_u128_stack(u128::from($a.value(row)), false, &mut buf);
-                    encode_row_var_bytes(sink, Some(s));
+                    let mut buf = [0u8; 24];
+                    encode_row_var_bytes(sink, Some(format_u64_stack(u64::from($a.value(row)), false, &mut buf)));
                 }
             }};
         }

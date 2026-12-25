@@ -74,7 +74,7 @@ pub(crate) type StagedToastOps = Vec<StagedToastOp>;
 
 #[inline]
 fn entry_bytes(pk: &[u8], row: &CachedRow) -> usize {
-    pk.len().saturating_add(row.payload_bytes())
+    pk.len().saturating_add(row.heap_bytes())
 }
 
 /// Strictly byte-bounded TOAST row cache with deterministic amortized-$O(1)$ FIFO eviction.

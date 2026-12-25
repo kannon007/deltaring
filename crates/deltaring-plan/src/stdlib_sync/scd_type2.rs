@@ -13,7 +13,7 @@ use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use deltaring_core::{
     deterministic_hash64, CartridgeContract, CoreError, DlqEntry, DlqErrorCode, DeltaBatch,
 };
-use deltaring_ring::{EvalContext, OperatorCartridge};
+use deltaring_ring::{EvalContext, OperatorCartridge, OperatorStateSchema};
 use deltaring_state::VNodeState;
 use serde::{Deserialize, Serialize};
 
@@ -222,30 +222,33 @@ fn missing_row_err(eid: u32) -> CoreError {
 impl OperatorCartridge for ScdType2Cartridge {
     fn contract(&self) -> CartridgeContract {
         CartridgeContract {
-            name: "scd_type2",
-            read_columns: &[],
-            write_columns: &[],
-            is_associative: false,
-            is_deterministic: true,
+            name: "scd_type2", read_columns: &[], write_columns: &[],
+            is_associative: false, is_deterministic: true,
         }
     }
 
     fn resolved_columns(&self) -> (Vec<String>, Vec<String>) {
-        let read: BTreeSet<String> = self
-            .config
-            .key_columns
-            .iter()
-            .chain(self.config.tracked_columns.iter())
-            .cloned()
-            .collect();
+        let read: BTreeSet<String> = self.config.key_columns.iter().chain(&self.config.tracked_columns).cloned().collect();
         let write: BTreeSet<String> = [
-            self.config.valid_from_column.clone(),
-            self.config.valid_to_column.clone(),
-            self.config.is_current_column.clone(),
-        ]
-        .into_iter()
-        .collect();
+            self.config.valid_from_column.clone(), self.config.valid_to_column.clone(), self.config.is_current_column.clone(),
+        ].into_iter().collect();
         (read.into_iter().collect(), write.into_iter().collect())
+    }
+
+    fn state_schema_signature(&self) -> Option<OperatorStateSchema> {
+        let sig = format!(
+            "scd_type2_v2|{:?}|{}|{}|{}",
+            self.config.tracked_columns, self.config.valid_from_column,
+            self.config.valid_to_column, self.config.is_current_column,
+        );
+        Some(OperatorStateSchema {
+            slot_id: 0, operator_kind: "scd_type2".into(), key_columns: self.config.key_columns.clone(),
+            state_columns: vec![
+                "__scd2_active:I64".into(), "__scd2_hash:I64".into(),
+                "__scd2_valid_from:I64".into(), "__scd2_val_blob:Blob".into(), "__row_blob:Blob".into(),
+            ],
+            config_compat_hash: deterministic_hash64(sig.as_bytes()),
+        })
     }
 
     fn process(

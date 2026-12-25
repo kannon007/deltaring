@@ -31,6 +31,7 @@ pub(crate) struct CachedAsofPrune {
 /// Pending monotonic positive-weight right-side appends buffered for one `sym_eid` within a batch.
 pub(crate) struct PendingSymTail {
     pub(crate) last_ts: i64,
+    pub(crate) existing_recs: usize,
     pub(crate) recs: Vec<u8>,
 }
 
@@ -100,6 +101,7 @@ pub(crate) fn sync_prune_min_ts(
 
 /// Checks whether `(ts, w > 0)` can be appended to `pending_tails[sym_eid]` in strictly monotonic
 /// timestamp order without touching `blk_col` yet. Returns `true` if buffered.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn try_buffer_monotonic_append(
     pending: &mut BTreeMap<u32, PendingSymTail>,
     dir_col: &VNodeBlobColumn,
@@ -108,39 +110,37 @@ pub(crate) fn try_buffer_monotonic_append(
     ts: i64,
     w: i64,
     vals_bytes: &[u8],
+    max_history: usize,
 ) -> bool {
-    if w <= 0 {
-        return false;
-    }
+    if w <= 0 { return false; }
     let stride = 16 + vals_bytes.len();
     if let Some(tail) = pending.get_mut(&sym_eid) {
-        if ts > tail.last_ts {
-            tail.last_ts = ts;
-            encode_rec(ts, w, vals_bytes, &mut tail.recs);
-            return true;
-        }
-        return false;
+        if ts <= tail.last_ts { return false; }
+        if max_history > 0 && tail.existing_recs + (tail.recs.len() / stride) >= max_history { return false; }
+        tail.last_ts = ts;
+        encode_rec(ts, w, vals_bytes, &mut tail.recs);
+        return true;
     }
-    let can_append = match dir_col.get_bytes(sym_eid) {
-        None => true,
-        Some(raw_dir) if raw_dir.len() < DIR_ENTRY_BYTES => true,
+    let (can_append, existing_recs) = match dir_col.get_bytes(sym_eid) {
+        None => (true, 0usize),
+        Some(raw_dir) if raw_dir.len() < DIR_ENTRY_BYTES => (true, 0usize),
         Some(raw_dir) => {
-            let last_eid = dir_entry(raw_dir, raw_dir.len() / DIR_ENTRY_BYTES - 1).1;
-            match blk_col.get_bytes(last_eid) {
-                Some(tail) => {
-                    let n = tail.len() / stride;
-                    n > 0 && rec_ts(tail, n - 1, stride) < ts
-                }
-                None => false,
-            }
+            let nblks = raw_dir.len() / DIR_ENTRY_BYTES;
+            let last_eid = dir_entry(raw_dir, nblks - 1).1;
+            let ok = blk_col.get_bytes(last_eid).is_some_and(|t| {
+                let n = t.len() / stride;
+                n > 0 && rec_ts(t, n - 1, stride) < ts
+            });
+            let total = if ok && max_history > 0 {
+                (0..nblks).filter_map(|i| blk_col.get_bytes(dir_entry(raw_dir, i).1)).map(|b| b.len() / stride).sum()
+            } else { 0 };
+            (ok, total)
         }
     };
-    if !can_append {
-        return false;
-    }
+    if !can_append || (max_history > 0 && existing_recs >= max_history) { return false; }
     let mut recs = Vec::with_capacity(stride * 4);
     encode_rec(ts, w, vals_bytes, &mut recs);
-    pending.insert(sym_eid, PendingSymTail { last_ts: ts, recs });
+    pending.insert(sym_eid, PendingSymTail { last_ts: ts, existing_recs, recs });
     true
 }
 

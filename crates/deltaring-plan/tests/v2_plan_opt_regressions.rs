@@ -855,4 +855,82 @@ fn v2_pk_dedup_and_scd2_single_primitive_pks_and_composite_tenant_id_pk() {
             DlqEntry { row_offset: 2, code: DlqErrorCode::NonFiniteFloat },
         ]
     );
+
+    // P1 #5: Verify versioned state_schema_signature on both PkDeduplicateUpsert and ScdType2.
+    let scd = ScdType2Cartridge::new(ScdType2Config {
+        key_columns: vec!["id".into()],
+        tracked_columns: vec!["payload".into()],
+        valid_from_column: "vf".into(),
+        valid_to_column: "vt".into(),
+        is_current_column: "cur".into(),
+    }).unwrap();
+    assert!(scd.state_schema_signature().is_some(), "ScdType2 must expose versioned state_schema_signature");
+    assert!(op.state_schema_signature().is_some(), "PkDeduplicateUpsert must expose versioned state_schema_signature");
+}
+
+#[test]
+fn v2_asof_monotonic_append_respects_max_history_bit_exact_64_vs_16384() {
+    let cfg = CausalAsOfJoinConfig {
+        key_columns: vec!["sym".into()],
+        timestamp_column: "ts".into(),
+        right_value_columns: vec!["bid".into()],
+        output_prefix: "q_".into(),
+        matched_ts_column: Some("q_ts".into()),
+        max_lookback: None,
+        max_history_per_key: 50,
+        right_table_id: None,
+        side_column: Some("side".into()),
+        right_side_value: Some("R".into()),
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("sym", DataType::Utf8View, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("side", DataType::Utf8View, false),
+        Field::new("bid", DataType::Float64, true),
+    ]));
+    // 100 strictly monotonic right rows exceeding max_history_per_key=50, followed by 5 left probes
+    let mut syms = Vec::with_capacity(105);
+    let mut tss = Vec::with_capacity(105);
+    let mut sides = Vec::with_capacity(105);
+    let mut bids = Vec::with_capacity(105);
+    for i in 1..=100i64 {
+        syms.push("AAPL");
+        tss.push(i * 10);
+        sides.push("R");
+        bids.push(Some(100.0 + i as f64));
+    }
+    for i in [100i64, 510, 750, 1000, 1200] {
+        syms.push("AAPL");
+        tss.push(i);
+        sides.push("L");
+        bids.push(None);
+    }
+    let rb = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(StringViewArray::from(syms)),
+            Arc::new(Int64Array::from(tss)),
+            Arc::new(StringViewArray::from(sides)),
+            Arc::new(Float64Array::from(bids)),
+        ],
+    ).unwrap();
+
+    let run = |chunk_rows: usize| {
+        let mut op = CausalAsOfJoinCartridge::new(cfg.clone()).unwrap();
+        let mut map = deltaring_state::StaggeredStateShardMap::new();
+        let state = map.shard_mut(0);
+        let env = FrameEnvelope::new_data(901, 1, 0, 1, 2000, 1, rb.num_rows() as u32);
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 2000, filtered_rows: 0, synthesized_rows: 0 };
+        let mut outs = Vec::new();
+        for f in slice_into_deltaring_frames(env, &rb, None, chunk_rows).unwrap() {
+            outs.push(op.process(&mut ctx, f, state).unwrap().payload);
+        }
+        (map.freeze_group(0, 1).to_parquet_bytes().unwrap(), outs)
+    };
+    let (snap_64, _) = run(64);
+    let (snap_16k, _) = run(16_384);
+    assert_eq!(
+        snap_64, snap_16k,
+        "AsOfJoin monotonic append with max_history_per_key=50 MUST produce bit-identical VNodeState snapshots for batch=64 vs 16,384"
+    );
 }

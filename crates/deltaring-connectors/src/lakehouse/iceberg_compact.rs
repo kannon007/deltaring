@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::hash_map::RandomState;
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -20,6 +23,7 @@ use crate::lakehouse::iceberg_compact_exec::{
 };
 use crate::lakehouse::iceberg_compact_gc::expire_snapshots_and_gc_orphans;
 pub use crate::lakehouse::iceberg_compact_gc::{count_live_small_files, sort_batch_with_row_converter};
+use crate::lakehouse::iceberg_stats_fast::fast_content_hash64;
 use crate::lakehouse::iceberg_model::{IcebergPartitionSpec, IcebergTableState};
 use crate::lakehouse::iceberg_parquet_scan::iceberg_schema_to_arrow;
 use crate::lakehouse::iceberg_partition::{
@@ -67,6 +71,27 @@ pub(crate) struct LiveDataFile {
 pub(crate) struct LiveDeleteFile {
     pub rel_path: String, pub entry: ManifestEntryRecord, pub spec_id: i32, pub pvals: Vec<PartitionValue>,
     pub del_seq: i64, pub equality_ids: Vec<i32>,
+}
+
+static COMPACT_ATTEMPT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_compact_attempt_tag(committed_at_ms: Option<i64>, cur_v: u64, attempt: usize) -> u64 {
+    let seq = COMPACT_ATTEMPT_SEQ.fetch_add(1, Ordering::Relaxed);
+    if committed_at_ms.is_none() {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(seq);
+        h.write_u64(cur_v);
+        h.write_usize(attempt);
+        h.write_u32(std::process::id());
+        h.write_u128(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos());
+        return h.finish();
+    }
+    let mut buf = [0u8; 32];
+    buf[..8].copy_from_slice(&seq.to_le_bytes());
+    buf[8..16].copy_from_slice(&(committed_at_ms.unwrap_or(0) as u64).to_le_bytes());
+    buf[16..24].copy_from_slice(&cur_v.to_le_bytes());
+    buf[24..32].copy_from_slice(&(attempt as u64).to_le_bytes());
+    fast_content_hash64(&buf)
 }
 
 fn now_epoch_ms(override_ms: Option<i64>) -> i64 {
@@ -211,10 +236,11 @@ pub fn compact_iceberg_table(
         let new_seq = meta.last_sequence_number + 1;
         let trimmed_loc = meta.location.trim_end_matches('/');
         let mem_budget = if cfg.max_memory_bytes == 0 { 256 * 1024 * 1024 } else { cfg.max_memory_bytes };
+        let attempt_tag = next_compact_attempt_tag(cfg.committed_at_ms, cur_v, attempt);
 
         let mut new_data_entries: Vec<(i32, ManifestEntryRecord, Vec<PartitionValue>)> = Vec::new();
         let mut uploaded_rels: Vec<String> = Vec::new();
-        let (mut output_rows, mut bytes_after, mut hash_mix, mut out_idx) = (0u64, 0u64, next_v ^ (attempt as u64), 0u32);
+        let (mut output_rows, mut bytes_after, mut hash_mix, mut out_idx) = (0u64, 0u64, next_v ^ (attempt as u64) ^ attempt_tag, 0u32);
 
         let build_res = (|| -> Result<_, LakehouseError> {
             for (part_idx, (data_spec_id, pvals, cands)) in planned_parts.iter().enumerate() {
@@ -235,7 +261,7 @@ pub fn compact_iceberg_table(
                         cands, part_del_maps: &part_del_maps, target_schema: &target_schema,
                         field_ids: &field_ids, sort_by: &cfg.sort_by,
                         target_file_size_bytes: cfg.target_file_size_bytes,
-                        mem_budget, del_mem_bytes, next_v, part_idx,
+                        mem_budget, del_mem_bytes, next_v, part_idx, attempt_tag,
                     },
                     &mut out_idx,
                     &mut uploaded_rels,

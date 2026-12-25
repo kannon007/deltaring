@@ -33,8 +33,8 @@ use std::time::Duration;
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, RecordBatch, StringViewArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampSecondArray, UInt32Array, UInt64Array,
+    Int8Array, RecordBatch, StringArray, StringViewArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampSecondArray, UInt32Array, UInt64Array,
 };
 use arrow_buffer::{BooleanBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -240,9 +240,16 @@ impl TransactionalTableSink for DedupKVTableSink {
             _ => return Ok(0),
         };
         let ids = rb.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-        let vals = rb.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
-        for r in 0..rb.num_rows() {
-            self.staged.push((ids.value(r), vals.value(r).to_string()));
+        if self.prefer_std_wire {
+            let vals = rb.column(1).as_any().downcast_ref::<StringArray>().unwrap();
+            for r in 0..rb.num_rows() {
+                self.staged.push((ids.value(r), vals.value(r).to_string()));
+            }
+        } else {
+            let vals = rb.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+            for r in 0..rb.num_rows() {
+                self.staged.push((ids.value(r), vals.value(r).to_string()));
+            }
         }
         Ok(rb.num_rows() as u64)
     }

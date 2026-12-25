@@ -295,7 +295,7 @@ impl OperatorCartridge for CausalAsOfJoinCartridge {
                 let w = i64::from(batch.z_weight(r));
                 let sym_eid_opt = if w > 0 { Some(state.index.resolve_bytes(&self.sym_key_buf)) } else { state.index.lookup_bytes(&self.sym_key_buf) };
                 if let Some(sym_eid) = sym_eid_opt {
-                    if !try_buffer_monotonic_append(&mut pending_tails, &dir_col, &blk_col, sym_eid, ts, w, &self.vals_bytes_buf) {
+                    if !try_buffer_monotonic_append(&mut pending_tails, &dir_col, &blk_col, sym_eid, ts, w, &self.vals_bytes_buf, max_hist) {
                         if let Some(pend) = pending_tails.remove(&sym_eid) {
                             let prune_opt = track_prune.then(|| &mut self.prune_cache.get_mut(&cache_key).expect("prune").min_ts_set);
                             flush_pending_tail(state, &mut dir_col, &mut blk_col, sym_eid, &pend.recs, stride, max_hist, &mut self.blk_buf, &mut self.dir_buf, prune_opt);

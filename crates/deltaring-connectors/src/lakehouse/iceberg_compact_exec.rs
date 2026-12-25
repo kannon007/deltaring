@@ -301,8 +301,10 @@ fn drive_partition_waves(
                 h.join().unwrap_or_else(|_| Err(LakehouseError::Transport("compaction read worker panicked".into())))
             }).collect()
         });
-        for slot in wave_results {
-            for batch in slot? { emit(batch)?; }
+        let mut slots = Vec::with_capacity(wave_results.len());
+        for slot in wave_results { slots.push(slot?); }
+        for batches in slots {
+            for batch in batches { emit(batch)?; }
         }
         pos += wave_len;
     }
@@ -314,7 +316,7 @@ pub(crate) struct PartitionCompactCtx<'a> {
     pub pvals: &'a [PartitionValue], pub pdir: &'a str, pub cands: &'a [LiveDataFile],
     pub part_del_maps: &'a [EqDeleteFilter], pub target_schema: &'a SchemaRef,
     pub field_ids: &'a [i32], pub sort_by: &'a [String], pub target_file_size_bytes: u64,
-    pub mem_budget: u64, pub del_mem_bytes: u64, pub next_v: u64, pub part_idx: usize,
+    pub mem_budget: u64, pub del_mem_bytes: u64, pub next_v: u64, pub part_idx: usize, pub attempt_tag: u64,
 }
 
 /// Compacts all candidate data files for one partition using bounded parallel input waves
@@ -325,18 +327,22 @@ pub(crate) fn compact_partition_files(
     new_data_entries: &mut Vec<(i32, ManifestEntryRecord, Vec<PartitionValue>)>,
 ) -> Result<(u64, u64, u64), LakehouseError> {
     let rem_mem = ctx.mem_budget.saturating_sub(ctx.del_mem_bytes).max(64 * 1024);
-    let wave_byte_cap = (rem_mem / 4).max(64 * 1024);
+    let wave_byte_cap = (rem_mem / 16).max(64 * 1024);
     let (mut output_rows, mut bytes_after, mut hash_mix) = (0u64, 0u64, 0u64);
 
     if ctx.sort_by.is_empty() {
         let data_prefix = if ctx.pdir.is_empty() { "data".to_string() } else { format!("data/{}", ctx.pdir) };
-        let eff_target = if ctx.target_file_size_bytes == 0 { 0 } else { ctx.target_file_size_bytes.min(rem_mem).max(64 * 1024) };
+        let eff_target = if ctx.target_file_size_bytes == 0 {
+            rem_mem / 2
+        } else {
+            ctx.target_file_size_bytes.min(rem_mem / 2)
+        }.max(64 * 1024);
         let wcfg = IcebergStreamWriterConfig {
             row_group_rows: 65_536, target_file_bytes: eff_target, float_encoding: ParquetFloatEncoding::ByteStreamSplit,
         };
         let mut writer = IcebergStreamWriter::new(
             Arc::clone(ctx.backend), Arc::clone(ctx.target_schema), data_prefix,
-            format!("compact_v{}_p{:04}", ctx.next_v, ctx.part_idx), wcfg,
+            format!("compact_v{}_{:016x}_p{:04}", ctx.next_v, ctx.attempt_tag, ctx.part_idx), wcfg,
         )?;
         let run_res = (|| -> Result<_, LakehouseError> {
             drive_partition_waves(ctx.backend.as_ref(), ctx.cands, ctx.target_schema, ctx.part_del_maps, wave_byte_cap, |b| writer.push_batch(&b))?;
@@ -369,7 +375,7 @@ pub(crate) fn compact_partition_files(
     let mut flush_now = |buf: &mut Vec<RecordBatch>| -> Result<(), LakehouseError> {
         let (ent, rel, nbytes, nrows, ch) = flush_compacted_chunk(
             ctx.backend.as_ref(), ctx.trimmed_loc, ctx.pdir, ctx.target_schema,
-            ctx.field_ids, ctx.sort_by, buf, ctx.next_v, *out_idx,
+            ctx.field_ids, ctx.sort_by, buf, ctx.next_v, ctx.attempt_tag, *out_idx,
         )?;
         *out_idx += 1; output_rows += nrows; bytes_after += nbytes;
         hash_mix ^= ch.rotate_left(*out_idx % 31);

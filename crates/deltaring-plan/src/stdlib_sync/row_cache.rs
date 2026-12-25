@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
-    UInt32Array, UInt64Array,
+    Array, ArrayRef, Int32Array, Int64Array, LargeStringArray, RecordBatch, RecordBatchOptions,
+    StringArray, StringViewArray, UInt32Array, UInt64Array,
 };
 use arrow_row::{RowConverter, Rows, SortField};
 use arrow_schema::{DataType, SchemaRef};
@@ -91,6 +91,8 @@ pub(crate) enum PkKeySource<'a> {
     Int32(&'a Int32Array),
     Int64(&'a Int64Array),
     UInt64(&'a UInt64Array),
+    Utf8(&'a StringArray),
+    LargeUtf8(&'a LargeStringArray),
     Utf8View(&'a StringViewArray),
     Rows { rows: Rows, null_masks: Vec<LogicalNullMask<'a>> },
 }
@@ -119,6 +121,16 @@ impl<'a> PkKeySource<'a> {
                         return Ok(Self::UInt64(a));
                     }
                 }
+                DataType::Utf8 => {
+                    if let Some(a) = col.as_any().downcast_ref::<StringArray>() {
+                        return Ok(Self::Utf8(a));
+                    }
+                }
+                DataType::LargeUtf8 => {
+                    if let Some(a) = col.as_any().downcast_ref::<LargeStringArray>() {
+                        return Ok(Self::LargeUtf8(a));
+                    }
+                }
                 DataType::Utf8View => {
                     if let Some(a) = col.as_any().downcast_ref::<StringViewArray>() {
                         return Ok(Self::Utf8View(a));
@@ -138,6 +150,8 @@ impl<'a> PkKeySource<'a> {
             Self::Int32(a) => a.null_count() > 0 && a.is_null(r),
             Self::Int64(a) => a.null_count() > 0 && a.is_null(r),
             Self::UInt64(a) => a.null_count() > 0 && a.is_null(r),
+            Self::Utf8(a) => a.null_count() > 0 && a.is_null(r),
+            Self::LargeUtf8(a) => a.null_count() > 0 && a.is_null(r),
             Self::Utf8View(a) => a.null_count() > 0 && a.is_null(r),
             Self::Rows { null_masks, .. } => has_null_in_cols(null_masks, r),
         }
@@ -169,6 +183,20 @@ impl<'a> PkKeySource<'a> {
                 stack[1] = 0x13;
                 stack[2..10].copy_from_slice(&a.value(r).to_le_bytes());
                 &stack[..10]
+            }
+            Self::Utf8(a) => {
+                heap.clear();
+                heap.push(tag);
+                heap.push(0x14);
+                heap.extend_from_slice(a.value(r).as_bytes());
+                heap.as_slice()
+            }
+            Self::LargeUtf8(a) => {
+                heap.clear();
+                heap.push(tag);
+                heap.push(0x14);
+                heap.extend_from_slice(a.value(r).as_bytes());
+                heap.as_slice()
             }
             Self::Utf8View(a) => {
                 heap.clear();

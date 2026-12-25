@@ -85,9 +85,15 @@ impl CachedRow {
         usize::from(self.ncols)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn payload_bytes(&self) -> usize {
         self.buf.len().saturating_sub(header_bytes(usize::from(self.ncols)))
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.buf.len()
     }
 
     #[inline]

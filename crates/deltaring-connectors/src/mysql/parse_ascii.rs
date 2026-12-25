@@ -280,9 +280,14 @@ pub(crate) fn parse_mysql_decimal128_bytes(raw: &[u8], precision: u8, scale: i8)
     if !(1..=38).contains(&precision) || scale < 0 || (scale as u8) > precision { return None; }
     let trimmed = trim_ascii_bytes(raw);
     if has_non_ascii_edge(trimmed) {
-        let s = std::str::from_utf8(trimmed).ok()?;
-        return parse_mysql_decimal128_bytes(s.trim().as_bytes(), precision, scale);
+        return std::str::from_utf8(trimmed)
+            .ok()
+            .and_then(|s| parse_decimal128_trimmed(s.trim().as_bytes(), precision, scale));
     }
+    parse_decimal128_trimmed(trimmed, precision, scale)
+}
+
+fn parse_decimal128_trimmed(trimmed: &[u8], precision: u8, scale: i8) -> Option<i128> {
     let (&first, rest) = trimmed.split_first()?;
     let (neg, body) = match first {
         b'-' => (true, rest),
@@ -319,6 +324,14 @@ pub(crate) fn parse_mysql_decimal128_bytes(raw: &[u8], precision: u8, scale: i8)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decimal128_non_ascii_dirty_cells_return_none_without_recursion() {
+        assert_eq!(parse_mysql_decimal128_bytes("€12.34".as_bytes(), 10, 2), None);
+        assert_eq!(parse_mysql_decimal128_bytes("12.34元".as_bytes(), 10, 2), None);
+        assert_eq!(parse_mysql_decimal128_bytes("中文".as_bytes(), 10, 2), None);
+        assert_eq!(parse_mysql_decimal128_bytes("\u{00A0}12.34\u{00A0}".as_bytes(), 10, 2), Some(1234));
+    }
 
     fn ref_parse_date(s: &str) -> Option<i32> {
         let mut p = s.trim().split('-');

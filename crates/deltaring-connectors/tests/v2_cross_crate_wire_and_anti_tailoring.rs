@@ -19,21 +19,27 @@ use arrow_array::{
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::runner::{
-    align_batch_to_sink_spec_with_meta, align_sink_table_schema, run_table_snapshot_sync_with_options,
-    MemorySyncCheckpointStore, SnapshotRunOptions, SyncRunnerConfig,
+    align_batch_to_sink_spec_with_meta, align_sink_table_schema, commit_changelog_epoch,
+    run_table_snapshot_sync_with_options, MemorySyncCheckpointStore, SnapshotRunOptions,
+    SyncRunnerConfig,
 };
 use deltaring_connector::{
     lower_epoch_batches_with_kinds, ChangelogBatch, CommitGuarantee, ConnectorError,
     FingerprintMode, NamespaceFilter, PreparedToken, ReadMode, RowKind, SinkCapabilities,
     SinkReceipt, SinkSchemaAdmin, SinkWriteOp, SourceCapabilities, SourceMetadata, SplitCursor,
-    SplitDesc, SplitEnumerator, SplitReader, TableId, TableSchemaPlan, TableSpec,
-    TransactionalTableSink, VNodeFingerprintTracker, WriteMode,
+    SplitDesc, SplitEnumerator, SplitReader, SyncPhase, TableId, TableSchemaPlan, TableSpec,
+    TableSyncProgress, TransactionalTableSink, VNodeFingerprintTracker, WriteMode,
 };
 use deltaring_connectors::clickhouse::stream_ingest::batch_needs_clickhouse_view_cast;
 use deltaring_connectors::clickhouse::{
     ClickHouseClientConfig, ClickHouseEngine, ClickHouseHttpClient, ClickHouseSink,
 };
+use deltaring_connectors::lakehouse::{
+    compact_iceberg_table, IcebergCompactionConfig, LocalFsBackend, SyncIcebergV2Committer,
+    SyncIcebergV2Source, SyncObjectBackend,
+};
 use deltaring_core::{DeltaBatch, FrameEnvelope};
+use deltaring_state::ScopedTempDir;
 
 struct StandardWireMockSink {
     tid: TableId,
@@ -359,4 +365,157 @@ fn lowering_compact_standard_utf8_and_binary_single_pks_match_view_fast_path() {
     let ups_bin = out_bin.upsert_batch.as_ref().unwrap();
     assert_eq!(ups_bin.column(0).as_any().downcast_ref::<BinaryArray>().unwrap().value(0), b"k1");
     assert_eq!(ups_bin.column(0).as_any().downcast_ref::<BinaryArray>().unwrap().value(1), b"k2");
+}
+
+#[test]
+fn partial_column_upsert_on_standard_arrow_wire_sink_succeeds() {
+    struct PartialStdSink {
+        tid: TableId,
+        spec: TableSpec,
+        seen: Vec<RecordBatch>,
+    }
+    impl SinkSchemaAdmin for PartialStdSink {
+        fn capabilities(&self) -> SinkCapabilities {
+            SinkCapabilities {
+                commit_guarantee: CommitGuarantee::TwoPhase,
+                accepts_ordered_op_stream: false,
+                supports_upsert: true,
+                supports_delete_by_key: true,
+                supports_exact_keyless_delete: false,
+                supports_partial_column_update: true,
+                supports_partition_overwrite: false,
+                supports_online_ddl: true,
+                case_sensitive_identifiers: true,
+            }
+        }
+        fn inspect_table(&mut self, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
+            Ok(Some(self.spec.clone()))
+        }
+        fn apply_plan(&mut self, _: &TableId, _: &TableSchemaPlan) -> Result<(), ConnectorError> { Ok(()) }
+    }
+    impl TransactionalTableSink for PartialStdSink {
+        fn table_id(&self) -> &TableId { &self.tid }
+        fn capabilities(&self) -> SinkCapabilities { SinkSchemaAdmin::capabilities(self) }
+        fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> { Ok(()) }
+        fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
+            if let SinkWriteOp::Upsert { batch, .. } = op {
+                self.seen.push(batch.clone());
+                return Ok(batch.num_rows() as u64);
+            }
+            Ok(0)
+        }
+        fn prepare_epoch(&mut self, _: &str, ep: u64) -> Result<PreparedToken, ConnectorError> {
+            Ok(PreparedToken(ep.to_le_bytes().to_vec()))
+        }
+        fn commit_epoch(&mut self, t: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
+            Ok(SinkReceipt {
+                sink_kind: "partial_std",
+                epoch_or_version: u64::from_le_bytes(t.0[..8].try_into().unwrap()),
+                physical_rows_written: self.seen.iter().map(|b| b.num_rows() as u64).sum(),
+                skipped_duplicate: false,
+            })
+        }
+        fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> { Ok(()) }
+        fn prefers_standard_arrow_wire(&self) -> bool { true }
+    }
+
+    let tid = TableId::new("public", "partial_std_tbl");
+    let std_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+        Field::new("raw", DataType::Binary, true),
+    ]));
+    let sink_spec = TableSpec::new(tid.clone(), Arc::clone(&std_schema), vec!["id".into()]);
+    let mut sink = PartialStdSink { tid, spec: sink_spec.clone(), seen: Vec::new() };
+    let rb = RecordBatch::try_new(
+        std_schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(StringArray::from(vec![Some("alice"), Some("bob")])),
+            Arc::new(BinaryArray::from_opt_vec(vec![None, None])),
+        ],
+    ).unwrap();
+    let env = FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, 2);
+    let qb = DeltaBatch::try_new_preserving_schema(env, rb, None, None).unwrap();
+    let cb = ChangelogBatch {
+        batch: qb,
+        row_kinds: None,
+        changed_cols_mask: Some(vec![true, true, false]),
+    };
+    let mut ckpt_store = MemorySyncCheckpointStore::default();
+    let mut ckpt = Default::default();
+    let prog = TableSyncProgress {
+        phase: SyncPhase::LiveStreaming,
+        split_cursor: None,
+        inflight_splits: Vec::new(),
+        high_fence: None,
+        committed_cursor: None,
+    };
+    let cfg = SyncRunnerConfig { write_mode: WriteMode::Upsert, ..Default::default() };
+    let (_, dlqs) = commit_changelog_epoch(
+        &[cb], &sink_spec, &mut sink, &mut ckpt, &mut ckpt_store, WriteMode::Upsert, prog, &cfg,
+    ).expect("partial-column upsert on standard Arrow sink must succeed");
+    assert!(dlqs.is_empty());
+    assert_eq!(sink.seen.len(), 1);
+    assert_eq!(sink.seen[0].schema().field(1).data_type(), &DataType::Utf8);
+    assert_eq!(sink.seen[0].schema().field(2).data_type(), &DataType::Binary);
+}
+
+#[test]
+fn concurrent_iceberg_compaction_cas_conflict_never_deletes_winner_files() {
+    let dir = ScopedTempDir::new("iceberg_concurrent_compact_p0");
+    let backend: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(dir.path()).unwrap());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Utf8View, false),
+    ]));
+    let mut committer = SyncIcebergV2Committer::open_or_create(Arc::clone(&backend), "orders", Vec::new()).unwrap();
+    for ep in 1..=4u64 {
+        let base = (ep as i64 - 1) * 10;
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from((base..base + 10).collect::<Vec<_>>())),
+                Arc::new(StringViewArray::from((base..base + 10).map(|i| format!("v_{i}")).collect::<Vec<_>>())),
+            ],
+        ).unwrap();
+        committer.commit_append_batches(ep, 1_700_000_000_000 + (ep as i64) * 1000, &[rb]).unwrap();
+    }
+
+    // Two concurrent compactors starting at the exact same cur_v with max_cas_retries=0:
+    // Winner commits v5; loser hits OptimisticLockConflict and rolls back its own uploaded files ONLY.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let b = Arc::clone(&backend);
+        let bar = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            let cfg = IcebergCompactionConfig {
+                min_input_files: 2,
+                max_cas_retries: 0,
+                committed_at_ms: Some(1_700_000_010_000),
+                ..Default::default()
+            };
+            bar.wait();
+            compact_iceberg_table(&b, "orders", &cfg)
+        }));
+    }
+    let r1 = handles.remove(0).join().unwrap();
+    let r2 = handles.remove(0).join().unwrap();
+    let oks = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+    assert!(oks >= 1, "at least one concurrent compactor must succeed: r1={r1:?}, r2={r2:?}");
+
+    // Every committed file referenced by the winning snapshot MUST still exist and scan cleanly!
+    let tid = TableId::new("iceberg", "orders");
+    let mut src = SyncIcebergV2Source::open(Arc::clone(&backend), tid.clone()).expect("open after concurrent CAS conflict");
+    let spec = src.table_spec(&tid).expect("table_spec after concurrent CAS conflict");
+    let mut cur = None;
+    let mut total_rows = 0usize;
+    while let Some((split, next_cur)) = src.next_split(&spec, cur.as_ref(), 10_000).expect("next_split") {
+        for b in src.read_split(&spec, &split).expect("read_split") {
+            total_rows += b.expect("winner files must NOT be deleted by loser rollback").num_rows();
+        }
+        cur = Some(next_cur);
+    }
+    assert_eq!(total_rows, 40, "all 40 rows must remain intact after concurrent CAS conflict");
 }

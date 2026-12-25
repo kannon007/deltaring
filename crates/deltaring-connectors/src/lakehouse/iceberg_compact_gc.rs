@@ -72,6 +72,7 @@ pub fn count_live_small_files(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_compacted_chunk(
     backend: &dyn SyncObjectBackend,
     trimmed_loc: &str,
@@ -81,6 +82,7 @@ pub(crate) fn flush_compacted_chunk(
     sort_by: &[String],
     buffered: &mut Vec<RecordBatch>,
     next_v: u64,
+    attempt_tag: u64,
     out_idx: u32,
 ) -> Result<(ManifestEntryRecord, String, u64, u64, u64), LakehouseError> {
     let merged = concat_batches(target_schema, buffered.as_slice())?;
@@ -94,9 +96,9 @@ pub(crate) fn flush_compacted_chunk(
     let ch = fast_content_hash64(&pbytes);
     let stats = extract_iceberg_file_stats(&slice, field_ids, &pmeta)?;
     let rel = if pdir.is_empty() {
-        format!("data/compact_v{next_v}_{out_idx:04}_{ch:016x}.parquet")
+        format!("data/compact_v{next_v}_{attempt_tag:016x}_{out_idx:04}_{ch:016x}.parquet")
     } else {
-        format!("data/{pdir}/compact_v{next_v}_{out_idx:04}_{ch:016x}.parquet")
+        format!("data/{pdir}/compact_v{next_v}_{attempt_tag:016x}_{out_idx:04}_{ch:016x}.parquet")
     };
     backend.put(&rel, &pbytes)?;
     let nbytes = pbytes.len() as u64;

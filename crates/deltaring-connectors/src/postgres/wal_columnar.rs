@@ -16,7 +16,6 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use deltaring_connector::ConnectorError;
 use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
 use crate::pg_wal::cdc_stream_dml::PgTrackedTable;
@@ -379,13 +378,4 @@ pub(crate) fn encode_pk_from_cells_into<'a>(
 ) -> bool {
     let Some((ref idxs, ref codec)) = entry.pk_row_conv else { return false; };
     codec.encode_cells_into(idxs, get_cell, scratch)
-}
-
-#[allow(dead_code)]
-pub(crate) fn encode_pk_from_cells<'a>(
-    entry: &PgTrackedTable,
-    get_cell: impl FnMut(usize) -> Option<WalCell<'a>>,
-) -> Result<Option<Vec<u8>>, ConnectorError> {
-    let mut out = Vec::new();
-    Ok(encode_pk_from_cells_into(entry, get_cell, &mut out).then_some(out))
 }

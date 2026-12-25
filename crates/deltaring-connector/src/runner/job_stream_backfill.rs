@@ -212,8 +212,25 @@ fn run_dynamic_work_stealing(
             let (rx, tx, shared_ref, stop_ref, lim) =
                 (Arc::clone(&job_rx), done_tx.clone(), &shared, &stop_arc, Arc::clone(limiter));
             handles.push(scope.spawn(move || {
+                struct PanicGuard<'a> {
+                    tbl_key: Option<String>,
+                    tx: &'a mpsc::Sender<BackfillDone>,
+                    stop: &'a std::sync::atomic::AtomicBool,
+                }
+                impl Drop for PanicGuard<'_> {
+                    fn drop(&mut self) {
+                        if let Some(tbl_key) = self.tbl_key.take() {
+                            self.stop.store(true, std::sync::atomic::Ordering::Release);
+                            let _ = self.tx.send(BackfillDone {
+                                tbl_key,
+                                res: Err(ConnectorError::Protocol("backfill worker thread panicked".into())),
+                            });
+                        }
+                    }
+                }
                 loop {
                     let Ok(mut job) = rx.lock().unwrap_or_else(|e| e.into_inner()).recv() else { break };
+                    let mut guard = PanicGuard { tbl_key: Some(job.res.tbl_key.clone()), tx: &tx, stop: stop_ref };
                     let mut scoped = TableScopedMutexCheckpointStore::new(shared_ref, job.res.target_tbl);
                     let run_res = run_table_snapshot_sync_with_options(
                         &mut *job.tbl_src, &job.res.tspec.id, &mut *job.res.sink, &mut scoped,
@@ -223,6 +240,7 @@ fn run_dynamic_work_stealing(
                             stop_ref, job.res.parallel_workers, &lim,
                         ),
                     );
+                    guard.tbl_key = None;
                     if tx.send(BackfillDone { tbl_key: job.res.tbl_key, res: run_res }).is_err() {
                         break;
                     }

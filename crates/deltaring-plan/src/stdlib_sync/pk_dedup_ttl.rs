@@ -254,7 +254,7 @@ pub(crate) fn pk_dedup_state_signature(cfg: &PkDeduplicateUpsertConfig) -> Opera
         state_cols.push("__pk_dedup_last_ts:I64".to_string());
     }
     let structural = format!(
-        "pk_dedup|{:?}|{:?}|{}",
+        "pk_dedup_v2|{:?}|{:?}|{}",
         cfg.value_columns, cfg.order_by_column, cfg.order_desc
     );
     OperatorStateSchema {

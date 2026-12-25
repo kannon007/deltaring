@@ -16,8 +16,7 @@ use arrow_schema::{Field, Schema};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take;
 use deltaring_core::{
-    frame_flags, normalize_schema_to_views, split_valid_and_dlq_with_weights, DeltaBatch,
-    DlqErrorCode,
+    frame_flags, split_valid_and_dlq_with_weights, DeltaBatch, DlqErrorCode,
 };
 
 use crate::lowering::LoweringLedger;
@@ -79,8 +78,8 @@ pub(crate) fn fold_partial_mask_epoch(
 ) -> Result<FoldedPartialEpoch, ConnectorError> {
     let mut epoch_ledger = SyncIronLedger::default();
     let ncols = sink_spec.schema.fields().len();
-    let view_sink_schema = normalize_schema_to_views(&sink_spec.schema);
-    let carrier_fields: Vec<Field> = view_sink_schema
+    let carrier_fields: Vec<Field> = sink_spec
+        .schema
         .fields()
         .iter()
         .map(|f| Field::new(f.name(), f.data_type().clone(), true).with_metadata(f.metadata().clone()))

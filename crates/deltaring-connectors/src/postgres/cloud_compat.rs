@@ -24,6 +24,10 @@ pub struct PgServerCapabilities {
     pub supports_attgenerated: bool,
     pub supports_indnkeyatts: bool,
     pub supports_relispartition: bool,
+    pub supports_pgoutput_v2: bool,
+    pub supports_pgoutput_binary: bool,
+    pub supports_pgoutput_messages: bool,
+    pub supports_pubviaroot: bool,
 }
 
 impl Default for PgServerCapabilities {
@@ -35,6 +39,10 @@ impl Default for PgServerCapabilities {
             supports_attgenerated: true,
             supports_indnkeyatts: true,
             supports_relispartition: true,
+            supports_pgoutput_v2: true,
+            supports_pgoutput_binary: true,
+            supports_pgoutput_messages: true,
+            supports_pubviaroot: true,
         }
     }
 }
@@ -62,6 +70,10 @@ impl PgServerCapabilities {
             supports_attgenerated: not_og && version_num >= 120_000,
             supports_indnkeyatts: not_og && version_num >= 110_000,
             supports_relispartition: not_og && version_num >= 100_000,
+            supports_pgoutput_v2: not_og && version_num >= 140_000,
+            supports_pgoutput_binary: not_og && version_num >= 140_000,
+            supports_pgoutput_messages: not_og && version_num >= 140_000,
+            supports_pubviaroot: not_og && version_num >= 130_000,
         }
     }
 
@@ -80,6 +92,13 @@ impl PgServerCapabilities {
     #[inline]
     pub fn is_opengauss(&self) -> bool {
         self.flavor == PgFlavorSpec::Opengauss
+    }
+
+    /// Returns `true` when the server supports `pgoutput` logical replication CDC
+    /// (PostgreSQL 10+ or `openGauss`/`GaussDB` derivatives).
+    #[inline]
+    pub fn supports_pgoutput_cdc(&self) -> bool {
+        self.is_opengauss() || self.server_version_num >= 100_000
     }
 }
 
@@ -254,5 +273,53 @@ pub(crate) fn query_rows_soft(
             }
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_matrix_covers_pg96_through_pg17_and_opengauss() {
+        // Default baseline is PG 16 modern T1.
+        let def = PgServerCapabilities::default();
+        assert_eq!(def.server_version_num, 160_000);
+        assert!(def.supports_pg12_catalog() && def.supports_pgoutput_cdc());
+        assert!(def.supports_pgoutput_v2 && def.supports_pgoutput_binary && def.supports_pgoutput_messages && def.supports_pubviaroot);
+
+        // (banner, expected_num, cdc, relispart, indnkey, attgen, pubviaroot, v2/bin/msg, is_og)
+        let cases = [
+            ("9.6.24", 90_624, false, false, false, false, false, false, false),
+            ("10.23", 100_023, true, true, false, false, false, false, false),
+            ("11.22", 110_022, true, true, true, false, false, false, false),
+            ("12.22 (Debian 12.22-1)", 120_022, true, true, true, true, false, false, false),
+            ("13.18", 130_018, true, true, true, true, true, false, false),
+            ("14.15", 140_015, true, true, true, true, true, true, false),
+            ("16.4 (Ubuntu 16.4-1)", 160_004, true, true, true, true, true, true, false),
+            ("17.2", 170_002, true, true, true, true, true, true, false),
+            ("9.2.4 (openGauss 5.0.0 build a07d57c3)", 90_204, true, false, false, false, false, false, true),
+        ];
+
+        for (ver, exp_num, exp_cdc, exp_part, exp_key, exp_gen, exp_pvr, exp_v2, exp_og) in cases {
+            let c = PgServerCapabilities::detect(PgFlavorSpec::Auto, "127.0.0.1", Some(ver), None, None);
+            assert_eq!(c.server_version_num, exp_num, "version={ver}");
+            assert_eq!(c.is_opengauss(), exp_og, "is_opengauss version={ver}");
+            assert_eq!(c.supports_pgoutput_cdc(), exp_cdc, "cdc version={ver}");
+            assert_eq!(c.supports_relispartition, exp_part, "relispartition version={ver}");
+            assert_eq!(c.supports_indnkeyatts, exp_key, "indnkeyatts version={ver}");
+            assert_eq!(c.supports_attgenerated, exp_gen, "attgenerated version={ver}");
+            assert_eq!(c.supports_pubviaroot, exp_pvr, "pubviaroot version={ver}");
+            assert_eq!(c.supports_pgoutput_v2, exp_v2, "pgoutput_v2 version={ver}");
+            assert_eq!(c.supports_pgoutput_binary, exp_v2, "pgoutput_binary version={ver}");
+            assert_eq!(c.supports_pgoutput_messages, exp_v2, "pgoutput_messages version={ver}");
+        }
+
+        // GaussDB with spoofed PG 14 version_num still stays gated as openGauss.
+        let gauss = PgServerCapabilities::detect(
+            PgFlavorSpec::Auto, "10.0.0.5", Some("GaussDB Kernel 505.1"), Some(140_005), None,
+        );
+        assert!(gauss.is_opengauss() && gauss.supports_pgoutput_cdc());
+        assert!(!gauss.supports_pgoutput_v2 && !gauss.supports_pgoutput_binary && !gauss.supports_pgoutput_messages && !gauss.supports_pubviaroot);
     }
 }

@@ -90,32 +90,17 @@ impl PgTrackedTable {
     }
 
     pub(super) fn take_pending_schema_event(
-        &mut self,
-        xid: Option<u64>,
-        subxid: Option<u64>,
-        cursor: OpaqueCursor,
+        &mut self, xid: Option<u64>, subxid: Option<u64>, cursor: OpaqueCursor,
     ) -> Option<CdcEvent> {
         if let Some(tx) = xid {
             let spec = self.pending_schema_spec.as_ref()?;
-            if self.pending_schema_emitted.contains_key(&tx) {
-                return None;
-            }
+            if self.pending_schema_emitted.contains_key(&tx) { return None; }
             self.pending_schema_emitted.insert(tx, subxid);
-            Some(CdcEvent::SchemaChanged {
-                xid: Some(tx),
-                table: spec.id.clone(),
-                new_spec: spec.clone(),
-                cursor,
-            })
+            Some(CdcEvent::SchemaChanged { xid: Some(tx), table: spec.id.clone(), new_spec: spec.clone(), cursor })
         } else {
             let spec = self.pending_schema_spec.take()?;
             self.pending_schema_emitted.clear();
-            Some(CdcEvent::SchemaChanged {
-                xid: None,
-                table: spec.id.clone(),
-                new_spec: spec,
-                cursor,
-            })
+            Some(CdcEvent::SchemaChanged { xid: None, table: spec.id.clone(), new_spec: spec, cursor })
         }
     }
 }
@@ -179,17 +164,29 @@ impl PgMultiplexedCdcStream {
         Ok(())
     }
 
-    pub(super) fn start_replication_if_needed(&mut self) -> Result<(), ConnectorError> {
-        if self.started {
-            return Ok(());
+    pub(super) fn ensure_pgoutput_cdc_supported(&self) -> Result<(), ConnectorError> {
+        let caps = self.repl.as_ref().map_or_else(|| self.meta.capabilities(), PgReplicationClient::capabilities);
+        if !caps.supports_pgoutput_cdc() {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "PostgreSQL pgoutput CDC requires PostgreSQL >= 10 (detected '{}' / {})",
+                caps.server_version, caps.server_version_num
+            )));
         }
+        Ok(())
+    }
+
+    pub(super) fn start_replication_if_needed(&mut self) -> Result<(), ConnectorError> {
+        if self.started { return Ok(()); }
+        self.ensure_pgoutput_cdc_supported()?;
         let (slot, create_slot) = (self.slot_name.clone(), self.create_slot);
         let slot_lsn = self.with_meta_query_retry(|m| ensure_pg_slot(m, &slot, create_slot))?.unwrap_or(0);
         if self.start_lsn == 0 {
             self.start_lsn = slot_lsn;
             self.last_committed_end_lsn = self.last_committed_end_lsn.max(self.start_lsn);
         }
-        let binary_ok = !self.force_text_mode
+        let binary_supported = self.repl.as_ref()
+            .map_or_else(|| self.meta.capabilities().supports_pgoutput_binary, |r| r.capabilities().supports_pgoutput_binary);
+        let binary_ok = binary_supported && !self.force_text_mode
             && !self.tables.is_empty()
             && self.tables.values().all(|t| schema_supports_binary_wal(&t.spec.schema));
         if let Some(mut repl) = self.repl.take() {
@@ -208,23 +205,13 @@ impl PgMultiplexedCdcStream {
 
     /// Connects a fresh replication socket and enters `START_REPLICATION` at `start_lsn`,
     /// briefly retrying if PostgreSQL is still tearing down the previous walsender on the slot.
-    pub(super) fn reconnect_repl_and_start(
-        &mut self,
-        start_lsn: u64,
-        binary: bool,
-    ) -> Result<(), ConnectorError> {
+    pub(super) fn reconnect_repl_and_start(&mut self, start_lsn: u64, binary: bool) -> Result<(), ConnectorError> {
         let mut last_err: Option<ConnectorError> = None;
         for attempt in 0..6u32 {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(25));
-            }
+            if attempt > 0 { std::thread::sleep(Duration::from_millis(25)); }
             let mut client = PgReplicationClient::connect(&self.cfg).map_err(pg_err)?;
             match client.start_logical_replication_v2_with_binary(
-                &self.slot_name,
-                start_lsn,
-                &[self.publication.as_str()],
-                self.streaming_v2,
-                binary,
+                &self.slot_name, start_lsn, &[self.publication.as_str()], self.streaming_v2, binary,
             ) {
                 Ok(_v2_active) => {
                     self.binary_active = client.is_binary_active();
@@ -236,19 +223,12 @@ impl PgMultiplexedCdcStream {
                 Err(e) => {
                     let msg = e.to_string();
                     let _ = client.close();
-                    if msg.contains("is active for PID") || msg.contains("55006") {
-                        last_err = Some(pg_err(e));
-                        continue;
-                    }
+                    if msg.contains("is active for PID") || msg.contains("55006") { last_err = Some(pg_err(e)); continue; }
                     return Err(pg_err(e));
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            ConnectorError::Transport(
-                "PostgreSQL replication slot remained active during text-mode reconnect".into(),
-            )
-        }))
+        Err(last_err.unwrap_or_else(|| ConnectorError::Transport("PostgreSQL replication slot remained active during text-mode reconnect".into())))
     }
 
     /// Performs an in-stream sticky downgrade from `binary 'true'` to text mode (`binary = false`),

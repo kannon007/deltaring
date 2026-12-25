@@ -1,7 +1,7 @@
 //! Pure Safe Rust synchronous PostgreSQL v3 logical replication TCP client (zero `tokio`).
 //!
-//! Connects with `replication=database`, executes `IDENTIFY_SYSTEM` and
-//! `START_REPLICATION SLOT ... LOGICAL ... (proto_version '1', publication_names '...', messages 'true')`,
+//! Connects with `replication=database`, executes `IDENTIFY_SYSTEM` and capability-gated
+//! `START_REPLICATION SLOT ... LOGICAL ...` (PG 10–13 `pgoutput` v1 text; PG 14+ v2/binary/messages),
 //! yields raw CopyData (`'w'` / `'k'`) payloads directly for [`crate::pg_wal::PgWalDbLogBridge`] or
 //! [`crate::pg_wal::MultiTableWalMultiplexer`], and writes back 34-byte `'r'` `StandbyStatusUpdate` frames.
 
@@ -108,37 +108,36 @@ pub struct PgReplicationClient {
     closed: bool,
 }
 
-fn build_start_replication_cmds(slot_name: &str, start_lsn: u64, pubs: &str, streaming: bool, binary: bool) -> Vec<(String, bool)> {
-    let lsn = format_pg_lsn(start_lsn);
-    let mut cmds = Vec::with_capacity(if streaming { 3 } else { 2 });
-    if streaming {
-        if binary {
-            cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '2', publication_names '{pubs}', messages 'true', streaming 'on', binary 'true')"), true));
-        }
-        cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '2', publication_names '{pubs}', messages 'true', streaming 'on')"), true));
-    } else if binary {
-        cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '1', publication_names '{pubs}', messages 'true', binary 'true')"), false));
+fn build_start_replication_cmds(
+    slot_name: &str, start_lsn: u64, pubs: &str, streaming: bool, binary: bool, caps: &PgServerCapabilities,
+) -> Vec<(String, bool)> {
+    let base = format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {}", format_pg_lsn(start_lsn));
+    let (v2, bin, msg_ok) = (streaming && caps.supports_pgoutput_v2, binary && caps.supports_pgoutput_binary, caps.supports_pgoutput_messages);
+    let msg = if msg_ok { ", messages 'true'" } else { "" };
+    let mut cmds = Vec::with_capacity(4);
+    if v2 {
+        if bin { cmds.push((format!("{base} (proto_version '2', publication_names '{pubs}'{msg}, streaming 'on', binary 'true')"), true)); }
+        cmds.push((format!("{base} (proto_version '2', publication_names '{pubs}'{msg}, streaming 'on')"), true));
+    } else if bin {
+        cmds.push((format!("{base} (proto_version '1', publication_names '{pubs}'{msg}, binary 'true')"), false));
     }
-    cmds.push((format!("START_REPLICATION SLOT \"{slot_name}\" LOGICAL {lsn} (proto_version '1', publication_names '{pubs}', messages 'true')"), false));
+    if msg_ok { cmds.push((format!("{base} (proto_version '1', publication_names '{pubs}', messages 'true')"), false)); }
+    cmds.push((format!("{base} (proto_version '1', publication_names '{pubs}')"), false));
     cmds
 }
 
 fn is_replication_option_fallback_err(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("binary") || lower.contains("streaming") || lower.contains("proto_version")
+    lower.contains("binary") || lower.contains("streaming") || lower.contains("proto_version") || lower.contains("messages")
 }
 
 impl PgReplicationClient {
     /// Connects to PostgreSQL over TCP/TLS using `replication=database` startup parameters.
     pub fn connect(cfg: &PgReplicationClientConfig) -> Result<Self, PgWalError> {
-        let stream = ReplicStream::new(connect_pg_transport(cfg)?, cfg.io_timeout);
         let mut client = Self {
-            stream,
-            io_timeout: cfg.io_timeout,
-            capabilities: PgServerCapabilities::default(),
-            in_copy_both: false,
-            binary_active: false,
-            closed: false,
+            stream: ReplicStream::new(connect_pg_transport(cfg)?, cfg.io_timeout),
+            io_timeout: cfg.io_timeout, capabilities: PgServerCapabilities::default(),
+            in_copy_both: false, binary_active: false, closed: false,
         };
         client.send_startup(cfg)?;
         client.finish_startup(cfg)?;
@@ -151,29 +150,20 @@ impl PgReplicationClient {
     #[inline] pub fn is_binary_active(&self) -> bool { self.binary_active }
 
     fn poison_err(&mut self, msg: impl Into<String>) -> PgWalError {
-        self.closed = true;
-        self.in_copy_both = false;
-        self.binary_active = false;
+        self.closed = true; self.in_copy_both = false; self.binary_active = false;
         PgWalError::Protocol(msg.into())
     }
 
     fn send_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
         let packet = build_pg_startup_packet(
-            &[
-                ("user", cfg.user.as_str()),
-                ("database", cfg.database.as_str()),
-                ("replication", "database"),
-                ("client_encoding", "UTF8"),
-            ],
+            &[("user", cfg.user.as_str()), ("database", cfg.database.as_str()), ("replication", "database"), ("client_encoding", "UTF8")],
             cfg.startup_options.as_deref(),
         )?;
         self.write_all_flushed(&packet)
     }
 
     fn finish_startup(&mut self, cfg: &PgReplicationClientConfig) -> Result<(), PgWalError> {
-        let outcome = run_pg_startup_auth(&mut self.stream, cfg).inspect_err(|_| {
-            self.closed = true;
-        })?;
+        let outcome = run_pg_startup_auth(&mut self.stream, cfg).inspect_err(|_| { self.closed = true; })?;
         self.capabilities = outcome.capabilities;
         Ok(())
     }
@@ -215,13 +205,19 @@ impl PgReplicationClient {
         &mut self, slot_name: &str, start_lsn: u64, publication_names: &[&str], streaming: bool, binary: bool,
     ) -> Result<bool, PgWalError> {
         self.ensure_not_copy_both("start_logical_replication")?;
+        if !self.capabilities.supports_pgoutput_cdc() {
+            return Err(PgWalError::Protocol(format!(
+                "pgoutput logical replication requires PostgreSQL >= 10 (detected '{}' / {})",
+                self.capabilities.server_version, self.capabilities.server_version_num
+            )));
+        }
         validate_pg_ident(slot_name, "slot_name")?;
         if publication_names.is_empty() {
             return Err(PgWalError::Protocol("publication_names must be non-empty".into()));
         }
         for &pub_name in publication_names { validate_pg_ident(pub_name, "publication_name")?; }
         let pubs = publication_names.join(",");
-        let cmds = build_start_replication_cmds(slot_name, start_lsn, &pubs, streaming, binary);
+        let cmds = build_start_replication_cmds(slot_name, start_lsn, &pubs, streaming, binary, &self.capabilities);
         for (idx, (cmd, is_v2)) in cmds.iter().enumerate() {
             let has_fallback = idx + 1 < cmds.len();
             self.send_simple_query(cmd)?;
@@ -419,44 +415,45 @@ mod tests {
 
     #[test]
     fn start_replication_command_candidates_and_fallback_classifier() {
-        let v2_bin_cmds = build_start_replication_cmds("dr_slot", 0x16B_3748, "pub_a,pub_b", true, true);
-        assert_eq!(v2_bin_cmds.len(), 3);
-        assert_eq!(
-            v2_bin_cmds[0],
-            (
-                "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '2', publication_names 'pub_a,pub_b', messages 'true', streaming 'on', binary 'true')".to_string(),
-                true
-            )
-        );
-        assert_eq!(
-            v2_bin_cmds[1],
-            (
-                "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '2', publication_names 'pub_a,pub_b', messages 'true', streaming 'on')".to_string(),
-                true
-            )
-        );
-        assert_eq!(
-            v2_bin_cmds[2],
-            (
-                "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '1', publication_names 'pub_a,pub_b', messages 'true')".to_string(),
-                false
-            )
-        );
+        let pg16 = PgServerCapabilities::detect(PgFlavorSpec::Auto, "127.0.0.1", Some("16.4"), None, None);
+        let pg14 = PgServerCapabilities::detect(PgFlavorSpec::Auto, "127.0.0.1", Some("14.15"), None, None);
+        let pg13 = PgServerCapabilities::detect(PgFlavorSpec::Auto, "127.0.0.1", Some("13.18"), None, None);
+        let pg12 = PgServerCapabilities::detect(PgFlavorSpec::Auto, "127.0.0.1", Some("12.22"), None, None);
 
-        let v2_txt_cmds = build_start_replication_cmds("dr_slot", 0, "pub_a", true, false);
-        assert_eq!(v2_txt_cmds.len(), 2);
-        assert!(v2_txt_cmds[0].1 && !v2_txt_cmds[0].0.contains("binary 'true'"));
-        assert!(!v2_txt_cmds[1].1 && v2_txt_cmds[1].0.contains("proto_version '1'"));
+        // PG 16 streaming + binary: v2+bin -> v2+txt -> v1+msg -> bare v1 fallback
+        let v2_bin_cmds = build_start_replication_cmds("dr_slot", 0x16B_3748, "pub_a,pub_b", true, true, &pg16);
+        assert_eq!(v2_bin_cmds, vec![
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '2', publication_names 'pub_a,pub_b', messages 'true', streaming 'on', binary 'true')".to_string(), true),
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '2', publication_names 'pub_a,pub_b', messages 'true', streaming 'on')".to_string(), true),
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '1', publication_names 'pub_a,pub_b', messages 'true')".to_string(), false),
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '1', publication_names 'pub_a,pub_b')".to_string(), false),
+        ]);
 
-        let v1_cmds = build_start_replication_cmds("dr_slot", 0, "pub_a", false, false);
-        assert_eq!(v1_cmds.len(), 1);
-        assert!(!v1_cmds[0].1);
-        assert!(v1_cmds[0].0.contains("proto_version '1'"));
-        assert!(!v1_cmds[0].0.contains("binary 'true'"));
+        // PG 14 streaming text: v2+msg -> v1+msg -> bare v1
+        let pg14_txt = build_start_replication_cmds("dr_slot", 0, "pub_a", true, false, &pg14);
+        assert_eq!(pg14_txt, vec![
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/0 (proto_version '2', publication_names 'pub_a', messages 'true', streaming 'on')".to_string(), true),
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/0 (proto_version '1', publication_names 'pub_a', messages 'true')".to_string(), false),
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/0 (proto_version '1', publication_names 'pub_a')".to_string(), false),
+        ]);
+
+        // PG 16 v1-only: v1+msg -> bare v1
+        let v1_cmds = build_start_replication_cmds("dr_slot", 0, "pub_a", false, false, &pg16);
+        assert_eq!(v1_cmds, vec![
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/0 (proto_version '1', publication_names 'pub_a', messages 'true')".to_string(), false),
+            ("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/0 (proto_version '1', publication_names 'pub_a')".to_string(), false),
+        ]);
+
+        // PG 12 & PG 13: single bare PG 10+ command (NO messages, NO streaming, NO binary!)
+        let bare = vec![("START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/16B3748 (proto_version '1', publication_names 'pub_a')".to_string(), false)];
+        assert_eq!(build_start_replication_cmds("dr_slot", 0x16B_3748, "pub_a", true, true, &pg12), bare);
+        assert_eq!(build_start_replication_cmds("dr_slot", 0x16B_3748, "pub_a", true, true, &pg13), bare);
+        assert_eq!(build_start_replication_cmds("dr_slot", 0x16B_3748, "pub_a", false, false, &pg12), bare);
 
         assert!(is_replication_option_fallback_err("ERROR: option \"binary\" is not recognized"));
         assert!(is_replication_option_fallback_err("ERROR: option \"streaming\" is invalid"));
         assert!(is_replication_option_fallback_err("ERROR: proto_version 2 not supported"));
+        assert!(is_replication_option_fallback_err("ERROR: unrecognized pgoutput option: \"messages\""));
         assert!(!is_replication_option_fallback_err("ERROR: replication slot \"dr_slot\" does not exist"));
     }
 
@@ -487,7 +484,9 @@ mod tests {
         b
     }
 
-    fn run_mock_negotiation(reject_msgs: Vec<&'static str>, binary: bool) -> (Result<bool, PgWalError>, Vec<String>) {
+    fn run_mock_negotiation_with_ver(
+        server_ver: Option<&'static str>, reject_msgs: Vec<&'static str>, binary: bool, expect_any_query: bool,
+    ) -> (Result<bool, PgWalError>, Vec<String>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
@@ -497,10 +496,20 @@ mod tests {
             let startup_len = i32::from_be_bytes(len_buf) as usize - 4;
             let mut startup = vec![0u8; startup_len];
             sock.read_exact(&mut startup).unwrap();
-            // AuthOk ('R', 0) + ReadyForQuery ('Z', 'I')
             write_pg_frame(&mut sock, b'R', &0i32.to_be_bytes());
+            if let Some(ver) = server_ver {
+                let mut ps = b"server_version\0".to_vec();
+                ps.extend_from_slice(ver.as_bytes());
+                ps.push(0);
+                write_pg_frame(&mut sock, b'S', &ps);
+            }
             write_pg_frame(&mut sock, b'Z', b"I");
             let mut seen = Vec::new();
+            if !expect_any_query {
+                let mut hdr = [0u8; 5];
+                if sock.read_exact(&mut hdr).is_ok() { assert_eq!(hdr[0], b'X'); }
+                return seen;
+            }
             for err in &reject_msgs {
                 seen.push(read_pg_query(&mut sock));
                 write_pg_frame(&mut sock, b'E', &pg_error_body(err));
@@ -525,6 +534,10 @@ mod tests {
         (res, seen)
     }
 
+    fn run_mock_negotiation(reject_msgs: Vec<&'static str>, binary: bool) -> (Result<bool, PgWalError>, Vec<String>) {
+        run_mock_negotiation_with_ver(None, reject_msgs, binary, true)
+    }
+
     #[test]
     fn start_replication_v2_negotiates_binary_and_falls_back_gracefully() {
         // 0. Default start_logical_replication_v2 stays conservatively on text (no binary 'true')
@@ -546,16 +559,31 @@ mod tests {
         assert!(seen[0].contains("binary 'true'"));
         assert!(seen[1].contains("streaming 'on'") && !seen[1].contains("binary 'true'"));
 
-        // 3. PG < 14 rejects binary then streaming -> falls back to v1 text
+        // 3. Spoofed PG 16 proxy rejects binary, streaming, AND messages -> falls back to bare PG 10+ v1!
         let (res, seen) = run_mock_negotiation(vec![
             "option \"binary\" is not recognized",
             "option \"streaming\" is not recognized",
+            "unrecognized pgoutput option: \"messages\"",
         ], true);
         assert!(!res.unwrap());
-        assert_eq!(seen.len(), 3);
-        assert!(seen[2].contains("proto_version '1'"));
+        assert_eq!(seen.len(), 4);
+        assert!(seen[3].contains("proto_version '1'") && !seen[3].contains("messages"));
 
-        // 4. Non-option error fails fast without fallback
+        // 4. Genuine PG 12 / PG 13 handshake emits ONLY bare PG 10+ v1 immediately (0 wasted errors!)
+        for ver in ["12.22", "13.18"] {
+            let (res, seen) = run_mock_negotiation_with_ver(Some(ver), vec![], true, true);
+            assert!(!res.unwrap());
+            assert_eq!(seen.len(), 1, "PG {ver} must issue bare v1 on first try: {seen:?}");
+            assert_eq!(seen[0], "START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/0 (proto_version '1', publication_names 'dr_pub')");
+        }
+
+        // 5. PG 9.6 fails closed BEFORE issuing any START_REPLICATION query!
+        let (res, seen) = run_mock_negotiation_with_ver(Some("9.6.24"), vec![], true, false);
+        let err = res.unwrap_err().to_string();
+        assert!(err.contains("PostgreSQL >= 10"), "expected PG>=10 error, got: {err}");
+        assert!(seen.is_empty());
+
+        // 6. Non-option error fails fast without fallback
         let (res, seen) = run_mock_negotiation(vec!["replication slot \"dr_slot\" does not exist"], true);
         assert!(res.is_err());
         assert_eq!(seen.len(), 1);

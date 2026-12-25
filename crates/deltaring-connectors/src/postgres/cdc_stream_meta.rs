@@ -22,6 +22,9 @@ pub(crate) fn query_pubviaroot(
     meta: &mut PgQueryClient,
     publication: &str,
 ) -> Result<bool, ConnectorError> {
+    if !meta.capabilities().supports_pubviaroot {
+        return Ok(false);
+    }
     let esc = publication.replace('\'', "''");
     let sql = format!("SELECT pubviaroot FROM pg_catalog.pg_publication WHERE pubname = '{esc}' LIMIT 1");
     let Ok(res) = meta.query_rows(&sql) else {
@@ -315,4 +318,77 @@ pub(crate) fn should_query_pg_pk(
         || is_reemission
         || (!is_child && active_rel.is_some())
         || (active_rel.is_none() && !key_flags_match_spec(normalized_rel, spec_pks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::thread;
+
+    fn write_frame(s: &mut TcpStream, tag: u8, body: &[u8]) {
+        let len = (body.len() + 4) as i32;
+        s.write_all(&[tag]).unwrap();
+        s.write_all(&len.to_be_bytes()).unwrap();
+        s.write_all(body).unwrap();
+        s.flush().unwrap();
+    }
+
+    fn read_frame(s: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).unwrap();
+        let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+        let mut body = vec![0u8; len];
+        if !body.is_empty() { s.read_exact(&mut body).unwrap(); }
+        (hdr[0], body)
+    }
+
+    #[test]
+    fn query_pubviaroot_short_circuits_on_pg12_and_queries_on_pg13() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            for (ver, expect_query) in [("12.22", false), ("13.18", true)] {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut len_buf = [0u8; 4];
+                s.read_exact(&mut len_buf).unwrap();
+                let mut sbody = vec![0u8; i32::from_be_bytes(len_buf) as usize - 4];
+                s.read_exact(&mut sbody).unwrap();
+                write_frame(&mut s, b'R', &0i32.to_be_bytes());
+                let mut ps = b"server_version\0".to_vec();
+                ps.extend_from_slice(ver.as_bytes());
+                ps.push(0);
+                write_frame(&mut s, b'S', &ps);
+                write_frame(&mut s, b'Z', b"I");
+                // Post-startup session GUCs
+                assert_eq!(read_frame(&mut s).0, b'Q');
+                write_frame(&mut s, b'C', b"SET\0");
+                write_frame(&mut s, b'Z', b"I");
+                if expect_query {
+                    let (tag, body) = read_frame(&mut s);
+                    assert_eq!(tag, b'Q');
+                    assert!(std::str::from_utf8(&body).unwrap().contains("SELECT pubviaroot"));
+                    let mut dr = Vec::new();
+                    dr.extend_from_slice(&1i16.to_be_bytes());
+                    dr.extend_from_slice(&1i32.to_be_bytes());
+                    dr.push(b't');
+                    write_frame(&mut s, b'D', &dr);
+                    write_frame(&mut s, b'C', b"SELECT 1\0");
+                    write_frame(&mut s, b'Z', b"I");
+                }
+                // Next frame MUST be Terminate ('X') (proving PG 12 sent zero pubviaroot queries!)
+                assert_eq!(read_frame(&mut s).0, b'X');
+            }
+        });
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+        let mut c12 = PgQueryClient::connect(&cfg).unwrap();
+        assert!(!query_pubviaroot(&mut c12, "dr_pub").unwrap());
+        c12.close().unwrap();
+
+        let mut c13 = PgQueryClient::connect(&cfg).unwrap();
+        assert!(query_pubviaroot(&mut c13, "dr_pub").unwrap());
+        c13.close().unwrap();
+        srv.join().unwrap();
+    }
 }

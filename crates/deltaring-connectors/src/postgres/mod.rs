@@ -58,6 +58,7 @@ pub use cdc_stream_meta::HEARTBEAT_MESSAGE_PREFIX;
 pub use client::{
     format_pg_lsn, parse_pg_lsn, IdentifySystemInfo, PgReplicationClient, PgReplicationClientConfig,
 };
+pub use cloud_compat::PgServerCapabilities;
 pub use multiplexer::{IngestOutcome, MultiTableWalMultiplexer, TableRegistration};
 pub use pg_types::{
     days_from_civil, decode_numeric_typmod, parse_pg_bytea, parse_pg_date, parse_pg_decimal128,

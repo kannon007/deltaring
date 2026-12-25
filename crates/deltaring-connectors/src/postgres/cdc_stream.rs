@@ -239,6 +239,7 @@ impl PgMultiplexedCdcStream {
 
 impl MultiplexedCdcStream for PgMultiplexedCdcStream {
     fn fence_cursor(&mut self) -> Result<CursorFence, ConnectorError> {
+        self.ensure_pgoutput_cdc_supported()?;
         let (slot, create_slot) = (self.slot_name.clone(), self.create_slot);
         let slot_lsn = self.with_meta_query_retry(|m| ensure_pg_slot(m, &slot, create_slot))?.unwrap_or(0);
         let cur_lsn = self.with_meta_query_retry(query_current_wal_lsn)?;
@@ -272,7 +273,9 @@ impl MultiplexedCdcStream for PgMultiplexedCdcStream {
                     self.last_heartbeat_at = Instant::now();
                     if let Err(e) = self.with_meta_query_retry(emit_pg_heartbeat) {
                         let msg = e.to_string();
-                        if msg.contains("42501") || msg.contains("25006") { self.heartbeat_emit_supported = false; }
+                        if msg.contains("42501") || msg.contains("25006") || msg.contains("42883") || msg.contains("0A000") {
+                            self.heartbeat_emit_supported = false;
+                        }
                     }
                 }
                 return Ok(None);
@@ -2872,5 +2875,137 @@ mod tests {
 
         drop(stream);
         srv.join().unwrap();
+    }
+
+    fn accept_pg_conn_with_ver(listener: &TcpListener, server_ver: &str) -> TcpStream {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut len_buf = [0u8; 4];
+        s.read_exact(&mut len_buf).unwrap();
+        let slen = i32::from_be_bytes(len_buf) as usize;
+        let mut body = vec![0u8; slen - 4];
+        s.read_exact(&mut body).unwrap();
+        write_pg_frame(&mut s, b'R', &0i32.to_be_bytes());
+        let mut ps = b"server_version\0".to_vec();
+        ps.extend_from_slice(server_ver.as_bytes());
+        ps.push(0);
+        write_pg_frame(&mut s, b'S', &ps);
+        write_pg_frame(&mut s, b'Z', b"I");
+        s
+    }
+
+    #[test]
+    fn pg96_fails_closed_preflight_and_pg12_starts_bare_v1_with_safe_idle_heartbeat() {
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_meta_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_repl_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let meta_log = Arc::clone(&seen_meta_sqls);
+        let repl_log = Arc::clone(&seen_repl_sqls);
+
+        let srv = thread::spawn(move || {
+            // Session A: PG 9.6.24 -> connect succeeds, fence_cursor & next_event fail closed with PreflightRejected!
+            {
+                let mut s_repl = accept_pg_conn_with_ver(&listener, "9.6.24");
+                let mut s_meta = accept_pg_conn_with_ver(&listener, "9.6.24");
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if s_meta.read_exact(&mut hdr).is_err() { break; }
+                    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut body = vec![0u8; len];
+                    if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                    if hdr[0] == b'Q' {
+                        write_pg_frame(&mut s_meta, b'C', b"SET\0");
+                        write_pg_frame(&mut s_meta, b'Z', b"I");
+                    } else { break; }
+                }
+                let mut drain = [0u8; 1];
+                let _ = s_repl.read(&mut drain);
+            }
+
+            // Session B: PG 12.22 -> skips pubviaroot, issues bare v1 START_REPLICATION (no messages/streaming/binary),
+            // and handles idle emit_pg_heartbeat (first Ok, then 42883) cleanly without error or hang!
+            {
+                let mut s_repl = accept_pg_conn_with_ver(&listener, "12.22");
+                let mut s_meta = accept_pg_conn_with_ver(&listener, "12.22");
+                let repl_thread = thread::spawn(move || {
+                    let mut hdr = [0u8; 5];
+                    s_repl.read_exact(&mut hdr).unwrap();
+                    assert_eq!(hdr[0], b'Q');
+                    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut body = vec![0u8; len];
+                    s_repl.read_exact(&mut body).unwrap();
+                    let sql = std::str::from_utf8(&body).unwrap().trim_end_matches('\0').to_string();
+                    repl_log.lock().unwrap().push(sql);
+                    write_pg_frame(&mut s_repl, b'W', &[0, 0, 0]);
+                    let mut buf = [0u8; 64];
+                    while s_repl.read(&mut buf).unwrap_or(0) > 0 {}
+                });
+                let mut hb_calls = 0usize;
+                loop {
+                    let mut hdr = [0u8; 5];
+                    if s_meta.read_exact(&mut hdr).is_err() { break; }
+                    let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize - 4;
+                    let mut body = vec![0u8; len];
+                    if !body.is_empty() && s_meta.read_exact(&mut body).is_err() { break; }
+                    if hdr[0] != b'Q' { break; }
+                    let sql = std::str::from_utf8(&body).unwrap().trim_end_matches('\0').to_string();
+                    meta_log.lock().unwrap().push(sql.clone());
+                    if sql.contains("pg_replication_slots") {
+                        write_pg_query_rows(&mut s_meta, &["lsn"], &[&["0/100"]]);
+                    } else if sql.contains("pg_logical_emit_message") {
+                        hb_calls += 1;
+                        if hb_calls == 1 {
+                            write_pg_query_rows(&mut s_meta, &["lsn"], &[&["0/200"]]);
+                        } else {
+                            let mut err = b"SERROR\0C42883\0Mfunction missing\0\0".to_vec();
+                            write_pg_frame(&mut s_meta, b'E', &err);
+                            err.clear();
+                            write_pg_frame(&mut s_meta, b'Z', b"I");
+                        }
+                    } else {
+                        write_pg_frame(&mut s_meta, b'C', b"SELECT 0\0");
+                        write_pg_frame(&mut s_meta, b'Z', b"I");
+                    }
+                }
+                repl_thread.join().unwrap();
+            }
+        });
+
+        let rel = PgRelation {
+            rel_id: 1, namespace: "public".into(), name: "items".into(), replica_identity: b'd',
+            columns: vec![PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 }],
+        };
+        let spec = TableSpec::new(TableId::new("public", "items"), rel.to_arrow_schema().unwrap(), vec!["id".into()]);
+        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "postgres", "postgres");
+
+        // A) PG 9.6 fails closed with PreflightRejected on both fence_cursor and next_event
+        let mut s96 = PgMultiplexedCdcStream::connect(
+            &cfg, "dr_slot", "dr_pub", false, 1, std::slice::from_ref(&spec), None, Duration::from_millis(20),
+        ).unwrap();
+        assert!(matches!(s96.fence_cursor(), Err(ConnectorError::PreflightRejected(_))));
+        assert!(matches!(s96.next_event(), Err(ConnectorError::PreflightRejected(_))));
+        drop(s96);
+
+        // B) PG 12 skips pubviaroot, uses bare v1 START_REPLICATION, and handles idle heartbeats cleanly
+        let mut s12 = PgMultiplexedCdcStream::connect(
+            &cfg, "dr_slot", "dr_pub", false, 1, std::slice::from_ref(&spec), None, Duration::from_millis(15),
+        ).unwrap().with_edge_options(true, Duration::from_millis(60), true);
+        assert!(s12.next_event().unwrap().is_none());
+        assert!(!s12.binary_active, "PG 12 must not enable binary mode");
+        thread::sleep(Duration::from_millis(75));
+        assert!(s12.next_event().unwrap().is_none(), "PG 12 idle heartbeat #1 must not error");
+        assert!(s12.heartbeat_emit_supported);
+        thread::sleep(Duration::from_millis(75));
+        assert!(s12.next_event().unwrap().is_none(), "PG 12 idle heartbeat 42883 must degrade cleanly");
+        assert!(!s12.heartbeat_emit_supported);
+        drop(s12);
+
+        srv.join().unwrap();
+        let msqls = seen_meta_sqls.lock().unwrap();
+        assert!(!msqls.iter().any(|q| q.contains("pubviaroot")), "PG 12 must short-circuit pubviaroot: {msqls:?}");
+        let rsqls = seen_repl_sqls.lock().unwrap();
+        assert_eq!(rsqls.as_slice(), &["START_REPLICATION SLOT \"dr_slot\" LOGICAL 0/100 (proto_version '1', publication_names 'dr_pub')"]);
     }
 }

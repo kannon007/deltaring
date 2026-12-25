@@ -240,10 +240,15 @@ pub(crate) fn open_m2_table_sink(
         SinkConfig::Files(_) => Err(ConnectorError::InvalidInput("Files sink requires feature 'lakehouse'".into())),
         #[cfg(feature = "olap")]
         SinkConfig::Clickhouse(c) => {
-            let client = build_clickhouse_client(
+            let mut client = build_clickhouse_client(
                 &c.endpoints, &c.database, &c.user, c.password.as_ref(),
                 c.connect_timeout_ms, c.io_timeout_ms, c.tls.as_ref(),
             )?;
+            if let Err(e) = client.server_capabilities() {
+                if c.require_exact_once {
+                    return Err(e.into());
+                }
+            }
             let engine = build_clickhouse_engine(c);
             let sink = crate::clickhouse::ClickHouseSink::new(client, target_table.clone(), pk_columns.to_vec(), engine)
                 .with_order_by(c.order_by.clone())

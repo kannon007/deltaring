@@ -976,4 +976,119 @@ mod tests {
         assert!(!reqs[2].0.contains("insert_deduplication_token"), "22.8 insert must omit token: {}", reqs[2].0);
         assert!(reqs[3].1.starts_with("SELECT version()"));
     }
+
+    #[test]
+    fn factory_clickhouse22_sink_fails_closed_align_when_require_exact_once_is_true() {
+        use deltaring_connector::{
+            align_sink_table_schema, ClickHouseEngineSpec, ClickHouseSinkConfig, DropPolicySpec,
+            SinkConfig, SourceCapabilities, SyncRunnerConfig,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let srv = thread::spawn(move || {
+            // Only ONE request (SELECT version() during open_table_sink); align_sink_table_schema
+            // must reject BEFORE inspect_table / apply_plan!
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut raw = Vec::new();
+            let mut hdr_end = None;
+            let mut buf = [0u8; 2048];
+            while hdr_end.is_none() {
+                let n = stream.read(&mut buf).expect("read");
+                raw.extend_from_slice(&buf[..n]);
+                hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+            }
+            let end = hdr_end.unwrap();
+            let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+            let clen: usize = hdr
+                .lines()
+                .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok()))
+                .unwrap_or(0);
+            while raw.len() < end + clen {
+                let n = stream.read(&mut buf).expect("body");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let body = String::from_utf8_lossy(&raw[end..end + clen]).into_owned();
+            assert_eq!(body, "SELECT version() FORMAT TabSeparated");
+            let resp = b"22.8.21.38\n";
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", resp.len()).unwrap();
+            stream.write_all(resp).unwrap();
+        });
+
+        let tid = TableId::new("testdb", "eo_22");
+        let sink_cfg = SinkConfig::Clickhouse(ClickHouseSinkConfig {
+            endpoints: vec![format!("http://{addr}")],
+            database: "testdb".into(),
+            table_name: Some("eo_22".into()),
+            user: "default".into(),
+            password: None,
+            engine: ClickHouseEngineSpec::CollapsingMergeTree,
+            sign_column: "sign".into(),
+            version_column: "_version".into(),
+            is_deleted_column: "_is_deleted".into(),
+            order_by: vec!["id".into()],
+            non_replicated_deduplication_window: 1000,
+            drop_column_policy: DropPolicySpec::KeepNullable,
+            require_exact_once: true,
+            connect_timeout_ms: 2000,
+            io_timeout_ms: 2000,
+            tls: None,
+        });
+        let mut sink = crate::factory::open_table_sink(&sink_cfg, &tid, &["id".into()], 1)
+            .expect("open_table_sink against live 22.8");
+        assert_eq!(
+            SinkSchemaAdmin::capabilities(&*sink).commit_guarantee,
+            CommitGuarantee::AtLeastOnce,
+            "probed ClickHouse 22.8 sink must advertise AtLeastOnce before align_sink_table_schema"
+        );
+
+        let src_spec = TableSpec::new(
+            tid,
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("name", DataType::Utf8, false),
+            ])),
+            vec!["id".into()],
+        );
+        let err = align_sink_table_schema(
+            SourceCapabilities::default(),
+            &src_spec,
+            sink.as_mut(),
+            &SyncRunnerConfig {
+                require_exact_once: true,
+                write_mode: WriteMode::Upsert,
+                ..Default::default()
+            },
+        )
+        .expect_err("align_sink_table_schema MUST reject require_exact_once=true on ClickHouse 22.8");
+        assert!(matches!(err, ConnectorError::PreflightRejected(_)), "got {err:?}");
+        srv.join().unwrap();
+
+        // Also verify unreachable endpoint with require_exact_once=true fails closed in open_table_sink.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").expect("bind dead");
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+        let dead_cfg = SinkConfig::Clickhouse(ClickHouseSinkConfig {
+            endpoints: vec![format!("http://{dead_addr}")],
+            database: "testdb".into(),
+            table_name: Some("eo_dead".into()),
+            user: "default".into(),
+            password: None,
+            engine: ClickHouseEngineSpec::CollapsingMergeTree,
+            sign_column: "sign".into(),
+            version_column: "_version".into(),
+            is_deleted_column: "_is_deleted".into(),
+            order_by: vec!["id".into()],
+            non_replicated_deduplication_window: 1000,
+            drop_column_policy: DropPolicySpec::KeepNullable,
+            require_exact_once: true,
+            connect_timeout_ms: 500,
+            io_timeout_ms: 500,
+            tls: None,
+        });
+        assert!(
+            crate::factory::open_table_sink(&dead_cfg, &TableId::new("testdb", "eo_dead"), &["id".into()], 1).is_err(),
+            "open_table_sink with require_exact_once=true must fail closed if version probe fails"
+        );
+    }
 }

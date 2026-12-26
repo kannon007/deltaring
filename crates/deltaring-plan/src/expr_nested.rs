@@ -12,7 +12,7 @@ use arrow_array::{
     make_array, new_null_array, Array, ArrayRef, BooleanArray, Int64Array, LargeListArray,
     ListArray, NullArray, StructArray,
 };
-use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
+use arrow_buffer::{NullBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use arrow_select::interleave::interleave;
 use arrow_select::nullif::nullif;
@@ -23,6 +23,7 @@ use crate::expr::LiteralValue;
 use crate::expr_coerce::unify_branch_arrays;
 use crate::expr_eval::{EvalOut, FaultSet};
 use crate::expr_funcs::ScalarFunc;
+use crate::expr_list::eval_list_contains;
 use crate::expr_val::{ColumnarValue, IntArg, StrArg};
 use crate::stdlib_sync::json_scanner::{extract_json_object_paths_into, JsonExtractScratch};
 
@@ -52,77 +53,6 @@ pub(crate) fn eval_struct_field_named(
         make_array(data)
     };
     Ok(EvalOut { val: ColumnarValue::Array(out), faults: st_eval.faults })
-}
-
-fn eval_list_contains(
-    list_arr: &ArrayRef, needle_val: &ColumnarValue, rows: usize,
-) -> Result<ArrayRef, PlanError> {
-    let (values, offsets_32, offsets_64) = match list_arr.data_type() {
-        DataType::List(_) => {
-            let la = list_arr.as_any().downcast_ref::<ListArray>().expect("list");
-            (la.values(), Some(la.value_offsets()), None)
-        }
-        DataType::LargeList(_) => {
-            let la = list_arr.as_any().downcast_ref::<LargeListArray>().expect("llist");
-            (la.values(), None, Some(la.value_offsets()))
-        }
-        other => return Err(PlanError::ExprEval(format!("list_contains expects List, got {other:?}"))),
-    };
-
-    let ndt = needle_val.data_type();
-    let out_nulls = match needle_val {
-        ColumnarValue::Scalar(LiteralValue::Null) => {
-            return Ok(Arc::new(BooleanArray::from(vec![None; rows])));
-        }
-        ColumnarValue::Scalar(_) => list_arr.nulls().cloned(),
-        ColumnarValue::Array(a) => {
-            if matches!(
-                a.data_type(),
-                DataType::Null | DataType::Dictionary(_, _) | DataType::RunEndEncoded(_, _) | DataType::Union(_, _)
-            ) {
-                let m0 = LogicalNullMask::from_array(list_arr.as_ref());
-                let m1 = LogicalNullMask::from_array(a.as_ref());
-                let mut nb = arrow_buffer::NullBufferBuilder::new(rows);
-                for r in 0..rows {
-                    nb.append(m0.is_valid(r) && m1.is_valid(r));
-                }
-                nb.finish()
-            } else {
-                NullBuffer::union(list_arr.nulls(), a.nulls())
-            }
-        }
-    };
-    let has_nulls = out_nulls.as_ref().is_some_and(|n| n.null_count() > 0);
-    let mut b = BooleanBufferBuilder::new(rows);
-
-    let offset_range = |r: usize| match (offsets_32, offsets_64) {
-        (Some(o), _) => (o[r] as usize, o[r + 1] as usize),
-        (_, Some(o)) => (o[r] as usize, o[r + 1] as usize),
-        _ => unreachable!(),
-    };
-    match (values.data_type(), &ndt) {
-        (DataType::Int64, DataType::Int64) => {
-            let (elem_arr, needle_arg) = (values.as_any().downcast_ref::<Int64Array>().expect("i64"), IntArg::from_val(needle_val));
-            for r in 0..rows {
-                if has_nulls && out_nulls.as_ref().expect("nulls").is_null(r) { b.append(false); continue; }
-                let (s, e) = offset_range(r);
-                let target = needle_arg.get(r).expect("valid needle");
-                b.append((s..e).any(|i| elem_arr.is_valid(i) && elem_arr.value(i) == target));
-            }
-        }
-        (DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8,
-         DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8) => {
-            let (elem_sv, needle_sv) = (StrArg::from_array(values), StrArg::from_val(needle_val));
-            for r in 0..rows {
-                if has_nulls && out_nulls.as_ref().expect("nulls").is_null(r) { b.append(false); continue; }
-                let (s, e) = offset_range(r);
-                let target = needle_sv.get(r).unwrap_or("");
-                b.append((s..e).any(|i| elem_sv.get(i) == Some(target)));
-            }
-        }
-        _ => for _ in 0..rows { b.append(false); },
-    }
-    Ok(Arc::new(BooleanArray::new(b.finish(), out_nulls)))
 }
 
 #[inline]

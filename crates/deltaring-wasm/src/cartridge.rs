@@ -280,6 +280,7 @@ impl HotSwappableWasmCartridge {
 
         if rows > 0 {
             self.sync_active_plugin();
+            self.scratch_v2.reset_batch_readback();
             let mut dlq = LazyDlqBuilder::new(rows);
             for tile_start in (0..rows).step_by(CANONICAL_WASM_TILE_ROWS) {
                 let tile_end = (tile_start + CANONICAL_WASM_TILE_ROWS).min(rows);

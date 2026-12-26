@@ -11,7 +11,7 @@ use std::sync::Arc;
 use arrow_schema::SchemaRef;
 use datafusion_optimizer::optimize_projections::OptimizeProjections;
 use datafusion_optimizer::push_down_filter::PushDownFilter;
-use datafusion_optimizer::{Optimizer, OptimizerContext};
+use datafusion_optimizer::{Optimizer, OptimizerContext, OptimizerRule};
 use datafusion_sql::planner::SqlToRel;
 use datafusion_sql::sqlparser::ast::Statement;
 use datafusion_sql::sqlparser::dialect::GenericDialect;
@@ -156,10 +156,17 @@ impl SqlCompiler {
             .sql_statement_to_plan(stmt)
             .map_err(|e| PlanError::SqlCompile(format!("SQL logical planning failed: {e}")))?;
 
-        let optimizer = Optimizer::with_rules(vec![
-            Arc::new(PushDownFilter::new()),
-            Arc::new(OptimizeProjections::new()),
-        ]);
+        // Skip PushDownFilter for AS OF JOIN: pushing right-side WHERE predicates below ASOF
+        // corrupts causal lookback (matching stale quotes) and rewrites LEFT JOIN -> INNER JOIN.
+        let rules: Vec<Arc<dyn OptimizerRule + Send + Sync>> = if asof_spec.is_some() {
+            vec![Arc::new(OptimizeProjections::new())]
+        } else {
+            vec![
+                Arc::new(PushDownFilter::new()),
+                Arc::new(OptimizeProjections::new()),
+            ]
+        };
+        let optimizer = Optimizer::with_rules(rules);
         let opt_ctx = OptimizerContext::new();
         let optimized = optimizer
             .optimize(raw_plan, &opt_ctx, |_plan, _rule| {})

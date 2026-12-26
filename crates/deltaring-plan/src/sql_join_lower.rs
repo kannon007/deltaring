@@ -74,11 +74,21 @@ pub(crate) fn lower_join_plan(
 ) -> Result<PipelineTopology, PlanError> {
     let mut post_projs: Option<&[DfExpr]> = None;
     let mut post_filters: Vec<&DfExpr> = Vec::new();
+    let mut saw_subquery_alias = false;
     let mut cur = plan;
     loop {
         match cur {
             LogicalPlan::Projection(p) => {
                 if post_projs.is_some() || !post_filters.is_empty() {
+                    let pure_col_prune = !saw_subquery_alias
+                        && p.expr.iter().all(|e| matches!(e, DfExpr::Column(_)));
+                    if pure_col_prune {
+                        if post_projs.is_none() {
+                            post_projs = Some(&p.expr);
+                        }
+                        cur = &p.input;
+                        continue;
+                    }
                     return Err(PlanError::SqlCompile(
                         "stacked projections or filters above JOIN projection are not supported".into(),
                     ));
@@ -87,7 +97,7 @@ pub(crate) fn lower_join_plan(
                 cur = &p.input;
             }
             LogicalPlan::Filter(f) => { post_filters.push(&f.predicate); cur = &f.input; }
-            LogicalPlan::SubqueryAlias(a) => { cur = &a.input; }
+            LogicalPlan::SubqueryAlias(a) => { saw_subquery_alias = true; cur = &a.input; }
             LogicalPlan::Join(_) => break,
             other => return Err(PlanError::SqlCompile(format!("unsupported operator above JOIN: {}", other.display()))),
         }
@@ -98,6 +108,11 @@ pub(crate) fn lower_join_plan(
         JoinType::Left => StreamJoinType::Left,
         other => return Err(PlanError::SqlCompile(format!("unsupported JOIN type {other:?}; only INNER, LEFT, and causal AS OF JOIN are supported"))),
     };
+    if asof.is_some() && !matches!(stream_join_type, StreamJoinType::Left) {
+        return Err(PlanError::SqlCompile(format!(
+            "causal AS OF JOIN requires LEFT join semantics, got {stream_join_type:?}"
+        )));
+    }
 
     let (mut left_br, mut right_br) = (ScanBranch::default(), ScanBranch::default());
     extract_scan_branch(&join.left, &mut left_br)?;
@@ -239,4 +254,53 @@ pub(crate) fn lower_join_plan(
         })?;
     }
     Ok(dag.finish(pipeline_id, pipeline_name, schema_version))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion_sql::planner::SqlToRel;
+    use datafusion_sql::sqlparser::dialect::GenericDialect;
+    use datafusion_sql::sqlparser::parser::Parser;
+
+    use super::*;
+    use crate::sql_stubs::InMemoryContextProvider;
+
+    #[test]
+    fn asof_join_defensively_rejects_non_left_logical_join_type() {
+        let mut tables = std::collections::BTreeMap::new();
+        let l_schema = Arc::new(Schema::new(vec![
+            Field::new("sym", DataType::Utf8View, false),
+            Field::new("ts", DataType::Int64, false),
+        ]));
+        let r_schema = Arc::new(Schema::new(vec![
+            Field::new("sym", DataType::Utf8View, false),
+            Field::new("ts", DataType::Int64, false),
+            Field::new("px", DataType::Float64, false),
+        ]));
+        tables.insert("trades".to_string(), Arc::clone(&l_schema));
+        tables.insert("quotes".to_string(), Arc::clone(&r_schema));
+
+        let mut compiler = SqlCompiler::new();
+        compiler.register_table_with_id("trades", 1, l_schema);
+        compiler.register_table_with_id("quotes", 2, r_schema);
+
+        let stmt = Parser::parse_sql(
+            &GenericDialect {},
+            "SELECT l.sym, r.px FROM trades l INNER JOIN quotes r ON l.sym = r.sym",
+        )
+        .unwrap()
+        .remove(0);
+        let provider = InMemoryContextProvider::new(&tables);
+        let plan = SqlToRel::new(&provider).sql_statement_to_plan(stmt).unwrap();
+        let asof = ValidatedAsOfSpec {
+            timestamp_column: "ts".into(),
+            max_lookback: None,
+        };
+        let err = lower_join_plan(&compiler, &plan, Some(&asof), 1, "inner_asof".into(), 1)
+            .expect_err("INNER JOIN with ASOF spec must fail closed");
+        assert!(matches!(err, PlanError::SqlCompile(_)), "got {err:?}");
+    }
 }

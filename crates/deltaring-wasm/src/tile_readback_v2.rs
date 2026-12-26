@@ -172,6 +172,8 @@ fn readback_var_view_slice(
     batch: &DeltaBatch,
     is_utf8: bool,
     max_buf_bytes: usize,
+    batch_readback_bytes: &mut usize,
+    max_readback_bytes: usize,
     views: &mut Vec<u128>,
     valids: &mut Vec<bool>,
     buffers: &mut Vec<Buffer>,
@@ -180,15 +182,7 @@ fn readback_var_view_slice(
 ) -> Result<(), WasmError> {
     let mut tile_views = [0u128; CANONICAL_WASM_TILE_ROWS];
     let mut tile_valids = [false; CANONICAL_WASM_TILE_ROWS];
-    let mut used_data_buf = false;
-
-    let spilled = !guest_data.is_empty()
-        && !active_buf.is_empty()
-        && active_buf.len().saturating_add(guest_data.len()) > max_buf_bytes;
-    let target_buf_idx = u32::try_from(if spilled { buffers.len() + 1 } else { buffers.len() })
-        .map_err(|_| WasmError::AbiViolation("too many tile data buffers".into()))?;
-    let base_off = u32::try_from(if spilled { 0 } else { active_buf.len() })
-        .map_err(|_| WasmError::AbiViolation("var view buffer offset exceeds u32".into()))?;
+    let mut staged_bytes = *batch_readback_bytes;
 
     for r in 0..tile_rows {
         let is_valid = !row_is_dlq[r] && ((null_bm[r >> 3] & (1u8 << (r & 7))) != 0);
@@ -197,49 +191,61 @@ fn readback_var_view_slice(
         }
         let mut raw: [u8; 16] = val_bytes[r * 16..(r + 1) * 16].try_into().expect("16B");
         let slen = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-        let slice: &[u8] = if slen <= 12 {
+        if slen <= 12 {
             if raw[4 + slen..16].iter().any(|&b| b != 0) {
                 return Err(WasmError::AbiViolation(
                     "ABI v2 inline ByteView has non-zero trailing padding".into(),
                 ));
             }
-            &raw[4..4 + slen]
-        } else {
-            let buf_idx = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-            let off = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
-            if buf_idx != 0 || off.checked_add(slen).is_none_or(|end| end > guest_data.len()) {
-                return Err(WasmError::MemoryBounds {
-                    offset: off as u32, len: slen, memory_size: guest_data.len(),
-                });
+            if is_utf8 && std::str::from_utf8(&raw[4..4 + slen]).is_err() {
+                if batch.is_row_valid(tile_start + r) {
+                    tile_dlq.push((tile_start + r, DlqErrorCode::ParseError));
+                }
+            } else {
+                tile_views[r] = u128::from_le_bytes(raw);
+                tile_valids[r] = true;
             }
-            if raw[4..8] != guest_data[off..off + 4] {
-                return Err(WasmError::AbiViolation(
-                    "ABI v2 ByteView prefix mismatch against data_buf".into(),
-                ));
-            }
-            let rebased_off = base_off
-                .checked_add(off as u32)
-                .ok_or_else(|| WasmError::AbiViolation("rebased ByteView offset exceeds u32".into()))?;
-            raw[8..12].copy_from_slice(&target_buf_idx.to_le_bytes());
-            raw[12..16].copy_from_slice(&rebased_off.to_le_bytes());
-            used_data_buf = true;
-            &guest_data[off..off + slen]
-        };
+            continue;
+        }
+        let buf_idx = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let off = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]) as usize;
+        if buf_idx != 0 || off.checked_add(slen).is_none_or(|end| end > guest_data.len()) {
+            return Err(WasmError::MemoryBounds {
+                offset: off as u32, len: slen, memory_size: guest_data.len(),
+            });
+        }
+        let slice = &guest_data[off..off + slen];
+        if raw[4..8] != slice[0..4] {
+            return Err(WasmError::AbiViolation(
+                "ABI v2 ByteView prefix mismatch against data_buf".into(),
+            ));
+        }
         if is_utf8 && std::str::from_utf8(slice).is_err() {
             if batch.is_row_valid(tile_start + r) {
                 tile_dlq.push((tile_start + r, DlqErrorCode::ParseError));
             }
-        } else {
-            tile_views[r] = u128::from_le_bytes(raw);
-            tile_valids[r] = true;
+            continue;
         }
-    }
-    if used_data_buf {
-        if spilled {
+        staged_bytes = staged_bytes
+            .checked_add(slen)
+            .filter(|&n| n <= max_readback_bytes)
+            .ok_or(WasmError::MemoryBounds {
+                offset: off as u32, len: slen, memory_size: max_readback_bytes,
+            })?;
+        if !active_buf.is_empty() && active_buf.len().saturating_add(slen) > max_buf_bytes {
             buffers.push(Buffer::from_vec(std::mem::take(active_buf)));
         }
-        active_buf.extend_from_slice(guest_data);
+        let target_buf_idx = u32::try_from(buffers.len())
+            .map_err(|_| WasmError::AbiViolation("too many tile data buffers".into()))?;
+        let new_off = u32::try_from(active_buf.len())
+            .map_err(|_| WasmError::AbiViolation("var view buffer offset exceeds u32".into()))?;
+        active_buf.extend_from_slice(slice);
+        raw[8..12].copy_from_slice(&target_buf_idx.to_le_bytes());
+        raw[12..16].copy_from_slice(&new_off.to_le_bytes());
+        tile_views[r] = u128::from_le_bytes(raw);
+        tile_valids[r] = true;
     }
+    *batch_readback_bytes = staged_bytes;
     views.extend_from_slice(&tile_views[..tile_rows]);
     valids.extend_from_slice(&tile_valids[..tile_rows]);
     Ok(())
@@ -258,6 +264,7 @@ pub(crate) fn readback_column_into_accum(
     row_is_dlq: &[bool],
     batch: &DeltaBatch,
     tile_dlq: &mut Vec<(usize, DlqErrorCode)>,
+    batch_readback_bytes: &mut usize,
     acc: &mut OutColAccum,
 ) -> Result<(), WasmError> {
     let vlen = desc.values_len as usize;
@@ -346,16 +353,16 @@ pub(crate) fn readback_column_into_accum(
                     |guest_data| {
                         readback_var_view_slice(
                             guest_data, val_bytes, &null_bm, tile_start, tile_rows, row_is_dlq,
-                            batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, views, valids, buffers,
-                            active_buf, tile_dlq,
+                            batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, batch_readback_bytes,
+                            config.max_memory_bytes, views, valids, buffers, active_buf, tile_dlq,
                         )
                     },
                 )??;
             } else {
                 readback_var_view_slice(
                     &[], val_bytes, &null_bm, tile_start, tile_rows, row_is_dlq,
-                    batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, views, valids, buffers,
-                    active_buf, tile_dlq,
+                    batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, batch_readback_bytes,
+                    config.max_memory_bytes, views, valids, buffers, active_buf, tile_dlq,
                 )?;
             }
         }
@@ -399,6 +406,8 @@ mod tests {
         let s2 = b"tile_two_after_rollback_0002";
         // Small cap so tile 0 (28B) fits, tile 1 (28B) forces spill (28+28 > 40).
         let cap = 40usize;
+        let mut batch_bytes = 0usize;
+        let max_batch_bytes = 1024usize;
 
         // Tile 0 succeeds, writing s0 into active_buf (buffer index 0).
         {
@@ -407,30 +416,33 @@ mod tests {
             };
             readback_var_view_slice(
                 s0, &encode_long_view(s0, 0), &null_bm, 0, 1, &row_is_dlq, &batch,
-                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+                *is_utf8, cap, &mut batch_bytes, max_batch_bytes, views, valids, buffers, active_buf, &mut tile_dlq,
             )
             .unwrap();
             assert_eq!(buffers.len(), 0);
             assert_eq!(active_buf.as_slice(), s0);
+            assert_eq!(batch_bytes, s0.len());
         }
 
         // Snapshot mark before tile 1, then tile 1 spills active_buf into buffers[0] and writes s1.
         let mark = acc.mark();
+        let saved_bytes = batch_bytes;
         {
             let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
                 unreachable!();
             };
             readback_var_view_slice(
                 s1, &encode_long_view(s1, 0), &null_bm, 1, 1, &row_is_dlq, &batch,
-                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+                *is_utf8, cap, &mut batch_bytes, max_batch_bytes, views, valids, buffers, active_buf, &mut tile_dlq,
             )
             .unwrap();
             assert_eq!(buffers.len(), 1, "tile 1 must have spilled tile 0's active_buf");
             assert_eq!(active_buf.as_slice(), s1);
         }
 
-        // Simulate sibling column readback failure -> rollback_to(mark) + isolate trapped tile with null.
+        // Simulate sibling column readback failure -> rollback_to(mark) + restore counter + isolate trapped tile with null.
         acc.rollback_to(mark);
+        batch_bytes = saved_bytes;
         acc.push_nulls(1);
 
         // Tile 2 writes s2; because active_buf was restored to s0 (28B), tile 2 (28B) spills s0 cleanly to buffers[0]!
@@ -442,26 +454,29 @@ mod tests {
             assert_eq!(active_buf.as_slice(), s0, "rollback_to must restore spilled active_buf bytes");
             readback_var_view_slice(
                 s2, &encode_long_view(s2, 0), &null_bm, 2, 1, &row_is_dlq, &batch,
-                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+                *is_utf8, cap, &mut batch_bytes, max_batch_bytes, views, valids, buffers, active_buf, &mut tile_dlq,
             )
             .unwrap();
         }
 
         // Also verify rollback when buffers already has a frozen buffer before the rolled-back spill.
         let mark2 = acc.mark();
+        let saved_bytes2 = batch_bytes;
         {
             let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
                 unreachable!();
             };
             readback_var_view_slice(
                 s1, &encode_long_view(s1, 0), &null_bm, 3, 1, &row_is_dlq, &batch,
-                *is_utf8, cap, views, valids, buffers, active_buf, &mut tile_dlq,
+                *is_utf8, cap, &mut batch_bytes, max_batch_bytes, views, valids, buffers, active_buf, &mut tile_dlq,
             )
             .unwrap();
             assert_eq!(buffers.len(), 2);
         }
         acc.rollback_to(mark2);
+        batch_bytes = saved_bytes2;
         acc.push_nulls(1);
+        assert_eq!(batch_bytes, s0.len() + s2.len());
 
         let arr = acc.finish().expect("StringViewArray::try_new must pass with intact buffers");
         let sv = arr.as_any().downcast_ref::<StringViewArray>().unwrap();
@@ -470,5 +485,96 @@ mod tests {
         assert!(sv.is_null(1));
         assert_eq!(sv.value(2), std::str::from_utf8(s2).unwrap());
         assert!(sv.is_null(3));
+    }
+
+    #[test]
+    fn var_view_compacts_sparse_guest_buffer_and_enforces_cumulative_readback_cap() {
+        let batch = mk_dummy_batch(4);
+        let mut acc = OutColAccum::new(WasmArrowType::Utf8View, 4);
+        let mut tile_dlq = Vec::new();
+        let null_bm = [0xFFu8; 8];
+        let row_is_dlq = [false; 1];
+
+        // 32 KiB sparse guest buffer where only 20 bytes at offset 16,384 are referenced.
+        let mut sparse_guest = vec![b'X'; 32 * 1024];
+        let needle = b"compact_view_payload";
+        sparse_guest[16_384..16_384 + needle.len()].copy_from_slice(needle);
+
+        let mut batch_bytes = 0usize;
+        let max_batch_bytes = 35usize; // allows 1x 20B copy, rejects 2nd 20B copy (40 > 35)
+
+        // Tile 0: compacts ONLY the 20B slice (NOT 32 KiB!).
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                &sparse_guest, &encode_long_view(needle, 16_384), &null_bm, 0, 1, &row_is_dlq,
+                &batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, &mut batch_bytes, max_batch_bytes,
+                views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+            assert_eq!(active_buf.len(), needle.len());
+            assert_eq!(batch_bytes, needle.len());
+        }
+
+        // Tile 1: invalid UTF-8 out-of-line slice routes to tile_dlq without copying or charging bytes.
+        let bad_utf8 = b"\xFF\xFEinvalid_utf8_long";
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                bad_utf8, &encode_long_view(bad_utf8, 0), &null_bm, 1, 1, &row_is_dlq,
+                &batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, &mut batch_bytes, max_batch_bytes,
+                views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+            assert_eq!(active_buf.len(), needle.len());
+            assert_eq!(batch_bytes, needle.len());
+            assert_eq!(tile_dlq, vec![(1, DlqErrorCode::ParseError)]);
+        }
+
+        // Tile 2: second 20B referenced copy exceeds 35B cumulative cap -> WasmError::MemoryBounds!
+        let mark = acc.mark();
+        let err = {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                &sparse_guest, &encode_long_view(needle, 16_384), &null_bm, 2, 1, &row_is_dlq,
+                &batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, &mut batch_bytes, max_batch_bytes,
+                views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap_err()
+        };
+        assert!(matches!(err, WasmError::MemoryBounds { len: 20, memory_size: 35, .. }));
+        assert_eq!(batch_bytes, needle.len(), "failed tile must not commit batch_readback_bytes");
+        acc.rollback_to(mark);
+        acc.push_nulls(1);
+
+        // Tile 3: 15B slice fits within remaining 15B budget (20 + 15 == 35) -> succeeds!
+        let tail = b"fits_exact_15_b";
+        assert_eq!(tail.len(), 15);
+        {
+            let OutColAccum::VarView { is_utf8, views, valids, buffers, active_buf } = &mut acc else {
+                unreachable!();
+            };
+            readback_var_view_slice(
+                tail, &encode_long_view(tail, 0), &null_bm, 3, 1, &row_is_dlq,
+                &batch, *is_utf8, MAX_VAR_VIEW_BUF_BYTES, &mut batch_bytes, max_batch_bytes,
+                views, valids, buffers, active_buf, &mut tile_dlq,
+            )
+            .unwrap();
+            assert_eq!(batch_bytes, 35);
+            assert_eq!(active_buf.len(), 35);
+        }
+
+        let arr = acc.finish().unwrap();
+        let sv = arr.as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(sv.value(0), "compact_view_payload");
+        assert!(sv.is_null(1));
+        assert!(sv.is_null(2));
+        assert_eq!(sv.value(3), "fits_exact_15_b");
     }
 }

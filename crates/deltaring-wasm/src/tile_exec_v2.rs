@@ -37,6 +37,13 @@ pub(crate) struct TileScratchV2 {
     out_col_descs: Vec<WasmColumnDescV2>,
     tile_dlq: Vec<(usize, DlqErrorCode)>,
     saved_marks: Vec<OutColMark>,
+    pub(crate) batch_readback_bytes: usize,
+}
+
+impl TileScratchV2 {
+    pub(crate) fn reset_batch_readback(&mut self) {
+        self.batch_readback_bytes = 0;
+    }
 }
 
 /// Verifies `base + total_slab_bytes` neither overflows `u32` nor exceeds `max_memory_bytes`.
@@ -354,16 +361,18 @@ pub(crate) fn execute_tile_v2(
         },
     )??;
 
+    let saved_readback_bytes = scratch.batch_readback_bytes;
     scratch.saved_marks.clear();
     scratch.saved_marks.extend(accums.iter().map(OutColAccum::mark));
     for ((spec, col_d), acc) in out_specs.iter().zip(&scratch.out_col_descs).zip(accums.iter_mut()) {
         if let Err(err) = readback_column_into_accum(
             handle, config, spec, col_d, tile_start, tile_rows, &row_is_dlq[..tile_rows], batch,
-            &mut scratch.tile_dlq, acc,
+            &mut scratch.tile_dlq, &mut scratch.batch_readback_bytes, acc,
         ) {
             for (a, &mark) in accums.iter_mut().zip(&scratch.saved_marks) {
                 a.rollback_to(mark);
             }
+            scratch.batch_readback_bytes = saved_readback_bytes;
             scratch.tile_dlq.clear();
             return Err(err);
         }

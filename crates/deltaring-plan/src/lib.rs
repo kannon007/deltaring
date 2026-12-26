@@ -17,6 +17,7 @@ mod expr_decimal;
 mod expr_eval;
 pub mod expr_funcs;
 mod expr_kernels;
+mod expr_list;
 mod expr_math;
 mod expr_nested;
 mod expr_str;

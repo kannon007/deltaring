@@ -12,7 +12,8 @@ use deltaring_connector::{
 use super::binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder};
 use super::binlog_fence::{
     fence_mysql_binlog, map_dump_err, parse_host_port, query_master_cursor,
-    send_binlog_dump_blocking, start_mariadb_gtid_dump,
+    send_binlog_dump_blocking, server_gtid_mode_on, start_mariadb_gtid_dump,
+    start_mysql_gtid_dump,
 };
 use super::binlog_sql::ShadowTableFilter;
 use super::flavor::MysqlServerFlavor;
@@ -176,10 +177,11 @@ impl MysqlBinlogStream {
             && (!self.decoder.executed_mariadb_gtids().is_empty() || self.decoder.cursor.file.is_empty());
         if mariadb_gtid_ready {
             start_mariadb_gtid_dump(&mut self.client, &mut self.decoder, self.server_id)?;
-        } else if self.use_gtid && self.server_gtid_mode_on() && !self.decoder.executed_mysql_gtids().is_empty() {
-            // MySQL 8.0 blocking COM_BINLOG_DUMP_GTID (0x1E) using strictly committed executed_gtid_set!
-            let gtid_set = self.decoder.executed_mysql_gtids().clone();
-            self.client.send_binlog_dump_gtid(self.server_id, &gtid_set, false).map_err(map_dump_err)?;
+        } else if self.use_gtid
+            && !self.client.server_flavor().uses_mariadb_gtid()
+            && server_gtid_mode_on(&mut self.client)
+        {
+            start_mysql_gtid_dump(&mut self.client, &mut self.decoder, self.server_id)?;
         } else {
             if self.decoder.cursor.file.is_empty() {
                 let c = query_master_cursor(&mut self.client)?;
@@ -190,15 +192,6 @@ impl MysqlBinlogStream {
         self.dump_active = true;
         self.had_prior_dump = true;
         Ok(())
-    }
-
-    fn server_gtid_mode_on(&mut self) -> bool {
-        if !self.client.server_capabilities().supports_gtid { return false; }
-        self.client
-            .query("SELECT @@gtid_mode")
-            .ok()
-            .and_then(|qr| qr.rows.first().and_then(|r| r.first()).and_then(Option::as_deref).map(|b| b.eq_ignore_ascii_case(b"ON")))
-            .unwrap_or(false)
     }
 
     /// Attempts primary/replica failover cycling through configured endpoints and re-seeking
@@ -338,7 +331,8 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
             if self.binlog_pkt_buf.capacity() > 4 * 1024 * 1024 && self.binlog_pkt_buf.len() < 64 * 1024 {
                 self.binlog_pkt_buf.shrink_to(64 * 1024);
             }
-            match self.client.read_binlog_packet_into(&mut self.binlog_pkt_buf) {
+            let poll_timeout = self.client.config().io_timeout.min(Duration::from_millis(100));
+            match self.client.read_binlog_packet_into_timeout(poll_timeout, &mut self.binlog_pkt_buf) {
                 Ok(Some(pkt)) => {
                     let is_hb = is_heartbeat_event(pkt);
                     match self.decoder.decode_event_ext(pkt) {

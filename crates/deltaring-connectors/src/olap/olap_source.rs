@@ -94,23 +94,19 @@ mod mysql_fe {
         ConnectorError, NamespaceFilter, OpaqueCursor, SourceCapabilities, SourceMetadata,
         SplitCursor, SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec, TlsConfigSpec,
     };
-    use deltaring_core::DeltaBatch;
+    use deltaring_core::{deterministic_hash64, DeltaBatch};
     use serde::{Deserialize, Serialize};
 
     use crate::mysql::{
-        MysqlCatalogSplitAdapter, MysqlClientConfig, MysqlColumnarTextBuilder, MysqlWireClient,
+        MysqlCatalogSplitAdapter, MysqlClientConfig, MysqlColumnarTextBuilder, MysqlRowStreamIter,
+        MysqlWireClient,
     };
 
     /// Parses `"host:port"` (defaulting to port 9030) and connects across a list of FE MySQL endpoints
     /// with automatic dead-FE -> live-FE failover.
     pub fn connect_fe_mysql_with_failover(
-        primary_addr: &str,
-        failover_addrs: &[String],
-        user: &str,
-        password: Option<&str>,
-        database: Option<&str>,
-        connect_timeout: Duration,
-        io_timeout: Duration,
+        primary_addr: &str, failover_addrs: &[String], user: &str, password: Option<&str>,
+        database: Option<&str>, connect_timeout: Duration, io_timeout: Duration,
     ) -> Result<MysqlWireClient, ConnectorError> {
         connect_fe_mysql_with_failover_tls(
             primary_addr, failover_addrs, user, password, database, connect_timeout, io_timeout, None,
@@ -119,38 +115,26 @@ mod mysql_fe {
 
     #[allow(clippy::too_many_arguments)]
     pub fn connect_fe_mysql_with_failover_tls(
-        primary_addr: &str,
-        failover_addrs: &[String],
-        user: &str,
-        password: Option<&str>,
-        database: Option<&str>,
-        connect_timeout: Duration,
-        io_timeout: Duration,
-        tls: Option<&TlsConfigSpec>,
+        primary_addr: &str, failover_addrs: &[String], user: &str, password: Option<&str>,
+        database: Option<&str>, connect_timeout: Duration, io_timeout: Duration, tls: Option<&TlsConfigSpec>,
     ) -> Result<MysqlWireClient, ConnectorError> {
         let mut addrs = vec![primary_addr.trim().to_string()];
         for a in failover_addrs {
             let t = a.trim().to_string();
-            if !t.is_empty() && !addrs.contains(&t) {
-                addrs.push(t);
-            }
+            if !t.is_empty() && !addrs.contains(&t) { addrs.push(t); }
         }
         let mut last_err = String::new();
         for addr in &addrs {
             let (host, port) = split_host_port(addr, 9030)?;
             let mut cfg = MysqlClientConfig::new(host, port, user, database.map(str::to_string));
-            cfg.auth_credential = password.map(str::to_string);
-            cfg.connect_timeout = connect_timeout;
-            cfg.io_timeout = io_timeout;
-            cfg.tls = tls.cloned();
+            (cfg.auth_credential, cfg.connect_timeout, cfg.io_timeout, cfg.tls) =
+                (password.map(str::to_string), connect_timeout, io_timeout, tls.cloned());
             match MysqlWireClient::connect(&cfg) {
                 Ok(client) => return Ok(client),
                 Err(e) => last_err = format!("{addr}: {e}"),
             }
         }
-        Err(ConnectorError::Transport(format!(
-            "all StarRocks/Doris FE MySQL endpoints failed ({last_err})"
-        )))
+        Err(ConnectorError::Transport(format!("all StarRocks/Doris FE MySQL endpoints failed ({last_err})")))
     }
 
     fn split_host_port(raw: &str, default_port: u16) -> Result<(String, u16), ConnectorError> {
@@ -159,9 +143,49 @@ mod mysql_fe {
             .map_err(|e| ConnectorError::InvalidInput(format!("invalid FE MySQL address '{raw}': {e}")))
     }
 
+    fn default_olap_batch_rows() -> usize { 4096 }
+
     #[derive(Serialize, Deserialize)]
     struct OlapPartitionSplit {
         partition_name: String,
+        #[serde(default = "default_olap_batch_rows")]
+        target_rows: usize,
+    }
+
+    /// Tagged mode-sticky split cursor for [`OlapParallelSource`].
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum OlapSplitCursor {
+        Partition { last_partition: String },
+        Fallback { inner: Vec<u8> },
+    }
+
+    struct OlapPartitionBatchIter<'a> {
+        rows: MysqlRowStreamIter<'a>,
+        builder: MysqlColumnarTextBuilder,
+        done: bool,
+    }
+
+    impl Iterator for OlapPartitionBatchIter<'_> {
+        type Item = Result<DeltaBatch, ConnectorError>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if self.done { return None; }
+            loop {
+                match self.rows.next_row_with(|cells| {
+                    self.builder.push_row(cells).map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))
+                }) {
+                    Ok(Some(Some(qb))) => return Some(Ok(qb)),
+                    Ok(Some(None)) => continue,
+                    Ok(None) => {
+                        self.done = true;
+                        return self.builder.flush_batch()
+                            .map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))
+                            .transpose();
+                    }
+                    Err(e) => { self.done = true; return Some(Err(e)); }
+                }
+            }
+        }
     }
 
     /// Parallel split reader for StarRocks / Apache Doris over FE MySQL port (9030) with multi-FE failover.
@@ -171,138 +195,119 @@ mod mysql_fe {
         adapter: MysqlCatalogSplitAdapter<MysqlWireClient>,
         partition_client: MysqlWireClient,
         pipeline_id: u32,
-        cached_partitions: Option<(TableId, Vec<String>)>,
     }
 
     impl OlapParallelSource {
         #[allow(clippy::too_many_arguments)]
         pub fn connect(
-            primary_addr: &str,
-            failover_addrs: &[String],
-            user: &str,
-            password: Option<&str>,
-            database: &str,
-            pipeline_id: u32,
-            connect_timeout: Duration,
-            io_timeout: Duration,
+            primary_addr: &str, failover_addrs: &[String], user: &str, password: Option<&str>,
+            database: &str, pipeline_id: u32, connect_timeout: Duration, io_timeout: Duration,
         ) -> Result<Self, ConnectorError> {
             Self::connect_with_tls(
-                primary_addr, failover_addrs, user, password, database, pipeline_id,
-                connect_timeout, io_timeout, None,
+                primary_addr, failover_addrs, user, password, database, pipeline_id, connect_timeout, io_timeout, None,
             )
         }
 
         #[allow(clippy::too_many_arguments)]
         pub fn connect_with_tls(
-            primary_addr: &str,
-            failover_addrs: &[String],
-            user: &str,
-            password: Option<&str>,
-            database: &str,
-            pipeline_id: u32,
-            connect_timeout: Duration,
-            io_timeout: Duration,
-            tls: Option<&TlsConfigSpec>,
+            primary_addr: &str, failover_addrs: &[String], user: &str, password: Option<&str>,
+            database: &str, pipeline_id: u32, connect_timeout: Duration, io_timeout: Duration, tls: Option<&TlsConfigSpec>,
         ) -> Result<Self, ConnectorError> {
-            let c1 = connect_fe_mysql_with_failover_tls(
-                primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout, tls,
-            )?;
-            let c2 = connect_fe_mysql_with_failover_tls(
-                primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout, tls,
-            )?;
+            let c1 = connect_fe_mysql_with_failover_tls(primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout, tls)?;
+            let c2 = connect_fe_mysql_with_failover_tls(primary_addr, failover_addrs, user, password, Some(database), connect_timeout, io_timeout, tls)?;
             let adapter = MysqlCatalogSplitAdapter::new(c1, pipeline_id, 1).with_consistent_snapshot(false);
-            Ok(Self { adapter, partition_client: c2, pipeline_id, cached_partitions: None })
+            Ok(Self { adapter, partition_client: c2, pipeline_id })
+        }
+
+        fn ensure_partition_client_open(&mut self) -> Result<(), ConnectorError> {
+            if self.partition_client.is_closed() {
+                self.partition_client.reconnect()
+                    .map_err(|e| ConnectorError::Transport(format!("OLAP partition client reconnect failed: {e}")))?;
+            }
+            Ok(())
         }
 
         fn discover_partitions(&mut self, table: &TableId) -> Result<Vec<String>, ConnectorError> {
-            if let Some((ref tid, ref parts)) = self.cached_partitions {
-                if tid == table {
-                    return Ok(parts.clone());
-                }
-            }
-            let sql = format!(
-                "SHOW PARTITIONS FROM `{}`.`{}`",
-                table.namespace.replace('`', "``"),
-                table.name.replace('`', "``")
-            );
+            self.ensure_partition_client_open()?;
+            let sql = format!("SHOW PARTITIONS FROM `{}`.`{}`", table.namespace.replace('`', "``"), table.name.replace('`', "``"));
             let qr = match self.partition_client.query(&sql) {
                 Ok(qr) => qr,
-                Err(e) if e.to_string().to_ascii_lowercase().contains("not partitioned") => {
-                    self.cached_partitions = Some((table.clone(), Vec::new()));
-                    return Ok(Vec::new());
-                }
-                Err(e) => {
-                    return Err(ConnectorError::Transport(format!(
-                        "OLAP SHOW PARTITIONS failed for '{table}': {e}"
-                    )));
-                }
+                Err(e) if e.to_string().to_ascii_lowercase().contains("not partitioned") => return Ok(Vec::new()),
+                Err(e) => return Err(ConnectorError::Transport(format!("OLAP SHOW PARTITIONS failed for '{table}': {e}"))),
             };
-            let name_idx = qr
-                .columns
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case("PartitionName"))
-                .unwrap_or(1);
-            let mut parts = Vec::new();
-            for row in &qr.rows {
-                if let Some(Some(bytes)) = row.get(name_idx) {
-                    if let Ok(name) = std::str::from_utf8(bytes) {
-                        let trimmed = name.trim();
-                        if !trimmed.is_empty() {
-                            parts.push(trimmed.to_string());
-                        }
-                    }
-                }
-            }
-            self.cached_partitions = Some((table.clone(), parts.clone()));
+            let name_idx = qr.columns.iter().position(|c| c.name.eq_ignore_ascii_case("PartitionName")).unwrap_or(1);
+            let mut parts: Vec<String> = qr.rows.iter()
+                .filter_map(|row| row.get(name_idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok()))
+                .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect();
+            parts.sort();
+            parts.dedup();
             Ok(parts)
+        }
+
+        fn make_partition_split(part: String, target_rows: usize) -> Result<(SplitDesc, SplitCursor), ConnectorError> {
+            let split_id = deterministic_hash64(part.as_bytes());
+            let payload = serde_json::to_vec(&OlapPartitionSplit { partition_name: part.clone(), target_rows: target_rows.max(1) })
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            let cur = serde_json::to_vec(&OlapSplitCursor::Partition { last_partition: part })
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            Ok((SplitDesc { split_id, payload }, SplitCursor(cur)))
+        }
+
+        fn next_fallback_split(
+            &mut self, spec: &TableSpec, inner: Option<&SplitCursor>, target_rows: usize,
+        ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+            match self.adapter.next_split(spec, inner, target_rows)? {
+                Some((desc, next_inner)) => {
+                    let wrapped = serde_json::to_vec(&OlapSplitCursor::Fallback { inner: next_inner.0 })
+                        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+                    Ok(Some((desc, SplitCursor(wrapped))))
+                }
+                None => Ok(None),
+            }
         }
     }
 
     impl SourceMetadata for OlapParallelSource {
         fn capabilities(&self) -> SourceCapabilities {
             SourceCapabilities {
-                supports_cdc: false,
-                supports_exported_snapshot: false,
-                emits_full_before_image: false,
-                emits_unchanged_large_cols: true,
+                supports_cdc: false, supports_exported_snapshot: false,
+                emits_full_before_image: false, emits_unchanged_large_cols: true,
             }
         }
-        fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
-            self.adapter.list_tables(filter)
-        }
-        fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
-            self.adapter.table_spec(table)
-        }
+        fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { self.adapter.list_tables(filter) }
+        fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> { self.adapter.table_spec(table) }
     }
 
     impl SplitEnumerator for OlapParallelSource {
         fn next_split(
-            &mut self,
-            spec: &TableSpec,
-            cursor: Option<&SplitCursor>,
-            target_rows: usize,
+            &mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, target_rows: usize,
         ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
-            let parts = self.discover_partitions(&spec.id)?;
-            if parts.len() > 1 {
-                let idx = cursor.map_or(Ok(0usize), |c| {
-                    c.0.as_slice()
-                        .try_into()
-                        .map(|a| u64::from_le_bytes(a) as usize)
-                        .map_err(|_| ConnectorError::Protocol("bad OLAP partition SplitCursor".into()))
-                })?;
-                if idx >= parts.len() {
-                    return Ok(None);
+            match cursor {
+                Some(raw) => {
+                    let parsed: OlapSplitCursor = serde_json::from_slice(&raw.0)
+                        .map_err(|e| ConnectorError::Protocol(format!("bad OLAP SplitCursor: {e}")))?;
+                    match parsed {
+                        OlapSplitCursor::Partition { last_partition } => {
+                            let parts = self.discover_partitions(&spec.id)?;
+                            match parts.into_iter().find(|p| p.as_str() > last_partition.as_str()) {
+                                Some(next_part) => Self::make_partition_split(next_part, target_rows).map(Some),
+                                None => Ok(None),
+                            }
+                        }
+                        OlapSplitCursor::Fallback { inner } => {
+                            let inner_cur = SplitCursor(inner);
+                            self.next_fallback_split(spec, Some(&inner_cur), target_rows)
+                        }
+                    }
                 }
-                let payload = serde_json::to_vec(&OlapPartitionSplit {
-                    partition_name: parts[idx].clone(),
-                })
-                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-                return Ok(Some((
-                    SplitDesc { split_id: idx as u64, payload },
-                    SplitCursor(((idx + 1) as u64).to_le_bytes().to_vec()),
-                )));
+                None => {
+                    let parts = self.discover_partitions(&spec.id)?;
+                    if parts.len() > 1 {
+                        return Self::make_partition_split(parts.into_iter().next().expect("len>1"), target_rows).map(Some);
+                    }
+                    self.next_fallback_split(spec, None, target_rows)
+                }
             }
-            self.adapter.next_split(spec, cursor, target_rows)
         }
 
         fn incremental_high_water(&mut self, table: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
@@ -312,50 +317,23 @@ mod mysql_fe {
 
     impl SplitReader for OlapParallelSource {
         fn read_split(
-            &mut self,
-            spec: &TableSpec,
-            split: &SplitDesc,
+            &mut self, spec: &TableSpec, split: &SplitDesc,
         ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
             if let Ok(ps) = serde_json::from_slice::<OlapPartitionSplit>(&split.payload) {
-                let cols = spec
-                    .schema
-                    .fields()
-                    .iter()
+                self.ensure_partition_client_open()?;
+                let cols = spec.schema.fields().iter()
                     .map(|f| format!("`{}`", f.name().replace('`', "``")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                    .collect::<Vec<_>>().join(", ");
                 let sql = format!(
                     "SELECT {cols} FROM `{}`.`{}` PARTITION(`{}`)",
-                    spec.id.namespace.replace('`', "``"),
-                    spec.id.name.replace('`', "``"),
-                    ps.partition_name.replace('`', "``")
+                    spec.id.namespace.replace('`', "``"), spec.id.name.replace('`', "``"), ps.partition_name.replace('`', "``")
                 );
-                let mut builder = MysqlColumnarTextBuilder::new(
-                    Arc::clone(&spec.schema),
-                    4096,
-                    self.pipeline_id,
-                    1,
-                    split.split_id.saturating_add(1),
-                );
-                let mut batches = Vec::new();
-                self.partition_client
-                    .query_rows_streaming(&sql, |row| {
-                        if let Some(qb) = builder
-                            .push_row(row)
-                            .map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))?
-                        {
-                            batches.push(qb);
-                        }
-                        Ok(())
-                    })
+                let rows = self.partition_client.query_rows_iter(&sql)
                     .map_err(|e| ConnectorError::Transport(format!("OLAP partition read failed: {e}")))?;
-                if let Some(qb) = builder
-                    .flush_batch()
-                    .map_err(|e| ConnectorError::Transport(format!("OLAP decode rows failed: {e}")))?
-                {
-                    batches.push(qb);
-                }
-                return Ok(Box::new(batches.into_iter().map(Ok)));
+                let builder = MysqlColumnarTextBuilder::new(
+                    Arc::clone(&spec.schema), ps.target_rows.max(1), self.pipeline_id, 1, split.split_id.saturating_add(1),
+                );
+                return Ok(Box::new(OlapPartitionBatchIter { rows, builder, done: false }));
             }
             self.adapter.read_split(spec, split)
         }
@@ -363,7 +341,10 @@ mod mysql_fe {
 }
 
 #[cfg(feature = "mysql")]
-pub use mysql_fe::{connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource};
+pub use mysql_fe::{
+    connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource,
+    OlapSplitCursor,
+};
 
 #[cfg(test)]
 mod tests {

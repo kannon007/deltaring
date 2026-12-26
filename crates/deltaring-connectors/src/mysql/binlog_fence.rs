@@ -80,6 +80,40 @@ pub(super) fn start_mariadb_gtid_dump(
     send_binlog_dump_blocking(client, server_id, "", 4).map_err(map_dump_err)
 }
 
+/// Returns `true` when the connected MySQL server advertises GTID support and `@@gtid_mode = ON`.
+pub(super) fn server_gtid_mode_on(client: &mut MysqlWireClient) -> bool {
+    if !client.server_capabilities().supports_gtid {
+        return false;
+    }
+    client
+        .query("SELECT @@gtid_mode")
+        .ok()
+        .and_then(|qr| {
+            qr.rows
+                .first()
+                .and_then(|r| r.first())
+                .and_then(Option::as_deref)
+                .map(|b| b.trim_ascii().eq_ignore_ascii_case(b"ON"))
+        })
+        .unwrap_or(false)
+}
+
+/// Performs MySQL 8.0+ GTID fresh-start bootstrap and unconditionally starts blocking
+/// `COM_BINLOG_DUMP_GTID (0x1E)` (including with an empty `MysqlGtidSet` on a virgin primary),
+/// never falling back to file+pos `COM_BINLOG_DUMP`.
+pub(crate) fn start_mysql_gtid_dump(
+    client: &mut MysqlWireClient,
+    decoder: &mut MysqlBinlogDecoder,
+    server_id: u32,
+) -> Result<(), ConnectorError> {
+    if decoder.cursor.file.is_empty() && decoder.executed_mysql_gtids().is_empty() {
+        let c = query_master_cursor(client)?;
+        decoder.reset_cursors(c);
+    }
+    let gtid_set = decoder.executed_mysql_gtids().clone();
+    client.send_binlog_dump_gtid(server_id, &gtid_set, false).map_err(map_dump_err)
+}
+
 /// Returns `true` when querying `information_schema.innodb_trx` failed because the view is
 /// unavailable or the user lacks `PROCESS` / `SELECT` privilege on it (safe to skip drain).
 pub(super) fn is_innodb_trx_inaccessible_error(err: &MysqlError) -> bool {

@@ -9,7 +9,7 @@ use deltaring_connector::{
 pub use crate::olap::olap_source::extract_batch_date_days;
 
 use crate::error::LakehouseError;
-use crate::olap::olap_reflect::{parse_olap_describe_table, OlapDescribeRow};
+use crate::olap::olap_reflect::{parse_olap_describe_table, OlapDescribeRow, OlapKeyModel};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum OlapDialect {
@@ -36,6 +36,14 @@ pub trait OlapDdlExecutor {
         _table: &str,
     ) -> Result<Option<Vec<OlapDescribeRow>>, LakehouseError> {
         Ok(None)
+    }
+    /// Optional live `DESCRIBE db.table ALL` reflection returning column rows and exact OLAP key model.
+    fn describe_table_with_key_model(
+        &mut self,
+        database: &str,
+        table: &str,
+    ) -> Result<Option<(Vec<OlapDescribeRow>, OlapKeyModel)>, LakehouseError> {
+        Ok(self.describe_table(database, table)?.map(|rows| (rows, OlapKeyModel::LegacyInfer)))
     }
     /// Optional live `DESCRIBE` reflection preventing restart amnesia (automatically uses [`Self::describe_table`]).
     fn inspect_existing_schema(

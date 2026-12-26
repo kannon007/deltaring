@@ -63,6 +63,7 @@ pub trait StarRocksTransport {
     fn pre_commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError>;
     fn commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError>;
     fn abort(&mut self, label: &str, txn_id: Option<i64>) -> Result<(), LakehouseError>;
+    fn set_dialect(&mut self, _dialect: crate::olap::OlapDialect) {}
 }
 
 #[derive(Debug)]
@@ -278,7 +279,7 @@ impl<T: StarRocksTransport> StarRocks2PcCommitter<T> {
         self.transport.abort(&label, txn_id)
     }
 
-    fn abort_or_force_reset(&mut self, primary: LakehouseError) -> LakehouseError {
+    pub(crate) fn abort_or_force_reset(&mut self, primary: LakehouseError) -> LakehouseError {
         match self.abort() {
             Ok(()) => primary,
             Err(abort_err) => {

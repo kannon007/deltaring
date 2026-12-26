@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::fmt;
-use std::io::{Read, Write};
 use std::time::Duration;
 
 use deltaring_connector::{ConnectorError, TlsConfigSpec, TlsModeSpec};
@@ -13,8 +12,8 @@ pub(crate) use super::auth_codec::{
 };
 use super::compat::MysqlServerCapabilities;
 use super::flavor::{apply_startup_session_setup, MysqlServerFlavor};
-use super::gtid::MysqlGtidSet;
 use super::rsa_oaep::encrypt_caching_sha2_rsa;
+use super::wire_stream::{read_packet_raw, read_packet_raw_into, write_packet_raw};
 use crate::tcp_util::connect_sync_tcp;
 use crate::tls_transport::{BufferedTransport, SyncTransport};
 
@@ -27,8 +26,8 @@ const CLIENT_SSL: u32 = 0x0000_0800;
 const CLIENT_TRANSACTIONS: u32 = 0x0000_2000;
 const CLIENT_SECURE_CONNECTION: u32 = 0x0000_8000;
 const CLIENT_PLUGIN_AUTH: u32 = 0x0008_0000;
-const MAX_MYSQL_PACKET_BYTES: usize = 64 * 1024 * 1024;
-const MAX_MYSQL_COLUMNS: usize = 4096;
+pub(super) const MAX_MYSQL_PACKET_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_MYSQL_COLUMNS: usize = 4096;
 
 #[derive(Debug)]
 pub enum MysqlError { Protocol(String), Server { code: u16, sqlstate: String, message: String }, Io(String) }
@@ -77,14 +76,20 @@ pub struct MysqlQueryColumn { pub name: String, pub col_type: u8, pub flags: u16
 pub type MysqlColumnMeta = MysqlQueryColumn;
 
 #[inline]
-fn wire_to_conn(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
+pub(super) fn wire_to_conn(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MysqlQueryResult { pub columns: Vec<MysqlQueryColumn>, pub rows: Vec<Vec<Option<Vec<u8>>>>, pub affected_rows: u64 }
 
 pub struct MysqlWireClient {
-    cfg: MysqlClientConfig, stream: BufferedTransport, server_version: String,
-    capabilities: MysqlServerCapabilities, server_caps: u32, closed: bool, ensured_ledgers: HashSet<String>,
+    pub(super) cfg: MysqlClientConfig,
+    pub(super) stream: BufferedTransport,
+    pub(super) active_read_timeout: Option<Duration>,
+    server_version: String,
+    capabilities: MysqlServerCapabilities,
+    server_caps: u32,
+    pub(super) closed: bool,
+    ensured_ledgers: HashSet<String>,
 }
 
 impl MysqlWireClient {
@@ -125,8 +130,9 @@ impl MysqlWireClient {
         };
         let capabilities = MysqlServerCapabilities::from_handshake(&hs.server_version);
         let mut client = Self {
-            cfg: cfg.clone(), stream: BufferedTransport::new(transport), server_version: hs.server_version,
-            capabilities, server_caps: hs.server_caps, closed: false, ensured_ledgers: HashSet::new(),
+            cfg: cfg.clone(), stream: BufferedTransport::new(transport), active_read_timeout: Some(cfg.io_timeout),
+            server_version: hs.server_version, capabilities, server_caps: hs.server_caps,
+            closed: false, ensured_ledgers: HashSet::new(),
         };
         client.finish_handshake(cfg, flags, next_seq, has_plugin_auth, &hs.plugin_name, hs.seed)?;
         apply_startup_session_setup(&mut client)?;
@@ -143,8 +149,13 @@ impl MysqlWireClient {
     pub fn open_sibling(&self) -> Result<Self, MysqlError> { Self::connect(&self.cfg) }
     pub fn reconnect(&mut self) -> Result<(), MysqlError> {
         let fresh = Self::connect(&self.cfg)?;
-        (self.stream, self.server_version, self.capabilities, self.server_caps, self.closed) =
-            (fresh.stream, fresh.server_version, fresh.capabilities, fresh.server_caps, false);
+        (
+            self.stream, self.active_read_timeout, self.server_version,
+            self.capabilities, self.server_caps, self.closed,
+        ) = (
+            fresh.stream, fresh.active_read_timeout, fresh.server_version,
+            fresh.capabilities, fresh.server_caps, false,
+        );
         Ok(())
     }
     pub fn reconnect_to(&mut self, host: &str, port: u16) -> Result<(), MysqlError> {
@@ -318,77 +329,20 @@ impl MysqlWireClient {
         Ok((columns, 0))
     }
 
-    pub fn send_binlog_dump_gtid(&mut self, server_id: u32, gtid_set: &MysqlGtidSet, nonblock: bool) -> Result<(), MysqlError> {
-        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-        let pkt = gtid_set.encode_binlog_dump_gtid_packet(server_id, nonblock);
-        self.write_packet(0, &pkt)
+    pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
+        write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; })
     }
-
-    pub fn read_binlog_packet_into<'a>(&mut self, pkt: &'a mut Vec<u8>) -> Result<Option<&'a [u8]>, MysqlError> {
-        if self.closed { return Err(MysqlError::Protocol("MysqlWireClient is closed".into())); }
-        read_packet_raw_into(&mut self.stream, pkt).map_err(|(e, ok)| { if !ok { self.closed = true; } e })?;
-        match pkt.first() {
-            Some(&0x00) => Ok(Some(&pkt[1..])),
-            Some(&0xFE) if pkt.len() < 9 => Ok(None),
-            Some(&0xFF) => Err(parse_err_packet(pkt)),
-            other => Err(MysqlError::Protocol(format!("unexpected binlog packet marker {other:?}"))),
-        }
+    pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> {
+        self.ensure_read_timeout(self.cfg.io_timeout).inspect_err(|_| { self.closed = true; })?;
+        read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; })
     }
-    pub fn read_binlog_packet(&mut self) -> Result<Option<Vec<u8>>, MysqlError> {
-        let mut pkt = Vec::new();
-        if self.read_binlog_packet_into(&mut pkt)?.is_some() { pkt.remove(0); Ok(Some(pkt)) } else { Ok(None) }
+    fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> {
+        self.ensure_read_timeout(self.cfg.io_timeout).inspect_err(|_| { self.closed = true; })?;
+        read_packet_raw_into(&mut self.stream, buf).map(|_| ()).map_err(|(e, _)| { self.closed = true; e })
     }
-    pub fn write_packet(&mut self, seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> { write_packet_raw(&mut self.stream, seq_id, payload).inspect_err(|_| { self.closed = true; }) }
-    pub fn read_packet(&mut self) -> Result<(u8, Vec<u8>), MysqlError> { read_packet_raw(&mut self.stream).inspect_err(|_| { self.closed = true; }) }
-    fn read_packet_into_mysql(&mut self, buf: &mut Vec<u8>) -> Result<(), MysqlError> { read_packet_raw_into(&mut self.stream, buf).map(|_| ()).map_err(|(e, _)| { self.closed = true; e }) }
-    fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> { self.read_packet_into_mysql(buf).map_err(wire_to_conn) }
-}
-
-fn write_packet_raw<W: Write>(stream: &mut W, mut seq_id: u8, payload: &[u8]) -> Result<(), MysqlError> {
-    if payload.len() > MAX_MYSQL_PACKET_BYTES { return Err(MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into())); }
-    let mut rem = payload;
-    loop {
-        let chunk_len = rem.len().min(0xFF_FFFF);
-        let hdr = [(chunk_len & 0xFF) as u8, ((chunk_len >> 8) & 0xFF) as u8, ((chunk_len >> 16) & 0xFF) as u8, seq_id];
-        stream.write_all(&hdr).and_then(|()| stream.write_all(&rem[..chunk_len])).map_err(|e| MysqlError::Io(e.to_string()))?;
-        seq_id = seq_id.wrapping_add(1);
-        rem = &rem[chunk_len..];
-        if chunk_len < 0xFF_FFFF { break; }
+    pub(super) fn read_packet_into(&mut self, buf: &mut Vec<u8>) -> Result<(), ConnectorError> {
+        self.read_packet_into_mysql(buf).map_err(wire_to_conn)
     }
-    stream.flush().map_err(|e| MysqlError::Io(e.to_string()))
-}
-
-fn read_packet_raw_into<R: Read>(stream: &mut R, out: &mut Vec<u8>) -> Result<u8, (MysqlError, bool)> {
-    use std::io::ErrorKind;
-    out.clear();
-    let mut last_seq;
-    loop {
-        let (mut hdr, mut got) = ([0u8; 4], 0usize);
-        while got < 4 {
-            match stream.read(&mut hdr[got..]) {
-                Ok(0) => return Err((MysqlError::Io("read packet header: failed to fill whole buffer".into()), false)),
-                Ok(n) => got += n,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    let intact = out.is_empty() && got == 0 && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock);
-                    return Err((MysqlError::Io(format!("read packet header: {e}")), intact));
-                }
-            }
-        }
-        let len = usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
-        last_seq = hdr[3];
-        if out.len() + len > MAX_MYSQL_PACKET_BYTES { return Err((MysqlError::Protocol("MySQL packet exceeds 64 MiB limit".into()), false)); }
-        let prev = out.len();
-        out.resize(prev + len, 0);
-        if len > 0 { stream.read_exact(&mut out[prev..]).map_err(|e| (MysqlError::Io(format!("read packet body: {e}")), false))?; }
-        if len < 0xFF_FFFF { break; }
-    }
-    Ok(last_seq)
-}
-
-fn read_packet_raw<R: Read>(stream: &mut R) -> Result<(u8, Vec<u8>), MysqlError> {
-    let mut out = Vec::new();
-    Ok((read_packet_raw_into(stream, &mut out).map_err(|(e, _)| e)?, out))
 }
 
 #[cfg(test)]

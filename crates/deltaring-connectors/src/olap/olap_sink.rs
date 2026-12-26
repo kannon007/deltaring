@@ -23,7 +23,7 @@ pub use crate::olap::olap_ddl::{
 };
 use crate::olap::olap_reflect::{
     align_record_batch, build_delete_by_key_op_batch, build_ordered_op_batch,
-    parse_olap_describe_table,
+    parse_olap_describe_table_with_meta,
 };
 use crate::olap::starrocks::{
     BeginEpochOutcome, StarRocks2PcCommitter, StarRocksTransport, StarRocksTxnState,
@@ -54,6 +54,7 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
         let (db, tbl) = (database.into(), table.into());
         let tbl_ord = ((deterministic_hash64(format!("{db}.{tbl}").as_bytes()) as u32) & 0x7FFF_FFFF).max(1);
         committer.set_table_ord(tbl_ord);
+        committer.transport_mut().set_dialect(dialect);
         Self {
             dialect, table_id: TableId::new(db, tbl), drop_policy: DropColumnPolicy::KeepNullable,
             target_schema: None, pk_columns: Vec::new(), has_unique_key: true, inspected_once: false,
@@ -88,14 +89,12 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
     fn refresh_live_schema_if_needed(&mut self) -> Result<(), LakehouseError> {
         if !self.inspected_once && self.target_schema.is_none() {
             self.inspected_once = true;
-            if let Some(rows) = self.ddl.describe_table(&self.table_id.namespace, &self.table_id.name)? {
-                let spec = parse_olap_describe_table(self.table_id.clone(), &rows)?;
+            if let Some((rows, key_model)) = self.ddl.describe_table_with_key_model(&self.table_id.namespace, &self.table_id.name)? {
+                let spec = parse_olap_describe_table_with_meta(self.table_id.clone(), self.dialect, key_model, &rows)?;
                 self.has_unique_key = !spec.pk_columns.is_empty();
                 self.pk_columns = spec.pk_columns;
                 self.target_schema = Some(spec.schema);
-            } else if let Some(live) =
-                self.ddl.inspect_existing_schema(&self.table_id.namespace, &self.table_id.name)?
-            {
+            } else if let Some(live) = self.ddl.inspect_existing_schema(&self.table_id.namespace, &self.table_id.name)? {
                 self.target_schema = Some(live);
             }
         }
@@ -167,8 +166,8 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> SinkSchemaAdmin for OlapTableSin
     fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
     fn inspect_table(&mut self, table: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
-        if let Some(rows) = self.ddl.describe_table(&table.namespace, &table.name)? {
-            let spec = parse_olap_describe_table(table.clone(), &rows)?;
+        if let Some((rows, key_model)) = self.ddl.describe_table_with_key_model(&table.namespace, &table.name)? {
+            let spec = parse_olap_describe_table_with_meta(table.clone(), self.dialect, key_model, &rows)?;
             if table == &self.table_id {
                 self.inspected_once = true;
                 self.has_unique_key = !spec.pk_columns.is_empty();
@@ -323,7 +322,11 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
             }
         } else {
             if self.committer.state() == StarRocksTxnState::Prepared {
-                self.committer.pre_commit()?;
+                if let Err(e) = self.committer.pre_commit() {
+                    let combined = self.committer.abort_or_force_reset(e);
+                    (self.epoch_txn_started, self.pending_epoch) = (false, None);
+                    return Err(combined.into());
+                }
             }
             OlapPreparedPayload {
                 label: txn_label.to_string(), txn_id: self.committer.active_txn_id(), epoch_id,

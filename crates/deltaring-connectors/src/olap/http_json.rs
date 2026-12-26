@@ -10,10 +10,64 @@ use arrow_array::{
     TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt16Array,
     UInt32Array, UInt64Array, UInt8Array,
 };
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, Schema, TimeUnit};
+use deltaring_connector::ORDERED_OP_COLUMN;
 use deltaring_core::civil_from_days;
 
 use crate::error::LakehouseError;
+use crate::olap::olap_ddl::OlapDialect;
+use crate::olap::olap_reflect::OlapKeyModel;
+
+/// Builds Stream Load `columns` and optional `jsonpaths` headers for StarRocks / Apache Doris.
+pub(crate) fn build_stream_load_column_headers(schema: &Schema, dialect: OlapDialect) -> (String, Option<String>) {
+    let is_bin = |dt: &DataType| matches!(dt, DataType::Binary | DataType::LargeBinary | DataType::BinaryView);
+    if dialect != OlapDialect::StarRocks || !schema.fields().iter().any(|f| is_bin(f.data_type())) {
+        let cols = schema.fields().iter().map(|f| {
+            let n = f.name().as_str();
+            if n == ORDERED_OP_COLUMN { n.to_string() } else { format!("`{}`", n.replace('`', "``")) }
+        }).collect::<Vec<_>>().join(",");
+        return (cols, None);
+    }
+    let (mut paths, mut cols) = (Vec::with_capacity(schema.fields().len()), Vec::with_capacity(schema.fields().len() * 2));
+    for (i, f) in schema.fields().iter().enumerate() {
+        let name = f.name().as_str();
+        paths.push(format!("$.{name}"));
+        if name == ORDERED_OP_COLUMN {
+            cols.push(name.to_string());
+        } else {
+            let esc = name.replace('`', "``");
+            if is_bin(f.data_type()) {
+                let mut tmp = format!("__dr_hex_{i}");
+                while schema.index_of(&tmp).is_ok() { tmp.push('_'); }
+                cols.push(format!("`{tmp}`"));
+                cols.push(format!("`{esc}`=unhex(`{tmp}`)"));
+            } else {
+                cols.push(format!("`{esc}`"));
+            }
+        }
+    }
+    (cols.join(","), Some(serde_json::to_string(&paths).expect("jsonpaths serialization")))
+}
+
+#[cfg(feature = "mysql")]
+fn parse_olap_index_keys_type(raw: &str) -> Option<OlapKeyModel> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up.contains("PRIMARY") { Some(OlapKeyModel::Primary) }
+    else if up.contains("UNIQUE") { Some(OlapKeyModel::Unique) }
+    else if up.contains("DUP") { Some(OlapKeyModel::Duplicate) }
+    else if up.contains("AGG") { Some(OlapKeyModel::Aggregate) }
+    else { None }
+}
+
+#[cfg(feature = "mysql")]
+fn parse_olap_key_model_from_ddl(ddl: &str) -> Option<OlapKeyModel> {
+    let c: String = ddl.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
+    if c.contains("primary key(") || c.contains("primary key (") { Some(OlapKeyModel::Primary) }
+    else if c.contains("unique key(") || c.contains("unique key (") { Some(OlapKeyModel::Unique) }
+    else if c.contains("duplicate key(") || c.contains("duplicate key (") { Some(OlapKeyModel::Duplicate) }
+    else if c.contains("aggregate key(") || c.contains("aggregate key (") { Some(OlapKeyModel::Aggregate) }
+    else { None }
+}
 
 /// Serializes an Arrow [`RecordBatch`] into UTF-8 newline-delimited JSON objects (JSON Lines)
 /// suitable for StarRocks/Doris HTTP Stream Load (`format: json`, `read_json_by_line: true`).
@@ -201,48 +255,83 @@ pub struct MysqlOlapDdlExecutor {
 
 #[cfg(feature = "mysql")]
 impl MysqlOlapDdlExecutor {
-    pub fn new(client: crate::mysql::MysqlWireClient) -> Self {
-        Self { client }
+    pub fn new(client: crate::mysql::MysqlWireClient) -> Self { Self { client } }
+
+    fn key_model_from_show_create(&mut self, database: &str, table: &str) -> OlapKeyModel {
+        let sql = format!("SHOW CREATE TABLE `{}`.`{}`", database.replace('`', "``"), table.replace('`', "``"));
+        let Ok(qr) = self.client.query(&sql) else { return OlapKeyModel::LegacyInfer; };
+        let ddl = qr.rows.first().and_then(|r| r.get(1).or_else(|| r.first()))
+            .and_then(Option::as_deref).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+        parse_olap_key_model_from_ddl(&ddl).unwrap_or(OlapKeyModel::LegacyInfer)
     }
+}
+
+#[cfg(feature = "mysql")]
+fn is_table_missing_err(err: &crate::mysql::MysqlError) -> bool {
+    matches!(err, crate::mysql::MysqlError::Server { code: 1146 | 5064, .. })
+        || { let l = err.to_string().to_ascii_lowercase(); l.contains("does not exist") || l.contains("unknown table") }
 }
 
 #[cfg(feature = "mysql")]
 impl crate::olap::OlapDdlExecutor for MysqlOlapDdlExecutor {
     fn execute_ddl(&mut self, sql: &str) -> Result<(), LakehouseError> {
-        self.client
-            .execute(sql)
-            .map(|_| ())
-            .map_err(|e| LakehouseError::Transport(format!("OLAP FE DDL failed: {e}")))
+        self.client.execute(sql).map(|_| ()).map_err(|e| LakehouseError::Transport(format!("OLAP FE DDL failed: {e}")))
     }
 
-    fn describe_table(
-        &mut self,
-        database: &str,
-        table: &str,
-    ) -> Result<Option<Vec<crate::olap::OlapDescribeRow>>, LakehouseError> {
-        let sql = format!(
-            "DESCRIBE `{}`.`{}`",
-            database.replace('`', "``"),
-            table.replace('`', "``")
-        );
+    fn describe_table(&mut self, database: &str, table: &str) -> Result<Option<Vec<crate::olap::OlapDescribeRow>>, LakehouseError> {
+        let sql = format!("DESCRIBE `{}`.`{}`", database.replace('`', "``"), table.replace('`', "``"));
         let qr = match self.client.query(&sql) {
             Ok(res) => res,
-            Err(crate::mysql::MysqlError::Server { code: 1146 | 5064, .. }) => return Ok(None),
-            Err(e) if e.to_string().to_ascii_lowercase().contains("does not exist") => return Ok(None),
+            Err(ref e) if is_table_missing_err(e) => return Ok(None),
             Err(e) => return Err(LakehouseError::Transport(format!("OLAP DESCRIBE failed: {e}"))),
         };
-        let cell = |row: &[Option<Vec<u8>>], i: usize| -> String {
-            row.get(i)
-                .and_then(Option::as_deref)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default()
+        let cell = |r: &[Option<Vec<u8>>], i: usize| r.get(i).and_then(Option::as_deref).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+        Ok(Some(qr.rows.iter().map(|r| crate::olap::OlapDescribeRow::new(cell(r, 0), cell(r, 1), cell(r, 2), cell(r, 3))).collect()))
+    }
+
+    fn describe_table_with_key_model(
+        &mut self, database: &str, table: &str,
+    ) -> Result<Option<(Vec<crate::olap::OlapDescribeRow>, OlapKeyModel)>, LakehouseError> {
+        let sql = format!("DESCRIBE `{}`.`{}` ALL", database.replace('`', "``"), table.replace('`', "``"));
+        let qr = match self.client.query(&sql) {
+            Ok(res) => res,
+            Err(ref e) if is_table_missing_err(e) => return Ok(None),
+            Err(_) => {
+                let Some(rows) = self.describe_table(database, table)? else { return Ok(None); };
+                return Ok(Some((rows, self.key_model_from_show_create(database, table))));
+            }
         };
-        let rows = qr
-            .rows
-            .iter()
-            .map(|r| crate::olap::OlapDescribeRow::new(cell(r, 0), cell(r, 1), cell(r, 2), cell(r, 3)))
-            .collect();
-        Ok(Some(rows))
+        let col_pos = |name: &str| qr.columns.iter().position(|c| c.name.eq_ignore_ascii_case(name));
+        let (idx_name_col, keys_type_col) = (col_pos("IndexName"), col_pos("IndexKeysType"));
+        let field_col = col_pos("Field").unwrap_or(if keys_type_col.is_some() { 2 } else { 0 });
+        let (type_col, null_col, key_col) = (
+            col_pos("Type").unwrap_or(field_col + 1),
+            col_pos("Null").unwrap_or(field_col + 2),
+            col_pos("Key").unwrap_or(field_col + 3),
+        );
+        let cell = |r: &[Option<Vec<u8>>], i: usize| r.get(i).and_then(Option::as_deref).map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+        let (mut rows, mut base_idx, mut key_model) = (Vec::new(), None::<String>, None);
+        for r in &qr.rows {
+            let field = cell(r, field_col);
+            if field.trim().is_empty() {
+                if !rows.is_empty() { break; }
+                continue;
+            }
+            if let Some(ic) = idx_name_col {
+                let trimmed = cell(r, ic).trim().to_string();
+                if !trimmed.is_empty() {
+                    if base_idx.as_deref().is_some_and(|b| !b.eq_ignore_ascii_case(&trimmed)) || (base_idx.is_none() && !rows.is_empty()) { break; }
+                    if base_idx.is_none() { base_idx = Some(trimmed); }
+                }
+            }
+            if key_model.is_none() {
+                key_model = keys_type_col.and_then(|kc| parse_olap_index_keys_type(&cell(r, kc)));
+            }
+            rows.push(crate::olap::OlapDescribeRow::new(field, cell(r, type_col), cell(r, null_col), cell(r, key_col)));
+        }
+        if rows.is_empty() { return Ok(None); }
+        let km = key_model.unwrap_or_else(|| self.key_model_from_show_create(database, table));
+        Ok(Some((rows, km)))
     }
 }
 

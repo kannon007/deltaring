@@ -8,11 +8,12 @@ use std::fmt;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use deltaring_connector::{TlsConfigSpec, ORDERED_OP_COLUMN};
+use deltaring_connector::TlsConfigSpec;
 
 use crate::error::LakehouseError;
 use crate::http_sync::{HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
-use crate::olap::http_json::write_record_batch_to_json_lines_into;
+use crate::olap::http_json::{build_stream_load_column_headers, write_record_batch_to_json_lines_into};
+use crate::olap::olap_ddl::OlapDialect;
 use crate::olap::starrocks::{BeginTxnResponse, StarRocksTransport};
 
 const MAX_STARROCKS_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -76,6 +77,7 @@ impl HttpStarRocksConfig {
 
 pub struct HttpStarRocksTransport {
     cfg: HttpStarRocksConfig,
+    dialect: OlapDialect,
     endpoints: Vec<String>,
     active_idx: usize,
     auth: HttpAuth,
@@ -118,7 +120,16 @@ impl HttpStarRocksTransport {
         })?
         .with_cross_origin_redirect_auth(true);
         let auth = HttpAuth::Basic { user: cfg.user.clone(), password: cfg.password.clone() };
-        Ok(Self { cfg, endpoints, active_idx: 0, auth, http, json_buf: Vec::new() })
+        Ok(Self { cfg, dialect: OlapDialect::StarRocks, endpoints, active_idx: 0, auth, http, json_buf: Vec::new() })
+    }
+
+    pub fn with_dialect(mut self, dialect: OlapDialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    pub fn dialect(&self) -> OlapDialect {
+        self.dialect
     }
 
     /// Returns the currently pinned healthy FE HTTP endpoint.
@@ -221,36 +232,22 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let txn_s = txn_id.to_string();
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
-        let cols = batch
-            .schema()
-            .fields()
-            .iter()
-            .map(|f| {
-                let name = f.name().as_str();
-                if name == ORDERED_OP_COLUMN {
-                    name.to_string()
-                } else {
-                    format!("`{}`", name.replace('`', "``"))
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
+        let (cols, jsonpaths) = build_stream_load_column_headers(batch.schema().as_ref(), self.dialect);
+        let mut hdrs = vec![
+            ("db", db.as_str()),
+            ("table", tbl.as_str()),
+            ("label", label),
+            ("txn_id", txn_s.as_str()),
+            ("format", "json"),
+            ("read_json_by_line", "true"),
+            ("max_filter_ratio", "0"),
+            ("columns", cols.as_str()),
+        ];
+        if let Some(ref jp) = jsonpaths {
+            hdrs.push(("jsonpaths", jp.as_str()));
+        }
         // Never auto-retry ambiguous /api/transaction/load on a second FE inside the same txn_id.
-        let send_res = self.put_follow_307(
-            "/api/transaction/load",
-            &[
-                ("db", &db),
-                ("table", &tbl),
-                ("label", label),
-                ("txn_id", &txn_s),
-                ("format", "json"),
-                ("read_json_by_line", "true"),
-                ("max_filter_ratio", "0"),
-                ("columns", &cols),
-            ],
-            &buf,
-            false,
-        );
+        let send_res = self.put_follow_307("/api/transaction/load", &hdrs, &buf, false);
         buf.clear();
         if buf.capacity() > MAX_RETAINED_JSON_BUF_BYTES { buf.shrink_to(MAX_RETAINED_JSON_BUF_BYTES); }
         self.json_buf = buf;
@@ -277,10 +274,17 @@ impl StarRocksTransport for HttpStarRocksTransport {
             b"",
             true,
         )?;
-        if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("StarRocks prepare failed: {v}")));
+        let status = v["Status"].as_str().unwrap_or("");
+        let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
+        if status.eq_ignore_ascii_case("OK")
+            || status.eq_ignore_ascii_case("PRECOMMITTED")
+            || msg_low.contains("already prepared")
+            || msg_low.contains("precommitted")
+            || msg_low.contains("pre-committed")
+        {
+            return Ok(());
         }
-        Ok(())
+        Err(LakehouseError::Transport(format!("StarRocks prepare failed: {v}")))
     }
 
     fn commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError> {
@@ -335,6 +339,10 @@ impl StarRocksTransport for HttpStarRocksTransport {
             return Ok(());
         }
         Err(LakehouseError::Transport(format!("StarRocks rollback failed: {v}")))
+    }
+
+    fn set_dialect(&mut self, dialect: OlapDialect) {
+        self.dialect = dialect;
     }
 }
 
@@ -453,6 +461,7 @@ mod tests {
     fn doris_label_already_exists_finished_and_backtick_quoted_columns_header() {
         use crate::olap::starrocks::{BeginEpochOutcome, StarRocks2PcCommitter};
         use arrow_array::UInt8Array;
+        use deltaring_connector::ORDERED_OP_COLUMN;
 
         let fe = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = fe.local_addr().unwrap();

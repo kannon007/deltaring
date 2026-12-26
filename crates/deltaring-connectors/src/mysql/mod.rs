@@ -9,6 +9,7 @@ mod binlog_fence;
 pub mod binlog_row;
 pub mod binlog_sql;
 pub mod binlog_stream;
+mod binlog_temporal;
 mod binlog_xa;
 pub mod compat;
 mod decimal_bin;
@@ -27,6 +28,7 @@ pub mod source;
 pub mod split_cursor;
 pub mod types;
 pub mod wire;
+pub mod wire_stream;
 
 pub use binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder, MysqlBinlogStream};
 pub use binlog_compress::StreamingPayloadEventReader;
@@ -59,3 +61,4 @@ pub use wire::{
     MysqlClientConfig, MysqlColumnMeta, MysqlError, MysqlQueryColumn, MysqlQueryResult,
     MysqlWireClient,
 };
+pub use wire_stream::MysqlRowStreamIter;

@@ -21,7 +21,8 @@ pub use olap_ddl::{
 };
 pub use olap_reflect::{
     align_record_batch, build_delete_by_key_op_batch, build_ordered_op_batch,
-    parse_olap_describe_table, parse_olap_sql_type, OlapDescribeRow,
+    parse_olap_describe_table, parse_olap_describe_table_with_meta, parse_olap_sql_type,
+    parse_olap_sql_type_for_dialect, OlapDescribeRow, OlapKeyModel,
 };
 pub use olap_sink::{
     arrow_type_to_olap_sql, field_to_olap_sql, render_olap_alter_table_sql,
@@ -29,7 +30,10 @@ pub use olap_sink::{
 };
 pub use olap_source::extract_batch_date_days;
 #[cfg(feature = "mysql")]
-pub use olap_source::{connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource};
+pub use olap_source::{
+    connect_fe_mysql_with_failover, connect_fe_mysql_with_failover_tls, OlapParallelSource,
+    OlapSplitCursor,
+};
 pub use starrocks::{
     starrocks_txn_label, BeginEpochOutcome, BeginTxnResponse, StarRocks2PcCommitter,
     StarRocksCommitReceipt, StarRocksTransport, StarRocksTxnState,

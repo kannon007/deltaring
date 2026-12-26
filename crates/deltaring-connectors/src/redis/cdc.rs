@@ -161,7 +161,8 @@ impl RedisCdcStream {
             args.extend(streams.iter().map(String::as_str));
             args.extend(ids.iter().map(String::as_str));
 
-            let Some(reply) = self.exec_xread_with_redirects(&host, port, &args)? else {
+            let route_key = streams.first().map_or(&[][..], String::as_bytes);
+            let Some(reply) = self.exec_xread_with_redirects(&host, port, route_key, &args)? else {
                 continue;
             };
             for (stream_name, entries) in parse_xread_stream_blocks(reply)? {
@@ -174,71 +175,50 @@ impl RedisCdcStream {
     }
 
     fn exec_xread_with_redirects(
-        &mut self,
-        init_host: &str,
-        init_port: u16,
-        args: &[&str],
+        &mut self, init_host: &str, init_port: u16, route_key: &[u8], args: &[&str],
     ) -> Result<Option<RespValue>, ConnectorError> {
-        let (mut cur_host, mut cur_port, mut ask) = (init_host.to_string(), init_port, false);
-        for attempt in 0..=MAX_XREAD_REDIRECTS {
+        let (mut host, mut port, mut ask) = (init_host.to_string(), init_port, false);
+        let (mut redirects, mut failover_retried) = (0usize, false);
+        loop {
             let res = if ask {
                 let mut wire = Vec::with_capacity(128);
                 encode_command_strs(&mut wire, &["ASKING"]);
                 encode_command_strs(&mut wire, args);
-                self.session
-                    .conn_for(&cur_host, cur_port)
-                    .and_then(|c| c.exec_pipeline(&wire, 2))
-                    .and_then(|reps| {
-                        if let Some(ask_rep) = reps.first() {
-                            RedisClient::check_reply_ok(ask_rep, "ASKING")?;
-                        }
-                        Ok(reps.into_iter().nth(1).unwrap_or(RespValue::Null))
-                    })
+                self.session.conn_for(&host, port).and_then(|c| c.exec_pipeline(&wire, 2)).and_then(|reps| {
+                    if let Some(r0) = reps.first() { RedisClient::check_reply_ok(r0, "ASKING")?; }
+                    Ok(reps.into_iter().nth(1).unwrap_or(RespValue::Null))
+                })
             } else {
-                self.session
-                    .conn_for(&cur_host, cur_port)
-                    .and_then(|c| c.exec_str_cmd(args))
+                self.session.conn_for(&host, port).and_then(|c| c.exec_str_cmd(args))
             };
             let reply = match res {
                 Ok(v) => v,
-                Err(ConnectorError::Io(e))
-                    if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
-                {
-                    // Client is already poisoned on read timeout; evict/reconnect to prevent RESP desync!
-                    self.session.evict_conn(&cur_host, cur_port);
-                    if let RedisSession::Standalone(ref mut c) = self.session {
-                        let _ = c.reconnect();
-                    }
+                Err(ConnectorError::Io(e)) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    self.session.evict_conn(&host, port);
+                    if let RedisSession::Standalone(ref mut c) = self.session { let _ = c.reconnect(); }
                     return Ok(None);
                 }
-                Err(e) => {
-                    self.session.evict_conn(&cur_host, cur_port);
+                Err(e) if !failover_retried && matches!(e, ConnectorError::Transport(_) | ConnectorError::Io(_)) => {
+                    if let RedisSession::Cluster(ref mut cl) = self.session {
+                        failover_retried = true;
+                        let (nh, np) = cl.failover_slot_owner(&host, port, route_key).map_err(|_| e)?;
+                        host = nh; port = np; ask = false; continue;
+                    }
                     return Err(e);
                 }
+                Err(e) => { self.session.evict_conn(&host, port); return Err(e); }
             };
-            if reply.is_null() {
-                return Ok(None);
-            }
+            if reply.is_null() { return Ok(None); }
             if let RespValue::Error(ref msg) = reply {
                 if let Some(redir) = parse_cluster_redirect(msg) {
                     if let RedisSession::Cluster(ref mut cl) = self.session {
-                        if attempt == MAX_XREAD_REDIRECTS {
-                            return Err(ConnectorError::Protocol(
-                                "Redis XREAD cluster redirect limit exceeded".into(),
-                            ));
+                        if redirects >= MAX_XREAD_REDIRECTS {
+                            return Err(ConnectorError::Protocol("Redis XREAD cluster redirect limit exceeded".into()));
                         }
+                        redirects += 1;
                         match redir {
-                            ClusterRedirect::Ask { host, port, .. } => {
-                                cur_host = host;
-                                cur_port = port;
-                                ask = true;
-                            }
-                            ClusterRedirect::Moved { host, port, .. } => {
-                                let _ = cl.refresh_slots();
-                                cur_host = host;
-                                cur_port = port;
-                                ask = false;
-                            }
+                            ClusterRedirect::Ask { host: h, port: p, .. } => { host = h; port = p; ask = true; }
+                            ClusterRedirect::Moved { host: h, port: p, .. } => { let _ = cl.refresh_slots(); host = h; port = p; ask = false; }
                         }
                         continue;
                     }
@@ -247,7 +227,6 @@ impl RedisCdcStream {
             }
             return Ok(Some(reply));
         }
-        Ok(None)
     }
 
     fn decode_stream_entries(&mut self, stream_name: &str, entries: Vec<RespValue>) -> Result<(), ConnectorError> {

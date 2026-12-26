@@ -19,23 +19,17 @@ use deltaring_connector::{
 };
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::bigquery::client::{BigQueryClient, BqQueryParam, BqTableMeta};
-use crate::bigquery::sql::{
-    esc_ident, fq_table, normalize_watermark_param, unique_bq_job_id,
+use crate::bigquery::client::{BigQueryClient, BqTableMeta};
+pub use crate::bigquery::inc_cursor::BqWatermarkCursor;
+use crate::bigquery::inc_cursor::{
+    build_bq_incremental_select, encode_wm_cursor, run_bq_high_water,
 };
+use crate::bigquery::sql::{esc_ident, fq_table, unique_bq_job_id};
 use crate::bigquery::types::{
     arrow_type_to_bq_type, bq_schema_to_arrow_schema, canonicalize_bq_type,
     decode_bq_rows_to_delta_batch,
 };
-
-/// Watermark cursor serialized inside [`OpaqueCursor`] for BigQuery `IncrementalBatch`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BqWatermarkCursor {
-    pub value: String,
-    pub bq_type: String,
-}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum BqSplitPayload {
@@ -64,6 +58,8 @@ pub struct BigQuerySource {
     cached_schema: Option<SchemaRef>,
     incremental_since: Option<BqWatermarkCursor>,
     incremental_until: Option<BqWatermarkCursor>,
+    incremental_upper_excl: Option<BqWatermarkCursor>,
+    active_snapshot_ts_ms: Option<i64>,
     incremental_empty: bool,
     query_seq: u64,
 }
@@ -78,7 +74,8 @@ impl BigQuerySource {
             watermark_column: cfg.watermark_column.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
             pk_columns: cfg.pk_columns.clone(), page_rows: cfg.page_rows.max(1), split_rows: cfg.split_rows.max(1),
             pipeline_id, cached_meta: None, cached_schema: None, incremental_since: None,
-            incremental_until: None, incremental_empty: false, query_seq: 0,
+            incremental_until: None, incremental_upper_excl: None, active_snapshot_ts_ms: None,
+            incremental_empty: false, query_seq: 0,
         })
     }
 
@@ -93,7 +90,8 @@ impl BigQuerySource {
             client, table_id: target.clone(), dataset: cfg.dataset.trim().to_string(), bq_table,
             watermark_column: None, pk_columns: pk_columns.to_vec(), page_rows: 10_000, split_rows: 100_000,
             pipeline_id, cached_meta: None, cached_schema: None, incremental_since: None,
-            incremental_until: None, incremental_empty: false, query_seq: 0,
+            incremental_until: None, incremental_upper_excl: None, active_snapshot_ts_ms: None,
+            incremental_empty: false, query_seq: 0,
         })
     }
 
@@ -129,6 +127,11 @@ impl BigQuerySource {
         Err(ConnectorError::InvalidInput(format!("BigQuery watermark_column '{wm_col}' not found in '{}.{}'", self.dataset, self.bq_table)))
     }
 
+    fn effective_pk_columns(&mut self) -> Result<Vec<String>, ConnectorError> {
+        if !self.pk_columns.is_empty() { return Ok(self.pk_columns.clone()); }
+        Ok(self.fetch_table_meta(false)?.pk_columns)
+    }
+
     fn next_query_job_id(&mut self, tag: &str) -> String {
         self.query_seq = self.query_seq.saturating_add(1);
         unique_bq_job_id(&format!("{tag}_p{}", self.pipeline_id))
@@ -157,10 +160,6 @@ impl SourceMetadata for BigQuerySource {
     }
 }
 
-fn encode_wm_cursor(c: Option<&BqWatermarkCursor>) -> Result<Option<OpaqueCursor>, ConnectorError> {
-    c.map(|v| serde_json::to_vec(v).map(OpaqueCursor::opaque_token).map_err(|e| ConnectorError::Protocol(e.to_string()))).transpose()
-}
-
 impl SplitEnumerator for BigQuerySource {
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
         if self.watermark_column.is_none() {
@@ -169,6 +168,8 @@ impl SplitEnumerator for BigQuerySource {
             ));
         }
         self.incremental_until = None;
+        self.incremental_upper_excl = None;
+        self.active_snapshot_ts_ms = None;
         self.incremental_empty = false;
         self.incremental_since = since.map(|c| {
             let mut cur = serde_json::from_slice::<BqWatermarkCursor>(c.raw_bytes())
@@ -182,37 +183,19 @@ impl SplitEnumerator for BigQuerySource {
     fn incremental_high_water(&mut self, _: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
         let Some(wm) = self.watermark_column.clone() else { return Ok(None); };
         let bq_type = self.watermark_bq_type(&wm)?;
-        let mut params = Vec::new();
-        let sql = match &self.incremental_since {
-            Some(since) => {
-                params.push(BqQueryParam { name: "last".into(), bq_type: since.bq_type.clone(), value: since.value.clone() });
-                format!("SELECT MAX(`{0}`) FROM {1} WHERE `{0}` > @last", esc_ident(&wm), self.fq_table())
-            }
-            None => format!("SELECT MAX(`{}`) FROM {}", esc_ident(&wm), self.fq_table()),
-        };
-        let jid = self.next_query_job_id("hw");
-        let out = self.client.run_query_job(&jid, &sql, &params)?;
-        let page = self.client.get_query_results(&out.job_id, 1, None)?;
-        let cell = page.rows.first().and_then(|r| r.get("f")).and_then(Value::as_array)
-            .and_then(|f| f.first()).and_then(|c| c.get("v"));
-        let max_val = match cell {
-            Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-            Some(Value::Number(n)) => Some(n.to_string()),
-            _ => None,
-        };
-        match max_val {
-            Some(v) => {
-                let norm = normalize_watermark_param(&v, &bq_type);
-                let hw = BqWatermarkCursor { value: norm, bq_type };
-                self.incremental_until = Some(hw.clone());
-                self.incremental_empty = false;
-                encode_wm_cursor(Some(&hw))
-            }
-            None => {
-                self.incremental_until = None;
-                self.incremental_empty = true;
-                encode_wm_cursor(self.incremental_since.as_ref())
-            }
+        let pks = self.effective_pk_columns()?;
+        let fq = self.fq_table();
+        let (snap, until, upper_excl, empty) = run_bq_high_water(
+            &self.client, self.pipeline_id, &fq, &wm, &bq_type, &pks, self.incremental_since.as_ref(),
+        )?;
+        self.active_snapshot_ts_ms = snap;
+        self.incremental_until = until;
+        self.incremental_upper_excl = upper_excl;
+        self.incremental_empty = empty;
+        if empty {
+            encode_wm_cursor(self.incremental_since.as_ref())
+        } else {
+            encode_wm_cursor(self.incremental_until.as_ref())
         }
     }
 
@@ -228,18 +211,12 @@ impl SplitEnumerator for BigQuerySource {
                     .map_err(|e| ConnectorError::Protocol(format!("corrupt BigQuery SplitCursor: {e}")))?;
                 if matches!(st, BqSplitCursor::QueryPage { exhausted: true, .. }) { return Ok(None); }
             }
-            let cols = spec.schema.fields().iter().map(|f| format!("`{}`", esc_ident(f.name()))).collect::<Vec<_>>().join(", ");
-            let (mut params, mut preds) = (Vec::new(), Vec::new());
-            if let Some(ref s) = self.incremental_since {
-                preds.push(format!("`{}` > @last", esc_ident(&wm)));
-                params.push(BqQueryParam { name: "last".into(), bq_type: s.bq_type.clone(), value: s.value.clone() });
-            }
-            if let Some(ref u) = self.incremental_until {
-                preds.push(format!("`{}` <= @until", esc_ident(&wm)));
-                params.push(BqQueryParam { name: "until".into(), bq_type: u.bq_type.clone(), value: u.value.clone() });
-            }
-            let where_sql = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
-            let sql = format!("SELECT {cols} FROM {}{where_sql} ORDER BY `{}` ASC", self.fq_table(), esc_ident(&wm));
+            let pks = self.effective_pk_columns()?;
+            let (sql, params) = build_bq_incremental_select(
+                &spec.schema, &self.fq_table(), self.active_snapshot_ts_ms, &wm, &pks,
+                self.incremental_since.as_ref(), self.incremental_until.as_ref(),
+                self.incremental_upper_excl.as_ref(),
+            );
             let jid = self.next_query_job_id("inc");
             let out = self.client.run_query_job(&jid, &sql, &params)?;
             let payload = serde_json::to_vec(&BqSplitPayload::QueryPage { job_id: out.job_id.clone(), page_token: None })
@@ -249,9 +226,23 @@ impl SplitEnumerator for BigQuerySource {
             return Ok(Some((SplitDesc { split_id: self.query_seq, payload }, SplitCursor(next_cur))));
         }
 
-        // Zero-scan-cost O(1) tabledata.list offset splits over numRows
+        // Refresh metadata on initial split; fall back to Standard SQL SELECT when streamingBuffer is active.
         let (start_index, total_rows) = match cursor {
-            None => (0u64, self.fetch_table_meta(false)?.num_rows),
+            None => {
+                let meta = self.fetch_table_meta(true)?;
+                if meta.has_streaming_buffer {
+                    let cols = spec.schema.fields().iter().map(|f| format!("`{}`", esc_ident(f.name()))).collect::<Vec<_>>().join(", ");
+                    let sql = format!("SELECT {cols} FROM {}", self.fq_table());
+                    let jid = self.next_query_job_id("sb");
+                    let out = self.client.run_query_job(&jid, &sql, &[])?;
+                    let payload = serde_json::to_vec(&BqSplitPayload::QueryPage { job_id: out.job_id.clone(), page_token: None })
+                        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+                    let next_cur = serde_json::to_vec(&BqSplitCursor::QueryPage { job_id: out.job_id, page_token: None, exhausted: true })
+                        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+                    return Ok(Some((SplitDesc { split_id: self.query_seq, payload }, SplitCursor(next_cur))));
+                }
+                (0u64, meta.num_rows)
+            }
             Some(c) => match serde_json::from_slice::<BqSplitCursor>(&c.0)
                 .map_err(|e| ConnectorError::Protocol(format!("corrupt BigQuery SplitCursor: {e}")))?
             {
@@ -277,6 +268,7 @@ struct BqTableDataIter {
     next_index: u64,
     remaining: u64,
     page_rows: usize,
+    page_token: Option<String>,
     pipeline_id: u32,
     epoch_id: u64,
     done: bool,
@@ -285,32 +277,37 @@ struct BqTableDataIter {
 impl Iterator for BqTableDataIter {
     type Item = Result<DeltaBatch, ConnectorError>;
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.remaining == 0 { return None; }
-        let want = (self.remaining as usize).min(self.page_rows.max(1));
-        match self.client.list_table_data(&self.dataset, &self.table, self.next_index, want) {
-            Ok(page) => {
-                if page.rows.is_empty() {
-                    self.done = true;
-                    return None;
+        while !self.done && self.remaining > 0 {
+            let want = (self.remaining as usize).min(self.page_rows.max(1));
+            let prev_tok = self.page_token.clone();
+            match self.client.list_table_data_page(&self.dataset, &self.table, self.next_index, want, prev_tok.as_deref()) {
+                Ok(page) => {
+                    self.page_token = page.page_token;
+                    if page.rows.is_empty() {
+                        if self.page_token.is_none() || self.page_token == prev_tok {
+                            self.done = true;
+                            return None;
+                        }
+                        continue;
+                    }
+                    let got = page.rows.len() as u64;
+                    self.next_index = self.next_index.saturating_add(got);
+                    self.remaining = self.remaining.saturating_sub(got);
+                    let at_table_eof = self.page_token.is_none()
+                        && page.total_rows.is_none_or(|t| self.next_index >= t)
+                        && (got as usize) < want;
+                    if self.remaining == 0 || at_table_eof {
+                        self.done = true;
+                    }
+                    return Some(decode_bq_rows_to_delta_batch(&page.rows, &self.schema, self.pipeline_id, self.epoch_id));
                 }
-                let got = page.rows.len() as u64;
-                self.next_index = self.next_index.saturating_add(got);
-                self.remaining = self.remaining.saturating_sub(got);
-                // BigQuery caps tabledata.list responses at ~10 MB even when `got < want`;
-                // continue whenever `page_token` is present or `next_index < total_rows`.
-                let at_table_eof = page.page_token.is_none()
-                    && page.total_rows.is_none_or(|t| self.next_index >= t)
-                    && (got as usize) < want;
-                if self.remaining == 0 || at_table_eof {
+                Err(e) => {
                     self.done = true;
+                    return Some(Err(e));
                 }
-                Some(decode_bq_rows_to_delta_batch(&page.rows, &self.schema, self.pipeline_id, self.epoch_id))
-            }
-            Err(e) => {
-                self.done = true;
-                Some(Err(e))
             }
         }
+        None
     }
 }
 
@@ -363,7 +360,8 @@ impl SplitReader for BigQuerySource {
             BqSplitPayload::TableDataOffset { start_index, max_rows } => Ok(Box::new(BqTableDataIter {
                 client: self.client.clone(), dataset: self.dataset.clone(), table: self.bq_table.clone(),
                 schema: Arc::clone(&spec.schema), next_index: start_index, remaining: max_rows,
-                page_rows: self.page_rows, pipeline_id: self.pipeline_id, epoch_id: split.split_id, done: false,
+                page_rows: self.page_rows, page_token: None, pipeline_id: self.pipeline_id,
+                epoch_id: split.split_id, done: false,
             })),
             BqSplitPayload::QueryPage { job_id, page_token } => Ok(Box::new(BqQueryPageIter {
                 client: self.client.clone(), job_id, schema: Arc::clone(&spec.schema),

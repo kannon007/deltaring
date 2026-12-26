@@ -155,6 +155,10 @@ impl RedisClusterClient {
                     parsed.push(SlotRange { start: s as u16, end: e as u16, host, port });
                 }
             }
+            if parsed.is_empty() {
+                last_err = Some(ConnectorError::Protocol("Redis CLUSTER SLOTS returned empty slot map".into()));
+                continue;
+            }
             parsed.sort_by_key(|r| r.start);
             self.slots = parsed;
             return Ok(());
@@ -246,53 +250,77 @@ impl RedisClusterClient {
                 (i, h.to_string(), p, false)
             })
             .collect();
-        let mut saw_moved = false;
+        let (mut saw_moved, mut refreshed_on_transport, mut redirects) = (false, false, 0usize);
         let max_cmds = pipeline_batch.max(2);
         let max_bytes = max_pipeline_bytes.max(1024);
 
-        for attempt in 0..=MAX_CLUSTER_REDIRECTS {
-            if pending.is_empty() {
-                break;
-            }
-            if attempt == MAX_CLUSTER_REDIRECTS {
-                return Err(ConnectorError::Protocol("Redis cluster redirect limit exceeded".into()));
-            }
+        while !pending.is_empty() {
             let mut by_node: BTreeMap<(String, u16), Vec<(usize, bool)>> = BTreeMap::new();
             for (idx, h, p, ask) in pending.drain(..) {
                 by_node.entry((h, p)).or_default().push((idx, ask));
             }
             let mut next_pending = Vec::new();
+            let mut transport_err: Option<ConnectorError> = None;
+            let (mut wire_buf, mut sent_meta) = (Vec::new(), Vec::new());
             for ((host, port), items) in by_node {
-                let mut wire_buf = Vec::new();
-                let mut sent_meta: Vec<(usize, bool)> = Vec::new();
+                wire_buf.clear(); sent_meta.clear();
                 let mut wire_cmds = 0usize;
                 for &(idx, ask) in &items {
                     let cmd_slice = batch.cmd_bytes(idx);
-                    let add_cmds = if ask { 2 } else { 1 };
-                    let add_bytes = cmd_slice.len() + if ask { 16 } else { 0 };
+                    let (add_cmds, add_bytes) = if ask { (2, cmd_slice.len() + 16) } else { (1, cmd_slice.len()) };
                     if wire_cmds > 0 && (wire_cmds + add_cmds > max_cmds || wire_buf.len() + add_bytes > max_bytes) {
-                        self.flush_chunk(&host, port, &wire_buf, wire_cmds, &sent_meta, &mut results, &mut next_pending, &mut saw_moved)?;
-                        wire_buf.clear();
-                        sent_meta.clear();
-                        wire_cmds = 0;
+                        if let Err(e) = self.flush_chunk(&host, port, &wire_buf, wire_cmds, &sent_meta, &mut results, &mut next_pending, &mut saw_moved) {
+                            if !refreshed_on_transport && matches!(e, ConnectorError::Transport(_) | ConnectorError::Io(_)) {
+                                transport_err = Some(e); break;
+                            }
+                            return Err(e);
+                        }
+                        wire_buf.clear(); sent_meta.clear(); wire_cmds = 0;
                     }
-                    if ask {
-                        encode_command_strs(&mut wire_buf, &["ASKING"]);
-                    }
+                    if ask { encode_command_strs(&mut wire_buf, &["ASKING"]); }
                     wire_buf.extend_from_slice(cmd_slice);
                     sent_meta.push((idx, ask));
                     wire_cmds += add_cmds;
                 }
+                if transport_err.is_some() { break; }
                 if wire_cmds > 0 {
-                    self.flush_chunk(&host, port, &wire_buf, wire_cmds, &sent_meta, &mut results, &mut next_pending, &mut saw_moved)?;
+                    if let Err(e) = self.flush_chunk(&host, port, &wire_buf, wire_cmds, &sent_meta, &mut results, &mut next_pending, &mut saw_moved) {
+                        if !refreshed_on_transport && matches!(e, ConnectorError::Transport(_) | ConnectorError::Io(_)) {
+                            transport_err = Some(e); break;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            if let Some(orig_err) = transport_err {
+                refreshed_on_transport = true;
+                self.refresh_slots().map_err(|_| orig_err)?;
+                pending = (0..total).filter(|&i| results[i].is_none()).map(|i| {
+                    let (h, p) = self.slot_owner(batch.slots[i]);
+                    (i, h.to_string(), p, false)
+                }).collect();
+                continue;
+            }
+            if !next_pending.is_empty() {
+                redirects += 1;
+                if redirects >= MAX_CLUSTER_REDIRECTS {
+                    return Err(ConnectorError::Protocol("Redis cluster redirect limit exceeded".into()));
                 }
             }
             pending = next_pending;
         }
-        if saw_moved {
-            let _ = self.refresh_slots();
-        }
+        if saw_moved { let _ = self.refresh_slots(); }
         Ok(results.into_iter().map(|v| v.unwrap_or(RespValue::Null)).collect())
+    }
+
+    /// Evicts a dead endpoint, refreshes `CLUSTER SLOTS`, and returns the new owner for `route_key`.
+    pub fn failover_slot_owner(
+        &mut self, dead_host: &str, dead_port: u16, route_key: &[u8],
+    ) -> Result<(String, u16), ConnectorError> {
+        self.evict_conn(dead_host, dead_port);
+        self.refresh_slots()?;
+        let (h, p) = self.slot_owner(hash_slot(route_key));
+        Ok((h.to_string(), p))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -23,20 +23,28 @@ use deltaring_connector::{
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
+use crate::bigquery::inc_cursor::{
+    build_sf_incremental_select, build_sf_tie_sql, current_unix_ms, is_time_travel_unsupported_err,
+    parse_sf_tie_row, sf_snapshot_table_expr,
+};
 use crate::snowflake::client::{SnowflakeClient, StatementResult};
 use crate::snowflake::sql::{
     build_inspect_columns_sql, decode_sf_rows_to_delta_batch, escape_sql_string,
     format_arrow_sql_literal, parse_info_schema_columns, parse_info_schema_table_names,
-    qualify_table, quote_snowflake_ident, try_format_watermark_sql_literal,
+    qualify_table, quote_snowflake_ident, try_format_watermark_sql_literal, SF_MAX_IN_LIST_ITEMS,
 };
 use crate::snowflake::stage_upload::find_col_ci;
 
-const SF_MAX_IN_LIST: usize = 16_384;
-
-/// Monotonic watermark cursor stored inside [`OpaqueCursor`] for `IncrementalBatch`.
+/// Snapshot-pinned, concurrent-tie-safe watermark cursor stored inside [`OpaqueCursor`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnowflakeWatermarkCursor {
     pub value: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tie_count_at_wm: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tie_pk_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_ts_ms: Option<i64>,
 }
 
 /// Result-partition split descriptor referencing a single Snowflake statement handle & partition index.
@@ -69,6 +77,8 @@ pub struct SnowflakeSource {
     canonical_targets: HashMap<TableId, (String, String)>,
     incremental_since: Option<SnowflakeWatermarkCursor>,
     incremental_until: Option<SnowflakeWatermarkCursor>,
+    incremental_upper_excl: Option<SnowflakeWatermarkCursor>,
+    active_snapshot_ts_ms: Option<i64>,
     incremental_empty: bool,
     cached_part0: Option<(String, Vec<Vec<Option<String>>>)>,
 }
@@ -83,8 +93,8 @@ impl SnowflakeSource {
             configured_table: clean(cfg.table.as_deref()), reconcile_override: None,
             pk_columns: cfg.pk_columns.clone(), watermark_column: clean(cfg.watermark_column.as_deref()),
             pipeline_id, cached_schema: None, canonical_targets: HashMap::new(),
-            incremental_since: None, incremental_until: None,
-            incremental_empty: false, cached_part0: None,
+            incremental_since: None, incremental_until: None, incremental_upper_excl: None,
+            active_snapshot_ts_ms: None, incremental_empty: false, cached_part0: None,
         })
     }
 
@@ -100,7 +110,8 @@ impl SnowflakeSource {
             configured_table: Some(sf_table.clone()), reconcile_override: Some((target.clone(), sf_table)),
             pk_columns: pk_columns.to_vec(), watermark_column: None, pipeline_id,
             cached_schema: None, canonical_targets: HashMap::new(), incremental_since: None,
-            incremental_until: None, incremental_empty: false, cached_part0: None,
+            incremental_until: None, incremental_upper_excl: None, active_snapshot_ts_ms: None,
+            incremental_empty: false, cached_part0: None,
         })
     }
 
@@ -123,11 +134,26 @@ impl SnowflakeSource {
 
     fn resolve_wm_col(&self, schema: &SchemaRef, wm: &str) -> (String, DataType) {
         find_col_ci(schema, wm)
-            .map(|i| {
-                let f = schema.field(i);
-                (f.name().clone(), f.data_type().clone())
-            })
+            .map(|i| (schema.field(i).name().clone(), schema.field(i).data_type().clone()))
             .unwrap_or_else(|| (wm.to_string(), DataType::Utf8View))
+    }
+
+    fn canonical_pk_cols(&self, schema: &SchemaRef) -> Vec<String> {
+        self.pk_columns.iter()
+            .map(|pk| find_col_ci(schema, pk).map_or_else(|| pk.clone(), |i| schema.field(i).name().clone()))
+            .collect()
+    }
+
+    fn exec_with_snap_fallback<F>(&self, fq: &str, snap_ms: &mut Option<i64>, build_sql: F) -> Result<StatementResult, ConnectorError>
+    where F: Fn(&str) -> String {
+        match self.client.execute_sql(&build_sql(&sf_snapshot_table_expr(fq, *snap_ms)), None) {
+            Ok(res) => Ok(res),
+            Err(e) if snap_ms.is_some() && is_time_travel_unsupported_err(&e) => {
+                *snap_ms = None;
+                self.client.execute_sql(&build_sql(fq), None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn collect_all_partitions(&self, res: StatementResult) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
@@ -155,10 +181,7 @@ fn encode_partition_pair(handle: String, idx: usize, total: usize) -> Result<(Sp
 
 impl SourceMetadata for SnowflakeSource {
     fn capabilities(&self) -> SourceCapabilities {
-        SourceCapabilities {
-            supports_cdc: false, supports_exported_snapshot: false,
-            emits_full_before_image: false, emits_unchanged_large_cols: true,
-        }
+        SourceCapabilities { supports_cdc: false, supports_exported_snapshot: false, emits_full_before_image: false, emits_unchanged_large_cols: true }
     }
 
     fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
@@ -219,6 +242,8 @@ impl SplitEnumerator for SnowflakeSource {
         }
         self.cached_part0 = None;
         self.incremental_until = None;
+        self.incremental_upper_excl = None;
+        self.active_snapshot_ts_ms = None;
         self.incremental_empty = false;
         self.incremental_since = since.map(|cur| {
             serde_json::from_slice(cur.raw_bytes()).map_err(|e| ConnectorError::Protocol(format!("corrupt Snowflake watermark cursor: {e}")))
@@ -229,28 +254,53 @@ impl SplitEnumerator for SnowflakeSource {
     fn incremental_high_water(&mut self, table: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
         let Some(wm) = self.watermark_column.clone() else { return Ok(None); };
         let spec = self.table_spec(table)?;
-        let (wm_col, wm_dt) = self.resolve_wm_col(&spec.schema, &wm);
+        let ((wm_col, wm_dt), pks) = (self.resolve_wm_col(&spec.schema, &wm), self.canonical_pk_cols(&spec.schema));
         let (db, sch, tbl) = self.resolve_target(table);
-        let (q_wm, fq) = (quote_snowflake_ident(&wm_col), qualify_table(db, sch, tbl));
-        let where_sql = match &self.incremental_since {
-            Some(lo) => format!(" WHERE {q_wm} > {}", try_format_watermark_sql_literal(&lo.value, &wm_dt)?),
-            None => String::new(),
-        };
-        let res = self.client.execute_sql(&format!("SELECT MAX({q_wm}) FROM {fq}{where_sql}"), None)?;
-        let Some(val) = res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()) else {
-            self.incremental_until = self.incremental_since.clone();
-            self.incremental_empty = true;
+        let (q_wm, fq, mut snap) = (quote_snowflake_ident(&wm_col), qualify_table(db, sch, tbl), Some(current_unix_ms()));
+        let lo_lit = self.incremental_since.as_ref().map(|lo| try_format_watermark_sql_literal(&lo.value, &wm_dt)).transpose()?;
+        let op = if pks.is_empty() { ">" } else { ">=" };
+        let res = self.exec_with_snap_fallback(&fq, &mut snap, |t| match lo_lit.as_deref() {
+            Some(lit) => format!("SELECT MAX({q_wm}) FROM {t} WHERE {q_wm} {op} {lit}"),
+            None => format!("SELECT MAX({q_wm}) FROM {t}"),
+        })?;
+        let Some(val) = res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
+            self.active_snapshot_ts_ms = snap; self.incremental_until = self.incremental_since.clone();
+            self.incremental_upper_excl = None; self.incremental_empty = true;
             return encode_opt_wm(self.incremental_since.as_ref());
         };
-        let hw = SnowflakeWatermarkCursor { value: val.to_string() };
-        self.incremental_until = Some(hw.clone());
+        let hi_lit = try_format_watermark_sql_literal(&val, &wm_dt)?;
+        if !pks.is_empty() {
+            let tie_res = self.client.execute_sql(&build_sf_tie_sql(&fq, snap, &q_wm, &hi_lit, &pks), None)?;
+            let (tie_count, tie_pks) = parse_sf_tie_row(&tie_res.data);
+            if self.incremental_since.as_ref().is_some_and(|prev| {
+                prev.value == val && prev.tie_count_at_wm.is_some() && prev.tie_count_at_wm == tie_count && prev.tie_pk_values == tie_pks
+            }) {
+                self.active_snapshot_ts_ms = snap; self.incremental_until = self.incremental_since.clone();
+                self.incremental_upper_excl = None; self.incremental_empty = true;
+                return encode_opt_wm(self.incremental_since.as_ref());
+            }
+            let hw = SnowflakeWatermarkCursor { value: val, tie_count_at_wm: tie_count, tie_pk_values: tie_pks, snapshot_ts_ms: snap };
+            self.active_snapshot_ts_ms = snap; self.incremental_until = Some(hw.clone());
+            self.incremental_upper_excl = None; self.incremental_empty = false;
+            return encode_opt_wm(Some(&hw));
+        }
+        let comp_res = self.exec_with_snap_fallback(&fq, &mut snap, |t| match lo_lit.as_deref() {
+            Some(lit) => format!("SELECT MAX({q_wm}) FROM {t} WHERE {q_wm} > {lit} AND {q_wm} < {hi_lit}"),
+            None => format!("SELECT MAX({q_wm}) FROM {t} WHERE {q_wm} < {hi_lit}"),
+        })?;
+        let Some(comp_val) = comp_res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
+            self.active_snapshot_ts_ms = snap; self.incremental_until = self.incremental_since.clone();
+            self.incremental_upper_excl = None; self.incremental_empty = true;
+            return encode_opt_wm(self.incremental_since.as_ref());
+        };
+        let hw = SnowflakeWatermarkCursor { value: comp_val, tie_count_at_wm: None, tie_pk_values: None, snapshot_ts_ms: snap };
+        self.active_snapshot_ts_ms = snap; self.incremental_until = Some(hw.clone());
+        self.incremental_upper_excl = Some(SnowflakeWatermarkCursor { value: val, tie_count_at_wm: None, tie_pk_values: None, snapshot_ts_ms: snap });
         self.incremental_empty = false;
         encode_opt_wm(Some(&hw))
     }
 
-    fn extract_incremental_resume_cursor(&self, _cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        None
-    }
+    fn extract_incremental_resume_cursor(&self, _cursor: &SplitCursor) -> Option<OpaqueCursor> { None }
 
     fn next_split(&mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
         if let Some(c) = cursor {
@@ -266,20 +316,16 @@ impl SplitEnumerator for SnowflakeSource {
         }
         let (db, sch, tbl) = self.resolve_target(&spec.id);
         let cols = spec.schema.fields().iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
-        let mut sql = format!("SELECT {cols} FROM {}", qualify_table(db, sch, tbl));
-        if let Some(ref wm) = self.watermark_column {
-            let (wm_col, wm_dt) = self.resolve_wm_col(&spec.schema, wm);
-            let q_wm = quote_snowflake_ident(&wm_col);
-            let mut preds = Vec::new();
-            if let Some(ref lo) = self.incremental_since {
-                preds.push(format!("{q_wm} > {}", try_format_watermark_sql_literal(&lo.value, &wm_dt)?));
-            }
-            if let Some(ref hi) = self.incremental_until {
-                preds.push(format!("{q_wm} <= {}", try_format_watermark_sql_literal(&hi.value, &wm_dt)?));
-            }
-            if !preds.is_empty() { sql.push_str(&format!(" WHERE {}", preds.join(" AND "))); }
-            sql.push_str(&format!(" ORDER BY {q_wm} ASC"));
-        }
+        let fq = qualify_table(db, sch, tbl);
+        let sql = if let Some(ref wm) = self.watermark_column {
+            let ((wm_col, wm_dt), pks) = (self.resolve_wm_col(&spec.schema, wm), self.canonical_pk_cols(&spec.schema));
+            let lo = self.incremental_since.as_ref().map(|x| try_format_watermark_sql_literal(&x.value, &wm_dt)).transpose()?;
+            let hi = self.incremental_until.as_ref().map(|x| try_format_watermark_sql_literal(&x.value, &wm_dt)).transpose()?;
+            let ex = self.incremental_upper_excl.as_ref().map(|x| try_format_watermark_sql_literal(&x.value, &wm_dt)).transpose()?;
+            build_sf_incremental_select(&cols, &fq, self.active_snapshot_ts_ms, &wm_col, &quote_snowflake_ident(&wm_col), &pks, lo.as_deref(), hi.as_deref(), ex.as_deref())
+        } else {
+            format!("SELECT {cols} FROM {fq}")
+        };
         let res = self.client.execute_sql(&sql, None)?;
         if res.total_partitions == 0 { return Ok(None); }
         let part0_expected = res.partition_row_counts.first().copied().unwrap_or(0);
@@ -335,7 +381,7 @@ impl SplitReader for SnowflakeSource {
         };
         let fq = qualify_table(db, sch, tbl);
         let mut out_batches = Vec::new();
-        for (chunk_idx, chunk) in tuples.chunks(SF_MAX_IN_LIST).enumerate() {
+        for (chunk_idx, chunk) in tuples.chunks(SF_MAX_IN_LIST_ITEMS).enumerate() {
             let sql = format!("SELECT {cols} FROM {fq} WHERE {lhs} IN ({})", chunk.join(", "));
             let res = self.client.execute_sql(&sql, None)?;
             let rows = self.collect_all_partitions(res)?;

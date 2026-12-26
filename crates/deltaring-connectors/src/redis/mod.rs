@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod resp;
 mod session;
 pub mod sink;
+mod sink_encode;
 pub mod source;
 
 pub use cdc::{RedisCdcStream, RedisStreamCursor};

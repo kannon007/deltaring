@@ -15,6 +15,9 @@ use deltaring_connector::{
     SearchSourceConfig, TlsConfigSpec,
 };
 
+use crate::auth_crypto::base64_encode;
+use crate::auth_jwt::{sanitize_http_error_snippet, scrub_error_text};
+use crate::error::LakehouseError;
 use crate::http_sync::{
     parse_http_url, read_ureq_response, uri_encode_component, uri_encode_path, HttpAuth,
     HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
@@ -147,6 +150,7 @@ pub struct SearchHttpClient {
     http: SyncHttpClient,
     delete_agent: ureq::Agent,
     auth: SearchAuth,
+    scrub_secrets: Arc<Vec<String>>,
     rr_cursor: Arc<AtomicUsize>,
     dist_cache: Arc<AtomicU8>,
     max_response_bytes: usize,
@@ -202,8 +206,9 @@ impl SearchHttpClient {
             max_redirects: 4, tls: tls.cloned(),
         })?;
         let delete_agent = build_ureq_agent(tls, connect_timeout, io_timeout, None)?;
+        let scrub_secrets = Arc::new(collect_search_secrets(&endpoints, &auth));
         Ok(Self {
-            endpoints, http, delete_agent, auth,
+            endpoints, http, delete_agent, auth, scrub_secrets,
             rr_cursor: Arc::new(AtomicUsize::new(0)),
             dist_cache: Arc::new(AtomicU8::new(DIST_UNKNOWN)),
             max_response_bytes: DEFAULT_HTTP_MAX_RESPONSE_BYTES,
@@ -212,6 +217,20 @@ impl SearchHttpClient {
 
     pub fn endpoints(&self) -> &[String] { &self.endpoints }
     pub fn auth_mode_name(&self) -> &'static str { self.auth.mode_name() }
+
+    pub(crate) fn sanitize_body(&self, body: &[u8]) -> String {
+        let refs: Vec<&str> = self.scrub_secrets.iter().map(String::as_str).collect();
+        sanitize_http_error_snippet(body, &refs)
+    }
+
+    pub(crate) fn scrub_text(&self, text: String) -> String {
+        let refs: Vec<&str> = self.scrub_secrets.iter().map(String::as_str).collect();
+        scrub_error_text(text, &refs)
+    }
+
+    pub(crate) fn format_http_error(&self, ctx: &str, resp: &HttpResponse) -> String {
+        format!("{ctx} failed with HTTP {}: {}", resp.status, self.sanitize_body(&resp.body))
+    }
 
     pub fn cached_distribution(&self) -> Option<SearchDistribution> {
         match self.dist_cache.load(Ordering::Relaxed) {
@@ -225,9 +244,7 @@ impl SearchHttpClient {
     pub fn probe_root(&self) -> Result<SearchClusterInfo, ConnectorError> {
         let resp = self.request(HttpMethod::Get, "/", None, b"")?;
         if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!(
-                "search root GET / failed with HTTP {}: {}", resp.status, resp.body_lossy()
-            )));
+            return Err(ConnectorError::Transport(self.format_http_error("search root GET /", &resp)));
         }
         let val: serde_json::Value = serde_json::from_slice(&resp.body)
             .map_err(|e| ConnectorError::Protocol(format!("invalid JSON from search GET /: {e}")))?;
@@ -309,7 +326,10 @@ impl SearchHttpClient {
         if method == HttpMethod::Delete && !body.is_empty() {
             return self.send_delete_with_body(url, &http_auth, &hdr_refs, body);
         }
-        self.http.send(method, url, &http_auth, &hdr_refs, body).map_err(Into::into)
+        self.http.send(method, url, &http_auth, &hdr_refs, body).map_err(|e| match e {
+            LakehouseError::InvalidInput(m) => ConnectorError::InvalidInput(self.scrub_text(m)),
+            other => ConnectorError::Transport(self.scrub_text(other.to_string())),
+        })
     }
 
     fn send_delete_with_body(
@@ -320,7 +340,44 @@ impl SearchHttpClient {
         let mut req = self.delete_agent.delete(url).force_send_body();
         if let Some(ref av) = auth_hdr { req = req.header("Authorization", av.as_str()); }
         for &(k, v) in headers { req = req.header(k, v); }
-        let resp = req.send(body).map_err(|e| ConnectorError::Transport(e.to_string()))?;
-        read_ureq_response(resp, false, self.max_response_bytes).map_err(Into::into)
+        let resp = req
+            .send(body)
+            .map_err(|e| ConnectorError::Transport(self.scrub_text(format!("search DELETE failed: {e}"))))?;
+        read_ureq_response(resp, false, self.max_response_bytes)
+            .map_err(|e| ConnectorError::Transport(self.scrub_text(e.to_string())))
     }
+}
+
+fn collect_search_secrets(endpoints: &[String], auth: &SearchAuth) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_ne = |s: &str| { if !s.is_empty() { out.push(s.to_string()); } };
+    match auth {
+        SearchAuth::None => {}
+        SearchAuth::Basic { user, password } => if !password.is_empty() {
+            push_ne(password);
+            push_ne(&base64_encode(format!("{user}:{password}").as_bytes()));
+        },
+        SearchAuth::ApiKey(k) | SearchAuth::Bearer(k) => push_ne(k),
+        SearchAuth::Sigv4 { access_key, secret_key, session_token, .. } => {
+            push_ne(access_key); push_ne(secret_key);
+            if let Some(st) = session_token { push_ne(st); }
+        }
+    }
+    for ep in endpoints {
+        let auth_part = ep.split_once("://").map_or(ep.as_str(), |(_, r)| r).split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((ui, _)) = auth_part.rsplit_once('@').filter(|(u, _)| !u.is_empty()) {
+            push_ne(ep); push_ne(&format!("{ui}@"));
+            if let Some((_, pw)) = ui.split_once(':') { push_ne(pw); }
+        }
+        if let Some((_, raw_q)) = ep.split_once('?') {
+            let q = raw_q.split_once('#').map_or(raw_q, |(qq, _)| qq);
+            if !q.is_empty() {
+                push_ne(ep); push_ne(&format!("?{q}"));
+                for pair in q.split('&') { if let Some((_, v)) = pair.split_once('=') { push_ne(v); } }
+            }
+        }
+    }
+    out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    out.dedup();
+    out
 }

@@ -850,22 +850,38 @@ fn source_tabledata_list_multi_split_incremental_query_dlq_and_reconcile_readbac
             let jid = p.rsplit('/').next().unwrap();
             let req_body = qj_bg.lock().unwrap().get(jid).cloned().unwrap_or(Value::Null);
             let sql = req_body.pointer("/configuration/query/query").and_then(Value::as_str).unwrap_or("");
-            let last_wm: i64 = req_body.pointer("/configuration/query/queryParameters")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().find(|p| p["name"] == "last"))
-                .and_then(|p| p.pointer("/parameterValue/value").and_then(Value::as_str))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
+            let params_arr = req_body.pointer("/configuration/query/queryParameters").and_then(Value::as_array);
+            let param_i64 = |name: &str| -> Option<i64> {
+                params_arr?
+                    .iter()
+                    .find(|p| p["name"] == name)
+                    .and_then(|p| p.pointer("/parameterValue/value").and_then(Value::as_str))
+                    .and_then(|s| s.parse().ok())
+            };
+            let last_wm = param_i64("last");
             if sql.contains("SELECT MAX(") {
-                let max_wm = [100i64, 200, 300, 400, 500].into_iter().filter(|&w| w > last_wm).max();
+                let max_wm = [100i64, 200, 300, 400, 500]
+                    .into_iter()
+                    .filter(|&w| last_wm.is_none_or(|lo| if sql.contains(">=") { w >= lo } else { w > lo }))
+                    .max();
                 let cell = max_wm.map(|m| json!({"v": m.to_string()})).unwrap_or(json!({"v": null}));
                 return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [cell]}] }));
             }
+            if sql.contains("_dr_tie_cnt") {
+                let hi_wm = param_i64("hi_wm").unwrap_or(0);
+                let ties: Vec<&Value> = rows_bg.iter().filter(|r| {
+                    r["f"][2]["v"].as_str().and_then(|s| s.parse::<i64>().ok()) == Some(hi_wm)
+                }).collect();
+                let max_id = ties.iter().filter_map(|r| r["f"][0]["v"].as_str()).max().unwrap_or("");
+                return MockResp::json(200, &json!({
+                    "jobComplete": true,
+                    "rows": [{"f": [{"v": ties.len().to_string()}, {"v": max_id}]}]
+                }));
+            }
             let page_tok = qs.split('&').find_map(|kv| kv.strip_prefix("pageToken="));
-            // Filter rows where wm > last_wm and paginate 2 rows per page via pageToken!
             let matching: Vec<Value> = rows_bg.iter().filter(|r| {
                 let w: i64 = r["f"][2]["v"].as_str().unwrap().parse().unwrap();
-                w > last_wm
+                last_wm.is_none_or(|lo| if sql.contains(">=") { w >= lo } else { w > lo })
             }).cloned().collect();
             let offset: usize = page_tok.and_then(|t| t.strip_prefix("off_")).and_then(|s| s.parse().ok()).unwrap_or(0);
             let end = (offset + 2).min(matching.len());
@@ -1068,6 +1084,14 @@ fn incremental_batch_runner_timestamp_watermark_and_two_run_resume() {
                     _ => json!({"v": null}),
                 };
                 return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [cell]}] }));
+            }
+            if sql.contains("_dr_tie_cnt") {
+                let tie_row = match cur_phase {
+                    1 => json!({"f": [{"v": "1"}, {"v": "2"}]}),
+                    2 => json!({"f": [{"v": "1"}, {"v": "3"}]}),
+                    _ => json!({"f": [{"v": "1"}, {"v": "3"}]}),
+                };
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [tie_row] }));
             }
             let rows = match cur_phase {
                 1 => vec![
@@ -1393,6 +1417,8 @@ fn p0_p1_bigquery_source_and_sink_correctness_regressions() {
     // 1. Source: unique jobIds across restarts, 10MB short tabledata page + empty query pageToken + reject incremental w/o wm
     let query_job_ids = Arc::new(Mutex::new(Vec::<String>::new()));
     let qids = Arc::clone(&query_job_ids);
+    let job_sqls = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+    let jsql_bg = Arc::clone(&job_sqls);
     let q_page_calls = Arc::new(AtomicUsize::new(0));
     let qpc = Arc::clone(&q_page_calls);
     let srv = MockHttpServer::start(move |req| {
@@ -1407,7 +1433,10 @@ fn p0_p1_bigquery_source_and_sink_correctness_regressions() {
         }
         if req.method == "GET" && req.path.contains("/tables/events/data?") {
             // Simulate 10MB cap returning only 1 row per call even when maxResults=3, with pageToken!
-            let start: usize = req.path.split("startIndex=").nth(1).unwrap().split('&').next().unwrap().parse().unwrap();
+            let qs = req.path.split('?').nth(1).unwrap_or("");
+            let start: usize = qs.split('&').find_map(|kv| {
+                kv.strip_prefix("pageToken=tok_").or_else(|| kv.strip_prefix("startIndex="))
+            }).and_then(|s| s.parse().ok()).unwrap_or(0);
             if start >= 3 {
                 return MockResp::json(200, &json!({ "totalRows": "3", "rows": [] }));
             }
@@ -1418,16 +1447,22 @@ fn p0_p1_bigquery_source_and_sink_correctness_regressions() {
         if req.method == "POST" && req.path.ends_with("/jobs") {
             let body: Value = serde_json::from_slice(&req.body).unwrap();
             let jid = body.pointer("/jobReference/jobId").unwrap().as_str().unwrap().to_string();
+            let sql = body.pointer("/configuration/query/query").and_then(Value::as_str).unwrap_or("").to_string();
+            jsql_bg.lock().unwrap().insert(jid.clone(), sql);
             qids.lock().unwrap().push(jid.clone());
             return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
         }
         if req.method == "GET" && req.path.contains("/queries/") {
-            let n = qpc.fetch_add(1, Ordering::SeqCst);
-            if n == 0 || n == 1 {
-                // High-water queries return negative pre-1970 epoch timestamp
+            let jid = req.path.split('?').next().unwrap().rsplit('/').next().unwrap();
+            let sql = jsql_bg.lock().unwrap().get(jid).cloned().unwrap_or_default();
+            if sql.contains("SELECT MAX(") {
                 return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [{"v": "-12345.5"}]}] }));
             }
-            if n == 2 {
+            if sql.contains("_dr_tie_cnt") {
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [{"v": "1"}, {"v": "9"}]}] }));
+            }
+            let n = qpc.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
                 // First data page has empty rows WITH pageToken -> must NOT stop early!
                 return MockResp::json(200, &json!({ "jobComplete": true, "rows": [], "pageToken": "page2" }));
             }
@@ -1552,12 +1587,15 @@ fn r1_wavec_bigquery_p0_p1_regressions() {
     // --- P0 #4: Legacy INTEGER/FLOAT/BOOLEAN watermark columns canonicalized to INT64/FLOAT64/BOOL ---
     let recorded_param_types = Arc::new(Mutex::new(Vec::<String>::new()));
     let rpt = Arc::clone(&recorded_param_types);
+    let leg_sqls = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+    let leg_sqls_bg = Arc::clone(&leg_sqls);
     let bq_srv = MockHttpServer::start(move |req| {
         if req.method == "GET" && req.path.contains("/tables/legacy_wm_int") {
             return MockResp::json(200, &json!({
                 "tableReference": { "tableId": "legacy_wm_int" },
                 "numRows": "2",
                 "schema": { "fields": [
+                    { "name": "id", "type": "INT64", "mode": "REQUIRED" },
                     { "name": "wm_i", "type": "INTEGER", "mode": "REQUIRED" },
                     { "name": "wm_f", "type": "FLOAT", "mode": "NULLABLE" },
                     { "name": "wm_b", "type": "BOOLEAN", "mode": "NULLABLE" }
@@ -1574,9 +1612,19 @@ fn r1_wavec_bigquery_p0_p1_regressions() {
                 }
             }
             let jid = v.pointer("/jobReference/jobId").and_then(Value::as_str).unwrap_or("j").to_string();
+            let sql = v.pointer("/configuration/query/query").and_then(Value::as_str).unwrap_or("").to_string();
+            leg_sqls_bg.lock().unwrap().insert(jid.clone(), sql);
             return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
         }
         if req.method == "GET" && req.path.contains("/queries/") {
+            let jid = req.path.split('?').next().unwrap().rsplit('/').next().unwrap();
+            let sql = leg_sqls_bg.lock().unwrap().get(jid).cloned().unwrap_or_default();
+            if sql.contains("_dr_tie_cnt") {
+                return MockResp::json(200, &json!({
+                    "jobComplete": true,
+                    "rows": [{ "f": [{ "v": "1" }, { "v": "1" }] }]
+                }));
+            }
             return MockResp::json(200, &json!({
                 "jobComplete": true,
                 "rows": [{ "f": [{ "v": "100" }] }]
@@ -1598,7 +1646,7 @@ fn r1_wavec_bigquery_p0_p1_regressions() {
         let spec = src.table_spec(&tid).unwrap();
         // Feed a legacy persisted cursor (`"INTEGER"` / `"FLOAT"` / `"BOOLEAN"`) to verify defensive canonicalization
         let legacy_cur = OpaqueCursor::opaque_token(
-            serde_json::to_vec(&BqWatermarkCursor { value: "10".into(), bq_type: legacy_cursor_ty.into() }).unwrap(),
+            serde_json::to_vec(&BqWatermarkCursor::new("10", legacy_cursor_ty)).unwrap(),
         );
         src.configure_incremental_from(&tid, Some(&legacy_cur)).unwrap();
         let hw = src.incremental_high_water(&tid).unwrap().expect("hw");

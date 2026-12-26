@@ -10,13 +10,17 @@ use std::sync::{Arc, Mutex};
 use arrow_array::{new_null_array, ArrayRef, Int64Array, Int8Array, RecordBatch, UInt32Array, UInt8Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
-use deltaring_connector::{ChangelogBatch, ColumnEvolution, ConnectorError, RowKind, ORDERED_OP_COLUMN};
+use deltaring_connector::{ChangelogBatch, ColumnEvolution, ConnectorError, RowKind, WriteMode, ORDERED_OP_COLUMN};
 use parquet::arrow::{arrow_writer::ArrowWriterOptions, ArrowWriter};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{WriterProperties, WriterVersion};
 
 use crate::lakehouse::{S3SyncBackend, SyncObjectBackend};
-use crate::snowflake::sql::{sanitize_stage_token, SF_STAGING_OP_COLUMN, SF_STAGING_SEQ_COLUMN};
+use crate::snowflake::sql::{
+    qualify_table, render_create_table_sql, render_stage_merge_sql, sanitize_stage_token,
+    try_render_copy_into_parquet_typed_sql, validate_stage_location, SF_STAGING_OP_COLUMN,
+    SF_STAGING_SEQ_COLUMN,
+};
 
 const S3_UPLOAD_WORKERS: usize = 4;
 
@@ -184,6 +188,94 @@ pub(crate) fn encode_parquet_zstd(batch: &RecordBatch) -> Result<Vec<u8>, Connec
         .and_then(|()| w.close())
         .map_err(|e| ConnectorError::Protocol(format!("Snowflake Parquet write: {e}")))?;
     Ok(buf)
+}
+
+pub(crate) struct PreparedEpoch {
+    pub(crate) txn_label: String,
+    pub(crate) epoch_id: u64,
+    pub(crate) stmts: Vec<String>,
+    pub(crate) next_stmt_idx: usize,
+    pub(crate) stage_table: Option<String>,
+    pub(crate) stage_prefix: Option<String>,
+    pub(crate) uploaded_keys: Vec<String>,
+    pub(crate) total_rows: u64,
+}
+
+pub(crate) struct SfPrepareCtx<'a> {
+    pub(crate) database: &'a str,
+    pub(crate) schema: &'a str,
+    pub(crate) sf_table: &'a str,
+    pub(crate) pk_columns: &'a [String],
+    pub(crate) external_stage: Option<&'a str>,
+    pub(crate) s3: Option<&'a Arc<S3SyncBackend>>,
+    pub(crate) target_schema: Option<&'a SchemaRef>,
+}
+
+pub(crate) fn resolve_merge_schema(target_schema: Option<&SchemaRef>, staged: &[StagedOp]) -> Option<SchemaRef> {
+    target_schema.cloned().or_else(|| {
+        staged.iter().find(|s| s.kind != StagedOpKind::Delete).or_else(|| staged.first()).map(|s| s.batch.schema())
+    })
+}
+
+pub(crate) fn canonical_fields_for_batch(target_schema: Option<&SchemaRef>, batch_schema: &Schema) -> Vec<Arc<Field>> {
+    batch_schema.fields().iter().map(|f| {
+        let cname = target_schema
+            .and_then(|ts| find_col_ci(ts, f.name()).map(|i| ts.field(i).name().clone()))
+            .unwrap_or_else(|| f.name().clone());
+        if cname == *f.name() { Arc::clone(f) }
+        else { Arc::new(Field::new(cname, f.data_type().clone(), f.is_nullable()).with_metadata(f.metadata().clone())) }
+    }).collect()
+}
+
+pub(crate) fn prepare_s3_stage(
+    ctx: &SfPrepareCtx<'_>, txn_label: &str, epoch_id: u64, mode: &WriteMode, staged: Vec<StagedOp>,
+) -> Result<PreparedEpoch, ConnectorError> {
+    let s3 = ctx.s3.ok_or_else(|| ConnectorError::InvalidInput("Snowflake external_s3_stage missing S3 backend".into()))?;
+    let (ext_stage, overwrite) = (ctx.external_stage.unwrap_or(""), *mode == WriteMode::OverwriteTable);
+    let needs_merge = *mode == WriteMode::Upsert || staged.iter().any(|s| s.kind != StagedOpKind::Append);
+    if needs_merge && ctx.pk_columns.is_empty() {
+        return Err(ConnectorError::InvalidInput("Snowflake external_s3_stage upsert/delete requires pk_columns".into()));
+    }
+    let stage_prefix = format!("_deltaring_stage/{}", sanitize_stage_token(txn_label));
+    let total_rows = count_staged_rows(&staged);
+    // Validate external_stage, PKs, and pre-render ALL SQL strictly BEFORE encoding/uploading to S3!
+    let _ = validate_stage_location(ext_stage, &stage_prefix)?;
+    let (mut stmts, mut stage_table) = (Vec::new(), None);
+    if overwrite { stmts.push(format!("TRUNCATE TABLE {}", qualify_table(ctx.database, ctx.schema, ctx.sf_table))); }
+    let merge_schema = if needs_merge && total_rows > 0 {
+        let msc = resolve_merge_schema(ctx.target_schema, &staged)
+            .ok_or_else(|| ConnectorError::InvalidInput("Snowflake external_s3_stage missing schema".into()))?;
+        let stg_table = staging_table_name(txn_label);
+        let data_fields: Vec<Arc<Field>> = msc.fields().iter().cloned().collect();
+        let pk_pos = resolve_pk_indices(&msc, ctx.pk_columns)?;
+        let canonical_pks: Vec<String> = pk_pos.iter().map(|&i| data_fields[i].name().clone()).collect();
+        let stg_fields = build_staging_fields(&data_fields, &pk_pos);
+        stmts.push(render_create_table_sql(ctx.database, ctx.schema, &stg_table, &Schema::new(stg_fields.clone()), &[], true));
+        stmts.push(try_render_copy_into_parquet_typed_sql(ctx.database, ctx.schema, &stg_table, ext_stage, &stage_prefix, &stg_fields)?);
+        stmts.push(render_stage_merge_sql(ctx.database, ctx.schema, ctx.sf_table, &stg_table, &data_fields, &canonical_pks));
+        stmts.push(format!("DROP TABLE IF EXISTS {}", qualify_table(ctx.database, ctx.schema, &stg_table)));
+        stage_table = Some(stg_table);
+        Some(msc)
+    } else if total_rows > 0 {
+        let append_fields = staged.first().map(|op| canonical_fields_for_batch(ctx.target_schema, &op.batch.schema())).unwrap_or_default();
+        stmts.push(try_render_copy_into_parquet_typed_sql(ctx.database, ctx.schema, ctx.sf_table, ext_stage, &stage_prefix, &append_fields)?);
+        None
+    } else { None };
+    let (mut payloads, mut seq_counter) = (Vec::with_capacity(staged.len()), 0i64);
+    for (idx, op) in staged.into_iter().enumerate() {
+        let batch = if let Some(ref msc) = merge_schema {
+            attach_dr_op_seq_column(op, msc, &mut seq_counter)?
+        } else {
+            let cf = canonical_fields_for_batch(ctx.target_schema, &op.batch.schema());
+            RecordBatch::try_new(Arc::new(Schema::new_with_metadata(cf, op.batch.schema().metadata().clone())), op.batch.columns().to_vec())?
+        };
+        if batch.num_rows() > 0 { payloads.push((format!("{stage_prefix}/part_{idx:04}.parquet"), encode_parquet_zstd(&batch)?)); }
+    }
+    let uploaded_keys = upload_parquet_parallel(s3, &stage_prefix, &payloads)?;
+    Ok(PreparedEpoch {
+        txn_label: txn_label.to_string(), epoch_id, stmts, next_stmt_idx: 0,
+        stage_table, stage_prefix: Some(stage_prefix), uploaded_keys, total_rows,
+    })
 }
 
 /// Uploads staged Parquet payloads in parallel with `AtomicBool` early cancel and full rollback

@@ -26,14 +26,16 @@ use crate::search::bulk::{
 use crate::search::client::SearchHttpClient;
 use crate::search::mapping::{
     arrow_create_index_body, es_mapping_response_to_arrow_schema, evolution_to_es_mapping_update,
-    extract_doc_id, write_bulk_action_line, write_index_doc_line, write_partial_update_doc_line,
+    extract_doc_id, resolve_partial_ordered_skips, write_bulk_action_line, write_index_doc_line,
+    write_partial_update_doc_line,
 };
 
 #[derive(Serialize, Deserialize)]
 struct SearchPreparedPayload { txn_label: String, epoch_id: u64, overwrite_table: bool, noop: bool }
 
 struct StagedBatch {
-    batch: RecordBatch, signs: Option<Vec<i8>>, all_delete: bool, force_append_id: bool, col_mask: Option<Vec<bool>>,
+    batch: RecordBatch, signs: Option<Vec<i8>>, row_kinds: Option<Vec<u8>>,
+    all_delete: bool, force_append_id: bool, col_mask: Option<Vec<bool>>,
 }
 
 struct PreparedSearchEpoch {
@@ -105,9 +107,17 @@ impl ElasticsearchSink {
                 return Err(ConnectorError::InvalidInput("Elasticsearch DeleteByKey requires id_columns/pk_columns".into()));
             }
             let use_update = (self.partial_update && !st.force_append_id) || st.col_mask.is_some();
+            let has_partial_mask = st.col_mask.as_deref().is_some_and(|m| m.iter().any(|&c| !c));
+            let skip_rows = match st.signs.as_deref() {
+                Some(signs) if has_partial_mask => Some(resolve_partial_ordered_skips(
+                    &st.batch, signs, st.row_kinds.as_deref(), &id_cols, &self.id_delimiter, txn_label, row_seq,
+                )?),
+                _ => None,
+            };
             for r in 0..st.batch.num_rows() {
                 let sign = match &st.signs { Some(v) => v[r], None if st.all_delete => -1, None => 1 };
                 if sign == 0 { continue; }
+                if skip_rows.as_ref().is_some_and(|s| s[r]) { row_seq += 1; continue; }
                 let is_del = sign < 0;
                 extract_doc_id(&st.batch, &id_cols, &self.id_delimiter, r, txn_label, row_seq, &mut id_buf)?;
                 row_seq += 1;
@@ -154,7 +164,7 @@ impl SinkSchemaAdmin for ElasticsearchSink {
         let resp = self.client.request(HttpMethod::Get, &path, None, b"")?;
         if resp.status == 404 { return Ok(None); }
         if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!("Elasticsearch GET {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+            return Err(ConnectorError::Transport(self.client.format_http_error(&format!("Elasticsearch GET {path}"), &resp)));
         }
         let schema = es_mapping_response_to_arrow_schema(&resp.body, &self.index, false)?;
         if table == &self.table_id { self.target_schema = Some(Arc::clone(&schema)); }
@@ -171,7 +181,7 @@ impl SinkSchemaAdmin for ElasticsearchSink {
                 let resp = self.client.request_json(HttpMethod::Put, &path, &body)?;
                 let exists = resp.status == 400 && resp.body_lossy().contains("resource_already_exists");
                 if !(200..300).contains(&resp.status) && !exists {
-                    return Err(ConnectorError::Transport(format!("Elasticsearch PUT {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+                    return Err(ConnectorError::Transport(self.client.format_http_error(&format!("Elasticsearch PUT {path}"), &resp)));
                 }
                 if self.id_columns.is_empty() && !pk_columns.is_empty() { self.id_columns = pk_columns.clone(); }
                 self.target_schema = Some(Arc::clone(schema));
@@ -183,7 +193,7 @@ impl SinkSchemaAdmin for ElasticsearchSink {
                     let path = SearchHttpClient::index_path(&self.index, "/_mapping");
                     let resp = self.client.request_json(HttpMethod::Put, &path, &body)?;
                     if !(200..300).contains(&resp.status) {
-                        return Err(ConnectorError::Transport(format!("Elasticsearch PUT {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+                        return Err(ConnectorError::Transport(self.client.format_http_error(&format!("Elasticsearch PUT {path}"), &resp)));
                     }
                 }
                 self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), actions));
@@ -212,7 +222,7 @@ impl TransactionalTableSink for ElasticsearchSink {
         match op {
             SinkWriteOp::Append(b) => {
                 let n = b.num_rows() as u64;
-                if n > 0 { self.staged_ops.push(StagedBatch { batch: b.clone(), signs: None, all_delete: false, force_append_id: self.id_columns.is_empty(), col_mask: None }); }
+                if n > 0 { self.staged_ops.push(StagedBatch { batch: b.clone(), signs: None, row_kinds: None, all_delete: false, force_append_id: self.id_columns.is_empty(), col_mask: None }); }
                 Ok(n)
             }
             SinkWriteOp::Upsert { batch, changed_cols_mask } => {
@@ -225,12 +235,12 @@ impl TransactionalTableSink for ElasticsearchSink {
                     None => None,
                 };
                 let n = batch.num_rows() as u64;
-                if n > 0 { self.staged_ops.push(StagedBatch { batch: batch.clone(), signs: None, all_delete: false, force_append_id: false, col_mask }); }
+                if n > 0 { self.staged_ops.push(StagedBatch { batch: batch.clone(), signs: None, row_kinds: None, all_delete: false, force_append_id: false, col_mask }); }
                 Ok(n)
             }
             SinkWriteOp::DeleteByKey(b) => {
                 let n = b.num_rows() as u64;
-                if n > 0 { self.staged_ops.push(StagedBatch { batch: b.clone(), signs: None, all_delete: true, force_append_id: false, col_mask: None }); }
+                if n > 0 { self.staged_ops.push(StagedBatch { batch: b.clone(), signs: None, row_kinds: None, all_delete: true, force_append_id: false, col_mask: None }); }
                 Ok(n)
             }
             SinkWriteOp::OrderedChangelog(cb) => {
@@ -249,7 +259,8 @@ impl TransactionalTableSink for ElasticsearchSink {
                                 .map(|(bi, (_, &c))| c || self.id_columns.iter().any(|pk| pk == sc.field(bi).name()))
                                 .collect()
                         });
-                        self.staged_ops.push(StagedBatch { batch: base, signs: Some(signs), all_delete: false, force_append_id: false, col_mask });
+                        let row_kinds = cb.row_kinds.as_ref().map(|rk| rk.to_vec());
+                        self.staged_ops.push(StagedBatch { batch: base, signs: Some(signs), row_kinds, all_delete: false, force_append_id: false, col_mask });
                         Ok(cnt)
                     }
                     None => Ok(0),
@@ -286,12 +297,25 @@ impl TransactionalTableSink for ElasticsearchSink {
             let ref_path = SearchHttpClient::index_path(&self.index, "/_refresh");
             let ref_resp = self.client.request(HttpMethod::Post, &ref_path, None, b"")?;
             if !(200..300).contains(&ref_resp.status) && ref_resp.status != 404 {
-                return Err(ConnectorError::Transport(format!("Elasticsearch _refresh failed with HTTP {}: {}", ref_resp.status, ref_resp.body_lossy())));
+                return Err(ConnectorError::Transport(self.client.format_http_error("Elasticsearch _refresh", &ref_resp)));
             }
             let del_path = SearchHttpClient::index_path(&self.index, "/_delete_by_query?conflicts=proceed");
             let resp = self.client.request_json(HttpMethod::Post, &del_path, br#"{"query":{"match_all":{}}}"#)?;
             if !(200..300).contains(&resp.status) && resp.status != 404 {
-                return Err(ConnectorError::Transport(format!("Elasticsearch _delete_by_query failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+                return Err(ConnectorError::Transport(self.client.format_http_error("Elasticsearch _delete_by_query", &resp)));
+            }
+            if (200..300).contains(&resp.status) && !resp.body.is_empty() {
+                let val: serde_json::Value = serde_json::from_slice(&resp.body)
+                    .map_err(|e| ConnectorError::Protocol(format!("invalid Elasticsearch _delete_by_query response JSON: {e}")))?;
+                let timed_out = val.get("timed_out").and_then(serde_json::Value::as_bool).unwrap_or(false);
+                let version_conflicts = val.get("version_conflicts").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                let failures = val.get("failures").and_then(serde_json::Value::as_array).map_or(0, Vec::len);
+                if timed_out || failures > 0 || version_conflicts > 0 {
+                    return Err(ConnectorError::Transport(format!(
+                        "Elasticsearch _delete_by_query incomplete (timed_out={timed_out}, failures={failures}, version_conflicts={version_conflicts}): {}",
+                        self.client.sanitize_body(&resp.body)
+                    )));
+                }
             }
             prep.overwrite_done = true;
         }

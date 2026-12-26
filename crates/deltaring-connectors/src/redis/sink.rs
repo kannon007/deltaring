@@ -4,33 +4,24 @@
 //! `<= max_pipeline_bytes`) into reusable `Vec<u8>` buffers (or slot-tagged cluster batches) and
 //! drops staged `RecordBatch`es immediately. `commit_epoch` flushes chunks in 1 RTT per chunk.
 
-use std::fmt::Write as _;
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, UInt8Array};
 use deltaring_connector::{
-    apply_evolutions_to_schema, ChangelogBatch, CommitGuarantee, ConnectorError, PreparedToken,
-    RedisSinkConfig, RedisSinkDataType, SinkCapabilities, SinkReceipt, SinkSchemaAdmin,
-    SinkWriteOp, TableId, TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
-    ORDERED_OP_COLUMN,
+    apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, RedisSinkConfig,
+    RedisSinkDataType, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId,
+    TableSchemaPlan, TableSpec, TransactionalTableSink, WriteMode,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::formats::columnar::write_arrow_cell_text;
-
 use super::client::{RedisClient, RedisClientConfig};
-use super::cluster::{hash_slot, RedisSession};
+use super::cluster::RedisSession;
 use super::codec::{
-    compile_key_template, extract_non_null_fields, render_key_template, row_is_delete,
-    row_is_zero_weight, validate_redis_write_op, write_row_json_zero_dom, KeySegment,
-    PipelineEncoder, PreparedCommands, PreparedRedisEpoch,
+    compile_key_template, row_is_zero_weight, validate_redis_write_op, KeySegment,
+    PreparedCommands, PreparedRedisEpoch,
 };
-
-enum StagedOp {
-    Upsert { batch: RecordBatch, changed_cols: Option<Vec<bool>> },
-    DeleteByKey(RecordBatch),
-    OrderedChangelog(ChangelogBatch),
-}
+use super::sink_encode::{encode_staged_ops, RedisEncodeCtx, StagedOp};
 
 #[derive(Serialize, Deserialize)]
 struct RedisPreparedToken {
@@ -98,164 +89,14 @@ impl RedisSink {
     }
 
     fn encode_staged_ops(&self, txn_label: &str, ops: &[StagedOp]) -> Result<(PreparedCommands, u64), ConnectorError> {
-        let mut enc = PipelineEncoder::new(
-            self.session.is_cluster(),
-            self.cfg.pipeline_batch.max(1),
-            self.cfg.max_pipeline_bytes.max(1024),
-        );
-        let ttl_str = self.cfg.ttl_seconds.map(|t| t.to_string());
-        let maxlen_str = self.cfg.stream_maxlen.map(|m| m.to_string());
-        let (mut key_buf, mut val_buf, mut json_buf) = (String::with_capacity(64), String::with_capacity(128), Vec::with_capacity(256));
-        let (mut row_seq, mut total_rows) = (0u64, 0u64);
-
-        for op in ops {
-            match op {
-                StagedOp::Upsert { batch, changed_cols } => {
-                    for r in 0..batch.num_rows() {
-                        row_seq += 1;
-                        self.encode_row(&mut enc, batch, r, false, changed_cols.as_deref(), txn_label, row_seq, ttl_str.as_deref(), maxlen_str.as_deref(), &mut key_buf, &mut val_buf, &mut json_buf)?;
-                        total_rows += 1;
-                    }
-                }
-                StagedOp::DeleteByKey(batch) => {
-                    for r in 0..batch.num_rows() {
-                        row_seq += 1;
-                        self.encode_row(&mut enc, batch, r, true, None, txn_label, row_seq, ttl_str.as_deref(), maxlen_str.as_deref(), &mut key_buf, &mut val_buf, &mut json_buf)?;
-                        total_rows += 1;
-                    }
-                }
-                StagedOp::OrderedChangelog(cb) => {
-                    let rb = &cb.batch.payload;
-                    let op_arr = rb.schema().index_of(ORDERED_OP_COLUMN).ok()
-                        .and_then(|i| rb.column(i).as_any().downcast_ref::<UInt8Array>());
-                    for r in 0..rb.num_rows() {
-                        if !cb.batch.is_row_valid(r) || row_is_zero_weight(cb, r) { continue; }
-                        row_seq += 1;
-                        let is_del = row_is_delete(cb, op_arr, r);
-                        self.encode_row(&mut enc, rb, r, is_del, cb.changed_cols_mask.as_deref(), txn_label, row_seq, ttl_str.as_deref(), maxlen_str.as_deref(), &mut key_buf, &mut val_buf, &mut json_buf)?;
-                        total_rows += 1;
-                    }
-                }
-            }
-        }
-        Ok((enc.finish(), total_rows))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_row(
-        &self, enc: &mut PipelineEncoder, rb: &RecordBatch, row: usize, is_delete: bool,
-        changed_cols: Option<&[bool]>, txn_label: &str, row_seq: u64,
-        ttl_str: Option<&str>, maxlen_str: Option<&str>,
-        key_buf: &mut String, val_buf: &mut String, json_buf: &mut Vec<u8>,
-    ) -> Result<(), ConnectorError> {
-        self.resolve_row_key(rb, row, txn_label, row_seq, key_buf)?;
-        let key_bytes = key_buf.as_bytes();
-        let slot = hash_slot(key_bytes);
-
-        match self.cfg.data_type {
-            RedisSinkDataType::Hash => {
-                if is_delete {
-                    enc.push(slot, &[b"DEL", key_bytes]);
-                    return Ok(());
-                }
-                let ef = extract_non_null_fields(rb, row, changed_cols, val_buf)?;
-                if !ef.names.is_empty() || (changed_cols.is_none() && ef.null_names.is_empty()) {
-                    let mut args: Vec<&[u8]> = Vec::with_capacity(2 + ef.names.len() * 2);
-                    args.extend_from_slice(&[b"HSET", key_bytes]);
-                    if ef.names.is_empty() {
-                        args.extend_from_slice(&[b"_empty", b""]);
-                    } else {
-                        for (f, v) in ef.names.iter().zip(ef.vals.iter()) {
-                            args.push(f);
-                            args.push(v.as_bytes());
-                        }
-                    }
-                    enc.push(slot, &args);
-                }
-                if !ef.null_names.is_empty() {
-                    let mut hdel_args: Vec<&[u8]> = Vec::with_capacity(2 + ef.null_names.len());
-                    hdel_args.extend_from_slice(&[b"HDEL", key_bytes]);
-                    hdel_args.extend(ef.null_names.iter().copied());
-                    enc.push(slot, &hdel_args);
-                }
-                if let Some(ttl) = ttl_str {
-                    enc.push(slot, &[b"EXPIRE", key_bytes, ttl.as_bytes()]);
-                }
-            }
-            RedisSinkDataType::JsonString => {
-                if is_delete {
-                    enc.push(slot, &[b"DEL", key_bytes]);
-                    return Ok(());
-                }
-                write_row_json_zero_dom(json_buf, rb, row)?;
-                if let Some(ttl) = ttl_str {
-                    enc.push(slot, &[b"SET", key_bytes, json_buf.as_slice(), b"EX", ttl.as_bytes()]);
-                } else {
-                    enc.push(slot, &[b"SET", key_bytes, json_buf.as_slice()]);
-                }
-            }
-            RedisSinkDataType::Stream => {
-                let ef = extract_non_null_fields(rb, row, None, val_buf)?;
-                let mut args: Vec<&[u8]> = Vec::with_capacity(8 + ef.names.len() * 2);
-                args.extend_from_slice(&[b"XADD", key_bytes]);
-                if let Some(ml) = maxlen_str {
-                    args.extend_from_slice(&[b"MAXLEN", b"~", ml.as_bytes()]);
-                }
-                args.push(b"*");
-                if is_delete && !ef.has_op {
-                    args.extend_from_slice(&[b"_op", b"-1"]);
-                }
-                if ef.names.is_empty() && !is_delete {
-                    args.extend_from_slice(&[b"_row", b"1"]);
-                } else {
-                    for (f, v) in ef.names.iter().zip(ef.vals.iter()) {
-                        args.push(f);
-                        args.push(v.as_bytes());
-                    }
-                }
-                enc.push(slot, &args);
-            }
-        }
-        Ok(())
-    }
-
-    fn resolve_row_key(&self, rb: &RecordBatch, row: usize, txn_label: &str, row_seq: u64, out: &mut String) -> Result<(), ConnectorError> {
-        out.clear();
-        if self.cfg.data_type == RedisSinkDataType::Stream {
-            if let Some(sk) = self.cfg.stream_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                out.push_str(sk);
-                return Ok(());
-            }
-            if !self.key_segments.is_empty() {
-                return render_key_template(&self.key_segments, rb, row, out);
-            }
-            out.push_str(&self.table_id.name);
-            return Ok(());
-        }
-        if !self.key_segments.is_empty() {
-            return render_key_template(&self.key_segments, rb, row, out);
-        }
-        let schema = rb.schema();
-        let pk_idx: Vec<usize> = self.pk_columns.iter().filter_map(|p| schema.index_of(p).ok()).collect();
-        if pk_idx.len() == 1 && self.pk_columns[0] == "_key" {
-            if !write_arrow_cell_text(out, rb.column(pk_idx[0]).as_ref(), row)? {
-                return Err(ConnectorError::InvalidInput(format!("NULL value in Redis '_key' column at row {row}")));
-            }
-        } else if !pk_idx.is_empty() {
-            out.push_str(&self.table_id.name);
-            for ci in pk_idx {
-                out.push(':');
-                if !write_arrow_cell_text(out, rb.column(ci).as_ref(), row)? {
-                    return Err(ConnectorError::InvalidInput(format!(
-                        "NULL value in Redis PK column '{}' at row {row}",
-                        schema.field(ci).name()
-                    )));
-                }
-            }
-        } else {
-            let _ = write!(out, "{}:{txn_label}:{row_seq}", self.table_id.name);
-        }
-        Ok(())
+        let ctx = RedisEncodeCtx {
+            cfg: &self.cfg,
+            table_id: &self.table_id,
+            pk_columns: &self.pk_columns,
+            key_segments: &self.key_segments,
+            is_cluster: self.session.is_cluster(),
+        };
+        encode_staged_ops(&ctx, txn_label, ops)
     }
 }
 

@@ -22,7 +22,10 @@ use crate::bigquery::auth::{build_auth_state, check_http_ok, BqAuthState};
 use crate::bigquery::sql::{
     align_resumable_chunk_bytes, parse_resumable_range_next_offset, pick_multipart_boundary,
 };
-use crate::bigquery::types::{canonicalize_bq_type, BqFieldSpec};
+use crate::bigquery::types::{
+    canonicalize_bq_type, check_bq_job_error, parse_bq_fields, parse_bq_json, parse_bq_pk_columns,
+    parse_bq_u64, parse_has_streaming_buffer, BqFieldSpec,
+};
 use crate::http_sync::{
     parse_http_url, read_ureq_response, resolve_redirect_url, uri_encode_component,
     validate_followup_url, HttpResponse, ParsedHttpUrl, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
@@ -36,7 +39,13 @@ enum BqMethod { Get, Post, Put, Patch, Delete }
 #[derive(Clone, Debug)]
 pub struct BqDatasetMeta { pub dataset_id: String, pub location: Option<String> }
 #[derive(Clone, Debug)]
-pub struct BqTableMeta { pub table_id: String, pub fields: Vec<BqFieldSpec>, pub num_rows: u64, pub pk_columns: Vec<String> }
+pub struct BqTableMeta {
+    pub table_id: String,
+    pub fields: Vec<BqFieldSpec>,
+    pub num_rows: u64,
+    pub pk_columns: Vec<String>,
+    pub has_streaming_buffer: bool,
+}
 #[derive(Clone, Debug)]
 pub struct BqJobOutcome { pub job_id: String, pub was_duplicate: bool, pub job: Value }
 #[derive(Clone, Debug)]
@@ -173,17 +182,21 @@ impl BigQueryClient {
         let (resp, tok) = self.send_bq(BqMethod::Get, &self.proj_url("/bigquery/v2", &format!("/datasets/{}", uri_encode_component(dataset))), &[], b"")?;
         if resp.status == 404 { return Ok(None); }
         self.check_ok("get_dataset", &resp, &tok)?;
-        let val = parse_json(&resp.body, "get_dataset")?;
+        let val = parse_bq_json(&resp.body, "get_dataset")?;
         Ok(Some(BqDatasetMeta { dataset_id: dataset.to_string(), location: val.get("location").and_then(Value::as_str).map(String::from) }))
     }
     pub fn get_table(&self, dataset: &str, table: &str) -> Result<Option<BqTableMeta>, ConnectorError> {
         let (resp, tok) = self.send_bq(BqMethod::Get, &self.table_url(dataset, table), &[], b"")?;
         if resp.status == 404 { return Ok(None); }
         self.check_ok("get_table", &resp, &tok)?;
-        let val = parse_json(&resp.body, "get_table")?;
-        let pk_columns = val.pointer("/tableConstraints/primaryKey/columns").and_then(Value::as_array)
-            .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
-        Ok(Some(BqTableMeta { table_id: table.to_string(), fields: parse_fields(&val)?, num_rows: json_u64(val.get("numRows")).unwrap_or(0), pk_columns }))
+        let val = parse_bq_json(&resp.body, "get_table")?;
+        Ok(Some(BqTableMeta {
+            table_id: table.to_string(),
+            fields: parse_bq_fields(&val)?,
+            num_rows: parse_bq_u64(val.get("numRows")).unwrap_or(0),
+            pk_columns: parse_bq_pk_columns(&val),
+            has_streaming_buffer: parse_has_streaming_buffer(&val),
+        }))
     }
     pub fn create_table(
         &self, dataset: &str, table: &str, fields: &[BqFieldSpec], pk_columns: &[String], expiration_ms: Option<u64>,
@@ -213,9 +226,9 @@ impl BigQueryClient {
         loop {
             let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
             self.check_ok("poll_job_done", &resp, &tok)?;
-            let job = parse_json(&resp.body, "poll_job_done")?;
+            let job = parse_bq_json(&resp.body, "poll_job_done")?;
             if job.pointer("/status/state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("DONE")) {
-                check_job_error(&job, job_id, &tok)?;
+                check_bq_job_error(&job, job_id, &tok)?;
                 return Ok(job);
             }
             if Instant::now() >= deadline { return Err(ConnectorError::Transport(format!("BigQuery job '{job_id}' timed out"))); }
@@ -229,9 +242,9 @@ impl BigQueryClient {
         let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
         if resp.status == 404 { return Ok(None); }
         self.check_ok("poll_job_if_exists", &resp, &tok)?;
-        let job = parse_json(&resp.body, "poll_job_if_exists")?;
+        let job = parse_bq_json(&resp.body, "poll_job_if_exists")?;
         if job.pointer("/status/state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("DONE")) {
-            check_job_error(&job, job_id, &tok)?;
+            check_bq_job_error(&job, job_id, &tok)?;
             return Ok(Some(job));
         }
         Ok(Some(self.poll_job_done(job_id)?))
@@ -315,10 +328,10 @@ impl BigQueryClient {
     fn finalize_job(&self, job_id: &str, op: &str, resp: &HttpResponse, used_token: &str) -> Result<BqJobOutcome, ConnectorError> {
         if resp.status == 409 { return Ok(BqJobOutcome { job_id: job_id.to_string(), was_duplicate: true, job: self.poll_job_done(job_id)? }); }
         self.check_ok(op, resp, used_token)?;
-        let job = parse_json(&resp.body, op)?;
+        let job = parse_bq_json(&resp.body, op)?;
         let eid = job.pointer("/jobReference/jobId").and_then(Value::as_str).unwrap_or(job_id).to_string();
         if job.pointer("/status/state").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case("DONE")) {
-            check_job_error(&job, &eid, used_token)?;
+            check_bq_job_error(&job, &eid, used_token)?;
             return Ok(BqJobOutcome { job_id: eid, was_duplicate: false, job });
         }
         Ok(BqJobOutcome { job_id: eid.clone(), was_duplicate: false, job: self.poll_job_done(&eid)? })
@@ -327,7 +340,7 @@ impl BigQueryClient {
     pub fn streaming_insert_all(&self, dataset: &str, table: &str, json_body: &[u8]) -> Result<(), ConnectorError> {
         let (resp, tok) = self.send_bq(BqMethod::Post, &format!("{}/insertAll", self.table_url(dataset, table)), &[("Content-Type", "application/json")], json_body)?;
         self.check_ok("streaming_insert_all", &resp, &tok)?;
-        let val = parse_json(&resp.body, "streaming_insert_all")?;
+        let val = parse_bq_json(&resp.body, "streaming_insert_all")?;
         if let Some(errs) = val.get("insertErrors").and_then(Value::as_array).filter(|a| !a.is_empty()) {
             let first = sanitize_http_error_snippet(errs[0].to_string().as_bytes(), &[tok.as_str()]);
             return Err(ConnectorError::Protocol(format!("BigQuery insertAll rejected {} row(s): {first}", errs.len())));
@@ -336,12 +349,22 @@ impl BigQueryClient {
     }
 
     pub fn list_table_data(&self, dataset: &str, table: &str, start_index: u64, max_results: usize) -> Result<BqTableDataPage, ConnectorError> {
-        let (resp, tok) = self.send_bq(BqMethod::Get, &format!("{}/data?startIndex={start_index}&maxResults={max_results}", self.table_url(dataset, table)), &[], b"")?;
+        self.list_table_data_page(dataset, table, start_index, max_results, None)
+    }
+
+    pub fn list_table_data_page(
+        &self, dataset: &str, table: &str, start_index: u64, max_results: usize, page_token: Option<&str>,
+    ) -> Result<BqTableDataPage, ConnectorError> {
+        let url = match page_token.filter(|s| !s.is_empty()) {
+            Some(pt) => format!("{}/data?pageToken={}&maxResults={max_results}", self.table_url(dataset, table), uri_encode_component(pt)),
+            None => format!("{}/data?startIndex={start_index}&maxResults={max_results}", self.table_url(dataset, table)),
+        };
+        let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
         self.check_ok("list_table_data", &resp, &tok)?;
-        let val = parse_json(&resp.body, "list_table_data")?;
+        let val = parse_bq_json(&resp.body, "list_table_data")?;
         Ok(BqTableDataPage {
             rows: val.get("rows").and_then(Value::as_array).cloned().unwrap_or_default(),
-            total_rows: json_u64(val.get("totalRows")),
+            total_rows: parse_bq_u64(val.get("totalRows")),
             page_token: val.get("pageToken").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from),
         })
     }
@@ -353,35 +376,18 @@ impl BigQueryClient {
         loop {
             let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
             self.check_ok("get_query_results", &resp, &tok)?;
-            let val = parse_json(&resp.body, "get_query_results")?;
+            let val = parse_bq_json(&resp.body, "get_query_results")?;
             if val.get("jobComplete").and_then(Value::as_bool) == Some(false) {
                 if Instant::now() >= deadline { return Err(ConnectorError::Transport(format!("BigQuery getQueryResults '{job_id}' timed out"))); }
                 std::thread::sleep(Duration::from_millis(25));
                 continue;
             }
             return Ok(BqQueryResultsPage {
-                fields: parse_fields(&val)?,
+                fields: parse_bq_fields(&val)?,
                 rows: val.get("rows").and_then(Value::as_array).cloned().unwrap_or_default(),
-                total_rows: json_u64(val.get("totalRows")),
+                total_rows: parse_bq_u64(val.get("totalRows")),
                 page_token: val.get("pageToken").and_then(Value::as_str).filter(|s| !s.is_empty()).map(String::from),
             });
         }
     }
-}
-
-fn check_job_error(job: &Value, job_id: &str, used_token: &str) -> Result<(), ConnectorError> {
-    if let Some(err) = job.pointer("/status/errorResult").filter(|v| !v.is_null()) {
-        let snippet = sanitize_http_error_snippet(err.to_string().as_bytes(), &[used_token]);
-        return Err(ConnectorError::Protocol(format!("BigQuery job '{job_id}' failed: {snippet}")));
-    }
-    Ok(())
-}
-fn parse_json(body: &[u8], op: &str) -> Result<Value, ConnectorError> {
-    serde_json::from_slice(body).map_err(|e| ConnectorError::Protocol(format!("BigQuery {op} invalid JSON: {e}")))
-}
-fn parse_fields(val: &Value) -> Result<Vec<BqFieldSpec>, ConnectorError> {
-    Ok(val.pointer("/schema/fields").map(|v| serde_json::from_value(v.clone())).transpose().map_err(|e| ConnectorError::Protocol(format!("invalid BigQuery schema fields: {e}")))?.unwrap_or_default())
-}
-fn json_u64(v: Option<&Value>) -> Option<u64> {
-    v.and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok())))
 }

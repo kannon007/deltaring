@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use deltaring_connector::ConnectorError;
@@ -11,26 +13,76 @@ use crate::http_sync::{uri_encode_component, HttpMethod};
 use crate::search::client::{SearchDistribution, SearchHttpClient};
 use crate::search::mapping::{extract_search_response, SearchHitSlice};
 
+struct PitGuardState {
+    slice_pits: Vec<String>,
+    finished_slices: BTreeSet<usize>,
+    closed: bool,
+}
+
 pub(super) struct PitGuard {
     client: SearchHttpClient,
     dist: SearchDistribution,
-    pit_id: Mutex<String>,
+    remaining_slices: AtomicUsize,
+    state: Mutex<PitGuardState>,
 }
 
 impl PitGuard {
-    pub(super) fn new(client: SearchHttpClient, dist: SearchDistribution, pit_id: String) -> Self {
-        Self { client, dist, pit_id: Mutex::new(pit_id) }
+    pub(super) fn new(client: SearchHttpClient, dist: SearchDistribution, pit_id: String, max_slices: usize) -> Self {
+        let count = max_slices.max(1);
+        Self {
+            client,
+            dist,
+            remaining_slices: AtomicUsize::new(count),
+            state: Mutex::new(PitGuardState {
+                slice_pits: vec![pit_id; count],
+                finished_slices: BTreeSet::new(),
+                closed: false,
+            }),
+        }
     }
 
-    pub(super) fn update(&self, new_pit: &str) {
-        *self.pit_id.lock().unwrap_or_else(|e| e.into_inner()) = new_pit.to_string();
+    pub(super) fn update_slice(&self, slice_id: usize, new_pit: &str) {
+        if new_pit.is_empty() { return; }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed { return; }
+        if slice_id < st.slice_pits.len() {
+            st.slice_pits[slice_id] = new_pit.to_string();
+        } else {
+            st.slice_pits.push(new_pit.to_string());
+        }
     }
+
+    pub(super) fn finish_slice(&self, slice_id: usize) {
+        let ids_to_close = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed || !st.finished_slices.insert(slice_id) {
+                return;
+            }
+            if self.remaining_slices.fetch_sub(1, Ordering::AcqRel) <= 1 {
+                take_ids_for_close(&mut st)
+            } else {
+                return;
+            }
+        };
+        for id in ids_to_close {
+            let _ = close_pit(&self.client, self.dist, &id);
+        }
+    }
+}
+
+fn take_ids_for_close(st: &mut PitGuardState) -> BTreeSet<String> {
+    st.closed = true;
+    st.slice_pits.drain(..).filter(|id| !id.is_empty()).collect()
 }
 
 impl Drop for PitGuard {
     fn drop(&mut self) {
-        let id = self.pit_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if !id.is_empty() {
+        let ids_to_close = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed { return; }
+            take_ids_for_close(&mut st)
+        };
+        for id in ids_to_close {
             let _ = close_pit(&self.client, self.dist, &id);
         }
     }
@@ -54,11 +106,7 @@ pub(super) fn open_pit(
         return Ok(None);
     }
     if !(200..300).contains(&resp.status) {
-        return Err(ConnectorError::Transport(format!(
-            "search open PIT ({path}) failed with HTTP {}: {}",
-            resp.status,
-            resp.body_lossy()
-        )));
+        return Err(ConnectorError::Transport(client.format_http_error(&format!("search open PIT ({path})"), &resp)));
     }
     let val: Value = serde_json::from_slice(&resp.body)
         .map_err(|e| ConnectorError::Protocol(format!("invalid PIT response JSON: {e}")))?;
@@ -233,7 +281,7 @@ pub(super) fn resolve_max_id_at_watermark(
     let page = page_size.max(1);
     let dist = client.detect_distribution()?;
     if let Some(mut pit_id) = open_pit(client, dist, index, keep_alive)? {
-        let pit_guard = PitGuard::new(client.clone(), dist, pit_id.clone());
+        let pit_guard = PitGuard::new(client.clone(), dist, pit_id.clone(), 1);
         let mut search_after: Option<Vec<Value>> = None;
         loop {
             let mut body = Map::from_iter([
@@ -249,17 +297,13 @@ pub(super) fn resolve_max_id_at_watermark(
             let req = serde_json::to_vec(&Value::Object(body)).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
             let resp = client.request_json(HttpMethod::Post, "/_search", &req)?;
             if !(200..300).contains(&resp.status) {
-                return Err(ConnectorError::Transport(format!(
-                    "search high-water tie-scan POST /_search failed with HTTP {}: {}",
-                    resp.status,
-                    resp.body_lossy()
-                )));
+                return Err(ConnectorError::Transport(client.format_http_error("search high-water tie-scan POST /_search", &resp)));
             }
             let txt = std::str::from_utf8(&resp.body)
                 .map_err(|_| ConnectorError::Protocol("search tie-scan response is not valid UTF-8".into()))?;
             let (rotated_pit, hits) = extract_search_response(txt)?;
             if let Some(np) = rotated_pit {
-                pit_guard.update(&np);
+                pit_guard.update_slice(0, &np);
                 pit_id = np;
             }
             if hits.is_empty() { break; }
@@ -294,11 +338,7 @@ pub(super) fn resolve_max_id_at_watermark(
         return Ok(max_id.map(Value::String).unwrap_or(Value::Null));
     }
     if resp.status != 400 {
-        return Err(ConnectorError::Transport(format!(
-            "search high-water tie-scan POST {path} failed with HTTP {}: {}",
-            resp.status,
-            resp.body_lossy()
-        )));
+        return Err(ConnectorError::Transport(client.format_http_error(&format!("search high-water tie-scan POST {path}"), &resp)));
     }
     const MAX_WINDOW: usize = 10_000;
     let mut from = 0usize;
@@ -311,11 +351,7 @@ pub(super) fn resolve_max_id_at_watermark(
         })).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let sresp = client.request_json(HttpMethod::Post, &path, &scan_req)?;
         if !(200..300).contains(&sresp.status) {
-            return Err(ConnectorError::Transport(format!(
-                "search high-water _doc tie-scan POST {path} failed with HTTP {}: {}",
-                sresp.status,
-                sresp.body_lossy()
-            )));
+            return Err(ConnectorError::Transport(client.format_http_error(&format!("search high-water _doc tie-scan POST {path}"), &sresp)));
         }
         let txt = std::str::from_utf8(&sresp.body)
             .map_err(|_| ConnectorError::Protocol("search _doc tie-scan response is not valid UTF-8".into()))?;

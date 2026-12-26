@@ -6,11 +6,13 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::{
-    new_null_array, Array, ArrayRef, BinaryArray, BinaryViewArray, Int64Array, Int8Array,
-    LargeBinaryArray, RecordBatch, UInt32Array, UInt64Array, UInt8Array,
+    new_null_array, Array, ArrayRef, BinaryArray, BinaryViewArray, Decimal128Array, Int64Array,
+    Int8Array, LargeBinaryArray, RecordBatch, Time32MillisecondArray, Time32SecondArray,
+    Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampNanosecondArray, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_cast::{cast_with_options, CastOptions};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::ArrowWriter;
@@ -48,6 +50,47 @@ pub(crate) fn build_staging_schema(target: &Schema, pk_columns: &[String]) -> Sc
     Arc::new(Schema::new(fields))
 }
 
+fn normalize_bq_parquet_type(dt: &DataType) -> DataType {
+    match dt {
+        DataType::UInt64 => DataType::Decimal128(38, 0),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => DataType::Timestamp(TimeUnit::Microsecond, tz.clone()),
+        other => other.clone(),
+    }
+}
+
+fn normalize_bq_parquet_schema(schema: &Schema) -> SchemaRef {
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| {
+            Field::new(f.name(), normalize_bq_parquet_type(f.data_type()), f.is_nullable())
+                .with_metadata(f.metadata().clone())
+        })
+        .collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+fn cast_bq_parquet_column(c: &ArrayRef, dst_dt: &DataType, cast_opts: &CastOptions<'_>) -> Result<ArrayRef, ConnectorError> {
+    if c.data_type() == dst_dt {
+        return Ok(Arc::clone(c));
+    }
+    match (c.data_type(), dst_dt) {
+        (DataType::UInt64, DataType::Decimal128(38, 0)) => {
+            let arr = c.as_any().downcast_ref::<UInt64Array>().unwrap();
+            let dec = Decimal128Array::from_iter(arr.iter().map(|opt| opt.map(i128::from)))
+                .with_precision_and_scale(38, 0)?;
+            Ok(Arc::new(dec))
+        }
+        (DataType::Timestamp(TimeUnit::Nanosecond, _), DataType::Timestamp(TimeUnit::Microsecond, tz)) => {
+            let arr = c.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap();
+            let us = TimestampMicrosecondArray::from_iter(arr.iter().map(|opt| opt.map(|ns| ns.div_euclid(1_000))))
+                .with_timezone_opt(tz.clone());
+            Ok(Arc::new(us))
+        }
+        _ => Ok(cast_with_options(c, dst_dt, cast_opts)?),
+    }
+}
+
 fn align_batch_for_bq(
     st: &BqStagedBatch,
     out_schema: &SchemaRef,
@@ -80,10 +123,7 @@ fn align_batch_for_bq(
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(out_schema.fields().len());
     for f in &out_schema.fields()[..data_cols] {
         match base.schema().fields().iter().position(|sf| sf.name().eq_ignore_ascii_case(f.name())) {
-            Some(idx) => {
-                let c = base.column(idx);
-                cols.push(if c.data_type() == f.data_type() { Arc::clone(c) } else { cast_with_options(c, f.data_type(), &cast_opts)? });
-            }
+            Some(idx) => cols.push(cast_bq_parquet_column(base.column(idx), f.data_type(), &cast_opts)?),
             None => cols.push(new_null_array(f.data_type(), active_rows)),
         }
     }
@@ -102,10 +142,12 @@ fn align_batch_for_bq(
     Ok(Some(RecordBatch::try_new(Arc::clone(out_schema), cols)?))
 }
 
-/// Streams staged batches directly into a single Zstd-compressed Parquet payload (`parquet 60.2`).
+/// Streams staged batches directly into a single Zstd-compressed Parquet payload (`parquet 60.2`),
+/// normalizing `UInt64 -> Decimal128(38, 0)` and `Timestamp(ns, tz) -> Timestamp(us, tz)`.
 pub(crate) fn encode_batches_to_parquet(
     staged: &[BqStagedBatch], out_schema: &SchemaRef, include_op: bool,
 ) -> Result<(Vec<u8>, u64), ConnectorError> {
+    let pq_schema = normalize_bq_parquet_schema(out_schema);
     let props = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_1_0)
         .set_compression(Compression::ZSTD(ZstdLevel::default()))
@@ -113,11 +155,11 @@ pub(crate) fn encode_batches_to_parquet(
         .build();
     let opts = ArrowWriterOptions::new().with_properties(props).with_skip_arrow_metadata(true);
     let mut buf = Vec::<u8>::with_capacity(16 * 1024);
-    let mut writer = ArrowWriter::try_new_with_options(&mut buf, Arc::clone(out_schema), opts)
+    let mut writer = ArrowWriter::try_new_with_options(&mut buf, Arc::clone(&pq_schema), opts)
         .map_err(|e| ConnectorError::Protocol(format!("BigQuery Parquet writer init failed: {e}")))?;
     let (mut total_rows, mut seq_counter) = (0u64, 0i64);
     for st in staged {
-        if let Some(aligned) = align_batch_for_bq(st, out_schema, include_op, &mut seq_counter)? {
+        if let Some(aligned) = align_batch_for_bq(st, &pq_schema, include_op, &mut seq_counter)? {
             total_rows += aligned.num_rows() as u64;
             writer.write(&aligned).map_err(|e| ConnectorError::Protocol(format!("BigQuery Parquet write failed: {e}")))?;
         }
@@ -255,6 +297,18 @@ pub(crate) fn write_bq_row_json_fields(
     Ok(())
 }
 
+fn write_bq_time_us_json(out: &mut Vec<u8>, us: i64) {
+    let secs = us.div_euclid(1_000_000).rem_euclid(86_400) as u32;
+    let rem_us = us.rem_euclid(1_000_000) as u32;
+    let mut s = String::with_capacity(16);
+    if rem_us == 0 {
+        let _ = write!(&mut s, "{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60);
+    } else {
+        let _ = write!(&mut s, "{:02}:{:02}:{:02}.{:06}", secs / 3600, (secs % 3600) / 60, secs % 60, rem_us);
+    }
+    write_json_escaped_str(out, &s);
+}
+
 pub(crate) fn write_bq_arrow_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usize) -> Result<(), ConnectorError> {
     if arr.is_null(row) { out.extend_from_slice(b"null"); return Ok(()); }
     match arr.data_type() {
@@ -265,6 +319,18 @@ pub(crate) fn write_bq_arrow_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: 
             let mut s = String::new();
             let _ = write!(&mut s, "{}", arr.as_any().downcast_ref::<UInt64Array>().unwrap().value(row));
             write_json_escaped_str(out, &s);
+        }
+        DataType::Time32(TimeUnit::Second) => {
+            write_bq_time_us_json(out, i64::from(arr.as_any().downcast_ref::<Time32SecondArray>().unwrap().value(row)) * 1_000_000);
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            write_bq_time_us_json(out, i64::from(arr.as_any().downcast_ref::<Time32MillisecondArray>().unwrap().value(row)) * 1_000);
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            write_bq_time_us_json(out, arr.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row));
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            write_bq_time_us_json(out, arr.as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(row).div_euclid(1_000));
         }
         _ => write_arrow_cell_json(out, arr, row)?,
     }

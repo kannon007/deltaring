@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{
-    extract_logical_type, with_logical_type, ColumnEvolution, ConnectorError, LogicalType,
+    extract_logical_type, with_logical_type, ColumnEvolution, ConnectorError, LogicalType, RowKind,
 };
 use deltaring_core::{format_decimal128, DeltaBatch, FrameEnvelope};
 use serde_json::{json, Map, Value};
@@ -41,7 +41,7 @@ pub fn arrow_field_to_es_property(field: &Field) -> Value {
         DataType::UInt64 => json!({ "type": "unsigned_long" }),
         DataType::Float32 => json!({ "type": "float" }),
         DataType::Float64 | DataType::Decimal128(_, _) => json!({ "type": "double" }),
-        DataType::Date32 | DataType::Date64 => json!({ "type": "date", "format": "strict_date" }),
+        DataType::Date32 | DataType::Date64 => json!({ "type": "date", "format": "strict_date||epoch_millis" }),
         DataType::Timestamp(TimeUnit::Nanosecond, _) => json!({ "type": "date_nanos" }),
         DataType::Timestamp(_, _) => json!({ "type": "date", "format": "strict_date_optional_time||epoch_millis" }),
         DataType::Binary | DataType::BinaryView | DataType::LargeBinary => json!({ "type": "binary" }),
@@ -86,7 +86,7 @@ fn es_property_to_arrow_field(name: &str, def: &Value) -> Field {
         "unsigned_long" => Field::new(name, DataType::UInt64, true),
         "float" | "half_float" => Field::new(name, DataType::Float32, true),
         "double" | "scaled_float" => Field::new(name, DataType::Float64, true),
-        "date" if fmt == "strict_date" || fmt == "yyyy-MM-dd" => Field::new(name, DataType::Date32, true),
+        "date" if fmt == "strict_date" || fmt == "strict_date||epoch_millis" || fmt == "yyyy-MM-dd" => Field::new(name, DataType::Date32, true),
         "date" => Field::new(name, DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())), true),
         "date_nanos" => Field::new(name, DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())), true),
         "binary" => Field::new(name, DataType::BinaryView, true),
@@ -169,16 +169,13 @@ pub(crate) fn write_bulk_action_line(out: &mut Vec<u8>, op: &str, index: &str, d
 fn write_es_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usize) -> Result<(), ConnectorError> {
     if arr.is_null(row) { out.extend_from_slice(b"null"); return Ok(()); }
     match arr.data_type() {
-        DataType::Decimal128(_, scale) => {
-            let v = arr.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
-            out.extend_from_slice(format_decimal128(v, *scale).as_bytes());
-            Ok(())
-        }
-        DataType::BinaryView => { write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))); Ok(()) }
-        DataType::Binary => { write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))); Ok(()) }
-        DataType::LargeBinary => { write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))); Ok(()) }
-        _ => write_arrow_cell_json(out, arr, row),
+        DataType::Decimal128(_, scale) => out.extend_from_slice(format_decimal128(arr.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row), *scale).as_bytes()),
+        DataType::BinaryView => write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
+        DataType::Binary => write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
+        DataType::LargeBinary => write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
+        _ => write_arrow_cell_json(out, arr, row)?,
     }
+    Ok(())
 }
 
 pub(crate) fn write_arrow_doc_json(
@@ -350,4 +347,52 @@ pub(crate) fn decode_hits_to_delta_batch(
         db.payload = RecordBatch::try_new(Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())), cols)?;
     }
     Ok(db)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum PartialOrdKind { UpdateBefore, UpdateAfter, Delete, Insert, NegUntyped, PosUntyped }
+
+/// Coalesces paired `(-U, +U)` rows on the same `_id` in a partial-mask `OrderedChangelog` batch.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_partial_ordered_skips(
+    rb: &RecordBatch, signs: &[i8], row_kinds: Option<&[u8]>, id_cols: &[usize],
+    delim: &str, txn_label: &str, start_seq: u64,
+) -> Result<Vec<bool>, ConnectorError> {
+    let (nrows, mut id_buf, mut seq) = (rb.num_rows(), String::with_capacity(64), start_seq);
+    let mut rows = Vec::with_capacity(nrows);
+    for (r, &sign) in signs.iter().enumerate() {
+        if sign == 0 { continue; }
+        extract_doc_id(rb, id_cols, delim, r, txn_label, seq, &mut id_buf)?;
+        seq += 1;
+        let kind = match row_kinds.and_then(|rk| rk.get(r).copied()) {
+            Some(k) if k == RowKind::UpdateBefore as u8 => PartialOrdKind::UpdateBefore,
+            Some(k) if k == RowKind::UpdateAfter as u8 => PartialOrdKind::UpdateAfter,
+            Some(k) if k == RowKind::Delete as u8 => PartialOrdKind::Delete,
+            Some(k) if k == RowKind::Insert as u8 => PartialOrdKind::Insert,
+            _ if sign < 0 => PartialOrdKind::NegUntyped,
+            _ => PartialOrdKind::PosUntyped,
+        };
+        rows.push((r, id_buf.clone(), kind));
+    }
+    let mut pending_ub: HashMap<&str, usize> = HashMap::new();
+    for &(r, ref id, kind) in &rows {
+        let unpaired = match kind {
+            PartialOrdKind::UpdateBefore => pending_ub.insert(id.as_str(), r).is_some(),
+            PartialOrdKind::UpdateAfter | PartialOrdKind::PosUntyped => { pending_ub.remove(id.as_str()); false }
+            PartialOrdKind::Delete | PartialOrdKind::Insert => pending_ub.contains_key(id.as_str()),
+            PartialOrdKind::NegUntyped => false,
+        };
+        if unpaired { return Err(ConnectorError::InvalidInput("unpaired UpdateBefore in Elasticsearch partial-mask OrderedChangelog".into())); }
+    }
+    if !pending_ub.is_empty() { return Err(ConnectorError::InvalidInput("unpaired UpdateBefore in Elasticsearch partial-mask OrderedChangelog".into())); }
+    let (mut skip, mut next_ua) = (vec![false; nrows], HashSet::new());
+    for &(r, ref id, kind) in rows.iter().rev() {
+        match kind {
+            PartialOrdKind::UpdateAfter | PartialOrdKind::PosUntyped => { next_ua.insert(id.as_str()); }
+            PartialOrdKind::UpdateBefore => { skip[r] = true; next_ua.remove(id.as_str()); }
+            PartialOrdKind::Delete | PartialOrdKind::NegUntyped => if next_ua.remove(id.as_str()) { skip[r] = true; },
+            PartialOrdKind::Insert => { next_ua.remove(id.as_str()); }
+        }
+    }
+    Ok(skip)
 }

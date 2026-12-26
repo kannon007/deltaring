@@ -6,7 +6,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_schema::{Field, SchemaRef};
 use deltaring_connector::{
     apply_evolutions_to_schema, CommitGuarantee, ConnectorError, PreparedToken, SinkCapabilities,
     SinkReceipt, SinkSchemaAdmin, SinkWriteOp, SnowflakeLoadMode, SnowflakeSinkConfig, TableId,
@@ -18,14 +18,15 @@ use crate::lakehouse::{S3SyncBackend, SyncObjectBackend};
 use crate::snowflake::client::{deterministic_request_id, SnowflakeClient};
 use crate::snowflake::sql::{
     build_inspect_columns_sql, format_arrow_sql_literal, parse_info_schema_columns,
-    parse_info_schema_table_names, qualify_table, render_create_table_sql, render_delete_by_key_sql,
-    render_direct_merge_sql, render_evolve_table_sql, render_insert_values_sql,
-    render_stage_merge_sql, sanitize_stage_token, try_render_copy_into_parquet_sql,
+    parse_info_schema_table_names, qualify_table, render_create_table_sql,
+    render_delete_by_key_sql, render_direct_merge_sql, render_evolve_table_sql,
+    render_insert_values_sql, sanitize_stage_token, SF_MAX_IN_LIST_ITEMS,
 };
 use crate::snowflake::stage_upload::{
-    attach_dr_op_seq_column, build_staging_fields, count_staged_rows, encode_parquet_zstd,
-    extract_ordered_signs, find_col_ci, resolve_canonical_evolutions, resolve_pk_indices,
-    staging_table_name, upload_parquet_parallel, validate_full_column_mask, StagedOp, StagedOpKind,
+    canonical_fields_for_batch, count_staged_rows, extract_ordered_signs, find_col_ci,
+    prepare_s3_stage, resolve_canonical_evolutions, resolve_merge_schema, resolve_pk_indices,
+    staging_table_name, validate_full_column_mask, PreparedEpoch, SfPrepareCtx, StagedOp,
+    StagedOpKind,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -34,17 +35,6 @@ struct SfPreparedToken {
     epoch_id: u64,
     overwrite_table: bool,
     #[serde(default)]
-    stage_table: Option<String>,
-    stage_prefix: Option<String>,
-    uploaded_keys: Vec<String>,
-    total_rows: u64,
-}
-
-struct PreparedEpoch {
-    txn_label: String,
-    epoch_id: u64,
-    stmts: Vec<String>,
-    next_stmt_idx: usize,
     stage_table: Option<String>,
     stage_prefix: Option<String>,
     uploaded_keys: Vec<String>,
@@ -103,25 +93,16 @@ impl SnowflakeSink {
         }
     }
 
-    fn resolve_merge_schema(&self, staged: &[StagedOp]) -> Option<SchemaRef> {
-        self.target_schema.clone().or_else(|| {
-            staged.iter().find(|s| s.kind != StagedOpKind::Delete).or_else(|| staged.first()).map(|s| s.batch.schema())
-        })
-    }
-
-    fn canonical_col_name(&self, name: &str) -> String {
-        self.target_schema
-            .as_ref()
-            .and_then(|ts| find_col_ci(ts, name).map(|i| ts.field(i).name().clone()))
-            .unwrap_or_else(|| name.to_string())
-    }
-
-    fn canonical_fields_for_batch(&self, batch_schema: &Schema) -> Vec<Arc<Field>> {
-        batch_schema.fields().iter().map(|f| {
-            let cname = self.canonical_col_name(f.name());
-            if cname == *f.name() { Arc::clone(f) }
-            else { Arc::new(Field::new(cname, f.data_type().clone(), f.is_nullable()).with_metadata(f.metadata().clone())) }
-        }).collect()
+    fn prepare_ctx(&self) -> SfPrepareCtx<'_> {
+        SfPrepareCtx {
+            database: &self.database,
+            schema: &self.schema,
+            sf_table: &self.sf_table,
+            pk_columns: &self.pk_columns,
+            external_stage: self.external_stage.as_deref(),
+            s3: self.s3.as_ref(),
+            target_schema: self.target_schema.as_ref(),
+        }
     }
 
     fn prepare_direct_sql(&self, txn_label: &str, epoch_id: u64, mode: &WriteMode, staged: Vec<StagedOp>) -> Result<PreparedEpoch, ConnectorError> {
@@ -138,7 +119,7 @@ impl SnowflakeSink {
         if total_rows == 0 { return done(stmts, 0); }
         if !needs_merge {
             for op in staged {
-                let fields = self.canonical_fields_for_batch(&op.batch.schema());
+                let fields = canonical_fields_for_batch(self.target_schema.as_ref(), &op.batch.schema());
                 let rows: Vec<Vec<String>> = (0..op.batch.num_rows())
                     .map(|r| (0..fields.len()).map(|c| format_arrow_sql_literal(op.batch.column(c).as_ref(), r, &fields[c], false)).collect())
                     .collect::<Result<_, _>>()?;
@@ -156,20 +137,19 @@ impl SnowflakeSink {
             for op in staged {
                 let sc = op.batch.schema();
                 let pk_idx = resolve_pk_indices(&sc, &self.pk_columns)?;
-                if canonical_pks.is_none() {
-                    canonical_pks = Some(pk_idx.iter().map(|&i| sc.field(i).name().clone()).collect());
-                }
+                if canonical_pks.is_none() { canonical_pks = Some(pk_idx.iter().map(|&i| sc.field(i).name().clone()).collect()); }
                 for r in 0..op.batch.num_rows() {
                     pk_rows.push(pk_idx.iter().map(|&ci| format_arrow_sql_literal(op.batch.column(ci).as_ref(), r, sc.field(ci), false)).collect::<Result<Vec<_>, _>>()?);
                 }
             }
             let pks = canonical_pks.unwrap_or_else(|| self.pk_columns.clone());
-            for chunk in pk_rows.chunks(self.max_sql_rows) {
+            let del_chunk = self.max_sql_rows.clamp(1, SF_MAX_IN_LIST_ITEMS);
+            for chunk in pk_rows.chunks(del_chunk) {
                 stmts.push(render_delete_by_key_sql(&self.database, &self.schema, &self.sf_table, &pks, chunk));
             }
             return done(stmts, total_rows);
         }
-        let merge_sc = self.resolve_merge_schema(&staged).ok_or_else(|| ConnectorError::InvalidInput("Snowflake MERGE missing target schema".into()))?;
+        let merge_sc = resolve_merge_schema(self.target_schema.as_ref(), &staged).ok_or_else(|| ConnectorError::InvalidInput("Snowflake MERGE missing target schema".into()))?;
         let fields: Vec<Arc<Field>> = merge_sc.fields().iter().cloned().collect();
         let pk_pos = resolve_pk_indices(&merge_sc, &self.pk_columns)?;
         let canonical_pks: Vec<String> = pk_pos.iter().map(|&i| fields[i].name().clone()).collect();
@@ -196,48 +176,6 @@ impl SnowflakeSink {
             stmts.push(render_direct_merge_sql(&self.database, &self.schema, &self.sf_table, &fields, &canonical_pks, chunk));
         }
         done(stmts, total_rows)
-    }
-
-    fn prepare_s3_stage(&self, txn_label: &str, epoch_id: u64, mode: &WriteMode, staged: Vec<StagedOp>) -> Result<PreparedEpoch, ConnectorError> {
-        let s3 = self.s3.as_ref().ok_or_else(|| ConnectorError::InvalidInput("Snowflake external_s3_stage missing S3 backend".into()))?;
-        let (ext_stage, overwrite) = (self.external_stage.as_deref().unwrap_or(""), *mode == WriteMode::OverwriteTable);
-        let needs_merge = *mode == WriteMode::Upsert || staged.iter().any(|s| s.kind != StagedOpKind::Append);
-        if needs_merge && self.pk_columns.is_empty() {
-            return Err(ConnectorError::InvalidInput("Snowflake external_s3_stage upsert/delete requires pk_columns".into()));
-        }
-        let stage_prefix = format!("_deltaring_stage/{}", sanitize_stage_token(txn_label));
-        let total_rows = count_staged_rows(&staged);
-        let merge_schema = needs_merge.then(|| self.resolve_merge_schema(&staged)).flatten();
-        let (mut payloads, mut seq_counter) = (Vec::with_capacity(staged.len()), 0i64);
-        for (idx, op) in staged.into_iter().enumerate() {
-            let batch = if needs_merge {
-                let msc = merge_schema.as_ref().ok_or_else(|| ConnectorError::InvalidInput("Snowflake external_s3_stage missing schema".into()))?;
-                attach_dr_op_seq_column(op, msc, &mut seq_counter)?
-            } else { op.batch };
-            if batch.num_rows() > 0 { payloads.push((format!("{stage_prefix}/part_{idx:04}.parquet"), encode_parquet_zstd(&batch)?)); }
-        }
-        let uploaded_keys = upload_parquet_parallel(s3, &stage_prefix, &payloads)?;
-        let (mut stmts, mut stage_table) = (Vec::new(), None);
-        if overwrite { stmts.push(format!("TRUNCATE TABLE {}", qualify_table(&self.database, &self.schema, &self.sf_table))); }
-        if !uploaded_keys.is_empty() && !needs_merge {
-            stmts.push(try_render_copy_into_parquet_sql(&self.database, &self.schema, &self.sf_table, ext_stage, &stage_prefix)?);
-        } else if !uploaded_keys.is_empty() {
-            let msc = merge_schema.as_ref().expect("merge schema validated");
-            let stg_table = staging_table_name(txn_label);
-            let data_fields: Vec<Arc<Field>> = msc.fields().iter().cloned().collect();
-            let pk_pos = resolve_pk_indices(msc, &self.pk_columns)?;
-            let canonical_pks: Vec<String> = pk_pos.iter().map(|&i| data_fields[i].name().clone()).collect();
-            let stg_fields = build_staging_fields(&data_fields, &pk_pos);
-            stmts.push(render_create_table_sql(&self.database, &self.schema, &stg_table, &Schema::new(stg_fields), &[], true));
-            stmts.push(try_render_copy_into_parquet_sql(&self.database, &self.schema, &stg_table, ext_stage, &stage_prefix)?);
-            stmts.push(render_stage_merge_sql(&self.database, &self.schema, &self.sf_table, &stg_table, &data_fields, &canonical_pks));
-            stmts.push(format!("DROP TABLE IF EXISTS {}", qualify_table(&self.database, &self.schema, &stg_table)));
-            stage_table = Some(stg_table);
-        }
-        Ok(PreparedEpoch {
-            txn_label: txn_label.to_string(), epoch_id, stmts, next_stmt_idx: 0,
-            stage_table, stage_prefix: Some(stage_prefix), uploaded_keys, total_rows,
-        })
     }
 }
 
@@ -275,8 +213,12 @@ impl SinkSchemaAdmin for SnowflakeSink {
             }
             TableSchemaPlan::Evolve(actions) => {
                 let resolved = resolve_canonical_evolutions(self.target_schema.as_ref(), actions);
-                for sql in render_evolve_table_sql(&self.database, &self.schema, &self.sf_table, &resolved) {
-                    self.client.execute_sql(&sql, None)?;
+                for (idx, sql) in render_evolve_table_sql(&self.database, &self.schema, &self.sf_table, &resolved).into_iter().enumerate() {
+                    let rid = deterministic_request_id(
+                        &format!("ddl_evolve:{}:{}:{}:{sql}", self.database, self.schema, self.sf_table),
+                        idx as u64,
+                    );
+                    self.client.execute_sql_retryable(&sql, Some(&rid), true)?;
                 }
                 self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), &resolved));
                 Ok(())
@@ -329,7 +271,10 @@ impl TransactionalTableSink for SnowflakeSink {
         let staged = std::mem::take(&mut self.staged_ops);
         let plan = match self.load_mode {
             SnowflakeLoadMode::DirectSql => self.prepare_direct_sql(txn_label, epoch_id, &mode, staged)?,
-            SnowflakeLoadMode::ExternalS3Stage => self.prepare_s3_stage(txn_label, epoch_id, &mode, staged)?,
+            SnowflakeLoadMode::ExternalS3Stage => {
+                let ctx = self.prepare_ctx();
+                prepare_s3_stage(&ctx, txn_label, epoch_id, &mode, staged)?
+            }
         };
         let payload = SfPreparedToken {
             txn_label: txn_label.to_string(), epoch_id, overwrite_table: mode == WriteMode::OverwriteTable,

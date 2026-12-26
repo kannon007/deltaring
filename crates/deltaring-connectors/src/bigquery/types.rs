@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::auth_crypto::base64_decode;
+use crate::auth_jwt::sanitize_http_error_snippet;
 use crate::bigquery::sql::is_iso_datetime;
 use crate::formats::columnar::{ColumnBuilder, RowBatchBuilder};
 
@@ -244,4 +245,47 @@ fn append_bq_cell(col: &mut ColumnBuilder, val: &Value) -> bool {
             _ => { col.append_null(); false }
         },
     }
+}
+
+pub(crate) fn check_bq_job_error(job: &Value, job_id: &str, used_token: &str) -> Result<(), ConnectorError> {
+    if let Some(err) = job.pointer("/status/errorResult").filter(|v| !v.is_null()) {
+        let snippet = sanitize_http_error_snippet(err.to_string().as_bytes(), &[used_token]);
+        return Err(ConnectorError::Protocol(format!("BigQuery job '{job_id}' failed: {snippet}")));
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_bq_json(body: &[u8], op: &str) -> Result<Value, ConnectorError> {
+    serde_json::from_slice(body).map_err(|e| ConnectorError::Protocol(format!("BigQuery {op} invalid JSON: {e}")))
+}
+
+pub(crate) fn parse_bq_fields(val: &Value) -> Result<Vec<BqFieldSpec>, ConnectorError> {
+    Ok(val
+        .pointer("/schema/fields")
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()
+        .map_err(|e| ConnectorError::Protocol(format!("invalid BigQuery schema fields: {e}")))?
+        .unwrap_or_default())
+}
+
+pub(crate) fn parse_bq_u64(v: Option<&Value>) -> Option<u64> {
+    v.and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok())))
+}
+
+pub(crate) fn parse_bq_pk_columns(val: &Value) -> Vec<String> {
+    val.pointer("/tableConstraints/primaryKey/columns")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_has_streaming_buffer(val: &Value) -> bool {
+    val.get("streamingBuffer").is_some_and(|sb| {
+        sb.as_object().is_some_and(|m| {
+            !m.is_empty()
+                && (parse_bq_u64(m.get("estimatedRows")).is_none_or(|r| r > 0)
+                    || parse_bq_u64(m.get("estimatedBytes")).is_some_and(|b| b > 0)
+                    || m.get("oldestEntryTime").is_some_and(|v| !v.is_null()))
+        })
+    })
 }

@@ -202,6 +202,7 @@ impl RedisClient {
             RespValue::Error(msg) => {
                 let lower = msg.to_ascii_lowercase();
                 if lower.contains("wrongpass")
+                    || lower.contains("noauth")
                     || lower.contains("invalid password")
                     || lower.contains("invalid username")
                     || lower.contains("noperm")

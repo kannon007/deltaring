@@ -4,7 +4,7 @@
 //! pipelined `GET`) into Arrow builders with 1-bit `dlq_mask` row isolation, plus `from_sink_config`
 //! readback for `deltaring reconcile`. Re-exports [`RedisCdcStream`] from `redis::cdc`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,6 +53,7 @@ pub struct RedisSource {
     reconcile_mode: bool,
     resolved_schema: Option<SchemaRef>,
     epoch_seq: u64,
+    seen_scan_keys: HashSet<String>,
 }
 
 impl RedisSource {
@@ -60,7 +61,10 @@ impl RedisSource {
         cfg.validate(false)?;
         let session = RedisSession::connect(RedisClientConfig::from_source_config(cfg))?;
         let resolved_schema = (!cfg.schema.is_empty()).then(|| columns_to_arrow_schema(&cfg.schema)).transpose()?;
-        Ok(Self { cfg: cfg.clone(), session, pipeline_id, reconcile_mode: false, resolved_schema, epoch_seq: 1 })
+        Ok(Self {
+            cfg: cfg.clone(), session, pipeline_id, reconcile_mode: false, resolved_schema,
+            epoch_seq: 1, seen_scan_keys: HashSet::new(),
+        })
     }
 
     /// Opens a read-only `SCAN` source from a [`RedisSinkConfig`] for `deltaring reconcile`.
@@ -81,26 +85,13 @@ impl RedisSource {
             }
         };
         let src_cfg = RedisSourceConfig {
-            host: cfg.host.clone(),
-            port: cfg.port,
-            username: cfg.username.clone(),
-            password: cfg.password.clone(),
-            db: cfg.db,
-            cluster_mode: cfg.cluster_mode,
-            mode,
+            host: cfg.host.clone(), port: cfg.port, username: cfg.username.clone(), password: cfg.password.clone(),
+            db: cfg.db, cluster_mode: cfg.cluster_mode, mode,
             key_pattern: key_template_to_glob(&cfg.key_template, &target.name, pk_columns),
-            streams: Vec::new(),
-            op_field: "_op".into(),
-            scan_count: cfg.pipeline_batch.max(256),
-            pipeline_batch: cfg.pipeline_batch,
-            xread_block_ms: 250,
-            namespace: target.namespace.clone(),
-            table: target.name.clone(),
-            schema: Vec::new(),
-            pk_columns: pk_columns.to_vec(),
-            connect_timeout_ms: cfg.connect_timeout_ms,
-            io_timeout_ms: cfg.io_timeout_ms,
-            tls: cfg.tls.clone(),
+            streams: Vec::new(), op_field: "_op".into(), scan_count: cfg.pipeline_batch.max(256),
+            pipeline_batch: cfg.pipeline_batch, xread_block_ms: 250, namespace: target.namespace.clone(),
+            table: target.name.clone(), schema: Vec::new(), pk_columns: pk_columns.to_vec(),
+            connect_timeout_ms: cfg.connect_timeout_ms, io_timeout_ms: cfg.io_timeout_ms, tls: cfg.tls.clone(),
         };
         let mut src = Self::from_config(&src_cfg, pipeline_id)?;
         src.reconcile_mode = true;
@@ -228,7 +219,13 @@ impl RedisSource {
         let mut builder = RowBatchBuilder::new(schema, keys.len())?;
         for (k, rep) in keys.iter().zip(replies) {
             if rep.is_null() { continue; }
-            if rep.as_error().is_some() { builder.push_null_row(Some(DlqErrorCode::ParseError)); continue; }
+            if let Some(err) = rep.as_error() {
+                if !err.to_ascii_uppercase().starts_with("WRONGTYPE") {
+                    return Err(ConnectorError::Protocol(format!("Redis HGETALL failed for key '{k}': {err}")));
+                }
+                builder.push_null_row(Some(DlqErrorCode::ParseError));
+                continue;
+            }
             let Some(pairs) = rep.into_map_pairs() else { builder.push_null_row(Some(DlqErrorCode::ParseError)); continue; };
             if pairs.is_empty() { continue; }
             let (expected, mut dirty) = (builder.rows + 1, false);
@@ -257,6 +254,13 @@ impl RedisSource {
         let mut builder = RowBatchBuilder::new(schema, keys.len())?;
         for (k, rep) in keys.iter().zip(replies) {
             if rep.is_null() { continue; }
+            if let Some(err) = rep.as_error() {
+                if !err.to_ascii_uppercase().starts_with("WRONGTYPE") {
+                    return Err(ConnectorError::Protocol(format!("Redis GET failed for key '{k}': {err}")));
+                }
+                builder.push_null_row(Some(DlqErrorCode::ParseError));
+                continue;
+            }
             let (expected, mut dirty) = (builder.rows + 1, false);
             if let Some(ci) = key_ci {
                 if !builder.cols[ci].append_str(k) { dirty = true; }
@@ -327,7 +331,10 @@ impl SplitEnumerator for RedisSource {
         if self.cfg.mode == RedisSourceMode::StreamCdc { return Ok(None); }
         let mut st: RedisScanCursor = match cursor {
             Some(c) if !c.0.is_empty() => serde_json::from_slice(&c.0).map_err(|e| ConnectorError::InvalidInput(format!("bad Redis scan cursor: {e}")))?,
-            _ => RedisScanCursor { nodes: self.session.scan_nodes(), node_idx: 0, scan_cursor: "0".into(), next_split_id: 1, done: false },
+            _ => {
+                self.seen_scan_keys.clear();
+                RedisScanCursor { nodes: self.session.scan_nodes(), node_idx: 0, scan_cursor: "0".into(), next_split_id: 1, done: false }
+            }
         };
         let want = target_rows.max(1).min(self.cfg.scan_count.max(1));
         while !st.done && st.node_idx < st.nodes.len() {
@@ -335,7 +342,11 @@ impl SplitEnumerator for RedisSource {
             let mut collected = Vec::new();
             loop {
                 let (next_cur, keys) = self.scan_page(&host, port, &st.scan_cursor, self.cfg.scan_count)?;
-                collected.extend(keys);
+                for k in keys {
+                    if self.seen_scan_keys.insert(k.clone()) {
+                        collected.push(k);
+                    }
+                }
                 if next_cur == "0" {
                     st.node_idx += 1;
                     st.scan_cursor = "0".into();

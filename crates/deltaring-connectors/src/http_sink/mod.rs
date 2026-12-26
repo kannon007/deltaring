@@ -8,6 +8,7 @@
 
 pub mod codec;
 pub mod doctor;
+pub(crate) mod retry;
 pub mod sink;
 
 use std::fmt;
@@ -25,7 +26,8 @@ pub use codec::{
     body_format_content_type, sign_hmac_sha256_header, EncodedHttpChunk, HttpChunkEncoder,
     StagedHttpOp,
 };
-pub use sink::{compute_retry_delay, parse_retry_after, HttpBulkSink};
+pub use retry::{compute_retry_delay, parse_retry_after};
+pub use sink::HttpBulkSink;
 
 pub(crate) const HTTP_SINK_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
@@ -110,6 +112,9 @@ impl ResolvedHttpMeta {
                     .map(|t| t.as_str().trim().to_string())
                     .unwrap_or_default();
                 validate_header_value("bearer token", &tok)?;
+                if !tok.is_empty() {
+                    secrets.push(tok.clone());
+                }
                 auth = HttpAuth::Bearer(tok);
             }
             HttpSinkAuthMode::ApiKey => {
@@ -122,6 +127,9 @@ impl ResolvedHttpMeta {
                     .map(|k| k.as_str().trim().to_string())
                     .unwrap_or_default();
                 validate_header_pair(&hdr, &key)?;
+                if !key.is_empty() {
+                    secrets.push(key.clone());
+                }
                 base_headers.push((hdr, key));
             }
             HttpSinkAuthMode::HmacSha256 => {

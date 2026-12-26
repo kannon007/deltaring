@@ -559,6 +559,13 @@ fn source_incremental_batch_watermark_cursor_advances_cleanly() {
             };
             return MockResp::json(200, &json!({ "statementHandle": "h-max", "data": max_val }));
         }
+        if sql.contains("_dr_tie_cnt") {
+            let tie = match cur_phase {
+                0 => json!([["1", "2"]]),
+                _ => json!([["1", "3"]]),
+            };
+            return MockResp::json(200, &json!({ "statementHandle": "h-tie", "data": tie }));
+        }
         let rows = if cur_phase == 0 {
             json!([["1", "1704067200.000000000"], ["2", "1704067260.000000000"]])
         } else {
@@ -604,9 +611,9 @@ fn source_incremental_batch_watermark_cursor_advances_cleanly() {
     assert!(src.next_split(&spec, None, 1000).unwrap().is_none());
 
     let log = seen_sql.lock().unwrap();
-    assert!(log.iter().any(|s| s.contains("WHERE \"updated_at\" > TO_TIMESTAMP_NTZ('2024-01-01T00:01:00')")
+    assert!(log.iter().any(|s| s.contains("WHERE \"updated_at\" >= TO_TIMESTAMP_NTZ('2024-01-01T00:01:00')")
         && s.contains("AND \"updated_at\" <= TO_TIMESTAMP_NTZ('2024-01-01T00:02:00')")
-        && s.contains("ORDER BY \"updated_at\" ASC")));
+        && s.contains("ORDER BY \"updated_at\" ASC, \"id\" ASC")));
 }
 
 #[test]
@@ -808,13 +815,13 @@ fn sink_external_s3_stage_parquet_copy_merge_and_abort_cleanup() {
 
     let sqls = sf_sqls.lock().unwrap();
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_app", 0))
-        && s.contains("COPY INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" FROM @MY_S3_STAGE/_deltaring_stage/txn_s3_app/ FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE")));
+        && s.contains("COPY INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" (\"id\", \"name\") FROM (SELECT $1:\"id\"::NUMBER(38,0), $1:\"name\"::VARCHAR FROM @MY_S3_STAGE/_deltaring_stage/txn_s3_app/) FILE_FORMAT = (TYPE = PARQUET)")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 0))
         && s.contains("CREATE TRANSIENT TABLE IF NOT EXISTS \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\"")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 1))
         && s.contains("COPY INTO \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\"")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 2))
-        && s.contains("MERGE INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" AS t USING (SELECT * FROM \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\" QUALIFY ROW_NUMBER() OVER (PARTITION BY \"id\" ORDER BY \"_dr_seq\" DESC) = 1) AS s ON EQUAL_NULL(t.\"id\", s.\"id\")")));
+        && s.contains("MERGE INTO \"ANALYTICS\".\"PUBLIC\".\"ORDERS\" AS t USING (SELECT \"id\"::NUMBER(38,0) AS \"id\", \"name\"::VARCHAR AS \"name\", \"_dr_op\" FROM \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\" QUALIFY ROW_NUMBER() OVER (PARTITION BY \"id\" ORDER BY \"_dr_seq\" DESC) = 1) AS s ON EQUAL_NULL(t.\"id\", s.\"id\")")));
     assert!(sqls.iter().any(|(p, s)| p.contains(&deterministic_request_id("txn_s3_mrg", 3))
         && s.contains("DROP TABLE IF EXISTS \"ANALYTICS\".\"PUBLIC\".\"_DELTARING_STG_txn_s3_mrg\"")));
 }
@@ -1534,6 +1541,9 @@ fn r1_wavec_snowflake_p0_p1_regressions() {
         }
         if sql.starts_with("SELECT MAX(") {
             return MockResp::json(200, &json!({ "statementHandle": "h-max", "data": [["103"]] }));
+        }
+        if sql.contains("_dr_tie_cnt") {
+            return MockResp::json(200, &json!({ "statementHandle": "h-tie", "data": [["1", "103"]] }));
         }
         if sql.starts_with("SELECT ") && sql.contains("FROM \"ANALYTICS\".\"PUBLIC\".\"ORDERS\"") {
             return MockResp::json(

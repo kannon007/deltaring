@@ -1596,7 +1596,7 @@ fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagin
     assert_eq!(r2_oids, vec![2], "composite PK doc (100, t1, 2) must be emitted on Run 2");
 
     // 2) Non-PIT snapshot pagination with composite PK ["tenant_id", "order_id"] and page_size=1:
-    //    All 3 docs share tenant_id="t1". Must sort by [{"_id":"asc"}] and return ALL 3 docs across pages!
+    //    All 3 docs share tenant_id="t1". Must sort by [{"_doc":"asc"}] (never banned _id) and return ALL 3 docs across pages!
     let srv_np = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
         ("GET", "/comp_np/_mapping") => MockResp::json(200, &json!({
@@ -1607,7 +1607,7 @@ fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagin
         ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "pit disabled" })),
         ("POST", "/comp_np/_search") => {
             let b: Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(b["sort"], json!([{ "_id": "asc" }]), "non-PIT composite PK must paginate on unique _id");
+            assert_eq!(b["sort"], json!([{ "_doc": "asc" }]), "non-PIT composite PK must paginate on _doc");
             let all = [("t1|1", "t1", 1i64), ("t1|2", "t1", 2), ("t1|3", "t1", 3)];
             let after = b.get("search_after").and_then(Value::as_array)
                 .and_then(|a| a.first()).and_then(Value::as_str);

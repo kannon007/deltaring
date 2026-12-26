@@ -169,25 +169,33 @@ impl SinkSchemaAdmin for BigQuerySink {
             }
             TableSchemaPlan::Evolve(actions) => {
                 if self.target_schema.is_none() { let _ = self.inspect_table(table)?; }
-                let (fq, mut needs_patch) = (self.fq_table(&self.bq_table), false);
+                let (fq, mut pending_patch) = (self.fq_table(&self.bq_table), Vec::new());
+                let flush_patch = |cli: &BigQueryClient, ds: &str, tbl: &str, schema: &mut Option<SchemaRef>, batch: &mut Vec<ColumnEvolution>| -> Result<(), ConnectorError> {
+                    if batch.is_empty() { return Ok(()); }
+                    let evolved = apply_evolutions_to_schema(schema.as_deref(), batch);
+                    cli.patch_table_schema(ds, tbl, &arrow_schema_to_bq_fields(&evolved))?;
+                    *schema = Some(evolved);
+                    batch.clear();
+                    Ok(())
+                };
                 for act in actions {
                     match act {
                         ColumnEvolution::DropColumn { name } => {
+                            flush_patch(&self.client, &self.dataset, &self.bq_table, &mut self.target_schema, &mut pending_patch)?;
                             let sql = format!("ALTER TABLE {fq} DROP COLUMN IF EXISTS `{}`", esc_ident(name));
                             self.client.run_query_job(&unique_bq_job_id("ddl_drop"), &sql, &[])?;
+                            self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), std::slice::from_ref(act)));
                         }
                         ColumnEvolution::RenameColumn { from, to } => {
+                            flush_patch(&self.client, &self.dataset, &self.bq_table, &mut self.target_schema, &mut pending_patch)?;
                             let sql = format!("ALTER TABLE {fq} RENAME COLUMN `{}` TO `{}`", esc_ident(from), esc_ident(to));
                             self.client.run_query_job(&unique_bq_job_id("ddl_ren"), &sql, &[])?;
+                            self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), std::slice::from_ref(act)));
                         }
-                        _ => needs_patch = true,
+                        other => pending_patch.push(other.clone()),
                     }
                 }
-                let evolved = apply_evolutions_to_schema(self.target_schema.as_deref(), actions);
-                if needs_patch {
-                    self.client.patch_table_schema(&self.dataset, &self.bq_table, &arrow_schema_to_bq_fields(&evolved))?;
-                }
-                self.target_schema = Some(evolved);
+                flush_patch(&self.client, &self.dataset, &self.bq_table, &mut self.target_schema, &mut pending_patch)?;
                 Ok(())
             }
         }

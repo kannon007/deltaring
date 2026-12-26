@@ -21,6 +21,8 @@ pub use crate::snowflake::decode::{
 pub const SF_STAGING_OP_COLUMN: &str = "_dr_op";
 /// Internal staging column storing monotonic per-epoch row order for `QUALIFY ROW_NUMBER()` dedup.
 pub const SF_STAGING_SEQ_COLUMN: &str = "_dr_seq";
+/// Hard Snowflake limit on items inside a single `IN (...)` predicate.
+pub(crate) const SF_MAX_IN_LIST_ITEMS: usize = 16_384;
 
 /// Safely double-quotes a Snowflake SQL identifier (`"` escaped as `""`).
 pub fn quote_snowflake_ident(ident: &str) -> String {
@@ -285,14 +287,20 @@ pub fn render_direct_merge_sql(
 }
 
 /// Renders an atomic, deduplicating `MERGE INTO` from a transient staging table containing `_dr_op`
-/// (`0=upsert, 1=delete`) and monotonic `_dr_seq`, using `QUALIFY ROW_NUMBER()` and `EQUAL_NULL`.
+/// (`0=upsert, 1=delete`) and monotonic `_dr_seq`, casting staged columns to target SQL types.
 pub fn render_stage_merge_sql(
     db: &str, schema: &str, target_table: &str, stg_table: &str, fields: &[Arc<Field>], pk_columns: &[String],
 ) -> String {
     let fq_stg = qualify_table(db, schema, stg_table);
     let part_pks = pk_columns.iter().map(|pk| quote_snowflake_ident(pk)).collect::<Vec<_>>().join(", ");
+    let mut proj: Vec<String> = fields.iter().map(|f| {
+        let q = quote_snowflake_ident(f.name());
+        format!("{q}::{} AS {q}", arrow_field_to_snowflake_sql(f))
+    }).collect();
+    proj.push(format!("\"{SF_STAGING_OP_COLUMN}\""));
     let dedup_src = format!(
-        "(SELECT * FROM {fq_stg} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_pks} ORDER BY \"{SF_STAGING_SEQ_COLUMN}\" DESC) = 1)"
+        "(SELECT {} FROM {fq_stg} QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_pks} ORDER BY \"{SF_STAGING_SEQ_COLUMN}\" DESC) = 1)",
+        proj.join(", ")
     );
     render_merge_body(&qualify_table(db, schema, target_table), &dedup_src, fields, pk_columns)
 }
@@ -327,6 +335,26 @@ pub fn render_delete_by_key_sql(db: &str, schema: &str, table: &str, pk_columns:
         let rhs = pk_tuples.iter().map(|t| format!("({})", t.join(", "))).collect::<Vec<_>>().join(", ");
         format!("DELETE FROM {fq} WHERE ({lhs}) IN ({rhs})")
     }
+}
+
+pub fn try_render_copy_into_parquet_typed_sql(
+    db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str, fields: &[Arc<Field>],
+) -> Result<String, ConnectorError> {
+    if fields.is_empty() {
+        return try_render_copy_into_parquet_sql(db, schema, table, external_stage, stage_prefix);
+    }
+    let mut loc = validate_stage_location(external_stage, stage_prefix)?;
+    if !stage_prefix.trim().trim_matches('/').is_empty() { loc.push('/'); }
+    let cols = fields.iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
+    let exprs = fields.iter().map(|f| {
+        let q = quote_snowflake_ident(f.name());
+        if is_variant_field(f) && matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+            format!("PARSE_JSON($1:{q}::VARCHAR)")
+        } else {
+            format!("$1:{q}::{}", arrow_field_to_snowflake_sql(f))
+        }
+    }).collect::<Vec<_>>().join(", ");
+    Ok(format!("COPY INTO {} ({cols}) FROM (SELECT {exprs} FROM {loc}) FILE_FORMAT = (TYPE = PARQUET)", qualify_table(db, schema, table)))
 }
 
 /// Validates stage/prefix and renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix/` SQL.

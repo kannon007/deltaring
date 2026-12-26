@@ -102,7 +102,7 @@ impl ElasticsearchSource {
         let path = SearchHttpClient::index_path(&self.index, "/_mapping");
         let resp = self.client.request(HttpMethod::Get, &path, None, b"")?;
         if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!("search GET {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+            return Err(ConnectorError::Transport(self.client.format_http_error(&format!("search GET {path}"), &resp)));
         }
         let schema = es_mapping_response_to_arrow_schema(&resp.body, &self.index, self.pk_columns.iter().any(|k| k == "_id"))?;
         self.cached_schema = Some(Arc::clone(&schema));
@@ -162,7 +162,7 @@ impl SplitEnumerator for ElasticsearchSource {
         let path = SearchHttpClient::index_path(&self.index, "/_search");
         let resp = self.client.request_json(HttpMethod::Post, &path, &req_bytes)?;
         if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!("search high-water query failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+            return Err(ConnectorError::Transport(self.client.format_http_error("search high-water query", &resp)));
         }
         let val: Value = serde_json::from_slice(&resp.body).map_err(|e| ConnectorError::Protocol(format!("invalid high-water JSON: {e}")))?;
         let Some(hit) = val.pointer("/hits/hits/0") else {
@@ -218,11 +218,11 @@ impl SplitEnumerator for ElasticsearchSource {
                 self.active_pit = None;
                 let dist = self.client.detect_distribution()?;
                 let pid = open_pit(&self.client, dist, &self.index, &self.pit_keep_alive)?;
-                if let Some(ref id) = pid {
-                    self.active_pit = Some(Arc::new(PitGuard::new(self.client.clone(), dist, id.clone())));
-                }
                 let is_inc = self.watermark_field.is_some();
                 let max_s = if !is_inc && pid.is_some() { self.slices.max(1) } else { 1 };
+                if let Some(ref id) = pid {
+                    self.active_pit = Some(Arc::new(PitGuard::new(self.client.clone(), dist, id.clone(), max_s)));
+                }
                 // Never inject a 2-element initial search_after for incremental queries; use strict bool query DSL instead.
                 (pid, 0usize, max_s, None)
             }
@@ -250,11 +250,19 @@ impl SplitEnumerator for ElasticsearchSource {
 
 struct SearchSplitIter {
     client: SearchHttpClient, index: String, schema: SchemaRef, watermark_field: Option<String>,
-    tiebreaker_pk: Option<String>, pit_keep_alive: String, pit_id: Option<String>, _pit_guard: Option<Arc<PitGuard>>,
+    tiebreaker_pk: Option<String>, pit_keep_alive: String, pit_id: Option<String>, pit_guard: Option<Arc<PitGuard>>,
     slice_id: usize, max_slices: usize, page_size: usize, search_after: Option<Vec<Value>>,
     since_watermark: Option<Value>, since_id: Option<Value>,
     until_watermark: Option<Value>, until_id: Option<Value>,
     pipeline_id: u32, split_id: u64, done: bool,
+}
+
+impl Drop for SearchSplitIter {
+    fn drop(&mut self) {
+        if let Some(ref g) = self.pit_guard {
+            g.finish_slice(self.slice_id);
+        }
+    }
 }
 
 impl SearchSplitIter {
@@ -268,10 +276,10 @@ impl SearchSplitIter {
             (Some(wm), Some(pk), true) => json!([{ wm: "asc" }, { pk: "asc" }, { "_shard_doc": "asc" }]),
             (Some(wm), Some(pk), false) => json!([{ wm: "asc" }, { pk: "asc" }]),
             (Some(wm), None, true) => json!([{ wm: "asc" }, { "_shard_doc": "asc" }]),
-            (Some(wm), None, false) => json!([{ wm: "asc" }, { "_id": "asc" }]),
+            (Some(wm), None, false) => json!([{ wm: "asc" }, { "_doc": "asc" }]),
             (None, _, true) => json!([{ "_shard_doc": "asc" }]),
             (None, Some(pk), false) => json!([{ pk: "asc" }]),
-            (None, None, false) => json!([{ "_id": "asc" }]),
+            (None, None, false) => json!([{ "_doc": "asc" }]),
         };
         body.insert("sort".into(), sort);
         if let Some(ref sa) = self.search_after { body.insert("search_after".into(), Value::Array(sa.clone())); }
@@ -288,12 +296,12 @@ impl SearchSplitIter {
             let path = if self.pit_id.is_some() { "/_search".into() } else { SearchHttpClient::index_path(&self.index, "/_search") };
             let resp = self.client.request_json(HttpMethod::Post, &path, &self.build_request_body()?)?;
             if !(200..300).contains(&resp.status) {
-                return Err(ConnectorError::Transport(format!("search POST {path} failed with HTTP {}: {}", resp.status, resp.body_lossy())));
+                return Err(ConnectorError::Transport(self.client.format_http_error(&format!("search POST {path}"), &resp)));
             }
             let body_str = std::str::from_utf8(&resp.body).map_err(|_| ConnectorError::Protocol("search response is not valid UTF-8".into()))?;
             let (rotated_pit, mut hits) = extract_search_response(body_str)?;
             if let Some(np) = rotated_pit {
-                if let Some(ref g) = self._pit_guard { g.update(&np); }
+                if let Some(ref g) = self.pit_guard { g.update_slice(self.slice_id, &np); }
                 self.pit_id = Some(np);
             }
             if hits.is_empty() { self.done = true; return Ok(None); }
@@ -305,9 +313,8 @@ impl SearchSplitIter {
             }
             if let (Some(ref uwm), Some(ref uid)) = (&self.until_watermark, &self.until_id) {
                 let has_pk = self.tiebreaker_pk.is_some();
-                let tie_is_active_sort = has_pk || self.pit_id.is_none();
-                if tie_is_active_sort {
-                    if let Some(cut) = hits.iter().position(|h| is_after_until(h, uwm, uid, has_pk)) {
+                if has_pk {
+                    if let Some(cut) = hits.iter().position(|h| is_after_until(h, uwm, uid, true)) {
                         hits.truncate(cut);
                         reached_upper = true;
                     }
@@ -344,11 +351,11 @@ impl SplitReader for ElasticsearchSource {
     fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
         let p: SearchSplitPayload = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("corrupt search SplitDesc: {e}")))?;
-        let pit_guard = if p.slice_id + 1 >= p.max_slices { self.active_pit.take() } else { self.active_pit.clone() };
+        let pit_guard = self.active_pit.clone();
         Ok(Box::new(SearchSplitIter {
             client: self.client.clone(), index: self.index.clone(), schema: Arc::clone(&spec.schema),
             watermark_field: self.watermark_field.clone(), tiebreaker_pk: p.tiebreaker_pk,
-            pit_keep_alive: self.pit_keep_alive.clone(), pit_id: p.pit_id, _pit_guard: pit_guard,
+            pit_keep_alive: self.pit_keep_alive.clone(), pit_id: p.pit_id, pit_guard,
             slice_id: p.slice_id, max_slices: p.max_slices, page_size: self.page_size, search_after: p.search_after,
             since_watermark: p.since_watermark, since_id: p.since_id,
             until_watermark: p.until_watermark, until_id: p.until_id,

@@ -15,6 +15,7 @@ pub(crate) mod auth;
 pub mod client;
 pub mod doctor;
 pub(crate) mod encode;
+pub(crate) mod inc_cursor;
 pub mod sink;
 pub mod source;
 pub(crate) mod sql;
@@ -25,8 +26,9 @@ pub use client::{
     BqTableDataPage, BqTableMeta,
 };
 pub use doctor::{check_bigquery_sink, check_bigquery_source, probe_bigquery_client};
+pub use inc_cursor::{render_lex_gt_disjunction, BqWatermarkCursor};
 pub use sink::BigQuerySink;
-pub use source::{BigQuerySource, BqWatermarkCursor};
+pub use source::BigQuerySource;
 pub use types::{
     arrow_field_to_bq_field, arrow_schema_to_bq_fields, arrow_type_to_bq_type,
     bq_field_to_arrow_field, bq_schema_to_arrow_schema, decode_bq_rows_to_delta_batch,

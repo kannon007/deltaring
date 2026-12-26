@@ -134,8 +134,8 @@ fn resolve_partial_ordered_skips(
     for r in 0..nrows {
         if !cb.batch.is_row_valid(r) || row_is_zero_weight(cb, r) { continue; }
         seq += 1;
-        resolve_row_key(ctx, rb, r, txn_label, seq, &mut key_buf)?;
         let is_del = row_is_delete(cb, op_arr, r);
+        resolve_row_key(ctx, rb, r, is_del, txn_label, seq, &mut key_buf)?;
         let kind = match cb.row_kinds.as_ref().and_then(|rk| rk.get(r).copied()) {
             Some(k) if k == RowKind::UpdateBefore as u8 => PartialOrdKind::UpdateBefore,
             Some(k) if k == RowKind::UpdateAfter as u8 => PartialOrdKind::UpdateAfter,
@@ -181,7 +181,7 @@ fn encode_row(
     ttl_str: Option<&str>, maxlen_str: Option<&str>,
     key_buf: &mut String, val_buf: &mut String, json_buf: &mut Vec<u8>,
 ) -> Result<(), ConnectorError> {
-    resolve_row_key(ctx, rb, row, txn_label, row_seq, key_buf)?;
+    resolve_row_key(ctx, rb, row, is_delete, txn_label, row_seq, key_buf)?;
     let key_bytes = key_buf.as_bytes();
     let slot = hash_slot(key_bytes);
     match ctx.cfg.data_type {
@@ -252,8 +252,8 @@ fn encode_row(
 }
 
 fn resolve_row_key(
-    ctx: &RedisEncodeCtx<'_>, rb: &RecordBatch, row: usize, txn_label: &str, row_seq: u64,
-    out: &mut String,
+    ctx: &RedisEncodeCtx<'_>, rb: &RecordBatch, row: usize, is_delete: bool, txn_label: &str,
+    row_seq: u64, out: &mut String,
 ) -> Result<(), ConnectorError> {
     out.clear();
     if ctx.cfg.data_type == RedisSinkDataType::Stream {
@@ -270,25 +270,42 @@ fn resolve_row_key(
     if !ctx.key_segments.is_empty() {
         return render_key_template(ctx.key_segments, rb, row, out);
     }
-    let schema = rb.schema();
-    let pk_idx: Vec<usize> = ctx.pk_columns.iter().filter_map(|p| schema.index_of(p).ok()).collect();
-    if pk_idx.len() == 1 && ctx.pk_columns[0] == "_key" {
-        if !write_arrow_cell_text(out, rb.column(pk_idx[0]).as_ref(), row)? {
-            return Err(ConnectorError::InvalidInput(format!("NULL value in Redis '_key' column at row {row}")));
-        }
-    } else if !pk_idx.is_empty() {
-        out.push_str(&ctx.table_id.name);
-        for ci in pk_idx {
-            out.push(':');
-            if !write_arrow_cell_text(out, rb.column(ci).as_ref(), row)? {
-                return Err(ConnectorError::InvalidInput(format!(
-                    "NULL value in Redis PK column '{}' at row {row}",
-                    schema.field(ci).name()
-                )));
+    if !ctx.pk_columns.is_empty() {
+        let schema = rb.schema();
+        let pk_idx: Vec<usize> = ctx
+            .pk_columns
+            .iter()
+            .map(|p| {
+                schema.index_of(p).map_err(|_| {
+                    ConnectorError::InvalidInput(format!(
+                        "Redis sink pk_column '{p}' missing from batch schema"
+                    ))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        if pk_idx.len() == 1 && ctx.pk_columns[0] == "_key" {
+            if !write_arrow_cell_text(out, rb.column(pk_idx[0]).as_ref(), row)? {
+                return Err(ConnectorError::InvalidInput(format!("NULL value in Redis '_key' column at row {row}")));
+            }
+        } else {
+            out.push_str(&ctx.table_id.name);
+            for ci in pk_idx {
+                out.push(':');
+                if !write_arrow_cell_text(out, rb.column(ci).as_ref(), row)? {
+                    return Err(ConnectorError::InvalidInput(format!(
+                        "NULL value in Redis PK column '{}' at row {row}",
+                        schema.field(ci).name()
+                    )));
+                }
             }
         }
-    } else {
-        let _ = write!(out, "{}:{txn_label}:{row_seq}", ctx.table_id.name);
+        return Ok(());
     }
+    if is_delete {
+        return Err(ConnectorError::InvalidInput(
+            "Redis sink delete requires pk_columns or key_template".into(),
+        ));
+    }
+    let _ = write!(out, "{}:{txn_label}:{row_seq}", ctx.table_id.name);
     Ok(())
 }

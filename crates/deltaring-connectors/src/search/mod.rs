@@ -10,6 +10,7 @@ pub mod client;
 pub mod doctor;
 pub mod mapping;
 mod pit_query;
+mod scroll;
 mod sigv4;
 pub mod sink;
 pub mod source;

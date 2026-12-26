@@ -205,12 +205,16 @@ pub(crate) fn build_auth_state(
 
 pub(crate) fn check_http_ok(op: &str, resp: &HttpResponse, secrets: &[&str]) -> Result<(), ConnectorError> {
     if (200..300).contains(&resp.status) {
-        Ok(())
+        return Ok(());
+    }
+    let msg = format!(
+        "BigQuery {op} failed with HTTP {}: {}",
+        resp.status,
+        sanitize_http_error_snippet(&resp.body, secrets)
+    );
+    if matches!(resp.status, 400 | 422) {
+        Err(ConnectorError::Protocol(msg))
     } else {
-        Err(ConnectorError::Transport(format!(
-            "BigQuery {op} failed with HTTP {}: {}",
-            resp.status,
-            sanitize_http_error_snippet(&resp.body, secrets)
-        )))
+        Err(ConnectorError::Transport(msg))
     }
 }

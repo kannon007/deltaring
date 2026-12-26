@@ -549,20 +549,32 @@ fn source_sliced_pit_es_and_opensearch_closes_pit_on_drop_and_fallback_without_p
         assert_eq!(pit_closed.load(Ordering::Relaxed), 1, "PIT MUST always close on drop");
     }
 
-    // Graceful fallback when PIT returns 404 (uses /{index}/_search + search_after on _id)
-    let fallback_srv = MockHttpServer::start(|req| match (req.method.as_str(), req.path.as_str()) {
+    // Graceful fallback when PIT returns 404 (uses /{index}/_search?scroll=... + POST /_search/scroll + DELETE /_search/scroll)
+    let scroll_closed = Arc::new(AtomicUsize::new(0));
+    let sc_bg = Arc::clone(&scroll_closed);
+    let fallback_srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "old-es", "version": { "number": "7.9.0" } })),
         ("GET", "/logs/_mapping") => MockResp::json(200, &json!({ "logs": { "mappings": { "properties": { "id": { "type": "long" } } } } })),
         ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "no pit" })),
-        ("POST", "/logs/_search") => {
+        ("POST", p) if p.starts_with("/logs/_search?scroll=") => {
             let b: Value = serde_json::from_slice(&req.body).unwrap();
-            if b.get("search_after").is_none() {
-                MockResp::json(200, &json!({ "hits": { "hits": [
-                    { "_id": "k1", "_source": { "id": 10 }, "sort": ["k1"] }
-                ] } }))
-            } else {
-                MockResp::json(200, &json!({ "hits": { "hits": [] } }))
-            }
+            assert!(b.get("search_after").is_none(), "scroll start must not send search_after");
+            assert_eq!(b["sort"], json!([{ "_doc": "asc" }]));
+            MockResp::json(200, &json!({
+                "_scroll_id": "logs_scroll_1",
+                "hits": { "hits": [{ "_id": "k1", "_source": { "id": 10 }, "sort": [0] }] }
+            }))
+        }
+        ("POST", "/_search/scroll") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["scroll_id"], json!("logs_scroll_1"));
+            MockResp::json(200, &json!({ "_scroll_id": "logs_scroll_1", "hits": { "hits": [] } }))
+        }
+        ("DELETE", "/_search/scroll") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            assert_eq!(b["scroll_id"], json!(["logs_scroll_1"]));
+            sc_bg.fetch_add(1, Ordering::Relaxed);
+            MockResp::json(200, &json!({ "succeeded": true }))
         }
         _ => MockResp::json(404, &json!({})),
     });
@@ -574,6 +586,7 @@ fn source_sliced_pit_es_and_opensearch_closes_pit_on_drop_and_fallback_without_p
     let batches: Vec<_> = src.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
     assert_eq!(batches.len(), 1);
     assert_eq!(batches[0].num_rows(), 1);
+    assert_eq!(scroll_closed.load(Ordering::Relaxed), 1, "ScrollGuard must close scroll context");
 }
 
 #[test]
@@ -582,7 +595,10 @@ fn source_incremental_composite_watermark_and_reconcile_from_sink_config() {
         ("a1".into(), 100, 1.0),
         ("a2".into(), 200, 2.0),
     ]));
-    let docs_bg = Arc::clone(&docs);
+    type ScrollSnapshot = (Vec<(String, i64, f64)>, usize, usize);
+    let scrolls: Arc<Mutex<HashMap<String, ScrollSnapshot>>> = Arc::new(Mutex::new(HashMap::new()));
+    let scroll_seq = Arc::new(AtomicUsize::new(0));
+    let (docs_bg, scr_bg, sseq_bg) = (Arc::clone(&docs), Arc::clone(&scrolls), Arc::clone(&scroll_seq));
     let srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es", "version": { "number": "8.17.0" } })),
         ("GET", "/events/_mapping") => MockResp::json(200, &json!({
@@ -590,24 +606,47 @@ fn source_incremental_composite_watermark_and_reconcile_from_sink_config() {
         })),
         ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({})),
         ("POST", "/events/_search") => {
+            let mut list = docs_bg.lock().unwrap().clone();
+            list.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| y.0.cmp(&x.0)));
+            let hits: Vec<Value> = list.into_iter().take(1)
+                .map(|(id, wm, _)| json!({ "_id": id, "sort": [wm, id] })).collect();
+            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+        }
+        ("POST", p) if p.starts_with("/events/_search?scroll=") => {
             let b: Value = serde_json::from_slice(&req.body).unwrap();
             let mut list = docs_bg.lock().unwrap().clone();
-            let desc = b["sort"][0]["updated_at"] == json!("desc");
-            if desc {
-                list.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| y.0.cmp(&x.0)));
-                let hits: Vec<Value> = list.into_iter().take(1)
-                    .map(|(id, wm, _)| json!({ "_id": id, "sort": [wm, id] })).collect();
-                return MockResp::json(200, &json!({ "hits": { "hits": hits } }));
-            }
             list.sort_by(|x, y| x.1.cmp(&y.1).then_with(|| x.0.cmp(&y.0)));
-            if let Some(sa) = b.get("search_after").and_then(Value::as_array) {
-                let (sa_wm, sa_id) = (sa[0].as_i64().unwrap(), sa[1].as_str().unwrap().to_string());
-                list.retain(|(id, wm, _)| (*wm > sa_wm) || (*wm == sa_wm && id.as_str() > sa_id.as_str()));
-            }
-            let hits: Vec<Value> = list.into_iter().take(2)
-                .map(|(id, wm, v)| json!({ "_id": id, "_source": { "updated_at": wm, "val": v }, "sort": [wm, id] }))
+            let sz = b["size"].as_u64().unwrap_or(2) as usize;
+            let end = sz.min(list.len());
+            let hits: Vec<Value> = list[..end].iter().enumerate()
+                .map(|(i, (id, wm, v))| json!({ "_id": id, "_source": { "updated_at": wm, "val": v }, "sort": [wm, i] }))
                 .collect();
-            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+            let sid = format!("ev_scroll_{}", sseq_bg.fetch_add(1, Ordering::Relaxed) + 1);
+            scr_bg.lock().unwrap().insert(sid.clone(), (list, end, sz));
+            MockResp::json(200, &json!({ "_scroll_id": sid, "hits": { "hits": hits } }))
+        }
+        ("POST", "/_search/scroll") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let sid = b["scroll_id"].as_str().unwrap().to_string();
+            let mut guard = scr_bg.lock().unwrap();
+            let Some((list, off, sz)) = guard.get_mut(&sid) else {
+                return MockResp::json(404, &json!({ "error": "scroll missing" }));
+            };
+            let start = *off;
+            let end = (start + *sz).min(list.len());
+            *off = end;
+            let hits: Vec<Value> = list[start..end].iter().enumerate()
+                .map(|(k, (id, wm, v))| json!({ "_id": id, "_source": { "updated_at": wm, "val": v }, "sort": [wm, start + k] }))
+                .collect();
+            MockResp::json(200, &json!({ "_scroll_id": sid, "hits": { "hits": hits } }))
+        }
+        ("DELETE", "/_search/scroll") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            if let Some(arr) = b.get("scroll_id").and_then(Value::as_array) {
+                let mut guard = scr_bg.lock().unwrap();
+                for s in arr.iter().filter_map(Value::as_str) { guard.remove(s); }
+            }
+            MockResp::json(200, &json!({ "succeeded": true }))
         }
         _ => MockResp::json(404, &json!({})),
     });
@@ -1596,7 +1635,10 @@ fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagin
     assert_eq!(r2_oids, vec![2], "composite PK doc (100, t1, 2) must be emitted on Run 2");
 
     // 2) Non-PIT snapshot pagination with composite PK ["tenant_id", "order_id"] and page_size=1:
-    //    All 3 docs share tenant_id="t1". Must sort by [{"_doc":"asc"}] (never banned _id) and return ALL 3 docs across pages!
+    //    All 3 docs share tenant_id="t1". Must paginate via _scroll with [{"_doc":"asc"}] (never search_after on _doc) and return ALL 3 docs!
+    let np_offset = Arc::new(AtomicUsize::new(0));
+    let np_closed = Arc::new(AtomicUsize::new(0));
+    let (npo_bg, npc_bg) = (Arc::clone(&np_offset), Arc::clone(&np_closed));
     let srv_np = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es8", "version": { "number": "8.17.0" } })),
         ("GET", "/comp_np/_mapping") => MockResp::json(200, &json!({
@@ -1605,30 +1647,34 @@ fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagin
             } } }
         })),
         ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "pit disabled" })),
-        ("POST", "/comp_np/_search") => {
+        ("POST", p) if p.starts_with("/comp_np/_search?scroll=") => {
             let b: Value = serde_json::from_slice(&req.body).unwrap();
-            assert_eq!(b["sort"], json!([{ "_doc": "asc" }]), "non-PIT composite PK must paginate on _doc");
+            assert_eq!(b["sort"], json!([{ "_doc": "asc" }]), "non-PIT composite PK must scroll on _doc");
+            assert!(b.get("search_after").is_none(), "scroll start must not use search_after");
+            npo_bg.store(1, Ordering::Relaxed);
+            MockResp::json(200, &json!({
+                "_scroll_id": "comp_scroll_1",
+                "hits": { "hits": [{ "_id": "t1|1", "_source": { "tenant_id": "t1", "order_id": 1 }, "sort": [0] }] }
+            }))
+        }
+        ("POST", "/_search/scroll") => {
             let all = [("t1|1", "t1", 1i64), ("t1|2", "t1", 2), ("t1|3", "t1", 3)];
-            let after = b.get("search_after").and_then(Value::as_array)
-                .and_then(|a| a.first()).and_then(Value::as_str);
-            let sz = b["size"].as_u64().unwrap_or(1) as usize;
-            let hits: Vec<Value> = all.iter()
-                .filter(|(id, _, _)| after.is_none_or(|a| *id > a))
-                .take(sz)
-                .map(|(id, t, oid)| json!({
-                    "_id": id,
-                    "_source": { "tenant_id": t, "order_id": oid },
-                    "sort": [id]
-                }))
+            let idx = npo_bg.fetch_add(1, Ordering::Relaxed);
+            let hits: Vec<Value> = all.get(idx).into_iter()
+                .map(|(id, t, oid)| json!({ "_id": id, "_source": { "tenant_id": t, "order_id": oid }, "sort": [idx] }))
                 .collect();
-            MockResp::json(200, &json!({ "hits": { "hits": hits } }))
+            MockResp::json(200, &json!({ "_scroll_id": "comp_scroll_1", "hits": { "hits": hits } }))
+        }
+        ("DELETE", "/_search/scroll") => {
+            npc_bg.fetch_add(1, Ordering::Relaxed);
+            MockResp::json(200, &json!({ "succeeded": true }))
         }
         _ => MockResp::json(404, &json!({})),
     });
 
     let mut np_cfg = base_source_cfg(vec![srv_np.url()], "comp_np");
     np_cfg.pk_columns = vec!["tenant_id".into(), "order_id".into()];
-    np_cfg.page_size = 1; // Forces search_after across every doc sharing tenant_id="t1"
+    np_cfg.page_size = 1; // Forces multi-page _scroll across every doc sharing tenant_id="t1"
     let mut np_src = ElasticsearchSource::from_config(&np_cfg, 1).unwrap();
     let np_tid = TableId::new("elasticsearch", "comp_np");
     let np_spec = np_src.table_spec(&np_tid).unwrap();
@@ -1640,6 +1686,7 @@ fn source_composite_pk_falls_back_to_unique_id_for_incremental_and_non_pit_pagin
         got_oids.extend_from_slice(col.values());
     }
     assert_eq!(got_oids, vec![1, 2, 3], "non-PIT composite PK pagination must return all docs sharing tenant_id=t1");
+    assert_eq!(np_closed.load(Ordering::Relaxed), 1, "non-PIT scroll must be closed via DELETE /_search/scroll");
 }
 
 #[test]

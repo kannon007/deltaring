@@ -73,13 +73,18 @@ impl RedisSink {
         self.staged_ops.len()
     }
 
+    fn has_key(&self) -> bool {
+        !self.key_segments.is_empty() || !self.pk_columns.is_empty()
+    }
+
     fn sink_caps(&self) -> SinkCapabilities {
         let is_stream = self.cfg.data_type == RedisSinkDataType::Stream;
+        let has_key = self.has_key();
         SinkCapabilities {
             commit_guarantee: if is_stream { CommitGuarantee::AtLeastOnce } else { CommitGuarantee::IdempotentReplay },
             accepts_ordered_op_stream: false,
-            supports_upsert: !is_stream,
-            supports_delete_by_key: !is_stream,
+            supports_upsert: !is_stream && has_key,
+            supports_delete_by_key: !is_stream && has_key,
             supports_exact_keyless_delete: false,
             supports_partial_column_update: self.cfg.data_type == RedisSinkDataType::Hash,
             supports_partition_overwrite: false,
@@ -142,6 +147,7 @@ impl TransactionalTableSink for RedisSink {
             return Err(ConnectorError::InvalidInput("write_op called before begin_epoch".into()));
         }
         validate_redis_write_op(&op, self.cfg.data_type)?;
+        let is_stream = self.cfg.data_type == RedisSinkDataType::Stream;
         match op {
             SinkWriteOp::Append(rb) => {
                 let n = rb.num_rows() as u64;
@@ -149,11 +155,21 @@ impl TransactionalTableSink for RedisSink {
                 Ok(n)
             }
             SinkWriteOp::Upsert { batch, changed_cols_mask } => {
+                if !is_stream && !self.has_key() {
+                    return Err(ConnectorError::InvalidInput(
+                        "Redis sink Upsert requires pk_columns or key_template (supports_upsert = false)".into(),
+                    ));
+                }
                 let n = batch.num_rows() as u64;
                 if n > 0 { self.staged_ops.push(StagedOp::Upsert { batch: batch.clone(), changed_cols: changed_cols_mask.map(|m| m.to_vec()) }); }
                 Ok(n)
             }
             SinkWriteOp::DeleteByKey(rb) => {
+                if !is_stream && !self.has_key() {
+                    return Err(ConnectorError::InvalidInput(
+                        "Redis sink DeleteByKey requires pk_columns or key_template (supports_delete_by_key = false)".into(),
+                    ));
+                }
                 let n = rb.num_rows() as u64;
                 if n > 0 { self.staged_ops.push(StagedOp::DeleteByKey(rb.clone())); }
                 Ok(n)

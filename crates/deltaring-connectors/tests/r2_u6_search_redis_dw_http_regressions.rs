@@ -589,15 +589,16 @@ fn c_p1_12_search_pit_guard_out_of_order_rotation_doc_sort_date32_and_scrubbed_e
     assert_eq!(closed_set, BTreeSet::from(["pit_rot_0".to_string(), "pit_rot_1".to_string()]));
     assert_eq!(closed_pits.lock().unwrap().len(), 2);
 
-    // 3. Non-PIT fallback uses "_doc" sort (NEVER "_id")
+    // 3. Non-PIT fallback uses _scroll + "_doc" sort (NEVER "_id" or search_after on _doc)
     let seen_sorts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let ss_bg = Arc::clone(&seen_sorts);
     let nopit_srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es", "version": { "number": "8.17.0" } })),
         ("GET", "/idx/_mapping") => MockResp::json(200, &json!({ "idx": { "mappings": { "properties": { "id": { "type": "long" } } } } })),
         ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({})),
-        ("POST", "/idx/_search") => {
+        ("POST", p) if p.starts_with("/idx/_search?scroll=") => {
             let v: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(v.get("search_after").is_none(), "non-PIT scroll must not use search_after");
             ss_bg.lock().unwrap().push(v["sort"].to_string());
             MockResp::json(200, &json!({ "hits": { "hits": [] } }))
         }
@@ -1352,4 +1353,601 @@ fn c_p1_17_http_sink_cancellable_backoff_and_trimmed_secret_scrubbing() {
     let kt = k_sink.prepare_epoch("k1", 1).unwrap();
     let kerr = k_sink.commit_epoch(&kt).unwrap_err().to_string();
     assert!(!kerr.contains(&trimmed_apikey) && kerr.contains("***REDACTED***"), "trimmed apikey leaked: {kerr}");
+}
+
+// ============================================================================
+// Round-3 Unit R3-U4-search-redis-dw (`R3C-P0-7`, `R3C-P1-8..12`) Regressions
+// ============================================================================
+
+#[test]
+fn r3c_p0_7_search_non_pit_multishard_scroll_short_page_guard_and_fail_closed() {
+    // 1) Multi-shard index (2 shards, both with _doc=0 and _doc=1, page_size=2, PIT 404).
+    //    Page 1 returns an intermediate SHORT page of 1 hit WITH _scroll_id -> MUST NOT stop early!
+    //    Pages 2..3 deliver remaining 3 hits (rotating _scroll_id), Page 4 returns hits: [],
+    //    and ScrollGuard closes the rotated scroll via DELETE /_search/scroll!
+    let scroll_step = Arc::new(AtomicUsize::new(0));
+    let closed_scrolls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (st_bg, cl_bg) = (Arc::clone(&scroll_step), Arc::clone(&closed_scrolls));
+    let ms_srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es7", "version": { "number": "7.10.2" } })),
+        ("GET", "/ms_idx/_mapping") => MockResp::json(200, &json!({
+            "ms_idx": { "mappings": { "properties": { "id": { "type": "long" }, "shard": { "type": "long" } } } }
+        })),
+        ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "pit unsupported" })),
+        ("POST", p) if p.starts_with("/ms_idx/_search?scroll=") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            assert!(b.get("search_after").is_none(), "scroll start must never send search_after");
+            assert_eq!(b["sort"], json!([{ "_doc": "asc" }]));
+            st_bg.store(1, Ordering::SeqCst);
+            // Intermediate short page (1 hit < page_size=2) with _scroll_id!
+            MockResp::json(200, &json!({
+                "_scroll_id": "ms_scroll_v1",
+                "hits": { "hits": [
+                    { "_id": "s0_d0", "_source": { "id": 1, "shard": 0, "_scroll_id": "nested_ignored" }, "sort": [0] }
+                ] }
+            }))
+        }
+        ("POST", "/_search/scroll") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            let step = st_bg.fetch_add(1, Ordering::SeqCst);
+            match step {
+                1 => {
+                    assert_eq!(b["scroll_id"], json!("ms_scroll_v1"));
+                    // Rotate _scroll_id and emit shard1 _doc=0 + shard0 _doc=1
+                    MockResp::json(200, &json!({
+                        "_scroll_id": "ms_scroll_v2",
+                        "hits": { "hits": [
+                            { "_id": "s1_d0", "_source": { "id": 2, "shard": 1 }, "sort": [0] },
+                            { "_id": "s0_d1", "_source": { "id": 3, "shard": 0 }, "sort": [1] }
+                        ] }
+                    }))
+                }
+                2 => {
+                    assert_eq!(b["scroll_id"], json!("ms_scroll_v2"));
+                    MockResp::json(200, &json!({
+                        "_scroll_id": "ms_scroll_v2",
+                        "hits": { "hits": [
+                            { "_id": "s1_d1", "_source": { "id": 4, "shard": 1 }, "sort": [1] }
+                        ] }
+                    }))
+                }
+                _ => {
+                    assert_eq!(b["scroll_id"], json!("ms_scroll_v2"));
+                    MockResp::json(200, &json!({ "_scroll_id": "ms_scroll_v2", "hits": { "hits": [] } }))
+                }
+            }
+        }
+        ("DELETE", "/_search/scroll") => {
+            let b: Value = serde_json::from_slice(&req.body).unwrap();
+            for s in b["scroll_id"].as_array().unwrap() {
+                cl_bg.lock().unwrap().push(s.as_str().unwrap().to_string());
+            }
+            MockResp::json(200, &json!({ "succeeded": true }))
+        }
+        _ => MockResp::json(404, &json!({})),
+    });
+
+    let make_cfg = |url: String, idx: &str| SearchSourceConfig {
+        endpoints: vec![url], index: idx.into(), auth_mode: SearchAuthMode::None,
+        user: None, password: None, api_key: None, token: None, sigv4_service: "es".into(),
+        sigv4_region: "us-east-1".into(), aws_access_key_id: None, aws_secret_access_key: None,
+        aws_session_token: None, watermark_field: None, pit_keep_alive: "5m".into(), slices: 1,
+        page_size: 2, schema: Vec::new(), pk_columns: vec!["_id".into()],
+        connect_timeout_ms: 2_000, io_timeout_ms: 5_000, tls: None,
+    };
+    let tid = TableId::new("elasticsearch", "ms_idx");
+    let mut src = ElasticsearchSource::from_config(&make_cfg(ms_srv.url(), "ms_idx"), 1).unwrap();
+    let spec = src.table_spec(&tid).unwrap();
+    let (sp, _) = src.next_split(&spec, None, 100).unwrap().unwrap();
+    let mut got_ids = Vec::new();
+    for b in src.read_split(&spec, &sp).unwrap() {
+        let db = b.unwrap();
+        let col = db.payload.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        got_ids.extend_from_slice(col.values());
+    }
+    assert_eq!(got_ids, vec![1, 2, 3, 4], "multi-shard _scroll must deliver 100% of docs across intermediate short pages");
+    assert_eq!(*closed_scrolls.lock().unwrap(), vec!["ms_scroll_v2".to_string()], "ScrollGuard must close latest rotated scroll_id");
+
+    // Early-drop cleanup: consuming only page 1 and dropping iterator MUST still DELETE /_search/scroll!
+    closed_scrolls.lock().unwrap().clear();
+    let (sp_early, _) = src.next_split(&spec, None, 100).unwrap().unwrap();
+    {
+        let mut iter = src.read_split(&spec, &sp_early).unwrap();
+        let first = iter.next().unwrap().unwrap();
+        assert_eq!(first.num_rows(), 1);
+    }
+    assert_eq!(*closed_scrolls.lock().unwrap(), vec!["ms_scroll_v1".to_string()], "ScrollGuard Drop must close scroll on early break");
+
+    // 2) Fail-closed when PIT returns 404 AND Scroll endpoint rejects (HTTP 400) -> PreflightRejected!
+    let reject_mode = Arc::new(AtomicUsize::new(0)); // 0=400, 1=200 w/o _scroll_id full page, 2=200 w/o _scroll_id short single page
+    let rm_bg = Arc::clone(&reject_mode);
+    let fc_srv = MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") => MockResp::json(200, &json!({ "cluster_name": "es", "version": { "number": "8.17.0" } })),
+        ("GET", "/fc_idx/_mapping") => MockResp::json(200, &json!({
+            "fc_idx": { "mappings": { "properties": { "id": { "type": "long" } } } }
+        })),
+        ("POST", p) if p.contains("_pit") => MockResp::json(404, &json!({ "error": "pit disabled" })),
+        ("POST", p) if p.starts_with("/fc_idx/_search?scroll=") => match rm_bg.load(Ordering::SeqCst) {
+            0 => MockResp::json(400, &json!({ "error": "scroll disabled" })),
+            1 => MockResp::json(200, &json!({
+                "hits": { "hits": [
+                    { "_id": "a", "_source": { "id": 1 }, "sort": [0] },
+                    { "_id": "b", "_source": { "id": 2 }, "sort": [1] }
+                ] }
+            })),
+            _ => MockResp::json(200, &json!({
+                "hits": { "hits": [{ "_id": "only", "_source": { "id": 99 }, "sort": [0] }] }
+            })),
+        },
+        _ => MockResp::json(404, &json!({})),
+    });
+    let fc_tid = TableId::new("elasticsearch", "fc_idx");
+    let mut fc_src = ElasticsearchSource::from_config(&make_cfg(fc_srv.url(), "fc_idx"), 1).unwrap();
+    let fc_spec = fc_src.table_spec(&fc_tid).unwrap();
+
+    // Case A: scroll HTTP 400 -> PreflightRejected
+    let (sp_a, _) = fc_src.next_split(&fc_spec, None, 100).unwrap().unwrap();
+    let err_a = fc_src.read_split(&fc_spec, &sp_a).unwrap().next().unwrap().unwrap_err();
+    assert!(matches!(err_a, ConnectorError::PreflightRejected(_)), "expected PreflightRejected on HTTP 400 scroll, got {err_a:?}");
+
+    // Case B: missing _scroll_id with hits.len() >= page_size -> PreflightRejected (never falls back to _doc search_after!)
+    reject_mode.store(1, Ordering::SeqCst);
+    let (sp_b, _) = fc_src.next_split(&fc_spec, None, 100).unwrap().unwrap();
+    let err_b = fc_src.read_split(&fc_spec, &sp_b).unwrap().next().unwrap().unwrap_err();
+    assert!(matches!(err_b, ConnectorError::PreflightRejected(_)), "expected PreflightRejected when _scroll_id omitted on full page, got {err_b:?}");
+
+    // Case C: missing _scroll_id with hits.len() < page_size -> complete single-page result succeeds cleanly
+    reject_mode.store(2, Ordering::SeqCst);
+    let (sp_c, _) = fc_src.next_split(&fc_spec, None, 100).unwrap().unwrap();
+    let rows_c: usize = fc_src.read_split(&fc_spec, &sp_c).unwrap().map(|r| r.unwrap().num_rows()).sum();
+    assert_eq!(rows_c, 1);
+}
+
+#[test]
+fn r3c_p1_8_search_bulk_errors_are_scrubbed_and_bounded() {
+    let ephem_secret = ["ephem", "bulk", "tok", "secret", "8877"].join("_");
+    let mode = Arc::new(AtomicUsize::new(0)); // 0=401, 1=503 persistent, 2=200 per-item error
+    let (sec_bg, mode_bg) = (ephem_secret.clone(), Arc::clone(&mode));
+    let pad = "E".repeat(10_240);
+    let srv = MockHttpServer::start(move |_| match mode_bg.load(Ordering::SeqCst) {
+        0 => MockResp::text(401, format!("unauthorized bearer={sec_bg} {pad}")),
+        1 => MockResp::text(503, format!("overloaded bearer={sec_bg} {pad}")),
+        _ => MockResp::json(200, &json!({
+            "errors": true,
+            "items": [{
+                "index": {
+                    "_id": "1",
+                    "status": 400,
+                    "error": { "type": "mapper_parsing_exception", "reason": format!("bad token={sec_bg} {pad}") }
+                }
+            }]
+        })),
+    });
+
+    let cfg = SearchSinkConfig {
+        endpoints: vec![srv.url()], index: Some("sec_idx".into()), auth_mode: SearchAuthMode::Bearer,
+        user: None, password: None, api_key: None, token: Some(RedactedString::new(ephem_secret.clone())),
+        sigv4_service: "es".into(), sigv4_region: "us-east-1".into(), aws_access_key_id: None,
+        aws_secret_access_key: None, aws_session_token: None, id_columns: vec!["id".into()],
+        id_delimiter: "_".into(), partial_update: false, refresh: "false".into(), max_bulk_docs: 10,
+        max_bulk_bytes: 1024 * 1024, parallel_workers: 1, drop_column_policy: Default::default(),
+        require_exact_once: false, connect_timeout_ms: 2_000, io_timeout_ms: 5_000, tls: None,
+    };
+    let tid = TableId::new("elasticsearch", "sec_idx");
+    let rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![1]))],
+    ).unwrap();
+    let mut sink = ElasticsearchSink::from_config(&cfg, &tid, &["id".into()], 1).unwrap();
+
+    for (m, expect_proto) in [(0usize, false), (1, false), (2, true)] {
+        mode.store(m, Ordering::SeqCst);
+        sink.begin_epoch(&format!("ep_sec_{m}"), m as u64 + 1, WriteMode::Upsert).unwrap();
+        sink.write_op(SinkWriteOp::Upsert { batch: &rb, changed_cols_mask: None }).unwrap();
+        let tok = sink.prepare_epoch(&format!("ep_sec_{m}"), m as u64 + 1).unwrap();
+        let err = sink.commit_epoch(&tok).unwrap_err();
+        if expect_proto {
+            assert!(matches!(err, ConnectorError::Protocol(_)), "mode {m}: {err:?}");
+        } else {
+            assert!(matches!(err, ConnectorError::Transport(_)), "mode {m}: {err:?}");
+        }
+        let msg = err.to_string();
+        assert!(!msg.contains(&ephem_secret), "mode {m} leaked secret: {msg}");
+        assert!(msg.contains("***REDACTED***"), "mode {m} missing redaction marker: {msg}");
+        assert!(msg.len() < 750, "mode {m} error must be bounded <= 512B snippet, len={}", msg.len());
+    }
+}
+
+#[test]
+fn r3c_p1_9_bigquery_http_400_classification_and_clock_skew_time_travel_fallback() {
+    let err_mode = Arc::new(AtomicUsize::new(0)); // 0=400 system_time, 1=400 future skew, 2=422 invalid snapshot time
+    let em_bg = Arc::clone(&err_mode);
+    let srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.path.ends_with("/tables/skew_t") {
+            return MockResp::json(200, &json!({
+                "numRows": "1",
+                "schema": { "fields": [{ "name": "id", "type": "INT64" }, { "name": "wm", "type": "INT64" }] }
+            }));
+        }
+        if req.method == "POST" && req.path.ends_with("/jobs") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            let sql = v.pointer("/configuration/query/query").unwrap().as_str().unwrap();
+            if sql.contains("BAD_SYNTAX") {
+                return MockResp::json(400, &json!({ "error": { "code": 400, "message": "Syntax error: unexpected token" } }));
+            }
+            if sql.contains("FOR SYSTEM_TIME AS OF") {
+                return match em_bg.load(Ordering::SeqCst) {
+                    0 => MockResp::json(400, &json!({ "error": { "code": 400, "message": "FOR SYSTEM_TIME AS OF is not supported" } })),
+                    1 => MockResp::json(400, &json!({ "error": { "code": 400, "message": "Cannot read table at timestamp 9999999999999 in the future" } })),
+                    _ => MockResp::json(422, &json!({ "error": { "code": 422, "message": "Invalid snapshot time beyond the current time" } })),
+                };
+            }
+            let jid = v.pointer("/jobReference/jobId").unwrap().as_str().unwrap();
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
+        }
+        if req.method == "GET" && req.path.contains("/queries/") {
+            if req.path.contains("tie_") {
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [{"v": "1"}, {"v": "42"}]}] }));
+            }
+            return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [{"v": "100"}]}] }));
+        }
+        MockResp::json(404, &json!({}))
+    });
+
+    let tid = TableId::with_catalog("proj", "ds", "skew_t");
+    let cfg = BigQuerySourceConfig {
+        project_id: "proj".into(), dataset: "ds".into(), table: "skew_t".into(), location: "US".into(),
+        auth_mode: BigQueryAuthMode::BearerToken, credentials_path: None, credentials_json: None,
+        bearer_token: Some(RedactedString::new("tok")), watermark_column: Some("wm".into()),
+        pk_columns: vec!["id".into()], page_rows: 100, split_rows: 100,
+        endpoint_override: Some(srv.url()), connect_timeout_ms: 2_000, io_timeout_ms: 5_000, tls: None,
+    };
+    let mut src = BigQuerySource::from_config(&cfg, 1).unwrap();
+
+    // Non-time-travel HTTP 400 must be classified as ConnectorError::Protocol (not Transport!)
+    let bad_err = src.client().run_query_job("j_bad", "SELECT BAD_SYNTAX", &[]).unwrap_err();
+    assert!(matches!(bad_err, ConnectorError::Protocol(_)), "HTTP 400 must map to Protocol, got {bad_err:?}");
+
+    // All 3 synchronous HTTP 400/422 time-travel / clock-skew failures must fall back cleanly to snap = None!
+    for mode in [0usize, 1, 2] {
+        err_mode.store(mode, Ordering::SeqCst);
+        src.configure_incremental_from(&tid, None).unwrap();
+        let hw = src.incremental_high_water(&tid).unwrap().expect("fallback hw");
+        let cur: BqWatermarkCursor = serde_json::from_slice(hw.raw_bytes()).unwrap();
+        assert_eq!(cur.value, "100");
+        assert!(cur.snapshot_ts_ms.is_none(), "mode {mode}: time-travel HTTP 400/422 must fall back to snap=None");
+    }
+}
+
+#[test]
+fn r3c_p1_10_and_p1_11_keyless_dw_until_bound_and_incremental_lineage_property() {
+    // 1) BigQuery keyless incremental with snap=None (time-travel unsupported) + out-of-order row in (until, cur_max):
+    //    Poll 1 computes until=10 (cur_max=20). Before Poll 1 SELECT runs, row (99, wm=15) arrives.
+    //    Query MUST use `<= @until` (NOT `< @upper_excl`) so Poll 1 does NOT read wm=15, and Poll 2 reads wm=15 ONCE!
+    let bq_rows: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(vec![(1, 10), (2, 20)]));
+    let bq_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let bq_jobs: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+    let (br_bg, bs_bg, bj_bg) = (Arc::clone(&bq_rows), Arc::clone(&bq_sqls), Arc::clone(&bq_jobs));
+
+    let bq_srv = MockHttpServer::start(move |req| {
+        if req.method == "GET" && req.path.ends_with("/tables/kl_t") {
+            return MockResp::json(200, &json!({
+                "numRows": "2",
+                "schema": { "fields": [{ "name": "id", "type": "INT64" }, { "name": "wm", "type": "INT64" }] }
+            }));
+        }
+        if req.method == "POST" && req.path.ends_with("/jobs") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            let sql = v.pointer("/configuration/query/query").unwrap().as_str().unwrap().to_string();
+            if sql.contains("FOR SYSTEM_TIME AS OF") {
+                return MockResp::json(400, &json!({ "error": { "code": 400, "message": "FOR SYSTEM_TIME AS OF unsupported" } }));
+            }
+            let jid = v.pointer("/jobReference/jobId").unwrap().as_str().unwrap().to_string();
+            bs_bg.lock().unwrap().push(sql);
+            bj_bg.lock().unwrap().insert(jid.clone(), v);
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
+        }
+        if req.method == "GET" && req.path.contains("/queries/") {
+            let jid = req.path.split('?').next().unwrap().rsplit('/').next().unwrap();
+            let job = bj_bg.lock().unwrap().get(jid).cloned().unwrap();
+            let sql = job.pointer("/configuration/query/query").unwrap().as_str().unwrap();
+            let p_i64 = |name: &str| -> Option<i64> {
+                job.pointer("/configuration/query/queryParameters")?.as_array()?
+                    .iter().find(|p| p["name"] == name)?
+                    .pointer("/parameterValue/value")?.as_str()?.parse().ok()
+            };
+            let rows = br_bg.lock().unwrap().clone();
+            if sql.contains("SELECT MAX(") {
+                let lo = p_i64("last");
+                let hi_lt = p_i64("cur_max");
+                let m = rows.iter().map(|&(_, w)| w)
+                    .filter(|&w| lo.is_none_or(|l| w > l))
+                    .filter(|&w| hi_lt.is_none_or(|h| w < h))
+                    .max();
+                let cell = m.map(|v| json!({"v": v.to_string()})).unwrap_or(json!({"v": null}));
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{"f": [cell]}] }));
+            }
+            assert!(!sql.contains("upper_excl"), "keyless BigQuery SELECT must NOT use upper_excl: {sql}");
+            let (lo, hi) = (p_i64("last"), p_i64("until"));
+            let matched: Vec<Value> = rows.into_iter()
+                .filter(|&(_, w)| lo.is_none_or(|l| w > l) && hi.is_none_or(|h| w <= h))
+                .map(|(id, w)| json!({"f": [{"v": id.to_string()}, {"v": w.to_string()}]}))
+                .collect();
+            return MockResp::json(200, &json!({ "jobComplete": true, "rows": matched }));
+        }
+        MockResp::json(404, &json!({}))
+    });
+
+    let bq_tid = TableId::with_catalog("proj", "ds", "kl_t");
+    let mut bq_cfg = BigQuerySourceConfig {
+        project_id: "proj".into(), dataset: "ds".into(), table: "kl_t".into(), location: "US".into(),
+        auth_mode: BigQueryAuthMode::BearerToken, credentials_path: None, credentials_json: None,
+        bearer_token: Some(RedactedString::new("tok")), watermark_column: None, pk_columns: Vec::new(),
+        page_rows: 100, split_rows: 100, endpoint_override: Some(bq_srv.url()),
+        connect_timeout_ms: 2_000, io_timeout_ms: 5_000, tls: None,
+    };
+    let mut bq_no_wm = BigQuerySource::from_config(&bq_cfg, 1).unwrap();
+    assert!(!bq_no_wm.table_spec(&bq_tid).unwrap().properties.contains_key("deltaring.incremental_lineage"));
+
+    bq_cfg.watermark_column = Some("wm".into());
+    let mut bq_src = BigQuerySource::from_config(&bq_cfg, 1).unwrap();
+    let bq_spec = bq_src.table_spec(&bq_tid).unwrap();
+    assert_eq!(bq_spec.properties.get("deltaring.incremental_lineage").map(String::as_str), Some("watermark"));
+
+    bq_src.configure_incremental_from(&bq_tid, None).unwrap();
+    let bq_hw1 = bq_src.incremental_high_water(&bq_tid).unwrap().unwrap();
+    // Out-of-order row (99, wm=15) lands in (until=10, cur_max=20) BEFORE Poll 1 SELECT runs!
+    bq_rows.lock().unwrap().push((99, 15));
+    let (bq_sp1, _) = bq_src.next_split(&bq_spec, None, 100).unwrap().unwrap();
+    let p1_ids: Vec<i64> = bq_src.read_split(&bq_spec, &bq_sp1).unwrap().flat_map(|r| {
+        let db = r.unwrap();
+        let a = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+    }).collect();
+    assert_eq!(p1_ids, vec![1], "Poll 1 must read ONLY wm <= 10 (NOT out-of-order wm=15)");
+
+    bq_rows.lock().unwrap().push((3, 30));
+    bq_src.configure_incremental_from(&bq_tid, Some(&bq_hw1)).unwrap();
+    let _bq_hw2 = bq_src.incremental_high_water(&bq_tid).unwrap().unwrap();
+    let (bq_sp2, _) = bq_src.next_split(&bq_spec, None, 100).unwrap().unwrap();
+    let mut p2_ids: Vec<i64> = bq_src.read_split(&bq_spec, &bq_sp2).unwrap().flat_map(|r| {
+        let db = r.unwrap();
+        let a = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+    }).collect();
+    p2_ids.sort_unstable();
+    assert_eq!(p2_ids, vec![2, 99], "Poll 2 must read out-of-order wm=15 and wm=20 exactly once");
+    assert!(bq_sqls.lock().unwrap().iter().any(|s| s.contains("`wm` <= @until")));
+
+    // 2) Snowflake keyless incremental with AT(TIMESTAMP) unsupported + out-of-order row in (until, cur_max) + lineage property!
+    let pem = gen_ephemeral_rsa_pem();
+    let sf_rows: Arc<Mutex<Vec<(i64, i64)>>> = Arc::new(Mutex::new(vec![(1, 10), (2, 20)]));
+    let sf_sqls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (sfr_bg, sfs_bg) = (Arc::clone(&sf_rows), Arc::clone(&sf_sqls));
+    let sf_srv = MockHttpServer::start(move |req| {
+        let sql = serde_json::from_slice::<Value>(&req.body).ok()
+            .and_then(|v| v.get("statement").and_then(Value::as_str).map(String::from)).unwrap_or_default();
+        if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+            return MockResp::json(200, &json!({ "statementHandle": "hm", "data": [
+                ["id", "NUMBER", "NO", "38", "0"], ["wm", "NUMBER", "NO", "38", "0"]
+            ]}));
+        }
+        if sql.contains("AT(TIMESTAMP =>") {
+            return MockResp::json(422, &json!({ "code": "001003", "message": "Time travel unsupported" }));
+        }
+        sfs_bg.lock().unwrap().push(sql.clone());
+        let rows = sfr_bg.lock().unwrap().clone();
+        let parse_bound = |pat: &str| -> Option<i64> {
+            sql.split(pat).nth(1)?.split_whitespace().next()?.parse::<i64>().ok()
+        };
+        if sql.contains("SELECT MAX(") {
+            let lo = parse_bound("\"wm\" > ");
+            let hi_lt = parse_bound("\"wm\" < ");
+            let m = rows.iter().map(|&(_, w)| w)
+                .filter(|&w| lo.is_none_or(|l| w > l))
+                .filter(|&w| hi_lt.is_none_or(|h| w < h))
+                .max();
+            return MockResp::json(200, &json!({ "statementHandle": "hmax", "data": [[m.map(|v| v.to_string())]] }));
+        }
+        let lo = parse_bound("\"wm\" > ");
+        let hi_le = parse_bound("\"wm\" <= ");
+        let data: Vec<Value> = rows.into_iter()
+            .filter(|&(_, w)| lo.is_none_or(|l| w > l) && hi_le.is_none_or(|h| w <= h))
+            .map(|(id, w)| json!([id.to_string(), w.to_string()]))
+            .collect();
+        MockResp::json(200, &json!({
+            "statementHandle": "hsel",
+            "resultSetMetaData": { "partitionInfo": [{ "rowCount": data.len() }] },
+            "data": data
+        }))
+    });
+    let sf_tid = TableId::with_catalog("DB", "PUB", "KL");
+    let mut sf_cfg = SnowflakeSourceConfig {
+        account: "acct.us-east-1.aws".into(), user: "u".into(), role: None, warehouse: None,
+        database: "DB".into(), schema: "PUB".into(), table: Some("KL".into()),
+        private_key_path: None, private_key_pem: Some(RedactedString::new(pem)),
+        watermark_column: None, pk_columns: Vec::new(), split_rows: 1000,
+        endpoint_override: Some(sf_srv.url()), connect_timeout_ms: 2_000, io_timeout_ms: 5_000, tls: None,
+    };
+    let mut sf_no_wm = SnowflakeSource::from_config(&sf_cfg, 1).unwrap();
+    assert!(!sf_no_wm.table_spec(&sf_tid).unwrap().properties.contains_key("deltaring.incremental_lineage"));
+
+    sf_cfg.watermark_column = Some("wm".into());
+    let mut sf_src = SnowflakeSource::from_config(&sf_cfg, 1).unwrap();
+    let sf_spec = sf_src.table_spec(&sf_tid).unwrap();
+    assert_eq!(sf_spec.properties.get("deltaring.incremental_lineage").map(String::as_str), Some("watermark"));
+    // Verify cached table_spec path ALSO preserves deltaring.incremental_lineage!
+    let sf_spec_cached = sf_src.table_spec(&sf_tid).unwrap();
+    assert_eq!(sf_spec_cached.properties.get("deltaring.incremental_lineage").map(String::as_str), Some("watermark"));
+
+    sf_src.configure_incremental_from(&sf_tid, None).unwrap();
+    let sf_hw1 = sf_src.incremental_high_water(&sf_tid).unwrap().unwrap();
+    sf_rows.lock().unwrap().push((99, 15));
+    let (sf_sp1, _) = sf_src.next_split(&sf_spec, None, 100).unwrap().unwrap();
+    let sf_p1: Vec<i64> = sf_src.read_split(&sf_spec, &sf_sp1).unwrap().flat_map(|r| {
+        let db = r.unwrap();
+        let a = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+    }).collect();
+    assert_eq!(sf_p1, vec![1], "Snowflake Poll 1 must read ONLY wm <= 10");
+
+    sf_rows.lock().unwrap().push((3, 30));
+    sf_src.configure_incremental_from(&sf_tid, Some(&sf_hw1)).unwrap();
+    let _sf_hw2 = sf_src.incremental_high_water(&sf_tid).unwrap().unwrap();
+    let (sf_sp2, _) = sf_src.next_split(&sf_spec, None, 100).unwrap().unwrap();
+    let mut sf_p2: Vec<i64> = sf_src.read_split(&sf_spec, &sf_sp2).unwrap().flat_map(|r| {
+        let db = r.unwrap();
+        let a = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        (0..a.len()).map(|i| a.value(i)).collect::<Vec<_>>()
+    }).collect();
+    sf_p2.sort_unstable();
+    assert_eq!(sf_p2, vec![2, 99], "Snowflake Poll 2 must read out-of-order wm=15 and wm=20 once");
+    assert!(sf_sqls.lock().unwrap().iter().any(|s| s.contains("\"wm\" <= 10")));
+    assert!(!sf_sqls.lock().unwrap().iter().any(|s| s.starts_with("SELECT \"id\"") && s.contains("\"wm\" < 20")));
+
+    // 3) ElasticsearchSource exposes deltaring.incremental_lineage == "watermark" iff watermark_field.is_some()
+    let es_srv = MockHttpServer::start(|req| match req.path.as_str() {
+        "/es_lin/_mapping" => MockResp::json(200, &json!({
+            "es_lin": { "mappings": { "properties": { "wm": { "type": "long" } } } }
+        })),
+        _ => MockResp::json(404, &json!({})),
+    });
+    let es_tid = TableId::new("elasticsearch", "es_lin");
+    let mut es_cfg = SearchSourceConfig {
+        endpoints: vec![es_srv.url()], index: "es_lin".into(), auth_mode: SearchAuthMode::None,
+        user: None, password: None, api_key: None, token: None, sigv4_service: "es".into(),
+        sigv4_region: "us-east-1".into(), aws_access_key_id: None, aws_secret_access_key: None,
+        aws_session_token: None, watermark_field: None, pit_keep_alive: "5m".into(), slices: 1,
+        page_size: 10, schema: Vec::new(), pk_columns: Vec::new(),
+        connect_timeout_ms: 2_000, io_timeout_ms: 5_000, tls: None,
+    };
+    let mut es_no_wm = ElasticsearchSource::from_config(&es_cfg, 1).unwrap();
+    assert!(!es_no_wm.table_spec(&es_tid).unwrap().properties.contains_key("deltaring.incremental_lineage"));
+    es_cfg.watermark_field = Some("wm".into());
+    let mut es_wm = ElasticsearchSource::from_config(&es_cfg, 1).unwrap();
+    assert_eq!(
+        es_wm.table_spec(&es_tid).unwrap().properties.get("deltaring.incremental_lineage").map(String::as_str),
+        Some("watermark")
+    );
+}
+
+#[test]
+fn r3c_p1_12_redis_missing_pk_and_keyless_upsert_delete_fail_closed() {
+    let hashes: Arc<Mutex<HashMap<String, HashMap<String, String>>>> = Arc::new(Mutex::new(HashMap::new()));
+    let h_bg = Arc::clone(&hashes);
+    let srv = MockRespServer::start(move |args| {
+        let op = args.first().map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+        match op.as_str() {
+            "HELLO" => RespValue::Map(vec![(RespValue::BulkString(b"proto".to_vec()), RespValue::Integer(3))]),
+            "HSET" => {
+                let mut g = h_bg.lock().unwrap();
+                let entry = g.entry(args[1].clone()).or_default();
+                let mut i = 2;
+                while i + 1 < args.len() { entry.insert(args[i].clone(), args[i + 1].clone()); i += 2; }
+                RespValue::Integer(1)
+            }
+            "SET" => RespValue::SimpleString("OK".into()),
+            "DEL" => RespValue::Integer(1),
+            _ => RespValue::SimpleString("OK".into()),
+        }
+    });
+
+    let make_cfg = |dt| RedisSinkConfig {
+        host: "127.0.0.1".into(), port: srv.addr.port(), username: None, password: None, db: 0,
+        cluster_mode: false, data_type: dt, key_template: String::new(), stream_key: None,
+        ttl_seconds: None, stream_maxlen: None, pipeline_batch: 16, max_pipeline_bytes: 65_536,
+        drop_column_policy: DropPolicySpec::default(), require_exact_once: false,
+        connect_timeout_ms: 2_000, io_timeout_ms: 2_000, tls: None,
+    };
+    let tid = TableId::new("redis", "orders");
+
+    // 1) Composite pk_columns=["tenant_id", "order_id"] missing "order_id" or case-mismatched fails closed!
+    let mut comp_sink = RedisSink::from_config(
+        &make_cfg(RedisSinkDataType::Hash), &tid, &["tenant_id".into(), "order_id".into()], 1,
+    ).unwrap();
+    assert!(TransactionalTableSink::capabilities(&comp_sink).supports_upsert);
+    assert!(TransactionalTableSink::capabilities(&comp_sink).supports_delete_by_key);
+
+    let rb_missing = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("tenant_id", DataType::Utf8View, false)])),
+        vec![Arc::new(StringViewArray::from(vec!["t1"]))],
+    ).unwrap();
+    comp_sink.begin_epoch("ep_miss", 1, WriteMode::Upsert).unwrap();
+    comp_sink.write_op(SinkWriteOp::Upsert { batch: &rb_missing, changed_cols_mask: None }).unwrap();
+    assert!(
+        matches!(comp_sink.prepare_epoch("ep_miss", 1), Err(ConnectorError::InvalidInput(_))),
+        "missing second composite PK column must fail closed"
+    );
+
+    let rb_case = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Utf8View, false),
+            Field::new("ORDER_ID", DataType::Int64, false),
+        ])),
+        vec![Arc::new(StringViewArray::from(vec!["t1"])), Arc::new(Int64Array::from(vec![42]))],
+    ).unwrap();
+    comp_sink.begin_epoch("ep_case", 2, WriteMode::Upsert).unwrap();
+    comp_sink.write_op(SinkWriteOp::Upsert { batch: &rb_case, changed_cols_mask: None }).unwrap();
+    assert!(
+        matches!(comp_sink.prepare_epoch("ep_case", 2), Err(ConnectorError::InvalidInput(_))),
+        "case-mismatched PK column must fail closed"
+    );
+
+    // Complete composite PK succeeds cleanly
+    let rb_ok = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Utf8View, false),
+            Field::new("order_id", DataType::Int64, false),
+        ])),
+        vec![Arc::new(StringViewArray::from(vec!["t1"])), Arc::new(Int64Array::from(vec![42]))],
+    ).unwrap();
+    comp_sink.begin_epoch("ep_ok", 3, WriteMode::Upsert).unwrap();
+    comp_sink.write_op(SinkWriteOp::Upsert { batch: &rb_ok, changed_cols_mask: None }).unwrap();
+    let tok_ok = comp_sink.prepare_epoch("ep_ok", 3).unwrap();
+    comp_sink.commit_epoch(&tok_ok).unwrap();
+    assert!(hashes.lock().unwrap().contains_key("orders:t1:42"));
+
+    // 2) Keyless RedisSink (pk_columns=[], key_template="") for both Hash and JsonString:
+    for dt in [RedisSinkDataType::Hash, RedisSinkDataType::JsonString] {
+        let mut kl_sink = RedisSink::from_config(&make_cfg(dt), &tid, &[], 1).unwrap();
+        let caps = TransactionalTableSink::capabilities(&kl_sink);
+        assert!(!caps.supports_upsert, "{dt:?} keyless sink must advertise supports_upsert == false");
+        assert!(!caps.supports_delete_by_key, "{dt:?} keyless sink must advertise supports_delete_by_key == false");
+
+        kl_sink.begin_epoch("kl_ops", 10, WriteMode::Append).unwrap();
+        assert!(matches!(
+            kl_sink.write_op(SinkWriteOp::Upsert { batch: &rb_ok, changed_cols_mask: None }),
+            Err(ConnectorError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            kl_sink.write_op(SinkWriteOp::DeleteByKey(&rb_ok)),
+            Err(ConnectorError::InvalidInput(_))
+        ));
+
+        // OrderedChangelog delete row fails closed on keyless sink!
+        let cb_del = ChangelogBatch::from_deltaring(DeltaBatch::try_new(
+            FrameEnvelope::new_data(1, 1, 0, 10, 0, 1, 1), rb_ok.clone(), None, Some(ScalarBuffer::from(vec![-1i32])),
+        ).unwrap()).with_row_kinds(ScalarBuffer::from(vec![RowKind::Delete as u8]));
+        kl_sink.begin_epoch("kl_del", 11, WriteMode::Append).unwrap();
+        kl_sink.write_op(SinkWriteOp::OrderedChangelog(&cb_del)).unwrap();
+        assert!(
+            matches!(kl_sink.prepare_epoch("kl_del", 11), Err(ConnectorError::InvalidInput(_))),
+            "{dt:?} keyless OrderedChangelog delete must fail closed"
+        );
+
+        // Partial-mask OrderedChangelog delete on keyless Hash also fails closed!
+        if dt == RedisSinkDataType::Hash {
+            let cb_part_del = cb_del.clone().with_changed_cols(vec![true, false]);
+            kl_sink.begin_epoch("kl_pdel", 12, WriteMode::Append).unwrap();
+            kl_sink.write_op(SinkWriteOp::OrderedChangelog(&cb_part_del)).unwrap();
+            assert!(matches!(kl_sink.prepare_epoch("kl_pdel", 12), Err(ConnectorError::InvalidInput(_))));
+        }
+
+        // Keyless Append STILL works cleanly using synthetic key orders:{txn}:{seq}!
+        kl_sink.begin_epoch("kl_app", 13, WriteMode::Append).unwrap();
+        assert_eq!(kl_sink.write_op(SinkWriteOp::Append(&rb_ok)).unwrap(), 1);
+        let tok_app = kl_sink.prepare_epoch("kl_app", 13).unwrap();
+        assert_eq!(kl_sink.commit_epoch(&tok_app).unwrap().physical_rows_written, 1);
+    }
+    assert!(hashes.lock().unwrap().contains_key("orders:kl_app:1"));
 }

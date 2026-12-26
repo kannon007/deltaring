@@ -29,6 +29,7 @@ use crate::search::pit_query::{
     build_incremental_query, cmp_json_sort_val, is_after_until, is_at_or_before_since,
     is_wm_after_until, open_pit, resolve_max_id_at_watermark, PitGuard,
 };
+use crate::search::scroll::{fetch_scroll_page, ScrollGuard, ScrollPageOutcome, ScrollPageParams};
 
 /// Composite `(watermark, last_id)` cursor persisted inside [`OpaqueCursor`] for `IncrementalBatch`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,7 +127,11 @@ impl SourceMetadata for ElasticsearchSource {
         if table != &self.table_id && table.name != self.index {
             return Err(ConnectorError::InvalidInput("ElasticsearchSource table mismatch".into()));
         }
-        Ok(TableSpec::new(table.clone(), self.resolve_schema()?, self.pk_columns.clone()))
+        let mut spec = TableSpec::new(table.clone(), self.resolve_schema()?, self.pk_columns.clone());
+        if self.watermark_field.is_some() {
+            spec.properties.insert("deltaring.incremental_lineage".into(), "watermark".into());
+        }
+        Ok(spec)
     }
 }
 
@@ -251,8 +256,8 @@ impl SplitEnumerator for ElasticsearchSource {
 struct SearchSplitIter {
     client: SearchHttpClient, index: String, schema: SchemaRef, watermark_field: Option<String>,
     tiebreaker_pk: Option<String>, pit_keep_alive: String, pit_id: Option<String>, pit_guard: Option<Arc<PitGuard>>,
-    slice_id: usize, max_slices: usize, page_size: usize, search_after: Option<Vec<Value>>,
-    since_watermark: Option<Value>, since_id: Option<Value>,
+    scroll_guard: Option<ScrollGuard>, slice_id: usize, max_slices: usize, page_size: usize,
+    search_after: Option<Vec<Value>>, since_watermark: Option<Value>, since_id: Option<Value>,
     until_watermark: Option<Value>, until_id: Option<Value>,
     pipeline_id: u32, split_id: u64, done: bool,
 }
@@ -275,8 +280,7 @@ impl SearchSplitIter {
         let sort = match (&self.watermark_field, &self.tiebreaker_pk, self.pit_id.is_some()) {
             (Some(wm), Some(pk), true) => json!([{ wm: "asc" }, { pk: "asc" }, { "_shard_doc": "asc" }]),
             (Some(wm), Some(pk), false) => json!([{ wm: "asc" }, { pk: "asc" }]),
-            (Some(wm), None, true) => json!([{ wm: "asc" }, { "_shard_doc": "asc" }]),
-            (Some(wm), None, false) => json!([{ wm: "asc" }, { "_doc": "asc" }]),
+            (Some(wm), None, _) => json!([{ wm: "asc" }, { "_shard_doc": "asc" }]),
             (None, _, true) => json!([{ "_shard_doc": "asc" }]),
             (None, Some(pk), false) => json!([{ pk: "asc" }]),
             (None, None, false) => json!([{ "_doc": "asc" }]),
@@ -292,6 +296,9 @@ impl SearchSplitIter {
     }
 
     fn fetch_next_page(&mut self) -> Result<Option<DeltaBatch>, ConnectorError> {
+        if self.scroll_guard.is_some() {
+            return self.fetch_next_scroll_page();
+        }
         loop {
             let path = if self.pit_id.is_some() { "/_search".into() } else { SearchHttpClient::index_path(&self.index, "/_search") };
             let resp = self.client.request_json(HttpMethod::Post, &path, &self.build_request_body()?)?;
@@ -333,6 +340,24 @@ impl SearchSplitIter {
             if self.done { return Ok(None); }
         }
     }
+
+    fn fetch_next_scroll_page(&mut self) -> Result<Option<DeltaBatch>, ConnectorError> {
+        let params = ScrollPageParams {
+            client: &self.client, index: &self.index, schema: &self.schema,
+            watermark_field: self.watermark_field.as_deref(), keep_alive: &self.pit_keep_alive,
+            page_size: self.page_size, since_watermark: self.since_watermark.as_ref(),
+            since_id: self.since_id.as_ref(), until_watermark: self.until_watermark.as_ref(),
+            until_id: self.until_id.as_ref(), pipeline_id: self.pipeline_id, split_id: self.split_id,
+        };
+        let guard = self.scroll_guard.as_mut().expect("scroll guard active");
+        loop {
+            match fetch_scroll_page(&params, guard)? {
+                ScrollPageOutcome::Batch { batch, done } => { self.done = done; return Ok(Some(batch)); }
+                ScrollPageOutcome::EmptyContinue => continue,
+                ScrollPageOutcome::Done => { self.done = true; return Ok(None); }
+            }
+        }
+    }
 }
 
 impl Iterator for SearchSplitIter {
@@ -342,7 +367,11 @@ impl Iterator for SearchSplitIter {
         match self.fetch_next_page() {
             Ok(Some(batch)) => Some(Ok(batch)),
             Ok(None) => None,
-            Err(e) => { self.done = true; Some(Err(e)) }
+            Err(e) => {
+                self.done = true;
+                if let Some(ref mut g) = self.scroll_guard { g.close_now(); }
+                Some(Err(e))
+            }
         }
     }
 }
@@ -352,10 +381,12 @@ impl SplitReader for ElasticsearchSource {
         let p: SearchSplitPayload = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("corrupt search SplitDesc: {e}")))?;
         let pit_guard = self.active_pit.clone();
+        let scroll_guard = (p.pit_id.is_none() && p.tiebreaker_pk.is_none())
+            .then(|| ScrollGuard::new(self.client.clone()));
         Ok(Box::new(SearchSplitIter {
             client: self.client.clone(), index: self.index.clone(), schema: Arc::clone(&spec.schema),
             watermark_field: self.watermark_field.clone(), tiebreaker_pk: p.tiebreaker_pk,
-            pit_keep_alive: self.pit_keep_alive.clone(), pit_id: p.pit_id, pit_guard,
+            pit_keep_alive: self.pit_keep_alive.clone(), pit_id: p.pit_id, pit_guard, scroll_guard,
             slice_id: p.slice_id, max_slices: p.max_slices, page_size: self.page_size, search_after: p.search_after,
             since_watermark: p.since_watermark, since_id: p.since_id,
             until_watermark: p.until_watermark, until_id: p.until_id,

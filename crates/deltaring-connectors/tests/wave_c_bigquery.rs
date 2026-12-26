@@ -1811,3 +1811,52 @@ fn p1_bigquery_overwrite_table_with_keyed_mutations_truncates_idempotently_befor
     assert!(qs[1].1.starts_with("MERGE INTO `proj-test`.`analytics`.`orders`"), "expected MERGE second: {:?}", qs[1]);
     assert_ne!(qs[0].0, qs[1].0, "TRUNCATE and MERGE must use distinct deterministic jobIds");
 }
+
+#[test]
+fn r3_bigquery_http_400_protocol_clock_skew_fallback_and_lineage() {
+    let srv = MockHttpServer::start(|req| {
+        if req.method == "GET" && req.path.ends_with("/tables/clock_t") {
+            return MockResp::json(200, &json!({
+                "numRows": "2",
+                "schema": { "fields": [{ "name": "id", "type": "INT64" }, { "name": "wm", "type": "INT64" }] }
+            }));
+        }
+        if req.method == "POST" && req.path.ends_with("/jobs") {
+            let v: Value = serde_json::from_slice(&req.body).unwrap();
+            let sql = v.pointer("/configuration/query/query").unwrap().as_str().unwrap();
+            if sql.contains("FOR SYSTEM_TIME AS OF") {
+                return MockResp::json(400, &json!({
+                    "error": { "code": 400, "message": "Invalid snapshot time: future timestamp" }
+                }));
+            }
+            if sql.contains("INVALID_COL") {
+                return MockResp::json(400, &json!({ "error": { "code": 400, "message": "Unrecognized name: INVALID_COL" } }));
+            }
+            let jid = v.pointer("/jobReference/jobId").unwrap().as_str().unwrap();
+            return MockResp::json(200, &json!({ "jobReference": { "jobId": jid }, "status": { "state": "DONE" } }));
+        }
+        if req.method == "GET" && req.path.contains("/queries/") {
+            if req.path.contains("tie_") {
+                return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{ "f": [{ "v": "1" }, { "v": "7" }] }] }));
+            }
+            return MockResp::json(200, &json!({ "jobComplete": true, "rows": [{ "f": [{ "v": "55" }] }] }));
+        }
+        MockResp::json(404, &json!({}))
+    });
+
+    let mut cfg = make_bq_source_cfg(&srv.base_url, "clock_t");
+    cfg.watermark_column = Some("wm".into());
+    let mut src = BigQuerySource::from_config(&cfg, 1).unwrap();
+    let tid = TableId::with_catalog("proj-test", "analytics", "clock_t");
+    let spec = src.table_spec(&tid).unwrap();
+    assert_eq!(spec.properties.get("deltaring.incremental_lineage").map(String::as_str), Some("watermark"));
+
+    let err = src.client().run_query_job("j_bad_col", "SELECT INVALID_COL", &[]).unwrap_err();
+    assert!(matches!(err, deltaring_connector::ConnectorError::Protocol(_)));
+
+    src.configure_incremental_from(&tid, None).unwrap();
+    let hw = src.incremental_high_water(&tid).unwrap().expect("clock-skew fallback hw");
+    let cur: deltaring_connectors::bigquery::BqWatermarkCursor = serde_json::from_slice(hw.raw_bytes()).unwrap();
+    assert_eq!(cur.value, "55");
+    assert!(cur.snapshot_ts_ms.is_none());
+}

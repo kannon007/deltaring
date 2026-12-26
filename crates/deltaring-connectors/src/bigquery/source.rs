@@ -58,7 +58,6 @@ pub struct BigQuerySource {
     cached_schema: Option<SchemaRef>,
     incremental_since: Option<BqWatermarkCursor>,
     incremental_until: Option<BqWatermarkCursor>,
-    incremental_upper_excl: Option<BqWatermarkCursor>,
     active_snapshot_ts_ms: Option<i64>,
     incremental_empty: bool,
     query_seq: u64,
@@ -74,7 +73,7 @@ impl BigQuerySource {
             watermark_column: cfg.watermark_column.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
             pk_columns: cfg.pk_columns.clone(), page_rows: cfg.page_rows.max(1), split_rows: cfg.split_rows.max(1),
             pipeline_id, cached_meta: None, cached_schema: None, incremental_since: None,
-            incremental_until: None, incremental_upper_excl: None, active_snapshot_ts_ms: None,
+            incremental_until: None, active_snapshot_ts_ms: None,
             incremental_empty: false, query_seq: 0,
         })
     }
@@ -90,7 +89,7 @@ impl BigQuerySource {
             client, table_id: target.clone(), dataset: cfg.dataset.trim().to_string(), bq_table,
             watermark_column: None, pk_columns: pk_columns.to_vec(), page_rows: 10_000, split_rows: 100_000,
             pipeline_id, cached_meta: None, cached_schema: None, incremental_since: None,
-            incremental_until: None, incremental_upper_excl: None, active_snapshot_ts_ms: None,
+            incremental_until: None, active_snapshot_ts_ms: None,
             incremental_empty: false, query_seq: 0,
         })
     }
@@ -156,7 +155,11 @@ impl SourceMetadata for BigQuerySource {
         let meta = self.fetch_table_meta(true)?;
         let schema = self.cached_schema.clone().unwrap_or_else(|| bq_schema_to_arrow_schema(&meta.fields));
         let pks = if !self.pk_columns.is_empty() { self.pk_columns.clone() } else { meta.pk_columns };
-        Ok(TableSpec::new(table.clone(), schema, pks))
+        let mut spec = TableSpec::new(table.clone(), schema, pks);
+        if self.watermark_column.is_some() {
+            spec.properties.insert("deltaring.incremental_lineage".into(), "watermark".into());
+        }
+        Ok(spec)
     }
 }
 
@@ -168,7 +171,6 @@ impl SplitEnumerator for BigQuerySource {
             ));
         }
         self.incremental_until = None;
-        self.incremental_upper_excl = None;
         self.active_snapshot_ts_ms = None;
         self.incremental_empty = false;
         self.incremental_since = since.map(|c| {
@@ -185,12 +187,11 @@ impl SplitEnumerator for BigQuerySource {
         let bq_type = self.watermark_bq_type(&wm)?;
         let pks = self.effective_pk_columns()?;
         let fq = self.fq_table();
-        let (snap, until, upper_excl, empty) = run_bq_high_water(
+        let (snap, until, empty) = run_bq_high_water(
             &self.client, self.pipeline_id, &fq, &wm, &bq_type, &pks, self.incremental_since.as_ref(),
         )?;
         self.active_snapshot_ts_ms = snap;
         self.incremental_until = until;
-        self.incremental_upper_excl = upper_excl;
         self.incremental_empty = empty;
         if empty {
             encode_wm_cursor(self.incremental_since.as_ref())
@@ -215,7 +216,6 @@ impl SplitEnumerator for BigQuerySource {
             let (sql, params) = build_bq_incremental_select(
                 &spec.schema, &self.fq_table(), self.active_snapshot_ts_ms, &wm, &pks,
                 self.incremental_since.as_ref(), self.incremental_until.as_ref(),
-                self.incremental_upper_excl.as_ref(),
             );
             let jid = self.next_query_job_id("inc");
             let out = self.client.run_query_job(&jid, &sql, &params)?;

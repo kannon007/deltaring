@@ -117,22 +117,18 @@ pub(super) fn send_bulk_chunk_with_retry(
         let resp = client.request(HttpMethod::Post, bulk_path, Some("application/x-ndjson"), cur_bytes)?;
         if matches!(resp.status, 429 | 503) {
             if attempt == MAX_BULK_RETRIES {
-                return Err(ConnectorError::Transport(format!(
-                    "Elasticsearch _bulk HTTP {} persisted after {} retries: {}",
-                    resp.status,
-                    MAX_BULK_RETRIES,
-                    resp.body_lossy()
+                return Err(ConnectorError::Transport(client.format_http_error(
+                    &format!("search POST /_bulk (persisted after {MAX_BULK_RETRIES} retries)"),
+                    &resp,
                 )));
             }
             sleep_backoff(attempt);
             continue;
         }
         if !(200..300).contains(&resp.status) {
-            return Err(ConnectorError::Transport(format!(
-                "Elasticsearch _bulk failed with HTTP {}: {}",
-                resp.status,
-                resp.body_lossy()
-            )));
+            return Err(ConnectorError::Transport(
+                client.format_http_error("search POST /_bulk", &resp),
+            ));
         }
         let val: Value = serde_json::from_slice(&resp.body)
             .map_err(|e| ConnectorError::Protocol(format!("invalid _bulk response JSON: {e}")))?;
@@ -166,7 +162,8 @@ pub(super) fn send_bulk_chunk_with_retry(
             } else {
                 let reason = obj.get("error").map(Value::to_string).unwrap_or_else(|| "unknown error".into());
                 return Err(ConnectorError::Protocol(format!(
-                    "Elasticsearch _bulk {action} item failed (HTTP {status}): {reason}"
+                    "Elasticsearch _bulk {action} item failed (HTTP {status}): {}",
+                    client.sanitize_body(reason.as_bytes()),
                 )));
             }
         }

@@ -77,7 +77,6 @@ pub struct SnowflakeSource {
     canonical_targets: HashMap<TableId, (String, String)>,
     incremental_since: Option<SnowflakeWatermarkCursor>,
     incremental_until: Option<SnowflakeWatermarkCursor>,
-    incremental_upper_excl: Option<SnowflakeWatermarkCursor>,
     active_snapshot_ts_ms: Option<i64>,
     incremental_empty: bool,
     cached_part0: Option<(String, Vec<Vec<Option<String>>>)>,
@@ -93,7 +92,7 @@ impl SnowflakeSource {
             configured_table: clean(cfg.table.as_deref()), reconcile_override: None,
             pk_columns: cfg.pk_columns.clone(), watermark_column: clean(cfg.watermark_column.as_deref()),
             pipeline_id, cached_schema: None, canonical_targets: HashMap::new(),
-            incremental_since: None, incremental_until: None, incremental_upper_excl: None,
+            incremental_since: None, incremental_until: None,
             active_snapshot_ts_ms: None, incremental_empty: false, cached_part0: None,
         })
     }
@@ -110,7 +109,7 @@ impl SnowflakeSource {
             configured_table: Some(sf_table.clone()), reconcile_override: Some((target.clone(), sf_table)),
             pk_columns: pk_columns.to_vec(), watermark_column: None, pipeline_id,
             cached_schema: None, canonical_targets: HashMap::new(), incremental_since: None,
-            incremental_until: None, incremental_upper_excl: None, active_snapshot_ts_ms: None,
+            incremental_until: None, active_snapshot_ts_ms: None,
             incremental_empty: false, cached_part0: None,
         })
     }
@@ -210,26 +209,32 @@ impl SourceMetadata for SnowflakeSource {
     }
 
     fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
-        if let Some((ref cached_id, ref sc)) = self.cached_schema {
-            if cached_id == table { return Ok(TableSpec::new(table.clone(), Arc::clone(sc), self.pk_columns.clone())); }
-        }
-        let (db, sch, tbl) = self.resolve_target(table);
-        let (db_s, sch_s, tbl_s) = (db.to_string(), sch.to_string(), tbl.to_string());
-        let res = self.client.execute_sql(&build_inspect_columns_sql(&db_s, &sch_s, &tbl_s), None)?;
-        let rows = self.collect_all_partitions(res)?;
-        let sc = parse_info_schema_columns(&rows)
-            .ok_or_else(|| ConnectorError::InvalidInput(format!("Snowflake table '{db_s}.{sch_s}.{tbl_s}' not found")))?;
-        if let Some((canon_sch, canon_tbl)) = parse_info_schema_table_names(&rows) {
-            if let Some((ref expected_id, ref mut sf_tbl)) = self.reconcile_override {
-                if table == expected_id || table.name.eq_ignore_ascii_case(sf_tbl) {
-                    self.schema = canon_sch.clone();
-                    *sf_tbl = canon_tbl.clone();
+        let sc = if let Some(sc) = self.cached_schema.as_ref().filter(|(id, _)| id == table).map(|(_, s)| Arc::clone(s)) {
+            sc
+        } else {
+            let (db, sch, tbl) = self.resolve_target(table);
+            let (db_s, sch_s, tbl_s) = (db.to_string(), sch.to_string(), tbl.to_string());
+            let res = self.client.execute_sql(&build_inspect_columns_sql(&db_s, &sch_s, &tbl_s), None)?;
+            let rows = self.collect_all_partitions(res)?;
+            let sc = parse_info_schema_columns(&rows)
+                .ok_or_else(|| ConnectorError::InvalidInput(format!("Snowflake table '{db_s}.{sch_s}.{tbl_s}' not found")))?;
+            if let Some((canon_sch, canon_tbl)) = parse_info_schema_table_names(&rows) {
+                if let Some((ref expected_id, ref mut sf_tbl)) = self.reconcile_override {
+                    if table == expected_id || table.name.eq_ignore_ascii_case(sf_tbl) {
+                        self.schema = canon_sch.clone();
+                        *sf_tbl = canon_tbl.clone();
+                    }
                 }
+                self.canonical_targets.insert(table.clone(), (canon_sch, canon_tbl));
             }
-            self.canonical_targets.insert(table.clone(), (canon_sch, canon_tbl));
+            self.cached_schema = Some((table.clone(), Arc::clone(&sc)));
+            sc
+        };
+        let mut spec = TableSpec::new(table.clone(), sc, self.pk_columns.clone());
+        if self.watermark_column.is_some() {
+            spec.properties.insert("deltaring.incremental_lineage".into(), "watermark".into());
         }
-        self.cached_schema = Some((table.clone(), Arc::clone(&sc)));
-        Ok(TableSpec::new(table.clone(), sc, self.pk_columns.clone()))
+        Ok(spec)
     }
 }
 
@@ -242,7 +247,6 @@ impl SplitEnumerator for SnowflakeSource {
         }
         self.cached_part0 = None;
         self.incremental_until = None;
-        self.incremental_upper_excl = None;
         self.active_snapshot_ts_ms = None;
         self.incremental_empty = false;
         self.incremental_since = since.map(|cur| {
@@ -265,7 +269,7 @@ impl SplitEnumerator for SnowflakeSource {
         })?;
         let Some(val) = res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
             self.active_snapshot_ts_ms = snap; self.incremental_until = self.incremental_since.clone();
-            self.incremental_upper_excl = None; self.incremental_empty = true;
+            self.incremental_empty = true;
             return encode_opt_wm(self.incremental_since.as_ref());
         };
         let hi_lit = try_format_watermark_sql_literal(&val, &wm_dt)?;
@@ -276,12 +280,12 @@ impl SplitEnumerator for SnowflakeSource {
                 prev.value == val && prev.tie_count_at_wm.is_some() && prev.tie_count_at_wm == tie_count && prev.tie_pk_values == tie_pks
             }) {
                 self.active_snapshot_ts_ms = snap; self.incremental_until = self.incremental_since.clone();
-                self.incremental_upper_excl = None; self.incremental_empty = true;
+                self.incremental_empty = true;
                 return encode_opt_wm(self.incremental_since.as_ref());
             }
             let hw = SnowflakeWatermarkCursor { value: val, tie_count_at_wm: tie_count, tie_pk_values: tie_pks, snapshot_ts_ms: snap };
             self.active_snapshot_ts_ms = snap; self.incremental_until = Some(hw.clone());
-            self.incremental_upper_excl = None; self.incremental_empty = false;
+            self.incremental_empty = false;
             return encode_opt_wm(Some(&hw));
         }
         let comp_res = self.exec_with_snap_fallback(&fq, &mut snap, |t| match lo_lit.as_deref() {
@@ -290,12 +294,11 @@ impl SplitEnumerator for SnowflakeSource {
         })?;
         let Some(comp_val) = comp_res.data.first().and_then(|r| r.first()).and_then(|c| c.as_deref()).map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
             self.active_snapshot_ts_ms = snap; self.incremental_until = self.incremental_since.clone();
-            self.incremental_upper_excl = None; self.incremental_empty = true;
+            self.incremental_empty = true;
             return encode_opt_wm(self.incremental_since.as_ref());
         };
         let hw = SnowflakeWatermarkCursor { value: comp_val, tie_count_at_wm: None, tie_pk_values: None, snapshot_ts_ms: snap };
         self.active_snapshot_ts_ms = snap; self.incremental_until = Some(hw.clone());
-        self.incremental_upper_excl = Some(SnowflakeWatermarkCursor { value: val, tie_count_at_wm: None, tie_pk_values: None, snapshot_ts_ms: snap });
         self.incremental_empty = false;
         encode_opt_wm(Some(&hw))
     }
@@ -321,8 +324,7 @@ impl SplitEnumerator for SnowflakeSource {
             let ((wm_col, wm_dt), pks) = (self.resolve_wm_col(&spec.schema, wm), self.canonical_pk_cols(&spec.schema));
             let lo = self.incremental_since.as_ref().map(|x| try_format_watermark_sql_literal(&x.value, &wm_dt)).transpose()?;
             let hi = self.incremental_until.as_ref().map(|x| try_format_watermark_sql_literal(&x.value, &wm_dt)).transpose()?;
-            let ex = self.incremental_upper_excl.as_ref().map(|x| try_format_watermark_sql_literal(&x.value, &wm_dt)).transpose()?;
-            build_sf_incremental_select(&cols, &fq, self.active_snapshot_ts_ms, &wm_col, &quote_snowflake_ident(&wm_col), &pks, lo.as_deref(), hi.as_deref(), ex.as_deref())
+            build_sf_incremental_select(&cols, &fq, self.active_snapshot_ts_ms, &wm_col, &quote_snowflake_ident(&wm_col), &pks, lo.as_deref(), hi.as_deref())
         } else {
             format!("SELECT {cols} FROM {fq}")
         };

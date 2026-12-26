@@ -782,8 +782,8 @@ state:
     let scrubbed = redact_secrets(&sample_err, &secrets);
     assert!(!scrubbed.contains(&ora_tok) && !scrubbed.contains(&mg_tok));
 
-    // 6. P0 Preflight: MongoDB CDC `full_document_update_lookup = false` rejected in `JobSpec::validate()`
-    //    for SQL/non-MongoDB sinks AND for `raw_document -> mongodb`, while allowed for `controlled_flatten -> mongodb`!
+    // 6. P0 Preflight (R-P0-5): MongoDB CDC `full_document_update_lookup = false` rejected in `JobSpec::validate()`
+    //    for SQL/non-MongoDB sinks (both modes), while allowed for Mongo->Mongo (`raw_document` & `controlled_flatten`)!
     let bad_sql_yaml = r#"
 version: 1
 name: mongo_cdc_bad_sql
@@ -808,9 +808,17 @@ state:
         parse_job_yaml_expanded(bad_sql_yaml),
         Err(ConnectorError::PreflightRejected(_))
     ));
-    let bad_raw_yaml = r#"
+    let bad_raw_sql_yaml = bad_sql_yaml.replace(
+        "  full_document_update_lookup: false",
+        "  schema_mode: raw_document\n  full_document_update_lookup: false",
+    );
+    assert!(matches!(
+        parse_job_yaml_expanded(&bad_raw_sql_yaml),
+        Err(ConnectorError::PreflightRejected(_))
+    ));
+    let ok_raw_mongo_yaml = r#"
 version: 1
-name: mongo_cdc_bad_raw
+name: mongo_cdc_ok_raw
 read_mode: snapshot_then_cdc
 write_mode: upsert
 source:
@@ -826,13 +834,10 @@ sink:
   port: 27017
   database: app_dst
 state:
-  checkpoint_dir: /tmp/ckpt_bad_raw
+  checkpoint_dir: /tmp/ckpt_ok_raw
 "#;
-    assert!(matches!(
-        parse_job_yaml_expanded(bad_raw_yaml),
-        Err(ConnectorError::PreflightRejected(_))
-    ));
-    let ok_flatten_mongo_yaml = bad_raw_yaml.replace("schema_mode: raw_document", "schema_mode: controlled_flatten");
+    parse_job_yaml_expanded(ok_raw_mongo_yaml).unwrap().validate().unwrap();
+    let ok_flatten_mongo_yaml = ok_raw_mongo_yaml.replace("schema_mode: raw_document", "schema_mode: controlled_flatten");
     parse_job_yaml_expanded(&ok_flatten_mongo_yaml).unwrap().validate().unwrap();
 
     println!("REAL_ORACLE_MSSQL_ADBC_SIDECAR_E2E_PASS=OK (respawns={})", bridge.respawn_count());

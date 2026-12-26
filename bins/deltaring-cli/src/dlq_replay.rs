@@ -443,7 +443,7 @@ state:
 
     #[test]
     fn r12_p0_4_dlq_replay_rejects_join_route_ring_manifest_and_stateful_transform() {
-        use arrow_schema::{DataType, Field, Schema};
+        use arrow_schema::{DataType, Field, Schema, TimeUnit};
         use deltaring_connector::ConnectorError;
         use deltaring_state::ScopedTempDir;
         use std::sync::Arc;
@@ -475,7 +475,7 @@ state:
         let tid = TableId::new("public", "ticks");
         let schema = Arc::new(Schema::new(vec![
             Field::new("sym", DataType::Utf8View, false),
-            Field::new("ts", DataType::Int64, false),
+            Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
             Field::new("vol", DataType::Float64, false),
         ]));
         let tspec = TableSpec::new(tid.clone(), Arc::clone(&schema), vec!["sym".into()]);

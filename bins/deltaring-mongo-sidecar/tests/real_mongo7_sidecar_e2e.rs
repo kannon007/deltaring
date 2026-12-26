@@ -778,17 +778,22 @@ fn real_mongo7_sidecar_scram_splits_overflow_cdc_respawn_bulkwrite_doctor_and_re
         ),
         "JobSpec::validate() MUST block updateLookup=false -> Postgres in CDC mode"
     );
-    let mut bad_raw_spec = bad_doctor_spec.clone();
-    if let SourceConfig::Mongodb(ref mut m) = bad_raw_spec.source {
+    let mut raw_pg_spec = bad_doctor_spec.clone();
+    if let SourceConfig::Mongodb(ref mut m) = raw_pg_spec.source {
         m.schema_mode = MongoSchemaModeSpec::RawDocument;
     }
-    bad_raw_spec.sink = SinkConfig::Mongodb(mongo_sink_cfg(&mg, &sidecar_bin, Some("orders_raw")));
     assert!(
         matches!(
-            bad_raw_spec.validate(),
+            raw_pg_spec.validate(),
             Err(ConnectorError::PreflightRejected(_))
         ),
-        "JobSpec::validate() MUST block RawDocument + updateLookup=false -> MongoDB in CDC mode"
+        "JobSpec::validate() MUST block RawDocument + updateLookup=false -> non-MongoDB in CDC mode"
+    );
+    let mut ok_raw_mongo_spec = raw_pg_spec;
+    ok_raw_mongo_spec.sink = SinkConfig::Mongodb(mongo_sink_cfg(&mg, &sidecar_bin, Some("orders_raw")));
+    assert!(
+        ok_raw_mongo_spec.validate().is_ok(),
+        "R-P0-5: JobSpec::validate() MUST allow RawDocument + updateLookup=false -> MongoDB ($deltaring_partial)"
     );
     let bad_rep = run_doctor_checks(&bad_doctor_spec);
     assert!(

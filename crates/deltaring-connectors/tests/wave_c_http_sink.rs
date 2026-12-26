@@ -857,9 +857,20 @@ fn full_five_term_iron_ledger_conservation_append_and_cdc_ordered_stream() {
     // dlq_mask: 1=dirty for rows 0, 1; 0=clean for rows 2..9
     let dlq_mask = BooleanBuffer::from(vec![true, true, false, false, false, false, false, false, false]);
     let weights = ScalarBuffer::from(vec![1i32, 1, 0, 2, 1, 1, 1, -1, -1]);
+    let row_kinds = ScalarBuffer::from(vec![
+        RowKind::Insert as u8,
+        RowKind::Insert as u8,
+        RowKind::Insert as u8,
+        RowKind::UpdateAfter as u8,
+        RowKind::UpdateAfter as u8,
+        RowKind::UpdateAfter as u8,
+        RowKind::UpdateAfter as u8,
+        RowKind::Delete as u8,
+        RowKind::Delete as u8,
+    ]);
     let env = FrameEnvelope::new_data(9, 1, 0, 1, 12345, 1, 9);
     let db = DeltaBatch::try_new(env, rb, Some(dlq_mask), Some(weights)).unwrap();
-    let cb = ChangelogBatch::from_deltaring(db);
+    let cb = ChangelogBatch::from_deltaring(db).with_row_kinds(row_kinds);
 
     let mut ckpt = PersistedSyncCheckpoint { pipeline_id: 9, ..Default::default() };
     let mut store = MemorySyncCheckpointStore::default();

@@ -625,7 +625,8 @@ fn review_group_c_mongo_bijective_id_overflow_sql_to_mongo_sidecar_abort_and_adb
         other => panic!("expected ReplaceOne, got {other:?}"),
     }
 
-    // C-02 preflight guard: blocks `updateLookup = false` on SQL sinks & `RawDocument`, allows `ControlledFlatten` Mongo->Mongo!
+    // C-02 & R-P0-5 preflight guard: blocks `updateLookup = false` on non-MongoDB sinks (both modes),
+    // while allowing Mongo->Mongo field-merge updates (`$deltaring_partial` / `ControlledFlatten`)!
     let pg_like = SinkCapabilities {
         commit_guarantee: CommitGuarantee::TwoPhase, accepts_ordered_op_stream: false,
         supports_upsert: true, supports_delete_by_key: true, supports_exact_keyless_delete: false,
@@ -633,7 +634,8 @@ fn review_group_c_mongo_bijective_id_overflow_sql_to_mongo_sidecar_abort_and_adb
         supports_online_ddl: true, case_sensitive_identifiers: true,
     };
     assert!(validate_mongo_cdc_preflight(false, ReadMode::SnapshotThenCdc, &WriteMode::Upsert, pg_like).is_err());
-    assert!(validate_mongo_cdc_preflight_for_target(false, MongoSchemaMode::RawDocument, ReadMode::CdcOnly, &WriteMode::Upsert, mongo_sink_capabilities(), true).is_err());
+    assert!(validate_mongo_cdc_preflight_for_target(false, MongoSchemaMode::RawDocument, ReadMode::CdcOnly, &WriteMode::Upsert, pg_like, false).is_err());
+    assert!(validate_mongo_cdc_preflight_for_target(false, MongoSchemaMode::RawDocument, ReadMode::CdcOnly, &WriteMode::Upsert, mongo_sink_capabilities(), true).is_ok());
     assert!(validate_mongo_cdc_preflight_for_target(false, MongoSchemaMode::default(), ReadMode::CdcOnly, &WriteMode::Upsert, mongo_sink_capabilities(), true).is_ok());
 
     // C-03: Heterogeneous SQL table (`pk = ["order_id"]`) -> `MongoSidecarConnector` + poisoned failed `WriteOp` + tiny `PreparedToken`!

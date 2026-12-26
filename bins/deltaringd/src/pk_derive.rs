@@ -316,7 +316,7 @@ pub(crate) fn derive_table_stage_output_pk(
 #[cfg(test)]
 #[cfg(feature = "sql-compiler")]
 mod tests {
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
     use deltaring_connector::{parse_job_yaml_expanded, JobConnectorHost, TableId, TableSpec};
     use deltaring_state::ScopedTempDir;
 
@@ -466,7 +466,7 @@ mod tests {
             TableId::new("public", "ticks"),
             Arc::new(Schema::new(vec![
                 Field::new("sym", DataType::Utf8View, false),
-                Field::new("ts", DataType::Int64, false),
+                Field::new("ts", DataType::Timestamp(TimeUnit::Millisecond, None), false),
                 Field::new("vol", DataType::Float64, false),
             ])),
             vec!["sym".into()],

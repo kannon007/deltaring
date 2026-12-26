@@ -264,8 +264,8 @@ pub(crate) fn validate_m3_source(src: &SourceConfig, sink: &SinkConfig, is_strea
             if c.host.trim().is_empty() || c.port == 0 || c.database.trim().is_empty() || c.max_expanded_columns == 0 || c.connect_timeout_ms == 0 || c.io_timeout_ms == 0 {
                 return Err(ConnectorError::InvalidInput("source.mongodb requires host, port, database, max_expanded_columns > 0, and >0 timeouts".into()));
             }
-            if is_streaming && !c.full_document_update_lookup && (c.schema_mode == MongoSchemaModeSpec::RawDocument || !matches!(sink, SinkConfig::Mongodb(_))) {
-                return Err(ConnectorError::PreflightRejected("source.mongodb CDC requires full_document_update_lookup=true for RawDocument mode or non-MongoDB sinks".into()));
+            if is_streaming && !c.full_document_update_lookup && !matches!(sink, SinkConfig::Mongodb(_)) {
+                return Err(ConnectorError::PreflightRejected("source.mongodb CDC requires full_document_update_lookup=true for non-MongoDB sinks".into()));
             }
             validate_opt_tls_tcp(c.tls.as_ref(), "source.mongodb", false)?;
             c.sidecar_limits.validate("source.mongodb")
@@ -382,5 +382,53 @@ pub(crate) fn table_name_override_m3(cfg: &SinkConfig) -> Option<Option<&str>> {
         SinkConfig::Mongodb(c) => Some(c.collection_name.as_deref()),
         SinkConfig::Sidecar(c) => Some(c.table_name.as_deref()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::job::parse_job_yaml_expanded;
+    use crate::model::ConnectorError;
+
+    fn mongo_cdc_yaml(read_mode: &str, schema_mode: &str, update_lookup: bool, sink_yaml: &str) -> String {
+        format!(
+            "version: 1\n\
+             name: mongo_r_p0_5_test\n\
+             read_mode: {read_mode}\n\
+             write_mode: upsert\n\
+             source:\n  kind: mongodb\n  host: 127.0.0.1\n  port: 27017\n  database: app\n  schema_mode: {schema_mode}\n  full_document_update_lookup: {update_lookup}\n\
+             sink:\n{sink_yaml}\n\
+             state:\n  checkpoint_dir: /tmp/ckpt_mongo_r_p0_5\n"
+        )
+    }
+
+    #[test]
+    fn r_p0_5_job_spec_validate_allows_mongo_to_mongo_raw_without_lookup_and_blocks_non_mongo() {
+        let mongo_sink = "  kind: mongodb\n  host: 127.0.0.1\n  port: 27017\n  database: app_dst";
+        let pg_sink = "  kind: postgres\n  host: 127.0.0.1\n  port: 5432\n  user: u\n  database: db";
+
+        for (read_mode, schema_mode) in [
+            ("cdc_only", "raw_document"),
+            ("snapshot_then_cdc", "raw_document"),
+            ("cdc_only", "controlled_flatten"),
+        ] {
+            let yaml = mongo_cdc_yaml(read_mode, schema_mode, false, mongo_sink);
+            parse_job_yaml_expanded(&yaml)
+                .expect("Mongo->Mongo partial field-merge must pass JobSpec::validate()")
+                .validate()
+                .unwrap();
+        }
+
+        for schema_mode in ["raw_document", "controlled_flatten"] {
+            let yaml = mongo_cdc_yaml("cdc_only", schema_mode, false, pg_sink);
+            let err = parse_job_yaml_expanded(&yaml).unwrap_err();
+            assert!(
+                matches!(err, ConnectorError::PreflightRejected(ref m) if m.contains("full_document_update_lookup")),
+                "Mongo->non-Mongo {schema_mode} without updateLookup must fail preflight, got {err:?}"
+            );
+        }
+
+        let snap_yaml = mongo_cdc_yaml("full_snapshot", "raw_document", false, pg_sink);
+        parse_job_yaml_expanded(&snap_yaml).unwrap().validate().unwrap();
     }
 }

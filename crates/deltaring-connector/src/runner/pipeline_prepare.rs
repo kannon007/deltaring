@@ -225,11 +225,9 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     // Stage 5: C1 fingerprint staging & numeric column checksums.
     let mut replace_checksums = inputs.effective_mode == WriteMode::OverwriteTable;
     let has_overflow_col = sink_spec.schema.fields().iter().any(|f| {
-        if sink_caps.case_sensitive_identifiers {
-            f.name() == crate::schema_planner::OVERFLOW_JSON_COLUMN
-        } else {
-            f.name().eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN)
-        }
+        let n = f.name();
+        if sink_caps.case_sensitive_identifiers { n == crate::schema_planner::OVERFLOW_JSON_COLUMN || n == "_doc" }
+        else { n.eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN) || n.eq_ignore_ascii_case("_doc") }
     });
     let mut invalidate_fingerprint = has_omitted_partial
         || match &plan {

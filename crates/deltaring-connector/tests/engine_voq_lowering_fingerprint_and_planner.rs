@@ -24,13 +24,13 @@ use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
     cap_dynamic_document_columns, diff_table_schema_with_renames, lower_epoch_batches,
-    normalize_schema_identifiers, normalize_table_spec, preflight_validate_pipeline,
-    with_logical_type, CasePolicy, CdcEvent, ChangelogBatch, ColumnEvolution, CommitGuarantee,
-    DropColumnPolicy, FingerprintMode, LogicalType, LoweringPath, OpaqueCursor, RowKind,
-    SidecarFrameReader, SinkCapabilities, SourceCapabilities, SplitCursor, SplitDesc,
-    SplitEnumerator, TableControlEvent, TableId, TableSchemaPlan, TableSpec, TableVoqState,
-    VNodeFingerprintTracker, VoqConfig, VoqCoordinator, WriteMode, ORDERED_OP_COLUMN,
-    OVERFLOW_JSON_COLUMN, SIDECAR_MAGIC,
+    lower_epoch_batches_with_kinds, normalize_schema_identifiers, normalize_table_spec,
+    preflight_validate_pipeline, with_logical_type, CasePolicy, CdcEvent, ChangelogBatch,
+    ColumnEvolution, CommitGuarantee, DropColumnPolicy, FingerprintMode, LogicalType, LoweringPath,
+    OpaqueCursor, RowKind, SidecarFrameReader, SinkCapabilities, SourceCapabilities, SplitCursor,
+    SplitDesc, SplitEnumerator, TableControlEvent, TableId, TableSchemaPlan, TableSpec,
+    TableVoqState, VNodeFingerprintTracker, VoqConfig, VoqCoordinator, WriteMode,
+    ORDERED_OP_COLUMN, OVERFLOW_JSON_COLUMN, SIDECAR_MAGIC,
 };
 use deltaring_core::{FrameEnvelope, DeltaBatch};
 use deltaring_state::{FjallStateStore, MemStateStore, ScopedTempDir, StateStore};
@@ -339,8 +339,9 @@ fn lowering_handles_out_of_order_zset_updates_zero_weights_multi_weights_and_dup
 
     // 3. `w == 0` suppression & `|w| > 1` expansion in `OrderedOpStream` and `compact_keyless_multiset`!
     let multi = make_qbatch(&[1, 2, 3], &["ghost_zero", "triple", "neg_two"], Some(vec![0, 3, -2]));
-    let sr_out = lower_epoch_batches(
-        std::slice::from_ref(&multi),
+    let multi_kinds = [RowKind::Insert as u8, RowKind::Insert as u8, RowKind::Delete as u8];
+    let sr_out = lower_epoch_batches_with_kinds(
+        &[(&multi, Some(&multi_kinds))],
         &["id".into()],
         &WriteMode::Upsert,
         sample_sink_caps(true, false),

@@ -59,16 +59,45 @@ pub struct LoweredEpochOutput {
 }
 
 pub fn select_lowering_path(
-    write_mode: &WriteMode, pk_columns: &[String], sink_caps: SinkCapabilities, all_unit_positive: bool,
-) -> LoweringPath {
-    if matches!(write_mode, WriteMode::Append | WriteMode::OverwriteTable | WriteMode::OverwritePartition(_))
-        && all_unit_positive
-    {
-        return LoweringPath::ZeroComputeSplice;
+    write_mode: &WriteMode,
+    pk_columns: &[String],
+    sink_caps: SinkCapabilities,
+    all_unit_positive: bool,
+    is_causally_ordered: bool,
+) -> Result<LoweringPath, ConnectorError> {
+    match write_mode {
+        WriteMode::Append | WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) => {
+            if all_unit_positive {
+                return Ok(LoweringPath::ZeroComputeSplice);
+            }
+            if sink_caps.accepts_ordered_op_stream && is_causally_ordered {
+                return Ok(LoweringPath::OrderedOpStream);
+            }
+            if matches!(write_mode, WriteMode::Append)
+                && pk_columns.is_empty()
+                && sink_caps.supports_exact_keyless_delete
+            {
+                return Ok(LoweringPath::VNodeCompaction);
+            }
+            Err(ConnectorError::PreflightRejected(format!(
+                "write_mode {write_mode:?} received non-unit-positive Z-set rows, but sink cannot \
+                 safely apply them (accepts_ordered_op_stream={}, is_causally_ordered={}, \
+                 supports_exact_keyless_delete={})",
+                sink_caps.accepts_ordered_op_stream,
+                is_causally_ordered,
+                sink_caps.supports_exact_keyless_delete,
+            )))
+        }
+        WriteMode::Upsert => {
+            if sink_caps.accepts_ordered_op_stream && !pk_columns.is_empty() && is_causally_ordered {
+                return Ok(LoweringPath::OrderedOpStream);
+            }
+            if all_unit_positive && pk_columns.is_empty() {
+                return Ok(LoweringPath::ZeroComputeSplice);
+            }
+            Ok(LoweringPath::VNodeCompaction)
+        }
     }
-    if sink_caps.accepts_ordered_op_stream { return LoweringPath::OrderedOpStream; }
-    if all_unit_positive && pk_columns.is_empty() { return LoweringPath::ZeroComputeSplice; }
-    LoweringPath::VNodeCompaction
 }
 
 fn attach_op_column_expanded(
@@ -135,6 +164,7 @@ pub fn lower_epoch_batches_with_kinds(
     let mut clean_parts: Vec<CleanLoweringPart> = Vec::with_capacity(batches.len());
     let mut dlq_bypassed = 0u64;
     let mut all_unit_positive = true;
+    let mut is_causally_ordered = true;
 
     for &(qb, kinds_opt) in batches {
         let (valid, valid_weights, dlq) =
@@ -153,10 +183,18 @@ pub fn lower_epoch_batches_with_kinds(
                     vkinds.push(k);
                 }
             }
+            let mut batch_unit_pos = true;
             let ws = valid_weights.map(|sb| {
-                if sb.iter().any(|&w| w != 1) { all_unit_positive = false; }
+                if sb.iter().any(|&w| w != 1) {
+                    all_unit_positive = false;
+                    batch_unit_pos = false;
+                }
                 sb.to_vec()
             });
+            let has_explicit_kinds = kinds_opt.is_some_and(|ks| ks.len() >= qb.num_rows());
+            if !has_explicit_kinds && !batch_unit_pos {
+                is_causally_ordered = false;
+            }
             clean_parts.push((valid, ws, vkinds));
         }
     }
@@ -167,7 +205,13 @@ pub fn lower_epoch_batches_with_kinds(
         return Ok(out);
     }
 
-    let path = select_lowering_path(write_mode, pk_columns, sink_caps, all_unit_positive);
+    let path = select_lowering_path(
+        write_mode,
+        pk_columns,
+        sink_caps,
+        all_unit_positive,
+        is_causally_ordered,
+    )?;
     out.path = Some(path);
 
     match path {

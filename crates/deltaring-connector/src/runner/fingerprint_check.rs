@@ -101,7 +101,28 @@ pub(crate) enum KeyedFingerprintDispatch {
     OrderedOpStream,
 }
 
-/// Replays a canon-projected [`DeltaBatch`] in exact causal row order through a `KeyTracked`
+/// Returns `true` iff every non-empty batch either carries explicit per-row `row_kinds`
+/// (causal CDC ordering) or contains solely unit-positive (`+1`) valid rows.
+pub(crate) fn is_zset_causally_ordered(
+    proj_zsets: &[DeltaBatch],
+    row_kinds: &[Option<&[u8]>],
+) -> bool {
+    for (bi, qb) in proj_zsets.iter().enumerate() {
+        if qb.num_rows() <= qb.dlq_count() {
+            continue;
+        }
+        if row_kinds.get(bi).copied().flatten().is_some_and(|ks| ks.len() >= qb.num_rows()) {
+            continue;
+        }
+        let Some(ref ws) = qb.z_weights else { continue; };
+        if (0..qb.num_rows()).any(|r| qb.is_row_valid(r) && ws[r] != 1) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Replays a causally ordered canon-projected [`DeltaBatch`] through a `KeyTracked`
 /// [`VNodeFingerprintTracker`], slicing contiguous `w > 0` runs to `observe_keyed_upsert` and
 /// contiguous `w < 0` runs to `observe_keyed_delete` (skipping `w == 0`).
 pub(crate) fn observe_keyed_zset_ordered(

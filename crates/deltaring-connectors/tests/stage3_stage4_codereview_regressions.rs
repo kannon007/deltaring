@@ -15,13 +15,13 @@ use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use deltaring_connector::{
     align_batch_to_sink_spec, align_sink_table_schema, cap_dynamic_document_columns,
-    commit_changelog_epoch, diff_table_schema, lower_epoch_batches, plan_sink_table_schema,
-    reconcile_split_with_dblog_window,
-    recover_table_crash_window, run_table_snapshot_sync, scan_table_vnode_fingerprints,
-    with_logical_type, CdcEvent, ChangelogBatch, ColumnEvolution, CommitGuarantee, ConnectorError,
-    CursorFence, DropColumnPolicy, FingerprintMode, FsSyncCheckpointStore, IpcSidecarBridge,
-    LogicalType, MemorySyncCheckpointStore, MultiTableVoqDriver, MultiplexedCdcStream,
-    NamespaceFilter, OpaqueCursor, PreparedToken, RdbmsDialect, ReadMode, SidecarCdcWire,
+    commit_changelog_epoch, diff_table_schema, lower_epoch_batches, lower_epoch_batches_with_kinds,
+    plan_sink_table_schema, reconcile_split_with_dblog_window, recover_table_crash_window,
+    run_table_snapshot_sync, scan_table_vnode_fingerprints, with_logical_type, CappedPopOutcome,
+    CdcEvent, ChangelogBatch, ColumnEvolution, CommitGuarantee, ConnectorError, CursorFence,
+    DropColumnPolicy, FingerprintMode, FsSyncCheckpointStore, IpcSidecarBridge, LogicalType,
+    MemorySyncCheckpointStore, MultiTableVoqDriver, MultiplexedCdcStream, NamespaceFilter,
+    OpaqueCursor, PreparedToken, RdbmsDialect, ReadMode, RowKind, SidecarCdcWire,
     SidecarControlReq, SidecarControlResp, SidecarFrame, SidecarFrameReader, SidecarFrameWriter,
     SidecarSpawner, SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp,
     SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc, SplitEnumerator, SplitReader,
@@ -45,7 +45,7 @@ use deltaring_connectors::{
     StarRocks2PcCommitter, StarRocksTransport, SyncIcebergTransactionalSink,
     SyncIcebergV2Committer, SyncIcebergV2Source,
 };
-use deltaring_core::{FrameEnvelope, DeltaBatch};
+use deltaring_core::{frame_flags, DeltaBatch, FrameEnvelope};
 use deltaring_state::{FjallStateStore, MemStateStore, ScopedTempDir};
 
 fn mk_qb(rb: RecordBatch, weights: Option<Vec<i32>>, epoch: u64) -> DeltaBatch {
@@ -857,9 +857,11 @@ fn review_group_d_key_only_tombstone_not_null_olap_non_view_sink_decimal_dlq_par
         Field::new("note", DataType::Utf8View, true),
     ]));
 
-    // D-01: `[+1 (2, "a"), -1 (2, NULL)]` MUST lower to `DeleteByKey(2)` (never resurrect `(2, "a")`!),
-    // while unordered `[+1 (3, "new"), -1 (3, "old")]` MUST still lower commutatively to `Upsert(3, "new")`!
-    let qb_tomb = mk_qb(
+    // D-01 (E-P0-1): Untagged `[+1 (2, "a"), -1 (2, NULL)]` MUST preserve `(2, "a")` (never
+    // guess key-only delete from NULLs!), while explicit `frame_flags::KEY_ONLY_DELETES` /
+    // `RowKind::Delete` MUST lower to `DeleteByKey(2)`, and unordered `[+1 (3, "new"), -1 (3, "old")]`
+    // MUST still lower commutatively to `Upsert(3, "new")`!
+    let qb_untagged = mk_qb(
         RecordBatch::try_new(
             Arc::clone(&s_kv),
             vec![
@@ -876,12 +878,56 @@ fn review_group_d_key_only_tombstone_not_null_olap_non_view_sink_decimal_dlq_par
         supports_partial_column_update: false, supports_partition_overwrite: false,
         supports_online_ddl: true, case_sensitive_identifiers: true,
     };
-    let lowered = lower_epoch_batches(&[qb_tomb], &[String::from("id")], &WriteMode::Upsert, caps).unwrap();
+    let untagged_low = lower_epoch_batches(std::slice::from_ref(&qb_untagged), &[String::from("id")], &WriteMode::Upsert, caps).unwrap();
+    let untagged_ups = untagged_low.upsert_batch.unwrap();
+    assert_eq!(untagged_ups.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[2, 3]);
+    assert!(untagged_low.delete_key_batch.is_none(), "E-P0-1: untagged -1 (2, NULL) must NOT delete live (2, 'a')");
+
+    let mut qb_key_only = mk_qb(
+        RecordBatch::try_new(
+            Arc::clone(&s_kv),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 2])),
+                Arc::new(StringViewArray::from(vec![Some("a"), None])),
+            ],
+        ).unwrap(),
+        Some(vec![1, -1]),
+        1,
+    );
+    qb_key_only.envelope.flags |= frame_flags::KEY_ONLY_DELETES;
+    let qb_ooo = mk_qb(
+        RecordBatch::try_new(
+            Arc::clone(&s_kv),
+            vec![
+                Arc::new(Int64Array::from(vec![3, 3])),
+                Arc::new(StringViewArray::from(vec![Some("new"), Some("old")])),
+            ],
+        ).unwrap(),
+        Some(vec![1, -1]),
+        1,
+    );
+    let lowered = lower_epoch_batches(&[qb_key_only, qb_ooo.clone()], &[String::from("id")], &WriteMode::Upsert, caps).unwrap();
     let ups = lowered.upsert_batch.unwrap();
     let dels = lowered.delete_key_batch.unwrap();
     assert_eq!(ups.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[3]);
     assert_eq!(ups.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "new");
-    assert_eq!(dels.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[2], "D-01: key-only -1 tombstone must emit DeleteByKey(2)");
+    assert_eq!(dels.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[2], "D-01: explicit KEY_ONLY_DELETES tombstone must emit DeleteByKey(2)");
+
+    let qb_del_rk = mk_qb(
+        RecordBatch::try_new(
+            Arc::clone(&s_kv),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 2])),
+                Arc::new(StringViewArray::from(vec![Some("a"), None])),
+            ],
+        ).unwrap(),
+        Some(vec![1, -1]),
+        1,
+    );
+    let rk_del = [RowKind::Insert as u8, RowKind::Delete as u8];
+    let lowered_rk = lower_epoch_batches_with_kinds(&[(&qb_del_rk, Some(&rk_del)), (&qb_ooo, None)], &[String::from("id")], &WriteMode::Upsert, caps).unwrap();
+    assert_eq!(lowered_rk.delete_key_batch.unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[2]);
+    assert_eq!(lowered_rk.upsert_batch.unwrap().column(0).as_any().downcast_ref::<Int64Array>().unwrap().values().as_ref(), &[3]);
 
     // D-02: Key-only `-1` delete row on StarRocks `OlapTableSink` with `NOT NULL` non-PK columns (`DECIMAL`, `VARCHAR`)!
     let sr_state = Arc::new(Mutex::new(SimpleSrState::default()));
@@ -909,7 +955,8 @@ fn review_group_d_key_only_tombstone_not_null_olap_non_view_sink_decimal_dlq_par
         ).unwrap(),
         Some(vec![1, -1]),
         1,
-    ));
+    ))
+    .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8, RowKind::Delete as u8]));
     let mut mem_ckpt = MemorySyncCheckpointStore::default();
     let (mut ck, _, _) = recover_table_crash_window(&mut sr_sink, &mut mem_ckpt, 1, 1).unwrap();
     let prog = TableSyncProgress { phase: SyncPhase::LiveStreaming, split_cursor: None, inflight_splits: Vec::new(), high_fence: None, committed_cursor: None };
@@ -1128,10 +1175,13 @@ fn review_group_e_reaudit_p0_p1_regressions() {
     let tok4 = OpaqueCursor::opaque_token(b"tok_4".to_vec());
     voq.ingest_event(CdcEvent::Data { xid: None, table: t_act.clone(), cursor: tok1.clone(), batch: cb_stub.clone() }).unwrap();
     voq.ingest_event(CdcEvent::Data { xid: None, table: t_act.clone(), cursor: tok2.clone(), batch: cb_stub.clone() }).unwrap();
-    assert!(voq.pop_next_segment_capped(&t_act, Some(&tok3)).is_none(), "NEW-P0-01: must wait until fenced upper_cursor arrives");
+    assert!(
+        matches!(voq.pop_next_segment_capped(&t_act, Some(&tok3)).unwrap(), CappedPopOutcome::Empty),
+        "NEW-P0-01: must wait until fenced upper_cursor arrives"
+    );
     voq.ingest_event(CdcEvent::Data { xid: None, table: t_act.clone(), cursor: tok3.clone(), batch: cb_stub.clone() }).unwrap();
     voq.ingest_event(CdcEvent::Data { xid: None, table: t_act.clone(), cursor: tok4.clone(), batch: cb_stub }).unwrap();
-    let Some(TableVoqSegment::Data(popped)) = voq.pop_next_segment_capped(&t_act, Some(&tok3)) else {
+    let CappedPopOutcome::Segment(TableVoqSegment::Data(popped)) = voq.pop_next_segment_capped(&t_act, Some(&tok3)).unwrap() else {
         panic!("expected 3-batch fenced segment");
     };
     assert_eq!(popped.len(), 3, "NEW-P0-01: non-monotonic 3-batch fenced epoch must pop [tok1, tok2, tok3]");

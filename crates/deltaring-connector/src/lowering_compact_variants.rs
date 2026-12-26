@@ -7,7 +7,7 @@
 
 use std::hash::Hash;
 
-use arrow_array::{Array, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_row::{Row, RowConverter, SortField};
 use arrow_schema::Field;
 use hashbrown::HashMap;
@@ -31,15 +31,6 @@ enum Variants<'a> {
 }
 
 impl<'a> Variants<'a> {
-    #[inline]
-    fn is_absent_or_non_positive(&self, full_key: Row<'a>) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Single(v) => v.full_key != full_key || v.net_weight <= 0,
-            Self::Multi(m) => m.get(&full_key).is_none_or(|v| v.net_weight <= 0),
-        }
-    }
-
     #[inline]
     fn zero_positive_weights(&mut self) {
         match self {
@@ -115,7 +106,7 @@ pub(crate) fn compact_pk_with_variants<K, FNull, FKey>(
     weights: &[i32],
     kinds: &[Option<u8>],
     pk_indices: &[usize],
-    non_pk_indices: &[usize],
+    _non_pk_indices: &[usize],
     pk_schema_fields: Vec<Field>,
     pk_has_nulls: bool,
     is_pk_null: FNull,
@@ -155,12 +146,7 @@ where
             continue;
         }
         let full_key = full_rows.row(r);
-        let is_key_only_tombstone = w < 0
-            && (rk == Some(RowKind::Delete as u8)
-                || (rk.is_none()
-                    && !non_pk_indices.is_empty()
-                    && non_pk_indices.iter().all(|&i| combined.column(i).is_null(r))
-                    && b.variants.is_absent_or_non_positive(full_key)));
+        let is_key_only_tombstone = w < 0 && rk == Some(RowKind::Delete as u8);
         if is_key_only_tombstone {
             b.last_neg_idx = Some(r as u32);
             b.tombstone_delete_idx = Some(r as u32);

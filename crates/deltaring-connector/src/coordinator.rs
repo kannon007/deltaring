@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use deltaring_state::StateStore;
 
-use crate::coordinator_codec::StagedTxnItem;
+pub use crate::coordinator_fence::CappedPopOutcome;
 use crate::coordinator_spill::{
     drain_slot_spill_scratch_bounded, purge_scratch_operator, purge_slot_spill_scratch,
     PendingSpilledCommit,
 };
+use crate::coordinator_txn::StagedTxnItem;
 use crate::model::{ChangelogBatch, ConnectorError, OpaqueCursor, TableId, TableSpec};
 
 pub(crate) const TXN_SPILL_OPERATOR_ID: u16 = 0xFF01;
@@ -83,6 +84,7 @@ pub(crate) struct StagedTxnEntry {
     pub(crate) prior_safe: PriorSafeMark,
     pub(crate) active_subxid: Option<u64>,
     pub(crate) aborted_subxids: BTreeSet<u64>,
+    pub(crate) next_op_seq: u32,
     pub(crate) buf: StagedTxnBuffer,
 }
 
@@ -229,15 +231,18 @@ impl VoqCoordinator {
     pub(crate) fn cap_mark(acc: PriorSafeMark, bound: &PriorSafeMark) -> PriorSafeMark {
         let (a_seq, a_cur) = acc?;
         let (b_seq, b_cur) = bound.as_ref()?;
+        if a_cur == *b_cur { return Some((a_seq.min(*b_seq), a_cur)); }
+        if let Some(ord) = b_cur.compare_monotonic(&a_cur) {
+            return Some(match ord {
+                Ordering::Less => (*b_seq, b_cur.clone()),
+                Ordering::Equal => (a_seq.min(*b_seq), a_cur),
+                Ordering::Greater => (a_seq, a_cur),
+            });
+        }
         if a_seq != *b_seq && a_seq != 0 && *b_seq != 0 {
             return Some(if *b_seq < a_seq { (*b_seq, b_cur.clone()) } else { (a_seq, a_cur) });
         }
-        if a_cur == *b_cur { return Some((a_seq.min(*b_seq), a_cur)); }
-        match b_cur.compare_monotonic(&a_cur) {
-            Some(Ordering::Less) => Some((*b_seq, b_cur.clone())),
-            Some(_) => Some((a_seq, a_cur)),
-            None => None,
-        }
+        None
     }
 
     pub(crate) fn fold_opt_prior_mark(slot_opt: &mut Option<PriorSafeMark>, mark: PriorSafeMark) {
@@ -264,24 +269,7 @@ impl VoqCoordinator {
     }
 
     pub fn drain_ready_batches(&mut self, table: &TableId) -> Vec<(OpaqueCursor, ChangelogBatch)> {
-        let budget = self.config.max_txn_mem_bytes.max(1);
-        let Some(slot) = self.tables.get_mut(table) else { return Vec::new(); };
-        if slot.state != TableVoqState::ActiveInMemory { return Vec::new(); }
-        if slot.queue.is_empty() && slot.drained_spill_seq < slot.next_spill_seq {
-            let _ = drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, budget);
-        }
-        let (mut out, mut kept) = (Vec::new(), VecDeque::new());
-        for it in slot.queue.drain(..) {
-            match it.payload {
-                SlotPayload::Data(c, b) => {
-                    Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, it.prior_safe);
-                    out.push((c, b));
-                }
-                ctrl => kept.push_back(QueuedSlotItem { prior_safe: it.prior_safe, payload: ctrl }),
-            }
-        }
-        slot.queue = kept;
-        out
+        self.try_drain_ready_batches(table).expect("VOQ scratch spill decode failed")
     }
 
     pub fn drain_control_events(&mut self, table: &TableId) -> Vec<TableControlEvent> {
@@ -301,50 +289,10 @@ impl VoqCoordinator {
         out
     }
 
-    pub fn pop_next_segment(&mut self, table: &TableId) -> Option<TableVoqSegment> { self.pop_next_segment_capped(table, None) }
-
-    pub fn pop_next_segment_capped(&mut self, table: &TableId, max_cursor: Option<&OpaqueCursor>) -> Option<TableVoqSegment> {
-        let budget = self.config.max_txn_mem_bytes.max(1);
-        let slot = self.tables.get_mut(table)?;
-        if slot.state != TableVoqState::ActiveInMemory { return None; }
-        if slot.queue.is_empty() && slot.drained_spill_seq < slot.next_spill_seq {
-            let _ = drain_slot_spill_scratch_bounded(self.store.as_ref(), slot, budget);
-        }
-        let mut exact_cap_in_run = false;
-        if let (Some(cap), Some(QueuedSlotItem { payload: SlotPayload::Data(_, _), .. })) = (max_cursor, slot.queue.front()) {
-            exact_cap_in_run = slot.queue.iter()
-                .take_while(|it| matches!(it.payload, SlotPayload::Data(_, _)))
-                .any(|it| matches!(&it.payload, SlotPayload::Data(c, _) if c == cap));
-            let cap_ready = exact_cap_in_run || slot.queue.iter().any(|it| match &it.payload {
-                SlotPayload::Data(c, _) => matches!(c.compare_monotonic(cap), Some(Ordering::Greater | Ordering::Equal)),
-                SlotPayload::Control(_) => true,
-            });
-            if !cap_ready { return None; }
-        }
-        let first = slot.queue.pop_front()?;
-        Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, first.prior_safe);
-        match first.payload {
-            SlotPayload::Control(ev) => Some(TableVoqSegment::Control(ev)),
-            SlotPayload::Data(c0, b0) => {
-                let mut hit_cap = max_cursor.is_some_and(|cap| &c0 == cap);
-                let mut run = vec![(c0, b0)];
-                while !hit_cap {
-                    let take = match slot.queue.front() {
-                        Some(QueuedSlotItem { payload: SlotPayload::Data(c, _), .. }) => match max_cursor {
-                            None => true,
-                            Some(cap) => exact_cap_in_run || c == cap || matches!(c.compare_monotonic(cap), Some(Ordering::Less | Ordering::Equal)),
-                        },
-                        _ => false,
-                    };
-                    if !take { break; }
-                    if let Some(QueuedSlotItem { prior_safe, payload: SlotPayload::Data(c, b) }) = slot.queue.pop_front() {
-                        Self::fold_opt_prior_mark(&mut slot.inflight_prior_safe, prior_safe);
-                        if max_cursor.is_some_and(|cap| &c == cap) { hit_cap = true; }
-                        run.push((c, b));
-                    }
-                }
-                Some(TableVoqSegment::Data(run))
-            }
+    pub fn pop_next_segment(&mut self, table: &TableId) -> Option<TableVoqSegment> {
+        match self.pop_next_segment_capped(table, None).expect("VOQ scratch spill decode failed") {
+            CappedPopOutcome::Segment(seg) => Some(seg),
+            CappedPopOutcome::Empty | CappedPopOutcome::FencePassed => None,
         }
     }
 

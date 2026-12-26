@@ -64,16 +64,41 @@ fn send_or_stop(
     }
 }
 
+struct BgBackfillPanicGuard {
+    table: TableId,
+    tx: mpsc::SyncSender<BackfillMsg>,
+    stop: Arc<AtomicBool>,
+    sent_terminal: bool,
+}
+
+impl Drop for BgBackfillPanicGuard {
+    fn drop(&mut self) {
+        if !self.sent_terminal && !self.stop.load(Ordering::Acquire) {
+            let err = if thread::panicking() {
+                "background backfill worker thread panicked"
+            } else {
+                "background backfill worker exited unexpectedly"
+            };
+            let _ = send_or_stop(
+                &self.tx,
+                BackfillMsg::Failed { table: self.table.clone(), error: err.into() },
+                &self.stop,
+            );
+        }
+    }
+}
+
 /// Manages live background snapshot backfills for tables dynamically added via `SIGHUP`
 /// or recovered via `--online` `recover-table`.
 pub struct BackgroundBackfillManager {
     tasks: BTreeMap<TableId, ActiveBackfillTask>,
     limiter: Arc<TokenBucketLimiter>,
+    rr_cursor: usize,
 }
 
 impl BackgroundBackfillManager {
     pub fn new(limiter: Arc<TokenBucketLimiter>) -> Self {
-        Self { tasks: BTreeMap::new(), limiter }
+        Self { tasks: BTreeMap::new(), limiter, rr_cursor: 0 }
     }
 
     pub fn active_tables(&self) -> Vec<TableId> {
@@ -140,9 +165,16 @@ impl BackgroundBackfillManager {
         let limiter = Arc::clone(&self.limiter);
         let t_name = format!("deltaring-bg-bf-{}", table_id.name);
 
+        let guard_table = table_id.clone();
         let handle = thread::Builder::new()
             .name(t_name)
             .spawn(move || {
+                let mut guard = BgBackfillPanicGuard {
+                    table: guard_table,
+                    tx: tx.clone(),
+                    stop: Arc::clone(&stop_bg),
+                    sent_terminal: false,
+                };
                 let mut adaptive = AdaptiveChunkController::new(min_rows, max_rows, target_latency_ms);
                 let run_res = if workers.len() <= 1 {
                     run_inline_bg_splits(
@@ -179,6 +211,7 @@ impl BackgroundBackfillManager {
 
                 match run_res {
                     Ok((final_cur, false)) => {
+                        guard.sent_terminal = true;
                         let _ = send_or_stop(
                             &tx,
                             BackfillMsg::Finished {
@@ -188,8 +221,13 @@ impl BackgroundBackfillManager {
                             &stop_bg,
                         );
                     }
-                    Ok((_, true)) => {}
+                    Ok((_, true)) => {
+                        if stop_bg.load(Ordering::Acquire) {
+                            guard.sent_terminal = true;
+                        }
+                    }
                     Err(e) => {
+                        guard.sent_terminal = true;
                         let _ = send_or_stop(
                             &tx,
                             BackfillMsg::Failed {
@@ -212,13 +250,31 @@ impl BackgroundBackfillManager {
         Ok(())
     }
 
-    pub fn try_recv(&self) -> Option<BackfillMsg> {
-        for task in self.tasks.values() {
-            if let Some(ref rx) = task.rx {
-                if let Ok(msg) = rx.try_recv() {
-                    return Some(msg);
+    pub fn try_recv(&mut self) -> Option<BackfillMsg> {
+        let len = self.tasks.len();
+        if len == 0 {
+            self.rr_cursor = 0;
+            return None;
+        }
+        let start = self.rr_cursor % len;
+        let mut hit = None;
+        for (idx, (table, task)) in self.tasks.iter_mut().enumerate().skip(start) {
+            if let Some(res) = poll_task_rx(idx, table, task, len) {
+                hit = Some(res);
+                break;
+            }
+        }
+        if hit.is_none() {
+            for (idx, (table, task)) in self.tasks.iter_mut().enumerate().take(start) {
+                if let Some(res) = poll_task_rx(idx, table, task, len) {
+                    hit = Some(res);
+                    break;
                 }
             }
+        }
+        if let Some((next_cursor, msg)) = hit {
+            self.rr_cursor = next_cursor;
+            return Some(msg);
         }
         None
     }
@@ -293,4 +349,79 @@ fn run_inline_bg_splits(
         cur = Some(next_cur);
     }
     Ok((cur, true))
+}
+
+fn poll_task_rx(
+    idx: usize,
+    table: &TableId,
+    task: &mut ActiveBackfillTask,
+    len: usize,
+) -> Option<(usize, BackfillMsg)> {
+    let rx = task.rx.as_ref()?;
+    match rx.try_recv() {
+        Ok(msg) => {
+            if matches!(msg, BackfillMsg::Finished { .. } | BackfillMsg::Failed { .. }) {
+                task.rx = None;
+            }
+            Some(((idx + 1) % len, msg))
+        }
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => {
+            task.rx = None;
+            Some((
+                (idx + 1) % len,
+                BackfillMsg::Failed {
+                    table: table.clone(),
+                    error: "background backfill worker exited unexpectedly".into(),
+                },
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_worker_channel_emits_single_failed_msg_and_preserves_task_until_complete() {
+        let mut mgr = BackgroundBackfillManager::new(Arc::new(TokenBucketLimiter::new(None, None)));
+        let tid = TableId::new("public", "early_exit");
+        let (tx, rx) = mpsc::sync_channel(1);
+        drop(tx);
+        mgr.tasks.insert(
+            tid.clone(),
+            ActiveBackfillTask {
+                low_fence: OpaqueCursor::from_u64(1),
+                is_recovery: false,
+                used_exported_snapshot: false,
+                stop: Arc::new(AtomicBool::new(false)),
+                rx: Some(rx),
+                handle: None,
+            },
+        );
+        let msg = mgr.try_recv().expect("disconnected rx must synthesize Failed");
+        assert!(matches!(msg, BackfillMsg::Failed { ref table, .. } if table == &tid));
+        assert!(mgr.is_backfilling(&tid), "task must stay registered until complete_task");
+        assert!(mgr.try_recv().is_none(), "disconnected Failed must emit once");
+        mgr.complete_task(&tid);
+        assert!(!mgr.is_backfilling(&tid));
+    }
+
+    #[test]
+    fn panic_guard_emits_failed_on_unexpected_non_panic_early_exit() {
+        let tid = TableId::new("public", "unexpected_cancel");
+        let (tx, rx) = mpsc::sync_channel(2);
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = BgBackfillPanicGuard {
+                table: tid.clone(),
+                tx,
+                stop,
+                sent_terminal: false,
+            };
+        }
+        let msg = rx.try_recv().expect("guard Drop without sent_terminal or stop must send Failed");
+        assert!(matches!(msg, BackfillMsg::Failed { ref table, .. } if table == &tid));
+    }
 }

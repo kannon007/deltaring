@@ -6,9 +6,59 @@ use crate::coordinator::{
     PriorSafeMark, StagedTxnBuffer, StagedTxnEntry, TableVoqState, VoqCoordinator,
     TXN_SPILL_OPERATOR_ID,
 };
-use crate::coordinator_codec::{encode_staged_txn_item, txn_key, StagedTxnItem, StagedTxnOp};
+use crate::coordinator_codec::{decode_staged_txn_op, encode_staged_txn_op, txn_key, StagedTxnOp};
 use crate::coordinator_spill::{delete_spill_keys_range, PendingSpilledCommit};
 use crate::model::{ConnectorError, OpaqueCursor, TableId};
+
+pub(crate) struct StagedTxnItem {
+    pub(crate) subxid: Option<u64>,
+    pub(crate) op_seq: u32,
+    pub(crate) approx_bytes: usize,
+    pub(crate) op: StagedTxnOp,
+}
+
+pub(crate) fn encode_staged_txn_item(
+    subxid: Option<u64>,
+    op_seq: u32,
+    op: &StagedTxnOp,
+) -> Result<Vec<u8>, ConnectorError> {
+    let body = encode_staged_txn_op(op)?;
+    let mut out = Vec::with_capacity(13 + body.len());
+    match subxid {
+        Some(s) => {
+            out.push(1);
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+    out.extend_from_slice(&op_seq.to_le_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
+}
+
+pub(crate) fn decode_staged_txn_item(
+    raw: &[u8],
+) -> Result<(Option<u64>, u32, StagedTxnOp), ConnectorError> {
+    let Some((&flag, rest)) = raw.split_first() else {
+        return Err(ConnectorError::Protocol("empty spilled txn item".into()));
+    };
+    let (subxid, tail) = match flag {
+        0 => (None, rest),
+        1 => {
+            if rest.len() < 8 {
+                return Err(ConnectorError::Protocol("truncated spilled subxid".into()));
+            }
+            let s = u64::from_le_bytes(rest[..8].try_into().expect("8B"));
+            (Some(s), &rest[8..])
+        }
+        other => return Err(ConnectorError::Protocol(format!("invalid spilled subxid flag {other}"))),
+    };
+    if tail.len() < 4 {
+        return Err(ConnectorError::Protocol("truncated spilled op_seq".into()));
+    }
+    let op_seq = u32::from_le_bytes(tail[..4].try_into().expect("4B"));
+    Ok((subxid, op_seq, decode_staged_txn_op(&tail[4..])?))
+}
 
 impl VoqCoordinator {
     pub(crate) fn alloc_spill_id(&mut self) -> u64 {
@@ -22,6 +72,7 @@ impl VoqCoordinator {
             prior_safe: prior,
             active_subxid: None,
             aborted_subxids: BTreeSet::new(),
+            next_op_seq: 1,
             buf: StagedTxnBuffer::InMemory { approx_bytes: 0, items: Vec::new() },
         })
     }
@@ -55,7 +106,7 @@ impl VoqCoordinator {
             if item.subxid.is_some_and(|s| entry.aborted_subxids.contains(&s)) {
                 continue;
             }
-            let raw = encode_staged_txn_item(item.subxid, &item.op)?;
+            let raw = encode_staged_txn_item(item.subxid, item.op_seq, &item.op)?;
             self.store.scratch_put(TXN_SPILL_OPERATOR_ID, &txn_key(spill_id, seq), &raw)?;
             seq += 1;
         }
@@ -95,15 +146,17 @@ impl VoqCoordinator {
 
         let entry = self.staged_txns.get_mut(&xid).expect("staged txn entry");
         let subxid = entry.active_subxid;
+        let op_seq = entry.next_op_seq;
+        entry.next_op_seq = entry.next_op_seq.saturating_add(1);
         match &mut entry.buf {
             StagedTxnBuffer::InMemory { approx_bytes, items } => {
                 *approx_bytes = approx_bytes.saturating_add(op_approx_bytes);
                 self.total_staged_txn_bytes =
                     self.total_staged_txn_bytes.saturating_add(op_approx_bytes);
-                items.push(StagedTxnItem { subxid, approx_bytes: op_approx_bytes, op });
+                items.push(StagedTxnItem { subxid, op_seq, approx_bytes: op_approx_bytes, op });
             }
             StagedTxnBuffer::Spilled { spill_id, count } => {
-                let raw = encode_staged_txn_item(subxid, &op)?;
+                let raw = encode_staged_txn_item(subxid, op_seq, &op)?;
                 self.store.scratch_put(TXN_SPILL_OPERATOR_ID, &txn_key(*spill_id, *count), &raw)?;
                 *count += 1;
             }
@@ -154,13 +207,13 @@ impl VoqCoordinator {
         &mut self,
         commit_prior: PriorSafeMark,
         commit_cursor: OpaqueCursor,
-        ops: Vec<StagedTxnOp>,
+        ops: Vec<(u32, StagedTxnOp)>,
         is_autocommit: bool,
     ) -> Result<(), ConnectorError> {
         let spill_id = self.alloc_spill_id();
         let total_ops = ops.len() as u64;
-        for (idx, op) in ops.iter().enumerate() {
-            let raw = encode_staged_txn_item(None, op)?;
+        for (idx, (op_seq, op)) in ops.iter().enumerate() {
+            let raw = encode_staged_txn_item(None, *op_seq, op)?;
             self.store
                 .scratch_put(TXN_SPILL_OPERATOR_ID, &txn_key(spill_id, idx as u64), &raw)?;
         }

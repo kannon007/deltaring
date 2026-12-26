@@ -288,7 +288,8 @@ pub(crate) fn sink_capabilities_m2(cfg: &SinkConfig, _has_pk: bool) -> Option<Si
         SinkConfig::Files(_) => Some(base(CommitGuarantee::AtomicCas, false, false)),
         SinkConfig::Clickhouse(c) => {
             let ord = !matches!(c.engine, ClickHouseEngineSpec::MergeTree);
-            Some(base(CommitGuarantee::IdempotentReplay, ord, ord))
+            let keyed = matches!(c.engine, ClickHouseEngineSpec::ReplacingMergeTree);
+            Some(base(CommitGuarantee::IdempotentReplay, ord, keyed))
         }
         _ => None,
     }

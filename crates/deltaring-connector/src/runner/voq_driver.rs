@@ -271,17 +271,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                     .sink_table_id_for_source(tid)
                     .is_some_and(|s| self.ckpt.inflight_fence_for(s).is_some());
                 loop {
-                    if self.voq.has_spilled_backlog(tid) {
-                        self.voq.pump_table_spill_backlog(tid)?;
+                    let (seg_opt, fence_cleared, deq_us) = self.pop_next_segment_resolving_fence(tid)?;
+                    if fence_cleared {
+                        cleared_fence = true;
                     }
-                    let cap_cur = self
-                        .sink_table_id_for_source(tid)
-                        .filter(|sink_id| self.ckpt.inflight_fence_owner(sink_id).is_none_or(|o| o == tid))
-                        .and_then(|sink_id| self.ckpt.inflight_fence_for(sink_id))
-                        .and_then(|f| f.upper_cursor.clone());
-                    let t_deq = Instant::now();
-                    let seg_opt = self.voq.pop_next_segment_capped(tid, cap_cur.as_ref());
-                    let deq_us = t_deq.elapsed().as_micros() as u64;
                     let Some(seg) = seg_opt else { break };
                     self.stage_timings.record_voq_dequeue(Some(&tid.qualified_name()), deq_us);
                     let backup = seg.clone();

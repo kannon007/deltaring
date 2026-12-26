@@ -173,6 +173,7 @@ impl VoqCoordinator {
                         prior_safe: prior,
                         active_subxid: None,
                         aborted_subxids: BTreeSet::new(),
+                        next_op_seq: 1,
                         buf: StagedTxnBuffer::InMemory { approx_bytes: 0, items: Vec::new() },
                     },
                 );
@@ -201,7 +202,7 @@ impl VoqCoordinator {
             CdcEvent::Data { xid: None, table, cursor, batch } => {
                 if !self.pending_spilled_commits.is_empty() {
                     let ops = if self.is_table_eligible(&table) {
-                        vec![StagedTxnOp::Data { table, cursor: cursor.clone(), batch: Box::new(batch) }]
+                        vec![(0u32, StagedTxnOp::Data { table, cursor: cursor.clone(), batch: Box::new(batch) })]
                     } else {
                         Vec::new()
                     };
@@ -234,7 +235,7 @@ impl VoqCoordinator {
                     let ops = if keep.is_empty() {
                         Vec::new()
                     } else {
-                        vec![StagedTxnOp::Truncate { tables: keep }]
+                        vec![(0u32, StagedTxnOp::Truncate { tables: keep })]
                     };
                     self.enqueue_pending_commit_ops(prior, cursor, ops, true)?;
                 } else {
@@ -263,7 +264,7 @@ impl VoqCoordinator {
             CdcEvent::SchemaChanged { xid: None, table, new_spec, cursor } => {
                 if !self.pending_spilled_commits.is_empty() {
                     let ops = if self.is_table_eligible(&table) {
-                        vec![StagedTxnOp::SchemaChanged { table, new_spec }]
+                        vec![(0u32, StagedTxnOp::SchemaChanged { table, new_spec })]
                     } else {
                         Vec::new()
                     };
@@ -305,17 +306,16 @@ impl VoqCoordinator {
                         let eff_prior = Self::cap_mark(commit_prior, &prior_safe);
                         self.total_staged_txn_bytes =
                             self.total_staged_txn_bytes.saturating_sub(approx_bytes);
-                        let live_ops: Vec<StagedTxnOp> = items
+                        let live_ops: Vec<(u32, StagedTxnOp)> = items
                             .into_iter()
                             .filter(|it| !it.subxid.is_some_and(|s| aborted_subxids.contains(&s)))
-                            .map(|it| it.op)
+                            .map(|it| (it.op_seq, it.op))
                             .collect();
                         if !self.pending_spilled_commits.is_empty() {
                             self.enqueue_pending_commit_ops(eff_prior, commit_cur, live_ops, false)?;
                         } else {
-                            for (idx, op) in live_ops.into_iter().enumerate() {
-                                let sub = commit_cur
-                                    .with_sub_seq(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+                            for (op_seq, op) in live_ops {
+                                let sub = commit_cur.with_sub_seq(op_seq);
                                 self.dispatch_committed_op(op, eff_prior.clone(), sub)?;
                             }
                             self.advance_safe_mark(&commit_cur);
@@ -351,8 +351,17 @@ impl VoqCoordinator {
 }
 
 fn is_replayed_cursor(incoming: &OpaqueCursor, committed: Option<&OpaqueCursor>) -> bool {
-    committed.is_some_and(|c| {
-        incoming == c
-            || matches!(incoming.compare_monotonic(c), Some(Ordering::Less | Ordering::Equal))
-    })
+    let Some(c) = committed else { return false; };
+    if incoming.is_monotonic() && c.is_monotonic() {
+        if let Some(ord) = incoming.without_sub_seq().compare_monotonic(&c.without_sub_seq()) {
+            return match ord {
+                Ordering::Less => true,
+                Ordering::Equal => c.sub_seq() == 0 || incoming.sub_seq() <= c.sub_seq(),
+                Ordering::Greater => false,
+            };
+        }
+    }
+    incoming.raw_bytes() == c.raw_bytes()
+        && incoming.meta_bytes() == c.meta_bytes()
+        && (c.sub_seq() == 0 || incoming.sub_seq() <= c.sub_seq())
 }

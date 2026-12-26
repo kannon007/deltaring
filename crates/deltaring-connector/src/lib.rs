@@ -14,6 +14,7 @@
 pub mod bridges;
 pub mod coordinator;
 mod coordinator_codec;
+mod coordinator_fence;
 mod coordinator_ingest;
 mod coordinator_spill;
 mod coordinator_txn;
@@ -49,7 +50,9 @@ pub use bridges::{
     DEFAULT_SIDECAR_MAX_MEMORY_BYTES, DEFAULT_SIDECAR_MAX_RESPAWNS,
     DEFAULT_SIDECAR_MAX_STDERR_BYTES, DEFAULT_SIDECAR_RPC_TIMEOUT, SIDECAR_MAGIC,
 };
-pub use coordinator::{TableControlEvent, TableVoqSegment, TableVoqState, VoqConfig, VoqCoordinator};
+pub use coordinator::{
+    CappedPopOutcome, TableControlEvent, TableVoqSegment, TableVoqState, VoqConfig, VoqCoordinator,
+};
 pub use dblog::{
     ChunkPlanner, ChunkSpec, DbLogConfig, DbLogCursor, DbLogError, DbLogMetrics,
     DbLogWatermarkMachine, WalMutation, WatermarkBound, DEFAULT_MAX_STAGED_OPS_PER_TXN,

@@ -2,7 +2,7 @@
 
 use arrow_array::RecordBatch;
 
-use crate::coordinator::{TableControlEvent, TableVoqSegment, TableVoqState};
+use crate::coordinator::{CappedPopOutcome, TableControlEvent, TableVoqSegment, TableVoqState};
 use crate::model::{
     deterministic_txn_label, ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor,
     ReadMode, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
@@ -39,7 +39,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             if self.voq.has_spilled_backlog(source_table) {
                 self.voq.pump_table_spill_backlog(source_table)?;
             }
-            let Some(seg) = self.voq.pop_next_segment_capped(source_table, None) else {
+            let CappedPopOutcome::Segment(seg) =
+                self.voq.pop_next_segment_capped(source_table, None)?
+            else {
                 break;
             };
             let backup = seg.clone();
@@ -330,7 +332,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             if self.voq.has_spilled_backlog(source_table) {
                 self.voq.pump_table_spill_backlog(source_table)?;
             }
-            let Some(seg) = self.voq.pop_next_segment_capped(source_table, None) else {
+            let CappedPopOutcome::Segment(seg) =
+                self.voq.pop_next_segment_capped(source_table, None)?
+            else {
                 break;
             };
             let backup = seg.clone();

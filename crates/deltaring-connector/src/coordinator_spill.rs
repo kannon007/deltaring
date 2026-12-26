@@ -13,9 +13,11 @@ use crate::coordinator::{
     TableVoqState, VoqCoordinator, TXN_SPILL_OPERATOR_ID, VOQ_BACKLOG_OPERATOR_ID,
 };
 use crate::coordinator_codec::{
-    decode_spilled_voq_item, decode_spilled_voq_prior, decode_staged_txn_item,
-    encode_spilled_voq_item, txn_key, voq_key, SpilledVoqPayload, StagedTxnOp,
+    decode_spilled_voq_item, encode_spilled_voq_item, txn_key, voq_key, SpilledVoqPayload,
+    StagedTxnOp,
 };
+use crate::coordinator_fence::refresh_slot_spilled_prior;
+use crate::coordinator_txn::decode_staged_txn_item;
 use crate::model::{ChangelogBatch, ConnectorError, OpaqueCursor, TableId};
 
 pub(crate) const SCRATCH_PAGE_KEYS: usize = 256;
@@ -148,17 +150,7 @@ pub(crate) fn drain_slot_spill_scratch_bounded(
         let refs: Vec<&[u8]> = del_keys.iter().map(|k| k.as_slice()).collect();
         store.scratch_delete_batch(VOQ_BACKLOG_OPERATOR_ID, &refs)?;
     }
-    if slot.drained_spill_seq >= slot.next_spill_seq {
-        (slot.drained_spill_seq, slot.next_spill_seq, slot.spilled_bytes, slot.oldest_spilled_prior_safe) = (0, 0, 0, None);
-    } else if slot.next_spill_seq - slot.drained_spill_seq <= SCRATCH_PAGE_KEYS as u64 {
-        let mut folded: Option<PriorSafeMark> = None;
-        for seq in slot.drained_spill_seq..slot.next_spill_seq {
-            if let Some(raw) = store.scratch_get(VOQ_BACKLOG_OPERATOR_ID, &voq_key(slot.ord_id, seq))? {
-                VoqCoordinator::fold_opt_prior_mark(&mut folded, decode_spilled_voq_prior(&raw)?);
-            }
-        }
-        slot.oldest_spilled_prior_safe = folded;
-    }
+    refresh_slot_spilled_prior(store, slot)?;
     Ok(replayed)
 }
 
@@ -243,7 +235,7 @@ impl VoqCoordinator {
             let key = txn_key(spill_id, seq);
             if let Some(raw) = self.store.scratch_get(TXN_SPILL_OPERATOR_ID, &key)? {
                 let encoded_len = raw.len();
-                let (subxid, op) = decode_staged_txn_item(&raw)?;
+                let (subxid, op_seq, op) = decode_staged_txn_item(&raw)?;
                 let is_aborted_sub = subxid.is_some_and(|s| front.aborted_subxids.contains(&s));
                 if !is_aborted_sub {
                     let op_ram_bytes = match &op {
@@ -256,7 +248,7 @@ impl VoqCoordinator {
                     let op_cur = if is_autocommit {
                         commit_cursor
                     } else {
-                        commit_cursor.with_sub_seq(u32::try_from(seq + 1).unwrap_or(u32::MAX))
+                        commit_cursor.with_sub_seq(op_seq)
                     };
                     self.dispatch_committed_op(op, commit_prior, op_cur)?;
                     pumped_ops += 1;
@@ -360,13 +352,16 @@ impl VoqCoordinator {
     }
 
     pub fn begin_table_backfill(&mut self, table: &TableId, low_fence: OpaqueCursor) -> Result<(), ConnectorError> {
-        let seq = self.next_ingest_seq;
-        self.next_ingest_seq = self.next_ingest_seq.saturating_add(1);
+        let floor_seq = if low_fence.is_monotonic() { 0 } else {
+            let s = self.next_ingest_seq;
+            self.next_ingest_seq = self.next_ingest_seq.saturating_add(1);
+            s
+        };
         let slot = self.tables.get_mut(table).ok_or_else(|| ConnectorError::InvalidInput(format!("unregistered table '{table}'")))?;
         slot.queue.clear();
         slot.inflight_prior_safe = None;
         Self::purge_slot_spill(self.store.as_ref(), slot)?;
-        let floor = Some((seq, low_fence.without_sub_seq()));
+        let floor = Some((floor_seq, low_fence.without_sub_seq()));
         slot.committed_cursor = Some(low_fence.clone());
         slot.state = TableVoqState::Backfilling { low_fence, backfill_floor_prior: floor };
         if !self.has_ingested {

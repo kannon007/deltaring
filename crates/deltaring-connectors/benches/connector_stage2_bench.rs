@@ -17,10 +17,10 @@ use arrow_array::{Float64Array, Int64Array, RecordBatch, StringViewArray};
 use arrow_buffer::ScalarBuffer;
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
-    lower_epoch_batches, CdcEvent, ChangelogBatch, CommitGuarantee, FingerprintMode, LoweringPath,
-    OpaqueCursor, SinkCapabilities, SinkSchemaAdmin, SinkWriteOp, SourceMetadata, SplitEnumerator,
-    SplitReader, TableId, TableSchemaPlan, TransactionalTableSink, VNodeFingerprintTracker,
-    VoqConfig, VoqCoordinator, WriteMode,
+    lower_epoch_batches, lower_epoch_batches_with_kinds, CdcEvent, ChangelogBatch, CommitGuarantee,
+    FingerprintMode, LoweringPath, OpaqueCursor, RowKind, SinkCapabilities, SinkSchemaAdmin,
+    SinkWriteOp, SourceMetadata, SplitEnumerator, SplitReader, TableId, TableSchemaPlan,
+    TransactionalTableSink, VNodeFingerprintTracker, VoqConfig, VoqCoordinator, WriteMode,
 };
 use deltaring_connectors::{
     LocalFsBackend, SyncIcebergTransactionalSink, SyncIcebergV2Committer, SyncIcebergV2Source,
@@ -111,9 +111,22 @@ fn main() {
         (append_rows as f64 / 1_000_000.0) / dt_a.as_secs_f64()
     );
 
-    // 2. Path B: OrderedOpStream zero-HashMap `__op` (999,424 Z-set `+1/-1` rows)
+    // 2. Path B: OrderedOpStream zero-HashMap `__op` (999,424 causally ordered CDC `+1/-1` rows)
     let (_, zset_1m) = make_chunks(1_000_000, 16_384, true);
     let zset_rows: usize = zset_1m.iter().map(|b| b.payload.num_rows()).sum();
+    let zset_1m_kinds: Vec<Vec<u8>> = zset_1m
+        .iter()
+        .map(|b| {
+            (0..b.num_rows())
+                .map(|r| if b.z_weight(r) < 0 { RowKind::Delete as u8 } else { RowKind::Insert as u8 })
+                .collect()
+        })
+        .collect();
+    let zset_1m_pairs: Vec<(&DeltaBatch, Option<&[u8]>)> = zset_1m
+        .iter()
+        .zip(zset_1m_kinds.iter())
+        .map(|(b, ks)| (b, Some(ks.as_slice())))
+        .collect();
     let sr_caps = SinkCapabilities {
         commit_guarantee: CommitGuarantee::TwoPhase,
         accepts_ordered_op_stream: true,
@@ -122,7 +135,7 @@ fn main() {
         ..BASE_CAPS
     };
     let t1 = Instant::now();
-    let out_b = lower_epoch_batches(&zset_1m, &pk, &WriteMode::Upsert, sr_caps).unwrap();
+    let out_b = lower_epoch_batches_with_kinds(&zset_1m_pairs, &pk, &WriteMode::Upsert, sr_caps).unwrap();
     let dt_b = t1.elapsed();
     assert_eq!(out_b.path, Some(LoweringPath::OrderedOpStream));
     assert!(out_b.ledger.is_balanced());

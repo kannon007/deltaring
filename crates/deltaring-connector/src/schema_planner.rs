@@ -338,10 +338,11 @@ pub fn preflight_validate_pipeline(
             )));
         }
         if !sink_caps.supports_exact_keyless_delete {
+            let hint = if sink_caps.accepts_ordered_op_stream {
+                "switch to WriteMode::Append (ordered changelog) or define a primary key"
+            } else { "define a primary key or use a sink supporting ordered changelog / exact keyless deletes" };
             return Err(ConnectorError::PreflightRejected(format!(
-                "keyless table '{}' cannot safely execute UPDATE/DELETE on sink without exact duplicate deletion; \
-                 switch WriteMode::Append (audit log mode) or define a primary key",
-                spec.id
+                "keyless table '{}' cannot execute UPDATE/DELETE without exact duplicate deletion; {hint}", spec.id
             )));
         }
     }

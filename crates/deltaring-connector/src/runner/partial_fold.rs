@@ -183,7 +183,6 @@ pub(crate) fn fold_partial_mask_epoch(
         pk_sorts.push(SortField::new(carrier_schema.field(idx).data_type().clone()));
         pk_arrays.push(Arc::clone(combined.column(idx)));
     }
-    let non_pk_indices: Vec<usize> = (0..ncols).filter(|i| !pk_proj.contains(i)).collect();
     let full_sorts: Vec<SortField> =
         carrier_schema.fields().iter().map(|f| SortField::new(f.data_type().clone())).collect();
     let pk_rows = RowConverter::new(pk_sorts)?.convert_columns(&pk_arrays)?;
@@ -215,12 +214,7 @@ pub(crate) fn fold_partial_mask_epoch(
         for &bit in &row_masks[r] {
             vkey.push(u8::from(bit));
         }
-        let is_tombstone = w < 0
-            && (rk == Some(RowKind::Delete as u8)
-                || (rk.is_none()
-                    && !non_pk_indices.is_empty()
-                    && non_pk_indices.iter().all(|&i| combined.column(i).is_null(r))
-                    && b.variants.get(&vkey).is_none_or(|v| v.net_weight <= 0)));
+        let is_tombstone = w < 0 && rk == Some(RowKind::Delete as u8);
         if is_tombstone {
             b.mark_tombstone(r);
             continue;
@@ -245,7 +239,12 @@ pub(crate) fn fold_partial_mask_epoch(
     }
 
     let has_overflow_col = sink_spec.schema.fields().iter().any(|f| {
-        if case_sensitive { f.name() == OVERFLOW_JSON_COLUMN } else { f.name().eq_ignore_ascii_case(OVERFLOW_JSON_COLUMN) }
+        let n = f.name();
+        if case_sensitive {
+            n == OVERFLOW_JSON_COLUMN || n == "_doc"
+        } else {
+            n.eq_ignore_ascii_case(OVERFLOW_JSON_COLUMN) || n.eq_ignore_ascii_case("_doc")
+        }
     });
     let mut neg_idx: Vec<u32> = Vec::new();
     let mut mask_groups: BTreeMap<Vec<bool>, Vec<Vec<u32>>> = BTreeMap::new();

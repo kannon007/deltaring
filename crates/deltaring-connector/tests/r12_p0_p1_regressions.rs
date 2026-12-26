@@ -1274,10 +1274,10 @@ fn r12_p0_5_overwrite_partition_preflight_multisplit_empty_and_non_append_guard(
             None,
             None,
         )
-        .expect_err("non-unit-positive lowered ops under OverwritePartition MUST fail with InvalidInput");
+        .expect_err("non-unit-positive lowered ops under OverwritePartition MUST fail closed");
         assert!(
-            matches!(err, ConnectorError::InvalidInput(_)),
-            "ordered_sink={ordered_sink}: expected InvalidInput, got {err:?}"
+            matches!(err, ConnectorError::PreflightRejected(_) | ConnectorError::InvalidInput(_)),
+            "ordered_sink={ordered_sink}: expected PreflightRejected or InvalidInput, got {err:?}"
         );
     }
 }

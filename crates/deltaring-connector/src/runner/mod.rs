@@ -51,6 +51,7 @@ mod split_pool_ctrl;
 pub mod stage_timing;
 pub mod table_executor;
 mod voq_driver;
+mod voq_fence_ops;
 mod voq_group_commit;
 mod voq_join_route;
 mod voq_ops;

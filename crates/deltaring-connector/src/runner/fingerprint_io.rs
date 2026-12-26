@@ -20,14 +20,15 @@ pub use crate::fingerprint_canon::accumulate_batch_column_checksums;
 use crate::fingerprint_canon::{
     canonical_reconcile_spec, project_batch_to_canon_schema, project_delta_batch_to_canon_schema,
 };
-use crate::model::{ConnectorError, TableSpec};
+use crate::lowering::lower_epoch_batches_with_kinds;
+use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableSpec, WriteMode};
 pub use crate::runner::fingerprint_check::{
     decode_fingerprint_file, decode_key_delta, decode_key_delta_framed, encode_fingerprint_file,
     encode_key_delta, encode_key_delta_framed, LoadedFingerprintFile, FP_MAGIC, KD_MAGIC,
 };
 use crate::runner::fingerprint_check::{
-    observe_keyed_zset_ordered, stateless_epoch_requires_invalidation, KeyedFingerprintDispatch,
-    StageEpochOutcome,
+    is_zset_causally_ordered, observe_keyed_zset_ordered, stateless_epoch_requires_invalidation,
+    KeyedFingerprintDispatch, StageEpochOutcome,
 };
 pub use crate::runner::fingerprint_delta::{
     read_fingerprint_file_readonly, reconcile_staged_fingerprint_file,
@@ -242,8 +243,31 @@ impl TableFingerprintSession {
                 let has_valid_rows = proj_zsets.iter().any(|qb| qb.num_rows() > qb.dlq_count());
                 let exact = self.tracker.check_keyed_zsets_exact(&proj_zsets, has_valid_rows)?;
                 if !exact { invalidate_checksums = true; }
-                for qb in &proj_zsets {
-                    observe_keyed_zset_ordered(&mut self.tracker, qb)?;
+                if is_zset_causally_ordered(&proj_zsets, row_kinds) {
+                    for qb in &proj_zsets {
+                        observe_keyed_zset_ordered(&mut self.tracker, qb)?;
+                    }
+                } else {
+                    let pairs: Vec<(&DeltaBatch, Option<&[u8]>)> = proj_zsets
+                        .iter()
+                        .enumerate()
+                        .map(|(i, qb)| (qb, row_kinds.get(i).copied().flatten()))
+                        .collect();
+                    let caps = SinkCapabilities {
+                        commit_guarantee: CommitGuarantee::AtomicCas,
+                        accepts_ordered_op_stream: false,
+                        supports_upsert: true,
+                        supports_delete_by_key: true,
+                        supports_exact_keyless_delete: false,
+                        supports_partial_column_update: false,
+                        supports_partition_overwrite: false,
+                        supports_online_ddl: true,
+                        case_sensitive_identifiers: true,
+                    };
+                    let low = lower_epoch_batches_with_kinds(&pairs, &self.canon_spec.pk_columns, &WriteMode::Upsert, caps)?;
+                    if let Some(ref d) = low.delete_key_batch { self.tracker.observe_keyed_delete(d)?; }
+                    if let Some(ref u) = low.upsert_batch { self.tracker.observe_keyed_upsert(u)?; }
+                    for b in &low.append_batches { self.tracker.observe_keyed_upsert(b)?; }
                 }
             }
             _ => {

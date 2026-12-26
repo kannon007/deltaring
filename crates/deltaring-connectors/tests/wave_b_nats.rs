@@ -859,7 +859,7 @@ fn source_snapshot_incremental_pull_dlq_isolation_and_ack() {
     }
     src.configure_incremental_from(&spec.id, Some(&hw_prev)).unwrap();
     let hw_now = src.incremental_high_water(&spec.id).unwrap().expect("high water");
-    assert_eq!(hw_now.to_u64(), Some(7));
+    assert_eq!(NatsJetStreamCursor::from_opaque(&hw_now, "ORDERS").unwrap().last_stream_seq, 7);
     let (sp3, cur3) = src.next_split(&spec, None, 10).unwrap().expect("incremental split");
     assert!(src.next_split(&spec, Some(&cur3), 10).unwrap().is_none());
     let b3: Vec<DeltaBatch> = src.read_split(&spec, &sp3).unwrap().collect::<Result<_, _>>().unwrap();
@@ -882,7 +882,7 @@ fn cdc_stream_deferred_ack_408_idle_dlq_and_cursor_resume() {
 
     // Fence cursor reports live stream last_seq=3
     let fence = cdc.fence_cursor().unwrap();
-    assert_eq!(fence.cursor().to_u64(), Some(3));
+    assert_eq!(NatsJetStreamCursor::from_opaque(fence.cursor(), "EVENTS").unwrap().last_stream_seq, 3);
 
     // Drain Begin -> Data -> Commit for first batch (seq 1..=3)
     assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
@@ -901,7 +901,10 @@ fn cdc_stream_deferred_ack_408_idle_dlq_and_cursor_resume() {
         other => panic!("expected Data, got {other:?}"),
     }
     let parsed_cur = NatsJetStreamCursor::from_opaque(&commit_cursor, "EVENTS").unwrap();
-    assert_eq!(parsed_cur, NatsJetStreamCursor::new("EVENTS", 3).with_commit_xid(1));
+    assert_eq!(
+        parsed_cur,
+        NatsJetStreamCursor::new("EVENTS", 3).with_safe_resume_seq(3).with_commit_xid(1)
+    );
 
     // Strictly ZERO +ACKs before ack_cursor!
     assert_eq!(srv.state.lock().unwrap().acks_received.len(), 0);
@@ -932,7 +935,7 @@ fn cdc_stream_deferred_ack_408_idle_dlq_and_cursor_resume() {
             assert_eq!(batch.batch.num_rows(), 2);
             let ids = batch.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
             assert_eq!((ids.value(0), ids.value(1)), (104, 105));
-            assert_eq!(cursor.to_u64(), Some(5));
+            assert_eq!(NatsJetStreamCursor::from_opaque(&cursor, "EVENTS").unwrap().last_stream_seq, 5);
         }
         other => panic!("expected resumed Data, got {other:?}"),
     }
@@ -1093,7 +1096,10 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
         Some(CdcEvent::Commit { cursor, .. }) => cursor,
         other => panic!("expected Commit, got {other:?}"),
     };
-    assert_eq!(NatsJetStreamCursor::from_opaque(&cur1, "OOO").unwrap(), NatsJetStreamCursor::new("OOO", 54).with_commit_xid(1));
+    assert_eq!(
+        NatsJetStreamCursor::from_opaque(&cur1, "OOO").unwrap(),
+        NatsJetStreamCursor::new("OOO", 54).with_safe_resume_seq(50).with_commit_xid(1)
+    );
 
     // Pull Batch 2: [51, 52] (xid=2) while Batch 1 is still unacked
     assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
@@ -1110,7 +1116,13 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
         other => panic!("expected Commit, got {other:?}"),
     };
     assert_eq!(cur1.compare_monotonic(&cur2), Some(std::cmp::Ordering::Less), "xid=2 cursor must strictly follow xid=1");
-    assert_eq!(NatsJetStreamCursor::from_opaque(&cur2, "OOO").unwrap(), NatsJetStreamCursor::new("OOO", 54).with_commit_xid(2));
+    assert_eq!(
+        NatsJetStreamCursor::from_opaque(&cur2, "OOO").unwrap(),
+        NatsJetStreamCursor::new("OOO", 54)
+            .with_same_wm_sub_seq(1)
+            .with_safe_resume_seq(54)
+            .with_commit_xid(2)
+    );
 
     // Acking Batch 1 (xid=1) MUST ONLY +ACK 53&54 and hold committed_watermark at min({51,52})-1 = 50!
     cdc.ack_cursor(&cur1).unwrap();
@@ -1209,9 +1221,9 @@ fn cdc_filtered_subject_gaps_commit_xid_prevents_premature_ack_and_bounds_seen_c
     let cur1 = drain_batch(&mut cdc);
     let cur2 = drain_batch(&mut cdc);
     let cur3 = drain_batch(&mut cdc);
-    assert_eq!(cur1.to_u64(), Some(10));
-    assert_eq!(cur2.to_u64(), Some(20));
-    assert_eq!(cur3.to_u64(), Some(30));
+    assert_eq!(NatsJetStreamCursor::from_opaque(&cur1, "MULTI").unwrap().last_stream_seq, 10);
+    assert_eq!(NatsJetStreamCursor::from_opaque(&cur2, "MULTI").unwrap().last_stream_seq, 20);
+    assert_eq!(NatsJetStreamCursor::from_opaque(&cur3, "MULTI").unwrap().last_stream_seq, 30);
     assert_eq!(srv.state.lock().unwrap().acks_received.len(), 0);
 
     // Acking batch 1 MUST ONLY +ACK seq 10 (NEVER 20 or 30!), advance committed_watermark to 10,
@@ -1283,7 +1295,7 @@ fn cdc_fast_crash_restart_clamps_watermark_with_ack_floor_and_preserves_pending_
     assert_eq!(cdc2.acked_seq(), 2);
     let (ids56, cur56) = drain_ids_and_cur(&mut cdc2);
     assert_eq!(ids56, vec![5, 6]);
-    assert_eq!(cur56.to_u64(), Some(6));
+    assert_eq!(NatsJetStreamCursor::from_opaque(&cur56, "CRASH").unwrap().last_stream_seq, 6);
     cdc2.ack_cursor(&cur56).unwrap();
     assert_eq!(cdc2.acked_seq(), 2, "Run 2 MUST NOT jump committed_watermark to 6 while [3,4] are server-pending");
     assert_eq!(cdc2.seen_committed_len(), 2, "[5,6] retained in seen_committed until [3,4] finish");

@@ -4,43 +4,35 @@
 //! zigzag/varint/fixed/union records directly into Arrow `ColumnBuilder`s with 1-bit `dlq_mask`
 //! isolation, and encodes Arrow `ChangelogBatch`es straight to Avro binary.
 
-use std::{borrow::Cow, collections::HashMap, fmt::Write as _, sync::Arc};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use std::{borrow::Cow, fmt::Write as _, sync::Arc};
+use arrow_schema::{SchemaRef, TimeUnit};
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind};
-use serde_json::Value;
 use super::avro_encode::encode_arrow;
+pub(super) use super::avro_schema::{
+    parse_top_level_record, AvroType, MAX_AVRO_DECIMAL_FIXED_BYTES,
+};
 use super::columnar::{ColumnBuilder, RowBatchBuilder};
 use super::{extract_pk_key_bytes, scalar_parse as sp, EncodedMessage, StreamFormatCodec};
 const MAX_AVRO_DEPTH: usize = 32;
 const MAX_AVRO_ITEMS: usize = 1_000_000;
 const MAX_AVRO_JSON_BYTES: usize = 1024 * 1024;
 
-#[derive(Clone, Debug)]
-pub(super) enum AvroType {
-    Null, Boolean, Int, Long, Float, Double, Bytes, String, Fixed(usize), Enum(Vec<String>),
-    Date, Time(bool), Timestamp(TimeUnit), Uuid, Decimal { p: u8, s: i8, fixed: Option<usize> },
-    Array(Box<AvroType>), Map(Box<AvroType>), Record(Vec<(String, AvroType)>),
-    Nullable { null_idx: i32, val_idx: i32, inner: Box<AvroType> }, Union(Vec<AvroType>),
-}
 pub(super) enum AvroAtom<'a> {
     Null, Bool(bool), I32(i32), I64(i64), F32(f32), F64(f64), Str(&'a str), Bytes(Cow<'a, [u8]>),
     Date(i32), TimeUs(i64), Ts(i64, TimeUnit), Dec(i128, u8, i8),
 }
 /// Pure Safe-Rust schema-driven Avro binary wire decoder & encoder.
 #[derive(Clone, Debug)]
-pub struct AvroWireCodec { schema_json: String, record_name: String, fields: Vec<(String, AvroType)>, arrow_schema: SchemaRef }
+pub struct AvroWireCodec { schema_json: String, record_name: String, fields: Vec<(String, Arc<AvroType>)>, arrow_schema: SchemaRef }
 impl AvroWireCodec {
     pub fn from_schema_json(schema_json: &str) -> Result<Self, ConnectorError> {
-        if schema_json.trim().is_empty() { return Err(inv("avro schema JSON must be non-empty")); }
-        let val: Value = serde_json::from_str(schema_json).map_err(|e| inv(format!("invalid avro JSON: {e}")))?;
-        let obj = val.as_object().ok_or_else(|| inv("avro top-level schema must be a JSON object"))?;
-        if obj.get("type").and_then(Value::as_str) != Some("record") { return Err(inv("avro top-level schema must be type=record")); }
-        let ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
-        let name = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| inv("avro record missing 'name'"))?;
-        let record_name = if ns.is_empty() || name.contains('.') { name.to_string() } else { format!("{ns}.{name}") };
-        let fields = parse_record_fields(obj, ns, &mut HashMap::new())?;
-        let af: Vec<Field> = fields.iter().map(|(n, t)| { let (dt, nu) = avro_to_arrow(t); Field::new(n.clone(), dt, nu) }).collect();
-        Ok(Self { schema_json: schema_json.to_string(), record_name, fields, arrow_schema: Arc::new(Schema::new(af)) })
+        let parsed = parse_top_level_record(schema_json)?;
+        Ok(Self {
+            schema_json: schema_json.to_string(),
+            record_name: parsed.record_name,
+            fields: parsed.fields,
+            arrow_schema: parsed.arrow_schema,
+        })
     }
     pub fn schema_json(&self) -> &str { &self.schema_json }
     pub fn record_name(&self) -> &str { &self.record_name }
@@ -79,7 +71,7 @@ impl AvroWireCodec {
             for (fi, (fname, ty)) in self.fields.iter().enumerate() {
                 match col_map[fi] {
                     Some(ci) => encode_arrow(&mut buf, rb.column(ci).as_ref(), row, ty, fname)?,
-                    None => match ty {
+                    None => match ty.as_ref() {
                         AvroType::Nullable { null_idx, .. } => write_zz(&mut buf, i64::from(*null_idx)),
                         AvroType::Null => {}
                         _ => return Err(inv(format!("missing Arrow column '{fname}' for Avro encode"))),
@@ -99,76 +91,6 @@ impl StreamFormatCodec for AvroWireCodec {
 pub(super) fn inv(m: impl Into<String>) -> ConnectorError { ConnectorError::InvalidInput(m.into()) }
 pub(super) fn mm(n: &str) -> ConnectorError { inv(format!("Arrow type/value mismatch for Avro field '{n}'")) }
 
-fn parse_record_fields(obj: &serde_json::Map<String, Value>, ns: &str, named: &mut HashMap<String, AvroType>) -> Result<Vec<(String, AvroType)>, ConnectorError> {
-    obj.get("fields").and_then(Value::as_array).ok_or_else(|| inv("avro record missing 'fields'"))?.iter().map(|it| {
-        let fo = it.as_object().ok_or_else(|| inv("avro field must be object"))?;
-        let n = fo.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or_else(|| inv("avro field missing 'name'"))?;
-        Ok((n.to_string(), parse_avro_type(fo.get("type").ok_or_else(|| inv(format!("avro field '{n}' missing 'type'")))?, ns, named)?))
-    }).collect()
-}
-
-fn parse_avro_type(v: &Value, ns: &str, named: &mut HashMap<String, AvroType>) -> Result<AvroType, ConnectorError> {
-    match v {
-        Value::String(s) => match s.as_str() {
-            "null" => Ok(AvroType::Null), "boolean" => Ok(AvroType::Boolean), "int" => Ok(AvroType::Int), "long" => Ok(AvroType::Long),
-            "float" => Ok(AvroType::Float), "double" => Ok(AvroType::Double), "bytes" => Ok(AvroType::Bytes), "string" => Ok(AvroType::String),
-            o => named.get(o).or_else(|| (!ns.is_empty()).then(|| named.get(&format!("{ns}.{o}"))).flatten()).cloned().ok_or_else(|| inv(format!("unknown avro type '{o}'"))),
-        },
-        Value::Array(items) => {
-            if items.is_empty() { return Err(inv("empty avro union")); }
-            let mut br: Vec<AvroType> = items.iter().map(|it| parse_avro_type(it, ns, named)).collect::<Result<_, _>>()?;
-            if br.len() == 2 && matches!(br[0], AvroType::Null) != matches!(br[1], AvroType::Null) {
-                let (ni, vi, inner) = if matches!(br[0], AvroType::Null) { (0, 1, br.remove(1)) } else { (1, 0, br.remove(0)) };
-                return Ok(AvroType::Nullable { null_idx: ni, val_idx: vi, inner: Box::new(inner) });
-            }
-            Ok(AvroType::Union(br))
-        }
-        Value::Object(obj) => {
-            let tval = obj.get("type").ok_or_else(|| inv("avro type object missing 'type'"))?;
-            let Some(tn) = tval.as_str() else { return parse_avro_type(tval, ns, named); };
-            let (log, cns) = (obj.get("logicalType").and_then(Value::as_str), obj.get("namespace").and_then(Value::as_str).unwrap_or(ns));
-            let fsz = || obj.get("size").and_then(Value::as_u64).filter(|&s| s > 0).map(|s| s as usize).ok_or_else(|| inv("avro fixed missing positive 'size'"));
-            let dec = |fixed: Option<usize>| -> Result<AvroType, ConnectorError> {
-                let (p, s) = (obj.get("precision").and_then(Value::as_u64).ok_or_else(|| inv("avro decimal missing 'precision'"))?, obj.get("scale").and_then(Value::as_u64).unwrap_or(0));
-                if p == 0 || p > 38 || s > p { return Err(inv(format!("invalid avro decimal({p},{s})"))); }
-                Ok(AvroType::Decimal { p: p as u8, s: s as i8, fixed })
-            };
-            let ty = match (tn, log) {
-                ("int", Some("date")) => AvroType::Date, ("int", Some("time-millis")) => AvroType::Time(true), ("long", Some("time-micros")) => AvroType::Time(false),
-                ("string", Some("uuid")) => AvroType::Uuid, ("long", Some("timestamp-millis")) => AvroType::Timestamp(TimeUnit::Millisecond),
-                ("long", Some("timestamp-micros")) => AvroType::Timestamp(TimeUnit::Microsecond),
-                ("bytes", Some("decimal")) => dec(None)?, ("fixed", Some("decimal")) => dec(Some(fsz()?))?, ("fixed", _) => AvroType::Fixed(fsz()?),
-                ("enum", _) => {
-                    let syms: Vec<String> = obj.get("symbols").and_then(Value::as_array).ok_or_else(|| inv("avro enum missing 'symbols'"))?
-                        .iter().map(|s| s.as_str().map(str::to_string).ok_or_else(|| inv("avro enum symbol must be string"))).collect::<Result<_, _>>()?;
-                    if syms.is_empty() { return Err(inv("avro enum has empty symbols")); }
-                    AvroType::Enum(syms)
-                }
-                ("array", _) => AvroType::Array(Box::new(parse_avro_type(obj.get("items").ok_or_else(|| inv("avro array missing 'items'"))?, cns, named)?)),
-                ("map", _) => AvroType::Map(Box::new(parse_avro_type(obj.get("values").ok_or_else(|| inv("avro map missing 'values'"))?, cns, named)?)),
-                ("record", _) => AvroType::Record(parse_record_fields(obj, cns, named)?),
-                (prim, _) => parse_avro_type(&Value::String(prim.to_string()), cns, named)?,
-            };
-            if let Some(n) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                named.insert(n.to_string(), ty.clone());
-                if !cns.is_empty() && !n.contains('.') { named.insert(format!("{cns}.{n}"), ty.clone()); }
-            }
-            Ok(ty)
-        }
-        _ => Err(inv("invalid avro type definition")),
-    }
-}
-
-fn avro_to_arrow(ty: &AvroType) -> (DataType, bool) {
-    match ty {
-        AvroType::Nullable { inner, .. } => (avro_to_arrow(inner).0, true), AvroType::Null => (DataType::Utf8View, true),
-        AvroType::Boolean => (DataType::Boolean, false), AvroType::Int => (DataType::Int32, false), AvroType::Long => (DataType::Int64, false),
-        AvroType::Float => (DataType::Float32, false), AvroType::Double => (DataType::Float64, false), AvroType::Bytes | AvroType::Fixed(_) => (DataType::BinaryView, false),
-        AvroType::Date => (DataType::Date32, false), AvroType::Time(_) => (DataType::Time64(TimeUnit::Microsecond), false),
-        AvroType::Timestamp(u) => (DataType::Timestamp(*u, Some(Arc::from("UTC"))), false), AvroType::Decimal { p, s, .. } => (DataType::Decimal128(*p, *s), false),
-        _ => (DataType::Utf8View, matches!(ty, AvroType::Union(_))),
-    }
-}
 #[inline] fn read_zz_i64(buf: &[u8], pos: &mut usize) -> Option<i64> {
     let (mut u, mut sh) = (0u64, 0u32);
     for i in 0..10 {
@@ -263,7 +185,7 @@ fn decode_to_col(b: &[u8], p: &mut usize, ty: &AvroType, col: &mut ColumnBuilder
         },
         AvroType::Union(br) => {
             let Some(branch) = read_zz_i32(b, p).and_then(|i| usize::try_from(i).ok()).and_then(|u| br.get(u)) else { return false; };
-            if matches!(branch, AvroType::Null) { col.append_null(); return true; }
+            if matches!(branch.as_ref(), AvroType::Null) { col.append_null(); return true; }
             sc.clear();
             decode_to_json(b, p, branch, sc, 1, bg) && std::str::from_utf8(sc).ok().is_some_and(|s| col.append_str(s))
         }

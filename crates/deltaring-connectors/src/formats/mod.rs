@@ -10,7 +10,9 @@
 //! - `RawBytesCodec`: zero-parse raw payload passthrough (`payload: BinaryView, ts_ms: Int64`)
 
 pub mod arrow_ipc;
+pub mod arrow_ipc_guard;
 mod avro_encode;
+mod avro_schema;
 pub mod avro_wire;
 pub(crate) mod columnar;
 pub mod csv_codec;

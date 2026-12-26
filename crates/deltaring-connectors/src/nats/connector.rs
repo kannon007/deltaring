@@ -61,25 +61,33 @@ impl NatsJetStreamSource {
     ) -> Result<NatsJetStreamCdcStream, ConnectorError> {
         cfg.validate()?;
         let (codec, default_schema) = build_stream_codec(&cfg.format)?;
-        let (resume_seq, resume_sub_seq) = match resume_cursor {
+        let (resume_safe_seq, resume_emitted_seq, resume_sub_seq) = match resume_cursor {
             Some(c) if !c.raw_bytes().is_empty() || !c.meta_bytes().is_empty() => {
-                (NatsJetStreamCursor::from_opaque(c, &cfg.stream)?.last_stream_seq, c.sub_seq())
+                let parsed = NatsJetStreamCursor::from_opaque(c, &cfg.stream)?;
+                let sub = if parsed.same_wm_sub_seq > 0 {
+                    parsed.same_wm_sub_seq
+                } else if c.raw_bytes().len() == 8 {
+                    c.sub_seq()
+                } else {
+                    0
+                };
+                (parsed.effective_resume_seq(), parsed.last_stream_seq, sub)
             }
-            _ => (0, 0),
+            _ => (0, 0, 0),
         };
-        let start_seq = (resume_seq > 0).then(|| resume_seq.saturating_add(1));
+        let start_seq = (resume_safe_seq > 0).then(|| resume_safe_seq.saturating_add(1));
         let mut js = JetStreamClient::connect(&NatsConnectOptions::from_source(cfg))?;
         let cinfo = js.ensure_pull_consumer(&cfg.stream, &cfg.durable_consumer, &cfg.subject, cfg.ack_wait_ms, start_seq)?;
-        let mut init_wm = if resume_seq > 0 {
-            resume_seq
+        let mut init_wm = if resume_safe_seq > 0 {
+            resume_safe_seq
         } else {
             js.stream_info(&cfg.stream).ok().map_or(0, |si| si.first_seq.saturating_sub(1))
         };
         if cinfo.delivered_stream_seq > 0 {
             init_wm = init_wm.min(cinfo.ack_floor_stream_seq);
         }
-        let init_emitted_wm = resume_seq.max(init_wm);
-        let init_sub_seq = if resume_seq > 0 { resume_sub_seq } else { 0 };
+        let init_emitted_wm = resume_emitted_seq.max(init_wm);
+        let init_sub_seq = if resume_emitted_seq > 0 { resume_sub_seq } else { 0 };
         let default_tid = TableId::new(cfg.namespace.clone(), cfg.table.clone().unwrap_or_else(|| cfg.stream.clone()));
         let table_id = tables.first().map(|t| t.id.clone()).unwrap_or(default_tid);
         let table_schemas = tables.iter().map(|t| (t.id.clone(), Arc::clone(&t.schema))).collect();
@@ -203,7 +211,7 @@ pub struct NatsJetStreamCdcStream {
     default_schema: SchemaRef, table_schemas: BTreeMap<TableId, SchemaRef>,
     poll_timeout: Duration, emitted_watermark: u64, committed_watermark: u64, max_committed_seq: u64,
     same_wm_sub_seq: u32, seen_in_flight: BTreeSet<u64>, seen_committed: BTreeSet<u64>,
-    unacked: BTreeMap<u64, String>, pending_commit_seqs: VecDeque<(u64, u64, Vec<u64>)>,
+    unacked: BTreeMap<u64, String>, pending_commit_seqs: VecDeque<(u64, u64, u32, u64, Vec<u64>)>,
     pending_events: VecDeque<CdcEvent>, next_xid: u64, next_epoch: u64,
 }
 
@@ -211,6 +219,16 @@ impl NatsJetStreamCdcStream {
     pub fn emitted_seq(&self) -> u64 { self.emitted_watermark }
     pub fn acked_seq(&self) -> u64 { self.committed_watermark }
     pub fn seen_committed_len(&self) -> usize { self.seen_committed.len() }
+
+    fn compute_safe_resume_seq(&self) -> u64 {
+        let mut w = self.committed_watermark;
+        while self.seen_committed.contains(&(w.saturating_add(1)))
+            || self.seen_in_flight.contains(&(w.saturating_add(1)))
+        {
+            w = w.saturating_add(1);
+        }
+        w
+    }
 }
 
 impl MultiplexedCdcStream for NatsJetStreamCdcStream {
@@ -261,8 +279,6 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
         let xid = self.next_xid;
         let next_emitted_wm = self.emitted_watermark.max(batch_max_seq);
         let next_sub_seq = if next_emitted_wm > self.emitted_watermark { 0 } else { self.same_wm_sub_seq.saturating_add(1) };
-        let base_cursor = NatsJetStreamCursor::new(&self.cfg.stream, next_emitted_wm).with_commit_xid(xid).to_opaque()?;
-        let cursor = if next_sub_seq > 0 { base_cursor.with_sub_seq(next_sub_seq) } else { base_cursor };
 
         for m in &fresh {
             if m.stream_seq > 0 {
@@ -272,11 +288,18 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
                 }
             }
         }
+        let safe_resume_seq = self.compute_safe_resume_seq();
+        let cursor = NatsJetStreamCursor::new(&self.cfg.stream, next_emitted_wm)
+            .with_same_wm_sub_seq(next_sub_seq)
+            .with_safe_resume_seq(safe_resume_seq)
+            .with_commit_xid(xid)
+            .to_opaque()?;
+
         self.next_epoch = ep.saturating_add(1);
         self.emitted_watermark = next_emitted_wm;
         self.same_wm_sub_seq = next_sub_seq;
         self.next_xid = xid.saturating_add(1);
-        self.pending_commit_seqs.push_back((xid, batch_max_seq, batch_seqs));
+        self.pending_commit_seqs.push_back((xid, next_emitted_wm, next_sub_seq, batch_max_seq, batch_seqs));
         self.pending_events.push_back(CdcEvent::Data { xid: Some(xid), table: self.table_id.clone(), cursor: cursor.clone(), batch });
         self.pending_events.push_back(CdcEvent::Commit { xid, cursor: cursor.clone(), commit_ts_ms: max_ts });
         Ok(Some(CdcEvent::Begin { xid, cursor, commit_ts_ms: max_ts }))
@@ -285,30 +308,28 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
     fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
         let parsed = NatsJetStreamCursor::from_opaque(min_committed, &self.cfg.stream)?;
         let pop_count = if let Some(acked_xid) = parsed.commit_xid {
-            self.pending_commit_seqs.iter().take_while(|(xid, _, _)| *xid <= acked_xid).count()
+            self.pending_commit_seqs.iter().take_while(|(xid, ..)| *xid <= acked_xid).count()
         } else {
-            self.pending_commit_seqs.iter().take_while(|(_, max_s, _)| *max_s <= parsed.last_stream_seq).count()
+            self.pending_commit_seqs
+                .iter()
+                .take_while(|(_, em_wm, em_sub, max_s, _)| {
+                    *max_s <= parsed.last_stream_seq
+                        && (*em_wm, *em_sub) <= (parsed.last_stream_seq, parsed.same_wm_sub_seq)
+                })
+                .count()
         };
         let mut to_ack = Vec::new();
         let mut ack_seqs = BTreeSet::new();
-        for (_, _, seqs) in self.pending_commit_seqs.iter().take(pop_count) {
+        for (_, _, _, _, seqs) in self.pending_commit_seqs.iter().take(pop_count) {
             for &seq in seqs {
                 if ack_seqs.insert(seq) {
                     if let Some(reply) = self.unacked.get(&seq) { to_ack.push(reply.clone()); }
                 }
             }
         }
-        let legacy_extra: Vec<u64> = if parsed.commit_xid.is_none() {
-            self.unacked.range(..=parsed.last_stream_seq).map(|(&k, _)| k).filter(|k| !ack_seqs.contains(k)).collect()
-        } else {
-            Vec::new()
-        };
-        for &seq in &legacy_extra {
-            if let Some(reply) = self.unacked.get(&seq) { to_ack.push(reply.clone()); }
-        }
         if !to_ack.is_empty() { self.js.ack_batch(&to_ack)?; }
         for _ in 0..pop_count { let _ = self.pending_commit_seqs.pop_front(); }
-        for seq in ack_seqs.into_iter().chain(legacy_extra) {
+        for seq in ack_seqs {
             self.seen_in_flight.remove(&seq);
             self.unacked.remove(&seq);
             self.max_committed_seq = self.max_committed_seq.max(seq);
@@ -473,7 +494,7 @@ mod tests {
                             r#"{"config":{"name":"S","subjects":["s.>"]},"state":{"messages":4,"first_seq":1,"last_seq":4}}"#.to_string()
                         } else {
                             format!(
-                                "{{\"stream_name\":\"S\",\"name\":\"C\",\"config\":{{\"durable_name\":\"C\",\"ack_policy\":\"explicit\"}},\"delivered\":{{\"stream_seq\":{delivered_max}}},\"ack_floor\":{{\"stream_seq\":{ack_floor}}}}}"
+                                "{{\"stream_name\":\"S\",\"name\":\"C\",\"config\":{{\"durable_name\":\"C\",\"ack_policy\":\"explicit\",\"filter_subject\":\"s.v1\"}},\"delivered\":{{\"stream_seq\":{delivered_max}}},\"ack_floor\":{{\"stream_seq\":{ack_floor}}}}}"
                             )
                         };
                         let _ = s.write_all(format!("MSG {rep} {sid} {}\r\n{resp}\r\n", resp.len()).as_bytes());

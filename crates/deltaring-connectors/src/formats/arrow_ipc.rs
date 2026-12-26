@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, RecordBatchOptions, UInt8Array};
 use arrow_buffer::ScalarBuffer;
-use arrow_cast::cast;
+use arrow_cast::{can_cast_types, cast_with_options, CastOptions};
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
@@ -17,15 +17,18 @@ use arrow_select::filter::filter_record_batch;
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
 use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 
+use super::arrow_ipc_guard::{prevalidate_ipc_stream_multi_bounds, MAX_IPC_UNCOMPRESSED_BYTES};
 use super::{EncodedMessage, StreamFormatCodec};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArrowIpcCodec;
 
+type AlignedIpcBatch = (RecordBatch, Option<Vec<u8>>, Vec<(usize, DlqErrorCode)>);
+
 fn align_ipc_batch_to_schema(
     rb: &RecordBatch,
     target_schema: &SchemaRef,
-) -> Result<(RecordBatch, Option<Vec<u8>>), ConnectorError> {
+) -> Result<AlignedIpcBatch, ConnectorError> {
     let op_col = rb
         .schema()
         .index_of(ORDERED_OP_COLUMN)
@@ -38,8 +41,11 @@ fn align_ipc_batch_to_schema(
             "Arrow IPC target schema has no data columns".into(),
         ));
     }
+    let strict_opts = CastOptions { safe: false, ..Default::default() };
+    let safe_opts = CastOptions { safe: true, ..Default::default() };
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(target_schema.fields().len());
     let mut fields: Vec<Arc<Field>> = Vec::with_capacity(target_schema.fields().len());
+    let mut cast_dlq_rows: Vec<(usize, DlqErrorCode)> = Vec::new();
     for tf in target_schema.fields() {
         let idx = rb.schema().index_of(tf.name()).map_err(|_| {
             ConnectorError::Protocol(format!("Arrow IPC batch missing expected column '{}'", tf.name()))
@@ -48,7 +54,26 @@ fn align_ipc_batch_to_schema(
         let aligned = if col.data_type() == tf.data_type() {
             Arc::clone(col)
         } else {
-            cast(col.as_ref(), tf.data_type())?
+            match cast_with_options(col.as_ref(), tf.data_type(), &strict_opts) {
+                Ok(casted) => casted,
+                Err(strict_err) => {
+                    if !can_cast_types(col.data_type(), tf.data_type()) {
+                        return Err(ConnectorError::Arrow(strict_err));
+                    }
+                    let safe_casted = cast_with_options(col.as_ref(), tf.data_type(), &safe_opts)?;
+                    let mut any_row_failed = false;
+                    for r in 0..col.len() {
+                        if col.is_valid(r) && safe_casted.is_null(r) {
+                            any_row_failed = true;
+                            cast_dlq_rows.push((r, DlqErrorCode::CastOrNumericOverflow));
+                        }
+                    }
+                    if !any_row_failed {
+                        return Err(ConnectorError::Arrow(strict_err));
+                    }
+                    safe_casted
+                }
+            }
         };
         let nullable = tf.is_nullable() || aligned.null_count() > 0;
         fields.push(Arc::new(
@@ -58,7 +83,7 @@ fn align_ipc_batch_to_schema(
     }
     let out_schema = Arc::new(Schema::new_with_metadata(fields, target_schema.metadata().clone()));
     let opts = RecordBatchOptions::new().with_row_count(Some(rb.num_rows()));
-    Ok((RecordBatch::try_new_with_options(out_schema, cols, &opts)?, op_col))
+    Ok((RecordBatch::try_new_with_options(out_schema, cols, &opts)?, op_col, cast_dlq_rows))
 }
 
 fn make_single_null_row(schema: &SchemaRef) -> Result<RecordBatch, ConnectorError> {
@@ -96,7 +121,7 @@ impl StreamFormatCodec for ArrowIpcCodec {
         let mut batches: Vec<RecordBatch> = Vec::new();
         let mut weights: Vec<i32> = Vec::new();
         let mut kinds: Vec<u8> = Vec::new();
-        let mut dlq_rows: Vec<usize> = Vec::new();
+        let mut dlq_rows: Vec<(usize, DlqErrorCode)> = Vec::new();
         let mut total_rows = 0usize;
         let mut max_ts = 0i64;
         let mut effective_schema = Arc::clone(target_schema);
@@ -104,14 +129,18 @@ impl StreamFormatCodec for ArrowIpcCodec {
 
         for &(raw, ts_ms) in records {
             max_ts = max_ts.max(ts_ms);
-            let parsed = StreamReader::try_new(Cursor::new(raw), None).and_then(|reader| {
-                let stream_schema = reader.schema();
-                let mut local = Vec::new();
-                for item in reader {
-                    local.push(item?);
-                }
-                Ok((stream_schema, local))
-            });
+            let parsed = prevalidate_ipc_stream_multi_bounds(raw, MAX_IPC_UNCOMPRESSED_BYTES)
+                .map_err(|e| arrow_schema::ArrowError::InvalidArgumentError(e.to_string()))
+                .and_then(|()| {
+                    StreamReader::try_new(Cursor::new(raw), None).and_then(|reader| {
+                        let stream_schema = reader.schema();
+                        let mut local = Vec::new();
+                        for item in reader {
+                            local.push(item?);
+                        }
+                        Ok((stream_schema, local))
+                    })
+                });
             match parsed {
                 Ok((stream_schema, rbs)) => {
                     if effective_schema.fields().is_empty() {
@@ -131,7 +160,7 @@ impl StreamFormatCodec for ArrowIpcCodec {
                         ));
                         for _ in 0..deferred_corrupt {
                             batches.push(make_single_null_row(&effective_schema)?);
-                            dlq_rows.push(total_rows);
+                            dlq_rows.push((total_rows, DlqErrorCode::ParseError));
                             weights.push(1);
                             kinds.push(RowKind::Insert as u8);
                             total_rows += 1;
@@ -145,7 +174,7 @@ impl StreamFormatCodec for ArrowIpcCodec {
                     let mut aligned_local = Vec::with_capacity(rbs.len());
                     for rb in rbs {
                         match align_ipc_batch_to_schema(&rb, &effective_schema) {
-                            Ok(pair) => aligned_local.push(pair),
+                            Ok(triple) => aligned_local.push(triple),
                             Err(_) => {
                                 frame_ok = false;
                                 break;
@@ -153,8 +182,11 @@ impl StreamFormatCodec for ArrowIpcCodec {
                         }
                     }
                     if frame_ok {
-                        for (ab, ops_opt) in aligned_local {
+                        for (ab, ops_opt, local_dlq) in aligned_local {
                             let n = ab.num_rows();
+                            for (local_r, code) in local_dlq {
+                                dlq_rows.push((total_rows + local_r, code));
+                            }
                             if let Some(ops) = ops_opt {
                                 for op in ops {
                                     if op == 1 {
@@ -174,7 +206,7 @@ impl StreamFormatCodec for ArrowIpcCodec {
                         }
                     } else if !effective_schema.fields().is_empty() {
                         batches.push(make_single_null_row(&effective_schema)?);
-                        dlq_rows.push(total_rows);
+                        dlq_rows.push((total_rows, DlqErrorCode::ParseError));
                         weights.push(1);
                         kinds.push(RowKind::Insert as u8);
                         total_rows += 1;
@@ -185,7 +217,7 @@ impl StreamFormatCodec for ArrowIpcCodec {
                 Err(_) => {
                     if !effective_schema.fields().is_empty() {
                         batches.push(make_single_null_row(&effective_schema)?);
-                        dlq_rows.push(total_rows);
+                        dlq_rows.push((total_rows, DlqErrorCode::ParseError));
                         weights.push(1);
                         kinds.push(RowKind::Insert as u8);
                         total_rows += 1;
@@ -233,9 +265,10 @@ impl StreamFormatCodec for ArrowIpcCodec {
                 .collect::<Result<_, _>>()?;
             concat_batches(&out_schema, &rebound)?
         };
+        dlq_rows.sort_by_key(|&(r, _)| r);
         let mut dlq = LazyDlqBuilder::new(total_rows);
-        for r in dlq_rows {
-            dlq.mark_dirty(r, DlqErrorCode::ParseError);
+        for (r, code) in dlq_rows {
+            dlq.mark_dirty(r, code);
         }
         let (dlq_mask, dlq_entries) = dlq.finish();
         let has_neg = weights.iter().any(|&w| w != 1);

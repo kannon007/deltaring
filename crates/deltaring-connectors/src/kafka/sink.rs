@@ -32,88 +32,64 @@ use super::wire_txn::is_retriable_kafka_error;
 
 #[derive(Clone, Debug)]
 pub struct KafkaSinkRuntimeConfig {
-    pub cluster: KafkaClusterConfig,
-    pub topic: String,
-    pub compression: KafkaCompression,
-    pub commit_mode: KafkaSinkCommitMode,
-    pub transactional_id: Option<String>,
-    pub transaction_timeout_ms: u32,
-    pub key_columns: Vec<String>,
-    pub pipeline_id: u32,
+    pub cluster: KafkaClusterConfig, pub topic: String, pub compression: KafkaCompression,
+    pub commit_mode: KafkaSinkCommitMode, pub transactional_id: Option<String>,
+    pub transaction_timeout_ms: u32, pub key_columns: Vec<String>, pub pipeline_id: u32,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum TxnState { Idle, Active, Uncertain }
+
 pub struct KafkaTransactionalSink {
-    cfg: KafkaSinkRuntimeConfig,
-    table_id: TableId,
-    cluster: KafkaClusterClient,
-    codec: Arc<dyn StreamFormatCodec>,
-    schema: Option<TableSpec>,
-    partitions: Vec<i32>,
-    producer_id: i64,
-    producer_epoch: i16,
-    next_seq: HashMap<i32, i32>,
-    rr_part: usize,
-    active_epoch: Option<u64>,
-    staged_rows: u64,
-    txn_partitions: BTreeSet<i32>,
+    cfg: KafkaSinkRuntimeConfig, table_id: TableId, cluster: KafkaClusterClient,
+    codec: Arc<dyn StreamFormatCodec>, schema: Option<TableSpec>, partitions: Vec<i32>,
+    producer_id: i64, producer_epoch: i16, next_seq: HashMap<i32, i32>, rr_part: usize,
+    active_epoch: Option<u64>, staged_rows: u64, txn_partitions: BTreeSet<i32>,
+    txn_state: TxnState, needs_producer_reinit: bool, produce_uncertain: bool,
     last_committed_label: Option<String>,
 }
 
 impl KafkaTransactionalSink {
-    pub fn connect(
-        cfg: KafkaSinkRuntimeConfig,
-        codec: Arc<dyn StreamFormatCodec>,
-    ) -> Result<Self, ConnectorError> {
+    pub fn connect(cfg: KafkaSinkRuntimeConfig, codec: Arc<dyn StreamFormatCodec>) -> Result<Self, ConnectorError> {
         let mut cluster = KafkaClusterClient::new(cfg.cluster.clone());
         let ts = [cfg.topic.clone()];
         let _ = cluster.refresh_metadata(Some(&ts))?;
         let partitions = cluster.topic_partitions(&cfg.topic);
         if partitions.is_empty() {
             return Err(ConnectorError::PreflightRejected(format!(
-                "Kafka sink topic '{}' has 0 partitions or does not exist",
-                cfg.topic
+                "Kafka sink topic '{}' has 0 partitions or does not exist", cfg.topic
             )));
         }
         let (producer_id, producer_epoch) = init_producer(&mut cluster, &cfg)?;
         let table_id = TableId::new("kafka", cfg.topic.clone());
         Ok(Self {
-            cfg,
-            table_id,
-            cluster,
-            codec,
-            schema: None,
-            partitions,
-            producer_id,
-            producer_epoch,
-            next_seq: HashMap::new(),
-            rr_part: 0,
-            active_epoch: None,
-            staged_rows: 0,
-            txn_partitions: BTreeSet::new(),
-            last_committed_label: None,
+            cfg, table_id, cluster, codec, schema: None, partitions, producer_id, producer_epoch,
+            next_seq: HashMap::new(), rr_part: 0, active_epoch: None, staged_rows: 0,
+            txn_partitions: BTreeSet::new(), txn_state: TxnState::Idle,
+            needs_producer_reinit: false, produce_uncertain: false, last_committed_label: None,
         })
     }
 
-    pub fn producer_id(&self) -> i64 {
-        self.producer_id
-    }
+    pub fn producer_id(&self) -> i64 { self.producer_id }
+    pub fn producer_epoch(&self) -> i16 { self.producer_epoch }
+    pub fn needs_producer_reinit(&self) -> bool { self.needs_producer_reinit }
 
-    pub fn producer_epoch(&self) -> i16 {
-        self.producer_epoch
+    fn reinit_producer(&mut self) -> Result<(), ConnectorError> {
+        if let Some(ref txn_id) = self.cfg.transactional_id { self.cluster.invalidate_txn_coordinator(txn_id); }
+        let (pid, epoch) = init_producer(&mut self.cluster, &self.cfg)?;
+        self.producer_id = pid; self.producer_epoch = epoch;
+        self.next_seq.clear(); self.txn_partitions.clear();
+        self.txn_state = TxnState::Idle; self.needs_producer_reinit = false; self.produce_uncertain = false;
+        Ok(())
     }
 
     fn sink_caps(&self) -> SinkCapabilities {
         let cdc = self.codec.supports_cdc_ops();
         SinkCapabilities {
-            commit_guarantee: CommitGuarantee::IdempotentReplay,
-            accepts_ordered_op_stream: cdc,
-            supports_upsert: cdc,
-            supports_delete_by_key: cdc,
-            supports_exact_keyless_delete: cdc,
-            supports_partial_column_update: false,
-            supports_partition_overwrite: false,
-            supports_online_ddl: true,
-            case_sensitive_identifiers: true,
+            commit_guarantee: CommitGuarantee::IdempotentReplay, accepts_ordered_op_stream: cdc,
+            supports_upsert: cdc, supports_delete_by_key: cdc, supports_exact_keyless_delete: cdc,
+            supports_partial_column_update: false, supports_partition_overwrite: false,
+            supports_online_ddl: true, case_sensitive_identifiers: true,
         }
     }
 
@@ -186,8 +162,16 @@ impl KafkaTransactionalSink {
     }
 
     fn produce_encoded(&mut self, encoded: Vec<EncodedMessage>, logical_rows: u64) -> Result<u64, ConnectorError> {
-        if encoded.is_empty() {
-            return Ok(0);
+        if encoded.is_empty() { return Ok(0); }
+        if self.cfg.commit_mode == KafkaSinkCommitMode::Idempotent && self.needs_producer_reinit {
+            self.reinit_producer()?;
+            self.txn_state = TxnState::Active;
+        } else if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional
+            && (self.produce_uncertain || self.txn_state == TxnState::Uncertain)
+        {
+            return Err(ConnectorError::Protocol(
+                "cannot produce into uncertain Kafka transaction; call begin_epoch or abort_by_label".into(),
+            ));
         }
         let mut by_part: BTreeMap<i32, Vec<EncodedMessage>> = BTreeMap::new();
         for msg in encoded {
@@ -196,7 +180,12 @@ impl KafkaTransactionalSink {
         }
         if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional {
             let new_parts: Vec<i32> = by_part.keys().copied().filter(|p| !self.txn_partitions.contains(p)).collect();
-            self.add_partitions_to_txn(&new_parts)?;
+            if let Err(e) = self.add_partitions_to_txn(&new_parts) {
+                self.txn_state = TxnState::Uncertain;
+                self.needs_producer_reinit = true;
+                self.produce_uncertain = true;
+                return Err(e);
+            }
         }
         let mut queues: BTreeMap<i32, VecDeque<Vec<EncodedMessage>>> = by_part
             .into_iter()
@@ -211,9 +200,7 @@ impl KafkaTransactionalSink {
             let parts: Vec<i32> = queues.keys().copied().collect();
             for p in parts {
                 let chunk = queues.get_mut(&p).and_then(VecDeque::pop_front).unwrap_or_default();
-                if queues.get(&p).is_some_and(VecDeque::is_empty) {
-                    queues.remove(&p);
-                }
+                if queues.get(&p).is_some_and(VecDeque::is_empty) { queues.remove(&p); }
                 if chunk.is_empty() { continue; }
                 let base_seq = self.next_seq.get(&p).copied().unwrap_or(0);
                 let base_ts = chunk.first().and_then(|m| m.timestamp_ms).unwrap_or(0);
@@ -232,14 +219,21 @@ impl KafkaTransactionalSink {
                 chunk_counts.insert(p, chunk.len() as i32);
                 wire_batches.push((p, raw));
             }
-            let (succeeded, res) = self.cluster.produce_to_leaders_partial(txn_ref, &self.cfg.topic, &wire_batches);
-            for r in &succeeded {
+            let out = self.cluster.produce_to_leaders_detailed(txn_ref, &self.cfg.topic, &wire_batches);
+            for r in &out.succeeded {
                 if let Some(&cnt) = chunk_counts.get(&r.partition) {
                     let entry = self.next_seq.entry(r.partition).or_insert(0);
                     *entry = advance_kafka_seq(*entry, cnt);
                 }
             }
-            res?;
+            if !out.uncertain_partitions.is_empty() {
+                self.needs_producer_reinit = true;
+                self.produce_uncertain = true;
+                if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional {
+                    self.txn_state = TxnState::Uncertain;
+                }
+            }
+            out.result?;
         }
         self.staged_rows = self.staged_rows.saturating_add(logical_rows);
         Ok(logical_rows)
@@ -247,13 +241,8 @@ impl KafkaTransactionalSink {
 }
 
 impl SinkSchemaAdmin for KafkaTransactionalSink {
-    fn capabilities(&self) -> SinkCapabilities {
-        self.sink_caps()
-    }
-
-    fn inspect_table(&mut self, _table: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
-        Ok(self.schema.clone())
-    }
+    fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
+    fn inspect_table(&mut self, _table: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(self.schema.clone()) }
 
     fn apply_plan(&mut self, table: &TableId, plan: &TableSchemaPlan) -> Result<(), ConnectorError> {
         match plan {
@@ -262,13 +251,8 @@ impl SinkSchemaAdmin for KafkaTransactionalSink {
                 self.schema = Some(TableSpec::new(table.clone(), Arc::clone(schema), pk_columns.clone()));
             }
             TableSchemaPlan::Evolve(actions) => {
-                let existing = self.schema.as_ref().map(|s| s.schema.as_ref());
-                let evolved = apply_evolutions_to_schema(existing, actions);
-                let pks = self
-                    .schema
-                    .as_ref()
-                    .map(|s| s.pk_columns.clone())
-                    .unwrap_or_else(|| self.cfg.key_columns.clone());
+                let evolved = apply_evolutions_to_schema(self.schema.as_ref().map(|s| s.schema.as_ref()), actions);
+                let pks = self.schema.as_ref().map(|s| s.pk_columns.clone()).unwrap_or_else(|| self.cfg.key_columns.clone());
                 self.schema = Some(TableSpec::new(table.clone(), evolved, pks));
             }
         }
@@ -277,31 +261,34 @@ impl SinkSchemaAdmin for KafkaTransactionalSink {
 }
 
 impl TransactionalTableSink for KafkaTransactionalSink {
-    fn table_id(&self) -> &TableId {
-        &self.table_id
-    }
+    fn table_id(&self) -> &TableId { &self.table_id }
+    fn capabilities(&self) -> SinkCapabilities { self.sink_caps() }
 
-    fn capabilities(&self) -> SinkCapabilities {
-        self.sink_caps()
-    }
-
-    fn begin_epoch(
-        &mut self,
-        _txn_label: &str,
-        epoch_id: u64,
-        mode: WriteMode,
-    ) -> Result<(), ConnectorError> {
+    fn begin_epoch(&mut self, _txn_label: &str, epoch_id: u64, mode: WriteMode) -> Result<(), ConnectorError> {
         if matches!(mode, WriteMode::OverwriteTable | WriteMode::OverwritePartition(_)) {
             return Err(ConnectorError::PreflightRejected(
                 "KafkaTransactionalSink does not support WriteMode::OverwriteTable/OverwritePartition (append-only stream sink)".into(),
             ));
         }
-        if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional && !self.txn_partitions.is_empty() {
-            self.finish_txn(false)?;
+        if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional {
+            if self.txn_state == TxnState::Uncertain || self.needs_producer_reinit {
+                if !self.txn_partitions.is_empty() { let _ = self.finish_txn(false); }
+                self.reinit_producer()?;
+            } else if !self.txn_partitions.is_empty() {
+                if let Err(e) = self.finish_txn(false) {
+                    self.txn_state = TxnState::Uncertain;
+                    self.needs_producer_reinit = true;
+                    return Err(e);
+                }
+            }
+        } else if self.needs_producer_reinit {
+            self.reinit_producer()?;
         }
         self.active_epoch = Some(epoch_id);
         self.staged_rows = 0;
         self.txn_partitions.clear();
+        self.txn_state = TxnState::Active;
+        self.produce_uncertain = false;
         Ok(())
     }
 
@@ -316,13 +303,13 @@ impl TransactionalTableSink for KafkaTransactionalSink {
         self.produce_encoded(encoded, valid_rows)
     }
 
-    fn prepare_epoch(
-        &mut self,
-        txn_label: &str,
-        epoch_id: u64,
-    ) -> Result<PreparedToken, ConnectorError> {
-        let tok = format!("{txn_label}:{epoch_id}");
-        Ok(PreparedToken(tok.into_bytes()))
+    fn prepare_epoch(&mut self, txn_label: &str, epoch_id: u64) -> Result<PreparedToken, ConnectorError> {
+        if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional && self.txn_state == TxnState::Uncertain {
+            return Err(ConnectorError::Protocol(
+                "cannot prepare uncertain Kafka transaction; call begin_epoch or abort_by_label".into(),
+            ));
+        }
+        Ok(PreparedToken(format!("{txn_label}:{epoch_id}").into_bytes()))
     }
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
@@ -335,27 +322,34 @@ impl TransactionalTableSink for KafkaTransactionalSink {
                 skipped_duplicate: true,
             });
         }
-        self.finish_txn(true)?;
+        if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional && self.produce_uncertain {
+            return Err(ConnectorError::Protocol(
+                "cannot commit Kafka transaction after ambiguous produce failure".into(),
+            ));
+        }
+        if let Err(e) = self.finish_txn(true) {
+            self.txn_state = TxnState::Uncertain;
+            self.needs_producer_reinit = true;
+            return Err(e);
+        }
+        self.txn_state = TxnState::Idle;
+        if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional { self.needs_producer_reinit = false; }
         let ep = self.active_epoch.take().unwrap_or(0);
         let rows = self.staged_rows;
         self.staged_rows = 0;
         self.last_committed_label = Some(label);
-        Ok(SinkReceipt {
-            sink_kind: "kafka",
-            epoch_or_version: ep,
-            physical_rows_written: rows,
-            skipped_duplicate: false,
-        })
+        Ok(SinkReceipt { sink_kind: "kafka", epoch_or_version: ep, physical_rows_written: rows, skipped_duplicate: false })
     }
 
-    fn abort_by_label(
-        &mut self,
-        _txn_label: &str,
-        _token: Option<&PreparedToken>,
-    ) -> Result<(), ConnectorError> {
-        self.finish_txn(false)?;
+    fn abort_by_label(&mut self, _txn_label: &str, _token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.active_epoch = None;
         self.staged_rows = 0;
+        if let Err(e) = self.finish_txn(false) {
+            self.txn_state = TxnState::Uncertain;
+            self.needs_producer_reinit = true;
+            return Err(e);
+        }
+        self.txn_state = TxnState::Idle;
         Ok(())
     }
 }

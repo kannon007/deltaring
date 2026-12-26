@@ -4,7 +4,7 @@
 //! `Fetch`/`ListOffsets`/`Produce` calls directly to partition leaders, refreshes `Metadata v4`
 //! on `NOT_LEADER_OR_FOLLOWER` / I/O drops, and discovers transaction coordinators (`FindCoordinator v1`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::thread;
 use std::time::Duration;
 
@@ -19,14 +19,17 @@ use super::wire_txn::{is_retriable_kafka_error, PartitionProduceResult};
 const MAX_ADAPTIVE_FETCH_BYTES: i32 = 64 * 1024 * 1024;
 const KAFKA_ERR_DUPLICATE_SEQUENCE: i16 = 46;
 
+#[derive(Debug)]
+pub struct ProducePartialOutcome {
+    pub succeeded: Vec<PartitionProduceResult>,
+    pub uncertain_partitions: BTreeSet<i32>,
+    pub result: Result<(), ConnectorError>,
+}
+
 #[derive(Clone, Debug)]
 pub struct KafkaClusterConfig {
-    pub brokers: Vec<String>,
-    pub client_id: String,
-    pub sasl: Option<SaslAuthConfig>,
-    pub connect_timeout: Duration,
-    pub io_timeout: Duration,
-    pub tls: Option<TlsConfigSpec>,
+    pub brokers: Vec<String>, pub client_id: String, pub sasl: Option<SaslAuthConfig>,
+    pub connect_timeout: Duration, pub io_timeout: Duration, pub tls: Option<TlsConfigSpec>,
 }
 
 pub struct KafkaClusterClient {
@@ -47,42 +50,25 @@ impl KafkaClusterClient {
         self.leaders.get(topic).map(|m| m.keys().copied().collect()).unwrap_or_default()
     }
 
-    pub fn refresh_metadata(
-        &mut self,
-        topics: Option<&[String]>,
-    ) -> Result<ClusterMetadata, ConnectorError> {
+    pub fn refresh_metadata(&mut self, topics: Option<&[String]>) -> Result<ClusterMetadata, ConnectorError> {
         let mut last_err: Option<ConnectorError> = None;
-        // 1) Try already connected brokers first.
         let cached_ids: Vec<i32> = self.conns.keys().copied().collect();
         for id in cached_ids {
             if let Some(conn) = self.conns.get_mut(&id) {
                 match conn.metadata_v4(topics) {
-                    Ok(meta) => {
-                        self.apply_metadata(&meta);
-                        return Ok(meta);
-                    }
-                    Err(e) => {
-                        self.conns.remove(&id);
-                        last_err = Some(e);
-                    }
+                    Ok(meta) => { self.apply_metadata(&meta); return Ok(meta); }
+                    Err(e) => { self.conns.remove(&id); last_err = Some(e); }
                 }
             }
         }
-        // 2) Fall back to known broker addresses + seed brokers.
         let mut addrs: Vec<String> = self.brokers.values().map(BrokerNode::addr).collect();
         for seed in &self.cfg.brokers {
-            if !addrs.contains(seed) {
-                addrs.push(seed.clone());
-            }
+            if !addrs.contains(seed) { addrs.push(seed.clone()); }
         }
         for addr in addrs {
             match KafkaBrokerConn::connect_with_tls(
-                &addr,
-                &self.cfg.client_id,
-                self.cfg.connect_timeout,
-                self.cfg.io_timeout,
-                self.cfg.sasl.as_ref(),
-                self.cfg.tls.as_ref(),
+                &addr, &self.cfg.client_id, self.cfg.connect_timeout, self.cfg.io_timeout,
+                self.cfg.sasl.as_ref(), self.cfg.tls.as_ref(),
             ) {
                 Ok(mut conn) => match conn.metadata_v4(topics) {
                     Ok(meta) => {
@@ -105,20 +91,14 @@ impl KafkaClusterClient {
     fn apply_metadata(&mut self, meta: &ClusterMetadata) {
         for b in &meta.brokers {
             if let Some(prev) = self.brokers.insert(b.node_id, b.clone()) {
-                if prev.host != b.host || prev.port != b.port {
-                    self.conns.remove(&b.node_id);
-                }
+                if prev.host != b.host || prev.port != b.port { self.conns.remove(&b.node_id); }
             }
         }
         for t in &meta.topics {
-            if t.error_code != 0 {
-                continue;
-            }
+            if t.error_code != 0 { continue; }
             let entry = self.leaders.entry(t.name.clone()).or_default();
             for p in &t.partitions {
-                if p.error_code == 0 && p.leader_id >= 0 {
-                    entry.insert(p.partition_id, p.leader_id);
-                }
+                if p.error_code == 0 && p.leader_id >= 0 { entry.insert(p.partition_id, p.leader_id); }
             }
         }
     }
@@ -222,70 +202,45 @@ impl KafkaClusterClient {
     /// Queries `ListOffsets v2` (`timestamp = -2` earliest or `-1` latest) across all leaders for
     /// `topic`, evicting dead broker sockets and retrying transient leader/transport errors.
     pub fn list_offsets_all(
-        &mut self,
-        topic: &str,
-        partitions: &[i32],
-        timestamp: i64,
-        read_committed: bool,
+        &mut self, topic: &str, partitions: &[i32], timestamp: i64, read_committed: bool,
     ) -> Result<BTreeMap<i32, i64>, ConnectorError> {
         let mut out = BTreeMap::new();
         let mut pending: Vec<i32> = partitions.to_vec();
-        if pending.is_empty() {
-            return Ok(out);
-        }
+        if pending.is_empty() { return Ok(out); }
         for attempt in 0..4 {
             let mut by_leader: BTreeMap<i32, Vec<(i32, i64)>> = BTreeMap::new();
             for &p in &pending {
-                let lid = self.leader_id_for(topic, p)?;
-                by_leader.entry(lid).or_default().push((p, timestamp));
+                by_leader.entry(self.leader_id_for(topic, p)?).or_default().push((p, timestamp));
             }
             let mut retry_parts = Vec::new();
             for (lid, items) in by_leader {
-                let call = self
-                    .ensure_broker_conn(lid)
-                    .and_then(|c| c.list_offsets_v2(topic, &items, read_committed));
-                match call {
+                match self.ensure_broker_conn(lid).and_then(|c| c.list_offsets_v2(topic, &items, read_committed)) {
                     Ok(res) => {
                         for (p, err, off) in res {
                             if err == 0 {
                                 out.insert(p, off);
-                            } else if is_retriable_kafka_error(err) {
+                            } else if is_retriable_kafka_error(err) && attempt < 3 {
                                 self.conns.remove(&lid);
-                                if attempt < 3 {
-                                    retry_parts.push(p);
-                                } else {
-                                    return Err(ConnectorError::Protocol(format!(
-                                        "Kafka ListOffsets {topic}[{p}] failed error_code={err}"
-                                    )));
-                                }
+                                retry_parts.push(p);
                             } else {
-                                return Err(ConnectorError::Protocol(format!(
-                                    "Kafka ListOffsets {topic}[{p}] failed error_code={err}"
-                                )));
+                                if is_retriable_kafka_error(err) { self.conns.remove(&lid); }
+                                return Err(ConnectorError::Protocol(format!("Kafka ListOffsets {topic}[{p}] failed error_code={err}")));
                             }
                         }
                     }
                     Err(e) => {
                         self.conns.remove(&lid);
-                        if attempt < 3 {
-                            retry_parts.extend(items.into_iter().map(|(p, _)| p));
-                        } else {
-                            return Err(e);
-                        }
+                        if attempt < 3 { retry_parts.extend(items.into_iter().map(|(p, _)| p)); } else { return Err(e); }
                     }
                 }
             }
-            if retry_parts.is_empty() {
-                return Ok(out);
-            }
+            if retry_parts.is_empty() { return Ok(out); }
             let ts = [topic.to_string()];
             let _ = self.refresh_metadata(Some(&ts));
             thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
             pending = retry_parts;
         }
-        Err(ConnectorError::Transport(format!(
-            "Kafka ListOffsets retries exhausted for '{topic}'"
-        )))
+        Err(ConnectorError::Transport(format!("Kafka ListOffsets retries exhausted for '{topic}'")))
     }
 
     /// Produces `RecordBatch v2` payloads grouped by partition leader with leader-move retry.
@@ -300,51 +255,101 @@ impl KafkaClusterClient {
     pub fn produce_to_leaders_partial(
         &mut self, transactional_id: Option<&str>, topic: &str, partition_batches: &[(i32, Vec<u8>)],
     ) -> (Vec<PartitionProduceResult>, Result<(), ConnectorError>) {
+        let out = self.produce_to_leaders_detailed(transactional_id, topic, partition_batches);
+        (out.succeeded, out.result)
+    }
+
+    /// Produces `RecordBatch v2` payloads grouped by leader with scoped ambiguity tracking:
+    /// accepts `DUPLICATE_SEQUENCE (46)` ONLY on `attempt > 0` for a partition that experienced an
+    /// ambiguous in-flight error, and returns unresolved `uncertain_partitions` so callers can reinit.
+    pub fn produce_to_leaders_detailed(
+        &mut self, transactional_id: Option<&str>, topic: &str, partition_batches: &[(i32, Vec<u8>)],
+    ) -> ProducePartialOutcome {
         let mut results = Vec::with_capacity(partition_batches.len());
+        let mut ambiguous_retry_parts: BTreeSet<i32> = BTreeSet::new();
         let mut pending: Vec<(i32, &[u8])> = partition_batches.iter().map(|(p, b)| (*p, b.as_slice())).collect();
         for attempt in 0..4 {
             let mut by_leader: BTreeMap<i32, Vec<(i32, &[u8])>> = BTreeMap::new();
             for &(p, b) in &pending {
                 let lid = match self.leader_id_for(topic, p) {
                     Ok(l) => l,
-                    Err(e) => return (results, Err(e)),
+                    Err(e) => return ProducePartialOutcome { succeeded: results, uncertain_partitions: ambiguous_retry_parts, result: Err(e) },
                 };
                 by_leader.entry(lid).or_default().push((p, b));
             }
             let mut retry_parts = Vec::new();
             for (lid, items) in by_leader {
-                let call = self.ensure_broker_conn(lid).and_then(|c| c.produce_v7(transactional_id, -1, 10_000, topic, &items));
-                match call {
+                let conn = match self.ensure_broker_conn(lid) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.conns.remove(&lid);
+                        if attempt < 3 { retry_parts.extend(items); continue; }
+                        return ProducePartialOutcome { succeeded: results, uncertain_partitions: ambiguous_retry_parts, result: Err(e) };
+                    }
+                };
+                match conn.produce_v7(transactional_id, -1, 10_000, topic, &items) {
                     Ok(res_list) => {
                         let mut first_err: Option<ConnectorError> = None;
                         for r in res_list {
-                            if r.error_code == 0 || r.error_code == KAFKA_ERR_DUPLICATE_SEQUENCE {
+                            if r.error_code == 0
+                                || (r.error_code == KAFKA_ERR_DUPLICATE_SEQUENCE
+                                    && attempt > 0
+                                    && ambiguous_retry_parts.contains(&r.partition))
+                            {
+                                ambiguous_retry_parts.remove(&r.partition);
                                 results.push(r);
+                            } else if r.error_code == KAFKA_ERR_DUPLICATE_SEQUENCE {
+                                ambiguous_retry_parts.insert(r.partition);
+                                if first_err.is_none() {
+                                    first_err = Some(ConnectorError::Protocol(format!(
+                                        "Kafka Produce {topic}[{}] unexpected DUPLICATE_SEQUENCE (46) without prior ambiguous retry",
+                                        r.partition
+                                    )));
+                                }
                             } else if is_retriable_kafka_error(r.error_code) {
                                 self.conns.remove(&lid);
+                                if matches!(r.error_code, 7 | 20) {
+                                    ambiguous_retry_parts.insert(r.partition);
+                                }
                                 if attempt < 3 {
                                     if let Some(&orig) = items.iter().find(|&&(p, _)| p == r.partition) { retry_parts.push(orig); }
                                 } else if first_err.is_none() {
                                     first_err = Some(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code)));
                                 }
-                            } else if first_err.is_none() {
-                                first_err = Some(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code)));
+                            } else {
+                                if matches!(r.error_code, 45 | 47 | 59 | 90) {
+                                    ambiguous_retry_parts.insert(r.partition);
+                                }
+                                if first_err.is_none() {
+                                    first_err = Some(ConnectorError::Protocol(format!("Kafka Produce {topic}[{}] error_code={}", r.partition, r.error_code)));
+                                }
                             }
                         }
-                        if let Some(err) = first_err { return (results, Err(err)); }
+                        if let Some(err) = first_err {
+                            return ProducePartialOutcome { succeeded: results, uncertain_partitions: ambiguous_retry_parts, result: Err(err) };
+                        }
                     }
                     Err(e) => {
                         self.conns.remove(&lid);
-                        if attempt < 3 { retry_parts.extend(items); } else { return (results, Err(e)); }
+                        for &(p, _) in &items { ambiguous_retry_parts.insert(p); }
+                        if attempt < 3 { retry_parts.extend(items); } else {
+                            return ProducePartialOutcome { succeeded: results, uncertain_partitions: ambiguous_retry_parts, result: Err(e) };
+                        }
                     }
                 }
             }
-            if retry_parts.is_empty() { return (results, Ok(())); }
+            if retry_parts.is_empty() {
+                return ProducePartialOutcome { succeeded: results, uncertain_partitions: ambiguous_retry_parts, result: Ok(()) };
+            }
             let ts = [topic.to_string()];
             let _ = self.refresh_metadata(Some(&ts));
             thread::sleep(Duration::from_millis(150 * (attempt as u64 + 1)));
             pending = retry_parts;
         }
-        (results, Err(ConnectorError::Transport(format!("Kafka Produce retries exhausted for '{topic}'"))))
+        ProducePartialOutcome {
+            succeeded: results,
+            uncertain_partitions: ambiguous_retry_parts,
+            result: Err(ConnectorError::Transport(format!("Kafka Produce retries exhausted for '{topic}'"))),
+        }
     }
 }

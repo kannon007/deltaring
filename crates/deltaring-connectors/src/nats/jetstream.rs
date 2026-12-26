@@ -7,8 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deltaring_connector::ConnectorError;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
+use super::jetstream_consumer::{
+    encode_create_pull_consumer_req, encode_ephemeral_pull_consumer_req, encode_pull_next_req,
+    parse_consumer_info_resp, validate_existing_pull_consumer,
+};
 use super::wire::{
     append_hpub_frame, append_pub_frame, append_sub_unsub, NatsConnectOptions, NatsServerInfo,
     NatsWireConn,
@@ -72,45 +76,6 @@ struct StreamCfgWire { #[serde(default)] name: String, #[serde(default)] subject
 struct StreamStateWire {
     #[serde(default)] messages: u64, #[serde(default)] bytes: u64,
     #[serde(default)] first_seq: u64, #[serde(default)] last_seq: u64, #[serde(default)] consumer_count: u64,
-}
-
-#[derive(Deserialize)]
-struct ConsumerInfoResp {
-    #[serde(default)] stream_name: String, #[serde(default)] name: String,
-    #[serde(default)] config: Option<ConsumerCfgWire>,
-    #[serde(default)] delivered: Option<SeqPairWire>,
-    #[serde(default)] ack_floor: Option<SeqPairWire>,
-    #[serde(default)] num_pending: u64, #[serde(default)] error: Option<JsApiError>,
-}
-#[derive(Default, Deserialize)]
-struct ConsumerCfgWire {
-    #[serde(default)] durable_name: String, #[serde(default)] ack_policy: String,
-    #[serde(default)] ack_wait: u64, #[serde(default)] deliver_subject: Option<String>,
-    #[serde(default)] filter_subject: Option<String>,
-}
-#[derive(Default, Deserialize)]
-struct SeqPairWire { #[serde(default)] stream_seq: u64 }
-
-#[derive(Serialize)]
-struct ConsumerCreateReq<'a> { stream_name: &'a str, config: ConsumerCreateCfg<'a> }
-#[derive(Serialize)]
-struct ConsumerCreateCfg<'a> {
-    durable_name: &'a str, ack_policy: &'static str, ack_wait: u64,
-    filter_subject: &'a str, deliver_policy: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")] opt_start_seq: Option<u64>,
-}
-#[derive(Serialize)]
-struct EphemeralConsumerReq<'a> { stream_name: &'a str, config: EphemeralConsumerCfg<'a> }
-#[derive(Serialize)]
-struct EphemeralConsumerCfg<'a> {
-    ack_policy: &'static str, filter_subject: &'a str,
-    deliver_policy: &'static str, opt_start_seq: u64, inactive_threshold: u64,
-}
-#[derive(Serialize)]
-struct PullNextReq {
-    batch: usize,
-    #[serde(skip_serializing_if = "Option::is_none")] expires: Option<u64>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")] no_wait: bool,
 }
 
 /// Parses JetStream `$JS.ACK.*` reply subject (v1 9-token, v2 11/12-token domain, or 6-token).
@@ -206,51 +171,38 @@ impl JetStreamClient {
 
     pub fn consumer_info(&mut self, stream: &str, durable: &str) -> Result<Option<ConsumerInfo>, ConnectorError> {
         let raw = self.request_raw(&format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"), b"{}")?;
-        let resp: ConsumerInfoResp = serde_json::from_slice(&raw)
-            .map_err(|e| ConnectorError::Protocol(format!("parse CONSUMER.INFO: {e}")))?;
-        if let Some(ref err) = resp.error { if err.code == 404 || err.err_code == 10014 { return Ok(None); } }
-        check_js_err(&format!("CONSUMER.INFO.{stream}.{durable}"), resp.error.as_ref())?;
-        Ok(Some(map_consumer_info(resp, stream, durable)))
+        parse_consumer_info_resp(&raw, &format!("CONSUMER.INFO.{stream}.{durable}"), stream, durable, true)
     }
 
     pub fn create_pull_consumer(
         &mut self, stream: &str, durable: &str, filter_subject: &str, ack_wait_ms: u64, start_seq: Option<u64>,
     ) -> Result<ConsumerInfo, ConnectorError> {
-        let (deliver_policy, opt_start_seq) = match start_seq { Some(s) if s > 0 => ("by_start_sequence", Some(s)), _ => ("all", None) };
-        let req = ConsumerCreateReq {
-            stream_name: stream,
-            config: ConsumerCreateCfg {
-                durable_name: durable, ack_policy: "explicit", ack_wait: ack_wait_ms.saturating_mul(1_000_000),
-                filter_subject, deliver_policy, opt_start_seq,
-            },
-        };
-        let body = serde_json::to_vec(&req).map_err(|e| ConnectorError::Protocol(format!("serialize CONSUMER.CREATE: {e}")))?;
+        let body = encode_create_pull_consumer_req(stream, durable, filter_subject, ack_wait_ms, start_seq)?;
         let raw = self.request_raw(&format!("$JS.API.CONSUMER.CREATE.{stream}.{durable}"), &body)?;
-        let resp: ConsumerInfoResp = serde_json::from_slice(&raw)
-            .map_err(|e| ConnectorError::Protocol(format!("parse CONSUMER.CREATE: {e}")))?;
-        check_js_err(&format!("CONSUMER.CREATE.{stream}.{durable}"), resp.error.as_ref())?;
-        Ok(map_consumer_info(resp, stream, durable))
+        parse_consumer_info_resp(&raw, &format!("CONSUMER.CREATE.{stream}.{durable}"), stream, durable, false)?
+            .ok_or_else(|| ConnectorError::Protocol(format!("empty CONSUMER.CREATE.{stream}.{durable}")))
     }
 
     pub fn ensure_pull_consumer(
         &mut self, stream: &str, durable: &str, filter_subject: &str, ack_wait_ms: u64, start_seq: Option<u64>,
     ) -> Result<ConsumerInfo, ConnectorError> {
-        if let Some(existing) = self.consumer_info(stream, durable)? { return Ok(existing); }
+        if let Some(existing) = self.consumer_info(stream, durable)? {
+            validate_existing_pull_consumer(&existing, filter_subject)?;
+            return Ok(existing);
+        }
         self.create_pull_consumer(stream, durable, filter_subject, ack_wait_ms, start_seq)
     }
 
     /// Creates an ephemeral ordered pull consumer (`ack_policy: "none"`, `opt_start_seq`) for snapshot splits.
     pub fn create_ephemeral_pull_consumer(&mut self, stream: &str, filter_subject: &str, start_seq: u64) -> Result<String, ConnectorError> {
-        let req = EphemeralConsumerReq {
-            stream_name: stream,
-            config: EphemeralConsumerCfg { ack_policy: "none", filter_subject, deliver_policy: "by_start_sequence", opt_start_seq: start_seq.max(1), inactive_threshold: 30_000_000_000 },
-        };
-        let body = serde_json::to_vec(&req).map_err(|e| ConnectorError::Protocol(format!("serialize ephemeral CONSUMER.CREATE: {e}")))?;
+        let body = encode_ephemeral_pull_consumer_req(stream, filter_subject, start_seq)?;
         let raw = self.request_raw(&format!("$JS.API.CONSUMER.CREATE.{stream}"), &body)?;
-        let resp: ConsumerInfoResp = serde_json::from_slice(&raw).map_err(|e| ConnectorError::Protocol(format!("parse ephemeral CONSUMER.CREATE: {e}")))?;
-        check_js_err(&format!("CONSUMER.CREATE.{stream}"), resp.error.as_ref())?;
-        if resp.name.is_empty() { return Err(ConnectorError::Protocol(format!("JetStream ephemeral CONSUMER.CREATE.{stream} returned empty name"))); }
-        Ok(resp.name)
+        let info = parse_consumer_info_resp(&raw, &format!("CONSUMER.CREATE.{stream}"), stream, "", false)?
+            .ok_or_else(|| ConnectorError::Protocol(format!("empty ephemeral CONSUMER.CREATE.{stream}")))?;
+        if info.name.is_empty() {
+            return Err(ConnectorError::Protocol(format!("JetStream ephemeral CONSUMER.CREATE.{stream} returned empty name")));
+        }
+        Ok(info.name)
     }
 
     pub fn delete_consumer(&mut self, stream: &str, consumer: &str) -> Result<(), ConnectorError> {
@@ -264,16 +216,13 @@ impl JetStreamClient {
         &mut self, stream: &str, durable: &str, batch_size: usize, expires: Duration, no_wait: bool,
     ) -> Result<Vec<JsMessage>, ConnectorError> {
         let (batch, sid, inbox) = (batch_size.max(1), self.alloc_sid(), self.alloc_reply_inbox("pull"));
-        let req = PullNextReq { batch, expires: (!no_wait).then(|| (expires.as_nanos() as u64).max(1_000_000)), no_wait };
-        let body = serde_json::to_vec(&req).map_err(|e| ConnectorError::Protocol(format!("serialize MSG.NEXT: {e}")))?;
+        let (body, budget) = encode_pull_next_req(batch, expires, self.conn.io_timeout(), no_wait)?;
         let subj = format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{durable}");
         self.tx_buf.clear();
         append_sub_unsub(&mut self.tx_buf, &inbox, sid, None)?;
         append_pub_frame(&mut self.tx_buf, &subj, Some(&inbox), &body)?;
         self.conn.write_raw_and_flush(&self.tx_buf)?;
 
-        let budget = if no_wait { self.conn.io_timeout().min(Duration::from_secs(2)) }
-            else { expires.saturating_add(Duration::from_millis(500)).min(self.conn.io_timeout()) };
         let deadline = Instant::now() + budget;
         let (mut out, mut err_out) = (Vec::with_capacity(batch.min(256)), None);
         while out.len() < batch {
@@ -362,24 +311,9 @@ impl JetStreamClient {
     }
 }
 
-fn check_js_err(op: &str, err: Option<&JsApiError>) -> Result<(), ConnectorError> {
+pub(super) fn check_js_err(op: &str, err: Option<&JsApiError>) -> Result<(), ConnectorError> {
     if let Some(e) = err {
         return Err(ConnectorError::Protocol(format!("JetStream {op} error {}: {} (err_code={})", e.code, e.description, e.err_code)));
     }
     Ok(())
-}
-
-fn map_consumer_info(resp: ConsumerInfoResp, stream: &str, durable: &str) -> ConsumerInfo {
-    let cfg = resp.config.unwrap_or_default();
-    ConsumerInfo {
-        stream_name: if resp.stream_name.is_empty() { stream.to_string() } else { resp.stream_name },
-        name: if resp.name.is_empty() { durable.to_string() } else { resp.name },
-        durable_name: if cfg.durable_name.is_empty() { durable.to_string() } else { cfg.durable_name },
-        ack_policy: cfg.ack_policy, ack_wait_ns: cfg.ack_wait,
-        deliver_subject: cfg.deliver_subject.filter(|s| !s.is_empty()),
-        filter_subject: cfg.filter_subject.filter(|s| !s.is_empty()),
-        delivered_stream_seq: resp.delivered.map_or(0, |d| d.stream_seq),
-        ack_floor_stream_seq: resp.ack_floor.map_or(0, |a| a.stream_seq),
-        num_pending: resp.num_pending,
-    }
 }

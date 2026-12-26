@@ -7,7 +7,9 @@ use arrow_schema::{DataType, TimeUnit};
 use deltaring_connector::ConnectorError;
 use serde_json::Value;
 
-use super::avro_wire::{inv, mm, write_len, write_zz, AvroAtom, AvroType};
+use super::avro_wire::{
+    inv, mm, write_len, write_zz, AvroAtom, AvroType, MAX_AVRO_DECIMAL_FIXED_BYTES,
+};
 use super::columnar::write_arrow_cell_text;
 use super::scalar_parse as sp;
 
@@ -22,6 +24,11 @@ pub(super) fn encode_be_dec(
     }
     let (raw, sign) = (val.to_be_bytes(), if val < 0 { 0xFFu8 } else { 0x00u8 });
     if let Some(n) = fixed {
+        if n == 0 || n > MAX_AVRO_DECIMAL_FIXED_BYTES {
+            return Err(inv(format!(
+                "Avro decimal fixed size {n} exceeds allowed range 1..={MAX_AVRO_DECIMAL_FIXED_BYTES}"
+            )));
+        }
         if n >= 16 {
             out.resize(out.len() + n - 16, sign);
             out.extend_from_slice(&raw);
@@ -135,7 +142,7 @@ pub(super) fn encode_arrow(
     }
     if let AvroType::Union(br) = ty {
         if a.is_null(r) {
-            if let Some(idx) = br.iter().position(|t| matches!(t, AvroType::Null)) {
+            if let Some(idx) = br.iter().position(|t| matches!(t.as_ref(), AvroType::Null)) {
                 write_zz(out, idx as i64);
                 return Ok(());
             }
@@ -327,8 +334,8 @@ fn encode_json(out: &mut Vec<u8>, v: &Value, ty: &AvroType, n: &str) -> Result<(
         AvroType::Union(br) => {
             for (idx, t) in br.iter().enumerate() {
                 let mut pr = Vec::new();
-                if (v.is_null() && matches!(t, AvroType::Null))
-                    || (!v.is_null() && !matches!(t, AvroType::Null) && encode_json(&mut pr, v, t, n).is_ok())
+                if (v.is_null() && matches!(t.as_ref(), AvroType::Null))
+                    || (!v.is_null() && !matches!(t.as_ref(), AvroType::Null) && encode_json(&mut pr, v, t, n).is_ok())
                 {
                     write_zz(out, idx as i64);
                     out.extend_from_slice(&pr);

@@ -31,8 +31,8 @@ use serde::Serialize;
 
 use crate::cli_ops::DlqReplayArgs;
 use crate::dlq_replay_resolve::{
-    ensure_dlq_replay_table_not_stateful, full_stateless_replay_spec, resolve_replay_source,
-    validate_dlq_replay_job,
+    ensure_dlq_replay_table_not_stateful, full_stateless_replay_spec,
+    reject_in_transform_dlq_replay_err, resolve_replay_source, validate_dlq_replay_job,
 };
 
 #[derive(Serialize)]
@@ -60,17 +60,16 @@ impl TableReplayBuckets {
             && self.legacy_untagged.is_empty()
     }
 
-    fn push_tagged(&mut self, stage_opt: Option<&str>, payload: String) -> Result<(), ConnectorError> {
+    fn push_tagged(&mut self, tbl: &str, stage_opt: Option<&str>, payload: String) -> Result<(), ConnectorError> {
         match stage_opt {
             None => self.legacy_untagged.push(payload),
             Some(raw) => match DlqOriginStage::parse_opt(Some(raw)) {
                 Some(DlqOriginStage::PreTransform) => self.pre_transform.push(payload),
                 Some(DlqOriginStage::PostTransform) => self.post_transform.push(payload),
-                None => {
-                    return Err(ConnectorError::PreflightRejected(format!(
-                        "unsupported dlq_stage '{raw}' (expected 'pre_transform' or 'post_transform')"
-                    )));
-                }
+                Some(DlqOriginStage::InTransform) => return Err(reject_in_transform_dlq_replay_err(tbl)),
+                None => return Err(ConnectorError::PreflightRejected(format!(
+                    "unsupported dlq_stage '{raw}' (expected 'pre_transform', 'in_transform', or 'post_transform')"
+                ))),
             },
         }
         Ok(())
@@ -229,9 +228,9 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(rec) = serde_json::from_str::<DlqRecordRow>(line) {
                 grouped
-                    .entry(rec.table_name)
+                    .entry(rec.table_name.clone())
                     .or_default()
-                    .push_tagged(rec.dlq_stage.as_deref(), rec.raw_payload)
+                    .push_tagged(&rec.table_name, rec.dlq_stage.as_deref(), rec.raw_payload)
                     .map_err(|e| map_job_err(spec, e))?;
             } else if let Some(ref tbl) = args.table {
                 grouped.entry(tbl.clone()).or_default().pre_transform.push(line.to_string());
@@ -251,9 +250,9 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
             }
             table_mark_pairs.entry(r.table_name.clone()).or_default().insert((r.table_ord, r.epoch_id));
             grouped
-                .entry(r.table_name)
+                .entry(r.table_name.clone())
                 .or_default()
-                .push_tagged(r.dlq_stage.as_deref(), r.raw_payload)
+                .push_tagged(&r.table_name, r.dlq_stage.as_deref(), r.raw_payload)
                 .map_err(|e| map_job_err(spec, e))?;
         }
     }
@@ -433,16 +432,20 @@ mod tests {
         assert!(sibling.transform.as_ref().unwrap().sql.is_none());
         assert!(sibling.transform.as_ref().unwrap().privacy.is_some());
 
-        // Stage bucketing partitions pre_transform, post_transform, legacy None, and rejects invalid stage.
+        // Stage bucketing partitions pre_transform, post_transform, legacy None, refuses in_transform, and rejects invalid stage.
         let mut b = TableReplayBuckets::default();
-        b.push_tagged(Some("pre_transform"), "{\"id\":1}".into()).unwrap();
-        b.push_tagged(Some("post_transform"), "{\"id\":\"tok\"}".into()).unwrap();
-        b.push_tagged(None, "{\"id\":2}".into()).unwrap();
+        b.push_tagged("public.orders", Some("pre_transform"), "{\"id\":1}".into()).unwrap();
+        b.push_tagged("public.orders", Some("post_transform"), "{\"id\":\"tok\"}".into()).unwrap();
+        b.push_tagged("public.orders", None, "{\"id\":2}".into()).unwrap();
         assert_eq!(b.pre_transform.len(), 1);
         assert_eq!(b.post_transform.len(), 1);
         assert_eq!(b.legacy_untagged.len(), 1);
         assert!(matches!(
-            b.push_tagged(Some("bogus"), "{}".into()),
+            b.push_tagged("public.orders", Some("in_transform"), "{}".into()),
+            Err(ConnectorError::PreflightRejected(_))
+        ));
+        assert!(matches!(
+            b.push_tagged("public.orders", Some("bogus"), "{}".into()),
             Err(ConnectorError::PreflightRejected(_))
         ));
     }

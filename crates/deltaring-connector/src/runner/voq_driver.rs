@@ -14,8 +14,8 @@ use deltaring_state::StateStore;
 
 use crate::coordinator::{TableVoqState, VoqConfig, VoqCoordinator};
 use crate::model::{
-    CommitGuarantee, ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities, SyncPhase,
-    TableId, TableSpec, WriteMode,
+    ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities, SyncPhase, TableId, TableSpec,
+    WriteMode,
 };
 use crate::new_column_guard::NewColumnGuardConfig;
 use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
@@ -180,17 +180,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 _ => None,
             };
             if let Some(reason) = quarantine_reason {
-                if self.ckpt.has_pending_token_for(sink.table_id())
-                    || TransactionalTableSink::capabilities(&*sink).commit_guarantee == CommitGuarantee::TwoPhase
-                    || self.ckpt.inflight_fence_for(sink.table_id()).is_some()
-                {
-                    self.ckpt_store.save(&self.ckpt)?;
-                    let (recovered_ckpt, _, _) =
-                        recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
-                    self.ckpt = recovered_ckpt;
-                }
+                let deferred_w1_abort =
+                    self.recover_quarantined_sink_best_effort(&mut *sink, ord)?;
                 return self.quarantine_on_startup_rejection(
-                    source_spec, sink, ord, write_mode, source_caps, reason,
+                    source_spec, sink, ord, write_mode, source_caps, reason, deferred_w1_abort,
                 );
             }
         }
@@ -208,7 +201,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             transform.as_mut(),
         ) {
             if let ConnectorError::PreflightRejected(reason) = err {
-                return self.quarantine_on_startup_rejection(source_spec, sink, ord, write_mode, source_caps, reason);
+                return self.quarantine_on_startup_rejection(source_spec, sink, ord, write_mode, source_caps, reason, false);
             }
             return Err(err);
         }

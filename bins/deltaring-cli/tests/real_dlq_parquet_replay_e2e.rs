@@ -569,3 +569,358 @@ state:\n  checkpoint_dir: \"{}\"\n",
     );
     assert!(read_dst_rows().contains(&("LEG_1".into(), 123)));
 }
+
+#[test]
+fn r3e_p1_1_live_in_ring_dlq_provenance_no_double_mask_no_4x_and_in_transform_refusal() {
+    use arrow_array::Array;
+    use deltaring_core::{DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
+    use deltaring_plan::{MaskRuleKind, PrivacyColumnRule, PrivacyMaskCartridge, PrivacyMaskConfig};
+    use deltaring_ring::{EvalContext, OperatorCartridge};
+    use deltaring_state::VNodeState;
+
+    let dir = ScopedTempDir::new("r3e_p1_1_live_dlq_prov");
+    let key_env = "DR_R3E_P1_1_PRIV_KEY";
+    let key_val = ["ephem", "r3e", "p11", "0123456789abcdef"].join("_");
+
+    // ---------------------------------------------------------------------
+    // (a) Multi-column PrivacyMask fault: col1 (`email`) masked, col2 (`payload`) faults ->
+    //     DLQ row stores UNMASKED `email` tagged `pre_transform`; replay masks ONCE (no double-mask!).
+    // ---------------------------------------------------------------------
+    let priv_src_dir = dir.join("priv_src");
+    let priv_dst_dir = dir.join("priv_dst");
+    let priv_ckpt_dir = dir.join("priv_ckpt");
+    let priv_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("email", DataType::Utf8View, false),
+        Field::new("payload", DataType::Utf8View, false),
+    ]));
+    let priv_rb = RecordBatch::try_new(
+        Arc::clone(&priv_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(StringViewArray::from(vec!["alice@test.com", "alice@test.com", "bob@test.com"])),
+            Arc::new(StringViewArray::from(vec![
+                "{\"ssn\":\"111\"}",
+                "{malformed_json",
+                "{\"ssn\":\"333\"}",
+            ])),
+        ],
+    )
+    .unwrap();
+    let mut priv_src_comm = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&priv_src_dir).unwrap()),
+        "default.users",
+        Vec::new(),
+    )
+    .unwrap();
+    priv_src_comm
+        .commit_epoch(&IcebergCommitRequest {
+            epoch_id: 1,
+            committed_at_ms: 1_000,
+            batches: std::slice::from_ref(&priv_rb),
+        })
+        .unwrap();
+
+    let priv_yaml = dir.join("priv_job.yaml");
+    fs::write(
+        &priv_yaml,
+        format!(
+            "version: 1\nname: r3e_priv_dlq\npipeline_id: 91\nread_mode: full_snapshot\nwrite_mode: append\n\
+source:\n  kind: iceberg\n  path: \"{}\"\n  namespace: default\n  table: users\n  pk_columns: [id]\n\
+transform:\n  table: default.users\n  privacy:\n    key: \"${{ENV:{key_env}}}\"\n    default_domain: pii\n    rules:\n      default.users:\n        - column: email\n          kind: hmac_token\n        - column: payload\n          kind: json_paths\n          paths:\n            - path: ssn\n              kind:\n                kind: redact_null\n\
+sink:\n  kind: iceberg\n  path: \"{}\"\n  table_name: users\n\
+state:\n  checkpoint_dir: \"{}\"\n",
+            yaml_path(&priv_src_dir),
+            yaml_path(&priv_dst_dir),
+            yaml_path(&priv_ckpt_dir),
+        ),
+    )
+    .unwrap();
+
+    let priv_run = Command::new(deltaring_bin())
+        .args(["run", priv_yaml.to_str().unwrap()])
+        .env(key_env, &key_val)
+        .output()
+        .unwrap();
+    assert!(
+        priv_run.status.success(),
+        "privacy run failed: {}",
+        String::from_utf8_lossy(&priv_run.stderr)
+    );
+    let priv_dlq = read_dlq_records(&priv_ckpt_dir.join("dlq"), None, None, None, None).unwrap();
+    assert_eq!(priv_dlq.len(), 1);
+    assert_eq!(priv_dlq[0].dlq_stage.as_deref(), Some("pre_transform"));
+    let dlq_json: serde_json::Value = serde_json::from_str(&priv_dlq[0].raw_payload).unwrap();
+    assert_eq!(
+        dlq_json["email"].as_str(),
+        Some("alice@test.com"),
+        "DLQ row MUST preserve unmodified raw email (not masked token!) for clean PreTransform replay"
+    );
+
+    // Fix malformed JSON payload in --input JSONL and replay; verify row 2 email equals row 1's single-masked token!
+    let priv_fix = dir.join("priv_fix.jsonl");
+    let mut fixed_rec = priv_dlq[0].clone();
+    let mut v_fix = dlq_json;
+    v_fix["payload"] = serde_json::json!("{\"ssn\":\"222\"}");
+    fixed_rec.raw_payload = v_fix.to_string();
+    fs::write(&priv_fix, format!("{}\n", serde_json::to_string(&fixed_rec).unwrap())).unwrap();
+
+    let priv_rep = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", priv_yaml.to_str().unwrap(), "--input", priv_fix.to_str().unwrap(), "--json"])
+        .env(key_env, &key_val)
+        .output()
+        .unwrap();
+    assert!(
+        priv_rep.status.success(),
+        "privacy replay failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&priv_rep.stdout),
+        String::from_utf8_lossy(&priv_rep.stderr)
+    );
+    let read_priv_rows = || -> Vec<(i64, String)> {
+        let tid = TableId::new("default", "users");
+        let mut s = SyncIcebergV2Source::open(
+            Arc::new(LocalFsBackend::open_existing(&priv_dst_dir).unwrap()),
+            tid.clone(),
+        )
+        .unwrap();
+        let sp = s.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut out = Vec::new();
+        while let Some((spl, next)) = s.next_split(&sp, cur.as_ref(), 4096).unwrap() {
+            for b in s.read_split(&sp, &spl).unwrap() {
+                let p = b.unwrap().payload;
+                let ids = p.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                let ems = p.column_by_name("email").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+                for r in 0..p.num_rows() {
+                    out.push((ids.value(r), ems.value(r).to_string()));
+                }
+            }
+            cur = Some(next);
+        }
+        out
+    };
+    let priv_rows = read_priv_rows();
+    let r1_email = priv_rows.iter().find(|(id, _)| *id == 1).unwrap().1.clone();
+    let r2_email = priv_rows.iter().find(|(id, _)| *id == 2).unwrap().1.clone();
+    assert_ne!(r1_email, "alice@test.com");
+    assert_eq!(
+        r2_email, r1_email,
+        "replayed row 2 MUST match row 1's single-masked HMAC token (ZERO double-masking!)"
+    );
+
+    // ---------------------------------------------------------------------
+    // (b) SQL projection fault (`amount * 2` + bad cast): DLQ stores original `amount=15` tagged
+    //     `pre_transform`; replay produces `30` (2x), NEVER `60` (4x)!
+    // ---------------------------------------------------------------------
+    let sql_src_dir = dir.join("sql_src");
+    let sql_dst_dir = dir.join("sql_dst");
+    let sql_ckpt_dir = dir.join("sql_ckpt");
+    let sql_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("amount", DataType::Int64, false),
+        Field::new("raw_num", DataType::Utf8View, false),
+    ]));
+    let sql_rb = RecordBatch::try_new(
+        Arc::clone(&sql_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(Int64Array::from(vec![10, 15])),
+            Arc::new(StringViewArray::from(vec!["5", "not_an_int"])),
+        ],
+    )
+    .unwrap();
+    let mut sql_src_comm = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&sql_src_dir).unwrap()),
+        "default.orders",
+        Vec::new(),
+    )
+    .unwrap();
+    sql_src_comm
+        .commit_epoch(&IcebergCommitRequest {
+            epoch_id: 1,
+            committed_at_ms: 1_000,
+            batches: std::slice::from_ref(&sql_rb),
+        })
+        .unwrap();
+
+    let sql_yaml = dir.join("sql_job.yaml");
+    fs::write(
+        &sql_yaml,
+        format!(
+            "version: 1\nname: r3e_sql_dlq\npipeline_id: 92\nread_mode: full_snapshot\nwrite_mode: append\n\
+source:\n  kind: iceberg\n  path: \"{}\"\n  namespace: default\n  table: orders\n  pk_columns: [id]\n\
+transform:\n  table: default.orders\n  sql: \"SELECT id, amount * 2 AS amount, CAST(raw_num AS BIGINT) AS parsed_num FROM orders\"\n\
+sink:\n  kind: iceberg\n  path: \"{}\"\n  table_name: orders\n\
+state:\n  checkpoint_dir: \"{}\"\n",
+            yaml_path(&sql_src_dir),
+            yaml_path(&sql_dst_dir),
+            yaml_path(&sql_ckpt_dir),
+        ),
+    )
+    .unwrap();
+    let sql_run = Command::new(deltaring_bin())
+        .args(["run", sql_yaml.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(sql_run.status.success(), "sql run failed: {}", String::from_utf8_lossy(&sql_run.stderr));
+    let sql_dlq = read_dlq_records(&sql_ckpt_dir.join("dlq"), None, None, None, None).unwrap();
+    assert_eq!(sql_dlq.len(), 1);
+    assert_eq!(sql_dlq[0].dlq_stage.as_deref(), Some("pre_transform"));
+    let sql_dlq_json: serde_json::Value = serde_json::from_str(&sql_dlq[0].raw_payload).unwrap();
+    assert_eq!(
+        sql_dlq_json["amount"].as_i64(),
+        Some(15),
+        "DLQ row MUST store unmodified source amount=15 (never pre-doubled 30!)"
+    );
+
+    let sql_fix = dir.join("sql_fix.jsonl");
+    let mut fixed_sql = sql_dlq[0].clone();
+    let mut sv = sql_dlq_json;
+    sv["raw_num"] = serde_json::json!("7");
+    fixed_sql.raw_payload = sv.to_string();
+    fs::write(&sql_fix, format!("{}\n", serde_json::to_string(&fixed_sql).unwrap())).unwrap();
+
+    let sql_rep = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", sql_yaml.to_str().unwrap(), "--input", sql_fix.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(sql_rep.status.success(), "sql replay failed: {}", String::from_utf8_lossy(&sql_rep.stderr));
+    let mut sql_out_rows = Vec::new();
+    {
+        let tid = TableId::new("default", "orders");
+        let mut s = SyncIcebergV2Source::open(
+            Arc::new(LocalFsBackend::open_existing(&sql_dst_dir).unwrap()),
+            tid.clone(),
+        )
+        .unwrap();
+        let sp = s.table_spec(&tid).unwrap();
+        let mut cur = None;
+        while let Some((spl, next)) = s.next_split(&sp, cur.as_ref(), 4096).unwrap() {
+            for b in s.read_split(&sp, &spl).unwrap() {
+                let p = b.unwrap().payload;
+                let ids = p.column_by_name("id").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                let amts = p.column_by_name("amount").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                for r in 0..p.num_rows() {
+                    sql_out_rows.push((ids.value(r), amts.value(r)));
+                }
+            }
+            cur = Some(next);
+        }
+    }
+    assert!(sql_out_rows.contains(&(1, 20)));
+    assert!(
+        sql_out_rows.contains(&(2, 30)),
+        "replayed SQL row 2 MUST have amount=30 (2x), NEVER 60 (4x)! got {sql_out_rows:?}"
+    );
+
+    // ---------------------------------------------------------------------
+    // (c) SQL WHERE filter + fault (`filtered_rows > 0`) -> tagged `in_transform` & REFUSED fail-closed!
+    // ---------------------------------------------------------------------
+    let filt_src_dir = dir.join("filt_src");
+    let filt_dst_dir = dir.join("filt_dst");
+    let filt_ckpt_dir = dir.join("filt_ckpt");
+    let filt_rb = RecordBatch::try_new(
+        Arc::clone(&sql_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![-1, 1, 2])),
+            Arc::new(Int64Array::from(vec![5, 10, 15])),
+            Arc::new(StringViewArray::from(vec!["1", "5", "not_an_int"])),
+        ],
+    )
+    .unwrap();
+    let mut filt_src_comm = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&filt_src_dir).unwrap()),
+        "default.orders",
+        Vec::new(),
+    )
+    .unwrap();
+    filt_src_comm
+        .commit_epoch(&IcebergCommitRequest {
+            epoch_id: 1,
+            committed_at_ms: 1_000,
+            batches: std::slice::from_ref(&filt_rb),
+        })
+        .unwrap();
+    let filt_yaml = dir.join("filt_job.yaml");
+    fs::write(
+        &filt_yaml,
+        format!(
+            "version: 1\nname: r3e_filt_dlq\npipeline_id: 93\nread_mode: full_snapshot\nwrite_mode: append\n\
+source:\n  kind: iceberg\n  path: \"{}\"\n  namespace: default\n  table: orders\n  pk_columns: [id]\n\
+transform:\n  table: default.orders\n  sql: \"SELECT id, amount * 2 AS amount, CAST(raw_num AS BIGINT) AS parsed_num FROM orders WHERE id > 0\"\n\
+sink:\n  kind: iceberg\n  path: \"{}\"\n  table_name: orders\n\
+state:\n  checkpoint_dir: \"{}\"\n",
+            yaml_path(&filt_src_dir),
+            yaml_path(&filt_dst_dir),
+            yaml_path(&filt_ckpt_dir),
+        ),
+    )
+    .unwrap();
+    let filt_run = Command::new(deltaring_bin())
+        .args(["run", filt_yaml.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(filt_run.status.success(), "filt run failed: {}", String::from_utf8_lossy(&filt_run.stderr));
+    let filt_dlq = read_dlq_records(&filt_ckpt_dir.join("dlq"), None, None, None, None).unwrap();
+    assert_eq!(filt_dlq.len(), 1);
+    assert_eq!(
+        filt_dlq[0].dlq_stage.as_deref(),
+        Some("in_transform"),
+        "filtered batch with in-ring DLQ MUST be tagged 'in_transform'"
+    );
+    let filt_rep = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", filt_yaml.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !filt_rep.status.success(),
+        "deltaring dlq replay MUST refuse in_transform rows fail-closed!"
+    );
+    let filt_err = String::from_utf8_lossy(&filt_rep.stderr);
+    assert!(
+        filt_err.contains("in_transform"),
+        "expected explicit in_transform refusal error, got: {filt_err}"
+    );
+    assert_eq!(read_iceberg_row_count(&filt_dst_dir, "default", "orders"), 1);
+
+    // ---------------------------------------------------------------------
+    // (d) Chained PrivacyMaskCartridge with pre-DLQ'd row: HmacInt64 & NumericPerturb(Int64) skip with NULL!
+    // ---------------------------------------------------------------------
+    let mut cart = PrivacyMaskCartridge::new(PrivacyMaskConfig {
+        key: key_val,
+        default_domain: "pii".into(),
+        rules: vec![
+            PrivacyColumnRule { column: "id".into(), kind: MaskRuleKind::HmacInt64 { domain: None } },
+            PrivacyColumnRule {
+                column: "amount".into(),
+                kind: MaskRuleKind::NumericPerturb { max_pct: 0.1, domain: None },
+            },
+        ],
+    })
+    .unwrap();
+    let mut pre = LazyDlqBuilder::new(2);
+    pre.mark_dirty(1, DlqErrorCode::CastOrNumericOverflow);
+    let (mask, entries) = pre.finish();
+    let mut db = deltaring_core::DeltaBatch::try_new(
+        FrameEnvelope::new_data(94, 1, 0, 1, 100, 1, 2),
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("amount", DataType::Int64, false),
+            ])),
+            vec![Arc::new(Int64Array::from(vec![10, 20])), Arc::new(Int64Array::from(vec![100, 200]))],
+        )
+        .unwrap(),
+        mask,
+        None,
+    )
+    .unwrap();
+    db.dlq_entries = entries;
+    let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 100, filtered_rows: 0, synthesized_rows: 0 };
+    let mut vs = VNodeState::new(0);
+    let masked_db = cart.process(&mut ctx, db, &mut vs).unwrap();
+    let id_col = masked_db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    let amt_col = masked_db.payload.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert!(!id_col.is_null(0) && id_col.is_null(1), "HmacInt64 must emit NULL on dirty row 1");
+    assert!(!amt_col.is_null(0) && amt_col.is_null(1), "NumericPerturb(Int64) must emit NULL on dirty row 1");
+}

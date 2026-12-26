@@ -16,7 +16,9 @@ use crate::alp_export::export_batches_to_alp_parquet;
 use crate::barriers::SchemaEvolutionAligner;
 use crate::checkpoint_compat::{collect_operator_fingerprints, validate_pipeline_slot_limit};
 use crate::checkpoint_manifest::SkewCombinerSnapshot;
-use crate::executor_catchup::{fold_ledger_into, split_egress_owned, SplitEgress};
+use crate::executor_catchup::{
+    fold_ledger_into, split_egress_owned, split_egress_with_pre_transform, SplitEgress,
+};
 use crate::export::{accumulate_numeric_checksum, export_batches_to_parquet};
 use crate::operator::{run_checked_process, run_checked_watermark};
 pub use crate::operator::{EvalContext, OperatorCartridge};
@@ -56,8 +58,9 @@ pub struct DeterministicRingRuntime {
     pub(crate) sealed_ledgers: Vec<EpochIronLedger>,
     committed_batches: Vec<RecordBatch>,
     committed_z_weights: Vec<Option<ScalarBuffer<i32>>>,
-    aux_dlq_batches: Vec<RecordBatch>,
-    aux_dlq_codes: Vec<Vec<DlqErrorCode>>,
+    pub(crate) aux_dlq_batches: Vec<RecordBatch>,
+    pub(crate) aux_dlq_codes: Vec<Vec<DlqErrorCode>>,
+    pub(crate) aux_dlq_pre_transform: Vec<bool>,
     snapshots: Vec<FrozenGroupSnapshot>,
 }
 
@@ -81,7 +84,7 @@ impl DeterministicRingRuntime {
             last_sealed_epoch_id: 0, max_retained_sealed_ledgers: DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
             tainted: false, has_unsealed_frames: false, sealed_ledgers: Vec::new(),
             committed_batches: Vec::new(), committed_z_weights: Vec::new(),
-            aux_dlq_batches: Vec::new(), aux_dlq_codes: Vec::new(), snapshots: Vec::new(),
+            aux_dlq_batches: Vec::new(), aux_dlq_codes: Vec::new(), aux_dlq_pre_transform: Vec::new(), snapshots: Vec::new(),
         })
     }
 
@@ -112,19 +115,20 @@ impl DeterministicRingRuntime {
         self.committed_batches.drain(..).zip(self.committed_z_weights.drain(..)).collect()
     }
     pub fn drain_aux_dlq(&mut self) -> Vec<RecordBatch> {
-        self.aux_dlq_codes.clear();
+        self.aux_dlq_codes.clear(); self.aux_dlq_pre_transform.clear();
         std::mem::take(&mut self.aux_dlq_batches)
     }
     /// Atomically drains auxiliary DLQ batches paired 1:1 with per-row [`DlqErrorCode`] vectors.
     pub fn drain_aux_dlq_with_codes(&mut self) -> Vec<(RecordBatch, Vec<DlqErrorCode>)> {
         debug_assert_eq!(self.aux_dlq_batches.len(), self.aux_dlq_codes.len());
+        self.aux_dlq_pre_transform.clear();
         self.aux_dlq_batches.drain(..).zip(self.aux_dlq_codes.drain(..)).collect()
     }
     pub fn drain_snapshots(&mut self) -> Vec<FrozenGroupSnapshot> { std::mem::take(&mut self.snapshots) }
     pub(crate) fn clear_after_checkpoint(&mut self) {
         self.snapshots.clear(); self.barrier_meta.clear();
         self.committed_batches.clear(); self.committed_z_weights.clear();
-        self.aux_dlq_batches.clear(); self.aux_dlq_codes.clear();
+        self.aux_dlq_batches.clear(); self.aux_dlq_codes.clear(); self.aux_dlq_pre_transform.clear();
     }
 
     #[inline] pub fn watermark_ts(&self) -> i64 { self.current_watermark_ts }
@@ -202,7 +206,7 @@ impl DeterministicRingRuntime {
         apply_skew_combiner: bool,
         out_mutated: &mut bool,
         out_existed: &mut bool,
-    ) -> Result<(DeltaBatch, EvalContext), CoreError> {
+    ) -> Result<(DeltaBatch, EvalContext, Option<RecordBatch>), CoreError> {
         if let Some(ref aligner) = self.schema_aligner { frame = aligner.align_batch(frame)?; }
         let mut ctx = EvalContext { epoch_id: frame.envelope.epoch_id, watermark_ts: self.current_watermark_ts, filtered_rows: 0, synthesized_rows: 0 };
         if self.force_cancel_enabled && frame.z_weights.is_some() {
@@ -217,7 +221,9 @@ impl DeterministicRingRuntime {
                 (frame, ctx.filtered_rows) = (next, ctx.filtered_rows + elim);
             }
         }
-        if self.operators.is_empty() { return Ok((frame, ctx)); }
+        let (pre_op_payload, f0, s0) = (frame.payload.clone(), ctx.filtered_rows, ctx.synthesized_rows);
+        if self.operators.is_empty() { return Ok((frame, ctx, Some(pre_op_payload))); }
+        let has_stateful_op = self.operators.iter().any(|op| op.state_schema_signature().is_some());
         let (shard_state, existed) = self.state_shards.shard_mut_with_existed(frame.envelope.vnode_id);
         *out_existed = existed;
         let pre_gen = shard_state.total_mutation_gen();
@@ -229,7 +235,8 @@ impl DeterministicRingRuntime {
             }
         }
         *out_mutated = shard_state.total_mutation_gen() != pre_gen;
-        pipe_res.map(|f| (f, ctx))
+        let pre_ok = !has_stateful_op && !*out_mutated && ctx.filtered_rows == f0 && ctx.synthesized_rows == s0;
+        pipe_res.map(|f| { let pre = (pre_ok && f.num_rows() == pre_op_payload.num_rows()).then_some(pre_op_payload); (f, ctx, pre) })
     }
 
     /// Drains all currently queued frames from a Wait-Free `rtrb` SPSC consumer.
@@ -242,7 +249,7 @@ impl DeterministicRingRuntime {
         Ok(processed)
     }
 
-    fn apply_split_egress(&mut self, (valid_out, valid_weights, dlq_out): SplitEgress) {
+    fn apply_split_egress(&mut self, (valid_out, valid_weights, dlq_out): SplitEgress, is_pre_transform: bool) {
         let committed_rows = valid_out.num_rows() as u64;
         let dlq_rows = dlq_out.as_ref().map_or(0, |(b, _)| b.num_rows() as u64);
 
@@ -259,7 +266,7 @@ impl DeterministicRingRuntime {
             self.committed_batches.push(valid_out); self.committed_z_weights.push(valid_weights);
         }
         if let Some((dlq_b, codes)) = dlq_out {
-            if dlq_b.num_rows() > 0 { self.aux_dlq_batches.push(dlq_b); self.aux_dlq_codes.push(codes); }
+            if dlq_b.num_rows() > 0 { self.aux_dlq_batches.push(dlq_b); self.aux_dlq_codes.push(codes); self.aux_dlq_pre_transform.push(is_pre_transform); }
         }
     }
 
@@ -298,7 +305,7 @@ impl DeterministicRingRuntime {
                 total_filtered += ctx.filtered_rows;
                 total_synthesized += ctx.synthesized_rows;
             }
-            for split in staged_egress { rt.apply_split_egress(split); }
+            for split in staged_egress { rt.apply_split_egress(split, false); }
             rt.current_ledger.filtered_rows += total_filtered;
             rt.current_ledger.synthesized_rows += total_synthesized;
             Ok(())
@@ -356,8 +363,9 @@ impl DeterministicRingRuntime {
                     let vid = frame.envelope.vnode_id;
                     let (mut mutated, mut existed) = (false, true);
                     let step_res = self.with_mode_b_savepoint(|rt| {
-                        let (out_frame, ctx) = rt.run_data_pipeline(frame, true, &mut mutated, &mut existed)?;
-                        rt.apply_split_egress(split_egress_owned(out_frame)?);
+                        let (out_frame, ctx, pre_op) = rt.run_data_pipeline(frame, true, &mut mutated, &mut existed)?;
+                        let (split, is_pre) = split_egress_with_pre_transform(out_frame, pre_op)?;
+                        rt.apply_split_egress(split, is_pre);
                         rt.current_ledger.source_rows += source_rows;
                         rt.current_ledger.filtered_rows += ctx.filtered_rows;
                         rt.current_ledger.synthesized_rows += ctx.synthesized_rows;

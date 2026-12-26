@@ -160,7 +160,9 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
                     rows: db.clone(),
                     row_codes,
                     row_columns,
-                    dlq_stage: Some(DlqOriginStage::PreTransform),
+                    dlq_stage: Some(
+                        tr.dlq_stages.get(bi).copied().unwrap_or(DlqOriginStage::InTransform),
+                    ),
                 });
             }
         }

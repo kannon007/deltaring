@@ -15,6 +15,7 @@ use arrow_schema::Schema;
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, FrameEnvelope};
 
 use crate::model::{ChangelogBatch, ConnectorError};
+use crate::runner::dlq_store::DlqOriginStage;
 
 fn find_schema_col_index(schema: &Schema, name: &str) -> Option<usize> {
     schema.column_with_name(name).map(|(i, _)| i).or_else(|| {
@@ -143,7 +144,7 @@ pub(crate) fn filter_kinds_after_ring_dlq(
     surviving_kinds: Option<&[u8]>,
     out_rb: &RecordBatch,
     out_weights: Option<&ScalarBuffer<i32>>,
-    step_dlq: &[(RecordBatch, Vec<DlqErrorCode>)],
+    step_dlq: &[(RecordBatch, Vec<DlqErrorCode>, DlqOriginStage)],
     static_read_cols: &BTreeSet<String>,
     fail_closed_cols: Option<&Arc<RwLock<BTreeSet<String>>>>,
 ) -> Option<ScalarBuffer<u8>> {
@@ -160,7 +161,7 @@ pub(crate) fn filter_kinds_after_ring_dlq(
         return Some(ScalarBuffer::from(vec![k0; n_out]));
     }
     let clean = in_frame?;
-    let n_dlq: usize = step_dlq.iter().map(|(b, _)| b.num_rows()).sum();
+    let n_dlq: usize = step_dlq.iter().map(|(b, _, _)| b.num_rows()).sum();
     if n_dlq == 0 && n_out == ks.len() {
         return Some(ScalarBuffer::from(ks.to_vec()));
     }
@@ -301,33 +302,30 @@ pub(crate) struct EpochOutputCollector {
     pub(crate) dlq_batches: Vec<RecordBatch>,
     pub(crate) dlq_codes: Vec<Vec<DlqErrorCode>>,
     pub(crate) dlq_columns: Vec<Vec<Option<String>>>,
+    pub(crate) dlq_stages: Vec<DlqOriginStage>,
     pub(crate) pre_dlq_rows: u64,
 }
 
 impl EpochOutputCollector {
     pub(crate) fn with_capacity(n: usize) -> Self {
         Self {
-            out_batches: Vec::with_capacity(n),
-            dlq_batches: Vec::new(),
-            dlq_codes: Vec::new(),
-            dlq_columns: Vec::new(),
-            pre_dlq_rows: 0,
+            out_batches: Vec::with_capacity(n), dlq_batches: Vec::new(), dlq_codes: Vec::new(),
+            dlq_columns: Vec::new(), dlq_stages: Vec::new(), pre_dlq_rows: 0,
         }
     }
 
     pub(crate) fn push_pre_dlq(&mut self, rb: RecordBatch, codes: Vec<DlqErrorCode>, cols: Vec<Option<String>>) {
         self.pre_dlq_rows = self.pre_dlq_rows.saturating_add(rb.num_rows() as u64);
-        self.dlq_batches.push(rb);
-        self.dlq_codes.push(codes);
-        self.dlq_columns.push(cols);
+        self.dlq_batches.push(rb); self.dlq_codes.push(codes);
+        self.dlq_columns.push(cols); self.dlq_stages.push(DlqOriginStage::PreTransform);
     }
 
-    pub(crate) fn push_dlq_pairs(&mut self, pairs: Vec<(RecordBatch, Vec<DlqErrorCode>)>) {
-        for (rb, codes) in pairs {
+    pub(crate) fn push_dlq_pairs(&mut self, pairs: Vec<(RecordBatch, Vec<DlqErrorCode>, DlqOriginStage)>) {
+        for (rb, codes, stage) in pairs {
             let n = rb.num_rows();
             self.dlq_batches.push(rb);
             self.dlq_codes.push(if codes.len() == n { codes } else { vec![DlqErrorCode::WasmTrap; n] });
-            self.dlq_columns.push(vec![None; n]);
+            self.dlq_columns.push(vec![None; n]); self.dlq_stages.push(stage);
         }
     }
 
@@ -335,7 +333,7 @@ impl EpochOutputCollector {
         &mut self,
         ctx: &StepMetaContext<'_>,
         step_committed: Vec<(RecordBatch, Option<ScalarBuffer<i32>>)>,
-        step_dlq: Vec<(RecordBatch, Vec<DlqErrorCode>)>,
+        step_dlq: Vec<(RecordBatch, Vec<DlqErrorCode>, DlqOriginStage)>,
     ) -> Result<(), ConnectorError> {
         let single_out = step_committed.len() == 1;
         for (rb, z_weights) in step_committed {
@@ -377,7 +375,7 @@ impl EpochOutputCollector {
         epoch_id: u64,
         eff_wm: i64,
         tail_committed: Vec<(RecordBatch, Option<ScalarBuffer<i32>>)>,
-        tail_dlq: Vec<(RecordBatch, Vec<DlqErrorCode>)>,
+        tail_dlq: Vec<(RecordBatch, Vec<DlqErrorCode>, DlqOriginStage)>,
     ) -> Result<(), ConnectorError> {
         for (rb, z_weights) in tail_committed {
             let env = FrameEnvelope::new_data(

@@ -14,6 +14,7 @@ use deltaring_state::CheckpointMirrorStats;
 
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
 use crate::runner::checkpoint_store::SyncIronLedger;
+use crate::runner::dlq_store::DlqOriginStage;
 
 /// Output of transforming one table epoch through a [`BatchTransformStage`].
 pub struct TransformedEpoch {
@@ -24,6 +25,8 @@ pub struct TransformedEpoch {
     pub dlq_codes: Vec<Vec<DlqErrorCode>>,
     /// Per-batch per-row offending column names aligned 1:1 with `dlq_batches`.
     pub dlq_columns: Vec<Vec<Option<String>>>,
+    /// Per-batch origin stage aligned 1:1 with `dlq_batches` (`PreTransform` vs `InTransform`).
+    pub dlq_stages: Vec<DlqOriginStage>,
     pub staged_ring: Option<StagedRingEpoch>,
 }
 

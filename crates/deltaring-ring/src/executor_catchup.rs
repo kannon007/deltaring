@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use arrow_array::RecordBatch;
+use arrow_array::{BooleanArray, RecordBatch};
 use arrow_buffer::ScalarBuffer;
 use deltaring_core::{frame_flags, CoreError, DeltaBatch, DlqErrorCode, EpochIronLedger, FrameKind};
 use deltaring_state::{snapshot_group_of, SNAPSHOT_GROUPS};
@@ -23,6 +23,29 @@ pub(crate) fn split_egress_owned(batch: DeltaBatch) -> Result<SplitEgress, CoreE
     let (v, w, dlq_opt) = batch.into_egress_with_weights()?;
     let dlq_pair = dlq_opt.map(|b| (b, dlq_codes.unwrap_or_default()));
     Ok((v, w, dlq_pair))
+}
+
+/// Splits egress while preserving exact unmodified pre-operator source rows (`is_pre_transform = true`)
+/// whenever `pre_op_payload` is available and row-count-aligned with `batch.dlq_mask`; otherwise
+/// emits in-transform DLQ rows with `is_pre_transform = false`.
+pub(crate) fn split_egress_with_pre_transform(
+    batch: DeltaBatch,
+    pre_op_payload: Option<RecordBatch>,
+) -> Result<(SplitEgress, bool), CoreError> {
+    let dlq_count = batch.dlq_count();
+    if dlq_count == 0 {
+        return Ok((split_egress_owned(batch)?, true));
+    }
+    if let (Some(pre_rb), Some(mask)) = (pre_op_payload, batch.dlq_mask.as_ref()) {
+        if pre_rb.num_rows() == batch.num_rows() {
+            let codes = extract_dlq_codes(&batch, dlq_count);
+            let dlq_filter = BooleanArray::new(mask.clone(), None);
+            let pre_dlq_rb = arrow_select::filter::filter_record_batch(&pre_rb, &dlq_filter)?;
+            let (v, w, _) = batch.into_egress_with_weights()?;
+            return Ok(((v, w, Some((pre_dlq_rb, codes))), true));
+        }
+    }
+    Ok((split_egress_owned(batch)?, false))
 }
 
 pub(crate) fn fold_ledger_into(acc: &mut EpochIronLedger, l: &EpochIronLedger) {
@@ -60,6 +83,20 @@ pub(crate) fn extract_dlq_codes(frame: &DeltaBatch, dlq_rows: usize) -> Vec<DlqE
 }
 
 impl DeterministicRingRuntime {
+    /// Atomically drains auxiliary DLQ batches paired 1:1 with per-row [`DlqErrorCode`] vectors
+    /// and a provenance flag (`true` = exact unmodified pre-operator source rows safe for stateless
+    /// `PreTransform` replay; `false` = in-transform rows).
+    pub fn drain_aux_dlq_with_provenance(&mut self) -> Vec<(RecordBatch, Vec<DlqErrorCode>, bool)> {
+        debug_assert_eq!(self.aux_dlq_batches.len(), self.aux_dlq_codes.len());
+        debug_assert_eq!(self.aux_dlq_batches.len(), self.aux_dlq_pre_transform.len());
+        self.aux_dlq_batches
+            .drain(..)
+            .zip(self.aux_dlq_codes.drain(..))
+            .zip(self.aux_dlq_pre_transform.drain(..))
+            .map(|((rb, codes), is_pre)| (rb, codes, is_pre))
+            .collect()
+    }
+
     pub fn restore_ledgers(&mut self, ledgers: Vec<EpochIronLedger>, next_epoch_id: u64) {
         let mut cumulative = EpochIronLedger::new(0);
         for l in &ledgers { fold_ledger_into(&mut cumulative, l); }

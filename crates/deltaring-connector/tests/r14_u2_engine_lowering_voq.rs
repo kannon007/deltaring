@@ -256,6 +256,7 @@ impl BatchTransformStage for UnorderedZsetStage {
             dlq_batches: Vec::new(),
             dlq_codes: Vec::new(),
             dlq_columns: Vec::new(),
+            dlq_stages: Vec::new(),
             ring_ledger: ledger,
             staged_ring: None,
         })
@@ -560,6 +561,7 @@ fn e_p0_3_fence_passed_advances_epoch_invalidates_c1_across_all_three_call_sites
                     dlq_batches: Vec::new(),
                     dlq_codes: Vec::new(),
                     dlq_columns: Vec::new(),
+                    dlq_stages: Vec::new(),
                     ring_ledger: SyncIronLedger { source_rows: n, sink_committed_rows: n, ..Default::default() },
                     staged_ring: None,
                 })

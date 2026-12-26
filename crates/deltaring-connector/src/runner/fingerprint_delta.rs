@@ -15,7 +15,7 @@ use deltaring_core::DeterministicHasher64;
 use deltaring_state::{sync_parent_dir, StateStore};
 
 use crate::fingerprint::{
-    encode_tracked_key, with_store_commit_lock, StagedKeyDelta, FINGERPRINT_OPERATOR_ID,
+    encode_tracked_key, with_store_commit_lock_result, StagedKeyDelta, FINGERPRINT_OPERATOR_ID,
     MAX_FINGERPRINT_BUCKETS,
 };
 use crate::model::ConnectorError;
@@ -326,7 +326,7 @@ fn apply_delta_to_store(
     delta: &StagedKeyDelta,
 ) -> Result<(), ConnectorError> {
     if delta.is_empty() { return Ok(()); }
-    with_store_commit_lock(store, || -> Result<(), ConnectorError> {
+    with_store_commit_lock_result(store, || -> Result<(), ConnectorError> {
         for (vnode, pk, val_opt) in delta {
             let phys = encode_tracked_key(Some(table_ord), pk);
             match val_opt {

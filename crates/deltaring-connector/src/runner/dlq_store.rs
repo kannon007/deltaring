@@ -23,11 +23,13 @@ use crate::model::ConnectorError;
 use crate::runner::dlq_codec::record_batch_row_to_json;
 
 /// Stage where a DLQ row was isolated, guiding `deltaring dlq replay` on whether to re-run
-/// the stateless transform stage (`PreTransform`) or write directly to sink (`PostTransform`).
+/// the stateless transform stage (`PreTransform`), refuse fail-closed (`InTransform`), or write
+/// directly to sink (`PostTransform`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DlqOriginStage {
     PreTransform,
+    InTransform,
     PostTransform,
 }
 
@@ -35,6 +37,7 @@ impl DlqOriginStage {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PreTransform => "pre_transform",
+            Self::InTransform => "in_transform",
             Self::PostTransform => "post_transform",
         }
     }
@@ -42,6 +45,7 @@ impl DlqOriginStage {
     pub fn parse_opt(raw: Option<&str>) -> Option<Self> {
         match raw {
             Some("pre_transform") => Some(Self::PreTransform),
+            Some("in_transform") => Some(Self::InTransform),
             Some("post_transform") => Some(Self::PostTransform),
             _ => None,
         }

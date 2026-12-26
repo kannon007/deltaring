@@ -204,6 +204,7 @@ impl BatchTransformStage for TrackingJoinStage {
             dlq_batches: vec![],
             dlq_codes: vec![],
             dlq_columns: vec![],
+            dlq_stages: vec![],
             staged_ring: None,
         })
     }
@@ -461,7 +462,7 @@ impl BatchTransformStage for StatefulProbeStage {
         Ok(TransformedEpoch {
             batches: b.to_vec(),
             ring_ledger: SyncIronLedger { source_rows: n, synthesized_rows: 0, sink_committed_rows: n, filtered_rows: 0, aux_dlq_rows: 0 },
-            dlq_batches: vec![], dlq_codes: vec![], dlq_columns: vec![], staged_ring: None,
+            dlq_batches: vec![], dlq_codes: vec![], dlq_columns: vec![], dlq_stages: vec![], staged_ring: None,
         })
     }
     fn publish_staged_epoch(&mut self, _: StagedRingEpoch) -> Result<(), ConnectorError> { Ok(()) }
@@ -953,7 +954,7 @@ impl BatchTransformStage for MaskSpyStage {
         Ok(TransformedEpoch {
             batches: out,
             ring_ledger: SyncIronLedger { source_rows: rows, synthesized_rows: 0, sink_committed_rows: rows, filtered_rows: 0, aux_dlq_rows: 0 },
-            dlq_batches: vec![], dlq_codes: vec![], dlq_columns: vec![], staged_ring: None,
+            dlq_batches: vec![], dlq_codes: vec![], dlq_columns: vec![], dlq_stages: vec![], staged_ring: None,
         })
     }
     fn publish_staged_epoch(&mut self, _: StagedRingEpoch) -> Result<(), ConnectorError> { Ok(()) }

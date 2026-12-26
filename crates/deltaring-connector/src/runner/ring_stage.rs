@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use arrow_schema::SchemaRef;
+use arrow_array::{RecordBatch, RecordBatchOptions};
+use arrow_schema::{Schema, SchemaRef};
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, FrameEnvelope, FrameKind};
 use deltaring_ring::{
     CheckpointCoordinator, DeterministicRingRuntime, StagedRingEpoch,
@@ -14,6 +15,7 @@ use deltaring_ring::{
 use crate::job::config_m2::WatermarkConfig;
 use crate::model::{ChangelogBatch, ConnectorError, TableId, TableSpec};
 use crate::runner::checkpoint_gc::AsyncCheckpointReaper;
+use crate::runner::dlq_store::DlqOriginStage;
 pub use crate::runner::ring_stage_api::{
     combine_ring_and_sink_ledgers, BatchTransformStage, PreRingBatchEnricher, TransformedEpoch,
 };
@@ -27,6 +29,19 @@ use crate::runner::ring_stage_meta::{
 
 pub type WasmReloadFn = Box<dyn FnMut() -> Result<u64, ConnectorError> + Send>;
 pub type SchemaProbeFn = Box<dyn Fn(&SchemaRef) -> Result<SchemaRef, ConnectorError> + Send>;
+
+fn strip_column_if_present(rb: RecordBatch, col_name: &str) -> Result<RecordBatch, ConnectorError> {
+    let sc = rb.schema();
+    let Some((drop_idx, _)) = sc.column_with_name(col_name) else {
+        return Ok(rb);
+    };
+    let indices: Vec<usize> = (0..sc.fields().len()).filter(|&i| i != drop_idx).collect();
+    if indices.is_empty() {
+        let opts = RecordBatchOptions::new().with_row_count(Some(rb.num_rows()));
+        return Ok(RecordBatch::try_new_with_options(Arc::new(Schema::empty()), Vec::new(), &opts)?);
+    }
+    Ok(rb.project(&indices)?)
+}
 
 /// Concrete [`BatchTransformStage`] backed by [`DeterministicRingRuntime`] + optional staged
 /// [`CheckpointCoordinator`] (stateful operators only), optional [`PreRingBatchEnricher`] (`P4`),
@@ -168,7 +183,24 @@ impl RingTransformStage {
                     fail_closed_cols: self.fail_closed_mask_cols.as_ref(),
                 };
                 let committed = self.runtime.drain_committed_with_weights();
-                let dlq = self.runtime.drain_aux_dlq_with_codes();
+                let mut dlq = Vec::new();
+                for (rb, codes, is_pre) in self.runtime.drain_aux_dlq_with_provenance() {
+                    let (rb, stage) = if !self.is_stateful && is_pre {
+                        if self.pre_enricher.is_some() {
+                            match enricher_output_col {
+                                Some(out_col) if in_schema.column_with_name(out_col).is_none() => {
+                                    (strip_column_if_present(rb, out_col)?, DlqOriginStage::PreTransform)
+                                }
+                                _ => (rb, DlqOriginStage::InTransform),
+                            }
+                        } else {
+                            (rb, DlqOriginStage::PreTransform)
+                        }
+                    } else {
+                        (rb, DlqOriginStage::InTransform)
+                    };
+                    dlq.push((rb, codes, stage));
+                }
                 out.push_step_outputs(&meta_ctx, committed, dlq)?;
             }
         }
@@ -215,7 +247,19 @@ impl RingTransformStage {
         }
         ring_ledger.verify_conservation()?;
         let tail_committed = self.runtime.drain_committed_with_weights();
-        let tail_dlq = self.runtime.drain_aux_dlq_with_codes();
+        let tail_dlq = self
+            .runtime
+            .drain_aux_dlq_with_provenance()
+            .into_iter()
+            .map(|(rb, codes, is_pre)| {
+                let st = if !self.is_stateful && is_pre && self.pre_enricher.is_none() {
+                    DlqOriginStage::PreTransform
+                } else {
+                    DlqOriginStage::InTransform
+                };
+                (rb, codes, st)
+            })
+            .collect();
         out.push_tail_outputs(self.pipeline_id, self.table_ord, epoch_id, eff_wm, tail_committed, tail_dlq)?;
 
         let staged_ring = if let Some(ref mut coord) = self.checkpoint_coord {
@@ -229,7 +273,7 @@ impl RingTransformStage {
         Ok(TransformedEpoch {
             batches: out.out_batches, ring_ledger,
             dlq_batches: out.dlq_batches, dlq_codes: out.dlq_codes,
-            dlq_columns: out.dlq_columns, staged_ring,
+            dlq_columns: out.dlq_columns, dlq_stages: out.dlq_stages, staged_ring,
         })
     }
 }

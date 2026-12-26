@@ -317,6 +317,15 @@ impl Drop for ProbeTempDir {
     }
 }
 
+pub(crate) fn reject_in_transform_dlq_replay_err(tbl_name: &str) -> ConnectorError {
+    ConnectorError::PreflightRejected(format!(
+        "DLQ replay refused for '{tbl_name}': rows tagged dlq_stage='in_transform' were captured \
+         mid-pipeline (filtered/synthesized/stateful/in-place-mutated) and cannot be safely replayed \
+         without double-transformation or data corruption; repair the raw source payload and replay \
+         via --input with explicit dlq_stage='pre_transform' or 'post_transform'"
+    ))
+}
+
 pub(crate) fn validate_dlq_replay_job(spec: &JobSpec) -> Result<(), ConnectorError> {
     if spec.transform.as_ref().is_some_and(|t| t.join_route.is_some()) {
         return Err(ConnectorError::PreflightRejected(

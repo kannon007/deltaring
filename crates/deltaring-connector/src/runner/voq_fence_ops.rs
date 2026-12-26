@@ -6,11 +6,14 @@
 use std::time::Instant;
 
 use crate::coordinator::{CappedPopOutcome, TableVoqSegment, TableVoqState};
-use crate::model::{ConnectorError, TableId};
+use crate::model::{CommitGuarantee, ConnectorError, TableId};
 use crate::runner::checkpoint_store::SyncCheckpointStore;
 use crate::runner::crash_recovery::chain_err;
-use crate::runner::pipeline_runner::{abort_window1_orphan_labels, drain_pending_2pc_for_table};
-use crate::runner::voq_driver::MultiTableVoqDriver;
+use crate::runner::pipeline_runner::{
+    abort_window1_orphan_labels, drain_pending_2pc_for_table, recover_table_crash_window,
+};
+use crate::runner::voq_driver::{ManagedTableSink, MultiTableVoqDriver};
+use crate::sink_api::TransactionalTableSink;
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     /// Atomically clears an already-passed non-2PC `InFlightEpochFence` for `tid`:
@@ -112,6 +115,39 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
     }
 
+    /// Best-effort startup crash-window recovery for an already-quarantined sink (standalone or
+    /// routed join `both_q`): commits W2 & aborts W1 immediately when online, or on non-`InvalidInput`
+    /// sink errors reloads `self.ckpt` from disk (preventing resurrection of W2 tokens already
+    /// committed & persisted before W1 failed!) and returns `Ok(true)` so W1/W2 drains upon heal.
+    pub(crate) fn recover_quarantined_sink_best_effort(
+        &mut self,
+        sink: &mut dyn ManagedTableSink,
+        ord: u32,
+    ) -> Result<bool, ConnectorError> {
+        let is_2pc = TransactionalTableSink::capabilities(&*sink).commit_guarantee
+            == CommitGuarantee::TwoPhase;
+        let needs = self.ckpt.has_pending_token_for(sink.table_id())
+            || is_2pc
+            || self.ckpt.inflight_fence_for(sink.table_id()).is_some();
+        if !needs {
+            return Ok(false);
+        }
+        self.ckpt_store.save(&self.ckpt)?;
+        match recover_table_crash_window(sink, &mut self.ckpt_store, self.pipeline_id, ord) {
+            Ok((recovered_ckpt, _, _)) => {
+                self.ckpt = recovered_ckpt;
+                Ok(false)
+            }
+            Err(e @ ConnectorError::InvalidInput(_)) => Err(e),
+            Err(_) => {
+                if let Some(reloaded) = self.ckpt_store.load()? {
+                    self.ckpt = reloaded;
+                }
+                Ok(is_2pc || self.ckpt.inflight_fence_for(sink.table_id()).is_some())
+            }
+        }
+    }
+
     /// Drains any pending 2PC Window-2 token and aborts Window-1 orphan labels (incl. `_r1..=_rN`)
     /// for `source_table`, advancing VOQ committed cursors strictly after sink commit succeeds.
     pub(crate) fn drain_window2_pending_for_table(
@@ -119,6 +155,8 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         source_table: &TableId,
     ) -> Result<(), ConnectorError> {
         if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
+            let sink_key = target_sink_id.canonical_key();
+            let mut aborted_w1 = false;
             let drained = if let Some(slot) = self.routed_sinks.get_mut(&target_sink_id) {
                 let d = drain_pending_2pc_for_table(&mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store)?;
                 if slot.needs_window1_abort {
@@ -126,6 +164,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         &mut *slot.sink, &self.ckpt, self.pipeline_id, slot.table_ord,
                     )?;
                     slot.needs_window1_abort = false;
+                    aborted_w1 = true;
                 }
                 if d > 0 {
                     slot.transform.publish_pending_w2_epoch()?;
@@ -134,13 +173,22 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             } else {
                 0
             };
+            let legs: Vec<TableId> = self
+                .route_to_table
+                .iter()
+                .filter(|(_, tgt)| *tgt == &target_sink_id)
+                .map(|(src, _)| src.clone())
+                .collect();
+            if aborted_w1
+                && legs.iter().all(|leg| {
+                    matches!(self.voq.table_state(leg), Some(TableVoqState::Quarantined { .. }))
+                })
+                && (self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some()
+                    || self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some())
+            {
+                self.ckpt_store.save(&self.ckpt)?;
+            }
             if drained > 0 {
-                let legs: Vec<TableId> = self
-                    .route_to_table
-                    .iter()
-                    .filter(|(_, tgt)| *tgt == &target_sink_id)
-                    .map(|(src, _)| src.clone())
-                    .collect();
                 for leg in legs {
                     if let Some(cur) = self
                         .ckpt
@@ -158,12 +206,22 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let Some(entry) = self.tables.get_mut(source_table) else {
             return Ok(());
         };
+        let sink_key = entry.sink.table_id().canonical_key();
         let drained = drain_pending_2pc_for_table(&mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+        let mut aborted_w1 = false;
         if entry.needs_window1_abort {
             let _ = abort_window1_orphan_labels(
                 &mut *entry.sink, &self.ckpt, self.pipeline_id, entry.table_ord,
             )?;
             entry.needs_window1_abort = false;
+            aborted_w1 = true;
+        }
+        if aborted_w1
+            && matches!(self.voq.table_state(source_table), Some(TableVoqState::Quarantined { .. }))
+            && (self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some()
+                || self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some())
+        {
+            self.ckpt_store.save(&self.ckpt)?;
         }
         if drained > 0 {
             if let Some(fp) = self.fingerprints.get_mut(source_table) {
@@ -186,11 +244,18 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         Ok(())
     }
 
-    /// Best-effort single pass per flush round to commit pending 2PC Window-2 tokens held by
-    /// quarantined tables once their sink recovers, without blocking healthy siblings.
+    /// Best-effort single pass per flush round to commit pending 2PC Window-2 tokens and abort
+    /// deferred Window-1 orphan labels held by quarantined tables once their sink recovers,
+    /// without blocking healthy siblings.
     pub(crate) fn best_effort_drain_quarantined_w2(&mut self) {
         for tid in self.quarantined_table_ids() {
-            if self.has_pending_w2_for_source(&tid) {
+            let needs_w1 = self.tables.get(&tid).is_some_and(|e| e.needs_window1_abort)
+                || self
+                    .route_to_table
+                    .get(&tid)
+                    .and_then(|s| self.routed_sinks.get(s))
+                    .is_some_and(|slot| slot.needs_window1_abort);
+            if self.has_pending_w2_for_source(&tid) || needs_w1 {
                 let _ = self.drain_window2_pending_for_table(&tid);
             }
         }

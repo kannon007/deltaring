@@ -100,15 +100,21 @@ pub fn run_table_snapshot_sync_with_options<
     if let Some(stage) = opts.transform.as_deref_mut() { stage.reconcile_on_startup(cur_table_epoch)?; }
 
     let src_spec = source.table_spec(source_table)?;
-    if cfg.read_mode == ReadMode::IncrementalBatch
-        && src_spec.pk_columns.is_empty()
-        && source.incremental_high_water(source_table)?.is_none()
-    {
-        return Err(ConnectorError::PreflightRejected(format!(
-            "IncrementalBatch on keyless RDBMS table '{}' requires a primary key or snapshot lineage",
-            src_spec.id
-        )));
-    }
+    let has_lineage_prop = src_spec.properties.contains_key("deltaring.incremental_lineage");
+    let inc_high_water = if cfg.read_mode == ReadMode::IncrementalBatch {
+        let since = existing_prog.as_ref().and_then(|p| p.committed_cursor.as_ref());
+        source.configure_incremental_from(source_table, since)?;
+        let hw = source.incremental_high_water(source_table)?;
+        if src_spec.pk_columns.is_empty() && hw.is_none() && !has_lineage_prop {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "IncrementalBatch on keyless RDBMS table '{}' requires a primary key or snapshot lineage",
+                src_spec.id
+            )));
+        }
+        hw
+    } else {
+        None
+    };
     let effective_src_spec = match opts.transform.as_deref_mut() {
         Some(stage) => stage.output_table_spec(&src_spec)?,
         None => src_spec.clone(),
@@ -136,13 +142,10 @@ pub fn run_table_snapshot_sync_with_options<
 
     if prev_completed && cfg.read_mode == ReadMode::SnapshotThenCdc { return Ok((report, false)); }
 
-    let mut inc_high_water: Option<OpaqueCursor> = None;
     let (mut split_cur, mut first_split, mut splits_this_run) = if cfg.read_mode == ReadMode::IncrementalBatch {
         let since = existing_prog.as_ref().and_then(|p| p.committed_cursor.as_ref());
-        source.configure_incremental_from(source_table, since)?;
-        inc_high_water = source.incremental_high_water(source_table)?;
         let initial_cur = if prev_completed {
-            if inc_high_water.is_some() { None }
+            if inc_high_water.is_some() || has_lineage_prop { None }
             else { since.filter(|c| !c.is_monotonic()).map(|c| SplitCursor(c.raw_bytes().to_vec())) }
         } else {
             existing_prog.as_ref().and_then(|p| p.split_cursor.clone())

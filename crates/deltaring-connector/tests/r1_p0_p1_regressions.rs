@@ -379,7 +379,7 @@ impl BatchTransformStage for FailClosedSpyStage {
         Ok(TransformedEpoch {
             batches: out_batches,
             ring_ledger: deltaring_connector::SyncIronLedger { source_rows: rows, sink_committed_rows: rows, ..Default::default() },
-            dlq_batches: Vec::new(), dlq_codes: Vec::new(), dlq_columns: Vec::new(), staged_ring: None,
+            dlq_batches: Vec::new(), dlq_codes: Vec::new(), dlq_columns: Vec::new(), dlq_stages: Vec::new(), staged_ring: None,
         })
     }
     fn publish_staged_epoch(&mut self, _: deltaring_ring::StagedRingEpoch) -> Result<(), ConnectorError> { Ok(()) }

@@ -219,23 +219,23 @@ pub(crate) fn mask_column_with_rule(
     if let MaskRuleKind::HmacInt64 { domain } = kind {
         let hk = DomainHmacKey::new(key, domain.as_deref().unwrap_or(default_domain));
         if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-            let arr = if a.null_count() == 0 {
+            let arr = if batch.dlq_mask.is_none() && a.null_count() == 0 {
                 Int64Array::from_iter_values(a.values().iter().map(|v| hk.token_i64(&v.to_le_bytes())))
             } else {
                 Int64Array::from_iter((0..rows).map(|r| {
-                    (!a.is_null(r)).then(|| hk.token_i64(&a.value(r).to_le_bytes()))
+                    (!a.is_null(r) && batch.is_row_valid(r)).then(|| hk.token_i64(&a.value(r).to_le_bytes()))
                 }))
             };
             return Ok((Arc::new(arr), DataType::Int64));
         }
         if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
-            let arr = if a.null_count() == 0 {
+            let arr = if batch.dlq_mask.is_none() && a.null_count() == 0 {
                 Int64Array::from_iter_values(a.values().iter().map(|v| {
                     hk.token_i64(&i64::from(*v).to_le_bytes())
                 }))
             } else {
                 Int64Array::from_iter((0..rows).map(|r| {
-                    (!a.is_null(r)).then(|| hk.token_i64(&i64::from(a.value(r)).to_le_bytes()))
+                    (!a.is_null(r) && batch.is_row_valid(r)).then(|| hk.token_i64(&i64::from(a.value(r)).to_le_bytes()))
                 }))
             };
             return Ok((Arc::new(arr), DataType::Int64));
@@ -258,10 +258,14 @@ pub(crate) fn mask_column_with_rule(
             return Ok((Arc::new(Float64Array::from(out)), DataType::Float64));
         }
         if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-            let vals: Vec<Option<i64>> = (0..rows)
-                .map(|r| (!a.is_null(r)).then(|| hk.perturb_i64(a.value(r), *max_pct)))
-                .collect();
-            return Ok((Arc::new(Int64Array::from(vals)), DataType::Int64));
+            let arr = if batch.dlq_mask.is_none() && a.null_count() == 0 {
+                Int64Array::from_iter_values(a.values().iter().map(|v| hk.perturb_i64(*v, *max_pct)))
+            } else {
+                Int64Array::from_iter((0..rows).map(|r| {
+                    (!a.is_null(r) && batch.is_row_valid(r)).then(|| hk.perturb_i64(a.value(r), *max_pct))
+                }))
+            };
+            return Ok((Arc::new(arr), DataType::Int64));
         }
         if let Some(a) = col.as_any().downcast_ref::<Decimal128Array>() {
             let (p, s) = (a.precision(), a.scale());
@@ -378,4 +382,108 @@ pub(crate) fn mask_column_with_rule(
         }
     }
     Ok((Arc::new(b.finish()), DataType::Utf8View))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{Field, Schema};
+    use deltaring_core::FrameEnvelope;
+
+    use super::*;
+
+    #[test]
+    fn r3e_p1_1_hmac_int64_and_numeric_perturb_i64_skip_dlq_rows_with_null() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k64", DataType::Int64, false),
+            Field::new("k32", DataType::Int32, false),
+            Field::new("amt", DataType::Int64, false),
+        ]));
+        let rb = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![100i64, 200])),
+                Arc::new(Int32Array::from(vec![10i32, 20])),
+                Arc::new(Int64Array::from(vec![1000i64, 2000])),
+            ],
+        )
+        .unwrap();
+        let mut pre_dlq = LazyDlqBuilder::new(2);
+        pre_dlq.mark_dirty(1, DlqErrorCode::CastOrNumericOverflow);
+        let (mask, entries) = pre_dlq.finish();
+        let mut batch = DeltaBatch::try_new(
+            FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, 2),
+            rb.clone(),
+            mask,
+            None,
+        )
+        .unwrap();
+        batch.dlq_entries = entries;
+
+        let key = b"ephem_r3_priv_eval_test_key_0123";
+        let mut dlq = LazyDlqBuilder::new(2);
+
+        let (h64, dt64) = mask_column_with_rule(
+            "k64",
+            rb.column(0),
+            &MaskRuleKind::HmacInt64 { domain: None },
+            key,
+            "pii",
+            &batch,
+            &mut dlq,
+        )
+        .unwrap();
+        assert_eq!(dt64, DataType::Int64);
+        let h64a = h64.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(!h64a.is_null(0));
+        assert!(h64a.is_null(1), "HmacInt64(Int64) MUST emit NULL for already-DLQ'd row");
+
+        let (h32, dt32) = mask_column_with_rule(
+            "k32",
+            rb.column(1),
+            &MaskRuleKind::HmacInt64 { domain: None },
+            key,
+            "pii",
+            &batch,
+            &mut dlq,
+        )
+        .unwrap();
+        assert_eq!(dt32, DataType::Int64);
+        let h32a = h32.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(!h32a.is_null(0));
+        assert!(h32a.is_null(1), "HmacInt64(Int32) MUST emit NULL for already-DLQ'd row");
+
+        let (p64, dtp) = mask_column_with_rule(
+            "amt",
+            rb.column(2),
+            &MaskRuleKind::NumericPerturb { max_pct: 0.1, domain: None },
+            key,
+            "pii",
+            &batch,
+            &mut dlq,
+        )
+        .unwrap();
+        assert_eq!(dtp, DataType::Int64);
+        let p64a = p64.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(!p64a.is_null(0));
+        assert!(p64a.is_null(1), "NumericPerturb(Int64) MUST emit NULL for already-DLQ'd row");
+
+        // Verify clean fast-path produces exact identical row-0 token/perturbation.
+        let clean_batch =
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 100, 1, 2), rb.clone(), None, None)
+                .unwrap();
+        let (clean_h64, _) = mask_column_with_rule(
+            "k64",
+            rb.column(0),
+            &MaskRuleKind::HmacInt64 { domain: None },
+            key,
+            "pii",
+            &clean_batch,
+            &mut dlq,
+        )
+        .unwrap();
+        assert_eq!(
+            clean_h64.as_any().downcast_ref::<Int64Array>().unwrap().value(0),
+            h64a.value(0)
+        );
+    }
 }

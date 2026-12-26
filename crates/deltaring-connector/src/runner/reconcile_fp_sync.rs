@@ -16,7 +16,8 @@ use deltaring_core::deterministic_hash64;
 use deltaring_state::{write_file_atomic, FjallStateStore, StateStore};
 
 use crate::fingerprint::{
-    encode_tracked_key, with_store_commit_lock, FINGERPRINT_OPERATOR_ID, MAX_FINGERPRINT_BUCKETS,
+    encode_tracked_key, with_store_commit_lock_result, FINGERPRINT_OPERATOR_ID,
+    MAX_FINGERPRINT_BUCKETS,
 };
 use crate::job::JobSpec;
 use crate::model::{ConnectorError, TableId, TableSpec};
@@ -153,7 +154,7 @@ fn sync_key_tracked_vnodes(
         by_vnode.entry(vnode).or_default().push((pk.as_slice(), row_hash));
     }
 
-    with_store_commit_lock(store, || -> Result<(), ConnectorError> {
+    with_store_commit_lock_result(store, || -> Result<(), ConnectorError> {
         let mut wrote = false;
         for &vnode in drifted_vnodes {
             let mut cursor: Option<Vec<u8>> = None;
@@ -249,7 +250,7 @@ pub fn purge_table_fingerprint_keys(
     if to_delete.is_empty() {
         return Ok(0);
     }
-    with_store_commit_lock(store, || -> Result<(), ConnectorError> {
+    with_store_commit_lock_result(store, || -> Result<(), ConnectorError> {
         for (vnode, keys) in &to_delete {
             for chunk in keys.chunks(KEY_SYNC_PAGE_ITEMS) {
                 let batch: Vec<(&[u8], Option<&[u8]>)> =
@@ -393,4 +394,93 @@ pub fn render_reconcile_csv(report: &ReconcileReport) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use deltaring_core::CoreError;
+    use deltaring_state::MemStateStore;
+
+    use super::*;
+
+    struct FailOnNthWriteStore {
+        inner: MemStateStore,
+        writes: AtomicUsize,
+        fail_on_write: usize,
+        rollbacks: AtomicUsize,
+    }
+
+    impl StateStore for FailOnNthWriteStore {
+        fn get(&self, v: u16, s: u16, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
+            self.inner.get(v, s, k)
+        }
+        fn multi_get(
+            &self, v: u16, s: u16, ks: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>,
+        ) -> Result<(), CoreError> {
+            self.inner.multi_get(v, s, ks, out)
+        }
+        fn prefix_scan(&self, v: u16, s: u16, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+            self.inner.prefix_scan(v, s, p)
+        }
+        fn write_batch(&self, v: u16, s: u16, m: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_on_write {
+                return Err(CoreError::StateStore("injected mid-sync write_batch failure".into()));
+            }
+            self.inner.write_batch(v, s, m)
+        }
+        fn commit_epoch(&self, ep: u64) -> Result<(), CoreError> { self.inner.commit_epoch(ep) }
+        fn rollback_uncommitted(&self) -> Result<(), CoreError> {
+            self.rollbacks.fetch_add(1, Ordering::SeqCst);
+            self.inner.rollback_uncommitted()
+        }
+        fn recover_to_epoch(&self, ep: u64) -> Result<(), CoreError> { self.inner.recover_to_epoch(ep) }
+        fn committed_epoch(&self) -> Result<u64, CoreError> { self.inner.committed_epoch() }
+        fn evict_cold_cache(&self) -> Result<u64, CoreError> { self.inner.evict_cold_cache() }
+    }
+
+    #[test]
+    fn r3e_p1_2_sync_key_tracked_vnodes_rolls_back_overlay_on_mid_write_failure() {
+        let store = FailOnNthWriteStore {
+            inner: MemStateStore::new(),
+            writes: AtomicUsize::new(0),
+            fail_on_write: 2,
+            rollbacks: AtomicUsize::new(0),
+        };
+        let table_ord = 7u32;
+        let vnodes = 8u32;
+        // Find two PKs landing on distinct vnodes so vnode A writes (call #1) and vnode B fails (call #2).
+        let pk_a = b"pk_alpha".to_vec();
+        let va = (deterministic_hash64(&pk_a) % u64::from(vnodes)) as u16;
+        let mut pk_b = b"pk_beta_0".to_vec();
+        let mut vb = (deterministic_hash64(&pk_b) % u64::from(vnodes)) as u16;
+        let mut salt = 1u32;
+        while vb == va {
+            pk_b = format!("pk_beta_{salt}").into_bytes();
+            vb = (deterministic_hash64(&pk_b) % u64::from(vnodes)) as u16;
+            salt += 1;
+        }
+        let mut repaired = BTreeMap::new();
+        repaired.insert(pk_a.clone(), 0x1111u64);
+        repaired.insert(pk_b.clone(), 0x2222u64);
+
+        let err = sync_key_tracked_vnodes(&store, table_ord, vnodes, &[va, vb], &repaired).unwrap_err();
+        assert!(err.to_string().contains("injected mid-sync"));
+        assert_eq!(store.rollbacks.load(Ordering::SeqCst), 1, "must rollback uncommitted overlay under lock");
+
+        // Now commit an unrelated sibling key on the same store -> rolled-back `pk_a` MUST NOT leak!
+        let sib_key = encode_tracked_key(Some(99), b"sib");
+        store.inner.write_batch(va, FINGERPRINT_OPERATOR_ID, &[(&sib_key, Some(&0x9999u64.to_le_bytes()))]).unwrap();
+        let next_ep = store.inner.committed_epoch().unwrap() + 1;
+        store.inner.commit_epoch(next_ep).unwrap();
+
+        let leaked = store.inner.get(va, FINGERPRINT_OPERATOR_ID, &encode_tracked_key(Some(table_ord), &pk_a)).unwrap();
+        assert_eq!(leaked, None, "rolled-back pk_a from failed sync_key_tracked_vnodes MUST NOT leak into next commit");
+        assert_eq!(
+            store.inner.get(va, FINGERPRINT_OPERATOR_ID, &sib_key).unwrap(),
+            Some(0x9999u64.to_le_bytes().to_vec())
+        );
+    }
 }

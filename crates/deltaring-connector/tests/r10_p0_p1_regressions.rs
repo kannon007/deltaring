@@ -369,6 +369,7 @@ impl BatchTransformStage for CountingTransformStage {
             dlq_batches: Vec::new(),
             dlq_codes: Vec::new(),
             dlq_columns: Vec::new(),
+            dlq_stages: Vec::new(),
             staged_ring: None,
         })
     }

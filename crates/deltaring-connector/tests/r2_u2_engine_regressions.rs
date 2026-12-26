@@ -84,6 +84,7 @@ struct SinkState {
     commits: usize,
     fail_next_commits: usize,
     fail_commits_permanently: bool,
+    fail_aborts: bool,
     fail_next_prepares: usize,
     rows: BTreeMap<i64, Option<String>>,
 }
@@ -168,7 +169,11 @@ impl TransactionalTableSink for ScriptedSink {
     }
     fn abort_by_label(&mut self, txn_label: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.staged.clear();
-        self.st.lock().unwrap().aborted_labels.push(txn_label.to_string());
+        let mut g = self.st.lock().unwrap();
+        if g.fail_aborts {
+            return Err(ConnectorError::Transport("injected abort_by_label offline failure".into()));
+        }
+        g.aborted_labels.push(txn_label.to_string());
         Ok(())
     }
 }
@@ -1240,4 +1245,459 @@ fn e_p1_6_atomic_fingerprint_commit_overwrite_no_deadlock_and_coercion_missing_c
     let (aligned, dlq) = align_batch_to_sink_spec(&qb, &dst_spec, Some(&[true, true]), true).unwrap();
     assert!(dlq.is_none(), "missing source col under partial mask MUST have col_active=false (no false DLQ via m[dst_idx])");
     assert_eq!(aligned.dlq_count(), 0);
+}
+
+// =========================================================================
+// 10. R3E-P1-1: RingTransformStage Enricher Column Strip vs In-Place Overwrite Provenance
+// =========================================================================
+
+#[test]
+fn r3e_p1_1_ring_stage_enricher_new_col_strips_pre_transform_and_overwrite_tags_in_transform() {
+    use deltaring_connector::PreRingBatchEnricher;
+    use deltaring_core::{CartridgeContract, LazyDlqBuilder};
+    use deltaring_ring::{EvalContext, OperatorCartridge};
+    use deltaring_state::VNodeState;
+
+    struct Enricher {
+        out_col: &'static str,
+    }
+    impl PreRingBatchEnricher for Enricher {
+        fn enrich_batch(&mut self, batch: DeltaBatch) -> Result<DeltaBatch, ConnectorError> {
+            let n = batch.num_rows();
+            let arr = Arc::new(StringViewArray::from(vec![Some("enriched"); n]));
+            Ok(batch.with_column_nullable(self.out_col, arr, true)?)
+        }
+        fn output_column_name(&self) -> Option<&str> { Some(self.out_col) }
+    }
+
+    struct FailRow1Op;
+    impl OperatorCartridge for FailRow1Op {
+        fn contract(&self) -> CartridgeContract {
+            CartridgeContract {
+                name: "fail_row1",
+                read_columns: &["val"],
+                write_columns: &["val"],
+                is_associative: false,
+                is_deterministic: true,
+            }
+        }
+        fn process(&mut self, _: &mut EvalContext, mut batch: DeltaBatch, _: &mut VNodeState) -> Result<DeltaBatch, CoreError> {
+            let mut dlq = LazyDlqBuilder::new(batch.num_rows());
+            dlq.mark_dirty(1, DlqErrorCode::WasmTrap);
+            let (mask, mut entries) = dlq.finish();
+            batch.dlq_mask = mask;
+            batch.dlq_entries.append(&mut entries);
+            batch.envelope.flags |= frame_flags::HAS_DLQ_MASK;
+            Ok(batch)
+        }
+    }
+
+    let tid = TableId::new("public", "enr_t");
+    let cb = ChangelogBatch::from_deltaring(mk_kv_batch(&[1, 2], &[Some("ok"), Some("bad")], None, 100));
+
+    // (a) Enricher adds NEW column `extra_tag` (not in in_schema) -> stripped from DLQ & tagged PreTransform!
+    let rt_add = DeterministicRingRuntime::new(None, vec![Box::new(FailRow1Op)], None);
+    let mut stage_add = RingTransformStage::new(95, 1, false, rt_add, None)
+        .with_pre_enricher(Box::new(Enricher { out_col: "extra_tag" }));
+    let tr_add = stage_add.transform_and_stage_epoch(&tid, 1, std::slice::from_ref(&cb)).unwrap();
+    assert_eq!(tr_add.dlq_stages, vec![DlqOriginStage::PreTransform]);
+    assert!(
+        tr_add.dlq_batches[0].schema().column_with_name("extra_tag").is_none(),
+        "newly appended enricher_output_col MUST be stripped from PreTransform DLQ batch"
+    );
+
+    // (b) Enricher overwrites EXISTING column `val` (present in in_schema) -> tagged InTransform!
+    let rt_ov = DeterministicRingRuntime::new(None, vec![Box::new(FailRow1Op)], None);
+    let mut stage_ov = RingTransformStage::new(96, 1, false, rt_ov, None)
+        .with_pre_enricher(Box::new(Enricher { out_col: "val" }));
+    let tr_ov = stage_ov.transform_and_stage_epoch(&tid, 1, &[cb]).unwrap();
+    assert_eq!(
+        tr_ov.dlq_stages,
+        vec![DlqOriginStage::InTransform],
+        "in-place enricher column overwrite MUST tag ring DLQ as InTransform"
+    );
+}
+
+// =========================================================================
+// 11. R3E-P1-2: Fjall/Overlay Auto-Rollback on purge_table_fingerprint_keys & apply_delta_to_store
+// =========================================================================
+
+#[test]
+fn r3e_p1_2_overlay_rollback_on_purge_and_reconcile_delta_failure() {
+    use deltaring_connector::{
+        encode_fingerprint_file, encode_key_delta_framed, fingerprint_delta_path,
+        fingerprint_staged_path, purge_table_fingerprint_keys, reconcile_staged_fingerprint_file,
+        FINGERPRINT_OPERATOR_ID,
+    };
+
+    struct FailNthWriteOverlayStore {
+        inner: MemStateStore,
+        writes: AtomicUsize,
+        fail_on: AtomicUsize,
+        rollbacks: AtomicUsize,
+    }
+    impl StateStore for FailNthWriteOverlayStore {
+        fn get(&self, v: u16, s: u16, k: &[u8]) -> Result<Option<Vec<u8>>, CoreError> { self.inner.get(v, s, k) }
+        fn multi_get(&self, v: u16, s: u16, ks: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> {
+            self.inner.multi_get(v, s, ks, out)
+        }
+        fn prefix_scan(&self, v: u16, s: u16, p: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, CoreError> {
+            self.inner.prefix_scan(v, s, p)
+        }
+        fn write_batch(&self, v: u16, s: u16, m: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
+            let cur = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            let tgt = self.fail_on.load(Ordering::SeqCst);
+            if tgt > 0 && cur == tgt {
+                return Err(CoreError::StateStore("injected mid-batch overlay write failure".into()));
+            }
+            self.inner.write_batch(v, s, m)
+        }
+        fn commit_epoch(&self, ep: u64) -> Result<(), CoreError> { self.inner.commit_epoch(ep) }
+        fn rollback_uncommitted(&self) -> Result<(), CoreError> {
+            self.rollbacks.fetch_add(1, Ordering::SeqCst);
+            self.inner.rollback_uncommitted()
+        }
+        fn recover_to_epoch(&self, ep: u64) -> Result<(), CoreError> { self.inner.recover_to_epoch(ep) }
+        fn committed_epoch(&self) -> Result<u64, CoreError> { self.inner.committed_epoch() }
+        fn evict_cold_cache(&self) -> Result<u64, CoreError> { self.inner.evict_cold_cache() }
+    }
+
+    let mk_key = |ord: u32, pk: &[u8]| {
+        let mut k = ord.to_be_bytes().to_vec();
+        k.extend_from_slice(pk);
+        k
+    };
+
+    // (a) purge_table_fingerprint_keys fails on vnode 1 write -> rolls back vnode 0 delete!
+    let store = FailNthWriteOverlayStore {
+        inner: MemStateStore::new(),
+        writes: AtomicUsize::new(0),
+        fail_on: AtomicUsize::new(0),
+        rollbacks: AtomicUsize::new(0),
+    };
+    let k0 = mk_key(1, b"k0");
+    let k1 = mk_key(1, b"k1");
+    store.inner.write_batch(0, FINGERPRINT_OPERATOR_ID, &[(&k0, Some(&11u64.to_le_bytes()))]).unwrap();
+    store.inner.write_batch(1, FINGERPRINT_OPERATOR_ID, &[(&k1, Some(&22u64.to_le_bytes()))]).unwrap();
+    store.inner.commit_epoch(1).unwrap();
+
+    store.writes.store(0, Ordering::SeqCst);
+    store.fail_on.store(2, Ordering::SeqCst);
+    assert!(purge_table_fingerprint_keys(&store, 1, 4).is_err());
+    assert_eq!(store.rollbacks.load(Ordering::SeqCst), 1);
+
+    // Next clean commit on sibling table 99 MUST NOT commit the failed delete of k0!
+    let sib = mk_key(99, b"sib");
+    store.inner.write_batch(0, FINGERPRINT_OPERATOR_ID, &[(&sib, Some(&99u64.to_le_bytes()))]).unwrap();
+    store.inner.commit_epoch(2).unwrap();
+    assert_eq!(
+        store.inner.get(0, FINGERPRINT_OPERATOR_ID, &k0).unwrap(),
+        Some(11u64.to_le_bytes().to_vec()),
+        "rolled-back purge deletion on vnode 0 MUST NOT leak into next clean commit"
+    );
+
+    // (b) reconcile_staged_fingerprint_file -> apply_delta_to_store fails mid-delta -> rolls back key 0!
+    let dir = ScopedTempDir::new("r3e_p1_2_delta_rb");
+    std::fs::create_dir_all(dir.path().join("fingerprints")).unwrap();
+    let staged_fp = encode_fingerprint_file(3, &[0u64; 4]).unwrap();
+    std::fs::write(fingerprint_staged_path(dir.path(), 2), staged_fp).unwrap();
+    let staged_kd = encode_key_delta_framed(
+        &vec![(0, b"d0".to_vec(), Some(101u64)), (1, b"d1".to_vec(), Some(202u64))],
+        false,
+    );
+    std::fs::write(fingerprint_delta_path(dir.path(), 2), staged_kd).unwrap();
+
+    store.writes.store(0, Ordering::SeqCst);
+    store.fail_on.store(2, Ordering::SeqCst);
+    assert!(reconcile_staged_fingerprint_file(dir.path(), 2, 3, Some(&store)).is_err());
+    assert_eq!(store.rollbacks.load(Ordering::SeqCst), 2);
+
+    let sib2 = mk_key(98, b"sib2");
+    store.inner.write_batch(0, FINGERPRINT_OPERATOR_ID, &[(&sib2, Some(&88u64.to_le_bytes()))]).unwrap();
+    store.inner.commit_epoch(3).unwrap();
+    assert_eq!(
+        store.inner.get(0, FINGERPRINT_OPERATOR_ID, &mk_key(2, b"d0")).unwrap(),
+        None,
+        "rolled-back apply_delta_to_store write on vnode 0 MUST NOT leak into next clean commit"
+    );
+}
+
+// =========================================================================
+// 12. R3C-P1-11: Keyless Incremental Lineage Preflight & Single High-Water Query Order
+// =========================================================================
+
+#[test]
+fn r3c_p1_11_keyless_incremental_lineage_preflight_and_single_high_water_call() {
+    use deltaring_connector::run_table_snapshot_sync;
+
+    struct CountingKeylessSource {
+        spec: TableSpec,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+    }
+    impl SourceMetadata for CountingKeylessSource {
+        fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+        fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
+            Ok(vec![self.spec.id.clone()])
+        }
+        fn table_spec(&mut self, _: &TableId) -> Result<TableSpec, ConnectorError> { Ok(self.spec.clone()) }
+    }
+    impl SplitEnumerator for CountingKeylessSource {
+        fn next_split(&mut self, _: &TableSpec, _: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+            Ok(None)
+        }
+        fn configure_incremental_from(&mut self, _: &TableId, _: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
+            self.calls.lock().unwrap().push("configure_incremental_from");
+            Ok(())
+        }
+        fn incremental_high_water(&mut self, _: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
+            self.calls.lock().unwrap().push("incremental_high_water");
+            Ok(None)
+        }
+    }
+    impl SplitReader for CountingKeylessSource {
+        fn read_split(&mut self, _: &TableSpec, _: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    struct DdlCountingSink {
+        inner: ScriptedSink,
+        ddl_calls: Arc<AtomicUsize>,
+    }
+    impl SinkSchemaAdmin for DdlCountingSink {
+        fn capabilities(&self) -> SinkCapabilities { SinkSchemaAdmin::capabilities(&self.inner) }
+        fn inspect_table(&mut self, t: &TableId) -> Result<Option<TableSpec>, ConnectorError> {
+            self.ddl_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.inspect_table(t)
+        }
+        fn apply_plan(&mut self, t: &TableId, p: &TableSchemaPlan) -> Result<(), ConnectorError> {
+            self.ddl_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.apply_plan(t, p)
+        }
+    }
+    impl TransactionalTableSink for DdlCountingSink {
+        fn table_id(&self) -> &TableId { self.inner.table_id() }
+        fn capabilities(&self) -> SinkCapabilities { TransactionalTableSink::capabilities(&self.inner) }
+        fn begin_epoch(&mut self, l: &str, e: u64, m: WriteMode) -> Result<(), ConnectorError> { self.inner.begin_epoch(l, e, m) }
+        fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> { self.inner.write_op(op) }
+        fn prepare_epoch(&mut self, l: &str, e: u64) -> Result<PreparedToken, ConnectorError> { self.inner.prepare_epoch(l, e) }
+        fn commit_epoch(&mut self, t: &PreparedToken) -> Result<SinkReceipt, ConnectorError> { self.inner.commit_epoch(t) }
+        fn abort_by_label(&mut self, l: &str, t: Option<&PreparedToken>) -> Result<(), ConnectorError> { self.inner.abort_by_label(l, t) }
+    }
+
+    let tid = TableId::new("public", "keyless_events");
+    let caps = sink_caps(CommitGuarantee::IdempotentReplay, false, false, false);
+    let cfg = SyncRunnerConfig {
+        pipeline_id: 111,
+        table_ord: 1,
+        read_mode: ReadMode::IncrementalBatch,
+        write_mode: WriteMode::Append,
+        ..Default::default()
+    };
+
+    // (a) Keyless source WITH `deltaring.incremental_lineage=watermark` returning high_water=None:
+    //     passes preflight with 0 splits and invokes configure_incremental_from -> incremental_high_water ONCE!
+    let mut spec_lineage = TableSpec::new(tid.clone(), kv_schema(), Vec::new());
+    spec_lineage.properties.insert("deltaring.incremental_lineage".into(), "watermark".into());
+    let calls_ok = Arc::new(Mutex::new(Vec::new()));
+    let mut src_ok = CountingKeylessSource { spec: spec_lineage.clone(), calls: Arc::clone(&calls_ok) };
+    let (inner_ok, _) = ScriptedSink::new(tid.clone(), spec_lineage, caps);
+    let mut sink_ok = DdlCountingSink { inner: inner_ok, ddl_calls: Arc::new(AtomicUsize::new(0)) };
+    let mut ck_ok = MemorySyncCheckpointStore::default();
+    let rep = run_table_snapshot_sync(&mut src_ok, &tid, &mut sink_ok, &mut ck_ok, None, &cfg).unwrap();
+    assert_eq!(rep.splits_committed, 0);
+    assert_eq!(
+        *calls_ok.lock().unwrap(),
+        vec!["configure_incremental_from", "incremental_high_water"],
+        "must call configure_incremental_from BEFORE single incremental_high_water query"
+    );
+
+    // (b) Keyless RDBMS source WITHOUT lineage property returning high_water=None:
+    //     MUST fail closed with PreflightRejected BEFORE executing any sink DDL!
+    let spec_plain = TableSpec::new(tid.clone(), kv_schema(), Vec::new());
+    let calls_rej = Arc::new(Mutex::new(Vec::new()));
+    let mut src_rej = CountingKeylessSource { spec: spec_plain.clone(), calls: Arc::clone(&calls_rej) };
+    let (inner_rej, _) = ScriptedSink::new(tid.clone(), spec_plain, caps);
+    let ddl_rej = Arc::new(AtomicUsize::new(0));
+    let mut sink_rej = DdlCountingSink { inner: inner_rej, ddl_calls: Arc::clone(&ddl_rej) };
+    let mut ck_rej = MemorySyncCheckpointStore::default();
+    let err = run_table_snapshot_sync(&mut src_rej, &tid, &mut sink_rej, &mut ck_rej, None, &cfg).unwrap_err();
+    assert!(matches!(err, ConnectorError::PreflightRejected(_)), "got {err:?}");
+    assert_eq!(ddl_rej.load(Ordering::SeqCst), 0, "rejected keyless table must execute ZERO sink DDL");
+}
+
+// =========================================================================
+// 13. R2V-1: Quarantined 2PC Offline Startup Isolation, Zero W2 Resurrection & Deferred W1/W2 Heal
+// =========================================================================
+
+#[test]
+fn r2v_1_quarantined_2pc_offline_startup_no_w2_resurrection_and_heal_standalone_and_routed() {
+    use deltaring_connector::{PendingSinkCommit, TableVoqState};
+
+    let caps_2pc = sink_caps(CommitGuarantee::TwoPhase, false, false, true);
+
+    // --- Part A: Standalone offline quarantined 2PC sink + healthy sibling + deferred W1 heal ---
+    let dir_a = ScopedTempDir::new("r2v_1_standalone_offline");
+    let ckpt_a = dir_a.join("ckpt");
+    let t_dead = TableId::new("public", "dead_2pc");
+    let t_good = TableId::new("public", "good_2pc");
+    let spec_dead = TableSpec::new(t_dead.clone(), kv_schema(), vec!["id".into()]);
+    let spec_good = TableSpec::new(t_good.clone(), kv_schema(), vec!["id".into()]);
+    {
+        let mut s = FsSyncCheckpointStore::new(&ckpt_a).unwrap();
+        let mut ck = PersistedSyncCheckpoint { pipeline_id: 201, committed_epoch: 1, ..Default::default() };
+        let ord = ck.allocate_table_ordinal(&t_dead.canonical_key());
+        ck.table_epochs.insert(t_dead.canonical_key(), 1);
+        ck.state.table_progress.insert(t_dead.canonical_key(), TableSyncProgress {
+            phase: SyncPhase::Quarantined { reason: "sink offline".into() },
+            split_cursor: None, inflight_splits: Vec::new(), high_fence: None,
+            committed_cursor: Some(OpaqueCursor::from_u64(10)),
+        });
+        ck.state.inflight_epoch_fences.insert(t_dead.canonical_key(), InFlightEpochFence {
+            table: t_dead.clone(), epoch_id: 2, txn_label: deterministic_txn_label_attempt(201, ord, 2, 1),
+            attempt: 1, payload_hash: 7, upper_cursor: None, split_desc: None, split_descs: Vec::new(), split_cursor: None,
+        });
+        s.save(&ck).unwrap();
+    }
+    {
+        let store: Arc<dyn StateStore> = Arc::new(MemStateStore::new());
+        let ckpt_store = FsSyncCheckpointStore::new(&ckpt_a).unwrap();
+        let mut drv = MultiTableVoqDriver::new(201, SourceCapabilities::default(), VoqConfig::default(), store, ckpt_store).unwrap();
+        let (sink_dead, st_dead) = ScriptedSink::new(t_dead.clone(), spec_dead.clone(), caps_2pc);
+        let (sink_good, st_good) = ScriptedSink::new(t_good.clone(), spec_good.clone(), caps_2pc);
+        st_dead.lock().unwrap().fail_aborts = true;
+        st_dead.lock().unwrap().fail_commits_permanently = true;
+
+        // Offline quarantined 2PC sink MUST register cleanly without blocking healthy sibling!
+        drv.register_table_sink(spec_dead.clone(), Box::new(sink_dead), WriteMode::Upsert).unwrap();
+        assert!(matches!(drv.table_voq_state(&t_dead), Some(TableVoqState::Quarantined { .. })));
+        assert!(drv.checkpoint().inflight_fence_for(&t_dead).is_some(), "fence must stay preserved for deferred W1 _r0..=_r1 abort");
+        drv.register_table_sink(spec_good.clone(), Box::new(sink_good), WriteMode::Upsert).unwrap();
+
+        let mut cdc = ScriptedCdc {
+            events: VecDeque::from([CdcEvent::Data {
+                xid: None, table: t_good.clone(), cursor: OpaqueCursor::from_u64(30),
+                batch: ChangelogBatch::from_deltaring(mk_kv_batch(&[1], &[Some("healthy")], None, 30)),
+            }]),
+            acked: Vec::new(),
+        };
+        assert_eq!(drv.step_cdc_round(&mut cdc, 16).unwrap().table_epochs_committed, 1);
+        assert_eq!(st_good.lock().unwrap().rows.get(&1), Some(&Some("healthy".into())));
+
+        // Heal `t_dead` -> next flush round drains deferred W1 orphan labels (_r0 & _r1) and clears fence!
+        st_dead.lock().unwrap().fail_aborts = false;
+        st_dead.lock().unwrap().fail_commits_permanently = false;
+        let _ = drv.step_cdc_round(&mut cdc, 16).unwrap();
+        let ord = drv.checkpoint().state.table_ordinals[&t_dead.canonical_key()];
+        let aborted = st_dead.lock().unwrap().aborted_labels.clone();
+        assert!(aborted.contains(&deterministic_txn_label_attempt(201, ord, 2, 0)));
+        assert!(aborted.contains(&deterministic_txn_label_attempt(201, ord, 2, 1)));
+        assert!(drv.checkpoint().inflight_fence_for(&t_dead).is_none(), "fence must be cleared after healed W1 abort");
+    }
+
+    // --- Part B: W2 succeeds + W1 fails mid-startup -> ZERO W2 token resurrection on disk! ---
+    let dir_b = ScopedTempDir::new("r2v_1_w2_no_resurrect");
+    let ckpt_b = dir_b.join("ckpt");
+    let t_split = TableId::new("public", "split_w2_w1");
+    let spec_split = TableSpec::new(t_split.clone(), kv_schema(), vec!["id".into()]);
+    {
+        let mut s = FsSyncCheckpointStore::new(&ckpt_b).unwrap();
+        let mut ck = PersistedSyncCheckpoint { pipeline_id: 202, committed_epoch: 1, ..Default::default() };
+        let ord = ck.allocate_table_ordinal(&t_split.canonical_key());
+        ck.table_epochs.insert(t_split.canonical_key(), 1);
+        ck.state.table_progress.insert(t_split.canonical_key(), TableSyncProgress {
+            phase: SyncPhase::Quarantined { reason: "transient W1 fail".into() },
+            split_cursor: None, inflight_splits: Vec::new(), high_fence: None,
+            committed_cursor: Some(OpaqueCursor::from_u64(10)),
+        });
+        ck.state.pending_sink_tokens.push(PendingSinkCommit {
+            table: t_split.clone(), epoch_id: 1,
+            txn_label: deterministic_txn_label_attempt(202, ord, 1, 0),
+            token_bytes: b"w2_tok_1".to_vec(),
+        });
+        ck.state.inflight_epoch_fences.insert(t_split.canonical_key(), InFlightEpochFence {
+            table: t_split.clone(), epoch_id: 2, txn_label: deterministic_txn_label_attempt(202, ord, 2, 1),
+            attempt: 1, payload_hash: 9, upper_cursor: None, split_desc: None, split_descs: Vec::new(), split_cursor: None,
+        });
+        s.save(&ck).unwrap();
+    }
+    {
+        let store: Arc<dyn StateStore> = Arc::new(MemStateStore::new());
+        let ckpt_store = FsSyncCheckpointStore::new(&ckpt_b).unwrap();
+        let mut drv = MultiTableVoqDriver::new(202, SourceCapabilities::default(), VoqConfig::default(), store, ckpt_store).unwrap();
+        let (sink_sp, st_sp) = ScriptedSink::new(t_split.clone(), spec_split.clone(), caps_2pc);
+        st_sp.lock().unwrap().fail_aborts = true; // W2 commit SUCCEEDS, W1 abort FAILS!
+        drv.register_table_sink(spec_split, Box::new(sink_sp), WriteMode::Upsert).unwrap();
+        assert_eq!(st_sp.lock().unwrap().commits, 1, "W2 commit must run immediately on startup");
+        assert!(!drv.checkpoint().has_pending_token_for(&t_split), "in-memory ckpt MUST reload disk state without committed W2 token");
+        let on_disk = FsSyncCheckpointStore::new(&ckpt_b).unwrap().load().unwrap().unwrap();
+        assert!(!on_disk.has_pending_token_for(&t_split), "persisted manifest MUST NOT resurrect already-committed W2 token!");
+        assert!(on_disk.inflight_fence_for(&t_split).is_some(), "fence must stay preserved until deferred W1 heals");
+
+        st_sp.lock().unwrap().fail_aborts = false;
+        let mut cdc = ScriptedCdc { events: VecDeque::new(), acked: Vec::new() };
+        let _ = drv.step_cdc_round(&mut cdc, 4).unwrap();
+        assert_eq!(st_sp.lock().unwrap().commits, 1, "already-committed W2 token must NOT be re-committed on heal");
+        let ord = drv.checkpoint().state.table_ordinals[&t_split.canonical_key()];
+        let aborted = st_sp.lock().unwrap().aborted_labels.clone();
+        assert!(aborted.contains(&deterministic_txn_label_attempt(202, ord, 2, 0)));
+        assert!(aborted.contains(&deterministic_txn_label_attempt(202, ord, 2, 1)));
+        assert!(drv.checkpoint().inflight_fence_for(&t_split).is_none());
+    }
+
+    // --- Part C: Routed join `both_q` offline 2PC startup + W2-no-resurrection + heal drain ---
+    let dir_c = ScopedTempDir::new("r2v_1_routed_both_q");
+    let ckpt_c = dir_c.join("ckpt");
+    let left = TableId::new("public", "rq_left");
+    let right = TableId::new("public", "rq_right");
+    let joined = TableId::new("public", "rq_joined");
+    let spec_l = TableSpec::new(left.clone(), kv_schema(), vec!["id".into()]);
+    let spec_r = TableSpec::new(right.clone(), kv_schema(), vec!["id".into()]);
+    let spec_j = TableSpec::new(joined.clone(), kv_schema(), vec!["id".into()]);
+    {
+        let mut s = FsSyncCheckpointStore::new(&ckpt_c).unwrap();
+        let mut ck = PersistedSyncCheckpoint { pipeline_id: 203, committed_epoch: 1, ..Default::default() };
+        let ord = ck.allocate_table_ordinal(&joined.canonical_key());
+        ck.table_epochs.insert(joined.canonical_key(), 1);
+        for leg in [&left, &right] {
+            ck.state.table_progress.insert(leg.canonical_key(), TableSyncProgress {
+                phase: SyncPhase::Quarantined { reason: "routed sink offline".into() },
+                split_cursor: None, inflight_splits: Vec::new(), high_fence: None,
+                committed_cursor: Some(OpaqueCursor::from_u64(5)),
+            });
+        }
+        ck.state.pending_sink_tokens.push(PendingSinkCommit {
+            table: joined.clone(), epoch_id: 1,
+            txn_label: deterministic_txn_label_attempt(203, ord, 1, 0),
+            token_bytes: b"w2_routed_1".to_vec(),
+        });
+        ck.state.inflight_epoch_fences.insert(joined.canonical_key(), InFlightEpochFence {
+            table: joined.clone(), epoch_id: 2, txn_label: deterministic_txn_label_attempt(203, ord, 2, 1),
+            attempt: 1, payload_hash: 13, upper_cursor: None, split_desc: None, split_descs: Vec::new(), split_cursor: None,
+        });
+        s.save(&ck).unwrap();
+    }
+    {
+        let store: Arc<dyn StateStore> = Arc::new(MemStateStore::new());
+        let ckpt_store = FsSyncCheckpointStore::new(&ckpt_c).unwrap();
+        let mut drv = MultiTableVoqDriver::new(203, SourceCapabilities::default(), VoqConfig::default(), store, ckpt_store).unwrap();
+        let (sink_j, st_j) = ScriptedSink::new(joined.clone(), spec_j, caps_2pc);
+        let stage_j = RingTransformStage::new(203, 1, false, DeterministicRingRuntime::new(None, Vec::new(), None), None);
+        st_j.lock().unwrap().fail_aborts = true; // W2 succeeds, W1 fails on `both_q`!
+
+        drv.register_routed_join_tables(spec_l, spec_r, Box::new(sink_j), WriteMode::Upsert, Box::new(stage_j)).unwrap();
+        assert_eq!(st_j.lock().unwrap().commits, 1);
+        assert!(!drv.checkpoint().has_pending_token_for(&joined), "routed both_q must not resurrect committed W2 token");
+        assert!(drv.checkpoint().inflight_fence_for(&joined).is_some());
+
+        // Heal routed sink -> best_effort_drain_quarantined_w2 aborts _r0 & _r1 and clears fence!
+        st_j.lock().unwrap().fail_aborts = false;
+        let mut cdc = ScriptedCdc { events: VecDeque::new(), acked: Vec::new() };
+        let _ = drv.step_cdc_round(&mut cdc, 4).unwrap();
+        let ord = drv.checkpoint().state.table_ordinals[&joined.canonical_key()];
+        let aborted = st_j.lock().unwrap().aborted_labels.clone();
+        assert!(aborted.contains(&deterministic_txn_label_attempt(203, ord, 2, 0)));
+        assert!(aborted.contains(&deterministic_txn_label_attempt(203, ord, 2, 1)));
+        assert!(drv.checkpoint().inflight_fence_for(&joined).is_none());
+    }
 }

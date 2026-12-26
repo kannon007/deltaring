@@ -14,8 +14,8 @@ use arrow_schema::Schema;
 
 use crate::coordinator::{TableControlEvent, TableVoqSegment, TableVoqState};
 use crate::model::{
-    ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities,
-    SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
+    ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities, SyncPhase,
+    TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::new_column_guard::{
     evaluate_new_columns, guard_rejection_error, NewColumnAction, NewColumnGuardConfig,
@@ -30,7 +30,6 @@ use crate::runner::pipeline_runner::{
 };
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::{ManagedTableSink, MultiTableVoqDriver, VoqRoundReport};
-use crate::sink_api::TransactionalTableSink;
 
 /// Shared physical sink & stateful ring transform slot backing a 2-table streaming join
 /// (`route_to_table`: both source tables share ONE `sink_ord`, ONE `ring/t{sink_ord}/`,
@@ -111,6 +110,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     /// Quarantines a table during startup registration (e.g. offline `ALTER TABLE ADD COLUMN`
     /// detected across restart under `NewColumnPolicy::PauseTable`) BEFORE `sink.apply_plan`,
     /// preserving sibling tables and preventing any plaintext leakage.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn quarantine_on_startup_rejection(
         &mut self,
         source_spec: TableSpec,
@@ -119,6 +119,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         write_mode: WriteMode,
         source_caps: SourceCapabilities,
         reason: String,
+        deferred_w1_abort: bool,
     ) -> Result<(), ConnectorError> {
         let sink_key = sink.table_id().canonical_key();
         let saved_cur = self
@@ -129,8 +130,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             .and_then(|p| p.committed_cursor.clone());
         self.voq.register_table(source_spec.id.clone(), saved_cur.clone());
         self.voq.restore_quarantined(&source_spec.id, reason.clone())?;
-        self.ckpt.state.inflight_epoch_fences.remove(&sink_key);
-        self.ckpt.state.inflight_fence_owners.remove(&sink_key);
+        if !deferred_w1_abort {
+            self.ckpt.state.inflight_epoch_fences.remove(&sink_key);
+            self.ckpt.state.inflight_fence_owners.remove(&sink_key);
+        }
         self.ckpt.state.table_progress.insert(
             sink_key,
             TableSyncProgress {
@@ -154,7 +157,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 source_spec,
                 sink_spec: fb,
                 write_mode,
-                needs_window1_abort: false,
+                needs_window1_abort: deferred_w1_abort,
                 sink,
             },
         );
@@ -189,20 +192,19 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let left_cur = left_prog.and_then(|p| p.committed_cursor);
         let right_cur = right_prog.and_then(|p| p.committed_cursor);
         let both_q = left_q.is_some() && right_q.is_some();
-        let needs_q_recovery = self.ckpt.has_pending_token_for(&sink_id)
-            || TransactionalTableSink::capabilities(&*sink).commit_guarantee == CommitGuarantee::TwoPhase
-            || self.ckpt.inflight_fence_for(&sink_id).is_some();
         self.ckpt_store.save(&self.ckpt)?;
 
-        let sink_spec = if both_q {
-            if needs_q_recovery {
-                let (recovered_ckpt, _, _) =
-                    recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
-                self.ckpt = recovered_ckpt;
-                let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
-                transform.reconcile_on_startup(cur_table_epoch)?;
+        let (sink_spec, deferred_w1_abort) = if both_q {
+            let deferred = self.recover_quarantined_sink_best_effort(&mut *sink, ord)?;
+            let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
+            transform.reconcile_on_startup(cur_table_epoch)?;
+            if !deferred
+                && (self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some()
+                    || self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some())
+            {
+                self.ckpt_store.save(&self.ckpt)?;
             }
-            TableSpec::new(sink_id.clone(), left_spec.schema.clone(), left_spec.pk_columns.clone())
+            (TableSpec::new(sink_id.clone(), left_spec.schema.clone(), left_spec.pk_columns.clone()), deferred)
         } else {
             let (recovered_ckpt, _, _) =
                 recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
@@ -222,7 +224,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 write_mode: write_mode.clone(), drop_policy: self.drop_policy,
                 require_exact_once: self.require_exact_once, ..Default::default()
             };
-            align_sink_table_schema(self.source_caps, &eff_spec, &mut *sink, &cfg)?.0
+            (align_sink_table_schema(self.source_caps, &eff_spec, &mut *sink, &cfg)?.0, false)
         };
         self.voq.register_table(left_spec.id.clone(), left_cur);
         self.voq.register_table(right_spec.id.clone(), right_cur);
@@ -236,7 +238,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 table_ord: ord,
                 sink_spec,
                 write_mode,
-                needs_window1_abort: false,
+                needs_window1_abort: deferred_w1_abort,
                 sink,
                 transform,
             },

@@ -206,58 +206,52 @@ impl VNodeFingerprintTracker {
                 let store = Arc::clone(store);
                 let vnode_count = self.vnode_count;
                 let staged_ref = &self.staged_keys;
-                with_store_commit_lock(store.as_ref(), || -> Result<(), ConnectorError> {
-                    let res: Result<(), ConnectorError> = (|| {
-                        let mut wrote = false;
-                        if was_overwrite {
-                            if let Some(ord) = table_ord {
-                                let prefix = ord.to_be_bytes();
-                                let limit = vnode_count.clamp(1, MAX_FINGERPRINT_BUCKETS);
-                                for v in 0..limit {
-                                    let vnode = v as u16;
-                                    let mut cursor: Option<Vec<u8>> = None;
-                                    let mut keys = Vec::new();
-                                    loop {
-                                        let page = store.scan_prefix_page(
-                                            vnode, operator_id, &prefix, cursor.as_deref(), 1024, 4 * 1024 * 1024,
-                                        )?;
-                                        for (phys_k, _) in page.items { keys.push(phys_k); }
-                                        cursor = page.next_cursor;
-                                        if cursor.is_none() { break; }
-                                    }
-                                    for chunk in keys.chunks(1024) {
-                                        let del: Vec<(&[u8], Option<&[u8]>)> =
-                                            chunk.iter().map(|k| (k.as_slice(), None)).collect();
-                                        store.write_batch(vnode, operator_id, &del)?;
-                                        wrote = true;
-                                    }
+                with_store_commit_lock_result(store.as_ref(), || -> Result<(), ConnectorError> {
+                    let mut wrote = false;
+                    if was_overwrite {
+                        if let Some(ord) = table_ord {
+                            let prefix = ord.to_be_bytes();
+                            let limit = vnode_count.clamp(1, MAX_FINGERPRINT_BUCKETS);
+                            for v in 0..limit {
+                                let vnode = v as u16;
+                                let mut cursor: Option<Vec<u8>> = None;
+                                let mut keys = Vec::new();
+                                loop {
+                                    let page = store.scan_prefix_page(
+                                        vnode, operator_id, &prefix, cursor.as_deref(), 1024, 4 * 1024 * 1024,
+                                    )?;
+                                    for (phys_k, _) in page.items { keys.push(phys_k); }
+                                    cursor = page.next_cursor;
+                                    if cursor.is_none() { break; }
+                                }
+                                for chunk in keys.chunks(1024) {
+                                    let del: Vec<(&[u8], Option<&[u8]>)> =
+                                        chunk.iter().map(|k| (k.as_slice(), None)).collect();
+                                    store.write_batch(vnode, operator_id, &del)?;
+                                    wrote = true;
                                 }
                             }
                         }
-                        for (&vnode, entries) in staged_ref {
-                            if entries.is_empty() { continue; }
-                            let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
-                                .iter()
-                                .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, pk_bytes), val_opt.map(u64::to_le_bytes)))
-                                .collect();
-                            let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
-                                .iter()
-                                .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
-                                .collect();
-                            store.write_batch(vnode, operator_id, &batch_refs)?;
-                            wrote = true;
-                        }
-                        if wrote && table_ord.is_some() {
-                            let next_ep = store.committed_epoch()?.saturating_add(1);
-                            store.commit_epoch(next_ep)?;
-                            store.flush_durable()?;
-                        }
-                        Ok(())
-                    })();
-                    if res.is_err() {
-                        let _ = store.rollback_uncommitted();
                     }
-                    res
+                    for (&vnode, entries) in staged_ref {
+                        if entries.is_empty() { continue; }
+                        let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
+                            .iter()
+                            .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, pk_bytes), val_opt.map(u64::to_le_bytes)))
+                            .collect();
+                        let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
+                            .iter()
+                            .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
+                            .collect();
+                        store.write_batch(vnode, operator_id, &batch_refs)?;
+                        wrote = true;
+                    }
+                    if wrote && table_ord.is_some() {
+                        let next_ep = store.committed_epoch()?.saturating_add(1);
+                        store.commit_epoch(next_ep)?;
+                        store.flush_durable()?;
+                    }
+                    Ok(())
                 })?;
             }
         }
@@ -340,12 +334,20 @@ pub(crate) fn encode_tracked_key(table_ord: Option<u32>, pk_bytes: &[u8]) -> Vec
 }
 
 /// Serializes `(write_batch, committed_epoch, commit_epoch, flush_durable)` per concrete
-/// [`StateStore`] allocation so concurrent multi-table fingerprint commits never race.
-pub(crate) fn with_store_commit_lock<T>(store: &dyn StateStore, f: impl FnOnce() -> T) -> T {
+/// [`StateStore`] allocation and unconditionally rolls back uncommitted overlay mutations
+/// under lock whenever `f` returns `Err`.
+pub(crate) fn with_store_commit_lock_result<T, E>(
+    store: &dyn StateStore,
+    f: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
     static STRIPES: OnceLock<[Mutex<()>; 64]> = OnceLock::new();
     let stripes = STRIPES.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
     let addr = std::ptr::from_ref(store).cast::<()>() as usize;
     let idx = (addr.wrapping_shr(4) ^ addr.wrapping_shr(10)) & 63;
     let _guard = stripes[idx].lock().unwrap_or_else(|p| p.into_inner());
-    f()
+    let res = f();
+    if res.is_err() {
+        let _ = store.rollback_uncommitted();
+    }
+    res
 }

@@ -20,6 +20,10 @@ const _: () = assert!(SNAPSHOT_GROUPS == 32);
 ///   guaranteeing collision-free `u16` slot IDs across distinct paths.
 pub(crate) const CHILD_SLOT_RADIX: u32 = 64;
 
+/// Maximum number of top-level pipeline operator slots supported by `VNodeState` (`0..MAX_PIPELINE_SLOTS`).
+pub const MAX_PIPELINE_SLOTS: usize = CHILD_SLOT_RADIX as usize;
+const _: () = assert!(MAX_PIPELINE_SLOTS == 64);
+
 #[inline]
 pub(crate) fn derive_child_slot_id(parent_slot_id: u16, child_one_based: usize) -> Option<u16> {
     if child_one_based == 0 || child_one_based >= CHILD_SLOT_RADIX as usize {

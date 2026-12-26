@@ -450,6 +450,8 @@ fn r13_p0_4_registered_aliases_and_stateless_overwrites_derive_safe_pks() {
         key_columns: vec!["cust_id".into()],
         left_pk_columns: vec!["cust_id".into()],
         right_pk_columns: vec!["order_id".into()],
+        left_column_names: Vec::new(),
+        left_column_types: Vec::new(),
         right_value_columns: vec!["order_id".into()],
         right_value_types: vec!["Int64".into()],
         output_prefix: "o_".into(),

@@ -17,6 +17,15 @@ pub(crate) fn validate_and_order_dag(
     if topology.nodes.is_empty() {
         return Err(PlanError::EmptyTopology);
     }
+    if topology.nodes.len() > deltaring_state::MAX_PIPELINE_SLOTS {
+        return Err(PlanError::NonLinearTopology {
+            reason: format!(
+                "pipeline operator count {} exceeds MAX_PIPELINE_SLOTS ({})",
+                topology.nodes.len(),
+                deltaring_state::MAX_PIPELINE_SLOTS
+            ),
+        });
+    }
 
     let mut node_map: BTreeMap<u32, &OperatorNode> = BTreeMap::new();
     let mut in_degree: BTreeMap<u32, usize> = BTreeMap::new();

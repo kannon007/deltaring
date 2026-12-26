@@ -34,6 +34,8 @@ pub mod sql_compiler;
 #[cfg(feature = "df-bridge")]
 mod sql_expr_bridge;
 #[cfg(feature = "sql-compiler")]
+mod sql_join_lower;
+#[cfg(feature = "sql-compiler")]
 mod sql_stateful;
 #[cfg(feature = "sql-compiler")]
 mod sql_stubs;

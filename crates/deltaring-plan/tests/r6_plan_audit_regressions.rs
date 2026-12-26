@@ -686,6 +686,8 @@ fn r6_p0_1e_list_contains_coalesce_privacy_has_null_in_cols_and_core_batch() {
         key_columns: vec!["jk".into()],
         left_pk_columns: vec!["id".into()],
         right_pk_columns: vec!["id".into()],
+        left_column_names: Vec::new(),
+        left_column_types: Vec::new(),
         right_value_columns: vec!["id".into()],
         right_value_types: vec!["Int64".into()],
         output_prefix: "r_".into(),

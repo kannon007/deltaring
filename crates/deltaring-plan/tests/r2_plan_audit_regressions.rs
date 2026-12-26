@@ -501,6 +501,8 @@ fn join_cfg(right_side: &str, prefix: &str) -> StreamJoinConfig {
         key_columns: vec!["k".into()],
         left_pk_columns: vec!["pk".into()],
         right_pk_columns: vec!["pk".into()],
+        left_column_names: Vec::new(),
+        left_column_types: Vec::new(),
         right_value_columns: vec!["val".into()],
         right_value_types: Vec::new(),
         output_prefix: prefix.into(),

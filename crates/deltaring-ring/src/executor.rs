@@ -14,6 +14,7 @@ use deltaring_state::{
 
 use crate::alp_export::export_batches_to_alp_parquet;
 use crate::barriers::SchemaEvolutionAligner;
+use crate::checkpoint_compat::{collect_operator_fingerprints, validate_pipeline_slot_limit};
 use crate::checkpoint_manifest::SkewCombinerSnapshot;
 use crate::executor_catchup::{fold_ledger_into, split_egress_owned, SplitEgress};
 use crate::export::{accumulate_numeric_checksum, export_batches_to_parquet};
@@ -61,26 +62,36 @@ pub struct DeterministicRingRuntime {
 }
 
 impl DeterministicRingRuntime {
-    pub fn new(
+    /// Fallible constructor enforcing `operators.len() <= deltaring_state::MAX_PIPELINE_SLOTS`.
+    pub fn try_new(
         initial_aligner: Option<SchemaEvolutionAligner>,
         operators: Vec<Box<dyn OperatorCartridge>>,
         checksum_column: Option<String>,
-    ) -> Self {
+    ) -> Result<Self, CoreError> {
+        validate_pipeline_slot_limit(operators.len())?;
         let initial_schema = initial_aligner.as_ref().map(|a| (a.active_schema().clone(), a.active_schema_ver()));
         let all_assoc = !operators.is_empty() && operators.iter().all(|op| op.contract().is_associative);
         let force_cancel_enabled =
             all_assoc && operators.first().is_some_and(|op| op.enable_intra_batch_zset_cancel());
-        Self {
+        Ok(Self {
             state_shards: StaggeredStateShardMap::new(), schema_aligner: initial_aligner, initial_schema,
             barrier_meta: BTreeMap::new(), operators, all_assoc, force_cancel_enabled,
-            checksum_column, skew_combiner: None,
-            current_watermark_ts: i64::MIN,
+            checksum_column, skew_combiner: None, current_watermark_ts: i64::MIN,
             current_ledger: EpochIronLedger::new(0), cumulative_ledger: EpochIronLedger::new(0),
             last_sealed_epoch_id: 0, max_retained_sealed_ledgers: DEFAULT_MAX_RETAINED_SEALED_LEDGERS,
             tainted: false, has_unsealed_frames: false, sealed_ledgers: Vec::new(),
             committed_batches: Vec::new(), committed_z_weights: Vec::new(),
             aux_dlq_batches: Vec::new(), aux_dlq_codes: Vec::new(), snapshots: Vec::new(),
-        }
+        })
+    }
+
+    pub fn new(
+        initial_aligner: Option<SchemaEvolutionAligner>,
+        operators: Vec<Box<dyn OperatorCartridge>>,
+        checksum_column: Option<String>,
+    ) -> Self {
+        Self::try_new(initial_aligner, operators, checksum_column)
+            .expect("pipeline operator count exceeds MAX_PIPELINE_SLOTS")
     }
 
     #[inline] pub fn sealed_ledgers(&self) -> &[EpochIronLedger] { &self.sealed_ledgers }
@@ -111,12 +122,9 @@ impl DeterministicRingRuntime {
     }
     pub fn drain_snapshots(&mut self) -> Vec<FrozenGroupSnapshot> { std::mem::take(&mut self.snapshots) }
     pub(crate) fn clear_after_checkpoint(&mut self) {
-        self.snapshots.clear();
-        self.barrier_meta.clear();
-        self.committed_batches.clear();
-        self.committed_z_weights.clear();
-        self.aux_dlq_batches.clear();
-        self.aux_dlq_codes.clear();
+        self.snapshots.clear(); self.barrier_meta.clear();
+        self.committed_batches.clear(); self.committed_z_weights.clear();
+        self.aux_dlq_batches.clear(); self.aux_dlq_codes.clear();
     }
 
     #[inline] pub fn watermark_ts(&self) -> i64 { self.current_watermark_ts }
@@ -146,9 +154,7 @@ impl DeterministicRingRuntime {
 
     /// Collects structural state schema fingerprints across all stateful operator slots.
     pub fn collect_state_schema_fingerprints(&self) -> Vec<crate::checkpoint_manifest::OperatorStateSchema> {
-        self.operators.iter().enumerate().filter_map(|(i, op)| {
-            op.state_schema_signature().map(|mut s| { s.slot_id = i as u16; s })
-        }).collect()
+        collect_operator_fingerprints(&self.operators)
     }
     pub fn with_skew_combiner(mut self, combiner: AutoSkewCombiner) -> Self { self.skew_combiner = Some(combiner); self }
     #[inline] pub fn skew_combiner(&self) -> Option<&AutoSkewCombiner> { self.skew_combiner.as_ref() }
@@ -250,14 +256,10 @@ impl DeterministicRingRuntime {
         );
 
         if committed_rows > 0 {
-            self.committed_batches.push(valid_out);
-            self.committed_z_weights.push(valid_weights);
+            self.committed_batches.push(valid_out); self.committed_z_weights.push(valid_weights);
         }
         if let Some((dlq_b, codes)) = dlq_out {
-            if dlq_b.num_rows() > 0 {
-                self.aux_dlq_batches.push(dlq_b);
-                self.aux_dlq_codes.push(codes);
-            }
+            if dlq_b.num_rows() > 0 { self.aux_dlq_batches.push(dlq_b); self.aux_dlq_codes.push(codes); }
         }
     }
 
@@ -265,17 +267,12 @@ impl DeterministicRingRuntime {
         let mode_b = self.state_shards.mode_b().cloned();
         if let Some(ref store) = mode_b { store.begin_savepoint()?; }
         match f(self) {
-            Ok(()) => {
-                if let Some(ref store) = mode_b { store.commit_savepoint()?; }
-                Ok(())
-            }
+            Ok(()) => { if let Some(ref store) = mode_b { store.commit_savepoint()?; } Ok(()) }
             Err(err) => {
                 if let Some(ref store) = mode_b {
                     if let Err(rb_err) = store.rollback_savepoint() {
                         self.tainted = true;
-                        return Err(CoreError::StateStore(format!(
-                            "{err}; Mode-B rollback_savepoint failed: {rb_err}"
-                        )));
+                        return Err(CoreError::StateStore(format!("{err}; Mode-B rollback_savepoint failed: {rb_err}")));
                     }
                 }
                 Err(err)

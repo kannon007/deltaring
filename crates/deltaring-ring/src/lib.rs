@@ -13,6 +13,7 @@ pub mod backpressure;
 pub mod barriers;
 pub mod builtins;
 pub mod checkpoint;
+pub mod checkpoint_compat;
 pub mod checkpoint_gc;
 mod checkpoint_io;
 pub mod checkpoint_manifest;
@@ -43,10 +44,8 @@ pub use checkpoint::{
     OperatorStateSchema, SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot,
     SkewHistoryEntry,
 };
-pub use checkpoint_gc::{
-    validate_manifest_upgrade_compat, validate_operator_fingerprints,
-    DEFAULT_MAX_RETAINED_EPOCH_FILES,
-};
+pub use checkpoint_compat::{validate_manifest_upgrade_compat, validate_operator_fingerprints};
+pub use checkpoint_gc::DEFAULT_MAX_RETAINED_EPOCH_FILES;
 pub use checkpoint_staged::StagedRingEpoch;
 pub use executor::{
     DeterministicRingRuntime, EpochBarrierMeta, EvalContext, OperatorCartridge,

@@ -189,7 +189,13 @@ impl OperatorCartridge for PkDeduplicateUpsertCartridge {
             .map(|c| extract_order_keys_i64(&batch.payload, c))
             .transpose()?;
         let is_final_slice = (batch.envelope.flags & frame_flags::PARTIAL_SLICE) == 0;
-        let row_event_ts = if batch.envelope.watermark_ts != i64::MIN { batch.envelope.watermark_ts } else { 0 };
+        let row_event_ts = if ctx.watermark_ts != i64::MIN {
+            ctx.watermark_ts
+        } else if batch.envelope.watermark_ts != i64::MIN {
+            batch.envelope.watermark_ts
+        } else {
+            0
+        };
         let rows = batch.num_rows();
 
         if rows == 0 {

@@ -86,17 +86,18 @@ fn eval_vwap_unique(
         let v_cell = &mut v_pages[page][slot];
         let next_pv = *pv_cell + w * p * v;
         let next_v = *v_cell + w * v;
-        if !next_pv.is_finite() || !next_v.is_finite() {
+        let vwap = if next_v.abs() > 1e-12 {
+            next_pv / next_v
+        } else {
+            0.0
+        };
+        if !next_pv.is_finite() || !next_v.is_finite() || !vwap.is_finite() {
             overflow_dlq.mark_dirty(row, DlqErrorCode::CastOrNumericOverflow);
             return 0.0;
         }
         *pv_cell = next_pv;
         *v_cell = next_v;
-        if next_v.abs() > 1e-12 {
-            next_pv / next_v
-        } else {
-            0.0
-        }
+        vwap
     })
 }
 
@@ -123,17 +124,18 @@ fn eval_vwap_cow(
         let v = vol_vals[row];
         let next_pv = sum_pv.get(eid) + w * p * v;
         let next_v = sum_v.get(eid) + w * v;
-        if !next_pv.is_finite() || !next_v.is_finite() {
+        let vwap = if next_v.abs() > 1e-12 {
+            next_pv / next_v
+        } else {
+            0.0
+        };
+        if !next_pv.is_finite() || !next_v.is_finite() || !vwap.is_finite() {
             overflow_dlq.mark_dirty(row, DlqErrorCode::CastOrNumericOverflow);
             return 0.0;
         }
         sum_pv.write(eid, next_pv);
         sum_v.write(eid, next_v);
-        if next_v.abs() > 1e-12 {
-            next_pv / next_v
-        } else {
-            0.0
-        }
+        vwap
     })
 }
 

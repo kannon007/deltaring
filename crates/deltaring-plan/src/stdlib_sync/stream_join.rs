@@ -28,11 +28,13 @@ use crate::stdlib_sync::stream_join_cache::{
     LocalModeBOverlay,
 };
 use crate::stdlib_sync::stream_join_codec::{
-    append_bloom_delta_key, assemble_joined_batch, build_configured_right_schema,
-    decode_nullable_rows, derive_left_target_schema, encode_join_prefix, encode_join_row_key,
-    extract_projected_schema, pack_weighted_row, resolve_validated_join_schemas,
-    unpack_weighted_row, validate_unique_non_empty, CachedJoinSchemas, NullableEmittedRowBuf,
+    append_bloom_delta_key, assemble_joined_batch, decode_nullable_rows, encode_join_prefix,
+    encode_join_row_key, pack_weighted_row, unpack_weighted_row, NullableEmittedRowBuf,
     META_BLOOM_LEFT_DELTA, META_BLOOM_RIGHT_DELTA, SIDE_LEFT, SIDE_RIGHT,
+};
+use crate::stdlib_sync::stream_join_schema::{
+    derive_left_target_schema, extract_projected_schema, resolve_validated_join_schemas,
+    validate_stream_join_config, CachedJoinSchemas,
 };
 pub use crate::stdlib_sync::stream_join_ttl::StreamJoinType;
 use crate::stdlib_sync::stream_join_ttl::{
@@ -40,7 +42,6 @@ use crate::stdlib_sync::stream_join_ttl::{
     stream_join_state_signature, update_right_distinct_rcnt,
 };
 
-const MAX_BLOOM_BITS_PER_VNODE: usize = 16_777_216;
 pub const DEFAULT_MAX_EMIT_ROWS_PER_BATCH: usize = 1_000_000;
 pub const DEFAULT_MAX_EMIT_BYTES_PER_BATCH: usize = 64 * 1024 * 1024;
 fn default_output_prefix() -> String { "right_".to_string() }
@@ -55,6 +56,10 @@ pub struct StreamJoinConfig {
     pub key_columns: Vec<String>,
     pub left_pk_columns: Vec<String>,
     pub right_pk_columns: Vec<String>,
+    #[serde(default)]
+    pub left_column_names: Vec<String>,
+    #[serde(default)]
+    pub left_column_types: Vec<String>,
     pub right_value_columns: Vec<String>,
     #[serde(default)]
     pub right_value_types: Vec<String>,
@@ -94,6 +99,7 @@ struct StreamJoinConvs {
 /// Symmetric DBSP 1-to-many wide-table stream join cartridge (`Mode B` + `PrefixBloomFilter`).
 pub struct StreamJoinCartridge {
     config: StreamJoinConfig,
+    configured_left_schema: Option<SchemaRef>,
     configured_right_val_schema: Option<SchemaRef>,
     vnode_cache: BTreeMap<(u16, u16), CachedVNodeHandles>,
     convs: StreamJoinConvs,
@@ -108,29 +114,14 @@ pub struct StreamJoinCartridge {
 impl StreamJoinCartridge {
     /// Validates configuration and constructs a [`StreamJoinCartridge`].
     pub fn new(config: StreamJoinConfig) -> Result<Self, PlanError> {
-        validate_unique_non_empty(&config.key_columns, "key_columns")?;
-        validate_unique_non_empty(&config.left_pk_columns, "left_pk_columns")?;
-        validate_unique_non_empty(&config.right_pk_columns, "right_pk_columns")?;
-        validate_unique_non_empty(&config.right_value_columns, "right_value_columns")?;
-        let configured_right_val_schema = build_configured_right_schema(&config.right_value_columns, &config.right_value_types)
-            .map_err(PlanError::ExprEval)?;
-        if config.output_prefix.trim().is_empty() || config.side_column.as_deref().is_some_and(|s| s.trim().is_empty()) {
-            return Err(PlanError::ExprEval("stream_join output_prefix and side_column must be non-empty".into()));
-        }
-        if config.right_table_id.is_none() && config.side_column.is_none() {
-            return Err(PlanError::ExprEval("stream_join requires right_table_id or side_column".into()));
-        }
-        if config.bloom_bits_per_vnode == 0 || config.bloom_bits_per_vnode > MAX_BLOOM_BITS_PER_VNODE {
-            return Err(PlanError::ExprEval(format!("stream_join bloom_bits_per_vnode must be in 1..={MAX_BLOOM_BITS_PER_VNODE}")));
-        }
-        if config.max_emit_rows_per_batch == 0 || config.max_emit_bytes_per_batch == 0 || config.state_ttl.is_some_and(|t| t < 0) {
-            return Err(PlanError::ExprEval("stream_join budgets must be >= 1 and state_ttl >= 0".into()));
-        }
+        let (configured_left_schema, configured_right_val_schema) =
+            validate_stream_join_config(&config)?;
         Ok(Self {
-            config, configured_right_val_schema, vnode_cache: BTreeMap::new(), convs: StreamJoinConvs::default(),
-            own_key_buf: Vec::with_capacity(128), opp_prefix_buf: Vec::with_capacity(96),
-            rcnt_key_buf: Vec::with_capacity(96), val_buf: Vec::with_capacity(160),
-            l_new_bloom_keys: Vec::with_capacity(256), r_new_bloom_keys: Vec::with_capacity(256),
+            config, configured_left_schema, configured_right_val_schema, vnode_cache: BTreeMap::new(),
+            convs: StreamJoinConvs::default(), own_key_buf: Vec::with_capacity(128),
+            opp_prefix_buf: Vec::with_capacity(96), rcnt_key_buf: Vec::with_capacity(96),
+            val_buf: Vec::with_capacity(160), l_new_bloom_keys: Vec::with_capacity(256),
+            r_new_bloom_keys: Vec::with_capacity(256),
         })
     }
 
@@ -186,12 +177,25 @@ impl OperatorCartridge for StreamJoinCartridge {
         let pending_left_schema = prepare_schema_update(&mut handles.left_schema, cur_ls)?;
         let pending_right_schema = prepare_schema_update(&mut handles.right_val_schema, cur_rvs.as_deref())?;
         let effective_rvs = handles.right_val_schema.as_ref().or(self.configured_right_val_schema.as_ref());
-        let left_target_schema = derive_left_target_schema(handles.left_schema.as_ref(), &src_schema, &key_indices, unified, frame_is_right);
+        let left_target_schema = derive_left_target_schema(
+            handles.left_schema.as_ref(),
+            self.configured_left_schema.as_ref(),
+            &src_schema,
+            &key_indices,
+            unified,
+            frame_is_right,
+        );
         let has_join_schemas = effective_rvs.map(|rvs| {
             resolve_validated_join_schemas(&mut self.convs.join_schemas_cache, &left_target_schema, rvs, &self.config.output_prefix).map(|_| ())
         }).transpose()?.is_some();
         let is_final_slice = (batch.envelope.flags & frame_flags::PARTIAL_SLICE) == 0;
-        let row_event_ts = if batch.envelope.watermark_ts != i64::MIN { batch.envelope.watermark_ts } else { 0 };
+        let row_event_ts = if ctx.watermark_ts != i64::MIN {
+            ctx.watermark_ts
+        } else if batch.envelope.watermark_ts != i64::MIN {
+            batch.envelope.watermark_ts
+        } else {
+            0
+        };
         let rows = batch.num_rows();
         if rows == 0 {
             let empty_left = RecordBatch::new_empty(Arc::clone(&left_target_schema));

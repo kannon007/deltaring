@@ -13,7 +13,7 @@ use datafusion_expr::logical_plan::builder::LogicalTableSource;
 use datafusion_expr::{
     Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, Expr as DfExpr, HigherOrderUDF,
     PartitionEvaluator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, TableSource,
-    Volatility, WindowUDF, WindowUDFImpl,
+    TypeSignature, Volatility, WindowUDF, WindowUDFImpl,
 };
 use datafusion_sql::planner::ContextProvider;
 
@@ -28,10 +28,18 @@ struct StubScalarUdf {
 
 impl StubScalarUdf {
     fn into_udf(name: &str, ret_type: DataType) -> Arc<ScalarUDF> {
+        let sig = if matches!(name, "tumble_start" | "tumble_end" | "hop_start" | "hop_end") {
+            Signature::one_of(
+                vec![TypeSignature::Nullary, TypeSignature::VariadicAny],
+                Volatility::Immutable,
+            )
+        } else {
+            Signature::variadic_any(Volatility::Immutable)
+        };
         Arc::new(ScalarUDF::from(Self {
             name: name.to_string(),
             ret_type,
-            sig: Signature::variadic_any(Volatility::Immutable),
+            sig,
         }))
     }
 }
@@ -233,23 +241,63 @@ impl ContextProvider for InMemoryContextProvider<'_> {
     fn higher_order_function_names(&self) -> Vec<String> { Vec::new() }
 }
 
-/// Converts a DataFusion integer or `INTERVAL` literal expression into duration ticks (ms for INTERVAL).
-pub(crate) fn extract_duration_literal(expr: &DfExpr) -> Result<i64, PlanError> {
+fn interval_nanos_to_ticks(total_ns: i128, ts_data_type: &DataType) -> Result<i64, PlanError> {
+    let DataType::Timestamp(unit, _) = ts_data_type else {
+        return Err(PlanError::SqlCompile(format!(
+            "INTERVAL window duration requires a Timestamp column, got {ts_data_type:?}; use an integer tick literal for unitless columns"
+        )));
+    };
+    let divisor: i128 = match unit {
+        TimeUnit::Second => 1_000_000_000,
+        TimeUnit::Millisecond => 1_000_000,
+        TimeUnit::Microsecond => 1_000,
+        TimeUnit::Nanosecond => 1,
+    };
+    if total_ns % divisor != 0 {
+        return Err(PlanError::SqlCompile(format!(
+            "INTERVAL duration ({total_ns} ns) cannot be represented without sub-unit truncation in Timestamp({unit:?}) ticks"
+        )));
+    }
+    i64::try_from(total_ns / divisor).map_err(|_| {
+        PlanError::SqlCompile(format!(
+            "INTERVAL window duration overflows i64 ticks for Timestamp({unit:?})"
+        ))
+    })
+}
+
+/// Converts a DataFusion integer or `INTERVAL` literal expression into event-time ticks matching `ts_data_type`.
+pub(crate) fn extract_duration_literal(
+    expr: &DfExpr,
+    ts_data_type: &DataType,
+) -> Result<i64, PlanError> {
+    const NANOS_PER_DAY: i128 = 86_400_000_000_000;
+    const NANOS_PER_MS: i128 = 1_000_000;
     match expr {
         DfExpr::Literal(ScalarValue::Int64(Some(v)), _) => Ok(*v),
         DfExpr::Literal(ScalarValue::Int32(Some(v)), _) => Ok(i64::from(*v)),
         DfExpr::Literal(ScalarValue::UInt64(Some(v)), _) => i64::try_from(*v)
             .map_err(|_| PlanError::SqlCompile("window duration overflows i64".into())),
+        DfExpr::Literal(ScalarValue::IntervalYearMonth(Some(_)), _) => Err(PlanError::SqlCompile(
+            "variable-length year/month intervals are unsupported in event-time windows".into(),
+        )),
         DfExpr::Literal(ScalarValue::IntervalDayTime(Some(iv)), _) => {
-            Ok(i64::from(iv.days).saturating_mul(86_400_000).saturating_add(i64::from(iv.milliseconds)))
+            let total_ns = i128::from(iv.days) * NANOS_PER_DAY
+                + i128::from(iv.milliseconds) * NANOS_PER_MS;
+            interval_nanos_to_ticks(total_ns, ts_data_type)
         }
         DfExpr::Literal(ScalarValue::IntervalMonthDayNano(Some(iv)), _) => {
             if iv.months != 0 {
-                return Err(PlanError::SqlCompile("variable-length month intervals are unsupported in event-time windows".into()));
+                return Err(PlanError::SqlCompile(
+                    "variable-length month intervals are unsupported in event-time windows".into(),
+                ));
             }
-            Ok(i64::from(iv.days).saturating_mul(86_400_000).saturating_add(iv.nanoseconds / 1_000_000))
+            let total_ns = i128::from(iv.days) * NANOS_PER_DAY + i128::from(iv.nanoseconds);
+            interval_nanos_to_ticks(total_ns, ts_data_type)
         }
-        DfExpr::Cast(c) => extract_duration_literal(&c.expr),
-        other => Err(PlanError::SqlCompile(format!("expected integer or INTERVAL window duration, got {other}"))),
+        DfExpr::Cast(c) => extract_duration_literal(&c.expr, ts_data_type),
+        DfExpr::TryCast(c) => extract_duration_literal(&c.expr, ts_data_type),
+        other => Err(PlanError::SqlCompile(format!(
+            "expected integer or INTERVAL window duration, got {other}"
+        ))),
     }
 }

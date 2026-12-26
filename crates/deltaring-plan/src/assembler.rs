@@ -162,13 +162,25 @@ pub struct AssembledPipeline {
 }
 
 impl AssembledPipeline {
+    /// Consumes the assembled pipeline and constructs a `DeterministicRingRuntime`, failing
+    /// closed if the operator count exceeds `deltaring_state::MAX_PIPELINE_SLOTS`.
+    pub fn try_into_runtime(
+        self,
+        initial_aligner: Option<SchemaEvolutionAligner>,
+        checksum_column: Option<String>,
+    ) -> Result<DeterministicRingRuntime, PlanError> {
+        DeterministicRingRuntime::try_new(initial_aligner, self.operators, checksum_column)
+            .map_err(PlanError::Core)
+    }
+
     /// Consumes the assembled pipeline and constructs a `DeterministicRingRuntime`.
     pub fn into_runtime(
         self,
         initial_aligner: Option<SchemaEvolutionAligner>,
         checksum_column: Option<String>,
     ) -> DeterministicRingRuntime {
-        DeterministicRingRuntime::new(initial_aligner, self.operators, checksum_column)
+        self.try_into_runtime(initial_aligner, checksum_column)
+            .expect("validated pipeline fits within MAX_PIPELINE_SLOTS")
     }
 }
 

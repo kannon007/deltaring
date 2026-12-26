@@ -10,10 +10,12 @@ use deltaring_core::CoreError;
 use deltaring_state::CheckpointFs;
 
 use crate::checkpoint::CheckpointCoordinator;
+pub use crate::checkpoint_compat::{
+    validate_manifest_upgrade_compat, validate_operator_fingerprints,
+};
 use crate::checkpoint_io::{read_verified_manifest, sync_manifest_to_mirror, write_file_atomic};
-use crate::checkpoint_manifest::{CheckpointManifest, OperatorStateSchema};
+use crate::checkpoint_manifest::CheckpointManifest;
 use crate::executor::DeterministicRingRuntime;
-use crate::export::import_schema_from_parquet;
 
 const HISTORY_DIR: &str = "history";
 const HISTORY_PREFIX: &str = "manifest_e";
@@ -109,107 +111,6 @@ fn scan_unpinned_subdir(
         let rel = format!("{subdir}/{name}");
         if name.ends_with(".tmp") || !pinned.contains(&rel) {
             out.push(rel);
-        }
-    }
-    Ok(())
-}
-
-/// Validates that `runtime`'s stateful operator topology and optional initial schema are
-/// upgrade-compatible with a persisted `manifest` before restoring state.
-pub fn validate_manifest_upgrade_compat(
-    manifest: &CheckpointManifest,
-    runtime: &DeterministicRingRuntime,
-) -> Result<(), CoreError> {
-    if !manifest.operator_state_fingerprints.is_empty() {
-        let new_fps = runtime.collect_state_schema_fingerprints();
-        validate_operator_fingerprints(&manifest.operator_state_fingerprints, &new_fps)?;
-    }
-    if let (Some(last_schema), Some((init_schema, init_ver))) =
-        (manifest.schema_history.last(), runtime.initial_schema())
-    {
-        let ref_entry = if *init_ver >= last_schema.schema_ver {
-            Some(last_schema)
-        } else {
-            manifest.schema_history.iter().find(|e| e.schema_ver == *init_ver)
-        };
-        if let Some(target_entry) = ref_entry {
-            let persisted = import_schema_from_parquet(&target_entry.schema_parquet_bytes)?;
-            for old_field in persisted.fields() {
-                let Some(new_field) =
-                    init_schema.fields().iter().find(|f| f.name() == old_field.name())
-                else {
-                    return Err(CoreError::SchemaConflict {
-                        reason: format!(
-                            "upgrade preflight rejected: persisted schema column '{}' missing in new runtime",
-                            old_field.name()
-                        ),
-                    });
-                };
-                if new_field.data_type() != old_field.data_type() {
-                    return Err(CoreError::SchemaConflict {
-                        reason: format!(
-                            "upgrade preflight rejected: column '{}' type changed {:?} -> {:?}",
-                            old_field.name(),
-                            old_field.data_type(),
-                            new_field.data_type()
-                        ),
-                    });
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Pure structural compatibility check between persisted and candidate stateful operator schemas.
-pub fn validate_operator_fingerprints(
-    persisted: &[OperatorStateSchema],
-    candidate: &[OperatorStateSchema],
-) -> Result<(), CoreError> {
-    if persisted.len() != candidate.len() {
-        return Err(CoreError::SchemaConflict {
-            reason: format!(
-                "upgrade preflight rejected: stateful operator count changed {} -> {}",
-                persisted.len(),
-                candidate.len()
-            ),
-        });
-    }
-    for (idx, (old, new)) in persisted.iter().zip(candidate.iter()).enumerate() {
-        if old.operator_kind != new.operator_kind {
-            return Err(CoreError::SchemaConflict {
-                reason: format!(
-                    "upgrade preflight rejected: stateful slot {idx} kind changed '{}' -> '{}'",
-                    old.operator_kind, new.operator_kind
-                ),
-            });
-        }
-        if old.key_columns != new.key_columns {
-            return Err(CoreError::SchemaConflict {
-                reason: format!(
-                    "upgrade preflight rejected: '{}' key_columns changed {:?} -> {:?}",
-                    old.operator_kind, old.key_columns, new.key_columns
-                ),
-            });
-        }
-        if old.config_compat_hash != new.config_compat_hash {
-            return Err(CoreError::SchemaConflict {
-                reason: format!(
-                    "upgrade preflight rejected: '{}' structural config hash changed {:#018x} -> {:#018x}",
-                    old.operator_kind, old.config_compat_hash, new.config_compat_hash
-                ),
-            });
-        }
-        let new_cols: BTreeSet<&str> = new.state_columns.iter().map(String::as_str).collect();
-        for old_col in &old.state_columns {
-            if !new_cols.contains(old_col.as_str()) {
-                return Err(CoreError::SchemaConflict {
-                    reason: format!(
-                        "upgrade preflight rejected: '{}' state column '{}' removed or type changed",
-                        old.operator_kind, old_col
-                    ),
-                });
-            }
         }
     }
     Ok(())

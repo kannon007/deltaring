@@ -374,6 +374,8 @@ fn r5_p1_1_stream_join_preserves_timestamp_units_timezones_legacy_alias_and_neg_
         key_columns: vec!["user_id".into()],
         left_pk_columns: vec!["id".into()],
         right_pk_columns: vec!["user_id".into()],
+        left_column_names: Vec::new(),
+        left_column_types: Vec::new(),
         right_value_columns: vec![
             "created_ms".into(),
             "ny_ns".into(),

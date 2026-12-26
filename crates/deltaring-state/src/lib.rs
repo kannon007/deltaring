@@ -60,7 +60,7 @@ pub use prefetch::{prefetch_paged_slot, prefetch_slice_slot, ROF_PREFETCH_DISTAN
 pub use slatedb_store::SlateDbStateStore;
 pub use snapshot::{
     snapshot_group_of, FrozenGroupSnapshot, FrozenVNodeSnapshot, StaggeredStateShardMap,
-    VNodeState, SNAPSHOT_GROUPS,
+    VNodeState, MAX_PIPELINE_SLOTS, SNAPSHOT_GROUPS,
 };
 pub use temp_dir::ScopedTempDir;
 

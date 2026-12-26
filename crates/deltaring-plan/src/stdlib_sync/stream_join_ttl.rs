@@ -389,6 +389,8 @@ mod tests {
             key_columns: vec!["k".into()],
             left_pk_columns: vec!["k".into()],
             right_pk_columns: vec!["rk".into()],
+            left_column_names: Vec::new(),
+            left_column_types: Vec::new(),
             right_value_columns: vec!["rk".into(), "rv".into()],
             right_value_types: vec!["Int64".into(), "Utf8View".into()],
             output_prefix: "r_".into(),

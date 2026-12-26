@@ -17,6 +17,7 @@ mod scd_type2;
 mod stream_join;
 mod stream_join_cache;
 mod stream_join_codec;
+mod stream_join_schema;
 mod stream_join_ttl;
 
 pub use json_extract::{

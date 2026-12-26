@@ -40,6 +40,8 @@ fn build_dual_mode_runtime(fjall: Arc<FjallStateStore>) -> DeterministicRingRunt
         key_columns: vec!["order_id".into()],
         left_pk_columns: vec!["order_id".into()],
         right_pk_columns: vec!["item_id".into()],
+        left_column_names: Vec::new(),
+        left_column_types: Vec::new(),
         right_value_columns: vec![
             "item_id".into(),
             "sku".into(),

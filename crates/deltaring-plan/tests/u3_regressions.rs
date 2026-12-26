@@ -271,6 +271,8 @@ fn config_validation_rejects_duplicate_outputs_oversized_bloom_and_bad_columns()
         key_columns: vec!["k".into()],
         left_pk_columns: vec!["k".into()],
         right_pk_columns: vec!["rk".into()],
+        left_column_names: Vec::new(),
+        left_column_types: Vec::new(),
         right_value_columns: vec!["v".into()],
         right_value_types: vec![],
         output_prefix: "r_".into(),

@@ -1,5 +1,5 @@
-//! Stateful SQL LogicalPlan Lowering Dispatcher (`SELECT`, `INNER/LEFT JOIN`, `AS OF JOIN`)
-//! targeting DeltaRing's linear `PipelineTopology` Protobuf DAG.
+//! Stateful SQL LogicalPlan Lowering Dispatcher (`SELECT`, `INNER/LEFT JOIN`, `AS OF JOIN`,
+//! `TUMBLE`/`HOP`, `ROW_NUMBER() = 1`) targeting DeltaRing's linear `PipelineTopology` Protobuf DAG.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads, deterministic `BTreeSet`.
 
@@ -7,24 +7,18 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
-use datafusion_common::Column;
-use datafusion_expr::{Expr as DfExpr, JoinType, LogicalPlan};
-use deltaring_ring::OperatorCartridge;
+use datafusion_common::tree_node::TreeNode;
+use datafusion_expr::{Expr as DfExpr, LogicalPlan, Operator};
 
 use crate::error::PlanError;
 use crate::expr::{BinaryOp, DlqSafeExpr, NamedExpr, VectorProjectFilterConfig};
 use crate::proto::{CartridgeSpec, ChannelEdge, OperatorNode, PartitionStrategy, PipelineTopology};
-use crate::sql_asof::{validate_asof_right_numeric, ValidatedAsOfSpec};
+use crate::sql_asof::ValidatedAsOfSpec;
 use crate::sql_compiler::SqlCompiler;
-use crate::sql_expr_bridge::{from_df_expr, from_df_expr_with_col_map};
-use crate::sql_validate::{
-    extract_join_keys_and_residuals, format_canonical_type, has_non_trivial_projection,
-};
+use crate::sql_expr_bridge::from_df_expr;
+use crate::sql_join_lower::lower_join_plan;
 use crate::sql_window::{lower_row_number_plan, lower_window_agg_plan};
-use crate::stdlib_quant::{CausalAsOfJoinCartridge, CausalAsOfJoinConfig};
-use crate::stdlib_sync::{
-    StreamJoinCartridge, StreamJoinConfig, StreamJoinType, VectorProjectFilterCartridge,
-};
+use crate::stdlib_sync::VectorProjectFilterCartridge;
 
 pub(crate) struct LinearDagBuilder {
     nodes: Vec<OperatorNode>,
@@ -142,11 +136,74 @@ pub(crate) struct ScanBranch {
     pub(crate) projections: Option<Vec<NamedExpr>>,
 }
 
+pub(crate) fn contains_window_bound_expr(expr: &DfExpr) -> bool {
+    expr.exists(|node| {
+        Ok(match node {
+            DfExpr::ScalarFunction(sf) => matches!(
+                sf.func.name().to_ascii_lowercase().as_str(),
+                "tumble" | "hop" | "tumble_start" | "tumble_end" | "hop_start" | "hop_end"
+            ),
+            DfExpr::Column(c) => {
+                let lc = c.name.to_ascii_lowercase();
+                lc.starts_with("tumble_start(")
+                    || lc.starts_with("hop_start(")
+                    || lc.starts_with("tumble(")
+                    || lc.starts_with("hop(")
+                    || lc.starts_with("tumble_end(")
+                    || lc.starts_with("hop_end(")
+            }
+            _ => false,
+        })
+    })
+    .unwrap_or(false)
+}
+
+fn split_and_conjuncts<'a>(expr: &'a DfExpr, out: &mut Vec<&'a DfExpr>) {
+    if let DfExpr::BinaryExpr(b) = expr {
+        if b.op == Operator::And {
+            split_and_conjuncts(&b.left, out);
+            split_and_conjuncts(&b.right, out);
+            return;
+        }
+    }
+    out.push(expr);
+}
+
+fn ingest_scan_pred<'a>(
+    pred: &'a DfExpr,
+    out: &mut ScanBranch,
+    defer: &dyn Fn(&DfExpr) -> bool,
+    deferred: &mut Vec<&'a DfExpr>,
+) -> Result<(), PlanError> {
+    let mut conjs = Vec::new();
+    split_and_conjuncts(pred, &mut conjs);
+    for conj in conjs {
+        if defer(conj) {
+            deferred.push(conj);
+        } else {
+            let p = from_df_expr(conj).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
+            p.referenced_columns(&mut out.pruned_columns);
+            out.predicates.push(p);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn extract_scan_branch(plan: &LogicalPlan, out: &mut ScanBranch) -> Result<(), PlanError> {
+    let mut ignored = Vec::new();
+    extract_scan_branch_with_deferred(plan, out, &|_| false, &mut ignored)
+}
+
+pub(crate) fn extract_scan_branch_with_deferred<'a>(
+    plan: &'a LogicalPlan,
+    out: &mut ScanBranch,
+    defer: &dyn Fn(&DfExpr) -> bool,
+    deferred: &mut Vec<&'a DfExpr>,
+) -> Result<(), PlanError> {
     match plan {
         LogicalPlan::SubqueryAlias(a) => {
             if out.alias.is_empty() { out.alias = a.alias.table().to_ascii_lowercase(); }
-            extract_scan_branch(&a.input, out)
+            extract_scan_branch_with_deferred(&a.input, out, defer, deferred)
         }
         LogicalPlan::Projection(proj) => {
             if out.projections.is_some() || !out.predicates.is_empty() {
@@ -159,13 +216,11 @@ pub(crate) fn extract_scan_branch(plan: &LogicalPlan, out: &mut ScanBranch) -> R
                 projs.push(NamedExpr { expr: lowered, alias });
             }
             out.projections = Some(projs);
-            extract_scan_branch(&proj.input, out)
+            extract_scan_branch_with_deferred(&proj.input, out, defer, deferred)
         }
         LogicalPlan::Filter(f) => {
-            let p = from_df_expr(&f.predicate).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
-            p.referenced_columns(&mut out.pruned_columns);
-            out.predicates.push(p);
-            extract_scan_branch(&f.input, out)
+            ingest_scan_pred(&f.predicate, out, defer, deferred)?;
+            extract_scan_branch_with_deferred(&f.input, out, defer, deferred)
         }
         LogicalPlan::TableScan(scan) => {
             out.table_name = scan.table_name.table().to_string();
@@ -187,9 +242,7 @@ pub(crate) fn extract_scan_branch(plan: &LogicalPlan, out: &mut ScanBranch) -> R
                 }
             }
             for pushed in &scan.filters {
-                let p = from_df_expr(pushed).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
-                p.referenced_columns(&mut out.pruned_columns);
-                out.predicates.push(p);
+                ingest_scan_pred(pushed, out, defer, deferred)?;
             }
             Ok(())
         }
@@ -226,162 +279,5 @@ fn lower_stateless_select(
         projections,
         table_id_filter: None,
     })?;
-    Ok(dag.finish(pipeline_id, pipeline_name, schema_version))
-}
-
-fn lower_join_plan(
-    compiler: &SqlCompiler,
-    plan: &LogicalPlan,
-    asof: Option<&ValidatedAsOfSpec>,
-    pipeline_id: u32,
-    pipeline_name: String,
-    schema_version: u32,
-) -> Result<PipelineTopology, PlanError> {
-    let mut post_projs: Option<&[DfExpr]> = None;
-    let mut post_filters: Vec<&DfExpr> = Vec::new();
-    let mut cur = plan;
-    loop {
-        match cur {
-            LogicalPlan::Projection(p) => {
-                if post_projs.is_some() || !post_filters.is_empty() {
-                    return Err(PlanError::SqlCompile(
-                        "stacked projections or filters above JOIN projection are not supported".into(),
-                    ));
-                }
-                post_projs = Some(&p.expr);
-                cur = &p.input;
-            }
-            LogicalPlan::Filter(f) => { post_filters.push(&f.predicate); cur = &f.input; }
-            LogicalPlan::SubqueryAlias(a) => { cur = &a.input; }
-            LogicalPlan::Join(_) => break,
-            other => return Err(PlanError::SqlCompile(format!("unsupported operator above JOIN: {}", other.display()))),
-        }
-    }
-    let LogicalPlan::Join(join) = cur else { unreachable!() };
-    let stream_join_type = match join.join_type {
-        JoinType::Inner => StreamJoinType::Inner,
-        JoinType::Left => StreamJoinType::Left,
-        other => return Err(PlanError::SqlCompile(format!("unsupported JOIN type {other:?}; only INNER, LEFT, and causal AS OF JOIN are supported"))),
-    };
-
-    let (mut left_br, mut right_br) = (ScanBranch::default(), ScanBranch::default());
-    extract_scan_branch(&join.left, &mut left_br)?;
-    extract_scan_branch(&join.right, &mut right_br)?;
-    if has_non_trivial_projection(&left_br.projections)
-        || has_non_trivial_projection(&right_br.projections)
-    {
-        return Err(PlanError::SqlCompile(
-            "computed or renamed pre-JOIN subquery projections are not supported".into(),
-        ));
-    }
-
-    let left_tid = compiler.resolved_table_id(&left_br.table_name);
-    let right_tid = compiler.resolved_table_id(&right_br.table_name);
-    if left_tid == right_tid {
-        return Err(PlanError::SqlCompile(format!(
-            "self-join on table '{}' (table_id={left_tid}) is not supported",
-            left_br.table_name
-        )));
-    }
-    let prefix = "right_";
-    let right_alias_lc = right_br.alias.to_ascii_lowercase();
-    let right_table_lc = right_br.table_name.to_ascii_lowercase();
-    let left_schema = left_br.schema.as_ref().expect("left schema");
-    let right_schema = right_br.schema.as_ref().expect("right schema");
-
-    let (key_columns, join_residuals) = extract_join_keys_and_residuals(
-        join,
-        &right_alias_lc,
-        &right_table_lc,
-        left_schema,
-        right_schema,
-        asof.map(|a| a.timestamp_column.as_str()),
-    )?;
-    if stream_join_type == StreamJoinType::Left && !join_residuals.is_empty() {
-        return Err(PlanError::SqlCompile(
-            "LEFT JOIN with non-equi ON predicates is not supported".into(),
-        ));
-    }
-
-    let map_col = |c: &Column| -> Result<String, PlanError> {
-        let is_right = match &c.relation {
-            Some(rel) => { let r_lc = rel.table().to_ascii_lowercase(); r_lc == right_alias_lc || r_lc == right_table_lc }
-            None => left_schema.index_of(&c.name).is_err() && right_schema.index_of(&c.name).is_ok(),
-        };
-        Ok(if is_right { format!("{prefix}{}", c.name) } else { c.name.clone() })
-    };
-
-    let mut post_pred_exprs = Vec::new();
-    for f in post_filters.into_iter().chain(join_residuals) {
-        post_pred_exprs.push(from_df_expr_with_col_map(f, &map_col).map_err(|e| PlanError::SqlCompile(e.to_string()))?);
-    }
-    let mut final_projs = Vec::new();
-    if let Some(exprs) = post_projs {
-        for e in exprs {
-            final_projs.push(NamedExpr {
-                expr: from_df_expr_with_col_map(e, &map_col).map_err(|er| PlanError::SqlCompile(er.to_string()))?,
-                alias: expr_output_alias(e),
-            });
-        }
-    }
-
-    let mut dag = LinearDagBuilder::new();
-    if !left_br.predicates.is_empty() {
-        push_vpf_node(&mut dag, VectorProjectFilterConfig {
-            pruned_columns: Vec::new(), predicate: conjoin(left_br.predicates),
-            projections: Vec::new(), table_id_filter: Some(left_tid),
-        })?;
-    }
-    if !right_br.predicates.is_empty() {
-        push_vpf_node(&mut dag, VectorProjectFilterConfig {
-            pruned_columns: Vec::new(), predicate: conjoin(right_br.predicates),
-            projections: Vec::new(), table_id_filter: Some(right_tid),
-        })?;
-    }
-
-    if let Some(asof_spec) = asof {
-        let mut right_val_cols: Vec<String> = right_br.scan_ordered.iter()
-            .filter(|c| !key_columns.contains(c) && *c != &asof_spec.timestamp_column).cloned().collect();
-        if right_val_cols.is_empty() {
-            right_val_cols = right_schema.fields().iter().map(|f| f.name().clone())
-                .filter(|c| !key_columns.contains(c) && c != &asof_spec.timestamp_column).collect();
-        }
-        validate_asof_right_numeric(compiler, &right_br.table_name, &right_val_cols)?;
-        let cfg = CausalAsOfJoinConfig {
-            key_columns, timestamp_column: asof_spec.timestamp_column.clone(),
-            right_value_columns: right_val_cols, output_prefix: prefix.to_string(),
-            matched_ts_column: Some(format!("{prefix}{}", asof_spec.timestamp_column)),
-            max_lookback: asof_spec.max_lookback, max_history_per_key: 4096,
-            right_table_id: Some(right_tid), side_column: None, right_side_value: None,
-        };
-        let op = CausalAsOfJoinCartridge::new(cfg.clone()).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
-        let (r, w) = op.resolved_columns();
-        let payload = serde_json::to_vec(&cfg).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
-        dag.push_node("causal_asof_join", r, w, false, payload);
-    } else {
-        let right_val_cols: Vec<String> = right_schema.fields().iter().map(|f| f.name().clone()).collect();
-        let right_val_types: Vec<String> = right_schema.fields().iter().map(|f| format_canonical_type(f.data_type())).collect::<Result<_, _>>()?;
-        let left_pks = compiler.resolved_pk_columns(&left_br.table_name, &key_columns);
-        let right_pks = compiler.resolved_pk_columns(&right_br.table_name, &key_columns);
-        let cfg = StreamJoinConfig {
-            key_columns, left_pk_columns: left_pks, right_pk_columns: right_pks,
-            right_value_columns: right_val_cols, right_value_types: right_val_types,
-            output_prefix: prefix.to_string(), right_table_id: Some(right_tid),
-            side_column: None, right_side_value: None, bloom_bits_per_vnode: 16_384,
-            max_emit_rows_per_batch: 1_000_000, max_emit_bytes_per_batch: 64 * 1024 * 1024,
-            join_type: stream_join_type, state_ttl: None,
-        };
-        let op = StreamJoinCartridge::new(cfg.clone()).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
-        let (r, w) = op.resolved_columns();
-        let payload = serde_json::to_vec(&cfg).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
-        dag.push_node("stream_join", r, w, false, payload);
-    }
-
-    if !post_pred_exprs.is_empty() || !final_projs.is_empty() {
-        push_vpf_node(&mut dag, VectorProjectFilterConfig {
-            pruned_columns: Vec::new(), predicate: conjoin(post_pred_exprs),
-            projections: final_projs, table_id_filter: asof.map(|_| left_tid),
-        })?;
-    }
     Ok(dag.finish(pipeline_id, pipeline_name, schema_version))
 }

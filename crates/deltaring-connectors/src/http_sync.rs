@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
@@ -31,10 +32,7 @@ pub enum HttpMethod { Get, Head, Post, Put, Delete }
 
 impl HttpMethod {
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Get => "GET", Self::Head => "HEAD", Self::Post => "POST",
-            Self::Put => "PUT", Self::Delete => "DELETE",
-        }
+        match self { Self::Get => "GET", Self::Head => "HEAD", Self::Post => "POST", Self::Put => "PUT", Self::Delete => "DELETE" }
     }
 }
 
@@ -68,11 +66,8 @@ impl HttpAuth {
 
 #[derive(Clone, Debug)]
 pub struct HttpClientConfig {
-    pub connect_timeout: Duration,
-    pub io_timeout: Duration,
-    pub max_response_bytes: usize,
-    pub max_redirects: u8,
-    pub tls: Option<TlsConfigSpec>,
+    pub connect_timeout: Duration, pub io_timeout: Duration,
+    pub max_response_bytes: usize, pub max_redirects: u8, pub tls: Option<TlsConfigSpec>,
 }
 
 impl Default for HttpClientConfig {
@@ -85,11 +80,7 @@ impl Default for HttpClientConfig {
 }
 
 #[derive(Clone, Debug)]
-pub struct HttpResponse {
-    pub status: u16,
-    pub headers: BTreeMap<String, String>,
-    pub body: Vec<u8>,
-}
+pub struct HttpResponse { pub status: u16, pub headers: BTreeMap<String, String>, pub body: Vec<u8> }
 
 impl HttpResponse {
     pub fn header(&self, name: &str) -> Option<&str> { self.headers.get(&name.to_ascii_lowercase()).map(String::as_str) }
@@ -98,11 +89,8 @@ impl HttpResponse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedHttpUrl {
-    pub scheme: HttpScheme,
-    pub host: String,
-    pub port: u16,
-    pub host_header: String,
-    pub path_and_query: String,
+    pub scheme: HttpScheme, pub host: String, pub port: u16,
+    pub host_header: String, pub path_and_query: String,
 }
 
 pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, LakehouseError> {
@@ -174,6 +162,56 @@ pub(crate) fn resolve_redirect_url(base: &ParsedHttpUrl, loc: &str) -> Result<St
     }
 }
 
+pub(crate) fn is_link_local_redirect_host(host: &str) -> bool {
+    let bare = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if matches!(bare.as_str(), "metadata.google.internal" | "metadata.goog" | "instance-data") { return true; }
+    let bad_v4 = |v4: Ipv4Addr| v4.is_link_local() || v4.is_unspecified();
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => bad_v4(v4),
+            IpAddr::V6(v6) => {
+                let s = v6.segments();
+                (s[0] & 0xffc0) == 0xfe80 || v6.is_unspecified()
+                    || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+                    || v6.to_ipv4_mapped().is_some_and(bad_v4)
+                    || (s[..6] == [0; 6] && v6.to_ipv4().is_some_and(bad_v4))
+            }
+        };
+    }
+    bare.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok())
+        .or_else(|| bare.parse::<u32>().ok()).is_some_and(|n| bad_v4(Ipv4Addr::from(n)))
+}
+
+fn normalize_allowlist_entry(raw: &str) -> String {
+    let t = raw.trim();
+    let no_sch = t.split_once("://").map_or(t, |(_, rest)| rest);
+    let authority = no_sch.split(['/', '?', '#']).next().unwrap_or("");
+    authority.rsplit_once('@').map_or(authority, |(_, h)| h).trim().to_ascii_lowercase()
+}
+
+fn host_in_allowlist(next: &ParsedHttpUrl, allowlist: &[String]) -> bool {
+    let host_l = next.host.to_ascii_lowercase();
+    let bare = host_l.trim_start_matches('[').trim_end_matches(']');
+    let (host_port, hdr_l) = (format!("{host_l}:{}", next.port), next.host_header.to_ascii_lowercase());
+    allowlist.iter().any(|e| e == bare || e == &host_l || e == &host_port || e == &hdr_l)
+}
+
+pub(crate) fn validate_followup_url_policy(
+    origin: &ParsedHttpUrl, prev: &ParsedHttpUrl, next_raw: &str,
+    allow_cross_origin: bool, allowlist: Option<&[String]>, forbid_link_local: bool, ctx: &str,
+) -> Result<ParsedHttpUrl, LakehouseError> {
+    let next = validate_followup_url(origin, prev, next_raw, allow_cross_origin, ctx)?;
+    if forbid_link_local && is_link_local_redirect_host(&next.host) {
+        return Err(LakehouseError::InvalidInput(format!("{ctx}: refusing redirect to link-local/metadata host '{}'", next.host_header)));
+    }
+    if let Some(allowed) = allowlist {
+        if !same_http_origin(origin, &next) && !host_in_allowlist(&next, allowed) {
+            return Err(LakehouseError::InvalidInput(format!("{ctx}: refusing redirect to non-allowlisted host '{}'", next.host_header)));
+        }
+    }
+    Ok(next)
+}
+
 pub(crate) fn validate_followup_url(
     origin: &ParsedHttpUrl, prev: &ParsedHttpUrl, next_raw: &str, allow_cross_origin: bool, ctx: &str,
 ) -> Result<ParsedHttpUrl, LakehouseError> {
@@ -182,9 +220,7 @@ pub(crate) fn validate_followup_url(
         return Err(LakehouseError::Transport(format!("{ctx}: refusing HTTPS -> HTTP downgrade redirect")));
     }
     if !allow_cross_origin && !same_http_origin(origin, &next) {
-        return Err(LakehouseError::Transport(format!(
-            "{ctx}: refusing cross-origin redirect to {}://{}", next.scheme.as_str(), next.host_header
-        )));
+        return Err(LakehouseError::Transport(format!("{ctx}: refusing cross-origin redirect to {}://{}", next.scheme.as_str(), next.host_header)));
     }
     Ok(next)
 }
@@ -214,6 +250,8 @@ pub struct SyncHttpClient {
     cfg: HttpClientConfig,
     agent: Agent,
     allow_cross_origin_redirect_auth: bool,
+    redirect_host_allowlist: Option<Vec<String>>,
+    forbid_link_local_redirects: bool,
 }
 
 impl SyncHttpClient {
@@ -226,14 +264,28 @@ impl SyncHttpClient {
         }
         let agent = build_ureq_agent(cfg.tls.as_ref(), cfg.connect_timeout, cfg.io_timeout, None)
             .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?;
-        Ok(Self { cfg, agent, allow_cross_origin_redirect_auth: false })
+        Ok(Self {
+            cfg, agent, allow_cross_origin_redirect_auth: false,
+            redirect_host_allowlist: None, forbid_link_local_redirects: false,
+        })
     }
 
     /// Explicitly allows cross-origin redirect credential forwarding (used strictly for
     /// StarRocks/Doris FE -> BE `307` stream loads; `https -> http` downgrades remain forbidden).
     pub fn with_cross_origin_redirect_auth(mut self, allow: bool) -> Self {
-        self.allow_cross_origin_redirect_auth = allow;
+        self.allow_cross_origin_redirect_auth = allow; self
+    }
+
+    /// Restricts cross-origin redirect targets to an explicit allowlist of hostnames or `host:port` entries.
+    pub fn with_redirect_host_allowlist(mut self, allowlist: Vec<String>) -> Self {
+        let norm: Vec<String> = allowlist.into_iter().map(|s| normalize_allowlist_entry(&s)).filter(|s| !s.is_empty()).collect();
+        self.redirect_host_allowlist = (!norm.is_empty()).then_some(norm);
         self
+    }
+
+    /// Rejects redirects targeting link-local / cloud metadata addresses (`169.254.0.0/16`, `fe80::/10`, etc.).
+    pub fn with_forbid_link_local_redirects(mut self, forbid: bool) -> Self {
+        self.forbid_link_local_redirects = forbid; self
     }
 
     pub fn config(&self) -> &HttpClientConfig { &self.cfg }
@@ -256,15 +308,22 @@ impl SyncHttpClient {
             let resp = self.send_once(cur_method, &normalized_url, auth, headers, cur_body)?;
             let follow_preserve = matches!(resp.status, 307 | 308);
             let follow_get = matches!(resp.status, 301..=303) && matches!(cur_method, HttpMethod::Get | HttpMethod::Head);
-            if (follow_preserve || follow_get) && hop < self.cfg.max_redirects {
+            if follow_preserve || follow_get {
+                if hop >= self.cfg.max_redirects {
+                    return Err(LakehouseError::Transport(format!(
+                        "exceeded max HTTP redirects ({}) on HTTP {}", self.cfg.max_redirects, resp.status
+                    )));
+                }
                 let loc = resp.header("location").ok_or_else(|| {
                     LakehouseError::Transport(format!("HTTP {} missing Location header", resp.status))
                 })?;
                 let next_raw = resolve_redirect_url(&parsed, loc)?;
-                parsed = validate_followup_url(&origin, &parsed, &next_raw, self.allow_cross_origin_redirect_auth, "HTTP redirect")?;
+                parsed = validate_followup_url_policy(
+                    &origin, &parsed, &next_raw, self.allow_cross_origin_redirect_auth,
+                    self.redirect_host_allowlist.as_deref(), self.forbid_link_local_redirects, "HTTP redirect",
+                )?;
                 if follow_get && resp.status == 303 && cur_method != HttpMethod::Head {
-                    cur_method = HttpMethod::Get;
-                    cur_body = b"";
+                    cur_method = HttpMethod::Get; cur_body = b"";
                 }
                 continue;
             }
@@ -291,11 +350,7 @@ impl SyncHttpClient {
                 req.call().map_err(|e| LakehouseError::Transport(e.to_string()))?
             }
             HttpMethod::Post | HttpMethod::Put => {
-                let mut req = match method {
-                    HttpMethod::Post => self.agent.post(url),
-                    HttpMethod::Put => self.agent.put(url),
-                    _ => unreachable!(),
-                };
+                let mut req = if method == HttpMethod::Post { self.agent.post(url) } else { self.agent.put(url) };
                 if let Some(ref av) = auth_hdr { req = req.header("Authorization", av.as_str()); }
                 for &(k, v) in headers { req = req.header(k, v); }
                 req.send(body).map_err(|e| LakehouseError::Transport(e.to_string()))?

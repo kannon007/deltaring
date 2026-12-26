@@ -14,47 +14,71 @@ use deltaring_connector::{ConnectorError, OpaqueCursor};
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
+use crate::auth_crypto::{hex_lower, sha256_digest};
 use crate::error::LakehouseError;
 #[cfg(feature = "formats")]
 use crate::lakehouse::files_hive::{inject_hive_into_delta_batch, parse_hive_path_segments};
 
-const MAX_EXACT_SEEN_KEYS: usize = 4096;
+pub(crate) const MTIME_SKEW_WINDOW_MS: i64 = 60_000;
+pub(crate) const MAX_TRACKED_KEYS_PER_WINDOW: usize = 65_536;
 
-/// Partition-aware incremental watermark for `ObjectStoreFilesSource`.
+fn key_hash128_hex(key: &str) -> String {
+    let digest = sha256_digest(key.as_bytes());
+    hex_lower(&digest[..16])
+}
+
+/// Timestamp-windowed & bounded-hash incremental watermark for `ObjectStoreFilesSource`.
 ///
-/// Tracks an exact seen-key set up to `MAX_EXACT_SEEN_KEYS` and per-directory (`by_dir`)
-/// high-water marks so new files arriving in earlier Hive partitions (e.g. `dt=2026-12-20/`
-/// after `dt=2026-12-21/`) are never skipped. Decodes legacy single-key cursors transparently.
+/// Tracks `(high_water_mtime_ms, 60s skew-window seen_in_window)` when `last_modified_ms`
+/// is available (failing closed past 65,536 keys in one 60s window), or bounded 128-bit key
+/// hashes (failing closed past 65,536) when `last_modified_ms` is absent. Never degrades
+/// into lexicographic `by_dir` filtering, while retaining legacy v2 fields for lossless
+/// deserialization of persisted cursors.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct FilesIncrementalCursor {
     pub v: u8,
     #[serde(default)]
     pub exact_seen: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub seen: BTreeSet<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub by_dir: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_floor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_water_mtime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub seen_in_window: BTreeMap<String, i64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub seen_hashes: BTreeSet<String>,
 }
 
 impl FilesIncrementalCursor {
-    pub(crate) fn new_v2() -> Self {
-        Self { v: 2, exact_seen: true, seen: BTreeSet::new(), by_dir: BTreeMap::new(), legacy_floor: None }
+    pub(crate) fn new_v3() -> Self {
+        Self {
+            v: 3,
+            exact_seen: false,
+            seen: BTreeSet::new(),
+            by_dir: BTreeMap::new(),
+            legacy_floor: None,
+            high_water_mtime_ms: None,
+            seen_in_window: BTreeMap::new(),
+            seen_hashes: BTreeSet::new(),
+        }
     }
 
     pub(crate) fn from_opaque(cur: &OpaqueCursor) -> Result<Self, ConnectorError> {
         let raw = cur.raw_bytes();
         if raw.starts_with(b"{") {
             if let Ok(parsed) = serde_json::from_slice::<Self>(raw) {
-                if parsed.v == 2 {
+                if matches!(parsed.v, 2 | 3) {
                     return Ok(parsed);
                 }
             }
         }
         let legacy = String::from_utf8(raw.to_vec())
             .map_err(|_| ConnectorError::Protocol("non-UTF8 files incremental cursor".into()))?;
-        Ok(Self { v: 2, exact_seen: true, seen: BTreeSet::new(), by_dir: BTreeMap::new(), legacy_floor: Some(legacy) })
+        Ok(Self { legacy_floor: Some(legacy), ..Self::new_v3() })
     }
 
     pub(crate) fn to_opaque(&self) -> Result<OpaqueCursor, ConnectorError> {
@@ -62,51 +86,80 @@ impl FilesIncrementalCursor {
         Ok(OpaqueCursor::opaque_token(bytes))
     }
 
-    pub(crate) fn is_new_key(&self, key: &str) -> bool {
+    pub(crate) fn is_new_object(&self, key: &str, last_modified_ms: Option<i64>) -> bool {
         if let Some(ref floor) = self.legacy_floor {
             if key <= floor.as_str() {
                 return false;
             }
         }
-        if self.exact_seen {
-            return !self.seen.contains(key);
+        if self.seen.contains(key) {
+            return false;
         }
-        let dir = parent_dir_of(key);
-        self.by_dir.get(dir).is_none_or(|last| key > last.as_str())
+        let h = key_hash128_hex(key);
+        if self.seen_hashes.contains(&h) || self.seen_in_window.contains_key(&h) {
+            return false;
+        }
+        if let (Some(mtime_ms), Some(hw)) = (last_modified_ms, self.high_water_mtime_ms) {
+            if mtime_ms < hw.saturating_sub(MTIME_SKEW_WINDOW_MS) {
+                return false;
+            }
+        }
+        true
     }
 
-    pub(crate) fn record_key(&mut self, key: &str) {
-        if self.v < 2 {
-            self.v = 2;
-            self.exact_seen = true;
+    pub(crate) fn advance_high_water_mtime(&mut self, max_mtime_ms: i64) {
+        let next = self.high_water_mtime_ms.map_or(max_mtime_ms, |prev| prev.max(max_mtime_ms));
+        if self.high_water_mtime_ms != Some(next) {
+            self.high_water_mtime_ms = Some(next);
+            let cutoff = next.saturating_sub(MTIME_SKEW_WINDOW_MS);
+            self.seen_in_window.retain(|_, &mut ts| ts >= cutoff);
         }
-        let dir = parent_dir_of(key).to_string();
-        match self.by_dir.get_mut(&dir) {
-            Some(prev) if key > prev.as_str() => {
-                prev.clear();
-                prev.push_str(key);
+    }
+
+    pub(crate) fn record_object(
+        &mut self,
+        key: &str,
+        last_modified_ms: Option<i64>,
+    ) -> Result<(), ConnectorError> {
+        self.v = 3;
+        let h = key_hash128_hex(key);
+        match last_modified_ms {
+            Some(mtime_ms) => {
+                self.advance_high_water_mtime(mtime_ms);
+                let hw = self.high_water_mtime_ms.unwrap_or(mtime_ms);
+                if mtime_ms >= hw.saturating_sub(MTIME_SKEW_WINDOW_MS) {
+                    if !self.seen_in_window.contains_key(&h)
+                        && self.seen_in_window.len() >= MAX_TRACKED_KEYS_PER_WINDOW
+                    {
+                        return Err(ConnectorError::PreflightRejected(format!(
+                            "files incremental cursor exceeded {MAX_TRACKED_KEYS_PER_WINDOW} keys within the 60s mtime skew window"
+                        )));
+                    }
+                    self.seen_in_window.insert(h, mtime_ms);
+                }
             }
             None => {
-                self.by_dir.insert(dir, key.to_string());
+                if !self.seen_hashes.contains(&h)
+                    && self.seen_hashes.len() >= MAX_TRACKED_KEYS_PER_WINDOW
+                {
+                    return Err(ConnectorError::PreflightRejected(format!(
+                        "files incremental cursor exceeded {MAX_TRACKED_KEYS_PER_WINDOW} tracked keys without last_modified_ms"
+                    )));
+                }
+                self.seen_hashes.insert(h);
             }
-            _ => {}
         }
-        if self.exact_seen {
-            self.seen.insert(key.to_string());
-            if self.seen.len() > MAX_EXACT_SEEN_KEYS {
-                self.exact_seen = false;
-                self.seen.clear();
-            }
-        }
+        Ok(())
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.legacy_floor.is_none() && self.seen.is_empty() && self.by_dir.is_empty()
+        self.legacy_floor.is_none()
+            && self.seen.is_empty()
+            && self.by_dir.is_empty()
+            && self.high_water_mtime_ms.is_none()
+            && self.seen_in_window.is_empty()
+            && self.seen_hashes.is_empty()
     }
-}
-
-fn parent_dir_of(key: &str) -> &str {
-    key.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
 pub(crate) fn normalize_view_schema(schema: &Schema) -> SchemaRef {

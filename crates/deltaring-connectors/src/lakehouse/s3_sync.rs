@@ -210,7 +210,9 @@ impl S3SyncBackend {
             let refs: Vec<(&str, &str)> = req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
             let resp = self.http.send(method, &full_url, &HttpAuth::None, &refs, body)?;
             let should_refresh = if resolved_creds.is_some() {
-                resp.status == 401 || is_expired_token_response(resp.status, &resp.body)
+                resp.status == 401
+                    || is_expired_token_response(resp.status, &resp.body)
+                    || (resp.status == 403 && resp.body.is_empty() && self.creds.is_refreshable())
             } else {
                 self.creds.auth_mode() != S3AuthMode::Anonymous && matches!(resp.status, 401 | 403)
             };

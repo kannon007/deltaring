@@ -23,6 +23,7 @@ const MAX_RETAINED_JSON_BUF_BYTES: usize = 4 * 1024 * 1024;
 pub struct HttpStarRocksConfig {
     pub fe_http_addr: String,
     pub failover_fe_http_addrs: Vec<String>,
+    pub be_host_allowlist: Vec<String>,
     pub database: String,
     pub table: String,
     pub user: String,
@@ -37,6 +38,7 @@ impl fmt::Debug for HttpStarRocksConfig {
         f.debug_struct("HttpStarRocksConfig")
             .field("fe_http_addr", &self.fe_http_addr)
             .field("failover_fe_http_addrs", &self.failover_fe_http_addrs)
+            .field("be_host_allowlist", &self.be_host_allowlist)
             .field("database", &self.database)
             .field("table", &self.table)
             .field("user", &self.user)
@@ -59,6 +61,7 @@ impl HttpStarRocksConfig {
         Self {
             fe_http_addr: fe_http_addr.into(),
             failover_fe_http_addrs: Vec::new(),
+            be_host_allowlist: Vec::new(),
             database: database.into(),
             table: table.into(),
             user: user.into(),
@@ -71,6 +74,11 @@ impl HttpStarRocksConfig {
 
     pub fn with_failover_fe_addrs(mut self, addrs: Vec<String>) -> Self {
         self.failover_fe_http_addrs = addrs;
+        self
+    }
+
+    pub fn with_be_host_allowlist(mut self, hosts: Vec<String>) -> Self {
+        self.be_host_allowlist = hosts;
         self
     }
 }
@@ -111,14 +119,18 @@ impl HttpStarRocksTransport {
                 endpoints.push(norm);
             }
         }
-        let http = SyncHttpClient::new(HttpClientConfig {
+        let mut http = SyncHttpClient::new(HttpClientConfig {
             connect_timeout: cfg.connect_timeout,
             io_timeout: cfg.io_timeout,
             max_response_bytes: MAX_STARROCKS_HTTP_RESPONSE_BYTES,
-            max_redirects: 4,
+            max_redirects: 1,
             tls: cfg.tls.clone(),
         })?
-        .with_cross_origin_redirect_auth(true);
+        .with_cross_origin_redirect_auth(true)
+        .with_forbid_link_local_redirects(true);
+        if !cfg.be_host_allowlist.is_empty() {
+            http = http.with_redirect_host_allowlist(cfg.be_host_allowlist.clone());
+        }
         let auth = HttpAuth::Basic { user: cfg.user.clone(), password: cfg.password.clone() };
         Ok(Self { cfg, dialect: OlapDialect::StarRocks, endpoints, active_idx: 0, auth, http, json_buf: Vec::new() })
     }
@@ -234,6 +246,7 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let tbl = self.cfg.table.clone();
         let (cols, jsonpaths) = build_stream_load_column_headers(batch.schema().as_ref(), self.dialect);
         let mut hdrs = vec![
+            ("Expect", "100-continue"),
             ("db", db.as_str()),
             ("table", tbl.as_str()),
             ("label", label),
@@ -379,6 +392,13 @@ mod tests {
         }
         let end = hdr_end.unwrap();
         let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+        if hdr.lines().any(|l| {
+            l.split_once(':')
+                .is_some_and(|(k, v)| k.trim().eq_ignore_ascii_case("expect") && v.trim().eq_ignore_ascii_case("100-continue"))
+        }) {
+            let _ = s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = s.flush();
+        }
         let clen: usize = hdr.lines().find_map(|l| {
             l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())
         }).unwrap_or(0);

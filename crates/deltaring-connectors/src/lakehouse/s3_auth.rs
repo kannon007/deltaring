@@ -105,6 +105,20 @@ impl S3CredProvider {
 
     pub fn auth_mode(&self) -> S3AuthMode { self.inner.params.auth_mode }
 
+    /// Returns `true` if this provider can yield fresh credentials on `invalidate()` + `resolve()`
+    /// (excludes `Static`, `Anonymous`, and `Auto` pinned to static credentials).
+    pub fn is_refreshable(&self) -> bool {
+        match self.inner.params.auth_mode {
+            S3AuthMode::Static | S3AuthMode::Anonymous => false,
+            S3AuthMode::Auto => self.inner.params.static_creds.is_none(),
+            S3AuthMode::Env
+            | S3AuthMode::WebIdentity
+            | S3AuthMode::Ecs
+            | S3AuthMode::Imdsv2
+            | S3AuthMode::Profile => true,
+        }
+    }
+
     /// Resolves signing credentials with zero HTTP I/O on the hot path until pre-expiry skew,
     /// using single-flight refresh locking and generation-checked cache writes.
     pub fn resolve(&self) -> Result<Option<AwsCredentials>, LakehouseError> {
@@ -220,16 +234,19 @@ impl S3CredProvider {
         let sts_url = self.inner.params.endpoints.sts_endpoint.clone()
             .or_else(|| self.get_env("AWS_STS_ENDPOINT_URL"))
             .unwrap_or_else(|| format!("https://sts.{}.amazonaws.com/", self.inner.params.region));
+        let enc_jwt = uri_encode_component(jwt);
+        let secrets = [jwt, enc_jwt.as_str()];
         let body = format!(
-            "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
-            uri_encode_component(&role_arn), uri_encode_component(&sess), uri_encode_component(jwt),
+            "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={enc_jwt}",
+            uri_encode_component(&role_arn), uri_encode_component(&sess),
         );
         let resp = self.inner.sts_http.send(
             HttpMethod::Post, &sts_url, &HttpAuth::None,
             &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "text/xml")], body.as_bytes(),
-        )?;
+        ).map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
         if resp.status != 200 {
-            return Err(LakehouseError::Transport(format!("STS AssumeRoleWithWebIdentity HTTP {}: {}", resp.status, resp.body_lossy())));
+            let snip = crate::auth_jwt::sanitize_http_error_snippet(&resp.body, &secrets);
+            return Err(LakehouseError::Transport(format!("STS AssumeRoleWithWebIdentity HTTP {}: {snip}", resp.status)));
         }
         let xml = resp.body_lossy();
         let block = extract_xml_tag(&xml, "Credentials").unwrap_or(&xml);
@@ -264,9 +281,12 @@ impl S3CredProvider {
             return Err(LakehouseError::InvalidInput("ECS auth requires AWS_CONTAINER_CREDENTIALS_RELATIVE_URI or FULL_URI".into()));
         };
         let hdrs: Vec<(&str, &str)> = auth_hdr.as_deref().map(|t| ("Authorization", t)).into_iter().collect();
-        let resp = self.inner.meta_http.send(HttpMethod::Get, &url, &HttpAuth::None, &hdrs, b"")?;
+        let secrets: Vec<&str> = auth_hdr.as_deref().into_iter().collect();
+        let resp = self.inner.meta_http.send(HttpMethod::Get, &url, &HttpAuth::None, &hdrs, b"")
+            .map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
         if resp.status != 200 {
-            return Err(LakehouseError::Transport(format!("ECS metadata credentials HTTP {}: {}", resp.status, resp.body_lossy())));
+            let snip = crate::auth_jwt::sanitize_http_error_snippet(&resp.body, &secrets);
+            return Err(LakehouseError::Transport(format!("ECS metadata credentials HTTP {}: {snip}", resp.status)));
         }
         parse_metadata_creds_json(&resp.body)
     }
@@ -278,24 +298,30 @@ impl S3CredProvider {
             &[("X-aws-ec2-metadata-token-ttl-seconds", IMDS_TOKEN_TTL_SECS)], b"",
         )?;
         if tok_resp.status != 200 {
-            return Err(LakehouseError::Transport(format!("IMDSv2 token PUT failed HTTP {}", tok_resp.status)));
+            let snip = crate::auth_jwt::sanitize_http_error_snippet(&tok_resp.body, &[]);
+            return Err(LakehouseError::Transport(format!("IMDSv2 token PUT failed HTTP {}: {snip}", tok_resp.status)));
         }
         let token = tok_resp.body_lossy().trim().to_string();
         if token.is_empty() {
             return Err(LakehouseError::Transport("IMDSv2 returned empty session token".into()));
         }
+        let secrets = [token.as_str()];
         let hdr = [("X-aws-ec2-metadata-token", token.as_str())];
-        let role_resp = self.inner.meta_http.send(HttpMethod::Get, &format!("{base}/latest/meta-data/iam/security-credentials/"), &HttpAuth::None, &hdr, b"")?;
+        let role_resp = self.inner.meta_http.send(HttpMethod::Get, &format!("{base}/latest/meta-data/iam/security-credentials/"), &HttpAuth::None, &hdr, b"")
+            .map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
         if role_resp.status != 200 {
-            return Err(LakehouseError::Transport(format!("IMDSv2 role list failed HTTP {}", role_resp.status)));
+            let snip = crate::auth_jwt::sanitize_http_error_snippet(&role_resp.body, &secrets);
+            return Err(LakehouseError::Transport(format!("IMDSv2 role list failed HTTP {}: {snip}", role_resp.status)));
         }
         let role_body = role_resp.body_lossy();
         let role = role_body.lines().map(str::trim).find(|l| !l.is_empty())
             .ok_or_else(|| LakehouseError::Transport("IMDSv2 returned no IAM role name".into()))?;
         let cred_url = format!("{base}/latest/meta-data/iam/security-credentials/{}", uri_encode_component(role));
-        let cred_resp = self.inner.meta_http.send(HttpMethod::Get, &cred_url, &HttpAuth::None, &hdr, b"")?;
+        let cred_resp = self.inner.meta_http.send(HttpMethod::Get, &cred_url, &HttpAuth::None, &hdr, b"")
+            .map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
         if cred_resp.status != 200 {
-            return Err(LakehouseError::Transport(format!("IMDSv2 role '{role}' creds failed HTTP {}", cred_resp.status)));
+            let snip = crate::auth_jwt::sanitize_http_error_snippet(&cred_resp.body, &secrets);
+            return Err(LakehouseError::Transport(format!("IMDSv2 role '{role}' creds failed HTTP {}: {snip}", cred_resp.status)));
         }
         parse_metadata_creds_json(&cred_resp.body)
     }

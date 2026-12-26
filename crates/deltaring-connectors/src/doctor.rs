@@ -52,9 +52,11 @@ pub fn run_doctor_checks(spec: &JobSpec) -> DoctorReport {
         #[cfg(feature = "lakehouse")]
         SourceConfig::Files(c) => crate::lakehouse::doctor::check_files_source(c, &mut checks, &scrub),
         #[cfg(all(feature = "olap", feature = "mysql"))]
-        SourceConfig::Starrocks(c) => crate::mysql::doctor_cloud::check_olap_source_fe("starrocks", c, &mut checks, &scrub),
+        SourceConfig::Starrocks(c) => crate::olap::doctor::check_olap_source_fe("starrocks", c, &mut checks, &scrub),
         #[cfg(all(feature = "olap", feature = "mysql"))]
-        SourceConfig::Doris(c) => crate::mysql::doctor_cloud::check_olap_source_fe("doris", c, &mut checks, &scrub),
+        SourceConfig::Doris(c) => crate::olap::doctor::check_olap_source_fe("doris", c, &mut checks, &scrub),
+        #[cfg(feature = "olap")]
+        SourceConfig::Clickhouse(c) => crate::clickhouse::doctor::check_clickhouse_source(c, &mut checks, &scrub),
         #[cfg(feature = "kafka")]
         SourceConfig::Kafka { .. } => crate::kafka::factory_wiring::check_kafka_source_doctor(&spec.source, &mut checks, &scrub),
         SourceConfig::Oracle(_)
@@ -138,7 +140,7 @@ fn check_sink(
         } => crate::doctor_db::check_pg_sink(
             host, *port, user, password.as_ref().map(|p| p.as_str()), database, *commit_mode,
             *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor,
-            tls.as_ref(), checks,
+            tls.as_ref(), checks, scrub,
         ),
         #[cfg(feature = "mysql")]
         SinkConfig::Mysql {
@@ -155,16 +157,30 @@ fn check_sink(
         SinkConfig::IcebergRest(c) => crate::lakehouse::doctor::check_iceberg_rest_sink(c, checks, scrub),
         #[cfg(feature = "lakehouse")]
         SinkConfig::Files(c) => crate::lakehouse::doctor::check_files_sink(c, checks, scrub),
-        #[cfg(all(feature = "olap", feature = "mysql"))]
-        SinkConfig::Starrocks { fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, .. } => {
-            crate::mysql::doctor_cloud::check_olap_sink_fe("starrocks", fe_http_addr, *fe_mysql_port, user, password.as_ref().map(|p| p.as_str()), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub);
-        }
-        #[cfg(all(feature = "olap", feature = "mysql"))]
-        SinkConfig::Doris { fe_http_addr, fe_mysql_port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, .. } => {
-            crate::mysql::doctor_cloud::check_olap_sink_fe("doris", fe_http_addr, *fe_mysql_port, user, password.as_ref().map(|p| p.as_str()), database, *connect_timeout_ms, *io_timeout_ms, tls.as_ref(), checks, scrub);
+        #[cfg(feature = "olap")]
+        SinkConfig::Starrocks {
+            fe_http_addr, failover_fe_http_addrs, fe_mysql_port, failover_fe_mysql_addrs,
+            user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
+        } => {
+            crate::olap::doctor::check_olap_sink_fe(
+                "starrocks", fe_http_addr, failover_fe_http_addrs, *fe_mysql_port, failover_fe_mysql_addrs,
+                user, password.as_ref().map(|p| p.as_str()), database, *connect_timeout_ms, *io_timeout_ms,
+                tls.as_ref(), checks, scrub,
+            );
         }
         #[cfg(feature = "olap")]
-        SinkConfig::Clickhouse(c) => crate::doctor_db::check_clickhouse_sink(c, tables, spec, checks, scrub),
+        SinkConfig::Doris {
+            fe_http_addr, failover_fe_http_addrs, fe_mysql_port, failover_fe_mysql_addrs,
+            user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
+        } => {
+            crate::olap::doctor::check_olap_sink_fe(
+                "doris", fe_http_addr, failover_fe_http_addrs, *fe_mysql_port, failover_fe_mysql_addrs,
+                user, password.as_ref().map(|p| p.as_str()), database, *connect_timeout_ms, *io_timeout_ms,
+                tls.as_ref(), checks, scrub,
+            );
+        }
+        #[cfg(feature = "olap")]
+        SinkConfig::Clickhouse(c) => crate::clickhouse::doctor::check_clickhouse_sink(c, tables, spec, checks, scrub),
         #[cfg(feature = "kafka")]
         SinkConfig::Kafka { .. } => crate::kafka::factory_wiring::check_kafka_sink_doctor(&spec.sink, checks, scrub),
         SinkConfig::Oracle(_)
@@ -186,6 +202,9 @@ fn check_sink(
         let target_tbl = spec.sink.target_table_for(&tspec.id);
         match open_table_sink(&spec.sink, &target_tbl, &tspec.pk_columns, pipeline_id) {
             Ok(mut sink) => {
+                // Inspect the live table BEFORE querying capabilities so dynamic key-model
+                // (StarRocks/Doris) and version-gated (ClickHouse) capabilities are refreshed.
+                let inspected = sink.inspect_table(&target_tbl);
                 let sink_caps = deltaring_connector::SinkSchemaAdmin::capabilities(&*sink);
                 if let Some(sc) = source_caps {
                     if let Err(e) = preflight_validate_pipeline(
@@ -198,7 +217,7 @@ fn check_sink(
                         ));
                     }
                 }
-                match sink.inspect_table(&target_tbl) {
+                match inspected {
                     Ok(Some(existing)) => {
                         let cs = sink_caps.case_sensitive_identifiers;
                         let chk = if cs {

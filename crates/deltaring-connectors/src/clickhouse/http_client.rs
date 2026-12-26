@@ -14,7 +14,9 @@ use arrow_ipc::writer::StreamWriter;
 use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
 use ureq::Agent;
 
-use crate::clickhouse::{cast_batch_for_clickhouse_arrow, ClickHouseCapabilities};
+use crate::clickhouse::{
+    cast_batch_for_clickhouse_arrow, ClickHouseArrowStreamIter, ClickHouseCapabilities,
+};
 use crate::error::LakehouseError;
 use crate::http_sync::{
     uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient,
@@ -244,6 +246,22 @@ impl ClickHouseHttpClient {
         Ok(rows)
     }
 
+    /// Queries ClickHouse in `TabSeparated` format preserving SQL `NULL` (`\N`) as `None`
+    /// while distinguishing an escaped literal `\\N` string as `Some("\\N")`.
+    pub fn query_tsv_nullable(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, LakehouseError> {
+        let full = format!("{sql} FORMAT TabSeparated");
+        let text = self.execute(&full)?;
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            rows.push(
+                line.split('\t')
+                    .map(|cell| if cell == r"\N" { None } else { Some(unescape_tsv(cell)) })
+                    .collect(),
+            );
+        }
+        Ok(rows)
+    }
+
     /// Coalesces multiple Arrow [`RecordBatch`]es into ONE multi-batch `FORMAT ArrowStream` IPC
     /// HTTP POST per schema group against the active endpoint (no write failover), returning total rows sent.
     pub fn insert_arrow_stream_batches(
@@ -316,6 +334,19 @@ impl ClickHouseHttpClient {
     /// Queries ClickHouse with `FORMAT ArrowStream`, normalizing `Utf8 -> Utf8View` & `Binary -> BinaryView`.
     pub fn query_arrow_stream(&mut self, sql: &str) -> Result<Vec<RecordBatch>, LakehouseError> {
         self.query_arrow_stream_iter(sql)?.collect()
+    }
+
+    /// Executes `sql` with `SETTINGS max_block_size = <max_block_size>` and `FORMAT ArrowStream`,
+    /// returning a true streaming iterator over normalized Arrow [`RecordBatch`]es.
+    pub fn query_arrow_stream_iter_with_block_size(
+        &mut self,
+        sql: &str,
+        max_block_size: usize,
+    ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
+        let bs = max_block_size.max(1);
+        let trimmed = sql.trim().trim_end_matches(';').trim_end();
+        let sql_with_settings = format!("{trimmed} SETTINGS max_block_size = {bs}");
+        self.query_arrow_stream_iter(&sql_with_settings)
     }
 }
 

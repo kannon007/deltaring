@@ -225,7 +225,7 @@ struct RealSrServerState {
 
 type ParsedHttpRequest = (String, String, HashMap<String, String>, Vec<u8>);
 
-fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
+fn read_http_request(stream: &mut TcpStream, reply_100_continue: bool) -> Option<ParsedHttpRequest> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -252,6 +252,17 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let has_expect_100 = headers
+        .get("expect")
+        .is_some_and(|v| v.eq_ignore_ascii_case("100-continue"));
+    if has_expect_100 {
+        if reply_100_continue {
+            let _ = stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n");
+            let _ = stream.flush();
+        } else {
+            return Some((method, path, headers, Vec::new()));
         }
     }
     let content_len = headers
@@ -324,7 +335,7 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
         while !be_stop.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = be_listener.accept() {
                 let _ = s.set_nonblocking(false);
-                if let Some((_m, _p, hdrs, body)) = read_http_request(&mut s) {
+                if let Some((_m, _p, hdrs, body)) = read_http_request(&mut s, true) {
                     let mut st = be_state.lock().unwrap();
                     assert_eq!(hdrs.get("format").map(String::as_str), Some("json"));
                     assert_eq!(hdrs.get("read_json_by_line").map(String::as_str), Some("true"));
@@ -364,7 +375,7 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
         while !fe_stop.load(Ordering::Relaxed) {
             if let Ok((mut s, _)) = fe_listener.accept() {
                 let _ = s.set_nonblocking(false);
-                if let Some((_m, path, hdrs, _body)) = read_http_request(&mut s) {
+                if let Some((_m, path, hdrs, _body)) = read_http_request(&mut s, false) {
                     let label = hdrs.get("label").cloned().unwrap_or_default();
                     let mut st = fe_state.lock().unwrap();
                     assert!(hdrs.get("authorization").is_some_and(|a| a.starts_with("Basic ")));
@@ -387,6 +398,7 @@ fn real_http_starrocks_2pc_with_307_redirect_fault_recovery_and_idempotency() {
                             }
                         }
                         "/api/transaction/load" => {
+                            assert_eq!(hdrs.get("expect").map(String::as_str), Some("100-continue"));
                             st.fe_redirects += 1;
                             let loc = format!("http://{be_addr}/api/transaction/load");
                             write_http_response(&mut s, 307, &[("Location", &loc)], "", false);

@@ -2,6 +2,7 @@
 //!
 //! Strictly isolated from `lakehouse`, `postgres`, `kafka`, and `dialects`.
 
+pub mod doctor;
 pub mod http_json;
 pub mod http_transport;
 pub mod olap_ddl;

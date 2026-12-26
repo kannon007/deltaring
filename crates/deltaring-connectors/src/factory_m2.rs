@@ -288,6 +288,8 @@ pub(crate) fn open_olap_table_sink(
         ),
         _ => unreachable!(),
     };
+    let parsed_fe_http = crate::http_sync::parse_http_url(fe_http)
+        .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP fe_http_addr: {e}")))?;
     let mut hcfg = crate::olap::HttpStarRocksConfig::new(
         fe_http, &target_table.namespace, &target_table.name, user, pass.map_or("", |p| p.as_str()),
     )
@@ -299,11 +301,18 @@ pub(crate) fn open_olap_table_sink(
     let committer = crate::olap::StarRocks2PcCommitter::new(pipeline_id, transport);
     #[cfg(feature = "mysql")]
     if let Some(mysql_port) = fe_my_port {
-        let host = crate::http_sync::parse_http_url(fe_http)
-            .map(|u| u.host)
-            .unwrap_or_else(|_| "127.0.0.1".to_string());
+        let primary_mysql = format!("{}:{mysql_port}", parsed_fe_http.host);
+        let mut failover_mysql = fail_my.clone();
+        for extra_http in fail_http {
+            let parsed_extra = crate::http_sync::parse_http_url(extra_http)
+                .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP failover_fe_http_addrs entry: {e}")))?;
+            let derived = format!("{}:{mysql_port}", parsed_extra.host);
+            if derived != primary_mysql && !failover_mysql.contains(&derived) {
+                failover_mysql.push(derived);
+            }
+        }
         let client = crate::olap::connect_fe_mysql_with_failover_tls(
-            &format!("{host}:{mysql_port}"), fail_my, user, pass.map(|p| p.as_str()),
+            &primary_mysql, &failover_mysql, user, pass.map(|p| p.as_str()),
             Some(&target_table.namespace),
             Duration::from_millis(conn_ms.max(100)),
             Duration::from_millis(io_ms.max(100)),
@@ -317,7 +326,7 @@ pub(crate) fn open_olap_table_sink(
         ));
     }
     #[cfg(not(feature = "mysql"))]
-    let _ = (fe_my_port, fail_my);
+    let _ = (&parsed_fe_http, fe_my_port, fail_my);
     Ok(Box::new(
         crate::olap::OlapTableSink::new(
             dialect, &target_table.namespace, &target_table.name, committer, crate::olap::NoopOlapDdlExecutor,

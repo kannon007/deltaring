@@ -8,12 +8,14 @@
 
 pub mod compat;
 pub mod ddl;
+pub mod doctor;
 pub mod fast_snapshot;
 mod http_client;
 pub mod sink;
 mod sink_dispatch;
 mod sink_lower;
 pub mod source;
+pub mod source_sql;
 pub mod stream_ingest;
 mod stream_read;
 
@@ -27,8 +29,8 @@ use crate::error::LakehouseError;
 
 pub use compat::{parse_clickhouse_version, ClickHouseCapabilities};
 pub use ddl::{
-    arrow_type_to_clickhouse_sql, clickhouse_type_to_arrow, inspect_clickhouse_table,
-    query_clickhouse_dedup_window, render_clickhouse_alter_table_sql,
+    arrow_type_to_clickhouse_sql, clickhouse_type_to_arrow, clickhouse_type_to_arrow_with_comment,
+    inspect_clickhouse_table, query_clickhouse_dedup_window, render_clickhouse_alter_table_sql,
     render_clickhouse_create_table_sql, render_clickhouse_create_table_sql_with_caps,
     ClickHouseColumnInfo, ClickHouseTableInfo,
 };

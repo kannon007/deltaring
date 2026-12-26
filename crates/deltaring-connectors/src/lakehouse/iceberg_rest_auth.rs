@@ -215,7 +215,11 @@ impl RestAuthProvider {
     pub fn should_retry_status(&self, status: u16, body: &[u8]) -> bool {
         match &self.0 {
             RestAuthKind::OAuth2 { .. } => status == 401,
-            RestAuthKind::SigV4(_) => status == 401 || is_expired_token_response(status, body),
+            RestAuthKind::SigV4(cfg) => {
+                status == 401
+                    || is_expired_token_response(status, body)
+                    || (status == 403 && body.is_empty() && cfg.creds.is_refreshable())
+            }
             RestAuthKind::None | RestAuthKind::Static(_) => false,
         }
     }
@@ -261,9 +265,11 @@ fn resolve_oauth2_token(
             }
         }
     }
+    let enc_secret = uri_encode_component(&cfg.client_secret);
+    let secrets = [cfg.client_secret.as_str(), enc_secret.as_str()];
     let mut form = format!(
-        "grant_type=client_credentials&client_id={}&client_secret={}",
-        uri_encode_component(&cfg.client_id), uri_encode_component(&cfg.client_secret),
+        "grant_type=client_credentials&client_id={}&client_secret={enc_secret}",
+        uri_encode_component(&cfg.client_id),
     );
     if let Some(ref scope) = cfg.scope {
         form.push_str("&scope=");
@@ -273,9 +279,10 @@ fn resolve_oauth2_token(
         HttpMethod::Post, &cfg.token_uri, &HttpAuth::None,
         &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")],
         form.as_bytes(),
-    )?;
+    ).map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
     if resp.status != 200 {
-        return Err(LakehouseError::Transport(format!("Iceberg REST OAuth2 token fetch HTTP {}: {}", resp.status, resp.body_lossy())));
+        let snip = crate::auth_jwt::sanitize_http_error_snippet(&resp.body, &secrets);
+        return Err(LakehouseError::Transport(format!("Iceberg REST OAuth2 token fetch HTTP {}: {snip}", resp.status)));
     }
     let parsed: OAuthTokenResponse = serde_json::from_slice(&resp.body)?;
     if parsed.access_token.trim().is_empty() {

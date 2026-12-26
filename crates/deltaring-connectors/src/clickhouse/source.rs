@@ -5,10 +5,7 @@
 //! PKs) and true single-query streaming `FORMAT ArrowStream` reads with zero `LIMIT/OFFSET`
 //! amplification, optional `FINAL` collapsing/dedup reads, and `read_rows_by_pks` point-lookups.
 
-use arrow_array::{
-    Array, Int16Array, Int32Array, Int64Array, Int8Array, RecordBatch, StringArray,
-    StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
-};
+use arrow_array::RecordBatch;
 use arrow_schema::DataType;
 use deltaring_connector::{
     ConnectorError, NamespaceFilter, OpaqueCursor, SourceCapabilities, SourceMetadata, SplitCursor,
@@ -19,6 +16,9 @@ use deltaring_core::{DeltaBatch, FrameEnvelope};
 use crate::clickhouse::ddl::{inspect_clickhouse_table, table_info_to_spec, ClickHouseTableInfo};
 use crate::clickhouse::fast_snapshot::{
     step_planned_numeric_split, ChCursorState, ChSplitPayload, PlannedRangeCache, PlannedSplitStep,
+};
+use crate::clickhouse::source_sql::{
+    arrow_pk_cell_sql_literal, format_pk_cmp, format_tsv_sql_literal,
 };
 use crate::clickhouse::{ClickHouseArrowStreamIter, ClickHouseHttpClient};
 use crate::error::LakehouseError;
@@ -87,57 +87,6 @@ impl ClickHouseSource {
             (None, None) => None,
         }
     }
-
-    fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> Result<String, ConnectorError> {
-        if pks.is_empty() || pks.len() != vals.len() {
-            return Err(ConnectorError::Protocol(format!(
-                "ClickHouse PK predicate arity mismatch: {} cols vs {} values",
-                pks.len(),
-                vals.len()
-            )));
-        }
-        if pks.len() == 1 {
-            Ok(format!("`{}` {op} {}", pks[0].replace('`', "``"), vals[0]))
-        } else {
-            let lhs = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
-            let rhs = vals.join(", ");
-            Ok(format!("({lhs}) {op} ({rhs})"))
-        }
-    }
-
-    fn format_sql_literal(raw: &str, dt: &DataType) -> String {
-        match dt {
-            DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
-            | DataType::UInt8 | DataType::UInt16 | DataType::UInt32 | DataType::UInt64
-            | DataType::Float32 | DataType::Float64 | DataType::Decimal128(_, _) => raw.trim().to_string(),
-            _ => format!("'{}'", raw.replace('\\', "\\\\").replace('\'', "\\'")),
-        }
-    }
-}
-
-fn arrow_pk_cell_sql_literal(col: &dyn Array, row: usize) -> Result<String, ConnectorError> {
-    if col.is_null(row) {
-        return Ok("NULL".into());
-    }
-    Ok(match col.data_type() {
-        DataType::Int8 => col.as_any().downcast_ref::<Int8Array>().unwrap().value(row).to_string(),
-        DataType::Int16 => col.as_any().downcast_ref::<Int16Array>().unwrap().value(row).to_string(),
-        DataType::Int32 => col.as_any().downcast_ref::<Int32Array>().unwrap().value(row).to_string(),
-        DataType::Int64 => col.as_any().downcast_ref::<Int64Array>().unwrap().value(row).to_string(),
-        DataType::UInt8 => col.as_any().downcast_ref::<UInt8Array>().unwrap().value(row).to_string(),
-        DataType::UInt16 => col.as_any().downcast_ref::<UInt16Array>().unwrap().value(row).to_string(),
-        DataType::UInt32 => col.as_any().downcast_ref::<UInt32Array>().unwrap().value(row).to_string(),
-        DataType::UInt64 => col.as_any().downcast_ref::<UInt64Array>().unwrap().value(row).to_string(),
-        DataType::Utf8 => {
-            let s = col.as_any().downcast_ref::<StringArray>().unwrap().value(row);
-            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
-        }
-        DataType::Utf8View => {
-            let s = col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row);
-            format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
-        }
-        other => return Err(ConnectorError::InvalidInput(format!("unsupported ClickHouse PK type {other:?}"))),
-    })
 }
 
 impl SourceMetadata for ClickHouseSource {
@@ -232,7 +181,7 @@ impl SplitEnumerator for ClickHouseSource {
         if let Some(bp) = self.base_where_pred() { preds.push(bp); }
         let low_excl = prev_state.as_ref().map(|s| s.last_pk.clone());
         if let Some(ref low) = low_excl {
-            preds.push(Self::format_pk_cmp(&pks, low, ">")?);
+            preds.push(format_pk_cmp(&pks, low, ">")?);
         }
         let where_sql = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
         let limit = target_rows.max(1);
@@ -241,7 +190,7 @@ impl SplitEnumerator for ClickHouseSource {
             "SELECT {pk_sel} FROM (SELECT {pk_sel} FROM {from} {where_sql} ORDER BY {pk_sel} LIMIT {limit}) \
              ORDER BY {pk_desc} LIMIT 1"
         );
-        let rows = self.client.query_tsv(&bound_sql)?;
+        let rows = self.client.query_tsv_nullable(&bound_sql)?;
         let Some(bound_row) = rows.first() else {
             return Ok(None);
         };
@@ -255,13 +204,18 @@ impl SplitEnumerator for ClickHouseSource {
         let high_lits: Vec<String> = bound_row
             .iter()
             .zip(&pk_types)
-            .map(|(raw, dt)| Self::format_sql_literal(raw, dt))
-            .collect();
+            .map(|(cell, dt)| {
+                let raw = cell.as_deref().ok_or_else(|| {
+                    ConnectorError::Protocol("ClickHouse keyset boundary returned NULL (\\N) for PK column".into())
+                })?;
+                format_tsv_sql_literal(raw, dt)
+            })
+            .collect::<Result<_, _>>()?;
 
         // Check if any row exists beyond `high_lits`
         let mut more_preds = Vec::new();
         if let Some(bp) = self.base_where_pred() { more_preds.push(bp); }
-        more_preds.push(Self::format_pk_cmp(&pks, &high_lits, ">")?);
+        more_preds.push(format_pk_cmp(&pks, &high_lits, ">")?);
         let more_rows = self.client.query_tsv(&format!(
             "SELECT 1 FROM {from} WHERE {} LIMIT 1",
             more_preds.join(" AND ")
@@ -305,8 +259,8 @@ impl SplitReader for ClickHouseSource {
         let mut preds = Vec::new();
         if let Some(bp) = self.base_where_pred() { preds.push(bp); }
         if !p.full_scan {
-            if let Some(ref low) = p.low_excl { preds.push(Self::format_pk_cmp(pks, low, ">")?); }
-            if let Some(ref high) = p.high_incl { preds.push(Self::format_pk_cmp(pks, high, "<=")?); }
+            if let Some(ref low) = p.low_excl { preds.push(format_pk_cmp(pks, low, ">")?); }
+            if let Some(ref high) = p.high_incl { preds.push(format_pk_cmp(pks, high, "<=")?); }
         }
         let where_sql = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
         let full_scan_no_pk = p.full_scan || pks.is_empty();
@@ -317,7 +271,7 @@ impl SplitReader for ClickHouseSource {
             format!(" ORDER BY {pk_sel}")
         };
         let base_sql = format!("SELECT {cols_sql} FROM {from}{where_sql}{order_sql}");
-        let inner = self.client.query_arrow_stream_iter(&base_sql)?;
+        let inner = self.client.query_arrow_stream_iter_with_block_size(&base_sql, self.batch_size)?;
         Ok(Box::new(ChStreamingSplitIter {
             inner,
             pipeline_id: self.pipeline_id,
@@ -396,6 +350,7 @@ impl Iterator for ChStreamingSplitIter {
 mod tests {
     use super::*;
     use crate::clickhouse::ClickHouseClientConfig;
+    use arrow_array::Int64Array;
     use arrow_ipc::writer::StreamWriter;
     use arrow_schema::{Field, Schema};
     use std::io::{Read, Write};
@@ -405,10 +360,10 @@ mod tests {
 
     #[test]
     fn format_pk_cmp_validates_arity() {
-        assert!(ClickHouseSource::format_pk_cmp(&[], &[], ">").is_err());
-        assert!(ClickHouseSource::format_pk_cmp(&["id".into()], &[], ">").is_err());
-        assert!(ClickHouseSource::format_pk_cmp(&["a".into(), "b".into()], &["1".into()], ">").is_err());
-        assert_eq!(ClickHouseSource::format_pk_cmp(&["id".into()], &["42".into()], ">").unwrap(), "`id` > 42");
+        assert!(format_pk_cmp(&[], &[], ">").is_err());
+        assert!(format_pk_cmp(&["id".into()], &[], ">").is_err());
+        assert!(format_pk_cmp(&["a".into(), "b".into()], &["1".into()], ">").is_err());
+        assert_eq!(format_pk_cmp(&["id".into()], &["42".into()], ">").unwrap(), "`id` > 42");
     }
 
     #[test]
@@ -481,7 +436,7 @@ mod tests {
         assert_eq!(rows, 3);
         let qs = h.join().unwrap();
         assert!(qs[0].contains(r"database = 'a\\b\'c'"), "must escape backslash & quote: {}", qs[0]);
-        assert!(qs[3].contains("WHERE `id` <= 3 ORDER BY `id` FORMAT ArrowStream"), "expected single streaming query: {}", qs[3]);
+        assert!(qs[3].contains("WHERE `id` <= 3 ORDER BY `id` SETTINGS max_block_size = 2 FORMAT ArrowStream"), "expected single streaming query with max_block_size: {}", qs[3]);
         assert!(!qs[3].contains("LIMIT") && !qs[3].contains("OFFSET"), "must NOT emit LIMIT/OFFSET: {}", qs[3]);
     }
 

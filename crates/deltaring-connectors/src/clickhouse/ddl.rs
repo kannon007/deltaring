@@ -63,46 +63,60 @@ pub fn arrow_type_to_clickhouse_sql(dt: &DataType, nullable: bool) -> Result<Str
         DataType::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && (*s as u8) <= *p => {
             format!("Decimal({p}, {s})")
         }
-        DataType::Date32 | DataType::Date64 => "Date32".to_string(),
+        DataType::Date32 => "Date32".to_string(),
+        DataType::Date64 => "DateTime64(3)".to_string(),
         DataType::Timestamp(unit, tz_opt) => {
-            let tz_lit = match tz_opt.as_deref().filter(|t| !t.trim().is_empty()) {
-                Some(tz) => Some(clickhouse_tz_literal(tz)?),
-                None => None,
-            };
+            let tz_lit = tz_opt.as_deref().filter(|t| !t.trim().is_empty()).map(clickhouse_tz_literal).transpose()?;
             match (unit, tz_lit) {
                 (TimeUnit::Second, Some(tz)) => format!("DateTime('{tz}')"),
                 (TimeUnit::Second, None) => "DateTime".to_string(),
                 (TimeUnit::Millisecond, Some(tz)) => format!("DateTime64(3, '{tz}')"),
                 (TimeUnit::Millisecond, None) => "DateTime64(3)".to_string(),
-                (TimeUnit::Microsecond | TimeUnit::Nanosecond, Some(tz)) => format!("DateTime64(6, '{tz}')"),
-                (TimeUnit::Microsecond | TimeUnit::Nanosecond, None) => "DateTime64(6)".to_string(),
+                (TimeUnit::Microsecond, Some(tz)) => format!("DateTime64(6, '{tz}')"),
+                (TimeUnit::Microsecond, None) => "DateTime64(6)".to_string(),
+                (TimeUnit::Nanosecond, Some(tz)) => format!("DateTime64(9, '{tz}')"),
+                (TimeUnit::Nanosecond, None) => "DateTime64(9)".to_string(),
             }
         }
         DataType::Time32(_) | DataType::Time64(_)
         | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         | DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "String".to_string(),
-        other => {
-            return Err(LakehouseError::InvalidInput(format!(
-                "unsupported Arrow type for ClickHouse: {other:?}"
-            )));
-        }
+        other => return Err(LakehouseError::InvalidInput(format!("unsupported Arrow type for ClickHouse: {other:?}"))),
     };
     Ok(if nullable { format!("Nullable({inner})") } else { inner })
 }
 
+fn arrow_type_comment_clause(dt: &DataType) -> &'static str {
+    match dt {
+        DataType::Date64 => " COMMENT 'deltaring:date64'",
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => " COMMENT 'deltaring:binary'",
+        DataType::Time32(TimeUnit::Second) => " COMMENT 'deltaring:time32_s'",
+        DataType::Time32(TimeUnit::Millisecond) => " COMMENT 'deltaring:time32_ms'",
+        DataType::Time64(TimeUnit::Microsecond) => " COMMENT 'deltaring:time64_us'",
+        DataType::Time64(TimeUnit::Nanosecond) => " COMMENT 'deltaring:time64_ns'",
+        _ => "",
+    }
+}
+
+pub fn clickhouse_type_to_arrow_with_comment(raw: &str, comment: &str) -> Result<(DataType, bool), LakehouseError> {
+    let (dt, nullable) = clickhouse_type_to_arrow(raw)?;
+    let refined = match comment.trim() {
+        "deltaring:binary" if matches!(dt, DataType::Utf8View) => DataType::BinaryView,
+        "deltaring:date64" if matches!(dt, DataType::Timestamp(TimeUnit::Millisecond, None) | DataType::Date32) => DataType::Date64,
+        "deltaring:time32_s" if matches!(dt, DataType::Utf8View) => DataType::Time32(TimeUnit::Second),
+        "deltaring:time32_ms" if matches!(dt, DataType::Utf8View) => DataType::Time32(TimeUnit::Millisecond),
+        "deltaring:time64_us" if matches!(dt, DataType::Utf8View) => DataType::Time64(TimeUnit::Microsecond),
+        "deltaring:time64_ns" if matches!(dt, DataType::Utf8View) => DataType::Time64(TimeUnit::Nanosecond),
+        _ => dt,
+    };
+    Ok((refined, nullable))
+}
+
 pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), LakehouseError> {
-    let mut s = raw.trim();
-    let mut nullable = false;
+    let (mut s, mut nullable) = (raw.trim(), false);
     loop {
-        if let Some(inner) = s.strip_prefix("LowCardinality(").and_then(|r| r.strip_suffix(')')) {
-            s = inner.trim();
-            continue;
-        }
-        if let Some(inner) = s.strip_prefix("Nullable(").and_then(|r| r.strip_suffix(')')) {
-            nullable = true;
-            s = inner.trim();
-            continue;
-        }
+        if let Some(inner) = s.strip_prefix("LowCardinality(").and_then(|r| r.strip_suffix(')')) { s = inner.trim(); continue; }
+        if let Some(inner) = s.strip_prefix("Nullable(").and_then(|r| r.strip_suffix(')')) { nullable = true; s = inner.trim(); continue; }
         break;
     }
     if let Some(inner) = s.strip_prefix("Decimal(").and_then(|r| r.strip_suffix(')')) {
@@ -125,24 +139,15 @@ pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), Lakehouse
         let mut parts = inner.splitn(2, ',');
         let prec: u32 = parts.next().and_then(|p| p.trim().parse().ok()).unwrap_or(6);
         let tz = parts.next().map(|t| t.trim().trim_matches('\'').trim()).filter(|t| !t.is_empty()).map(Arc::from);
-        let unit = match prec {
-            0 => TimeUnit::Second,
-            1..=3 => TimeUnit::Millisecond,
-            4..=6 => TimeUnit::Microsecond,
-            _ => TimeUnit::Nanosecond,
-        };
+        let unit = match prec { 0 => TimeUnit::Second, 1..=3 => TimeUnit::Millisecond, 4..=6 => TimeUnit::Microsecond, _ => TimeUnit::Nanosecond };
         return Ok((DataType::Timestamp(unit, tz), nullable));
     }
     if let Some(inner) = s.strip_prefix("DateTime(").or_else(|| s.strip_prefix("DateTime32(")).and_then(|r| r.strip_suffix(')')) {
         let tz = Some(inner.trim().trim_matches('\'').trim()).filter(|t| !t.is_empty()).map(Arc::from);
         return Ok((DataType::Timestamp(TimeUnit::Second, tz), nullable));
     }
-    if s.starts_with("DateTime") {
-        return Ok((DataType::Timestamp(TimeUnit::Second, None), nullable));
-    }
-    if s.starts_with("FixedString(") || s.starts_with("Enum") {
-        return Ok((DataType::Utf8View, nullable));
-    }
+    if s.starts_with("DateTime") { return Ok((DataType::Timestamp(TimeUnit::Second, None), nullable)); }
+    if s.starts_with("FixedString(") || s.starts_with("Enum") { return Ok((DataType::Utf8View, nullable)); }
     let dt = match s {
         "Bool" => DataType::Boolean,
         "Int8" => DataType::Int8, "Int16" => DataType::Int16, "Int32" => DataType::Int32, "Int64" => DataType::Int64,
@@ -210,7 +215,8 @@ pub fn render_clickhouse_create_table_sql_with_caps(
         existing_names.push(cname.to_string());
         let non_null_req = order_cols.iter().any(|k| k == cname) || internal_cols.contains(&cname);
         let ch_ty = arrow_type_to_clickhouse_sql(f.data_type(), f.is_nullable() && !non_null_req)?;
-        cols_sql.push(format!("`{cname}` {ch_ty}"));
+        let cmt = arrow_type_comment_clause(f.data_type());
+        cols_sql.push(format!("`{cname}` {ch_ty}{cmt}"));
     }
 
     let engine_clause = match engine {
@@ -275,13 +281,15 @@ pub fn render_clickhouse_alter_table_sql(
             ColumnEvolution::AddColumn { field } => {
                 let c = validate_ch_ident(field.name())?;
                 let ty = arrow_type_to_clickhouse_sql(field.data_type(), true)?;
-                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` ADD COLUMN IF NOT EXISTS `{c}` {ty}"));
+                let cmt = arrow_type_comment_clause(field.data_type());
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` ADD COLUMN IF NOT EXISTS `{c}` {ty}{cmt}"));
             }
             ColumnEvolution::WidenType { name, to, .. } => {
                 let c = validate_ch_ident(name)?;
                 let nullable = existing.and_then(|s| s.field_with_name(c).ok()).is_none_or(|f| f.is_nullable());
                 let ty = arrow_type_to_clickhouse_sql(to, nullable)?;
-                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{c}` {ty}"));
+                let cmt = arrow_type_comment_clause(to);
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{c}` {ty}{cmt}"));
             }
             ColumnEvolution::WidenLength { .. } => {}
             ColumnEvolution::RenameColumn { from, to } => {
@@ -292,7 +300,8 @@ pub fn render_clickhouse_alter_table_sql(
                 let c = validate_ch_ident(name)?;
                 if let Some(orig) = existing.and_then(|s| s.field_with_name(c).ok()) {
                     let ty = arrow_type_to_clickhouse_sql(orig.data_type(), true)?;
-                    stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{c}` {ty}"));
+                    let cmt = arrow_type_comment_clause(orig.data_type());
+                    stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{c}` {ty}{cmt}"));
                 }
             }
             ColumnEvolution::DropColumn { name } => {
@@ -316,7 +325,7 @@ pub fn inspect_clickhouse_table(
     let Some(trow) = trows.first() else { return Ok(None); };
     let (engine, create_sql) = (trow.first().cloned().unwrap_or_default(), trow.get(1).cloned().unwrap_or_default());
     let crows = client.query_tsv(&format!(
-        "SELECT name, type, is_in_primary_key, is_in_sorting_key FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
+        "SELECT name, type, is_in_primary_key, is_in_sorting_key, comment FROM system.columns WHERE database = '{}' AND table = '{}' ORDER BY position",
         esc_sql_lit(database), esc_sql_lit(table)
     ))?;
     if crows.is_empty() { return Ok(None); }
@@ -325,10 +334,11 @@ pub fn inspect_clickhouse_table(
     for r in crows {
         let (name, ch_type) = (r.first().cloned().unwrap_or_default(), r.get(1).cloned().unwrap_or_default());
         let (is_pk, is_sk) = (r.get(2).is_some_and(|v| v.trim() == "1"), r.get(3).is_some_and(|v| v.trim() == "1"));
+        let comment = r.get(4).map(String::as_str).unwrap_or("");
         if is_pk { pks.push(name.clone()); }
         if is_sk { sort_keys.push(name.clone()); }
         if !hidden_internal_cols.iter().any(|h| *h == name) {
-            let (dt, nullable) = clickhouse_type_to_arrow(&ch_type)?;
+            let (dt, nullable) = clickhouse_type_to_arrow_with_comment(&ch_type, comment)?;
             fields.push(Field::new(&name, dt, nullable));
         }
         columns.push(ClickHouseColumnInfo { name, ch_type, is_in_primary_key: is_pk, is_in_sorting_key: is_sk });

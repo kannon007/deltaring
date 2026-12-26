@@ -33,7 +33,7 @@ use crate::lakehouse::files_source_util::{
 use crate::lakehouse::files_source_util::{
     glob_match, infer_csv_schema, infer_jsonl_schema, normalize_view_schema, FilesIncrementalCursor,
 };
-use crate::lakehouse::storage::{normalize_list_prefix, SyncObjectBackend};
+use crate::lakehouse::storage::{normalize_list_prefix, ObjectMetaInfo, SyncObjectBackend};
 
 #[derive(Clone, Debug)]
 pub struct ObjectStoreFilesSourceConfig {
@@ -48,8 +48,8 @@ struct FilesSplitPayload { keys: Vec<String> }
 /// Pure-sync incremental Parquet / JSONL / CSV object-store source.
 pub struct ObjectStoreFilesSource {
     backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig, infer_hive_partitions: bool,
-    incremental_cursor: Option<FilesIncrementalCursor>, discovered_keys: Option<Vec<String>>,
-    cached_schema: Option<SchemaRef>, prefetched_first: Option<(String, Vec<u8>)>,
+    incremental_cursor: Option<FilesIncrementalCursor>, discovered_objects: Option<Vec<ObjectMetaInfo>>,
+    fallback_schema_key: Option<String>, cached_schema: Option<SchemaRef>, prefetched_first: Option<(String, Vec<u8>)>,
 }
 
 impl ObjectStoreFilesSource {
@@ -75,7 +75,7 @@ impl ObjectStoreFilesSource {
     pub fn new(backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig) -> Self {
         Self {
             backend, cfg, infer_hive_partitions: false, incremental_cursor: None,
-            discovered_keys: None, cached_schema: None, prefetched_first: None,
+            discovered_objects: None, fallback_schema_key: None, cached_schema: None, prefetched_first: None,
         }
     }
 
@@ -84,36 +84,43 @@ impl ObjectStoreFilesSource {
         self.infer_hive_partitions = infer; self.cached_schema = None; self
     }
 
-    fn ensure_discovered(&mut self) -> Result<&[String], LakehouseError> {
-        if self.discovered_keys.is_none() {
+    fn ensure_discovered(&mut self) -> Result<&[ObjectMetaInfo], LakehouseError> {
+        if self.discovered_objects.is_none() {
             let ext = match self.cfg.format {
                 FilesFormatSpec::Parquet => ".parquet", FilesFormatSpec::Csv => ".csv", FilesFormatSpec::Jsonl => ".jsonl",
             };
             let norm_prefix = normalize_list_prefix(&self.cfg.prefix)?;
-            let mut keys: Vec<String> = self.backend.list_prefix(&self.cfg.prefix)?.into_iter().map(|m| m.key)
-                .filter(|k| norm_prefix.is_empty() || k.starts_with(&norm_prefix))
-                .filter(|k| match &self.cfg.glob {
-                    Some(g) => glob_match(g, k) || k.rsplit('/').next().is_some_and(|n| glob_match(g, n)),
-                    None => k.to_ascii_lowercase().ends_with(ext),
+            let mut matched: Vec<ObjectMetaInfo> = self.backend.list_prefix(&self.cfg.prefix)?.into_iter()
+                .filter(|m| norm_prefix.is_empty() || m.key.starts_with(&norm_prefix))
+                .filter(|m| match &self.cfg.glob {
+                    Some(g) => glob_match(g, &m.key) || m.key.rsplit('/').next().is_some_and(|n| glob_match(g, n)),
+                    None => m.key.to_ascii_lowercase().ends_with(ext),
                 })
-                .filter(|k| self.incremental_cursor.as_ref().is_none_or(|c| c.is_new_key(k)))
                 .collect();
-            keys.sort();
-            self.discovered_keys = Some(keys);
+            matched.sort_by(|a, b| a.key.cmp(&b.key));
+            self.fallback_schema_key = matched.first().map(|m| m.key.clone());
+            let new_objs: Vec<ObjectMetaInfo> = matched
+                .into_iter()
+                .filter(|m| self.incremental_cursor.as_ref().is_none_or(|c| c.is_new_object(&m.key, m.last_modified_ms)))
+                .collect();
+            self.discovered_objects = Some(new_objs);
         }
-        Ok(self.discovered_keys.as_deref().expect("discovered"))
+        Ok(self.discovered_objects.as_deref().expect("discovered"))
     }
 
     fn resolve_schema(&mut self) -> Result<SchemaRef, LakehouseError> {
         if let Some(ref s) = self.cached_schema { return Ok(Arc::clone(s)); }
+        let _ = self.ensure_discovered()?;
+        let first_new_key = self.discovered_objects.as_deref().and_then(|v| v.first()).map(|m| m.key.clone());
+        let sample_key = first_new_key.clone().or_else(|| self.fallback_schema_key.clone());
         if let Some(explicit) = self.cfg.explicit_schema.clone() {
             let resolved = if self.infer_hive_partitions {
-                self.ensure_discovered()?.first().cloned().map_or(explicit.clone(), |k| merge_hive_schema(&explicit, &k))
+                sample_key.map_or(explicit.clone(), |k| merge_hive_schema(&explicit, &k))
             } else { explicit };
             self.cached_schema = Some(Arc::clone(&resolved));
             return Ok(resolved);
         }
-        let first_key = self.ensure_discovered()?.first().cloned().ok_or_else(|| {
+        let first_key = sample_key.ok_or_else(|| {
             LakehouseError::InvalidInput(format!("no matching files found under '{}' (provide explicit schema for empty prefix)", self.backend.root_uri()))
         })?;
         let raw = self.backend.get(&first_key)?;
@@ -123,7 +130,9 @@ impl ObjectStoreFilesSource {
             FilesFormatSpec::Jsonl => infer_jsonl_schema(&raw)?,
         };
         let schema = if self.infer_hive_partitions { merge_hive_schema(&file_schema, &first_key) } else { file_schema };
-        self.prefetched_first = Some((first_key, raw));
+        if first_new_key.as_deref() == Some(first_key.as_str()) {
+            self.prefetched_first = Some((first_key, raw));
+        }
         self.cached_schema = Some(Arc::clone(&schema));
         Ok(schema)
     }
@@ -263,17 +272,21 @@ impl SourceMetadata for ObjectStoreFilesSource {
 impl SplitEnumerator for ObjectStoreFilesSource {
     fn next_split(&mut self, _: &TableSpec, cursor: Option<&SplitCursor>, _target_rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
         let start = cursor.map_or(Ok(0usize), |c| c.0.as_slice().try_into().map(|a| u64::from_le_bytes(a) as usize).map_err(|_| ConnectorError::Protocol("corrupt files SplitCursor".into())))?;
-        let keys = self.ensure_discovered()?;
-        if start >= keys.len() { return Ok(None); }
-        let end = (start + 1).min(keys.len());
-        let payload = serde_json::to_vec(&FilesSplitPayload { keys: keys[start..end].to_vec() }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let objs = self.ensure_discovered()?;
+        if start >= objs.len() { return Ok(None); }
+        let end = (start + 1).min(objs.len());
+        let keys: Vec<String> = objs[start..end].iter().map(|m| m.key.clone()).collect();
+        let payload = serde_json::to_vec(&FilesSplitPayload { keys }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         Ok(Some((SplitDesc { split_id: start as u64, payload }, SplitCursor((end as u64).to_le_bytes().to_vec()))))
     }
     fn incremental_high_water(&mut self, _: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
-        let keys = self.ensure_discovered()?.to_vec();
-        let mut merged = self.incremental_cursor.clone().unwrap_or_else(FilesIncrementalCursor::new_v2);
-        for k in &keys {
-            merged.record_key(k);
+        let objs = self.ensure_discovered()?.to_vec();
+        let mut merged = self.incremental_cursor.clone().unwrap_or_else(FilesIncrementalCursor::new_v3);
+        if let Some(max_ts) = objs.iter().filter_map(|m| m.last_modified_ms).max() {
+            merged.advance_high_water_mtime(max_ts);
+        }
+        for obj in &objs {
+            merged.record_object(&obj.key, obj.last_modified_ms)?;
         }
         if merged.is_empty() {
             return Ok(None);
@@ -283,7 +296,8 @@ impl SplitEnumerator for ObjectStoreFilesSource {
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
         if let Some(cur) = since {
             self.incremental_cursor = Some(FilesIncrementalCursor::from_opaque(cur)?);
-            self.discovered_keys = None;
+            self.discovered_objects = None;
+            self.fallback_schema_key = None;
             self.prefetched_first = None;
         }
         Ok(())

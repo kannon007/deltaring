@@ -21,6 +21,7 @@ use super::protobuf_wire::{
     decode_wire_value, encode_arrow_field, packable_scalar_wire_type, pb_type_to_arrow,
     read_varint, skip_wire_field, DecodedVal, ProtoFieldDef,
 };
+use super::sr_cache::resolve_wire_to_arrow_indices;
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
 
 /// Dynamic schema-driven Protobuf wire decoder/encoder built from a `FileDescriptorSet`.
@@ -63,8 +64,17 @@ impl ProtobufCodec {
                 ConnectorError::InvalidInput(format!("unsupported protobuf field type on '{name}'"))
             })?;
             let repeated = f.label == Some(Label::Repeated as i32);
-            let is_map_entry =
-                repeated && pb_type == PbType::Message && f.type_name.as_deref() == Some("map_entry");
+            let is_map_entry = repeated
+                && pb_type == PbType::Message
+                && f.type_name.as_deref().is_some_and(|tn| {
+                    tn == "map_entry"
+                        || tn.rsplit('.').next().is_some_and(|short| {
+                            desc.nested_type.iter().any(|nt| {
+                                nt.name.as_deref() == Some(short)
+                                    && nt.options.as_ref().and_then(|o| o.map_entry) == Some(true)
+                            })
+                        })
+                });
             let arrow_type = if repeated && !is_map_entry {
                 arrow_schema::DataType::Utf8View
             } else {
@@ -103,6 +113,12 @@ impl ProtobufCodec {
 
     pub fn default_schema(&self) -> SchemaRef {
         Arc::clone(&self.default_schema)
+    }
+
+    pub fn is_map_field(&self, field_name: &str) -> bool {
+        self.by_name
+            .get(field_name)
+            .is_some_and(|&idx| self.fields[idx].is_map_entry)
     }
 
     fn decode_one_message<'a>(
@@ -182,11 +198,14 @@ impl StreamFormatCodec for ProtobufCodec {
         } else {
             Arc::clone(target_schema)
         };
-        let col_to_proto: Vec<Option<usize>> = eff_schema
-            .fields()
-            .iter()
-            .map(|f| self.by_name.get(f.name()).copied())
-            .collect();
+        let wire_names: Vec<&str> = self.fields.iter().map(|d| d.name.as_str()).collect();
+        let wire_to_col = resolve_wire_to_arrow_indices(&wire_names, eff_schema.as_ref());
+        let mut col_to_proto = vec![None; eff_schema.fields().len()];
+        for (pi, maybe_ci) in wire_to_col.into_iter().enumerate() {
+            if let Some(ci) = maybe_ci {
+                col_to_proto[ci].get_or_insert(pi);
+            }
+        }
 
         let mut builder = RowBatchBuilder::new(&eff_schema, records.len())?;
         let mut row_kinds = Vec::with_capacity(records.len());
@@ -210,7 +229,7 @@ impl StreamFormatCodec for ProtobufCodec {
                 match &vals[pi] {
                     None => {
                         let def = &self.fields[pi];
-                        if def.repeated && !def.is_map_entry {
+                        if def.repeated {
                             if !append_empty_repeated(&mut builder.cols[ci]) {
                                 dirty = true;
                             }
@@ -245,10 +264,13 @@ impl StreamFormatCodec for ProtobufCodec {
         let rb = &batch.batch.payload;
         let schema = rb.schema();
         let pk_indices: Vec<usize> = pk_columns.iter().filter_map(|p| schema.index_of(p).ok()).collect();
+        let wire_names: Vec<&str> = self.fields.iter().map(|d| d.name.as_str()).collect();
+        let wire_to_col = resolve_wire_to_arrow_indices(&wire_names, schema.as_ref());
         let mapped: Vec<(usize, &ProtoFieldDef)> = self
             .fields
             .iter()
-            .filter_map(|def| schema.index_of(&def.name).ok().map(|ci| (ci, def)))
+            .zip(wire_to_col)
+            .filter_map(|(def, maybe_ci)| maybe_ci.map(|ci| (ci, def)))
             .collect();
 
         let mut out = Vec::with_capacity(rb.num_rows());

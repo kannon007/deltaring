@@ -229,20 +229,20 @@ impl TransactionalTableSink for NatsJetStreamSink {
                 logical_written = logical_written.saturating_add(chunk.delivered_rows);
                 continue;
             }
-            // Allocate a fresh reply inbox on every attempt so retries never collide with stale PubAcks.
-            let inbox = self.js.alloc_reply_inbox("pub");
-            self.prepared_wire_buf.clear();
-            for m in &chunk.msgs {
-                let pl = &self.prepared_payload_buf[m.payload_start..m.payload_end];
-                append_hpub_frame(
-                    &mut self.prepared_wire_buf,
-                    &self.subject,
-                    Some(&inbox),
-                    &[("Nats-Msg-Id", &m.msg_id)],
-                    pl,
-                )?;
-            }
-            let rep = self.js.publish_preframed_chunk(&inbox, chunk.msgs.len(), &self.prepared_wire_buf)?;
+            // Allocate a fresh reply inbox & re-frame on every attempt (incl. post-reconnect retry).
+            let (subject, payload_buf) = (&self.subject, &self.prepared_payload_buf);
+            let msgs = &chunk.msgs;
+            let rep = self.js.publish_framed_with_retry(
+                msgs.len(),
+                &mut self.prepared_wire_buf,
+                |inbox, wire_buf| {
+                    for m in msgs {
+                        let pl = &payload_buf[m.payload_start..m.payload_end];
+                        append_hpub_frame(wire_buf, subject, Some(inbox), &[("Nats-Msg-Id", &m.msg_id)], pl)?;
+                    }
+                    Ok(())
+                },
+            )?;
             let mut chunk_written = 0u64;
             for (m, is_dup) in chunk.msgs.iter().zip(rep.dup_flags.iter().copied()) {
                 if !is_dup {

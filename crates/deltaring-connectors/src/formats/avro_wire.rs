@@ -12,6 +12,7 @@ pub(super) use super::avro_schema::{
     parse_top_level_record, AvroType, MAX_AVRO_DECIMAL_FIXED_BYTES,
 };
 use super::columnar::{ColumnBuilder, RowBatchBuilder};
+use super::sr_cache::resolve_wire_to_arrow_indices;
 use super::{extract_pk_key_bytes, scalar_parse as sp, EncodedMessage, StreamFormatCodec};
 const MAX_AVRO_DEPTH: usize = 32;
 const MAX_AVRO_ITEMS: usize = 1_000_000;
@@ -38,7 +39,10 @@ impl AvroWireCodec {
     pub fn record_name(&self) -> &str { &self.record_name }
     pub fn arrow_schema(&self) -> SchemaRef { Arc::clone(&self.arrow_schema) }
     pub fn default_arrow_schema(&self) -> Result<SchemaRef, ConnectorError> { Ok(self.arrow_schema()) }
-    pub(crate) fn map_avro_to_target(&self, target: &SchemaRef) -> Vec<Option<usize>> { self.fields.iter().map(|(n, _)| target.index_of(n).ok()).collect() }
+    pub(crate) fn map_avro_to_target(&self, target: &SchemaRef) -> Vec<Option<usize>> {
+        let wire_names: Vec<&str> = self.fields.iter().map(|(n, _)| n.as_str()).collect();
+        resolve_wire_to_arrow_indices(&wire_names, target.as_ref())
+    }
 
     pub(crate) fn decode_one_into(&self, raw: &[u8], map: &[Option<usize>], b: &mut RowBatchBuilder, sc: &mut Vec<u8>) {
         let (mut pos, mut dirty, mut bg) = (0usize, false, MAX_AVRO_ITEMS);
@@ -61,7 +65,7 @@ impl AvroWireCodec {
     pub(crate) fn encode_batch_with_prefix(&self, batch: &ChangelogBatch, pk: &[String], prefix: &[u8]) -> Result<Vec<EncodedMessage>, ConnectorError> {
         let (rb, schema) = (&batch.batch.payload, batch.batch.payload.schema());
         let pk_idx: Vec<usize> = pk.iter().filter_map(|p| schema.index_of(p).ok()).collect();
-        let col_map: Vec<Option<usize>> = self.fields.iter().map(|(n, _)| schema.index_of(n).ok()).collect();
+        let col_map = self.map_avro_to_target(&schema);
         let mut out = Vec::with_capacity(rb.num_rows());
         for row in 0..rb.num_rows() {
             if !batch.batch.is_row_valid(row) { continue; }

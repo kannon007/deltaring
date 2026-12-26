@@ -1174,13 +1174,15 @@ fn p0_p1_mysql_regressions_mariadb_file_pos_innodb_timeout_xa_gtid_and_fe_http_n
         b
     };
     let mut dec = deltaring_connectors::MysqlBinlogDecoder::new(MysqlBinlogCursor::default());
-    // 3a. XA START -> XA END -> XA PREPARE (gno=1) records gno=1 in executed_mysql_gtids
+    // Seed empty PREVIOUS_GTIDS_EVENT (35) so synthetic decoder establishes known GTID baseline.
+    let _ = dec.decode_event(&wrap_binlog_ev(35, 1, 80, &0u64.to_le_bytes())[1..]).unwrap();
+    // 3a. XA START -> XA END -> XA PREPARE (gno=1) parks gno=1 until XA COMMIT/ROLLBACK
     let _ = dec.decode_event(&wrap_binlog_ev(33, 1, 100, &mk_gtid(1))[1..]).unwrap();
     let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 120, &mk_query("XA START 'x1'"))[1..]).unwrap();
     let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 140, &mk_query("XA END 'x1'"))[1..]).unwrap();
     let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 160, &mk_query("XA PREPARE 'x1'"))[1..]).unwrap();
-    assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1"));
-    // 3b. XA COMMIT 'x1' (gno=2) emits Commit with POST-commit cursor containing :1-2 (not pre-commit :1)!
+    assert!(dec.executed_mysql_gtids().is_empty(), "XA PREPARE must park GTID until XA COMMIT/ROLLBACK");
+    // 3b. XA COMMIT 'x1' (gno=2) merges parked :1 + commit :2 and emits Commit with POST-commit cursor :1-2!
     let _ = dec.decode_event(&wrap_binlog_ev(33, 1, 180, &mk_gtid(2))[1..]).unwrap();
     let _ = dec.decode_event(&wrap_binlog_ev(2, 1, 200, &mk_query("XA COMMIT 'x1'"))[1..]).unwrap();
     assert_eq!(dec.executed_mysql_gtids().to_text(), format!("{uuid}:1-2"));
@@ -1395,6 +1397,7 @@ fn concurrent_normal_and_xa_txns_never_drop_during_xa_prepare_and_pin_global_min
     let mut dec = MysqlBinlogDecoder::new(init.clone());
     dec.register_table_schema(tid.clone(), Arc::clone(&schema));
     dec.set_checksum_crc32(true);
+    let _ = dec.decode_event(&wrap_binlog_ev(35, 1, 4, &0u64.to_le_bytes())[1..]).unwrap();
 
     let mut voq = VoqCoordinator::new(VoqConfig::default(), Arc::new(MemStateStore::new())).unwrap();
     voq.set_initial_safe_cursor(Some(init.to_opaque()));

@@ -109,7 +109,7 @@ pub struct JetStreamClient {
 fn fresh_inbox_prefix() -> String {
     let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let seq = NEXT_CLIENT_NONCE.fetch_add(1, Ordering::Relaxed);
-    format!("_INBOX.dr.{:x}.{:x}", std::process::id(), ns ^ seq)
+    format!("_INBOX.dr.{:x}.{:x}.{:x}", std::process::id(), ns, seq)
 }
 
 fn is_dead_socket_err(err: &ConnectorError) -> bool {
@@ -320,22 +320,28 @@ impl JetStreamClient {
         self.conn.write_raw_and_flush(&self.tx_buf)
     }
 
-    /// Pipelines pre-framed `HPUB` bytes in 1 flush and drains `msg_count` JetStream `PubAck`s,
-    /// transparently reconnecting once on dead-socket transport drops (`Nats-Msg-Id` deduplicates).
-    pub fn publish_preframed_chunk(
-        &mut self, reply_inbox: &str, msg_count: usize, hpub_wire_bytes: &[u8],
-    ) -> Result<PublishBatchReport, ConnectorError> {
-        match self.publish_preframed_chunk_once(reply_inbox, msg_count, hpub_wire_bytes) {
+    /// Allocates a fresh reply inbox and re-frames `HPUB` bytes on every attempt (incl. reconnect).
+    pub fn publish_framed_with_retry<F>(
+        &mut self, msg_count: usize, wire_buf: &mut Vec<u8>, mut frame_fn: F,
+    ) -> Result<PublishBatchReport, ConnectorError>
+    where F: FnMut(&str, &mut Vec<u8>) -> Result<(), ConnectorError> {
+        if msg_count == 0 { return Ok(PublishBatchReport::default()); }
+        let inbox0 = self.alloc_reply_inbox("pub");
+        wire_buf.clear(); frame_fn(&inbox0, wire_buf)?;
+        match self.publish_preframed_chunk(&inbox0, msg_count, wire_buf) {
             Ok(rep) => Ok(rep),
             Err(e) if is_dead_socket_err(&e) => {
                 self.reconnect()?;
-                self.publish_preframed_chunk_once(reply_inbox, msg_count, hpub_wire_bytes)
+                let inbox1 = self.alloc_reply_inbox("pub");
+                wire_buf.clear(); frame_fn(&inbox1, wire_buf)?;
+                self.publish_preframed_chunk(&inbox1, msg_count, wire_buf)
             }
             Err(e) => Err(e),
         }
     }
 
-    fn publish_preframed_chunk_once(
+    /// Pipelines pre-framed `HPUB` bytes in 1 flush and drains `msg_count` JetStream `PubAck`s.
+    pub fn publish_preframed_chunk(
         &mut self, reply_inbox: &str, msg_count: usize, hpub_wire_bytes: &[u8],
     ) -> Result<PublishBatchReport, ConnectorError> {
         if msg_count == 0 { return Ok(PublishBatchReport::default()); }
@@ -372,14 +378,14 @@ impl JetStreamClient {
     }
 
     pub fn publish_batch(&mut self, subject: &str, items: &[(&str, &[u8])]) -> Result<PublishBatchReport, ConnectorError> {
-        let inbox = self.alloc_reply_inbox("pub");
-        let mut framed = Vec::with_capacity(items.len() * 96);
         for &(msg_id, payload) in items {
-            let hdr_est = 12 + "Nats-Msg-Id".len() + 2 + msg_id.len() + 2;
-            self.check_max_payload(hdr_est.saturating_add(payload.len()))?;
-            append_hpub_frame(&mut framed, subject, Some(&inbox), &[("Nats-Msg-Id", msg_id)], payload)?;
+            self.check_max_payload((12 + "Nats-Msg-Id".len() + 2 + msg_id.len() + 2).saturating_add(payload.len()))?;
         }
-        self.publish_preframed_chunk(&inbox, items.len(), &framed)
+        let mut framed = Vec::with_capacity(items.len() * 96);
+        self.publish_framed_with_retry(items.len(), &mut framed, |inbox, buf| {
+            for &(msg_id, payload) in items { append_hpub_frame(buf, subject, Some(inbox), &[("Nats-Msg-Id", msg_id)], payload)?; }
+            Ok(())
+        })
     }
 }
 

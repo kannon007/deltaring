@@ -65,6 +65,7 @@ pub struct MysqlBinlogDecoder {
     pub(super) pending_cursor: MysqlBinlogCursor,
     pub(super) last_txn_boundary_cursor: MysqlBinlogCursor,
     pub(super) executed_mysql_gtids: MysqlGtidSet,
+    pub(super) mysql_gtid_baseline_known: bool,
     pub(super) executed_mariadb_gtids: MariaDbGtidSet,
     pub(super) pending_gtid: Option<PendingGtid>,
     checksum_bytes: usize,
@@ -97,6 +98,7 @@ impl MysqlBinlogDecoder {
             pending_cursor: initial.clone(),
             last_txn_boundary_cursor: initial.clone(),
             cursor: initial,
+            mysql_gtid_baseline_known: !executed_mysql_gtids.is_empty(),
             executed_mysql_gtids,
             executed_mariadb_gtids,
             pending_gtid: None,
@@ -131,6 +133,7 @@ impl MysqlBinlogDecoder {
     }
 
     pub fn executed_mysql_gtids(&self) -> &MysqlGtidSet { &self.executed_mysql_gtids }
+    pub(crate) fn set_mysql_gtid_baseline_known(&mut self, known: bool) { self.mysql_gtid_baseline_known = known; }
     pub fn executed_mariadb_gtids(&self) -> &MariaDbGtidSet { &self.executed_mariadb_gtids }
     pub fn has_active_payload(&self) -> bool { self.active_payload.is_some() }
 
@@ -168,6 +171,7 @@ impl MysqlBinlogDecoder {
                 self.executed_mariadb_gtids = md;
             }
         }
+        self.mysql_gtid_baseline_known = !self.executed_mysql_gtids.is_empty();
         self.pending_gtid = None;
         self.cursor = cur.clone();
         self.last_txn_boundary_cursor = cur.clone();
@@ -320,6 +324,7 @@ impl MysqlBinlogDecoder {
                 // PREVIOUS_GTIDS_EVENT: baseline of committed GTIDs prior to this binlog file.
                 let prev = MysqlGtidSet::decode_previous_gtids_body(body)?;
                 self.executed_mysql_gtids.merge(&prev);
+                self.mysql_gtid_baseline_known = true;
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }

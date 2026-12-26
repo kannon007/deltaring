@@ -207,6 +207,16 @@ pub(super) fn append_decoded_val(col: &mut ColumnBuilder, val: &DecodedVal<'_>) 
             b.append_value(super::protobuf::format_repeated_json(items));
             true
         }
+        (DecodedVal::Repeated(items), ColumnBuilder::BinaryView(b)) => {
+            let mut framed = Vec::new();
+            for it in items {
+                let DecodedVal::Bytes(raw) = it else { return false };
+                write_varint(&mut framed, raw.len() as u64);
+                framed.extend_from_slice(raw);
+            }
+            b.append_value(&framed);
+            true
+        }
         (DecodedVal::Repeated(_), _) => false,
         _ => false,
     }
@@ -215,6 +225,7 @@ pub(super) fn append_decoded_val(col: &mut ColumnBuilder, val: &DecodedVal<'_>) 
 pub(super) fn append_empty_repeated(col: &mut ColumnBuilder) -> bool {
     match col {
         ColumnBuilder::Utf8View(b) => { b.append_value("[]"); true }
+        ColumnBuilder::BinaryView(b) => { b.append_value([]); true }
         _ => false,
     }
 }

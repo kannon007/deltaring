@@ -106,7 +106,9 @@ impl SourceMetadata for NatsJetStreamSource {
     }
 
     fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
-        Ok(TableSpec::new(table.clone(), Arc::clone(&self.schema), self.cfg.pk_columns.clone()))
+        let mut spec = TableSpec::new(table.clone(), Arc::clone(&self.schema), self.cfg.pk_columns.clone());
+        spec.properties.insert("deltaring.incremental_lineage".into(), "stream".into());
+        Ok(spec)
     }
 }
 

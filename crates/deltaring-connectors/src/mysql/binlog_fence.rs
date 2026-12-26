@@ -125,19 +125,33 @@ pub(crate) fn start_mysql_gtid_dump(
     server_id: u32,
 ) -> Result<(), ConnectorError> {
     if decoder.cursor.file.is_empty() && decoder.executed_mysql_gtids().is_empty() {
-        let c = query_master_cursor(client)?;
+        let (c, gtid_col_empty) = query_master_cursor_ext(client)?;
         decoder.reset_cursors(c);
-    } else if !decoder.cursor.file.is_empty()
-        && decoder.executed_mysql_gtids().is_empty()
-        && !server_gtid_executed_empty(client)
-    {
-        return send_binlog_dump_blocking(
-            client,
-            server_id,
-            &decoder.cursor.file,
-            decoder.cursor.pos,
-        )
-        .map_err(map_dump_err);
+        if decoder.executed_mysql_gtids().is_empty() {
+            if gtid_col_empty || server_gtid_executed_empty(client) {
+                decoder.set_mysql_gtid_baseline_known(true);
+            } else {
+                return send_binlog_dump_blocking(
+                    client,
+                    server_id,
+                    &decoder.cursor.file,
+                    decoder.cursor.pos,
+                )
+                .map_err(map_dump_err);
+            }
+        }
+    } else if !decoder.cursor.file.is_empty() && decoder.executed_mysql_gtids().is_empty() {
+        if server_gtid_executed_empty(client) {
+            decoder.set_mysql_gtid_baseline_known(true);
+        } else {
+            return send_binlog_dump_blocking(
+                client,
+                server_id,
+                &decoder.cursor.file,
+                decoder.cursor.pos,
+            )
+            .map_err(map_dump_err);
+        }
     }
     let gtid_set = decoder.executed_mysql_gtids().clone();
     client.send_binlog_dump_gtid(server_id, &gtid_set, false).map_err(map_dump_err)
@@ -155,6 +169,10 @@ pub(super) fn is_innodb_trx_inaccessible_error(err: &MysqlError) -> bool {
 }
 
 pub(super) fn query_master_cursor(client: &mut MysqlWireClient) -> Result<MysqlBinlogCursor, ConnectorError> {
+    query_master_cursor_ext(client).map(|(c, _)| c)
+}
+
+fn query_master_cursor_ext(client: &mut MysqlWireClient) -> Result<(MysqlBinlogCursor, bool), ConnectorError> {
     let (primary, fallback) = if client.server_capabilities().uses_binary_log_status {
         ("SHOW BINARY LOG STATUS", "SHOW MASTER STATUS")
     } else {
@@ -185,9 +203,9 @@ pub(super) fn query_master_cursor(client: &mut MysqlWireClient) -> Result<MysqlB
         .map_err(|e| ConnectorError::Protocol(format!("invalid binlog pos UTF-8: {e}")))?
         .parse::<u32>()
         .map_err(|e| ConnectorError::Protocol(format!("invalid binlog pos integer: {e}")))?;
-    let mut gtid = row
-        .get(4)
-        .and_then(Option::as_deref)
+    let raw_gtid_cell = row.get(4).and_then(Option::as_deref);
+    let gtid_col_empty = raw_gtid_cell.is_some_and(|b| b.trim_ascii().is_empty());
+    let mut gtid = raw_gtid_cell
         .map(|b| String::from_utf8_lossy(b).into_owned())
         .filter(|s| !s.is_empty());
     if gtid.is_none() && client.server_flavor().uses_mariadb_gtid() {
@@ -195,7 +213,7 @@ pub(super) fn query_master_cursor(client: &mut MysqlWireClient) -> Result<MysqlB
             gtid = Some(pos_str);
         }
     }
-    Ok(MysqlBinlogCursor { file, pos: pos.max(4), gtid })
+    Ok((MysqlBinlogCursor { file, pos: pos.max(4), gtid }, gtid_col_empty))
 }
 
 fn validate_binlog_row_settings(qr: &MysqlQueryResult) -> Result<(), ConnectorError> {

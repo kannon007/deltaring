@@ -102,6 +102,8 @@ impl NatsJetStreamCdcStream {
     pub fn acked_seq(&self) -> u64 { self.committed_watermark }
     pub fn acked_consumer_seq(&self) -> u64 { self.committed_consumer_seq }
     pub fn seen_committed_len(&self) -> usize { self.seen_committed.len() }
+    pub fn seen_in_flight_cseqs_len(&self) -> usize { self.seen_in_flight_cseqs.len() }
+    pub fn seen_committed_cseqs_len(&self) -> usize { self.seen_committed_cseqs.len() }
 
     fn compute_safe_resume_seq(&self) -> u64 {
         // Sound bound 1: consumer_seq contiguity (never stalls on filtered-subject gaps;
@@ -157,11 +159,16 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
             return Ok(None);
         }
         let (mut fresh, mut redelivered_acks) = (Vec::with_capacity(pulled.len()), Vec::new());
+        let mut recorded_redelivered_cseq = false;
         for m in pulled {
             let seq = m.stream_seq;
             if seq > 0 && (seq <= self.committed_watermark || self.seen_committed.contains(&seq)) {
                 if let Some(r) = m.ack_reply {
                     redelivered_acks.push(r);
+                }
+                if m.consumer_seq > self.committed_consumer_seq {
+                    self.seen_committed_cseqs.insert(m.consumer_seq, seq);
+                    recorded_redelivered_cseq = true;
                 }
             } else if seq > 0 && self.seen_in_flight.contains(&seq) {
                 if let Some(r) = m.ack_reply {
@@ -176,6 +183,9 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
         }
         if !redelivered_acks.is_empty() {
             let _ = self.js.ack_batch(&redelivered_acks);
+        }
+        if recorded_redelivered_cseq {
+            self.advance_contiguous_floors();
         }
         if fresh.is_empty() {
             return Ok(None);
@@ -292,9 +302,6 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
         }
         for (&seq, &cseq) in &ack_seqs {
             self.seen_in_flight.remove(&seq);
-            if cseq > 0 {
-                self.seen_in_flight_cseqs.remove(&cseq);
-            }
             self.unacked.remove(&seq);
             if seq > self.committed_watermark {
                 self.seen_committed.insert(seq);
@@ -303,6 +310,18 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
                 self.seen_committed_cseqs.insert(cseq, seq);
             }
         }
+        let committed_cseq = self.committed_consumer_seq;
+        let seen_committed_cseqs = &mut self.seen_committed_cseqs;
+        self.seen_in_flight_cseqs.retain(|&c, &mut s| {
+            if ack_seqs.contains_key(&s) {
+                if c > committed_cseq {
+                    seen_committed_cseqs.insert(c, s);
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.advance_contiguous_floors();
         if !ack_seqs.is_empty() {
             if let Ok(Some(info)) = self.js.consumer_info(&self.cfg.stream, &self.cfg.durable_consumer) {
@@ -326,7 +345,7 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
         self.advance_contiguous_floors();
         let (wm, cwm) = (self.committed_watermark, self.committed_consumer_seq);
         self.seen_committed.retain(|&s| s > wm);
-        self.seen_committed_cseqs.retain(|&c, &mut s| c > cwm && s > wm);
+        self.seen_committed_cseqs.retain(|&c, _| c > cwm);
         Ok(())
     }
 

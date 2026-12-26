@@ -513,6 +513,7 @@ fn r_p1_1_mysql_xa_prepare_parks_gtid_emits_start_cur_and_one_phase_commits_imme
 
     let init = MysqlBinlogCursor { file: "bin.000001".into(), pos: 100, gtid: None };
     let mut dec = MysqlBinlogDecoder::new(init);
+    assert!(dec.decode_event(&make_binlog_ev(35, 100, &0u64.to_le_bytes())).unwrap().is_none());
 
     // 1) Two-phase XA 'x1' (GTID gno=1 on PREPARE, gno=2 on COMMIT)
     assert!(dec.decode_event(&make_binlog_ev(33, 120, &mk_gtid(1))).unwrap().is_none());
@@ -1119,4 +1120,171 @@ fn r_p1_7_mongo_worker_enforces_staging_byte_cap_decrements_and_calls_atomic_com
     assert!(matches!(r2[5], SidecarControlResp::RowsWritten(1)), "post-commit decrement must allow ep4");
     assert!(matches!(r2[7], SidecarControlResp::RowsWritten(1)), "BeginEpoch overwrite decrement must allow ep5");
     assert_eq!(be.atomic_commits, 1, "CommitEpoch must route through commit_epoch_atomic");
+}
+
+// ============================================================================
+// R3C-P0-1: MySQL Non-Virgin Mid-File Fallback Never Poisons GTID Baseline
+// ============================================================================
+
+#[test]
+fn r3c_p0_1_mysql_non_virgin_mid_file_fallback_never_poisons_gtid_until_previous_gtids() {
+    use deltaring_connectors::mysql::MysqlGtidSet;
+
+    let uuid = "3e11fa47-71ca-11e1-9e33-c80aa9429562";
+    let sid: [u8; 16] = [
+        0x3e, 0x11, 0xfa, 0x47, 0x71, 0xca, 0x11, 0xe1, 0x9e, 0x33, 0xc8, 0x0a, 0xa9, 0x42, 0x95,
+        0x62,
+    ];
+    let mk_gtid = move |gno: u64| -> Vec<u8> {
+        let mut b = vec![0u8; 25];
+        b[1..17].copy_from_slice(&sid);
+        b[17..25].copy_from_slice(&gno.to_le_bytes());
+        b
+    };
+    let wrap_ok = |ev: Vec<u8>| -> Vec<u8> {
+        let mut out = Vec::with_capacity(1 + ev.len());
+        out.push(0x00);
+        out.extend_from_slice(&ev);
+        out
+    };
+
+    // (1) Live MysqlBinlogStream mid-file resume on non-virgin server + failover reconnect + rotation
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen_dumps: Arc<Mutex<Vec<(u8, u32, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let dumps_srv = Arc::clone(&seen_dumps);
+    let prev_51_wire = MysqlGtidSet::parse(&format!("{uuid}:1-51")).unwrap().encode_wire_sid_block();
+
+    let srv = thread::spawn(move || {
+        // Conn 1: non-virgin mid-file fallback -> sends GTID(51) + BEGIN + XID(1400), then drops TCP
+        let (mut s1, _) = listener.accept().unwrap();
+        my_handshake(&mut s1);
+        while let Some((_seq, pkt)) = read_my_pkt(&mut s1) {
+            match pkt[0] {
+                0x03 => {
+                    let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                    if sql.contains("@@gtid_mode") {
+                        write_my_rows(&mut s1, &["m"], &[&[Some(b"ON")]]);
+                    } else if sql.contains("@@global.gtid_executed") {
+                        write_my_rows(&mut s1, &["g"], &[&[Some(format!("{uuid}:1-50").as_bytes())]]);
+                    } else if sql.contains("@@global.binlog_checksum") {
+                        write_my_rows(&mut s1, &["c"], &[&[Some(b"NONE")]]);
+                    } else {
+                        write_my_pkt(&mut s1, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                }
+                cmd @ (0x12 | 0x1E) => {
+                    let pos = if cmd == 0x12 { u32::from_le_bytes(pkt[1..5].try_into().unwrap()) } else { 0 };
+                    let file = if cmd == 0x12 { String::from_utf8_lossy(&pkt[11..]).into_owned() } else { String::new() };
+                    dumps_srv.lock().unwrap().push((cmd, pos, file));
+                    write_my_pkt(&mut s1, 1, &wrap_ok(make_binlog_ev(33, 1300, &mk_gtid(51))));
+                    write_my_pkt(&mut s1, 2, &wrap_ok(make_binlog_ev(2, 1350, &make_query_body("BEGIN"))));
+                    write_my_pkt(&mut s1, 3, &wrap_ok(make_binlog_ev(16, 1400, &51u64.to_le_bytes())));
+                    drop(s1);
+                    break;
+                }
+                _ => break,
+            }
+        }
+
+        // Conn 2 (failover reconnect) + sibling metadata connection opened by attempt_failover_reconnect
+        let (mut s2, _) = listener.accept().unwrap();
+        let dumps_c2 = Arc::clone(&dumps_srv);
+        let h_main = thread::spawn(move || {
+            my_handshake(&mut s2);
+            while let Some((_seq, pkt)) = read_my_pkt(&mut s2) {
+                match pkt[0] {
+                    0x03 => {
+                        let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                        if sql.contains("@@gtid_mode") {
+                            write_my_rows(&mut s2, &["m"], &[&[Some(b"ON")]]);
+                        } else if sql.contains("@@global.gtid_executed") {
+                            write_my_rows(&mut s2, &["g"], &[&[Some(format!("{uuid}:1-51").as_bytes())]]);
+                        } else if sql.contains("@@global.binlog_checksum") {
+                            write_my_rows(&mut s2, &["c"], &[&[Some(b"NONE")]]);
+                        } else {
+                            write_my_pkt(&mut s2, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                        }
+                    }
+                    cmd @ (0x12 | 0x1E) => {
+                        let pos = if cmd == 0x12 { u32::from_le_bytes(pkt[1..5].try_into().unwrap()) } else { 0 };
+                        let file = if cmd == 0x12 { String::from_utf8_lossy(&pkt[11..]).into_owned() } else { String::new() };
+                        dumps_c2.lock().unwrap().push((cmd, pos, file));
+                        let mut rot = 4u64.to_le_bytes().to_vec();
+                        rot.extend_from_slice(b"mysql-bin.000006");
+                        write_my_pkt(&mut s2, 1, &wrap_ok(make_binlog_ev(4, 4, &rot)));
+                        write_my_pkt(&mut s2, 2, &wrap_ok(make_binlog_ev(35, 100, &prev_51_wire)));
+                        write_my_pkt(&mut s2, 3, &wrap_ok(make_binlog_ev(33, 140, &mk_gtid(52))));
+                        write_my_pkt(&mut s2, 4, &wrap_ok(make_binlog_ev(2, 170, &make_query_body("BEGIN"))));
+                        write_my_pkt(&mut s2, 5, &wrap_ok(make_binlog_ev(16, 200, &52u64.to_le_bytes())));
+                        let mut drain = [0u8; 1];
+                        let _ = s2.read(&mut drain);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+        if let Ok((mut s_sib, _)) = listener.accept() {
+            my_handshake(&mut s_sib);
+            let mut drain = [0u8; 1];
+            let _ = s_sib.read(&mut drain);
+        }
+        h_main.join().unwrap();
+    });
+
+    let client = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", port, "root", None)).unwrap();
+    let init = MysqlBinlogCursor { file: "mysql-bin.000005".into(), pos: 1234, gtid: None };
+    let mut stream = MysqlBinlogStream::new(client, 199, init).with_edge_options(
+        vec![format!("127.0.0.1:{port}")],
+        true,
+        Vec::new(),
+        1,
+        Duration::from_millis(20),
+    );
+    assert!(matches!(stream.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+    assert!(matches!(stream.next_event().unwrap(), Some(CdcEvent::Commit { xid: 1, .. })));
+    assert_eq!(stream.cursor().gtid, None, "non-virgin mid-file commit uuid:51 MUST NOT poison cursor.gtid");
+    assert!(stream.decoder().executed_mysql_gtids().is_empty());
+    assert_eq!(stream.cursor().file, "mysql-bin.000005");
+    assert_eq!(stream.cursor().pos, 1400);
+
+    // Next poll hits Conn 1 EOF/drop -> failover reconnect stays on file+pos (0x12 at 1400),
+    // then receives ROTATE + PREVIOUS_GTIDS(1-51) + GTID(52) + BEGIN + COMMIT!
+    assert!(matches!(stream.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+    assert!(matches!(stream.next_event().unwrap(), Some(CdcEvent::Commit { .. })));
+    assert_eq!(stream.cursor().file, "mysql-bin.000006");
+    assert_eq!(stream.cursor().pos, 200);
+    assert_eq!(
+        stream.cursor().gtid.as_deref(),
+        Some(format!("{uuid}:1-52").as_str()),
+        "PREVIOUS_GTIDS_EVENT establishes baseline so subsequent uuid:52 advances cursor.gtid cleanly"
+    );
+    drop(stream);
+    srv.join().unwrap();
+    let dumps = seen_dumps.lock().unwrap().clone();
+    assert_eq!(dumps.len(), 2);
+    assert_eq!(dumps[0], (0x12, 1234, "mysql-bin.000005".to_string()));
+    assert_eq!(dumps[1], (0x12, 1400, "mysql-bin.000005".to_string()), "reconnect MUST remain file+pos, never poisoned GTID dump");
+
+    // (2) Direct decoder check: XA PREPARE/COMMIT/ROLLBACK & one-phase XA all respect baseline gating
+    let mut dec = MysqlBinlogDecoder::new(MysqlBinlogCursor {
+        file: "mysql-bin.000005".into(),
+        pos: 1234,
+        gtid: None,
+    });
+    assert!(dec.decode_event(&make_binlog_ev(33, 1250, &mk_gtid(51))).unwrap().is_none());
+    let _ = dec.decode_event(&make_binlog_ev(2, 1260, &make_query_body("XA START 'g1'"))).unwrap();
+    let _ = dec.decode_event(&make_binlog_ev(2, 1270, &make_query_body("XA END 'g1'"))).unwrap();
+    let _ = dec.decode_event(&make_binlog_ev(2, 1280, &make_query_body("XA PREPARE 'g1'"))).unwrap();
+    assert!(dec.decode_event(&make_binlog_ev(33, 1290, &mk_gtid(52))).unwrap().is_none());
+    let _ = dec.decode_event(&make_binlog_ev(2, 1300, &make_query_body("XA COMMIT 'g1'"))).unwrap();
+    assert!(dec.executed_mysql_gtids().is_empty(), "unknown baseline must suppress XA GTID merges");
+    assert_eq!(dec.cursor.gtid, None);
+    let prev_52 = MysqlGtidSet::parse(&format!("{uuid}:1-52")).unwrap().encode_wire_sid_block();
+    assert!(dec.decode_event(&make_binlog_ev(35, 1310, &prev_52)).unwrap().is_none());
+    assert_eq!(dec.cursor.gtid.as_deref(), Some(format!("{uuid}:1-52").as_str()));
+    assert!(dec.decode_event(&make_binlog_ev(33, 1320, &mk_gtid(53))).unwrap().is_none());
+    let _ = dec.decode_event(&make_binlog_ev(16, 1340, &53u64.to_le_bytes())).unwrap();
+    assert_eq!(dec.cursor.gtid.as_deref(), Some(format!("{uuid}:1-53").as_str()));
 }

@@ -224,6 +224,7 @@ fn mysql_catalog_splits_zero_date_dlq_binlog_row_v2_gtid_and_xa_2pc_sink() {
     ]));
     let mut dec = MysqlBinlogDecoder::new(MysqlBinlogCursor { file: "mysql-bin.000001".into(), pos: 4, gtid: None });
     dec.register_table_schema(tbl_id.clone(), Arc::clone(&bin_schema));
+    assert!(dec.decode_event(&make_binlog_packet(35, 4, &0u64.to_le_bytes())).unwrap().is_none());
 
     // GTID_LOG_EVENT (33): sid = [0x11; 16], gno = 42 -> strictly NOT merged into committed cursor until COMMIT/XID!
     let mut gtid_body = vec![1u8];

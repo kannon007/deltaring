@@ -29,15 +29,15 @@ use std::thread;
 use std::time::Duration;
 
 use arrow_array::{
-    Array, BooleanArray, Int16Array, Int64Array, Int8Array, RecordBatch, StringViewArray,
-    UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Array, BinaryViewArray, BooleanArray, Int16Array, Int32Array, Int64Array, Int8Array,
+    RecordBatch, StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use deltaring_connector::{
-    CdcEvent, ColumnSpec, ConnectorError, KafkaStartOffset, MultiplexedCdcStream, NatsAuthMode,
-    NatsSinkConfig, NatsSourceConfig, OpaqueCursor, RowKind, SchemaRegistryAuthMode,
+    CdcEvent, ChangelogBatch, ColumnSpec, ConnectorError, KafkaStartOffset, MultiplexedCdcStream,
+    NatsAuthMode, NatsSinkConfig, NatsSourceConfig, OpaqueCursor, RowKind, SchemaRegistryAuthMode,
     SchemaRegistryConfig, SchemaRegistrySubjectStrategy, SchemaRegistryType, SinkWriteOp,
-    SplitReader, StreamFormatConfig, TableId, TransactionalTableSink, WriteMode,
+    SourceMetadata, SplitReader, StreamFormatConfig, TableId, TransactionalTableSink, WriteMode,
 };
 use deltaring_connectors::formats::proto_text::{
     compile_proto_text_to_codec, compile_proto_text_to_descriptor, derive_proto_schema_from_arrow,
@@ -55,9 +55,12 @@ use deltaring_connectors::nats::{
     parse_js_ack_reply, JetStreamClient, NatsConnectOptions, NatsJetStreamCursor,
     NatsJetStreamSink, NatsJetStreamSource,
 };
-use deltaring_core::{frame_flags, DlqErrorCode};
+use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, FrameEnvelope};
 use prost::Message as _;
-use prost_types::FileDescriptorSet;
+use prost_types::{
+    field_descriptor_proto::{Label, Type as PbType},
+    DescriptorProto, FieldDescriptorProto, FileDescriptorProto, FileDescriptorSet, MessageOptions,
+};
 use serde_json::json;
 
 // ===========================================================================
@@ -1151,4 +1154,577 @@ fn c_p1_10a_nats_sink_epoch_msg_id_multichunk_retry_and_client_reconnect() {
     let pub_rep = js.publish_batch("s.out", &[("reconn:1:0", br#"{"id":1}"#)]).unwrap();
     assert_eq!(pub_rep.total_acked, 1, "publish_preframed_chunk reconnects transparently");
     assert_eq!(srv2.state.lock().unwrap().connects, 5, "1 initial + 4 transparent reconnects");
+}
+
+// ===========================================================================
+// R3C-P0-6 + R3C-P1-11: NATS Fresh Inbox Re-Framing on Reconnect + Lineage
+// ===========================================================================
+
+#[test]
+fn r3c_p0_6_nats_fresh_inbox_on_reconnect_prevents_stale_puback_collision_and_exposes_lineage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let inboxes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stored_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let (inb_srv, ids_srv) = (Arc::clone(&inboxes), Arc::clone(&stored_ids));
+
+    let srv = thread::spawn(move || {
+        let mut dedup: HashMap<String, u64> = HashMap::new();
+        let mut seq = 0u64;
+        let mut first_inbox = String::new();
+        let read_line = |s: &mut TcpStream| -> Option<String> {
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            while !buf.ends_with(b"\r\n") {
+                if s.read(&mut b).unwrap_or(0) == 0 { return None; }
+                buf.push(b[0]);
+            }
+            buf.truncate(buf.len() - 2);
+            Some(String::from_utf8_lossy(&buf).trim().to_string())
+        };
+
+        for conn_idx in 0..4usize {
+            let Ok((mut s, _)) = listener.accept() else { break };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s.write_all(b"INFO {\"server_id\":\"R3\",\"version\":\"2.10.20\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"jetstream\":true}\r\n");
+            let _ = s.flush();
+            let mut subs = HashMap::<u64, String>::new();
+            let mut hpub_in_conn = 0usize;
+            while let Some(line) = read_line(&mut s) {
+                if line.eq_ignore_ascii_case("PING") {
+                    let _ = s.write_all(b"PONG\r\n");
+                    let _ = s.flush();
+                } else if let Some(rest) = line.strip_prefix("SUB ") {
+                    let p: Vec<&str> = rest.split_whitespace().collect();
+                    if let [subj, sid] = p.as_slice() {
+                        if let Ok(id) = sid.parse::<u64>() {
+                            subs.insert(id, (*subj).into());
+                            if subj.contains(".pub.") {
+                                inb_srv.lock().unwrap().push((*subj).into());
+                                if conn_idx == 0 {
+                                    first_inbox = (*subj).into();
+                                } else if conn_idx == 1 && *subj == first_inbox {
+                                    // If Conn 2 illegally reused inbox0, replay stale PubAck to poison it!
+                                    let stale = json!({"stream":"S","seq":1,"duplicate":false}).to_string();
+                                    let _ = s.write_all(format!("MSG {subj} {id} {}\r\n{stale}\r\n", stale.len()).as_bytes());
+                                    let _ = s.flush();
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("HPUB ") {
+                    let p: Vec<&str> = rest.split_whitespace().collect();
+                    let (_su, rep, hl, tl) = match p.as_slice() {
+                        [su, r, h, t] => (*su, Some(*r), h.parse::<usize>().unwrap(), t.parse::<usize>().unwrap()),
+                        _ => break,
+                    };
+                    let mut body = vec![0u8; tl + 2];
+                    if s.read_exact(&mut body).is_err() { break; }
+                    let hdr_str = String::from_utf8_lossy(&body[..hl]).into_owned();
+                    let msg_id = hdr_str
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("Nats-Msg-Id").then(|| v.trim().to_string())
+                        })
+                        .unwrap();
+                    let rep_s = rep.unwrap();
+                    let &sid = subs.iter().find_map(|(k, v)| (v == rep_s).then_some(k)).expect("HPUB reply inbox must match subscribed inbox");
+                    hpub_in_conn += 1;
+                    // On Conn 0 & Conn 2, drain HPUB #3 cleanly and drop without storing/acking so
+                    // Windows loopback sends clean FIN (no RST) after acking msgs 0 & 1!
+                    if (conn_idx == 0 || conn_idx == 2) && hpub_in_conn == 3 {
+                        break;
+                    }
+                    let (cur_seq, dup) = if let Some(&orig) = dedup.get(&msg_id) {
+                        (orig, true)
+                    } else {
+                        seq += 1;
+                        dedup.insert(msg_id.clone(), seq);
+                        ids_srv.lock().unwrap().push(msg_id);
+                        (seq, false)
+                    };
+                    let ack = json!({"stream":"S","seq":cur_seq,"duplicate":dup}).to_string();
+                    let _ = s.write_all(format!("MSG {rep_s} {sid} {}\r\n{ack}\r\n", ack.len()).as_bytes());
+                    let _ = s.flush();
+                } else if let Some(rest) = line.strip_prefix("PUB ") {
+                    let p: Vec<&str> = rest.split_whitespace().collect();
+                    let (su, rep, len) = match p.as_slice() {
+                        [su, r, l] => (*su, Some(*r), l.parse::<usize>().unwrap()),
+                        _ => break,
+                    };
+                    let mut body = vec![0u8; len + 2];
+                    if s.read_exact(&mut body).is_err() { break; }
+                    if su.starts_with("$JS.API.STREAM.INFO.") {
+                        if let Some(rep_s) = rep {
+                            if let Some(&sid) = subs.iter().find_map(|(k, v)| (v == rep_s).then_some(k)) {
+                                let resp = json!({"config":{"name":"S","subjects":["s.>"]},"state":{"messages":0,"first_seq":1,"last_seq":0}}).to_string();
+                                let _ = s.write_all(format!("MSG {rep_s} {sid} {}\r\n{resp}\r\n", resp.len()).as_bytes());
+                                let _ = s.flush();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // 1) NatsJetStreamSink::commit_epoch reconnects mid-chunk with FRESH inbox1 != inbox0
+    let sink_cfg = NatsSinkConfig {
+        servers: vec![addr.clone()],
+        stream: Some("S".into()),
+        subject: "s.out".into(),
+        auth_mode: NatsAuthMode::None,
+        user: None,
+        password: None,
+        token: None,
+        format: StreamFormatConfig::Jsonl { columns: vec![ColumnSpec::new("id", "i64", false)] },
+        key_columns: vec!["id".into()],
+        drop_column_policy: Default::default(),
+        require_exact_once: false,
+        connect_timeout_ms: 2_000,
+        io_timeout_ms: 2_000,
+        tls: None,
+    };
+    let tid = TableId::new("nats", "s.out");
+    let mut sink = NatsJetStreamSink::from_config(&sink_cfg, &tid, &["id".into()], 1).unwrap();
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let rb3 = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
+    sink.begin_epoch("p06", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&rb3)).unwrap();
+    let tok = sink.prepare_epoch("p06", 1).unwrap();
+    let receipt = sink.commit_epoch(&tok).expect("commit_epoch must reconnect & re-frame with fresh inbox");
+    // Conn 0 committed 2/3 before drop; Conn 1 saw [dup, dup, fresh] -> 1 new physical row, zero tail loss!
+    assert_eq!(receipt.physical_rows_written, 1);
+    assert!(!receipt.skipped_duplicate);
+    drop(sink);
+
+    // 2) JetStreamClient::publish_batch also allocates fresh inbox on dead-socket retry
+    let opts = NatsConnectOptions {
+        servers: vec![addr.clone()],
+        auth_mode: NatsAuthMode::None,
+        user: None,
+        password: None,
+        token: None,
+        connect_timeout: Duration::from_secs(2),
+        io_timeout: Duration::from_secs(2),
+        tls: None,
+        client_name: "r3-p06".into(),
+    };
+    let mut js = JetStreamClient::connect(&opts).unwrap();
+    let rep = js
+        .publish_batch("s.out", &[("pb:0", b"{\"id\":10}"), ("pb:1", b"{\"id\":11}"), ("pb:2", b"{\"id\":12}")])
+        .unwrap();
+    assert_eq!(rep.total_acked, 3);
+    assert_eq!(rep.duplicate_count, 2);
+    assert_eq!(rep.dup_flags, vec![true, true, false]);
+    drop(js);
+
+    srv.join().unwrap();
+    let seen_inboxes = inboxes.lock().unwrap().clone();
+    assert_eq!(seen_inboxes.len(), 4, "2 attempts for sink + 2 attempts for publish_batch");
+    assert_ne!(seen_inboxes[0], seen_inboxes[1], "sink retry MUST allocate fresh reply_inbox != inbox0");
+    assert_ne!(seen_inboxes[2], seen_inboxes[3], "publish_batch retry MUST allocate fresh reply_inbox");
+    let ids = stored_ids.lock().unwrap().clone();
+    assert_eq!(ids, vec!["p06:1:0", "p06:1:1", "p06:1:2", "pb:0", "pb:1", "pb:2"]);
+
+    // 3) R3C-P1-11: NatsJetStreamSource::table_spec exposes deltaring.incremental_lineage = "stream"
+    let srv_src = start_r2_nats_server(R2NatsState { stream_last_seq: 1, ..Default::default() });
+    let mut src_cfg = nats_src_cfg(&srv_src.addr);
+    src_cfg.pk_columns.clear();
+    let mut src = NatsJetStreamSource::from_config(&src_cfg, 1).unwrap();
+    let spec = src.table_spec(&TableId::new("nats", "S")).unwrap();
+    assert_eq!(
+        spec.properties.get("deltaring.incremental_lineage").map(String::as_str),
+        Some("stream"),
+        "NatsJetStreamSource::table_spec must advertise deltaring.incremental_lineage=stream"
+    );
+}
+
+// ===========================================================================
+// R3C-P1-5: Protobuf map<K, V> Lossless Decoding (Populated & Empty, Utf8/Bin)
+// ===========================================================================
+
+#[test]
+fn r3c_p1_5_protobuf_map_populated_and_empty_utf8view_and_binaryview_zero_dlq() {
+    let write_varint = |out: &mut Vec<u8>, mut v: u64| {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    };
+    let encode_map_entry = |k: &str, v: i64| -> Vec<u8> {
+        let mut e = Vec::new();
+        e.push((1u8 << 3) | 2);
+        write_varint(&mut e, k.len() as u64);
+        e.extend_from_slice(k.as_bytes());
+        e.push(2u8 << 3);
+        write_varint(&mut e, v as u64);
+        e
+    };
+
+    // Build BOTH proto_text AND protoc-style binary FileDescriptorSet with options.map_entry = true
+    let proto_src = r#"
+        syntax = "proto3";
+        package acme;
+        message Order {
+            int64 id = 1;
+            map<string, int64> attrs = 2;
+        }
+    "#;
+    let (text_codec, _, _) = compile_proto_text_to_codec(proto_src, Some("acme.Order")).unwrap();
+
+    let fds = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("order.proto".into()),
+            package: Some("acme".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto {
+                name: Some("Order".into()),
+                field: vec![
+                    FieldDescriptorProto {
+                        name: Some("id".into()),
+                        number: Some(1),
+                        label: Some(Label::Optional as i32),
+                        r#type: Some(PbType::Int64 as i32),
+                        ..Default::default()
+                    },
+                    FieldDescriptorProto {
+                        name: Some("attrs".into()),
+                        number: Some(2),
+                        label: Some(Label::Repeated as i32),
+                        r#type: Some(PbType::Message as i32),
+                        type_name: Some(".acme.Order.AttrsEntry".into()),
+                        ..Default::default()
+                    },
+                ],
+                nested_type: vec![DescriptorProto {
+                    name: Some("AttrsEntry".into()),
+                    field: vec![
+                        FieldDescriptorProto {
+                            name: Some("key".into()),
+                            number: Some(1),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(PbType::String as i32),
+                            ..Default::default()
+                        },
+                        FieldDescriptorProto {
+                            name: Some("value".into()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(PbType::Int64 as i32),
+                            ..Default::default()
+                        },
+                    ],
+                    options: Some(MessageOptions { map_entry: Some(true), ..Default::default() }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let bin_codec = ProtobufCodec::from_descriptor_set_bytes(&fds.encode_to_vec(), "acme.Order").unwrap();
+
+    let e1 = encode_map_entry("a", 10);
+    let e2 = encode_map_entry("b", 20);
+    let mut msg_populated = Vec::new();
+    msg_populated.push(1u8 << 3);
+    write_varint(&mut msg_populated, 42);
+    for entry in [&e1, &e2] {
+        msg_populated.push((2u8 << 3) | 2);
+        write_varint(&mut msg_populated, entry.len() as u64);
+        msg_populated.extend_from_slice(entry);
+    }
+    let mut msg_empty_map = Vec::new();
+    msg_empty_map.push(1u8 << 3);
+    write_varint(&mut msg_empty_map, 43);
+
+    let mut expected_bin_framed = Vec::new();
+    for entry in [&e1, &e2] {
+        write_varint(&mut expected_bin_framed, entry.len() as u64);
+        expected_bin_framed.extend_from_slice(entry);
+    }
+
+    let utf8_nonnull = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("attrs", DataType::Utf8View, false),
+    ]));
+    let bin_nonnull = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("attrs", DataType::BinaryView, false),
+    ]));
+    let bad_target = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("attrs", DataType::Int64, false),
+    ]));
+
+    for (label, codec) in [("proto_text", &text_codec), ("protoc_fds", &bin_codec)] {
+        assert!(codec.is_map_field("attrs"), "{label}: attrs must be detected as map_entry");
+        assert!(!codec.is_map_field("id"), "{label}: id is not a map");
+        assert_eq!(codec.default_schema().field(1).data_type(), &DataType::BinaryView, "{label}: map default type");
+
+        let recs = [(msg_populated.as_slice(), 1), (msg_empty_map.as_slice(), 2)];
+        // 0) Default schema (BinaryView): 0% DLQ, lossless 2-entry framing + empty bytes
+        let dec_def = codec.decode_batch(&recs, &codec.default_schema(), 1, 1, 0).unwrap();
+        assert_eq!(dec_def.batch.dlq_count(), 0, "{label}: default_schema map decode must have 0 DLQ");
+        let attrs_d = dec_def.batch.payload.column(1).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        assert_eq!(attrs_d.value(0), expected_bin_framed.as_slice(), "{label}: default_schema length-delimited map entries");
+        assert_eq!(attrs_d.value(1), &[] as &[u8], "{label}: default_schema empty map");
+        // 1) Non-nullable Utf8View target: 0% DLQ, lossless 2-entry JSON array + "[]" for empty map
+        let dec_str = codec.decode_batch(&recs, &utf8_nonnull, 1, 1, 1).unwrap();
+        assert_eq!(dec_str.batch.dlq_count(), 0, "{label}: Utf8View map decode must have 0 DLQ");
+        let attrs_s = dec_str.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let parsed_arr: Vec<String> = serde_json::from_str(attrs_s.value(0)).unwrap();
+        assert_eq!(parsed_arr.len(), 2, "{label}: both map entries must survive without overwrite");
+        assert_ne!(parsed_arr[0], parsed_arr[1]);
+        assert_eq!(attrs_s.value(1), "[]", "{label}: empty map on non-nullable Utf8View must decode as []");
+
+        // 2) Non-nullable BinaryView target: 0% DLQ, length-delimited entry framing + empty bytes
+        let dec_bin = codec.decode_batch(&recs, &bin_nonnull, 1, 1, 2).unwrap();
+        assert_eq!(dec_bin.batch.dlq_count(), 0, "{label}: BinaryView map decode must have 0 DLQ");
+        let attrs_b = dec_bin.batch.payload.column(1).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        assert_eq!(attrs_b.value(0), expected_bin_framed.as_slice(), "{label}: length-delimited map entries");
+        assert_eq!(attrs_b.value(1), &[] as &[u8], "{label}: empty map on non-nullable BinaryView");
+
+        // 3) Incompatible Int64 target still routes both rows to DLQ fail-closed
+        let dec_bad = codec.decode_batch(&recs, &bad_target, 1, 1, 3).unwrap();
+        assert_eq!(dec_bad.batch.dlq_count(), 2, "{label}: incompatible target must isolate to DLQ");
+    }
+}
+
+// ===========================================================================
+// R3C-P1-6: SR Bijective Sanitized Column Round-Trip (Avro & Protobuf)
+// ===========================================================================
+
+#[test]
+fn r3c_p1_6_sr_bijective_sanitized_columns_roundtrip_avro_and_protobuf() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sr_url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let sr_srv = thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let mut by_subject: HashMap<String, (u32, String, String)> = HashMap::new();
+        let mut by_id: HashMap<u32, (String, String)> = HashMap::new();
+        let mut next_id = 1u32;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok((mut s, _)) = listener.accept() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut tmp = [0u8; 4096];
+            let mut hdr_end = None;
+            let mut content_len = 0usize;
+            loop {
+                let n = s.read(&mut tmp).unwrap_or(0);
+                if n == 0 { break; }
+                raw.extend_from_slice(&tmp[..n]);
+                if hdr_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        hdr_end = Some(pos + 4);
+                        let hdr_txt = String::from_utf8_lossy(&raw[..pos]);
+                        for l in hdr_txt.lines() {
+                            if let Some((k, v)) = l.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(he) = hdr_end {
+                    if raw.len() >= he + content_len { break; }
+                }
+            }
+            let Some(he) = hdr_end else { continue };
+            let req_line = String::from_utf8_lossy(&raw[..he]).lines().next().unwrap_or("").to_string();
+            let mut parts = req_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET");
+            let path = parts.next().unwrap_or("/");
+            let req_body = &raw[he..raw.len().min(he + content_len)];
+
+            let (code, body) = if method == "POST" && path.starts_with("/subjects/") && path.ends_with("/versions") {
+                let subj = path.trim_start_matches("/subjects/").trim_end_matches("/versions").to_string();
+                let v: serde_json::Value = serde_json::from_slice(req_body).unwrap();
+                let stype = v.get("schemaType").and_then(|x| x.as_str()).unwrap_or("AVRO").to_string();
+                let schema = v.get("schema").and_then(|x| x.as_str()).unwrap().to_string();
+                let id = next_id;
+                next_id += 1;
+                by_subject.insert(subj, (id, stype.clone(), schema.clone()));
+                by_id.insert(id, (stype, schema));
+                (200, json!({"id": id}).to_string())
+            } else if method == "GET" && path.starts_with("/subjects/") && path.ends_with("/versions/latest") {
+                let subj = path.trim_start_matches("/subjects/").trim_end_matches("/versions/latest");
+                if let Some((id, stype, schema)) = by_subject.get(subj) {
+                    (200, json!({"id": id, "version": 1, "subject": subj, "schemaType": stype, "schema": schema}).to_string())
+                } else {
+                    (404, r#"{"error_code":40401}"#.into())
+                }
+            } else if method == "GET" && path.starts_with("/schemas/ids/") {
+                let id: u32 = path.trim_start_matches("/schemas/ids/").parse().unwrap_or(0);
+                if let Some((stype, schema)) = by_id.get(&id) {
+                    (200, json!({"schemaType": stype, "schema": schema}).to_string())
+                } else {
+                    (404, r#"{"error_code":40403}"#.into())
+                }
+            } else {
+                (404, "{}".into())
+            };
+            let resp = format!(
+                "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let arrow_schema = Arc::new(Schema::new(vec![
+        Field::new("order-id", DataType::Int64, false),
+        Field::new("2fa", DataType::Utf8View, false),
+        Field::new("a-b", DataType::Int32, false),
+        Field::new("a_b", DataType::Int32, false),
+    ]));
+    let rb = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![
+            Arc::new(Int64Array::from(vec![101, 102])),
+            Arc::new(StringViewArray::from(vec!["999888", "777666"])),
+            Arc::new(Int32Array::from(vec![11, 33])),
+            Arc::new(Int32Array::from(vec![22, 44])),
+        ],
+    )
+    .unwrap();
+    let cb = ChangelogBatch::from_deltaring(
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 2), rb, None, None).unwrap(),
+    );
+
+    let sr_cfg = SchemaRegistryConfig {
+        urls: vec![sr_url.clone()],
+        auth_mode: SchemaRegistryAuthMode::None,
+        user: None,
+        password: None,
+        token: None,
+        subject_strategy: SchemaRegistrySubjectStrategy::TopicName,
+        auto_register: true,
+        record_name: None,
+        connect_timeout_ms: 2_000,
+        io_timeout_ms: 2_000,
+        tls: None,
+    };
+
+    for (label, sr_ty, subj) in [
+        ("avro", SchemaRegistryType::Avro, "orders-avro-value"),
+        ("protobuf", SchemaRegistryType::Protobuf, "orders-proto-value"),
+    ] {
+        let (codec, _) =
+            SchemaRegistryCodec::from_config(&sr_cfg, sr_ty, subj, Some(Arc::clone(&arrow_schema))).unwrap();
+        let encoded = codec.encode_batch(&cb, &["order-id".into()]).unwrap();
+        assert_eq!(encoded.len(), 2, "{label}: must encode 2 rows");
+        let slices: Vec<(&[u8], i64)> = encoded
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.value.as_deref().unwrap(), i as i64))
+            .collect();
+        let decoded = codec.decode_batch(&slices, &arrow_schema, 1, 1, 2).unwrap();
+        assert_eq!(decoded.batch.dlq_count(), 0, "{label}: bijective decode must have 0 DLQ");
+        let out = &decoded.batch.payload;
+        let oid = out.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let tfa = out.column(1).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let ab_dash = out.column(2).as_any().downcast_ref::<Int32Array>().unwrap();
+        let ab_under = out.column(3).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!((oid.value(0), oid.value(1)), (101, 102), "{label}: order-id");
+        assert_eq!((tfa.value(0), tfa.value(1)), ("999888", "777666"), "{label}: 2fa");
+        assert_eq!((ab_dash.value(0), ab_dash.value(1)), (11, 33), "{label}: a-b must not collide with a_b");
+        assert_eq!((ab_under.value(0), ab_under.value(1)), (22, 44), "{label}: a_b must not collide with a-b");
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(sr_url.trim_start_matches("http://"));
+    let _ = sr_srv.join();
+}
+
+// ===========================================================================
+// R3C-P1-7: NATS CDC seen_in_flight_cseqs Cleanup & Committed Redelivery Bridge
+// ===========================================================================
+
+#[test]
+fn r3c_p1_7_nats_cdc_redelivery_cleans_in_flight_cseqs_and_bridges_committed_cseqs() {
+    // (a) In-flight redelivery: seq=10 at cseq=1 & cseq=2, seq=11 at cseq=3 ->
+    //     ack(10) cleans BOTH cseq 1 & 2 and advances cwm=2; ack(11) advances cwm=3 with 0 leaked entries!
+    let mut st_a = R2NatsState { stream_last_seq: 11, ..Default::default() };
+    st_a.pulls.push_back(vec![(10, 1, br#"{"id":10}"#.to_vec())]);
+    st_a.pulls.push_back(vec![
+        (10, 2, br#"{"id":10}"#.to_vec()), // redelivery of in-flight seq=10 at new cseq=2
+        (11, 3, br#"{"id":11}"#.to_vec()),
+    ]);
+    let srv_a = start_r2_nats_server(st_a);
+    let cfg_a = nats_src_cfg(&srv_a.addr);
+    let mut cdc_a = NatsJetStreamSource::open_cdc_stream(&cfg_a, 1, &[], None, Duration::from_millis(50)).unwrap();
+
+    let cur10 = drain_commit(&mut cdc_a);
+    let cur11 = drain_commit(&mut cdc_a);
+    assert_eq!(cdc_a.seen_in_flight_cseqs_len(), 3, "cseqs 1, 2, 3 all tracked in-flight");
+
+    cdc_a.ack_cursor(&cur10).unwrap();
+    assert_eq!(cdc_a.seen_in_flight_cseqs_len(), 1, "BOTH cseq=1 and redelivered cseq=2 must be purged on ack(10)");
+    assert_eq!(cdc_a.acked_consumer_seq(), 2, "migrated cseq=1,2 advance committed_consumer_seq to 2");
+
+    cdc_a.ack_cursor(&cur11).unwrap();
+    assert_eq!(cdc_a.seen_in_flight_cseqs_len(), 0, "zero leaked seen_in_flight_cseqs entries");
+    assert_eq!(cdc_a.seen_committed_cseqs_len(), 0);
+    assert_eq!(cdc_a.acked_consumer_seq(), 3);
+    assert_eq!(cdc_a.acked_seq(), 11);
+
+    // (b) Already-committed redelivery (s=10 <= wm=10) at cseq=13 while cseq=11 is still gapped:
+    //     ack(12) MUST NOT evict (13 -> 10), so once cseq=11 commits, cwm bridges 11->12->13->14!
+    let mut st_b = R2NatsState {
+        stream_last_seq: 14,
+        delivered_sseq: 10,
+        delivered_cseq: 10,
+        ack_floor_sseq: 10,
+        ack_floor_cseq: 10,
+        ..Default::default()
+    };
+    st_b.acked_pairs.insert(10, 10);
+    st_b.pending_cseqs.insert(11);
+    st_b.pulls.push_back(vec![(12, 12, br#"{"id":12}"#.to_vec())]);
+    st_b.pulls.push_back(vec![
+        (10, 13, br#"{"id":10}"#.to_vec()), // already-committed redelivery (s <= wm) at cseq=13!
+        (13, 14, br#"{"id":13}"#.to_vec()),
+    ]);
+    st_b.pulls.push_back(vec![(11, 11, br#"{"id":11}"#.to_vec())]);
+    st_b.pulls.push_back(vec![(10, 15, br#"{"id":10}"#.to_vec())]); // standalone redelivery after gap heals
+    let srv_b = start_r2_nats_server(st_b);
+    let cfg_b = nats_src_cfg(&srv_b.addr);
+    let resume10 = NatsJetStreamCursor::new("S", 10).to_opaque().unwrap();
+    let mut cdc_b =
+        NatsJetStreamSource::open_cdc_stream(&cfg_b, 1, &[], Some(&resume10), Duration::from_millis(50)).unwrap();
+
+    let cur12 = drain_commit(&mut cdc_b);
+    let cur13 = drain_commit(&mut cdc_b);
+    // Ack batch 1 (sseq=12, cseq=12) while cseq=11 is still missing -> (13 -> 10) MUST survive retain()!
+    cdc_b.ack_cursor(&cur12).unwrap();
+    assert_eq!(cdc_b.acked_consumer_seq(), 10);
+    assert_eq!(cdc_b.seen_committed_cseqs_len(), 2, "cseq=12 AND already-committed redelivery cseq=13 must both survive retain");
+    // Ack batch 2 (sseq=13, cseq=14)
+    cdc_b.ack_cursor(&cur13).unwrap();
+    assert_eq!(cdc_b.seen_committed_cseqs_len(), 3);
+    // Now cseq=11 arrives & commits -> bridges contiguously through 11 -> 12 -> 13 -> 14!
+    let cur11_gap = drain_commit(&mut cdc_b);
+    cdc_b.ack_cursor(&cur11_gap).unwrap();
+    assert_eq!(cdc_b.acked_consumer_seq(), 14, "cwm must bridge through already-committed redelivery cseq=13 to 14");
+    assert_eq!(cdc_b.acked_seq(), 13);
+    assert_eq!(cdc_b.seen_committed_cseqs_len(), 0);
+    assert_eq!(cdc_b.seen_in_flight_cseqs_len(), 0);
+
+    // Standalone already-committed redelivery at cseq=15 immediately advances cwm to 15 in next_event()
+    assert!(cdc_b.next_event().unwrap().is_none());
+    assert_eq!(cdc_b.acked_consumer_seq(), 15);
+    assert_eq!(cdc_b.seen_committed_cseqs_len(), 0);
 }

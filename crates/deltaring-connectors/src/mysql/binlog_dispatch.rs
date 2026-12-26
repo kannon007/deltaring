@@ -26,8 +26,10 @@ impl MysqlBinlogDecoder {
     pub(super) fn commit_gtid_value(&mut self, gtid: PendingGtid) {
         match gtid {
             PendingGtid::Mysql { sid, gno } => {
-                self.executed_mysql_gtids.add(sid, gno);
-                self.pending_cursor.gtid = Some(self.executed_mysql_gtids.to_text());
+                if self.mysql_gtid_baseline_known {
+                    self.executed_mysql_gtids.add(sid, gno);
+                    self.pending_cursor.gtid = Some(self.executed_mysql_gtids.to_text());
+                }
             }
             PendingGtid::MariaDb { domain_id, server_id, seq_no, .. } => {
                 self.executed_mariadb_gtids.update(domain_id, server_id, seq_no);

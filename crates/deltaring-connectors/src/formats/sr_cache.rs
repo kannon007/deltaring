@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use arrow_schema::Schema;
 use deltaring_connector::ConnectorError;
 
 use super::sr_schema::inv;
@@ -39,6 +40,44 @@ pub(super) fn unique_sanitized_ident(raw: &str, prefix: &str, used: &mut HashSet
         }
         n += 1;
     }
+}
+
+/// Resolves wire schema field names (Avro/Protobuf) to Arrow column indices, preserving bijective
+/// sanitized names (`unique_sanitized_ident`, e.g., `["a-b", "a_b"] -> ["a_b", "a_b_2"]`).
+pub(crate) fn resolve_wire_to_arrow_indices(
+    wire_names: &[&str],
+    arrow_schema: &Schema,
+) -> Vec<Option<usize>> {
+    if wire_names.iter().all(|w| arrow_schema.index_of(w).is_ok()) {
+        return wire_names.iter().map(|w| arrow_schema.index_of(w).ok()).collect();
+    }
+    let mut used = HashSet::with_capacity(arrow_schema.fields().len());
+    let mut sanitized_map = HashMap::with_capacity(arrow_schema.fields().len());
+    for (ci, f) in arrow_schema.fields().iter().enumerate() {
+        sanitized_map.insert(unique_sanitized_ident(f.name(), "f_", &mut used), ci);
+    }
+    if wire_names.iter().all(|w| sanitized_map.contains_key(*w)) {
+        return wire_names.iter().map(|w| sanitized_map.get(*w).copied()).collect();
+    }
+    let mut out = vec![None; wire_names.len()];
+    let mut claimed = vec![false; arrow_schema.fields().len()];
+    for (wi, w) in wire_names.iter().enumerate() {
+        if let Ok(ci) = arrow_schema.index_of(w) {
+            out[wi] = Some(ci);
+            claimed[ci] = true;
+        }
+    }
+    for (wi, w) in wire_names.iter().enumerate() {
+        if out[wi].is_none() {
+            if let Some(&ci) = sanitized_map.get(*w) {
+                if !claimed[ci] {
+                    out[wi] = Some(ci);
+                    claimed[ci] = true;
+                }
+            }
+        }
+    }
+    out
 }
 
 pub const CONFLUENT_MAGIC_BYTE: u8 = 0x00;

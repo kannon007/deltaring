@@ -13,12 +13,15 @@ use deltaring_connector::{
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 
-use crate::clickhouse::ddl::{inspect_clickhouse_table, table_info_to_spec, ClickHouseTableInfo};
+use crate::clickhouse::ddl::{
+    inspect_clickhouse_table, quote_ch_ident, table_info_to_spec, validate_ch_ident,
+    ClickHouseTableInfo,
+};
 use crate::clickhouse::fast_snapshot::{
     step_planned_numeric_split, ChCursorState, ChSplitPayload, PlannedRangeCache, PlannedSplitStep,
 };
 use crate::clickhouse::source_sql::{
-    arrow_pk_cell_sql_literal, format_pk_cmp, format_tsv_sql_literal,
+    arrow_pk_cell_sql_literal, format_pk_cmp, format_tsv_bytes_sql_literal,
 };
 use crate::clickhouse::{ClickHouseArrowStreamIter, ClickHouseHttpClient};
 use crate::error::LakehouseError;
@@ -59,6 +62,8 @@ impl ClickHouseSource {
     }
 
     fn load_info(&mut self, table: &TableId) -> Result<ClickHouseTableInfo, LakehouseError> {
+        validate_ch_ident(&table.namespace)?;
+        validate_ch_ident(&table.name)?;
         if let Some(ref info) = self.cached_info {
             if &info.table_id == table {
                 return Ok(info.clone());
@@ -71,21 +76,21 @@ impl ClickHouseSource {
         Ok(info)
     }
 
-    fn select_from_clause(&self, table: &TableId, engine: &str) -> String {
-        let base = format!("`{}`.`{}`", table.namespace.replace('`', "``"), table.name.replace('`', "``"));
+    fn select_from_clause(&self, table: &TableId, engine: &str) -> Result<String, LakehouseError> {
+        let base = format!("{}.{}", quote_ch_ident(&table.namespace)?, quote_ch_ident(&table.name)?);
         let auto_final = self.use_final
             || engine.contains("CollapsingMergeTree")
             || engine.contains("ReplacingMergeTree");
-        if auto_final { format!("{base} FINAL") } else { base }
+        Ok(if auto_final { format!("{base} FINAL") } else { base })
     }
 
-    fn base_where_pred(&self) -> Option<String> {
-        match (&self.is_deleted_filter_col, &self.sign_positive_filter_col) {
-            (Some(d), Some(s)) => Some(format!("`{}` = 0 AND `{}` > 0", d.replace('`', "``"), s.replace('`', "``"))),
-            (Some(d), None) => Some(format!("`{}` = 0", d.replace('`', "``"))),
-            (None, Some(s)) => Some(format!("`{}` > 0", s.replace('`', "``"))),
+    fn base_where_pred(&self) -> Result<Option<String>, LakehouseError> {
+        Ok(match (&self.is_deleted_filter_col, &self.sign_positive_filter_col) {
+            (Some(d), Some(s)) => Some(format!("{} = 0 AND {} > 0", quote_ch_ident(d)?, quote_ch_ident(s)?)),
+            (Some(d), None) => Some(format!("{} = 0", quote_ch_ident(d)?)),
+            (None, Some(s)) => Some(format!("{} > 0", quote_ch_ident(s)?)),
             (None, None) => None,
-        }
+        })
     }
 }
 
@@ -157,8 +162,8 @@ impl SplitEnumerator for ClickHouseSource {
             .collect::<Result<_, _>>()
             .map_err(|e| ConnectorError::InvalidInput(format!("ClickHouse PK column missing: {e}")))?;
 
-        let from = self.select_from_clause(&spec.id, &info.engine);
-        let base_where = self.base_where_pred();
+        let from = self.select_from_clause(&spec.id, &info.engine)?;
+        let base_where = self.base_where_pred()?;
         match step_planned_numeric_split(
             &mut self.client,
             &mut self.planned_ranges,
@@ -175,10 +180,14 @@ impl SplitEnumerator for ClickHouseSource {
             PlannedSplitStep::Fallback => {}
         }
 
-        let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
-        let pk_desc = pks.iter().map(|k| format!("`{}` DESC", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+        let pk_quoted: Vec<String> = pks
+            .iter()
+            .map(|k| quote_ch_ident(k.as_str()))
+            .collect::<Result<_, _>>()?;
+        let pk_sel = pk_quoted.join(", ");
+        let pk_desc = pk_quoted.iter().map(|q| format!("{q} DESC")).collect::<Vec<_>>().join(", ");
         let mut preds = Vec::new();
-        if let Some(bp) = self.base_where_pred() { preds.push(bp); }
+        if let Some(ref bp) = base_where { preds.push(bp.clone()); }
         let low_excl = prev_state.as_ref().map(|s| s.last_pk.clone());
         if let Some(ref low) = low_excl {
             preds.push(format_pk_cmp(&pks, low, ">")?);
@@ -190,7 +199,7 @@ impl SplitEnumerator for ClickHouseSource {
             "SELECT {pk_sel} FROM (SELECT {pk_sel} FROM {from} {where_sql} ORDER BY {pk_sel} LIMIT {limit}) \
              ORDER BY {pk_desc} LIMIT 1"
         );
-        let rows = self.client.query_tsv_nullable(&bound_sql)?;
+        let rows = self.client.query_tsv_nullable_bytes(&bound_sql)?;
         let Some(bound_row) = rows.first() else {
             return Ok(None);
         };
@@ -208,13 +217,13 @@ impl SplitEnumerator for ClickHouseSource {
                 let raw = cell.as_deref().ok_or_else(|| {
                     ConnectorError::Protocol("ClickHouse keyset boundary returned NULL (\\N) for PK column".into())
                 })?;
-                format_tsv_sql_literal(raw, dt)
+                format_tsv_bytes_sql_literal(raw, dt)
             })
             .collect::<Result<_, _>>()?;
 
         // Check if any row exists beyond `high_lits`
         let mut more_preds = Vec::new();
-        if let Some(bp) = self.base_where_pred() { more_preds.push(bp); }
+        if let Some(ref bp) = base_where { more_preds.push(bp.clone()); }
         more_preds.push(format_pk_cmp(&pks, &high_lits, ">")?);
         let more_rows = self.client.query_tsv(&format!(
             "SELECT 1 FROM {from} WHERE {} LIMIT 1",
@@ -247,17 +256,17 @@ impl SplitReader for ClickHouseSource {
         let p: ChSplitPayload = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let info = self.load_info(&spec.id)?;
-        let from = self.select_from_clause(&spec.id, &info.engine);
+        let from = self.select_from_clause(&spec.id, &info.engine)?;
         let cols_sql = spec
             .schema
             .fields()
             .iter()
-            .map(|f| format!("`{}`", f.name().replace('`', "``")))
-            .collect::<Vec<_>>()
+            .map(|f| quote_ch_ident(f.name()))
+            .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         let pks = if !spec.pk_columns.is_empty() { &spec.pk_columns } else { &info.pk_columns };
         let mut preds = Vec::new();
-        if let Some(bp) = self.base_where_pred() { preds.push(bp); }
+        if let Some(bp) = self.base_where_pred()? { preds.push(bp); }
         if !p.full_scan {
             if let Some(ref low) = p.low_excl { preds.push(format_pk_cmp(pks, low, ">")?); }
             if let Some(ref high) = p.high_incl { preds.push(format_pk_cmp(pks, high, "<=")?); }
@@ -267,11 +276,17 @@ impl SplitReader for ClickHouseSource {
         let order_sql = if full_scan_no_pk {
             String::new()
         } else {
-            let pk_sel = pks.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", ");
+            let pk_sel = pks
+                .iter()
+                .map(|k| quote_ch_ident(k.as_str()))
+                .collect::<Result<Vec<_>, _>>()?
+                .join(", ");
             format!(" ORDER BY {pk_sel}")
         };
         let base_sql = format!("SELECT {cols_sql} FROM {from}{where_sql}{order_sql}");
-        let inner = self.client.query_arrow_stream_iter_with_block_size(&base_sql, self.batch_size)?;
+        let inner = self
+            .client
+            .query_arrow_stream_iter_with_block_size_for_schema(&base_sql, self.batch_size, &spec.schema)?;
         Ok(Box::new(ChStreamingSplitIter {
             inner,
             pipeline_id: self.pipeline_id,
@@ -289,8 +304,14 @@ impl SplitReader for ClickHouseSource {
             return Ok(Some(Vec::new()));
         }
         let info = self.load_info(&spec.id)?;
-        let from = self.select_from_clause(&spec.id, &info.engine);
-        let cols_sql = spec.schema.fields().iter().map(|f| format!("`{}`", f.name().replace('`', "``"))).collect::<Vec<_>>().join(", ");
+        let from = self.select_from_clause(&spec.id, &info.engine)?;
+        let cols_sql = spec
+            .schema
+            .fields()
+            .iter()
+            .map(|f| quote_ch_ident(f.name()))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
         let mut tuples = Vec::with_capacity(pk_batch.num_rows());
         for r in 0..pk_batch.num_rows() {
             let vals: Vec<String> = (0..pk_batch.num_columns())
@@ -299,14 +320,19 @@ impl SplitReader for ClickHouseSource {
             tuples.push(if vals.len() == 1 { vals[0].clone() } else { format!("({})", vals.join(", ")) });
         }
         let lhs = if spec.pk_columns.len() == 1 {
-            format!("`{}`", spec.pk_columns[0].replace('`', "``"))
+            quote_ch_ident(&spec.pk_columns[0])?
         } else {
-            format!("({})", spec.pk_columns.iter().map(|k| format!("`{}`", k.replace('`', "``"))).collect::<Vec<_>>().join(", "))
+            let parts = spec
+                .pk_columns
+                .iter()
+                .map(|k| quote_ch_ident(k.as_str()))
+                .collect::<Result<Vec<_>, _>>()?;
+            format!("({})", parts.join(", "))
         };
         let mut preds = vec![format!("{lhs} IN ({})", tuples.join(", "))];
-        if let Some(bp) = self.base_where_pred() { preds.push(bp); }
+        if let Some(bp) = self.base_where_pred()? { preds.push(bp); }
         let sql = format!("SELECT {cols_sql} FROM {from} WHERE {}", preds.join(" AND "));
-        let batches = self.client.query_arrow_stream(&sql)?;
+        let batches = self.client.query_arrow_stream_for_schema(&sql, &spec.schema)?;
         let mut out = Vec::with_capacity(batches.len());
         for (i, rb) in batches.into_iter().enumerate() {
             let env = FrameEnvelope::new_data(self.pipeline_id, 1, 0, 1, 0, (i + 1) as u32, rb.num_rows() as u32);
@@ -421,15 +447,25 @@ mod tests {
         let tbls = src.list_tables(&NamespaceFilter::default()).unwrap();
         assert_eq!(tbls.len(), 1);
 
-        let spec = TableSpec::new(
-            TableId::new("a\\b", "ev"),
-            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
-            vec!["id".into()],
-        );
         let split = SplitDesc {
             split_id: 1,
             payload: serde_json::to_vec(&ChSplitPayload { low_excl: None, high_incl: Some(vec!["3".into()]), full_scan: false }).unwrap(),
         };
+        let bad_spec = TableSpec::new(
+            TableId::new("a\\b", "ev"),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec!["id".into()],
+        );
+        assert!(
+            matches!(src.read_split(&bad_spec, &split), Err(ConnectorError::InvalidInput(_))),
+            "backslash in ClickHouse database identifier must fail closed"
+        );
+
+        let spec = TableSpec::new(
+            TableId::new("app_db", "ev"),
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec!["id".into()],
+        );
         let batches: Vec<DeltaBatch> = src.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
         assert_eq!(batches.len(), 2);
         let rows: usize = batches.iter().map(|b| b.payload.num_rows()).sum();

@@ -29,10 +29,17 @@ pub struct ClickHouseTableInfo {
 }
 
 pub(crate) fn validate_ch_ident(ident: &str) -> Result<&str, LakehouseError> {
-    if ident.is_empty() || ident.contains(['`', '\0', '\r', '\n']) {
+    if ident.is_empty()
+        || ident.len() > 255
+        || ident.contains(['`', '\\', '\0', '\r', '\n'])
+    {
         return Err(LakehouseError::InvalidInput(format!("invalid ClickHouse identifier '{ident}'")));
     }
     Ok(ident)
+}
+
+pub(crate) fn quote_ch_ident(ident: &str) -> Result<String, LakehouseError> {
+    Ok(format!("`{}`", validate_ch_ident(ident)?))
 }
 
 fn clickhouse_tz_literal(tz: &str) -> Result<&str, LakehouseError> {
@@ -255,7 +262,7 @@ pub fn render_clickhouse_create_table_sql_with_caps(
     } else {
         let joined = order_cols
             .iter()
-            .map(|c| validate_ch_ident(c).map(|v| format!("`{v}`")))
+            .map(|c| quote_ch_ident(c.as_str()))
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         format!("({joined})")
@@ -436,6 +443,21 @@ mod tests {
             .unwrap();
             assert!(sql_rep.contains("ENGINE = ReplacingMergeTree(`_version`, `_is_deleted`)"), "got {sql_rep}");
             assert!(sql_rep.contains("SETTINGS non_replicated_deduplication_window = 1000"), "got {sql_rep}");
+        }
+    }
+
+    #[test]
+    fn validate_and_quote_ch_ident_rejects_backslash_backtick_control_and_overlong() {
+        assert_eq!(quote_ch_ident("orders_v2").unwrap(), "`orders_v2`");
+        let max_ok = "a".repeat(255);
+        assert_eq!(quote_ch_ident(&max_ok).unwrap(), format!("`{max_ok}`"));
+        let too_long = "a".repeat(256);
+        for bad in ["", "db\\", "a\\b", "t`x", "a\0b", "a\nb", "a\rb", too_long.as_str()] {
+            assert!(
+                matches!(validate_ch_ident(bad), Err(LakehouseError::InvalidInput(_))),
+                "expected InvalidInput for '{bad:?}'"
+            );
+            assert!(matches!(quote_ch_ident(bad), Err(LakehouseError::InvalidInput(_))));
         }
     }
 }

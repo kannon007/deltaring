@@ -14,6 +14,7 @@ use arrow_ipc::writer::StreamWriter;
 use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
 use ureq::Agent;
 
+use crate::clickhouse::ddl::quote_ch_ident;
 use crate::clickhouse::{
     cast_batch_for_clickhouse_arrow, ClickHouseArrowStreamIter, ClickHouseCapabilities,
 };
@@ -231,8 +232,12 @@ impl ClickHouseHttpClient {
         )))
     }
 
+    pub fn execute_bytes(&mut self, sql: &str) -> Result<Vec<u8>, LakehouseError> {
+        self.post_with_failover(&[], "text/plain; charset=utf-8", sql.as_bytes())
+    }
+
     pub fn execute(&mut self, sql: &str) -> Result<String, LakehouseError> {
-        let bytes = self.post_with_failover(&[], "text/plain; charset=utf-8", sql.as_bytes())?;
+        let bytes = self.execute_bytes(sql)?;
         Ok(String::from_utf8_lossy(&bytes).into_owned())
     }
 
@@ -262,6 +267,17 @@ impl ClickHouseHttpClient {
         Ok(rows)
     }
 
+    /// Queries ClickHouse in `TabSeparated` format returning raw unescaped bytes per cell
+    /// (`None` for SQL `NULL` `\N`), preserving arbitrary binary and NUL bytes without UTF-8 loss.
+    pub fn query_tsv_nullable_bytes(
+        &mut self,
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<Vec<u8>>>>, LakehouseError> {
+        let full = format!("{sql} FORMAT TabSeparated");
+        let raw = self.execute_bytes(&full)?;
+        Ok(crate::clickhouse::source_sql::parse_tsv_nullable_bytes(&raw))
+    }
+
     /// Coalesces multiple Arrow [`RecordBatch`]es into ONE multi-batch `FORMAT ArrowStream` IPC
     /// HTTP POST per schema group against the active endpoint (no write failover), returning total rows sent.
     pub fn insert_arrow_stream_batches(
@@ -271,6 +287,7 @@ impl ClickHouseHttpClient {
         batches: &[RecordBatch],
         dedup_token: Option<&str>,
     ) -> Result<u64, LakehouseError> {
+        let (qdb, qtbl) = (quote_ch_ident(database)?, quote_ch_ident(table)?);
         let mut wire_batches = Vec::with_capacity(batches.len());
         let mut total_rows = 0u64;
         for b in batches {
@@ -293,14 +310,10 @@ impl ClickHouseHttpClient {
             let cols_sql = schema
                 .fields()
                 .iter()
-                .map(|f| format!("`{}`", f.name().replace('`', "``")))
-                .collect::<Vec<_>>()
+                .map(|f| quote_ch_ident(f.name()))
+                .collect::<Result<Vec<_>, _>>()?
                 .join(", ");
-            let query = format!(
-                "INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream",
-                database.replace('`', "``"),
-                table.replace('`', "``")
-            );
+            let query = format!("INSERT INTO {qdb}.{qtbl} ({cols_sql}) FORMAT ArrowStream");
             let mut ipc_buf = Vec::new();
             {
                 let mut writer = StreamWriter::try_new(&mut ipc_buf, schema.as_ref())
@@ -356,6 +369,9 @@ fn unescape_tsv(raw: &str) -> String {
     while let Some(c) = chars.next() {
         if c == '\\' {
             match chars.next() {
+                Some('0') => out.push('\0'),
+                Some('b') => out.push('\x08'),
+                Some('f') => out.push('\x0c'),
                 Some('t') => out.push('\t'),
                 Some('n') => out.push('\n'),
                 Some('r') => out.push('\r'),

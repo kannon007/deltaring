@@ -261,6 +261,7 @@ pub enum SinkConfig {
     Starrocks {
         fe_http_addr: String,
         #[serde(default)] failover_fe_http_addrs: Vec<String>,
+        #[serde(default)] be_host_allowlist: Vec<String>,
         #[serde(default, deserialize_with = "de_opt_u16_or_str")] fe_mysql_port: Option<u16>,
         #[serde(default)] failover_fe_mysql_addrs: Vec<String>,
         user: String,
@@ -277,6 +278,7 @@ pub enum SinkConfig {
     Doris {
         fe_http_addr: String,
         #[serde(default)] failover_fe_http_addrs: Vec<String>,
+        #[serde(default)] be_host_allowlist: Vec<String>,
         #[serde(default, deserialize_with = "de_opt_u16_or_str")] fe_mysql_port: Option<u16>,
         #[serde(default)] failover_fe_mysql_addrs: Vec<String>,
         user: String,

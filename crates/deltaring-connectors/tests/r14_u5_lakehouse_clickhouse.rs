@@ -970,7 +970,14 @@ fn c_p0_4_factory_reconcile_filters_sign_gt_zero_for_collapsing_engines() {
         let min_max_q = recorded.iter().find(|q| q.contains("SELECT MIN(`id`)")).expect("min/max query");
         assert!(min_max_q.contains("FINAL") && min_max_q.contains("`sign` > 0"), "min/max query missing FINAL/`sign` > 0: {min_max_q}");
 
-        let scan_q = recorded.iter().find(|q| q.contains("ORDER BY `id` FORMAT ArrowStream")).expect("scan query");
+        let scan_q = recorded
+            .iter()
+            .find(|q| {
+                q.contains("ORDER BY `id`")
+                    && q.contains("SETTINGS max_block_size =")
+                    && q.contains("FORMAT ArrowStream")
+            })
+            .expect("scan query");
         assert!(scan_q.contains("FINAL") && scan_q.contains("`sign` > 0"), "scan query missing FINAL/`sign` > 0: {scan_q}");
 
         let pk_q = recorded.iter().find(|q| q.contains("`id` IN (1)")).expect("pk lookup query");

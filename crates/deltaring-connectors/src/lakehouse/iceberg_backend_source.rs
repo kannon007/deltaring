@@ -323,6 +323,7 @@ impl SourceMetadata for SyncIcebergV2Source {
         let active = self.metadata.schemas.iter().find(|s| s.schema_id == target_schema_id)
             .ok_or_else(|| ConnectorError::Protocol("missing active Iceberg schema".into()))?;
         let mut spec = TableSpec::new(self.table_id.clone(), iceberg_schema_to_arrow(active)?, self.pk_columns.clone());
+        spec.properties.insert("deltaring.incremental_lineage".into(), "snapshot".into());
         if let Some(sid) = target_snap_id {
             spec.properties.insert("iceberg.snapshot_id".into(), sid.to_string());
         }

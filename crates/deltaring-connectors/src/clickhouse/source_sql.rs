@@ -16,6 +16,7 @@ use arrow_schema::{DataType, TimeUnit};
 use deltaring_connector::ConnectorError;
 
 use crate::auth_crypto::hex_lower;
+use crate::clickhouse::ddl::quote_ch_ident;
 
 pub fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> Result<String, ConnectorError> {
     if pks.is_empty() || pks.len() != vals.len() {
@@ -26,12 +27,12 @@ pub fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> Result<String
         )));
     }
     if pks.len() == 1 {
-        Ok(format!("`{}` {op} {}", pks[0].replace('`', "``"), vals[0]))
+        Ok(format!("{} {op} {}", quote_ch_ident(&pks[0])?, vals[0]))
     } else {
         let lhs = pks
             .iter()
-            .map(|k| format!("`{}`", k.replace('`', "``")))
-            .collect::<Vec<_>>()
+            .map(|k| quote_ch_ident(k.as_str()))
+            .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         Ok(format!("({lhs}) {op} ({})", vals.join(", ")))
     }
@@ -45,6 +46,9 @@ fn escape_ch_string(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\'' => out.push_str("\\'"),
             '\0' => out.push_str("\\0"),
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
             '\n' => out.push_str("\\n"),
             c => out.push(c),
@@ -52,6 +56,84 @@ fn escape_ch_string(s: &str) -> String {
     }
     out.push('\'');
     out
+}
+
+/// Unescapes a single ClickHouse `TabSeparated` cell preserving arbitrary raw bytes (`0x80..=0xFF`, `\0`, etc.).
+pub(crate) fn unescape_tsv_bytes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        if raw[i] == b'\\' {
+            if i + 1 < raw.len() {
+                match raw[i + 1] {
+                    b'0' => out.push(0x00),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0C),
+                    b't' => out.push(b'\t'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b'\\' => out.push(b'\\'),
+                    b'\'' => out.push(b'\''),
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                    }
+                }
+                i += 2;
+            } else {
+                out.push(b'\\');
+                i += 1;
+            }
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Parses ClickHouse `TabSeparated` wire bytes preserving SQL `NULL` (`\N`) as `None`
+/// while distinguishing escaped literal `\\N` and raw binary bytes (`0x00`, `0x80..=0xFF`).
+pub(crate) fn parse_tsv_nullable_bytes(raw: &[u8]) -> Vec<Vec<Option<Vec<u8>>>> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    trimmed
+        .split(|&b| b == b'\n')
+        .map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            line.split(|&b| b == b'\t')
+                .map(|cell| {
+                    if cell == br"\N" {
+                        None
+                    } else {
+                        Some(unescape_tsv_bytes(cell))
+                    }
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Formats raw unescaped ClickHouse TSV cell bytes as a SQL literal, encoding binary types
+/// directly via `unhex(...)` without lossy UTF-8 replacement.
+pub fn format_tsv_bytes_sql_literal(raw: &[u8], dt: &DataType) -> Result<String, ConnectorError> {
+    if matches!(
+        dt,
+        DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+            | DataType::FixedSizeBinary(_)
+    ) {
+        return Ok(format!("unhex('{}')", hex_lower(raw)));
+    }
+    let text = std::str::from_utf8(raw).map_err(|_| {
+        ConnectorError::Protocol(format!(
+            "non-UTF8 ClickHouse TSV boundary for non-binary PK type {dt:?}"
+        ))
+    })?;
+    format_tsv_sql_literal(text, dt)
 }
 
 fn is_valid_decimal_text(s: &str) -> bool {
@@ -73,16 +155,11 @@ fn is_valid_decimal_text(s: &str) -> bool {
     saw_digit
 }
 
-/// Validates and renders a ClickHouse `TabSeparated` boundary cell as a SQL literal.
-/// Fails closed on SQL `NULL` (`\N`), non-finite floats (`nan`, `inf`, `-inf`), and
-/// malformed numeric/boolean boundary values so keyset pagination never emits broken SQL.
+/// Validates and renders a non-NULL unescaped ClickHouse `TabSeparated` boundary cell as a SQL literal.
+/// Raw wire SQL `NULL` (`\N`) must already be isolated as `Option::None` prior to unescaping so
+/// literal string PK values equal to `"\N"` are preserved while numeric/bool/decimal parsers still reject it.
 pub fn format_tsv_sql_literal(raw: &str, dt: &DataType) -> Result<String, ConnectorError> {
     let trimmed = raw.trim();
-    if trimmed == r"\N" {
-        return Err(ConnectorError::Protocol(
-            "ClickHouse TSV boundary returned NULL (\\N) for PK column".into(),
-        ));
-    }
     match dt {
         DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64 => {
             trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
@@ -178,6 +255,22 @@ fn format_timestamp_sql(val: i64, unit: TimeUnit) -> String {
     out
 }
 
+fn format_timestamp_tz_sql(val: i64, unit: TimeUnit, tz_opt: Option<&str>) -> String {
+    let lit = format_timestamp_sql(val, unit);
+    if !tz_opt.is_some_and(|t| !t.trim().is_empty()) {
+        return lit;
+    }
+    match unit {
+        TimeUnit::Second if (0..=i64::from(u32::MAX)).contains(&val) => {
+            format!("toDateTime({lit}, 'UTC')")
+        }
+        TimeUnit::Second => format!("toDateTime64({lit}, 0, 'UTC')"),
+        TimeUnit::Millisecond => format!("toDateTime64({lit}, 3, 'UTC')"),
+        TimeUnit::Microsecond => format!("toDateTime64({lit}, 6, 'UTC')"),
+        TimeUnit::Nanosecond => format!("toDateTime64({lit}, 9, 'UTC')"),
+    }
+}
+
 fn format_time_sql(total_units: i64, div: u64, width: usize) -> String {
     let sign = if total_units < 0 { "-" } else { "" };
     let abs = total_units.unsigned_abs();
@@ -243,10 +336,10 @@ pub fn arrow_pk_cell_sql_literal(col: &dyn Array, row: usize) -> Result<String, 
         }
         DataType::Date32 => format_date_sql(i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row))),
         DataType::Date64 => format_timestamp_sql(col.as_any().downcast_ref::<Date64Array>().unwrap().value(row), TimeUnit::Millisecond),
-        DataType::Timestamp(TimeUnit::Second, _) => format_timestamp_sql(col.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(row), TimeUnit::Second),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => format_timestamp_sql(col.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row), TimeUnit::Millisecond),
-        DataType::Timestamp(TimeUnit::Microsecond, _) => format_timestamp_sql(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row), TimeUnit::Microsecond),
-        DataType::Timestamp(TimeUnit::Nanosecond, _) => format_timestamp_sql(col.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row), TimeUnit::Nanosecond),
+        DataType::Timestamp(TimeUnit::Second, tz) => format_timestamp_tz_sql(col.as_any().downcast_ref::<TimestampSecondArray>().unwrap().value(row), TimeUnit::Second, tz.as_deref()),
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => format_timestamp_tz_sql(col.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap().value(row), TimeUnit::Millisecond, tz.as_deref()),
+        DataType::Timestamp(TimeUnit::Microsecond, tz) => format_timestamp_tz_sql(col.as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap().value(row), TimeUnit::Microsecond, tz.as_deref()),
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => format_timestamp_tz_sql(col.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row), TimeUnit::Nanosecond, tz.as_deref()),
         DataType::Time32(TimeUnit::Second) => format_time_sql(i64::from(col.as_any().downcast_ref::<Time32SecondArray>().unwrap().value(row)), 1, 0),
         DataType::Time32(TimeUnit::Millisecond) => format_time_sql(i64::from(col.as_any().downcast_ref::<Time32MillisecondArray>().unwrap().value(row)), 1_000, 3),
         DataType::Time64(TimeUnit::Microsecond) => format_time_sql(col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(row), 1_000_000, 6),

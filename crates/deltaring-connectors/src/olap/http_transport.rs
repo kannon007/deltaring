@@ -129,6 +129,15 @@ impl HttpStarRocksTransport {
         .with_cross_origin_redirect_auth(true)
         .with_forbid_link_local_redirects(true);
         if !cfg.be_host_allowlist.is_empty() {
+            let has_valid = cfg
+                .be_host_allowlist
+                .iter()
+                .any(|s| !crate::http_sync::normalize_allowlist_entry(s).is_empty());
+            if !has_valid {
+                return Err(LakehouseError::InvalidInput(
+                    "be_host_allowlist must contain at least one valid host entry".into(),
+                ));
+            }
             http = http.with_redirect_host_allowlist(cfg.be_host_allowlist.clone());
         }
         let auth = HttpAuth::Basic { user: cfg.user.clone(), password: cfg.password.clone() };

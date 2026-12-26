@@ -8,7 +8,6 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
@@ -16,6 +15,12 @@ use ureq::Agent;
 
 use crate::auth_crypto::base64_encode;
 use crate::error::LakehouseError;
+
+mod redirect_guard;
+pub(crate) use redirect_guard::{
+    normalize_allowlist_entry, resolve_redirect_url, same_http_origin, validate_followup_url,
+    validate_followup_url_policy,
+};
 
 pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
@@ -137,94 +142,6 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, LakehouseError> {
     Ok(ParsedHttpUrl { scheme, host, port, host_header, path_and_query: path_part })
 }
 
-#[inline]
-pub(crate) fn same_http_origin(a: &ParsedHttpUrl, b: &ParsedHttpUrl) -> bool {
-    a.scheme == b.scheme && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host)
-}
-
-pub(crate) fn resolve_redirect_url(base: &ParsedHttpUrl, loc: &str) -> Result<String, LakehouseError> {
-    let t = loc.trim();
-    if t.is_empty() || t.contains('\r') || t.contains('\n') || t.contains('\0') {
-        return Err(LakehouseError::Transport("invalid HTTP redirect Location header".into()));
-    }
-    if t.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
-        || t.as_bytes().get(..8).is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
-    {
-        Ok(t.to_string())
-    } else if t.starts_with("//") {
-        Ok(format!("{}:{t}", base.scheme.as_str()))
-    } else if t.contains("://") {
-        Err(LakehouseError::Transport("unsupported scheme in HTTP redirect Location".into()))
-    } else if t.starts_with('/') {
-        Ok(format!("{}://{}{t}", base.scheme.as_str(), base.host_header))
-    } else {
-        Ok(format!("{}://{}/{t}", base.scheme.as_str(), base.host_header))
-    }
-}
-
-pub(crate) fn is_link_local_redirect_host(host: &str) -> bool {
-    let bare = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    if matches!(bare.as_str(), "metadata.google.internal" | "metadata.goog" | "instance-data") { return true; }
-    let bad_v4 = |v4: Ipv4Addr| v4.is_link_local() || v4.is_unspecified();
-    if let Ok(ip) = bare.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => bad_v4(v4),
-            IpAddr::V6(v6) => {
-                let s = v6.segments();
-                (s[0] & 0xffc0) == 0xfe80 || v6.is_unspecified()
-                    || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
-                    || v6.to_ipv4_mapped().is_some_and(bad_v4)
-                    || (s[..6] == [0; 6] && v6.to_ipv4().is_some_and(bad_v4))
-            }
-        };
-    }
-    bare.strip_prefix("0x").and_then(|h| u32::from_str_radix(h, 16).ok())
-        .or_else(|| bare.parse::<u32>().ok()).is_some_and(|n| bad_v4(Ipv4Addr::from(n)))
-}
-
-fn normalize_allowlist_entry(raw: &str) -> String {
-    let t = raw.trim();
-    let no_sch = t.split_once("://").map_or(t, |(_, rest)| rest);
-    let authority = no_sch.split(['/', '?', '#']).next().unwrap_or("");
-    authority.rsplit_once('@').map_or(authority, |(_, h)| h).trim().to_ascii_lowercase()
-}
-
-fn host_in_allowlist(next: &ParsedHttpUrl, allowlist: &[String]) -> bool {
-    let host_l = next.host.to_ascii_lowercase();
-    let bare = host_l.trim_start_matches('[').trim_end_matches(']');
-    let (host_port, hdr_l) = (format!("{host_l}:{}", next.port), next.host_header.to_ascii_lowercase());
-    allowlist.iter().any(|e| e == bare || e == &host_l || e == &host_port || e == &hdr_l)
-}
-
-pub(crate) fn validate_followup_url_policy(
-    origin: &ParsedHttpUrl, prev: &ParsedHttpUrl, next_raw: &str,
-    allow_cross_origin: bool, allowlist: Option<&[String]>, forbid_link_local: bool, ctx: &str,
-) -> Result<ParsedHttpUrl, LakehouseError> {
-    let next = validate_followup_url(origin, prev, next_raw, allow_cross_origin, ctx)?;
-    if forbid_link_local && is_link_local_redirect_host(&next.host) {
-        return Err(LakehouseError::InvalidInput(format!("{ctx}: refusing redirect to link-local/metadata host '{}'", next.host_header)));
-    }
-    if let Some(allowed) = allowlist {
-        if !same_http_origin(origin, &next) && !host_in_allowlist(&next, allowed) {
-            return Err(LakehouseError::InvalidInput(format!("{ctx}: refusing redirect to non-allowlisted host '{}'", next.host_header)));
-        }
-    }
-    Ok(next)
-}
-
-pub(crate) fn validate_followup_url(
-    origin: &ParsedHttpUrl, prev: &ParsedHttpUrl, next_raw: &str, allow_cross_origin: bool, ctx: &str,
-) -> Result<ParsedHttpUrl, LakehouseError> {
-    let next = parse_http_url(next_raw)?;
-    if (origin.scheme == HttpScheme::Https || prev.scheme == HttpScheme::Https) && next.scheme == HttpScheme::Http {
-        return Err(LakehouseError::Transport(format!("{ctx}: refusing HTTPS -> HTTP downgrade redirect")));
-    }
-    if !allow_cross_origin && !same_http_origin(origin, &next) {
-        return Err(LakehouseError::Transport(format!("{ctx}: refusing cross-origin redirect to {}://{}", next.scheme.as_str(), next.host_header)));
-    }
-    Ok(next)
-}
-
 /// Percent-encodes a single RFC 3986 query value or URI component.
 pub fn uri_encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -277,9 +194,16 @@ impl SyncHttpClient {
     }
 
     /// Restricts cross-origin redirect targets to an explicit allowlist of hostnames or `host:port` entries.
+    /// Fails closed (blocks all cross-origin redirects) when a non-empty allowlist normalizes to empty.
     pub fn with_redirect_host_allowlist(mut self, allowlist: Vec<String>) -> Self {
-        let norm: Vec<String> = allowlist.into_iter().map(|s| normalize_allowlist_entry(&s)).filter(|s| !s.is_empty()).collect();
-        self.redirect_host_allowlist = (!norm.is_empty()).then_some(norm);
+        if !allowlist.is_empty() {
+            let norm: Vec<String> = allowlist
+                .into_iter()
+                .map(|s| normalize_allowlist_entry(&s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            self.redirect_host_allowlist = Some(norm);
+        }
         self
     }
 
@@ -518,5 +442,42 @@ mod tests {
             resolve_redirect_url(&origin, "HTTP://api.example.com/v2").unwrap(),
             "HTTP://api.example.com/v2"
         );
+    }
+
+    #[test]
+    fn redirect_guard_blocks_obfuscated_ssrf_and_normalizes_trailing_dots_and_zones() {
+        for bad in [
+            "metadata.google.internal.",
+            "METADATA.GOOG.",
+            "instance-data.",
+            "[fe80::1%25eth0]",
+            "[fe80::1%eth0]",
+            "[::ffff:169.254.169.254%25eth0]",
+            "[fd00:ec2::254%25eth0]",
+            "0251.0376.0251.0376",
+            "169.254.43518",
+            "0xa9.0xfe.0xa9.0xfe",
+            "025177524776",
+            "2852039166",
+            "0.0",
+            "0.1.2.3",
+            "0",
+        ] {
+            assert!(
+                redirect_guard::is_link_local_redirect_host(bad),
+                "expected SSRF block for '{bad}'"
+            );
+        }
+        assert!(!redirect_guard::is_link_local_redirect_host("127.0.0.1"));
+        assert!(!redirect_guard::is_link_local_redirect_host("be.internal."));
+
+        let norm = normalize_allowlist_entry("http://BE.INTERNAL.:8040/api");
+        assert_eq!(norm, "be.internal:8040");
+        assert_eq!(normalize_allowlist_entry("   "), "");
+        assert_eq!(normalize_allowlist_entry("..."), "");
+        let parsed = parse_http_url("http://be.internal.:8040/load").unwrap();
+        assert!(redirect_guard::host_in_allowlist(&parsed, &[normalize_allowlist_entry("be.internal.")]));
+        assert!(redirect_guard::host_in_allowlist(&parsed, &[norm]));
+        assert!(!redirect_guard::host_in_allowlist(&parsed, &[]));
     }
 }

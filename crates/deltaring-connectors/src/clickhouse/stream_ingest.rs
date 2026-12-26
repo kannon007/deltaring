@@ -17,6 +17,7 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Schema, TimeUnit};
 use arrow_select::concat::concat_batches;
 
+use crate::clickhouse::ddl::quote_ch_ident;
 use crate::clickhouse::{cast_batch_for_clickhouse_arrow, ClickHouseHttpClient};
 use crate::error::LakehouseError;
 
@@ -301,7 +302,8 @@ impl ClickHouseStreamIngester {
 
         while let Some((wire_schema, encoded_rows)) = self.encode_next_canonical_chunk(&mut wire_q)? {
             if encoded_rows > 0 {
-                let query = build_insert_arrow_stream_sql(database, table, wire_schema.as_ref());
+                let query = build_insert_arrow_stream_sql(database, table, wire_schema.as_ref())
+                    .inspect_err(|_| self.reset_buf())?;
                 let tok_owned = dedup_token.map(|t| {
                     if chunk_idx == 0 { t.to_string() } else { format!("{t}_s{chunk_idx}") }
                 });
@@ -372,18 +374,19 @@ pub(super) fn same_wire_schema(a: &Schema, b: &Schema) -> bool {
         })
 }
 
-pub(super) fn build_insert_arrow_stream_sql(database: &str, table: &str, schema: &Schema) -> String {
+pub(super) fn build_insert_arrow_stream_sql(
+    database: &str,
+    table: &str,
+    schema: &Schema,
+) -> Result<String, LakehouseError> {
+    let (qdb, qtbl) = (quote_ch_ident(database)?, quote_ch_ident(table)?);
     let cols_sql = schema
         .fields()
         .iter()
-        .map(|f| format!("`{}`", f.name().replace('`', "``")))
-        .collect::<Vec<_>>()
+        .map(|f| quote_ch_ident(f.name()))
+        .collect::<Result<Vec<_>, _>>()?
         .join(", ");
-    format!(
-        "INSERT INTO `{}`.`{}` ({cols_sql}) FORMAT ArrowStream",
-        database.replace('`', "``"),
-        table.replace('`', "``")
-    )
+    Ok(format!("INSERT INTO {qdb}.{qtbl} ({cols_sql}) FORMAT ArrowStream"))
 }
 
 #[cfg(test)]

@@ -69,12 +69,13 @@ impl FilesIncrementalCursor {
 
     pub(crate) fn from_opaque(cur: &OpaqueCursor) -> Result<Self, ConnectorError> {
         let raw = cur.raw_bytes();
-        if raw.starts_with(b"{") {
-            if let Ok(parsed) = serde_json::from_slice::<Self>(raw) {
-                if matches!(parsed.v, 2 | 3) {
-                    return Ok(parsed);
-                }
+        if raw.trim_ascii_start().starts_with(b"{") {
+            let parsed: Self = serde_json::from_slice(raw)
+                .map_err(|e| ConnectorError::Protocol(format!("corrupt JSON files cursor: {e}")))?;
+            if !matches!(parsed.v, 2 | 3) {
+                return Err(ConnectorError::Protocol(format!("unsupported files cursor version {}", parsed.v)));
             }
+            return Ok(parsed);
         }
         let legacy = String::from_utf8(raw.to_vec())
             .map_err(|_| ConnectorError::Protocol("non-UTF8 files incremental cursor".into()))?;

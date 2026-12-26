@@ -45,11 +45,21 @@ pub struct ObjectStoreFilesSourceConfig {
 #[derive(Serialize, Deserialize)]
 struct FilesSplitPayload { keys: Vec<String> }
 
+#[derive(Serialize, Deserialize)]
+struct FilesSplitCursor {
+    v: u8,
+    last_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incremental: Option<FilesIncrementalCursor>,
+}
+
 /// Pure-sync incremental Parquet / JSONL / CSV object-store source.
 pub struct ObjectStoreFilesSource {
     backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig, infer_hive_partitions: bool,
-    incremental_cursor: Option<FilesIncrementalCursor>, discovered_objects: Option<Vec<ObjectMetaInfo>>,
-    fallback_schema_key: Option<String>, cached_schema: Option<SchemaRef>, prefetched_first: Option<(String, Vec<u8>)>,
+    incremental_mode: bool, incremental_cursor: Option<FilesIncrementalCursor>,
+    discovered_objects: Option<Vec<ObjectMetaInfo>>, scan_hint: usize,
+    last_emitted_split_cursor: Option<Vec<u8>>, fallback_schema_key: Option<String>,
+    cached_schema: Option<SchemaRef>, prefetched_first: Option<(String, Vec<u8>)>,
 }
 
 impl ObjectStoreFilesSource {
@@ -74,8 +84,10 @@ impl ObjectStoreFilesSource {
 
     pub fn new(backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig) -> Self {
         Self {
-            backend, cfg, infer_hive_partitions: false, incremental_cursor: None,
-            discovered_objects: None, fallback_schema_key: None, cached_schema: None, prefetched_first: None,
+            backend, cfg, infer_hive_partitions: false, incremental_mode: false,
+            incremental_cursor: None, discovered_objects: None, scan_hint: 0,
+            last_emitted_split_cursor: None, fallback_schema_key: None,
+            cached_schema: None, prefetched_first: None,
         }
     }
 
@@ -97,7 +109,14 @@ impl ObjectStoreFilesSource {
                     None => m.key.to_ascii_lowercase().ends_with(ext),
                 })
                 .collect();
-            matched.sort_by(|a, b| a.key.cmp(&b.key));
+            if self.incremental_mode {
+                matched.sort_by(|a, b| {
+                    a.last_modified_ms.unwrap_or(i64::MIN).cmp(&b.last_modified_ms.unwrap_or(i64::MIN))
+                        .then_with(|| a.key.cmp(&b.key))
+                });
+            } else {
+                matched.sort_by(|a, b| a.key.cmp(&b.key));
+            }
             self.fallback_schema_key = matched.first().map(|m| m.key.clone());
             let new_objs: Vec<ObjectMetaInfo> = matched
                 .into_iter()
@@ -265,42 +284,72 @@ impl SourceMetadata for ObjectStoreFilesSource {
     fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { Ok(vec![self.cfg.table_id.clone()]) }
     fn table_spec(&mut self, table: &TableId) -> Result<TableSpec, ConnectorError> {
         if table != &self.cfg.table_id { return Err(ConnectorError::InvalidInput("files source table mismatch".into())); }
-        Ok(TableSpec::new(self.cfg.table_id.clone(), self.resolve_schema()?, self.cfg.pk_columns.clone()))
+        let mut spec = TableSpec::new(self.cfg.table_id.clone(), self.resolve_schema()?, self.cfg.pk_columns.clone());
+        spec.properties.insert("deltaring.incremental_lineage".into(), "files".into());
+        Ok(spec)
     }
 }
 
 impl SplitEnumerator for ObjectStoreFilesSource {
     fn next_split(&mut self, _: &TableSpec, cursor: Option<&SplitCursor>, _target_rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
-        let start = cursor.map_or(Ok(0usize), |c| c.0.as_slice().try_into().map(|a| u64::from_le_bytes(a) as usize).map_err(|_| ConnectorError::Protocol("corrupt files SplitCursor".into())))?;
+        let parsed_cur: Option<FilesSplitCursor> = match cursor {
+            None => None,
+            Some(c) => {
+                let sc: FilesSplitCursor = serde_json::from_slice(&c.0)
+                    .map_err(|e| ConnectorError::Protocol(format!("corrupt files SplitCursor: {e}")))?;
+                if sc.v != 1 { return Err(ConnectorError::Protocol(format!("unsupported files SplitCursor version {}", sc.v))); }
+                Some(sc)
+            }
+        };
+        if !self.incremental_mode && parsed_cur.as_ref().is_some_and(|c| c.incremental.is_some()) {
+            self.incremental_mode = true;
+            self.discovered_objects = None; self.scan_hint = 0; self.last_emitted_split_cursor = None;
+        }
+        let same_as_last = cursor.is_some() && cursor.map(|c| c.0.as_slice()) == self.last_emitted_split_cursor.as_deref();
+        let start_idx = if same_as_last { self.scan_hint } else { 0 };
+        let base_inc = self.incremental_mode.then(|| {
+            parsed_cur.as_ref().and_then(|c| c.incremental.clone())
+                .or_else(|| self.incremental_cursor.clone()).unwrap_or_else(FilesIncrementalCursor::new_v3)
+        });
         let objs = self.ensure_discovered()?;
-        if start >= objs.len() { return Ok(None); }
-        let end = (start + 1).min(objs.len());
-        let keys: Vec<String> = objs[start..end].iter().map(|m| m.key.clone()).collect();
-        let payload = serde_json::to_vec(&FilesSplitPayload { keys }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        Ok(Some((SplitDesc { split_id: start as u64, payload }, SplitCursor((end as u64).to_le_bytes().to_vec()))))
+        let found_idx = if let Some(ref inc) = base_inc {
+            objs.get(start_idx..).and_then(|sl| sl.iter().position(|m| inc.is_new_object(&m.key, m.last_modified_ms))).map(|rel| start_idx + rel)
+        } else {
+            let idx = parsed_cur.as_ref().map_or(0, |sc| objs.partition_point(|m| m.key.as_str() <= sc.last_key.as_str()));
+            (idx < objs.len()).then_some(idx)
+        };
+        let Some(idx) = found_idx else { return Ok(None); };
+        let obj = objs[idx].clone();
+        let next_inc = match base_inc {
+            Some(mut inc) => { inc.record_object(&obj.key, obj.last_modified_ms)?; Some(inc) }
+            None => None,
+        };
+        let next_cur_bytes = serde_json::to_vec(&FilesSplitCursor { v: 1, last_key: obj.key.clone(), incremental: next_inc })
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        self.scan_hint = idx + 1;
+        self.last_emitted_split_cursor = Some(next_cur_bytes.clone());
+        let payload = serde_json::to_vec(&FilesSplitPayload { keys: vec![obj.key.clone()] }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        Ok(Some((SplitDesc { split_id: deltaring_core::deterministic_hash64(obj.key.as_bytes()), payload }, SplitCursor(next_cur_bytes))))
     }
     fn incremental_high_water(&mut self, _: &TableId) -> Result<Option<OpaqueCursor>, ConnectorError> {
         let objs = self.ensure_discovered()?.to_vec();
         let mut merged = self.incremental_cursor.clone().unwrap_or_else(FilesIncrementalCursor::new_v3);
-        if let Some(max_ts) = objs.iter().filter_map(|m| m.last_modified_ms).max() {
-            merged.advance_high_water_mtime(max_ts);
-        }
-        for obj in &objs {
-            merged.record_object(&obj.key, obj.last_modified_ms)?;
-        }
-        if merged.is_empty() {
-            return Ok(None);
-        }
+        if let Some(max_ts) = objs.iter().filter_map(|m| m.last_modified_ms).max() { merged.advance_high_water_mtime(max_ts); }
+        for obj in &objs { merged.record_object(&obj.key, obj.last_modified_ms)?; }
+        if merged.is_empty() { return Ok(None); }
         Ok(Some(merged.to_opaque()?))
     }
     fn configure_incremental_from(&mut self, _: &TableId, since: Option<&OpaqueCursor>) -> Result<(), ConnectorError> {
-        if let Some(cur) = since {
-            self.incremental_cursor = Some(FilesIncrementalCursor::from_opaque(cur)?);
-            self.discovered_objects = None;
-            self.fallback_schema_key = None;
-            self.prefetched_first = None;
-        }
+        self.incremental_mode = true;
+        self.incremental_cursor = since.map(FilesIncrementalCursor::from_opaque).transpose()?;
+        self.discovered_objects = None; self.scan_hint = 0; self.last_emitted_split_cursor = None;
+        self.fallback_schema_key = None; self.prefetched_first = None;
         Ok(())
+    }
+    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        let parsed: FilesSplitCursor = serde_json::from_slice(&cursor.0).ok()?;
+        (parsed.v == 1).then_some(())?;
+        parsed.incremental.and_then(|inc| inc.to_opaque().ok())
     }
 }
 

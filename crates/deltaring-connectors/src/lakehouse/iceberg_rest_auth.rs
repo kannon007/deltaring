@@ -95,11 +95,18 @@ struct RestAuthParts<'a> {
     tls: Option<&'a TlsConfigSpec>,
 }
 
+#[derive(Default, Debug)]
+struct OAuth2CacheState {
+    entry: Option<CachedOAuthToken>,
+    generation: u64,
+}
+
 #[derive(Debug)]
 struct OAuth2State {
     cfg: OAuth2ClientConfig,
     http: SyncHttpClient,
-    cache: Mutex<Option<CachedOAuthToken>>,
+    cache: Mutex<OAuth2CacheState>,
+    refresh_lock: Mutex<()>,
 }
 
 /// Pluggable authentication provider for [`crate::lakehouse::IcebergRestClient`].
@@ -137,7 +144,12 @@ impl RestAuthProvider {
     }
 
     pub fn oauth2(cfg: OAuth2ClientConfig, http: SyncHttpClient) -> Self {
-        Self(RestAuthKind::OAuth2(Arc::new(OAuth2State { cfg, http, cache: Mutex::new(None) })))
+        Self(RestAuthKind::OAuth2(Arc::new(OAuth2State {
+            cfg,
+            http,
+            cache: Mutex::new(OAuth2CacheState::default()),
+            refresh_lock: Mutex::new(()),
+        })))
     }
 
     pub fn sigv4(service: impl Into<String>, region: impl Into<String>, creds: S3CredProvider) -> Self {
@@ -226,7 +238,11 @@ impl RestAuthProvider {
 
     pub fn invalidate(&self) {
         match &self.0 {
-            RestAuthKind::OAuth2(st) => *st.cache.lock().unwrap_or_else(|e| e.into_inner()) = None,
+            RestAuthKind::OAuth2(st) => {
+                let mut guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.entry = None;
+                guard.generation = guard.generation.wrapping_add(1);
+            }
             RestAuthKind::SigV4(cfg) => cfg.creds.invalidate(),
             RestAuthKind::None | RestAuthKind::Static(_) => {}
         }
@@ -243,7 +259,7 @@ impl RestAuthProvider {
             RestAuthKind::None => Ok(Vec::new()),
             RestAuthKind::Static(auth) => Ok(auth.to_header_value().map(|v| vec![("Authorization".into(), v)]).unwrap_or_default()),
             RestAuthKind::OAuth2(st) => {
-                let tok = resolve_oauth2_token(&st.cfg, &st.http, &st.cache)?;
+                let tok = resolve_oauth2_token(st)?;
                 Ok(vec![("Authorization".into(), format!("Bearer {tok}"))])
             }
             RestAuthKind::SigV4(cfg) => sign_rest_request_v4(cfg, method, url, extra_headers, body),
@@ -251,32 +267,39 @@ impl RestAuthProvider {
     }
 }
 
-fn resolve_oauth2_token(
-    cfg: &OAuth2ClientConfig,
-    http: &SyncHttpClient,
-    cache: &Mutex<Option<CachedOAuthToken>>,
-) -> Result<String, LakehouseError> {
+fn resolve_oauth2_token(st: &OAuth2State) -> Result<String, LakehouseError> {
     let now = now_unix_secs();
     {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref entry) = *guard {
-            if now + OAUTH2_REFRESH_SKEW_SECS < entry.expires_at_secs {
+        let guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref entry) = guard.entry {
+            if now.saturating_add(OAUTH2_REFRESH_SKEW_SECS) < entry.expires_at_secs {
                 return Ok(entry.access_token.clone());
             }
         }
     }
-    let enc_secret = uri_encode_component(&cfg.client_secret);
-    let secrets = [cfg.client_secret.as_str(), enc_secret.as_str()];
+    let _refresh_guard = st.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let pre_fetch_gen = {
+        let now2 = now_unix_secs();
+        let guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref entry) = guard.entry {
+            if now2.saturating_add(OAUTH2_REFRESH_SKEW_SECS) < entry.expires_at_secs {
+                return Ok(entry.access_token.clone());
+            }
+        }
+        guard.generation
+    };
+    let enc_secret = uri_encode_component(&st.cfg.client_secret);
+    let secrets = [st.cfg.client_secret.as_str(), enc_secret.as_str()];
     let mut form = format!(
         "grant_type=client_credentials&client_id={}&client_secret={enc_secret}",
-        uri_encode_component(&cfg.client_id),
+        uri_encode_component(&st.cfg.client_id),
     );
-    if let Some(ref scope) = cfg.scope {
+    if let Some(ref scope) = st.cfg.scope {
         form.push_str("&scope=");
         form.push_str(&uri_encode_component(scope));
     }
-    let resp = http.send(
-        HttpMethod::Post, &cfg.token_uri, &HttpAuth::None,
+    let resp = st.http.send(
+        HttpMethod::Post, &st.cfg.token_uri, &HttpAuth::None,
         &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")],
         form.as_bytes(),
     ).map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
@@ -289,9 +312,17 @@ fn resolve_oauth2_token(
         return Err(LakehouseError::Transport("Iceberg REST OAuth2 response contained empty access_token".into()));
     }
     let ttl = parsed.expires_in.unwrap_or(DEFAULT_OAUTH2_TTL_SECS).max(0);
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedOAuthToken {
-        access_token: parsed.access_token.clone(), expires_at_secs: now + ttl,
-    });
+    let expires_at_secs = now_unix_secs().saturating_add(ttl);
+    {
+        let mut guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.generation == pre_fetch_gen {
+            guard.entry = Some(CachedOAuthToken {
+                access_token: parsed.access_token.clone(),
+                expires_at_secs,
+            });
+            guard.generation = guard.generation.wrapping_add(1);
+        }
+    }
     Ok(parsed.access_token)
 }
 

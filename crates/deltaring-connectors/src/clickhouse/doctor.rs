@@ -68,6 +68,17 @@ pub fn check_clickhouse_source(
             None,
         )),
     }
+    let qdb = match crate::clickhouse::ddl::quote_ch_ident(&cfg.database) {
+        Ok(q) => q,
+        Err(e) => {
+            checks.push(DoctorCheck::fail(
+                "source.clickhouse.database",
+                format!("invalid ClickHouse database identifier: {e}"),
+                None,
+            ));
+            return;
+        }
+    };
     let esc_db = cfg.database.replace('\\', "\\\\").replace('\'', "\\'");
     match client.query_tsv(&format!("SELECT count() FROM system.databases WHERE name = '{esc_db}'")) {
         Ok(rows) => {
@@ -85,7 +96,7 @@ pub fn check_clickhouse_source(
                 checks.push(DoctorCheck::fail(
                     "source.clickhouse.database",
                     format!("database '{}' does not exist or is not visible to user '{}'", cfg.database, cfg.user),
-                    Some(format!("CREATE DATABASE IF NOT EXISTS `{}`;", cfg.database.replace('`', "``"))),
+                    Some(format!("CREATE DATABASE IF NOT EXISTS {qdb};")),
                 ));
             }
         }
@@ -156,17 +167,23 @@ pub fn check_clickhouse_sink(
     };
     for tbl in target_names {
         match crate::clickhouse::query_clickhouse_dedup_window(&mut client, &cfg.database, &tbl) {
-            Ok(Some((engine, 0))) => checks.push(DoctorCheck::warn(
-                format!("sink.clickhouse.dedup_window.{}.{tbl}", cfg.database),
-                format!(
-                    "existing non-replicated {engine} table '{}.{tbl}' has non_replicated_deduplication_window = 0; duplicate epoch token replay will not be deduplicated",
-                    cfg.database
-                ),
-                Some(format!(
-                    "ALTER TABLE `{}`.`{tbl}` MODIFY SETTING non_replicated_deduplication_window = 1000;",
-                    cfg.database
-                )),
-            )),
+            Ok(Some((engine, 0))) => {
+                let hint = crate::clickhouse::ddl::quote_ch_ident(&cfg.database)
+                    .and_then(|qdb| {
+                        crate::clickhouse::ddl::quote_ch_ident(&tbl).map(|qt| {
+                            format!("ALTER TABLE {qdb}.{qt} MODIFY SETTING non_replicated_deduplication_window = 1000;")
+                        })
+                    })
+                    .ok();
+                checks.push(DoctorCheck::warn(
+                    format!("sink.clickhouse.dedup_window.{}.{tbl}", cfg.database),
+                    format!(
+                        "existing non-replicated {engine} table '{}.{tbl}' has non_replicated_deduplication_window = 0; duplicate epoch token replay will not be deduplicated",
+                        cfg.database
+                    ),
+                    hint,
+                ));
+            }
             Ok(Some((engine, win))) => checks.push(DoctorCheck::pass(
                 format!("sink.clickhouse.dedup_window.{}.{tbl}", cfg.database),
                 format!("table '{}.{tbl}' ({engine}) non_replicated_deduplication_window = {win}", cfg.database),

@@ -11,6 +11,7 @@ use arrow_schema::DataType;
 use deltaring_connector::{ConnectorError, SplitCursor, SplitDesc, TableId, TableSpec};
 use serde::{Deserialize, Serialize};
 
+use crate::clickhouse::ddl::quote_ch_ident;
 use crate::clickhouse::ClickHouseHttpClient;
 use crate::error::LakehouseError;
 
@@ -126,7 +127,7 @@ pub(crate) fn plan_clickhouse_numeric_pk_ranges(
     target_rows: usize,
     max_ranges: usize,
 ) -> Result<PlannedClickHouseRanges, LakehouseError> {
-    let pk_q = format!("`{}`", pk_col.replace('`', "``"));
+    let pk_q = quote_ch_ident(pk_col)?;
     let where_sql = match base_where {
         Some(bp) => format!(" WHERE {bp}"),
         None => String::new(),

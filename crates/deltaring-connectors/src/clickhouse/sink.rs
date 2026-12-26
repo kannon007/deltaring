@@ -15,7 +15,7 @@ use deltaring_connector::{
 use serde::{Deserialize, Serialize};
 
 use crate::clickhouse::ddl::{
-    inspect_clickhouse_table, render_clickhouse_alter_table_sql,
+    inspect_clickhouse_table, quote_ch_ident, render_clickhouse_alter_table_sql,
     render_clickhouse_create_table_sql_with_caps, table_info_to_spec,
 };
 use crate::clickhouse::sink_dispatch::{
@@ -296,7 +296,11 @@ impl TransactionalTableSink for ClickHouseSink {
         self.check_engine_caps(caps)?;
         let supports_dedup_token = caps.supports_insert_dedup_token;
         if p.truncate_before_insert && !self.prepared_truncated {
-            let sql = format!("TRUNCATE TABLE IF EXISTS `{}`.`{}`", self.table_id.namespace.replace('`', "``"), self.table_id.name.replace('`', "``"));
+            let sql = format!(
+                "TRUNCATE TABLE IF EXISTS {}.{}",
+                quote_ch_ident(&self.table_id.namespace)?,
+                quote_ch_ident(&self.table_id.name)?,
+            );
             self.client.execute(&sql)?;
             self.prepared_truncated = true;
         }

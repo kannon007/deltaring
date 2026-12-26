@@ -40,7 +40,8 @@ pub(crate) fn prepare_canonical_chunks(
                 &table_id.namespace,
                 &table_id.name,
                 wire_schema.as_ref(),
-            );
+            )
+            .inspect_err(|_| ingester.reset_buf())?;
             let body = if has_more {
                 Some(ingester.ipc_buf().to_vec())
             } else {

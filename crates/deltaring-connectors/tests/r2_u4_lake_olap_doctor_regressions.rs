@@ -40,22 +40,24 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use deltaring_connector::{
-    ClickHouseSourceConfig, ColumnEvolution, ConnectorError, DoctorStatus, FilesFormatSpec,
-    FilesSourceConfig, JobReadMode, JobSpec, JobWriteMode, LimitsConfig, MysqlSinkCommitMode,
-    ObservabilityConfig, OpaqueCursor, ReconcileConfig, RedactedString, S3AddressingStyle,
-    S3AuthMode, S3CasHeaderMode, S3EndpointSpec, SinkConfig, SourceConfig, SourceMetadata,
-    SplitEnumerator, SplitReader, StateConfig, StateRetentionConfig, TableId, TableSpec,
-    TablesFilter,
+    parse_job_yaml_unexpanded, ClickHouseSourceConfig, ColumnEvolution, ConnectorError,
+    DoctorStatus, FilesFormatSpec, FilesSourceConfig, JobReadMode, JobSpec, JobWriteMode,
+    LimitsConfig, MysqlSinkCommitMode, ObservabilityConfig, OpaqueCursor, ReconcileConfig,
+    RedactedString, S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3EndpointSpec, SinkConfig,
+    SinkWriteOp, SourceConfig, SourceMetadata, SplitCursor, SplitEnumerator, SplitReader,
+    StateConfig, StateRetentionConfig, TableId, TableSpec, TablesFilter, TransactionalTableSink,
+    WriteMode,
 };
 use deltaring_connectors::clickhouse::doctor::check_clickhouse_source;
 use deltaring_connectors::clickhouse::source_sql::{
-    arrow_pk_cell_sql_literal, format_tsv_sql_literal,
+    arrow_pk_cell_sql_literal, format_pk_cmp, format_tsv_bytes_sql_literal, format_tsv_sql_literal,
 };
 use deltaring_connectors::clickhouse::{
     arrow_type_to_clickhouse_sql, clickhouse_type_to_arrow_with_comment,
     inspect_clickhouse_table, render_clickhouse_alter_table_sql,
-    render_clickhouse_create_table_sql, ClickHouseClientConfig, ClickHouseEngine,
-    ClickHouseHttpClient, ClickHouseSource,
+    render_clickhouse_create_table_sql, ClickHouseCapabilities, ClickHouseClientConfig,
+    ClickHouseEngine, ClickHouseHttpClient, ClickHouseSink, ClickHouseSource,
+    ClickHouseStreamIngester,
 };
 use deltaring_connectors::lakehouse::iceberg_rest_auth::{OAuth2ClientConfig, RestAuthProvider};
 use deltaring_connectors::lakehouse::s3_auth::{S3CredEndpoints, S3CredProvider};
@@ -63,10 +65,10 @@ use deltaring_connectors::mysql::doctor_cloud::check_mysql_sink_cloud;
 use deltaring_connectors::olap::doctor::check_olap_sink_fe;
 use deltaring_connectors::olap::starrocks::StarRocksTransport;
 use deltaring_connectors::{
-    open_sink_as_batch_source, open_table_sink, run_doctor_checks, HttpClientConfig, HttpMethod,
-    HttpStarRocksConfig, HttpStarRocksTransport, LakehouseError, LocalFsBackend, ObjectMetaInfo,
-    ObjectStoreFilesSource, ObjectStoreFilesSourceConfig, S3SyncBackend, S3SyncConfig,
-    SyncHttpClient, SyncObjectBackend,
+    open_sink_as_batch_source, open_table_sink, run_doctor_checks, HttpAuth, HttpClientConfig,
+    HttpMethod, HttpStarRocksConfig, HttpStarRocksTransport, LakehouseError, LocalFsBackend,
+    ObjectMetaInfo, ObjectStoreFilesSource, ObjectStoreFilesSourceConfig, S3SyncBackend,
+    S3SyncConfig, SyncHttpClient, SyncIcebergV2Committer, SyncIcebergV2Source, SyncObjectBackend,
 };
 use deltaring_state::ScopedTempDir;
 
@@ -398,7 +400,7 @@ fn c_p1_2_files_cursor_legacy_deser_5000_keys_late_uuid_and_empty_poll_schema() 
     mem.objs.lock().unwrap().push(ObjectMetaInfo {
         key: "data/0000-uuid.parquet".into(),
         size: pq_late.len() as u64,
-        last_modified_ms: Some(1_700_000_010_000),
+        last_modified_ms: Some(1_700_000_000_000),
     });
     let spec_leg = src_legacy.table_spec(&tid).unwrap();
     let (sp0, _) = src_legacy.next_split(&spec_leg, None, 10).unwrap().unwrap();
@@ -841,6 +843,7 @@ fn c_p1_5_clickhouse_source_doctor_olap_failover_and_malformed_fe_http_fail_clos
     let sr_reconcile_cfg = SinkConfig::Starrocks {
         fe_http_addr: format!("http://127.0.0.1:{dead_port}"),
         failover_fe_http_addrs: Vec::new(),
+        be_host_allowlist: Vec::new(),
         fe_mysql_port: Some(dead_port),
         failover_fe_mysql_addrs: vec![format!("{ok_my_addr}")],
         user: "root".into(),
@@ -863,6 +866,7 @@ fn c_p1_5_clickhouse_source_doctor_olap_failover_and_malformed_fe_http_fail_clos
     let bad_sr_cfg = SinkConfig::Starrocks {
         fe_http_addr: "ftp://malformed:badport".into(),
         failover_fe_http_addrs: Vec::new(),
+        be_host_allowlist: Vec::new(),
         fe_mysql_port: Some(9030),
         failover_fe_mysql_addrs: Vec::new(),
         user: "root".into(),
@@ -983,6 +987,7 @@ fn c_p1_5_doctor_inspects_table_before_capabilities_and_reports_sql_probe_and_pg
         sink: SinkConfig::Starrocks {
             fe_http_addr: format!("http://{fe_http_addr}"),
             failover_fe_http_addrs: Vec::new(),
+            be_host_allowlist: Vec::new(),
             fe_mysql_port: Some(fe_my_port),
             failover_fe_mysql_addrs: Vec::new(),
             user: "root".into(),
@@ -1106,4 +1111,547 @@ fn c_p1_5_doctor_inspects_table_before_capabilities_and_reports_sql_probe_and_pg
         my_checks.iter().any(|c| c.name == "sink.mysql.super_read_only" && c.status == DoctorStatus::Warn),
         "non-1193 SQL error on @@super_read_only must emit Warn instead of being swallowed: {my_checks:#?}"
     );
+}
+
+// ================================================================================================
+// Round-3 Unit `R3-U2-lake-ch-olap-http` Regressions
+// ================================================================================================
+
+#[test]
+fn r3c_p0_2_clickhouse_rejects_backslash_idents_across_ddl_source_sink_and_ingest() {
+    let ok_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let bad_col_schema = Arc::new(Schema::new(vec![Field::new("col\\", DataType::Int64, false)]));
+    let ok_rb = RecordBatch::try_new(Arc::clone(&ok_schema), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    let bad_col_rb = RecordBatch::try_new(Arc::clone(&bad_col_schema), vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+
+    // 1. DDL CREATE / ALTER / format_pk_cmp reject `db\`, `tbl\`, `col\`
+    for (db, tbl, sch) in [
+        ("db\\", "tbl", &ok_schema),
+        ("db", "tbl\\", &ok_schema),
+        ("db", "tbl", &bad_col_schema),
+    ] {
+        assert!(matches!(
+            render_clickhouse_create_table_sql(db, tbl, sch, &["id".into()], &ClickHouseEngine::MergeTree, &[], 1000),
+            Err(LakehouseError::InvalidInput(_))
+        ));
+    }
+    assert!(matches!(
+        render_clickhouse_alter_table_sql("db\\", "tbl", Some(&ok_schema), &[ColumnEvolution::DropColumn { name: "id".into() }]),
+        Err(LakehouseError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        render_clickhouse_alter_table_sql("db", "tbl", Some(&ok_schema), &[ColumnEvolution::DropColumn { name: "col\\".into() }]),
+        Err(LakehouseError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        format_pk_cmp(&["col\\".into()], &["1".into()], ">"),
+        Err(ConnectorError::InvalidInput(_))
+    ));
+
+    // 2. HTTP insert_arrow_stream_batches & ClickHouseStreamIngester::ingest_batches reject `db\`, `tbl\`, `col\`
+    let mut cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec!["http://127.0.0.1:1".into()], "db")).unwrap();
+    let mut ing = ClickHouseStreamIngester::default();
+    for (db, tbl, rb) in [("db\\", "tbl", &ok_rb), ("db", "tbl\\", &ok_rb), ("db", "tbl", &bad_col_rb)] {
+        assert!(matches!(
+            cli.insert_arrow_stream_batches(db, tbl, std::slice::from_ref(rb), Some("tok")),
+            Err(LakehouseError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            ing.ingest_batches(&mut cli, db, tbl, std::slice::from_ref(rb), Some("tok")),
+            Err(LakehouseError::InvalidInput(_))
+        ));
+    }
+
+    // 3. ClickHouseSource rejects `db\` and `tbl\` before hitting network
+    let mut src = ClickHouseSource::new(cli.clone(), 1);
+    let sp = deltaring_connector::SplitDesc {
+        split_id: 1,
+        payload: br#"{"low_excl":null,"high_incl":null,"full_scan":true}"#.to_vec(),
+    };
+    for tid in [TableId::new("db\\", "tbl"), TableId::new("db", "tbl\\")] {
+        let spec = TableSpec::new(tid.clone(), Arc::clone(&ok_schema), vec!["id".into()]);
+        assert!(matches!(src.table_spec(&tid), Err(ConnectorError::InvalidInput(_))));
+        assert!(matches!(src.next_split(&spec, None, 10), Err(ConnectorError::InvalidInput(_))));
+        assert!(matches!(src.read_split(&spec, &sp), Err(ConnectorError::InvalidInput(_))));
+        assert!(matches!(src.read_rows_by_pks(&spec, &ok_rb), Err(ConnectorError::InvalidInput(_))));
+    }
+
+    // 4. ClickHouseSink prepare_epoch & OverwriteTable commit_epoch reject `db\` / `tbl\`
+    let mut sink = ClickHouseSink::new(
+        cli,
+        TableId::new("db\\", "tbl"),
+        vec!["id".into()],
+        ClickHouseEngine::MergeTree,
+    )
+    .with_server_capabilities(ClickHouseCapabilities::default());
+    sink.begin_epoch("ep_bad_ident", 1, WriteMode::Append).unwrap();
+    sink.write_op(SinkWriteOp::Append(&ok_rb)).unwrap();
+    assert!(matches!(sink.prepare_epoch("ep_bad_ident", 1), Err(ConnectorError::InvalidInput(_))));
+
+    // Truncate path on empty OverwriteTable also fails closed with InvalidInput
+    sink.begin_epoch("ep_bad_trunc", 2, WriteMode::OverwriteTable).unwrap();
+    let tok_trunc = sink.prepare_epoch("ep_bad_trunc", 2).unwrap();
+    assert!(matches!(sink.commit_epoch(&tok_trunc), Err(ConnectorError::InvalidInput(_))));
+}
+
+#[test]
+fn r3c_p0_3_p1_1_p1_2_clickhouse_binary_pk_schema_arrowstream_literal_bs_n_and_tz_pk() {
+    // 1. R3C-P1-1: Literal String PK `"\N"` formats as `'\\N'` while numeric still rejects `"\N"`
+    assert_eq!(format_tsv_sql_literal(r"\N", &DataType::Utf8View).unwrap(), r"'\\N'");
+    assert!(format_tsv_sql_literal(r"\N", &DataType::Int64).is_err());
+    assert_eq!(format_tsv_bytes_sql_literal(b"\xFF\x00\x01", &DataType::BinaryView).unwrap(), "unhex('ff0001')");
+
+    // 2. R3C-P1-2: Timezone-aware Timestamp PK emits explicit UTC toDateTime/toDateTime64; naive stays bare string
+    let ts_s_tz = TimestampSecondArray::from(vec![1_768_471_200]).with_timezone("Asia/Shanghai");
+    assert_eq!(arrow_pk_cell_sql_literal(&ts_s_tz, 0).unwrap(), "toDateTime('2026-01-15 10:00:00', 'UTC')");
+    let ts_ms_tz = TimestampMillisecondArray::from(vec![1_768_471_200_123]).with_timezone("Asia/Shanghai");
+    assert_eq!(arrow_pk_cell_sql_literal(&ts_ms_tz, 0).unwrap(), "toDateTime64('2026-01-15 10:00:00.123', 3, 'UTC')");
+    let ts_us_tz = TimestampMicrosecondArray::from(vec![1_768_471_200_000_007]).with_timezone("Asia/Shanghai");
+    assert_eq!(arrow_pk_cell_sql_literal(&ts_us_tz, 0).unwrap(), "toDateTime64('2026-01-15 10:00:00.000007', 6, 'UTC')");
+    let ts_ns_tz = TimestampNanosecondArray::from(vec![1_768_471_200_000_000_009]).with_timezone("Asia/Shanghai");
+    assert_eq!(arrow_pk_cell_sql_literal(&ts_ns_tz, 0).unwrap(), "toDateTime64('2026-01-15 10:00:00.000000009', 9, 'UTC')");
+    let ts_us_naive = TimestampMicrosecondArray::from(vec![1_768_471_200_000_007]);
+    assert_eq!(arrow_pk_cell_sql_literal(&ts_us_naive, 0).unwrap(), "'2026-01-15 10:00:00.000007'");
+
+    // 3. R3C-P0-3 (A + B) + CH 22.8 UNKNOWN_SETTING fallback preserving sas=0 + max_block_size + UTF-8 table sas=1
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        let mut req_log: Vec<(String, String)> = Vec::new();
+        let mut bin_arrow_attempt = 0usize;
+        // 1-2: inspect bin_t; 3: binary PK bound (\xFF\0\x01); 4: more check (empty);
+        // 5: read_split bin_t -> 400 UNKNOWN_SETTING on compression param;
+        // 6: read_split bin_t retry (MUST preserve sas=0 + SETTINGS max_block_size = 64!) -> 200 ArrowStream;
+        // 7-8: inspect str_t; 9: literal \\N PK bound; 10: more check (empty);
+        // 11: read_split str_t (UTF-8-only -> MUST send sas=1!) -> 200 ArrowStream
+        for _ in 0..11 {
+            let (mut s, _) = l.accept().unwrap();
+            let (_, path, _, body_in) = read_http_req_basic(&mut s, false);
+            let q = String::from_utf8_lossy(&body_in).into_owned();
+            req_log.push((path.clone(), q.clone()));
+
+            if q.contains("FROM system.tables") {
+                write_http_resp(&mut s, 200, &[], b"MergeTree\tCREATE TABLE t\n");
+            } else if q.contains("FROM system.columns") && q.contains("table = 'bin_t'") {
+                let cols = b"pk\tString\t1\t1\tdeltaring:binary\ntxt\tString\t0\t0\t\nd64\tDateTime64(3)\t0\t0\tdeltaring:date64\ntm\tString\t0\t0\tdeltaring:time64_us\n";
+                write_http_resp(&mut s, 200, &[], cols);
+            } else if q.contains("FROM system.columns") && q.contains("table = 'str_t'") {
+                write_http_resp(&mut s, 200, &[], b"pk\tString\t1\t1\t\n");
+            } else if q.contains("ORDER BY `pk` DESC LIMIT 1") && q.contains("`bin_t`") {
+                // ClickHouse TabSeparated escapes NUL as `\0` and passes raw 0xFF verbatim
+                write_http_resp(&mut s, 200, &[], b"\xFF\\0\x01\n");
+            } else if q.contains("ORDER BY `pk` DESC LIMIT 1") && q.contains("`str_t`") {
+                // ClickHouse TabSeparated escapes literal string `"\N"` as `\\N`
+                write_http_resp(&mut s, 200, &[], b"\\\\N\n");
+            } else if q.starts_with("SELECT 1 FROM") {
+                write_http_resp(&mut s, 200, &[], b"");
+            } else if q.contains("`bin_t`") && q.contains("FORMAT ArrowStream") {
+                bin_arrow_attempt += 1;
+                if bin_arrow_attempt == 1 {
+                    let err = b"Code: 115. DB::Exception: Unknown setting output_format_arrow_compression_method. (UNKNOWN_SETTING)";
+                    write_http_resp(&mut s, 400, &[], err);
+                } else {
+                    let wire_schema = Arc::new(Schema::new(vec![
+                        Field::new("pk", DataType::Binary, false),
+                        Field::new("txt", DataType::Binary, false),
+                        Field::new("d64", DataType::Timestamp(TimeUnit::Millisecond, None), false),
+                        Field::new("tm", DataType::Binary, false),
+                    ]));
+                    let rb = RecordBatch::try_new(
+                        Arc::clone(&wire_schema),
+                        vec![
+                            Arc::new(BinaryArray::from(vec![b"\xFF\x00\x01".as_slice()])),
+                            Arc::new(BinaryArray::from(vec![b"ok_utf8".as_slice()])),
+                            Arc::new(TimestampMillisecondArray::from(vec![1_768_471_200_123])),
+                            Arc::new(BinaryArray::from(vec![b"12:34:56.000789".as_slice()])),
+                        ],
+                    )
+                    .unwrap();
+                    let mut ipc = Vec::new();
+                    let mut w = StreamWriter::try_new(&mut ipc, wire_schema.as_ref()).unwrap();
+                    w.write(&rb).unwrap();
+                    w.finish().unwrap();
+                    write_http_resp(&mut s, 200, &[], &ipc);
+                }
+            } else {
+                let wire_schema = Arc::new(Schema::new(vec![Field::new("pk", DataType::Utf8, false)]));
+                let rb = RecordBatch::try_new(
+                    Arc::clone(&wire_schema),
+                    vec![Arc::new(StringArray::from(vec![r"\N"]))],
+                )
+                .unwrap();
+                let mut ipc = Vec::new();
+                let mut w = StreamWriter::try_new(&mut ipc, wire_schema.as_ref()).unwrap();
+                w.write(&rb).unwrap();
+                w.finish().unwrap();
+                write_http_resp(&mut s, 200, &[], &ipc);
+            }
+        }
+        req_log
+    });
+
+    let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], "db")).unwrap();
+    let mut src = ClickHouseSource::new(cli, 1).with_batch_size(64);
+
+    // Binary PK table: keyset split + CH 22.8 fallback preserving sas=0 + Date64/Time64/Utf8View/BinaryView decode
+    let bin_tid = TableId::new("db", "bin_t");
+    let bin_spec = src.table_spec(&bin_tid).unwrap();
+    let (sp_bin, cur_bin) = src.next_split(&bin_spec, None, 100).unwrap().expect("bin split");
+    assert!(src.next_split(&bin_spec, Some(&cur_bin), 100).unwrap().is_none(), "binary PK must terminate cleanly");
+    let sp_bin_s = String::from_utf8_lossy(&sp_bin.payload);
+    assert!(sp_bin_s.contains("unhex('ff0001')"), "expected exact unhex('ff0001'), got {sp_bin_s}");
+    assert!(!sp_bin_s.contains("efbfbd"), "must never corrupt binary PK via U+FFFD: {sp_bin_s}");
+
+    let bin_batches: Vec<_> = src.read_split(&bin_spec, &sp_bin).unwrap().map(Result::unwrap).collect();
+    assert_eq!(bin_batches.len(), 1);
+    let rb_out = &bin_batches[0].payload;
+    assert_eq!(rb_out.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap().value(0), b"\xFF\x00\x01");
+    assert_eq!(rb_out.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "ok_utf8");
+    assert_eq!(rb_out.column(2).as_any().downcast_ref::<Date64Array>().unwrap().value(0), 1_768_471_200_123);
+    assert_eq!(rb_out.column(3).as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(0), 45_296_000_789);
+
+    // Literal `"\N"` String PK table: succeeds & sends sas=1 (UTF-8-only schema)
+    let str_tid = TableId::new("db", "str_t");
+    let str_spec = src.table_spec(&str_tid).unwrap();
+    let (sp_str, cur_str) = src.next_split(&str_spec, None, 100).unwrap().expect("literal \\N split");
+    assert!(src.next_split(&str_spec, Some(&cur_str), 100).unwrap().is_none());
+    let str_batches: Vec<_> = src.read_split(&str_spec, &sp_str).unwrap().map(Result::unwrap).collect();
+    assert_eq!(str_batches[0].payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), r"\N");
+
+    let req_log = srv.join().unwrap();
+    let bin_reqs: Vec<_> = req_log.iter().filter(|(_, q)| q.contains("`bin_t`") && q.contains("FORMAT ArrowStream")).collect();
+    assert_eq!(bin_reqs.len(), 2, "expected primary + CH 22.8 fallback retry: {bin_reqs:?}");
+    assert!(bin_reqs[0].0.contains("output_format_arrow_string_as_string=0"), "primary binary req must use sas=0: {}", bin_reqs[0].0);
+    assert!(bin_reqs[1].0.contains("output_format_arrow_string_as_string=0") && !bin_reqs[1].0.contains("compression_method"), "fallback retry must keep sas=0: {}", bin_reqs[1].0);
+    assert!(bin_reqs[1].1.contains("SETTINGS max_block_size = 64 FORMAT ArrowStream"), "must preserve max_block_size: {}", bin_reqs[1].1);
+
+    let str_reqs: Vec<_> = req_log.iter().filter(|(_, q)| q.contains("`str_t`") && q.contains("FORMAT ArrowStream")).collect();
+    assert_eq!(str_reqs.len(), 1);
+    assert!(str_reqs[0].0.contains("output_format_arrow_string_as_string=1"), "UTF-8-only schema must keep sas=1: {}", str_reqs[0].0);
+}
+
+#[test]
+fn r3c_p0_4_p1_4_p1_11_files_key_cursor_crash_recovery_replay_guard_strict_json_and_lineage() {
+    let tid = TableId::new("raw", "ev");
+    let pq_b = make_parquet_bytes(20);
+    let pq_c = make_parquet_bytes(30);
+    let pq_late = make_parquet_bytes(10);
+
+    let mut blobs = HashMap::new();
+    blobs.insert("data/part_b.parquet".into(), pq_b.clone());
+    blobs.insert("data/part_c.parquet".into(), pq_c.clone());
+    blobs.insert("data/0000-uuid.parquet".into(), pq_late.clone());
+
+    let objs = vec![
+        ObjectMetaInfo { key: "data/part_b.parquet".into(), size: pq_b.len() as u64, last_modified_ms: Some(1_700_000_001_000) },
+        ObjectMetaInfo { key: "data/part_c.parquet".into(), size: pq_c.len() as u64, last_modified_ms: Some(1_700_000_002_000) },
+    ];
+    let mem = Arc::new(MemObjectsBackend { objs: Mutex::new(objs), blobs: Mutex::new(blobs) });
+    let mk_src = |be: Arc<dyn SyncObjectBackend>| {
+        ObjectStoreFilesSource::new(be, ObjectStoreFilesSourceConfig {
+            table_id: tid.clone(), prefix: "data".into(), glob: Some("*.parquet".into()),
+            format: FilesFormatSpec::Parquet, explicit_schema: None, pk_columns: Vec::new(),
+            delimiter: b',', has_header: true, null_literal: None, batch_size: 16, pipeline_id: 1,
+        })
+    };
+
+    // 1. R3C-P1-4: Corrupt JSON and unknown version fail closed with ConnectorError::Protocol
+    let mut src_err = mk_src(mem.clone());
+    for bad in [
+        b"{\"v\":3,bad".as_slice(),
+        b"  {\"v\":3,bad".as_slice(),
+        b"{\"v\":4}".as_slice(),
+        b"{\"v\":1}".as_slice(),
+    ] {
+        let cur = OpaqueCursor::opaque_token(bad.to_vec());
+        assert!(
+            matches!(src_err.configure_incremental_from(&tid, Some(&cur)), Err(ConnectorError::Protocol(_))),
+            "expected Protocol error for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+
+    // 2. R3C-P1-11: table_spec declares `deltaring.incremental_lineage` on Files & Iceberg sources
+    let mut src1 = mk_src(mem.clone());
+    src1.configure_incremental_from(&tid, None).unwrap();
+    let spec1 = src1.table_spec(&tid).unwrap();
+    assert_eq!(spec1.properties.get("deltaring.incremental_lineage").map(String::as_str), Some("files"));
+
+    // 3. R3C-P0-4: Crash after Split 0 of [part_b, part_c], then 0000-uuid.parquet arrives AND part_b is deleted!
+    let (sp0, cur0) = src1.next_split(&spec1, None, 100).unwrap().expect("split 0");
+    let mut collected_ids = Vec::new();
+    for b in src1.read_split(&spec1, &sp0).unwrap() {
+        collected_ids.extend_from_slice(b.unwrap().payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values());
+    }
+    assert_eq!(collected_ids, vec![20]);
+
+    // Proof of scan_hint replay guard: advancing to split 1, then replaying cur0 MUST yield part_c again (not None!)
+    let (sp1_preview, cur1_preview) = src1.next_split(&spec1, Some(&cur0), 100).unwrap().expect("split 1");
+    assert!(src1.next_split(&spec1, Some(&cur1_preview), 100).unwrap().is_none());
+    let (sp1_replay, _) = src1.next_split(&spec1, Some(&cur0), 100).unwrap().expect("replaying cur0 must reset scan_hint");
+    assert_eq!(sp1_replay.payload, sp1_preview.payload);
+
+    // Extract mid-poll incremental resume cursor from cur0 (must be valid v3 JSON, never raw binary!)
+    let mid_resume = src1.extract_incremental_resume_cursor(&cur0).expect("extract mid-poll incremental cursor");
+    assert!(mid_resume.raw_bytes().starts_with(b"{"));
+
+    // Simulate crash: `part_b` deleted AND `0000-uuid.parquet` arrives (lexicographically earlier!)
+    {
+        let mut guard = mem.objs.lock().unwrap();
+        guard.retain(|m| m.key != "data/part_b.parquet");
+        guard.push(ObjectMetaInfo {
+            key: "data/0000-uuid.parquet".into(),
+            size: pq_late.len() as u64,
+            last_modified_ms: Some(1_700_000_003_000),
+        });
+    }
+
+    // Resume on fresh source instance using persisted `mid_resume` + `cur0`
+    let mut src_resume = mk_src(mem.clone());
+    src_resume.configure_incremental_from(&tid, Some(&mid_resume)).unwrap();
+    let spec_res = src_resume.table_spec(&tid).unwrap();
+    let mut cur = Some(cur0);
+    while let Some((sp, nc)) = src_resume.next_split(&spec_res, cur.as_ref(), 100).unwrap() {
+        for b in src_resume.read_split(&spec_res, &sp).unwrap() {
+            collected_ids.extend_from_slice(b.unwrap().payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().values());
+        }
+        cur = Some(nc);
+    }
+    collected_ids.sort_unstable();
+    assert_eq!(collected_ids, vec![10, 20, 30], "crash recovery must have 0 lost and 0 duplicate files");
+
+    // 4. FullSnapshot crash recovery: deleting part_b + adding 0000-uuid does NOT skip part_c or duplicate part_b
+    let mem_full = Arc::new(MemObjectsBackend {
+        objs: Mutex::new(vec![
+            ObjectMetaInfo { key: "data/part_b.parquet".into(), size: pq_b.len() as u64, last_modified_ms: None },
+            ObjectMetaInfo { key: "data/part_c.parquet".into(), size: pq_c.len() as u64, last_modified_ms: None },
+        ]),
+        blobs: Mutex::new(HashMap::from([
+            ("data/part_b.parquet".into(), pq_b.clone()),
+            ("data/part_c.parquet".into(), pq_c.clone()),
+            ("data/0000-uuid.parquet".into(), pq_late.clone()),
+        ])),
+    });
+    let mut fs1 = mk_src(mem_full.clone());
+    let fspec = fs1.table_spec(&tid).unwrap();
+    let (_, fcur0) = fs1.next_split(&fspec, None, 100).unwrap().expect("full split 0");
+    assert!(fs1.extract_incremental_resume_cursor(&fcur0).is_none());
+    {
+        let mut g = mem_full.objs.lock().unwrap();
+        g.retain(|m| m.key != "data/part_b.parquet");
+        g.push(ObjectMetaInfo { key: "data/0000-uuid.parquet".into(), size: pq_late.len() as u64, last_modified_ms: None });
+    }
+    let mut fs2 = mk_src(mem_full);
+    let (fsp1, fcur1) = fs2.next_split(&fspec, Some(&fcur0), 100).unwrap().expect("must find part_c");
+    assert!(String::from_utf8_lossy(&fsp1.payload).contains("data/part_c.parquet"));
+    assert!(fs2.next_split(&fspec, Some(&fcur1), 100).unwrap().is_none());
+
+    // 5. Corrupt SplitCursor fails closed with Protocol
+    assert!(matches!(
+        fs2.next_split(&fspec, Some(&SplitCursor(b"not_json".to_vec())), 100),
+        Err(ConnectorError::Protocol(_))
+    ));
+
+    // 6. R3C-P1-11: SyncIcebergV2Source declares `deltaring.incremental_lineage = snapshot`
+    let ice_dir = ScopedTempDir::new("r3_ice_lineage");
+    let ice_be: Arc<dyn SyncObjectBackend> = Arc::new(LocalFsBackend::open_or_create(ice_dir.path()).unwrap());
+    let mut ice_cm = SyncIcebergV2Committer::open_or_create(Arc::clone(&ice_be), "lin_tbl", Vec::new()).unwrap();
+    let ice_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+    let ice_rb = RecordBatch::try_new(ice_schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+    ice_cm.commit_append_batches(1, 1_700_000_000_000, &[ice_rb]).unwrap();
+    let ice_tid = TableId::new("default", "lin_tbl");
+    let mut ice_src = SyncIcebergV2Source::open(ice_be, ice_tid.clone()).unwrap();
+    let ice_spec = ice_src.table_spec(&ice_tid).unwrap();
+    assert_eq!(ice_spec.properties.get("deltaring.incremental_lineage").map(String::as_str), Some("snapshot"));
+}
+
+#[test]
+fn r3c_p0_5_http_ssrf_obfuscated_hosts_fail_closed_allowlist_and_olap_yaml_wiring() {
+    // 1. Live redirect SSRF blocks obfuscated metadata/link-local/0-net hosts & whitespace-only allowlist fails closed
+    let bad_locs = [
+        "http://metadata.google.internal./latest/meta-data/",
+        "http://[fe80::1%25eth0]/latest/meta-data/",
+        "http://0251.0376.0251.0376/latest/meta-data/",
+        "http://169.254.43518/latest/meta-data/",
+        "http://0xa9.0xfe.0xa9.0xfe/latest/meta-data/",
+        "http://025177524776/latest/meta-data/",
+        "http://0.0/latest/meta-data/",
+    ];
+    let fe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fe_addr = fe.local_addr().unwrap();
+    let be = TcpListener::bind("127.0.0.1:0").unwrap();
+    let be_addr = be.local_addr().unwrap();
+
+    let fe_thr = thread::spawn(move || {
+        for loc in bad_locs {
+            let (mut s, _) = fe.accept().unwrap();
+            let _ = read_http_req_basic(&mut s, false);
+            write_http_resp(&mut s, 307, &[("Location", loc)], b"");
+        }
+        // Final redirect to real loopback BE for whitespace-only allowlist fail-closed check
+        let (mut s, _) = fe.accept().unwrap();
+        let _ = read_http_req_basic(&mut s, false);
+        let loc = format!("http://{be_addr}/ok");
+        write_http_resp(&mut s, 307, &[("Location", loc.as_str())], b"");
+    });
+
+    let cli = SyncHttpClient::new(HttpClientConfig::default())
+        .unwrap()
+        .with_cross_origin_redirect_auth(true)
+        .with_forbid_link_local_redirects(true);
+    for loc in bad_locs {
+        let err = cli
+            .send(HttpMethod::Put, &format!("http://{fe_addr}/fe"), &HttpAuth::None, &[], b"")
+            .unwrap_err();
+        assert!(
+            matches!(err, LakehouseError::InvalidInput(_)) && err.to_string().contains("link-local"),
+            "expected link-local SSRF block for {loc}, got {err:?}"
+        );
+    }
+
+    // Whitespace-only allowlist MUST fail closed in SyncHttpClient AND fail fast in HttpStarRocksTransport
+    let cli_ws = SyncHttpClient::new(HttpClientConfig::default())
+        .unwrap()
+        .with_cross_origin_redirect_auth(true)
+        .with_redirect_host_allowlist(vec!["   ".into(), "...".into()]);
+    let err_ws = cli_ws
+        .send(HttpMethod::Put, &format!("http://{fe_addr}/fe"), &HttpAuth::None, &[], b"")
+        .unwrap_err();
+    assert!(
+        matches!(err_ws, LakehouseError::InvalidInput(_)) && err_ws.to_string().contains("allowlist"),
+        "whitespace-only allowlist must fail closed: {err_ws:?}"
+    );
+    fe_thr.join().unwrap();
+    drop(be);
+
+    assert!(matches!(
+        HttpStarRocksTransport::new(
+            HttpStarRocksConfig::new("http://127.0.0.1:8030", "db", "t", "root", "")
+                .with_be_host_allowlist(vec!["   ".into(), ".".into()])
+        ),
+        Err(LakehouseError::InvalidInput(_))
+    ));
+
+    // 2. YAML parsing & factory_m2 open_table_sink wiring for BOTH StarRocks and Doris `be_host_allowlist`
+    for kind in ["starrocks", "doris"] {
+        let yaml_ok = [
+            "version: 1",
+            &format!("name: olap_allowlist_{kind}"),
+            "read_mode: full_snapshot",
+            "write_mode: append",
+            "source:",
+            "  kind: files",
+            "  path: /tmp/in",
+            "  prefix: data",
+            "  format: parquet",
+            "  table: ev",
+            "sink:",
+            &format!("  kind: {kind}"),
+            "  fe_http_addr: http://127.0.0.1:8030",
+            "  be_host_allowlist:",
+            "    - be1.internal.:8040",
+            "    - be2.internal",
+            "  user: root",
+            "  database: db",
+            "state:",
+            "  checkpoint_dir: /tmp/ckpt",
+        ]
+        .join("\n");
+        let (parsed, _) = parse_job_yaml_unexpanded(&yaml_ok).expect("parse OLAP YAML with be_host_allowlist");
+        match &parsed.sink {
+            SinkConfig::Starrocks { be_host_allowlist, .. } | SinkConfig::Doris { be_host_allowlist, .. } => {
+                assert_eq!(be_host_allowlist, &vec!["be1.internal.:8040".to_string(), "be2.internal".to_string()]);
+            }
+            other => panic!("unexpected sink config: {other:?}"),
+        }
+        assert!(open_table_sink(&parsed.sink, &TableId::new("db", "ev"), &["id".into()], 1).is_ok());
+
+        // Whitespace-only YAML `be_host_allowlist` MUST fail closed through factory_m2 -> HttpStarRocksTransport::new!
+        let yaml_bad = yaml_ok
+            .replace("be1.internal.:8040", "\"   \"")
+            .replace("be2.internal", "\"...\"");
+        let (parsed_bad, _) = parse_job_yaml_unexpanded(&yaml_bad).expect("parse bad allowlist YAML");
+        assert!(
+            matches!(
+                open_table_sink(&parsed_bad.sink, &TableId::new("db", "ev"), &["id".into()], 1),
+                Err(ConnectorError::InvalidInput(_))
+            ),
+            "open_table_sink must wire & reject empty-normalized be_host_allowlist for {kind}"
+        );
+    }
+}
+
+#[test]
+fn r3c_p1_3_iceberg_rest_oauth2_single_flight_invalidation_race_and_saturating_ttl() {
+    use std::sync::mpsc;
+
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx_in_flight, rx_in_flight) = mpsc::channel::<()>();
+    let (tx_release, rx_release) = mpsc::channel::<()>();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+
+    let srv = thread::spawn(move || {
+        // Call 1 (T1): blocks until main thread fires `invalidate()`, then returns stale T1 with i64::MAX TTL
+        // Call 2 (T2): returns fresh T2 with i64::MAX TTL (proving T1 was NOT cached & i64::MAX doesn't overflow!)
+        for step in 0..2 {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = read_http_req_basic(&mut s, false);
+            calls_srv.fetch_add(1, Ordering::SeqCst);
+            if step == 0 {
+                tx_in_flight.send(()).unwrap();
+                rx_release.recv().unwrap();
+                let body = format!(r#"{{"access_token":"TOK_STALE_1","expires_in":{}}}"#, i64::MAX);
+                write_http_resp(&mut s, 200, &[], body.as_bytes());
+            } else {
+                let body = format!(r#"{{"access_token":"TOK_FRESH_2","expires_in":{}}}"#, i64::MAX);
+                write_http_resp(&mut s, 200, &[], body.as_bytes());
+            }
+        }
+    });
+
+    let http = SyncHttpClient::new(HttpClientConfig::default()).unwrap();
+    let auth = RestAuthProvider::oauth2(
+        OAuth2ClientConfig {
+            token_uri: format!("http://{addr}/v1/oauth/tokens"),
+            client_id: "cli".into(),
+            client_secret: "sec".into(),
+            scope: None,
+        },
+        http,
+    );
+
+    // Thread A initiates refresh (will receive TOK_STALE_1)
+    let auth_a = auth.clone();
+    let url = format!("http://{addr}/v1/config");
+    let url_a = url.clone();
+    let thr_a = thread::spawn(move || {
+        auth_a.headers_for_request(HttpMethod::Get, &url_a, &[], b"").unwrap()
+    });
+
+    // Wait until Thread A is inside the token HTTP call, then invalidate!
+    rx_in_flight.recv().unwrap();
+    auth.invalidate();
+    tx_release.send(()).unwrap();
+
+    let hdrs_a = thr_a.join().unwrap();
+    assert_eq!(hdrs_a[0].1, "Bearer TOK_STALE_1");
+
+    // Because `invalidate()` bumped generation while Thread A was in-flight, TOK_STALE_1 MUST NOT be cached!
+    // Next callers (even concurrently!) must single-flight fetch TOK_FRESH_2 exactly once and cache it!
+    let mut workers = Vec::new();
+    for _ in 0..4 {
+        let auth_w = auth.clone();
+        let url_w = url.clone();
+        workers.push(thread::spawn(move || {
+            auth_w.headers_for_request(HttpMethod::Get, &url_w, &[], b"").unwrap()
+        }));
+    }
+    for w in workers {
+        let hdrs = w.join().unwrap();
+        assert_eq!(hdrs[0].1, "Bearer TOK_FRESH_2", "stale T1 must never poison cache over fresh T2");
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2, "expected exact 1 stale call + 1 single-flight fresh call");
+    srv.join().unwrap();
 }

@@ -7,11 +7,13 @@
 #![forbid(unsafe_code)]
 
 use std::io::{BufRead, BufReader, Read};
+use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
+use arrow_schema::{DataType, Schema, SchemaRef};
 
-use crate::clickhouse::{normalize_clickhouse_arrow_batch, ClickHouseHttpClient};
+use crate::clickhouse::{normalize_clickhouse_arrow_batch_for_schema, ClickHouseHttpClient};
 use crate::error::LakehouseError;
 use crate::http_sync::{parse_http_url, resolve_redirect_url, validate_followup_url};
 
@@ -19,16 +21,29 @@ const STREAM_BUF_BYTES: usize = 64 * 1024;
 const MAX_ERROR_BODY_BYTES: u64 = 64 * 1024;
 const MAX_STREAM_REDIRECTS: u8 = 4;
 
+fn schema_has_binary(schema: &Schema) -> bool {
+    schema.fields().iter().any(|f| {
+        matches!(
+            f.data_type(),
+            DataType::Binary
+                | DataType::LargeBinary
+                | DataType::BinaryView
+                | DataType::FixedSizeBinary(_)
+        )
+    })
+}
+
 /// Streaming iterator yielding normalized Arrow [`RecordBatch`]es directly from a live
 /// ClickHouse `FORMAT ArrowStream` HTTP response without buffering the whole payload.
 pub struct ClickHouseArrowStreamIter {
     reader: Option<StreamReader<BufReader<Box<dyn Read + Send>>>>,
+    target_schema: Option<SchemaRef>,
     done: bool,
 }
 
 impl ClickHouseArrowStreamIter {
     fn empty() -> Self {
-        Self { reader: None, done: true }
+        Self { reader: None, target_schema: None, done: true }
     }
 }
 
@@ -49,7 +64,7 @@ impl Iterator for ClickHouseArrowStreamIter {
                     if batch.num_rows() == 0 {
                         continue;
                     }
-                    match normalize_clickhouse_arrow_batch(&batch) {
+                    match normalize_clickhouse_arrow_batch_for_schema(&batch, self.target_schema.as_ref()) {
                         Ok(norm) => return Some(Ok(norm)),
                         Err(e) => {
                             self.done = true;
@@ -144,25 +159,71 @@ impl ClickHouseHttpClient {
         &mut self,
         sql: &str,
     ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
+        self.query_arrow_stream_iter_inner(sql, None)
+    }
+
+    /// Schema-aware streaming `FORMAT ArrowStream` query. Switches
+    /// `output_format_arrow_string_as_string=0` ONLY when `target_schema` contains binary types
+    /// (preserving ClickHouse 22.8 UTF-8 compatibility for non-binary tables and across fallbacks).
+    pub fn query_arrow_stream_iter_for_schema(
+        &mut self,
+        sql: &str,
+        target_schema: &SchemaRef,
+    ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
+        self.query_arrow_stream_iter_inner(sql, Some(Arc::clone(target_schema)))
+    }
+
+    /// Schema-aware `FORMAT ArrowStream` query collecting all normalized [`RecordBatch`]es.
+    pub fn query_arrow_stream_for_schema(
+        &mut self,
+        sql: &str,
+        target_schema: &SchemaRef,
+    ) -> Result<Vec<RecordBatch>, LakehouseError> {
+        self.query_arrow_stream_iter_for_schema(sql, target_schema)?.collect()
+    }
+
+    /// Schema-aware streaming `FORMAT ArrowStream` query with `SETTINGS max_block_size = <bs>`.
+    pub fn query_arrow_stream_iter_with_block_size_for_schema(
+        &mut self,
+        sql: &str,
+        max_block_size: usize,
+        target_schema: &SchemaRef,
+    ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
+        let bs = max_block_size.max(1);
+        let trimmed = sql.trim().trim_end_matches(';').trim_end();
+        let sql_with_settings = format!("{trimmed} SETTINGS max_block_size = {bs}");
+        self.query_arrow_stream_iter_inner(&sql_with_settings, Some(Arc::clone(target_schema)))
+    }
+
+    fn query_arrow_stream_iter_inner(
+        &mut self,
+        sql: &str,
+        target_schema: Option<SchemaRef>,
+    ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
         let full = format!("{sql} FORMAT ArrowStream");
+        let sas = if target_schema.as_deref().is_some_and(schema_has_binary) {
+            '0'
+        } else {
+            '1'
+        };
         let use_comp_param = !self.arrow_compression_unsupported
             && self.cached_caps.is_none_or(|c| c.supports_arrow_compression_setting());
         let suffix = if use_comp_param {
-            "/?output_format_arrow_compression_method=none&output_format_arrow_string_as_string=1"
+            format!(
+                "/?output_format_arrow_compression_method=none&output_format_arrow_string_as_string={sas}"
+            )
         } else {
-            "/?output_format_arrow_string_as_string=1"
+            format!("/?output_format_arrow_string_as_string={sas}")
         };
-        match self.query_arrow_stream_iter_with_suffix(&full, suffix) {
+        match self.query_arrow_stream_iter_with_suffix(&full, &suffix, target_schema.clone()) {
             Err(LakehouseError::Transport(ref msg))
                 if use_comp_param
                     && msg.contains("output_format_arrow_compression_method")
                     && (msg.contains("Unknown setting") || msg.contains("UNKNOWN_SETTING")) =>
             {
                 self.arrow_compression_unsupported = true;
-                self.query_arrow_stream_iter_with_suffix(
-                    &full,
-                    "/?output_format_arrow_string_as_string=1",
-                )
+                let fallback = format!("/?output_format_arrow_string_as_string={sas}");
+                self.query_arrow_stream_iter_with_suffix(&full, &fallback, target_schema)
             }
             other => other,
         }
@@ -172,6 +233,7 @@ impl ClickHouseHttpClient {
         &mut self,
         full_sql: &str,
         suffix: &str,
+        target_schema: Option<SchemaRef>,
     ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
         let count = self.endpoints.len();
         let mut last_err = None;
@@ -196,6 +258,7 @@ impl ClickHouseHttpClient {
                     })?;
                     return Ok(ClickHouseArrowStreamIter {
                         reader: Some(sr),
+                        target_schema,
                         done: false,
                     });
                 }

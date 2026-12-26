@@ -269,20 +269,20 @@ pub(crate) fn open_olap_table_sink(
     pipeline_id: u32,
     drop_policy: deltaring_connector::DropColumnPolicy,
 ) -> Result<Box<dyn ManagedTableSink>, ConnectorError> {
-    let (dialect, fe_http, fail_http, fe_my_port, fail_my, user, pass, part, conn_ms, io_ms, tls) = match cfg {
+    let (dialect, fe_http, fail_http, be_allow, fe_my_port, fail_my, user, pass, part, conn_ms, io_ms, tls) = match cfg {
         SinkConfig::Starrocks {
-            fe_http_addr, failover_fe_http_addrs, fe_mysql_port, failover_fe_mysql_addrs,
+            fe_http_addr, failover_fe_http_addrs, be_host_allowlist, fe_mysql_port, failover_fe_mysql_addrs,
             user, password, partition_by_date, connect_timeout_ms, io_timeout_ms, tls, ..
         } => (
-            crate::olap::OlapDialect::StarRocks, fe_http_addr, failover_fe_http_addrs,
+            crate::olap::OlapDialect::StarRocks, fe_http_addr, failover_fe_http_addrs, be_host_allowlist,
             *fe_mysql_port, failover_fe_mysql_addrs, user, password.as_ref(),
             partition_by_date.clone(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref(),
         ),
         SinkConfig::Doris {
-            fe_http_addr, failover_fe_http_addrs, fe_mysql_port, failover_fe_mysql_addrs,
+            fe_http_addr, failover_fe_http_addrs, be_host_allowlist, fe_mysql_port, failover_fe_mysql_addrs,
             user, password, partition_by_date, connect_timeout_ms, io_timeout_ms, tls, ..
         } => (
-            crate::olap::OlapDialect::Doris, fe_http_addr, failover_fe_http_addrs,
+            crate::olap::OlapDialect::Doris, fe_http_addr, failover_fe_http_addrs, be_host_allowlist,
             *fe_mysql_port, failover_fe_mysql_addrs, user, password.as_ref(),
             partition_by_date.clone(), *connect_timeout_ms, *io_timeout_ms, tls.as_ref(),
         ),
@@ -293,7 +293,8 @@ pub(crate) fn open_olap_table_sink(
     let mut hcfg = crate::olap::HttpStarRocksConfig::new(
         fe_http, &target_table.namespace, &target_table.name, user, pass.map_or("", |p| p.as_str()),
     )
-    .with_failover_fe_addrs(fail_http.clone());
+    .with_failover_fe_addrs(fail_http.clone())
+    .with_be_host_allowlist(be_allow.clone());
     hcfg.connect_timeout = Duration::from_millis(conn_ms.max(100));
     hcfg.io_timeout = Duration::from_millis(io_ms.max(100));
     hcfg.tls = tls.cloned();

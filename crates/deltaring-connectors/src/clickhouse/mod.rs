@@ -21,9 +21,16 @@ mod stream_read;
 
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch};
+use arrow_array::builder::{
+    StringViewBuilder, Time32MillisecondBuilder, Time32SecondBuilder, Time64MicrosecondBuilder,
+    Time64NanosecondBuilder,
+};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, BinaryViewArray, Date64Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, StringArray, StringViewArray, TimestampMillisecondArray,
+};
 use arrow_cast::{cast_with_options, CastOptions};
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 
 use crate::error::LakehouseError;
 
@@ -110,11 +117,21 @@ pub fn cast_batch_for_clickhouse_arrow(batch: &RecordBatch) -> Result<RecordBatc
 /// Normalizes ClickHouse `ArrowStream` output (`Utf8`/`LargeUtf8` -> `Utf8View`, `Binary` -> `BinaryView`).
 /// Short-circuits with zero allocation when no column requires casting.
 pub fn normalize_clickhouse_arrow_batch(batch: &RecordBatch) -> Result<RecordBatch, LakehouseError> {
+    normalize_clickhouse_arrow_batch_for_schema(batch, None)
+}
+
+/// Schema-aware ClickHouse `ArrowStream` normalizer handling `BinaryView`, UTF-8 validated
+/// `Binary -> Utf8View` (when `output_format_arrow_string_as_string=0`), `Timestamp(ms) -> Date64`,
+/// and `String/Binary -> Time32/Time64`. Short-circuits with zero allocation when aligned.
+pub fn normalize_clickhouse_arrow_batch_for_schema(
+    batch: &RecordBatch,
+    target_schema: Option<&SchemaRef>,
+) -> Result<RecordBatch, LakehouseError> {
     let needs_cast = batch.schema().fields().iter().any(|f| {
-        matches!(
-            f.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-        )
+        let tdt = target_schema
+            .and_then(|ts| ts.field_with_name(f.name()).ok())
+            .map(|tf| tf.data_type());
+        column_needs_normalization(f.data_type(), tdt)
     });
     if !needs_cast {
         return Ok(batch.clone());
@@ -123,20 +140,226 @@ pub fn normalize_clickhouse_arrow_batch(batch: &RecordBatch) -> Result<RecordBat
     let mut fields = Vec::with_capacity(batch.num_columns());
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(batch.num_columns());
     for (i, f) in batch.schema().fields().iter().enumerate() {
-        let target_dt = match f.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 => Some(DataType::Utf8View),
-            DataType::Binary | DataType::LargeBinary => Some(DataType::BinaryView),
-            _ => None,
-        };
-        if let Some(dt) = target_dt {
-            fields.push(Arc::new(Field::new(f.name(), dt.clone(), f.is_nullable())));
-            cols.push(cast_with_options(batch.column(i), &dt, &opts)?);
-        } else {
+        let tdt = target_schema
+            .and_then(|ts| ts.field_with_name(f.name()).ok())
+            .map(|tf| tf.data_type());
+        let (out_dt, out_col) = normalize_column_for_target(batch.column(i), f.name(), f.data_type(), tdt, &opts)?;
+        if &out_dt == f.data_type() {
             fields.push(Arc::clone(f));
-            cols.push(Arc::clone(batch.column(i)));
+        } else {
+            fields.push(Arc::new(Field::new(f.name(), out_dt, f.is_nullable())));
         }
+        cols.push(out_col);
     }
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), cols)?)
+}
+
+fn is_str_or_bin(dt: &DataType) -> bool {
+    matches!(
+        dt,
+        DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Utf8View
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::BinaryView
+    )
+}
+
+fn column_needs_normalization(cur_dt: &DataType, target_dt: Option<&DataType>) -> bool {
+    match target_dt {
+        Some(tdt) if tdt == cur_dt => false,
+        Some(
+            DataType::BinaryView
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)
+            | DataType::Utf8View
+            | DataType::Utf8
+            | DataType::LargeUtf8
+            | DataType::Time32(_)
+            | DataType::Time64(_),
+        ) => is_str_or_bin(cur_dt),
+        Some(DataType::Date64) => matches!(cur_dt, DataType::Timestamp(_, _) | DataType::Date32),
+        _ => matches!(
+            cur_dt,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
+        ),
+    }
+}
+
+fn normalize_column_for_target(
+    col: &ArrayRef,
+    col_name: &str,
+    cur_dt: &DataType,
+    target_dt: Option<&DataType>,
+    opts: &CastOptions<'_>,
+) -> Result<(DataType, ArrayRef), LakehouseError> {
+    match target_dt {
+        Some(tdt) if tdt == cur_dt => Ok((cur_dt.clone(), Arc::clone(col))),
+        Some(
+            tdt @ (DataType::BinaryView
+            | DataType::Binary
+            | DataType::LargeBinary
+            | DataType::FixedSizeBinary(_)),
+        ) if is_str_or_bin(cur_dt) => Ok((tdt.clone(), cast_with_options(col, tdt, opts)?)),
+        Some(tdt @ (DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8))
+            if matches!(cur_dt, DataType::Binary | DataType::LargeBinary | DataType::BinaryView) =>
+        {
+            let uv = binary_col_to_utf8_view(col, col_name)?;
+            if tdt == &DataType::Utf8View {
+                Ok((DataType::Utf8View, uv))
+            } else {
+                Ok((tdt.clone(), cast_with_options(&uv, tdt, opts)?))
+            }
+        }
+        Some(tdt @ (DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8))
+            if matches!(cur_dt, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) =>
+        {
+            Ok((tdt.clone(), cast_with_options(col, tdt, opts)?))
+        }
+        Some(DataType::Date64) if matches!(cur_dt, DataType::Timestamp(TimeUnit::Millisecond, _)) => {
+            let a = col.as_any().downcast_ref::<TimestampMillisecondArray>().unwrap();
+            Ok((DataType::Date64, Arc::new(Date64Array::new(a.values().clone(), a.nulls().cloned()))))
+        }
+        Some(DataType::Date64) if matches!(cur_dt, DataType::Timestamp(_, _) | DataType::Date32) => {
+            Ok((DataType::Date64, cast_with_options(col, &DataType::Date64, opts)?))
+        }
+        Some(tdt @ (DataType::Time32(_) | DataType::Time64(_))) if is_str_or_bin(cur_dt) => {
+            Ok((tdt.clone(), parse_time_col_from_str_or_bin(col, col_name, tdt)?))
+        }
+        _ => match cur_dt {
+            DataType::Utf8 | DataType::LargeUtf8 => {
+                Ok((DataType::Utf8View, cast_with_options(col, &DataType::Utf8View, opts)?))
+            }
+            DataType::Binary | DataType::LargeBinary => {
+                Ok((DataType::BinaryView, cast_with_options(col, &DataType::BinaryView, opts)?))
+            }
+            _ => Ok((cur_dt.clone(), Arc::clone(col))),
+        },
+    }
+}
+
+fn binary_col_to_utf8_view(col: &ArrayRef, col_name: &str) -> Result<ArrayRef, LakehouseError> {
+    let n = col.len();
+    let mut b = StringViewBuilder::with_capacity(n);
+    for i in 0..n {
+        if col.is_null(i) {
+            b.append_null();
+            continue;
+        }
+        let raw: &[u8] = match col.data_type() {
+            DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().unwrap().value(i),
+            DataType::LargeBinary => col.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(i),
+            DataType::BinaryView => col.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(i),
+            _ => unreachable!(),
+        };
+        let s = std::str::from_utf8(raw).map_err(|e| {
+            LakehouseError::InvalidInput(format!(
+                "invalid UTF-8 in ClickHouse string column '{col_name}' row {i}: {e}"
+            ))
+        })?;
+        b.append_value(s);
+    }
+    Ok(Arc::new(b.finish()))
+}
+
+fn extract_str_cell<'a>(col: &'a ArrayRef, col_name: &str, row: usize) -> Result<&'a str, LakehouseError> {
+    match col.data_type() {
+        DataType::Utf8 => Ok(col.as_any().downcast_ref::<StringArray>().unwrap().value(row)),
+        DataType::LargeUtf8 => Ok(col.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row)),
+        DataType::Utf8View => Ok(col.as_any().downcast_ref::<StringViewArray>().unwrap().value(row)),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => {
+            let raw: &[u8] = match col.data_type() {
+                DataType::Binary => col.as_any().downcast_ref::<BinaryArray>().unwrap().value(row),
+                DataType::LargeBinary => col.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row),
+                DataType::BinaryView => col.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row),
+                _ => unreachable!(),
+            };
+            std::str::from_utf8(raw).map_err(|e| {
+                LakehouseError::InvalidInput(format!("invalid UTF-8 in ClickHouse time column '{col_name}' row {row}: {e}"))
+            })
+        }
+        other => Err(LakehouseError::InvalidInput(format!("unsupported source type {other:?} for ClickHouse time column '{col_name}'"))),
+    }
+}
+
+fn parse_hms_to_time_units(raw: &str, scale_digits: usize, div: i64) -> Result<i64, LakehouseError> {
+    let s = raw.trim();
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let mut parts = rest.split(':');
+    let (Some(hs), Some(ms), Some(ss), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return Err(LakehouseError::InvalidInput(format!("invalid ClickHouse time literal '{raw}'")));
+    };
+    let (sec_part, frac_part) = ss.split_once('.').unwrap_or((ss, ""));
+    let h: i64 = hs.parse().map_err(|_| LakehouseError::InvalidInput(format!("invalid ClickHouse time hours '{raw}'")))?;
+    let m: i64 = ms.parse().map_err(|_| LakehouseError::InvalidInput(format!("invalid ClickHouse time minutes '{raw}'")))?;
+    let sec: i64 = sec_part.parse().map_err(|_| LakehouseError::InvalidInput(format!("invalid ClickHouse time seconds '{raw}'")))?;
+    if h < 0 || !(0..60).contains(&m) || !(0..60).contains(&sec) {
+        return Err(LakehouseError::InvalidInput(format!("out-of-range ClickHouse time '{raw}'")));
+    }
+    let mut frac = 0i64;
+    if scale_digits > 0 && !frac_part.is_empty() {
+        if !frac_part.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(LakehouseError::InvalidInput(format!("invalid ClickHouse time fraction '{raw}'")));
+        }
+        let take = frac_part.len().min(scale_digits);
+        frac = frac_part[..take].parse::<i64>().unwrap_or(0);
+        for _ in take..scale_digits {
+            frac = frac.saturating_mul(10);
+        }
+    }
+    let total = h.checked_mul(3600)
+        .and_then(|v| v.checked_add(m * 60))
+        .and_then(|v| v.checked_add(sec))
+        .and_then(|v| v.checked_mul(div))
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| LakehouseError::InvalidInput(format!("ClickHouse time overflow '{raw}'")))?;
+    Ok(if neg { -total } else { total })
+}
+
+fn parse_time_col_from_str_or_bin(col: &ArrayRef, col_name: &str, target_dt: &DataType) -> Result<ArrayRef, LakehouseError> {
+    let n = col.len();
+    match target_dt {
+        DataType::Time32(TimeUnit::Second) => {
+            let mut b = Time32SecondBuilder::with_capacity(n);
+            for i in 0..n {
+                if col.is_null(i) { b.append_null(); continue; }
+                let v = parse_hms_to_time_units(extract_str_cell(col, col_name, i)?, 0, 1)?;
+                b.append_value(i32::try_from(v).map_err(|_| LakehouseError::InvalidInput(format!("Time32(Second) overflow: {v}")))?);
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Time32(TimeUnit::Millisecond) => {
+            let mut b = Time32MillisecondBuilder::with_capacity(n);
+            for i in 0..n {
+                if col.is_null(i) { b.append_null(); continue; }
+                let v = parse_hms_to_time_units(extract_str_cell(col, col_name, i)?, 3, 1_000)?;
+                b.append_value(i32::try_from(v).map_err(|_| LakehouseError::InvalidInput(format!("Time32(Millisecond) overflow: {v}")))?);
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let mut b = Time64MicrosecondBuilder::with_capacity(n);
+            for i in 0..n {
+                if col.is_null(i) { b.append_null(); continue; }
+                b.append_value(parse_hms_to_time_units(extract_str_cell(col, col_name, i)?, 6, 1_000_000)?);
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let mut b = Time64NanosecondBuilder::with_capacity(n);
+            for i in 0..n {
+                if col.is_null(i) { b.append_null(); continue; }
+                b.append_value(parse_hms_to_time_units(extract_str_cell(col, col_name, i)?, 9, 1_000_000_000)?);
+            }
+            Ok(Arc::new(b.finish()))
+        }
+        other => Err(LakehouseError::InvalidInput(format!("unexpected ClickHouse time target {other:?}"))),
+    }
 }
 
 #[cfg(test)]
@@ -211,5 +434,62 @@ mod tests {
         let norm = normalize_clickhouse_arrow_batch(&batch).unwrap();
         assert!(Arc::ptr_eq(batch.column(0), norm.column(0)));
         assert!(Arc::ptr_eq(batch.column(1), norm.column(1)));
+    }
+
+    #[test]
+    fn normalize_for_schema_decodes_binary_utf8_date64_time_and_rejects_bad_utf8() {
+        let target = Arc::new(Schema::new(vec![
+            Field::new("raw", DataType::BinaryView, true),
+            Field::new("txt", DataType::Utf8View, true),
+            Field::new("d64", DataType::Date64, true),
+            Field::new("t_s", DataType::Time32(TimeUnit::Second), true),
+            Field::new("t_ms", DataType::Time32(TimeUnit::Millisecond), true),
+            Field::new("t_us", DataType::Time64(TimeUnit::Microsecond), true),
+            Field::new("t_ns", DataType::Time64(TimeUnit::Nanosecond), true),
+        ]));
+        let wire_schema = Arc::new(Schema::new(vec![
+            Field::new("raw", DataType::Binary, true),
+            Field::new("txt", DataType::Binary, true),
+            Field::new("d64", DataType::Timestamp(TimeUnit::Millisecond, None), true),
+            Field::new("t_s", DataType::Binary, true),
+            Field::new("t_ms", DataType::Binary, true),
+            Field::new("t_us", DataType::Binary, true),
+            Field::new("t_ns", DataType::Binary, true),
+        ]));
+        let wire = RecordBatch::try_new(
+            wire_schema,
+            vec![
+                Arc::new(BinaryArray::from(vec![Some(b"\xFF\x00\xFE".as_slice()), None])),
+                Arc::new(BinaryArray::from(vec![Some(b"hello".as_slice()), None])),
+                Arc::new(TimestampMillisecondArray::from(vec![Some(1_768_471_200_123), None])),
+                Arc::new(BinaryArray::from(vec![Some(b"01:01:01".as_slice()), None])),
+                Arc::new(BinaryArray::from(vec![Some(b"12:34:56.789".as_slice()), None])),
+                Arc::new(BinaryArray::from(vec![Some(b"-01:01:01.000005".as_slice()), None])),
+                Arc::new(BinaryArray::from(vec![Some(b"00:00:01.000000007".as_slice()), None])),
+            ],
+        )
+        .unwrap();
+        let out = normalize_clickhouse_arrow_batch_for_schema(&wire, Some(&target)).unwrap();
+        assert_eq!(out.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap().value(0), b"\xFF\x00\xFE");
+        assert_eq!(out.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "hello");
+        assert_eq!(out.column(2).as_any().downcast_ref::<Date64Array>().unwrap().value(0), 1_768_471_200_123);
+        assert_eq!(out.column(3).as_any().downcast_ref::<Time32SecondArray>().unwrap().value(0), 3661);
+        assert_eq!(out.column(4).as_any().downcast_ref::<Time32MillisecondArray>().unwrap().value(0), 45_296_789);
+        assert_eq!(out.column(5).as_any().downcast_ref::<Time64MicrosecondArray>().unwrap().value(0), -3_661_000_005);
+        assert_eq!(out.column(6).as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(0), 1_000_000_007);
+        for c in 0..7 {
+            assert!(out.column(c).is_null(1));
+        }
+
+        let bad_utf8_target = Arc::new(Schema::new(vec![Field::new("txt", DataType::Utf8View, false)]));
+        let bad_utf8_wire = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("txt", DataType::Binary, false)])),
+            vec![Arc::new(BinaryArray::from(vec![b"\xFF\xFE".as_slice()]))],
+        )
+        .unwrap();
+        assert!(matches!(
+            normalize_clickhouse_arrow_batch_for_schema(&bad_utf8_wire, Some(&bad_utf8_target)),
+            Err(LakehouseError::InvalidInput(_))
+        ));
     }
 }

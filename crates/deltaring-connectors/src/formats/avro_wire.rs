@@ -134,11 +134,24 @@ fn decode_atom<'a>(b: &'a [u8], p: &mut usize, ty: &'a AvroType) -> Option<AvroA
         _ => return None,
     })
 }
+fn append_int_atom(col: &mut ColumnBuilder, v: i64) -> bool {
+    match col {
+        ColumnBuilder::I8(b) => i8::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        ColumnBuilder::I16(b) => i16::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        ColumnBuilder::I32(b) => i32::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        ColumnBuilder::I64(b) => { b.append_value(v); true }
+        ColumnBuilder::U8(b) => u8::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        ColumnBuilder::U16(b) => u16::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        ColumnBuilder::U32(b) => u32::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        ColumnBuilder::U64(b) => u64::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        _ => false,
+    }
+}
 fn append_atom(col: &mut ColumnBuilder, atom: AvroAtom<'_>) -> bool {
     match (atom, col) {
         (AvroAtom::Null, c) => { c.append_null(); true } (AvroAtom::Bool(v), c) => c.append_bool(v),
-        (AvroAtom::I32(v), ColumnBuilder::I32(b)) => { b.append_value(v); true } (AvroAtom::I32(v), ColumnBuilder::I64(b)) => { b.append_value(i64::from(v)); true }
-        (AvroAtom::I64(v), ColumnBuilder::I64(b)) => { b.append_value(v); true } (AvroAtom::I64(v), ColumnBuilder::I32(b)) => i32::try_from(v).ok().is_some_and(|x| { b.append_value(x); true }),
+        (AvroAtom::I32(v), c) => append_int_atom(c, i64::from(v)),
+        (AvroAtom::I64(v), c) => append_int_atom(c, v),
         (AvroAtom::F32(v), ColumnBuilder::F32(b)) => { b.append_value(v); true }
         (AvroAtom::F32(v), ColumnBuilder::F64(b)) => { b.append_value(f64::from(v)); true } (AvroAtom::F64(v), ColumnBuilder::F64(b)) => { b.append_value(v); true }
         (AvroAtom::Str(s), c) => c.append_str(s), (AvroAtom::Bytes(s), c) => c.append_bytes(&s),

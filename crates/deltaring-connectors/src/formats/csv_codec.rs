@@ -260,7 +260,9 @@ impl StreamFormatCodec for CsvCodec {
                 continue;
             };
             let parsed = self.parse_rows(text);
-            if parsed.is_empty() {
+            if parsed.is_empty() || text.trim().is_empty() {
+                builder.push_null_row(Some(DlqErrorCode::ParseError));
+                row_kinds.push(RowKind::Insert as u8);
                 continue;
             }
             let mut col_map: Option<Vec<Option<usize>>> = None;

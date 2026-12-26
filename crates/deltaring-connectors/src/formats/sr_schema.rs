@@ -13,11 +13,11 @@ use serde_json::{json, Value};
 
 use super::avro_wire::AvroWireCodec;
 use super::proto_text::{
-    compile_proto_text_to_descriptor, derive_proto_schema_from_arrow, find_message_index,
-    resolve_message_by_index,
+    compile_proto_text_to_descriptor, find_message_index, resolve_message_by_index,
 };
 use super::protobuf::ProtobufCodec;
 use super::schema_registry::RegisteredSchema;
+use super::sr_cache::{sanitize_schema_ident, unique_sanitized_ident};
 
 pub(super) enum CompiledSchema {
     Avro(Arc<AvroWireCodec>),
@@ -55,6 +55,11 @@ impl CompiledSchema {
         let msg_name = resolve_message_by_index(desc_bytes, indexes)?;
         let codec = Arc::new(ProtobufCodec::from_descriptor_set_bytes(desc_bytes, &msg_name)?);
         let mut g = by_indexes.write().unwrap_or_else(|e| e.into_inner());
+        if g.len() >= 1_024 && !g.contains_key(indexes) {
+            if let Some(evict) = g.keys().next().cloned() {
+                g.remove(&evict);
+            }
+        }
         Ok(Arc::clone(g.entry(indexes.to_vec()).or_insert(codec)))
     }
 }
@@ -166,16 +171,33 @@ fn parse_json_schema(raw: &str) -> Result<(SchemaRef, bool), ConnectorError> {
     Ok((Arc::new(Schema::new(fields)), is_cdc))
 }
 
-fn sanitize_ident(raw: &str, prefix: &str) -> String {
-    let safe: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
-        .collect();
-    if safe.is_empty() || safe.as_bytes()[0].is_ascii_digit() {
-        format!("{prefix}{safe}")
-    } else {
-        safe
+/// Derives a `proto3` message definition from an Arrow [`SchemaRef`] for `auto_register` sinks.
+/// When `msg_name` is dotted (`pkg.Message`), emits `package pkg;\nmessage Message { ... }`.
+pub fn derive_proto_schema_from_arrow(schema: &SchemaRef, msg_name: &str) -> String {
+    let mut s = String::from("syntax = \"proto3\";\n");
+    let (ns_opt, short_name, _) = split_qualified_name(msg_name);
+    if let Some(pkg) = ns_opt {
+        s.push_str(&format!("package {pkg};\n"));
     }
+    s.push_str(&format!("message {short_name} {{\n"));
+    let mut used = HashSet::with_capacity(schema.fields().len());
+    for (i, f) in schema.fields().iter().enumerate() {
+        let pt = match f.data_type() {
+            DataType::Boolean => "bool",
+            DataType::Int32 | DataType::Int16 | DataType::Int8 => "int32",
+            DataType::Int64 => "int64",
+            DataType::UInt32 | DataType::UInt16 | DataType::UInt8 => "uint32",
+            DataType::UInt64 => "uint64",
+            DataType::Float32 => "float",
+            DataType::Float64 => "double",
+            DataType::Binary | DataType::BinaryView | DataType::LargeBinary => "bytes",
+            _ => "string",
+        };
+        let fname = unique_sanitized_ident(f.name(), "f_", &mut used);
+        s.push_str(&format!("  {pt} {fname} = {};\n", i + 1));
+    }
+    s.push('}');
+    s
 }
 
 /// Splits a possibly dotted qualified name (`com.acme.Order`) into `(Some("com.acme"), "Order", "com.acme.Order")`.
@@ -185,9 +207,9 @@ fn split_qualified_name(raw_name: &str) -> (Option<String>, String, String) {
         let ns_parts: Vec<String> = raw_ns
             .split('.')
             .filter(|s| !s.is_empty())
-            .map(|s| sanitize_ident(s, "ns_"))
+            .map(|s| sanitize_schema_ident(s, "ns_"))
             .collect();
-        let msg = sanitize_ident(raw_msg, "Rec_");
+        let msg = sanitize_schema_ident(raw_msg, "Rec_");
         if ns_parts.is_empty() {
             (None, msg.clone(), msg)
         } else {
@@ -196,7 +218,7 @@ fn split_qualified_name(raw_name: &str) -> (Option<String>, String, String) {
             (Some(ns), msg, full)
         }
     } else {
-        let msg = sanitize_ident(trimmed, "Rec_");
+        let msg = sanitize_schema_ident(trimmed, "Rec_");
         (None, msg.clone(), msg)
     }
 }
@@ -209,6 +231,7 @@ pub(super) fn derive_sr_schema(
     let (ns_opt, rec, full_name) = split_qualified_name(raw_name);
     match ty {
         SchemaRegistryType::Auto | SchemaRegistryType::Avro => {
+            let mut used = HashSet::with_capacity(schema.fields().len());
             let fields: Vec<Value> = schema
                 .fields()
                 .iter()
@@ -233,7 +256,8 @@ pub(super) fn derive_sr_schema(
                         }
                         _ => json!("string"),
                     };
-                    json!({"name": f.name(), "type": if f.is_nullable() { json!(["null", base]) } else { base }})
+                    let fname = unique_sanitized_ident(f.name(), "f_", &mut used);
+                    json!({"name": fname, "type": if f.is_nullable() { json!(["null", base]) } else { base }})
                 })
                 .collect();
             let mut obj = serde_json::Map::new();

@@ -591,25 +591,34 @@ fn p1_11_kafka_cdc_fence_cursor_queries_broker_hwm_and_resumes_without_duplicati
                         let cid_len = i16::from_be_bytes([req[8], req[9]]) as usize;
                         let mut off = 10 + cid_len + 29;
                         let tlen = i16::from_be_bytes([req[off], req[off + 1]]) as usize;
-                        off += 2 + tlen + 4;
-                        let pid = i32::from_be_bytes(req[off..off + 4].try_into().unwrap());
-                        off += 8; // pid + current_leader_epoch
-                        let foff = i64::from_be_bytes(req[off..off + 8].try_into().unwrap());
-                        offs_bg.lock().unwrap().push((pid, foff));
+                        off += 2 + tlen;
+                        let pcnt = i32::from_be_bytes(req[off..off + 4].try_into().unwrap()) as usize;
+                        off += 4;
+                        let mut req_parts = Vec::with_capacity(pcnt);
+                        for _ in 0..pcnt {
+                            let pid = i32::from_be_bytes(req[off..off + 4].try_into().unwrap());
+                            off += 8; // pid + current_leader_epoch
+                            let foff = i64::from_be_bytes(req[off..off + 8].try_into().unwrap());
+                            off += 20; // fetch_offset(8) + log_start_offset(8) + max_bytes(4)
+                            offs_bg.lock().unwrap().push((pid, foff));
+                            req_parts.push(pid);
+                        }
                         let mut b = Vec::new();
                         b.extend_from_slice(&0i32.to_be_bytes());
                         b.extend_from_slice(&0i16.to_be_bytes());
                         b.extend_from_slice(&0i32.to_be_bytes());
                         b.extend_from_slice(&1i32.to_be_bytes());
                         push_kstr(&mut b, "orders");
-                        b.extend_from_slice(&1i32.to_be_bytes());
-                        b.extend_from_slice(&pid.to_be_bytes());
-                        b.extend_from_slice(&0i16.to_be_bytes());
-                        b.extend_from_slice(&10i64.to_be_bytes());
-                        b.extend_from_slice(&10i64.to_be_bytes());
-                        b.extend_from_slice(&0i64.to_be_bytes());
-                        b.extend_from_slice(&0i32.to_be_bytes());
-                        push_kbytes(&mut b, &[]);
+                        b.extend_from_slice(&(req_parts.len() as i32).to_be_bytes());
+                        for pid in req_parts {
+                            b.extend_from_slice(&pid.to_be_bytes());
+                            b.extend_from_slice(&0i16.to_be_bytes());
+                            b.extend_from_slice(&10i64.to_be_bytes());
+                            b.extend_from_slice(&10i64.to_be_bytes());
+                            b.extend_from_slice(&0i64.to_be_bytes());
+                            b.extend_from_slice(&0i32.to_be_bytes());
+                            push_kbytes(&mut b, &[]);
+                        }
                         b
                     }
                     _ => break,

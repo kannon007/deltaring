@@ -74,6 +74,13 @@ pub struct PartitionFetchResponse {
     pub aborted_txns: Vec<AbortedTxnRange>, pub record_bytes: Vec<u8>,
 }
 
+impl PartitionFetchResponse {
+    #[inline]
+    pub fn effective_watermark(&self, read_committed: bool) -> i64 {
+        if read_committed && self.last_stable_offset >= 0 { self.last_stable_offset } else { self.high_watermark }
+    }
+}
+
 pub struct KafkaBrokerConn {
     stream: BufferedTransport,
     client_id: String,

@@ -17,9 +17,9 @@ use prost_types::{
 
 use super::columnar::RowBatchBuilder;
 use super::protobuf_wire::{
-    append_decoded_val, append_zero_default, decode_packed_wire_values, decode_wire_value,
-    encode_arrow_field, packable_scalar_wire_type, pb_type_to_arrow, read_varint, skip_wire_field,
-    DecodedVal, ProtoFieldDef,
+    append_decoded_val, append_empty_repeated, append_zero_default, decode_packed_wire_values,
+    decode_wire_value, encode_arrow_field, packable_scalar_wire_type, pb_type_to_arrow,
+    read_varint, skip_wire_field, DecodedVal, ProtoFieldDef,
 };
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
 
@@ -43,7 +43,7 @@ impl ProtobufCodec {
             ConnectorError::InvalidInput(format!("invalid FileDescriptorSet bytes: {e}"))
         })?;
         let target = message_name.trim().trim_start_matches('.');
-        let desc = find_message_descriptor(&fds, target).ok_or_else(|| {
+        let (desc, is_proto3) = find_message_descriptor(&fds, target).ok_or_else(|| {
             ConnectorError::InvalidInput(format!(
                 "protobuf message '{message_name}' not found in FileDescriptorSet"
             ))
@@ -62,19 +62,30 @@ impl ProtobufCodec {
             let pb_type = PbType::try_from(f.r#type.unwrap_or(0)).map_err(|_| {
                 ConnectorError::InvalidInput(format!("unsupported protobuf field type on '{name}'"))
             })?;
-            let arrow_type = pb_type_to_arrow(pb_type)?;
             let repeated = f.label == Some(Label::Repeated as i32);
+            let is_map_entry =
+                repeated && pb_type == PbType::Message && f.type_name.as_deref() == Some("map_entry");
+            let arrow_type = if repeated && !is_map_entry {
+                arrow_schema::DataType::Utf8View
+            } else {
+                pb_type_to_arrow(pb_type)?
+            };
+            let implicit_presence = is_proto3
+                && !repeated
+                && f.proto3_optional != Some(true)
+                && f.oneof_index.is_none()
+                && pb_type != PbType::Message;
             let idx = fields.len();
             by_tag.insert(num as u32, idx);
             by_name.insert(name.clone(), idx);
-            arrow_fields.push(Field::new(name.clone(), arrow_type.clone(), true));
+            arrow_fields.push(Field::new(name.clone(), arrow_type, true));
             fields.push(ProtoFieldDef {
                 number: num as u32,
                 name,
                 pb_type,
-                arrow_type,
-                nullable: true,
+                implicit_presence,
                 repeated,
+                is_map_entry,
             });
         }
         Ok(Self {
@@ -198,9 +209,18 @@ impl StreamFormatCodec for ProtobufCodec {
                 };
                 match &vals[pi] {
                     None => {
-                        if eff_schema.field(ci).is_nullable() && self.fields[pi].nullable {
+                        let def = &self.fields[pi];
+                        if def.repeated && !def.is_map_entry {
+                            if !append_empty_repeated(&mut builder.cols[ci]) {
+                                dirty = true;
+                            }
+                        } else if def.implicit_presence {
+                            if !append_zero_default(&mut builder.cols[ci], def.pb_type) {
+                                dirty = true;
+                            }
+                        } else if eff_schema.field(ci).is_nullable() {
                             builder.cols[ci].append_null();
-                        } else if !append_zero_default(&mut builder.cols[ci], &self.fields[pi].arrow_type) {
+                        } else if !append_zero_default(&mut builder.cols[ci], def.pb_type) {
                             dirty = true;
                         }
                     }
@@ -255,15 +275,46 @@ impl StreamFormatCodec for ProtobufCodec {
     }
 }
 
+pub(super) fn format_repeated_json(items: &[DecodedVal<'_>]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("[");
+    for (i, it) in items.iter().enumerate() {
+        if i > 0 { out.push(','); }
+        match it {
+            DecodedVal::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
+            DecodedVal::I32(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::I64(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::U32(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::U64(v) => { let _ = write!(&mut out, "{v}"); }
+            DecodedVal::F32(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
+            DecodedVal::F64(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
+            DecodedVal::Str(s) => {
+                let mut tmp = Vec::with_capacity(s.len() + 2);
+                super::scalar_parse::write_json_escaped_str(&mut tmp, s);
+                out.push_str(&String::from_utf8_lossy(&tmp));
+            }
+            DecodedVal::Bytes(b) => {
+                out.push('"');
+                out.push_str(&super::scalar_parse::format_binary_hex(b));
+                out.push('"');
+            }
+            DecodedVal::Repeated(sub) => out.push_str(&format_repeated_json(sub)),
+        }
+    }
+    out.push(']');
+    out
+}
+
 fn find_message_descriptor<'a>(
     fds: &'a FileDescriptorSet,
     target: &str,
-) -> Option<&'a DescriptorProto> {
+) -> Option<(&'a DescriptorProto, bool)> {
     for file in &fds.file {
         let pkg = file.package.as_deref().unwrap_or("");
+        let is_proto3 = file.syntax.as_deref() == Some("proto3");
         for msg in &file.message_type {
             if let Some(found) = search_descriptor(pkg, msg, target) {
-                return Some(found);
+                return Some((found, is_proto3));
             }
         }
     }

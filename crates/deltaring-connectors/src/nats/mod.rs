@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cdc_stream;
 pub mod connector;
 pub mod doctor;
 pub mod jetstream;
@@ -20,7 +21,8 @@ use deltaring_connector::{
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use serde::{Deserialize, Serialize};
 
-pub use connector::{NatsJetStreamCdcStream, NatsJetStreamSink, NatsJetStreamSource};
+pub use cdc_stream::NatsJetStreamCdcStream;
+pub use connector::{NatsJetStreamSink, NatsJetStreamSource};
 pub use jetstream::{
     parse_js_ack_reply, ConsumerInfo, JetStreamClient, JsAckMeta, JsApiError, JsMessage, PubAck,
     PublishBatchReport, StreamInfo,
@@ -33,9 +35,10 @@ pub use wire::{
 
 fn is_zero_u32(v: &u32) -> bool { *v == 0 }
 
-/// Checkpoint cursor persisted in [`OpaqueCursor`] with orthogonal VOQ ordering and resume floor:
-/// - 12-byte big-endian `order_key_be = [last_stream_seq: u64 BE | same_wm_sub_seq: u32 BE]`
-///   (immune to `VoqCoordinator` `sub_seq` overwrites across redeliveries)
+/// Checkpoint cursor persisted in [`OpaqueCursor`] with gap-safe VOQ ordering and resume floor:
+/// - 12-byte big-endian `order_key_be = [effective_resume_seq: u64 BE | same_wm_sub_seq: u32 BE]`
+///   so `-NAK` gaps never prematurely close `DrainedWatermark` fences while `VoqCoordinator`
+///   redeliveries remain strictly monotonic across same-watermark batches
 /// - `safe_resume_seq`: contiguous gap-safe resume floor for consumer recreation
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NatsJetStreamCursor {
@@ -84,7 +87,7 @@ impl NatsJetStreamCursor {
     pub fn to_opaque(&self) -> Result<OpaqueCursor, ConnectorError> {
         let meta = serde_json::to_vec(self).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let mut order_key = Vec::with_capacity(12);
-        order_key.extend_from_slice(&self.last_stream_seq.to_be_bytes());
+        order_key.extend_from_slice(&self.effective_resume_seq().to_be_bytes());
         order_key.extend_from_slice(&self.same_wm_sub_seq.to_be_bytes());
         Ok(OpaqueCursor::from_big_endian_with_meta(order_key, meta))
     }

@@ -368,24 +368,23 @@ fn protobuf_skip_overflow_packed_repeated_nan_inf_and_proto_text_hardening() {
     wire.push(0x1D);
     wire.extend_from_slice(&f32::INFINITY.to_le_bytes());
 
-    let dec_scalar = m_codec.decode_batch(&[(wire.as_slice(), 10)], &m_schema, 1, 1, 1).unwrap();
-    assert_eq!(dec_scalar.batch.dlq_count(), 0, "packed repeated + NaN/Inf must decode cleanly");
-    assert_eq!(dec_scalar.batch.payload.column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0), 30);
-    assert!(dec_scalar.batch.payload.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0).is_nan());
-    assert!(dec_scalar.batch.payload.column(2).as_any().downcast_ref::<Float32Array>().unwrap().value(0).is_infinite());
+    let dec_default = m_codec.decode_batch(&[(wire.as_slice(), 10)], &m_schema, 1, 1, 1).unwrap();
+    assert_eq!(dec_default.batch.dlq_count(), 0, "packed repeated + NaN/Inf must decode cleanly");
+    assert_eq!(
+        dec_default.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+        "[10,20,30]"
+    );
+    assert!(dec_default.batch.payload.column(1).as_any().downcast_ref::<Float64Array>().unwrap().value(0).is_nan());
+    assert!(dec_default.batch.payload.column(2).as_any().downcast_ref::<Float32Array>().unwrap().value(0).is_infinite());
 
-    // Packed repeated decoded into Utf8View preserves all elements as JSON array
-    let json_schema = Arc::new(Schema::new(vec![
-        Field::new("scores", DataType::Utf8View, true),
+    // Decoding a repeated field into an incompatible scalar Int32 column isolates via 1-bit DLQ (never silently drops elements).
+    let scalar_schema = Arc::new(Schema::new(vec![
+        Field::new("scores", DataType::Int32, true),
         Field::new("ratio", DataType::Float64, true),
         Field::new("fval", DataType::Float32, true),
     ]));
-    let dec_json = m_codec.decode_batch(&[(wire.as_slice(), 10)], &json_schema, 1, 1, 2).unwrap();
-    assert_eq!(dec_json.batch.dlq_count(), 0);
-    assert_eq!(
-        dec_json.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
-        "[10,20,30]"
-    );
+    let dec_bad_target = m_codec.decode_batch(&[(wire.as_slice(), 10)], &scalar_schema, 1, 1, 2).unwrap();
+    assert_eq!(dec_bad_target.batch.dlq_count(), 1);
 
     // 3) proto_text hardening: non-ASCII escape (no slice panic), MAX_PROTO_DEPTH=32, missing '}'
     let non_ascii_proto = "syntax = \"proto3\"; option note = \"hi\\中ok\"; message Ok { int64 id = 1; }";

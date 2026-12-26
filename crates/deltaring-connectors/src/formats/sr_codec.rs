@@ -19,25 +19,15 @@ use super::jsonl::{CdcJsonCodec, JsonlCodec};
 use super::proto_text::{decode_message_indexes, encode_message_indexes};
 use super::protobuf::ProtobufCodec;
 use super::schema_registry::{RegisteredSchema, SchemaRegistryClient};
+use super::sr_cache::{
+    is_valid_sr_schema_id, prepend_prefix, BoundedSrCache, TtlNegCache,
+    MAX_UNCACHED_SR_LOOKUPS_PER_BATCH,
+};
+pub use super::sr_cache::{
+    parse_wire_header, write_wire_header, CONFLUENT_HEADER_LEN, CONFLUENT_MAGIC_BYTE,
+};
 use super::sr_schema::{compile_registered, derive_sr_schema, inv, merge_batches, CompiledSchema};
 use super::{EncodedMessage, StreamFormatCodec};
-
-pub const CONFLUENT_MAGIC_BYTE: u8 = 0x00;
-pub const CONFLUENT_HEADER_LEN: usize = 5;
-
-/// Parses a Confluent 5-byte wire header `[0x00, id_be[0..4]]` directly from a slice.
-pub fn parse_wire_header(raw: &[u8]) -> Result<(u32, &[u8]), ConnectorError> {
-    if raw.len() < CONFLUENT_HEADER_LEN || raw[0] != CONFLUENT_MAGIC_BYTE {
-        return Err(inv("invalid Confluent 5-byte wire header (magic != 0x00 or len < 5)"));
-    }
-    Ok((u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]), &raw[CONFLUENT_HEADER_LEN..]))
-}
-
-/// Appends a Confluent 5-byte wire header `[0x00, id_be[0..4]]` into `out`.
-pub fn write_wire_header(out: &mut Vec<u8>, schema_id: u32) {
-    out.push(CONFLUENT_MAGIC_BYTE);
-    out.extend_from_slice(&schema_id.to_be_bytes());
-}
 
 struct SinkBinding {
     schema_id: u32,
@@ -51,7 +41,8 @@ pub struct SchemaRegistryCodec {
     configured_type: SchemaRegistryType,
     auto_register: bool,
     record_name: Option<String>,
-    compiled_by_id: RwLock<HashMap<u32, Arc<CompiledSchema>>>,
+    compiled_by_id: RwLock<BoundedSrCache<Arc<CompiledSchema>>>,
+    bad_compile_by_id: RwLock<TtlNegCache>,
     sink_state: RwLock<Option<SinkBinding>>,
     sink_init_lock: Mutex<()>,
     resolved_schema: SchemaRef,
@@ -76,12 +67,12 @@ impl SchemaRegistryCodec {
         record_name: Option<String>,
         explicit_schema: Option<SchemaRef>,
     ) -> Result<(Self, SchemaRef), ConnectorError> {
-        let mut compiled_map = HashMap::new();
+        let mut compiled_map = BoundedSrCache::with_default_cap();
         let (sink_binding, derived_schema) = match client.get_latest_opt(subject)? {
             Some(reg) => {
                 let comp = compile_registered(&reg, schema_type, record_name.as_deref())?;
                 let sch = comp.arrow_schema();
-                compiled_map.insert(reg.id, Arc::clone(&comp));
+                let _ = compiled_map.insert_or_get(reg.id, Arc::clone(&comp));
                 (Some(SinkBinding { schema_id: reg.id, compiled: comp }), Some(sch))
             }
             None if auto_register => match explicit_schema {
@@ -94,7 +85,7 @@ impl SchemaRegistryCodec {
                     let preview = RegisteredSchema { id: 0, schema_type: sr_ty.into(), schema: text.clone() };
                     let comp = compile_registered(&preview, schema_type, Some(&derived_rec))?;
                     let id = client.register_schema(subject, sr_ty, &text)?;
-                    compiled_map.insert(id, Arc::clone(&comp));
+                    let _ = compiled_map.insert_or_get(id, Arc::clone(&comp));
                     (Some(SinkBinding { schema_id: id, compiled: comp }), Some(Arc::clone(exp)))
                 }
                 None => (None, None),
@@ -110,6 +101,7 @@ impl SchemaRegistryCodec {
             auto_register,
             record_name,
             compiled_by_id: RwLock::new(compiled_map),
+            bad_compile_by_id: RwLock::new(TtlNegCache::with_default_cap()),
             sink_state: RwLock::new(sink_binding),
             sink_init_lock: Mutex::new(()),
             resolved_schema: Arc::clone(&resolved_schema),
@@ -123,14 +115,34 @@ impl SchemaRegistryCodec {
         self.sink_state.read().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.schema_id)
     }
 
+    fn is_locally_cached(&self, id: u32) -> bool {
+        self.compiled_by_id.read().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+            || self.bad_compile_by_id.read().unwrap_or_else(|e| e.into_inner()).is_negative(id)
+            || self.client.is_cached_or_known_not_found(id)
+    }
+
     fn resolve_compiled(&self, id: u32) -> Result<Arc<CompiledSchema>, ConnectorError> {
+        if !is_valid_sr_schema_id(id) {
+            return Err(inv(format!("invalid Schema Registry schema_id {id}")));
+        }
         if let Some(c) = self.compiled_by_id.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
             return Ok(Arc::clone(c));
         }
+        if self.bad_compile_by_id.read().unwrap_or_else(|e| e.into_inner()).is_negative(id) {
+            return Err(inv(format!("incompatible Schema Registry schema_id {id} (cached)")));
+        }
         let reg = self.client.get_by_id(id)?;
-        let comp = compile_registered(&reg, self.configured_type, self.record_name.as_deref())?;
+        let comp = match compile_registered(&reg, self.configured_type, self.record_name.as_deref()) {
+            Ok(c) => c,
+            Err(e @ ConnectorError::InvalidInput(_)) => {
+                self.bad_compile_by_id.write().unwrap_or_else(|e| e.into_inner()).mark_negative(id);
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        self.bad_compile_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(id);
         let mut g = self.compiled_by_id.write().unwrap_or_else(|e| e.into_inner());
-        Ok(Arc::clone(g.entry(id).or_insert(comp)))
+        Ok(Arc::clone(g.insert_or_get(id, comp)))
     }
 
     fn resolve_sink_binding(&self, batch_schema: &SchemaRef) -> Result<(u32, Arc<CompiledSchema>), ConnectorError> {
@@ -164,11 +176,11 @@ impl SchemaRegistryCodec {
             let comp = compile_registered(&ex, self.configured_type, self.record_name.as_deref())?;
             (ex.id, comp)
         };
-        self.compiled_by_id
+        let _ = self
+            .compiled_by_id
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .entry(reg_id)
-            .or_insert_with(|| Arc::clone(&comp));
+            .insert_or_get(reg_id, Arc::clone(&comp));
         *self.sink_state.write().unwrap_or_else(|e| e.into_inner()) =
             Some(SinkBinding { schema_id: reg_id, compiled: Arc::clone(&comp) });
         Ok((reg_id, comp))
@@ -206,30 +218,45 @@ impl StreamFormatCodec for SchemaRegistryCodec {
             (false, false, false, false, false);
         let (mut uniq_proto, mut uniq_cdc): (Option<Arc<ProtobufCodec>>, Option<bool>) = (None, None);
         let mut local_ids: HashMap<u32, Option<Arc<CompiledSchema>>> = HashMap::new();
+        let mut uncached_lookups = 0usize;
 
         for &(raw, ts) in records {
             let Ok((id, payload)) = parse_wire_header(raw) else {
                 plans.push(RowPlan::Dlq(ts));
                 continue;
             };
+            if !is_valid_sr_schema_id(id) {
+                plans.push(RowPlan::Dlq(ts));
+                continue;
+            }
             let comp = match local_ids.get(&id) {
                 Some(Some(c)) => Arc::clone(c),
                 Some(None) => {
                     plans.push(RowPlan::Dlq(ts));
                     continue;
                 }
-                None => match self.resolve_compiled(id) {
-                    Ok(c) => {
-                        local_ids.insert(id, Some(Arc::clone(&c)));
-                        c
+                None => {
+                    if !self.is_locally_cached(id) {
+                        if uncached_lookups >= MAX_UNCACHED_SR_LOOKUPS_PER_BATCH {
+                            local_ids.insert(id, None);
+                            plans.push(RowPlan::Dlq(ts));
+                            continue;
+                        }
+                        uncached_lookups += 1;
                     }
-                    Err(ConnectorError::InvalidInput(_)) => {
-                        local_ids.insert(id, None);
-                        plans.push(RowPlan::Dlq(ts));
-                        continue;
+                    match self.resolve_compiled(id) {
+                        Ok(c) => {
+                            local_ids.insert(id, Some(Arc::clone(&c)));
+                            c
+                        }
+                        Err(ConnectorError::InvalidInput(_)) => {
+                            local_ids.insert(id, None);
+                            plans.push(RowPlan::Dlq(ts));
+                            continue;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
-                },
+                }
             };
             if inferred.is_none() {
                 inferred = Some(comp.arrow_schema());
@@ -366,16 +393,4 @@ impl StreamFormatCodec for SchemaRegistryCodec {
             }
         }
     }
-}
-
-fn prepend_prefix(mut msgs: Vec<EncodedMessage>, prefix: &[u8]) -> Vec<EncodedMessage> {
-    for m in &mut msgs {
-        if let Some(ref pl) = m.value {
-            let mut framed = Vec::with_capacity(prefix.len() + pl.len());
-            framed.extend_from_slice(prefix);
-            framed.extend_from_slice(pl);
-            m.value = Some(framed);
-        }
-    }
-    msgs
 }

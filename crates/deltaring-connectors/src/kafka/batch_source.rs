@@ -4,6 +4,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
+
+const MAX_EMPTY_FETCH_RETRIES: usize = 8;
 
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
@@ -159,8 +162,9 @@ impl SplitReader for KafkaBatchSource {
             .map_err(|e| ConnectorError::InvalidInput(format!("bad Kafka split payload: {e}")))?;
         let mut records = Vec::new();
         let mut next_off = info.start_offset;
+        let mut empty_retries = 0usize;
         while next_off < info.end_offset_excl {
-            let (_resp, dec) = self.cluster.fetch_partition_decoded(
+            let (resp, dec) = self.cluster.fetch_partition_decoded(
                 &info.topic,
                 info.partition,
                 next_off,
@@ -168,16 +172,36 @@ impl SplitReader for KafkaBatchSource {
                 self.cfg.fetch_max_wait_ms as i32,
                 self.cfg.read_committed,
             )?;
-            let Some(adv) = dec.next_fetch_offset else { break };
-            for r in dec.records {
-                if r.offset >= info.start_offset && r.offset < info.end_offset_excl {
-                    records.push(r);
+            let eff_wm = resp.effective_watermark(self.cfg.read_committed);
+            let target_end = if eff_wm >= 0 {
+                eff_wm.min(info.end_offset_excl)
+            } else {
+                info.end_offset_excl
+            };
+            match dec.next_fetch_offset {
+                Some(adv) if adv > next_off => {
+                    empty_retries = 0;
+                    for r in dec.records {
+                        if r.offset >= info.start_offset && r.offset < info.end_offset_excl {
+                            records.push(r);
+                        }
+                    }
+                    next_off = adv;
+                }
+                _ => {
+                    if next_off >= target_end {
+                        break;
+                    }
+                    empty_retries += 1;
+                    if empty_retries > MAX_EMPTY_FETCH_RETRIES {
+                        return Err(ConnectorError::Transport(format!(
+                            "Kafka read_split {}[{}] stuck on empty Fetch at offset {next_off} (target_end={target_end}, split_end={}) after {MAX_EMPTY_FETCH_RETRIES} retries",
+                            info.topic, info.partition, info.end_offset_excl
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(20 * (empty_retries as u64).min(4)));
                 }
             }
-            if adv <= next_off {
-                break;
-            }
-            next_off = adv;
         }
         if records.is_empty() {
             return Ok(Box::new(std::iter::empty()));

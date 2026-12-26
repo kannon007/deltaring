@@ -107,21 +107,22 @@ impl StreamFormatCodec for JsonlCodec {
             };
             let trimmed = text.trim();
             if trimmed.is_empty() {
+                builder.push_null_row(Some(DlqErrorCode::ParseError));
+                row_kinds.push(RowKind::Insert as u8);
                 continue;
             }
-            // Fast path: 1 JSON object per Kafka record; fallback: multi-line JSONL inside 1 frame.
-            let lines: Vec<&str> = if trimmed.contains('\n') && !trimmed.starts_with("{\n") {
-                let split: Vec<&str> = trimmed.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-                if split.len() > 1 && split.iter().all(|l| l.starts_with('{')) {
-                    split
+            if trimmed.contains('\n') {
+                if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+                    decode_json_object_row(trimmed, &col_map, &mut builder);
+                    row_kinds.push(RowKind::Insert as u8);
                 } else {
-                    vec![trimmed]
+                    for line in trimmed.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                        decode_json_object_row(line, &col_map, &mut builder);
+                        row_kinds.push(RowKind::Insert as u8);
+                    }
                 }
             } else {
-                vec![trimmed]
-            };
-            for line in lines {
-                decode_json_object_row(line, &col_map, &mut builder);
+                decode_json_object_row(trimmed, &col_map, &mut builder);
                 row_kinds.push(RowKind::Insert as u8);
             }
         }

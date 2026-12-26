@@ -4,11 +4,10 @@
 //! (`rustls`/`ring` TLS, `none`/`basic`/`bearer` auth), and lock-striped immutable-ID caching so
 //! hot-path message decoding performs **zero HTTP requests** after the first message per schema ID.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use deltaring_connector::{
     ConnectorError, DoctorCheck, SchemaRegistryAuthMode, SchemaRegistryConfig,
@@ -20,6 +19,7 @@ use crate::http_sync::{
     uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient,
 };
 
+use super::sr_cache::{is_valid_sr_schema_id, BoundedSrCache, TtlNegCache};
 use super::sr_scrub::{
     collect_sr_secrets, collect_sr_secrets_from_config, sanitize_sr_url, scrub_sr_body_snippet,
     scrub_sr_text,
@@ -28,8 +28,6 @@ use super::sr_scrub::{
 const SR_ACCEPT: &str = "application/vnd.schemaregistry.v1+json, application/json";
 const SR_CONTENT_TYPE: &str = "application/vnd.schemaregistry.v1+json";
 const MAX_SR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
-const NEG_CACHE_MAX_ENTRIES: usize = 1024;
-const NEG_CACHE_TTL: Duration = Duration::from_secs(30);
 
 /// Immutable schema record returned by Confluent / Redpanda / Karapace Schema Registry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,8 +105,8 @@ pub struct SchemaRegistryClient {
     http: SyncHttpClient,
     auth: HttpAuth,
     active_idx: Arc<AtomicUsize>,
-    by_id: Arc<RwLock<HashMap<u32, Arc<RegisteredSchema>>>>,
-    not_found_by_id: Arc<RwLock<HashMap<u32, Instant>>>,
+    by_id: Arc<RwLock<BoundedSrCache<Arc<RegisteredSchema>>>>,
+    not_found_by_id: Arc<RwLock<TtlNegCache>>,
 }
 
 impl fmt::Debug for SchemaRegistryClient {
@@ -161,9 +159,14 @@ impl SchemaRegistryClient {
             http,
             auth,
             active_idx: Arc::new(AtomicUsize::new(0)),
-            by_id: Arc::new(RwLock::new(HashMap::new())),
-            not_found_by_id: Arc::new(RwLock::new(HashMap::new())),
+            by_id: Arc::new(RwLock::new(BoundedSrCache::with_default_cap())),
+            not_found_by_id: Arc::new(RwLock::new(TtlNegCache::with_default_cap())),
         })
+    }
+
+    pub(super) fn is_cached_or_known_not_found(&self, id: u32) -> bool {
+        self.by_id.read().unwrap_or_else(|e| e.into_inner()).contains_key(&id)
+            || self.not_found_by_id.read().unwrap_or_else(|e| e.into_inner()).is_negative(id)
     }
 
     pub fn urls(&self) -> &[String] { &self.urls }
@@ -186,30 +189,24 @@ impl SchemaRegistryClient {
     /// Cached forever in memory because Schema Registry IDs are immutable, guaranteeing
     /// **zero HTTP requests** on the hot path after the first lookup per ID.
     pub fn get_by_id(&self, id: u32) -> Result<Arc<RegisteredSchema>, ConnectorError> {
+        if !is_valid_sr_schema_id(id) {
+            return Err(ConnectorError::InvalidInput(format!(
+                "invalid schema registry schema_id {id} (expected 1..={})",
+                i32::MAX
+            )));
+        }
         if let Some(cached) = self.by_id.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
             return Ok(Arc::clone(cached));
         }
-        if let Some(&exp) = self.not_found_by_id.read().unwrap_or_else(|e| e.into_inner()).get(&id) {
-            if Instant::now() < exp {
-                return Err(ConnectorError::InvalidInput(format!(
-                    "schema registry schema_id {id} not found (HTTP 404, cached)"
-                )));
-            }
+        if self.not_found_by_id.read().unwrap_or_else(|e| e.into_inner()).is_negative(id) {
+            return Err(ConnectorError::InvalidInput(format!(
+                "schema registry schema_id {id} not found (HTTP 404, cached)"
+            )));
         }
         let path = format!("/schemas/ids/{id}");
         let resp = self.send_with_failover(HttpMethod::Get, &path, &[("Accept", SR_ACCEPT)], b"")?;
         if resp.status == 404 {
-            let now = Instant::now();
-            let mut neg = self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner());
-            if neg.len() >= NEG_CACHE_MAX_ENTRIES {
-                neg.retain(|_, exp| *exp > now);
-                if neg.len() >= NEG_CACHE_MAX_ENTRIES {
-                    if let Some(&oldest) = neg.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| k) {
-                        neg.remove(&oldest);
-                    }
-                }
-            }
-            neg.insert(id, now + NEG_CACHE_TTL);
+            self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).mark_negative(id);
             return Err(ConnectorError::InvalidInput(format!(
                 "schema registry schema_id {id} not found (HTTP 404)"
             )));
@@ -223,10 +220,9 @@ impl SchemaRegistryClient {
             schema_type: normalize_schema_type(parsed.schema_type.as_deref()),
             schema: parsed.schema,
         });
-        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(id);
         let mut guard = self.by_id.write().unwrap_or_else(|e| e.into_inner());
-        let entry = guard.entry(id).or_insert_with(|| Arc::clone(&reg));
-        Ok(Arc::clone(entry))
+        Ok(Arc::clone(guard.insert_or_get(id, reg)))
     }
 
     /// Fetches the latest schema version for `subject` (`GET /subjects/{subject}/versions/latest`).
@@ -255,9 +251,9 @@ impl SchemaRegistryClient {
             schema_type: normalize_schema_type(parsed.schema_type.as_deref()),
             schema: parsed.schema,
         });
-        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&reg.id);
+        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(reg.id);
         let mut guard = self.by_id.write().unwrap_or_else(|e| e.into_inner());
-        guard.entry(reg.id).or_insert_with(|| Arc::clone(&reg));
+        let _ = guard.insert_or_get(reg.id, Arc::clone(&reg));
         Ok(Some(reg))
     }
 
@@ -272,8 +268,8 @@ impl SchemaRegistryClient {
         let parsed: RegisterSchemaResponse = serde_json::from_slice(&resp.body)
             .map_err(|e| ConnectorError::Protocol(self.scrub_text(format!("invalid Schema Registry JSON for POST {path}: {e}"))))?;
         let reg = Arc::new(RegisteredSchema { id: parsed.id, schema_type: norm_type, schema: schema_str.to_string() });
-        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(&parsed.id);
-        self.by_id.write().unwrap_or_else(|e| e.into_inner()).entry(parsed.id).or_insert(reg);
+        self.not_found_by_id.write().unwrap_or_else(|e| e.into_inner()).remove(parsed.id);
+        let _ = self.by_id.write().unwrap_or_else(|e| e.into_inner()).insert_or_get(parsed.id, reg);
         Ok(parsed.id)
     }
 

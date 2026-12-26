@@ -839,6 +839,7 @@ fn c_p0_10_consumer_validation_rejects_push_non_explicit_and_wrong_filter() {
         filter_subject: Some("s.v1".into()),
         delivered_stream_seq: 0,
         ack_floor_stream_seq: 0,
+        ack_floor_consumer_seq: 0,
         num_pending: 0,
     };
     validate_existing_pull_consumer(&base, "s.v1").expect("valid pull consumer");
@@ -969,7 +970,7 @@ fn c_p0_10_orthogonal_cursor_voq_redelivery_gap_resume_and_pull_expires_clamp() 
     }
     let cur_53_54 = cur_53_54.unwrap();
     let p_53_54 = NatsJetStreamCursor::from_opaque(&cur_53_54, "S").unwrap();
-    assert_eq!((p_53_54.last_stream_seq, p_53_54.same_wm_sub_seq, p_53_54.safe_resume_seq), (54, 0, Some(50)));
+    assert_eq!((p_53_54.last_stream_seq, p_53_54.same_wm_sub_seq, p_53_54.safe_resume_seq), (54, 1, Some(50)));
 
     let ready1 = voq.drain_ready_batches(&tid);
     assert_eq!(ready1.len(), 1, "Pull 2 [53,54] must appear in VOQ");
@@ -993,7 +994,7 @@ fn c_p0_10_orthogonal_cursor_voq_redelivery_gap_resume_and_pull_expires_clamp() 
     }
     let cur_51_52 = cur_51_52.unwrap();
     let p_51_52 = NatsJetStreamCursor::from_opaque(&cur_51_52, "S").unwrap();
-    assert_eq!((p_51_52.last_stream_seq, p_51_52.same_wm_sub_seq, p_51_52.safe_resume_seq), (54, 1, Some(54)));
+    assert_eq!((p_51_52.last_stream_seq, p_51_52.same_wm_sub_seq, p_51_52.safe_resume_seq), (54, 0, Some(54)));
 
     // CRITICAL C-P0-10 PROOF: VoqCoordinator MUST deliver [51, 52] instead of dropping it via sub_seq collision!
     let ready2 = voq.drain_ready_batches(&tid);
@@ -1005,10 +1006,10 @@ fn c_p0_10_orthogonal_cursor_voq_redelivery_gap_resume_and_pull_expires_clamp() 
     assert_eq!(ids2, vec![51, 52]);
     assert_eq!(ready1[0].0.compare_monotonic(&ready2[0].0), Some(std::cmp::Ordering::Less));
 
-    // Legacy ack_cursor (commit_xid == None, seq=54, same_wm_sub_seq=0) MUST ONLY ack [53,54],
-    // NEVER bulk-ACK [51,52] via deleted legacy_extra!
-    let legacy_54_0 = NatsJetStreamCursor::new("S", 54).to_opaque().unwrap();
-    cdc_g.ack_cursor(&legacy_54_0).unwrap();
+    // Legacy ack_cursor (commit_xid == None, order_key=[50, 1]) MUST ONLY ack [53,54],
+    // NEVER bulk-ACK [51,52] at [54, 0]!
+    let legacy_50_1 = NatsJetStreamCursor::new("S", 50).with_same_wm_sub_seq(1).to_opaque().unwrap();
+    cdc_g.ack_cursor(&legacy_50_1).unwrap();
     thread::sleep(Duration::from_millis(20));
     {
         let g = srv.state.lock().unwrap();
@@ -1035,7 +1036,7 @@ fn c_p0_10_orthogonal_cursor_voq_redelivery_gap_resume_and_pull_expires_clamp() 
         other => panic!("expected Commit on recreated consumer, got {other:?}"),
     };
     let p_rep = NatsJetStreamCursor::from_opaque(&cur_replayed, "S").unwrap();
-    assert_eq!((p_rep.last_stream_seq, p_rep.same_wm_sub_seq, p_rep.safe_resume_seq), (54, 1, Some(52)));
+    assert_eq!((p_rep.last_stream_seq, p_rep.same_wm_sub_seq, p_rep.safe_resume_seq), (54, 0, Some(52)));
     assert_eq!(
         cur_53_54.compare_monotonic(&cur_replayed),
         Some(std::cmp::Ordering::Less),

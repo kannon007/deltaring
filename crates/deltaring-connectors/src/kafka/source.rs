@@ -20,7 +20,8 @@ use crate::formats::StreamFormatCodec;
 
 pub use super::batch_source::KafkaBatchSource;
 use super::cluster::{KafkaClusterClient, KafkaClusterConfig};
-use super::ingestor::KafkaPartitionCursor;
+use super::fetch_multi::decode_tombstone_run;
+use super::ingestor::{KafkaPartitionCursor, KafkaRecord};
 
 #[derive(Clone, Debug)]
 pub struct KafkaSourceRuntimeConfig {
@@ -73,7 +74,7 @@ impl KafkaMultiplexedCdcStream {
         let mut cluster = KafkaClusterClient::new(cfg.cluster.clone());
         let _ = cluster.refresh_metadata(Some(&cfg.topics))?;
         let is_resuming = resume_cursor.is_some_and(|c| !c.raw_bytes().is_empty() || !c.meta_bytes().is_empty());
-        let emitted_cursor = match resume_cursor {
+        let mut emitted_cursor = match resume_cursor {
             Some(c) => KafkaPartitionCursor::from_opaque(c)?,
             None => KafkaPartitionCursor::default(),
         };
@@ -98,6 +99,11 @@ impl KafkaMultiplexedCdcStream {
                 let offs = cluster.list_offsets_all(topic, &need_list, ts, cfg.read_committed)?;
                 for (p, off) in offs {
                     next_fetch_offsets.insert((topic.clone(), p), off);
+                    if !is_resuming && cfg.start_offset == KafkaStartOffset::Latest {
+                        emitted_cursor
+                            .confirmed_offsets
+                            .insert((topic.clone(), p), off.saturating_sub(1).max(-1));
+                    }
                 }
             }
             known_partitions.insert(topic.clone(), set);
@@ -153,62 +159,84 @@ impl KafkaMultiplexedCdcStream {
     }
 
     fn fetch_round(&mut self) -> Result<(), ConnectorError> {
-        let targets: Vec<(String, i32)> = self.next_fetch_offsets.keys().cloned().collect();
-        if targets.is_empty() {
+        let keys: Vec<(String, i32)> = self.next_fetch_offsets.keys().cloned().collect();
+        let n = keys.len();
+        if n == 0 {
             return Ok(());
         }
-        let per_part_wait = if targets.len() > 1 {
-            self.cfg.fetch_max_wait_ms.min(40) as i32
-        } else {
-            self.cfg.fetch_max_wait_ms as i32
-        };
-        let n = targets.len();
+        let mut rotated = Vec::with_capacity(n);
         for step in 0..n {
-            let idx = (self.rr_cursor + step) % n;
-            let (topic, partition) = &targets[idx];
-            let fetch_off = self.next_fetch_offsets.get(&(topic.clone(), *partition)).copied().unwrap_or(0);
-            let (_resp, dec) = self.cluster.fetch_partition_decoded(
-                topic,
-                *partition,
-                fetch_off,
-                self.cfg.fetch_max_bytes as i32,
-                per_part_wait,
-                self.cfg.read_committed,
-            )?;
+            let (topic, partition) = &keys[(self.rr_cursor + step) % n];
+            let fetch_off = self
+                .next_fetch_offsets
+                .get(&(topic.clone(), *partition))
+                .copied()
+                .unwrap_or(0);
+            rotated.push((topic.clone(), *partition, fetch_off));
+        }
+        let fetched = self.cluster.fetch_partitions_decoded(
+            &rotated,
+            self.cfg.fetch_max_bytes as i32,
+            self.cfg.fetch_max_wait_ms as i32,
+            self.cfg.read_committed,
+        )?;
+        for (topic, partition, _resp, dec) in fetched {
+            let fetch_off = self
+                .next_fetch_offsets
+                .get(&(topic.clone(), partition))
+                .copied()
+                .unwrap_or(0);
             let adv_off = dec.next_fetch_offset.filter(|&adv| adv > fetch_off);
-            let fresh: Vec<_> = dec.records.iter().filter(|r| r.offset >= fetch_off).collect();
-            let slices: Vec<(&[u8], i64)> = fresh
-                .iter()
-                .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
-                .collect();
-            if slices.is_empty() {
+            let fresh: Vec<&KafkaRecord> =
+                dec.records.iter().filter(|r| r.offset >= fetch_off).collect();
+            if fresh.is_empty() {
                 if let Some(adv) = adv_off {
-                    self.next_fetch_offsets.insert((topic.clone(), *partition), adv);
+                    self.next_fetch_offsets.insert((topic, partition), adv);
                 }
                 continue;
             }
-            let max_offset = fresh.iter().map(|r| r.offset).max().unwrap_or(fetch_off);
-            let max_ts_ms = fresh.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
             let table = TableId::new("kafka", topic.clone());
             let target_schema = self
                 .table_schemas
                 .get(&table)
                 .cloned()
                 .unwrap_or_else(|| Arc::clone(&self.schema));
-            let ep = self.next_epoch;
-            let batch = self.codec.decode_batch(&slices, &target_schema, self.cfg.pipeline_id, 1, ep)?;
-            self.next_epoch = ep.saturating_add(1);
-            if let Some(adv) = adv_off {
-                self.next_fetch_offsets.insert((topic.clone(), *partition), adv);
+            let mut part_batches = Vec::new();
+            let mut ep = self.next_epoch;
+            let mut i = 0usize;
+            while i < fresh.len() {
+                let is_tombstone = fresh[i].value.is_none();
+                let start = i;
+                while i < fresh.len() && fresh[i].value.is_none() == is_tombstone {
+                    i += 1;
+                }
+                let run = &fresh[start..i];
+                let max_offset = run.iter().map(|r| r.offset).max().unwrap_or(fetch_off);
+                let max_ts_ms = run.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
+                let batch = if is_tombstone {
+                    decode_tombstone_run(run, &target_schema, &self.cfg.pk_columns, self.cfg.pipeline_id, 1, ep)?
+                } else {
+                    let slices: Vec<(&[u8], i64)> = run
+                        .iter()
+                        .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
+                        .collect();
+                    self.codec.decode_batch(&slices, &target_schema, self.cfg.pipeline_id, 1, ep)?
+                };
+                ep = ep.saturating_add(1);
+                part_batches.push(PendingKafkaBatch {
+                    table: table.clone(),
+                    topic: topic.clone(),
+                    partition,
+                    max_offset,
+                    max_ts_ms,
+                    batch,
+                });
             }
-            self.pending_batches.push_back(PendingKafkaBatch {
-                table,
-                topic: topic.clone(),
-                partition: *partition,
-                max_offset,
-                max_ts_ms,
-                batch,
-            });
+            self.next_epoch = ep;
+            if let Some(adv) = adv_off {
+                self.next_fetch_offsets.insert((topic, partition), adv);
+            }
+            self.pending_batches.extend(part_batches);
         }
         self.rr_cursor = (self.rr_cursor + 1) % n;
         Ok(())

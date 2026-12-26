@@ -14,7 +14,7 @@ use super::columnar::{write_arrow_cell_text, ColumnBuilder};
 #[derive(Clone, Debug)]
 pub(super) struct ProtoFieldDef {
     pub(super) number: u32, pub(super) name: String, pub(super) pb_type: PbType,
-    pub(super) arrow_type: DataType, pub(super) nullable: bool, pub(super) repeated: bool,
+    pub(super) implicit_presence: bool, pub(super) repeated: bool, pub(super) is_map_entry: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -204,65 +204,49 @@ pub(super) fn append_decoded_val(col: &mut ColumnBuilder, val: &DecodedVal<'_>) 
         (DecodedVal::Str(s), c) => c.append_str(s),
         (DecodedVal::Bytes(b), c) => c.append_bytes(b),
         (DecodedVal::Repeated(items), ColumnBuilder::Utf8View(b)) => {
-            if items.len() == 1 {
-                if let DecodedVal::Str(s) = items[0] {
-                    b.append_value(s);
-                    return true;
-                }
-            }
-            b.append_value(format_repeated_json(items));
+            b.append_value(super::protobuf::format_repeated_json(items));
             true
         }
-        (DecodedVal::Repeated(items), c) => match items.last() {
-            Some(last) => append_decoded_val(c, last),
-            None => { c.append_null(); true }
-        },
+        (DecodedVal::Repeated(_), _) => false,
         _ => false,
     }
 }
 
-fn format_repeated_json(items: &[DecodedVal<'_>]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("[");
-    for (i, it) in items.iter().enumerate() {
-        if i > 0 { out.push(','); }
-        match it {
-            DecodedVal::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-            DecodedVal::I32(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::I64(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::U32(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::U64(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::F32(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
-            DecodedVal::F64(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
-            DecodedVal::Str(s) => {
-                let mut tmp = Vec::with_capacity(s.len() + 2);
-                super::scalar_parse::write_json_escaped_str(&mut tmp, s);
-                out.push_str(&String::from_utf8_lossy(&tmp));
-            }
-            DecodedVal::Bytes(b) => {
-                out.push('"');
-                out.push_str(&super::scalar_parse::format_binary_hex(b));
-                out.push('"');
-            }
-            DecodedVal::Repeated(sub) => out.push_str(&format_repeated_json(sub)),
-        }
+pub(super) fn append_empty_repeated(col: &mut ColumnBuilder) -> bool {
+    match col {
+        ColumnBuilder::Utf8View(b) => { b.append_value("[]"); true }
+        _ => false,
     }
-    out.push(']');
-    out
 }
 
-pub(super) fn append_zero_default(col: &mut ColumnBuilder, dt: &DataType) -> bool {
-    match (dt, col) {
-        (DataType::Boolean, c) => c.append_bool(false),
-        (DataType::Utf8View, c) => c.append_str(""),
-        (DataType::BinaryView, c) => c.append_bytes(&[]),
-        (_, ColumnBuilder::I32(b)) => { b.append_value(0); true }
-        (_, ColumnBuilder::I64(b)) => { b.append_value(0); true }
-        (_, ColumnBuilder::U32(b)) => { b.append_value(0); true }
-        (_, ColumnBuilder::U64(b)) => { b.append_value(0); true }
-        (_, ColumnBuilder::F32(b)) => { b.append_value(0.0); true }
-        (_, ColumnBuilder::F64(b)) => { b.append_value(0.0); true }
-        (_, c) => c.append_str("0"),
+pub(super) fn append_zero_default(col: &mut ColumnBuilder, pb_type: PbType) -> bool {
+    match pb_type {
+        PbType::Bool => col.append_bool(false),
+        PbType::String => col.append_str(""),
+        PbType::Bytes => col.append_bytes(&[]),
+        PbType::Float | PbType::Double => match col {
+            ColumnBuilder::F32(b) => { b.append_value(0.0); true }
+            ColumnBuilder::F64(b) => { b.append_value(0.0); true }
+            ColumnBuilder::Utf8View(b) => { b.append_value("0"); true }
+            _ => false,
+        },
+        PbType::Int32 | PbType::Int64 | PbType::Uint32 | PbType::Uint64
+        | PbType::Sint32 | PbType::Sint64 | PbType::Fixed32 | PbType::Fixed64
+        | PbType::Sfixed32 | PbType::Sfixed64 | PbType::Enum => match col {
+            ColumnBuilder::I8(b) => { b.append_value(0); true }
+            ColumnBuilder::I16(b) => { b.append_value(0); true }
+            ColumnBuilder::I32(b) => { b.append_value(0); true }
+            ColumnBuilder::I64(b) => { b.append_value(0); true }
+            ColumnBuilder::U8(b) => { b.append_value(0); true }
+            ColumnBuilder::U16(b) => { b.append_value(0); true }
+            ColumnBuilder::U32(b) => { b.append_value(0); true }
+            ColumnBuilder::U64(b) => { b.append_value(0); true }
+            ColumnBuilder::F32(b) => { b.append_value(0.0); true }
+            ColumnBuilder::F64(b) => { b.append_value(0.0); true }
+            ColumnBuilder::Utf8View(b) => { b.append_value("0"); true }
+            _ => false,
+        },
+        PbType::Message | PbType::Group => false,
     }
 }
 

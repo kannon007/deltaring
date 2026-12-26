@@ -50,6 +50,8 @@ struct ConsumerCfgWire {
 struct SeqPairWire {
     #[serde(default)]
     stream_seq: u64,
+    #[serde(default)]
+    consumer_seq: u64,
 }
 
 #[derive(Serialize)]
@@ -225,8 +227,9 @@ pub(super) fn parse_consumer_info_resp(
         ack_wait_ns: cfg.ack_wait,
         deliver_subject: cfg.deliver_subject.filter(|s| !s.is_empty()),
         filter_subject: cfg.filter_subject.filter(|s| !s.is_empty()),
-        delivered_stream_seq: resp.delivered.map_or(0, |d| d.stream_seq),
-        ack_floor_stream_seq: resp.ack_floor.map_or(0, |a| a.stream_seq),
+        delivered_stream_seq: resp.delivered.as_ref().map_or(0, |d| d.stream_seq),
+        ack_floor_stream_seq: resp.ack_floor.as_ref().map_or(0, |a| a.stream_seq),
+        ack_floor_consumer_seq: resp.ack_floor.as_ref().map_or(0, |a| a.consumer_seq),
         num_pending: resp.num_pending,
     }))
 }

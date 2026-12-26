@@ -28,6 +28,10 @@ struct PreparedMsg {
 
 struct PreparedChunk {
     msgs: Vec<PreparedMsg>,
+    delivered: bool,
+    delivered_rows: u64,
+    delivered_acked: u64,
+    delivered_dups: u64,
 }
 
 pub struct NatsJetStreamSink {
@@ -165,7 +169,7 @@ impl TransactionalTableSink for NatsJetStreamSink {
             let rem_rows = valid_rows % msg_len;
             for (mi, msg) in msgs.into_iter().enumerate() {
                 let logical_rows = base_rows + u64::from((mi as u64) < rem_rows);
-                let msg_id = format!("{txn_label}:{row_idx}");
+                let msg_id = format!("{txn_label}:{epoch_id}:{row_idx}");
                 row_idx = row_idx.saturating_add(1);
                 let pl = msg.value.as_deref().unwrap_or(&[]);
                 let hdr_len = 12 + "Nats-Msg-Id".len() + 2 + msg_id.len() + 2;
@@ -176,13 +180,25 @@ impl TransactionalTableSink for NatsJetStreamSink {
                 cur_bytes = cur_bytes.saturating_add(hdr_len + pl.len() + 64);
                 cur_msgs.push(PreparedMsg { msg_id, payload_start, payload_end, logical_rows });
                 if cur_msgs.len() >= MAX_PIPELINE_MSGS || cur_bytes >= MAX_PIPELINE_BYTES {
-                    self.prepared_chunks.push(PreparedChunk { msgs: std::mem::take(&mut cur_msgs) });
+                    self.prepared_chunks.push(PreparedChunk {
+                        msgs: std::mem::take(&mut cur_msgs),
+                        delivered: false,
+                        delivered_rows: 0,
+                        delivered_acked: 0,
+                        delivered_dups: 0,
+                    });
                     cur_bytes = 0;
                 }
             }
         }
         if !cur_msgs.is_empty() {
-            self.prepared_chunks.push(PreparedChunk { msgs: cur_msgs });
+            self.prepared_chunks.push(PreparedChunk {
+                msgs: cur_msgs,
+                delivered: false,
+                delivered_rows: 0,
+                delivered_acked: 0,
+                delivered_dups: 0,
+            });
         }
         let token_str = format!("{txn_label}:{epoch_id}");
         self.prepared_token = Some(token_str.clone());
@@ -206,7 +222,13 @@ impl TransactionalTableSink for NatsJetStreamSink {
             )));
         }
         let (mut total_acked, mut dup_count, mut logical_written) = (0u64, 0u64, 0u64);
-        for chunk in &self.prepared_chunks {
+        for chunk in &mut self.prepared_chunks {
+            if chunk.delivered {
+                total_acked = total_acked.saturating_add(chunk.delivered_acked);
+                dup_count = dup_count.saturating_add(chunk.delivered_dups);
+                logical_written = logical_written.saturating_add(chunk.delivered_rows);
+                continue;
+            }
             // Allocate a fresh reply inbox on every attempt so retries never collide with stale PubAcks.
             let inbox = self.js.alloc_reply_inbox("pub");
             self.prepared_wire_buf.clear();
@@ -221,13 +243,19 @@ impl TransactionalTableSink for NatsJetStreamSink {
                 )?;
             }
             let rep = self.js.publish_preframed_chunk(&inbox, chunk.msgs.len(), &self.prepared_wire_buf)?;
-            total_acked = total_acked.saturating_add(rep.total_acked);
-            dup_count = dup_count.saturating_add(rep.duplicate_count);
+            let mut chunk_written = 0u64;
             for (m, is_dup) in chunk.msgs.iter().zip(rep.dup_flags.iter().copied()) {
                 if !is_dup {
-                    logical_written = logical_written.saturating_add(m.logical_rows);
+                    chunk_written = chunk_written.saturating_add(m.logical_rows);
                 }
             }
+            chunk.delivered = true;
+            chunk.delivered_rows = chunk_written;
+            chunk.delivered_acked = rep.total_acked;
+            chunk.delivered_dups = rep.duplicate_count;
+            total_acked = total_acked.saturating_add(rep.total_acked);
+            dup_count = dup_count.saturating_add(rep.duplicate_count);
+            logical_written = logical_written.saturating_add(chunk_written);
         }
         let ep = self.active_epoch.take().unwrap_or(self.prepared_epoch);
         self.prepared_chunks.clear();

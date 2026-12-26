@@ -38,7 +38,8 @@ pub struct ConsumerInfo {
     pub stream_name: String, pub name: String, pub durable_name: String,
     pub ack_policy: String, pub ack_wait_ns: u64,
     pub deliver_subject: Option<String>, pub filter_subject: Option<String>,
-    pub delivered_stream_seq: u64, pub ack_floor_stream_seq: u64, pub num_pending: u64,
+    pub delivered_stream_seq: u64, pub ack_floor_stream_seq: u64,
+    pub ack_floor_consumer_seq: u64, pub num_pending: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +98,7 @@ pub fn parse_js_ack_reply(reply: &str) -> Option<JsAckMeta> {
 }
 
 pub struct JetStreamClient {
+    connect_opts: NatsConnectOptions,
     conn: NatsWireConn,
     inbox_prefix: String,
     next_sid: u64,
@@ -104,15 +106,47 @@ pub struct JetStreamClient {
     tx_buf: Vec<u8>,
 }
 
+fn fresh_inbox_prefix() -> String {
+    let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
+    let seq = NEXT_CLIENT_NONCE.fetch_add(1, Ordering::Relaxed);
+    format!("_INBOX.dr.{:x}.{:x}", std::process::id(), ns ^ seq)
+}
+
+fn is_dead_socket_err(err: &ConnectorError) -> bool {
+    let ConnectorError::Transport(msg) = err else { return false };
+    let lower = msg.to_ascii_lowercase();
+    !lower.contains("timed out")
+        && (lower.contains("eof")
+            || lower.contains("write failed")
+            || lower.contains("read failed")
+            || lower.contains("read nats")
+            || lower.contains("reset")
+            || lower.contains("broken pipe")
+            || lower.contains("aborted")
+            || lower.contains("closed"))
+}
+
 impl JetStreamClient {
     pub fn connect(opts: &NatsConnectOptions) -> Result<Self, ConnectorError> {
         let conn = NatsWireConn::connect(opts)?;
-        let ns = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
-        let seq = NEXT_CLIENT_NONCE.fetch_add(1, Ordering::Relaxed);
         Ok(Self {
-            conn, inbox_prefix: format!("_INBOX.dr.{:x}.{:x}", std::process::id(), ns ^ seq),
-            next_sid: 1, next_req: 1, tx_buf: Vec::with_capacity(16 * 1024),
+            connect_opts: opts.clone(),
+            conn,
+            inbox_prefix: fresh_inbox_prefix(),
+            next_sid: 1,
+            next_req: 1,
+            tx_buf: Vec::with_capacity(16 * 1024),
         })
+    }
+
+    /// Re-establishes the underlying NATS TCP/TLS connection using stored [`NatsConnectOptions`].
+    pub fn reconnect(&mut self) -> Result<(), ConnectorError> {
+        let conn = NatsWireConn::connect(&self.connect_opts)?;
+        self.conn = conn;
+        self.inbox_prefix = fresh_inbox_prefix();
+        self.next_sid = 1;
+        self.next_req = 1;
+        Ok(())
     }
 
     pub fn server_info(&self) -> &NatsServerInfo { self.conn.server_info() }
@@ -156,8 +190,19 @@ impl JetStreamClient {
         Ok(msg.payload)
     }
 
+    fn request_raw_idempotent(&mut self, subject: &str, body: &[u8]) -> Result<Vec<u8>, ConnectorError> {
+        match self.request_raw(subject, body) {
+            Ok(v) => Ok(v),
+            Err(e) if is_dead_socket_err(&e) => {
+                self.reconnect()?;
+                self.request_raw(subject, body)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn stream_info(&mut self, stream: &str) -> Result<StreamInfo, ConnectorError> {
-        let raw = self.request_raw(&format!("$JS.API.STREAM.INFO.{stream}"), b"{}")?;
+        let raw = self.request_raw_idempotent(&format!("$JS.API.STREAM.INFO.{stream}"), b"{}")?;
         let resp: StreamInfoResp = serde_json::from_slice(&raw)
             .map_err(|e| ConnectorError::Protocol(format!("parse STREAM.INFO.{stream}: {e}")))?;
         check_js_err(&format!("STREAM.INFO.{stream}"), resp.error.as_ref())?;
@@ -170,7 +215,7 @@ impl JetStreamClient {
     }
 
     pub fn consumer_info(&mut self, stream: &str, durable: &str) -> Result<Option<ConsumerInfo>, ConnectorError> {
-        let raw = self.request_raw(&format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"), b"{}")?;
+        let raw = self.request_raw_idempotent(&format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"), b"{}")?;
         parse_consumer_info_resp(&raw, &format!("CONSUMER.INFO.{stream}.{durable}"), stream, durable, true)
     }
 
@@ -211,8 +256,21 @@ impl JetStreamClient {
     }
 
     /// Pulls up to `batch_size` messages via `$JS.API.CONSUMER.MSG.NEXT.<stream>.<durable>`,
-    /// handling `404`/`408` idle/timeout status HMSG frames cleanly.
+    /// handling `404`/`408` idle/timeout status HMSG frames cleanly and reconnecting once on dead sockets.
     pub fn pull_batch(
+        &mut self, stream: &str, durable: &str, batch_size: usize, expires: Duration, no_wait: bool,
+    ) -> Result<Vec<JsMessage>, ConnectorError> {
+        match self.pull_batch_once(stream, durable, batch_size, expires, no_wait) {
+            Ok(msgs) => Ok(msgs),
+            Err(e) if is_dead_socket_err(&e) => {
+                self.reconnect()?;
+                self.pull_batch_once(stream, durable, batch_size, expires, no_wait)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pull_batch_once(
         &mut self, stream: &str, durable: &str, batch_size: usize, expires: Duration, no_wait: bool,
     ) -> Result<Vec<JsMessage>, ConnectorError> {
         let (batch, sid, inbox) = (batch_size.max(1), self.alloc_sid(), self.alloc_reply_inbox("pull"));
@@ -262,8 +320,22 @@ impl JetStreamClient {
         self.conn.write_raw_and_flush(&self.tx_buf)
     }
 
-    /// Pipelines pre-framed `HPUB` bytes in 1 flush and drains `msg_count` JetStream `PubAck`s.
+    /// Pipelines pre-framed `HPUB` bytes in 1 flush and drains `msg_count` JetStream `PubAck`s,
+    /// transparently reconnecting once on dead-socket transport drops (`Nats-Msg-Id` deduplicates).
     pub fn publish_preframed_chunk(
+        &mut self, reply_inbox: &str, msg_count: usize, hpub_wire_bytes: &[u8],
+    ) -> Result<PublishBatchReport, ConnectorError> {
+        match self.publish_preframed_chunk_once(reply_inbox, msg_count, hpub_wire_bytes) {
+            Ok(rep) => Ok(rep),
+            Err(e) if is_dead_socket_err(&e) => {
+                self.reconnect()?;
+                self.publish_preframed_chunk_once(reply_inbox, msg_count, hpub_wire_bytes)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn publish_preframed_chunk_once(
         &mut self, reply_inbox: &str, msg_count: usize, hpub_wire_bytes: &[u8],
     ) -> Result<PublishBatchReport, ConnectorError> {
         if msg_count == 0 { return Ok(PublishBatchReport::default()); }

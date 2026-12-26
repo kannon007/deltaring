@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::SchemaRef;
 use deltaring_connector::ConnectorError;
 use prost::Message as _;
 use prost_types::{
@@ -181,7 +181,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ConnectorError> {
     Ok(out)
 }
 
-struct ProtoParser { toks: Vec<Tok>, pos: usize }
+struct ProtoParser { toks: Vec<Tok>, pos: usize, is_proto3: bool }
 
 impl ProtoParser {
     fn peek(&self) -> Option<&Tok> { self.toks.get(self.pos) }
@@ -270,6 +270,7 @@ impl ProtoParser {
 
     fn parse_field(&mut self, allow_label: bool) -> Result<FieldDescriptorProto, ConnectorError> {
         let (mut label, first) = (Label::Optional, self.expect_ident()?);
+        let explicit_optional = allow_label && first == "optional";
         let type_str = if allow_label && matches!(first.as_str(), "optional" | "required" | "repeated") {
             label = match first.as_str() { "repeated" => Label::Repeated, "required" => Label::Required, _ => Label::Optional };
             self.expect_ident()?
@@ -284,21 +285,28 @@ impl ProtoParser {
         if !(1..=536_870_911).contains(&number) { return Err(inv(format!("field number {number} out of range on '{fname}'"))); }
         if self.peek() == Some(&Tok::Sym(b'[')) { self.skip_delimited(b'[', b']')?; }
         self.expect_sym(b';')?;
-        Ok(FieldDescriptorProto { name: Some(fname), number: Some(number), label: Some(label as i32), r#type: Some(pb_type as i32), type_name, ..Default::default() })
+        Ok(FieldDescriptorProto {
+            name: Some(fname), number: Some(number), label: Some(label as i32),
+            r#type: Some(pb_type as i32), type_name,
+            proto3_optional: (self.is_proto3 && explicit_optional).then_some(true),
+            ..Default::default()
+        })
     }
 }
 
 fn compile_proto_text_to_fds(proto_src: &str, file_name: &str) -> Result<FileDescriptorSet, ConnectorError> {
     let toks = tokenize(proto_src)?;
     if toks.is_empty() { return Err(inv(".proto schema must be non-empty")); }
-    let mut p = ProtoParser { toks, pos: 0 };
+    let mut p = ProtoParser { toks, pos: 0, is_proto3: true };
     let mut file = FileDescriptorProto { name: Some(file_name.into()), syntax: Some("proto3".into()), ..Default::default() };
     while let Some(tok) = p.peek().cloned() {
         match tok {
             Tok::Sym(b';') => { p.pos += 1; }
             Tok::Ident(ref k) if k == "syntax" || k == "edition" => {
                 p.pos += 1; p.expect_sym(b'=')?;
-                if let Some(Tok::Str(s)) = p.next() { if k == "syntax" { file.syntax = Some(s); } }
+                if let Some(Tok::Str(s)) = p.next() {
+                    if k == "syntax" { p.is_proto3 = s == "proto3"; file.syntax = Some(s); }
+                }
                 p.expect_sym(b';')?;
             }
             Tok::Ident(ref k) if k == "package" => { p.pos += 1; file.package = Some(p.expect_ident()?); p.expect_sym(b';')?; }
@@ -310,35 +318,54 @@ fn compile_proto_text_to_fds(proto_src: &str, file_name: &str) -> Result<FileDes
         }
     }
     if file.message_type.is_empty() { return Err(inv(".proto schema contains no message definitions")); }
-    let mut enums = HashSet::new();
+    let (mut enum_fqns, mut msg_fqns) = (HashSet::new(), HashSet::new());
     let pkg = file.package.clone().unwrap_or_default();
-    for e in &file.enum_type { if let Some(ref n) = e.name { enums.insert(n.clone()); if !pkg.is_empty() { enums.insert(qualify(&pkg, n)); } } }
-    collect_nested_enums(&file.message_type, &pkg, "", &mut enums);
-    resolve_enum_fields(&mut file.message_type, &enums);
+    for e in &file.enum_type {
+        if let Some(ref n) = e.name { enum_fqns.insert(qualify(&pkg, n)); }
+    }
+    collect_type_fqns(&file.message_type, &pkg, &mut enum_fqns, &mut msg_fqns);
+    let mut scope: Vec<String> = pkg.split('.').filter(|s| !s.is_empty()).map(str::to_string).collect();
+    resolve_enum_fields_scoped(&mut file.message_type, &mut scope, &enum_fqns, &msg_fqns);
     Ok(FileDescriptorSet { file: vec![file] })
 }
 
-fn collect_nested_enums(msgs: &[DescriptorProto], pkg: &str, rel: &str, out: &mut HashSet<String>) {
+fn collect_type_fqns(msgs: &[DescriptorProto], pfx: &str, enums: &mut HashSet<String>, msg_fqns: &mut HashSet<String>) {
     for m in msgs {
-        let next_rel = qualify(rel, m.name.as_deref().unwrap_or(""));
+        let cur = qualify(pfx, m.name.as_deref().unwrap_or(""));
+        msg_fqns.insert(cur.clone());
         for e in &m.enum_type {
-            if let Some(ref en) = e.name {
-                out.insert(en.clone()); out.insert(qualify(&next_rel, en));
-                if !pkg.is_empty() { out.insert(qualify(pkg, &qualify(&next_rel, en))); }
-            }
+            if let Some(ref en) = e.name { enums.insert(qualify(&cur, en)); }
         }
-        collect_nested_enums(&m.nested_type, pkg, &next_rel, out);
+        collect_type_fqns(&m.nested_type, &cur, enums, msg_fqns);
     }
 }
 
-fn resolve_enum_fields(msgs: &mut [DescriptorProto], enums: &HashSet<String>) {
+fn resolve_type_is_enum(raw_tn: &str, scope: &[String], enums: &HashSet<String>, msgs: &HashSet<String>) -> bool {
+    if let Some(abs) = raw_tn.strip_prefix('.') {
+        return enums.contains(abs) && !msgs.contains(abs);
+    }
+    for depth in (0..=scope.len()).rev() {
+        let cand = if depth == 0 { raw_tn.to_string() } else { format!("{}.{raw_tn}", scope[..depth].join(".")) };
+        if msgs.contains(&cand) { return false; }
+        if enums.contains(&cand) { return true; }
+    }
+    false
+}
+
+fn resolve_enum_fields_scoped(
+    msgs: &mut [DescriptorProto], scope: &mut Vec<String>, enums: &HashSet<String>, msg_fqns: &HashSet<String>,
+) {
     for m in msgs {
+        scope.push(m.name.clone().unwrap_or_default());
         for f in &mut m.field {
-            if f.r#type == Some(PbType::Message as i32) && f.type_name.as_deref().is_some_and(|tn| enums.contains(tn.trim_start_matches('.'))) {
+            if f.r#type == Some(PbType::Message as i32)
+                && f.type_name.as_deref().is_some_and(|tn| resolve_type_is_enum(tn, scope, enums, msg_fqns))
+            {
                 f.r#type = Some(PbType::Enum as i32);
             }
         }
-        resolve_enum_fields(&mut m.nested_type, enums);
+        resolve_enum_fields_scoped(&mut m.nested_type, scope, enums, msg_fqns);
+        scope.pop();
     }
 }
 
@@ -351,27 +378,4 @@ fn parse_scalar_pb_type(s: &str) -> Option<PbType> {
     })
 }
 
-/// Derives a `proto3` message definition from an Arrow [`SchemaRef`] for `auto_register` sinks.
-/// When `msg_name` is dotted (`pkg.Message`), emits `package pkg;\nmessage Message { ... }`.
-pub fn derive_proto_schema_from_arrow(schema: &SchemaRef, msg_name: &str) -> String {
-    let mut s = String::from("syntax = \"proto3\";\n");
-    let short_name = match msg_name.rsplit_once('.') {
-        Some((pkg, name)) if !pkg.is_empty() && !name.is_empty() => {
-            s.push_str(&format!("package {pkg};\n"));
-            name
-        }
-        _ => msg_name,
-    };
-    s.push_str(&format!("message {short_name} {{\n"));
-    for (i, f) in schema.fields().iter().enumerate() {
-        let pt = match f.data_type() {
-            DataType::Boolean => "bool", DataType::Int32 | DataType::Int16 | DataType::Int8 => "int32",
-            DataType::Int64 => "int64", DataType::UInt32 | DataType::UInt16 | DataType::UInt8 => "uint32",
-            DataType::UInt64 => "uint64", DataType::Float32 => "float", DataType::Float64 => "double",
-            DataType::Binary | DataType::BinaryView | DataType::LargeBinary => "bytes", _ => "string",
-        };
-        s.push_str(&format!("  {pt} {} = {};\n", f.name(), i + 1));
-    }
-    s.push('}');
-    s
-}
+pub use super::sr_schema::derive_proto_schema_from_arrow;

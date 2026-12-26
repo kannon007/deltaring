@@ -124,7 +124,7 @@ impl KafkaClusterClient {
             .ok_or_else(|| ConnectorError::Transport("Kafka cluster reported 0 brokers".into()))
     }
 
-    fn leader_id_for(&mut self, topic: &str, partition: i32) -> Result<i32, ConnectorError> {
+    pub(super) fn leader_id_for(&mut self, topic: &str, partition: i32) -> Result<i32, ConnectorError> {
         if let Some(&lid) = self.leaders.get(topic).and_then(|m| m.get(&partition)) {
             return Ok(lid);
         }
@@ -197,6 +197,24 @@ impl KafkaClusterClient {
             }
         }
         Err(ConnectorError::Transport(format!("Kafka Fetch retries exhausted for {topic}[{partition}]")))
+    }
+
+    /// Fetches and decodes `RecordBatch v2` across multiple `(topic, partition, fetch_offset)`
+    /// targets in ONE `Fetch v10` RPC per leader broker.
+    pub fn fetch_partitions_decoded(
+        &mut self,
+        targets: &[(String, i32, i64)],
+        per_part_max_bytes: i32,
+        max_wait_ms: i32,
+        read_committed: bool,
+    ) -> Result<Vec<(String, i32, PartitionFetchResponse, DecodedFetchPayload)>, ConnectorError> {
+        super::fetch_multi::fetch_partitions_multi_decoded(
+            self,
+            targets,
+            per_part_max_bytes,
+            max_wait_ms,
+            read_committed,
+        )
     }
 
     /// Queries `ListOffsets v2` (`timestamp = -2` earliest or `-1` latest) across all leaders for

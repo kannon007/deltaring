@@ -769,9 +769,9 @@ fn sink_pipelined_hpub_nats_msg_id_dedup_multichunk_and_cdc_ordered_op() {
         let g = srv.state.lock().unwrap();
         assert_eq!(g.streams["ORDERS"].1.len(), 303, "3 + 0 (dedup) + 0 (abort) + 300");
         assert_eq!(g.streams["ORDERS"].1[0].subject, "orders.v1");
-        assert!(g.published_msg_ids.contains(&"deltaring_p1_t1_e7:0".to_string()));
-        assert!(g.published_msg_ids.contains(&"deltaring_p1_t1_e7:2".to_string()));
-        assert!(g.published_msg_ids.contains(&"deltaring_p1_t1_e9:299".to_string()));
+        assert!(g.published_msg_ids.contains(&"deltaring_p1_t1_e7:7:0".to_string()));
+        assert!(g.published_msg_ids.contains(&"deltaring_p1_t1_e7:7:2".to_string()));
+        assert!(g.published_msg_ids.contains(&"deltaring_p1_t1_e9:9:299".to_string()));
     }
 
     // OrderedChangelog (__op) with CdcJson sink
@@ -1098,7 +1098,10 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
     };
     assert_eq!(
         NatsJetStreamCursor::from_opaque(&cur1, "OOO").unwrap(),
-        NatsJetStreamCursor::new("OOO", 54).with_safe_resume_seq(50).with_commit_xid(1)
+        NatsJetStreamCursor::new("OOO", 54)
+            .with_same_wm_sub_seq(1)
+            .with_safe_resume_seq(50)
+            .with_commit_xid(1)
     );
 
     // Pull Batch 2: [51, 52] (xid=2) while Batch 1 is still unacked
@@ -1119,7 +1122,6 @@ fn cdc_out_of_order_redelivery_preserves_uncommitted_gap_and_sink_iron_ledger_ha
     assert_eq!(
         NatsJetStreamCursor::from_opaque(&cur2, "OOO").unwrap(),
         NatsJetStreamCursor::new("OOO", 54)
-            .with_same_wm_sub_seq(1)
             .with_safe_resume_seq(54)
             .with_commit_xid(2)
     );
@@ -1322,7 +1324,7 @@ fn cdc_fast_crash_restart_clamps_watermark_with_ack_floor_and_preserves_pending_
         "Run 3 redelivery cursor must stay strictly monotonic > persisted cur56 so VOQ driver still calls ack_cursor"
     );
     cdc3.ack_cursor(&cur34).unwrap();
-    assert_eq!(cdc3.acked_seq(), 4);
+    assert_eq!(cdc3.acked_seq(), 6, "server ack_floor advances to 6 once [3,4] commit after pre-crash [5,6]");
 
     // Next batch [7, 8] commits & acks: server ack_floor jumps to 8 (since 1..=6 are all acked), pruning seen_committed!
     let (ids78, cur78) = drain_ids_and_cur(&mut cdc3);

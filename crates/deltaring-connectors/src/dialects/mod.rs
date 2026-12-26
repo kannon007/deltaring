@@ -14,6 +14,7 @@ pub mod adapter;
 pub mod adbc_exec;
 pub mod adbc_lob;
 pub mod cdc_sidecar;
+pub mod cdc_sidecar_sql;
 pub mod enterprise;
 mod mssql;
 mod oracle;
@@ -35,9 +36,9 @@ pub use adbc_exec::{
     LobGuardedBatch,
 };
 pub use cdc_sidecar::{
-    build_mssql_cdc_poll_sql, build_mssql_ct_poll_sql, map_mssql_cdc_operation,
-    map_oracle_logminer_op, serve_rdbms_cdc_sidecar_loop, MssqlCdcCursor, MssqlCtCursor,
-    OracleLogMinerCursor, OracleLogMinerOpKind, RdbmsCdcFeed,
+    build_mssql_cdc_poll_sql, build_mssql_cdc_poll_sql_after, build_mssql_ct_poll_sql,
+    map_mssql_cdc_operation, map_oracle_logminer_op, serve_rdbms_cdc_sidecar_loop, MssqlCdcCursor,
+    MssqlCtCursor, OracleLogMinerCursor, OracleLogMinerOpKind, RdbmsCdcFeed,
 };
 pub use enterprise::EnterpriseRdbmsDialect;
 pub use mssql::{SqlServerDialect, MSSQL_TYPE_META_KEY};
@@ -273,9 +274,10 @@ pub(crate) fn render_standard_merge<D: RdbmsDialect>(
     };
     let ins_cols = all_qcols.join(", ");
     let ins_vals = all_qcols.iter().map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
+    let hint = if dialect.dialect_name() == "mssql" { " WITH (HOLDLOCK)" } else { "" };
     let semi = if trailing_semicolon { ";" } else { "" };
     Ok(format!(
-        "MERGE INTO {ns}.{tbl} t USING {stage_table} s ON ({on_clause}){matched_clause} \
+        "MERGE INTO {ns}.{tbl}{hint} t USING {stage_table} s ON ({on_clause}){matched_clause} \
          WHEN NOT MATCHED THEN INSERT ({ins_cols}) VALUES ({ins_vals}){semi}"
     ))
 }

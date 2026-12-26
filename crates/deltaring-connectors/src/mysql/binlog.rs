@@ -64,8 +64,8 @@ pub struct MysqlBinlogDecoder {
     pub cursor: MysqlBinlogCursor,
     pub(super) pending_cursor: MysqlBinlogCursor,
     pub(super) last_txn_boundary_cursor: MysqlBinlogCursor,
-    executed_mysql_gtids: MysqlGtidSet,
-    executed_mariadb_gtids: MariaDbGtidSet,
+    pub(super) executed_mysql_gtids: MysqlGtidSet,
+    pub(super) executed_mariadb_gtids: MariaDbGtidSet,
     pub(super) pending_gtid: Option<PendingGtid>,
     checksum_bytes: usize,
     pub(super) table_maps: BTreeMap<u64, MysqlTableMapEntry>,
@@ -147,6 +147,12 @@ impl MysqlBinlogDecoder {
         self.registered_tables.insert(tid, RegisteredMysqlTable::from_discovered(disc));
     }
 
+    pub(super) fn register_refreshed_table(&mut self, disc: &DiscoveredMysqlTable) {
+        let tid = TableId::new(&disc.database, &disc.name);
+        self.pending_schema_changes.remove(&tid);
+        self.registered_tables.insert(tid, RegisteredMysqlTable::from_discovered(disc));
+    }
+
     pub fn is_registered(&self, table: &TableId) -> bool { self.registered_tables.contains_key(table) }
     pub fn set_checksum_crc32(&mut self, enabled: bool) { self.checksum_bytes = if enabled { 4 } else { 0 }; }
     pub fn pop_queued_event(&mut self) -> Option<CdcEvent> { self.ready_queue.pop_front() }
@@ -194,21 +200,6 @@ impl MysqlBinlogDecoder {
             Some(self.executed_mariadb_gtids.to_text())
         } else {
             self.cursor.gtid.clone()
-        }
-    }
-
-    /// Strictly commit-only GTID merge: merges `pending_gtid` into `executed_*_gtids` ONLY on commit.
-    pub(super) fn commit_pending_gtid(&mut self) {
-        match self.pending_gtid.take() {
-            Some(PendingGtid::Mysql { sid, gno }) => {
-                self.executed_mysql_gtids.add(sid, gno);
-                self.pending_cursor.gtid = Some(self.executed_mysql_gtids.to_text());
-            }
-            Some(PendingGtid::MariaDb { domain_id, server_id, seq_no, .. }) => {
-                self.executed_mariadb_gtids.update(domain_id, server_id, seq_no);
-                self.pending_cursor.gtid = Some(self.executed_mariadb_gtids.to_text());
-            }
-            None => {}
         }
     }
 

@@ -9,6 +9,7 @@ mod binlog_fence;
 pub mod binlog_row;
 pub mod binlog_sql;
 pub mod binlog_stream;
+mod binlog_table_map;
 mod binlog_temporal;
 mod binlog_xa;
 pub mod compat;
@@ -25,6 +26,7 @@ mod sink_cell;
 pub mod sink_ddl;
 pub mod sink_sql;
 pub mod source;
+pub mod source_stream;
 pub mod split_cursor;
 pub mod types;
 pub mod wire;
@@ -34,6 +36,7 @@ pub use binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder, My
 pub use binlog_compress::StreamingPayloadEventReader;
 pub use binlog_row::{MysqlTableMapEntry, RegisteredMysqlTable};
 pub use binlog_sql::ShadowTableFilter;
+pub use binlog_table_map::TableMapOptionalMeta;
 pub use compat::MysqlServerCapabilities;
 pub use flavor::{detect_mysql_flavor, MysqlServerFlavor};
 pub use gtid::{
@@ -50,6 +53,7 @@ pub use source::{
     discover_single_mysql_table, DiscoveredMysqlTable, MysqlCatalogSplitAdapter, MysqlPkToken,
     MysqlSplitBound, MysqlSplitCursor, MysqlSqlExecutor,
 };
+pub use source_stream::{MysqlSplitRowSource, MysqlSplitStreamIter};
 pub use fast_snapshot::{
     build_numeric_pk_ranges_mysql, is_numeric_mysql_pk, plan_mysql_numeric_pk_ranges,
 };

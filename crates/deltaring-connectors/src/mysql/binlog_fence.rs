@@ -98,9 +98,27 @@ pub(super) fn server_gtid_mode_on(client: &mut MysqlWireClient) -> bool {
         .unwrap_or(false)
 }
 
-/// Performs MySQL 8.0+ GTID fresh-start bootstrap and unconditionally starts blocking
-/// `COM_BINLOG_DUMP_GTID (0x1E)` (including with an empty `MysqlGtidSet` on a virgin primary),
-/// never falling back to file+pos `COM_BINLOG_DUMP`.
+/// Returns `true` ONLY when `SELECT @@global.gtid_executed` succeeds and returns empty/NULL
+/// (a truly virgin server with zero executed GTIDs). Fails closed (`false`) on error or non-empty.
+pub(super) fn server_gtid_executed_empty(client: &mut MysqlWireClient) -> bool {
+    client
+        .query("SELECT @@global.gtid_executed")
+        .ok()
+        .and_then(|qr| {
+            qr.rows.first().map(|r| {
+                r.first()
+                    .and_then(Option::as_deref)
+                    .is_none_or(|b| b.trim_ascii().is_empty())
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Performs MySQL 8.0+ GTID bootstrap and starts blocking `COM_BINLOG_DUMP_GTID (0x1E)`.
+///
+/// Guards non-virgin file+pos-only resumes (`!cursor.file.is_empty() && executed_mysql_gtids.is_empty()`):
+/// sends empty `COM_BINLOG_DUMP_GTID` ONLY if server `@@global.gtid_executed` is empty, otherwise
+/// resumes cleanly at `(cursor.file, cursor.pos)` via `COM_BINLOG_DUMP` instead of replaying from epoch 0.
 pub(crate) fn start_mysql_gtid_dump(
     client: &mut MysqlWireClient,
     decoder: &mut MysqlBinlogDecoder,
@@ -109,6 +127,17 @@ pub(crate) fn start_mysql_gtid_dump(
     if decoder.cursor.file.is_empty() && decoder.executed_mysql_gtids().is_empty() {
         let c = query_master_cursor(client)?;
         decoder.reset_cursors(c);
+    } else if !decoder.cursor.file.is_empty()
+        && decoder.executed_mysql_gtids().is_empty()
+        && !server_gtid_executed_empty(client)
+    {
+        return send_binlog_dump_blocking(
+            client,
+            server_id,
+            &decoder.cursor.file,
+            decoder.cursor.pos,
+        )
+        .map_err(map_dump_err);
     }
     let gtid_set = decoder.executed_mysql_gtids().clone();
     client.send_binlog_dump_gtid(server_id, &gtid_set, false).map_err(map_dump_err)

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use super::binlog::MysqlBinlogCursor;
+use super::gtid::PendingGtid;
 
 pub(crate) const DEFAULT_MAX_STAGED_XA_BYTES: usize = 64 * 1024 * 1024;
 
@@ -24,6 +25,7 @@ struct TrackedXaTxn {
     start_cursor: MysqlBinlogCursor,
     prepared: bool,
     replaying: bool,
+    prepared_gtid: Option<PendingGtid>,
 }
 
 /// Decodes MySQL `XA_PREPARE_LOG_EVENT` (type `38`) -> `(one_phase, canonical_xid_key)`.
@@ -127,6 +129,7 @@ impl XaStager {
             existing.start_cursor = start_cursor;
             existing.prepared = false;
             existing.replaying = false;
+            existing.prepared_gtid = None;
             self.active_key = Some(key);
             return XaStartAction::Replace { abort_xid, begin_xid };
         }
@@ -139,6 +142,7 @@ impl XaStager {
             start_cursor,
             prepared: false,
             replaying: false,
+            prepared_gtid: None,
         });
         XaStartAction::Begin(begin_xid)
     }
@@ -152,7 +156,7 @@ impl XaStager {
         }
     }
 
-    pub(crate) fn mark_prepared(&mut self, key: Option<&str>) {
+    pub(crate) fn mark_prepared(&mut self, key: Option<&str>, prepared_gtid: Option<PendingGtid>) {
         let target = key.map(str::to_string).or_else(|| self.active_key.clone());
         if let Some(ref k) = target {
             if self.active_key.as_deref() == Some(k.as_str()) {
@@ -161,20 +165,23 @@ impl XaStager {
             if let Some(tx) = self.tracked.get_mut(k) {
                 tx.prepared = true;
                 tx.replaying = false;
+                if prepared_gtid.is_some() {
+                    tx.prepared_gtid = prepared_gtid;
+                }
             }
         } else {
             self.active_key = None;
         }
     }
 
-    pub(crate) fn rollback(&mut self, key: &str) -> Option<u64> {
+    pub(crate) fn rollback(&mut self, key: &str) -> Option<(u64, Option<PendingGtid>)> {
         self.end(key);
-        self.tracked.remove(key).map(|tx| tx.xid)
+        self.tracked.remove(key).map(|tx| (tx.xid, tx.prepared_gtid))
     }
 
-    pub(crate) fn take_xid(&mut self, key: &str) -> Option<u64> {
+    pub(crate) fn take_xid(&mut self, key: &str) -> Option<(u64, Option<PendingGtid>)> {
         self.end(key);
-        self.tracked.remove(key).map(|tx| tx.xid)
+        self.tracked.remove(key).map(|tx| (tx.xid, tx.prepared_gtid))
     }
 }
 
@@ -197,7 +204,7 @@ mod tests {
 
         assert_eq!(stager.start("7031::1".into(), 2, cur2.clone(), &mut next_xid), XaStartAction::Begin(11));
         assert_eq!(stager.active_xid(), Some(11));
-        stager.mark_prepared(Some("7031::1"));
+        stager.mark_prepared(Some("7031::1"), None);
         assert_eq!(stager.active_xid(), None);
 
         // 2) Transport disconnect drops unprepared 'u1' (returning xid=10 to abort) and retains prepared 'p1' (xid=11)
@@ -211,9 +218,9 @@ mod tests {
         assert_eq!(stager.start("7031::1".into(), 3, cur2.clone(), &mut next_xid), XaStartAction::SuppressReplay);
         assert!(stager.is_replaying());
         assert_eq!(stager.active_xid(), Some(11));
-        stager.mark_prepared(Some("7031::1"));
+        stager.mark_prepared(Some("7031::1"), None);
         assert!(!stager.is_replaying());
-        assert_eq!(stager.take_xid("7031::1"), Some(11));
+        assert_eq!(stager.take_xid("7031::1"), Some((11, None)));
         assert!(stager.oldest_start_cursor().is_none());
 
         // 4) Duplicate unprepared XA key emits Replace { abort_xid, begin_xid }
@@ -222,7 +229,7 @@ mod tests {
             stager.start("6162::1".into(), 5, cur2, &mut next_xid),
             XaStartAction::Replace { abort_xid: 12, begin_xid: 13 }
         );
-        assert_eq!(stager.rollback("6162::1"), Some(13));
+        assert_eq!(stager.rollback("6162::1"), Some((13, None)));
     }
 
     #[test]

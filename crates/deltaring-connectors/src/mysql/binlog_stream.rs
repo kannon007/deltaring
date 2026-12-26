@@ -269,7 +269,7 @@ impl MysqlBinlogStream {
         if let Some(disc) = disc {
             let spec = TableSpec::new(tid.clone(), disc.to_source_arrow_schema(), disc.pk_columns.clone());
             let active_xid = self.decoder.active_xid();
-            self.decoder.register_discovered_table(&disc);
+            self.decoder.register_refreshed_table(&disc);
             if let Some(tx) = active_xid {
                 self.decoder.record_pending_schema_change(tid.clone(), spec.clone(), tx);
             }

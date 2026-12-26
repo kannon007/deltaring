@@ -16,7 +16,7 @@ use crate::pg_wal::auth::parse_pg_error_fields;
 use crate::pg_wal::catalog::{quote_pg_ident, DiscoveredPgTable};
 use crate::pg_wal::cloud_compat::query_rows_soft;
 use crate::pg_wal::pg_fast_snapshot::{
-    build_range_copy_sql, select_copy_format, CopyDecoder, FastSnapshotRangeConfig, PgSnapshotRange,
+    select_copy_format, CopyDecoder, FastSnapshotRangeConfig, PgCopyFormat,
 };
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::vnode_scatter::scatter_batch_by_key_columns;
@@ -26,12 +26,21 @@ fn proto_err(e: impl ToString) -> ConnectorError {
     ConnectorError::Protocol(e.to_string())
 }
 
-pub(crate) fn extract_single_bound(opt: &Option<Vec<String>>) -> Result<Option<String>, ConnectorError> {
-    match opt {
-        None => Ok(None),
-        Some(v) if v.len() == 1 => Ok(Some(v[0].clone())),
-        Some(v) => Err(ConnectorError::Protocol(format!("split bound tuple arity mismatch: expected 1, got {}", v.len()))),
+fn build_where_copy_sql(
+    table: &DiscoveredPgTable,
+    where_clause: Option<&str>,
+    fmt: PgCopyFormat,
+) -> Result<String, ConnectorError> {
+    if table.columns.is_empty() {
+        return Err(proto_err("cannot build COPY SQL for table with no columns"));
     }
+    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
+    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
+    let fmt_str = match fmt { PgCopyFormat::Binary => "binary", PgCopyFormat::Text => "text" };
+    Ok(match where_clause.filter(|w| !w.trim().is_empty()) {
+        Some(wh) => format!("COPY (SELECT {cols_sql} FROM {fqn} WHERE {wh}) TO STDOUT (FORMAT {fmt_str})"),
+        None => format!("COPY (SELECT {cols_sql} FROM {fqn}) TO STDOUT (FORMAT {fmt_str})"),
+    })
 }
 
 pub(crate) fn probe_single_pk_max(
@@ -67,30 +76,33 @@ pub(crate) struct PgRangeCopyIter<'a> {
 
 impl<'a> PgRangeCopyIter<'a> {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn start(
+    pub(crate) fn start_where(
         client: &'a mut PgQueryClient,
         table: &DiscoveredPgTable,
-        range: &PgSnapshotRange,
+        where_clause: Option<&str>,
         cfg: &FastSnapshotRangeConfig,
         pipeline_id: u32,
         table_id: u32,
         epoch_id: u64,
         watermark_ts: i64,
         scatter_pks: Option<Vec<String>>,
+        in_open_tx: bool,
     ) -> Result<Self, ConnectorError> {
         if client.is_closed() {
             return Err(proto_err("PgQueryClient is already closed"));
         }
         let fmt = select_copy_format(table, cfg.force_text);
-        let sql = build_range_copy_sql(table, range, fmt).map_err(proto_err)?;
+        let sql = build_where_copy_sql(table, where_clause, fmt)?;
         if sql.as_bytes().contains(&0) {
             return Err(proto_err("COPY SQL must not contain NUL bytes"));
         }
         let decoder = CopyDecoder::new(table, fmt, cfg);
 
-        client
-            .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            .map_err(proto_err)?;
+        if !in_open_tx {
+            client
+                .execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .map_err(proto_err)?;
+        }
         if let Err(e) = client.send_cstr_frame(b'Q', &sql) {
             if !client.is_closed() {
                 let _ = client.execute("ROLLBACK");
@@ -115,7 +127,9 @@ impl<'a> PgRangeCopyIter<'a> {
                 b'N' | b'S' | b'A' | b'I' | b'C' => {}
                 b'Z' => {
                     client.set_tx_status(frame_buf.first().copied().unwrap_or(b'I'));
-                    let _ = client.execute("ROLLBACK");
+                    if !client.is_closed() {
+                        let _ = client.execute("ROLLBACK");
+                    }
                     let msg = pre_err.unwrap_or_else(|| "COPY OUT terminated without CopyOutResponse".into());
                     return Err(proto_err(format!("PostgreSQL COPY OUT error: {msg}")));
                 }
@@ -138,7 +152,7 @@ impl<'a> PgRangeCopyIter<'a> {
             scatter_pks,
             pg_err: None,
             copy_done: false,
-            tx_open: true,
+            tx_open: !in_open_tx,
             finished: false,
         })
     }
@@ -266,13 +280,16 @@ impl Iterator for PgRangeCopyIter<'_> {
                         self.rollback_if_open();
                         return Some(Err(e));
                     }
+                    let should_commit = self.tx_open;
                     self.tx_open = false;
                     self.finished = true;
-                    if let Err(e) = self.client.execute("COMMIT") {
-                        if !self.client.is_closed() {
-                            let _ = self.client.execute("ROLLBACK");
+                    if should_commit {
+                        if let Err(e) = self.client.execute("COMMIT") {
+                            if !self.client.is_closed() {
+                                let _ = self.client.execute("ROLLBACK");
+                            }
+                            return Some(Err(proto_err(e)));
                         }
-                        return Some(Err(proto_err(e)));
                     }
                 }
                 other => {

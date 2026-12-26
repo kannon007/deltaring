@@ -21,15 +21,13 @@ use crate::pg_wal::adapter_keyless::{
     read_keyless_split_in_tx, resolve_pk_pg_columns,
 };
 use crate::pg_wal::catalog::{
-    discover_database_tables_with_options, fetch_table_deltaring_batches_offline_with_tx,
-    quote_pg_ident, DiscoveredPgTable,
+    discover_database_tables_with_options, quote_pg_ident, DiscoveredPgTable,
 };
-use crate::pg_wal::copy_stream::{extract_single_bound, probe_single_pk_max, PgRangeCopyIter};
+use crate::pg_wal::copy_stream::{probe_single_pk_max, PgRangeCopyIter};
 use crate::pg_wal::pg_fast_snapshot::{
     plan_pk_ranges_from_pg_stats, FastSnapshotRangeConfig, PgSnapshotRange, SnapshotRangeKind,
 };
 use crate::pg_wal::query_wire::PgQueryClient;
-use crate::pg_wal::vnode_scatter::scatter_batch_by_key_columns;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PgSplitCursor {
@@ -333,56 +331,41 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
         let bound: PgSplitBound = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("invalid PgSplitBound payload: {e}")))?;
 
-        if !spec.pk_columns.is_empty() && !self.has_open_snapshot_tx() && spec.pk_columns.len() == 1 {
-            let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
-            let range = PgSnapshotRange {
-                range_id: split.split_id,
-                kind: SnapshotRangeKind::PkRange {
-                    pk_col: pk_cols[0].name.clone(), pk_type_oid: pk_cols[0].type_oid,
-                    lower_excl: extract_single_bound(&bound.lower_excl)?, upper_incl: extract_single_bound(&bound.upper_incl)?,
-                },
-                estimated_rows: 0,
-            };
-            let scatter = self.scatter_vnodes.then(|| spec.pk_columns.clone());
-            return Ok(Box::new(PgRangeCopyIter::start(
-                self.client.borrow_mut(), &discovered, &range, &self.fast_snap_cfg,
-                self.pipeline_id, discovered.rel_oid, 1, 0, scatter,
-            )?));
-        }
-
-        let raw_batches = if spec.pk_columns.is_empty() {
-            self.ensure_snapshot_tx()?;
-            match read_keyless_split_in_tx(self.client.borrow_mut(), &discovered, &bound, self.pipeline_id) {
-                Ok(bs) => bs,
-                Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)),
-            }
-        } else {
+        if !spec.pk_columns.is_empty() {
             let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
             let where_clause = build_tuple_bound_where(&pk_cols, &bound)?;
+            let scatter = self.scatter_vnodes.then(|| spec.pk_columns.clone());
             let in_open_tx = self.has_open_snapshot_tx();
-            match fetch_table_deltaring_batches_offline_with_tx(
-                self.client.borrow_mut(), &discovered, where_clause.as_deref(),
-                4096, self.pipeline_id, discovered.rel_oid, 1, 0, in_open_tx,
+            let snapshot_tx = &mut self.snapshot_tx;
+            let client = self.client.borrow_mut();
+            return match PgRangeCopyIter::start_where(
+                client,
+                &discovered,
+                where_clause.as_deref(),
+                &self.fast_snap_cfg,
+                self.pipeline_id,
+                discovered.rel_oid,
+                1,
+                0,
+                scatter,
+                in_open_tx,
             ) {
-                Ok(bs) => bs,
+                Ok(it) => Ok(Box::new(it)),
                 Err(e) => {
-                    let err = ConnectorError::Protocol(e.to_string());
-                    return Err(if in_open_tx { self.rollback_snapshot_tx_on_err(err) } else { err });
+                    if in_open_tx {
+                        *snapshot_tx = SnapshotTxMode::None;
+                    }
+                    Err(e)
                 }
-            }
-        };
+            };
+        }
 
-        if !self.scatter_vnodes || spec.pk_columns.is_empty() {
-            return Ok(Box::new(raw_batches.into_iter().map(Ok)));
-        }
-        let key_refs: Vec<&str> = spec.pk_columns.iter().map(String::as_str).collect();
-        let mut scattered = Vec::with_capacity(raw_batches.len());
-        for qb in raw_batches {
-            let parts = scatter_batch_by_key_columns(qb, &key_refs, discovered.rel_oid)
-                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-            scattered.extend(parts);
-        }
-        Ok(Box::new(scattered.into_iter().map(Ok)))
+        self.ensure_snapshot_tx()?;
+        let raw_batches = match read_keyless_split_in_tx(self.client.borrow_mut(), &discovered, &bound, self.pipeline_id) {
+            Ok(bs) => bs,
+            Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)),
+        };
+        Ok(Box::new(raw_batches.into_iter().map(Ok)))
     }
     fn set_prefer_standard_arrow_wire(&mut self, prefer: bool) { self.set_use_string_view(!prefer); }
 }
@@ -565,21 +548,6 @@ mod tests {
         srv.join().unwrap();
     }
 
-    fn encode_row_desc(cols: &[(&str, u32, i32)]) -> Vec<u8> {
-        let mut td = Vec::new();
-        td.extend_from_slice(&(cols.len() as i16).to_be_bytes());
-        for &(name, oid, typmod) in cols {
-            td.extend_from_slice(name.as_bytes()); td.push(0);
-            td.extend_from_slice(&0u32.to_be_bytes());
-            td.extend_from_slice(&0i16.to_be_bytes());
-            td.extend_from_slice(&oid.to_be_bytes());
-            td.extend_from_slice(&(-1i16).to_be_bytes());
-            td.extend_from_slice(&typmod.to_be_bytes());
-            td.extend_from_slice(&0i16.to_be_bytes());
-        }
-        td
-    }
-
     #[test]
     fn exported_snapshot_on_keyed_table_preserves_pinned_tx_across_multiple_tables_and_splits() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -596,26 +564,28 @@ mod tests {
             write_frame(&mut s, b'C', b"SET\0");
             write_frame(&mut s, b'Z', b"T");
 
-            // 2) Table 1 Split 0 & Split 1 reads MUST NOT emit BEGIN or COMMIT!
-            for expected_val in [b"10".as_slice(), b"20".as_slice()] {
+            // 2) Table 1 Split 0 & Split 1 reads MUST stream via COPY without emitting BEGIN or COMMIT!
+            for expected_val in [b"10\n\\.\n".as_slice(), b"20\n\\.\n".as_slice()] {
                 let (t, q) = read_frontend_frame(&mut s);
                 assert_eq!(t, b'Q');
                 let sql = std::str::from_utf8(&q).unwrap();
-                assert!(sql.starts_with("SELECT \"id\" FROM \"public\".\"orders\""), "unexpected nested tx stmt: {sql}");
-                write_frame(&mut s, b'T', &encode_row_desc(&[("id", 20, -1)]));
-                write_frame(&mut s, b'D', &encode_data_row(&[Some(expected_val)]));
-                write_frame(&mut s, b'C', b"SELECT 1\0");
+                assert!(sql.starts_with("COPY (SELECT \"id\" FROM \"public\".\"orders\""), "unexpected nested tx stmt: {sql}");
+                write_frame(&mut s, b'H', &[0, 0, 1, 0, 0]);
+                write_frame(&mut s, b'd', expected_val);
+                write_frame(&mut s, b'c', &[]);
+                write_frame(&mut s, b'C', b"COPY 1\0");
                 write_frame(&mut s, b'Z', b"T");
             }
 
-            // 3) Table 1 Exhausted cursor MUST NOT emit COMMIT; Table 2 reads in SAME pinned snapshot tx!
+            // 3) Table 1 Exhausted cursor MUST NOT emit COMMIT; Table 2 reads in SAME pinned snapshot tx via COPY!
             let (t, q_t2) = read_frontend_frame(&mut s);
             assert_eq!(t, b'Q');
             let sql_t2 = std::str::from_utf8(&q_t2).unwrap();
-            assert!(sql_t2.starts_with("SELECT \"id\" FROM \"public\".\"items\""), "Table 2 must run in pinned tx without COMMIT/BEGIN: {sql_t2}");
-            write_frame(&mut s, b'T', &encode_row_desc(&[("id", 20, -1)]));
-            write_frame(&mut s, b'D', &encode_data_row(&[Some(b"99")]));
-            write_frame(&mut s, b'C', b"SELECT 1\0");
+            assert!(sql_t2.starts_with("COPY (SELECT \"id\" FROM \"public\".\"items\""), "Table 2 must run COPY in pinned tx without COMMIT/BEGIN: {sql_t2}");
+            write_frame(&mut s, b'H', &[0, 0, 1, 0, 0]);
+            write_frame(&mut s, b'd', b"99\n\\.\n");
+            write_frame(&mut s, b'c', &[]);
+            write_frame(&mut s, b'C', b"COPY 1\0");
             write_frame(&mut s, b'Z', b"T");
 
             // 4) Drop closes pinned read-only snapshot tx via ROLLBACK
@@ -637,6 +607,7 @@ mod tests {
             assert!(!adapter.fast_snap_cfg.use_string_view);
             adapter.set_use_string_view(true);
             assert!(adapter.fast_snap_cfg.use_string_view);
+            adapter.fast_snap_cfg.force_text = true;
             let tbl1 = DiscoveredPgTable {
                 rel_oid: 16384, namespace: "public".into(), name: "orders".into(),
                 relkind: b'r', replica_identity: b'd',

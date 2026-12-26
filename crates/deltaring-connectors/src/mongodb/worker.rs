@@ -15,12 +15,15 @@ use deltaring_connector::{
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
 
-use super::backend::{MongoChangeOp, MongoCollectionBackend};
+use super::backend::{estimate_mongo_bulk_op_bytes, MongoChangeOp, MongoCollectionBackend};
 use super::bulk_write::{batch_to_mongo_bulk_ops_filtered, MongoBulkOp};
 use super::doc_normalizer::{
     canonical_id_to_json_value, decode_mongo_docs_to_batch, infer_mongo_arrow_schema,
 };
 use super::worker_cdc::decode_mongo_update_change;
+
+/// Default hard memory cap (`64 MiB`) across `active_epoch` + all `prepared_epochs` in the sidecar.
+pub const MAX_STAGED_EPOCH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct MongoSplitBound {
@@ -51,6 +54,7 @@ struct MongoPreparedEpoch {
     overwrite: bool,
     truncated: bool,
     staged_ops: Vec<MongoBulkOp>,
+    staged_bytes: usize,
 }
 
 fn scoped_ledger_label(collection: &str, label: &str) -> String {
@@ -78,6 +82,7 @@ struct ActiveMongoEpoch {
     dup: bool,
     overwrite: bool,
     ops: Vec<MongoBulkOp>,
+    staged_bytes: usize,
     rows: u64,
 }
 
@@ -87,12 +92,23 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
     reader: R,
     writer: W,
 ) -> Result<(), ConnectorError> {
+    serve_mongo_sidecar_loop_with_max_staged_bytes(backend, reader, writer, MAX_STAGED_EPOCH_BYTES)
+}
+
+/// Runs the MongoDB Arrow IPC Sidecar loop enforcing a hard `max_staged_bytes` staging budget.
+pub fn serve_mongo_sidecar_loop_with_max_staged_bytes<B: MongoCollectionBackend, R: Read, W: Write>(
+    backend: &mut B,
+    reader: R,
+    writer: W,
+    max_staged_bytes: usize,
+) -> Result<(), ConnectorError> {
     let mut r = SidecarFrameReader::new(reader);
     let mut w = SidecarFrameWriter::new(writer);
     let mut cached_schemas: BTreeMap<TableId, SchemaRef> = BTreeMap::new();
     let mut sink_table_pks: BTreeMap<TableId, Vec<String>> = BTreeMap::new();
     let mut prepared_epochs: BTreeMap<(String, String, String), MongoPreparedEpoch> = BTreeMap::new();
     let mut active_epoch: Option<ActiveMongoEpoch> = None;
+    let mut total_staged_bytes = 0usize;
     let mut split_seq = 0u64;
     let default_id_pk = vec!["_id".to_string()];
 
@@ -245,66 +261,64 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                 }
                 SidecarControlReq::BeginEpoch { table, txn_label, epoch_id, mode } => {
                     if matches!(mode, WriteMode::OverwritePartition(_)) {
-                        return Err(ConnectorError::PreflightRejected(
-                            "MongoDB sink does not support WriteMode::OverwritePartition".into(),
-                        ));
+                        return Err(ConnectorError::PreflightRejected("MongoDB sink does not support WriteMode::OverwritePartition".into()));
                     }
                     let scoped = scoped_ledger_label(&table.name, &txn_label);
                     let dup = backend.is_epoch_committed(&table.namespace, &scoped)?;
-                    prepared_epochs.remove(&(table.namespace.clone(), table.name.clone(), txn_label.clone()));
-                    active_epoch = Some(ActiveMongoEpoch {
-                        table, label: txn_label, epoch_id, dup,
-                        overwrite: mode == WriteMode::OverwriteTable, ops: Vec::new(), rows: 0,
-                    });
+                    if let Some(a) = active_epoch.take() { total_staged_bytes = total_staged_bytes.saturating_sub(a.staged_bytes); }
+                    if let Some(p) = prepared_epochs.remove(&(table.namespace.clone(), table.name.clone(), txn_label.clone())) {
+                        total_staged_bytes = total_staged_bytes.saturating_sub(p.staged_bytes);
+                    }
+                    active_epoch = Some(ActiveMongoEpoch { table, label: txn_label, epoch_id, dup, overwrite: mode == WriteMode::OverwriteTable, ops: Vec::new(), staged_bytes: 0, rows: 0 });
                     Ok(SidecarControlResp::Unit)
                 }
                 SidecarControlReq::WriteOp { table, kind, changed_cols_mask, .. } => {
                     let Some(SidecarFrame::Batch(qb)) = r.read_frame().map_err(|e| ConnectorError::Transport(e.to_string()))? else {
-                        active_epoch = None;
+                        if let Some(a) = active_epoch.take() { total_staged_bytes = total_staged_bytes.saturating_sub(a.staged_bytes); }
                         return Err(ConnectorError::Protocol("WriteOp missing trailing Batch frame".into()));
                     };
-                    let Some(mut st) = active_epoch.take() else {
-                        return Err(ConnectorError::InvalidInput("WriteOp outside active MongoDB epoch".into()));
-                    };
+                    let Some(mut st) = active_epoch.take() else { return Err(ConnectorError::InvalidInput("WriteOp outside active MongoDB epoch".into())); };
                     if st.table != table {
+                        total_staged_bytes = total_staged_bytes.saturating_sub(st.staged_bytes);
                         return Err(ConnectorError::InvalidInput("WriteOp table mismatch with active MongoDB epoch".into()));
                     }
                     if st.dup { active_epoch = Some(st); return Ok(SidecarControlResp::RowsWritten(0)); }
                     let is_del = match kind {
                         SidecarWriteKind::Append | SidecarWriteKind::Upsert => false,
                         SidecarWriteKind::DeleteByKey => true,
-                        other => return Err(ConnectorError::InvalidInput(format!("unsupported MongoDB SidecarWriteKind: {other:?}"))),
+                        other => {
+                            total_staged_bytes = total_staged_bytes.saturating_sub(st.staged_bytes);
+                            return Err(ConnectorError::InvalidInput(format!("unsupported MongoDB SidecarWriteKind: {other:?}")));
+                        }
                     };
                     let pks = sink_table_pks.get(&table).map(Vec::as_slice).unwrap_or(&default_id_pk);
-                    let ops = batch_to_mongo_bulk_ops_filtered(
-                        &qb.payload, pks, is_del, changed_cols_mask.as_deref(), qb.dlq_mask.as_ref(),
-                    )?;
+                    let ops = batch_to_mongo_bulk_ops_filtered(&qb.payload, pks, is_del, changed_cols_mask.as_deref(), qb.dlq_mask.as_ref())
+                        .inspect_err(|_| { total_staged_bytes = total_staged_bytes.saturating_sub(st.staged_bytes); })?;
+                    let add_b: usize = ops.iter().map(estimate_mongo_bulk_op_bytes).fold(0usize, usize::saturating_add);
+                    if total_staged_bytes.checked_add(add_b).is_none_or(|n| n > max_staged_bytes) {
+                        active_epoch = Some(st);
+                        return Err(ConnectorError::Protocol(format!("MongoDB staged epoch memory ({total_staged_bytes} + {add_b} B) exceeded MAX_STAGED_EPOCH_BYTES ({max_staged_bytes} B)")));
+                    }
                     let n = (0..qb.payload.num_rows()).filter(|&i| qb.is_row_valid(i)).count() as u64;
                     st.ops.extend(ops);
+                    st.staged_bytes = st.staged_bytes.saturating_add(add_b);
+                    total_staged_bytes = total_staged_bytes.saturating_add(add_b);
                     st.rows += n;
                     active_epoch = Some(st);
                     Ok(SidecarControlResp::RowsWritten(n))
                 }
                 SidecarControlReq::PrepareEpoch { table, txn_label, epoch_id } => {
-                    let Some(st) = active_epoch.take() else {
-                        return Err(ConnectorError::InvalidInput("PrepareEpoch without active MongoDB epoch".into()));
-                    };
+                    let Some(st) = active_epoch.take() else { return Err(ConnectorError::InvalidInput("PrepareEpoch without active MongoDB epoch".into())); };
                     if st.table != table || st.label != txn_label || st.epoch_id != epoch_id {
+                        total_staged_bytes = total_staged_bytes.saturating_sub(st.staged_bytes);
                         return Err(ConnectorError::InvalidInput("PrepareEpoch label/epoch mismatch".into()));
                     }
-                    let handle = MongoPreparedHandle {
-                        db: table.namespace.clone(), collection: table.name.clone(),
-                        label: st.label.clone(), epoch_id: st.epoch_id, rows: st.rows, skipped_dup: st.dup,
-                    };
-                    if !st.dup {
-                        prepared_epochs.insert(
-                            (table.namespace, table.name, st.label),
-                            MongoPreparedEpoch { overwrite: st.overwrite, truncated: false, staged_ops: st.ops },
-                        );
+                    let handle = MongoPreparedHandle { db: table.namespace.clone(), collection: table.name.clone(), label: st.label.clone(), epoch_id: st.epoch_id, rows: st.rows, skipped_dup: st.dup };
+                    if st.dup { total_staged_bytes = total_staged_bytes.saturating_sub(st.staged_bytes); }
+                    else if let Some(prev) = prepared_epochs.insert((table.namespace, table.name, st.label), MongoPreparedEpoch { overwrite: st.overwrite, truncated: false, staged_ops: st.ops, staged_bytes: st.staged_bytes }) {
+                        total_staged_bytes = total_staged_bytes.saturating_sub(prev.staged_bytes);
                     }
-                    Ok(SidecarControlResp::Prepared(
-                        serde_json::to_vec(&handle).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
-                    ))
+                    Ok(SidecarControlResp::Prepared(serde_json::to_vec(&handle).map_err(|e| ConnectorError::Protocol(e.to_string()))?))
                 }
                 SidecarControlReq::CommitEpoch { table, token } => {
                     let h: MongoPreparedHandle = serde_json::from_slice(&token).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
@@ -312,31 +326,20 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                     let key = (h.db.clone(), coll.clone(), h.label.clone());
                     let scoped = scoped_ledger_label(&coll, &h.label);
                     if h.skipped_dup || backend.is_epoch_committed(&h.db, &scoped)? {
-                        prepared_epochs.remove(&key);
-                        return Ok(SidecarControlResp::Committed {
-                            epoch_or_version: h.epoch_id, physical_rows_written: 0, skipped_duplicate: true,
-                        });
+                        if let Some(p) = prepared_epochs.remove(&key) { total_staged_bytes = total_staged_bytes.saturating_sub(p.staged_bytes); }
+                        return Ok(SidecarControlResp::Committed { epoch_or_version: h.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
                     }
                     let Some(p) = prepared_epochs.get_mut(&key) else {
-                        return Err(ConnectorError::Transport(format!(
-                            "MongoDB prepared epoch '{}' missing after sidecar restart; replay epoch",
-                            h.label
-                        )));
+                        return Err(ConnectorError::Transport(format!("MongoDB prepared epoch '{}' missing after sidecar restart; replay epoch", h.label)));
                     };
-                    if p.overwrite && !p.truncated {
-                        backend.truncate_collection(&table)?;
-                        p.truncated = true;
-                    }
-                    let _ = backend.execute_bulk_write(&table, &p.staged_ops)?;
-                    backend.record_epoch_committed(&h.db, &scoped)?;
-                    prepared_epochs.remove(&key);
-                    Ok(SidecarControlResp::Committed {
-                        epoch_or_version: h.epoch_id, physical_rows_written: h.rows, skipped_duplicate: false,
-                    })
+                    if p.overwrite && !p.truncated { backend.truncate_collection(&table)?; p.truncated = true; }
+                    let _ = backend.commit_epoch_atomic(&table, &h.db, &scoped, &p.staged_ops)?;
+                    if let Some(done) = prepared_epochs.remove(&key) { total_staged_bytes = total_staged_bytes.saturating_sub(done.staged_bytes); }
+                    Ok(SidecarControlResp::Committed { epoch_or_version: h.epoch_id, physical_rows_written: h.rows, skipped_duplicate: false })
                 }
                 SidecarControlReq::AbortByLabel { table, txn_label, .. } => {
-                    active_epoch = None;
-                    prepared_epochs.remove(&(table.namespace, table.name, txn_label));
+                    if let Some(a) = active_epoch.take() { total_staged_bytes = total_staged_bytes.saturating_sub(a.staged_bytes); }
+                    if let Some(p) = prepared_epochs.remove(&(table.namespace, table.name, txn_label)) { total_staged_bytes = total_staged_bytes.saturating_sub(p.staged_bytes); }
                     Ok(SidecarControlResp::Unit)
                 }
             }

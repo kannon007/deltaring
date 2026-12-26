@@ -19,7 +19,8 @@ use super::binlog_cell::{
     build_float32_col, build_float64_col, build_int_col, decode_row_v2_cell_native,
     BinlogCellValue,
 };
-use super::decimal_bin::{build_mapped_col, decode_col_metadata, rescale_decimal128};
+use super::binlog_table_map::TableMapOptionalMeta;
+use super::decimal_bin::{build_mapped_col, rescale_decimal128};
 use super::source::DiscoveredMysqlTable;
 use super::types::{
     parse_enum_or_set_variants, parse_mysql_date, parse_mysql_decimal128, parse_mysql_time_us,
@@ -34,6 +35,7 @@ pub struct MysqlTableMapEntry {
     pub table: String,
     pub col_types: Vec<u8>,
     pub col_meta: Vec<u16>,
+    pub opt_meta: TableMapOptionalMeta,
 }
 
 #[derive(Clone, Debug)]
@@ -79,38 +81,6 @@ impl RegisteredMysqlTable {
             .collect();
         out
     }
-}
-
-pub(crate) fn parse_table_map_body(body: &[u8]) -> Result<MysqlTableMapEntry, MysqlError> {
-    if body.len() < 10 {
-        return Err(MysqlError::Protocol("truncated TABLE_MAP_EVENT".into()));
-    }
-    let mut tid = [0u8; 8];
-    tid[..6].copy_from_slice(&body[0..6]);
-    let table_id = u64::from_le_bytes(tid);
-    let mut off = 8usize;
-    let db_len = *body.get(off).ok_or_else(|| MysqlError::Protocol("truncated db_len".into()))? as usize;
-    off += 1;
-    if off + db_len + 1 > body.len() { return Err(MysqlError::Protocol("truncated TABLE_MAP db".into())); }
-    let database = String::from_utf8_lossy(&body[off..off + db_len]).into_owned();
-    off += db_len + 1;
-    let tbl_len = *body.get(off).ok_or_else(|| MysqlError::Protocol("truncated tbl_len".into()))? as usize;
-    off += 1;
-    if off + tbl_len + 1 > body.len() { return Err(MysqlError::Protocol("truncated TABLE_MAP table".into())); }
-    let table = String::from_utf8_lossy(&body[off..off + tbl_len]).into_owned();
-    off += tbl_len + 1;
-    let ncols = usize::try_from(read_lenenc_int(body, &mut off)?.unwrap_or(0))
-        .map_err(|_| MysqlError::Protocol("TABLE_MAP ncols overflow".into()))?;
-    let col_end = off.checked_add(ncols).filter(|&e| e <= body.len())
-        .ok_or_else(|| MysqlError::Protocol("truncated TABLE_MAP col_types".into()))?;
-    let col_types = body[off..col_end].to_vec();
-    off = col_end;
-    let meta_len = usize::try_from(read_lenenc_int(body, &mut off)?.unwrap_or(0))
-        .map_err(|_| MysqlError::Protocol("TABLE_MAP meta_len overflow".into()))?;
-    let meta_end = off.checked_add(meta_len).filter(|&e| e <= body.len())
-        .ok_or_else(|| MysqlError::Protocol("truncated TABLE_MAP meta".into()))?;
-    let col_meta = decode_col_metadata(&col_types, &body[off..meta_end]);
-    Ok(MysqlTableMapEntry { table_id, database, table, col_types, col_meta })
 }
 
 fn build_native_binlog_batch(
@@ -500,6 +470,7 @@ mod tests {
             table: "t".into(),
             col_types: vec![1, 1, 2, 2, 9, 3, 3, 8, 8, 4, 5, 1, 15, 252, 246, 10, 18, 17, 245],
             col_meta: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 8, 0, 255, 2, (10u16 << 8) | 2, 0, 0, 0, 4],
+            opt_meta: TableMapOptionalMeta::default(),
         };
         let reg = RegisteredMysqlTable::from_schema(schema);
 
@@ -571,6 +542,7 @@ mod tests {
         let tmap = MysqlTableMapEntry {
             table_id: 2, database: "db".into(), table: "t2".into(),
             col_types: vec![8, 5, 10], col_meta: vec![0, 8, 0],
+            opt_meta: TableMapOptionalMeta::default(),
         };
         let mut reg = RegisteredMysqlTable::from_schema(schema);
         reg.pk_indices = vec![0];
@@ -621,6 +593,7 @@ mod tests {
         let tmap = MysqlTableMapEntry {
             table_id: 1, database: "db".into(), table: "t".into(),
             col_types: vec![8], col_meta: vec![0],
+            opt_meta: TableMapOptionalMeta::default(),
         };
         let reg = RegisteredMysqlTable::from_schema(schema);
         // ncols = 0 with trailing byte -> must return Err, never infinite loop!
@@ -642,6 +615,7 @@ mod tests {
         let tmap = MysqlTableMapEntry {
             table_id: 7, database: "mdb".into(), table: "orders".into(),
             col_types: vec![8, 15, 15], col_meta: vec![0, 255, 255],
+            opt_meta: TableMapOptionalMeta::default(),
         };
         let mut reg = RegisteredMysqlTable::from_schema(schema);
         reg.pk_indices = vec![0];
@@ -681,6 +655,7 @@ mod tests {
     #[test]
     fn legacy_binlog_temporal_types_7_11_12_and_row_v1_zero_dates_dlq() {
         use arrow_array::{Array, Int64Array, Time64MicrosecondArray, TimestampMicrosecondArray};
+        use super::super::decimal_bin::decode_col_metadata;
 
         // 1) decode_col_metadata consumes 0 metadata bytes for legacy types 7, 11, 12
         let meta = decode_col_metadata(&[8, 7, 11, 12, 15], &[0xFF, 0x00]);
@@ -698,6 +673,7 @@ mod tests {
             table: "events".into(),
             col_types: vec![8, 7, 11, 12],
             col_meta: vec![0, 0, 0, 0],
+            opt_meta: TableMapOptionalMeta::default(),
         };
         let reg = RegisteredMysqlTable::from_schema(schema);
 

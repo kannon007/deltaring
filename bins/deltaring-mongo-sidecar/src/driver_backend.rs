@@ -22,7 +22,8 @@ use tokio::runtime::Runtime;
 
 use crate::config::{build_client_options, SidecarMongoConfig, TempPemGuard};
 use crate::driver_ops::{
-    execute_ordered_bulk_write, find_next_id_bound, run_find_docs, scan_collection_id_range,
+    commit_epoch_atomic_ops, execute_ordered_bulk_write, find_next_id_bound, run_find_docs,
+    scan_collection_id_range,
 };
 use crate::extjson::{
     convert_change_event, decode_resume_token, doc_to_canonical_extjson_string,
@@ -378,6 +379,19 @@ impl MongoCollectionBackend for OfficialMongoBackend {
             .map_err(|e| self.scrub_err("MongoDB ledger commit failed", e))?;
         Ok(())
     }
+
+    fn commit_epoch_atomic(
+        &mut self,
+        coll: &TableId,
+        db: &str,
+        scoped_label: &str,
+        ops: &[MongoBulkOp],
+    ) -> Result<u64, ConnectorError> {
+        commit_epoch_atomic_ops(
+            &self.rt, &self.client, &self.cfg, self.is_replica_set(),
+            self.max_bson_object_size, coll, db, scoped_label, ops,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -509,5 +523,68 @@ mod tests {
         backend.replica_set_name = None;
         let err_standalone = backend.latest_resume_cursor().unwrap_err();
         assert!(matches!(err_standalone, ConnectorError::PreflightRejected(_)), "got {err_standalone:?}");
+    }
+
+    #[test]
+    fn r_p1_7_atomic_txn_eligibility_and_commit_epoch_atomic_path() {
+        use crate::driver_ops::{fits_single_mongo_txn, MAX_TXN_BYTES, MAX_TXN_OPS};
+
+        // Replica set within op & byte budget uses single multi-doc transaction
+        assert!(fits_single_mongo_txn(true, DEFAULT_MAX_BSON_OBJECT_SIZE, 10, 4096));
+        assert!(fits_single_mongo_txn(true, DEFAULT_MAX_BSON_OBJECT_SIZE, MAX_TXN_OPS, MAX_TXN_BYTES));
+        // Standalone or oversized epochs fall back cleanly to chunked idempotent writes
+        assert!(!fits_single_mongo_txn(false, DEFAULT_MAX_BSON_OBJECT_SIZE, 1, 64));
+        assert!(!fits_single_mongo_txn(true, DEFAULT_MAX_BSON_OBJECT_SIZE, MAX_TXN_OPS + 1, 1024));
+        assert!(!fits_single_mongo_txn(true, DEFAULT_MAX_BSON_OBJECT_SIZE, 1, MAX_TXN_BYTES + 1));
+
+        // Exercising commit_epoch_atomic on unreachable port 1 fails cleanly with Transport (zero panic)
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let opts = ClientOptions::builder()
+            .hosts(vec![ServerAddress::Tcp { host: "127.0.0.1".into(), port: Some(1) }])
+            .direct_connection(Some(true))
+            .server_selection_timeout(Some(Duration::from_millis(80)))
+            .connect_timeout(Some(Duration::from_millis(80)))
+            .build();
+        let client = {
+            let _enter = rt.enter();
+            Client::with_options(opts).unwrap()
+        };
+        let cfg = SidecarMongoConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            database: "testdb".into(),
+            username: None,
+            password: None,
+            auth_source: "admin".into(),
+            connect_timeout: Duration::from_millis(80),
+            io_timeout: Duration::from_millis(120),
+            change_stream_max_await_ms: 50,
+            schema_mode: MongoSchemaMode::default(),
+            full_document_update_lookup: true,
+            tls: SidecarTlsEnv::default(),
+        };
+        let mut backend = OfficialMongoBackend {
+            cs_stream: None,
+            client,
+            rt,
+            cfg,
+            _pem_guard: TempPemGuard::default(),
+            replica_set_name: Some("rs0".into()),
+            is_writable_primary: true,
+            max_bson_object_size: DEFAULT_MAX_BSON_OBJECT_SIZE,
+            cs_last_resume_token: None,
+            cs_seek_after: None,
+            cs_start_after_invalidate: false,
+            cs_event_seq: 0,
+        };
+        let err = backend
+            .commit_epoch_atomic(
+                &TableId::new("testdb", "orders"),
+                "testdb",
+                "orders::ep_1",
+                &[MongoBulkOp::DeleteOne { id: "d1".into() }],
+            )
+            .unwrap_err();
+        assert!(matches!(err, ConnectorError::Transport(_)), "got {err:?}");
     }
 }

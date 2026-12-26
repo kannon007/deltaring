@@ -9,6 +9,33 @@ use serde_json::{Map, Value};
 use super::bulk_write::MongoBulkOp;
 use super::doc_normalizer::{canonical_id_to_json_value, extract_canonical_id, MongoSchemaMode};
 
+fn estimate_json_value_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => s.len().saturating_add(24),
+        Value::Array(arr) => arr.iter().map(estimate_json_value_bytes).fold(24usize, usize::saturating_add),
+        Value::Object(map) => map.iter().fold(32usize, |acc, (k, v)| {
+            acc.saturating_add(k.len()).saturating_add(24).saturating_add(estimate_json_value_bytes(v))
+        }),
+    }
+}
+
+/// Estimates heap bytes retained by a staged [`MongoBulkOp`] for sidecar memory-cap enforcement.
+pub(crate) fn estimate_mongo_bulk_op_bytes(op: &MongoBulkOp) -> usize {
+    match op {
+        MongoBulkOp::ReplaceOne { id, doc } => doc.iter().fold(id.len().saturating_add(64), |acc, (k, v)| {
+            acc.saturating_add(k.len()).saturating_add(24).saturating_add(estimate_json_value_bytes(v))
+        }),
+        MongoBulkOp::UpdateSet { id, set_fields, unset_fields } => {
+            let set_b = set_fields.iter().fold(id.len().saturating_add(64), |acc, (k, v)| {
+                acc.saturating_add(k.len()).saturating_add(24).saturating_add(estimate_json_value_bytes(v))
+            });
+            unset_fields.iter().fold(set_b, |acc, u| acc.saturating_add(u.len()).saturating_add(24))
+        }
+        MongoBulkOp::DeleteOne { id } => id.len().saturating_add(48),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MongoChangeRecord {
     pub resume_token: u64,
@@ -63,6 +90,19 @@ pub trait MongoCollectionBackend: Send {
     fn execute_bulk_write(&mut self, coll: &TableId, ops: &[MongoBulkOp]) -> Result<u64, ConnectorError>;
     fn is_epoch_committed(&mut self, db: &str, label: &str) -> Result<bool, ConnectorError>;
     fn record_epoch_committed(&mut self, db: &str, label: &str) -> Result<(), ConnectorError>;
+    /// Atomically applies `ops` and records `(db, scoped_label)` in `_deltaring_sink_commits`.
+    /// Production replica-set backends override this to wrap both in a single multi-doc transaction.
+    fn commit_epoch_atomic(
+        &mut self,
+        coll: &TableId,
+        db: &str,
+        scoped_label: &str,
+        ops: &[MongoBulkOp],
+    ) -> Result<u64, ConnectorError> {
+        let n = self.execute_bulk_write(coll, ops)?;
+        self.record_epoch_committed(db, scoped_label)?;
+        Ok(n)
+    }
 }
 
 /// Deterministic B-Tree-backed MongoDB collection + Change Stream store for sidecar subprocess

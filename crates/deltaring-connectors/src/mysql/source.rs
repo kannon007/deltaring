@@ -13,33 +13,15 @@ use deltaring_core::DeltaBatch;
 use super::binlog_sql::ShadowTableFilter;
 use super::compat::MysqlServerCapabilities;
 use super::fast_snapshot::{is_numeric_arrow_pk, plan_mysql_numeric_pk_ranges_with_max};
+use super::source_stream::{
+    build_mysql_read_split_sql, cell_utf8, MysqlSplitRowSource, MysqlSplitStreamIter,
+};
+pub use super::source_stream::discover_single_mysql_table;
+pub(crate) use super::source_stream::{
+    discover_single_mysql_table_with_collations, escape_mysql_str, quote_mysql_ident,
+};
 use super::types::{mysql_col_to_arrow_field, visit_mysql_row_slices, DiscoveredMysqlColumn, MysqlColumnarTextBuilder, MysqlRowCallback};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
-
-pub(crate) fn quote_mysql_ident(ident: &str) -> Result<String, MysqlError> {
-    if ident.is_empty() || ident.contains('\0') {
-        return Err(MysqlError::Protocol(format!("invalid MySQL identifier '{ident}'")));
-    }
-    Ok(format!("`{}`", ident.replace('`', "``")))
-}
-
-pub(crate) fn escape_mysql_str(s: &str) -> Result<String, MysqlError> {
-    let mut out = String::with_capacity(s.len() + 4);
-    out.push('\'');
-    for ch in s.chars() {
-        match ch {
-            '\0' => out.push_str("\\0"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\x1a' => out.push_str("\\Z"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("''"),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    Ok(out)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredMysqlTable {
@@ -71,6 +53,10 @@ pub trait MysqlSqlExecutor {
     fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> {
         visit_mysql_row_slices(&self.query_mysql(sql)?.rows, None, on_row)
     }
+    /// Returns `true` when [`Self::query_rows_streaming`] yields a lazy pull-based row iterator.
+    fn supports_pull_row_stream(&self) -> bool { false }
+    /// Opens a lazy pull-based row iterator (`O(1)` wire RAM) backed by `MysqlWireClient::query_rows_iter`.
+    fn query_rows_streaming(&mut self, _sql: &str) -> Result<Option<MysqlSplitRowSource<'_>>, ConnectorError> { Ok(None) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { Ok(self.query_mysql(sql)?.affected_rows) }
     fn inspect_mysql_table(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { discover_single_mysql_table(self, db, table) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> {
@@ -85,6 +71,10 @@ pub trait MysqlSqlExecutor {
 impl MysqlSqlExecutor for MysqlWireClient {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { self.query(sql) }
     fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> { self.query_rows_streaming_mysql(sql, on_row) }
+    fn supports_pull_row_stream(&self) -> bool { true }
+    fn query_rows_streaming(&mut self, sql: &str) -> Result<Option<MysqlSplitRowSource<'_>>, ConnectorError> {
+        self.query_rows_iter(sql).map(|it| Some(MysqlSplitRowSource::Wire(it)))
+    }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { self.execute(sql) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { discover_single_mysql_table_with_collations(self, db, table) }
     fn supports_insert_row_alias(&self) -> bool { self.server_capabilities().supports_insert_row_alias }
@@ -96,6 +86,8 @@ impl MysqlSqlExecutor for MysqlWireClient {
 impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn query_mysql(&mut self, sql: &str) -> Result<MysqlQueryResult, MysqlError> { (**self).query_mysql(sql) }
     fn query_mysql_rows_streaming(&mut self, sql: &str, on_row: &mut MysqlRowCallback<'_>) -> Result<(), MysqlError> { (**self).query_mysql_rows_streaming(sql, on_row) }
+    fn supports_pull_row_stream(&self) -> bool { (**self).supports_pull_row_stream() }
+    fn query_rows_streaming(&mut self, sql: &str) -> Result<Option<MysqlSplitRowSource<'_>>, ConnectorError> { (**self).query_rows_streaming(sql) }
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { (**self).execute_mysql(sql) }
     fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { (**self).inspect_mysql_table(db, tbl) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { (**self).inspect_mysql_table_with_collations(db, tbl) }
@@ -105,59 +97,10 @@ impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn record_ledger_ensured(&mut self, db: &str) { (**self).record_ledger_ensured(db); }
 }
 
-fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<String> {
-    row.get(idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok()).map(str::to_string)
-}
-
-pub fn discover_single_mysql_table<E: MysqlSqlExecutor + ?Sized>(
-    exec: &mut E, db: &str, table: &str,
-) -> Result<Option<DiscoveredMysqlTable>, MysqlError> {
-    Ok(discover_single_mysql_table_with_collations(exec, db, table)?.map(|(t, _)| t))
-}
-
-pub(crate) fn discover_single_mysql_table_with_collations<E: MysqlSqlExecutor + ?Sized>(
-    exec: &mut E, db: &str, table: &str,
-) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> {
-    let (edb, etbl) = (escape_mysql_str(db)?, escape_mysql_str(table)?);
-    let col_res = exec.query_mysql(&format!(
-        "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, \
-                CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_SET_NAME, COLLATION_NAME \
-         FROM information_schema.COLUMNS \
-         WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = {etbl} \
-         ORDER BY ORDINAL_POSITION"
-    ))?;
-    if col_res.rows.is_empty() { return Ok(None); }
-    let mut columns = Vec::with_capacity(col_res.rows.len());
-    let mut collations = HashMap::new();
-    for r in &col_res.rows {
-        let name = cell_utf8(r, 0).unwrap_or_default();
-        if let Some(coll) = cell_utf8(r, 8).filter(|s| !s.is_empty()) {
-            collations.insert(name.to_ascii_lowercase(), coll);
-        }
-        columns.push(DiscoveredMysqlColumn {
-            name,
-            data_type: cell_utf8(r, 1).unwrap_or_default(),
-            column_type: cell_utf8(r, 2).unwrap_or_default(),
-            nullable: cell_utf8(r, 3).is_none_or(|s| s.eq_ignore_ascii_case("YES")),
-            char_max_len: cell_utf8(r, 4).and_then(|s| s.parse::<u64>().ok()).map(|v| v.min(u64::from(u32::MAX)) as u32),
-            num_precision: cell_utf8(r, 5).and_then(|s| s.parse::<u8>().ok()),
-            num_scale: cell_utf8(r, 6).and_then(|s| s.parse::<i8>().ok()),
-            charset_name: cell_utf8(r, 7),
-        });
-    }
-    let pk_res = exec.query_mysql(&format!(
-        "SELECT COLUMN_NAME FROM information_schema.KEY_COLUMN_USAGE \
-         WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = {etbl} AND CONSTRAINT_NAME = 'PRIMARY' \
-         ORDER BY ORDINAL_POSITION"
-    ))?;
-    let pk_columns = pk_res.rows.iter().filter_map(|r| cell_utf8(r, 0)).collect();
-    Ok(Some((DiscoveredMysqlTable { database: db.to_string(), name: table.to_string(), columns, pk_columns }, collations)))
-}
-
 pub use super::split_cursor::{MysqlPkToken, MysqlSplitBound, MysqlSplitCursor};
 use super::split_cursor::{build_mysql_lex_predicate, encode_pk_cell_token};
 
-fn my_err(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
+pub(super) fn my_err(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_string()) }
 
 type PlannedRangeCache = (TableId, Vec<(Option<String>, Option<String>)>, usize, String);
 
@@ -166,7 +109,7 @@ pub const DEFAULT_MYSQL_SNAPSHOT_BATCH_ROWS: usize = 16_384;
 
 pub struct MysqlCatalogSplitAdapter<E: MysqlSqlExecutor> {
     exec: E, pipeline_id: u32, table_id: u32, next_split_id: u64,
-    consistent_snapshot_open: bool, use_consistent_snapshot: bool,
+    consistent_snapshot_open: bool, rollback_pending: bool, use_consistent_snapshot: bool,
     use_string_view: bool, batch_rows: usize,
     shadow_filter: Option<ShadowTableFilter>, planned_ranges: Option<PlannedRangeCache>,
 }
@@ -175,7 +118,7 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
     pub fn new(exec: E, pipeline_id: u32, table_id: u32) -> Self {
         Self {
             exec, pipeline_id, table_id, next_split_id: 0,
-            consistent_snapshot_open: false, use_consistent_snapshot: false,
+            consistent_snapshot_open: false, rollback_pending: false, use_consistent_snapshot: false,
             use_string_view: true, batch_rows: DEFAULT_MYSQL_SNAPSHOT_BATCH_ROWS,
             shadow_filter: None, planned_ranges: None,
         }
@@ -187,8 +130,29 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
     pub fn with_use_string_view(mut self, use_sv: bool) -> Self { self.use_string_view = use_sv; self }
     pub fn set_use_string_view(&mut self, use_sv: bool) { self.use_string_view = use_sv; }
     pub fn with_batch_rows(mut self, batch_rows: usize) -> Self { self.batch_rows = batch_rows.max(1); self }
+    pub fn is_consistent_snapshot_open(&self) -> bool { self.consistent_snapshot_open && !self.rollback_pending }
+
+    fn flush_pending_rollback(&mut self) {
+        if self.rollback_pending {
+            self.rollback_pending = false;
+            self.consistent_snapshot_open = false;
+            let _ = self.exec.execute_mysql("ROLLBACK");
+        }
+    }
+
+    fn rollback_snapshot_tx_on_err(&mut self, e: ConnectorError) -> ConnectorError {
+        if self.consistent_snapshot_open || self.rollback_pending {
+            self.consistent_snapshot_open = false;
+            self.rollback_pending = false;
+            if let Err(rb) = self.exec.execute_mysql("ROLLBACK") {
+                return ConnectorError::Transport(format!("{e}; ROLLBACK failed: {rb}"));
+            }
+        }
+        e
+    }
 
     fn ensure_snapshot_tx(&mut self) -> Result<(), ConnectorError> {
+        self.flush_pending_rollback();
         if self.use_consistent_snapshot && !self.consistent_snapshot_open {
             self.exec.execute_mysql("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ").map_err(my_err)?;
             self.exec.execute_mysql("START TRANSACTION WITH CONSISTENT SNAPSHOT").map_err(my_err)?;
@@ -265,6 +229,7 @@ impl<E: MysqlSqlExecutor> SourceMetadata for MysqlCatalogSplitAdapter<E> {
 
 impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
     fn next_split(&mut self, spec: &TableSpec, cursor: Option<&SplitCursor>, target_rows: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        self.flush_pending_rollback();
         let prev = match cursor {
             Some(c) => serde_json::from_slice::<MysqlSplitCursor>(&c.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?,
             None => MysqlSplitCursor { last_pk: None, keyless_next_offset: 0, exhausted: false },
@@ -272,13 +237,29 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
         if prev.exhausted {
             if self.consistent_snapshot_open {
                 self.consistent_snapshot_open = false;
-                self.exec.execute_mysql("COMMIT").map_err(my_err)?;
+                if let Err(e) = self.exec.execute_mysql("COMMIT") {
+                    let _ = self.exec.execute_mysql("ROLLBACK");
+                    return Err(my_err(e));
+                }
             }
             return Ok(None);
         }
         self.ensure_snapshot_tx()?;
-        let step = target_rows.max(1);
-        if let Some(planned) = self.try_next_planned_range(spec, &prev, cursor.is_none(), step)? {
+        let res = self.next_split_inner(spec, prev, cursor.is_none(), target_rows.max(1));
+        res.map_err(|e| self.rollback_snapshot_tx_on_err(e))
+    }
+
+    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
+        let last_pk = serde_json::from_slice::<MysqlSplitCursor>(&cursor.0).ok()?.last_pk?;
+        serde_json::to_vec(&MysqlSplitCursor { last_pk: Some(last_pk), keyless_next_offset: 0, exhausted: false }).ok().map(OpaqueCursor::opaque_token)
+    }
+}
+
+impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
+    fn next_split_inner(
+        &mut self, spec: &TableSpec, prev: MysqlSplitCursor, is_start: bool, step: usize,
+    ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+        if let Some(planned) = self.try_next_planned_range(spec, &prev, is_start, step)? {
             return Ok(Some(planned));
         }
         let (qdb, qtbl) = (quote_mysql_ident(&spec.id.namespace).map_err(my_err)?, quote_mysql_ident(&spec.id.name).map_err(my_err)?);
@@ -354,42 +335,54 @@ impl<E: MysqlSqlExecutor> SplitEnumerator for MysqlCatalogSplitAdapter<E> {
             SplitCursor(serde_json::to_vec(&next_cur).map_err(|e| ConnectorError::Protocol(e.to_string()))?),
         )))
     }
-
-    fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        let last_pk = serde_json::from_slice::<MysqlSplitCursor>(&cursor.0).ok()?.last_pk?;
-        serde_json::to_vec(&MysqlSplitCursor { last_pk: Some(last_pk), keyless_next_offset: 0, exhausted: false }).ok().map(OpaqueCursor::opaque_token)
-    }
 }
 
 impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
     fn read_split(&mut self, spec: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
         self.ensure_snapshot_tx()?;
-        let b: MysqlSplitBound = serde_json::from_slice(&split.payload).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        let (qdb, qtbl) = (quote_mysql_ident(&spec.id.namespace).map_err(my_err)?, quote_mysql_ident(&spec.id.name).map_err(my_err)?);
-        let qcols: Vec<String> = spec.schema.fields().iter().map(|f| quote_mysql_ident(f.name())).collect::<Result<_, _>>().map_err(my_err)?;
-        let col_list = qcols.join(", ");
-        let sql = if spec.pk_columns.is_empty() {
-            match b.keyless_limit_offset {
-                Some((lim, off)) => format!("SELECT {col_list} FROM {qdb}.{qtbl} LIMIT {lim} OFFSET {off}"),
-                None => format!("SELECT {col_list} FROM {qdb}.{qtbl}"),
-            }
-        } else {
-            let qpks: Vec<String> = spec.pk_columns.iter().map(|k| quote_mysql_ident(k)).collect::<Result<_, _>>().map_err(my_err)?;
-            let mut preds = Vec::with_capacity(2);
-            if let Some(ref lo) = b.lower_excl { preds.push(build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?); }
-            if let Some(ref hi) = b.upper_incl { preds.push(build_mysql_lex_predicate(spec, &qpks, hi, "<", true).map_err(my_err)?); }
-            let wh = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
-            format!("SELECT {col_list} FROM {qdb}.{qtbl}{wh} ORDER BY {}", qpks.join(", "))
-        };
-        let mut builder = MysqlColumnarTextBuilder::new_with_string_view(Arc::clone(&spec.schema), self.batch_rows, self.use_string_view, self.pipeline_id, self.table_id, split.split_id.max(1));
+        let b: MysqlSplitBound = serde_json::from_slice(&split.payload)
+            .map_err(|e| self.rollback_snapshot_tx_on_err(ConnectorError::Protocol(e.to_string())))?;
+        let sql = build_mysql_read_split_sql(spec, &b).map_err(|e| self.rollback_snapshot_tx_on_err(e))?;
+        let mut builder = MysqlColumnarTextBuilder::new_with_string_view(
+            Arc::clone(&spec.schema), self.batch_rows, self.use_string_view,
+            self.pipeline_id, self.table_id, split.split_id.max(1),
+        );
+        if self.exec.supports_pull_row_stream() {
+            let snap_open = self.consistent_snapshot_open;
+            let rollback_pending = &mut self.rollback_pending;
+            return match self.exec.query_rows_streaming(&sql) {
+                Ok(Some(row_src)) => Ok(Box::new(MysqlSplitStreamIter::new(row_src, builder))),
+                Ok(None) => Ok(Box::new(std::iter::empty())),
+                Err(e) => {
+                    if snap_open {
+                        *rollback_pending = true;
+                    }
+                    Err(e)
+                }
+            };
+        }
         let mut batches = Vec::new();
-        self.exec.query_mysql_rows_streaming(&sql, &mut |row| {
+        if let Err(e) = self.exec.query_mysql_rows_streaming(&sql, &mut |row| {
             if let Some(qb) = builder.push_row(row)? { batches.push(qb); } Ok(())
-        }).map_err(my_err)?;
-        if let Some(qb) = builder.flush_batch().map_err(my_err)? { batches.push(qb); }
+        }) {
+            return Err(self.rollback_snapshot_tx_on_err(my_err(e)));
+        }
+        if let Some(qb) = builder.flush_batch().map_err(|e| self.rollback_snapshot_tx_on_err(my_err(e)))? {
+            batches.push(qb);
+        }
         Ok(Box::new(batches.into_iter().map(Ok)))
     }
     fn set_prefer_standard_arrow_wire(&mut self, prefer: bool) { self.set_use_string_view(!prefer); }
+}
+
+impl<E: MysqlSqlExecutor> Drop for MysqlCatalogSplitAdapter<E> {
+    fn drop(&mut self) {
+        if self.consistent_snapshot_open || self.rollback_pending {
+            self.consistent_snapshot_open = false;
+            self.rollback_pending = false;
+            let _ = self.exec.execute_mysql("ROLLBACK");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,6 +426,7 @@ mod tests {
         assert!(bounds[0].0.is_none());
         assert!(bounds[3].1.is_none());
         let inc_cur = adapter.extract_incremental_resume_cursor(cur.as_ref().unwrap()).expect("must preserve table max_pk");
+        drop(adapter);
         let parsed_inc: MysqlSplitCursor = serde_json::from_slice(inc_cur.raw_bytes()).unwrap();
         assert_eq!(parsed_inc.last_pk, Some(vec![MysqlPkToken::Text("100".into())]));
         assert!(!parsed_inc.exhausted);
@@ -454,6 +448,7 @@ mod tests {
         let mut mock2 = FastRangeMock { queries: Vec::new() };
         let mut adapter2 = MysqlCatalogSplitAdapter::new(&mut mock2, 1, 1);
         let (sp2, _) = adapter2.next_split(&spec, Some(&resume), 25).unwrap().unwrap();
+        drop(adapter2);
         let b2: MysqlSplitBound = serde_json::from_slice(&sp2.payload).unwrap();
         assert_eq!(b2.lower_excl, Some(vec![MysqlPkToken::Text("50".into())]));
         assert!(mock2.queries.iter().any(|q| q.contains("LIMIT 2 OFFSET")));
@@ -498,6 +493,7 @@ mod tests {
         let mut mock = StreamingOnlyMock { streaming_calls: 0, buffered_calls: 0, rows: 16_386 };
         let mut adapter = MysqlCatalogSplitAdapter::new(&mut mock, 1, 2);
         let batches: Vec<DeltaBatch> = adapter.read_split(&spec, &split).unwrap().map(Result::unwrap).collect();
+        drop(adapter);
         assert_eq!(mock.streaming_calls, 1);
         assert_eq!(mock.buffered_calls, 0);
         assert_eq!(batches.len(), 2);

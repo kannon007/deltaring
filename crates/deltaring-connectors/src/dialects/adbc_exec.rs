@@ -239,8 +239,13 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
             .map_err(|e| map_adbc_driver_error(self.dialect, "get_objects(Tables)", e))?;
         let mut batches = Vec::new();
         for b in reader { batches.push(b.map_err(|e| ConnectorError::Protocol(e.to_string()))?); }
-        let (mut tables, _) = parse_adbc_objects(&batches, None);
-        if let Some(ref nss) = filter.namespaces { tables.retain(|t| nss.contains(&t.namespace)); }
+        let case_sensitive = self.dialect != AdbcSessionDialectKind::Mssql;
+        let (mut tables, _) = parse_adbc_objects(&batches, None, case_sensitive);
+        if let Some(ref nss) = filter.namespaces {
+            tables.retain(|t| {
+                if case_sensitive { nss.contains(&t.namespace) } else { nss.iter().any(|n| n.eq_ignore_ascii_case(&t.namespace)) }
+            });
+        }
         Ok(tables)
     }
 
@@ -253,7 +258,7 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
         let mut pk_cols = Vec::new();
         if let Ok(reader) = self.conn.get_objects(ObjectDepth::All, table.catalog.as_deref(), Some(&table.namespace), Some(&table.name), None, None) {
             let batches: Vec<_> = reader.flatten().collect();
-            pk_cols = parse_adbc_objects(&batches, Some(table)).1;
+            pk_cols = parse_adbc_objects(&batches, Some(table), self.dialect != AdbcSessionDialectKind::Mssql).1;
         }
         Ok(Some(TableSpec::new(table.clone(), Arc::new(schema), pk_cols)))
     }

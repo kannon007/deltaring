@@ -134,9 +134,10 @@ fn render_common_partial_merge<D: EnterpriseRdbmsDialect>(
     };
     let ins_c = all_q.join(", ");
     let ins_v = all_q.iter().map(|c| format!("s.{c}")).collect::<Vec<_>>().join(", ");
+    let hint = if d.dialect_name() == "mssql" { " WITH (HOLDLOCK)" } else { "" };
     let st = d.stage_table_name();
     Ok(format!(
-        "MERGE INTO {ns}.{tbl} t USING {st} s ON ({on}){matched} \
+        "MERGE INTO {ns}.{tbl}{hint} t USING {st} s ON ({on}){matched} \
          WHEN NOT MATCHED THEN INSERT ({ins_c}) VALUES ({ins_v}){semi}"
     ))
 }

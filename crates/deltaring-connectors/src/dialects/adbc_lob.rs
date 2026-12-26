@@ -312,7 +312,11 @@ fn str_cell(arr: &dyn Array, idx: usize) -> Option<String> {
         .or_else(|| arr.as_any().downcast_ref::<StringViewArray>().map(|a| a.value(idx).to_string()))
 }
 
-pub(crate) fn parse_adbc_objects(batches: &[RecordBatch], target_table: Option<&TableId>) -> (Vec<TableId>, Vec<String>) {
+pub(crate) fn parse_adbc_objects(
+    batches: &[RecordBatch],
+    target_table: Option<&TableId>,
+    case_sensitive: bool,
+) -> (Vec<TableId>, Vec<String>) {
     let (mut tables, mut pks, mut seen) = (Vec::new(), Vec::new(), BTreeSet::new());
     for b in batches {
         let (Some(cat_col), Some(schemas_col)) = (
@@ -342,7 +346,15 @@ pub(crate) fn parse_adbc_objects(batches: &[RecordBatch], target_table: Option<&
                         None => TableId::new(&ns, &tname),
                     };
                     if seen.insert(tid.canonical_key()) { tables.push(tid.clone()); }
-                    if target_table.is_some_and(|tt| tt.namespace == tid.namespace && tt.name == tid.name) {
+                    let matches = target_table.is_some_and(|tt| {
+                        if case_sensitive {
+                            tt.namespace == tid.namespace && tt.name == tid.name
+                        } else {
+                            tt.namespace.eq_ignore_ascii_case(&tid.namespace)
+                                && tt.name.eq_ignore_ascii_case(&tid.name)
+                        }
+                    });
+                    if matches {
                         if let Some(cl) = cstr_col.filter(|cl| !cl.is_null(ti)) {
                             extract_pk_from_constraints(cl.value(ti).as_ref(), &mut pks);
                         }

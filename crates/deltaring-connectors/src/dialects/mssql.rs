@@ -100,7 +100,7 @@ impl SqlServerDialect {
     fn rowversion_predicate(&self, rv_col: &str) -> Result<String, ConnectorError> {
         let qrv = self.quote_ident(rv_col)?;
         Ok(format!(
-            "CONVERT(BIGINT, {qrv}) > @rv_low AND CONVERT(BIGINT, {qrv}) <= @rv_high"
+            "{qrv} > CONVERT(BINARY(8), @rv_low) AND {qrv} <= CONVERT(BINARY(8), @rv_high)"
         ))
     }
 
@@ -270,7 +270,7 @@ impl RdbmsDialect for SqlServerDialect {
         let bounds = DialectSplitBounds::decode_or_full(&split.payload)?;
         let proj = self.render_select_projection(spec)?;
         let rv_col = bounds.rowversion_column.as_deref().or(self.rowversion_column.as_deref());
-        let has_rv = rv_col.is_some() && (bounds.rowversion_low.is_some() || bounds.rowversion_high.is_some());
+        let has_rv = rv_col.is_some() && bounds.rowversion_low.is_some() && bounds.rowversion_high.is_some();
         if spec.pk_columns.is_empty() {
             if let Some(rv) = rv_col.filter(|_| has_rv) {
                 return Ok(format!(

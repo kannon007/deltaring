@@ -659,7 +659,7 @@ fn main() {
         assert!(log.iter().any(|s| s == SqlServerDialect::begin_snapshot_tx_sql()));
         assert!(log.iter().any(|s| s == "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;"));
         assert!(log.iter().any(|s| s.contains("MIN_ACTIVE_ROWVERSION()) - 1")));
-        assert!(log.iter().any(|s| s.contains("CONVERT(BIGINT, [rv]) > @rv_low AND CONVERT(BIGINT, [rv]) <= @rv_high")));
+        assert!(log.iter().any(|s| s.contains("[rv] > CONVERT(BINARY(8), @rv_low) AND [rv] <= CONVERT(BINARY(8), @rv_high)")));
     }
     let f_mxml = ms_dialect.to_logical_field("x", "xml", None, None);
     let f_mgeo = ms_dialect.to_logical_field("g", "geography", None, None);

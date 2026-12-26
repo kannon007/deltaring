@@ -302,9 +302,9 @@ pub(super) fn handle_update(
                 let (pk_b, pk_err) = decode_pk_only_tuple(&schema, &e_ref.spec.pk_columns, &afs).map_err(pg_err)?;
                 let probe_pk = if pk_err { None } else { e_ref.encode_pk(&pk_b)? };
                 let old_cached = probe_pk.as_deref().and_then(|p| e_ref.resolve_cached_ref(current_xid, p));
-                let d = decode_tuple_for_update(&schema, &rel, &e_ref.spec.pk_columns, &afs, old_cached).map_err(pg_err)?;
-                let pk = if d.row.has_parse_error { probe_pk } else { e_ref.encode_pk(&d.row.batch)? };
-                (Some((d.row.batch, d.row.has_parse_error)), pk, Some(Cow::Owned(d.row.raw_cols)))
+                let d = decode_tuple_to_row(&schema, &rel, &afs, old_cached).map_err(pg_err)?;
+                let pk = if d.has_parse_error { probe_pk } else { e_ref.encode_pk(&d.batch)? };
+                (Some((d.batch, d.has_parse_error)), pk, Some(Cow::Owned(d.raw_cols)))
             }
             Some(OldTupleRef::Key(ks)) => {
                 let aks = align_tuple(rel_meta, rel_id, &rel, ks);
@@ -325,8 +325,15 @@ pub(super) fn handle_update(
     };
     let pair_err = old_dec.as_ref().is_some_and(|(_, e)| *e) || new_d.row.has_parse_error;
     let new_pk = if pair_err { None } else { entry.encode_pk(&new_d.row.batch)? };
+    let pk_changed = !pair_err && old_pk.is_some() && old_pk != new_pk;
+    if pk_changed && new_d.had_unresolved_toast {
+        let col = new_d.changed_cols_mask.as_deref()
+            .and_then(|m| m.iter().position(|&b| !b))
+            .and_then(|i| rel.columns.get(i))
+            .map_or_else(|| "unknown".into(), |c| c.name.clone());
+        return Err(pg_err(PgWalError::UnresolvedToastColumn { relation: rel.name, column: col }));
+    }
     if let Some((old_batch, old_err)) = old_dec {
-        let pk_changed = !pair_err && old_pk.is_some() && old_pk != new_pk;
         if pk_changed {
             let cb_del = build_changelog(pipeline_id, ord, last_ts, old_batch, RowKind::Delete, false, None)?;
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_del });
@@ -370,7 +377,7 @@ pub(super) fn handle_delete(
             let (pk_b, pk_err) = decode_pk_only_tuple(&entry.spec.schema, &entry.spec.pk_columns, &afs).map_err(pg_err)?;
             let probe_pk = if pk_err { None } else { entry.encode_pk(&pk_b)? };
             let cached = probe_pk.as_deref().and_then(|p| entry.resolve_cached_ref(current_xid, p));
-            let d = decode_tuple_for_update(&entry.spec.schema, &rel, &entry.spec.pk_columns, &afs, cached).map_err(pg_err)?.row;
+            let d = decode_tuple_to_row(&entry.spec.schema, &rel, &afs, cached).map_err(pg_err)?;
             let pk = if d.has_parse_error { probe_pk } else { entry.encode_pk(&d.batch)? };
             (d, pk)
         }

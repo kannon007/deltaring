@@ -197,42 +197,72 @@ impl VNodeFingerprintTracker {
     }
 
     /// Atomically flushes staged `KeyTracked` row hashes into `StateStore` (batched per vnode)
-    /// and seals `committed_buckets`.
+    /// and seals `committed_buckets` ONLY after durable persistence succeeds.
     pub fn commit_epoch(&mut self) -> Result<&[u64], ConnectorError> {
-        let was_overwrite = std::mem::take(&mut self.pending_overwrite);
+        let was_overwrite = self.pending_overwrite;
+        let has_staged = self.staged_keys.values().any(|entries| !entries.is_empty());
         if let Some((store, operator_id, table_ord)) = self.mode.tracked_store() {
-            let staged = std::mem::take(&mut self.staged_keys);
-            if was_overwrite {
-                if let Some(ord) = table_ord {
-                    let _ = crate::runner::purge_table_fingerprint_keys(store.as_ref(), ord, self.vnode_count)?;
-                }
-            }
-            if staged.values().any(|entries| !entries.is_empty()) {
+            if (was_overwrite && table_ord.is_some()) || has_staged {
                 let store = Arc::clone(store);
+                let vnode_count = self.vnode_count;
+                let staged_ref = &self.staged_keys;
                 with_store_commit_lock(store.as_ref(), || -> Result<(), ConnectorError> {
-                    for (vnode, entries) in staged {
-                        if entries.is_empty() { continue; }
-                        let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
-                            .into_iter()
-                            .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, &pk_bytes), val_opt.map(u64::to_le_bytes)))
-                            .collect();
-                        let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
-                            .iter()
-                            .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
-                            .collect();
-                        store.write_batch(vnode, operator_id, &batch_refs)?;
+                    let res: Result<(), ConnectorError> = (|| {
+                        let mut wrote = false;
+                        if was_overwrite {
+                            if let Some(ord) = table_ord {
+                                let prefix = ord.to_be_bytes();
+                                let limit = vnode_count.clamp(1, MAX_FINGERPRINT_BUCKETS);
+                                for v in 0..limit {
+                                    let vnode = v as u16;
+                                    let mut cursor: Option<Vec<u8>> = None;
+                                    let mut keys = Vec::new();
+                                    loop {
+                                        let page = store.scan_prefix_page(
+                                            vnode, operator_id, &prefix, cursor.as_deref(), 1024, 4 * 1024 * 1024,
+                                        )?;
+                                        for (phys_k, _) in page.items { keys.push(phys_k); }
+                                        cursor = page.next_cursor;
+                                        if cursor.is_none() { break; }
+                                    }
+                                    for chunk in keys.chunks(1024) {
+                                        let del: Vec<(&[u8], Option<&[u8]>)> =
+                                            chunk.iter().map(|k| (k.as_slice(), None)).collect();
+                                        store.write_batch(vnode, operator_id, &del)?;
+                                        wrote = true;
+                                    }
+                                }
+                            }
+                        }
+                        for (&vnode, entries) in staged_ref {
+                            if entries.is_empty() { continue; }
+                            let encoded: Vec<(Vec<u8>, Option<[u8; 8]>)> = entries
+                                .iter()
+                                .map(|(pk_bytes, val_opt)| (encode_tracked_key(table_ord, pk_bytes), val_opt.map(u64::to_le_bytes)))
+                                .collect();
+                            let batch_refs: Vec<(&[u8], Option<&[u8]>)> = encoded
+                                .iter()
+                                .map(|(k, v)| (k.as_slice(), v.as_ref().map(|b| b.as_slice())))
+                                .collect();
+                            store.write_batch(vnode, operator_id, &batch_refs)?;
+                            wrote = true;
+                        }
+                        if wrote && table_ord.is_some() {
+                            let next_ep = store.committed_epoch()?.saturating_add(1);
+                            store.commit_epoch(next_ep)?;
+                            store.flush_durable()?;
+                        }
+                        Ok(())
+                    })();
+                    if res.is_err() {
+                        let _ = store.rollback_uncommitted();
                     }
-                    if table_ord.is_some() {
-                        let next_ep = store.committed_epoch()?.saturating_add(1);
-                        store.commit_epoch(next_ep)?;
-                        store.flush_durable()?;
-                    }
-                    Ok(())
+                    res
                 })?;
             }
-        } else {
-            self.staged_keys.clear();
         }
+        self.pending_overwrite = false;
+        self.staged_keys.clear();
         if self.dirty_overflow || was_overwrite {
             self.committed_buckets.copy_from_slice(&self.buckets);
         } else {

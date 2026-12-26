@@ -343,7 +343,7 @@ impl JobSpec {
             _ => {}
         }
         validate_m2_source(&self.source, self.read_mode.is_streaming())?;
-        validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming())?;
+        validate_m3_source(&self.source, &self.sink, self.read_mode.is_streaming(), &parsed_wm, self.transform.is_some())?;
         validate_m4_source(&self.source, self.read_mode.is_streaming())?; validate_m5_source(&self.source, self.read_mode)?;
         match &self.sink {
             SinkConfig::Postgres { tls, .. } => validate_opt_tls_tcp(tls.as_ref(), "sink.postgres", true)?,

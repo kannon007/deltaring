@@ -14,8 +14,8 @@ use arrow_schema::Schema;
 
 use crate::coordinator::{TableControlEvent, TableVoqSegment, TableVoqState};
 use crate::model::{
-    deterministic_txn_label, ChangelogBatch, ConnectorError, OpaqueCursor, ReadMode,
-    SourceCapabilities, SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
+    ChangelogBatch, CommitGuarantee, ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities,
+    SyncPhase, TableId, TableSpec, TableSyncProgress, WriteMode,
 };
 use crate::new_column_guard::{
     evaluate_new_columns, guard_rejection_error, NewColumnAction, NewColumnGuardConfig,
@@ -26,10 +26,11 @@ use crate::runner::checkpoint_store::{
 use crate::runner::job_stream_init::resolve_cdc_flush_write_mode;
 use crate::runner::pipeline_runner::{
     align_sink_table_schema, commit_changelog_epoch_timed_with_global_cursor,
-    drain_pending_2pc_for_table, recover_table_crash_window, SyncRunnerConfig,
+    recover_table_crash_window, SyncRunnerConfig,
 };
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::{ManagedTableSink, MultiTableVoqDriver, VoqRoundReport};
+use crate::sink_api::TransactionalTableSink;
 
 /// Shared physical sink & stateful ring transform slot backing a 2-table streaming join
 /// (`route_to_table`: both source tables share ONE `sink_ord`, ONE `ring/t{sink_ord}/`,
@@ -187,10 +188,20 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let right_q = right_prog.as_ref().and_then(|p| match &p.phase { SyncPhase::Quarantined { reason } => Some(reason.clone()), _ => None });
         let left_cur = left_prog.and_then(|p| p.committed_cursor);
         let right_cur = right_prog.and_then(|p| p.committed_cursor);
-        let both_q = left_q.is_some() && right_q.is_some() && !self.ckpt.has_pending_token_for(&sink_id);
+        let both_q = left_q.is_some() && right_q.is_some();
+        let needs_q_recovery = self.ckpt.has_pending_token_for(&sink_id)
+            || TransactionalTableSink::capabilities(&*sink).commit_guarantee == CommitGuarantee::TwoPhase
+            || self.ckpt.inflight_fence_for(&sink_id).is_some();
         self.ckpt_store.save(&self.ckpt)?;
 
         let sink_spec = if both_q {
+            if needs_q_recovery {
+                let (recovered_ckpt, _, _) =
+                    recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
+                self.ckpt = recovered_ckpt;
+                let cur_table_epoch = self.ckpt.table_epochs.get(&sink_key).copied().unwrap_or(0);
+                transform.reconcile_on_startup(cur_table_epoch)?;
+            }
             TableSpec::new(sink_id.clone(), left_spec.schema.clone(), left_spec.pk_columns.clone())
         } else {
             let (recovered_ckpt, _, _) =
@@ -337,6 +348,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 target_sink_id.qualified_name()
             )));
         }
+        self.drain_window2_pending_for_table(source_table)?;
         let last_cur = explicit_cursor.or_else(|| drained.last().map(|(c, _)| c.clone()));
         let batches: Vec<_> = drained.into_iter().map(|(_, b)| b).collect();
         let preview_global = last_cur.as_ref().and_then(|_| {
@@ -345,17 +357,6 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         let Some(slot) = self.routed_sinks.get_mut(target_sink_id) else {
             return Ok(Vec::new());
         };
-        let drained = drain_pending_2pc_for_table(&mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store)?;
-        if slot.needs_window1_abort {
-            let tbl_key = slot.sink.table_id().canonical_key();
-            let orphan_epoch = self.ckpt.next_table_epoch(&tbl_key);
-            let lbl = deterministic_txn_label(self.pipeline_id, slot.table_ord, orphan_epoch);
-            slot.sink.abort_by_label(&lbl, None)?;
-            slot.needs_window1_abort = false;
-        }
-        if drained > 0 {
-            slot.transform.publish_pending_w2_epoch()?;
-        }
         let cfg = SyncRunnerConfig {
             pipeline_id: self.pipeline_id, table_ord: slot.table_ord, read_mode: ReadMode::CdcOnly,
             write_mode: slot.write_mode.clone(), drop_policy: self.drop_policy,
@@ -370,8 +371,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             &batches, &slot.sink_spec, &mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store,
             mode, prog, &cfg, Some(slot.transform.as_mut()), None, preview_global,
         );
-        let sink_tbl = slot.sink.table_id().clone();
-        if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {
+        if res.is_ok() {
             if let Some(c) = last_cur {
                 self.voq.mark_table_committed(source_table, c);
             }

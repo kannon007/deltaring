@@ -1,23 +1,24 @@
-//! Atomic Passed-Fence Clearing & Capped Segment Resolution for [`MultiTableVoqDriver`]
-//! (`deltaring-connector::runner::voq_fence_ops`).
+//! Atomic Passed-Fence Clearing, Fence-Aware Async-DDL/Unregister Drain & Window-2 2PC Drain
+//! for [`MultiTableVoqDriver`] (`deltaring-connector::runner::voq_fence_ops`).
 
 #![forbid(unsafe_code)]
 
 use std::time::Instant;
 
-use crate::coordinator::{CappedPopOutcome, TableVoqSegment};
+use crate::coordinator::{CappedPopOutcome, TableVoqSegment, TableVoqState};
 use crate::model::{ConnectorError, TableId};
 use crate::runner::checkpoint_store::SyncCheckpointStore;
+use crate::runner::crash_recovery::chain_err;
+use crate::runner::pipeline_runner::{abort_window1_orphan_labels, drain_pending_2pc_for_table};
 use crate::runner::voq_driver::MultiTableVoqDriver;
 
 impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     /// Atomically clears an already-passed non-2PC `InFlightEpochFence` for `tid`:
-    /// 1. Invalidates C1 fingerprint files/Fjall keys and numeric checksums for `tid` (preventing
-    ///    stale hashes from the skipped fenced epoch).
-    /// 2. Removes `inflight_epoch_fences[sink_key]` and `inflight_fence_owners[sink_key]`.
-    /// 3. Advances `table_epochs[sink_key] = cur.max(fenced.epoch_id)` so the subsequent uncapped
-    ///    pop allocates `fenced.epoch_id + 1` (fresh `txn_label`, never deduplicated by the sink).
-    /// 4. Durably saves `sync_manifest.json` BEFORE any uncapped re-pop occurs.
+    /// 1. Invalidates C1 fingerprint files/Fjall keys and numeric checksums for `tid`.
+    /// 2. Stages a matching no-op ring epoch advance (`stage_noop_epoch_advance`) when a stateful
+    ///    `RingTransformStage` backs `tid` or its routed sink so ring & sync epochs never diverge.
+    /// 3. Removes `inflight_epoch_fences[sink_key]`, advances `table_epochs[sink_key]`, and
+    ///    durably saves `sync_manifest.json` BEFORE publishing the staged ring epoch.
     pub(crate) fn clear_passed_epoch_fence(&mut self, tid: &TableId) -> Result<bool, ConnectorError> {
         let Some(sink_id) = self.sink_table_id_for_source(tid).cloned() else {
             return Ok(false);
@@ -34,9 +35,46 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         staged.state.inflight_epoch_fences.remove(&sink_key);
         staged.state.inflight_fence_owners.remove(&sink_key);
         let cur_ep = staged.table_epochs.get(&sink_key).copied().unwrap_or(0);
-        staged.table_epochs.insert(sink_key, cur_ep.max(fenced.epoch_id));
-        self.ckpt_store.save(&staged)?;
+        let next_ep = cur_ep.max(fenced.epoch_id);
+        staged.table_epochs.insert(sink_key, next_ep);
+
+        let noop_staged = if next_ep > cur_ep {
+            if let Some(tr) = self.transforms.get_mut(tid) {
+                tr.stage_noop_epoch_advance(next_ep)?
+            } else if let Some(slot) = self.routed_sinks.get_mut(&sink_id) {
+                slot.transform.stage_noop_epoch_advance(next_ep)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Err(save_err) = self.ckpt_store.save(&staged) {
+            if let Some(sr) = noop_staged {
+                let ab_res = if let Some(tr) = self.transforms.get_mut(tid) {
+                    tr.abort_staged_epoch(sr)
+                } else if let Some(slot) = self.routed_sinks.get_mut(&sink_id) {
+                    slot.transform.abort_staged_epoch(sr)
+                } else {
+                    Ok(())
+                };
+                if let Err(ab_err) = ab_res {
+                    return Err(chain_err(save_err, "and abort_staged_epoch failed", ab_err));
+                }
+            }
+            return Err(save_err);
+        }
+
+        // Durable `sync_manifest.json` is now authoritative: commit `self.ckpt` BEFORE ring publish.
         self.ckpt = staged;
+        if let Some(sr) = noop_staged {
+            if let Some(tr) = self.transforms.get_mut(tid) {
+                tr.publish_staged_epoch(sr)?;
+            } else if let Some(slot) = self.routed_sinks.get_mut(&sink_id) {
+                slot.transform.publish_staged_epoch(sr)?;
+            }
+        }
         Ok(true)
     }
 
@@ -72,5 +110,185 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 Ok((seg, cleared, t_deq.elapsed().as_micros() as u64))
             }
         }
+    }
+
+    /// Drains any pending 2PC Window-2 token and aborts Window-1 orphan labels (incl. `_r1..=_rN`)
+    /// for `source_table`, advancing VOQ committed cursors strictly after sink commit succeeds.
+    pub(crate) fn drain_window2_pending_for_table(
+        &mut self,
+        source_table: &TableId,
+    ) -> Result<(), ConnectorError> {
+        if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
+            let drained = if let Some(slot) = self.routed_sinks.get_mut(&target_sink_id) {
+                let d = drain_pending_2pc_for_table(&mut *slot.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+                if slot.needs_window1_abort {
+                    let _ = abort_window1_orphan_labels(
+                        &mut *slot.sink, &self.ckpt, self.pipeline_id, slot.table_ord,
+                    )?;
+                    slot.needs_window1_abort = false;
+                }
+                if d > 0 {
+                    slot.transform.publish_pending_w2_epoch()?;
+                }
+                d
+            } else {
+                0
+            };
+            if drained > 0 {
+                let legs: Vec<TableId> = self
+                    .route_to_table
+                    .iter()
+                    .filter(|(_, tgt)| *tgt == &target_sink_id)
+                    .map(|(src, _)| src.clone())
+                    .collect();
+                for leg in legs {
+                    if let Some(cur) = self
+                        .ckpt
+                        .state
+                        .table_progress
+                        .get(&leg.canonical_key())
+                        .and_then(|p| p.committed_cursor.clone())
+                    {
+                        self.voq.mark_table_committed(&leg, cur);
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let Some(entry) = self.tables.get_mut(source_table) else {
+            return Ok(());
+        };
+        let drained = drain_pending_2pc_for_table(&mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store)?;
+        if entry.needs_window1_abort {
+            let _ = abort_window1_orphan_labels(
+                &mut *entry.sink, &self.ckpt, self.pipeline_id, entry.table_ord,
+            )?;
+            entry.needs_window1_abort = false;
+        }
+        if drained > 0 {
+            if let Some(fp) = self.fingerprints.get_mut(source_table) {
+                fp.publish_staged_if_pending()?;
+            }
+            if self.fingerprints.get(source_table).is_some_and(|f| !f.is_enabled()) {
+                self.fingerprints.remove(source_table);
+            }
+            if let Some(stage) = self.transforms.get_mut(source_table) {
+                stage.publish_pending_w2_epoch()?;
+            }
+            if let Some(cur) = self
+                .progress_key_for_source(source_table)
+                .and_then(|k| self.ckpt.state.table_progress.get(&k))
+                .and_then(|p| p.committed_cursor.clone())
+            {
+                self.voq.mark_table_committed(source_table, cur);
+            }
+        }
+        Ok(())
+    }
+
+    /// Best-effort single pass per flush round to commit pending 2PC Window-2 tokens held by
+    /// quarantined tables once their sink recovers, without blocking healthy siblings.
+    pub(crate) fn best_effort_drain_quarantined_w2(&mut self) {
+        for tid in self.quarantined_table_ids() {
+            if self.has_pending_w2_for_source(&tid) {
+                let _ = self.drain_window2_pending_for_table(&tid);
+            }
+        }
+    }
+
+    fn drain_queued_respecting_fence(
+        &mut self,
+        source_table: &TableId,
+        op_name: &str,
+    ) -> Result<(), ConnectorError> {
+        if self.is_blocked_by_sibling_fence(source_table) {
+            return Err(ConnectorError::Transport(format!(
+                "cannot {op_name} '{}' while shared sink holds a sibling inflight epoch fence",
+                source_table.qualified_name()
+            )));
+        }
+        self.drain_window2_pending_for_table(source_table)?;
+        while self.voq.has_spilled_backlog(source_table) || self.voq.has_queued_items(source_table) {
+            let (Some(seg), _, _) = self.pop_next_segment_resolving_fence(source_table)? else {
+                break;
+            };
+            let backup = seg.clone();
+            if let Err(e) = self.execute_single_segment(source_table, seg) {
+                if !self.has_pending_w2_for_source(source_table) {
+                    self.voq.requeue_segment_front(source_table, backup);
+                }
+                return Err(e);
+            }
+        }
+        let has_remaining =
+            self.voq.has_spilled_backlog(source_table) || self.voq.has_queued_items(source_table);
+        let has_active_fence = self
+            .sink_table_id_for_source(source_table)
+            .is_some_and(|s| self.ckpt.inflight_fence_for(s).is_some());
+        if has_remaining && has_active_fence {
+            return Err(ConnectorError::Transport(format!(
+                "cannot {op_name} '{}' while an active inflight epoch fence awaits its upper cursor",
+                source_table.qualified_name()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Flushes ALL pre-DDL `Data` and `Control` segments in causal order (respecting any active
+    /// `InFlightEpochFence`) before entering `DdlBacklogSpilling`; rejects while `Backfilling`.
+    pub fn pause_table_for_async_ddl(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
+        if matches!(self.voq.table_state(source_table), Some(TableVoqState::Backfilling { .. })) {
+            return Err(ConnectorError::PreflightRejected(format!(
+                "cannot pause '{source_table}' for async DDL while table is Backfilling"
+            )));
+        }
+        if matches!(
+            self.voq.table_state(source_table),
+            Some(TableVoqState::Quarantined { .. } | TableVoqState::DdlBacklogSpilling)
+        ) {
+            return Ok(());
+        }
+        self.drain_queued_respecting_fence(source_table, "pause for async DDL")?;
+        let pre_segs = self.voq.begin_async_ddl_all_segments(source_table)?;
+        let mut iter = pre_segs.into_iter();
+        while let Some(seg) = iter.next() {
+            let backup = seg.clone();
+            if let Err(e) = self.execute_single_segment(source_table, seg) {
+                let mut unexecuted = Vec::new();
+                if !self.has_pending_w2_for_source(source_table) {
+                    unexecuted.push(backup);
+                }
+                unexecuted.extend(iter);
+                if let Err(cancel_err) = self.voq.cancel_async_ddl(source_table, unexecuted) {
+                    return Err(ConnectorError::Protocol(format!(
+                        "{e}; and cancel_async_ddl failed: {cancel_err}"
+                    )));
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cleanly drains pending Window-2 and queued committed segments (respecting any active
+    /// `InFlightEpochFence`) before unregistering `source_table` on `SIGHUP` table-filter reload.
+    pub fn unregister_table(&mut self, source_table: &TableId) -> Result<(), ConnectorError> {
+        let is_direct = self.tables.contains_key(source_table);
+        let routed_target = self.route_to_table.get(source_table).cloned();
+        if !is_direct && routed_target.is_none() {
+            return Ok(());
+        }
+        self.drain_queued_respecting_fence(source_table, "unregister")?;
+        self.voq.unregister_table(source_table)?;
+        self.tables.remove(source_table);
+        self.transforms.remove(source_table);
+        self.fingerprints.remove(source_table);
+        if let Some(target_sink_id) = routed_target {
+            self.route_to_table.remove(source_table);
+            if !self.route_to_table.values().any(|t| t == &target_sink_id) {
+                self.routed_sinks.remove(&target_sink_id);
+            }
+        }
+        Ok(())
     }
 }

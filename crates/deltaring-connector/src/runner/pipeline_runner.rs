@@ -15,7 +15,7 @@ use crate::runner::checkpoint_store::{
 };
 pub use crate::runner::crash_recovery::recover_table_crash_window;
 pub(crate) use crate::runner::crash_recovery::{
-    abort_and_chain, drain_pending_2pc_for_table,
+    abort_and_chain, abort_window1_orphan_labels, drain_pending_2pc_for_table,
 };
 pub use crate::runner::epoch_writer::align_sink_table_schema;
 use crate::runner::fingerprint_io::TableFingerprintSession;
@@ -141,11 +141,19 @@ pub(crate) fn build_prepare_inputs(
     }
 }
 
-/// Advances `ckpt.state.global_min_cursor` in-place during Window-2 save when safe (no pending
-/// 2PC tokens or inflight fences and non-regressing against persisted global cursor).
+/// Advances `ckpt.state.global_min_cursor` in-place during Window-2 save when safe (no active
+/// non-quarantined pending 2PC tokens or inflight fences and non-regressing against persisted cursor).
 pub(crate) fn merge_safe_global_cursor(ckpt: &mut PersistedSyncCheckpoint, next_cur: Option<OpaqueCursor>) {
     let Some(cur) = next_cur else { return };
-    if !ckpt.state.pending_sink_tokens.is_empty() || !ckpt.state.inflight_epoch_fences.is_empty() {
+    let is_quarantined = |t: &TableId| {
+        ckpt.state
+            .table_progress
+            .get(&t.canonical_key())
+            .is_some_and(|p| matches!(p.phase, SyncPhase::Quarantined { .. }))
+    };
+    if ckpt.state.pending_sink_tokens.iter().any(|p| !is_quarantined(&p.table))
+        || ckpt.state.inflight_epoch_fences.values().any(|f| !is_quarantined(&f.table))
+    {
         return;
     }
     let regressed = ckpt.state.global_min_cursor.as_ref().is_some_and(|prev| {

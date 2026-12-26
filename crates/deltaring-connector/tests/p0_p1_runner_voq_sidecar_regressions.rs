@@ -930,6 +930,7 @@ fn dlq_numeric_filename_sort_and_webhook_bad_tls_fail_loudly() {
             rows: rb.clone(),
             row_codes: vec![DlqErrorCode::ParseError],
             row_columns: vec![Some("email".into())],
+            dlq_stage: None,
         };
         write_structured_dlq_parquet(dir.path(), 1, ord, ep, &[batch], u64::MAX, &[]).unwrap();
     }

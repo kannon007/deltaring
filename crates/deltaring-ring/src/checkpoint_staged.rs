@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch};
+use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch, EpochIronLedger};
 use deltaring_state::{CheckpointFs, FrozenGroupSnapshot, SNAPSHOT_GROUPS};
 
 use crate::checkpoint::{
@@ -31,24 +31,16 @@ pub struct StagedRingEpoch {
     pub(crate) persisted_group_gens: Vec<(usize, u64)>,
 }
 
-fn staged_manifest_rel(epoch_id: u64) -> String {
-    format!("{STAGED_PREFIX}{epoch_id}{STAGED_SUFFIX}")
-}
+fn staged_manifest_rel(epoch_id: u64) -> String { format!("{STAGED_PREFIX}{epoch_id}{STAGED_SUFFIX}") }
 
 fn list_staged_manifest_rels(fs: &dyn CheckpointFs) -> Result<Vec<String>, CoreError> {
-    let names = fs
-        .list_dir("")
-        .map_err(|e| CoreError::StateStore(format!("list checkpoint root: {e}")))?;
-    Ok(names
-        .into_iter()
-        .filter(|s| s.starts_with(STAGED_PREFIX) && s.ends_with(STAGED_SUFFIX))
-        .collect())
+    let names = fs.list_dir("").map_err(|e| CoreError::StateStore(format!("list checkpoint root: {e}")))?;
+    Ok(names.into_iter().filter(|s| s.starts_with(STAGED_PREFIX) && s.ends_with(STAGED_SUFFIX)).collect())
 }
 
 fn remove_staged_rels(fs: &dyn CheckpointFs, rels: &[String]) -> Result<(), CoreError> {
     for rel in rels {
-        fs.remove(rel)
-            .map_err(|e| CoreError::StateStore(format!("remove stray staged manifest {rel}: {e}")))?;
+        fs.remove(rel).map_err(|e| CoreError::StateStore(format!("remove stray staged manifest {rel}: {e}")))?;
     }
     Ok(())
 }
@@ -149,25 +141,34 @@ impl CheckpointCoordinator {
             }
         }
 
+        self.finish_staged_manifest(
+            runtime, next_manifest, epoch_id, wm_now, Some(source_cursor_bytes), true,
+            mirror_errs_before, superseded_files, persisted_group_gens,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_staged_manifest(
+        &mut self, runtime: &mut DeterministicRingRuntime, mut next_manifest: CheckpointManifest,
+        epoch_id: u64, wm_now: i64, source_cursor_bytes: Option<Vec<u8>>, refresh_ledgers: bool,
+        mirror_errs_before: u64, superseded_files: Vec<String>, persisted_group_gens: Vec<(usize, u64)>,
+    ) -> Result<StagedRingEpoch, CoreError> {
         let mut mode_b_epoch = next_manifest.mode_b_epoch;
         if let Some(store) = runtime.state_shards.mode_b() {
-            if store.committed_epoch()? < epoch_id {
-                store.commit_epoch(epoch_id)?;
-            }
+            if store.committed_epoch()? < epoch_id { store.commit_epoch(epoch_id)?; }
             store.flush_durable()?;
             mode_b_epoch = store.committed_epoch()?;
         }
-
         update_schema_history(&mut next_manifest, runtime, epoch_id)?;
         update_skew_history(&mut next_manifest, runtime, epoch_id);
         next_manifest.operator_state_fingerprints = runtime.collect_state_schema_fingerprints();
-
         next_manifest.committed_epoch = epoch_id;
         next_manifest.watermark_ts = wm_now;
-        next_manifest.source_cursor_bytes = source_cursor_bytes;
-        next_manifest.sealed_ledgers =
-            runtime.sealed_ledgers().iter().map(SerializableLedger::from).collect();
-        next_manifest.cumulative_ledger = SerializableLedger::from(&runtime.cumulative_ledger());
+        if let Some(cur) = source_cursor_bytes { next_manifest.source_cursor_bytes = cur; }
+        if refresh_ledgers {
+            next_manifest.sealed_ledgers = runtime.sealed_ledgers().iter().map(SerializableLedger::from).collect();
+            next_manifest.cumulative_ledger = SerializableLedger::from(&runtime.cumulative_ledger());
+        }
         next_manifest.mode_b_epoch = mode_b_epoch;
         next_manifest.next_snapshot_group = runtime.state_shards.next_group();
         next_manifest.checksum_u64 = next_manifest.compute_checksum()?;
@@ -178,15 +179,44 @@ impl CheckpointCoordinator {
             .map_err(|e| CoreError::StateStore(format!("serialize staged manifest: {e}")))?;
         self.try_pre_publish_mirror_catchup(&next_manifest, None, mirror_errs_before, false, true);
         write_file_atomic(self.fs.as_ref(), &staged_rel_path, &manifest_bytes)?;
-
         Ok(StagedRingEpoch {
-            epoch_id,
-            staged_path,
-            staged_rel_path,
-            next_manifest,
-            superseded_files,
-            persisted_group_gens,
+            epoch_id, staged_path, staged_rel_path, next_manifest, superseded_files, persisted_group_gens,
         })
+    }
+
+    /// Stages a no-op ring epoch advance (`epoch_id = committed_epoch + 1`) without stepping new
+    /// frames, keeping `manifest.json` aligned when a passed non-2PC `InFlightEpochFence` advances
+    /// `sync_manifest.json` `table_epochs[sink_key]`.
+    pub fn stage_noop_epoch_advance(
+        &mut self, runtime: &mut DeterministicRingRuntime, epoch_id: u64,
+    ) -> Result<StagedRingEpoch, CoreError> {
+        runtime.check_not_tainted()?;
+        if runtime.state_shards.has_unsealed_dirty_groups() || runtime.has_unsealed_frames() {
+            return Err(CoreError::StateStore("cannot stage no-op epoch advance with unsealed frames or VNode migration".into()));
+        }
+        if (0..SNAPSHOT_GROUPS).any(|g| runtime.state_shards.is_group_unpersisted(g)) {
+            return Err(CoreError::StateStore("cannot stage no-op epoch advance with unpersisted state mutations".into()));
+        }
+        if epoch_id != self.manifest.committed_epoch.saturating_add(1) {
+            return Err(CoreError::StateStore(format!(
+                "non-contiguous no-op ring epoch advance {epoch_id} != {}", self.manifest.committed_epoch.saturating_add(1)
+            )));
+        }
+        let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
+        let mut next_manifest = self.manifest.clone();
+        let wm_now = runtime.watermark_ts();
+        for group_slot in next_manifest.groups.iter_mut().take(SNAPSHOT_GROUPS) {
+            if let Some(existing) = group_slot.as_mut() {
+                (existing.epoch_id, existing.watermark_ts) = (epoch_id, wm_now);
+            } else {
+                *group_slot = Some(GroupCheckpointMeta {
+                    epoch_id, watermark_ts: wm_now, parquet_file: String::new(), checksum_u64: 0,
+                });
+            }
+        }
+        self.finish_staged_manifest(
+            runtime, next_manifest, epoch_id, wm_now, None, false, mirror_errs_before, Vec::new(), Vec::new(),
+        )
     }
 
     /// Removes an uncommitted staged manifest via [`CheckpointFs`].
@@ -226,6 +256,11 @@ impl CheckpointCoordinator {
             runtime.state_shards.confirm_group_persisted(g, gen);
         }
         self.manifest = staged.next_manifest;
+        if runtime.last_sealed_epoch_id < self.manifest.committed_epoch {
+            runtime.last_sealed_epoch_id = self.manifest.committed_epoch;
+            runtime.current_ledger =
+                EpochIronLedger::new(self.manifest.committed_epoch.saturating_add(1));
+        }
         runtime.clear_after_checkpoint();
         self.maybe_catchup_lagging_mirror(mirror_errs_before);
         if !self.fs.mirror_stats().mirror_lagging {

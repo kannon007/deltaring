@@ -14,8 +14,8 @@ use deltaring_state::StateStore;
 
 use crate::coordinator::{TableVoqState, VoqConfig, VoqCoordinator};
 use crate::model::{
-    ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities, SyncPhase, TableId, TableSpec,
-    WriteMode,
+    CommitGuarantee, ConnectorError, OpaqueCursor, ReadMode, SourceCapabilities, SyncPhase,
+    TableId, TableSpec, WriteMode,
 };
 use crate::new_column_guard::NewColumnGuardConfig;
 use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
@@ -180,7 +180,10 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 _ => None,
             };
             if let Some(reason) = quarantine_reason {
-                if self.ckpt.has_pending_token_for(sink.table_id()) {
+                if self.ckpt.has_pending_token_for(sink.table_id())
+                    || TransactionalTableSink::capabilities(&*sink).commit_guarantee == CommitGuarantee::TwoPhase
+                    || self.ckpt.inflight_fence_for(sink.table_id()).is_some()
+                {
                     self.ckpt_store.save(&self.ckpt)?;
                     let (recovered_ckpt, _, _) =
                         recover_table_crash_window(&mut *sink, &mut self.ckpt_store, self.pipeline_id, ord)?;
@@ -240,6 +243,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
     }
 
     pub(crate) fn flush_active_tables(&mut self, rep: &mut VoqRoundReport) -> Result<bool, ConnectorError> {
+        self.best_effort_drain_quarantined_w2();
         if self.table_executor.max_workers() > 1 {
             return self.flush_active_tables_parallel(rep);
         }

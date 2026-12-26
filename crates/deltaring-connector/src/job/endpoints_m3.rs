@@ -20,7 +20,7 @@ use crate::bridges::DEFAULT_MAX_SIDECAR_FRAME_BYTES;
 use crate::job::endpoints::{de_u16_or_str, DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
 use crate::job::env_expand::extract_uri_password;
 use crate::job::tls_config::{validate_opt_tls_tcp, TlsConfigSpec};
-use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
+use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId, WriteMode};
 use crate::schema_planner::DropColumnPolicy;
 
 fn d_rpc_ms() -> u64 { 30_000 }
@@ -256,7 +256,7 @@ fn validate_adbc(ctx: &str, uri: &str, tz: &str, cap: usize, chunk: usize, max_l
     lim.validate(ctx)
 }
 
-pub(crate) fn validate_m3_source(src: &SourceConfig, sink: &SinkConfig, is_streaming: bool) -> Result<(), ConnectorError> {
+pub(crate) fn validate_m3_source(src: &SourceConfig, sink: &SinkConfig, is_streaming: bool, write_mode: &WriteMode, has_transform: bool) -> Result<(), ConnectorError> {
     match src {
         SourceConfig::Oracle(c) => validate_adbc("source.oracle", &c.uri, &c.session_timezone, c.stmt_cache_cap, c.lob_chunk_bytes, c.max_lob_bytes, &c.sidecar_limits),
         SourceConfig::Mssql(c) => validate_adbc("source.mssql", &c.uri, &c.session_timezone, c.stmt_cache_cap, c.lob_chunk_bytes, c.max_lob_bytes, &c.sidecar_limits),
@@ -264,8 +264,8 @@ pub(crate) fn validate_m3_source(src: &SourceConfig, sink: &SinkConfig, is_strea
             if c.host.trim().is_empty() || c.port == 0 || c.database.trim().is_empty() || c.max_expanded_columns == 0 || c.connect_timeout_ms == 0 || c.io_timeout_ms == 0 {
                 return Err(ConnectorError::InvalidInput("source.mongodb requires host, port, database, max_expanded_columns > 0, and >0 timeouts".into()));
             }
-            if is_streaming && !c.full_document_update_lookup && !matches!(sink, SinkConfig::Mongodb(_)) {
-                return Err(ConnectorError::PreflightRejected("source.mongodb CDC requires full_document_update_lookup=true for non-MongoDB sinks".into()));
+            if is_streaming && !c.full_document_update_lookup && !(matches!(sink, SinkConfig::Mongodb(_)) && *write_mode == WriteMode::Upsert && !has_transform) {
+                return Err(ConnectorError::PreflightRejected("source.mongodb CDC with full_document_update_lookup=false is only supported for direct MongoDB-to-MongoDB Upsert pipelines without transforms".into()));
             }
             validate_opt_tls_tcp(c.tls.as_ref(), "source.mongodb", false)?;
             c.sidecar_limits.validate("source.mongodb")

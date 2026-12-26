@@ -41,10 +41,11 @@ use crate::runner::pipeline_runner::{
 };
 use crate::runner::reconcile::scan_table_buckets_and_checksums;
 use crate::runner::reconcile_fp_sync::{
-    build_pk_batch, clear_table_numeric_checksums, filter_checksums,
-    invalidate_table_fingerprint_state, is_prior_fingerprint_aligned, merge_checksum_scan_cols,
-    rebind_batch_to_sink_names, sync_repaired_table_fingerprints,
+    clear_table_numeric_checksums, filter_checksums, invalidate_table_fingerprint_state,
+    is_prior_fingerprint_aligned, merge_checksum_scan_cols, rebind_batch_to_sink_names,
+    sync_repaired_table_fingerprints,
 };
+use crate::runner::reconcile_pk_cast::build_native_pk_batch;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
 
@@ -204,8 +205,10 @@ fn run_key_tracked_fast_path(
                 let parser = conv.parser();
                 let rows: Vec<_> = raw_keys.iter().map(|b| parser.parse(b)).collect();
                 let arrays = conv.convert_rows(rows)?;
-                let src_pk_batch = build_pk_batch(&src_native_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
-                let dst_pk_batch = build_pk_batch(&dst_native_spec.pk_columns, &canon_spec.pk_columns, &arrays)?;
+                let (Some(src_pk_batch), Some(dst_pk_batch)) = (
+                    build_native_pk_batch(src_native_spec, &canon_spec.pk_columns, &arrays)?,
+                    build_native_pk_batch(&dst_native_spec, &canon_spec.pk_columns, &arrays)?,
+                ) else { break 'vnodes; };
                 let (Some(src_raw), Some(dst_fast)) = (
                     source.read_rows_by_pks(src_native_spec, &src_pk_batch)?,
                     sink_reader.read_rows_by_pks(&dst_native_spec, &dst_pk_batch)?,

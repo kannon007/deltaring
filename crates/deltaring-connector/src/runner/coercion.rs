@@ -34,6 +34,18 @@ pub(crate) fn lookup_source_col_index(
         })
 }
 
+pub(crate) fn has_overflow_or_doc_column(schema: &Schema, case_sensitive: bool) -> bool {
+    schema.fields().iter().any(|f| {
+        let n = f.name();
+        if case_sensitive {
+            n == crate::schema_planner::OVERFLOW_JSON_COLUMN || n == "_doc"
+        } else {
+            n.eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN)
+                || n.eq_ignore_ascii_case("_doc")
+        }
+    })
+}
+
 pub(crate) fn is_pk_col(pk_columns: &[String], col_name: &str, case_sensitive: bool) -> bool {
     pk_columns.iter().any(|k| {
         if case_sensitive {
@@ -141,13 +153,12 @@ pub fn align_batch_to_sink_spec_with_meta(
 
     let z_weights = qbatch.z_weights.as_deref();
     let mut aligned_cols: Vec<ArrayRef> = Vec::with_capacity(dst_schema.fields().len());
-    for (dst_idx, dst_field) in dst_schema.fields().iter().enumerate() {
+    for dst_field in dst_schema.fields() {
         let is_pk = is_pk_col(&sink_spec.pk_columns, dst_field.name(), case_sensitive);
         let src_lookup = lookup_source_col_index(src_schema.as_ref(), dst_field.name(), case_sensitive);
         let col_active = is_pk
             || match (changed_cols_mask, src_lookup) {
                 (Some(m), Some(si)) if si < m.len() => m[si],
-                (Some(m), None) if dst_idx < m.len() => m[dst_idx],
                 (Some(_), None) => false,
                 (None, _) => true,
                 _ => true,

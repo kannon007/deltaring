@@ -1,27 +1,29 @@
-//! Offline DLQ Replay Implementation (`deltaring dlq replay`, `B3.2`).
+//! Offline DLQ Replay Implementation (`deltaring dlq replay`, `B3.2` + `E-P1-1`).
 //!
 //! Strictly `#![forbid(unsafe_code)]`: holds `daemon.lock` across the entire replay, wires
-//! `MirroredCheckpointFs`, applies configured transforms (incl. PII `transform.privacy`),
-//! clears stale fingerprints/checksums, and persists `replay_index.json` per table.
+//! `MirroredCheckpointFs`, partitions DLQ rows by explicit [`DlqOriginStage`] (`PreTransform`
+//! runs the FULL stateless transform `callout -> sql/wasm -> privacy_mask` decoded from source
+//! schema; `PostTransform` decodes directly against `sink_spec.schema` with `transform = None`
+//! for zero double-masking; legacy untagged `None` fails closed whenever `spec.transform.is_some()`),
+//! clears stale fingerprints/checksums, and persists `dlq_index.json` per table.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::process::ExitCode;
-use std::sync::Arc;
 
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_schema::SchemaRef;
 use deltaring_connector::runner::{
     acquire_daemon_lock_and_probe_fjall, enforce_job_new_column_guard_on_ckpt,
-    invalidate_table_fingerprint_state, open_job_checkpoint_store, table_needs_transform,
+    invalidate_table_fingerprint_state, open_job_checkpoint_store,
 };
 use deltaring_connector::{
     commit_changelog_epoch_with_hooks, json_payloads_to_typed_replay_batch, read_dlq_records,
-    BatchTransformStage, ChangelogBatch, ConnectorError, DlqRecordRow, DlqReplayIndex,
-    JobConnectorHost, JobSpec, PersistedSyncCheckpoint, ReadMode, SinkCapabilities,
-    SyncCheckpointStore, SyncFaultHook, SyncIronLedger, SyncPhase, SyncRunnerConfig, TableId,
-    TableSpec, TableSyncProgress, TransactionalTableSink, WriteMode,
+    BatchTransformStage, ChangelogBatch, ConnectorError, DlqOriginStage, DlqRecordRow,
+    DlqReplayIndex, JobConnectorHost, JobSpec, PersistedSyncCheckpoint, ReadMode,
+    SinkCapabilities, SyncCheckpointStore, SyncFaultHook, SyncIronLedger, SyncPhase,
+    SyncRunnerConfig, TableId, TableSpec, TableSyncProgress, TransactionalTableSink, WriteMode,
 };
 use deltaring_core::{DeltaBatch, FrameEnvelope};
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
@@ -29,7 +31,8 @@ use serde::Serialize;
 
 use crate::cli_ops::DlqReplayArgs;
 use crate::dlq_replay_resolve::{
-    ensure_dlq_replay_table_not_stateful, resolve_replay_source, validate_dlq_replay_job,
+    ensure_dlq_replay_table_not_stateful, full_stateless_replay_spec, resolve_replay_source,
+    validate_dlq_replay_job,
 };
 
 #[derive(Serialize)]
@@ -41,6 +44,37 @@ struct DlqReplayReport {
     remaining_dlq_rows: u64,
     ledger_balanced: bool,
     iron_ledger: SyncIronLedger,
+}
+
+#[derive(Default)]
+struct TableReplayBuckets {
+    pre_transform: Vec<String>,
+    post_transform: Vec<String>,
+    legacy_untagged: Vec<String>,
+}
+
+impl TableReplayBuckets {
+    fn is_empty(&self) -> bool {
+        self.pre_transform.is_empty()
+            && self.post_transform.is_empty()
+            && self.legacy_untagged.is_empty()
+    }
+
+    fn push_tagged(&mut self, stage_opt: Option<&str>, payload: String) -> Result<(), ConnectorError> {
+        match stage_opt {
+            None => self.legacy_untagged.push(payload),
+            Some(raw) => match DlqOriginStage::parse_opt(Some(raw)) {
+                Some(DlqOriginStage::PreTransform) => self.pre_transform.push(payload),
+                Some(DlqOriginStage::PostTransform) => self.post_transform.push(payload),
+                None => {
+                    return Err(ConnectorError::PreflightRejected(format!(
+                        "unsupported dlq_stage '{raw}' (expected 'pre_transform' or 'post_transform')"
+                    )));
+                }
+            },
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn safe_dlq_replay_write_mode(
@@ -60,31 +94,6 @@ pub(crate) fn safe_dlq_replay_write_mode(
     }
 }
 
-fn privacy_replay_spec(spec: &JobSpec, src_tid: &TableId) -> Option<JobSpec> {
-    let tr = spec.transform.as_ref()?;
-    tr.privacy.as_ref()?;
-    let target_match = tr.table.as_deref().is_none_or(|name| {
-        src_tid.qualified_name() == name
-            || format!("{}.{}", src_tid.namespace, src_tid.name) == name
-            || src_tid.name == name
-    });
-    let matched_target = target_match.then_some(src_tid);
-    if !table_needs_transform(spec, matched_target, src_tid) {
-        return None;
-    }
-    let mut p_spec = spec.clone();
-    if let Some(ref mut p_tr) = p_spec.transform {
-        p_tr.table = None;
-        p_tr.sql = None;
-        p_tr.topology_pb = None;
-        p_tr.wasm = None;
-        p_tr.callout = None;
-        p_tr.watermark = None;
-        p_tr.join_route = None;
-    }
-    Some(p_spec)
-}
-
 pub(crate) fn build_replay_frame_envelope(
     pipeline_id: u32,
     table_ord: u32,
@@ -92,19 +101,6 @@ pub(crate) fn build_replay_frame_envelope(
     row_count: usize,
 ) -> FrameEnvelope {
     FrameEnvelope::new_data(pipeline_id, table_ord, 0, next_epoch, 0, 1, row_count as u32)
-}
-
-pub(crate) fn build_replay_decode_schema(src_schema: &Schema, sink_schema: &Schema) -> SchemaRef {
-    let mut fields: Vec<Field> = src_schema.fields().iter().map(|f| (**f).clone()).collect();
-    for sf in sink_schema.fields() {
-        if !fields.iter().any(|f| f.name().eq_ignore_ascii_case(sf.name())) {
-            fields.push(
-                Field::new(sf.name(), sf.data_type().clone(), true)
-                    .with_metadata(sf.metadata().clone()),
-            );
-        }
-    }
-    Arc::new(Schema::new_with_metadata(fields, src_schema.metadata().clone()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -117,10 +113,15 @@ fn build_replay_transform_and_eff_spec(
     probe_tbl: &TableSpec,
     target_tid: &TableId,
     ord: u32,
+    build_pre_stage: bool,
 ) -> Result<(Option<Box<dyn BatchTransformStage>>, TableSpec), ConnectorError> {
     ensure_dlq_replay_table_not_stateful(spec, host, src_tid, probe_tbl, ord)?;
-    let mut tr = if let Some(ref p_spec) = privacy_replay_spec(spec, src_tid) {
-        host.build_table_transform(p_spec, probe_tbl, ord)?
+    let mut tr = if build_pre_stage {
+        if let Some(ref replay_spec) = full_stateless_replay_spec(spec, src_tid) {
+            host.build_table_transform(replay_spec, probe_tbl, ord)?
+        } else {
+            None
+        }
     } else {
         None
     };
@@ -139,6 +140,59 @@ fn build_replay_transform_and_eff_spec(
     };
     eff_spec.id = target_tid.clone();
     Ok((tr, eff_spec))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_replay_bucket(
+    spec: &JobSpec,
+    payloads: &[String],
+    decode_schema: &SchemaRef,
+    sink_spec: &TableSpec,
+    sink: &mut dyn TransactionalTableSink,
+    ckpt: &mut PersistedSyncCheckpoint,
+    ckpt_store: &mut impl SyncCheckpointStore,
+    eff_write_mode: WriteMode,
+    target_key: &str,
+    pipeline_id: u32,
+    ord: u32,
+    transform: Option<&mut (dyn BatchTransformStage + 'static)>,
+) -> Result<(u64, u64), (String, u8)> {
+    let (rb, dlq_mask, dlq_entries) = json_payloads_to_typed_replay_batch(payloads, decode_schema)
+        .map_err(|e| (e.to_string(), 1))?;
+    let env = build_replay_frame_envelope(pipeline_id, ord, ckpt.committed_epoch + 1, rb.num_rows());
+    let mut db = DeltaBatch::try_new(env, rb, dlq_mask, None).map_err(|e| (e.to_string(), 1))?;
+    db.dlq_entries = dlq_entries;
+    let cb = ChangelogBatch::from_deltaring(db);
+    let cfg = SyncRunnerConfig {
+        pipeline_id,
+        table_ord: ord,
+        read_mode: ReadMode::FullSnapshot,
+        write_mode: eff_write_mode.clone(),
+        require_exact_once: spec.sink.require_exact_once(),
+        drop_policy: spec.sink.drop_policy(),
+        split_target_rows: spec.limits.split_target_rows,
+        low_fence: None,
+        fault_hook: SyncFaultHook::None,
+        source_table_id: None,
+    };
+    let prog = ckpt
+        .state
+        .table_progress
+        .get(target_key)
+        .cloned()
+        .unwrap_or_else(|| TableSyncProgress {
+            phase: SyncPhase::LiveStreaming,
+            split_cursor: None,
+            inflight_splits: Vec::new(),
+            high_fence: None,
+            committed_cursor: None,
+        });
+    let (delta_ledger, dlqs) = commit_changelog_epoch_with_hooks(
+        &[cb], sink_spec, sink, ckpt, ckpt_store, eff_write_mode, prog, &cfg, transform, None,
+    )
+    .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
+    let dlq_rows: u64 = dlqs.iter().map(|d| d.num_rows() as u64).sum();
+    Ok((delta_ledger.sink_committed_rows, dlq_rows))
 }
 
 fn map_job_err(spec: &JobSpec, e: ConnectorError) -> (String, u8) {
@@ -165,7 +219,7 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
     let dlq_dir = spec.state.resolved_dlq_dir();
     let mut replay_idx = DlqReplayIndex::load(&dlq_dir).map_err(|e| (e.to_string(), 1))?;
 
-    let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, TableReplayBuckets> = BTreeMap::new();
     let mut table_mark_pairs: BTreeMap<String, BTreeSet<(u32, u64)>> = BTreeMap::new();
     let mut skipped = 0u64;
 
@@ -174,9 +228,13 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
             .map_err(|e| (format!("read --input '{}': {e}", in_path.display()), 1))?;
         for line in raw.lines().filter(|l| !l.trim().is_empty()) {
             if let Ok(rec) = serde_json::from_str::<DlqRecordRow>(line) {
-                grouped.entry(rec.table_name).or_default().push(rec.raw_payload);
+                grouped
+                    .entry(rec.table_name)
+                    .or_default()
+                    .push_tagged(rec.dlq_stage.as_deref(), rec.raw_payload)
+                    .map_err(|e| map_job_err(spec, e))?;
             } else if let Some(ref tbl) = args.table {
-                grouped.entry(tbl.clone()).or_default().push(line.to_string());
+                grouped.entry(tbl.clone()).or_default().pre_transform.push(line.to_string());
             } else {
                 return Err(("plain JSONL `--input` requires `--table <ns.name>`".into(), 2));
             }
@@ -192,7 +250,11 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
                 continue;
             }
             table_mark_pairs.entry(r.table_name.clone()).or_default().insert((r.table_ord, r.epoch_id));
-            grouped.entry(r.table_name).or_default().push(r.raw_payload);
+            grouped
+                .entry(r.table_name)
+                .or_default()
+                .push_tagged(r.dlq_stage.as_deref(), r.raw_payload)
+                .map_err(|e| map_job_err(spec, e))?;
         }
     }
 
@@ -209,18 +271,30 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
     let (mut total_replayed, mut total_dlq, mut tables_done) = (0u64, 0u64, 0usize);
     let mut src_opt = host.open_batch_source(&spec.source, pipeline_id).ok();
 
-    for (tbl_name, payloads) in grouped {
-        if payloads.is_empty() {
+    for (tbl_name, mut buckets) in grouped {
+        if buckets.is_empty() {
             continue;
         }
+        if !buckets.legacy_untagged.is_empty() && spec.transform.is_some() {
+            let err = ConnectorError::PreflightRejected(format!(
+                "DLQ replay refused for '{tbl_name}': legacy untagged DLQ rows (missing dlq_stage) \
+                 cannot be safely replayed when transform is configured; use --input with explicit dlq_stage or raw JSONL + --table"
+            ));
+            return Err(map_job_err(spec, err));
+        }
+        if spec.transform.is_none() {
+            buckets.post_transform.append(&mut buckets.legacy_untagged);
+        }
+
         let (src_tid, src_spec_opt) = resolve_replay_source(spec, &ckpt, &tbl_name, src_opt.as_mut())
             .map_err(|e| map_job_err(spec, e))?;
         let target_tid = spec.sink.target_table_for(&src_tid);
         let target_key = target_tid.canonical_key();
         let ord = ckpt.allocate_table_ordinal(&target_key);
-        let (mut sink, sink_spec, probe_tbl, mut transform) = if let Some(probe_tbl) = src_spec_opt {
+        let need_pre_stage = !buckets.pre_transform.is_empty();
+        let (mut sink, sink_spec, probe_tbl, mut pre_transform) = if let Some(probe_tbl) = src_spec_opt {
             let (tr, eff_spec) = build_replay_transform_and_eff_spec(
-                spec, &mut host, &mut ckpt, &mut ckpt_store, &src_tid, &probe_tbl, &target_tid, ord,
+                spec, &mut host, &mut ckpt, &mut ckpt_store, &src_tid, &probe_tbl, &target_tid, ord, true,
             )
             .map_err(|e| map_job_err(spec, e))?;
             let mut sink = host
@@ -241,7 +315,7 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
                 .ok_or_else(|| (format!("cannot infer schema for DLQ replay table '{tbl_name}'"), 1))?;
             let probe_tbl = TableSpec::new(src_tid.clone(), existing.schema.clone(), existing.pk_columns.clone());
             let (tr, eff_spec) = build_replay_transform_and_eff_spec(
-                spec, &mut host, &mut ckpt, &mut ckpt_store, &src_tid, &probe_tbl, &target_tid, ord,
+                spec, &mut host, &mut ckpt, &mut ckpt_store, &src_tid, &probe_tbl, &target_tid, ord, need_pre_stage,
             )
             .map_err(|e| map_job_err(spec, e))?;
             if !eff_spec.pk_columns.is_empty() {
@@ -254,50 +328,32 @@ fn run_dlq_replay(args: &DlqReplayArgs) -> Result<ExitCode, (String, u8)> {
         let sink_caps = TransactionalTableSink::capabilities(&*sink);
         let eff_write_mode = safe_dlq_replay_write_mode(&write_mode, &sink_spec.pk_columns, sink_caps);
 
-        let decode_schema = build_replay_decode_schema(probe_tbl.schema.as_ref(), sink_spec.schema.as_ref());
-        let (rb, dlq_mask, dlq_entries) =
-            json_payloads_to_typed_replay_batch(&payloads, &decode_schema).map_err(|e| (e.to_string(), 1))?;
-        let env = build_replay_frame_envelope(pipeline_id, ord, ckpt.committed_epoch + 1, rb.num_rows());
-        let mut db = DeltaBatch::try_new(env, rb, dlq_mask, None).map_err(|e| (e.to_string(), 1))?;
-        db.dlq_entries = dlq_entries;
-        let cb = ChangelogBatch::from_deltaring(db);
-        let cfg = SyncRunnerConfig {
-            pipeline_id,
-            table_ord: ord,
-            read_mode: ReadMode::FullSnapshot,
-            write_mode: eff_write_mode.clone(),
-            require_exact_once: spec.sink.require_exact_once(),
-            drop_policy: spec.sink.drop_policy(),
-            split_target_rows: spec.limits.split_target_rows,
-            low_fence: None,
-            fault_hook: SyncFaultHook::None,
-            source_table_id: None,
-        };
-        let prog = ckpt
-            .state
-            .table_progress
-            .get(&target_key)
-            .cloned()
-            .unwrap_or_else(|| TableSyncProgress {
-                phase: SyncPhase::LiveStreaming,
-                split_cursor: None,
-                inflight_splits: Vec::new(),
-                high_fence: None,
-                committed_cursor: None,
-            });
         invalidate_table_fingerprint_state(
             &spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None,
         )
         .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
         ckpt.table_numeric_checksums.remove(&target_key);
 
-        let (delta_ledger, dlqs) = commit_changelog_epoch_with_hooks(
-            &[cb], &sink_spec, &mut *sink, &mut ckpt, &mut ckpt_store, eff_write_mode, prog,
-            &cfg, transform.as_deref_mut(), None,
-        )
-        .map_err(|e| (map_connector_err(spec, e).to_string(), 1))?;
-        let table_dlq: u64 = dlqs.iter().map(|d| d.num_rows() as u64).sum();
-        total_replayed += delta_ledger.sink_committed_rows;
+        let (mut table_replayed, mut table_dlq) = (0u64, 0u64);
+        if !buckets.pre_transform.is_empty() {
+            let (rep, dlq) = commit_replay_bucket(
+                spec, &buckets.pre_transform, &probe_tbl.schema, &sink_spec, &mut *sink,
+                &mut ckpt, &mut ckpt_store, eff_write_mode.clone(), &target_key, pipeline_id, ord,
+                pre_transform.as_deref_mut(),
+            )?;
+            table_replayed += rep;
+            table_dlq += dlq;
+        }
+        if !buckets.post_transform.is_empty() {
+            let (rep, dlq) = commit_replay_bucket(
+                spec, &buckets.post_transform, &sink_spec.schema, &sink_spec, &mut *sink,
+                &mut ckpt, &mut ckpt_store, eff_write_mode, &target_key, pipeline_id, ord, None,
+            )?;
+            table_replayed += rep;
+            table_dlq += dlq;
+        }
+
+        total_replayed += table_replayed;
         total_dlq += table_dlq;
         tables_done += 1;
         if table_dlq == 0 {
@@ -356,20 +412,39 @@ mod tests {
     }
 
     #[test]
-    fn replay_table_needs_transform_honors_global_privacy_mask() {
+    fn e_p1_1_full_stateless_replay_spec_preserves_sql_on_owner_and_privacy_on_sibling() {
         let test_key = ["ephem", "dlq", "priv", "0123456789abcdef"].join("_");
         let yaml = format!(
-            "version: 1\nname: dlq_pii_replay_test\nread_mode: full_snapshot\nwrite_mode: append\n\
+            "version: 1\nname: dlq_stage_partition_test\nread_mode: full_snapshot\nwrite_mode: append\n\
              source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
              sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n\
-             transform:\n  table: orders\n  privacy:\n    key: \"{test_key}\"\n    default_domain: \"pii\"\n\
+             transform:\n  table: orders\n  sql: \"SELECT id, amount * 2 AS amount FROM orders\"\n  privacy:\n    key: \"{test_key}\"\n    default_domain: \"pii\"\n\
              state:\n  checkpoint_dir: /tmp/ckpt\n"
         );
         let spec = parse_job_yaml_expanded(&yaml).unwrap();
-        let p_users = privacy_replay_spec(&spec, &TableId::new("public", "users"))
-            .expect("privacy replay spec must apply even when transform.table targets another table");
-        assert!(p_users.transform.as_ref().unwrap().table.is_none());
-        assert!(privacy_replay_spec(&spec, &TableId::new("public", "orders")).is_some());
+        let owner = full_stateless_replay_spec(&spec, &TableId::new("public", "orders"))
+            .expect("owning table must keep FULL sql + privacy spec");
+        assert!(owner.transform.as_ref().unwrap().sql.is_some());
+        assert!(owner.transform.as_ref().unwrap().privacy.is_some());
+
+        let sibling = full_stateless_replay_spec(&spec, &TableId::new("public", "users"))
+            .expect("sibling table must retain global privacy without owning table SQL");
+        assert!(sibling.transform.as_ref().unwrap().table.is_none());
+        assert!(sibling.transform.as_ref().unwrap().sql.is_none());
+        assert!(sibling.transform.as_ref().unwrap().privacy.is_some());
+
+        // Stage bucketing partitions pre_transform, post_transform, legacy None, and rejects invalid stage.
+        let mut b = TableReplayBuckets::default();
+        b.push_tagged(Some("pre_transform"), "{\"id\":1}".into()).unwrap();
+        b.push_tagged(Some("post_transform"), "{\"id\":\"tok\"}".into()).unwrap();
+        b.push_tagged(None, "{\"id\":2}".into()).unwrap();
+        assert_eq!(b.pre_transform.len(), 1);
+        assert_eq!(b.post_transform.len(), 1);
+        assert_eq!(b.legacy_untagged.len(), 1);
+        assert!(matches!(
+            b.push_tagged(Some("bogus"), "{}".into()),
+            Err(ConnectorError::PreflightRejected(_))
+        ));
     }
 
     #[test]
@@ -451,7 +526,6 @@ state:
         let dir = ScopedTempDir::new("r12_p0_4_dlq_guards");
         let ckpt_str = dir.path().to_string_lossy().replace('\\', "/");
 
-        // 1) join_route rejected upfront
         let join_yaml = format!(
             "version: 1\nname: dlq_join_rej\nread_mode: cdc_only\nwrite_mode: upsert\n\
              source:\n  kind: postgres\n  host: 127.0.0.1\n  database: db\n  user: u\n  slot_name: s\n  publication: p\n\
@@ -463,7 +537,6 @@ state:
         let err_join = validate_dlq_replay_job(&join_spec).unwrap_err();
         assert!(matches!(err_join, ConnectorError::PreflightRejected(_)), "got {err_join}");
 
-        // 2) Existing ring/t{ord}/manifest.json rejected even if YAML has no transform
         let plain_yaml = format!(
             "version: 1\nname: dlq_ring_manifest\nread_mode: full_snapshot\nwrite_mode: upsert\n\
              source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\
@@ -479,16 +552,13 @@ state:
             Field::new("vol", DataType::Float64, false),
         ]));
         let tspec = TableSpec::new(tid.clone(), Arc::clone(&schema), vec!["sym".into()]);
-        // Without ring manifest -> allowed
         ensure_dlq_replay_table_not_stateful(&plain_spec, &mut host, &tid, &tspec, 1).unwrap();
-        // With ring/t1/manifest.json -> rejected!
         let ring_dir = dir.path().join("ring").join("t1");
         fs::create_dir_all(&ring_dir).unwrap();
         fs::write(ring_dir.join("manifest.json"), b"{}").unwrap();
         let err_ring = ensure_dlq_replay_table_not_stateful(&plain_spec, &mut host, &tid, &tspec, 1).unwrap_err();
         assert!(matches!(err_ring, ConnectorError::PreflightRejected(_)), "got {err_ring}");
 
-        // 3) Stateful transform.sql (TUMBLE) rejected even before ring manifest exists; sibling table allowed!
         let win_yaml = format!(
             "version: 1\nname: dlq_stateful_sql\nread_mode: full_snapshot\nwrite_mode: upsert\n\
              source:\n  kind: files\n  format: parquet\n  path: /tmp/in\n\

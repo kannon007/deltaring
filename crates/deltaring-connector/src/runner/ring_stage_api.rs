@@ -72,6 +72,12 @@ pub trait BatchTransformStage: Send {
     /// Aborts a staged ring epoch if sink preparation or `sync_manifest.json` save fails BEFORE commit.
     fn abort_staged_epoch(&mut self, staged: StagedRingEpoch) -> Result<(), ConnectorError>;
 
+    /// Stages a no-op ring epoch advance (`epoch_id = committed + 1`) when a passed non-2PC
+    /// `InFlightEpochFence` advances `table_epochs[sink_key]` without stepping new ring frames.
+    fn stage_noop_epoch_advance(&mut self, _epoch_id: u64) -> Result<Option<StagedRingEpoch>, ConnectorError> {
+        Ok(None)
+    }
+
     /// Stashes a 2PC Window-2 staged ring epoch whose sink `commit_epoch` failed without crashing,
     /// so it is published cleanly once `drain_pending_2pc_for_table` completes Window-2.
     fn stash_pending_w2_epoch(&mut self, _staged: StagedRingEpoch) {}

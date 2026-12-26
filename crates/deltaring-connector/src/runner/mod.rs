@@ -31,12 +31,14 @@ mod pipeline_runner;
 mod reconcile;
 mod reconcile_fp_sync;
 mod reconcile_parallel;
+mod reconcile_pk_cast;
 mod reconcile_repair;
 mod recover;
 pub mod resource_guard;
 mod retry;
 mod ring_stage;
 mod ring_stage_api;
+mod ring_stage_ckpt;
 mod ring_stage_meta;
 mod scoped_ckpt_store;
 mod shadow_diff;
@@ -77,8 +79,8 @@ pub use dlq_codec::{
 pub use dlq_codec_decode::json_payloads_to_typed_replay_batch;
 pub use dlq_store::{
     canonical_dlq_schema, count_parquet_rows, dlq_error_code_name, dlq_parquet_filename,
-    list_dlq_parquet_files, read_dlq_records, write_structured_dlq_parquet, DlqRecordRow,
-    DlqReplayIndex, StructuredDlqBatch,
+    list_dlq_parquet_files, read_dlq_records, write_structured_dlq_parquet, DlqOriginStage,
+    DlqRecordRow, DlqReplayIndex, StructuredDlqBatch,
 };
 pub use dry_run::{
     run_job_dry_run, sink_capabilities_for_config, slice_delta_batch, DryRunDlqPreview,

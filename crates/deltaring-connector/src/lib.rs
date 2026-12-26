@@ -33,6 +33,7 @@ pub mod model;
 pub mod new_column_guard;
 pub mod runner;
 pub mod schema_planner;
+mod schema_preflight;
 pub mod sink_api;
 pub mod source_api;
 
@@ -135,7 +136,8 @@ pub use runner::{
     scan_table_vnode_fingerprints, sink_capabilities_for_config, sleep_interruptible,
     slice_delta_batch, wrap_plain_dlq_batch, write_structured_dlq_parquet,
     AdaptiveChunkController, AsyncCheckpointReaper, BackgroundBackfillManager, BackfillMsg,
-    BatchTransformStage, ChangedKeySample, ColumnChecksumDiff, CompletedSplit, DlqRecordRow,
+    BatchTransformStage, ChangedKeySample, ColumnChecksumDiff, CompletedSplit, DlqOriginStage,
+    DlqRecordRow,
     DlqReplayIndex, DryRunDlqPreview, DryRunOptions, DryRunReport, DryRunTableReport,
     FsSyncCheckpointStore, InlineTableExecutor, JobConnectorHost, JobRunner,
     LoadedFingerprintFile, ManagedTableSink,

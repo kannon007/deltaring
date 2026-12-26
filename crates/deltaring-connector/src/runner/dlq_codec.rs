@@ -199,6 +199,7 @@ pub fn export_dlq_records_to_parquet(records: &[DlqRecordRow], out_path: &Path) 
     let cols: Vec<Option<&str>> = records.iter().map(|r| r.error_column.as_deref()).collect();
     let raws: Vec<&[u8]> = records.iter().map(|r| r.raw_payload.as_bytes()).collect();
     let tss: Vec<i64> = records.iter().map(|r| r.ts_unix_ms).collect();
+    let stages: Vec<Option<&str>> = records.iter().map(|r| r.dlq_stage.as_deref()).collect();
 
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
@@ -212,6 +213,7 @@ pub fn export_dlq_records_to_parquet(records: &[DlqRecordRow], out_path: &Path) 
             Arc::new(StringViewArray::from(cols)),
             Arc::new(BinaryViewArray::from_iter_values(raws)),
             Arc::new(Int64Array::from(tss)),
+            Arc::new(StringViewArray::from(stages)),
         ],
     )?;
     let props = WriterProperties::builder()
@@ -246,5 +248,6 @@ pub fn wrap_plain_dlq_batch(
         rows: batch,
         row_codes: vec![default_code; n],
         row_columns: vec![default_col; n],
+        dlq_stage: None,
     }
 }

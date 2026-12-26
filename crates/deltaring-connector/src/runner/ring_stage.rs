@@ -3,8 +3,6 @@
 //! and Sink Lowering.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::sync::{Arc, RwLock};
 
 use arrow_schema::SchemaRef;
@@ -37,20 +35,20 @@ pub struct RingTransformStage {
     pipeline_id: u32,
     table_ord: u32,
     is_stateful: bool,
-    runtime: DeterministicRingRuntime,
-    checkpoint_coord: Option<CheckpointCoordinator>,
+    pub(crate) runtime: DeterministicRingRuntime,
+    pub(crate) checkpoint_coord: Option<CheckpointCoordinator>,
     pre_enricher: Option<Box<dyn PreRingBatchEnricher>>,
     reload_wasm_fn: Option<WasmReloadFn>,
     schema_probe_fn: Option<SchemaProbeFn>,
     wasm_generation: u64,
-    last_watermark_ts: i64,
+    pub(crate) last_watermark_ts: i64,
     watermark_cfg: Option<WatermarkConfig>,
-    max_observed_event_ts: i64,
-    last_wm_ood_scaled: i64,
-    prev_epoch_wm: (i64, i64, i64),
-    pending_w2_staged: Option<StagedRingEpoch>,
+    pub(crate) max_observed_event_ts: i64,
+    pub(crate) last_wm_ood_scaled: i64,
+    pub(crate) prev_epoch_wm: (i64, i64, i64),
+    pub(crate) pending_w2_staged: Option<StagedRingEpoch>,
     src_table_ids: BTreeMap<TableId, u32>,
-    gc_reaper: Option<Arc<AsyncCheckpointReaper>>,
+    pub(crate) gc_reaper: Option<Arc<AsyncCheckpointReaper>>,
     fail_closed_mask_cols: Option<Arc<RwLock<BTreeSet<String>>>>,
     preserve_row_meta: bool,
     partial_mask_read_cols: BTreeSet<String>,
@@ -93,25 +91,6 @@ impl RingTransformStage {
     }
     pub fn with_schema_probe(mut self, probe_fn: SchemaProbeFn) -> Self { self.schema_probe_fn = Some(probe_fn); self }
     pub fn with_output_pk_override(mut self, pk_columns: Vec<String>) -> Self { self.output_pk_override = Some(pk_columns); self }
-
-    fn restore_wm_and_runtime_on_err(&mut self, prev_wm: (i64, i64, i64)) {
-        (self.last_watermark_ts, self.max_observed_event_ts, self.last_wm_ood_scaled) = prev_wm;
-        if let Some(ref mut coord) = self.checkpoint_coord {
-            let ring_ep = coord.manifest().committed_epoch;
-            let _ = coord.reconcile_staged_on_startup(&mut self.runtime, ring_ep);
-            if ring_ep == 0 {
-                self.runtime.set_watermark_ts(self.last_watermark_ts);
-            }
-        } else {
-            let _ = self.runtime.drain_committed_with_weights();
-            let _ = self.runtime.drain_aux_dlq_with_codes();
-            let _ = self.runtime.drain_snapshots();
-            self.runtime.clear_barrier_meta();
-            self.runtime.clear_tainted();
-            self.runtime.reset_current_ledger();
-            self.runtime.set_watermark_ts(self.last_watermark_ts);
-        }
-    }
 
     fn run_transform_and_stage_epoch(
         &mut self,
@@ -270,31 +249,15 @@ impl BatchTransformStage for RingTransformStage {
     }
 
     fn reconcile_on_startup(&mut self, target_table_epoch: u64) -> Result<(), ConnectorError> {
-        if let Some(ref mut coord) = self.checkpoint_coord {
-            let recovered_ep = coord.reconcile_staged_on_startup(&mut self.runtime, target_table_epoch)?;
-            if recovered_ep != target_table_epoch {
-                return Err(ConnectorError::Protocol(format!(
-                    "ring startup reconciliation mismatch: recovered {recovered_ep} != target {target_table_epoch}"
-                )));
-            }
-            let rt_wm = self.runtime.watermark_ts();
-            if rt_wm > self.last_watermark_ts {
-                self.last_watermark_ts = rt_wm;
-            }
-        }
-        Ok(())
+        self.reconcile_on_startup_impl(target_table_epoch)
     }
 
     fn preflight_upgrade_compat(&self) -> Result<(), ConnectorError> {
-        if let Some(ref coord) = self.checkpoint_coord {
-            coord.preflight_upgrade_compat(&self.runtime)?;
-        }
-        Ok(())
+        self.preflight_upgrade_compat_impl()
     }
 
     fn checkpoint_committed_epoch(&self) -> Result<u64, ConnectorError> {
-        let Some(ref coord) = self.checkpoint_coord else { return Ok(0); };
-        Ok(coord.load_verified_manifest()?.map_or(0, |m| m.committed_epoch))
+        self.checkpoint_committed_epoch_impl()
     }
 
     fn current_watermark_ts(&self) -> i64 {
@@ -318,49 +281,21 @@ impl BatchTransformStage for RingTransformStage {
         }
     }
 
+    fn stage_noop_epoch_advance(&mut self, epoch_id: u64) -> Result<Option<StagedRingEpoch>, ConnectorError> {
+        self.stage_noop_epoch_advance_impl(epoch_id)
+    }
+
     fn publish_staged_epoch(&mut self, staged: StagedRingEpoch) -> Result<(), ConnectorError> {
-        if let Some(ref mut coord) = self.checkpoint_coord {
-            coord.publish_staged_epoch(&mut self.runtime, staged)?;
-            let gc_paths = coord.take_pending_gc_paths();
-            if !gc_paths.is_empty() {
-                if let Some(ref reaper) = self.gc_reaper {
-                    reaper.enqueue(gc_paths);
-                } else {
-                    for p in gc_paths {
-                        let _ = fs::remove_file(p);
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.publish_staged_epoch_impl(staged)
     }
 
     fn abort_staged_epoch(&mut self, staged: StagedRingEpoch) -> Result<(), ConnectorError> {
-        (self.last_watermark_ts, self.max_observed_event_ts, self.last_wm_ood_scaled) = self.prev_epoch_wm;
-        if let Some(ref mut coord) = self.checkpoint_coord {
-            coord.abort_staged_manifest(&staged)?;
-            let ring_ep = coord.manifest().committed_epoch;
-            let _ = coord.reconcile_staged_on_startup(&mut self.runtime, ring_ep)?;
-            if ring_ep == 0 {
-                self.runtime.set_watermark_ts(self.last_watermark_ts);
-            }
-        } else {
-            match fs::remove_file(&staged.staged_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                Err(e) => return Err(ConnectorError::Io(e)),
-            }
-            self.runtime.set_watermark_ts(self.last_watermark_ts);
-        }
-        Ok(())
+        self.abort_staged_epoch_impl(staged)
     }
 
-    fn stash_pending_w2_epoch(&mut self, staged: StagedRingEpoch) { self.pending_w2_staged = Some(staged); }
+    fn stash_pending_w2_epoch(&mut self, staged: StagedRingEpoch) { self.stash_pending_w2_epoch_impl(staged); }
 
-    fn publish_pending_w2_epoch(&mut self) -> Result<(), ConnectorError> {
-        if let Some(staged) = self.pending_w2_staged.take() { self.publish_staged_epoch(staged)?; }
-        Ok(())
-    }
+    fn publish_pending_w2_epoch(&mut self) -> Result<(), ConnectorError> { self.publish_pending_w2_epoch_impl() }
 
     fn commit_side_effects(&mut self) -> Result<(), ConnectorError> {
         if let Some(ref mut enricher) = self.pre_enricher { let _ = enricher.flush_cache()?; }

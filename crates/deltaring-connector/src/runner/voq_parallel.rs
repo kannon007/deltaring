@@ -277,8 +277,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                             prep, &mut *entry.sink, &mut self.ckpt, &mut self.ckpt_store,
                             prog, &cfg, stage, fp, preview_global,
                         );
-                        let sink_tbl = entry.sink.table_id().clone();
-                        if res.is_ok() || self.ckpt.has_pending_token_for(&sink_tbl) {
+                        if res.is_ok() {
                             if let Some(c) = last_cur {
                                 self.voq.mark_table_committed(&tid, c);
                             }

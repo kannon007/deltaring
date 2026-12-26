@@ -54,6 +54,21 @@ fn wat_reject_negative_amount() -> &'static str {
           (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $lp))) (i32.const 0)))"#
 }
 
+fn wat_abs_amount() -> &'static str {
+    r#"(module (memory (export "memory") 2) (global $bump (mut i32) (i32.const 1024))
+      (func (export "deltaring_abi_version") (result i32) (i32.const 1))
+      (func (export "deltaring_alloc") (param $len i32) (result i32) (local $ptr i32)
+        (local.set $ptr (global.get $bump))
+        (global.set $bump (i32.and (i32.add (i32.add (local.get $ptr) (local.get $len)) (i32.const 7)) (i32.const -8)))
+        (local.get $ptr))
+      (func (export "deltaring_process_f64") (param $in i32) (param $z i32) (param $valid i32)
+        (param $out i32) (param $dlq i32) (param $len i32) (result i32) (local $i i32) (local $v f64)
+        (block $done (loop $lp (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+          (local.set $v (f64.load (i32.add (local.get $in) (i32.shl (local.get $i) (i32.const 3)))))
+          (f64.store (i32.add (local.get $out) (i32.shl (local.get $i) (i32.const 3))) (f64.abs (local.get $v)))
+          (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $lp))) (i32.const 0)))"#
+}
+
 fn read_iceberg_row_count(root: &Path, ns: &str, name: &str) -> usize {
     let tid = TableId::new(ns, name);
     let mut src = SyncIcebergV2Source::open(Arc::new(LocalFsBackend::open_existing(root).unwrap()), tid.clone()).unwrap();
@@ -293,7 +308,21 @@ state:
         rows_before + (live_parquet_rows as usize)
     );
 
-    // 6. Direct DLQ-dir replay + `dlq_index.json` double-replay guard!
+    // 6. E-P1-1: Direct DLQ-dir replay of unfixed PreTransform negative-amount rows MUST re-run
+    //    `transform.wasm` and reject them again (zero Wasm bypass!), then succeed after fixing `.wat`
+    //    and enforce `dlq_index.json` double-replay guard!
+    let rep_unfixed = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", job_yaml.to_str().unwrap(), "--json"])
+        .env(secret_env, secret_val)
+        .output()
+        .unwrap();
+    assert!(!rep_unfixed.status.success(), "unfixed PreTransform Wasm DLQ replay must not bypass Wasm");
+    let j_unfixed: serde_json::Value = serde_json::from_slice(&rep_unfixed.stdout).unwrap();
+    assert_eq!(j_unfixed["replayed_rows"].as_u64(), Some(0));
+    assert_eq!(j_unfixed["remaining_dlq_rows"].as_u64(), Some(live_parquet_rows));
+
+    // Hot-fix the Wasm transform to normalize negative amounts (`f64.abs`), then replay directly!
+    fs::write(&wat_path, wat_abs_amount()).unwrap();
     let rep2 = Command::new(deltaring_bin())
         .args(["dlq", "replay", "--job", job_yaml.to_str().unwrap(), "--json"])
         .env(secret_env, secret_val)
@@ -314,4 +343,229 @@ state:
     let j3: serde_json::Value = serde_json::from_slice(&rep3.stdout).unwrap();
     assert_eq!(j3["replayed_rows"].as_u64(), Some(0));
     assert_eq!(j3["skipped_already_replayed"].as_u64(), Some(live_parquet_rows));
+}
+
+#[test]
+fn e_p1_1_mixed_pre_and_post_transform_and_legacy_dlq_replay_e2e() {
+    use deltaring_connector::{
+        write_structured_dlq_parquet, DlqOriginStage, DlqRecordRow, StructuredDlqBatch,
+    };
+    use deltaring_core::DlqErrorCode;
+
+    let dir = ScopedTempDir::new("e_p1_1_mixed_replay_e2e");
+    let src_dir = dir.join("src_iceberg");
+    let dst_dir = dir.join("dst_iceberg");
+    let ckpt_dir = dir.join("ckpt");
+    let key_env = "DR_E_P1_1_MIXED_KEY";
+    let key_val = ["ephem", "ep11", "mixed", "0123456789abcdef"].join("_");
+
+    // Source `default.orders`: (id: Int64, amt: Int64).
+    // Transform: SQL computes `amt * 2 AS amt`, privacy turns `id: Int64 -> Utf8View` (`hmac_token`)!
+    let src_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    let seed_rb = RecordBatch::try_new(
+        Arc::clone(&src_schema),
+        vec![Arc::new(Int64Array::from(vec![10])), Arc::new(Int64Array::from(vec![5]))],
+    )
+    .unwrap();
+    let mut src_committer = SyncIcebergV2Committer::open_or_create(
+        Arc::new(LocalFsBackend::open_or_create(&src_dir).unwrap()),
+        "default.orders",
+        Vec::new(),
+    )
+    .unwrap();
+    src_committer
+        .commit_epoch(&IcebergCommitRequest {
+            epoch_id: 1,
+            committed_at_ms: 1_000,
+            batches: std::slice::from_ref(&seed_rb),
+        })
+        .unwrap();
+
+    let job_yaml = dir.join("mixed_job.yaml");
+    fs::write(
+        &job_yaml,
+        format!(
+            "version: 1\nname: e_p1_1_mixed\npipeline_id: 81\nread_mode: full_snapshot\nwrite_mode: append\n\
+source:\n  kind: iceberg\n  path: \"{}\"\n  namespace: default\n  table: orders\n  pk_columns: [id]\n\
+transform:\n  table: default.orders\n  sql: \"SELECT id, amt * 2 AS amt FROM orders\"\n  privacy:\n    key: \"${{ENV:{key_env}}}\"\n    default_domain: pii\n    rules:\n      default.orders:\n        - column: id\n          kind: hmac_token\n\
+sink:\n  kind: iceberg\n  path: \"{}\"\n  table_name: orders\n\
+state:\n  checkpoint_dir: \"{}\"\n",
+            yaml_path(&src_dir),
+            yaml_path(&dst_dir),
+            yaml_path(&ckpt_dir),
+        ),
+    )
+    .unwrap();
+
+    // 1. Live run produces 1 transformed row: (id: Utf8View = HMAC(10), amt = 10).
+    let run_out = Command::new(deltaring_bin())
+        .args(["run", job_yaml.to_str().unwrap()])
+        .env(key_env, &key_val)
+        .output()
+        .unwrap();
+    assert!(run_out.status.success(), "live run failed: {}", String::from_utf8_lossy(&run_out.stderr));
+
+    let read_dst_rows = || -> Vec<(String, i64)> {
+        let tid = TableId::new("default", "orders");
+        let mut s = SyncIcebergV2Source::open(
+            Arc::new(LocalFsBackend::open_existing(&dst_dir).unwrap()),
+            tid.clone(),
+        )
+        .unwrap();
+        let sp = s.table_spec(&tid).unwrap();
+        let mut cur = None;
+        let mut out = Vec::new();
+        while let Some((spl, next)) = s.next_split(&sp, cur.as_ref(), 4096).unwrap() {
+            for b in s.read_split(&sp, &spl).unwrap() {
+                let p = b.unwrap().payload;
+                let ids = p.column_by_name("id").unwrap().as_any().downcast_ref::<StringViewArray>().unwrap();
+                let amts = p.column_by_name("amt").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+                for r in 0..p.num_rows() {
+                    out.push((ids.value(r).to_string(), amts.value(r)));
+                }
+            }
+            cur = Some(next);
+        }
+        out
+    };
+    let live_rows = read_dst_rows();
+    assert_eq!(live_rows.len(), 1);
+    let masked_id_10 = live_rows[0].0.clone();
+    assert_ne!(masked_id_10, "10");
+    assert_eq!(live_rows[0].1, 10, "SQL must double amt 5 -> 10");
+
+    // 2. Write MIXED PreTransform (epoch 2: raw id=10, amt=7 -> must run SQL*2=14 & HMAC -> masked_id_10)
+    //    + PostTransform (epoch 3: already-masked id="ALREADY_MASKED_99", amt=99 -> MUST decode
+    //      against sink_spec.schema Utf8View & commit verbatim with ZERO double-masking or SQL*2!)
+    let dlq_dir = ckpt_dir.join("dlq");
+    let pre_rb = RecordBatch::try_new(
+        Arc::clone(&src_schema),
+        vec![Arc::new(Int64Array::from(vec![10])), Arc::new(Int64Array::from(vec![7]))],
+    )
+    .unwrap();
+    let post_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8View, false),
+        Field::new("amt", DataType::Int64, false),
+    ]));
+    let post_rb = RecordBatch::try_new(
+        post_schema,
+        vec![
+            Arc::new(StringViewArray::from(vec!["ALREADY_MASKED_99"])),
+            Arc::new(Int64Array::from(vec![99])),
+        ],
+    )
+    .unwrap();
+    write_structured_dlq_parquet(
+        &dlq_dir, 81, 1, 2,
+        &[StructuredDlqBatch {
+            table_name: "default.orders".into(), source_cursor: None, ts_unix_ms: 2_000,
+            rows: pre_rb, row_codes: vec![DlqErrorCode::WasmTrap], row_columns: vec![None],
+            dlq_stage: Some(DlqOriginStage::PreTransform),
+        }],
+        u64::MAX, &[],
+    )
+    .unwrap();
+    write_structured_dlq_parquet(
+        &dlq_dir, 81, 1, 3,
+        &[StructuredDlqBatch {
+            table_name: "default.orders".into(), source_cursor: None, ts_unix_ms: 3_000,
+            rows: post_rb, row_codes: vec![DlqErrorCode::ConstraintViolation], row_columns: vec![None],
+            dlq_stage: Some(DlqOriginStage::PostTransform),
+        }],
+        u64::MAX, &[],
+    )
+    .unwrap();
+
+    let rep_mixed = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", job_yaml.to_str().unwrap(), "--json"])
+        .env(key_env, &key_val)
+        .output()
+        .unwrap();
+    assert!(
+        rep_mixed.status.success(),
+        "mixed PreTransform + PostTransform replay failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rep_mixed.stdout),
+        String::from_utf8_lossy(&rep_mixed.stderr)
+    );
+    let jm: serde_json::Value = serde_json::from_slice(&rep_mixed.stdout).unwrap();
+    assert_eq!(jm["replayed_rows"].as_u64(), Some(2));
+    assert_eq!(jm["remaining_dlq_rows"].as_u64(), Some(0));
+    let after_mixed = read_dst_rows();
+    assert_eq!(after_mixed.len(), 3);
+    assert!(after_mixed.contains(&(masked_id_10.clone(), 14)), "PreTransform row must run SQL*2 (7->14) + HMAC once");
+    assert!(after_mixed.contains(&("ALREADY_MASKED_99".into(), 99)), "PostTransform row must NOT double-mask or double-multiply!");
+
+    // 3. Mixed `--input` JSONL with explicit dlq_stage succeeds identically; legacy None fails closed when transform.is_some()!
+    let mixed_jsonl = dir.join("mixed_in.jsonl");
+    let r_pre = DlqRecordRow {
+        pipeline_id: 81, table_name: "default.orders".into(), table_ord: 1, epoch_id: 4,
+        source_cursor: None, error_code: "WasmTrap".into(), error_column: None,
+        raw_payload: "{\"id\":10,\"amt\":11}".into(), ts_unix_ms: 4_000,
+        dlq_stage: Some("pre_transform".into()),
+    };
+    let r_post = DlqRecordRow {
+        pipeline_id: 81, table_name: "default.orders".into(), table_ord: 1, epoch_id: 5,
+        source_cursor: None, error_code: "ConstraintViolation".into(), error_column: None,
+        raw_payload: "{\"id\":\"POST_JSONL_88\",\"amt\":88}".into(), ts_unix_ms: 5_000,
+        dlq_stage: Some("post_transform".into()),
+    };
+    fs::write(
+        &mixed_jsonl,
+        format!("{}\n{}\n", serde_json::to_string(&r_pre).unwrap(), serde_json::to_string(&r_post).unwrap()),
+    )
+    .unwrap();
+    let rep_jsonl = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", job_yaml.to_str().unwrap(), "--input", mixed_jsonl.to_str().unwrap(), "--json"])
+        .env(key_env, &key_val)
+        .output()
+        .unwrap();
+    assert!(rep_jsonl.status.success(), "mixed JSONL replay failed: {}", String::from_utf8_lossy(&rep_jsonl.stderr));
+    let after_jsonl = read_dst_rows();
+    assert!(after_jsonl.contains(&(masked_id_10, 22)));
+    assert!(after_jsonl.contains(&("POST_JSONL_88".into(), 88)));
+
+    // 4. Legacy untagged (dlq_stage = None) MUST fail closed when transform.is_some(), and pass when transform.is_none()!
+    let legacy_jsonl = dir.join("legacy_in.jsonl");
+    let r_legacy = DlqRecordRow {
+        pipeline_id: 81, table_name: "default.orders".into(), table_ord: 1, epoch_id: 6,
+        source_cursor: None, error_code: "ParseError".into(), error_column: None,
+        raw_payload: "{\"id\":\"LEG_1\",\"amt\":123}".into(), ts_unix_ms: 6_000,
+        dlq_stage: None,
+    };
+    fs::write(&legacy_jsonl, format!("{}\n", serde_json::to_string(&r_legacy).unwrap())).unwrap();
+    let rep_leg_fail = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", job_yaml.to_str().unwrap(), "--input", legacy_jsonl.to_str().unwrap()])
+        .env(key_env, &key_val)
+        .output()
+        .unwrap();
+    assert!(!rep_leg_fail.status.success(), "legacy untagged DLQ row MUST fail closed when transform is configured");
+
+    // Same ckpt_dir & pipeline_id (81) with transform removed -> next table epoch is fresh in Iceberg!
+    let plain_yaml = dir.join("plain_job.yaml");
+    fs::write(
+        &plain_yaml,
+        format!(
+            "version: 1\nname: e_p1_1_mixed\npipeline_id: 81\nread_mode: full_snapshot\nwrite_mode: append\n\
+source:\n  kind: iceberg\n  path: \"{}\"\n  namespace: default\n  table: orders\n\
+sink:\n  kind: iceberg\n  path: \"{}\"\n  table_name: orders\n\
+state:\n  checkpoint_dir: \"{}\"\n",
+            yaml_path(&dst_dir),
+            yaml_path(&dst_dir),
+            yaml_path(&ckpt_dir),
+        ),
+    )
+    .unwrap();
+    let rep_leg_ok = Command::new(deltaring_bin())
+        .args(["dlq", "replay", "--job", plain_yaml.to_str().unwrap(), "--input", legacy_jsonl.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        rep_leg_ok.status.success(),
+        "legacy untagged DLQ row must succeed when transform.is_none(): {}",
+        String::from_utf8_lossy(&rep_leg_ok.stderr)
+    );
+    assert!(read_dst_rows().contains(&("LEG_1".into(), 123)));
 }

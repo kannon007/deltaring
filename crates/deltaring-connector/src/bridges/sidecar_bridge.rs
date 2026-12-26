@@ -5,19 +5,23 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use arrow_buffer::ScalarBuffer;
-use deltaring_core::{FrameEnvelope, DeltaBatch};
+use deltaring_core::DeltaBatch;
 
 const MAX_SPLIT_BATCHES: usize = 1024;
 const MAX_SPLIT_CUMULATIVE_BYTES: usize = 256 * 1024 * 1024;
 
 use crate::bridges::ipc_sidecar::{SidecarError, SidecarFrame};
 use crate::bridges::sidecar_rpc::{
-    SidecarCdcWire, SidecarControlReq, SidecarControlResp, SidecarEvolutionWire, SidecarWriteKind,
+    SidecarCdcWire, SidecarControlReq, SidecarControlResp, SidecarEvolutionWire,
 };
 use crate::bridges::sidecar_transport::{
-    build_command_spawner, SidecarLimits, SidecarSpawner, SidecarTransport,
-    DEFAULT_SIDECAR_MAX_RESPAWNS,
+    build_command_spawner, encode_write_op_request, SidecarLimits, SidecarSpawner,
+    SidecarTransport, DEFAULT_SIDECAR_MAX_RESPAWNS,
 };
+
+fn is_crash_error(e: &SidecarError) -> bool {
+    matches!(e, SidecarError::Io(_) | SidecarError::UnexpectedEof | SidecarError::Timeout(_))
+}
 use crate::model::{
     ChangelogBatch, ConnectorError, OpaqueCursor, SinkCapabilities, SourceCapabilities, SplitCursor,
     SplitDesc, TableId, TableSpec, WriteMode,
@@ -70,11 +74,13 @@ impl IpcSidecarBridge {
 
     pub fn respawn_count(&self) -> u64 { self.respawn_count }
 
-    fn teardown_active(&mut self) {
+    fn teardown_active(&mut self, synthesize_aborts: bool) {
         if let Some(mut t) = self.active.take() { t.terminate(); }
         self.cdc_stream_positioned = false;
-        for xid in std::mem::take(&mut self.open_cdc_xids) {
-            self.pending_synthetic_aborts.push_back(xid);
+        if synthesize_aborts {
+            for xid in std::mem::take(&mut self.open_cdc_xids) {
+                self.pending_synthetic_aborts.push_back(xid);
+            }
         }
     }
 
@@ -141,37 +147,52 @@ impl IpcSidecarBridge {
         Ok((resp, batches))
     }
 
-    fn rpc(
+    fn rpc_raw(
         &mut self, req: SidecarControlReq, req_batch: Option<&DeltaBatch>, allow_respawn_retry: bool,
-    ) -> Result<(SidecarControlResp, Vec<DeltaBatch>), ConnectorError> {
+    ) -> Result<(SidecarControlResp, Vec<DeltaBatch>), (ConnectorError, bool)> {
         match self.exchange_once(&req, req_batch) {
-            Ok((SidecarControlResp::Error { message }, _)) => { self.in_epoch_write = false; Err(ConnectorError::Transport(message)) }
+            Ok((SidecarControlResp::Error { message }, _)) => {
+                self.in_epoch_write = false;
+                Err((ConnectorError::Transport(message), false))
+            }
             Ok(ok) => Ok(ok),
-            Err(Ok(app_err)) => { self.teardown_active(); self.in_epoch_write = false; Err(app_err) }
+            Err(Ok(app_err)) => {
+                self.teardown_active(false);
+                self.in_epoch_write = false;
+                Err((app_err, false))
+            }
             Err(Err(io_err)) => {
-                let is_crash = matches!(io_err, SidecarError::Io(_) | SidecarError::UnexpectedEof | SidecarError::Timeout(_));
-                self.teardown_active();
+                let is_crash = is_crash_error(&io_err);
+                self.teardown_active(is_crash);
                 if is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count < self.max_respawns {
                     match self.exchange_once(&req, req_batch) {
-                        Ok((SidecarControlResp::Error { message }, _)) => Err(ConnectorError::Transport(message)),
+                        Ok((SidecarControlResp::Error { message }, _)) => Err((ConnectorError::Transport(message), false)),
                         Ok(ok) => Ok(ok),
-                        Err(Ok(e)) => { self.teardown_active(); Err(e) }
+                        Err(Ok(e)) => { self.teardown_active(false); Err((e, false)) }
                         Err(Err(e2)) => {
-                            self.teardown_active();
-                            Err(ConnectorError::Transport(format!("sidecar retry failed after crash: {e2}")))
+                            let c2 = is_crash_error(&e2);
+                            self.teardown_active(c2);
+                            Err((ConnectorError::Transport(format!("sidecar retry failed after crash: {e2}")), c2))
                         }
                     }
                 } else {
                     let tripped = is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count >= self.max_respawns;
                     self.in_epoch_write = false;
-                    if tripped {
-                        Err(ConnectorError::Transport(format!("sidecar max_respawns ({}) exceeded: {io_err}", self.max_respawns)))
+                    let err = if tripped {
+                        ConnectorError::Transport(format!("sidecar max_respawns ({}) exceeded: {io_err}", self.max_respawns))
                     } else {
-                        Err(ConnectorError::Transport(format!("sidecar error: {io_err}")))
-                    }
+                        ConnectorError::Transport(format!("sidecar error: {io_err}"))
+                    };
+                    Err((err, is_crash))
                 }
             }
         }
+    }
+
+    fn rpc(
+        &mut self, req: SidecarControlReq, req_batch: Option<&DeltaBatch>, allow_respawn_retry: bool,
+    ) -> Result<(SidecarControlResp, Vec<DeltaBatch>), ConnectorError> {
+        self.rpc_raw(req, req_batch, allow_respawn_retry).map_err(|(e, _)| e)
     }
 }
 
@@ -243,9 +264,12 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
         let (mut last_err, mut out) = (None, None);
         for attempt in 0..2 {
             let seek_cur = if self.cdc_stream_positioned { None } else { self.committed_cdc_cursor.clone() };
-            match self.rpc(SidecarControlReq::NextCdcEvent { after_cursor: seek_cur }, None, false) {
+            match self.rpc_raw(SidecarControlReq::NextCdcEvent { after_cursor: seek_cur }, None, false) {
                 Ok(pair) => { out = Some(pair); break; }
-                Err(e) => {
+                Err((e, is_crash)) => {
+                    if !is_crash {
+                        return Err(e);
+                    }
                     if !self.pending_synthetic_aborts.is_empty() {
                         if self.respawn_count >= self.max_respawns {
                             self.pending_synthetic_aborts.clear();
@@ -342,28 +366,7 @@ impl TransactionalTableSink for IpcSidecarBridge {
         Ok(())
     }
     fn write_op(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
-        let wrap_rb = |rb: &arrow_array::RecordBatch| -> Result<DeltaBatch, ConnectorError> {
-            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, rb.num_rows() as u32), rb.clone(), None, None)
-                .map_err(|e| ConnectorError::Protocol(e.to_string()))
-        };
-        let (kind, qb, rk, mask, part) = match op {
-            SinkWriteOp::OrderedChangelog(cb) => (
-                SidecarWriteKind::OrderedChangelog, cb.batch.clone(),
-                cb.row_kinds.as_ref().map(|s| s.to_vec()), cb.changed_cols_mask.clone(), None,
-            ),
-            SinkWriteOp::Upsert { batch, changed_cols_mask } => {
-                (SidecarWriteKind::Upsert, wrap_rb(batch)?, None, changed_cols_mask.map(|m| m.to_vec()), None)
-            }
-            SinkWriteOp::DeleteByKey(b) => (SidecarWriteKind::DeleteByKey, wrap_rb(b)?, None, None, None),
-            SinkWriteOp::DeleteExactRows(b) => (SidecarWriteKind::DeleteExactRows, wrap_rb(b)?, None, None, None),
-            SinkWriteOp::Append(b) => (SidecarWriteKind::Append, wrap_rb(b)?, None, None, None),
-            SinkWriteOp::OverwritePartition { partition, batch } => {
-                (SidecarWriteKind::OverwritePartition, wrap_rb(batch)?, None, None, Some(partition.to_string()))
-            }
-        };
-        let req = SidecarControlReq::WriteOp {
-            table: self.sink_table.clone(), kind, row_kinds: rk, changed_cols_mask: mask, partition: part,
-        };
+        let (req, qb) = encode_write_op_request(&self.sink_table, op)?;
         match self.rpc(req, Some(&qb), false)?.0 {
             SidecarControlResp::RowsWritten(n) => Ok(n),
             other => Err(ConnectorError::Protocol(format!("unexpected WriteOp resp: {other:?}"))),

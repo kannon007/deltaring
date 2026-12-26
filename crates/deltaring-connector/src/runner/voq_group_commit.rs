@@ -200,9 +200,6 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             for acc in &mut accepted {
                 self.ckpt_store.commit_dlq_rotations(&acc.pending_dlq_unlinks);
                 acc.pending_dlq_unlinks.clear();
-                if let Some(ref c) = acc.last_cur {
-                    self.voq.mark_table_committed(&acc.tid, c.clone());
-                }
                 if acc.prep.invalidate_fingerprint {
                     if let Some(mut fp) = self.fingerprints.remove(&acc.tid) {
                         if let Err(e) = fp.invalidate_and_disable() {
@@ -269,11 +266,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             let committed_tids: Vec<&TableId> = accepted.iter().zip(results_ordered.iter())
                 .filter_map(|(acc, (res, _))| (res.is_ok() && acc.last_cur.is_some()).then_some(&acc.tid))
                 .collect();
-            let preview_global = if is_2pc {
-                self.voq.compute_global_min_cursor()
-            } else {
-                self.voq.preview_global_min_cursor_assuming_committed(&committed_tids)
-            };
+            let preview_global = self.voq.preview_global_min_cursor_assuming_committed(&committed_tids);
             merge_safe_global_cursor(&mut staged, preview_global);
             if let Err(save_err) = self.ckpt_store.save(&staged) {
                 for mut acc in accepted {
@@ -306,9 +299,9 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 Ok(()) => {
                     if !is_2pc {
                         self.ckpt_store.commit_dlq_rotations(&acc.pending_dlq_unlinks);
-                        if let Some(ref c) = acc.last_cur {
-                            self.voq.mark_table_committed(&acc.tid, c.clone());
-                        }
+                    }
+                    if let Some(ref c) = acc.last_cur {
+                        self.voq.mark_table_committed(&acc.tid, c.clone());
                     }
                     if acc.prep.invalidate_fingerprint {
                         if let Some(mut fp) = self.fingerprints.remove(&acc.tid) {

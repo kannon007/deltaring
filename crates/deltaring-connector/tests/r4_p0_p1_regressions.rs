@@ -615,12 +615,15 @@ impl SplitReader for MixedCaseMemSource {
         }
         let g = self.rows.lock().unwrap();
         let mut found = Vec::new();
-        let col = pk_batch.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
+        let col = pk_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("E-P1-4: Int64 PK must be cast to native Int64Array");
         for r in 0..pk_batch.num_rows() {
-            if let Ok(id) = col.value(r).parse::<i64>() {
-                if let Some(row) = g.get(&id) {
-                    found.push((id, row.clone()));
-                }
+            let id = col.value(r);
+            if let Some(row) = g.get(&id) {
+                found.push((id, row.clone()));
             }
         }
         if found.is_empty() {

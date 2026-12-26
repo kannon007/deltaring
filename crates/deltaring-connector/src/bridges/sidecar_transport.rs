@@ -5,30 +5,68 @@
 use std::collections::VecDeque;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use deltaring_core::{DeltaBatch, FrameEnvelope};
 
 use crate::bridges::ipc_sidecar::{
     SidecarError, SidecarFrame, SidecarFrameReader, SidecarFrameWriter,
     DEFAULT_MAX_SIDECAR_FRAME_BYTES,
 };
-use crate::model::ConnectorError;
+use crate::bridges::sidecar_rpc::{SidecarControlReq, SidecarWriteKind};
+use crate::model::{ConnectorError, TableId};
+use crate::sink_api::SinkWriteOp;
 
 pub const DEFAULT_SIDECAR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_SIDECAR_MAX_RESPAWNS: u64 = 5;
 pub const DEFAULT_SIDECAR_MAX_STDERR_BYTES: usize = 64 * 1024;
 pub const DEFAULT_SIDECAR_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const RSS_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const TERMINATE_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+struct SignalOnDrop(SyncSender<()>);
+impl Drop for SignalOnDrop { fn drop(&mut self) { let _ = self.0.try_send(()); } }
+
+fn join_thread_bounded(handle: Option<JoinHandle<()>>, done: Option<Receiver<()>>, deadline: Instant) {
+    let Some(h) = handle else { return };
+    if done.is_none_or(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()) {
+        let _ = h.join();
+    }
+}
+
+/// Encodes a [`SinkWriteOp`] into its sidecar control request + Arrow IPC [`DeltaBatch`].
+pub(crate) fn encode_write_op_request(
+    table: &TableId,
+    op: SinkWriteOp<'_>,
+) -> Result<(SidecarControlReq, DeltaBatch), ConnectorError> {
+    let wrap_rb = |rb: &arrow_array::RecordBatch| -> Result<DeltaBatch, ConnectorError> {
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 0, 1, rb.num_rows() as u32), rb.clone(), None, None)
+            .map_err(|e| ConnectorError::Protocol(e.to_string()))
+    };
+    let (kind, qb, row_kinds, changed_cols_mask, partition) = match op {
+        SinkWriteOp::OrderedChangelog(cb) => (
+            SidecarWriteKind::OrderedChangelog, cb.batch.clone(),
+            cb.row_kinds.as_ref().map(|s| s.to_vec()), cb.changed_cols_mask.clone(), None,
+        ),
+        SinkWriteOp::Upsert { batch, changed_cols_mask } => {
+            (SidecarWriteKind::Upsert, wrap_rb(batch)?, None, changed_cols_mask.map(|m| m.to_vec()), None)
+        }
+        SinkWriteOp::DeleteByKey(b) => (SidecarWriteKind::DeleteByKey, wrap_rb(b)?, None, None, None),
+        SinkWriteOp::DeleteExactRows(b) => (SidecarWriteKind::DeleteExactRows, wrap_rb(b)?, None, None, None),
+        SinkWriteOp::Append(b) => (SidecarWriteKind::Append, wrap_rb(b)?, None, None, None),
+        SinkWriteOp::OverwritePartition { partition, batch } => {
+            (SidecarWriteKind::OverwritePartition, wrap_rb(batch)?, None, None, Some(partition.to_string()))
+        }
+    };
+    Ok((SidecarControlReq::WriteOp { table: table.clone(), kind, row_kinds, changed_cols_mask, partition }, qb))
+}
 
 pub fn default_sidecar_env_allowlist() -> Vec<String> {
-    vec![
-        "PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "COMSPEC",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect()
+    ["PATH", "LANG", "LC_ALL", "TZ", "TMPDIR", "TMP", "TEMP", "SYSTEMROOT", "COMSPEC"]
+        .into_iter().map(str::to_string).collect()
 }
 
 /// OS-level resource, timeout, stderr, respawn, and env-allowlist bounds for sidecar workers.
@@ -68,9 +106,11 @@ pub struct ChildProcessSidecarTransport {
     child: Child,
     rx: Option<Receiver<Result<Option<SidecarFrame>, SidecarError>>>,
     reader_thread: Option<JoinHandle<()>>,
+    reader_done: Option<Receiver<()>>,
     stderr_thread: Option<JoinHandle<()>>,
+    stderr_done: Option<Receiver<()>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
-    writer: SidecarFrameWriter<BufWriter<ChildStdin>>,
+    writer: Option<SidecarFrameWriter<BufWriter<ChildStdin>>>,
     rpc_timeout: Duration,
     max_memory_bytes: Option<u64>,
     last_rss_check: Option<Instant>,
@@ -102,6 +142,16 @@ impl ChildProcessSidecarTransport {
                 cmd.env(k, v);
             }
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0000_0200);
+        }
         let mut child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -113,10 +163,12 @@ impl ChildProcessSidecarTransport {
         let stderr = child.stderr.take();
 
         let (tx, rx) = mpsc::sync_channel::<Result<Option<SidecarFrame>, SidecarError>>(4);
+        let (r_done_tx, r_done_rx) = mpsc::sync_channel::<()>(1);
         let max_frame = limits.max_frame_bytes.max(1024);
         let reader_thread = thread::Builder::new()
             .name("deltaring-sidecar-stdout".into())
             .spawn(move || {
+                let _done = SignalOnDrop(r_done_tx);
                 let mut rdr = SidecarFrameReader::with_max_frame_bytes(BufReader::new(stdout), max_frame);
                 loop {
                     let res = rdr.read_frame();
@@ -130,11 +182,14 @@ impl ChildProcessSidecarTransport {
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let stderr_cap = limits.max_stderr_bytes;
-        let stderr_thread = stderr.and_then(|mut err_pipe| {
+        let (mut stderr_thread, mut stderr_done) = (None, None);
+        if let Some(mut err_pipe) = stderr {
             let tail = Arc::clone(&stderr_tail);
-            thread::Builder::new()
+            let (e_done_tx, e_done_rx) = mpsc::sync_channel::<()>(1);
+            if let Ok(h) = thread::Builder::new()
                 .name("deltaring-sidecar-stderr".into())
                 .spawn(move || {
+                    let _done = SignalOnDrop(e_done_tx);
                     let mut buf = [0u8; 2048];
                     while let Ok(n) = err_pipe.read(&mut buf) {
                         if n == 0 {
@@ -151,16 +206,21 @@ impl ChildProcessSidecarTransport {
                         }
                     }
                 })
-                .ok()
-        });
+            {
+                stderr_thread = Some(h);
+                stderr_done = Some(e_done_rx);
+            }
+        }
 
         Ok(Self {
             child,
             rx: Some(rx),
             reader_thread: Some(reader_thread),
+            reader_done: Some(r_done_rx),
             stderr_thread,
+            stderr_done,
             stderr_tail,
-            writer: SidecarFrameWriter::with_max_frame_bytes(BufWriter::new(stdin), max_frame),
+            writer: Some(SidecarFrameWriter::with_max_frame_bytes(BufWriter::new(stdin), max_frame)),
             rpc_timeout: limits.rpc_timeout.max(Duration::from_millis(10)),
             max_memory_bytes: limits.max_memory_bytes,
             last_rss_check: None,
@@ -194,10 +254,22 @@ impl ChildProcessSidecarTransport {
 impl SidecarTransport for ChildProcessSidecarTransport {
     fn write_frame(&mut self, frame: &SidecarFrame) -> Result<(), SidecarError> {
         self.check_rss_limit()?;
-        self.writer.write_frame(frame)
+        let Some(w) = self.writer.as_mut() else {
+            return Err(SidecarError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "sidecar transport terminated",
+            )));
+        };
+        w.write_frame(frame)
     }
     fn flush(&mut self) -> Result<(), SidecarError> {
-        self.writer.flush()
+        let Some(w) = self.writer.as_mut() else {
+            return Err(SidecarError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "sidecar transport terminated",
+            )));
+        };
+        w.flush()
     }
     fn read_frame(&mut self) -> Result<Option<SidecarFrame>, SidecarError> {
         let deadline = Instant::now() + self.rpc_timeout;
@@ -222,15 +294,13 @@ impl SidecarTransport for ChildProcessSidecarTransport {
     fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
+            let _ = self.writer.take();
             let _ = self.rx.take();
             let _ = self.child.kill();
             let _ = self.child.wait();
-            if let Some(h) = self.reader_thread.take() {
-                let _ = h.join();
-            }
-            if let Some(h) = self.stderr_thread.take() {
-                let _ = h.join();
-            }
+            let deadline = Instant::now() + TERMINATE_JOIN_TIMEOUT;
+            join_thread_bounded(self.reader_thread.take(), self.reader_done.take(), deadline);
+            join_thread_bounded(self.stderr_thread.take(), self.stderr_done.take(), deadline);
         }
     }
 }

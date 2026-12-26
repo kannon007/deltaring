@@ -22,6 +22,32 @@ use crate::job::redact_secrets;
 use crate::model::ConnectorError;
 use crate::runner::dlq_codec::record_batch_row_to_json;
 
+/// Stage where a DLQ row was isolated, guiding `deltaring dlq replay` on whether to re-run
+/// the stateless transform stage (`PreTransform`) or write directly to sink (`PostTransform`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DlqOriginStage {
+    PreTransform,
+    PostTransform,
+}
+
+impl DlqOriginStage {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreTransform => "pre_transform",
+            Self::PostTransform => "post_transform",
+        }
+    }
+
+    pub fn parse_opt(raw: Option<&str>) -> Option<Self> {
+        match raw {
+            Some("pre_transform") => Some(Self::PreTransform),
+            Some("post_transform") => Some(Self::PostTransform),
+            _ => None,
+        }
+    }
+}
+
 /// Structured DLQ batch carrying per-row error codes, offending column names, and source context.
 #[derive(Clone, Debug)]
 pub struct StructuredDlqBatch {
@@ -31,6 +57,7 @@ pub struct StructuredDlqBatch {
     pub rows: RecordBatch,
     pub row_codes: Vec<DlqErrorCode>,
     pub row_columns: Vec<Option<String>>,
+    pub dlq_stage: Option<DlqOriginStage>,
 }
 
 /// Decoded single DLQ row returned by `deltaring dlq list / export / replay`.
@@ -45,6 +72,8 @@ pub struct DlqRecordRow {
     pub error_column: Option<String>,
     pub raw_payload: String,
     pub ts_unix_ms: i64,
+    #[serde(default)]
+    pub dlq_stage: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +124,7 @@ pub fn canonical_dlq_schema() -> SchemaRef {
         Field::new("error_column", DataType::Utf8View, true),
         Field::new("raw_payload", DataType::BinaryView, false),
         Field::new("ts_unix_ms", DataType::Int64, false),
+        Field::new("dlq_stage", DataType::Utf8View, true),
     ]))
 }
 
@@ -131,6 +161,7 @@ pub fn write_structured_dlq_parquet_staged(
     let mut cols: Vec<Option<String>> = Vec::with_capacity(total_rows);
     let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(total_rows);
     let mut ts_list = Vec::with_capacity(total_rows);
+    let mut stages: Vec<Option<&str>> = Vec::with_capacity(total_rows);
 
     let fallback_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -139,6 +170,7 @@ pub fn write_structured_dlq_parquet_staged(
     for sb in batches {
         let nr = sb.rows.num_rows();
         let ts = if sb.ts_unix_ms != 0 { sb.ts_unix_ms } else { fallback_ts };
+        let stage_str = sb.dlq_stage.map(DlqOriginStage::as_str);
         for r in 0..nr {
             pids.push(pipeline_id);
             tables.push(sb.table_name.clone());
@@ -151,6 +183,7 @@ pub fn write_structured_dlq_parquet_staged(
             let json_str = redact_secrets(&record_batch_row_to_json(&sb.rows, r), secrets);
             payloads.push(json_str.into_bytes());
             ts_list.push(ts);
+            stages.push(stage_str);
         }
     }
 
@@ -167,6 +200,7 @@ pub fn write_structured_dlq_parquet_staged(
             Arc::new(StringViewArray::from(cols)),
             Arc::new(BinaryViewArray::from_iter_values(payloads.iter().map(Vec::as_slice))),
             Arc::new(Int64Array::from(ts_list)),
+            Arc::new(StringViewArray::from(stages)),
         ],
     )?;
 
@@ -314,6 +348,11 @@ pub fn read_dlq_records(
             let cols = b.column(6).as_any().downcast_ref::<StringViewArray>().ok_or_else(|| ConnectorError::Protocol("bad error_column col".into()))?;
             let raws = b.column(7).as_any().downcast_ref::<BinaryViewArray>().ok_or_else(|| ConnectorError::Protocol("bad raw_payload col".into()))?;
             let tss = b.column(8).as_any().downcast_ref::<Int64Array>().ok_or_else(|| ConnectorError::Protocol("bad ts_unix_ms col".into()))?;
+            let stages = b
+                .schema()
+                .index_of("dlq_stage")
+                .ok()
+                .and_then(|idx| b.column(idx).as_any().downcast_ref::<StringViewArray>());
 
             for r in 0..b.num_rows() {
                 let tname = tbls.value(r);
@@ -336,6 +375,7 @@ pub fn read_dlq_records(
                     error_column: (!cols.is_null(r)).then(|| cols.value(r).to_string()),
                     raw_payload: String::from_utf8_lossy(raws.value(r)).into_owned(),
                     ts_unix_ms: tss.value(r),
+                    dlq_stage: stages.and_then(|s| (!s.is_null(r)).then(|| s.value(r).to_string())),
                 });
                 if limit.is_some_and(|l| out.len() >= l) {
                     return Ok(out);

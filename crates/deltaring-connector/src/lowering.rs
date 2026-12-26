@@ -63,11 +63,12 @@ pub fn select_lowering_path(
     pk_columns: &[String],
     sink_caps: SinkCapabilities,
     all_unit_positive: bool,
+    has_negative_weight: bool,
     is_causally_ordered: bool,
 ) -> Result<LoweringPath, ConnectorError> {
     match write_mode {
         WriteMode::Append | WriteMode::OverwriteTable | WriteMode::OverwritePartition(_) => {
-            if all_unit_positive {
+            if !has_negative_weight {
                 return Ok(LoweringPath::ZeroComputeSplice);
             }
             if sink_caps.accepts_ordered_op_stream && is_causally_ordered {
@@ -80,7 +81,7 @@ pub fn select_lowering_path(
                 return Ok(LoweringPath::VNodeCompaction);
             }
             Err(ConnectorError::PreflightRejected(format!(
-                "write_mode {write_mode:?} received non-unit-positive Z-set rows, but sink cannot \
+                "write_mode {write_mode:?} received negative Z-set retractions, but sink cannot \
                  safely apply them (accepts_ordered_op_stream={}, is_causally_ordered={}, \
                  supports_exact_keyless_delete={})",
                 sink_caps.accepts_ordered_op_stream,
@@ -98,6 +99,34 @@ pub fn select_lowering_path(
             Ok(LoweringPath::VNodeCompaction)
         }
     }
+}
+
+fn expand_non_negative_batch(
+    batch: &RecordBatch,
+    weights: &[i32],
+    zero_dropped: &mut u64,
+) -> Result<Option<RecordBatch>, ConnectorError> {
+    let mut take_idx = Vec::with_capacity(batch.num_rows());
+    for (r, &w) in weights.iter().enumerate() {
+        if w == 0 {
+            *zero_dropped += 1;
+            continue;
+        }
+        let mag = usize::try_from(w)
+            .map_err(|_| ConnectorError::Protocol(format!("unexpected negative weight {w} in ZeroComputeSplice")))?;
+        if mag > 1_048_576 {
+            return Err(ConnectorError::Protocol(format!(
+                "single-row |z_weight| {mag} exceeds expansion bound"
+            )));
+        }
+        for _ in 0..mag {
+            take_idx.push(r as u32);
+        }
+    }
+    if take_idx.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(take_record_batch(batch, &UInt32Array::from(take_idx))?))
 }
 
 fn attach_op_column_expanded(
@@ -164,6 +193,7 @@ pub fn lower_epoch_batches_with_kinds(
     let mut clean_parts: Vec<CleanLoweringPart> = Vec::with_capacity(batches.len());
     let mut dlq_bypassed = 0u64;
     let mut all_unit_positive = true;
+    let mut has_negative_weight = false;
     let mut is_causally_ordered = true;
 
     for &(qb, kinds_opt) in batches {
@@ -185,9 +215,14 @@ pub fn lower_epoch_batches_with_kinds(
             }
             let mut batch_unit_pos = true;
             let ws = valid_weights.map(|sb| {
-                if sb.iter().any(|&w| w != 1) {
-                    all_unit_positive = false;
-                    batch_unit_pos = false;
+                for &w in sb.iter() {
+                    if w != 1 {
+                        all_unit_positive = false;
+                        batch_unit_pos = false;
+                    }
+                    if w < 0 {
+                        has_negative_weight = true;
+                    }
                 }
                 sb.to_vec()
             });
@@ -210,17 +245,29 @@ pub fn lower_epoch_batches_with_kinds(
         pk_columns,
         sink_caps,
         all_unit_positive,
+        has_negative_weight,
         is_causally_ordered,
     )?;
     out.path = Some(path);
 
     match path {
         LoweringPath::ZeroComputeSplice => {
-            for (b, _, _) in clean_parts {
-                let n = b.num_rows() as u64;
-                out.ledger.logical_in_rows += n;
-                out.ledger.physical_append_rows += n;
-                out.append_batches.push(b);
+            for (b, ws, _) in clean_parts {
+                let expanded_opt = match ws.as_deref() {
+                    None => Some(b),
+                    Some(weights) if weights.iter().all(|&w| w == 1) => Some(b),
+                    Some(weights) => expand_non_negative_batch(
+                        &b,
+                        weights,
+                        &mut out.ledger.zero_weight_dropped_rows,
+                    )?,
+                };
+                if let Some(out_b) = expanded_opt {
+                    let n = out_b.num_rows() as u64;
+                    out.ledger.logical_in_rows += n;
+                    out.ledger.physical_append_rows += n;
+                    out.append_batches.push(out_b);
+                }
             }
         }
         LoweringPath::OrderedOpStream => {

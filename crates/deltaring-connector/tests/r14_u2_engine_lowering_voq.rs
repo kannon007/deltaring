@@ -400,11 +400,11 @@ fn e_p0_2_unordered_zset_uses_vnode_compaction_and_matches_c1_and_non_upsert_neg
     }
     // Unordered `-1` in Append mode on OrderedOpStream sink ALSO fails closed; causally ordered passes!
     assert!(matches!(
-        select_lowering_path(&WriteMode::Append, &["id".into()], olap_caps, false, false),
+        select_lowering_path(&WriteMode::Append, &["id".into()], olap_caps, false, true, false),
         Err(ConnectorError::PreflightRejected(_))
     ));
     assert_eq!(
-        select_lowering_path(&WriteMode::Append, &["id".into()], olap_caps, false, true).unwrap(),
+        select_lowering_path(&WriteMode::Append, &["id".into()], olap_caps, false, true, true).unwrap(),
         LoweringPath::OrderedOpStream
     );
     let rk_del = [RowKind::Delete as u8];

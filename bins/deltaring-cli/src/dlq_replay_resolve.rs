@@ -11,6 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use deltaring_connector::runner::table_needs_transform;
 use deltaring_connector::{
     parse_canonical_table_key, ConnectorError, JobConnectorHost, JobSpec, ManagedBatchSource,
     NamespaceFilter, NewColumnPolicy, PersistedSyncCheckpoint, TableId, TableSpec,
@@ -325,34 +326,40 @@ pub(crate) fn validate_dlq_replay_job(spec: &JobSpec) -> Result<(), ConnectorErr
     Ok(())
 }
 
+/// Builds the stateless transform [`JobSpec`] for `PreTransform` DLQ replay of `src_tid`:
+/// keeps full `callout -> sql/wasm/topology_pb -> privacy` on the owning table, and keeps
+/// global `privacy` only (clearing owning-table SQL/Wasm/callout) on sibling tables.
+pub(crate) fn full_stateless_replay_spec(spec: &JobSpec, src_tid: &TableId) -> Option<JobSpec> {
+    let tr = spec.transform.as_ref()?;
+    let target_match = tr.table.as_deref().is_none_or(|name| {
+        src_tid.qualified_name() == name || format!("{}.{}", src_tid.namespace, src_tid.name) == name || src_tid.name == name
+    });
+    if !table_needs_transform(spec, target_match.then_some(src_tid), src_tid) { return None; }
+    if target_match { return Some(spec.clone()); }
+    let mut sibling_spec = spec.clone();
+    if let Some(ref mut s_tr) = sibling_spec.transform {
+        (s_tr.table, s_tr.sql, s_tr.topology_pb, s_tr.wasm, s_tr.callout, s_tr.watermark, s_tr.join_route) =
+            (None, None, None, None, None, None, None);
+    }
+    Some(sibling_spec)
+}
+
 pub(crate) fn ensure_dlq_replay_table_not_stateful(
-    spec: &JobSpec,
-    host: &mut dyn JobConnectorHost,
-    src_tid: &TableId,
-    probe_tbl: &TableSpec,
-    table_ord: u32,
+    spec: &JobSpec, host: &mut dyn JobConnectorHost, src_tid: &TableId, probe_tbl: &TableSpec, table_ord: u32,
 ) -> Result<(), ConnectorError> {
-    let ring_manifest = spec
-        .state
-        .checkpoint_dir
-        .join("ring")
-        .join(format!("t{table_ord}"))
-        .join("manifest.json");
+    let ring_manifest = spec.state.checkpoint_dir.join("ring").join(format!("t{table_ord}")).join("manifest.json");
     if ring_manifest.exists() {
         return Err(ConnectorError::PreflightRejected(format!(
             "DLQ replay on '{}' rejected: persistent ring checkpoint '{}' exists; advancing table_epochs would brick startup reconciliation",
-            src_tid.qualified_name(),
-            ring_manifest.display()
+            src_tid.qualified_name(), ring_manifest.display()
         )));
     }
     let tmp = ProbeTempDir::new();
     let mut probe_spec = spec.clone();
-    probe_spec.state.checkpoint_dir = tmp.0.clone();
-    probe_spec.state.checkpoint_mirror = None;
+    (probe_spec.state.checkpoint_dir, probe_spec.state.checkpoint_mirror) = (tmp.0.clone(), None);
     let stage_opt = host.build_table_transform(&probe_spec, probe_tbl, table_ord).map_err(|e| {
         ConnectorError::PreflightRejected(format!(
-            "DLQ replay on '{}' rejected: could not verify transform statelessness ({e})",
-            src_tid.qualified_name()
+            "DLQ replay on '{}' rejected: could not verify transform statelessness ({e})", src_tid.qualified_name()
         ))
     })?;
     if stage_opt.as_deref().is_some_and(|t| t.is_stateful() || t.has_persistent_checkpoint()) {

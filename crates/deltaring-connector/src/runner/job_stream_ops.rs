@@ -23,6 +23,7 @@ use crate::runner::job_stream_init::{
 };
 use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
 use crate::runner::resource_guard::ResourceGuard;
+use crate::runner::retry::is_transient_error;
 use crate::runner::ring_stage::BatchTransformStage;
 use crate::runner::voq_driver::MultiTableVoqDriver;
 use crate::source_api::{CursorFence, MultiplexedCdcStream};
@@ -271,14 +272,12 @@ pub(crate) fn poll_background_backfill(
                 if let Some(lf) = bg_backfill.low_fence_of(&table).cloned() {
                     let is_rec = bg_backfill.is_recovery_of(&table);
                     if let Err(e) = driver.commit_backfill_chunk_for_recovery(&table, split_desc, next_cursor, batches, &lf, is_rec) {
+                        if is_transient_error(&e) && driver.has_pending_w2_for_source(&table) { return Err(e); }
                         driver.fail_table_backfill(&table, format!("background backfill commit failed: {e}"))?;
                         bg_backfill.complete_task(&table);
                         sync_status_from_driver(status, driver);
                         webhook.observe_status(status, &[table.qualified_name()]);
-                    } else {
-                        epochs += 1;
-                        splits += 1;
-                    }
+                    } else { (epochs, splits) = (epochs + 1, splits + 1); }
                 }
             }
             BackfillMsg::Finished { table, .. } => {

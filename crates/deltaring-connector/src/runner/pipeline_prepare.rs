@@ -22,8 +22,9 @@ use crate::model::{
     InFlightEpochFence, ReadMode, TableId, TableSpec, WriteMode,
 };
 use crate::runner::checkpoint_store::SyncIronLedger;
+use crate::runner::coercion::has_overflow_or_doc_column;
 use crate::runner::crash_recovery::{abort_and_chain, chain_err};
-use crate::runner::dlq_store::StructuredDlqBatch;
+use crate::runner::dlq_store::{DlqOriginStage, StructuredDlqBatch};
 use crate::runner::epoch_writer::{
     dispatch_lowered_to_sink, prepare_epoch_bundle, PreparedEpochPlan,
 };
@@ -126,6 +127,7 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     let mut staged_ring = None;
     let transformed_storage: Vec<ChangelogBatch>;
 
+    let has_transform_stage = stage.is_some();
     // Stage 3: Ring compute & staged snapshot.
     let eff_batches: &[ChangelogBatch] = if let Some(s) = stage.as_deref_mut() {
         let t0 = Instant::now();
@@ -158,6 +160,7 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
                     rows: db.clone(),
                     row_codes,
                     row_columns,
+                    dlq_stage: Some(DlqOriginStage::PreTransform),
                 });
             }
         }
@@ -189,33 +192,33 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
     // Stage 4: Lowering, coercion & payload hash.
     let t_low = Instant::now();
     let has_omitted_partial = eff_batches.iter().any(|b| {
-        b.batch.num_rows() > 0
-            && b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit))
+        b.batch.num_rows() > 0 && b.changed_cols_mask.as_deref().is_some_and(|m| m.iter().any(|&bit| !bit))
     });
+    let has_partial_mask = eff_batches.iter().any(|b| b.batch.num_rows() > 0 && b.changed_cols_mask.is_some());
+    let has_overflow_col = has_overflow_or_doc_column(sink_spec.schema.as_ref(), sink_caps.case_sensitive_identifiers);
     if has_omitted_partial && !can_partial {
         abort_on_err!(Err(ConnectorError::PreflightRejected(format!(
-            "table '{}': partial-column CDC update omits unchanged columns (changed_cols_mask \
-             has false bits) while sink/mode cannot execute partial-column updates; enable full \
-             row image (e.g. REPLICA IDENTITY FULL / updateLookup) or partial-update Upsert",
+            "table '{}': partial-column CDC update omits unchanged columns (changed_cols_mask has false bits) \
+             while sink/mode cannot execute partial-column updates; enable full row image or partial-update Upsert",
             sink.table_id()
         ))));
     }
-    let any_partial = can_partial && eff_batches.iter().any(|b| b.changed_cols_mask.is_some());
+    if has_overflow_col && has_partial_mask && !can_partial {
+        abort_on_err!(Err(ConnectorError::PreflightRejected(format!(
+            "table '{}': partial-column update containing overflow/'_doc' column requires supports_partial_column_update with WriteMode::Upsert",
+            sink.table_id()
+        ))));
+    }
+    let any_partial = can_partial && has_partial_mask;
     let bundle = abort_on_err!(prepare_epoch_bundle(
-        eff_batches,
-        sink_spec,
-        sink.table_id(),
-        inputs.src_cursor_str,
-        &inputs.effective_mode,
-        sink_caps,
-        any_partial,
+        eff_batches, sink_spec, sink.table_id(), inputs.src_cursor_str,
+        &inputs.effective_mode, sink_caps, any_partial, has_transform_stage,
     ));
     timing.lowering_us = t_low.elapsed().as_micros() as u64;
 
     dlq_batches.extend(bundle.raw_dlq);
     structured_dlq.extend(bundle.structured_dlq);
-    let (plan, payload_hash, sink_ledger) =
-        (bundle.plan, bundle.payload_hash, bundle.sink_ledger);
+    let (plan, payload_hash, sink_ledger) = (bundle.plan, bundle.payload_hash, bundle.sink_ledger);
 
     let epoch_ledger = match ring_ledger_opt {
         Some(ref rl) => abort_on_err!(combine_ring_and_sink_ledgers(rl, &sink_ledger)),
@@ -224,19 +227,9 @@ pub(crate) fn prepare_table_epoch<K: TransactionalTableSink + ?Sized>(
 
     // Stage 5: C1 fingerprint staging & numeric column checksums.
     let mut replace_checksums = inputs.effective_mode == WriteMode::OverwriteTable;
-    let has_overflow_col = sink_spec.schema.fields().iter().any(|f| {
-        let n = f.name();
-        if sink_caps.case_sensitive_identifiers { n == crate::schema_planner::OVERFLOW_JSON_COLUMN || n == "_doc" }
-        else { n.eq_ignore_ascii_case(crate::schema_planner::OVERFLOW_JSON_COLUMN) || n.eq_ignore_ascii_case("_doc") }
-    });
     let mut invalidate_fingerprint = has_omitted_partial
-        || match &plan {
-            PreparedEpochPlan::Partial(f) => {
-                f.upserts.iter().any(|(_, m)| m.iter().any(|&b| !b))
-                    || (has_overflow_col && eff_batches.iter().any(|b| b.changed_cols_mask.is_some()))
-            }
-            PreparedEpochPlan::Lowered(_) => false,
-        };
+        || (has_overflow_col && has_partial_mask)
+        || matches!(&plan, PreparedEpochPlan::Partial(f) if f.upserts.iter().any(|(_, m)| m.iter().any(|&b| !b)));
     let mut preview_checksums = if invalidate_fingerprint || replace_checksums {
         BTreeMap::new()
     } else {

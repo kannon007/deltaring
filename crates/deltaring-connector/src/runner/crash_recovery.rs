@@ -4,7 +4,9 @@ use arrow_array::RecordBatch;
 use deltaring_core::DeltaBatch;
 
 use crate::dblog::{DbLogConfig, DbLogWatermarkMachine, WalMutation, WatermarkBound};
-use crate::model::{deterministic_txn_label, CommitGuarantee, ConnectorError};
+use crate::model::{
+    deterministic_txn_label, deterministic_txn_label_attempt, CommitGuarantee, ConnectorError,
+};
 use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
 use crate::sink_api::{PreparedToken, TransactionalTableSink};
 
@@ -139,6 +141,32 @@ where
     Ok(recovered)
 }
 
+/// Aborts Window-1 orphan prepared labels for `sink`: the base attempt-0 label for
+/// `next_table_epoch`, plus every retry attempt `0..=fence.attempt` (`_r1..=_rN`) for any
+/// persisted `inflight_epoch_fences` entry targeting `sink`.
+pub(crate) fn abort_window1_orphan_labels<K: TransactionalTableSink + ?Sized>(
+    sink: &mut K,
+    ckpt: &PersistedSyncCheckpoint,
+    pipeline_id: u32,
+    table_ord: u32,
+) -> Result<usize, ConnectorError> {
+    let tbl_key = sink.table_id().canonical_key();
+    let orphan_epoch = ckpt.next_table_epoch(&tbl_key);
+    let mut labels = vec![deterministic_txn_label(pipeline_id, table_ord, orphan_epoch)];
+    if let Some(fence) = ckpt.inflight_fence_for(sink.table_id()) {
+        for attempt in 0..=fence.attempt {
+            let lbl = deterministic_txn_label_attempt(pipeline_id, table_ord, fence.epoch_id, attempt);
+            if !labels.contains(&lbl) {
+                labels.push(lbl);
+            }
+        }
+    }
+    for lbl in &labels {
+        sink.abort_by_label(lbl, None)?;
+    }
+    Ok(labels.len())
+}
+
 /// Executes startup crash-window recovery (`CONNECTOR_ARCHITECTURE.md` §8.4).
 pub fn recover_table_crash_window<K, C>(
     sink: &mut K,
@@ -170,8 +198,7 @@ where
         ckpt.allocate_table_ordinal(&tbl_key)
     };
     let recovered = drain_pending_2pc_for_table(sink, &mut ckpt, ckpt_store)?;
-    let orphan_epoch = ckpt.next_table_epoch(&tbl_key);
-    sink.abort_by_label(&deterministic_txn_label(pipeline_id, eff_ord, orphan_epoch), None)?;
+    let _ = abort_window1_orphan_labels(sink, &ckpt, pipeline_id, eff_ord)?;
     let is_2pc = TransactionalTableSink::capabilities(sink).commit_guarantee == CommitGuarantee::TwoPhase;
     let aborted = usize::from(is_2pc && had_prior && recovered == 0);
     Ok((ckpt, recovered, aborted))

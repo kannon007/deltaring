@@ -15,7 +15,7 @@ use crate::model::{
 };
 use crate::runner::checkpoint_store::SyncIronLedger;
 use crate::runner::coercion::align_batch_to_sink_spec_with_meta;
-use crate::runner::dlq_store::StructuredDlqBatch;
+use crate::runner::dlq_store::{DlqOriginStage, StructuredDlqBatch};
 use crate::runner::partial_fold::{fold_partial_mask_epoch, FoldedPartialEpoch};
 use crate::runner::pipeline_runner::SyncRunnerConfig;
 use crate::schema_planner::{
@@ -308,16 +308,14 @@ pub(crate) struct PreparedEpochBundle {
 
 /// Pure pre-`begin_epoch` preparation: aligns batches, tracks per-row DLQ codes/columns, lowers/folds,
 /// stream-hashes, and builds balanced sink ledger without touching the sink.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_epoch_bundle(
-    eff_batches: &[ChangelogBatch],
-    sink_spec: &TableSpec,
-    table_id: &TableId,
-    source_cursor: Option<String>,
-    effective_mode: &WriteMode,
-    sink_caps: SinkCapabilities,
-    any_partial: bool,
+    eff_batches: &[ChangelogBatch], sink_spec: &TableSpec, table_id: &TableId,
+    source_cursor: Option<String>, effective_mode: &WriteMode, sink_caps: SinkCapabilities,
+    any_partial: bool, has_transform_stage: bool,
 ) -> Result<PreparedEpochBundle, ConnectorError> {
     let cs = sink_caps.case_sensitive_identifiers;
+    let dlq_stage = Some(if has_transform_stage { DlqOriginStage::PostTransform } else { DlqOriginStage::PreTransform });
     let mut raw_dlq = Vec::new();
     let mut structured_dlq = Vec::new();
     let mut aligned_batches = Vec::with_capacity(eff_batches.len());
@@ -337,6 +335,7 @@ pub(crate) fn prepare_epoch_bundle(
                     rows: drb,
                     row_codes,
                     row_columns,
+                    dlq_stage,
                 });
             }
             aligned_batches.push(aqb.clone());
@@ -373,6 +372,7 @@ pub(crate) fn prepare_epoch_bundle(
                 rows: drb,
                 row_codes,
                 row_columns,
+                dlq_stage,
             });
         }
         aligned_batches = std::mem::take(&mut folded.aligned_batches);

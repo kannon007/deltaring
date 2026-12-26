@@ -35,6 +35,7 @@ pub enum MongoChangeOp {
 
 pub trait MongoCollectionBackend: Send {
     fn schema_mode(&self) -> MongoSchemaMode;
+    fn full_document_update_lookup(&self) -> bool { true }
     fn list_collections(&mut self) -> Result<Vec<TableId>, ConnectorError>;
     fn sample_docs(&mut self, coll: &TableId, limit: usize) -> Result<Vec<String>, ConnectorError>;
     fn next_id_bound(&mut self, coll: &TableId, after_id: Option<&str>, target_rows: usize) -> Result<(Option<String>, bool), ConnectorError>;
@@ -192,6 +193,7 @@ impl InMemoryMongoBackend {
 
 impl MongoCollectionBackend for InMemoryMongoBackend {
     fn schema_mode(&self) -> MongoSchemaMode { self.mode }
+    fn full_document_update_lookup(&self) -> bool { self.update_lookup }
     fn list_collections(&mut self) -> Result<Vec<TableId>, ConnectorError> {
         Ok(self.collections.keys().cloned().collect())
     }

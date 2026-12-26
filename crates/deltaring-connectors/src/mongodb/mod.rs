@@ -60,8 +60,9 @@ pub fn mongo_sink_capabilities() -> SinkCapabilities {
 }
 
 /// Validates MongoDB Change Stream `updateLookup` and `schema_mode` against downstream `sink_caps`
-/// (`CONNECTOR_ARCHITECTURE.md` §8.3: blocks `updateLookup == false` on `RawDocument` or on
-/// relational/lakehouse sinks that overwrite `_overflow_json` as a whole scalar column).
+/// (`CONNECTOR_ARCHITECTURE.md` §8.3: blocks `updateLookup == false` on relational/lakehouse sinks
+/// that cannot merge document fields, while permitting MongoDB->MongoDB partial updates for both
+/// `ControlledFlatten` and `RawDocument` modes).
 pub fn validate_mongo_cdc_preflight_for_target(
     full_document_update_lookup: bool,
     schema_mode: MongoSchemaMode,
@@ -71,17 +72,13 @@ pub fn validate_mongo_cdc_preflight_for_target(
     sink_supports_document_field_merge: bool,
 ) -> Result<(), ConnectorError> {
     let has_cdc = matches!(read_mode, ReadMode::CdcOnly | ReadMode::SnapshotThenCdc);
-    if has_cdc && !full_document_update_lookup {
-        if schema_mode == MongoSchemaMode::RawDocument {
-            return Err(ConnectorError::PreflightRejected(
-                "MongoDB RawDocument CDC requires fullDocument=updateLookup so partial updates do not overwrite `_doc`".into(),
-            ));
-        }
-        if !sink_supports_document_field_merge {
-            return Err(ConnectorError::PreflightRejected(
-                "MongoDB ControlledFlatten CDC without fullDocument=updateLookup requires a document-merging sink; enable updateLookup for SQL/OLAP/Lakehouse targets".into(),
-            ));
-        }
+    if has_cdc && !full_document_update_lookup && !sink_supports_document_field_merge {
+        let msg = if schema_mode == MongoSchemaMode::RawDocument {
+            "MongoDB RawDocument CDC without fullDocument=updateLookup requires a document-merging sink; enable updateLookup for SQL/OLAP/Lakehouse targets"
+        } else {
+            "MongoDB ControlledFlatten CDC without fullDocument=updateLookup requires a document-merging sink; enable updateLookup for SQL/OLAP/Lakehouse targets"
+        };
+        return Err(ConnectorError::PreflightRejected(msg.into()));
     }
     let spec = TableSpec::new(
         TableId::new("mongodb", "_collection"),

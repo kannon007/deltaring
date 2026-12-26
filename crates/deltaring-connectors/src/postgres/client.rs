@@ -250,10 +250,10 @@ impl PgReplicationClient {
         if self.closed { return Err(PgWalError::Protocol("PgReplicationClient is closed or poisoned".into())); }
         if timeout.is_zero() { return Err(PgWalError::Protocol("read_copy_data timeout must be non-zero".into())); }
         if !self.in_copy_both { return Err(PgWalError::Protocol("read_copy_data called before start_logical_replication".into())); }
-        if self.stream.buffer_len() == 0 {
-            self.stream.ensure_read_timeout(timeout).map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
-        }
         loop {
+            if self.stream.buffer_len() == 0 {
+                self.stream.ensure_read_timeout(timeout).map_err(|e| self.poison_err(format!("set_read_timeout failed: {e}")))?;
+            }
             match self.read_backend_frame_maybe_timeout_into(out)? {
                 None => return Ok(false),
                 Some(b'd') => return Ok(true),

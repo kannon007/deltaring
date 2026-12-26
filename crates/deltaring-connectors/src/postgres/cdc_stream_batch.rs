@@ -17,6 +17,7 @@ use crate::pg_wal::cdc_stream_meta::permute_tuple_to_parent;
 use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::pgoutput::{OldTupleRef, PgRelation, TupleField};
 use crate::pg_wal::toast_cache::{CachedColRef, CachedRow, StagedToastOp};
+use crate::pg_wal::toast_partial::resolve_toast_for_batch;
 use crate::pg_wal::wal_columnar::{encode_pk_from_cells_into, ColumnarWalCols, WalCell};
 use crate::pg_wal::wire::pg_ts_us_to_unix_us;
 
@@ -31,19 +32,22 @@ pub(super) struct PendingWalBatch {
     table_key: (String, String), table_id: TableId, table_ord: u32,
     xid: Option<u64>, subxid: Option<u64>, last_ts_us: i64, last_cur: OpaqueCursor,
     cols: ColumnarWalCols, weights: Vec<i32>, kinds: Vec<u8>,
+    changed_cols_mask: Option<Vec<bool>>,
 }
 
 impl PendingWalBatch {
-    fn new(key: &(String, String), entry: &PgTrackedTable, xid: Option<u64>, subxid: Option<u64>, last_ts_us: i64, cur: OpaqueCursor) -> Result<Self, ConnectorError> {
+    fn new(key: &(String, String), entry: &PgTrackedTable, xid: Option<u64>, subxid: Option<u64>, last_ts_us: i64, cur: OpaqueCursor, changed_cols_mask: Option<Vec<bool>>) -> Result<Self, ConnectorError> {
         let cols = ColumnarWalCols::from_dlq_schema(Arc::clone(&entry.dlq_schema), 64).map_err(pg_err)?;
-        Ok(Self { table_key: key.clone(), table_id: entry.spec.id.clone(), table_ord: entry.table_ord, xid, subxid, last_ts_us, last_cur: cur, cols, weights: Vec::with_capacity(64), kinds: Vec::with_capacity(64) })
+        Ok(Self { table_key: key.clone(), table_id: entry.spec.id.clone(), table_ord: entry.table_ord, xid, subxid, last_ts_us, last_cur: cur, cols, weights: Vec::with_capacity(64), kinds: Vec::with_capacity(64), changed_cols_mask })
     }
-    fn matches(&self, key: &(String, String), dlq_schema: &SchemaRef, xid: Option<u64>, subxid: Option<u64>) -> bool { self.table_key == *key && self.xid == xid && self.subxid == subxid && self.cols.same_dlq_schema(dlq_schema) }
+    fn matches(&self, key: &(String, String), dlq_schema: &SchemaRef, xid: Option<u64>, subxid: Option<u64>, changed_cols_mask: Option<&[bool]>) -> bool { self.table_key == *key && self.xid == xid && self.subxid == subxid && self.changed_cols_mask.as_deref() == changed_cols_mask && self.cols.same_dlq_schema(dlq_schema) }
     fn into_event(self, pipeline_id: u32) -> Result<CdcEvent, ConnectorError> {
         let mut db = self.cols.finish(pipeline_id, self.table_ord, pg_ts_us_to_unix_us(self.last_ts_us)).map_err(pg_err)?;
         db.z_weights = Some(ScalarBuffer::from(self.weights));
         db.envelope.flags |= deltaring_core::frame_flags::HAS_Z_WEIGHTS;
-        Ok(CdcEvent::Data { xid: self.xid, table: self.table_id, cursor: self.last_cur, batch: ChangelogBatch::from_deltaring(db).with_row_kinds(ScalarBuffer::from(self.kinds)) })
+        let mut cb = ChangelogBatch::from_deltaring(db).with_row_kinds(ScalarBuffer::from(self.kinds));
+        if let Some(m) = self.changed_cols_mask { cb = cb.with_changed_cols(m); }
+        Ok(CdcEvent::Data { xid: self.xid, table: self.table_id, cursor: self.last_cur, batch: cb })
     }
 }
 
@@ -119,43 +123,17 @@ fn tuple_needs_toast_track(entry: &PgTrackedTable, fields: &[TupleField<'_>]) ->
         || tuple_may_trigger_toast_with_schema(fields, Some(entry.spec.schema.as_ref()))
 }
 
-fn resolve_toast_fallback<'a>(
-    entry: &'a PgTrackedTable, pk_scratch: &mut Vec<u8>, xid: Option<u64>,
-    fields: &[TupleField<'_>], fallback_old: Option<&CachedRow>,
-) -> Option<Option<Cow<'a, CachedRow>>> {
-    let ncols = entry.spec.schema.fields().len();
-    if fields.len() != ncols { return None; }
-    let fb_old = fallback_old.filter(|fb| fb.len() == ncols);
-    let needs_cache = fields.iter().enumerate().any(|(i, f)| {
-        matches!(f, TupleField::UnchangedToast)
-            && fb_old.and_then(|fb| fb.get(i)).is_none_or(|c| matches!(c, CachedColRef::Unknown))
-    });
-    if !needs_cache { return Some(None); }
-    if !encode_pk_from_cells_into(entry, |i| WalCell::from_tuple(&fields[i], fb_old.and_then(|fb| fb.get(i))), pk_scratch) {
-        return None;
-    }
-    let cached = entry.resolve_cached_ref(xid, pk_scratch).filter(|c| c.len() == ncols)?;
-    let eff: Cow<'a, CachedRow> = match fb_old {
-        Some(ov) => Cow::Owned(CachedRow::merge_toast_fallback(cached, ov, fields, entry.active_rel.as_ref())),
-        None => Cow::Borrowed(cached),
-    };
-    if fields.iter().enumerate().any(|(i, f)| matches!(f, TupleField::UnchangedToast) && matches!(eff.get(i), None | Some(CachedColRef::Unknown))) {
-        return None;
-    }
-    Some(Some(eff))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn prepare_pending<'a>(
     pending: &'a mut Option<PendingWalBatch>, pipeline_id: u32, queued: &mut VecDeque<CdcEvent>,
     key: &(String, String), entry: &PgTrackedTable, xid: Option<u64>, subxid: Option<u64>,
-    last_ts_us: i64, cur: OpaqueCursor, incoming: usize,
+    last_ts_us: i64, cur: OpaqueCursor, incoming: usize, changed_cols_mask: Option<&[bool]>,
 ) -> Result<&'a mut PendingWalBatch, ConnectorError> {
-    if pending.as_ref().is_some_and(|b| !b.matches(key, &entry.dlq_schema, xid, subxid) || b.cols.len() + incoming > WAL_MICRO_BATCH_MAX_ROWS) {
+    if pending.as_ref().is_some_and(|b| !b.matches(key, &entry.dlq_schema, xid, subxid, changed_cols_mask) || b.cols.len() + incoming > WAL_MICRO_BATCH_MAX_ROWS) {
         flush_pending_wal(pending, pipeline_id, queued)?;
     }
     if pending.is_none() {
-        *pending = Some(PendingWalBatch::new(key, entry, xid, subxid, last_ts_us, cur.clone())?);
+        *pending = Some(PendingWalBatch::new(key, entry, xid, subxid, last_ts_us, cur.clone(), changed_cols_mask.map(|m| m.to_vec()))?);
     }
     let buf = pending.as_mut().expect("initialized");
     buf.last_ts_us = last_ts_us;
@@ -206,7 +184,7 @@ pub(super) fn dispatch_insert(
         let perm = align_fast(rel_meta, rel_id, parent_rel, tuple);
         let eff = perm.as_deref().unwrap_or(tuple);
         if eff.len() == entry.spec.schema.fields().len() && !eff.iter().any(|f| matches!(f, TupleField::UnchangedToast)) {
-            let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1)?;
+            let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1, None)?;
             let dirty = buf.cols.push_tuple(eff, None).map_err(pg_err)?;
             buf.weights.push(1);
             buf.kinds.push(RowKind::Insert as u8);
@@ -236,14 +214,15 @@ pub(super) fn dispatch_update(
             Some(OldTupleRef::Full(old_fs)) => {
                 let perm_old = align_fast(rel_meta, rel_id, parent_rel, old_fs);
                 let eff_old = perm_old.as_deref().unwrap_or(old_fs);
-                let Some(old_fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff_old, None) else { entry.pk_scratch = scratch; return Ok(false); };
+                let Some(old_res) = resolve_toast_for_batch(entry, &mut scratch, xid, eff_old, None, false).map_err(pg_err)? else { entry.pk_scratch = scratch; return Ok(false); };
+                let old_fb = old_res.fallback;
                 let Some((ref pk_idxs, _)) = entry.pk_row_conv else { entry.pk_scratch = scratch; return Ok(false); };
                 let old_has_toast = eff_old.iter().any(|f| matches!(f, TupleField::UnchangedToast));
                 let new_has_toast = eff_new.iter().any(|f| matches!(f, TupleField::UnchangedToast));
                 let old_mat = (new_has_toast || old_has_toast).then(|| CachedRow::from_tuple_varlena(eff_old, Some(parent_rel), old_fb.as_deref()));
                 let new_fb_opt = if new_has_toast {
-                    let Some(fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff_new, old_mat.as_ref()) else { entry.pk_scratch = scratch; return Ok(false); };
-                    fb.or_else(|| old_mat.as_ref().map(Cow::Borrowed))
+                    let Some(new_res) = resolve_toast_for_batch(entry, &mut scratch, xid, eff_new, old_mat.as_ref(), false).map_err(pg_err)? else { entry.pk_scratch = scratch; return Ok(false); };
+                    new_res.fallback.or_else(|| old_mat.as_ref().map(Cow::Borrowed))
                 } else { None };
                 let cell_eq = |i: usize| -> Option<bool> {
                     let a = WalCell::from_tuple(&eff_old[i], old_fb.as_deref().and_then(|r| r.get(i)))?;
@@ -259,7 +238,7 @@ pub(super) fn dispatch_update(
                     let Some(eq) = cell_eq(i) else { entry.pk_scratch = scratch; return Ok(false); };
                     if !eq { pk_changed = true; }
                 }
-                let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 2)?;
+                let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 2, None)?;
                 let old_dirty = buf.cols.push_tuple(eff_old, old_fb.as_deref()).map_err(pg_err)?;
                 let new_dirty = buf.cols.push_tuple(eff_new, new_fb_opt.as_deref()).map_err(pg_err)?;
                 let pair_dirty = old_dirty || new_dirty;
@@ -278,14 +257,24 @@ pub(super) fn dispatch_update(
                 Ok(true)
             }
             None => {
-                let Some(new_fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff_new, None) else { entry.pk_scratch = scratch; return Ok(false); };
-                let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 1)?;
-                let new_dirty = buf.cols.push_tuple(eff_new, new_fb.as_deref()).map_err(pg_err)?;
+                let resolved = match resolve_toast_for_batch(entry, &mut scratch, xid, eff_new, None, true) {
+                    Ok(Some(r)) => r,
+                    Ok(None) => { entry.pk_scratch = scratch; return Ok(false); }
+                    Err(e) => { entry.pk_scratch = scratch; return Err(pg_err(e)); }
+                };
+                let partial_mask = resolved.partial_mask;
+                let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur.clone(), 1, partial_mask.as_deref())?;
+                let new_dirty = if partial_mask.is_some() {
+                    let pk_idxs = entry.pk_row_conv.as_ref().map_or(&[][..], |(idxs, _)| idxs.as_slice());
+                    buf.cols.push_tuple_partial(eff_new, resolved.fallback.as_deref(), pk_idxs).map_err(pg_err)?
+                } else {
+                    buf.cols.push_tuple(eff_new, resolved.fallback.as_deref()).map_err(pg_err)?
+                };
                 buf.weights.push(1); buf.kinds.push(RowKind::UpdateAfter as u8);
                 if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
-                let fb_owned = new_fb.map(Cow::into_owned);
+                let fb_owned = resolved.fallback.map(Cow::into_owned);
                 entry.pk_scratch = scratch;
-                if new_dirty { maybe_stage_tuple_evict(entry, xid, subxid, eff_new, fb_owned.as_ref()); }
+                if new_dirty || partial_mask.is_some() { maybe_stage_tuple_evict(entry, xid, subxid, eff_new, fb_owned.as_ref()); }
                 else { maybe_stage_tuple_upsert(entry, xid, subxid, eff_new, fb_owned.as_ref()); }
                 Ok(true)
             }
@@ -308,12 +297,12 @@ pub(super) fn dispatch_delete(
         let perm = align_fast(rel_meta, rel_id, parent_rel, old_fs);
         let eff = perm.as_deref().unwrap_or(old_fs);
         let mut scratch = std::mem::take(&mut entry.pk_scratch);
-        if let Some(fb) = resolve_toast_fallback(entry, &mut scratch, xid, eff, None) {
-            let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1)?;
-            let _ = buf.cols.push_tuple(eff, fb.as_deref()).map_err(pg_err)?;
+        if let Some(res) = resolve_toast_for_batch(entry, &mut scratch, xid, eff, None, false).map_err(pg_err)? {
+            let buf = prepare_pending(pending, pipeline_id, queued, key, entry, xid, subxid, last_ts, cur, 1, None)?;
+            let _ = buf.cols.push_tuple(eff, res.fallback.as_deref()).map_err(pg_err)?;
             buf.weights.push(-1); buf.kinds.push(RowKind::Delete as u8);
             if buf.cols.len() >= WAL_MICRO_BATCH_MAX_ROWS { flush_pending_wal(pending, pipeline_id, queued)?; }
-            let fb_owned = fb.map(Cow::into_owned);
+            let fb_owned = res.fallback.map(Cow::into_owned);
             entry.pk_scratch = scratch;
             maybe_stage_tuple_evict(entry, xid, subxid, eff, fb_owned.as_ref());
             return Ok(());
@@ -352,7 +341,7 @@ impl CrossTxnMicroBatcher {
             let mut tb = tx.pop().expect("len 1");
             tb.xid = None;
             if let Some((ref mut cb, _, ref mut c, ref mut t, ref mut x)) = self.committed {
-                if !cb.cols.is_empty() && cb.table_key == tb.table_key && cb.cols.same_dlq_schema(tb.cols.dlq_schema()) && cb.cols.len() + tb.cols.len() <= self.max_rows {
+                if !cb.cols.is_empty() && cb.table_key == tb.table_key && cb.changed_cols_mask == tb.changed_cols_mask && cb.cols.same_dlq_schema(tb.cols.dlq_schema()) && cb.cols.len() + tb.cols.len() <= self.max_rows {
                     cb.cols.append(&mut tb.cols); cb.weights.append(&mut tb.weights); cb.kinds.append(&mut tb.kinds);
                     cb.last_ts_us = tb.last_ts_us; cb.last_cur = tb.last_cur; cb.xid = None;
                     *c = commit_cur; *t = commit_ts_ms; *x = xid;
@@ -427,7 +416,7 @@ mod tests {
         fn stage_row(&mut self, xid: u64, key: &(String, String), entry: &PgTrackedTable, ts_us: i64, cur: OpaqueCursor, row: TestCachedRow, weight: i32, kind: RowKind) {
             let batches = self.inflight.entry(xid).or_default();
             if batches.last().is_none_or(|b| b.table_key != *key || !b.cols.same_dlq_schema(&entry.dlq_schema)) {
-                batches.push(PendingWalBatch::new(key, entry, Some(xid), None, ts_us, cur.clone()).unwrap());
+                batches.push(PendingWalBatch::new(key, entry, Some(xid), None, ts_us, cur.clone(), None).unwrap());
             }
             let b = batches.last_mut().expect("non-empty");
             b.last_ts_us = ts_us; b.last_cur = cur;
@@ -852,11 +841,12 @@ mod tests {
             PgColumn { flags: 0, name: "extra".into(), type_oid: 25, atttypmod: -1 },
         ], &["id"]);
 
-        // PendingWalBatch::matches MUST reject schema changes for the same (table_key, xid, subxid)
-        let pb = PendingWalBatch::new(&key, &e_i32, Some(1), None, 100, OpaqueCursor::from_u64(1)).unwrap();
-        assert!(pb.matches(&key, &e_i32.dlq_schema, Some(1), None));
-        assert!(!pb.matches(&key, &e_i64_add.dlq_schema, Some(1), None));
-        assert!(!pb.matches(&key, &e_dec4.dlq_schema, Some(1), None));
+        // PendingWalBatch::matches MUST reject schema or changed_cols_mask changes for the same (table_key, xid, subxid)
+        let pb = PendingWalBatch::new(&key, &e_i32, Some(1), None, 100, OpaqueCursor::from_u64(1), None).unwrap();
+        assert!(pb.matches(&key, &e_i32.dlq_schema, Some(1), None, None));
+        assert!(!pb.matches(&key, &e_i32.dlq_schema, Some(1), None, Some(&[true, false])));
+        assert!(!pb.matches(&key, &e_i64_add.dlq_schema, Some(1), None, None));
+        assert!(!pb.matches(&key, &e_dec4.dlq_schema, Some(1), None, None));
 
         // CrossTxnMicroBatcher::on_commit MUST flush cb instead of coalescing across type widen, col add, or Decimal scale change!
         let mut batcher = CrossTxnMicroBatcher::new(1, 64, 5);

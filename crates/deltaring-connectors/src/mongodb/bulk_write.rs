@@ -257,6 +257,12 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
             continue;
         }
         if is_raw {
+            let doc_omitted = changed_cols_mask.is_some_and(|m| !m[1]);
+            if batch.column(1).is_null(r) {
+                return Err(ConnectorError::Protocol(
+                    "RawDocument `_doc` column cannot be NULL; partial updates must carry a $deltaring_partial envelope".into(),
+                ));
+            }
             let doc_str = fmts[1]
                 .as_ref()
                 .ok_or_else(|| ConnectorError::Protocol("RawDocument `_doc` column must be string".into()))?
@@ -267,6 +273,36 @@ pub(crate) fn batch_to_mongo_bulk_ops_filtered(
                 Ok(Value::Object(m)) => m,
                 _ => return Err(ConnectorError::Protocol("RawDocument `_doc` must be a JSON object".into())),
             };
+            if map.get(OVERFLOW_PARTIAL_SENTINEL).and_then(Value::as_bool) == Some(true) {
+                let mut set_fields = match map.remove("$set") {
+                    Some(Value::Object(mut m)) => { m.remove("_id"); m }
+                    None => Map::new(),
+                    Some(_) => return Err(ConnectorError::Protocol("RawDocument $deltaring_partial `$set` must be a JSON object".into())),
+                };
+                let mut unset_fields = Vec::new();
+                match map.remove("$unset") {
+                    Some(Value::Array(arr)) => {
+                        for item in arr {
+                            let Some(uk) = item.as_str() else {
+                                return Err(ConnectorError::Protocol("RawDocument $deltaring_partial `$unset` entries must be strings".into()));
+                            };
+                            if uk != "_id" { unset_fields.push(uk.to_string()); }
+                        }
+                    }
+                    None => {}
+                    Some(_) => return Err(ConnectorError::Protocol("RawDocument $deltaring_partial `$unset` must be a JSON array".into())),
+                }
+                for uk in &unset_fields { set_fields.remove(uk); }
+                if !set_fields.is_empty() || !unset_fields.is_empty() {
+                    ops.push(MongoBulkOp::UpdateSet { id: canonical_id, set_fields, unset_fields });
+                }
+                continue;
+            }
+            if doc_omitted {
+                return Err(ConnectorError::Protocol(
+                    "RawDocument partial update has changed_cols_mask[1]=false without valid $deltaring_partial envelope".into(),
+                ));
+            }
             map.insert("_id".into(), id_val);
             ops.push(MongoBulkOp::ReplaceOne { id: canonical_id, doc: map });
             continue;

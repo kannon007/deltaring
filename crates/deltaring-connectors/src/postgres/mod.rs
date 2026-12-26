@@ -36,6 +36,7 @@ pub mod sink_ddl;
 mod sink_exec;
 pub mod sink_sql;
 mod toast_cache;
+mod toast_partial;
 mod toast_row;
 pub mod tuple_codec;
 mod tuple_text_builder;

@@ -301,6 +301,38 @@ impl ColumnarWalCols {
         Ok(dirty)
     }
 
+    /// Appends a tuple for partial-column `UPDATE`, resolving `'u'` from `fallback` when present
+    /// and emitting `NULL` for unresolved non-PK columns (failing closed on PK/keyless columns).
+    pub(crate) fn push_tuple_partial(
+        &mut self,
+        fields: &[TupleField<'_>],
+        fallback: Option<&CachedRow>,
+        pk_col_indices: &[usize],
+    ) -> Result<bool, PgWalError> {
+        if fields.len() != self.cols.len() {
+            return Err(PgWalError::Protocol(format!("tuple column count {} != schema {}", fields.len(), self.cols.len())));
+        }
+        let fb = fallback.filter(|fb| fb.len() == fields.len());
+        let mut dirty = false;
+        for (i, (col, f)) in self.cols.iter_mut().zip(fields.iter()).enumerate() {
+            let cell = match WalCell::from_tuple(f, fb.and_then(|r| r.get(i))) {
+                Some(c) => c,
+                None => {
+                    if pk_col_indices.is_empty() || pk_col_indices.contains(&i) {
+                        return Err(PgWalError::UnresolvedToastColumn {
+                            relation: String::new(),
+                            column: self.dlq_schema.field(i).name().clone(),
+                        });
+                    }
+                    WalCell::Null
+                }
+            };
+            dirty |= col.push_cell(cell);
+        }
+        self.row_dirty.push(dirty);
+        Ok(dirty)
+    }
+
     #[inline]
     pub(crate) fn mark_last_pair_dirty(&mut self) {
         let len = self.row_dirty.len();

@@ -182,7 +182,13 @@ pub fn serve_mongo_sidecar_loop<B: MongoCollectionBackend, R: Read, W: Write>(
                         }
                         MongoChangeOp::Update { id, full_doc_json, updated_fields_json, removed_fields } => {
                             let (qb, mask) = decode_mongo_update_change(
-                                &schema, &id, full_doc_json, &updated_fields_json, &removed_fields, seq_ep,
+                                &schema,
+                                &id,
+                                full_doc_json,
+                                &updated_fields_json,
+                                &removed_fields,
+                                seq_ep,
+                                backend.full_document_update_lookup(),
                             )?;
                             trailing_batches.push(qb);
                             Ok(SidecarControlResp::Cdc(SidecarCdcWire::Data {
@@ -370,6 +376,7 @@ mod tests {
     }
     impl MongoCollectionBackend for FlakyCommitBackend {
         fn schema_mode(&self) -> MongoSchemaMode { self.inner.schema_mode() }
+        fn full_document_update_lookup(&self) -> bool { self.inner.full_document_update_lookup() }
         fn list_collections(&mut self) -> Result<Vec<TableId>, ConnectorError> { self.inner.list_collections() }
         fn sample_docs(&mut self, c: &TableId, l: usize) -> Result<Vec<String>, ConnectorError> { self.inner.sample_docs(c, l) }
         fn next_id_bound(&mut self, c: &TableId, a: Option<&str>, t: usize) -> Result<(Option<String>, bool), ConnectorError> { self.inner.next_id_bound(c, a, t) }

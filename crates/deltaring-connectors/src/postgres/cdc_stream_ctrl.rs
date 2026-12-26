@@ -21,49 +21,67 @@ use crate::pg_wal::pgoutput::{
     TupleField,
 };
 use crate::pg_wal::query_wire::PgQueryClient;
-use crate::pg_wal::toast_cache::{staged_toast_op_bytes, StagedToastOp, DEFAULT_TOAST_CACHE_MAX_BYTES};
+use crate::pg_wal::toast_cache::{staged_upsert_bytes, StagedToastOp, MAX_STAGED_TOAST_BYTES};
 use crate::pg_wal::wire::{encode_standby_status_update, StandbyStatusUpdate};
 
-/// Stages a TOAST cache mutation for `xid` (or applies immediately when `xid` is `None`).
+/// Stages a TOAST cache mutation for `xid` (or applies immediately when `xid` is `None`) in
+/// $O(1)$ time with strict `MAX_STAGED_TOAST_BYTES` (`4 MiB`) memory bounding.
 ///
-/// When an in-flight `Upsert(pk, _)` exceeds `DEFAULT_TOAST_CACHE_MAX_BYTES`, downgrades it to
-/// `Evict(pk)` if `pk` currently resolves to a cached entry so rollback preserves prior state
-/// while commit and subsequent intra-txn lookups never serve stale TOAST bytes. Direct
-/// `Evict(pk)` ops are likewise skipped when `pk` does not resolve to any cached entry.
+/// Single-row `Upsert` payloads larger than `MAX_STAGED_TOAST_BYTES` downgrade to `Evict(pk)`
+/// only if `pk` is currently cached; cumulative per-table overflow collapses the transaction's
+/// `TxnStagedToast` immediately to `cleared_all = true` (0 B) so large transactions stay $O(1)$.
 pub(super) fn stage_toast(
     entry: &mut PgTrackedTable,
     xid: Option<u64>,
     subxid: Option<u64>,
     op: StagedToastOp,
 ) {
-    if let Some(x) = xid {
-        let sz = staged_toast_op_bytes(&op);
-        let (eff_sz, op) = match op {
-            StagedToastOp::Upsert(pk, _)
-                if entry.staged_toast_bytes.saturating_add(sz) > DEFAULT_TOAST_CACHE_MAX_BYTES =>
-            {
-                if entry.resolve_cached(Some(x), &pk).is_none() {
-                    return;
-                }
-                (pk.len(), StagedToastOp::Evict(pk))
-            }
-            StagedToastOp::Evict(pk) => {
-                if entry.resolve_cached(Some(x), &pk).is_none() {
-                    return;
-                }
-                (pk.len(), StagedToastOp::Evict(pk))
-            }
-            other => (sz, other),
-        };
-        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_add(eff_sz);
-        entry.staged_toast.entry(x).or_default().push((subxid, op));
-    } else {
+    let Some(x) = xid else {
         match op {
             StagedToastOp::Upsert(k, r) => entry.toast_cache.insert(k, r),
-            StagedToastOp::Evict(k) => {
-                let _ = entry.toast_cache.remove(&k);
-            }
+            StagedToastOp::Evict(k) => { let _ = entry.toast_cache.remove(&k); }
             StagedToastOp::ClearAll => entry.toast_cache.clear(),
+        }
+        return;
+    };
+    match op {
+        StagedToastOp::ClearAll => {
+            let txn = entry.staged_toast.entry(x).or_default();
+            entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(txn.approx_bytes());
+            txn.collapse_to_clear_all();
+        }
+        StagedToastOp::Evict(pk) => {
+            if entry.resolve_cached_ref(Some(x), &pk).is_none() {
+                return;
+            }
+            let txn = entry.staged_toast.entry(x).or_default();
+            let before = txn.approx_bytes();
+            txn.stage_evict(subxid, pk);
+            let next_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
+            if next_total > MAX_STAGED_TOAST_BYTES {
+                txn.collapse_to_clear_all();
+                entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before);
+            } else {
+                entry.staged_toast_bytes = next_total;
+            }
+        }
+        StagedToastOp::Upsert(pk, row) => {
+            if staged_upsert_bytes(&pk, &row) > MAX_STAGED_TOAST_BYTES {
+                if entry.resolve_cached_ref(Some(x), &pk).is_some() {
+                    stage_toast(entry, Some(x), subxid, StagedToastOp::Evict(pk));
+                }
+                return;
+            }
+            let txn = entry.staged_toast.entry(x).or_default();
+            let before = txn.approx_bytes();
+            txn.stage_upsert(subxid, pk, row);
+            let next_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
+            if next_total > MAX_STAGED_TOAST_BYTES {
+                txn.collapse_to_clear_all();
+                entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before);
+            } else {
+                entry.staged_toast_bytes = next_total;
+            }
         }
     }
 }

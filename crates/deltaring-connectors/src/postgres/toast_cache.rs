@@ -193,6 +193,153 @@ impl BoundedToastCache {
     }
 }
 
+/// Byte budget for per-table / per-transaction staged TOAST state (`4 MiB`).
+pub(crate) const MAX_STAGED_TOAST_BYTES: usize = DEFAULT_TOAST_CACHE_MAX_BYTES;
+const STAGED_ENTRY_OVERHEAD: usize = 32;
+
+/// Lookup result against an in-flight transaction's staged TOAST mutations.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StagedToastLookup<'a> {
+    Hit(&'a CachedRow),
+    Evicted,
+    NotStaged,
+}
+
+#[inline]
+pub(crate) fn staged_upsert_bytes(pk: &[u8], row: &CachedRow) -> usize {
+    entry_bytes(pk, row).saturating_add(STAGED_ENTRY_OVERHEAD)
+}
+
+#[inline]
+fn val_mem(pk_len: usize, val: &Option<CachedRow>) -> usize {
+    pk_len
+        .saturating_add(val.as_ref().map_or(0, CachedRow::heap_bytes))
+        .saturating_add(STAGED_ENTRY_OVERHEAD)
+}
+
+#[inline]
+fn undo_mem(pk: &[u8], prev: &Option<Option<CachedRow>>) -> usize {
+    pk.len()
+        .saturating_add(prev.as_ref().and_then(Option::as_ref).map_or(0, CachedRow::heap_bytes))
+        .saturating_add(STAGED_ENTRY_OVERHEAD)
+}
+
+type SubxidUndoEntry = (Vec<u8>, Option<Option<CachedRow>>);
+
+/// $O(1)$-indexed, strictly byte-bounded per-transaction staged TOAST mutation table
+/// with lazy savepoint (`subxid`) undo tracking.
+#[derive(Default)]
+pub(crate) struct TxnStagedToast {
+    cleared_all: bool,
+    entries: FastHashMap<Vec<u8>, Option<CachedRow>>,
+    subxid_undo: FastHashMap<u64, Vec<SubxidUndoEntry>>,
+    approx_bytes: usize,
+}
+
+impl TxnStagedToast {
+    #[inline] pub(crate) fn approx_bytes(&self) -> usize { self.approx_bytes }
+    #[inline] pub(crate) fn is_empty(&self) -> bool { !self.cleared_all && self.entries.is_empty() && self.subxid_undo.is_empty() }
+
+    #[inline]
+    pub(crate) fn lookup(&self, pk: &[u8]) -> StagedToastLookup<'_> {
+        match self.entries.get(pk) {
+            Some(Some(row)) => StagedToastLookup::Hit(row),
+            Some(None) => StagedToastLookup::Evicted,
+            None if self.cleared_all => StagedToastLookup::Evicted,
+            None => StagedToastLookup::NotStaged,
+        }
+    }
+
+    pub(crate) fn collapse_to_clear_all(&mut self) {
+        self.entries.clear();
+        self.subxid_undo.clear();
+        self.cleared_all = true;
+        self.approx_bytes = 0;
+    }
+
+    fn set_entry(&mut self, subxid: Option<u64>, pk: Vec<u8>, val: Option<CachedRow>) {
+        let pk_len = pk.len();
+        let new_sz = val_mem(pk_len, &val);
+        let (prev, undo_pk) = if subxid.is_some() {
+            let k = pk.clone();
+            (self.entries.insert(pk, val), Some(k))
+        } else {
+            (self.entries.insert(pk, val), None)
+        };
+        if let Some(ref old_val) = prev {
+            self.approx_bytes = self.approx_bytes.saturating_sub(val_mem(pk_len, old_val));
+        }
+        self.approx_bytes = self.approx_bytes.saturating_add(new_sz);
+        if let (Some(sx), Some(uk)) = (subxid, undo_pk) {
+            let u_sz = undo_mem(&uk, &prev);
+            self.subxid_undo.entry(sx).or_default().push((uk, prev));
+            self.approx_bytes = self.approx_bytes.saturating_add(u_sz);
+        }
+        if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
+            self.collapse_to_clear_all();
+        }
+    }
+
+    pub(crate) fn stage_upsert(&mut self, subxid: Option<u64>, pk: Vec<u8>, row: CachedRow) {
+        self.set_entry(subxid, pk, Some(row));
+    }
+
+    pub(crate) fn stage_evict(&mut self, subxid: Option<u64>, pk: Vec<u8>) {
+        self.set_entry(subxid, pk, None);
+    }
+
+    pub(crate) fn abort_subxid(&mut self, subxid: u64) {
+        let Some(undo) = self.subxid_undo.remove(&subxid) else { return; };
+        for (pk, prev) in undo.into_iter().rev() {
+            self.approx_bytes = self.approx_bytes.saturating_sub(undo_mem(&pk, &prev));
+            let pk_len = pk.len();
+            if let Some(cur) = self.entries.remove(&pk) {
+                self.approx_bytes = self.approx_bytes.saturating_sub(val_mem(pk_len, &cur));
+            }
+            if let Some(restored) = prev {
+                let sz = val_mem(pk_len, &restored);
+                self.entries.insert(pk, restored);
+                self.approx_bytes = self.approx_bytes.saturating_add(sz);
+            }
+        }
+    }
+
+    pub(crate) fn apply_to_cache(self, cache: &mut BoundedToastCache) {
+        if self.cleared_all {
+            cache.clear();
+        }
+        for (pk, val) in self.entries {
+            match val {
+                Some(row) => cache.insert(pk, row),
+                None if !self.cleared_all => { let _ = cache.remove(&pk); }
+                None => {}
+            }
+        }
+    }
+
+    pub(crate) fn remap(&mut self, old_rel: &PgRelation, new_rel: &PgRelation) {
+        let mut total = 0usize;
+        for (pk, val) in self.entries.iter_mut() {
+            if let Some(row) = val {
+                *row = row.remap(old_rel, new_rel);
+            }
+            total = total.saturating_add(val_mem(pk.len(), val));
+        }
+        for undo in self.subxid_undo.values_mut() {
+            for (pk, prev) in undo.iter_mut() {
+                if let Some(Some(row)) = prev {
+                    *row = row.remap(old_rel, new_rel);
+                }
+                total = total.saturating_add(undo_mem(pk, prev));
+            }
+        }
+        self.approx_bytes = total;
+        if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
+            self.collapse_to_clear_all();
+        }
+    }
+}
+
 /// Remaps in-flight staged TOAST entries by column name after an online DDL `'R'` frame.
 pub(crate) fn remap_staged_toast(
     staged_toast: &mut FastHashMap<u64, StagedToastOps>,
@@ -201,30 +348,6 @@ pub(crate) fn remap_staged_toast(
 ) {
     for ops in staged_toast.values_mut() {
         for op in ops.iter_mut() {
-            if let StagedToastOp::Upsert(_, row) = op {
-                *row = row.remap(old_rel, new_rel);
-            }
-        }
-    }
-}
-
-/// Computes approximate RAM bytes of a single [`StagedToastOp`] for bounded streaming staging.
-pub(crate) fn staged_toast_op_bytes(op: &StagedToastOp) -> usize {
-    match op {
-        StagedToastOp::Upsert(pk, row) => entry_bytes(pk, row),
-        StagedToastOp::Evict(pk) => pk.len(),
-        StagedToastOp::ClearAll => 0,
-    }
-}
-
-/// Remaps subtransaction-tagged staged TOAST entries by column name after an online DDL `'R'` frame.
-pub(crate) fn remap_staged_toast_tagged(
-    staged_toast: &mut FastHashMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
-    old_rel: &PgRelation,
-    new_rel: &PgRelation,
-) {
-    for ops in staged_toast.values_mut() {
-        for (_, op) in ops.iter_mut() {
             if let StagedToastOp::Upsert(_, row) = op {
                 *row = row.remap(old_rel, new_rel);
             }

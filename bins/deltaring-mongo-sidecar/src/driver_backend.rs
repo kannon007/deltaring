@@ -210,6 +210,7 @@ impl Drop for OfficialMongoBackend {
 
 impl MongoCollectionBackend for OfficialMongoBackend {
     fn schema_mode(&self) -> MongoSchemaMode { self.cfg.schema_mode }
+    fn full_document_update_lookup(&self) -> bool { self.cfg.full_document_update_lookup }
 
     fn list_collections(&mut self) -> Result<Vec<TableId>, ConnectorError> {
         let db_name = self.cfg.database.clone();

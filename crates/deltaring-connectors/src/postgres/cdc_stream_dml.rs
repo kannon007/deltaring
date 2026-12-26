@@ -1,6 +1,7 @@
 //! DML / Relation Decoding, Partition Column Permutation & Bounded Staged TOAST Helpers
 //! for [`PgMultiplexedCdcStream`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -22,12 +23,13 @@ use crate::pg_wal::pgoutput::{OldTupleRef, PgRelation, TupleField};
 use crate::pg_wal::pk_codec::PgPkCodec;
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::toast_cache::{
-    remap_staged_toast_tagged, staged_toast_op_bytes, BoundedToastCache, CachedRow, FastHashMap,
-    StagedToastOp, DEFAULT_TOAST_CACHE_MAX_BYTES,
+    BoundedToastCache, CachedRow, FastHashMap, StagedToastLookup, StagedToastOp, TxnStagedToast,
+    DEFAULT_TOAST_CACHE_MAX_BYTES,
 };
+use crate::pg_wal::toast_partial::decode_tuple_for_update;
 use crate::pg_wal::tuple_codec::{
-    decode_cached_cols_to_row, decode_tuple_to_row, overlay_key_tuple_on_cached,
-    schemas_same_columns,
+    decode_cached_cols_to_row, decode_pk_only_tuple, decode_tuple_to_row,
+    overlay_key_tuple_on_cached, schemas_same_columns,
 };
 use crate::pg_wal::wal_columnar::nullable_schema;
 use crate::pg_wal::wire::PgWalError;
@@ -43,7 +45,7 @@ pub(super) struct PgTrackedTable {
     pub(super) rel_id: Option<u32>,
     pub(super) active_rel: Option<PgRelation>,
     pub(super) toast_cache: BoundedToastCache,
-    pub(super) staged_toast: FastHashMap<u64, Vec<(Option<u64>, StagedToastOp)>>,
+    pub(super) staged_toast: FastHashMap<u64, TxnStagedToast>,
     pub(super) staged_toast_bytes: usize,
     pub(super) pk_row_conv: Option<(Vec<usize>, PgPkCodec)>,
     pub(super) pk_scratch: Vec<u8>,
@@ -83,46 +85,31 @@ impl PgTrackedTable {
     #[inline]
     pub(super) fn resolve_cached_ref(&self, xid: Option<u64>, pk: &[u8]) -> Option<&CachedRow> {
         if let Some(x) = xid {
-            if let Some(ops) = self.staged_toast.get(&x) {
-                for (_, op) in ops.iter().rev() {
-                    match op {
-                        StagedToastOp::Upsert(k, row) if k.as_slice() == pk => return Some(row),
-                        StagedToastOp::Evict(k) if k.as_slice() == pk => return None,
-                        StagedToastOp::ClearAll => return None,
-                        _ => {}
-                    }
+            if let Some(txn) = self.staged_toast.get(&x) {
+                match txn.lookup(pk) {
+                    StagedToastLookup::Hit(row) => return Some(row),
+                    StagedToastLookup::Evicted => return None,
+                    StagedToastLookup::NotStaged => {}
                 }
             }
         }
         self.toast_cache.get(pk)
     }
 
-    pub(super) fn resolve_cached(&self, xid: Option<u64>, pk: &[u8]) -> Option<CachedRow> {
-        self.resolve_cached_ref(xid, pk).cloned()
-    }
-
     pub(super) fn apply_commit(&mut self, xid: u64) {
         if self.pending_schema_emitted.contains_key(&xid) {
             self.clear_pending_schema();
         }
-        if let Some(ops) = self.staged_toast.remove(&xid) {
-            for (_, op) in ops {
-                self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(staged_toast_op_bytes(&op));
-                match op {
-                    StagedToastOp::Upsert(pk, row) => self.toast_cache.insert(pk, row),
-                    StagedToastOp::Evict(pk) => { let _ = self.toast_cache.remove(&pk); }
-                    StagedToastOp::ClearAll => self.toast_cache.clear(),
-                }
-            }
+        if let Some(txn) = self.staged_toast.remove(&xid) {
+            self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(txn.approx_bytes());
+            txn.apply_to_cache(&mut self.toast_cache);
         }
     }
 
     pub(super) fn abort_xid(&mut self, xid: u64) {
         self.pending_schema_emitted.remove(&xid);
-        if let Some(ops) = self.staged_toast.remove(&xid) {
-            for (_, op) in ops {
-                self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(staged_toast_op_bytes(&op));
-            }
+        if let Some(txn) = self.staged_toast.remove(&xid) {
+            self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(txn.approx_bytes());
         }
     }
 
@@ -130,12 +117,19 @@ impl PgTrackedTable {
         if self.pending_schema_emitted.get(&xid) == Some(&Some(subxid)) {
             self.pending_schema_emitted.remove(&xid);
         }
-        if let Some(ops) = self.staged_toast.get_mut(&xid) {
-            let mut freed = 0usize;
-            ops.retain(|(sx, op)| {
-                if *sx == Some(subxid) { freed = freed.saturating_add(staged_toast_op_bytes(op)); false } else { true }
-            });
-            self.staged_toast_bytes = self.staged_toast_bytes.saturating_sub(freed);
+        let remove_empty = if let Some(txn) = self.staged_toast.get_mut(&xid) {
+            let before = txn.approx_bytes();
+            txn.abort_subxid(subxid);
+            self.staged_toast_bytes = self
+                .staged_toast_bytes
+                .saturating_sub(before)
+                .saturating_add(txn.approx_bytes());
+            txn.is_empty()
+        } else {
+            false
+        };
+        if remove_empty {
+            self.staged_toast.remove(&xid);
         }
     }
 }
@@ -236,8 +230,10 @@ pub(super) fn handle_relation(
         entry.staged_toast_bytes = 0;
     } else if let Some(old_rel) = entry.active_rel.as_ref() {
         entry.toast_cache.remap(old_rel, &normalized_rel);
-        remap_staged_toast_tagged(&mut entry.staged_toast, old_rel, &normalized_rel);
-        entry.staged_toast_bytes = entry.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
+        for txn in entry.staged_toast.values_mut() {
+            txn.remap(old_rel, &normalized_rel);
+        }
+        entry.staged_toast_bytes = entry.staged_toast.values().map(TxnStagedToast::approx_bytes).sum();
     } else {
         entry.toast_cache.clear();
         entry.staged_toast.clear();
@@ -294,35 +290,41 @@ pub(super) fn handle_update(
     let entry = tables.get_mut(&key).expect("tracked");
     let rel = entry.active_rel.as_ref().ok_or_else(|| ConnectorError::Protocol("unknown PG rel".into()))?.clone();
     let aligned_new = align_tuple(rel_meta, rel_id, &rel, new_tuple);
-    let changed_mask: Vec<bool> = aligned_new.iter().map(|f| !matches!(f, TupleField::UnchangedToast)).collect();
     let (tid, ord, schema) = (
         entry.spec.id.clone(), entry.table_ord, Arc::clone(&entry.spec.schema),
     );
-    type OldRowState = (Option<(RecordBatch, bool)>, Option<Vec<u8>>, Option<CachedRow>);
-    let (old_dec, old_pk, fallback): OldRowState = match old_tuple {
-        Some(OldTupleRef::Full(fs)) => {
-            let afs = align_tuple(rel_meta, rel_id, &rel, fs);
-            let d = decode_tuple_to_row(&schema, &rel, &afs, None).map_err(pg_err)?;
-            let pk = if d.has_parse_error { None } else { entry.encode_pk(&d.batch)? };
-            (Some((d.batch, d.has_parse_error)), pk, Some(d.raw_cols))
-        }
-        Some(OldTupleRef::Key(ks)) => {
-            let aks = align_tuple(rel_meta, rel_id, &rel, ks);
-            let d = decode_cached_cols_to_row(&schema, &overlay_key_tuple_on_cached(&aks, None)).map_err(pg_err)?;
-            let pk = if d.has_parse_error { None } else { entry.encode_pk(&d.batch)? };
-            let cached = pk.as_deref().and_then(|p| entry.resolve_cached(current_xid, p));
-            (Some((d.batch, d.has_parse_error)), pk, cached)
-        }
-        None => {
-            let probe = decode_cached_cols_to_row(&schema, &overlay_key_tuple_on_cached(&aligned_new, None)).map_err(pg_err)?;
-            let pk = if probe.has_parse_error { None } else { entry.encode_pk(&probe.batch)? };
-            let cached = pk.as_deref().and_then(|p| entry.resolve_cached(current_xid, p));
-            (None, pk, cached)
-        }
+    let (old_dec, old_pk, new_d) = {
+        type OldRowState<'a> = (Option<(RecordBatch, bool)>, Option<Vec<u8>>, Option<Cow<'a, CachedRow>>);
+        let e_ref: &PgTrackedTable = entry;
+        let (old_dec, old_pk, fallback): OldRowState<'_> = match old_tuple {
+            Some(OldTupleRef::Full(fs)) => {
+                let afs = align_tuple(rel_meta, rel_id, &rel, fs);
+                let (pk_b, pk_err) = decode_pk_only_tuple(&schema, &e_ref.spec.pk_columns, &afs).map_err(pg_err)?;
+                let probe_pk = if pk_err { None } else { e_ref.encode_pk(&pk_b)? };
+                let old_cached = probe_pk.as_deref().and_then(|p| e_ref.resolve_cached_ref(current_xid, p));
+                let d = decode_tuple_for_update(&schema, &rel, &e_ref.spec.pk_columns, &afs, old_cached).map_err(pg_err)?;
+                let pk = if d.row.has_parse_error { probe_pk } else { e_ref.encode_pk(&d.row.batch)? };
+                (Some((d.row.batch, d.row.has_parse_error)), pk, Some(Cow::Owned(d.row.raw_cols)))
+            }
+            Some(OldTupleRef::Key(ks)) => {
+                let aks = align_tuple(rel_meta, rel_id, &rel, ks);
+                let d = decode_cached_cols_to_row(&schema, &overlay_key_tuple_on_cached(&aks, None)).map_err(pg_err)?;
+                let pk = if d.has_parse_error { None } else { e_ref.encode_pk(&d.batch)? };
+                let cached = pk.as_deref().and_then(|p| e_ref.resolve_cached_ref(current_xid, p)).map(Cow::Borrowed);
+                (Some((d.batch, d.has_parse_error)), pk, cached)
+            }
+            None => {
+                let (pk_b, pk_err) = decode_pk_only_tuple(&schema, &e_ref.spec.pk_columns, &aligned_new).map_err(pg_err)?;
+                let pk = if pk_err { None } else { e_ref.encode_pk(&pk_b)? };
+                let cached = pk.as_deref().and_then(|p| e_ref.resolve_cached_ref(current_xid, p)).map(Cow::Borrowed);
+                (None, pk, cached)
+            }
+        };
+        let new_d = decode_tuple_for_update(&schema, &rel, &e_ref.spec.pk_columns, &aligned_new, fallback.as_deref()).map_err(pg_err)?;
+        (old_dec, old_pk, new_d)
     };
-    let new_d = decode_tuple_to_row(&schema, &rel, &aligned_new, fallback.as_ref()).map_err(pg_err)?;
-    let pair_err = old_dec.as_ref().is_some_and(|(_, e)| *e) || new_d.has_parse_error;
-    let new_pk = if pair_err { None } else { entry.encode_pk(&new_d.batch)? };
+    let pair_err = old_dec.as_ref().is_some_and(|(_, e)| *e) || new_d.row.has_parse_error;
+    let new_pk = if pair_err { None } else { entry.encode_pk(&new_d.row.batch)? };
     if let Some((old_batch, old_err)) = old_dec {
         let pk_changed = !pair_err && old_pk.is_some() && old_pk != new_pk;
         if pk_changed {
@@ -334,17 +336,20 @@ pub(super) fn handle_update(
             queued.push_back(CdcEvent::Data { xid: current_xid, table: tid.clone(), cursor: cur.clone(), batch: cb_before });
         }
     }
+    let evict_new = pair_err || new_d.had_unresolved_toast;
     if let Some(opk) = old_pk {
-        if pair_err || new_pk.as_deref() != Some(opk.as_slice()) {
+        if evict_new || new_pk.as_deref() != Some(opk.as_slice()) {
             stage_toast(entry, current_xid, current_subxid, StagedToastOp::Evict(opk));
         }
     }
-    if !pair_err {
+    if evict_new {
         if let Some(npk) = new_pk {
-            stage_toast(entry, current_xid, current_subxid, StagedToastOp::Upsert(npk, new_d.raw_cols));
+            stage_toast(entry, current_xid, current_subxid, StagedToastOp::Evict(npk));
         }
+    } else if let Some(npk) = new_pk {
+        stage_toast(entry, current_xid, current_subxid, StagedToastOp::Upsert(npk, new_d.row.raw_cols));
     }
-    let cb_new = build_changelog(pipeline_id, ord, last_ts, new_d.batch, RowKind::UpdateAfter, pair_err, Some(changed_mask))?;
+    let cb_new = build_changelog(pipeline_id, ord, last_ts, new_d.row.batch, RowKind::UpdateAfter, pair_err, new_d.changed_cols_mask)?;
     queued.push_back(CdcEvent::Data { xid: current_xid, table: tid, cursor: cur, batch: cb_new });
     Ok(())
 }
@@ -359,17 +364,23 @@ pub(super) fn handle_delete(
     let Some(key) = rel_to_key.get(&rel_id).cloned() else { return Ok(()); };
     let entry = tables.get_mut(&key).expect("tracked");
     let rel = entry.active_rel.as_ref().ok_or_else(|| ConnectorError::Protocol("unknown PG rel".into()))?.clone();
-    let dec = match old_tuple {
+    let (dec, pk) = match old_tuple {
         OldTupleRef::Full(fs) => {
             let afs = align_tuple(rel_meta, rel_id, &rel, fs);
-            decode_tuple_to_row(&entry.spec.schema, &rel, &afs, None).map_err(pg_err)?
+            let (pk_b, pk_err) = decode_pk_only_tuple(&entry.spec.schema, &entry.spec.pk_columns, &afs).map_err(pg_err)?;
+            let probe_pk = if pk_err { None } else { entry.encode_pk(&pk_b)? };
+            let cached = probe_pk.as_deref().and_then(|p| entry.resolve_cached_ref(current_xid, p));
+            let d = decode_tuple_for_update(&entry.spec.schema, &rel, &entry.spec.pk_columns, &afs, cached).map_err(pg_err)?.row;
+            let pk = if d.has_parse_error { probe_pk } else { entry.encode_pk(&d.batch)? };
+            (d, pk)
         }
         OldTupleRef::Key(ks) => {
             let aks = align_tuple(rel_meta, rel_id, &rel, ks);
-            decode_cached_cols_to_row(&entry.spec.schema, &overlay_key_tuple_on_cached(&aks, None)).map_err(pg_err)?
+            let d = decode_cached_cols_to_row(&entry.spec.schema, &overlay_key_tuple_on_cached(&aks, None)).map_err(pg_err)?;
+            let pk = if d.has_parse_error { None } else { entry.encode_pk(&d.batch)? };
+            (d, pk)
         }
     };
-    let pk = if dec.has_parse_error { None } else { entry.encode_pk(&dec.batch)? };
     let (tid, ord) = (entry.spec.id.clone(), entry.table_ord);
     if let Some(pk) = pk {
         stage_toast(entry, current_xid, current_subxid, StagedToastOp::Evict(pk));

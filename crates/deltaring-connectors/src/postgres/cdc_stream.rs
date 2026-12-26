@@ -22,8 +22,8 @@ use crate::pg_wal::cdc_stream_dml::{
     RelationRoutingCtx,
 };
 use crate::pg_wal::cdc_stream_meta::{
-    discover_partition_roots, emit_pg_heartbeat, ensure_pg_slot, query_current_wal_lsn,
-    query_pubviaroot, validate_pg_ident, HEARTBEAT_MESSAGE_PREFIX,
+    discover_partition_roots, emit_pg_heartbeat, ensure_pg_slot, lookup_partition_root_by_oid,
+    query_current_wal_lsn, query_pubviaroot, validate_pg_ident, HEARTBEAT_MESSAGE_PREFIX,
 };
 use crate::pg_wal::client::{PgReplicationClient, PgReplicationClientConfig};
 use crate::pg_wal::pg_copy_binary::schema_supports_binary_wal;
@@ -196,10 +196,29 @@ impl PgMultiplexedCdcStream {
                 if let Some(beg) = self.pending_regular_begin.take() { self.queued.push_back(beg); }
                 let mut hit = Vec::new();
                 for rid in rel_ids {
-                    if self.rel_is_child.contains(&rid) { continue; }
-                    if let Some(entry) = self.rel_to_key.get(&rid).cloned().and_then(|k| self.tables.get_mut(&k)) {
-                        stage_toast(entry, eff_xid, eff_sub, StagedToastOp::ClearAll);
-                        hit.push(entry.spec.id.clone());
+                    if let Some(key) = self.rel_to_key.get(&rid).cloned() {
+                        if let Some(entry) = self.tables.get_mut(&key) {
+                            stage_toast(entry, eff_xid, eff_sub, StagedToastOp::ClearAll);
+                            if !self.rel_is_child.contains(&rid) {
+                                hit.push(entry.spec.id.clone());
+                            }
+                        }
+                    } else if self.fold_partitioned_tables {
+                        let root = self
+                            .with_meta_query_retry(|m| lookup_partition_root_by_oid(m, rid))
+                            .ok()
+                            .flatten();
+                        if let Some(root_key) = root {
+                            if let Some(entry) = self.tables.get_mut(&root_key) {
+                                self.rel_to_key.insert(rid, root_key);
+                                self.rel_is_child.insert(rid);
+                                stage_toast(entry, eff_xid, eff_sub, StagedToastOp::ClearAll);
+                            }
+                        } else {
+                            for entry in self.tables.values_mut() {
+                                stage_toast(entry, eff_xid, eff_sub, StagedToastOp::ClearAll);
+                            }
+                        }
                     }
                 }
                 if !hit.is_empty() { self.queued.push_back(CdcEvent::Truncate { xid: eff_xid, tables: hit, cursor: cur }); }
@@ -752,12 +771,20 @@ mod tests {
             assert_eq!(e.toast_cache.used_bytes(), 0, "PK change must clear stale toast_cache");
             assert!(e.staged_toast.is_empty() && e.staged_toast_bytes == 0, "PK change must clear staged_toast");
         }
-        // UPDATE on uncached row (a=999, b=1, body=UnchangedToast, extra=1) MUST NOT leak SECRET_A1!
-        let err = stream.handle_pgoutput(None, PgOutputMessage::Update {
+        // UPDATE on uncached row (a=999, b=1, body=UnchangedToast, extra=1) MUST NOT leak SECRET_A1;
+        // under R-P0-1 it emits partial-column UpdateAfter with body=NULL and changed_cols_mask[2]==false!
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
             rel_id: 100, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"999"), TupleField::Text(b"1"), TupleField::UnchangedToast, TupleField::Text(b"1")],
-        }, 22, 21).unwrap_err();
-        assert!(err.to_string().contains("TOAST") || err.to_string().contains("toast"), "expected unresolved TOAST error, got {err}");
+        }, 22, 21).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let partial_upd = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("expected partial UpdateAfter Data event");
+        assert!(partial_upd.batch.payload.column(2).is_null(0), "uncached body must be NULL (no SECRET_A1 leak)");
+        assert_eq!(partial_upd.changed_cols_mask.as_deref(), Some(&[true, true, false, true][..]));
 
         // 3) Cache fresh row under PK `b=1`, then widen PK `b` Int32 -> Int64 (same PK name!) -> MUST clear TOAST!
         let fresh_b1 = format!("FRESH_B1_{}", "Z".repeat(300));
@@ -915,12 +942,20 @@ mod tests {
         }
         assert!(stream.queued.iter().any(|ev| matches!(ev, CdcEvent::SchemaChanged { new_spec, .. } if new_spec.pk_columns == vec!["b".to_string()])));
 
-        // UPDATE t SET a=1 WHERE b=99 (body=UnchangedToast) MUST NOT leak SECRET_A1!
-        let err = stream.handle_pgoutput(None, PgOutputMessage::Update {
+        // UPDATE t SET a=1 WHERE b=99 (body=UnchangedToast) MUST NOT leak SECRET_A1;
+        // emits partial-column UpdateAfter with body=NULL and changed_cols_mask[2]==false!
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
             rel_id: 100, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"99"), TupleField::UnchangedToast],
-        }, 22, 21).unwrap_err();
-        assert!(err.to_string().contains("TOAST") || err.to_string().contains("toast"), "got {err}");
+        }, 22, 21).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let partial_b = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("expected partial UpdateAfter");
+        assert!(partial_b.batch.payload.column(2).is_null(0), "body must be NULL (no SECRET_A1 leak)");
+        assert_eq!(partial_b.changed_cols_mask.as_deref(), Some(&[true, true, false][..]));
 
         // UPDATE t SET b=20 WHERE b=10 with OldTuple::Key([Null, "10", Null]) MUST emit RowKind::Delete for b=10!
         stream.queued.clear();
@@ -1374,19 +1409,24 @@ mod tests {
         assert_eq!(body3, big_body);
         stream.queued.clear();
 
-        // 3) Incompatible remap TEXT(25) -> JSONB(3802) -> UnchangedToast MUST fail closed (never silent NULL)!
+        // 3) Incompatible remap TEXT(25) -> JSONB(3802) -> UnchangedToast MUST NOT leak stale TEXT bytes;
+        //    emits partial-column UpdateAfter with body=NULL and changed_cols_mask[2]==false!
         let mut rel_v4 = rel_v3;
         rel_v4.columns[2].type_oid = 3802;
         stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 80, commit_ts_us: 400, xid: 4 }, 70, 62).unwrap();
         stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_v4), 71, 70).unwrap();
-        let err = stream.handle_pgoutput(None, PgOutputMessage::Update {
+        stream.queued.clear();
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
             rel_id: 500, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"1"), TupleField::Text(b"3"), TupleField::UnchangedToast],
-        }, 72, 71).unwrap_err();
-        assert!(
-            err.to_string().contains("unchanged TOAST") && err.to_string().contains("docs.body"),
-            "incompatible remap must fail closed with UnresolvedToastColumn, got {err:?}"
-        );
+        }, 72, 71).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let partial_v4 = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("expected partial UpdateAfter on incompatible remap");
+        assert!(partial_v4.batch.payload.column(2).is_null(0), "incompatible remap must emit NULL, not stale TEXT bytes");
+        assert_eq!(partial_v4.changed_cols_mask.as_deref(), Some(&[true, true, false][..]));
 
         drop(stream);
         srv.join().unwrap();
@@ -2101,7 +2141,7 @@ mod tests {
     #[test]
     fn handle_relation_recomputes_staged_toast_bytes_preventing_budget_leak_on_drop_or_type_change() {
         use arrow_array::Array;
-        use crate::pg_wal::toast_cache::{staged_toast_op_bytes, DEFAULT_TOAST_CACHE_MAX_BYTES};
+        use crate::pg_wal::toast_cache::{TxnStagedToast, DEFAULT_TOAST_CACHE_MAX_BYTES};
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2173,7 +2213,7 @@ mod tests {
         stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_dropped_extra), 16, 15).unwrap();
         {
             let e = stream.tables.get(&key).unwrap();
-            let exact: usize = e.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
+            let exact: usize = e.staged_toast.values().map(TxnStagedToast::approx_bytes).sum();
             assert_eq!(e.staged_toast_bytes, exact, "staged_toast_bytes must recompute immediately after column drop");
             assert!(e.staged_toast_bytes < 1024);
         }
@@ -2193,7 +2233,7 @@ mod tests {
         stream.handle_pgoutput(None, PgOutputMessage::Relation(rel_extra_jsonb), 36, 35).unwrap();
         {
             let e = stream.tables.get(&key).unwrap();
-            let exact: usize = e.staged_toast.values().flat_map(|v| v.iter()).map(|(_, op)| staged_toast_op_bytes(op)).sum();
+            let exact: usize = e.staged_toast.values().map(TxnStagedToast::approx_bytes).sum();
             assert_eq!(e.staged_toast_bytes, exact, "staged_toast_bytes must recompute immediately after incompatible type change");
             assert!(e.staged_toast_bytes < 1024);
         }
@@ -2526,14 +2566,19 @@ mod tests {
             let e = stream.tables.get(&key).unwrap();
             assert!(e.staged_toast_bytes > 0 && e.staged_toast_bytes < 64, "only tiny Evict(pk) should be staged");
         }
-        let intra_err = stream.handle_pgoutput(Some(2), PgOutputMessage::Update {
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        stream.queued.clear();
+        stream.handle_pgoutput(Some(2), PgOutputMessage::Update {
             rel_id: 960, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"1"), TupleField::UnchangedToast, TupleField::Text(b"v_mid")],
-        }, 22, 21).unwrap_err();
-        assert!(
-            intra_err.to_string().contains("unchanged TOAST ('u') for docs.body"),
-            "intra-txn lookup after over-budget update must fail with UnresolvedToastColumn, got: {intra_err}"
-        );
+        }, 22, 21).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let intra_cb = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("intra-txn partial UpdateAfter after over-budget eviction");
+        assert!(intra_cb.batch.payload.column(1).is_null(0), "must not serve stale A*4096 after over-budget update");
+        assert_eq!(intra_cb.changed_cols_mask.as_deref(), Some(&[true, false, true][..]));
         stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 23, 22).unwrap();
         stream.handle_pgoutput(None, PgOutputMessage::StreamAbort { xid: 2, subxid: 2 }, 24, 23).unwrap();
         assert_eq!(stream.tables.get(&key).unwrap().staged_toast_bytes, 0);
@@ -2599,15 +2644,19 @@ mod tests {
             assert_eq!(e.toast_cache.used_bytes(), 0, "committed over-budget update must evict stale pk=1");
         }
 
+        stream.queued.clear();
         stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 64, commit_ts_us: 500, xid: 6 }, 60, 54).unwrap();
-        let err = stream.handle_pgoutput(None, PgOutputMessage::Update {
+        stream.handle_pgoutput(None, PgOutputMessage::Update {
             rel_id: 960, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"1"), TupleField::UnchangedToast, TupleField::Text(b"v2")],
-        }, 61, 60).unwrap_err();
-        assert!(
-            err.to_string().contains("unchanged TOAST ('u') for docs.body"),
-            "Tx6 UnchangedToast after committed >4MiB update must fail with UnresolvedToastColumn, got: {err}"
-        );
+        }, 61, 60).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let tx6_cb = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("Tx6 partial UpdateAfter after committed >4MiB eviction");
+        assert!(tx6_cb.batch.payload.column(1).is_null(0), "must not revert B*5M back to stale A*4096");
+        assert_eq!(tx6_cb.changed_cols_mask.as_deref(), Some(&[true, false, true][..]));
 
         // 5) Over-budget update for a never-cached key (id=999) stages ZERO Evict ops (bounded memory).
         stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: 74, commit_ts_us: 600, xid: 7 }, 70, 61).unwrap();
@@ -2768,11 +2817,18 @@ mod tests {
             let e = stream.tables.get(&key).unwrap();
             assert!(e.staged_toast.contains_key(&30) && e.staged_toast_bytes > 0, "cached key delete must stage Evict");
         }
-        let intra_err = stream.handle_pgoutput(Some(30), PgOutputMessage::Update {
+        stream.queued.clear();
+        stream.handle_pgoutput(Some(30), PgOutputMessage::Update {
             rel_id: 970, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"hot_1"), TupleField::UnchangedToast, TupleField::Text(b"intra")],
-        }, 6002, 6001).unwrap_err();
-        assert!(intra_err.to_string().contains("unchanged TOAST ('u') for events.body"), "got: {intra_err}");
+        }, 6002, 6001).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let del_intra_cb = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("intra-txn partial UpdateAfter after cached delete");
+        assert!(del_intra_cb.batch.payload.column(1).is_null(0), "must not serve evicted hot_1 TOAST");
+        assert_eq!(del_intra_cb.changed_cols_mask.as_deref(), Some(&[true, false, true][..]));
         stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 6003, 6002).unwrap();
         stream.handle_pgoutput(None, PgOutputMessage::StreamAbort { xid: 30, subxid: 30 }, 6004, 6003).unwrap();
         {
@@ -2842,16 +2898,23 @@ mod tests {
             assert_eq!(e.toast_cache.used_bytes(), 0, "committed deletes of cached keys must evict toast_cache");
         }
         for (xid, pk, lsn) in [(51u32, b"hot_1".as_slice(), 8010u64), (52u32, b"hot_2".as_slice(), 8020u64)] {
+            stream.queued.clear();
             stream.handle_pgoutput(None, PgOutputMessage::Begin { final_lsn: lsn + 2, commit_ts_us: 700, xid }, lsn, lsn - 1).unwrap();
-            let err = stream.handle_pgoutput(None, PgOutputMessage::Update {
+            stream.handle_pgoutput(None, PgOutputMessage::Update {
                 rel_id: 970, old_tuple: None,
                 new_tuple: vec![TupleField::Text(pk), TupleField::UnchangedToast, TupleField::Text(b"post_evict")],
-            }, lsn + 1, lsn).unwrap_err();
-            assert!(err.to_string().contains("unchanged TOAST ('u') for events.body"), "got: {err}");
+            }, lsn + 1, lsn).unwrap();
+            flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+            let cb = stream.queued.iter().find_map(|ev| match ev {
+                CdcEvent::Data { batch, .. } => Some(batch),
+                _ => None,
+            }).expect("expected partial UpdateAfter post-evict");
+            assert!(cb.batch.payload.column(1).is_null(0), "evicted key must emit NULL, not stale TOAST");
+            assert_eq!(cb.changed_cols_mask.as_deref(), Some(&[true, false, true][..]));
         }
 
         // 6) Intra-txn Insert followed by Delete of the same key stages Evict (resolving staged Upsert)
-        //    so intra-txn UnchangedToast fails and Commit leaves toast_cache empty.
+        //    so intra-txn UnchangedToast degrades to partial NULL (not stale body_i) and Commit leaves toast_cache empty.
         let body_i = "I".repeat(4096);
         stream.handle_pgoutput(None, PgOutputMessage::StreamStart { xid: 60, first_segment: true }, 9000, 8021).unwrap();
         stream.handle_pgoutput(Some(60), PgOutputMessage::Insert {
@@ -2860,11 +2923,18 @@ mod tests {
         stream.handle_pgoutput(Some(60), PgOutputMessage::Delete {
             rel_id: 970, old_tuple: OldTuple::Key(vec![TupleField::Text(b"intra_1"), TupleField::Null, TupleField::Null]),
         }, 9002, 9001).unwrap();
-        let err = stream.handle_pgoutput(Some(60), PgOutputMessage::Update {
+        stream.queued.clear();
+        stream.handle_pgoutput(Some(60), PgOutputMessage::Update {
             rel_id: 970, old_tuple: None,
             new_tuple: vec![TupleField::Text(b"intra_1"), TupleField::UnchangedToast, TupleField::Text(b"i2")],
-        }, 9003, 9002).unwrap_err();
-        assert!(err.to_string().contains("unchanged TOAST ('u') for events.body"), "got: {err}");
+        }, 9003, 9002).unwrap();
+        flush_pending_wal(&mut stream.pending_wal, stream.pipeline_id, &mut stream.queued).unwrap();
+        let intra60_cb = stream.queued.iter().find_map(|ev| match ev {
+            CdcEvent::Data { batch, .. } => Some(batch),
+            _ => None,
+        }).expect("expected partial UpdateAfter after intra-txn delete");
+        assert!(intra60_cb.batch.payload.column(1).is_null(0), "deleted intra_1 must not serve body_i");
+        assert_eq!(intra60_cb.changed_cols_mask.as_deref(), Some(&[true, false, true][..]));
         stream.handle_pgoutput(None, PgOutputMessage::StreamStop, 9004, 9003).unwrap();
         stream.handle_pgoutput(None, PgOutputMessage::StreamCommit { flags: 0, xid: 60, commit_lsn: 9005, end_lsn: 9006, commit_ts_us: 800 }, 9006, 9004).unwrap();
         {

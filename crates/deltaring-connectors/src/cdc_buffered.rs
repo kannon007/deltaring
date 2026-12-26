@@ -64,6 +64,7 @@ impl SharedChannel {
         }
     }
 
+    #[inline] fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> { self.mu.lock().unwrap_or_else(|e| e.into_inner()) }
     #[inline] fn notify_reader(&self, st: &mut SharedState) { if st.reader_waiting { st.reader_waiting = false; self.wake_reader.notify_one(); } }
     #[inline] fn notify_consumer(&self, st: &mut SharedState) { if st.consumer_waiting { st.consumer_waiting = false; self.wake_consumer.notify_one(); } }
 }
@@ -72,7 +73,7 @@ struct ReaderExitGuard { shared: Arc<SharedChannel> }
 
 impl Drop for ReaderExitGuard {
     fn drop(&mut self) {
-        let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = self.shared.lock();
         st.reader_exited = true;
         st.ctrl.clear();
         self.shared.wake_consumer.notify_all();
@@ -126,24 +127,14 @@ impl<S: MultiplexedCdcStream + Send + 'static> BufferedCdcStream<S> {
     }
 
     fn handle_reader_exited(&mut self, terminal: Option<ConnectorError>) -> Result<Option<CdcEvent>, ConnectorError> {
-        if let Some(err) = terminal {
-            self.delivered_terminal_err = true;
-            return Err(err);
-        }
-        if self.delivered_terminal_err {
-            return Ok(None);
-        }
+        if let Some(err) = terminal { self.delivered_terminal_err = true; return Err(err); }
+        if self.delivered_terminal_err { return Ok(None); }
         self.delivered_terminal_err = true;
         if let Some(h) = self.handle.take() {
-            if h.join().is_err() {
-                return Err(ConnectorError::Transport("cdc reader thread panicked".into()));
-            }
+            if h.join().is_err() { return Err(ConnectorError::Transport("cdc reader thread panicked".into())); }
         }
         if let Some(shared) = self.shared.as_ref() {
-            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(err) = st.terminal_err.take() {
-                return Err(err);
-            }
+            if let Some(err) = shared.lock().terminal_err.take() { return Err(err); }
         }
         Err(ConnectorError::Transport("cdc reader thread exited unexpectedly".into()))
     }
@@ -152,10 +143,8 @@ impl<S: MultiplexedCdcStream + Send + 'static> BufferedCdcStream<S> {
         let shared = self.shared.as_ref().ok_or_else(|| ConnectorError::Transport("cdc reader control channel unavailable".into()))?;
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         {
-            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            if st.reader_exited {
-                return Err(ConnectorError::Transport("cdc reader thread exited".into()));
-            }
+            let mut st = shared.lock();
+            if st.reader_exited { return Err(ConnectorError::Transport("cdc reader thread exited".into())); }
             st.ctrl.push_back(build(reply_tx));
             shared.notify_reader(&mut st);
         }
@@ -170,12 +159,10 @@ impl<S: MultiplexedCdcStream + Send + 'static> MultiplexedCdcStream for Buffered
     }
 
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
-        if self.delivered_terminal_err && self.shared.is_some() && self.handle.is_none() {
-            return Ok(None);
-        }
+        if self.delivered_terminal_err && self.shared.is_some() && self.handle.is_none() { return Ok(None); }
         self.ensure_started()?;
         let Some(shared) = self.shared.clone() else { return Ok(None); };
-        let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = shared.lock();
         let mut deadline: Option<Instant> = None;
         loop {
             if let Some(item) = st.queue.pop_front() {
@@ -183,10 +170,7 @@ impl<S: MultiplexedCdcStream + Send + 'static> MultiplexedCdcStream for Buffered
                 drop(st);
                 return match item {
                     Ok(ev) => Ok(Some(ev)),
-                    Err(e) => {
-                        self.delivered_terminal_err = true;
-                        Err(e)
-                    }
+                    Err(e) => { self.delivered_terminal_err = true; Err(e) }
                 };
             }
             if st.reader_exited {
@@ -195,29 +179,35 @@ impl<S: MultiplexedCdcStream + Send + 'static> MultiplexedCdcStream for Buffered
                 return self.handle_reader_exited(err);
             }
             let dl = *deadline.get_or_insert_with(|| Instant::now() + self.poll_timeout);
-            let Some(rem) = dl.checked_duration_since(Instant::now()) else {
-                return Ok(None);
-            };
-            if rem.is_zero() {
-                return Ok(None);
-            }
+            let Some(rem) = dl.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else { return Ok(None); };
             st.consumer_waiting = true;
             let (guard, timeout_res) = shared.wake_consumer.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
             st = guard;
             st.consumer_waiting = false;
-            if timeout_res.timed_out() && st.queue.is_empty() && !st.reader_exited {
-                return Ok(None);
-            }
+            if timeout_res.timed_out() && st.queue.is_empty() && !st.reader_exited { return Ok(None); }
         }
     }
 
     fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
         if let Some(inner) = self.inner.as_mut() { return inner.ack_cursor(min_committed); }
-        if let Some(shared) = self.shared.as_ref() {
-            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_ack = Some(min_committed.clone());
-            shared.notify_reader(&mut st);
+        let Some(shared) = self.shared.as_ref() else {
+            return Err(ConnectorError::Transport("buffered CDC reader channel unavailable".into()));
+        };
+        let mut st = shared.lock();
+        if st.reader_exited || self.delivered_terminal_err {
+            let err = st.terminal_err.take();
+            drop(st);
+            if let Some(e) = err { self.delivered_terminal_err = true; return Err(e); }
+            if let Some(h) = self.handle.take() {
+                if h.join().is_err() {
+                    self.delivered_terminal_err = true;
+                    return Err(ConnectorError::Transport("cdc reader thread panicked".into()));
+                }
+            }
+            return Err(ConnectorError::Transport("buffered CDC reader thread exited".into()));
         }
+        st.pending_ack = Some(min_committed.clone());
+        shared.notify_reader(&mut st);
         Ok(())
     }
 
@@ -230,15 +220,13 @@ impl<S: MultiplexedCdcStream + Send + 'static> MultiplexedCdcStream for Buffered
 impl<S: MultiplexedCdcStream + Send + 'static> Drop for BufferedCdcStream<S> {
     fn drop(&mut self) {
         if let Some(shared) = self.shared.take() {
-            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = shared.lock();
             st.consumer_dropped = true;
             st.queue.clear();
             st.reader_waiting = false;
             shared.wake_reader.notify_all();
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        if let Some(handle) = self.handle.take() { let _ = handle.join(); }
     }
 }
 
@@ -253,128 +241,105 @@ fn handle_ctrl_cmd<S: MultiplexedCdcStream>(inner: &mut S, cmd: CtrlCmd) {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum LoopStep { Continue, Dropped, Errored }
+
+fn deliver_ack<S: MultiplexedCdcStream>(inner: &mut S, shared: &SharedChannel, cur: &OpaqueCursor) -> bool {
+    if let Err(err) = inner.ack_cursor(cur) {
+        let mut st = shared.lock();
+        st.reader_exited = true;
+        if !st.consumer_dropped {
+            record_terminal_err(&mut st, err);
+            shared.notify_consumer(&mut st);
+        }
+        return false;
+    }
+    true
+}
+
 /// Drains pending `ack_cursor` and `CtrlCmd` while holding no lock during `inner` I/O.
-/// Returns `false` if the consumer dropped or `ack_cursor` returned a fatal error.
-fn flush_ack_and_ctrl<S: MultiplexedCdcStream>(inner: &mut S, shared: &SharedChannel) -> bool {
+/// Delivers any queued `pending_ack` BEFORE honoring `consumer_dropped`.
+fn flush_ack_and_ctrl<S: MultiplexedCdcStream>(inner: &mut S, shared: &SharedChannel) -> LoopStep {
     loop {
         let (ack, cmd, dropped) = {
-            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = shared.lock();
             (st.pending_ack.take(), st.ctrl.pop_front(), st.consumer_dropped)
         };
-        if dropped {
-            return false;
-        }
         if let Some(cur) = ack {
-            if let Err(err) = inner.ack_cursor(&cur) {
-                let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-                record_terminal_err(&mut st, err);
-                shared.notify_consumer(&mut st);
-                return false;
-            }
+            if !deliver_ack(inner, shared, &cur) { return LoopStep::Errored; }
         }
-        if let Some(cmd) = cmd {
-            handle_ctrl_cmd(inner, cmd);
-            continue;
-        }
-        return true;
+        if dropped { return LoopStep::Dropped; }
+        if let Some(cmd) = cmd { handle_ctrl_cmd(inner, cmd); continue; }
+        return LoopStep::Continue;
     }
 }
 
 fn reader_loop<S: MultiplexedCdcStream>(mut inner: S, shared: Arc<SharedChannel>) {
     let _exit_guard = ReaderExitGuard { shared: Arc::clone(&shared) };
+    let mut inner_transport_errored = false;
     loop {
-        if !flush_ack_and_ctrl(&mut inner, &shared) {
+        let step = flush_ack_and_ctrl(&mut inner, &shared);
+        if step != LoopStep::Continue {
+            inner_transport_errored = step == LoopStep::Errored;
             break;
         }
         match inner.next_event() {
             Ok(Some(ev)) => {
-                if !push_with_backpressure(&mut inner, &shared, Ok(ev)) {
-                    break;
-                }
+                let s = push_with_backpressure(&mut inner, &shared, ev);
+                if s != LoopStep::Continue { inner_transport_errored = s == LoopStep::Errored; break; }
             }
             Ok(None) => {
-                if !flush_ack_and_ctrl(&mut inner, &shared) {
-                    break;
-                }
-                let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-                if st.consumer_dropped {
-                    break;
-                }
+                let s = flush_ack_and_ctrl(&mut inner, &shared);
+                if s != LoopStep::Continue { inner_transport_errored = s == LoopStep::Errored; break; }
+                let mut st = shared.lock();
+                if st.consumer_dropped { break; }
                 if st.ctrl.is_empty() && st.pending_ack.is_none() {
                     st.reader_waiting = true;
-                    let (mut guard, _) = shared
-                        .wake_reader
-                        .wait_timeout(st, IDLE_CTRL_WAIT_INTERVAL)
-                        .unwrap_or_else(|e| e.into_inner());
+                    let (mut guard, _) = shared.wake_reader.wait_timeout(st, IDLE_CTRL_WAIT_INTERVAL).unwrap_or_else(|e| e.into_inner());
                     guard.reader_waiting = false;
                 }
             }
             Err(err) => {
-                let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+                inner_transport_errored = true;
+                let mut st = shared.lock();
+                st.reader_exited = true;
                 if !st.consumer_dropped {
-                    if st.queue.len() < shared.capacity {
-                        st.queue.push_back(Err(err));
-                    } else {
-                        record_terminal_err(&mut st, err);
-                    }
+                    if st.queue.len() < shared.capacity { st.queue.push_back(Err(err)); }
+                    else { record_terminal_err(&mut st, err); }
                     shared.notify_consumer(&mut st);
                 }
                 break;
             }
         }
     }
-    let last_ack = {
-        let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-        if st.consumer_dropped { None } else { st.pending_ack.take() }
-    };
-    if let Some(cur) = last_ack {
-        if let Err(err) = inner.ack_cursor(&cur) {
-            let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.consumer_dropped {
-                record_terminal_err(&mut st, err);
-                shared.notify_consumer(&mut st);
-            }
-        }
+    if !inner_transport_errored {
+        let last_ack = shared.lock().pending_ack.take();
+        if let Some(cur) = last_ack { let _ = deliver_ack(&mut inner, &shared, &cur); }
     }
 }
 
-fn push_with_backpressure<S: MultiplexedCdcStream>(
-    inner: &mut S,
-    shared: &SharedChannel,
-    item: Result<CdcEvent, ConnectorError>,
-) -> bool {
-    let mut item = Some(item);
-    let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+fn push_with_backpressure<S: MultiplexedCdcStream>(inner: &mut S, shared: &SharedChannel, ev: CdcEvent) -> LoopStep {
+    let mut item = Some(ev);
+    let mut st = shared.lock();
     loop {
-        if st.consumer_dropped {
-            if let Some(Err(e)) = item.take() {
-                record_terminal_err(&mut st, e);
-            }
-            return false;
-        }
+        if st.consumer_dropped { return LoopStep::Dropped; }
         if let Some(cur) = st.pending_ack.take() {
             drop(st);
-            if let Err(err) = inner.ack_cursor(&cur) {
-                let mut g = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
-                record_terminal_err(&mut g, err);
-                shared.notify_consumer(&mut g);
-                return false;
-            }
-            st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if !deliver_ack(inner, shared, &cur) { return LoopStep::Errored; }
+            st = shared.lock();
             continue;
         }
         if let Some(cmd) = st.ctrl.pop_front() {
             drop(st);
             handle_ctrl_cmd(inner, cmd);
-            st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st = shared.lock();
             continue;
         }
         if st.queue.len() < shared.capacity {
-            st.queue.push_back(item.take().expect("pending item"));
+            st.queue.push_back(Ok(item.take().expect("pending event")));
             shared.notify_consumer(&mut st);
-            return true;
+            return LoopStep::Continue;
         }
-        // Channel full: sleep on Condvar and wake immediately when consumer pops, acks, sends CtrlCmd, or drops.
         st.reader_waiting = true;
         st = shared.wake_reader.wait(st).unwrap_or_else(|e| e.into_inner());
         st.reader_waiting = false;

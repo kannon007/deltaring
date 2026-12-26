@@ -3,15 +3,17 @@
 
 #![forbid(unsafe_code)]
 
-use deltaring_connector::TableId;
+use deltaring_connector::{IcebergPartitionFieldSpec, TableId};
 use deltaring_core::deterministic_hash64;
 
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::{decode_manifest_list, encode_manifest_list, ManifestListEntry};
 use crate::lakehouse::iceberg_meta::hash_commit_artifact;
-use crate::lakehouse::iceberg_model::IcebergTableState;
+use crate::lakehouse::iceberg_model::{
+    IcebergField, IcebergSchema, IcebergTableState, TableMetadataV2,
+};
 use crate::lakehouse::iceberg_partition::{
-    compute_partition_summaries, try_encode_partitioned_manifest_file,
+    compute_partition_summaries, resolve_partition_fields, try_encode_partitioned_manifest_file,
 };
 use crate::lakehouse::iceberg_rest_client::{
     IcebergRestClient, RestCommitOutcome, RestLoadTableResponse,
@@ -22,6 +24,82 @@ pub(crate) use crate::lakehouse::iceberg_rest_stage::{
     RestTokenPayload, StagedRestEpoch,
 };
 use crate::lakehouse::storage::SyncObjectBackend;
+
+/// Loads latest REST table metadata, computes evolved Iceberg schema fields, and commits the
+/// DDL update with full schema/field-id/spec CAS assertions inside a bounded `409 Conflict`
+/// reload + re-diff retry loop (or creates the table if it does not yet exist).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_rest_schema_evolution_with_retry<C, R>(
+    client: &IcebergRestClient,
+    table_id: &TableId,
+    partition_specs: &[IcebergPartitionFieldSpec],
+    location_opt: Option<&str>,
+    last_conflict_retries: &mut usize,
+    mut compute_fields: C,
+    mut on_loaded: R,
+) -> Result<TableMetadataV2, LakehouseError>
+where
+    C: FnMut(Option<&TableMetadataV2>) -> Result<(Vec<IcebergField>, i32), LakehouseError>,
+    R: FnMut(&RestLoadTableResponse) -> Result<(), LakehouseError>,
+{
+    *last_conflict_retries = 0;
+    let max_retries = client.max_commit_retries();
+    for attempt in 0..max_retries {
+        let prev = match client.load_table(&table_id.namespace, &table_id.name)? {
+            Some(loaded) => {
+                on_loaded(&loaded)?;
+                Some(loaded.metadata)
+            }
+            None => None,
+        };
+        let (ice_fields, last_col_id) = compute_fields(prev.as_ref())?;
+        let Some(meta) = prev else {
+            let ice_schema = IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: ice_fields };
+            let (_, pspec, _) = resolve_partition_fields(&ice_schema, partition_specs)?;
+            match client.create_table(&table_id.namespace, &table_id.name, &ice_schema, Some(&pspec), location_opt) {
+                Ok(resp) => {
+                    on_loaded(&resp)?;
+                    return Ok(resp.metadata);
+                }
+                Err(LakehouseError::Transport(ref msg))
+                    if msg.contains("HTTP 409") && attempt + 1 < max_retries =>
+                {
+                    *last_conflict_retries += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        if meta
+            .schemas
+            .iter()
+            .find(|s| s.schema_id == meta.current_schema_id)
+            .is_some_and(|s| s.fields == ice_fields)
+        {
+            return Ok(meta);
+        }
+        let next_sid = meta.schemas.iter().map(|s| s.schema_id).max().map_or(0, |m| m + 1);
+        let new_schema = IcebergSchema { schema_type: "struct".into(), schema_id: next_sid, fields: ice_fields };
+        let (reqs, updates) = build_schema_evolution_commit(&meta, &new_schema, last_col_id);
+        match client.commit_table_classified(&table_id.namespace, &table_id.name, &reqs, &updates) {
+            RestCommitOutcome::Committed(updated) => {
+                on_loaded(updated.as_ref())?;
+                return Ok(updated.metadata);
+            }
+            RestCommitOutcome::Conflict if attempt + 1 < max_retries => {
+                *last_conflict_retries += 1;
+            }
+            RestCommitOutcome::Conflict => {
+                return Err(LakehouseError::OptimisticLockConflict {
+                    expected_version: meta.current_schema_id.max(0) as u64,
+                    next_version: next_sid.max(0) as u64,
+                });
+            }
+            RestCommitOutcome::Rejected4xx(e) | RestCommitOutcome::Ambiguous(e) => return Err(e),
+        }
+    }
+    Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 })
+}
 
 fn delete_attempt_manifests(
     backend: &dyn SyncObjectBackend,
@@ -168,7 +246,7 @@ where
         } else {
             None
         };
-        let (reqs, updates) = build_snapshot_commit(&meta.table_uuid, parent_sid, schema_upd, &snap);
+        let (reqs, updates) = build_snapshot_commit(&meta, parent_sid, schema_upd, &snap);
         match client.commit_table_classified(&table_id.namespace, &table_id.name, &reqs, &updates) {
             RestCommitOutcome::Committed(resp) => {
                 let _ = refresh_or_get_backend(Some(resp.as_ref()))?;

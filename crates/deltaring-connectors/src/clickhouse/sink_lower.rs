@@ -11,14 +11,63 @@ use deltaring_connector::{ChangelogBatch, RowKind, ORDERED_OP_COLUMN};
 use crate::clickhouse::ClickHouseEngine;
 use crate::error::LakehouseError;
 
-pub(crate) fn next_version_slice_from(row_seq: &mut u64, epoch_id: u64, count: usize) -> Result<Vec<u64>, LakehouseError> {
-    if count == 0 { return Ok(Vec::new()); }
-    let last_seq = row_seq.checked_add((count - 1) as u64)
-        .filter(|&end| end <= u64::from(u32::MAX))
-        .ok_or_else(|| LakehouseError::InvalidInput(format!(
-            "ClickHouse epoch {epoch_id} row_seq exceeds u32::MAX ({row_seq})"
-        )))?;
-    let base = epoch_id.wrapping_shl(32);
+pub(crate) const MAX_CH_EPOCH_ROW_SEQ: u64 = 0x00FF_FFFF;
+
+/// Extracts the retry attempt from a ClickHouse `txn_label`:
+/// - `dr_<p:x>_<t:x>_<e:x>_r<attempt:x>` uses radix 16 (matching `deterministic_txn_label_attempt`)
+/// - `deltaring_p<p>_t<t>_e<e>_r<attempt>` (or other `*_r<digits>`) uses radix 10
+/// - Labels without a valid `_r<attempt>` suffix default to `0`.
+///
+/// Fails closed if the parsed attempt exceeds `u8::MAX` (255).
+pub(crate) fn parse_txn_label_attempt(txn_label: &str) -> Result<u8, LakehouseError> {
+    let Some((_, suffix)) = txn_label.rsplit_once("_r") else {
+        return Ok(0);
+    };
+    let radix = if txn_label.starts_with("dr_") { 16 } else { 10 };
+    if suffix.is_empty() || !suffix.chars().all(|c| c.is_digit(radix)) {
+        return Ok(0);
+    }
+    let parsed = u32::from_str_radix(suffix, radix).map_err(|_| {
+        LakehouseError::InvalidInput(format!(
+            "ClickHouse txn_label '{txn_label}' retry attempt exceeds u8::MAX ({})",
+            u8::MAX
+        ))
+    })?;
+    u8::try_from(parsed).map_err(|_| {
+        LakehouseError::InvalidInput(format!(
+            "ClickHouse txn_label '{txn_label}' retry attempt {parsed} exceeds u8::MAX ({})",
+            u8::MAX
+        ))
+    })
+}
+
+/// Packs `(epoch_id: u32, attempt: u8, row_seq: u24)` into strictly monotonic `UInt64` versions:
+/// `(epoch_id << 32) | (u64::from(attempt) << 24) | row_seq`.
+/// Fails closed on `epoch_id > u32::MAX` or `row_seq > 0x00FF_FFFF` (`16,777,215`).
+pub(crate) fn next_version_slice_from(
+    row_seq: &mut u64,
+    epoch_id: u64,
+    attempt: u8,
+    count: usize,
+) -> Result<Vec<u64>, LakehouseError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if epoch_id > u64::from(u32::MAX) {
+        return Err(LakehouseError::InvalidInput(format!(
+            "ClickHouse epoch_id {epoch_id} exceeds u32::MAX ({})",
+            u32::MAX
+        )));
+    }
+    let last_seq = row_seq
+        .checked_add((count - 1) as u64)
+        .filter(|&end| end <= MAX_CH_EPOCH_ROW_SEQ)
+        .ok_or_else(|| {
+            LakehouseError::InvalidInput(format!(
+                "ClickHouse epoch {epoch_id} row_seq exceeds 24-bit max {MAX_CH_EPOCH_ROW_SEQ} ({row_seq})"
+            ))
+        })?;
+    let base = (epoch_id << 32) | (u64::from(attempt) << 24);
     let mut out = Vec::with_capacity(count);
     for seq in *row_seq..=last_seq {
         out.push(base | seq);
@@ -144,25 +193,14 @@ pub(crate) fn attach_engine_columns(
                 .map(Some)
         }
         ClickHouseEngine::VersionedCollapsingMergeTree { sign_column, version_column } => {
-            if batch.schema().index_of(&version_column).is_ok() {
-                return append_columns(
-                    batch,
-                    vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))],
-                )
-                .map(Some);
-            }
-            if signs.iter().any(|&s| s < 0) {
+            if batch.schema().index_of(&version_column).is_err() {
                 return Err(LakehouseError::InvalidInput(format!(
-                    "VersionedCollapsingMergeTree requires input version column '{version_column}' for -1 retractions"
+                    "VersionedCollapsingMergeTree requires explicit input version column '{version_column}'"
                 )));
             }
-            let vers = next_versions(epoch_id, batch.num_rows())?;
             append_columns(
                 batch,
-                vec![
-                    (sign_column, DataType::Int8, Arc::new(Int8Array::from(signs))),
-                    (version_column, DataType::UInt64, Arc::new(UInt64Array::from(vers))),
-                ],
+                vec![(sign_column, DataType::Int8, Arc::new(Int8Array::from(signs)))],
             )
             .map(Some)
         }

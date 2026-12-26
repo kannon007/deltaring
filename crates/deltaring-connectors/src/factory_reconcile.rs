@@ -162,10 +162,18 @@ pub fn open_sink_as_batch_source(
                 }
                 _ => None,
             };
+            let sign_col = match &engine {
+                crate::clickhouse::ClickHouseEngine::CollapsingMergeTree { sign_column }
+                | crate::clickhouse::ClickHouseEngine::VersionedCollapsingMergeTree { sign_column, .. } => {
+                    Some(sign_column.clone())
+                }
+                _ => None,
+            };
             let use_final = engine.is_ordered_changelog();
             let src = crate::clickhouse::ClickHouseSource::new(client, pipeline_id)
                 .with_use_final(use_final)
-                .with_hidden_internal_cols(hidden, del_col);
+                .with_hidden_internal_cols(hidden, del_col)
+                .with_sign_positive_filter_col(sign_col);
             Ok(Box::new(src))
         }
         #[cfg(not(feature = "olap"))]

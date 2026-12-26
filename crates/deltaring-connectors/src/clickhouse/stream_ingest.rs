@@ -4,6 +4,7 @@
 //! skips `arrow_cast` when a [`RecordBatch`] already uses standard ClickHouse Arrow wire types,
 //! and coalesces schema-compatible batches with deterministic `insert_deduplication_token` replay.
 
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use arrow_array::{
 };
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Schema, TimeUnit};
+use arrow_select::concat::concat_batches;
 
 use crate::clickhouse::{cast_batch_for_clickhouse_arrow, ClickHouseHttpClient};
 use crate::error::LakehouseError;
@@ -202,9 +204,89 @@ impl ClickHouseStreamIngester {
         Ok((wire_schema, total_rows))
     }
 
-    /// Groups `batches` by `target_batch_rows` / `target_batch_bytes` and wire schema, encodes
-    /// into `self.ipc_buf`, posts via `client` with deterministic deduplication tokens, and calls
-    /// [`Self::reset_buf`] after every chunk.
+    /// Encodes the next framing-invariant canonical ArrowStream chunk from `wire_q` into
+    /// `self.ipc_buf`, slicing strictly by `target_batch_rows` and bisecting by canonical row
+    /// count (`rows / 2`) whenever the encoded IPC payload exceeds `target_batch_bytes`.
+    pub(crate) fn encode_next_canonical_chunk(
+        &mut self,
+        wire_q: &mut VecDeque<(RecordBatch, bool)>,
+    ) -> Result<Option<(Arc<Schema>, usize)>, LakehouseError> {
+        while wire_q.front().is_some_and(|(b, _)| b.num_rows() == 0) {
+            wire_q.pop_front();
+        }
+        let Some(first_schema) = wire_q.front().map(|(b, _)| b.schema()) else {
+            return Ok(None);
+        };
+        let max_rows = self.config.target_batch_rows.max(1);
+        let max_bytes = self.config.target_batch_bytes.max(1);
+
+        let mut pieces = Vec::new();
+        let mut any_sliced = false;
+        let mut needed = max_rows;
+        while needed > 0 {
+            let Some((front, _)) = wire_q.front() else {
+                break;
+            };
+            if front.num_rows() == 0 {
+                wire_q.pop_front();
+                continue;
+            }
+            if !same_wire_schema(first_schema.as_ref(), front.schema().as_ref()) {
+                break;
+            }
+            let avail = front.num_rows();
+            if avail <= needed {
+                let (b, sl) = wire_q.pop_front().expect("checked front");
+                any_sliced |= sl;
+                pieces.push(b);
+                needed -= avail;
+            } else {
+                let (b, _) = wire_q.pop_front().expect("checked front");
+                pieces.push(b.slice(0, needed));
+                wire_q.push_front((b.slice(needed, avail - needed), true));
+                any_sliced = true;
+                needed = 0;
+            }
+        }
+        if pieces.is_empty() {
+            self.reset_buf();
+            return Ok(None);
+        }
+        let candidate = if pieces.len() == 1 && !any_sliced {
+            pieces.pop().expect("single unsliced piece")
+        } else {
+            concat_batches(&first_schema, &pieces)?
+        };
+        let total_cand_rows = candidate.num_rows();
+        let mut cur_rows = total_cand_rows;
+        let (wire_schema, encoded_rows) = loop {
+            let slice = if cur_rows == total_cand_rows {
+                candidate.clone()
+            } else {
+                // Re-compact sliced variable-length buffers so encoded IPC size matches a standalone batch.
+                concat_batches(&first_schema, &[candidate.slice(0, cur_rows)])?
+            };
+            let (ws, er) = match self.encode_batches_into_buf(std::slice::from_ref(&slice)) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.reset_buf();
+                    return Err(e);
+                }
+            };
+            if self.ipc_buf.len() <= max_bytes || cur_rows <= 1 {
+                break (ws, er);
+            }
+            cur_rows /= 2;
+        };
+        if cur_rows < total_cand_rows {
+            wire_q.push_front((candidate.slice(cur_rows, total_cand_rows - cur_rows), true));
+        }
+        Ok(Some((wire_schema, encoded_rows)))
+    }
+
+    /// Slices `batches` into framing-invariant canonical chunks respecting both `target_batch_rows`
+    /// and `target_batch_bytes`, posts strictly to the active ClickHouse endpoint (no write failover)
+    /// with deterministic deduplication tokens, and calls [`Self::reset_buf`] after every chunk.
     pub fn ingest_batches(
         &mut self,
         client: &mut ClickHouseHttpClient,
@@ -213,44 +295,11 @@ impl ClickHouseStreamIngester {
         batches: &[RecordBatch],
         dedup_token: Option<&str>,
     ) -> Result<u64, LakehouseError> {
-        let max_rows = self.config.target_batch_rows.max(1);
-        let max_bytes = self.config.target_batch_bytes.max(1);
+        let mut wire_q = enqueue_wire_batches(batches)?;
         let mut total_rows = 0u64;
         let mut chunk_idx = 0usize;
-        let mut start = 0usize;
 
-        while start < batches.len() {
-            if batches[start].num_rows() == 0 {
-                start += 1;
-                continue;
-            }
-            let anchor_schema = batches[start].schema();
-            let mut group_rows = batches[start].num_rows();
-            let mut group_bytes = batches[start].get_array_memory_size();
-            let mut end = start + 1;
-
-            while end < batches.len() {
-                let next = &batches[end];
-                if next.num_rows() == 0 {
-                    end += 1;
-                    continue;
-                }
-                if !same_wire_schema(anchor_schema.as_ref(), next.schema().as_ref()) {
-                    break;
-                }
-                let next_rows = next.num_rows();
-                let next_bytes = next.get_array_memory_size();
-                if group_rows.saturating_add(next_rows) > max_rows
-                    || group_bytes.saturating_add(next_bytes) > max_bytes
-                {
-                    break;
-                }
-                group_rows += next_rows;
-                group_bytes += next_bytes;
-                end += 1;
-            }
-
-            let (wire_schema, encoded_rows) = self.encode_batches_into_buf(&batches[start..end])?;
+        while let Some((wire_schema, encoded_rows)) = self.encode_next_canonical_chunk(&mut wire_q)? {
             if encoded_rows > 0 {
                 let query = build_insert_arrow_stream_sql(database, table, wire_schema.as_ref());
                 let tok_owned = dedup_token.map(|t| {
@@ -264,7 +313,7 @@ impl ClickHouseStreamIngester {
                     }
                 }
                 let send_res =
-                    client.post_with_failover(&params, "application/octet-stream", &self.ipc_buf);
+                    client.post_single_endpoint(&params, "application/octet-stream", &self.ipc_buf);
                 self.reset_buf();
                 let _ = send_res?;
                 total_rows += encoded_rows as u64;
@@ -272,11 +321,27 @@ impl ClickHouseStreamIngester {
             } else {
                 self.reset_buf();
             }
-            start = end;
         }
 
         Ok(total_rows)
     }
+}
+
+pub(crate) fn enqueue_wire_batches(
+    batches: &[RecordBatch],
+) -> Result<VecDeque<(RecordBatch, bool)>, LakehouseError> {
+    let mut q = VecDeque::with_capacity(batches.len());
+    for b in batches {
+        if b.num_rows() == 0 {
+            continue;
+        }
+        if let Some(casted) = maybe_cast_batch(b)? {
+            q.push_back((casted, false));
+        } else {
+            q.push_back((b.clone(), false));
+        }
+    }
+    Ok(q)
 }
 
 #[inline]

@@ -1971,7 +1971,10 @@ fn iceberg_rest_sink_treats_negative_one_current_snapshot_sentinel_as_none() {
         reqs[0],
         serde_json::json!([
             { "type": "assert-table-uuid", "uuid": table_uuid },
-            { "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null }
+            { "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": null },
+            { "type": "assert-current-schema-id", "current-schema-id": 0 },
+            { "type": "assert-last-assigned-field-id", "last-assigned-field-id": 2 },
+            { "type": "assert-default-spec-id", "default-spec-id": 0 }
         ])
     );
 }

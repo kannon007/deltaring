@@ -18,6 +18,7 @@ pub mod iceberg_compact;
 mod iceberg_compact_commit;
 mod iceberg_compact_exec;
 pub mod iceberg_compact_gc;
+mod iceberg_gc_guard;
 pub mod iceberg_delete;
 mod iceberg_delete_part;
 mod iceberg_fold;

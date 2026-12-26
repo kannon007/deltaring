@@ -30,6 +30,7 @@ pub struct ClickHouseSource {
     use_final: bool,
     hidden_cols: Vec<String>,
     is_deleted_filter_col: Option<String>,
+    sign_positive_filter_col: Option<String>,
     batch_size: usize,
     cached_info: Option<ClickHouseTableInfo>,
     planned_ranges: Option<PlannedRangeCache>,
@@ -39,8 +40,8 @@ impl ClickHouseSource {
     pub fn new(client: ClickHouseHttpClient, pipeline_id: u32) -> Self {
         Self {
             client, pipeline_id, use_final: false, hidden_cols: Vec::new(),
-            is_deleted_filter_col: None, batch_size: 65_536, cached_info: None,
-            planned_ranges: None,
+            is_deleted_filter_col: None, sign_positive_filter_col: None,
+            batch_size: 65_536, cached_info: None, planned_ranges: None,
         }
     }
 
@@ -50,6 +51,10 @@ impl ClickHouseSource {
     pub fn with_hidden_internal_cols(mut self, cols: Vec<String>, is_deleted_col: Option<String>) -> Self {
         self.hidden_cols = cols;
         self.is_deleted_filter_col = is_deleted_col;
+        self
+    }
+    pub fn with_sign_positive_filter_col(mut self, sign_col: Option<String>) -> Self {
+        self.sign_positive_filter_col = sign_col;
         self
     }
 
@@ -75,9 +80,12 @@ impl ClickHouseSource {
     }
 
     fn base_where_pred(&self) -> Option<String> {
-        self.is_deleted_filter_col
-            .as_ref()
-            .map(|c| format!("`{}` = 0", c.replace('`', "``")))
+        match (&self.is_deleted_filter_col, &self.sign_positive_filter_col) {
+            (Some(d), Some(s)) => Some(format!("`{}` = 0 AND `{}` > 0", d.replace('`', "``"), s.replace('`', "``"))),
+            (Some(d), None) => Some(format!("`{}` = 0", d.replace('`', "``"))),
+            (None, Some(s)) => Some(format!("`{}` > 0", s.replace('`', "``"))),
+            (None, None) => None,
+        }
     }
 
     fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> Result<String, ConnectorError> {

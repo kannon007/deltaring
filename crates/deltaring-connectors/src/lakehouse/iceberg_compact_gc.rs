@@ -14,10 +14,12 @@ use deltaring_ring::{export_batches_to_parquet_with_metadata, ParquetFloatEncodi
 
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::{decode_manifest_list, ManifestDataFile, ManifestEntryRecord};
-use crate::lakehouse::iceberg_backend::{
-    load_latest_metadata_from_backend, parse_metadata_version_from_key,
-};
+use crate::lakehouse::iceberg_backend::load_latest_metadata_from_backend;
 use crate::lakehouse::iceberg_compact::{compact_iceberg_table, IcebergCompactionConfig};
+use crate::lakehouse::iceberg_gc_guard::{
+    advance_version_hint_monotonic, assert_hint_not_ahead, collect_verified_orphan_candidates,
+    read_version_hint,
+};
 use crate::lakehouse::iceberg_model::{IcebergMetadataLogEntry, IcebergTableState};
 use crate::lakehouse::iceberg_partition::decode_partitioned_manifest_file;
 use crate::lakehouse::iceberg_stats::extract_iceberg_file_stats;
@@ -187,7 +189,7 @@ pub fn expire_snapshots_and_gc_orphans(
         let meta_json = serde_json::to_vec_pretty(&next_meta)?;
         match backend.put_if_absent(&meta_rel, &meta_json, cur_v, next_v) {
             Ok(()) => {
-                let _ = backend.put("metadata/version-hint.text", format!("{next_v}\n").as_bytes());
+                let _ = advance_version_hint_monotonic(backend.as_ref(), next_v, false);
                 cur_v = next_v;
                 meta = next_meta;
                 break;
@@ -210,18 +212,8 @@ pub fn expire_snapshots_and_gc_orphans(
 
     // 2. Build exact reachable relative-path set across ALL retained snapshots,
     // `metadata_log` entries, and `v{hint..=cur_v}` so a lagging `version-hint.text` can never brick the table.
-    let prior_hint_v: Option<u64> = backend
-        .get_if_exists("metadata/version-hint.text")?
-        .and_then(|raw| std::str::from_utf8(&raw).ok().and_then(|s| s.trim().parse::<u64>().ok()))
-        .filter(|&v| v > 0);
-    if let Some(hv) = prior_hint_v {
-        if hv > cur_v {
-            return Err(LakehouseError::OptimisticLockConflict {
-                expected_version: cur_v,
-                next_version: hv,
-            });
-        }
-    }
+    let prior_hint_v = read_version_hint(backend.as_ref())?;
+    assert_hint_not_ahead(prior_hint_v, cur_v)?;
     let mut live_paths: HashSet<String> = HashSet::new();
     live_paths.insert("metadata/version-hint.text".into());
     live_paths.insert(format!("metadata/v{cur_v}.metadata.json"));
@@ -274,51 +266,19 @@ pub fn expire_snapshots_and_gc_orphans(
         }
     }
 
-    // List `metadata/` BEFORE advancing `version-hint.text` or deleting anything so a concurrent
-    // writer that already committed `v{n > cur_v}` aborts GC fail-closed instead of losing data.
-    let meta_objects = backend.list_prefix("metadata/")?;
-    if let Some(newer_v) = meta_objects
-        .iter()
-        .filter(|o| o.key.starts_with("metadata/"))
-        .filter_map(|o| parse_metadata_version_from_key(&o.key))
-        .find(|&v| v > cur_v)
-    {
-        return Err(LakehouseError::OptimisticLockConflict {
-            expected_version: cur_v,
-            next_version: newer_v,
-        });
-    }
-
-    // Advance `version-hint.text` to `cur_v` BEFORE deleting any older metadata/orphan files so a
-    // lagging hint can never point at a deleted version. Never regress `version-hint.text` backwards.
-    if !dry_run && prior_hint_v.is_none_or(|hv| hv < cur_v) {
-        backend.put("metadata/version-hint.text", format!("{cur_v}\n").as_bytes())?;
-    }
-
-    // 3. Scan `data/` and `metadata/` and delete unreferenced orphan files older than `orphan_min_age_ms`
-    let data_objects = backend.list_prefix("data/")?;
-    let mut deleted_orphan_files = 0usize;
-    for (prefix, objects) in [("data/", data_objects), ("metadata/", meta_objects)] {
-        for obj in objects {
-            if !obj.key.starts_with(prefix) || live_paths.contains(&obj.key) {
-                continue;
-            }
-            let age_ok = if orphan_min_age_ms == 0 {
-                true
-            } else {
-                obj.last_modified_ms
-                    .is_some_and(|mt| now_ms.saturating_sub(mt) >= orphan_min_age_ms as i64)
-            };
-            if !age_ok {
-                continue;
-            }
-            if obj.key.ends_with(".tmp") && orphan_min_age_ms > 0 {
-                continue;
-            }
-            if !dry_run {
-                backend.delete(&obj.key)?;
-            }
-            deleted_orphan_files += 1;
+    // 3. Data-before-metadata scan, monotonic hint advance, and pre-delete dual metadata check.
+    let candidates = collect_verified_orphan_candidates(
+        backend.as_ref(),
+        cur_v,
+        &live_paths,
+        orphan_min_age_ms,
+        now_ms,
+        dry_run,
+    )?;
+    let deleted_orphan_files = candidates.len();
+    if !dry_run {
+        for key in &candidates {
+            backend.delete(key)?;
         }
     }
 

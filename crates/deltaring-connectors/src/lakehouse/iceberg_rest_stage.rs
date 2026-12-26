@@ -29,13 +29,22 @@ use crate::lakehouse::iceberg_partition::{
 use crate::lakehouse::storage::SyncObjectBackend;
 use deltaring_ring::ParquetFloatEncoding;
 
+fn push_metadata_cas_requirements(reqs: &mut Vec<Value>, meta: &TableMetadataV2) {
+    reqs.push(json!({ "type": "assert-current-schema-id", "current-schema-id": meta.current_schema_id }));
+    reqs.push(json!({ "type": "assert-last-assigned-field-id", "last-assigned-field-id": meta.last_column_id }));
+    reqs.push(json!({ "type": "assert-default-spec-id", "default-spec-id": meta.default_spec_id }));
+}
+
 pub(crate) fn build_schema_evolution_commit(
-    table_uuid: &str,
+    meta: &TableMetadataV2,
     new_schema: &IcebergSchema,
     last_col_id: i32,
 ) -> (Vec<Value>, Vec<Value>) {
+    let mut reqs = Vec::with_capacity(4);
+    reqs.push(json!({ "type": "assert-table-uuid", "uuid": meta.table_uuid }));
+    push_metadata_cas_requirements(&mut reqs, meta);
     (
-        vec![json!({ "type": "assert-table-uuid", "uuid": table_uuid })],
+        reqs,
         vec![
             json!({ "action": "add-schema", "schema": new_schema, "last-column-id": last_col_id }),
             json!({ "action": "set-current-schema", "schema-id": new_schema.schema_id }),
@@ -44,15 +53,15 @@ pub(crate) fn build_schema_evolution_commit(
 }
 
 pub(crate) fn build_snapshot_commit(
-    table_uuid: &str,
+    meta: &TableMetadataV2,
     parent_sid: Option<i64>,
     schema_update: Option<(&IcebergSchema, i32)>,
     snap: &IcebergSnapshot,
 ) -> (Vec<Value>, Vec<Value>) {
-    let reqs = vec![
-        json!({ "type": "assert-table-uuid", "uuid": table_uuid }),
-        json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_sid }),
-    ];
+    let mut reqs = Vec::with_capacity(5);
+    reqs.push(json!({ "type": "assert-table-uuid", "uuid": meta.table_uuid }));
+    reqs.push(json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_sid }));
+    push_metadata_cas_requirements(&mut reqs, meta);
     let mut updates = Vec::with_capacity(4);
     if let Some((schema, last_col_id)) = schema_update {
         updates.push(json!({ "action": "add-schema", "schema": schema, "last-column-id": last_col_id }));

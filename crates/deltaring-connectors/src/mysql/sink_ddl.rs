@@ -1,7 +1,9 @@
 //! MySQL & Derivative DDL Renderer (`CREATE TABLE` & Online `ALTER TABLE`).
 
 use arrow_schema::{DataType, Field, Schema};
-use deltaring_connector::{extract_logical_type, ColumnEvolution, LogicalType};
+use deltaring_connector::{
+    extract_logical_type, with_logical_type, ColumnEvolution, LogicalType, LOGICAL_TYPE_META_KEY,
+};
 
 use super::compat::MysqlServerCapabilities;
 use super::source::quote_mysql_ident;
@@ -180,7 +182,11 @@ pub fn render_mysql_alter_table_sql_with_caps(
                 let (is_pk, nullable, next_f) = match col_pos {
                     Some(i) => {
                         let c = &cols[i];
-                        let f = Field::new(&c.name, to.clone(), c.nullable).with_metadata(c.field.metadata().clone());
+                        let mut meta = c.field.metadata().clone();
+                        if extract_logical_type(&c.field).is_some_and(|lt| !mysql_logical_type_compatible(lt, to)) {
+                            meta.remove(LOGICAL_TYPE_META_KEY);
+                        }
+                        let f = Field::new(&c.name, to.clone(), c.nullable).with_metadata(meta);
                         (c.is_pk || is_pk_name, c.nullable, f)
                     }
                     None => (is_pk_name, true, Field::new(name, to.clone(), true)),
@@ -208,6 +214,13 @@ pub fn render_mysql_alter_table_sql_with_caps(
                 stmts.push(format!("ALTER TABLE {qdb}.{qtbl} MODIFY COLUMN {} {ty} {nn}", quote_mysql_ident(name)?));
                 if let Some(i) = col_pos {
                     cols[i].sql_type_override = Some(ty);
+                    cols[i].field = if *to <= 8_000 {
+                        with_logical_type(cols[i].field.clone(), LogicalType::Varchar(*to))
+                    } else {
+                        let mut meta = cols[i].field.metadata().clone();
+                        meta.remove(LOGICAL_TYPE_META_KEY);
+                        cols[i].field.clone().with_metadata(meta)
+                    };
                     cols[i].is_pk = is_pk;
                 }
             }
@@ -280,6 +293,22 @@ fn init_folded_cols(target_schema: Option<&Schema>, pk_columns: &[String]) -> Ve
         .unwrap_or_default()
 }
 
+fn mysql_logical_type_compatible(lt: LogicalType, to: &DataType) -> bool {
+    match lt {
+        LogicalType::Varchar(_) | LogicalType::Char(_) | LogicalType::DecimalVar | LogicalType::Uuid => false,
+        LogicalType::UInt64 => matches!(to, DataType::UInt64),
+        LogicalType::TimestampLtz => matches!(to, DataType::Timestamp(_, Some(_))),
+        LogicalType::Json | LogicalType::Bson | LogicalType::Variant | LogicalType::Xml | LogicalType::TimeTz | LogicalType::Inet => {
+            matches!(to, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+        }
+        LogicalType::Geometry => matches!(
+            to,
+            DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_)
+                | DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        ),
+    }
+}
+
 fn format_folded_col_def(
     col: &FoldedColDef,
     is_pk: bool,
@@ -295,4 +324,58 @@ fn format_folded_col_def(
     }
     let nn = if is_pk || !col.nullable { "NOT NULL" } else { "NULL" };
     Ok((ty, nn))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r7_rl_1_widen_type_strips_incompatible_logical_meta_and_widen_length_updates_field() {
+        let base = Schema::new(vec![
+            with_logical_type(Field::new("v", DataType::Utf8, true), LogicalType::Varchar(16)),
+            with_logical_type(Field::new("c", DataType::Utf8, true), LogicalType::Char(10)),
+            with_logical_type(Field::new("d", DataType::Decimal128(18, 4), true), LogicalType::DecimalVar),
+            with_logical_type(Field::new("j", DataType::Utf8, true), LogicalType::Json),
+        ]);
+        let caps8 = MysqlServerCapabilities::from_handshake("8.0.36");
+        let stmts = render_mysql_alter_table_sql_with_caps(
+            "db",
+            "t",
+            Some(&base),
+            &[],
+            &[
+                ColumnEvolution::WidenType { name: "v".into(), from: DataType::Utf8, to: DataType::Utf8View },
+                ColumnEvolution::WidenType { name: "c".into(), from: DataType::Utf8, to: DataType::Utf8View },
+                ColumnEvolution::WidenType { name: "d".into(), from: DataType::Decimal128(18, 4), to: DataType::Decimal128(38, 4) },
+                ColumnEvolution::WidenType { name: "j".into(), from: DataType::Utf8, to: DataType::LargeUtf8 },
+            ],
+            caps8,
+        )
+        .unwrap();
+        assert_eq!(stmts[0], "ALTER TABLE `db`.`t` MODIFY COLUMN `v` TEXT NULL");
+        assert_eq!(stmts[1], "ALTER TABLE `db`.`t` MODIFY COLUMN `c` TEXT NULL");
+        assert_eq!(stmts[2], "ALTER TABLE `db`.`t` MODIFY COLUMN `d` DECIMAL(38, 4) NULL");
+        assert_eq!(stmts[3], "ALTER TABLE `db`.`t` MODIFY COLUMN `j` JSON NULL");
+
+        let base2 = Schema::new(vec![
+            with_logical_type(Field::new("a", DataType::Utf8, false), LogicalType::Varchar(16)),
+        ]);
+        let stmts57 = render_mysql_alter_table_sql_with_caps(
+            "db",
+            "t",
+            Some(&base2),
+            &[],
+            &[
+                ColumnEvolution::WidenLength { name: "a".into(), from: 16, to: 100 },
+                ColumnEvolution::RenameColumn { from: "a".into(), to: "b".into() },
+                ColumnEvolution::WidenType { name: "b".into(), from: DataType::Utf8, to: DataType::Utf8View },
+            ],
+            MysqlServerCapabilities::from_handshake("5.7.44"),
+        )
+        .unwrap();
+        assert_eq!(stmts57[0], "ALTER TABLE `db`.`t` MODIFY COLUMN `a` VARCHAR(100) NOT NULL");
+        assert_eq!(stmts57[1], "ALTER TABLE `db`.`t` CHANGE COLUMN `a` `b` VARCHAR(100) NOT NULL");
+        assert_eq!(stmts57[2], "ALTER TABLE `db`.`t` MODIFY COLUMN `b` TEXT NOT NULL");
+    }
 }

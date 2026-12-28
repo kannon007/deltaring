@@ -368,7 +368,11 @@ pub fn render_olap_alter_table_sql_with_keys(
                 stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {sql_ty} {null_kw}"));
             }
             ColumnEvolution::WidenLength { name, to, .. } => {
-                let (cname, ty) = (validate_olap_ident(name)?, if *to > 65_533 { "STRING".into() } else { format!("VARCHAR({to})") });
+                let cname = validate_olap_ident(name)?;
+                if is_key(cname) && *to > 65_533 {
+                    return Err(LakehouseError::InvalidInput(format!("cannot widen OLAP key/hash column '{cname}' to {to} (> 65533; STRING forbidden)")));
+                }
+                let ty = if *to > 65_533 { "STRING".into() } else { format!("VARCHAR({to})") };
                 let null_kw = if find_field_ci(existing, cname).is_none_or(|f| f.is_nullable()) { "NULL" } else { "NOT NULL" };
                 stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {ty} {null_kw}"));
             }
@@ -463,5 +467,33 @@ mod tests {
         assert!(doris_ddl.contains("`ts_ms` DATETIME(3) NULL"), "got {doris_ddl}");
         assert!(doris_ddl.contains("`ts_us` DATETIME(6) NOT NULL"), "got {doris_ddl}");
         assert!(doris_ddl.contains("`ts_ns` DATETIME(6) NULL"), "got {doris_ddl}");
+    }
+
+    #[test]
+    fn r7_rl_5_widen_length_over_65533_rejects_key_and_allows_non_key() {
+        let schema = Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]);
+        let key_err = render_olap_alter_table_sql_with_keys(
+            OlapDialect::Doris,
+            "db",
+            "tbl",
+            Some(&schema),
+            &["ID".into()],
+            &[ColumnEvolution::WidenLength { name: "id".into(), from: 64, to: 70_000 }],
+        );
+        assert!(matches!(key_err, Err(LakehouseError::InvalidInput(_))), "expected InvalidInput, got {key_err:?}");
+
+        let ok = render_olap_alter_table_sql_with_keys(
+            OlapDialect::Doris,
+            "db",
+            "tbl",
+            Some(&schema),
+            &["id".into()],
+            &[ColumnEvolution::WidenLength { name: "payload".into(), from: 64, to: 70_000 }],
+        )
+        .unwrap();
+        assert_eq!(ok, vec!["ALTER TABLE `db`.`tbl` MODIFY COLUMN `payload` STRING NULL"]);
     }
 }

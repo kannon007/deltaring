@@ -309,14 +309,21 @@ pub(super) fn map_dump_err(e: MysqlError) -> ConnectorError {
 }
 
 pub(super) fn parse_host_port(raw: &str, default_port: u16) -> Option<(String, u16)> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
+    crate::tcp_util::split_host_port(raw, default_port).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_host_port;
+
+    #[test]
+    fn r7_rl_6_parse_host_port_handles_ipv6_and_rejects_bad_ports() {
+        assert_eq!(parse_host_port("::1", 3306), Some(("::1".into(), 3306)));
+        assert_eq!(parse_host_port("2001:db8::1", 3306), Some(("2001:db8::1".into(), 3306)));
+        assert_eq!(parse_host_port("[::1]:3307", 3306), Some(("::1".into(), 3307)));
+        assert_eq!(parse_host_port("db.local:3307", 3306), Some(("db.local".into(), 3307)));
+        assert_eq!(parse_host_port("db.local", 3306), Some(("db.local".into(), 3306)));
+        assert_eq!(parse_host_port("", 3306), None);
+        assert_eq!(parse_host_port("db.local:badport", 3306), None);
     }
-    if let Some((h, p)) = trimmed.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Some((h.to_string(), port));
-        }
-    }
-    Some((trimmed.to_string(), default_port))
 }

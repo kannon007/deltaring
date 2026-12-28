@@ -21,7 +21,9 @@ use crate::pg_wal::pgoutput::{
     TupleField,
 };
 use crate::pg_wal::query_wire::PgQueryClient;
-use crate::pg_wal::toast_cache::{staged_upsert_bytes, StagedToastOp, MAX_STAGED_TOAST_BYTES};
+use crate::pg_wal::toast_cache::{
+    shed_other_txns_for_budget, staged_upsert_bytes, StagedToastOp, MAX_STAGED_TOAST_BYTES,
+};
 use crate::pg_wal::wire::{encode_standby_status_update, StandbyStatusUpdate};
 
 /// Stages a TOAST cache mutation for `xid` (or applies immediately when `xid` is `None`) in
@@ -65,7 +67,21 @@ pub(super) fn stage_toast(
     if next_total > MAX_STAGED_TOAST_BYTES {
         let target = txn.approx_bytes().saturating_sub(next_total - MAX_STAGED_TOAST_BYTES);
         txn.evict_to_target(subxid, target);
-        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
+        let cur_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
+        if cur_total > MAX_STAGED_TOAST_BYTES {
+            let freed = shed_other_txns_for_budget(&mut entry.staged_toast, x, cur_total - MAX_STAGED_TOAST_BYTES);
+            let after_shed = cur_total.saturating_sub(freed);
+            if after_shed > MAX_STAGED_TOAST_BYTES {
+                let txn_mut = entry.staged_toast.entry(x).or_default();
+                let x_before = txn_mut.approx_bytes();
+                txn_mut.collapse_to_clear_all();
+                entry.staged_toast_bytes = after_shed.saturating_sub(x_before);
+            } else {
+                entry.staged_toast_bytes = after_shed;
+            }
+        } else {
+            entry.staged_toast_bytes = cur_total;
+        }
     } else {
         entry.staged_toast_bytes = next_total;
     }

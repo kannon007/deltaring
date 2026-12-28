@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 
 mod csv;
+mod tracker;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "formats")]
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{ConnectorError, OpaqueCursor};
@@ -23,6 +24,7 @@ use crate::lakehouse::files_hive::parse_hive_path_segments;
 #[cfg(feature = "formats")]
 pub(crate) use csv::ActiveCsvFile;
 pub(crate) use csv::infer_csv_schema;
+pub(crate) use tracker::{extract_files_resume_cursor, FilesEmitTracker};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct FilesSplitCursor {
@@ -36,82 +38,6 @@ pub(crate) struct FilesSplitCursor {
     pub emit_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental: Option<FilesIncrementalCursor>,
-}
-
-/// Append-only emission ledger backing `O(1)` `v: 2` incremental `SplitCursor`s with lossless
-/// warm mid-poll resume extraction (never reconstructing seen keys from `discovered_objects`).
-#[derive(Default)]
-pub(crate) struct FilesEmitTracker {
-    emitted_log: Vec<(String, String, Option<i64>)>,
-    key_to_seq: HashMap<String, u64>,
-    cached_inc: Mutex<Option<(u64, FilesIncrementalCursor)>>,
-}
-
-impl FilesEmitTracker {
-    pub(crate) fn clear(&mut self) {
-        self.emitted_log.clear();
-        self.key_to_seq.clear();
-        *self.cached_inc.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
-    pub(crate) fn record_emitted(&mut self, key: &str, mtime_ms: Option<i64>) -> u64 {
-        if let Some(&seq) = self.key_to_seq.get(key) {
-            let idx = (seq - 1) as usize;
-            if self.emitted_log.get(idx).is_some_and(|(_, _, mt)| *mt == mtime_ms) {
-                return seq;
-            }
-        }
-        let seq = self.emitted_log.len() as u64 + 1;
-        self.emitted_log.push((key.to_string(), key_hash128_hex(key), mtime_ms));
-        self.key_to_seq.insert(key.to_string(), seq);
-        seq
-    }
-
-    pub(crate) fn match_emit_seq(&self, sc: &FilesSplitCursor) -> Option<u64> {
-        let seq = sc.emit_seq?;
-        let idx = usize::try_from(seq.checked_sub(1)?).ok()?;
-        let (k, _, mt) = self.emitted_log.get(idx)?;
-        (k == &sc.last_key && *mt == sc.last_mtime_ms).then_some(seq)
-    }
-
-    fn build_resume_cursor(
-        &self,
-        seq: u64,
-        base_inc: Option<&FilesIncrementalCursor>,
-    ) -> Option<OpaqueCursor> {
-        let seq_usize = usize::try_from(seq).ok()?;
-        if seq_usize > self.emitted_log.len() {
-            return None;
-        }
-        let mut guard = self.cached_inc.lock().unwrap_or_else(|e| e.into_inner());
-        let (start, mut inc) = match guard.as_ref() {
-            Some((cached_seq, cached)) if *cached_seq <= seq => {
-                (usize::try_from(*cached_seq).ok()?, cached.clone())
-            }
-            _ => (0usize, base_inc.cloned().unwrap_or_else(FilesIncrementalCursor::new_v3)),
-        };
-        for (k, h, mt) in &self.emitted_log[start..seq_usize] {
-            inc.record_object_with_hash(k, h, *mt).ok()?;
-        }
-        *guard = Some((seq, inc.clone()));
-        inc.to_opaque().ok()
-    }
-}
-
-pub(crate) fn extract_files_resume_cursor(
-    cursor_bytes: &[u8],
-    base_inc: Option<&FilesIncrementalCursor>,
-    tracker: &FilesEmitTracker,
-) -> Option<OpaqueCursor> {
-    let parsed: FilesSplitCursor = serde_json::from_slice(cursor_bytes).ok()?;
-    if parsed.v == 1 {
-        return parsed.incremental.and_then(|inc| inc.to_opaque().ok());
-    }
-    if parsed.v != 2 || !parsed.is_incremental {
-        return None;
-    }
-    let seq = tracker.match_emit_seq(&parsed)?;
-    tracker.build_resume_cursor(seq, base_inc)
 }
 
 /// Strips `norm_prefix` at a segment boundary (`prefix/`), normalizing backslashes to `/`.

@@ -19,7 +19,7 @@ use crate::snowflake::client::{deterministic_request_id, SnowflakeClient};
 use crate::snowflake::sql::{
     build_inspect_columns_sql, format_arrow_sql_literal, parse_info_schema_columns,
     parse_info_schema_table_names, qualify_table, render_create_table_sql,
-    render_delete_by_key_sql, render_direct_merge_sql, render_evolve_table_sql,
+    render_delete_by_key_sql, render_direct_merge_sql, render_evolve_table_sql_with_schema,
     render_insert_values_sql, sanitize_stage_token, SF_MAX_IN_LIST_ITEMS,
 };
 use crate::snowflake::stage_upload::{
@@ -213,7 +213,7 @@ impl SinkSchemaAdmin for SnowflakeSink {
             }
             TableSchemaPlan::Evolve(actions) => {
                 let resolved = resolve_canonical_evolutions(self.target_schema.as_ref(), actions);
-                for (idx, sql) in render_evolve_table_sql(&self.database, &self.schema, &self.sf_table, &resolved).into_iter().enumerate() {
+                for (idx, sql) in render_evolve_table_sql_with_schema(&self.database, &self.schema, &self.sf_table, self.target_schema.as_deref(), &resolved).into_iter().enumerate() {
                     let rid = deterministic_request_id(
                         &format!("ddl_evolve:{}:{}:{}:{sql}", self.database, self.schema, self.sf_table),
                         idx as u64,
@@ -338,5 +338,119 @@ impl TransactionalTableSink for SnowflakeSink {
             for k in keys { s3.delete(&k)?; }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
+
+    use arrow_schema::DataType;
+    use deltaring_connector::{ColumnEvolution, DropPolicySpec, RedactedString};
+    use rand_core::OsRng;
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use rsa::RsaPrivateKey;
+    use serde_json::{json, Value};
+
+    use super::*;
+
+    #[test]
+    fn r7_rl_2_apply_plan_evolve_preserves_variant_type_from_target_schema() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let stmts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stmts_bg = Arc::clone(&stmts);
+        let srv = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let hdr_end = loop {
+                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                    match stream.read(&mut buf) { Ok(0) | Err(_) => break usize::MAX, Ok(n) => raw.extend_from_slice(&buf[..n]) }
+                };
+                if hdr_end == usize::MAX { continue; }
+                let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+                let clen: usize = hdr.lines()
+                    .find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.trim().parse().ok()))
+                    .unwrap_or(0);
+                while raw.len() < hdr_end + clen {
+                    match stream.read(&mut buf) { Ok(0) | Err(_) => break, Ok(n) => raw.extend_from_slice(&buf[..n]) }
+                }
+                let body: Value = serde_json::from_slice(&raw[hdr_end..raw.len().min(hdr_end + clen)]).unwrap_or(Value::Null);
+                let sql = body.get("statement").and_then(Value::as_str).unwrap_or("").to_string();
+                let resp = if sql.to_ascii_uppercase().contains("INFORMATION_SCHEMA.COLUMNS") {
+                    json!({
+                        "resultSetMetaData": { "numRows": 1, "rowType": [
+                            { "name": "COLUMN_NAME", "type": "text" },
+                            { "name": "DATA_TYPE", "type": "text" },
+                            { "name": "IS_NULLABLE", "type": "text" },
+                            { "name": "NUMERIC_PRECISION", "type": "fixed" },
+                            { "name": "NUMERIC_SCALE", "type": "fixed" },
+                            { "name": "TABLE_SCHEMA", "type": "text" },
+                            { "name": "TABLE_NAME", "type": "text" }
+                        ] },
+                        "data": [["PAYLOAD", "VARIANT", "YES", null, null, "PUBLIC", "EVENTS"]]
+                    })
+                } else {
+                    stmts_bg.lock().unwrap().push(sql);
+                    json!({ "statementHandle": "h1", "resultSetMetaData": { "numRows": 0, "rowType": [] }, "data": [] })
+                };
+                let b = serde_json::to_vec(&resp).unwrap();
+                let out = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len());
+                let _ = stream.write_all(out.as_bytes());
+                let _ = stream.write_all(&b);
+                let _ = stream.flush();
+            }
+        });
+        let key = RsaPrivateKey::new(&mut OsRng, 1024).expect("rsa");
+        let pem = key.to_pkcs8_pem(LineEnding::LF).expect("pem").to_string();
+        let cfg = SnowflakeSinkConfig {
+            account: "xy12345.us-east-1.aws".into(),
+            user: "svc_test".into(),
+            role: None,
+            warehouse: Some("WH".into()),
+            database: "DB".into(),
+            schema: "PUBLIC".into(),
+            table_name: Some("EVENTS".into()),
+            private_key_path: None,
+            private_key_pem: Some(RedactedString::new(&pem)),
+            load_mode: SnowflakeLoadMode::DirectSql,
+            external_stage: None,
+            s3: None,
+            max_sql_rows_per_stmt: 16,
+            drop_column_policy: DropPolicySpec::KeepNullable,
+            require_exact_once: false,
+            endpoint_override: Some(format!("http://{addr}")),
+            connect_timeout_ms: 2_000,
+            io_timeout_ms: 5_000,
+            tls: None,
+        };
+        let tbl = TableId::new("PUBLIC", "EVENTS");
+        let mut sink = SnowflakeSink::from_config(&cfg, &tbl, &[], 1).expect("sink");
+        assert!(sink.inspect_table(&tbl).expect("inspect").is_some());
+        sink.apply_plan(&tbl, &TableSchemaPlan::Evolve(vec![ColumnEvolution::WidenType {
+            name: "PAYLOAD".into(),
+            from: DataType::Utf8View,
+            to: DataType::Utf8,
+        }])).expect("evolve");
+        stop.store(true, Ordering::Release);
+        srv.join().unwrap();
+        let captured = stmts.lock().unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured[0].contains("SET DATA TYPE VARIANT"), "expected VARIANT preserved, got: {}", captured[0]);
     }
 }

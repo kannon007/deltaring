@@ -6,6 +6,8 @@ use super::{entry_bytes, BoundedToastCache, CachedRow, FastHashMap, DEFAULT_TOAS
 
 /// Byte budget for per-table / per-transaction staged TOAST state (`4 MiB`).
 pub(crate) const MAX_STAGED_TOAST_BYTES: usize = DEFAULT_TOAST_CACHE_MAX_BYTES;
+/// Per-txn ceiling on distinct savepoint `ClearAll` barriers (`24 KiB`) before escalating to `cleared_all`.
+pub(crate) const MAX_CLEAR_BARRIERS: usize = 1024;
 const STAGED_ENTRY_OVERHEAD: usize = 32;
 const STACK_KEY_OVERHEAD: usize = 24;
 const STACK_FRAME_OVERHEAD: usize = 24;
@@ -125,8 +127,25 @@ impl TxnStagedToast {
         self.record_clear_seq(Some(subxid), seq);
     }
 
+    /// Converts outer-txn (`None`) `Some(row)` payloads into `None` tombstones (never deleting keys,
+    /// so committed `toast_cache` cannot serve stale reads) until `approx_bytes <= target_bytes`.
+    fn shed_outer_payloads_to_target(&mut self, target_bytes: usize) {
+        if self.approx_bytes <= target_bytes { return; }
+        for stack in self.staged_stacks.values_mut() {
+            for (entry_sx, _, val) in stack.iter_mut() {
+                if self.approx_bytes <= target_bytes { return; }
+                if entry_sx.is_none() {
+                    if let Some(row) = val.take() {
+                        self.approx_bytes = self.approx_bytes.saturating_sub(row.heap_bytes());
+                    }
+                }
+            }
+        }
+    }
+
     /// Brings `approx_bytes <= target_bytes`, collapsing `prefer_subxid` and then highest
-    /// remaining savepoints into revertible barriers before falling back to `collapse_to_clear_all`.
+    /// remaining savepoints into revertible barriers before shedding outer payloads to tombstones.
+    /// Escalates to irreversible `collapse_to_clear_all` only for outer overflow or barrier spam.
     pub(crate) fn evict_to_target(&mut self, prefer_subxid: Option<u64>, target_bytes: usize) {
         if self.approx_bytes <= target_bytes { return; }
         if let Some(sx) = prefer_subxid {
@@ -134,6 +153,12 @@ impl TxnStagedToast {
         }
         while self.approx_bytes > target_bytes {
             let Some(max_sx) = self.subxid_keys.keys().copied().max() else {
+                if prefer_subxid.is_some() && self.clear_seq_by_subxid.len() <= MAX_CLEAR_BARRIERS {
+                    if !self.staged_stacks.is_empty() {
+                        self.shed_outer_payloads_to_target(target_bytes);
+                    }
+                    return;
+                }
                 self.collapse_to_clear_all();
                 return;
             };
@@ -172,7 +197,9 @@ impl TxnStagedToast {
         }
         let seq = self.alloc_op_seq();
         self.record_clear_seq(subxid, seq);
-        if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
+        if self.clear_seq_by_subxid.len() > MAX_CLEAR_BARRIERS {
+            self.collapse_to_clear_all();
+        } else if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
             self.evict_to_target(subxid, MAX_STAGED_TOAST_BYTES);
         }
     }
@@ -214,7 +241,9 @@ impl TxnStagedToast {
                 self.approx_bytes = self.approx_bytes.saturating_add(subxid_key_mem(pk_len));
             }
         }
-        if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
+        if self.clear_seq_by_subxid.len() > MAX_CLEAR_BARRIERS {
+            self.collapse_to_clear_all();
+        } else if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
             self.evict_to_target(subxid, MAX_STAGED_TOAST_BYTES);
         }
     }
@@ -286,4 +315,43 @@ impl TxnStagedToast {
             self.evict_to_target(None, MAX_STAGED_TOAST_BYTES);
         }
     }
+}
+
+/// Sheds bytes from transactions other than `keep_xid` until `excess` is recovered or none remain.
+/// Collapses savepoints to barriers, then tombstones outer payloads without setting `cleared_all`,
+/// escalating to `collapse_to_clear_all` (retaining the map entry) only if non-payload bytes remain.
+pub(crate) fn shed_other_txns_for_budget(
+    staged: &mut FastHashMap<u64, TxnStagedToast>,
+    keep_xid: u64,
+    mut excess: usize,
+) -> usize {
+    let mut total_freed = 0usize;
+    while excess > 0 {
+        let Some(victim_xid) = staged
+            .iter()
+            .filter(|(&x, t)| x != keep_xid && t.approx_bytes() > 0)
+            .max_by_key(|(_, t)| t.approx_bytes())
+            .map(|(&x, _)| x)
+        else {
+            break;
+        };
+        let Some(other) = staged.get_mut(&victim_xid) else { break; };
+        let before = other.approx_bytes();
+        let target = before.saturating_sub(excess);
+        while other.approx_bytes() > target {
+            let Some(max_sx) = other.subxid_keys.keys().copied().max() else { break; };
+            other.collapse_subxid_to_clear(max_sx);
+        }
+        if other.approx_bytes() > target && !other.staged_stacks.is_empty() {
+            other.shed_outer_payloads_to_target(target);
+        }
+        if other.approx_bytes() > target {
+            other.collapse_to_clear_all();
+        }
+        let freed = before.saturating_sub(other.approx_bytes());
+        if freed == 0 { break; }
+        excess = excess.saturating_sub(freed);
+        total_freed = total_freed.saturating_add(freed);
+    }
+    total_freed
 }

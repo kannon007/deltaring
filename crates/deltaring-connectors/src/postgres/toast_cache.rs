@@ -11,7 +11,8 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 mod staged;
 pub(crate) use staged::{
-    staged_upsert_bytes, StagedToastLookup, TxnStagedToast, MAX_STAGED_TOAST_BYTES,
+    shed_other_txns_for_budget, staged_upsert_bytes, StagedToastLookup, TxnStagedToast,
+    MAX_STAGED_TOAST_BYTES,
 };
 
 use crate::pg_wal::pgoutput::PgRelation;
@@ -439,5 +440,92 @@ mod tests {
         outer_ov.stage_upsert(None, b"k_big".to_vec(), mk(&big));
         assert!(outer_ov.cleared_all);
         assert_eq!(outer_ov.approx_bytes(), 0);
+    }
+
+    #[test]
+    fn r7_rl_3_savepoint_barrier_sheds_outer_payloads_and_bounds_cross_txn_spam() {
+        let rel = PgRelation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "docs".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let mk = |s: &[u8]| {
+            CachedRow::from_tuple_varlena(&[TupleField::Text(b"1"), TupleField::Text(s)], Some(&rel), None)
+        };
+        let mut cache = BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES);
+        cache.insert(b"committed".to_vec(), mk(b"keep_me"));
+        cache.insert(b"k_outer".to_vec(), mk(b"stale_committed_outer"));
+
+        // (a) Cross-txn pressure (target=0) on subxid=42 retains !cleared_all and restores on abort.
+        let mut txn_a = TxnStagedToast::default();
+        txn_a.stage_clear_all(Some(42));
+        txn_a.evict_to_target(Some(42), 0);
+        assert!(!txn_a.cleared_all);
+        txn_a.abort_subxid(42);
+        assert_eq!(txn_a.approx_bytes(), 0);
+        assert_eq!(txn_a.lookup(b"committed"), StagedToastLookup::NotStaged);
+
+        // (b) Outer ~4 MiB + stage_clear_all(Some(42)) keeps !cleared_all, tombstones outer (no stale read), preserves committed.
+        let base_overhead = mk(b"").heap_bytes() + b"k_outer".len() + 24 + 24;
+        let big_outer = vec![b'O'; MAX_STAGED_TOAST_BYTES - base_overhead - 16];
+        let mut txn_b = TxnStagedToast::default();
+        txn_b.stage_upsert(None, b"k_outer".to_vec(), mk(&big_outer));
+        assert!(!txn_b.cleared_all, "outer payload sized just under 4 MiB must fit");
+        assert!(txn_b.approx_bytes() <= MAX_STAGED_TOAST_BYTES);
+        txn_b.stage_clear_all(Some(42));
+        assert!(!txn_b.cleared_all, "savepoint ClearAll over 4 MiB outer must stay revertible");
+        assert!(txn_b.approx_bytes() <= MAX_STAGED_TOAST_BYTES);
+        assert_eq!(txn_b.lookup(b"k_outer"), StagedToastLookup::Evicted);
+        txn_b.abort_subxid(42);
+        assert_eq!(txn_b.lookup(b"committed"), StagedToastLookup::NotStaged);
+        assert_eq!(txn_b.lookup(b"k_outer"), StagedToastLookup::Evicted, "tombstone prevents stale committed read");
+        txn_b.apply_to_cache(&mut cache);
+        assert_eq!(cache.get(b"committed").unwrap().get(1), Some(CachedColRef::Text(b"keep_me")));
+        assert!(cache.get(b"k_outer").is_none());
+
+        // (c) Exceeding MAX_CLEAR_BARRIERS escalates cleanly to cleared_all = true.
+        let mut spam = TxnStagedToast::default();
+        for sx in 0..=staged::MAX_CLEAR_BARRIERS as u64 {
+            spam.stage_clear_all(Some(sx));
+        }
+        assert!(spam.cleared_all);
+        assert_eq!(spam.approx_bytes(), 0);
+
+        // (d) Concurrent B_1..B_N savepoint barriers while Txn A holds ~4 MiB stay strictly <= budget via shed_other_txns_for_budget.
+        let mut map = FastHashMap::default();
+        let mut hold = TxnStagedToast::default();
+        hold.stage_upsert(None, b"a_big".to_vec(), mk(&big_outer));
+        let mut total = hold.approx_bytes();
+        map.insert(1u64, hold);
+        for bx in 2..=20u64 {
+            let t = map.entry(bx).or_default();
+            let before = t.approx_bytes();
+            t.stage_clear_all(Some(42));
+            let mut cur = total.saturating_sub(before).saturating_add(t.approx_bytes());
+            if cur > MAX_STAGED_TOAST_BYTES {
+                let freed = shed_other_txns_for_budget(&mut map, bx, cur - MAX_STAGED_TOAST_BYTES);
+                cur = cur.saturating_sub(freed);
+            }
+            total = cur;
+            assert!(total <= MAX_STAGED_TOAST_BYTES);
+        }
+        assert!(!map[&1].cleared_all, "outer payload tombstoning must preserve !cleared_all");
+        assert_eq!(map[&1].lookup(b"a_big"), StagedToastLookup::Evicted);
+
+        // Barrier-only fallback escalates victim to collapse_to_clear_all() while keeping its map entry.
+        let mut barrier_map = FastHashMap::default();
+        let mut v = TxnStagedToast::default();
+        v.stage_clear_all(Some(7));
+        barrier_map.insert(1u64, v);
+        let freed = shed_other_txns_for_budget(&mut barrier_map, 2, 100);
+        assert!(freed > 0);
+        assert!(barrier_map.contains_key(&1));
+        assert!(barrier_map[&1].cleared_all);
+        assert_eq!(barrier_map[&1].approx_bytes(), 0);
     }
 }

@@ -4,10 +4,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use datafusion_common::tree_node::{Transformed, TreeNode};
-use datafusion_common::Column;
-use datafusion_expr::{BinaryExpr, Expr as DfExpr, LogicalPlan, Operator};
+use arrow_schema::DataType;
+use datafusion_expr::{Expr as DfExpr, LogicalPlan};
 use deltaring_ring::OperatorCartridge;
+
+mod post;
+use post::{lower_post_window_expr, PostWindowCtx};
 
 use crate::error::PlanError;
 use crate::expr::{DlqSafeExpr, LiteralValue, NamedExpr, VectorProjectFilterConfig};
@@ -69,7 +71,7 @@ pub(crate) fn lower_window_agg_plan(
     let input_schema = br.schema.as_ref().expect("window input schema");
 
     let mut key_cols = Vec::new();
-    let mut win_spec: Option<(String, WindowKind)> = None;
+    let mut win_spec: Option<(String, String, &DataType, WindowKind)> = None;
     for ge in &agg.group_expr {
         match ge {
             DfExpr::Column(c) => key_cols.push(c.name.clone()),
@@ -91,7 +93,7 @@ pub(crate) fn lower_window_agg_plan(
                         .map_err(|_| PlanError::SqlCompile(format!("window timestamp column '{}' not found in table", ts_c.name)))?
                         .data_type();
                     let size = extract_duration_literal(&sf.args[1], ts_dt)?;
-                    win_spec = Some((ts_c.name.clone(), WindowKind::Tumbling { size }));
+                    win_spec = Some((ge.schema_name().to_string(), ts_c.name.clone(), ts_dt, WindowKind::Tumbling { size }));
                 } else if is_hop {
                     let DfExpr::Column(ts_c) = &sf.args[0] else {
                         return Err(PlanError::SqlCompile("HOP first arg must be timestamp column".into()));
@@ -102,7 +104,7 @@ pub(crate) fn lower_window_agg_plan(
                         .data_type();
                     let slide = extract_duration_literal(&sf.args[1], ts_dt)?;
                     let size = extract_duration_literal(&sf.args[2], ts_dt)?;
-                    win_spec = Some((ts_c.name.clone(), WindowKind::Sliding { size, slide }));
+                    win_spec = Some((ge.schema_name().to_string(), ts_c.name.clone(), ts_dt, WindowKind::Sliding { size, slide }));
                 } else {
                     return Err(PlanError::SqlCompile(format!("unsupported GROUP BY function '{fn_name}'; expected TUMBLE or HOP")));
                 }
@@ -110,7 +112,7 @@ pub(crate) fn lower_window_agg_plan(
             other => return Err(PlanError::SqlCompile(format!("unsupported GROUP BY expr: {other}"))),
         }
     }
-    let (ts_col, window_type) = win_spec.ok_or_else(|| {
+    let (win_schema_name, ts_col, ts_dt, window_type) = win_spec.ok_or_else(|| {
         PlanError::SqlCompile("GROUP BY requires an event-time TUMBLE(...) or HOP(...) window function".into())
     })?;
     if key_cols.is_empty() {
@@ -193,13 +195,20 @@ pub(crate) fn lower_window_agg_plan(
     let payload = serde_json::to_vec(&win_cfg).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
     dag.push_node("event_time_window", r, w, false, payload);
 
+    let post_ctx = PostWindowCtx {
+        win_schema_name: &win_schema_name,
+        ts_col: &win_cfg.timestamp_column,
+        ts_dt,
+        window_type: &win_cfg.window_type,
+        agg_map: &agg_name_map,
+    };
     let mut post_preds = Vec::new();
-    for hp in having_preds { post_preds.push(lower_post_window_expr(hp, &agg_name_map)?); }
+    for hp in having_preds { post_preds.push(lower_post_window_expr(hp, &post_ctx)?); }
     let mut final_projs = Vec::new();
     if let Some(exprs) = post_projs {
         for e in exprs {
             final_projs.push(NamedExpr {
-                expr: lower_post_window_expr(e, &agg_name_map)?,
+                expr: lower_post_window_expr(e, &post_ctx)?,
                 alias: expr_output_alias(e),
             });
         }
@@ -211,51 +220,6 @@ pub(crate) fn lower_window_agg_plan(
         })?;
     }
     Ok(dag.finish(pipeline_id, pipeline_name, schema_version))
-}
-
-fn lower_post_window_expr(e: &DfExpr, agg_map: &BTreeMap<String, String>) -> Result<DlqSafeExpr, PlanError> {
-    let rewritten = e
-        .clone()
-        .transform_up(|node| match node {
-            DfExpr::Column(c) => {
-                if let Some(mapped) = agg_map.get(&c.name) {
-                    return Ok(Transformed::yes(DfExpr::Column(Column::new_unqualified(mapped.clone()))));
-                }
-                let lc = c.name.to_ascii_lowercase();
-                if lc.starts_with("tumble_start(")
-                    || lc.starts_with("hop_start(")
-                    || lc.starts_with("tumble(")
-                    || lc.starts_with("hop(")
-                {
-                    return Ok(Transformed::yes(DfExpr::Column(Column::new_unqualified("window_start"))));
-                }
-                if lc.starts_with("tumble_end(") || lc.starts_with("hop_end(") {
-                    return Ok(Transformed::yes(DfExpr::Column(Column::new_unqualified("window_end"))));
-                }
-                Ok(Transformed::no(DfExpr::Column(c)))
-            }
-            DfExpr::ScalarFunction(sf) => {
-                let n = sf.func.name().to_ascii_lowercase();
-                if n == "tumble_start" || n == "hop_start" || n == "tumble" || n == "hop" {
-                    return Ok(Transformed::yes(DfExpr::Column(Column::new_unqualified("window_start"))));
-                }
-                if n == "tumble_end" || n == "hop_end" {
-                    return Ok(Transformed::yes(DfExpr::Column(Column::new_unqualified("window_end"))));
-                }
-                Ok(Transformed::no(DfExpr::ScalarFunction(sf)))
-            }
-            DfExpr::Between(b) => {
-                let ge = DfExpr::BinaryExpr(BinaryExpr::new(b.expr.clone(), Operator::GtEq, b.low));
-                let le = DfExpr::BinaryExpr(BinaryExpr::new(b.expr, Operator::LtEq, b.high));
-                let conj = DfExpr::BinaryExpr(BinaryExpr::new(Box::new(ge), Operator::And, Box::new(le)));
-                let out = if b.negated { DfExpr::Not(Box::new(conj)) } else { conj };
-                Ok(Transformed::yes(out))
-            }
-            other => Ok(Transformed::no(other)),
-        })
-        .map_err(|er| PlanError::SqlCompile(er.to_string()))?
-        .data;
-    from_df_expr(&rewritten).map_err(|er| PlanError::SqlCompile(er.to_string()))
 }
 
 pub(crate) fn lower_row_number_plan(

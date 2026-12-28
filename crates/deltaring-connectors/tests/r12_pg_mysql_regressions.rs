@@ -150,7 +150,7 @@ mod pg_r12 {
                 let _ = read_frontend_frame(&mut s).unwrap();
                 write_pg_frame(&mut s, b'Z', b"I");
             }
-            // 4) AuthOk(0) followed by SASL(10) -> premature 'Z' (must reset auth_ok & reject!)
+            // 4) AuthOk(0) followed by SASL(10) (must reject immediately without sending 'p'!)
             {
                 let (mut s, _) = listener.accept().unwrap();
                 read_startup_packet(&mut s);
@@ -158,8 +158,10 @@ mod pg_r12 {
                 let mut sasl = 10i32.to_be_bytes().to_vec();
                 sasl.extend_from_slice(b"SCRAM-SHA-256\0\0");
                 write_pg_frame(&mut s, b'R', &sasl);
-                let _ = read_frontend_frame(&mut s).unwrap();
-                write_pg_frame(&mut s, b'Z', b"I");
+                assert!(
+                    read_frontend_frame(&mut s).is_none(),
+                    "client must close without sending 'p' after AuthOk -> SASL"
+                );
             }
             // 5) Full valid SCRAM-SHA-256 (10 -> 11 -> 12 with verified ServerSignature -> 0 -> Z) MUST succeed!
             {

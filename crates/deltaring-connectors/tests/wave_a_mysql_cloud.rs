@@ -309,6 +309,8 @@ fn split_startup_tolerates_restricted_oceanbase_polardb_and_mysql8_proxy() {
             MockReply::Err(1298, "Unknown or incorrect time zone".into())
         } else if sql.starts_with("SET sql_mode") {
             MockReply::Err(1227, "Access denied; restricted OceanBase proxy".into())
+        } else if sql == "SELECT @@sql_mode" {
+            MockReply::Rows(vec!["@@sql_mode".into()], vec![vec![Some("STRICT_TRANS_TABLES".into())]])
         } else if sql == "SELECT 1" {
             MockReply::Rows(vec!["1".into()], vec![vec![Some("1".into())]])
         } else {
@@ -317,6 +319,7 @@ fn split_startup_tolerates_restricted_oceanbase_polardb_and_mysql8_proxy() {
     });
     let mut ob_client = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", ob_port, "ob", None)).unwrap();
     assert_eq!(ob_client.server_flavor(), MysqlServerFlavor::OceanBase);
+    assert!(!ob_client.no_backslash_escapes());
     let qr = ob_client.query("SELECT 1").unwrap();
     assert_eq!(qr.rows[0][0].as_deref(), Some(b"1".as_slice()));
     drop(ob_client);
@@ -328,6 +331,7 @@ fn split_startup_tolerates_restricted_oceanbase_polardb_and_mysql8_proxy() {
             STMT_SET_NAMES_UTF8MB4,
             STMT_SET_TIME_ZONE_UTC,
             STMT_STRIP_NO_BACKSLASH_ESCAPES,
+            "SELECT @@sql_mode",
             "SELECT 1",
         ]
     );
@@ -336,17 +340,25 @@ fn split_startup_tolerates_restricted_oceanbase_polardb_and_mysql8_proxy() {
     let (pb_port, pb_seen, pb_h) = spawn_query_mock("8.0.2-X-Cluster-8.4.19", |sql| {
         if sql.starts_with("SET sql_mode") {
             MockReply::Err(1238, "Variable 'sql_mode' is read only on proxy".into())
+        } else if sql == "SELECT @@sql_mode" {
+            MockReply::Rows(vec!["@@sql_mode".into()], vec![vec![Some("".into())]])
         } else {
             MockReply::Ok
         }
     });
     let pb_client = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", pb_port, "pb", None)).unwrap();
     assert_eq!(pb_client.server_flavor(), MysqlServerFlavor::PolarDb);
+    assert!(!pb_client.no_backslash_escapes());
     drop(pb_client);
     pb_h.join().unwrap();
     assert_eq!(
         *pb_seen.lock().unwrap(),
-        vec![STMT_SET_NAMES_UTF8MB4, STMT_SET_TIME_ZONE_UTC, STMT_STRIP_NO_BACKSLASH_ESCAPES]
+        vec![
+            STMT_SET_NAMES_UTF8MB4,
+            STMT_SET_TIME_ZONE_UTC,
+            STMT_STRIP_NO_BACKSLASH_ESCAPES,
+            "SELECT @@sql_mode",
+        ]
     );
 
     // 2c. MySQL 8 behind restricted proxy rejects combined SET -> auto-falls back to 3 split statements
@@ -355,12 +367,18 @@ fn split_startup_tolerates_restricted_oceanbase_polardb_and_mysql8_proxy() {
             MockReply::Err(1064, "proxy does not allow chained SET NAMES".into())
         } else if sql.starts_with("SET sql_mode") {
             MockReply::Err(1227, "proxy forbids SET sql_mode".into())
+        } else if sql == "SELECT @@sql_mode" {
+            MockReply::Rows(
+                vec!["@@sql_mode".into()],
+                vec![vec![Some("STRICT_TRANS_TABLES,NO_BACKSLASH_ESCAPES".into())]],
+            )
         } else {
             MockReply::Ok
         }
     });
     let m8_client = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", m8_port, "u", None)).unwrap();
     assert_eq!(m8_client.server_flavor(), MysqlServerFlavor::Mysql8);
+    assert!(m8_client.no_backslash_escapes());
     drop(m8_client);
     m8_h.join().unwrap();
     assert_eq!(
@@ -370,6 +388,7 @@ fn split_startup_tolerates_restricted_oceanbase_polardb_and_mysql8_proxy() {
             STMT_SET_NAMES_UTF8MB4,
             STMT_SET_TIME_ZONE_UTC,
             STMT_STRIP_NO_BACKSLASH_ESCAPES,
+            "SELECT @@sql_mode",
         ]
     );
 

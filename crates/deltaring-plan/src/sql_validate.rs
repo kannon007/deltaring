@@ -20,7 +20,10 @@ use crate::expr::{DlqSafeExpr, NamedExpr};
 use crate::stdlib_quant::WindowAggKind;
 
 mod rn;
-pub(crate) use rn::resolve_row_number_projections;
+pub(crate) use rn::{
+    collect_used_sql_idents, disambiguate_wildcard_rn_dedup, is_pushed_rn_inner_proj,
+    resolve_row_number_projections,
+};
 
 /// Returns `true` when `projs` contains any computed or renamed projection (not pure `col AS col`).
 pub(crate) fn has_non_trivial_projection(projs: &Option<Vec<NamedExpr>>) -> bool {
@@ -235,9 +238,24 @@ fn outer_projection_from_inner(items: &[SelectItem]) -> Result<Vec<SelectItem>, 
     Ok(out)
 }
 
+/// Allocates a collision-free internal SQL identifier not present in `used`.
+pub(crate) fn pick_unique_internal_alias(base: &str, used: &BTreeSet<String>) -> String {
+    let mut idx = 0usize;
+    loop {
+        let cand = if idx == 0 { base.to_string() } else { format!("{base}_{idx}") };
+        if !used.contains(&cand) && !used.contains(&cand.to_ascii_lowercase()) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
 /// Rewrites `SELECT ... FROM t ... QUALIFY <pred>` directly at the AST level (zero SQL string
 /// slicing) so outer `SELECT` projects output aliases only and string literals are never mangled.
-pub(crate) fn rewrite_qualify_if_present(mut stmt: Statement) -> Result<Statement, PlanError> {
+pub(crate) fn rewrite_qualify_if_present(
+    mut stmt: Statement,
+    used: &BTreeSet<String>,
+) -> Result<Statement, PlanError> {
     let has_qualify = matches!(
         &stmt,
         Statement::Query(q) if matches!(q.body.as_ref(), SetExpr::Select(s) if s.qualify.is_some())
@@ -268,7 +286,7 @@ pub(crate) fn rewrite_qualify_if_present(mut stmt: Statement) -> Result<Statemen
             } else {
                 (*right, *left)
             };
-            let alias = Ident::new("__dr_rn");
+            let alias = Ident::new(pick_unique_internal_alias("__dr_rn", used));
             let pred = SqlExpr::BinaryOp {
                 left: Box::new(SqlExpr::Identifier(alias.clone())),
                 op: BinaryOperator::Eq,
@@ -277,7 +295,7 @@ pub(crate) fn rewrite_qualify_if_present(mut stmt: Statement) -> Result<Statemen
             (SelectItem::ExprWithAlias { expr: win_expr, alias }, pred)
         }
         other => {
-            let alias = Ident::new("__dr_qualify_pred");
+            let alias = Ident::new(pick_unique_internal_alias("__dr_qualify_pred", used));
             let pred = SqlExpr::Identifier(alias.clone());
             (SelectItem::ExprWithAlias { expr: other, alias }, pred)
         }
@@ -286,6 +304,7 @@ pub(crate) fn rewrite_qualify_if_present(mut stmt: Statement) -> Result<Statemen
         inner_sel.projection.push(inner_alias_expr);
     }
 
+    let subq_alias = Ident::new(pick_unique_internal_alias("__dr_q", used));
     let mut tmpl_stmts = Parser::parse_sql(
         &GenericDialect {},
         "SELECT __dr_x FROM (SELECT 1) __dr_q WHERE __dr_rn = 1",
@@ -297,8 +316,11 @@ pub(crate) fn rewrite_qualify_if_present(mut stmt: Statement) -> Result<Statemen
             outer_sel.projection = outer_projection;
             outer_sel.selection = Some(outer_selection);
             if let Some(twj) = outer_sel.from.first_mut() {
-                if let TableFactor::Derived { ref mut subquery, .. } = twj.relation {
+                if let TableFactor::Derived { ref mut subquery, ref mut alias, .. } = twj.relation {
                     *subquery = inner_query;
+                    if let Some(a) = alias.as_mut() {
+                        a.name = subq_alias;
+                    }
                 }
             }
         }

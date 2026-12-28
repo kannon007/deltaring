@@ -22,7 +22,9 @@ use crate::proto::PipelineTopology;
 use crate::sql_asof::{extract_and_validate_asof_ast, preprocess_asof_sql};
 use crate::sql_stateful::lower_plan_to_topology;
 use crate::sql_stubs::InMemoryContextProvider;
-use crate::sql_validate::rewrite_qualify_if_present;
+use crate::sql_validate::{
+    collect_used_sql_idents, disambiguate_wildcard_rn_dedup, rewrite_qualify_if_present,
+};
 
 /// Compile-time ANSI SQL compiler targeting DeltaRing's linear `PipelineTopology` Protobuf DAG.
 #[derive(Clone, Debug, Default)]
@@ -148,7 +150,10 @@ impl SqlCompiler {
         } else {
             None
         };
-        stmt = rewrite_qualify_if_present(stmt)?;
+        let mut used = collect_used_sql_idents(&self.tables, &stmt);
+        stmt = rewrite_qualify_if_present(stmt, &used)?;
+        used = collect_used_sql_idents(&self.tables, &stmt);
+        disambiguate_wildcard_rn_dedup(&mut stmt, &used);
         let wildcard_explicit_aliases = outer_wildcard_explicit_aliases(&stmt);
 
         let provider = InMemoryContextProvider::new(&self.tables);
@@ -185,7 +190,7 @@ impl SqlCompiler {
     }
 }
 
-fn sql_ident_key(id: &Ident) -> String {
+pub(crate) fn sql_ident_key(id: &Ident) -> String {
     if id.quote_style.is_some() { id.value.clone() } else { id.value.to_ascii_lowercase() }
 }
 

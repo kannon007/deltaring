@@ -20,60 +20,71 @@ pub(crate) struct ValidatedAsOfSpec {
     pub(crate) max_lookback: Option<i64>,
 }
 
-/// Normalizes `AS OF JOIN` (outside quotes) -> `ASOF JOIN` and reports whether the SQL contains
-/// an `AS OF` / `ASOF` join.
-pub(crate) fn preprocess_asof_sql(sql: &str) -> (String, bool) {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len());
-    let mut i = 0usize;
-    let mut in_sq = false;
-    let mut in_dq = false;
-    let mut saw_asof = false;
+fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
 
+/// Returns exclusive end offset for a SQL quote (doubled escapes), `--` comment, or nested `/* */`.
+fn skip_quote_or_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'\'' | b'"' => {
+            let (q, mut p) = (bytes[i], i + 1);
+            while p < bytes.len() {
+                if bytes[p] == q { p += 1; if bytes.get(p) != Some(&q) { return Some(p); } }
+                p += 1;
+            }
+            Some(bytes.len())
+        }
+        b'-' if bytes.get(i + 1) == Some(&b'-') => {
+            let mut p = i + 2;
+            while p < bytes.len() && bytes[p] != b'\n' { p += 1; }
+            Some(p)
+        }
+        b'/' if bytes.get(i + 1) == Some(&b'*') => {
+            let (mut p, mut depth) = (i + 2, 1usize);
+            while p < bytes.len() && depth > 0 {
+                if bytes[p] == b'/' && bytes.get(p + 1) == Some(&b'*') { depth += 1; p += 2; }
+                else if bytes[p] == b'*' && bytes.get(p + 1) == Some(&b'/') { depth -= 1; p += 2; }
+                else { p += 1; }
+            }
+            Some(p)
+        }
+        _ => None,
+    }
+}
+
+fn contains_keyword_outside_quotes(sql: &str, kw: &str) -> bool {
+    let (bytes, kw_b, mut i) = (sql.as_bytes(), kw.as_bytes(), 0usize);
     while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'\'' && !in_dq {
-            in_sq = !in_sq;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if ch == b'"' && !in_sq {
-            in_dq = !in_dq;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if !in_sq && !in_dq && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
+        if let Some(end) = skip_quote_or_comment(bytes, i) { i = end; continue; }
+        if (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && bytes.get(i..i + kw_b.len()).is_some_and(|s| s.eq_ignore_ascii_case(kw_b))
+            && !bytes.get(i + kw_b.len()).is_some_and(|&b| is_ident_byte(b))
+        { return true; }
+        i += sql[i..].chars().next().expect("char").len_utf8();
+    }
+    false
+}
+
+/// Normalizes `AS OF JOIN` (outside quotes/comments) -> `ASOF JOIN` and reports if present.
+pub(crate) fn preprocess_asof_sql(sql: &str) -> (String, bool) {
+    let (bytes, mut out, mut i, mut saw_asof) = (sql.as_bytes(), String::with_capacity(sql.len()), 0usize, false);
+    while i < bytes.len() {
+        if let Some(end) = skip_quote_or_comment(bytes, i) { out.push_str(&sql[i..end]); i = end; continue; }
+        if i == 0 || !is_ident_byte(bytes[i - 1]) {
             let rest = &sql[i..];
             if let Some(consumed) = match_as_of_join_kw(rest) {
-                saw_asof = true;
-                out.push_str("ASOF JOIN");
-                i += consumed;
-                continue;
+                saw_asof = true; out.push_str("ASOF JOIN"); i += consumed; continue;
             }
             if rest.as_bytes().get(..9).is_some_and(|b| b.eq_ignore_ascii_case(b"asof join"))
-                && !rest
-                    .as_bytes()
-                    .get(9)
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            {
-                saw_asof = true;
-            }
+                && !rest.as_bytes().get(9).is_some_and(|&b| is_ident_byte(b)) { saw_asof = true; }
         }
         let c = sql[i..].chars().next().expect("char");
         out.push(c);
         i += c.len_utf8();
     }
-    if !saw_asof {
-        return (out, false);
-    }
-    // If MATCH_CONDITION is omitted (`ASOF JOIN r ON ...`), rewrite `ASOF JOIN` -> `LEFT JOIN`
-    // for sqlparser while preserving `saw_asof = true` so our AST pass enforces the causal gate.
-    let upper = out.to_ascii_uppercase();
-    if !upper.contains("MATCH_CONDITION") {
-        let rewritten = replace_asof_outside_quotes(&out, "LEFT JOIN");
-        return (rewritten, true);
+    if !saw_asof { return (out, false); }
+    // Rewrite `ASOF JOIN` -> `LEFT JOIN` when MATCH_CONDITION is omitted so sqlparser accepts it.
+    if !contains_keyword_outside_quotes(&out, "MATCH_CONDITION") {
+        return (replace_asof_outside_quotes(&out, "LEFT JOIN"), true);
     }
     (out, true)
 }
@@ -98,24 +109,13 @@ fn match_as_of_join_kw(s: &str) -> Option<usize> {
 }
 
 fn replace_asof_outside_quotes(sql: &str, replacement: &str) -> String {
-    let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 8);
-    let (mut i, mut in_sq, mut in_dq) = (0usize, false, false);
+    let (bytes, mut out, mut i) = (sql.as_bytes(), String::with_capacity(sql.len() + 8), 0usize);
     while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'\'' && !in_dq { in_sq = !in_sq; out.push('\''); i += 1; continue; }
-        if ch == b'"' && !in_sq { in_dq = !in_dq; out.push('"'); i += 1; continue; }
-        if !in_sq && !in_dq && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_') {
-            if let Some(sub) = sql.get(i..i + 9) {
-                if sub.eq_ignore_ascii_case("asof join")
-                    && !bytes.get(i + 9).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                {
-                    out.push_str(replacement);
-                    i += 9;
-                    continue;
-                }
-            }
-        }
+        if let Some(end) = skip_quote_or_comment(bytes, i) { out.push_str(&sql[i..end]); i = end; continue; }
+        if (i == 0 || !is_ident_byte(bytes[i - 1]))
+            && sql.get(i..i + 9).is_some_and(|sub| sub.eq_ignore_ascii_case("asof join"))
+            && !bytes.get(i + 9).is_some_and(|&b| is_ident_byte(b))
+        { out.push_str(replacement); i += 9; continue; }
         let c = sql[i..].chars().next().expect("char");
         out.push(c);
         i += c.len_utf8();

@@ -19,8 +19,8 @@ use crate::sql_stateful::{
 };
 use crate::sql_stubs::extract_duration_literal;
 use crate::sql_validate::{
-    has_non_trivial_projection, is_eq_one_predicate, resolve_row_number_projections,
-    validate_window_agg_func,
+    has_non_trivial_projection, is_eq_one_predicate, is_pushed_rn_inner_proj,
+    resolve_row_number_projections, validate_window_agg_func,
 };
 use crate::stdlib_quant::{
     EventTimeWindowCartridge, EventTimeWindowConfig, WindowAggKind, WindowKind,
@@ -259,37 +259,26 @@ pub(crate) fn lower_row_number_plan(
     schema_version: u32,
 ) -> Result<PipelineTopology, PlanError> {
     let mut outer_proj: Option<&[DfExpr]> = None;
+    let mut pushed_inner: Option<&[DfExpr]> = None;
     let mut inner_proj: Option<&[DfExpr]> = None;
-    let mut filter_pred: Option<&DfExpr> = None;
+    let mut filter_pred = None;
     let mut cur = plan;
     loop {
         match cur {
             LogicalPlan::Projection(p) => {
                 if filter_pred.is_none() {
-                    if outer_proj.is_some() {
-                        return Err(PlanError::SqlCompile(
-                            "stacked outer projections above ROW_NUMBER() are not supported".into(),
-                        ));
-                    }
-                    outer_proj = Some(&p.expr);
+                    if outer_proj.is_none() { outer_proj = Some(&p.expr); }
+                    else if pushed_inner.is_none() { pushed_inner = Some(&p.expr); }
+                    else { return Err(PlanError::SqlCompile("stacked outer projections above ROW_NUMBER() are not supported".into())); }
                 } else {
-                    if inner_proj.is_some() {
-                        return Err(PlanError::SqlCompile(
-                            "stacked inner projections above ROW_NUMBER() are not supported".into(),
-                        ));
-                    }
+                    if inner_proj.is_some() { return Err(PlanError::SqlCompile("stacked inner projections above ROW_NUMBER() are not supported".into())); }
                     inner_proj = Some(&p.expr);
                 }
                 cur = &p.input;
             }
             LogicalPlan::Filter(f) => {
-                if filter_pred.is_some() {
-                    return Err(PlanError::SqlCompile(
-                        "stacked filters above ROW_NUMBER() are not supported".into(),
-                    ));
-                }
-                filter_pred = Some(&f.predicate);
-                cur = &f.input;
+                if filter_pred.is_some() { return Err(PlanError::SqlCompile("stacked filters above ROW_NUMBER() are not supported".into())); }
+                filter_pred = Some(&f.predicate); cur = &f.input;
             }
             LogicalPlan::SubqueryAlias(a) => { cur = &a.input; }
             LogicalPlan::Window(_) => break,
@@ -310,6 +299,12 @@ pub(crate) fn lower_row_number_plan(
         return Err(PlanError::SqlCompile(format!("unsupported window function '{}'; only ROW_NUMBER()=1 is supported", wf.fun.name())));
     }
     let win_col_name = win.window_expr[0].schema_name().to_string();
+    if let Some(pushed) = pushed_inner.take() {
+        if !is_pushed_rn_inner_proj(pushed, inner_proj, &win_col_name) {
+            return Err(PlanError::SqlCompile("stacked outer projections above ROW_NUMBER() are not supported".into()));
+        }
+        inner_proj = Some(pushed);
+    }
     let mut rn_col_names = BTreeSet::new();
     rn_col_names.insert(win_col_name.clone());
     let mut inner_map: BTreeMap<String, NamedExpr> = BTreeMap::new();

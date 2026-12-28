@@ -293,7 +293,11 @@ pub fn compact_iceberg_table(
         let meta_rel = format!("metadata/v{next_v}.metadata.json");
         match backend.put_if_absent(&meta_rel, &built.meta_json, cur_v, next_v) {
             Ok(()) => {
-                let _ = backend.put("metadata/version-hint.text", format!("{next_v}\n").as_bytes());
+                let _ = crate::lakehouse::iceberg_gc_guard::advance_version_hint_monotonic(
+                    backend.as_ref(),
+                    next_v,
+                    false,
+                );
                 let gc = if cfg.gc_orphans || built.next_meta.snapshots.len() > cfg.keep_snapshots {
                     expire_snapshots_and_gc_orphans(backend, cfg.keep_snapshots, cfg.gc_orphans, cfg.orphan_min_age_ms, ts_ms, false, cfg.max_cas_retries)?
                 } else { Default::default() };

@@ -321,7 +321,11 @@ pub fn commit_initial_load_files_atomic(
     }
     committer.state.apply_commit(next_v, metadata, active_manifests);
     committer.monotonic_pk = MonotonicPkTracker::Disabled;
-    let _ = committer.backend.put("metadata/version-hint.text", format!("{next_v}\n").as_bytes());
+    let _ = crate::lakehouse::iceberg_gc_guard::advance_version_hint_monotonic(
+        committer.backend.as_ref(),
+        next_v,
+        false,
+    );
     Ok(IcebergCommitReceipt {
         metadata_version: next_v, snapshot_id: snap_id, sequence_number: seq, data_file_path: first_data_rel,
         manifest_file_path: mf_rel, manifest_list_path: ml_rel, metadata_file_path: meta_rel,

@@ -31,7 +31,8 @@ use crate::lakehouse::files_source_util::{
     build_file_decode_schema, first_jsonl_keys, ActiveCsvFile,
 };
 use crate::lakehouse::files_source_util::{
-    glob_match, infer_csv_schema, infer_jsonl_schema, normalize_view_schema, FilesIncrementalCursor,
+    extract_files_resume_cursor, glob_match, inc_sort_key, infer_csv_schema, infer_jsonl_schema,
+    normalize_view_schema, strip_prefix_for_hive, FilesIncrementalCursor, FilesSplitCursor,
 };
 use crate::lakehouse::storage::{normalize_list_prefix, ObjectMetaInfo, SyncObjectBackend};
 
@@ -45,17 +46,10 @@ pub struct ObjectStoreFilesSourceConfig {
 #[derive(Serialize, Deserialize)]
 struct FilesSplitPayload { keys: Vec<String> }
 
-#[derive(Serialize, Deserialize)]
-struct FilesSplitCursor {
-    v: u8,
-    last_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    incremental: Option<FilesIncrementalCursor>,
-}
-
 /// Pure-sync incremental Parquet / JSONL / CSV object-store source.
 pub struct ObjectStoreFilesSource {
-    backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig, infer_hive_partitions: bool,
+    backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig,
+    norm_hive_prefix: String, infer_hive_partitions: bool,
     incremental_mode: bool, incremental_cursor: Option<FilesIncrementalCursor>,
     discovered_objects: Option<Vec<ObjectMetaInfo>>, scan_hint: usize,
     last_emitted_split_cursor: Option<Vec<u8>>, fallback_schema_key: Option<String>,
@@ -83,8 +77,9 @@ impl ObjectStoreFilesSource {
     }
 
     pub fn new(backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig) -> Self {
+        let norm_hive_prefix = cfg.prefix.replace('\\', "/").trim_matches('/').to_string();
         Self {
-            backend, cfg, infer_hive_partitions: false, incremental_mode: false,
+            backend, cfg, norm_hive_prefix, infer_hive_partitions: false, incremental_mode: false,
             incremental_cursor: None, discovered_objects: None, scan_hint: 0,
             last_emitted_split_cursor: None, fallback_schema_key: None,
             cached_schema: None, prefetched_first: None,
@@ -134,7 +129,10 @@ impl ObjectStoreFilesSource {
         let sample_key = first_new_key.clone().or_else(|| self.fallback_schema_key.clone());
         if let Some(explicit) = self.cfg.explicit_schema.clone() {
             let resolved = if self.infer_hive_partitions {
-                sample_key.map_or(explicit.clone(), |k| merge_hive_schema(&explicit, &k))
+                sample_key.map_or(explicit.clone(), |k| {
+                    let hk = strip_prefix_for_hive(&k, &self.norm_hive_prefix);
+                    merge_hive_schema(&explicit, &hk)
+                })
             } else { explicit };
             self.cached_schema = Some(Arc::clone(&resolved));
             return Ok(resolved);
@@ -148,7 +146,10 @@ impl ObjectStoreFilesSource {
             FilesFormatSpec::Csv => infer_csv_schema(&raw, self.cfg.delimiter, self.cfg.has_header)?,
             FilesFormatSpec::Jsonl => infer_jsonl_schema(&raw)?,
         };
-        let schema = if self.infer_hive_partitions { merge_hive_schema(&file_schema, &first_key) } else { file_schema };
+        let schema = if self.infer_hive_partitions {
+            let hk = strip_prefix_for_hive(&first_key, &self.norm_hive_prefix);
+            merge_hive_schema(&file_schema, &hk)
+        } else { file_schema };
         if first_new_key.as_deref() == Some(first_key.as_str()) {
             self.prefetched_first = Some((first_key, raw));
         }
@@ -158,11 +159,11 @@ impl ObjectStoreFilesSource {
 }
 
 #[cfg(feature = "formats")]
-struct ActiveJsonlFile { key: String, raw: Vec<u8>, offset: usize, decode_schema: SchemaRef, inject_hive: bool }
+struct ActiveJsonlFile { hive_key: String, raw: Vec<u8>, offset: usize, decode_schema: SchemaRef, inject_hive: bool }
 
 struct FilesSplitIter {
     backend: Arc<dyn SyncObjectBackend>, format: FilesFormatSpec, target_schema: SchemaRef,
-    infer_hive_partitions: bool,
+    norm_hive_prefix: String, infer_hive_partitions: bool,
     #[cfg_attr(not(feature = "formats"), allow(dead_code))] delimiter: u8,
     #[cfg_attr(not(feature = "formats"), allow(dead_code))] has_header: bool,
     #[cfg_attr(not(feature = "formats"), allow(dead_code))] null_literal: Option<String>,
@@ -190,7 +191,7 @@ impl FilesSplitIter {
         }
         if lines.is_empty() { return Ok(None); }
         let mut db = JsonlCodec.decode_batch(&lines, &file.decode_schema, self.pipeline_id, 1, self.split_id + 1)?.batch;
-        if file.inject_hive { db = inject_hive_into_delta_batch(db, &file.key, &self.target_schema)?; }
+        if file.inject_hive { db = inject_hive_into_delta_batch(db, &file.hive_key, &self.target_schema)?; }
         Ok(Some(db))
     }
 
@@ -213,8 +214,10 @@ impl Iterator for FilesSplitIter {
                     Some(Ok(rb)) => {
                         self.active_parquet = Some((key.clone(), reader));
                         if rb.num_rows() == 0 { continue; }
-                        let hive_key = if self.infer_hive_partitions { key.as_str() } else { "" };
-                        match inject_hive_partition_columns(&rb, hive_key, &self.target_schema) {
+                        let stripped = if self.infer_hive_partitions {
+                            strip_prefix_for_hive(&key, &self.norm_hive_prefix)
+                        } else { std::borrow::Cow::Borrowed("") };
+                        match inject_hive_partition_columns(&rb, &stripped, &self.target_schema) {
                             Ok(casted) => {
                                 let env = FrameEnvelope::new_data(self.pipeline_id, 1, 0, self.split_id + 1, 0, self.seq, casted.num_rows() as u32);
                                 self.seq = self.seq.saturating_add(1);
@@ -253,8 +256,9 @@ impl Iterator for FilesSplitIter {
                 FilesFormatSpec::Csv => {
                     #[cfg(feature = "formats")]
                     {
+                        let hive_key = strip_prefix_for_hive(&key, &self.norm_hive_prefix).into_owned();
                         self.active_csv = Some(ActiveCsvFile::open(
-                            key, raw, self.delimiter, self.has_header, self.null_literal.clone(),
+                            hive_key, raw, self.delimiter, self.has_header, self.null_literal.clone(),
                             &self.target_schema, self.infer_hive_partitions,
                         ));
                     }
@@ -264,10 +268,11 @@ impl Iterator for FilesSplitIter {
                 FilesFormatSpec::Jsonl => {
                     #[cfg(feature = "formats")]
                     {
+                        let hive_key = strip_prefix_for_hive(&key, &self.norm_hive_prefix).into_owned();
                         let (decode_schema, inject_hive) = if self.infer_hive_partitions {
-                            build_file_decode_schema(&self.target_schema, &key, &first_jsonl_keys(&raw))
+                            build_file_decode_schema(&self.target_schema, &hive_key, &first_jsonl_keys(&raw))
                         } else { (Arc::clone(&self.target_schema), false) };
-                        self.active_jsonl = Some(ActiveJsonlFile { key, raw, offset: 0, decode_schema, inject_hive });
+                        self.active_jsonl = Some(ActiveJsonlFile { hive_key, raw, offset: 0, decode_schema, inject_hive });
                     }
                     #[cfg(not(feature = "formats"))]
                     { self.done = true; return Some(Err(ConnectorError::InvalidInput("JSONL files source requires feature 'formats'".into()))); }
@@ -297,22 +302,32 @@ impl SplitEnumerator for ObjectStoreFilesSource {
             Some(c) => {
                 let sc: FilesSplitCursor = serde_json::from_slice(&c.0)
                     .map_err(|e| ConnectorError::Protocol(format!("corrupt files SplitCursor: {e}")))?;
-                if sc.v != 1 { return Err(ConnectorError::Protocol(format!("unsupported files SplitCursor version {}", sc.v))); }
+                if !matches!(sc.v, 1 | 2) {
+                    return Err(ConnectorError::Protocol(format!("unsupported files SplitCursor version {}", sc.v)));
+                }
                 Some(sc)
             }
         };
-        if !self.incremental_mode && parsed_cur.as_ref().is_some_and(|c| c.incremental.is_some()) {
+        if !self.incremental_mode && parsed_cur.as_ref().is_some_and(|c| c.is_incremental || c.incremental.is_some()) {
             self.incremental_mode = true;
             self.discovered_objects = None; self.scan_hint = 0; self.last_emitted_split_cursor = None;
         }
         let same_as_last = cursor.is_some() && cursor.map(|c| c.0.as_slice()) == self.last_emitted_split_cursor.as_deref();
-        let start_idx = if same_as_last { self.scan_hint } else { 0 };
         let base_inc = self.incremental_mode.then(|| {
             parsed_cur.as_ref().and_then(|c| c.incremental.clone())
                 .or_else(|| self.incremental_cursor.clone()).unwrap_or_else(FilesIncrementalCursor::new_v3)
         });
+        let scan_hint = self.scan_hint;
         let objs = self.ensure_discovered()?;
         let found_idx = if let Some(ref inc) = base_inc {
+            let start_idx = if same_as_last {
+                scan_hint
+            } else if let Some(sc) = parsed_cur.as_ref().filter(|c| c.v == 2 && c.incremental.is_none()) {
+                if inc.is_new_object(&sc.last_key, sc.last_mtime_ms) {
+                    let target = inc_sort_key(&sc.last_key, sc.last_mtime_ms);
+                    objs.partition_point(|m| inc_sort_key(&m.key, m.last_modified_ms) <= target)
+                } else { 0 }
+            } else { 0 };
             objs.get(start_idx..).and_then(|sl| sl.iter().position(|m| inc.is_new_object(&m.key, m.last_modified_ms))).map(|rel| start_idx + rel)
         } else {
             let idx = parsed_cur.as_ref().map_or(0, |sc| objs.partition_point(|m| m.key.as_str() <= sc.last_key.as_str()));
@@ -320,12 +335,14 @@ impl SplitEnumerator for ObjectStoreFilesSource {
         };
         let Some(idx) = found_idx else { return Ok(None); };
         let obj = objs[idx].clone();
-        let next_inc = match base_inc {
-            Some(mut inc) => { inc.record_object(&obj.key, obj.last_modified_ms)?; Some(inc) }
-            None => None,
-        };
-        let next_cur_bytes = serde_json::to_vec(&FilesSplitCursor { v: 1, last_key: obj.key.clone(), incremental: next_inc })
-            .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+        let next_cur_bytes = serde_json::to_vec(&FilesSplitCursor {
+            v: 2,
+            last_key: obj.key.clone(),
+            last_mtime_ms: if self.incremental_mode { obj.last_modified_ms } else { None },
+            is_incremental: self.incremental_mode,
+            incremental: None,
+        })
+        .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         self.scan_hint = idx + 1;
         self.last_emitted_split_cursor = Some(next_cur_bytes.clone());
         let payload = serde_json::to_vec(&FilesSplitPayload { keys: vec![obj.key.clone()] }).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
@@ -347,9 +364,7 @@ impl SplitEnumerator for ObjectStoreFilesSource {
         Ok(())
     }
     fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        let parsed: FilesSplitCursor = serde_json::from_slice(&cursor.0).ok()?;
-        (parsed.v == 1).then_some(())?;
-        parsed.incremental.and_then(|inc| inc.to_opaque().ok())
+        extract_files_resume_cursor(&cursor.0, self.incremental_cursor.as_ref(), self.discovered_objects.as_deref())
     }
 }
 
@@ -363,7 +378,7 @@ impl SplitReader for ObjectStoreFilesSource {
         };
         Ok(Box::new(FilesSplitIter {
             backend: Arc::clone(&self.backend), format: self.cfg.format, target_schema: Arc::clone(&spec.schema),
-            infer_hive_partitions: self.infer_hive_partitions, delimiter: self.cfg.delimiter, has_header: self.cfg.has_header,
+            norm_hive_prefix: self.norm_hive_prefix.clone(), infer_hive_partitions: self.infer_hive_partitions, delimiter: self.cfg.delimiter, has_header: self.cfg.has_header,
             null_literal: self.cfg.null_literal.clone(), batch_size: self.cfg.batch_size.max(1),
             pipeline_id: self.cfg.pipeline_id, split_id: split.split_id, seq: 1,
             pending_keys: VecDeque::from(p.keys), prefetched, active_parquet: None,

@@ -155,6 +155,7 @@ pub fn build_vended_s3_backend(
 struct VendedState {
     inner: Arc<S3SyncBackend>,
     expires_at_ms: Option<i64>,
+    generation: u64,
 }
 
 /// Self-refreshing vended-credentials S3 backend that tracks `s3.session-token-expires-at-ms`
@@ -190,7 +191,7 @@ impl VendedS3Backend {
             table: table.into(),
             opts,
             root_uri,
-            state: Mutex::new(VendedState { inner: Arc::new(be), expires_at_ms }),
+            state: Mutex::new(VendedState { inner: Arc::new(be), expires_at_ms, generation: 0 }),
             refresh_lock: Mutex::new(()),
         })))
     }
@@ -204,12 +205,26 @@ impl VendedS3Backend {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.inner = Arc::new(be);
             st.expires_at_ms = parse_vended_expires_at_ms(config);
+            st.generation = st.generation.wrapping_add(1);
         }
         Ok(())
     }
 
-    fn reload_from_catalog(&self) -> Result<Arc<S3SyncBackend>, LakehouseError> {
+    fn reload_from_catalog(
+        &self,
+        failed_gen: u64,
+        for_expiry: bool,
+    ) -> Result<(Arc<S3SyncBackend>, u64), LakehouseError> {
         let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh_exp = st
+                .expires_at_ms
+                .is_none_or(|e| now_epoch_ms() + VENDED_REFRESH_SKEW_MS < e);
+            if st.generation != failed_gen && (!for_expiry || fresh_exp) {
+                return Ok((Arc::clone(&st.inner), st.generation));
+            }
+        }
         let loaded = self
             .client
             .load_table(&self.namespace, &self.table)?
@@ -229,26 +244,27 @@ impl VendedS3Backend {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.inner = Arc::clone(&arc);
         st.expires_at_ms = parse_vended_expires_at_ms(&eff);
-        Ok(arc)
+        st.generation = st.generation.wrapping_add(1);
+        Ok((arc, st.generation))
     }
 
-    fn current_or_refresh(&self) -> Result<Arc<S3SyncBackend>, LakehouseError> {
-        let (inner, exp) = {
+    fn current_or_refresh(&self) -> Result<(Arc<S3SyncBackend>, u64), LakehouseError> {
+        let (inner, exp, generation) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&st.inner), st.expires_at_ms)
+            (Arc::clone(&st.inner), st.expires_at_ms, st.generation)
         };
         if exp.is_some_and(|e| now_epoch_ms() + VENDED_REFRESH_SKEW_MS >= e) {
-            return self.reload_from_catalog();
+            return self.reload_from_catalog(generation, true);
         }
-        Ok(inner)
+        Ok((inner, generation))
     }
 
     fn exec<T>(&self, op: impl Fn(&S3SyncBackend) -> Result<T, LakehouseError>) -> Result<T, LakehouseError> {
-        let be = self.current_or_refresh()?;
+        let (be, generation) = self.current_or_refresh()?;
         match op(be.as_ref()) {
             Ok(v) => Ok(v),
             Err(e) if is_vended_expired_err(&e) => {
-                let refreshed = self.reload_from_catalog()?;
+                let (refreshed, _) = self.reload_from_catalog(generation, false)?;
                 op(refreshed.as_ref())
             }
             Err(e) => Err(e),
@@ -262,7 +278,7 @@ fn is_vended_expired_err(e: &LakehouseError) -> bool {
         || msg.contains("TokenRefreshRequired")
         || msg.contains("InvalidToken")
         || msg.contains("SecurityToken.Expired")
-        || (msg.contains("HTTP 403") && msg.contains("S3 "))
+        || ((msg.contains("HTTP 401") || msg.contains("HTTP 403")) && msg.contains("S3 "))
 }
 
 fn now_epoch_ms() -> i64 {
@@ -281,5 +297,112 @@ impl SyncObjectBackend for VendedS3Backend {
     fn delete(&self, rel: &str) -> Result<(), LakehouseError> { self.exec(|b| b.delete(rel)) }
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {
         self.exec(|b| b.list_prefix(prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Barrier;
+    use std::thread;
+
+    use crate::lakehouse::iceberg_model::{IcebergField, IcebergPartitionSpec, IcebergSchema, TableMetadataV2};
+    use crate::lakehouse::iceberg_rest_client::IcebergRestClientConfig;
+
+    fn spawn_mock(handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sb = Arc::clone(&stop);
+        let h = Arc::new(handler);
+        let jh = thread::spawn(move || {
+            while !sb.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        let _ = s.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = s.read(&mut buf).unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                        let tok = req.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.trim().eq_ignore_ascii_case("x-amz-security-token").then(|| v.trim().to_string())
+                        }).unwrap_or_default();
+                        let (st, body) = h(target, &tok);
+                        let resp = format!("HTTP/1.1 {st} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                        let _ = s.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(2)),
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), stop, jh)
+    }
+
+    #[test]
+    fn vended_creds_coalesce_4_thread_stampede_and_refresh_on_401() {
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let s3_srv = spawn_mock(|_, tok| {
+            if tok == "TOK_FRESH" { (200, "ok-bytes".into()) }
+            else { (401, "<Error><Code>Unauthorized</Code></Error>".into()) }
+        });
+        let s3_url = s3_srv.0.clone();
+        let lc = Arc::clone(&load_calls);
+        let rest_srv = spawn_mock(move |target, _| {
+            if target == "/v1/config" { return (200, r#"{"defaults":{},"overrides":{}}"#.into()); }
+            lc.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(30));
+            let exp = now_epoch_ms() + 600_000;
+            let meta = TableMetadataV2 {
+                format_version: 2, table_uuid: "11111111-1111-4111-8111-111111111111".into(),
+                location: "s3://vbkt/wh".into(), last_sequence_number: 0, last_updated_ms: 1,
+                last_column_id: 1, current_schema_id: 0,
+                schemas: vec![IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: vec![IcebergField { id: 1, name: "id".into(), required: false, field_type: "long".into() }] }],
+                default_spec_id: 0, partition_specs: vec![IcebergPartitionSpec { spec_id: 0, fields: Vec::new() }],
+                last_partition_id: 999, default_sort_order_id: 0, sort_orders: Vec::new(),
+                properties: BTreeMap::new(), current_snapshot_id: None, refs: BTreeMap::new(),
+                snapshots: Vec::new(), snapshot_log: Vec::new(), metadata_log: Vec::new(),
+            };
+            let payload = serde_json::json!({
+                "metadata": meta,
+                "config": {
+                    "s3.access-key-id": "AK_FRESH", "s3.secret-access-key": "SK_FRESH",
+                    "s3.session-token": "TOK_FRESH", "s3.endpoint": s3_url,
+                    "s3.path-style-access": "true", "s3.session-token-expires-at-ms": exp.to_string()
+                }
+            });
+            (200, serde_json::to_string(&payload).unwrap())
+        });
+        let client = IcebergRestClient::connect(IcebergRestClientConfig::new(&rest_srv.0).with_vended_credentials(true)).unwrap();
+        let init_cfg = BTreeMap::from([
+            ("s3.access-key-id".into(), "AK_OLD".into()), ("s3.secret-access-key".into(), "SK_OLD".into()),
+            ("s3.session-token".into(), "TOK_OLD".into()), ("s3.endpoint".into(), s3_srv.0.clone()),
+            ("s3.path-style-access".into(), "true".into()),
+            ("s3.session-token-expires-at-ms".into(), (now_epoch_ms() + 600_000).to_string()),
+        ]);
+        let vended = VendedS3Backend::try_new(client, "ns", "t", "s3://vbkt/wh", &init_cfg, VendedStorageOpts::default()).unwrap().unwrap();
+        let barrier = Arc::new(Barrier::new(4));
+        thread::scope(|s| {
+            for _ in 0..4 {
+                let b = Arc::clone(&barrier);
+                let v = Arc::clone(&vended);
+                s.spawn(move || {
+                    b.wait();
+                    assert_eq!(v.get("k.parquet").unwrap(), b"ok-bytes");
+                });
+            }
+        });
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1, "4-thread 401 stampede must coalesce into 1 load_table call");
+        rest_srv.1.store(true, Ordering::Relaxed);
+        s3_srv.1.store(true, Ordering::Relaxed);
+        let _ = std::net::TcpStream::connect(rest_srv.0.strip_prefix("http://").unwrap());
+        let _ = std::net::TcpStream::connect(s3_srv.0.strip_prefix("http://").unwrap());
+        let _ = rest_srv.2.join();
+        let _ = s3_srv.2.join();
     }
 }

@@ -33,7 +33,7 @@ use crate::lakehouse::iceberg_rest_commit::{
     commit_rest_schema_evolution_with_retry, commit_rest_staged_with_retry, has_epoch_snapshot,
     PreparedRestEpoch, RestTokenPayload, StagedRestEpoch,
 };
-use crate::lakehouse::iceberg_rest_stage::stage_nonempty_rest_epoch;
+use crate::lakehouse::iceberg_rest_stage::{abort_remote_staged, stage_nonempty_rest_epoch};
 use crate::lakehouse::iceberg_rest_vended::VendedS3Backend;
 use crate::lakehouse::iceberg_stats::{normalize_batch_for_iceberg, normalize_schema_for_iceberg};
 use crate::lakehouse::storage::SyncObjectBackend;
@@ -248,7 +248,7 @@ impl IcebergRestSink {
                 return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id: meta.current_snapshot_id, has_base_snapshot: true });
             }
             let base_snapshot_id = meta.current_snapshot_id;
-            self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch { total_rows: 0, overwrite: true, base_meta: meta, data: None })));
+            self.prepared = Some(PreparedRestEpoch::Staged(Box::new(StagedRestEpoch { total_rows: 0, overwrite: true, base_meta: meta, data: None, extra_rels: Vec::new() })));
             return Ok(RestTokenPayload { epoch_id, noop: false, staged_rels: Vec::new(), base_snapshot_id, has_base_snapshot: true });
         }
         let meta = match self.load_rest_metadata()? {
@@ -356,39 +356,38 @@ impl TransactionalTableSink for IcebergRestSink {
         }
         let Some(tok) = token else { return Ok(()); };
         let Ok(p) = serde_json::from_slice::<RestTokenPayload>(&tok.0) else { return Ok(()); };
-        let Some((ep, expected_parent, ambig_rels)) = self.last_ambiguous_attempt.take() else {
-            return Ok(());
-        };
-        if ep != p.epoch_id {
-            self.last_ambiguous_attempt = Some((ep, expected_parent, ambig_rels));
-            return Ok(());
-        }
-        let mut del_rels = Vec::new();
-        for r in ambig_rels.iter().chain(p.staged_rels.iter()) {
-            if !local_rels.contains(r) && !del_rels.contains(r) { del_rels.push(r.clone()); }
-        }
-        if del_rels.is_empty() { return Ok(()); }
-        match self.client.load_table(&self.table_id.namespace, &self.table_id.name) {
-            Ok(Some(loaded)) => {
-                let _ = self.refresh_backend(&loaded);
-                if has_epoch_snapshot(&loaded.metadata, ep) { return Ok(()); }
-                if loaded.metadata.current_snapshot_id != expected_parent {
-                    if let Some(ref be) = self.backend {
-                        for rel in &del_rels { let _ = be.delete(rel); }
-                    }
-                } else {
+        let (ep, expected_parent, ambig_rels, from_memory) = match self.last_ambiguous_attempt.take() {
+            Some((ep, expected_parent, ambig_rels)) => {
+                if ep != p.epoch_id {
                     self.last_ambiguous_attempt = Some((ep, expected_parent, ambig_rels));
+                    return Ok(());
                 }
+                (ep, expected_parent, ambig_rels, true)
             }
-            Ok(None) => {
-                if let Some(ref be) = self.backend {
-                    for rel in &del_rels { let _ = be.delete(rel); }
+            None if p.has_base_snapshot && !p.staged_rels.is_empty() => {
+                (p.epoch_id, p.base_snapshot_id, Vec::new(), false)
+            }
+            None => return Ok(()),
+        };
+        let (client, tid) = (self.client.clone(), self.table_id.clone());
+        let mut backend_opt = self.backend.clone();
+        let vended_be = self.vended_backend.clone();
+        let mut loaded_resp = None;
+        let retain = abort_remote_staged(
+            &client, &tid, ep, expected_parent, from_memory, ambig_rels, &local_rels, &p.staged_rels,
+            |loaded| {
+                if let Some(ref v) = vended_be {
+                    let _ = v.update_from_config(&loaded.metadata.location, &loaded.effective_storage_config());
                 }
-            }
-            Err(_) => {
-                self.last_ambiguous_attempt = Some((ep, expected_parent, ambig_rels));
-            }
+                loaded_resp = Some(loaded.clone());
+            },
+            || backend_opt.clone(),
+        );
+        if let Some(resp) = loaded_resp {
+            if self.refresh_backend(&resp).is_ok() { backend_opt = self.backend.clone(); }
         }
+        let _ = backend_opt;
+        self.last_ambiguous_attempt = retain;
         Ok(())
     }
 }

@@ -7,14 +7,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deltaring_core::deterministic_hash64;
-use deltaring_state::{sync_parent_dir, write_file_atomic};
+use deltaring_state::{normalize_checkpoint_rel_path, sync_parent_dir, write_file_atomic};
 
 use crate::error::LakehouseError;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const STALE_CAS_CLAIM_AGE: Duration = Duration::from_secs(60);
 
 /// Lightweight object metadata returned by [`SyncObjectBackend::head`] and [`SyncObjectBackend::list_prefix`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,21 +50,8 @@ pub trait SyncObjectBackend: Send + Sync + std::fmt::Debug {
 }
 
 pub(crate) fn normalize_rel_path(rel: &str) -> Result<String, LakehouseError> {
-    let clean = rel.replace('\\', "/");
-    let trimmed = clean.trim_start_matches('/');
-    let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            return Err(LakehouseError::InvalidInput(format!(
-                "path traversal '..' forbidden in object key '{rel}'"
-            )));
-        }
-        parts.push(seg);
-    }
-    Ok(parts.join("/"))
+    normalize_checkpoint_rel_path(rel)
+        .map_err(|e| LakehouseError::InvalidInput(e.to_string()))
 }
 
 pub(crate) fn normalize_list_prefix(prefix: &str) -> Result<String, LakehouseError> {
@@ -180,24 +168,73 @@ pub(crate) fn cas_claim_dir_path(target: &Path) -> PathBuf {
         .join(format!(".cas_{name}.claim"))
 }
 
+fn try_reclaim_stale_cas_claim(claim: &Path, stale_age: Duration) -> bool {
+    let Ok(meta) = fs::metadata(claim) else {
+        return true;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let Ok(age) = SystemTime::now().duration_since(mtime) else {
+        return false;
+    };
+    if age < stale_age {
+        return false;
+    }
+    match fs::remove_dir(claim) {
+        Ok(()) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    }
+}
+
+/// Fallback CAS claim directory used only when `hard_link` returns `ErrorKind::Unsupported`.
+/// Reclaims `.cas_<name>.claim` dirs older than `STALE_CAS_CLAIM_AGE` (60s) to recover from
+/// crashes; trade-off: a writer stalled >60s between `create_dir` and `rename` could race reclaim,
+/// which is strictly rarer than permanent deadlock on hard-link-less filesystems.
 pub(crate) fn write_cas_dir_claim(
     target: &Path,
     tmp: &Path,
     expected_v: u64,
     next_v: u64,
 ) -> Result<(), LakehouseError> {
+    write_cas_dir_claim_with_stale_age(target, tmp, expected_v, next_v, STALE_CAS_CLAIM_AGE)
+}
+
+pub(crate) fn write_cas_dir_claim_with_stale_age(
+    target: &Path,
+    tmp: &Path,
+    expected_v: u64,
+    next_v: u64,
+    stale_age: Duration,
+) -> Result<(), LakehouseError> {
     let conflict = || LakehouseError::OptimisticLockConflict {
         expected_version: expected_v,
         next_version: next_v,
     };
     let claim = cas_claim_dir_path(target);
-    if let Err(e2) = fs::create_dir(&claim) {
+    let mut claimed = false;
+    for attempt in 0..2 {
+        match fs::create_dir(&claim) {
+            Ok(()) => {
+                claimed = true;
+                break;
+            }
+            Err(e2) if e2.kind() == ErrorKind::AlreadyExists => {
+                if attempt == 0 && try_reclaim_stale_cas_claim(&claim, stale_age) {
+                    continue;
+                }
+                let _ = fs::remove_file(tmp);
+                return Err(conflict());
+            }
+            Err(e2) => {
+                let _ = fs::remove_file(tmp);
+                return Err(LakehouseError::Io(e2));
+            }
+        }
+    }
+    if !claimed {
         let _ = fs::remove_file(tmp);
-        return Err(if e2.kind() == ErrorKind::AlreadyExists {
-            conflict()
-        } else {
-            LakehouseError::Io(e2)
-        });
+        return Err(conflict());
     }
     let res = if target.exists() {
         let _ = fs::remove_file(tmp);
@@ -224,9 +261,17 @@ fn walk_local_dir(
         Err(e) => return Err(LakehouseError::Io(e)),
     };
     for ent in rd {
-        let ent = ent?;
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(LakehouseError::Io(e)),
+        };
         let path = ent.path();
-        let meta = ent.metadata()?;
+        let meta = match ent.metadata() {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(LakehouseError::Io(e)),
+        };
         if meta.is_dir() {
             if !prefix.is_empty() {
                 let rel_dir = path
@@ -437,6 +482,33 @@ mod tests {
 
         let nested_slash: Vec<String> = be.list_prefix("sub/orders/").unwrap().into_iter().map(|m| m.key).collect();
         assert_eq!(nested_slash, vec!["sub/orders/x.parquet"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cas_claim_recovers_after_crash() {
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_stale_cas_{}_{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("v2.metadata.json");
+        let claim = cas_claim_dir_path(&target);
+        fs::create_dir(&claim).unwrap();
+        let tmp = dir.join(".tmp_recover");
+        fs::write(&tmp, b"recovered").unwrap();
+        // Fresh claim with 60s threshold must conflict.
+        assert!(matches!(
+            write_cas_dir_claim_with_stale_age(&target, &tmp, 1, 2, Duration::from_secs(60)),
+            Err(LakehouseError::OptimisticLockConflict { .. })
+        ));
+        assert!(claim.exists());
+        // With zero stale age, orphaned claim is reclaimed and write succeeds.
+        fs::write(&tmp, b"recovered").unwrap();
+        write_cas_dir_claim_with_stale_age(&target, &tmp, 1, 2, Duration::ZERO).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"recovered");
+        assert!(!claim.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

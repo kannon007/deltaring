@@ -195,7 +195,8 @@ pub(crate) fn is_expired_token_response(status: u16, body: &[u8]) -> bool {
     if !matches!(status, 400 | 403) {
         return false;
     }
-    let text = String::from_utf8_lossy(body);
+    let head = &body[..body.len().min(65_536)];
+    let text = String::from_utf8_lossy(head);
     text.contains("ExpiredToken")
         || text.contains("TokenRefreshRequired")
         || text.contains("InvalidToken")
@@ -518,5 +519,15 @@ mod tests {
         );
         assert_ne!(u.payload_hash, h.payload_hash);
         assert_ne!(u.authorization, h.authorization);
+    }
+
+    #[test]
+    fn expired_token_scan_is_bounded_to_64kib() {
+        let mut body = vec![b'x'; 70_000];
+        body.extend_from_slice(b"ExpiredToken");
+        assert!(!is_expired_token_response(403, &body));
+        let mut early = b"<Error><Code>ExpiredToken</Code></Error>".to_vec();
+        early.resize(70_000, b'y');
+        assert!(is_expired_token_response(403, &early));
     }
 }

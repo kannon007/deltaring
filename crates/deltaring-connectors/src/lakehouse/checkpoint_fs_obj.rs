@@ -105,6 +105,9 @@ impl CheckpointFs for ObjectStoreCheckpointFs {
     fn rename(&self, from_rel: &str, to_rel: &str) -> io::Result<()> {
         let src_key = self.key_for(from_rel)?;
         let dst_key = self.key_for(to_rel)?;
+        if src_key == dst_key {
+            return Ok(());
+        }
         let bytes = self.read(from_rel)?;
         self.backend
             .put(&dst_key, &bytes)

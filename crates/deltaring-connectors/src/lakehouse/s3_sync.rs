@@ -27,6 +27,29 @@ use crate::lakehouse::s3_sigv4::{
 use crate::lakehouse::storage::{normalize_list_prefix, normalize_rel_path, ObjectMetaInfo, SyncObjectBackend};
 
 const MAX_LIST_PREFIX_PAGES: usize = 1024;
+const ERROR_SNIPPET_SCAN_BYTES: usize = 65_536;
+
+fn resolve_vhost_name(host: &str, bucket: &str) -> String {
+    let lower_host = host.to_ascii_lowercase();
+    let bucket_dot = format!("{}.", bucket.to_ascii_lowercase());
+    if let Some(rest) = lower_host.strip_prefix(&bucket_dot) {
+        if rest.starts_with("s3.")
+            || rest.starts_with("s3-")
+            || rest.starts_with("oss-")
+            || rest.starts_with("cos.")
+            || rest.starts_with("obs.")
+        {
+            return host.to_string();
+        }
+    }
+    format!("{bucket}.{host}")
+}
+
+fn format_s3_http_error(ctx: &str, status: u16, body: &[u8], secrets: &[String]) -> LakehouseError {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let snippet = crate::auth_jwt::sanitize_http_error_snippet(body, &refs);
+    LakehouseError::Transport(format!("{ctx} HTTP {status}: {snippet}"))
+}
 
 /// Pure Safe-Rust sync S3 client with virtual-hosted/path addressing, IAM creds, and atomic CAS.
 #[derive(Clone, Debug)]
@@ -56,12 +79,7 @@ impl S3SyncBackend {
         let effective_style = resolve_s3_addressing_style(cfg.addressing_style, &parsed.host);
         let effective_cas = resolve_s3_cas_header_mode(cfg.cas_header_mode, &parsed.host);
         let host_header = if effective_style == S3AddressingStyle::VirtualHosted {
-            let bucket_dot = format!("{}.", bucket.to_ascii_lowercase());
-            let vhost = if parsed.host.to_ascii_lowercase().starts_with(&bucket_dot) {
-                parsed.host.clone()
-            } else {
-                format!("{bucket}.{}", parsed.host)
-            };
+            let vhost = resolve_vhost_name(&parsed.host, bucket);
             if parsed.port == parsed.scheme.default_port() { vhost } else { format!("{vhost}:{}", parsed.port) }
         } else {
             parsed.host_header.clone()
@@ -94,17 +112,17 @@ impl S3SyncBackend {
     /// Creates the bucket (`PUT /<bucket>` or `PUT /`) if missing (idempotent on `200`/`204`/`409`).
     pub fn create_bucket_if_missing(&self) -> Result<(), LakehouseError> {
         let uri_path = self.bucket_uri_path();
-        let resp = self.signed_request(HttpMethod::Put, &uri_path, &[], &[], b"")?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Put, &uri_path, &[], &[], b"")?;
         if matches!(resp.status, 200 | 204 | 409) { return Ok(()); }
-        Err(LakehouseError::Transport(format!("S3 create bucket '{}' failed HTTP {}: {}", self.cfg.bucket, resp.status, resp.body_lossy())))
+        Err(format_s3_http_error(&format!("S3 create bucket '{}' failed", self.cfg.bucket), resp.status, &resp.body, &secrets))
     }
 
     /// Live doctor probe: signed `HEAD` against the bucket.
     pub fn head_bucket(&self) -> Result<(), LakehouseError> {
         let uri_path = self.bucket_uri_path();
-        let resp = self.signed_request(HttpMethod::Head, &uri_path, &[], &[], b"")?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Head, &uri_path, &[], &[], b"")?;
         if matches!(resp.status, 200 | 204) { return Ok(()); }
-        Err(LakehouseError::Transport(format!("S3 HEAD bucket '{}' failed HTTP {}: {}", self.cfg.bucket, resp.status, resp.body_lossy())))
+        Err(format_s3_http_error(&format!("S3 HEAD bucket '{}' failed", self.cfg.bucket), resp.status, &resp.body, &secrets))
     }
 
     /// Live doctor probe: signed `ListObjectsV2?max-keys=1` under `prefix`.
@@ -112,9 +130,9 @@ impl S3SyncBackend {
         let full_prefix = self.full_list_prefix(prefix)?;
         let bucket_uri = self.bucket_uri_path();
         let params = [("list-type", "2"), ("max-keys", "1"), ("prefix", full_prefix.as_str())];
-        let resp = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
         if resp.status != 200 {
-            return Err(LakehouseError::Transport(format!("S3 ListObjectsV2(max-keys=1) failed HTTP {}: {}", resp.status, resp.body_lossy())));
+            return Err(format_s3_http_error("S3 ListObjectsV2(max-keys=1) failed", resp.status, &resp.body, &secrets));
         }
         Ok(parse_list_objects_v2_xml(&resp.body_lossy()).0.len())
     }
@@ -170,7 +188,7 @@ impl S3SyncBackend {
         query_params: &[(&str, &str)],
         extra_headers: &[(&str, &str)],
         body: &[u8],
-    ) -> Result<HttpResponse, LakehouseError> {
+    ) -> Result<(HttpResponse, Vec<String>), LakehouseError> {
         let canonical_query = canonical_query_string(query_params);
         let base = self.cfg.transport_url_override.as_deref()
             .map(|u| u.trim_end_matches('/')).unwrap_or(&self.endpoint_base);
@@ -179,6 +197,7 @@ impl S3SyncBackend {
         } else {
             format!("{base}{encoded_uri_path}?{canonical_query}")
         };
+        let mut secrets: Vec<String> = Vec::new();
         for attempt in 0..2 {
             let resolved_creds = self.creds.resolve()?;
             let mut req_headers: Vec<(String, String)> = Vec::with_capacity(extra_headers.len() + 6);
@@ -202,9 +221,18 @@ impl S3SyncBackend {
                         &c.access_key, &c.secret_key, c.session_token.as_deref(),
                     )
                 };
+                secrets.push(c.access_key.clone());
+                secrets.push(c.secret_key.clone());
+                if let Some(ref tok) = c.session_token {
+                    secrets.push(tok.clone());
+                    req_headers.push(("x-amz-security-token".into(), tok.clone()));
+                }
+                if let Some(sig_hex) = sig.authorization.split("Signature=").nth(1) {
+                    if !sig_hex.is_empty() { secrets.push(sig_hex.to_string()); }
+                }
+                secrets.push(sig.authorization.clone());
                 req_headers.push(("x-amz-content-sha256".into(), sig.payload_hash));
                 req_headers.push(("x-amz-date".into(), amz_date));
-                if let Some(ref tok) = c.session_token { req_headers.push(("x-amz-security-token".into(), tok.clone())); }
                 req_headers.push(("Authorization".into(), sig.authorization));
             }
             let refs: Vec<(&str, &str)> = req_headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -220,7 +248,7 @@ impl S3SyncBackend {
                 self.creds.invalidate();
                 continue;
             }
-            return Ok(resp);
+            return Ok((resp, secrets));
         }
         Err(LakehouseError::Transport("S3 request failed after credential refresh".into()))
     }
@@ -233,19 +261,20 @@ impl S3SyncBackend {
         for _ in 0..max_pages.max(1) {
             let mut params = vec![("list-type", "2"), ("prefix", full_prefix.as_str())];
             if let Some(ref t) = token { params.push(("continuation-token", t.as_str())); }
-            let resp = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
+            let (resp, secrets) = self.signed_request(HttpMethod::Get, &bucket_uri, &params, &[], b"")?;
             if resp.status == 404 {
-                let body = resp.body_lossy();
-                if body.contains("NoSuchBucket") || token.is_some() {
-                    return Err(LakehouseError::Transport(format!(
-                        "S3 ListObjectsV2 bucket '{}' not found HTTP 404: {body}", self.cfg.bucket
-                    )));
+                let head = &resp.body[..resp.body.len().min(ERROR_SNIPPET_SCAN_BYTES)];
+                if String::from_utf8_lossy(head).contains("NoSuchBucket") || token.is_some() {
+                    return Err(format_s3_http_error(
+                        &format!("S3 ListObjectsV2 bucket '{}' not found", self.cfg.bucket),
+                        404, &resp.body, &secrets,
+                    ));
                 }
                 token = None;
                 break;
             }
             if resp.status != 200 {
-                return Err(LakehouseError::Transport(format!("S3 ListObjectsV2 failed HTTP {}: {}", resp.status, resp.body_lossy())));
+                return Err(format_s3_http_error("S3 ListObjectsV2 failed", resp.status, &resp.body, &secrets));
             }
             let (items, next_tok) = parse_list_objects_v2_xml(&resp.body_lossy());
             for item in items {
@@ -275,25 +304,25 @@ impl SyncObjectBackend for S3SyncBackend {
 
     fn get(&self, rel_path: &str) -> Result<Vec<u8>, LakehouseError> {
         let uri = self.object_uri_path(rel_path)?;
-        let resp = self.signed_request(HttpMethod::Get, &uri, &[], &[], b"")?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Get, &uri, &[], &[], b"")?;
         if resp.status == 200 { return Ok(resp.body); }
-        Err(LakehouseError::Transport(format!("S3 GET '{rel_path}' failed HTTP {}: {}", resp.status, resp.body_lossy())))
+        Err(format_s3_http_error(&format!("S3 GET '{rel_path}' failed"), resp.status, &resp.body, &secrets))
     }
 
     fn get_if_exists(&self, rel_path: &str) -> Result<Option<Vec<u8>>, LakehouseError> {
         let uri = self.object_uri_path(rel_path)?;
-        let resp = self.signed_request(HttpMethod::Get, &uri, &[], &[], b"")?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Get, &uri, &[], &[], b"")?;
         match resp.status {
             200 => Ok(Some(resp.body)),
             404 => Ok(None),
-            st => Err(LakehouseError::Transport(format!("S3 GET '{rel_path}' failed HTTP {st}: {}", resp.body_lossy()))),
+            st => Err(format_s3_http_error(&format!("S3 GET '{rel_path}' failed"), st, &resp.body, &secrets)),
         }
     }
 
     fn head(&self, rel_path: &str) -> Result<Option<ObjectMetaInfo>, LakehouseError> {
         let norm = normalize_rel_path(rel_path)?;
         let uri = self.object_uri_path(&norm)?;
-        let resp = self.signed_request(HttpMethod::Head, &uri, &[], &[], b"")?;
+        let (resp, _) = self.signed_request(HttpMethod::Head, &uri, &[], &[], b"")?;
         match resp.status {
             200 => {
                 let size = resp.header("content-length").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -306,27 +335,27 @@ impl SyncObjectBackend for S3SyncBackend {
 
     fn put(&self, rel_path: &str, bytes: &[u8]) -> Result<(), LakehouseError> {
         let uri = self.object_uri_path(rel_path)?;
-        let resp = self.signed_request(HttpMethod::Put, &uri, &[], &[], bytes)?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Put, &uri, &[], &[], bytes)?;
         if matches!(resp.status, 200 | 201 | 204) { return Ok(()); }
-        Err(LakehouseError::Transport(format!("S3 PUT '{rel_path}' failed HTTP {}: {}", resp.status, resp.body_lossy())))
+        Err(format_s3_http_error(&format!("S3 PUT '{rel_path}' failed"), resp.status, &resp.body, &secrets))
     }
 
     fn put_if_absent(&self, rel_path: &str, bytes: &[u8], expected_version: u64, next_version: u64) -> Result<(), LakehouseError> {
         let uri = self.object_uri_path(rel_path)?;
         let (cas_k, cas_v) = cas_header_pair(self.effective_cas);
-        let resp = self.signed_request(HttpMethod::Put, &uri, &[], &[(cas_k, cas_v)], bytes)?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Put, &uri, &[], &[(cas_k, cas_v)], bytes)?;
         match resp.status {
             200 | 201 | 204 => Ok(()),
             409 | 412 => Err(LakehouseError::OptimisticLockConflict { expected_version, next_version }),
-            st => Err(LakehouseError::Transport(format!("S3 conditional PUT '{rel_path}' failed HTTP {st}: {}", resp.body_lossy()))),
+            st => Err(format_s3_http_error(&format!("S3 conditional PUT '{rel_path}' failed"), st, &resp.body, &secrets)),
         }
     }
 
     fn delete(&self, rel_path: &str) -> Result<(), LakehouseError> {
         let uri = self.object_uri_path(rel_path)?;
-        let resp = self.signed_request(HttpMethod::Delete, &uri, &[], &[], b"")?;
+        let (resp, secrets) = self.signed_request(HttpMethod::Delete, &uri, &[], &[], b"")?;
         if matches!(resp.status, 200 | 204 | 404) { return Ok(()); }
-        Err(LakehouseError::Transport(format!("S3 DELETE '{rel_path}' failed HTTP {}: {}", resp.status, resp.body_lossy())))
+        Err(format_s3_http_error(&format!("S3 DELETE '{rel_path}' failed"), resp.status, &resp.body, &secrets))
     }
 
     fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectMetaInfo>, LakehouseError> {

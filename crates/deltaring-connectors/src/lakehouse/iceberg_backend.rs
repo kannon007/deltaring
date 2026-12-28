@@ -178,9 +178,11 @@ impl SyncIcebergV2Committer {
         )?;
         let active = self.state.active_manifests.clone();
         self.state.apply_commit(prepared.next_version, prepared.metadata, active);
-        let _ = self
-            .backend
-            .put("metadata/version-hint.text", format!("{}\n", prepared.next_version).as_bytes());
+        let _ = crate::lakehouse::iceberg_gc_guard::advance_version_hint_monotonic(
+            self.backend.as_ref(),
+            prepared.next_version,
+            false,
+        );
         Ok((prepared.next_version, true))
     }
 

@@ -69,28 +69,13 @@ impl SyncIcebergV2Source {
     pub fn with_pk_columns(mut self, pks: Vec<String>) -> Self { self.pk_columns = pks; self }
     pub fn with_batch_size(mut self, bs: usize) -> Self { self.batch_size = bs.max(1); self }
     pub fn with_initial_from_snapshot(mut self, sid: Option<i64>) -> Self { self.initial_from_snapshot = sid; self }
-
-    pub fn at_snapshot(mut self, snapshot_id: i64) -> Self {
-        self.scan_range = IcebergScanRange::LatestOrPinned(Some(snapshot_id));
-        self.planned = None;
-        self
-    }
-
+    pub fn at_snapshot(mut self, snapshot_id: i64) -> Self { self.scan_range = IcebergScanRange::LatestOrPinned(Some(snapshot_id)); self.planned = None; self }
     pub fn incremental_between(mut self, from_snapshot_excl: Option<i64>, to_snapshot_incl: i64) -> Self {
-        self.scan_range = IcebergScanRange::Incremental {
-            from_excl: from_snapshot_excl,
-            to_incl: to_snapshot_incl,
-        };
-        self.planned = None;
-        self
+        self.scan_range = IcebergScanRange::Incremental { from_excl: from_snapshot_excl, to_incl: to_snapshot_incl }; self.planned = None; self
     }
-
     pub fn metadata(&self) -> &TableMetadataV2 { &self.metadata }
-
     fn ensure_planned(&mut self) -> Result<&[IcebergDataFileTask], LakehouseError> {
-        if self.planned.is_none() {
-            self.planned = Some(plan_backend_tasks(self.backend.as_ref(), &self.metadata, self.scan_range)?);
-        }
+        if self.planned.is_none() { self.planned = Some(plan_backend_tasks(self.backend.as_ref(), &self.metadata, self.scan_range)?); }
         Ok(self.planned.as_deref().expect("planned"))
     }
 }
@@ -113,13 +98,15 @@ fn plan_backend_tasks(
             let mut found = from_excl.is_none();
             while let Some(sid) = cur {
                 if Some(sid) == from_excl { found = true; break; }
+                if !chain.insert(sid) {
+                    return Err(LakehouseError::InvalidInput(format!("cycle detected in snapshot parent chain at {sid}")));
+                }
                 let sn = meta.snapshots.iter().find(|s| s.snapshot_id == sid)
                     .ok_or_else(|| LakehouseError::InvalidInput(format!("missing snapshot {sid}")))?;
                 if from_excl.is_some() && non_append.is_none() {
                     let op = sn.summary.get("operation").map(String::as_str);
                     if op != Some("append") { non_append = Some((sid, op)); }
                 }
-                chain.insert(sid);
                 cur = sn.parent_snapshot_id;
             }
             if !found { return Err(LakehouseError::InvalidInput(format!("snapshot {from_excl:?} not ancestor of {to_incl}"))); }
@@ -184,12 +171,22 @@ fn plan_backend_tasks(
     }).collect())
 }
 
+pub(crate) const DEFAULT_MAX_EQ_DELETE_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) type LoadedEqDeleteSet = (Vec<usize>, RowConverter, HashSet<Vec<u8>>);
 
 pub(crate) fn load_backend_eq_delete_set(
     backend: &dyn SyncObjectBackend,
     del_ref: &IcebergEqDeleteRef,
     table_schema: &SchemaRef,
+) -> Result<LoadedEqDeleteSet, LakehouseError> {
+    load_backend_eq_delete_set_bounded(backend, del_ref, table_schema, DEFAULT_MAX_EQ_DELETE_BYTES)
+}
+
+pub(crate) fn load_backend_eq_delete_set_bounded(
+    backend: &dyn SyncObjectBackend,
+    del_ref: &IcebergEqDeleteRef,
+    table_schema: &SchemaRef,
+    max_bytes: u64,
 ) -> Result<LoadedEqDeleteSet, LakehouseError> {
     let (mut idxes, mut dfields, mut sfields) = (Vec::new(), Vec::new(), Vec::new());
     for &fid in &del_ref.equality_ids {
@@ -202,11 +199,23 @@ pub(crate) fn load_backend_eq_delete_set(
     let conv = RowConverter::new(sfields)?;
     let raw = Bytes::from(backend.get(&del_ref.rel_path)?);
     let reader = ParquetRecordBatchReaderBuilder::try_new(raw)?.build()?;
-    let mut keys = HashSet::new();
+    let (mut keys, mut mem_bytes) = (HashSet::<Vec<u8>>::new(), 0u64);
     for rb in reader {
         let proj = project_parquet_batch_by_field_id(&rb?, &del_target)?;
         let rows = conv.convert_columns(proj.columns())?;
-        for r in 0..proj.num_rows() { keys.insert(rows.row(r).as_ref().to_vec()); }
+        for r in 0..proj.num_rows() {
+            let row = rows.row(r);
+            let k = row.as_ref();
+            if !keys.contains(k) {
+                mem_bytes = mem_bytes.saturating_add(k.len() as u64 + 64);
+                if mem_bytes > max_bytes {
+                    return Err(LakehouseError::InvalidInput(format!(
+                        "equality-delete memory budget exceeded ({mem_bytes} > {max_bytes} bytes)"
+                    )));
+                }
+                keys.insert(k.to_vec());
+            }
+        }
     }
     Ok((idxes, conv, keys))
 }
@@ -814,6 +823,32 @@ mod tests {
             vec![(8, 888), (9, 999)],
             "widened Long(7)/Long(8) equality delete must cancel historical Int(7)/Int(8) rows"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn eq_delete_loader_enforces_memory_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "deltaring_eq_budget_{}_{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let be = LocalFsBackend::open_or_create(&dir).unwrap();
+        let del_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false)
+                .with_metadata(HashMap::from([(PARQUET_FIELD_ID_KEY.into(), "1".into())])),
+        ]));
+        let rb = RecordBatch::try_new(Arc::clone(&del_schema), vec![Arc::new(Int64Array::from((0..20i64).collect::<Vec<_>>()))]).unwrap();
+        let (pq, _) = deltaring_ring::export_batches_to_parquet_with_metadata(&[rb], deltaring_ring::ParquetFloatEncoding::Plain, false).unwrap().unwrap();
+        be.put("data/eq.parquet", &pq).unwrap();
+        let err = load_backend_eq_delete_set_bounded(
+            &be,
+            &IcebergEqDeleteRef { rel_path: "data/eq.parquet".into(), equality_ids: vec![1] },
+            &del_schema,
+            128,
+        ).unwrap_err().to_string();
+        assert!(err.contains("memory budget exceeded"), "unexpected error: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

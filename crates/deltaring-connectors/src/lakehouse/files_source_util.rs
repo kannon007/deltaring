@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+mod csv;
+
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "formats")]
 use std::collections::HashSet;
@@ -10,14 +13,79 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{ConnectorError, OpaqueCursor};
-#[cfg(feature = "formats")]
-use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
 use crate::auth_crypto::{hex_lower, sha256_digest};
 use crate::error::LakehouseError;
 #[cfg(feature = "formats")]
-use crate::lakehouse::files_hive::{inject_hive_into_delta_batch, parse_hive_path_segments};
+use crate::lakehouse::files_hive::parse_hive_path_segments;
+use crate::lakehouse::storage::ObjectMetaInfo;
+
+#[cfg(feature = "formats")]
+pub(crate) use csv::ActiveCsvFile;
+pub(crate) use csv::infer_csv_schema;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct FilesSplitCursor {
+    pub v: u8,
+    pub last_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_mtime_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_incremental: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<FilesIncrementalCursor>,
+}
+
+#[inline]
+pub(crate) fn inc_sort_key(key: &str, mtime_ms: Option<i64>) -> (i64, &str) {
+    (mtime_ms.unwrap_or(i64::MIN), key)
+}
+
+pub(crate) fn extract_files_resume_cursor(
+    cursor_bytes: &[u8],
+    base_inc: Option<&FilesIncrementalCursor>,
+    discovered: Option<&[ObjectMetaInfo]>,
+) -> Option<OpaqueCursor> {
+    let parsed: FilesSplitCursor = serde_json::from_slice(cursor_bytes).ok()?;
+    if parsed.v == 1 {
+        return parsed.incremental.and_then(|inc| inc.to_opaque().ok());
+    }
+    if parsed.v != 2 || !parsed.is_incremental {
+        return None;
+    }
+    let mut inc = base_inc.cloned().unwrap_or_else(FilesIncrementalCursor::new_v3);
+    if let Some(objs) = discovered {
+        let target = inc_sort_key(&parsed.last_key, parsed.last_mtime_ms);
+        for m in objs.iter().take_while(|m| inc_sort_key(&m.key, m.last_modified_ms) <= target) {
+            inc.record_object(&m.key, m.last_modified_ms).ok()?;
+        }
+    }
+    inc.record_object(&parsed.last_key, parsed.last_mtime_ms).ok()?;
+    inc.to_opaque().ok()
+}
+
+/// Strips `norm_prefix` at a segment boundary (`prefix/`), normalizing backslashes to `/`.
+pub(crate) fn strip_prefix_for_hive<'a>(rel_key: &'a str, norm_prefix: &str) -> Cow<'a, str> {
+    let pfx = norm_prefix.trim_matches('/');
+    if pfx.is_empty() {
+        return Cow::Borrowed(rel_key);
+    }
+    if rel_key.contains('\\') {
+        let clean = rel_key.replace('\\', "/");
+        let trimmed = clean.trim_start_matches('/');
+        if let Some(rest) = trimmed.strip_prefix(pfx).and_then(|r| r.strip_prefix('/')) {
+            return Cow::Owned(rest.to_string());
+        }
+        return Cow::Owned(trimmed.to_string());
+    }
+    let trimmed = rel_key.trim_start_matches('/');
+    if let Some(rest) = trimmed.strip_prefix(pfx).and_then(|r| r.strip_prefix('/')) {
+        Cow::Borrowed(rest)
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
 
 pub(crate) const MTIME_SKEW_WINDOW_MS: i64 = 60_000;
 pub(crate) const MAX_TRACKED_KEYS_PER_WINDOW: usize = 65_536;
@@ -180,54 +248,6 @@ pub(crate) fn normalize_view_schema(schema: &Schema) -> SchemaRef {
     ))
 }
 
-fn parse_csv_row_fields(line: &str, delim: u8) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0usize);
-    loop {
-        if i >= bytes.len() { out.push(String::new()); break; }
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut cell = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') { cell.push('"'); i += 2; }
-                    else { i += 1; break; }
-                } else {
-                    let ch = line[i..].chars().next().unwrap_or('\0');
-                    cell.push(ch); i += ch.len_utf8();
-                }
-            }
-            while i < bytes.len() && bytes[i] != delim { i += 1; }
-            out.push(cell);
-            if i < bytes.len() && bytes[i] == delim { i += 1; continue; }
-            break;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i] != delim { i += 1; }
-        out.push(line[start..i].trim().to_string());
-        if i < bytes.len() && bytes[i] == delim { i += 1; continue; }
-        break;
-    }
-    out
-}
-
-pub(crate) fn infer_csv_schema(raw: &[u8], delim: u8, has_header: bool) -> Result<SchemaRef, LakehouseError> {
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| LakehouseError::InvalidInput("CSV file is not valid UTF-8".into()))?;
-    let first = text.lines().find(|l| !l.trim().is_empty())
-        .ok_or_else(|| LakehouseError::InvalidInput("empty CSV file cannot infer schema".into()))?;
-    let cols = parse_csv_row_fields(first, delim);
-    let fields: Vec<Field> = if has_header {
-        cols.into_iter().enumerate().map(|(i, col)| {
-            let clean = col.trim();
-            Field::new(if clean.is_empty() { format!("col_{i}") } else { clean.to_string() }, DataType::Utf8View, true)
-        }).collect()
-    } else {
-        (0..cols.len()).map(|i| Field::new(format!("col_{i}"), DataType::Utf8View, true)).collect()
-    };
-    Ok(Arc::new(Schema::new(fields)))
-}
-
 pub(crate) fn infer_jsonl_schema(raw: &[u8]) -> Result<SchemaRef, LakehouseError> {
     let (mut ordered, mut idx_map, mut valid_objs) =
         (Vec::<(String, Option<DataType>)>::new(), HashMap::<String, usize>::new(), 0usize);
@@ -286,110 +306,4 @@ pub(crate) fn first_jsonl_keys(raw: &[u8]) -> HashSet<String> {
         .find_map(|l| match serde_json::from_slice::<serde_json::Value>(l).ok()? {
             serde_json::Value::Object(m) => Some(m.into_iter().map(|(k, _)| k).collect()), _ => None,
         }).unwrap_or_default()
-}
-
-#[cfg(feature = "formats")]
-fn csv_present_columns(raw: &[u8], delim: u8, has_header: bool, target: &SchemaRef, rel_key: &str) -> HashSet<String> {
-    let Ok(text) = std::str::from_utf8(raw) else { return HashSet::new() };
-    let Some(first) = text.lines().find(|l| !l.trim().is_empty()) else { return HashSet::new() };
-    let cols = parse_csv_row_fields(first, delim);
-    if has_header {
-        return cols.into_iter().map(|c| c.trim().to_string()).collect();
-    }
-    let hive_cols: HashSet<String> = parse_hive_path_segments(rel_key).into_iter().map(|(k, _)| k).collect();
-    let hive_in_target = target.fields().iter().filter(|f| hive_cols.contains(f.name())).count();
-    if cols.len() + hive_in_target == target.fields().len() { HashSet::new() }
-    else { target.fields().iter().map(|f| f.name().clone()).collect() }
-}
-
-#[cfg(feature = "formats")]
-fn skip_blank_lines(raw: &[u8], pos: &mut usize) {
-    while *pos < raw.len() {
-        if raw[*pos] == b'\r' && raw.get(*pos + 1) == Some(&b'\n') { *pos += 2; }
-        else if raw[*pos] == b'\n' { *pos += 1; }
-        else { break; }
-    }
-}
-
-#[cfg(feature = "formats")]
-fn scan_one_csv_record(raw: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
-    skip_blank_lines(raw, pos);
-    if *pos >= raw.len() { return None; }
-    let (start, mut in_quotes) = (*pos, false);
-    while *pos < raw.len() {
-        let b = raw[*pos];
-        if b == b'"' {
-            if in_quotes && raw.get(*pos + 1) == Some(&b'"') { *pos += 2; continue; }
-            in_quotes = !in_quotes; *pos += 1; continue;
-        }
-        if !in_quotes && b == b'\n' {
-            let end = if *pos > start && raw[*pos - 1] == b'\r' { *pos - 1 } else { *pos };
-            *pos += 1;
-            return Some((start, end));
-        }
-        *pos += 1;
-    }
-    let end = if *pos > start && raw[*pos - 1] == b'\r' { *pos - 1 } else { *pos };
-    Some((start, end))
-}
-
-#[cfg(feature = "formats")]
-pub(crate) struct ActiveCsvFile {
-    key: String, raw: Vec<u8>, offset: usize, header_line: Vec<u8>,
-    delimiter: u8, has_header: bool, null_literal: Option<String>,
-    decode_schema: SchemaRef, inject_hive: bool,
-}
-
-#[cfg(feature = "formats")]
-impl ActiveCsvFile {
-    pub(crate) fn open(
-        key: String, raw: Vec<u8>, delimiter: u8, has_header: bool,
-        null_literal: Option<String>, target_schema: &SchemaRef, infer_hive_partitions: bool,
-    ) -> Self {
-        let (decode_schema, inject_hive) = if infer_hive_partitions {
-            build_file_decode_schema(
-                target_schema, &key,
-                &csv_present_columns(&raw, delimiter, has_header, target_schema, &key),
-            )
-        } else { (Arc::clone(target_schema), false) };
-        let mut offset = 0usize;
-        let header_line = if has_header {
-            scan_one_csv_record(&raw, &mut offset).map(|(s, e)| raw[s..e].to_vec()).unwrap_or_default()
-        } else { Vec::new() };
-        Self { key, raw, offset, header_line, delimiter, has_header, null_literal, decode_schema, inject_hive }
-    }
-
-    pub(crate) fn next_chunk(
-        &mut self, batch_size: usize, pipeline_id: u32, split_id: u64, target_schema: &SchemaRef,
-    ) -> Result<Option<DeltaBatch>, ConnectorError> {
-        use crate::formats::{CsvCodec, StreamFormatCodec};
-        loop {
-            skip_blank_lines(&self.raw, &mut self.offset);
-            if self.offset >= self.raw.len() { return Ok(None); }
-            let (chunk_start, mut rows) = (self.offset, 0usize);
-            while rows < batch_size.max(1) && scan_one_csv_record(&self.raw, &mut self.offset).is_some() {
-                rows += 1;
-            }
-            if rows == 0 { return Ok(None); }
-            let body_slice = &self.raw[chunk_start..self.offset];
-            let chunk_buf: Vec<u8>;
-            let payload: &[u8] = if self.has_header && !self.header_line.is_empty() {
-                let mut buf = Vec::with_capacity(self.header_line.len() + 1 + body_slice.len());
-                buf.extend_from_slice(&self.header_line);
-                buf.push(b'\n');
-                buf.extend_from_slice(body_slice);
-                chunk_buf = buf;
-                &chunk_buf
-            } else { body_slice };
-            let codec = CsvCodec {
-                delimiter: self.delimiter, quote: b'"', escape: None,
-                has_header: self.has_header && !self.header_line.is_empty(),
-                null_literal: self.null_literal.clone(),
-            };
-            let mut db = codec.decode_batch(&[(payload, 0)], &self.decode_schema, pipeline_id, 1, split_id + 1)?.batch;
-            if db.num_rows() == 0 { continue; }
-            if self.inject_hive { db = inject_hive_into_delta_batch(db, &self.key, target_schema)?; }
-            return Ok(Some(db));
-        }
-    }
 }

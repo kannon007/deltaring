@@ -197,7 +197,7 @@ impl IcebergTableState {
         uri: &str,
     ) -> Result<String, LakehouseError> {
         if !uri.contains("://") {
-            return Ok(uri.trim_start_matches('/').to_string());
+            return crate::lakehouse::storage::normalize_rel_path(uri);
         }
         let (norm_loc, norm_uri) = (normalize_file_uri(location), normalize_file_uri(uri));
         let prefix = format!("{norm_loc}/");

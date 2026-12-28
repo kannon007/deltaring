@@ -317,12 +317,37 @@ fn parse_date32_iso(raw: &str) -> Option<i32> {
     days_from_civil(if neg { -y } else { y }, m, d)
 }
 
+fn split_iso_tz_offset(raw: &str) -> Option<(&str, i64)> {
+    if let Some(body) = raw.strip_suffix(['Z', 'z']) {
+        return Some((body, 0));
+    }
+    if !raw.is_ascii() { return None; }
+    let bytes = raw.as_bytes();
+    let Some(pos) = bytes.iter().rposition(|&b| b == b'+' || b == b'-') else {
+        return Some((raw, 0));
+    };
+    let (body, sign_and_off) = (&raw[..pos], &raw[pos..]);
+    let sign = if sign_and_off.starts_with('+') { 1i64 } else { -1i64 };
+    let off = &sign_and_off[1..];
+    let (h_str, m_str) = if off.len() == 5 && off.as_bytes()[2] == b':' {
+        (&off[0..2], &off[3..5])
+    } else if off.len() == 4 {
+        (&off[0..2], &off[2..4])
+    } else {
+        return None;
+    };
+    let (tz_h, tz_m): (i64, i64) = (h_str.parse().ok()?, m_str.parse().ok()?);
+    if tz_h > 23 || tz_m > 59 { return None; }
+    Some((body, sign * (tz_h * 3600 + tz_m * 60)))
+}
+
 fn parse_timestamp_iso(raw: &str, unit: TimeUnit) -> Option<i64> {
     let s = raw.trim();
     if let Ok(v) = s.parse::<i64>() { return Some(v); }
     let sep = s.find(['T', 't', ' '])?;
     let days = i64::from(parse_date32_iso(&s[..sep])?);
-    let (hms, frac) = s[sep + 1..].trim_end_matches(['Z', 'z']).split_once('.').map_or((s[sep + 1..].trim_end_matches(['Z', 'z']), None), |(l, r)| (l, Some(r)));
+    let (time_no_tz, tz_offset_secs) = split_iso_tz_offset(&s[sep + 1..])?;
+    let (hms, frac) = time_no_tz.split_once('.').map_or((time_no_tz, None), |(l, r)| (l, Some(r)));
     let mut p = hms.split(':');
     let (h, m, sec) = (p.next()?.parse::<u32>().ok()?, p.next()?.parse::<u32>().ok()?, p.next()?.parse::<u32>().ok()?);
     if p.next().is_some() || h > 23 || m > 59 || sec > 59 { return None; }
@@ -332,7 +357,7 @@ fn parse_timestamp_iso(raw: &str, unit: TimeUnit) -> Option<i64> {
         let mut sc = 100_000_000i64;
         for b in f.bytes().take(9) { ns += i64::from(b - b'0') * sc; sc /= 10; }
     }
-    let total = days.checked_mul(86_400)?.checked_add(i64::from(h * 3600 + m * 60 + sec))?;
+    let total = days.checked_mul(86_400)?.checked_add(i64::from(h * 3600 + m * 60 + sec))?.checked_sub(tz_offset_secs)?;
     match unit {
         TimeUnit::Second => Some(total), TimeUnit::Millisecond => total.checked_mul(1_000)?.checked_add(ns / 1_000_000),
         TimeUnit::Microsecond => total.checked_mul(1_000_000)?.checked_add(ns / 1_000),

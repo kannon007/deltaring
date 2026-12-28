@@ -35,32 +35,22 @@ fn push_metadata_cas_requirements(reqs: &mut Vec<Value>, meta: &TableMetadataV2)
     reqs.push(json!({ "type": "assert-default-spec-id", "default-spec-id": meta.default_spec_id }));
 }
 
-pub(crate) fn build_schema_evolution_commit(
-    meta: &TableMetadataV2,
-    new_schema: &IcebergSchema,
-    last_col_id: i32,
-) -> (Vec<Value>, Vec<Value>) {
-    let mut reqs = Vec::with_capacity(4);
-    reqs.push(json!({ "type": "assert-table-uuid", "uuid": meta.table_uuid }));
+pub(crate) fn build_schema_evolution_commit(meta: &TableMetadataV2, new_schema: &IcebergSchema, last_col_id: i32) -> (Vec<Value>, Vec<Value>) {
+    let mut reqs = vec![json!({ "type": "assert-table-uuid", "uuid": meta.table_uuid })];
     push_metadata_cas_requirements(&mut reqs, meta);
-    (
-        reqs,
-        vec![
-            json!({ "action": "add-schema", "schema": new_schema, "last-column-id": last_col_id }),
-            json!({ "action": "set-current-schema", "schema-id": new_schema.schema_id }),
-        ],
-    )
+    (reqs, vec![
+        json!({ "action": "add-schema", "schema": new_schema, "last-column-id": last_col_id }),
+        json!({ "action": "set-current-schema", "schema-id": new_schema.schema_id }),
+    ])
 }
 
 pub(crate) fn build_snapshot_commit(
-    meta: &TableMetadataV2,
-    parent_sid: Option<i64>,
-    schema_update: Option<(&IcebergSchema, i32)>,
-    snap: &IcebergSnapshot,
+    meta: &TableMetadataV2, parent_sid: Option<i64>, schema_update: Option<(&IcebergSchema, i32)>, snap: &IcebergSnapshot,
 ) -> (Vec<Value>, Vec<Value>) {
-    let mut reqs = Vec::with_capacity(5);
-    reqs.push(json!({ "type": "assert-table-uuid", "uuid": meta.table_uuid }));
-    reqs.push(json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_sid }));
+    let mut reqs = vec![
+        json!({ "type": "assert-table-uuid", "uuid": meta.table_uuid }),
+        json!({ "type": "assert-ref-snapshot-id", "ref": "main", "snapshot-id": parent_sid }),
+    ];
     push_metadata_cas_requirements(&mut reqs, meta);
     let mut updates = Vec::with_capacity(4);
     if let Some((schema, last_col_id)) = schema_update {
@@ -146,15 +136,72 @@ pub(crate) struct StagedRestEpoch {
     pub overwrite: bool,
     pub base_meta: TableMetadataV2,
     pub data: Option<StagedRestData>,
+    pub extra_rels: Vec<String>,
 }
 
 impl StagedRestEpoch {
-    pub(crate) fn written_rels(&self) -> &[String] {
-        self.data.as_ref().map_or(&[], |d| d.written.written_rels.as_slice())
+    pub(crate) fn written_rels(&self) -> Vec<String> {
+        let mut out = self.data.as_ref().map_or_else(Vec::new, |d| d.written.written_rels.clone());
+        for r in &self.extra_rels {
+            if !out.contains(r) { out.push(r.clone()); }
+        }
+        out
+    }
+
+    pub(crate) fn extend_written_rels(&mut self, rels: Vec<String>) {
+        for r in rels {
+            if !self.extra_rels.contains(&r) { self.extra_rels.push(r); }
+        }
     }
 
     pub(crate) fn take_written_rels(self) -> Vec<String> {
-        self.data.map_or_else(Vec::new, |d| d.written.written_rels)
+        let mut out = self.data.map_or_else(Vec::new, |d| d.written.written_rels);
+        for r in self.extra_rels {
+            if !out.contains(&r) { out.push(r); }
+        }
+        out
+    }
+}
+
+/// Safely resolves deferred remote cleanup for an ambiguous or crash-recovered REST commit.
+/// - In-process (`from_memory == true`): NEVER deletes while `current_snapshot_id == expected_parent`;
+///   deletes on `Ok(None)` or when `!has_epoch_snapshot` and the ref moved past `expected_parent`.
+/// - Cold restart (`from_memory == false`): deletes ONLY on `Ok(None)` (table vanished), because a
+///   crashed process may have retried after `409` against a newer snapshot still referencing `token_rels`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn abort_remote_staged(
+    client: &crate::lakehouse::iceberg_rest_client::IcebergRestClient,
+    table_id: &deltaring_connector::TableId,
+    ep: u64,
+    expected_parent: Option<i64>,
+    from_memory: bool,
+    ambig_rels: Vec<String>,
+    local_rels: &[String],
+    token_rels: &[String],
+    mut on_loaded: impl FnMut(&crate::lakehouse::iceberg_rest_client::RestLoadTableResponse),
+    get_backend: impl Fn() -> Option<Arc<dyn SyncObjectBackend>>,
+) -> Option<(u64, Option<i64>, Vec<String>)> {
+    let mut del_rels = Vec::new();
+    for r in ambig_rels.iter().chain(token_rels.iter()) {
+        if !local_rels.contains(r) && !del_rels.contains(r) { del_rels.push(r.clone()); }
+    }
+    if del_rels.is_empty() { return None; }
+    match client.load_table(&table_id.namespace, &table_id.name) {
+        Ok(Some(loaded)) => {
+            on_loaded(&loaded);
+            if has_epoch_snapshot(&loaded.metadata, ep) { return None; }
+            if from_memory && loaded.metadata.current_snapshot_id != expected_parent {
+                if let Some(be) = get_backend() { delete_staged_rels(be.as_ref(), &del_rels); }
+                None
+            } else {
+                from_memory.then_some((ep, expected_parent, ambig_rels))
+            }
+        }
+        Ok(None) => {
+            if let Some(be) = get_backend() { delete_staged_rels(be.as_ref(), &del_rels); }
+            None
+        }
+        Err(_) => from_memory.then_some((ep, expected_parent, ambig_rels)),
     }
 }
 
@@ -164,28 +211,17 @@ pub(crate) enum PreparedRestEpoch {
 }
 
 pub(crate) fn delete_staged_rels(backend: &dyn SyncObjectBackend, rels: &[String]) {
-    for rel in rels {
-        let _ = backend.delete(rel);
-    }
+    for rel in rels { let _ = backend.delete(rel); }
 }
 
 pub(crate) fn effective_commit_ts_ms(configured_ms: i64) -> i64 {
-    if configured_ms > 0 {
-        configured_ms
-    } else {
-        (SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64)
-            .max(1)
-    }
+    if configured_ms > 0 { configured_ms }
+    else { (SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64).max(1) }
 }
 
 pub(crate) fn has_epoch_snapshot(meta: &TableMetadataV2, epoch_id: u64) -> bool {
     let ep_s = epoch_id.to_string();
-    meta.snapshots
-        .iter()
-        .any(|s| s.summary.get("deltaring.epoch_id").map(String::as_str) == Some(ep_s.as_str()))
+    meta.snapshots.iter().any(|s| s.summary.get("deltaring.epoch_id").map(String::as_str) == Some(ep_s.as_str()))
 }
 
 pub(crate) fn reconcile_schema_on_retry(
@@ -228,7 +264,6 @@ pub(crate) fn reconcile_schema_on_retry(
         parse_partition_fields_from_spec_with_schemas(&next_eff_schema, &meta.schemas, &pspec)?;
 
     if refreshed_batch_fids != d.written_field_ids || pspec.spec_id != d.pspec_id {
-        let old_rels = std::mem::take(&mut d.written.written_rels);
         let re_aligned = align_batch_to_schema(&d.combined, &merged_arrow)?;
         let rewritten = write_partitioned_parquet_files(
             backend,
@@ -242,6 +277,7 @@ pub(crate) fn reconcile_schema_on_retry(
             DEFAULT_PARALLEL_ENCODE_CHUNK_ROWS,
             0,
         )?;
+        let old_rels = std::mem::replace(&mut d.written.written_rels, rewritten.written_rels.clone());
         delete_staged_rels(backend, &old_rels);
         d.written = rewritten;
         d.written_field_ids = refreshed_batch_fids;
@@ -343,6 +379,7 @@ pub(crate) fn stage_nonempty_rest_epoch(
             pspec_id: pspec.spec_id,
             part_fields,
         }),
+        extra_rels: Vec::new(),
     }));
     let tok = RestTokenPayload {
         epoch_id,

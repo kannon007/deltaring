@@ -341,9 +341,12 @@ impl SyncIcebergV2Committer {
             MonotonicPkUpdate::Advance { col, max_pk } => MonotonicPkTracker::Tracking { col, max_pk },
             MonotonicPkUpdate::Disable => MonotonicPkTracker::Disabled,
         };
-        let hint_bytes = format!("{}\n", staged.next_version);
-        if self.backend.put("metadata/version-hint.text", hint_bytes.as_bytes()).is_err() {
-            let _ = self.backend.put("metadata/version-hint.text", hint_bytes.as_bytes());
+        if crate::lakehouse::iceberg_gc_guard::advance_version_hint_monotonic(
+            self.backend.as_ref(), staged.next_version, false,
+        ).is_err() {
+            let _ = crate::lakehouse::iceberg_gc_guard::advance_version_hint_monotonic(
+                self.backend.as_ref(), staged.next_version, false,
+            );
         }
         Ok(IcebergCommitReceipt {
             metadata_version: staged.next_version, snapshot_id: staged.snapshot_id,

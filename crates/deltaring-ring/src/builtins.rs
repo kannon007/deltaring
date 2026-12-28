@@ -73,12 +73,17 @@ fn eval_vwap_unique(
     batch.map_valid_rows_f64(|row, z_weight| {
         if row + ROF_PREFETCH_DISTANCE < len {
             let ahead_eid = eids[row + ROF_PREFETCH_DISTANCE];
-            let ap = (ahead_eid >> 12) as usize;
-            let aslot = (ahead_eid & 4095) as usize;
-            prefetch_slice_slot(&pv_pages[ap][..], aslot);
-            prefetch_slice_slot(&v_pages[ap][..], aslot);
+            if ahead_eid != u32::MAX {
+                let ap = (ahead_eid >> 12) as usize;
+                let aslot = (ahead_eid & 4095) as usize;
+                prefetch_slice_slot(&pv_pages[ap][..], aslot);
+                prefetch_slice_slot(&v_pages[ap][..], aslot);
+            }
         }
         let eid = eids[row];
+        if eid == u32::MAX {
+            return 0.0;
+        }
         let page = (eid >> 12) as usize;
         let slot = (eid & 4095) as usize;
         let w = f64::from(z_weight);
@@ -117,10 +122,15 @@ fn eval_vwap_cow(
     batch.map_valid_rows_f64(|row, z_weight| {
         if row + ROF_PREFETCH_DISTANCE < len {
             let ahead_eid = eids[row + ROF_PREFETCH_DISTANCE];
-            sum_pv.prefetch(ahead_eid);
-            sum_v.prefetch(ahead_eid);
+            if ahead_eid != u32::MAX {
+                sum_pv.prefetch(ahead_eid);
+                sum_v.prefetch(ahead_eid);
+            }
         }
         let eid = eids[row];
+        if eid == u32::MAX {
+            return 0.0;
+        }
         let w = f64::from(z_weight);
         let p = price_vals[row];
         let v = vol_vals[row];
@@ -177,8 +187,9 @@ impl OperatorCartridge for CausalVwapCartridge {
         let prices = batch.col_f64_or_dlq("price")?;
         let volumes = batch.col_f64_or_dlq("volume")?;
 
-        // Stage 1: Batch key resolution + ROF bucket prefetch
-        state.index.resolve_str_views(&symbols, &mut self.eids_scratch);
+        // Stage 1: Batch key resolution + ROF bucket prefetch (skipping dirty DLQ rows)
+        let dlq_arr = batch.dlq_mask.as_ref().map(|m| BooleanArray::new(m.clone(), None));
+        state.index.resolve_valid_str_views(&symbols, dlq_arr.as_ref(), &mut self.eids_scratch);
         let mut sum_pv = state.take_f64_col("sum_pv");
         let mut sum_v = state.take_f64_col("sum_v");
 
@@ -330,5 +341,102 @@ impl OperatorCartridge for MinVolumeFilterCartridge {
         let mut out = DeltaBatch::try_new(batch.envelope, next_payload, next_dlq, next_weights)?;
         out.dlq_entries = remapped_entries;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatch, StringViewArray};
+    use arrow_buffer::BooleanBuffer;
+    use deltaring_core::FrameEnvelope;
+
+    fn mk_batch(syms: Vec<String>, prices: Vec<f64>, vols: Vec<f64>, dlq: Option<BooleanBuffer>) -> DeltaBatch {
+        let rows = syms.len();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8View, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("volume", DataType::Float64, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(syms.iter().map(String::as_str).collect::<Vec<_>>())),
+                Arc::new(Float64Array::from(prices)),
+                Arc::new(Float64Array::from(vols)),
+            ],
+        )
+        .unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1000, 1, rows as u32), rb, dlq, None).unwrap()
+    }
+
+    #[test]
+    fn r6_k5_dirty_vwap_rows_skip_entity_state_and_match_batch_parity() {
+        // 1. Sustained dirty rows (NaN price + Inf volume + pre-set dlq_mask) with unique short & arena keys.
+        let mut op = CausalVwapCartridge::new();
+        let mut state = VNodeState::default();
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 1000, filtered_rows: 0, synthesized_rows: 0 };
+        let mut syms = Vec::new();
+        let mut prices = Vec::new();
+        let mut vols = Vec::new();
+        let mut pre_dlq = BooleanBufferBuilder::new(200);
+        for i in 0..200usize {
+            let s = if i % 2 == 0 {
+                format!("BAD_{i:04}")
+            } else {
+                format!("bad_arena_poison_symbol_{i:06}_padding_xyz")
+            };
+            syms.push(s);
+            prices.push(if i % 3 == 0 { f64::NAN } else { 10.0 });
+            vols.push(if i % 3 == 1 { f64::INFINITY } else { 5.0 });
+            pre_dlq.append(i % 3 == 2);
+        }
+        let dirty_batch = mk_batch(syms, prices, vols, Some(pre_dlq.finish()));
+        let out = op.process(&mut ctx, dirty_batch, &mut state).unwrap();
+        assert_eq!(out.dlq_count(), 200);
+        assert_eq!(state.index.active_entities(), 0);
+        assert_eq!(state.index.high_water_mark(), 0);
+        assert!(state.index.arena_snapshot_handles().0.is_empty());
+        assert!(state.index.arena_snapshot_handles().1.is_empty());
+
+        // 2. Mixed valid + dirty rows (> ROF_PREFETCH_DISTANCE=40) across batch=64 vs single batch parity
+        //    on both unique-page and CoW paths.
+        let total = 256usize;
+        let run = |chunk: usize, hold_cow: bool| -> (Vec<u64>, u32, u32) {
+            let mut op_r = CausalVwapCartridge::new();
+            let mut st = VNodeState::default();
+            let mut cx = EvalContext { epoch_id: 1, watermark_ts: 1000, filtered_rows: 0, synthesized_rows: 0 };
+            let mut bits = Vec::with_capacity(total);
+            let mut held = None;
+            let mut start = 0usize;
+            while start < total {
+                let end = (start + chunk).min(total);
+                let (mut s, mut p, mut v) = (Vec::new(), Vec::new(), Vec::new());
+                for i in start..end {
+                    let is_bad = i % 5 == 0;
+                    s.push(if is_bad { format!("dirty_unique_symbol_long_{i:05}") } else { format!("SYM_{}", i % 4) });
+                    p.push(if is_bad { f64::NAN } else { 100.0 + (i % 7) as f64 });
+                    v.push(if is_bad { 0.0 } else { 1.0 + (i % 3) as f64 });
+                }
+                let res = op_r.process(&mut cx, mk_batch(s, p, v, None), &mut st).unwrap();
+                let col = res.payload.column_by_name("vwap_factor").unwrap().as_any().downcast_ref::<Float64Array>().unwrap();
+                for r in 0..col.len() {
+                    bits.push(col.value(r).to_bits());
+                }
+                if hold_cow && held.is_none() {
+                    held = Some(st.freeze_vnode());
+                }
+                start = end;
+            }
+            (bits, st.index.active_entities(), st.index.high_water_mark())
+        };
+        let (b64, a64, h64) = run(64, false);
+        let (ball, aall, hall) = run(total, false);
+        let (bcow, acow, hcow) = run(64, true);
+        assert_eq!(b64, ball, "batch=64 vs batch=256 VWAP output must be bit-identical");
+        assert_eq!(b64, bcow, "unique vs CoW VWAP output must be bit-identical");
+        assert_eq!((a64, h64), (4, 4));
+        assert_eq!((aall, hall), (4, 4));
+        assert_eq!((acow, hcow), (4, 4));
     }
 }

@@ -10,7 +10,7 @@ use deltaring_state::{CheckpointFs, FrozenGroupSnapshot, SNAPSHOT_GROUPS};
 use crate::checkpoint::{
     CheckpointCoordinator, CheckpointManifest, GroupCheckpointMeta, SerializableLedger,
 };
-use crate::checkpoint_gc::archive_previous_manifest;
+use crate::checkpoint_gc::{archive_previous_manifest, validate_manifest_upgrade_compat};
 use crate::checkpoint_io::{
     read_verified_manifest, update_schema_history, update_skew_history, verify_epoch_files,
     verify_file_checksum, write_file_atomic,
@@ -282,6 +282,9 @@ impl CheckpointCoordinator {
         let all_staged = list_staged_manifest_rels(self.fs.as_ref())?;
 
         if target_sync_epoch == ring_ep {
+            if let Some(ref m) = existing_manifest {
+                validate_manifest_upgrade_compat(m, runtime)?;
+            }
             remove_staged_rels(self.fs.as_ref(), &all_staged)?;
             if ring_ep == 0 {
                 if let Some(store) = runtime.state_shards.mode_b() {
@@ -343,6 +346,10 @@ impl CheckpointCoordinator {
             }
             verify_epoch_files(self.fs.as_ref(), &staged_m.committed_epoch_files)?;
             verify_epoch_files(self.fs.as_ref(), &staged_m.dlq_epoch_files)?;
+            validate_manifest_upgrade_compat(&staged_m, runtime)?;
+            if let Some(ref prev_m) = existing_manifest {
+                archive_previous_manifest(self.fs.as_ref(), prev_m, self.retain_checkpoints)?;
+            }
             let mirror_errs_before = self.fs.mirror_stats().mirror_write_errors_total;
             let was_lagging = self.fs.mirror_stats().mirror_lagging;
             self.try_pre_publish_mirror_catchup(
@@ -372,5 +379,92 @@ impl CheckpointCoordinator {
         Err(CoreError::StateStore(format!(
             "ring/sync checkpoint divergence: ring_epoch={ring_ep}, target_sync_epoch={target_sync_epoch}"
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::builtins::{CausalVwapCartridge, MinVolumeFilterCartridge};
+    use arrow_array::{Float64Array, RecordBatch, StringViewArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_core::{FrameEnvelope, FrameKind};
+    use deltaring_state::ScopedTempDir;
+    use std::sync::Arc;
+
+    fn sample_batch(epoch: u64, price: f64) -> DeltaBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("symbol", DataType::Utf8View, false),
+            Field::new("price", DataType::Float64, false),
+            Field::new("volume", DataType::Float64, false),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringViewArray::from(vec!["AAPL"])),
+                Arc::new(Float64Array::from(vec![price])),
+                Arc::new(Float64Array::from(vec![10.0])),
+            ],
+        )
+        .unwrap();
+        DeltaBatch::try_new(FrameEnvelope::new_data(7, 1, 0, epoch, (epoch * 1000) as i64, 1, 1), rb, None, None).unwrap()
+    }
+
+    fn sample_barrier(epoch: u64) -> DeltaBatch {
+        DeltaBatch::new_control(
+            FrameEnvelope::new_control(FrameKind::EpochBarrier, 7, 1, 0, epoch, (epoch * 1000) as i64, 1),
+            Arc::new(Schema::empty()),
+        )
+    }
+
+    #[test]
+    fn r6_k3_reconcile_staged_validates_compat_before_promote_or_delete_and_archives_prev() {
+        let dir = ScopedTempDir::new("r6_k3_reconcile_preflight");
+        let mut rt = DeterministicRingRuntime::new(
+            None,
+            vec![Box::new(CausalVwapCartridge::new())],
+            Some("vwap_factor".into()),
+        );
+        let mut coord = CheckpointCoordinator::new(dir.path(), 7).with_retain_checkpoints(3);
+
+        // Commit epoch 1, then stage epoch 2 and plant an extra stray staged file.
+        rt.step_frame(sample_batch(1, 100.0)).unwrap();
+        rt.step_frame(sample_barrier(1)).unwrap();
+        coord.commit_epoch(&mut rt, 1, 1u64.to_le_bytes().to_vec()).unwrap();
+        rt.step_frame(sample_batch(2, 101.0)).unwrap();
+        rt.step_frame(sample_barrier(2)).unwrap();
+        let staged = coord.stage_epoch(&mut rt, 2, 2u64.to_le_bytes().to_vec()).unwrap();
+        coord.fs.write_atomic("manifest_staged_e99.json", b"{}").unwrap();
+
+        // 1. Incompatible topology on ring_ep + 1 MUST fail BEFORE renaming or deleting staged files.
+        let mut rt_bad = DeterministicRingRuntime::new(
+            None,
+            vec![Box::new(MinVolumeFilterCartridge { min_volume: 1.0 }), Box::new(CausalVwapCartridge::new())],
+            Some("vwap_factor".into()),
+        );
+        let err = coord.reconcile_staged_on_startup(&mut rt_bad, 2).unwrap_err();
+        assert!(matches!(err, CoreError::SchemaConflict { .. }), "got {err:?}");
+        let m_after_err = read_verified_manifest(coord.fs.as_ref(), "manifest.json").unwrap();
+        assert_eq!(m_after_err.committed_epoch, 1, "manifest.json must stay at epoch 1");
+        assert!(coord.fs.exists(&staged.staged_rel_path).unwrap(), "staged e2 must remain intact");
+        assert!(coord.fs.exists("manifest_staged_e99.json").unwrap(), "stray staged must remain intact");
+        assert!(!coord.fs.exists("history/manifest_e00000001.json").unwrap(), "rejected promote must not archive");
+
+        // 2. Incompatible topology on target_sync_epoch == ring_ep MUST fail BEFORE deleting staged files.
+        let err_eq = coord.reconcile_staged_on_startup(&mut rt_bad, 1).unwrap_err();
+        assert!(matches!(err_eq, CoreError::SchemaConflict { .. }), "got {err_eq:?}");
+        assert!(coord.fs.exists(&staged.staged_rel_path).unwrap());
+        assert!(coord.fs.exists("manifest_staged_e99.json").unwrap());
+
+        // 3. Compatible topology promotes epoch 2 AND archives epoch 1 when retain_checkpoints > 1.
+        let mut rt_ok = DeterministicRingRuntime::new(
+            None,
+            vec![Box::new(CausalVwapCartridge::new())],
+            Some("vwap_factor".into()),
+        );
+        assert_eq!(coord.reconcile_staged_on_startup(&mut rt_ok, 2).unwrap(), 2);
+        assert!(coord.fs.exists("history/manifest_e00000001.json").unwrap());
+        let archived = read_verified_manifest(coord.fs.as_ref(), "history/manifest_e00000001.json").unwrap();
+        assert_eq!(archived.committed_epoch, 1);
     }
 }

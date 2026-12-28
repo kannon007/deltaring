@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use arrow_array::{Array, StringViewArray};
+use arrow_array::{Array, BooleanArray, StringViewArray};
 use deltaring_core::{fast_hash64, fast_hash_u128, CoreError};
 
 use crate::blob_column::{ArenaSnapshotHandles, ByteArena};
@@ -217,11 +217,30 @@ impl VNodeEntityIndex {
     /// Hashes inline `<= 12B` keys directly from `StringViewArray::views()` (`u128`), prefetches
     /// flat hash buckets `40` rows ahead into L1, and resolves hits with a single `u128` compare.
     pub fn resolve_str_views(&mut self, col: &StringViewArray, out: &mut Vec<u32>) {
+        self.resolve_valid_str_views(col, None, out);
+    }
+
+    /// DLQ-aware variant of [`Self::resolve_str_views`]: writes `u32::MAX` for dirty rows
+    /// (`dlq_mask == true`) without allocating `EntityId`, `KeyEntry`, or `ByteArena` storage.
+    pub fn resolve_valid_str_views(
+        &mut self,
+        col: &StringViewArray,
+        dlq_mask: Option<&BooleanArray>,
+        out: &mut Vec<u32>,
+    ) {
         let len = col.len();
         out.clear();
         if len == 0 {
             return;
         }
+        if let Some(m) = dlq_mask {
+            assert_eq!(m.len(), len, "dlq_mask length mismatch");
+            if m.true_count() == len {
+                out.resize(len, u32::MAX);
+                return;
+            }
+        }
+        let is_dirty = |r: usize| dlq_mask.is_some_and(|m| m.is_valid(r) && m.value(r));
         out.reserve(len);
         if self.table.is_empty_backing() {
             self.table.grow(MIN_TABLE_CAP);
@@ -235,6 +254,9 @@ impl VNodeEntityIndex {
         let prime = BUCKET_PREFETCH_DIST.min(len);
         let init_mask = self.table.mask();
         for row in 0..prime {
+            if is_dirty(row) {
+                continue;
+            }
             let (h, k) = Self::stage_str_view_row(col, views, has_nulls, row);
             pipe_hash[row] = h;
             pipe_key[row] = k;
@@ -243,12 +265,16 @@ impl VNodeEntityIndex {
 
         for row in 0..len {
             let ahead = row + BUCKET_PREFETCH_DIST;
-            if ahead < len {
+            if ahead < len && !is_dirty(ahead) {
                 let (ah, ak) = Self::stage_str_view_row(col, views, has_nulls, ahead);
                 let slot_idx = ahead & PIPE_RING_MASK;
                 pipe_hash[slot_idx] = ah;
                 pipe_key[slot_idx] = ak;
                 self.table.prefetch_bucket(ah, self.table.mask());
+            }
+            if is_dirty(row) {
+                out.push(u32::MAX);
+                continue;
             }
             let cur_idx = row & PIPE_RING_MASK;
             let h = pipe_hash[cur_idx];
@@ -419,5 +445,32 @@ mod tests {
             assert_eq!(idx.lookup_bytes(bytes), Some(*eid));
         }
         assert_eq!(idx.lookup_bytes(k_long.as_bytes()), Some(6));
+    }
+
+    #[test]
+    fn resolve_valid_str_views_skips_dirty_rows_without_allocating() {
+        let mut idx = VNodeEntityIndex::new();
+        let sv = StringViewArray::from(vec![
+            Some("DIRTY_SHORT"),
+            Some("dirty_long_arena_key_exceeding_15_bytes_001"),
+            Some("VALID_A"),
+            Some("DIRTY_2"),
+            Some("VALID_B"),
+        ]);
+        let dlq = BooleanArray::from(vec![true, true, false, true, false]);
+        let mut eids = Vec::new();
+        idx.resolve_valid_str_views(&sv, Some(&dlq), &mut eids);
+        assert_eq!(eids, vec![u32::MAX, u32::MAX, 0, u32::MAX, 1]);
+        assert_eq!(idx.active_entities(), 2);
+        assert_eq!(idx.high_water_mark(), 2);
+        assert!(idx.arena_snapshot_handles().0.is_empty());
+        assert!(idx.arena_snapshot_handles().1.is_empty());
+
+        let all_dirty_sv = StringViewArray::from(vec!["ONLY_DIRTY_1", "only_dirty_arena_key_long_0002"]);
+        let all_dirty = BooleanArray::from(vec![true, true]);
+        idx.resolve_valid_str_views(&all_dirty_sv, Some(&all_dirty), &mut eids);
+        assert_eq!(eids, vec![u32::MAX, u32::MAX]);
+        assert_eq!(idx.active_entities(), 2);
+        assert_eq!(idx.high_water_mark(), 2);
     }
 }

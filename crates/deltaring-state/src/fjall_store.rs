@@ -2,7 +2,7 @@
 //!
 //! Thin `KvBackend` adapter over [`EpochOverlayStore`]: `backend_write_atomic` commits data and
 //! metadata in ONE atomic `fjall::Batch` with `PersistMode::SyncAll`, and `backend_evict_cache`
-//! rotates both `data` and `meta` memtables to reclaim write-buffer memory.
+//! rotates `data`, `meta`, and `scratch` memtables to reclaim write-buffer memory.
 
 use std::path::Path;
 
@@ -182,6 +182,9 @@ impl KvBackend for FjallBackend {
         self.meta
             .rotate_memtable_and_wait()
             .map_err(|e| map_fjall_err("meta.rotate_memtable_and_wait", e))?;
+        self.scratch
+            .rotate_memtable_and_wait()
+            .map_err(|e| map_fjall_err("scratch.rotate_memtable_and_wait", e))?;
         let after = self.keyspace.write_buffer_size();
         Ok(before.saturating_sub(after))
     }
@@ -387,5 +390,18 @@ mod tests {
         let reclaimed = store.evict_cold_cache().unwrap();
         assert!(reclaimed > 0, "evict_cold_cache must flush non-zero memtable bytes");
         assert_eq!(store.get(7, 0, b"k1").unwrap(), Some(payload));
+    }
+
+    #[test]
+    fn fjall_evict_cold_cache_flushes_scratch_memtable() {
+        let dir = ScopedTempDir::new("fjall_evict_scratch");
+        let store = FjallStateStore::open(&dir, 4 * 1024 * 1024).unwrap();
+        let payload = vec![0xA5u8; 8192];
+        store.scratch_put(1, b"spill_0", payload.as_slice()).unwrap();
+        store.scratch_put(1, b"spill_1", payload.as_slice()).unwrap();
+
+        let reclaimed = store.evict_cold_cache().unwrap();
+        assert!(reclaimed > 0, "evict_cold_cache must flush scratch memtable bytes");
+        assert_eq!(store.scratch_get(1, b"spill_0").unwrap(), Some(payload));
     }
 }

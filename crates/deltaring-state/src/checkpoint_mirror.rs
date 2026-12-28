@@ -79,6 +79,7 @@ impl MirroredCheckpointFs {
     fn handle_mirror_write_err(&self, err: io::Error) -> io::Result<()> {
         self.write_errors_total.fetch_add(1, Ordering::Relaxed);
         self.mirror_lagging.store(true, Ordering::Release);
+        self.mirror_gc_pending.store(true, Ordering::Release);
         match self.policy {
             MirrorErrorPolicy::Warn => Ok(()),
             MirrorErrorPolicy::FailClosed => Err(io::Error::new(
@@ -86,6 +87,30 @@ impl MirroredCheckpointFs {
                 format!("checkpoint mirror write failed (fail_closed): {err}"),
             )),
         }
+    }
+
+    fn rollback_mirror_warn(&self, rel_path: &str, primary_prev: io::Result<Option<Vec<u8>>>) {
+        self.mirror_gc_pending.store(true, Ordering::Release);
+        let rb = match primary_prev {
+            Ok(Some(old)) => self.mirror.write_atomic(rel_path, &old),
+            Ok(None) => self.mirror.remove(rel_path),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = rb { let _ = self.handle_mirror_write_err(e); }
+    }
+
+    fn rollback_primary_fail_closed(&self, m_err: io::Error, rel_path: &str, prev: Option<Vec<u8>>, moved_from: Option<&str>) -> io::Error {
+        let mut errs = Vec::new();
+        if let Some(from_rel) = moved_from {
+            match self.primary.read(rel_path) {
+                Ok(moved) => { if let Err(e) = self.primary.write_atomic(from_rel, &moved) { errs.push(format!("restore {from_rel}: {e}")); } }
+                Err(e) => errs.push(format!("read {rel_path}: {e}")),
+            }
+        }
+        let res = match prev { Some(old) => self.primary.write_atomic(rel_path, &old), None => self.primary.remove(rel_path) };
+        if let Err(e) = res { errs.push(format!("restore {rel_path}: {e}")); }
+        let base = self.handle_mirror_write_err(m_err).err().unwrap_or_else(|| io::Error::other("mirror write failed"));
+        if errs.is_empty() { base } else { io::Error::new(base.kind(), format!("{base}; primary_rollback_errors=[{}]", errs.join(", "))) }
     }
 
     fn repair_primary(&self, rel_path: &str, bytes: &[u8]) {
@@ -101,7 +126,7 @@ impl CheckpointFs for MirroredCheckpointFs {
         if self.primary.exists(rel_path)? {
             return Ok(true);
         }
-        Ok(self.mirror.exists(rel_path).unwrap_or(false))
+        self.mirror.exists(rel_path)
     }
 
     fn read(&self, rel_path: &str) -> io::Result<Vec<u8>> {
@@ -213,11 +238,7 @@ impl CheckpointFs for MirroredCheckpointFs {
                 let prev_primary = read_existing_opt(self.primary.as_ref(), rel_path)?;
                 self.primary.write_atomic(rel_path, bytes)?;
                 if let Err(m_err) = self.mirror.write_atomic(rel_path, bytes) {
-                    match prev_primary {
-                        Some(old) => { let _ = self.primary.write_atomic(rel_path, &old); }
-                        None => { let _ = self.primary.remove(rel_path); }
-                    }
-                    return self.handle_mirror_write_err(m_err);
+                    return Err(self.rollback_primary_fail_closed(m_err, rel_path, prev_primary, None));
                 }
                 Ok(())
             }
@@ -226,7 +247,6 @@ impl CheckpointFs for MirroredCheckpointFs {
                 // Withhold mirror commit/staged manifest writes while lagging until catchup syncs data files first.
                 if !self.mirror_lagging.load(Ordering::Acquire) {
                     if let Err(m_err) = self.mirror.write_atomic(rel_path, bytes) {
-                        self.mirror_gc_pending.store(true, Ordering::Release);
                         self.handle_mirror_write_err(m_err)?;
                     }
                 } else {
@@ -245,12 +265,7 @@ impl CheckpointFs for MirroredCheckpointFs {
                 });
                 if let Err(p_err) = p_res {
                     if m_res.is_ok() {
-                        match read_existing_opt(self.primary.as_ref(), rel_path) {
-                            Ok(Some(old)) => { let _ = self.mirror.write_atomic(rel_path, &old); }
-                            Ok(None) => { let _ = self.mirror.remove(rel_path); }
-                            Err(_) => { self.mirror_lagging.store(true, Ordering::Release); }
-                        }
-                        self.mirror_gc_pending.store(true, Ordering::Release);
+                        self.rollback_mirror_warn(rel_path, read_existing_opt(self.primary.as_ref(), rel_path));
                     }
                     return Err(p_err);
                 }
@@ -274,14 +289,7 @@ impl CheckpointFs for MirroredCheckpointFs {
                 let prev_primary = read_existing_opt(self.primary.as_ref(), to_rel)?;
                 self.primary.rename(from_rel, to_rel)?;
                 if let Err(m_err) = self.mirror.rename(from_rel, to_rel) {
-                    if let Ok(moved) = self.primary.read(to_rel) {
-                        let _ = self.primary.write_atomic(from_rel, &moved);
-                    }
-                    match prev_primary {
-                        Some(old) => { let _ = self.primary.write_atomic(to_rel, &old); }
-                        None => { let _ = self.primary.remove(to_rel); }
-                    }
-                    return self.handle_mirror_write_err(m_err);
+                    return Err(self.rollback_primary_fail_closed(m_err, to_rel, prev_primary, Some(from_rel)));
                 }
                 Ok(())
             }
@@ -293,7 +301,6 @@ impl CheckpointFs for MirroredCheckpointFs {
                     return Ok(());
                 }
                 if let Err(m_err) = self.mirror.rename(from_rel, to_rel) {
-                    self.mirror_gc_pending.store(true, Ordering::Release);
                     self.handle_mirror_write_err(m_err)?;
                 }
                 Ok(())
@@ -306,7 +313,6 @@ impl CheckpointFs for MirroredCheckpointFs {
         // Pause mirror GC deletions while lagging so older mirror manifests keep their referenced files.
         if !self.mirror_lagging.load(Ordering::Acquire) {
             if let Err(m_err) = self.mirror.remove(rel_path) {
-                self.mirror_gc_pending.store(true, Ordering::Release);
                 self.handle_mirror_write_err(m_err)?;
             }
         } else {
@@ -865,5 +871,192 @@ mod tests {
             !fast_listed.iter().any(|k| k == "groups/steady_state_probe.parquet"),
             "after first clean sweep, steady-state list_dir must short-circuit on non-empty primary"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct GranularFailFs {
+        inner: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+        fail_exists: AtomicBool,
+        fail_read: AtomicBool,
+        fail_write: AtomicBool,
+        fail_rename: AtomicBool,
+        fail_remove: AtomicBool,
+    }
+
+    impl CheckpointFs for GranularFailFs {
+        fn exists(&self, rel_path: &str) -> io::Result<bool> {
+            if self.fail_exists.load(Ordering::Acquire) {
+                return Err(io::Error::new(ErrorKind::PermissionDenied, "injected exists error"));
+            }
+            Ok(self.inner.lock().unwrap().contains_key(rel_path))
+        }
+        fn read(&self, rel_path: &str) -> io::Result<Vec<u8>> {
+            if self.fail_read.load(Ordering::Acquire) {
+                return Err(io::Error::other("injected read error"));
+            }
+            self.inner
+                .lock()
+                .unwrap()
+                .get(rel_path)
+                .cloned()
+                .ok_or_else(|| io::Error::new(ErrorKind::NotFound, rel_path))
+        }
+        fn write_atomic(&self, rel_path: &str, bytes: &[u8]) -> io::Result<()> {
+            if self.fail_write.load(Ordering::Acquire) {
+                return Err(io::Error::other("injected write error"));
+            }
+            self.inner.lock().unwrap().insert(rel_path.to_string(), bytes.to_vec());
+            Ok(())
+        }
+        fn rename(&self, from_rel: &str, to_rel: &str) -> io::Result<()> {
+            if self.fail_rename.load(Ordering::Acquire) {
+                return Err(io::Error::other("injected rename error"));
+            }
+            let mut g = self.inner.lock().unwrap();
+            let v = g.remove(from_rel).ok_or_else(|| io::Error::new(ErrorKind::NotFound, from_rel))?;
+            g.insert(to_rel.to_string(), v);
+            Ok(())
+        }
+        fn remove(&self, rel_path: &str) -> io::Result<()> {
+            if self.fail_remove.load(Ordering::Acquire) {
+                return Err(io::Error::other("injected remove error"));
+            }
+            self.inner.lock().unwrap().remove(rel_path);
+            Ok(())
+        }
+        fn list_dir(&self, _rel_dir: &str) -> io::Result<Vec<String>> {
+            Ok(self.inner.lock().unwrap().keys().cloned().collect())
+        }
+    }
+
+    #[test]
+    fn r6_k1_exists_propagates_mirror_io_error_when_primary_missing() {
+        let primary = Arc::new(GranularFailFs::default());
+        let mirror = Arc::new(GranularFailFs::default());
+        mirror.fail_exists.store(true, Ordering::Release);
+        let fs = MirroredCheckpointFs::new(
+            Arc::clone(&primary) as Arc<dyn CheckpointFs>,
+            Arc::clone(&mirror) as Arc<dyn CheckpointFs>,
+            MirrorErrorPolicy::Warn,
+        );
+        let err = fs.exists("manifest.json").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("injected exists error"));
+    }
+
+    #[test]
+    fn r6_k2_warn_rollback_errors_increment_counter_and_set_lagging_and_gc_pending() {
+        let clear_gc = |fs: &MirroredCheckpointFs| {
+            fs.begin_mirror_gc_sweep();
+            fs.finish_mirror_gc_sweep(true);
+            assert!(!fs.mirror_gc_pending.load(Ordering::Acquire));
+        };
+
+        // 1. Warn rollback mirror.remove fails (no previous primary file).
+        let p = Arc::new(GranularFailFs::default());
+        let m = Arc::new(GranularFailFs::default());
+        let fs = MirroredCheckpointFs::new(Arc::clone(&p) as Arc<dyn CheckpointFs>, Arc::clone(&m) as Arc<dyn CheckpointFs>, MirrorErrorPolicy::Warn);
+        clear_gc(&fs);
+        p.fail_write.store(true, Ordering::Release);
+        m.fail_remove.store(true, Ordering::Release);
+        assert!(fs.write_atomic("groups/new.bin", b"NEW").is_err());
+        assert_eq!(fs.mirror_stats().mirror_write_errors_total, 1);
+        assert!(fs.mirror_stats().mirror_lagging);
+        assert!(fs.mirror_gc_pending.load(Ordering::Acquire));
+
+        // 2. Warn rollback mirror.write_atomic fails (previous primary file existed).
+        let p2 = Arc::new(GranularFailFs::default());
+        let m2 = Arc::new(GranularFailFs::default());
+        let fs2 = MirroredCheckpointFs::new(Arc::clone(&p2) as Arc<dyn CheckpointFs>, Arc::clone(&m2) as Arc<dyn CheckpointFs>, MirrorErrorPolicy::Warn);
+        p2.write_atomic("groups/old.bin", b"OLD").unwrap();
+        m2.write_atomic("groups/old.bin", b"OLD").unwrap();
+        clear_gc(&fs2);
+        // Simulate primary read returning OLD while primary write fails and mirror accepts NEW then fails restore.
+        #[derive(Debug)]
+        struct FailNthWrite { inner: Mutex<std::collections::BTreeMap<String, Vec<u8>>>, fail_at: AtomicU64, calls: AtomicU64 }
+        impl CheckpointFs for FailNthWrite {
+            fn exists(&self, r: &str) -> io::Result<bool> { Ok(self.inner.lock().unwrap().contains_key(r)) }
+            fn read(&self, r: &str) -> io::Result<Vec<u8>> { self.inner.lock().unwrap().get(r).cloned().ok_or_else(|| io::Error::new(ErrorKind::NotFound, r)) }
+            fn write_atomic(&self, r: &str, b: &[u8]) -> io::Result<()> {
+                if self.calls.fetch_add(1, Ordering::Relaxed) == self.fail_at.load(Ordering::Acquire) {
+                    return Err(io::Error::other("injected rollback write error"));
+                }
+                self.inner.lock().unwrap().insert(r.to_string(), b.to_vec());
+                Ok(())
+            }
+            fn rename(&self, _: &str, _: &str) -> io::Result<()> { Ok(()) }
+            fn remove(&self, r: &str) -> io::Result<()> { self.inner.lock().unwrap().remove(r); Ok(()) }
+            fn list_dir(&self, _: &str) -> io::Result<Vec<String>> { Ok(self.inner.lock().unwrap().keys().cloned().collect()) }
+        }
+        let m_nth = Arc::new(FailNthWrite { inner: Mutex::new(Default::default()), fail_at: AtomicU64::new(2), calls: AtomicU64::new(0) });
+        let fs_nth = MirroredCheckpointFs::new(Arc::clone(&p2) as Arc<dyn CheckpointFs>, Arc::clone(&m_nth) as Arc<dyn CheckpointFs>, MirrorErrorPolicy::Warn);
+        p2.fail_write.store(false, Ordering::Release);
+        fs_nth.write_atomic("groups/old.bin", b"OLD").unwrap();
+        clear_gc(&fs_nth);
+        // calls==0 was seed OLD, calls==1 succeeds NEW, calls==2 fails rollback restore OLD.
+        m_nth.fail_at.store(2, Ordering::Release);
+        p2.fail_write.store(true, Ordering::Release);
+        assert!(fs_nth.write_atomic("groups/old.bin", b"NEW").is_err());
+        assert_eq!(fs_nth.mirror_stats().mirror_write_errors_total, 1);
+        assert!(fs_nth.mirror_stats().mirror_lagging);
+        assert!(fs_nth.mirror_gc_pending.load(Ordering::Acquire));
+
+        // 3. Warn rollback read_existing_opt fails -> write_errors_total += 1, lagging + gc_pending.
+        let p3 = Arc::new(GranularFailFs::default());
+        let m3 = Arc::new(GranularFailFs::default());
+        let fs3 = MirroredCheckpointFs::new(Arc::clone(&p3) as Arc<dyn CheckpointFs>, Arc::clone(&m3) as Arc<dyn CheckpointFs>, MirrorErrorPolicy::Warn);
+        clear_gc(&fs3);
+        p3.fail_write.store(true, Ordering::Release);
+        p3.fail_read.store(true, Ordering::Release);
+        assert!(fs3.write_atomic("groups/x.bin", b"X").is_err());
+        assert_eq!(fs3.mirror_stats().mirror_write_errors_total, 1);
+        assert!(fs3.mirror_stats().mirror_lagging);
+        assert!(fs3.mirror_gc_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn r6_k2_fail_closed_rollback_errors_and_rename_read_error_propagate_context() {
+        // 1. FailClosed write_atomic rollback remove failure.
+        let p = Arc::new(GranularFailFs::default());
+        let m = Arc::new(GranularFailFs::default());
+        let fs = MirroredCheckpointFs::new(Arc::clone(&p) as Arc<dyn CheckpointFs>, Arc::clone(&m) as Arc<dyn CheckpointFs>, MirrorErrorPolicy::FailClosed);
+        fs.begin_mirror_gc_sweep();
+        fs.finish_mirror_gc_sweep(true);
+        m.fail_write.store(true, Ordering::Release);
+        p.fail_remove.store(true, Ordering::Release);
+        let err = fs.write_atomic("manifest.json", b"E1").unwrap_err();
+        assert!(err.to_string().contains("primary_rollback_errors=["), "got: {err}");
+        assert!(err.to_string().contains("restore manifest.json"), "got: {err}");
+        assert!(fs.mirror_stats().mirror_lagging);
+        assert!(fs.mirror_gc_pending.load(Ordering::Acquire));
+
+        // 2. FailClosed rename where primary.read(to_rel) fails (first read_existing_opt(to_rel) succeeds).
+        #[derive(Debug)]
+        struct FailReadAfter { inner: GranularFailFs, reads: AtomicU64, fail_from: u64 }
+        impl CheckpointFs for FailReadAfter {
+            fn exists(&self, r: &str) -> io::Result<bool> { self.inner.exists(r) }
+            fn read(&self, r: &str) -> io::Result<Vec<u8>> {
+                if self.reads.fetch_add(1, Ordering::Relaxed) >= self.fail_from {
+                    return Err(io::Error::other("injected primary read failure on to_rel"));
+                }
+                self.inner.read(r)
+            }
+            fn write_atomic(&self, r: &str, b: &[u8]) -> io::Result<()> { self.inner.write_atomic(r, b) }
+            fn rename(&self, f: &str, t: &str) -> io::Result<()> { self.inner.rename(f, t) }
+            fn remove(&self, r: &str) -> io::Result<()> { self.inner.remove(r) }
+            fn list_dir(&self, d: &str) -> io::Result<Vec<String>> { self.inner.list_dir(d) }
+        }
+        let p3 = Arc::new(FailReadAfter { inner: GranularFailFs::default(), reads: AtomicU64::new(0), fail_from: 2 });
+        let m3 = Arc::new(GranularFailFs::default());
+        let fs3 = MirroredCheckpointFs::new(Arc::clone(&p3) as Arc<dyn CheckpointFs>, Arc::clone(&m3) as Arc<dyn CheckpointFs>, MirrorErrorPolicy::FailClosed);
+        fs3.write_atomic("manifest_staged_e2.json", b"2").unwrap();
+        fs3.begin_mirror_gc_sweep();
+        fs3.finish_mirror_gc_sweep(true);
+        m3.fail_rename.store(true, Ordering::Release);
+        let err3 = fs3.rename("manifest_staged_e2.json", "manifest.json").unwrap_err();
+        let msg3 = err3.to_string();
+        assert!(msg3.contains("primary_rollback_errors=[") && msg3.contains("read manifest.json"), "got: {msg3}");
+        assert!(fs3.mirror_stats().mirror_lagging);
+        assert!(fs3.mirror_gc_pending.load(Ordering::Acquire));
     }
 }

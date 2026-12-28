@@ -399,7 +399,9 @@ mod tests {
         }
     }
 
-    fn encode_batch_v2(items: &[(Option<&[u8]>, Option<&[u8]>, i64)]) -> Vec<u8> {
+    type RawKafkaItem<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, i64);
+
+    fn encode_batch_v2(items: &[RawKafkaItem<'_>]) -> Vec<u8> {
         encode_record_batch_v2(
             1000,
             items,
@@ -467,7 +469,7 @@ mod tests {
 
     #[test]
     fn r9_sn_1_read_split_routes_tombstones_and_lowers_upsert_vs_append() {
-        let items: Vec<(Option<&[u8]>, Option<&[u8]>, i64)> = vec![
+        let items: Vec<RawKafkaItem<'_>> = vec![
             (Some(b"1"), Some(br#"{"id":1,"name":"alice"}"#), 1000),
             (Some(b"1"), None, 1001),
             (None, None, 1002),
@@ -566,7 +568,7 @@ mod tests {
 
     #[test]
     fn r9_sn_1_empty_pk_columns_routes_tombstone_to_dlq() {
-        let items: Vec<(Option<&[u8]>, Option<&[u8]>, i64)> = vec![(Some(b"1"), None, 1000)];
+        let items: Vec<RawKafkaItem<'_>> = vec![(Some(b"1"), None, 1000)];
         let (addr, stop, srv) = spawn_loopback_kafka(encode_batch_v2(&items), 1);
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let mut bsrc = KafkaBatchSource::connect(
@@ -597,7 +599,7 @@ mod tests {
 
     #[test]
     fn r9_sn_1_epoch_counter_does_not_advance_on_mid_split_decode_error() {
-        let items: Vec<(Option<&[u8]>, Option<&[u8]>, i64)> = vec![
+        let items: Vec<RawKafkaItem<'_>> = vec![
             (Some(b"1"), None, 1000),
             (Some(b"2"), Some(br#"{"id":2}"#), 1001),
         ];

@@ -73,6 +73,30 @@ impl SharedPoolState {
 #[allow(clippy::too_many_arguments)]
 pub fn run_parallel_split_pool<S, F, E>(
     enumerator: &mut S,
+    workers: Vec<Box<dyn ManagedBatchSource>>,
+    src_spec: &TableSpec,
+    initial_cursor: Option<SplitCursor>,
+    fenced_first: Option<(SplitDesc, SplitCursor)>,
+    adaptive: &mut AdaptiveChunkController,
+    limiter: Arc<TokenBucketLimiter>,
+    max_reorder_bytes: usize,
+    stop_flag: Option<&AtomicBool>,
+    on_ordered_split: F,
+) -> Result<(Option<SplitCursor>, bool), ConnectorError>
+where
+    S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
+    F: FnMut(CompletedSplit) -> Result<bool, E>,
+    E: Into<ConnectorError>,
+{
+    run_parallel_split_pool_opt(
+        enumerator, workers, src_spec, initial_cursor, fenced_first,
+        adaptive, limiter, max_reorder_bytes, stop_flag, on_ordered_split, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_parallel_split_pool_opt<S, F, E>(
+    enumerator: &mut S,
     mut workers: Vec<Box<dyn ManagedBatchSource>>,
     src_spec: &TableSpec,
     initial_cursor: Option<SplitCursor>,
@@ -82,6 +106,7 @@ pub fn run_parallel_split_pool<S, F, E>(
     max_reorder_bytes: usize,
     stop_flag: Option<&AtomicBool>,
     mut on_ordered_split: F,
+    extract_inc_cursor: bool,
 ) -> Result<(Option<SplitCursor>, bool), ConnectorError>
 where
     S: SourceMetadata + SplitEnumerator + SplitReader + ?Sized,
@@ -230,7 +255,11 @@ where
                     match next_pair {
                         Ok(Some((split_desc, next_cursor))) => {
                             enum_cur = Some(next_cursor.clone());
-                            let incremental_cursor = enumerator.extract_incremental_resume_cursor(&next_cursor);
+                            let incremental_cursor = if extract_inc_cursor {
+                                enumerator.extract_incremental_resume_cursor(&next_cursor)
+                            } else {
+                                None
+                            };
                             let seq_id = next_dispatch_seq;
                             next_dispatch_seq += 1;
                             SplitTask { seq_id, split_desc, next_cursor, incremental_cursor }

@@ -246,8 +246,10 @@ where
             return Err(ConnectorError::Transport(format!("injected fault: CrashAfterSplits({limit})")));
         }
     }
-    if let Some(hw) = source.extract_incremental_resume_cursor(&fenced_cur) {
-        *last_non_exhausted_cur = Some(hw);
+    if cfg.read_mode == ReadMode::IncrementalBatch {
+        if let Some(hw) = source.extract_incremental_resume_cursor(&fenced_cur) {
+            *last_non_exhausted_cur = Some(hw);
+        }
     }
     let mut cbs = Vec::new();
     for split_desc in &fenced_splits {

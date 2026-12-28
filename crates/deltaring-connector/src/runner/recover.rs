@@ -28,7 +28,7 @@ use crate::runner::job_stream_init::{
 };
 use crate::runner::reconcile_fp_sync::invalidate_table_fingerprint_state;
 use crate::runner::ring_stage::BatchTransformStage;
-use crate::runner::pipeline_runner::{SyncFaultHook, SyncRunnerConfig};
+use crate::runner::pipeline_runner::{recover_table_crash_window, SyncFaultHook, SyncRunnerConfig};
 use crate::runner::snapshot_runner::{run_table_snapshot_sync_with_options, SnapshotRunOptions};
 use crate::runner::split_pool::TokenBucketLimiter;
 
@@ -249,9 +249,13 @@ pub fn recover_quarantined_table(
             tspec.id.qualified_name()
         )));
     }
-    let _ = enforce_job_new_column_guard_on_ckpt(
-        spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt, transform.as_mut(),
-    )?;
+    if enforce_job_new_column_guard_on_ckpt(spec, &tspec.id, tspec.schema.as_ref(), &mut ckpt, transform.as_mut())? {
+        ckpt_store.save(&ckpt)?;
+    }
+    let eff_pk = eff_spec.pk_columns;
+    let mut sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_pk, pipeline_id)?;
+    let (mut ckpt, _, _) =
+        recover_table_crash_window(&mut *sink, &mut ckpt_store, pipeline_id, ord)?;
 
     // Clear quarantined progress, stale fingerprints, and stale checksums for ONLY this table,
     // persisting low_fence upfront so mid-snapshot interruption never drops CDC events.
@@ -288,8 +292,6 @@ pub fn recover_quarantined_table(
     ckpt_store.save(&ckpt)?;
 
     invalidate_table_fingerprint_state(&spec.state.checkpoint_dir, ord, spec.reconcile.vnode_buckets, None)?;
-    let eff_pk = eff_spec.pk_columns;
-    let mut sink = host.open_table_sink(&spec.sink, &target_tbl, &eff_pk, pipeline_id)?;
     let eff_write_mode = if write_mode == WriteMode::Append {
         WriteMode::OverwriteTable
     } else {
@@ -390,4 +392,166 @@ pub fn recover_quarantined_table(
         admitted_cursor: low_fence.and_then(|c| c.to_u64().map(|v| format!("{:X}/{:X}", (v >> 32) as u32, v as u32))),
         ledger_balanced: final_ckpt.iron_ledger.verify_conservation().is_ok(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_core::DeltaBatch;
+    use deltaring_state::ScopedTempDir;
+
+    use super::*;
+    use crate::job::{parse_job_yaml_expanded, SinkConfig, SourceConfig};
+    use crate::model::{
+        deterministic_txn_label, deterministic_txn_label_attempt, CommitGuarantee,
+        InFlightEpochFence, SinkCapabilities, SourceCapabilities, SplitCursor, SplitDesc, TableId,
+        TableSpec,
+    };
+    use crate::runner::voq_driver::ManagedTableSink;
+    use crate::schema_planner::TableSchemaPlan;
+    use crate::sink_api::{PreparedToken, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TransactionalTableSink};
+    use crate::source_api::{ManagedBatchSource, MultiplexedCdcStream, NamespaceFilter, SourceMetadata, SplitEnumerator, SplitReader};
+
+    struct TestSrc { spec: TableSpec, store: FsSyncCheckpointStore, log: Arc<Mutex<Vec<String>>>, split_done: bool }
+    impl SourceMetadata for TestSrc {
+        fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+        fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { Ok(vec![self.spec.id.clone()]) }
+        fn table_spec(&mut self, _: &TableId) -> Result<TableSpec, ConnectorError> { Ok(self.spec.clone()) }
+    }
+    impl SplitEnumerator for TestSrc {
+        fn next_split(&mut self, _: &TableSpec, _: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+            let has_fence = self.store.load()?.is_some_and(|c| c.inflight_fence_for(&self.spec.id).is_some());
+            self.log.lock().unwrap().push(format!("next_split:fence={has_fence}"));
+            if self.split_done { return Ok(None); }
+            self.split_done = true;
+            Ok(Some((SplitDesc { split_id: 2, payload: b"fresh".to_vec() }, SplitCursor(b"c1".to_vec()))))
+        }
+    }
+    impl SplitReader for TestSrc {
+        fn read_split(&mut self, _: &TableSpec, split: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+            self.log.lock().unwrap().push(format!("read_split:{}", split.split_id));
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    struct TestSink { id: TableId, store: FsSyncCheckpointStore, log: Arc<Mutex<Vec<String>>>, fail_r1: bool }
+    impl TestSink {
+        fn caps() -> SinkCapabilities {
+            SinkCapabilities {
+                commit_guarantee: CommitGuarantee::TwoPhase, accepts_ordered_op_stream: false,
+                supports_upsert: true, supports_delete_by_key: true, supports_exact_keyless_delete: false,
+                supports_partial_column_update: false, supports_partition_overwrite: false,
+                supports_online_ddl: true, case_sensitive_identifiers: true,
+            }
+        }
+    }
+    impl SinkSchemaAdmin for TestSink {
+        fn capabilities(&self) -> SinkCapabilities { Self::caps() }
+        fn inspect_table(&mut self, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(None) }
+        fn apply_plan(&mut self, _: &TableId, _: &TableSchemaPlan) -> Result<(), ConnectorError> { Ok(()) }
+    }
+    impl TransactionalTableSink for TestSink {
+        fn table_id(&self) -> &TableId { &self.id }
+        fn capabilities(&self) -> SinkCapabilities { Self::caps() }
+        fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> { Ok(()) }
+        fn write_op(&mut self, _: SinkWriteOp<'_>) -> Result<u64, ConnectorError> { Ok(0) }
+        fn prepare_epoch(&mut self, _: &str, ep: u64) -> Result<PreparedToken, ConnectorError> { Ok(PreparedToken(ep.to_le_bytes().to_vec())) }
+        fn commit_epoch(&mut self, tok: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
+            let ep = u64::from_le_bytes(tok.0.as_slice().try_into().unwrap_or([0; 8]));
+            Ok(SinkReceipt { sink_kind: "mem", epoch_or_version: ep, physical_rows_written: 0, skipped_duplicate: false })
+        }
+        fn abort_by_label(&mut self, lbl: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
+            let has_fence = self.store.load()?.is_some_and(|c| c.inflight_fence_for(&self.id).is_some());
+            self.log.lock().unwrap().push(format!("abort:{lbl}:fence={has_fence}"));
+            if self.fail_r1 && lbl.ends_with("_r1") {
+                return Err(ConnectorError::Transport("simulated abort outage".into()));
+            }
+            Ok(())
+        }
+    }
+
+    struct TestHost { spec: TableSpec, dir: std::path::PathBuf, log: Arc<Mutex<Vec<String>>>, fail_r1: bool }
+    impl JobConnectorHost for TestHost {
+        fn open_batch_source(&mut self, _: &SourceConfig, _: u32) -> Result<Box<dyn ManagedBatchSource>, ConnectorError> {
+            Ok(Box::new(TestSrc { spec: self.spec.clone(), store: FsSyncCheckpointStore::new(&self.dir)?, log: Arc::clone(&self.log), split_done: false }))
+        }
+        fn open_cdc_stream(&mut self, _: &SourceConfig, _: u32, _: &[TableSpec], _: Option<&OpaqueCursor>, _: Duration) -> Result<Box<dyn MultiplexedCdcStream>, ConnectorError> {
+            Err(ConnectorError::Protocol("unused".into()))
+        }
+        fn open_table_sink(&mut self, _: &SinkConfig, id: &TableId, _: &[String], _: u32) -> Result<Box<dyn ManagedTableSink>, ConnectorError> {
+            Ok(Box::new(TestSink { id: id.clone(), store: FsSyncCheckpointStore::new(&self.dir)?, log: Arc::clone(&self.log), fail_r1: self.fail_r1 }))
+        }
+        fn build_table_transform(&mut self, _: &JobSpec, _: &TableSpec, _: u32) -> Result<Option<Box<dyn BatchTransformStage>>, ConnectorError> { Ok(None) }
+    }
+
+    fn seed_fenced_quarantine(dir: &Path, tid: &TableId) -> JobSpec {
+        let mut store = FsSyncCheckpointStore::new(dir).unwrap();
+        let mut ckpt = crate::runner::checkpoint_store::PersistedSyncCheckpoint { pipeline_id: 703, ..Default::default() };
+        let key = tid.canonical_key();
+        ckpt.state.table_ordinals.insert(key.clone(), 1);
+        ckpt.table_epochs.insert(key.clone(), 5);
+        ckpt.state.table_progress.insert(key.clone(), TableSyncProgress {
+            phase: SyncPhase::Quarantined { reason: "crash".into() },
+            split_cursor: None, inflight_splits: Vec::new(), high_fence: None, committed_cursor: None,
+        });
+        ckpt.state.inflight_epoch_fences.insert(key.clone(), InFlightEpochFence {
+            table: tid.clone(), epoch_id: 6, txn_label: deterministic_txn_label(703, 1, 6), attempt: 2,
+            payload_hash: 0, upper_cursor: None,
+            split_desc: Some(SplitDesc { split_id: 1, payload: b"stale_fenced".to_vec() }),
+            split_descs: Vec::new(), split_cursor: Some(SplitCursor(b"stale".to_vec())),
+        });
+        ckpt.state.inflight_fence_owners.insert(key, tid.clone());
+        store.save(&ckpt).unwrap();
+        let yaml = format!(
+            "version: 1\nname: r7_pe_3\npipeline_id: 703\nread_mode: full_snapshot\nwrite_mode: upsert\n\
+             source:\n  kind: postgres\n  host: 127.0.0.1\n  port: 5432\n  database: db\n  user: u\n  slot_name: s1\n  publication: p1\n\
+             sink:\n  kind: files\n  format: parquet\n  path: /tmp/out\n\
+             tables:\n  include: [\"public.orders\"]\n\
+             state:\n  checkpoint_dir: \"{}\"\n",
+            dir.to_string_lossy().replace('\\', "/")
+        );
+        parse_job_yaml_expanded(&yaml).unwrap()
+    }
+
+    #[test]
+    fn r7_pe_3_aborts_fence_retries_before_clearing_and_retains_on_error() {
+        let tid = TableId::new("public", "orders");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let tspec = TableSpec::new(tid.clone(), schema, vec!["id".into()]);
+        let base = deterministic_txn_label(703, 1, 6);
+        let r1 = deterministic_txn_label_attempt(703, 1, 6, 1);
+        let r2 = deterministic_txn_label_attempt(703, 1, 6, 2);
+
+        // Failure path: abort error on _r1 MUST retain fence, owner, and Quarantined state on disk.
+        let d_fail = ScopedTempDir::new("r7_pe_3_fail");
+        let spec_fail = seed_fenced_quarantine(d_fail.path(), &tid);
+        let log_fail = Arc::new(Mutex::new(Vec::new()));
+        let mut h_fail = TestHost { spec: tspec.clone(), dir: d_fail.path().to_path_buf(), log: Arc::clone(&log_fail), fail_r1: true };
+        let err = recover_quarantined_table(&spec_fail, &mut h_fail, "public.orders", false, &JobControlSignals::new(None)).unwrap_err();
+        assert!(matches!(err, ConnectorError::Transport(_)));
+        let kept = FsSyncCheckpointStore::new(d_fail.path()).unwrap().load().unwrap().unwrap();
+        assert!(kept.inflight_fence_for(&tid).is_some(), "fence MUST remain on disk after abort failure");
+        assert_eq!(kept.inflight_fence_owner(&tid), Some(&tid));
+        assert!(matches!(kept.state.table_progress[&tid.canonical_key()].phase, SyncPhase::Quarantined { .. }));
+
+        // Happy path: base, _r1, _r2 are aborted WHILE fence is on disk, THEN fence is cleared before snapshot splits run.
+        let d_ok = ScopedTempDir::new("r7_pe_3_ok");
+        let spec_ok = seed_fenced_quarantine(d_ok.path(), &tid);
+        let log_ok = Arc::new(Mutex::new(Vec::new()));
+        let mut h_ok = TestHost { spec: tspec, dir: d_ok.path().to_path_buf(), log: Arc::clone(&log_ok), fail_r1: false };
+        recover_quarantined_table(&spec_ok, &mut h_ok, "public.orders", false, &JobControlSignals::new(None)).unwrap();
+        let events = log_ok.lock().unwrap().clone();
+        assert!(events.contains(&format!("abort:{base}:fence=true")), "events={events:?}");
+        assert!(events.contains(&format!("abort:{r1}:fence=true")), "events={events:?}");
+        assert!(events.contains(&format!("abort:{r2}:fence=true")), "events={events:?}");
+        let idx_r2 = events.iter().position(|e| e == &format!("abort:{r2}:fence=true")).unwrap();
+        let idx_ns = events.iter().position(|e| e == "next_split:fence=false").unwrap();
+        assert!(idx_r2 < idx_ns, "fence retries must abort before clearing and before snapshot splits: {events:?}");
+        assert!(!events.iter().any(|e| e == "read_split:1"), "stale fenced split must NOT replay: {events:?}");
+        let final_ckpt = FsSyncCheckpointStore::new(d_ok.path()).unwrap().load().unwrap().unwrap();
+        assert!(final_ckpt.inflight_fence_for(&tid).is_none());
+        assert!(final_ckpt.state.inflight_fence_owners.is_empty());
+    }
 }

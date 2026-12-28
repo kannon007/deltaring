@@ -179,14 +179,19 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                 .filter(|(_, tgt)| *tgt == &target_sink_id)
                 .map(|(src, _)| src.clone())
                 .collect();
-            if aborted_w1
-                && legs.iter().all(|leg| {
-                    matches!(self.voq.table_state(leg), Some(TableVoqState::Quarantined { .. }))
-                })
-                && (self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some()
-                    || self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some())
-            {
-                self.ckpt_store.save(&self.ckpt)?;
+            let is_q = |leg: &TableId| {
+                matches!(self.voq.table_state(leg), Some(TableVoqState::Quarantined { .. }))
+            };
+            let owner_q = self
+                .ckpt
+                .inflight_fence_owner(&target_sink_id)
+                .map_or_else(|| legs.iter().all(is_q), is_q);
+            if aborted_w1 && owner_q {
+                let rm_f = self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some();
+                let rm_o = self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some();
+                if rm_f || rm_o {
+                    self.ckpt_store.save(&self.ckpt)?;
+                }
             }
             if drained > 0 {
                 for leg in legs {
@@ -218,10 +223,12 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         if aborted_w1
             && matches!(self.voq.table_state(source_table), Some(TableVoqState::Quarantined { .. }))
-            && (self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some()
-                || self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some())
         {
-            self.ckpt_store.save(&self.ckpt)?;
+            let rm_f = self.ckpt.state.inflight_epoch_fences.remove(&sink_key).is_some();
+            let rm_o = self.ckpt.state.inflight_fence_owners.remove(&sink_key).is_some();
+            if rm_f || rm_o {
+                self.ckpt_store.save(&self.ckpt)?;
+            }
         }
         if drained > 0 {
             if let Some(fp) = self.fingerprints.get_mut(source_table) {
@@ -356,4 +363,134 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_ring::StagedRingEpoch;
+    use deltaring_state::{FjallStateStore, ScopedTempDir};
+
+    use super::*;
+    use crate::coordinator::VoqConfig;
+    use crate::model::{
+        ChangelogBatch, InFlightEpochFence, OpaqueCursor, SinkCapabilities, TableSpec, WriteMode,
+    };
+    use crate::runner::checkpoint_store::FsSyncCheckpointStore;
+    use crate::runner::ring_stage::{BatchTransformStage, TransformedEpoch};
+    use crate::runner::voq_join_route::RoutedSinkSlot;
+    use crate::schema_planner::TableSchemaPlan;
+    use crate::sink_api::{PreparedToken, SinkReceipt, SinkSchemaAdmin, SinkWriteOp};
+    use crate::SourceCapabilities;
+
+    struct NoopStage;
+    impl BatchTransformStage for NoopStage {
+        fn output_table_spec(&mut self, s: &TableSpec) -> Result<TableSpec, ConnectorError> { Ok(s.clone()) }
+        fn reconcile_on_startup(&mut self, _: u64) -> Result<(), ConnectorError> { Ok(()) }
+        fn transform_and_stage_epoch(&mut self, _: &TableId, _: u64, _: &[ChangelogBatch]) -> Result<TransformedEpoch, ConnectorError> {
+            Err(ConnectorError::Protocol("unused".into()))
+        }
+        fn publish_staged_epoch(&mut self, _: StagedRingEpoch) -> Result<(), ConnectorError> { Ok(()) }
+        fn abort_staged_epoch(&mut self, _: StagedRingEpoch) -> Result<(), ConnectorError> { Ok(()) }
+    }
+
+    struct AbortLogSink { id: TableId, aborted: Arc<Mutex<Vec<String>>> }
+    impl AbortLogSink {
+        fn caps() -> SinkCapabilities {
+            SinkCapabilities {
+                commit_guarantee: CommitGuarantee::AtomicCas, accepts_ordered_op_stream: false,
+                supports_upsert: true, supports_delete_by_key: true, supports_exact_keyless_delete: false,
+                supports_partial_column_update: false, supports_partition_overwrite: false,
+                supports_online_ddl: true, case_sensitive_identifiers: true,
+            }
+        }
+    }
+    impl SinkSchemaAdmin for AbortLogSink {
+        fn capabilities(&self) -> SinkCapabilities { Self::caps() }
+        fn inspect_table(&mut self, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(None) }
+        fn apply_plan(&mut self, _: &TableId, _: &TableSchemaPlan) -> Result<(), ConnectorError> { Ok(()) }
+    }
+    impl TransactionalTableSink for AbortLogSink {
+        fn table_id(&self) -> &TableId { &self.id }
+        fn capabilities(&self) -> SinkCapabilities { Self::caps() }
+        fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> { Ok(()) }
+        fn write_op(&mut self, _: SinkWriteOp<'_>) -> Result<u64, ConnectorError> { Ok(0) }
+        fn prepare_epoch(&mut self, _: &str, _: u64) -> Result<PreparedToken, ConnectorError> { Ok(PreparedToken::default()) }
+        fn commit_epoch(&mut self, _: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
+            Ok(SinkReceipt { sink_kind: "mem", epoch_or_version: 0, physical_rows_written: 0, skipped_duplicate: false })
+        }
+        fn abort_by_label(&mut self, lbl: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> {
+            self.aborted.lock().unwrap().push(lbl.to_string());
+            Ok(())
+        }
+    }
+
+    struct RoutedFixture {
+        _dir: ScopedTempDir,
+        drv: MultiTableVoqDriver<FsSyncCheckpointStore>,
+        left: TableId,
+        right: TableId,
+        sink_id: TableId,
+        aborted: Arc<Mutex<Vec<String>>>,
+    }
+
+    fn setup_routed_driver(owner: Option<TableId>) -> RoutedFixture {
+        let dir = ScopedTempDir::new("r7_pe_2_fence_owner");
+        let store = Arc::new(FjallStateStore::open(dir.path().join("fjall"), 4 * 1024 * 1024).unwrap());
+        let ckpt_store = FsSyncCheckpointStore::new(dir.path()).unwrap();
+        let mut drv = MultiTableVoqDriver::new(71, SourceCapabilities::default(), VoqConfig::default(), store, ckpt_store).unwrap();
+        let (left, right, sink_id) = (TableId::new("public", "left"), TableId::new("public", "right"), TableId::new("public", "joined"));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let sink_spec = TableSpec::new(sink_id.clone(), schema, vec!["id".into()]);
+        let aborted = Arc::new(Mutex::new(Vec::new()));
+        drv.voq.register_table(left.clone(), None);
+        drv.voq.register_table(right.clone(), None);
+        drv.voq.restore_quarantined(&left, "sink down").unwrap();
+        drv.route_to_table.insert(left.clone(), sink_id.clone());
+        drv.route_to_table.insert(right.clone(), sink_id.clone());
+        drv.routed_sinks.insert(sink_id.clone(), RoutedSinkSlot {
+            table_ord: 1, sink_spec, write_mode: WriteMode::Upsert, needs_window1_abort: true,
+            sink: Box::new(AbortLogSink { id: sink_id.clone(), aborted: Arc::clone(&aborted) }),
+            transform: Box::new(NoopStage),
+        });
+        let sink_key = sink_id.canonical_key();
+        drv.ckpt.state.inflight_epoch_fences.insert(sink_key.clone(), InFlightEpochFence {
+            table: sink_id.clone(), epoch_id: 1, txn_label: "lbl".into(), attempt: 2, payload_hash: 0,
+            upper_cursor: Some(OpaqueCursor::from_u64(10)), split_desc: None, split_descs: Vec::new(), split_cursor: None,
+        });
+        if let Some(o) = owner {
+            drv.ckpt.state.inflight_fence_owners.insert(sink_key, o);
+        }
+        drv.ckpt_store.save(&drv.ckpt).unwrap();
+        RoutedFixture { _dir: dir, drv, left, right, sink_id, aborted }
+    }
+
+    #[test]
+    fn r7_pe_2_routed_join_fence_clear_is_owner_aware() {
+        // Case A: quarantined owner `left` finishes deferred W1 abort -> clears fence + owner, unblocks active `right`.
+        let RoutedFixture { _dir: _d1, mut drv, left, right, sink_id, aborted } = setup_routed_driver(Some(TableId::new("public", "left")));
+        assert!(drv.is_blocked_by_sibling_fence(&right));
+        drv.drain_window2_pending_for_table(&left).unwrap();
+        assert!(!aborted.lock().unwrap().is_empty());
+        assert!(drv.ckpt.inflight_fence_for(&sink_id).is_none());
+        assert!(drv.ckpt.state.inflight_fence_owners.is_empty());
+        assert!(!drv.is_blocked_by_sibling_fence(&right));
+        let disk = drv.ckpt_store.load().unwrap().unwrap();
+        assert!(disk.inflight_fence_for(&sink_id).is_none());
+
+        // Case B: active sibling `right` owns fence -> draining quarantined `left` MUST retain fence + owner.
+        let RoutedFixture { _dir: _d2, drv: mut drv2, left: left2, right: right2, sink_id: sink_id2, .. } = setup_routed_driver(Some(right2_id()));
+        drv2.drain_window2_pending_for_table(&left2).unwrap();
+        assert!(drv2.ckpt.inflight_fence_for(&sink_id2).is_some());
+        assert_eq!(drv2.ckpt.inflight_fence_owner(&sink_id2), Some(&right2));
+
+        // Case C: legacy unowned fence -> draining `left` while `right` is active MUST retain fence.
+        let RoutedFixture { _dir: _d3, drv: mut drv3, left: left3, sink_id: sink_id3, .. } = setup_routed_driver(None);
+        drv3.drain_window2_pending_for_table(&left3).unwrap();
+        assert!(drv3.ckpt.inflight_fence_for(&sink_id3).is_some());
+    }
+
+    fn right2_id() -> TableId { TableId::new("public", "right") }
 }

@@ -25,7 +25,7 @@ use crate::runner::snapshot_commit::{
     replay_fenced_splits_if_any, split_progress_committed_cursor, PendingParallelBatch,
 };
 use crate::runner::split_pool::{
-    run_parallel_split_pool, AdaptiveChunkController, TokenBucketLimiter,
+    run_parallel_split_pool_opt, AdaptiveChunkController, TokenBucketLimiter,
 };
 use crate::sink_api::{SinkSchemaAdmin, TransactionalTableSink};
 use crate::source_api::{ManagedBatchSource, SourceMetadata, SplitEnumerator, SplitReader};
@@ -200,7 +200,7 @@ pub fn run_table_snapshot_sync_with_options<
             CommitGuarantee::TwoPhase | CommitGuarantee::AtomicCas | CommitGuarantee::IdempotentReplay
         ) && matches!(cfg.write_mode, WriteMode::Append | WriteMode::Upsert | WriteMode::OverwriteTable);
         let mut pending = PendingParallelBatch::default();
-        let (final_cur, was_interrupted) = run_parallel_split_pool(
+        let (final_cur, was_interrupted) = run_parallel_split_pool_opt(
             source, opts.parallel_workers, &src_spec, split_cur.clone(), None,
             &mut adaptive, Arc::clone(&limiter), opts.max_reorder_bytes, opts.stop_flag,
             |done| -> Result<bool, ConnectorError> {
@@ -226,6 +226,7 @@ pub fn run_table_snapshot_sync_with_options<
                 }
                 Ok(stopped || opts.stop_flag.is_some_and(|f| f.load(Ordering::Acquire)))
             },
+            cfg.read_mode == ReadMode::IncrementalBatch,
         )?;
         if pending.splits > 0 {
             flush_parallel_batch(
@@ -271,8 +272,10 @@ pub fn run_table_snapshot_sync_with_options<
             );
         };
 
-        if let Some(hw) = source.extract_incremental_resume_cursor(&next_cur) {
-            last_non_exhausted_cur = Some(hw);
+        if cfg.read_mode == ReadMode::IncrementalBatch {
+            if let Some(hw) = source.extract_incremental_resume_cursor(&next_cur) {
+                last_non_exhausted_cur = Some(hw);
+            }
         }
         let t0 = Instant::now();
         let raw_qbs: Vec<DeltaBatch> = source
@@ -306,5 +309,99 @@ pub fn run_table_snapshot_sync_with_options<
         split_cur = Some(next_cur);
         first_split = false;
         splits_this_run += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomOrd};
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_state::ScopedTempDir;
+
+    use super::*;
+    use crate::model::{SinkCapabilities, SourceCapabilities, SplitDesc, TableSpec};
+    use crate::runner::checkpoint_store::FsSyncCheckpointStore;
+    use crate::schema_planner::TableSchemaPlan;
+    use crate::sink_api::{PreparedToken, SinkReceipt};
+    use crate::source_api::NamespaceFilter;
+
+    struct CountingSrc { spec: TableSpec, splits: usize, inc_calls: Arc<AtomicUsize> }
+    impl SourceMetadata for CountingSrc {
+        fn capabilities(&self) -> SourceCapabilities { SourceCapabilities::default() }
+        fn list_tables(&mut self, _: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> { Ok(vec![self.spec.id.clone()]) }
+        fn table_spec(&mut self, _: &TableId) -> Result<TableSpec, ConnectorError> { Ok(self.spec.clone()) }
+    }
+    impl SplitEnumerator for CountingSrc {
+        fn next_split(&mut self, _: &TableSpec, _: Option<&SplitCursor>, _: usize) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
+            if self.splits == 0 { return Ok(None); }
+            self.splits -= 1;
+            let n = self.splits as u64;
+            Ok(Some((SplitDesc { split_id: n, payload: format!("s{n}").into_bytes() }, SplitCursor(format!("s{n}").into_bytes()))))
+        }
+        fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
+            self.inc_calls.fetch_add(1, AtomOrd::SeqCst);
+            Some(OpaqueCursor::opaque_token(cursor.0.clone()))
+        }
+    }
+    impl SplitReader for CountingSrc {
+        fn read_split(&mut self, _: &TableSpec, _: &SplitDesc) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+            Ok(Box::new(std::iter::empty()))
+        }
+    }
+
+    struct SinkStub(TableId);
+    impl SinkStub {
+        fn caps() -> SinkCapabilities {
+            SinkCapabilities {
+                commit_guarantee: CommitGuarantee::AtomicCas, accepts_ordered_op_stream: false,
+                supports_upsert: true, supports_delete_by_key: true, supports_exact_keyless_delete: false,
+                supports_partial_column_update: false, supports_partition_overwrite: false,
+                supports_online_ddl: true, case_sensitive_identifiers: true,
+            }
+        }
+    }
+    impl SinkSchemaAdmin for SinkStub {
+        fn capabilities(&self) -> SinkCapabilities { Self::caps() }
+        fn inspect_table(&mut self, _: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(None) }
+        fn apply_plan(&mut self, _: &TableId, _: &TableSchemaPlan) -> Result<(), ConnectorError> { Ok(()) }
+    }
+    impl TransactionalTableSink for SinkStub {
+        fn table_id(&self) -> &TableId { &self.0 }
+        fn capabilities(&self) -> SinkCapabilities { Self::caps() }
+        fn begin_epoch(&mut self, _: &str, _: u64, _: WriteMode) -> Result<(), ConnectorError> { Ok(()) }
+        fn write_op(&mut self, _: crate::sink_api::SinkWriteOp<'_>) -> Result<u64, ConnectorError> { Ok(0) }
+        fn prepare_epoch(&mut self, _: &str, ep: u64) -> Result<PreparedToken, ConnectorError> { Ok(PreparedToken(ep.to_le_bytes().to_vec())) }
+        fn commit_epoch(&mut self, tok: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
+            Ok(SinkReceipt { sink_kind: "mem", epoch_or_version: u64::from_le_bytes(tok.0.as_slice().try_into().unwrap_or([0; 8])), physical_rows_written: 0, skipped_duplicate: false })
+        }
+        fn abort_by_label(&mut self, _: &str, _: Option<&PreparedToken>) -> Result<(), ConnectorError> { Ok(()) }
+    }
+
+    #[test]
+    fn r7_rl_4_skips_extract_incremental_resume_cursor_outside_incremental_mode() {
+        let tid = TableId::new("public", "items");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let tspec = TableSpec::new(tid.clone(), schema, vec!["id".into()]);
+        for (mode, expect_called) in [(ReadMode::FullSnapshot, false), (ReadMode::IncrementalBatch, true)] {
+            for parallel in [false, true] {
+                let dir = ScopedTempDir::new("r7_rl_4_skip");
+                let calls = Arc::new(AtomicUsize::new(0));
+                let mut src = CountingSrc { spec: tspec.clone(), splits: 2, inc_calls: Arc::clone(&calls) };
+                let mut sink = SinkStub(tid.clone());
+                let mut store = FsSyncCheckpointStore::new(dir.path()).unwrap();
+                let cfg = SyncRunnerConfig { pipeline_id: 74, table_ord: 1, read_mode: mode, write_mode: WriteMode::Upsert, ..Default::default() };
+                let workers: Vec<Box<dyn ManagedBatchSource>> = if parallel {
+                    vec![
+                        Box::new(CountingSrc { spec: tspec.clone(), splits: 0, inc_calls: Arc::clone(&calls) }),
+                        Box::new(CountingSrc { spec: tspec.clone(), splits: 0, inc_calls: Arc::clone(&calls) }),
+                    ]
+                } else { Vec::new() };
+                run_table_snapshot_sync_with_options(
+                    &mut src, &tid, &mut sink, &mut store, None, &cfg,
+                    SnapshotRunOptions { parallel_workers: workers, ..Default::default() },
+                ).unwrap();
+                assert_eq!(calls.load(AtomOrd::SeqCst) > 0, expect_called, "mode={mode:?} parallel={parallel}");
+            }
+        }
     }
 }

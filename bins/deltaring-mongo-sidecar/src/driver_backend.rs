@@ -38,6 +38,11 @@ fn advance_token_after_convert<T>(slot: &mut Option<Vec<u8>>, tok: &[u8], f: imp
     Ok(out)
 }
 
+fn close_slot_on_err<S, T, G>(slot: &mut Option<S>, enter: impl FnOnce() -> G, res: Result<T, ConnectorError>) -> Result<T, ConnectorError> {
+    if res.is_err() && slot.is_some() { let _guard = enter(); *slot = None; }
+    res
+}
+
 /// Production MongoDB backend built directly atop the official `mongodb = "=3.6.0"` driver.
 /// Field order matters: `cs_stream` and `client` drop BEFORE `rt` shuts down its reactor.
 pub struct OfficialMongoBackend {
@@ -125,6 +130,10 @@ impl OfficialMongoBackend {
             let _guard = self.rt.enter();
             self.cs_stream = None;
         }
+    }
+
+    fn close_on_err<T>(&mut self, res: Result<T, ConnectorError>) -> Result<T, ConnectorError> {
+        close_slot_on_err(&mut self.cs_stream, || self.rt.enter(), res)
     }
 
     fn open_change_stream(
@@ -298,11 +307,13 @@ impl MongoCollectionBackend for OfficialMongoBackend {
                 self.scrub_err("MongoDB Change Stream getMore failed", e)
             })? else {
                 if let Some(tok) = timed_res.1 {
-                    self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
+                    let enc = encode_resume_token(&tok);
+                    self.cs_last_resume_token = Some(self.close_on_err(enc)?);
                 }
                 return Ok(None);
             };
-            let ev_tok = encode_resume_token(&ev.id)?;
+            let enc = encode_resume_token(&ev.id);
+            let ev_tok = self.close_on_err(enc)?;
             if ev.operation_type == OperationType::Invalidate {
                 self.cs_last_resume_token = Some(ev_tok);
                 self.cs_start_after_invalidate = true;
@@ -311,7 +322,8 @@ impl MongoCollectionBackend for OfficialMongoBackend {
                 return Ok(None);
             }
             let db_name = &self.cfg.database;
-            let Some((table, op)) = advance_token_after_convert(&mut self.cs_last_resume_token, &ev_tok, || convert_change_event(db_name, ev))? else {
+            let res = advance_token_after_convert(&mut self.cs_last_resume_token, &ev_tok, || convert_change_event(db_name, ev));
+            let Some((table, op)) = self.close_on_err(res)? else {
                 continue;
             };
             self.cs_event_seq = self.cs_event_seq.saturating_add(1);
@@ -596,5 +608,29 @@ mod tests {
 
         assert_eq!(advance_token_after_convert(&mut token, b"tok_ok_some", || Ok(Some(7u8))).unwrap(), Some(7u8));
         assert_eq!(token.as_deref(), Some(b"tok_ok_some".as_slice()));
+    }
+
+    #[test]
+    fn r7_pe_1_close_on_err_clears_stream_slot_and_preserves_resume_token() {
+        let mut entered = 0usize;
+        let mut slot = Some(42u8);
+        assert_eq!(close_slot_on_err(&mut slot, || { entered += 1; }, Ok(9u8)).unwrap(), 9u8);
+        assert_eq!(slot, Some(42u8));
+        assert_eq!(entered, 0);
+
+        let err = close_slot_on_err(&mut slot, || { entered += 1; }, Err::<u8, _>(ConnectorError::Protocol("bad tok".into()))).unwrap_err();
+        assert!(matches!(err, ConnectorError::Protocol(_)));
+        assert_eq!(slot, None, "stream slot must be cleared on convert/encode error");
+        assert_eq!(entered, 1, "runtime guard must be entered before dropping stream");
+
+        // None slot skips enter closure.
+        let _ = close_slot_on_err(&mut slot, || { entered += 1; }, Err::<u8, _>(ConnectorError::Protocol("again".into())));
+        assert_eq!(entered, 1);
+
+        let mut backend = offline_backend();
+        backend.cs_last_resume_token = Some(b"tok_keep".to_vec());
+        let berr = backend.close_on_err(Err::<(), _>(ConnectorError::Protocol("encode err".into()))).unwrap_err();
+        assert!(matches!(berr, ConnectorError::Protocol(_)));
+        assert_eq!(backend.cs_last_resume_token.as_deref(), Some(b"tok_keep".as_slice()));
     }
 }

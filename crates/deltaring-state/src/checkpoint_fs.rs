@@ -12,7 +12,7 @@
 use std::fmt;
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -40,9 +40,36 @@ pub struct CheckpointMirrorStats {
     pub mirror_write_errors_total: u64,
 }
 
-/// Normalizes a relative checkpoint path (`\` -> `/`, strips leading `/`), rejecting `..` traversal.
+#[inline]
+fn has_ascii_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Normalizes a relative checkpoint path (`\` -> `/`, strips leading `/`), rejecting NUL bytes,
+/// `..` traversal, ASCII drive prefixes, and OS path prefixes (`Component::Prefix`).
 pub fn normalize_checkpoint_rel_path(rel: &str) -> io::Result<String> {
+    if rel.as_bytes().contains(&0) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("NUL byte forbidden in checkpoint path '{rel}'"),
+        ));
+    }
     let clean = rel.replace('\\', "/");
+    if has_ascii_drive_prefix(rel)
+        || has_ascii_drive_prefix(&clean)
+        || Path::new(rel)
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+        || Path::new(&clean)
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("drive or path prefix forbidden in checkpoint path '{rel}'"),
+        ));
+    }
     let trimmed = clean.trim_start_matches('/');
     let mut parts = Vec::new();
     for seg in trimmed.split('/') {
@@ -55,9 +82,27 @@ pub fn normalize_checkpoint_rel_path(rel: &str) -> io::Result<String> {
                 format!("path traversal '..' forbidden in checkpoint path '{rel}'"),
             ));
         }
+        if has_ascii_drive_prefix(seg) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("drive prefix segment '{seg}' forbidden in checkpoint path '{rel}'"),
+            ));
+        }
         parts.push(seg);
     }
     Ok(parts.join("/"))
+}
+
+/// Normalizes a relative checkpoint file path, additionally rejecting empty paths.
+pub fn normalize_checkpoint_file_rel_path(rel: &str) -> io::Result<String> {
+    let norm = normalize_checkpoint_rel_path(rel)?;
+    if norm.is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "empty checkpoint file path",
+        ));
+    }
+    Ok(norm)
 }
 
 /// Integrity verifier callback `(rel_path, bytes) -> Result<(), String>` for verified mirror syncs.
@@ -175,10 +220,7 @@ impl LocalCheckpointFs {
     }
 
     fn resolve_file(&self, rel_path: &str) -> io::Result<PathBuf> {
-        let norm = normalize_checkpoint_rel_path(rel_path)?;
-        if norm.is_empty() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, "empty checkpoint file path"));
-        }
+        let norm = normalize_checkpoint_file_rel_path(rel_path)?;
         Ok(self.root.join(norm))
     }
 

@@ -169,9 +169,8 @@ impl CheckpointCoordinator {
             candidates.push(obsolete_rel.clone());
         }
         for (_, retained_rel) in &history[split_at..] {
-            if let Ok(m) = read_verified_manifest(self.fs.as_ref(), retained_rel) {
-                pin_manifest_files(&m, &mut pinned);
-            }
+            let m = read_verified_manifest(self.fs.as_ref(), retained_rel)?;
+            pin_manifest_files(&m, &mut pinned);
         }
 
         scan_unpinned_subdir(self.fs.as_ref(), "groups", &pinned, &mut candidates)?;
@@ -179,25 +178,31 @@ impl CheckpointCoordinator {
         scan_unpinned_subdir(self.fs.as_ref(), "dlq", &pinned, &mut candidates)?;
 
         for dir in ["", HISTORY_DIR] {
-            if let Ok(names) = self.fs.list_dir(dir) {
-                for name in names {
-                    if name == "manifest.json" {
-                        continue;
+            let names = match self.fs.list_dir(dir) {
+                Ok(names) => names,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    let label = if dir.is_empty() { "." } else { dir };
+                    return Err(CoreError::StateStore(format!("list {label}: {e}")));
+                }
+            };
+            for name in names {
+                if name == "manifest.json" {
+                    continue;
+                }
+                if is_staged_manifest_name(&name) {
+                    if dir.is_empty()
+                        && self.fs.is_mirrored()
+                        && staged_manifest_epoch(&name)
+                            .is_some_and(|ep| ep <= self.manifest.committed_epoch)
+                    {
+                        candidates.push(name);
                     }
-                    if is_staged_manifest_name(&name) {
-                        if dir.is_empty()
-                            && self.fs.is_mirrored()
-                            && staged_manifest_epoch(&name)
-                                .is_some_and(|ep| ep <= self.manifest.committed_epoch)
-                        {
-                            candidates.push(name);
-                        }
-                        continue;
-                    }
-                    if name.ends_with(".tmp") {
-                        let rel = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-                        candidates.push(rel);
-                    }
+                    continue;
+                }
+                if name.ends_with(".tmp") {
+                    let rel = if dir.is_empty() { name } else { format!("{dir}/{name}") };
+                    candidates.push(rel);
                 }
             }
         }

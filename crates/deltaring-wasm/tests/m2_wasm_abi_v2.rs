@@ -477,4 +477,91 @@ mod jit_abi_v2_tests {
         assert_eq!(cart_ov.trap_count(), 2);
         assert!(!out_ov.is_row_valid(0));
     }
+
+    #[test]
+    fn r5_k5_abi_v2_rejects_swapped_type_tag_and_decimal_scale_param() {
+        let engine = WasmRuntimeEngine::new().unwrap();
+        let make_wat = |col_desc_byte_offset: u32, written_val: u32| {
+            format!(
+                r#"(module
+                  (memory (export "memory") 1)
+                  (global $bump (mut i32) (i32.const 1024))
+                  (func (export "deltaring_abi_version") (result i32) (i32.const 2))
+                  (func (export "deltaring_reset_arena") (global.set $bump (i32.const 1024)))
+                  (func (export "deltaring_alloc") (param $len i32) (result i32)
+                    (local $ptr i32)
+                    (local.set $ptr (global.get $bump))
+                    (global.set $bump (i32.and (i32.add (i32.add (local.get $ptr) (local.get $len)) (i32.const 7)) (i32.const -8)))
+                    (local.get $ptr))
+                  (func (export "deltaring_process_batch_v2") (param $in i32) (param $out i32) (result i32)
+                    (local $out_cols i32) (local $vals i32)
+                    (local.set $out_cols (i32.load (i32.add (local.get $out) (i32.const 8))))
+                    (local.set $vals (i32.load (i32.add (local.get $out_cols) (i32.const 8))))
+                    (i64.store (local.get $vals) (i64.const 42))
+                    (i64.store (i32.add (local.get $vals) (i32.const 8)) (i64.const 42))
+                    (i32.store8 (i32.add (local.get $out_cols) (i32.const {col_desc_byte_offset})) (i32.const {written_val}))
+                    (i32.const 0)))"#
+            )
+        };
+        let make_batch = || {
+            let s = Arc::new(Schema::new(vec![Field::new("x", DataType::Int64, false)]));
+            let rb = RecordBatch::try_new(s, vec![Arc::new(Int64Array::from(vec![10i64, 20]))]).unwrap();
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 2), rb, None, None).unwrap()
+        };
+        let make_cfg = |policy: TrapPolicy, out_type: WasmArrowType| WasmSandboxConfig {
+            max_memory_bytes: 128 * 1024,
+            base_fuel: 200_000,
+            fuel_per_row: 5_000,
+            trap_policy: policy,
+            input_columns: vec!["x".into()],
+            output_columns: vec![WasmColumnSpec { name: "out_col".into(), data_type: out_type }],
+            ..Default::default()
+        };
+
+        let mut ctx = EvalContext { epoch_id: 1, watermark_ts: 1_000, filtered_rows: 0, synthesized_rows: 0 };
+        let mut st = VNodeState::new(0);
+
+        // Control: matching Int64 tag (1) succeeds with 0 traps and outputs 42.
+        let p_ok = engine.prepare_module(make_wat(0, 1).as_bytes()).unwrap();
+        let mut cart_ok =
+            HotSwappableWasmCartridge::new(make_cfg(TrapPolicy::BypassToDlq, WasmArrowType::Int64), p_ok).unwrap();
+        let out_ok = cart_ok.process(&mut ctx, make_batch(), &mut st).unwrap();
+        assert_eq!(cart_ok.trap_count(), 0);
+        assert_eq!(
+            out_ok.payload.column_by_name("out_col").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(0),
+            42
+        );
+
+        // 1. Guest swaps Int64 (tag=1) -> Float64 (tag=2) at out_cols[0].type_tag (offset 0).
+        let p_swap_tag = engine.prepare_module(make_wat(0, 2).as_bytes()).unwrap();
+        let mut cart_dlq =
+            HotSwappableWasmCartridge::new(make_cfg(TrapPolicy::BypassToDlq, WasmArrowType::Int64), Arc::clone(&p_swap_tag)).unwrap();
+        let out_dlq = cart_dlq.process(&mut ctx, make_batch(), &mut st).unwrap();
+        assert_eq!(cart_dlq.trap_count(), 1);
+        assert!(!out_dlq.is_row_valid(0) && !out_dlq.is_row_valid(1));
+        assert!(out_dlq.dlq_entries.iter().all(|e| e.code == DlqErrorCode::WasmTrap));
+        let col_dlq = out_dlq.payload.column_by_name("out_col").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(col_dlq.is_null(0) && col_dlq.is_null(1));
+
+        let mut cart_pt =
+            HotSwappableWasmCartridge::new(make_cfg(TrapPolicy::PassThrough, WasmArrowType::Int64), p_swap_tag).unwrap();
+        let out_pt = cart_pt.process(&mut ctx, make_batch(), &mut st).unwrap();
+        assert_eq!(cart_pt.trap_count(), 1);
+        let col_pt = out_pt.payload.column_by_name("out_col").unwrap().as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(col_pt.is_null(0) && col_pt.is_null(1));
+
+        // 2. Guest flips Decimal128(18, 2) param1 (offset 2) from scale 2 -> scale 3.
+        let p_flip_scale = engine.prepare_module(make_wat(2, 3).as_bytes()).unwrap();
+        let mut cart_dec_dlq = HotSwappableWasmCartridge::new(
+            make_cfg(TrapPolicy::BypassToDlq, WasmArrowType::Decimal128 { precision: 18, scale: 2 }),
+            p_flip_scale,
+        )
+        .unwrap();
+        let out_dec_dlq = cart_dec_dlq.process(&mut ctx, make_batch(), &mut st).unwrap();
+        assert_eq!(cart_dec_dlq.trap_count(), 1);
+        assert!(!out_dec_dlq.is_row_valid(0) && !out_dec_dlq.is_row_valid(1));
+        assert!(out_dec_dlq.dlq_entries.iter().all(|e| e.code == DlqErrorCode::WasmTrap));
+        let col_dec = out_dec_dlq.payload.column_by_name("out_col").unwrap().as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert!(col_dec.is_null(0) && col_dec.is_null(1));
+    }
 }

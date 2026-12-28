@@ -5,6 +5,7 @@ use std::io::Read;
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use deltaring_core::{deterministic_hash64, CoreError, DeterministicHasher64};
+use deltaring_state::checkpoint_fs::normalize_checkpoint_file_rel_path;
 use deltaring_state::CheckpointFs;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -59,7 +60,10 @@ pub(crate) fn verify_file_checksum(
 ) -> Result<u64, CoreError> {
     if !fs.is_mirrored() {
         if let Some(root) = fs.local_root() {
-            let path = root.join(rel_path);
+            let norm = normalize_checkpoint_file_rel_path(rel_path).map_err(|e| {
+                CoreError::StateStore(format!("invalid checkpoint path '{rel_path}': {e}"))
+            })?;
+            let path = root.join(norm);
             let mut f = File::open(&path)
                 .map_err(|e| CoreError::StateStore(format!("open {}: {e}", path.display())))?;
             let mut hasher = DeterministicHasher64::new();
@@ -246,11 +250,14 @@ pub(crate) fn count_verified_epoch_rows(
     let mut total: usize = 0;
     for ef in files {
         let raw_rows = if !fs.is_mirrored() && fs.local_root().is_some() {
-            let len = verify_file_checksum(fs, &ef.parquet_file, ef.checksum_u64)?;
+            let norm = normalize_checkpoint_file_rel_path(&ef.parquet_file).map_err(|e| {
+                CoreError::StateStore(format!("invalid checkpoint path '{}': {e}", ef.parquet_file))
+            })?;
+            let len = verify_file_checksum(fs, &norm, ef.checksum_u64)?;
             if len == 0 {
                 continue;
             }
-            let path = fs.local_root().expect("local root").join(&ef.parquet_file);
+            let path = fs.local_root().expect("local root").join(&norm);
             let file = File::open(&path)
                 .map_err(|e| CoreError::StateStore(format!("open {}: {e}", path.display())))?;
             let builder = ParquetRecordBatchReaderBuilder::try_new(file)
@@ -345,5 +352,39 @@ pub(crate) fn update_skew_history(
     let min_ep = next_manifest.min_group_epoch();
     if let Some(pos) = next_manifest.skew_history.iter().rposition(|e| e.epoch_id <= min_ep) {
         next_manifest.skew_history.drain(..pos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deltaring_state::{LocalCheckpointFs, ScopedTempDir};
+
+    #[test]
+    fn count_verified_epoch_rows_rejects_traversal_drive_prefix_and_nul() {
+        let outer = ScopedTempDir::new("ckpt_io_local_path_guard");
+        let ckpt_dir = outer.join("ckpt");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        let outside = b"outside-file";
+        std::fs::write(outer.join("escape.parquet"), outside).unwrap();
+        let hash = deterministic_hash64(outside);
+        let fs = LocalCheckpointFs::new(&ckpt_dir);
+
+        for bad in ["../escape.parquet", "C:/escape.parquet", "C:\\escape.parquet", "a\0b.parquet"] {
+            let err = count_verified_epoch_rows(
+                &fs,
+                &[EpochFileMeta {
+                    epoch_id: 1,
+                    parquet_file: bad.to_string(),
+                    checksum_u64: hash,
+                }],
+                &[],
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, CoreError::StateStore(ref msg) if msg.contains("invalid checkpoint path")),
+                "expected invalid checkpoint path for '{bad}', got {err:?}"
+            );
+        }
     }
 }

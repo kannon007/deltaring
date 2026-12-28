@@ -267,6 +267,14 @@ pub(crate) fn readback_column_into_accum(
     batch_readback_bytes: &mut usize,
     acc: &mut OutColAccum,
 ) -> Result<(), WasmError> {
+    let expected_sig = spec.data_type.wire_tag_params();
+    let actual_sig = (desc.type_tag, desc.param0, desc.param1);
+    if actual_sig != expected_sig {
+        return Err(WasmError::AbiViolation(format!(
+            "output column '{}' type descriptor mismatch: expected {:?}, got {:?}",
+            spec.name, expected_sig, actual_sig
+        )));
+    }
     let vlen = desc.values_len as usize;
     let dlen = desc.data_buf_len as usize;
     if vlen > config.max_memory_bytes || dlen > config.max_memory_bytes {

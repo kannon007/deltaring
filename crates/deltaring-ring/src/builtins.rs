@@ -6,12 +6,14 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
 use deltaring_core::dlq::merge_dlq_masks;
 use deltaring_core::{
-    frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqEntry, DlqErrorCode, LazyDlqBuilder,
+    deterministic_hash64, frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqEntry,
+    DlqErrorCode, LazyDlqBuilder,
 };
 use deltaring_state::{
     prefetch_slice_slot, VNodePagedColumn, VNodeState, ROF_PREFETCH_DISTANCE, VNODE_PAGE_LEN,
 };
 
+use crate::checkpoint_manifest::OperatorStateSchema;
 use crate::executor::{EvalContext, OperatorCartridge};
 
 /// Reference stdlib stateful operator (`deltaring_v3_0.md` §5.3 & §7.2):
@@ -148,6 +150,16 @@ impl OperatorCartridge for CausalVwapCartridge {
             is_associative: false,
             is_deterministic: true,
         }
+    }
+
+    fn state_schema_signature(&self) -> Option<OperatorStateSchema> {
+        Some(OperatorStateSchema {
+            slot_id: 0,
+            operator_kind: "causal_vwap_alpha".to_string(),
+            key_columns: vec!["symbol".to_string()],
+            state_columns: vec!["sum_pv:F64".to_string(), "sum_v:F64".to_string()],
+            config_compat_hash: deterministic_hash64(b"causal_vwap_alpha:v1"),
+        })
     }
 
     fn process(

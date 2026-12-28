@@ -33,6 +33,14 @@ pub(crate) fn is_staged_manifest(rel_path: &str) -> bool {
     !trimmed.contains('/') && trimmed.starts_with("manifest_staged_e") && trimmed.ends_with(".json")
 }
 
+fn read_existing_opt(fs: &dyn CheckpointFs, rel_path: &str) -> io::Result<Option<Vec<u8>>> {
+    match fs.read(rel_path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Dual-replica [`CheckpointFs`] pairing a local primary with a secondary disk or object-store mirror.
 #[derive(Debug)]
 pub struct MirroredCheckpointFs {
@@ -202,7 +210,7 @@ impl CheckpointFs for MirroredCheckpointFs {
                         "checkpoint mirror is lagging; catchup_mirror required before fail_closed commit of '{rel_path}'"
                     )));
                 }
-                let prev_primary = self.primary.read(rel_path).ok();
+                let prev_primary = read_existing_opt(self.primary.as_ref(), rel_path)?;
                 self.primary.write_atomic(rel_path, bytes)?;
                 if let Err(m_err) = self.mirror.write_atomic(rel_path, bytes) {
                     match prev_primary {
@@ -237,9 +245,10 @@ impl CheckpointFs for MirroredCheckpointFs {
                 });
                 if let Err(p_err) = p_res {
                     if m_res.is_ok() {
-                        match self.primary.read(rel_path) {
-                            Ok(old) => { let _ = self.mirror.write_atomic(rel_path, &old); }
-                            Err(_) => { let _ = self.mirror.remove(rel_path); }
+                        match read_existing_opt(self.primary.as_ref(), rel_path) {
+                            Ok(Some(old)) => { let _ = self.mirror.write_atomic(rel_path, &old); }
+                            Ok(None) => { let _ = self.mirror.remove(rel_path); }
+                            Err(_) => { self.mirror_lagging.store(true, Ordering::Release); }
                         }
                         self.mirror_gc_pending.store(true, Ordering::Release);
                     }
@@ -262,7 +271,7 @@ impl CheckpointFs for MirroredCheckpointFs {
                         "checkpoint mirror is lagging; catchup_mirror required before fail_closed rename to '{to_rel}'"
                     )));
                 }
-                let prev_primary = self.primary.read(to_rel).ok();
+                let prev_primary = read_existing_opt(self.primary.as_ref(), to_rel)?;
                 self.primary.rename(from_rel, to_rel)?;
                 if let Err(m_err) = self.mirror.rename(from_rel, to_rel) {
                     if let Ok(moved) = self.primary.read(to_rel) {

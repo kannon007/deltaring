@@ -22,8 +22,8 @@ use super::cluster::KafkaClusterClient;
 use super::ingestor::KafkaRecord;
 use super::record_batch::{decode_record_batches_v2, AbortedTxnRange, DecodedFetchPayload};
 use super::wire_proto::{
-    bounded_wire_count, push_kstr, read_i16, read_i32, read_i64, read_kstr, read_nullable_kbytes,
-    KafkaBrokerConn, PartitionFetchResponse,
+    bounded_wire_count, read_i16, read_i32, read_i64, read_kstr, read_nullable_kbytes,
+    try_push_kstr, KafkaBrokerConn, PartitionFetchResponse,
 };
 use super::wire_txn::is_retriable_kafka_error;
 
@@ -67,7 +67,7 @@ pub(crate) fn fetch_v10_multi(
     req.extend_from_slice(&(-1i32).to_be_bytes()); // session_epoch = -1
     req.extend_from_slice(&(topic_groups.len() as i32).to_be_bytes());
     for (topic, parts) in &topic_groups {
-        push_kstr(&mut req, topic);
+        try_push_kstr(&mut req, topic)?;
         req.extend_from_slice(&(parts.len() as i32).to_be_bytes());
         for &(pid, fetch_off, part_max_bytes) in parts {
             req.extend_from_slice(&pid.to_be_bytes());

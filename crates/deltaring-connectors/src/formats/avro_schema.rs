@@ -210,7 +210,12 @@ fn parse_avro_type(
                     .get("precision")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| inv("avro decimal missing 'precision'"))?;
-                let s = obj.get("scale").and_then(Value::as_u64).unwrap_or(0);
+                let s = match obj.get("scale") {
+                    None => 0,
+                    Some(v) => v
+                        .as_u64()
+                        .ok_or_else(|| inv("avro decimal 'scale' must be a non-negative integer"))?,
+                };
                 if p == 0 || p > 38 || s > p {
                     return Err(inv(format!("invalid avro decimal({p},{s})")));
                 }

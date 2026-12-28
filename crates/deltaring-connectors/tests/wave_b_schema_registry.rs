@@ -527,7 +527,7 @@ fn protobuf_text_parse_5byte_header_and_message_index_roundtrip() {
             Arc::new(Float64Array::from(vec![880.5, 420.25])),
             Arc::new(Int32Array::from(vec![Some(-15), Some(7)])),
             Arc::new(Int32Array::from(vec![0, 1])),
-            Arc::new(StringViewArray::from(vec![Some("fast"), None])),
+            Arc::new(StringViewArray::from(vec![Some(r#"["fast"]"#), None])),
         ],
     )
     .unwrap();
@@ -541,6 +541,9 @@ fn protobuf_text_parse_5byte_header_and_message_index_roundtrip() {
     assert_eq!(dec.batch.dlq_count(), 0);
     assert_eq!(dec.batch.payload.column(3).as_any().downcast_ref::<Int32Array>().unwrap().value(0), -15);
     assert_eq!(dec.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(1), "MSFT");
+    let notes_col = dec.batch.payload.column(5).as_any().downcast_ref::<StringViewArray>().unwrap();
+    assert_eq!(notes_col.value(0), r#"["fast"]"#);
+    assert_eq!(notes_col.value(1), "[]");
 
     // Nested Order.Fill using record_name="Order.Fill" -> multi-index [0, 0]
     let mut cfg_fill = base_sr_cfg(vec![sr.url().into()], false);

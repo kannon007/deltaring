@@ -101,6 +101,7 @@ pub(super) fn decode_packed_wire_values<'a>(
     pos: &mut usize,
     pb_type: PbType,
     out: &mut Vec<DecodedVal<'a>>,
+    remaining_items: &mut usize,
 ) -> Result<(), ()> {
     let elem_wt = packable_scalar_wire_type(pb_type).ok_or(())?;
     let len = usize::try_from(read_varint(buf, pos)?).map_err(|_| ())?;
@@ -108,6 +109,7 @@ pub(super) fn decode_packed_wire_values<'a>(
     let slice = &buf[..end];
     let mut cur = *pos;
     while cur < end {
+        super::protobuf::repeat::spend_proto_items(remaining_items, 1)?;
         out.push(decode_wire_value(slice, &mut cur, elem_wt, pb_type)?);
     }
     *pos = end;
@@ -207,18 +209,12 @@ pub(super) fn append_decoded_val(col: &mut ColumnBuilder, val: &DecodedVal<'_>) 
         (DecodedVal::Str(s), c) => c.append_str(s),
         (DecodedVal::Bytes(b), c) => c.append_bytes(b),
         (DecodedVal::Repeated(items), ColumnBuilder::Utf8View(b)) => {
-            b.append_value(super::protobuf::format_repeated_json(items));
-            true
+            super::protobuf::repeat::format_repeated_json_bounded(items)
+                .ok()
+                .is_some_and(|s| { b.append_value(s); true })
         }
         (DecodedVal::Repeated(items), ColumnBuilder::BinaryView(b)) => {
-            let mut framed = Vec::new();
-            for it in items {
-                let DecodedVal::Bytes(raw) = it else { return false };
-                write_varint(&mut framed, raw.len() as u64);
-                framed.extend_from_slice(raw);
-            }
-            b.append_value(&framed);
-            true
+            super::protobuf::repeat::append_map_entry_framed(items, b)
         }
         (DecodedVal::Repeated(_), _) => false,
         _ => false,
@@ -268,6 +264,9 @@ pub(super) fn encode_arrow_field(
     out: &mut Vec<u8>, arr: &dyn Array, row: usize, def: &ProtoFieldDef,
 ) -> Result<(), ConnectorError> {
     let tag_base = u64::from(def.number) << 3;
+    if def.repeated && !def.is_map_entry {
+        return super::protobuf::repeat::encode_repeated_field(out, arr, row, tag_base, def);
+    }
     match def.pb_type {
         PbType::Bool => {
             let v = arr.as_any().downcast_ref::<BooleanArray>().ok_or_else(|| mismatch(def))?.value(row);
@@ -350,7 +349,7 @@ pub(super) fn encode_arrow_field(
             }
         }
         PbType::Message if def.is_map_entry => {
-            super::protobuf::encode_map_entry_field(out, arr, row, tag_base, def)?;
+            super::protobuf::repeat::encode_map_entry_field(out, arr, row, tag_base, def)?;
         }
         PbType::Bytes | PbType::Message => {
             let b = read_bytes_cell(arr, row).ok_or_else(|| mismatch(def))?;

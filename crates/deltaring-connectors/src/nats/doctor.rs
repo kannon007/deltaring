@@ -8,6 +8,7 @@
 use deltaring_connector::{DoctorCheck, NatsSinkConfig, NatsSourceConfig};
 
 use super::jetstream::JetStreamClient;
+use super::jetstream_consumer::validate_existing_pull_consumer;
 use super::wire::NatsConnectOptions;
 
 pub fn check_nats_source(
@@ -37,35 +38,23 @@ pub fn check_nats_source(
         }
     }
     match js.consumer_info(&cfg.stream, &cfg.durable_consumer) {
-        Ok(Some(ci)) => {
-            if let Some(ref deliver) = ci.deliver_subject {
-                checks.push(DoctorCheck::fail(
-                    "source.nats.consumer",
-                    scrub(format!(
-                        "consumer '{}' is push-based (deliver_subject='{deliver}'); durable pull consumer required",
-                        cfg.durable_consumer
-                    )),
-                    Some(format!("nats consumer add {} {} --pull --ack explicit", cfg.stream, cfg.durable_consumer)),
-                ));
-            } else if !ci.ack_policy.is_empty() && !ci.ack_policy.eq_ignore_ascii_case("explicit") {
-                checks.push(DoctorCheck::warn(
-                    "source.nats.consumer",
-                    scrub(format!(
-                        "durable pull consumer '{}' has ack_policy='{}' (expected 'explicit')",
-                        ci.name, ci.ack_policy
-                    )),
-                    None,
-                ));
-            } else {
-                checks.push(DoctorCheck::pass(
-                    "source.nats.consumer",
-                    scrub(format!(
-                        "durable pull consumer '{}' ready (ack_policy={}, ack_floor_seq={}, num_pending={})",
-                        ci.name, ci.ack_policy, ci.ack_floor_stream_seq, ci.num_pending
-                    )),
-                ));
-            }
-        }
+        Ok(Some(ci)) => match validate_existing_pull_consumer(&ci, &cfg.subject) {
+            Ok(()) => checks.push(DoctorCheck::pass(
+                "source.nats.consumer",
+                scrub(format!(
+                    "durable pull consumer '{}' ready (ack_policy={}, filter_subject='{}', ack_floor_seq={}, num_pending={})",
+                    ci.name, ci.ack_policy, cfg.subject, ci.ack_floor_stream_seq, ci.num_pending
+                )),
+            )),
+            Err(e) => checks.push(DoctorCheck::fail(
+                "source.nats.consumer",
+                scrub(e.to_string()),
+                Some(format!(
+                    "nats consumer add {} {} --pull --ack explicit --filter '{}'",
+                    cfg.stream, cfg.durable_consumer, cfg.subject
+                )),
+            )),
+        },
         Ok(None) => checks.push(DoctorCheck::warn(
             "source.nats.consumer",
             scrub(format!(

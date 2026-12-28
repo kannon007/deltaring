@@ -67,17 +67,16 @@ pub struct DecodedFetchPayload {
 pub type ProduceItem<'a> = (Option<&'a [u8]>, Option<&'a [u8]>, i64);
 
 fn encode_records_into(
-    base_ts: i64,
-    items: &[ProduceItem<'_>],
-    dst: &mut Vec<u8>,
-    rec_scratch: &mut Vec<u8>,
-) -> i64 {
+    base_ts: i64, items: &[ProduceItem<'_>], dst: &mut Vec<u8>, rec_scratch: &mut Vec<u8>,
+) -> Result<i64, ConnectorError> {
     let mut max_ts = base_ts;
     for (idx, (key, val, ts)) in items.iter().enumerate() {
         max_ts = max_ts.max(*ts);
+        let ts_delta = ts.checked_sub(base_ts)
+            .ok_or_else(|| ConnectorError::InvalidInput("Kafka record timestamp delta overflows i64".into()))?;
         rec_scratch.clear();
         rec_scratch.push(0u8); // record attributes
-        push_varint_signed(rec_scratch, *ts - base_ts);
+        push_varint_signed(rec_scratch, ts_delta);
         push_varint_signed(rec_scratch, idx as i64);
         match key {
             Some(k) => { push_varint_signed(rec_scratch, k.len() as i64); rec_scratch.extend_from_slice(k); }
@@ -91,33 +90,26 @@ fn encode_records_into(
         push_varint_signed(dst, rec_scratch.len() as i64);
         dst.extend_from_slice(rec_scratch);
     }
-    max_ts
+    Ok(max_ts)
 }
 
 pub fn encode_record_batch_v2(
-    base_ts: i64,
-    items: &[ProduceItem<'_>],
-    meta: &RecordBatchEncodeMeta,
+    base_ts: i64, items: &[ProduceItem<'_>], meta: &RecordBatchEncodeMeta,
 ) -> Result<Vec<u8>, ConnectorError> {
     if items.is_empty() {
         return Err(ConnectorError::InvalidInput("cannot encode empty Kafka RecordBatch v2".into()));
     }
-    let est_payload: usize = items
-        .iter()
-        .map(|(k, v, _)| 16 + k.map_or(0, <[u8]>::len) + v.map_or(0, <[u8]>::len))
-        .sum();
+    let est_payload: usize = items.iter()
+        .map(|(k, v, _)| 16 + k.map_or(0, <[u8]>::len) + v.map_or(0, <[u8]>::len)).sum();
     let mut rec_scratch = Vec::with_capacity(128);
     let attrs: i16 = ((meta.compression as i16) & 0x07) | if meta.is_transactional { 0x10 } else { 0 };
-
-    // Write the 61-byte RecordBatch v2 header directly into `out`, then encode/compress records
-    // directly after offset 61 so `None` makes zero intermediate copies and CRC hashes in-place.
     let mut out = Vec::with_capacity(RECORD_BATCH_HEADER_BYTES + est_payload);
     out.resize(RECORD_BATCH_HEADER_BYTES, 0);
     let max_ts = if meta.compression == KafkaCompression::None {
-        encode_records_into(base_ts, items, &mut out, &mut rec_scratch)
+        encode_records_into(base_ts, items, &mut out, &mut rec_scratch)?
     } else {
         let mut records_raw = Vec::with_capacity(est_payload);
-        let mt = encode_records_into(base_ts, items, &mut records_raw, &mut rec_scratch);
+        let mt = encode_records_into(base_ts, items, &mut records_raw, &mut rec_scratch)?;
         compress_records_into(&records_raw, meta.compression, &mut out)?;
         mt
     };

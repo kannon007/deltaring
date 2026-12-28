@@ -113,7 +113,7 @@ fn probe_search_endpoint(
         )),
         Ok(resp) => checks.push(DoctorCheck::fail(
             format!("{prefix}.health"),
-            scrub(format!("GET /_cluster/health returned HTTP {}: {}", resp.status, resp.body_lossy())),
+            scrub(format!("GET /_cluster/health returned HTTP {}: {}", resp.status, client.sanitize_body(&resp.body))),
             None,
         )),
         Err(e) => checks.push(DoctorCheck::fail(
@@ -165,7 +165,7 @@ fn probe_search_endpoint(
         )),
         Ok(resp) => checks.push(DoctorCheck::fail(
             format!("{prefix}.index"),
-            scrub(format!("GET {map_path} returned HTTP {}: {}", resp.status, resp.body_lossy())),
+            scrub(format!("GET {map_path} returned HTTP {}: {}", resp.status, client.sanitize_body(&resp.body))),
             None,
         )),
         Err(e) => checks.push(DoctorCheck::fail(

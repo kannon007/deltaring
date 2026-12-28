@@ -6,8 +6,8 @@
 use deltaring_connector::ConnectorError;
 
 use super::wire_proto::{
-    bounded_wire_count, push_kbytes, push_kstr, push_nullable_kstr, read_i16, read_i32, read_i64,
-    read_kstr, read_nullable_kstr, BrokerNode, KafkaBrokerConn,
+    bounded_wire_count, read_i16, read_i32, read_i64, read_kstr, read_nullable_kstr,
+    try_push_kbytes, try_push_kstr, try_push_nullable_kstr, BrokerNode, KafkaBrokerConn,
 };
 
 /// Returns `true` if a Kafka wire error code indicates a transient leader / coordinator move.
@@ -33,15 +33,15 @@ impl KafkaBrokerConn {
         partition_batches: &[(i32, &[u8])],
     ) -> Result<Vec<PartitionProduceResult>, ConnectorError> {
         let mut req = Vec::with_capacity(64 + partition_batches.iter().map(|(_, b)| b.len() + 12).sum::<usize>());
-        push_nullable_kstr(&mut req, transactional_id);
+        try_push_nullable_kstr(&mut req, transactional_id)?;
         req.extend_from_slice(&acks.to_be_bytes());
         req.extend_from_slice(&timeout_ms.to_be_bytes());
         req.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-        push_kstr(&mut req, topic);
+        try_push_kstr(&mut req, topic)?;
         req.extend_from_slice(&(partition_batches.len() as i32).to_be_bytes());
         for &(partition, batch_bytes) in partition_batches {
             req.extend_from_slice(&partition.to_be_bytes());
-            push_kbytes(&mut req, batch_bytes);
+            try_push_kbytes(&mut req, batch_bytes)?;
         }
         let resp = self.send_and_recv(0, 7, &req)?;
         let mut off = 0usize;
@@ -70,7 +70,7 @@ impl KafkaBrokerConn {
         key_type: i8,
     ) -> Result<(i16, Option<BrokerNode>), ConnectorError> {
         let mut req = Vec::with_capacity(8 + key.len());
-        push_kstr(&mut req, key);
+        try_push_kstr(&mut req, key)?;
         req.push(key_type as u8);
         let resp = self.send_and_recv(10, 1, &req)?;
         let mut off = 0usize;
@@ -93,7 +93,7 @@ impl KafkaBrokerConn {
         transaction_timeout_ms: i32,
     ) -> Result<(i16, i64, i16), ConnectorError> {
         let mut req = Vec::with_capacity(16 + transactional_id.map_or(0, str::len));
-        push_nullable_kstr(&mut req, transactional_id);
+        try_push_nullable_kstr(&mut req, transactional_id)?;
         req.extend_from_slice(&transaction_timeout_ms.to_be_bytes());
         let resp = self.send_and_recv(22, 0, &req)?;
         let mut off = 0usize;
@@ -114,11 +114,11 @@ impl KafkaBrokerConn {
         partitions: &[i32],
     ) -> Result<Vec<(i32, i16)>, ConnectorError> {
         let mut req = Vec::with_capacity(32 + transactional_id.len() + topic.len() + partitions.len() * 4);
-        push_kstr(&mut req, transactional_id);
+        try_push_kstr(&mut req, transactional_id)?;
         req.extend_from_slice(&producer_id.to_be_bytes());
         req.extend_from_slice(&producer_epoch.to_be_bytes());
         req.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-        push_kstr(&mut req, topic);
+        try_push_kstr(&mut req, topic)?;
         req.extend_from_slice(&(partitions.len() as i32).to_be_bytes());
         for &p in partitions {
             req.extend_from_slice(&p.to_be_bytes());
@@ -149,7 +149,7 @@ impl KafkaBrokerConn {
         commit: bool,
     ) -> Result<i16, ConnectorError> {
         let mut req = Vec::with_capacity(16 + transactional_id.len());
-        push_kstr(&mut req, transactional_id);
+        try_push_kstr(&mut req, transactional_id)?;
         req.extend_from_slice(&producer_id.to_be_bytes());
         req.extend_from_slice(&producer_epoch.to_be_bytes());
         req.push(u8::from(commit));

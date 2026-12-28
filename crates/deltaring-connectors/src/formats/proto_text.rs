@@ -277,7 +277,7 @@ impl ProtoParser {
         } else { first };
         let (pb_type, type_name) = if type_str == "map" && self.peek() == Some(&Tok::Sym(b'<')) {
             self.pos += 1; let _ = self.expect_ident()?; self.expect_sym(b',')?; let _ = self.expect_ident()?; self.expect_sym(b'>')?;
-            label = Label::Repeated; (PbType::Message, Some("map_entry".into()))
+            label = Label::Repeated; (PbType::Message, Some(super::protobuf::SYNTHETIC_MAP_ENTRY_TYPE.into()))
         } else if let Some(scalar) = parse_scalar_pb_type(&type_str) { (scalar, None) } else { (PbType::Message, Some(type_str)) };
         let fname = self.expect_ident()?;
         self.expect_sym(b'=')?;

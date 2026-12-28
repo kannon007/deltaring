@@ -15,12 +15,14 @@ use prost_types::{
     DescriptorProto, FileDescriptorSet,
 };
 
+pub(super) mod repeat;
+pub(super) use self::repeat::SYNTHETIC_MAP_ENTRY_TYPE;
+
 use super::columnar::RowBatchBuilder;
 use super::protobuf_wire::{
     append_decoded_val, append_empty_repeated, append_zero_default, decode_packed_wire_values,
-    decode_wire_value, encode_arrow_field, mismatch, packable_scalar_wire_type, pb_type_to_arrow,
-    read_bytes_cell, read_str_cell, read_varint, skip_wire_field, write_varint, DecodedVal,
-    ProtoFieldDef,
+    decode_wire_value, encode_arrow_field, packable_scalar_wire_type, pb_type_to_arrow,
+    read_varint, skip_wire_field, DecodedVal, ProtoFieldDef,
 };
 use super::sr_cache::resolve_wire_to_arrow_indices;
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
@@ -65,17 +67,7 @@ impl ProtobufCodec {
                 ConnectorError::InvalidInput(format!("unsupported protobuf field type on '{name}'"))
             })?;
             let repeated = f.label == Some(Label::Repeated as i32);
-            let is_map_entry = repeated
-                && pb_type == PbType::Message
-                && f.type_name.as_deref().is_some_and(|tn| {
-                    tn == "map_entry"
-                        || tn.rsplit('.').next().is_some_and(|short| {
-                            desc.nested_type.iter().any(|nt| {
-                                nt.name.as_deref() == Some(short)
-                                    && nt.options.as_ref().and_then(|o| o.map_entry) == Some(true)
-                            })
-                        })
-                });
+            let is_map_entry = repeat::is_map_entry_field(desc, f, repeated, pb_type);
             let arrow_type = if repeated && !is_map_entry {
                 arrow_schema::DataType::Utf8View
             } else {
@@ -128,6 +120,7 @@ impl ProtobufCodec {
         slot_values: &mut [Option<DecodedVal<'a>>],
     ) -> Result<(), ()> {
         let mut pos = 0usize;
+        let mut remaining_items = repeat::MAX_PROTO_ITEMS;
         while pos < raw.len() {
             let key = read_varint(raw, &mut pos)?;
             let field_num = u32::try_from(key >> 3).map_err(|_| ())?;
@@ -143,17 +136,17 @@ impl ProtobufCodec {
             if def.repeated && wire_type == 2 && packable_scalar_wire_type(def.pb_type).is_some() {
                 let items = match slot_values[idx].take() {
                     Some(DecodedVal::Repeated(mut v)) => {
-                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v)?;
+                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v, &mut remaining_items)?;
                         v
                     }
                     Some(prev) => {
                         let mut v = vec![prev];
-                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v)?;
+                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v, &mut remaining_items)?;
                         v
                     }
                     None => {
                         let mut v = Vec::new();
-                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v)?;
+                        decode_packed_wire_values(raw, &mut pos, def.pb_type, &mut v, &mut remaining_items)?;
                         v
                     }
                 };
@@ -161,6 +154,7 @@ impl ProtobufCodec {
             } else {
                 let val = decode_wire_value(raw, &mut pos, wire_type, def.pb_type)?;
                 if def.repeated {
+                    repeat::spend_proto_items(&mut remaining_items, 1)?;
                     match &mut slot_values[idx] {
                         Some(DecodedVal::Repeated(v)) => v.push(val),
                         slot => {
@@ -296,65 +290,6 @@ impl StreamFormatCodec for ProtobufCodec {
         }
         Ok(out)
     }
-}
-
-pub(super) fn encode_map_entry_field(
-    out: &mut Vec<u8>, arr: &dyn arrow_array::Array, row: usize, tag_base: u64, def: &ProtoFieldDef,
-) -> Result<(), ConnectorError> {
-    let invalid = || ConnectorError::InvalidInput(format!("invalid protobuf map_entry framing for field '{}'", def.name));
-    if let Some(b) = read_bytes_cell(arr, row) {
-        let mut pos = 0usize;
-        while pos < b.len() {
-            let len = usize::try_from(read_varint(b, &mut pos).map_err(|_| invalid())?).map_err(|_| invalid())?;
-            let end = pos.checked_add(len).filter(|&e| e <= b.len()).ok_or_else(invalid)?;
-            write_varint(out, tag_base | 2);
-            write_varint(out, len as u64);
-            out.extend_from_slice(&b[pos..end]);
-            pos = end;
-        }
-        Ok(())
-    } else if let Some(s) = read_str_cell(arr, row) {
-        let items: Vec<String> = serde_json::from_str(s).map_err(|_| invalid())?;
-        for item in &items {
-            let entry = super::scalar_parse::parse_binary_text(item).ok_or_else(invalid)?;
-            write_varint(out, tag_base | 2);
-            write_varint(out, entry.len() as u64);
-            out.extend_from_slice(&entry);
-        }
-        Ok(())
-    } else {
-        Err(mismatch(def))
-    }
-}
-
-pub(super) fn format_repeated_json(items: &[DecodedVal<'_>]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::from("[");
-    for (i, it) in items.iter().enumerate() {
-        if i > 0 { out.push(','); }
-        match it {
-            DecodedVal::Bool(v) => out.push_str(if *v { "true" } else { "false" }),
-            DecodedVal::I32(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::I64(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::U32(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::U64(v) => { let _ = write!(&mut out, "{v}"); }
-            DecodedVal::F32(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
-            DecodedVal::F64(v) => if v.is_finite() { let _ = write!(&mut out, "{v}"); } else { out.push_str("null"); },
-            DecodedVal::Str(s) => {
-                let mut tmp = Vec::with_capacity(s.len() + 2);
-                super::scalar_parse::write_json_escaped_str(&mut tmp, s);
-                out.push_str(&String::from_utf8_lossy(&tmp));
-            }
-            DecodedVal::Bytes(b) => {
-                out.push('"');
-                out.push_str(&super::scalar_parse::format_binary_hex(b));
-                out.push('"');
-            }
-            DecodedVal::Repeated(sub) => out.push_str(&format_repeated_json(sub)),
-        }
-    }
-    out.push(']');
-    out
 }
 
 fn find_message_descriptor<'a>(

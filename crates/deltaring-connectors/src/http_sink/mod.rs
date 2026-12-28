@@ -264,6 +264,7 @@ fn push_url_secrets(raw: &str, secrets: &mut Vec<String>) {
     if let Some((userinfo, _)) = authority.rsplit_once('@') {
         if !userinfo.is_empty() {
             secrets.push(format!("{userinfo}@"));
+            secrets.push(base64_encode(userinfo.as_bytes()));
             if let Some((_, pw)) = userinfo.split_once(':') {
                 if !pw.is_empty() {
                     secrets.push(pw.to_string());

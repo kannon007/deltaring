@@ -12,17 +12,17 @@ pub(crate) fn encode_create_topics_v2_request(
     replication_factor: i16,
     timeout_ms: i32,
     validate_only: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, ConnectorError> {
     let mut req = Vec::with_capacity(33 + topic.len());
     req.extend_from_slice(&1i32.to_be_bytes());
-    push_kstr(&mut req, topic);
+    try_push_kstr(&mut req, topic)?;
     req.extend_from_slice(&num_partitions.to_be_bytes());
     req.extend_from_slice(&replication_factor.to_be_bytes());
     req.extend_from_slice(&0i32.to_be_bytes()); // assignments
     req.extend_from_slice(&0i32.to_be_bytes()); // configs
     req.extend_from_slice(&timeout_ms.to_be_bytes());
     req.push(u8::from(validate_only));
-    req
+    Ok(req)
 }
 
 pub(crate) type CreateTopicOutcome = (String, i16, Option<String>);
@@ -62,7 +62,7 @@ impl KafkaBrokerConn {
             replication_factor,
             timeout_ms,
             false,
-        );
+        )?;
         let resp = self.send_and_recv(19, 2, &req)?;
         let (_throttle_ms, topics) = decode_create_topics_v2_response(&resp)?;
         if let Some((_, err, msg)) = topics.iter().find(|(n, _, _)| n == topic) {
@@ -81,7 +81,7 @@ impl KafkaBrokerConn {
     ) -> Result<i16, ConnectorError> {
         let mut req = Vec::with_capacity(32 + topic.len());
         req.extend_from_slice(&1i32.to_be_bytes());
-        push_kstr(&mut req, topic);
+        try_push_kstr(&mut req, topic)?;
         req.extend_from_slice(&new_total_count.to_be_bytes());
         req.extend_from_slice(&(-1i32).to_be_bytes()); // null assignments (auto)
         req.extend_from_slice(&timeout_ms.to_be_bytes());
@@ -100,19 +100,30 @@ impl KafkaBrokerConn {
     }
 }
 
-pub(crate) fn push_kstr(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as i16).to_be_bytes());
+pub(crate) fn try_push_kstr(out: &mut Vec<u8>, s: &str) -> Result<(), ConnectorError> {
+    let len = i16::try_from(s.len()).map_err(|_| {
+        ConnectorError::InvalidInput(format!("Kafka string exceeds 32767 bytes ({})", s.len()))
+    })?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(s.as_bytes());
+    Ok(())
 }
-pub(crate) fn push_nullable_kstr(out: &mut Vec<u8>, s: Option<&str>) {
+pub(crate) fn try_push_nullable_kstr(out: &mut Vec<u8>, s: Option<&str>) -> Result<(), ConnectorError> {
     match s {
-        Some(v) => push_kstr(out, v),
-        None => out.extend_from_slice(&(-1i16).to_be_bytes()),
+        Some(v) => try_push_kstr(out, v),
+        None => {
+            out.extend_from_slice(&(-1i16).to_be_bytes());
+            Ok(())
+        }
     }
 }
-pub(crate) fn push_kbytes(out: &mut Vec<u8>, b: &[u8]) {
-    out.extend_from_slice(&(b.len() as i32).to_be_bytes());
+pub(crate) fn try_push_kbytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), ConnectorError> {
+    let len = i32::try_from(b.len()).map_err(|_| {
+        ConnectorError::InvalidInput(format!("Kafka bytes exceed i32::MAX ({})", b.len()))
+    })?;
+    out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(b);
+    Ok(())
 }
 pub(crate) fn read_u8(b: &[u8], off: &mut usize) -> Result<u8, ConnectorError> {
     let v = *b.get(*off).ok_or_else(|| ConnectorError::Protocol("truncated u8".into()))?;
@@ -172,6 +183,19 @@ pub(crate) fn read_nullable_kbytes(b: &[u8], off: &mut usize) -> Result<Vec<u8>,
 }
 
 #[cfg(test)]
+pub(crate) fn push_kstr(out: &mut Vec<u8>, s: &str) {
+    try_push_kstr(out, s).expect("test kstr fits i16");
+}
+#[cfg(test)]
+pub(crate) fn push_nullable_kstr(out: &mut Vec<u8>, s: Option<&str>) {
+    try_push_nullable_kstr(out, s).expect("test nullable kstr fits i16");
+}
+#[cfg(test)]
+pub(crate) fn push_kbytes(out: &mut Vec<u8>, b: &[u8]) {
+    try_push_kbytes(out, b).expect("test kbytes fit i32");
+}
+
+#[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -182,7 +206,7 @@ mod tests {
 
     #[test]
     fn create_topics_v2_request_and_response_codec_roundtrip() {
-        let req = encode_create_topics_v2_request("orders", 3, 1, 10_000, false);
+        let req = encode_create_topics_v2_request("orders", 3, 1, 10_000, false).unwrap();
         let mut off = 0usize;
         assert_eq!(read_i32(&req, &mut off).unwrap(), 1);
         assert_eq!(read_kstr(&req, &mut off).unwrap(), "orders");
@@ -194,7 +218,7 @@ mod tests {
         assert_eq!(read_u8(&req, &mut off).unwrap(), 0); // validate_only = false
         assert_eq!(off, req.len());
 
-        let req_val = encode_create_topics_v2_request("orders", 3, 1, 5_000, true);
+        let req_val = encode_create_topics_v2_request("orders", 3, 1, 5_000, true).unwrap();
         assert_eq!(*req_val.last().unwrap(), 1u8);
 
         // Response v2: throttle_time_ms + 2 topics (one null msg, one error msg)
@@ -276,5 +300,19 @@ mod tests {
         assert_eq!(code, 36);
         assert_eq!(msg.as_deref(), Some("Topic 'k4_topic' already exists."));
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn try_push_kstr_and_nullable_reject_over_i16_max() {
+        let mut buf = Vec::new();
+        let ok = "a".repeat(i16::MAX as usize);
+        try_push_kstr(&mut buf, &ok).expect("exact i16::MAX fits");
+        assert_eq!(buf.len(), 2 + i16::MAX as usize);
+        let too_big = "a".repeat(i16::MAX as usize + 1);
+        assert!(try_push_kstr(&mut buf, &too_big).is_err());
+        assert!(try_push_nullable_kstr(&mut buf, Some(&too_big)).is_err());
+        buf.clear();
+        try_push_nullable_kstr(&mut buf, None).expect("null fits");
+        assert_eq!(buf, vec![0xFF, 0xFF]);
     }
 }

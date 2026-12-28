@@ -367,6 +367,7 @@ fn collect_search_secrets(endpoints: &[String], auth: &SearchAuth) -> Vec<String
         let auth_part = ep.split_once("://").map_or(ep.as_str(), |(_, r)| r).split(['/', '?', '#']).next().unwrap_or("");
         if let Some((ui, _)) = auth_part.rsplit_once('@').filter(|(u, _)| !u.is_empty()) {
             push_ne(ep); push_ne(&format!("{ui}@"));
+            push_ne(&base64_encode(ui.as_bytes()));
             if let Some((_, pw)) = ui.split_once(':') { push_ne(pw); }
         }
         if let Some((_, raw_q)) = ep.split_once('?') {

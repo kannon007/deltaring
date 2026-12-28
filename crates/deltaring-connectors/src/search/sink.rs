@@ -51,7 +51,7 @@ pub struct ElasticsearchSink {
     id_delimiter: String, partial_update: bool, refresh: String, max_bulk_docs: usize,
     max_bulk_bytes: usize, parallel_workers: usize, target_schema: Option<SchemaRef>,
     active_epoch: Option<(String, u64, WriteMode)>, staged_ops: Vec<StagedBatch>,
-    prepared_lanes: Option<PreparedSearchEpoch>,
+    prepared_lanes: Option<PreparedSearchEpoch>, last_committed: Option<(String, u64)>,
 }
 
 impl ElasticsearchSink {
@@ -68,7 +68,7 @@ impl ElasticsearchSink {
             partial_update: cfg.partial_update, refresh: cfg.refresh.clone(),
             max_bulk_docs: cfg.max_bulk_docs.max(1), max_bulk_bytes: cfg.max_bulk_bytes.max(1024),
             parallel_workers: cfg.parallel_workers.max(1), target_schema: None, active_epoch: None,
-            staged_ops: Vec::new(), prepared_lanes: None,
+            staged_ops: Vec::new(), prepared_lanes: None, last_committed: None,
         })
     }
 
@@ -179,7 +179,9 @@ impl SinkSchemaAdmin for ElasticsearchSink {
                 let body = serde_json::to_vec(&arrow_create_index_body(schema)).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
                 let path = SearchHttpClient::index_path(&self.index, "");
                 let resp = self.client.request_json(HttpMethod::Put, &path, &body)?;
-                let exists = resp.status == 400 && resp.body_lossy().contains("resource_already_exists");
+                let exists = resp.status == 400
+                    && String::from_utf8_lossy(&resp.body[..resp.body.len().min(65_536)])
+                        .contains("resource_already_exists");
                 if !(200..300).contains(&resp.status) && !exists {
                     return Err(ConnectorError::Transport(self.client.format_http_error(&format!("Elasticsearch PUT {path}"), &resp)));
                 }
@@ -247,7 +249,7 @@ impl TransactionalTableSink for ElasticsearchSink {
                 let raw_sc = cb.batch.payload.schema();
                 let op_idx = raw_sc.index_of(ORDERED_OP_COLUMN).ok();
                 if let Some(m) = cb.changed_cols_mask.as_deref() {
-                    if m.len() != raw_sc.fields().len() {
+                    if m.len() != raw_sc.fields().len() && !(op_idx.is_some() && m.len() + 1 == raw_sc.fields().len()) {
                         return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
                     }
                 }
@@ -255,9 +257,14 @@ impl TransactionalTableSink for ElasticsearchSink {
                     Some((base, signs, cnt)) => {
                         let col_mask = cb.changed_cols_mask.as_deref().map(|m| {
                             let sc = base.schema();
-                            m.iter().enumerate().filter(|&(i, _)| Some(i) != op_idx).enumerate()
-                                .map(|(bi, (_, &c))| c || self.id_columns.iter().any(|pk| pk == sc.field(bi).name()))
-                                .collect()
+                            let excludes_op = op_idx.is_some() && m.len() + 1 == raw_sc.fields().len();
+                            let pk = |bi: usize| self.id_columns.iter().any(|p| p == sc.field(bi).name());
+                            if excludes_op {
+                                m.iter().enumerate().map(|(bi, &c)| c || pk(bi)).collect()
+                            } else {
+                                m.iter().enumerate().filter(|&(i, _)| Some(i) != op_idx).enumerate()
+                                    .map(|(bi, (_, &c))| c || pk(bi)).collect()
+                            }
                         });
                         let row_kinds = cb.row_kinds.as_ref().map(|rk| rk.to_vec());
                         self.staged_ops.push(StagedBatch { batch: base, signs: Some(signs), row_kinds, all_delete: false, force_append_id: false, col_mask });
@@ -285,14 +292,21 @@ impl TransactionalTableSink for ElasticsearchSink {
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
         let p: SearchPreparedPayload = serde_json::from_slice(&token.0).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-        if p.noop {
+        if self.prepared_lanes.is_none()
+            && self.last_committed.as_ref().is_some_and(|(lbl, eid)| *lbl == p.txn_label && *eid == p.epoch_id)
+        {
             self.active_epoch = None;
-            self.prepared_lanes = None;
-            return Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
+            return Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
         }
         let prep = self.prepared_lanes.as_mut()
             .filter(|pl| pl.epoch_id == p.epoch_id && pl.txn_label == p.txn_label)
             .ok_or_else(|| ConnectorError::Transport("Elasticsearch prepared chunks missing; replay epoch".into()))?;
+        if p.noop {
+            self.active_epoch = None;
+            self.prepared_lanes = None;
+            self.last_committed = Some((p.txn_label, p.epoch_id));
+            return Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
+        }
         if p.overwrite_table && !prep.overwrite_done {
             let ref_path = SearchHttpClient::index_path(&self.index, "/_refresh");
             let ref_resp = self.client.request(HttpMethod::Post, &ref_path, None, b"")?;
@@ -361,6 +375,7 @@ impl TransactionalTableSink for ElasticsearchSink {
         };
         self.prepared_lanes = None;
         self.active_epoch = None;
+        self.last_committed = Some((p.txn_label, p.epoch_id));
         Ok(SinkReceipt { sink_kind: "elasticsearch", epoch_or_version: p.epoch_id, physical_rows_written: total_rows, skipped_duplicate: false })
     }
 

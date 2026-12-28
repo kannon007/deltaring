@@ -16,8 +16,8 @@ use crate::tls_transport::{BufferedTransport, SyncTransport};
 
 use super::record_batch::AbortedTxnRange;
 pub(crate) use super::wire_codec::{
-    push_kbytes, push_kstr, push_nullable_kstr, read_i16, read_i32, read_i64, read_kbytes,
-    read_kstr, read_nullable_kbytes, read_nullable_kstr, read_u8,
+    read_i16, read_i32, read_i64, read_kbytes, read_kstr, read_nullable_kbytes, read_nullable_kstr,
+    read_u8, try_push_kbytes, try_push_kstr, try_push_nullable_kstr,
 };
 
 const MAX_KAFKA_FRAME_BYTES: usize = 128 * 1024 * 1024;
@@ -119,11 +119,7 @@ impl KafkaBrokerConn {
                 .map_err(|e| ConnectorError::Transport(format!("Kafka TLS handshake '{addr}': {e}")))?,
             _ => SyncTransport::plain(raw),
         };
-        let mut conn = Self {
-            stream: BufferedTransport::new(transport),
-            client_id: client_id.to_string(),
-            corr_id: 1,
-        };
+        let mut conn = Self { stream: BufferedTransport::new(transport), client_id: client_id.to_string(), corr_id: 1 };
         if let Some(auth) = sasl {
             conn.authenticate_sasl(auth)?;
         }
@@ -142,13 +138,18 @@ impl KafkaBrokerConn {
         let cid = self.corr_id;
         self.corr_id = self.corr_id.wrapping_add(1).max(1);
         let cid_bytes = self.client_id.as_bytes();
-        let req_len = 2 + 2 + 4 + 2 + cid_bytes.len() + payload.len();
-        let mut frame = Vec::with_capacity(4 + req_len);
-        frame.extend_from_slice(&(req_len as i32).to_be_bytes());
+        let cid_len = i16::try_from(cid_bytes.len())
+            .map_err(|_| ConnectorError::InvalidInput("Kafka client_id exceeds 32767 bytes".into()))?;
+        let req_len_sz = 10usize.checked_add(cid_bytes.len()).and_then(|n| n.checked_add(payload.len()))
+            .ok_or_else(|| ConnectorError::InvalidInput("Kafka request size overflow".into()))?;
+        let req_len = i32::try_from(req_len_sz)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka request exceeds i32::MAX bytes".into()))?;
+        let mut frame = Vec::with_capacity(4 + req_len_sz);
+        frame.extend_from_slice(&req_len.to_be_bytes());
         frame.extend_from_slice(&api_key.to_be_bytes());
         frame.extend_from_slice(&api_version.to_be_bytes());
         frame.extend_from_slice(&cid.to_be_bytes());
-        frame.extend_from_slice(&(cid_bytes.len() as i16).to_be_bytes());
+        frame.extend_from_slice(&cid_len.to_be_bytes());
         frame.extend_from_slice(cid_bytes);
         frame.extend_from_slice(payload);
 
@@ -184,7 +185,7 @@ impl KafkaBrokerConn {
         };
         // 1) SaslHandshake v1 (api_key = 17, version = 1)
         let mut hs_req = Vec::with_capacity(mech.len() + 2);
-        push_kstr(&mut hs_req, mech);
+        try_push_kstr(&mut hs_req, mech)?;
         let hs_resp = self.send_and_recv(17, 1, &hs_req)?;
         let mut off = 0usize;
         let err = read_i16(&hs_resp, &mut off)?;
@@ -226,7 +227,7 @@ impl KafkaBrokerConn {
 
     fn sasl_authenticate_step(&mut self, auth_bytes: &[u8]) -> Result<Vec<u8>, ConnectorError> {
         let mut req = Vec::with_capacity(4 + auth_bytes.len());
-        push_kbytes(&mut req, auth_bytes);
+        try_push_kbytes(&mut req, auth_bytes)?;
         let resp = self.send_and_recv(36, 0, &req)?;
         let mut off = 0usize;
         let err = read_i16(&resp, &mut off)?;
@@ -247,9 +248,7 @@ impl KafkaBrokerConn {
             None => req.extend_from_slice(&(-1i32).to_be_bytes()),
             Some(ts) => {
                 req.extend_from_slice(&(ts.len() as i32).to_be_bytes());
-                for t in ts {
-                    push_kstr(&mut req, t);
-                }
+                for t in ts { try_push_kstr(&mut req, t)?; }
             }
         }
         req.push(0u8); // allow_auto_topic_creation = false
@@ -301,7 +300,7 @@ impl KafkaBrokerConn {
         req.extend_from_slice(&(-1i32).to_be_bytes()); // replica_id
         req.push(u8::from(read_committed)); // isolation_level
         req.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-        push_kstr(&mut req, topic);
+        try_push_kstr(&mut req, topic)?;
         req.extend_from_slice(&(partitions_ts.len() as i32).to_be_bytes());
         for &(p, ts) in partitions_ts {
             req.extend_from_slice(&p.to_be_bytes());
@@ -345,7 +344,7 @@ impl KafkaBrokerConn {
         req.extend_from_slice(&0i32.to_be_bytes()); // session_id = 0
         req.extend_from_slice(&(-1i32).to_be_bytes()); // session_epoch = -1
         req.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-        push_kstr(&mut req, topic);
+        try_push_kstr(&mut req, topic)?;
         req.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
         req.extend_from_slice(&partition.to_be_bytes());
         req.extend_from_slice(&(-1i32).to_be_bytes()); // current_leader_epoch = -1
@@ -384,15 +383,12 @@ impl KafkaBrokerConn {
             aborted_txns.push(AbortedTxnRange { producer_id, first_offset });
         }
         let record_bytes = read_nullable_kbytes(&resp, &mut off)?;
-        Ok(PartitionFetchResponse {
-            error_code,
-            high_watermark,
-            last_stable_offset,
-            aborted_txns,
-            record_bytes,
-        })
+        Ok(PartitionFetchResponse { error_code, high_watermark, last_stable_offset, aborted_txns, record_bytes })
     }
 }
+
+#[cfg(test)]
+pub(crate) use super::wire_codec::{push_kbytes, push_kstr};
 
 #[cfg(test)]
 mod tests {

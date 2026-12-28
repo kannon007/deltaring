@@ -332,13 +332,25 @@ pub fn serve_mongo_sidecar_loop_with_max_staged_bytes<B: MongoCollectionBackend,
                     let Some(p) = prepared_epochs.get_mut(&key) else {
                         return Err(ConnectorError::Transport(format!("MongoDB prepared epoch '{}' missing after sidecar restart; replay epoch", h.label)));
                     };
-                    if p.overwrite && !p.truncated { backend.truncate_collection(&table)?; p.truncated = true; }
-                    let _ = backend.commit_epoch_atomic(&table, &h.db, &scoped, &p.staged_ops)?;
+                    if p.overwrite && !p.truncated {
+                        if backend.supports_atomic_overwrite() {
+                            let _ = backend.commit_epoch_atomic_overwrite(&table, &h.db, &scoped, &p.staged_ops, true)?;
+                        } else {
+                            eprintln!("WARN: MongoDB OverwriteTable for {}.{}: non-atomic truncate before bulkWrite", table.namespace, table.name);
+                            backend.truncate_collection(&table)?;
+                            p.truncated = true;
+                            let _ = backend.commit_epoch_atomic_overwrite(&table, &h.db, &scoped, &p.staged_ops, false)?;
+                        }
+                    } else {
+                        let _ = backend.commit_epoch_atomic_overwrite(&table, &h.db, &scoped, &p.staged_ops, false)?;
+                    }
                     if let Some(done) = prepared_epochs.remove(&key) { total_staged_bytes = total_staged_bytes.saturating_sub(done.staged_bytes); }
                     Ok(SidecarControlResp::Committed { epoch_or_version: h.epoch_id, physical_rows_written: h.rows, skipped_duplicate: false })
                 }
                 SidecarControlReq::AbortByLabel { table, txn_label, .. } => {
-                    if let Some(a) = active_epoch.take() { total_staged_bytes = total_staged_bytes.saturating_sub(a.staged_bytes); }
+                    if active_epoch.as_ref().is_some_and(|a| a.table == table && a.label == txn_label) {
+                        if let Some(a) = active_epoch.take() { total_staged_bytes = total_staged_bytes.saturating_sub(a.staged_bytes); }
+                    }
                     if let Some(p) = prepared_epochs.remove(&(table.namespace, table.name, txn_label)) { total_staged_bytes = total_staged_bytes.saturating_sub(p.staged_bytes); }
                     Ok(SidecarControlResp::Unit)
                 }

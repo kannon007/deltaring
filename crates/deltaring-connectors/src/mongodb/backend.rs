@@ -103,6 +103,26 @@ pub trait MongoCollectionBackend: Send {
         self.record_epoch_committed(db, scoped_label)?;
         Ok(n)
     }
+    /// Returns `true` when `commit_epoch_atomic_overwrite(..., true)` handles truncate inside
+    /// an atomic transaction (or owns rollback/fallback internally).
+    fn supports_atomic_overwrite(&self) -> bool {
+        false
+    }
+    /// Atomically truncates (when `overwrite` is `true`), applies `ops`, and records
+    /// `(db, scoped_label)` in `_deltaring_sink_commits`.
+    fn commit_epoch_atomic_overwrite(
+        &mut self,
+        coll: &TableId,
+        db: &str,
+        scoped_label: &str,
+        ops: &[MongoBulkOp],
+        overwrite: bool,
+    ) -> Result<u64, ConnectorError> {
+        if overwrite {
+            self.truncate_collection(coll)?;
+        }
+        self.commit_epoch_atomic(coll, db, scoped_label, ops)
+    }
 }
 
 /// Deterministic B-Tree-backed MongoDB collection + Change Stream store for sidecar subprocess
@@ -318,5 +338,34 @@ impl MongoCollectionBackend for InMemoryMongoBackend {
     fn record_epoch_committed(&mut self, db: &str, label: &str) -> Result<(), ConnectorError> {
         self.committed_labels.insert((db.to_string(), label.to_string()));
         Ok(())
+    }
+    fn supports_atomic_overwrite(&self) -> bool { true }
+    fn commit_epoch_atomic_overwrite(
+        &mut self,
+        coll: &TableId,
+        db: &str,
+        scoped_label: &str,
+        ops: &[MongoBulkOp],
+        overwrite: bool,
+    ) -> Result<u64, ConnectorError> {
+        let prev = overwrite.then(|| self.collections.get(coll).cloned());
+        if overwrite {
+            self.truncate_collection(coll)?;
+        }
+        match self.execute_bulk_write(coll, ops).and_then(|n| {
+            self.record_epoch_committed(db, scoped_label)?;
+            Ok(n)
+        }) {
+            Ok(n) => Ok(n),
+            Err(e) => {
+                if let Some(old) = prev {
+                    match old {
+                        Some(m) => { self.collections.insert(coll.clone(), m); }
+                        None => { self.collections.remove(coll); }
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 }

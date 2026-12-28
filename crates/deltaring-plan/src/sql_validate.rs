@@ -2,7 +2,7 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero `.await`, zero wall-clock reads.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use arrow_schema::{DataType, Schema, TimeUnit};
 use datafusion_common::{Column, ScalarValue};
@@ -17,9 +17,10 @@ use datafusion_sql::sqlparser::parser::Parser;
 
 use crate::error::PlanError;
 use crate::expr::{DlqSafeExpr, NamedExpr};
-use crate::sql_expr_bridge::from_df_expr;
-use crate::sql_stateful::expr_output_alias;
 use crate::stdlib_quant::WindowAggKind;
+
+mod rn;
+pub(crate) use rn::resolve_row_number_projections;
 
 /// Returns `true` when `projs` contains any computed or renamed projection (not pure `col AS col`).
 pub(crate) fn has_non_trivial_projection(projs: &Option<Vec<NamedExpr>>) -> bool {
@@ -338,53 +339,4 @@ pub(crate) fn format_canonical_type(dt: &DataType) -> Result<String, PlanError> 
         DataType::Decimal128(p, s) => format!("Decimal128({p}, {s})"),
         other => return Err(PlanError::SqlCompile(format!("unsupported stream_join right column type {other:?}"))),
     })
-}
-
-pub(crate) fn resolve_row_number_projections(
-    outer_proj: Option<&[DfExpr]>,
-    inner_map: &BTreeMap<String, NamedExpr>,
-    inner_non_identity: bool,
-    rn_col_names: &BTreeSet<String>,
-) -> Result<Vec<NamedExpr>, PlanError> {
-    let mut projs = Vec::new();
-    let Some(exprs) = outer_proj else {
-        if inner_non_identity {
-            projs.extend(inner_map.values().cloned());
-        }
-        return Ok(projs);
-    };
-    for e in exprs {
-        let alias = expr_output_alias(e);
-        if rn_col_names.contains(&alias)
-            || matches!(e, DfExpr::Column(c) if rn_col_names.contains(&c.name))
-        {
-            continue;
-        }
-        if inner_non_identity {
-            let src_col = match e {
-                DfExpr::Column(c) => Some(c.name.as_str()),
-                DfExpr::Alias(a) => match a.expr.as_ref() {
-                    DfExpr::Column(c) => Some(c.name.as_str()),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let Some(col_name) = src_col else {
-                return Err(PlanError::SqlCompile(
-                    "stacked computed projections above ROW_NUMBER() are not supported".into(),
-                ));
-            };
-            if let Some(mapped) = inner_map.get(col_name) {
-                projs.push(NamedExpr { expr: mapped.expr.clone(), alias });
-            } else {
-                projs.push(NamedExpr { expr: DlqSafeExpr::Column(col_name.to_string()), alias });
-            }
-        } else {
-            projs.push(NamedExpr {
-                expr: from_df_expr(e).map_err(|er| PlanError::SqlCompile(er.to_string()))?,
-                alias,
-            });
-        }
-    }
-    Ok(projs)
 }

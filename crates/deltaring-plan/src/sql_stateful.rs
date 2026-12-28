@@ -106,6 +106,7 @@ pub(crate) fn lower_plan_to_topology(
     compiler: &SqlCompiler,
     plan: &LogicalPlan,
     asof: Option<&ValidatedAsOfSpec>,
+    wildcard_explicit_aliases: Option<&BTreeSet<String>>,
     pipeline_id: u32,
     pipeline_name: String,
     schema_version: u32,
@@ -120,7 +121,7 @@ pub(crate) fn lower_plan_to_topology(
         return lower_window_agg_plan(plan, pipeline_id, pipeline_name, schema_version);
     }
     if contains_plan_kind(plan, 2) {
-        return lower_row_number_plan(plan, pipeline_id, pipeline_name, schema_version);
+        return lower_row_number_plan(plan, wildcard_explicit_aliases, pipeline_id, pipeline_name, schema_version);
     }
     lower_stateless_select(plan, pipeline_id, pipeline_name, schema_version)
 }

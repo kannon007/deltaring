@@ -699,3 +699,86 @@ fn sql_compiler_rejects_miscompilations_utf8_safe_and_qualify_ast_rewrite() {
     assert_eq!(px_val, 201.0, "price + 1.0 must be evaluated ONCE, not twice (202.0)!");
     assert_eq!(tag_val, "a FROM b", "string literal containing FROM must remain intact");
 }
+
+#[cfg(feature = "sql-compiler")]
+#[test]
+fn sql_row_number_preserves_explicit_rn_projections_and_strips_wildcard_only() {
+    use deltaring_plan::SqlCompiler;
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("ts", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let mut compiler = SqlCompiler::new();
+    compiler.register_table_with_pk("t", 1, Arc::clone(&schema), vec!["id".into()]);
+
+    let exec = |sql: &str| -> RecordBatch {
+        let topo = compiler.compile_sql(20, "rn_proj", 1, sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1])),
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![5, 7])),
+            ],
+        )
+        .unwrap();
+        let mut rt = deltaring_plan::PipelineAssembler::with_builtins()
+            .assemble(&topo)
+            .unwrap()
+            .into_runtime(None, None);
+        rt.step_frame(DeltaBatch::try_new(FrameEnvelope::new_data(20, 1, 0, 1, 100, 1, 2), rb, None, None).unwrap()).unwrap();
+        rt.step_frame(DeltaBatch::new_control(
+            FrameEnvelope::new_control(FrameKind::EpochBarrier, 20, 1, 0, 1, 100, 1),
+            Arc::new(Schema::empty()),
+        ))
+        .unwrap();
+        rt.committed_batches().last().unwrap().clone()
+    };
+
+    // Explicit rn, 1 AS rn, rn AS rank_one, rn + 1 AS next_rn for BOTH identity and non-identity inner projections.
+    for inner_val in ["val", "val * 2 AS val"] {
+        let sql_explicit = format!(
+            "SELECT id, val, rn, rn AS rank_one, rn + 1 AS next_rn FROM (SELECT id, {inner_val}, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM t) WHERE rn = 1"
+        );
+        let out = exec(&sql_explicit);
+        let row = out.num_rows() - 1;
+        assert_eq!(out.column_by_name("rn").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(row), 1);
+        assert_eq!(out.column_by_name("rank_one").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(row), 1);
+        assert_eq!(out.column_by_name("next_rn").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(row), 2);
+        let expected_val = if inner_val == "val" { 7 } else { 14 };
+        assert_eq!(out.column_by_name("val").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(row), expected_val);
+
+        let sql_lit = format!(
+            "SELECT id, val, 1 AS rn FROM (SELECT id, {inner_val}, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM t) WHERE rn = 1"
+        );
+        let out_lit = exec(&sql_lit);
+        let row_lit = out_lit.num_rows() - 1;
+        assert_eq!(out_lit.column_by_name("rn").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(row_lit), 1);
+
+        let sql_star = format!(
+            "SELECT * FROM (SELECT id, {inner_val}, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM t) WHERE rn = 1"
+        );
+        let out_star = exec(&sql_star);
+        assert!(out_star.schema().index_of("rn").is_err(), "SELECT * must strip bare rn for inner={inner_val}");
+
+        let sql_star_alias = format!(
+            "SELECT *, rn AS rank_one FROM (SELECT id, {inner_val}, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM t) WHERE rn = 1"
+        );
+        let out_star_alias = exec(&sql_star_alias);
+        assert!(out_star_alias.schema().index_of("rn").is_err(), "SELECT *, rn AS rank_one must strip bare rn for inner={inner_val}");
+        assert_eq!(out_star_alias.column_by_name("rank_one").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(out_star_alias.num_rows() - 1), 1);
+    }
+
+    // QUALIFY wildcard strips synthetic __dr_rn.
+    let out_q = exec("SELECT * FROM t QUALIFY ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) = 1");
+    assert!(out_q.schema().index_of("__dr_rn").is_err());
+    assert!(out_q.schema().index_of("id").is_ok());
+
+    // Optimizer-fused computed expression over inner expression evaluates accurately (7 * 2 + 1 = 15).
+    let out_v3 = exec(
+        "SELECT id, v2 + 1 AS v3 FROM (SELECT id, val * 2 AS v2, ROW_NUMBER() OVER (PARTITION BY id ORDER BY ts DESC) AS rn FROM t) WHERE rn = 1",
+    );
+    assert_eq!(out_v3.column_by_name("v3").unwrap().as_any().downcast_ref::<Int64Array>().unwrap().value(out_v3.num_rows() - 1), 15);
+}

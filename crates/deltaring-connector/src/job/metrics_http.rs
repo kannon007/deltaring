@@ -2,7 +2,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -11,6 +11,15 @@ use crate::job::status::{JobRunState, JobStatus};
 use crate::model::ConnectorError;
 
 const MAX_HTTP_REQ_BYTES: usize = 4096;
+const MAX_ACTIVE_HTTP_CONNS: usize = 16;
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
 
 /// Live handle to the dedicated sync HTTP `/metrics` + `/healthz` + `/readyz` thread.
 pub struct MetricsHttpServer {
@@ -61,15 +70,41 @@ impl Drop for MetricsHttpServer {
 }
 
 fn serve_loop(listener: TcpListener, status: Arc<RwLock<JobStatus>>, stop: Arc<AtomicBool>) {
+    let active_conns = Arc::new(AtomicUsize::new(0));
     while !stop.load(Ordering::Acquire) {
         match listener.accept() {
-            Ok((stream, _)) => handle_conn(stream, &status),
+            Ok((stream, _)) => dispatch_conn(stream, &status, &active_conns),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
             }
             Err(_) => thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+fn dispatch_conn(
+    mut stream: TcpStream,
+    status: &Arc<RwLock<JobStatus>>,
+    active_conns: &Arc<AtomicUsize>,
+) {
+    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+    let guard = ConnGuard(Arc::clone(active_conns));
+    if prev >= MAX_ACTIVE_HTTP_CONNS {
+        drop(guard);
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(10)));
+        let _ = stream.write_all(
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+    let st = Arc::clone(status);
+    let _ = thread::Builder::new()
+        .name("deltaring-metrics-conn".into())
+        .spawn(move || {
+            let _guard = guard;
+            handle_conn(stream, &st);
+        });
 }
 
 fn handle_conn(mut stream: TcpStream, status: &Arc<RwLock<JobStatus>>) {
@@ -149,6 +184,7 @@ fn escape_prom_label(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
     }
@@ -243,4 +279,21 @@ pub fn render_prometheus_metrics(s: &JobStatus) -> String {
         cm.checkpoint_repairs_total,
         cm.mirror_write_errors_total,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conn_guard_decrements_on_panic_unwind() {
+        let active = Arc::new(AtomicUsize::new(1));
+        let active_c = Arc::clone(&active);
+        let res = std::panic::catch_unwind(move || {
+            let _guard = ConnGuard(active_c);
+            panic!("simulated handler panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
 }

@@ -23,6 +23,22 @@ use serde_json::{Map, Value};
 use super::bulk_write::{OVERFLOW_PARTIAL_SENTINEL, OVERFLOW_UNSET_SENTINEL};
 use super::doc_normalizer::{canonical_id_to_json_value, decode_mongo_docs_to_batch};
 
+fn parse_updated_fields_object(raw: &str, ctx: &str) -> Result<Map<String, Value>, ConnectorError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(_) => Err(ConnectorError::Protocol(format!(
+            "MongoDB {ctx} updated_fields_json must be a JSON object"
+        ))),
+        Err(e) => Err(ConnectorError::Protocol(format!(
+            "invalid MongoDB {ctx} updated_fields_json: {e}"
+        ))),
+    }
+}
+
 pub(super) fn decode_mongo_update_change(
     schema: &SchemaRef,
     id: &str,
@@ -46,24 +62,7 @@ pub(super) fn decode_mongo_update_change(
                 "MongoDB RawDocument updateLookup returned null fullDocument (concurrent delete race); enable changeStreamPreAndPostImages or reconcile".into(),
             ));
         }
-        let trimmed = updated_fields_json.trim();
-        let mut set_map = if trimmed.is_empty() {
-            Map::new()
-        } else {
-            match serde_json::from_str::<Value>(trimmed) {
-                Ok(Value::Object(m)) => m,
-                Ok(_) => {
-                    return Err(ConnectorError::Protocol(
-                        "MongoDB RawDocument updated_fields_json must be a JSON object".into(),
-                    ));
-                }
-                Err(e) => {
-                    return Err(ConnectorError::Protocol(format!(
-                        "invalid MongoDB RawDocument updated_fields_json: {e}"
-                    )));
-                }
-            }
-        };
+        let mut set_map = parse_updated_fields_object(updated_fields_json, "RawDocument")?;
         set_map.remove("_id");
         let unset_arr: Vec<Value> = removed_fields
             .iter()
@@ -80,7 +79,7 @@ pub(super) fn decode_mongo_update_change(
         return Ok((qb, Some(vec![true, true])));
     }
 
-    let mut upd_map: Map<String, Value> = serde_json::from_str(updated_fields_json).unwrap_or_default();
+    let mut upd_map = parse_updated_fields_object(updated_fields_json, "ControlledFlatten")?;
     upd_map.insert("_id".into(), canonical_id_to_json_value(id)?);
     let known: HashSet<&str> = schema
         .fields()

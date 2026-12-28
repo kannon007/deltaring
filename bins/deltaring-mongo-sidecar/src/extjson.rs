@@ -130,21 +130,35 @@ pub fn estimate_doc_bson_bytes(doc: &Document) -> usize {
     )
 }
 
-/// Checks a MongoDB `update`/`delete` command reply document for `writeErrors`.
-pub fn check_write_errors(reply: &Document, op_name: &str) -> Result<(), ConnectorError> {
+/// Checks a MongoDB `update`/`delete` command reply document for `writeErrors` and
+/// `writeConcernError` (even when `ok: 1`), scrubbing any embedded `errmsg` via `scrub`.
+pub fn check_write_errors(
+    reply: &Document,
+    op_name: &str,
+    scrub: impl Fn(&str) -> String,
+) -> Result<(), ConnectorError> {
+    let extract_code = |d: &Document| {
+        d.get_i32("code")
+            .map(i64::from)
+            .or_else(|_| d.get_i64("code"))
+            .unwrap_or(-1)
+    };
     if let Ok(errs) = reply.get_array("writeErrors") {
         if let Some(first) = errs.first().and_then(Bson::as_document) {
-            let msg = first.get_str("errmsg").unwrap_or("write error");
-            let code = first
-                .get_i32("code")
-                .map(i64::from)
-                .or_else(|_| first.get_i64("code"))
-                .unwrap_or(-1);
+            let msg = scrub(first.get_str("errmsg").unwrap_or("write error"));
+            let code = extract_code(first);
             return Err(ConnectorError::Transport(format!(
                 "MongoDB {op_name} writeError (code {code}, {} error(s)): {msg}",
                 errs.len()
             )));
         }
+    }
+    if let Ok(wc) = reply.get_document("writeConcernError") {
+        let msg = scrub(wc.get_str("errmsg").unwrap_or("write concern error"));
+        let code = extract_code(wc);
+        return Err(ConnectorError::Transport(format!(
+            "MongoDB {op_name} writeConcernError (code {code}): {msg}"
+        )));
     }
     Ok(())
 }

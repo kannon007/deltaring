@@ -380,17 +380,12 @@ impl MongoCollectionBackend for OfficialMongoBackend {
         Ok(())
     }
 
-    fn commit_epoch_atomic(
-        &mut self,
-        coll: &TableId,
-        db: &str,
-        scoped_label: &str,
-        ops: &[MongoBulkOp],
-    ) -> Result<u64, ConnectorError> {
-        commit_epoch_atomic_ops(
-            &self.rt, &self.client, &self.cfg, self.is_replica_set(),
-            self.max_bson_object_size, coll, db, scoped_label, ops,
-        )
+    fn commit_epoch_atomic(&mut self, coll: &TableId, db: &str, scoped_label: &str, ops: &[MongoBulkOp]) -> Result<u64, ConnectorError> {
+        self.commit_epoch_atomic_overwrite(coll, db, scoped_label, ops, false)
+    }
+    fn supports_atomic_overwrite(&self) -> bool { self.is_replica_set() }
+    fn commit_epoch_atomic_overwrite(&mut self, coll: &TableId, db: &str, scoped_label: &str, ops: &[MongoBulkOp], overwrite: bool) -> Result<u64, ConnectorError> {
+        commit_epoch_atomic_ops(&self.rt, &self.client, &self.cfg, self.is_replica_set(), self.max_bson_object_size, coll, db, scoped_label, ops, overwrite)
     }
 }
 

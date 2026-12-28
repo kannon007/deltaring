@@ -74,13 +74,11 @@ impl IpcSidecarBridge {
 
     pub fn respawn_count(&self) -> u64 { self.respawn_count }
 
-    fn teardown_active(&mut self, synthesize_aborts: bool) {
-        if let Some(mut t) = self.active.take() { t.terminate(); }
+    fn teardown_active(&mut self) {
         self.cdc_stream_positioned = false;
-        if synthesize_aborts {
-            for xid in std::mem::take(&mut self.open_cdc_xids) {
-                self.pending_synthetic_aborts.push_back(xid);
-            }
+        if let Some(mut t) = self.active.take() {
+            t.terminate();
+            self.pending_synthetic_aborts.extend(std::mem::take(&mut self.open_cdc_xids));
         }
     }
 
@@ -157,21 +155,21 @@ impl IpcSidecarBridge {
             }
             Ok(ok) => Ok(ok),
             Err(Ok(app_err)) => {
-                self.teardown_active(false);
+                self.teardown_active();
                 self.in_epoch_write = false;
                 Err((app_err, false))
             }
             Err(Err(io_err)) => {
                 let is_crash = is_crash_error(&io_err);
-                self.teardown_active(is_crash);
+                self.teardown_active();
                 if is_crash && allow_respawn_retry && !self.in_epoch_write && self.respawn_count < self.max_respawns {
                     match self.exchange_once(&req, req_batch) {
                         Ok((SidecarControlResp::Error { message }, _)) => Err((ConnectorError::Transport(message), false)),
                         Ok(ok) => Ok(ok),
-                        Err(Ok(e)) => { self.teardown_active(false); Err((e, false)) }
+                        Err(Ok(e)) => { self.teardown_active(); Err((e, false)) }
                         Err(Err(e2)) => {
                             let c2 = is_crash_error(&e2);
-                            self.teardown_active(c2);
+                            self.teardown_active();
                             Err((ConnectorError::Transport(format!("sidecar retry failed after crash: {e2}")), c2))
                         }
                     }

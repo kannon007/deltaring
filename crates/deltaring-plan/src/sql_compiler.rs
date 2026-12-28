@@ -5,7 +5,7 @@
 //! Supports stateless `SELECT` plus stateful `INNER/LEFT JOIN`, causal `AS OF JOIN`,
 //! `TUMBLE`/`HOP` event-time window `GROUP BY`, and `ROW_NUMBER() = 1` deduplication (NO custom DDL).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
@@ -13,7 +13,7 @@ use datafusion_optimizer::optimize_projections::OptimizeProjections;
 use datafusion_optimizer::push_down_filter::PushDownFilter;
 use datafusion_optimizer::{Optimizer, OptimizerContext, OptimizerRule};
 use datafusion_sql::planner::SqlToRel;
-use datafusion_sql::sqlparser::ast::Statement;
+use datafusion_sql::sqlparser::ast::{Expr as SqlExpr, Ident, SelectItem, SetExpr, Statement};
 use datafusion_sql::sqlparser::dialect::GenericDialect;
 use datafusion_sql::sqlparser::parser::Parser;
 
@@ -149,6 +149,7 @@ impl SqlCompiler {
             None
         };
         stmt = rewrite_qualify_if_present(stmt)?;
+        let wildcard_explicit_aliases = outer_wildcard_explicit_aliases(&stmt);
 
         let provider = InMemoryContextProvider::new(&self.tables);
         let sql_to_rel = SqlToRel::new(&provider);
@@ -176,11 +177,41 @@ impl SqlCompiler {
             self,
             &optimized,
             asof_spec.as_ref(),
+            wildcard_explicit_aliases.as_ref(),
             pipeline_id,
             pipeline_name.into(),
             schema_version,
         )
     }
+}
+
+fn sql_ident_key(id: &Ident) -> String {
+    if id.quote_style.is_some() { id.value.clone() } else { id.value.to_ascii_lowercase() }
+}
+
+/// Returns `Some(explicit_aliases)` when the top-level `SELECT` contains `*` or `q.*`,
+/// recording every explicitly named projection item written alongside the wildcard so
+/// wildcard-expanded `rn` (including optimizer-folded `win_col AS rn`) is stripped without
+/// dropping explicit `rn AS rank_one` or `1 AS rn`.
+fn outer_wildcard_explicit_aliases(stmt: &Statement) -> Option<BTreeSet<String>> {
+    let Statement::Query(q) = stmt else { return None; };
+    let SetExpr::Select(sel) = q.body.as_ref() else { return None; };
+    let has_wc = sel.projection.iter().any(|item| {
+        matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _))
+    });
+    if !has_wc { return None; }
+    let mut explicit = BTreeSet::new();
+    for item in &sel.projection {
+        match item {
+            SelectItem::ExprWithAlias { alias, .. } => { explicit.insert(sql_ident_key(alias)); }
+            SelectItem::UnnamedExpr(SqlExpr::Identifier(id)) => { explicit.insert(sql_ident_key(id)); }
+            SelectItem::UnnamedExpr(SqlExpr::CompoundIdentifier(parts)) => {
+                if let Some(last) = parts.last() { explicit.insert(sql_ident_key(last)); }
+            }
+            _ => {}
+        }
+    }
+    Some(explicit)
 }
 
 #[cfg(test)]

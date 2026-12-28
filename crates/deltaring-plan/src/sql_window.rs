@@ -253,6 +253,7 @@ fn lower_post_window_expr(e: &DfExpr, agg_map: &BTreeMap<String, String>) -> Res
 
 pub(crate) fn lower_row_number_plan(
     plan: &LogicalPlan,
+    wildcard_explicit_aliases: Option<&BTreeSet<String>>,
     pipeline_id: u32,
     pipeline_name: String,
     schema_version: u32,
@@ -374,16 +375,13 @@ pub(crate) fn lower_row_number_plan(
             projections: Vec::new(), table_id_filter: None,
         })?;
     }
-    let pk_cfg = PkDeduplicateUpsertConfig {
-        key_columns, value_columns: Vec::new(), weight_column: None,
-        order_by_column, order_desc, state_ttl: None,
-    };
+    let pk_cfg = PkDeduplicateUpsertConfig { key_columns, value_columns: Vec::new(), weight_column: None, order_by_column, order_desc, state_ttl: None };
     let pk_op = PkDeduplicateUpsertCartridge::new(pk_cfg.clone()).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
     let (r, w) = pk_op.resolved_columns();
     let payload = serde_json::to_vec(&pk_cfg).map_err(|e| PlanError::SqlCompile(e.to_string()))?;
     dag.push_node("pk_deduplicate_upsert", r, w, false, payload);
 
-    let final_projs = resolve_row_number_projections(outer_proj, &inner_map, inner_non_identity, &rn_col_names)?;
+    let final_projs = resolve_row_number_projections(outer_proj, &inner_map, inner_non_identity, &rn_col_names, wildcard_explicit_aliases)?;
     if !final_projs.is_empty() {
         push_vpf_node(&mut dag, VectorProjectFilterConfig {
             pruned_columns: Vec::new(), predicate: None, projections: final_projs, table_id_filter: None,

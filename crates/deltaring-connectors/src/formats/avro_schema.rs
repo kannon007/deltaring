@@ -120,6 +120,7 @@ fn parse_record_fields(
         .and_then(Value::as_array)
         .ok_or_else(|| inv("avro record missing 'fields'"))?;
     let mut out = Vec::with_capacity(arr.len());
+    let mut seen = HashSet::with_capacity(arr.len());
     for it in arr {
         let fo = it.as_object().ok_or_else(|| inv("avro field must be object"))?;
         let n = fo
@@ -127,6 +128,9 @@ fn parse_record_fields(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| inv("avro field missing 'name'"))?;
+        if !seen.insert(n) {
+            return Err(inv(format!("duplicate avro field '{n}'")));
+        }
         let ty_val =
             fo.get("type").ok_or_else(|| inv(format!("avro field '{n}' missing 'type'")))?;
         let ty = parse_avro_type(ty_val, ns, depth + 1, ctx)?;
@@ -170,10 +174,10 @@ fn parse_avro_type(
             "double" => Ok(Arc::new(AvroType::Double)),
             "bytes" => Ok(Arc::new(AvroType::Bytes)),
             "string" => Ok(Arc::new(AvroType::String)),
-            o => ctx
-                .named
-                .get(o)
-                .or_else(|| (!ns.is_empty()).then(|| ctx.named.get(&format!("{ns}.{o}"))).flatten())
+            o => (!ns.is_empty() && !o.contains('.'))
+                .then(|| ctx.named.get(&format!("{ns}.{o}")))
+                .flatten()
+                .or_else(|| ctx.named.get(o))
                 .map(Arc::clone)
                 .ok_or_else(|| inv(format!("unknown avro type '{o}'"))),
         },
@@ -271,10 +275,12 @@ fn parse_avro_type(
                 (prim, _) => parse_avro_type(&Value::String(prim.to_string()), cns, depth + 1, ctx)?,
             };
             if let Some(n) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                ctx.named.insert(n.to_string(), Arc::clone(&ty));
-                if !cns.is_empty() && !n.contains('.') {
-                    ctx.named.insert(format!("{cns}.{n}"), Arc::clone(&ty));
-                }
+                let fqn = if !n.contains('.') && !cns.is_empty() {
+                    format!("{cns}.{n}")
+                } else {
+                    n.to_string()
+                };
+                ctx.named.insert(fqn, Arc::clone(&ty));
             }
             Ok(ty)
         }
@@ -379,5 +385,77 @@ fn avro_to_arrow(ty: &AvroType) -> (DataType, bool) {
         AvroType::Timestamp(u) => (DataType::Timestamp(*u, Some(Arc::from("UTC"))), false),
         AvroType::Decimal { p, s, .. } => (DataType::Decimal128(*p, *s), false),
         _ => (DataType::Utf8View, matches!(ty, AvroType::Union(_))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::avro_wire::AvroWireCodec;
+    use arrow_array::{RecordBatch, StringViewArray};
+    use arrow_buffer::ScalarBuffer;
+    use deltaring_connector::{ChangelogBatch, RowKind};
+    use deltaring_core::{DeltaBatch, FrameEnvelope};
+
+    #[test]
+    fn r6_sn_14_avro_namespaces_duplicate_fields_float_overflow_and_time_range() {
+        // Same short name "Tag" in distinct namespaces resolves to its own namespace enum.
+        let ns_schema = r#"{
+            "type": "record", "namespace": "com.root", "name": "Ev",
+            "fields": [
+                {"name": "a", "type": {"type": "record", "namespace": "com.a", "name": "Wrap", "fields": [
+                    {"name": "t", "type": {"type": "enum", "name": "Tag", "symbols": ["A1"]}}
+                ]}},
+                {"name": "b", "type": {"type": "record", "namespace": "com.b", "name": "Wrap", "fields": [
+                    {"name": "t", "type": {"type": "enum", "name": "Tag", "symbols": ["B1"]}},
+                    {"name": "same", "type": "Tag"}
+                ]}},
+                {"name": "ext", "type": {"type": "enum", "name": "com.other.Ext", "symbols": ["X"]}},
+                {"name": "ext_ref", "type": "com.other.Ext"}
+            ]
+        }"#;
+        let parsed = parse_top_level_record(ns_schema).expect("distinct namespaces valid");
+        match parsed.fields[1].1.as_ref() {
+            AvroType::Record(fs) => match fs[1].1.as_ref() {
+                AvroType::Enum(syms) => assert_eq!(syms, &vec!["B1".to_string()]),
+                other => panic!("expected B1 enum, got {other:?}"),
+            },
+            other => panic!("expected record, got {other:?}"),
+        }
+
+        // Duplicate field names rejected.
+        let dup = r#"{"type":"record","name":"D","fields":[{"name":"x","type":"int"},{"name":"x","type":"long"}]}"#;
+        assert!(parse_top_level_record(dup).is_err());
+
+        // Cross-namespace unqualified lookup must fail.
+        let leak = r#"{"type":"record","namespace":"com.a","name":"L","fields":[
+            {"name":"x","type":{"type":"enum","namespace":"com.sub","name":"OnlySub","symbols":["S"]}},
+            {"name":"y","type":"OnlySub"}
+        ]}"#;
+        assert!(parse_top_level_record(leak).is_err());
+
+        // JSON Float overflow and out-of-range time-millis / time-micros rejected during encode.
+        let s = r#"{"type":"record","name":"R","fields":[
+            {"name":"rec","type":{"type":"record","name":"Sub","fields":[
+                {"name":"f","type":"float"},
+                {"name":"tms","type":{"type":"int","logicalType":"time-millis"}},
+                {"name":"tus","type":{"type":"long","logicalType":"time-micros"}}
+            ]}}
+        ]}"#;
+        let codec = AvroWireCodec::from_schema_json(s).unwrap();
+        let sch = codec.arrow_schema();
+        for bad in [
+            r#"{"f":1e300,"tms":0,"tus":0}"#,
+            r#"{"f":1.0,"tms":-1,"tus":0}"#,
+            r#"{"f":1.0,"tms":86400000,"tus":0}"#,
+            r#"{"f":1.0,"tms":0,"tus":-1}"#,
+            r#"{"f":1.0,"tms":0,"tus":86400000000}"#,
+        ] {
+            let rb = RecordBatch::try_new(Arc::clone(&sch), vec![Arc::new(StringViewArray::from(vec![bad]))]).unwrap();
+            let env = FrameEnvelope::new_data(1, 1, 0, 1, 1, 1, 1);
+            let cb = ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, None).unwrap())
+                .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8]));
+            assert!(codec.encode_batch(&cb, &[]).is_err(), "expected error for {bad}");
+        }
     }
 }

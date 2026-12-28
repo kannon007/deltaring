@@ -96,8 +96,12 @@ impl CsvCodec {
                 let start = *pos;
                 let mut owned: Option<String> = None;
                 let mut closed = false;
+                let mut first_nl: Option<usize> = None;
                 while *pos < bytes.len() {
                     let b = bytes[*pos];
+                    if b == b'\n' && first_nl.is_none() {
+                        first_nl = Some(*pos);
+                    }
                     if let Some(esc) = self.escape {
                         if b == esc && *pos + 1 < bytes.len() {
                             let buf = owned.get_or_insert_with(|| text[start..*pos].to_string());
@@ -131,13 +135,8 @@ impl CsvCodec {
                     *pos += ch.len_utf8();
                 }
                 if !closed {
-                    // Consume to end of line/buffer so subsequent records aren't corrupted
-                    while *pos < bytes.len() && bytes[*pos] != b'\n' {
-                        *pos += 1;
-                    }
-                    if *pos < bytes.len() {
-                        *pos += 1;
-                    }
+                    // Rewind to the line after the opening line so subsequent records stay isolated.
+                    *pos = first_nl.map_or(bytes.len(), |nl| nl + 1);
                     return Err(());
                 }
                 match bytes.get(*pos).copied() {
@@ -363,5 +362,30 @@ impl StreamFormatCodec for CsvCodec {
             });
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int64Array, StringViewArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use std::sync::Arc;
+
+    #[test]
+    fn r6_rl_5_unclosed_quote_isolates_row_one_and_preserves_row_two() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("val", DataType::Utf8View, true),
+        ]));
+        let codec = CsvCodec::default();
+        let buf = b"\"unclosed,bad\n2,good\n";
+        let cb = codec.decode_batch(&[(buf.as_slice(), 100)], &schema, 1, 1, 1).unwrap();
+        assert_eq!(cb.batch.num_rows(), 2);
+        assert_eq!(cb.batch.dlq_count(), 1);
+        assert!(!cb.batch.is_row_valid(0));
+        assert!(cb.batch.is_row_valid(1));
+        assert_eq!(cb.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(1), 2);
+        assert_eq!(cb.batch.payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(1), "good");
     }
 }

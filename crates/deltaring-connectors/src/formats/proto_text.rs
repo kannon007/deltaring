@@ -1,9 +1,4 @@
 //! Pure Safe-Rust `.proto` Text Schema Compiler & Confluent Message-Index Codec (`formats::proto_text`).
-//!
-//! Compiles Confluent / Redpanda Schema Registry `.proto` text definitions directly into
-//! `prost_types::FileDescriptorSet` bytes consumable by [`crate::formats::ProtobufCodec`],
-//! and implements Confluent Protobuf wire message-index array encoding/decoding (`[0x00]`
-//! single-byte fast path + zigzag multi-index varint array).
 
 use std::collections::HashSet;
 
@@ -13,7 +8,7 @@ use prost::Message as _;
 use prost_types::{
     field_descriptor_proto::{Label, Type as PbType},
     DescriptorProto, EnumDescriptorProto, EnumValueDescriptorProto, FieldDescriptorProto,
-    FileDescriptorProto, FileDescriptorSet, OneofDescriptorProto,
+    FieldOptions, FileDescriptorProto, FileDescriptorSet, MessageOptions, OneofDescriptorProto,
 };
 
 use super::protobuf::ProtobufCodec;
@@ -80,8 +75,7 @@ pub fn find_message_index(descriptor_bytes: &[u8], message_name: Option<&str>) -
 
 fn find_msg_rec(pkg: &str, rel_pfx: &str, msg: &DescriptorProto, want: &str, path: &mut Vec<i32>) -> Option<String> {
     let name = msg.name.as_deref().unwrap_or("");
-    let rel = qualify(rel_pfx, name);
-    let full = qualify(pkg, &rel);
+    let (rel, full) = (qualify(rel_pfx, name), qualify(pkg, &qualify(rel_pfx, name)));
     if full == want || rel == want || name == want { return Some(full); }
     for (idx, nested) in msg.nested_type.iter().enumerate() {
         path.push(idx as i32);
@@ -136,11 +130,10 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ConnectorError> {
     while i < b.len() {
         match b[i] {
             b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'/' if b.get(i + 1) == Some(&b'/') => { while i < b.len() && b[i] != b'\n' { i += 1; } }
+            b'/' if b.get(i + 1) == Some(&b'/') => while i < b.len() && b[i] != b'\n' { i += 1; },
             b'/' if b.get(i + 1) == Some(&b'*') => {
                 i += 2;
-                let end = src[i..].find("*/").ok_or_else(|| inv("unclosed /* comment in .proto"))?;
-                i += end + 2;
+                i += src[i..].find("*/").ok_or_else(|| inv("unclosed /* comment in .proto"))? + 2;
             }
             b'"' | b'\'' => {
                 let q = b[i]; i += 1;
@@ -148,20 +141,11 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ConnectorError> {
                 while i < b.len() {
                     if b[i] == b'\\' {
                         s.push_str(&src[seg..i]);
-                        let Some(ch) = src[i + 1..].chars().next() else {
-                            return Err(inv("unterminated escape sequence in .proto string literal"));
-                        };
-                        s.push(ch);
-                        i += 1 + ch.len_utf8();
-                        seg = i;
+                        let ch = src[i + 1..].chars().next().ok_or_else(|| inv("unterminated escape sequence in .proto string literal"))?;
+                        s.push(ch); i += 1 + ch.len_utf8(); seg = i;
                     } else if b[i] == q {
-                        s.push_str(&src[seg..i]);
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        i += 1;
-                    }
+                        s.push_str(&src[seg..i]); i += 1; closed = true; break;
+                    } else { i += 1; }
                 }
                 if !closed { return Err(inv("unclosed string literal in .proto")); }
                 out.push(Tok::Str(s));
@@ -181,6 +165,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ConnectorError> {
     Ok(out)
 }
 
+type PendingMap = (usize, String, i32, String, String);
 struct ProtoParser { toks: Vec<Tok>, pos: usize, is_proto3: bool }
 
 impl ProtoParser {
@@ -210,12 +195,37 @@ impl ProtoParser {
         }
         Ok(())
     }
-
+    fn parse_field_options(&mut self) -> Result<Option<FieldOptions>, ConnectorError> {
+        self.expect_sym(b'[')?;
+        let (mut packed, mut d, mut bd, mut pd, mut at_start) = (None, 1usize, 0usize, 0usize, true);
+        while d > 0 {
+            match self.next() {
+                Some(Tok::Ident(k)) if d == 1 && bd == 0 && pd == 0 && at_start && k == "packed" => {
+                    at_start = false;
+                    if self.peek() == Some(&Tok::Sym(b'=')) {
+                        self.pos += 1;
+                        packed = Some(match self.next() {
+                            Some(Tok::Ident(v)) if v == "true" => true,
+                            Some(Tok::Ident(v)) if v == "false" => false,
+                            o => return Err(inv(format!("invalid packed option value {o:?}"))),
+                        });
+                    }
+                }
+                Some(Tok::Sym(b',')) if d == 1 && bd == 0 && pd == 0 => at_start = true,
+                Some(Tok::Sym(c)) => {
+                    match c { b'[' => d += 1, b']' => d -= 1, b'{' => bd += 1, b'}' => bd = bd.saturating_sub(1), b'(' => pd += 1, b')' => pd = pd.saturating_sub(1), _ => {} }
+                    at_start = false;
+                }
+                None => return Err(inv("unclosed '[' in .proto")),
+                _ => at_start = false,
+            }
+        }
+        Ok(packed.map(|p| FieldOptions { packed: Some(p), ..Default::default() }))
+    }
     fn parse_enum(&mut self) -> Result<EnumDescriptorProto, ConnectorError> {
         let name = self.expect_ident()?;
         self.expect_sym(b'{')?;
-        let mut value = Vec::new();
-        let mut closed = false;
+        let (mut value, mut closed) = (Vec::new(), false);
         while let Some(tok) = self.peek().cloned() {
             match tok {
                 Tok::Sym(b'}') => { self.pos += 1; closed = true; break; } Tok::Sym(b';') => { self.pos += 1; }
@@ -233,19 +243,17 @@ impl ProtoParser {
         if !closed { return Err(inv(format!("unclosed enum '{name}' (missing '}}')"))); }
         Ok(EnumDescriptorProto { name: Some(name), value, ..Default::default() })
     }
-
-    fn parse_message(&mut self, depth: usize) -> Result<DescriptorProto, ConnectorError> {
-        if depth >= MAX_PROTO_DEPTH {
-            return Err(inv(format!("nested .proto message depth exceeds {MAX_PROTO_DEPTH}")));
-        }
+    fn parse_message(&mut self, depth: usize, pfx: &str) -> Result<DescriptorProto, ConnectorError> {
+        if depth >= MAX_PROTO_DEPTH { return Err(inv(format!("nested .proto message depth exceeds {MAX_PROTO_DEPTH}"))); }
         let name = self.expect_ident()?;
+        let msg_fqn = qualify(pfx, &name);
         self.expect_sym(b'{')?;
-        let mut desc = DescriptorProto { name: Some(name.clone()), ..Default::default() };
-        let mut closed = false;
+        let (mut desc, mut maps, mut closed) =
+            (DescriptorProto { name: Some(name.clone()), ..Default::default() }, Vec::new(), false);
         while let Some(tok) = self.peek().cloned() {
             match tok {
                 Tok::Sym(b'}') => { self.pos += 1; closed = true; break; } Tok::Sym(b';') => { self.pos += 1; }
-                Tok::Ident(ref k) if k == "message" => { self.pos += 1; desc.nested_type.push(self.parse_message(depth + 1)?); }
+                Tok::Ident(ref k) if k == "message" => { self.pos += 1; desc.nested_type.push(self.parse_message(depth + 1, &msg_fqn)?); }
                 Tok::Ident(ref k) if k == "enum" => { self.pos += 1; desc.enum_type.push(self.parse_enum()?); }
                 Tok::Ident(ref k) if matches!(k.as_str(), "option" | "reserved" | "extensions") => self.skip_until_semi(),
                 Tok::Ident(ref k) if k == "oneof" => {
@@ -256,41 +264,63 @@ impl ProtoParser {
                     while self.peek() != Some(&Tok::Sym(b'}')) {
                         if self.peek() == Some(&Tok::Sym(b';')) { self.pos += 1; continue; }
                         if matches!(self.peek(), Some(Tok::Ident(s)) if s == "option") { self.skip_until_semi(); continue; }
-                        let mut f = self.parse_field(false)?; f.oneof_index = Some(oidx); desc.field.push(f);
+                        let mut f = self.parse_field(false, desc.field.len(), &mut maps)?;
+                        f.oneof_index = Some(oidx); desc.field.push(f);
                     }
                     self.expect_sym(b'}')?;
                 }
-                Tok::Ident(_) => desc.field.push(self.parse_field(true)?),
+                Tok::Ident(_) => { let f = self.parse_field(true, desc.field.len(), &mut maps)?; desc.field.push(f); }
                 o => return Err(inv(format!("unexpected token {o:?} in message {name}"))),
             }
         }
         if !closed { return Err(inv(format!("unclosed message '{name}' (missing '}}')"))); }
+        materialize_map_entries(&mut desc, &msg_fqn, maps);
         Ok(desc)
     }
-
-    fn parse_field(&mut self, allow_label: bool) -> Result<FieldDescriptorProto, ConnectorError> {
+    fn parse_field(&mut self, allow_label: bool, fidx: usize, maps: &mut Vec<PendingMap>) -> Result<FieldDescriptorProto, ConnectorError> {
         let (mut label, first) = (Label::Optional, self.expect_ident()?);
         let explicit_optional = allow_label && first == "optional";
         let type_str = if allow_label && matches!(first.as_str(), "optional" | "required" | "repeated") {
             label = match first.as_str() { "repeated" => Label::Repeated, "required" => Label::Required, _ => Label::Optional };
             self.expect_ident()?
         } else { first };
-        let (pb_type, type_name) = if type_str == "map" && self.peek() == Some(&Tok::Sym(b'<')) {
-            self.pos += 1; let _ = self.expect_ident()?; self.expect_sym(b',')?; let _ = self.expect_ident()?; self.expect_sym(b'>')?;
-            label = Label::Repeated; (PbType::Message, Some(super::protobuf::SYNTHETIC_MAP_ENTRY_TYPE.into()))
-        } else if let Some(scalar) = parse_scalar_pb_type(&type_str) { (scalar, None) } else { (PbType::Message, Some(type_str)) };
+        let map_kv = if type_str == "map" && self.peek() == Some(&Tok::Sym(b'<')) {
+            if !allow_label { return Err(inv("map fields are not allowed inside oneof")); }
+            self.pos += 1; let kt = self.expect_ident()?; self.expect_sym(b',')?; let vt = self.expect_ident()?; self.expect_sym(b'>')?;
+            Some((kt, vt))
+        } else { None };
         let fname = self.expect_ident()?;
         self.expect_sym(b'=')?;
         let number: i32 = self.expect_ident()?.parse().map_err(|_| inv(format!("bad field number on '{fname}'")))?;
         if !(1..=536_870_911).contains(&number) { return Err(inv(format!("field number {number} out of range on '{fname}'"))); }
-        if self.peek() == Some(&Tok::Sym(b'[')) { self.skip_delimited(b'[', b']')?; }
+        let options = if self.peek() == Some(&Tok::Sym(b'[')) { self.parse_field_options()? } else { None };
         self.expect_sym(b';')?;
+        let (pb_type, type_name) = if let Some((kt, vt)) = map_kv {
+            label = Label::Repeated; maps.push((fidx, fname.clone(), number, kt, vt)); (PbType::Message, None)
+        } else if let Some(scalar) = parse_scalar_pb_type(&type_str) { (scalar, None) } else { (PbType::Message, Some(type_str)) };
         Ok(FieldDescriptorProto {
-            name: Some(fname), number: Some(number), label: Some(label as i32),
-            r#type: Some(pb_type as i32), type_name,
-            proto3_optional: (self.is_proto3 && explicit_optional).then_some(true),
-            ..Default::default()
+            name: Some(fname), number: Some(number), label: Some(label as i32), r#type: Some(pb_type as i32),
+            type_name, options, proto3_optional: (self.is_proto3 && explicit_optional).then_some(true), ..Default::default()
         })
+    }
+}
+
+fn materialize_map_entries(desc: &mut DescriptorProto, msg_fqn: &str, maps: Vec<PendingMap>) {
+    for (fidx, fname, num, kt, vt) in maps {
+        let (base, mut i) = (format!("__dr_map_{fname}_{num}_Entry"), 1usize);
+        let mut name = base.clone();
+        while desc.nested_type.iter().any(|n| n.name.as_deref() == Some(name.as_str()))
+            || desc.enum_type.iter().any(|e| e.name.as_deref() == Some(name.as_str()))
+        { name = format!("{base}_{i}"); i += 1; }
+        let kv = |nm: &str, fnum: i32, ty: &str| {
+            let (pt, tn) = parse_scalar_pb_type(ty).map_or((PbType::Message, Some(ty.to_string())), |s| (s, None));
+            FieldDescriptorProto { name: Some(nm.into()), number: Some(fnum), label: Some(Label::Optional as i32), r#type: Some(pt as i32), type_name: tn, ..Default::default() }
+        };
+        desc.nested_type.push(DescriptorProto {
+            name: Some(name.clone()), field: vec![kv("key", 1, &kt), kv("value", 2, &vt)],
+            options: Some(MessageOptions { map_entry: Some(true), ..Default::default() }), ..Default::default()
+        });
+        desc.field[fidx].type_name = Some(format!(".{msg_fqn}.{name}"));
     }
 }
 
@@ -304,46 +334,36 @@ fn compile_proto_text_to_fds(proto_src: &str, file_name: &str) -> Result<FileDes
             Tok::Sym(b';') => { p.pos += 1; }
             Tok::Ident(ref k) if k == "syntax" || k == "edition" => {
                 p.pos += 1; p.expect_sym(b'=')?;
-                if let Some(Tok::Str(s)) = p.next() {
-                    if k == "syntax" { p.is_proto3 = s == "proto3"; file.syntax = Some(s); }
-                }
+                if let Some(Tok::Str(s)) = p.next() { if k == "syntax" { p.is_proto3 = s == "proto3"; file.syntax = Some(s); } }
                 p.expect_sym(b';')?;
             }
             Tok::Ident(ref k) if k == "package" => { p.pos += 1; file.package = Some(p.expect_ident()?); p.expect_sym(b';')?; }
             Tok::Ident(ref k) if k == "import" || k == "option" => p.skip_until_semi(),
             Tok::Ident(ref k) if k == "service" || k == "extend" => { p.pos += 1; let _ = p.expect_ident()?; p.skip_delimited(b'{', b'}')?; }
             Tok::Ident(ref k) if k == "enum" => { p.pos += 1; file.enum_type.push(p.parse_enum()?); }
-            Tok::Ident(ref k) if k == "message" => { p.pos += 1; file.message_type.push(p.parse_message(0)?); }
+            Tok::Ident(ref k) if k == "message" => { p.pos += 1; let pfx = file.package.clone().unwrap_or_default(); file.message_type.push(p.parse_message(0, &pfx)?); }
             o => return Err(inv(format!("unexpected top-level token {o:?} in .proto"))),
         }
     }
     if file.message_type.is_empty() { return Err(inv(".proto schema contains no message definitions")); }
     let (mut enum_fqns, mut msg_fqns) = (HashSet::new(), HashSet::new());
     let pkg = file.package.clone().unwrap_or_default();
-    for e in &file.enum_type {
-        if let Some(ref n) = e.name { enum_fqns.insert(qualify(&pkg, n)); }
-    }
+    for e in &file.enum_type { if let Some(ref n) = e.name { enum_fqns.insert(qualify(&pkg, n)); } }
     collect_type_fqns(&file.message_type, &pkg, &mut enum_fqns, &mut msg_fqns);
     let mut scope: Vec<String> = pkg.split('.').filter(|s| !s.is_empty()).map(str::to_string).collect();
     resolve_enum_fields_scoped(&mut file.message_type, &mut scope, &enum_fqns, &msg_fqns);
     Ok(FileDescriptorSet { file: vec![file] })
 }
-
 fn collect_type_fqns(msgs: &[DescriptorProto], pfx: &str, enums: &mut HashSet<String>, msg_fqns: &mut HashSet<String>) {
     for m in msgs {
         let cur = qualify(pfx, m.name.as_deref().unwrap_or(""));
         msg_fqns.insert(cur.clone());
-        for e in &m.enum_type {
-            if let Some(ref en) = e.name { enums.insert(qualify(&cur, en)); }
-        }
+        for e in &m.enum_type { if let Some(ref en) = e.name { enums.insert(qualify(&cur, en)); } }
         collect_type_fqns(&m.nested_type, &cur, enums, msg_fqns);
     }
 }
-
 fn resolve_type_is_enum(raw_tn: &str, scope: &[String], enums: &HashSet<String>, msgs: &HashSet<String>) -> bool {
-    if let Some(abs) = raw_tn.strip_prefix('.') {
-        return enums.contains(abs) && !msgs.contains(abs);
-    }
+    if let Some(abs) = raw_tn.strip_prefix('.') { return enums.contains(abs) && !msgs.contains(abs); }
     for depth in (0..=scope.len()).rev() {
         let cand = if depth == 0 { raw_tn.to_string() } else { format!("{}.{raw_tn}", scope[..depth].join(".")) };
         if msgs.contains(&cand) { return false; }
@@ -351,16 +371,11 @@ fn resolve_type_is_enum(raw_tn: &str, scope: &[String], enums: &HashSet<String>,
     }
     false
 }
-
-fn resolve_enum_fields_scoped(
-    msgs: &mut [DescriptorProto], scope: &mut Vec<String>, enums: &HashSet<String>, msg_fqns: &HashSet<String>,
-) {
+fn resolve_enum_fields_scoped(msgs: &mut [DescriptorProto], scope: &mut Vec<String>, enums: &HashSet<String>, msg_fqns: &HashSet<String>) {
     for m in msgs {
         scope.push(m.name.clone().unwrap_or_default());
         for f in &mut m.field {
-            if f.r#type == Some(PbType::Message as i32)
-                && f.type_name.as_deref().is_some_and(|tn| resolve_type_is_enum(tn, scope, enums, msg_fqns))
-            {
+            if f.r#type == Some(PbType::Message as i32) && f.type_name.as_deref().is_some_and(|tn| resolve_type_is_enum(tn, scope, enums, msg_fqns)) {
                 f.r#type = Some(PbType::Enum as i32);
             }
         }
@@ -368,7 +383,6 @@ fn resolve_enum_fields_scoped(
         scope.pop();
     }
 }
-
 fn parse_scalar_pb_type(s: &str) -> Option<PbType> {
     Some(match s {
         "double" => PbType::Double, "float" => PbType::Float, "int64" => PbType::Int64, "uint64" => PbType::Uint64,

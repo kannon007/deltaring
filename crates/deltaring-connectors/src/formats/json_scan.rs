@@ -70,6 +70,17 @@ pub(crate) fn scan_cdc_envelope<'a>(
     after_field: &str,
     ts_field: &str,
 ) -> Result<CdcEnvelopeSlices<'a>, ()> {
+    scan_cdc_envelope_inner(raw, op_field, before_field, after_field, ts_field, true)
+}
+
+fn scan_cdc_envelope_inner<'a>(
+    raw: &'a str,
+    op_field: &str,
+    before_field: &str,
+    after_field: &str,
+    ts_field: &str,
+    allow_unwrap_payload: bool,
+) -> Result<CdcEnvelopeSlices<'a>, ()> {
     let mut out = CdcEnvelopeSlices::default();
     let mut payload_slice: Option<&'a str> = None;
     scan_flat_object(raw, &mut |k, tok| {
@@ -87,15 +98,15 @@ pub(crate) fn scan_cdc_envelope<'a>(
             if let JsonToken::Number(n) = tok {
                 out.ts_ms = n.parse::<i64>().ok();
             }
-        } else if k == "payload" {
+        } else if allow_unwrap_payload && k == "payload" {
             if let JsonToken::RawJson(j) = tok {
                 if j.starts_with('{') { payload_slice = Some(j); }
             }
         }
     })?;
-    if out.op.is_none() {
+    if allow_unwrap_payload && out.op.is_none() {
         if let Some(inner) = payload_slice {
-            return scan_cdc_envelope(inner, op_field, before_field, after_field, ts_field);
+            return scan_cdc_envelope_inner(inner, op_field, before_field, after_field, ts_field, false);
         }
     }
     Ok(out)
@@ -312,5 +323,26 @@ impl<'a> Scanner<'a> {
             val = (val << 4) | d;
         }
         Ok(val)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_sn_15_unwraps_at_most_one_debezium_payload_envelope() {
+        let single = r#"{"schema":{},"payload":{"op":"c","after":{"id":1},"ts_ms":42}}"#;
+        let out = scan_cdc_envelope(single, "op", "before", "after", "ts_ms").unwrap();
+        assert_eq!(out.op.as_deref(), Some("c"));
+        assert_eq!(out.after, Some(r#"{"id":1}"#));
+        assert_eq!(out.ts_ms, Some(42));
+
+        let mut deep = String::from(r#"{"op":"c","after":{"id":1}}"#);
+        for _ in 0..60 {
+            deep = format!(r#"{{"payload":{deep}}}"#);
+        }
+        let deep_out = scan_cdc_envelope(&deep, "op", "before", "after", "ts_ms").unwrap();
+        assert!(deep_out.op.is_none(), "must not recursively unwrap >1 payload level");
     }
 }

@@ -17,10 +17,18 @@ use crate::auth_crypto::base64_encode;
 use crate::error::LakehouseError;
 
 mod redirect_guard;
+mod scrub;
 pub(crate) use redirect_guard::{
-    normalize_allowlist_entry, resolve_redirect_url, same_http_origin, validate_followup_url,
-    validate_followup_url_policy,
+    normalize_allowlist_entry, resolve_redirect_url, validate_followup_url_policy,
 };
+#[cfg(feature = "cloud_dw")]
+pub(crate) use redirect_guard::same_http_origin;
+#[cfg(any(test, feature = "cloud_dw", feature = "olap"))]
+pub(crate) use redirect_guard::validate_followup_url;
+pub use scrub::MAX_HTTP_ERROR_SNIPPET_BYTES;
+#[cfg(any(feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
+pub(crate) use scrub::collect_url_secrets;
+pub(crate) use scrub::{sanitize_http_error_snippet, scrub_error_text};
 
 pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 

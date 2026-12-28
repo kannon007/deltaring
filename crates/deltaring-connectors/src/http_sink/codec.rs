@@ -9,8 +9,8 @@
 use std::fmt::Write as _;
 
 use arrow_array::{
-    Array, FixedSizeBinaryArray, RecordBatch, Time32MillisecondArray, Time32SecondArray,
-    Time64NanosecondArray, UInt8Array,
+    Array, RecordBatch, Time32MillisecondArray, Time32SecondArray, Time64NanosecondArray,
+    UInt8Array,
 };
 use arrow_schema::{DataType, TimeUnit};
 use deltaring_connector::{
@@ -332,13 +332,6 @@ fn write_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usize) -> Result<(),
         DataType::Time64(TimeUnit::Nanosecond) => {
             let ns = arr.as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(row);
             write_hms_frac(out, ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000) as u32, 9);
-            Ok(())
-        }
-        DataType::FixedSizeBinary(_) => {
-            let bytes = arr.as_any().downcast_ref::<FixedSizeBinaryArray>().unwrap().value(row);
-            out.extend_from_slice(b"\"0x");
-            out.extend_from_slice(hex_lower(bytes).as_bytes());
-            out.push(b'"');
             Ok(())
         }
         _ => write_arrow_cell_json(out, arr, row),

@@ -114,7 +114,12 @@ fn write_atom(out: &mut Vec<u8>, atom: AvroAtom<'_>, ty: &AvroType, n: &str) -> 
         }
         (AvroAtom::Str(s), _) => write_len(out, s.as_bytes()),
         (AvroAtom::Date(d), _) => write_zz(out, i64::from(d)),
-        (AvroAtom::TimeUs(u), AvroType::Time(ms)) => write_zz(out, if *ms { u / 1_000 } else { u }),
+        (AvroAtom::TimeUs(u), AvroType::Time(ms)) => {
+            if !(0..86_400_000_000).contains(&u) {
+                return Err(mm(n));
+            }
+            write_zz(out, if *ms { u / 1_000 } else { u });
+        }
         (AvroAtom::Ts(v, _), _) => write_zz(out, v),
         (AvroAtom::Dec(v, p, _), AvroType::Decimal { fixed, .. }) => encode_be_dec(v, p, *fixed, out)?,
         _ => return Err(mm(n)),
@@ -269,7 +274,13 @@ fn encode_json(out: &mut Vec<u8>, v: &Value, ty: &AvroType, n: &str) -> Result<(
         AvroType::Boolean => AvroAtom::Bool(v.as_bool().ok_or_else(e)?),
         AvroType::Int => AvroAtom::I32(i32::try_from(v.as_i64().ok_or_else(e)?).map_err(|_| e())?),
         AvroType::Long => AvroAtom::I64(v.as_i64().ok_or_else(e)?),
-        AvroType::Float => AvroAtom::F32(v.as_f64().ok_or_else(e)? as f32),
+        AvroType::Float => {
+            let f = v.as_f64().ok_or_else(e)? as f32;
+            if !f.is_finite() {
+                return Err(inv(format!("float overflow for Avro field '{n}'")));
+            }
+            AvroAtom::F32(f)
+        }
         AvroType::Double => AvroAtom::F64(v.as_f64().ok_or_else(e)?),
         AvroType::String | AvroType::Uuid | AvroType::Enum(_) => AvroAtom::Str(v.as_str().ok_or_else(e)?),
         AvroType::Bytes | AvroType::Fixed(_) => {
@@ -283,7 +294,13 @@ fn encode_json(out: &mut Vec<u8>, v: &Value, ty: &AvroType, n: &str) -> Result<(
         ),
         AvroType::Time(ms) => AvroAtom::TimeUs(
             v.as_i64()
-                .and_then(|x| if *ms { x.checked_mul(1_000) } else { Some(x) })
+                .and_then(|x| {
+                    if *ms {
+                        (0..86_400_000).contains(&x).then(|| x * 1_000)
+                    } else {
+                        (0..86_400_000_000).contains(&x).then_some(x)
+                    }
+                })
                 .or_else(|| v.as_str().and_then(sp::parse_time64_us))
                 .ok_or_else(e)?,
         ),

@@ -4,7 +4,7 @@ use deltaring_connector::{SchemaRegistryAuthMode, SchemaRegistryConfig};
 
 use crate::auth_crypto::base64_encode;
 use crate::auth_jwt::{sanitize_http_error_snippet, scrub_error_text};
-use crate::http_sync::{parse_http_url, HttpAuth};
+use crate::http_sync::{collect_url_secrets, parse_http_url, HttpAuth};
 
 /// Strips userinfo (`user:pass@`), query string (`?token=...`), and fragment from a URL for safe logs/errors.
 pub(super) fn sanitize_sr_url(raw: &str) -> String {
@@ -50,7 +50,7 @@ pub(super) fn collect_sr_secrets(urls: &[String], auth: &HttpAuth) -> Vec<String
         }
     }
     for u in urls {
-        push_url_secrets(u, &mut secrets);
+        collect_url_secrets(u, &mut secrets);
     }
     secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     secrets.dedup();
@@ -90,54 +90,3 @@ pub(super) fn scrub_sr_body_snippet(body: &[u8], secrets: &[String]) -> String {
     sanitize_http_error_snippet(body, &refs)
 }
 
-fn push_url_secrets(raw: &str, secrets: &mut Vec<String>) {
-    let t = raw.trim();
-    if t.is_empty() {
-        return;
-    }
-    let after_scheme = t.split_once("://").map_or(t, |(_, r)| r);
-    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
-    let has_userinfo = authority.contains('@');
-    let query = t
-        .split_once('?')
-        .map(|(_, q)| q.split_once('#').map_or(q, |(qq, _)| qq));
-    if has_userinfo || query.is_some() {
-        secrets.push(t.to_string());
-    }
-    if let Some((userinfo, _)) = authority.rsplit_once('@') {
-        if !userinfo.is_empty() {
-            secrets.push(format!("{userinfo}@"));
-            secrets.push(userinfo.to_string());
-            secrets.push(base64_encode(userinfo.as_bytes()));
-            if let Some((_, pw)) = userinfo.split_once(':') {
-                if !pw.is_empty() {
-                    secrets.push(pw.to_string());
-                }
-            }
-        }
-    }
-    if let Some(q) = query {
-        if !q.is_empty() {
-            secrets.push(format!("?{q}"));
-            for pair in q.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    if !v.is_empty() {
-                        secrets.push(pair.to_string());
-                        let kl = k.to_ascii_lowercase();
-                        let looks_secret = kl.contains("token")
-                            || kl.contains("key")
-                            || kl.contains("secret")
-                            || kl.contains("pass")
-                            || kl.contains("auth")
-                            || kl.contains("sig")
-                            || kl.contains("pwd")
-                            || kl.contains("cred");
-                        if looks_secret || v.len() >= 4 {
-                            secrets.push(v.to_string());
-                        }
-                    }
-                }
-            }
-        }
-    }
-}

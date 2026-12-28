@@ -16,7 +16,6 @@ use prost_types::{
 };
 
 pub(super) mod repeat;
-pub(super) use self::repeat::SYNTHETIC_MAP_ENTRY_TYPE;
 
 use super::columnar::RowBatchBuilder;
 use super::protobuf_wire::{
@@ -47,7 +46,7 @@ impl ProtobufCodec {
             ConnectorError::InvalidInput(format!("invalid FileDescriptorSet bytes: {e}"))
         })?;
         let target = message_name.trim().trim_start_matches('.');
-        let (desc, is_proto3) = find_message_descriptor(&fds, target).ok_or_else(|| {
+        let (desc, msg_fqn, is_proto3) = find_message_descriptor(&fds, target).ok_or_else(|| {
             ConnectorError::InvalidInput(format!(
                 "protobuf message '{message_name}' not found in FileDescriptorSet"
             ))
@@ -67,7 +66,7 @@ impl ProtobufCodec {
                 ConnectorError::InvalidInput(format!("unsupported protobuf field type on '{name}'"))
             })?;
             let repeated = f.label == Some(Label::Repeated as i32);
-            let is_map_entry = repeat::is_map_entry_field(desc, f, repeated, pb_type);
+            let is_map_entry = repeat::is_map_entry_field(&msg_fqn, desc, f, repeated, pb_type);
             let arrow_type = if repeated && !is_map_entry {
                 arrow_schema::DataType::Utf8View
             } else {
@@ -295,13 +294,13 @@ impl StreamFormatCodec for ProtobufCodec {
 fn find_message_descriptor<'a>(
     fds: &'a FileDescriptorSet,
     target: &str,
-) -> Option<(&'a DescriptorProto, bool)> {
+) -> Option<(&'a DescriptorProto, String, bool)> {
     for file in &fds.file {
         let pkg = file.package.as_deref().unwrap_or("");
         let is_proto3 = file.syntax.as_deref() == Some("proto3");
         for msg in &file.message_type {
-            if let Some(found) = search_descriptor(pkg, msg, target) {
-                return Some((found, is_proto3));
+            if let Some((found, fqn)) = search_descriptor(pkg, msg, target) {
+                return Some((found, fqn, is_proto3));
             }
         }
     }
@@ -312,11 +311,11 @@ fn search_descriptor<'a>(
     prefix: &str,
     msg: &'a DescriptorProto,
     target: &str,
-) -> Option<&'a DescriptorProto> {
+) -> Option<(&'a DescriptorProto, String)> {
     let name = msg.name.as_deref().unwrap_or("");
     let full = if prefix.is_empty() { name.to_string() } else { format!("{prefix}.{name}") };
     if full == target || name == target {
-        return Some(msg);
+        return Some((msg, full));
     }
     for nested in &msg.nested_type {
         if let Some(found) = search_descriptor(&full, nested, target) {
@@ -324,4 +323,141 @@ fn search_descriptor<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatch, StringViewArray};
+    use arrow_buffer::ScalarBuffer;
+    use arrow_schema::DataType;
+    use deltaring_core::{DeltaBatch, FrameEnvelope};
+    use prost_types::{FieldDescriptorProto, FileDescriptorProto, MessageOptions};
+
+    use crate::formats::proto_text::{compile_proto_text_to_codec, compile_proto_text_to_descriptor, resolve_message_by_index};
+
+    fn one_row_cb(schema: &SchemaRef, col: Arc<dyn arrow_array::Array>) -> ChangelogBatch {
+        let rb = RecordBatch::try_new(Arc::clone(schema), vec![col]).unwrap();
+        let env = FrameEnvelope::new_data(1, 1, 0, 1, 10, 1, 1);
+        ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, None).unwrap())
+            .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8]))
+    }
+
+    #[test]
+    fn r6_sn_2_map_entry_requires_exact_nested_fqn_and_preserves_nested_indices() {
+        let proto = r#"
+            syntax = "proto3";
+            package acme;
+            message __dr_map_entry { int32 k = 1; }
+            message other {
+                message MEntry {
+                    option map_entry = true;
+                    string key = 1;
+                    int32 value = 2;
+                }
+            }
+            message Host {
+                message Inner { int32 v = 1; }
+                repeated __dr_map_entry fake_syn = 1;
+                repeated other.MEntry fake_ext = 2;
+                map<string, int32> real_map = 3;
+                message __dr_map_real_map_3_Entry { int32 clash = 1; }
+            }
+        "#;
+        let desc = compile_proto_text_to_descriptor(proto, "test.proto").unwrap();
+        assert_eq!(resolve_message_by_index(&desc, &[2, 0]).unwrap(), "acme.Host.Inner");
+        assert_eq!(
+            resolve_message_by_index(&desc, &[2, 1]).unwrap(),
+            "acme.Host.__dr_map_real_map_3_Entry"
+        );
+        let codec = ProtobufCodec::from_descriptor_set_bytes(&desc, "acme.Host").unwrap();
+        assert!(!codec.is_map_field("fake_syn"));
+        assert!(!codec.is_map_field("fake_ext"));
+        assert!(codec.is_map_field("real_map"));
+
+        // Direct FDS with manual .__dr_map_entry must NOT be classified as map_entry.
+        let manual = FileDescriptorSet {
+            file: vec![FileDescriptorProto {
+                name: Some("m.proto".into()),
+                syntax: Some("proto3".into()),
+                message_type: vec![DescriptorProto {
+                    name: Some("T".into()),
+                    field: vec![FieldDescriptorProto {
+                        name: Some("x".into()),
+                        number: Some(1),
+                        label: Some(Label::Repeated as i32),
+                        r#type: Some(PbType::Message as i32),
+                        type_name: Some(".__dr_map_entry".into()),
+                        ..Default::default()
+                    }],
+                    nested_type: vec![DescriptorProto {
+                        name: Some("MEntry".into()),
+                        options: Some(MessageOptions { map_entry: Some(true), ..Default::default() }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let mc = ProtobufCodec::from_descriptor_set_bytes(&manual.encode_to_vec(), "T").unwrap();
+        assert!(!mc.is_map_field("x"));
+    }
+
+    #[test]
+    fn r6_sn_3_proto_repeated_caps_non_finite_roundtrip_and_proto2_packed_option() {
+        let proto = r#"
+            syntax = "proto3";
+            message M { repeated float fs = 1; }
+        "#;
+        let (codec, schema, _) = compile_proto_text_to_codec(proto, Some("M")).unwrap();
+        // 1) Pre-DOM JSON cap rejection (> 1 MiB)
+        let huge = format!("[{}]", "0,".repeat(600_000));
+        assert!(huge.len() > repeat::MAX_PROTO_JSON_BYTES);
+        let cb_huge = one_row_cb(&schema, Arc::new(StringViewArray::from(vec![huge.as_str()])));
+        assert!(matches!(codec.encode_batch(&cb_huge, &[]), Err(ConnectorError::InvalidInput(_))));
+
+        // 2) Overflowing f64 -> f32 rejected
+        let cb_ovf = one_row_cb(&schema, Arc::new(StringViewArray::from(vec!["[1e300]"])));
+        assert!(matches!(codec.encode_batch(&cb_ovf, &[]), Err(ConnectorError::InvalidInput(_))));
+
+        // 3) Lossless NaN / Infinity / -Infinity ProtoJSON string roundtrip
+        let cb_nf = one_row_cb(
+            &schema,
+            Arc::new(StringViewArray::from(vec![r#"[1.5,"NaN","Infinity","-Infinity"]"#])),
+        );
+        let enc = codec.encode_batch(&cb_nf, &[]).expect("encode non-finite tokens");
+        let dec = codec.decode_batch(&[(enc[0].value.as_deref().unwrap(), 10)], &schema, 1, 1, 2).unwrap();
+        assert_eq!(
+            dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+            r#"[1.5,"NaN","Infinity","-Infinity"]"#
+        );
+
+        // 4) Packed output cap (> MAX_PROTO_FIELD_BYTES) with JSON < MAX_PROTO_JSON_BYTES
+        let p64 = "syntax = \"proto3\"; message P { repeated fixed64 vals = 1; }";
+        let (pc, ps, _) = compile_proto_text_to_codec(p64, Some("P")).unwrap();
+        let mut arr = String::from("[");
+        for i in 0..131_073usize {
+            if i > 0 { arr.push(','); }
+            arr.push('0');
+        }
+        arr.push(']');
+        assert!(arr.len() < repeat::MAX_PROTO_JSON_BYTES);
+        let cb_p = one_row_cb(&ps, Arc::new(StringViewArray::from(vec![arr.as_str()])));
+        assert!(matches!(pc.encode_batch(&cb_p, &[]), Err(ConnectorError::InvalidInput(_))));
+
+        // 5) Proto2 [packed = false] and [packed = true] parsed into FieldOptions
+        let p2 = r#"
+            syntax = "proto2";
+            message P2 {
+                repeated int32 a = 1 [packed = false];
+                repeated int32 b = 2 [deprecated = true, packed = true];
+            }
+        "#;
+        let fds = FileDescriptorSet::decode(compile_proto_text_to_descriptor(p2, "p2.proto").unwrap().as_slice()).unwrap();
+        let f = &fds.file[0].message_type[0].field;
+        assert_eq!(f[0].options.as_ref().and_then(|o| o.packed), Some(false));
+        assert_eq!(f[1].options.as_ref().and_then(|o| o.packed), Some(true));
+        assert_eq!(ps.field(0).data_type(), &DataType::Utf8View);
+    }
 }

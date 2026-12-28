@@ -206,11 +206,13 @@ impl TransactionalTableSink for HttpBulkSink {
             return Ok(SinkReceipt { sink_kind: "http", epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
         }
         if p.noop {
-            if let Some(ref prep) = self.prepared {
-                if prep.epoch_id != p.epoch_id || prep.txn_label != p.txn_label {
-                    return Err(ConnectorError::Transport("HTTP sink prepared chunks mismatch; replay epoch".into()));
-                }
-            }
+            let _ = self
+                .prepared
+                .as_ref()
+                .filter(|pr| pr.epoch_id == p.epoch_id && pr.txn_label == p.txn_label)
+                .ok_or_else(|| {
+                    ConnectorError::Transport("HTTP sink prepared chunks mismatch; replay epoch".into())
+                })?;
             self.active_epoch = None;
             self.prepared = None;
             self.last_committed = Some((p.txn_label, p.epoch_id));
@@ -268,4 +270,63 @@ fn validate_full_column_mask(rb: &RecordBatch, mask: Option<&[bool]>) -> Result<
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::FixedSizeBinaryArray;
+    use arrow_schema::{DataType, Field, Schema};
+
+    #[test]
+    fn r6_sn_4_rejects_unprepared_noop_token_without_mutating_last_committed() {
+        let cfg = HttpSinkConfig {
+            url: "http://127.0.0.1:9/ingest".into(),
+            health_url: None,
+            method: HttpSinkMethod::Post,
+            body_format: HttpSinkBodyFormat::JsonArray,
+            auth_mode: deltaring_connector::HttpSinkAuthMode::None,
+            user: None, password: None, token: None, api_key: None,
+            api_key_header: "X-API-Key".into(), hmac_secret: None,
+            hmac_header: "X-DeltaRing-Signature".into(),
+            idempotency_header: Some("Idempotency-Key".into()),
+            headers: std::collections::BTreeMap::new(),
+            max_batch_rows: 100, max_batch_bytes: 65_536, parallel_workers: 1,
+            retry_statuses: vec![503], max_retries: 0, drop_column_policy: Default::default(),
+            require_exact_once: false, connect_timeout_ms: 1_000, io_timeout_ms: 1_000, tls: None,
+        };
+        let tid = TableId::new("public", "events");
+        let mut sink = HttpBulkSink::from_config(&cfg, &tid, &[], 1).unwrap();
+        let forged = PreparedToken(
+            serde_json::to_vec(&serde_json::json!({
+                "txn_label": "stale_lbl", "epoch_id": 7, "chunk_count": 0, "total_rows": 0, "noop": true
+            }))
+            .unwrap(),
+        );
+        assert!(matches!(sink.commit_epoch(&forged), Err(ConnectorError::Transport(_))));
+        assert!(sink.last_committed.is_none());
+
+        sink.begin_epoch("real_lbl", 1, WriteMode::Append).unwrap();
+        let tok = sink.prepare_epoch("real_lbl", 1).unwrap();
+        assert!(!sink.commit_epoch(&tok).unwrap().skipped_duplicate);
+        assert!(sink.commit_epoch(&tok).unwrap().skipped_duplicate);
+        assert!(matches!(sink.commit_epoch(&forged), Err(ConnectorError::Transport(_))));
+        assert_eq!(sink.last_committed, Some(("real_lbl".into(), 1)));
+    }
+
+    #[test]
+    fn r6_sn_13_fixed_size_binary_encodes_as_base64() {
+        let schema = Arc::new(Schema::new(vec![Field::new("tag", DataType::FixedSizeBinary(2), true)]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+                vec![Some([0xdeu8, 0xad])].into_iter(), 2,
+            ).unwrap())],
+        ).unwrap();
+        let mut enc = HttpChunkEncoder::new(deltaring_connector::HttpSinkBodyFormat::JsonArray, "t", 10, 4096, None);
+        enc.encode_append(&rb).unwrap();
+        let chunks = enc.finish();
+        let v: serde_json::Value = serde_json::from_slice(&chunks[0].body).unwrap();
+        assert_eq!(v[0]["tag"], "3q0=");
+    }
 }

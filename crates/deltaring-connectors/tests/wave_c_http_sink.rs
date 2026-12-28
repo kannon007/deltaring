@@ -435,7 +435,7 @@ fn codec_encodes_json_array_ndjson_cdc_json_types_and_exact_chunk_bounds() {
     assert_eq!(arr0[0]["dt"], "1970-01-01");
     assert_eq!(arr0[0]["ts"], "1970-01-01T00:00:01.000000Z");
     assert_eq!(arr0[0]["note"], "hi \"quote\" \\\n\t\x01");
-    assert_eq!(arr0[0]["tag"], "0xdead");
+    assert_eq!(arr0[0]["tag"], "3q0=");
     assert_eq!(arr0[1]["price"], "-0.50");
     assert_eq!(arr0[1]["dt"], "2024-02-29");
     assert_eq!(arr0[1]["note"], "utf8_测试");

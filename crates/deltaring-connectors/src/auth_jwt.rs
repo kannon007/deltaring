@@ -29,7 +29,8 @@ pub const DEFAULT_TOKEN_REFRESH_SKEW: Duration = Duration::from_secs(60);
 /// Maximum accepted cached token TTL (`24h`), preventing `Instant` overflow panics on absurd `expires_in`.
 pub const MAX_TOKEN_TTL: Duration = Duration::from_secs(24 * 3600);
 /// Maximum error body snippet length included in HTTP transport/protocol diagnostics (`512B`).
-pub const MAX_HTTP_ERROR_SNIPPET_BYTES: usize = 512;
+pub use crate::http_sync::MAX_HTTP_ERROR_SNIPPET_BYTES;
+pub(crate) use crate::http_sync::{sanitize_http_error_snippet, scrub_error_text};
 
 /// Returns current Unix epoch seconds (`0` if system clock precedes 1970-01-01).
 pub fn unix_epoch_secs() -> u64 {
@@ -49,60 +50,6 @@ pub fn base64url_decode(encoded: &str) -> Result<Vec<u8>, ConnectorError> {
     URL_SAFE_NO_PAD
         .decode(encoded.trim())
         .map_err(|e| ConnectorError::InvalidInput(format!("invalid base64url encoding: {e}")))
-}
-
-const REDACTED_MARKER: &str = "***REDACTED***";
-
-fn normalize_inline_ws(s: &str) -> String {
-    s.chars().map(|ch| if matches!(ch, '\r' | '\n' | '\t') { ' ' } else { ch }).collect()
-}
-
-/// Extracts a single-line, `<= 512B` UTF-8 error snippet, scrubbing raw secrets BEFORE
-/// whitespace normalization and truncation (handles 2048-bit RS256 JWTs, multi-line PEMs,
-/// and straddling secrets without splitting UTF-8 chars or `***REDACTED***`).
-pub(crate) fn sanitize_http_error_snippet(body: &[u8], secrets: &[&str]) -> String {
-    if body.is_empty() { return "<empty>".to_string(); }
-    let max_sec = secrets.iter().filter(|s| !s.is_empty()).map(|s| s.len()).max().unwrap_or(0);
-    let mult = if max_sec <= 8192 { (MAX_HTTP_ERROR_SNIPPET_BYTES / REDACTED_MARKER.len()) + 2 } else { 2 };
-    let scan_cap = (MAX_HTTP_ERROR_SNIPPET_BYTES + 4).saturating_add(max_sec.saturating_mul(mult));
-    let raw_start = if secrets.iter().any(|s| s.starts_with(|c: char| c.is_ascii_whitespace())) { 0 }
-        else { body.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(body.len()) };
-    let trimmed_body = &body[raw_start..];
-    if trimmed_body.is_empty() { return String::new(); }
-    let truncated_in = trimmed_body.len() > scan_cap;
-    let slice = if truncated_in { &trimmed_body[..scan_cap] } else { trimmed_body };
-    let mut norm = normalize_inline_ws(&scrub_error_text(String::from_utf8_lossy(slice).into_owned(), secrets));
-    let norm_secs: Vec<String> = secrets.iter().filter(|s| s.contains(['\r', '\n', '\t'])).map(|s| normalize_inline_ws(s)).collect();
-    if !norm_secs.is_empty() {
-        let refs: Vec<&str> = norm_secs.iter().map(String::as_str).collect();
-        norm = scrub_error_text(norm, &refs);
-    }
-    let trimmed = norm.trim();
-    if trimmed.len() <= MAX_HTTP_ERROR_SNIPPET_BYTES {
-        return if truncated_in { format!("{trimmed}...") } else { trimmed.to_string() };
-    }
-    let mut cut = MAX_HTTP_ERROR_SNIPPET_BYTES;
-    while cut > 0 && !trimmed.is_char_boundary(cut) { cut -= 1; }
-    for (pos, m) in trimmed.match_indices(REDACTED_MARKER) {
-        if pos < cut && pos + m.len() > cut { cut = pos + m.len(); break; }
-    }
-    if cut >= trimmed.len() && !truncated_in { trimmed.to_string() } else { format!("{}...", &trimmed[..cut]) }
-}
-
-/// Scrubs secret substrings longest-first with `***REDACTED***`.
-pub(crate) fn scrub_error_text(mut text: String, secrets: &[&str]) -> String {
-    let mut ordered: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
-    if ordered.is_empty() {
-        return text;
-    }
-    ordered.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    ordered.dedup();
-    for s in ordered {
-        if text.contains(s) {
-            text = text.replace(s, "***REDACTED***");
-        }
-    }
-    text
 }
 
 /// Loads an RSA private key from either PKCS#8 (`BEGIN PRIVATE KEY`) or PKCS#1 (`BEGIN RSA PRIVATE KEY`) PEM.

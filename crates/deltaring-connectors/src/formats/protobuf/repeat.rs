@@ -11,10 +11,10 @@ use crate::formats::protobuf_wire::{
 };
 use crate::formats::scalar_parse::{format_binary_hex, parse_binary_text, write_json_escaped_str};
 
-pub(in crate::formats) const SYNTHETIC_MAP_ENTRY_TYPE: &str = ".__dr_map_entry";
 pub(super) const MAX_PROTO_ITEMS: usize = 1_000_000;
 pub(super) const MAX_PROTO_JSON_BYTES: usize = 1_048_576;
 pub(super) const MAX_PROTO_MAP_ENTRY_BYTES: usize = 1_048_576;
+pub(super) const MAX_PROTO_FIELD_BYTES: usize = 1_048_576;
 
 #[inline]
 pub(in crate::formats) fn spend_proto_items(remaining: &mut usize, count: usize) -> Result<(), ()> {
@@ -23,6 +23,7 @@ pub(in crate::formats) fn spend_proto_items(remaining: &mut usize, count: usize)
 }
 
 pub(super) fn is_map_entry_field(
+    msg_fqn: &str,
     desc: &DescriptorProto,
     f: &FieldDescriptorProto,
     repeated: bool,
@@ -31,13 +32,18 @@ pub(super) fn is_map_entry_field(
     repeated
         && pb_type == PbType::Message
         && f.type_name.as_deref().is_some_and(|tn| {
-            tn == SYNTHETIC_MAP_ENTRY_TYPE
-                || tn.rsplit('.').next().is_some_and(|short| {
-                    desc.nested_type.iter().any(|nt| {
-                        nt.name.as_deref() == Some(short)
-                            && nt.options.as_ref().and_then(|o| o.map_entry) == Some(true)
+            let norm = tn.trim_start_matches('.');
+            desc.nested_type.iter().any(|nt| {
+                nt.options.as_ref().and_then(|o| o.map_entry) == Some(true)
+                    && nt.name.as_deref().is_some_and(|name| {
+                        let expected = if msg_fqn.is_empty() {
+                            name.to_string()
+                        } else {
+                            format!("{msg_fqn}.{name}")
+                        };
+                        norm == expected
                     })
-                })
+            })
         })
 }
 
@@ -118,6 +124,9 @@ pub(in crate::formats) fn encode_map_entry_field(
         }
         Ok(())
     } else if let Some(s) = read_str_cell(arr, row) {
+        if s.len() > MAX_PROTO_JSON_BYTES {
+            return Err(invalid());
+        }
         let items: Vec<String> = serde_json::from_str(s).map_err(|_| invalid())?;
         if items.len() > MAX_PROTO_ITEMS {
             return Err(invalid());
@@ -174,20 +183,8 @@ fn format_repeated_into(
             DecodedVal::U64(v) => {
                 let _ = write!(out, "{v}");
             }
-            DecodedVal::F32(v) => {
-                if v.is_finite() {
-                    let _ = write!(out, "{v}");
-                } else {
-                    out.push_str("null");
-                }
-            }
-            DecodedVal::F64(v) => {
-                if v.is_finite() {
-                    let _ = write!(out, "{v}");
-                } else {
-                    out.push_str("null");
-                }
-            }
+            DecodedVal::F32(v) => write_float_json(out, f64::from(*v)),
+            DecodedVal::F64(v) => write_float_json(out, *v),
             DecodedVal::Str(s) => {
                 if s.len().saturating_add(2) > MAX_PROTO_JSON_BYTES.saturating_sub(out.len()) {
                     return Err(());
@@ -247,6 +244,9 @@ pub(in crate::formats) fn encode_repeated_field(
         ))
     };
     let s = read_str_cell(arr, row).ok_or_else(|| mismatch(def))?;
+    if s.len() > MAX_PROTO_JSON_BYTES {
+        return Err(invalid("JSON exceeds MAX_PROTO_JSON_BYTES"));
+    }
     let parsed: Value = serde_json::from_str(s).map_err(|e| invalid(&format!("bad JSON: {e}")))?;
     let items = parsed.as_array().ok_or_else(|| invalid("expected JSON array"))?;
     if items.len() > MAX_PROTO_ITEMS {
@@ -255,10 +255,20 @@ pub(in crate::formats) fn encode_repeated_field(
     if items.is_empty() {
         return Ok(());
     }
+    let mut field_bytes = 0usize;
+    let mut charge = |n: usize| -> Result<(), ConnectorError> {
+        field_bytes = field_bytes
+            .checked_add(n)
+            .filter(|&b| b <= MAX_PROTO_FIELD_BYTES)
+            .ok_or_else(|| invalid("encoded field exceeds MAX_PROTO_FIELD_BYTES"))?;
+        Ok(())
+    };
     if packable_scalar_wire_type(def.pb_type).is_some() {
         let mut packed = Vec::new();
         for v in items {
+            let before = packed.len();
             encode_packed_scalar(&mut packed, v, def.pb_type, &invalid)?;
+            charge(packed.len().saturating_sub(before))?;
         }
         write_varint(out, tag_base | 2);
         write_varint(out, packed.len() as u64);
@@ -269,6 +279,7 @@ pub(in crate::formats) fn encode_repeated_field(
         PbType::String => {
             for v in items {
                 let st = v.as_str().ok_or_else(|| invalid("expected string element"))?;
+                charge(varint_len(st.len()).saturating_add(st.len()))?;
                 write_varint(out, tag_base | 2);
                 write_varint(out, st.len() as u64);
                 out.extend_from_slice(st.as_bytes());
@@ -280,6 +291,7 @@ pub(in crate::formats) fn encode_repeated_field(
                 let st = v.as_str().ok_or_else(|| invalid("expected hex/base64 string element"))?;
                 let bytes = parse_binary_text(st)
                     .ok_or_else(|| invalid("invalid hex/base64 bytes element"))?;
+                charge(varint_len(bytes.len()).saturating_add(bytes.len()))?;
                 write_varint(out, tag_base | 2);
                 write_varint(out, bytes.len() as u64);
                 out.extend_from_slice(&bytes);
@@ -319,14 +331,57 @@ fn encode_packed_scalar(
         PbType::Uint64 => write_varint(packed, as_u64()?),
         PbType::Fixed64 => packed.extend_from_slice(&as_u64()?.to_le_bytes()),
         PbType::Float => {
-            let f = if v.is_null() { f32::NAN } else { v.as_f64().ok_or_else(|| invalid("expected float or null"))? as f32 };
+            let f = if v.is_null() {
+                f32::NAN
+            } else if let Some(tok) = v.as_str() {
+                parse_non_finite_f64(tok)
+                    .map(|x| x as f32)
+                    .ok_or_else(|| invalid("expected float or NaN/Infinity/-Infinity"))?
+            } else {
+                let d = v.as_f64().ok_or_else(|| invalid("expected float or null"))?;
+                let f = d as f32;
+                if !f.is_finite() {
+                    return Err(invalid("float overflow (non-finite f64 -> f32)"));
+                }
+                f
+            };
             packed.extend_from_slice(&f.to_le_bytes());
         }
         PbType::Double => {
-            let f = if v.is_null() { f64::NAN } else { v.as_f64().ok_or_else(|| invalid("expected double or null"))? };
+            let f = if v.is_null() {
+                f64::NAN
+            } else if let Some(tok) = v.as_str() {
+                parse_non_finite_f64(tok)
+                    .ok_or_else(|| invalid("expected double or NaN/Infinity/-Infinity"))?
+            } else {
+                v.as_f64().ok_or_else(|| invalid("expected double or null"))?
+            };
             packed.extend_from_slice(&f.to_le_bytes());
         }
         _ => return Err(invalid("unsupported packed scalar type")),
     }
     Ok(())
+}
+
+fn write_float_json(out: &mut String, v: f64) {
+    use std::fmt::Write as _;
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else if v.is_nan() {
+        out.push_str("\"NaN\"");
+    } else if v.is_sign_positive() {
+        out.push_str("\"Infinity\"");
+    } else {
+        out.push_str("\"-Infinity\"");
+    }
+}
+
+#[inline]
+fn parse_non_finite_f64(tok: &str) -> Option<f64> {
+    match tok {
+        "NaN" => Some(f64::NAN),
+        "Infinity" => Some(f64::INFINITY),
+        "-Infinity" => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
 }

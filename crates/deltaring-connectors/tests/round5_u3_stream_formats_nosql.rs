@@ -229,16 +229,24 @@ fn r5_sn_1_protobuf_repeated_roundtrip_and_map_entry_collision() {
     assert_eq!(s_col(7).value(0), "[2.25,null]");
     assert_eq!(s_col(8).value(0), r#"["0x0805"]"#);
 
-    // Non-finite float/double wire bytes decode as null and re-encode as NaN (not rejected)
+    // Non-finite float/double wire bytes roundtrip losslessly via ProtoJSON string tokens.
     let mut nf_wire = Vec::new();
     push_varint(&mut nf_wire, (7 << 3) | 2);
-    push_varint(&mut nf_wire, 4);
+    push_varint(&mut nf_wire, 12);
     nf_wire.extend_from_slice(&f32::INFINITY.to_le_bytes());
+    nf_wire.extend_from_slice(&f32::NEG_INFINITY.to_le_bytes());
+    nf_wire.extend_from_slice(&f32::NAN.to_le_bytes());
     let nf_dec = codec.decode_batch(&[(nf_wire.as_slice(), 1)], &schema, 1, 1, 2).unwrap();
-    assert_eq!(nf_dec.batch.payload.column(6).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "[null]");
-    let nf_re = codec.encode_batch(&nf_dec, &[]).expect("null float re-encodes as NaN");
+    assert_eq!(
+        nf_dec.batch.payload.column(6).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+        r#"["Infinity","-Infinity","NaN"]"#
+    );
+    let nf_re = codec.encode_batch(&nf_dec, &[]).expect("non-finite float tokens roundtrip");
     let nf_dec2 = codec.decode_batch(&[(nf_re[0].value.as_deref().unwrap(), 1)], &schema, 1, 1, 3).unwrap();
-    assert_eq!(nf_dec2.batch.payload.column(6).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "[null]");
+    assert_eq!(
+        nf_dec2.batch.payload.column(6).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+        r#"["Infinity","-Infinity","NaN"]"#
+    );
 
     // Strict rejection: non-JSON-array string & null in non-float repeated fields
     let bad_str_proto = "syntax = \"proto3\"; message S { repeated string tags = 1; repeated int32 n = 2; repeated bool b = 3; repeated bytes y = 4; }";

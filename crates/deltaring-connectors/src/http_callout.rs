@@ -17,6 +17,7 @@ use crate::http_sync::{parse_http_url, read_ureq_response, HttpResponse};
 pub const DEFAULT_CALLOUT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CALLOUT_BATCH_SIZE: usize = 64;
 pub const MAX_CALLOUT_BATCH_SIZE: usize = 1024;
+pub const MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES: usize = 64;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CalloutValueKind { Float64, Int64, Utf8View, BinaryView }
@@ -76,6 +77,7 @@ impl SyncHttpCalloutClient {
             || !(1024..=DEFAULT_CALLOUT_MAX_RESPONSE_BYTES).contains(&cfg.max_response_bytes)
             || !(1..=MAX_CALLOUT_BATCH_SIZE).contains(&cfg.batch_size)
             || cfg.max_in_flight_batches == 0
+            || cfg.max_in_flight_batches > MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES
         {
             return Err(LakehouseError::InvalidInput("invalid HttpCalloutConfig bounds".into()));
         }
@@ -181,5 +183,20 @@ fn decode_callout_item(v: &Value, expected: CalloutValueKind) -> Option<CalloutV
             }
             base64_decode(&no_ws).ok().map(CalloutValue::Binary)
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_pe_8_callout_enforces_max_in_flight_batches_upper_bound() {
+        let mut cfg = HttpCalloutConfig::new("http://127.0.0.1:8080/score");
+        cfg.max_in_flight_batches = MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES;
+        assert!(SyncHttpCalloutClient::new(cfg.clone()).is_ok());
+
+        cfg.max_in_flight_batches = MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES + 1;
+        assert!(matches!(SyncHttpCalloutClient::new(cfg), Err(LakehouseError::InvalidInput(_))));
     }
 }

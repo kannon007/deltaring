@@ -32,8 +32,10 @@ impl MysqlBinlogDecoder {
                 }
             }
             PendingGtid::MariaDb { domain_id, server_id, seq_no, .. } => {
-                self.executed_mariadb_gtids.update(domain_id, server_id, seq_no);
-                self.pending_cursor.gtid = Some(self.executed_mariadb_gtids.to_text());
+                if self.mariadb_gtid_baseline_known {
+                    self.executed_mariadb_gtids.update(domain_id, server_id, seq_no);
+                    self.pending_cursor.gtid = Some(self.executed_mariadb_gtids.to_text());
+                }
             }
         }
     }

@@ -12,8 +12,11 @@ use arrow_select::take::take_record_batch;
 use deltaring_connector::{extract_logical_type, LogicalType};
 
 pub(crate) use super::sink_cell::{
-    append_mysql_cell, append_mysql_decimal_var_cell, build_formatters, validate_mysql_txn_label,
+    append_mysql_cell_mode, append_mysql_decimal_var_cell_mode, build_formatters,
+    validate_mysql_txn_label,
 };
+#[cfg(test)]
+pub(crate) use super::sink_cell::append_mysql_cell;
 pub use super::sink_ddl::{
     field_to_mysql_sql, field_to_mysql_sql_with_caps, render_mysql_alter_table_sql,
     render_mysql_alter_table_sql_with_caps, render_mysql_create_table_sql,
@@ -95,7 +98,7 @@ pub(crate) fn dedup_mysql_batch(
 pub(crate) fn render_mysql_insert_or_upsert_chunks(
     db: &str, table: &str, raw_batch: &RecordBatch, pk_columns: &[String],
     is_upsert: bool, changed_cols_mask: Option<&[bool]>, chunk_rows: usize, max_chunk_bytes: usize,
-    use_row_alias: bool, target_schema: Option<&Schema>,
+    use_row_alias: bool, target_schema: Option<&Schema>, no_backslash_escapes: bool,
 ) -> Result<(Vec<String>, u64), MysqlError> {
     if raw_batch.num_rows() == 0 { return Ok((Vec::new(), 0)); }
     if changed_cols_mask.is_some_and(|m| m.len() != raw_batch.num_columns()) {
@@ -158,9 +161,9 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
                 for (c_idx, fmt) in fmts.iter().enumerate() {
                     if c_idx > 0 { src_sub.push_str(", "); }
                     if dec_var[c_idx] {
-                        append_mysql_decimal_var_cell(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                        append_mysql_decimal_var_cell_mode(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch, no_backslash_escapes)?;
                     } else {
-                        append_mysql_cell(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                        append_mysql_cell_mode(&mut src_sub, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch, no_backslash_escapes)?;
                     }
                     src_sub.push_str(" AS ");
                     src_sub.push_str(&qcols[c_idx]);
@@ -206,9 +209,9 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
                 for (c_idx, fmt) in fmts.iter().enumerate() {
                     if c_idx > 0 { sql.push_str(", "); }
                     if dec_var[c_idx] {
-                        append_mysql_decimal_var_cell(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                        append_mysql_decimal_var_cell_mode(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch, no_backslash_escapes)?;
                     } else {
-                        append_mysql_cell(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch)?;
+                        append_mysql_cell_mode(&mut sql, batch.column(c_idx).as_ref(), fmt.as_ref(), r, &mut scratch, no_backslash_escapes)?;
                     }
                 }
                 sql.push(')');
@@ -223,9 +226,10 @@ pub(crate) fn render_mysql_insert_or_upsert_chunks(
     Ok((stmts, phys_rows))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_mysql_delete_by_key_chunks(
     db: &str, table: &str, raw_keys: &RecordBatch, pk_columns: &[String], chunk_rows: usize,
-    max_chunk_bytes: usize, target_schema: Option<&Schema>,
+    max_chunk_bytes: usize, target_schema: Option<&Schema>, no_backslash_escapes: bool,
 ) -> Result<(Vec<String>, u64), MysqlError> {
     if raw_keys.num_rows() == 0 { return Ok((Vec::new(), 0)); }
     if pk_columns.is_empty() { return Err(MysqlError::Protocol("MySQL DeleteByKey requires pk_columns".into())); }
@@ -257,9 +261,9 @@ pub(crate) fn render_mysql_delete_by_key_chunks(
             for (pos, &c_idx) in pk_idx.iter().enumerate() {
                 if pos > 0 { sql.push_str(", "); }
                 if dec_var[c_idx] {
-                    append_mysql_decimal_var_cell(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch)?;
+                    append_mysql_decimal_var_cell_mode(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch, no_backslash_escapes)?;
                 } else {
-                    append_mysql_cell(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch)?;
+                    append_mysql_cell_mode(&mut sql, keys.column(c_idx).as_ref(), fmts[c_idx].as_ref(), r, &mut scratch, no_backslash_escapes)?;
                 }
             }
             if pk_idx.len() > 1 { sql.push(')'); }
@@ -359,7 +363,7 @@ mod tests {
         .unwrap();
         // chunk_rows=2048 would keep all 5 rows in 1 statement, but 320-byte budget forces split!
         let (stmts, rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &[], false, None, 2048, 320, true, None,
+            "db", "t", &batch, &[], false, None, 2048, 320, true, None, false,
         )
         .unwrap();
         assert_eq!(rows, 5);
@@ -378,7 +382,7 @@ mod tests {
         )
         .unwrap();
         let (wide_stmts, wide_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &wide_batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, true, None,
+            "db", "t", &wide_batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, true, None, false,
         )
         .unwrap();
         assert_eq!(wide_rows, 4);
@@ -389,7 +393,7 @@ mod tests {
         }
         // Portable VALUES(col) when use_row_alias = false (MariaDB / TiDB / OceanBase / MySQL < 8.0.19)
         let (port_stmts, _) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, None,
+            "db", "t", &batch, &["id".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, None, false,
         )
         .unwrap();
         assert!(!port_stmts[0].contains("AS _qn"), "non-8.0.19+ must not emit AS _qn: {}", port_stmts[0]);
@@ -421,7 +425,7 @@ mod tests {
         )
         .unwrap();
         let (app_stmts, app_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["k".into()], false, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, Some(&ci_schema),
+            "db", "t", &batch, &["k".into()], false, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, Some(&ci_schema), false,
         )
         .unwrap();
         assert_eq!(app_rows, 3);
@@ -429,7 +433,7 @@ mod tests {
 
         // Case-insensitive collation collapses 'A' and 'a' (last wins)
         let (ups_ci, ups_ci_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, true, Some(&ci_schema),
+            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, true, Some(&ci_schema), false,
         )
         .unwrap();
         assert_eq!(ups_ci_rows, 2);
@@ -437,14 +441,14 @@ mod tests {
 
         // Binary / case-sensitive collation preserves 'A' and 'a' as distinct keys!
         let (ups_bin, ups_bin_rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, Some(&bin_schema),
+            "db", "t", &batch, &["k".into()], true, None, 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, false, Some(&bin_schema), false,
         )
         .unwrap();
         assert_eq!(ups_bin_rows, 3);
         assert!(ups_bin[0].contains("('A', 1), ('a', 2), ('B', 3)"));
 
         let (del_stmts, del_rows) = render_mysql_delete_by_key_chunks(
-            "db", "t", &batch, &["k".into()], 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, Some(&ci_schema),
+            "db", "t", &batch, &["k".into()], 2048, DEFAULT_MYSQL_MAX_CHUNK_BYTES, Some(&ci_schema), false,
         )
         .unwrap();
         assert_eq!(del_rows, 2);
@@ -469,7 +473,7 @@ mod tests {
         )
         .unwrap();
         let (stmts, rows) = render_mysql_insert_or_upsert_chunks(
-            "db", "t", &batch, &["id".into()], true, Some(&[true, true, false]), 2048, 380, false, None,
+            "db", "t", &batch, &["id".into()], true, Some(&[true, true, false]), 2048, 380, false, None, false,
         )
         .unwrap();
         assert_eq!(rows, 4);
@@ -477,7 +481,7 @@ mod tests {
         assert!(stmts.iter().all(|q| !q.contains("ignored") && q.len() <= 380));
 
         let (del_stmts, del_rows) = render_mysql_delete_by_key_chunks(
-            "db", "t", &batch, &["id".into(), "a".into()], 2048, 280, None,
+            "db", "t", &batch, &["id".into(), "a".into()], 2048, 280, None, false,
         )
         .unwrap();
         assert_eq!(del_rows, 4);

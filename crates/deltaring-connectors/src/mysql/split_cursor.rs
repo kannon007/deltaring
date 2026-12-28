@@ -5,7 +5,7 @@ use deltaring_connector::{extract_logical_type, LogicalType, TableSpec};
 use serde::{Deserialize, Serialize};
 
 use super::sink_cell::is_valid_mysql_decimal_literal;
-use super::source::escape_mysql_str;
+use super::source::escape_mysql_str_mode;
 use super::wire::MysqlError;
 
 /// Explicitly tagged PK bound token preventing `"hex:"`-prefixed VARCHAR collisions (`B-06`).
@@ -68,7 +68,11 @@ fn format_decimal_token(raw: &str) -> Result<String, MysqlError> {
     Ok(trimmed.to_string())
 }
 
-fn format_pk_bound_literal(field: &Field, tok: &MysqlPkToken) -> Result<String, MysqlError> {
+fn format_pk_bound_literal(
+    field: &Field,
+    tok: &MysqlPkToken,
+    no_backslash_escapes: bool,
+) -> Result<String, MysqlError> {
     match (field.data_type(), tok) {
         (_, MysqlPkToken::RawBytesHex(h)) => format_hex_token(h),
         (DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64, MysqlPkToken::Text(s)) => {
@@ -90,7 +94,7 @@ fn format_pk_bound_literal(field: &Field, tok: &MysqlPkToken) -> Result<String, 
         {
             format_decimal_token(s)
         }
-        (_, MysqlPkToken::Text(s)) => escape_mysql_str(s),
+        (_, MysqlPkToken::Text(s)) => escape_mysql_str_mode(s, no_backslash_escapes),
     }
 }
 
@@ -100,6 +104,7 @@ pub(crate) fn build_mysql_lex_predicate(
     vals: &[MysqlPkToken],
     op: &str,
     inclusive: bool,
+    no_backslash_escapes: bool,
 ) -> Result<String, MysqlError> {
     if qpks.is_empty() || qpks.len() != spec.pk_columns.len() || vals.len() != qpks.len() {
         return Err(MysqlError::Protocol(format!(
@@ -110,7 +115,7 @@ pub(crate) fn build_mysql_lex_predicate(
     let mut lits = Vec::with_capacity(qpks.len());
     for (pk_name, tok) in spec.pk_columns.iter().zip(vals.iter()) {
         let (_, f) = spec.schema.column_with_name(pk_name).ok_or_else(|| MysqlError::Protocol(format!("missing PK '{pk_name}'")))?;
-        lits.push(format_pk_bound_literal(f, tok)?);
+        lits.push(format_pk_bound_literal(f, tok, no_backslash_escapes)?);
     }
     let mut disj = Vec::with_capacity(qpks.len() + usize::from(inclusive));
     for i in 0..qpks.len() {
@@ -143,7 +148,7 @@ mod tests {
         ]));
         let spec = TableSpec::new(TableId::new("db", "t"), schema, vec!["a".into(), "b".into()]);
         let qpks = vec!["`a`".to_string(), "`b`".to_string()];
-        assert!(build_mysql_lex_predicate(&spec, &qpks, &[MysqlPkToken::Text("1".into())], ">", false).is_err());
-        assert!(build_mysql_lex_predicate(&spec, &[], &[], ">", false).is_err());
+        assert!(build_mysql_lex_predicate(&spec, &qpks, &[MysqlPkToken::Text("1".into())], ">", false, false).is_err());
+        assert!(build_mysql_lex_predicate(&spec, &[], &[], ">", false, false).is_err());
     }
 }

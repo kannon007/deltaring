@@ -357,7 +357,8 @@ impl MultiplexedCdcStream for MysqlBinlogStream {
                         }
                         self.dump_active = false;
                         self.decoder.on_transport_disconnect();
-                        return Ok(self.decoder.pop_queued_event());
+                        return self.decoder.pop_queued_event().map(Some)
+                            .ok_or_else(|| ConnectorError::Transport(msg.clone()));
                     }
                     return Ok(None);
                 }

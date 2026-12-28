@@ -67,6 +67,7 @@ pub struct MysqlBinlogDecoder {
     pub(super) executed_mysql_gtids: MysqlGtidSet,
     pub(super) mysql_gtid_baseline_known: bool,
     pub(super) executed_mariadb_gtids: MariaDbGtidSet,
+    pub(super) mariadb_gtid_baseline_known: bool,
     pub(super) pending_gtid: Option<PendingGtid>,
     checksum_bytes: usize,
     pub(super) table_maps: BTreeMap<u64, MysqlTableMapEntry>,
@@ -100,6 +101,7 @@ impl MysqlBinlogDecoder {
             cursor: initial,
             mysql_gtid_baseline_known: !executed_mysql_gtids.is_empty(),
             executed_mysql_gtids,
+            mariadb_gtid_baseline_known: !executed_mariadb_gtids.is_empty(),
             executed_mariadb_gtids,
             pending_gtid: None,
             checksum_bytes: 0,
@@ -134,6 +136,7 @@ impl MysqlBinlogDecoder {
 
     pub fn executed_mysql_gtids(&self) -> &MysqlGtidSet { &self.executed_mysql_gtids }
     pub(crate) fn set_mysql_gtid_baseline_known(&mut self, known: bool) { self.mysql_gtid_baseline_known = known; }
+    pub(crate) fn set_mariadb_gtid_baseline_known(&mut self, known: bool) { self.mariadb_gtid_baseline_known = known; }
     pub fn executed_mariadb_gtids(&self) -> &MariaDbGtidSet { &self.executed_mariadb_gtids }
     pub fn has_active_payload(&self) -> bool { self.active_payload.is_some() }
 
@@ -172,6 +175,7 @@ impl MysqlBinlogDecoder {
             }
         }
         self.mysql_gtid_baseline_known = !self.executed_mysql_gtids.is_empty();
+        self.mariadb_gtid_baseline_known = !self.executed_mariadb_gtids.is_empty();
         self.pending_gtid = None;
         self.cursor = cur.clone();
         self.last_txn_boundary_cursor = cur.clone();
@@ -364,6 +368,7 @@ impl MysqlBinlogDecoder {
                 // MariaDB GTID_LIST_EVENT: baseline committed domain->(server, seq) map.
                 let list = decode_mariadb_gtid_list_event(body)?;
                 self.executed_mariadb_gtids.merge(&list);
+                self.mariadb_gtid_baseline_known = true;
                 self.seal_committed_cursor();
                 Ok(DecodedBinlogOutcome::None)
             }

@@ -18,7 +18,7 @@ use super::source_stream::{
 };
 pub use super::source_stream::discover_single_mysql_table;
 pub(crate) use super::source_stream::{
-    discover_single_mysql_table_with_collations, escape_mysql_str, quote_mysql_ident,
+    discover_single_mysql_table_with_collations, escape_mysql_str_mode, quote_mysql_ident,
 };
 use super::types::{mysql_col_to_arrow_field, visit_mysql_row_slices, DiscoveredMysqlColumn, MysqlColumnarTextBuilder, MysqlRowCallback};
 use super::wire::{MysqlError, MysqlQueryResult, MysqlWireClient};
@@ -63,6 +63,7 @@ pub trait MysqlSqlExecutor {
         Ok(self.inspect_mysql_table(db, table)?.map(|t| (t, HashMap::new())))
     }
     fn supports_insert_row_alias(&self) -> bool { false }
+    fn no_backslash_escapes(&self) -> bool { false }
     fn server_capabilities(&self) -> MysqlServerCapabilities { MysqlServerCapabilities::default() }
     fn is_ledger_ensured(&self, _db: &str) -> bool { false }
     fn record_ledger_ensured(&mut self, _db: &str) {}
@@ -78,6 +79,7 @@ impl MysqlSqlExecutor for MysqlWireClient {
     fn execute_mysql(&mut self, sql: &str) -> Result<u64, MysqlError> { self.execute(sql) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, table: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { discover_single_mysql_table_with_collations(self, db, table) }
     fn supports_insert_row_alias(&self) -> bool { self.server_capabilities().supports_insert_row_alias }
+    fn no_backslash_escapes(&self) -> bool { MysqlWireClient::no_backslash_escapes(self) }
     fn server_capabilities(&self) -> MysqlServerCapabilities { MysqlWireClient::server_capabilities(self) }
     fn is_ledger_ensured(&self, db: &str) -> bool { MysqlWireClient::is_ledger_ensured(self, db) }
     fn record_ledger_ensured(&mut self, db: &str) { MysqlWireClient::record_ledger_ensured(self, db); }
@@ -92,6 +94,7 @@ impl<T: MysqlSqlExecutor + ?Sized> MysqlSqlExecutor for &mut T {
     fn inspect_mysql_table(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTable>, MysqlError> { (**self).inspect_mysql_table(db, tbl) }
     fn inspect_mysql_table_with_collations(&mut self, db: &str, tbl: &str) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> { (**self).inspect_mysql_table_with_collations(db, tbl) }
     fn supports_insert_row_alias(&self) -> bool { (**self).supports_insert_row_alias() }
+    fn no_backslash_escapes(&self) -> bool { (**self).no_backslash_escapes() }
     fn server_capabilities(&self) -> MysqlServerCapabilities { (**self).server_capabilities() }
     fn is_ledger_ensured(&self, db: &str) -> bool { (**self).is_ledger_ensured(db) }
     fn record_ledger_ensured(&mut self, db: &str) { (**self).record_ledger_ensured(db); }
@@ -285,8 +288,9 @@ impl<E: MysqlSqlExecutor> MysqlCatalogSplitAdapter<E> {
         }
 
         let qpks: Vec<String> = spec.pk_columns.iter().map(|k| quote_mysql_ident(k)).collect::<Result<_, _>>().map_err(my_err)?;
+        let nbe = self.exec.no_backslash_escapes();
         let where_sql = match prev.last_pk.as_ref() {
-            Some(lo) => format!(" WHERE {}", build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?),
+            Some(lo) => format!(" WHERE {}", build_mysql_lex_predicate(spec, &qpks, lo, ">", false, nbe).map_err(my_err)?),
             None => String::new(),
         };
         let pk_list = qpks.join(", ");
@@ -342,7 +346,8 @@ impl<E: MysqlSqlExecutor> SplitReader for MysqlCatalogSplitAdapter<E> {
         self.ensure_snapshot_tx()?;
         let b: MysqlSplitBound = serde_json::from_slice(&split.payload)
             .map_err(|e| self.rollback_snapshot_tx_on_err(ConnectorError::Protocol(e.to_string())))?;
-        let sql = build_mysql_read_split_sql(spec, &b).map_err(|e| self.rollback_snapshot_tx_on_err(e))?;
+        let sql = build_mysql_read_split_sql(spec, &b, self.exec.no_backslash_escapes())
+            .map_err(|e| self.rollback_snapshot_tx_on_err(e))?;
         let mut builder = MysqlColumnarTextBuilder::new_with_string_view(
             Arc::clone(&spec.schema), self.batch_rows, self.use_string_view,
             self.pipeline_id, self.table_id, split.split_id.max(1),

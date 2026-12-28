@@ -16,7 +16,7 @@ use super::sink_sql::{
     render_mysql_delete_by_key_chunks, render_mysql_insert_or_upsert_chunks,
     validate_mysql_txn_label, DEFAULT_MYSQL_MAX_CHUNK_BYTES, MYSQL_COLLATION_META_KEY,
 };
-use super::source::{escape_mysql_str, quote_mysql_ident, MysqlSqlExecutor};
+use super::source::{escape_mysql_str_mode, quote_mysql_ident, MysqlSqlExecutor};
 use super::wire::MysqlError;
 
 const MYSQL_LEDGER_TABLE: &str = "_deltaring_sink_commits";
@@ -129,7 +129,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     fn ensure_ledger_table(&mut self) -> Result<(), ConnectorError> {
         if !self.ledger_ensured {
             if !self.exec.is_ledger_ensured(&self.table_id.namespace) {
-                let edb = escape_mysql_str(&self.table_id.namespace).map_err(my_err)?;
+                let edb = escape_mysql_str_mode(&self.table_id.namespace, self.exec.no_backslash_escapes()).map_err(my_err)?;
                 let probe = format!(
                     "SELECT 1 FROM information_schema.TABLES \
                      WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = '{MYSQL_LEDGER_TABLE}' LIMIT 1"
@@ -152,7 +152,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
 
     fn is_label_committed(&mut self, clean_label: &str) -> Result<bool, ConnectorError> {
         let qdb = quote_mysql_ident(&self.table_id.namespace).map_err(my_err)?;
-        let ekey = escape_mysql_str(&self.ledger_key(clean_label)).map_err(my_err)?;
+        let ekey = escape_mysql_str_mode(&self.ledger_key(clean_label), self.exec.no_backslash_escapes()).map_err(my_err)?;
         let qr = self
             .exec
             .query_mysql(&format!("SELECT 1 FROM {qdb}.`{MYSQL_LEDGER_TABLE}` WHERE `txn_label` = {ekey} OR `txn_label` = '{clean_label}' LIMIT 1"))
@@ -228,17 +228,16 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     }
 
     fn write_op_inner(&mut self, op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> {
-        let use_alias = self.exec.supports_insert_row_alias();
-        let tschema = self.target_schema.as_deref();
+        let (use_alias, nbe, tschema) = (self.exec.supports_insert_row_alias(), self.exec.no_backslash_escapes(), self.target_schema.as_deref());
         let (stmts, count) = match op {
             SinkWriteOp::Append(b) => render_mysql_insert_or_upsert_chunks(
-                &self.table_id.namespace, &self.table_id.name, b, &self.pk_columns, false, None, self.chunk_rows, self.max_chunk_bytes, use_alias, tschema,
+                &self.table_id.namespace, &self.table_id.name, b, &self.pk_columns, false, None, self.chunk_rows, self.max_chunk_bytes, use_alias, tschema, nbe,
             ).map_err(my_err)?,
             SinkWriteOp::Upsert { batch, changed_cols_mask } => render_mysql_insert_or_upsert_chunks(
-                &self.table_id.namespace, &self.table_id.name, batch, &self.pk_columns, true, changed_cols_mask, self.chunk_rows, self.max_chunk_bytes, use_alias, tschema,
+                &self.table_id.namespace, &self.table_id.name, batch, &self.pk_columns, true, changed_cols_mask, self.chunk_rows, self.max_chunk_bytes, use_alias, tschema, nbe,
             ).map_err(my_err)?,
             SinkWriteOp::DeleteByKey(keys) => render_mysql_delete_by_key_chunks(
-                &self.table_id.namespace, &self.table_id.name, keys, &self.pk_columns, self.chunk_rows, self.max_chunk_bytes, tschema,
+                &self.table_id.namespace, &self.table_id.name, keys, &self.pk_columns, self.chunk_rows, self.max_chunk_bytes, tschema, nbe,
             ).map_err(my_err)?,
             _ => return Err(ConnectorError::InvalidInput("unsupported SinkWriteOp for MySQL".into())),
         };
@@ -303,7 +302,7 @@ impl<E: MysqlSqlExecutor> TransactionalTableSink for MysqlTransactionalSink<E> {
             self.tx_state = ActiveMysqlTx::Local;
         }
         let qdb = quote_mysql_ident(&self.table_id.namespace).map_err(my_err)?;
-        let ekey = escape_mysql_str(&self.ledger_key(&clean)).map_err(my_err)?;
+        let ekey = escape_mysql_str_mode(&self.ledger_key(&clean), self.exec.no_backslash_escapes()).map_err(my_err)?;
         self.exec_in_tx(&format!("INSERT INTO {qdb}.`{MYSQL_LEDGER_TABLE}` (`txn_label`, `epoch_id`) VALUES ({ekey}, {epoch_id})"))?;
         if mode == WriteMode::OverwriteTable {
             let qtbl = quote_mysql_ident(&self.table_id.name).map_err(my_err)?;

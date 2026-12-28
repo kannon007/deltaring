@@ -7,7 +7,7 @@
 use arrow_schema::DataType;
 use deltaring_connector::ConnectorError;
 
-use super::source::{escape_mysql_str, quote_mysql_ident, MysqlSqlExecutor};
+use super::source::{escape_mysql_str_mode, quote_mysql_ident, MysqlSqlExecutor};
 
 /// Returns `true` if a MySQL column type string (e.g. `bigint`, `BIGINT(20) UNSIGNED`,
 /// `int`, `tinyint`, `smallint`, `mediumint`, `integer`) represents an integer primary key.
@@ -158,8 +158,9 @@ fn estimate_table_rows<E: MysqlSqlExecutor + ?Sized>(
     db: &str,
     tbl: &str,
 ) -> Option<u128> {
-    let edb = escape_mysql_str(db).ok()?;
-    let etbl = escape_mysql_str(tbl).ok()?;
+    let nbe = exec.no_backslash_escapes();
+    let edb = escape_mysql_str_mode(db, nbe).ok()?;
+    let etbl = escape_mysql_str_mode(tbl, nbe).ok()?;
     let sql = format!(
         "SELECT TABLE_ROWS FROM information_schema.TABLES \
          WHERE TABLE_SCHEMA = {edb} AND TABLE_NAME = {etbl} LIMIT 1"

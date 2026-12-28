@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use deltaring_connector::{ConnectorError, TableSpec};
 use deltaring_core::DeltaBatch;
 
+use super::sink_cell::append_escaped_mysql_str_mode;
 use super::source::{
     my_err, DiscoveredMysqlTable, DiscoveredMysqlTableWithCollations, MysqlSqlExecutor,
 };
@@ -25,21 +26,9 @@ pub(crate) fn quote_mysql_ident(ident: &str) -> Result<String, MysqlError> {
     Ok(format!("`{}`", ident.replace('`', "``")))
 }
 
-pub(crate) fn escape_mysql_str(s: &str) -> Result<String, MysqlError> {
+pub(crate) fn escape_mysql_str_mode(s: &str, no_backslash_escapes: bool) -> Result<String, MysqlError> {
     let mut out = String::with_capacity(s.len() + 4);
-    out.push('\'');
-    for ch in s.chars() {
-        match ch {
-            '\0' => out.push_str("\\0"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\x1a' => out.push_str("\\Z"),
-            '\\' => out.push_str("\\\\"),
-            '\'' => out.push_str("''"),
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
+    append_escaped_mysql_str_mode(&mut out, s, false, no_backslash_escapes);
     Ok(out)
 }
 
@@ -56,7 +45,8 @@ pub fn discover_single_mysql_table<E: MysqlSqlExecutor + ?Sized>(
 pub(crate) fn discover_single_mysql_table_with_collations<E: MysqlSqlExecutor + ?Sized>(
     exec: &mut E, db: &str, table: &str,
 ) -> Result<Option<DiscoveredMysqlTableWithCollations>, MysqlError> {
-    let (edb, etbl) = (escape_mysql_str(db)?, escape_mysql_str(table)?);
+    let nbe = exec.no_backslash_escapes();
+    let (edb, etbl) = (escape_mysql_str_mode(db, nbe)?, escape_mysql_str_mode(table, nbe)?);
     let col_res = exec.query_mysql(&format!(
         "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, \
                 CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, CHARACTER_SET_NAME, COLLATION_NAME \
@@ -170,6 +160,7 @@ impl Iterator for MysqlSplitStreamIter<'_> {
 pub(super) fn build_mysql_read_split_sql(
     spec: &TableSpec,
     b: &MysqlSplitBound,
+    no_backslash_escapes: bool,
 ) -> Result<String, ConnectorError> {
     let qdb = quote_mysql_ident(&spec.id.namespace).map_err(my_err)?;
     let qtbl = quote_mysql_ident(&spec.id.name).map_err(my_err)?;
@@ -195,10 +186,10 @@ pub(super) fn build_mysql_read_split_sql(
         .map_err(my_err)?;
     let mut preds = Vec::with_capacity(2);
     if let Some(ref lo) = b.lower_excl {
-        preds.push(build_mysql_lex_predicate(spec, &qpks, lo, ">", false).map_err(my_err)?);
+        preds.push(build_mysql_lex_predicate(spec, &qpks, lo, ">", false, no_backslash_escapes).map_err(my_err)?);
     }
     if let Some(ref hi) = b.upper_incl {
-        preds.push(build_mysql_lex_predicate(spec, &qpks, hi, "<", true).map_err(my_err)?);
+        preds.push(build_mysql_lex_predicate(spec, &qpks, hi, "<", true, no_backslash_escapes).map_err(my_err)?);
     }
     let wh = if preds.is_empty() {
         String::new()

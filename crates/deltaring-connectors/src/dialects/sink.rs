@@ -22,6 +22,26 @@ use super::adapter::AdbcDialectExecutor;
 use super::enterprise::{validate_dialect_txn_label, EnterpriseRdbmsDialect};
 use super::find_col_index_ci;
 
+fn lower_utf8_col_for_ci_dedup(col: &arrow_array::ArrayRef) -> arrow_array::ArrayRef {
+    use arrow_array::{Array, LargeStringArray, StringArray, StringViewArray};
+    use arrow_schema::DataType;
+    match col.data_type() {
+        DataType::Utf8View => {
+            let a = col.as_any().downcast_ref::<StringViewArray>().unwrap();
+            Arc::new((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_lowercase())).collect::<StringViewArray>())
+        }
+        DataType::Utf8 => {
+            let a = col.as_any().downcast_ref::<StringArray>().unwrap();
+            Arc::new((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_lowercase())).collect::<StringViewArray>())
+        }
+        DataType::LargeUtf8 => {
+            let a = col.as_any().downcast_ref::<LargeStringArray>().unwrap();
+            Arc::new((0..a.len()).map(|i| (!a.is_null(i)).then(|| a.value(i).to_lowercase())).collect::<StringViewArray>())
+        }
+        _ => Arc::clone(col),
+    }
+}
+
 fn dedup_batch_by_pk(
     batch: &RecordBatch,
     pk_columns: &[String],
@@ -36,8 +56,13 @@ fn dedup_batch_by_pk(
     for pk in pk_columns {
         let idx = find_col_index_ci(&schema, pk, case_sensitive)
             .ok_or_else(|| ConnectorError::InvalidInput(format!("PK '{pk}' missing")))?;
-        sfs.push(SortField::new(schema.field(idx).data_type().clone()));
-        cols.push(Arc::clone(batch.column(idx)));
+        let norm_col = if !case_sensitive {
+            lower_utf8_col_for_ci_dedup(batch.column(idx))
+        } else {
+            Arc::clone(batch.column(idx))
+        };
+        sfs.push(SortField::new(norm_col.data_type().clone()));
+        cols.push(norm_col);
     }
     let rows = RowConverter::new(sfs)
         .map_err(|e| ConnectorError::Protocol(e.to_string()))?

@@ -89,6 +89,7 @@ pub struct MysqlWireClient {
     capabilities: MysqlServerCapabilities,
     server_caps: u32,
     pub(super) closed: bool,
+    no_backslash_escapes: bool,
     ensured_ledgers: HashSet<String>,
 }
 
@@ -132,7 +133,7 @@ impl MysqlWireClient {
         let mut client = Self {
             cfg: cfg.clone(), stream: BufferedTransport::new(transport), active_read_timeout: Some(cfg.io_timeout),
             server_version: hs.server_version, capabilities, server_caps: hs.server_caps,
-            closed: false, ensured_ledgers: HashSet::new(),
+            closed: false, no_backslash_escapes: false, ensured_ledgers: HashSet::new(),
         };
         client.finish_handshake(cfg, flags, next_seq, has_plugin_auth, &hs.plugin_name, hs.seed)?;
         apply_startup_session_setup(&mut client)?;
@@ -140,6 +141,8 @@ impl MysqlWireClient {
     }
 
     pub fn is_closed(&self) -> bool { self.closed }
+    pub fn no_backslash_escapes(&self) -> bool { self.no_backslash_escapes }
+    pub(super) fn set_no_backslash_escapes(&mut self, active: bool) { self.no_backslash_escapes = active; }
     pub fn is_tls(&self) -> bool { self.stream.is_tls() }
     pub fn server_version(&self) -> &str { &self.server_version }
     pub fn server_flavor(&self) -> MysqlServerFlavor { self.capabilities.flavor }
@@ -151,10 +154,10 @@ impl MysqlWireClient {
         let fresh = Self::connect(&self.cfg)?;
         (
             self.stream, self.active_read_timeout, self.server_version,
-            self.capabilities, self.server_caps, self.closed,
+            self.capabilities, self.server_caps, self.closed, self.no_backslash_escapes,
         ) = (
             fresh.stream, fresh.active_read_timeout, fresh.server_version,
-            fresh.capabilities, fresh.server_caps, false,
+            fresh.capabilities, fresh.server_caps, false, fresh.no_backslash_escapes,
         );
         Ok(())
     }
@@ -285,24 +288,28 @@ impl MysqlWireClient {
 
         let mut pkt = Vec::with_capacity(4096);
         read_pkt(self, &mut pkt)?;
-        if pkt.is_empty() { return Err(map_err(MysqlError::Protocol("empty COM_QUERY response".into()))); }
+        if pkt.is_empty() {
+            self.closed = true;
+            return Err(map_err(MysqlError::Protocol("empty COM_QUERY response".into())));
+        }
         if pkt[0] == 0xFF { return Err(map_err(parse_err_packet(&pkt))); }
         if pkt[0] == 0x00 {
             let mut off = 1usize;
-            let affected = read_lenenc_int(&pkt, &mut off).map_err(map_err)?.unwrap_or(0);
+            let affected = read_lenenc_int(&pkt, &mut off).inspect_err(|_| self.closed = true).map_err(map_err)?.unwrap_or(0);
             return Ok((Vec::new(), affected));
         }
 
         let mut off = 0usize;
-        let col_u64 = read_lenenc_int(&pkt, &mut off).map_err(map_err)?.unwrap_or(0);
+        let col_u64 = read_lenenc_int(&pkt, &mut off).inspect_err(|_| self.closed = true).map_err(map_err)?.unwrap_or(0);
         if col_u64 == 0 || col_u64 > MAX_MYSQL_COLUMNS as u64 {
+            self.closed = true;
             return Err(map_err(MysqlError::Protocol(format!("invalid MySQL column count {col_u64}"))));
         }
         let col_count = col_u64 as usize;
         let mut columns = Vec::with_capacity(col_count);
         for _ in 0..col_count {
             read_pkt(self, &mut pkt)?;
-            columns.push(parse_column_def41(&pkt).map_err(map_err)?);
+            columns.push(parse_column_def41(&pkt).inspect_err(|_| self.closed = true).map_err(map_err)?);
         }
         read_pkt(self, &mut pkt)?;
         if pkt.first() == Some(&0xFF) { return Err(map_err(parse_err_packet(&pkt))); }

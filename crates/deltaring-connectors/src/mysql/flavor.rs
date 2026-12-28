@@ -154,11 +154,23 @@ pub fn is_tolerable_startup_server_error(err: &MysqlError) -> bool {
 /// - On `Mysql8`, attempts the 1-RTT combined statement first and automatically falls back to
 ///   individual statements if a proxy or OLAP FE advertising an `8.0.x` banner rejects it with a
 ///   tolerable server error.
+fn probe_no_backslash_escapes(client: &mut MysqlWireClient) -> Result<bool, MysqlError> {
+    let qr = client.query("SELECT @@sql_mode")?;
+    let Some(raw) = qr.rows.first().and_then(|r| r.first()).and_then(Option::as_deref) else {
+        return Err(MysqlError::Protocol("SELECT @@sql_mode returned no value".into()));
+    };
+    let text = String::from_utf8_lossy(raw);
+    Ok(text.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("NO_BACKSLASH_ESCAPES")))
+}
+
 pub(super) fn apply_startup_session_setup(client: &mut MysqlWireClient) -> Result<(), MysqlError> {
     let flavor = client.server_flavor();
     if !flavor.prefers_split_startup() {
         match client.execute(STMT_COMBINED_STARTUP) {
-            Ok(_) => return Ok(()),
+            Ok(_) => {
+                client.set_no_backslash_escapes(false);
+                return Ok(());
+            }
             Err(ref err) if is_tolerable_startup_server_error(err) => {}
             Err(err) => return Err(err),
         }
@@ -168,6 +180,12 @@ pub(super) fn apply_startup_session_setup(client: &mut MysqlWireClient) -> Resul
             if !is_tolerable_startup_server_error(&err) {
                 return Err(err);
             }
+            if *stmt == STMT_STRIP_NO_BACKSLASH_ESCAPES {
+                let active = probe_no_backslash_escapes(client)?;
+                client.set_no_backslash_escapes(active);
+            }
+        } else if *stmt == STMT_STRIP_NO_BACKSLASH_ESCAPES {
+            client.set_no_backslash_escapes(false);
         }
     }
     Ok(())

@@ -255,11 +255,15 @@ impl<C: Connection> AdbcDialectExecutor for AdbcSessionExecutor<C> {
             Err(e) if e.status == adbc_core::error::Status::NotFound => return Ok(None),
             Err(e) => return Err(map_adbc_driver_error(self.dialect, "get_table_schema", e)),
         };
-        let mut pk_cols = Vec::new();
-        if let Ok(reader) = self.conn.get_objects(ObjectDepth::All, table.catalog.as_deref(), Some(&table.namespace), Some(&table.name), None, None) {
-            let batches: Vec<_> = reader.flatten().collect();
-            pk_cols = parse_adbc_objects(&batches, Some(table), self.dialect != AdbcSessionDialectKind::Mssql).1;
+        let reader = self
+            .conn
+            .get_objects(ObjectDepth::All, table.catalog.as_deref(), Some(&table.namespace), Some(&table.name), None, None)
+            .map_err(|e| map_adbc_driver_error(self.dialect, "get_objects(All)", e))?;
+        let mut batches = Vec::new();
+        for b in reader {
+            batches.push(b.map_err(|e| ConnectorError::Protocol(e.to_string()))?);
         }
+        let pk_cols = parse_adbc_objects(&batches, Some(table), self.dialect != AdbcSessionDialectKind::Mssql).1;
         Ok(Some(TableSpec::new(table.clone(), Arc::new(schema), pk_cols)))
     }
 

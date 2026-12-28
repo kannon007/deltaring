@@ -188,35 +188,9 @@ pub fn render_mysql_alter_table_sql_with_caps(
                 if caps.supports_rename_column {
                     stmts.push(format!("ALTER TABLE {qdb}.{qtbl} RENAME COLUMN {qfrom} TO {qto}"));
                 } else {
-                    let field = target_schema
-                        .and_then(|ts| {
-                            ts.fields()
-                                .iter()
-                                .find(|f| f.name().eq_ignore_ascii_case(from))
-                                .or_else(|| ts.fields().iter().find(|f| f.name().eq_ignore_ascii_case(to)))
-                                .map(|f| f.as_ref())
-                        })
-                        .or_else(|| {
-                            actions[..idx].iter().rev().find_map(|prev| match prev {
-                                ColumnEvolution::AddColumn { field }
-                                    if field.name().eq_ignore_ascii_case(from) => Some(field),
-                                _ => None,
-                            })
-                        })
-                        .ok_or_else(|| {
-                            MysqlError::Protocol(format!(
-                                "CHANGE COLUMN fallback for RenameColumn '{from}' -> '{to}' on {} {}.{}.{} requires column definition in target_schema",
-                                caps.flavor, caps.version.0, caps.version.1, caps.version.2
-                            ))
-                        })?;
-                    let is_pk = pk_columns
-                        .iter()
-                        .any(|k| k.eq_ignore_ascii_case(from) || k.eq_ignore_ascii_case(to));
-                    let mut ty = field_to_mysql_sql_with_caps(field, caps)?;
-                    if is_pk {
-                        ty = clamp_mysql_pk_type(ty, caps, pk_columns.len());
-                    }
-                    let nn = if is_pk || !field.is_nullable() { "NOT NULL" } else { "NULL" };
+                    let (ty, nn) = resolve_folded_change_def(
+                        target_schema, &actions[..idx], from, to, pk_columns, caps,
+                    )?;
                     stmts.push(format!("ALTER TABLE {qdb}.{qtbl} CHANGE COLUMN {qfrom} {qto} {ty} {nn}"));
                 }
             }
@@ -233,4 +207,95 @@ pub fn render_mysql_alter_table_sql_with_caps(
         }
     }
     Ok(stmts)
+}
+
+struct FoldedColDef {
+    name: String,
+    field: Field,
+    nullable: bool,
+    sql_type_override: Option<String>,
+}
+
+fn resolve_folded_change_def(
+    target_schema: Option<&Schema>,
+    prior_actions: &[ColumnEvolution],
+    from: &str,
+    to: &str,
+    pk_columns: &[String],
+    caps: MysqlServerCapabilities,
+) -> Result<(String, &'static str), MysqlError> {
+    let mut cols: Vec<FoldedColDef> = target_schema
+        .map(|ts| {
+            ts.fields()
+                .iter()
+                .map(|f| FoldedColDef {
+                    name: f.name().clone(),
+                    field: f.as_ref().clone(),
+                    nullable: f.is_nullable(),
+                    sql_type_override: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    for prev in prior_actions {
+        match prev {
+            ColumnEvolution::AddColumn { field } => cols.push(FoldedColDef {
+                name: field.name().clone(),
+                field: field.clone(),
+                nullable: true,
+                sql_type_override: None,
+            }),
+            ColumnEvolution::WidenType { name, to: new_dt, .. } => {
+                if let Some(c) = cols.iter_mut().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                    let next_f = Field::new(&c.name, new_dt.clone(), c.nullable);
+                    c.sql_type_override = Some(field_to_mysql_sql_with_caps(&next_f, caps)?);
+                    c.field = next_f;
+                }
+            }
+            ColumnEvolution::WidenLength { name, to: new_len, .. } => {
+                if let Some(c) = cols.iter_mut().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                    c.sql_type_override = Some(if *new_len <= 8_000 {
+                        format!("VARCHAR({new_len})")
+                    } else {
+                        "LONGTEXT".into()
+                    });
+                }
+            }
+            ColumnEvolution::RelaxNullable { name } => {
+                if let Some(c) = cols.iter_mut().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                    c.nullable = true;
+                }
+            }
+            ColumnEvolution::RenameColumn { from: pf, to: pt } => {
+                if let Some(c) = cols.iter_mut().find(|c| c.name.eq_ignore_ascii_case(pf)) {
+                    c.name = pt.clone();
+                }
+            }
+            ColumnEvolution::DropColumn { name } => {
+                cols.retain(|c| !c.name.eq_ignore_ascii_case(name));
+            }
+        }
+    }
+    let col = cols
+        .iter()
+        .find(|c| c.name.eq_ignore_ascii_case(from))
+        .or_else(|| cols.iter().find(|c| c.name.eq_ignore_ascii_case(to)))
+        .ok_or_else(|| {
+            MysqlError::Protocol(format!(
+                "CHANGE COLUMN fallback for RenameColumn '{from}' -> '{to}' on {} {}.{}.{} requires column definition in target_schema",
+                caps.flavor, caps.version.0, caps.version.1, caps.version.2
+            ))
+        })?;
+    let is_pk = pk_columns
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(from) || k.eq_ignore_ascii_case(to));
+    let mut ty = match col.sql_type_override {
+        Some(ref s) => s.clone(),
+        None => field_to_mysql_sql_with_caps(&col.field, caps)?,
+    };
+    if is_pk {
+        ty = clamp_mysql_pk_type(ty, caps, pk_columns.len());
+    }
+    let nn = if is_pk || !col.nullable { "NOT NULL" } else { "NULL" };
+    Ok((ty, nn))
 }

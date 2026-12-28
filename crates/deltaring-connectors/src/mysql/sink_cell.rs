@@ -67,7 +67,34 @@ fn append_hex_literal(out: &mut String, bytes: &[u8]) {
     out.push('\'');
 }
 
-fn append_escaped_mysql_str(out: &mut String, s: &str, replace_t: bool) {
+pub(super) fn append_escaped_mysql_str_mode(
+    out: &mut String,
+    s: &str,
+    replace_t: bool,
+    no_backslash_escapes: bool,
+) {
+    if no_backslash_escapes {
+        if s.bytes().any(|b| matches!(b, b'\\' | b'\0' | b'\r' | b'\n' | 0x1a)) {
+            out.push_str("_utf8mb4 ");
+            if replace_t {
+                append_hex_literal(out, s.replace('T', " ").as_bytes());
+            } else {
+                append_hex_literal(out, s.as_bytes());
+            }
+            return;
+        }
+        out.reserve(s.len() + 2);
+        out.push('\'');
+        for ch in s.chars() {
+            match ch {
+                'T' if replace_t => out.push(' '),
+                '\'' => out.push_str("''"),
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return;
+    }
     out.reserve(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -98,12 +125,24 @@ pub(crate) fn is_valid_mysql_decimal_literal(s: &str) -> bool {
     }
 }
 
-pub(crate) fn append_mysql_decimal_var_cell(
+#[cfg(test)]
+pub(crate) fn append_mysql_cell(
     out: &mut String,
     array: &dyn Array,
     fmt_opt: Option<&ArrayFormatter<'_>>,
     row: usize,
     scratch: &mut String,
+) -> Result<(), MysqlError> {
+    append_mysql_cell_mode(out, array, fmt_opt, row, scratch, false)
+}
+
+pub(crate) fn append_mysql_decimal_var_cell_mode(
+    out: &mut String,
+    array: &dyn Array,
+    fmt_opt: Option<&ArrayFormatter<'_>>,
+    row: usize,
+    scratch: &mut String,
+    no_backslash_escapes: bool,
 ) -> Result<(), MysqlError> {
     if array.is_null(row) {
         out.push_str("NULL");
@@ -123,16 +162,17 @@ pub(crate) fn append_mysql_decimal_var_cell(
         out.push_str(trimmed);
         Ok(())
     } else {
-        append_mysql_cell(out, array, fmt_opt, row, scratch)
+        append_mysql_cell_mode(out, array, fmt_opt, row, scratch, no_backslash_escapes)
     }
 }
 
-pub(crate) fn append_mysql_cell(
+pub(crate) fn append_mysql_cell_mode(
     out: &mut String,
     array: &dyn Array,
     fmt_opt: Option<&ArrayFormatter<'_>>,
     row: usize,
     scratch: &mut String,
+    no_backslash_escapes: bool,
 ) -> Result<(), MysqlError> {
     if array.is_null(row) {
         out.push_str("NULL");
@@ -193,9 +233,9 @@ pub(crate) fn append_mysql_cell(
             let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
             let _ = write!(out, "'{sign}{h:02}:{m:02}:{s:02}.{fus:06}'");
         }
-        D::Utf8 => append_escaped_mysql_str(out, array.as_any().downcast_ref::<StringArray>().unwrap().value(row), false),
-        D::LargeUtf8 => append_escaped_mysql_str(out, array.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row), false),
-        D::Utf8View => append_escaped_mysql_str(out, array.as_any().downcast_ref::<StringViewArray>().unwrap().value(row), false),
+        D::Utf8 => append_escaped_mysql_str_mode(out, array.as_any().downcast_ref::<StringArray>().unwrap().value(row), false, no_backslash_escapes),
+        D::LargeUtf8 => append_escaped_mysql_str_mode(out, array.as_any().downcast_ref::<LargeStringArray>().unwrap().value(row), false, no_backslash_escapes),
+        D::Utf8View => append_escaped_mysql_str_mode(out, array.as_any().downcast_ref::<StringViewArray>().unwrap().value(row), false, no_backslash_escapes),
         D::Binary => append_hex_literal(out, array.as_any().downcast_ref::<BinaryArray>().unwrap().value(row)),
         D::LargeBinary => append_hex_literal(out, array.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row)),
         D::BinaryView => append_hex_literal(out, array.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row)),
@@ -220,9 +260,9 @@ pub(crate) fn append_mysql_cell(
             scratch.clear();
             formatter.value(row).write(scratch).map_err(|e| MysqlError::Protocol(e.to_string()))?;
             if matches!(dt, D::Timestamp(_, _) | D::Date64) {
-                append_escaped_mysql_str(out, scratch.trim_end_matches('Z'), true);
+                append_escaped_mysql_str_mode(out, scratch.trim_end_matches('Z'), true, no_backslash_escapes);
             } else {
-                append_escaped_mysql_str(out, scratch, false);
+                append_escaped_mysql_str_mode(out, scratch, false, no_backslash_escapes);
             }
         }
     }

@@ -95,8 +95,8 @@ pub struct MssqlCdcCursor {
 impl MssqlCdcCursor {
     pub fn new(lsn_hex: impl Into<String>, seqval_hex: impl Into<String>) -> Result<Self, ConnectorError> {
         Ok(Self {
-            lsn_hex: validate_hex_token(&lsn_hex.into(), "MSSQL CDC lsn_hex")?,
-            seqval_hex: validate_hex_token(&seqval_hex.into(), "MSSQL CDC seqval_hex")?,
+            lsn_hex: validate_binary10_lsn_hex(&lsn_hex.into(), "MSSQL CDC lsn_hex")?,
+            seqval_hex: validate_binary10_lsn_hex(&seqval_hex.into(), "MSSQL CDC seqval_hex")?,
         })
     }
 
@@ -133,16 +133,35 @@ pub fn map_mssql_cdc_operation(operation: i32) -> Option<RowKind> {
     }
 }
 
-/// Builds a validated SQL Server `cdc.fn_cdc_get_all_changes_<capture_instance>` polling query,
-/// clamping `from_lsn_hex` against `sys.fn_cdc_get_min_lsn` to prevent SQL Server Error 313.
+/// Builds a SQL Server retention check query comparing `from_lsn_hex` against
+/// `sys.fn_cdc_get_min_lsn` so callers enforcing strict gap detection can detect purged LSNs
+/// before polling with [`build_mssql_cdc_poll_sql`] or [`build_mssql_cdc_poll_sql_after`].
+pub fn build_mssql_cdc_min_lsn_check_sql(
+    capture_instance: &str,
+    from_lsn_hex: &str,
+) -> Result<String, ConnectorError> {
+    let ci = validate_mssql_ident(capture_instance)?;
+    let from = validate_binary10_lsn_hex(from_lsn_hex, "from_lsn_hex")?;
+    Ok(format!(
+        "SELECT sys.fn_cdc_get_min_lsn(N'{ci}') AS min_lsn, \
+         CASE WHEN sys.fn_cdc_get_min_lsn(N'{ci}') IS NULL OR 0x{from} < sys.fn_cdc_get_min_lsn(N'{ci}') \
+         THEN 1 ELSE 0 END AS lsn_purged;"
+    ))
+}
+
+/// Builds a validated SQL Server `cdc.fn_cdc_get_all_changes_<capture_instance>` polling query.
+///
+/// Note: clamps `from_lsn < min_lsn` to `sys.fn_cdc_get_min_lsn` to prevent SQL Server Error 313.
+/// Callers enforcing strict gap detection MUST invoke [`build_mssql_cdc_min_lsn_check_sql`] before
+/// polling.
 pub fn build_mssql_cdc_poll_sql(
     capture_instance: &str,
     from_lsn_hex: &str,
     to_lsn_hex: &str,
 ) -> Result<String, ConnectorError> {
     let ci = validate_mssql_ident(capture_instance)?;
-    let from = validate_hex_token(from_lsn_hex, "from_lsn_hex")?;
-    let to = validate_hex_token(to_lsn_hex, "to_lsn_hex")?;
+    let from = validate_binary10_lsn_hex(from_lsn_hex, "from_lsn_hex")?;
+    let to = validate_binary10_lsn_hex(to_lsn_hex, "to_lsn_hex")?;
     Ok(format!(
         "DECLARE @dr_min_lsn BINARY(10) = sys.fn_cdc_get_min_lsn(N'{ci}'); \
          DECLARE @dr_from_lsn BINARY(10) = CASE WHEN 0x{from} < @dr_min_lsn THEN @dr_min_lsn ELSE 0x{from} END; \
@@ -153,17 +172,21 @@ pub fn build_mssql_cdc_poll_sql(
     ))
 }
 
-/// Builds a validated SQL Server CDC polling query with both `sys.fn_cdc_get_min_lsn` clamping
-/// and composite `(__$start_lsn, __$seqval)` tie-breaking strictly after `after`.
+/// Builds a validated SQL Server CDC polling query with composite `(__$start_lsn, __$seqval)`
+/// tie-breaking strictly after `after`.
+///
+/// Note: clamps `from_lsn < min_lsn` to `sys.fn_cdc_get_min_lsn` to prevent SQL Server Error 313.
+/// Callers enforcing strict gap detection MUST invoke [`build_mssql_cdc_min_lsn_check_sql`] before
+/// polling.
 pub fn build_mssql_cdc_poll_sql_after(
     capture_instance: &str,
     after: &MssqlCdcCursor,
     to_lsn_hex: &str,
 ) -> Result<String, ConnectorError> {
     let ci = validate_mssql_ident(capture_instance)?;
-    let lsn = validate_hex_token(&after.lsn_hex, "after.lsn_hex")?;
-    let seqval = validate_hex_token(&after.seqval_hex, "after.seqval_hex")?;
-    let to = validate_hex_token(to_lsn_hex, "to_lsn_hex")?;
+    let lsn = validate_binary10_lsn_hex(&after.lsn_hex, "after.lsn_hex")?;
+    let seqval = validate_binary10_lsn_hex(&after.seqval_hex, "after.seqval_hex")?;
+    let to = validate_binary10_lsn_hex(to_lsn_hex, "to_lsn_hex")?;
     Ok(format!(
         "DECLARE @dr_min_lsn BINARY(10) = sys.fn_cdc_get_min_lsn(N'{ci}'); \
          DECLARE @dr_from_lsn BINARY(10) = CASE WHEN 0x{lsn} < @dr_min_lsn THEN @dr_min_lsn ELSE 0x{lsn} END; \
@@ -244,14 +267,22 @@ fn validate_safe_cursor_token(tok: &str, label: &str) -> Result<(), ConnectorErr
     Ok(())
 }
 
-fn validate_hex_token(raw: &str, label: &str) -> Result<String, ConnectorError> {
-    let clean = raw
-        .trim()
+/// Validates an even-length `1..=20` hex SQL Server `BINARY(10)` token (optional `0x`/`0X`
+/// prefix) and left-pads it to exactly 20 lowercase hex characters so SQL Server never silently
+/// right-pads shorter `0x...` literals.
+fn validate_binary10_lsn_hex(raw: &str, label: &str) -> Result<String, ConnectorError> {
+    let trimmed = raw.trim();
+    let clean = trimmed
         .strip_prefix("0x")
-        .or_else(|| raw.trim().strip_prefix("0X"))
-        .unwrap_or(raw.trim());
-    if clean.is_empty() || clean.len() > 40 || !clean.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(ConnectorError::InvalidInput(format!("invalid {label} hex '{raw}'")));
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if clean.is_empty()
+        || clean.len() > 20
+        || !clean.len().is_multiple_of(2)
+        || !clean.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(ConnectorError::InvalidInput(format!("invalid {label} BINARY(10) hex '{raw}'")));
     }
-    Ok(clean.to_ascii_lowercase())
+    let low = clean.to_ascii_lowercase();
+    if low.len() == 20 { Ok(low) } else { Ok(format!("{low:0>20}")) }
 }

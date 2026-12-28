@@ -68,6 +68,7 @@ pub(super) fn start_mariadb_gtid_dump(
                 decoder.reset_cursors(cur);
             }
         }
+        decoder.set_mariadb_gtid_baseline_known(true);
     }
     client
         .execute("SET @mariadb_slave_capability = 4")

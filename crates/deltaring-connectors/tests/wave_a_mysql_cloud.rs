@@ -1258,7 +1258,8 @@ fn mariadb_v1_row_events_and_xa_prepare_event_38_disconnect_replay() {
     tm_body.push(2); tm_body.extend_from_slice(&[8, 15]);
     tm_body.push(2); tm_body.extend_from_slice(&255u16.to_le_bytes());
 
-    // 1. MariaDB GTID_EVENT (0xA2, transactional flag=0) -> TABLE_MAP -> V1 WRITE(23) / UPDATE(24) / DELETE(25) -> XID(16)
+    // 1. MariaDB GTID_LIST_EVENT (0xA3) baseline -> GTID_EVENT (0xA2, transactional flag=0) -> TABLE_MAP -> V1 WRITE(23) / UPDATE(24) / DELETE(25) -> XID(16)
+    assert!(dec.decode_event(&wrap_binlog_ev(0xA3, 7, 90, &0u32.to_le_bytes())[1..]).unwrap().is_none());
     let mut mgtid = Vec::new();
     mgtid.extend_from_slice(&10u64.to_le_bytes()); // seq_no = 10
     mgtid.extend_from_slice(&0u32.to_le_bytes()); // domain_id = 0

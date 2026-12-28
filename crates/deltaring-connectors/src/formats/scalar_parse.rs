@@ -256,6 +256,7 @@ pub(crate) fn format_time_ns(ns: i64) -> String {
 }
 
 /// Formats a timestamp, truncating `Nanosecond` precision down to microseconds (Euclidean floor).
+#[cfg(feature = "cloud_dw")]
 pub(crate) fn format_timestamp_trunc_us(val: i64, unit: TimeUnit, has_tz: bool) -> String {
     match unit {
         TimeUnit::Nanosecond => format_timestamp(val.div_euclid(1_000), TimeUnit::Microsecond, has_tz),

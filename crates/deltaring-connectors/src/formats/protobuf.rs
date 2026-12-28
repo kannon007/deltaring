@@ -77,18 +77,12 @@ impl ProtobufCodec {
                 && f.proto3_optional != Some(true)
                 && f.oneof_index.is_none()
                 && pb_type != PbType::Message;
+            let packed = f.options.as_ref().and_then(|o| o.packed).unwrap_or(is_proto3);
             let idx = fields.len();
             by_tag.insert(num as u32, idx);
             by_name.insert(name.clone(), idx);
             arrow_fields.push(Field::new(name.clone(), arrow_type, true));
-            fields.push(ProtoFieldDef {
-                number: num as u32,
-                name,
-                pb_type,
-                implicit_presence,
-                repeated,
-                is_map_entry,
-            });
+            fields.push(ProtoFieldDef { number: num as u32, name, pb_type, implicit_presence, repeated, packed, is_map_entry });
         }
         Ok(Self {
             message_name: target.to_string(),
@@ -459,5 +453,43 @@ mod tests {
         assert_eq!(f[0].options.as_ref().and_then(|o| o.packed), Some(false));
         assert_eq!(f[1].options.as_ref().and_then(|o| o.packed), Some(true));
         assert_eq!(ps.field(0).data_type(), &DataType::Utf8View);
+    }
+
+    #[test]
+    fn r7_sn_3_repeated_scalar_honors_packed_flag_and_charges_unpacked_tag_bytes() {
+        let cases = [
+            ("syntax = \"proto3\"; message P { repeated int32 a = 1; }", vec![0x0A, 0x02, 0x01, 0x02]),
+            ("syntax = \"proto3\"; message P { repeated int32 a = 1 [packed = false]; }", vec![0x08, 0x01, 0x08, 0x02]),
+            ("syntax = \"proto2\"; message P { repeated int32 a = 1; }", vec![0x08, 0x01, 0x08, 0x02]),
+            ("syntax = \"proto2\"; message P { repeated int32 a = 1 [packed = true]; }", vec![0x0A, 0x02, 0x01, 0x02]),
+        ];
+        for (src, expected) in cases {
+            let (codec, schema, _) = compile_proto_text_to_codec(src, Some("P")).unwrap();
+            let cb = one_row_cb(&schema, Arc::new(StringViewArray::from(vec!["[1,2]"])));
+            let enc = codec.encode_batch(&cb, &[]).unwrap();
+            assert_eq!(enc[0].value.as_deref().unwrap(), expected.as_slice(), "wire mismatch for {src}");
+            let dec = codec.decode_batch(&[(enc[0].value.as_deref().unwrap(), 1)], &schema, 1, 1, 2).unwrap();
+            assert_eq!(
+                dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap().value(0),
+                "[1,2]"
+            );
+        }
+
+        // Field 16 has a 2-byte varint tag (128). 350_000 zeros fit in JSON (700 KiB) & packed (350 KiB),
+        // but unpacked wire size is 350_000 * 3 = 1_050_000 > MAX_PROTO_FIELD_BYTES (1_048_576).
+        let mut arr = String::from("[");
+        for i in 0..350_000usize {
+            if i > 0 { arr.push(','); }
+            arr.push('0');
+        }
+        arr.push(']');
+        assert!(arr.len() < repeat::MAX_PROTO_JSON_BYTES);
+        let (pc, ps, _) = compile_proto_text_to_codec("syntax = \"proto3\"; message P { repeated int32 a = 16; }", Some("P")).unwrap();
+        assert!(pc.encode_batch(&one_row_cb(&ps, Arc::new(StringViewArray::from(vec![arr.as_str()]))), &[]).is_ok());
+        let (uc, us, _) = compile_proto_text_to_codec("syntax = \"proto3\"; message P { repeated int32 a = 16 [packed = false]; }", Some("P")).unwrap();
+        assert!(matches!(
+            uc.encode_batch(&one_row_cb(&us, Arc::new(StringViewArray::from(vec![arr.as_str()]))), &[]),
+            Err(ConnectorError::InvalidInput(_))
+        ));
     }
 }

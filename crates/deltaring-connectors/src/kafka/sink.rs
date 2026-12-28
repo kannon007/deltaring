@@ -46,7 +46,7 @@ pub struct KafkaTransactionalSink {
     producer_id: i64, producer_epoch: i16, next_seq: HashMap<i32, i32>, rr_part: usize,
     active_epoch: Option<u64>, staged_rows: u64, txn_partitions: BTreeSet<i32>,
     txn_state: TxnState, needs_producer_reinit: bool, produce_uncertain: bool,
-    last_committed_label: Option<String>,
+    prepared_token: Option<(String, u64)>, last_committed: Option<(String, u64)>,
 }
 
 impl KafkaTransactionalSink {
@@ -66,7 +66,8 @@ impl KafkaTransactionalSink {
             cfg, table_id, cluster, codec, schema: None, partitions, producer_id, producer_epoch,
             next_seq: HashMap::new(), rr_part: 0, active_epoch: None, staged_rows: 0,
             txn_partitions: BTreeSet::new(), txn_state: TxnState::Idle,
-            needs_producer_reinit: false, produce_uncertain: false, last_committed_label: None,
+            needs_producer_reinit: false, produce_uncertain: false,
+            prepared_token: None, last_committed: None,
         })
     }
 
@@ -286,6 +287,7 @@ impl TransactionalTableSink for KafkaTransactionalSink {
         }
         self.active_epoch = Some(epoch_id);
         self.staged_rows = 0;
+        self.prepared_token = None;
         self.txn_partitions.clear();
         self.txn_state = TxnState::Active;
         self.produce_uncertain = false;
@@ -309,19 +311,31 @@ impl TransactionalTableSink for KafkaTransactionalSink {
                 "cannot prepare uncertain Kafka transaction; call begin_epoch or abort_by_label".into(),
             ));
         }
-        Ok(PreparedToken(format!("{txn_label}:{epoch_id}").into_bytes()))
+        let label = format!("{txn_label}:{epoch_id}");
+        self.prepared_token = Some((label.clone(), epoch_id));
+        Ok(PreparedToken(label.into_bytes()))
     }
 
     fn commit_epoch(&mut self, token: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
         let label = String::from_utf8_lossy(&token.0).into_owned();
-        if self.last_committed_label.as_deref() == Some(label.as_str()) {
-            return Ok(SinkReceipt {
-                sink_kind: "kafka",
-                epoch_or_version: self.active_epoch.unwrap_or(0),
-                physical_rows_written: 0,
-                skipped_duplicate: true,
-            });
+        if self.prepared_token.is_none() && self.active_epoch.is_none() {
+            if let Some((_, committed_ep)) = self.last_committed.as_ref().filter(|(l, _)| l == &label) {
+                return Ok(SinkReceipt {
+                    sink_kind: "kafka",
+                    epoch_or_version: *committed_ep,
+                    physical_rows_written: 0,
+                    skipped_duplicate: true,
+                });
+            }
         }
+        let prepared_ep = match self.prepared_token.as_ref() {
+            Some((l, ep)) if l == &label => *ep,
+            _ => {
+                return Err(ConnectorError::Protocol(format!(
+                    "Kafka commit_epoch token '{label}' does not match prepared epoch"
+                )));
+            }
+        };
         if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional && self.produce_uncertain {
             return Err(ConnectorError::Protocol(
                 "cannot commit Kafka transaction after ambiguous produce failure".into(),
@@ -334,15 +348,17 @@ impl TransactionalTableSink for KafkaTransactionalSink {
         }
         self.txn_state = TxnState::Idle;
         if self.cfg.commit_mode == KafkaSinkCommitMode::Transactional { self.needs_producer_reinit = false; }
-        let ep = self.active_epoch.take().unwrap_or(0);
+        self.prepared_token = None;
+        let ep = self.active_epoch.take().unwrap_or(prepared_ep);
         let rows = self.staged_rows;
         self.staged_rows = 0;
-        self.last_committed_label = Some(label);
+        self.last_committed = Some((label, ep));
         Ok(SinkReceipt { sink_kind: "kafka", epoch_or_version: ep, physical_rows_written: rows, skipped_duplicate: false })
     }
 
     fn abort_by_label(&mut self, _txn_label: &str, _token: Option<&PreparedToken>) -> Result<(), ConnectorError> {
         self.active_epoch = None;
+        self.prepared_token = None;
         self.staged_rows = 0;
         if let Err(e) = self.finish_txn(false) {
             self.txn_state = TxnState::Uncertain;
@@ -854,6 +870,54 @@ mod tests {
         sink.begin_epoch("wrap", 1, WriteMode::Append).unwrap();
         sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
         assert_eq!(sink.next_seq.get(&0).copied(), Some(1), "KIP-98 31-bit wrap must land at 1, not negative");
+
+        stop.store(true, Ordering::Relaxed);
+        drop(sink);
+        let _ = h0.join();
+    }
+
+    #[test]
+    fn r7_sn_2_commit_epoch_validates_prepared_token_and_returns_committed_epoch_on_dup() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let err0 = Arc::new(AtomicI16::new(0));
+        let (l0, p0) = spawn_mock_broker(1, Arc::clone(&peers));
+        let h0 = run_mock_broker(l0, 0, Arc::clone(&peers), Arc::clone(&err0), Arc::clone(&stop));
+
+        let cfg = KafkaSinkRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec![format!("127.0.0.1:{p0}")], client_id: "test-tok".into(), sasl: None,
+                connect_timeout: Duration::from_secs(2), io_timeout: Duration::from_secs(2), tls: None,
+            },
+            topic: "events".into(), compression: KafkaCompression::None,
+            commit_mode: KafkaSinkCommitMode::Idempotent, transactional_id: None,
+            transaction_timeout_ms: 5000, key_columns: vec![], pipeline_id: 1,
+        };
+        let mut sink = KafkaTransactionalSink::connect(cfg, Arc::new(JsonlCodec)).unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1]))]).unwrap();
+
+        // Forged token when idle fails closed.
+        let forged = PreparedToken(b"forged:99".to_vec());
+        assert!(matches!(sink.commit_epoch(&forged), Err(ConnectorError::Protocol(_))));
+
+        // Commit ep1:1, then legitimate dup replay when idle returns committed epoch 1.
+        sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
+        sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
+        let tok1 = sink.prepare_epoch("ep1", 1).unwrap();
+        let r1 = sink.commit_epoch(&tok1).unwrap();
+        assert_eq!((r1.epoch_or_version, r1.skipped_duplicate), (1, false));
+        let dup = sink.commit_epoch(&tok1).unwrap();
+        assert_eq!((dup.epoch_or_version, dup.physical_rows_written, dup.skipped_duplicate), (1, 0, true));
+
+        // Open + prepare ep2:2; replaying ep1:1 or forged token fails closed without touching ep2.
+        sink.begin_epoch("ep2", 2, WriteMode::Append).unwrap();
+        sink.write_op(SinkWriteOp::Append(&rb)).unwrap();
+        let tok2 = sink.prepare_epoch("ep2", 2).unwrap();
+        assert!(matches!(sink.commit_epoch(&tok1), Err(ConnectorError::Protocol(_))));
+        assert!(matches!(sink.commit_epoch(&forged), Err(ConnectorError::Protocol(_))));
+        let r2 = sink.commit_epoch(&tok2).unwrap();
+        assert_eq!((r2.epoch_or_version, r2.physical_rows_written, r2.skipped_duplicate), (2, 1, false));
 
         stop.store(true, Ordering::Relaxed);
         drop(sink);

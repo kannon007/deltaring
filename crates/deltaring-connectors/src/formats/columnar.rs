@@ -5,6 +5,7 @@
 //! with zero `serde_json::Value` heap allocations.
 
 pub(crate) mod ext;
+#[cfg(feature = "cloud_dw")]
 pub(crate) use super::scalar_parse::format_timestamp_trunc_us;
 
 use std::fmt::Write as _;

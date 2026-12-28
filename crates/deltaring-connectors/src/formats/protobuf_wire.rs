@@ -14,7 +14,7 @@ use super::columnar::{write_arrow_cell_text, ColumnBuilder};
 #[derive(Clone, Debug)]
 pub(super) struct ProtoFieldDef {
     pub(super) number: u32, pub(super) name: String, pub(super) pb_type: PbType,
-    pub(super) implicit_presence: bool, pub(super) repeated: bool, pub(super) is_map_entry: bool,
+    pub(super) implicit_presence: bool, pub(super) repeated: bool, pub(super) packed: bool, pub(super) is_map_entry: bool,
 }
 
 #[derive(Clone, Debug)]

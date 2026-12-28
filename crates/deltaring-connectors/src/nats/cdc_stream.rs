@@ -150,50 +150,45 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
         if let Some(ev) = self.pending_events.pop_front() {
             return Ok(Some(ev));
         }
-        let gap_tracked = self.seen_committed.len().saturating_add(self.seen_in_flight.len());
-        if gap_tracked >= MAX_NATS_GAP_TRACKED || self.seen_committed_cseqs.len() >= MAX_NATS_GAP_TRACKED {
-            return Ok(None);
-        }
-        let pulled = self.js.pull_batch(
-            &self.cfg.stream,
-            &self.cfg.durable_consumer,
-            self.cfg.batch_size,
-            self.poll_timeout,
-            false,
-        )?;
-        if pulled.is_empty() {
-            return Ok(None);
-        }
-        let (mut fresh, mut redelivered_acks) = (Vec::with_capacity(pulled.len()), Vec::new());
+        let at_gap_cap = self.seen_committed.len().saturating_add(self.seen_in_flight.len()) >= MAX_NATS_GAP_TRACKED
+            || self.seen_committed_cseqs.len().saturating_add(self.seen_in_flight_cseqs.len()) >= MAX_NATS_GAP_TRACKED;
+        let batch_sz = if at_gap_cap { 1 } else { self.cfg.batch_size };
+        let pulled = self.js.pull_batch(&self.cfg.stream, &self.cfg.durable_consumer, batch_sz, self.poll_timeout, false)?;
+        if pulled.is_empty() { return Ok(None); }
+        let max_s = self.seen_committed.last().copied().max(self.seen_in_flight.last().copied());
+        let max_c = self.seen_committed_cseqs.last_key_value().map(|(&k, _)| k)
+            .max(self.seen_in_flight_cseqs.last_key_value().map(|(&k, _)| k));
+        let (mut fresh, mut redelivered_acks, mut cap_naks) = (Vec::with_capacity(pulled.len()), Vec::new(), Vec::new());
         let mut recorded_redelivered_cseq = false;
         for m in pulled {
             let seq = m.stream_seq;
             if seq > 0 && (seq <= self.committed_watermark || self.seen_committed.contains(&seq)) {
-                if let Some(r) = m.ack_reply {
-                    redelivered_acks.push(r);
-                }
-                if m.consumer_seq > self.committed_consumer_seq {
+                if let Some(r) = m.ack_reply { redelivered_acks.push(r); }
+                if m.consumer_seq > 0 && m.consumer_seq > self.committed_consumer_seq
+                    && (!at_gap_cap || max_c.is_some_and(|mc| m.consumer_seq < mc))
+                {
                     self.seen_committed_cseqs.insert(m.consumer_seq, seq);
                     recorded_redelivered_cseq = true;
                 }
             } else if seq > 0 && self.seen_in_flight.contains(&seq) {
-                if let Some(r) = m.ack_reply {
-                    self.unacked.insert(seq, r);
-                }
-                if m.consumer_seq > 0 {
+                if let Some(r) = m.ack_reply { self.unacked.insert(seq, r); }
+                if m.consumer_seq > 0 && (!at_gap_cap || max_c.is_some_and(|mc| m.consumer_seq < mc)) {
                     self.seen_in_flight_cseqs.insert(m.consumer_seq, seq);
                 }
+            } else if at_gap_cap {
+                let fills_s = seq > 0 && seq > self.committed_watermark && max_s.is_some_and(|ms| seq < ms);
+                let fills_c = m.consumer_seq > 0 && m.consumer_seq > self.committed_consumer_seq
+                    && max_c.is_some_and(|mc| m.consumer_seq < mc);
+                if fills_s || fills_c { fresh.push(m); } else if let Some(r) = m.ack_reply { cap_naks.push(r); }
             } else {
                 fresh.push(m);
             }
         }
-        if !redelivered_acks.is_empty() {
-            let _ = self.js.ack_batch(&redelivered_acks);
-        }
-        if recorded_redelivered_cseq {
-            self.advance_contiguous_floors();
-        }
+        if !redelivered_acks.is_empty() { let _ = self.js.ack_batch(&redelivered_acks); }
+        if !cap_naks.is_empty() { let _ = self.js.nak_batch(&cap_naks); }
+        if recorded_redelivered_cseq { self.advance_contiguous_floors(); }
         if fresh.is_empty() {
+            if !cap_naks.is_empty() { std::thread::sleep(self.poll_timeout.min(Duration::from_millis(50))); }
             return Ok(None);
         }
 
@@ -559,12 +554,27 @@ mod tests {
     }
 
     #[test]
-    fn cdc_gap_tracking_cap_pauses_pulls_cleanly() {
+    fn cdc_gap_tracking_cap_pulls_single_gap_fillers_and_naks_beyond_frontier() {
+        use std::sync::Mutex;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap().to_string();
         let stop = Arc::new(AtomicBool::new(false));
-        let pulls = Arc::new(AtomicUsize::new(0));
-        let (stop_bg, pulls_bg) = (Arc::clone(&stop), Arc::clone(&pulls));
+        let pull_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let naks = Arc::new(AtomicUsize::new(0));
+        let acks = Arc::new(AtomicUsize::new(0));
+        let pulls: Arc<Mutex<VecDeque<Vec<(u64, u64, &'static [u8])>>>> = Arc::new(Mutex::new(VecDeque::from(vec![
+            vec![(65_538, 65_538, br#"{"id":65538}"#.as_slice())],
+            vec![(1, 1, br#"{"id":1}"#.as_slice())],
+            vec![(65_538, 65_538, br#"{"id":65538}"#.as_slice())],
+            vec![(1, 1, br#"{"id":1}"#.as_slice())],
+            vec![(65_538, 65_538, br#"{"id":65538}"#.as_slice())],
+            vec![(1, 1, br#"{"id":1}"#.as_slice())],
+            vec![(65_538, 65_538, br#"{"id":65538}"#.as_slice())],
+            vec![],
+        ])));
+        let (stop_bg, pb_bg, naks_bg, acks_bg, pulls_bg) = (
+            Arc::clone(&stop), Arc::clone(&pull_bodies), Arc::clone(&naks), Arc::clone(&acks), Arc::clone(&pulls),
+        );
         let srv = thread::spawn(move || {
             listener.set_nonblocking(true).unwrap();
             let mut s = loop {
@@ -598,18 +608,33 @@ mod tests {
                     };
                     let mut body = vec![0u8; len + 2];
                     if s.read_exact(&mut body).is_err() { break; }
+                    let pl_bytes = &body[..len];
+                    if subj.starts_with("$JS.ACK.") {
+                        if pl_bytes == b"-NAK" { naks_bg.fetch_add(1, Ordering::Relaxed); }
+                        else if pl_bytes == b"+ACK" { acks_bg.fetch_add(1, Ordering::Relaxed); }
+                        continue;
+                    }
                     let Some(rep) = reply else { continue };
                     let Some(&sid) = subs.iter().find_map(|(k, v)| (v == rep).then_some(k)) else { continue };
                     if subj.starts_with("$JS.API.CONSUMER.MSG.NEXT.") {
-                        pulls_bg.fetch_add(1, Ordering::Relaxed);
-                        break;
-                    }
-                    let resp = if subj.starts_with("$JS.API.STREAM.INFO.") {
-                        r#"{"config":{"name":"S","subjects":["s.>"]},"state":{"messages":0,"first_seq":1,"last_seq":0}}"#
+                        pb_bg.lock().unwrap().push(String::from_utf8_lossy(pl_bytes).into_owned());
+                        if let Some(batch_msgs) = pulls_bg.lock().unwrap().pop_front() {
+                            for (sseq, cseq, pl) in batch_msgs {
+                                let ack = format!("$JS.ACK.S.C.1.{sseq}.{cseq}.1700000000000000000.0");
+                                let head = format!("MSG s.v1 {sid} {ack} {}\r\n", pl.len());
+                                let _ = s.write_all(head.as_bytes()); let _ = s.write_all(pl); let _ = s.write_all(b"\r\n");
+                            }
+                        }
+                        let hdr = "NATS/1.0 408 Request Timeout\r\n\r\n";
+                        let _ = s.write_all(format!("HMSG {rep} {sid} {} {}\r\n{hdr}\r\n", hdr.len(), hdr.len()).as_bytes());
                     } else {
-                        r#"{"stream_name":"S","name":"C","config":{"durable_name":"C","ack_policy":"explicit","filter_subject":"s.v1"}}"#
-                    };
-                    let _ = s.write_all(format!("MSG {rep} {sid} {}\r\n{resp}\r\n", resp.len()).as_bytes());
+                        let resp = if subj.starts_with("$JS.API.STREAM.INFO.") {
+                            r#"{"config":{"name":"S","subjects":["s.>"]},"state":{"messages":0,"first_seq":1,"last_seq":0}}"#
+                        } else {
+                            r#"{"stream_name":"S","name":"C","config":{"durable_name":"C","ack_policy":"explicit","filter_subject":"s.v1"}}"#
+                        };
+                        let _ = s.write_all(format!("MSG {rep} {sid} {}\r\n{resp}\r\n", resp.len()).as_bytes());
+                    }
                     let _ = s.flush();
                 }
             }
@@ -621,14 +646,58 @@ mod tests {
             format: StreamFormatConfig::Jsonl { columns: vec![ColumnSpec::new("id", "i64", false)] },
             batch_size: 10, ack_wait_ms: 5_000, connect_timeout_ms: 2_000, io_timeout_ms: 2_000, tls: None,
         };
-        let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], None, Duration::from_millis(50)).unwrap();
+        let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], None, Duration::from_millis(200)).unwrap();
+
+        // 1) seen_committed at cap: pull batch=1, NAK 65538 without growth, admit 1 & drain to 0.
         for seq in 2..(2 + MAX_NATS_GAP_TRACKED as u64) { cdc.seen_committed.insert(seq); }
         assert!(cdc.next_event().unwrap().is_none());
-        assert_eq!(pulls.load(Ordering::Relaxed), 0);
-        cdc.seen_committed.clear();
+        assert_eq!(naks.load(Ordering::Relaxed), 1);
+        assert_eq!(cdc.seen_committed_len(), MAX_NATS_GAP_TRACKED);
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Data { .. })));
+        let Some(CdcEvent::Commit { cursor, .. }) = cdc.next_event().unwrap() else { panic!("expected Commit") };
+        cdc.ack_cursor(&cursor).unwrap();
+        assert_eq!(cdc.acked_seq(), 65_537);
+        assert_eq!(cdc.seen_committed_len(), 0);
+        assert_eq!(acks.load(Ordering::Relaxed), 1);
+
+        // 2) seen_in_flight at cap (empty seen_committed): max_s still tracks in-flight frontier.
+        cdc.committed_watermark = 0; cdc.committed_consumer_seq = 0;
+        for seq in 2..(2 + MAX_NATS_GAP_TRACKED as u64) { cdc.seen_in_flight.insert(seq); }
+        assert!(cdc.next_event().unwrap().is_none());
+        assert_eq!(naks.load(Ordering::Relaxed), 2);
+        assert_eq!(cdc.seen_in_flight.len(), MAX_NATS_GAP_TRACKED);
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Data { .. })));
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Commit { .. })));
+        cdc.seen_in_flight.clear(); cdc.seen_in_flight_cseqs.clear(); cdc.pending_commit_seqs.clear(); cdc.unacked.clear();
+
+        // 3) seen_committed_cseqs at cap: NAK 65538, admit 1 & drain cseq map to 0.
+        cdc.committed_watermark = 0; cdc.committed_consumer_seq = 0;
         for cseq in 2..(2 + MAX_NATS_GAP_TRACKED as u64) { cdc.seen_committed_cseqs.insert(cseq, cseq); }
         assert!(cdc.next_event().unwrap().is_none());
-        assert_eq!(pulls.load(Ordering::Relaxed), 0);
+        assert_eq!(naks.load(Ordering::Relaxed), 3);
+        assert_eq!(cdc.seen_committed_cseqs_len(), MAX_NATS_GAP_TRACKED);
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Begin { .. })));
+        assert!(matches!(cdc.next_event().unwrap(), Some(CdcEvent::Data { .. })));
+        let Some(CdcEvent::Commit { cursor: c2, .. }) = cdc.next_event().unwrap() else { panic!("expected Commit") };
+        cdc.ack_cursor(&c2).unwrap();
+        assert_eq!(cdc.acked_consumer_seq(), 65_537);
+        assert_eq!(cdc.acked_seq(), 65_537);
+        assert_eq!(cdc.seen_committed_cseqs_len(), 0);
+
+        // 4) seen_in_flight_cseqs at cap (empty seen_committed_cseqs): NAK 65538, empty 408 does NOT sleep 50ms.
+        cdc.committed_watermark = 0; cdc.committed_consumer_seq = 0;
+        for cseq in 2..(2 + MAX_NATS_GAP_TRACKED as u64) { cdc.seen_in_flight_cseqs.insert(cseq, cseq); }
+        assert!(cdc.next_event().unwrap().is_none());
+        assert_eq!(naks.load(Ordering::Relaxed), 4);
+        let t0 = std::time::Instant::now();
+        assert!(cdc.next_event().unwrap().is_none());
+        assert!(t0.elapsed() < Duration::from_millis(45), "empty 408 at cap must not sleep 50ms: {:?}", t0.elapsed());
+
+        let bodies = pull_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 8);
+        assert!(bodies.iter().all(|b| b.contains("\"batch\":1")), "all cap pulls must request batch=1: {bodies:?}");
         stop.store(true, Ordering::Relaxed);
         drop(cdc);
         let _ = srv.join();

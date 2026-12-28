@@ -51,61 +51,48 @@ pub(super) struct ParsedAvroRecord {
     pub(super) arrow_schema: SchemaRef,
 }
 
-struct ParseCtx {
-    named: HashMap<String, Arc<AvroType>>,
-    parsed_nodes: usize,
-}
+struct ParseCtx { named: HashMap<String, Arc<AvroType>>, parsed_nodes: usize, top_record_name: String }
 
 impl ParseCtx {
     fn tick_node(&mut self, depth: usize) -> Result<(), ConnectorError> {
         if depth > MAX_AVRO_SCHEMA_DEPTH {
-            return Err(inv(format!(
-                "avro schema nesting depth exceeds limit ({MAX_AVRO_SCHEMA_DEPTH})"
-            )));
+            return Err(inv(format!("avro schema nesting depth exceeds limit ({MAX_AVRO_SCHEMA_DEPTH})")));
         }
         self.parsed_nodes = self.parsed_nodes.saturating_add(1);
         if self.parsed_nodes > MAX_AVRO_SCHEMA_NODES {
-            return Err(inv(format!(
-                "avro schema node count exceeds limit ({MAX_AVRO_SCHEMA_NODES})"
-            )));
+            return Err(inv(format!("avro schema node count exceeds limit ({MAX_AVRO_SCHEMA_NODES})")));
         }
         Ok(())
     }
 }
 
-pub(super) fn parse_top_level_record(schema_json: &str) -> Result<ParsedAvroRecord, ConnectorError> {
-    if schema_json.trim().is_empty() {
-        return Err(inv("avro schema JSON must be non-empty"));
+fn effective_ns_and_fqn(name: &str, explicit_ns: Option<&str>, enclosing_ns: &str) -> Result<(String, String), ConnectorError> {
+    if name.is_empty() { return Err(inv("avro named type missing 'name'")); }
+    if let Some((pkg, short)) = name.rsplit_once('.') {
+        if short.is_empty() || pkg.starts_with('.') || pkg.ends_with('.') || pkg.contains("..") {
+            return Err(inv(format!("invalid avro name '{name}'")));
+        }
+        return Ok((pkg.to_string(), if pkg.is_empty() { short.to_string() } else { name.to_string() }));
     }
-    let val: Value =
-        serde_json::from_str(schema_json).map_err(|e| inv(format!("invalid avro JSON: {e}")))?;
-    let obj = val
-        .as_object()
-        .ok_or_else(|| inv("avro top-level schema must be a JSON object"))?;
+    let ns = explicit_ns.unwrap_or(enclosing_ns);
+    let fqn = if ns.is_empty() { name.to_string() } else { format!("{ns}.{name}") };
+    Ok((ns.to_string(), fqn))
+}
+
+pub(super) fn parse_top_level_record(schema_json: &str) -> Result<ParsedAvroRecord, ConnectorError> {
+    if schema_json.trim().is_empty() { return Err(inv("avro schema JSON must be non-empty")); }
+    let val: Value = serde_json::from_str(schema_json).map_err(|e| inv(format!("invalid avro JSON: {e}")))?;
+    let obj = val.as_object().ok_or_else(|| inv("avro top-level schema must be a JSON object"))?;
     if obj.get("type").and_then(Value::as_str) != Some("record") {
         return Err(inv("avro top-level schema must be type=record"));
     }
-    let ns = obj.get("namespace").and_then(Value::as_str).unwrap_or("");
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
+    let name = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty())
         .ok_or_else(|| inv("avro record missing 'name'"))?;
-    let record_name = if ns.is_empty() || name.contains('.') {
-        name.to_string()
-    } else {
-        format!("{ns}.{name}")
-    };
-    let mut ctx = ParseCtx { named: HashMap::new(), parsed_nodes: 1 };
-    let fields = parse_record_fields(obj, ns, 1, &mut ctx)?;
+    let (eff_ns, record_name) = effective_ns_and_fqn(name, obj.get("namespace").and_then(Value::as_str), "")?;
+    let mut ctx = ParseCtx { named: HashMap::new(), parsed_nodes: 1, top_record_name: record_name.clone() };
+    let fields = parse_record_fields(obj, &eff_ns, 1, &mut ctx)?;
     validate_expanded_dag(&fields)?;
-    let af: Vec<Field> = fields
-        .iter()
-        .map(|(n, t)| {
-            let (dt, nu) = avro_to_arrow(t);
-            Field::new(n.clone(), dt, nu)
-        })
-        .collect();
+    let af: Vec<Field> = fields.iter().map(|(n, t)| { let (dt, nu) = avro_to_arrow(t); Field::new(n.clone(), dt, nu) }).collect();
     Ok(ParsedAvroRecord { record_name, fields, arrow_schema: Arc::new(Schema::new(af)) })
 }
 
@@ -177,7 +164,7 @@ fn parse_avro_type(
             o => (!ns.is_empty() && !o.contains('.'))
                 .then(|| ctx.named.get(&format!("{ns}.{o}")))
                 .flatten()
-                .or_else(|| ctx.named.get(o))
+                .or_else(|| ctx.named.get(o.strip_prefix('.').unwrap_or(o)))
                 .map(Arc::clone)
                 .ok_or_else(|| inv(format!("unknown avro type '{o}'"))),
         },
@@ -208,7 +195,16 @@ fn parse_avro_type(
                 return parse_avro_type(tval, ns, depth + 1, ctx);
             };
             let log = obj.get("logicalType").and_then(Value::as_str);
-            let cns = obj.get("namespace").and_then(Value::as_str).unwrap_or(ns);
+            let explicit_ns = obj.get("namespace").and_then(Value::as_str);
+            let named_info = if matches!(tn, "record" | "enum" | "fixed") {
+                match obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    Some(n) => Some(effective_ns_and_fqn(n, explicit_ns, ns)?),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let cns = named_info.as_ref().map_or_else(|| explicit_ns.unwrap_or(ns), |(e, _)| e.as_str());
             let dec = |fixed: Option<usize>| -> Result<AvroType, ConnectorError> {
                 let p = obj
                     .get("precision")
@@ -274,12 +270,10 @@ fn parse_avro_type(
                 }
                 (prim, _) => parse_avro_type(&Value::String(prim.to_string()), cns, depth + 1, ctx)?,
             };
-            if let Some(n) = obj.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                let fqn = if !n.contains('.') && !cns.is_empty() {
-                    format!("{cns}.{n}")
-                } else {
-                    n.to_string()
-                };
+            if let Some((_, fqn)) = named_info {
+                if ctx.named.contains_key(&fqn) || fqn == ctx.top_record_name {
+                    return Err(inv(format!("duplicate avro named type '{fqn}'")));
+                }
                 ctx.named.insert(fqn, Arc::clone(&ty));
             }
             Ok(ty)
@@ -456,6 +450,68 @@ mod tests {
             let cb = ChangelogBatch::from_deltaring(DeltaBatch::try_new(env, rb, None, None).unwrap())
                 .with_row_kinds(ScalarBuffer::from(vec![RowKind::Insert as u8]));
             assert!(codec.encode_batch(&cb, &[]).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn r7_sn_4_dotted_named_type_overrides_enclosing_ns_and_rejects_duplicate_fqn() {
+        // Nested dotted record name sets effective namespace for child enum Tag;
+        // sibling com.root.Tag does not collide or shadow it.
+        let s = r#"{
+            "type": "record", "namespace": "com.root", "name": "Root",
+            "fields": [
+                {"name": "o", "type": {"type": "record", "namespace": "com.ignored", "name": "com.other.Outer", "fields": [
+                    {"name": "t", "type": {"type": "enum", "name": "Tag", "symbols": ["OTHER"]}}
+                ]}},
+                {"name": "ref_other", "type": "com.other.Tag"},
+                {"name": "root_tag", "type": {"type": "enum", "name": "Tag", "symbols": ["ROOT"]}},
+                {"name": "bare", "type": {"type": "record", "namespace": "com.ignored", "name": ".Bare", "fields": [
+                    {"name": "bt", "type": {"type": "enum", "name": "BareTag", "symbols": ["B0"]}}
+                ]}},
+                {"name": "ref_bare", "type": ".BareTag"}
+            ]
+        }"#;
+        let parsed = parse_top_level_record(s).expect("dotted namespace override valid");
+        match parsed.fields[1].1.as_ref() {
+            AvroType::Enum(syms) => assert_eq!(syms, &vec!["OTHER".to_string()]),
+            other => panic!("expected OTHER enum, got {other:?}"),
+        }
+        match parsed.fields[2].1.as_ref() {
+            AvroType::Enum(syms) => assert_eq!(syms, &vec!["ROOT".to_string()]),
+            other => panic!("expected ROOT enum, got {other:?}"),
+        }
+        match parsed.fields[4].1.as_ref() {
+            AvroType::Enum(syms) => assert_eq!(syms, &vec!["B0".to_string()]),
+            other => panic!("expected B0 enum, got {other:?}"),
+        }
+
+        // Trailing dot and empty segment rejected.
+        for bad in [
+            r#"{"type":"record","name":"com.bad.","fields":[]}"#,
+            r#"{"type":"record","name":"com..bad","fields":[]}"#,
+            r#"{"type":"record","name":".","fields":[]}"#,
+            // Explicit null-namespace override on child type places it in root namespace (no collision with com.root.Dup).
+            // Duplicate FQN rejected (both sibling dup and top-level redefinition).
+            r#"{"type":"record","namespace":"com.a","name":"R","fields":[
+                {"name":"x","type":{"type":"enum","name":"E","symbols":["A"]}},
+                {"name":"y","type":{"type":"enum","name":"E","symbols":["B"]}}
+            ]}"#,
+            r#"{"type":"record","namespace":"com.a","name":"R","fields":[
+                {"name":"x","type":{"type":"enum","name":"com.a.R","symbols":["A"]}}
+            ]}"#,
+        ] {
+            assert!(parse_top_level_record(bad).is_err(), "expected error for {bad}");
+        }
+        // Explicit namespace "" overrides enclosing namespace cleanly.
+        let null_ns = r#"{"type":"record","namespace":"com.root","name":"R","fields":[
+            {"name":"a","type":{"type":"enum","name":"E","symbols":["ROOT"]}},
+            {"name":"b","type":{"type":"enum","namespace":"","name":"E","symbols":["NULL"]}},
+            {"name":"c","type":".E"}
+        ]}"#;
+        let parsed_null = parse_top_level_record(null_ns).expect("null namespace override valid");
+        match parsed_null.fields[2].1.as_ref() {
+            AvroType::Enum(syms) => assert_eq!(syms, &vec!["NULL".to_string()]),
+            other => panic!("expected NULL enum, got {other:?}"),
         }
     }
 }

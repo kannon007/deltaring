@@ -26,9 +26,7 @@ pub(crate) use redirect_guard::same_http_origin;
 #[cfg(any(test, feature = "cloud_dw", feature = "olap"))]
 pub(crate) use redirect_guard::validate_followup_url;
 pub use scrub::MAX_HTTP_ERROR_SNIPPET_BYTES;
-#[cfg(any(feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
-pub(crate) use scrub::collect_url_secrets;
-pub(crate) use scrub::{sanitize_http_error_snippet, scrub_error_text};
+pub(crate) use scrub::{collect_url_secrets, sanitize_http_error_snippet, scrub_error_text};
 
 pub const DEFAULT_HTTP_MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 

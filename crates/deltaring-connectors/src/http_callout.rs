@@ -12,7 +12,7 @@ use ureq::Agent;
 
 use crate::auth_crypto::base64_decode;
 use crate::error::LakehouseError;
-use crate::http_sync::{parse_http_url, read_ureq_response, HttpResponse};
+use crate::http_sync::{collect_url_secrets, parse_http_url, read_ureq_response, scrub_error_text, HttpResponse};
 
 pub const DEFAULT_CALLOUT_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_CALLOUT_BATCH_SIZE: usize = 64;
@@ -56,16 +56,71 @@ impl HttpCalloutConfig {
     }
 }
 
+#[derive(Clone)]
+struct ScrubSecrets(Vec<String>);
+
+impl std::fmt::Debug for ScrubSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[REDACTED; count={}]", self.0.len())
+    }
+}
+
+impl ScrubSecrets {
+    fn build(url: &str, auth_header: Option<&RedactedString>) -> Self {
+        let mut raw = Vec::new();
+        collect_url_secrets(url, &mut raw);
+        if let Some(auth) = auth_header {
+            let v = auth.as_str();
+            if !v.is_empty() {
+                raw.push(v.to_string());
+                if let Some((_, suffix)) = v.split_once(char::is_whitespace) {
+                    let tok = suffix.trim();
+                    if !tok.is_empty() { raw.push(tok.to_string()); }
+                }
+            }
+        }
+        raw.retain(|s| !s.is_empty());
+        raw.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        raw.dedup();
+        Self(raw)
+    }
+
+    fn scrub(&self, msg: String) -> String {
+        let refs: Vec<&str> = self.0.iter().map(String::as_str).collect();
+        scrub_error_text(msg, &refs)
+    }
+}
+
 /// Pure-sync bounded pooled HTTP/HTTPS JSON micro-batch callout client with strict total-deadline enforcement.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SyncHttpCalloutClient {
     cfg: HttpCalloutConfig,
     url: String,
     agent: Agent,
+    secrets: ScrubSecrets,
+}
+
+impl std::fmt::Debug for SyncHttpCalloutClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncHttpCalloutClient")
+            .field("url", &self.secrets.scrub(self.url.clone()))
+            .field("response_field", &self.cfg.response_field)
+            .field("auth_header", &self.cfg.auth_header)
+            .field("connect_timeout", &self.cfg.connect_timeout)
+            .field("io_timeout", &self.cfg.io_timeout)
+            .field("total_timeout", &self.cfg.total_timeout)
+            .field("max_response_bytes", &self.cfg.max_response_bytes)
+            .field("batch_size", &self.cfg.batch_size)
+            .field("max_in_flight_batches", &self.cfg.max_in_flight_batches)
+            .field("tls", &self.cfg.tls)
+            .field("secrets", &self.secrets)
+            .finish()
+    }
 }
 
 impl SyncHttpCalloutClient {
     pub fn new(cfg: HttpCalloutConfig) -> Result<Self, LakehouseError> {
+        let secrets = ScrubSecrets::build(&cfg.url, cfg.auth_header.as_ref());
         let parsed = parse_http_url(&cfg.url)?;
         if parsed.path_and_query.contains('\r') || parsed.path_and_query.contains('\n') {
             return Err(LakehouseError::InvalidInput("CR/LF forbidden in callout URL path".into()));
@@ -92,7 +147,7 @@ impl SyncHttpCalloutClient {
         );
         if let Some(ref tls) = cfg.tls {
             tls.validate_for_http_url("callout", &url)
-                .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?;
+                .map_err(|e| LakehouseError::InvalidInput(secrets.scrub(e.to_string())))?;
         }
         let agent = build_ureq_agent(
             cfg.tls.as_ref(),
@@ -100,8 +155,8 @@ impl SyncHttpCalloutClient {
             cfg.io_timeout,
             Some(cfg.total_timeout),
         )
-        .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?;
-        Ok(Self { cfg, url, agent })
+        .map_err(|e| LakehouseError::InvalidInput(secrets.scrub(e.to_string())))?;
+        Ok(Self { cfg, url, agent, secrets })
     }
 
     pub fn config(&self) -> &HttpCalloutConfig { &self.cfg }
@@ -137,8 +192,11 @@ impl SyncHttpCalloutClient {
         }
         let resp = req
             .send(body)
-            .map_err(|e| LakehouseError::Transport(format!("HTTP callout failed: {e}")))?;
-        read_ureq_response(resp, false, self.cfg.max_response_bytes)
+            .map_err(|e| LakehouseError::Transport(self.secrets.scrub(format!("HTTP callout failed: {e}"))))?;
+        read_ureq_response(resp, false, self.cfg.max_response_bytes).map_err(|e| match e {
+            LakehouseError::Transport(m) => LakehouseError::Transport(self.secrets.scrub(m)),
+            other => LakehouseError::InvalidInput(self.secrets.scrub(other.to_string())),
+        })
     }
 }
 
@@ -198,5 +256,57 @@ mod tests {
 
         cfg.max_in_flight_batches = MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES + 1;
         assert!(matches!(SyncHttpCalloutClient::new(cfg), Err(LakehouseError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn r7_sn_6_callout_scrubs_url_and_auth_header_secrets_in_errors_and_debug() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let qtok = ["ephem", "query", "tok"].join("_");
+        let htok = ["ephem", "bearer", "tok"].join("_");
+        let mut cfg = HttpCalloutConfig::new(format!("http://{addr}/score?api_key={qtok}"));
+        cfg.auth_header = Some(RedactedString::new(format!("Bearer   {htok}")));
+        cfg.connect_timeout = Duration::from_millis(200);
+        cfg.io_timeout = Duration::from_millis(200);
+        cfg.total_timeout = Duration::from_millis(200);
+        let client = SyncHttpCalloutClient::new(cfg).unwrap();
+
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains(&qtok) && !dbg.contains(&htok), "Debug leaked secrets: {dbg}");
+        assert!(dbg.contains("REDACTED"), "Debug must show redaction: {dbg}");
+
+        let err = client
+            .call_json_batch(&["x".into()], &[Map::new()], CalloutValueKind::Float64)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, LakehouseError::Transport(_)));
+        assert!(!msg.contains(&qtok) && !msg.contains(&htok), "transport error leaked secrets: {msg}");
+
+        // Also test active loopback server reset during response body read.
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let saddr = srv.local_addr().unwrap();
+        let qtok2 = qtok.clone();
+        let h = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            if let Ok((mut s, _)) = srv.accept() {
+                let mut buf = [0u8; 512];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{qtok2}").as_bytes());
+                let _ = s.flush();
+                drop(s);
+            }
+        });
+        let mut cfg2 = HttpCalloutConfig::new(format!("http://{saddr}/score?api_key={qtok}"));
+        cfg2.auth_header = Some(RedactedString::new(format!("Bearer   {htok}")));
+        cfg2.io_timeout = Duration::from_millis(500);
+        cfg2.total_timeout = Duration::from_millis(500);
+        let client2 = SyncHttpCalloutClient::new(cfg2).unwrap();
+        let err2 = client2
+            .call_json_batch(&["x".into()], &[Map::new()], CalloutValueKind::Float64)
+            .unwrap_err();
+        let msg2 = err2.to_string();
+        assert!(!msg2.contains(&qtok) && !msg2.contains(&htok), "body read error leaked secrets: {msg2}");
+        let _ = h.join();
     }
 }

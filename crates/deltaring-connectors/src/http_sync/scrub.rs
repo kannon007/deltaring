@@ -9,7 +9,6 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(test, feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
 use crate::auth_crypto::base64_encode;
 
 /// Maximum error body snippet length included in HTTP transport/protocol diagnostics (`512B`).
@@ -21,7 +20,6 @@ const MIN_SCRUB_WINDOW_BYTES: usize = 65_536;
 const STOP_OUT_BYTES: usize = MAX_HTTP_ERROR_SNIPPET_BYTES + 4;
 
 /// Lossily percent-decodes `%XX` byte escapes into UTF-8 (preserving literal `+` and malformed `%`).
-#[cfg(any(test, feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
 pub(crate) fn percent_decode_lossy(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -40,7 +38,6 @@ pub(crate) fn percent_decode_lossy(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(any(test, feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
 #[inline]
 fn hex_nibble(b: u8) -> Option<u8> {
     match b {
@@ -51,7 +48,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-#[cfg(any(test, feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
 #[inline]
 fn looks_secret_key(key: &str) -> bool {
     let kl = key.to_ascii_lowercase();
@@ -66,7 +62,6 @@ fn looks_secret_key(key: &str) -> bool {
 }
 
 /// Collects raw and percent-decoded userinfo and query-string secrets from a URL.
-#[cfg(any(test, feature = "formats", feature = "http_sink", feature = "search", feature = "lakehouse"))]
 pub(crate) fn collect_url_secrets(raw_url: &str, secrets: &mut Vec<String>) {
     let t = raw_url.trim();
     if t.is_empty() {

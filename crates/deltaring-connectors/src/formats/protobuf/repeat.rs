@@ -47,12 +47,9 @@ pub(super) fn is_map_entry_field(
         })
 }
 
-fn varint_len(mut v: usize) -> usize {
+fn varint_len_u64(mut v: u64) -> usize {
     let mut n = 1usize;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
-    }
+    while v >= 0x80 { v >>= 7; n += 1; }
     n
 }
 
@@ -66,7 +63,7 @@ pub(in crate::formats) fn append_map_entry_framed(
             return false;
         };
         let Some(next) = total
-            .checked_add(varint_len(raw.len()))
+            .checked_add(varint_len_u64(raw.len() as u64))
             .and_then(|n| n.checked_add(raw.len()))
             .filter(|&n| n <= MAX_PROTO_MAP_ENTRY_BYTES)
         else {
@@ -101,7 +98,7 @@ pub(in crate::formats) fn encode_map_entry_field(
     let mut total = 0usize;
     let mut charge = |len: usize| -> Result<(), ConnectorError> {
         total = total
-            .checked_add(varint_len(len))
+            .checked_add(varint_len_u64(len as u64))
             .and_then(|n| n.checked_add(len))
             .filter(|&n| n <= MAX_PROTO_MAP_ENTRY_BYTES)
             .ok_or_else(invalid)?;
@@ -263,23 +260,35 @@ pub(in crate::formats) fn encode_repeated_field(
             .ok_or_else(|| invalid("encoded field exceeds MAX_PROTO_FIELD_BYTES"))?;
         Ok(())
     };
-    if packable_scalar_wire_type(def.pb_type).is_some() {
-        let mut packed = Vec::new();
-        for v in items {
-            let before = packed.len();
-            encode_packed_scalar(&mut packed, v, def.pb_type, &invalid)?;
-            charge(packed.len().saturating_sub(before))?;
+    if let Some(elem_wt) = packable_scalar_wire_type(def.pb_type) {
+        if def.packed {
+            let mut packed = Vec::new();
+            for v in items {
+                let before = packed.len();
+                encode_packed_scalar(&mut packed, v, def.pb_type, &invalid)?;
+                charge(packed.len().saturating_sub(before))?;
+            }
+            write_varint(out, tag_base | 2);
+            write_varint(out, packed.len() as u64);
+            out.extend_from_slice(&packed);
+        } else {
+            let (tag_val, mut elem) = (tag_base | u64::from(elem_wt), Vec::with_capacity(10));
+            let tag_len = varint_len_u64(tag_val);
+            for v in items {
+                elem.clear();
+                encode_packed_scalar(&mut elem, v, def.pb_type, &invalid)?;
+                charge(tag_len.saturating_add(elem.len()))?;
+                write_varint(out, tag_val);
+                out.extend_from_slice(&elem);
+            }
         }
-        write_varint(out, tag_base | 2);
-        write_varint(out, packed.len() as u64);
-        out.extend_from_slice(&packed);
         return Ok(());
     }
     match def.pb_type {
         PbType::String => {
             for v in items {
                 let st = v.as_str().ok_or_else(|| invalid("expected string element"))?;
-                charge(varint_len(st.len()).saturating_add(st.len()))?;
+                charge(varint_len_u64(st.len() as u64).saturating_add(st.len()))?;
                 write_varint(out, tag_base | 2);
                 write_varint(out, st.len() as u64);
                 out.extend_from_slice(st.as_bytes());
@@ -291,7 +300,7 @@ pub(in crate::formats) fn encode_repeated_field(
                 let st = v.as_str().ok_or_else(|| invalid("expected hex/base64 string element"))?;
                 let bytes = parse_binary_text(st)
                     .ok_or_else(|| invalid("invalid hex/base64 bytes element"))?;
-                charge(varint_len(bytes.len()).saturating_add(bytes.len()))?;
+                charge(varint_len_u64(bytes.len() as u64).saturating_add(bytes.len()))?;
                 write_varint(out, tag_base | 2);
                 write_varint(out, bytes.len() as u64);
                 out.extend_from_slice(&bytes);

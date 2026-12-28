@@ -75,7 +75,14 @@ pub(crate) fn lower_window_agg_plan(
             DfExpr::Column(c) => key_cols.push(c.name.clone()),
             DfExpr::ScalarFunction(sf) => {
                 let fn_name = sf.func.name().to_ascii_lowercase();
-                if fn_name == "tumble" && sf.args.len() == 2 {
+                let is_tumble = fn_name == "tumble" && sf.args.len() == 2;
+                let is_hop = fn_name == "hop" && sf.args.len() == 3;
+                if (is_tumble || is_hop) && win_spec.is_some() {
+                    return Err(PlanError::SqlCompile(
+                        "event-time window GROUP BY supports at most one TUMBLE or HOP window expression".into(),
+                    ));
+                }
+                if is_tumble {
                     let DfExpr::Column(ts_c) = &sf.args[0] else {
                         return Err(PlanError::SqlCompile("TUMBLE first arg must be timestamp column".into()));
                     };
@@ -85,7 +92,7 @@ pub(crate) fn lower_window_agg_plan(
                         .data_type();
                     let size = extract_duration_literal(&sf.args[1], ts_dt)?;
                     win_spec = Some((ts_c.name.clone(), WindowKind::Tumbling { size }));
-                } else if fn_name == "hop" && sf.args.len() == 3 {
+                } else if is_hop {
                     let DfExpr::Column(ts_c) = &sf.args[0] else {
                         return Err(PlanError::SqlCompile("HOP first arg must be timestamp column".into()));
                     };

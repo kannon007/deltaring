@@ -56,18 +56,18 @@ where
         let Some(meta) = prev else {
             let ice_schema = IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: ice_fields };
             let (_, pspec, _) = resolve_partition_fields(&ice_schema, partition_specs)?;
-            match client.create_table(&table_id.namespace, &table_id.name, &ice_schema, Some(&pspec), location_opt) {
-                Ok(resp) => {
+            match client.create_table_classified(&table_id.namespace, &table_id.name, &ice_schema, Some(&pspec), location_opt)? {
+                Some(resp) => {
                     on_loaded(&resp)?;
                     return Ok(resp.metadata);
                 }
-                Err(LakehouseError::Transport(ref msg))
-                    if msg.contains("HTTP 409") && attempt + 1 < max_retries =>
-                {
+                None if attempt + 1 < max_retries => {
                     *last_conflict_retries += 1;
                     continue;
                 }
-                Err(e) => return Err(e),
+                None => {
+                    return Err(LakehouseError::OptimisticLockConflict { expected_version: 0, next_version: 1 });
+                }
             }
         };
         if meta

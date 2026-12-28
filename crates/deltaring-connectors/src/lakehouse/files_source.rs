@@ -31,8 +31,9 @@ use crate::lakehouse::files_source_util::{
     build_file_decode_schema, first_jsonl_keys, ActiveCsvFile,
 };
 use crate::lakehouse::files_source_util::{
-    extract_files_resume_cursor, glob_match, inc_sort_key, infer_csv_schema, infer_jsonl_schema,
-    normalize_view_schema, strip_prefix_for_hive, FilesIncrementalCursor, FilesSplitCursor,
+    extract_files_resume_cursor, glob_match, infer_csv_schema, infer_jsonl_schema,
+    normalize_view_schema, strip_prefix_for_hive, FilesEmitTracker, FilesIncrementalCursor,
+    FilesSplitCursor,
 };
 use crate::lakehouse::storage::{normalize_list_prefix, ObjectMetaInfo, SyncObjectBackend};
 
@@ -51,6 +52,7 @@ pub struct ObjectStoreFilesSource {
     backend: Arc<dyn SyncObjectBackend>, cfg: ObjectStoreFilesSourceConfig,
     norm_hive_prefix: String, infer_hive_partitions: bool,
     incremental_mode: bool, incremental_cursor: Option<FilesIncrementalCursor>,
+    emit_tracker: FilesEmitTracker,
     discovered_objects: Option<Vec<ObjectMetaInfo>>, scan_hint: usize,
     last_emitted_split_cursor: Option<Vec<u8>>, fallback_schema_key: Option<String>,
     cached_schema: Option<SchemaRef>, prefetched_first: Option<(String, Vec<u8>)>,
@@ -80,7 +82,8 @@ impl ObjectStoreFilesSource {
         let norm_hive_prefix = cfg.prefix.replace('\\', "/").trim_matches('/').to_string();
         Self {
             backend, cfg, norm_hive_prefix, infer_hive_partitions: false, incremental_mode: false,
-            incremental_cursor: None, discovered_objects: None, scan_hint: 0,
+            incremental_cursor: None, emit_tracker: FilesEmitTracker::default(),
+            discovered_objects: None, scan_hint: 0,
             last_emitted_split_cursor: None, fallback_schema_key: None,
             cached_schema: None, prefetched_first: None,
         }
@@ -311,8 +314,11 @@ impl SplitEnumerator for ObjectStoreFilesSource {
         if !self.incremental_mode && parsed_cur.as_ref().is_some_and(|c| c.is_incremental || c.incremental.is_some()) {
             self.incremental_mode = true;
             self.discovered_objects = None; self.scan_hint = 0; self.last_emitted_split_cursor = None;
+            self.emit_tracker.clear();
         }
         let same_as_last = cursor.is_some() && cursor.map(|c| c.0.as_slice()) == self.last_emitted_split_cursor.as_deref();
+        let warm_v2_cur = parsed_cur.as_ref().filter(|sc| sc.v == 2 && sc.incremental.is_none() && self.emit_tracker.match_emit_seq(sc).is_some())
+            .map(|sc| (sc.last_key.clone(), sc.last_mtime_ms));
         let base_inc = self.incremental_mode.then(|| {
             parsed_cur.as_ref().and_then(|c| c.incremental.clone())
                 .or_else(|| self.incremental_cursor.clone()).unwrap_or_else(FilesIncrementalCursor::new_v3)
@@ -322,11 +328,8 @@ impl SplitEnumerator for ObjectStoreFilesSource {
         let found_idx = if let Some(ref inc) = base_inc {
             let start_idx = if same_as_last {
                 scan_hint
-            } else if let Some(sc) = parsed_cur.as_ref().filter(|c| c.v == 2 && c.incremental.is_none()) {
-                if inc.is_new_object(&sc.last_key, sc.last_mtime_ms) {
-                    let target = inc_sort_key(&sc.last_key, sc.last_mtime_ms);
-                    objs.partition_point(|m| inc_sort_key(&m.key, m.last_modified_ms) <= target)
-                } else { 0 }
+            } else if let Some((ref lk, lm)) = warm_v2_cur {
+                objs.iter().position(|m| m.key == *lk && m.last_modified_ms == lm).map_or(0, |i| i + 1)
             } else { 0 };
             objs.get(start_idx..).and_then(|sl| sl.iter().position(|m| inc.is_new_object(&m.key, m.last_modified_ms))).map(|rel| start_idx + rel)
         } else {
@@ -335,11 +338,13 @@ impl SplitEnumerator for ObjectStoreFilesSource {
         };
         let Some(idx) = found_idx else { return Ok(None); };
         let obj = objs[idx].clone();
+        let emit_seq = self.incremental_mode.then(|| self.emit_tracker.record_emitted(&obj.key, obj.last_modified_ms));
         let next_cur_bytes = serde_json::to_vec(&FilesSplitCursor {
             v: 2,
             last_key: obj.key.clone(),
             last_mtime_ms: if self.incremental_mode { obj.last_modified_ms } else { None },
             is_incremental: self.incremental_mode,
+            emit_seq,
             incremental: None,
         })
         .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
@@ -360,11 +365,12 @@ impl SplitEnumerator for ObjectStoreFilesSource {
         self.incremental_mode = true;
         self.incremental_cursor = since.map(FilesIncrementalCursor::from_opaque).transpose()?;
         self.discovered_objects = None; self.scan_hint = 0; self.last_emitted_split_cursor = None;
+        self.emit_tracker.clear();
         self.fallback_schema_key = None; self.prefetched_first = None;
         Ok(())
     }
     fn extract_incremental_resume_cursor(&self, cursor: &SplitCursor) -> Option<OpaqueCursor> {
-        extract_files_resume_cursor(&cursor.0, self.incremental_cursor.as_ref(), self.discovered_objects.as_deref())
+        extract_files_resume_cursor(&cursor.0, self.incremental_cursor.as_ref(), &self.emit_tracker)
     }
 }
 

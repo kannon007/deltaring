@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "formats")]
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_connector::{ConnectorError, OpaqueCursor};
@@ -19,7 +19,6 @@ use crate::auth_crypto::{hex_lower, sha256_digest};
 use crate::error::LakehouseError;
 #[cfg(feature = "formats")]
 use crate::lakehouse::files_hive::parse_hive_path_segments;
-use crate::lakehouse::storage::ObjectMetaInfo;
 
 #[cfg(feature = "formats")]
 pub(crate) use csv::ActiveCsvFile;
@@ -34,18 +33,75 @@ pub(crate) struct FilesSplitCursor {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_incremental: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emit_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental: Option<FilesIncrementalCursor>,
 }
 
-#[inline]
-pub(crate) fn inc_sort_key(key: &str, mtime_ms: Option<i64>) -> (i64, &str) {
-    (mtime_ms.unwrap_or(i64::MIN), key)
+/// Append-only emission ledger backing `O(1)` `v: 2` incremental `SplitCursor`s with lossless
+/// warm mid-poll resume extraction (never reconstructing seen keys from `discovered_objects`).
+#[derive(Default)]
+pub(crate) struct FilesEmitTracker {
+    emitted_log: Vec<(String, String, Option<i64>)>,
+    key_to_seq: HashMap<String, u64>,
+    cached_inc: Mutex<Option<(u64, FilesIncrementalCursor)>>,
+}
+
+impl FilesEmitTracker {
+    pub(crate) fn clear(&mut self) {
+        self.emitted_log.clear();
+        self.key_to_seq.clear();
+        *self.cached_inc.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn record_emitted(&mut self, key: &str, mtime_ms: Option<i64>) -> u64 {
+        if let Some(&seq) = self.key_to_seq.get(key) {
+            let idx = (seq - 1) as usize;
+            if self.emitted_log.get(idx).is_some_and(|(_, _, mt)| *mt == mtime_ms) {
+                return seq;
+            }
+        }
+        let seq = self.emitted_log.len() as u64 + 1;
+        self.emitted_log.push((key.to_string(), key_hash128_hex(key), mtime_ms));
+        self.key_to_seq.insert(key.to_string(), seq);
+        seq
+    }
+
+    pub(crate) fn match_emit_seq(&self, sc: &FilesSplitCursor) -> Option<u64> {
+        let seq = sc.emit_seq?;
+        let idx = usize::try_from(seq.checked_sub(1)?).ok()?;
+        let (k, _, mt) = self.emitted_log.get(idx)?;
+        (k == &sc.last_key && *mt == sc.last_mtime_ms).then_some(seq)
+    }
+
+    fn build_resume_cursor(
+        &self,
+        seq: u64,
+        base_inc: Option<&FilesIncrementalCursor>,
+    ) -> Option<OpaqueCursor> {
+        let seq_usize = usize::try_from(seq).ok()?;
+        if seq_usize > self.emitted_log.len() {
+            return None;
+        }
+        let mut guard = self.cached_inc.lock().unwrap_or_else(|e| e.into_inner());
+        let (start, mut inc) = match guard.as_ref() {
+            Some((cached_seq, cached)) if *cached_seq <= seq => {
+                (usize::try_from(*cached_seq).ok()?, cached.clone())
+            }
+            _ => (0usize, base_inc.cloned().unwrap_or_else(FilesIncrementalCursor::new_v3)),
+        };
+        for (k, h, mt) in &self.emitted_log[start..seq_usize] {
+            inc.record_object_with_hash(k, h, *mt).ok()?;
+        }
+        *guard = Some((seq, inc.clone()));
+        inc.to_opaque().ok()
+    }
 }
 
 pub(crate) fn extract_files_resume_cursor(
     cursor_bytes: &[u8],
     base_inc: Option<&FilesIncrementalCursor>,
-    discovered: Option<&[ObjectMetaInfo]>,
+    tracker: &FilesEmitTracker,
 ) -> Option<OpaqueCursor> {
     let parsed: FilesSplitCursor = serde_json::from_slice(cursor_bytes).ok()?;
     if parsed.v == 1 {
@@ -54,15 +110,8 @@ pub(crate) fn extract_files_resume_cursor(
     if parsed.v != 2 || !parsed.is_incremental {
         return None;
     }
-    let mut inc = base_inc.cloned().unwrap_or_else(FilesIncrementalCursor::new_v3);
-    if let Some(objs) = discovered {
-        let target = inc_sort_key(&parsed.last_key, parsed.last_mtime_ms);
-        for m in objs.iter().take_while(|m| inc_sort_key(&m.key, m.last_modified_ms) <= target) {
-            inc.record_object(&m.key, m.last_modified_ms).ok()?;
-        }
-    }
-    inc.record_object(&parsed.last_key, parsed.last_mtime_ms).ok()?;
-    inc.to_opaque().ok()
+    let seq = tracker.match_emit_seq(&parsed)?;
+    tracker.build_resume_cursor(seq, base_inc)
 }
 
 /// Strips `norm_prefix` at a segment boundary (`prefix/`), normalizing backslashes to `/`.
@@ -190,32 +239,41 @@ impl FilesIncrementalCursor {
         key: &str,
         last_modified_ms: Option<i64>,
     ) -> Result<(), ConnectorError> {
-        self.v = 3;
         let h = key_hash128_hex(key);
+        self.record_object_with_hash(key, &h, last_modified_ms)
+    }
+
+    pub(crate) fn record_object_with_hash(
+        &mut self,
+        _key: &str,
+        h: &str,
+        last_modified_ms: Option<i64>,
+    ) -> Result<(), ConnectorError> {
+        self.v = 3;
         match last_modified_ms {
             Some(mtime_ms) => {
                 self.advance_high_water_mtime(mtime_ms);
                 let hw = self.high_water_mtime_ms.unwrap_or(mtime_ms);
                 if mtime_ms >= hw.saturating_sub(MTIME_SKEW_WINDOW_MS) {
-                    if !self.seen_in_window.contains_key(&h)
+                    if !self.seen_in_window.contains_key(h)
                         && self.seen_in_window.len() >= MAX_TRACKED_KEYS_PER_WINDOW
                     {
                         return Err(ConnectorError::PreflightRejected(format!(
                             "files incremental cursor exceeded {MAX_TRACKED_KEYS_PER_WINDOW} keys within the 60s mtime skew window"
                         )));
                     }
-                    self.seen_in_window.insert(h, mtime_ms);
+                    self.seen_in_window.insert(h.to_string(), mtime_ms);
                 }
             }
             None => {
-                if !self.seen_hashes.contains(&h)
+                if !self.seen_hashes.contains(h)
                     && self.seen_hashes.len() >= MAX_TRACKED_KEYS_PER_WINDOW
                 {
                     return Err(ConnectorError::PreflightRejected(format!(
                         "files incremental cursor exceeded {MAX_TRACKED_KEYS_PER_WINDOW} tracked keys without last_modified_ms"
                     )));
                 }
-                self.seen_hashes.insert(h);
+                self.seen_hashes.insert(h.to_string());
             }
         }
         Ok(())

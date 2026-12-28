@@ -296,6 +296,13 @@ impl BigQueryClient {
                     if stalls > 3 { return Err(ConnectorError::Transport("BigQuery resumable upload stalled on 308".into())); }
                 } else { stalls = 0; off = next_off; }
                 if off < total { continue; }
+                let probe_rng = format!("bytes */{total}");
+                for _ in 0..3 {
+                    let (pr, ptok) = self.send_bq(BqMethod::Put, &session, &[("Content-Range", &probe_rng)], b"")?;
+                    if pr.status == 308 { continue; }
+                    return self.finalize_job(job_id, "upload_resumable_put", &pr, &ptok);
+                }
+                return Err(ConnectorError::Transport("BigQuery resumable upload remained 308 after final bytes".into()));
             }
             return self.finalize_job(job_id, "upload_resumable_put", &resp, &tok);
         }

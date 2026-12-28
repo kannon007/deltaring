@@ -8,7 +8,7 @@
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use deltaring_connector::{
     IcebergRestAuthMode, IcebergRestSinkConfig, IcebergRestSourceConfig, RedactedString,
@@ -26,8 +26,9 @@ pub use crate::lakehouse::iceberg_rest_vended::{
 use crate::lakehouse::s3_auth::S3CredProvider;
 use crate::lakehouse::s3_sigv4::{format_amz_date, is_expired_token_response, sign_aws_v4};
 
-const OAUTH2_REFRESH_SKEW_SECS: i64 = 60;
+const OAUTH2_REFRESH_SKEW_SECS: u64 = 60;
 const DEFAULT_OAUTH2_TTL_SECS: i64 = 3600;
+const MAX_OAUTH2_TTL_SECS: i64 = 86_400;
 
 /// OAuth2 Client Credentials parameters for Iceberg REST catalogs (Polaris, Lakekeeper, Unity).
 #[derive(Clone)]
@@ -60,14 +61,14 @@ pub struct SigV4RestConfig {
 #[derive(Clone)]
 struct CachedOAuthToken {
     access_token: String,
-    expires_at_secs: i64,
+    expires_at: Instant,
 }
 
 impl fmt::Debug for CachedOAuthToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CachedOAuthToken")
             .field("access_token", &"[REDACTED]")
-            .field("expires_at_secs", &self.expires_at_secs)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -268,23 +269,21 @@ impl RestAuthProvider {
 }
 
 fn resolve_oauth2_token(st: &OAuth2State) -> Result<String, LakehouseError> {
-    let now = now_unix_secs();
+    let skew = Duration::from_secs(OAUTH2_REFRESH_SKEW_SECS);
+    let is_fresh = |entry: &CachedOAuthToken, now: Instant| {
+        now.checked_add(skew).is_some_and(|t| t < entry.expires_at)
+    };
     {
         let guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref entry) = guard.entry {
-            if now.saturating_add(OAUTH2_REFRESH_SKEW_SECS) < entry.expires_at_secs {
-                return Ok(entry.access_token.clone());
-            }
+            if is_fresh(entry, Instant::now()) { return Ok(entry.access_token.clone()); }
         }
     }
     let _refresh_guard = st.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
     let pre_fetch_gen = {
-        let now2 = now_unix_secs();
         let guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref entry) = guard.entry {
-            if now2.saturating_add(OAUTH2_REFRESH_SKEW_SECS) < entry.expires_at_secs {
-                return Ok(entry.access_token.clone());
-            }
+            if is_fresh(entry, Instant::now()) { return Ok(entry.access_token.clone()); }
         }
         guard.generation
     };
@@ -298,27 +297,28 @@ fn resolve_oauth2_token(st: &OAuth2State) -> Result<String, LakehouseError> {
         form.push_str("&scope=");
         form.push_str(&uri_encode_component(scope));
     }
+    let req_started = Instant::now();
     let resp = st.http.send(
         HttpMethod::Post, &st.cfg.token_uri, &HttpAuth::None,
         &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")],
         form.as_bytes(),
-    ).map_err(|e| LakehouseError::Transport(crate::auth_jwt::scrub_error_text(e.to_string(), &secrets)))?;
+    ).map_err(|e| LakehouseError::Transport(crate::http_sync::scrub_error_text(e.to_string(), &secrets)))?;
     if resp.status != 200 {
-        let snip = crate::auth_jwt::sanitize_http_error_snippet(&resp.body, &secrets);
+        let snip = crate::http_sync::sanitize_http_error_snippet(&resp.body, &secrets);
         return Err(LakehouseError::Transport(format!("Iceberg REST OAuth2 token fetch HTTP {}: {snip}", resp.status)));
     }
     let parsed: OAuthTokenResponse = serde_json::from_slice(&resp.body)?;
     if parsed.access_token.trim().is_empty() {
         return Err(LakehouseError::Transport("Iceberg REST OAuth2 response contained empty access_token".into()));
     }
-    let ttl = parsed.expires_in.unwrap_or(DEFAULT_OAUTH2_TTL_SECS).max(0);
-    let expires_at_secs = now_unix_secs().saturating_add(ttl);
+    let ttl_secs = parsed.expires_in.unwrap_or(DEFAULT_OAUTH2_TTL_SECS).clamp(0, MAX_OAUTH2_TTL_SECS) as u64;
+    let expires_at = req_started + Duration::from_secs(ttl_secs);
     {
         let mut guard = st.cache.lock().unwrap_or_else(|e| e.into_inner());
         if guard.generation == pre_fetch_gen {
             guard.entry = Some(CachedOAuthToken {
                 access_token: parsed.access_token.clone(),
-                expires_at_secs,
+                expires_at,
             });
             guard.generation = guard.generation.wrapping_add(1);
         }
@@ -382,7 +382,7 @@ mod tests {
         assert!(!dbg_cfg.contains("SUPER_SECRET_OAUTH_PW"));
         assert!(dbg_cfg.contains("[REDACTED]"));
 
-        let tok = CachedOAuthToken { access_token: "JWT_LIVE_TOKEN_999".into(), expires_at_secs: 1234 };
+        let tok = CachedOAuthToken { access_token: "JWT_LIVE_TOKEN_999".into(), expires_at: Instant::now() };
         let dbg_tok = format!("{tok:?}");
         assert!(!dbg_tok.contains("JWT_LIVE_TOKEN_999"));
         assert!(dbg_tok.contains("[REDACTED]"));

@@ -112,7 +112,13 @@ impl CheckpointFs for ObjectStoreCheckpointFs {
         self.backend
             .put(&dst_key, &bytes)
             .map_err(|e| map_lh_err("rename-put", &dst_key, e))?;
-        let _ = self.backend.delete(&src_key);
+        match self.backend.delete(&src_key) {
+            Ok(()) => {}
+            Err(LakehouseError::Io(ref e)) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => eprintln!(
+                "WARN: object-store checkpoint rename put '{dst_key}' succeeded but delete '{src_key}' failed: {e}"
+            ),
+        }
         Ok(())
     }
 

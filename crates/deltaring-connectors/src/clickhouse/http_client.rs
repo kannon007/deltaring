@@ -288,6 +288,9 @@ impl ClickHouseHttpClient {
         if wire_batches.is_empty() {
             return Ok(0);
         }
+        if dedup_token.is_some() && self.cached_caps.is_none() {
+            let _ = self.server_capabilities()?;
+        }
         let mut group_idx = 0usize;
         let mut start = 0usize;
         while start < wire_batches.len() {

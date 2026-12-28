@@ -120,7 +120,12 @@ fn scan_one_csv_record(raw: &[u8], pos: &mut usize, single_line_only: bool) -> O
         let nl_pos = *pos;
         let end = if nl_pos > start && raw[nl_pos - 1] == b'\r' { nl_pos - 1 } else { nl_pos };
         if *pos < raw.len() { *pos += 1; }
-        return Some(CsvScanOutcome::Record(start, end));
+        let quotes = raw[start..end].iter().filter(|&&b| b == b'"').count();
+        return Some(if quotes % 2 == 1 {
+            CsvScanOutcome::UnclosedQuoteLine(start, end)
+        } else {
+            CsvScanOutcome::Record(start, end)
+        });
     }
     let (mut in_quotes, mut first_nl) = (false, None::<usize>);
     while *pos < raw.len() {
@@ -155,13 +160,21 @@ fn make_unclosed_quote_dlq_batch(
     pipeline_id: u32,
     split_id: u64,
 ) -> Result<DeltaBatch, ConnectorError> {
-    let cols: Vec<ArrayRef> = decode_schema
+    let nullable_schema = Arc::new(Schema::new_with_metadata(
+        decode_schema
+            .fields()
+            .iter()
+            .map(|f| Arc::new(f.as_ref().clone().with_nullable(true)))
+            .collect::<Vec<_>>(),
+        decode_schema.metadata().clone(),
+    ));
+    let cols: Vec<ArrayRef> = nullable_schema
         .fields()
         .iter()
         .map(|f| new_null_array(f.data_type(), 1))
         .collect();
     let batch = RecordBatch::try_new_with_options(
-        Arc::clone(decode_schema),
+        nullable_schema,
         cols,
         &RecordBatchOptions::new().with_row_count(Some(1)),
     )?;
@@ -262,5 +275,39 @@ impl ActiveCsvFile {
             if self.inject_hive { db = inject_hive_into_delta_batch(db, &self.hive_key, target_schema)?; }
             return Ok(Some(db));
         }
+    }
+}
+
+#[cfg(all(test, feature = "formats"))]
+mod tests {
+    use super::*;
+    use arrow_array::Int64Array;
+
+    #[test]
+    fn r6_rl_5_single_line_only_isolates_odd_quote_and_keeps_valid_rows() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, false),
+        ]));
+        let raw = b"id,name\n\"odd_bad,x\n10,\"a\"\"b\"\n20,ok\n".to_vec();
+        let mut f = ActiveCsvFile::open(String::new(), raw, b',', true, None, &schema, false);
+        f.eof_unclosed_hits = 2; // Force `single_line_only = true` branch.
+
+        let mut dlq_rows = 0usize;
+        let mut valid_ids = Vec::new();
+        while let Some(db) = f.next_chunk(16, 1, 0, &schema).unwrap() {
+            let ids = db.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            for r in 0..db.payload.num_rows() {
+                if db.dlq_mask.as_ref().is_some_and(|m| m.value(r)) {
+                    assert!(db.payload.schema().field(0).is_nullable());
+                    assert!(db.payload.schema().field(1).is_nullable());
+                    dlq_rows += 1;
+                } else {
+                    valid_ids.push(ids.value(r));
+                }
+            }
+        }
+        assert_eq!(dlq_rows, 1);
+        assert_eq!(valid_ids, vec![10, 20]);
     }
 }

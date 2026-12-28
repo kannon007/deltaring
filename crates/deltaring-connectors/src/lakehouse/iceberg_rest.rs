@@ -369,24 +369,27 @@ impl TransactionalTableSink for IcebergRestSink {
             }
             None => return Ok(()),
         };
-        let (client, tid) = (self.client.clone(), self.table_id.clone());
-        let mut backend_opt = self.backend.clone();
-        let vended_be = self.vended_backend.clone();
-        let mut loaded_resp = None;
+        let (client, tid, opts) = (self.client.clone(), self.table_id.clone(), self.vended_opts.clone());
+        let backend_cell = std::cell::RefCell::new(self.backend.clone());
+        let vended_cell = std::cell::RefCell::new(self.vended_backend.clone());
         let retain = abort_remote_staged(
             &client, &tid, ep, expected_parent, from_memory, ambig_rels, &local_rels, &p.staged_rels,
             |loaded| {
-                if let Some(ref v) = vended_be {
-                    let _ = v.update_from_config(&loaded.metadata.location, &loaded.effective_storage_config());
+                let cfg = loaded.effective_storage_config();
+                let cur_vended = vended_cell.borrow().clone();
+                if let Some(v) = cur_vended {
+                    let _ = v.update_from_config(&loaded.metadata.location, &cfg);
+                } else if client.vended_credentials_enabled() || backend_cell.borrow().is_none() {
+                    if let Ok(Some(v)) = VendedS3Backend::try_new(client.clone(), &tid.namespace, &tid.name, &loaded.metadata.location, &cfg, opts.clone()) {
+                        *backend_cell.borrow_mut() = Some(Arc::clone(&v) as Arc<dyn SyncObjectBackend>);
+                        *vended_cell.borrow_mut() = Some(v);
+                    }
                 }
-                loaded_resp = Some(loaded.clone());
             },
-            || backend_opt.clone(),
+            || backend_cell.borrow().clone(),
         );
-        if let Some(resp) = loaded_resp {
-            if self.refresh_backend(&resp).is_ok() { backend_opt = self.backend.clone(); }
-        }
-        let _ = backend_opt;
+        self.backend = backend_cell.into_inner();
+        self.vended_backend = vended_cell.into_inner();
         self.last_ambiguous_attempt = retain;
         Ok(())
     }

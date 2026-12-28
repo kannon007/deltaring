@@ -42,7 +42,7 @@ fn collect_auth_secrets(auth_hdrs: &[(String, String)], out: &mut Vec<String>) {
 
 fn format_rest_http_error(ctx: &str, status: u16, body: &[u8], secrets: &[String]) -> LakehouseError {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    LakehouseError::Transport(format!("{ctx} HTTP {status}: {}", crate::auth_jwt::sanitize_http_error_snippet(body, &refs)))
+    LakehouseError::Transport(format!("{ctx} HTTP {status}: {}", crate::http_sync::sanitize_http_error_snippet(body, &refs)))
 }
 
 /// Splits a dot-delimited (or `\x1f`-delimited) Iceberg namespace into ordered levels.
@@ -112,13 +112,8 @@ impl IcebergRestClientConfig {
 }
 
 fn build_http_client(conn_ms: u64, io_ms: u64, tls: Option<TlsConfigSpec>) -> Result<SyncHttpClient, LakehouseError> {
-    SyncHttpClient::new(HttpClientConfig {
-        connect_timeout: Duration::from_millis(conn_ms.max(100)),
-        io_timeout: Duration::from_millis(io_ms.max(100)),
-        tls, ..HttpClientConfig::default()
-    })
+    SyncHttpClient::new(HttpClientConfig { connect_timeout: Duration::from_millis(conn_ms.max(100)), io_timeout: Duration::from_millis(io_ms.max(100)), tls, ..HttpClientConfig::default() })
 }
-
 fn is_sensitive_rest_config_key(key: &str) -> bool {
     let u = key.to_ascii_uppercase();
     ["SECRET", "TOKEN", "PASSWORD", "KEY", "CREDENTIAL", "AUTH"].iter().any(|p| u.contains(p))
@@ -267,13 +262,17 @@ impl IcebergRestClient {
         &self, method: HttpMethod, url: &str, extra_headers: &[(&str, &str)], body: &[u8],
     ) -> Result<(HttpResponse, Vec<String>), LakehouseError> {
         let mut secrets = Vec::new();
+        crate::http_sync::collect_url_secrets(url, &mut secrets);
         for attempt in 0..2 {
             let auth_hdrs = self.auth.headers_for_request(method, url, extra_headers, body)?;
             collect_auth_secrets(&auth_hdrs, &mut secrets);
             let mut all_hdrs: Vec<(&str, &str)> = Vec::with_capacity(extra_headers.len() + auth_hdrs.len());
             all_hdrs.extend_from_slice(extra_headers);
             for (k, v) in &auth_hdrs { all_hdrs.push((k.as_str(), v.as_str())); }
-            let resp = self.http.send(method, url, &HttpAuth::None, &all_hdrs, body)?;
+            let resp = self.http.send(method, url, &HttpAuth::None, &all_hdrs, body).map_err(|e| {
+                let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                LakehouseError::Transport(crate::http_sync::scrub_error_text(e.to_string(), &refs))
+            })?;
             if attempt == 0 && self.auth.should_retry_status(resp.status, &resp.body) { self.auth.invalidate(); continue; }
             return Ok((resp, secrets));
         }
@@ -307,15 +306,10 @@ impl IcebergRestClient {
         if resp.status != 200 { return Err(format_rest_http_error("Iceberg REST list namespaces", resp.status, &resp.body, &secrets)); }
         Ok(serde_json::from_slice::<ListNamespacesResponse>(&resp.body)?.namespaces)
     }
-
     pub fn namespace_exists(&self, namespace: &str) -> Result<bool, LakehouseError> {
         let url = self.api_url(&format!("namespaces/{}", encode_rest_namespace(namespace)));
         let (resp, secrets) = self.send_authed(HttpMethod::Get, &url, &[("Accept", "application/json")], b"")?;
-        match resp.status {
-            200 | 204 => Ok(true),
-            404 => Ok(false),
-            st => Err(format_rest_http_error(&format!("Iceberg REST namespace '{namespace}'"), st, &resp.body, &secrets)),
-        }
+        match resp.status { 200 | 204 => Ok(true), 404 => Ok(false), st => Err(format_rest_http_error(&format!("Iceberg REST namespace '{namespace}'"), st, &resp.body, &secrets)) }
     }
 
     pub fn ensure_namespace(&self, namespace: &str) -> Result<(), LakehouseError> {
@@ -344,10 +338,10 @@ impl IcebergRestClient {
         }
     }
 
-    pub fn create_table(
+    pub(crate) fn create_table_classified(
         &self, namespace: &str, table: &str, schema: &IcebergSchema,
         partition_spec: Option<&IcebergPartitionSpec>, location: Option<&str>,
-    ) -> Result<RestLoadTableResponse, LakehouseError> {
+    ) -> Result<Option<RestLoadTableResponse>, LakehouseError> {
         let _ = self.ensure_namespace(namespace);
         let url = self.api_url(&format!("namespaces/{}/tables", encode_rest_namespace(namespace)));
         let mut payload = json!({ "name": table, "schema": schema });
@@ -357,8 +351,13 @@ impl IcebergRestClient {
         let mut hdrs = vec![("Content-Type", "application/json"), ("Accept", "application/json")];
         if self.vended_credentials { hdrs.push(VENDED_DELEGATION_HDR); }
         let (resp, secrets) = self.send_authed(HttpMethod::Post, &url, &hdrs, &body)?;
-        if matches!(resp.status, 200 | 201) { return Ok(serde_json::from_slice(&resp.body)?); }
+        if matches!(resp.status, 200 | 201) { return Ok(Some(serde_json::from_slice(&resp.body)?)); }
+        if resp.status == 409 { return Ok(None); }
         Err(format_rest_http_error("Iceberg REST create table", resp.status, &resp.body, &secrets))
+    }
+
+    pub fn create_table(&self, ns: &str, tbl: &str, schema: &IcebergSchema, ps: Option<&IcebergPartitionSpec>, loc: Option<&str>) -> Result<RestLoadTableResponse, LakehouseError> {
+        self.create_table_classified(ns, tbl, schema, ps, loc)?.ok_or_else(|| LakehouseError::Transport("Iceberg REST create table HTTP 409: table already exists".into()))
     }
 
     pub(crate) fn commit_table_classified(
@@ -451,5 +450,43 @@ mod tests {
         let cat_dbg = format!("{cat:?}");
         assert!(!cat_dbg.contains(&ephem_st) && !cat_dbg.contains(&ephem_sk));
         assert!(cat_dbg.contains("wh1") && cat_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn create_table_classified_maps_409_without_substring_marker() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let ln = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = ln.local_addr().unwrap();
+        let th = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = ln.accept() else { break };
+                let (mut raw, mut buf) = (Vec::new(), [0u8; 2048]);
+                let hdr_end = loop {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break raw.len(); }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(p) = raw.windows(4).position(|w| w == b"\r\n\r\n") { break p + 4; }
+                };
+                let head = String::from_utf8_lossy(&raw[..hdr_end]).into_owned();
+                let cl: usize = head.lines().find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok()).flatten()
+                }).unwrap_or(0);
+                while raw.len() < hdr_end + cl {
+                    let n = s.read(&mut buf).unwrap_or(0);
+                    if n == 0 { break; }
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let (st, body) = if head.contains("/tables") { (409, "conflict") } else { (200, "{}") };
+                let _ = write!(s, "HTTP/1.1 {st} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = s.flush();
+            }
+        });
+        let cli = IcebergRestClient::connect_without_config_probe(IcebergRestClientConfig::new(format!("http://{addr}"))).unwrap();
+        let sc = IcebergSchema { schema_type: "struct".into(), schema_id: 0, fields: Vec::new() };
+        assert!(cli.create_table_classified("ns", "t", &sc, None, None).unwrap().is_none());
+        assert!(cli.create_table("ns", "t", &sc, None, None).is_err());
+        let _ = th.join();
     }
 }

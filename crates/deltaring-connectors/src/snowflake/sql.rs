@@ -77,25 +77,17 @@ pub fn validate_stage_location(external_stage: &str, stage_prefix: &str) -> Resu
     };
     let segs: Vec<&str> = stage_part.split('.').collect();
     if segs.is_empty() || segs.len() > 3 || !segs.iter().all(|s| is_plain_sf_ident(s)) {
-        return Err(ConnectorError::InvalidInput(
-            "Snowflake external_stage contains invalid identifier characters".into(),
-        ));
+        return Err(ConnectorError::InvalidInput("Snowflake external_stage contains invalid identifier characters".into()));
     }
     let mut loc = format!("@{}", segs.join("."));
     if let Some(ip) = inline_pfx.filter(|s| !s.is_empty()) {
-        if !is_valid_stage_subpath(ip) {
-            return Err(ConnectorError::InvalidInput("Snowflake external_stage contains invalid prefix".into()));
-        }
-        loc.push('/');
-        loc.push_str(ip);
+        if !is_valid_stage_subpath(ip) { return Err(ConnectorError::InvalidInput("Snowflake external_stage contains invalid prefix".into())); }
+        loc.push('/'); loc.push_str(ip);
     }
     let extra = stage_prefix.trim().trim_matches('/');
     if !extra.is_empty() {
-        if !is_valid_stage_subpath(extra) {
-            return Err(ConnectorError::InvalidInput("Snowflake stage_prefix contains invalid path characters".into()));
-        }
-        loc.push('/');
-        loc.push_str(extra);
+        if !is_valid_stage_subpath(extra) { return Err(ConnectorError::InvalidInput("Snowflake stage_prefix contains invalid path characters".into())); }
+        loc.push('/'); loc.push_str(extra);
     }
     Ok(loc)
 }
@@ -226,15 +218,38 @@ pub fn render_create_table_sql(
     format!("CREATE {kind} IF NOT EXISTS {} ({})", qualify_table(db, schema, table), defs.join(", "))
 }
 
+fn sf_logical_type_compatible(lt: LogicalType, to: &DataType) -> bool {
+    match lt {
+        LogicalType::Varchar(_) | LogicalType::Char(_) | LogicalType::DecimalVar => false,
+        LogicalType::UInt64 => matches!(to, DataType::UInt64),
+        LogicalType::TimestampLtz => matches!(to, DataType::Timestamp(_, Some(_))),
+        LogicalType::Json | LogicalType::Bson | LogicalType::Variant => matches!(to, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View),
+        _ => true,
+    }
+}
+
 /// Renders `ALTER TABLE` evolution statements for Snowflake online DDL.
 pub fn render_evolve_table_sql(db: &str, schema: &str, table: &str, actions: &[ColumnEvolution]) -> Vec<String> {
+    render_evolve_table_sql_with_schema(db, schema, table, None, actions)
+}
+
+/// Renders `ALTER TABLE` evolution statements while preserving compatible [`LogicalType`] metadata on `WidenType`.
+pub fn render_evolve_table_sql_with_schema(
+    db: &str, schema: &str, table: &str, existing: Option<&Schema>, actions: &[ColumnEvolution],
+) -> Vec<String> {
     let fq = qualify_table(db, schema, table);
     actions.iter().map(|act| match act {
         ColumnEvolution::AddColumn { field } => format!("ALTER TABLE {fq} ADD COLUMN {} {}", quote_snowflake_ident(field.name()), arrow_field_to_snowflake_sql(field)),
         ColumnEvolution::DropColumn { name } => format!("ALTER TABLE {fq} DROP COLUMN {}", quote_snowflake_ident(name)),
         ColumnEvolution::RenameColumn { from, to } => format!("ALTER TABLE {fq} RENAME COLUMN {} TO {}", quote_snowflake_ident(from), quote_snowflake_ident(to)),
         ColumnEvolution::RelaxNullable { name } => format!("ALTER TABLE {fq} ALTER COLUMN {} DROP NOT NULL", quote_snowflake_ident(name)),
-        ColumnEvolution::WidenType { name, to, .. } => format!("ALTER TABLE {fq} ALTER COLUMN {} SET DATA TYPE {}", quote_snowflake_ident(name), arrow_type_to_snowflake_sql(to)),
+        ColumnEvolution::WidenType { name, to, .. } => {
+            let mut f = Field::new(name, to.clone(), true);
+            if let Some(orig) = existing.and_then(|s| s.field_with_name(name).ok().or_else(|| s.fields().iter().find(|c| c.name().eq_ignore_ascii_case(name)).map(Arc::as_ref))) {
+                if extract_logical_type(orig).is_some_and(|lt| sf_logical_type_compatible(lt, to)) { f.set_metadata(orig.metadata().clone()); }
+            }
+            format!("ALTER TABLE {fq} ALTER COLUMN {} SET DATA TYPE {}", quote_snowflake_ident(name), arrow_field_to_snowflake_sql(&f))
+        }
         ColumnEvolution::WidenLength { name, to, .. } => format!("ALTER TABLE {fq} ALTER COLUMN {} SET DATA TYPE VARCHAR({to})", quote_snowflake_ident(name)),
     }).collect()
 }
@@ -317,7 +332,7 @@ fn render_merge_body(fq_target: &str, using_src: &str, fields: &[Arc<Field>], pk
         format!("EQUAL_NULL(t.{q}, s.{q})")
     }).collect::<Vec<_>>().join(" AND ");
     let non_pks: Vec<String> = fields.iter()
-        .filter(|f| !pk_columns.iter().any(|pk| pk.eq_ignore_ascii_case(f.name())))
+        .filter(|f| !pk_columns.iter().any(|pk| pk == f.name()))
         .map(|f| { let q = quote_snowflake_ident(f.name()); format!("t.{q} = s.{q}") })
         .collect();
     let ins_cols = fields.iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
@@ -346,9 +361,7 @@ pub fn render_delete_by_key_sql(db: &str, schema: &str, table: &str, pk_columns:
 pub fn try_render_copy_into_parquet_typed_sql(
     db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str, fields: &[Arc<Field>],
 ) -> Result<String, ConnectorError> {
-    if fields.is_empty() {
-        return try_render_copy_into_parquet_sql(db, schema, table, external_stage, stage_prefix);
-    }
+    if fields.is_empty() { return try_render_copy_into_parquet_sql(db, schema, table, external_stage, stage_prefix); }
     let mut loc = validate_stage_location(external_stage, stage_prefix)?;
     if !stage_prefix.trim().trim_matches('/').is_empty() { loc.push('/'); }
     let cols = fields.iter().map(|f| quote_snowflake_ident(f.name())).collect::<Vec<_>>().join(", ");
@@ -364,17 +377,10 @@ pub fn try_render_copy_into_parquet_typed_sql(
 }
 
 /// Validates stage/prefix and renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix/` SQL.
-pub fn try_render_copy_into_parquet_sql(
-    db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str,
-) -> Result<String, ConnectorError> {
+pub fn try_render_copy_into_parquet_sql(db: &str, schema: &str, table: &str, external_stage: &str, stage_prefix: &str) -> Result<String, ConnectorError> {
     let mut loc = validate_stage_location(external_stage, stage_prefix)?;
-    if !stage_prefix.trim().trim_matches('/').is_empty() {
-        loc.push('/');
-    }
-    Ok(format!(
-        "COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE",
-        qualify_table(db, schema, table)
-    ))
+    if !stage_prefix.trim().trim_matches('/').is_empty() { loc.push('/'); }
+    Ok(format!("COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE", qualify_table(db, schema, table)))
 }
 
 /// Renders Snowflake Parquet `COPY INTO ... FROM @stage/prefix/` SQL (quotes/sanitizes unsafe input
@@ -385,9 +391,7 @@ pub fn render_copy_into_parquet_sql(db: &str, schema: &str, table: &str, externa
     }
     let stg = quote_snowflake_ident(external_stage.trim().trim_start_matches('@'));
     let pfx: Vec<String> = stage_prefix.trim().trim_matches('/').split('/')
-        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-        .map(sanitize_stage_token)
-        .collect();
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..").map(sanitize_stage_token).collect();
     let loc = if pfx.is_empty() { format!("@{stg}") } else { format!("@{stg}/{}/", pfx.join("/")) };
     format!("COPY INTO {} FROM {loc} FILE_FORMAT = (TYPE = PARQUET) MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE", qualify_table(db, schema, table))
 }

@@ -72,14 +72,7 @@ fn validate_olap_ident(ident: &str) -> Result<&str, LakehouseError> {
 }
 
 pub(crate) fn is_valid_olap_hash_or_key_field(f: &Field) -> bool {
-    !matches!(
-        f.data_type(),
-        DataType::Float32
-            | DataType::Float64
-            | DataType::Binary
-            | DataType::LargeBinary
-            | DataType::BinaryView
-    )
+    !matches!(f.data_type(), DataType::Float32 | DataType::Float64 | DataType::Binary | DataType::LargeBinary | DataType::BinaryView)
 }
 
 /// Maps an Arrow [`Field`] (honoring [`LogicalType`]) to its native StarRocks / Doris SQL column type.
@@ -337,6 +330,10 @@ pub fn render_olap_alter_table_sql(
 
 /// Renders online OLAP `ALTER TABLE` statements, preserving `VARCHAR(1024)` for Doris/StarRocks
 /// key or hash columns and dropping incompatible `LogicalType` metadata on `WidenType`.
+fn find_field_ci<'a>(existing: Option<&'a Schema>, name: &str) -> Option<&'a Field> {
+    existing?.fields().iter().find(|f| f.name().eq_ignore_ascii_case(name)).map(std::sync::Arc::as_ref)
+}
+
 pub fn render_olap_alter_table_sql_with_keys(
     dialect: OlapDialect,
     database: &str,
@@ -357,7 +354,7 @@ pub fn render_olap_alter_table_sql_with_keys(
             }
             ColumnEvolution::WidenType { name, to, .. } => {
                 let cname = validate_olap_ident(name)?;
-                let orig = existing.and_then(|s| s.field_with_name(cname).ok());
+                let orig = find_field_ci(existing, cname);
                 let mut tmp = Field::new(cname, to.clone(), orig.is_none_or(|f| f.is_nullable()));
                 if let Some(o) = orig {
                     let mut meta = o.metadata().clone();
@@ -371,9 +368,9 @@ pub fn render_olap_alter_table_sql_with_keys(
                 stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {sql_ty} {null_kw}"));
             }
             ColumnEvolution::WidenLength { name, to, .. } => {
-                let cname = validate_olap_ident(name)?;
-                let null_kw = if existing.and_then(|s| s.field_with_name(cname).ok()).is_none_or(|f| f.is_nullable()) { "NULL" } else { "NOT NULL" };
-                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` VARCHAR({to}) {null_kw}"));
+                let (cname, ty) = (validate_olap_ident(name)?, if *to > 65_533 { "STRING".into() } else { format!("VARCHAR({to})") });
+                let null_kw = if find_field_ci(existing, cname).is_none_or(|f| f.is_nullable()) { "NULL" } else { "NOT NULL" };
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {ty} {null_kw}"));
             }
             ColumnEvolution::RenameColumn { from, to } => {
                 let (c_from, c_to) = (validate_olap_ident(from)?, validate_olap_ident(to)?);
@@ -381,7 +378,7 @@ pub fn render_olap_alter_table_sql_with_keys(
             }
             ColumnEvolution::RelaxNullable { name } => {
                 let cname = validate_olap_ident(name)?;
-                let orig = existing.and_then(|s| s.field_with_name(cname).ok()).ok_or_else(|| {
+                let orig = find_field_ci(existing, cname).ok_or_else(|| {
                     LakehouseError::InvalidInput(format!("RelaxNullable column '{cname}' missing from existing schema"))
                 })?;
                 let sql_ty = field_to_olap_sql(orig, dialect, is_key(cname))?;

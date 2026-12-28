@@ -562,7 +562,8 @@ mod tests {
         let pull_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
         let naks = Arc::new(AtomicUsize::new(0));
         let acks = Arc::new(AtomicUsize::new(0));
-        let pulls: Arc<Mutex<VecDeque<Vec<(u64, u64, &'static [u8])>>>> = Arc::new(Mutex::new(VecDeque::from(vec![
+        type PullBatch = Vec<(u64, u64, &'static [u8])>;
+        let pulls: Arc<Mutex<VecDeque<PullBatch>>> = Arc::new(Mutex::new(VecDeque::from(vec![
             vec![(65_538, 65_538, br#"{"id":65538}"#.as_slice())],
             vec![(1, 1, br#"{"id":1}"#.as_slice())],
             vec![(65_538, 65_538, br#"{"id":65538}"#.as_slice())],

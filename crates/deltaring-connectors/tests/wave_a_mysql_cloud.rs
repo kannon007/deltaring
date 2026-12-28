@@ -163,6 +163,9 @@ where
             let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
             seen_srv.lock().unwrap().push(sql.clone());
             match handler(&sql) {
+                MockReply::Ok if sql == "SELECT @@sql_mode" => {
+                    write_result_set(&mut s, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                }
                 MockReply::Ok => write_pkt(&mut s, 1, &ok_pkt()),
                 MockReply::Err(code, msg) => write_pkt(&mut s, 1, &err_pkt(code, "42000", &msg)),
                 MockReply::Rows(cols, rows) => {
@@ -420,7 +423,9 @@ fn mariadb_fresh_start_seeds_gtid_current_pos_and_advances_strictly_on_commit() 
             if pkt[0] == 0x03 {
                 let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
                 queries_srv.lock().unwrap().push(sql.clone());
-                if sql == "SELECT @@global.gtid_current_pos" {
+                if sql == "SELECT @@sql_mode" {
+                    write_result_set(&mut s, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                } else if sql == "SELECT @@global.gtid_current_pos" {
                     write_result_set(&mut s, &["@@global.gtid_current_pos"], &[vec![Some("0-1-42,1-2-7")]]);
                 } else {
                     write_pkt(&mut s, 1, &ok_pkt());
@@ -514,7 +519,9 @@ fn mariadb_fresh_start_with_empty_gtid_current_pos_still_sets_slave_connect_stat
         while let Some((_seq, pkt)) = read_pkt(&mut s) {
             if pkt[0] == 0x03 {
                 let sql = String::from_utf8_lossy(&pkt[1..]);
-                if sql == "SELECT @@global.gtid_current_pos" {
+                if sql == "SELECT @@sql_mode" {
+                    write_result_set(&mut s, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                } else if sql == "SELECT @@global.gtid_current_pos" {
                     write_result_set(&mut s, &["@@global.gtid_current_pos"], &[vec![Some("")]]);
                 } else {
                     if sql == "SET @slave_connect_state = ''" {
@@ -922,7 +929,9 @@ fn mariadb_failover_replays_uncommitted_txn_without_reseeding_gtid_current_pos()
         while let Some((_, pkt)) = read_pkt(&mut s) {
             if pkt[0] == 0x03 {
                 let sql = String::from_utf8_lossy(&pkt[1..]);
-                if sql == "SELECT @@global.gtid_current_pos" {
+                if sql == "SELECT @@sql_mode" {
+                    write_result_set(&mut s, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                } else if sql == "SELECT @@global.gtid_current_pos" {
                     write_result_set(&mut s, &["g"], &[vec![Some("0-1-42")]]);
                 } else {
                     write_pkt(&mut s, 1, &ok_pkt());
@@ -962,7 +971,11 @@ fn mariadb_failover_replays_uncommitted_txn_without_reseeding_gtid_current_pos()
                 send_handshake_and_auth_ok(&mut ms, "11.4.2-MariaDB");
                 while let Some((_, pkt)) = read_pkt(&mut ms) {
                     if pkt.first() == Some(&0x03) {
-                        write_pkt(&mut ms, 1, &ok_pkt());
+                        if &pkt[1..] == b"SELECT @@sql_mode" {
+                            write_result_set(&mut ms, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                        } else {
+                            write_pkt(&mut ms, 1, &ok_pkt());
+                        }
                     }
                 }
             }
@@ -970,8 +983,12 @@ fn mariadb_failover_replays_uncommitted_txn_without_reseeding_gtid_current_pos()
         while let Some((_, pkt)) = read_pkt(&mut s) {
             if pkt[0] == 0x03 {
                 let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
-                rq_srv.lock().unwrap().push(sql);
-                write_pkt(&mut s, 1, &ok_pkt());
+                rq_srv.lock().unwrap().push(sql.clone());
+                if sql == "SELECT @@sql_mode" {
+                    write_result_set(&mut s, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                } else {
+                    write_pkt(&mut s, 1, &ok_pkt());
+                }
             } else if pkt[0] == 0x12 {
                 let mut g2 = Vec::new();
                 g2.extend_from_slice(&44u64.to_le_bytes());
@@ -1137,6 +1154,10 @@ fn p0_p1_mysql_regressions_mariadb_file_pos_innodb_timeout_xa_gtid_and_fe_http_n
         while let Some((_seq, pkt)) = read_pkt(&mut s) {
             if pkt[0] == 0x03 {
                 let sql = String::from_utf8_lossy(&pkt[1..]);
+                if sql == "SELECT @@sql_mode" {
+                    write_result_set(&mut s, &["@@sql_mode"], &[vec![Some("STRICT_TRANS_TABLES")]]);
+                    continue;
+                }
                 if sql.contains("gtid_current_pos") { *g_srv.lock().unwrap() = true; }
                 write_pkt(&mut s, 1, &ok_pkt());
             } else if pkt[0] == 0x12 {

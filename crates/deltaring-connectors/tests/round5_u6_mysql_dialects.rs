@@ -187,7 +187,9 @@ fn r5_rl_4_mariadb_gtid_baseline_guard_and_empty_fresh_server_dump() {
         while let Some((_, pkt)) = read_pkt(&mut s) {
             if pkt[0] == 0x03 {
                 let sql = String::from_utf8_lossy(&pkt[1..]);
-                if sql == "SELECT @@global.gtid_current_pos" {
+                if sql == "SELECT @@sql_mode" {
+                    write_single_cell_rs(&mut s, "@@sql_mode", Some(b"STRICT_TRANS_TABLES"));
+                } else if sql == "SELECT @@global.gtid_current_pos" {
                     write_single_cell_rs(&mut s, "g", Some(b""));
                 } else {
                     write_pkt(&mut s, 1, &ok_pkt());
@@ -230,6 +232,8 @@ fn r5_rl_5_malformed_query_responses_close_wire_and_mid_packet_timeout_errors() 
             send_handshake(&mut s, "8.0.36");
             let _ = read_pkt(&mut s).unwrap(); // startup SET
             write_pkt(&mut s, 1, &ok_pkt());
+            let _ = read_pkt(&mut s).unwrap(); // SELECT @@sql_mode
+            write_single_cell_rs(&mut s, "@@sql_mode", Some(b"STRICT_TRANS_TABLES"));
             let _ = read_pkt(&mut s).unwrap(); // COM_QUERY
             write_pkt(&mut s, 1, &resp);
             if idx == 4 {
@@ -252,7 +256,11 @@ fn r5_rl_5_malformed_query_responses_close_wire_and_mid_packet_timeout_errors() 
         send_handshake(&mut s, "8.0.36");
         while let Some((_, pkt)) = read_pkt(&mut s) {
             if pkt[0] == 0x03 {
-                write_pkt(&mut s, 1, &ok_pkt());
+                if &pkt[1..] == b"SELECT @@sql_mode" {
+                    write_single_cell_rs(&mut s, "@@sql_mode", Some(b"STRICT_TRANS_TABLES"));
+                } else {
+                    write_pkt(&mut s, 1, &ok_pkt());
+                }
             } else if pkt[0] == 0x12 {
                 s.write_all(&[0x10, 0x00]).unwrap();
                 s.flush().unwrap();
@@ -393,14 +401,14 @@ fn spawn_sql_mode_server(
 
 #[test]
 fn decision3_no_backslash_escapes_probe_and_all_5_callers() {
-    // 1. Standard MySQL 8: 0 extra RTTs (never queries SELECT @@sql_mode).
-    let (p1, q1, h1) = spawn_sql_mode_server("8.0.36", false, None);
+    // 1. Standard MySQL 8: probes SELECT @@sql_mode even after Ok(_) (R6-RL-7).
+    let (p1, q1, h1) = spawn_sql_mode_server("8.0.36", false, Some(Ok(Some(b"STRICT_TRANS_TABLES"))));
     let c1 = MysqlWireClient::connect(&MysqlClientConfig::new("127.0.0.1", p1, "r", None)).unwrap();
     assert!(!c1.no_backslash_escapes());
     drop(c1);
     h1.join().unwrap();
-    assert_eq!(q1.lock().unwrap().len(), 1);
-    assert!(q1.lock().unwrap().iter().all(|q| q != "SELECT @@sql_mode"));
+    assert_eq!(q1.lock().unwrap().len(), 2);
+    assert_eq!(q1.lock().unwrap()[1], "SELECT @@sql_mode");
 
     // 2. Proxy rejecting SET sql_mode with active NO_BACKSLASH_ESCAPES -> flag true.
     let (p2, q2, h2) = spawn_sql_mode_server(

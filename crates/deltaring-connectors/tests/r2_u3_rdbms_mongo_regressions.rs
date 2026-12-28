@@ -451,7 +451,9 @@ fn r2c_4_mysql_non_virgin_file_pos_resume_uses_com_binlog_dump_while_virgin_uses
                 match pkt[0] {
                     0x03 => {
                         let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
-                        if sql.contains("@@gtid_mode") {
+                        if sql == "SELECT @@sql_mode" {
+                            write_my_rows(&mut s, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                        } else if sql.contains("@@gtid_mode") {
                             write_my_rows(&mut s, &["m"], &[&[Some(b"ON")]]);
                         } else if sql.contains("@@global.gtid_executed") {
                             write_my_rows(&mut s, &["g"], &[&[Some(server_gtid_exec.as_bytes())]]);
@@ -734,7 +736,11 @@ fn r_p1_5_mysql_adapter_streams_lazily_and_rolls_back_snapshot_on_drop_and_error
         while let Some((_seq, pkt)) = read_my_pkt(&mut s) {
             if pkt[0] != 0x03 { break; }
             let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
-            if sql == "ROLLBACK" {
+            if sql == "SELECT @@sql_mode" {
+                let mut seq = write_my_rs_hdr(&mut s, &["@@sql_mode"]);
+                write_my_row(&mut s, &mut seq, &[Some(b"STRICT_TRANS_TABLES")]);
+                write_my_pkt(&mut s, seq, &[0xFE, 0, 0, 2, 0]);
+            } else if sql == "ROLLBACK" {
                 *rb_srv.lock().unwrap() = true;
                 write_my_pkt(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
                 break;
@@ -1163,7 +1169,9 @@ fn r3c_p0_1_mysql_non_virgin_mid_file_fallback_never_poisons_gtid_until_previous
             match pkt[0] {
                 0x03 => {
                     let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
-                    if sql.contains("@@gtid_mode") {
+                    if sql == "SELECT @@sql_mode" {
+                        write_my_rows(&mut s1, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                    } else if sql.contains("@@gtid_mode") {
                         write_my_rows(&mut s1, &["m"], &[&[Some(b"ON")]]);
                     } else if sql.contains("@@global.gtid_executed") {
                         write_my_rows(&mut s1, &["g"], &[&[Some(format!("{uuid}:1-50").as_bytes())]]);
@@ -1196,7 +1204,9 @@ fn r3c_p0_1_mysql_non_virgin_mid_file_fallback_never_poisons_gtid_until_previous
                 match pkt[0] {
                     0x03 => {
                         let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
-                        if sql.contains("@@gtid_mode") {
+                        if sql == "SELECT @@sql_mode" {
+                            write_my_rows(&mut s2, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                        } else if sql.contains("@@gtid_mode") {
                             write_my_rows(&mut s2, &["m"], &[&[Some(b"ON")]]);
                         } else if sql.contains("@@global.gtid_executed") {
                             write_my_rows(&mut s2, &["g"], &[&[Some(format!("{uuid}:1-51").as_bytes())]]);
@@ -1227,8 +1237,15 @@ fn r3c_p0_1_mysql_non_virgin_mid_file_fallback_never_poisons_gtid_until_previous
         });
         if let Ok((mut s_sib, _)) = listener.accept() {
             my_handshake(&mut s_sib);
-            let mut drain = [0u8; 1];
-            let _ = s_sib.read(&mut drain);
+            while let Some((_seq, pkt)) = read_my_pkt(&mut s_sib) {
+                if pkt.first() == Some(&0x03) && &pkt[1..] == b"SELECT @@sql_mode" {
+                    write_my_rows(&mut s_sib, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                } else if pkt.first() == Some(&0x03) {
+                    write_my_pkt(&mut s_sib, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                } else {
+                    break;
+                }
+            }
         }
         h_main.join().unwrap();
     });

@@ -175,8 +175,11 @@ pub(crate) fn pg_text_literal_cast_suffix(
     if let Some(ty) = long_tail_pg_type(eff) {
         return Cow::Owned(format!("::{ty}"));
     }
-    if target_field.is_some() && eff_oid.is_some_and(|oid| oid >= 16_384) {
-        if let Some(ty) = explicit_pg_type_name(field) { return Cow::Owned(format!("::{ty}")); }
+    if eff_oid.is_some_and(|oid| oid >= 16_384) {
+        if target_field.is_some() {
+            if let Some(ty) = long_tail_pg_type(field) { return Cow::Owned(format!("::{ty}")); }
+        }
+        return Cow::Borrowed("");
     }
     use DataType as D;
     Cow::Borrowed(match field.data_type() {
@@ -229,7 +232,7 @@ pub(crate) fn target_cast_type(batch_field: &Field, target_field: Option<&Field>
         return Ok(ty);
     }
     if target_field.is_some() && eff_oid.is_some_and(|oid| oid >= 16_384) {
-        if let Some(ty) = explicit_pg_type_name(batch_field) { return Ok(ty); }
+        if let Some(ty) = long_tail_pg_type(batch_field) { return Ok(ty); }
     }
     field_to_pg_sql(eff)
 }

@@ -44,6 +44,7 @@ type StagedStackEntry = (Option<u64>, u64, Option<CachedRow>);
 pub(crate) struct TxnStagedToast {
     pub(super) cleared_all: bool,
     pub(super) clear_seq_by_subxid: Vec<(Option<u64>, u64)>,
+    max_clear_seq: Option<u64>,
     next_op_seq: u64,
     pub(super) staged_stacks: FastHashMap<Vec<u8>, Vec<StagedStackEntry>>,
     pub(super) subxid_keys: FastHashMap<u64, Vec<Vec<u8>>>,
@@ -67,8 +68,77 @@ impl TxnStagedToast {
     }
 
     #[inline]
-    fn active_clear_seq(&self) -> Option<u64> {
-        self.clear_seq_by_subxid.iter().map(|&(_, seq)| seq).max()
+    fn active_clear_seq(&self) -> Option<u64> { self.max_clear_seq }
+
+    fn recompute_max_clear_seq(&mut self) {
+        self.max_clear_seq = self.clear_seq_by_subxid.iter().map(|&(_, seq)| seq).max();
+    }
+
+    fn record_clear_seq(&mut self, subxid: Option<u64>, seq: u64) {
+        if let Some(entry) = self.clear_seq_by_subxid.iter_mut().find(|(s, _)| *s == subxid) {
+            let old = entry.1;
+            entry.1 = seq;
+            if self.max_clear_seq.is_none_or(|m| seq >= m) {
+                self.max_clear_seq = Some(seq);
+            } else if self.max_clear_seq == Some(old) {
+                self.recompute_max_clear_seq();
+            }
+        } else {
+            self.clear_seq_by_subxid.push((subxid, seq));
+            self.approx_bytes = self.approx_bytes.saturating_add(CLEAR_ENTRY_OVERHEAD);
+            self.max_clear_seq = Some(self.max_clear_seq.map_or(seq, |m| m.max(seq)));
+        }
+    }
+
+    fn remove_subxid_keys(&mut self, subxid: u64) {
+        let Some(keys) = self.subxid_keys.remove(&subxid) else { return; };
+        for pk in keys {
+            let pk_len = pk.len();
+            self.approx_bytes = self.approx_bytes.saturating_sub(subxid_key_mem(pk_len));
+            let remove_empty = if let Some(stack) = self.staged_stacks.get_mut(&pk) {
+                let mut removed = 0usize;
+                stack.retain(|(entry_sx, _, val)| {
+                    if *entry_sx == Some(subxid) {
+                        removed = removed.saturating_add(stack_entry_mem(val));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.approx_bytes = self.approx_bytes.saturating_sub(removed);
+                stack.is_empty()
+            } else {
+                false
+            };
+            if remove_empty {
+                self.staged_stacks.remove(&pk);
+                self.approx_bytes = self.approx_bytes.saturating_sub(stack_key_mem(pk_len));
+            }
+        }
+    }
+
+    /// Evicts `subxid`'s staged entries into a revertible savepoint barrier so outer-txn
+    /// and committed cache state remain recoverable if `abort_subxid(subxid)` runs.
+    pub(crate) fn collapse_subxid_to_clear(&mut self, subxid: u64) {
+        self.remove_subxid_keys(subxid);
+        let seq = self.alloc_op_seq();
+        self.record_clear_seq(Some(subxid), seq);
+    }
+
+    /// Brings `approx_bytes <= target_bytes`, collapsing `prefer_subxid` and then highest
+    /// remaining savepoints into revertible barriers before falling back to `collapse_to_clear_all`.
+    pub(crate) fn evict_to_target(&mut self, prefer_subxid: Option<u64>, target_bytes: usize) {
+        if self.approx_bytes <= target_bytes { return; }
+        if let Some(sx) = prefer_subxid {
+            self.collapse_subxid_to_clear(sx);
+        }
+        while self.approx_bytes > target_bytes {
+            let Some(max_sx) = self.subxid_keys.keys().copied().max() else {
+                self.collapse_to_clear_all();
+                return;
+            };
+            self.collapse_subxid_to_clear(max_sx);
+        }
     }
 
     #[inline]
@@ -88,6 +158,7 @@ impl TxnStagedToast {
         self.staged_stacks.clear();
         self.subxid_keys.clear();
         self.clear_seq_by_subxid.clear();
+        self.max_clear_seq = None;
         self.cleared_all = true;
         self.approx_bytes = 0;
     }
@@ -100,14 +171,9 @@ impl TxnStagedToast {
             return;
         }
         let seq = self.alloc_op_seq();
-        if let Some(entry) = self.clear_seq_by_subxid.iter_mut().find(|(s, _)| *s == subxid) {
-            entry.1 = seq;
-        } else {
-            self.clear_seq_by_subxid.push((subxid, seq));
-            self.approx_bytes = self.approx_bytes.saturating_add(CLEAR_ENTRY_OVERHEAD);
-        }
+        self.record_clear_seq(subxid, seq);
         if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
-            self.collapse_to_clear_all();
+            self.evict_to_target(subxid, MAX_STAGED_TOAST_BYTES);
         }
     }
 
@@ -149,7 +215,7 @@ impl TxnStagedToast {
             }
         }
         if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
-            self.collapse_to_clear_all();
+            self.evict_to_target(subxid, MAX_STAGED_TOAST_BYTES);
         }
     }
 
@@ -163,36 +229,21 @@ impl TxnStagedToast {
 
     pub(crate) fn abort_subxid(&mut self, subxid: u64) {
         let before_clears = self.clear_seq_by_subxid.len();
-        self.clear_seq_by_subxid.retain(|(s, _)| *s != Some(subxid));
+        let mut removed_max = false;
+        self.clear_seq_by_subxid.retain(|&(s, seq)| {
+            if s == Some(subxid) {
+                if self.max_clear_seq == Some(seq) { removed_max = true; }
+                false
+            } else {
+                true
+            }
+        });
         let removed_clears = before_clears.saturating_sub(self.clear_seq_by_subxid.len());
         self.approx_bytes = self
             .approx_bytes
             .saturating_sub(removed_clears.saturating_mul(CLEAR_ENTRY_OVERHEAD));
-
-        let Some(keys) = self.subxid_keys.remove(&subxid) else { return; };
-        for pk in keys {
-            let pk_len = pk.len();
-            self.approx_bytes = self.approx_bytes.saturating_sub(subxid_key_mem(pk_len));
-            let remove_empty = if let Some(stack) = self.staged_stacks.get_mut(&pk) {
-                let mut removed = 0usize;
-                stack.retain(|(entry_sx, _, val)| {
-                    if *entry_sx == Some(subxid) {
-                        removed = removed.saturating_add(stack_entry_mem(val));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                self.approx_bytes = self.approx_bytes.saturating_sub(removed);
-                stack.is_empty()
-            } else {
-                false
-            };
-            if remove_empty {
-                self.staged_stacks.remove(&pk);
-                self.approx_bytes = self.approx_bytes.saturating_sub(stack_key_mem(pk_len));
-            }
-        }
+        if removed_max { self.recompute_max_clear_seq(); }
+        self.remove_subxid_keys(subxid);
     }
 
     pub(crate) fn apply_to_cache(self, cache: &mut BoundedToastCache) {
@@ -232,7 +283,7 @@ impl TxnStagedToast {
         }
         self.approx_bytes = total;
         if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
-            self.collapse_to_clear_all();
+            self.evict_to_target(None, MAX_STAGED_TOAST_BYTES);
         }
     }
 }

@@ -154,12 +154,13 @@ impl<C: Connection> AdbcSessionExecutor<C> {
         pk_row: &RecordBatch,
     ) -> Result<Result<Vec<u8>, DlqErrorCode>, ConnectorError> {
         let kind = if self.dialect == AdbcSessionDialectKind::Mssql {
-            match self.conn.get_table_schema(table.catalog.as_deref(), Some(&table.namespace), &table.name) {
-                Ok(schema) => match schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(lob_col)).map(|f| f.data_type()) {
-                    Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => AdbcLobKind::MssqlTextUtf16Le,
-                    _ => AdbcLobKind::Binary,
-                },
-                Err(_) => AdbcLobKind::Binary,
+            let schema = self
+                .conn
+                .get_table_schema(table.catalog.as_deref(), Some(&table.namespace), &table.name)
+                .map_err(|e| map_adbc_driver_error(self.dialect, "get_table_schema(lob_kind)", e))?;
+            match schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(lob_col)).map(|f| f.data_type()) {
+                Some(DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) => AdbcLobKind::MssqlTextUtf16Le,
+                _ => AdbcLobKind::Binary,
             }
         } else {
             AdbcLobKind::Default

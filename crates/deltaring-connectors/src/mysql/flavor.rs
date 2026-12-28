@@ -168,7 +168,8 @@ pub(super) fn apply_startup_session_setup(client: &mut MysqlWireClient) -> Resul
     if !flavor.prefers_split_startup() {
         match client.execute(STMT_COMBINED_STARTUP) {
             Ok(_) => {
-                client.set_no_backslash_escapes(false);
+                let active = probe_no_backslash_escapes(client)?;
+                client.set_no_backslash_escapes(active);
                 return Ok(());
             }
             Err(ref err) if is_tolerable_startup_server_error(err) => {}
@@ -180,12 +181,10 @@ pub(super) fn apply_startup_session_setup(client: &mut MysqlWireClient) -> Resul
             if !is_tolerable_startup_server_error(&err) {
                 return Err(err);
             }
-            if *stmt == STMT_STRIP_NO_BACKSLASH_ESCAPES {
-                let active = probe_no_backslash_escapes(client)?;
-                client.set_no_backslash_escapes(active);
-            }
-        } else if *stmt == STMT_STRIP_NO_BACKSLASH_ESCAPES {
-            client.set_no_backslash_escapes(false);
+        }
+        if *stmt == STMT_STRIP_NO_BACKSLASH_ESCAPES {
+            let active = probe_no_backslash_escapes(client)?;
+            client.set_no_backslash_escapes(active);
         }
     }
     Ok(())

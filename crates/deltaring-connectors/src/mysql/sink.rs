@@ -38,7 +38,7 @@ fn my_err(e: MysqlError) -> ConnectorError { ConnectorError::Transport(e.to_stri
 pub struct MysqlTransactionalSink<E: MysqlSqlExecutor> {
     exec: E, pipeline_id: u32, table_id: TableId, pk_columns: Vec<String>,
     commit_mode: MysqlCommitMode, drop_policy: DropColumnPolicy, chunk_rows: usize, max_chunk_bytes: usize,
-    target_schema: Option<SchemaRef>, ledger_ensured: bool, tx_state: ActiveMysqlTx,
+    target_schema: Option<SchemaRef>, ledger_ensured: bool, allow_legacy_unscoped_ledger: bool, tx_state: ActiveMysqlTx,
     active_label: String, skip_duplicate_epoch: bool, epoch_rows: u64, last_delivered_label: Option<String>,
 }
 
@@ -61,7 +61,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
         Self {
             exec, pipeline_id: 1, table_id, pk_columns,
             commit_mode: MysqlCommitMode::SingleTxnLedger, drop_policy: DropColumnPolicy::KeepNullable,
-            chunk_rows: DEFAULT_MYSQL_CHUNK_ROWS, max_chunk_bytes: DEFAULT_MYSQL_MAX_CHUNK_BYTES, target_schema: None, ledger_ensured: false,
+            chunk_rows: DEFAULT_MYSQL_CHUNK_ROWS, max_chunk_bytes: DEFAULT_MYSQL_MAX_CHUNK_BYTES, target_schema: None, ledger_ensured: false, allow_legacy_unscoped_ledger: false,
             tx_state: ActiveMysqlTx::None, active_label: String::new(), skip_duplicate_epoch: false,
             epoch_rows: 0, last_delivered_label: None,
         }
@@ -74,6 +74,7 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     pub fn drop_policy(&self) -> DropColumnPolicy { self.drop_policy }
     pub fn with_chunk_rows(mut self, chunk_rows: usize) -> Self { self.chunk_rows = chunk_rows.max(1); self }
     pub fn with_max_chunk_bytes(mut self, bytes: usize) -> Self { self.max_chunk_bytes = bytes.max(256); self }
+    pub fn with_legacy_unscoped_ledger(mut self, allow: bool) -> Self { self.allow_legacy_unscoped_ledger = allow; self }
     pub fn executor(&self) -> &E { &self.exec }
 
     fn ledger_key(&self, clean_label: &str) -> String {
@@ -153,10 +154,12 @@ impl<E: MysqlSqlExecutor> MysqlTransactionalSink<E> {
     fn is_label_committed(&mut self, clean_label: &str) -> Result<bool, ConnectorError> {
         let qdb = quote_mysql_ident(&self.table_id.namespace).map_err(my_err)?;
         let ekey = escape_mysql_str_mode(&self.ledger_key(clean_label), self.exec.no_backslash_escapes()).map_err(my_err)?;
-        let qr = self
-            .exec
-            .query_mysql(&format!("SELECT 1 FROM {qdb}.`{MYSQL_LEDGER_TABLE}` WHERE `txn_label` = {ekey} OR `txn_label` = '{clean_label}' LIMIT 1"))
-            .map_err(my_err)?;
+        let sql = if self.allow_legacy_unscoped_ledger {
+            format!("SELECT 1 FROM {qdb}.`{MYSQL_LEDGER_TABLE}` WHERE `txn_label` = {ekey} OR `txn_label` = '{clean_label}' LIMIT 1")
+        } else {
+            format!("SELECT 1 FROM {qdb}.`{MYSQL_LEDGER_TABLE}` WHERE `txn_label` = {ekey} LIMIT 1")
+        };
+        let qr = self.exec.query_mysql(&sql).map_err(my_err)?;
         Ok(!qr.rows.is_empty())
     }
 

@@ -131,6 +131,25 @@ pub(crate) fn render_pg_insert_or_upsert_chunks(
             .iter()
             .enumerate()
             .any(|(i, f)| has_unresolved_custom_oid(f, tfields[i]));
+    if use_on_conflict_partial {
+        let Some(ts) = target_schema else {
+            return Err(PgWalError::Protocol(format!(
+                "partial upsert on {qns}.{qtbl} has unresolved custom PG OID >= 16384 without target_schema; provide deltaring:pg_type metadata or target_schema"
+            )));
+        };
+        let omitted_nn: Vec<&str> = ts
+            .fields()
+            .iter()
+            .filter(|tf| !tf.is_nullable() && schema.index_of(tf.name()).is_err())
+            .map(|tf| tf.name().as_str())
+            .collect();
+        if !omitted_nn.is_empty() {
+            return Err(PgWalError::Protocol(format!(
+                "partial upsert on {qns}.{qtbl} has unresolved custom PG OID >= 16384 and omitted NOT NULL column(s) [{}]; provide deltaring:pg_type metadata",
+                omitted_nn.join(", ")
+            )));
+        }
+    }
     let use_cte_partial = is_partial && !use_on_conflict_partial;
     let cte_types: Vec<String> = if use_cte_partial {
         schema.fields().iter().enumerate().map(|(i, f)| target_cast_type(f, tfields[i])).collect::<Result<_, _>>()?
@@ -273,5 +292,56 @@ pub(crate) fn render_on_conflict_clause(
         Ok(format!(" ON CONFLICT ({}) DO NOTHING", qpks.join(", ")))
     } else {
         Ok(format!(" ON CONFLICT ({}) DO UPDATE SET {}", qpks.join(", "), updates.join(", ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{Int64Array, StringViewArray};
+    use arrow_schema::DataType;
+
+    #[test]
+    fn r6_rl_3_render_partial_upsert_fails_closed_on_omitted_not_null_and_missing_target_schema() {
+        let mut meta = HashMap::new();
+        meta.insert(PG_OID_META_KEY.to_string(), "16400".to_string());
+        let nn_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("note", DataType::Utf8View, false),
+            Field::new("status", DataType::Utf8View, true).with_metadata(meta.clone()),
+        ]);
+        let batch = RecordBatch::try_new(
+            Arc::new(nn_schema.clone()),
+            vec![
+                Arc::new(Int64Array::from(vec![10])),
+                Arc::new(StringViewArray::from(vec!["ignored"])),
+                Arc::new(StringViewArray::from(vec!["active"])),
+            ],
+        )
+        .unwrap();
+
+        let err_none = render_pg_insert_or_upsert_chunks(
+            "public", "enum_tbl", &batch, None, &["id".into()], true, Some(&[true, false, true]), 10,
+        )
+        .unwrap_err();
+        assert!(matches!(err_none, PgWalError::Protocol(ref m) if m.contains("target_schema")), "{err_none}");
+
+        let err_nn = render_pg_insert_or_upsert_chunks(
+            "public", "enum_tbl", &batch, Some(&nn_schema), &["id".into()], true, Some(&[true, false, true]), 10,
+        )
+        .unwrap_err();
+        assert!(matches!(err_nn, PgWalError::Protocol(ref m) if m.contains("NOT NULL") && m.contains("note")), "{err_nn}");
+
+        let null_schema = Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("note", DataType::Utf8View, true),
+            Field::new("status", DataType::Utf8View, true).with_metadata(meta),
+        ]);
+        let stmts = render_pg_insert_or_upsert_chunks(
+            "public", "enum_tbl", &batch, Some(&null_schema), &["id".into()], true, Some(&[true, false, true]), 10,
+        )
+        .unwrap();
+        assert!(stmts[0].contains("VALUES (10, 'active') ON CONFLICT"), "{}", stmts[0]);
+        assert!(!stmts[0].to_ascii_uppercase().contains("::TEXT"), "{}", stmts[0]);
     }
 }

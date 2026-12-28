@@ -162,8 +162,19 @@ impl MysqlWireClient {
         Ok(())
     }
     pub fn reconnect_to(&mut self, host: &str, port: u16) -> Result<(), MysqlError> {
-        (self.cfg.host, self.cfg.port) = (host.to_string(), port);
-        self.reconnect()
+        let mut next_cfg = self.cfg.clone();
+        let target_changed = !self.cfg.host.eq_ignore_ascii_case(host) || self.cfg.port != port;
+        (next_cfg.host, next_cfg.port) = (host.to_string(), port);
+        let fresh = Self::connect(&next_cfg)?;
+        (
+            self.cfg, self.stream, self.active_read_timeout, self.server_version,
+            self.capabilities, self.server_caps, self.closed, self.no_backslash_escapes,
+        ) = (
+            next_cfg, fresh.stream, fresh.active_read_timeout, fresh.server_version,
+            fresh.capabilities, fresh.server_caps, false, fresh.no_backslash_escapes,
+        );
+        if target_changed { self.ensured_ledgers.clear(); }
+        Ok(())
     }
 
     pub fn is_ledger_ensured(&self, db: &str) -> bool { self.ensured_ledgers.contains(db) }
@@ -400,9 +411,17 @@ mod tests {
             let (seq, _) = read_packet_raw(&mut s).unwrap();
             write_packet_raw(&mut s, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
 
-            // SET NAMES ... on connect
+            // SET NAMES ... + SELECT @@sql_mode on connect
             let (_, _) = read_packet_raw(&mut s).unwrap();
             write_packet_raw(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
+            let (_, mode_cmd) = read_packet_raw(&mut s).unwrap();
+            assert_eq!(&mode_cmd[1..], b"SELECT @@sql_mode");
+            write_packet_raw(&mut s, 1, &[1]).unwrap();
+            write_packet_raw(&mut s, 2, &make_col_def("@@sql_mode")).unwrap();
+            write_packet_raw(&mut s, 3, &[0xFE, 0, 0, 2, 0]).unwrap();
+            let mut mrow = Vec::new(); encode_lenenc_str(&mut mrow, b"STRICT_TRANS_TABLES");
+            write_packet_raw(&mut s, 4, &mrow).unwrap();
+            write_packet_raw(&mut s, 5, &[0xFE, 0, 0, 2, 0]).unwrap();
 
             // Streaming query: 2 columns, 2 rows (second row has NULL second col)
             let (_, cmd) = read_packet_raw(&mut s).unwrap();
@@ -476,6 +495,14 @@ mod tests {
             write_packet_raw(&mut s, seq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
             let (_, _) = read_packet_raw(&mut s).unwrap();
             write_packet_raw(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]).unwrap();
+            let (_, mode_cmd) = read_packet_raw(&mut s).unwrap();
+            assert_eq!(&mode_cmd[1..], b"SELECT @@sql_mode");
+            write_packet_raw(&mut s, 1, &[1]).unwrap();
+            write_packet_raw(&mut s, 2, &make_col_def("@@sql_mode")).unwrap();
+            write_packet_raw(&mut s, 3, &[0xFE, 0, 0, 2, 0]).unwrap();
+            let mut mrow = Vec::new(); encode_lenenc_str(&mut mrow, b"STRICT_TRANS_TABLES");
+            write_packet_raw(&mut s, 4, &mrow).unwrap();
+            write_packet_raw(&mut s, 5, &[0xFE, 0, 0, 2, 0]).unwrap();
             let (_, _) = read_packet_raw(&mut s).unwrap();
             write_packet_raw(&mut s, 1, &[1]).unwrap();
             write_packet_raw(&mut s, 2, &make_col_def("id")).unwrap();

@@ -737,7 +737,8 @@ fn r_p0_5_mongo_update_lookup_null_full_doc_race_fails_closed_on_raw_and_leaks_z
     }
 
     // 2) ControlledFlatten + full_document_update_lookup == true + full_doc_json == None ->
-    //    promoted columns updated/nulled accurately, _overflow_json mask == false, ZERO sentinels!
+    //    R6-RL-4: MUST preserve $deltaring_partial / $deltaring_unset and _overflow_json mask == true
+    //    so downstream partial merge never silently drops dynamic updates or unsets.
     let mut flat_be = RawNullRaceBackend {
         mode: MongoSchemaMode::default(),
         update_lookup: true,
@@ -776,16 +777,16 @@ fn r_p0_5_mongo_update_lookup_null_full_doc_race_fails_closed_on_raw_and_leaks_z
     assert!(mask[status_idx], "updated promoted col must be true");
     assert!(mask[note_idx], "removed promoted col must be true (NULL)");
     assert!(!mask[keep_idx], "untouched promoted col must be false");
-    assert!(!mask[ov_idx], "_overflow_json mask bit MUST be false when full_document_update_lookup == true");
+    assert!(mask[ov_idx], "_overflow_json mask bit MUST be true when full_doc_json is None");
     assert_eq!(qb.payload.column(status_idx).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "done");
     assert!(qb.payload.column(note_idx).is_null(0));
 
     let ov_col = qb.payload.column(ov_idx).as_any().downcast_ref::<StringViewArray>().unwrap();
-    if !ov_col.is_null(0) {
-        let ov_text = ov_col.value(0);
-        assert!(!ov_text.contains(OVERFLOW_PARTIAL_SENTINEL), "sentinel leaked into _overflow_json: {ov_text}");
-        assert!(!ov_text.contains(OVERFLOW_UNSET_SENTINEL), "unset sentinel leaked into _overflow_json: {ov_text}");
-    }
+    let ov_text = ov_col.value(0);
+    let ov_val: serde_json::Value = serde_json::from_str(ov_text).unwrap();
+    assert_eq!(ov_val[OVERFLOW_PARTIAL_SENTINEL], serde_json::json!(true));
+    assert_eq!(ov_val[OVERFLOW_UNSET_SENTINEL], serde_json::json!(["note", "dyn_removed"]));
+    assert_eq!(ov_val["dyn_extra"], serde_json::json!(99));
 }
 
 // ============================================================================

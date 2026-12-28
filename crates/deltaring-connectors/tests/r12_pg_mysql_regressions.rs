@@ -846,7 +846,9 @@ mod mysql_r12 {
                 if pkt[0] == 0x03 {
                     let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
                     qa_srv.lock().unwrap().push(sql.clone());
-                    if sql.contains("@source_binlog_checksum") && sql.contains("@master_binlog_checksum") {
+                    if sql == "SELECT @@sql_mode" {
+                        write_single_cell_result(&mut s, "@@sql_mode", "STRICT_TRANS_TABLES");
+                    } else if sql.contains("@source_binlog_checksum") && sql.contains("@master_binlog_checksum") {
                         write_my_pkt(&mut s, 1, &err_pkt(1064, "proxy rejects multi-var SET"));
                     } else if sql == "SELECT @@global.binlog_checksum" {
                         write_single_cell_result(&mut s, "@@global.binlog_checksum", "CRC32");
@@ -891,7 +893,9 @@ mod mysql_r12 {
                 if pkt[0] == 0x03 {
                     let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
                     qb_srv.lock().unwrap().push(sql.clone());
-                    if sql == "SELECT @@global.binlog_checksum" {
+                    if sql == "SELECT @@sql_mode" {
+                        write_single_cell_result(&mut s, "@@sql_mode", "STRICT_TRANS_TABLES");
+                    } else if sql == "SELECT @@global.binlog_checksum" {
                         write_single_cell_result(&mut s, "@@global.binlog_checksum", "NONE");
                     } else {
                         write_my_pkt(&mut s, 1, &ok_pkt());

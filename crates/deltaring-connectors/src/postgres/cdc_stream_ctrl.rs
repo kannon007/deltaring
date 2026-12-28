@@ -63,8 +63,9 @@ pub(super) fn stage_toast(
     }
     let next_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
     if next_total > MAX_STAGED_TOAST_BYTES {
-        txn.collapse_to_clear_all();
-        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before);
+        let target = txn.approx_bytes().saturating_sub(next_total - MAX_STAGED_TOAST_BYTES);
+        txn.evict_to_target(subxid, target);
+        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
     } else {
         entry.staged_toast_bytes = next_total;
     }

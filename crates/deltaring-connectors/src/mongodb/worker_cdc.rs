@@ -7,9 +7,9 @@
 //!   downstream `partial_fold` preserves causal order and triggers C1 invalidation.
 //! - `RawDocument` + `full_document_update_lookup`: fails closed on null `fullDocument`
 //!   (concurrent update-then-delete race) instead of leaking sentinels or wiping `_doc`.
-//! - `ControlledFlatten`: injects `$deltaring_partial`/`$deltaring_unset` into `_overflow_json`
-//!   ONLY when `!full_document_update_lookup`; when `full_document_update_lookup == true`, keeps
-//!   `_overflow_json` sentinel-free with mask bit `false`.
+//! - `ControlledFlatten`: always injects `$deltaring_partial`/`$deltaring_unset` into
+//!   `_overflow_json` and sets its mask bit whenever `fullDocument` is absent (even when
+//!   `full_document_update_lookup == true`, e.g. concurrent delete or missing post-image).
 
 #![forbid(unsafe_code)]
 
@@ -94,8 +94,7 @@ pub(super) fn decode_mongo_update_change(
         .collect();
     let ov_col_idx = schema.column_with_name(OVERFLOW_JSON_COLUMN).map(|(i, _)| i);
     let has_dyn_upd = upd_map.keys().any(|k| k != "_id" && !known.contains(k.as_str()));
-    let mut any_overflow =
-        !full_document_update_lookup && ov_col_idx.is_some() && (has_dyn_upd || !all_unsets.is_empty());
+    let mut any_overflow = ov_col_idx.is_some() && (has_dyn_upd || !all_unsets.is_empty());
     if any_overflow {
         let mut ov_meta = match upd_map.remove(OVERFLOW_JSON_COLUMN) {
             Some(Value::Object(m)) => m,
@@ -109,17 +108,15 @@ pub(super) fn decode_mongo_update_change(
     }
     let doc_s = serde_json::to_string(&upd_map).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
     let mut qb = decode_mongo_docs_to_batch(schema, &[doc_s], Some(vec![1]), seq_ep)?;
-    if !full_document_update_lookup {
-        if let Some(ov_idx) = ov_col_idx {
-            if !any_overflow && !qb.payload.column(ov_idx).is_null(0) {
-                any_overflow = true;
-                let mut ov_meta = Map::new();
-                ov_meta.insert(OVERFLOW_PARTIAL_SENTINEL.into(), Value::Bool(true));
-                upd_map.insert(OVERFLOW_JSON_COLUMN.into(), Value::Object(ov_meta));
-                let doc_s = serde_json::to_string(&upd_map)
-                    .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
-                qb = decode_mongo_docs_to_batch(schema, &[doc_s], Some(vec![1]), seq_ep)?;
-            }
+    if let Some(ov_idx) = ov_col_idx {
+        if !any_overflow && !qb.payload.column(ov_idx).is_null(0) {
+            any_overflow = true;
+            let mut ov_meta = Map::new();
+            ov_meta.insert(OVERFLOW_PARTIAL_SENTINEL.into(), Value::Bool(true));
+            upd_map.insert(OVERFLOW_JSON_COLUMN.into(), Value::Object(ov_meta));
+            let doc_s = serde_json::to_string(&upd_map)
+                .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
+            qb = decode_mongo_docs_to_batch(schema, &[doc_s], Some(vec![1]), seq_ep)?;
         }
     }
     let mask: Vec<bool> = schema

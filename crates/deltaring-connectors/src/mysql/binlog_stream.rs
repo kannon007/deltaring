@@ -439,6 +439,10 @@ mod tests {
             let (_seq, pkt) = read_pkt(s);
             if pkt[0] == 0x03 {
                 let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                if sql == "SELECT @@sql_mode" {
+                    write_mysql_rows(s, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                    continue;
+                }
                 if sql.contains("@source_heartbeat_period") && sql.contains("@master_heartbeat_period") {
                     saw_hb_set = true;
                 }
@@ -702,7 +706,11 @@ mod tests {
                 loop {
                     let (_seq, pkt) = read_pkt(&mut s_main);
                     if pkt[0] == 0x03 {
-                        write_pkt(&mut s_main, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                        if &pkt[1..] == b"SELECT @@sql_mode" {
+                            write_mysql_rows(&mut s_main, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                        } else {
+                            write_pkt(&mut s_main, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                        }
                     } else if pkt[0] == 0x12 || pkt[0] == 0x1E {
                         break;
                     }
@@ -721,7 +729,11 @@ mod tests {
                 let mut buf = vec![0u8; len];
                 if len > 0 && s_sib.read_exact(&mut buf).is_err() { break; }
                 if buf.first() == Some(&0x03) {
-                    write_pkt(&mut s_sib, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                    if &buf[1..] == b"SELECT @@sql_mode" {
+                        write_mysql_rows(&mut s_sib, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+                    } else {
+                        write_pkt(&mut s_sib, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+                    }
                 } else {
                     break;
                 }
@@ -887,7 +899,9 @@ mod tests {
                 if len > 0 && s_meta.read_exact(&mut pkt).is_err() { break; }
                 if pkt.first() != Some(&0x03) { break; }
                 let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
-                if sql.contains("@@binlog_format") {
+                if sql == "SELECT @@sql_mode" {
+                    write_resultset(&mut s_meta, &["@@sql_mode"], &[b"STRICT_TRANS_TABLES"]);
+                } else if sql.contains("@@binlog_format") {
                     write_resultset(&mut s_meta, &["fmt", "img"], &[b"ROW", b"FULL"]);
                 } else if sql.contains("innodb_trx") {
                     write_resultset(&mut s_meta, &["cnt"], &[b"0"]);
@@ -1006,9 +1020,12 @@ mod tests {
         write_pkt(s, 0, &hs);
         let (cseq, _) = read_pkt(s);
         write_pkt(s, cseq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
-        // Startup SET SESSION query
+        // Startup SET SESSION query + SELECT @@sql_mode probe
         let _ = read_pkt(s);
         write_pkt(s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+        let (_, q_mode) = read_pkt(s);
+        assert_eq!(&q_mode[1..], b"SELECT @@sql_mode");
+        write_mysql_rows(s, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
     }
 
     fn serve_meta_enum_schema(s: &mut TcpStream) {

@@ -445,7 +445,11 @@ mod tests {
                 if pkt.first() != Some(&0x03) { break; }
                 let sql = String::from_utf8_lossy(&pkt[1..]).into_owned();
                 seen_s.lock().unwrap().push(sql.clone());
-                on_sql(&sql, &mut s);
+                if sql == "SELECT @@sql_mode" {
+                    write_mock_rs(&mut s, &["@@sql_mode"], &[&["STRICT_TRANS_TABLES"]]);
+                } else {
+                    on_sql(&sql, &mut s);
+                }
             }
         });
         (port, seen, h)

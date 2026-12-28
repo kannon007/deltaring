@@ -139,6 +139,7 @@ mod u5_pg {
     struct MockPgExec {
         sql_log: Vec<String>,
         committed: HashSet<String>,
+        table: Option<DiscoveredPgTable>,
     }
 
     impl PgSqlExecutor for MockPgExec {
@@ -153,7 +154,7 @@ mod u5_pg {
             Ok(self.committed.iter().any(|l| sql.contains(&format!("'{l}'"))))
         }
         fn inspect_pg_table(&mut self, _ns: &str, _tbl: &str) -> Result<Option<DiscoveredPgTable>, PgWalError> {
-            Ok(None)
+            Ok(self.table.clone())
         }
     }
 
@@ -266,7 +267,8 @@ mod u5_pg {
         assert!(sql.contains("::pg_catalog.point") && sql.contains("::pg_catalog.pg_lsn") && sql.contains("::pg_catalog.name"), "{sql}");
         assert!(!sql.contains("::TEXT"), "built-in geom/lsn/name must not cast to ::TEXT: {sql}");
 
-        // Unresolved custom enum OID >= 16384: partial upsert uses ON CONFLICT (preserving BOTH INSERT & UPDATE) with raw literals!
+        // Unresolved custom enum OID >= 16384 with nullable target_schema uses ON CONFLICT (preserving INSERT + UPDATE) with raw literals;
+        // without target_schema (cannot prove omitted columns are nullable) it MUST fail closed (R6-RL-3).
         let mut enum_meta = HashMap::new();
         enum_meta.insert(PG_OID_META_KEY.to_string(), "16400".to_string());
         let enum_sc = Arc::new(Schema::new(vec![
@@ -283,18 +285,34 @@ mod u5_pg {
             ],
         ).unwrap();
         let etbl = TableId::new("public", "enum_tbl");
-        let mut esink = PgTransactionalSink::new(MockPgExec::default(), etbl.clone(), vec!["id".into()]);
+        let enum_disc = DiscoveredPgTable {
+            rel_oid: 20_010, namespace: "public".into(), name: "enum_tbl".into(),
+            relkind: b'r', replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+                PgColumn { flags: 0, name: "status".into(), type_oid: 16_400, atttypmod: -1 },
+            ],
+            pk_columns: vec!["id".into()],
+        };
+        let mut esink = PgTransactionalSink::new(
+            MockPgExec { table: Some(enum_disc), ..Default::default() }, etbl.clone(), vec!["id".into()],
+        );
         TransactionalTableSink::begin_epoch(&mut esink, "dr_enum_e1", 1, WriteMode::Upsert).unwrap();
         esink.write_op(SinkWriteOp::Upsert { batch: &enum_batch, changed_cols_mask: Some(&[true, false, true]) }).unwrap();
         let etok = esink.prepare_epoch("dr_enum_e1", 1).unwrap();
         esink.commit_epoch(&etok).unwrap();
-        let esql = esink.executor().sql_log.iter().find(|s| s.contains("enum_tbl")).expect("enum upsert SQL");
+        let esql = esink.executor().sql_log.iter().find(|s| s.starts_with("INSERT INTO \"public\".\"enum_tbl\"")).expect("enum upsert SQL");
         assert!(
             esql.starts_with("INSERT INTO \"public\".\"enum_tbl\" (\"id\", \"status\") VALUES (10, 'active') ON CONFLICT (\"id\") DO UPDATE SET \"status\" = EXCLUDED.\"status\""),
             "unresolved enum partial upsert must preserve INSERT + UPDATE without ::TEXT: {esql}"
         );
 
-        // Unresolved custom enum PK-only partial upsert emits ON CONFLICT ... DO NOTHING without ::TEXT.
+        let mut esink_no_ts = PgTransactionalSink::new(MockPgExec::default(), etbl.clone(), vec!["id".into()]);
+        TransactionalTableSink::begin_epoch(&mut esink_no_ts, "dr_enum_e1b", 1, WriteMode::Upsert).unwrap();
+        assert!(esink_no_ts.write_op(SinkWriteOp::Upsert { batch: &enum_batch, changed_cols_mask: Some(&[true, false, true]) }).is_err());
+
+        // Unresolved custom enum PK-only partial upsert with nullable target_schema emits ON CONFLICT ... DO NOTHING without ::TEXT.
         let pk_only_sc = Arc::new(Schema::new(vec![
             Field::new("code", DataType::Utf8View, false).with_metadata(enum_meta),
             Field::new("note", DataType::Utf8View, true),
@@ -307,12 +325,23 @@ mod u5_pg {
             ],
         ).unwrap();
         let ptbl = TableId::new("public", "enum_pk_tbl");
-        let mut psink = PgTransactionalSink::new(MockPgExec::default(), ptbl.clone(), vec!["code".into()]);
+        let pk_disc = DiscoveredPgTable {
+            rel_oid: 20_011, namespace: "public".into(), name: "enum_pk_tbl".into(),
+            relkind: b'r', replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "code".into(), type_oid: 16_400, atttypmod: -1 },
+                PgColumn { flags: 0, name: "note".into(), type_oid: 25, atttypmod: -1 },
+            ],
+            pk_columns: vec!["code".into()],
+        };
+        let mut psink = PgTransactionalSink::new(
+            MockPgExec { table: Some(pk_disc), ..Default::default() }, ptbl.clone(), vec!["code".into()],
+        );
         TransactionalTableSink::begin_epoch(&mut psink, "dr_epk_e1", 1, WriteMode::Upsert).unwrap();
         psink.write_op(SinkWriteOp::Upsert { batch: &pk_only_b, changed_cols_mask: Some(&[true, false]) }).unwrap();
         let ptok = psink.prepare_epoch("dr_epk_e1", 1).unwrap();
         psink.commit_epoch(&ptok).unwrap();
-        let psql = psink.executor().sql_log.iter().find(|s| s.contains("enum_pk_tbl")).unwrap();
+        let psql = psink.executor().sql_log.iter().find(|s| s.starts_with("INSERT INTO \"public\".\"enum_pk_tbl\"")).unwrap();
         assert!(psql.contains("VALUES ('vip') ON CONFLICT (\"code\") DO NOTHING"), "{psql}");
     }
 

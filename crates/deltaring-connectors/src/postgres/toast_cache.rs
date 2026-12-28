@@ -323,13 +323,14 @@ mod tests {
             other => panic!("expected Hit(M0), got {other:?}"),
         }
 
-        // 3) Budget accounting collapses cleanly to cleared_all when stacks exceed MAX_STAGED_TOAST_BYTES
+        // 3) Budget accounting evicts overflowing savepoints to revertible barriers (never irreversible cleared_all)
         let mut big = TxnStagedToast::default();
         let chunk = vec![b'X'; 64 * 1024];
         for i in 0..80u64 {
             big.stage_upsert(Some(i + 1), format!("k{i}").into_bytes(), mk(&old_rel, &chunk));
         }
-        assert!(big.cleared_all, "staged stacks exceeding MAX_STAGED_TOAST_BYTES must collapse to ClearAll");
+        assert!(!big.cleared_all, "savepoint overflow must record revertible barrier, not cleared_all");
+        assert!(!big.clear_seq_by_subxid.is_empty());
         assert!(big.approx_bytes() <= MAX_STAGED_TOAST_BYTES);
     }
 
@@ -398,5 +399,45 @@ mod tests {
         assert!(cache.get(b"k7").is_none());
         assert!(cache.get(b"k8").is_none());
         assert_eq!(cache.get(b"k9").unwrap().get(1), Some(CachedColRef::Text(b"post_sp_clear")));
+    }
+
+    #[test]
+    fn r6_rl_10_savepoint_overflow_reverts_on_abort_and_preserves_outer_toast_and_max_seq() {
+        let rel = PgRelation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "docs".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let mk = |s: &[u8]| {
+            CachedRow::from_tuple_varlena(&[TupleField::Text(b"1"), TupleField::Text(s)], Some(&rel), None)
+        };
+        let mut cache = BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES);
+        cache.insert(b"committed".to_vec(), mk(b"keep_me"));
+
+        // Savepoint 42 overflows 4 MiB while outer txn holds k_outer -> abort(42) restores k_outer & committed.
+        let mut txn = TxnStagedToast::default();
+        txn.stage_upsert(None, b"k_outer".to_vec(), mk(b"outer_val"));
+        let big = vec![b'Z'; MAX_STAGED_TOAST_BYTES + 1024];
+        txn.stage_upsert(Some(42), b"k_sp".to_vec(), mk(&big));
+        assert!(!txn.cleared_all, "savepoint overflow must be revertible");
+        assert!(txn.approx_bytes() <= MAX_STAGED_TOAST_BYTES);
+        assert_eq!(txn.lookup(b"k_outer"), StagedToastLookup::Evicted);
+        txn.abort_subxid(42);
+        assert!(matches!(txn.lookup(b"k_outer"), StagedToastLookup::Hit(r) if r.get(1) == Some(CachedColRef::Text(b"outer_val"))));
+        assert_eq!(txn.lookup(b"committed"), StagedToastLookup::NotStaged);
+        txn.apply_to_cache(&mut cache);
+        assert_eq!(cache.get(b"committed").unwrap().get(1), Some(CachedColRef::Text(b"keep_me")));
+        assert_eq!(cache.get(b"k_outer").unwrap().get(1), Some(CachedColRef::Text(b"outer_val")));
+
+        // Outer None overflow still collapses irreversibly to cleared_all = true.
+        let mut outer_ov = TxnStagedToast::default();
+        outer_ov.stage_upsert(None, b"k_big".to_vec(), mk(&big));
+        assert!(outer_ov.cleared_all);
+        assert_eq!(outer_ov.approx_bytes(), 0);
     }
 }

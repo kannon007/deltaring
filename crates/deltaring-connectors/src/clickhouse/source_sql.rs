@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use arrow_array::{
     Array, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
-    FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array,
-    Int8Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
+    Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
+    Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
     Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
@@ -201,6 +201,19 @@ pub fn format_tsv_sql_literal(raw: &str, dt: &DataType) -> Result<String, Connec
             }
             Ok(trimmed.to_string())
         }
+        DataType::Decimal256(_, scale) => {
+            if !(0..=76).contains(scale) {
+                return Err(ConnectorError::Protocol(format!(
+                    "unsupported ClickHouse Decimal256 scale {scale} (expected 0..=76)"
+                )));
+            }
+            if !is_valid_decimal_text(trimmed) {
+                return Err(ConnectorError::Protocol(format!(
+                    "invalid ClickHouse Decimal TSV literal '{trimmed}'"
+                )));
+            }
+            Ok(format!("toDecimal256('{trimmed}', {scale})"))
+        }
         DataType::Boolean => match trimmed.to_ascii_lowercase().as_str() {
             "true" | "1" => Ok("true".into()),
             "false" | "0" => Ok("false".into()),
@@ -283,9 +296,11 @@ fn format_time_sql(total_units: i64, div: u64, width: usize) -> String {
     }
 }
 
-fn format_decimal128_literal(val: i128, scale: i8) -> String {
-    let neg = if val < 0 { "-" } else { "" };
-    let digits = val.unsigned_abs().to_string();
+fn format_decimal_digits_with_scale(signed_int_text: &str, scale: i8) -> String {
+    let (neg, digits) = match signed_int_text.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", signed_int_text),
+    };
     if scale == 0 {
         format!("{neg}{digits}")
     } else if scale > 0 {
@@ -297,7 +312,7 @@ fn format_decimal128_literal(val: i128, scale: i8) -> String {
             format!("{neg}{}.{}", &digits[..split], &digits[split..])
         }
     } else {
-        format!("{neg}{digits}{}", "0".repeat((-scale) as usize))
+        format!("{neg}{digits}{}", "0".repeat(scale.unsigned_abs() as usize))
     }
 }
 
@@ -332,7 +347,17 @@ pub fn arrow_pk_cell_sql_literal(col: &dyn Array, row: usize) -> Result<String, 
         }
         DataType::Decimal128(_, scale) => {
             let v = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
-            format_decimal128_literal(v, *scale)
+            format_decimal_digits_with_scale(&v.to_string(), *scale)
+        }
+        DataType::Decimal256(_, scale) => {
+            if !(0..=76).contains(scale) {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "unsupported ClickHouse Decimal256 scale {scale} (expected 0..=76)"
+                )));
+            }
+            let v = col.as_any().downcast_ref::<Decimal256Array>().unwrap().value(row);
+            let lit = format_decimal_digits_with_scale(&v.to_string(), *scale);
+            format!("toDecimal256('{lit}', {scale})")
         }
         DataType::Date32 => format_date_sql(i64::from(col.as_any().downcast_ref::<Date32Array>().unwrap().value(row))),
         DataType::Date64 => format_timestamp_sql(col.as_any().downcast_ref::<Date64Array>().unwrap().value(row), TimeUnit::Millisecond),

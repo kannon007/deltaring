@@ -143,6 +143,39 @@ impl TxnStagedToast {
         }
     }
 
+    /// Collapses savepoints in descending `subxid` order until `approx_bytes <= target_bytes`
+    /// or `clear_seq_by_subxid.len() > MAX_CLEAR_BARRIERS` (escalating to `cleared_all`).
+    /// Returns `true` if escalated to irreversible `collapse_to_clear_all()`.
+    fn collapse_subxids_to_target(&mut self, target_bytes: usize) -> bool {
+        if self.clear_seq_by_subxid.len() > MAX_CLEAR_BARRIERS {
+            self.collapse_to_clear_all();
+            return true;
+        }
+        if self.approx_bytes <= target_bytes || self.subxid_keys.is_empty() {
+            return false;
+        }
+        if target_bytes == 0 && self.subxid_keys.len() > MAX_CLEAR_BARRIERS {
+            self.collapse_to_clear_all();
+            return true;
+        }
+        let mut subxids: Vec<u64> = self.subxid_keys.keys().copied().collect();
+        let total_cap = MAX_CLEAR_BARRIERS.saturating_add(1);
+        if subxids.len() > total_cap {
+            subxids.select_nth_unstable_by(total_cap - 1, |a, b| b.cmp(a));
+            subxids.truncate(total_cap);
+        }
+        subxids.sort_unstable();
+        while self.approx_bytes > target_bytes {
+            let Some(sx) = subxids.pop() else { return false; };
+            self.collapse_subxid_to_clear(sx);
+            if self.clear_seq_by_subxid.len() > MAX_CLEAR_BARRIERS {
+                self.collapse_to_clear_all();
+                return true;
+            }
+        }
+        false
+    }
+
     /// Brings `approx_bytes <= target_bytes`, collapsing `prefer_subxid` and then highest
     /// remaining savepoints into revertible barriers before shedding outer payloads to tombstones.
     /// Escalates to irreversible `collapse_to_clear_all` only for outer overflow or barrier spam.
@@ -150,19 +183,22 @@ impl TxnStagedToast {
         if self.approx_bytes <= target_bytes { return; }
         if let Some(sx) = prefer_subxid {
             self.collapse_subxid_to_clear(sx);
-        }
-        while self.approx_bytes > target_bytes {
-            let Some(max_sx) = self.subxid_keys.keys().copied().max() else {
-                if prefer_subxid.is_some() && self.clear_seq_by_subxid.len() <= MAX_CLEAR_BARRIERS {
-                    if !self.staged_stacks.is_empty() {
-                        self.shed_outer_payloads_to_target(target_bytes);
-                    }
-                    return;
-                }
+            if self.clear_seq_by_subxid.len() > MAX_CLEAR_BARRIERS {
                 self.collapse_to_clear_all();
                 return;
-            };
-            self.collapse_subxid_to_clear(max_sx);
+            }
+        }
+        if self.collapse_subxids_to_target(target_bytes) {
+            return;
+        }
+        if self.approx_bytes > target_bytes {
+            if prefer_subxid.is_some() && self.clear_seq_by_subxid.len() <= MAX_CLEAR_BARRIERS {
+                if !self.staged_stacks.is_empty() {
+                    self.shed_outer_payloads_to_target(target_bytes);
+                }
+                return;
+            }
+            self.collapse_to_clear_all();
         }
     }
 
@@ -338,15 +374,13 @@ pub(crate) fn shed_other_txns_for_budget(
         let Some(other) = staged.get_mut(&victim_xid) else { break; };
         let before = other.approx_bytes();
         let target = before.saturating_sub(excess);
-        while other.approx_bytes() > target {
-            let Some(max_sx) = other.subxid_keys.keys().copied().max() else { break; };
-            other.collapse_subxid_to_clear(max_sx);
-        }
-        if other.approx_bytes() > target && !other.staged_stacks.is_empty() {
-            other.shed_outer_payloads_to_target(target);
-        }
-        if other.approx_bytes() > target {
-            other.collapse_to_clear_all();
+        if !other.collapse_subxids_to_target(target) {
+            if other.approx_bytes() > target && !other.staged_stacks.is_empty() {
+                other.shed_outer_payloads_to_target(target);
+            }
+            if other.approx_bytes() > target {
+                other.collapse_to_clear_all();
+            }
         }
         let freed = before.saturating_sub(other.approx_bytes());
         if freed == 0 { break; }

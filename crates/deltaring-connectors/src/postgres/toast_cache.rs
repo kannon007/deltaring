@@ -528,4 +528,90 @@ mod tests {
         assert!(barrier_map[&1].cleared_all);
         assert_eq!(barrier_map[&1].approx_bytes(), 0);
     }
+
+    #[test]
+    fn r8_rl_1_subxid_collapse_enforces_max_clear_barriers_in_linear_time() {
+        let rel = PgRelation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "docs".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let mk = |s: &[u8]| {
+            CachedRow::from_tuple_varlena(&[TupleField::Text(b"1"), TupleField::Text(s)], Some(&rel), None)
+        };
+        let seed_tiny_savepoints = |txn: &mut TxnStagedToast, count: u64| {
+            for sx in 1..=count {
+                txn.stage_evict(Some(sx), (sx as u16).to_le_bytes().to_vec());
+            }
+        };
+
+        // 1) shed_other_txns_for_budget (target = 0) with K = 50,000 distinct 2-byte PK savepoints (< 4 MiB).
+        let k = 50_000u64;
+        let mut victim = TxnStagedToast::default();
+        seed_tiny_savepoints(&mut victim, k);
+        assert!(!victim.cleared_all);
+        assert!(victim.clear_seq_by_subxid.is_empty());
+        assert_eq!(victim.subxid_keys.len(), k as usize);
+        let before = victim.approx_bytes();
+        assert_eq!(before, 50_000 * 76);
+        assert!(before < MAX_STAGED_TOAST_BYTES);
+        let mut map = FastHashMap::default();
+        map.insert(1u64, victim);
+        map.insert(2u64, TxnStagedToast::default());
+        let freed = shed_other_txns_for_budget(&mut map, 2, MAX_STAGED_TOAST_BYTES);
+        assert_eq!(freed, before);
+        assert!(map[&1].cleared_all);
+        assert!(map[&1].clear_seq_by_subxid.is_empty());
+        assert!(map[&1].subxid_keys.is_empty());
+        assert_eq!(map[&1].approx_bytes(), 0);
+
+        // 2) evict_to_target (target > 0) escalates cleanly once barriers exceed MAX_CLEAR_BARRIERS.
+        let mut ev = TxnStagedToast::default();
+        seed_tiny_savepoints(&mut ev, k);
+        ev.evict_to_target(None, 1_000_000);
+        assert!(ev.cleared_all);
+        assert!(ev.clear_seq_by_subxid.is_empty());
+        assert!(ev.subxid_keys.is_empty());
+        assert_eq!(ev.approx_bytes(), 0);
+
+        // 3) Partial collapse stops immediately once approx_bytes <= target_bytes (no clear_all).
+        let mut partial = TxnStagedToast::default();
+        seed_tiny_savepoints(&mut partial, 2_000);
+        partial.stage_upsert(Some(2_001), b"big".to_vec(), mk(&vec![b'B'; 100 * 1024]));
+        let target = partial.approx_bytes() - 50_000;
+        partial.evict_to_target(None, target);
+        assert!(!partial.cleared_all);
+        assert_eq!(partial.clear_seq_by_subxid.len(), 1);
+        assert_eq!(partial.subxid_keys.len(), 2_000);
+        assert!(partial.approx_bytes() <= target);
+
+        // 4) Full overlap between 1024 pre-existing barriers and top subxids still escalates without stalling.
+        let mut overlap = TxnStagedToast::default();
+        for sx in 1..=staged::MAX_CLEAR_BARRIERS as u64 {
+            overlap.stage_clear_all(Some(sx));
+        }
+        seed_tiny_savepoints(&mut overlap, 2_000);
+        assert!(!overlap.cleared_all);
+        assert_eq!(overlap.clear_seq_by_subxid.len(), staged::MAX_CLEAR_BARRIERS);
+        overlap.evict_to_target(None, 1);
+        assert!(overlap.cleared_all);
+        assert!(overlap.clear_seq_by_subxid.is_empty());
+        assert_eq!(overlap.approx_bytes(), 0);
+
+        // 5) Exact boundary in-place refresh at len == MAX_CLEAR_BARRIERS stays revertible (!cleared_all).
+        let mut exact = TxnStagedToast::default();
+        for sx in 1..=staged::MAX_CLEAR_BARRIERS as u64 {
+            exact.stage_clear_all(Some(sx));
+        }
+        let boundary_sx = staged::MAX_CLEAR_BARRIERS as u64;
+        exact.stage_evict(Some(boundary_sx), b"refresh".to_vec());
+        exact.evict_to_target(Some(boundary_sx), 0);
+        assert!(!exact.cleared_all);
+        assert_eq!(exact.clear_seq_by_subxid.len(), staged::MAX_CLEAR_BARRIERS);
+    }
 }

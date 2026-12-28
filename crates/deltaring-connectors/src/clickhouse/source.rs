@@ -671,4 +671,145 @@ mod tests {
         assert!(kl_q.contains("FORMAT ArrowStream"), "keyless scan must use ArrowStream: {kl_q}");
         assert!(!kl_q.contains("LIMIT") && !kl_q.contains("OFFSET"), "keyless scan must NOT paginate LIMIT/OFFSET: {kl_q}");
     }
+
+    #[test]
+    fn r8_rl_2_decimal256_pk_keyset_and_read_rows_by_pks() {
+        use crate::clickhouse::source_sql::format_tsv_sql_literal;
+        use arrow_array::{Decimal128Array, Decimal256Array};
+        use arrow_buffer::i256;
+
+        let big_text = "12345678901234567890123456789012345678.91";
+        let big_next_text = "12345678901234567890123456789012345678.92";
+        let big_lit = format!("toDecimal256('{big_text}', 2)");
+        let big_next_lit = format!("toDecimal256('{big_next_text}', 2)");
+        let dt_d256 = DataType::Decimal256(40, 2);
+
+        // Formatter unit checks (TSV text, TSV bytes, Arrow PK cells, extremes, and negative guards).
+        assert_eq!(format_tsv_sql_literal(big_text, &dt_d256).unwrap(), big_lit);
+        assert_eq!(format_tsv_bytes_sql_literal(big_text.as_bytes(), &dt_d256).unwrap(), big_lit);
+        assert_eq!(format_tsv_sql_literal("-0.05", &dt_d256).unwrap(), "toDecimal256('-0.05', 2)");
+        let v1 = i256::from_string("1234567890123456789012345678901234567891").unwrap();
+        let v2 = i256::from_string("1234567890123456789012345678901234567892").unwrap();
+        let arr_d256 = Decimal256Array::from(vec![v1, v2, i256::from_i128(-5), i256::ZERO])
+            .with_precision_and_scale(40, 2)
+            .unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d256, 0).unwrap(), big_lit);
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d256, 1).unwrap(), big_next_lit);
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d256, 2).unwrap(), "toDecimal256('-0.05', 2)");
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d256, 3).unwrap(), "toDecimal256('0.00', 2)");
+
+        let arr_s0 = Decimal256Array::from(vec![i256::from_i128(42)])
+            .with_precision_and_scale(40, 0)
+            .unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_s0, 0).unwrap(), "toDecimal256('42', 0)");
+
+        let arr_min_d256 = Decimal256Array::from(vec![i256::MIN])
+            .with_precision_and_scale(76, 0)
+            .unwrap();
+        assert_eq!(
+            arrow_pk_cell_sql_literal(&arr_min_d256, 0).unwrap(),
+            "toDecimal256('-57896044618658097711785492504343953926634992332820282019728792003956564819968', 0)"
+        );
+
+        let arr_min_d128 = Decimal128Array::from(vec![i128::MIN])
+            .with_precision_and_scale(38, 0)
+            .unwrap();
+        assert_eq!(
+            arrow_pk_cell_sql_literal(&arr_min_d128, 0).unwrap(),
+            "-170141183460469231731687303715884105728"
+        );
+        let arr_neg_d128 = Decimal128Array::from(vec![-50i128])
+            .with_precision_and_scale(10, 2)
+            .unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_neg_d128, 0).unwrap(), "-0.50");
+
+        for bad in [r"\N", "nan", "1.2' OR 1=1", "1.2.3"] {
+            assert!(format_tsv_sql_literal(bad, &dt_d256).is_err(), "must reject invalid Decimal256 text {bad:?}");
+        }
+        for bad_scale in [-1i8, 77i8] {
+            assert!(format_tsv_sql_literal("1", &DataType::Decimal256(76, bad_scale)).is_err());
+            let bad_arr = Decimal256Array::from(vec![i256::from_i128(1)])
+                .with_data_type(DataType::Decimal256(76, bad_scale));
+            assert!(matches!(arrow_pk_cell_sql_literal(&bad_arr, 0), Err(ConnectorError::InvalidInput(_))));
+        }
+
+        // Loopback HTTP transport check: keyset next_split + read_split + read_rows_by_pks.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", dt_d256.clone(), false)]));
+        let srv_schema = Arc::clone(&schema);
+        let srv_big = big_text.to_string();
+        let h = thread::spawn(move || {
+            let mut queries = Vec::new();
+            // 1-2: inspect dec_t; 3: boundary TSV; 4: probe; 5: read_split IPC; 6: read_rows_by_pks IPC
+            for idx in 0..6 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let clen: usize = hdr.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let q = String::from_utf8_lossy(&raw[end..end + clen]).into_owned();
+                queries.push(q.clone());
+                let body: Vec<u8> = if q.contains("FROM system.tables") {
+                    b"MergeTree\tCREATE TABLE dec_t\n".to_vec()
+                } else if q.contains("FROM system.columns") {
+                    b"id\tDecimal(40, 2)\t1\t1\n".to_vec()
+                } else if q.contains("ORDER BY `id` DESC LIMIT 1") {
+                    format!("{srv_big}\n").into_bytes()
+                } else if q.starts_with("SELECT 1 FROM") {
+                    b"1\n".to_vec()
+                } else {
+                    let vals = if idx == 4 { vec![v1] } else { vec![v1, v2] };
+                    let col = Decimal256Array::from(vals).with_precision_and_scale(40, 2).unwrap();
+                    let rb = RecordBatch::try_new(Arc::clone(&srv_schema), vec![Arc::new(col)]).unwrap();
+                    let mut ipc = Vec::new();
+                    let mut w = StreamWriter::try_new(&mut ipc, srv_schema.as_ref()).unwrap();
+                    w.write(&rb).unwrap();
+                    w.finish().unwrap();
+                    ipc
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+            queries
+        });
+
+        let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], "db")).unwrap();
+        let mut src = ClickHouseSource::new(cli, 1);
+        let spec = TableSpec::new(TableId::new("db", "dec_t"), Arc::clone(&schema), vec!["id".into()]);
+        let (split, _cursor) = src.next_split(&spec, None, 10).unwrap().unwrap();
+        let split_rows: usize = src
+            .read_split(&spec, &split)
+            .unwrap()
+            .map(|r| r.unwrap().payload.num_rows())
+            .sum();
+        assert_eq!(split_rows, 1);
+
+        let pk_col = Decimal256Array::from(vec![v1, v2]).with_precision_and_scale(40, 2).unwrap();
+        let pk_batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(pk_col)]).unwrap();
+        let lookup_batches = src.read_rows_by_pks(&spec, &pk_batch).unwrap().unwrap();
+        let lookup_rows: usize = lookup_batches.iter().map(|b| b.payload.num_rows()).sum();
+        assert_eq!(lookup_rows, 2);
+
+        let qs = h.join().unwrap();
+        assert!(!qs.iter().any(|q| q.contains("MIN(") || q.contains("MAX(")), "Decimal256 PK must fall back to keyset");
+        assert!(qs[3].contains(&format!("WHERE `id` > {big_lit} LIMIT 1")), "probe must use toDecimal256: {}", qs[3]);
+        assert!(qs[4].contains(&format!("WHERE `id` <= {big_lit} ORDER BY `id`")), "read_split must use toDecimal256: {}", qs[4]);
+        let expected_in = format!("WHERE `id` IN ({big_lit}, {big_next_lit})");
+        assert!(qs[5].contains(&expected_in), "read_rows_by_pks must emit exact toDecimal256 IN list: {}", qs[5]);
+        for q in &qs[3..] {
+            assert!(!q.contains("> '123456") && !q.contains("<= '123456"), "must never emit raw quoted decimal: {q}");
+        }
+    }
 }

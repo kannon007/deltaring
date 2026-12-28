@@ -3,7 +3,7 @@
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use deltaring_connector::{
     extract_logical_type, ColumnEvolution, LogicalType, OlapDateGranularitySpec,
-    OlapDatePartitionSpec, TableId,
+    OlapDatePartitionSpec, TableId, LOGICAL_TYPE_META_KEY,
 };
 
 pub use crate::olap::olap_source::extract_batch_date_days;
@@ -71,7 +71,7 @@ fn validate_olap_ident(ident: &str) -> Result<&str, LakehouseError> {
     Ok(ident)
 }
 
-fn is_valid_olap_hash_or_key_field(f: &Field) -> bool {
+pub(crate) fn is_valid_olap_hash_or_key_field(f: &Field) -> bool {
     !matches!(
         f.data_type(),
         DataType::Float32
@@ -314,6 +314,17 @@ pub fn render_olap_add_date_partition_sql(
     }
 }
 
+fn logical_type_compatible(lt: LogicalType, to: &DataType) -> bool {
+    match lt {
+        LogicalType::Varchar(_) | LogicalType::Char(_) | LogicalType::Uuid => false,
+        LogicalType::UInt64 => matches!(to, DataType::UInt64),
+        LogicalType::Json | LogicalType::Bson | LogicalType::Variant => {
+            matches!(to, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+        }
+        _ => true,
+    }
+}
+
 pub fn render_olap_alter_table_sql(
     dialect: OlapDialect,
     database: &str,
@@ -321,7 +332,21 @@ pub fn render_olap_alter_table_sql(
     existing: Option<&Schema>,
     actions: &[ColumnEvolution],
 ) -> Result<Vec<String>, LakehouseError> {
+    render_olap_alter_table_sql_with_keys(dialect, database, table, existing, &[], actions)
+}
+
+/// Renders online OLAP `ALTER TABLE` statements, preserving `VARCHAR(1024)` for Doris/StarRocks
+/// key or hash columns and dropping incompatible `LogicalType` metadata on `WidenType`.
+pub fn render_olap_alter_table_sql_with_keys(
+    dialect: OlapDialect,
+    database: &str,
+    table: &str,
+    existing: Option<&Schema>,
+    key_or_hash_cols: &[String],
+    actions: &[ColumnEvolution],
+) -> Result<Vec<String>, LakehouseError> {
     let (db, tbl) = (validate_olap_ident(database)?, validate_olap_ident(table)?);
+    let is_key = |col: &str| key_or_hash_cols.iter().any(|k| k.eq_ignore_ascii_case(col));
     let mut stmts = Vec::with_capacity(actions.len());
     for act in actions {
         match act {
@@ -335,21 +360,20 @@ pub fn render_olap_alter_table_sql(
                 let orig = existing.and_then(|s| s.field_with_name(cname).ok());
                 let mut tmp = Field::new(cname, to.clone(), orig.is_none_or(|f| f.is_nullable()));
                 if let Some(o) = orig {
-                    tmp.set_metadata(o.metadata().clone());
+                    let mut meta = o.metadata().clone();
+                    if extract_logical_type(o).is_some_and(|lt| !logical_type_compatible(lt, to)) {
+                        meta.remove(LOGICAL_TYPE_META_KEY);
+                    }
+                    tmp.set_metadata(meta);
                 }
-                let sql_ty = field_to_olap_sql(&tmp, dialect, false)?;
+                let sql_ty = field_to_olap_sql(&tmp, dialect, is_key(cname))?;
                 let null_kw = if tmp.is_nullable() { "NULL" } else { "NOT NULL" };
                 stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {sql_ty} {null_kw}"));
             }
             ColumnEvolution::WidenLength { name, to, .. } => {
                 let cname = validate_olap_ident(name)?;
-                let is_null = existing
-                    .and_then(|s| s.field_with_name(cname).ok())
-                    .is_none_or(|f| f.is_nullable());
-                let null_kw = if is_null { "NULL" } else { "NOT NULL" };
-                stmts.push(format!(
-                    "ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` VARCHAR({to}) {null_kw}"
-                ));
+                let null_kw = if existing.and_then(|s| s.field_with_name(cname).ok()).is_none_or(|f| f.is_nullable()) { "NULL" } else { "NOT NULL" };
+                stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` VARCHAR({to}) {null_kw}"));
             }
             ColumnEvolution::RenameColumn { from, to } => {
                 let (c_from, c_to) = (validate_olap_ident(from)?, validate_olap_ident(to)?);
@@ -360,7 +384,7 @@ pub fn render_olap_alter_table_sql(
                 let orig = existing.and_then(|s| s.field_with_name(cname).ok()).ok_or_else(|| {
                     LakehouseError::InvalidInput(format!("RelaxNullable column '{cname}' missing from existing schema"))
                 })?;
-                let sql_ty = field_to_olap_sql(orig, dialect, false)?;
+                let sql_ty = field_to_olap_sql(orig, dialect, is_key(cname))?;
                 stmts.push(format!("ALTER TABLE `{db}`.`{tbl}` MODIFY COLUMN `{cname}` {sql_ty} NULL"));
             }
             ColumnEvolution::DropColumn { name } => {

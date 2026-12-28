@@ -26,6 +26,9 @@ use crate::clickhouse::source_sql::{
 use crate::clickhouse::{ClickHouseArrowStreamIter, ClickHouseHttpClient};
 use crate::error::LakehouseError;
 
+const CH_MAX_IN_CHUNK_ROWS: usize = 16_384;
+const CH_MAX_IN_QUERY_BYTES: usize = 128 * 1024;
+
 /// Pure Safe-Rust ClickHouse batch source compatible with `deltaring run` and C1 `reconcile`.
 pub struct ClickHouseSource {
     client: ClickHouseHttpClient,
@@ -303,41 +306,53 @@ impl SplitReader for ClickHouseSource {
         if pk_batch.num_rows() == 0 || spec.pk_columns.is_empty() {
             return Ok(Some(Vec::new()));
         }
+        if pk_batch.num_columns() != spec.pk_columns.len() {
+            return Err(ConnectorError::InvalidInput(format!(
+                "ClickHouse read_rows_by_pks arity mismatch: got {} cols, expected {}",
+                pk_batch.num_columns(), spec.pk_columns.len()
+            )));
+        }
+        let psc = pk_batch.schema();
+        let pk_idxs: Vec<usize> = spec.pk_columns.iter().map(|pk| {
+            psc.index_of(pk).map_err(|_| ConnectorError::InvalidInput(format!("ClickHouse PK column '{pk}' missing in pk_batch schema")))
+        }).collect::<Result<_, _>>()?;
         let info = self.load_info(&spec.id)?;
         let from = self.select_from_clause(&spec.id, &info.engine)?;
-        let cols_sql = spec
-            .schema
-            .fields()
-            .iter()
-            .map(|f| quote_ch_ident(f.name()))
-            .collect::<Result<Vec<_>, _>>()?
-            .join(", ");
-        let mut tuples = Vec::with_capacity(pk_batch.num_rows());
-        for r in 0..pk_batch.num_rows() {
-            let vals: Vec<String> = (0..pk_batch.num_columns())
-                .map(|c| arrow_pk_cell_sql_literal(pk_batch.column(c).as_ref(), r))
-                .collect::<Result<_, _>>()?;
-            tuples.push(if vals.len() == 1 { vals[0].clone() } else { format!("({})", vals.join(", ")) });
-        }
+        let cols_sql = spec.schema.fields().iter().map(|f| quote_ch_ident(f.name())).collect::<Result<Vec<_>, _>>()?.join(", ");
         let lhs = if spec.pk_columns.len() == 1 {
             quote_ch_ident(&spec.pk_columns[0])?
         } else {
-            let parts = spec
-                .pk_columns
-                .iter()
-                .map(|k| quote_ch_ident(k.as_str()))
-                .collect::<Result<Vec<_>, _>>()?;
+            let parts = spec.pk_columns.iter().map(|k| quote_ch_ident(k.as_str())).collect::<Result<Vec<_>, _>>()?;
             format!("({})", parts.join(", "))
         };
-        let mut preds = vec![format!("{lhs} IN ({})", tuples.join(", "))];
-        if let Some(bp) = self.base_where_pred()? { preds.push(bp); }
-        let sql = format!("SELECT {cols_sql} FROM {from} WHERE {}", preds.join(" AND "));
-        let batches = self.client.query_arrow_stream_for_schema(&sql, &spec.schema)?;
-        let mut out = Vec::with_capacity(batches.len());
-        for (i, rb) in batches.into_iter().enumerate() {
-            let env = FrameEnvelope::new_data(self.pipeline_id, 1, 0, 1, 0, (i + 1) as u32, rb.num_rows() as u32);
-            out.push(DeltaBatch::try_new(env, rb, None, None)?);
+        let prefix = format!("SELECT {cols_sql} FROM {from} WHERE {lhs} IN (");
+        let suffix = self.base_where_pred()?.map_or_else(|| ")".to_string(), |bp| format!(") AND {bp}"));
+        let (mut out, mut seq, mut sql, mut chunk_rows) = (Vec::new(), 1u32, prefix.clone(), 0usize);
+        let mut row_vals = Vec::with_capacity(pk_idxs.len());
+        let pipe = self.pipeline_id;
+        let flush = |cli: &mut ClickHouseHttpClient, q: &mut String, out: &mut Vec<DeltaBatch>, seq: &mut u32| -> Result<(), ConnectorError> {
+            q.push_str(&suffix);
+            for rb in cli.query_arrow_stream_for_schema(q, &spec.schema)? {
+                let env = FrameEnvelope::new_data(pipe, 1, 0, 1, 0, *seq, rb.num_rows() as u32);
+                *seq = seq.saturating_add(1);
+                out.push(DeltaBatch::try_new(env, rb, None, None)?);
+            }
+            q.clear(); q.push_str(&prefix); Ok(())
+        };
+        for r in 0..pk_batch.num_rows() {
+            row_vals.clear();
+            for &ci in &pk_idxs { row_vals.push(arrow_pk_cell_sql_literal(pk_batch.column(ci).as_ref(), r)?); }
+            let tup = if row_vals.len() == 1 { row_vals[0].clone() } else { format!("({})", row_vals.join(", ")) };
+            let add_len = tup.len() + if chunk_rows > 0 { 2 } else { 0 };
+            if chunk_rows > 0 && (chunk_rows >= CH_MAX_IN_CHUNK_ROWS || sql.len() + add_len + suffix.len() + 19 > CH_MAX_IN_QUERY_BYTES) {
+                flush(&mut self.client, &mut sql, &mut out, &mut seq)?;
+                chunk_rows = 0;
+            }
+            if chunk_rows > 0 { sql.push_str(", "); }
+            sql.push_str(&tup);
+            chunk_rows += 1;
         }
+        if chunk_rows > 0 { flush(&mut self.client, &mut sql, &mut out, &mut seq)?; }
         Ok(Some(out))
     }
 }

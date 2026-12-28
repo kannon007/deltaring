@@ -158,6 +158,24 @@ impl HttpStarRocksTransport {
         &self.endpoints[self.active_idx]
     }
 
+    fn scrub_snippet(&self, body: &[u8]) -> String {
+        let basic = (!self.cfg.password.is_empty()).then(|| {
+            crate::auth_crypto::base64_encode(format!("{}:{}", self.cfg.user, self.cfg.password).as_bytes())
+        });
+        let mut secrets = Vec::with_capacity(2);
+        if !self.cfg.password.is_empty() { secrets.push(self.cfg.password.as_str()); }
+        if let Some(ref b) = basic { secrets.push(b.as_str()); }
+        crate::auth_jwt::sanitize_http_error_snippet(body, &secrets)
+    }
+
+    fn format_http_error(&self, status: u16, body: &[u8]) -> LakehouseError {
+        LakehouseError::Transport(format!("StarRocks HTTP {status}: {}", self.scrub_snippet(body)))
+    }
+
+    fn scrub_value(&self, v: &serde_json::Value) -> String {
+        self.scrub_snippet(v.to_string().as_bytes())
+    }
+
     fn put_follow_307(
         &mut self,
         path: &str,
@@ -179,24 +197,11 @@ impl HttpStarRocksTransport {
                     });
                 }
                 Ok(resp) if resp.status >= 500 && step + 1 < count => {
-                    last_err = Some(LakehouseError::Transport(format!(
-                        "StarRocks HTTP {}: {}",
-                        resp.status,
-                        resp.body_lossy()
-                    )));
+                    last_err = Some(self.format_http_error(resp.status, &resp.body));
                     continue;
                 }
-                Ok(resp) => {
-                    return Err(LakehouseError::Transport(format!(
-                        "StarRocks HTTP {}: {}",
-                        resp.status,
-                        resp.body_lossy()
-                    )));
-                }
-                Err(e) if step + 1 < count => {
-                    last_err = Some(e);
-                    continue;
-                }
+                Ok(resp) => return Err(self.format_http_error(resp.status, &resp.body)),
+                Err(e) if step + 1 < count => { last_err = Some(e); continue; }
                 Err(e) => return Err(e),
             }
         }
@@ -208,35 +213,25 @@ impl StarRocksTransport for HttpStarRocksTransport {
     fn begin(&mut self, label: &str) -> Result<BeginTxnResponse, LakehouseError> {
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
-        let v = self.put_follow_307(
-            "/api/transaction/begin",
-            &[("db", &db), ("table", &tbl), ("label", label)],
-            b"",
-            true,
-        )?;
+        let v = self.put_follow_307("/api/transaction/begin", &[("db", &db), ("table", &tbl), ("label", label)], b"", true)?;
         let status = v["Status"].as_str().unwrap_or("");
         if status.eq_ignore_ascii_case("OK") {
             let txn_id = v["TxnId"].as_i64().ok_or_else(|| {
-                LakehouseError::Transport(format!("StarRocks begin OK missing TxnId: {v}"))
+                LakehouseError::Transport(format!("StarRocks begin OK missing TxnId: {}", self.scrub_value(&v)))
             })?;
             Ok(BeginTxnResponse::Started { txn_id })
         } else if status.eq_ignore_ascii_case("LABEL_ALREADY_EXISTS")
             || status.eq_ignore_ascii_case("Label Already Exists")
         {
             let st = v["ExistingJobStatus"].as_str().unwrap_or("");
-            if st.eq_ignore_ascii_case("VISIBLE")
-                || st.eq_ignore_ascii_case("COMMITTED")
-                || st.eq_ignore_ascii_case("FINISHED")
-            {
+            if st.eq_ignore_ascii_case("VISIBLE") || st.eq_ignore_ascii_case("COMMITTED") || st.eq_ignore_ascii_case("FINISHED") {
                 Ok(BeginTxnResponse::AlreadyCommitted)
             } else {
                 Ok(BeginTxnResponse::ExistingUncommitted { txn_id: v["TxnId"].as_i64().unwrap_or(0) })
             }
         } else {
-            Err(LakehouseError::Transport(format!(
-                "StarRocks begin failed ({status}): {}",
-                v["Message"].as_str().unwrap_or("")
-            )))
+            let msg = self.scrub_snippet(v["Message"].as_str().unwrap_or("").as_bytes());
+            Err(LakehouseError::Transport(format!("StarRocks begin failed ({status}): {msg}")))
         }
     }
 
@@ -255,19 +250,11 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let tbl = self.cfg.table.clone();
         let (cols, jsonpaths) = build_stream_load_column_headers(batch.schema().as_ref(), self.dialect);
         let mut hdrs = vec![
-            ("Expect", "100-continue"),
-            ("db", db.as_str()),
-            ("table", tbl.as_str()),
-            ("label", label),
-            ("txn_id", txn_s.as_str()),
-            ("format", "json"),
-            ("read_json_by_line", "true"),
-            ("max_filter_ratio", "0"),
-            ("columns", cols.as_str()),
+            ("Expect", "100-continue"), ("db", db.as_str()), ("table", tbl.as_str()),
+            ("label", label), ("txn_id", txn_s.as_str()), ("format", "json"),
+            ("read_json_by_line", "true"), ("max_filter_ratio", "0"), ("columns", cols.as_str()),
         ];
-        if let Some(ref jp) = jsonpaths {
-            hdrs.push(("jsonpaths", jp.as_str()));
-        }
+        if let Some(ref jp) = jsonpaths { hdrs.push(("jsonpaths", jp.as_str())); }
         // Never auto-retry ambiguous /api/transaction/load on a second FE inside the same txn_id.
         let send_res = self.put_follow_307("/api/transaction/load", &hdrs, &buf, false);
         buf.clear();
@@ -275,38 +262,38 @@ impl StarRocksTransport for HttpStarRocksTransport {
         self.json_buf = buf;
         let v = send_res?;
         if v["Status"].as_str() != Some("OK") {
-            return Err(LakehouseError::Transport(format!("StarRocks load failed: {v}")));
+            return Err(LakehouseError::Transport(format!("StarRocks load failed: {}", self.scrub_value(&v))));
         }
         let filtered = v["NumberFilteredRows"].as_u64().unwrap_or(0);
         if filtered > 0 {
-            return Err(LakehouseError::Transport(format!(
-                "StarRocks/Doris load filtered {filtered} rows (Iron Ledger violation): {v}"
-            )));
+            return Err(LakehouseError::Transport(format!("StarRocks/Doris load filtered {filtered} rows (Iron Ledger violation): {}", self.scrub_value(&v))));
         }
-        Ok(v["NumberLoadedRows"].as_u64().unwrap_or(batch.num_rows() as u64))
+        let unselected = v["NumberUnselectedRows"].as_u64().unwrap_or(0);
+        if unselected > 0 {
+            return Err(LakehouseError::Transport(format!("StarRocks/Doris load unselected {unselected} rows (Iron Ledger violation): {}", self.scrub_value(&v))));
+        }
+        let loaded = v["NumberLoadedRows"].as_u64().ok_or_else(|| {
+            LakehouseError::Transport(format!("StarRocks/Doris load OK missing NumberLoadedRows: {}", self.scrub_value(&v)))
+        })?;
+        if loaded != batch.num_rows() as u64 {
+            return Err(LakehouseError::Transport(format!("StarRocks/Doris load row count mismatch: loaded {loaded}, expected {}: {}", batch.num_rows(), self.scrub_value(&v))));
+        }
+        Ok(loaded)
     }
 
     fn pre_commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError> {
         let txn_s = txn_id.to_string();
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
-        let v = self.put_follow_307(
-            "/api/transaction/prepare",
-            &[("db", &db), ("table", &tbl), ("label", label), ("txn_id", &txn_s)],
-            b"",
-            true,
-        )?;
+        let v = self.put_follow_307("/api/transaction/prepare", &[("db", &db), ("table", &tbl), ("label", label), ("txn_id", &txn_s)], b"", true)?;
         let status = v["Status"].as_str().unwrap_or("");
         let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
-        if status.eq_ignore_ascii_case("OK")
-            || status.eq_ignore_ascii_case("PRECOMMITTED")
-            || msg_low.contains("already prepared")
-            || msg_low.contains("precommitted")
-            || msg_low.contains("pre-committed")
+        if status.eq_ignore_ascii_case("OK") || status.eq_ignore_ascii_case("PRECOMMITTED")
+            || msg_low.contains("already prepared") || msg_low.contains("precommitted") || msg_low.contains("pre-committed")
         {
             return Ok(());
         }
-        Err(LakehouseError::Transport(format!("StarRocks prepare failed: {v}")))
+        Err(LakehouseError::Transport(format!("StarRocks prepare failed: {}", self.scrub_value(&v))))
     }
 
     fn commit(&mut self, label: &str, txn_id: i64) -> Result<(), LakehouseError> {
@@ -318,12 +305,9 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let v = self.put_follow_307("/api/transaction/commit", &hdrs, b"", true)?;
         let status = v["Status"].as_str().unwrap_or("");
         let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
-        if status.eq_ignore_ascii_case("OK")
-            || status.eq_ignore_ascii_case("Publish Timeout")
-            || msg_low.contains("publish timeout")
-            || msg_low.contains("already committed")
-            || msg_low.contains("already visible")
-            || msg_low.contains("already finished")
+        if status.eq_ignore_ascii_case("OK") || status.eq_ignore_ascii_case("Publish Timeout")
+            || msg_low.contains("publish timeout") || msg_low.contains("already committed")
+            || msg_low.contains("already visible") || msg_low.contains("already finished")
         {
             return Ok(());
         }
@@ -338,7 +322,7 @@ impl StarRocksTransport for HttpStarRocksTransport {
                 }
             }
         }
-        Err(LakehouseError::Transport(format!("StarRocks commit failed: {v}")))
+        Err(LakehouseError::Transport(format!("StarRocks commit failed: {}", self.scrub_value(&v))))
     }
 
     fn abort(&mut self, label: &str, txn_id: Option<i64>) -> Result<(), LakehouseError> {
@@ -346,21 +330,16 @@ impl StarRocksTransport for HttpStarRocksTransport {
         let db = self.cfg.database.clone();
         let tbl = self.cfg.table.clone();
         let mut hdrs = vec![("db", db.as_str()), ("table", tbl.as_str()), ("label", label)];
-        if let Some(ref ts) = txn_s {
-            hdrs.push(("txn_id", ts.as_str()));
-        }
+        if let Some(ref ts) = txn_s { hdrs.push(("txn_id", ts.as_str())); }
         let v = self.put_follow_307("/api/transaction/rollback", &hdrs, b"", true)?;
         let status = v["Status"].as_str().unwrap_or("");
         let msg_low = v["Message"].as_str().unwrap_or("").to_ascii_lowercase();
-        if status.eq_ignore_ascii_case("OK")
-            || status.eq_ignore_ascii_case("TXN_NOT_EXISTS")
-            || msg_low.contains("not exist")
-            || msg_low.contains("not found")
-            || msg_low.contains("already aborted")
+        if status.eq_ignore_ascii_case("OK") || status.eq_ignore_ascii_case("TXN_NOT_EXISTS")
+            || msg_low.contains("not exist") || msg_low.contains("not found") || msg_low.contains("already aborted")
         {
             return Ok(());
         }
-        Err(LakehouseError::Transport(format!("StarRocks rollback failed: {v}")))
+        Err(LakehouseError::Transport(format!("StarRocks rollback failed: {}", self.scrub_value(&v))))
     }
 
     fn set_dialect(&mut self, dialect: OlapDialect) {

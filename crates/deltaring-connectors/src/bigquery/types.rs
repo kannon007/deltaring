@@ -73,7 +73,7 @@ pub fn arrow_type_to_bq_type(dt: &DataType) -> &'static str {
         DataType::Time32(_) | DataType::Time64(_) => "TIME",
         DataType::Timestamp(_, Some(_)) => "TIMESTAMP",
         DataType::Timestamp(_, None) => "DATETIME",
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => "BYTES",
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => "BYTES",
         _ => "STRING",
     }
 }

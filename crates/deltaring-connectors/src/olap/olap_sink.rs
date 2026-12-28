@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::LakehouseError;
 pub use crate::olap::olap_ddl::{
     arrow_type_to_olap_sql, extract_batch_date_days, field_to_olap_sql, is_missing_partition_error,
-    render_olap_add_date_partition_sql, render_olap_alter_table_sql, render_olap_create_table_sql,
+    render_olap_add_date_partition_sql, render_olap_alter_table_sql,
+    render_olap_alter_table_sql_with_keys, render_olap_create_table_sql,
     render_olap_create_table_sql_with_partition, OlapDdlExecutor, OlapDialect,
 };
 use crate::olap::olap_reflect::{
@@ -116,10 +117,11 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> OlapTableSink<T, D> {
                 Ok(true)
             }
             TableSchemaPlan::Evolve(actions) => {
-                let stmts = render_olap_alter_table_sql(
-                    self.dialect, &self.table_id.namespace, &self.table_id.name,
-                    self.target_schema.as_deref(), &actions,
-                )?;
+                let fk: Vec<String> = if !self.pk_columns.is_empty() { Vec::new() } else {
+                    self.target_schema.as_ref().and_then(|s| s.fields().iter().find(|f| crate::olap::olap_ddl::is_valid_olap_hash_or_key_field(f)).map(|f| f.name().clone())).into_iter().collect()
+                };
+                let keys = if self.pk_columns.is_empty() { &fk[..] } else { &self.pk_columns[..] };
+                let stmts = render_olap_alter_table_sql_with_keys(self.dialect, &self.table_id.namespace, &self.table_id.name, self.target_schema.as_deref(), keys, &actions)?;
                 for sql in &stmts { self.ddl.execute_ddl(sql)?; }
                 self.target_schema = Some(apply_evolutions_to_schema(self.target_schema.as_deref(), &actions));
                 Ok(true)
@@ -304,6 +306,9 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
             }
             Err(e) => return Err(e.into()),
         };
+        if loaded != rb.num_rows() as u64 {
+            return Err(ConnectorError::Protocol(format!("OLAP load row count mismatch: loaded {loaded}, expected {}", rb.num_rows())));
+        }
         self.epoch_rows_written = self.epoch_rows_written.saturating_add(loaded);
         Ok(loaded)
     }
@@ -344,37 +349,19 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         self.pending_epoch = None;
         self.pending_overwrite = false;
         if p.already_committed {
-            return Ok(SinkReceipt {
-                sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id,
-                physical_rows_written: 0, skipped_duplicate: true,
-            });
+            return Ok(SinkReceipt { sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: true });
         }
         if p.truncate_only {
-            let sql = format!(
-                "TRUNCATE TABLE `{}`.`{}`",
-                self.table_id.namespace.replace('`', "``"),
-                self.table_id.name.replace('`', "``")
-            );
+            let sql = format!("TRUNCATE TABLE `{}`.`{}`", self.table_id.namespace.replace('`', "``"), self.table_id.name.replace('`', "``"));
             self.ddl.execute_ddl(&sql)?;
-            return Ok(SinkReceipt {
-                sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id,
-                physical_rows_written: 0, skipped_duplicate: false,
-            });
+            return Ok(SinkReceipt { sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
         if p.noop {
-            return Ok(SinkReceipt {
-                sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id,
-                physical_rows_written: 0, skipped_duplicate: false,
-            });
+            return Ok(SinkReceipt { sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id, physical_rows_written: 0, skipped_duplicate: false });
         }
-        let txn_id = p
-            .txn_id
-            .ok_or_else(|| ConnectorError::Protocol("missing txn_id in OlapPreparedPayload".into()))?;
+        let txn_id = p.txn_id.ok_or_else(|| ConnectorError::Protocol("missing txn_id in OlapPreparedPayload".into()))?;
         self.committer.commit_prepared_label(&p.label, txn_id)?;
-        Ok(SinkReceipt {
-            sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id,
-            physical_rows_written: p.rows_loaded, skipped_duplicate: false,
-        })
+        Ok(SinkReceipt { sink_kind: self.dialect.as_str(), epoch_or_version: p.epoch_id, physical_rows_written: p.rows_loaded, skipped_duplicate: false })
     }
 
     fn abort_by_label(&mut self, txn_label: &str, token: Option<&PreparedToken>) -> Result<(), ConnectorError> {

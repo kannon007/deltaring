@@ -26,12 +26,8 @@ pub(crate) fn parse_date32(raw: &str) -> Option<i32> {
     days_from_civil(y, m, d)
 }
 
-/// Parses `HH:MM:SS[.fffffffff]` (or integer microseconds) into `Time64(Microsecond)`.
-pub(crate) fn parse_time64_us(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if let Ok(us) = s.parse::<i64>() {
-        return (0..86_400_000_000).contains(&us).then_some(us);
-    }
+/// Parses `HH:MM:SS[.fffffffff]` into `(h, m, s, nanos)`.
+fn parse_hms_frac_nanos(s: &str) -> Option<(u32, u32, u32, i64)> {
     let (hms, frac) = match s.split_once('.') {
         Some((l, r)) => (l, Some(r)),
         None => (s, None),
@@ -43,8 +39,47 @@ pub(crate) fn parse_time64_us(raw: &str) -> Option<i64> {
     if parts.next().is_some() || h > 23 || m > 59 || sec > 59 {
         return None;
     }
-    let us = parse_frac_nanos(frac)? / 1_000;
-    Some(i64::from(h * 3600 + m * 60 + sec) * 1_000_000 + us)
+    Some((h, m, sec, parse_frac_nanos(frac)?))
+}
+
+/// Parses `HH:MM:SS[.frac]` (or integer seconds) into `Time32(Second)`.
+pub(crate) fn parse_time32_s(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if let Ok(sec) = s.parse::<i32>() {
+        return (0..86_400).contains(&sec).then_some(sec);
+    }
+    let (h, m, sec, _) = parse_hms_frac_nanos(s)?;
+    Some((h * 3600 + m * 60 + sec) as i32)
+}
+
+/// Parses `HH:MM:SS[.frac]` (or integer milliseconds) into `Time32(Millisecond)`.
+pub(crate) fn parse_time32_ms(raw: &str) -> Option<i32> {
+    let s = raw.trim();
+    if let Ok(ms) = s.parse::<i32>() {
+        return (0..86_400_000).contains(&ms).then_some(ms);
+    }
+    let (h, m, sec, ns) = parse_hms_frac_nanos(s)?;
+    Some(((h * 3600 + m * 60 + sec) * 1_000) as i32 + (ns / 1_000_000) as i32)
+}
+
+/// Parses `HH:MM:SS[.fffffffff]` (or integer microseconds) into `Time64(Microsecond)`.
+pub(crate) fn parse_time64_us(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(us) = s.parse::<i64>() {
+        return (0..86_400_000_000).contains(&us).then_some(us);
+    }
+    let (h, m, sec, ns) = parse_hms_frac_nanos(s)?;
+    Some(i64::from(h * 3600 + m * 60 + sec) * 1_000_000 + ns / 1_000)
+}
+
+/// Parses `HH:MM:SS[.fffffffff]` (or integer nanoseconds) into `Time64(Nanosecond)`.
+pub(crate) fn parse_time_ns(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if let Ok(ns) = s.parse::<i64>() {
+        return (0..86_400_000_000_000).contains(&ns).then_some(ns);
+    }
+    let (h, m, sec, ns) = parse_hms_frac_nanos(s)?;
+    Some(i64::from(h * 3600 + m * 60 + sec) * 1_000_000_000 + ns)
 }
 
 fn parse_frac_nanos(frac: Option<&str>) -> Option<i64> {
@@ -181,6 +216,23 @@ pub(crate) fn format_date32(days: i32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+pub(crate) fn format_time_s(s: i32) -> String {
+    let sign = if s < 0 { "-" } else { "" };
+    let abs = s.unsigned_abs();
+    format!("{sign}{:02}:{:02}:{:02}", abs / 3600, (abs % 3600) / 60, abs % 60)
+}
+
+pub(crate) fn format_time_ms(ms: i32) -> String {
+    let sign = if ms < 0 { "-" } else { "" };
+    let abs = ms.unsigned_abs();
+    let (secs, rem) = (abs / 1_000, abs % 1_000);
+    if rem == 0 {
+        format!("{sign}{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{sign}{:02}:{:02}:{:02}.{rem:03}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+}
+
 pub(crate) fn format_time64_us(us: i64) -> String {
     let secs = us.div_euclid(1_000_000);
     let rem_us = us.rem_euclid(1_000_000);
@@ -189,6 +241,25 @@ pub(crate) fn format_time64_us(us: i64) -> String {
         format!("{hh:02}:{mm:02}:{ss:02}")
     } else {
         format!("{hh:02}:{mm:02}:{ss:02}.{rem_us:06}")
+    }
+}
+
+pub(crate) fn format_time_ns(ns: i64) -> String {
+    let sign = if ns < 0 { "-" } else { "" };
+    let abs = ns.unsigned_abs();
+    let (secs, rem) = (abs / 1_000_000_000, abs % 1_000_000_000);
+    if rem == 0 {
+        format!("{sign}{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    } else {
+        format!("{sign}{:02}:{:02}:{:02}.{rem:09}", secs / 3600, (secs % 3600) / 60, secs % 60)
+    }
+}
+
+/// Formats a timestamp, truncating `Nanosecond` precision down to microseconds (Euclidean floor).
+pub(crate) fn format_timestamp_trunc_us(val: i64, unit: TimeUnit, has_tz: bool) -> String {
+    match unit {
+        TimeUnit::Nanosecond => format_timestamp(val.div_euclid(1_000), TimeUnit::Microsecond, has_tz),
+        _ => format_timestamp(val, unit, has_tz),
     }
 }
 

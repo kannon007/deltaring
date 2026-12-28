@@ -4,6 +4,9 @@
 //! DLQ-nulled (`1-bit dlq_mask`), and serializes Arrow cells directly into `Vec<u8>` / `String`
 //! with zero `serde_json::Value` heap allocations.
 
+pub(crate) mod ext;
+pub(crate) use super::scalar_parse::format_timestamp_trunc_us;
+
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -51,6 +54,7 @@ pub(crate) enum ColumnBuilder {
     Timestamp { unit: TimeUnit, tz: Option<Arc<str>>, values: Vec<Option<i64>> },
     Utf8View(StringViewBuilder),
     BinaryView(BinaryViewBuilder),
+    Ext(ext::ExtColumnBuilder),
 }
 
 impl ColumnBuilder {
@@ -67,18 +71,14 @@ impl ColumnBuilder {
             DataType::UInt64 => Self::U64(UInt64Builder::with_capacity(cap)),
             DataType::Float32 => Self::F32(Float32Builder::with_capacity(cap)),
             DataType::Float64 => Self::F64(Float64Builder::with_capacity(cap)),
-            DataType::Decimal128(p, s) => Self::Decimal {
-                builder: Decimal128Builder::with_capacity(cap).with_precision_and_scale(*p, *s)?,
-                precision: *p,
-                scale: *s,
-            },
+            DataType::Decimal128(p, s) => Self::Decimal { builder: Decimal128Builder::with_capacity(cap).with_precision_and_scale(*p, *s)?, precision: *p, scale: *s },
             DataType::Date32 => Self::Date32(Date32Builder::with_capacity(cap)),
             DataType::Date64 => Self::Date64(Date64Builder::with_capacity(cap)),
             DataType::Time64(TimeUnit::Microsecond) => Self::Time64Us(Time64MicrosecondBuilder::with_capacity(cap)),
             DataType::Timestamp(u, tz) => Self::Timestamp { unit: *u, tz: tz.clone(), values: Vec::with_capacity(cap) },
             DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8 => Self::Utf8View(StringViewBuilder::with_capacity(cap)),
             DataType::BinaryView | DataType::Binary | DataType::LargeBinary => Self::BinaryView(BinaryViewBuilder::with_capacity(cap)),
-            other => return Err(ConnectorError::InvalidInput(format!("unsupported format column DataType: {other:?}"))),
+            other => Self::Ext(ext::ExtColumnBuilder::try_new(other, cap)?.ok_or_else(|| ConnectorError::InvalidInput(format!("unsupported format column DataType: {other:?}")))?),
         })
     }
 
@@ -102,6 +102,7 @@ impl ColumnBuilder {
             Self::Timestamp { values, .. } => values.len(),
             Self::Utf8View(b) => b.len(),
             Self::BinaryView(b) => b.len(),
+            Self::Ext(b) => b.len(),
         }
     }
 
@@ -125,6 +126,7 @@ impl ColumnBuilder {
             Self::Timestamp { values, .. } => values.push(None),
             Self::Utf8View(b) => b.append_null(),
             Self::BinaryView(b) => b.append_null(),
+            Self::Ext(b) => b.append_null(),
         }
     }
 
@@ -170,6 +172,7 @@ impl ColumnBuilder {
             Self::BinaryView(b) => match parse_binary_text(t) {
                 Some(bytes) => { b.append_value(&bytes); true } None => { b.append_null(); false }
             },
+            Self::Ext(b) => b.append_str(t),
         }
     }
 
@@ -187,6 +190,7 @@ impl ColumnBuilder {
             Self::Utf8View(b) => match std::str::from_utf8(bytes) {
                 Ok(s) => { b.append_value(s); true } Err(_) => { b.append_null(); false }
             },
+            Self::Ext(b) => b.append_bytes(bytes),
             _ => { self.append_null(); false }
         }
     }
@@ -216,6 +220,7 @@ impl ColumnBuilder {
             },
             Self::Utf8View(mut b) => Arc::new(b.finish()),
             Self::BinaryView(mut b) => Arc::new(b.finish()),
+            Self::Ext(b) => b.finish(),
         }
     }
 }
@@ -239,27 +244,16 @@ impl RowBatchBuilder {
 
     pub(crate) fn push_null_row(&mut self, dlq_code: Option<DlqErrorCode>) {
         let idx = self.rows;
-        for c in &mut self.cols {
-            c.append_null();
-        }
+        for c in &mut self.cols { c.append_null(); }
         self.rows += 1;
-        if let Some(code) = dlq_code {
-            self.dlq_indices.push((idx, code));
-        }
+        if let Some(code) = dlq_code { self.dlq_indices.push((idx, code)); }
     }
 
     pub(crate) fn pad_current_row(&mut self, dirty: bool) {
-        let idx = self.rows;
-        let expected = idx + 1;
-        for c in &mut self.cols {
-            while c.len() < expected {
-                c.append_null();
-            }
-        }
+        let (idx, expected) = (self.rows, self.rows + 1);
+        for c in &mut self.cols { while c.len() < expected { c.append_null(); } }
         self.rows = expected;
-        if dirty {
-            self.dlq_indices.push((idx, DlqErrorCode::ParseError));
-        }
+        if dirty { self.dlq_indices.push((idx, DlqErrorCode::ParseError)); }
     }
 
     pub(crate) fn finish(
@@ -339,6 +333,7 @@ pub(crate) fn write_arrow_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usi
         DataType::BinaryView => write_json_escaped_str(out, &format_binary_hex(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
         DataType::Binary => write_json_escaped_str(out, &format_binary_hex(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
         DataType::LargeBinary => write_json_escaped_str(out, &format_binary_hex(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
+        other if ext::write_ext_cell_json(out, arr, row) => { let _ = other; }
         other => return Err(ConnectorError::InvalidInput(format!("unsupported Arrow JSON encode type: {other:?}"))),
     }
     Ok(())
@@ -372,6 +367,7 @@ pub(crate) fn write_arrow_cell_text(out: &mut String, arr: &dyn Array, row: usiz
         DataType::BinaryView => out.push_str(&format_binary_hex(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
         DataType::Binary => out.push_str(&format_binary_hex(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
         DataType::LargeBinary => out.push_str(&format_binary_hex(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
+        _ if ext::write_ext_cell_text(out, arr, row) => {}
         other => return Err(ConnectorError::InvalidInput(format!("unsupported Arrow text encode type: {other:?}"))),
     }
     Ok(true)

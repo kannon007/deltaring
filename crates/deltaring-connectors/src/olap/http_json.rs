@@ -16,7 +16,20 @@ use deltaring_core::civil_from_days;
 
 use crate::error::LakehouseError;
 use crate::olap::olap_ddl::OlapDialect;
+#[cfg(feature = "mysql")]
 use crate::olap::olap_reflect::OlapKeyModel;
+
+fn format_jsonpath_field(name: &str) -> String {
+    let b = name.as_bytes();
+    let simple = !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_');
+    if simple {
+        format!("$.{name}")
+    } else {
+        format!("$['{}']", name.replace('\\', "\\\\").replace('\'', "\\'"))
+    }
+}
 
 /// Builds Stream Load `columns` and optional `jsonpaths` headers for StarRocks / Apache Doris.
 pub(crate) fn build_stream_load_column_headers(schema: &Schema, dialect: OlapDialect) -> (String, Option<String>) {
@@ -31,7 +44,7 @@ pub(crate) fn build_stream_load_column_headers(schema: &Schema, dialect: OlapDia
     let (mut paths, mut cols) = (Vec::with_capacity(schema.fields().len()), Vec::with_capacity(schema.fields().len() * 2));
     for (i, f) in schema.fields().iter().enumerate() {
         let name = f.name().as_str();
-        paths.push(format!("$.{name}"));
+        paths.push(format_jsonpath_field(name));
         if name == ORDERED_OP_COLUMN {
             cols.push(name.to_string());
         } else {

@@ -269,6 +269,38 @@ fn append_sf_cell(builder: &mut ColumnBuilder, raw: &str) -> bool {
                 Err(_) => { b.append_null(); false }
             }
         }
+        ColumnBuilder::Ext(ext_b) => {
+            use crate::formats::columnar::ext::ExtColumnBuilder;
+            match ext_b {
+                ExtColumnBuilder::Time32Sec(b) if !raw.contains(':') => {
+                    match parse_sec_frac_nanos(raw.trim()).filter(|(neg, s, _)| !*neg && (0..86_400).contains(s)) {
+                        Some((_, secs, _)) => { b.append_value(secs as i32); true }
+                        None => builder.append_str(raw),
+                    }
+                }
+                ExtColumnBuilder::Time32Ms(b) if !raw.contains(':') => {
+                    match parse_sec_frac_nanos(raw.trim()).filter(|(neg, s, _)| !*neg && (0..86_400).contains(s)) {
+                        Some((_, secs, nanos)) => { b.append_value((secs * 1_000 + nanos / 1_000_000) as i32); true }
+                        None => builder.append_str(raw),
+                    }
+                }
+                ExtColumnBuilder::Time64Ns(b) if !raw.contains(':') => {
+                    match parse_sec_frac_nanos(raw.trim()).filter(|(neg, s, _)| !*neg && (0..86_400).contains(s)) {
+                        Some((_, secs, nanos)) => { b.append_value((secs * 1_000_000_000 + nanos) as i64); true }
+                        None => builder.append_str(raw),
+                    }
+                }
+                ExtColumnBuilder::FixedSizeBin { builder: b, byte_width } => {
+                    let t = raw.trim();
+                    let s = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).or_else(|| t.strip_prefix("\\x")).unwrap_or(t);
+                    match hex::decode(s) {
+                        Ok(bytes) if bytes.len() == *byte_width => b.append_value(&bytes).is_ok(),
+                        _ => { b.append_null(); false }
+                    }
+                }
+                _ => builder.append_str(raw),
+            }
+        }
         _ => builder.append_str(raw),
     }
 }

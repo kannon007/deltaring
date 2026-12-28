@@ -164,6 +164,17 @@ impl ClickHouseHttpClient {
         headers
     }
 
+    pub(crate) fn format_http_error(&self, status: u16, body: &[u8]) -> LakehouseError {
+        let basic = (!self.password.is_empty()).then(|| {
+            crate::auth_crypto::base64_encode(format!("{}:{}", self.user, self.password).as_bytes())
+        });
+        let mut secrets = Vec::with_capacity(2);
+        if !self.password.is_empty() { secrets.push(self.password.as_str()); }
+        if let Some(ref b) = basic { secrets.push(b.as_str()); }
+        let snippet = crate::auth_jwt::sanitize_http_error_snippet(body, &secrets);
+        LakehouseError::Transport(format!("ClickHouse HTTP {status}: {snippet}"))
+    }
+
     /// Sends an HTTP POST with multi-node failover. Strictly for idempotent read, DDL, and
     /// metadata queries — NEVER for `INSERT` mutations!
     pub(crate) fn post_with_failover(
@@ -180,29 +191,13 @@ impl ClickHouseHttpClient {
             let idx = (self.active_idx + step) % count;
             let url = format!("{}{suffix}", self.endpoints[idx]);
             match self.http.send(HttpMethod::Post, &url, &HttpAuth::None, &headers, body) {
-                Ok(resp) if resp.status == 200 => {
-                    self.active_idx = idx;
-                    return Ok(resp.body);
-                }
+                Ok(resp) if resp.status == 200 => { self.active_idx = idx; return Ok(resp.body); }
                 Ok(resp) if resp.status >= 500 && step + 1 < count => {
-                    last_err = Some(LakehouseError::Transport(format!(
-                        "ClickHouse HTTP {}: {}",
-                        resp.status,
-                        resp.body_lossy()
-                    )));
+                    last_err = Some(self.format_http_error(resp.status, &resp.body));
                     continue;
                 }
-                Ok(resp) => {
-                    return Err(LakehouseError::Transport(format!(
-                        "ClickHouse HTTP {}: {}",
-                        resp.status,
-                        resp.body_lossy()
-                    )));
-                }
-                Err(e) if step + 1 < count => {
-                    last_err = Some(e);
-                    continue;
-                }
+                Ok(resp) => return Err(self.format_http_error(resp.status, &resp.body)),
+                Err(e) if step + 1 < count => { last_err = Some(e); continue; }
                 Err(e) => return Err(e),
             }
         }
@@ -222,14 +217,8 @@ impl ClickHouseHttpClient {
         let headers = self.auth_headers(content_type);
         let url = format!("{}{suffix}", self.endpoints[self.active_idx]);
         let resp = self.http.send(HttpMethod::Post, &url, &HttpAuth::None, &headers, body)?;
-        if resp.status == 200 {
-            return Ok(resp.body);
-        }
-        Err(LakehouseError::Transport(format!(
-            "ClickHouse HTTP {}: {}",
-            resp.status,
-            resp.body_lossy()
-        )))
+        if resp.status == 200 { return Ok(resp.body); }
+        Err(self.format_http_error(resp.status, &resp.body))
     }
 
     pub fn execute_bytes(&mut self, sql: &str) -> Result<Vec<u8>, LakehouseError> {

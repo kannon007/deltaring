@@ -332,6 +332,10 @@ pub(crate) fn write_bq_arrow_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: 
         DataType::Time64(TimeUnit::Nanosecond) => {
             write_bq_time_us_json(out, arr.as_any().downcast_ref::<Time64NanosecondArray>().unwrap().value(row).div_euclid(1_000));
         }
+        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
+            let ns = arr.as_any().downcast_ref::<TimestampNanosecondArray>().unwrap().value(row);
+            write_json_escaped_str(out, &crate::formats::columnar::format_timestamp_trunc_us(ns, TimeUnit::Nanosecond, tz.is_some()));
+        }
         _ => write_arrow_cell_json(out, arr, row)?,
     }
     Ok(())

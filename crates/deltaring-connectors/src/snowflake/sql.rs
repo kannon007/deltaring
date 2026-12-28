@@ -156,7 +156,13 @@ pub fn snowflake_type_to_arrow_field(
     let (eff_p, eff_s) = (precision.or(inline_p).unwrap_or(38).clamp(1, 38), scale.or(inline_s).unwrap_or(0));
     match base.as_str() {
         "NUMBER" | "NUMERIC" | "DECIMAL" | "FIXED" | "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BYTEINT" => {
-            let dt = if eff_s > 0 { DataType::Decimal128(eff_p, eff_s.min(eff_p as i8)) } else { DataType::Int64 };
+            let dt = if eff_s > 0 {
+                DataType::Decimal128(eff_p, eff_s.min(eff_p as i8))
+            } else if eff_p == 20 {
+                DataType::UInt64
+            } else {
+                DataType::Int64
+            };
             Field::new(name, dt, nullable)
         }
         "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" | "DOUBLE PRECISION" | "REAL" => Field::new(name, DataType::Float64, nullable),
@@ -251,7 +257,7 @@ pub fn format_arrow_sql_literal(arr: &dyn Array, row: usize, field: &Field, wrap
         DataType::Date32 | DataType::Date64 => format!("DATE '{}'", escape_sql_string(&txt)),
         DataType::Time32(_) | DataType::Time64(_) => format!("TIME '{}'", escape_sql_string(&txt)),
         DataType::Timestamp(_, tz) => format!("{}('{}')", if tz.is_some() { "TO_TIMESTAMP_TZ" } else { "TO_TIMESTAMP_NTZ" }, escape_sql_string(&txt)),
-        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => format!("TO_BINARY('{}', 'HEX')", txt.strip_prefix("0x").unwrap_or(&txt)),
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView | DataType::FixedSizeBinary(_) => format!("TO_BINARY('{}', 'HEX')", txt.strip_prefix("0x").unwrap_or(&txt)),
         _ if wrap_variant && is_variant_field(field) => format!("PARSE_JSON('{}')", escape_sql_string(&txt)),
         _ => format!("'{}'", escape_sql_string(&txt)),
     })

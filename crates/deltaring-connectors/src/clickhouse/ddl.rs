@@ -70,6 +70,9 @@ pub fn arrow_type_to_clickhouse_sql(dt: &DataType, nullable: bool) -> Result<Str
         DataType::Decimal128(p, s) if (1..=38).contains(p) && *s >= 0 && (*s as u8) <= *p => {
             format!("Decimal({p}, {s})")
         }
+        DataType::Decimal256(p, s) if (1..=76).contains(p) && *s >= 0 && (*s as u8) <= *p => {
+            format!("Decimal({p}, {s})")
+        }
         DataType::Date32 => "Date32".to_string(),
         DataType::Date64 => "DateTime64(3)".to_string(),
         DataType::Timestamp(unit, tz_opt) => {
@@ -119,6 +122,15 @@ pub fn clickhouse_type_to_arrow_with_comment(raw: &str, comment: &str) -> Result
     Ok((refined, nullable))
 }
 
+fn parse_ch_decimal_type(p: u8, sc: i8) -> Result<DataType, LakehouseError> {
+    if !(1..=76).contains(&p) || sc < 0 || (sc as u8) > p {
+        return Err(LakehouseError::InvalidInput(format!(
+            "invalid ClickHouse Decimal({p}, {sc}): requires 1 <= precision <= 76 and 0 <= scale <= precision"
+        )));
+    }
+    Ok(if p <= 38 { DataType::Decimal128(p, sc) } else { DataType::Decimal256(p, sc) })
+}
+
 pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), LakehouseError> {
     let (mut s, mut nullable) = (raw.trim(), false);
     loop {
@@ -127,20 +139,16 @@ pub fn clickhouse_type_to_arrow(raw: &str) -> Result<(DataType, bool), Lakehouse
         break;
     }
     if let Some(inner) = s.strip_prefix("Decimal(").and_then(|r| r.strip_suffix(')')) {
-        if let Some((ps, ss)) = inner.split_once(',') {
-            if let (Ok(p), Ok(sc)) = (ps.trim().parse::<u8>(), ss.trim().parse::<i8>()) {
-                return Ok((DataType::Decimal128(p.clamp(1, 38), sc), nullable));
-            }
+        let (ps, ss) = inner.split_once(',').ok_or_else(|| LakehouseError::InvalidInput(format!("invalid ClickHouse Decimal type '{s}'")))?;
+        let p = ps.trim().parse::<u8>().map_err(|_| LakehouseError::InvalidInput(format!("invalid ClickHouse Decimal precision '{s}'")))?;
+        let sc = ss.trim().parse::<i8>().map_err(|_| LakehouseError::InvalidInput(format!("invalid ClickHouse Decimal scale '{s}'")))?;
+        return Ok((parse_ch_decimal_type(p, sc)?, nullable));
+    }
+    for (prefix, prec) in [("Decimal32(", 9u8), ("Decimal64(", 18), ("Decimal128(", 38), ("Decimal256(", 76)] {
+        if let Some(inner) = s.strip_prefix(prefix).and_then(|r| r.strip_suffix(')')) {
+            let sc = inner.trim().parse::<i8>().map_err(|_| LakehouseError::InvalidInput(format!("invalid ClickHouse Decimal scale '{s}'")))?;
+            return Ok((parse_ch_decimal_type(prec, sc)?, nullable));
         }
-    }
-    if let Some(inner) = s.strip_prefix("Decimal32(").and_then(|r| r.strip_suffix(')')) {
-        return Ok((DataType::Decimal128(9, inner.trim().parse().unwrap_or(0)), nullable));
-    }
-    if let Some(inner) = s.strip_prefix("Decimal64(").and_then(|r| r.strip_suffix(')')) {
-        return Ok((DataType::Decimal128(18, inner.trim().parse().unwrap_or(0)), nullable));
-    }
-    if let Some(inner) = s.strip_prefix("Decimal128(").and_then(|r| r.strip_suffix(')')) {
-        return Ok((DataType::Decimal128(38, inner.trim().parse().unwrap_or(0)), nullable));
     }
     if let Some(inner) = s.strip_prefix("DateTime64(").and_then(|r| r.strip_suffix(')')) {
         let mut parts = inner.splitn(2, ',');

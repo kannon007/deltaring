@@ -39,13 +39,7 @@ enum BqMethod { Get, Post, Put, Patch, Delete }
 #[derive(Clone, Debug)]
 pub struct BqDatasetMeta { pub dataset_id: String, pub location: Option<String> }
 #[derive(Clone, Debug)]
-pub struct BqTableMeta {
-    pub table_id: String,
-    pub fields: Vec<BqFieldSpec>,
-    pub num_rows: u64,
-    pub pk_columns: Vec<String>,
-    pub has_streaming_buffer: bool,
-}
+pub struct BqTableMeta { pub table_id: String, pub fields: Vec<BqFieldSpec>, pub num_rows: u64, pub pk_columns: Vec<String>, pub has_streaming_buffer: bool }
 #[derive(Clone, Debug)]
 pub struct BqJobOutcome { pub job_id: String, pub was_duplicate: bool, pub job: Value }
 #[derive(Clone, Debug)]
@@ -71,12 +65,7 @@ pub struct BigQueryClient {
 
 impl fmt::Debug for BigQueryClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BigQueryClient")
-            .field("base_url", &self.base_url)
-            .field("project_id", &self.project_id)
-            .field("location", &self.location)
-            .field("auth", &self.auth)
-            .finish()
+        f.debug_struct("BigQueryClient").field("base_url", &self.base_url).field("project_id", &self.project_id).field("location", &self.location).field("auth", &self.auth).finish()
     }
 }
 
@@ -191,11 +180,9 @@ impl BigQueryClient {
         self.check_ok("get_table", &resp, &tok)?;
         let val = parse_bq_json(&resp.body, "get_table")?;
         Ok(Some(BqTableMeta {
-            table_id: table.to_string(),
-            fields: parse_bq_fields(&val)?,
+            table_id: table.to_string(), fields: parse_bq_fields(&val)?,
             num_rows: parse_bq_u64(val.get("numRows")).unwrap_or(0),
-            pk_columns: parse_bq_pk_columns(&val),
-            has_streaming_buffer: parse_has_streaming_buffer(&val),
+            pk_columns: parse_bq_pk_columns(&val), has_streaming_buffer: parse_has_streaming_buffer(&val),
         }))
     }
     pub fn create_table(
@@ -220,6 +207,12 @@ impl BigQueryClient {
         if resp.status == 404 { Ok(()) } else { self.check_ok("delete_table", &resp, &tok) }
     }
 
+    pub fn cancel_job(&self, job_id: &str) -> Result<(), ConnectorError> {
+        let url = self.proj_url("/bigquery/v2", &format!("/jobs/{}/cancel?location={}", uri_encode_component(job_id), uri_encode_component(&self.location)));
+        let (resp, tok) = self.send_bq(BqMethod::Post, &url, &[], b"")?;
+        if resp.status == 404 { Ok(()) } else { self.check_ok("cancel_job", &resp, &tok) }
+    }
+
     pub fn poll_job_done(&self, job_id: &str) -> Result<Value, ConnectorError> {
         let url = self.proj_url("/bigquery/v2", &format!("/jobs/{}?location={}", uri_encode_component(job_id), uri_encode_component(&self.location)));
         let (deadline, mut delay_ms) = (Instant::now() + self.io_timeout.max(Duration::from_secs(5)), 20u64);
@@ -231,7 +224,7 @@ impl BigQueryClient {
                 check_bq_job_error(&job, job_id, &tok)?;
                 return Ok(job);
             }
-            if Instant::now() >= deadline { return Err(ConnectorError::Transport(format!("BigQuery job '{job_id}' timed out"))); }
+            if Instant::now() >= deadline { drop(self.cancel_job(job_id)); return Err(ConnectorError::Transport(format!("BigQuery job '{job_id}' timed out"))); }
             std::thread::sleep(Duration::from_millis(delay_ms));
             delay_ms = (delay_ms * 2).min(500);
         }
@@ -317,9 +310,10 @@ impl BigQueryClient {
                 "name": p.name, "parameterType": { "type": canonicalize_bq_type(&p.bq_type) }, "parameterValue": { "value": p.value }
             })).collect());
         }
+        let timeout_ms = self.io_timeout.as_millis().clamp(1, u128::from(u64::MAX)).to_string();
         let body = serde_json::to_vec(&json!({
             "jobReference": { "projectId": self.project_id, "jobId": job_id, "location": self.location },
-            "configuration": { "query": q },
+            "configuration": { "jobTimeoutMs": timeout_ms, "query": q },
         })).map_err(|e| ConnectorError::Protocol(e.to_string()))?;
         let (resp, tok) = self.send_bq(BqMethod::Post, &self.proj_url("/bigquery/v2", "/jobs"), &[("Content-Type", "application/json")], &body)?;
         self.finalize_job(job_id, "run_query_job", &resp, &tok)
@@ -372,14 +366,15 @@ impl BigQueryClient {
     pub fn get_query_results(&self, job_id: &str, max_results: usize, page_token: Option<&str>) -> Result<BqQueryResultsPage, ConnectorError> {
         let mut url = self.proj_url("/bigquery/v2", &format!("/queries/{}?location={}&maxResults={max_results}", uri_encode_component(job_id), uri_encode_component(&self.location)));
         if let Some(pt) = page_token.filter(|s| !s.is_empty()) { url.push_str("&pageToken="); url.push_str(&uri_encode_component(pt)); }
-        let deadline = Instant::now() + self.io_timeout.max(Duration::from_secs(5));
+        let (deadline, mut delay_ms) = (Instant::now() + self.io_timeout.max(Duration::from_secs(5)), 20u64);
         loop {
             let (resp, tok) = self.send_bq(BqMethod::Get, &url, &[], b"")?;
             self.check_ok("get_query_results", &resp, &tok)?;
             let val = parse_bq_json(&resp.body, "get_query_results")?;
             if val.get("jobComplete").and_then(Value::as_bool) == Some(false) {
-                if Instant::now() >= deadline { return Err(ConnectorError::Transport(format!("BigQuery getQueryResults '{job_id}' timed out"))); }
-                std::thread::sleep(Duration::from_millis(25));
+                if Instant::now() >= deadline { drop(self.cancel_job(job_id)); return Err(ConnectorError::Transport(format!("BigQuery getQueryResults '{job_id}' timed out"))); }
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                delay_ms = (delay_ms * 2).min(500);
                 continue;
             }
             return Ok(BqQueryResultsPage {

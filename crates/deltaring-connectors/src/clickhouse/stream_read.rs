@@ -90,11 +90,11 @@ impl Iterator for ClickHouseArrowStreamIter {
     }
 }
 
-fn read_bounded_error_body(resp: ureq::http::Response<ureq::Body>) -> String {
+fn read_bounded_error_body(resp: ureq::http::Response<ureq::Body>) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut reader = resp.into_body().into_reader().take(MAX_ERROR_BODY_BYTES);
     let _ = reader.read_to_end(&mut buf);
-    String::from_utf8_lossy(&buf).into_owned()
+    buf
 }
 
 impl ClickHouseHttpClient {
@@ -264,18 +264,14 @@ impl ClickHouseHttpClient {
                 }
                 Ok(resp) if resp.status().as_u16() >= 500 && step + 1 < count => {
                     let st = resp.status().as_u16();
-                    let msg = read_bounded_error_body(resp);
-                    last_err = Some(LakehouseError::Transport(format!(
-                        "ClickHouse HTTP {st}: {msg}"
-                    )));
+                    let body = read_bounded_error_body(resp);
+                    last_err = Some(self.format_http_error(st, &body));
                     continue;
                 }
                 Ok(resp) => {
                     let st = resp.status().as_u16();
-                    let msg = read_bounded_error_body(resp);
-                    return Err(LakehouseError::Transport(format!(
-                        "ClickHouse HTTP {st}: {msg}"
-                    )));
+                    let body = read_bounded_error_body(resp);
+                    return Err(self.format_http_error(st, &body));
                 }
                 Err(e) if step + 1 < count => {
                     last_err = Some(e);

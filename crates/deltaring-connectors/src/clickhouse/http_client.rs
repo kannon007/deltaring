@@ -280,6 +280,9 @@ impl ClickHouseHttpClient {
         let mut wire_batches = Vec::with_capacity(batches.len());
         let mut total_rows = 0u64;
         for b in batches {
+            for f in b.schema().fields() {
+                let _ = quote_ch_ident(f.name())?;
+            }
             if b.num_rows() > 0 {
                 total_rows += b.num_rows() as u64;
                 wire_batches.push(cast_batch_for_clickhouse_arrow(b)?);

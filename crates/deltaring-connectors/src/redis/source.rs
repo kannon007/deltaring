@@ -409,8 +409,7 @@ mod tests {
             let Ok((mut s, _)) = listener.accept() else { return };
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
             let mut buf = [0u8; 1024];
-            loop {
-                let Ok(n) = s.read(&mut buf) else { break };
+            while let Ok(n) = s.read(&mut buf) {
                 if n == 0 { break; }
                 let req = &buf[..n];
                 let resp: &[u8] = if req.windows(4).any(|w| w.eq_ignore_ascii_case(b"SCAN")) {

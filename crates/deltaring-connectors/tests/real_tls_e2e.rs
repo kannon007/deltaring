@@ -535,6 +535,27 @@ fn real_mysql_client_ssl_tls_upgrade_and_reject_untrusted() {
                 assert_eq!(q1[0], 0x03);
                 write_mysql_pkt(&mut tls, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
 
+                // Answer SELECT @@sql_mode probe
+                let Some((_, q_mode)) = read_mysql_pkt(&mut tls) else { return };
+                assert_eq!(q_mode[0], 0x03);
+                assert_eq!(&q_mode[1..], b"SELECT @@sql_mode");
+                write_mysql_pkt(&mut tls, 1, &[1u8]);
+                let mut mcol = Vec::new();
+                for part in ["def", "", "", "", "@@sql_mode", "@@sql_mode"] {
+                    mcol.push(part.len() as u8);
+                    mcol.extend_from_slice(part.as_bytes());
+                }
+                mcol.push(12);
+                mcol.extend_from_slice(&45u16.to_le_bytes());
+                mcol.extend_from_slice(&64u32.to_le_bytes());
+                mcol.push(0xFD); // VAR_STRING
+                mcol.extend_from_slice(&0u16.to_le_bytes());
+                mcol.extend_from_slice(&[0, 0, 0]);
+                write_mysql_pkt(&mut tls, 2, &mcol);
+                write_mysql_pkt(&mut tls, 3, &[0xFE, 0, 0, 2, 0]);
+                write_mysql_pkt(&mut tls, 4, &[0]); // empty sql_mode
+                write_mysql_pkt(&mut tls, 5, &[0xFE, 0, 0, 2, 0]);
+
                 // Answer SELECT 42
                 let Some((_, q2)) = read_mysql_pkt(&mut tls) else { return };
                 assert_eq!(q2[0], 0x03);

@@ -515,7 +515,7 @@ fn p1_3_redis_stream_null_op_preserves_delete_marker_and_rejects_zero_field_xadd
     let mut sink = RedisSink::from_config(&cfg, &TableId::new("redis", "orders"), &["id".into()], 1).unwrap();
     sink.begin_epoch("ep1", 1, WriteMode::Append).unwrap();
 
-    // Case A & C: delete row (id=42, _op=NULL) -> must emit _op -1; delete row (id=99, _op="-D") -> keep _op -D
+    // Case A & C: delete rows always emit authoritative _op -1 (stripping user _op per R6-SN-12)
     let rb_ac = RecordBatch::try_new(
         Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false), Field::new("_op", DataType::Utf8View, true)])),
         vec![Arc::new(Int64Array::from(vec![42, 99])), Arc::new(StringViewArray::from(vec![None, Some("-D")]))],
@@ -538,7 +538,7 @@ fn p1_3_redis_stream_null_op_preserves_delete_marker_and_rejects_zero_field_xadd
     let cmds = xadd_cmds.lock().unwrap().clone();
     assert_eq!(cmds.len(), 4);
     assert_eq!(cmds[0], vec!["XADD", "orders:stream", "*", "_op", "-1", "id", "42"]);
-    assert_eq!(cmds[1], vec!["XADD", "orders:stream", "*", "id", "99", "_op", "-D"]);
+    assert_eq!(cmds[1], vec!["XADD", "orders:stream", "*", "_op", "-1", "id", "99"]);
     assert_eq!(cmds[2], vec!["XADD", "orders:stream", "*", "_op", "-1"]);
     assert_eq!(cmds[3], vec!["XADD", "orders:stream", "*", "_row", "1"]);
 

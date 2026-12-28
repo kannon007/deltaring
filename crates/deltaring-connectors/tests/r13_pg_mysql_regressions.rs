@@ -295,6 +295,19 @@ mod mysql_r13 {
                     write_my_pkt(&mut s, 3, &[0xFE, 0, 0, 2, 0]);
                     write_my_pkt(&mut s, 4, &[1, b'1']);
                     write_my_pkt(&mut s, 5, &[0xFE, 0, 0, 2, 0]);
+                } else if sql == "SELECT @@sql_mode" {
+                    write_my_pkt(&mut s, 1, &[1u8]);
+                    let mut cd = Vec::new();
+                    for part in [b"def".as_slice(), b"", b"", b"", b"@@sql_mode", b"@@sql_mode"] {
+                        cd.push(part.len() as u8);
+                        cd.extend_from_slice(part);
+                    }
+                    cd.push(0x0c);
+                    cd.extend_from_slice(&[45, 0, 64, 0, 0, 0, 0xFD, 0, 0, 0, 0, 0]);
+                    write_my_pkt(&mut s, 2, &cd);
+                    write_my_pkt(&mut s, 3, &[0xFE, 0, 0, 2, 0]);
+                    write_my_pkt(&mut s, 4, &[0]);
+                    write_my_pkt(&mut s, 5, &[0xFE, 0, 0, 2, 0]);
                 } else {
                     write_my_pkt(&mut s, 1, &[0, 0, 0, 2, 0, 0, 0]);
                 }

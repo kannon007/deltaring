@@ -225,8 +225,8 @@ fn r5_sn_1_protobuf_repeated_roundtrip_and_map_entry_collision() {
     assert_eq!(s_col(3).value(0), "[true,false,true]");
     assert_eq!(s_col(4).value(0), r#"["0xdead","0xbeef"]"#);
     assert_eq!(s_col(5).value(0), r#"["0x082a"]"#);
-    assert_eq!(s_col(6).value(0), "[1.5,null]");
-    assert_eq!(s_col(7).value(0), "[2.25,null]");
+    assert_eq!(s_col(6).value(0), r#"[1.5,"NaN"]"#);
+    assert_eq!(s_col(7).value(0), r#"[2.25,"NaN"]"#);
     assert_eq!(s_col(8).value(0), r#"["0x0805"]"#);
 
     // Non-finite float/double wire bytes roundtrip losslessly via ProtoJSON string tokens.

@@ -81,9 +81,14 @@ fn mysql_handshake(s: &mut TcpStream, version: &str) {
     write_mysql_pkt(s, 0, &hs);
     let (cseq, _) = read_mysql_pkt(s).unwrap();
     write_mysql_pkt(s, cseq.wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
-    // Startup SET NAMES / session setup
+    // Startup SET NAMES / session setup + SELECT @@sql_mode probe
     let _ = read_mysql_pkt(s).unwrap();
     write_mysql_pkt(s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+    if let Some((_, pkt)) = read_mysql_pkt(s) {
+        if pkt.first() == Some(&0x03) && &pkt[1..] == b"SELECT @@sql_mode" {
+            write_mysql_rows(s, &["@@sql_mode"], &[&[Some(b"STRICT_TRANS_TABLES")]]);
+        }
+    }
 }
 
 fn write_lenenc(out: &mut Vec<u8>, bytes: &[u8]) {

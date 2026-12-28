@@ -1092,6 +1092,8 @@ fn c_p1_5_doctor_inspects_table_before_capabilities_and_reports_sql_probe_and_pg
             let sql = String::from_utf8_lossy(&pkt[1..]).to_ascii_uppercase();
             if sql.starts_with("SET ") {
                 send_mysql_pkt(&mut s, 1, &[0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00]);
+            } else if sql == "SELECT @@SQL_MODE" {
+                send_mysql_rows(&mut s, 1, &["@@sql_mode"], &[vec![""]]);
             } else {
                 send_mysql_err(&mut s, 1, 1227, "Access denied for SQL probe");
             }

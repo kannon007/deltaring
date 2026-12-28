@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use crate::formats::StreamFormatCodec;
 
 use super::cluster::KafkaClusterClient;
+use super::fetch_multi::decode_tombstone_run;
+use super::ingestor::KafkaRecord;
 use super::source::KafkaSourceRuntimeConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -219,24 +221,223 @@ impl SplitReader for KafkaBatchSource {
         if records.is_empty() {
             return Ok(Box::new(std::iter::empty()));
         }
-        let slices: Vec<(&[u8], i64)> = records
-            .iter()
-            .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
-            .collect();
-        let ep = self.epoch_counter;
-        self.epoch_counter = self.epoch_counter.saturating_add(1);
-        let cb = self.codec.decode_batch(&slices, &table.schema, self.cfg.pipeline_id, 1, ep)?;
-        Ok(Box::new(std::iter::once(Ok(cb.batch))))
+        let mut batches: Vec<Result<DeltaBatch, ConnectorError>> = Vec::new();
+        let mut ep = self.epoch_counter;
+        let mut i = 0usize;
+        while i < records.len() {
+            let is_tombstone = records[i].value.is_none();
+            let start = i;
+            while i < records.len() && records[i].value.is_none() == is_tombstone {
+                i += 1;
+            }
+            let cb = if is_tombstone {
+                let run: Vec<&KafkaRecord> = records[start..i].iter().collect();
+                decode_tombstone_run(&run, &table.schema, &self.cfg.pk_columns, self.cfg.pipeline_id, 1, ep)?
+            } else {
+                let slices: Vec<(&[u8], i64)> = records[start..i]
+                    .iter()
+                    .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
+                    .collect();
+                self.codec.decode_batch(&slices, &table.schema, self.cfg.pipeline_id, 1, ep)?
+            };
+            batches.push(Ok(cb.batch));
+            ep = ep.saturating_add(1);
+        }
+        self.epoch_counter = ep;
+        Ok(Box::new(batches.into_iter()))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::formats::JsonlCodec;
-    use crate::kafka::cluster::KafkaClusterConfig;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+
+    use arrow_array::{Array, Int64Array, StringViewArray};
     use arrow_schema::{DataType, Field, Schema};
-    use deltaring_connector::KafkaStartOffset;
+    use deltaring_connector::{
+        lower_epoch_batches_with_kinds, ChangelogBatch, CommitGuarantee, KafkaStartOffset,
+        LoweringPath, SinkCapabilities, WriteMode,
+    };
+    use deltaring_core::{frame_flags, DlqErrorCode};
+
+    use super::*;
+    use crate::formats::{EncodedMessage, JsonlCodec};
+    use crate::kafka::cluster::KafkaClusterConfig;
+    use crate::kafka::record_batch::{encode_record_batch_v2, KafkaCompression, RecordBatchEncodeMeta};
+    use crate::kafka::wire_proto::{push_kbytes, push_kstr};
+
+    fn write_kafka_resp(stream: &mut std::net::TcpStream, corr_id: i32, body: &[u8]) {
+        let mut frame = Vec::with_capacity(8 + body.len());
+        frame.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
+        frame.extend_from_slice(&corr_id.to_be_bytes());
+        frame.extend_from_slice(body);
+        stream.write_all(&frame).unwrap();
+        stream.flush().unwrap();
+    }
+
+    fn spawn_loopback_kafka(
+        raw_batch: Vec<u8>,
+        hwm: i64,
+    ) -> (SocketAddr, Arc<AtomicBool>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port() as i32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                loop {
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let rlen = i32::from_be_bytes(len_buf) as usize;
+                    let mut req = vec![0u8; rlen];
+                    if s.read_exact(&mut req).is_err() {
+                        break;
+                    }
+                    let api_key = i16::from_be_bytes([req[0], req[1]]);
+                    let corr_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    let mut body = Vec::new();
+                    match api_key {
+                        3 => {
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "127.0.0.1");
+                            body.extend_from_slice(&port.to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            push_kstr(&mut body, "orders");
+                            body.push(0);
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                        }
+                        2 => {
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "orders");
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&(-1i64).to_be_bytes());
+                            let ts = i64::from_be_bytes(
+                                req[req.len() - 8..].try_into().unwrap(),
+                            );
+                            let off = if ts == -2 { 0i64 } else { hwm };
+                            body.extend_from_slice(&off.to_be_bytes());
+                        }
+                        1 => {
+                            let cid_len = i16::from_be_bytes([req[8], req[9]]) as usize;
+                            let mut off = 10 + cid_len + 29;
+                            let tlen = i16::from_be_bytes([req[off], req[off + 1]]) as usize;
+                            off += 2 + tlen + 12;
+                            let req_fetch_off =
+                                i64::from_be_bytes(req[off..off + 8].try_into().unwrap());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "orders");
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&hwm.to_be_bytes());
+                            body.extend_from_slice(&hwm.to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            if req_fetch_off == 0 {
+                                push_kbytes(&mut body, &raw_batch);
+                            } else {
+                                push_kbytes(&mut body, &[]);
+                            }
+                        }
+                        _ => break,
+                    }
+                    write_kafka_resp(&mut s, corr_id, &body);
+                }
+            }
+        });
+        (addr, stop, handle)
+    }
+
+    fn test_cfg(addr: SocketAddr, pk_columns: Vec<String>) -> KafkaSourceRuntimeConfig {
+        KafkaSourceRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec![addr.to_string()],
+                client_id: "test-batch".into(),
+                sasl: None,
+                connect_timeout: Duration::from_secs(2),
+                io_timeout: Duration::from_secs(2),
+                tls: None,
+            },
+            topics: vec!["orders".into()],
+            start_offset: KafkaStartOffset::Earliest,
+            read_committed: false,
+            pk_columns,
+            fetch_max_bytes: 1_048_576,
+            fetch_max_wait_ms: 20,
+            metadata_refresh_interval: Duration::from_secs(60),
+            pipeline_id: 7,
+        }
+    }
+
+    fn encode_batch_v2(items: &[(Option<&[u8]>, Option<&[u8]>, i64)]) -> Vec<u8> {
+        encode_record_batch_v2(
+            1000,
+            items,
+            &RecordBatchEncodeMeta {
+                producer_id: -1,
+                producer_epoch: -1,
+                base_sequence: -1,
+                is_transactional: false,
+                compression: KafkaCompression::None,
+            },
+        )
+        .unwrap()
+    }
+
+    struct AlwaysFailCodec;
+
+    impl StreamFormatCodec for AlwaysFailCodec {
+        fn name(&self) -> &'static str {
+            "always_fail"
+        }
+        fn decode_batch(
+            &self,
+            _records: &[(&[u8], i64)],
+            _target_schema: &SchemaRef,
+            _pid: u32,
+            _tid: u32,
+            _eid: u64,
+        ) -> Result<ChangelogBatch, ConnectorError> {
+            Err(ConnectorError::Transport("injected decode failure".into()))
+        }
+        fn encode_batch(
+            &self,
+            _batch: &ChangelogBatch,
+            _pks: &[String],
+        ) -> Result<Vec<EncodedMessage>, ConnectorError> {
+            Err(ConnectorError::InvalidInput("encode unsupported".into()))
+        }
+    }
 
     #[test]
     fn chunk_end_saturates_for_huge_target_rows_and_connect_rejects_u32_overflow() {
@@ -262,5 +463,162 @@ mod tests {
             KafkaBatchSource::connect(bad_wait, Arc::new(JsonlCodec), schema),
             Err(ConnectorError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn r9_sn_1_read_split_routes_tombstones_and_lowers_upsert_vs_append() {
+        let items: Vec<(Option<&[u8]>, Option<&[u8]>, i64)> = vec![
+            (Some(b"1"), Some(br#"{"id":1,"name":"alice"}"#), 1000),
+            (Some(b"1"), None, 1001),
+            (None, None, 1002),
+            (Some(b"bad-int"), None, 1003),
+            (Some(b"2"), Some(br#"{"id":2,"name":"bob"}"#), 1004),
+        ];
+        let (addr, stop, srv) = spawn_loopback_kafka(encode_batch_v2(&items), 5);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("name", DataType::Utf8View, true),
+        ]));
+        let mut bsrc = KafkaBatchSource::connect(
+            test_cfg(addr, vec!["id".into()]),
+            Arc::new(JsonlCodec),
+            schema,
+        )
+        .unwrap();
+        let table = bsrc.table_spec(&TableId::new("kafka", "orders")).unwrap();
+        let (split, _) = bsrc.next_split(&table, None, 100).unwrap().unwrap();
+        let batches: Vec<DeltaBatch> = bsrc
+            .read_split(&table, &split)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(bsrc);
+        srv.join().unwrap();
+
+        assert_eq!(batches.len(), 3);
+
+        // Batch 0: (1, "alice")
+        assert_eq!(batches[0].num_rows(), 1);
+        assert_eq!(batches[0].envelope.flags & frame_flags::KEY_ONLY_DELETES, 0);
+        assert_eq!(batches[0].dlq_count(), 0);
+        assert_eq!(batches[0].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1);
+        assert_eq!(batches[0].payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "alice");
+
+        // Batch 1: valid keyed delete (id=1), unkeyed tombstone (DLQ), bad-int tombstone (DLQ)
+        assert_eq!(batches[1].num_rows(), 3);
+        assert_ne!(batches[1].envelope.flags & frame_flags::KEY_ONLY_DELETES, 0);
+        assert_eq!(batches[1].dlq_count(), 2);
+        assert!(batches[1].is_row_valid(0));
+        assert_eq!(batches[1].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1);
+        assert_eq!(batches[1].z_weight(0), -1);
+        assert!(!batches[1].is_row_valid(1));
+        assert!(!batches[1].is_row_valid(2));
+        let dlq_codes: Vec<(u32, DlqErrorCode)> = batches[1]
+            .dlq_entries
+            .iter()
+            .map(|e| (e.row_offset, e.code))
+            .collect();
+        assert_eq!(
+            dlq_codes,
+            vec![(1, DlqErrorCode::MalformedPayload), (2, DlqErrorCode::MalformedPayload)]
+        );
+
+        // Batch 2: (2, "bob")
+        assert_eq!(batches[2].num_rows(), 1);
+        assert_eq!(batches[2].envelope.flags & frame_flags::KEY_ONLY_DELETES, 0);
+        assert_eq!(batches[2].dlq_count(), 0);
+        assert_eq!(batches[2].payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 2);
+        assert_eq!(batches[2].payload.column(1).as_any().downcast_ref::<StringViewArray>().unwrap().value(0), "bob");
+
+        // Pipe through ChangelogBatch::from_deltaring -> lower_epoch_batches_with_kinds
+        let cbs: Vec<ChangelogBatch> = batches.into_iter().map(ChangelogBatch::from_deltaring).collect();
+        let pairs: Vec<(&DeltaBatch, Option<&[u8]>)> = cbs
+            .iter()
+            .map(|cb| (&cb.batch, cb.row_kinds.as_ref().map(|rk| rk.as_ref())))
+            .collect();
+        let caps = SinkCapabilities {
+            commit_guarantee: CommitGuarantee::IdempotentReplay,
+            accepts_ordered_op_stream: true,
+            supports_upsert: true,
+            supports_delete_by_key: true,
+            supports_exact_keyless_delete: false,
+            supports_partial_column_update: false,
+            supports_partition_overwrite: false,
+            supports_online_ddl: false,
+            case_sensitive_identifiers: true,
+        };
+        let pks = vec!["id".to_string()];
+        let lowered = lower_epoch_batches_with_kinds(&pairs, &pks, &WriteMode::Upsert, caps).unwrap();
+        assert_eq!(lowered.path, Some(LoweringPath::VNodeCompaction));
+        assert_eq!(lowered.ledger.dlq_bypassed_rows, 2);
+        assert!(lowered.ledger.is_balanced());
+        let up = lowered.upsert_batch.unwrap();
+        assert_eq!(up.num_rows(), 1);
+        assert_eq!(up.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 2);
+        let del = lowered.delete_key_batch.unwrap();
+        assert_eq!(del.num_rows(), 1);
+        assert_eq!(del.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 1);
+
+        let append_res = lower_epoch_batches_with_kinds(&pairs, &pks, &WriteMode::Append, caps);
+        assert!(matches!(append_res, Err(ConnectorError::PreflightRejected(_))));
+    }
+
+    #[test]
+    fn r9_sn_1_empty_pk_columns_routes_tombstone_to_dlq() {
+        let items: Vec<(Option<&[u8]>, Option<&[u8]>, i64)> = vec![(Some(b"1"), None, 1000)];
+        let (addr, stop, srv) = spawn_loopback_kafka(encode_batch_v2(&items), 1);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut bsrc = KafkaBatchSource::connect(
+            test_cfg(addr, vec![]),
+            Arc::new(JsonlCodec),
+            schema,
+        )
+        .unwrap();
+        let table = bsrc.table_spec(&TableId::new("kafka", "orders")).unwrap();
+        let (split, _) = bsrc.next_split(&table, None, 100).unwrap().unwrap();
+        let batches: Vec<DeltaBatch> = bsrc
+            .read_split(&table, &split)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        stop.store(true, Ordering::Relaxed);
+        drop(bsrc);
+        srv.join().unwrap();
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].envelope.flags & frame_flags::KEY_ONLY_DELETES, 0);
+        assert_eq!(batches[0].dlq_count(), 1);
+        assert!(!batches[0].is_row_valid(0));
+        assert_eq!(batches[0].dlq_entries.len(), 1);
+        assert_eq!(batches[0].dlq_entries[0].row_offset, 0);
+        assert_eq!(batches[0].dlq_entries[0].code, DlqErrorCode::MalformedPayload);
+    }
+
+    #[test]
+    fn r9_sn_1_epoch_counter_does_not_advance_on_mid_split_decode_error() {
+        let items: Vec<(Option<&[u8]>, Option<&[u8]>, i64)> = vec![
+            (Some(b"1"), None, 1000),
+            (Some(b"2"), Some(br#"{"id":2}"#), 1001),
+        ];
+        let (addr, stop, srv) = spawn_loopback_kafka(encode_batch_v2(&items), 2);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut bsrc = KafkaBatchSource::connect(
+            test_cfg(addr, vec!["id".into()]),
+            Arc::new(AlwaysFailCodec),
+            schema,
+        )
+        .unwrap();
+        let initial_epoch = bsrc.epoch_counter;
+        let table = bsrc.table_spec(&TableId::new("kafka", "orders")).unwrap();
+        let (split, _) = bsrc.next_split(&table, None, 100).unwrap().unwrap();
+        assert!(matches!(
+            bsrc.read_split(&table, &split),
+            Err(ConnectorError::Transport(_))
+        ));
+        assert_eq!(bsrc.epoch_counter, initial_epoch);
+        stop.store(true, Ordering::Relaxed);
+        drop(bsrc);
+        srv.join().unwrap();
     }
 }

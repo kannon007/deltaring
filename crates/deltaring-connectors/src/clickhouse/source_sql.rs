@@ -193,13 +193,18 @@ pub fn format_tsv_sql_literal(raw: &str, dt: &DataType) -> Result<String, Connec
             }
             Ok(v.to_string())
         }
-        DataType::Decimal128(_, _) => {
+        DataType::Decimal128(_, scale) => {
+            if !(0..=38).contains(scale) {
+                return Err(ConnectorError::Protocol(format!(
+                    "unsupported ClickHouse Decimal128 scale {scale} (expected 0..=38)"
+                )));
+            }
             if !is_valid_decimal_text(trimmed) {
                 return Err(ConnectorError::Protocol(format!(
                     "invalid ClickHouse Decimal TSV literal '{trimmed}'"
                 )));
             }
-            Ok(trimmed.to_string())
+            Ok(format!("toDecimal128('{trimmed}', {scale})"))
         }
         DataType::Decimal256(_, scale) => {
             if !(0..=76).contains(scale) {
@@ -346,8 +351,14 @@ pub fn arrow_pk_cell_sql_literal(col: &dyn Array, row: usize) -> Result<String, 
             v.to_string()
         }
         DataType::Decimal128(_, scale) => {
+            if !(0..=38).contains(scale) {
+                return Err(ConnectorError::InvalidInput(format!(
+                    "unsupported ClickHouse Decimal128 scale {scale} (expected 0..=38)"
+                )));
+            }
             let v = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
-            format_decimal_digits_with_scale(&v.to_string(), *scale)
+            let lit = format_decimal_digits_with_scale(&v.to_string(), *scale);
+            format!("toDecimal128('{lit}', {scale})")
         }
         DataType::Decimal256(_, scale) => {
             if !(0..=76).contains(scale) {

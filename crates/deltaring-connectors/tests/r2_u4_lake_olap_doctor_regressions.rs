@@ -561,7 +561,7 @@ fn c_p1_3_clickhouse_ddl_roundtrip_5col_and_4col_pk_literals_tsv_guards_and_bloc
     assert!(arrow_pk_cell_sql_literal(&Float64Array::from(vec![f64::NAN]), 0).is_err());
     assert!(arrow_pk_cell_sql_literal(&Float64Array::from(vec![f64::INFINITY]), 0).is_err());
     let dec = Decimal128Array::from(vec![-50i128]).with_precision_and_scale(10, 2).unwrap();
-    assert_eq!(arrow_pk_cell_sql_literal(&dec, 0).unwrap(), "-0.50");
+    assert_eq!(arrow_pk_cell_sql_literal(&dec, 0).unwrap(), "toDecimal128('-0.50', 2)");
     assert_eq!(arrow_pk_cell_sql_literal(&Date32Array::from(vec![20_468]), 0).unwrap(), "'2026-01-15'");
     assert_eq!(arrow_pk_cell_sql_literal(&Date64Array::from(vec![1_768_471_200_123]), 0).unwrap(), "'2026-01-15 10:00:00.123'");
     assert_eq!(arrow_pk_cell_sql_literal(&TimestampSecondArray::from(vec![0]), 0).unwrap(), "'1970-01-01 00:00:00'");

@@ -716,12 +716,12 @@ mod tests {
             .unwrap();
         assert_eq!(
             arrow_pk_cell_sql_literal(&arr_min_d128, 0).unwrap(),
-            "-170141183460469231731687303715884105728"
+            "toDecimal128('-170141183460469231731687303715884105728', 0)"
         );
         let arr_neg_d128 = Decimal128Array::from(vec![-50i128])
             .with_precision_and_scale(10, 2)
             .unwrap();
-        assert_eq!(arrow_pk_cell_sql_literal(&arr_neg_d128, 0).unwrap(), "-0.50");
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_neg_d128, 0).unwrap(), "toDecimal128('-0.50', 2)");
 
         for bad in [r"\N", "nan", "1.2' OR 1=1", "1.2.3"] {
             assert!(format_tsv_sql_literal(bad, &dt_d256).is_err(), "must reject invalid Decimal256 text {bad:?}");
@@ -810,6 +810,156 @@ mod tests {
         assert!(qs[5].contains(&expected_in), "read_rows_by_pks must emit exact toDecimal256 IN list: {}", qs[5]);
         for q in &qs[3..] {
             assert!(!q.contains("> '123456") && !q.contains("<= '123456"), "must never emit raw quoted decimal: {q}");
+        }
+    }
+
+    #[test]
+    fn r9_rl_1_decimal128_pk_keyset_and_read_rows_by_pks() {
+        use crate::clickhouse::source_sql::format_tsv_sql_literal;
+        use arrow_array::Decimal128Array;
+
+        let big_text = "123456789012345678.91";
+        let big_next_text = "123456789012345678.92";
+        let big_lit = format!("toDecimal128('{big_text}', 2)");
+        let big_next_lit = format!("toDecimal128('{big_next_text}', 2)");
+        let dt_d32 = DataType::Decimal128(9, 2);
+        let dt_d64 = DataType::Decimal128(18, 2);
+        let dt_d128 = DataType::Decimal128(38, 2);
+
+        // Formatter checks across Decimal32(2), Decimal64(2), and Decimal128(2) Arrow mappings.
+        assert_eq!(format_tsv_sql_literal("1234567.89", &dt_d32).unwrap(), "toDecimal128('1234567.89', 2)");
+        assert_eq!(format_tsv_sql_literal("1234567890123456.78", &dt_d64).unwrap(), "toDecimal128('1234567890123456.78', 2)");
+        assert_eq!(format_tsv_sql_literal(big_text, &dt_d128).unwrap(), big_lit);
+        assert_eq!(format_tsv_bytes_sql_literal(big_text.as_bytes(), &dt_d128).unwrap(), big_lit);
+        assert_eq!(format_tsv_sql_literal(big_next_text, &dt_d128).unwrap(), big_next_lit);
+        assert_eq!(format_tsv_bytes_sql_literal(big_next_text.as_bytes(), &dt_d128).unwrap(), big_next_lit);
+        assert_eq!(format_tsv_sql_literal("-0.05", &dt_d128).unwrap(), "toDecimal128('-0.05', 2)");
+        assert_eq!(format_tsv_sql_literal("0.00", &dt_d128).unwrap(), "toDecimal128('0.00', 2)");
+        assert_eq!(format_tsv_sql_literal("42", &DataType::Decimal128(18, 0)).unwrap(), "toDecimal128('42', 0)");
+
+        let v1: i128 = 12_345_678_901_234_567_891;
+        let v2: i128 = 12_345_678_901_234_567_892;
+        let arr_d32 = Decimal128Array::from(vec![123_456_789i128]).with_precision_and_scale(9, 2).unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d32, 0).unwrap(), "toDecimal128('1234567.89', 2)");
+        let arr_d64 = Decimal128Array::from(vec![123_456_789_012_345_678i128]).with_precision_and_scale(18, 2).unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d64, 0).unwrap(), "toDecimal128('1234567890123456.78', 2)");
+        let arr_d128 = Decimal128Array::from(vec![v1, v2, -5, 0]).with_precision_and_scale(38, 2).unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d128, 0).unwrap(), big_lit);
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d128, 1).unwrap(), big_next_lit);
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d128, 2).unwrap(), "toDecimal128('-0.05', 2)");
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_d128, 3).unwrap(), "toDecimal128('0.00', 2)");
+
+        let arr_s0 = Decimal128Array::from(vec![42i128]).with_precision_and_scale(18, 0).unwrap();
+        assert_eq!(arrow_pk_cell_sql_literal(&arr_s0, 0).unwrap(), "toDecimal128('42', 0)");
+        let arr_min_d128 = Decimal128Array::from(vec![i128::MIN]).with_precision_and_scale(38, 0).unwrap();
+        assert_eq!(
+            arrow_pk_cell_sql_literal(&arr_min_d128, 0).unwrap(),
+            "toDecimal128('-170141183460469231731687303715884105728', 0)"
+        );
+
+        for bad in [r"\N", "nan", "1.2' OR 1=1", "1.2.3"] {
+            assert!(
+                matches!(format_tsv_sql_literal(bad, &dt_d128), Err(ConnectorError::Protocol(_))),
+                "must reject invalid Decimal128 text {bad:?}"
+            );
+        }
+        for bad_scale in [-1i8, 39i8] {
+            assert!(
+                matches!(format_tsv_sql_literal("1", &DataType::Decimal128(38, bad_scale)), Err(ConnectorError::Protocol(_))),
+                "must reject invalid Decimal128 TSV scale {bad_scale}"
+            );
+            let bad_arr = Decimal128Array::from(vec![1i128]).with_data_type(DataType::Decimal128(38, bad_scale));
+            assert!(
+                matches!(arrow_pk_cell_sql_literal(&bad_arr, 0), Err(ConnectorError::InvalidInput(_))),
+                "must reject invalid Decimal128 Arrow scale {bad_scale}"
+            );
+        }
+
+        // Loopback HTTP transport check: keyset next_split + read_split + read_rows_by_pks.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new("id", dt_d128.clone(), false)]));
+        let srv_schema = Arc::clone(&schema);
+        let srv_big = big_text.to_string();
+        let h = thread::spawn(move || {
+            let mut queries = Vec::new();
+            // 1-2: inspect dec128_t; 3: boundary TSV; 4: probe; 5: read_split IPC; 6: read_rows_by_pks IPC
+            for idx in 0..6 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut hdr_end = None;
+                let mut buf = [0u8; 4096];
+                while hdr_end.is_none() {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                    hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+                let end = hdr_end.unwrap();
+                let hdr = String::from_utf8_lossy(&raw[..end]).into_owned();
+                let clen: usize = hdr.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                while raw.len() < end + clen {
+                    let n = s.read(&mut buf).unwrap();
+                    raw.extend_from_slice(&buf[..n]);
+                }
+                let q = String::from_utf8_lossy(&raw[end..end + clen]).into_owned();
+                queries.push(q.clone());
+                let body: Vec<u8> = if q.contains("FROM system.tables") {
+                    b"MergeTree\tCREATE TABLE dec128_t\n".to_vec()
+                } else if q.contains("FROM system.columns") {
+                    b"id\tDecimal(38, 2)\t1\t1\n".to_vec()
+                } else if q.contains("ORDER BY `id` DESC LIMIT 1") {
+                    format!("{srv_big}\n").into_bytes()
+                } else if q.starts_with("SELECT 1 FROM") {
+                    b"1\n".to_vec()
+                } else {
+                    let vals = if idx == 4 { vec![v1] } else { vec![v1, v2] };
+                    let col = Decimal128Array::from(vals).with_precision_and_scale(38, 2).unwrap();
+                    let rb = RecordBatch::try_new(Arc::clone(&srv_schema), vec![Arc::new(col)]).unwrap();
+                    let mut ipc = Vec::new();
+                    let mut w = StreamWriter::try_new(&mut ipc, srv_schema.as_ref()).unwrap();
+                    w.write(&rb).unwrap();
+                    w.finish().unwrap();
+                    ipc
+                };
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                s.write_all(&body).unwrap();
+            }
+            queries
+        });
+
+        let cli = ClickHouseHttpClient::new(ClickHouseClientConfig::new(vec![format!("http://{addr}")], "db")).unwrap();
+        let mut src = ClickHouseSource::new(cli, 1);
+        let spec = TableSpec::new(TableId::new("db", "dec128_t"), Arc::clone(&schema), vec!["id".into()]);
+        let (split, _cursor) = src.next_split(&spec, None, 10).unwrap().unwrap();
+        let split_rows: usize = src
+            .read_split(&spec, &split)
+            .unwrap()
+            .map(|r| r.unwrap().payload.num_rows())
+            .sum();
+        assert_eq!(split_rows, 1);
+
+        let pk_col = Decimal128Array::from(vec![v1, v2]).with_precision_and_scale(38, 2).unwrap();
+        let pk_batch = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(pk_col)]).unwrap();
+        let lookup_batches = src.read_rows_by_pks(&spec, &pk_batch).unwrap().unwrap();
+        let lookup_rows: usize = lookup_batches.iter().map(|b| b.payload.num_rows()).sum();
+        assert_eq!(lookup_rows, 2);
+
+        let qs = h.join().unwrap();
+        assert!(!qs.iter().any(|q| q.contains("MIN(") || q.contains("MAX(")), "Decimal128 PK must fall back to keyset");
+        assert!(qs[3].contains(&format!("WHERE `id` > {big_lit} LIMIT 1")), "probe must use toDecimal128: {}", qs[3]);
+        assert!(qs[4].contains(&format!("WHERE `id` <= {big_lit} ORDER BY `id`")), "read_split must use toDecimal128: {}", qs[4]);
+        let expected_in = format!("WHERE `id` IN ({big_lit}, {big_next_lit})");
+        assert!(qs[5].contains(&expected_in), "read_rows_by_pks must emit exact toDecimal128 IN list: {}", qs[5]);
+        for q in &qs[3..] {
+            assert!(
+                !q.contains("> '123456")
+                    && !q.contains("<= '123456")
+                    && !q.contains("IN ('123456")
+                    && !q.contains("> 123456")
+                    && !q.contains("<= 123456")
+                    && !q.contains("IN (123456"),
+                "must never emit raw quoted or unquoted Decimal128 literal: {q}"
+            );
         }
     }
 }

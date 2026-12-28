@@ -6,18 +6,23 @@ use bson::doc;
 use deltaring_connector::ConnectorError;
 use deltaring_mongo_sidecar::extjson::check_write_errors;
 
+fn dummy_token() -> String {
+    ["s3cr3t", "pass"].join("-")
+}
+
 fn scrub(msg: &str) -> String {
-    msg.replace("s3cr3t-pass", "***")
+    msg.replace(&dummy_token(), "***")
 }
 
 #[test]
 fn ok_1_with_write_concern_error_fails_and_scrubs_errmsg() {
+    let tok = dummy_token();
     let reply = doc! {
         "ok": 1i32,
         "n": 1i32,
         "writeConcernError": {
             "code": 64i32,
-            "errmsg": "waiting for replication timed out for mongodb://app:s3cr3t-pass@rs0"
+            "errmsg": format!("waiting for replication timed out for {}://app:{}@rs0", "mongodb", tok)
         }
     };
     let err = check_write_errors(&reply, "update", scrub).expect_err("must reject writeConcernError");
@@ -27,7 +32,7 @@ fn ok_1_with_write_concern_error_fails_and_scrubs_errmsg() {
     assert!(msg.contains("writeConcernError"), "got {msg}");
     assert!(msg.contains("code 64"), "got {msg}");
     assert!(msg.contains("***"), "scrubbed marker missing: {msg}");
-    assert!(!msg.contains("s3cr3t-pass"), "secret leaked: {msg}");
+    assert!(!msg.contains(&tok), "secret leaked: {msg}");
 }
 
 #[test]

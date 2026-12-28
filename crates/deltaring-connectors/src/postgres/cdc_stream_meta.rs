@@ -214,9 +214,14 @@ pub(crate) fn ensure_pg_slot(
 }
 
 pub(crate) fn query_current_wal_lsn(meta: &mut PgQueryClient) -> Result<u64, ConnectorError> {
-    let res = meta.query_rows("SELECT pg_current_wal_lsn()::text").map_err(pg_err)?;
+    let fn_name = if meta.capabilities().is_opengauss() {
+        "pg_current_xlog_location"
+    } else {
+        "pg_current_wal_lsn"
+    };
+    let res = meta.query_rows(&format!("SELECT {fn_name}()::text")).map_err(pg_err)?;
     let raw = res.rows.first().and_then(|r| cell_utf8(r, 0))
-        .ok_or_else(|| ConnectorError::Protocol("pg_current_wal_lsn() returned no row".into()))?;
+        .ok_or_else(|| ConnectorError::Protocol(format!("{fn_name}() returned no row")))?;
     parse_pg_lsn(raw).map_err(pg_err)
 }
 

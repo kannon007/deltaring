@@ -9,6 +9,11 @@
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 
+mod staged;
+pub(crate) use staged::{
+    staged_upsert_bytes, StagedToastLookup, TxnStagedToast, MAX_STAGED_TOAST_BYTES,
+};
+
 use crate::pg_wal::pgoutput::PgRelation;
 pub(crate) use crate::pg_wal::toast_row::{CachedCol, CachedColRef, CachedRow};
 
@@ -193,186 +198,6 @@ impl BoundedToastCache {
     }
 }
 
-/// Byte budget for per-table / per-transaction staged TOAST state (`4 MiB`).
-pub(crate) const MAX_STAGED_TOAST_BYTES: usize = DEFAULT_TOAST_CACHE_MAX_BYTES;
-const STAGED_ENTRY_OVERHEAD: usize = 32;
-const STACK_KEY_OVERHEAD: usize = 24;
-const STACK_FRAME_OVERHEAD: usize = 16;
-const SUBXID_KEY_OVERHEAD: usize = 24;
-
-/// Lookup result against an in-flight transaction's staged TOAST mutations.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StagedToastLookup<'a> {
-    Hit(&'a CachedRow),
-    Evicted,
-    NotStaged,
-}
-
-#[inline]
-pub(crate) fn staged_upsert_bytes(pk: &[u8], row: &CachedRow) -> usize {
-    entry_bytes(pk, row).saturating_add(STAGED_ENTRY_OVERHEAD)
-}
-
-#[inline]
-fn stack_key_mem(pk_len: usize) -> usize {
-    pk_len.saturating_add(STACK_KEY_OVERHEAD)
-}
-
-#[inline]
-fn stack_entry_mem(val: &Option<CachedRow>) -> usize {
-    val.as_ref().map_or(0, CachedRow::heap_bytes).saturating_add(STACK_FRAME_OVERHEAD)
-}
-
-#[inline]
-fn subxid_key_mem(pk_len: usize) -> usize {
-    pk_len.saturating_add(SUBXID_KEY_OVERHEAD)
-}
-
-type StagedStackEntry = (Option<u64>, Option<CachedRow>);
-
-/// $O(1)$-indexed, strictly byte-bounded per-transaction staged TOAST mutation table
-/// with order-independent per-key savepoint (`subxid`) stacks.
-#[derive(Default)]
-pub(crate) struct TxnStagedToast {
-    cleared_all: bool,
-    staged_stacks: FastHashMap<Vec<u8>, Vec<StagedStackEntry>>,
-    subxid_keys: FastHashMap<u64, Vec<Vec<u8>>>,
-    approx_bytes: usize,
-}
-
-impl TxnStagedToast {
-    #[inline] pub(crate) fn approx_bytes(&self) -> usize { self.approx_bytes }
-    #[inline] pub(crate) fn is_empty(&self) -> bool { !self.cleared_all && self.staged_stacks.is_empty() && self.subxid_keys.is_empty() }
-
-    #[inline]
-    pub(crate) fn lookup(&self, pk: &[u8]) -> StagedToastLookup<'_> {
-        match self.staged_stacks.get(pk).and_then(|s| s.last()) {
-            Some((_, Some(row))) => StagedToastLookup::Hit(row),
-            Some((_, None)) => StagedToastLookup::Evicted,
-            None if self.cleared_all => StagedToastLookup::Evicted,
-            None => StagedToastLookup::NotStaged,
-        }
-    }
-
-    pub(crate) fn collapse_to_clear_all(&mut self) {
-        self.staged_stacks.clear();
-        self.subxid_keys.clear();
-        self.cleared_all = true;
-        self.approx_bytes = 0;
-    }
-
-    fn set_entry(&mut self, subxid: Option<u64>, pk: Vec<u8>, val: Option<CachedRow>) {
-        let pk_len = pk.len();
-        let new_entry_sz = stack_entry_mem(&val);
-
-        if let Some(stack) = self.staged_stacks.get_mut(&pk) {
-            let mut need_index_subxid: Option<u64> = None;
-            if let Some(last) = stack.last_mut().filter(|(s, _)| *s == subxid) {
-                let old_sz = stack_entry_mem(&last.1);
-                last.1 = val;
-                self.approx_bytes = self.approx_bytes.saturating_sub(old_sz).saturating_add(new_entry_sz);
-            } else {
-                if let Some(sx) = subxid {
-                    if !stack.iter().any(|(s, _)| *s == Some(sx)) {
-                        need_index_subxid = Some(sx);
-                    }
-                }
-                stack.push((subxid, val));
-                self.approx_bytes = self.approx_bytes.saturating_add(new_entry_sz);
-            }
-            if let Some(sx) = need_index_subxid {
-                self.subxid_keys.entry(sx).or_default().push(pk);
-                self.approx_bytes = self.approx_bytes.saturating_add(subxid_key_mem(pk_len));
-            }
-        } else {
-            let key_for_idx = subxid.map(|_| pk.clone());
-            self.staged_stacks.insert(pk, vec![(subxid, val)]);
-            self.approx_bytes = self
-                .approx_bytes
-                .saturating_add(stack_key_mem(pk_len))
-                .saturating_add(new_entry_sz);
-            if let (Some(sx), Some(k)) = (subxid, key_for_idx) {
-                self.subxid_keys.entry(sx).or_default().push(k);
-                self.approx_bytes = self.approx_bytes.saturating_add(subxid_key_mem(pk_len));
-            }
-        }
-        if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
-            self.collapse_to_clear_all();
-        }
-    }
-
-    pub(crate) fn stage_upsert(&mut self, subxid: Option<u64>, pk: Vec<u8>, row: CachedRow) {
-        self.set_entry(subxid, pk, Some(row));
-    }
-
-    pub(crate) fn stage_evict(&mut self, subxid: Option<u64>, pk: Vec<u8>) {
-        self.set_entry(subxid, pk, None);
-    }
-
-    pub(crate) fn abort_subxid(&mut self, subxid: u64) {
-        let Some(keys) = self.subxid_keys.remove(&subxid) else { return; };
-        for pk in keys {
-            let pk_len = pk.len();
-            self.approx_bytes = self.approx_bytes.saturating_sub(subxid_key_mem(pk_len));
-            let remove_empty = if let Some(stack) = self.staged_stacks.get_mut(&pk) {
-                let mut removed = 0usize;
-                stack.retain(|(entry_sx, val)| {
-                    if *entry_sx == Some(subxid) {
-                        removed = removed.saturating_add(stack_entry_mem(val));
-                        false
-                    } else {
-                        true
-                    }
-                });
-                self.approx_bytes = self.approx_bytes.saturating_sub(removed);
-                stack.is_empty()
-            } else {
-                false
-            };
-            if remove_empty {
-                self.staged_stacks.remove(&pk);
-                self.approx_bytes = self.approx_bytes.saturating_sub(stack_key_mem(pk_len));
-            }
-        }
-    }
-
-    pub(crate) fn apply_to_cache(self, cache: &mut BoundedToastCache) {
-        if self.cleared_all {
-            cache.clear();
-        }
-        for (pk, mut stack) in self.staged_stacks {
-            let Some((_, top)) = stack.pop() else { continue; };
-            match top {
-                Some(row) => cache.insert(pk, row),
-                None if !self.cleared_all => { let _ = cache.remove(&pk); }
-                None => {}
-            }
-        }
-    }
-
-    pub(crate) fn remap(&mut self, old_rel: &PgRelation, new_rel: &PgRelation) {
-        let mut total = 0usize;
-        for (pk, stack) in self.staged_stacks.iter_mut() {
-            total = total.saturating_add(stack_key_mem(pk.len()));
-            for (_, val) in stack.iter_mut() {
-                if let Some(row) = val {
-                    *row = row.remap(old_rel, new_rel);
-                }
-                total = total.saturating_add(stack_entry_mem(val));
-            }
-        }
-        for keys in self.subxid_keys.values() {
-            for pk in keys {
-                total = total.saturating_add(subxid_key_mem(pk.len()));
-            }
-        }
-        self.approx_bytes = total;
-        if self.approx_bytes > MAX_STAGED_TOAST_BYTES {
-            self.collapse_to_clear_all();
-        }
-    }
-}
-
 /// Remaps in-flight staged TOAST entries by column name after an online DDL `'R'` frame.
 pub(crate) fn remap_staged_toast(
     staged_toast: &mut FastHashMap<u64, StagedToastOps>,
@@ -506,5 +331,72 @@ mod tests {
         }
         assert!(big.cleared_all, "staged stacks exceeding MAX_STAGED_TOAST_BYTES must collapse to ClearAll");
         assert!(big.approx_bytes() <= MAX_STAGED_TOAST_BYTES);
+    }
+
+    #[test]
+    fn r5_u5_savepoint_clear_all_reverts_on_abort_and_outer_clear_persists() {
+        let rel = PgRelation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "docs".into(),
+            replica_identity: b'd',
+            columns: vec![
+                PgColumn { flags: 1, name: "id".into(), type_oid: 20, atttypmod: -1 },
+                PgColumn { flags: 0, name: "body".into(), type_oid: 25, atttypmod: -1 },
+            ],
+        };
+        let mk = |s: &[u8]| {
+            CachedRow::from_tuple_varlena(&[TupleField::Text(b"1"), TupleField::Text(s)], Some(&rel), None)
+        };
+        let mut cache = BoundedToastCache::new(DEFAULT_TOAST_CACHE_MAX_BYTES);
+        cache.insert(b"k1".to_vec(), mk(b"committed_v1"));
+
+        // Savepoint ClearAll + same-subxid write + overwrite -> abort restores outer k2 and committed k1
+        let mut txn = TxnStagedToast::default();
+        txn.stage_upsert(None, b"k2".to_vec(), mk(b"outer_v2"));
+        txn.stage_upsert(Some(11), b"k3".to_vec(), mk(b"sp11_pre_trunc"));
+        txn.stage_clear_all(Some(11));
+        assert_eq!(txn.lookup(b"k1"), StagedToastLookup::Evicted);
+        assert_eq!(txn.lookup(b"k2"), StagedToastLookup::Evicted);
+        assert_eq!(txn.lookup(b"k3"), StagedToastLookup::Evicted);
+        // Same-subxid overwrite after ClearAll must advance op_seq so lookup hits!
+        txn.stage_upsert(Some(11), b"k3".to_vec(), mk(b"sp11_post_trunc"));
+        assert!(matches!(txn.lookup(b"k3"), StagedToastLookup::Hit(r) if r.get(1) == Some(CachedColRef::Text(b"sp11_post_trunc"))));
+        txn.stage_clear_all(Some(12));
+        txn.stage_upsert(Some(12), b"k4".to_vec(), mk(b"sp12_val"));
+        txn.abort_subxid(12);
+        assert_eq!(txn.lookup(b"k2"), StagedToastLookup::Evicted);
+        assert!(matches!(txn.lookup(b"k3"), StagedToastLookup::Hit(r) if r.get(1) == Some(CachedColRef::Text(b"sp11_post_trunc"))));
+        txn.abort_subxid(11);
+        assert_eq!(txn.lookup(b"k1"), StagedToastLookup::NotStaged);
+        assert!(matches!(txn.lookup(b"k2"), StagedToastLookup::Hit(r) if r.get(1) == Some(CachedColRef::Text(b"outer_v2"))));
+        assert_eq!(txn.lookup(b"k3"), StagedToastLookup::NotStaged);
+        assert_eq!(txn.lookup(b"k4"), StagedToastLookup::NotStaged);
+        txn.apply_to_cache(&mut cache);
+        assert_eq!(cache.get(b"k1").unwrap().get(1), Some(CachedColRef::Text(b"committed_v1")));
+        assert_eq!(cache.get(b"k2").unwrap().get(1), Some(CachedColRef::Text(b"outer_v2")));
+
+        // Outer None ClearAll clears committed cache even with subsequent savepoint insert
+        let mut txn2 = TxnStagedToast::default();
+        txn2.stage_upsert(Some(21), b"k5".to_vec(), mk(b"before_outer_clear"));
+        txn2.stage_clear_all(None);
+        txn2.stage_upsert(Some(22), b"k6".to_vec(), mk(b"after_outer_clear"));
+        txn2.abort_subxid(22);
+        txn2.apply_to_cache(&mut cache);
+        assert!(cache.get(b"k1").is_none());
+        assert!(cache.get(b"k2").is_none());
+        assert!(cache.get(b"k5").is_none());
+        assert!(cache.get(b"k6").is_none());
+
+        // Non-aborted savepoint ClearAll applied on commit wipes prior entries and retains post-clear writes
+        cache.insert(b"k7".to_vec(), mk(b"old_k7"));
+        let mut txn3 = TxnStagedToast::default();
+        txn3.stage_upsert(None, b"k8".to_vec(), mk(b"pre_sp_clear"));
+        txn3.stage_clear_all(Some(31));
+        txn3.stage_upsert(Some(31), b"k9".to_vec(), mk(b"post_sp_clear"));
+        txn3.apply_to_cache(&mut cache);
+        assert!(cache.get(b"k7").is_none());
+        assert!(cache.get(b"k8").is_none());
+        assert_eq!(cache.get(b"k9").unwrap().get(1), Some(CachedColRef::Text(b"post_sp_clear")));
     }
 }

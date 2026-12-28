@@ -12,6 +12,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_core::DeltaBatch;
 
+use crate::pg_wal::adapter_keyless::format_typed_pg_literal;
 use crate::pg_wal::cloud_compat::{
     build_pg_catalog_pk_sql, build_pg_single_table_pk_sql, PgServerCapabilities,
 };
@@ -321,58 +322,54 @@ pub(crate) fn fetch_table_deltaring_batches_offline_with_tx(
     } else {
         table.pk_columns.iter().map(|c| quote_pg_ident(c)).collect::<Vec<_>>().join(", ")
     };
-    let where_sql = where_clause
-        .map(str::trim)
-        .filter(|w| !w.is_empty())
-        .map(|w| format!(" WHERE ({w})"))
-        .unwrap_or_default();
-    let base_sql = format!(
-        "SELECT {cols_sql} FROM {}.{}{where_sql} ORDER BY {order_sql}",
-        quote_pg_ident(&table.namespace), quote_pg_ident(&table.name),
-    );
+    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
+    let pk_spec: Option<Vec<(usize, &PgColumn)>> = (!table.pk_columns.is_empty())
+        .then(|| table.pk_columns.iter().map(|pk| table.columns.iter().enumerate().find(|(_, c)| &c.name == pk)).collect())
+        .flatten();
+    let pk_lhs = pk_spec.as_ref().map(|pks| {
+        if pks.len() == 1 { quote_pg_ident(&pks[0].1.name) }
+        else { format!("({})", pks.iter().map(|(_, c)| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ")) }
+    });
+    let where_base = where_clause.map(str::trim).filter(|w| !w.is_empty());
 
-    if !in_open_tx {
-        client.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?;
-    }
+    if !in_open_tx { client.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?; }
     let fetch_res = (|| -> Result<Vec<DeltaBatch>, PgWalError> {
-        let mut out = Vec::new();
-        let mut offset = 0usize;
+        let (mut out, mut offset, mut last_pk) = (Vec::new(), 0usize, None::<Vec<String>>);
         loop {
-            let qr = client.query_rows(&format!("{base_sql} LIMIT {chunk_rows} OFFSET {offset}"))?;
-            if qr.columns.len() != table.columns.len() {
-                return Err(PgWalError::Protocol(format!(
-                    "offline fetch column count {} != discovered {}", qr.columns.len(), table.columns.len()
-                )));
-            }
+            let sql = if let (Some(pks), Some(lhs)) = (pk_spec.as_ref(), pk_lhs.as_ref()) {
+                let mut preds = Vec::with_capacity(2);
+                if let Some(w) = where_base { preds.push(format!("({w})")); }
+                if let Some(vals) = last_pk.as_ref() {
+                    let lits: Vec<String> = vals.iter().zip(pks.iter()).map(|(v, (_, c))| format_typed_pg_literal(v, c)).collect();
+                    preds.push(format!("{lhs} > {}", if lits.len() == 1 { lits[0].clone() } else { format!("({})", lits.join(", ")) }));
+                }
+                let wh = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
+                format!("SELECT {cols_sql} FROM {fqn}{wh} ORDER BY {order_sql} LIMIT {chunk_rows}")
+            } else {
+                let wh = where_base.map(|w| format!(" WHERE ({w})")).unwrap_or_default();
+                format!("SELECT {cols_sql} FROM {fqn}{wh} ORDER BY {order_sql} LIMIT {chunk_rows} OFFSET {offset}")
+            };
+            let qr = client.query_rows(&sql)?;
+            if qr.columns.len() != table.columns.len() { return Err(PgWalError::Protocol(format!("offline fetch column count {} != discovered {}", qr.columns.len(), table.columns.len()))); }
             let n = qr.rows.len();
             if n == 0 { break; }
-            out.push(decode_text_rows_to_deltaring_batch(
-                &schema, &qr.rows, pipeline_id, table_id, 0, epoch_id, watermark_ts, 1,
-            )?);
+            if let (Some(pks), true) = (pk_spec.as_ref(), n == chunk_rows) {
+                let last_row = qr.rows.last().unwrap();
+                last_pk = Some(pks.iter().map(|&(idx, _)| cell_str(last_row, idx, "offline PK").map(str::to_string)).collect::<Result<_, _>>()?);
+            }
+            out.push(decode_text_rows_to_deltaring_batch(&schema, &qr.rows, pipeline_id, table_id, 0, epoch_id, watermark_ts, 1)?);
             if n < chunk_rows { break; }
-            offset = offset.checked_add(n)
-                .ok_or_else(|| PgWalError::Protocol("offline pagination offset overflow".into()))?;
+            offset = offset.checked_add(n).ok_or_else(|| PgWalError::Protocol("offline pagination offset overflow".into()))?;
         }
         Ok(out)
     })();
-
-    if in_open_tx {
-        return fetch_res;
-    }
+    if in_open_tx { return fetch_res; }
     match fetch_res {
-        Ok(batches) => {
-            if let Err(e) = client.execute("COMMIT;") {
-                return Err(match client.execute("ROLLBACK;") {
-                    Ok(()) => e,
-                    Err(rb) => PgWalError::Protocol(format!("{e}; ROLLBACK failed: {rb}")),
-                });
-            }
-            Ok(batches)
-        }
-        Err(e) => Err(match client.execute("ROLLBACK;") {
-            Ok(()) => e,
-            Err(rb) => PgWalError::Protocol(format!("{e}; ROLLBACK failed: {rb}")),
-        }),
+        Ok(batches) => match client.execute("COMMIT;") {
+            Ok(()) => Ok(batches),
+            Err(e) => Err(match client.execute("ROLLBACK;") { Ok(()) => e, Err(rb) => PgWalError::Protocol(format!("{e}; ROLLBACK failed: {rb}")) }),
+        },
+        Err(e) => Err(match client.execute("ROLLBACK;") { Ok(()) => e, Err(rb) => PgWalError::Protocol(format!("{e}; ROLLBACK failed: {rb}")) }),
     }
 }
 
@@ -555,7 +552,7 @@ mod tests {
             let q_p1 = read_query(&mut s);
             assert_eq!(
                 q_p1,
-                "SELECT \"id\", \"amt\" FROM \"public\".\"orders\" WHERE (id > 0) ORDER BY \"id\" LIMIT 2 OFFSET 0"
+                "SELECT \"id\", \"amt\" FROM \"public\".\"orders\" WHERE (id > 0) ORDER BY \"id\" LIMIT 2"
             );
             send_result(
                 &mut s,
@@ -570,7 +567,7 @@ mod tests {
             let q_p2 = read_query(&mut s);
             assert_eq!(
                 q_p2,
-                "SELECT \"id\", \"amt\" FROM \"public\".\"orders\" WHERE (id > 0) ORDER BY \"id\" LIMIT 2 OFFSET 2"
+                "SELECT \"id\", \"amt\" FROM \"public\".\"orders\" WHERE (id > 0) AND \"id\" > '2'::pg_catalog.int8 ORDER BY \"id\" LIMIT 2"
             );
             send_result(
                 &mut s,

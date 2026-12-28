@@ -155,7 +155,11 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         auth_ok = true;
                     }
                     3 => {
-                        auth_ok = false;
+                        if scram_client.is_some() || auth_ok {
+                            return Err(PgWalError::Protocol(
+                                "PostgreSQL auth downgrade rejected: cleartext requested after SASL/AuthenticationOk".into(),
+                            ));
+                        }
                         let cred = auth_credential.ok_or_else(|| {
                             PgWalError::Protocol("server requested cleartext auth but none configured".into())
                         })?;
@@ -165,7 +169,11 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         send_startup_frame(stream, b'p', &payload)?;
                     }
                     5 => {
-                        auth_ok = false;
+                        if scram_client.is_some() || auth_ok {
+                            return Err(PgWalError::Protocol(
+                                "PostgreSQL auth downgrade rejected: MD5 requested after SASL/AuthenticationOk".into(),
+                            ));
+                        }
                         if body.len() < 8 {
                             return Err(PgWalError::Protocol("truncated MD5 salt in AuthenticationMD5Password".into()));
                         }
@@ -180,7 +188,11 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         send_startup_frame(stream, b'p', &payload)?;
                     }
                     10 => {
-                        auth_ok = false;
+                        if scram_client.is_some() || auth_ok {
+                            return Err(PgWalError::Protocol(
+                                "PostgreSQL auth downgrade rejected: duplicate SASL init or after AuthenticationOk".into(),
+                            ));
+                        }
                         let mechs = parse_sasl_mechanisms(&body[4..]);
                         if !mechs.iter().any(|m| m == "SCRAM-SHA-256") {
                             return Err(PgWalError::Protocol(format!(
@@ -203,6 +215,11 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         send_startup_frame(stream, b'p', &payload)?;
                     }
                     11 => {
+                        if auth_ok {
+                            return Err(PgWalError::Protocol(
+                                "unexpected AuthenticationSASLContinue after AuthenticationOk".into(),
+                            ));
+                        }
                         let srv_first = std::str::from_utf8(&body[4..])
                             .map_err(PgWalError::InvalidUtf8)?;
                         let client = scram_client.as_mut().ok_or_else(|| {
@@ -214,6 +231,11 @@ pub(crate) fn run_pg_startup_auth<S: Read + Write>(
                         send_startup_frame(stream, b'p', client_final.as_bytes())?;
                     }
                     12 => {
+                        if auth_ok {
+                            return Err(PgWalError::Protocol(
+                                "unexpected AuthenticationSASLFinal after AuthenticationOk".into(),
+                            ));
+                        }
                         let srv_final = std::str::from_utf8(&body[4..])
                             .map_err(PgWalError::InvalidUtf8)?;
                         let client = scram_client.as_mut().ok_or_else(|| {

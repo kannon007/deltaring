@@ -305,49 +305,51 @@ pub(crate) fn read_keyless_split_in_tx(
         return Ok(vec![qb]);
     }
 
-    let (where_sql, order_sql) = if let Some((start_blk, end_blk_excl)) = bound.tid_range {
-        let mut preds = vec![format!("ctid >= '({start_blk},1)'::pg_catalog.tid")];
-        if let Some(end_blk) = end_blk_excl {
-            preds.push(format!("ctid < '({end_blk},1)'::pg_catalog.tid"));
-        }
-        (format!("WHERE {}", preds.join(" AND ")), "ctid".to_string())
+    let (mut base_preds, is_toid) = if let Some((start_blk, end_blk_excl)) = bound.tid_range {
+        let mut p = vec![format!("ctid >= '({start_blk},1)'::pg_catalog.tid")];
+        if let Some(end_blk) = end_blk_excl { p.push(format!("ctid < '({end_blk},1)'::pg_catalog.tid")); }
+        (p, false)
     } else if let Some((ref lo, ref hi)) = bound.tableoid_ctid_range {
-        let mut preds = Vec::with_capacity(2);
-        if let Some((oid, ref tid)) = lo {
-            validate_ctid(tid)?;
-            preds.push(format!("(tableoid, ctid) > ({oid}::pg_catalog.oid, '{tid}'::pg_catalog.tid)"));
-        }
-        if let Some((oid, ref tid)) = hi {
-            validate_ctid(tid)?;
-            preds.push(format!("(tableoid, ctid) <= ({oid}::pg_catalog.oid, '{tid}'::pg_catalog.tid)"));
-        }
-        let wh = if preds.is_empty() { String::new() } else { format!("WHERE {}", preds.join(" AND ")) };
-        (wh, "tableoid, ctid".to_string())
+        let mut p = Vec::with_capacity(2);
+        if let Some((oid, ref tid)) = lo { validate_ctid(tid)?; p.push(format!("(tableoid, ctid) > ({oid}::pg_catalog.oid, '{tid}'::pg_catalog.tid)")); }
+        if let Some((oid, ref tid)) = hi { validate_ctid(tid)?; p.push(format!("(tableoid, ctid) <= ({oid}::pg_catalog.oid, '{tid}'::pg_catalog.tid)")); }
+        (p, true)
     } else {
-        (String::new(), "ctid".to_string())
+        (Vec::new(), false)
     };
-
-    let mut out = Vec::new();
-    let mut off = 0usize;
+    let (sel_extra, order_sql) = if is_toid {
+        (", tableoid::pg_catalog.oid::text AS \"_dr_k_toid\", ctid::text AS \"_dr_k_ctid\"", "tableoid, ctid")
+    } else {
+        (", ctid::text AS \"_dr_k_ctid\"", "ctid")
+    };
+    let (mut out, mut last_ctid, mut last_toid) = (Vec::new(), None::<String>, None::<(u32, String)>);
     loop {
-        let sql = format!(
-            "SELECT {cols_sql} FROM {fqn} {where_sql} ORDER BY {order_sql} LIMIT {KEYLESS_FETCH_CHUNK_ROWS} OFFSET {off}"
-        );
-        let qr = client.query_rows(&sql).map_err(pg_proto)?;
+        let cur_pred = if is_toid {
+            last_toid.as_ref().map(|(o, t)| format!("(tableoid, ctid) > ({o}::pg_catalog.oid, '{t}'::pg_catalog.tid)"))
+        } else {
+            last_ctid.as_ref().map(|t| format!("ctid > '{t}'::pg_catalog.tid"))
+        };
+        let extra = usize::from(cur_pred.is_some());
+        if let Some(p) = cur_pred { base_preds.push(p); }
+        let wh = if base_preds.is_empty() { String::new() } else { format!("WHERE {}", base_preds.join(" AND ")) };
+        let sql = format!("SELECT {cols_sql}{sel_extra} FROM {fqn} {wh} ORDER BY {order_sql} LIMIT {KEYLESS_FETCH_CHUNK_ROWS}");
+        if extra > 0 { base_preds.pop(); }
+        let mut qr = client.query_rows(&sql).map_err(pg_proto)?;
         let n = qr.rows.len();
-        if n == 0 {
-            break;
+        if n == 0 { break; }
+        let extra_cols = if is_toid { 2 } else { 1 };
+        if let Some(last) = qr.rows.last() {
+            if is_toid {
+                let o = parse_cell_utf8(last, last.len().saturating_sub(2), "tableoid")?.parse::<u32>().map_err(pg_proto)?;
+                let t = validate_ctid(parse_cell_utf8(last, last.len().saturating_sub(1), "ctid")?)?.to_string();
+                last_toid = Some((o, t));
+            } else {
+                last_ctid = Some(validate_ctid(parse_cell_utf8(last, last.len().saturating_sub(1), "ctid")?)?.to_string());
+            }
         }
-        out.push(
-            decode_text_rows_to_deltaring_batch(
-                &schema, &qr.rows, pipeline_id, discovered.rel_oid, 0, 1, 0, 1,
-            )
-            .map_err(pg_proto)?,
-        );
-        if n < KEYLESS_FETCH_CHUNK_ROWS {
-            break;
-        }
-        off = off.saturating_add(n);
+        for row in &mut qr.rows { row.truncate(row.len().saturating_sub(extra_cols)); }
+        out.push(decode_text_rows_to_deltaring_batch(&schema, &qr.rows, pipeline_id, discovered.rel_oid, 0, 1, 0, 1).map_err(pg_proto)?);
+        if n < KEYLESS_FETCH_CHUNK_ROWS { break; }
     }
     Ok(out)
 }

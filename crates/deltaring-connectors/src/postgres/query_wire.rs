@@ -264,7 +264,7 @@ impl PgQueryClient {
 
     fn apply_session_gucs(&mut self) -> Result<(), PgWalError> {
         self.execute(
-            "SET DateStyle = 'ISO, MDY'; SET TimeZone = 'UTC'; SET bytea_output = 'hex'; SET standard_conforming_strings = 'on'",
+            "SET DateStyle = 'ISO, MDY'; SET TimeZone = 'UTC'; SET bytea_output = 'hex'; SET standard_conforming_strings = 'on'; SET extra_float_digits = 3",
         )
     }
 

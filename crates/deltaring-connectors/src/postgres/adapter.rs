@@ -55,7 +55,7 @@ pub struct PgSplitBound {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum SnapshotTxMode { None, KeylessAuto, ExportedPinned }
+enum SnapshotTxMode { None, KeylessAuto, ExportedPinned, Poisoned }
 
 pub struct PgCatalogSplitAdapter<C: BorrowMut<PgQueryClient>> {
     client: C, expected_catalog: Option<String>, pipeline_id: u32, scatter_vnodes: bool,
@@ -85,9 +85,14 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
     pub fn invalidate_cache(&mut self) { self.cache_by_ns.clear(); self.planned_pk_ranges.clear(); }
 
     #[inline]
-    fn has_open_snapshot_tx(&self) -> bool { self.snapshot_tx != SnapshotTxMode::None }
+    fn has_open_snapshot_tx(&self) -> bool {
+        matches!(self.snapshot_tx, SnapshotTxMode::KeylessAuto | SnapshotTxMode::ExportedPinned)
+    }
 
     fn ensure_snapshot_tx(&mut self) -> Result<(), ConnectorError> {
+        if self.snapshot_tx == SnapshotTxMode::Poisoned {
+            return Err(ConnectorError::Protocol("PostgreSQL snapshot transaction is poisoned; call pin_exported_snapshot".into()));
+        }
         if self.snapshot_tx == SnapshotTxMode::None {
             self.client.borrow_mut()
                 .execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")
@@ -156,10 +161,13 @@ impl<C: BorrowMut<PgQueryClient>> PgCatalogSplitAdapter<C> {
         let Some((lo, mut hi)) = matched else { return Ok(None); };
         let next_cur = match hi.clone() {
             Some(upper) => PgSplitCursor::AfterKeyTuple(vec![upper]),
-            None => match probe_single_pk_max(self.client.borrow_mut(), &spec.id, &spec.pk_columns[0])? {
-                Some(max_v) => { hi = Some(max_v.clone()); PgSplitCursor::ExhaustedAtKeyTuple(vec![max_v]) }
-                None => lo.as_ref().map_or(PgSplitCursor::Exhausted, |p| PgSplitCursor::ExhaustedAtKeyTuple(vec![p.clone()])),
-            },
+            None => {
+                let pk_col = resolve_pk_pg_columns(discovered, &spec.pk_columns)?[0];
+                match probe_single_pk_max(self.client.borrow_mut(), &spec.id, pk_col, lo.as_deref())? {
+                    Some(max_v) => { hi = Some(max_v.clone()); PgSplitCursor::ExhaustedAtKeyTuple(vec![max_v]) }
+                    None => lo.as_ref().map_or(PgSplitCursor::Exhausted, |p| PgSplitCursor::ExhaustedAtKeyTuple(vec![p.clone()])),
+                }
+            }
         };
         let bound = PgSplitBound {
             lower_excl: lo.map(|s| vec![s]), upper_incl: hi.map(|s| vec![s]), ..Default::default()
@@ -317,6 +325,11 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
 impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
     fn pin_exported_snapshot(&mut self, snapshot_id: &str) -> Result<(), ConnectorError> {
         if self.has_open_snapshot_tx() { self.close_snapshot_tx_commit(true)?; }
+        if self.snapshot_tx == SnapshotTxMode::Poisoned {
+            self.snapshot_tx = SnapshotTxMode::None;
+            let c = self.client.borrow_mut();
+            if !c.is_closed() && c.tx_status() != b'I' { let _ = c.execute("ROLLBACK;"); }
+        }
         pin_pg_exported_snapshot(self.client.borrow_mut(), snapshot_id)?;
         self.snapshot_tx = SnapshotTxMode::ExportedPinned;
         Ok(())
@@ -327,6 +340,9 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
         spec: &TableSpec,
         split: &SplitDesc,
     ) -> Result<Box<dyn Iterator<Item = Result<DeltaBatch, ConnectorError>> + '_>, ConnectorError> {
+        if self.snapshot_tx == SnapshotTxMode::Poisoned {
+            return Err(ConnectorError::Protocol("PostgreSQL snapshot transaction is poisoned; call pin_exported_snapshot".into()));
+        }
         let discovered = self.find_discovered(&spec.id)?;
         let bound: PgSplitBound = serde_json::from_slice(&split.payload)
             .map_err(|e| ConnectorError::Protocol(format!("invalid PgSplitBound payload: {e}")))?;
@@ -339,22 +355,12 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
             let snapshot_tx = &mut self.snapshot_tx;
             let client = self.client.borrow_mut();
             return match PgRangeCopyIter::start_where(
-                client,
-                &discovered,
-                where_clause.as_deref(),
-                &self.fast_snap_cfg,
-                self.pipeline_id,
-                discovered.rel_oid,
-                1,
-                0,
-                scatter,
-                in_open_tx,
+                client, &discovered, where_clause.as_deref(), &self.fast_snap_cfg,
+                self.pipeline_id, discovered.rel_oid, 1, 0, scatter, in_open_tx,
             ) {
                 Ok(it) => Ok(Box::new(it)),
                 Err(e) => {
-                    if in_open_tx {
-                        *snapshot_tx = SnapshotTxMode::None;
-                    }
+                    if in_open_tx { *snapshot_tx = SnapshotTxMode::Poisoned; }
                     Err(e)
                 }
             };
@@ -372,9 +378,10 @@ impl<C: BorrowMut<PgQueryClient>> SplitReader for PgCatalogSplitAdapter<C> {
 
 impl<C: BorrowMut<PgQueryClient>> Drop for PgCatalogSplitAdapter<C> {
     fn drop(&mut self) {
-        if self.has_open_snapshot_tx() {
+        if self.has_open_snapshot_tx() || self.snapshot_tx == SnapshotTxMode::Poisoned {
             self.snapshot_tx = SnapshotTxMode::None;
-            let _ = self.client.borrow_mut().execute("ROLLBACK;");
+            let c = self.client.borrow_mut();
+            if !c.is_closed() && c.tx_status() != b'I' { let _ = c.execute("ROLLBACK;"); }
         }
     }
 }

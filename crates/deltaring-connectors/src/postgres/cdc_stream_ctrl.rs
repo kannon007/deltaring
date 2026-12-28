@@ -45,44 +45,28 @@ pub(super) fn stage_toast(
         return;
     };
     match op {
-        StagedToastOp::ClearAll => {
-            let txn = entry.staged_toast.entry(x).or_default();
-            entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(txn.approx_bytes());
-            txn.collapse_to_clear_all();
+        StagedToastOp::Evict(ref pk) if entry.resolve_cached_ref(Some(x), pk).is_none() => return,
+        StagedToastOp::Upsert(pk, row) if staged_upsert_bytes(&pk, &row) > MAX_STAGED_TOAST_BYTES => {
+            if entry.resolve_cached_ref(Some(x), &pk).is_some() {
+                stage_toast(entry, Some(x), subxid, StagedToastOp::Evict(pk));
+            }
+            return;
         }
-        StagedToastOp::Evict(pk) => {
-            if entry.resolve_cached_ref(Some(x), &pk).is_none() {
-                return;
-            }
-            let txn = entry.staged_toast.entry(x).or_default();
-            let before = txn.approx_bytes();
-            txn.stage_evict(subxid, pk);
-            let next_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
-            if next_total > MAX_STAGED_TOAST_BYTES {
-                txn.collapse_to_clear_all();
-                entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before);
-            } else {
-                entry.staged_toast_bytes = next_total;
-            }
-        }
-        StagedToastOp::Upsert(pk, row) => {
-            if staged_upsert_bytes(&pk, &row) > MAX_STAGED_TOAST_BYTES {
-                if entry.resolve_cached_ref(Some(x), &pk).is_some() {
-                    stage_toast(entry, Some(x), subxid, StagedToastOp::Evict(pk));
-                }
-                return;
-            }
-            let txn = entry.staged_toast.entry(x).or_default();
-            let before = txn.approx_bytes();
-            txn.stage_upsert(subxid, pk, row);
-            let next_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
-            if next_total > MAX_STAGED_TOAST_BYTES {
-                txn.collapse_to_clear_all();
-                entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before);
-            } else {
-                entry.staged_toast_bytes = next_total;
-            }
-        }
+        _ => {}
+    }
+    let txn = entry.staged_toast.entry(x).or_default();
+    let before = txn.approx_bytes();
+    match op {
+        StagedToastOp::ClearAll => txn.stage_clear_all(subxid),
+        StagedToastOp::Evict(pk) => txn.stage_evict(subxid, pk),
+        StagedToastOp::Upsert(pk, row) => txn.stage_upsert(subxid, pk, row),
+    }
+    let next_total = entry.staged_toast_bytes.saturating_sub(before).saturating_add(txn.approx_bytes());
+    if next_total > MAX_STAGED_TOAST_BYTES {
+        txn.collapse_to_clear_all();
+        entry.staged_toast_bytes = entry.staged_toast_bytes.saturating_sub(before);
+    } else {
+        entry.staged_toast_bytes = next_total;
     }
 }
 

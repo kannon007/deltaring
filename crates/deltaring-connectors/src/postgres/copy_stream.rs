@@ -11,13 +11,14 @@ use std::collections::VecDeque;
 use deltaring_connector::{ConnectorError, TableId};
 use deltaring_core::DeltaBatch;
 
-use crate::pg_wal::adapter_keyless::extract_pg_pk_row;
+use crate::pg_wal::adapter_keyless::{extract_pg_pk_row, format_typed_pg_literal};
 use crate::pg_wal::auth::parse_pg_error_fields;
 use crate::pg_wal::catalog::{quote_pg_ident, DiscoveredPgTable};
 use crate::pg_wal::cloud_compat::query_rows_soft;
 use crate::pg_wal::pg_fast_snapshot::{
     select_copy_format, CopyDecoder, FastSnapshotRangeConfig, PgCopyFormat,
 };
+use crate::pg_wal::pgoutput::PgColumn;
 use crate::pg_wal::query_wire::PgQueryClient;
 use crate::pg_wal::vnode_scatter::scatter_batch_by_key_columns;
 use crate::pg_wal::wire::PgWalError;
@@ -46,11 +47,17 @@ fn build_where_copy_sql(
 pub(crate) fn probe_single_pk_max(
     client: &mut PgQueryClient,
     table: &TableId,
-    pk_col: &str,
+    pk_col: &PgColumn,
+    lower_excl: Option<&str>,
 ) -> Result<Option<String>, ConnectorError> {
-    let q_pk = quote_pg_ident(pk_col);
+    let q_pk = quote_pg_ident(&pk_col.name);
     let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
-    let max_sql = format!("SELECT ({q_pk})::text AS \"_dr_pk_max\" FROM {fqn} ORDER BY {fqn}.{q_pk} DESC LIMIT 1");
+    let where_sql = lower_excl
+        .map(|lo| format!(" WHERE {q_pk} > {}", format_typed_pg_literal(lo, pk_col)))
+        .unwrap_or_default();
+    let max_sql = format!(
+        "SELECT ({q_pk})::text AS \"_dr_pk_max\" FROM {fqn}{where_sql} ORDER BY {fqn}.{q_pk} DESC LIMIT 1"
+    );
     Ok(query_rows_soft(client, &max_sql)
         .map_err(proto_err)?
         .and_then(|r| r.rows.into_iter().next())
@@ -104,7 +111,7 @@ impl<'a> PgRangeCopyIter<'a> {
                 .map_err(proto_err)?;
         }
         if let Err(e) = client.send_cstr_frame(b'Q', &sql) {
-            if !client.is_closed() {
+            if !in_open_tx && !client.is_closed() {
                 let _ = client.execute("ROLLBACK");
             }
             return Err(proto_err(e));
@@ -127,7 +134,7 @@ impl<'a> PgRangeCopyIter<'a> {
                 b'N' | b'S' | b'A' | b'I' | b'C' => {}
                 b'Z' => {
                     client.set_tx_status(frame_buf.first().copied().unwrap_or(b'I'));
-                    if !client.is_closed() {
+                    if !in_open_tx && !client.is_closed() {
                         let _ = client.execute("ROLLBACK");
                     }
                     let msg = pre_err.unwrap_or_else(|| "COPY OUT terminated without CopyOutResponse".into());

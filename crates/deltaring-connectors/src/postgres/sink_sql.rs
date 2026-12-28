@@ -8,13 +8,14 @@ use arrow_row::{RowConverter, SortField};
 use arrow_schema::{Field, Schema};
 use arrow_select::take::take_record_batch;
 
+use crate::pg_wal::pg_types::PG_OID_META_KEY;
 use crate::pg_wal::sink_cell::{build_formatters, format_cell_literal};
 pub use crate::pg_wal::sink_ddl::{
     field_to_pg_sql, render_pg_alter_table_sql, render_pg_create_table_sql,
 };
 pub(crate) use crate::pg_wal::sink_ddl::{
-    normalize_created_pg_schema, normalize_pg_created_field, quote_pg_ident, target_cast_type,
-    validate_txn_label,
+    long_tail_pg_type, normalize_created_pg_schema, normalize_pg_created_field, quote_pg_ident,
+    target_cast_type, validate_txn_label,
 };
 use crate::pg_wal::wire::PgWalError;
 
@@ -81,6 +82,16 @@ pub(crate) fn dedup_upsert_batch_last_wins(
     take_record_batch(batch, &UInt32Array::from(indices)).map_err(|e| PgWalError::Protocol(e.to_string()))
 }
 
+fn has_unresolved_custom_oid(batch_field: &Field, target_field: Option<&Field>) -> bool {
+    let eff = target_field.unwrap_or(batch_field);
+    let Some(oid) = eff.metadata().get(PG_OID_META_KEY).and_then(|v| v.parse::<u32>().ok()) else {
+        return false;
+    };
+    oid >= 16_384
+        && long_tail_pg_type(eff).is_none()
+        && !(target_field.is_some() && long_tail_pg_type(batch_field).is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_pg_insert_or_upsert_chunks(
     namespace: &str,
@@ -114,13 +125,20 @@ pub(crate) fn render_pg_insert_or_upsert_chunks(
         .iter()
         .map(|f| target_schema.and_then(|ts| ts.column_with_name(f.name()).map(|(_, tf)| tf)))
         .collect();
-    let cte_types: Vec<String> = if is_partial {
+    let use_on_conflict_partial = is_partial
+        && schema
+            .fields()
+            .iter()
+            .enumerate()
+            .any(|(i, f)| has_unresolved_custom_oid(f, tfields[i]));
+    let use_cte_partial = is_partial && !use_on_conflict_partial;
+    let cte_types: Vec<String> = if use_cte_partial {
         schema.fields().iter().enumerate().map(|(i, f)| target_cast_type(f, tfields[i])).collect::<Result<_, _>>()?
     } else {
         Vec::new()
     };
 
-    let conflict_tail = if is_upsert && !is_partial {
+    let conflict_tail = if is_upsert && !use_cte_partial {
         render_on_conflict_clause(&schema, &qcols, pk_columns, None)?
     } else {
         String::new()
@@ -137,7 +155,7 @@ pub(crate) fn render_pg_insert_or_upsert_chunks(
             let mut cells = Vec::with_capacity(batch.num_columns());
             for (c_idx, f) in schema.fields().iter().enumerate() {
                 let lit = format_cell_literal(batch.column(c_idx), formatters[c_idx].as_ref(), r, f.as_ref(), tfields[c_idx])?;
-                if is_partial && r == start {
+                if use_cte_partial && r == start {
                     cells.push(format!("({lit})::{}", cte_types[c_idx]));
                 } else {
                     cells.push(lit);
@@ -145,7 +163,7 @@ pub(crate) fn render_pg_insert_or_upsert_chunks(
             }
             tuples.push(format!("({})", cells.join(", ")));
         }
-        if is_partial {
+        if use_cte_partial {
             let pk_preds: Vec<String> = pk_columns
                 .iter()
                 .map(|k| quote_pg_ident(k).map(|qk| format!("t.{qk} = s.{qk}")))

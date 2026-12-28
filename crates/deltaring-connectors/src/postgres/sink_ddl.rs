@@ -17,6 +17,14 @@ pub const PG_TYPE_NAME_META_KEY: &str = "deltaring:pg_type";
 /// search, arrays, and range types) to canonical `pg_catalog.*` SQL type names.
 pub fn long_tail_pg_oid_type(oid: u32) -> Option<&'static str> {
     Some(match oid {
+        19 => "pg_catalog.name",
+        600 => "pg_catalog.point",
+        601 => "pg_catalog.lseg",
+        602 => "pg_catalog.path",
+        603 => "pg_catalog.box",
+        604 => "pg_catalog.polygon",
+        628 => "pg_catalog.line",
+        718 => "pg_catalog.circle",
         774 => "pg_catalog.macaddr8",
         790 => "pg_catalog.money",
         829 => "pg_catalog.macaddr",
@@ -36,6 +44,7 @@ pub fn long_tail_pg_oid_type(oid: u32) -> Option<&'static str> {
         1560 => "pg_catalog.bit",
         1562 => "pg_catalog.varbit",
         2951 => "pg_catalog.uuid[]",
+        3220 => "pg_catalog.pg_lsn",
         3614 => "pg_catalog.tsvector",
         3615 => "pg_catalog.tsquery",
         3807 => "pg_catalog.jsonb[]",
@@ -66,6 +75,15 @@ pub fn canonical_long_tail_pg_type_name(raw: &str) -> Option<String> {
         .or_else(|| lower.strip_prefix("public."))
         .unwrap_or(&lower);
     let exact: &'static str = match norm {
+        "name" => "pg_catalog.name",
+        "point" => "pg_catalog.point",
+        "lseg" => "pg_catalog.lseg",
+        "path" => "pg_catalog.path",
+        "box" => "pg_catalog.box",
+        "polygon" => "pg_catalog.polygon",
+        "line" => "pg_catalog.line",
+        "circle" => "pg_catalog.circle",
+        "pg_lsn" => "pg_catalog.pg_lsn",
         "macaddr" => "pg_catalog.macaddr",
         "macaddr8" => "pg_catalog.macaddr8",
         "interval" => "pg_catalog.interval",
@@ -119,21 +137,15 @@ pub fn canonical_long_tail_pg_type_name(raw: &str) -> Option<String> {
     Some(exact.to_string())
 }
 
+#[inline]
+fn explicit_pg_type_name(field: &Field) -> Option<String> {
+    field.metadata().get(PG_TYPE_NAME_META_KEY).and_then(|r| canonical_long_tail_pg_type_name(r))
+}
+
 /// Resolves a long-tail PostgreSQL type name from `deltaring:pg_type` or `deltaring:pg_oid` metadata.
 pub fn long_tail_pg_type(field: &Field) -> Option<String> {
-    if let Some(ty) = field
-        .metadata()
-        .get(PG_TYPE_NAME_META_KEY)
-        .and_then(|raw| canonical_long_tail_pg_type_name(raw))
-    {
-        return Some(ty);
-    }
-    field
-        .metadata()
-        .get(PG_OID_META_KEY)
-        .and_then(|v| v.parse::<u32>().ok())
-        .and_then(long_tail_pg_oid_type)
-        .map(str::to_string)
+    if let Some(ty) = explicit_pg_type_name(field) { return Some(ty); }
+    field.metadata().get(PG_OID_META_KEY).and_then(|v| v.parse::<u32>().ok()).and_then(long_tail_pg_oid_type).map(str::to_string)
 }
 
 /// Resolves the explicit `::...` cast suffix for a PostgreSQL text SQL literal, honoring target
@@ -164,13 +176,7 @@ pub(crate) fn pg_text_literal_cast_suffix(
         return Cow::Owned(format!("::{ty}"));
     }
     if target_field.is_some() && eff_oid.is_some_and(|oid| oid >= 16_384) {
-        if let Some(ty) = field
-            .metadata()
-            .get(PG_TYPE_NAME_META_KEY)
-            .and_then(|raw| canonical_long_tail_pg_type_name(raw))
-        {
-            return Cow::Owned(format!("::{ty}"));
-        }
+        if let Some(ty) = explicit_pg_type_name(field) { return Cow::Owned(format!("::{ty}")); }
     }
     use DataType as D;
     Cow::Borrowed(match field.data_type() {
@@ -188,14 +194,11 @@ pub(crate) fn pg_text_literal_cast_suffix(
 /// (`JSONB`, `BIGINT`, `INET`), while preserving long-tail PG OIDs that `field_to_pg_sql` created verbatim.
 pub(crate) fn normalize_pg_created_field(f: &Field) -> Field {
     let mut meta = f.metadata().clone();
-    let keep_oid = extract_logical_type(f).is_none()
-        && meta
-            .get(PG_OID_META_KEY)
-            .and_then(|v| v.parse::<u32>().ok())
-            .is_some_and(|oid| long_tail_pg_oid_type(oid).is_some());
-    if !keep_oid {
-        meta.remove(PG_OID_META_KEY);
-    }
+    let keep_oid = meta.get(PG_OID_META_KEY).and_then(|v| v.parse::<u32>().ok()).is_some_and(|oid| {
+        long_tail_pg_oid_type(oid).is_some()
+            && (extract_logical_type(f).is_none() || matches!(oid, 600..=604 | 628 | 718))
+    });
+    if !keep_oid { meta.remove(PG_OID_META_KEY); }
     Field::new(f.name(), f.data_type().clone(), f.is_nullable()).with_metadata(meta)
 }
 
@@ -226,13 +229,7 @@ pub(crate) fn target_cast_type(batch_field: &Field, target_field: Option<&Field>
         return Ok(ty);
     }
     if target_field.is_some() && eff_oid.is_some_and(|oid| oid >= 16_384) {
-        if let Some(ty) = batch_field
-            .metadata()
-            .get(PG_TYPE_NAME_META_KEY)
-            .and_then(|raw| canonical_long_tail_pg_type_name(raw))
-        {
-            return Ok(ty);
-        }
+        if let Some(ty) = explicit_pg_type_name(batch_field) { return Ok(ty); }
     }
     field_to_pg_sql(eff)
 }
@@ -257,6 +254,9 @@ pub(crate) fn validate_txn_label(label: &str) -> Result<&str, PgWalError> {
 /// Maps an Arrow [`Field`] (honoring [`LogicalType`] & long-tail PG metadata) to its PostgreSQL DDL type.
 pub fn field_to_pg_sql(field: &Field) -> Result<String, PgWalError> {
     use DataType as D;
+    if let Some(ty) = long_tail_pg_type(field) {
+        return Ok(ty);
+    }
     if let Some(lt) = extract_logical_type(field) {
         return Ok(match lt {
             LogicalType::Varchar(n) => format!("VARCHAR({})", n.max(1)),
@@ -274,9 +274,6 @@ pub fn field_to_pg_sql(field: &Field) -> Result<String, PgWalError> {
                 _ => "TEXT".into(),
             },
         });
-    }
-    if let Some(ty) = long_tail_pg_type(field) {
-        return Ok(ty);
     }
     Ok(match field.data_type() {
         D::Boolean => "BOOLEAN".into(),

@@ -16,6 +16,11 @@ use crate::pg_wal::pg_copy_binary::normalize_copy_schema;
 use crate::pg_wal::tuple_text_builder::decode_text_rows_columnar;
 use crate::pg_wal::wire::PgWalError;
 
+/// Upper bound on rows buffered in memory per decoded text COPY batch.
+pub const MAX_TEXT_COPY_BATCH_ROWS: usize = 4096;
+/// Upper bound on approximate buffered text COPY bytes before forcing an eager batch flush (`4 MiB`).
+pub const MAX_TEXT_COPY_BUFFERED_BYTES: usize = 4 * 1024 * 1024;
+
 /// Streaming PostgreSQL `COPY ... TO STDOUT (FORMAT text)` fallback decoder.
 pub struct PgCopyTextDecoder {
     view_schema: SchemaRef,
@@ -24,6 +29,7 @@ pub struct PgCopyTextDecoder {
     batch_rows: usize,
     line_buf: Vec<u8>,
     rows: Vec<Vec<Option<Vec<u8>>>>,
+    buffered_bytes: usize,
     done: bool,
 }
 
@@ -34,9 +40,10 @@ impl PgCopyTextDecoder {
             view_schema: normalize_copy_schema(&schema, true),
             out_schema: normalize_copy_schema(&schema, use_string_view),
             use_string_view,
-            batch_rows: batch_rows.max(1),
+            batch_rows: batch_rows.clamp(1, MAX_TEXT_COPY_BATCH_ROWS),
             line_buf: Vec::new(),
             rows: Vec::new(),
+            buffered_bytes: 0,
             done: false,
         }
     }
@@ -50,8 +57,14 @@ impl PgCopyTextDecoder {
             let line = &self.line_buf[start..start + rel];
             start += rel + 1;
             if line == b"\\." { self.done = true; break; }
-            self.rows.push(line.split(|&b| b == b'\t').map(unescape_copy_field).collect());
-            if self.rows.len() >= self.batch_rows { self.flush_batch(out)?; }
+            let row: Vec<Option<Vec<u8>>> = line.split(|&b| b == b'\t').map(unescape_copy_field).collect();
+            self.buffered_bytes = self
+                .buffered_bytes
+                .saturating_add(line.len().saturating_add(row.len().saturating_mul(24)));
+            self.rows.push(row);
+            if self.rows.len() >= self.batch_rows || self.buffered_bytes >= MAX_TEXT_COPY_BUFFERED_BYTES {
+                self.flush_batch(out)?;
+            }
         }
         if start > 0 { self.line_buf.drain(..start); }
         Ok(())
@@ -62,7 +75,11 @@ impl PgCopyTextDecoder {
         if !self.done && !self.line_buf.is_empty() {
             let line = std::mem::take(&mut self.line_buf);
             if line != b"\\." {
-                self.rows.push(line.split(|&b| b == b'\t').map(unescape_copy_field).collect());
+                let row: Vec<Option<Vec<u8>>> = line.split(|&b| b == b'\t').map(unescape_copy_field).collect();
+                self.buffered_bytes = self
+                    .buffered_bytes
+                    .saturating_add(line.len().saturating_add(row.len().saturating_mul(24)));
+                self.rows.push(row);
             }
         }
         if !self.rows.is_empty() { self.flush_batch(out)?; }
@@ -71,6 +88,7 @@ impl PgCopyTextDecoder {
 
     fn flush_batch(&mut self, out: &mut Vec<DeltaBatch>) -> Result<(), PgWalError> {
         let rows = std::mem::take(&mut self.rows);
+        self.buffered_bytes = 0;
         let mut batch = decode_text_rows_columnar(&self.view_schema, &rows, 0, 0, 0, 0, 0, 0)?;
         if !self.use_string_view {
             let cols: Vec<ArrayRef> = batch.payload.columns().iter().map(|col| match col.data_type() {

@@ -38,8 +38,8 @@ pub struct ConsumerInfo {
     pub stream_name: String, pub name: String, pub durable_name: String,
     pub ack_policy: String, pub ack_wait_ns: u64,
     pub deliver_subject: Option<String>, pub filter_subject: Option<String>,
-    pub delivered_stream_seq: u64, pub ack_floor_stream_seq: u64,
-    pub ack_floor_consumer_seq: u64, pub num_pending: u64,
+    pub filter_subjects: Vec<String>, pub delivered_stream_seq: u64,
+    pub ack_floor_stream_seq: u64, pub ack_floor_consumer_seq: u64, pub num_pending: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -204,16 +204,13 @@ pub(crate) fn fetch_partitions_multi_decoded(
                         }
                     }
                 }
-                Err(e) if attempt < 3 => {
+                Err(_) if attempt < 3 => {
                     cluster.conns.remove(&lid);
                     for (t, p, o, _) in items {
                         if !refresh_topics.contains(&t) {
                             refresh_topics.push(t.clone());
                         }
                         retry_targets.push((t, p, o));
-                    }
-                    if attempt == 2 {
-                        return Err(e);
                     }
                 }
                 Err(e) => {

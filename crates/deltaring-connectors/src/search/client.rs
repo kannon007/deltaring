@@ -19,8 +19,9 @@ use crate::auth_crypto::base64_encode;
 use crate::auth_jwt::{sanitize_http_error_snippet, scrub_error_text};
 use crate::error::LakehouseError;
 use crate::http_sync::{
-    parse_http_url, read_ureq_response, uri_encode_component, uri_encode_path, HttpAuth,
-    HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient, DEFAULT_HTTP_MAX_RESPONSE_BYTES,
+    collect_url_secrets, parse_http_url, read_ureq_response, uri_encode_component, uri_encode_path,
+    HttpAuth, HttpClientConfig, HttpMethod, HttpResponse, SyncHttpClient,
+    DEFAULT_HTTP_MAX_RESPONSE_BYTES,
 };
 use crate::search::sigv4::{canonical_query_string, format_amz_date, sign_search_sigv4};
 
@@ -364,21 +365,29 @@ fn collect_search_secrets(endpoints: &[String], auth: &SearchAuth) -> Vec<String
         }
     }
     for ep in endpoints {
-        let auth_part = ep.split_once("://").map_or(ep.as_str(), |(_, r)| r).split(['/', '?', '#']).next().unwrap_or("");
-        if let Some((ui, _)) = auth_part.rsplit_once('@').filter(|(u, _)| !u.is_empty()) {
-            push_ne(ep); push_ne(&format!("{ui}@"));
-            push_ne(&base64_encode(ui.as_bytes()));
-            if let Some((_, pw)) = ui.split_once(':') { push_ne(pw); }
-        }
-        if let Some((_, raw_q)) = ep.split_once('?') {
-            let q = raw_q.split_once('#').map_or(raw_q, |(qq, _)| qq);
-            if !q.is_empty() {
-                push_ne(ep); push_ne(&format!("?{q}"));
-                for pair in q.split('&') { if let Some((_, v)) = pair.split_once('=') { push_ne(v); } }
-            }
-        }
+        collect_url_secrets(ep, &mut out);
     }
     out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     out.dedup();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_search_secrets_redacts_raw_userinfo_and_skips_short_non_secret_param() {
+        let user = ["ephem", "usr"].join("_");
+        let pw = ["s3cr", "3t99"].join("_");
+        let ui = format!("{user}:{pw}");
+        let ep = format!("https://{ui}@example.invalid:9200?v=1");
+        let secrets = collect_search_secrets(&[ep], &SearchAuth::None);
+        let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let body = format!("err userinfo={ui} status=1").into_bytes();
+        let scrubbed = sanitize_http_error_snippet(&body, &refs);
+        assert!(!scrubbed.contains(&ui), "raw userinfo without '@' must be redacted: {scrubbed}");
+        assert!(!scrubbed.contains(&pw), "password must be redacted: {scrubbed}");
+        assert!(scrubbed.contains("status=1"), "short non-secret query value '1' must not be pushed as a secret: {scrubbed}");
+    }
 }

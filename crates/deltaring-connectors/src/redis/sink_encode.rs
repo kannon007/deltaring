@@ -234,13 +234,14 @@ fn encode_row(
                 args.extend_from_slice(&[b"MAXLEN", b"~", ml.as_bytes()]);
             }
             args.push(b"*");
-            if is_delete && !ef.has_op {
+            if is_delete {
                 args.extend_from_slice(&[b"_op", b"-1"]);
             }
             if ef.names.is_empty() && !is_delete {
                 args.extend_from_slice(&[b"_row", b"1"]);
             } else {
                 for (f, v) in ef.names.iter().zip(ef.vals.iter()) {
+                    if is_delete && *f == b"_op" { continue; }
                     args.push(f);
                     args.push(v.as_bytes());
                 }
@@ -308,4 +309,39 @@ fn resolve_row_key(
     }
     let _ = write!(out, "{}:{txn_label}:{row_seq}", ctx.table_id.name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use arrow_array::{Int64Array, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+
+    #[test]
+    fn stream_delete_overrides_user_op_insert() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("_op", DataType::Utf8, false),
+        ]));
+        let rb = RecordBatch::try_new(schema, vec![
+            Arc::new(Int64Array::from(vec![7])),
+            Arc::new(StringArray::from(vec!["insert"])),
+        ]).unwrap();
+        let cfg = RedisSinkConfig {
+            host: "127.0.0.1".into(), port: 6379, username: None, password: None, db: 0,
+            cluster_mode: false, data_type: RedisSinkDataType::Stream, key_template: "ev:{id}".into(),
+            stream_key: Some("events".into()), stream_maxlen: None, ttl_seconds: None,
+            pipeline_batch: 64, max_pipeline_bytes: 65_536, drop_column_policy: Default::default(),
+            require_exact_once: false, connect_timeout_ms: 100, io_timeout_ms: 100, tls: None,
+        };
+        let tid = TableId::new("redis", "events");
+        let ctx = RedisEncodeCtx { cfg: &cfg, table_id: &tid, pk_columns: &[], key_segments: &[], is_cluster: false };
+        let (cmds, rows) = encode_staged_ops(&ctx, "lbl1", &[StagedOp::DeleteByKey(rb)]).unwrap();
+        assert_eq!(rows, 1);
+        let PreparedCommands::Standalone(chunks) = cmds else { panic!("expected standalone") };
+        let wire = String::from_utf8(chunks[0].0.clone()).unwrap();
+        assert!(wire.contains("_op\r\n$2\r\n-1\r\n"), "delete must emit _op=-1: {wire:?}");
+        assert!(!wire.contains("insert"), "user _op=insert must be stripped on delete: {wire:?}");
+    }
 }

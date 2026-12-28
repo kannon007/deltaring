@@ -71,6 +71,10 @@ impl KafkaMultiplexedCdcStream {
         schema: SchemaRef,
         resume_cursor: Option<&OpaqueCursor>,
     ) -> Result<Self, ConnectorError> {
+        let _ = i32::try_from(cfg.fetch_max_bytes)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_bytes exceeds i32::MAX".into()))?;
+        let _ = i32::try_from(cfg.fetch_max_wait_ms)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_wait_ms exceeds i32::MAX".into()))?;
         let mut cluster = KafkaClusterClient::new(cfg.cluster.clone());
         let _ = cluster.refresh_metadata(Some(&cfg.topics))?;
         let is_resuming = resume_cursor.is_some_and(|c| !c.raw_bytes().is_empty() || !c.meta_bytes().is_empty());
@@ -174,10 +178,14 @@ impl KafkaMultiplexedCdcStream {
                 .unwrap_or(0);
             rotated.push((topic.clone(), *partition, fetch_off));
         }
+        let fetch_max_bytes = i32::try_from(self.cfg.fetch_max_bytes)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_bytes exceeds i32::MAX".into()))?;
+        let fetch_max_wait_ms = i32::try_from(self.cfg.fetch_max_wait_ms)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_wait_ms exceeds i32::MAX".into()))?;
         let fetched = self.cluster.fetch_partitions_decoded(
             &rotated,
-            self.cfg.fetch_max_bytes as i32,
-            self.cfg.fetch_max_wait_ms as i32,
+            fetch_max_bytes,
+            fetch_max_wait_ms,
             self.cfg.read_committed,
         )?;
         for (topic, partition, _resp, dec) in fetched {
@@ -619,5 +627,30 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         drop(cdc);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn cdc_connect_rejects_u32_fetch_param_overflow() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let cfg = KafkaSourceRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec!["127.0.0.1:1".into()], client_id: "t".into(), sasl: None,
+                connect_timeout: Duration::from_millis(50), io_timeout: Duration::from_millis(50), tls: None,
+            },
+            topics: vec!["orders".into()], start_offset: KafkaStartOffset::Earliest,
+            read_committed: false, pk_columns: vec!["id".into()], fetch_max_bytes: u32::MAX,
+            fetch_max_wait_ms: 10, metadata_refresh_interval: Duration::from_secs(60), pipeline_id: 1,
+        };
+        assert!(matches!(
+            KafkaMultiplexedCdcStream::connect(cfg.clone(), Arc::new(JsonlCodec), Arc::clone(&schema), None),
+            Err(ConnectorError::InvalidInput(_))
+        ));
+        let mut bad_wait = cfg;
+        bad_wait.fetch_max_bytes = 4096;
+        bad_wait.fetch_max_wait_ms = u32::MAX;
+        assert!(matches!(
+            KafkaMultiplexedCdcStream::connect(bad_wait, Arc::new(JsonlCodec), schema, None),
+            Err(ConnectorError::InvalidInput(_))
+        ));
     }
 }

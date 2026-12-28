@@ -259,15 +259,17 @@ impl RedisCdcStream {
             let mut pj_emitted = 0usize;
             for (fk, fv) in &kv_pairs {
                 let Some(fname) = fk.as_str() else { dirty = true; continue; };
+                let fv_str = fv.as_str();
+                if fv_str.is_none() { dirty = true; }
                 if let Some(ref mut pj) = payload_json {
                     if pj_emitted > 0 { pj.push(b','); }
                     pj_emitted += 1;
                     write_json_escaped(pj, fname);
                     pj.push(b':');
-                    write_json_escaped(pj, fv.as_str().unwrap_or(""));
+                    match fv_str { Some(s) => write_json_escaped(pj, s), None => pj.extend_from_slice(b"null") }
                 }
                 if fname == self.cfg.op_field {
-                    let (w, k) = parse_stream_op(fv.as_str().unwrap_or(""));
+                    let (w, k) = parse_stream_op(fv_str.unwrap_or(""));
                     z_w = w;
                     rk = k;
                 }
@@ -374,4 +376,58 @@ fn push_corrupt_row(builder: &mut RowBatchBuilder, z_weights: &mut Vec<i32>, row
 pub(crate) fn parse_stream_id(raw: &str) -> Option<(u64, u64)> {
     let (ms_s, seq_s) = raw.trim().split_once('-')?;
     Some((ms_s.parse::<u64>().ok()?, seq_s.parse::<u64>().ok()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use arrow_array::StringViewArray;
+
+    #[test]
+    fn non_utf8_stream_value_sets_dlq_mask_and_writes_json_null() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 1024];
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 { break; }
+                let resp: &[u8] = if buf[..n].windows(5).any(|w| w.eq_ignore_ascii_case(b"HELLO")) {
+                    b"-ERR unknown command\r\n"
+                } else {
+                    b"+OK\r\n"
+                };
+                if s.write_all(resp).is_err() { break; }
+                let _ = s.flush();
+            }
+        });
+        let cfg = RedisSourceConfig {
+            host: addr.ip().to_string(), port: addr.port(), username: None, password: None, db: 0,
+            cluster_mode: false, mode: deltaring_connector::RedisSourceMode::StreamCdc,
+            key_pattern: "*".into(), streams: vec!["s1".into()], op_field: "_op".into(),
+            scan_count: 100, pipeline_batch: 10, xread_block_ms: 0, namespace: "redis".into(),
+            table: "s1".into(), schema: Vec::new(), pk_columns: vec!["_id".into()],
+            connect_timeout_ms: 2_000, io_timeout_ms: 2_000, tls: None,
+        };
+        let mut cdc = RedisCdcStream::connect(&cfg, 1, &[], None, Duration::from_millis(50)).unwrap();
+        let entries = vec![RespValue::Array(vec![
+            RespValue::BulkString(b"1-0".to_vec()),
+            RespValue::Array(vec![
+                RespValue::BulkString(b"bad".to_vec()),
+                RespValue::BulkString(vec![0xFF, 0xFE]),
+            ]),
+        ])];
+        cdc.decode_stream_entries("s1", entries).unwrap();
+        let pb = cdc.pending_batches.pop_front().unwrap();
+        assert!(!pb.batch.batch.is_row_valid(0), "non-UTF-8 stream value must set dlq_mask");
+        let pj = pb.batch.batch.payload.column_by_name("_payload").unwrap()
+            .as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(pj.value(0), r#"{"bad":null}"#);
+        drop(cdc);
+        let _ = h.join();
+    }
 }

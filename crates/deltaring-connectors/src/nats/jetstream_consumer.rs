@@ -44,6 +44,8 @@ struct ConsumerCfgWire {
     deliver_subject: Option<String>,
     #[serde(default)]
     filter_subject: Option<String>,
+    #[serde(default)]
+    filter_subjects: Vec<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -113,10 +115,16 @@ pub fn validate_existing_pull_consumer(
             info.name, info.stream_name, info.ack_policy
         )));
     }
-    if info.filter_subject.as_deref() != Some(expected_filter_subject) {
+    let subject_ok = info.filter_subjects.is_empty()
+        && if expected_filter_subject == ">" {
+            info.filter_subject.as_deref().unwrap_or(">") == ">"
+        } else {
+            info.filter_subject.as_deref() == Some(expected_filter_subject)
+        };
+    if !subject_ok {
         return Err(ConnectorError::PreflightRejected(format!(
-            "NATS consumer '{}' on stream '{}' has filter_subject={:?} (expected {:?})",
-            info.name, info.stream_name, info.filter_subject, expected_filter_subject
+            "NATS consumer '{}' on stream '{}' has filter_subject={:?}, filter_subjects={:?} (expected {:?})",
+            info.name, info.stream_name, info.filter_subject, info.filter_subjects, expected_filter_subject
         )));
     }
     Ok(())
@@ -227,9 +235,38 @@ pub(super) fn parse_consumer_info_resp(
         ack_wait_ns: cfg.ack_wait,
         deliver_subject: cfg.deliver_subject.filter(|s| !s.is_empty()),
         filter_subject: cfg.filter_subject.filter(|s| !s.is_empty()),
+        filter_subjects: cfg.filter_subjects.into_iter().filter(|s| !s.is_empty()).collect(),
         delivered_stream_seq: resp.delivered.as_ref().map_or(0, |d| d.stream_seq),
         ack_floor_stream_seq: resp.ack_floor.as_ref().map_or(0, |a| a.stream_seq),
         ack_floor_consumer_seq: resp.ack_floor.as_ref().map_or(0, |a| a.consumer_seq),
         num_pending: resp.num_pending,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_consumer_handles_wildcard_omitted_filter_and_rejects_filter_subjects() {
+        let base = ConsumerInfo {
+            stream_name: "S".into(), name: "C".into(), durable_name: "C".into(),
+            ack_policy: "explicit".into(), ..Default::default()
+        };
+        validate_existing_pull_consumer(&base, ">").expect("filter_subject=None valid for '>'");
+        assert!(validate_existing_pull_consumer(&base, "s.v1").is_err(), "None must reject narrower filter");
+
+        let mut with_multi = base.clone();
+        with_multi.filter_subjects = vec!["a".into()];
+        assert!(validate_existing_pull_consumer(&with_multi, ">").is_err(), "filter_subjects must reject");
+
+        let mut with_narrow = base;
+        with_narrow.filter_subject = Some("s.v1".into());
+        assert!(validate_existing_pull_consumer(&with_narrow, ">").is_err(), "narrower filter must reject '>'");
+
+        let raw = br#"{"stream_name":"S","name":"C","config":{"durable_name":"C","ack_policy":"explicit","filter_subjects":["a","b"]}}"#;
+        let parsed = parse_consumer_info_resp(raw, "CONSUMER.INFO", "S", "C", false).unwrap().unwrap();
+        assert_eq!(parsed.filter_subjects, vec!["a", "b"]);
+        assert!(validate_existing_pull_consumer(&parsed, ">").is_err());
+    }
 }

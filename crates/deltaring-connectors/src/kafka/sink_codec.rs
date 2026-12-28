@@ -32,13 +32,15 @@ pub(super) fn init_producer(
     match cfg.commit_mode {
         KafkaSinkCommitMode::Idempotent => cluster.init_idempotent_producer(),
         KafkaSinkCommitMode::Transactional => {
+            let txn_timeout_ms = i32::try_from(cfg.transaction_timeout_ms)
+                .map_err(|_| ConnectorError::InvalidInput("Kafka transaction_timeout_ms exceeds i32::MAX".into()))?;
             let txn_id = cfg.transactional_id.as_deref().ok_or_else(|| {
                 ConnectorError::InvalidInput("transactional Kafka sink requires transactional_id".into())
             })?;
             for attempt in 0..10 {
                 let (err, pid, epoch) = match cluster
                     .txn_coordinator_conn(txn_id)
-                    .and_then(|c| c.init_producer_id_v0(Some(txn_id), cfg.transaction_timeout_ms as i32))
+                    .and_then(|c| c.init_producer_id_v0(Some(txn_id), txn_timeout_ms))
                 {
                     Ok(v) => v,
                     Err(e) => { cluster.invalidate_txn_coordinator(txn_id); return Err(e); }
@@ -224,5 +226,21 @@ mod tests {
         assert_eq!(chunks[0].len(), 2);
         assert_eq!(chunks[1].len(), 2);
         assert_eq!(chunks[2].len(), 1);
+    }
+
+    #[test]
+    fn init_producer_rejects_transaction_timeout_ms_over_i32_max() {
+        let mut cluster = KafkaClusterClient::new(super::super::cluster::KafkaClusterConfig {
+            brokers: vec!["127.0.0.1:1".into()], client_id: "t".into(), sasl: None,
+            connect_timeout: Duration::from_millis(50), io_timeout: Duration::from_millis(50), tls: None,
+        });
+        let cfg = KafkaSinkRuntimeConfig {
+            cluster: cluster.cfg.clone(), topic: "orders".into(),
+            compression: super::super::record_batch::KafkaCompression::None,
+            commit_mode: KafkaSinkCommitMode::Transactional,
+            transactional_id: Some("tx1".into()), transaction_timeout_ms: u32::MAX,
+            key_columns: vec![], pipeline_id: 1,
+        };
+        assert!(matches!(init_producer(&mut cluster, &cfg), Err(ConnectorError::InvalidInput(_))));
     }
 }

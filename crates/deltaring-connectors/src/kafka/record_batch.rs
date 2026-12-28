@@ -157,7 +157,7 @@ pub fn decode_record_batches_v2(
             return Err(ConnectorError::Protocol(format!("invalid RecordBatch v2 length {batch_len_i32}")));
         }
         let batch_len = batch_len_i32 as usize;
-        if off + batch_len > raw.len() {
+        if off.checked_add(batch_len).is_none_or(|e| e > raw.len()) {
             if completed_batches == 0 {
                 out.batch_too_large_bytes = Some(12 + batch_len);
             }
@@ -180,6 +180,9 @@ pub fn decode_record_batches_v2(
 
         let attrs = read_i16(raw, &mut off)?;
         let last_offset_delta = read_i32(raw, &mut off)?;
+        if last_offset_delta < 0 {
+            return Err(ConnectorError::Protocol("negative RecordBatch last_offset_delta".into()));
+        }
         let base_ts = read_i64(raw, &mut off)?;
         let _max_ts = read_i64(raw, &mut off)?;
         let producer_id = read_i64(raw, &mut off)?;
@@ -262,12 +265,12 @@ pub fn decode_record_batches_v2(
 fn is_abort_control_marker(records_payload: &[u8]) -> bool {
     let mut roff = 0usize;
     let Ok(rec_len) = read_varint_signed(records_payload, &mut roff) else { return false };
-    if rec_len <= 0 || roff + (rec_len as usize) > records_payload.len() { return false; }
+    if rec_len <= 0 || roff.checked_add(rec_len as usize).is_none_or(|e| e > records_payload.len()) { return false; }
     roff += 1;
     if read_varint_signed(records_payload, &mut roff).is_err() { return false; }
     if read_varint_signed(records_payload, &mut roff).is_err() { return false; }
     let Ok(klen) = read_varint_signed(records_payload, &mut roff) else { return false };
-    if klen < 4 || roff + 4 > records_payload.len() { return false; }
+    if klen < 4 || roff.checked_add(4).is_none_or(|e| e > records_payload.len()) { return false; }
     i16::from_be_bytes([records_payload[roff + 2], records_payload[roff + 3]]) == 0
 }
 
@@ -339,11 +342,11 @@ fn decompress_snappy_into(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Connector
     let mut dec = snap::raw::Decoder::new();
     let decode_chunk = |dec: &mut snap::raw::Decoder, chunk: &[u8], out: &mut Vec<u8>| -> Result<(), ConnectorError> {
         let dlen = snap::raw::decompress_len(chunk).map_err(|e| ConnectorError::Protocol(format!("Snappy len failed: {e}")))?;
-        if (out.len() + dlen) as u64 > MAX_DECOMPRESSED_BATCH_BYTES {
-            return Err(ConnectorError::Protocol("Snappy RecordBatch exceeds 64 MiB safety limit".into()));
-        }
+        let total = out.len().checked_add(dlen)
+            .filter(|&t| (t as u64) <= MAX_DECOMPRESSED_BATCH_BYTES)
+            .ok_or_else(|| ConnectorError::Protocol("Snappy RecordBatch exceeds 64 MiB safety limit".into()))?;
         let start = out.len();
-        out.resize(start + dlen, 0);
+        out.resize(total, 0);
         let n = dec.decompress(chunk, &mut out[start..]).map_err(|e| ConnectorError::Protocol(format!("Snappy decompress failed: {e}")))?;
         out.truncate(start + n);
         Ok(())
@@ -354,7 +357,7 @@ fn decompress_snappy_into(raw: &[u8], out: &mut Vec<u8>) -> Result<(), Connector
             if pos + 4 > raw.len() { return Err(ConnectorError::Protocol("truncated Xerial Snappy chunk length".into())); }
             let clen = u32::from_be_bytes([raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]]) as usize;
             pos += 4;
-            if pos + clen > raw.len() { return Err(ConnectorError::Protocol("truncated Xerial Snappy chunk payload".into())); }
+            if pos.checked_add(clen).is_none_or(|e| e > raw.len()) { return Err(ConnectorError::Protocol("truncated Xerial Snappy chunk payload".into())); }
             decode_chunk(&mut dec, &raw[pos..pos + clen], out)?;
             pos += clen;
         }
@@ -381,6 +384,7 @@ fn read_varint_signed(buf: &[u8], off: &mut usize) -> Result<i64, ConnectorError
     loop {
         let b = *buf.get(*off).ok_or_else(|| ConnectorError::Protocol("truncated varint".into()))?;
         *off += 1;
+        if shift == 63 && b > 1 { return Err(ConnectorError::Protocol("varint overflow".into())); }
         zz |= u64::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 { break; }
         shift += 7;
@@ -428,5 +432,31 @@ mod tests {
         raw[17..21].copy_from_slice(&crc.to_be_bytes());
         let err = decode_record_batches_v2("orders", 0, &raw, false, &[]).expect_err("forged rec_count rejected");
         assert!(matches!(err, ConnectorError::Protocol(_)));
+    }
+
+    #[test]
+    fn negative_last_offset_delta_and_10th_byte_varint_overflow_rejected() {
+        let items = vec![(Some(b"k".as_slice()), Some(b"v".as_slice()), 1000)];
+        let mut raw = encode_record_batch_v2(1000, &items, &RecordBatchEncodeMeta::default()).unwrap();
+        raw[23..27].copy_from_slice(&(-5i32).to_be_bytes());
+        let crc = crc32c(&raw[21..]);
+        raw[17..21].copy_from_slice(&crc.to_be_bytes());
+        let err = decode_record_batches_v2("orders", 0, &raw, false, &[]).expect_err("negative last_offset_delta");
+        assert!(matches!(err, ConnectorError::Protocol(_)));
+
+        let mut bad_10th = [0x80u8; 10];
+        bad_10th[9] = 0x02;
+        let mut off = 0usize;
+        assert!(matches!(read_varint_signed(&bad_10th, &mut off), Err(ConnectorError::Protocol(_))));
+
+        let mut cont_10th = [0x80u8; 10];
+        cont_10th[9] = 0x80;
+        let mut off2 = 0usize;
+        assert!(matches!(read_varint_signed(&cont_10th, &mut off2), Err(ConnectorError::Protocol(_))));
+
+        let mut encoded = Vec::new();
+        push_varint_signed(&mut encoded, i64::MIN);
+        let mut off3 = 0usize;
+        assert_eq!(read_varint_signed(&encoded, &mut off3).unwrap(), i64::MIN);
     }
 }

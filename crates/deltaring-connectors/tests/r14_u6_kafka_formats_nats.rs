@@ -837,6 +837,7 @@ fn c_p0_10_consumer_validation_rejects_push_non_explicit_and_wrong_filter() {
         ack_wait_ns: 5_000_000_000,
         deliver_subject: None,
         filter_subject: Some("s.v1".into()),
+        filter_subjects: Vec::new(),
         delivered_stream_seq: 0,
         ack_floor_stream_seq: 0,
         ack_floor_consumer_seq: 0,

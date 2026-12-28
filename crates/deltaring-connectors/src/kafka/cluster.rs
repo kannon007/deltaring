@@ -184,13 +184,10 @@ impl KafkaClusterClient {
                         resp.error_code
                     )));
                 }
-                Err(e) if attempt < 3 => {
+                Err(_) if attempt < 3 => {
                     self.conns.remove(&leader);
                     let ts = [topic.to_string()];
                     let _ = self.refresh_metadata(Some(&ts));
-                    if attempt == 2 {
-                        return Err(e);
-                    }
                     thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
                 }
                 Err(e) => { self.conns.remove(&leader); return Err(e); }
@@ -326,7 +323,7 @@ impl KafkaClusterClient {
                                 }
                             } else if is_retriable_kafka_error(r.error_code) {
                                 self.conns.remove(&lid);
-                                if matches!(r.error_code, 7 | 20) {
+                                if matches!(r.error_code, 7 | 20 | 56) {
                                     ambiguous_retry_parts.insert(r.partition);
                                 }
                                 if attempt < 3 {
@@ -369,5 +366,119 @@ impl KafkaClusterClient {
             uncertain_partitions: ambiguous_retry_parts,
             result: Err(ConnectorError::Transport(format!("Kafka Produce retries exhausted for '{topic}'"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use super::*;
+    use super::super::wire_proto::push_kstr;
+
+    fn write_resp(s: &mut std::net::TcpStream, corr_id: i32, body: &[u8]) {
+        let mut f = Vec::with_capacity(8 + body.len());
+        f.extend_from_slice(&((4 + body.len()) as i32).to_be_bytes());
+        f.extend_from_slice(&corr_id.to_be_bytes());
+        f.extend_from_slice(body);
+        s.write_all(&f).unwrap();
+        s.flush().unwrap();
+    }
+
+    #[test]
+    fn produce_error_56_followed_by_duplicate_46_succeeds_and_fetch_uses_4_attempts() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port() as i32;
+        let stop = Arc::new(AtomicBool::new(false));
+        let prod_calls = Arc::new(AtomicUsize::new(0));
+        let fetch_calls = Arc::new(AtomicUsize::new(0));
+        let (stop_bg, prod_bg, fetch_bg) = (Arc::clone(&stop), Arc::clone(&prod_calls), Arc::clone(&fetch_calls));
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else { thread::sleep(Duration::from_millis(5)); continue; };
+                s.set_nonblocking(false).unwrap();
+                s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+                loop {
+                    let mut lb = [0u8; 4];
+                    if s.read_exact(&mut lb).is_err() { break; }
+                    let mut req = vec![0u8; i32::from_be_bytes(lb) as usize];
+                    if s.read_exact(&mut req).is_err() { break; }
+                    let api_key = i16::from_be_bytes([req[0], req[1]]);
+                    let corr_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    let mut body = Vec::new();
+                    match api_key {
+                        3 => {
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "127.0.0.1");
+                            body.extend_from_slice(&port.to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&(-1i16).to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            push_kstr(&mut body, "t");
+                            body.push(0);
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                        }
+                        0 => {
+                            let n = prod_bg.fetch_add(1, Ordering::Relaxed);
+                            let err: i16 = if n == 0 { 56 } else { 46 };
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "t");
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&err.to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&(-1i64).to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                        }
+                        1 => {
+                            let n = fetch_bg.fetch_add(1, Ordering::Relaxed);
+                            if n < 3 { break; } // drop socket on attempts 0, 1, 2
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            push_kstr(&mut body, "t");
+                            body.extend_from_slice(&1i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i16.to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&0i64.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes());
+                            body.extend_from_slice(&0i32.to_be_bytes()); // empty record bytes
+                        }
+                        _ => break,
+                    }
+                    write_resp(&mut s, corr_id, &body);
+                }
+            }
+        });
+        let mut cli = KafkaClusterClient::new(KafkaClusterConfig {
+            brokers: vec![addr.to_string()], client_id: "t".into(), sasl: None,
+            connect_timeout: Duration::from_secs(1), io_timeout: Duration::from_secs(1), tls: None,
+        });
+        let outcome = cli.produce_to_leaders_detailed(None, "t", &[(0, vec![])]);
+        assert!(outcome.result.is_ok(), "56 -> 46 must succeed: {:?}", outcome.result);
+        assert!(outcome.uncertain_partitions.is_empty());
+        assert_eq!(prod_calls.load(Ordering::Relaxed), 2);
+        let (_, dec) = cli.fetch_partition_decoded("t", 0, 0, 4096, 10, false).expect("4th attempt succeeds");
+        assert!(dec.records.is_empty());
+        assert_eq!(fetch_calls.load(Ordering::Relaxed), 4);
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
     }
 }

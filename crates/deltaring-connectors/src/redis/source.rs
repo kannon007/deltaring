@@ -45,15 +45,13 @@ struct RedisScanSplit {
     keys: Vec<String>,
 }
 
+const MAX_REDIS_SCAN_DEDUP_KEYS: usize = 262_144;
+
 /// Pure Safe-Rust Redis / Valkey `SCAN` snapshot & reconcile readback source (`ManagedBatchSource`).
 pub struct RedisSource {
-    cfg: RedisSourceConfig,
-    session: RedisSession,
-    pipeline_id: u32,
-    reconcile_mode: bool,
-    resolved_schema: Option<SchemaRef>,
-    epoch_seq: u64,
-    seen_scan_keys: HashSet<String>,
+    cfg: RedisSourceConfig, session: RedisSession, pipeline_id: u32,
+    reconcile_mode: bool, resolved_schema: Option<SchemaRef>,
+    epoch_seq: u64, seen_scan_keys: HashSet<String>,
 }
 
 impl RedisSource {
@@ -118,7 +116,8 @@ impl RedisSource {
             .ok_or_else(|| ConnectorError::Protocol("Redis SCAN returned malformed reply".into()))?;
         let keys_val = arr.pop().unwrap();
         let next_cur = arr[0].as_str().ok_or_else(|| ConnectorError::Protocol("Redis SCAN cursor not UTF-8".into()))?.to_string();
-        let keys = keys_val.into_array().unwrap_or_default().into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        let raw_keys = keys_val.into_array().ok_or_else(|| ConnectorError::Protocol("Redis SCAN keys not array".into()))?;
+        let keys = raw_keys.into_iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| ConnectorError::Protocol("Redis SCAN key not UTF-8".into()))).collect::<Result<Vec<_>, _>>()?;
         Ok((next_cur, keys))
     }
 
@@ -343,7 +342,11 @@ impl SplitEnumerator for RedisSource {
             loop {
                 let (next_cur, keys) = self.scan_page(&host, port, &st.scan_cursor, self.cfg.scan_count)?;
                 for k in keys {
-                    if self.seen_scan_keys.insert(k.clone()) {
+                    if !self.seen_scan_keys.contains(&k) {
+                        if self.seen_scan_keys.len() >= MAX_REDIS_SCAN_DEDUP_KEYS {
+                            return Err(ConnectorError::PreflightRejected(format!("Redis SCAN dedup set exceeded {MAX_REDIS_SCAN_DEDUP_KEYS} keys")));
+                        }
+                        self.seen_scan_keys.insert(k.clone());
                         collected.push(k);
                     }
                 }
@@ -389,5 +392,76 @@ impl SplitReader for RedisSource {
             if let Some(db) = maybe { batches.push(db); }
         }
         Ok(Box::new(batches.into_iter().map(Ok)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn mock_redis_scan_server(scan_reply: &'static [u8]) -> (String, u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let Ok((mut s, _)) = listener.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 1024];
+            loop {
+                let Ok(n) = s.read(&mut buf) else { break };
+                if n == 0 { break; }
+                let req = &buf[..n];
+                let resp: &[u8] = if req.windows(4).any(|w| w.eq_ignore_ascii_case(b"SCAN")) {
+                    scan_reply
+                } else if req.windows(5).any(|w| w.eq_ignore_ascii_case(b"HELLO")) {
+                    b"-ERR unknown command\r\n"
+                } else {
+                    b"+OK\r\n"
+                };
+                if s.write_all(resp).is_err() { break; }
+                let _ = s.flush();
+            }
+        });
+        (addr.ip().to_string(), addr.port(), h)
+    }
+
+    fn make_src_cfg(host: String, port: u16) -> RedisSourceConfig {
+        RedisSourceConfig {
+            host, port, username: None, password: None, db: 0, cluster_mode: false,
+            mode: RedisSourceMode::ScanHash, key_pattern: "*".into(), streams: Vec::new(),
+            op_field: "_op".into(), scan_count: 100, pipeline_batch: 100, xread_block_ms: 50,
+            namespace: "redis".into(), table: "t".into(), schema: Vec::new(), pk_columns: vec!["_key".into()],
+            connect_timeout_ms: 2_000, io_timeout_ms: 2_000, tls: None,
+        }
+    }
+
+    #[test]
+    fn scan_page_fails_closed_on_non_utf8_key() {
+        let reply = b"*2\r\n$1\r\n0\r\n*1\r\n$2\r\n\xff\xfe\r\n";
+        let (host, port, h) = mock_redis_scan_server(reply);
+        let mut src = RedisSource::from_config(&make_src_cfg(host.clone(), port), 1).unwrap();
+        let err = src.scan_page(&host, port, "0", 10).expect_err("non-UTF-8 key must fail closed");
+        assert!(matches!(err, ConnectorError::Protocol(ref m) if m.contains("UTF-8")), "unexpected err: {err}");
+        drop(src);
+        let _ = h.join();
+    }
+
+    #[test]
+    fn next_split_enforces_dedup_key_cap() {
+        let reply = b"*2\r\n$1\r\n0\r\n*1\r\n$12\r\noverflow_key\r\n";
+        let (host, port, h) = mock_redis_scan_server(reply);
+        let mut src = RedisSource::from_config(&make_src_cfg(host.clone(), port), 1).unwrap();
+        src.seen_scan_keys.reserve(MAX_REDIS_SCAN_DEDUP_KEYS);
+        for i in 0..MAX_REDIS_SCAN_DEDUP_KEYS { src.seen_scan_keys.insert(format!("k{i}")); }
+        let cur = SplitCursor(serde_json::to_vec(&RedisScanCursor {
+            nodes: vec![(host, port)], node_idx: 0, scan_cursor: "0".into(), next_split_id: 1, done: false,
+        }).unwrap());
+        let spec = TableSpec::new(TableId::new("redis", "t"), fallback_scan_schema(true, &[]), vec!["_key".into()]);
+        let err = src.next_split(&spec, Some(&cur), 10).expect_err("cap exceeded must fail closed");
+        assert!(matches!(err, ConnectorError::PreflightRejected(_)), "unexpected err: {err}");
+        drop(src);
+        let _ = h.join();
     }
 }

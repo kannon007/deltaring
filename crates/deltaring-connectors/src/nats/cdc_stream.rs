@@ -26,6 +26,8 @@ use super::jetstream::JetStreamClient;
 use super::wire::NatsConnectOptions;
 use super::NatsJetStreamCursor;
 
+const MAX_NATS_GAP_TRACKED: usize = 65_536;
+
 struct PendingCommitEntry {
     xid: u64,
     order_seq: u64,
@@ -147,6 +149,10 @@ impl MultiplexedCdcStream for NatsJetStreamCdcStream {
     fn next_event(&mut self) -> Result<Option<CdcEvent>, ConnectorError> {
         if let Some(ev) = self.pending_events.pop_front() {
             return Ok(Some(ev));
+        }
+        let gap_tracked = self.seen_committed.len().saturating_add(self.seen_in_flight.len());
+        if gap_tracked >= MAX_NATS_GAP_TRACKED || self.seen_committed_cseqs.len() >= MAX_NATS_GAP_TRACKED {
+            return Ok(None);
         }
         let pulled = self.js.pull_batch(
             &self.cfg.stream,
@@ -547,6 +553,82 @@ mod tests {
         cdc.js.ping().unwrap();
         assert_eq!(acks.load(Ordering::Relaxed), 4);
 
+        stop.store(true, Ordering::Relaxed);
+        drop(cdc);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn cdc_gap_tracking_cap_pauses_pulls_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let stop = Arc::new(AtomicBool::new(false));
+        let pulls = Arc::new(AtomicUsize::new(0));
+        let (stop_bg, pulls_bg) = (Arc::clone(&stop), Arc::clone(&pulls));
+        let srv = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut s = loop {
+                if stop_bg.load(Ordering::Relaxed) { return; }
+                if let Ok((sock, _)) = listener.accept() { break sock; }
+                thread::sleep(Duration::from_millis(5));
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let _ = s.write_all(b"INFO {\"server_id\":\"M\",\"version\":\"2.10.0\",\"proto\":1,\"max_payload\":1048576,\"headers\":true,\"jetstream\":true}\r\n");
+            let _ = s.flush();
+            let mut subs = std::collections::HashMap::<u64, String>::new();
+            let read_line = |io: &mut std::net::TcpStream| -> Option<String> {
+                let mut buf = Vec::new(); let mut b = [0u8; 1];
+                while !buf.ends_with(b"\r\n") { if io.read(&mut b).ok()? == 0 { return None; } buf.push(b[0]); }
+                buf.truncate(buf.len() - 2); String::from_utf8(buf).ok()
+            };
+            while !stop_bg.load(Ordering::Relaxed) {
+                let Some(line) = read_line(&mut s) else { break };
+                let t = line.trim();
+                if t.eq_ignore_ascii_case("PING") { let _ = s.write_all(b"PONG\r\n"); let _ = s.flush(); continue; }
+                if let Some(r) = t.strip_prefix("SUB ") {
+                    let p: Vec<&str> = r.split_whitespace().collect();
+                    if let [subj, sid] = p.as_slice() { if let Ok(id) = sid.parse::<u64>() { subs.insert(id, (*subj).into()); } }
+                } else if let Some(r) = t.strip_prefix("PUB ") {
+                    let p: Vec<&str> = r.split_whitespace().collect();
+                    let (subj, reply, len) = match p.as_slice() {
+                        [su, l] => (*su, None, l.parse::<usize>().unwrap_or(0)),
+                        [su, re, l] => (*su, Some(*re), l.parse::<usize>().unwrap_or(0)),
+                        _ => break,
+                    };
+                    let mut body = vec![0u8; len + 2];
+                    if s.read_exact(&mut body).is_err() { break; }
+                    let Some(rep) = reply else { continue };
+                    let Some(&sid) = subs.iter().find_map(|(k, v)| (v == rep).then_some(k)) else { continue };
+                    if subj.starts_with("$JS.API.CONSUMER.MSG.NEXT.") {
+                        pulls_bg.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                    let resp = if subj.starts_with("$JS.API.STREAM.INFO.") {
+                        r#"{"config":{"name":"S","subjects":["s.>"]},"state":{"messages":0,"first_seq":1,"last_seq":0}}"#
+                    } else {
+                        r#"{"stream_name":"S","name":"C","config":{"durable_name":"C","ack_policy":"explicit","filter_subject":"s.v1"}}"#
+                    };
+                    let _ = s.write_all(format!("MSG {rep} {sid} {}\r\n{resp}\r\n", resp.len()).as_bytes());
+                    let _ = s.flush();
+                }
+            }
+        });
+        let cfg = NatsSourceConfig {
+            servers: vec![addr], stream: "S".into(), subject: "s.v1".into(), durable_consumer: "C".into(),
+            auth_mode: NatsAuthMode::None, user: None, password: None, token: None,
+            namespace: "nats".into(), table: Some("S".into()), pk_columns: vec!["id".into()],
+            format: StreamFormatConfig::Jsonl { columns: vec![ColumnSpec::new("id", "i64", false)] },
+            batch_size: 10, ack_wait_ms: 5_000, connect_timeout_ms: 2_000, io_timeout_ms: 2_000, tls: None,
+        };
+        let mut cdc = NatsJetStreamSource::open_cdc_stream(&cfg, 1, &[], None, Duration::from_millis(50)).unwrap();
+        for seq in 2..(2 + MAX_NATS_GAP_TRACKED as u64) { cdc.seen_committed.insert(seq); }
+        assert!(cdc.next_event().unwrap().is_none());
+        assert_eq!(pulls.load(Ordering::Relaxed), 0);
+        cdc.seen_committed.clear();
+        for cseq in 2..(2 + MAX_NATS_GAP_TRACKED as u64) { cdc.seen_committed_cseqs.insert(cseq, cseq); }
+        assert!(cdc.next_event().unwrap().is_none());
+        assert_eq!(pulls.load(Ordering::Relaxed), 0);
         stop.store(true, Ordering::Relaxed);
         drop(cdc);
         let _ = srv.join();

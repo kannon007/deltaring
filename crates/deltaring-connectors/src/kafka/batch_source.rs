@@ -52,10 +52,20 @@ impl KafkaBatchSource {
         codec: Arc<dyn StreamFormatCodec>,
         schema: SchemaRef,
     ) -> Result<Self, ConnectorError> {
+        let _ = i32::try_from(cfg.fetch_max_bytes)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_bytes exceeds i32::MAX".into()))?;
+        let _ = i32::try_from(cfg.fetch_max_wait_ms)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_wait_ms exceeds i32::MAX".into()))?;
         let mut cluster = KafkaClusterClient::new(cfg.cluster.clone());
         let _ = cluster.refresh_metadata(Some(&cfg.topics))?;
         Ok(Self { cfg, cluster, codec, schema, epoch_counter: 1 })
     }
+}
+
+fn compute_chunk_end(start_off: i64, end_off: i64, target_rows: usize) -> i64 {
+    start_off
+        .saturating_add(i64::try_from(target_rows.max(1)).unwrap_or(i64::MAX))
+        .min(end_off)
 }
 
 impl SourceMetadata for KafkaBatchSource {
@@ -114,7 +124,6 @@ impl SplitEnumerator for KafkaBatchSource {
                 KafkaBatchEnumCursor { next_partition_idx: 0, next_offset: None, end_offsets, next_split_id: 1 }
             }
         };
-        let step = (target_rows.max(1)) as i64;
         while state.next_partition_idx < parts.len() {
             let p = parts[state.next_partition_idx];
             let end_off = state.end_offsets.get(&p).copied().unwrap_or(0);
@@ -127,7 +136,7 @@ impl SplitEnumerator for KafkaBatchSource {
                 state.next_offset = None;
                 continue;
             }
-            let chunk_end = (start_off + step).min(end_off);
+            let chunk_end = compute_chunk_end(start_off, end_off, target_rows);
             let split_payload = serde_json::to_vec(&KafkaBatchSplitPayload {
                 topic: topic.clone(),
                 partition: p,
@@ -163,13 +172,17 @@ impl SplitReader for KafkaBatchSource {
         let mut records = Vec::new();
         let mut next_off = info.start_offset;
         let mut empty_retries = 0usize;
+        let fetch_max_bytes = i32::try_from(self.cfg.fetch_max_bytes)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_bytes exceeds i32::MAX".into()))?;
+        let fetch_max_wait_ms = i32::try_from(self.cfg.fetch_max_wait_ms)
+            .map_err(|_| ConnectorError::InvalidInput("Kafka fetch_max_wait_ms exceeds i32::MAX".into()))?;
         while next_off < info.end_offset_excl {
             let (resp, dec) = self.cluster.fetch_partition_decoded(
                 &info.topic,
                 info.partition,
                 next_off,
-                self.cfg.fetch_max_bytes as i32,
-                self.cfg.fetch_max_wait_ms as i32,
+                fetch_max_bytes,
+                fetch_max_wait_ms,
                 self.cfg.read_committed,
             )?;
             let eff_wm = resp.effective_watermark(self.cfg.read_committed);
@@ -214,5 +227,40 @@ impl SplitReader for KafkaBatchSource {
         self.epoch_counter = self.epoch_counter.saturating_add(1);
         let cb = self.codec.decode_batch(&slices, &table.schema, self.cfg.pipeline_id, 1, ep)?;
         Ok(Box::new(std::iter::once(Ok(cb.batch))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::JsonlCodec;
+    use crate::kafka::cluster::KafkaClusterConfig;
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_connector::KafkaStartOffset;
+
+    #[test]
+    fn chunk_end_saturates_for_huge_target_rows_and_connect_rejects_u32_overflow() {
+        assert_eq!(compute_chunk_end(10, 50, usize::MAX), 50);
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let base_cfg = KafkaSourceRuntimeConfig {
+            cluster: KafkaClusterConfig {
+                brokers: vec!["127.0.0.1:1".into()], client_id: "t".into(), sasl: None,
+                connect_timeout: Duration::from_millis(50), io_timeout: Duration::from_millis(50), tls: None,
+            },
+            topics: vec!["orders".into()], start_offset: KafkaStartOffset::Earliest,
+            read_committed: false, pk_columns: vec!["id".into()], fetch_max_bytes: u32::MAX,
+            fetch_max_wait_ms: 10, metadata_refresh_interval: Duration::from_secs(60), pipeline_id: 1,
+        };
+        assert!(matches!(
+            KafkaBatchSource::connect(base_cfg.clone(), Arc::new(JsonlCodec), Arc::clone(&schema)),
+            Err(ConnectorError::InvalidInput(_))
+        ));
+        let mut bad_wait = base_cfg;
+        bad_wait.fetch_max_bytes = 4096;
+        bad_wait.fetch_max_wait_ms = u32::MAX;
+        assert!(matches!(
+            KafkaBatchSource::connect(bad_wait, Arc::new(JsonlCodec), schema),
+            Err(ConnectorError::InvalidInput(_))
+        ));
     }
 }

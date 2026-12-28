@@ -221,7 +221,6 @@ pub(crate) struct ExtractedFields<'a> {
     pub(crate) names: Vec<&'a [u8]>,
     pub(crate) vals: Vec<String>,
     pub(crate) null_names: Vec<&'a [u8]>,
-    pub(crate) has_op: bool,
 }
 
 pub(crate) fn validate_redis_write_op(op: &SinkWriteOp<'_>, dt: RedisSinkDataType) -> Result<(), ConnectorError> {
@@ -260,8 +259,8 @@ pub(crate) fn extract_non_null_fields<'a>(
     let schema = rb.schema_ref();
     let has_op_col = schema.index_of(ORDERED_OP_COLUMN).is_ok();
     let mask_excludes_op = changed_cols.is_some_and(|m| has_op_col && m.len() + 1 == rb.num_columns());
-    let (mut names, mut vals, mut null_names, mut has_op, mut data_idx) =
-        (Vec::with_capacity(rb.num_columns()), Vec::with_capacity(rb.num_columns()), Vec::new(), false, 0usize);
+    let (mut names, mut vals, mut null_names, mut data_idx) =
+        (Vec::with_capacity(rb.num_columns()), Vec::with_capacity(rb.num_columns()), Vec::new(), 0usize);
     for c in 0..rb.num_columns() {
         let name = schema.field(c).name();
         if name == ORDERED_OP_COLUMN { continue; }
@@ -274,14 +273,13 @@ pub(crate) fn extract_non_null_fields<'a>(
         }
         val_buf.clear();
         if write_arrow_cell_text(val_buf, rb.column(c).as_ref(), row)? {
-            if name == "_op" { has_op = true; }
             names.push(name.as_bytes());
             vals.push(val_buf.clone());
         } else {
             null_names.push(name.as_bytes());
         }
     }
-    Ok(ExtractedFields { names, vals, null_names, has_op })
+    Ok(ExtractedFields { names, vals, null_names })
 }
 
 pub(crate) fn write_row_json_zero_dom(out: &mut Vec<u8>, rb: &RecordBatch, row: usize) -> Result<(), ConnectorError> {

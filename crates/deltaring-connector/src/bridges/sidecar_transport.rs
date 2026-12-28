@@ -3,9 +3,9 @@
 //! `50ms`-sliced RPC timeout kill, and Linux `/proc/<pid>/status` RSS enforcement.
 
 use std::collections::VecDeque;
-use std::io::{BufReader, BufWriter, Read, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::io::{BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -20,6 +20,13 @@ use crate::bridges::sidecar_rpc::{SidecarControlReq, SidecarWriteKind};
 use crate::model::{ConnectorError, TableId};
 use crate::sink_api::SinkWriteOp;
 
+#[path = "sidecar_stdin.rs"]
+mod sidecar_stdin;
+
+use sidecar_stdin::{
+    broken_pipe_err, join_thread_bounded, ChildStdinWriter, KillChildOnDrop, SignalOnDrop,
+};
+
 pub const DEFAULT_SIDECAR_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_SIDECAR_MAX_RESPAWNS: u64 = 5;
 pub const DEFAULT_SIDECAR_MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -27,14 +34,13 @@ pub const DEFAULT_SIDECAR_MAX_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
 const RSS_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 const TERMINATE_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
 
-struct SignalOnDrop(SyncSender<()>);
-impl Drop for SignalOnDrop { fn drop(&mut self) { let _ = self.0.try_send(()); } }
-
-fn join_thread_bounded(handle: Option<JoinHandle<()>>, done: Option<Receiver<()>>, deadline: Instant) {
-    let Some(h) = handle else { return };
-    if done.is_none_or(|rx| rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).is_ok()) {
-        let _ = h.join();
-    }
+fn check_rss_exceeded(pid: u32, max_memory_bytes: Option<u64>, last_rss_check: &mut Option<Instant>) -> Option<SidecarError> {
+    let limit = max_memory_bytes?;
+    let now = Instant::now();
+    if last_rss_check.is_some_and(|prev| now.duration_since(prev) < RSS_CHECK_INTERVAL) { return None; }
+    *last_rss_check = Some(now);
+    read_child_rss_bytes(pid).filter(|&rss| rss > limit)
+        .map(|rss| SidecarError::MemoryLimitExceeded { rss_bytes: rss, limit_bytes: limit })
 }
 
 /// Encodes a [`SinkWriteOp`] into its sidecar control request + Arrow IPC [`DeltaBatch`].
@@ -110,7 +116,7 @@ pub struct ChildProcessSidecarTransport {
     stderr_thread: Option<JoinHandle<()>>,
     stderr_done: Option<Receiver<()>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
-    writer: Option<SidecarFrameWriter<BufWriter<ChildStdin>>>,
+    writer: Option<ChildStdinWriter>,
     rpc_timeout: Duration,
     max_memory_bytes: Option<u64>,
     last_rss_check: Option<Instant>,
@@ -152,15 +158,17 @@ impl ChildProcessSidecarTransport {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0000_0200);
         }
-        let mut child = cmd
+        let child = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| ConnectorError::Transport(format!("spawn sidecar failed: {e}")))?;
-        let stdin = child.stdin.take().ok_or_else(|| ConnectorError::Transport("missing sidecar stdin".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| ConnectorError::Transport("missing sidecar stdout".into()))?;
-        let stderr = child.stderr.take();
+        let mut child_guard = KillChildOnDrop::new(child);
+        let child_mut = child_guard.as_mut().expect("child guard active");
+        let stdin = child_mut.stdin.take().ok_or_else(|| ConnectorError::Transport("missing sidecar stdin".into()))?;
+        let stdout = child_mut.stdout.take().ok_or_else(|| ConnectorError::Transport("missing sidecar stdout".into()))?;
+        let stderr = child_mut.stderr.take();
 
         let (tx, rx) = mpsc::sync_channel::<Result<Option<SidecarFrame>, SidecarError>>(4);
         let (r_done_tx, r_done_rx) = mpsc::sync_channel::<()>(1);
@@ -212,15 +220,16 @@ impl ChildProcessSidecarTransport {
             }
         }
 
+        let writer = ChildStdinWriter::spawn(stdin, max_frame)?;
         Ok(Self {
-            child,
+            child: child_guard.disarm(),
             rx: Some(rx),
             reader_thread: Some(reader_thread),
             reader_done: Some(r_done_rx),
             stderr_thread,
             stderr_done,
             stderr_tail,
-            writer: Some(SidecarFrameWriter::with_max_frame_bytes(BufWriter::new(stdin), max_frame)),
+            writer: Some(writer),
             rpc_timeout: limits.rpc_timeout.max(Duration::from_millis(10)),
             max_memory_bytes: limits.max_memory_bytes,
             last_rss_check: None,
@@ -235,17 +244,9 @@ impl ChildProcessSidecarTransport {
     }
 
     fn check_rss_limit(&mut self) -> Result<(), SidecarError> {
-        let Some(limit) = self.max_memory_bytes else { return Ok(()); };
-        let now = Instant::now();
-        if self.last_rss_check.is_some_and(|prev| now.duration_since(prev) < RSS_CHECK_INTERVAL) {
-            return Ok(());
-        }
-        self.last_rss_check = Some(now);
-        if let Some(rss) = read_child_rss_bytes(self.child.id()) {
-            if rss > limit {
-                self.terminate();
-                return Err(SidecarError::MemoryLimitExceeded { rss_bytes: rss, limit_bytes: limit });
-            }
+        if let Some(err) = check_rss_exceeded(self.child.id(), self.max_memory_bytes, &mut self.last_rss_check) {
+            self.terminate();
+            return Err(err);
         }
         Ok(())
     }
@@ -254,22 +255,33 @@ impl ChildProcessSidecarTransport {
 impl SidecarTransport for ChildProcessSidecarTransport {
     fn write_frame(&mut self, frame: &SidecarFrame) -> Result<(), SidecarError> {
         self.check_rss_limit()?;
-        let Some(w) = self.writer.as_mut() else {
-            return Err(SidecarError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "sidecar transport terminated",
-            )));
+        let Some(mut w) = self.writer.take() else {
+            return Err(broken_pipe_err("sidecar transport terminated"));
         };
-        w.write_frame(frame)
+        let (pid, max_mem, timeout) = (self.child.id(), self.max_memory_bytes, self.rpc_timeout);
+        let res = w.write_frame(frame, timeout, &mut || {
+            check_rss_exceeded(pid, max_mem, &mut self.last_rss_check).map_or(Ok(()), Err)
+        });
+        self.writer = Some(w);
+        if matches!(res, Err(SidecarError::Timeout(_) | SidecarError::MemoryLimitExceeded { .. })) {
+            self.terminate();
+        }
+        res
     }
     fn flush(&mut self) -> Result<(), SidecarError> {
-        let Some(w) = self.writer.as_mut() else {
-            return Err(SidecarError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "sidecar transport terminated",
-            )));
+        self.check_rss_limit()?;
+        let Some(mut w) = self.writer.take() else {
+            return Err(broken_pipe_err("sidecar transport terminated"));
         };
-        w.flush()
+        let (pid, max_mem, timeout) = (self.child.id(), self.max_memory_bytes, self.rpc_timeout);
+        let res = w.flush(timeout, &mut || {
+            check_rss_exceeded(pid, max_mem, &mut self.last_rss_check).map_or(Ok(()), Err)
+        });
+        self.writer = Some(w);
+        if matches!(res, Err(SidecarError::Timeout(_) | SidecarError::MemoryLimitExceeded { .. })) {
+            self.terminate();
+        }
+        res
     }
     fn read_frame(&mut self) -> Result<Option<SidecarFrame>, SidecarError> {
         let deadline = Instant::now() + self.rpc_timeout;
@@ -294,11 +306,16 @@ impl SidecarTransport for ChildProcessSidecarTransport {
     fn terminate(&mut self) {
         if !self.terminated {
             self.terminated = true;
-            let _ = self.writer.take();
+            if let Some(w) = self.writer.as_mut() {
+                w.close_channel();
+            }
             let _ = self.rx.take();
             let _ = self.child.kill();
             let _ = self.child.wait();
             let deadline = Instant::now() + TERMINATE_JOIN_TIMEOUT;
+            if let Some(mut w) = self.writer.take() {
+                w.join_bounded(deadline);
+            }
             join_thread_bounded(self.reader_thread.take(), self.reader_done.take(), deadline);
             join_thread_bounded(self.stderr_thread.take(), self.stderr_done.take(), deadline);
         }
@@ -370,3 +387,46 @@ impl<R: Read + Send, W: Write + Send> SidecarTransport for StreamSidecarTranspor
 }
 
 pub type SidecarSpawner = Box<dyn FnMut() -> Result<Box<dyn SidecarTransport>, ConnectorError> + Send>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_pe_6_child_stdin_writer_times_out_when_child_stops_reading() {
+        if std::env::var_os("DR_R6_SLEEP_STDIN").is_some() {
+            thread::sleep(Duration::from_secs(10));
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let mut cmd = Command::new(exe);
+        cmd.args([
+            "--exact",
+            "bridges::sidecar_transport::tests::r6_pe_6_child_stdin_writer_times_out_when_child_stops_reading",
+            "--nocapture",
+        ])
+        .env("DR_R6_SLEEP_STDIN", "1");
+        let limits = SidecarLimits {
+            rpc_timeout: Duration::from_millis(120),
+            extra_envs: vec![("DR_R6_SLEEP_STDIN".into(), "1".into())],
+            ..SidecarLimits::default()
+        };
+        let mut tr = ChildProcessSidecarTransport::spawn_bounded(&mut cmd, &limits).unwrap();
+        let big = SidecarFrame::Control(vec![b'x'; 256 * 1024]);
+        let t0 = Instant::now();
+        let mut timed_out = false;
+        for _ in 0..32 {
+            match tr.write_frame(&big).and_then(|()| tr.flush()) {
+                Err(SidecarError::Timeout(_)) => {
+                    timed_out = true;
+                    break;
+                }
+                Ok(()) => continue,
+                Err(other) => panic!("expected Timeout when child ignores stdin, got {other:?}"),
+            }
+        }
+        assert!(timed_out, "expected ChildStdinWriter timeout against non-reading child");
+        assert!(t0.elapsed() < Duration::from_secs(5), "stdin write hung for {:?}", t0.elapsed());
+        tr.terminate();
+    }
+}

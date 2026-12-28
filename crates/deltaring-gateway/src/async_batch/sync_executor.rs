@@ -22,7 +22,9 @@ use deltaring_core::{CoreError, DeltaBatch, FrameKind};
 use deltaring_state::write_file_atomic;
 use serde_json::{Map, Value};
 
-use crate::async_batch::budget::{AsyncBatchConfig, OutputColumnType, SessionBudgetGuard};
+use crate::async_batch::budget::{
+    AsyncBatchConfig, OutputColumnType, SessionBudgetGuard, MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES,
+};
 use crate::async_batch::cache::{CachedResponse, InputHash128, L0DeterministicCache};
 use crate::async_batch::column::{
     attach_empty_output_column, attach_enriched_column, EncodedBatchKeys,
@@ -318,7 +320,10 @@ impl<P: SyncBatchCalloutProvider> SyncBatchCalloutExecutor<P> {
                 let next_idx = AtomicUsize::new(0);
                 let slots: Mutex<Vec<Option<ChunkOutcome>>> =
                     Mutex::new((0..granted.len()).map(|_| None).collect());
-                let workers = granted.len().min(self.config.max_in_flight_batches);
+                let workers = granted
+                    .len()
+                    .min(self.config.max_in_flight_batches)
+                    .min(MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES);
                 std::thread::scope(|s| {
                     for _ in 0..workers {
                         s.spawn(|| loop {

@@ -17,6 +17,7 @@ use crate::model::ConnectorError;
 
 fn d_batch_size() -> usize { 64 }
 fn d_max_in_flight() -> usize { 4 }
+pub const MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES: usize = 64;
 fn d_batch_timeout_ms() -> u64 { 5_000 }
 fn d_max_calls() -> u64 { 1_000 }
 fn d_max_items() -> u64 { 100_000 }
@@ -134,10 +135,13 @@ impl CalloutTransformConfig {
                 "transform.callout.batch_size must be in 1..=1024".into(),
             ));
         }
-        if self.max_in_flight_batches == 0 || self.batch_timeout_ms == 0 {
-            return Err(ConnectorError::InvalidInput(
-                "transform.callout max_in_flight_batches and batch_timeout_ms must be >= 1".into(),
-            ));
+        if self.max_in_flight_batches == 0
+            || self.max_in_flight_batches > MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES
+            || self.batch_timeout_ms == 0
+        {
+            return Err(ConnectorError::InvalidInput(format!(
+                "transform.callout max_in_flight_batches must be in 1..={MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES} and batch_timeout_ms >= 1"
+            )));
         }
         if self.response_field.trim().is_empty() {
             return Err(ConnectorError::InvalidInput(
@@ -165,5 +169,35 @@ pub(crate) fn push_callout_secrets<'a>(tx: Option<&'a TransformSpec>, out: &mut 
         if !h.as_str().is_empty() {
             out.push(h.as_str());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_pe_8_callout_config_rejects_max_in_flight_batches_above_cap() {
+        let mut cfg = CalloutTransformConfig {
+            url: ["https://", "callout.example.invalid/score"].concat(),
+            input_columns: vec!["sym".into()],
+            output_column: "score".into(),
+            output_type: CalloutOutputTypeSpec::Float64,
+            batch_size: 16,
+            max_in_flight_batches: MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES,
+            batch_timeout_ms: 500,
+            max_session_calls: 10,
+            max_session_items: 100,
+            degrade_policy: CalloutDegradePolicySpec::MarkDlq,
+            auth_header: None,
+            response_field: "values".into(),
+            cache_max_entries: 64,
+            cache_max_bytes: 1024,
+            replay_cache_path: None,
+            tls: None,
+        };
+        assert!(cfg.validate().is_ok());
+        cfg.max_in_flight_batches = MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES + 1;
+        assert!(cfg.validate().is_err());
     }
 }

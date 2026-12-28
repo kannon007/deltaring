@@ -71,16 +71,18 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
         source_table: &TableId,
         reason: String,
     ) -> Result<(), ConnectorError> {
+        let mut abort_ok = true;
         // Best-effort abort of Window-1 orphan & retry labels (_r1..=_rN) BEFORE removing the fence.
         if let Some(entry) = self.tables.get_mut(source_table) {
             if TransactionalTableSink::capabilities(&*entry.sink).commit_guarantee
                 == CommitGuarantee::TwoPhase
                 || self.ckpt.inflight_fence_for(entry.sink.table_id()).is_some()
             {
-                let _ = abort_window1_orphan_labels(
+                abort_ok = abort_window1_orphan_labels(
                     &mut *entry.sink, &self.ckpt, self.pipeline_id, entry.table_ord,
-                );
-                entry.needs_window1_abort = false;
+                )
+                .is_ok();
+                entry.needs_window1_abort = !abort_ok;
             }
         } else if let Some(target_sink_id) = self.route_to_table.get(source_table).cloned() {
             let owns_fence = self
@@ -93,10 +95,11 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
                         == CommitGuarantee::TwoPhase
                         || self.ckpt.inflight_fence_for(slot.sink.table_id()).is_some()
                     {
-                        let _ = abort_window1_orphan_labels(
+                        abort_ok = abort_window1_orphan_labels(
                             &mut *slot.sink, &self.ckpt, self.pipeline_id, slot.table_ord,
-                        );
-                        slot.needs_window1_abort = false;
+                        )
+                        .is_ok();
+                        slot.needs_window1_abort = !abort_ok;
                     }
                 }
             }
@@ -104,7 +107,7 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
 
         if let Some(sink_id) = self.sink_table_id_for_source(source_table).cloned() {
             let fence_key = sink_id.canonical_key();
-            if self.ckpt.inflight_fence_owner(&sink_id).is_none_or(|o| o == source_table) {
+            if abort_ok && self.ckpt.inflight_fence_owner(&sink_id).is_none_or(|o| o == source_table) {
                 self.ckpt.state.inflight_epoch_fences.remove(&fence_key);
                 self.ckpt.state.inflight_fence_owners.remove(&fence_key);
             }
@@ -301,5 +304,125 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             rep.acked_global_cursor = self.ckpt.state.global_min_cursor.clone();
         }
         Ok(rep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use arrow_schema::{DataType, Field, Schema};
+    use deltaring_state::MemStateStore;
+
+    use super::*;
+    use crate::coordinator::VoqConfig;
+    use crate::model::{InFlightEpochFence, SinkCapabilities, SourceCapabilities};
+    use crate::runner::checkpoint_store::MemorySyncCheckpointStore;
+    use crate::runner::voq_driver::RegisteredTableEntry;
+    use crate::schema_planner::TableSchemaPlan;
+    use crate::sink_api::{PreparedToken, SinkReceipt, SinkSchemaAdmin, SinkWriteOp};
+
+    struct FaultAbortSink {
+        table: TableId,
+        fail_abort: Arc<AtomicBool>,
+    }
+
+    impl SinkSchemaAdmin for FaultAbortSink {
+        fn capabilities(&self) -> SinkCapabilities {
+            SinkCapabilities {
+                commit_guarantee: CommitGuarantee::TwoPhase,
+                accepts_ordered_op_stream: false,
+                supports_upsert: true,
+                supports_delete_by_key: true,
+                supports_exact_keyless_delete: false,
+                supports_partial_column_update: false,
+                supports_partition_overwrite: false,
+                supports_online_ddl: true,
+                case_sensitive_identifiers: true,
+            }
+        }
+        fn inspect_table(&mut self, _table: &TableId) -> Result<Option<TableSpec>, ConnectorError> { Ok(None) }
+        fn apply_plan(&mut self, _table: &TableId, _plan: &TableSchemaPlan) -> Result<(), ConnectorError> { Ok(()) }
+    }
+
+    impl TransactionalTableSink for FaultAbortSink {
+        fn table_id(&self) -> &TableId { &self.table }
+        fn capabilities(&self) -> SinkCapabilities { SinkSchemaAdmin::capabilities(self) }
+        fn begin_epoch(&mut self, _l: &str, _e: u64, _m: WriteMode) -> Result<(), ConnectorError> { Ok(()) }
+        fn write_op(&mut self, _op: SinkWriteOp<'_>) -> Result<u64, ConnectorError> { Ok(0) }
+        fn prepare_epoch(&mut self, _l: &str, _e: u64) -> Result<PreparedToken, ConnectorError> {
+            Ok(PreparedToken(vec![]))
+        }
+        fn commit_epoch(&mut self, _t: &PreparedToken) -> Result<SinkReceipt, ConnectorError> {
+            Ok(SinkReceipt { sink_kind: "mock", epoch_or_version: 1, physical_rows_written: 0, skipped_duplicate: false })
+        }
+        fn abort_by_label(&mut self, _l: &str, _t: Option<&PreparedToken>) -> Result<(), ConnectorError> {
+            if self.fail_abort.load(Ordering::Acquire) {
+                Err(ConnectorError::Transport("injected abort failure".into()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn r6_pe_1_persist_quarantine_retains_fence_and_flag_until_abort_succeeds() {
+        let tid = TableId::new("public", "orders");
+        let key = tid.canonical_key();
+        let fail_abort = Arc::new(AtomicBool::new(true));
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let spec = TableSpec::new(tid.clone(), schema, vec!["id".into()]);
+        let store = Arc::new(MemStateStore::new());
+        let mut driver = MultiTableVoqDriver::new(
+            7,
+            SourceCapabilities::default(),
+            VoqConfig::default(),
+            store,
+            MemorySyncCheckpointStore::default(),
+        )
+        .unwrap();
+        driver.ckpt.state.inflight_epoch_fences.insert(
+            key.clone(),
+            InFlightEpochFence {
+                table: tid.clone(),
+                epoch_id: 2,
+                txn_label: "lbl_2".into(),
+                attempt: 1,
+                payload_hash: 99,
+                upper_cursor: None,
+                split_desc: None,
+                split_descs: Vec::new(),
+                split_cursor: None,
+            },
+        );
+        driver.ckpt.state.inflight_fence_owners.insert(key.clone(), tid.clone());
+        driver.voq.register_table(tid.clone(), None);
+        driver.tables.insert(
+            tid.clone(),
+            RegisteredTableEntry {
+                table_ord: 1,
+                source_caps: SourceCapabilities::default(),
+                source_spec: spec.clone(),
+                sink_spec: spec,
+                write_mode: WriteMode::Upsert,
+                needs_window1_abort: false,
+                sink: Box::new(FaultAbortSink {
+                    table: tid.clone(),
+                    fail_abort: Arc::clone(&fail_abort),
+                }),
+            },
+        );
+
+        driver.persist_quarantine(&tid, "boom".into()).unwrap();
+        assert!(driver.tables.get(&tid).unwrap().needs_window1_abort);
+        assert!(driver.ckpt.state.inflight_epoch_fences.contains_key(&key));
+        assert!(driver.ckpt.state.inflight_fence_owners.contains_key(&key));
+
+        fail_abort.store(false, Ordering::Release);
+        driver.persist_quarantine(&tid, "boom".into()).unwrap();
+        assert!(!driver.tables.get(&tid).unwrap().needs_window1_abort);
+        assert!(!driver.ckpt.state.inflight_epoch_fences.contains_key(&key));
+        assert!(!driver.ckpt.state.inflight_fence_owners.contains_key(&key));
     }
 }

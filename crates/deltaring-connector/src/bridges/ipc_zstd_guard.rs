@@ -41,6 +41,11 @@ fn validate_record_batch_buffers(
         }
         let slice = &body[off..end];
         if let Some(comp) = compression {
+            if comp.codec() != CompressionType::ZSTD {
+                return Err(SidecarError::MalformedSection(
+                    "unsupported compressed IPC codec (only ZSTD is stream-bounded)",
+                ));
+            }
             if slice.len() < 8 {
                 return Err(SidecarError::MalformedSection("truncated compressed IPC buffer header"));
             }
@@ -66,31 +71,26 @@ fn validate_record_batch_buffers(
                         limit: max_uncompressed,
                     });
                 }
-                let actual = if comp.codec() == CompressionType::ZSTD {
-                    let dec = zstd::stream::read::Decoder::new(&slice[8..])
-                        .map_err(|_| SidecarError::MalformedSection("invalid Zstd IPC buffer header"))?;
-                    let mut limited = dec.take((remaining as u64).saturating_add(1));
-                    let mut decoded = 0usize;
-                    loop {
-                        let n = limited
-                            .read(&mut scratch)
-                            .map_err(|_| SidecarError::MalformedSection("corrupt Zstd IPC buffer"))?;
-                        if n == 0 {
-                            break;
-                        }
-                        decoded = decoded.saturating_add(n);
-                        if decoded > remaining {
-                            return Err(SidecarError::FrameTooLarge {
-                                requested: total_uncompressed.saturating_add(decoded),
-                                limit: max_uncompressed,
-                            });
-                        }
+                let dec = zstd::stream::read::Decoder::new(&slice[8..])
+                    .map_err(|_| SidecarError::MalformedSection("invalid Zstd IPC buffer header"))?;
+                let mut limited = dec.take((remaining as u64).saturating_add(1));
+                let mut decoded = 0usize;
+                loop {
+                    let n = limited
+                        .read(&mut scratch)
+                        .map_err(|_| SidecarError::MalformedSection("corrupt Zstd IPC buffer"))?;
+                    if n == 0 {
+                        break;
                     }
-                    decoded.max(declared)
-                } else {
-                    declared
-                };
-                *total_uncompressed = total_uncompressed.saturating_add(actual);
+                    decoded = decoded.saturating_add(n);
+                    if decoded > remaining {
+                        return Err(SidecarError::FrameTooLarge {
+                            requested: total_uncompressed.saturating_add(decoded),
+                            limit: max_uncompressed,
+                        });
+                    }
+                }
+                *total_uncompressed = total_uncompressed.saturating_add(decoded.max(declared));
             }
         } else {
             let remaining = max_uncompressed.saturating_sub(*total_uncompressed);
@@ -177,4 +177,85 @@ pub(crate) fn prevalidate_ipc_stream_bounds(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, RecordBatch};
+    use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
+    use arrow_ipc::MetadataVersion;
+    use arrow_schema::{DataType, Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn r6_pe_6_rejects_lz4_frame_compressed_ipc_batch() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let rb = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![1i64, 2, 3, 4]))],
+        )
+        .unwrap();
+        let opts = IpcWriteOptions::try_new(8, false, MetadataVersion::V5)
+            .unwrap()
+            .try_with_compression(Some(CompressionType::ZSTD))
+            .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut w = StreamWriter::try_new_with_options(&mut buf, &schema, opts).unwrap();
+            w.write(&rb).unwrap();
+            w.finish().unwrap();
+        }
+        // Baseline ZSTD stream passes validation.
+        assert!(prevalidate_ipc_stream_bounds(&buf, 1024 * 1024).is_ok());
+
+        // Patch RecordBatch BodyCompression.codec (ZSTD=1 -> LZ4_FRAME=0) and verify FlatBuffer parses it.
+        let mut patched = false;
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let prefix = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap());
+            pos += 4;
+            let meta_len = if prefix == CONTINUATION_MARKER {
+                let l = u32::from_le_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+                pos += 4;
+                l
+            } else {
+                prefix as usize
+            };
+            if meta_len == 0 {
+                break;
+            }
+            let meta_start = pos;
+            let msg = arrow_ipc::root_as_message(&buf[meta_start..meta_start + meta_len]).unwrap();
+            let body_len = msg.bodyLength() as usize;
+            if let Some(comp) = msg.header_as_record_batch().and_then(|r| r.compression()) {
+                assert_eq!(comp.codec(), CompressionType::ZSTD);
+                let comp_ptr = comp._tab.loc();
+                let mut found = false;
+                for off in comp_ptr..meta_len {
+                    let mut cand = buf.clone();
+                    cand[meta_start + off] = CompressionType::LZ4_FRAME.0 as u8;
+                    if let Ok(m2) = arrow_ipc::root_as_message(&cand[meta_start..meta_start + meta_len]) {
+                        if m2.header_as_record_batch().and_then(|r| r.compression()).is_some_and(|c| c.codec() == CompressionType::LZ4_FRAME) {
+                            buf = cand;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+                assert!(found, "failed to patch codec byte in flatbuffer");
+                patched = true;
+                break;
+            }
+            pos = meta_start + meta_len + body_len;
+        }
+        assert!(patched, "no compressed RecordBatch found");
+        let err = prevalidate_ipc_stream_bounds(&buf, 1024 * 1024).unwrap_err();
+        assert!(matches!(
+            err,
+            SidecarError::MalformedSection(msg) if msg.contains("unsupported compressed IPC codec")
+        ));
+    }
 }

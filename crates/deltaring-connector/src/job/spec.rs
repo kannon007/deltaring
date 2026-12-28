@@ -336,8 +336,8 @@ impl JobSpec {
                 if table.trim().is_empty() { return Err(ConnectorError::InvalidInput("iceberg source 'table' must be non-empty".into())); }
                 if self.read_mode.is_streaming() { return Err(ConnectorError::PreflightRejected("iceberg source only supports full_snapshot and incremental_batch".into())); }
             }
-            SourceConfig::Kafka { brokers, topics, sasl_mechanism, sasl_username, format, fetch_max_bytes, connect_timeout_ms, io_timeout_ms, tls, .. } => {
-                validate_kafka_source(brokers, topics, *sasl_mechanism, sasl_username.as_deref(), format, *fetch_max_bytes, *connect_timeout_ms, *io_timeout_ms)?;
+            SourceConfig::Kafka { brokers, topics, sasl_mechanism, sasl_username, format, fetch_max_bytes, fetch_max_wait_ms, connect_timeout_ms, io_timeout_ms, tls, .. } => {
+                validate_kafka_source(brokers, topics, *sasl_mechanism, sasl_username.as_deref(), format, *fetch_max_bytes, *fetch_max_wait_ms, *connect_timeout_ms, *io_timeout_ms)?;
                 validate_opt_tls_tcp(tls.as_ref(), "source.kafka", false)?;
             }
             _ => {}
@@ -355,8 +355,8 @@ impl JobSpec {
                     validate_opt_tls_http_url(tls.as_ref(), "sink.olap.failover_fe_http_addrs", addr)?;
                 }
             }
-            SinkConfig::Kafka { brokers, topic, commit_mode, transactional_id, sasl_mechanism, sasl_username, format, connect_timeout_ms, io_timeout_ms, tls, .. } => {
-                validate_kafka_sink(brokers, topic, *commit_mode, transactional_id.as_deref(), *sasl_mechanism, sasl_username.as_deref(), format, *connect_timeout_ms, *io_timeout_ms)?;
+            SinkConfig::Kafka { brokers, topic, commit_mode, transactional_id, transaction_timeout_ms, sasl_mechanism, sasl_username, format, connect_timeout_ms, io_timeout_ms, tls, .. } => {
+                validate_kafka_sink(brokers, topic, *commit_mode, transactional_id.as_deref(), *transaction_timeout_ms, *sasl_mechanism, sasl_username.as_deref(), format, *connect_timeout_ms, *io_timeout_ms)?;
                 validate_opt_tls_tcp(tls.as_ref(), "sink.kafka", false)?;
             }
             _ => {}

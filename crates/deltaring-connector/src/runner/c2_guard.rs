@@ -6,10 +6,10 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::Path;
 
 use arrow_schema::Schema;
+use deltaring_state::CheckpointFs;
 
 use crate::coordinator::TableVoqState;
 use crate::job::JobSpec;
@@ -19,7 +19,9 @@ use crate::model::{
 use crate::new_column_guard::{
     evaluate_new_columns, guard_rejection_error, NewColumnAction, NewColumnGuardConfig,
 };
-use crate::runner::checkpoint_store::{PersistedSyncCheckpoint, SyncCheckpointStore};
+use crate::runner::checkpoint_store::{
+    load_checkpoint_readonly, PersistedSyncCheckpoint, SyncCheckpointStore,
+};
 use crate::runner::job_stream_init::reject_stateful_fresh_rescan;
 use crate::runner::pipeline_runner::{align_sink_table_schema, SyncRunnerConfig};
 use crate::runner::ring_stage::BatchTransformStage;
@@ -113,14 +115,13 @@ pub fn enforce_job_new_column_guard_readonly(
 }
 
 /// Loads persisted `baseline_declared_columns` from `sync_manifest.json` without creating dirs or files.
-pub fn read_persisted_baselines_readonly(checkpoint_dir: &Path) -> BTreeMap<String, Vec<String>> {
-    let path = checkpoint_dir.join("sync_manifest.json");
-    let Ok(bytes) = fs::read(path) else {
-        return BTreeMap::new();
-    };
-    serde_json::from_slice::<PersistedSyncCheckpoint>(&bytes)
+pub fn read_persisted_baselines_readonly(
+    checkpoint_dir: &Path,
+    mirror_fs: Option<&dyn CheckpointFs>,
+) -> Result<BTreeMap<String, Vec<String>>, ConnectorError> {
+    Ok(load_checkpoint_readonly(checkpoint_dir, mirror_fs)?
         .map(|c| c.baseline_declared_columns)
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// Marks `target_tbl` as `SyncPhase::Quarantined` inside `ckpt` (used when `PauseTable`
@@ -136,8 +137,6 @@ pub(crate) fn apply_quarantine_to_ckpt(
         .table_progress
         .get(&tbl_key)
         .and_then(|p| p.committed_cursor.clone());
-    ckpt.state.inflight_epoch_fences.remove(&tbl_key);
-    ckpt.state.inflight_fence_owners.remove(&tbl_key);
     ckpt.state.table_progress.insert(
         tbl_key,
         TableSyncProgress {
@@ -381,5 +380,50 @@ impl<C: SyncCheckpointStore> MultiTableVoqDriver<C> {
             }
         }
         Ok(ckpt_dirty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use deltaring_state::ScopedTempDir;
+    use super::*;
+    use crate::model::InFlightEpochFence;
+
+    #[test]
+    fn r6_pe_2_read_persisted_baselines_errors_on_corrupt_manifest() {
+        let dir = ScopedTempDir::new("r6_pe_2_baselines");
+        assert!(read_persisted_baselines_readonly(dir.path(), None).unwrap().is_empty());
+        fs::write(dir.path().join("sync_manifest.json"), b"{truncated").unwrap();
+        assert!(read_persisted_baselines_readonly(dir.path(), None).is_err());
+    }
+
+    #[test]
+    fn r6_pe_1_apply_quarantine_preserves_existing_inflight_fence() {
+        let tid = TableId::new("public", "orders");
+        let key = tid.canonical_key();
+        let mut ckpt = PersistedSyncCheckpoint { pipeline_id: 1, ..Default::default() };
+        ckpt.state.inflight_epoch_fences.insert(
+            key.clone(),
+            InFlightEpochFence {
+                table: tid.clone(),
+                epoch_id: 3,
+                txn_label: "lbl_3".into(),
+                attempt: 1,
+                payload_hash: 42,
+                upper_cursor: None,
+                split_desc: None,
+                split_descs: Vec::new(),
+                split_cursor: None,
+            },
+        );
+        ckpt.state.inflight_fence_owners.insert(key.clone(), tid.clone());
+        apply_quarantine_to_ckpt(&mut ckpt, &tid, "pause".into());
+        assert!(ckpt.state.inflight_epoch_fences.contains_key(&key));
+        assert!(ckpt.state.inflight_fence_owners.contains_key(&key));
+        assert!(matches!(
+            ckpt.state.table_progress.get(&key).map(|p| &p.phase),
+            Some(SyncPhase::Quarantined { .. })
+        ));
     }
 }

@@ -198,7 +198,7 @@ pub fn run_job_dry_run(
         }
     }
 
-    let persisted_baselines = read_persisted_baselines_readonly(&spec.state.checkpoint_dir);
+    let persisted_baselines = read_persisted_baselines_readonly(&spec.state.checkpoint_dir, None)?;
     let mut total_ledger = SyncIronLedger::default();
     let mut tables = Vec::with_capacity(matched.len());
 

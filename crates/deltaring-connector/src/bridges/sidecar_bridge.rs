@@ -268,17 +268,8 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
                     if !is_crash {
                         return Err(e);
                     }
-                    if !self.pending_synthetic_aborts.is_empty() {
-                        if self.respawn_count >= self.max_respawns {
-                            self.pending_synthetic_aborts.clear();
-                            return Err(ConnectorError::Transport(format!(
-                                "sidecar max_respawns ({}) exceeded during open CDC txn: {e}",
-                                self.max_respawns
-                            )));
-                        }
-                        if let Some(aborted_xid) = self.pending_synthetic_aborts.pop_front() {
-                            return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
-                        }
+                    if let Some(aborted_xid) = self.pending_synthetic_aborts.pop_front() {
+                        return Ok(Some(CdcEvent::Abort { xid: aborted_xid }));
                     }
                     if attempt == 0 && self.active.is_none() && self.respawn_count < self.max_respawns {
                         last_err = Some(e);
@@ -330,6 +321,7 @@ impl MultiplexedCdcStream for IpcSidecarBridge {
 
     fn ack_cursor(&mut self, min_committed: &OpaqueCursor) -> Result<(), ConnectorError> {
         let advance = self.open_cdc_xids.is_empty()
+            && self.pending_synthetic_aborts.is_empty()
             && self.committed_cdc_cursor.as_ref().is_none_or(|prev| {
                 min_committed.compare_monotonic(prev) == Some(std::cmp::Ordering::Greater)
             });
@@ -393,5 +385,103 @@ impl TransactionalTableSink for IpcSidecarBridge {
         let req = SidecarControlReq::AbortByLabel { table: self.sink_table.clone(), txn_label: txn_label.into(), token: token.map(|t| t.0.clone()) };
         let _ = self.rpc(req, None, true)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::OpaqueCursor;
+    use std::sync::{Arc, Mutex};
+
+    type FrameReply = Result<Option<SidecarFrame>, SidecarError>;
+    struct ScriptedTransport(Arc<Mutex<VecDeque<FrameReply>>>);
+
+    impl SidecarTransport for ScriptedTransport {
+        fn write_frame(&mut self, _frame: &SidecarFrame) -> Result<(), SidecarError> { Ok(()) }
+        fn flush(&mut self) -> Result<(), SidecarError> { Ok(()) }
+        fn read_frame(&mut self) -> Result<Option<SidecarFrame>, SidecarError> {
+            self.0.lock().unwrap().pop_front().unwrap_or(Err(SidecarError::UnexpectedEof))
+        }
+        fn terminate(&mut self) {}
+    }
+
+    fn ctrl(resp: SidecarControlResp) -> Result<Option<SidecarFrame>, SidecarError> {
+        Ok(Some(SidecarFrame::Control(serde_json::to_vec(&resp).unwrap())))
+    }
+
+    #[test]
+    fn r6_pe_5_ack_holds_cursor_and_drains_synthetic_aborts_at_respawn_limit() {
+        use crate::model::CommitGuarantee;
+        let script = Arc::new(Mutex::new(VecDeque::from(vec![
+            ctrl(SidecarControlResp::Cdc(SidecarCdcWire::Begin {
+                xid: 11,
+                cursor: OpaqueCursor::from_u64(10),
+                ts_ms: 1,
+            })),
+            ctrl(SidecarControlResp::Cdc(SidecarCdcWire::Begin {
+                xid: 12,
+                cursor: OpaqueCursor::from_u64(11),
+                ts_ms: 2,
+            })),
+            Err(SidecarError::UnexpectedEof),
+            ctrl(SidecarControlResp::Unit),
+            ctrl(SidecarControlResp::Unit),
+        ])));
+        let s_clone = Arc::clone(&script);
+        let spawner: SidecarSpawner = Box::new(move || Ok(Box::new(ScriptedTransport(Arc::clone(&s_clone)))));
+        let sink_caps = SinkCapabilities {
+            commit_guarantee: CommitGuarantee::TwoPhase,
+            accepts_ordered_op_stream: false,
+            supports_upsert: true,
+            supports_delete_by_key: true,
+            supports_exact_keyless_delete: false,
+            supports_partial_column_update: false,
+            supports_partition_overwrite: false,
+            supports_online_ddl: true,
+            case_sensitive_identifiers: true,
+        };
+        let mut bridge = IpcSidecarBridge::new(
+            spawner,
+            "sidecar",
+            TableId::new("public", "t"),
+            SourceCapabilities::default(),
+            sink_caps,
+        )
+        .with_max_respawns(0)
+        .with_initial_cdc_cursor(Some(OpaqueCursor::from_u64(5)));
+
+        assert!(matches!(bridge.next_event().unwrap(), Some(CdcEvent::Begin { xid: 11, .. })));
+        assert!(matches!(bridge.next_event().unwrap(), Some(CdcEvent::Begin { xid: 12, .. })));
+        // Crash at respawn_count == max_respawns (0 == 0): must emit BOTH synthetic aborts.
+        assert!(matches!(bridge.next_event().unwrap(), Some(CdcEvent::Abort { xid: 11 })));
+        // While pending_synthetic_aborts is non-empty, ack_cursor MUST NOT advance committed_cdc_cursor.
+        let _ = bridge.ack_cursor(&OpaqueCursor::from_u64(99));
+        assert_eq!(bridge.committed_cdc_cursor, Some(OpaqueCursor::from_u64(5)));
+        assert!(matches!(bridge.next_event().unwrap(), Some(CdcEvent::Abort { xid: 12 })));
+        assert!(bridge.next_event().is_err());
+        assert_eq!(bridge.respawn_count(), 0);
+
+        // With live transport (max_respawns=1), ack_cursor RPC succeeds yet holds cursor until drained.
+        let s2 = Arc::new(Mutex::new(VecDeque::from(vec![
+            ctrl(SidecarControlResp::Unit),
+            ctrl(SidecarControlResp::Unit),
+        ])));
+        let s2_c = Arc::clone(&s2);
+        let mut b2 = IpcSidecarBridge::new(
+            Box::new(move || Ok(Box::new(ScriptedTransport(Arc::clone(&s2_c))))),
+            "sidecar",
+            TableId::new("public", "t"),
+            SourceCapabilities::default(),
+            sink_caps,
+        )
+        .with_max_respawns(1)
+        .with_initial_cdc_cursor(Some(OpaqueCursor::from_u64(5)));
+        b2.pending_synthetic_aborts.push_back(77);
+        b2.ack_cursor(&OpaqueCursor::from_u64(99)).unwrap();
+        assert_eq!(b2.committed_cdc_cursor, Some(OpaqueCursor::from_u64(5)));
+        assert!(matches!(b2.next_event().unwrap(), Some(CdcEvent::Abort { xid: 77 })));
+        b2.ack_cursor(&OpaqueCursor::from_u64(99)).unwrap();
+        assert_eq!(b2.committed_cdc_cursor, Some(OpaqueCursor::from_u64(99)));
     }
 }

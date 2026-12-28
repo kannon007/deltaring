@@ -282,6 +282,7 @@ pub fn validate_kafka_source(
     sasl_username: Option<&str>,
     format: &StreamFormatConfig,
     fetch_max_bytes: u32,
+    fetch_max_wait_ms: u32,
     connect_timeout_ms: u64,
     io_timeout_ms: u64,
 ) -> Result<(), ConnectorError> {
@@ -294,8 +295,14 @@ pub fn validate_kafka_source(
     if sasl_mechanism.is_some() && sasl_username.unwrap_or("").trim().is_empty() {
         return Err(ConnectorError::InvalidInput("kafka sasl_mechanism requires non-empty 'sasl_username'".into()));
     }
-    if fetch_max_bytes < 1024 || connect_timeout_ms == 0 || io_timeout_ms == 0 {
-        return Err(ConnectorError::InvalidInput("kafka source timeouts must be > 0 and fetch_max_bytes >= 1024".into()));
+    if !(1024..=i32::MAX as u32).contains(&fetch_max_bytes) {
+        return Err(ConnectorError::InvalidInput("kafka source fetch_max_bytes must be in 1024..=i32::MAX".into()));
+    }
+    if fetch_max_wait_ms > i32::MAX as u32 {
+        return Err(ConnectorError::InvalidInput("kafka source fetch_max_wait_ms must be <= i32::MAX".into()));
+    }
+    if connect_timeout_ms == 0 || io_timeout_ms == 0 {
+        return Err(ConnectorError::InvalidInput("kafka source timeouts must be > 0".into()));
     }
     validate_stream_format(format)
 }
@@ -306,6 +313,7 @@ pub fn validate_kafka_sink(
     topic: &str,
     commit_mode: KafkaSinkCommitMode,
     transactional_id: Option<&str>,
+    transaction_timeout_ms: u32,
     sasl_mechanism: Option<KafkaSaslMechanism>,
     sasl_username: Option<&str>,
     format: &StreamFormatConfig,
@@ -320,6 +328,9 @@ pub fn validate_kafka_sink(
     }
     if commit_mode == KafkaSinkCommitMode::Transactional && transactional_id.unwrap_or("").trim().is_empty() {
         return Err(ConnectorError::InvalidInput("kafka transactional sink requires non-empty 'transactional_id'".into()));
+    }
+    if transaction_timeout_ms > i32::MAX as u32 {
+        return Err(ConnectorError::InvalidInput("kafka sink transaction_timeout_ms must be <= i32::MAX".into()));
     }
     if sasl_mechanism.is_some() && sasl_username.unwrap_or("").trim().is_empty() {
         return Err(ConnectorError::InvalidInput("kafka sink sasl_mechanism requires non-empty 'sasl_username'".into()));
@@ -344,5 +355,18 @@ mod tests {
             r#"{"type":"csv","delimiter":"|","has_header":true,"columns":[{"name":"id","data_type":"i64"}]}"#,
         ).unwrap();
         assert!(matches!(fmt, StreamFormatConfig::Csv { delimiter: b'|', has_header: true, .. }));
+    }
+
+    #[test]
+    fn r6_sn_6_kafka_spec_rejects_u32_above_i32_max() {
+        let brokers = vec!["127.0.0.1:9092".to_string()];
+        let topics = vec!["orders".to_string()];
+        let fmt = StreamFormatConfig::Raw;
+        let over = i32::MAX as u32 + 1;
+        assert!(validate_kafka_source(&brokers, &topics, None, None, &fmt, i32::MAX as u32, i32::MAX as u32, 1000, 1000).is_ok());
+        assert!(validate_kafka_source(&brokers, &topics, None, None, &fmt, over, 100, 1000, 1000).is_err());
+        assert!(validate_kafka_source(&brokers, &topics, None, None, &fmt, 4096, over, 1000, 1000).is_err());
+        assert!(validate_kafka_sink(&brokers, "orders", KafkaSinkCommitMode::Idempotent, None, i32::MAX as u32, None, None, &fmt, 1000, 1000).is_ok());
+        assert!(validate_kafka_sink(&brokers, "orders", KafkaSinkCommitMode::Idempotent, None, over, None, None, &fmt, 1000, 1000).is_err());
     }
 }

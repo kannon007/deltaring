@@ -100,17 +100,15 @@ pub fn run_shadow_diff(
     let target_tbl = baseline.sink.target_table_for(&source_spec.id);
     let (table_ord, base_table_epoch) = resolve_table_ord_and_epoch(&fork, &target_tbl);
 
-    let base_baselines = if fork.baseline_dir.join("sync_manifest.json").is_file() {
-        read_persisted_baselines_readonly(fork.baseline_dir.path())
-    } else {
-        read_persisted_baselines_readonly(&baseline.state.checkpoint_dir)
+    let load_bl = |fork_dir: &std::path::Path, src_dir: &std::path::Path| {
+        let dir = if fork_dir.join("sync_manifest.json").is_file() { fork_dir } else { src_dir };
+        read_persisted_baselines_readonly(dir, None)
     };
-    let cand_baselines = if fork.candidate_dir.join("sync_manifest.json").is_file() {
-        read_persisted_baselines_readonly(fork.candidate_dir.path())
-    } else {
-        let cb = read_persisted_baselines_readonly(&candidate.state.checkpoint_dir);
-        if cb.is_empty() { base_baselines.clone() } else { cb }
-    };
+    let base_baselines = load_bl(fork.baseline_dir.path(), &baseline.state.checkpoint_dir)?;
+    let mut cand_baselines = load_bl(fork.candidate_dir.path(), &candidate.state.checkpoint_dir)?;
+    if cand_baselines.is_empty() && !fork.candidate_dir.join("sync_manifest.json").is_file() {
+        cand_baselines = base_baselines.clone();
+    }
 
     let mut base_spec = baseline.clone();
     base_spec.state.checkpoint_dir = fork.baseline_dir.path().to_path_buf();

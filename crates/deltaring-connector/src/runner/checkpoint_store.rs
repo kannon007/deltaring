@@ -143,7 +143,7 @@ impl SyncCheckpointStore for FsSyncCheckpointStore {
                         SyncManifestRetention::archive_current_before_save(&self.dir, prev, self.retain_checkpoints)?;
                     } else if let Some(prev_bytes) = cached_bytes.or_else(|| self.fs.read("sync_manifest.json").ok()) {
                         let hist_rel = format!("history/sync_manifest_e{prev:08}.json");
-                        if !self.fs.exists(&hist_rel).unwrap_or(false) {
+                        if matches!(self.fs.exists(&hist_rel), Ok(false)) {
                             let _ = self.fs.write_atomic(&hist_rel, &prev_bytes);
                         }
                     }

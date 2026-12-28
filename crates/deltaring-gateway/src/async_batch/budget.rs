@@ -12,6 +12,8 @@ const fn default_max_in_flight_batches() -> usize {
     4
 }
 
+pub const MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES: usize = 64;
+
 const fn default_batch_timeout_ms() -> u64 {
     5_000
 }
@@ -83,7 +85,7 @@ impl AsyncBatchConfig {
     /// - empty `input_columns`
     /// - blank input or output column names
     /// - `output_column` colliding with any entry in `input_columns`
-    /// - `max_in_flight_batches == 0` or `batch_timeout_ms == 0`
+    /// - `max_in_flight_batches == 0` or `> MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES` or `batch_timeout_ms == 0`
     pub fn validate(&self) -> Result<(), CoreError> {
         if self.input_columns.is_empty() {
             return Err(CoreError::SchemaConflict {
@@ -111,9 +113,13 @@ impl AsyncBatchConfig {
                 });
             }
         }
-        if self.max_in_flight_batches == 0 {
+        if self.max_in_flight_batches == 0
+            || self.max_in_flight_batches > MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES
+        {
             return Err(CoreError::SchemaConflict {
-                reason: "AsyncBatchConfig.max_in_flight_batches must be >= 1".to_string(),
+                reason: format!(
+                    "AsyncBatchConfig.max_in_flight_batches must be in 1..={MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES}"
+                ),
             });
         }
         if self.batch_timeout_ms == 0 {
@@ -206,5 +212,27 @@ impl SessionBudgetGuard {
             max_items: self.max_items,
             rejected_batches: c.rejected_batches,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_pe_8_rejects_max_in_flight_batches_above_cap() {
+        let mut cfg = AsyncBatchConfig {
+            input_columns: vec!["sym".into()],
+            output_column: "score".into(),
+            output_type: OutputColumnType::Float64,
+            max_in_flight_batches: MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES,
+            batch_timeout_ms: 500,
+            max_session_calls: 10,
+            max_session_items: 100,
+            degrade_policy: DegradePolicy::MarkDlq,
+        };
+        assert!(cfg.validate().is_ok());
+        cfg.max_in_flight_batches = MAX_SYNC_CALLOUT_IN_FLIGHT_BATCHES + 1;
+        assert!(cfg.validate().is_err());
     }
 }

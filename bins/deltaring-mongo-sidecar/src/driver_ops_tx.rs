@@ -2,9 +2,12 @@
 
 #![forbid(unsafe_code)]
 
+use std::time::{Duration, Instant};
+
 use bson::{doc, Bson, Document};
 use deltaring_connector::{ConnectorError, TableId};
 use deltaring_connectors::mongodb::bulk_write::MongoBulkOp;
+use mongodb::error::UNKNOWN_TRANSACTION_COMMIT_RESULT;
 use mongodb::{Client, ClientSession};
 use tokio::runtime::Runtime;
 
@@ -42,7 +45,8 @@ async fn flush_write_batch_tx(
 }
 
 /// Executes optional truncate (`overwrite`), bulk writes, and `_deltaring_sink_commits` ledger
-/// insert inside ONE multi-doc transaction on replica sets when payload fits MongoDB's txn budget.
+/// insert inside ONE multi-doc transaction on replica sets when payload fits MongoDB's txn budget
+/// (`MAX_TXN_OPS` / `MAX_TXN_BYTES`), retrying `UnknownTransactionCommitResult` within `io_timeout`.
 /// Falls back to ordered non-atomic `delete_many({})` + chunked idempotent writes + ledger record
 /// (logging a warning) on standalone topologies or oversized epochs.
 #[allow(clippy::too_many_arguments)]
@@ -153,10 +157,7 @@ pub(crate) fn commit_epoch_atomic_ops(
 
         match tx_res {
             Ok(done) => {
-                tokio::time::timeout(io_timeout, session.commit_transaction())
-                    .await
-                    .map_err(|_| ConnectorError::Transport("MongoDB commit_transaction timed out".into()))?
-                    .map_err(|e| scrub_transport(cfg, "MongoDB commit_transaction failed", e))?;
+                commit_txn_with_retry(&mut session, cfg, io_timeout).await?;
                 Ok(done)
             }
             Err(err) => {
@@ -165,4 +166,54 @@ pub(crate) fn commit_epoch_atomic_ops(
             }
         }
     })
+}
+
+fn unknown_commit_backoff(deadline: Instant, is_unknown: bool) -> Option<Duration> {
+    if !is_unknown {
+        return None;
+    }
+    let rem = deadline.saturating_duration_since(Instant::now());
+    (!rem.is_zero()).then(|| rem.min(Duration::from_millis(50)))
+}
+
+async fn commit_txn_with_retry(
+    session: &mut ClientSession,
+    cfg: &SidecarMongoConfig,
+    io_timeout: Duration,
+) -> Result<(), ConnectorError> {
+    let deadline = Instant::now() + io_timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err(ConnectorError::Transport("MongoDB commit_transaction timed out".into()));
+        }
+        match tokio::time::timeout(rem, session.commit_transaction()).await {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => match unknown_commit_backoff(
+                deadline,
+                e.contains_label(UNKNOWN_TRANSACTION_COMMIT_RESULT),
+            ) {
+                Some(backoff) => tokio::time::sleep(backoff).await,
+                None => return Err(scrub_transport(cfg, "MongoDB commit_transaction failed", e)),
+            },
+            Err(_) => {
+                return Err(ConnectorError::Transport("MongoDB commit_transaction timed out".into()));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r6_pe_7_unknown_commit_backoff_caps_and_stops_at_deadline() {
+        let now = Instant::now();
+        assert_eq!(unknown_commit_backoff(now + Duration::from_secs(1), true), Some(Duration::from_millis(50)));
+        let short = unknown_commit_backoff(now + Duration::from_millis(12), true).unwrap();
+        assert!(short > Duration::ZERO && short <= Duration::from_millis(12));
+        assert_eq!(unknown_commit_backoff(now, true), None);
+        assert_eq!(unknown_commit_backoff(now + Duration::from_secs(1), false), None);
+    }
 }

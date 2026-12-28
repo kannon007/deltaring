@@ -32,6 +32,12 @@ use crate::extjson::{
 
 const DEFAULT_MAX_BSON_OBJECT_SIZE: usize = 16 * 1024 * 1024;
 
+fn advance_token_after_convert<T>(slot: &mut Option<Vec<u8>>, tok: &[u8], f: impl FnOnce() -> Result<T, ConnectorError>) -> Result<T, ConnectorError> {
+    let out = f()?;
+    *slot = Some(tok.to_vec());
+    Ok(out)
+}
+
 /// Production MongoDB backend built directly atop the official `mongodb = "=3.6.0"` driver.
 /// Field order matters: `cs_stream` and `client` drop BEFORE `rt` shuts down its reactor.
 pub struct OfficialMongoBackend {
@@ -65,27 +71,16 @@ impl OfficialMongoBackend {
         .map_err(|e| ConnectorError::Transport(cfg.scrub_text(&format!("MongoDB client init failed: {e}"))))?;
 
         let hello_timeout = cfg.io_timeout.max(cfg.connect_timeout);
-        let hello = rt
-            .block_on(async {
-                tokio::time::timeout(hello_timeout, async {
-                    client.database("admin").run_command(doc! { "hello": 1i32 }).await
-                })
-                .await
-            })
-            .map_err(|_| ConnectorError::Transport("MongoDB hello handshake timed out".into()))?
-            .map_err(|e| ConnectorError::Transport(cfg.scrub_text(&format!("MongoDB connect/auth failed: {e}"))))?;
+        let hello = rt.block_on(async {
+            tokio::time::timeout(hello_timeout, client.database("admin").run_command(doc! { "hello": 1i32 })).await
+        })
+        .map_err(|_| ConnectorError::Transport("MongoDB hello handshake timed out".into()))?
+        .map_err(|e| ConnectorError::Transport(cfg.scrub_text(&format!("MongoDB connect/auth failed: {e}"))))?;
 
         let replica_set_name = hello.get_str("setName").ok().map(str::to_string);
-        let is_writable_primary = hello
-            .get_bool("isWritablePrimary")
-            .or_else(|_| hello.get_bool("ismaster"))
-            .unwrap_or(false);
-        let max_bson_object_size = hello
-            .get_i32("maxBsonObjectSize")
-            .ok()
-            .and_then(|v| usize::try_from(v).ok())
-            .filter(|&v| v >= 65_536)
-            .unwrap_or(DEFAULT_MAX_BSON_OBJECT_SIZE);
+        let is_writable_primary = hello.get_bool("isWritablePrimary").or_else(|_| hello.get_bool("ismaster")).unwrap_or(false);
+        let max_bson_object_size = hello.get_i32("maxBsonObjectSize").ok().and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v >= 65_536).unwrap_or(DEFAULT_MAX_BSON_OBJECT_SIZE);
 
         Ok(Self {
             rt,
@@ -291,9 +286,6 @@ impl MongoCollectionBackend for OfficialMongoBackend {
                 });
                 (res, stream.resume_token())
             };
-            if let Some(tok) = timed_res.1 {
-                self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
-            }
             let next_res = match timed_res.0 {
                 Ok(r) => r,
                 Err(_) => {
@@ -305,17 +297,21 @@ impl MongoCollectionBackend for OfficialMongoBackend {
                 self.close_change_stream();
                 self.scrub_err("MongoDB Change Stream getMore failed", e)
             })? else {
+                if let Some(tok) = timed_res.1 {
+                    self.cs_last_resume_token = Some(encode_resume_token(&tok)?);
+                }
                 return Ok(None);
             };
             let ev_tok = encode_resume_token(&ev.id)?;
-            self.cs_last_resume_token = Some(ev_tok.clone());
             if ev.operation_type == OperationType::Invalidate {
+                self.cs_last_resume_token = Some(ev_tok);
                 self.cs_start_after_invalidate = true;
                 self.cs_seek_after = None;
                 self.close_change_stream();
                 return Ok(None);
             }
-            let Some((table, op)) = convert_change_event(&self.cfg.database, ev)? else {
+            let db_name = &self.cfg.database;
+            let Some((table, op)) = advance_token_after_convert(&mut self.cs_last_resume_token, &ev_tok, || convert_change_event(db_name, ev))? else {
                 continue;
             };
             self.cs_event_seq = self.cs_event_seq.saturating_add(1);
@@ -581,5 +577,24 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, ConnectorError::Transport(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn r6_pe_7_preserves_resume_token_when_convert_change_event_errors() {
+        let mut token = Some(b"tok_safe".to_vec());
+        let err = advance_token_after_convert::<Option<()>>(
+            &mut token,
+            b"tok_bad",
+            || Err(ConnectorError::Protocol("decode failed".into())),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConnectorError::Protocol(_)));
+        assert_eq!(token.as_deref(), Some(b"tok_safe".as_slice()));
+
+        assert!(advance_token_after_convert(&mut token, b"tok_ok_none", || Ok(None::<()>)).unwrap().is_none());
+        assert_eq!(token.as_deref(), Some(b"tok_ok_none".as_slice()));
+
+        assert_eq!(advance_token_after_convert(&mut token, b"tok_ok_some", || Ok(Some(7u8))).unwrap(), Some(7u8));
+        assert_eq!(token.as_deref(), Some(b"tok_ok_some".as_slice()));
     }
 }

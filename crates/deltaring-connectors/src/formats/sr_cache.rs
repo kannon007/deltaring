@@ -48,28 +48,49 @@ pub(crate) fn resolve_wire_to_arrow_indices(
     wire_names: &[&str],
     arrow_schema: &Schema,
 ) -> Vec<Option<usize>> {
+    let mut out = vec![None; wire_names.len()];
+    let mut claimed = vec![false; arrow_schema.fields().len()];
     if wire_names.iter().all(|w| arrow_schema.index_of(w).is_ok()) {
-        return wire_names.iter().map(|w| arrow_schema.index_of(w).ok()).collect();
+        for (wi, w) in wire_names.iter().enumerate() {
+            if let Ok(ci) = arrow_schema.index_of(w) {
+                if !claimed[ci] {
+                    out[wi] = Some(ci);
+                    claimed[ci] = true;
+                }
+            }
+        }
+        return out;
     }
     let mut used = HashSet::with_capacity(arrow_schema.fields().len());
     let mut sanitized_map = HashMap::with_capacity(arrow_schema.fields().len());
     for (ci, f) in arrow_schema.fields().iter().enumerate() {
         sanitized_map.insert(unique_sanitized_ident(f.name(), "f_", &mut used), ci);
     }
-    if wire_names.iter().all(|w| sanitized_map.contains_key(*w)) {
-        return wire_names.iter().map(|w| sanitized_map.get(*w).copied()).collect();
-    }
-    let mut out = vec![None; wire_names.len()];
-    let mut claimed = vec![false; arrow_schema.fields().len()];
-    for (wi, w) in wire_names.iter().enumerate() {
-        if let Ok(ci) = arrow_schema.index_of(w) {
-            out[wi] = Some(ci);
-            claimed[ci] = true;
-        }
-    }
-    for (wi, w) in wire_names.iter().enumerate() {
-        if out[wi].is_none() {
+    let prefer_sanitized = wire_names
+        .iter()
+        .any(|w| arrow_schema.index_of(w).is_err() && sanitized_map.contains_key(*w));
+    if prefer_sanitized {
+        for (wi, w) in wire_names.iter().enumerate() {
             if let Some(&ci) = sanitized_map.get(*w) {
+                if !claimed[ci] {
+                    out[wi] = Some(ci);
+                    claimed[ci] = true;
+                }
+            }
+        }
+        for (wi, w) in wire_names.iter().enumerate() {
+            if out[wi].is_none() && !sanitized_map.contains_key(*w) {
+                if let Ok(ci) = arrow_schema.index_of(w) {
+                    if !claimed[ci] {
+                        out[wi] = Some(ci);
+                        claimed[ci] = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for (wi, w) in wire_names.iter().enumerate() {
+            if let Ok(ci) = arrow_schema.index_of(w) {
                 if !claimed[ci] {
                     out[wi] = Some(ci);
                     claimed[ci] = true;
@@ -202,5 +223,41 @@ impl TtlNegCache {
     #[inline]
     pub(super) fn remove(&mut self, id: u32) {
         self.entries.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::{DataType, Field};
+
+    fn mk_schema(names: &[&str]) -> Schema {
+        Schema::new(names.iter().map(|n| Field::new(*n, DataType::Int64, true)).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn r4_p1_3_resolve_wire_to_arrow_indices_precedence_and_injectivity() {
+        let s_col = mk_schema(&["a-b", "a_b"]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b_2", "extra"], &s_col), vec![Some(0), Some(1), None]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b_2"], &s_col), vec![Some(0), Some(1)]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b"], &s_col), vec![Some(1)]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "extra"], &s_col), vec![Some(1), None]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b", "extra"], &s_col), vec![Some(1), None, None]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b", "a_b_2"], &s_col), vec![Some(0), None, Some(1)]);
+
+        let s3 = mk_schema(&["a-b", "a_b", "x-y"]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b", "x_y"], &s3), vec![Some(0), None, Some(2)]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "x_y", "extra"], &s3), vec![Some(0), Some(2), None]);
+
+        let s_dis = mk_schema(&["a-b", "x"]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "extra"], &s_dis), vec![Some(0), None]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "x"], &s_dis), vec![Some(0), Some(1)]);
+
+        let s_rev = mk_schema(&["a_b", "a-b"]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b_2", "extra"], &s_rev), vec![Some(0), Some(1), None]);
+
+        let s_raw = mk_schema(&["a_b", "c"]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "c"], &s_raw), vec![Some(0), Some(1)]);
+        assert_eq!(resolve_wire_to_arrow_indices(&["a_b", "a_b"], &s_raw), vec![Some(0), None]);
     }
 }

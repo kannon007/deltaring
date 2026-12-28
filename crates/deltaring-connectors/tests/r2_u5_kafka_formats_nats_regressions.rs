@@ -1728,3 +1728,235 @@ fn r3c_p1_7_nats_cdc_redelivery_cleans_in_flight_cseqs_and_bridges_committed_cse
     assert_eq!(cdc_b.acked_consumer_seq(), 15);
     assert_eq!(cdc_b.seen_committed_cseqs_len(), 0);
 }
+
+#[test]
+fn r4_p1_2_protobuf_map_entry_roundtrip_and_corrupt_framing_fail_closed() {
+    use arrow_array::BinaryArray;
+
+    let build_entry = |k: &str, v: u64| -> Vec<u8> {
+        let mut e = Vec::new();
+        e.push((1u8 << 3) | 2);
+        e.push(k.len() as u8);
+        e.extend_from_slice(k.as_bytes());
+        e.push(2u8 << 3);
+        e.push(v as u8);
+        e
+    };
+    let e_a = build_entry("a", 10);
+    let e_b = build_entry("b", 20);
+    let mut wire_two = Vec::new();
+    for e in [&e_a, &e_b] {
+        wire_two.push((1u8 << 3) | 2);
+        wire_two.push(e.len() as u8);
+        wire_two.extend_from_slice(e);
+    }
+    let wire_empty: Vec<u8> = Vec::new();
+    let wire_default_entry: Vec<u8> = vec![(1u8 << 3) | 2, 0];
+
+    let proto_src = r#"
+        syntax = "proto3";
+        message MapHolder {
+            map<string, int64> kv = 1;
+        }
+    "#;
+    let (pt_codec, pt_schema, _) = compile_proto_text_to_codec(proto_src, Some("MapHolder")).unwrap();
+
+    let fds = FileDescriptorSet {
+        file: vec![FileDescriptorProto {
+            name: Some("m.proto".into()),
+            syntax: Some("proto3".into()),
+            message_type: vec![DescriptorProto {
+                name: Some("MapHolder".into()),
+                field: vec![FieldDescriptorProto {
+                    name: Some("kv".into()),
+                    number: Some(1),
+                    label: Some(Label::Repeated as i32),
+                    r#type: Some(PbType::Message as i32),
+                    type_name: Some(".MapHolder.KvEntry".into()),
+                    ..Default::default()
+                }],
+                nested_type: vec![DescriptorProto {
+                    name: Some("KvEntry".into()),
+                    options: Some(MessageOptions { map_entry: Some(true), ..Default::default() }),
+                    field: vec![
+                        FieldDescriptorProto {
+                            name: Some("key".into()),
+                            number: Some(1),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(PbType::String as i32),
+                            ..Default::default()
+                        },
+                        FieldDescriptorProto {
+                            name: Some("value".into()),
+                            number: Some(2),
+                            label: Some(Label::Optional as i32),
+                            r#type: Some(PbType::Int64 as i32),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let fds_codec = ProtobufCodec::from_descriptor_set_bytes(&fds.encode_to_vec(), "MapHolder").unwrap();
+
+    for (label, codec) in [("proto_text", &pt_codec), ("protoc_fds", &fds_codec)] {
+        assert!(codec.is_map_field("kv"), "{label}: kv must be map_entry");
+        let records = [
+            (wire_two.as_slice(), 10i64),
+            (wire_empty.as_slice(), 11i64),
+            (wire_default_entry.as_slice(), 12i64),
+        ];
+        // BinaryView roundtrip
+        let decoded = codec.decode_batch(&records, &pt_schema, 1, 1, 1).unwrap();
+        assert_eq!(decoded.batch.dlq_count(), 0, "{label} BinaryView decode dlq");
+        let bv = decoded.batch.payload.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        assert!(bv.value(1).is_empty(), "{label} empty map must decode to b\"\"");
+        assert_eq!(bv.value(2), &[0x00], "{label} 1 zero-byte entry must decode to b\"\\x00\"");
+        let encoded = codec.encode_batch(&decoded, &[]).unwrap();
+        assert_eq!(encoded[0].value.as_deref(), Some(wire_two.as_slice()), "{label} 2-entry wire roundtrip");
+        assert_eq!(encoded[1].value.as_deref(), Some(wire_empty.as_slice()), "{label} empty map must emit 0 fields");
+        assert_eq!(encoded[2].value.as_deref(), Some(wire_default_entry.as_slice()), "{label} default entry wire roundtrip");
+
+        // Binary (non-View) roundtrip
+        let bin_schema = Arc::new(Schema::new(vec![Field::new("kv", DataType::Binary, true)]));
+        let bin_rb = RecordBatch::try_new(
+            bin_schema,
+            vec![Arc::new(BinaryArray::from_iter_values([bv.value(0), bv.value(1), bv.value(2)]))],
+        )
+        .unwrap();
+        let bin_cb = ChangelogBatch::from_deltaring(
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 3), bin_rb, None, None).unwrap(),
+        );
+        let bin_enc = codec.encode_batch(&bin_cb, &[]).unwrap();
+        assert_eq!(bin_enc[0].value.as_deref(), Some(wire_two.as_slice()), "{label} Binary 2-entry roundtrip");
+        assert_eq!(bin_enc[1].value.as_deref(), Some(wire_empty.as_slice()), "{label} Binary empty roundtrip");
+        assert_eq!(bin_enc[2].value.as_deref(), Some(wire_default_entry.as_slice()), "{label} Binary default roundtrip");
+
+        // Utf8View roundtrip
+        let str_schema = Arc::new(Schema::new(vec![Field::new("kv", DataType::Utf8View, true)]));
+        let str_dec = codec.decode_batch(&records, &str_schema, 1, 1, 2).unwrap();
+        assert_eq!(str_dec.batch.dlq_count(), 0, "{label} Utf8View decode dlq");
+        let sv = str_dec.batch.payload.column(0).as_any().downcast_ref::<StringViewArray>().unwrap();
+        assert_eq!(sv.value(1), "[]");
+        assert_eq!(sv.value(2), "[\"0x\"]");
+        let str_enc = codec.encode_batch(&str_dec, &[]).unwrap();
+        assert_eq!(str_enc[0].value.as_deref(), Some(wire_two.as_slice()), "{label} Utf8View 2-entry roundtrip");
+        assert_eq!(str_enc[1].value.as_deref(), Some(wire_empty.as_slice()), "{label} Utf8View empty roundtrip");
+        assert_eq!(str_enc[2].value.as_deref(), Some(wire_default_entry.as_slice()), "{label} Utf8View default roundtrip");
+
+        // Re-decode encoded bytes verifies idempotence
+        let re_recs: Vec<(&[u8], i64)> = encoded.iter().enumerate().map(|(i, m)| (m.value.as_deref().unwrap(), i as i64)).collect();
+        let re_dec = codec.decode_batch(&re_recs, &pt_schema, 1, 1, 3).unwrap();
+        assert_eq!(re_dec.batch.dlq_count(), 0);
+        let bv2 = re_dec.batch.payload.column(0).as_any().downcast_ref::<BinaryViewArray>().unwrap();
+        for r in 0..3 {
+            assert_eq!(bv2.value(r), bv.value(r));
+        }
+
+        // NULL BinaryView emits 0 wire fields cleanly
+        let null_rb = RecordBatch::try_new(
+            Arc::clone(&pt_schema),
+            vec![Arc::new(BinaryViewArray::from(vec![None::<&[u8]>]))],
+        )
+        .unwrap();
+        let null_cb = ChangelogBatch::from_deltaring(
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 1), null_rb, None, None).unwrap(),
+        );
+        assert_eq!(codec.encode_batch(&null_cb, &[]).unwrap()[0].value.as_deref(), Some(&[][..]));
+
+        // Corrupt BinaryView framing -> fail closed Err(InvalidInput)
+        for bad in [
+            vec![0x80u8],
+            vec![0x05, 0x01, 0x02],
+            vec![0x01, 0xAA, 0x04, 0xBB],
+            vec![0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02],
+        ] {
+            let bad_rb = RecordBatch::try_new(
+                Arc::clone(&pt_schema),
+                vec![Arc::new(BinaryViewArray::from(vec![Some(bad.as_slice())]))],
+            )
+            .unwrap();
+            let bad_cb = ChangelogBatch::from_deltaring(
+                DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 1), bad_rb, None, None).unwrap(),
+            );
+            let err = codec.encode_batch(&bad_cb, &[]).unwrap_err();
+            assert!(matches!(err, ConnectorError::InvalidInput(_)), "{label} bad bin {bad:?} got {err:?}");
+        }
+
+        // Corrupt Utf8View JSON/hex -> fail closed Err(InvalidInput)
+        for bad in ["not_json", "{}", "[123]", "[\"0xZZ\"]", "[\"0x123\"]"] {
+            let bad_rb = RecordBatch::try_new(
+                Arc::clone(&str_schema),
+                vec![Arc::new(StringViewArray::from(vec![Some(bad)]))],
+            )
+            .unwrap();
+            let bad_cb = ChangelogBatch::from_deltaring(
+                DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 1), bad_rb, None, None).unwrap(),
+            );
+            let err = codec.encode_batch(&bad_cb, &[]).unwrap_err();
+            assert!(matches!(err, ConnectorError::InvalidInput(_)), "{label} bad str {bad:?} got {err:?}");
+        }
+
+        // Incompatible Arrow column type -> fail closed Err(InvalidInput)
+        let int_schema = Arc::new(Schema::new(vec![Field::new("kv", DataType::Int64, true)]));
+        let int_rb = RecordBatch::try_new(int_schema, vec![Arc::new(Int64Array::from(vec![42]))]).unwrap();
+        let int_cb = ChangelogBatch::from_deltaring(
+            DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 1), int_rb, None, None).unwrap(),
+        );
+        assert!(matches!(codec.encode_batch(&int_cb, &[]), Err(ConnectorError::InvalidInput(_))));
+    }
+}
+
+#[test]
+fn r4_p1_3_avro_and_protobuf_superset_sanitized_schema_no_column_swap_or_drop() {
+    let arrow_schema = Arc::new(Schema::new(vec![
+        Field::new("a-b", DataType::Int64, true),
+        Field::new("a_b", DataType::Int64, true),
+    ]));
+    let rb = RecordBatch::try_new(
+        Arc::clone(&arrow_schema),
+        vec![Arc::new(Int64Array::from(vec![111])), Arc::new(Int64Array::from(vec![222]))],
+    )
+    .unwrap();
+    let cb = ChangelogBatch::from_deltaring(
+        DeltaBatch::try_new(FrameEnvelope::new_data(1, 1, 0, 1, 1_000, 1, 1), rb, None, None).unwrap(),
+    );
+
+    // Avro superset wire schema ["a_b", "a_b_2", "extra"]
+    let avro_schema = r#"{
+        "type":"record","name":"Sup",
+        "fields":[
+            {"name":"a_b","type":["null","long"],"default":null},
+            {"name":"a_b_2","type":["null","long"],"default":null},
+            {"name":"extra","type":["null","long"],"default":null}
+        ]
+    }"#;
+    let avro = AvroWireCodec::from_schema_json(avro_schema).unwrap();
+    let avro_enc = avro.encode_batch(&cb, &[]).unwrap();
+    let avro_raw = avro_enc[0].value.as_deref().unwrap();
+    let avro_dec = avro.decode_batch(&[(avro_raw, 1)], &arrow_schema, 1, 1, 2).unwrap();
+    assert_eq!(avro_dec.batch.dlq_count(), 0);
+    assert_eq!(avro_dec.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 111);
+    assert_eq!(avro_dec.batch.payload.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 222);
+
+    // Protobuf superset wire schema ["a_b", "a_b_2", "extra"]
+    let proto_src = r#"
+        syntax = "proto3";
+        message Sup {
+            int64 a_b = 1;
+            int64 a_b_2 = 2;
+            int64 extra = 3;
+        }
+    "#;
+    let (pb, _, _) = compile_proto_text_to_codec(proto_src, Some("Sup")).unwrap();
+    let pb_enc = pb.encode_batch(&cb, &[]).unwrap();
+    let pb_raw = pb_enc[0].value.as_deref().unwrap();
+    let pb_dec = pb.decode_batch(&[(pb_raw, 1)], &arrow_schema, 1, 1, 2).unwrap();
+    assert_eq!(pb_dec.batch.dlq_count(), 0);
+    assert_eq!(pb_dec.batch.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 111);
+    assert_eq!(pb_dec.batch.payload.column(1).as_any().downcast_ref::<Int64Array>().unwrap().value(0), 222);
+}

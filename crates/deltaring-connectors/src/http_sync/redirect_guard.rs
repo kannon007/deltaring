@@ -119,7 +119,7 @@ pub(crate) fn is_link_local_redirect_host(host: &str) -> bool {
                     || v6.is_unspecified()
                     || s == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
                     || v6.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
-                    || (s[..6] == [0; 6] && is_forbidden_ipv4(v4_compat))
+                    || (!v6.is_loopback() && s[..6] == [0; 6] && is_forbidden_ipv4(v4_compat))
             }
         };
     }
@@ -227,4 +227,31 @@ pub(crate) fn validate_followup_url(
         )));
     }
     Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r4_p1_1_ipv6_loopback_allowed_and_link_local_or_v4_compat_blocked() {
+        for allowed in ["[::1]", "::1", "[::1%25lo]", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.1]", "[fd12::1]", "127.0.0.1"] {
+            assert!(!is_link_local_redirect_host(allowed), "expected allowed for {allowed}");
+        }
+        for blocked in [
+            "[::]", "::", "[::0.0.0.2]", "[::0.1.2.3]", "[::169.254.169.254]",
+            "[::ffff:0.0.0.0]", "[::ffff:0.1.2.3]", "[::ffff:0.0]", "[::ffff:169.254.169.254]",
+            "[fe80::1]", "[fe80::1%25eth0]", "[febf::1]", "[fd00:ec2::254]",
+        ] {
+            assert!(is_link_local_redirect_host(blocked), "expected blocked for {blocked}");
+        }
+        let origin = parse_http_url("http://[::1]:8030/api/transaction/load").unwrap();
+        let allow_bracket = vec![normalize_allowlist_entry("[::1]:8040")];
+        let allow_bare = vec![normalize_allowlist_entry("::1")];
+        assert!(validate_followup_url_policy(&origin, &origin, "http://[::1]:8040/api/transaction/load", true, None, true, "t").is_ok());
+        assert!(validate_followup_url_policy(&origin, &origin, "http://[::1]:8040/api/transaction/load", true, Some(&allow_bracket), true, "t").is_ok());
+        assert!(validate_followup_url_policy(&origin, &origin, "http://[::1]:8040/api/transaction/load", true, Some(&allow_bare), true, "t").is_ok());
+        assert!(validate_followup_url_policy(&origin, &origin, "http://[::]:8040/api/transaction/load", true, None, true, "t").is_err());
+        assert!(validate_followup_url_policy(&origin, &origin, "http://[::ffff:0.1.2.3]:8040/api/transaction/load", true, None, true, "t").is_err());
+    }
 }

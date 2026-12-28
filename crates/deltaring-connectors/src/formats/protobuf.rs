@@ -18,8 +18,9 @@ use prost_types::{
 use super::columnar::RowBatchBuilder;
 use super::protobuf_wire::{
     append_decoded_val, append_empty_repeated, append_zero_default, decode_packed_wire_values,
-    decode_wire_value, encode_arrow_field, packable_scalar_wire_type, pb_type_to_arrow,
-    read_varint, skip_wire_field, DecodedVal, ProtoFieldDef,
+    decode_wire_value, encode_arrow_field, mismatch, packable_scalar_wire_type, pb_type_to_arrow,
+    read_bytes_cell, read_str_cell, read_varint, skip_wire_field, write_varint, DecodedVal,
+    ProtoFieldDef,
 };
 use super::sr_cache::resolve_wire_to_arrow_indices;
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
@@ -294,6 +295,35 @@ impl StreamFormatCodec for ProtobufCodec {
             });
         }
         Ok(out)
+    }
+}
+
+pub(super) fn encode_map_entry_field(
+    out: &mut Vec<u8>, arr: &dyn arrow_array::Array, row: usize, tag_base: u64, def: &ProtoFieldDef,
+) -> Result<(), ConnectorError> {
+    let invalid = || ConnectorError::InvalidInput(format!("invalid protobuf map_entry framing for field '{}'", def.name));
+    if let Some(b) = read_bytes_cell(arr, row) {
+        let mut pos = 0usize;
+        while pos < b.len() {
+            let len = usize::try_from(read_varint(b, &mut pos).map_err(|_| invalid())?).map_err(|_| invalid())?;
+            let end = pos.checked_add(len).filter(|&e| e <= b.len()).ok_or_else(invalid)?;
+            write_varint(out, tag_base | 2);
+            write_varint(out, len as u64);
+            out.extend_from_slice(&b[pos..end]);
+            pos = end;
+        }
+        Ok(())
+    } else if let Some(s) = read_str_cell(arr, row) {
+        let items: Vec<String> = serde_json::from_str(s).map_err(|_| invalid())?;
+        for item in &items {
+            let entry = super::scalar_parse::parse_binary_text(item).ok_or_else(invalid)?;
+            write_varint(out, tag_base | 2);
+            write_varint(out, entry.len() as u64);
+            out.extend_from_slice(&entry);
+        }
+        Ok(())
+    } else {
+        Err(mismatch(def))
     }
 }
 

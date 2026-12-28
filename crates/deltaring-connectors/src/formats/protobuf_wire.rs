@@ -46,6 +46,9 @@ pub(super) fn read_varint(buf: &[u8], pos: &mut usize) -> Result<u64, ()> {
     for _ in 0..10 {
         let b = *buf.get(*pos).ok_or(())?;
         *pos += 1;
+        if shift == 63 && b > 1 {
+            return Err(());
+        }
         val |= u64::from(b & 0x7F) << shift;
         if (b & 0x80) == 0 {
             return Ok(val);
@@ -346,6 +349,9 @@ pub(super) fn encode_arrow_field(
                 out.extend_from_slice(tmp.as_bytes());
             }
         }
+        PbType::Message if def.is_map_entry => {
+            super::protobuf::encode_map_entry_field(out, arr, row, tag_base, def)?;
+        }
         PbType::Bytes | PbType::Message => {
             let b = read_bytes_cell(arr, row).ok_or_else(|| mismatch(def))?;
             write_varint(out, tag_base | 2);
@@ -373,16 +379,16 @@ fn read_u32_cell(arr: &dyn Array, row: usize) -> Option<u32> {
 fn read_u64_cell(arr: &dyn Array, row: usize) -> Option<u64> {
     arr.as_any().downcast_ref::<UInt64Array>().map(|a| a.value(row)).or_else(|| read_u32_cell(arr, row).map(u64::from))
 }
-fn read_str_cell(arr: &dyn Array, row: usize) -> Option<&str> {
+pub(super) fn read_str_cell(arr: &dyn Array, row: usize) -> Option<&str> {
     arr.as_any().downcast_ref::<StringViewArray>().map(|a| a.value(row))
         .or_else(|| arr.as_any().downcast_ref::<StringArray>().map(|a| a.value(row)))
         .or_else(|| arr.as_any().downcast_ref::<LargeStringArray>().map(|a| a.value(row)))
 }
-fn read_bytes_cell(arr: &dyn Array, row: usize) -> Option<&[u8]> {
+pub(super) fn read_bytes_cell(arr: &dyn Array, row: usize) -> Option<&[u8]> {
     arr.as_any().downcast_ref::<BinaryViewArray>().map(|a| a.value(row))
         .or_else(|| arr.as_any().downcast_ref::<BinaryArray>().map(|a| a.value(row)))
         .or_else(|| arr.as_any().downcast_ref::<LargeBinaryArray>().map(|a| a.value(row)))
 }
-fn mismatch(def: &ProtoFieldDef) -> ConnectorError {
+pub(super) fn mismatch(def: &ProtoFieldDef) -> ConnectorError {
     ConnectorError::InvalidInput(format!("Arrow column type mismatch for protobuf field '{}'", def.name))
 }

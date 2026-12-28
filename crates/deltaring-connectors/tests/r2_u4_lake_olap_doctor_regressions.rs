@@ -1655,3 +1655,65 @@ fn r3c_p1_3_iceberg_rest_oauth2_single_flight_invalidation_race_and_saturating_t
     assert_eq!(calls.load(Ordering::SeqCst), 2, "expected exact 1 stale call + 1 single-flight fresh call");
     srv.join().unwrap();
 }
+
+#[test]
+fn r4_p1_1_olap_redirect_blocks_ipv6_v4_compat_and_allows_ipv6_loopback() {
+    let fe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fe_addr = fe.local_addr().unwrap();
+    let fe_thr = thread::spawn(move || {
+        for loc in [
+            "http://[::]:8040/api/transaction/load",
+            "http://[::0.1.2.3]:8040/api/transaction/load",
+            "http://[::169.254.169.254]:8040/api/transaction/load",
+            "http://[::ffff:0.0.0.0]:8040/api/transaction/load",
+        ] {
+            let (mut s, _) = fe.accept().unwrap();
+            let _ = read_http_req_basic(&mut s, false);
+            write_http_resp(&mut s, 307, &[("Location", loc)], b"");
+        }
+    });
+    let rb = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+        vec![Arc::new(Int64Array::from(vec![1]))],
+    )
+    .unwrap();
+    let mut tr = HttpStarRocksTransport::new(HttpStarRocksConfig::new(
+        format!("http://{fe_addr}"),
+        "db",
+        "t",
+        "root",
+        "",
+    ))
+    .unwrap();
+    for i in 1..=4 {
+        let err = tr.load(&format!("r4_ll_{i}"), i, &rb).unwrap_err();
+        assert!(
+            matches!(err, LakehouseError::InvalidInput(_)) && err.to_string().contains("link-local"),
+            "case {i} expected link-local reject, got {err}"
+        );
+    }
+    fe_thr.join().unwrap();
+
+    // If IPv6 loopback is available on this host, verify live FE->BE 307 on [::1] succeeds!
+    if let (Ok(fe6), Ok(be6)) = (TcpListener::bind("[::1]:0"), TcpListener::bind("[::1]:0")) {
+        let fe6_addr = fe6.local_addr().unwrap();
+        let be6_addr = be6.local_addr().unwrap();
+        let fe6_thr = thread::spawn(move || {
+            let (mut s, _) = fe6.accept().unwrap();
+            let _ = read_http_req_basic(&mut s, false);
+            let loc = format!("http://{be6_addr}/api/transaction/load");
+            write_http_resp(&mut s, 307, &[("Location", loc.as_str())], b"");
+        });
+        let be6_thr = thread::spawn(move || {
+            let (mut s, _) = be6.accept().unwrap();
+            let _ = read_http_req_basic(&mut s, true);
+            write_http_resp(&mut s, 200, &[], br#"{"Status":"OK","NumberLoadedRows":1,"NumberFilteredRows":0}"#);
+        });
+        let cfg = HttpStarRocksConfig::new(format!("http://{fe6_addr}"), "db", "t", "root", "")
+            .with_be_host_allowlist(vec![format!("{be6_addr}")]);
+        let mut tr6 = HttpStarRocksTransport::new(cfg).unwrap();
+        assert_eq!(tr6.load("r4_v6_ok", 1, &rb).unwrap(), 1);
+        fe6_thr.join().unwrap();
+        be6_thr.join().unwrap();
+    }
+}

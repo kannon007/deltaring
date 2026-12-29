@@ -227,10 +227,10 @@ impl KafkaMultiplexedCdcStream {
                     batch,
                 }
             });
+            self.pending_batches.extend(part_batches);
             if let Some(adv) = adv_off {
                 self.next_fetch_offsets.insert((topic, partition), adv);
             }
-            self.pending_batches.extend(part_batches);
         }
         self.rr_cursor = (self.rr_cursor + 1) % n;
         Ok(())

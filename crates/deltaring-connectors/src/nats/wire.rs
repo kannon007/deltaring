@@ -181,7 +181,9 @@ impl NatsWireConn {
         Ok(conn)
     }
     fn send_connect_and_handshake(&mut self, opts: &NatsConnectOptions, use_tls: bool) -> Result<(), ConnectorError> {
-        let req_opt = |v: &Option<String>, msg: &str| v.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput(msg.into()));
+        fn req_opt<'a>(v: &'a Option<String>, msg: &str) -> Result<&'a str, ConnectorError> {
+            v.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput(msg.into()))
+        }
         let (user, pass, auth_token) = match opts.auth_mode {
             NatsAuthMode::None => (None, None, None),
             NatsAuthMode::UserPass => (Some(req_opt(&opts.user, "NATS user_pass requires user")?), Some(req_opt(&opts.password, "NATS user_pass requires password")?), None),

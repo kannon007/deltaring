@@ -13,13 +13,14 @@ use deltaring_core::DeltaBatch;
 
 use crate::pg_wal::adapter_keyless::{extract_pg_pk_row, format_typed_pg_literal};
 use crate::pg_wal::auth::parse_pg_error_fields;
-use crate::pg_wal::catalog::{quote_pg_ident, DiscoveredPgTable};
+use crate::pg_wal::catalog::DiscoveredPgTable;
 use crate::pg_wal::cloud_compat::query_rows_soft;
 use crate::pg_wal::pg_fast_snapshot::{
     select_copy_format, CopyDecoder, FastSnapshotRangeConfig, PgCopyFormat,
 };
 use crate::pg_wal::pgoutput::PgColumn;
 use crate::pg_wal::query_wire::PgQueryClient;
+use crate::pg_wal::sink_ddl::quote_pg_ident;
 use crate::pg_wal::vnode_scatter::scatter_batch_by_key_columns;
 use crate::pg_wal::wire::PgWalError;
 
@@ -35,8 +36,8 @@ fn build_where_copy_sql(
     if table.columns.is_empty() {
         return Err(proto_err("cannot build COPY SQL for table with no columns"));
     }
-    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
-    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
+    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Result<Vec<_>, _>>().map_err(proto_err)?.join(", ");
+    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace).map_err(proto_err)?, quote_pg_ident(&table.name).map_err(proto_err)?);
     let fmt_str = match fmt { PgCopyFormat::Binary => "binary", PgCopyFormat::Text => "text" };
     Ok(match where_clause.filter(|w| !w.trim().is_empty()) {
         Some(wh) => format!("COPY (SELECT {cols_sql} FROM {fqn} WHERE {wh}) TO STDOUT (FORMAT {fmt_str})"),
@@ -50,8 +51,8 @@ pub(crate) fn probe_single_pk_max(
     pk_col: &PgColumn,
     lower_excl: Option<&str>,
 ) -> Result<Option<String>, ConnectorError> {
-    let q_pk = quote_pg_ident(&pk_col.name);
-    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
+    let q_pk = quote_pg_ident(&pk_col.name).map_err(proto_err)?;
+    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace).map_err(proto_err)?, quote_pg_ident(&table.name).map_err(proto_err)?);
     let where_sql = lower_excl
         .map(|lo| format!(" WHERE {q_pk} > {}", format_typed_pg_literal(lo, pk_col)))
         .unwrap_or_default();

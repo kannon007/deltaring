@@ -21,9 +21,9 @@ use deltaring_core::DlqErrorCode;
 
 use super::adapter::{align_params_to_sql_placeholders, AdbcDialectExecutor};
 pub use super::adbc_lob::{
-    apply_lob_size_guard, build_lob_chunk_sql, build_lob_chunk_sql_for_kind,
-    build_lob_chunk_sql_parameterized, decode_utf16le_bytes, guard_delta_batch_lobs, AdbcLobKind,
-    LobGuardedBatch, ORACLE_SAFE_BLOB_CHUNK_BYTES, ORACLE_SAFE_CLOB_CHUNK_UNITS,
+    apply_lob_size_guard, build_lob_chunk_sql_for_kind, build_lob_chunk_sql_parameterized,
+    decode_utf16le_bytes, guard_delta_batch_lobs, AdbcLobKind, LobGuardedBatch,
+    ORACLE_SAFE_BLOB_CHUNK_BYTES, ORACLE_SAFE_CLOB_CHUNK_UNITS,
 };
 use super::adbc_lob::{build_lob_chunk_params, extract_first_lob_chunk, parse_adbc_objects};
 

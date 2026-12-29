@@ -16,11 +16,7 @@ use crate::pg_wal::cloud_compat::{
 use crate::postgres::PgQueryClient;
 
 fn cell_str(rows: &[Vec<Option<Vec<u8>>>], r: usize, c: usize) -> Option<String> {
-    rows.get(r)
-        .and_then(|row| row.get(c))
-        .and_then(Option::as_deref)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::to_string)
+    rows.get(r).and_then(|row| crate::pg_wal::query_wire::cell_utf8(row, c)).map(str::to_string)
 }
 
 #[inline]

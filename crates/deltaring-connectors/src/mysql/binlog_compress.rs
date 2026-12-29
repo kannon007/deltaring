@@ -173,37 +173,36 @@ impl StreamingPayloadEventReader {
     }
 }
 
-/// Helper to build a valid MySQL 8.0 `Transaction_payload_event (40)` body for tests.
-#[cfg(test)]
-pub(crate) fn encode_test_zstd_payload(inner_events: &[u8]) -> Vec<u8> {
-    let comp = zstd::stream::encode_all(Cursor::new(inner_events), 3).unwrap();
-    let push_tlv = |out: &mut Vec<u8>, tag: u8, val: u64| {
-        let mut vbuf = Vec::new();
-        if val < 251 {
-            vbuf.push(val as u8);
-        } else if val < 65536 {
-            vbuf.push(0xFC);
-            vbuf.extend_from_slice(&(val as u16).to_le_bytes());
-        } else {
-            vbuf.push(0xFD);
-            vbuf.extend_from_slice(&(val as u32).to_le_bytes()[..3]);
-        }
-        out.push(tag);
-        out.push(vbuf.len() as u8);
-        out.extend_from_slice(&vbuf);
-    };
-    let mut body = Vec::new();
-    push_tlv(&mut body, 1, comp.len() as u64);
-    push_tlv(&mut body, 2, COMP_TYPE_ZSTD);
-    push_tlv(&mut body, 3, inner_events.len() as u64);
-    body.push(0); // OTW_HEADER_END_MARK
-    body.extend_from_slice(&comp);
-    body
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Helper to build a valid MySQL 8.0 `Transaction_payload_event (40)` body for tests.
+    fn encode_test_zstd_payload(inner_events: &[u8]) -> Vec<u8> {
+        let comp = zstd::stream::encode_all(Cursor::new(inner_events), 3).unwrap();
+        let push_tlv = |out: &mut Vec<u8>, tag: u8, val: u64| {
+            let mut vbuf = Vec::new();
+            if val < 251 {
+                vbuf.push(val as u8);
+            } else if val < 65536 {
+                vbuf.push(0xFC);
+                vbuf.extend_from_slice(&(val as u16).to_le_bytes());
+            } else {
+                vbuf.push(0xFD);
+                vbuf.extend_from_slice(&(val as u32).to_le_bytes()[..3]);
+            }
+            out.push(tag);
+            out.push(vbuf.len() as u8);
+            out.extend_from_slice(&vbuf);
+        };
+        let mut body = Vec::new();
+        push_tlv(&mut body, 1, comp.len() as u64);
+        push_tlv(&mut body, 2, COMP_TYPE_ZSTD);
+        push_tlv(&mut body, 3, inner_events.len() as u64);
+        body.push(0); // OTW_HEADER_END_MARK
+        body.extend_from_slice(&comp);
+        body
+    }
 
     #[test]
     fn streaming_zstd_payload_reads_one_inner_event_at_a_time() {

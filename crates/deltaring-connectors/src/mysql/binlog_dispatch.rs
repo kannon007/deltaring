@@ -167,7 +167,7 @@ impl MysqlBinlogDecoder {
                 Ok(DecodedBinlogOutcome::None)
             }
             BinlogSqlAction::XaRollback(xkey) => {
-                let rolled = self.xa.rollback(&xkey);
+                let rolled = self.xa.take_xid(&xkey);
                 if let Some((_, Some(parked))) = rolled {
                     self.commit_gtid_value(parked);
                 }

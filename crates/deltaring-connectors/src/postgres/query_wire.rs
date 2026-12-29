@@ -21,6 +21,11 @@ const MAX_BACKEND_FRAME_BYTES: usize = 64 * 1024 * 1024;
 #[inline]
 fn proto(msg: impl Into<String>) -> PgWalError { PgWalError::Protocol(msg.into()) }
 
+#[inline]
+pub(crate) fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<&str> {
+    row.get(idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok())
+}
+
 /// Column metadata parsed from a PostgreSQL `RowDescription` (`'T'`) message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PgQueryColumn {

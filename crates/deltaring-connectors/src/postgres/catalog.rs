@@ -19,6 +19,7 @@ use crate::pg_wal::cloud_compat::{
 use crate::pg_wal::pg_types::pg_col_to_arrow_field;
 use crate::pg_wal::pgoutput::PgColumn;
 use crate::pg_wal::query_wire::{PgQueryClient, PgQueryResult};
+use crate::pg_wal::sink_ddl::quote_pg_ident;
 use crate::pg_wal::tuple_codec::decode_text_rows_to_deltaring_batch;
 use crate::pg_wal::wire::PgWalError;
 
@@ -65,22 +66,6 @@ impl DiscoveredPgTable {
     }
 }
 
-fn validate_schema_ident(ident: &str) -> Result<(), PgWalError> {
-    if ident.is_empty() || ident.len() > 63 {
-        return Err(PgWalError::Protocol(format!("invalid schema '{ident}': length must be 1..=63")));
-    }
-    let mut chars = ident.chars();
-    let first = chars.next().unwrap_or('\0');
-    if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(PgWalError::Protocol(format!("invalid schema '{ident}': only ASCII [A-Za-z0-9_] allowed")));
-    }
-    Ok(())
-}
-
-pub(crate) fn quote_pg_ident(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
 fn build_table_filter_clause_opts(
     schemas: Option<&[&str]>,
     fold_partitioned_tables: bool,
@@ -101,7 +86,7 @@ fn build_table_filter_clause_opts(
         if list.is_empty() { return Ok(None); }
         let mut quoted = Vec::with_capacity(list.len());
         for &s in list {
-            validate_schema_ident(s)?;
+            crate::pg_wal::client::validate_pg_ident(s, "schema")?;
             quoted.push(format!("'{s}'"));
         }
         clause.push_str(" AND n.nspname IN (");
@@ -316,20 +301,24 @@ pub(crate) fn fetch_table_deltaring_batches_offline_with_tx(
     if chunk_rows == 0 { return Err(PgWalError::Protocol("chunk_rows must be > 0".into())); }
     if table.columns.is_empty() { return Ok(Vec::new()); }
     let schema = table.to_arrow_schema();
-    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
+    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
     let order_sql = if table.pk_columns.is_empty() {
         if table.relkind == b'p' { "tableoid, ctid".to_string() } else { "ctid".to_string() }
     } else {
-        table.pk_columns.iter().map(|c| quote_pg_ident(c)).collect::<Vec<_>>().join(", ")
+        table.pk_columns.iter().map(|c| quote_pg_ident(c)).collect::<Result<Vec<_>, _>>()?.join(", ")
     };
-    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
+    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace)?, quote_pg_ident(&table.name)?);
     let pk_spec: Option<Vec<(usize, &PgColumn)>> = (!table.pk_columns.is_empty())
         .then(|| table.pk_columns.iter().map(|pk| table.columns.iter().enumerate().find(|(_, c)| &c.name == pk)).collect())
         .flatten();
-    let pk_lhs = pk_spec.as_ref().map(|pks| {
-        if pks.len() == 1 { quote_pg_ident(&pks[0].1.name) }
-        else { format!("({})", pks.iter().map(|(_, c)| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ")) }
-    });
+    let pk_lhs = match pk_spec.as_ref() {
+        Some(pks) if pks.len() == 1 => Some(quote_pg_ident(&pks[0].1.name)?),
+        Some(pks) => Some(format!(
+            "({})",
+            pks.iter().map(|(_, c)| quote_pg_ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ")
+        )),
+        None => None,
+    };
     let where_base = where_clause.map(str::trim).filter(|w| !w.is_empty());
 
     if !in_open_tx { client.execute("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY;")?; }
@@ -464,11 +453,12 @@ mod tests {
 
     #[test]
     fn schema_validation_blocks_sql_injection_and_filters_match_spec() {
-        assert!(validate_schema_ident("public").is_ok());
-        assert!(validate_schema_ident("biz_2").is_ok());
-        assert!(validate_schema_ident("").is_err());
-        assert!(validate_schema_ident("1bad").is_err());
-        assert!(validate_schema_ident("public'; DROP TABLE x;--").is_err());
+        use crate::pg_wal::client::validate_pg_ident;
+        assert!(validate_pg_ident("public", "schema").is_ok());
+        assert!(validate_pg_ident("biz_2", "schema").is_ok());
+        assert!(validate_pg_ident("", "schema").is_err());
+        assert!(validate_pg_ident("1bad", "schema").is_err());
+        assert!(validate_pg_ident("public'; DROP TABLE x;--", "schema").is_err());
         assert_eq!(build_table_filter_clause(Some(&[])).unwrap(), None);
         let f = build_table_filter_clause(Some(&["public", "biz"])).unwrap().unwrap();
         assert!(f.contains("c.relkind = 'r' AND c.relpersistence = 'p'"));
@@ -476,7 +466,9 @@ mod tests {
         assert!(f.contains("n.nspname NOT LIKE 'pg_toast%'"));
         assert!(f.contains("n.nspname NOT LIKE 'pg_temp_%'"));
         assert!(f.contains("n.nspname IN ('public', 'biz')"));
-        assert_eq!(quote_pg_ident("my\"col"), "\"my\"\"col\"");
+        assert_eq!(quote_pg_ident("my\"col").unwrap(), "\"my\"\"col\"");
+        assert!(quote_pg_ident("").is_err());
+        assert!(quote_pg_ident("bad\0id").is_err());
     }
 
     #[test]

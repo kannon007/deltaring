@@ -90,10 +90,7 @@ pub fn build_numeric_pk_ranges_mysql(
 }
 
 fn cell_str(row: &[Option<Vec<u8>>], idx: usize) -> Option<&str> {
-    row.get(idx)
-        .and_then(Option::as_deref)
-        .and_then(|b| std::str::from_utf8(b).ok())
-        .map(str::trim)
+    super::source_stream::cell_utf8_ref(row, idx).map(str::trim)
 }
 
 /// Plans O(1) numeric primary-key ranges via a single index-only `SELECT MIN(pk), MAX(pk)`

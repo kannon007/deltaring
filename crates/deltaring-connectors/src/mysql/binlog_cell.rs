@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use arrow_array::builder::{Float32Builder, Float64Builder, PrimitiveBuilder};
-use arrow_array::types::ArrowPrimitiveType;
+use arrow_array::builder::PrimitiveBuilder;
+use arrow_array::types::{ArrowPrimitiveType, Float32Type, Float64Type};
 use arrow_array::ArrayRef;
 use arrow_schema::DataType;
 use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
@@ -256,44 +256,53 @@ where
     Arc::new(b.finish())
 }
 
-pub(crate) fn build_float32_col(
-    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool, dlq: &mut LazyDlqBuilder,
-) -> ArrayRef {
-    let mut b = Float32Builder::with_capacity(n);
+fn build_float_col<T>(
+    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool,
+    dlq: &mut LazyDlqBuilder,
+    convert: impl Fn(&BinlogCellValue<'_>) -> Option<T::Native>,
+) -> ArrayRef
+where
+    T: ArrowPrimitiveType,
+    T::Native: Default,
+{
+    let mut b = PrimitiveBuilder::<T>::with_capacity(n);
     for r in 0..n {
-        match if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null } {
-            BinlogCellValue::Null => { if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); } append_null_or_default(&mut b, nl); }
-            BinlogCellValue::Float32(v) if v.is_finite() => b.append_value(*v),
-            BinlogCellValue::Float64(v) if (*v as f32).is_finite() => b.append_value(*v as f32),
-            BinlogCellValue::Int64(v) => b.append_value(*v as f32),
-            BinlogCellValue::UInt64(v) => b.append_value(*v as f32),
-            c => match c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()) {
-                Some(v) => b.append_value(v),
-                None => { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); append_null_or_default(&mut b, nl); }
-            },
+        let cell = if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null };
+        if matches!(cell, BinlogCellValue::Null) {
+            if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); }
+            append_null_or_default(&mut b, nl);
+            continue;
+        }
+        match convert(cell) {
+            Some(v) => b.append_value(v),
+            None => { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); append_null_or_default(&mut b, nl); }
         }
     }
     Arc::new(b.finish())
 }
 
+pub(crate) fn build_float32_col(
+    cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool, dlq: &mut LazyDlqBuilder,
+) -> ArrayRef {
+    build_float_col::<Float32Type>(cells, n, ncols, c_idx, nl, dlq, |cell| match cell {
+        BinlogCellValue::Float32(v) if v.is_finite() => Some(*v),
+        BinlogCellValue::Float64(v) if (*v as f32).is_finite() => Some(*v as f32),
+        BinlogCellValue::Int64(v) => Some(*v as f32),
+        BinlogCellValue::UInt64(v) => Some(*v as f32),
+        c => c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()),
+    })
+}
+
 pub(crate) fn build_float64_col(
     cells: &[BinlogCellValue<'_>], n: usize, ncols: usize, c_idx: usize, nl: bool, dlq: &mut LazyDlqBuilder,
 ) -> ArrayRef {
-    let mut b = Float64Builder::with_capacity(n);
-    for r in 0..n {
-        match if c_idx < ncols { &cells[r * ncols + c_idx] } else { &BinlogCellValue::Null } {
-            BinlogCellValue::Null => { if !nl { dlq.mark_dirty(r, DlqErrorCode::ConstraintViolation); } append_null_or_default(&mut b, nl); }
-            BinlogCellValue::Float64(v) if v.is_finite() => b.append_value(*v),
-            BinlogCellValue::Float32(v) if f64::from(*v).is_finite() => b.append_value(f64::from(*v)),
-            BinlogCellValue::Int64(v) => b.append_value(*v as f64),
-            BinlogCellValue::UInt64(v) => b.append_value(*v as f64),
-            c => match c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite()) {
-                Some(v) => b.append_value(v),
-                None => { dlq.mark_dirty(r, DlqErrorCode::NonFiniteFloat); append_null_or_default(&mut b, nl); }
-            },
-        }
-    }
-    Arc::new(b.finish())
+    build_float_col::<Float64Type>(cells, n, ncols, c_idx, nl, dlq, |cell| match cell {
+        BinlogCellValue::Float64(v) if v.is_finite() => Some(*v),
+        BinlogCellValue::Float32(v) if f64::from(*v).is_finite() => Some(f64::from(*v)),
+        BinlogCellValue::Int64(v) => Some(*v as f64),
+        BinlogCellValue::UInt64(v) => Some(*v as f64),
+        c => c.as_bytes().and_then(|raw| std::str::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite()),
+    })
 }
 
 #[cfg(test)]

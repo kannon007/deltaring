@@ -15,8 +15,6 @@ pub(crate) use super::sink_cell::{
     append_mysql_cell_mode, append_mysql_decimal_var_cell_mode, build_formatters,
     validate_mysql_txn_label,
 };
-#[cfg(test)]
-pub(crate) use super::sink_cell::append_mysql_cell;
 pub use super::sink_ddl::{
     field_to_mysql_sql, field_to_mysql_sql_with_caps, render_mysql_alter_table_sql,
     render_mysql_alter_table_sql_with_caps, render_mysql_create_table_sql,
@@ -279,6 +277,7 @@ pub(crate) fn render_mysql_delete_by_key_chunks(
 
 #[cfg(test)]
 mod tests {
+    use super::super::sink_cell::append_mysql_cell;
     use super::*;
     use arrow_array::{
         BinaryArray, BooleanArray, Date32Array, Float64Array, Int64Array, Time64MicrosecondArray,

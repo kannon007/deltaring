@@ -74,13 +74,9 @@ pub fn parse_pg_binary_numeric(bytes: &[u8], target_scale: i8, precision: u8) ->
 /// Converts a 16-byte PostgreSQL binary UUID into a 36-byte lowercase dashed ASCII stack buffer.
 #[inline]
 pub(crate) fn format_pg_binary_uuid_buf(bytes: &[u8]) -> Option<[u8; 36]> {
-    if bytes.len() != 16 { return None; }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let (mut out, mut p) = ([0u8; 36], 0usize);
-    for (i, &b) in bytes.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) { out[p] = b'-'; p += 1; }
-        out[p] = HEX[(b >> 4) as usize]; out[p + 1] = HEX[(b & 0x0f) as usize]; p += 2;
-    }
+    let raw: [u8; 16] = bytes.try_into().ok()?;
+    let mut out = [0u8; 36];
+    uuid::Uuid::from_bytes(raw).hyphenated().encode_lower(&mut out);
     Some(out)
 }
 

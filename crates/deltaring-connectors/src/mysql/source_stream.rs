@@ -32,8 +32,12 @@ pub(crate) fn escape_mysql_str_mode(s: &str, no_backslash_escapes: bool) -> Resu
     Ok(out)
 }
 
+pub(super) fn cell_utf8_ref(row: &[Option<Vec<u8>>], idx: usize) -> Option<&str> {
+    row.get(idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok())
+}
+
 pub(super) fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<String> {
-    row.get(idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok()).map(str::to_string)
+    cell_utf8_ref(row, idx).map(str::to_string)
 }
 
 pub fn discover_single_mysql_table<E: MysqlSqlExecutor + ?Sized>(

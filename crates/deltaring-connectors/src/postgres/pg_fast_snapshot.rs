@@ -5,11 +5,12 @@
 use deltaring_core::DeltaBatch;
 
 use super::adapter_keyless::format_typed_pg_literal;
-use super::catalog::{quote_pg_ident, DiscoveredPgTable};
+use super::catalog::DiscoveredPgTable;
 use super::cloud_compat::query_rows_soft;
 use super::pg_copy_binary::{supports_binary_copy_schema, PgCopyBinaryDecoder, PgCopyTextDecoder};
 use super::pgoutput::PgColumn;
 use super::query_wire::PgQueryClient;
+use super::sink_ddl::quote_pg_ident;
 use super::wire::PgWalError;
 
 /// Wire format selected for a PostgreSQL `COPY ... TO STDOUT` snapshot range.
@@ -219,8 +220,8 @@ pub fn plan_pk_ranges_from_pg_stats(client: &mut PgQueryClient, table: &Discover
         if !bounds.is_empty() { return Ok(build_pk_ranges_from_bounds(&pk_col.name, pk_col.type_oid, &bounds, desired_ranges, est_rows)); }
     }
     if table.pk_columns.len() == 1 && matches!(pk_col.type_oid, 20 | 21 | 23 | 26) {
-        let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
-        let q_pk = quote_pg_ident(&pk_col.name);
+        let fqn = format!("{}.{}", quote_pg_ident(&table.namespace)?, quote_pg_ident(&table.name)?);
+        let q_pk = quote_pg_ident(&pk_col.name)?;
         if let Some(row) = query_rows_soft(client, &format!("SELECT MIN({q_pk})::text, MAX({q_pk})::text FROM {fqn}"))?
             .and_then(|mm| mm.rows.into_iter().next())
         {
@@ -287,18 +288,15 @@ pub fn select_copy_format(table: &DiscoveredPgTable, force_text: bool) -> PgCopy
 /// statement for `range`, typing PK literals via explicit PostgreSQL OID casts.
 pub fn build_range_copy_sql(table: &DiscoveredPgTable, range: &PgSnapshotRange, fmt: PgCopyFormat) -> Result<String, PgWalError> {
     if table.columns.is_empty() { return Err(proto("cannot build range COPY SQL for table with no columns")); }
-    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
-    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace), quote_pg_ident(&table.name));
+    let cols_sql = table.columns.iter().map(|c| quote_pg_ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
+    let fqn = format!("{}.{}", quote_pg_ident(&table.namespace)?, quote_pg_ident(&table.name)?);
     let where_clause = match &range.kind {
         SnapshotRangeKind::PkRange { pk_col, pk_type_oid, lower_excl, upper_incl } => {
             if lower_excl.is_none() && upper_incl.is_none() {
                 None
             } else {
-                if pk_col.is_empty() || pk_col.as_bytes().contains(&0) {
-                    return Err(proto("PkRange with bounds requires valid non-empty pk_col"));
-                }
                 let col = PgColumn { flags: 0, name: pk_col.clone(), type_oid: *pk_type_oid, atttypmod: -1 };
-                let q_pk = quote_pg_ident(pk_col);
+                let q_pk = quote_pg_ident(pk_col)?;
                 let mut preds = Vec::with_capacity(2);
                 if let Some(lo) = lower_excl {
                     if lo.as_bytes().contains(&0) { return Err(proto("PkRange lower_excl must not contain NUL bytes")); }
@@ -342,65 +340,11 @@ impl CopyDecoder {
     }
 }
 
-/// Executes a single snapshot range inside a short `REPEATABLE READ READ ONLY` transaction,
-/// streaming decoded [`DeltaBatch`]es immediately to `on_batch` and committing immediately after.
-#[allow(clippy::too_many_arguments)]
-pub fn execute_range_copy_short_tx<F>(
-    client: &mut PgQueryClient,
-    table: &DiscoveredPgTable,
-    range: &PgSnapshotRange,
-    cfg: &FastSnapshotRangeConfig,
-    pipeline_id: u32,
-    table_id: u32,
-    epoch_id: u64,
-    watermark_ts: i64,
-    mut on_batch: F,
-) -> Result<u64, PgWalError>
-where
-    F: FnMut(DeltaBatch) -> Result<(), PgWalError>,
-{
-    let fmt = select_copy_format(table, cfg.force_text);
-    let sql = build_range_copy_sql(table, range, fmt)?;
-    let mut decoder = CopyDecoder::new(table, fmt, cfg);
-
-    client.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")?;
-    let (mut pending, mut total_rows) = (Vec::new(), 0u64);
-    let mut emit_pending = |pending: &mut Vec<DeltaBatch>, total: &mut u64| -> Result<(), PgWalError> {
-        for mut batch in pending.drain(..) {
-            batch.envelope.pipeline_id = pipeline_id;
-            batch.envelope.table_id = table_id;
-            batch.envelope.epoch_id = epoch_id;
-            batch.envelope.watermark_ts = watermark_ts;
-            *total = total.saturating_add(batch.payload.num_rows() as u64);
-            on_batch(batch)?;
-        }
-        Ok(())
-    };
-
-    let stream_res = (|| -> Result<(), PgWalError> {
-        client.copy_out_stream(&sql, |chunk| {
-            decoder.feed_chunk(chunk, &mut pending)?;
-            emit_pending(&mut pending, &mut total_rows)
-        })?;
-        decoder.finish(&mut pending)?;
-        emit_pending(&mut pending, &mut total_rows)
-    })();
-
-    if let Err(err) = stream_res {
-        let _ = client.execute("ROLLBACK");
-        return Err(err);
-    }
-    client.execute("COMMIT")?;
-    Ok(total_rows)
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::thread;
-
-    use arrow_array::Int64Array;
 
     use super::*;
     use crate::postgres::client::PgReplicationClientConfig;
@@ -584,89 +528,6 @@ mod tests {
             build_range_copy_sql(&std_tbl, &ctid_tail, PgCopyFormat::Text).unwrap(),
             "COPY (SELECT \"id\", \"name\" FROM \"public\".\"orders\" WHERE ctid >= '(128,1)'::pg_catalog.tid) TO STDOUT (FORMAT text)"
         );
-    }
-
-    #[test]
-    fn short_tx_copy_streams_batches_commits_and_rolls_back_on_error() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = thread::spawn(move || {
-            let mut s = accept_pg_startup(&listener);
-
-            let (t, q) = read_frontend_frame(&mut s);
-            assert_eq!(t, b'Q');
-            assert_eq!(q, b"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY\0");
-            write_frame(&mut s, b'C', b"BEGIN\0");
-            write_frame(&mut s, b'Z', b"T");
-
-            let (t, q) = read_frontend_frame(&mut s);
-            assert_eq!(t, b'Q');
-            assert!(std::str::from_utf8(&q).unwrap().contains("FORMAT text"));
-            write_frame(&mut s, b'H', &[0, 0, 1, 0, 0]);
-            write_frame(&mut s, b'd', b"10\n20\n");
-            write_frame(&mut s, b'd', b"30\n\\.\n");
-            write_frame(&mut s, b'c', &[]);
-            write_frame(&mut s, b'C', b"COPY 3\0");
-            write_frame(&mut s, b'Z', b"T");
-
-            let (t, q) = read_frontend_frame(&mut s);
-            assert_eq!(t, b'Q');
-            assert_eq!(q, b"COMMIT\0");
-            write_frame(&mut s, b'C', b"COMMIT\0");
-            write_frame(&mut s, b'Z', b"I");
-
-            let (_, _) = read_frontend_frame(&mut s);
-            write_frame(&mut s, b'C', b"BEGIN\0");
-            write_frame(&mut s, b'Z', b"T");
-
-            let (_, _) = read_frontend_frame(&mut s);
-            write_frame(&mut s, b'H', &[0, 0, 1, 0, 0]);
-            write_frame(&mut s, b'd', b"99\n\\.\n");
-            write_frame(&mut s, b'c', &[]);
-            write_frame(&mut s, b'C', b"COPY 1\0");
-            write_frame(&mut s, b'Z', b"T");
-
-            let (t, q) = read_frontend_frame(&mut s);
-            assert_eq!(t, b'Q');
-            assert_eq!(q, b"ROLLBACK\0");
-            write_frame(&mut s, b'C', b"ROLLBACK\0");
-            write_frame(&mut s, b'Z', b"I");
-
-            let (x, _) = read_frontend_frame(&mut s);
-            assert_eq!(x, b'X');
-        });
-
-        let cfg = PgReplicationClientConfig::new("127.0.0.1", port, "pguser", "testdb");
-        let mut client = PgQueryClient::connect(&cfg).unwrap();
-        let table = sample_table(&[("id", 20)], &["id"], b'r');
-        let range = PgSnapshotRange {
-            range_id: 0,
-            kind: SnapshotRangeKind::PkRange { pk_col: "id".into(), pk_type_oid: 20, lower_excl: None, upper_incl: None },
-            estimated_rows: 3,
-        };
-        let snap_cfg = FastSnapshotRangeConfig { batch_rows: 2, force_text: true, ..Default::default() };
-
-        let mut seen = Vec::new();
-        let rows = execute_range_copy_short_tx(&mut client, &table, &range, &snap_cfg, 7, 42, 9, 1234, |b| {
-            assert_eq!((b.envelope.pipeline_id, b.envelope.table_id, b.envelope.epoch_id, b.envelope.watermark_ts), (7, 42, 9, 1234));
-            let col = b.payload.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
-            for i in 0..col.len() { seen.push(col.value(i)); }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(rows, 3);
-        assert_eq!(seen, vec![10, 20, 30]);
-        assert_eq!(client.tx_status(), b'I');
-
-        let err = execute_range_copy_short_tx(&mut client, &table, &range, &snap_cfg, 7, 42, 9, 1234, |_| {
-            Err(PgWalError::Protocol("sink backpressure".into()))
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("sink backpressure"));
-        assert_eq!(client.tx_status(), b'I');
-
-        client.close().unwrap();
-        srv.join().unwrap();
     }
 
     #[test]

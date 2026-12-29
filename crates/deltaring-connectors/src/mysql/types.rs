@@ -20,23 +20,9 @@ use super::parse_ascii::{
 };
 use crate::mysql::wire::MysqlError;
 
+#[inline]
 pub(crate) fn days_from_civil_mysql(year: i64, month: u32, day: u32) -> Option<i32> {
-    let leap = (year % 4 == 0) && (year % 100 != 0 || year % 400 == 0);
-    let max_d = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if leap { 29 } else { 28 },
-        _ => return None,
-    };
-    if !(1..=31).contains(&day) || day > max_d || year <= 0 {
-        return None;
-    }
-    let y = if month <= 2 { year - 1 } else { year };
-    let (era, yoe) = (y.div_euclid(400), y.rem_euclid(400));
-    let (m, d) = (i64::from(month), i64::from(day));
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    i32::try_from(era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)?).ok()
+    (year > 0).then(|| deltaring_core::days_from_civil(year, month, day)).flatten()
 }
 
 #[inline] pub(crate) fn parse_mysql_date(s: &str) -> Option<i32> { parse_mysql_date_bytes(s.as_bytes()) }

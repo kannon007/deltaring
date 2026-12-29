@@ -622,6 +622,7 @@ mod tests {
             sock.flush().unwrap();
             let _ = sock.read(&mut [0u8; 64]);
         });
+        crate::pg_wal::wire::reset_timeout_syscalls();
         let ccfg = PgReplicationClientConfig::new("127.0.0.1", port, "u", "db");
         let mut client = PgReplicationClient::connect(&ccfg).unwrap();
         client.start_logical_replication("dr_slot", 0, &["dr_pub"]).unwrap();
@@ -629,10 +630,10 @@ mod tests {
         for i in 0u8..5 {
             assert_eq!(client.read_copy_data(poll).unwrap(), Some(vec![b'w', i]));
         }
+        let syscalls = crate::pg_wal::wire::timeout_syscalls();
         assert!(
-            client.stream.timeout_syscalls <= 1,
-            "buffered WAL frames must skip setsockopt, saw {} calls",
-            client.stream.timeout_syscalls
+            syscalls <= 1,
+            "buffered WAL frames must skip setsockopt, saw {syscalls} calls"
         );
         let _ = client.close();
         srv.join().unwrap();

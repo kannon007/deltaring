@@ -9,10 +9,13 @@ use deltaring_connector::{ConnectorError, SplitCursor, SplitDesc, TableSpec};
 use deltaring_core::DeltaBatch;
 
 use crate::pg_wal::adapter::{PgSplitBound, PgSplitCursor};
-use crate::pg_wal::catalog::{quote_pg_ident, DiscoveredPgTable};
+use crate::pg_wal::catalog::DiscoveredPgTable;
 use crate::pg_wal::pgoutput::PgColumn;
 use crate::pg_wal::query_wire::PgQueryClient;
+use crate::pg_wal::sink_ddl::quote_pg_ident;
 use crate::pg_wal::tuple_codec::decode_text_rows_to_deltaring_batch;
+
+fn q_ident(id: &str) -> Result<String, ConnectorError> { quote_pg_ident(id).map_err(pg_proto) }
 
 const KEYLESS_FETCH_CHUNK_ROWS: usize = 4096;
 
@@ -67,9 +70,9 @@ pub(crate) fn build_tuple_bound_where(
         return Ok(None);
     }
     let lhs = if pk_cols.len() == 1 {
-        quote_pg_ident(&pk_cols[0].name)
+        q_ident(&pk_cols[0].name)?
     } else {
-        format!("({})", pk_cols.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", "))
+        format!("({})", pk_cols.iter().map(|c| q_ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", "))
     };
     let fmt_rhs = |vals: &[String]| -> Result<String, ConnectorError> {
         if vals.len() != pk_cols.len() {
@@ -129,7 +132,7 @@ pub(crate) fn enumerate_keyless_split(
     step: usize,
     split_id: u64,
 ) -> Result<Option<(SplitDesc, SplitCursor)>, ConnectorError> {
-    let fqn = format!("{}.{}", quote_pg_ident(&spec.id.namespace), quote_pg_ident(&spec.id.name));
+    let fqn = format!("{}.{}", q_ident(&spec.id.namespace)?, q_ident(&spec.id.name)?);
     match discovered.relkind {
         b'r' => {
             let (start_block, total_blocks) = match parsed_cur {
@@ -224,7 +227,7 @@ pub(crate) fn enumerate_keyless_split(
                     return Err(ConnectorError::Protocol(format!("unexpected cursor {other:?} for keyless view")))
                 }
             };
-            let order_sql = deterministic_all_cols_order(discovered);
+            let order_sql = deterministic_all_cols_order(discovered)?;
             let probe = client
                 .query_rows(&format!(
                     "SELECT 1 FROM {fqn} ORDER BY {order_sql} LIMIT 2 OFFSET {}",
@@ -250,16 +253,9 @@ pub(crate) fn enumerate_keyless_split(
     }
 }
 
-fn deterministic_all_cols_order(discovered: &DiscoveredPgTable) -> String {
-    if discovered.columns.is_empty() {
-        return "1".into();
-    }
-    discovered
-        .columns
-        .iter()
-        .map(|c| format!("({})::text", quote_pg_ident(&c.name)))
-        .collect::<Vec<_>>()
-        .join(", ")
+fn deterministic_all_cols_order(discovered: &DiscoveredPgTable) -> Result<String, ConnectorError> {
+    if discovered.columns.is_empty() { return Ok("1".into()); }
+    Ok(discovered.columns.iter().map(|c| q_ident(&c.name).map(|q| format!("({q})::text"))).collect::<Result<Vec<_>, _>>()?.join(", "))
 }
 
 fn encode_split(
@@ -283,16 +279,11 @@ pub(crate) fn read_keyless_split_in_tx(
         return Ok(Vec::new());
     }
     let schema = discovered.to_arrow_schema();
-    let cols_sql = discovered
-        .columns
-        .iter()
-        .map(|c| quote_pg_ident(&c.name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let fqn = format!("{}.{}", quote_pg_ident(&discovered.namespace), quote_pg_ident(&discovered.name));
+    let cols_sql = discovered.columns.iter().map(|c| q_ident(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
+    let fqn = format!("{}.{}", q_ident(&discovered.namespace)?, q_ident(&discovered.name)?);
 
     if let Some((lim, off)) = bound.keyless_limit_offset {
-        let order_sql = deterministic_all_cols_order(discovered);
+        let order_sql = deterministic_all_cols_order(discovered)?;
         let sql = format!("SELECT {cols_sql} FROM {fqn} ORDER BY {order_sql} LIMIT {lim} OFFSET {off}");
         let qr = client.query_rows(&sql).map_err(pg_proto)?;
         if qr.rows.is_empty() {

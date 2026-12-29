@@ -336,24 +336,17 @@ pub fn is_binlog_purged_error(err: &MysqlError) -> bool {
 }
 
 pub fn format_uuid16(s: &[u8; 16]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
-        s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]
-    )
+    let mut buf = [0u8; 36];
+    uuid::Uuid::from_bytes(*s).hyphenated().encode_lower(&mut buf).to_owned()
 }
 
 pub fn parse_uuid16(raw: &str) -> Result<[u8; 16], MysqlError> {
-    let hex: String = raw.chars().filter(|&c| c != '-').collect();
-    if hex.len() != 32 || !hex.is_ascii() {
+    if !matches!(raw.len(), 32 | 36) {
         return Err(MysqlError::Protocol(format!("invalid MySQL UUID '{raw}'")));
     }
-    let mut out = [0u8; 16];
-    for i in 0..16 {
-        out[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
-            .map_err(|_| MysqlError::Protocol(format!("invalid hex in MySQL UUID '{raw}'")))?;
-    }
-    Ok(out)
+    uuid::Uuid::try_parse(raw)
+        .map(uuid::Uuid::into_bytes)
+        .map_err(|_| MysqlError::Protocol(format!("invalid MySQL UUID '{raw}'")))
 }
 
 #[cfg(test)]

@@ -267,14 +267,7 @@ fn decode_json_opaque(field_type: u8, payload: &[u8]) -> Result<Value, MysqlErro
             };
             Ok(Value::String(s))
         }
-        _ => {
-            let mut hex = String::with_capacity(payload.len() * 2);
-            for &b in payload {
-                use std::fmt::Write;
-                let _ = write!(&mut hex, "{b:02x}");
-            }
-            Ok(Value::String(hex))
-        }
+        _ => Ok(Value::String(hex::encode(payload))),
     }
 }
 

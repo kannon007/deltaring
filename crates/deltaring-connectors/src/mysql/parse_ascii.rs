@@ -58,56 +58,20 @@ fn parse_frac_us(frac: &[u8]) -> Option<i64> {
 
 #[inline]
 fn parse_u64_untrimmed(b: &[u8]) -> Option<u64> {
-    let (&first, rest) = b.split_first()?;
-    let digits = if first == b'+' { rest } else { b };
+    let digits = b.strip_prefix(b"+").unwrap_or(b);
     if digits.is_empty() { return None; }
-    if digits.len() <= 19 {
-        let mut acc = 0u64;
-        for &c in digits {
-            let d = c.wrapping_sub(b'0');
-            if d > 9 { return None; }
-            acc = acc * 10 + u64::from(d);
-        }
-        return Some(acc);
+    match atoi::FromRadix10Checked::from_radix_10_checked(digits) {
+        (Some(v), used) if used == digits.len() => Some(v),
+        _ => None,
     }
-    let mut acc = 0u64;
-    for &c in digits {
-        let d = c.wrapping_sub(b'0');
-        if d > 9 { return None; }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
-    }
-    Some(acc)
 }
 
 #[inline]
 fn parse_i64_untrimmed(b: &[u8]) -> Option<i64> {
-    let (&first, rest) = b.split_first()?;
-    let (neg, digits) = match first {
-        b'-' => (true, rest),
-        b'+' => (false, rest),
-        _ => (false, b),
-    };
-    if digits.is_empty() { return None; }
-    if digits.len() <= 18 {
-        let mut acc = 0u64;
-        for &c in digits {
-            let d = c.wrapping_sub(b'0');
-            if d > 9 { return None; }
-            acc = acc * 10 + u64::from(d);
-        }
-        return Some(if neg { -(acc as i64) } else { acc as i64 });
-    }
-    let mut acc = 0u64;
-    for &c in digits {
-        let d = c.wrapping_sub(b'0');
-        if d > 9 { return None; }
-        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
-    }
-    if neg {
-        let max_neg = (i64::MAX as u64) + 1;
-        if acc == max_neg { Some(i64::MIN) } else if acc < max_neg { Some(-(acc as i64)) } else { None }
-    } else {
-        i64::try_from(acc).ok()
+    if b.is_empty() || matches!(b, b"+" | b"-") { return None; }
+    match atoi::FromRadix10SignedChecked::from_radix_10_signed_checked(b) {
+        (Some(v), used) if used == b.len() => Some(v),
+        _ => None,
     }
 }
 

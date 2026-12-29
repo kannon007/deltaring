@@ -274,23 +274,12 @@ fn write_pg_ts(buf: &mut Vec<u8>, unix_us: i64) -> Result<(), PgWalError> {
 fn parse_uuid_16(s: &str, col_name: &str) -> Result<[u8; 16], PgWalError> {
     let trimmed = s.trim();
     let body = trimmed.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(trimmed);
-    let (mut out, mut nibbles, mut cur) = ([0u8; 16], 0usize, 0u8);
-    for &b in body.as_bytes() {
-        if b == b'-' { continue; }
-        let nib = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            _ => return Err(PgWalError::Protocol(format!("invalid UUID literal '{s}' on '{col_name}'"))),
-        };
-        if nibbles >= 32 { return Err(PgWalError::Protocol(format!("UUID literal '{s}' too long on '{col_name}'"))); }
-        if nibbles % 2 == 0 { cur = nib << 4; } else { out[nibbles / 2] = cur | nib; }
-        nibbles += 1;
+    if !matches!(body.len(), 32 | 36) {
+        return Err(PgWalError::Protocol(format!("invalid UUID literal '{s}' on '{col_name}'")));
     }
-    if nibbles != 32 {
-        return Err(PgWalError::Protocol(format!("UUID literal '{s}' must have 32 hex digits on '{col_name}'")));
-    }
-    Ok(out)
+    uuid::Uuid::try_parse(body)
+        .map(uuid::Uuid::into_bytes)
+        .map_err(|_| PgWalError::Protocol(format!("invalid UUID literal '{s}' on '{col_name}'")))
 }
 
 /// Encodes an unsigned `u128` magnitude + sign + non-negative `scale` into PostgreSQL `numeric_recv`

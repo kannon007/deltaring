@@ -20,14 +20,13 @@ use crate::pg_wal::adapter_keyless::{
     build_tuple_bound_where, enumerate_keyless_split, extract_pg_pk_row, pin_pg_exported_snapshot,
     read_keyless_split_in_tx, resolve_pk_pg_columns,
 };
-use crate::pg_wal::catalog::{
-    discover_database_tables_with_options, quote_pg_ident, DiscoveredPgTable,
-};
+use crate::pg_wal::catalog::{discover_database_tables_with_options, DiscoveredPgTable};
 use crate::pg_wal::copy_stream::{probe_single_pk_max, PgRangeCopyIter};
 use crate::pg_wal::pg_fast_snapshot::{
     plan_pk_ranges_from_pg_stats, FastSnapshotRangeConfig, PgSnapshotRange, SnapshotRangeKind,
 };
 use crate::pg_wal::query_wire::PgQueryClient;
+use crate::pg_wal::sink_ddl::quote_pg_ident;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PgSplitCursor {
@@ -278,10 +277,11 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
         let pk_cols = resolve_pk_pg_columns(&discovered, &spec.pk_columns)?;
         let probe_bound = PgSplitBound { lower_excl: lower_tuple.clone(), ..Default::default() };
         let where_sql = build_tuple_bound_where(&pk_cols, &probe_bound)?.map(|w| format!("WHERE {w}")).unwrap_or_default();
+        let q_id = |s: &str| quote_pg_ident(s).map_err(|e| ConnectorError::Protocol(e.to_string()));
         let select_pks = pk_cols.iter().enumerate()
-            .map(|(i, c)| format!("({})::text AS \"_qpk{i}\"", quote_pg_ident(&c.name))).collect::<Vec<_>>().join(", ");
-        let order_pks = pk_cols.iter().map(|c| quote_pg_ident(&c.name)).collect::<Vec<_>>().join(", ");
-        let fqn = format!("{}.{}", quote_pg_ident(&spec.id.namespace), quote_pg_ident(&spec.id.name));
+            .map(|(i, c)| q_id(&c.name).map(|q| format!("({q})::text AS \"_qpk{i}\""))).collect::<Result<Vec<_>, _>>()?.join(", ");
+        let order_pks = pk_cols.iter().map(|c| q_id(&c.name)).collect::<Result<Vec<_>, _>>()?.join(", ");
+        let fqn = format!("{}.{}", q_id(&spec.id.namespace)?, q_id(&spec.id.name)?);
 
         let sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_pks} LIMIT 1 OFFSET {}", step - 1);
         let res = self.client.borrow_mut().query_rows(&sql).map_err(|e| ConnectorError::Protocol(e.to_string()));
@@ -294,7 +294,7 @@ impl<C: BorrowMut<PgQueryClient>> SplitEnumerator for PgCatalogSplitAdapter<C> {
                 .map_err(|e| ConnectorError::Protocol(e.to_string()))?;
             Ok(Some((SplitDesc { split_id: self.alloc_split_id(), payload }, SplitCursor(next_cur))))
         } else {
-            let order_desc = pk_cols.iter().map(|c| format!("{} DESC", quote_pg_ident(&c.name))).collect::<Vec<_>>().join(", ");
+            let order_desc = pk_cols.iter().map(|c| q_id(&c.name).map(|q| format!("{q} DESC"))).collect::<Result<Vec<_>, _>>()?.join(", ");
             let tail_sql = format!("SELECT {select_pks} FROM {fqn} {where_sql} ORDER BY {order_desc} LIMIT 1");
             let tail_res = self.client.borrow_mut().query_rows(&tail_sql).map_err(|e| ConnectorError::Protocol(e.to_string()));
             let tail_res = match tail_res { Ok(r) => r, Err(e) => return Err(self.rollback_snapshot_tx_on_err(e)) };

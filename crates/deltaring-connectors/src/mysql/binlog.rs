@@ -12,7 +12,7 @@ use super::binlog_dispatch::PendingSchemaChange;
 use super::binlog_row::{MysqlTableMapEntry, RegisteredMysqlTable};
 use super::binlog_sql::ShadowTableFilter;
 pub use super::binlog_stream::MysqlBinlogStream;
-use super::binlog_xa::{XaStager, DEFAULT_MAX_STAGED_XA_BYTES};
+use super::binlog_xa::XaStager;
 use super::gtid::{
     decode_mariadb_gtid_event, decode_mariadb_gtid_list_event, MariaDbGtidSet, MysqlGtidSet,
     PendingGtid,
@@ -111,18 +111,13 @@ impl MysqlBinlogDecoder {
             pending_schema_changes: BTreeMap::new(),
             shadow_filter: ShadowTableFilter::default(),
             current_xid: None,
-            xa: XaStager::new(DEFAULT_MAX_STAGED_XA_BYTES),
+            xa: XaStager::new(),
             active_payload: None,
             pending_refreshes: VecDeque::new(),
             ready_queue: VecDeque::new(),
             synthetic_xid: 1,
             epoch_seq: 1,
         }
-    }
-
-    pub fn with_max_staged_xa_bytes(mut self, max_bytes: usize) -> Self {
-        self.xa.set_max_bytes(max_bytes);
-        self
     }
 
     pub fn with_shadow_filter(mut self, filter: ShadowTableFilter) -> Self {

@@ -144,67 +144,6 @@ pub(crate) fn build_lob_chunk_params(
     cols.push(Arc::new(Int64Array::from(vec![len_i64])));
     RecordBatch::try_new(Arc::new(Schema::new(fields)), cols).map_err(|e| ConnectorError::Protocol(e.to_string()))
 }
-/// Builds a chunked CLOB/BLOB slice query (`DBMS_LOB.SUBSTR` / `SUBSTRING`) for drivers that
-/// truncate >32 KiB LOBs on standard row fetches.
-pub fn build_lob_chunk_sql(
-    dialect: AdbcSessionDialectKind,
-    table: &TableId,
-    lob_col: &str,
-    pk_cols: &[String],
-    offset_1based: usize,
-    chunk_bytes: usize,
-) -> Result<String, ConnectorError> {
-    if pk_cols.is_empty() || offset_1based == 0 || chunk_bytes == 0 {
-        return Err(ConnectorError::InvalidInput(
-            "build_lob_chunk_sql requires non-empty pk_cols, offset_1based >= 1, and chunk_bytes >= 1".into(),
-        ));
-    }
-    match dialect {
-        AdbcSessionDialectKind::Oracle => {
-            let safe_len = chunk_bytes.min(ORACLE_SAFE_CLOB_CHUNK_UNITS);
-            let ns = format!("\"{}\"", validate_oracle_ident(&table.namespace)?);
-            let tbl = format!("\"{}\"", validate_oracle_ident(&table.name)?);
-            let col = format!("\"{}\"", validate_oracle_ident(lob_col)?);
-            let conds: Vec<String> = pk_cols
-                .iter()
-                .enumerate()
-                .map(|(i, pk)| validate_oracle_ident(pk).map(|q| format!("\"{q}\" = :pk{i}")))
-                .collect::<Result<_, _>>()?;
-            Ok(format!(
-                "SELECT DBMS_LOB.SUBSTR({col}, {safe_len}, {offset_1based}) FROM {ns}.{tbl} WHERE {}",
-                conds.join(" AND ")
-            ))
-        }
-        AdbcSessionDialectKind::Mssql => {
-            let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
-            let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
-            let col = format!("[{}]", validate_mssql_ident(lob_col)?);
-            let conds: Vec<String> = pk_cols
-                .iter()
-                .enumerate()
-                .map(|(i, pk)| validate_mssql_ident(pk).map(|q| format!("[{q}] = @pk{i}")))
-                .collect::<Result<_, _>>()?;
-            Ok(format!(
-                "SELECT SUBSTRING(CAST({col} AS VARBINARY(MAX)), {offset_1based}, {chunk_bytes}) FROM {ns}.{tbl} WHERE {}",
-                conds.join(" AND ")
-            ))
-        }
-        AdbcSessionDialectKind::Generic => {
-            let ns = format!("[{}]", validate_mssql_ident(&table.namespace)?);
-            let tbl = format!("[{}]", validate_mssql_ident(&table.name)?);
-            let col = format!("[{}]", validate_mssql_ident(lob_col)?);
-            let conds: Vec<String> = pk_cols
-                .iter()
-                .enumerate()
-                .map(|(i, pk)| validate_mssql_ident(pk).map(|q| format!("[{q}] = @pk{i}")))
-                .collect::<Result<_, _>>()?;
-            Ok(format!(
-                "SELECT SUBSTRING({col}, {offset_1based}, {chunk_bytes}) FROM {ns}.{tbl} WHERE {}",
-                conds.join(" AND ")
-            ))
-        }
-    }
-}
 
 fn cell_lob_byte_len(col: &dyn Array, row: usize) -> Option<usize> {
     if col.is_null(row) { return None; }

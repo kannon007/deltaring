@@ -257,12 +257,7 @@ pub fn parse_pg_decimal128(s: &str, precision: u8, scale: i8) -> Option<i128> {
 /// Decodes PostgreSQL text-format `BYTEA` (`\x...` hex or legacy escape `\\` / `\ooo` octal).
 pub fn parse_pg_bytea(raw: &[u8]) -> Option<Vec<u8>> {
     if let Some(hex) = raw.strip_prefix(b"\\x") {
-        if !hex.len().is_multiple_of(2) { return None; }
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        for pair in hex.as_chunks::<2>().0 {
-            out.push((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
-        }
-        return Some(out);
+        return hex::decode(hex).ok();
     }
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0usize);
     while i < raw.len() {
@@ -278,16 +273,6 @@ pub fn parse_pg_bytea(raw: &[u8]) -> Option<Vec<u8>> {
         i += 4;
     }
     Some(out)
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

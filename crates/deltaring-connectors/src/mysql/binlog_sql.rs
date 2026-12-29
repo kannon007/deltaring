@@ -260,12 +260,7 @@ fn parse_xa_part_hex(s: &str) -> (&str, String) {
                 bytes.extend_from_slice(ch.encode_utf8(&mut b).as_bytes());
             }
         }
-        let mut hex = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            use std::fmt::Write;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
-        return (rest, hex);
+        return (rest, hex::encode(bytes));
     }
     let end = s.find(|c: char| c == ',' || c == ';' || c.is_whitespace()).unwrap_or(s.len());
     (&s[end..], s[..end].to_ascii_lowercase())

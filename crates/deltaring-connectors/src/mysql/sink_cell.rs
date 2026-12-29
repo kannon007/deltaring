@@ -28,16 +28,7 @@ pub(crate) fn validate_mysql_txn_label(label: &str) -> Result<&str, MysqlError> 
 }
 
 fn append_civil_ymd(out: &mut String, days: i64) {
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
+    let (year, m, d) = deltaring_core::civil_from_days(days);
     let _ = write!(out, "{year:04}-{m:02}-{d:02}");
 }
 
@@ -123,17 +114,6 @@ pub(crate) fn is_valid_mysql_decimal_literal(s: &str) -> bool {
         }
         None => !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()),
     }
-}
-
-#[cfg(test)]
-pub(crate) fn append_mysql_cell(
-    out: &mut String,
-    array: &dyn Array,
-    fmt_opt: Option<&ArrayFormatter<'_>>,
-    row: usize,
-    scratch: &mut String,
-) -> Result<(), MysqlError> {
-    append_mysql_cell_mode(out, array, fmt_opt, row, scratch, false)
 }
 
 pub(crate) fn append_mysql_decimal_var_cell_mode(
@@ -290,4 +270,15 @@ pub(crate) fn build_formatters(batch: &RecordBatch) -> Result<Vec<Option<ArrayFo
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) fn append_mysql_cell(
+    out: &mut String,
+    array: &dyn Array,
+    fmt_opt: Option<&ArrayFormatter<'_>>,
+    row: usize,
+    scratch: &mut String,
+) -> Result<(), MysqlError> {
+    append_mysql_cell_mode(out, array, fmt_opt, row, scratch, false)
 }

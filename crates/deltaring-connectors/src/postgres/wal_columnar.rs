@@ -383,8 +383,20 @@ impl ColumnarWalCols {
         db.dlq_entries = dlq_entries;
         Ok(db)
     }
+}
 
-    #[cfg(test)]
+#[inline]
+pub(crate) fn encode_pk_from_cells_into<'a>(
+    entry: &PgTrackedTable,
+    get_cell: impl FnMut(usize) -> Option<WalCell<'a>>,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    let Some((ref idxs, ref codec)) = entry.pk_row_conv else { return false; };
+    codec.encode_cells_into(idxs, get_cell, scratch)
+}
+
+#[cfg(test)]
+impl ColumnarWalCols {
     pub(crate) fn push_cached_row(&mut self, row: &[crate::pg_wal::toast_cache::CachedCol]) -> Result<(), PgWalError> {
         if row.len() != self.cols.len() {
             return Err(PgWalError::Protocol(format!("cached row count {} != schema {}", row.len(), self.cols.len())));
@@ -400,14 +412,4 @@ impl ColumnarWalCols {
         self.row_dirty.push(dirty);
         Ok(())
     }
-}
-
-#[inline]
-pub(crate) fn encode_pk_from_cells_into<'a>(
-    entry: &PgTrackedTable,
-    get_cell: impl FnMut(usize) -> Option<WalCell<'a>>,
-    scratch: &mut Vec<u8>,
-) -> bool {
-    let Some((ref idxs, ref codec)) = entry.pk_row_conv else { return false; };
-    codec.encode_cells_into(idxs, get_cell, scratch)
 }

@@ -31,24 +31,15 @@ pub struct MysqlSplitCursor {
     pub exhausted: bool,
 }
 
-fn hex_encode_bytes(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
 pub(crate) fn encode_pk_cell_token(field: &Field, cell: Option<&[u8]>) -> Result<MysqlPkToken, MysqlError> {
     let bytes = cell.ok_or_else(|| MysqlError::Protocol(format!("NULL primary key value in '{}'", field.name())))?;
     match field.data_type() {
         DataType::Binary | DataType::BinaryView | DataType::LargeBinary | DataType::FixedSizeBinary(_) => {
-            Ok(MysqlPkToken::RawBytesHex(hex_encode_bytes(bytes)))
+            Ok(MysqlPkToken::RawBytesHex(hex::encode(bytes)))
         }
         _ => match std::str::from_utf8(bytes) {
             Ok(s) => Ok(MysqlPkToken::Text(s.to_string())),
-            Err(_) => Ok(MysqlPkToken::RawBytesHex(hex_encode_bytes(bytes))),
+            Err(_) => Ok(MysqlPkToken::RawBytesHex(hex::encode(bytes))),
         },
     }
 }

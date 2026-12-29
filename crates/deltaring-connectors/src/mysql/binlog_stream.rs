@@ -11,9 +11,8 @@ use deltaring_connector::{
 
 use super::binlog::{DecodedBinlogOutcome, MysqlBinlogCursor, MysqlBinlogDecoder};
 use super::binlog_fence::{
-    fence_mysql_binlog, map_dump_err, parse_host_port, query_master_cursor,
-    send_binlog_dump_blocking, server_gtid_mode_on, start_mariadb_gtid_dump,
-    start_mysql_gtid_dump,
+    fence_mysql_binlog, map_dump_err, query_master_cursor, send_binlog_dump_blocking,
+    server_gtid_mode_on, start_mariadb_gtid_dump, start_mysql_gtid_dump,
 };
 use super::binlog_sql::ShadowTableFilter;
 use super::flavor::MysqlServerFlavor;
@@ -77,7 +76,7 @@ impl MysqlBinlogStream {
     ) -> Self {
         let default_port = self.client.config().port;
         for raw in failover_endpoints {
-            if let Some(ep) = parse_host_port(&raw, default_port) {
+            if let Ok(ep) = crate::tcp_util::split_host_port(&raw, default_port) {
                 if !self.endpoints.contains(&ep) { self.endpoints.push(ep); }
             }
         }

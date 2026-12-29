@@ -31,7 +31,7 @@ pub use adapter::{
     align_params_to_sql_placeholders, AdbcDialectExecutor, AdbcDialectSource,
 };
 pub use adbc_exec::{
-    apply_lob_size_guard, build_lob_chunk_sql, build_session_prologue_sql, guard_delta_batch_lobs,
+    apply_lob_size_guard, build_session_prologue_sql, guard_delta_batch_lobs,
     map_adbc_driver_error, AdbcSessionDialectKind, AdbcSessionExecutor, AdbcStmtCacheStats,
     LobGuardedBatch,
 };
@@ -137,7 +137,7 @@ pub(crate) fn extract_first_u64(batches: &[RecordBatch], label: &str) -> Result<
     Err(ConnectorError::Protocol(format!("unsupported {label} column type {:?}", col.data_type())))
 }
 
-pub(crate) fn validate_mssql_ident(ident: &str) -> Result<&str, ConnectorError> {
+fn validate_enterprise_ident<'a>(ident: &'a str, label: &str) -> Result<&'a str, ConnectorError> {
     if ident.is_empty()
         || ident.len() > 128
         || !ident
@@ -145,22 +145,17 @@ pub(crate) fn validate_mssql_ident(ident: &str) -> Result<&str, ConnectorError> 
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#'))
         || ident.as_bytes()[0].is_ascii_digit()
     {
-        return Err(ConnectorError::InvalidInput(format!("unsafe SQL Server identifier '{ident}'")));
+        return Err(ConnectorError::InvalidInput(format!("unsafe {label} identifier '{ident}'")));
     }
     Ok(ident)
 }
 
+pub(crate) fn validate_mssql_ident(ident: &str) -> Result<&str, ConnectorError> {
+    validate_enterprise_ident(ident, "SQL Server")
+}
+
 pub(crate) fn validate_oracle_ident(ident: &str) -> Result<&str, ConnectorError> {
-    if ident.is_empty()
-        || ident.len() > 128
-        || !ident
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#'))
-        || ident.as_bytes()[0].is_ascii_digit()
-    {
-        return Err(ConnectorError::InvalidInput(format!("unsafe Oracle SQL identifier '{ident}'")));
-    }
-    Ok(ident)
+    validate_enterprise_ident(ident, "Oracle SQL")
 }
 
 /// Builds a lexicographic composite key comparison `(k0 > p0) OR (k0 = p0 AND k1 > p1) ...`

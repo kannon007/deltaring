@@ -10,8 +10,6 @@ use std::collections::BTreeMap;
 use super::binlog::MysqlBinlogCursor;
 use super::gtid::PendingGtid;
 
-pub(crate) const DEFAULT_MAX_STAGED_XA_BYTES: usize = 64 * 1024 * 1024;
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum XaStartAction {
     Begin(u64),
@@ -41,33 +39,21 @@ pub(crate) fn decode_xa_prepare_event_body(body: &[u8]) -> Option<(bool, String)
     if gtrid_len > 64 || bqual_len > 64 || 13 + gtrid_len + bqual_len > body.len() {
         return None;
     }
-    let to_hex = |bs: &[u8]| -> String {
-        let mut s = String::with_capacity(bs.len() * 2);
-        for &b in bs {
-            use std::fmt::Write;
-            let _ = write!(&mut s, "{b:02x}");
-        }
-        s
-    };
     let gtrid = &body[13..13 + gtrid_len];
     let bqual = &body[13 + gtrid_len..13 + gtrid_len + bqual_len];
-    Some((one_phase, format!("{}:{}:{fmt_id}", to_hex(gtrid), to_hex(bqual))))
+    Some((one_phase, format!("{}:{}:{fmt_id}", hex::encode(gtrid), hex::encode(bqual))))
 }
 
+#[derive(Default)]
 pub(crate) struct XaStager {
     active_key: Option<String>,
     tracked: BTreeMap<String, TrackedXaTxn>,
 }
 
 impl XaStager {
-    pub(crate) fn new(_max_bytes: usize) -> Self {
-        Self {
-            active_key: None,
-            tracked: BTreeMap::new(),
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
-
-    pub(crate) fn set_max_bytes(&mut self, _max_bytes: usize) {}
 
     pub(crate) fn is_active(&self) -> bool {
         self.active_key.is_some()
@@ -174,11 +160,6 @@ impl XaStager {
         }
     }
 
-    pub(crate) fn rollback(&mut self, key: &str) -> Option<(u64, Option<PendingGtid>)> {
-        self.end(key);
-        self.tracked.remove(key).map(|tx| (tx.xid, tx.prepared_gtid))
-    }
-
     pub(crate) fn take_xid(&mut self, key: &str) -> Option<(u64, Option<PendingGtid>)> {
         self.end(key);
         self.tracked.remove(key).map(|tx| (tx.xid, tx.prepared_gtid))
@@ -191,7 +172,7 @@ mod tests {
 
     #[test]
     fn xa_stager_disconnect_aborts_unprepared_keeps_prepared_and_suppresses_prepared_replay() {
-        let mut stager = XaStager::new(1024 * 1024);
+        let mut stager = XaStager::new();
         let cur1 = MysqlBinlogCursor { file: "bin.000001".into(), pos: 100, gtid: None };
         let cur2 = MysqlBinlogCursor { file: "bin.000001".into(), pos: 200, gtid: None };
         let mut next_xid = 10u64;
@@ -229,7 +210,7 @@ mod tests {
             stager.start("6162::1".into(), 5, cur2, &mut next_xid),
             XaStartAction::Replace { abort_xid: 12, begin_xid: 13 }
         );
-        assert_eq!(stager.rollback("6162::1"), Some((13, None)));
+        assert_eq!(stager.take_xid("6162::1"), Some((13, None)));
     }
 
     #[test]

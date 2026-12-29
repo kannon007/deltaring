@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::BuildHasherDefault;
 
 mod staged;
 pub(crate) use staged::{
@@ -21,51 +21,7 @@ pub(crate) use crate::pg_wal::toast_row::{CachedCol, CachedColRef, CachedRow};
 /// Default byte budget for [`BoundedToastCache`] (`4 MiB`).
 pub const DEFAULT_TOAST_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-/// Fast deterministic Fx-style 64-bit word hasher for internal PK & XID maps (zero `unsafe`).
-#[derive(Default)]
-pub(crate) struct FastHasher {
-    state: u64,
-}
-
-impl FastHasher {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-
-    #[inline]
-    fn add_word(&mut self, w: u64) {
-        self.state = (self.state.rotate_left(5) ^ w).wrapping_mul(Self::K);
-    }
-}
-
-impl Hasher for FastHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        let mut h = self.state;
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^ (h >> 27)
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rem) = bytes.as_chunks::<8>();
-        for &c in chunks {
-            self.add_word(u64::from_le_bytes(c));
-        }
-        if !rem.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rem.len()].copy_from_slice(rem);
-            self.add_word(u64::from_le_bytes(tail));
-        }
-        self.add_word(bytes.len() as u64);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add_word(i);
-    }
-}
-
-pub(crate) type FastBuildHasher = BuildHasherDefault<FastHasher>;
+pub(crate) type FastBuildHasher = BuildHasherDefault<twox_hash::XxHash64>;
 pub(crate) type FastHashMap<K, V> = HashMap<K, V, FastBuildHasher>;
 
 /// Transactionally staged TOAST cache mutation applied atomically on `Commit` and discarded on `Abort`.

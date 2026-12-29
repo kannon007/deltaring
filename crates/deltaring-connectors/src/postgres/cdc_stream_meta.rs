@@ -11,7 +11,7 @@ use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 use super::cdc_stream_dml::pg_err;
 use super::client::{parse_pg_lsn, PgReplicationClientConfig};
 use super::pgoutput::{PgRelation, TupleField};
-use super::query_wire::PgQueryClient;
+use super::query_wire::{cell_utf8, PgQueryClient};
 use super::wire::pg_ts_us_to_unix_us;
 
 /// Prefix emitted by non-transactional `pg_logical_emit_message` heartbeats on idle databases.
@@ -177,10 +177,6 @@ pub(crate) fn normalize_child_relation_to_parent(
 fn same_column_order(a: &PgRelation, b: &PgRelation) -> bool {
     a.columns.len() == b.columns.len()
         && a.columns.iter().zip(b.columns.iter()).all(|(x, y)| x.name == y.name)
-}
-
-fn cell_utf8(row: &[Option<Vec<u8>>], idx: usize) -> Option<&str> {
-    row.get(idx).and_then(Option::as_deref).and_then(|b| std::str::from_utf8(b).ok())
 }
 
 pub(crate) fn validate_pg_ident(ident: &str, label: &str) -> Result<(), ConnectorError> {

@@ -197,18 +197,11 @@ pub fn encode_primary_keepalive(msg: &PrimaryKeepalive) -> [u8; 18] {
 pub(crate) struct ReplicStream {
     transport: BufferedTransport,
     cur_read_timeout: Option<Duration>,
-    #[cfg(test)]
-    pub(crate) timeout_syscalls: usize,
 }
 
 impl ReplicStream {
     pub(crate) fn new(transport: BufferedTransport, initial_timeout: Duration) -> Self {
-        Self {
-            transport,
-            cur_read_timeout: Some(initial_timeout),
-            #[cfg(test)]
-            timeout_syscalls: 0,
-        }
+        Self { transport, cur_read_timeout: Some(initial_timeout) }
     }
     #[inline] pub(crate) fn is_tls(&self) -> bool { self.transport.is_tls() }
     #[inline] pub(crate) fn buffer_len(&self) -> usize { self.transport.buffer_len() }
@@ -218,8 +211,7 @@ impl ReplicStream {
         }
         self.transport.set_read_timeout(Some(dur))?;
         self.cur_read_timeout = Some(dur);
-        #[cfg(test)]
-        { self.timeout_syscalls += 1; }
+        record_timeout_syscall();
         Ok(())
     }
 }
@@ -233,6 +225,20 @@ impl Write for ReplicStream {
     fn flush(&mut self) -> io::Result<()> { self.transport.flush() }
 }
 
+#[cfg(not(test))]
+#[inline]
+fn record_timeout_syscall() {}
+
+#[cfg(test)]
+std::thread_local! {
+    static TIMEOUT_SYSCALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+fn record_timeout_syscall() { TIMEOUT_SYSCALLS.with(|c| c.set(c.get() + 1)); }
+#[cfg(test)]
+pub(crate) fn reset_timeout_syscalls() { TIMEOUT_SYSCALLS.with(|c| c.set(0)); }
+#[cfg(test)]
+pub(crate) fn timeout_syscalls() -> usize { TIMEOUT_SYSCALLS.with(std::cell::Cell::get) }
 #[cfg(test)]
 mod tests {
     use super::*;

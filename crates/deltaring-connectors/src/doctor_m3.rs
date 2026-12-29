@@ -317,21 +317,20 @@ pub(crate) fn check_m3_sink(spec: &JobSpec, checks: &mut Vec<DoctorCheck>, scrub
         },
         SinkConfig::Sidecar(c) => check_sidecar_bin_exists("sink.sidecar.program", &c.program, checks),
         #[cfg(feature = "mongodb")]
-        SinkConfig::Mongodb(c) => {
+        SinkConfig::Mongodb(c)
             if probe_mongo_sidecar(
                 "sink.mongodb", &c.host, c.port, c.user.as_deref(),
                 c.password.as_ref().map(|p| p.as_str()), &c.auth_source, &c.database,
                 c.schema_mode, c.max_expanded_columns, true, c.sidecar_bin.as_deref(),
                 c.connect_timeout_ms, c.io_timeout_ms, 500, c.tls.as_ref(), checks, scrub,
             )
-            .is_some()
-            {
-                let target = format_mongo_target(&c.host, c.port, &c.database);
-                checks.push(DoctorCheck::pass(
-                    "sink.mongodb.connect",
-                    scrub_mongo_detail(format!("connected to {target}"), &c.host, scrub),
-                ));
-            }
+            .is_some() =>
+        {
+            let target = format_mongo_target(&c.host, c.port, &c.database);
+            checks.push(DoctorCheck::pass(
+                "sink.mongodb.connect",
+                scrub_mongo_detail(format!("connected to {target}"), &c.host, scrub),
+            ));
         }
         _ => {}
     }

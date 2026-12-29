@@ -50,16 +50,20 @@ impl MirroredCheckpointFs {
             io::Error::new(kind, msg)
         };
         let mirror_bytes = self.mirror.read(rel_path).map_err(|m_err| {
-            fail(
-                ErrorKind::InvalidData,
-                format!("checkpoint '{rel_path}' unreadable/corrupt on primary ({primary_err}) and mirror ({m_err})"),
-            )
+            let msg = if strict_sync {
+                format!("refusing mirror sync for '{rel_path}': primary invalid ({primary_err}), mirror unreadable ({m_err})")
+            } else {
+                format!("checkpoint '{rel_path}' unreadable/corrupt on primary ({primary_err}) and mirror ({m_err})")
+            };
+            fail(ErrorKind::InvalidData, msg)
         })?;
         if let Err(m_msg) = verify(&mirror_bytes) {
-            return Err(fail(
-                ErrorKind::InvalidData,
-                format!("checkpoint '{rel_path}' corrupt on BOTH primary ({primary_err}) and mirror ({m_msg})"),
-            ));
+            let msg = if strict_sync {
+                format!("refusing mirror sync for '{rel_path}': primary invalid ({primary_err}), mirror invalid ({m_msg})")
+            } else {
+                format!("checkpoint '{rel_path}' corrupt on BOTH primary ({primary_err}) and mirror ({m_msg})")
+            };
+            return Err(fail(ErrorKind::InvalidData, msg));
         }
         self.mirror_gc_pending.store(true, Ordering::Release);
         match self.primary.write_atomic(rel_path, &mirror_bytes) {

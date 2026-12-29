@@ -8,8 +8,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use arrow_array::builder::StringViewBuilder;
-use arrow_array::{BooleanArray, Int64Array};
+use arrow_array::{Array, BooleanArray, Datum, Int64Array, Scalar, StringViewArray};
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
+use arrow_schema::DataType;
+use arrow_string::like::{ilike, like};
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 use regex::RegexBuilder;
 
@@ -27,50 +29,24 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
 }
 
-#[inline]
-fn wildcard_match<T: PartialEq>(
-    t: &[T], p: &[T], star_ch: T, qmark_ch: T, eq: impl Fn(&T, &T) -> bool,
-) -> bool {
-    let (mut ti, mut pi, mut star, mut m) = (0usize, 0usize, None, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == qmark_ch || eq(&p[pi], &t[ti])) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == star_ch {
-            star = Some(pi);
-            pi += 1;
-            m = ti;
-        } else if let Some(sp) = star {
-            pi = sp + 1;
-            m += 1;
-            ti = m;
-        } else {
-            return false;
-        }
-    }
-    while pi < p.len() && p[pi] == star_ch { pi += 1; }
-    pi == p.len()
+enum ViewDatum<'a> {
+    Borrowed(&'a dyn Array),
+    Owned(StringViewArray),
+    Scalar(Scalar<StringViewArray>),
 }
-
-fn sql_like_match(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-    if text.is_ascii() && pattern.is_ascii() {
-        return if case_insensitive {
-            wildcard_match(text.as_bytes(), pattern.as_bytes(), b'%', b'_', u8::eq_ignore_ascii_case)
-        } else {
-            wildcard_match(text.as_bytes(), pattern.as_bytes(), b'%', b'_', PartialEq::eq)
-        };
+impl ViewDatum<'_> {
+    fn as_datum(&self) -> &dyn Datum {
+        match self { Self::Borrowed(a) => *a, Self::Owned(a) => a, Self::Scalar(s) => s }
     }
-    let t: Vec<char> = if case_insensitive {
-        text.chars().flat_map(char::to_lowercase).collect()
-    } else {
-        text.chars().collect()
-    };
-    let p: Vec<char> = if case_insensitive {
-        pattern.chars().flat_map(char::to_lowercase).collect()
-    } else {
-        pattern.chars().collect()
-    };
-    wildcard_match(&t, &p, '%', '_', PartialEq::eq)
+}
+fn to_view_datum<'a>(sv: &StrArg<'a>, arg: &'a ColumnarValue, rows: usize) -> ViewDatum<'a> {
+    if let ColumnarValue::Array(a) = arg {
+        if a.data_type() == &DataType::Utf8View { return ViewDatum::Borrowed(a.as_ref()); }
+    }
+    if let Some(Some(s)) = sv.as_const() {
+        return ViewDatum::Scalar(Scalar::new(StringViewArray::from(vec![s])));
+    }
+    ViewDatum::Owned(StringViewArray::from_iter((0..rows).map(|r| sv.get(r))))
 }
 
 fn compile_cached_regex(pat: &str) -> Result<regex::Regex, ()> {
@@ -154,8 +130,17 @@ pub(crate) fn eval_string_fn(
                     ScalarFunc::StartsWith => a.starts_with(b),
                     ScalarFunc::EndsWith => a.ends_with(b),
                     ScalarFunc::Contains => a.contains(b),
-                    ScalarFunc::Like => sql_like_match(a, b, false),
-                    ScalarFunc::ILike => sql_like_match(a, b, true),
+                    ScalarFunc::Like | ScalarFunc::ILike => {
+                        let (l, r) = (StringViewArray::from(vec![a]), StringViewArray::from(vec![b]));
+                        let out = if matches!(func, ScalarFunc::ILike) { ilike(&l, &r) } else { like(&l, &r) };
+                        match out {
+                            Ok(arr) => arr.value(0),
+                            Err(_) => {
+                                (0..rows).for_each(|row| faults.record(batch, row, DlqErrorCode::ParseError));
+                                return Ok(EvalOut { val: ColumnarValue::Array(Arc::new(BooleanArray::from(vec![None; rows]))), faults });
+                            }
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 return Ok(EvalOut { val: ColumnarValue::Scalar(LiteralValue::Boolean(res)), faults });
@@ -164,6 +149,17 @@ pub(crate) fn eval_string_fn(
                 || sv0.as_const() == Some(None) || sv1.as_const() == Some(None)
             {
                 return Ok(EvalOut { val: ColumnarValue::Array(Arc::new(BooleanArray::from(vec![None; rows]))), faults });
+            }
+            if matches!(func, ScalarFunc::Like | ScalarFunc::ILike) {
+                let (l, r) = (to_view_datum(&sv0, &args[0], rows), to_view_datum(&sv1, &args[1], rows));
+                let out = if matches!(func, ScalarFunc::ILike) { ilike(l.as_datum(), r.as_datum()) } else { like(l.as_datum(), r.as_datum()) };
+                let arr = out.unwrap_or_else(|_| {
+                    for row in 0..rows {
+                        if sv0.get(row).is_some() && sv1.get(row).is_some() { faults.record(batch, row, DlqErrorCode::ParseError); }
+                    }
+                    BooleanArray::from(vec![None; rows])
+                });
+                return Ok(EvalOut { val: ColumnarValue::Array(Arc::new(arr)), faults });
             }
             let n0 = match &args[0] { ColumnarValue::Array(a) => a.nulls(), _ => None };
             let n1 = match &args[1] { ColumnarValue::Array(a) => a.nulls(), _ => None };
@@ -183,8 +179,6 @@ pub(crate) fn eval_string_fn(
                 ScalarFunc::StartsWith => run_pred!(|x: &str, y: &str| x.starts_with(y)),
                 ScalarFunc::EndsWith => run_pred!(|x: &str, y: &str| x.ends_with(y)),
                 ScalarFunc::Contains => run_pred!(|x: &str, y: &str| x.contains(y)),
-                ScalarFunc::Like => run_pred!(|x: &str, y: &str| sql_like_match(x, y, false)),
-                ScalarFunc::ILike => run_pred!(|x: &str, y: &str| sql_like_match(x, y, true)),
                 _ => unreachable!(),
             }
             Ok(EvalOut { val: ColumnarValue::Array(Arc::new(BooleanArray::new(b.finish(), out_nulls))), faults })

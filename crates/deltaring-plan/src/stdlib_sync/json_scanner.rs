@@ -35,23 +35,45 @@ pub(crate) fn extract_json_object_paths_into<'a>(
 ) -> Result<(), ()> {
     scratch.results.clear();
     scratch.results.resize(paths.len(), None);
-    scratch.path_stack.clear();
-    scratch.matched.clear();
+    let results = &mut scratch.results;
+    scan_json_object_with(
+        raw,
+        paths,
+        max_target_depth,
+        &mut scratch.path_stack,
+        &mut scratch.matched,
+        &mut |matched, _start, _end, _is_string, is_null, val| {
+            if is_null {
+                for &idx in matched { results[idx] = None; }
+            } else if let Some((&last, rest)) = matched.split_last() {
+                for &idx in rest { results[idx] = Some(val.clone()); }
+                results[last] = Some(val);
+            }
+        },
+    )
+}
 
-    let mut scanner = JsonScanner {
-        bytes: raw.as_bytes(),
-        src: raw,
-        pos: 0,
-    };
+/// Validates `raw` as an RFC 8259 JSON object through EOF and invokes `on_match` for each
+/// value whose dot-path matches an entry in `paths`.
+pub(crate) fn scan_json_object_with<'a, F>(
+    raw: &'a str,
+    paths: &[Vec<&str>],
+    max_target_depth: usize,
+    path_stack: &mut Vec<Cow<'a, str>>,
+    matched: &mut Vec<usize>,
+    on_match: &mut F,
+) -> Result<(), ()>
+where
+    F: FnMut(&[usize], usize, usize, bool, bool, Cow<'a, str>),
+{
+    path_stack.clear();
+    matched.clear();
+    let mut scanner = JsonScanner { bytes: raw.as_bytes(), src: raw, pos: 0 };
     scanner.skip_ws();
-    if scanner.peek() != Some(b'{') {
-        return Err(());
-    }
-    scanner.scan_object(1, paths, max_target_depth, scratch)?;
+    if scanner.peek() != Some(b'{') { return Err(()); }
+    scanner.scan_object(1, paths, max_target_depth, path_stack, matched, on_match)?;
     scanner.skip_ws();
-    if scanner.pos != scanner.bytes.len() {
-        return Err(());
-    }
+    if scanner.pos != scanner.bytes.len() { return Err(()); }
     Ok(())
 }
 
@@ -81,97 +103,89 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
-    fn scan_object(
+    fn scan_object<F>(
         &mut self,
         depth: usize,
         paths: &[Vec<&str>],
         max_target_depth: usize,
-        scratch: &mut JsonExtractScratch<'a>,
-    ) -> Result<(), ()> {
-        if depth > MAX_JSON_DEPTH || self.next_byte() != Some(b'{') {
-            return Err(());
-        }
+        path_stack: &mut Vec<Cow<'a, str>>,
+        matched: &mut Vec<usize>,
+        on_match: &mut F,
+    ) -> Result<(), ()>
+    where
+        F: FnMut(&[usize], usize, usize, bool, bool, Cow<'a, str>),
+    {
+        if depth > MAX_JSON_DEPTH || self.next_byte() != Some(b'{') { return Err(()); }
         self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(());
-        }
+        if self.peek() == Some(b'}') { self.pos += 1; return Ok(()); }
 
         loop {
             self.skip_ws();
             let track = depth <= max_target_depth;
-            let match_base = scratch.matched.len();
+            let match_base = matched.len();
             let need_recurse = if track {
                 let key = self.parse_string()?;
                 self.skip_ws();
-                if self.next_byte() != Some(b':') {
-                    return Err(());
-                }
+                if self.next_byte() != Some(b':') { return Err(()); }
                 self.skip_ws();
-                scratch.path_stack.push(key);
-                push_exact_path_matches(paths, &scratch.path_stack, &mut scratch.matched);
-                has_prefix_match(paths, &scratch.path_stack)
+                path_stack.push(key);
+                push_exact_path_matches(paths, path_stack, matched);
+                has_prefix_match(paths, path_stack)
             } else {
                 self.skip_string()?;
                 self.skip_ws();
-                if self.next_byte() != Some(b':') {
-                    return Err(());
-                }
+                if self.next_byte() != Some(b':') { return Err(()); }
                 self.skip_ws();
                 false
             };
 
-            let has_match = scratch.matched.len() > match_base;
+            let has_match = matched.len() > match_base;
             let val_start = self.pos;
 
             match self.peek() {
                 Some(b'"') => {
                     if has_match {
                         let s = self.parse_string()?;
-                        for &idx in &scratch.matched[match_base..] {
-                            scratch.results[idx] = Some(s.clone());
-                        }
+                        on_match(&matched[match_base..], val_start, self.pos, true, false, s);
                     } else {
                         self.skip_string()?;
                     }
                 }
                 Some(b'{') => {
                     if need_recurse {
-                        self.scan_object(depth + 1, paths, max_target_depth, scratch)?;
+                        self.scan_object(depth + 1, paths, max_target_depth, path_stack, matched, on_match)?;
                     } else {
                         self.skip_container(depth + 1, b'{', b'}')?;
                     }
-                    self.assign_borrowed(&scratch.matched[match_base..], val_start, &mut scratch.results);
+                    self.emit_borrowed(&matched[match_base..], val_start, on_match);
                 }
                 Some(b'[') => {
                     self.skip_container(depth + 1, b'[', b']')?;
-                    self.assign_borrowed(&scratch.matched[match_base..], val_start, &mut scratch.results);
+                    self.emit_borrowed(&matched[match_base..], val_start, on_match);
                 }
                 Some(b't') => {
                     self.expect_literal(b"true")?;
-                    self.assign_borrowed(&scratch.matched[match_base..], val_start, &mut scratch.results);
+                    self.emit_borrowed(&matched[match_base..], val_start, on_match);
                 }
                 Some(b'f') => {
                     self.expect_literal(b"false")?;
-                    self.assign_borrowed(&scratch.matched[match_base..], val_start, &mut scratch.results);
+                    self.emit_borrowed(&matched[match_base..], val_start, on_match);
                 }
                 Some(b'n') => {
                     self.expect_literal(b"null")?;
-                    for &idx in &scratch.matched[match_base..] {
-                        scratch.results[idx] = None;
+                    if has_match {
+                        on_match(&matched[match_base..], val_start, self.pos, false, true, Cow::Borrowed(""));
                     }
                 }
                 Some(b'-' | b'0'..=b'9') => {
                     self.skip_number()?;
-                    self.assign_borrowed(&scratch.matched[match_base..], val_start, &mut scratch.results);
+                    self.emit_borrowed(&matched[match_base..], val_start, on_match);
                 }
                 _ => return Err(()),
             }
 
-            scratch.matched.truncate(match_base);
-            if track {
-                scratch.path_stack.pop();
-            }
+            matched.truncate(match_base);
+            if track { path_stack.pop(); }
             self.skip_ws();
             match self.next_byte() {
                 Some(b',') => continue,
@@ -182,17 +196,12 @@ impl<'a> JsonScanner<'a> {
     }
 
     #[inline]
-    fn assign_borrowed(
-        &self,
-        matched: &[usize],
-        val_start: usize,
-        results: &mut [Option<Cow<'a, str>>],
-    ) {
+    fn emit_borrowed<F>(&self, matched: &[usize], val_start: usize, on_match: &mut F)
+    where
+        F: FnMut(&[usize], usize, usize, bool, bool, Cow<'a, str>),
+    {
         if !matched.is_empty() {
-            let slice = &self.src[val_start..self.pos];
-            for &idx in matched {
-                results[idx] = Some(Cow::Borrowed(slice));
-            }
+            on_match(matched, val_start, self.pos, false, false, Cow::Borrowed(&self.src[val_start..self.pos]));
         }
     }
 

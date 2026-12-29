@@ -11,15 +11,96 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use clap::{Args, ValueEnum};
 use deltaring_connector::{
     redact_secrets, resolve_callout_cache_path, run_shadow_diff, ShadowDiffOptions,
     ShadowDiffReport,
 };
 use deltaringd::{load_job_bundle, map_connector_err, DefaultJobHost};
 
-use crate::cli::{next_flag_val, Command};
+use crate::cli::parse_min1_usize;
 
 pub const EXIT_CODE_SHADOW_DIFF: u8 = 3;
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum ShadowFormat {
+    Json,
+    Text,
+}
+
+#[derive(Args, Debug)]
+pub struct ShadowDiffCli {
+    #[arg(long = "baseline", alias = "old")]
+    baseline: PathBuf,
+    #[arg(long = "candidate", alias = "new")]
+    candidate: PathBuf,
+    #[arg(long = "snapshot-dir")]
+    snapshot_dir: Option<PathBuf>,
+    #[arg(long = "sample-source")]
+    sample_source: Option<PathBuf>,
+    #[arg(long = "callout-cache")]
+    callout_cache: Option<PathBuf>,
+    #[arg(long)]
+    table: Option<String>,
+    #[arg(long)]
+    pk: Option<String>,
+    #[arg(long, default_value_t = 10_000, value_parser = parse_min1_usize)]
+    limit: usize,
+    #[arg(long = "max-samples", default_value_t = 50, value_parser = parse_min1_usize)]
+    max_samples: usize,
+    #[arg(long = "allow-cold-candidate")]
+    allow_cold_candidate: bool,
+    #[arg(long = "allow-live-snapshot-copy")]
+    allow_live_snapshot_copy: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long, value_enum, ignore_case = true)]
+    format: Option<ShadowFormat>,
+    #[arg(long, short = 'o')]
+    out: Option<PathBuf>,
+    #[arg(long = "fail-on-diff")]
+    fail_on_diff: bool,
+}
+
+impl ShadowDiffCli {
+    pub fn into_args(self) -> Result<ShadowDiffArgs, String> {
+        let pk = match self.pk {
+            Some(raw) => {
+                let cols: Vec<String> = raw
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if cols.is_empty() {
+                    return Err("`--pk` requires at least one column name".into());
+                }
+                Some(cols)
+            }
+            None => None,
+        };
+        let format_json = match self.format {
+            Some(ShadowFormat::Json) => true,
+            Some(ShadowFormat::Text) => false,
+            None => self.json,
+        };
+        Ok(ShadowDiffArgs {
+            baseline: self.baseline,
+            candidate: self.candidate,
+            snapshot_dir: self.snapshot_dir,
+            sample_source: self.sample_source,
+            callout_cache: self.callout_cache,
+            table: self.table,
+            pk,
+            limit: self.limit,
+            max_samples: self.max_samples,
+            allow_cold_candidate: self.allow_cold_candidate,
+            allow_live_snapshot_copy: self.allow_live_snapshot_copy,
+            format_json,
+            out: self.out,
+            fail_on_diff: self.fail_on_diff,
+        })
+    }
+}
 
 #[derive(Debug)]
 pub struct ShadowDiffArgs {
@@ -37,73 +118,6 @@ pub struct ShadowDiffArgs {
     pub format_json: bool,
     pub out: Option<PathBuf>,
     pub fail_on_diff: bool,
-}
-
-pub fn parse_shadow_diff(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut baseline, mut candidate) = (None, None);
-    let (mut snapshot_dir, mut sample_source, mut callout_cache) = (None, None, None);
-    let (mut table, mut pk, mut out) = (None, None, None);
-    let (mut limit, mut max_samples) = (10_000usize, 50usize);
-    let (mut allow_cold, mut allow_live, mut format_json, mut fail_on_diff) = (false, false, false, false);
-
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--baseline" | "--old" => baseline = Some(PathBuf::from(next_flag_val(&mut iter, "--baseline")?)),
-            "--candidate" | "--new" => candidate = Some(PathBuf::from(next_flag_val(&mut iter, "--candidate")?)),
-            "--snapshot-dir" => snapshot_dir = Some(PathBuf::from(next_flag_val(&mut iter, "--snapshot-dir")?)),
-            "--sample-source" => sample_source = Some(PathBuf::from(next_flag_val(&mut iter, "--sample-source")?)),
-            "--callout-cache" => callout_cache = Some(PathBuf::from(next_flag_val(&mut iter, "--callout-cache")?)),
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--pk" => {
-                let raw = next_flag_val(&mut iter, "--pk")?;
-                let cols: Vec<String> = raw.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-                if cols.is_empty() {
-                    return Err("`--pk` requires at least one column name".into());
-                }
-                pk = Some(cols);
-            }
-            "--limit" => {
-                let raw = next_flag_val(&mut iter, "--limit")?;
-                limit = raw.parse::<usize>().map_err(|_| format!("invalid --limit '{raw}'"))?;
-                if limit == 0 { return Err("`--limit` must be >= 1".into()); }
-            }
-            "--max-samples" => {
-                let raw = next_flag_val(&mut iter, "--max-samples")?;
-                max_samples = raw.parse::<usize>().map_err(|_| format!("invalid --max-samples '{raw}'"))?;
-                if max_samples == 0 { return Err("`--max-samples` must be >= 1".into()); }
-            }
-            "--allow-cold-candidate" => allow_cold = true,
-            "--allow-live-snapshot-copy" => allow_live = true,
-            "--json" => format_json = true,
-            "--format" => match next_flag_val(&mut iter, "--format")?.as_str() {
-                "json" => format_json = true,
-                "text" => format_json = false,
-                other => return Err(format!("invalid --format '{other}' (expected json|text)")),
-            },
-            "--out" | "-o" => out = Some(PathBuf::from(next_flag_val(&mut iter, "--out")?)),
-            "--fail-on-diff" => fail_on_diff = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other => return Err(format!("unexpected argument for `shadow-diff`: '{other}'")),
-        }
-    }
-    let baseline = baseline.ok_or_else(|| "`shadow-diff` requires `--baseline <OLD.yaml>`".to_string())?;
-    let candidate = candidate.ok_or_else(|| "`shadow-diff` requires `--candidate <NEW.yaml>`".to_string())?;
-    Ok(Command::ShadowDiff(ShadowDiffArgs {
-        baseline,
-        candidate,
-        snapshot_dir,
-        sample_source,
-        callout_cache,
-        table,
-        pk,
-        limit,
-        max_samples,
-        allow_cold_candidate: allow_cold,
-        allow_live_snapshot_copy: allow_live,
-        format_json,
-        out,
-        fail_on_diff,
-    }))
 }
 
 pub fn cmd_shadow_diff(args: &ShadowDiffArgs) -> ExitCode {

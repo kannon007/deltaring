@@ -136,63 +136,28 @@ pub(crate) fn attach_enriched_column(
         });
     }
 
+    macro_rules! build_col {
+        ($arr:ident, $pat:pat => $val:expr) => {{
+            let mut vals = Vec::with_capacity(num_rows);
+            for (row, item) in row_values.iter().enumerate() {
+                match item {
+                    Some($pat) => vals.push(Some($val)),
+                    Some(CachedResponse::Null) | None => vals.push(None),
+                    Some(_) => {
+                        vals.push(None);
+                        degraded_mask[row] = true;
+                    }
+                }
+            }
+            Arc::new($arr::from(vals))
+        }};
+    }
+
     let out_col: ArrayRef = match config.output_type {
-        OutputColumnType::Float64 => {
-            let mut vals = Vec::with_capacity(num_rows);
-            for (row, item) in row_values.iter().enumerate() {
-                match item {
-                    Some(CachedResponse::Float64(v)) => vals.push(Some(*v)),
-                    Some(CachedResponse::Null) | None => vals.push(None),
-                    Some(_) => {
-                        vals.push(None);
-                        degraded_mask[row] = true;
-                    }
-                }
-            }
-            Arc::new(Float64Array::from(vals))
-        }
-        OutputColumnType::Int64 => {
-            let mut vals = Vec::with_capacity(num_rows);
-            for (row, item) in row_values.iter().enumerate() {
-                match item {
-                    Some(CachedResponse::Int64(v)) => vals.push(Some(*v)),
-                    Some(CachedResponse::Null) | None => vals.push(None),
-                    Some(_) => {
-                        vals.push(None);
-                        degraded_mask[row] = true;
-                    }
-                }
-            }
-            Arc::new(Int64Array::from(vals))
-        }
-        OutputColumnType::Utf8View => {
-            let mut vals: Vec<Option<&str>> = Vec::with_capacity(num_rows);
-            for (row, item) in row_values.iter().enumerate() {
-                match item {
-                    Some(CachedResponse::Utf8(s)) => vals.push(Some(s.as_str())),
-                    Some(CachedResponse::Null) | None => vals.push(None),
-                    Some(_) => {
-                        vals.push(None);
-                        degraded_mask[row] = true;
-                    }
-                }
-            }
-            Arc::new(StringViewArray::from(vals))
-        }
-        OutputColumnType::BinaryView => {
-            let mut vals: Vec<Option<&[u8]>> = Vec::with_capacity(num_rows);
-            for (row, item) in row_values.iter().enumerate() {
-                match item {
-                    Some(CachedResponse::Binary(b)) => vals.push(Some(b.as_slice())),
-                    Some(CachedResponse::Null) | None => vals.push(None),
-                    Some(_) => {
-                        vals.push(None);
-                        degraded_mask[row] = true;
-                    }
-                }
-            }
-            Arc::new(BinaryViewArray::from(vals))
-        }
+        OutputColumnType::Float64 => build_col!(Float64Array, CachedResponse::Float64(v) => *v),
+        OutputColumnType::Int64 => build_col!(Int64Array, CachedResponse::Int64(v) => *v),
+        OutputColumnType::Utf8View => build_col!(StringViewArray, CachedResponse::Utf8(s) => s.as_str()),
+        OutputColumnType::BinaryView => build_col!(BinaryViewArray, CachedResponse::Binary(b) => b.as_slice()),
     };
 
     let mut dlq =

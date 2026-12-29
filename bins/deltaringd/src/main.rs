@@ -217,7 +217,9 @@ fn run_wasm_hotswap_self_check() -> Result<u64, CoreError> {
     let rb = RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Float64Array::from(vec![100.0, 250.0]))])?;
     let mut rt = DeterministicRingRuntime::new(None, vec![Box::new(cartridge)], Some("wasm_out".into()));
     rt.step_frame(DeltaBatch::try_new(FrameEnvelope::new_data(9, 1, 0, 1, 1_000, 1, 2), rb.clone(), None, None)?)?;
-    let new_gen = swap_handle.hot_swap(v2);
+    let new_gen = swap_handle
+        .try_hot_swap(v2)
+        .map_err(|e| CoreError::StateStore(format!("wasm hot-swap: {e}")))?;
     rt.step_frame(DeltaBatch::try_new(FrameEnvelope::new_data(9, 1, 0, 2, 2_000, 1, 2), rb, None, None)?)?;
     rt.step_frame(DeltaBatch::new_control(
         FrameEnvelope::new_control(FrameKind::EpochBarrier, 9, 1, 0, 3, 3_000, 1),

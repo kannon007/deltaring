@@ -79,13 +79,9 @@ pub fn decode_resume_token(bytes: &[u8]) -> Result<ResumeToken, ConnectorError> 
         .map_err(|e| ConnectorError::Protocol(format!("deserialize MongoDB ResumeToken failed: {e}")))
 }
 
-fn decimal_digits(mut n: usize) -> usize {
-    let mut digits = 1usize;
-    while n >= 10 {
-        n /= 10;
-        digits += 1;
-    }
-    digits
+#[inline]
+fn decimal_digits(n: usize) -> usize {
+    n.checked_ilog10().map_or(1, |d| d as usize + 1)
 }
 
 fn estimate_bson_value_bytes(val: &Bson) -> usize {

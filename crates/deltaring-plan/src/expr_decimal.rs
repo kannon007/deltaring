@@ -5,8 +5,10 @@
 
 use std::sync::Arc;
 
+use arrow_array::types::Decimal128Type;
 use arrow_array::{Array, ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array};
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
+use arrow_cast::parse::parse_decimal;
 use arrow_schema::DataType;
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 
@@ -33,12 +35,6 @@ pub(crate) fn max_unscaled_for_precision(precision: u8) -> i128 {
     }
 }
 
-#[inline]
-pub(crate) fn fits_precision(v: i128, precision: u8) -> bool {
-    let limit = max_unscaled_for_precision(precision);
-    v >= -limit && v <= limit
-}
-
 /// Rescales `v` from `from_scale` to `to_scale` using half-away-from-zero rounding.
 pub(crate) fn rescale_i128(v: i128, from_scale: i8, to_scale: i8) -> Option<i128> {
     let diff = i32::from(to_scale) - i32::from(from_scale);
@@ -58,38 +54,19 @@ pub(crate) fn rescale_i128(v: i128, from_scale: i8, to_scale: i8) -> Option<i128
     }
 }
 
-/// Parses a decimal string like `"-123.45"` into unscaled `i128` at `(precision, scale)`.
+/// Parses a decimal string like `"-123.45"` into unscaled `i128` at `(precision, scale)`
+/// via `arrow_cast::parse::parse_decimal` (full 38-digit precision, half-away-from-zero).
 pub(crate) fn parse_decimal128_str(raw: &str, precision: u8, scale: i8) -> Option<i128> {
     let s = raw.trim();
-    if s.is_empty() || !(1..=MAX_DEC_PREC).contains(&precision) || scale < 0 || (scale as u8) > precision {
-        return None;
-    }
-    let (neg, rest) = if let Some(r) = s.strip_prefix('-') { (true, r) }
-        else if let Some(r) = s.strip_prefix('+') { (false, r) }
-        else { (false, s) };
-    let (int_part, frac_part) = match rest.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (rest, ""),
-    };
-    if (int_part.is_empty() && frac_part.is_empty())
-        || !int_part.bytes().all(|b| b.is_ascii_digit())
-        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    if s.is_empty()
+        || !(1..=MAX_DEC_PREC).contains(&precision)
+        || scale < 0
+        || (scale as u8) > precision
+        || s.bytes().any(|b| b == b'e' || b == b'E')
     {
         return None;
     }
-    let mut unscaled: i128 = 0;
-    for b in int_part.bytes() {
-        unscaled = unscaled.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
-    }
-    let mut src_scale: i8 = 0;
-    for b in frac_part.bytes() {
-        if src_scale >= 38 { return None; }
-        unscaled = unscaled.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
-        src_scale += 1;
-    }
-    if neg { unscaled = unscaled.checked_neg()?; }
-    let scaled = rescale_i128(unscaled, src_scale, scale)?;
-    fits_precision(scaled, precision).then_some(scaled)
+    parse_decimal::<Decimal128Type>(s, precision, scale).ok()
 }
 
 enum DecKind<'a> {

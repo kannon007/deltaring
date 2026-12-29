@@ -7,13 +7,14 @@
 #![forbid(unsafe_code)]
 
 use deltaring_connector::redact_secrets;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 
 use crate::config::SidecarMongoConfig;
 use crate::driver_backend::OfficialMongoBackend;
 
 /// JSON contract consumed by `deltaring-connectors::doctor_m3`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MongoDoctorReport {
     pub ok: bool,
     pub replica_set: Option<String>,
@@ -21,38 +22,26 @@ pub struct MongoDoctorReport {
     pub error: Option<String>,
 }
 
+impl Default for MongoDoctorReport {
+    fn default() -> Self {
+        Self { ok: false, replica_set: None, writable_primary: false, error: None }
+    }
+}
+
 impl MongoDoctorReport {
     pub fn failure(err: impl Into<String>, secrets: &[&str]) -> Self {
         Self {
-            ok: false,
-            replica_set: None,
-            writable_primary: false,
             error: Some(redact_secrets(&err.into(), secrets)),
+            ..Self::default()
         }
     }
 
     pub fn to_json_line(&self) -> String {
-        json!({
-            "ok": self.ok,
-            "replica_set": self.replica_set,
-            "writable_primary": self.writable_primary,
-            "error": self.error,
-        })
-        .to_string()
+        serde_json::to_string(self).expect("MongoDoctorReport serialization is infallible")
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let v: Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        let obj = v.as_object().ok_or_else(|| "doctor JSON must be object".to_string())?;
-        Ok(Self {
-            ok: obj.get("ok").and_then(Value::as_bool).unwrap_or(false),
-            replica_set: obj.get("replica_set").and_then(Value::as_str).map(str::to_string),
-            writable_primary: obj
-                .get("writable_primary")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            error: obj.get("error").and_then(Value::as_str).map(str::to_string),
-        })
+        serde_json::from_str(raw).map_err(|e| e.to_string())
     }
 }
 
@@ -73,6 +62,8 @@ pub fn run_doctor(cfg: SidecarMongoConfig) -> MongoDoctorReport {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
 
     #[test]

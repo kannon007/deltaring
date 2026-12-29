@@ -7,9 +7,6 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use deltaring_connector::runner::table_needs_transform;
 use deltaring_connector::{
@@ -298,25 +295,6 @@ pub(crate) fn resolve_replay_source(
     Ok((parsed_tid, None))
 }
 
-struct ProbeTempDir(PathBuf);
-impl ProbeTempDir {
-    fn new() -> Self {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let p = std::env::temp_dir().join(format!(
-            "dr_dlq_probe_{}_{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::create_dir_all(&p);
-        Self(p)
-    }
-}
-impl Drop for ProbeTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 pub(crate) fn reject_in_transform_dlq_replay_err(tbl_name: &str) -> ConnectorError {
     ConnectorError::PreflightRejected(format!(
         "DLQ replay refused for '{tbl_name}': rows tagged dlq_stage='in_transform' were captured \
@@ -363,9 +341,13 @@ pub(crate) fn ensure_dlq_replay_table_not_stateful(
             src_tid.qualified_name(), ring_manifest.display()
         )));
     }
-    let tmp = ProbeTempDir::new();
+    let tmp = tempfile::Builder::new()
+        .prefix("dr_dlq_probe_")
+        .tempdir()
+        .map_err(|e| ConnectorError::PreflightRejected(format!("DLQ replay temp dir failed: {e}")))?;
     let mut probe_spec = spec.clone();
-    (probe_spec.state.checkpoint_dir, probe_spec.state.checkpoint_mirror) = (tmp.0.clone(), None);
+    (probe_spec.state.checkpoint_dir, probe_spec.state.checkpoint_mirror) =
+        (tmp.path().to_path_buf(), None);
     let stage_opt = host.build_table_transform(&probe_spec, probe_tbl, table_ord).map_err(|e| {
         ConnectorError::PreflightRejected(format!(
             "DLQ replay on '{}' rejected: could not verify transform statelessness ({e})", src_tid.qualified_name()

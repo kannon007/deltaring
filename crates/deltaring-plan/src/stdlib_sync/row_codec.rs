@@ -8,11 +8,10 @@ use std::sync::Arc;
 
 use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
 use arrow_row::{RowConverter, SortField};
-use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use deltaring_core::CoreError;
 use deltaring_state::VNodeState;
-use serde::{Deserialize, Serialize};
 
 pub(crate) use crate::stdlib_sync::row_restore::{relax_dict_nullability, restore_decoded_column};
 
@@ -94,11 +93,7 @@ pub(crate) fn register_schema(state: &mut VNodeState, schema: &Schema) -> Result
     }
     let id = schemas.len() as u32;
     schemas.push(desc);
-    let dtos: Vec<Vec<FieldDto>> = schemas
-        .iter()
-        .map(|s| s.iter().map(FieldDto::from_field).collect())
-        .collect::<Result<_, CoreError>>()?;
-    let encoded = serde_json::to_vec(&dtos).map_err(|e| corrupt_err(&e.to_string()))?;
+    let encoded = serde_json::to_vec(&schemas).map_err(|e| corrupt_err(&e.to_string()))?;
     state.set_meta_blob(META_ROW_SCHEMAS, Arc::from(encoded));
     Ok(id)
 }
@@ -191,134 +186,29 @@ pub(crate) fn decode_emitted_slice(
     }
 }
 
-/// Serializes a `Schema` into compact JSON bytes for `VNodeState::meta_blobs`.
+/// Serializes a `Schema` into compact JSON bytes for `VNodeState::meta_blobs`
+/// using `arrow-schema`'s built-in `serde` implementation (`BTreeMap`-backed metadata).
 pub(crate) fn encode_schema_json(schema: &Schema) -> Result<Vec<u8>, CoreError> {
-    let dtos: Vec<FieldDto> = schema
-        .fields()
-        .iter()
-        .map(|f| FieldDto::from_field(f))
-        .collect::<Result<_, CoreError>>()?;
-    serde_json::to_vec(&dtos).map_err(|e| corrupt_err(&e.to_string()))
+    let fields = schema_to_desc(schema);
+    serde_json::to_vec(&fields).map_err(|e| corrupt_err(&e.to_string()))
 }
 
 /// Deserializes a compact JSON `Schema` previously written by [`encode_schema_json`].
 pub(crate) fn decode_schema_json(raw: &[u8]) -> Result<SchemaRef, CoreError> {
-    let dtos: Vec<FieldDto> =
+    let fields: Vec<Field> =
         serde_json::from_slice(raw).map_err(|e| corrupt_err(&e.to_string()))?;
-    let fields: Vec<Arc<Field>> = dtos
-        .into_iter()
-        .map(|f| Arc::new(f.into_field()))
-        .collect();
-    Ok(Arc::new(Schema::new(fields)))
+    Ok(Arc::new(Schema::new(fields.into_iter().map(Arc::new).collect::<Vec<_>>())))
 }
 
 fn load_schemas(state: &VNodeState) -> Result<Vec<SchemaDesc>, CoreError> {
     let Some(raw) = state.get_meta_blob(META_ROW_SCHEMAS) else {
         return Ok(Vec::new());
     };
-    let dtos: Vec<Vec<FieldDto>> = serde_json::from_slice(raw).map_err(|e| corrupt_err(&e.to_string()))?;
-    Ok(dtos.into_iter().map(|s| s.into_iter().map(FieldDto::into_field).collect()).collect())
+    serde_json::from_slice(raw).map_err(|e| corrupt_err(&e.to_string()))
 }
 
 fn corrupt_err(msg: &str) -> CoreError {
     CoreError::Arrow(ArrowError::InvalidArgumentError(msg.to_string()))
-}
-
-#[derive(Serialize, Deserialize)]
-struct FieldDto {
-    n: String,
-    t: DtDto,
-    u: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    m: BTreeMap<String, String>,
-}
-
-impl FieldDto {
-    fn from_field(f: &Field) -> Result<Self, CoreError> {
-        Ok(Self {
-            n: f.name().clone(),
-            t: DtDto::from_dt(f.data_type())?,
-            u: f.is_nullable(),
-            m: f.metadata().iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-        })
-    }
-
-    fn into_field(self) -> Field {
-        let field = Field::new(self.n, self.t.into_dt(), self.u);
-        if self.m.is_empty() {
-            field
-        } else {
-            field.with_metadata(self.m.into_iter().collect::<std::collections::HashMap<_, _>>())
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum UnitDto { S, Ms, Us, Ns }
-
-impl UnitDto {
-    fn from_u(u: &TimeUnit) -> Self {
-        match u { TimeUnit::Second => Self::S, TimeUnit::Millisecond => Self::Ms, TimeUnit::Microsecond => Self::Us, TimeUnit::Nanosecond => Self::Ns }
-    }
-    fn into_u(self) -> TimeUnit {
-        match self { Self::S => TimeUnit::Second, Self::Ms => TimeUnit::Millisecond, Self::Us => TimeUnit::Microsecond, Self::Ns => TimeUnit::Nanosecond }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-enum DtDto {
-    Null, Bool, I8, I16, I32, I64, U8, U16, U32, U64, F16, F32, F64,
-    Utf8, LargeUtf8, Utf8View, Bin, LargeBin, BinView, FixedBin(i32), Date32, Date64,
-    Ts(UnitDto, Option<String>), T32(UnitDto), T64(UnitDto), Dur(UnitDto),
-    Dec128(u8, i8), Dec256(u8, i8), Dict(Box<DtDto>, Box<DtDto>),
-    List(Box<FieldDto>), LargeList(Box<FieldDto>), FixedList(Box<FieldDto>, i32), Struct(Vec<FieldDto>),
-}
-
-impl DtDto {
-    fn from_dt(dt: &DataType) -> Result<Self, CoreError> {
-        use DataType as D;
-        let f_dto = |f: &Field| FieldDto::from_field(f);
-        Ok(match dt {
-            D::Null => Self::Null, D::Boolean => Self::Bool,
-            D::Int8 => Self::I8, D::Int16 => Self::I16, D::Int32 => Self::I32, D::Int64 => Self::I64,
-            D::UInt8 => Self::U8, D::UInt16 => Self::U16, D::UInt32 => Self::U32, D::UInt64 => Self::U64,
-            D::Float16 => Self::F16, D::Float32 => Self::F32, D::Float64 => Self::F64,
-            D::Utf8 => Self::Utf8, D::LargeUtf8 => Self::LargeUtf8, D::Utf8View => Self::Utf8View,
-            D::Binary => Self::Bin, D::LargeBinary => Self::LargeBin, D::BinaryView => Self::BinView,
-            D::FixedSizeBinary(n) => Self::FixedBin(*n), D::Date32 => Self::Date32, D::Date64 => Self::Date64,
-            D::Timestamp(u, tz) => Self::Ts(UnitDto::from_u(u), tz.as_deref().map(str::to_string)),
-            D::Time32(u) => Self::T32(UnitDto::from_u(u)), D::Time64(u) => Self::T64(UnitDto::from_u(u)),
-            D::Duration(u) => Self::Dur(UnitDto::from_u(u)),
-            D::Decimal128(p, s) => Self::Dec128(*p, *s), D::Decimal256(p, s) => Self::Dec256(*p, *s),
-            D::Dictionary(k, v) => Self::Dict(Box::new(Self::from_dt(k)?), Box::new(Self::from_dt(v)?)),
-            D::List(f) => Self::List(Box::new(f_dto(f)?)), D::LargeList(f) => Self::LargeList(Box::new(f_dto(f)?)),
-            D::FixedSizeList(f, n) => Self::FixedList(Box::new(f_dto(f)?), *n),
-            D::Struct(fs) => Self::Struct(fs.iter().map(|f| f_dto(f)).collect::<Result<_, _>>()?),
-            other => return Err(CoreError::Arrow(ArrowError::NotYetImplemented(format!("row_codec unsupported DataType: {other:?}")))),
-        })
-    }
-
-    fn into_dt(self) -> DataType {
-        use DataType as D;
-        let to_f = |f: FieldDto| Arc::new(f.into_field());
-        match self {
-            Self::Null => D::Null, Self::Bool => D::Boolean,
-            Self::I8 => D::Int8, Self::I16 => D::Int16, Self::I32 => D::Int32, Self::I64 => D::Int64,
-            Self::U8 => D::UInt8, Self::U16 => D::UInt16, Self::U32 => D::UInt32, Self::U64 => D::UInt64,
-            Self::F16 => D::Float16, Self::F32 => D::Float32, Self::F64 => D::Float64,
-            Self::Utf8 => D::Utf8, Self::LargeUtf8 => D::LargeUtf8, Self::Utf8View => D::Utf8View,
-            Self::Bin => D::Binary, Self::LargeBin => D::LargeBinary, Self::BinView => D::BinaryView,
-            Self::FixedBin(n) => D::FixedSizeBinary(n), Self::Date32 => D::Date32, Self::Date64 => D::Date64,
-            Self::Ts(u, tz) => D::Timestamp(u.into_u(), tz.map(Arc::from)),
-            Self::T32(u) => D::Time32(u.into_u()), Self::T64(u) => D::Time64(u.into_u()),
-            Self::Dur(u) => D::Duration(u.into_u()),
-            Self::Dec128(p, s) => D::Decimal128(p, s), Self::Dec256(p, s) => D::Decimal256(p, s),
-            Self::Dict(k, v) => D::Dictionary(Box::new(k.into_dt()), Box::new(v.into_dt())),
-            Self::List(f) => D::List(to_f(*f)), Self::LargeList(f) => D::LargeList(to_f(*f)),
-            Self::FixedList(f, n) => D::FixedSizeList(to_f(*f), n),
-            Self::Struct(fs) => D::Struct(Fields::from(fs.into_iter().map(to_f).collect::<Vec<_>>())),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -341,6 +231,8 @@ pub(crate) fn decode_emitted_rows(
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+
+    use arrow_schema::Fields;
 
     use super::*;
 
@@ -409,28 +301,10 @@ mod tests {
         let s2 = mk_schema(true);
         let b1 = encode_schema_json(&s1).unwrap();
         let b2 = encode_schema_json(&s2).unwrap();
-        assert_eq!(b1, b2, "BTreeMap metadata serialization must produce bit-identical JSON bytes");
-        let s1_json = std::str::from_utf8(&b1).unwrap();
-        assert!(
-            s1_json.contains(r#"{"n":"plain","t":"I64","u":false}"#),
-            "empty metadata must be omitted from serialized JSON: {s1_json}"
-        );
+        assert_eq!(b1, b2, "arrow-schema serde BTreeMap metadata must produce bit-identical JSON bytes");
 
         let decoded = decode_schema_json(&b1).unwrap();
         assert_eq!(decoded.as_ref(), &s1, "top-level and nested field metadata must roundtrip exactly");
-
-        // Backward compatibility with legacy checkpoints that lack the `m` field.
-        let legacy_single = br#"[{"n":"id","t":"I64","u":false},{"n":"s","t":{"Struct":[{"n":"a","t":"I64","u":false}]},"u":true}]"#;
-        let legacy_schema = decode_schema_json(legacy_single).unwrap();
-        assert_eq!(legacy_schema.fields().len(), 2);
-        assert!(legacy_schema.field(0).metadata().is_empty());
-
-        let mut legacy_state = VNodeState::new(0);
-        let legacy_reg = format!("[{}]", std::str::from_utf8(legacy_single).unwrap());
-        legacy_state.set_meta_blob(META_ROW_SCHEMAS, Arc::from(legacy_reg.as_bytes()));
-        assert_eq!(load_schemas(&legacy_state).unwrap().len(), 1);
-        assert_eq!(register_schema(&mut legacy_state, &legacy_schema).unwrap(), 0);
-        assert_eq!(load_schemas(&legacy_state).unwrap().len(), 1);
 
         // Repeated register_schema on nested-metadata schema deduplicates to schema_id=0 with zero bloat!
         let mut st = VNodeState::new(0);

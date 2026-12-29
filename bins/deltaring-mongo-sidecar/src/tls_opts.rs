@@ -4,38 +4,25 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::hash_map::RandomState;
-use std::env;
-use std::fs::{self, OpenOptions};
-use std::hash::{BuildHasher, Hasher};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use deltaring_connector::ConnectorError;
 use mongodb::options::{Tls, TlsOptions};
+use tempfile::{Builder, TempPath};
 
 use crate::config::SidecarTlsEnv;
-
-static TEMP_PEM_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// RAII cleanup guard for an ephemeral combined client cert+key PEM file when separate paths are supplied.
 #[derive(Debug, Default)]
 pub struct TempPemGuard {
-    path: Option<PathBuf>,
+    path: Option<TempPath>,
 }
 
 impl TempPemGuard {
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
-    }
-}
-
-impl Drop for TempPemGuard {
-    fn drop(&mut self) {
-        if let Some(p) = self.path.take() {
-            let _ = fs::remove_file(p);
-        }
     }
 }
 
@@ -61,53 +48,20 @@ fn prepare_client_cert_key(
             })?;
             combined.extend_from_slice(&key_bytes);
 
-            let mut open_result = None;
-            let mut last_err = None;
-            for _ in 0..16 {
-                let seq = TEMP_PEM_SEQ.fetch_add(1, Ordering::Relaxed);
-                let n0 = RandomState::new().build_hasher().finish();
-                let n1 = RandomState::new().build_hasher().finish();
-                let candidate = env::temp_dir().join(format!(
-                    "deltaring-mongo-mtls-{}-{seq}-{n0:016x}{n1:016x}.pem",
-                    std::process::id()
-                ));
-                let mut opts = OpenOptions::new();
-                opts.write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    opts.mode(0o600);
-                }
-                match opts.open(&candidate) {
-                    Ok(f) => {
-                        open_result = Some((candidate, f));
-                        break;
-                    }
-                    Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                        last_err = Some(e);
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(ConnectorError::Transport(format!(
-                            "failed to create ephemeral mTLS PEM: {e}"
-                        )));
-                    }
-                }
-            }
-            let (tmp_path, mut f) = open_result.ok_or_else(|| {
-                ConnectorError::Transport(format!(
-                    "failed to allocate unique ephemeral mTLS PEM: {}",
-                    last_err.map_or_else(|| "collision".into(), |e| e.to_string())
-                ))
-            })?;
-            f.write_all(&combined).map_err(|e| {
-                let _ = fs::remove_file(&tmp_path);
+            let mut tmp = Builder::new()
+                .prefix("deltaring-mongo-mtls-")
+                .suffix(".pem")
+                .rand_bytes(32)
+                .tempfile()
+                .map_err(|e| {
+                    ConnectorError::Transport(format!("failed to create ephemeral mTLS PEM: {e}"))
+                })?;
+            tmp.write_all(&combined).map_err(|e| {
                 ConnectorError::Transport(format!("failed to write ephemeral mTLS PEM: {e}"))
             })?;
-            Ok((
-                Some(tmp_path.clone()),
-                TempPemGuard { path: Some(tmp_path) },
-            ))
+            let temp_path = tmp.into_temp_path();
+            let path_buf = temp_path.to_path_buf();
+            Ok((Some(path_buf), TempPemGuard { path: Some(temp_path) }))
         }
     }
 }

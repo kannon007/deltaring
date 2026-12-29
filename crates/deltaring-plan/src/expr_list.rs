@@ -63,50 +63,50 @@ where
     Arc::new(BooleanArray::new(b.finish(), out_nulls))
 }
 
-enum Int128View<'a> {
-    Scalar(i128),
-    I8(&'a Int8Array), I16(&'a Int16Array), I32(&'a Int32Array), I64(&'a Int64Array),
-    U8(&'a UInt8Array), U16(&'a UInt16Array), U32(&'a UInt32Array), U64(&'a UInt64Array),
+macro_rules! define_int128_view {
+    ($($variant:ident => $dt:ident ($arr:ident)),+ $(,)?) => {
+        enum Int128View<'a> {
+            Scalar(i128),
+            $($variant(&'a $arr),)+
+        }
+
+        impl<'a> Int128View<'a> {
+            fn from_array(a: &'a ArrayRef) -> Option<Self> {
+                match a.data_type() {
+                    $(DataType::$dt => a.as_any().downcast_ref().map(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            fn from_val(v: &'a ColumnarValue) -> Option<Self> {
+                match v {
+                    ColumnarValue::Scalar(LiteralValue::Int64(x)) => Some(Self::Scalar(i128::from(*x))),
+                    ColumnarValue::Array(a) => Self::from_array(a),
+                    _ => None,
+                }
+            }
+
+            #[inline]
+            fn get(&self, i: usize) -> Option<i128> {
+                match self {
+                    Self::Scalar(x) => Some(*x),
+                    $(Self::$variant(a) => a.is_valid(i).then(|| i128::from(a.value(i))),)+
+                }
+            }
+        }
+    };
 }
 
-impl<'a> Int128View<'a> {
-    fn from_array(a: &'a ArrayRef) -> Option<Self> {
-        match a.data_type() {
-            DataType::Int8 => a.as_any().downcast_ref().map(Self::I8),
-            DataType::Int16 => a.as_any().downcast_ref().map(Self::I16),
-            DataType::Int32 => a.as_any().downcast_ref().map(Self::I32),
-            DataType::Int64 => a.as_any().downcast_ref().map(Self::I64),
-            DataType::UInt8 => a.as_any().downcast_ref().map(Self::U8),
-            DataType::UInt16 => a.as_any().downcast_ref().map(Self::U16),
-            DataType::UInt32 => a.as_any().downcast_ref().map(Self::U32),
-            DataType::UInt64 => a.as_any().downcast_ref().map(Self::U64),
-            _ => None,
-        }
-    }
-
-    fn from_val(v: &'a ColumnarValue) -> Option<Self> {
-        match v {
-            ColumnarValue::Scalar(LiteralValue::Int64(x)) => Some(Self::Scalar(i128::from(*x))),
-            ColumnarValue::Array(a) => Self::from_array(a),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    fn get(&self, i: usize) -> Option<i128> {
-        match self {
-            Self::Scalar(x) => Some(*x),
-            Self::I8(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::I16(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::I32(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::I64(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::U8(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::U16(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::U32(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-            Self::U64(a) => a.is_valid(i).then(|| i128::from(a.value(i))),
-        }
-    }
-}
+define_int128_view!(
+    I8 => Int8 (Int8Array),
+    I16 => Int16 (Int16Array),
+    I32 => Int32 (Int32Array),
+    I64 => Int64 (Int64Array),
+    U8 => UInt8 (UInt8Array),
+    U16 => UInt16 (UInt16Array),
+    U32 => UInt32 (UInt32Array),
+    U64 => UInt64 (UInt64Array),
+);
 
 enum Float64View<'a> { Scalar(f64), F32(&'a Float32Array), F64(&'a Float64Array) }
 

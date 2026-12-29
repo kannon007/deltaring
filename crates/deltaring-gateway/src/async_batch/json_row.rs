@@ -49,9 +49,9 @@ fn arrow_cell_to_json_value(col: &dyn Array, row: usize) -> Value {
         DataType::Utf8 => Value::String(col.as_any().downcast_ref::<StringArray>().expect("utf8").value(row).to_string()),
         DataType::LargeUtf8 => Value::String(col.as_any().downcast_ref::<LargeStringArray>().expect("lutf8").value(row).to_string()),
         DataType::Utf8View => Value::String(col.as_any().downcast_ref::<StringViewArray>().expect("utf8v").value(row).to_string()),
-        DataType::Binary => Value::String(hex_bytes(col.as_any().downcast_ref::<BinaryArray>().expect("bin").value(row))),
-        DataType::LargeBinary => Value::String(hex_bytes(col.as_any().downcast_ref::<LargeBinaryArray>().expect("lbin").value(row))),
-        DataType::BinaryView => Value::String(hex_bytes(col.as_any().downcast_ref::<BinaryViewArray>().expect("binv").value(row))),
+        DataType::Binary => Value::String(hex::encode(col.as_any().downcast_ref::<BinaryArray>().expect("bin").value(row))),
+        DataType::LargeBinary => Value::String(hex::encode(col.as_any().downcast_ref::<LargeBinaryArray>().expect("lbin").value(row))),
+        DataType::BinaryView => Value::String(hex::encode(col.as_any().downcast_ref::<BinaryViewArray>().expect("binv").value(row))),
         DataType::Decimal128(_, s) => {
             let v = col.as_any().downcast_ref::<Decimal128Array>().expect("dec").value(row);
             Value::String(format_decimal128(v, *s))
@@ -72,14 +72,4 @@ fn arrow_cell_to_json_value(col: &dyn Array, row: usize) -> Value {
         }
         _ => Value::Null,
     }
-}
-
-fn hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
 }

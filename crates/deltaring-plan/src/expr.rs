@@ -5,12 +5,7 @@
 
 use std::collections::BTreeSet;
 #[cfg(feature = "df-bridge")]
-use {
-    arrow_schema::Schema,
-    datafusion_expr::Expr as DfExpr,
-    datafusion_physical_expr::PhysicalExpr,
-    std::sync::Arc,
-};
+use datafusion_expr::Expr as DfExpr;
 use arrow_array::{ArrayRef, BooleanArray};
 use arrow_schema::{DataType, TimeUnit};
 use deltaring_core::DeltaBatch;
@@ -199,13 +194,6 @@ impl DlqSafeExpr {
     #[cfg(feature = "df-bridge")]
     pub fn from_df_expr(expr: &DfExpr) -> Result<Self, PlanError> {
         crate::sql_expr_bridge::from_df_expr(expr)
-    }
-
-    /// Converts this [`DlqSafeExpr`] into a DataFusion [`PhysicalExpr`] bound to `schema`
-    /// for interoperability with DataFusion-based tooling.
-    #[cfg(feature = "df-bridge")]
-    pub fn to_df_physical_expr(&self, schema: &Schema) -> Result<Arc<dyn PhysicalExpr>, PlanError> {
-        crate::sql_expr_bridge::to_df_physical_expr(self, schema)
     }
 }
 
@@ -536,18 +524,7 @@ mod tests {
         );
 
         let qe_out = lowered.evaluate(&mut batch).expect("qe eval");
-        let df_phys = lowered
-            .to_df_physical_expr(&schema)
-            .expect("to df physical expr");
-        let df_val = df_phys
-            .evaluate(&batch.payload)
-            .expect("df physical eval")
-            .into_array(batch.num_rows())
-            .expect("into array");
-
         let qe_b = qe_out.as_any().downcast_ref::<BooleanArray>().unwrap();
-        let df_b = df_val.as_any().downcast_ref::<BooleanArray>().unwrap();
-        assert_eq!(qe_b, df_b);
         assert!(qe_b.value(0));
         assert!(!qe_b.value(1));
         assert!(!qe_b.value(2));
@@ -565,43 +542,6 @@ mod tests {
                 ..
             }
         ));
-
-        // Verify numeric (Int32/Int64/Float64) and string (Utf8/LargeUtf8 -> Utf8View) coercion.
-        let mixed_schema = Arc::new(Schema::new(vec![
-            Field::new("i32_col", DataType::Int32, false),
-            Field::new("f64_col", DataType::Float64, false),
-            Field::new("utf8_col", DataType::Utf8, false),
-        ]));
-        let mixed_rb = RecordBatch::try_new(
-            Arc::clone(&mixed_schema),
-            vec![
-                Arc::new(arrow_array::Int32Array::from(vec![2, 5])),
-                Arc::new(Float64Array::from(vec![3.5, 1.5])),
-                Arc::new(arrow_array::StringArray::from(vec!["OK", "BAD"])),
-            ],
-        )
-        .expect("mixed rb");
-        let num_expr = DlqSafeExpr::Binary {
-            left: Box::new(DlqSafeExpr::Column("i32_col".into())),
-            op: BinaryOp::Add,
-            right: Box::new(DlqSafeExpr::Column("f64_col".into())),
-        };
-        let num_phys = num_expr.to_df_physical_expr(&mixed_schema).expect("coerce num");
-        let num_arr = num_phys.evaluate(&mixed_rb).expect("eval num").into_array(2).expect("arr");
-        let num_f64 = num_arr.as_any().downcast_ref::<Float64Array>().expect("f64");
-        assert_eq!(num_f64.value(0), 5.5);
-        assert_eq!(num_f64.value(1), 6.5);
-
-        let str_expr = DlqSafeExpr::Binary {
-            left: Box::new(DlqSafeExpr::Column("utf8_col".into())),
-            op: BinaryOp::Eq,
-            right: Box::new(DlqSafeExpr::Literal(LiteralValue::Utf8("OK".into()))),
-        };
-        let str_phys = str_expr.to_df_physical_expr(&mixed_schema).expect("coerce str");
-        let str_arr = str_phys.evaluate(&mixed_rb).expect("eval str").into_array(2).expect("arr");
-        let str_b = str_arr.as_any().downcast_ref::<BooleanArray>().expect("bool");
-        assert!(str_b.value(0));
-        assert!(!str_b.value(1));
     }
 
     struct ExprFilterProjectCartridge {

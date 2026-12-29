@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Date32Array, Int64Array, TimestampMicrosecondArray};
+use chrono::{Datelike, NaiveDate, NaiveTime, Timelike};
 use deltaring_core::{
     civil_from_days as core_civil_from_days, days_from_civil as core_days_from_civil, DeltaBatch,
     DlqErrorCode, LogicalNullMask,
@@ -112,15 +113,16 @@ fn civil_from_days(z: i32) -> (i32, u32, u32) {
     (y as i32, m, d)
 }
 
+const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
+
 /// Parses `"YYYY-MM-DD"` into `Date32` (days since 1970-01-01).
 pub(crate) fn parse_iso_date32(s: &str) -> Option<i32> {
-    let s = s.trim();
-    let mut parts = s.split('-');
+    let mut parts = s.trim().split('-');
     let y: i32 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
     if parts.next().is_some() { return None; }
-    days_from_civil(y, m, d)
+    NaiveDate::from_ymd_opt(y, m, d).map(|dt| dt.num_days_from_ce() - UNIX_EPOCH_CE_DAYS)
 }
 
 /// Parses `"YYYY-MM-DD[T| ]HH:MM:SS[.ffffff][Z]"` or `"YYYY-MM-DD"` into microseconds since Unix epoch.
@@ -138,23 +140,23 @@ pub(crate) fn parse_iso_timestamp_us(s: &str) -> Option<i64> {
         None => (t, None),
     };
     let mut tp = hms.split(':');
-    let hh: i64 = tp.next()?.parse().ok()?;
-    let mm: i64 = tp.next()?.parse().ok()?;
-    let ss: i64 = tp.next()?.parse().ok()?;
-    if tp.next().is_some() || !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=59).contains(&ss) {
-        return None;
-    }
-    let mut micros = 0i64;
+    let hh: u32 = tp.next()?.parse().ok()?;
+    let mm: u32 = tp.next()?.parse().ok()?;
+    let ss: u32 = tp.next()?.parse().ok()?;
+    if tp.next().is_some() { return None; }
+    let mut micros = 0u32;
     if let Some(f) = frac {
         if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) { return None; }
-        let mut mul = 100_000i64;
+        let mut mul = 100_000u32;
         for b in f.bytes().take(6) {
-            micros += i64::from(b - b'0') * mul;
+            micros += u32::from(b - b'0') * mul;
             mul /= 10;
         }
     }
+    let time = NaiveTime::from_hms_micro_opt(hh, mm, ss, micros)?;
+    let secs = i64::from(time.num_seconds_from_midnight());
     days.checked_mul(US_PER_DAY)?
-        .checked_add(hh * US_PER_HOUR + mm * US_PER_MIN + ss * US_PER_SEC + micros)
+        .checked_add(secs * US_PER_SEC + i64::from(micros))
 }
 
 #[inline]

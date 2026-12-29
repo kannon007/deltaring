@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use clap::Args;
 use deltaring_connector::{ConnectorError, SinkConfig};
 use deltaring_connectors::{
     build_s3_backend, compact_iceberg_table, IcebergCompactionConfig, IcebergCompactionReport,
@@ -14,72 +15,30 @@ use deltaring_connectors::{
 };
 use deltaringd::{load_job_bundle, map_connector_err};
 
-use crate::cli::{next_flag_val, Command};
-use crate::cli_ops::{parse_u64_flag, parse_usize_flag};
-
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct CompactArgs {
+    #[arg(value_name = "JOB")]
     pub job: PathBuf,
+    #[arg(long)]
     pub table: Option<String>,
+    #[arg(long = "target-file-mb", alias = "target-mb")]
     pub target_file_mb: Option<u64>,
+    #[arg(long = "small-file-mb")]
     pub small_file_mb: Option<u64>,
+    #[arg(long = "min-files")]
     pub min_files: Option<usize>,
+    #[arg(long = "sort-by", value_delimiter = ',')]
     pub sort_by: Vec<String>,
+    #[arg(long = "keep-snapshots")]
     pub keep_snapshots: Option<usize>,
+    #[arg(long = "gc-orphans")]
     pub gc_orphans: bool,
+    #[arg(long = "orphan-min-age-ms")]
     pub orphan_min_age_ms: Option<u64>,
+    #[arg(long = "dry-run")]
     pub dry_run: bool,
+    #[arg(long)]
     pub json: bool,
-}
-
-pub fn parse_compact(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let mut args = CompactArgs {
-        job: PathBuf::new(),
-        table: None,
-        target_file_mb: None,
-        small_file_mb: None,
-        min_files: None,
-        sort_by: Vec::new(),
-        keep_snapshots: None,
-        gc_orphans: false,
-        orphan_min_age_ms: None,
-        dry_run: false,
-        json: false,
-    };
-    let mut got_job = false;
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--table" => args.table = Some(next_flag_val(&mut iter, "--table")?),
-            "--target-file-mb" | "--target-mb" => {
-                args.target_file_mb = Some(parse_u64_flag(&mut iter, &arg)?);
-            }
-            "--small-file-mb" => args.small_file_mb = Some(parse_u64_flag(&mut iter, &arg)?),
-            "--min-files" => args.min_files = Some(parse_usize_flag(&mut iter, &arg)?),
-            "--sort-by" => {
-                let raw = next_flag_val(&mut iter, "--sort-by")?;
-                for col in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    args.sort_by.push(col.to_string());
-                }
-            }
-            "--keep-snapshots" => args.keep_snapshots = Some(parse_usize_flag(&mut iter, &arg)?),
-            "--gc-orphans" => args.gc_orphans = true,
-            "--orphan-min-age-ms" => {
-                args.orphan_min_age_ms = Some(parse_u64_flag(&mut iter, &arg)?);
-            }
-            "--dry-run" => args.dry_run = true,
-            "--json" => args.json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && !got_job => {
-                args.job = PathBuf::from(other);
-                got_job = true;
-            }
-            other => return Err(format!("unexpected argument for `compact`: '{other}'")),
-        }
-    }
-    if !got_job {
-        return Err("`compact` requires `<JOB.yaml|JOB.pb>`".into());
-    }
-    Ok(Command::Compact(args))
 }
 
 fn discover_local_iceberg_roots(base: &Path, filter: Option<&str>) -> Vec<(String, PathBuf)> {
@@ -187,7 +146,14 @@ pub fn cmd_compact(args: &CompactArgs) -> ExitCode {
     let jc = bundle.spec.compact.clone().unwrap_or_default();
     let target_mb = args.target_file_mb.unwrap_or(jc.target_file_mb).max(1);
     let small_mb = args.small_file_mb.unwrap_or(jc.small_file_mb).max(1);
-    let sort_by = if args.sort_by.is_empty() { jc.sort_by } else { args.sort_by.clone() };
+    let sort_by: Vec<String> = args
+        .sort_by
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    let sort_by = if sort_by.is_empty() { jc.sort_by } else { sort_by };
     let cfg = IcebergCompactionConfig {
         target_file_size_bytes: target_mb.saturating_mul(1024 * 1024),
         small_file_threshold_bytes: small_mb.saturating_mul(1024 * 1024),

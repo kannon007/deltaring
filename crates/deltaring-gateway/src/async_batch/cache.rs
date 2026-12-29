@@ -5,6 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
+use bytes::Buf;
 use deltaring_core::{deterministic_hash64, CoreError};
 
 use crate::async_batch::budget::OutputColumnType;
@@ -28,13 +29,8 @@ impl InputHash128 {
 
     #[inline]
     pub fn from_le_bytes(bytes: [u8; 16]) -> Self {
-        let hi = u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]);
-        let lo = u64::from_le_bytes([
-            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-        ]);
-        Self { hi, lo }
+        let mut cur = bytes.as_slice();
+        Self { hi: cur.get_u64_le(), lo: cur.get_u64_le() }
     }
 
     /// Combines schema/type domain hashes with canonical `arrow-row` bytes into a 128-bit key.

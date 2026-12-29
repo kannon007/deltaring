@@ -1,5 +1,6 @@
 //! Deterministic, checksum-first, OOM-safe binary snapshot codec for [`L0DeterministicCache`].
 
+use bytes::Buf;
 use deltaring_core::{deterministic_hash64, CoreError};
 
 use crate::async_batch::cache::{CachedResponse, InputHash128};
@@ -83,7 +84,8 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<DecodedCacheSnapshot, Core
     if &bytes[..4] != CACHE_WIRE_MAGIC {
         return Err(corrupt("L0 cache snapshot has invalid magic header"));
     }
-    let version = read_u32_le(bytes, 4)?;
+    let mut ver_bytes = &bytes[4..8];
+    let version = ver_bytes.get_u32_le();
     if version != CACHE_WIRE_VERSION {
         return Err(corrupt(&format!(
             "L0 cache snapshot unsupported version {version}"
@@ -91,37 +93,39 @@ pub(crate) fn decode_snapshot(bytes: &[u8]) -> Result<DecodedCacheSnapshot, Core
     }
 
     let payload_end = bytes.len() - CACHE_TRAILER_BYTES;
-    let expected_checksum = read_u64_le(bytes, payload_end)?;
+    let mut trailer = &bytes[payload_end..];
+    let expected_checksum = trailer.get_u64_le();
     let actual_checksum = deterministic_hash64(&bytes[..payload_end]);
     if actual_checksum != expected_checksum {
         return Err(corrupt("L0 cache snapshot checksum mismatch"));
     }
 
-    let max_entries = usize::try_from(read_u64_le(bytes, 8)?)
+    let mut hdr = &bytes[8..CACHE_HEADER_BYTES];
+    let max_entries = usize::try_from(hdr.get_u64_le())
         .map_err(|_| corrupt("L0 cache max_entries overflows usize"))?;
-    let max_bytes = usize::try_from(read_u64_le(bytes, 16)?)
+    let max_bytes = usize::try_from(hdr.get_u64_le())
         .map_err(|_| corrupt("L0 cache max_bytes overflows usize"))?;
-    let live_count = usize::try_from(read_u64_le(bytes, 24)?)
+    let live_count = usize::try_from(hdr.get_u64_le())
         .map_err(|_| corrupt("L0 cache live_count overflows usize"))?;
 
-    let payload_len = payload_end - CACHE_HEADER_BYTES;
+    let mut cur = &bytes[CACHE_HEADER_BYTES..payload_end];
+    let payload_len = cur.remaining();
     if live_count > max_entries || live_count > payload_len / MIN_ENTRY_WIRE_BYTES {
         return Err(corrupt("L0 cache live_count exceeds bounds"));
     }
 
     let mut items = Vec::with_capacity(live_count);
-    let mut cursor = CACHE_HEADER_BYTES;
     for _ in 0..live_count {
-        let hdr = take_slice(bytes, &mut cursor, MIN_ENTRY_WIRE_BYTES, payload_end)?;
-        let mut key_bytes = [0u8; 16];
-        key_bytes.copy_from_slice(&hdr[..16]);
-        let key = InputHash128::from_le_bytes(key_bytes);
-        let tag = hdr[16];
-        let value = decode_response(tag, bytes, &mut cursor, payload_end)?;
+        let entry_hdr = take_bytes(&mut cur, MIN_ENTRY_WIRE_BYTES)?;
+        let key = InputHash128::from_le_bytes(
+            entry_hdr[..16].try_into().expect("16-byte key slice"),
+        );
+        let tag = entry_hdr[16];
+        let value = decode_response(tag, &mut cur)?;
         items.push((key, value));
     }
 
-    if cursor != payload_end {
+    if cur.has_remaining() {
         return Err(corrupt("L0 cache snapshot has trailing unconsumed bytes"));
     }
 
@@ -136,81 +140,39 @@ pub(crate) fn corrupt(msg: &str) -> CoreError {
     CoreError::StateStore(msg.to_string())
 }
 
-fn take_slice<'a>(
-    bytes: &'a [u8],
-    cursor: &mut usize,
-    len: usize,
-    payload_end: usize,
-) -> Result<&'a [u8], CoreError> {
-    let end = cursor
-        .checked_add(len)
-        .ok_or_else(|| corrupt("L0 cache snapshot cursor overflow"))?;
-    if end > payload_end {
+fn take_bytes<'a>(cur: &mut &'a [u8], len: usize) -> Result<&'a [u8], CoreError> {
+    if cur.remaining() < len {
         return Err(corrupt("L0 cache snapshot payload truncated"));
     }
-    let slice = &bytes[*cursor..end];
-    *cursor = end;
-    Ok(slice)
+    let (head, tail) = cur.split_at(len);
+    *cur = tail;
+    Ok(head)
 }
 
-fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, CoreError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or_else(|| corrupt("offset overflow reading u32"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| corrupt("unexpected EOF reading u32"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, CoreError> {
-    let end = offset
-        .checked_add(8)
-        .ok_or_else(|| corrupt("offset overflow reading u64"))?;
-    let slice = bytes
-        .get(offset..end)
-        .ok_or_else(|| corrupt("unexpected EOF reading u64"))?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
-}
-
-fn decode_response(
-    tag: u8,
-    bytes: &[u8],
-    cursor: &mut usize,
-    payload_end: usize,
-) -> Result<CachedResponse, CoreError> {
+fn decode_response(tag: u8, cur: &mut &[u8]) -> Result<CachedResponse, CoreError> {
     match tag {
         TAG_NULL => Ok(CachedResponse::Null),
         TAG_FLOAT64 => {
-            let raw = take_slice(bytes, cursor, 8, payload_end)?;
-            let bits = u64::from_le_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ]);
-            Ok(CachedResponse::Float64(f64::from_bits(bits)))
+            let mut raw = take_bytes(cur, 8)?;
+            Ok(CachedResponse::Float64(f64::from_bits(raw.get_u64_le())))
         }
         TAG_INT64 => {
-            let raw = take_slice(bytes, cursor, 8, payload_end)?;
-            Ok(CachedResponse::Int64(i64::from_le_bytes([
-                raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
-            ])))
+            let mut raw = take_bytes(cur, 8)?;
+            Ok(CachedResponse::Int64(raw.get_i64_le()))
         }
         TAG_UTF8 => {
-            let len_raw = take_slice(bytes, cursor, 4, payload_end)?;
-            let len =
-                u32::from_le_bytes([len_raw[0], len_raw[1], len_raw[2], len_raw[3]]) as usize;
-            let payload = take_slice(bytes, cursor, len, payload_end)?;
+            let mut len_raw = take_bytes(cur, 4)?;
+            let len = len_raw.get_u32_le() as usize;
+            let payload = take_bytes(cur, len)?;
             let s = std::str::from_utf8(payload)
                 .map_err(|_| corrupt("L0 cache Utf8 payload is invalid UTF-8"))?
                 .to_string();
             Ok(CachedResponse::Utf8(s))
         }
         TAG_BINARY => {
-            let len_raw = take_slice(bytes, cursor, 4, payload_end)?;
-            let len =
-                u32::from_le_bytes([len_raw[0], len_raw[1], len_raw[2], len_raw[3]]) as usize;
-            let payload = take_slice(bytes, cursor, len, payload_end)?;
+            let mut len_raw = take_bytes(cur, 4)?;
+            let len = len_raw.get_u32_le() as usize;
+            let payload = take_bytes(cur, len)?;
             Ok(CachedResponse::Binary(payload.to_vec()))
         }
         other => Err(corrupt(&format!(

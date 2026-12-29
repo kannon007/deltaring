@@ -12,7 +12,7 @@ use deltaring_core::DlqErrorCode;
 
 use super::columnar::{write_arrow_cell_json, ColumnBuilder, RowBatchBuilder};
 use super::json_scan::{scan_cdc_envelope, scan_flat_object, JsonToken};
-use super::scalar_parse::write_json_escaped_str;
+use crate::common_util::write_json_escaped_str;
 use super::{extract_pk_key_bytes, EncodedMessage, StreamFormatCodec};
 
 fn build_col_index(schema: &SchemaRef) -> HashMap<&str, usize> {
@@ -112,7 +112,7 @@ impl StreamFormatCodec for JsonlCodec {
                 continue;
             }
             if trimmed.contains('\n') {
-                if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+                if scan_flat_object(trimmed, &mut |_, _| {}).is_ok() {
                     decode_json_object_row(trimmed, &col_map, &mut builder);
                     row_kinds.push(RowKind::Insert as u8);
                 } else {

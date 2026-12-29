@@ -33,8 +33,8 @@ use deltaring_core::{DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
 use super::scalar_parse::{
     format_binary_hex, format_date32, format_decimal128, format_time64_us, format_timestamp,
     parse_binary_text, parse_date32, parse_decimal128, parse_time64_us, parse_timestamp,
-    write_json_escaped_str,
 };
+use crate::common_util::write_json_escaped_str;
 
 pub(crate) enum ColumnBuilder {
     Bool(BooleanBuilder),

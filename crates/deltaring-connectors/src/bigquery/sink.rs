@@ -17,8 +17,9 @@ use crate::auth_jwt::unix_epoch_secs;
 use crate::bigquery::client::BigQueryClient;
 use crate::bigquery::encode::{
     build_staging_schema, encode_batches_to_ndjson, encode_batches_to_parquet,
-    encode_streaming_chunks, extract_ordered_signs, validate_full_column_mask, BqStagedBatch,
+    encode_streaming_chunks, BqStagedBatch,
 };
+use crate::common_util::{extract_ordered_signs, validate_full_column_mask};
 use crate::bigquery::sql::{
     build_merge_sql, esc_ident, fq_table, merge_job_id_for_label, sanitize_bq_job_id,
     staging_table_for_label, truncate_job_id_for_label, unique_bq_job_id,

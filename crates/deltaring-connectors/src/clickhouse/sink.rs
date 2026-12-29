@@ -212,17 +212,11 @@ impl TransactionalTableSink for ClickHouseSink {
                         self.table_id
                     )));
                 }
-                if let Some(m) = cb.changed_cols_mask.as_deref() {
-                    if m.len() != cb.batch.payload.num_columns() {
-                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-                    }
-                    if m.iter().any(|&c| !c) {
-                        return Err(ConnectorError::InvalidInput(format!(
-                            "ClickHouseSink '{}' does not support partial-column masks (supports_partial_column_update = false)",
-                            self.table_id
-                        )));
-                    }
-                }
+                crate::common_util::validate_full_column_mask(
+                    cb.changed_cols_mask.as_deref(),
+                    cb.batch.payload.num_columns(),
+                    &format!("ClickHouseSink '{}'", self.table_id),
+                )?;
                 self.lower_ordered_changelog(cb, eid, att)?
             }
             SinkWriteOp::Append(b) => self.wrap_positive_or_delete_batch(b, eid, att, false)?,
@@ -233,17 +227,11 @@ impl TransactionalTableSink for ClickHouseSink {
                         self.table_id, self.engine
                     )));
                 }
-                if let Some(m) = changed_cols_mask {
-                    if m.len() != b.num_columns() {
-                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-                    }
-                    if m.iter().any(|&c| !c) {
-                        return Err(ConnectorError::InvalidInput(format!(
-                            "ClickHouseSink '{}' does not support partial-column Upsert masks (supports_partial_column_update = false)",
-                            self.table_id
-                        )));
-                    }
-                }
+                crate::common_util::validate_full_column_mask(
+                    changed_cols_mask,
+                    b.num_columns(),
+                    &format!("ClickHouseSink '{}'", self.table_id),
+                )?;
                 self.wrap_positive_or_delete_batch(b, eid, att, false)?
             }
             SinkWriteOp::DeleteByKey(k) => {

@@ -10,8 +10,8 @@ const MAX_EMPTY_FETCH_RETRIES: usize = 8;
 
 use arrow_schema::SchemaRef;
 use deltaring_connector::{
-    ConnectorError, NamespaceFilter, SourceCapabilities, SourceMetadata, SplitCursor, SplitDesc,
-    SplitEnumerator, SplitReader, TableId, TableSpec,
+    ChangelogBatch, ConnectorError, NamespaceFilter, SourceCapabilities, SourceMetadata,
+    SplitCursor, SplitDesc, SplitEnumerator, SplitReader, TableId, TableSpec,
 };
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,41 @@ impl KafkaBatchSource {
         let _ = cluster.refresh_metadata(Some(&cfg.topics))?;
         Ok(Self { cfg, cluster, codec, schema, epoch_counter: 1 })
     }
+}
+
+/// Splits `recs` into contiguous tombstone vs non-tombstone runs and decodes each batch.
+pub(super) fn decode_record_runs(
+    recs: &[&KafkaRecord],
+    codec: &dyn StreamFormatCodec,
+    schema: &SchemaRef,
+    pk_columns: &[String],
+    pipeline_id: u32,
+    next_epoch: &mut u64,
+) -> Result<Vec<(i64, i64, ChangelogBatch)>, ConnectorError> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < recs.len() {
+        let is_tombstone = recs[i].value.is_none();
+        let start = i;
+        while i < recs.len() && recs[i].value.is_none() == is_tombstone {
+            i += 1;
+        }
+        let run = &recs[start..i];
+        let max_offset = run.iter().map(|r| r.offset).max().unwrap_or(0);
+        let max_ts_ms = run.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
+        let cb = if is_tombstone {
+            decode_tombstone_run(run, schema, pk_columns, pipeline_id, 1, *next_epoch)?
+        } else {
+            let slices: Vec<(&[u8], i64)> = run
+                .iter()
+                .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
+                .collect();
+            codec.decode_batch(&slices, schema, pipeline_id, 1, *next_epoch)?
+        };
+        *next_epoch = next_epoch.saturating_add(1);
+        out.push((max_offset, max_ts_ms, cb));
+    }
+    Ok(out)
 }
 
 fn compute_chunk_end(start_off: i64, end_off: i64, target_rows: usize) -> i64 {
@@ -221,29 +256,17 @@ impl SplitReader for KafkaBatchSource {
         if records.is_empty() {
             return Ok(Box::new(std::iter::empty()));
         }
-        let mut batches: Vec<Result<DeltaBatch, ConnectorError>> = Vec::new();
-        let mut ep = self.epoch_counter;
-        let mut i = 0usize;
-        while i < records.len() {
-            let is_tombstone = records[i].value.is_none();
-            let start = i;
-            while i < records.len() && records[i].value.is_none() == is_tombstone {
-                i += 1;
-            }
-            let cb = if is_tombstone {
-                let run: Vec<&KafkaRecord> = records[start..i].iter().collect();
-                decode_tombstone_run(&run, &table.schema, &self.cfg.pk_columns, self.cfg.pipeline_id, 1, ep)?
-            } else {
-                let slices: Vec<(&[u8], i64)> = records[start..i]
-                    .iter()
-                    .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
-                    .collect();
-                self.codec.decode_batch(&slices, &table.schema, self.cfg.pipeline_id, 1, ep)?
-            };
-            batches.push(Ok(cb.batch));
-            ep = ep.saturating_add(1);
-        }
-        self.epoch_counter = ep;
+        let refs: Vec<&KafkaRecord> = records.iter().collect();
+        let runs = decode_record_runs(
+            &refs,
+            self.codec.as_ref(),
+            &table.schema,
+            &self.cfg.pk_columns,
+            self.cfg.pipeline_id,
+            &mut self.epoch_counter,
+        )?;
+        let batches: Vec<Result<DeltaBatch, ConnectorError>> =
+            runs.into_iter().map(|(_, _, cb)| Ok(cb.batch)).collect();
         Ok(Box::new(batches.into_iter()))
     }
 }

@@ -18,6 +18,7 @@ use deltaring_connector::{
 };
 
 use crate::auth_crypto::{hex_lower, hmac_sha256};
+use crate::common_util::write_json_escaped_str;
 use crate::formats::columnar::write_arrow_cell_json;
 
 const MAX_Z_WEIGHT_EXPANSION: usize = 1_048_576;
@@ -345,27 +346,4 @@ fn write_hms_frac(out: &mut Vec<u8>, secs: i64, frac: u32, width: usize) {
     if width == 0 || frac == 0 { let _ = write!(&mut tmp, "\"{hh:02}:{mm:02}:{ss:02}\""); }
     else { let _ = write!(&mut tmp, "\"{hh:02}:{mm:02}:{ss:02}.{frac:0width$}\""); }
     out.extend_from_slice(tmp.as_bytes());
-}
-
-/// Fast RFC 8259 JSON string escaper writing unescaped UTF-8 slices directly into `out`.
-pub(crate) fn write_json_escaped_str(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    let (bytes, mut start) = (s.as_bytes(), 0usize);
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""), b'\\' => Some(b"\\\\"), 0x08 => Some(b"\\b"),
-            0x0c => Some(b"\\f"), b'\n' => Some(b"\\n"), b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"), 0x00..=0x1f => None, _ => continue,
-        };
-        if start < i { out.extend_from_slice(&bytes[start..i]); }
-        if let Some(lit) = esc {
-            out.extend_from_slice(lit);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]);
-        }
-        start = i + 1;
-    }
-    if start < bytes.len() { out.extend_from_slice(&bytes[start..]); }
-    out.push(b'"');
 }

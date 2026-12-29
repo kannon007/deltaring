@@ -23,11 +23,11 @@ use deltaring_connector::{
 use deltaring_core::DeltaBatch;
 use serde::{Deserialize, Serialize};
 
-use crate::bigquery::inc_cursor::{
-    build_sf_incremental_select, build_sf_tie_sql, current_unix_ms, is_time_travel_unsupported_err,
-    parse_sf_tie_row, sf_snapshot_table_expr,
-};
+use crate::bigquery::inc_cursor::{current_unix_ms, is_time_travel_unsupported_err};
 use crate::snowflake::client::{SnowflakeClient, StatementResult};
+use crate::snowflake::decode::{
+    build_sf_incremental_select, build_sf_tie_sql, parse_sf_tie_row, sf_snapshot_table_expr,
+};
 use crate::snowflake::sql::{
     build_inspect_columns_sql, decode_sf_rows_to_delta_batch, escape_sql_string,
     format_arrow_sql_literal, parse_info_schema_columns, parse_info_schema_table_names,

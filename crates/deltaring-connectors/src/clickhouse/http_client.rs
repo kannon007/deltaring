@@ -15,13 +15,10 @@ use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
 use ureq::Agent;
 
 use crate::clickhouse::ddl::quote_ch_ident;
-use crate::clickhouse::{
-    cast_batch_for_clickhouse_arrow, ClickHouseArrowStreamIter, ClickHouseCapabilities,
-};
+use crate::clickhouse::source_sql::unescape_tsv_bytes;
+use crate::clickhouse::{cast_batch_for_clickhouse_arrow, ClickHouseCapabilities};
 use crate::error::LakehouseError;
-use crate::http_sync::{
-    uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient,
-};
+use crate::http_sync::{HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
 
 #[derive(Clone)]
 pub struct ClickHouseClientConfig {
@@ -140,16 +137,13 @@ impl ClickHouseHttpClient {
     }
 
     fn build_query_suffix(query_params: &[(&str, &str)]) -> String {
-        let qs = query_params
-            .iter()
-            .map(|(k, v)| format!("{}={}", uri_encode_component(k), uri_encode_component(v)))
-            .collect::<Vec<_>>()
-            .join("&");
-        if qs.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/?{qs}")
+        if query_params.is_empty() {
+            return "/".to_string();
         }
+        let qs = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(query_params.iter().copied())
+            .finish();
+        format!("/?{qs}")
     }
 
     fn auth_headers<'a>(&'a self, content_type: &'a str) -> Vec<(&'a str, &'a str)> {
@@ -235,21 +229,9 @@ impl ClickHouseHttpClient {
         let text = self.execute(&full)?;
         let mut rows = Vec::new();
         for line in text.lines() {
-            rows.push(line.split('\t').map(unescape_tsv).collect());
-        }
-        Ok(rows)
-    }
-
-    /// Queries ClickHouse in `TabSeparated` format preserving SQL `NULL` (`\N`) as `None`
-    /// while distinguishing an escaped literal `\\N` string as `Some("\\N")`.
-    pub fn query_tsv_nullable(&mut self, sql: &str) -> Result<Vec<Vec<Option<String>>>, LakehouseError> {
-        let full = format!("{sql} FORMAT TabSeparated");
-        let text = self.execute(&full)?;
-        let mut rows = Vec::new();
-        for line in text.lines() {
             rows.push(
                 line.split('\t')
-                    .map(|cell| if cell == r"\N" { None } else { Some(unescape_tsv(cell)) })
+                    .map(|c| String::from_utf8_lossy(&unescape_tsv_bytes(c.as_bytes())).into_owned())
                     .collect(),
             );
         }
@@ -343,44 +325,4 @@ impl ClickHouseHttpClient {
     pub fn query_arrow_stream(&mut self, sql: &str) -> Result<Vec<RecordBatch>, LakehouseError> {
         self.query_arrow_stream_iter(sql)?.collect()
     }
-
-    /// Executes `sql` with `SETTINGS max_block_size = <max_block_size>` and `FORMAT ArrowStream`,
-    /// returning a true streaming iterator over normalized Arrow [`RecordBatch`]es.
-    pub fn query_arrow_stream_iter_with_block_size(
-        &mut self,
-        sql: &str,
-        max_block_size: usize,
-    ) -> Result<ClickHouseArrowStreamIter, LakehouseError> {
-        let bs = max_block_size.max(1);
-        let trimmed = sql.trim().trim_end_matches(';').trim_end();
-        let sql_with_settings = format!("{trimmed} SETTINGS max_block_size = {bs}");
-        self.query_arrow_stream_iter(&sql_with_settings)
-    }
-}
-
-fn unescape_tsv(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('0') => out.push('\0'),
-                Some('b') => out.push('\x08'),
-                Some('f') => out.push('\x0c'),
-                Some('t') => out.push('\t'),
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some('\'') => out.push('\''),
-                Some(o) => {
-                    out.push('\\');
-                    out.push(o);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }

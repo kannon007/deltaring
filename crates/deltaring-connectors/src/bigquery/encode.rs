@@ -9,11 +9,11 @@ use arrow_array::{
     new_null_array, Array, ArrayRef, BinaryArray, BinaryViewArray, Decimal128Array, Int64Array,
     Int8Array, LargeBinaryArray, RecordBatch, Time32MillisecondArray, Time32SecondArray,
     Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt32Array, UInt64Array, UInt8Array,
+    TimestampNanosecondArray, UInt32Array, UInt64Array,
 };
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
-use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
+use deltaring_connector::ConnectorError;
 use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
@@ -235,51 +235,6 @@ pub(crate) fn encode_streaming_chunks(
     }
     if cur_rows > 0 { cur.extend_from_slice(b"]}"); chunks.push(cur); }
     Ok((chunks, total_rows))
-}
-
-pub(crate) fn validate_full_column_mask(
-    mask: Option<&[bool]>,
-    expected_cols: usize,
-    sink_name: &str,
-) -> Result<(), ConnectorError> {
-    if let Some(m) = mask {
-        if m.len() != expected_cols {
-            return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-        }
-        if m.iter().any(|&c| !c) {
-            return Err(ConnectorError::InvalidInput(format!(
-                "{sink_name} does not support partial-column masks (supports_partial_column_update = false)"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn extract_ordered_signs(cb: &ChangelogBatch) -> Result<Option<(RecordBatch, Vec<i8>, u64)>, ConnectorError> {
-    let (src, nrows) = (&cb.batch.payload, cb.batch.payload.num_rows());
-    if nrows == 0 { return Ok(None); }
-    let op_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
-    let op_arr = op_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-    let (mut signs, mut count) = (Vec::with_capacity(nrows), 0u64);
-    for r in 0..nrows {
-        let s = if !cb.batch.is_row_valid(r) { 0 } else if let Some(ref zw) = cb.batch.z_weights {
-            if zw[r] > 0 { 1 } else if zw[r] < 0 { -1 } else { 0 }
-        } else if let Some(ref rk) = cb.row_kinds {
-            match rk[r] {
-                k if k == RowKind::Insert as u8 || k == RowKind::UpdateAfter as u8 => 1,
-                k if k == RowKind::UpdateBefore as u8 || k == RowKind::Delete as u8 => -1,
-                _ => 0,
-            }
-        } else if let Some(arr) = op_arr { if arr.value(r) == 1 { -1 } else { 1 } } else { 1 };
-        signs.push(s);
-        if s != 0 { count += 1; }
-    }
-    if count == 0 { return Ok(None); }
-    let base = match op_idx {
-        Some(di) => src.project(&(0..src.num_columns()).filter(|&i| i != di).collect::<Vec<_>>())?,
-        None => src.clone(),
-    };
-    Ok(Some((base, signs, count)))
 }
 
 pub(crate) fn write_bq_row_json_fields(

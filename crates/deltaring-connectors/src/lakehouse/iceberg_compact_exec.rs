@@ -19,9 +19,10 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::error::LakehouseError;
 use crate::lakehouse::avro_ocf::ManifestEntryRecord;
+use crate::lakehouse::iceberg_backend_source::resolve_eq_delete_columns;
 use crate::lakehouse::iceberg_compact::{LiveDataFile, LiveDeleteFile};
 use crate::lakehouse::iceberg_compact_gc::flush_compacted_chunk;
-use crate::lakehouse::iceberg_model::{IcebergTableState, PARQUET_FIELD_ID_KEY};
+use crate::lakehouse::iceberg_model::IcebergTableState;
 use crate::lakehouse::iceberg_parquet_scan::project_parquet_batch_by_field_id;
 use crate::lakehouse::iceberg_partition::PartitionValue;
 use crate::lakehouse::iceberg_stats_fast::fast_content_hash64;
@@ -49,19 +50,7 @@ pub(crate) struct EqDeleteFilter {
 
 impl EqDeleteFilter {
     fn new_for_eq_ids(eq_ids: &[i32], target_schema: &SchemaRef) -> Result<Self, LakehouseError> {
-        let (mut idxes, mut dfields) = (Vec::with_capacity(eq_ids.len()), Vec::with_capacity(eq_ids.len()));
-        for &fid in eq_ids {
-            let (idx, f) = target_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .find(|(_, f)| {
-                    f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()) == Some(fid)
-                })
-                .ok_or_else(|| LakehouseError::InvalidInput(format!("eq field_id {fid} missing")))?;
-            idxes.push(idx);
-            dfields.push((**f).clone());
-        }
+        let (idxes, dfields) = resolve_eq_delete_columns(eq_ids, target_schema)?;
         let kind = if idxes.len() == 1 {
             match dfields[0].data_type() {
                 DataType::Int64 => EqDeleteKind::Int64 { col_idx: idxes[0], map: HashMap::new(), null_seq: None },

@@ -22,8 +22,8 @@ use super::cluster::KafkaClusterClient;
 use super::ingestor::KafkaRecord;
 use super::record_batch::{decode_record_batches_v2, AbortedTxnRange, DecodedFetchPayload};
 use super::wire_proto::{
-    bounded_wire_count, read_i16, read_i32, read_i64, read_kstr, read_nullable_kbytes,
-    try_push_kstr, KafkaBrokerConn, PartitionFetchResponse,
+    bounded_wire_count, read_i16, read_i32, read_i64, read_kbytes, read_kstr, try_push_kstr,
+    KafkaBrokerConn, PartitionFetchResponse,
 };
 use super::wire_txn::is_retriable_kafka_error;
 
@@ -108,7 +108,7 @@ pub(crate) fn fetch_v10_multi(
                 let first_offset = read_i64(&resp, &mut off)?;
                 aborted_txns.push(AbortedTxnRange { producer_id, first_offset });
             }
-            let record_bytes = read_nullable_kbytes(&resp, &mut off)?;
+            let record_bytes = read_kbytes(&resp, &mut off)?;
             out.push((
                 tname.clone(),
                 pid,
@@ -140,24 +140,28 @@ pub(crate) fn fetch_partitions_multi_decoded(
     }
     let part_cap = per_part_max_bytes.max(1024);
     let mut results = Vec::with_capacity(targets.len());
-    let mut pending: Vec<(String, i32, i64)> = targets.to_vec();
+    let mut pending: Vec<(String, i32, i64, i32)> = targets
+        .iter()
+        .map(|(t, p, o)| (t.clone(), *p, *o, part_cap))
+        .collect();
 
     for attempt in 0..4 {
         let mut by_leader: BTreeMap<i32, Vec<(String, i32, i64, i32)>> = BTreeMap::new();
-        for (topic, part, fetch_off) in &pending {
+        for (topic, part, fetch_off, max_b) in &pending {
             let lid = cluster.leader_id_for(topic, *part)?;
             by_leader
                 .entry(lid)
                 .or_default()
-                .push((topic.clone(), *part, *fetch_off, part_cap));
+                .push((topic.clone(), *part, *fetch_off, *max_b));
         }
 
-        let mut retry_targets: Vec<(String, i32, i64)> = Vec::new();
-        let mut oversized: Vec<(String, i32, i64, i32)> = Vec::new();
+        let mut retry_targets: Vec<(String, i32, i64, i32)> = Vec::new();
         let mut refresh_topics: Vec<String> = Vec::new();
 
         for (lid, items) in by_leader {
-            let total_bytes = (i64::from(part_cap).saturating_mul(items.len() as i64))
+            let total_bytes = items
+                .iter()
+                .fold(0i64, |acc, &(_, _, _, b)| acc.saturating_add(i64::from(b)))
                 .min(i64::from(MAX_MULTI_FETCH_BYTES)) as i32;
             let res = match cluster.ensure_broker_conn(lid) {
                 Ok(conn) => fetch_v10_multi(conn, &items, max_wait_ms, total_bytes, read_committed),
@@ -165,12 +169,13 @@ pub(crate) fn fetch_partitions_multi_decoded(
             };
             match res {
                 Ok(resps) => {
-                    let req_offsets: HashMap<(&str, i32), i64> = items
+                    let req_meta: HashMap<(&str, i32), (i64, i32)> = items
                         .iter()
-                        .map(|(t, p, o, _)| ((t.as_str(), *p), *o))
+                        .map(|(t, p, o, b)| ((t.as_str(), *p), (*o, *b)))
                         .collect();
                     for (tname, pid, resp) in resps {
-                        let req_off = req_offsets.get(&(tname.as_str(), pid)).copied().unwrap_or(0);
+                        let (req_off, cur_cap) =
+                            req_meta.get(&(tname.as_str(), pid)).copied().unwrap_or((0, part_cap));
                         if resp.error_code == 0 {
                             let dec = decode_record_batches_v2(
                                 &tname,
@@ -181,18 +186,23 @@ pub(crate) fn fetch_partitions_multi_decoded(
                             )?;
                             if let Some(needed) = dec.batch_too_large_bytes {
                                 let bumped = (needed.saturating_add(64 * 1024) as i32)
-                                    .max(part_cap.saturating_mul(2))
+                                    .max(cur_cap.saturating_mul(2))
                                     .min(MAX_MULTI_FETCH_BYTES);
-                                oversized.push((tname, pid, req_off, bumped));
-                            } else {
-                                results.push((tname, pid, resp, dec));
+                                if bumped > cur_cap && attempt < 3 {
+                                    retry_targets.push((tname, pid, req_off, bumped));
+                                    continue;
+                                }
+                                return Err(ConnectorError::Protocol(format!(
+                                    "Kafka batch at {tname}[{pid}]@{req_off} ({needed} B) exceeds max fetch cap"
+                                )));
                             }
+                            results.push((tname, pid, resp, dec));
                         } else if is_retriable_kafka_error(resp.error_code) && attempt < 3 {
                             cluster.conns.remove(&lid);
                             if !refresh_topics.contains(&tname) {
                                 refresh_topics.push(tname.clone());
                             }
-                            retry_targets.push((tname, pid, req_off));
+                            retry_targets.push((tname, pid, req_off, cur_cap));
                         } else {
                             if is_retriable_kafka_error(resp.error_code) {
                                 cluster.conns.remove(&lid);
@@ -206,11 +216,11 @@ pub(crate) fn fetch_partitions_multi_decoded(
                 }
                 Err(_) if attempt < 3 => {
                     cluster.conns.remove(&lid);
-                    for (t, p, o, _) in items {
+                    for (t, p, o, b) in items {
                         if !refresh_topics.contains(&t) {
                             refresh_topics.push(t.clone());
                         }
-                        retry_targets.push((t, p, o));
+                        retry_targets.push((t, p, o, b));
                     }
                 }
                 Err(e) => {
@@ -220,23 +230,13 @@ pub(crate) fn fetch_partitions_multi_decoded(
             }
         }
 
-        for (tname, pid, req_off, bumped) in oversized {
-            let (resp, dec) = cluster.fetch_partition_decoded(
-                &tname,
-                pid,
-                req_off,
-                bumped,
-                max_wait_ms,
-                read_committed,
-            )?;
-            results.push((tname, pid, resp, dec));
-        }
-
         if retry_targets.is_empty() {
             return Ok(results);
         }
-        let _ = cluster.refresh_metadata(Some(&refresh_topics));
-        thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+        if !refresh_topics.is_empty() {
+            let _ = cluster.refresh_metadata(Some(&refresh_topics));
+            thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
+        }
         pending = retry_targets;
     }
 

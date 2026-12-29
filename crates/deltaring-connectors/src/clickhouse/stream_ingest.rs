@@ -5,7 +5,6 @@
 //! and coalesces schema-compatible batches with deterministic `insert_deduplication_token` replay.
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::builder::StringBuilder;
@@ -18,6 +17,7 @@ use arrow_schema::{DataType, Schema, TimeUnit};
 use arrow_select::concat::concat_batches;
 
 use crate::clickhouse::ddl::quote_ch_ident;
+use crate::clickhouse::source_sql::format_hms_units;
 use crate::clickhouse::{cast_batch_for_clickhouse_arrow, ClickHouseHttpClient};
 use crate::error::LakehouseError;
 
@@ -63,37 +63,19 @@ pub fn batch_needs_clickhouse_view_cast(batch: &RecordBatch) -> bool {
 pub(crate) fn format_time_col_to_utf8(col: &ArrayRef) -> Result<ArrayRef, LakehouseError> {
     let n = col.len();
     let mut b = StringBuilder::with_capacity(n, n * 16);
-    let mut scratch = String::with_capacity(24);
-    let mut push_hms = |b: &mut StringBuilder, total_units: i64, div: u64, width: usize| {
-        scratch.clear();
-        let sign = if total_units < 0 { "-" } else { "" };
-        let abs = total_units.unsigned_abs();
-        let (secs, frac) = (abs / div, abs % div);
-        let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-        if width == 0 {
-            let _ = write!(&mut scratch, "{sign}{h:02}:{m:02}:{s:02}");
-        } else {
-            let _ = write!(&mut scratch, "{sign}{h:02}:{m:02}:{s:02}.{frac:0width$}");
-        }
-        b.append_value(&scratch);
-    };
+    macro_rules! push_col {
+        ($arr_ty:ty, $div:expr, $width:expr) => {{
+            let a = col.as_any().downcast_ref::<$arr_ty>().unwrap();
+            for i in 0..n {
+                if a.is_null(i) { b.append_null(); } else { b.append_value(format_hms_units(i64::from(a.value(i)), $div, $width)); }
+            }
+        }};
+    }
     match col.data_type() {
-        DataType::Time32(TimeUnit::Second) => {
-            let a = col.as_any().downcast_ref::<Time32SecondArray>().unwrap();
-            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, i64::from(a.value(i)), 1, 0); } }
-        }
-        DataType::Time32(TimeUnit::Millisecond) => {
-            let a = col.as_any().downcast_ref::<Time32MillisecondArray>().unwrap();
-            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, i64::from(a.value(i)), 1_000, 3); } }
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            let a = col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
-            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, a.value(i), 1_000_000, 6); } }
-        }
-        DataType::Time64(TimeUnit::Nanosecond) => {
-            let a = col.as_any().downcast_ref::<Time64NanosecondArray>().unwrap();
-            for i in 0..n { if a.is_null(i) { b.append_null(); } else { push_hms(&mut b, a.value(i), 1_000_000_000, 9); } }
-        }
+        DataType::Time32(TimeUnit::Second) => push_col!(Time32SecondArray, 1, 0),
+        DataType::Time32(TimeUnit::Millisecond) => push_col!(Time32MillisecondArray, 1_000, 3),
+        DataType::Time64(TimeUnit::Microsecond) => push_col!(Time64MicrosecondArray, 1_000_000, 6),
+        DataType::Time64(TimeUnit::Nanosecond) => push_col!(Time64NanosecondArray, 1_000_000_000, 9),
         other => return Err(LakehouseError::InvalidInput(format!("unexpected Time type for ClickHouse cast: {other:?}"))),
     }
     Ok(Arc::new(b.finish()))
@@ -136,12 +118,6 @@ impl ClickHouseStreamIngester {
         if self.ipc_buf.capacity() > max_cap {
             self.ipc_buf.shrink_to(max_cap);
         }
-    }
-
-    /// Convenience alias for [`format_range_dedup_token`].
-    #[inline]
-    pub fn format_range_dedup_token(gen_id: u64, table_ord: u32, range_id: u64, chunk_idx: u64) -> String {
-        format_range_dedup_token(gen_id, table_ord, range_id, chunk_idx)
     }
 
     /// Encodes schema-compatible [`RecordBatch`]es into `self.ipc_buf`, skipping `arrow_cast`
@@ -564,7 +540,7 @@ mod tests {
             "snap_7_t3_r42_c9"
         );
         assert_eq!(
-            ClickHouseStreamIngester::format_range_dedup_token(0, 0, 0, 0),
+            format_range_dedup_token(0, 0, 0, 0),
             "snap_0_t0_r0_c0"
         );
     }

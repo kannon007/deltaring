@@ -50,15 +50,18 @@ pub(crate) fn resolve_wire_to_arrow_indices(
 ) -> Vec<Option<usize>> {
     let mut out = vec![None; wire_names.len()];
     let mut claimed = vec![false; arrow_schema.fields().len()];
-    if wire_names.iter().all(|w| arrow_schema.index_of(w).is_ok()) {
+    let mut claim_pass = |resolve: &dyn Fn(&str) -> Option<usize>| {
         for (wi, w) in wire_names.iter().enumerate() {
-            if let Ok(ci) = arrow_schema.index_of(w) {
-                if !claimed[ci] {
+            if out[wi].is_none() {
+                if let Some(ci) = resolve(w).filter(|&ci| !claimed[ci]) {
                     out[wi] = Some(ci);
                     claimed[ci] = true;
                 }
             }
         }
+    };
+    if wire_names.iter().all(|w| arrow_schema.index_of(w).is_ok()) {
+        claim_pass(&|w| arrow_schema.index_of(w).ok());
         return out;
     }
     let mut used = HashSet::with_capacity(arrow_schema.fields().len());
@@ -70,33 +73,10 @@ pub(crate) fn resolve_wire_to_arrow_indices(
         .iter()
         .any(|w| arrow_schema.index_of(w).is_err() && sanitized_map.contains_key(*w));
     if prefer_sanitized {
-        for (wi, w) in wire_names.iter().enumerate() {
-            if let Some(&ci) = sanitized_map.get(*w) {
-                if !claimed[ci] {
-                    out[wi] = Some(ci);
-                    claimed[ci] = true;
-                }
-            }
-        }
-        for (wi, w) in wire_names.iter().enumerate() {
-            if out[wi].is_none() && !sanitized_map.contains_key(*w) {
-                if let Ok(ci) = arrow_schema.index_of(w) {
-                    if !claimed[ci] {
-                        out[wi] = Some(ci);
-                        claimed[ci] = true;
-                    }
-                }
-            }
-        }
+        claim_pass(&|w| sanitized_map.get(w).copied());
+        claim_pass(&|w| (!sanitized_map.contains_key(w)).then(|| arrow_schema.index_of(w).ok()).flatten());
     } else {
-        for (wi, w) in wire_names.iter().enumerate() {
-            if let Ok(ci) = arrow_schema.index_of(w) {
-                if !claimed[ci] {
-                    out[wi] = Some(ci);
-                    claimed[ci] = true;
-                }
-            }
-        }
+        claim_pass(&|w| arrow_schema.index_of(w).ok());
     }
     out
 }

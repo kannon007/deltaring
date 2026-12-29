@@ -1,13 +1,18 @@
 //! MongoDB Collection & Change Stream Backend Trait + Deterministic B-Tree Store (`mongodb::backend`).
 
+#[cfg(any(test, feature = "test-utils"))]
 use std::collections::{BTreeMap, HashSet};
 
 use deltaring_connector::{ConnectorError, OpaqueCursor, TableId};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+#[cfg(any(test, feature = "test-utils"))]
+use serde_json::Map;
+use serde_json::Value;
 
 use super::bulk_write::MongoBulkOp;
-use super::doc_normalizer::{canonical_id_to_json_value, extract_canonical_id, MongoSchemaMode};
+#[cfg(any(test, feature = "test-utils"))]
+use super::doc_normalizer::{canonical_id_to_json_value, extract_canonical_id};
+use super::doc_normalizer::MongoSchemaMode;
 
 fn estimate_json_value_bytes(val: &Value) -> usize {
     match val {
@@ -127,6 +132,7 @@ pub trait MongoCollectionBackend: Send {
 
 /// Deterministic B-Tree-backed MongoDB collection + Change Stream store for sidecar subprocess
 /// verification and embedded testing (`_id` range splits, `updateLookup` vs partial `$set`/`$unset`, `bulkWrite`).
+#[cfg(any(test, feature = "test-utils"))]
 pub struct InMemoryMongoBackend {
     mode: MongoSchemaMode,
     update_lookup: bool,
@@ -138,6 +144,7 @@ pub struct InMemoryMongoBackend {
     committed_labels: HashSet<(String, String)>,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl InMemoryMongoBackend {
     pub fn new(mode: MongoSchemaMode, update_lookup: bool) -> Self {
         Self {
@@ -251,6 +258,7 @@ impl InMemoryMongoBackend {
     }
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl MongoCollectionBackend for InMemoryMongoBackend {
     fn schema_mode(&self) -> MongoSchemaMode { self.mode }
     fn full_document_update_lookup(&self) -> bool { self.update_lookup }

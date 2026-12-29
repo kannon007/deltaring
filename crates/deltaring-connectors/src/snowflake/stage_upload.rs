@@ -7,10 +7,10 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use arrow_array::{new_null_array, ArrayRef, Int64Array, Int8Array, RecordBatch, UInt32Array, UInt8Array};
+use arrow_array::{new_null_array, ArrayRef, Int64Array, Int8Array, RecordBatch, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::take::take_record_batch;
-use deltaring_connector::{ChangelogBatch, ColumnEvolution, ConnectorError, RowKind, WriteMode, ORDERED_OP_COLUMN};
+use deltaring_connector::{ColumnEvolution, ConnectorError, WriteMode};
 use parquet::arrow::{arrow_writer::ArrowWriterOptions, ArrowWriter};
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{WriterProperties, WriterVersion};
@@ -87,46 +87,6 @@ pub(crate) fn resolve_canonical_evolutions(target_schema: Option<&SchemaRef>, ac
         ColumnEvolution::WidenLength { name, from, to } => ColumnEvolution::WidenLength { name: cname(name), from: *from, to: *to },
         other => other.clone(),
     }).collect()
-}
-
-pub(crate) fn validate_full_column_mask(
-    mask: Option<&[bool]>,
-    expected_cols: usize,
-    sink_name: &str,
-) -> Result<(), ConnectorError> {
-    if let Some(m) = mask {
-        if m.len() != expected_cols {
-            return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-        }
-        if m.iter().any(|&c| !c) {
-            return Err(ConnectorError::InvalidInput(format!(
-                "{sink_name} does not support partial-column masks (supports_partial_column_update = false)"
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn extract_ordered_signs(cb: &ChangelogBatch) -> Result<Option<(RecordBatch, Vec<i8>, u64)>, ConnectorError> {
-    let (src, nrows) = (&cb.batch.payload, cb.batch.payload.num_rows());
-    if nrows == 0 { return Ok(None); }
-    let op_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
-    let op_arr = op_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-    let signs: Vec<i8> = (0..nrows).map(|r| {
-        if !cb.batch.is_row_valid(r) { 0 }
-        else if let Some(ref zw) = cb.batch.z_weights { zw[r].signum() as i8 }
-        else if let Some(ref rk) = cb.row_kinds {
-            if rk[r] == RowKind::Insert as u8 || rk[r] == RowKind::UpdateAfter as u8 { 1 }
-            else if rk[r] == RowKind::UpdateBefore as u8 || rk[r] == RowKind::Delete as u8 { -1 } else { 0 }
-        } else if let Some(arr) = op_arr { if arr.value(r) == 1 { -1 } else { 1 } } else { 1 }
-    }).collect();
-    let cnt = signs.iter().filter(|&&s| s != 0).count() as u64;
-    if cnt == 0 { return Ok(None); }
-    let base = match op_idx {
-        Some(di) => src.project(&(0..src.num_columns()).filter(|&i| i != di).collect::<Vec<_>>())?,
-        None => src.clone(),
-    };
-    Ok(Some((base, signs, cnt)))
 }
 
 pub(crate) fn attach_dr_op_seq_column(

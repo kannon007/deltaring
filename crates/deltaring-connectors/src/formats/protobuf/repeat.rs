@@ -9,7 +9,8 @@ use crate::formats::protobuf_wire::{
     mismatch, packable_scalar_wire_type, read_bytes_cell, read_str_cell, read_varint,
     write_varint, DecodedVal, ProtoFieldDef,
 };
-use crate::formats::scalar_parse::{format_binary_hex, parse_binary_text, write_json_escaped_str};
+use crate::common_util::write_json_escaped_str;
+use crate::formats::scalar_parse::{format_binary_hex, parse_binary_text};
 
 pub(super) const MAX_PROTO_ITEMS: usize = 1_000_000;
 pub(super) const MAX_PROTO_JSON_BYTES: usize = 1_048_576;

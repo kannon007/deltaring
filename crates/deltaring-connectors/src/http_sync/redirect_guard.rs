@@ -46,54 +46,12 @@ fn normalize_host_str(host: &str) -> String {
     s.trim_end_matches('.').to_ascii_lowercase()
 }
 
-fn parse_inet_aton_part(part: &str) -> Option<u32> {
-    if part.is_empty() {
-        return None;
+/// Parses POSIX `inet_aton` non-canonical IPv4 literals via WHATWG `url::Host::parse`.
+fn parse_non_canonical_ipv4(host: &str) -> Option<Ipv4Addr> {
+    match url::Host::parse(host) {
+        Ok(url::Host::Ipv4(v4)) => Some(v4),
+        _ => None,
     }
-    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        return u32::from_str_radix(hex, 16).ok();
-    }
-    if part.starts_with('0') && part.len() > 1 {
-        if !part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
-            return None;
-        }
-        return u32::from_str_radix(part, 8).ok();
-    }
-    if !part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    part.parse::<u32>().ok()
-}
-
-/// Parses POSIX `inet_aton` non-canonical IPv4 literals (1..=4 dot-separated parts in decimal,
-/// `0x` hex, or leading-`0` octal).
-pub(crate) fn parse_non_canonical_ipv4(host: &str) -> Option<Ipv4Addr> {
-    if host.is_empty() {
-        return None;
-    }
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.is_empty() || parts.len() > 4 {
-        return None;
-    }
-    let mut vals = [0u32; 4];
-    for (i, p) in parts.iter().enumerate() {
-        vals[i] = parse_inet_aton_part(p)?;
-    }
-    let ip = match parts.len() {
-        1 => vals[0],
-        2 if vals[0] <= 0xff && vals[1] <= 0x00ff_ffff => (vals[0] << 24) | vals[1],
-        3 if vals[0] <= 0xff && vals[1] <= 0xff && vals[2] <= 0xffff => {
-            (vals[0] << 24) | (vals[1] << 16) | vals[2]
-        }
-        4 if vals[0] <= 0xff && vals[1] <= 0xff && vals[2] <= 0xff && vals[3] <= 0xff => {
-            (vals[0] << 24) | (vals[1] << 16) | (vals[2] << 8) | vals[3]
-        }
-        _ => return None,
-    };
-    Some(Ipv4Addr::from(ip))
 }
 
 #[inline]

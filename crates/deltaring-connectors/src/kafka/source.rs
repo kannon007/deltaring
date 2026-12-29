@@ -19,8 +19,8 @@ use deltaring_connector::{
 use crate::formats::StreamFormatCodec;
 
 pub use super::batch_source::KafkaBatchSource;
+use super::batch_source::decode_record_runs;
 use super::cluster::{KafkaClusterClient, KafkaClusterConfig};
-use super::fetch_multi::decode_tombstone_run;
 use super::ingestor::{KafkaPartitionCursor, KafkaRecord};
 
 #[derive(Clone, Debug)]
@@ -209,38 +209,24 @@ impl KafkaMultiplexedCdcStream {
                 .get(&table)
                 .cloned()
                 .unwrap_or_else(|| Arc::clone(&self.schema));
-            let mut part_batches = Vec::new();
-            let mut ep = self.next_epoch;
-            let mut i = 0usize;
-            while i < fresh.len() {
-                let is_tombstone = fresh[i].value.is_none();
-                let start = i;
-                while i < fresh.len() && fresh[i].value.is_none() == is_tombstone {
-                    i += 1;
-                }
-                let run = &fresh[start..i];
-                let max_offset = run.iter().map(|r| r.offset).max().unwrap_or(fetch_off);
-                let max_ts_ms = run.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
-                let batch = if is_tombstone {
-                    decode_tombstone_run(run, &target_schema, &self.cfg.pk_columns, self.cfg.pipeline_id, 1, ep)?
-                } else {
-                    let slices: Vec<(&[u8], i64)> = run
-                        .iter()
-                        .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
-                        .collect();
-                    self.codec.decode_batch(&slices, &target_schema, self.cfg.pipeline_id, 1, ep)?
-                };
-                ep = ep.saturating_add(1);
-                part_batches.push(PendingKafkaBatch {
+            let runs = decode_record_runs(
+                &fresh,
+                self.codec.as_ref(),
+                &target_schema,
+                &self.cfg.pk_columns,
+                self.cfg.pipeline_id,
+                &mut self.next_epoch,
+            )?;
+            let part_batches = runs.into_iter().map(|(max_offset, max_ts_ms, batch)| {
+                PendingKafkaBatch {
                     table: table.clone(),
                     topic: topic.clone(),
                     partition,
                     max_offset,
                     max_ts_ms,
                     batch,
-                });
-            }
-            self.next_epoch = ep;
+                }
+            });
             if let Some(adv) = adv_off {
                 self.next_fetch_offsets.insert((topic, partition), adv);
             }

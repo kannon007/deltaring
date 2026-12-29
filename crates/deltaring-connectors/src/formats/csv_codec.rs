@@ -1,12 +1,11 @@
-//! Zero-Dependency Pure Safe-Rust RFC 4180 CSV Columnar Codec (`formats::csv_codec`).
+//! Pure Safe-Rust RFC 4180 CSV Columnar Codec (`formats::csv_codec`).
 //!
-//! Supports configurable delimiter, quoting, optional escape character, header-row column remapping,
-//! null literal, zero-copy `Cow::Borrowed` unquoted fields, and strict 1-bit `dlq_mask` isolation
-//! on malformed UTF-8, unclosed quotes, arity mismatches, or per-cell parse failures.
-
-use std::borrow::Cow;
+//! Pairs strict per-record boundary framing (preserving `r6_rl_5` unclosed-quote single-row
+//! `dlq_mask` isolation, bare mid-field quote rejection, and trailing-garbage rejection) with
+//! `csv_core::Reader` DFA unescaping.
 
 use arrow_schema::SchemaRef;
+use csv_core::{ReadRecordResult, Reader, ReaderBuilder};
 use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind};
 use deltaring_core::DlqErrorCode;
 
@@ -24,47 +23,171 @@ pub struct CsvCodec {
 
 impl Default for CsvCodec {
     fn default() -> Self {
-        Self {
-            delimiter: b',',
-            quote: b'"',
-            escape: None,
-            has_header: false,
-            null_literal: None,
-        }
+        Self { delimiter: b',', quote: b'"', escape: None, has_header: false, null_literal: None }
     }
 }
 
 impl CsvCodec {
     /// Rejects non-ASCII `delimiter`, `quote`, or `escape` bytes which could split multi-byte UTF-8 codepoints.
     pub fn validate(&self) -> Result<(), ConnectorError> {
-        if !self.delimiter.is_ascii() {
-            return Err(ConnectorError::InvalidInput(format!(
-                "CSV delimiter byte 0x{:02X} must be ASCII (0..=127)",
-                self.delimiter
-            )));
-        }
-        if !self.quote.is_ascii() {
-            return Err(ConnectorError::InvalidInput(format!(
-                "CSV quote byte 0x{:02X} must be ASCII (0..=127)",
-                self.quote
-            )));
-        }
-        if let Some(esc) = self.escape {
-            if !esc.is_ascii() {
+        for (label, byte) in [("delimiter", self.delimiter), ("quote", self.quote)] {
+            if !byte.is_ascii() {
                 return Err(ConnectorError::InvalidInput(format!(
-                    "CSV escape byte 0x{:02X} must be ASCII (0..=127)",
-                    esc
+                    "CSV {label} byte 0x{byte:02X} must be ASCII (0..=127)"
                 )));
             }
+        }
+        if let Some(esc) = self.escape.filter(|b| !b.is_ascii()) {
+            return Err(ConnectorError::InvalidInput(format!(
+                "CSV escape byte 0x{esc:02X} must be ASCII (0..=127)"
+            )));
         }
         Ok(())
     }
 
+    fn skip_to_next_line(bytes: &[u8], pos: &mut usize) {
+        while *pos < bytes.len() && bytes[*pos] != b'\n' {
+            *pos += 1;
+        }
+        if *pos < bytes.len() {
+            *pos += 1;
+        }
+    }
+
+    /// Frames one RFC 4180 record, isolating unclosed quotes, bare mid-field quotes, and
+    /// trailing characters after closing quotes to a single line for `dlq_mask` recovery.
+    fn frame_record(&self, bytes: &[u8], pos: &mut usize) -> Result<usize, ()> {
+        let (mut in_quotes, mut field_start, mut after_quote) = (false, true, false);
+        let mut first_nl: Option<usize> = None;
+        while *pos < bytes.len() {
+            let b = bytes[*pos];
+            if in_quotes {
+                if b == b'\n' && first_nl.is_none() {
+                    first_nl = Some(*pos);
+                }
+                if self.escape.is_some_and(|e| e != self.quote && b == e) && *pos + 1 < bytes.len() {
+                    *pos += 2;
+                    continue;
+                }
+                if b == self.quote {
+                    if bytes.get(*pos + 1) == Some(&self.quote) {
+                        *pos += 2;
+                        continue;
+                    }
+                    in_quotes = false;
+                    after_quote = true;
+                    *pos += 1;
+                    continue;
+                }
+                *pos += 1;
+            } else if after_quote {
+                if b == self.delimiter {
+                    after_quote = false;
+                    field_start = true;
+                    *pos += 1;
+                } else if b == b'\r' && bytes.get(*pos + 1) == Some(&b'\n') {
+                    let end = *pos;
+                    *pos += 2;
+                    return Ok(end);
+                } else if b == b'\n' {
+                    let end = *pos;
+                    *pos += 1;
+                    return Ok(end);
+                } else {
+                    Self::skip_to_next_line(bytes, pos);
+                    return Err(());
+                }
+            } else if field_start && b == self.quote {
+                in_quotes = true;
+                field_start = false;
+                *pos += 1;
+            } else if b == self.quote {
+                Self::skip_to_next_line(bytes, pos);
+                return Err(());
+            } else if b == self.delimiter {
+                field_start = true;
+                *pos += 1;
+            } else if b == b'\r' && bytes.get(*pos + 1) == Some(&b'\n') {
+                let end = *pos;
+                *pos += 2;
+                return Ok(end);
+            } else if b == b'\n' || b == b'\r' {
+                let end = *pos;
+                *pos += 1;
+                return Ok(end);
+            } else {
+                field_start = false;
+                *pos += 1;
+            }
+        }
+        if in_quotes {
+            *pos = first_nl.map_or(bytes.len(), |nl| nl + 1);
+            return Err(());
+        }
+        Ok(bytes.len())
+    }
+
+    fn decode_framed_record(
+        rdr: &mut Reader,
+        slice: &[u8],
+        out: &mut Vec<u8>,
+        ends: &mut Vec<usize>,
+    ) -> Result<Vec<String>, ()> {
+        if out.len() < slice.len().max(16) {
+            out.resize(slice.len().max(16), 0);
+        }
+        let (mut in_pos, mut out_pos, mut end_pos) = (0usize, 0usize, 0usize);
+        let mut need_flush = false;
+        loop {
+            let (res, nin, nout, nend) =
+                rdr.read_record(&slice[in_pos..], &mut out[out_pos..], &mut ends[end_pos..]);
+            in_pos += nin;
+            out_pos += nout;
+            end_pos += nend;
+            match res {
+                ReadRecordResult::OutputFull => out.resize(out.len() * 2, 0),
+                ReadRecordResult::OutputEndsFull => ends.resize(ends.len() * 2, 0),
+                ReadRecordResult::InputEmpty if in_pos < slice.len() => {}
+                ReadRecordResult::InputEmpty => {
+                    need_flush = true;
+                    break;
+                }
+                ReadRecordResult::Record | ReadRecordResult::End => break,
+            }
+        }
+        if need_flush {
+            loop {
+                let (res, _, nout, nend) =
+                    rdr.read_record(&[], &mut out[out_pos..], &mut ends[end_pos..]);
+                out_pos += nout;
+                end_pos += nend;
+                match res {
+                    ReadRecordResult::OutputFull => out.resize(out.len() * 2, 0),
+                    ReadRecordResult::OutputEndsFull => ends.resize(ends.len() * 2, 0),
+                    ReadRecordResult::Record | ReadRecordResult::End | ReadRecordResult::InputEmpty => break,
+                }
+            }
+        }
+        let mut fields = Vec::with_capacity(end_pos);
+        let mut start = 0usize;
+        for &end in &ends[..end_pos] {
+            fields.push(std::str::from_utf8(&out[start..end]).map_err(|_| ())?.to_string());
+            start = end;
+        }
+        Ok(fields)
+    }
+
     /// Splits a multi-row CSV buffer into individual logical records (respecting quoted newlines).
-    fn parse_rows<'a>(&self, text: &'a str) -> Vec<Result<Vec<Cow<'a, str>>, ()>> {
+    fn parse_rows(&self, text: &str) -> Vec<Result<Vec<String>, ()>> {
         let bytes = text.as_bytes();
-        let mut pos = 0usize;
-        let mut rows = Vec::new();
+        let mut rdr = ReaderBuilder::new()
+            .delimiter(self.delimiter)
+            .quote(self.quote)
+            .escape(self.escape)
+            .double_quote(true)
+            .build();
+        let (mut out, mut ends) = (vec![0u8; 128], vec![0usize; 32]);
+        let (mut pos, mut rows) = (0usize, Vec::new());
         while pos < bytes.len() {
             if bytes[pos] == b'\r' && bytes.get(pos + 1) == Some(&b'\n') {
                 pos += 2;
@@ -74,136 +197,13 @@ impl CsvCodec {
                 pos += 1;
                 continue;
             }
-            rows.push(self.parse_one_record(text, bytes, &mut pos));
+            let start = pos;
+            match self.frame_record(bytes, &mut pos) {
+                Ok(end) => rows.push(Self::decode_framed_record(&mut rdr, &bytes[start..end], &mut out, &mut ends)),
+                Err(()) => rows.push(Err(())),
+            }
         }
         rows
-    }
-
-    fn parse_one_record<'a>(
-        &self,
-        text: &'a str,
-        bytes: &'a [u8],
-        pos: &mut usize,
-    ) -> Result<Vec<Cow<'a, str>>, ()> {
-        let mut fields = Vec::new();
-        loop {
-            if *pos >= bytes.len() {
-                fields.push(Cow::Borrowed(""));
-                return Ok(fields);
-            }
-            if bytes[*pos] == self.quote {
-                *pos += 1;
-                let start = *pos;
-                let mut owned: Option<String> = None;
-                let mut closed = false;
-                let mut first_nl: Option<usize> = None;
-                while *pos < bytes.len() {
-                    let b = bytes[*pos];
-                    if b == b'\n' && first_nl.is_none() {
-                        first_nl = Some(*pos);
-                    }
-                    if let Some(esc) = self.escape {
-                        if b == esc && *pos + 1 < bytes.len() {
-                            let buf = owned.get_or_insert_with(|| text[start..*pos].to_string());
-                            *pos += 1;
-                            let ch = text[*pos..].chars().next().ok_or(())?;
-                            buf.push(ch);
-                            *pos += ch.len_utf8();
-                            continue;
-                        }
-                    }
-                    if b == self.quote {
-                        if bytes.get(*pos + 1) == Some(&self.quote) {
-                            let buf = owned.get_or_insert_with(|| text[start..*pos].to_string());
-                            buf.push(self.quote as char);
-                            *pos += 2;
-                            continue;
-                        }
-                        let end = *pos;
-                        *pos += 1;
-                        fields.push(match owned {
-                            Some(s) => Cow::Owned(s),
-                            None => Cow::Borrowed(&text[start..end]),
-                        });
-                        closed = true;
-                        break;
-                    }
-                    let ch = text[*pos..].chars().next().ok_or(())?;
-                    if let Some(ref mut buf) = owned {
-                        buf.push(ch);
-                    }
-                    *pos += ch.len_utf8();
-                }
-                if !closed {
-                    // Rewind to the line after the opening line so subsequent records stay isolated.
-                    *pos = first_nl.map_or(bytes.len(), |nl| nl + 1);
-                    return Err(());
-                }
-                match bytes.get(*pos).copied() {
-                    Some(b) if b == self.delimiter => {
-                        *pos += 1;
-                        continue;
-                    }
-                    Some(b'\r') if bytes.get(*pos + 1) == Some(&b'\n') => {
-                        *pos += 2;
-                        return Ok(fields);
-                    }
-                    Some(b'\n') => {
-                        *pos += 1;
-                        return Ok(fields);
-                    }
-                    None => return Ok(fields),
-                    _ => {
-                        while *pos < bytes.len() && bytes[*pos] != b'\n' {
-                            *pos += 1;
-                        }
-                        if *pos < bytes.len() {
-                            *pos += 1;
-                        }
-                        return Err(());
-                    }
-                }
-            } else {
-                let start = *pos;
-                while *pos < bytes.len()
-                    && bytes[*pos] != self.delimiter
-                    && bytes[*pos] != b'\n'
-                    && bytes[*pos] != b'\r'
-                {
-                    if bytes[*pos] == self.quote {
-                        while *pos < bytes.len() && bytes[*pos] != b'\n' {
-                            *pos += 1;
-                        }
-                        if *pos < bytes.len() {
-                            *pos += 1;
-                        }
-                        return Err(());
-                    }
-                    *pos += 1;
-                }
-                fields.push(Cow::Borrowed(&text[start..*pos]));
-                match bytes.get(*pos).copied() {
-                    Some(b) if b == self.delimiter => {
-                        *pos += 1;
-                        continue;
-                    }
-                    Some(b'\r') if bytes.get(*pos + 1) == Some(&b'\n') => {
-                        *pos += 2;
-                        return Ok(fields);
-                    }
-                    Some(b'\n') => {
-                        *pos += 1;
-                        return Ok(fields);
-                    }
-                    Some(b'\r') => {
-                        *pos += 1;
-                        return Ok(fields);
-                    }
-                    None => return Ok(fields),
-                    _ => return Err(()),
-                }
-            }
-        }
     }
 
     fn is_null_token(&self, cell: &str) -> bool {
@@ -268,11 +268,7 @@ impl StreamFormatCodec for CsvCodec {
             let mut start_idx = 0usize;
             if self.has_header {
                 if let Ok(hdr) = &parsed[0] {
-                    let map: Vec<Option<usize>> = hdr
-                        .iter()
-                        .map(|h| target_schema.index_of(h.trim()).ok())
-                        .collect();
-                    col_map = Some(map);
+                    col_map = Some(hdr.iter().map(|h| target_schema.index_of(h.trim()).ok()).collect());
                     start_idx = 1;
                 }
             }
@@ -298,9 +294,9 @@ impl StreamFormatCodec for CsvCodec {
                     for (fi, cell) in fields.iter().enumerate() {
                         if let Some(ci) = map[fi] {
                             if builder.cols[ci].len() < expected {
-                                if self.is_null_token(cell.as_ref()) {
+                                if self.is_null_token(cell.as_str()) {
                                     builder.cols[ci].append_null();
-                                } else if !builder.cols[ci].append_str(cell.as_ref()) {
+                                } else if !builder.cols[ci].append_str(cell.as_str()) {
                                     dirty = true;
                                 }
                             }
@@ -308,9 +304,9 @@ impl StreamFormatCodec for CsvCodec {
                     }
                 } else {
                     for (ci, cell) in fields.iter().enumerate() {
-                        if self.is_null_token(cell.as_ref()) {
+                        if self.is_null_token(cell.as_str()) {
                             builder.cols[ci].append_null();
-                        } else if !builder.cols[ci].append_str(cell.as_ref()) {
+                        } else if !builder.cols[ci].append_str(cell.as_str()) {
                             dirty = true;
                         }
                     }

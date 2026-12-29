@@ -43,7 +43,7 @@ pub(crate) fn fast_content_hash64(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-pub(crate) fn slice_ord_minmax<T: Copy + Ord>(vals: &[T]) -> Option<(T, T)> {
+fn slice_ord_minmax<T: Copy + Ord>(vals: &[T]) -> Option<(T, T)> {
     let (&first, rest) = vals.split_first()?;
     let (mut lo, mut hi) = (first, first);
     for &x in rest {
@@ -54,7 +54,7 @@ pub(crate) fn slice_ord_minmax<T: Copy + Ord>(vals: &[T]) -> Option<(T, T)> {
 }
 
 #[inline]
-pub(crate) fn array_ord_minmax<A: Array, T: Copy + Ord>(arr: &A, values: &[T]) -> Option<(T, T)> {
+fn array_ord_minmax<A: Array, T: Copy + Ord>(arr: &A, values: &[T]) -> Option<(T, T)> {
     let nc = arr.null_count();
     if nc == 0 {
         return slice_ord_minmax(values);
@@ -75,7 +75,7 @@ pub(crate) fn array_ord_minmax<A: Array, T: Copy + Ord>(arr: &A, values: &[T]) -
 }
 
 #[inline]
-pub(crate) fn array_bool_minmax(arr: &BooleanArray) -> Option<(bool, bool)> {
+fn array_bool_minmax(arr: &BooleanArray) -> Option<(bool, bool)> {
     let non_null = arr.len().saturating_sub(arr.null_count());
     if non_null == 0 {
         return None;
@@ -86,7 +86,7 @@ pub(crate) fn array_bool_minmax(arr: &BooleanArray) -> Option<(bool, bool)> {
 }
 
 #[inline]
-pub(crate) fn array_f32_minmax(arr: &Float32Array) -> (i64, Option<(f32, f32)>) {
+fn array_f32_minmax(arr: &Float32Array) -> (i64, Option<(f32, f32)>) {
     let nc = arr.null_count();
     if nc == arr.len() {
         return (0, None);
@@ -111,7 +111,7 @@ pub(crate) fn array_f32_minmax(arr: &Float32Array) -> (i64, Option<(f32, f32)>) 
 }
 
 #[inline]
-pub(crate) fn array_f64_minmax(arr: &Float64Array) -> (i64, Option<(f64, f64)>) {
+fn array_f64_minmax(arr: &Float64Array) -> (i64, Option<(f64, f64)>) {
     let nc = arr.null_count();
     if nc == arr.len() {
         return (0, None);
@@ -136,7 +136,7 @@ pub(crate) fn array_f64_minmax(arr: &Float64Array) -> (i64, Option<(f64, f64)>) 
 }
 
 #[inline]
-pub(crate) fn array_str_view_minmax(arr: &StringViewArray) -> Option<(&[u8], &[u8])> {
+fn array_str_view_minmax(arr: &StringViewArray) -> Option<(&[u8], &[u8])> {
     let nc = arr.null_count();
     if nc == arr.len() {
         return None;
@@ -160,7 +160,7 @@ pub(crate) fn array_str_view_minmax(arr: &StringViewArray) -> Option<(&[u8], &[u
 }
 
 #[inline]
-pub(crate) fn array_bin_view_minmax(arr: &BinaryViewArray) -> Option<(&[u8], &[u8])> {
+fn array_bin_view_minmax(arr: &BinaryViewArray) -> Option<(&[u8], &[u8])> {
     let nc = arr.null_count();
     if nc == arr.len() {
         return None;
@@ -284,7 +284,16 @@ impl StreamingStatsAcc {
                 }
                 DataType::Time64(TimeUnit::Microsecond) => {
                     let a = col.as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
-                    Self::merge_ord(&mut self.bounds, fid, array_ord_minmax(a, a.values()), ColMinMax::I64, |m| {
+                    let mm = array_ord_minmax(a, a.values());
+                    if let Some((bl, bh)) = mm {
+                        if !(0..86_400_000_000).contains(&bl) || !(0..86_400_000_000).contains(&bh) {
+                            let bad = if bl < 0 { bl } else { bh };
+                            return Err(LakehouseError::InvalidInput(format!(
+                                "Time64(Microsecond) value {bad} out of Iceberg v2 range [0, 86400000000)"
+                            )));
+                        }
+                    }
+                    Self::merge_ord(&mut self.bounds, fid, mm, ColMinMax::I64, |m| {
                         if let ColMinMax::I64(l, h) = m { Some((l, h)) } else { None }
                     });
                 }
@@ -350,12 +359,7 @@ impl StreamingStatsAcc {
         Ok(())
     }
 
-    pub(crate) fn finalize(
-        self,
-        field_ids: &[i32],
-        pmeta: &ParquetMetaData,
-    ) -> Result<IcebergFileStats, LakehouseError> {
-        let mut s = extract_iceberg_file_stats(&[], field_ids, pmeta)?;
+    pub(crate) fn apply_into_stats(self, s: &mut IcebergFileStats) {
         s.value_counts = self.value_counts;
         s.null_value_counts = self.null_value_counts;
         s.nan_value_counts = self.nan_value_counts;
@@ -364,6 +368,15 @@ impl StreamingStatsAcc {
             s.lower_bounds.insert(fid, l);
             s.upper_bounds.insert(fid, h);
         }
+    }
+
+    pub(crate) fn finalize(
+        self,
+        field_ids: &[i32],
+        pmeta: &ParquetMetaData,
+    ) -> Result<IcebergFileStats, LakehouseError> {
+        let mut s = extract_iceberg_file_stats(&[], field_ids, pmeta)?;
+        self.apply_into_stats(&mut s);
         Ok(s)
     }
 }

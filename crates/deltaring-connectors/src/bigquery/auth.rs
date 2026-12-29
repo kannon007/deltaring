@@ -10,7 +10,6 @@ use std::time::Duration;
 use deltaring_connector::{BigQueryAuthMode, ConnectorError, RedactedString, TlsConfigSpec};
 use rsa::pkcs1v15::SigningKey;
 use serde::Deserialize;
-use serde_json::Value;
 use sha2::Sha256;
 
 use crate::auth_jwt::{
@@ -26,6 +25,14 @@ pub const DEFAULT_BQ_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 pub const DEFAULT_GCE_METADATA_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 pub const BQ_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/bigquery";
+
+#[derive(Deserialize)]
+struct GceTokenResp {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<u64>,
+}
 
 #[derive(Deserialize)]
 struct ServiceAccountJson {
@@ -121,11 +128,13 @@ impl BqAuthState {
                     .send(HttpMethod::Get, metadata_url, &HttpAuth::None, &[("Metadata-Flavor", "Google")], b"")
                     .map_err(|e| ConnectorError::Transport(format!("GCE metadata token fetch failed: {e}")))?;
                 check_http_ok("gce_metadata_token", &resp, &[])?;
-                let val: Value = serde_json::from_slice(&resp.body)
+                let tok_resp: GceTokenResp = serde_json::from_slice(&resp.body)
                     .map_err(|e| ConnectorError::Protocol(format!("BigQuery gce_metadata_token invalid JSON: {e}")))?;
-                let tok = val.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty())
+                let tok = tok_resp
+                    .access_token
+                    .filter(|s| !s.is_empty())
                     .ok_or_else(|| ConnectorError::Protocol("GCE metadata response missing 'access_token'".into()))?;
-                Ok((tok.to_string(), Duration::from_secs(val.get("expires_in").and_then(Value::as_u64).unwrap_or(3600))))
+                Ok((tok, Duration::from_secs(tok_resp.expires_in.unwrap_or(3600))))
             }),
         }
     }

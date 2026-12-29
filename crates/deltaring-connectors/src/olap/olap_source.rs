@@ -50,39 +50,9 @@ fn parse_iso_date_days(raw: &str) -> Result<i64, LakehouseError> {
         ms.parse().map_err(|_| LakehouseError::InvalidInput(format!("bad month in '{raw}'")))?,
         ds.parse().map_err(|_| LakehouseError::InvalidInput(format!("bad day in '{raw}'")))?,
     );
-    if !(1..=12).contains(&m) {
-        return Err(LakehouseError::InvalidInput(format!("invalid month {m} in ISO date '{raw}'")));
-    }
-    let is_leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let max_day = match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if is_leap { 29 } else { 28 },
-        _ => 0,
-    };
-    if d == 0 || d > max_day {
-        return Err(LakehouseError::InvalidInput(format!("invalid day {d} in ISO date '{raw}'")));
-    }
-    let y_adj = y - i64::from(m <= 2);
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj.rem_euclid(400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + u64::from(d) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Ok(era * 146_097 + doe as i64 - 719_468)
-}
-
-pub(crate) fn olap_civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (y + i64::from(m <= 2), m, d)
+    deltaring_core::days_from_civil(y, m, d)
+        .map(i64::from)
+        .ok_or_else(|| LakehouseError::InvalidInput(format!("invalid ISO date '{raw}'")))
 }
 
 #[cfg(feature = "mysql")]

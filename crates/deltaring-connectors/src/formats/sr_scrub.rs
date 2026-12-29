@@ -4,25 +4,21 @@ use deltaring_connector::{SchemaRegistryAuthMode, SchemaRegistryConfig};
 
 use crate::auth_crypto::base64_encode;
 use crate::auth_jwt::{sanitize_http_error_snippet, scrub_error_text};
-use crate::http_sync::{collect_url_secrets, parse_http_url, HttpAuth};
+use crate::http_sync::{collect_url_secrets, HttpAuth};
 
 /// Strips userinfo (`user:pass@`), query string (`?token=...`), and fragment from a URL for safe logs/errors.
 pub(super) fn sanitize_sr_url(raw: &str) -> String {
-    match parse_http_url(raw) {
-        Ok(p) => {
-            let host_clean = p
-                .host_header
-                .rsplit_once('@')
-                .map_or(p.host_header.as_str(), |(_, h)| h);
-            let path_only = p
-                .path_and_query
-                .split_once('?')
-                .map_or(p.path_and_query.as_str(), |(path, _)| path);
-            let trimmed_path = path_only.trim_end_matches('/');
-            format!("{}://{}{}", p.scheme.as_str(), host_clean, trimmed_path)
-        }
-        Err(_) => "<invalid-url>".to_string(),
+    let t = raw.trim();
+    let cand = if t.contains("://") { t.to_string() } else { format!("http://{t}") };
+    let Ok(parsed) = url::Url::parse(&cand) else { return "<invalid-url>".to_string() };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return "<invalid-url>".to_string();
     }
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return "<invalid-url>".to_string();
+    };
+    let port_sfx = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+    format!("{}://{host}{port_sfx}{}", parsed.scheme(), parsed.path().trim_end_matches('/'))
 }
 
 /// Collects auth secrets (password, Basic base64, Bearer token) and URL userinfo/query secrets.

@@ -264,17 +264,11 @@ impl TransactionalTableSink for SyncIcebergTransactionalSink {
             }
             SinkWriteOp::Upsert { batch, changed_cols_mask } => {
                 if self.pk_columns.is_empty() { return Err(ConnectorError::InvalidInput("Upsert requires primary key".into())); }
-                if let Some(m) = changed_cols_mask {
-                    if m.len() != batch.num_columns() {
-                        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-                    }
-                    if m.iter().any(|&c| !c) {
-                        return Err(ConnectorError::InvalidInput(format!(
-                            "SyncIcebergTransactionalSink '{}' does not support partial-column Upsert masks (supports_partial_column_update = false)",
-                            self.table_id
-                        )));
-                    }
-                }
+                crate::common_util::validate_full_column_mask(
+                    changed_cols_mask,
+                    batch.num_columns(),
+                    &format!("SyncIcebergTransactionalSink '{}'", self.table_id),
+                )?;
                 let n = batch.num_rows() as u64;
                 if n > 0 { self.staged.push(StagedIcebergOp::Upsert(batch.clone())); }
                 Ok(n)

@@ -14,6 +14,7 @@ use deltaring_connector::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::common_util::{extract_ordered_signs, validate_full_column_mask};
 use crate::lakehouse::{S3SyncBackend, SyncObjectBackend};
 use crate::snowflake::client::{deterministic_request_id, SnowflakeClient};
 use crate::snowflake::sql::{
@@ -23,10 +24,9 @@ use crate::snowflake::sql::{
     render_insert_values_sql, sanitize_stage_token, SF_MAX_IN_LIST_ITEMS,
 };
 use crate::snowflake::stage_upload::{
-    canonical_fields_for_batch, count_staged_rows, extract_ordered_signs, find_col_ci,
-    prepare_s3_stage, resolve_canonical_evolutions, resolve_merge_schema, resolve_pk_indices,
-    staging_table_name, validate_full_column_mask, PreparedEpoch, SfPrepareCtx, StagedOp,
-    StagedOpKind,
+    canonical_fields_for_batch, count_staged_rows, find_col_ci, prepare_s3_stage,
+    resolve_canonical_evolutions, resolve_merge_schema, resolve_pk_indices, staging_table_name,
+    PreparedEpoch, SfPrepareCtx, StagedOp, StagedOpKind,
 };
 
 #[derive(Serialize, Deserialize)]

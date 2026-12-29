@@ -17,12 +17,12 @@ use deltaring_connector::{
     SinkCapabilities, SinkReceipt, SinkSchemaAdmin, SinkWriteOp, TableId, TableSchemaPlan,
     TableSpec, TransactionalTableSink, WriteMode, ORDERED_OP_COLUMN,
 };
+use deltaring_core::deterministic_hash64;
 use serde::{Deserialize, Serialize};
 
+use crate::common_util::extract_ordered_signs;
 use crate::http_sync::HttpMethod;
-use crate::search::bulk::{
-    extract_ordered_signs, fnv1a_64, send_bulk_chunk_with_retry, LaneBuilder, PreparedBulkChunk,
-};
+use crate::search::bulk::{send_bulk_chunk_with_retry, LaneBuilder, PreparedBulkChunk};
 use crate::search::client::SearchHttpClient;
 use crate::search::mapping::{
     arrow_create_index_body, es_mapping_response_to_arrow_schema, evolution_to_es_mapping_update,
@@ -131,7 +131,7 @@ impl ElasticsearchSink {
                     write_bulk_action_line(&mut item_buf, "index", &self.index, &id_buf);
                     write_index_doc_line(&mut item_buf, &st.batch, r)?;
                 }
-                let lane_idx = if num_lanes == 1 { 0 } else { (fnv1a_64(id_buf.as_bytes()) as usize) % num_lanes };
+                let lane_idx = if num_lanes == 1 { 0 } else { (deterministic_hash64(id_buf.as_bytes()) as usize) % num_lanes };
                 let lane = &mut lanes[lane_idx];
                 // Flush chunk boundary on duplicate doc_id OR size cap so 429 retries never reorder same-_id ops!
                 if !lane.cur_spans.is_empty()

@@ -15,9 +15,10 @@ use arrow_schema::{DataType, TimeUnit};
 use deltaring_connector::ConnectorError;
 
 use crate::auth_crypto::base64_encode;
+use crate::common_util::write_json_escaped_str;
 use crate::formats::scalar_parse::{
     format_binary_hex, format_time_ms, format_time_ns, format_time_s, parse_binary_text,
-    parse_time32_ms, parse_time32_s, parse_time_ns, write_json_escaped_str,
+    parse_time32_ms, parse_time32_s, parse_time_ns,
 };
 
 pub(crate) enum ExtColumnBuilder {

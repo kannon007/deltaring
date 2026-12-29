@@ -168,6 +168,32 @@ pub fn infer_mongo_arrow_schema(docs: &[String], mode: MongoSchemaMode) -> Schem
     capped_schema
 }
 
+fn decode_typed_col<T>(
+    parsed_maps: &[Option<(String, Map<String, Value>)>],
+    name: &str,
+    has_overflow: bool,
+    overflow_per_row: &mut [Map<String, Value>],
+    dlq: &mut LazyDlqBuilder,
+    mut parse: impl FnMut(&Value) -> Option<T>,
+) -> Vec<Option<T>> {
+    let mut v = Vec::with_capacity(parsed_maps.len());
+    for (r, e) in parsed_maps.iter().enumerate() {
+        let cell = e.as_ref().and_then(|(_, m)| m.get(name));
+        match cell {
+            None | Some(Value::Null) => v.push(None),
+            Some(val) => match parse(val) {
+                Some(x) => v.push(Some(x)),
+                None => {
+                    if has_overflow { overflow_per_row[r].insert(name.into(), val.clone()); }
+                    else { dlq.mark_dirty(r, DlqErrorCode::ParseError); }
+                    v.push(None);
+                }
+            },
+        }
+    }
+    v
+}
+
 /// Decodes raw JSON documents into a [`DeltaBatch`] matching `schema`, isolating malformed
 /// documents or invalid `_id` into 1-bit `dlq_mask`.
 pub fn decode_mongo_docs_to_batch(
@@ -271,87 +297,31 @@ pub fn decode_mongo_docs_to_batch(
         let is_oid = is_mongo_oid_field(f);
         match f.data_type() {
             DataType::Boolean => {
-                let mut v = Vec::with_capacity(n);
-                for (r, e) in parsed_maps.iter().enumerate() {
-                    match e.as_ref().and_then(|(_, m)| m.get(name)) {
-                        None | Some(Value::Null) => v.push(None),
-                        Some(Value::Bool(b)) => v.push(Some(*b)),
-                        Some(other) => {
-                            if has_overflow { overflow_per_row[r].insert(name.into(), other.clone()); }
-                            else { dlq.mark_dirty(r, DlqErrorCode::ParseError); }
-                            v.push(None);
-                        }
-                    }
-                }
+                let v = decode_typed_col(&parsed_maps, name, has_overflow, &mut overflow_per_row, &mut dlq, Value::as_bool);
                 cols.push(Arc::new(BooleanArray::from(v)));
             }
             DataType::Int64 => {
-                let mut v = Vec::with_capacity(n);
-                for (r, e) in parsed_maps.iter().enumerate() {
-                    let cell = e.as_ref().and_then(|(_, m)| m.get(name));
-                    let parsed = match cell {
-                        None | Some(Value::Null) => Ok(None),
-                        Some(Value::Number(num)) if num.is_i64() => Ok(num.as_i64()),
-                        Some(Value::Object(o)) => parse_ext_num_str(o, &["$numberLong", "$numberInt"])
-                            .and_then(|s| s.parse::<i64>().ok())
-                            .map(Some)
-                            .ok_or(()),
-                        Some(_) => Err(()),
-                    };
-                    match parsed {
-                        Ok(opt) => v.push(opt),
-                        Err(()) => {
-                            if let (true, Some(other)) = (has_overflow, cell) { overflow_per_row[r].insert(name.into(), other.clone()); }
-                            else { dlq.mark_dirty(r, DlqErrorCode::ParseError); }
-                            v.push(None);
-                        }
-                    }
-                }
+                let v = decode_typed_col(&parsed_maps, name, has_overflow, &mut overflow_per_row, &mut dlq, |val| match val {
+                    Value::Number(num) if num.is_i64() => num.as_i64(),
+                    Value::Object(o) => parse_ext_num_str(o, &["$numberLong", "$numberInt"]).and_then(|s| s.parse::<i64>().ok()),
+                    _ => None,
+                });
                 cols.push(Arc::new(Int64Array::from(v)));
             }
             DataType::UInt64 => {
-                let mut v = Vec::with_capacity(n);
-                for (r, e) in parsed_maps.iter().enumerate() {
-                    let cell = e.as_ref().and_then(|(_, m)| m.get(name));
-                    let parsed = match cell {
-                        None | Some(Value::Null) => Ok(None),
-                        Some(Value::Number(num)) if num.is_u64() => Ok(num.as_u64()),
-                        Some(Value::Object(o)) => parse_ext_num_str(o, &["$numberLong", "$numberInt"])
-                            .and_then(|s| s.parse::<u64>().ok())
-                            .map(Some)
-                            .ok_or(()),
-                        Some(_) => Err(()),
-                    };
-                    match parsed {
-                        Ok(opt) => v.push(opt),
-                        Err(()) => {
-                            if let (true, Some(other)) = (has_overflow, cell) { overflow_per_row[r].insert(name.into(), other.clone()); }
-                            else { dlq.mark_dirty(r, DlqErrorCode::ParseError); }
-                            v.push(None);
-                        }
-                    }
-                }
+                let v = decode_typed_col(&parsed_maps, name, has_overflow, &mut overflow_per_row, &mut dlq, |val| match val {
+                    Value::Number(num) if num.is_u64() => num.as_u64(),
+                    Value::Object(o) => parse_ext_num_str(o, &["$numberLong", "$numberInt"]).and_then(|s| s.parse::<u64>().ok()),
+                    _ => None,
+                });
                 cols.push(Arc::new(UInt64Array::from(v)));
             }
             DataType::Float64 => {
-                let mut v = Vec::with_capacity(n);
-                for (r, e) in parsed_maps.iter().enumerate() {
-                    let cell = e.as_ref().and_then(|(_, m)| m.get(name));
-                    let parsed = match cell {
-                        None | Some(Value::Null) => Ok(None),
-                        Some(Value::Number(num)) => num.as_f64().filter(|x| x.is_finite()).map(Some).ok_or(()),
-                        Some(Value::Object(o)) => parse_ext_float64(o).map(Some).ok_or(()),
-                        Some(_) => Err(()),
-                    };
-                    match parsed {
-                        Ok(opt) => v.push(opt),
-                        Err(()) => {
-                            if let (true, Some(other)) = (has_overflow, cell) { overflow_per_row[r].insert(name.into(), other.clone()); }
-                            else { dlq.mark_dirty(r, DlqErrorCode::ParseError); }
-                            v.push(None);
-                        }
-                    }
-                }
+                let v = decode_typed_col(&parsed_maps, name, has_overflow, &mut overflow_per_row, &mut dlq, |val| match val {
+                    Value::Number(num) => num.as_f64().filter(|x| x.is_finite()),
+                    Value::Object(o) => parse_ext_float64(o),
+                    _ => None,
+                });
                 cols.push(Arc::new(Float64Array::from(v)));
             }
             DataType::Timestamp(unit, tz) => {

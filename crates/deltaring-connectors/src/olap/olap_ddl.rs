@@ -288,10 +288,10 @@ pub fn render_olap_add_date_partition_sql(
     date_days: i64,
 ) -> Result<String, LakehouseError> {
     let (db, tbl) = (validate_olap_ident(database)?, validate_olap_ident(table)?);
-    let (y, m, d) = crate::olap::olap_source::olap_civil_from_days(date_days);
+    let (y, m, d) = deltaring_core::civil_from_days(date_days);
     match granularity {
         OlapDateGranularitySpec::Day => {
-            let (ny, nm, nd) = crate::olap::olap_source::olap_civil_from_days(date_days + 1);
+            let (ny, nm, nd) = deltaring_core::civil_from_days(date_days + 1);
             Ok(format!(
                 "ALTER TABLE `{db}`.`{tbl}` ADD PARTITION IF NOT EXISTS `p{y:04}{m:02}{d:02}` \
                  VALUES [(\"{y:04}-{m:02}-{d:02}\"), (\"{ny:04}-{nm:02}-{nd:02}\"))"

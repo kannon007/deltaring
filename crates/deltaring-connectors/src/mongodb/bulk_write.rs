@@ -62,30 +62,17 @@ fn cell_to_json_value(
     if let Some(a) = col.as_any().downcast_ref::<BooleanArray>() {
         return Ok(Value::Bool(a.value(row)));
     }
-    if let Some(a) = col.as_any().downcast_ref::<Int8Array>() {
-        return Ok(Value::Number(a.value(row).into()));
+    macro_rules! try_downcast_num {
+        ($($ty:ty),+ $(,)?) => {
+            $(if let Some(a) = col.as_any().downcast_ref::<$ty>() {
+                return Ok(Value::Number(a.value(row).into()));
+            })+
+        };
     }
-    if let Some(a) = col.as_any().downcast_ref::<Int16Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<Int32Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<Int64Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<UInt8Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<UInt16Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<UInt32Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
-    if let Some(a) = col.as_any().downcast_ref::<UInt64Array>() {
-        return Ok(Value::Number(a.value(row).into()));
-    }
+    try_downcast_num!(
+        Int8Array, Int16Array, Int32Array, Int64Array,
+        UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    );
     if let Some(a) = col.as_any().downcast_ref::<Float32Array>() {
         return Ok(float_to_extjson(f64::from(a.value(row))));
     }

@@ -17,9 +17,9 @@ mod worker_cdc;
 /// Default MongoDB collection used by `deltaring-mongo-sidecar` to record idempotent epoch commits.
 pub const MONGO_LEDGER_COLLECTION: &str = "_deltaring_sink_commits";
 
-pub use backend::{
-    InMemoryMongoBackend, MongoChangeOp, MongoChangeRecord, MongoCollectionBackend,
-};
+#[cfg(any(test, feature = "test-utils"))]
+pub use backend::InMemoryMongoBackend;
+pub use backend::{MongoChangeOp, MongoChangeRecord, MongoCollectionBackend};
 pub use bulk_write::{batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, MongoBulkOp};
 pub use doc_normalizer::{
     canonical_id_to_json_value, decode_mongo_docs_to_batch, extract_canonical_id,

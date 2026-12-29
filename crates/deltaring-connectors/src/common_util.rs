@@ -60,6 +60,15 @@ impl<T> fmt::Debug for SingleFlightCache<T> {
     }
 }
 
+impl<T> SingleFlightCache<T> {
+    pub fn has_value_and_generation(&self) -> (bool, u64) {
+        self.state
+            .lock()
+            .map(|g| (g.entry.is_some(), g.generation))
+            .unwrap_or((false, 0))
+    }
+}
+
 impl<T: Clone> SingleFlightCache<T> {
     pub fn new(skew: Duration) -> Self {
         Self::with_max_ttl(skew, DEFAULT_MAX_CACHE_TTL)
@@ -72,13 +81,6 @@ impl<T: Clone> SingleFlightCache<T> {
             skew,
             max_ttl,
         }
-    }
-
-    pub fn has_value_and_generation(&self) -> (bool, u64) {
-        self.state
-            .lock()
-            .map(|g| (g.entry.is_some(), g.generation))
-            .unwrap_or((false, 0))
     }
 
     /// Returns a valid cached value if remaining lifetime exceeds `skew`, otherwise coalesces

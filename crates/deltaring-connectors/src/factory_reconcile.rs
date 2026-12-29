@@ -123,7 +123,7 @@ pub fn open_sink_as_batch_source(
                 ));
             };
             let (primary_mysql, failover_mysql) = crate::factory_m2::derive_olap_failover_mysql(
-                fe_http_addr, port, failover_fe_http_addrs, failover_fe_mysql_addrs,
+                fe_http_addr, *port, failover_fe_http_addrs, failover_fe_mysql_addrs,
             )?;
             let client = crate::olap::connect_fe_mysql_with_failover_tls(
                 &primary_mysql,

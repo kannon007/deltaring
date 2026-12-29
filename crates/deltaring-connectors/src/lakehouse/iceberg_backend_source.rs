@@ -182,19 +182,26 @@ pub(crate) fn load_backend_eq_delete_set(
     load_backend_eq_delete_set_bounded(backend, del_ref, table_schema, DEFAULT_MAX_EQ_DELETE_BYTES)
 }
 
-pub(crate) fn load_backend_eq_delete_set_bounded(
-    backend: &dyn SyncObjectBackend,
-    del_ref: &IcebergEqDeleteRef,
+pub(crate) fn resolve_eq_delete_columns(
+    eq_ids: &[i32],
     table_schema: &SchemaRef,
-    max_bytes: u64,
-) -> Result<LoadedEqDeleteSet, LakehouseError> {
-    let (mut idxes, mut dfields, mut sfields) = (Vec::new(), Vec::new(), Vec::new());
-    for &fid in &del_ref.equality_ids {
+) -> Result<(Vec<usize>, Vec<arrow_schema::Field>), LakehouseError> {
+    let (mut idxes, mut dfields) = (Vec::with_capacity(eq_ids.len()), Vec::with_capacity(eq_ids.len()));
+    for &fid in eq_ids {
         let (idx, f) = table_schema.fields().iter().enumerate().find(|(_, f)| {
             f.metadata().get(PARQUET_FIELD_ID_KEY).and_then(|v| v.parse::<i32>().ok()) == Some(fid)
         }).ok_or_else(|| LakehouseError::InvalidInput(format!("eq field_id {fid} missing")))?;
-        idxes.push(idx); dfields.push((**f).clone()); sfields.push(SortField::new(f.data_type().clone()));
+        idxes.push(idx);
+        dfields.push((**f).clone());
     }
+    Ok((idxes, dfields))
+}
+
+pub(crate) fn load_backend_eq_delete_set_bounded(
+    backend: &dyn SyncObjectBackend, del_ref: &IcebergEqDeleteRef, table_schema: &SchemaRef, max_bytes: u64,
+) -> Result<LoadedEqDeleteSet, LakehouseError> {
+    let (idxes, dfields) = resolve_eq_delete_columns(&del_ref.equality_ids, table_schema)?;
+    let sfields = dfields.iter().map(|f| SortField::new(f.data_type().clone())).collect();
     let del_target = Arc::new(Schema::new(dfields));
     let conv = RowConverter::new(sfields)?;
     let raw = Bytes::from(backend.get(&del_ref.rel_path)?);

@@ -12,8 +12,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Schema, TimeUnit};
 use deltaring_connector::ORDERED_OP_COLUMN;
-use deltaring_core::civil_from_days;
+use deltaring_core::{civil_from_days, format_decimal128};
 
+use crate::common_util::write_json_escaped_str as push_json_escaped_str;
 use crate::error::LakehouseError;
 use crate::olap::olap_ddl::OlapDialect;
 #[cfg(feature = "mysql")]
@@ -117,63 +118,15 @@ pub(crate) fn write_record_batch_to_json_lines_into(
     Ok(())
 }
 
-fn push_json_escaped_str(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    let bytes = s.as_bytes();
-    let mut last = 0usize;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc: Option<&[u8]> = match b {
-            b'"' => Some(b"\\\""),
-            b'\\' => Some(b"\\\\"),
-            b'\x08' => Some(b"\\b"),
-            b'\x0c' => Some(b"\\f"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            0..=0x1f => None,
-            _ => continue,
-        };
-        if i > last { out.extend_from_slice(&bytes[last..i]); }
-        if let Some(seq) = esc {
-            out.extend_from_slice(seq);
-        } else {
-            let _ = write!(out, "\\u{b:04x}");
-        }
-        last = i + 1;
-    }
-    if last < bytes.len() { out.extend_from_slice(&bytes[last..]); }
-    out.push(b'"');
-}
-
 fn push_hex_json_str(out: &mut Vec<u8>, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.reserve(bytes.len() * 2 + 2);
     out.push(b'"');
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize]);
-        out.push(HEX[(b & 0x0f) as usize]);
-    }
+    out.extend_from_slice(hex::encode(bytes).as_bytes());
     out.push(b'"');
 }
 
 fn push_decimal128_json_str(out: &mut Vec<u8>, raw: i128, scale: i8) {
     out.push(b'"');
-    if raw < 0 { out.push(b'-'); }
-    let mag = raw.unsigned_abs();
-    if scale == 0 {
-        let _ = write!(out, "{mag}");
-    } else if scale > 0 {
-        let sc = scale as u32;
-        if sc <= 38 {
-            let div = 10u128.pow(sc);
-            let _ = write!(out, "{}.{:0width$}", mag / div, mag % div, width = sc as usize);
-        } else {
-            let _ = write!(out, "{mag}");
-        }
-    } else {
-        let _ = write!(out, "{mag}");
-        for _ in 0..scale.unsigned_abs() { out.push(b'0'); }
-    }
+    out.extend_from_slice(format_decimal128(raw, scale).as_bytes());
     out.push(b'"');
 }
 

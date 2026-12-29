@@ -110,8 +110,8 @@ impl SourceMetadata for ClickHouseSource {
     fn list_tables(&mut self, filter: &NamespaceFilter) -> Result<Vec<TableId>, ConnectorError> {
         let db = self.client.database().to_string();
         let rows = self.client.query_tsv(&format!(
-            "SELECT database, name FROM system.tables WHERE database = '{}' AND NOT is_temporary ORDER BY name",
-            db.replace('\\', "\\\\").replace('\'', "\\'")
+            "SELECT database, name FROM system.tables WHERE database = {} AND NOT is_temporary ORDER BY name",
+            crate::clickhouse::source_sql::escape_ch_string(&db)
         ))?;
         let mut out = Vec::new();
         for r in rows {

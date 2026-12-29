@@ -1,23 +1,15 @@
 //! Arrow-to-Iceberg v2 physical type normalization, Parquet column metrics extraction,
 //! and Apache Iceberg v2 Appendix D single-value binary serialization for column bounds.
 
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::{
-    Array, BinaryViewArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
-    Int32Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
-    Time64MicrosecondArray, TimestampMicrosecondArray,
-};
+use arrow_array::{Array, RecordBatch, RecordBatchOptions, Time64MicrosecondArray};
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::file::metadata::ParquetMetaData;
 
-use crate::lakehouse::iceberg_stats_fast::{
-    array_bin_view_minmax, array_bool_minmax, array_f32_minmax, array_f64_minmax,
-    array_ord_minmax, array_str_view_minmax,
-};
+use crate::lakehouse::iceberg_stats_fast::StreamingStatsAcc;
 use crate::lakehouse::LakehouseError;
 
 /// Per-data-file statistics embedded in Iceberg v2 `manifest_entry.data_file`.
@@ -203,138 +195,6 @@ pub fn encode_iceberg_decimal_unscaled(val: i128) -> Vec<u8> {
     be[start..].to_vec()
 }
 
-type ColumnBounds = (Option<i64>, Option<Vec<u8>>, Option<Vec<u8>>);
-
-fn merge_ord_pair<T: Copy + Ord>(acc: &mut Option<(T, T)>, next: Option<(T, T)>) {
-    if let Some((bl, bh)) = next {
-        *acc = Some(match *acc { Some((l, h)) => (l.min(bl), h.max(bh)), None => (bl, bh) });
-    }
-}
-
-fn extract_column_bounds(
-    batches: &[RecordBatch],
-    col_idx: usize,
-    dt: &DataType,
-) -> Result<ColumnBounds, LakehouseError> {
-    match dt {
-        DataType::Boolean => {
-            let mut acc = None::<(bool, bool)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<BooleanArray>().unwrap();
-                merge_ord_pair(&mut acc, array_bool_minmax(a));
-            }
-            Ok((None, acc.map(|(l, _)| vec![u8::from(l)]), acc.map(|(_, h)| vec![u8::from(h)])))
-        }
-        DataType::Int32 => {
-            let mut acc = None::<(i32, i32)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Int32Array>().unwrap();
-                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
-            }
-            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
-        }
-        DataType::Date32 => {
-            let mut acc = None::<(i32, i32)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Date32Array>().unwrap();
-                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
-            }
-            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
-        }
-        DataType::Int64 => {
-            let mut acc = None::<(i64, i64)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Int64Array>().unwrap();
-                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
-            }
-            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
-        }
-        DataType::Time64(TimeUnit::Microsecond) => {
-            let mut acc = None::<(i64, i64)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Time64MicrosecondArray>().unwrap();
-                if let Some((bl, bh)) = array_ord_minmax(a, a.values()) {
-                    if !(0..ICEBERG_TIME_MAX_US_EXCL).contains(&bl) || !(0..ICEBERG_TIME_MAX_US_EXCL).contains(&bh) {
-                        let bad = if bl < 0 { bl } else { bh };
-                        return Err(LakehouseError::InvalidInput(format!(
-                            "Time64(Microsecond) value {bad} out of Iceberg v2 range [0, {ICEBERG_TIME_MAX_US_EXCL})"
-                        )));
-                    }
-                    merge_ord_pair(&mut acc, Some((bl, bh)));
-                }
-            }
-            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            let mut acc = None::<(i64, i64)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<TimestampMicrosecondArray>().unwrap();
-                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
-            }
-            Ok((None, acc.map(|(l, _)| l.to_le_bytes().to_vec()), acc.map(|(_, h)| h.to_le_bytes().to_vec())))
-        }
-        DataType::Float32 => {
-            let (mut nans, mut lo, mut hi) = (0i64, None::<f32>, None::<f32>);
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Float32Array>().unwrap();
-                let (bn, mm) = array_f32_minmax(a);
-                nans += bn;
-                if let Some((bl, bh)) = mm {
-                    lo = Some(lo.map_or(bl, |c| if bl.total_cmp(&c) == Ordering::Less { bl } else { c }));
-                    hi = Some(hi.map_or(bh, |c| if bh.total_cmp(&c) == Ordering::Greater { bh } else { c }));
-                }
-            }
-            Ok((Some(nans), lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
-        }
-        DataType::Float64 => {
-            let (mut nans, mut lo, mut hi) = (0i64, None::<f64>, None::<f64>);
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Float64Array>().unwrap();
-                let (bn, mm) = array_f64_minmax(a);
-                nans += bn;
-                if let Some((bl, bh)) = mm {
-                    lo = Some(lo.map_or(bl, |c| if bl.total_cmp(&c) == Ordering::Less { bl } else { c }));
-                    hi = Some(hi.map_or(bh, |c| if bh.total_cmp(&c) == Ordering::Greater { bh } else { c }));
-                }
-            }
-            Ok((Some(nans), lo.map(|v| v.to_le_bytes().to_vec()), hi.map(|v| v.to_le_bytes().to_vec())))
-        }
-        DataType::Decimal128(_, _) => {
-            let mut acc = None::<(i128, i128)>;
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<Decimal128Array>().unwrap();
-                merge_ord_pair(&mut acc, array_ord_minmax(a, a.values()));
-            }
-            Ok((None, acc.map(|(l, _)| encode_iceberg_decimal_unscaled(l)), acc.map(|(_, h)| encode_iceberg_decimal_unscaled(h))))
-        }
-        DataType::Utf8View => {
-            let (mut lo, mut hi) = (None::<&[u8]>, None::<&[u8]>);
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<StringViewArray>().unwrap();
-                if let Some((bl, bh)) = array_str_view_minmax(a) {
-                    lo = Some(lo.map_or(bl, |c| if bl < c { bl } else { c }));
-                    hi = Some(hi.map_or(bh, |c| if bh > c { bh } else { c }));
-                }
-            }
-            Ok((None, lo.map(<[u8]>::to_vec), hi.map(<[u8]>::to_vec)))
-        }
-        DataType::BinaryView => {
-            let (mut lo, mut hi) = (None::<&[u8]>, None::<&[u8]>);
-            for b in batches {
-                let a = b.column(col_idx).as_any().downcast_ref::<BinaryViewArray>().unwrap();
-                if let Some((bl, bh)) = array_bin_view_minmax(a) {
-                    lo = Some(lo.map_or(bl, |c| if bl < c { bl } else { c }));
-                    hi = Some(hi.map_or(bh, |c| if bh > c { bh } else { c }));
-                }
-            }
-            Ok((None, lo.map(<[u8]>::to_vec), hi.map(<[u8]>::to_vec)))
-        }
-        other => Err(LakehouseError::InvalidInput(format!(
-            "cannot extract Iceberg v2 bounds for unsupported DataType: {other:?}"
-        ))),
-    }
-}
-
 /// Extracts Parquet `column_sizes`, `split_offsets`, and per-column Iceberg v2 counts & bounds
 /// directly from aligned normalized `batches` and `ArrowWriter::close()`'s [`ParquetMetaData`].
 pub fn extract_iceberg_file_stats(
@@ -363,30 +223,17 @@ pub fn extract_iceberg_file_stats(
     }
 
     let Some(first) = batches.first() else { return Ok(stats) };
-    let schema = first.schema();
-    if field_ids.len() != schema.fields().len() {
+    if field_ids.len() != first.schema().fields().len() {
         return Err(LakehouseError::InvalidInput(
             "field_ids length mismatch against aligned batch schema".into(),
         ));
     }
 
-    let total_rows: i64 = batches.iter().map(|b| b.num_rows() as i64).sum();
-    for (col_idx, (&field_id, field)) in field_ids.iter().zip(schema.fields().iter()).enumerate() {
-        let null_count: i64 = batches.iter().map(|b| b.column(col_idx).null_count() as i64).sum();
-        stats.value_counts.insert(field_id, total_rows);
-        stats.null_value_counts.insert(field_id, null_count);
-        let (nan_opt, lo_opt, hi_opt) =
-            extract_column_bounds(batches, col_idx, field.data_type())?;
-        if let Some(nans) = nan_opt {
-            stats.nan_value_counts.insert(field_id, nans);
-        }
-        if let Some(lo) = lo_opt {
-            stats.lower_bounds.insert(field_id, lo);
-        }
-        if let Some(hi) = hi_opt {
-            stats.upper_bounds.insert(field_id, hi);
-        }
+    let mut acc = StreamingStatsAcc::default();
+    for b in batches {
+        acc.update(b, field_ids)?;
     }
+    acc.apply_into_stats(&mut stats);
     Ok(stats)
 }
 

@@ -7,11 +7,14 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use deltaring_connector::{S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3EndpointSpec, TlsConfigSpec};
+use deltaring_connector::{
+    ConnectorError, S3AddressingStyle, S3AuthMode, S3CasHeaderMode, S3EndpointSpec, TlsConfigSpec,
+};
 
+use crate::common_util::{SingleFlightCache, DEFAULT_MAX_CACHE_TTL};
 use crate::error::LakehouseError;
 use crate::lakehouse::iceberg_rest_client::IcebergRestClient;
 use crate::lakehouse::s3_sync::{S3SyncBackend, S3SyncConfig};
@@ -57,16 +60,13 @@ impl VendedStorageOpts {
 
 /// Parses `s3://bucket/prefix` (also `s3a://`, `s3n://`) into `(bucket, prefix)`.
 pub fn parse_s3_location(location: &str) -> Option<(String, String)> {
-    let t = location.trim();
-    let rest = t
-        .strip_prefix("s3://")
-        .or_else(|| t.strip_prefix("s3a://"))
-        .or_else(|| t.strip_prefix("s3n://"))?;
-    let (bucket, prefix) = match rest.split_once('/') {
-        Some((b, p)) => (b.trim(), p.trim_matches('/')),
-        None => (rest.trim(), ""),
-    };
-    (!bucket.is_empty()).then(|| (bucket.to_string(), prefix.to_string()))
+    let parsed = url::Url::parse(location.trim()).ok()?;
+    if !matches!(parsed.scheme(), "s3" | "s3a" | "s3n") {
+        return None;
+    }
+    let bucket = parsed.host_str().filter(|b| !b.is_empty())?;
+    let prefix = parsed.path().trim_matches('/');
+    Some((bucket.to_string(), prefix.to_string()))
 }
 
 pub(crate) fn parse_vended_expires_at_ms(config: &BTreeMap<String, String>) -> Option<i64> {
@@ -151,11 +151,20 @@ pub fn build_vended_s3_backend(
     Ok(build_raw_vended_s3(location, config, opts)?.map(|be| Arc::new(be) as Arc<dyn SyncObjectBackend>))
 }
 
-#[derive(Debug)]
-struct VendedState {
-    inner: Arc<S3SyncBackend>,
-    expires_at_ms: Option<i64>,
-    generation: u64,
+#[derive(Clone, Debug)]
+struct CachedS3Backend(Arc<S3SyncBackend>);
+
+impl PartialEq for CachedS3Backend {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+fn expires_at_to_ttl(expires_at_ms: Option<i64>) -> Duration {
+    match expires_at_ms {
+        Some(e) => Duration::from_millis(e.saturating_sub(now_epoch_ms()).max(0) as u64),
+        None => DEFAULT_MAX_CACHE_TTL,
+    }
 }
 
 /// Self-refreshing vended-credentials S3 backend that tracks `s3.session-token-expires-at-ms`
@@ -167,8 +176,7 @@ pub(crate) struct VendedS3Backend {
     table: String,
     opts: VendedStorageOpts,
     root_uri: String,
-    state: Mutex<VendedState>,
-    refresh_lock: Mutex<()>,
+    cache: SingleFlightCache<CachedS3Backend>,
 }
 
 impl VendedS3Backend {
@@ -184,15 +192,18 @@ impl VendedS3Backend {
             return Ok(None);
         };
         let root_uri = be.root_uri().to_string();
-        let expires_at_ms = parse_vended_expires_at_ms(config);
+        let ttl = expires_at_to_ttl(parse_vended_expires_at_ms(config));
+        let cache = SingleFlightCache::new(Duration::from_millis(VENDED_REFRESH_SKEW_MS as u64));
+        cache
+            .get_or_refresh(|| Ok((CachedS3Backend(Arc::new(be)), ttl)))
+            .expect("infallible vended backend seed");
         Ok(Some(Arc::new(Self {
             client,
             namespace: namespace.into(),
             table: table.into(),
             opts,
             root_uri,
-            state: Mutex::new(VendedState { inner: Arc::new(be), expires_at_ms, generation: 0 }),
-            refresh_lock: Mutex::new(()),
+            cache,
         })))
     }
 
@@ -202,70 +213,49 @@ impl VendedS3Backend {
         config: &BTreeMap<String, String>,
     ) -> Result<(), LakehouseError> {
         if let Some(be) = build_raw_vended_s3(location, config, &self.opts)? {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.inner = Arc::new(be);
-            st.expires_at_ms = parse_vended_expires_at_ms(config);
-            st.generation = st.generation.wrapping_add(1);
+            let ttl = expires_at_to_ttl(parse_vended_expires_at_ms(config));
+            let arc = CachedS3Backend(Arc::new(be));
+            self.cache.invalidate();
+            self.cache
+                .get_or_refresh(|| Ok((arc, ttl)))
+                .expect("infallible vended backend update");
         }
         Ok(())
     }
 
-    fn reload_from_catalog(
-        &self,
-        failed_gen: u64,
-        for_expiry: bool,
-    ) -> Result<(Arc<S3SyncBackend>, u64), LakehouseError> {
-        let _guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-        {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let fresh_exp = st
-                .expires_at_ms
-                .is_none_or(|e| now_epoch_ms() + VENDED_REFRESH_SKEW_MS < e);
-            if st.generation != failed_gen && (!for_expiry || fresh_exp) {
-                return Ok((Arc::clone(&st.inner), st.generation));
-            }
-        }
+    fn fetch_from_catalog(&self) -> Result<(CachedS3Backend, Duration), ConnectorError> {
         let loaded = self
             .client
             .load_table(&self.namespace, &self.table)?
             .ok_or_else(|| {
-                LakehouseError::Transport(format!(
+                ConnectorError::Transport(format!(
                     "vended cred refresh: table '{}.{}' not found",
                     self.namespace, self.table
                 ))
             })?;
         let eff = loaded.effective_storage_config();
         let Some(be) = build_raw_vended_s3(&loaded.metadata.location, &eff, &self.opts)? else {
-            return Err(LakehouseError::Transport(
+            return Err(ConnectorError::Transport(
                 "vended cred refresh: load_table returned no S3 credentials".into(),
             ));
         };
-        let arc = Arc::new(be);
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.inner = Arc::clone(&arc);
-        st.expires_at_ms = parse_vended_expires_at_ms(&eff);
-        st.generation = st.generation.wrapping_add(1);
-        Ok((arc, st.generation))
-    }
-
-    fn current_or_refresh(&self) -> Result<(Arc<S3SyncBackend>, u64), LakehouseError> {
-        let (inner, exp, generation) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (Arc::clone(&st.inner), st.expires_at_ms, st.generation)
-        };
-        if exp.is_some_and(|e| now_epoch_ms() + VENDED_REFRESH_SKEW_MS >= e) {
-            return self.reload_from_catalog(generation, true);
-        }
-        Ok((inner, generation))
+        Ok((CachedS3Backend(Arc::new(be)), expires_at_to_ttl(parse_vended_expires_at_ms(&eff))))
     }
 
     fn exec<T>(&self, op: impl Fn(&S3SyncBackend) -> Result<T, LakehouseError>) -> Result<T, LakehouseError> {
-        let (be, generation) = self.current_or_refresh()?;
-        match op(be.as_ref()) {
+        let be = self
+            .cache
+            .get_or_refresh(|| self.fetch_from_catalog())
+            .map_err(LakehouseError::from)?;
+        match op(be.0.as_ref()) {
             Ok(v) => Ok(v),
             Err(e) if is_vended_expired_err(&e) => {
-                let (refreshed, _) = self.reload_from_catalog(generation, false)?;
-                op(refreshed.as_ref())
+                self.cache.invalidate_if_matches(&be);
+                let refreshed = self
+                    .cache
+                    .get_or_refresh(|| self.fetch_from_catalog())
+                    .map_err(LakehouseError::from)?;
+                op(refreshed.0.as_ref())
             }
             Err(e) => Err(e),
         }

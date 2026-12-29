@@ -37,34 +37,16 @@ fn first_nonempty_csv_line_utf8(raw: &[u8]) -> Result<Option<&str>, LakehouseErr
 }
 
 fn parse_csv_row_fields(line: &str, delim: u8) -> Vec<String> {
-    let bytes = line.as_bytes();
-    let (mut out, mut i) = (Vec::new(), 0usize);
-    loop {
-        if i >= bytes.len() { out.push(String::new()); break; }
-        if bytes[i] == b'"' {
-            i += 1;
-            let mut cell = String::new();
-            while i < bytes.len() {
-                if bytes[i] == b'"' {
-                    if bytes.get(i + 1) == Some(&b'"') { cell.push('"'); i += 2; }
-                    else { i += 1; break; }
-                } else {
-                    let ch = line[i..].chars().next().unwrap_or('\0');
-                    cell.push(ch); i += ch.len_utf8();
-                }
-            }
-            while i < bytes.len() && bytes[i] != delim { i += 1; }
-            out.push(cell);
-            if i < bytes.len() && bytes[i] == delim { i += 1; continue; }
-            break;
-        }
-        let start = i;
-        while i < bytes.len() && bytes[i] != delim { i += 1; }
-        out.push(line[start..i].trim().to_string());
-        if i < bytes.len() && bytes[i] == delim { i += 1; continue; }
-        break;
+    let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delim)
+        .has_headers(false)
+        .flexible(true)
+        .from_reader(line.as_bytes());
+    let mut rec = csv::StringRecord::new();
+    match rdr.read_record(&mut rec) {
+        Ok(true) => rec.iter().map(|s| s.trim().to_string()).collect(),
+        _ => Vec::new(),
     }
-    out
 }
 
 pub(crate) fn infer_csv_schema(raw: &[u8], delim: u8, has_header: bool) -> Result<SchemaRef, LakehouseError> {

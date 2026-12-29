@@ -232,20 +232,7 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
         if self.epoch_already_committed {
             return Ok(0);
         }
-        let check_mask = |mask: Option<&[bool]>, expected: usize| -> Result<(), ConnectorError> {
-            if let Some(m) = mask {
-                if m.len() != expected {
-                    return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-                }
-                if m.iter().any(|&c| !c) {
-                    return Err(ConnectorError::InvalidInput(format!(
-                        "OlapTableSink '{}' does not support partial-column masks (supports_partial_column_update = false)",
-                        self.table_id
-                    )));
-                }
-            }
-            Ok(())
-        };
+        let sink_label = format!("OlapTableSink '{}'", self.table_id);
         let payload_batch: Option<RecordBatch> = match op {
             SinkWriteOp::OrderedChangelog(cb) => {
                 if !self.has_unique_key {
@@ -254,7 +241,11 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
                         self.table_id
                     )));
                 }
-                check_mask(cb.changed_cols_mask.as_deref(), cb.batch.payload.num_columns())?;
+                crate::common_util::validate_full_column_mask(
+                    cb.changed_cols_mask.as_deref(),
+                    cb.batch.payload.num_columns(),
+                    &sink_label,
+                )?;
                 build_ordered_op_batch(cb, self.target_schema.as_ref())?
             }
             SinkWriteOp::Upsert { batch, changed_cols_mask } => {
@@ -264,7 +255,11 @@ impl<T: StarRocksTransport, D: OlapDdlExecutor> TransactionalTableSink for OlapT
                         self.table_id
                     )));
                 }
-                check_mask(changed_cols_mask, batch.num_columns())?;
+                crate::common_util::validate_full_column_mask(
+                    changed_cols_mask,
+                    batch.num_columns(),
+                    &sink_label,
+                )?;
                 if batch.num_rows() == 0 { None } else { Some(self.align_batch(batch)?) }
             }
             SinkWriteOp::Append(batch) => {

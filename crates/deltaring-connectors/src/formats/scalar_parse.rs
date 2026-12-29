@@ -1,11 +1,10 @@
 //! Pure Safe-Rust Strict Scalar Parsers & Formatters for Columnar Stream Codecs (`formats::scalar_parse`).
 //!
 //! Handles exact integer-only `Decimal128(p, s)` parsing/formatting, proleptic Gregorian ISO-8601
-//! `Date32`, `Time64(us)`, `Timestamp(s/ms/us/ns, tz)`, hex/base64 `BinaryView`, and JSON string escaping.
-
-use std::fmt::Write as _;
+//! `Date32`, `Time64(us)`, `Timestamp(s/ms/us/ns, tz)` via `chrono` + `deltaring_core`, and `hex`/`base64` `BinaryView`.
 
 use arrow_schema::TimeUnit;
+use chrono::{DateTime, NaiveTime, Timelike};
 pub(crate) use deltaring_core::{civil_from_days, days_from_civil, format_decimal128};
 
 use crate::auth_crypto::{base64_decode, hex_lower};
@@ -26,8 +25,8 @@ pub(crate) fn parse_date32(raw: &str) -> Option<i32> {
     days_from_civil(y, m, d)
 }
 
-/// Parses `HH:MM:SS[.fffffffff]` into `(h, m, s, nanos)`.
-fn parse_hms_frac_nanos(s: &str) -> Option<(u32, u32, u32, i64)> {
+/// Parses `HH:MM:SS[.fffffffff]` into `(seconds_from_midnight, nanos)` (strictly rejects `sec == 60`).
+fn parse_hms_frac_nanos(s: &str) -> Option<(u32, i64)> {
     let (hms, frac) = match s.split_once('.') {
         Some((l, r)) => (l, Some(r)),
         None => (s, None),
@@ -36,10 +35,11 @@ fn parse_hms_frac_nanos(s: &str) -> Option<(u32, u32, u32, i64)> {
     let h = parts.next()?.parse::<u32>().ok()?;
     let m = parts.next()?.parse::<u32>().ok()?;
     let sec = parts.next()?.parse::<u32>().ok()?;
-    if parts.next().is_some() || h > 23 || m > 59 || sec > 59 {
+    if parts.next().is_some() {
         return None;
     }
-    Some((h, m, sec, parse_frac_nanos(frac)?))
+    let t = NaiveTime::from_hms_nano_opt(h, m, sec, 0)?;
+    Some((t.num_seconds_from_midnight(), parse_frac_nanos(frac)?))
 }
 
 /// Parses `HH:MM:SS[.frac]` (or integer seconds) into `Time32(Second)`.
@@ -48,8 +48,8 @@ pub(crate) fn parse_time32_s(raw: &str) -> Option<i32> {
     if let Ok(sec) = s.parse::<i32>() {
         return (0..86_400).contains(&sec).then_some(sec);
     }
-    let (h, m, sec, _) = parse_hms_frac_nanos(s)?;
-    Some((h * 3600 + m * 60 + sec) as i32)
+    let (secs, _) = parse_hms_frac_nanos(s)?;
+    Some(secs as i32)
 }
 
 /// Parses `HH:MM:SS[.frac]` (or integer milliseconds) into `Time32(Millisecond)`.
@@ -58,8 +58,8 @@ pub(crate) fn parse_time32_ms(raw: &str) -> Option<i32> {
     if let Ok(ms) = s.parse::<i32>() {
         return (0..86_400_000).contains(&ms).then_some(ms);
     }
-    let (h, m, sec, ns) = parse_hms_frac_nanos(s)?;
-    Some(((h * 3600 + m * 60 + sec) * 1_000) as i32 + (ns / 1_000_000) as i32)
+    let (secs, ns) = parse_hms_frac_nanos(s)?;
+    Some((secs * 1_000) as i32 + (ns / 1_000_000) as i32)
 }
 
 /// Parses `HH:MM:SS[.fffffffff]` (or integer microseconds) into `Time64(Microsecond)`.
@@ -68,8 +68,8 @@ pub(crate) fn parse_time64_us(raw: &str) -> Option<i64> {
     if let Ok(us) = s.parse::<i64>() {
         return (0..86_400_000_000).contains(&us).then_some(us);
     }
-    let (h, m, sec, ns) = parse_hms_frac_nanos(s)?;
-    Some(i64::from(h * 3600 + m * 60 + sec) * 1_000_000 + ns / 1_000)
+    let (secs, ns) = parse_hms_frac_nanos(s)?;
+    Some(i64::from(secs) * 1_000_000 + ns / 1_000)
 }
 
 /// Parses `HH:MM:SS[.fffffffff]` (or integer nanoseconds) into `Time64(Nanosecond)`.
@@ -78,8 +78,8 @@ pub(crate) fn parse_time_ns(raw: &str) -> Option<i64> {
     if let Ok(ns) = s.parse::<i64>() {
         return (0..86_400_000_000_000).contains(&ns).then_some(ns);
     }
-    let (h, m, sec, ns) = parse_hms_frac_nanos(s)?;
-    Some(i64::from(h * 3600 + m * 60 + sec) * 1_000_000_000 + ns)
+    let (secs, ns) = parse_hms_frac_nanos(s)?;
+    Some(i64::from(secs) * 1_000_000_000 + ns)
 }
 
 fn parse_frac_nanos(frac: Option<&str>) -> Option<i64> {
@@ -96,35 +96,13 @@ fn parse_frac_nanos(frac: Option<&str>) -> Option<i64> {
     Some(ns)
 }
 
-fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
-    if tz.is_empty() || tz.eq_ignore_ascii_case("Z") {
-        return Some(0);
+fn scale_epoch_secs(total_secs: i64, ns: i64, unit: TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => Some(total_secs),
+        TimeUnit::Millisecond => total_secs.checked_mul(1_000)?.checked_add(ns / 1_000_000),
+        TimeUnit::Microsecond => total_secs.checked_mul(1_000_000)?.checked_add(ns / 1_000),
+        TimeUnit::Nanosecond => total_secs.checked_mul(1_000_000_000)?.checked_add(ns),
     }
-    let sign = match tz.as_bytes().first()? {
-        b'+' => 1i64,
-        b'-' => -1i64,
-        _ => return None,
-    };
-    let rest = &tz[1..];
-    if !rest.is_ascii() {
-        return None;
-    }
-    let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
-        if h.is_empty() || m.is_empty() || !h.bytes().all(|b| b.is_ascii_digit()) || !m.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
-    } else if rest.len() == 4 && rest.bytes().all(|b| b.is_ascii_digit()) {
-        (rest[..2].parse::<u32>().ok()?, rest[2..4].parse::<u32>().ok()?)
-    } else if rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit()) {
-        (rest.parse::<u32>().ok()?, 0u32)
-    } else {
-        return None;
-    };
-    if hh > 23 || mm > 59 {
-        return None;
-    }
-    Some(sign * (i64::from(hh) * 3600 + i64::from(mm) * 60))
 }
 
 /// Parses ISO-8601 `YYYY-MM-DD[T ]HH:MM:SS[.frac][Z|+HH[:MM]]` or raw integer into `unit`.
@@ -133,39 +111,60 @@ pub(crate) fn parse_timestamp(raw: &str, unit: TimeUnit) -> Option<i64> {
     if let Ok(v) = s.parse::<i64>() {
         return Some(v);
     }
+    if s.is_ascii() && s.len() >= 19 && !s.starts_with('-') {
+        let dt_opt = DateTime::parse_from_rfc3339(s).ok().or_else(|| {
+            let b = s.as_bytes();
+            let norm = if b.len() >= 24
+                && matches!(b[b.len() - 5], b'+' | b'-')
+                && b[b.len() - 4..].iter().all(u8::is_ascii_digit)
+            {
+                format!("{}:{}", &s[..s.len() - 2], &s[s.len() - 2..])
+            } else if b.len() >= 22
+                && matches!(b[b.len() - 3], b'+' | b'-')
+                && b[b.len() - 2..].iter().all(u8::is_ascii_digit)
+            {
+                format!("{s}:00")
+            } else if b[11..].iter().all(|&c| c.is_ascii_digit() || matches!(c, b':' | b'.')) {
+                format!("{s}Z")
+            } else {
+                return None;
+            };
+            DateTime::parse_from_rfc3339(&norm).ok()
+        });
+        if let Some(dt) = dt_opt {
+            if dt.nanosecond() >= 1_000_000_000 {
+                return None;
+            }
+            return scale_epoch_secs(dt.timestamp(), i64::from(dt.timestamp_subsec_nanos()), unit);
+        }
+    }
     let sep = s.find(['T', 't', ' '])?;
     let days = i64::from(parse_date32(&s[..sep])?);
     let time_tz = &s[sep + 1..];
-    let (time_part, tz_part) = if let Some(stripped) = time_tz.strip_suffix(['Z', 'z']) {
-        (stripped, "Z")
+    let (time_part, tz_secs) = if let Some(stripped) = time_tz.strip_suffix(['Z', 'z']) {
+        (stripped, 0i64)
     } else if let Some(idx) = time_tz.rfind(['+', '-']) {
-        (&time_tz[..idx], &time_tz[idx..])
+        let tz = &time_tz[idx..];
+        let sign = if tz.starts_with('+') { 1i64 } else { -1i64 };
+        let rest = &tz[1..];
+        if !rest.is_ascii() { return None; }
+        let (hh, mm) = if let Some((h, m)) = rest.split_once(':') {
+            (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)
+        } else if rest.len() == 4 {
+            (rest[..2].parse::<u32>().ok()?, rest[2..4].parse::<u32>().ok()?)
+        } else if rest.len() == 2 {
+            (rest.parse::<u32>().ok()?, 0u32)
+        } else {
+            return None;
+        };
+        if hh > 23 || mm > 59 { return None; }
+        (&time_tz[..idx], sign * (i64::from(hh) * 3600 + i64::from(mm) * 60))
     } else {
-        (time_tz, "")
+        (time_tz, 0i64)
     };
-    let tz_secs = parse_tz_offset_secs(tz_part)?;
-    let (hms, frac) = match time_part.split_once('.') {
-        Some((l, r)) => (l, Some(r)),
-        None => (time_part, None),
-    };
-    let mut parts = hms.split(':');
-    let h = parts.next()?.parse::<u32>().ok()?;
-    let m = parts.next()?.parse::<u32>().ok()?;
-    let sec = parts.next()?.parse::<u32>().ok()?;
-    if parts.next().is_some() || h > 23 || m > 59 || sec > 59 {
-        return None;
-    }
-    let ns = parse_frac_nanos(frac)?;
-    let total_secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(h * 3600 + m * 60 + sec))?
-        .checked_sub(tz_secs)?;
-    match unit {
-        TimeUnit::Second => Some(total_secs),
-        TimeUnit::Millisecond => total_secs.checked_mul(1_000)?.checked_add(ns / 1_000_000),
-        TimeUnit::Microsecond => total_secs.checked_mul(1_000_000)?.checked_add(ns / 1_000),
-        TimeUnit::Nanosecond => total_secs.checked_mul(1_000_000_000)?.checked_add(ns),
-    }
+    let (secs_of_day, ns) = parse_hms_frac_nanos(time_part)?;
+    let total_secs = days.checked_mul(86_400)?.checked_add(i64::from(secs_of_day))?.checked_sub(tz_secs)?;
+    scale_epoch_secs(total_secs, ns, unit)
 }
 
 /// Exact integer-only `Decimal128(precision, scale)` parser (rejects `NaN`/`Inf`/precision overflow).
@@ -216,43 +215,25 @@ pub(crate) fn format_date32(days: i32) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-pub(crate) fn format_time_s(s: i32) -> String {
-    let sign = if s < 0 { "-" } else { "" };
-    let abs = s.unsigned_abs();
-    format!("{sign}{:02}:{:02}:{:02}", abs / 3600, (abs % 3600) / 60, abs % 60)
-}
-
-pub(crate) fn format_time_ms(ms: i32) -> String {
-    let sign = if ms < 0 { "-" } else { "" };
-    let abs = ms.unsigned_abs();
-    let (secs, rem) = (abs / 1_000, abs % 1_000);
+fn format_signed_time(total: i64, div: u64, width: usize) -> String {
+    let sign = if total < 0 { "-" } else { "" };
+    let abs = total.unsigned_abs();
+    let (secs, rem) = (abs / div, abs % div);
     if rem == 0 {
         format!("{sign}{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
     } else {
-        format!("{sign}{:02}:{:02}:{:02}.{rem:03}", secs / 3600, (secs % 3600) / 60, secs % 60)
+        format!("{sign}{:02}:{:02}:{:02}.{rem:0width$}", secs / 3600, (secs % 3600) / 60, secs % 60)
     }
 }
+
+pub(crate) fn format_time_s(s: i32) -> String { format_signed_time(i64::from(s), 1, 0) }
+pub(crate) fn format_time_ms(ms: i32) -> String { format_signed_time(i64::from(ms), 1_000, 3) }
+pub(crate) fn format_time_ns(ns: i64) -> String { format_signed_time(ns, 1_000_000_000, 9) }
 
 pub(crate) fn format_time64_us(us: i64) -> String {
-    let secs = us.div_euclid(1_000_000);
-    let rem_us = us.rem_euclid(1_000_000);
+    let (secs, rem_us) = (us.div_euclid(1_000_000), us.rem_euclid(1_000_000));
     let (hh, mm, ss) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if rem_us == 0 {
-        format!("{hh:02}:{mm:02}:{ss:02}")
-    } else {
-        format!("{hh:02}:{mm:02}:{ss:02}.{rem_us:06}")
-    }
-}
-
-pub(crate) fn format_time_ns(ns: i64) -> String {
-    let sign = if ns < 0 { "-" } else { "" };
-    let abs = ns.unsigned_abs();
-    let (secs, rem) = (abs / 1_000_000_000, abs % 1_000_000_000);
-    if rem == 0 {
-        format!("{sign}{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
-    } else {
-        format!("{sign}{:02}:{:02}:{:02}.{rem:09}", secs / 3600, (secs % 3600) / 60, secs % 60)
-    }
+    if rem_us == 0 { format!("{hh:02}:{mm:02}:{ss:02}") } else { format!("{hh:02}:{mm:02}:{ss:02}.{rem_us:06}") }
 }
 
 /// Formats a timestamp, truncating `Nanosecond` precision down to microseconds (Euclidean floor).
@@ -271,8 +252,7 @@ pub(crate) fn format_timestamp(val: i64, unit: TimeUnit, has_tz: bool) -> String
         TimeUnit::Microsecond => (val.div_euclid(1_000_000), val.rem_euclid(1_000_000) as u32, 6),
         TimeUnit::Nanosecond => (val.div_euclid(1_000_000_000), val.rem_euclid(1_000_000_000) as u32, 9),
     };
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400) as u32;
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400) as u32);
     let (y, m, d) = civil_from_days(days);
     let (hh, mm, ss) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let z = if has_tz { "Z" } else { "" };
@@ -283,63 +263,13 @@ pub(crate) fn format_timestamp(val: i64, unit: TimeUnit, has_tz: bool) -> String
     }
 }
 
-/// Parses hex (`\x...` / `0x...` / plain even-length hex) or standard Base64 into bytes.
+/// Parses hex (`\x...` / `0x...`) or standard Base64 into bytes.
 pub(crate) fn parse_binary_text(raw: &str) -> Option<Vec<u8>> {
     let s = raw.trim();
-    if let Some(hex) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("0x")).or_else(|| s.strip_prefix("0X")) {
-        return decode_hex_strict(hex);
+    if let Some(h) = s.strip_prefix("\\x").or_else(|| s.strip_prefix("0x")).or_else(|| s.strip_prefix("0X")) {
+        return hex::decode(h).ok();
     }
     base64_decode(s).ok()
-}
-
-pub(crate) fn decode_hex_strict(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    let b = hex.as_bytes();
-    let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.as_chunks::<2>().0 {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push((hi << 4) | lo);
-    }
-    Some(out)
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-/// Writes an RFC 8259 JSON-escaped quoted string directly into `out` (zero intermediate allocation).
-pub(crate) fn write_json_escaped_str(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\x08' => out.extend_from_slice(b"\\b"),
-            '\x0c' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                let mut tmp = String::new();
-                let _ = write!(&mut tmp, "\\u{:04x}", c as u32);
-                out.extend_from_slice(tmp.as_bytes());
-            }
-            c => {
-                let mut buf = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
 }
 
 pub(crate) fn format_binary_hex(bytes: &[u8]) -> String {

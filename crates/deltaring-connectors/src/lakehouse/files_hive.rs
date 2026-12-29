@@ -23,6 +23,7 @@ use arrow_array::{
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::take::take_record_batch;
+use chrono::{NaiveTime, Timelike};
 use deltaring_core::{civil_from_days, days_from_civil, format_decimal128, DeltaBatch};
 
 use crate::auth_crypto::hex_lower;
@@ -34,21 +35,7 @@ pub const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
 /// Decodes RFC 3986 percent-encoded bytes (`%2F`, `%3D`, `%25`, etc.) back to UTF-8 text.
 pub fn uri_decode_component(raw: &str) -> String {
-    let (bytes, mut out, mut i) = (raw.as_bytes(), Vec::with_capacity(raw.len()), 0usize);
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
-                out.push((hi << 4) | lo); i += 3; continue;
-            }
-        }
-        out.push(bytes[i]); i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-}
-
-#[inline]
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None }
+    percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned()
 }
 
 /// Formats Arrow `Date32` days since Unix epoch into ISO-8601 `YYYY-MM-DD`.
@@ -341,28 +328,41 @@ fn split_iso_tz_offset(raw: &str) -> Option<(&str, i64)> {
     Some((body, sign * (tz_h * 3600 + tz_m * 60)))
 }
 
+fn scale_epoch_secs(total: i64, ns: i64, unit: TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => Some(total),
+        TimeUnit::Millisecond => total.checked_mul(1_000)?.checked_add(ns / 1_000_000),
+        TimeUnit::Microsecond => total.checked_mul(1_000_000)?.checked_add(ns / 1_000),
+        TimeUnit::Nanosecond => total.checked_mul(1_000_000_000)?.checked_add(ns),
+    }
+}
+
 fn parse_timestamp_iso(raw: &str, unit: TimeUnit) -> Option<i64> {
     let s = raw.trim();
     if let Ok(v) = s.parse::<i64>() { return Some(v); }
+    if !s.starts_with('-') {
+        if let Some(dt) = crate::lakehouse::s3_sigv4::parse_iso8601_dt(s) {
+            return (dt.nanosecond() < 1_000_000_000)
+                .then(|| scale_epoch_secs(dt.timestamp(), i64::from(dt.timestamp_subsec_nanos()), unit))
+                .flatten();
+        }
+    }
     let sep = s.find(['T', 't', ' '])?;
     let days = i64::from(parse_date32_iso(&s[..sep])?);
     let (time_no_tz, tz_offset_secs) = split_iso_tz_offset(&s[sep + 1..])?;
     let (hms, frac) = time_no_tz.split_once('.').map_or((time_no_tz, None), |(l, r)| (l, Some(r)));
     let mut p = hms.split(':');
     let (h, m, sec) = (p.next()?.parse::<u32>().ok()?, p.next()?.parse::<u32>().ok()?, p.next()?.parse::<u32>().ok()?);
-    if p.next().is_some() || h > 23 || m > 59 || sec > 59 { return None; }
+    if p.next().is_some() { return None; }
+    let t = NaiveTime::from_hms_nano_opt(h, m, sec, 0)?;
     let mut ns = 0i64;
     if let Some(f) = frac {
         if f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()) { return None; }
         let mut sc = 100_000_000i64;
         for b in f.bytes().take(9) { ns += i64::from(b - b'0') * sc; sc /= 10; }
     }
-    let total = days.checked_mul(86_400)?.checked_add(i64::from(h * 3600 + m * 60 + sec))?.checked_sub(tz_offset_secs)?;
-    match unit {
-        TimeUnit::Second => Some(total), TimeUnit::Millisecond => total.checked_mul(1_000)?.checked_add(ns / 1_000_000),
-        TimeUnit::Microsecond => total.checked_mul(1_000_000)?.checked_add(ns / 1_000),
-        TimeUnit::Nanosecond => total.checked_mul(1_000_000_000)?.checked_add(ns),
-    }
+    let total = days.checked_mul(86_400)?.checked_add(i64::from(t.num_seconds_from_midnight()))?.checked_sub(tz_offset_secs)?;
+    scale_epoch_secs(total, ns, unit)
 }
 
 fn parse_decimal128_exact(raw: &str, precision: u8, scale: i8) -> Option<i128> {

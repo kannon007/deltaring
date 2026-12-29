@@ -9,11 +9,12 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use deltaring_connector::{S3AuthMode, S3EndpointSpec, TlsConfigSpec};
 
+use crate::common_util::{SingleFlightCache, DEFAULT_MAX_CACHE_TTL};
 use crate::error::LakehouseError;
 use crate::http_sync::{uri_encode_component, HttpAuth, HttpClientConfig, HttpMethod, SyncHttpClient};
 pub use crate::lakehouse::s3_auth_parse::{AwsCredentials, S3CredEndpoints};
@@ -21,17 +22,11 @@ pub(crate) use crate::lakehouse::s3_auth_parse::{
     parse_aws_credentials_ini, parse_metadata_creds_json, static_creds_from_parts, CachedAwsCreds,
     S3CredParams, ANONYMOUS_FALLBACK_TTL_SECS, REFRESH_SKEW_SECS,
 };
-use crate::lakehouse::s3_sigv4::{extract_xml_tag, parse_iso8601_ms, xml_unescape};
+use crate::lakehouse::s3_sigv4::parse_sts_credentials_xml;
 
 const DEFAULT_IMDS_BASE: &str = "http://169.254.169.254";
 const DEFAULT_ECS_BASE: &str = "http://169.254.170.2";
 const IMDS_TOKEN_TTL_SECS: &str = "21600";
-
-#[derive(Default, Debug)]
-struct CredCacheState {
-    entry: Option<CachedAwsCreds>,
-    generation: u64,
-}
 
 #[derive(Clone, Debug)]
 struct ProviderInner {
@@ -44,8 +39,7 @@ struct ProviderInner {
 #[derive(Clone, Debug)]
 pub struct S3CredProvider {
     inner: Arc<ProviderInner>,
-    cache: Arc<Mutex<CredCacheState>>,
-    refresh_lock: Arc<Mutex<()>>,
+    cache: SingleFlightCache<Option<AwsCredentials>>,
 }
 
 impl S3CredProvider {
@@ -91,8 +85,7 @@ impl S3CredProvider {
         })?;
         Ok(Self {
             inner: Arc::new(ProviderInner { params, sts_http, meta_http }),
-            cache: Arc::new(Mutex::new(CredCacheState::default())),
-            refresh_lock: Arc::new(Mutex::new(())),
+            cache: SingleFlightCache::new(Duration::ZERO),
         })
     }
 
@@ -125,43 +118,21 @@ impl S3CredProvider {
         if self.inner.params.auth_mode == S3AuthMode::Anonymous {
             return Ok(None);
         }
-        let now = now_unix_secs();
-        {
-            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref entry) = guard.entry {
-                if entry.refresh_at_secs.is_none_or(|refresh_at| now < refresh_at) {
-                    return Ok(entry.creds.clone());
-                }
-            }
-        }
-        let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let pre_fetch_gen = {
-            let now2 = now_unix_secs();
-            let guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref entry) = guard.entry {
-                if entry.refresh_at_secs.is_none_or(|refresh_at| now2 < refresh_at) {
-                    return Ok(entry.creds.clone());
-                }
-            }
-            guard.generation
-        };
-        let fresh = self.fetch_fresh()?;
-        let out = fresh.creds.clone();
-        {
-            let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.generation == pre_fetch_gen {
-                guard.entry = Some(fresh);
-                guard.generation = guard.generation.wrapping_add(1);
-            }
-        }
-        Ok(out)
+        self.cache
+            .get_or_refresh(|| {
+                let fresh = self.fetch_fresh().map_err(deltaring_connector::ConnectorError::from)?;
+                let ttl = match fresh.refresh_at_secs {
+                    Some(refresh_at) => Duration::from_secs(refresh_at.saturating_sub(now_unix_secs()).max(0) as u64),
+                    None => DEFAULT_MAX_CACHE_TTL,
+                };
+                Ok((fresh.creds, ttl))
+            })
+            .map_err(LakehouseError::from)
     }
 
     /// Evicts cached credentials so the next [`Self::resolve`] forces a fresh fetch (e.g. `401`/`403`).
     pub fn invalidate(&self) {
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.entry = None;
-        guard.generation = guard.generation.wrapping_add(1);
+        self.cache.invalidate();
     }
 
     fn get_env(&self, key: &str) -> Option<String> {
@@ -234,12 +205,15 @@ impl S3CredProvider {
         let sts_url = self.inner.params.endpoints.sts_endpoint.clone()
             .or_else(|| self.get_env("AWS_STS_ENDPOINT_URL"))
             .unwrap_or_else(|| format!("https://sts.{}.amazonaws.com/", self.inner.params.region));
-        let enc_jwt = uri_encode_component(jwt);
+        let enc_jwt = form_urlencoded::byte_serialize(jwt.as_bytes()).collect::<String>();
         let secrets = [jwt, enc_jwt.as_str()];
-        let body = format!(
-            "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={enc_jwt}",
-            uri_encode_component(&role_arn), uri_encode_component(&sess),
-        );
+        let body = form_urlencoded::Serializer::new(String::new())
+            .append_pair("Action", "AssumeRoleWithWebIdentity")
+            .append_pair("Version", "2011-06-15")
+            .append_pair("RoleArn", &role_arn)
+            .append_pair("RoleSessionName", &sess)
+            .append_pair("WebIdentityToken", jwt)
+            .finish();
         let resp = self.inner.sts_http.send(
             HttpMethod::Post, &sts_url, &HttpAuth::None,
             &[("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "text/xml")], body.as_bytes(),
@@ -249,20 +223,14 @@ impl S3CredProvider {
             return Err(LakehouseError::Transport(format!("STS AssumeRoleWithWebIdentity HTTP {}: {snip}", resp.status)));
         }
         let xml = resp.body_lossy();
-        let block = extract_xml_tag(&xml, "Credentials").unwrap_or(&xml);
-        let ak = extract_xml_tag(block, "AccessKeyId").map(xml_unescape)
-            .ok_or_else(|| LakehouseError::Transport("STS response missing AccessKeyId".into()))?;
-        let sk = extract_xml_tag(block, "SecretAccessKey").map(xml_unescape)
-            .ok_or_else(|| LakehouseError::Transport("STS response missing SecretAccessKey".into()))?;
-        let st = extract_xml_tag(block, "SessionToken").map(xml_unescape).filter(|s| !s.is_empty());
-        let raw_exp = extract_xml_tag(block, "Expiration")
-            .ok_or_else(|| LakehouseError::Transport("STS response missing Expiration".into()))?;
-        let exp_ms = parse_iso8601_ms(raw_exp).ok_or_else(|| {
-            LakehouseError::Transport(format!("STS response unparseable Expiration '{raw_exp}'"))
-        })?;
+        let parsed = parse_sts_credentials_xml(&xml)?;
         Ok(CachedAwsCreds {
-            creds: Some(AwsCredentials { access_key: ak, secret_key: sk, session_token: st }),
-            refresh_at_secs: Some((exp_ms / 1000).saturating_sub(REFRESH_SKEW_SECS)),
+            creds: Some(AwsCredentials {
+                access_key: parsed.access_key,
+                secret_key: parsed.secret_key,
+                session_token: parsed.session_token,
+            }),
+            refresh_at_secs: Some((parsed.expiration_ms / 1000).saturating_sub(REFRESH_SKEW_SECS)),
         })
     }
 

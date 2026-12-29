@@ -323,54 +323,66 @@ fn split_unique_addrs(raw: &str) -> Vec<String> {
 
 fn sanitize_endpoint(raw: &str, default_http_scheme: bool) -> (String, String, Vec<String>) {
     let t = raw.trim();
-    let (no_frag, frag) = t.split_once('#').map_or((t, None), |(a, b)| (a, Some(b)));
-    let (no_query, query) = no_frag.split_once('?').map_or((no_frag, None), |(a, b)| (a, Some(b)));
-    let (sch_prefix, after_sch) = match no_query.split_once("://") {
-        Some((sch, rest)) => (format!("{sch}://"), rest),
-        None if default_http_scheme => ("http://".to_string(), no_query),
-        None => (String::new(), no_query),
+    let has_scheme = t.contains("://");
+    let cand = if has_scheme {
+        t.to_string()
+    } else if default_http_scheme {
+        format!("http://{t}")
+    } else {
+        format!("mysql://{t}")
     };
-    let (raw_auth, path) = after_sch.find('/').map_or((after_sch, ""), |i| (&after_sch[..i], &after_sch[i..]));
-    let (userinfo, hostport) = raw_auth.rsplit_once('@').map_or((None, raw_auth), |(u, hp)| (Some(u), hp));
     let mut secrets = Vec::new();
-    if userinfo.is_some() || query.is_some() || frag.is_some() {
+    let Ok(parsed) = url::Url::parse(&cand) else {
+        if t.contains('@') || t.contains('?') || t.contains('#') {
+            secrets.push(t.to_string());
+        }
+        return ("<invalid-endpoint>".into(), String::new(), secrets);
+    };
+    let has_user = !parsed.username().is_empty() || parsed.password().is_some();
+    if has_user || parsed.query().is_some() || parsed.fragment().is_some() {
         secrets.push(t.to_string());
     }
-    if let Some(u) = userinfo.filter(|u| !u.is_empty()) {
-        secrets.extend([format!("{u}@"), u.to_string(), base64_encode(u.as_bytes())]);
-        if let Some((_, pw)) = u.split_once(':').filter(|(_, pw)| !pw.is_empty()) {
+    if has_user {
+        let userinfo = match parsed.password() {
+            Some(pw) => format!("{}:{pw}", parsed.username()),
+            None => parsed.username().to_string(),
+        };
+        if !userinfo.is_empty() {
+            secrets.extend([format!("{userinfo}@"), userinfo.clone(), base64_encode(userinfo.as_bytes())]);
+        }
+        if let Some(pw) = parsed.password().filter(|p| !p.is_empty()) {
             secrets.push(pw.to_string());
         }
     }
-    if let Some(q) = query.filter(|q| !q.is_empty()) {
+    if let Some(q) = parsed.query().filter(|q| !q.is_empty()) {
         secrets.extend([format!("?{q}"), q.to_string()]);
-        for pair in q.split('&') {
-            if let Some((k, v)) = pair.split_once('=').filter(|(_, v)| !v.is_empty()) {
-                secrets.push(pair.to_string());
-                let kl = k.to_ascii_lowercase();
-                if v.len() >= 4 || ["token", "key", "secret", "pass", "auth", "pwd"].iter().any(|w| kl.contains(w)) {
-                    secrets.push(v.to_string());
-                }
+        for (k, v) in parsed.query_pairs() {
+            if v.is_empty() { continue; }
+            let kl = k.to_ascii_lowercase();
+            if v.len() >= 4 || ["token", "key", "secret", "pass", "auth", "pwd"].iter().any(|w| kl.contains(w)) {
+                secrets.push(v.into_owned());
             }
         }
     }
-    if let Some(f) = frag.filter(|f| !f.is_empty()) {
+    if let Some(f) = parsed.fragment().filter(|f| !f.is_empty()) {
         secrets.push(format!("#{f}"));
         if f.len() >= 4 {
             secrets.push(f.to_string());
         }
     }
-    let safe_hp = if hostport.is_empty() { "<invalid-endpoint>" } else { hostport };
-    let display = if default_http_scheme {
-        let clean = format!("{sch_prefix}{safe_hp}{}", path.trim_end_matches('/'));
-        match parse_http_url(&clean) {
-            Ok(p) => format!("{}://{}{}", p.scheme.as_str(), p.host_header, p.path_and_query.trim_end_matches('/')),
-            Err(_) => clean,
-        }
-    } else {
-        format!("{sch_prefix}{safe_hp}")
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return ("<invalid-endpoint>".into(), String::new(), secrets);
     };
-    (display, hostport.to_string(), secrets)
+    let port_sfx = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+    let hostport = format!("{host}{port_sfx}");
+    let display = if default_http_scheme {
+        format!("{}://{hostport}{}", parsed.scheme(), parsed.path().trim_end_matches('/'))
+    } else if has_scheme {
+        format!("{}://{hostport}", parsed.scheme())
+    } else {
+        hostport.clone()
+    };
+    (display, hostport, secrets)
 }
 
 fn scrub_endpoint_err(err: String, secrets: &[String], scrub: &dyn Fn(String) -> String) -> String {

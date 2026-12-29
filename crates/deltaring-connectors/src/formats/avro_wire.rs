@@ -14,6 +14,7 @@ pub(super) use super::avro_schema::{
 use super::columnar::{ColumnBuilder, RowBatchBuilder};
 use super::sr_cache::resolve_wire_to_arrow_indices;
 use super::{extract_pk_key_bytes, scalar_parse as sp, EncodedMessage, StreamFormatCodec};
+use crate::common_util::write_json_escaped_str;
 const MAX_AVRO_DEPTH: usize = 32;
 const MAX_AVRO_ITEMS: usize = 1_000_000;
 const MAX_AVRO_JSON_BYTES: usize = 1024 * 1024;
@@ -38,7 +39,6 @@ impl AvroWireCodec {
     pub fn schema_json(&self) -> &str { &self.schema_json }
     pub fn record_name(&self) -> &str { &self.record_name }
     pub fn arrow_schema(&self) -> SchemaRef { Arc::clone(&self.arrow_schema) }
-    pub fn default_arrow_schema(&self) -> Result<SchemaRef, ConnectorError> { Ok(self.arrow_schema()) }
     pub(crate) fn map_avro_to_target(&self, target: &SchemaRef) -> Vec<Option<usize>> {
         let wire_names: Vec<&str> = self.fields.iter().map(|(n, _)| n.as_str()).collect();
         resolve_wire_to_arrow_indices(&wire_names, target.as_ref())
@@ -180,16 +180,16 @@ fn write_atom_json(out: &mut Vec<u8>, atom: AvroAtom<'_>) -> bool {
         AvroAtom::F64(v) => if v.is_finite() { let _ = write!(&mut t, "{v}"); out.extend_from_slice(t.as_bytes()); } else { out.extend_from_slice(b"null"); },
         AvroAtom::Str(s) => {
             if out.len().saturating_add(s.len()).saturating_add(2) > MAX_AVRO_JSON_BYTES { return false; }
-            sp::write_json_escaped_str(out, s);
+            write_json_escaped_str(out, s);
         }
         AvroAtom::Bytes(b) => {
             if out.len().saturating_add(b.len().saturating_mul(2)).saturating_add(2) > MAX_AVRO_JSON_BYTES { return false; }
-            sp::write_json_escaped_str(out, &sp::format_binary_hex(&b));
+            write_json_escaped_str(out, &sp::format_binary_hex(&b));
         }
-        AvroAtom::Date(d) => sp::write_json_escaped_str(out, &sp::format_date32(d)),
-        AvroAtom::TimeUs(u) => sp::write_json_escaped_str(out, &sp::format_time64_us(u)),
-        AvroAtom::Ts(v, u) => sp::write_json_escaped_str(out, &sp::format_timestamp(v, u, true)),
-        AvroAtom::Dec(v, _, s) => sp::write_json_escaped_str(out, &sp::format_decimal128(v, s)),
+        AvroAtom::Date(d) => write_json_escaped_str(out, &sp::format_date32(d)),
+        AvroAtom::TimeUs(u) => write_json_escaped_str(out, &sp::format_time64_us(u)),
+        AvroAtom::Ts(v, u) => write_json_escaped_str(out, &sp::format_timestamp(v, u, true)),
+        AvroAtom::Dec(v, _, s) => write_json_escaped_str(out, &sp::format_decimal128(v, s)),
     }
     out.len() <= MAX_AVRO_JSON_BYTES
 }
@@ -226,14 +226,14 @@ fn decode_to_json(b: &[u8], p: &mut usize, ty: &AvroType, out: &mut Vec<u8>, d: 
         AvroType::Map(vt) => decode_blocks(b, p, bg, out, b'{', b'}', |b, p, o, bg| {
             let Some(k) = take_bytes(b, p).and_then(|s| std::str::from_utf8(s).ok()) else { return false; };
             if o.len().saturating_add(k.len()).saturating_add(3) > MAX_AVRO_JSON_BYTES { return false; }
-            sp::write_json_escaped_str(o, k); o.push(b':');
+            write_json_escaped_str(o, k); o.push(b':');
             decode_to_json(b, p, vt, o, d + 1, bg)
         }),
         AvroType::Record(fs) => {
             out.push(b'{');
             for (i, (n, t)) in fs.iter().enumerate() {
                 if i > 0 { out.push(b','); }
-                sp::write_json_escaped_str(out, n); out.push(b':');
+                write_json_escaped_str(out, n); out.push(b':');
                 if out.len() > MAX_AVRO_JSON_BYTES || !decode_to_json(b, p, t, out, d + 1, bg) { return false; }
             }
             out.push(b'}');
@@ -242,33 +242,34 @@ fn decode_to_json(b: &[u8], p: &mut usize, ty: &AvroType, out: &mut Vec<u8>, d: 
         other => decode_atom(b, p, other).is_some_and(|a| write_atom_json(out, a)),
     }
 }
+fn read_block_header(b: &[u8], p: &mut usize, bg: &mut usize) -> Option<(usize, Option<usize>)> {
+    let c = read_zz_i64(b, p)?;
+    if c == 0 { return Some((0, None)); }
+    let (n, expected_bytes) = if c < 0 {
+        let sz = usize::try_from(read_zz_i64(b, p)?).ok()?;
+        let u = usize::try_from(c.checked_neg()?).ok()?;
+        if p.checked_add(sz).is_none_or(|end| end > b.len()) { return None; }
+        (u, Some(sz))
+    } else {
+        (usize::try_from(c).ok()?, None)
+    };
+    *bg = bg.checked_sub(n)?;
+    Some((n, expected_bytes))
+}
 fn decode_blocks(b: &[u8], p: &mut usize, bg: &mut usize, out: &mut Vec<u8>, open: u8, close: u8, mut f: impl FnMut(&[u8], &mut usize, &mut Vec<u8>, &mut usize) -> bool) -> bool {
     out.push(open);
     if out.len() > MAX_AVRO_JSON_BYTES { return false; }
     let mut first = true;
     loop {
-        let Some(c) = read_zz_i64(b, p) else { return false; };
-        if c == 0 { break; }
-        let (n, expected_bytes) = if c < 0 {
-            let Some(sz) = read_zz_i64(b, p).and_then(|s| usize::try_from(s).ok()) else { return false; };
-            let Some(u) = c.checked_neg().and_then(|v| usize::try_from(v).ok()) else { return false; };
-            if p.checked_add(sz).is_none_or(|end| end > b.len()) { return false; }
-            (u, Some(sz))
-        } else {
-            let Some(u) = usize::try_from(c).ok() else { return false; };
-            (u, None)
-        };
-        if n > *bg { return false; }
-        *bg -= n;
+        let Some((n, expected_bytes)) = read_block_header(b, p, bg) else { return false; };
+        if n == 0 { break; }
         let block_start = *p;
         for _ in 0..n {
             if !first { out.push(b','); }
             first = false;
             if !f(b, p, out, bg) || out.len() > MAX_AVRO_JSON_BYTES { return false; }
         }
-        if let Some(sz) = expected_bytes {
-            if p.saturating_sub(block_start) != sz { return false; }
-        }
+        if expected_bytes.is_some_and(|sz| p.saturating_sub(block_start) != sz) { return false; }
     }
     out.push(close);
     out.len() <= MAX_AVRO_JSON_BYTES
@@ -290,24 +291,11 @@ fn skip_avro_value(b: &[u8], p: &mut usize, ty: &AvroType, d: usize, bg: &mut us
 }
 fn skip_blocks(b: &[u8], p: &mut usize, bg: &mut usize, mut f: impl FnMut(&[u8], &mut usize, &mut usize) -> bool) -> bool {
     loop {
-        let Some(c) = read_zz_i64(b, p) else { return false; };
-        if c == 0 { break; }
-        let (n, expected_bytes) = if c < 0 {
-            let Some(sz) = read_zz_i64(b, p).and_then(|s| usize::try_from(s).ok()) else { return false; };
-            let Some(u) = c.checked_neg().and_then(|v| usize::try_from(v).ok()) else { return false; };
-            if p.checked_add(sz).is_none_or(|end| end > b.len()) { return false; }
-            (u, Some(sz))
-        } else {
-            let Some(u) = usize::try_from(c).ok() else { return false; };
-            (u, None)
-        };
-        if n > *bg { return false; }
-        *bg -= n;
+        let Some((n, expected_bytes)) = read_block_header(b, p, bg) else { return false; };
+        if n == 0 { break; }
         let block_start = *p;
         for _ in 0..n { if !f(b, p, bg) { return false; } }
-        if let Some(sz) = expected_bytes {
-            if p.saturating_sub(block_start) != sz { return false; }
-        }
+        if expected_bytes.is_some_and(|sz| p.saturating_sub(block_start) != sz) { return false; }
     }
     true
 }

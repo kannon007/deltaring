@@ -184,43 +184,31 @@ pub fn parse_olap_describe_table_with_meta(
 
 fn non_null_placeholder_array(dt: &DataType, rows: usize) -> Result<ArrayRef, LakehouseError> {
     use DataType as D;
+    macro_rules! ph { ($ty:ty, $val:expr) => { Arc::new(<$ty>::from(vec![$val; rows])) }; }
     Ok(match dt {
-        D::Boolean => Arc::new(BooleanArray::from(vec![false; rows])),
-        D::Int8 => Arc::new(Int8Array::from(vec![0i8; rows])),
-        D::Int16 => Arc::new(Int16Array::from(vec![0i16; rows])),
-        D::Int32 => Arc::new(Int32Array::from(vec![0i32; rows])),
-        D::Int64 => Arc::new(Int64Array::from(vec![0i64; rows])),
-        D::UInt8 => Arc::new(UInt8Array::from(vec![0u8; rows])),
-        D::UInt16 => Arc::new(UInt16Array::from(vec![0u16; rows])),
-        D::UInt32 => Arc::new(UInt32Array::from(vec![0u32; rows])),
-        D::UInt64 => Arc::new(UInt64Array::from(vec![0u64; rows])),
-        D::Float32 => Arc::new(Float32Array::from(vec![0.0f32; rows])),
-        D::Float64 => Arc::new(Float64Array::from(vec![0.0f64; rows])),
-        D::Date32 => Arc::new(Date32Array::from(vec![0i32; rows])),
-        D::Date64 => Arc::new(Date64Array::from(vec![0i64; rows])),
-        D::Time32(TimeUnit::Second) => Arc::new(Time32SecondArray::from(vec![0i32; rows])),
-        D::Time32(TimeUnit::Millisecond) => Arc::new(Time32MillisecondArray::from(vec![0i32; rows])),
-        D::Time64(TimeUnit::Microsecond) => Arc::new(Time64MicrosecondArray::from(vec![0i64; rows])),
-        D::Time64(TimeUnit::Nanosecond) => Arc::new(Time64NanosecondArray::from(vec![0i64; rows])),
-        D::Decimal128(p, s) => Arc::new(
-            Decimal128Array::from(vec![0i128; rows])
-                .with_precision_and_scale(*p, *s)
-                .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?,
-        ),
+        D::Boolean => ph!(BooleanArray, false),
+        D::Int8 => ph!(Int8Array, 0i8), D::Int16 => ph!(Int16Array, 0i16),
+        D::Int32 => ph!(Int32Array, 0i32), D::Int64 => ph!(Int64Array, 0i64),
+        D::UInt8 => ph!(UInt8Array, 0u8), D::UInt16 => ph!(UInt16Array, 0u16),
+        D::UInt32 => ph!(UInt32Array, 0u32), D::UInt64 => ph!(UInt64Array, 0u64),
+        D::Float32 => ph!(Float32Array, 0.0f32), D::Float64 => ph!(Float64Array, 0.0f64),
+        D::Date32 => ph!(Date32Array, 0i32), D::Date64 => ph!(Date64Array, 0i64),
+        D::Time32(TimeUnit::Second) => ph!(Time32SecondArray, 0i32),
+        D::Time32(TimeUnit::Millisecond) => ph!(Time32MillisecondArray, 0i32),
+        D::Time64(TimeUnit::Microsecond) => ph!(Time64MicrosecondArray, 0i64),
+        D::Time64(TimeUnit::Nanosecond) => ph!(Time64NanosecondArray, 0i64),
+        D::Decimal128(p, s) => Arc::new(Decimal128Array::from(vec![0i128; rows]).with_precision_and_scale(*p, *s).map_err(|e| LakehouseError::InvalidInput(e.to_string()))?),
         D::Timestamp(TimeUnit::Second, tz) => Arc::new(TimestampSecondArray::from(vec![0i64; rows]).with_timezone_opt(tz.clone())),
         D::Timestamp(TimeUnit::Millisecond, tz) => Arc::new(TimestampMillisecondArray::from(vec![0i64; rows]).with_timezone_opt(tz.clone())),
         D::Timestamp(TimeUnit::Microsecond, tz) => Arc::new(TimestampMicrosecondArray::from(vec![0i64; rows]).with_timezone_opt(tz.clone())),
         D::Timestamp(TimeUnit::Nanosecond, tz) => Arc::new(TimestampNanosecondArray::from(vec![0i64; rows]).with_timezone_opt(tz.clone())),
-        D::FixedSizeBinary(w) => Arc::new(
-            FixedSizeBinaryArray::try_from_iter(std::iter::repeat_n(vec![0u8; *w as usize], rows))
-                .map_err(|e| LakehouseError::InvalidInput(e.to_string()))?,
-        ),
+        D::FixedSizeBinary(w) => Arc::new(FixedSizeBinaryArray::try_from_iter(std::iter::repeat_n(vec![0u8; *w as usize], rows)).map_err(|e| LakehouseError::InvalidInput(e.to_string()))?),
         D::Utf8View | D::Utf8 | D::LargeUtf8 => {
-            let sv: ArrayRef = Arc::new(StringViewArray::from(vec![""; rows]));
+            let sv: ArrayRef = ph!(StringViewArray, "");
             if dt == &D::Utf8View { sv } else { cast_with_options(&sv, dt, &CastOptions::default())? }
         }
         D::BinaryView | D::Binary | D::LargeBinary => {
-            let bv: ArrayRef = Arc::new(BinaryViewArray::from(vec![&[][..]; rows]));
+            let bv: ArrayRef = ph!(BinaryViewArray, &[][..]);
             if dt == &D::BinaryView { bv } else { cast_with_options(&bv, dt, &CastOptions::default())? }
         }
         other => return Err(LakehouseError::InvalidInput(format!("unsupported NOT NULL delete placeholder type {other:?}"))),

@@ -6,7 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex};
 
@@ -328,20 +327,8 @@ fn write_csv_cell(out: &mut Vec<u8>, cell: &str, delimiter: u8) {
     out.push(b'"');
 }
 
-/// Zero-DOM RFC 8259 JSON string escaping directly into `out`.
-pub(crate) fn write_json_escaped_str(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""), '\\' => out.extend_from_slice(b"\\\\"),
-            '\x08' => out.extend_from_slice(b"\\b"), '\x0c' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"), '\r' => out.extend_from_slice(b"\\r"), '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => { let mut tmp = String::new(); let _ = write!(&mut tmp, "\\u{:04x}", c as u32); out.extend_from_slice(tmp.as_bytes()); }
-            c => { let mut buf = [0u8; 4]; out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()); }
-        }
-    }
-    out.push(b'"');
-}
+/// Zero-DOM RFC 8259 JSON string escaping directly into `out` (re-exported for sibling codecs).
+pub(crate) use crate::common_util::write_json_escaped_str;
 
 /// Zero-DOM standalone Arrow cell -> JSON value writer (zero `formats` feature dependency).
 pub(crate) fn write_arrow_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usize, scratch: &mut String) -> Result<(), LakehouseError> {

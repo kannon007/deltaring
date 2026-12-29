@@ -14,6 +14,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, TimeUnit};
 use deltaring_connector::ConnectorError;
+use deltaring_core::{civil_from_days, format_decimal128};
 
 use crate::auth_crypto::hex_lower;
 use crate::clickhouse::ddl::quote_ch_ident;
@@ -38,7 +39,7 @@ pub fn format_pk_cmp(pks: &[String], vals: &[String], op: &str) -> Result<String
     }
 }
 
-fn escape_ch_string(s: &str) -> String {
+pub(crate) fn escape_ch_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
@@ -233,19 +234,6 @@ pub fn format_tsv_sql_literal(raw: &str, dt: &DataType) -> Result<String, Connec
     }
 }
 
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    (y + i64::from(m <= 2), m, d)
-}
-
 fn format_date_sql(days: i64) -> String {
     let (y, m, d) = civil_from_days(days);
     format!("'{y:04}-{m:02}-{d:02}'")
@@ -289,16 +277,21 @@ fn format_timestamp_tz_sql(val: i64, unit: TimeUnit, tz_opt: Option<&str>) -> St
     }
 }
 
-fn format_time_sql(total_units: i64, div: u64, width: usize) -> String {
+/// Formats signed ClickHouse duration/time ticks as `[-]HH:MM:SS[.frac]` (supports `< 0` and `>= 24h`).
+pub(crate) fn format_hms_units(total_units: i64, div: u64, width: usize) -> String {
     let sign = if total_units < 0 { "-" } else { "" };
     let abs = total_units.unsigned_abs();
     let (secs, frac) = (abs / div, abs % div);
     let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if width == 0 {
-        format!("'{sign}{h:02}:{m:02}:{s:02}'")
+        format!("{sign}{h:02}:{m:02}:{s:02}")
     } else {
-        format!("'{sign}{h:02}:{m:02}:{s:02}.{frac:0width$}'")
+        format!("{sign}{h:02}:{m:02}:{s:02}.{frac:0width$}")
     }
+}
+
+fn format_time_sql(total_units: i64, div: u64, width: usize) -> String {
+    format!("'{}'", format_hms_units(total_units, div, width))
 }
 
 fn format_decimal_digits_with_scale(signed_int_text: &str, scale: i8) -> String {
@@ -357,8 +350,7 @@ pub fn arrow_pk_cell_sql_literal(col: &dyn Array, row: usize) -> Result<String, 
                 )));
             }
             let v = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
-            let lit = format_decimal_digits_with_scale(&v.to_string(), *scale);
-            format!("toDecimal128('{lit}', {scale})")
+            format!("toDecimal128('{}', {scale})", format_decimal128(v, *scale))
         }
         DataType::Decimal256(_, scale) => {
             if !(0..=76).contains(scale) {

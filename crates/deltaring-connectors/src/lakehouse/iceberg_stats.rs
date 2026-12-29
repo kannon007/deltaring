@@ -240,8 +240,8 @@ pub fn extract_iceberg_file_stats(
 #[cfg(test)]
 mod tests {
     use arrow_array::{
-        Date64Array, Int16Array, TimestampMillisecondArray, TimestampNanosecondArray, UInt32Array,
-        UInt64Array,
+        Date64Array, Int16Array, TimestampMicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, UInt32Array, UInt64Array,
     };
 
     use super::*;

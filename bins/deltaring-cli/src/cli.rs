@@ -75,7 +75,7 @@ pub struct CompileCli {
     schemas: Vec<PathBuf>,
     #[arg(long = "table")]
     inline_tables: Vec<String>,
-    #[arg(short = 'o', long = "output")]
+    #[arg(short = 'o', long = "output", allow_hyphen_values = true, value_parser = parse_output_path)]
     output: Option<PathBuf>,
     #[arg(long = "pipeline-id")]
     pipeline_id: Option<u32>,
@@ -111,7 +111,7 @@ pub struct EjectCli {
     schemas: Vec<PathBuf>,
     #[arg(long = "table")]
     inline_tables: Vec<String>,
-    #[arg(short = 'o', long = "output")]
+    #[arg(short = 'o', long = "output", allow_hyphen_values = true, value_parser = parse_output_path)]
     output: Option<PathBuf>,
     #[arg(long = "pipeline-id")]
     pipeline_id: Option<u32>,
@@ -223,6 +223,13 @@ fn parse_non_blank_name(raw: &str) -> Result<String, String> {
         return Err("`--name` cannot be empty or whitespace-only".to_string());
     }
     Ok(raw.to_string())
+}
+
+fn parse_output_path(raw: &str) -> Result<PathBuf, String> {
+    if raw.is_empty() || raw.starts_with('-') {
+        return Err(format!("missing or invalid value for -o: '{raw}'"));
+    }
+    Ok(PathBuf::from(raw))
 }
 
 pub fn print_help() {

@@ -104,7 +104,7 @@ fn hash_opt(nulls: Option<&NullBuffer>, row: usize, f: impl FnOnce() -> u64) -> 
 }
 
 #[inline(always)]
-fn hash_byte_view(views: &[u128], row: usize, bytes: impl FnOnce() -> &[u8]) -> u64 {
+fn hash_byte_view<'a>(views: &[u128], row: usize, bytes: impl FnOnce() -> &'a [u8]) -> u64 {
     let v = views[row];
     if (v as u32) <= 12 { fast_hash_u128(v) } else { fast_hash64(bytes()) }
 }

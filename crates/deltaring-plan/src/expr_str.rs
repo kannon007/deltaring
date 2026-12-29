@@ -10,7 +10,6 @@ use std::sync::Arc;
 use arrow_array::builder::StringViewBuilder;
 use arrow_array::{Array, BooleanArray, Datum, Int64Array, Scalar, StringViewArray};
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, ScalarBuffer};
-use arrow_schema::DataType;
 use arrow_string::like::{ilike, like};
 use deltaring_core::{DeltaBatch, DlqErrorCode};
 use regex::RegexBuilder;
@@ -30,7 +29,7 @@ thread_local! {
 }
 
 enum ViewDatum<'a> {
-    Borrowed(&'a dyn Array),
+    Borrowed(&'a StringViewArray),
     Owned(StringViewArray),
     Scalar(Scalar<StringViewArray>),
 }
@@ -41,7 +40,7 @@ impl ViewDatum<'_> {
 }
 fn to_view_datum<'a>(sv: &StrArg<'a>, arg: &'a ColumnarValue, rows: usize) -> ViewDatum<'a> {
     if let ColumnarValue::Array(a) = arg {
-        if a.data_type() == &DataType::Utf8View { return ViewDatum::Borrowed(a.as_ref()); }
+        if let Some(v) = a.as_any().downcast_ref::<StringViewArray>() { return ViewDatum::Borrowed(v); }
     }
     if let Some(Some(s)) = sv.as_const() {
         return ViewDatum::Scalar(Scalar::new(StringViewArray::from(vec![s])));

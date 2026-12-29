@@ -106,7 +106,7 @@ pub use deltaring_connector::{
 
 #[cfg(feature = "dialects")]
 pub use dialects::{
-    align_params_to_sql_placeholders, apply_lob_size_guard, build_lob_chunk_sql,
+    align_params_to_sql_placeholders, apply_lob_size_guard,
     build_mssql_cdc_poll_sql, build_mssql_ct_poll_sql, build_session_prologue_sql,
     guard_delta_batch_lobs, map_adbc_driver_error,
     map_mssql_cdc_operation, map_oracle_logminer_op, serve_rdbms_cdc_sidecar_loop,

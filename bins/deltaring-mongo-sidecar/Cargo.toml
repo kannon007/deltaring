@@ -18,7 +18,9 @@ bson.workspace = true
 deltaring-connector.workspace = true
 deltaring-connectors = { path = "../../crates/deltaring-connectors", default-features = false, features = ["mongodb"] }
 mongodb.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

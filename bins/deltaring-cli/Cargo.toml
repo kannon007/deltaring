@@ -21,8 +21,11 @@ deltaring-connectors.workspace = true
 deltaring-plan = { workspace = true, features = ["sql-compiler", "wasm-jit"] }
 deltaring-wasm = { workspace = true, features = ["jit"] }
 arrow-schema.workspace = true
+clap.workspace = true
+csv.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tikv-jemallocator = { workspace = true, optional = true }

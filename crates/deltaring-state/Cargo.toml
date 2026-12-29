@@ -16,9 +16,12 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 bytes.workspace = true
 hashbrown.workspace = true
+hex.workspace = true
+itoa.workspace = true
 parquet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
 fjall = { workspace = true, optional = true }
 slatedb = { workspace = true, optional = true }
 foyer = { workspace = true, optional = true }

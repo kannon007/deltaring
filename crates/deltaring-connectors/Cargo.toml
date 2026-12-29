@@ -20,6 +20,7 @@ redis = ["formats"]
 nats = ["formats"]
 cloud_dw = ["lakehouse", "formats"]
 http_sink = ["formats"]
+test-utils = []
 
 [dependencies]
 deltaring-core.workspace = true
@@ -33,17 +34,27 @@ arrow-ipc.workspace = true
 arrow-row.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
+atoi.workspace = true
 base64.workspace = true
 bytes.workspace = true
+chrono.workspace = true
 crc32c.workspace = true
 crc32fast.workspace = true
 adbc_core.workspace = true
+csv.workspace = true
+csv-core.workspace = true
+flate2.workspace = true
+form_urlencoded.workspace = true
 hex.workspace = true
 hmac.workspace = true
+itoa.workspace = true
 md-5.workspace = true
+memchr.workspace = true
 parquet.workspace = true
 pbkdf2.workspace = true
+percent-encoding.workspace = true
 rand_core.workspace = true
+roxmltree.workspace = true
 rsa.workspace = true
 rustls.workspace = true
 rustls-native-certs.workspace = true
@@ -51,12 +62,16 @@ rustls-pemfile.workspace = true
 rustls-pki-types.workspace = true
 rustls-webpki.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha1.workspace = true
 sha2.workspace = true
 socket2.workspace = true
 subtle.workspace = true
+time.workspace = true
+twox-hash.workspace = true
 ureq.workspace = true
+url.workspace = true
+uuid.workspace = true
 webpki-roots.workspace = true
 snap = { workspace = true, optional = true }
 zstd = { workspace = true, optional = true }
@@ -65,6 +80,7 @@ prost = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
 
 [dev-dependencies]
+deltaring-connectors = { path = ".", default-features = false, features = ["test-utils"] }
 rcgen.workspace = true
 deltaring-gateway.workspace = true
 

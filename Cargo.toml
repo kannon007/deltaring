@@ -52,8 +52,9 @@ arrow-cast = { version = "60.2", default-features = false }
 arrow-data = { version = "60.2", default-features = false, features = ["ffi"] }
 arrow-ipc = { version = "60.2", default-features = false, features = ["zstd"] }
 arrow-row = { version = "60.2", default-features = false }
-arrow-schema = { version = "60.2", default-features = false, features = ["ffi"] }
+arrow-schema = { version = "60.2", default-features = false, features = ["ffi", "serde"] }
 arrow-select = { version = "60.2", default-features = false }
+arrow-string = { version = "60.2", default-features = false }
 parquet = { version = "60.2", default-features = false, features = ["arrow", "snap", "zstd"] }
 
 # Phase-1 Planner, Protobuf DAG, Config & Vectorized Math Stack
@@ -119,6 +120,28 @@ crc32fast = "1.5"
 base64 = "0.22"
 hex = "0.4"
 yaml-rust2 = { version = "0.13", default-features = false }
+
+# Promoted Pure-Rust Zero-Tokio Utility Crates (already in Cargo.lock)
+url = "2.5"
+percent-encoding = "2.3"
+form_urlencoded = "1.2"
+time = { version = "0.3", default-features = false, features = ["formatting", "parsing"] }
+chrono = { version = "0.4", default-features = false }
+csv = "1.4"
+csv-core = "0.1"
+itoa = "1.0"
+memchr = "2.8"
+uuid = { version = "1.29", default-features = false }
+tempfile = "3.27"
+twox-hash = { version = "2.1", default-features = false, features = ["xxhash64", "xxhash3_64"] }
+atoi = "3.1"
+rust_decimal = { version = "1.43", default-features = false }
+quick_cache = "0.6"
+
+# Pure-Rust Zero-Tokio Compression, CLI & XML Crates
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+roxmltree = "0.20"
 
 # Real TLS E2E Test Certificates (dev-dependencies only)
 rcgen = { version = "=0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }

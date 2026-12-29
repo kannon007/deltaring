@@ -65,7 +65,6 @@ regex = "1"
 faer = { version = "0.24", default-features = false, features = ["linalg"] }
 datafusion-common = { version = "56.0.0", default-features = false }
 datafusion-expr = { version = "56.0.0", default-features = false }
-datafusion-physical-expr = { version = "56.0.0", default-features = false }
 datafusion-sql = { version = "56.0.0", default-features = false }
 datafusion-optimizer = { version = "56.0.0", default-features = false }
 

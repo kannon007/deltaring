@@ -2,13 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
-use std::time::Duration;
-
 #[cfg(feature = "postgres")]
 use deltaring_connector::{PgFlavorSpec, PgSinkCommitMode, SinkConfig};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
-use deltaring_connector::{DoctorCheck, JobSpec, TlsConfigSpec};
+use deltaring_connector::{DoctorCheck, JobSpec, RedactedString, TlsConfigSpec};
 
 #[cfg(feature = "postgres")]
 #[allow(clippy::too_many_arguments)]
@@ -30,13 +27,11 @@ pub(crate) fn check_pg_source(
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
 ) {
-    let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
-    cfg.auth_credential = password.map(str::to_string);
-    cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
-    cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
-    cfg.startup_options = startup_options.map(str::to_string);
-    cfg.flavor = flavor;
-    cfg.tls = tls.cloned();
+    let pw = password.map(RedactedString::new);
+    let cfg = crate::factory::pg_client_cfg(
+        host, port, user, pw.as_ref(), database, connect_timeout_ms, io_timeout_ms,
+        startup_options, flavor, tls,
+    );
     let mut client = match crate::postgres::PgQueryClient::connect(&cfg) {
         Ok(c) => {
             checks.push(DoctorCheck::pass("source.pg.connect", format!("connected to {host}:{port}/{database}")));
@@ -184,13 +179,11 @@ pub(crate) fn check_pg_sink(
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
 ) {
-    let mut cfg = crate::postgres::PgReplicationClientConfig::new(host, port, user, database);
-    cfg.auth_credential = password.map(str::to_string);
-    cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
-    cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
-    cfg.startup_options = startup_options.map(str::to_string);
-    cfg.flavor = flavor;
-    cfg.tls = tls.cloned();
+    let pw = password.map(RedactedString::new);
+    let cfg = crate::factory::pg_client_cfg(
+        host, port, user, pw.as_ref(), database, connect_timeout_ms, io_timeout_ms,
+        startup_options, flavor, tls,
+    );
     let mut c = match crate::postgres::PgQueryClient::connect(&cfg) {
         Ok(c) => {
             checks.push(DoctorCheck::pass("sink.pg.connect", format!("connected to {host}:{port}/{database}")));
@@ -240,11 +233,10 @@ pub(crate) fn check_mysql_source(
     checks: &mut Vec<DoctorCheck>,
     scrub: &dyn Fn(String) -> String,
 ) {
-    let mut cfg = crate::mysql::MysqlClientConfig::new(host, port, user, database.map(str::to_string));
-    cfg.auth_credential = password.map(str::to_string);
-    cfg.connect_timeout = Duration::from_millis(connect_timeout_ms.max(100));
-    cfg.io_timeout = Duration::from_millis(io_timeout_ms.max(100));
-    cfg.tls = tls.cloned();
+    let pw = password.map(RedactedString::new);
+    let cfg = crate::factory::mysql_client_cfg(
+        host, port, user, pw.as_ref(), database, connect_timeout_ms, io_timeout_ms, tls,
+    );
     let mut client = match crate::mysql::MysqlWireClient::connect(&cfg) {
         Ok(c) => {
             checks.push(DoctorCheck::pass("source.mysql.connect", format!("connected to {host}:{port}")));

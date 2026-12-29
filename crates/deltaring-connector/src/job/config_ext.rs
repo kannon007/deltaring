@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::RedactedString;
+use crate::job::endpoints_common::validate_http_url_with_scheme;
 use crate::job::tls_config::{validate_opt_tls_http, validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
 
@@ -58,13 +59,7 @@ impl ObservabilityConfig {
         }
         if let Some(ref url) = self.webhook_url {
             let trimmed = url.trim();
-            let valid_http = trimmed.starts_with("http://") && trimmed.len() > 7;
-            let valid_https = trimmed.starts_with("https://") && trimmed.len() > 8;
-            if !valid_http && !valid_https {
-                return Err(ConnectorError::InvalidInput(format!(
-                    "observability.webhook_url '{trimmed}' must start with 'http://' or 'https://'"
-                )));
-            }
+            validate_http_url_with_scheme(trimmed, "observability.webhook_url")?;
             validate_opt_tls_http_url(self.tls.as_ref(), "observability", trimmed)?;
         } else {
             validate_opt_tls_http(self.tls.as_ref(), "observability")?;

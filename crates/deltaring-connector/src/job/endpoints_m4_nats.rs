@@ -4,13 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::{DropPolicySpec, RedactedString};
+use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_10s as d_io_ms, push_opt_secret as push_opt, DropPolicySpec, RedactedString,
+};
 use crate::job::kafka_spec::{validate_stream_format, StreamFormatConfig};
 use crate::job::tls_config::{validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::ConnectorError;
 
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 10_000 }
 fn d_batch_size() -> usize { 1_024 }
 fn d_ack_wait_ms() -> u64 { 30_000 }
 fn d_ns() -> String { "nats".into() }
@@ -88,12 +88,6 @@ pub struct NatsSinkConfig {
     pub io_timeout_ms: u64,
     #[serde(default)]
     pub tls: Option<TlsConfigSpec>,
-}
-
-fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
-    if let Some(ref s) = opt {
-        if !s.as_str().is_empty() { out.push(s.as_str()); }
-    }
 }
 
 impl NatsSourceConfig {

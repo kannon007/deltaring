@@ -11,6 +11,7 @@ use std::io::Read;
 use std::time::Duration;
 
 use deltaring_connector::{build_ureq_agent, TlsConfigSpec};
+use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use ureq::Agent;
 
 use crate::auth_crypto::base64_encode;
@@ -104,68 +105,56 @@ pub struct ParsedHttpUrl {
     pub host_header: String, pub path_and_query: String,
 }
 
+const RFC3986_COMPONENT_ENCODE_SET: &AsciiSet =
+    &NON_ALPHANUMERIC.remove(b'-').remove(b'_').remove(b'.').remove(b'~');
+const RFC3986_PATH_ENCODE_SET: &AsciiSet = &RFC3986_COMPONENT_ENCODE_SET.remove(b'/');
+
 pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, LakehouseError> {
     let trimmed = raw.trim();
     if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
         return Err(LakehouseError::InvalidInput("CR/LF/NUL forbidden in HTTP URL".into()));
     }
-    let (scheme, rest) = if let Some(idx) = trimmed.find("://") {
-        let (sch, after) = (&trimmed[..idx], &trimmed[idx + 3..]);
-        if sch.eq_ignore_ascii_case("https") { (HttpScheme::Https, after) }
-        else if sch.eq_ignore_ascii_case("http") { (HttpScheme::Http, after) }
-        else { return Err(LakehouseError::InvalidInput(format!("unsupported URL scheme '{sch}'"))); }
-    } else {
-        (HttpScheme::Http, trimmed)
+    let has_scheme = trimmed.contains("://");
+    if has_scheme {
+        let (sch, _) = trimmed.split_once("://").unwrap();
+        if !sch.eq_ignore_ascii_case("http") && !sch.eq_ignore_ascii_case("https") {
+            return Err(LakehouseError::InvalidInput(format!("unsupported URL scheme '{sch}'")));
+        }
+    }
+    let candidate = if has_scheme { trimmed.to_string() } else { format!("http://{trimmed}") };
+    if candidate.is_empty() || candidate == "http://" || candidate == "https://" {
+        return Err(LakehouseError::InvalidInput("empty HTTP URL".into()));
+    }
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|_| LakehouseError::InvalidInput("invalid HTTP URL syntax or port".into()))?;
+    let scheme = match parsed.scheme() {
+        "https" => HttpScheme::Https,
+        "http" => HttpScheme::Http,
+        other => return Err(LakehouseError::InvalidInput(format!("unsupported URL scheme '{other}'"))),
     };
-    let rest = rest.split_once('#').map_or(rest, |(before, _)| before);
-    if rest.is_empty() { return Err(LakehouseError::InvalidInput("empty HTTP URL".into())); }
-    let (raw_authority, path_part) = match rest.find(['/', '?']) {
-        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
-        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
-        None => (rest, "/".to_string()),
-    };
-    // Strip any `user:pass@` userinfo before port parsing and never echo userinfo in errors.
-    let authority = raw_authority.rsplit_once('@').map_or(raw_authority, |(_, hp)| hp);
-    if authority.is_empty() { return Err(LakehouseError::InvalidInput("invalid or missing HTTP authority".into())); }
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| LakehouseError::InvalidInput("missing host in HTTP URL".into()))?
+        .to_string();
     let default_port = scheme.default_port();
-    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
-        let (h, after) = stripped.split_once(']')
-            .ok_or_else(|| LakehouseError::InvalidInput("unclosed IPv6 host in HTTP URL".into()))?;
-        let p = match after.strip_prefix(':') {
-            Some(ps) => ps.parse::<u16>().map_err(|_| LakehouseError::InvalidInput("invalid port in HTTP URL".into()))?,
-            None if after.is_empty() => default_port,
-            None => return Err(LakehouseError::InvalidInput("malformed IPv6 authority in HTTP URL".into())),
-        };
-        (format!("[{h}]"), p)
-    } else if let Some((h, ps)) = authority.rsplit_once(':') {
-        let p = ps.parse::<u16>().map_err(|_| LakehouseError::InvalidInput("invalid port in HTTP URL".into()))?;
-        (h.to_string(), p)
-    } else {
-        (authority.to_string(), default_port)
-    };
-    if host.is_empty() { return Err(LakehouseError::InvalidInput("missing host in HTTP URL".into())); }
+    let port = parsed.port().unwrap_or(default_port);
     let host_header = if port == default_port { host.clone() } else { format!("{host}:{port}") };
-    Ok(ParsedHttpUrl { scheme, host, port, host_header, path_and_query: path_part })
+    let path_and_query = match parsed.query() {
+        Some(q) => format!("{}?{q}", parsed.path()),
+        None => parsed.path().to_string(),
+    };
+    Ok(ParsedHttpUrl { scheme, host, port, host_header, path_and_query })
 }
 
 /// Percent-encodes a single RFC 3986 query value or URI component.
 pub fn uri_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') { out.push(b as char); }
-        else { out.push_str(&format!("%{b:02X}")); }
-    }
-    out
+    utf8_percent_encode(s, RFC3986_COMPONENT_ENCODE_SET).to_string()
 }
 
 /// Percent-encodes an object/URI path segment-by-segment while preserving `/` separators.
 pub fn uri_encode_path(path: &str) -> String {
-    let mut out = String::with_capacity(path.len() + 8);
-    for (i, seg) in path.split('/').enumerate() {
-        if i > 0 { out.push('/'); }
-        out.push_str(&uri_encode_component(seg));
-    }
-    out
+    utf8_percent_encode(path, RFC3986_PATH_ENCODE_SET).to_string()
 }
 
 #[derive(Clone, Debug)]

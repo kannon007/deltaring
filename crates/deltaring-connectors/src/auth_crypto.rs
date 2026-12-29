@@ -123,18 +123,23 @@ pub fn base64_encode(input: &[u8]) -> String {
     STANDARD.encode(input)
 }
 
-/// RFC 4648 standard Base64 decoder (ignores ASCII whitespace, accepts padded or unpadded input).
-pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+fn decode_base64_ws(input: &str, engine: &GeneralPurpose) -> Result<Vec<u8>, &'static str> {
     if input.bytes().any(|b| b.is_ascii_whitespace()) {
         let compact: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-        STANDARD_INDIFFERENT_PAD
-            .decode(&compact)
-            .map_err(|_| "invalid base64 character")
+        engine.decode(&compact).map_err(|_| "invalid base64 character")
     } else {
-        STANDARD_INDIFFERENT_PAD
-            .decode(input.as_bytes())
-            .map_err(|_| "invalid base64 character")
+        engine.decode(input.as_bytes()).map_err(|_| "invalid base64 character")
     }
+}
+
+/// RFC 4648 standard Base64 decoder (ignores ASCII whitespace, accepts padded or unpadded input).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    decode_base64_ws(input, &STANDARD_INDIFFERENT_PAD)
+}
+
+/// RFC 4648 standard Base64 decoder (ignores ASCII whitespace, enforces strict canonical `=` padding).
+pub fn base64_decode_strict(input: &str) -> Result<Vec<u8>, &'static str> {
+    decode_base64_ws(input, &STANDARD)
 }
 
 /// Generates a 32-character printable Base64 SCRAM client nonce (24 OS CSPRNG bytes, zero `,`).
@@ -178,6 +183,9 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
         assert_eq!(base64_decode("Zm9vYmFy").unwrap(), b"foobar");
         assert_eq!(base64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert_eq!(base64_decode_strict("Zm9v\nYmFy").unwrap(), b"foobar");
+        assert!(base64_decode_strict("Zm9vYmF").is_err());
+        assert!(base64_decode_strict("Zm9=YmFy").is_err());
         assert!(ct_eq(b"same", b"same"));
         assert!(!ct_eq(b"same", b"diff"));
         let n1 = generate_scram_nonce();

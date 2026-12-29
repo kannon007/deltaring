@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::job::endpoints::{DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
+use crate::job::endpoints_common::{d_conn_ms, d_io_ms_30s as d_io_ms, push_opt_secret as push_opt};
 use crate::job::kafka_spec::ColumnSpec;
 pub use crate::job::s3_spec::{
     IcebergPartitionFieldSpec, IcebergRestAuthMode, IcebergRestSinkConfig, IcebergRestSourceConfig,
@@ -16,8 +17,6 @@ pub use crate::job::s3_spec::{
 use crate::job::tls_config::{validate_opt_tls_http_url, validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 30_000 }
 fn d_default_ns() -> String { "default".into() }
 fn d_files_tbl() -> String { "files".into() }
 fn d_batch_size() -> usize { 4_096 }
@@ -252,10 +251,6 @@ pub(crate) fn validate_m2_sink(sink: &SinkConfig) -> Result<(), ConnectorError> 
         }
         _ => Ok(()),
     }
-}
-
-fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
-    if let Some(ref s) = opt { if !s.as_str().is_empty() { out.push(s.as_str()); } }
 }
 
 pub(crate) fn push_m2_secrets<'a>(src: &'a SourceConfig, sink: &'a SinkConfig, out: &mut Vec<&'a str>) {

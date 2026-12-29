@@ -20,9 +20,11 @@ use arrow_array::{
     UInt8Array,
 };
 use arrow_cast::cast;
-use arrow_schema::{DataType, Field, TimeUnit};
+use arrow_schema::{DataType, TimeUnit};
 
 use crate::model::{ConnectorError, TableSpec};
+use crate::runner::coercion::lookup_source_col_index;
+use crate::runner::coercion_num::{max_decimal_unscaled, parse_exact_scaled_i128};
 use crate::runner::reconcile_fp_sync::build_pk_batch;
 
 /// Casts `RowConverter`-decoded canonical PK arrays into `target_spec`'s native PK `DataType`s.
@@ -39,7 +41,9 @@ pub(crate) fn build_native_pk_batch(
     };
     let mut native_arrays = Vec::with_capacity(canon_arrays.len());
     for (pk_name, canon_arr) in pk_names.iter().zip(canon_arrays.iter()) {
-        let Some(field) = find_field_ci(&target_spec.schema, pk_name) else {
+        let Some(field) = lookup_source_col_index(&target_spec.schema, pk_name, false)
+            .map(|i| target_spec.schema.field(i))
+        else {
             return Ok(None);
         };
         let Some(casted) = cast_canonical_pk_array(canon_arr, field.data_type())? else {
@@ -50,56 +54,9 @@ pub(crate) fn build_native_pk_batch(
     build_pk_batch(&target_spec.pk_columns, fallback_names, &native_arrays).map(Some)
 }
 
-fn find_field_ci<'a>(schema: &'a arrow_schema::Schema, name: &str) -> Option<&'a Field> {
-    schema
-        .column_with_name(name)
-        .map(|(_, f)| f)
-        .or_else(|| schema.fields().iter().find(|f| f.name().eq_ignore_ascii_case(name)).map(AsRef::as_ref))
-}
-
 fn parse_decimal128_str(raw: &str, precision: u8, scale: i8) -> Option<i128> {
-    let s = raw.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let (int_part, frac_part) = body.split_once('.').unwrap_or((body, ""));
-    if int_part.is_empty() && frac_part.is_empty() {
-        return None;
-    }
-    if !int_part.bytes().all(|b| b.is_ascii_digit()) || !frac_part.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let scaled: i128 = if scale >= 0 {
-        let sc = scale as usize;
-        let frac_trimmed = frac_part.trim_end_matches('0');
-        if frac_trimmed.len() > sc {
-            return None;
-        }
-        let mut digits = String::with_capacity(int_part.len() + sc);
-        digits.push_str(if int_part.is_empty() { "0" } else { int_part });
-        digits.push_str(frac_trimmed);
-        for _ in 0..(sc - frac_trimmed.len()) {
-            digits.push('0');
-        }
-        digits.parse::<i128>().ok()?
-    } else {
-        if !frac_part.trim_end_matches('0').is_empty() {
-            return None;
-        }
-        let div = 10i128.checked_pow(scale.unsigned_abs() as u32)?;
-        let raw_i = int_part.parse::<i128>().ok()?;
-        if raw_i % div != 0 {
-            return None;
-        }
-        raw_i / div
-    };
-    let signed = if neg { scaled.checked_neg()? } else { scaled };
-    let max_abs = 10i128.checked_pow(u32::from(precision)).map(|p| p - 1).unwrap_or(i128::MAX);
-    (signed.unsigned_abs() <= max_abs.unsigned_abs()).then_some(signed)
+    let max_u = max_decimal_unscaled(precision).min(i128::MAX as u128) as i128;
+    parse_exact_scaled_i128(raw, scale, -max_u, max_u)
 }
 
 fn cast_canonical_pk_array(

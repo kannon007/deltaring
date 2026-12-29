@@ -132,6 +132,18 @@ pub fn canonical_dlq_schema() -> SchemaRef {
     ]))
 }
 
+pub(crate) fn write_dlq_parquet_file(
+    path: &Path, schema: SchemaRef, batch: &RecordBatch, props: WriterProperties, sync: bool, ctx: &str,
+) -> Result<(), ConnectorError> {
+    let f = File::create(path)?;
+    let mut w = ArrowWriter::try_new(f, schema, Some(props))
+        .map_err(|e| ConnectorError::Protocol(format!("{ctx} init: {e}")))?;
+    w.write(batch).map_err(|e| ConnectorError::Protocol(format!("{ctx} write: {e}")))?;
+    let f = w.into_inner().map_err(|e| ConnectorError::Protocol(format!("{ctx} close: {e}")))?;
+    if sync { f.sync_all()?; }
+    Ok(())
+}
+
 pub fn dlq_parquet_filename(pipeline_id: u32, table_ord: u32, epoch_id: u64) -> String {
     format!("dlq_p{pipeline_id}_t{table_ord}_e{epoch_id:08}.parquet")
 }
@@ -156,16 +168,15 @@ pub fn write_structured_dlq_parquet_staged(
     }
     fs::create_dir_all(dlq_dir)?;
 
-    let mut pids = Vec::with_capacity(total_rows);
-    let mut tables = Vec::with_capacity(total_rows);
-    let mut ords = Vec::with_capacity(total_rows);
-    let mut epochs = Vec::with_capacity(total_rows);
-    let mut cursors: Vec<Option<String>> = Vec::with_capacity(total_rows);
-    let mut codes = Vec::with_capacity(total_rows);
-    let mut cols: Vec<Option<String>> = Vec::with_capacity(total_rows);
-    let mut payloads: Vec<Vec<u8>> = Vec::with_capacity(total_rows);
-    let mut ts_list = Vec::with_capacity(total_rows);
-    let mut stages: Vec<Option<&str>> = Vec::with_capacity(total_rows);
+    let (mut pids, mut tables, mut ords, mut epochs) = (
+        Vec::with_capacity(total_rows), Vec::with_capacity(total_rows),
+        Vec::with_capacity(total_rows), Vec::with_capacity(total_rows),
+    );
+    let (mut cursors, mut codes, mut cols, mut payloads, mut ts_list, mut stages) = (
+        Vec::<Option<String>>::with_capacity(total_rows), Vec::with_capacity(total_rows),
+        Vec::<Option<String>>::with_capacity(total_rows), Vec::<Vec<u8>>::with_capacity(total_rows),
+        Vec::with_capacity(total_rows), Vec::<Option<&str>>::with_capacity(total_rows),
+    );
 
     let fallback_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -195,37 +206,23 @@ pub fn write_structured_dlq_parquet_staged(
     let batch = RecordBatch::try_new(
         Arc::clone(&schema),
         vec![
-            Arc::new(UInt32Array::from(pids)),
-            Arc::new(StringViewArray::from(tables)),
-            Arc::new(UInt32Array::from(ords)),
-            Arc::new(UInt64Array::from(epochs)),
-            Arc::new(StringViewArray::from(cursors)),
-            Arc::new(StringViewArray::from(codes)),
+            Arc::new(UInt32Array::from(pids)), Arc::new(StringViewArray::from(tables)),
+            Arc::new(UInt32Array::from(ords)), Arc::new(UInt64Array::from(epochs)),
+            Arc::new(StringViewArray::from(cursors)), Arc::new(StringViewArray::from(codes)),
             Arc::new(StringViewArray::from(cols)),
             Arc::new(BinaryViewArray::from_iter_values(payloads.iter().map(Vec::as_slice))),
-            Arc::new(Int64Array::from(ts_list)),
-            Arc::new(StringViewArray::from(stages)),
+            Arc::new(Int64Array::from(ts_list)), Arc::new(StringViewArray::from(stages)),
         ],
     )?;
 
     let fname = dlq_parquet_filename(pipeline_id, table_ord, epoch_id);
     let dst = dlq_dir.join(&fname);
     let tmp = dlq_dir.join(format!("{fname}.tmp"));
-    {
-        let f = File::create(&tmp)?;
-        let props = WriterProperties::builder()
-            .set_compression(Compression::ZSTD(ZstdLevel::default()))
-            .set_created_by("DeltaRing-DLQ-v1".into())
-            .build();
-        let mut w = ArrowWriter::try_new(f, schema, Some(props))
-            .map_err(|e| ConnectorError::Protocol(format!("create DLQ parquet writer: {e}")))?;
-        w.write(&batch)
-            .map_err(|e| ConnectorError::Protocol(format!("write DLQ parquet batch: {e}")))?;
-        let f = w
-            .into_inner()
-            .map_err(|e| ConnectorError::Protocol(format!("close DLQ parquet writer: {e}")))?;
-        f.sync_all()?;
-    }
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::default()))
+        .set_created_by("DeltaRing-DLQ-v1".into())
+        .build();
+    write_dlq_parquet_file(&tmp, schema, &batch, props, true, "DLQ parquet writer")?;
     fs::rename(&tmp, &dst)?;
     sync_parent_dir(&dst)?;
 

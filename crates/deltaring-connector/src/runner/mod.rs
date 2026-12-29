@@ -72,6 +72,7 @@ pub use checkpoint_store::{
 pub use coercion::{
     align_batch_to_sink_spec, align_batch_to_sink_spec_with_meta, scan_table_vnode_fingerprints,
 };
+pub(crate) use coercion::lookup_source_col_index;
 pub use dlq_codec::{
     arrow_cell_to_json, export_dlq_records_to_parquet, json_payloads_to_replay_batch,
     record_batch_row_to_json, wrap_plain_dlq_batch,

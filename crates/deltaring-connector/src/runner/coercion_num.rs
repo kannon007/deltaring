@@ -58,7 +58,11 @@ fn extract_str_cell(col: &ArrayRef, row: usize) -> Option<&str> {
     }
 }
 
-pub(crate) fn parse_exact_scaled_i128(raw: &str, target_scale: i8, min_v: i128, max_v: i128) -> Option<i128> {
+/// Parses a decimal/scientific string scaled exactly to `target_scale` with zero rounding.
+/// Returns `Some((is_negative, scaled_digits))` (`scaled_digits == "0"` for zero).
+pub(crate) fn parse_exact_scaled_digits(
+    raw: &str, target_scale: i8, max_digits: usize,
+) -> Option<(bool, String)> {
     let s = raw.trim();
     if s.is_empty() { return None; }
     let (neg, body) = match s.strip_prefix('-') {
@@ -73,27 +77,28 @@ pub(crate) fn parse_exact_scaled_i128(raw: &str, target_scale: i8, min_v: i128, 
     if (int_s.is_empty() && frac_s.is_empty())
         || !int_s.bytes().all(|b| b.is_ascii_digit())
         || !frac_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
+    { return None; }
     let shift = i32::from(target_scale).checked_add(exp)?.checked_sub(i32::try_from(frac_s.len()).ok()?)?;
     let combined = format!("{int_s}{frac_s}");
     let digits = combined.trim_start_matches('0');
-    if digits.is_empty() {
-        return (min_v..=max_v).contains(&0).then_some(0);
-    }
-    let mag: u128 = if shift < 0 {
+    if digits.is_empty() { return Some((false, "0".into())); }
+    let scaled = if shift < 0 {
         let drop_n = shift.unsigned_abs() as usize;
         if drop_n >= digits.len() || digits[digits.len() - drop_n..].bytes().any(|b| b != b'0') {
             return None;
         }
-        digits[..digits.len() - drop_n].parse::<u128>().ok()?
+        digits[..digits.len() - drop_n].to_string()
     } else {
-        if digits.len().saturating_add(shift as usize) > 39 { return None; }
-        let base = digits.parse::<u128>().ok()?;
-        let mul = 10u128.checked_pow(shift as u32)?;
-        base.checked_mul(mul)?
+        let sh = shift as usize;
+        if digits.len().saturating_add(sh) > max_digits { return None; }
+        format!("{digits}{}", "0".repeat(sh))
     };
+    (scaled.len() <= max_digits).then_some((neg, scaled))
+}
+
+pub(crate) fn parse_exact_scaled_i128(raw: &str, target_scale: i8, min_v: i128, max_v: i128) -> Option<i128> {
+    let (neg, digits) = parse_exact_scaled_digits(raw, target_scale, 39)?;
+    let mag = digits.parse::<u128>().ok()?;
     let signed = if neg {
         let lim = (i128::MAX as u128) + 1;
         if mag > lim { return None; }
@@ -185,7 +190,7 @@ fn extract_int_as_i128(col: &ArrayRef, r: usize) -> Option<Option<i128>> {
     Some(Some(v))
 }
 
-fn int_target_bounds(dt: &DataType) -> Option<(i128, i128)> {
+pub(crate) fn int_target_bounds(dt: &DataType) -> Option<(i128, i128)> {
     Some(match dt {
         DataType::Boolean => (0, 1),
         DataType::Int8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
@@ -200,7 +205,7 @@ fn int_target_bounds(dt: &DataType) -> Option<(i128, i128)> {
     })
 }
 
-fn build_int_array_from_i128(dt: &DataType, vals: Vec<Option<i128>>) -> ArrayRef {
+pub(crate) fn build_int_array_from_i128(dt: &DataType, vals: Vec<Option<i128>>) -> ArrayRef {
     match dt {
         DataType::Boolean => Arc::new(BooleanArray::from(
             vals.into_iter().map(|o| o.map(|v| v != 0)).collect::<Vec<_>>(),

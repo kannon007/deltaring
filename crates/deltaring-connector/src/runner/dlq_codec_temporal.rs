@@ -15,6 +15,7 @@ use arrow_array::{
 };
 use arrow_cast::{cast_with_options, CastOptions};
 use arrow_schema::{DataType, TimeUnit};
+use chrono::{NaiveTime, Timelike};
 use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
 use serde_json::{Map, Value};
 
@@ -122,42 +123,38 @@ pub(crate) fn decode_date_or_timestamp_col(
 }
 
 fn parse_iso_time_to_ticks(raw: &str, unit: TimeUnit) -> Option<i64> {
-    let mut parts = raw.trim().split(':');
-    let hh: u32 = parts.next()?.parse().ok()?;
-    let mm: u32 = parts.next()?.parse().ok()?;
-    let ss_part = parts.next().unwrap_or("0");
-    if parts.next().is_some() || hh >= 24 || mm >= 60 {
-        return None;
-    }
-    let (ss_str, frac_str) = match ss_part.split_once('.') {
-        Some((sec, frac)) if !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) => {
-            (sec, frac)
-        }
+    let s = raw.trim();
+    let (base, frac) = match s.split_once('.') {
+        Some((b, f)) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => (b, f),
         Some(_) => return None,
-        None => (ss_part, ""),
+        None => (s, ""),
     };
-    let ss: u32 = ss_str.parse().ok()?;
-    if ss >= 60 {
+    let fmt = match (base.bytes().filter(|&b| b == b':').count(), !frac.is_empty()) {
+        (1, false) => "%H:%M",
+        (2, _) => "%H:%M:%S",
+        _ => return None,
+    };
+    let (scale_digits, mul, div): (usize, i64, i64) = match unit {
+        TimeUnit::Second => (0, 1, 1_000_000_000),
+        TimeUnit::Millisecond => (3, 1_000, 1_000_000),
+        TimeUnit::Microsecond => (6, 1_000_000, 1_000),
+        TimeUnit::Nanosecond => (9, 1_000_000_000, 1),
+    };
+    if frac.len() > scale_digits && frac[scale_digits..].bytes().any(|b| b != b'0') {
         return None;
     }
-    let base_secs = i64::from(hh) * 3600 + i64::from(mm) * 60 + i64::from(ss);
-    let (scale_digits, mul): (usize, i64) = match unit {
-        TimeUnit::Second => (0, 1),
-        TimeUnit::Millisecond => (3, 1_000),
-        TimeUnit::Microsecond => (6, 1_000_000),
-        TimeUnit::Nanosecond => (9, 1_000_000_000),
-    };
-    if frac_str.len() > scale_digits && frac_str[scale_digits..].bytes().any(|b| b != b'0') {
+    let t = NaiveTime::parse_from_str(base, fmt).ok()?;
+    if t.nanosecond() >= 1_000_000_000 {
         return None;
     }
-    let frac_val: i64 = if scale_digits == 0 || frac_str.is_empty() {
-        0
+    let frac_ns = if frac.is_empty() {
+        0i64
     } else {
-        let kept = &frac_str[..frac_str.len().min(scale_digits)];
-        let padded = format!("{kept}{}", "0".repeat(scale_digits - kept.len()));
-        padded.parse().ok()?
+        format!("{:0<9}", &frac[..frac.len().min(9)]).parse().ok()?
     };
-    base_secs.checked_mul(mul)?.checked_add(frac_val)
+    i64::from(t.num_seconds_from_midnight())
+        .checked_mul(mul)?
+        .checked_add(frac_ns / div)
 }
 
 pub(crate) fn decode_time_col(

@@ -14,7 +14,7 @@ use deltaring_connector::{
 
 #[cfg(feature = "postgres")]
 #[allow(clippy::too_many_arguments)]
-fn pg_client_cfg(
+pub(crate) fn pg_client_cfg(
     host: &str,
     port: u16,
     user: &str,
@@ -38,7 +38,7 @@ fn pg_client_cfg(
 
 #[cfg(feature = "mysql")]
 #[allow(clippy::too_many_arguments)]
-fn mysql_client_cfg(
+pub(crate) fn mysql_client_cfg(
     host: &str,
     port: u16,
     user: &str,

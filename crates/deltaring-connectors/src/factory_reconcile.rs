@@ -3,7 +3,7 @@
 //! Reuses existing `PgCatalogSplitAdapter`, `MysqlCatalogSplitAdapter`, and `SyncIcebergV2Source`
 //! so `deltaring reconcile` scans and hot-repairs target sinks with zero duplicate wire clients.
 
-#[cfg(any(feature = "postgres", feature = "mysql"))]
+#[cfg(all(feature = "olap", feature = "mysql"))]
 use std::time::Duration;
 
 use deltaring_connector::{ConnectorError, ManagedBatchSource, SinkConfig, TableId};
@@ -31,13 +31,10 @@ pub fn open_sink_as_batch_source(
             host, port, user, password, database, connect_timeout_ms, io_timeout_ms,
             startup_options, flavor, tls, ..
         } => {
-            let mut pcfg = crate::postgres::PgReplicationClientConfig::new(host, *port, user, database);
-            pcfg.auth_credential = password.as_ref().map(|p| p.as_str().to_string());
-            pcfg.connect_timeout = Duration::from_millis((*connect_timeout_ms).max(100));
-            pcfg.io_timeout = Duration::from_millis((*io_timeout_ms).max(100));
-            pcfg.startup_options = startup_options.clone();
-            pcfg.flavor = *flavor;
-            pcfg.tls = tls.clone();
+            let pcfg = crate::factory::pg_client_cfg(
+                host, *port, user, password.as_ref(), database,
+                *connect_timeout_ms, *io_timeout_ms, startup_options.as_deref(), *flavor, tls.as_ref(),
+            );
             let client = crate::postgres::PgQueryClient::connect(&pcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::postgres::PgCatalogSplitAdapter::new(client, pipeline_id, false)
@@ -53,11 +50,10 @@ pub fn open_sink_as_batch_source(
         SinkConfig::Mysql {
             host, port, user, password, database, connect_timeout_ms, io_timeout_ms, tls, ..
         } => {
-            let mut mcfg = crate::mysql::MysqlClientConfig::new(host, *port, user, database.clone());
-            mcfg.auth_credential = password.as_ref().map(|p| p.as_str().to_string());
-            mcfg.connect_timeout = Duration::from_millis((*connect_timeout_ms).max(100));
-            mcfg.io_timeout = Duration::from_millis((*io_timeout_ms).max(100));
-            mcfg.tls = tls.clone();
+            let mcfg = crate::factory::mysql_client_cfg(
+                host, *port, user, password.as_ref(), database.as_deref(),
+                *connect_timeout_ms, *io_timeout_ms, tls.as_ref(),
+            );
             let client = crate::mysql::MysqlWireClient::connect(&mcfg)
                 .map_err(|e| ConnectorError::Transport(e.to_string()))?;
             let adapter = crate::mysql::MysqlCatalogSplitAdapter::new(client, pipeline_id, 1)
@@ -72,14 +68,7 @@ pub fn open_sink_as_batch_source(
         #[cfg(feature = "lakehouse")]
         SinkConfig::Iceberg { path, s3, table_name, .. } => {
             if let Some(ref s) = s3 {
-                let mut scoped = s.clone();
-                if table_name.is_none() {
-                    scoped.prefix = if scoped.prefix.is_empty() {
-                        format!("{}/{}", target_table.namespace, target_table.name)
-                    } else {
-                        format!("{}/{}/{}", scoped.prefix.trim_end_matches('/'), target_table.namespace, target_table.name)
-                    };
-                }
+                let scoped = crate::factory_m2::scope_iceberg_s3_prefix(s, target_table, table_name.is_some());
                 let backend = crate::factory_m2::build_s3_backend(&scoped)?;
                 let src = crate::lakehouse::SyncIcebergV2Source::open(backend, target_table.clone())?
                     .with_pk_columns(pk_columns.to_vec());
@@ -133,19 +122,9 @@ pub fn open_sink_as_batch_source(
                     "StarRocks/Doris sink readback for reconcile requires sink.fe_mysql_port".into(),
                 ));
             };
-            let host = crate::http_sync::parse_http_url(fe_http_addr)
-                .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP fe_http_addr: {e}")))?
-                .host;
-            let primary_mysql = format!("{host}:{port}");
-            let mut failover_mysql = failover_fe_mysql_addrs.clone();
-            for extra_http in failover_fe_http_addrs {
-                let parsed_extra = crate::http_sync::parse_http_url(extra_http)
-                    .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP failover_fe_http_addrs entry: {e}")))?;
-                let derived = format!("{}:{port}", parsed_extra.host);
-                if derived != primary_mysql && !failover_mysql.contains(&derived) {
-                    failover_mysql.push(derived);
-                }
-            }
+            let (primary_mysql, failover_mysql) = crate::factory_m2::derive_olap_failover_mysql(
+                fe_http_addr, port, failover_fe_http_addrs, failover_fe_mysql_addrs,
+            )?;
             let client = crate::olap::connect_fe_mysql_with_failover_tls(
                 &primary_mysql,
                 &failover_mysql,

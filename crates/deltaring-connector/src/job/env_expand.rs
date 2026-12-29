@@ -1,5 +1,7 @@
 //! Post-parse AST `${ENV:VAR}` secret expansion, placeholder validation, and secret redaction.
 
+use std::borrow::Cow;
+
 use serde_json::Value;
 
 use crate::job::spec::JobSpec;
@@ -24,79 +26,58 @@ pub fn expand_env_in_value(val: &mut Value) -> Result<(), ConnectorError> {
     Ok(())
 }
 
-fn expand_env_str(s: &str) -> Result<String, ConnectorError> {
+fn rewrite_env_placeholders(
+    s: &str,
+    strict: bool,
+    mut resolve: impl FnMut(&str) -> Result<String, ConnectorError>,
+) -> Result<String, ConnectorError> {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(idx) = rest.find("${ENV:") {
         out.push_str(&rest[..idx]);
         let after = &rest[idx + 6..];
-        let end = after.find('}').ok_or_else(|| {
-            ConnectorError::InvalidInput("unclosed '${ENV:...' placeholder in job spec".into())
-        })?;
+        let Some(end) = after.find('}') else {
+            if strict {
+                return Err(ConnectorError::InvalidInput("unclosed '${ENV:...' placeholder in job spec".into()));
+            }
+            out.push_str(&rest[idx..]);
+            return Ok(out);
+        };
         let var = &after[..end];
-        if var.is_empty() || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        if strict && (var.is_empty() || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
             return Err(ConnectorError::InvalidInput(format!("invalid env var name '{var}'")));
         }
-        let val = std::env::var(var).map_err(|_| {
-            ConnectorError::InvalidInput(format!("required environment variable '{var}' is not set"))
-        })?;
-        if val.is_empty() {
-            return Err(ConnectorError::InvalidInput(format!("required environment variable '{var}' is empty")));
-        }
-        out.push_str(&val);
+        out.push_str(&resolve(var)?);
         rest = &after[end + 1..];
     }
     out.push_str(rest);
     Ok(out)
 }
 
+fn expand_env_str(s: &str) -> Result<String, ConnectorError> {
+    rewrite_env_placeholders(s, true, |var| {
+        let val = std::env::var(var).map_err(|_| {
+            ConnectorError::InvalidInput(format!("required environment variable '{var}' is not set"))
+        })?;
+        if val.is_empty() {
+            return Err(ConnectorError::InvalidInput(format!("required environment variable '{var}' is empty")));
+        }
+        Ok(val)
+    })
+}
+
 fn validate_env_placeholders(val: &Value) -> Result<(), ConnectorError> {
     match val {
-        Value::String(s) => {
-            let mut rest = s.as_str();
-            while let Some(idx) = rest.find("${ENV:") {
-                let after = &rest[idx + 6..];
-                let end = after.find('}').ok_or_else(|| {
-                    ConnectorError::InvalidInput("unclosed '${ENV:...' placeholder in job spec".into())
-                })?;
-                let var = &after[..end];
-                if var.is_empty() || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    return Err(ConnectorError::InvalidInput(format!("invalid env var name '{var}'")));
-                }
-                rest = &after[end + 1..];
-            }
-        }
-        Value::Array(arr) => {
-            for item in arr {
-                validate_env_placeholders(item)?;
-            }
-        }
-        Value::Object(map) => {
-            for (_, v) in map {
-                validate_env_placeholders(v)?;
-            }
-        }
+        Value::String(s) => { let _ = rewrite_env_placeholders(s, true, |_| Ok(String::new()))?; }
+        Value::Array(arr) => for item in arr { validate_env_placeholders(item)?; },
+        Value::Object(map) => for (_, v) in map { validate_env_placeholders(v)?; },
         _ => {}
     }
     Ok(())
 }
 
 fn replace_env_spans(s: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(idx) = rest.find("${ENV:") {
-        out.push_str(&rest[..idx]);
-        let after = &rest[idx + 6..];
-        if let Some(end) = after.find('}') {
-            out.push_str(replacement);
-            rest = &after[end + 1..];
-        } else {
-            out.push_str(&rest[idx..]);
-            return out;
-        }
-    }
-    out.push_str(rest);
-    out
+    rewrite_env_placeholders(s, false, |_| Ok(replacement.to_string())).unwrap_or_else(|_| s.to_string())
 }
 
 fn replace_placeholders_for_syntax_check(val: &mut Value) {
@@ -182,15 +163,6 @@ pub fn parse_job_json_expanded(json_bytes: &[u8]) -> Result<JobSpec, ConnectorEr
     Ok(spec)
 }
 
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 fn is_valid_uri_scheme(s: &str) -> bool {
     let bytes = s.as_bytes();
     !bytes.is_empty()
@@ -201,23 +173,10 @@ fn is_valid_uri_scheme(s: &str) -> bool {
 /// Percent-decodes `%XX` sequences in a URI component, returning `Some(decoded)` when at least
 /// one valid `%XX` sequence was decoded into valid UTF-8.
 pub fn percent_decode_uri_component(raw: &str) -> Option<String> {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut changed = false;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
-                i += 3;
-                changed = true;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
+    match percent_encoding::percent_decode_str(raw).decode_utf8().ok()? {
+        Cow::Owned(s) => Some(s),
+        Cow::Borrowed(_) => None,
     }
-    changed.then(|| String::from_utf8(out).ok()).flatten()
 }
 
 /// Extracts the raw embedded password slice from `scheme://user:<pass>@host...` if non-empty.
@@ -265,7 +224,7 @@ pub fn redact_uri_userinfo(text: &str) -> String {
         }
         let after = &text[after_idx..];
         let auth_end = after
-            .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>') || c.is_ascii_whitespace())
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'' | ')' | '>' | ']') || c.is_ascii_whitespace())
             .unwrap_or(after.len());
         let authority = &after[..auth_end];
         if let Some(at) = authority.rfind('@') {

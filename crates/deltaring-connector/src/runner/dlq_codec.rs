@@ -1,6 +1,6 @@
 //! Arrow <-> JSON & Zstd Parquet Export Codecs for the Rolling DLQ Store (`B3.1–B3.2`).
 
-use std::fs::{self, File};
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,13 +15,14 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use deltaring_core::DlqErrorCode;
-use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Map, Value};
 
 use crate::model::{ConnectorError, TableId};
-use crate::runner::dlq_store::{canonical_dlq_schema, DlqRecordRow, StructuredDlqBatch};
+use crate::runner::dlq_store::{
+    canonical_dlq_schema, write_dlq_parquet_file, DlqRecordRow, StructuredDlqBatch,
+};
 
 /// Converts a single row of any Arrow [`RecordBatch`] into a canonical lossless JSON object string.
 pub fn record_batch_row_to_json(batch: &RecordBatch, row: usize) -> String {
@@ -56,7 +57,7 @@ pub fn arrow_cell_to_json(col: &ArrayRef, row: usize) -> Value {
         }
         DataType::Decimal128(_, scale) => {
             let v = col.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row);
-            Value::String(format_decimal_i128(v, *scale))
+            Value::String(deltaring_core::format_decimal128(v, *scale))
         }
         DataType::Decimal256(_, _) => {
             let arr = col.as_any().downcast_ref::<Decimal256Array>().unwrap();
@@ -83,28 +84,8 @@ pub fn arrow_cell_to_json(col: &ArrayRef, row: usize) -> Value {
     }
 }
 
-fn format_decimal_i128(val: i128, scale: i8) -> String {
-    if scale <= 0 {
-        return format!("{val}{}", "0".repeat(scale.unsigned_abs() as usize));
-    }
-    let neg = if val < 0 { "-" } else { "" };
-    let digits = val.unsigned_abs().to_string();
-    let sc = scale as usize;
-    if digits.len() <= sc {
-        format!("{neg}0.{}{digits}", "0".repeat(sc - digits.len()))
-    } else {
-        let split = digits.len() - sc;
-        format!("{neg}{}.{}", &digits[..split], &digits[split..])
-    }
-}
-
 fn hex_prefixed(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(4 + bytes.len() * 2);
-    s.push_str("hex:");
-    for &b in bytes {
-        s.push_str(&format!("{b:02x}"));
-    }
-    s
+    format!("hex:{}", hex::encode(bytes))
 }
 
 /// Reconstructs a `Utf8View`/`BinaryView`-normalized `RecordBatch` from JSON object rows aligned
@@ -166,19 +147,10 @@ pub(crate) fn lookup_case_insensitive<'a>(map: &'a Map<String, Value>, name: &st
 }
 
 pub(crate) fn decode_hex_or_raw(s: &str) -> Result<Vec<u8>, ConnectorError> {
-    if let Some(hex) = s.strip_prefix("hex:") {
-        if !hex.len().is_multiple_of(2) {
-            return Err(ConnectorError::InvalidInput("odd-length hex binary in DLQ replay".into()));
-        }
-        let mut out = Vec::with_capacity(hex.len() / 2);
-        for chunk in hex.as_bytes().as_chunks::<2>().0 {
-            let hs = std::str::from_utf8(chunk).map_err(|_| ConnectorError::InvalidInput("invalid hex".into()))?;
-            let b = u8::from_str_radix(hs, 16).map_err(|_| ConnectorError::InvalidInput("invalid hex byte".into()))?;
-            out.push(b);
-        }
-        Ok(out)
-    } else {
-        Ok(s.as_bytes().to_vec())
+    match s.strip_prefix("hex:") {
+        Some(h) => hex::decode(h)
+            .map_err(|e| ConnectorError::InvalidInput(format!("invalid hex binary in DLQ replay: {e}"))),
+        None => Ok(s.as_bytes().to_vec()),
     }
 }
 
@@ -219,16 +191,7 @@ pub fn export_dlq_records_to_parquet(records: &[DlqRecordRow], out_path: &Path) 
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()))
         .build();
-    let file = File::create(out_path)?;
-    let mut writer = ArrowWriter::try_new(file, schema, Some(props))
-        .map_err(|e| ConnectorError::Protocol(format!("dlq export parquet init: {e}")))?;
-    writer
-        .write(&batch)
-        .map_err(|e| ConnectorError::Protocol(format!("dlq export parquet write: {e}")))?;
-    writer
-        .close()
-        .map_err(|e| ConnectorError::Protocol(format!("dlq export parquet close: {e}")))?;
-    Ok(())
+    write_dlq_parquet_file(out_path, schema, &batch, props, false, "dlq export parquet")
 }
 
 /// Converts a raw legacy DLQ [`RecordBatch`] (e.g. from ring stage) into a [`StructuredDlqBatch`].

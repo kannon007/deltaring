@@ -12,30 +12,25 @@ use crate::job::spec::JobReadMode;
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 use crate::schema_planner::DropColumnPolicy;
 
+fn validate_inc_wm(kind: &str, read_mode: JobReadMode, wm: Option<&str>) -> Result<(), ConnectorError> {
+    if read_mode == JobReadMode::IncrementalBatch && wm.map(str::trim).unwrap_or("").is_empty() {
+        return Err(ConnectorError::PreflightRejected(format!(
+            "source.{kind} with read_mode=incremental_batch requires non-empty watermark_column"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_m5_source(src: &SourceConfig, read_mode: JobReadMode) -> Result<(), ConnectorError> {
     let is_streaming = read_mode.is_streaming();
     match src {
         SourceConfig::BigQuery(c) => {
             c.validate(is_streaming)?;
-            if read_mode == JobReadMode::IncrementalBatch
-                && c.watermark_column.as_deref().map(str::trim).unwrap_or("").is_empty()
-            {
-                return Err(ConnectorError::PreflightRejected(
-                    "source.bigquery with read_mode=incremental_batch requires non-empty watermark_column".into(),
-                ));
-            }
-            Ok(())
+            validate_inc_wm("bigquery", read_mode, c.watermark_column.as_deref())
         }
         SourceConfig::Snowflake(c) => {
             c.validate(is_streaming)?;
-            if read_mode == JobReadMode::IncrementalBatch
-                && c.watermark_column.as_deref().map(str::trim).unwrap_or("").is_empty()
-            {
-                return Err(ConnectorError::PreflightRejected(
-                    "source.snowflake with read_mode=incremental_batch requires non-empty watermark_column".into(),
-                ));
-            }
-            Ok(())
+            validate_inc_wm("snowflake", read_mode, c.watermark_column.as_deref())
         }
         _ => Ok(()),
     }
@@ -138,29 +133,11 @@ pub(crate) fn target_table_m5(cfg: &SinkConfig, src: &TableId) -> Option<TableId
     }
 }
 
-pub(crate) fn drop_policy_m5(cfg: &SinkConfig) -> Option<DropColumnPolicy> {
+pub(crate) fn sink_common_m5(cfg: &SinkConfig) -> Option<(DropColumnPolicy, bool, Option<&str>)> {
     match cfg {
-        SinkConfig::BigQuery(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Snowflake(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Http(c) => Some(c.drop_column_policy.into_policy()),
-        _ => None,
-    }
-}
-
-pub(crate) fn require_exact_once_m5(cfg: &SinkConfig) -> Option<bool> {
-    match cfg {
-        SinkConfig::BigQuery(c) => Some(c.require_exact_once),
-        SinkConfig::Snowflake(c) => Some(c.require_exact_once),
-        SinkConfig::Http(c) => Some(c.require_exact_once),
-        _ => None,
-    }
-}
-
-pub(crate) fn table_name_override_m5(cfg: &SinkConfig) -> Option<Option<&str>> {
-    match cfg {
-        SinkConfig::BigQuery(c) => Some(c.table_name.as_deref()),
-        SinkConfig::Snowflake(c) => Some(c.table_name.as_deref()),
-        SinkConfig::Http(_) => Some(None),
+        SinkConfig::BigQuery(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.table_name.as_deref())),
+        SinkConfig::Snowflake(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.table_name.as_deref())),
+        SinkConfig::Http(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, None)),
         _ => None,
     }
 }

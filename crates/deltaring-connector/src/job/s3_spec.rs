@@ -8,12 +8,12 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::{DropPolicySpec, RedactedString};
+use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_30s as d_io_ms, DropPolicySpec, RedactedString,
+};
 use crate::job::tls_config::{validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
 
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 30_000 }
 fn d_s3_region() -> String { "us-east-1".into() }
 fn d_default_ns() -> String { "default".into() }
 fn d_batch_size() -> usize { 4_096 }
@@ -140,141 +140,115 @@ pub struct IcebergPartitionFieldSpec {
     #[serde(default)] pub name: Option<String>,
 }
 
-/// Iceberg REST Catalog Source config (`kind: iceberg_rest`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IcebergRestSourceConfig {
-    pub uri: String,
-    #[serde(default)] pub warehouse: Option<String>,
-    #[serde(default)] pub prefix: Option<String>,
-    #[serde(default)] pub auth_mode: Option<IcebergRestAuthMode>,
-    #[serde(default)] pub token: Option<RedactedString>,
-    #[serde(default)] pub user: Option<String>,
-    #[serde(default)] pub password: Option<RedactedString>,
-    #[serde(default)] pub oauth2_token_uri: Option<String>,
-    #[serde(default)] pub oauth2_client_id: Option<String>,
-    #[serde(default)] pub oauth2_client_secret: Option<RedactedString>,
-    #[serde(default)] pub oauth2_scope: Option<String>,
-    #[serde(default)] pub sigv4_service: Option<String>,
-    #[serde(default)] pub sigv4_region: Option<String>,
-    #[serde(default)] pub vended_credentials: bool,
-    #[serde(default = "d_default_ns")] pub namespace: String,
-    pub table: String,
-    #[serde(default)] pub s3: Option<S3EndpointSpec>,
-    #[serde(default)] pub local_warehouse_dir: Option<PathBuf>,
-    #[serde(default)] pub pk_columns: Vec<String>,
-    #[serde(default)] pub from_snapshot_id: Option<i64>,
-    #[serde(default = "d_batch_size")] pub batch_size: usize,
-    #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
-    #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
-    #[serde(default)] pub tls: Option<TlsConfigSpec>,
+macro_rules! define_iceberg_rest_config {
+    (
+        $(#[$doc:meta])*
+        pub struct $name:ident,
+        ctx = $ctx:literal,
+        label = $label:literal,
+        require_table = $req_table:tt,
+        { $($extra_field:tt)* }
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        pub struct $name {
+            pub uri: String,
+            #[serde(default)] pub warehouse: Option<String>,
+            #[serde(default)] pub prefix: Option<String>,
+            #[serde(default)] pub auth_mode: Option<IcebergRestAuthMode>,
+            #[serde(default)] pub token: Option<RedactedString>,
+            #[serde(default)] pub user: Option<String>,
+            #[serde(default)] pub password: Option<RedactedString>,
+            #[serde(default)] pub oauth2_token_uri: Option<String>,
+            #[serde(default)] pub oauth2_client_id: Option<String>,
+            #[serde(default)] pub oauth2_client_secret: Option<RedactedString>,
+            #[serde(default)] pub oauth2_scope: Option<String>,
+            #[serde(default)] pub sigv4_service: Option<String>,
+            #[serde(default)] pub sigv4_region: Option<String>,
+            #[serde(default)] pub vended_credentials: bool,
+            $($extra_field)*
+            #[serde(default)] pub s3: Option<S3EndpointSpec>,
+            #[serde(default)] pub local_warehouse_dir: Option<PathBuf>,
+            #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
+            #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
+            #[serde(default)] pub tls: Option<TlsConfigSpec>,
+        }
+
+        impl $name {
+            pub fn resolved_auth_mode(&self) -> IcebergRestAuthMode {
+                resolve_rest_auth_mode(
+                    self.auth_mode,
+                    self.oauth2_client_id.is_some() || self.oauth2_client_secret.is_some(),
+                    self.sigv4_service.is_some(),
+                    self.token.is_some(),
+                    self.user.is_some(),
+                )
+            }
+
+            pub fn resolved_sigv4_service(&self) -> &str {
+                self.sigv4_service.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("glue")
+            }
+
+            pub fn resolved_sigv4_region(&self) -> &str {
+                self.sigv4_region
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| self.s3.as_ref().map(|s| s.region.as_str()).filter(|s| !s.trim().is_empty()))
+                    .unwrap_or("us-east-1")
+            }
+
+            pub fn validate(&self) -> Result<(), ConnectorError> {
+                if !check_rest_required!(self, $req_table) {
+                    return Err(ConnectorError::InvalidInput($label.into()));
+                }
+                if self.connect_timeout_ms == 0 || self.io_timeout_ms == 0 {
+                    return Err(ConnectorError::InvalidInput(concat!($ctx, " timeouts must be > 0").into()));
+                }
+                validate_rest_auth_and_storage(
+                    $ctx, self.resolved_auth_mode(), &self.uri,
+                    self.oauth2_token_uri.as_deref(), self.oauth2_client_id.as_deref(),
+                    self.oauth2_client_secret.as_ref(), self.s3.as_ref(), self.tls.as_ref(),
+                )
+            }
+        }
+    };
 }
 
-impl IcebergRestSourceConfig {
-    pub fn resolved_auth_mode(&self) -> IcebergRestAuthMode {
-        resolve_rest_auth_mode(
-            self.auth_mode,
-            self.oauth2_client_id.is_some() || self.oauth2_client_secret.is_some(),
-            self.sigv4_service.is_some(),
-            self.token.is_some(),
-            self.user.is_some(),
-        )
-    }
-
-    pub fn resolved_sigv4_service(&self) -> &str {
-        self.sigv4_service.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("glue")
-    }
-
-    pub fn resolved_sigv4_region(&self) -> &str {
-        self.sigv4_region
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.s3.as_ref().map(|s| s.region.as_str()).filter(|s| !s.trim().is_empty()))
-            .unwrap_or("us-east-1")
-    }
-
-    pub fn validate(&self) -> Result<(), ConnectorError> {
-        if self.uri.trim().is_empty() || self.table.trim().is_empty() {
-            return Err(ConnectorError::InvalidInput("iceberg_rest source requires non-empty uri and table".into()));
-        }
-        if self.connect_timeout_ms == 0 || self.io_timeout_ms == 0 {
-            return Err(ConnectorError::InvalidInput("source.iceberg_rest timeouts must be > 0".into()));
-        }
-        validate_rest_auth_and_storage(
-            "source.iceberg_rest", self.resolved_auth_mode(), &self.uri,
-            self.oauth2_token_uri.as_deref(), self.oauth2_client_id.as_deref(),
-            self.oauth2_client_secret.as_ref(), self.s3.as_ref(), self.tls.as_ref(),
-        )
-    }
+macro_rules! check_rest_required {
+    ($self:ident, true) => { !$self.uri.trim().is_empty() && !$self.table.trim().is_empty() };
+    ($self:ident, false) => { !$self.uri.trim().is_empty() };
 }
 
-/// Iceberg REST Catalog Sink config (`kind: iceberg_rest`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct IcebergRestSinkConfig {
-    pub uri: String,
-    #[serde(default)] pub warehouse: Option<String>,
-    #[serde(default)] pub prefix: Option<String>,
-    #[serde(default)] pub auth_mode: Option<IcebergRestAuthMode>,
-    #[serde(default)] pub token: Option<RedactedString>,
-    #[serde(default)] pub user: Option<String>,
-    #[serde(default)] pub password: Option<RedactedString>,
-    #[serde(default)] pub oauth2_token_uri: Option<String>,
-    #[serde(default)] pub oauth2_client_id: Option<String>,
-    #[serde(default)] pub oauth2_client_secret: Option<RedactedString>,
-    #[serde(default)] pub oauth2_scope: Option<String>,
-    #[serde(default)] pub sigv4_service: Option<String>,
-    #[serde(default)] pub sigv4_region: Option<String>,
-    #[serde(default)] pub vended_credentials: bool,
-    #[serde(default)] pub target_namespace: Option<String>,
-    #[serde(default)] pub table_name: Option<String>,
-    #[serde(default)] pub s3: Option<S3EndpointSpec>,
-    #[serde(default)] pub local_warehouse_dir: Option<PathBuf>,
-    #[serde(default)] pub partition_by: Vec<IcebergPartitionFieldSpec>,
-    #[serde(default)] pub drop_column_policy: DropPolicySpec,
-    #[serde(default)] pub require_exact_once: bool,
-    #[serde(default = "d_conn_ms")] pub connect_timeout_ms: u64,
-    #[serde(default = "d_io_ms")] pub io_timeout_ms: u64,
-    #[serde(default)] pub tls: Option<TlsConfigSpec>,
-}
-
-impl IcebergRestSinkConfig {
-    pub fn resolved_auth_mode(&self) -> IcebergRestAuthMode {
-        resolve_rest_auth_mode(
-            self.auth_mode,
-            self.oauth2_client_id.is_some() || self.oauth2_client_secret.is_some(),
-            self.sigv4_service.is_some(),
-            self.token.is_some(),
-            self.user.is_some(),
-        )
+define_iceberg_rest_config!(
+    /// Iceberg REST Catalog Source config (`kind: iceberg_rest`).
+    pub struct IcebergRestSourceConfig,
+    ctx = "source.iceberg_rest",
+    label = "iceberg_rest source requires non-empty uri and table",
+    require_table = true,
+    {
+        #[serde(default = "d_default_ns")] pub namespace: String,
+        pub table: String,
+        #[serde(default)] pub pk_columns: Vec<String>,
+        #[serde(default)] pub from_snapshot_id: Option<i64>,
+        #[serde(default = "d_batch_size")] pub batch_size: usize,
     }
+);
 
-    pub fn resolved_sigv4_service(&self) -> &str {
-        self.sigv4_service.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("glue")
+define_iceberg_rest_config!(
+    /// Iceberg REST Catalog Sink config (`kind: iceberg_rest`).
+    pub struct IcebergRestSinkConfig,
+    ctx = "sink.iceberg_rest",
+    label = "iceberg_rest sink requires non-empty uri",
+    require_table = false,
+    {
+        #[serde(default)] pub target_namespace: Option<String>,
+        #[serde(default)] pub table_name: Option<String>,
+        #[serde(default)] pub partition_by: Vec<IcebergPartitionFieldSpec>,
+        #[serde(default)] pub drop_column_policy: DropPolicySpec,
+        #[serde(default)] pub require_exact_once: bool,
     }
-
-    pub fn resolved_sigv4_region(&self) -> &str {
-        self.sigv4_region
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| self.s3.as_ref().map(|s| s.region.as_str()).filter(|s| !s.trim().is_empty()))
-            .unwrap_or("us-east-1")
-    }
-
-    pub fn validate(&self) -> Result<(), ConnectorError> {
-        if self.uri.trim().is_empty() {
-            return Err(ConnectorError::InvalidInput("iceberg_rest sink requires non-empty uri".into()));
-        }
-        if self.connect_timeout_ms == 0 || self.io_timeout_ms == 0 {
-            return Err(ConnectorError::InvalidInput("sink.iceberg_rest timeouts must be > 0".into()));
-        }
-        validate_rest_auth_and_storage(
-            "sink.iceberg_rest", self.resolved_auth_mode(), &self.uri,
-            self.oauth2_token_uri.as_deref(), self.oauth2_client_id.as_deref(),
-            self.oauth2_client_secret.as_ref(), self.s3.as_ref(), self.tls.as_ref(),
-        )
-    }
-}
+);
 
 fn resolve_rest_auth_mode(
     explicit: Option<IcebergRestAuthMode>, has_oauth2: bool, has_sigv4: bool, has_token: bool, has_user: bool,

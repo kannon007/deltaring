@@ -74,6 +74,7 @@ pub(super) fn decode_record_runs(
     next_epoch: &mut u64,
 ) -> Result<Vec<(i64, i64, ChangelogBatch)>, ConnectorError> {
     let mut out = Vec::new();
+    let mut epoch = *next_epoch;
     let mut i = 0usize;
     while i < recs.len() {
         let is_tombstone = recs[i].value.is_none();
@@ -85,17 +86,18 @@ pub(super) fn decode_record_runs(
         let max_offset = run.iter().map(|r| r.offset).max().unwrap_or(0);
         let max_ts_ms = run.iter().map(|r| r.timestamp_ms).max().unwrap_or(0);
         let cb = if is_tombstone {
-            decode_tombstone_run(run, schema, pk_columns, pipeline_id, 1, *next_epoch)?
+            decode_tombstone_run(run, schema, pk_columns, pipeline_id, 1, epoch)?
         } else {
             let slices: Vec<(&[u8], i64)> = run
                 .iter()
                 .filter_map(|r| r.value.as_deref().map(|v| (v, r.timestamp_ms)))
                 .collect();
-            codec.decode_batch(&slices, schema, pipeline_id, 1, *next_epoch)?
+            codec.decode_batch(&slices, schema, pipeline_id, 1, epoch)?
         };
-        *next_epoch = next_epoch.saturating_add(1);
+        epoch = epoch.saturating_add(1);
         out.push((max_offset, max_ts_ms, cb));
     }
+    *next_epoch = epoch;
     Ok(out)
 }
 

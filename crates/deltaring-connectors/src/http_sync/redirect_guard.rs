@@ -135,6 +135,25 @@ pub(crate) fn host_in_allowlist(next: &ParsedHttpUrl, allowlist: &[String]) -> b
     allowlist.iter().any(|e| e == &bare || e == &bracketed || e == &host_port)
 }
 
+fn extract_raw_http_host(raw: &str) -> Option<&str> {
+    let t = raw.trim();
+    let rest = if t.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &t[7..]
+    } else if t.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        &t[8..]
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if let Some(after) = host_port.strip_prefix('[') {
+        let end = after.find(']')?;
+        Some(&host_port[..=end + 1])
+    } else {
+        Some(host_port.split(':').next()?)
+    }
+}
+
 pub(crate) fn validate_followup_url_policy(
     origin: &ParsedHttpUrl,
     prev: &ParsedHttpUrl,
@@ -144,7 +163,20 @@ pub(crate) fn validate_followup_url_policy(
     forbid_link_local: bool,
     ctx: &str,
 ) -> Result<ParsedHttpUrl, LakehouseError> {
-    let next = validate_followup_url(origin, prev, next_raw, allow_cross_origin, ctx)?;
+    let next = match validate_followup_url(origin, prev, next_raw, allow_cross_origin, ctx) {
+        Ok(u) => u,
+        Err(e @ LakehouseError::InvalidInput(_)) if forbid_link_local => {
+            if let Some(raw_host) = extract_raw_http_host(next_raw)
+                .filter(|h| is_link_local_redirect_host(h))
+            {
+                return Err(LakehouseError::InvalidInput(format!(
+                    "{ctx}: refusing redirect to link-local/metadata host '{raw_host}'"
+                )));
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     if forbid_link_local && is_link_local_redirect_host(&next.host) {
         return Err(LakehouseError::InvalidInput(format!(
             "{ctx}: refusing redirect to link-local/metadata host '{}'",

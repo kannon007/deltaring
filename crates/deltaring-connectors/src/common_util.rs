@@ -21,7 +21,6 @@ pub const DEFAULT_MAX_CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 struct CacheEntry<T> {
     value: T,
     expires_at: Instant,
-    generation: u64,
 }
 
 struct CacheState<T> {
@@ -116,8 +115,7 @@ impl<T: Clone> SingleFlightCache<T> {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.generation == pre_gen {
             guard.generation = guard.generation.wrapping_add(1);
-            let generation = guard.generation;
-            guard.entry = Some(CacheEntry { value: value.clone(), expires_at, generation });
+            guard.entry = Some(CacheEntry { value: value.clone(), expires_at });
         }
         Ok(value)
     }

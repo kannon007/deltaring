@@ -71,8 +71,8 @@ impl WasmArrowType {
                 scale: *scale,
             }),
             DataType::Timestamp(TimeUnit::Microsecond, _) => Ok(Self::TimestampMicros),
-            DataType::Utf8View | DataType::Utf8 | DataType::LargeUtf8 => Ok(Self::Utf8View),
-            DataType::BinaryView | DataType::Binary | DataType::LargeBinary => Ok(Self::BinaryView),
+            DataType::Utf8View => Ok(Self::Utf8View),
+            DataType::BinaryView => Ok(Self::BinaryView),
             DataType::Boolean => Ok(Self::Boolean),
             other => Err(WasmError::AbiViolation(format!(
                 "unsupported Arrow type for Wasm ABI v2: {other:?}"

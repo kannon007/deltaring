@@ -6,16 +6,20 @@ use arrow_schema::{DataType, Field, Schema};
 
 use crate::error::CoreError;
 
+/// Maps legacy non-view variable-length string/binary Arrow types to their view equivalents.
+#[inline]
+pub(crate) fn view_target_type(dt: &DataType) -> Option<DataType> {
+    match dt {
+        DataType::Utf8 | DataType::LargeUtf8 => Some(DataType::Utf8View),
+        DataType::Binary | DataType::LargeBinary => Some(DataType::BinaryView),
+        _ => None,
+    }
+}
+
 /// Upgrades any `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary` fields in `schema` to
 /// zero-copy `Utf8View`/`BinaryView` while preserving field and schema metadata.
 pub fn normalize_schema_to_views(schema: &Arc<Schema>) -> Arc<Schema> {
-    let needs_upgrade = schema.fields().iter().any(|f| {
-        matches!(
-            f.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-        )
-    });
-    if !needs_upgrade {
+    if !schema.fields().iter().any(|f| view_target_type(f.data_type()).is_some()) {
         return Arc::clone(schema);
     }
 
@@ -23,12 +27,7 @@ pub fn normalize_schema_to_views(schema: &Arc<Schema>) -> Arc<Schema> {
         .fields()
         .iter()
         .map(|field| {
-            let target = match field.data_type() {
-                DataType::Utf8 | DataType::LargeUtf8 => Some(DataType::Utf8View),
-                DataType::Binary | DataType::LargeBinary => Some(DataType::BinaryView),
-                _ => None,
-            };
-            if let Some(dt) = target {
+            if let Some(dt) = view_target_type(field.data_type()) {
                 Arc::new(
                     Field::new(field.name(), dt, field.is_nullable())
                         .with_metadata(field.metadata().clone()),
@@ -48,13 +47,7 @@ pub fn normalize_schema_to_views(schema: &Arc<Schema>) -> Arc<Schema> {
 /// Upgrades `Utf8`/`LargeUtf8`/`Binary`/`LargeBinary` columns into zero-copy `Utf8View`/`BinaryView`.
 pub fn normalize_to_views(batch: RecordBatch) -> Result<RecordBatch, CoreError> {
     let schema = batch.schema();
-    let needs_upgrade = schema.fields().iter().any(|f| {
-        matches!(
-            f.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-        )
-    });
-    if !needs_upgrade {
+    if !schema.fields().iter().any(|f| view_target_type(f.data_type()).is_some()) {
         return Ok(batch);
     }
 
@@ -79,10 +72,7 @@ pub fn normalize_to_views(batch: RecordBatch) -> Result<RecordBatch, CoreError> 
 /// Validates that no legacy non-view variable-length string/binary columns exist in `batch`.
 pub fn assert_view_invariant(batch: &RecordBatch) -> Result<(), CoreError> {
     for field in batch.schema().fields() {
-        if matches!(
-            field.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-        ) {
+        if view_target_type(field.data_type()).is_some() {
             return Err(CoreError::NonViewColumn {
                 column: field.name().clone(),
                 actual: format!("{:?}", field.data_type()),

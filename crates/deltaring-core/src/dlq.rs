@@ -147,14 +147,17 @@ pub fn split_valid_and_dlq_with_weights(
     Ok((valid_batch, valid_weights, Some(dlq_batch)))
 }
 
-/// Splits a `RecordBatch` into `(valid_rows_batch, optional_dlq_rows_batch)` in bulk
-/// using Arrow's vectorized `filter_record_batch` (preserving `StringView` zero-copy buffers).
-pub fn split_valid_and_dlq(
-    payload: &RecordBatch,
-    dlq_mask: Option<&BooleanBuffer>,
-) -> Result<(RecordBatch, Option<RecordBatch>), CoreError> {
-    let (valid, _, dlq) = split_valid_and_dlq_with_weights(payload, dlq_mask, None)?;
-    Ok((valid, dlq))
+/// Remaps `DlqEntry` row offsets through `old_to_new`, dropping entries mapped to `None`.
+pub fn remap_dlq_entries(entries: &[DlqEntry], old_to_new: &[Option<u32>]) -> Vec<DlqEntry> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            old_to_new
+                .get(e.row_offset as usize)
+                .and_then(|opt| *opt)
+                .map(|row_offset| DlqEntry { row_offset, code: e.code })
+        })
+        .collect()
 }
 
 #[cfg(test)]

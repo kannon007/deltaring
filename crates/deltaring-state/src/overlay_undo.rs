@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use bytes::{Buf, BufMut};
 use deltaring_core::CoreError;
 
 use crate::mode_b::{KvBackend, UndoEntry, MODE_B_HEADER_BYTES};
@@ -18,21 +19,21 @@ pub(crate) fn encode_undo_log(entries: &[UndoEntry]) -> Result<Vec<u8>, CoreErro
     let count = u32::try_from(entries.len())
         .map_err(|_| CoreError::StateStore("undo entry count exceeds u32".into()))?;
     let mut out = Vec::with_capacity(4 + entries.len() * 24);
-    out.extend_from_slice(&count.to_le_bytes());
+    out.put_u32_le(count);
     for (key, prior) in entries {
         let klen = u32::try_from(key.len())
             .map_err(|_| CoreError::StateStore("undo key length exceeds u32".into()))?;
-        out.extend_from_slice(&klen.to_le_bytes());
-        out.extend_from_slice(key);
+        out.put_u32_le(klen);
+        out.put_slice(key);
         match prior {
             Some(val) => {
-                out.push(1);
+                out.put_u8(1);
                 let vlen = u32::try_from(val.len())
                     .map_err(|_| CoreError::StateStore("undo value length exceeds u32".into()))?;
-                out.extend_from_slice(&vlen.to_le_bytes());
-                out.extend_from_slice(val);
+                out.put_u32_le(vlen);
+                out.put_slice(val);
             }
-            None => out.push(0),
+            None => out.put_u8(0),
         }
     }
     Ok(out)
@@ -40,49 +41,43 @@ pub(crate) fn encode_undo_log(entries: &[UndoEntry]) -> Result<Vec<u8>, CoreErro
 
 /// Decodes an undo log produced by [`encode_undo_log`].
 pub(crate) fn decode_undo_log(bytes: &[u8]) -> Result<Vec<UndoEntry>, CoreError> {
-    let read_u32 = |pos: &mut usize| -> Result<usize, CoreError> {
-        let end = pos
-            .checked_add(4)
-            .ok_or_else(|| CoreError::StateStore("undo offset overflow".into()))?;
-        let s = bytes
-            .get(*pos..end)
-            .ok_or_else(|| CoreError::StateStore("truncated undo header".into()))?;
-        *pos = end;
-        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]) as usize)
+    let mut cur = bytes;
+    let take_u32 = |c: &mut &[u8]| -> Result<usize, CoreError> {
+        if c.remaining() < 4 {
+            return Err(CoreError::StateStore("truncated undo header".into()));
+        }
+        Ok(c.get_u32_le() as usize)
     };
-    let read_slice = |pos: &mut usize, len: usize| -> Result<Vec<u8>, CoreError> {
-        let end = pos
-            .checked_add(len)
-            .ok_or_else(|| CoreError::StateStore("undo slice overflow".into()))?;
-        let s = bytes
-            .get(*pos..end)
-            .ok_or_else(|| CoreError::StateStore("truncated undo payload".into()))?;
-        *pos = end;
-        Ok(s.to_vec())
+    let take_vec = |c: &mut &[u8], len: usize| -> Result<Vec<u8>, CoreError> {
+        if c.remaining() < len {
+            return Err(CoreError::StateStore("truncated undo payload".into()));
+        }
+        let mut buf = vec![0u8; len];
+        c.copy_to_slice(&mut buf);
+        Ok(buf)
     };
-    let mut pos = 0usize;
-    let count = read_u32(&mut pos)?;
+    let count = take_u32(&mut cur)?;
     let mut out = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
-        let klen = read_u32(&mut pos)?;
-        let key = read_slice(&mut pos, klen)?;
-        let tag = *bytes
-            .get(pos)
-            .ok_or_else(|| CoreError::StateStore("truncated undo tag".into()))?;
-        pos += 1;
-        let prior = match tag {
+        let klen = take_u32(&mut cur)?;
+        let key = take_vec(&mut cur, klen)?;
+        if !cur.has_remaining() {
+            return Err(CoreError::StateStore("truncated undo tag".into()));
+        }
+        let prior = match cur.get_u8() {
             0 => None,
             1 => {
-                let vlen = read_u32(&mut pos)?;
-                Some(read_slice(&mut pos, vlen)?)
+                let vlen = take_u32(&mut cur)?;
+                Some(take_vec(&mut cur, vlen)?)
             }
             other => return Err(CoreError::StateStore(format!("invalid undo tag: {other}"))),
         };
         out.push((key, prior));
     }
-    if pos != bytes.len() {
+    if cur.has_remaining() {
+        let consumed = bytes.len() - cur.remaining();
         return Err(CoreError::StateStore(format!(
-            "trailing undo bytes: {pos}/{}",
+            "trailing undo bytes: {consumed}/{}",
             bytes.len()
         )));
     }

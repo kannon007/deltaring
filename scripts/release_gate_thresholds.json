@@ -1,7 +1,7 @@
 {
   "max_prod_lines_per_file": 400,
-  "max_unsafe_files": 2,
-  "max_unsafe_blocks": 2,
+  "max_unsafe_files": 1,
+  "max_unsafe_blocks": 1,
   "regression_tolerance_factor": 0.90,
   "phase0_gates": {
     "frame_envelope_bytes": 64,

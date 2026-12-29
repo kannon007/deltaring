@@ -1,40 +1,16 @@
-//! Isolated FFI & Wasm32 linear-memory guard (`<= 150` total lines, sole `unsafe` module in `deltaring-wasm`).
+//! Safe Wasm32 linear-memory guard (`#![forbid(unsafe_code)]`, `<= 150` total lines).
 
-#![allow(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use arrow_array::ffi::{from_ffi, to_ffi, FFI_ArrowArray, FFI_ArrowSchema};
-use arrow_array::{make_array, Array, ArrayRef};
-use arrow_schema::ArrowError;
 use wasmtime::{Memory, ResourceLimiter, Store};
 
 use crate::abi::WasmError;
 
 const DEFAULT_MAX_TABLE_ELEMENTS: usize = 10_000;
-
-/// Opaque, type-matched Arrow C Data Interface pair constructed solely by `export_array_to_c_abi`.
-pub struct ExportedArrowCArray {
-    array: FFI_ArrowArray,
-    schema: FFI_ArrowSchema,
-}
-
-/// Zero-copy exports an Arrow `Array` into the Arrow C Data Interface.
-pub fn export_array_to_c_abi(array: &dyn Array) -> Result<ExportedArrowCArray, ArrowError> {
-    let (array, schema) = to_ffi(&array.to_data())?;
-    Ok(ExportedArrowCArray { array, schema })
-}
-
-/// Zero-copy imports an `ExportedArrowCArray` back into an Arrow `ArrayRef` by value.
-pub fn import_array_from_c_abi(exported: ExportedArrowCArray) -> Result<ArrayRef, ArrowError> {
-    // SAFETY: `ExportedArrowCArray` has private fields and can only be constructed by
-    // `export_array_to_c_abi` via `arrow_array::ffi::to_ffi`. Consuming `exported` by value
-    // guarantees `array` and `schema` are initialized, type-matched, and never double-imported.
-    let data = unsafe { from_ffi(exported.array, &exported.schema)? };
-    Ok(make_array(data))
-}
 
 /// RAII guard blocking guest `memory.grow` while host code holds a linear-memory view.
 #[derive(Debug)]

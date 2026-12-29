@@ -10,6 +10,7 @@ use crate::error::CoreError;
 /// explicitly accounts for legitimately generated rows so `sink_committed_rows` always equals
 /// the true physical row count committed to downstream sinks.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct EpochIronLedger {
     pub epoch_id: u64,
     pub source_rows: u64,

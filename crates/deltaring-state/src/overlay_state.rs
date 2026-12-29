@@ -8,8 +8,8 @@ use std::sync::Arc;
 use deltaring_core::CoreError;
 
 use crate::mode_b::{
-    encode_mode_b_key, encode_scratch_key, next_prefix_bound, strip_mode_b_prefix, KvBackend,
-    ScanPage, MODE_B_HEADER_BYTES, SCRATCH_HEADER_BYTES,
+    encode_mode_b_key, encode_scratch_key, next_prefix_bound, should_stop_page,
+    strip_mode_b_prefix, KvBackend, ScanPage, MODE_B_HEADER_BYTES, SCRATCH_HEADER_BYTES,
 };
 
 const STACK_KEY_CAP: usize = 256;
@@ -326,9 +326,7 @@ pub(crate) fn scan_merged_prefix_page<B: KvBackend>(
                 let (ok, ov_val) = ov_it.peek().expect("peeked");
                 if let Some(v) = ov_val {
                     let eb = ok.len().saturating_sub(4).saturating_add(v.len());
-                    if out.len() >= cap_items
-                        || (!out.is_empty() && used_bytes.saturating_add(eb) > cap_bytes)
-                    {
+                    if should_stop_page(out.len(), used_bytes, eb, cap_items, cap_bytes) {
                         has_more = true;
                         break;
                     }
@@ -347,9 +345,7 @@ pub(crate) fn scan_merged_prefix_page<B: KvBackend>(
             } else {
                 let (dk, dv) = disk_it.peek().expect("peeked");
                 let eb = dk.len().saturating_sub(4).saturating_add(dv.len());
-                if out.len() >= cap_items
-                    || (!out.is_empty() && used_bytes.saturating_add(eb) > cap_bytes)
-                {
+                if should_stop_page(out.len(), used_bytes, eb, cap_items, cap_bytes) {
                     has_more = true;
                     break;
                 }

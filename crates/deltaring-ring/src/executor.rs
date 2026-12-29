@@ -310,14 +310,7 @@ impl DeterministicRingRuntime {
             rt.current_ledger.synthesized_rows += total_synthesized;
             Ok(())
         });
-        if res.is_err() {
-            if pre_gens.iter().any(|&(vid, pre, _)| self.vnode_gen(vid) != pre) { self.tainted = true; }
-            else { for &(vid, _, existed) in &pre_gens { if !existed { self.state_shards.remove_shard(vid); } } }
-        } else {
-            for &(vid, pre, _) in &pre_gens {
-                if self.vnode_gen(vid) != pre { self.state_shards.mark_group_mutated(vid); }
-            }
-        }
+        self.finalize_batch_mutations(res.is_err(), &pre_gens);
         res
     }
 
@@ -371,12 +364,7 @@ impl DeterministicRingRuntime {
                         rt.current_ledger.synthesized_rows += ctx.synthesized_rows;
                         Ok(())
                     });
-                    if step_res.is_err() {
-                        if mutated { self.tainted = true; }
-                        else if !existed { self.state_shards.remove_shard(vid); }
-                    } else if mutated {
-                        self.state_shards.mark_group_mutated(vid);
-                    }
+                    self.finalize_single_mutation(step_res.is_err(), vid, mutated, existed);
                     step_res
                 }
             }

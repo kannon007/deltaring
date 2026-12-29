@@ -7,18 +7,14 @@ use std::path::PathBuf;
 use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch, EpochIronLedger};
 use deltaring_state::{CheckpointFs, FrozenGroupSnapshot, SNAPSHOT_GROUPS};
 
-use crate::checkpoint::{
-    CheckpointCoordinator, CheckpointManifest, GroupCheckpointMeta, SerializableLedger,
-};
+use crate::checkpoint::{CheckpointCoordinator, CheckpointManifest, GroupCheckpointMeta};
+use crate::checkpoint_manifest::{is_staged_manifest_name, staged_manifest_rel};
 use crate::checkpoint_gc::{archive_previous_manifest, validate_manifest_upgrade_compat};
 use crate::checkpoint_io::{
     read_verified_manifest, update_schema_history, update_skew_history, verify_epoch_files,
     verify_file_checksum, write_file_atomic,
 };
 use crate::executor::DeterministicRingRuntime;
-
-const STAGED_PREFIX: &str = "manifest_staged_e";
-const STAGED_SUFFIX: &str = ".json";
 
 /// In-flight staged ring checkpoint awaiting downstream `sync_manifest.json` durability.
 #[derive(Clone, Debug)]
@@ -31,11 +27,9 @@ pub struct StagedRingEpoch {
     pub(crate) persisted_group_gens: Vec<(usize, u64)>,
 }
 
-fn staged_manifest_rel(epoch_id: u64) -> String { format!("{STAGED_PREFIX}{epoch_id}{STAGED_SUFFIX}") }
-
 fn list_staged_manifest_rels(fs: &dyn CheckpointFs) -> Result<Vec<String>, CoreError> {
     let names = fs.list_dir("").map_err(|e| CoreError::StateStore(format!("list checkpoint root: {e}")))?;
-    Ok(names.into_iter().filter(|s| s.starts_with(STAGED_PREFIX) && s.ends_with(STAGED_SUFFIX)).collect())
+    Ok(names.into_iter().filter(|s| is_staged_manifest_name(s)).collect())
 }
 
 fn remove_staged_rels(fs: &dyn CheckpointFs, rels: &[String]) -> Result<(), CoreError> {
@@ -166,8 +160,8 @@ impl CheckpointCoordinator {
         next_manifest.watermark_ts = wm_now;
         if let Some(cur) = source_cursor_bytes { next_manifest.source_cursor_bytes = cur; }
         if refresh_ledgers {
-            next_manifest.sealed_ledgers = runtime.sealed_ledgers().iter().map(SerializableLedger::from).collect();
-            next_manifest.cumulative_ledger = SerializableLedger::from(&runtime.cumulative_ledger());
+            next_manifest.sealed_ledgers = runtime.sealed_ledgers().to_vec();
+            next_manifest.cumulative_ledger = runtime.cumulative_ledger();
         }
         next_manifest.mode_b_epoch = mode_b_epoch;
         next_manifest.next_snapshot_group = runtime.state_shards.next_group();

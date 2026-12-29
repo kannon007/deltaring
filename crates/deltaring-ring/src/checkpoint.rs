@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
-use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch, EpochIronLedger};
+use deltaring_core::{deterministic_hash64, CoreError, DeltaBatch};
 use deltaring_state::{
     CheckpointFs, CheckpointMirrorStats, FrozenGroupSnapshot, LocalCheckpointFs,
 };
@@ -20,7 +20,7 @@ use crate::checkpoint_io::{
 };
 pub use crate::checkpoint_manifest::{
     CheckpointManifest, EpochFileMeta, GroupCheckpointMeta, OperatorStateSchema,
-    SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot, SkewHistoryEntry,
+    SchemaHistoryEntry, SkewCombinerSnapshot, SkewHistoryEntry,
 };
 use crate::executor::DeterministicRingRuntime;
 use crate::export::{export_batches_to_parquet, import_schema_from_parquet};
@@ -200,9 +200,8 @@ impl CheckpointCoordinator {
         next_manifest.committed_epoch = epoch_id;
         next_manifest.watermark_ts = runtime.watermark_ts();
         next_manifest.source_cursor_bytes = source_cursor_bytes;
-        next_manifest.sealed_ledgers =
-            runtime.sealed_ledgers().iter().map(SerializableLedger::from).collect();
-        next_manifest.cumulative_ledger = SerializableLedger::from(&runtime.cumulative_ledger());
+        next_manifest.sealed_ledgers = runtime.sealed_ledgers().to_vec();
+        next_manifest.cumulative_ledger = runtime.cumulative_ledger();
         next_manifest.mode_b_epoch = mode_b_epoch;
         next_manifest.next_snapshot_group = runtime.state_shards.next_group();
         next_manifest.checksum_u64 = next_manifest.compute_checksum()?;
@@ -272,12 +271,11 @@ impl CheckpointCoordinator {
             }
             runtime.state_shards.set_next_group(manifest.next_snapshot_group);
 
-            let ledgers: Vec<EpochIronLedger> =
-                manifest.sealed_ledgers.iter().map(EpochIronLedger::from).collect();
+            let ledgers = manifest.sealed_ledgers.clone();
             if manifest.cumulative_ledger.epoch_id > 0 {
                 runtime.restore_ledgers_with_cumulative(
                     ledgers,
-                    EpochIronLedger::from(&manifest.cumulative_ledger),
+                    manifest.cumulative_ledger,
                     manifest.committed_epoch + 1,
                 );
             } else {

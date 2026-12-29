@@ -50,43 +50,15 @@ pub struct OperatorStateSchema {
     pub config_compat_hash: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SerializableLedger {
-    pub epoch_id: u64,
-    pub source_rows: u64,
-    pub synthesized_rows: u64,
-    pub sink_committed_rows: u64,
-    pub filtered_rows: u64,
-    pub aux_dlq_rows: u64,
-    pub numeric_checksum: i128,
+pub(crate) const STAGED_PREFIX: &str = "manifest_staged_e";
+pub(crate) const STAGED_SUFFIX: &str = ".json";
+
+pub(crate) fn staged_manifest_rel(epoch_id: u64) -> String {
+    format!("{STAGED_PREFIX}{epoch_id}{STAGED_SUFFIX}")
 }
 
-impl From<&EpochIronLedger> for SerializableLedger {
-    fn from(l: &EpochIronLedger) -> Self {
-        Self {
-            epoch_id: l.epoch_id,
-            source_rows: l.source_rows,
-            synthesized_rows: l.synthesized_rows,
-            sink_committed_rows: l.sink_committed_rows,
-            filtered_rows: l.filtered_rows,
-            aux_dlq_rows: l.aux_dlq_rows,
-            numeric_checksum: l.numeric_checksum,
-        }
-    }
-}
-
-impl From<&SerializableLedger> for EpochIronLedger {
-    fn from(l: &SerializableLedger) -> Self {
-        Self {
-            epoch_id: l.epoch_id,
-            source_rows: l.source_rows,
-            synthesized_rows: l.synthesized_rows,
-            sink_committed_rows: l.sink_committed_rows,
-            filtered_rows: l.filtered_rows,
-            aux_dlq_rows: l.aux_dlq_rows,
-            numeric_checksum: l.numeric_checksum,
-        }
-    }
+pub(crate) fn is_staged_manifest_name(name: &str) -> bool {
+    name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,9 +76,9 @@ pub struct CheckpointManifest {
     pub groups: [Option<GroupCheckpointMeta>; SNAPSHOT_GROUPS],
     pub committed_epoch_files: Vec<EpochFileMeta>,
     pub dlq_epoch_files: Vec<EpochFileMeta>,
-    pub sealed_ledgers: Vec<SerializableLedger>,
+    pub sealed_ledgers: Vec<EpochIronLedger>,
     #[serde(default)]
-    pub cumulative_ledger: SerializableLedger,
+    pub cumulative_ledger: EpochIronLedger,
     pub mode_b_epoch: u64,
     pub next_snapshot_group: usize,
     pub checksum_u64: u64,
@@ -127,7 +99,7 @@ impl CheckpointManifest {
             committed_epoch_files: Vec::new(),
             dlq_epoch_files: Vec::new(),
             sealed_ledgers: Vec::new(),
-            cumulative_ledger: SerializableLedger::default(),
+            cumulative_ledger: EpochIronLedger::default(),
             mode_b_epoch: 0,
             next_snapshot_group: 0,
             checksum_u64: 0,

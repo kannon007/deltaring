@@ -46,6 +46,14 @@ fn has_ascii_drive_prefix(s: &str) -> bool {
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
+#[inline]
+fn has_drive_or_prefix(s: &str) -> bool {
+    has_ascii_drive_prefix(s)
+        || Path::new(s)
+            .components()
+            .any(|c| matches!(c, Component::Prefix(_)))
+}
+
 /// Normalizes a relative checkpoint path (`\` -> `/`, strips leading `/`), rejecting NUL bytes,
 /// `..` traversal, ASCII drive prefixes, and OS path prefixes (`Component::Prefix`).
 pub fn normalize_checkpoint_rel_path(rel: &str) -> io::Result<String> {
@@ -56,15 +64,7 @@ pub fn normalize_checkpoint_rel_path(rel: &str) -> io::Result<String> {
         ));
     }
     let clean = rel.replace('\\', "/");
-    if has_ascii_drive_prefix(rel)
-        || has_ascii_drive_prefix(&clean)
-        || Path::new(rel)
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-        || Path::new(&clean)
-            .components()
-            .any(|c| matches!(c, Component::Prefix(_)))
-    {
+    if has_drive_or_prefix(rel) || has_drive_or_prefix(&clean) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             format!("drive or path prefix forbidden in checkpoint path '{rel}'"),
@@ -174,22 +174,15 @@ pub trait CheckpointFs: Send + Sync + fmt::Debug {
         self.catchup_mirror(pinned_rel_paths)
     }
 
-    /// Ensures every primary file in `pinned_rel_paths` exists identically on the mirror replica
-    /// (syncing missing or mismatched files even when `mirror_lagging` is currently `false`).
-    /// Returns the number of files written to the mirror.
-    fn ensure_mirror_has(&self, _pinned_rel_paths: &[String]) -> io::Result<usize> {
-        Ok(0)
-    }
-
     /// Ensures every file in `pinned_rel_paths` exists identically on the mirror replica,
     /// validating every file via `verify(rel_path, bytes)` before writing to the mirror.
     /// Returns the number of files written to the mirror.
     fn ensure_mirror_has_verified(
         &self,
-        pinned_rel_paths: &[String],
+        _pinned_rel_paths: &[String],
         _verify: &CheckpointFileVerifier<'_>,
     ) -> io::Result<usize> {
-        self.ensure_mirror_has(pinned_rel_paths)
+        Ok(0)
     }
 
     /// Signals the start of a full post-publish GC sweep so mirrored backends can verify listing completeness.

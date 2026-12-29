@@ -1,42 +1,10 @@
-//! Integration tests for `deltaring-wasm`: Arrow C ABI zero-copy identity, `MemoryGrowLock`
-//! enforcement, trap chaos isolation, `< 5ms` live hot-swap, and stream-vs-batch bit-exactness.
+//! Integration tests for `deltaring-wasm`: `MemoryGrowLock` enforcement, trap chaos isolation,
+//! `< 5ms` live hot-swap, and stream-vs-batch bit-exactness.
 
 #![forbid(unsafe_code)]
 
-use arrow_array::{Array, Float64Array, StringViewArray};
-use deltaring_wasm::{export_array_to_c_abi, import_array_from_c_abi, MemoryGrowLock};
+use deltaring_wasm::MemoryGrowLock;
 use wasmtime::ResourceLimiter;
-
-#[test]
-fn arrow_c_abi_roundtrip_preserves_zero_copy_buffer_pointer() {
-    // 1. Float64Array zero-copy pointer identity
-    let src_f64 = Float64Array::from(vec![101.25, 202.5, 303.75, 405.0]);
-    let orig_f64_ptr = src_f64.values().as_ptr();
-    let exported_f64 = export_array_to_c_abi(&src_f64).expect("export f64");
-    let imported_f64 = import_array_from_c_abi(exported_f64).expect("import f64");
-    let roundtrip_f64 = imported_f64
-        .as_any()
-        .downcast_ref::<Float64Array>()
-        .expect("Float64Array");
-    assert_eq!(roundtrip_f64.values().as_ptr(), orig_f64_ptr);
-    assert_eq!(roundtrip_f64.values(), src_f64.values());
-
-    // 2. StringViewArray zero-copy out-of-line data buffer pointer identity
-    let src_sv = StringViewArray::from(vec![
-        "deltaring_engine_zero_copy_payload_alpha_001",
-        "deltaring_engine_zero_copy_payload_bravo_002",
-    ]);
-    let orig_sv_ptr = src_sv.data_buffers()[0].as_ptr();
-    let exported_sv = export_array_to_c_abi(&src_sv).expect("export StringView");
-    let imported_sv = import_array_from_c_abi(exported_sv).expect("import StringView");
-    let roundtrip_sv = imported_sv
-        .as_any()
-        .downcast_ref::<StringViewArray>()
-        .expect("StringViewArray");
-    assert_eq!(roundtrip_sv.data_buffers()[0].as_ptr(), orig_sv_ptr);
-    assert_eq!(roundtrip_sv.value(0), src_sv.value(0));
-    assert_eq!(roundtrip_sv.value(1), src_sv.value(1));
-}
 
 #[test]
 fn memory_grow_lock_unit_policy() {
@@ -247,7 +215,7 @@ mod jit_tests {
         .expect("rb");
 
         for (idx, bad_plugin) in [unreachable_mod, oob_mod, inf_loop_mod].into_iter().enumerate() {
-            swap.hot_swap(bad_plugin);
+            swap.try_hot_swap(bad_plugin).expect("hot swap bad plugin");
             let seq = (idx as u64) + 1;
             let frame = DeltaBatch::try_new(
                 FrameEnvelope::new_data(1, 1, 0, seq, seq as i64 * 100, 1, 2),
@@ -274,7 +242,7 @@ mod jit_tests {
         }
 
         // Verify post-trap recovery when hot-swapping back to clean v1
-        swap.hot_swap(clean_v1);
+        swap.try_hot_swap(clean_v1).expect("hot swap clean v1");
         let rec_frame = DeltaBatch::try_new(
             FrameEnvelope::new_data(1, 1, 0, 99, 9900, 4, 2),
             rb.clone(),
@@ -353,7 +321,7 @@ mod jit_tests {
         let mut first_gen = 0u64;
         for (idx, plugin) in [Arc::clone(&v2), Arc::clone(&v1), Arc::clone(&v2)].into_iter().enumerate() {
             let t0 = Instant::now();
-            let gen = swap.hot_swap(plugin);
+            let gen = swap.try_hot_swap(plugin).expect("hot swap plugin");
             let seq = (idx as u64) + 2;
             let frame = DeltaBatch::try_new(
                 FrameEnvelope::new_data(1, 1, 0, seq, seq as i64 * 100, 1, 2),

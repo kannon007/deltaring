@@ -21,16 +21,21 @@ use crate::checkpoint_fs::{
     CheckpointFileVerifier, CheckpointFs, CheckpointMirrorStats, MirrorErrorPolicy,
 };
 
+fn norm_manifest_trimmed(rel_path: &str) -> String {
+    rel_path.replace('\\', "/").trim_start_matches('/').to_string()
+}
+
 pub(crate) fn is_commit_manifest(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches('/');
-    trimmed == "manifest.json" || trimmed == "sync_manifest.json"
+    matches!(norm_manifest_trimmed(rel_path).as_str(), "manifest.json" | "sync_manifest.json")
 }
 
 pub(crate) fn is_staged_manifest(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/");
-    let trimmed = norm.trim_start_matches('/');
+    let trimmed = norm_manifest_trimmed(rel_path);
     !trimmed.contains('/') && trimmed.starts_with("manifest_staged_e") && trimmed.ends_with(".json")
+}
+
+pub(crate) fn is_any_manifest(rel_path: &str) -> bool {
+    is_commit_manifest(rel_path) || is_staged_manifest(rel_path)
 }
 
 fn read_existing_opt(fs: &dyn CheckpointFs, rel_path: &str) -> io::Result<Option<Vec<u8>>> {
@@ -150,34 +155,7 @@ impl CheckpointFs for MirroredCheckpointFs {
         rel_path: &str,
         verify: &dyn Fn(&[u8]) -> Result<(), String>,
     ) -> io::Result<Vec<u8>> {
-        let primary_err = match self.primary.read(rel_path) {
-            Ok(bytes) => match verify(&bytes) {
-                Ok(()) => return Ok(bytes),
-                Err(msg) => msg,
-            },
-            Err(e) => e.to_string(),
-        };
-
-        match self.mirror.read(rel_path) {
-            Ok(mirror_bytes) => match verify(&mirror_bytes) {
-                Ok(()) => {
-                    self.repair_primary(rel_path, &mirror_bytes);
-                    Ok(mirror_bytes)
-                }
-                Err(mirror_msg) => Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    format!(
-                        "checkpoint '{rel_path}' corrupt on BOTH primary ({primary_err}) and mirror ({mirror_msg})"
-                    ),
-                )),
-            },
-            Err(mirror_io) => Err(io::Error::new(
-                ErrorKind::InvalidData,
-                format!(
-                    "checkpoint '{rel_path}' unreadable/corrupt on primary ({primary_err}) and mirror ({mirror_io})"
-                ),
-            )),
-        }
+        self.verify_primary_or_mirror(rel_path, verify, false).map(|r| r.into_bytes())
     }
 
     fn read_latest_verified(
@@ -227,7 +205,7 @@ impl CheckpointFs for MirroredCheckpointFs {
     }
 
     fn write_atomic(&self, rel_path: &str, bytes: &[u8]) -> io::Result<()> {
-        let is_manifest = is_commit_manifest(rel_path) || is_staged_manifest(rel_path);
+        let is_manifest = is_any_manifest(rel_path);
         match self.policy {
             MirrorErrorPolicy::FailClosed => {
                 if is_manifest && self.mirror_lagging.load(Ordering::Acquire) {
@@ -362,10 +340,6 @@ impl CheckpointFs for MirroredCheckpointFs {
     ) -> io::Result<usize> {
         if !self.mirror_lagging.load(Ordering::Acquire) { return Ok(0); }
         self.sync_pinned_to_mirror(pinned_rel_paths, false, Some(verify))
-    }
-
-    fn ensure_mirror_has(&self, pinned_rel_paths: &[String]) -> io::Result<usize> {
-        self.sync_pinned_to_mirror(pinned_rel_paths, !self.mirror_lagging.load(Ordering::Acquire), None)
     }
 
     fn ensure_mirror_has_verified(
@@ -737,7 +711,7 @@ mod tests {
             "root list_dir after primary repair must still discover mirror-only staged manifests: {root_list:?}"
         );
 
-        // 4. ensure_mirror_has syncs missing/corrupt mirror files even when mirror_lagging == false.
+        // 4. ensure_mirror_has_verified syncs missing/corrupt mirror files even when mirror_lagging == false.
         let p3 = Arc::new(ToggleFailFs::default());
         let m3 = Arc::new(ToggleFailFs::default());
         p3.write_atomic("groups/g0_e2.parquet", b"GOOD_G2").unwrap();
@@ -750,7 +724,10 @@ mod tests {
         );
         assert!(!fs3.mirror_stats().mirror_lagging);
         let synced = fs3
-            .ensure_mirror_has(&["manifest_staged_e2.json".into(), "groups/g0_e2.parquet".into()])
+            .ensure_mirror_has_verified(
+                &["manifest_staged_e2.json".into(), "groups/g0_e2.parquet".into()],
+                &|_, _| Ok(()),
+            )
             .unwrap();
         assert_eq!(synced, 1, "only missing parquet file should be written to mirror");
         assert_eq!(m3.read("groups/g0_e2.parquet").unwrap(), b"GOOD_G2");

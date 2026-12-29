@@ -14,14 +14,14 @@ pub use crate::checkpoint_compat::{
     validate_manifest_upgrade_compat, validate_operator_fingerprints,
 };
 use crate::checkpoint_io::{read_verified_manifest, sync_manifest_to_mirror, write_file_atomic};
-use crate::checkpoint_manifest::CheckpointManifest;
+use crate::checkpoint_manifest::{
+    is_staged_manifest_name, CheckpointManifest, STAGED_PREFIX, STAGED_SUFFIX,
+};
 use crate::executor::DeterministicRingRuntime;
 
 const HISTORY_DIR: &str = "history";
 const HISTORY_PREFIX: &str = "manifest_e";
 const HISTORY_SUFFIX: &str = ".json";
-const STAGED_PREFIX: &str = "manifest_staged_e";
-const STAGED_SUFFIX: &str = ".json";
 
 /// Default upper bound on per-epoch committed/DLQ Parquet entries retained in `manifest.json`.
 pub const DEFAULT_MAX_RETAINED_EPOCH_FILES: usize = 256;
@@ -86,10 +86,6 @@ pub(crate) fn pin_manifest_files(manifest: &CheckpointManifest, pinned: &mut BTr
             pinned.insert(meta.parquet_file.clone());
         }
     }
-}
-
-fn is_staged_manifest_name(name: &str) -> bool {
-    name.starts_with(STAGED_PREFIX) && name.ends_with(STAGED_SUFFIX)
 }
 
 fn staged_manifest_epoch(name: &str) -> Option<u64> {

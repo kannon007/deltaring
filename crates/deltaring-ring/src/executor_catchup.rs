@@ -83,6 +83,31 @@ pub(crate) fn extract_dlq_codes(frame: &DeltaBatch, dlq_rows: usize) -> Vec<DlqE
 }
 
 impl DeterministicRingRuntime {
+    pub(crate) fn finalize_single_mutation(&mut self, is_err: bool, vid: u16, mutated: bool, existed: bool) {
+        if is_err {
+            if mutated { self.mark_tainted(); }
+            else if !existed { self.state_shards.remove_shard(vid); }
+        } else if mutated {
+            self.state_shards.mark_group_mutated(vid);
+        }
+    }
+
+    pub(crate) fn finalize_batch_mutations(&mut self, is_err: bool, pre_gens: &[(u16, u64, bool)]) {
+        if is_err {
+            if pre_gens.iter().any(|&(vid, pre, _)| self.vnode_gen(vid) != pre) {
+                self.mark_tainted();
+            } else {
+                for &(vid, _, existed) in pre_gens {
+                    if !existed { self.state_shards.remove_shard(vid); }
+                }
+            }
+        } else {
+            for &(vid, pre, _) in pre_gens {
+                if self.vnode_gen(vid) != pre { self.state_shards.mark_group_mutated(vid); }
+            }
+        }
+    }
+
     /// Atomically drains auxiliary DLQ batches paired 1:1 with per-row [`DlqErrorCode`] vectors
     /// and a provenance flag (`true` = exact unmodified pre-operator source rows safe for stateless
     /// `PreTransform` replay; `false` = in-transform rows).
@@ -143,23 +168,17 @@ impl DeterministicRingRuntime {
                 if (frame.envelope.flags & frame_flags::BROADCAST_VNODE) != 0 =>
             {
                 let wm = self.current_watermark_ts;
-                let pre_gens: Vec<(u16, u64)> = self
+                let pre_gens: Vec<(u16, u64, bool)> = self
                     .state_shards
                     .active_vnode_ids()
                     .into_iter()
                     .filter(|&vid| epoch_id > group_epochs[snapshot_group_of(vid)].unwrap_or(0))
-                    .map(|vid| (vid, self.vnode_gen(vid)))
+                    .map(|vid| (vid, self.vnode_gen(vid), true))
                     .collect();
                 let r = pre_gens
                     .iter()
-                    .try_for_each(|&(vid, _)| self.run_watermark_pipeline(vid, epoch_id, wm).map(|_| ()));
-                if r.is_err() && pre_gens.iter().any(|&(vid, pre)| self.vnode_gen(vid) != pre) {
-                    self.mark_tainted();
-                } else if r.is_ok() {
-                    for &(vid, pre) in &pre_gens {
-                        if self.vnode_gen(vid) != pre { self.state_shards.mark_group_mutated(vid); }
-                    }
-                }
+                    .try_for_each(|&(vid, _, _)| self.run_watermark_pipeline(vid, epoch_id, wm).map(|_| ()));
+                self.finalize_batch_mutations(r.is_err(), &pre_gens);
                 r
             }
             FrameKind::WatermarkHeartbeat => {
@@ -171,11 +190,8 @@ impl DeterministicRingRuntime {
                     let r = self
                         .run_watermark_pipeline(vid, epoch_id, self.current_watermark_ts)
                         .map(|_| ());
-                    if r.is_err() && self.vnode_gen(vid) != pre {
-                        self.mark_tainted();
-                    } else if r.is_ok() && self.vnode_gen(vid) != pre {
-                        self.state_shards.mark_group_mutated(vid);
-                    }
+                    let mutated = self.vnode_gen(vid) != pre;
+                    self.finalize_single_mutation(r.is_err(), vid, mutated, true);
                     r
                 }
             }
@@ -197,15 +213,7 @@ impl DeterministicRingRuntime {
                     let r = self
                         .run_data_pipeline(frame, true, &mut mutated, &mut existed)
                         .map(|_| ());
-                    if r.is_err() {
-                        if mutated {
-                            self.mark_tainted();
-                        } else if !existed {
-                            self.state_shards.remove_shard(vid);
-                        }
-                    } else if mutated {
-                        self.state_shards.mark_group_mutated(vid);
-                    }
+                    self.finalize_single_mutation(r.is_err(), vid, mutated, existed);
                     r
                 }
             }

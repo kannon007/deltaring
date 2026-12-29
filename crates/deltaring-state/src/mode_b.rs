@@ -14,6 +14,94 @@ pub const DEFAULT_MAX_UNDO_EPOCHS: usize = 64;
 pub(crate) type UndoEntry = (Vec<u8>, Option<Vec<u8>>);
 pub type KvPairs = Vec<(Vec<u8>, Vec<u8>)>;
 
+/// Returns `true` when adding an item of `entry_bytes` should terminate a bounded scan page.
+/// Always permits at least 1 item (`cur_items > 0`) so single large values make forward progress.
+#[inline]
+pub(crate) fn should_stop_page(
+    cur_items: usize,
+    cur_bytes: usize,
+    entry_bytes: usize,
+    cap_items: usize,
+    cap_bytes: usize,
+) -> bool {
+    cur_items >= cap_items
+        || (cur_items > 0 && cur_bytes.saturating_add(entry_bytes) > cap_bytes)
+}
+
+/// Forwards every `StateStore` method on `$ty` to its inner `EpochOverlayStore` field `$field`.
+macro_rules! delegate_state_store {
+    ($ty:ty, $field:tt) => {
+        impl $crate::mode_b::StateStore for $ty {
+            fn get(&self, vnode: u16, slot: u16, key: &[u8]) -> Result<Option<Vec<u8>>, deltaring_core::CoreError> {
+                self.$field.get(vnode, slot, key)
+            }
+            fn multi_get(&self, vnode: u16, slot: u16, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), deltaring_core::CoreError> {
+                self.$field.multi_get(vnode, slot, keys, out)
+            }
+            fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<$crate::mode_b::KvPairs, deltaring_core::CoreError> {
+                self.$field.prefix_scan(vnode, slot, prefix)
+            }
+            fn scan_prefix_page(
+                &self, vnode: u16, slot: u16, prefix: &[u8],
+                start_after: Option<&[u8]>, max_items: usize, max_bytes: usize,
+            ) -> Result<$crate::mode_b::ScanPage, deltaring_core::CoreError> {
+                self.$field.scan_prefix_page(vnode, slot, prefix, start_after, max_items, max_bytes)
+            }
+            fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), deltaring_core::CoreError> {
+                self.$field.scratch_put(ns, key, val)
+            }
+            fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, deltaring_core::CoreError> {
+                self.$field.scratch_get(ns, key)
+            }
+            fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), deltaring_core::CoreError> {
+                self.$field.scratch_delete_batch(ns, keys)
+            }
+            fn scratch_scan_keys_page(
+                &self, ns: u16, prefix: &[u8], start_after: Option<&[u8]>, max_items: usize,
+            ) -> Result<$crate::mode_b::KeyPage, deltaring_core::CoreError> {
+                self.$field.scratch_scan_keys_page(ns, prefix, start_after, max_items)
+            }
+            fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), deltaring_core::CoreError> {
+                self.$field.write_batch(vnode, slot, mutations)
+            }
+            fn commit_epoch(&self, epoch_id: u64) -> Result<(), deltaring_core::CoreError> {
+                self.$field.commit_epoch(epoch_id)
+            }
+            fn rollback_uncommitted(&self) -> Result<(), deltaring_core::CoreError> {
+                self.$field.rollback_uncommitted()
+            }
+            fn recover_to_epoch(&self, target_epoch: u64) -> Result<(), deltaring_core::CoreError> {
+                self.$field.recover_to_epoch(target_epoch)
+            }
+            fn committed_epoch(&self) -> Result<u64, deltaring_core::CoreError> {
+                self.$field.committed_epoch()
+            }
+            fn evict_cold_cache(&self) -> Result<u64, deltaring_core::CoreError> {
+                self.$field.evict_cold_cache()
+            }
+            fn prepare_staggered_catchup(&self, target_epoch: u64, group_epochs: &[Option<u64>; $crate::snapshot::SNAPSHOT_GROUPS]) -> Result<(), deltaring_core::CoreError> {
+                self.$field.prepare_staggered_catchup(target_epoch, group_epochs)
+            }
+            fn finish_staggered_catchup(&self) -> Result<(), deltaring_core::CoreError> {
+                self.$field.finish_staggered_catchup()
+            }
+            fn begin_savepoint(&self) -> Result<(), deltaring_core::CoreError> {
+                self.$field.begin_savepoint()
+            }
+            fn commit_savepoint(&self) -> Result<(), deltaring_core::CoreError> {
+                self.$field.commit_savepoint()
+            }
+            fn rollback_savepoint(&self) -> Result<(), deltaring_core::CoreError> {
+                self.$field.rollback_savepoint()
+            }
+            fn flush_durable(&self) -> Result<(), deltaring_core::CoreError> {
+                self.$field.flush_durable()
+            }
+        }
+    };
+}
+pub(crate) use delegate_state_store;
+
 /// Bounded page returned by [`StateStore::scan_prefix_page`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanPage {
@@ -61,7 +149,7 @@ pub trait StateStore: Send + Sync + 'static {
                 continue;
             }
             let entry_bytes = k.len().saturating_add(v.len());
-            if items.len() >= cap_items || (!items.is_empty() && bytes.saturating_add(entry_bytes) > cap_bytes) {
+            if should_stop_page(items.len(), bytes, entry_bytes, cap_items, cap_bytes) {
                 has_more = true;
                 break;
             }

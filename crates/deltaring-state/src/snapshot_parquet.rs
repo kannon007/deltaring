@@ -70,13 +70,32 @@ fn check_not_reserved(group_idx: usize, name: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn check_disjoint(
+fn map_parquet_err(e: parquet::errors::ParquetError) -> CoreError {
+    CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e)))
+}
+
+fn collect_col_names<V>(
     group_idx: usize,
-    a: &BTreeSet<String>,
-    b: &BTreeSet<String>,
+    flat_slots: &[FlatSlotRef<'_>],
+    pages_of: impl Fn(&FrozenVNodeSnapshot) -> &BTreeMap<String, V>,
+) -> Result<Vec<String>, CoreError> {
+    let mut names = BTreeSet::new();
+    for entry in flat_slots {
+        for k in pages_of(entry.snap).keys() {
+            check_not_reserved(group_idx, k)?;
+            names.insert(format!("{}{k}", entry.prefix));
+        }
+    }
+    Ok(names.into_iter().collect())
+}
+
+fn check_disjoint_slices(
+    group_idx: usize,
+    a: &[String],
+    b: &[String],
     label: &str,
 ) -> Result<(), CoreError> {
-    if let Some(conflict) = a.intersection(b).next() {
+    if let Some(conflict) = a.iter().find(|k| b.binary_search(k).is_ok()) {
         return Err(CoreError::SchemaConflict {
             reason: format!(
                 "snapshot group {group_idx} has conflicting {label} state column '{conflict}'"
@@ -106,30 +125,12 @@ pub(crate) fn export_group_to_parquet(group: &FrozenGroupSnapshot) -> Result<Vec
         .map(|s| s.snap.active_entities as usize)
         .sum();
 
-    let mut f64_set: BTreeSet<String> = BTreeSet::new();
-    let mut i64_set: BTreeSet<String> = BTreeSet::new();
-    let mut blob_set: BTreeSet<String> = BTreeSet::new();
-    for entry in &flat_slots {
-        for k in entry.snap.f64_pages.keys() {
-            check_not_reserved(group.group_idx, k)?;
-            f64_set.insert(format!("{}{k}", entry.prefix));
-        }
-        for k in entry.snap.i64_pages.keys() {
-            check_not_reserved(group.group_idx, k)?;
-            i64_set.insert(format!("{}{k}", entry.prefix));
-        }
-        for k in entry.snap.blob_pages.keys() {
-            check_not_reserved(group.group_idx, k)?;
-            blob_set.insert(format!("{}{k}", entry.prefix));
-        }
-    }
-    check_disjoint(group.group_idx, &f64_set, &i64_set, "f64/i64")?;
-    check_disjoint(group.group_idx, &f64_set, &blob_set, "f64/blob")?;
-    check_disjoint(group.group_idx, &i64_set, &blob_set, "i64/blob")?;
-
-    let f64_names: Vec<String> = f64_set.into_iter().collect();
-    let i64_names: Vec<String> = i64_set.into_iter().collect();
-    let blob_names: Vec<String> = blob_set.into_iter().collect();
+    let f64_names = collect_col_names(group.group_idx, &flat_slots, |s| &s.f64_pages)?;
+    let i64_names = collect_col_names(group.group_idx, &flat_slots, |s| &s.i64_pages)?;
+    let blob_names = collect_col_names(group.group_idx, &flat_slots, |s| &s.blob_pages)?;
+    check_disjoint_slices(group.group_idx, &f64_names, &i64_names, "f64/i64")?;
+    check_disjoint_slices(group.group_idx, &f64_names, &blob_names, "f64/blob")?;
+    check_disjoint_slices(group.group_idx, &i64_names, &blob_names, "i64/blob")?;
 
     let mut fields = Vec::with_capacity(
         4 + f64_names.len() + i64_names.len() + blob_names.len(),
@@ -293,13 +294,8 @@ pub(crate) fn export_group_to_parquet(group: &FrozenGroupSnapshot) -> Result<Vec
         )]))
         .build();
     let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props))
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .write(&batch)
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .close()
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
+    let mut writer = ArrowWriter::try_new(&mut buf, schema, Some(props)).map_err(map_parquet_err)?;
+    writer.write(&batch).map_err(map_parquet_err)?;
+    writer.close().map_err(map_parquet_err)?;
     Ok(buf)
 }

@@ -4,7 +4,7 @@ use crate::key_entry::{
     decode_key_entry, EntityKeyRef, KeyEntry, ARENA_PAGE_BYTES, MAX_INLINE_KEY_LEN,
     OVERSIZED_CHUNK_FLAG,
 };
-use crate::paged_column::{VNodePagedColumn, VNODE_PAGE_LEN};
+use crate::paged_column::{alloc_zeroed_arc_page, VNodePagedColumn, VNODE_PAGE_LEN};
 
 const COMPACT_DEAD_BYTES_MIN: usize = 1_048_576;
 
@@ -99,11 +99,8 @@ impl ByteArena {
         let need_new_page =
             self.arena_pages.is_empty() || self.tail_offset + len > ARENA_PAGE_BYTES;
         if need_new_page {
-            let arc_slice: Arc<[u8]> = vec![0u8; ARENA_PAGE_BYTES].into();
-            let page: Arc<[u8; ARENA_PAGE_BYTES]> = arc_slice
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("exact ARENA_PAGE_BYTES allocated"));
-            self.arena_pages.push(page);
+            self.arena_pages
+                .push(alloc_zeroed_arc_page::<u8, ARENA_PAGE_BYTES>());
             self.tail_offset = 0;
         }
         let chunk_idx = (self.arena_pages.len() - 1) as u32;
@@ -249,21 +246,42 @@ impl VNodeBlobColumn {
 
     #[cold]
     fn compact_arena(&mut self) {
-        let (old_pages, old_blobs) = self.arena.take_for_compaction();
         let total_slots = self.entries.capacity_slots() as u32;
-        for eid in 0..total_slots {
-            let Some(&entry) = self.entries.get_ref(eid) else {
-                continue;
-            };
-            if !entry.is_arena() {
-                continue;
-            }
-            if let Some(EntityKeyRef::Bytes(old_bytes)) =
-                decode_key_entry(&entry, &old_pages, &old_blobs)
-            {
-                let new_entry = self.arena.alloc_arena_entry(old_bytes);
-                self.entries.write(eid, new_entry);
-            }
+        compact_key_arena(
+            &mut self.arena,
+            &mut self.entries,
+            total_slots,
+            |_| true,
+            |_, _, _| {},
+        );
+    }
+}
+
+/// Shared cold compaction skeleton relocating all live arena-backed `KeyEntry` slots.
+pub(crate) fn compact_key_arena(
+    arena: &mut ByteArena,
+    entries: &mut VNodePagedColumn<KeyEntry>,
+    slot_count: u32,
+    mut is_live: impl FnMut(u32) -> bool,
+    mut on_relocated: impl FnMut(&[u8], u32, KeyEntry),
+) {
+    let (old_pages, old_blobs) = arena.take_for_compaction();
+    for eid in 0..slot_count {
+        if !is_live(eid) {
+            continue;
+        }
+        let Some(&entry) = entries.get_ref(eid) else {
+            continue;
+        };
+        if !entry.is_arena() {
+            continue;
+        }
+        if let Some(EntityKeyRef::Bytes(old_bytes)) =
+            decode_key_entry(&entry, &old_pages, &old_blobs)
+        {
+            let new_entry = arena.alloc_arena_entry(old_bytes);
+            entries.write(eid, new_entry);
+            on_relocated(old_bytes, eid, new_entry);
         }
     }
 }

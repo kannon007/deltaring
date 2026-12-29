@@ -20,12 +20,120 @@ function Invoke-Gate {
     }
 }
 
-function Count-ProdLines([string]$Path) {
+function Get-ProdLineFlags([string]$Path) {
     $lines = Get-Content $Path
+    $flags = New-Object bool[] $lines.Count
+    $inBlockComment = 0
+    $rawStringHashes = -1
+    $inString = $false
+    $inTestAttr = $false
+    $inTestItem = $false
+    $testOpenedBrace = $false
+    $testBaseDepth = 0
+    $depth = 0
+    $parenDepth = 0
+    $bracketDepth = 0
     for ($i = 0; $i -lt $lines.Count; $i++) {
-        if ($lines[$i] -match '^\s*#\[cfg\(test\)\]') { return $i }
+        $line = $lines[$i]
+        $isAttrLine = ($inBlockComment -eq 0 -and $rawStringHashes -lt 0 -and -not $inString -and $line -match '^\s*#\[cfg\(test\)\]')
+        if ($isAttrLine -and -not $inTestItem) {
+            $inTestAttr = $true
+            $testBaseDepth = $depth
+            $testOpenedBrace = $false
+            $flags[$i] = $false
+            # Still scan remainder of line after #[cfg(test)] for inline items (e.g. `#[cfg(test)] fn f() {}`)
+            $startCol = $line.IndexOf(']') + 1
+            if ($startCol -le 0 -or $startCol -ge $line.Length) { continue }
+            $scanLine = $line.Substring($startCol)
+            if ($scanLine -match '^\s*(//.*)?$') { continue }
+            $line = $scanLine
+        } elseif ($inTestItem -or $inTestAttr) {
+            $flags[$i] = $false
+        } else {
+            $flags[$i] = $true
+        }
+        $n = $line.Length
+        $j = 0
+        while ($j -lt $n) {
+            $ch = $line[$j]
+            $nx = if ($j + 1 -lt $n) { $line[$j + 1] } else { [char]0 }
+            if ($inBlockComment -gt 0) {
+                if ($ch -eq '/' -and $nx -eq '*') { $inBlockComment++; $j += 2; continue }
+                if ($ch -eq '*' -and $nx -eq '/') { $inBlockComment--; $j += 2; continue }
+                $j++; continue
+            }
+            if ($rawStringHashes -ge 0) {
+                if ($ch -eq '"') {
+                    $k = 0
+                    while ($k -lt $rawStringHashes -and ($j + 1 + $k) -lt $n -and $line[$j + 1 + $k] -eq '#') { $k++ }
+                    if ($k -eq $rawStringHashes) { $rawStringHashes = -1; $j += 1 + $k; continue }
+                }
+                $j++; continue
+            }
+            if ($inString) {
+                if ($ch -eq '\') { $j += 2; continue }
+                if ($ch -eq '"') { $inString = $false }
+                $j++; continue
+            }
+            if ($ch -eq '/' -and $nx -eq '/') { break }
+            if ($ch -eq '/' -and $nx -eq '*') { $inBlockComment = 1; $j += 2; continue }
+            if ($ch -eq 'r' -or ($ch -eq 'b' -and $nx -eq 'r')) {
+                $p = if ($ch -eq 'b') { $j + 2 } else { $j + 1 }
+                $hashes = 0
+                while ($p -lt $n -and $line[$p] -eq '#') { $hashes++; $p++ }
+                if ($p -lt $n -and $line[$p] -eq '"') {
+                    $prevOk = ($j -eq 0) -or ($line[$j - 1] -notmatch '[A-Za-z0-9_]')
+                    if ($prevOk) {
+                        $rawStringHashes = $hashes
+                        $j = $p + 1
+                        continue
+                    }
+                }
+            }
+            if ($ch -eq '"') { $inString = $true; $j++; continue }
+            if ($ch -eq "'") {
+                if ($nx -eq '\') {
+                    $endChar = $j + 3
+                    while ($endChar -lt $n -and $line[$endChar] -ne "'") { $endChar++ }
+                    if ($endChar -lt $n) { $j = $endChar + 1; continue }
+                } elseif ($j + 2 -lt $n -and $line[$j + 2] -eq "'") {
+                    $j += 3; continue
+                }
+            }
+            if ($ch -eq '(') { $parenDepth++ }
+            elseif ($ch -eq ')' -and $parenDepth -gt 0) { $parenDepth-- }
+            elseif ($ch -eq '[') { $bracketDepth++ }
+            elseif ($ch -eq ']' -and $bracketDepth -gt 0) { $bracketDepth-- }
+            elseif ($ch -eq '{') {
+                if ($inTestAttr) {
+                    $inTestAttr = $false
+                    $inTestItem = $true
+                    $testOpenedBrace = $true
+                }
+                $depth++
+            } elseif ($ch -eq '}') {
+                if ($depth -gt 0) { $depth-- }
+                if ($inTestItem -and $testOpenedBrace -and $depth -eq $testBaseDepth) {
+                    $inTestItem = $false
+                    $testOpenedBrace = $false
+                }
+            } elseif ($ch -eq ';') {
+                if ($inTestAttr -and -not $testOpenedBrace -and $depth -eq $testBaseDepth -and $parenDepth -eq 0 -and $bracketDepth -eq 0) {
+                    $inTestAttr = $false
+                    $inTestItem = $false
+                }
+            }
+            $j++
+        }
     }
-    return $lines.Count
+    return ,$flags
+}
+
+function Count-ProdLines([string]$Path) {
+    $flags = Get-ProdLineFlags $Path
+    $count = 0
+    foreach ($f in $flags) { if ($f) { $count++ } }
+    return $count
 }
 
 function Assert-NoForbiddenDeps {
@@ -50,7 +158,7 @@ function Assert-NoForbiddenDeps {
 Push-Location $RepoRoot
 try {
     # 1. Static Architecture & Dependency Invariants
-    Invoke-Gate "Static Invariants (<=400L, 2 unsafe sites, 0 ring await/clock, DAG & dep guards)" {
+    Invoke-Gate "Static Invariants (<=400L, 1 unsafe site, 0 ring await/clock, DAG & dep guards)" {
         $srcFiles = Get-ChildItem -Recurse -File -Filter "*.rs" crates, bins | Where-Object {
             $_.FullName -match '[\\/]src[\\/]'
         }
@@ -69,14 +177,17 @@ try {
             throw "Found $($over400.Count) file(s) exceeding $($Thresholds.max_prod_lines_per_file) prod lines"
         }
 
-        # Unsafe audit (strictly 2 allowed modules: prefetch.rs & ffi_guard.rs <= 150L)
+        # Unsafe audit (strictly 1 allowed module: prefetch.rs <= 150L)
         $unsafeSites = @()
         $unsafeBlockCount = 0
         foreach ($f in $srcFiles) {
             $lines = Get-Content $f.FullName
-            $prod = Count-ProdLines $f.FullName
+            $flags = Get-ProdLineFlags $f.FullName
+            $prod = 0
             $foundInFile = $false
-            for ($i = 0; $i -lt $prod; $i++) {
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if (-not $flags[$i]) { continue }
+                $prod++
                 $l = $lines[$i]
                 if ($l -match '^\s*//' -or $l -match 'forbid\(unsafe_code\)' -or $l -match 'deny\(unsafe_code\)') { continue }
                 if ($l -match '\bunsafe\s*\{' -or $l -match '\bunsafe\s+fn\b' -or $l -match '\bunsafe\s+impl\b') {
@@ -90,7 +201,7 @@ try {
             }
         }
         Write-Host "UNSAFE_SITE_FILES=$($unsafeSites.Count) UNSAFE_BLOCKS=$unsafeBlockCount"
-        $allowedUnsafe = @("crates/deltaring-state/src/prefetch.rs", "crates/deltaring-wasm/src/ffi_guard.rs")
+        $allowedUnsafe = @("crates/deltaring-state/src/prefetch.rs")
         foreach ($s in $unsafeSites) {
             Write-Host "  unsafe site: $($s.Path) ($($s.Lines)L)"
             if ($allowedUnsafe -notcontains $s.Path -or $s.Lines -gt 150) {
@@ -106,8 +217,9 @@ try {
         $ringHits = @()
         foreach ($f in $ringFiles) {
             $lines = Get-Content $f.FullName
-            $prod = Count-ProdLines $f.FullName
-            for ($i = 0; $i -lt $prod; $i++) {
+            $flags = Get-ProdLineFlags $f.FullName
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if (-not $flags[$i]) { continue }
                 $l = $lines[$i]
                 if ($l -match '^\s*//') { continue }
                 if ($l -match '\.await\b|SystemTime::now|Instant::now') {

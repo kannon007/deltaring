@@ -4,6 +4,15 @@ use crate::prefetch::prefetch_paged_slot;
 
 pub const VNODE_PAGE_LEN: usize = 4096;
 
+/// Allocates a single zeroed/defaulted fixed-size CoW page wrapped in `Arc<[T; N]>`.
+#[inline]
+pub(crate) fn alloc_zeroed_arc_page<T: Copy + Default, const N: usize>() -> Arc<[T; N]> {
+    let arc_slice: Arc<[T]> = vec![T::default(); N].into();
+    arc_slice
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("exact page length allocated"))
+}
+
 /// Single-allocation heap Copy-on-Write columnar state page per `VNode` (`4096` slots/page).
 ///
 /// Foreground `write()` mutates via `Arc::make_mut` page-level CoW directly rather than
@@ -44,11 +53,7 @@ impl<T: Copy + Default> VNodePagedColumn<T> {
     pub fn ensure_capacity(&mut self, max_entity_id: u32) {
         let needed_pages = ((max_entity_id >> 12) as usize) + 1;
         while self.pages.len() < needed_pages {
-            let arc_slice: Arc<[T]> = vec![T::default(); VNODE_PAGE_LEN].into();
-            let page: Arc<[T; VNODE_PAGE_LEN]> = arc_slice
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("exact VNODE_PAGE_LEN allocated"));
-            self.pages.push(page);
+            self.pages.push(alloc_zeroed_arc_page::<T, VNODE_PAGE_LEN>());
         }
     }
 

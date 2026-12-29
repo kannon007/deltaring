@@ -13,11 +13,10 @@ use deltaring_core::CoreError;
 use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::db_cache::{CachedEntry, CachedKey};
 
-use crate::mode_b::{KeyPage, KvBackend, KvPairs, ScanPage, StateStore, DEFAULT_MAX_UNDO_EPOCHS};
+use crate::mode_b::{delegate_state_store, KvBackend, KvPairs, DEFAULT_MAX_UNDO_EPOCHS};
 use crate::overlay_state::prefix_page_bounds;
 use crate::overlay_store::EpochOverlayStore;
 use crate::slatedb_worker::{map_slate_err, run_slatedb_worker, SlateCmd};
-use crate::snapshot::SNAPSHOT_GROUPS;
 
 const DATA_NS: u8 = b'd';
 const META_NS: u8 = b'm';
@@ -267,82 +266,7 @@ impl SlateDbStateStore {
     }
 }
 
-impl StateStore for SlateDbStateStore {
-    fn get(&self, vnode: u16, slot: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.inner.get(vnode, slot, key)
-    }
-    fn multi_get(&self, vnode: u16, slot: u16, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> {
-        self.inner.multi_get(vnode, slot, keys, out)
-    }
-    fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        self.inner.prefix_scan(vnode, slot, prefix)
-    }
-    fn scan_prefix_page(
-        &self,
-        vnode: u16,
-        slot: u16,
-        prefix: &[u8],
-        start_after: Option<&[u8]>,
-        max_items: usize,
-        max_bytes: usize,
-    ) -> Result<ScanPage, CoreError> {
-        self.inner.scan_prefix_page(vnode, slot, prefix, start_after, max_items, max_bytes)
-    }
-    fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), CoreError> {
-        self.inner.scratch_put(ns, key, val)
-    }
-    fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.inner.scratch_get(ns, key)
-    }
-    fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), CoreError> {
-        self.inner.scratch_delete_batch(ns, keys)
-    }
-    fn scratch_scan_keys_page(
-        &self,
-        ns: u16,
-        prefix: &[u8],
-        start_after: Option<&[u8]>,
-        max_items: usize,
-    ) -> Result<KeyPage, CoreError> {
-        self.inner.scratch_scan_keys_page(ns, prefix, start_after, max_items)
-    }
-    fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
-        self.inner.write_batch(vnode, slot, mutations)
-    }
-    fn commit_epoch(&self, epoch_id: u64) -> Result<(), CoreError> {
-        self.inner.commit_epoch(epoch_id)
-    }
-    fn rollback_uncommitted(&self) -> Result<(), CoreError> {
-        self.inner.rollback_uncommitted()
-    }
-    fn recover_to_epoch(&self, target_epoch: u64) -> Result<(), CoreError> {
-        self.inner.recover_to_epoch(target_epoch)
-    }
-    fn committed_epoch(&self) -> Result<u64, CoreError> {
-        self.inner.committed_epoch()
-    }
-    fn evict_cold_cache(&self) -> Result<u64, CoreError> {
-        self.inner.evict_cold_cache()
-    }
-    fn prepare_staggered_catchup(&self, target_epoch: u64, group_epochs: &[Option<u64>; SNAPSHOT_GROUPS]) -> Result<(), CoreError> {
-        self.inner.prepare_staggered_catchup(target_epoch, group_epochs)
-    }
-    fn finish_staggered_catchup(&self) -> Result<(), CoreError> {
-        self.inner.finish_staggered_catchup()
-    }
-    fn begin_savepoint(&self) -> Result<(), CoreError> {
-        self.inner.begin_savepoint()
-    }
-    fn commit_savepoint(&self) -> Result<(), CoreError> {
-        self.inner.commit_savepoint()
-    }
-    fn rollback_savepoint(&self) -> Result<(), CoreError> {
-        self.inner.rollback_savepoint()
-    }
-    fn flush_durable(&self) -> Result<(), CoreError> {
-        self.inner.flush_durable()
-    }
-}
+delegate_state_store!(SlateDbStateStore, inner);
 
 #[cfg(test)]
 mod tests {
@@ -350,6 +274,8 @@ mod tests {
     use tokio::runtime::Builder as RtBuilder;
 
     use super::*;
+    use crate::mode_b::StateStore;
+    use crate::snapshot::SNAPSHOT_GROUPS;
 
     #[test]
     fn slatedb_commit_reopen_prefix_scan_torn_recovery_and_foyer_eviction() {

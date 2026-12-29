@@ -9,10 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use arrow_array::{ArrayRef, Float64Array};
-use deltaring_core::dlq::merge_dlq_masks;
-use deltaring_core::{
-    frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqErrorCode, LazyDlqBuilder,
-};
+use deltaring_core::{CartridgeContract, CoreError, DeltaBatch, DlqErrorCode, LazyDlqBuilder};
 use deltaring_ring::{EvalContext, OperatorCartridge};
 use deltaring_state::VNodeState;
 
@@ -67,12 +64,6 @@ impl WasmHotSwapHandle {
         let next_gen = self.inner.published_gen.fetch_add(1, Ordering::Release) + 1;
         drop(guard);
         Ok(next_gen)
-    }
-
-    /// Atomically publishes a new pre-compiled plugin and returns the incremented generation.
-    /// Silently keeps the active plugin untouched if `plugin.abi_version()` mismatches.
-    pub fn hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> u64 {
-        self.try_hot_swap(plugin).unwrap_or_else(|_| self.generation())
     }
 
     /// Returns the latest published plugin generation (lock-free atomic load).
@@ -140,11 +131,6 @@ impl HotSwappableWasmCartridge {
     /// Atomically swaps in a new `PreparedWasmPlugin`, rejecting ABI v1<->v2 mismatches.
     pub fn try_hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> Result<u64, WasmError> {
         self.slot.try_hot_swap(plugin)
-    }
-
-    /// Atomically swaps in a new `PreparedWasmPlugin`, returning the new published generation.
-    pub fn hot_swap(&self, plugin: Arc<PreparedWasmPlugin>) -> u64 {
-        self.slot.hot_swap(plugin)
     }
 
     /// Returns a cloneable handle allowing host reload loops (e.g. `SIGHUP`) to trigger live hot-swaps.
@@ -308,7 +294,7 @@ impl HotSwappableWasmCartridge {
                     }
                 }
             }
-            merge_batch_dlq(&mut batch, dlq)?;
+            batch.commit_dlq(dlq)?;
         }
 
         for (spec, acc) in self.config.output_columns.iter().zip(accums) {
@@ -319,18 +305,6 @@ impl HotSwappableWasmCartridge {
         }
         Ok(batch)
     }
-}
-
-fn merge_batch_dlq(batch: &mut DeltaBatch, dlq: LazyDlqBuilder) -> Result<(), CoreError> {
-    let (added_mask, mut entries) = dlq.finish();
-    if let Some(ref mask) = added_mask {
-        if mask.count_set_bits() > 0 {
-            batch.dlq_mask = merge_dlq_masks(batch.dlq_mask.as_ref(), Some(mask))?;
-            batch.dlq_entries.append(&mut entries);
-            batch.envelope.flags |= frame_flags::HAS_DLQ_MASK;
-        }
-    }
-    Ok(())
 }
 
 impl OperatorCartridge for HotSwappableWasmCartridge {
@@ -392,7 +366,7 @@ impl OperatorCartridge for HotSwappableWasmCartridge {
             }
         }
 
-        merge_batch_dlq(&mut batch, dlq)?;
+        batch.commit_dlq(dlq)?;
         let out_arr: Float64Array = out_vals.into_iter().collect();
         batch.with_column_nullable(&self.config.output_column, Arc::new(out_arr), true)
     }

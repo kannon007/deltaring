@@ -14,7 +14,7 @@ use crate::blob_column::{ByteArena, VNodeBlobColumn};
 use crate::entity_index::VNodeEntityIndex;
 use crate::free_list::OCCUPIED_WORDS_PER_PAGE;
 use crate::key_entry::KeyEntry;
-use crate::paged_column::VNodePagedColumn;
+use crate::paged_column::{alloc_zeroed_arc_page, VNodePagedColumn};
 use crate::snapshot::{
     derive_child_slot_id, next_vnode_instance_id, snapshot_group_of, VNodeState, SNAPSHOT_GROUPS,
 };
@@ -38,18 +38,6 @@ pub(crate) struct FlatSlotRef<'a> {
 #[inline]
 fn slot_prefix(path: &str) -> String {
     if path.is_empty() { String::new() } else { format!("__s{path}_") }
-}
-
-#[inline]
-fn format_u16_stack(mut val: u16, buf: &mut [u8; 5]) -> &str {
-    if val == 0 { return ""; }
-    let mut pos = 5;
-    while val > 0 {
-        pos -= 1;
-        buf[pos] = b'0' + (val % 10) as u8;
-        val /= 10;
-    }
-    std::str::from_utf8(&buf[pos..5]).unwrap_or("")
 }
 
 pub(crate) fn collect_flat_slots<'a>(
@@ -92,23 +80,6 @@ struct ParquetGroupMetaV1 {
     slots: Vec<ParquetSlotHeaderV1>,
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes { out.push(HEX[(b >> 4) as usize] as char); out.push(HEX[(b & 0x0F) as usize] as char); }
-    out
-}
-
-fn decode_hex(hex: &str) -> Result<Vec<u8>, CoreError> {
-    let raw = hex.as_bytes();
-    if !raw.len().is_multiple_of(2) { return Err(CoreError::StateStore(format!("invalid hex length {}", raw.len()))); }
-    let nibble = |b: u8| match b {
-        b'0'..=b'9' => Ok(b - b'0'), b'a'..=b'f' => Ok(b - b'a' + 10), b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(CoreError::StateStore(format!("invalid hex byte 0x{b:02x}"))),
-    };
-    raw.as_chunks::<2>().0.iter().map(|p| Ok((nibble(p[0])? << 4) | nibble(p[1])?)).collect()
-}
-
 pub(crate) fn build_group_headers_meta(group: &FrozenGroupSnapshot, flat_slots: &[FlatSlotRef<'_>]) -> Result<String, CoreError> {
     let slots = flat_slots
         .iter()
@@ -120,7 +91,7 @@ pub(crate) fn build_group_headers_meta(group: &FrozenGroupSnapshot, flat_slots: 
             i64_cols: e.snap.i64_pages.keys().cloned().collect(),
             blob_cols: e.snap.blob_pages.keys().cloned().collect(),
             scalars_i64: e.snap.scalars_i64.clone(),
-            meta_blobs: e.snap.meta_blobs.iter().map(|(k, v)| (k.clone(), encode_hex(v))).collect(),
+            meta_blobs: e.snap.meta_blobs.iter().map(|(k, v)| (k.clone(), hex::encode(v.as_ref()))).collect(),
         })
         .collect();
     serde_json::to_string(&ParquetGroupMetaV1 { group_idx: group.group_idx, epoch_id: group.epoch_id, slots })
@@ -160,7 +131,10 @@ impl SlotBuilder {
         let meta_blobs = h
             .meta_blobs
             .into_iter()
-            .map(|(k, v)| Ok((k, Arc::<[u8]>::from(decode_hex(&v)?))))
+            .map(|(k, v)| {
+                let raw = hex::decode(&v).map_err(|e| CoreError::StateStore(format!("invalid hex: {e}")))?;
+                Ok((k, Arc::<[u8]>::from(raw)))
+            })
             .collect::<Result<BTreeMap<_, _>, CoreError>>()?;
         let mk = |raw: &str| if prefix.is_empty() { raw.to_string() } else { format!("{prefix}{raw}") };
         Ok(Self {
@@ -186,8 +160,7 @@ impl SlotBuilder {
         }
         let page_idx = (eid >> 12) as usize;
         while self.occupied_pages.len() <= page_idx {
-            let arc_slice: Arc<[u64]> = vec![0u64; OCCUPIED_WORDS_PER_PAGE].into();
-            self.occupied_pages.push(arc_slice.try_into().unwrap_or_else(|_| unreachable!()));
+            self.occupied_pages.push(alloc_zeroed_arc_page::<u64, OCCUPIED_WORDS_PER_PAGE>());
         }
         let word = &mut Arc::make_mut(&mut self.occupied_pages[page_idx])[((eid >> 6) & 63) as usize];
         let bit_mask = 1u64 << (eid & 63);
@@ -232,12 +205,15 @@ fn ingest_batch(
     let resolved: Vec<ResolvedSlotCols<'_>> =
         builders.iter().map(|b| b.resolve_for_batch(batch)).collect::<Result<_, _>>()?;
 
-    let mut stack_buf = [0u8; 5];
+    let mut itoa_buf = itoa::Buffer::new();
     for r in 0..batch.num_rows() {
         let vid = vnodes.value(r);
         let path_str: &str = match (slot_paths, op_slots) {
             (Some(sp), _) => sp.value(r),
-            (None, Some(os)) => format_u16_stack(os.value(r), &mut stack_buf),
+            (None, Some(os)) => {
+                let v = os.value(r);
+                if v == 0 { "" } else { itoa_buf.format(v) }
+            }
             (None, None) => "",
         };
         let slot_idx = *slot_lookup

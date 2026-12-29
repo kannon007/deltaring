@@ -19,6 +19,16 @@ use crate::export::{
 
 const HASH_STREAM_BUF_BYTES: usize = 64 * 1024;
 
+fn checksum_mismatch_msg(label: impl std::fmt::Display, expected: u64, actual: u64) -> String {
+    format!("checksum mismatch for {label}: stored={expected:#018x}, actual={actual:#018x}")
+}
+
+fn parquet_num_rows<R: parquet::file::reader::ChunkReader + 'static>(reader: R) -> Result<i64, CoreError> {
+    let builder = ParquetRecordBatchReaderBuilder::try_new(reader)
+        .map_err(|e| CoreError::StateStore(format!("invalid epoch parquet footer: {e}")))?;
+    Ok(builder.metadata().file_metadata().num_rows())
+}
+
 pub(crate) fn write_file_atomic(
     fs: &dyn CheckpointFs,
     rel_path: &str,
@@ -83,9 +93,8 @@ pub(crate) fn verify_file_checksum(
             }
             let actual = hasher.finish();
             if actual != expected_checksum {
-                return Err(CoreError::StateStore(format!(
-                    "checksum mismatch for {}: stored={expected_checksum:#018x}, actual={actual:#018x}",
-                    path.display()
+                return Err(CoreError::StateStore(checksum_mismatch_msg(
+                    path.display(), expected_checksum, actual,
                 )));
             }
             return Ok(total_bytes);
@@ -103,9 +112,7 @@ pub(crate) fn read_verified_file(
     fs.read_verified(rel_path, &|bytes| {
         let actual = deterministic_hash64(bytes);
         if actual != expected_checksum {
-            return Err(format!(
-                "checksum mismatch for {rel_path}: stored={expected_checksum:#018x}, actual={actual:#018x}"
-            ));
+            return Err(checksum_mismatch_msg(rel_path, expected_checksum, actual));
         }
         Ok(())
     })
@@ -163,9 +170,7 @@ fn verify_pinned_bytes(
         PinnedVerifySpec::DataChecksum(expected) => {
             let actual = deterministic_hash64(bytes);
             if actual != expected {
-                return Err(format!(
-                    "checksum mismatch for {rel_path}: stored={expected:#018x}, actual={actual:#018x}"
-                ));
+                return Err(checksum_mismatch_msg(rel_path, expected, actual));
             }
             Ok(())
         }
@@ -260,17 +265,13 @@ pub(crate) fn count_verified_epoch_rows(
             let path = fs.local_root().expect("local root").join(&norm);
             let file = File::open(&path)
                 .map_err(|e| CoreError::StateStore(format!("open {}: {e}", path.display())))?;
-            let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-                .map_err(|e| CoreError::StateStore(format!("invalid epoch parquet footer: {e}")))?;
-            builder.metadata().file_metadata().num_rows()
+            parquet_num_rows(file)?
         } else {
             let bytes = read_verified_file(fs, &ef.parquet_file, ef.checksum_u64)?;
             if bytes.is_empty() {
                 continue;
             }
-            let builder = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))
-                .map_err(|e| CoreError::StateStore(format!("invalid epoch parquet footer: {e}")))?;
-            builder.metadata().file_metadata().num_rows()
+            parquet_num_rows(Bytes::from(bytes))?
         };
         let file_rows = usize::try_from(raw_rows)
             .map_err(|_| CoreError::StateStore(format!("negative parquet row count: {raw_rows}")))?;

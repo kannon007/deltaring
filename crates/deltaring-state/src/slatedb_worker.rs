@@ -11,7 +11,7 @@ use slatedb::db_cache::foyer::FoyerCache;
 use slatedb::{Db, WriteBatch};
 use tokio::runtime::Builder as RtBuilder;
 
-use crate::mode_b::KvPairs;
+use crate::mode_b::{should_stop_page, KvPairs};
 
 const MULTI_GET_CONCURRENCY: usize = 32;
 
@@ -148,9 +148,7 @@ pub(crate) fn run_slatedb_worker(
                     while let Some(kv) = iter.next().await.map_err(|e| map_slate_err("scan next", e))? {
                         let vlen = if keys_only { 0 } else { kv.value.len() };
                         let eb = kv.key.len().saturating_add(vlen);
-                        if out.len() >= max_items
-                            || (!out.is_empty() && bytes.saturating_add(eb) > max_bytes)
-                        {
+                        if should_stop_page(out.len(), bytes, eb, max_items, max_bytes) {
                             has_more = true;
                             break;
                         }

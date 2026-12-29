@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use deltaring_core::CoreError;
+use deltaring_core::{splitmix64, CoreError};
 
 use crate::mode_b::StateStore;
 use crate::snapshot::{snapshot_group_of, VNodeState, SNAPSHOT_GROUPS};
@@ -49,9 +49,9 @@ impl StaggeredStateShardMap {
             if snapshot_group_of(vid) == group_idx {
                 let gen = shard.total_mutation_gen();
                 if gen != 0 || !shard.is_empty_state() {
-                    let h = u64::from(vid).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        ^ shard.instance_id().wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                        ^ gen.wrapping_mul(0x94D0_49BB_1331_11EB);
+                    let h = splitmix64(u64::from(vid))
+                        ^ splitmix64(shard.instance_id())
+                        ^ splitmix64(gen);
                     acc = acc.wrapping_add(h | 1);
                 }
             }

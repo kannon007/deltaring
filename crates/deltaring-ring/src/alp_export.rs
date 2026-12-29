@@ -16,7 +16,7 @@ use parquet::file::properties::{WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use deltaring_core::CoreError;
 
-use crate::export::{estimate_parquet_capacity, unify_and_concat_batches};
+use crate::export::{estimate_parquet_capacity, map_parquet_err, unify_and_concat_batches};
 
 /// Physical Parquet encoding applied to `Float32` and `Float64` columns.
 ///
@@ -88,14 +88,9 @@ pub fn export_batches_to_parquet_with_metadata(
         .with_properties(builder.build())
         .with_skip_arrow_metadata(skip_arrow_metadata);
     let mut buf = Vec::with_capacity(estimate_parquet_capacity(&merged));
-    let mut writer = ArrowWriter::try_new_with_options(&mut buf, unified_schema, options)
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .write(&merged)
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    let parquet_meta = writer
-        .close()
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
+    let mut writer = ArrowWriter::try_new_with_options(&mut buf, unified_schema, options).map_err(map_parquet_err)?;
+    writer.write(&merged).map_err(map_parquet_err)?;
+    let parquet_meta = writer.close().map_err(map_parquet_err)?;
     Ok(Some((buf, parquet_meta)))
 }
 

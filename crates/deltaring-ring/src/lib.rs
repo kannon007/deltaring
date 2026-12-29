@@ -23,7 +23,6 @@ mod executor_catchup;
 mod export;
 pub mod operator;
 pub mod quota;
-mod skew_batch_ops;
 pub mod skew_combiner;
 mod skew_detector;
 pub mod spsc;
@@ -41,8 +40,7 @@ pub use barriers::{
 pub use builtins::{CausalVwapCartridge, MinVolumeFilterCartridge};
 pub use checkpoint::{
     CheckpointCoordinator, CheckpointManifest, EpochFileMeta, GroupCheckpointMeta,
-    OperatorStateSchema, SchemaHistoryEntry, SerializableLedger, SkewCombinerSnapshot,
-    SkewHistoryEntry,
+    OperatorStateSchema, SchemaHistoryEntry, SkewCombinerSnapshot, SkewHistoryEntry,
 };
 pub use checkpoint_compat::{validate_manifest_upgrade_compat, validate_operator_fingerprints};
 pub use checkpoint_gc::DEFAULT_MAX_RETAINED_EPOCH_FILES;

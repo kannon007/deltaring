@@ -11,61 +11,70 @@ use std::io::{self, ErrorKind};
 use std::sync::atomic::Ordering;
 
 use crate::checkpoint_fs::CheckpointFileVerifier;
-use crate::checkpoint_mirror::{is_commit_manifest, is_staged_manifest, MirroredCheckpointFs};
+use crate::checkpoint_mirror::{is_any_manifest, MirroredCheckpointFs};
+
+pub(crate) enum PrimaryOrMirror {
+    PrimaryValid(Vec<u8>),
+    RepairedFromMirror(Vec<u8>),
+}
+
+impl PrimaryOrMirror {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::PrimaryValid(b) | Self::RepairedFromMirror(b) => b,
+        }
+    }
+}
 
 impl MirroredCheckpointFs {
-    /// Reads & verifies `rel` on primary; returns `Ok(Some(bytes))` when primary is valid and
-    /// ready to sync to mirror, `Ok(None)` when primary was missing/corrupt but mirror held valid
-    /// bytes and primary was repaired in place (mirror untouched), or `Err` (keeping
-    /// `mirror_lagging = true`) when primary failed verification and could not be repaired.
-    fn read_verified_primary_or_repair(
+    /// Reads & verifies `rel_path` on primary, falling back to verified mirror bytes to repair
+    /// primary in place. When `strict_sync` is `true`, mirror/repair failures flag `mirror_lagging`.
+    pub(crate) fn verify_primary_or_mirror(
         &self,
-        rel: &str,
-        verify: &CheckpointFileVerifier<'_>,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let primary_err = match self.primary.read(rel) {
-            Ok(bytes) => match verify(rel, &bytes) {
-                Ok(()) => return Ok(Some(bytes)),
+        rel_path: &str,
+        verify: &dyn Fn(&[u8]) -> Result<(), String>,
+        strict_sync: bool,
+    ) -> io::Result<PrimaryOrMirror> {
+        let primary_err = match self.primary.read(rel_path) {
+            Ok(bytes) => match verify(&bytes) {
+                Ok(()) => return Ok(PrimaryOrMirror::PrimaryValid(bytes)),
                 Err(msg) => msg,
             },
             Err(e) => e.to_string(),
         };
-
-        let m_bytes = self.mirror.read(rel).map_err(|m_err| {
-            self.mirror_lagging.store(true, Ordering::Release);
-            self.mirror_gc_pending.store(true, Ordering::Release);
-            io::Error::new(
+        let fail = |kind: ErrorKind, msg: String| {
+            if strict_sync {
+                self.mirror_lagging.store(true, Ordering::Release);
+                self.mirror_gc_pending.store(true, Ordering::Release);
+            }
+            io::Error::new(kind, msg)
+        };
+        let mirror_bytes = self.mirror.read(rel_path).map_err(|m_err| {
+            fail(
                 ErrorKind::InvalidData,
-                format!(
-                    "refusing mirror sync for '{rel}': primary invalid ({primary_err}), mirror unreadable ({m_err})"
-                ),
+                format!("checkpoint '{rel_path}' unreadable/corrupt on primary ({primary_err}) and mirror ({m_err})"),
             )
         })?;
-
-        if let Err(m_msg) = verify(rel, &m_bytes) {
-            self.mirror_lagging.store(true, Ordering::Release);
-            self.mirror_gc_pending.store(true, Ordering::Release);
-            return Err(io::Error::new(
+        if let Err(m_msg) = verify(&mirror_bytes) {
+            return Err(fail(
                 ErrorKind::InvalidData,
-                format!(
-                    "refusing mirror sync for '{rel}': primary invalid ({primary_err}), mirror invalid ({m_msg})"
-                ),
+                format!("checkpoint '{rel_path}' corrupt on BOTH primary ({primary_err}) and mirror ({m_msg})"),
             ));
         }
-
-        // Mirror holds verified valid bytes: never overwrite mirror; repair primary instead.
         self.mirror_gc_pending.store(true, Ordering::Release);
-        if let Err(w_err) = self.primary.write_atomic(rel, &m_bytes) {
-            self.mirror_lagging.store(true, Ordering::Release);
-            return Err(io::Error::new(
-                w_err.kind(),
-                format!(
-                    "refusing mirror sync for '{rel}': primary invalid ({primary_err}) and primary repair failed ({w_err})"
-                ),
-            ));
+        match self.primary.write_atomic(rel_path, &mirror_bytes) {
+            Ok(()) => {
+                self.repairs_total.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(w_err) if strict_sync => {
+                return Err(fail(
+                    w_err.kind(),
+                    format!("refusing mirror sync for '{rel_path}': primary invalid ({primary_err}) and primary repair failed ({w_err})"),
+                ));
+            }
+            Err(_) => {}
         }
-        self.repairs_total.fetch_add(1, Ordering::Relaxed);
-        Ok(None)
+        Ok(PrimaryOrMirror::RepairedFromMirror(mirror_bytes))
     }
 
     pub(crate) fn sync_pinned_to_mirror(
@@ -77,7 +86,7 @@ impl MirroredCheckpointFs {
         let mut data_paths = Vec::with_capacity(pinned.len());
         let mut manifest_paths = Vec::new();
         for rel in pinned {
-            if is_commit_manifest(rel) || is_staged_manifest(rel) {
+            if is_any_manifest(rel) {
                 manifest_paths.push(rel.as_str());
             } else {
                 data_paths.push(rel.as_str());
@@ -86,9 +95,9 @@ impl MirroredCheckpointFs {
         let mut synced = 0usize;
         for rel in data_paths.into_iter().chain(manifest_paths) {
             let bytes = match verify {
-                Some(check) => match self.read_verified_primary_or_repair(rel, check)? {
-                    Some(b) => b,
-                    None => continue,
+                Some(check) => match self.verify_primary_or_mirror(rel, &|b| check(rel, b), true)? {
+                    PrimaryOrMirror::PrimaryValid(b) => b,
+                    PrimaryOrMirror::RepairedFromMirror(_) => continue,
                 },
                 None => {
                     if !self.primary.exists(rel)? {

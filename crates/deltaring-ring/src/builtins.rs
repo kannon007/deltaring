@@ -5,9 +5,8 @@ use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, StringViewArray};
 use arrow_buffer::{BooleanBufferBuilder, ScalarBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::filter::filter_record_batch;
-use deltaring_core::dlq::merge_dlq_masks;
 use deltaring_core::{
-    deterministic_hash64, frame_flags, CartridgeContract, CoreError, DeltaBatch, DlqEntry,
+    deterministic_hash64, remap_dlq_entries, CartridgeContract, CoreError, DeltaBatch,
     DlqErrorCode, LazyDlqBuilder,
 };
 use deltaring_state::{
@@ -61,6 +60,27 @@ impl CausalVwapCartridge {
     }
 }
 
+#[inline(always)]
+fn eval_vwap_step(
+    row: usize,
+    z_weight: i32,
+    p: f64,
+    v: f64,
+    cur_pv: f64,
+    cur_v: f64,
+    overflow_dlq: &mut LazyDlqBuilder,
+) -> Option<(f64, f64, f64)> {
+    let w = f64::from(z_weight);
+    let next_pv = cur_pv + w * p * v;
+    let next_v = cur_v + w * v;
+    let vwap = if next_v.abs() > 1e-12 { next_pv / next_v } else { 0.0 };
+    if !next_pv.is_finite() || !next_v.is_finite() || !vwap.is_finite() {
+        overflow_dlq.mark_dirty(row, DlqErrorCode::CastOrNumericOverflow);
+        return None;
+    }
+    Some((next_pv, next_v, vwap))
+}
+
 #[inline]
 fn eval_vwap_unique(
     batch: &DeltaBatch,
@@ -76,36 +96,19 @@ fn eval_vwap_unique(
         if row + ROF_PREFETCH_DISTANCE < len {
             let ahead_eid = eids[row + ROF_PREFETCH_DISTANCE];
             if ahead_eid != u32::MAX {
-                let ap = (ahead_eid >> 12) as usize;
-                let aslot = (ahead_eid & 4095) as usize;
+                let (ap, aslot) = ((ahead_eid >> 12) as usize, (ahead_eid & 4095) as usize);
                 prefetch_slice_slot(&pv_pages[ap][..], aslot);
                 prefetch_slice_slot(&v_pages[ap][..], aslot);
             }
         }
         let eid = eids[row];
-        if eid == u32::MAX {
-            return 0.0;
-        }
-        let page = (eid >> 12) as usize;
-        let slot = (eid & 4095) as usize;
-        let w = f64::from(z_weight);
-        let p = price_vals[row];
-        let v = vol_vals[row];
-        let pv_cell = &mut pv_pages[page][slot];
-        let v_cell = &mut v_pages[page][slot];
-        let next_pv = *pv_cell + w * p * v;
-        let next_v = *v_cell + w * v;
-        let vwap = if next_v.abs() > 1e-12 {
-            next_pv / next_v
-        } else {
-            0.0
-        };
-        if !next_pv.is_finite() || !next_v.is_finite() || !vwap.is_finite() {
-            overflow_dlq.mark_dirty(row, DlqErrorCode::CastOrNumericOverflow);
-            return 0.0;
-        }
-        *pv_cell = next_pv;
-        *v_cell = next_v;
+        if eid == u32::MAX { return 0.0; }
+        let (page, slot) = ((eid >> 12) as usize, (eid & 4095) as usize);
+        let (pv_cell, v_cell) = (&mut pv_pages[page][slot], &mut v_pages[page][slot]);
+        let Some((next_pv, next_v, vwap)) = eval_vwap_step(
+            row, z_weight, price_vals[row], vol_vals[row], *pv_cell, *v_cell, overflow_dlq,
+        ) else { return 0.0; };
+        (*pv_cell, *v_cell) = (next_pv, next_v);
         vwap
     })
 }
@@ -130,23 +133,10 @@ fn eval_vwap_cow(
             }
         }
         let eid = eids[row];
-        if eid == u32::MAX {
-            return 0.0;
-        }
-        let w = f64::from(z_weight);
-        let p = price_vals[row];
-        let v = vol_vals[row];
-        let next_pv = sum_pv.get(eid) + w * p * v;
-        let next_v = sum_v.get(eid) + w * v;
-        let vwap = if next_v.abs() > 1e-12 {
-            next_pv / next_v
-        } else {
-            0.0
-        };
-        if !next_pv.is_finite() || !next_v.is_finite() || !vwap.is_finite() {
-            overflow_dlq.mark_dirty(row, DlqErrorCode::CastOrNumericOverflow);
-            return 0.0;
-        }
+        if eid == u32::MAX { return 0.0; }
+        let Some((next_pv, next_v, vwap)) = eval_vwap_step(
+            row, z_weight, price_vals[row], vol_vals[row], sum_pv.get(eid), sum_v.get(eid), overflow_dlq,
+        ) else { return 0.0; };
         sum_pv.write(eid, next_pv);
         sum_v.write(eid, next_v);
         vwap
@@ -158,11 +148,12 @@ fn prefilter_vwap_overflows(
 ) -> Result<(), CoreError> {
     let (rows, has_null_syms) = (price_vals.len(), symbols.null_count() > 0);
     let weights = batch.z_weights.as_ref().map(ScalarBuffer::as_ref);
-    let (mut pre_mask, mut pre_entries): (Option<BooleanBufferBuilder>, Vec<DlqEntry>) = (None, Vec::new());
+    let mut pre_dlq = LazyDlqBuilder::new(rows);
+    let mut pre_marked = vec![false; rows];
     let mut seen_valid_syms: Option<HashSet<&[u8]>> = None;
     for row in 0..rows {
         if !batch.is_row_valid(row) { continue; }
-        // Match Rust left-to-right precedence in eval_vwap_unique / eval_vwap_cow: (w * p) * v.
+        // Match Rust left-to-right precedence in eval_vwap_step: (w * p) * v.
         let w = f64::from(weights.map_or(1, |ws| ws[row]));
         let (pv_delta, v_delta) = ((w * price_vals[row]) * vol_vals[row], w * vol_vals[row]);
         let sym = (!has_null_syms || !symbols.is_null(row)).then(|| symbols.value(row).as_bytes());
@@ -171,25 +162,19 @@ fn prefilter_vwap_overflows(
         let mark = case_a || (case_b && sym.is_some_and(|s| {
             index.lookup_bytes(s).is_none() && !seen_valid_syms.get_or_insert_with(|| {
                 (0..row)
-                    .filter(|&r| batch.is_row_valid(r) && !pre_mask.as_ref().is_some_and(|b| b.get_bit(r)) && (!has_null_syms || !symbols.is_null(r)))
+                    .filter(|&r| batch.is_row_valid(r) && !pre_marked[r] && (!has_null_syms || !symbols.is_null(r)))
                     .map(|r| symbols.value(r).as_bytes())
                     .collect()
             }).contains(s)
         }));
         if mark {
-            let bits = pre_mask.get_or_insert_with(|| { let mut b = BooleanBufferBuilder::new(rows); b.append_n(rows, false); b });
-            bits.set_bit(row, true);
-            pre_entries.push(DlqEntry { row_offset: u32::try_from(row).expect("dlq row fits in u32"), code: DlqErrorCode::CastOrNumericOverflow });
+            pre_marked[row] = true;
+            pre_dlq.mark_dirty(row, DlqErrorCode::CastOrNumericOverflow);
         } else if let (Some(seen), Some(s)) = (seen_valid_syms.as_mut(), sym) {
             seen.insert(s);
         }
     }
-    if let Some(mut bits) = pre_mask {
-        batch.dlq_mask = merge_dlq_masks(batch.dlq_mask.as_ref(), Some(&bits.finish()))?;
-        batch.dlq_entries.append(&mut pre_entries);
-        batch.envelope.flags |= frame_flags::HAS_DLQ_MASK;
-    }
-    Ok(())
+    batch.commit_dlq(pre_dlq)
 }
 
 impl OperatorCartridge for CausalVwapCartridge {
@@ -272,12 +257,7 @@ impl OperatorCartridge for CausalVwapCartridge {
                 )
             });
 
-        let (added_mask, mut entries) = overflow_dlq.finish();
-        if added_mask.is_some() {
-            batch.dlq_mask = merge_dlq_masks(batch.dlq_mask.as_ref(), added_mask.as_ref())?;
-            batch.dlq_entries.append(&mut entries);
-            batch.envelope.flags |= frame_flags::HAS_DLQ_MASK;
-        }
+        batch.commit_dlq(overflow_dlq)?;
         state.put_f64_col("sum_pv", sum_pv);
         state.put_f64_col("sum_v", sum_v);
         self.attach_vwap_column(batch, vwap_col)
@@ -356,19 +336,7 @@ impl OperatorCartridge for MinVolumeFilterCartridge {
             for (next_idx, r) in keep_buf.set_indices().enumerate() {
                 old_to_new[r] = Some(next_idx as u32);
             }
-            batch
-                .dlq_entries
-                .iter()
-                .filter_map(|e| {
-                    old_to_new
-                        .get(e.row_offset as usize)
-                        .and_then(|opt| *opt)
-                        .map(|new_offset| DlqEntry {
-                            row_offset: new_offset,
-                            code: e.code,
-                        })
-                })
-                .collect()
+            remap_dlq_entries(&batch.dlq_entries, &old_to_new)
         };
 
         let next_weights = batch.z_weights.as_ref().map(|w| {

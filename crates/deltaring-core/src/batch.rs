@@ -1,19 +1,22 @@
 use std::sync::Arc;
 
+use arrow_array::types::{Float64Type, Int64Type};
 use arrow_array::{
-    Array, ArrayRef, Float64Array, Int64Array, RecordBatch, RecordBatchOptions, StringViewArray,
+    Array, ArrayRef, Float64Array, Int64Array, PrimitiveArray, RecordBatch, RecordBatchOptions,
+    StringViewArray,
 };
 use arrow_buffer::{BooleanBuffer, ScalarBuffer};
 use arrow_cast::{cast, cast_with_options, CastOptions};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::dlq::{
-    merge_dlq_masks, split_valid_and_dlq, split_valid_and_dlq_with_weights, DlqEntry, DlqErrorCode,
+    merge_dlq_masks, split_valid_and_dlq_with_weights, DlqEntry, DlqErrorCode,
     EgressSplitWithWeights, LazyDlqBuilder,
 };
 use crate::envelope::{frame_flags, FrameEnvelope};
 use crate::error::CoreError;
 use crate::null_mask::LogicalNullMask;
+use crate::view_norm::view_target_type;
 pub use crate::view_norm::{assert_view_invariant, normalize_schema_to_views, normalize_to_views};
 
 /// Unified zero-serialization micro-batch carrier flowing across the `DeltaRing` ring.
@@ -133,7 +136,8 @@ impl DeltaBatch {
         }
     }
 
-    fn commit_dlq(&mut self, dlq: LazyDlqBuilder) -> Result<(), CoreError> {
+    /// Merges newly recorded DLQ bits/entries into this batch (zero-alloc when `dlq` is clean).
+    pub fn commit_dlq(&mut self, dlq: LazyDlqBuilder) -> Result<(), CoreError> {
         let (added_mask, mut entries) = dlq.finish();
         if added_mask.is_some() {
             self.dlq_mask = merge_dlq_masks(self.dlq_mask.as_ref(), added_mask.as_ref())?;
@@ -141,6 +145,67 @@ impl DeltaBatch {
             self.envelope.flags |= frame_flags::HAS_DLQ_MASK;
         }
         Ok(())
+    }
+
+    fn col_primitive_or_dlq<T>(
+        &mut self,
+        name: &str,
+        expected: &'static str,
+        is_valid_val: impl Fn(T::Native) -> bool,
+    ) -> Result<PrimitiveArray<T>, CoreError>
+    where
+        T: arrow_array::types::ArrowPrimitiveType,
+        T::Native: Default,
+    {
+        let idx = self.column_index(name)?;
+        if let Some(arr) = self.payload.column(idx).as_any().downcast_ref::<PrimitiveArray<T>>() {
+            if arr.null_count() == 0 && arr.values().iter().all(|&v| is_valid_val(v)) {
+                return Ok(arr.clone());
+            }
+        }
+        let src = Arc::clone(self.payload.column(idx));
+        let rows = self.num_rows();
+        let casted = Self::cast_safe_column(&src, &T::DATA_TYPE)?;
+        let arr = casted.as_any().downcast_ref::<PrimitiveArray<T>>().ok_or_else(|| {
+            CoreError::TypeMismatch {
+                column: name.to_string(),
+                expected,
+                actual: format!("{:?}", casted.data_type()),
+            }
+        })?;
+
+        let src_nulls = LogicalNullMask::from_array(src.as_ref());
+        let mut dlq = LazyDlqBuilder::new(rows);
+        let mut clean_vals: Option<Vec<T::Native>> = None;
+        for row in 0..rows {
+            let is_null = arr.is_null(row);
+            let val = if is_null { T::Native::default() } else { arr.value(row) };
+            if is_null || !is_valid_val(val) {
+                if self.is_row_valid(row) {
+                    let code = if is_null {
+                        if src_nulls.is_null(row) {
+                            DlqErrorCode::ConstraintViolation
+                        } else {
+                            DlqErrorCode::CastOrNumericOverflow
+                        }
+                    } else {
+                        DlqErrorCode::NonFiniteFloat
+                    };
+                    dlq.mark_dirty(row, code);
+                }
+                let buf = clean_vals.get_or_insert_with(|| {
+                    (0..row)
+                        .map(|i| if arr.is_null(i) { T::Native::default() } else { arr.value(i) })
+                        .collect()
+                });
+                buf.push(T::Native::default());
+            } else if let Some(ref mut buf) = clean_vals {
+                buf.push(val);
+            }
+        }
+
+        self.commit_dlq(dlq)?;
+        Ok(clean_vals.map_or_else(|| arr.clone(), |v| PrimitiveArray::new(ScalarBuffer::from(v), None)))
     }
 
     /// Lifetime-free `StringViewArray` handle clone (`O(1)` `Arc` bump, zero string byte copy).
@@ -160,102 +225,12 @@ impl DeltaBatch {
     /// Newly faulted rows set the 1-bit `dlq_mask` and substitute `0.0`; pre-existing dirty rows
     /// are sanitized to `0.0` without duplicating `DlqEntry`.
     pub fn col_f64_or_dlq(&mut self, name: &str) -> Result<Float64Array, CoreError> {
-        let idx = self.column_index(name)?;
-        if let Some(f64_arr) = self.payload.column(idx).as_any().downcast_ref::<Float64Array>() {
-            if f64_arr.null_count() == 0 && f64_arr.values().iter().all(|v| v.is_finite()) {
-                return Ok(f64_arr.clone());
-            }
-        }
-        let src = Arc::clone(self.payload.column(idx));
-        let rows = self.num_rows();
-        let casted = Self::cast_safe_column(&src, &DataType::Float64)?;
-        let f64_arr = casted.as_any().downcast_ref::<Float64Array>().ok_or_else(|| {
-            CoreError::TypeMismatch {
-                column: name.to_string(),
-                expected: "Float64",
-                actual: format!("{:?}", casted.data_type()),
-            }
-        })?;
-
-        let src_nulls = LogicalNullMask::from_array(src.as_ref());
-        let mut dlq = LazyDlqBuilder::new(rows);
-        let mut clean_vals: Option<Vec<f64>> = None;
-        for row in 0..rows {
-            let is_null = f64_arr.is_null(row);
-            let val = if is_null { 0.0 } else { f64_arr.value(row) };
-            if is_null || !val.is_finite() {
-                if self.is_row_valid(row) {
-                    let code = if is_null {
-                        if src_nulls.is_null(row) {
-                            DlqErrorCode::ConstraintViolation
-                        } else {
-                            DlqErrorCode::CastOrNumericOverflow
-                        }
-                    } else {
-                        DlqErrorCode::NonFiniteFloat
-                    };
-                    dlq.mark_dirty(row, code);
-                }
-                let buf = clean_vals.get_or_insert_with(|| {
-                    (0..row)
-                        .map(|i| if f64_arr.is_null(i) { 0.0 } else { f64_arr.value(i) })
-                        .collect()
-                });
-                buf.push(0.0);
-            } else if let Some(ref mut buf) = clean_vals {
-                buf.push(val);
-            }
-        }
-
-        self.commit_dlq(dlq)?;
-        Ok(clean_vals.map_or_else(|| f64_arr.clone(), Float64Array::from))
+        self.col_primitive_or_dlq::<Float64Type>(name, "Float64", f64::is_finite)
     }
 
     /// Reads an `Int64Array` column, marking newly faulted `NULL`/unparseable rows into `dlq_mask`.
     pub fn col_i64_or_dlq(&mut self, name: &str) -> Result<Int64Array, CoreError> {
-        let idx = self.column_index(name)?;
-        if let Some(i64_arr) = self.payload.column(idx).as_any().downcast_ref::<Int64Array>() {
-            if i64_arr.null_count() == 0 {
-                return Ok(i64_arr.clone());
-            }
-        }
-        let src = Arc::clone(self.payload.column(idx));
-        let rows = self.num_rows();
-        let casted = Self::cast_safe_column(&src, &DataType::Int64)?;
-        let i64_arr = casted.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
-            CoreError::TypeMismatch {
-                column: name.to_string(),
-                expected: "Int64",
-                actual: format!("{:?}", casted.data_type()),
-            }
-        })?;
-
-        let src_nulls = LogicalNullMask::from_array(src.as_ref());
-        let mut dlq = LazyDlqBuilder::new(rows);
-        let mut clean_vals: Option<Vec<i64>> = None;
-        for row in 0..rows {
-            if i64_arr.is_null(row) {
-                if self.is_row_valid(row) {
-                    let code = if src_nulls.is_null(row) {
-                        DlqErrorCode::ConstraintViolation
-                    } else {
-                        DlqErrorCode::CastOrNumericOverflow
-                    };
-                    dlq.mark_dirty(row, code);
-                }
-                let buf = clean_vals.get_or_insert_with(|| {
-                    (0..row)
-                        .map(|i| if i64_arr.is_null(i) { 0 } else { i64_arr.value(i) })
-                        .collect()
-                });
-                buf.push(0);
-            } else if let Some(ref mut buf) = clean_vals {
-                buf.push(i64_arr.value(row));
-            }
-        }
-
-        self.commit_dlq(dlq)?;
-        Ok(clean_vals.map_or_else(|| i64_arr.clone(), Int64Array::from))
+        self.col_primitive_or_dlq::<Int64Type>(name, "Int64", |_| true)
     }
 
     /// Evaluates `f(row_idx, z_weight)` strictly on valid rows (`dlq_mask == false`).
@@ -295,10 +270,9 @@ impl DeltaBatch {
                 actual: col.len(),
             });
         }
-        let col = match col.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 => cast(&col, &DataType::Utf8View)?,
-            DataType::Binary | DataType::LargeBinary => cast(&col, &DataType::BinaryView)?,
-            _ => col,
+        let col = match view_target_type(col.data_type()) {
+            Some(target) => cast(&col, &target)?,
+            None => col,
         };
 
         let schema = self.payload.schema();
@@ -335,10 +309,7 @@ impl DeltaBatch {
         if col.len() != rows {
             return Err(CoreError::MaskLengthMismatch { expected: rows, actual: col.len() });
         }
-        if matches!(
-            col.data_type(),
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary
-        ) {
+        if view_target_type(col.data_type()).is_some() {
             let name = out_schema.fields().last().map_or_else(String::new, |f| f.name().clone());
             return Err(CoreError::NonViewColumn { column: name, actual: format!("{:?}", col.data_type()) });
         }
@@ -358,7 +329,9 @@ impl DeltaBatch {
 
     /// Partitions this batch into `(valid_payload, optional_dlq_payload)` for Sink & `Aux DLQ`.
     pub fn split_for_egress(&self) -> Result<(RecordBatch, Option<RecordBatch>), CoreError> {
-        split_valid_and_dlq(&self.payload, self.dlq_mask.as_ref())
+        let (valid, _, dlq) =
+            split_valid_and_dlq_with_weights(&self.payload, self.dlq_mask.as_ref(), None)?;
+        Ok((valid, dlq))
     }
 
     /// Partitions this batch into `(valid_payload, valid_z_weights, optional_dlq_payload)`.

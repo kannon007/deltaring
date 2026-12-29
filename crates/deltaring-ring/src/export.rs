@@ -35,7 +35,7 @@ pub(crate) fn unify_and_concat_batches(
         if Arc::ptr_eq(&b.schema(), &unified_schema) || b.schema() == unified_schema {
             normalized.push(b.clone());
         } else {
-            normalized.push(align_record_batch_to_schema(b, &unified_schema)?);
+            normalized.push(align_record_batch_to_schema(b, &unified_schema, true)?);
         }
     }
     if normalized.len() == 1 {
@@ -51,6 +51,11 @@ pub(crate) fn estimate_parquet_capacity(batch: &RecordBatch) -> usize {
     (batch.get_array_memory_size() / 4).clamp(4 * 1024, 16 * 1024 * 1024)
 }
 
+/// Converts a `ParquetError` into `CoreError::Arrow(ArrowError::ExternalError(...))`.
+pub(crate) fn map_parquet_err(e: parquet::errors::ParquetError) -> CoreError {
+    CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e)))
+}
+
 /// Concatenates committed output batches with cross-batch `nullable` promotion and DDL column
 /// alignment, writing deterministic Zstd-compressed Apache Parquet bytes.
 pub(crate) fn export_batches_to_parquet(batches: &[RecordBatch]) -> Result<Vec<u8>, CoreError> {
@@ -64,14 +69,9 @@ pub(crate) fn export_batches_to_parquet(batches: &[RecordBatch]) -> Result<Vec<u
         .set_created_by("DeltaRing-v0.1.0-Deterministic".to_string())
         .build();
     let mut buf = Vec::with_capacity(estimate_parquet_capacity(&merged));
-    let mut writer = ArrowWriter::try_new(&mut buf, unified_schema, Some(props))
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .write(&merged)
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .close()
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
+    let mut writer = ArrowWriter::try_new(&mut buf, unified_schema, Some(props)).map_err(map_parquet_err)?;
+    writer.write(&merged).map_err(map_parquet_err)?;
+    writer.close().map_err(map_parquet_err)?;
     Ok(buf)
 }
 
@@ -101,14 +101,9 @@ pub(crate) fn export_schema_to_parquet(schema: &SchemaRef) -> Result<Vec<u8>, Co
         .set_created_by("DeltaRing-v0.1.0-Schema".to_string())
         .build();
     let mut buf = Vec::new();
-    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props))
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .write(&empty)
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
-    writer
-        .close()
-        .map_err(|e| CoreError::Arrow(arrow_schema::ArrowError::ExternalError(Box::new(e))))?;
+    let mut writer = ArrowWriter::try_new(&mut buf, Arc::clone(schema), Some(props)).map_err(map_parquet_err)?;
+    writer.write(&empty).map_err(map_parquet_err)?;
+    writer.close().map_err(map_parquet_err)?;
     Ok(buf)
 }
 
@@ -175,9 +170,10 @@ fn build_unified_export_schema(batches: &[RecordBatch]) -> Result<SchemaRef, Cor
     )))
 }
 
-fn align_record_batch_to_schema(
+pub(crate) fn align_record_batch_to_schema(
     batch: &RecordBatch,
     target: &SchemaRef,
+    allow_missing_non_null: bool,
 ) -> Result<RecordBatch, CoreError> {
     let rows = batch.num_rows();
     let src_schema = batch.schema();
@@ -185,8 +181,10 @@ fn align_record_batch_to_schema(
     for field in target.fields() {
         if let Ok(idx) = src_schema.index_of(field.name()) {
             cols.push(Arc::clone(batch.column(idx)));
-        } else {
+        } else if allow_missing_non_null || field.is_nullable() {
             cols.push(new_null_array(field.data_type(), rows));
+        } else {
+            return Err(CoreError::ColumnNotFound(field.name().clone()));
         }
     }
     let opts = RecordBatchOptions::new().with_row_count(Some(rows));
@@ -229,58 +227,46 @@ pub(crate) fn accumulate_numeric_checksum(
     };
     let col = valid_out.column(col_idx);
     let mut acc = *checksum;
+    #[inline(always)]
+    fn conv_f64(v: f64) -> Option<i128> {
+        v.is_finite().then(|| scale_f64_to_i128(v))
+    }
+    #[inline(always)]
+    fn conv_i64(v: i64) -> Option<i128> {
+        Some(i128::from(v).wrapping_mul(1_000_000))
+    }
+    macro_rules! accum_numeric {
+        ($arr:expr, $conv:ident) => {{
+            let vals = $arr.values().as_ref();
+            if $arr.null_count() == 0 {
+                match valid_weights {
+                    None => {
+                        for &v in vals {
+                            if let Some(s) = $conv(v) { acc = acc.wrapping_add(s); }
+                        }
+                    }
+                    Some(ws) => {
+                        for (&v, &w) in vals.iter().zip(ws) {
+                            if let Some(s) = $conv(v) { acc = acc.wrapping_add(s.wrapping_mul(i128::from(w))); }
+                        }
+                    }
+                }
+            } else {
+                for (i, &v) in vals.iter().enumerate() {
+                    if !$arr.is_null(i) {
+                        if let Some(s) = $conv(v) {
+                            let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
+                            acc = acc.wrapping_add(s.wrapping_mul(w));
+                        }
+                    }
+                }
+            }
+        }};
+    }
     if let Some(f_arr) = col.as_any().downcast_ref::<Float64Array>() {
-        let vals = f_arr.values().as_ref();
-        if f_arr.null_count() == 0 {
-            match valid_weights {
-                None => {
-                    for &v in vals {
-                        if v.is_finite() {
-                            acc = acc.wrapping_add(scale_f64_to_i128(v));
-                        }
-                    }
-                }
-                Some(ws) => {
-                    for (&v, &w) in vals.iter().zip(ws) {
-                        if v.is_finite() {
-                            acc = acc.wrapping_add(scale_f64_to_i128(v).wrapping_mul(i128::from(w)));
-                        }
-                    }
-                }
-            }
-        } else {
-            for (i, &v) in vals.iter().enumerate() {
-                if !f_arr.is_null(i) && v.is_finite() {
-                    let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
-                    acc = acc.wrapping_add(scale_f64_to_i128(v).wrapping_mul(w));
-                }
-            }
-        }
+        accum_numeric!(f_arr, conv_f64);
     } else if let Some(i_arr) = col.as_any().downcast_ref::<Int64Array>() {
-        let vals = i_arr.values().as_ref();
-        if i_arr.null_count() == 0 {
-            match valid_weights {
-                None => {
-                    for &v in vals {
-                        acc = acc.wrapping_add(i128::from(v).wrapping_mul(1_000_000));
-                    }
-                }
-                Some(ws) => {
-                    for (&v, &w) in vals.iter().zip(ws) {
-                        let scaled = i128::from(v).wrapping_mul(1_000_000);
-                        acc = acc.wrapping_add(scaled.wrapping_mul(i128::from(w)));
-                    }
-                }
-            }
-        } else {
-            for (i, &v) in vals.iter().enumerate() {
-                if !i_arr.is_null(i) {
-                    let scaled = i128::from(v).wrapping_mul(1_000_000);
-                    let w = valid_weights.map_or(1i128, |ws| i128::from(ws[i]));
-                    acc = acc.wrapping_add(scaled.wrapping_mul(w));
-                }
-            }
-        }
+        accum_numeric!(i_arr, conv_i64);
     }
     *checksum = acc;
 }

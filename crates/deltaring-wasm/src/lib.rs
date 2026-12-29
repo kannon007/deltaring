@@ -1,13 +1,11 @@
 //! L2 5ms Wasmtime Cartridge Host & Guarded Arrow C Data Interface (`deltaring-wasm`).
 //!
 //! Safety & Determinism Invariants:
-//! - Sole `unsafe` boundary is isolated inside `ffi_guard.rs` (`<= 150` total lines).
-//! - All sibling modules (`abi`, `abi_v2`, `engine`, `cartridge`, `tile_exec`, `tile_exec_v2`,
-//!   `tile_readback_v2`) enforce `#![forbid(unsafe_code)]`.
+//! - `#![forbid(unsafe_code)]` across the entire crate (zero `unsafe` blocks).
 //! - Zero `.await`, zero system wall-clock reads, deterministic fuel metering, and RAII
 //!   `MemoryGrowLock` preventing guest `memory.grow` during host slice borrows.
 
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 pub mod abi;
 pub mod abi_v2;
@@ -34,6 +32,5 @@ pub use engine::{
     WasmInstanceHandle, WasmRuntimeEngine,
 };
 pub use ffi_guard::{
-    export_array_to_c_abi, import_array_from_c_abi, with_locked_guest_bytes,
-    write_locked_guest_bytes, ExportedArrowCArray, GuestBorrowGuard, MemoryGrowLock,
+    with_locked_guest_bytes, write_locked_guest_bytes, GuestBorrowGuard, MemoryGrowLock,
 };

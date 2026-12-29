@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::{new_null_array, ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use deltaring_core::{
     frame_flags, normalize_to_views, CoreError, FrameEnvelope, FrameKind, DeltaBatch,
 };
+
+use crate::export::align_record_batch_to_schema;
 
 /// Default idle-source lease timeout (`200ms`) before emitting a zero-row `WatermarkHeartbeat`.
 pub const IDLE_SOURCE_LEASE_MS: u64 = 200;
@@ -181,21 +183,7 @@ impl SchemaEvolutionAligner {
             return Ok(batch);
         }
 
-        let rows = batch.num_rows();
-        let mut aligned_cols: Vec<ArrayRef> = Vec::with_capacity(self.active_schema.fields().len());
-        for target_field in self.active_schema.fields() {
-            if let Ok(src_idx) = incoming.index_of(target_field.name()) {
-                aligned_cols.push(Arc::clone(batch.payload.column(src_idx)));
-            } else if target_field.is_nullable() {
-                aligned_cols.push(new_null_array(target_field.data_type(), rows));
-            } else {
-                return Err(CoreError::ColumnNotFound(target_field.name().clone()));
-            }
-        }
-
-        let opts = RecordBatchOptions::new().with_row_count(Some(rows));
-        batch.payload =
-            RecordBatch::try_new_with_options(Arc::clone(&self.active_schema), aligned_cols, &opts)?;
+        batch.payload = align_record_batch_to_schema(&batch.payload, &self.active_schema, false)?;
         batch.envelope.schema_ver = self.active_schema_ver;
         Ok(batch)
     }

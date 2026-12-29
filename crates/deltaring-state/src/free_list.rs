@@ -4,6 +4,8 @@ use std::sync::Arc;
 
 use deltaring_core::CoreError;
 
+use crate::paged_column::alloc_zeroed_arc_page;
+
 /// Number of `u64` occupancy words per `4096`-entity CoW page (`64 * 64 = 4096` bits).
 pub const OCCUPIED_WORDS_PER_PAGE: usize = 64;
 
@@ -53,11 +55,7 @@ impl FreeListBitmap {
         occupied_pages.truncate(needed_pages);
 
         while occupied_pages.len() < needed_pages {
-            let arc_slice: Arc<[u64]> = vec![0u64; OCCUPIED_WORDS_PER_PAGE].into();
-            let page: Arc<[u64; OCCUPIED_WORDS_PER_PAGE]> = arc_slice
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("exact OCCUPIED_WORDS_PER_PAGE allocated"));
-            occupied_pages.push(page);
+            occupied_pages.push(alloc_zeroed_arc_page::<u64, OCCUPIED_WORDS_PER_PAGE>());
         }
 
         if high_water_mark > 0 {
@@ -121,11 +119,8 @@ impl FreeListBitmap {
     #[inline(never)]
     fn grow_pages_to(&mut self, needed_pages: usize) {
         while self.occupied_pages.len() < needed_pages {
-            let arc_slice: Arc<[u64]> = vec![0u64; OCCUPIED_WORDS_PER_PAGE].into();
-            let page: Arc<[u64; OCCUPIED_WORDS_PER_PAGE]> = arc_slice
-                .try_into()
-                .unwrap_or_else(|_| unreachable!("exact OCCUPIED_WORDS_PER_PAGE allocated"));
-            self.occupied_pages.push(page);
+            self.occupied_pages
+                .push(alloc_zeroed_arc_page::<u64, OCCUPIED_WORDS_PER_PAGE>());
         }
     }
 

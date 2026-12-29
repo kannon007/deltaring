@@ -8,9 +8,8 @@
 #![forbid(unsafe_code)]
 
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Decimal128Array, Float64Array,
-    Int64Array, LargeBinaryArray, LargeStringArray, StringArray, StringViewArray,
-    TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryViewArray, BooleanArray, Decimal128Array, Float64Array, Int64Array,
+    StringViewArray, TimestampMicrosecondArray,
 };
 use deltaring_core::{DeltaBatch, DlqErrorCode, LazyDlqBuilder};
 
@@ -137,12 +136,8 @@ fn pack_input_column_into_slab(
 
 fn extract_var_bytes(arr: &ArrayRef, r: usize) -> Result<&[u8], WasmError> {
     if let Some(a) = arr.as_any().downcast_ref::<StringViewArray>() { return Ok(a.value(r).as_bytes()); }
-    if let Some(a) = arr.as_any().downcast_ref::<StringArray>() { return Ok(a.value(r).as_bytes()); }
-    if let Some(a) = arr.as_any().downcast_ref::<LargeStringArray>() { return Ok(a.value(r).as_bytes()); }
     if let Some(a) = arr.as_any().downcast_ref::<BinaryViewArray>() { return Ok(a.value(r)); }
-    if let Some(a) = arr.as_any().downcast_ref::<BinaryArray>() { return Ok(a.value(r)); }
-    if let Some(a) = arr.as_any().downcast_ref::<LargeBinaryArray>() { return Ok(a.value(r)); }
-    Err(WasmError::AbiViolation(format!("unexpected varlen column type {:?}", arr.data_type())))
+    Err(WasmError::AbiViolation(format!("non-view varlen column type {:?}", arr.data_type())))
 }
 
 fn pack_byte_view_into_slice(

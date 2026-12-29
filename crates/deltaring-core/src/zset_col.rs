@@ -44,6 +44,12 @@ fn opt_nulls(arr: &dyn Array) -> Option<&NullBuffer> {
 }
 
 pub(crate) fn try_build_fast_cols(arrays: &[ArrayRef]) -> Option<Vec<FastCol<'_>>> {
+    macro_rules! prim {
+        ($a:expr, $arr_ty:ty, $variant:ident) => {{
+            let p = $a.downcast_ref::<$arr_ty>()?;
+            FastCol::$variant(p.values().as_ref(), opt_nulls(p))
+        }};
+    }
     let mut cols = Vec::with_capacity(arrays.len());
     for arr in arrays {
         let a = arr.as_any();
@@ -60,106 +66,31 @@ pub(crate) fn try_build_fast_cols(arrays: &[ArrayRef]) -> Option<Vec<FastCol<'_>
                 let b = a.downcast_ref::<BooleanArray>()?;
                 FastCol::Bool(b, b.null_count() > 0)
             }
-            DataType::Int8 => {
-                let p = a.downcast_ref::<Int8Array>()?;
-                FastCol::I8(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::UInt8 => {
-                let p = a.downcast_ref::<UInt8Array>()?;
-                FastCol::U8(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Int16 => {
-                let p = a.downcast_ref::<Int16Array>()?;
-                FastCol::I16(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::UInt16 => {
-                let p = a.downcast_ref::<UInt16Array>()?;
-                FastCol::U16(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Int32 => {
-                let p = a.downcast_ref::<Int32Array>()?;
-                FastCol::I32(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Date32 => {
-                let p = a.downcast_ref::<Date32Array>()?;
-                FastCol::I32(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Time32(TimeUnit::Second) => {
-                let p = a.downcast_ref::<Time32SecondArray>()?;
-                FastCol::I32(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Time32(TimeUnit::Millisecond) => {
-                let p = a.downcast_ref::<Time32MillisecondArray>()?;
-                FastCol::I32(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::UInt32 => {
-                let p = a.downcast_ref::<UInt32Array>()?;
-                FastCol::U32(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Int64 => {
-                let p = a.downcast_ref::<Int64Array>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Date64 => {
-                let p = a.downcast_ref::<Date64Array>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Timestamp(TimeUnit::Second, _) => {
-                let p = a.downcast_ref::<TimestampSecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Timestamp(TimeUnit::Millisecond, _) => {
-                let p = a.downcast_ref::<TimestampMillisecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                let p = a.downcast_ref::<TimestampMicrosecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                let p = a.downcast_ref::<TimestampNanosecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Time64(TimeUnit::Microsecond) => {
-                let p = a.downcast_ref::<Time64MicrosecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Time64(TimeUnit::Nanosecond) => {
-                let p = a.downcast_ref::<Time64NanosecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Duration(TimeUnit::Second) => {
-                let p = a.downcast_ref::<DurationSecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Duration(TimeUnit::Millisecond) => {
-                let p = a.downcast_ref::<DurationMillisecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Duration(TimeUnit::Microsecond) => {
-                let p = a.downcast_ref::<DurationMicrosecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Duration(TimeUnit::Nanosecond) => {
-                let p = a.downcast_ref::<DurationNanosecondArray>()?;
-                FastCol::I64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::UInt64 => {
-                let p = a.downcast_ref::<UInt64Array>()?;
-                FastCol::U64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Float32 => {
-                let p = a.downcast_ref::<Float32Array>()?;
-                FastCol::F32(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Float64 => {
-                let p = a.downcast_ref::<Float64Array>()?;
-                FastCol::F64(p.values().as_ref(), opt_nulls(p))
-            }
-            DataType::Decimal128(_, _) => {
-                let p = a.downcast_ref::<Decimal128Array>()?;
-                FastCol::Dec128(p.values().as_ref(), opt_nulls(p))
-            }
+            DataType::Int8 => prim!(a, Int8Array, I8),
+            DataType::UInt8 => prim!(a, UInt8Array, U8),
+            DataType::Int16 => prim!(a, Int16Array, I16),
+            DataType::UInt16 => prim!(a, UInt16Array, U16),
+            DataType::Int32 => prim!(a, Int32Array, I32),
+            DataType::Date32 => prim!(a, Date32Array, I32),
+            DataType::Time32(TimeUnit::Second) => prim!(a, Time32SecondArray, I32),
+            DataType::Time32(TimeUnit::Millisecond) => prim!(a, Time32MillisecondArray, I32),
+            DataType::UInt32 => prim!(a, UInt32Array, U32),
+            DataType::Int64 => prim!(a, Int64Array, I64),
+            DataType::Date64 => prim!(a, Date64Array, I64),
+            DataType::Timestamp(TimeUnit::Second, _) => prim!(a, TimestampSecondArray, I64),
+            DataType::Timestamp(TimeUnit::Millisecond, _) => prim!(a, TimestampMillisecondArray, I64),
+            DataType::Timestamp(TimeUnit::Microsecond, _) => prim!(a, TimestampMicrosecondArray, I64),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => prim!(a, TimestampNanosecondArray, I64),
+            DataType::Time64(TimeUnit::Microsecond) => prim!(a, Time64MicrosecondArray, I64),
+            DataType::Time64(TimeUnit::Nanosecond) => prim!(a, Time64NanosecondArray, I64),
+            DataType::Duration(TimeUnit::Second) => prim!(a, DurationSecondArray, I64),
+            DataType::Duration(TimeUnit::Millisecond) => prim!(a, DurationMillisecondArray, I64),
+            DataType::Duration(TimeUnit::Microsecond) => prim!(a, DurationMicrosecondArray, I64),
+            DataType::Duration(TimeUnit::Nanosecond) => prim!(a, DurationNanosecondArray, I64),
+            DataType::UInt64 => prim!(a, UInt64Array, U64),
+            DataType::Float32 => prim!(a, Float32Array, F32),
+            DataType::Float64 => prim!(a, Float64Array, F64),
+            DataType::Decimal128(_, _) => prim!(a, Decimal128Array, Dec128),
             _ => return None,
         };
         cols.push(fc);
@@ -168,8 +99,26 @@ pub(crate) fn try_build_fast_cols(arrays: &[ArrayRef]) -> Option<Vec<FastCol<'_>
 }
 
 #[inline(always)]
-fn is_null_opt(nulls: Option<&NullBuffer>, row: usize) -> bool {
-    nulls.is_some_and(|n| n.is_null(row))
+fn hash_opt(nulls: Option<&NullBuffer>, row: usize, f: impl FnOnce() -> u64) -> u64 {
+    if nulls.is_some_and(|n| n.is_null(row)) { NULL_SENTINEL } else { f() }
+}
+
+#[inline(always)]
+fn hash_byte_view(views: &[u128], row: usize, bytes: impl FnOnce() -> &[u8]) -> u64 {
+    let v = views[row];
+    if (v as u32) <= 12 { fast_hash_u128(v) } else { fast_hash64(bytes()) }
+}
+
+#[inline(always)]
+fn eq_byte_view(views: &[u128], r1: usize, r2: usize, eq_full: impl FnOnce() -> bool) -> bool {
+    let (v1, v2) = (views[r1], views[r2]);
+    if v1 == v2 {
+        true
+    } else if (v1 as u32) <= 12 || (v1 as u64) != (v2 as u64) {
+        false
+    } else {
+        eq_full()
+    }
 }
 
 #[inline]
@@ -178,69 +127,27 @@ pub(crate) fn hash_fast_row(cols: &[FastCol<'_>], row: usize) -> u64 {
     for col in cols {
         let ch = match *col {
             FastCol::StrView(sv, has_nulls) => {
-                if has_nulls && sv.is_null(row) {
-                    NULL_SENTINEL
-                } else {
-                    let v = sv.views()[row];
-                    if (v as u32) <= 12 {
-                        fast_hash_u128(v)
-                    } else {
-                        fast_hash64(sv.value(row).as_bytes())
-                    }
-                }
+                if has_nulls && sv.is_null(row) { NULL_SENTINEL }
+                else { hash_byte_view(sv.views(), row, || sv.value(row).as_bytes()) }
             }
             FastCol::BinView(bv, has_nulls) => {
-                if has_nulls && bv.is_null(row) {
-                    NULL_SENTINEL
-                } else {
-                    let v = bv.views()[row];
-                    if (v as u32) <= 12 {
-                        fast_hash_u128(v)
-                    } else {
-                        fast_hash64(bv.value(row))
-                    }
-                }
+                if has_nulls && bv.is_null(row) { NULL_SENTINEL }
+                else { hash_byte_view(bv.views(), row, || bv.value(row)) }
             }
             FastCol::Bool(b, has_nulls) => {
-                if has_nulls && b.is_null(row) {
-                    NULL_SENTINEL
-                } else {
-                    u64::from(b.value(row))
-                }
+                if has_nulls && b.is_null(row) { NULL_SENTINEL } else { u64::from(b.value(row)) }
             }
-            FastCol::I8(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { vals[row] as u64 }
-            }
-            FastCol::U8(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { u64::from(vals[row]) }
-            }
-            FastCol::I16(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { vals[row] as u64 }
-            }
-            FastCol::U16(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { u64::from(vals[row]) }
-            }
-            FastCol::I32(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { vals[row] as u64 }
-            }
-            FastCol::U32(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { u64::from(vals[row]) }
-            }
-            FastCol::I64(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { vals[row] as u64 }
-            }
-            FastCol::U64(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { vals[row] }
-            }
-            FastCol::F32(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { u64::from(vals[row].to_bits()) }
-            }
-            FastCol::F64(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { vals[row].to_bits() }
-            }
-            FastCol::Dec128(vals, nulls) => {
-                if is_null_opt(nulls, row) { NULL_SENTINEL } else { fast_hash_u128(vals[row] as u128) }
-            }
+            FastCol::I8(v, n) => hash_opt(n, row, || v[row] as u64),
+            FastCol::U8(v, n) => hash_opt(n, row, || u64::from(v[row])),
+            FastCol::I16(v, n) => hash_opt(n, row, || v[row] as u64),
+            FastCol::U16(v, n) => hash_opt(n, row, || u64::from(v[row])),
+            FastCol::I32(v, n) => hash_opt(n, row, || v[row] as u64),
+            FastCol::U32(v, n) => hash_opt(n, row, || u64::from(v[row])),
+            FastCol::I64(v, n) => hash_opt(n, row, || v[row] as u64),
+            FastCol::U64(v, n) => hash_opt(n, row, || v[row]),
+            FastCol::F32(v, n) => hash_opt(n, row, || u64::from(v[row].to_bits())),
+            FastCol::F64(v, n) => hash_opt(n, row, || v[row].to_bits()),
+            FastCol::Dec128(v, n) => hash_opt(n, row, || fast_hash_u128(v[row] as u128)),
         };
         h = mix_hash64(h, ch);
     }
@@ -249,46 +156,27 @@ pub(crate) fn hash_fast_row(cols: &[FastCol<'_>], row: usize) -> u64 {
 
 #[inline]
 pub(crate) fn fast_rows_equal(cols: &[FastCol<'_>], r1: usize, r2: usize) -> bool {
+    macro_rules! check_nulls {
+        ($arr:expr, $has_nulls:expr) => {
+            if $has_nulls {
+                let (n1, n2) = ($arr.is_null(r1), $arr.is_null(r2));
+                if n1 != n2 { return false; }
+                if n1 { continue; }
+            }
+        };
+    }
     for col in cols {
         let eq = match *col {
-            FastCol::StrView(sv, has_nulls) => {
-                if has_nulls {
-                    let (n1, n2) = (sv.is_null(r1), sv.is_null(r2));
-                    if n1 != n2 { return false; }
-                    if n1 { continue; }
-                }
-                let views = sv.views();
-                let (v1, v2) = (views[r1], views[r2]);
-                if v1 == v2 {
-                    true
-                } else if (v1 as u32) <= 12 || (v1 as u64) != (v2 as u64) {
-                    false
-                } else {
-                    sv.value(r1) == sv.value(r2)
-                }
+            FastCol::StrView(sv, hn) => {
+                check_nulls!(sv, hn);
+                eq_byte_view(sv.views(), r1, r2, || sv.value(r1) == sv.value(r2))
             }
-            FastCol::BinView(bv, has_nulls) => {
-                if has_nulls {
-                    let (n1, n2) = (bv.is_null(r1), bv.is_null(r2));
-                    if n1 != n2 { return false; }
-                    if n1 { continue; }
-                }
-                let views = bv.views();
-                let (v1, v2) = (views[r1], views[r2]);
-                if v1 == v2 {
-                    true
-                } else if (v1 as u32) <= 12 || (v1 as u64) != (v2 as u64) {
-                    false
-                } else {
-                    bv.value(r1) == bv.value(r2)
-                }
+            FastCol::BinView(bv, hn) => {
+                check_nulls!(bv, hn);
+                eq_byte_view(bv.views(), r1, r2, || bv.value(r1) == bv.value(r2))
             }
-            FastCol::Bool(b, has_nulls) => {
-                if has_nulls {
-                    let (n1, n2) = (b.is_null(r1), b.is_null(r2));
-                    if n1 != n2 { return false; }
-                    if n1 { continue; }
-                }
+            FastCol::Bool(b, hn) => {
+                check_nulls!(b, hn);
                 b.value(r1) == b.value(r2)
             }
             FastCol::I8(v, n) => prim_eq(v[r1], v[r2], n, r1, r2),

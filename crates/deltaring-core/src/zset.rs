@@ -5,10 +5,24 @@ use arrow_select::take::take_record_batch;
 use hashbrown::HashTable;
 
 use crate::batch::DeltaBatch;
-use crate::dlq::DlqEntry;
+use crate::dlq::remap_dlq_entries;
 use crate::error::CoreError;
 pub use crate::fast_hash::{fast_hash64, fast_hash_u128};
 use crate::zset_col::{fast_rows_equal, hash_fast_row, try_build_fast_cols};
+
+/// Finalizes a 64-bit state using the SplitMix64 avalanche permutation.
+#[inline]
+pub const fn splitmix64_finalize(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Deterministic SplitMix64 mixing function (shared by `bloom` and `snapshot_staggered`).
+#[inline]
+pub const fn splitmix64(x: u64) -> u64 {
+    splitmix64_finalize(x.wrapping_add(0x9e37_79b9_7f4a_7c15))
+}
 
 /// Streaming deterministic 64-bit FNV-1a + SplitMix64 hasher (bit-identical to [`deterministic_hash64`]).
 #[derive(Clone, Debug)]
@@ -41,12 +55,7 @@ impl DeterministicHasher64 {
 
     #[inline]
     pub const fn finish(self) -> u64 {
-        let mut h = self.state;
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 27;
-        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^ (h >> 31)
+        splitmix64_finalize(self.state)
     }
 }
 
@@ -214,16 +223,19 @@ pub fn consolidate_z_batch(batch: &DeltaBatch) -> Result<(DeltaBatch, u64), Core
         Vec::new()
     };
 
-    let mut gi = 0usize;
-    let mut di = 0usize;
-    while gi < groups.len() && di < dirty_rows.len() {
-        let g = &groups[gi];
-        if g.net_weight == 0 {
+    let (mut gi, mut di) = (0usize, 0usize);
+    while gi < groups.len() || di < dirty_rows.len() {
+        while gi < groups.len() && groups[gi].net_weight == 0 {
             gi += 1;
-            continue;
         }
-        let d_row = dirty_rows[di];
-        if g.rep_row < d_row {
+        let take_group = match (groups.get(gi), dirty_rows.get(di)) {
+            (Some(g), Some(&d_row)) => g.rep_row < d_row,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => break,
+        };
+        if take_group {
+            let g = &groups[gi];
             emit_group_chunks(
                 g.rep_row,
                 g.net_weight,
@@ -233,6 +245,7 @@ pub fn consolidate_z_batch(batch: &DeltaBatch) -> Result<(DeltaBatch, u64), Core
             );
             gi += 1;
         } else {
+            let d_row = dirty_rows[di];
             if track_remap {
                 old_to_new[d_row as usize] = Some(take_indices.len() as u32);
             }
@@ -244,31 +257,6 @@ pub fn consolidate_z_batch(batch: &DeltaBatch) -> Result<(DeltaBatch, u64), Core
             di += 1;
         }
     }
-    while gi < groups.len() {
-        let g = &groups[gi];
-        if g.net_weight != 0 {
-            emit_group_chunks(
-                g.rep_row,
-                g.net_weight,
-                &mut take_indices,
-                &mut next_weights,
-                &mut dlq_builder,
-            );
-        }
-        gi += 1;
-    }
-    while di < dirty_rows.len() {
-        let d_row = dirty_rows[di];
-        if track_remap {
-            old_to_new[d_row as usize] = Some(take_indices.len() as u32);
-        }
-        take_indices.push(d_row);
-        next_weights.push(weights_slice[d_row as usize]);
-        if let Some(ref mut b) = dlq_builder {
-            b.append(true);
-        }
-        di += 1;
-    }
 
     let survivor_len = take_indices.len();
     let take_arr = UInt32Array::from(take_indices);
@@ -279,19 +267,7 @@ pub fn consolidate_z_batch(batch: &DeltaBatch) -> Result<(DeltaBatch, u64), Core
     let remapped_entries = if !track_remap {
         Vec::new()
     } else {
-        batch
-            .dlq_entries
-            .iter()
-            .filter_map(|e| {
-                old_to_new
-                    .get(e.row_offset as usize)
-                    .and_then(|opt| *opt)
-                    .map(|new_offset| DlqEntry {
-                        row_offset: new_offset,
-                        code: e.code,
-                    })
-            })
-            .collect()
+        remap_dlq_entries(&batch.dlq_entries, &old_to_new)
     };
 
     let eliminated = (num_rows - survivor_len) as u64;
@@ -312,7 +288,7 @@ mod tests {
     use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
 
     use super::*;
-    use crate::dlq::DlqErrorCode;
+    use crate::dlq::{DlqEntry, DlqErrorCode};
     use crate::envelope::FrameEnvelope;
 
     #[test]

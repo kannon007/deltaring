@@ -32,12 +32,12 @@
    - Per-row parse failures, numeric overflows, or invalid dates must never return a batch-killing `Err` or silently drop rows. Isolate dirty rows via `1-bit dlq_mask` to the dead-letter bus and verify exact conservation on every `EpochBarrier`:
      `source_rows + synthesized_rows == sink_committed_rows + filtered_rows + aux_dlq_rows`.
 
-4. **Strict Modularity, Layered DAG & 2-Point `unsafe` Isolation**:
+4. **Strict Modularity, Layered DAG & 1-Point `unsafe` Isolation**:
    - **File Size Budget**: Target `<= 400` production lines per `.rs` file (hard cap `700` lines excluding `#[cfg(test)]`; `verify_release_gates.ps1` enforces `OVER_400_COUNT=0`).
    - **One-Way Dependency DAG**:
      `deltaring-core (L0) <- deltaring-state / deltaring-ring (L1) <- deltaring-plan / deltaring-wasm / deltaring-connector / deltaring-connectors / deltaring-gateway (L2) <- bins/* (L3)`.
      `deltaring-core`, `deltaring-ring`, `deltaring-connector`, `deltaring-connectors`, `deltaring-gateway`, and `deltaringd --no-default-features --features wasm-jit,callout` must stay strictly free of `tokio`, `mongodb`, `tonic`, and `arrow-flight`; default `deltaringd` & `deltaring-cli` stay strictly free of `mongodb`, `tonic`, and `arrow-flight`.
-   - **`unsafe` Policy**: `#![forbid(unsafe_code)]` is mandatory across `deltaring-core`, `deltaring-ring`, `deltaring-plan`, `deltaring-connector`, `deltaring-connectors`, `deltaring-gateway`, and `bins/*`. Controlled `unsafe` is permitted only inside the two isolated `<= 150`-line modules (`crates/deltaring-state/src/prefetch.rs` and `crates/deltaring-wasm/src/ffi_guard.rs`), each with `// SAFETY:` proofs and unit tests.
+   - **`unsafe` Policy**: `#![forbid(unsafe_code)]` is mandatory across `deltaring-core`, `deltaring-ring`, `deltaring-plan`, `deltaring-wasm`, `deltaring-connector`, `deltaring-connectors`, `deltaring-gateway`, and `bins/*`. Controlled `unsafe` is permitted only inside the single isolated `<= 150`-line module (`crates/deltaring-state/src/prefetch.rs`), with `// SAFETY:` proofs and unit tests.
 
 5. **Causal Truncation & Bounded External Callouts**:
    - Vectorized `AS OF JOIN`, event-time windows, and factor backfills must strictly enforce `t_right <= t_left` with zero lookahead leakage.

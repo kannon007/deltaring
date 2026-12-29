@@ -251,28 +251,33 @@ impl VNodeState {
         }
     }
 
+    #[inline]
+    fn ensure_col_for_hwm<'a, V: Default>(cols: &'a mut Vec<(String, V)>, name: &str, hwm: u32, grow: impl FnOnce(&mut V, u32)) -> &'a mut V {
+        let col = Self::ensure_col(cols, name);
+        if hwm > 0 { grow(col, hwm - 1); }
+        col
+    }
+
+    #[inline]
+    fn take_col_for_hwm<V: Default>(cols: &mut [(String, V)], name: &str, hwm: u32, grow: impl FnOnce(&mut V, u32)) -> V {
+        let mut col = Self::take_col(cols, name);
+        if hwm > 0 { grow(&mut col, hwm - 1); }
+        col
+    }
+
     pub fn ensure_f64_col(&mut self, name: &str) -> &mut VNodePagedColumn<f64> {
         self.bump_mutation_gen();
-        let hwm = self.index.high_water_mark();
-        let col = Self::ensure_col(&mut self.f64_cols, name);
-        if hwm > 0 { col.ensure_capacity(hwm - 1); }
-        col
+        Self::ensure_col_for_hwm(&mut self.f64_cols, name, self.index.high_water_mark(), VNodePagedColumn::ensure_capacity)
     }
 
     pub fn ensure_i64_col(&mut self, name: &str) -> &mut VNodePagedColumn<i64> {
         self.bump_mutation_gen();
-        let hwm = self.index.high_water_mark();
-        let col = Self::ensure_col(&mut self.i64_cols, name);
-        if hwm > 0 { col.ensure_capacity(hwm - 1); }
-        col
+        Self::ensure_col_for_hwm(&mut self.i64_cols, name, self.index.high_water_mark(), VNodePagedColumn::ensure_capacity)
     }
 
     pub fn ensure_blob_col(&mut self, name: &str) -> &mut VNodeBlobColumn {
         self.bump_mutation_gen();
-        let hwm = self.index.high_water_mark();
-        let col = Self::ensure_col(&mut self.blob_cols, name);
-        if hwm > 0 { col.ensure_capacity(hwm - 1); }
-        col
+        Self::ensure_col_for_hwm(&mut self.blob_cols, name, self.index.high_water_mark(), VNodeBlobColumn::ensure_capacity)
     }
 
     pub fn get_f64_col(&self, name: &str) -> Option<&VNodePagedColumn<f64>> { Self::get_col(&self.f64_cols, name) }
@@ -328,9 +333,7 @@ impl VNodeState {
     #[inline]
     pub fn take_f64_col(&mut self, name: &str) -> VNodePagedColumn<f64> {
         self.bump_mutation_gen();
-        let mut col = Self::take_col(&mut self.f64_cols, name);
-        if self.index.high_water_mark() > 0 { col.ensure_capacity(self.index.high_water_mark() - 1); }
-        col
+        Self::take_col_for_hwm(&mut self.f64_cols, name, self.index.high_water_mark(), VNodePagedColumn::ensure_capacity)
     }
     #[inline]
     pub fn put_f64_col(&mut self, name: &str, col: VNodePagedColumn<f64>) {
@@ -340,9 +343,7 @@ impl VNodeState {
     #[inline]
     pub fn take_i64_col(&mut self, name: &str) -> VNodePagedColumn<i64> {
         self.bump_mutation_gen();
-        let mut col = Self::take_col(&mut self.i64_cols, name);
-        if self.index.high_water_mark() > 0 { col.ensure_capacity(self.index.high_water_mark() - 1); }
-        col
+        Self::take_col_for_hwm(&mut self.i64_cols, name, self.index.high_water_mark(), VNodePagedColumn::ensure_capacity)
     }
     #[inline]
     pub fn put_i64_col(&mut self, name: &str, col: VNodePagedColumn<i64>) {
@@ -352,9 +353,7 @@ impl VNodeState {
     #[inline]
     pub fn take_blob_col(&mut self, name: &str) -> VNodeBlobColumn {
         self.bump_mutation_gen();
-        let mut col = Self::take_col(&mut self.blob_cols, name);
-        if self.index.high_water_mark() > 0 { col.ensure_capacity(self.index.high_water_mark() - 1); }
-        col
+        Self::take_col_for_hwm(&mut self.blob_cols, name, self.index.high_water_mark(), VNodeBlobColumn::ensure_capacity)
     }
     #[inline]
     pub fn put_blob_col(&mut self, name: &str, col: VNodeBlobColumn) {

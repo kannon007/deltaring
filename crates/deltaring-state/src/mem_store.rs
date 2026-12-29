@@ -3,17 +3,15 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use deltaring_core::CoreError;
 
 use crate::mode_b::{
-    next_prefix_bound, KeyPage, KvBackend, KvPairs, ScanPage, StateStore, DEFAULT_MAX_UNDO_EPOCHS,
+    delegate_state_store, should_stop_page, KvBackend, KvPairs, DEFAULT_MAX_UNDO_EPOCHS,
 };
 use crate::overlay_state::prefix_page_bounds;
 use crate::overlay_store::EpochOverlayStore;
-use crate::snapshot::SNAPSHOT_GROUPS;
 
 #[derive(Default)]
 struct MemData {
@@ -41,12 +39,15 @@ impl MemBackend {
     }
 }
 
-fn scan_btree_prefix(map: &BTreeMap<Vec<u8>, Vec<u8>>, prefix: &[u8]) -> KvPairs {
-    let bounds = (
-        Bound::Included(prefix.to_vec()),
-        next_prefix_bound(prefix).map_or(Bound::Unbounded, Bound::Excluded),
-    );
-    map.range(bounds).map(|(k, v)| (k.clone(), v.clone())).collect()
+fn collect_btree_prefix<T>(
+    map: &BTreeMap<Vec<u8>, Vec<u8>>,
+    prefix: &[u8],
+    f: impl Fn(&Vec<u8>, &Vec<u8>) -> T,
+) -> Vec<T> {
+    let Some(bounds) = prefix_page_bounds(prefix, None) else {
+        return Vec::new();
+    };
+    map.range(bounds).map(|(k, v)| f(k, v)).collect()
 }
 
 impl KvBackend for MemBackend {
@@ -55,7 +56,7 @@ impl KvBackend for MemBackend {
     }
 
     fn backend_scan_prefix(&self, phys_prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        Ok(scan_btree_prefix(&self.read_lock()?.data, phys_prefix))
+        Ok(collect_btree_prefix(&self.read_lock()?.data, phys_prefix, |k, v| (k.clone(), v.clone())))
     }
 
     fn backend_scan_prefix_page(
@@ -73,9 +74,7 @@ impl KvBackend for MemBackend {
         let (mut out, mut bytes, mut has_more) = (Vec::new(), 0usize, false);
         for (k, v) in guard.data.range(bounds) {
             let entry_bytes = k.len().saturating_add(v.len());
-            if out.len() >= cap_items
-                || (!out.is_empty() && bytes.saturating_add(entry_bytes) > cap_bytes)
-            {
+            if should_stop_page(out.len(), bytes, entry_bytes, cap_items, cap_bytes) {
                 has_more = true;
                 break;
             }
@@ -119,14 +118,11 @@ impl KvBackend for MemBackend {
     }
 
     fn backend_scan_meta_prefix(&self, meta_prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        Ok(scan_btree_prefix(&self.read_lock()?.meta, meta_prefix))
+        Ok(collect_btree_prefix(&self.read_lock()?.meta, meta_prefix, |k, v| (k.clone(), v.clone())))
     }
 
     fn backend_scan_meta_keys(&self, meta_prefix: &[u8]) -> Result<Vec<Vec<u8>>, CoreError> {
-        let Some(bounds) = prefix_page_bounds(meta_prefix, None) else {
-            return Ok(Vec::new());
-        };
-        Ok(self.read_lock()?.meta.range(bounds).map(|(k, _)| k.clone()).collect())
+        Ok(collect_btree_prefix(&self.read_lock()?.meta, meta_prefix, |k, _| k.clone()))
     }
 
     fn backend_scratch_put(&self, phys_key: &[u8], val: &[u8]) -> Result<(), CoreError> {
@@ -192,79 +188,4 @@ impl MemStateStore {
     }
 }
 
-impl StateStore for MemStateStore {
-    fn get(&self, vnode: u16, slot: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.0.get(vnode, slot, key)
-    }
-    fn multi_get(&self, vnode: u16, slot: u16, keys: &[&[u8]], out: &mut Vec<Option<Vec<u8>>>) -> Result<(), CoreError> {
-        self.0.multi_get(vnode, slot, keys, out)
-    }
-    fn prefix_scan(&self, vnode: u16, slot: u16, prefix: &[u8]) -> Result<KvPairs, CoreError> {
-        self.0.prefix_scan(vnode, slot, prefix)
-    }
-    fn scan_prefix_page(
-        &self,
-        vnode: u16,
-        slot: u16,
-        prefix: &[u8],
-        start_after: Option<&[u8]>,
-        max_items: usize,
-        max_bytes: usize,
-    ) -> Result<ScanPage, CoreError> {
-        self.0.scan_prefix_page(vnode, slot, prefix, start_after, max_items, max_bytes)
-    }
-    fn scratch_put(&self, ns: u16, key: &[u8], val: &[u8]) -> Result<(), CoreError> {
-        self.0.scratch_put(ns, key, val)
-    }
-    fn scratch_get(&self, ns: u16, key: &[u8]) -> Result<Option<Vec<u8>>, CoreError> {
-        self.0.scratch_get(ns, key)
-    }
-    fn scratch_delete_batch(&self, ns: u16, keys: &[&[u8]]) -> Result<(), CoreError> {
-        self.0.scratch_delete_batch(ns, keys)
-    }
-    fn scratch_scan_keys_page(
-        &self,
-        ns: u16,
-        prefix: &[u8],
-        start_after: Option<&[u8]>,
-        max_items: usize,
-    ) -> Result<KeyPage, CoreError> {
-        self.0.scratch_scan_keys_page(ns, prefix, start_after, max_items)
-    }
-    fn write_batch(&self, vnode: u16, slot: u16, mutations: &[(&[u8], Option<&[u8]>)]) -> Result<(), CoreError> {
-        self.0.write_batch(vnode, slot, mutations)
-    }
-    fn commit_epoch(&self, epoch_id: u64) -> Result<(), CoreError> {
-        self.0.commit_epoch(epoch_id)
-    }
-    fn rollback_uncommitted(&self) -> Result<(), CoreError> {
-        self.0.rollback_uncommitted()
-    }
-    fn recover_to_epoch(&self, target_epoch: u64) -> Result<(), CoreError> {
-        self.0.recover_to_epoch(target_epoch)
-    }
-    fn committed_epoch(&self) -> Result<u64, CoreError> {
-        self.0.committed_epoch()
-    }
-    fn evict_cold_cache(&self) -> Result<u64, CoreError> {
-        self.0.evict_cold_cache()
-    }
-    fn prepare_staggered_catchup(&self, target_epoch: u64, group_epochs: &[Option<u64>; SNAPSHOT_GROUPS]) -> Result<(), CoreError> {
-        self.0.prepare_staggered_catchup(target_epoch, group_epochs)
-    }
-    fn finish_staggered_catchup(&self) -> Result<(), CoreError> {
-        self.0.finish_staggered_catchup()
-    }
-    fn begin_savepoint(&self) -> Result<(), CoreError> {
-        self.0.begin_savepoint()
-    }
-    fn commit_savepoint(&self) -> Result<(), CoreError> {
-        self.0.commit_savepoint()
-    }
-    fn rollback_savepoint(&self) -> Result<(), CoreError> {
-        self.0.rollback_savepoint()
-    }
-    fn flush_durable(&self) -> Result<(), CoreError> {
-        self.0.flush_durable()
-    }
-}
+delegate_state_store!(MemStateStore, 0);

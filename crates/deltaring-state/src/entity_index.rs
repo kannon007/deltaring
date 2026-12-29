@@ -3,12 +3,11 @@ use std::sync::Arc;
 use arrow_array::{Array, BooleanArray, StringViewArray};
 use deltaring_core::{fast_hash64, fast_hash_u128, CoreError};
 
-use crate::blob_column::{ArenaSnapshotHandles, ByteArena};
+use crate::blob_column::{compact_key_arena, ArenaSnapshotHandles, ByteArena};
 use crate::entity_table::{FlatKeyTable, MIN_TABLE_CAP};
 use crate::free_list::{FreeListBitmap, OCCUPIED_WORDS_PER_PAGE};
 use crate::key_entry::{
-    decode_key_entry, inline_arrow_view_to_key_u128, EntityKeyRef, KeyEntry, MAX_INLINE_KEY_LEN,
-    TAG_INLINE_BASE,
+    inline_arrow_view_to_key_u128, EntityKeyRef, KeyEntry, MAX_INLINE_KEY_LEN, TAG_INLINE_BASE,
 };
 use crate::paged_column::{VNodePagedColumn, VNODE_PAGE_LEN};
 
@@ -137,27 +136,17 @@ impl VNodeEntityIndex {
 
     #[cold]
     fn compact_arena(&mut self) {
-        let (old_pages, old_blobs) = self.arena.take_for_compaction();
         let hwm = self.free_list.high_water_mark();
-        for eid in 0..hwm {
-            if !self.free_list.is_occupied(eid) {
-                continue;
-            }
-            let Some(&entry) = self.key_col.get_ref(eid) else {
-                continue;
-            };
-            if !entry.is_arena() {
-                continue;
-            }
-            if let Some(EntityKeyRef::Bytes(old_bytes)) =
-                decode_key_entry(&entry, &old_pages, &old_blobs)
-            {
-                let h = hash_arena_key(old_bytes);
-                let new_entry = self.arena.alloc_arena_entry(old_bytes);
-                self.key_col.write(eid, new_entry);
-                self.table.update_key_for_eid(h, eid, new_entry.to_u128());
-            }
-        }
+        let (free_list, table) = (&self.free_list, &mut self.table);
+        compact_key_arena(
+            &mut self.arena,
+            &mut self.key_col,
+            hwm,
+            |eid| free_list.is_occupied(eid),
+            |old_bytes, eid, new_entry| {
+                table.update_key_for_eid(hash_arena_key(old_bytes), eid, new_entry.to_u128());
+            },
+        );
     }
 
     /// Retires an expired `EntityId`, freeing both its hash slot and `KeyEntry` in-place.

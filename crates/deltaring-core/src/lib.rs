@@ -22,7 +22,7 @@ mod zset_col;
 
 pub use batch::DeltaBatch;
 pub use dlq::{
-    split_valid_and_dlq, split_valid_and_dlq_with_weights, DlqEntry, DlqErrorCode,
+    remap_dlq_entries, split_valid_and_dlq_with_weights, DlqEntry, DlqErrorCode,
     EgressSplitWithWeights, LazyDlqBuilder,
 };
 pub use envelope::{frame_flags, FrameEnvelope, FrameKind};
@@ -32,7 +32,7 @@ pub use fmt_util::{civil_from_days, days_from_civil, format_decimal128, is_leap_
 pub use ledger::EpochIronLedger;
 pub use null_mask::LogicalNullMask;
 pub use view_norm::{assert_view_invariant, normalize_schema_to_views, normalize_to_views};
-pub use zset::{consolidate_z_batch, deterministic_hash64, DeterministicHasher64};
+pub use zset::{consolidate_z_batch, deterministic_hash64, splitmix64, DeterministicHasher64};
 
 /// Grey-box static operator contract exposed to the optimizer and skew combiner.
 #[derive(Clone, Debug, PartialEq, Eq)]

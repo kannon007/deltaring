@@ -70,19 +70,9 @@ impl AtomicQuotaTracker {
 
     #[inline]
     pub fn record_dealloc(&self, delta: u64) {
-        let mut cur = self.used.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(delta);
-            match self.used.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur = actual,
-            }
-        }
+        let _ = self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            Some(cur.saturating_sub(delta))
+        });
     }
 }
 

@@ -13,19 +13,13 @@ use crate::config::SidecarMongoConfig;
 use crate::driver_backend::OfficialMongoBackend;
 
 /// JSON contract consumed by `deltaring-connectors::doctor_m3`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MongoDoctorReport {
     pub ok: bool,
     pub replica_set: Option<String>,
     pub writable_primary: bool,
     pub error: Option<String>,
-}
-
-impl Default for MongoDoctorReport {
-    fn default() -> Self {
-        Self { ok: false, replica_set: None, writable_primary: false, error: None }
-    }
 }
 
 impl MongoDoctorReport {

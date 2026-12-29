@@ -70,7 +70,7 @@ impl AtomicQuotaTracker {
 
     #[inline]
     pub fn record_dealloc(&self, delta: u64) {
-        let _ = self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        let _ = self.used.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
             Some(cur.saturating_sub(delta))
         });
     }

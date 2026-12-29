@@ -11,21 +11,27 @@ use crate::job::kafka_spec::StreamFormatConfig;
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId};
 use crate::schema_planner::DropColumnPolicy;
 
+fn validate_kafka_sr(
+    ctx: &str,
+    format: &StreamFormatConfig,
+    sr: Option<&crate::job::endpoints_m4_sr::SchemaRegistryConfig>,
+) -> Result<(), ConnectorError> {
+    if matches!(format, StreamFormatConfig::SchemaRegistry { .. }) && sr.is_none() {
+        return Err(ConnectorError::InvalidInput(format!(
+            "{ctx}.kafka with format.type=schema_registry requires 'schema_registry' config"
+        )));
+    }
+    if let Some(cfg) = sr { cfg.validate(&format!("{ctx}.kafka"))?; }
+    Ok(())
+}
+
 pub(crate) fn validate_m4_source(src: &SourceConfig, is_streaming: bool) -> Result<(), ConnectorError> {
     match src {
         SourceConfig::Elasticsearch(c) => c.validate(is_streaming),
         SourceConfig::Redis(c) => c.validate(is_streaming),
         SourceConfig::Nats(c) => c.validate(),
         SourceConfig::Kafka { format, schema_registry, .. } => {
-            if matches!(format, StreamFormatConfig::SchemaRegistry { .. }) && schema_registry.is_none() {
-                return Err(ConnectorError::InvalidInput(
-                    "source.kafka with format.type=schema_registry requires 'schema_registry' config".into(),
-                ));
-            }
-            if let Some(ref sr) = schema_registry {
-                sr.validate("source.kafka")?;
-            }
-            Ok(())
+            validate_kafka_sr("source", format, schema_registry.as_ref())
         }
         _ => Ok(()),
     }
@@ -37,15 +43,7 @@ pub(crate) fn validate_m4_sink(sink: &SinkConfig) -> Result<(), ConnectorError> 
         SinkConfig::Redis(c) => c.validate(),
         SinkConfig::Nats(c) => c.validate(),
         SinkConfig::Kafka { format, schema_registry, .. } => {
-            if matches!(format, StreamFormatConfig::SchemaRegistry { .. }) && schema_registry.is_none() {
-                return Err(ConnectorError::InvalidInput(
-                    "sink.kafka with format.type=schema_registry requires 'schema_registry' config".into(),
-                ));
-            }
-            if let Some(ref sr) = schema_registry {
-                sr.validate("sink.kafka")?;
-            }
-            Ok(())
+            validate_kafka_sr("sink", format, schema_registry.as_ref())
         }
         _ => Ok(()),
     }
@@ -125,29 +123,11 @@ pub(crate) fn target_table_m4(cfg: &SinkConfig, src: &TableId) -> Option<TableId
     }
 }
 
-pub(crate) fn drop_policy_m4(cfg: &SinkConfig) -> Option<DropColumnPolicy> {
+pub(crate) fn sink_common_m4(cfg: &SinkConfig) -> Option<(DropColumnPolicy, bool, Option<&str>)> {
     match cfg {
-        SinkConfig::Elasticsearch(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Redis(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Nats(c) => Some(c.drop_column_policy.into_policy()),
-        _ => None,
-    }
-}
-
-pub(crate) fn require_exact_once_m4(cfg: &SinkConfig) -> Option<bool> {
-    match cfg {
-        SinkConfig::Elasticsearch(c) => Some(c.require_exact_once),
-        SinkConfig::Redis(c) => Some(c.require_exact_once),
-        SinkConfig::Nats(c) => Some(c.require_exact_once),
-        _ => None,
-    }
-}
-
-pub(crate) fn table_name_override_m4(cfg: &SinkConfig) -> Option<Option<&str>> {
-    match cfg {
-        SinkConfig::Elasticsearch(c) => Some(c.index.as_deref()),
-        SinkConfig::Redis(c) => Some(c.stream_key.as_deref()),
-        SinkConfig::Nats(c) => Some(Some(c.subject.as_str())),
+        SinkConfig::Elasticsearch(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.index.as_deref())),
+        SinkConfig::Redis(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.stream_key.as_deref())),
+        SinkConfig::Nats(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, Some(c.subject.as_str()))),
         _ => None,
     }
 }

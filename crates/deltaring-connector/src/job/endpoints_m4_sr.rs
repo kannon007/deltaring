@@ -4,12 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::RedactedString;
+use crate::job::endpoints_common::{d_conn_ms, d_io_ms_10s as d_io_ms, RedactedString};
 use crate::job::tls_config::{validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
-
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 10_000 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

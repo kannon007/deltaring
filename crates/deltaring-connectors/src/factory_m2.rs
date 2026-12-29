@@ -19,6 +19,42 @@ use deltaring_connector::{
 };
 
 #[cfg(feature = "lakehouse")]
+pub(crate) fn scope_iceberg_s3_prefix(s: &S3EndpointSpec, target: &TableId, has_table_name: bool) -> S3EndpointSpec {
+    let mut scoped = s.clone();
+    if !has_table_name {
+        scoped.prefix = if scoped.prefix.is_empty() {
+            format!("{}/{}", target.namespace, target.name)
+        } else {
+            format!("{}/{}/{}", scoped.prefix.trim_end_matches('/'), target.namespace, target.name)
+        };
+    }
+    scoped
+}
+
+#[cfg(all(feature = "olap", feature = "mysql"))]
+pub(crate) fn derive_olap_failover_mysql(
+    fe_http: &str,
+    fe_mysql_port: u16,
+    fail_http: &[String],
+    fail_mysql: &[String],
+) -> Result<(String, Vec<String>), ConnectorError> {
+    let host = crate::http_sync::parse_http_url(fe_http)
+        .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP fe_http_addr: {e}")))?
+        .host;
+    let primary_mysql = format!("{host}:{fe_mysql_port}");
+    let mut failover_mysql = fail_mysql.to_vec();
+    for extra_http in fail_http {
+        let parsed_extra = crate::http_sync::parse_http_url(extra_http)
+            .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP failover_fe_http_addrs entry: {e}")))?;
+        let derived = format!("{}:{fe_mysql_port}", parsed_extra.host);
+        if derived != primary_mysql && !failover_mysql.contains(&derived) {
+            failover_mysql.push(derived);
+        }
+    }
+    Ok((primary_mysql, failover_mysql))
+}
+
+#[cfg(feature = "lakehouse")]
 pub fn build_s3_backend(spec: &S3EndpointSpec) -> Result<Arc<dyn crate::lakehouse::SyncObjectBackend>, ConnectorError> {
     Ok(Arc::new(crate::lakehouse::S3SyncBackend::from_endpoint_spec(spec)?))
 }
@@ -195,15 +231,7 @@ pub(crate) fn open_m2_table_sink(
         #[cfg(feature = "lakehouse")]
         SinkConfig::Iceberg { path, s3, partition_by, table_name, .. } => {
             let backend: Arc<dyn crate::lakehouse::SyncObjectBackend> = if let Some(ref s) = s3 {
-                let mut scoped = s.clone();
-                if table_name.is_none() {
-                    scoped.prefix = if scoped.prefix.is_empty() {
-                        format!("{}/{}", target_table.namespace, target_table.name)
-                    } else {
-                        format!("{}/{}/{}", scoped.prefix.trim_end_matches('/'), target_table.namespace, target_table.name)
-                    };
-                }
-                build_s3_backend(&scoped)?
+                build_s3_backend(&scope_iceberg_s3_prefix(s, target_table, table_name.is_some()))?
             } else {
                 let root = if table_name.is_some() { path.clone() } else { path.join(&target_table.namespace).join(&target_table.name) };
                 Arc::new(crate::lakehouse::LocalFsBackend::open_or_create(root)?)
@@ -288,8 +316,6 @@ pub(crate) fn open_olap_table_sink(
         ),
         _ => unreachable!(),
     };
-    let parsed_fe_http = crate::http_sync::parse_http_url(fe_http)
-        .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP fe_http_addr: {e}")))?;
     let mut hcfg = crate::olap::HttpStarRocksConfig::new(
         fe_http, &target_table.namespace, &target_table.name, user, pass.map_or("", |p| p.as_str()),
     )
@@ -302,16 +328,8 @@ pub(crate) fn open_olap_table_sink(
     let committer = crate::olap::StarRocks2PcCommitter::new(pipeline_id, transport);
     #[cfg(feature = "mysql")]
     if let Some(mysql_port) = fe_my_port {
-        let primary_mysql = format!("{}:{mysql_port}", parsed_fe_http.host);
-        let mut failover_mysql = fail_my.clone();
-        for extra_http in fail_http {
-            let parsed_extra = crate::http_sync::parse_http_url(extra_http)
-                .map_err(|e| ConnectorError::InvalidInput(format!("invalid OLAP failover_fe_http_addrs entry: {e}")))?;
-            let derived = format!("{}:{mysql_port}", parsed_extra.host);
-            if derived != primary_mysql && !failover_mysql.contains(&derived) {
-                failover_mysql.push(derived);
-            }
-        }
+        let (primary_mysql, failover_mysql) =
+            derive_olap_failover_mysql(fe_http, mysql_port, fail_http, fail_my)?;
         let client = crate::olap::connect_fe_mysql_with_failover_tls(
             &primary_mysql, &failover_mysql, user, pass.map(|p| p.as_str()),
             Some(&target_table.namespace),
@@ -327,7 +345,7 @@ pub(crate) fn open_olap_table_sink(
         ));
     }
     #[cfg(not(feature = "mysql"))]
-    let _ = (&parsed_fe_http, fe_my_port, fail_my);
+    let _ = (fe_my_port, fail_my);
     Ok(Box::new(
         crate::olap::OlapTableSink::new(
             dialect, &target_table.namespace, &target_table.name, committer, crate::olap::NoopOlapDdlExecutor,

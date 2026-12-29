@@ -8,8 +8,8 @@
 
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -22,6 +22,7 @@ use rsa::{RsaPrivateKey, RsaPublicKey};
 use sha2::Sha256;
 
 use crate::auth_crypto::{base64_encode, sha256_digest};
+use crate::common_util::SingleFlightCache;
 use crate::http_sync::{uri_encode_component, HttpAuth, HttpMethod, SyncHttpClient};
 
 /// Default pre-expiry refresh skew for [`CachedBearerToken`] (`60s`).
@@ -134,44 +135,17 @@ pub fn rsa_public_key_sha256_fp(pem: &str) -> Result<String, ConnectorError> {
     Ok(rsa_signing_key_and_sha256_fp(pem)?.1)
 }
 
-#[derive(Clone)]
-struct CachedTokenEntry {
-    token: String,
-    expires_at: Instant,
-    generation: u64,
-}
-
-impl fmt::Debug for CachedTokenEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CachedTokenEntry")
-            .field("token", &"***REDACTED***")
-            .field("expires_at", &self.expires_at)
-            .field("generation", &self.generation)
-            .finish()
-    }
-}
-
-struct TokenCacheState {
-    entry: Option<CachedTokenEntry>,
-    generation: u64,
-}
-
 /// Thread-safe cloneable OAuth2 / JWT bearer token cache with refresh-coalescing lock,
 /// generation counter, pre-fetch expiry tracking, and `invalidate_if_matches` for race-free `401` retry.
 #[derive(Clone)]
 pub struct CachedBearerToken {
-    state: Arc<Mutex<TokenCacheState>>,
-    refresh_lock: Arc<Mutex<()>>,
+    inner: SingleFlightCache<String>,
     skew: Duration,
 }
 
 impl fmt::Debug for CachedBearerToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (has_token, generation) = self
-            .state
-            .lock()
-            .map(|g| (g.entry.is_some(), g.generation))
-            .unwrap_or((false, 0));
+        let (has_token, generation) = self.inner.has_value_and_generation();
         f.debug_struct("CachedBearerToken")
             .field("has_token", &has_token)
             .field("generation", &generation)
@@ -192,11 +166,7 @@ impl CachedBearerToken {
     }
 
     pub fn with_skew(skew: Duration) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(TokenCacheState { entry: None, generation: 0 })),
-            refresh_lock: Arc::new(Mutex::new(())),
-            skew,
-        }
+        Self { inner: SingleFlightCache::with_max_ttl(skew, MAX_TOKEN_TTL), skew }
     }
 
     /// Returns a valid cached token if remaining lifetime exceeds `skew`, otherwise coalesces
@@ -205,59 +175,24 @@ impl CachedBearerToken {
     where
         F: FnOnce() -> Result<(String, Duration), ConnectorError>,
     {
-        let now = Instant::now();
-        {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref entry) = guard.entry {
-                if now.checked_add(self.skew).is_some_and(|t| t < entry.expires_at) {
-                    return Ok(entry.token.clone());
-                }
+        self.inner.get_or_refresh(|| {
+            let (token, ttl) = fetch()?;
+            if token.trim().is_empty() {
+                return Err(ConnectorError::Transport("OAuth2 token endpoint returned empty access_token".into()));
             }
-        }
-        let _refresh_guard = self.refresh_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let pre_gen = {
-            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let now2 = Instant::now();
-            if let Some(ref entry) = guard.entry {
-                if now2.checked_add(self.skew).is_some_and(|t| t < entry.expires_at) {
-                    return Ok(entry.token.clone());
-                }
-            }
-            guard.generation
-        };
-        let fetched_at = Instant::now();
-        let (token, ttl) = fetch()?;
-        if token.trim().is_empty() {
-            return Err(ConnectorError::Transport("OAuth2 token endpoint returned empty access_token".into()));
-        }
-        let capped_ttl = ttl.min(MAX_TOKEN_TTL);
-        let expires_at = fetched_at.checked_add(capped_ttl).unwrap_or(fetched_at);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.generation == pre_gen {
-            guard.generation = guard.generation.wrapping_add(1);
-            let generation = guard.generation;
-            guard.entry = Some(CachedTokenEntry { token: token.clone(), expires_at, generation });
-        }
-        Ok(token)
+            Ok((token, ttl))
+        })
     }
 
     /// Unconditionally clears any cached token and advances the cache generation.
     pub fn invalidate(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.entry = None;
+        self.inner.invalidate();
     }
 
     /// Clears the cached token only if it still equals `bad_token` (prevents stale `401` races
     /// from evicting a newer token refreshed concurrently by another thread).
     pub fn invalidate_if_matches(&self, bad_token: &str) -> bool {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.entry.as_ref().is_some_and(|e| e.token == bad_token) {
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.entry = None;
-            return true;
-        }
-        false
+        self.inner.invalidate_if_matches(&bad_token.to_string())
     }
 }
 

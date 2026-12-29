@@ -609,7 +609,9 @@ limits:
             eng_clone.validate_plugin(&compiled, 64 * 1024 * 1024, DEFAULT_BASE_FUEL)
                 .map_err(|e| deltaring_connector::ConnectorError::InvalidInput(e.to_string()))?;
             let swap_t0 = Instant::now();
-            let gen = handle_clone.hot_swap(compiled);
+            let gen = handle_clone
+                .try_hot_swap(compiled)
+                .map_err(|e| deltaring_connector::ConnectorError::InvalidInput(e.to_string()))?;
             assert!(swap_t0.elapsed() < Duration::from_millis(5), "atomic hot_swap must be < 5ms");
             Ok(gen)
         }),

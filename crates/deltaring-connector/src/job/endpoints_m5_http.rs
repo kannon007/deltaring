@@ -6,7 +6,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::{DropPolicySpec, RedactedString};
+use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_30s as d_io_ms, push_opt_secret as push_opt, DropPolicySpec, RedactedString,
+};
 use crate::job::tls_config::{validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
 
@@ -18,8 +20,6 @@ fn d_max_batch_bytes() -> usize { 2 * 1024 * 1024 }
 fn d_workers() -> usize { 4 }
 fn d_retry_statuses() -> Vec<u16> { vec![429, 500, 502, 503, 504] }
 fn d_max_retries() -> u32 { 5 }
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 30_000 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,14 +101,6 @@ pub struct HttpSinkConfig {
     pub tls: Option<TlsConfigSpec>,
 }
 
-fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
-    if let Some(ref s) = opt {
-        if !s.as_str().is_empty() {
-            out.push(s.as_str());
-        }
-    }
-}
-
 const MAX_HTTP_PARALLEL_WORKERS: usize = 64;
 const MAX_HTTP_RETRIES: u32 = 64;
 
@@ -117,19 +109,13 @@ fn validate_http_url_syntax(ctx: &str, raw: &str) -> Result<(), ConnectorError> 
     if t.is_empty() || t.contains('\r') || t.contains('\n') || t.contains('\0') {
         return Err(ConnectorError::InvalidInput(format!("{ctx} URL is empty or contains forbidden CR/LF/NUL")));
     }
-    let lower = t.to_ascii_lowercase();
-    let rest = if let Some(r) = lower.strip_prefix("https://") {
-        r
-    } else if let Some(r) = lower.strip_prefix("http://") {
-        r
-    } else if lower.contains("://") {
+    let candidate = if t.contains("://") { t.to_string() } else { format!("http://{t}") };
+    let parsed = url::Url::parse(&candidate)
+        .map_err(|_| ConnectorError::InvalidInput(format!("{ctx} URL has missing or invalid host")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err(ConnectorError::InvalidInput(format!("{ctx} URL must use http:// or https:// scheme")));
-    } else {
-        lower.as_str()
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    if host_port.is_empty() || host_port.chars().any(char::is_whitespace) {
+    }
+    if parsed.host_str().is_none_or(str::is_empty) {
         return Err(ConnectorError::InvalidInput(format!("{ctx} URL has missing or invalid host")));
     }
     Ok(())

@@ -18,6 +18,7 @@ use crate::bridges::sidecar_transport::{
 };
 use crate::bridges::DEFAULT_MAX_SIDECAR_FRAME_BYTES;
 use crate::job::endpoints::{de_u16_or_str, DropPolicySpec, RedactedString, SinkConfig, SourceConfig};
+use crate::job::endpoints_common::{d_conn_ms, d_io_ms_10s as d_io_ms, push_opt_secret as push_opt};
 use crate::job::env_expand::extract_uri_password;
 use crate::job::tls_config::{validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::{CommitGuarantee, ConnectorError, SinkCapabilities, TableId, WriteMode};
@@ -36,8 +37,6 @@ fn d_true() -> bool { true }
 fn d_mongo_port() -> u16 { 27017 }
 fn d_mongo_auth_src() -> String { "admin".into() }
 fn d_mongo_max_cols() -> usize { 128 }
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 10_000 }
 fn d_cs_await_ms() -> u32 { 500 }
 
 /// Declarative OS-level isolation & resource bounds enforced on [`crate::IpcSidecarBridge`].
@@ -298,10 +297,6 @@ pub(crate) fn validate_m3_sink(sink: &SinkConfig) -> Result<(), ConnectorError> 
     }
 }
 
-fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
-    if let Some(ref s) = opt { if !s.as_str().is_empty() { out.push(s.as_str()); } }
-}
-
 fn push_uri_pw<'a>(uri: &'a str, out: &mut Vec<&'a str>) {
     if let Some(pw) = extract_uri_password(uri) { out.push(pw); }
 }
@@ -355,32 +350,12 @@ pub(crate) fn target_table_m3(cfg: &SinkConfig, src: &TableId) -> Option<TableId
     }
 }
 
-pub(crate) fn drop_policy_m3(cfg: &SinkConfig) -> Option<DropColumnPolicy> {
+pub(crate) fn sink_common_m3(cfg: &SinkConfig) -> Option<(DropColumnPolicy, bool, Option<&str>)> {
     match cfg {
-        SinkConfig::Oracle(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Mssql(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Mongodb(c) => Some(c.drop_column_policy.into_policy()),
-        SinkConfig::Sidecar(c) => Some(c.drop_column_policy.into_policy()),
-        _ => None,
-    }
-}
-
-pub(crate) fn require_exact_once_m3(cfg: &SinkConfig) -> Option<bool> {
-    match cfg {
-        SinkConfig::Oracle(c) => Some(c.require_exact_once),
-        SinkConfig::Mssql(c) => Some(c.require_exact_once),
-        SinkConfig::Mongodb(c) => Some(c.require_exact_once),
-        SinkConfig::Sidecar(c) => Some(c.require_exact_once),
-        _ => None,
-    }
-}
-
-pub(crate) fn table_name_override_m3(cfg: &SinkConfig) -> Option<Option<&str>> {
-    match cfg {
-        SinkConfig::Oracle(c) => Some(c.table_name.as_deref()),
-        SinkConfig::Mssql(c) => Some(c.table_name.as_deref()),
-        SinkConfig::Mongodb(c) => Some(c.collection_name.as_deref()),
-        SinkConfig::Sidecar(c) => Some(c.table_name.as_deref()),
+        SinkConfig::Oracle(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.table_name.as_deref())),
+        SinkConfig::Mssql(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.table_name.as_deref())),
+        SinkConfig::Mongodb(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.collection_name.as_deref())),
+        SinkConfig::Sidecar(c) => Some((c.drop_column_policy.into_policy(), c.require_exact_once, c.table_name.as_deref())),
         _ => None,
     }
 }

@@ -4,14 +4,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::{de_u16_or_str, DropPolicySpec, RedactedString};
+use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_10s as d_io_ms, de_u16_or_str, DropPolicySpec, RedactedString,
+};
 use crate::job::kafka_spec::{columns_to_arrow_schema, ColumnSpec};
 use crate::job::tls_config::{validate_opt_tls_tcp, TlsConfigSpec};
 use crate::model::ConnectorError;
 
 fn d_redis_port() -> u16 { 6379 }
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 10_000 }
 fn d_key_pattern() -> String { "*".into() }
 fn d_op_field() -> String { "_op".into() }
 fn d_scan_count() -> usize { 1_000 }

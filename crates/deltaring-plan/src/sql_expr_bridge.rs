@@ -2,35 +2,12 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]`, compile-time only (zero DataFusion `ExecutionPlan` runtime).
 
-use std::sync::Arc;
-
-use arrow_cast::CastOptions;
-use arrow_schema::{DataType, Schema};
 use datafusion_common::{Column, ScalarValue};
 use datafusion_expr::{Expr as DfExpr, Operator as DfOperator};
-use datafusion_physical_expr::{expressions as df_phys, PhysicalExpr};
 
 use crate::error::PlanError;
 use crate::expr::{BinaryOp, CastTargetType, DlqSafeExpr, LiteralValue};
 use crate::expr_funcs::ScalarFunc;
-
-pub(crate) fn to_df_op(op: BinaryOp) -> DfOperator {
-    match op {
-        BinaryOp::Add => DfOperator::Plus,
-        BinaryOp::Sub => DfOperator::Minus,
-        BinaryOp::Mul => DfOperator::Multiply,
-        BinaryOp::Div => DfOperator::Divide,
-        BinaryOp::Mod => DfOperator::Modulo,
-        BinaryOp::Eq => DfOperator::Eq,
-        BinaryOp::NotEq => DfOperator::NotEq,
-        BinaryOp::Lt => DfOperator::Lt,
-        BinaryOp::LtEq => DfOperator::LtEq,
-        BinaryOp::Gt => DfOperator::Gt,
-        BinaryOp::GtEq => DfOperator::GtEq,
-        BinaryOp::And => DfOperator::And,
-        BinaryOp::Or => DfOperator::Or,
-    }
-}
 
 pub(crate) fn from_df_op(op: DfOperator) -> Result<BinaryOp, PlanError> {
     match op {
@@ -232,81 +209,4 @@ pub(crate) fn literal_from_scalar(scalar: &ScalarValue) -> Result<LiteralValue, 
         }
         other => Err(PlanError::ExprEval(format!("unsupported DataFusion literal scalar: {other:?}"))),
     }
-}
-
-pub(crate) fn scalar_from_literal(lit: &LiteralValue) -> ScalarValue {
-    match lit {
-        LiteralValue::Null => ScalarValue::Null,
-        LiteralValue::Boolean(v) => ScalarValue::Boolean(Some(*v)),
-        LiteralValue::Int64(v) => ScalarValue::Int64(Some(*v)),
-        LiteralValue::Float64(v) => ScalarValue::Float64(Some(*v)),
-        LiteralValue::Decimal128 { value, precision, scale } => {
-            ScalarValue::Decimal128(Some(*value), *precision, *scale)
-        }
-        LiteralValue::Date32(d) => ScalarValue::Date32(Some(*d)),
-        LiteralValue::TimestampMicros(us) => ScalarValue::TimestampMicrosecond(Some(*us), None),
-        LiteralValue::Utf8(s) => ScalarValue::Utf8View(Some(s.clone())),
-    }
-}
-
-pub(crate) fn to_df_physical_expr(
-    expr: &DlqSafeExpr,
-    schema: &Schema,
-) -> Result<Arc<dyn PhysicalExpr>, PlanError> {
-    match expr {
-        DlqSafeExpr::Column(name) => {
-            let idx = schema
-                .index_of(name)
-                .map_err(|_| PlanError::ExprEval(format!("column '{name}' not found in schema")))?;
-            Ok(Arc::new(df_phys::Column::new(name, idx)))
-        }
-        DlqSafeExpr::Literal(lit) => Ok(Arc::new(df_phys::Literal::new(scalar_from_literal(lit)))),
-        DlqSafeExpr::Binary { left, op, right } => {
-            let l = to_df_physical_expr(left, schema)?;
-            let r = to_df_physical_expr(right, schema)?;
-            let (l, r) = coerce_df_binary_operands(l, r, schema)?;
-            Ok(Arc::new(df_phys::BinaryExpr::new(l, to_df_op(*op), r)))
-        }
-        DlqSafeExpr::Not(inner) => Ok(Arc::new(df_phys::NotExpr::new(to_df_physical_expr(inner, schema)?))),
-        DlqSafeExpr::IsNull(inner) => Ok(Arc::new(df_phys::IsNullExpr::new(to_df_physical_expr(inner, schema)?))),
-        DlqSafeExpr::IsNotNull(inner) => Ok(Arc::new(df_phys::IsNotNullExpr::new(to_df_physical_expr(inner, schema)?))),
-        DlqSafeExpr::Cast { expr, target } => {
-            let e = to_df_physical_expr(expr, schema)?;
-            let opts = CastOptions { safe: true, ..Default::default() };
-            Ok(Arc::new(df_phys::CastExpr::new(e, target.to_arrow_type(), Some(opts))))
-        }
-        other => Err(PlanError::ExprEval(format!(
-            "to_df_physical_expr does not bridge extended expr variant directly: {other:?}"
-        ))),
-    }
-}
-
-type DfPhysPair = (Arc<dyn PhysicalExpr>, Arc<dyn PhysicalExpr>);
-
-fn coerce_df_binary_operands(
-    l: Arc<dyn PhysicalExpr>,
-    r: Arc<dyn PhysicalExpr>,
-    schema: &Schema,
-) -> Result<DfPhysPair, PlanError> {
-    let lt = l.data_type(schema).map_err(|e| PlanError::ExprEval(e.to_string()))?;
-    let rt = r.data_type(schema).map_err(|e| PlanError::ExprEval(e.to_string()))?;
-    if lt == rt { return Ok((l, r)); }
-    let cast = |e: Arc<dyn PhysicalExpr>, dt: DataType| -> Arc<dyn PhysicalExpr> {
-        Arc::new(df_phys::CastExpr::new(e, dt, Some(CastOptions { safe: true, ..Default::default() })))
-    };
-    let is_num = |t: &DataType| matches!(t, DataType::Int32 | DataType::Int64 | DataType::Float32 | DataType::Float64);
-    let is_str = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
-    if is_num(&lt) && is_num(&rt) {
-        let tgt = if matches!(lt, DataType::Float32 | DataType::Float64) || matches!(rt, DataType::Float32 | DataType::Float64) {
-            DataType::Float64
-        } else { DataType::Int64 };
-        return Ok((if lt == tgt { l } else { cast(l, tgt.clone()) }, if rt == tgt { r } else { cast(r, tgt) }));
-    }
-    if is_str(&lt) && is_str(&rt) {
-        return Ok((
-            if lt == DataType::Utf8View { l } else { cast(l, DataType::Utf8View) },
-            if rt == DataType::Utf8View { r } else { cast(r, DataType::Utf8View) },
-        ));
-    }
-    Ok((l, r))
 }

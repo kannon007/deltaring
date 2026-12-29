@@ -5,13 +5,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_array::{new_null_array, Array, ArrayRef, RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{Field, Schema, SchemaRef};
 use deltaring_core::{
     normalize_schema_to_views, split_valid_and_dlq_with_weights, DlqErrorCode, LazyDlqBuilder,
     DeltaBatch,
 };
 
 use crate::fingerprint::{FingerprintMode, VNodeFingerprintTracker};
+use crate::fingerprint_canon::canonical_reconcile_spec;
 use crate::model::{ConnectorError, TableId, TableSpec};
 use crate::runner::coercion_num::cast_column_dlq_safe;
 use crate::source_api::{SourceMetadata, SplitEnumerator, SplitReader};
@@ -287,24 +288,6 @@ pub fn align_batch_to_sink_spec_with_meta(
     Ok((aligned_qb, dlq_with_meta))
 }
 
-fn build_cross_engine_canonical_spec(native: &TableSpec) -> TableSpec {
-    let view_schema = normalize_schema_to_views(&native.schema);
-    let fields: Vec<Field> = view_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            let dt = match f.data_type() {
-                DataType::UInt64 => DataType::Decimal128(20, 0),
-                other => other.clone(),
-            };
-            Field::new(f.name().to_ascii_lowercase(), dt, f.is_nullable())
-                .with_metadata(f.metadata().clone())
-        })
-        .collect();
-    let pks = native.pk_columns.iter().map(|k| k.to_ascii_lowercase()).collect();
-    TableSpec::new(native.id.clone(), Arc::new(Schema::new(fields)), pks)
-}
-
 /// Scans an entire table through any `SourceMetadata + SplitEnumerator + SplitReader`
 /// and returns committed per-`VNode` content fingerprints.
 pub fn scan_table_vnode_fingerprints<S>(
@@ -324,7 +307,7 @@ where
             norm.schema = normalize_schema_to_views(&spec.schema);
             norm
         }
-        None => build_cross_engine_canonical_spec(&native_spec),
+        None => canonical_reconcile_spec(&native_spec),
     };
     let mut tracker = VNodeFingerprintTracker::new(
         &target_spec.schema,

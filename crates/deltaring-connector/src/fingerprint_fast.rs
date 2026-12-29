@@ -113,52 +113,12 @@ pub(crate) fn encode_row_var_bytes(sink: &mut impl RowSink, v: Option<&[u8]>) {
     }
 }
 
-const DIGIT_PAIRS: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-
-#[inline]
-fn format_u64_stack(mut v: u64, neg: bool, buf: &mut [u8; 24]) -> &[u8] {
-    let mut pos = buf.len();
-    while v >= 100 {
-        let rem = ((v % 100) as usize) * 2;
-        v /= 100;
-        pos -= 2;
-        buf[pos] = DIGIT_PAIRS[rem];
-        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
-    }
-    if v >= 10 {
-        let rem = (v as usize) * 2;
-        pos -= 2;
-        buf[pos] = DIGIT_PAIRS[rem];
-        buf[pos + 1] = DIGIT_PAIRS[rem + 1];
-    } else {
-        pos -= 1;
-        buf[pos] = b'0' + (v as u8);
-    }
-    if neg { pos -= 1; buf[pos] = b'-'; }
-    &buf[pos..]
-}
-
-#[inline]
-fn format_u128_stack(mut v: u128, neg: bool, buf: &mut [u8; 64]) -> &[u8] {
-    if v <= u128::from(u64::MAX) {
-        let mut s = [0u8; 24];
-        let out = format_u64_stack(v as u64, neg, &mut s);
-        let start = buf.len() - out.len();
-        buf[start..].copy_from_slice(out);
-        return &buf[start..];
-    }
-    let mut pos = buf.len();
-    while v > 0 { pos -= 1; buf[pos] = b'0' + (v % 10) as u8; v /= 10; }
-    if neg { pos -= 1; buf[pos] = b'-'; }
-    &buf[pos..]
-}
-
 #[inline]
 fn encode_row_decimal128(sink: &mut impl RowSink, val: i128, scale: i8) {
     if val == 0 { encode_row_var_bytes(sink, Some(b"0")); return; }
     if scale == 0 {
-        let mut buf = [0u8; 64];
-        encode_row_var_bytes(sink, Some(format_u128_stack(val.unsigned_abs(), val < 0, &mut buf)));
+        let mut buf = itoa::Buffer::new();
+        encode_row_var_bytes(sink, Some(buf.format(val).as_bytes()));
         return;
     }
     if scale < 0 {
@@ -331,37 +291,26 @@ impl<'a> FastCanonCol<'a> {
 
     #[inline]
     pub(crate) fn encode_cell(&self, row: usize, sink: &mut impl RowSink) {
-        macro_rules! enc_signed {
+        macro_rules! enc_int {
             ($a:expr) => {{
                 if $a.null_count() > 0 && $a.is_null(row) {
                     encode_row_var_bytes(sink, None);
                 } else {
-                    let v = i64::from($a.value(row));
-                    let mut buf = [0u8; 24];
-                    encode_row_var_bytes(sink, Some(format_u64_stack(v.unsigned_abs(), v < 0, &mut buf)));
-                }
-            }};
-        }
-        macro_rules! enc_unsigned {
-            ($a:expr) => {{
-                if $a.null_count() > 0 && $a.is_null(row) {
-                    encode_row_var_bytes(sink, None);
-                } else {
-                    let mut buf = [0u8; 24];
-                    encode_row_var_bytes(sink, Some(format_u64_stack(u64::from($a.value(row)), false, &mut buf)));
+                    let mut buf = itoa::Buffer::new();
+                    encode_row_var_bytes(sink, Some(buf.format($a.value(row)).as_bytes()));
                 }
             }};
         }
         match self {
             Self::Bool(a) => encode_row_bool(sink, (!a.is_null(row)).then(|| a.value(row))),
-            Self::I8(a) => enc_signed!(a),
-            Self::I16(a) => enc_signed!(a),
-            Self::I32(a) => enc_signed!(a),
-            Self::I64(a) => enc_signed!(a),
-            Self::U8(a) => enc_unsigned!(a),
-            Self::U16(a) => enc_unsigned!(a),
-            Self::U32(a) => enc_unsigned!(a),
-            Self::U64(a) => enc_unsigned!(a),
+            Self::I8(a) => enc_int!(a),
+            Self::I16(a) => enc_int!(a),
+            Self::I32(a) => enc_int!(a),
+            Self::I64(a) => enc_int!(a),
+            Self::U8(a) => enc_int!(a),
+            Self::U16(a) => enc_int!(a),
+            Self::U32(a) => enc_int!(a),
+            Self::U64(a) => enc_int!(a),
             Self::DecAsBool(a) => encode_row_bool(sink, (!a.is_null(row)).then(|| a.value(row) != 0)),
             Self::Dec128(a, s) => {
                 if a.is_null(row) { encode_row_var_bytes(sink, None); } else { encode_row_decimal128(sink, a.value(row), *s); }

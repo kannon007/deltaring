@@ -1,34 +1,56 @@
-//! CLI Argument Parsers for M1-Full Operations & C1 Reconciliation (`deltaring-cli`).
+//! `clap` v4 Argument Types for M1-Full Operations & C1 Reconciliation (`deltaring-cli`).
 
 use std::path::PathBuf;
 
+use clap::{Args, Subcommand, ValueEnum};
 use deltaring_connector::ReconcileMode;
 
-use crate::cli::{next_flag_val, next_val, parse_u32_flag, Command};
-
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct DryRunArgs {
+    #[arg(value_name = "JOB")]
     pub job: PathBuf,
+    #[arg(long, default_value_t = 100)]
     pub limit: usize,
+    #[arg(long)]
     pub table: Option<String>,
+    #[arg(long = "inspect-sink")]
     pub inspect_sink: bool,
+    #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct DiffArgs {
+    #[arg(value_name = "OLD_YAML")]
     pub old_yaml: PathBuf,
+    #[arg(value_name = "NEW_YAML")]
     pub new_yaml: PathBuf,
+    #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct RecoverTableArgs {
+    #[arg(value_name = "JOB")]
     pub job: PathBuf,
+    #[arg(long)]
     pub table: String,
+    #[arg(long)]
     pub online: bool,
+    #[arg(long)]
     pub force: bool,
+    #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DlqSubcommand {
+    /// List dead-letter queue records.
+    List(DlqListArgs),
+    /// Export dead-letter queue records to JSONL, CSV, or Parquet.
+    Export(DlqExportArgs),
+    /// Replay dead-letter queue records back through the job pipeline.
+    Replay(DlqReplayCli),
 }
 
 #[derive(Debug)]
@@ -38,31 +60,91 @@ pub enum DlqCommand {
     Replay(DlqReplayArgs),
 }
 
-#[derive(Debug)]
+impl DlqSubcommand {
+    pub fn into_command(self) -> Result<DlqCommand, String> {
+        match self {
+            Self::List(mut a) => {
+                a.limit = a.limit.max(1);
+                Ok(DlqCommand::List(a))
+            }
+            Self::Export(a) => Ok(DlqCommand::Export(a)),
+            Self::Replay(r) => {
+                let job = r
+                    .job_opt
+                    .or(r.job_pos)
+                    .ok_or_else(|| "`dlq replay` requires `--job <JOB.yaml|JOB.pb>`".to_string())?;
+                Ok(DlqCommand::Replay(DlqReplayArgs {
+                    job,
+                    table: r.table,
+                    from_epoch: r.from_epoch,
+                    to_epoch: r.to_epoch,
+                    input: r.input,
+                    force: r.force,
+                    json: r.json,
+                }))
+            }
+        }
+    }
+}
+
+#[derive(Args, Debug)]
 pub struct DlqListArgs {
+    #[arg(value_name = "TARGET")]
     pub target: PathBuf,
+    #[arg(long)]
     pub table: Option<String>,
+    #[arg(long = "from-epoch")]
     pub from_epoch: Option<u64>,
+    #[arg(long = "to-epoch")]
     pub to_epoch: Option<u64>,
+    #[arg(long, default_value_t = 100)]
     pub limit: usize,
+    #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum DlqExportFormat {
+    #[value(alias = "ndjson")]
     Jsonl,
     Csv,
     Parquet,
 }
 
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct DlqExportArgs {
+    #[arg(value_name = "TARGET")]
     pub target: PathBuf,
+    #[arg(long, value_enum, ignore_case = true, default_value = "jsonl")]
     pub format: DlqExportFormat,
+    #[arg(short = 'o', long = "output", alias = "out")]
     pub output: PathBuf,
+    #[arg(long)]
     pub table: Option<String>,
+    #[arg(long = "from-epoch")]
     pub from_epoch: Option<u64>,
+    #[arg(long = "to-epoch")]
     pub to_epoch: Option<u64>,
+}
+
+#[derive(Args, Debug)]
+pub struct DlqReplayCli {
+    #[arg(long = "job", conflicts_with = "job_pos")]
+    pub job_opt: Option<PathBuf>,
+    #[arg(value_name = "JOB")]
+    pub job_pos: Option<PathBuf>,
+    #[arg(long)]
+    pub table: Option<String>,
+    #[arg(long = "from-epoch")]
+    pub from_epoch: Option<u64>,
+    #[arg(long = "to-epoch")]
+    pub to_epoch: Option<u64>,
+    #[arg(long)]
+    pub input: Option<PathBuf>,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug)]
@@ -76,246 +158,55 @@ pub struct DlqReplayArgs {
     pub json: bool,
 }
 
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct StatusArgs {
+    #[arg(value_name = "TARGET")]
     pub target: PathBuf,
+    #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Debug)]
+#[derive(Args, Debug)]
 pub struct DoctorArgs {
+    #[arg(value_name = "JOB")]
     pub job: PathBuf,
+    #[arg(long)]
     pub json: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum ReconcileFormat {
     Json,
     Csv,
 }
 
-#[derive(Debug)]
+fn parse_reconcile_mode(raw: &str) -> Result<ReconcileMode, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok(ReconcileMode::Auto),
+        "checkpoint" => Ok(ReconcileMode::Checkpoint),
+        "live" => Ok(ReconcileMode::Live),
+        _ => Err(format!(
+            "invalid `reconcile --mode`: '{raw}' (expected auto|checkpoint|live)"
+        )),
+    }
+}
+
+#[derive(Args, Debug)]
 pub struct ReconcileArgs {
+    #[arg(value_name = "JOB")]
     pub job: PathBuf,
+    #[arg(long)]
     pub table: Option<String>,
+    #[arg(long, default_value = "auto", value_parser = parse_reconcile_mode)]
     pub mode: ReconcileMode,
+    #[arg(long)]
     pub buckets: Option<u32>,
+    #[arg(long = "checksum-col")]
     pub checksum_cols: Vec<String>,
+    #[arg(long, value_enum, ignore_case = true, default_value = "json")]
     pub format: ReconcileFormat,
+    #[arg(short = 'o', long = "out", alias = "output")]
     pub out: Option<PathBuf>,
+    #[arg(long)]
     pub repair: bool,
-}
-
-pub(crate) fn parse_u64_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<u64, String> {
-    let raw = next_val(iter, flag)?;
-    raw.parse::<u64>().map_err(|_| format!("invalid u64 for {flag}: '{raw}'"))
-}
-
-pub(crate) fn parse_usize_flag(iter: &mut impl Iterator<Item = String>, flag: &str) -> Result<usize, String> {
-    let raw = next_val(iter, flag)?;
-    raw.parse::<usize>().map_err(|_| format!("invalid integer for {flag}: '{raw}'"))
-}
-
-pub fn parse_dry_run(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut job, mut limit, mut table, mut inspect_sink, mut json) = (None, 100usize, None, false, false);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--limit" => limit = parse_usize_flag(&mut iter, "--limit")?,
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--inspect-sink" => inspect_sink = true,
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && job.is_none() => job = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `dry-run`: '{other}'")),
-        }
-    }
-    let job = job.ok_or_else(|| "`dry-run` requires `<JOB.yaml|JOB.pb>`".to_string())?;
-    Ok(Command::DryRun(DryRunArgs { job, limit: limit.max(1), table, inspect_sink, json }))
-}
-
-pub fn parse_diff(iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut old_yaml, mut new_yaml, mut json) = (None, None, false);
-    for arg in iter {
-        match arg.as_str() {
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && old_yaml.is_none() => old_yaml = Some(PathBuf::from(other)),
-            other if !other.starts_with('-') && new_yaml.is_none() => new_yaml = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `diff`: '{other}'")),
-        }
-    }
-    let old_yaml = old_yaml.ok_or_else(|| "`diff` requires `<OLD.yaml> <NEW.yaml>`".to_string())?;
-    let new_yaml = new_yaml.ok_or_else(|| "`diff` requires `<OLD.yaml> <NEW.yaml>`".to_string())?;
-    Ok(Command::Diff(DiffArgs { old_yaml, new_yaml, json }))
-}
-
-pub fn parse_recover_table(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut job, mut table, mut online, mut force, mut json) = (None, None, false, false, false);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--online" => online = true,
-            "--force" => force = true,
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && job.is_none() => job = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `recover-table`: '{other}'")),
-        }
-    }
-    let job = job.ok_or_else(|| "`recover-table` requires `<JOB.yaml|JOB.pb>`".to_string())?;
-    let table = table.ok_or_else(|| "`recover-table` requires `--table <ns.name>`".to_string())?;
-    Ok(Command::RecoverTable(RecoverTableArgs { job, table, online, force, json }))
-}
-
-pub fn parse_dlq(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let Some(sub) = iter.next() else {
-        return Err("`dlq` requires a subcommand: `list`, `export`, or `replay`".into());
-    };
-    match sub.as_str() {
-        "-h" | "--help" => Ok(Command::Help),
-        "list" => parse_dlq_list(iter),
-        "export" => parse_dlq_export(iter),
-        "replay" => parse_dlq_replay(iter),
-        other => Err(format!("unknown `dlq` subcommand '{other}' (expected list|export|replay)")),
-    }
-}
-
-fn parse_dlq_list(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut target, mut table, mut from_epoch, mut to_epoch, mut limit, mut json) =
-        (None, None, None, None, 100usize, false);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--from-epoch" => from_epoch = Some(parse_u64_flag(&mut iter, "--from-epoch")?),
-            "--to-epoch" => to_epoch = Some(parse_u64_flag(&mut iter, "--to-epoch")?),
-            "--limit" => limit = parse_usize_flag(&mut iter, "--limit")?,
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && target.is_none() => target = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `dlq list`: '{other}'")),
-        }
-    }
-    let target = target.ok_or_else(|| "`dlq list` requires `<JOB.yaml|DLQ_DIR>`".to_string())?;
-    Ok(Command::Dlq(DlqCommand::List(DlqListArgs {
-        target, table, from_epoch, to_epoch, limit: limit.max(1), json,
-    })))
-}
-
-fn parse_dlq_export(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut target, mut format, mut output, mut table, mut from_epoch, mut to_epoch) =
-        (None, DlqExportFormat::Jsonl, None, None, None, None);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--format" => {
-                let raw = next_flag_val(&mut iter, "--format")?;
-                format = match raw.to_ascii_lowercase().as_str() {
-                    "jsonl" | "ndjson" => DlqExportFormat::Jsonl,
-                    "csv" => DlqExportFormat::Csv,
-                    "parquet" => DlqExportFormat::Parquet,
-                    _ => return Err(format!("invalid `dlq export --format`: '{raw}' (expected jsonl|csv|parquet)")),
-                };
-            }
-            "-o" | "--out" | "--output" => output = Some(PathBuf::from(next_flag_val(&mut iter, "-o")?)),
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--from-epoch" => from_epoch = Some(parse_u64_flag(&mut iter, "--from-epoch")?),
-            "--to-epoch" => to_epoch = Some(parse_u64_flag(&mut iter, "--to-epoch")?),
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && target.is_none() => target = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `dlq export`: '{other}'")),
-        }
-    }
-    let target = target.ok_or_else(|| "`dlq export` requires `<JOB.yaml|DLQ_DIR>`".to_string())?;
-    let output = output.ok_or_else(|| "`dlq export` requires `-o <OUT>`".to_string())?;
-    Ok(Command::Dlq(DlqCommand::Export(DlqExportArgs {
-        target, format, output, table, from_epoch, to_epoch,
-    })))
-}
-
-fn parse_dlq_replay(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut job, mut table, mut from_epoch, mut to_epoch, mut input, mut force, mut json) =
-        (None, None, None, None, None, false, false);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--job" => job = Some(PathBuf::from(next_flag_val(&mut iter, "--job")?)),
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--from-epoch" => from_epoch = Some(parse_u64_flag(&mut iter, "--from-epoch")?),
-            "--to-epoch" => to_epoch = Some(parse_u64_flag(&mut iter, "--to-epoch")?),
-            "--input" => input = Some(PathBuf::from(next_flag_val(&mut iter, "--input")?)),
-            "--force" => force = true,
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && job.is_none() => job = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `dlq replay`: '{other}'")),
-        }
-    }
-    let job = job.ok_or_else(|| "`dlq replay` requires `--job <JOB.yaml|JOB.pb>`".to_string())?;
-    Ok(Command::Dlq(DlqCommand::Replay(DlqReplayArgs {
-        job, table, from_epoch, to_epoch, input, force, json,
-    })))
-}
-
-pub fn parse_status(iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut target, mut json) = (None, false);
-    for arg in iter {
-        match arg.as_str() {
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && target.is_none() => target = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `status`: '{other}'")),
-        }
-    }
-    let target = target.ok_or_else(|| "`status` requires `<JOB.yaml|CKPT_DIR>`".to_string())?;
-    Ok(Command::Status(StatusArgs { target, json }))
-}
-
-pub fn parse_doctor(iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut job, mut json) = (None, false);
-    for arg in iter {
-        match arg.as_str() {
-            "--json" => json = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && job.is_none() => job = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `doctor`: '{other}'")),
-        }
-    }
-    let job = job.ok_or_else(|| "`doctor` requires `<JOB.yaml|JOB.pb>`".to_string())?;
-    Ok(Command::Doctor(DoctorArgs { job, json }))
-}
-
-pub fn parse_reconcile(mut iter: impl Iterator<Item = String>) -> Result<Command, String> {
-    let (mut job, mut table, mut mode, mut buckets, mut checksum_cols, mut format, mut out, mut repair) =
-        (None, None, ReconcileMode::Auto, None, Vec::new(), ReconcileFormat::Json, None, false);
-    while let Some(arg) = iter.next() {
-        match arg.as_str() {
-            "--table" => table = Some(next_flag_val(&mut iter, "--table")?),
-            "--mode" => {
-                let raw = next_flag_val(&mut iter, "--mode")?;
-                mode = match raw.to_ascii_lowercase().as_str() {
-                    "auto" => ReconcileMode::Auto,
-                    "checkpoint" => ReconcileMode::Checkpoint,
-                    "live" => ReconcileMode::Live,
-                    _ => return Err(format!("invalid `reconcile --mode`: '{raw}' (expected auto|checkpoint|live)")),
-                };
-            }
-            "--buckets" => buckets = Some(parse_u32_flag(&mut iter, "--buckets")?),
-            "--checksum-col" => checksum_cols.push(next_flag_val(&mut iter, "--checksum-col")?),
-            "--format" => {
-                let raw = next_flag_val(&mut iter, "--format")?;
-                format = match raw.to_ascii_lowercase().as_str() {
-                    "json" => ReconcileFormat::Json,
-                    "csv" => ReconcileFormat::Csv,
-                    _ => return Err(format!("invalid `reconcile --format`: '{raw}' (expected json|csv)")),
-                };
-            }
-            "-o" | "--out" | "--output" => out = Some(PathBuf::from(next_flag_val(&mut iter, "--out")?)),
-            "--repair" => repair = true,
-            "-h" | "--help" => return Ok(Command::Help),
-            other if !other.starts_with('-') && job.is_none() => job = Some(PathBuf::from(other)),
-            other => return Err(format!("unexpected argument for `reconcile`: '{other}'")),
-        }
-    }
-    let job = job.ok_or_else(|| "`reconcile` requires `<JOB.yaml|JOB.pb>`".to_string())?;
-    Ok(Command::Reconcile(ReconcileArgs {
-        job, table, mode, buckets, checksum_cols, format, out, repair,
-    }))
 }

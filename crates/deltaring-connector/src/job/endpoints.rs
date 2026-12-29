@@ -7,27 +7,24 @@ use serde::{Deserialize, Serialize};
 pub use crate::job::endpoints_common::{
     DropPolicySpec, MysqlSinkCommitMode, PgFlavorSpec, PgSinkCommitMode, RedactedString,
 };
-pub(crate) use crate::job::endpoints_common::{de_opt_u16_or_str, de_u16_or_str};
+pub(crate) use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_10s as d_io_ms, de_opt_u16_or_str, de_u16_or_str,
+};
 use crate::job::endpoints_m2::{
     target_table_m2, ClickHouseSinkConfig, ClickHouseSourceConfig, FilesSinkConfig,
     FilesSourceConfig, IcebergPartitionFieldSpec, IcebergRestSinkConfig, IcebergRestSourceConfig,
     OlapDatePartitionSpec, OlapSourceConfig, S3EndpointSpec,
 };
 use crate::job::endpoints_m3::{
-    drop_policy_m3, require_exact_once_m3, table_name_override_m3, target_table_m3,
-    MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig, MssqlSourceConfig, OracleSinkConfig,
-    OracleSourceConfig, SidecarSinkConfig, SidecarSourceConfig,
+    sink_common_m3, target_table_m3, MongoSinkConfig, MongoSourceConfig, MssqlSinkConfig,
+    MssqlSourceConfig, OracleSinkConfig, OracleSourceConfig, SidecarSinkConfig, SidecarSourceConfig,
 };
-use crate::job::endpoints_m4::{
-    drop_policy_m4, require_exact_once_m4, table_name_override_m4, target_table_m4,
-};
+use crate::job::endpoints_m4::{sink_common_m4, target_table_m4};
 use crate::job::endpoints_m4_nats::{NatsSinkConfig, NatsSourceConfig};
 use crate::job::endpoints_m4_redis::{RedisSinkConfig, RedisSourceConfig};
 use crate::job::endpoints_m4_search::{SearchSinkConfig, SearchSourceConfig};
 use crate::job::endpoints_m4_sr::SchemaRegistryConfig;
-use crate::job::endpoints_m5::{
-    drop_policy_m5, require_exact_once_m5, table_name_override_m5, target_table_m5,
-};
+use crate::job::endpoints_m5::{sink_common_m5, target_table_m5};
 use crate::job::endpoints_m5_bq::{BigQuerySinkConfig, BigQuerySourceConfig};
 use crate::job::endpoints_m5_http::HttpSinkConfig;
 use crate::job::endpoints_m5_sf::{SnowflakeSinkConfig, SnowflakeSourceConfig};
@@ -45,8 +42,6 @@ use crate::schema_planner::DropColumnPolicy;
 fn d_pg_port() -> u16 { 5432 }
 fn d_my_port() -> u16 { 3306 }
 fn d_server_id() -> u32 { 1001 }
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 10_000 }
 fn d_default_ns() -> String { "default".into() }
 fn d_batch_size() -> usize { 4_096 }
 
@@ -325,8 +320,11 @@ pub enum SinkConfig {
 }
 
 impl SinkConfig {
+    fn sink_common_ext(&self) -> Option<(DropColumnPolicy, bool, Option<&str>)> {
+        sink_common_m3(self).or_else(|| sink_common_m4(self)).or_else(|| sink_common_m5(self))
+    }
     pub fn drop_policy(&self) -> DropColumnPolicy {
-        if let Some(p) = drop_policy_m3(self).or_else(|| drop_policy_m4(self)).or_else(|| drop_policy_m5(self)) { return p; }
+        if let Some((p, _, _)) = self.sink_common_ext() { return p; }
         match self {
             Self::Postgres { drop_column_policy, .. } | Self::Mysql { drop_column_policy, .. }
             | Self::Iceberg { drop_column_policy, .. } | Self::Starrocks { drop_column_policy, .. }
@@ -338,7 +336,7 @@ impl SinkConfig {
         }
     }
     pub fn require_exact_once(&self) -> bool {
-        if let Some(v) = require_exact_once_m3(self).or_else(|| require_exact_once_m4(self)).or_else(|| require_exact_once_m5(self)) { return v; }
+        if let Some((_, v, _)) = self.sink_common_ext() { return v; }
         match self {
             Self::Postgres { require_exact_once, .. } | Self::Mysql { require_exact_once, .. }
             | Self::Iceberg { require_exact_once, .. } | Self::Starrocks { require_exact_once, .. }
@@ -372,7 +370,7 @@ impl SinkConfig {
         }
     }
     pub fn table_name_override(&self) -> Option<&str> {
-        if let Some(ov) = table_name_override_m3(self).or_else(|| table_name_override_m4(self)).or_else(|| table_name_override_m5(self)) { return ov; }
+        if let Some((_, _, ov)) = self.sink_common_ext() { return ov; }
         match self {
             Self::Postgres { table_name, .. } | Self::Mysql { table_name, .. }
             | Self::Iceberg { table_name, .. } | Self::Starrocks { table_name, .. }

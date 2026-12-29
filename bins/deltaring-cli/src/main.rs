@@ -30,22 +30,23 @@ use serde::Serialize;
 
 use crate::cli::{
     load_table_schemas, parse_args, resolve_sql_text, Command, CompileArgs, EjectArgs, EjectSource,
-    InspectArgs, PipelineInput, ValidateWasmArgs, USAGE,
+    InspectArgs, PipelineInput, ValidateWasmArgs,
 };
 
 fn main() -> ExitCode {
     match parse_args(std::env::args().skip(1)) {
-        Ok(Command::Run(path)) => job_cmd::cmd_run_job(&path),
-        Ok(Command::DryRun(a)) => ops_cmd::cmd_dry_run(&a),
-        Ok(Command::Diff(a)) => ops_cmd::cmd_diff(&a),
-        Ok(Command::Status(a)) => ops_cmd::cmd_status(&a),
-        Ok(Command::Doctor(a)) => ops_cmd::cmd_doctor(&a),
-        Ok(Command::RecoverTable(a)) => ops_cmd::cmd_recover_table(&a),
-        Ok(Command::Dlq(c)) => dlq_cmd::cmd_dlq(&c),
-        Ok(Command::Reconcile(a)) => reconcile_cmd::cmd_reconcile(&a),
-        Ok(Command::Compact(a)) => compact_cmd::cmd_compact(&a),
-        Ok(Command::ShadowDiff(a)) => shadow_cmd::cmd_shadow_diff(&a),
-        Ok(cmd) => match dispatch(cmd) {
+        Ok(None) => ExitCode::SUCCESS,
+        Ok(Some(Command::Run(path))) => job_cmd::cmd_run_job(&path),
+        Ok(Some(Command::DryRun(a))) => ops_cmd::cmd_dry_run(&a),
+        Ok(Some(Command::Diff(a))) => ops_cmd::cmd_diff(&a),
+        Ok(Some(Command::Status(a))) => ops_cmd::cmd_status(&a),
+        Ok(Some(Command::Doctor(a))) => ops_cmd::cmd_doctor(&a),
+        Ok(Some(Command::RecoverTable(a))) => ops_cmd::cmd_recover_table(&a),
+        Ok(Some(Command::Dlq(c))) => dlq_cmd::cmd_dlq(&c),
+        Ok(Some(Command::Reconcile(a))) => reconcile_cmd::cmd_reconcile(&a),
+        Ok(Some(Command::Compact(a))) => compact_cmd::cmd_compact(&a),
+        Ok(Some(Command::ShadowDiff(a))) => shadow_cmd::cmd_shadow_diff(&a),
+        Ok(Some(cmd)) => match dispatch(cmd) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("error: {msg}");
@@ -61,7 +62,6 @@ fn main() -> ExitCode {
 
 fn dispatch(cmd: Command) -> Result<(), String> {
     match cmd {
-        Command::Help => { println!("{USAGE}"); Ok(()) }
         Command::Version => {
             println!("deltaring v{} — single-job runner, ops & reconcile toolchain", env!("CARGO_PKG_VERSION"));
             Ok(())

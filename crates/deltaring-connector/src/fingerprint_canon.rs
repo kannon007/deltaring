@@ -17,6 +17,7 @@ use deltaring_core::{normalize_schema_to_views, normalize_to_views, DeltaBatch, 
 
 use crate::fingerprint_fast::FastCanonCol;
 use crate::model::{extract_logical_type, ConnectorError, LogicalType, TableSpec};
+use crate::runner::lookup_source_col_index;
 
 /// Builds a case-insensitive cross-engine canonical [`TableSpec`] aligned on view types.
 pub(crate) fn canonical_reconcile_spec(native: &TableSpec) -> TableSpec {
@@ -49,15 +50,7 @@ pub(crate) fn project_batch_to_canon_schema(
     let mut cols: Vec<ArrayRef> = Vec::with_capacity(canon_schema.fields().len());
     let mut fields: Vec<Field> = Vec::with_capacity(canon_schema.fields().len());
     for cf in canon_schema.fields() {
-        let idx = src_schema
-            .index_of(cf.name())
-            .ok()
-            .or_else(|| {
-                src_schema
-                    .fields()
-                    .iter()
-                    .position(|sf| sf.name().eq_ignore_ascii_case(cf.name()))
-            })
+        let idx = lookup_source_col_index(src_schema.as_ref(), cf.name(), false)
             .ok_or_else(|| {
                 ConnectorError::InvalidInput(format!(
                     "fingerprint batch missing expected column '{}'",
@@ -130,19 +123,7 @@ pub(crate) fn format_decimal128_canonical(val: i128, scale: i8) -> String {
     if val == 0 {
         return "0".into();
     }
-    let neg = if val < 0 { "-" } else { "" };
-    let digits = val.unsigned_abs().to_string();
-    if scale <= 0 {
-        return format!("{neg}{digits}{}", "0".repeat(scale.unsigned_abs() as usize));
-    }
-    let sc = scale as usize;
-    let raw = if digits.len() <= sc {
-        format!("{neg}0.{}{digits}", "0".repeat(sc - digits.len()))
-    } else {
-        let split = digits.len() - sc;
-        format!("{neg}{}.{}", &digits[..split], &digits[split..])
-    };
-    canonicalize_decimal_str(&raw)
+    canonicalize_decimal_str(&deltaring_core::format_decimal128(val, scale))
 }
 
 pub(crate) fn canonical_fingerprint_type(field: &Field) -> DataType {

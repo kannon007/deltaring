@@ -10,6 +10,7 @@ pub mod auth_jwt;
 #[cfg(feature = "cloud_dw")]
 pub mod bigquery;
 pub mod cdc_buffered;
+pub mod common_util;
 #[cfg(feature = "olap")]
 pub mod clickhouse;
 pub mod doctor;

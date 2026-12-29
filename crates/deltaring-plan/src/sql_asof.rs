@@ -9,6 +9,8 @@ use datafusion_sql::sqlparser::ast::{
     BinaryOperator, Expr as SqlExpr, JoinConstraint, JoinOperator, SetExpr, Statement, TableFactor,
     Value,
 };
+use datafusion_sql::sqlparser::dialect::GenericDialect;
+use datafusion_sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer, Whitespace};
 
 use crate::error::PlanError;
 use crate::sql_compiler::SqlCompiler;
@@ -20,107 +22,98 @@ pub(crate) struct ValidatedAsOfSpec {
     pub(crate) max_lookback: Option<i64>,
 }
 
-fn is_ident_byte(b: u8) -> bool { b.is_ascii_alphanumeric() || b == b'_' }
-
-/// Returns exclusive end offset for a SQL quote (doubled escapes), `--` comment, or nested `/* */`.
-fn skip_quote_or_comment(bytes: &[u8], i: usize) -> Option<usize> {
-    match bytes[i] {
-        b'\'' | b'"' => {
-            let (q, mut p) = (bytes[i], i + 1);
-            while p < bytes.len() {
-                if bytes[p] == q { p += 1; if bytes.get(p) != Some(&q) { return Some(p); } }
-                p += 1;
-            }
-            Some(bytes.len())
-        }
-        b'-' if bytes.get(i + 1) == Some(&b'-') => {
-            let mut p = i + 2;
-            while p < bytes.len() && bytes[p] != b'\n' { p += 1; }
-            Some(p)
-        }
-        b'/' if bytes.get(i + 1) == Some(&b'*') => {
-            let (mut p, mut depth) = (i + 2, 1usize);
-            while p < bytes.len() && depth > 0 {
-                if bytes[p] == b'/' && bytes.get(p + 1) == Some(&b'*') { depth += 1; p += 2; }
-                else if bytes[p] == b'*' && bytes.get(p + 1) == Some(&b'/') { depth -= 1; p += 2; }
-                else { p += 1; }
-            }
-            Some(p)
-        }
-        _ => None,
-    }
+fn is_kw(tok: &Token, kw: &str) -> bool {
+    matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
 }
 
-fn contains_keyword_outside_quotes(sql: &str, kw: &str) -> bool {
-    let (bytes, kw_b, mut i) = (sql.as_bytes(), kw.as_bytes(), 0usize);
-    while i < bytes.len() {
-        if let Some(end) = skip_quote_or_comment(bytes, i) { i = end; continue; }
-        if (i == 0 || !is_ident_byte(bytes[i - 1]))
-            && bytes.get(i..i + kw_b.len()).is_some_and(|s| s.eq_ignore_ascii_case(kw_b))
-            && !bytes.get(i + kw_b.len()).is_some_and(|&b| is_ident_byte(b))
-        { return true; }
-        i += sql[i..].chars().next().expect("char").len_utf8();
-    }
-    false
+fn is_ws(tok: &Token) -> bool {
+    matches!(
+        tok,
+        Token::Whitespace(Whitespace::Space | Whitespace::Newline | Whitespace::Tab)
+    )
 }
 
-/// Normalizes `AS OF JOIN` (outside quotes/comments) -> `ASOF JOIN` and reports if present.
+fn skip_ws_tokens(tokens: &[TokenWithSpan], mut i: usize) -> usize {
+    while tokens.get(i).is_some_and(|t| is_ws(&t.token)) {
+        i += 1;
+    }
+    i
+}
+
+fn loc_to_byte(sql: &str, line_starts: &[usize], loc: Location) -> usize {
+    let base = line_starts
+        .get(loc.line.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or(sql.len());
+    let skip_chars = loc.column.saturating_sub(1) as usize;
+    sql[base..]
+        .char_indices()
+        .nth(skip_chars)
+        .map_or(sql.len(), |(off, _)| base + off)
+}
+
+/// Normalizes `AS OF JOIN` (outside quotes/comments) -> `ASOF JOIN` via `sqlparser::tokenizer`
+/// and rewrites to `LEFT JOIN` when `MATCH_CONDITION` is omitted so `sqlparser` accepts it.
 pub(crate) fn preprocess_asof_sql(sql: &str) -> (String, bool) {
-    let (bytes, mut out, mut i, mut saw_asof) = (sql.as_bytes(), String::with_capacity(sql.len()), 0usize, false);
-    while i < bytes.len() {
-        if let Some(end) = skip_quote_or_comment(bytes, i) { out.push_str(&sql[i..end]); i = end; continue; }
-        if i == 0 || !is_ident_byte(bytes[i - 1]) {
-            let rest = &sql[i..];
-            if let Some(consumed) = match_as_of_join_kw(rest) {
-                saw_asof = true; out.push_str("ASOF JOIN"); i += consumed; continue;
-            }
-            if rest.as_bytes().get(..9).is_some_and(|b| b.eq_ignore_ascii_case(b"asof join"))
-                && !rest.as_bytes().get(9).is_some_and(|&b| is_ident_byte(b)) { saw_asof = true; }
+    let Ok(tokens) = Tokenizer::new(&GenericDialect {}, sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+    else {
+        return (sql.to_string(), false);
+    };
+    let mut has_match_cond = false;
+    let mut spans: Vec<(Location, Location)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if is_kw(&tokens[i].token, "match_condition") {
+            has_match_cond = true;
+            i += 1;
+            continue;
         }
-        let c = sql[i..].chars().next().expect("char");
-        out.push(c);
-        i += c.len_utf8();
+        if is_kw(&tokens[i].token, "as") {
+            let p1 = skip_ws_tokens(&tokens, i + 1);
+            if p1 > i + 1 && tokens.get(p1).is_some_and(|t| is_kw(&t.token, "of")) {
+                let p2 = skip_ws_tokens(&tokens, p1 + 1);
+                if p2 > p1 + 1 && tokens.get(p2).is_some_and(|t| is_kw(&t.token, "join")) {
+                    spans.push((tokens[i].span.start, tokens[p2].span.end));
+                    i = p2 + 1;
+                    continue;
+                }
+            }
+        }
+        if is_kw(&tokens[i].token, "asof") {
+            let p1 = skip_ws_tokens(&tokens, i + 1);
+            if p1 > i + 1 && tokens.get(p1).is_some_and(|t| is_kw(&t.token, "join")) {
+                spans.push((tokens[i].span.start, tokens[p1].span.end));
+                i = p1 + 1;
+                continue;
+            }
+        }
+        i += 1;
     }
-    if !saw_asof { return (out, false); }
-    // Rewrite `ASOF JOIN` -> `LEFT JOIN` when MATCH_CONDITION is omitted so sqlparser accepts it.
-    if !contains_keyword_outside_quotes(&out, "MATCH_CONDITION") {
-        return (replace_asof_outside_quotes(&out, "LEFT JOIN"), true);
+    if spans.is_empty() {
+        return (sql.to_string(), false);
     }
+    let replacement = if has_match_cond { "ASOF JOIN" } else { "LEFT JOIN" };
+    let mut line_starts = vec![0usize];
+    for (idx, b) in sql.bytes().enumerate() {
+        if b == b'\n' {
+            line_starts.push(idx + 1);
+        }
+    }
+    let mut out = String::with_capacity(sql.len() + spans.len() * 2);
+    let mut cursor = 0usize;
+    for (s_loc, e_loc) in spans {
+        let start = loc_to_byte(sql, &line_starts, s_loc);
+        let end = loc_to_byte(sql, &line_starts, e_loc);
+        if start >= cursor && end <= sql.len() && start <= end {
+            out.push_str(&sql[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+        }
+    }
+    out.push_str(&sql[cursor..]);
     (out, true)
-}
-
-fn match_as_of_join_kw(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut p = 0usize;
-    if bytes.get(p..p + 2).is_none_or(|b| !b.eq_ignore_ascii_case(b"as")) { return None; }
-    p += 2;
-    let ws1 = p;
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
-    if p == ws1 { return None; }
-    if bytes.get(p..p + 2).is_none_or(|b| !b.eq_ignore_ascii_case(b"of")) { return None; }
-    p += 2;
-    let ws2 = p;
-    while p < bytes.len() && bytes[p].is_ascii_whitespace() { p += 1; }
-    if p == ws2 { return None; }
-    if bytes.get(p..p + 4).is_none_or(|b| !b.eq_ignore_ascii_case(b"join")) { return None; }
-    p += 4;
-    if bytes.get(p).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') { return None; }
-    Some(p)
-}
-
-fn replace_asof_outside_quotes(sql: &str, replacement: &str) -> String {
-    let (bytes, mut out, mut i) = (sql.as_bytes(), String::with_capacity(sql.len() + 8), 0usize);
-    while i < bytes.len() {
-        if let Some(end) = skip_quote_or_comment(bytes, i) { out.push_str(&sql[i..end]); i = end; continue; }
-        if (i == 0 || !is_ident_byte(bytes[i - 1]))
-            && sql.get(i..i + 9).is_some_and(|sub| sub.eq_ignore_ascii_case("asof join"))
-            && !bytes.get(i + 9).is_some_and(|&b| is_ident_byte(b))
-        { out.push_str(replacement); i += 9; continue; }
-        let c = sql[i..].chars().next().expect("char");
-        out.push(c);
-        i += c.len_utf8();
-    }
-    out
 }
 
 fn table_factor_alias(tf: &TableFactor) -> Option<String> {

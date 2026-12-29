@@ -4,13 +4,13 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::{DropPolicySpec, RedactedString};
+use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_30s as d_io_ms, push_opt_secret as push_opt, DropPolicySpec, RedactedString,
+};
 use crate::job::kafka_spec::{columns_to_arrow_schema, ColumnSpec};
 use crate::job::tls_config::{validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
 
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 30_000 }
 fn d_sigv4_svc() -> String { "es".into() }
 fn d_sigv4_region() -> String { "us-east-1".into() }
 fn d_pit_keep() -> String { "5m".into() }
@@ -129,14 +129,6 @@ pub struct SearchSinkConfig {
     pub io_timeout_ms: u64,
     #[serde(default)]
     pub tls: Option<TlsConfigSpec>,
-}
-
-fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
-    if let Some(ref s) = opt {
-        if !s.as_str().is_empty() {
-            out.push(s.as_str());
-        }
-    }
 }
 
 impl SearchSourceConfig {

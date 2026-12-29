@@ -10,7 +10,7 @@ use deltaring_connector::{build_ureq_agent, RedactedString, TlsConfigSpec};
 use serde_json::{Map, Value};
 use ureq::Agent;
 
-use crate::auth_crypto::base64_decode;
+use crate::auth_crypto::base64_decode_strict;
 use crate::error::LakehouseError;
 use crate::http_sync::{collect_url_secrets, parse_http_url, read_ureq_response, scrub_error_text, HttpResponse};
 
@@ -234,13 +234,9 @@ fn decode_callout_item(v: &Value, expected: CalloutValueKind) -> Option<CalloutV
         CalloutValueKind::Float64 => v.as_f64().filter(|f| f.is_finite()).map(CalloutValue::Float64),
         CalloutValueKind::Int64 => v.as_i64().map(CalloutValue::Int64),
         CalloutValueKind::Utf8View => v.as_str().map(|s| CalloutValue::Utf8(s.to_string())),
-        CalloutValueKind::BinaryView => v.as_str().and_then(|s| {
-            let no_ws: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-            if no_ws.len() % 4 == 1 || no_ws.trim_end_matches('=').contains('=') {
-                return None;
-            }
-            base64_decode(&no_ws).ok().map(CalloutValue::Binary)
-        }),
+        CalloutValueKind::BinaryView => {
+            v.as_str().and_then(|s| base64_decode_strict(s).ok().map(CalloutValue::Binary))
+        }
     }
 }
 

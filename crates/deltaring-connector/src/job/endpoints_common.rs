@@ -4,7 +4,38 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::model::ConnectorError;
 use crate::schema_planner::DropColumnPolicy;
+
+pub(crate) fn d_conn_ms() -> u64 { 5_000 }
+pub(crate) fn d_io_ms_10s() -> u64 { 10_000 }
+pub(crate) fn d_io_ms_30s() -> u64 { 30_000 }
+pub(crate) fn d_io_ms_60s() -> u64 { 60_000 }
+
+pub(crate) fn push_opt_secret<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
+    if let Some(ref s) = opt {
+        if !s.as_str().is_empty() {
+            out.push(s.as_str());
+        }
+    }
+}
+
+/// Validates that `raw` is a well-formed `http://` or `https://` URL with a non-empty host.
+pub(crate) fn validate_http_url_with_scheme(raw: &str, ctx: &str) -> Result<url::Url, ConnectorError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains('\0') {
+        return Err(ConnectorError::InvalidInput(format!("{ctx} URL contains forbidden CR/LF/NUL")));
+    }
+    let parsed = url::Url::parse(trimmed).map_err(|_| {
+        ConnectorError::InvalidInput(format!("{ctx} '{trimmed}' must be a valid 'http://' or 'https://' URL"))
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        return Err(ConnectorError::InvalidInput(format!(
+            "{ctx} '{trimmed}' must start with 'http://' or 'https://' and include a host"
+        )));
+    }
+    Ok(parsed)
+}
 
 /// Credential wrapper that masks its inner secret in `Debug` and `Display`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]

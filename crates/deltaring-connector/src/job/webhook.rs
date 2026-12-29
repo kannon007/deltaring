@@ -10,6 +10,7 @@ use serde::Serialize;
 use ureq::Agent;
 
 use crate::job::config_ext::ObservabilityConfig;
+use crate::job::endpoints_common::validate_http_url_with_scheme;
 use crate::job::http_agent::build_ureq_agent;
 use crate::job::status::JobStatus;
 use crate::model::ConnectorError;
@@ -57,14 +58,7 @@ impl WebhookDispatcher {
             return Ok(Self::disabled());
         };
         let url = raw_url.trim().to_string();
-        let lower = url.to_ascii_lowercase();
-        if !(lower.starts_with("http://") && url.len() > 7)
-            && !(lower.starts_with("https://") && url.len() > 8)
-        {
-            return Err(ConnectorError::InvalidInput(
-                "observability.webhook_url must start with http:// or https://".into(),
-            ));
-        }
+        validate_http_url_with_scheme(&url, "observability.webhook_url")?;
         let timeout = Duration::from_millis(cfg.webhook_timeout_ms.max(100));
         let agent = build_ureq_agent(cfg.tls.as_ref(), timeout, timeout, Some(timeout)).map_err(|e| {
             ConnectorError::InvalidInput(format!("observability webhook TLS/HTTP config invalid: {e}"))

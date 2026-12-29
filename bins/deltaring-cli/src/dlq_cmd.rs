@@ -62,10 +62,6 @@ fn cmd_dlq_list(args: &DlqListArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn csv_escape(s: &str) -> String {
-    format!("\"{}\"", s.replace('"', "\"\""))
-}
-
 fn cmd_dlq_export(args: &DlqExportArgs) -> ExitCode {
     let dlq_dir = match resolve_dlq_dir(&args.target) {
         Ok(d) => d,
@@ -98,24 +94,48 @@ fn cmd_dlq_export(args: &DlqExportArgs) -> ExitCode {
             fs::write(&args.output, out).map_err(|e| e.to_string())
         }
         DlqExportFormat::Csv => {
-            let mut out = String::from(
-                "pipeline_id,table_name,table_ord,epoch_id,source_cursor,error_code,error_column,raw_payload,ts_unix_ms\n",
-            );
-            for r in &rows {
-                out.push_str(&format!(
-                    "{},{},{},{},{},{},{},{},{}\n",
-                    r.pipeline_id,
-                    csv_escape(&r.table_name),
-                    r.table_ord,
-                    r.epoch_id,
-                    csv_escape(r.source_cursor.as_deref().unwrap_or("")),
-                    csv_escape(&r.error_code),
-                    csv_escape(r.error_column.as_deref().unwrap_or("")),
-                    csv_escape(&r.raw_payload),
-                    r.ts_unix_ms
-                ));
+            let mut wtr = match csv::Writer::from_path(&args.output) {
+                Ok(w) => w,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let header = [
+                "pipeline_id",
+                "table_name",
+                "table_ord",
+                "epoch_id",
+                "source_cursor",
+                "error_code",
+                "error_column",
+                "raw_payload",
+                "ts_unix_ms",
+            ];
+            let mut write_res = wtr.write_record(header).map_err(|e| e.to_string());
+            if write_res.is_ok() {
+                for r in &rows {
+                    let pid = r.pipeline_id.to_string();
+                    let tord = r.table_ord.to_string();
+                    let epoch = r.epoch_id.to_string();
+                    let ts = r.ts_unix_ms.to_string();
+                    if let Err(e) = wtr.write_record([
+                        pid.as_str(),
+                        r.table_name.as_str(),
+                        tord.as_str(),
+                        epoch.as_str(),
+                        r.source_cursor.as_deref().unwrap_or(""),
+                        r.error_code.as_str(),
+                        r.error_column.as_deref().unwrap_or(""),
+                        r.raw_payload.as_str(),
+                        ts.as_str(),
+                    ]) {
+                        write_res = Err(e.to_string());
+                        break;
+                    }
+                }
             }
-            fs::write(&args.output, out).map_err(|e| e.to_string())
+            write_res.and_then(|()| wtr.flush().map_err(|e| e.to_string()))
         }
         DlqExportFormat::Parquet => {
             export_dlq_records_to_parquet(&rows, &args.output).map_err(|e| e.to_string())

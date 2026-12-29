@@ -52,39 +52,29 @@ pub fn split_host_port(addr: &str, default_port: u16) -> io::Result<(String, u16
     if trimmed.is_empty() {
         return Err(io::Error::new(ErrorKind::InvalidInput, "empty TCP host:port address"));
     }
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        let (host, after) = rest.split_once(']').ok_or_else(|| {
-            io::Error::new(ErrorKind::InvalidInput, format!("unclosed IPv6 address '{addr}'"))
-        })?;
-        let port = match after.strip_prefix(':') {
-            Some(ps) => ps.parse::<u16>().map_err(|_| {
-                io::Error::new(ErrorKind::InvalidInput, format!("invalid port '{ps}' in '{addr}'"))
-            })?,
-            None if after.is_empty() => default_port,
-            None => {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("invalid IPv6 suffix '{after}' in '{addr}'"),
-                ))
-            }
-        };
-        if host.is_empty() {
-            return Err(io::Error::new(ErrorKind::InvalidInput, format!("empty host in '{addr}'")));
-        }
-        return Ok((host.to_string(), port));
+    if trimmed.matches(':').count() > 1 && !trimmed.starts_with('[') {
+        return Ok((trimmed.to_string(), default_port));
     }
-    if let Some((h, ps)) = trimmed.rsplit_once(':') {
-        if !h.contains(':') {
-            let port = ps.parse::<u16>().map_err(|_| {
-                io::Error::new(ErrorKind::InvalidInput, format!("invalid port '{ps}' in '{addr}'"))
-            })?;
-            if h.is_empty() {
-                return Err(io::Error::new(ErrorKind::InvalidInput, format!("empty host in '{addr}'")));
-            }
-            return Ok((h.to_string(), port));
-        }
+    let parsed = url::Url::parse(&format!("tcp://{trimmed}"))
+        .map_err(|e| io::Error::new(ErrorKind::InvalidInput, format!("invalid host:port '{addr}': {e}")))?;
+    if !parsed.path().is_empty()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("invalid host:port '{addr}'")));
     }
-    Ok((trimmed.to_string(), default_port))
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| io::Error::new(ErrorKind::InvalidInput, format!("empty host in '{addr}'")))?
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, format!("empty host in '{addr}'")));
+    }
+    Ok((host.to_string(), parsed.port().unwrap_or(default_port)))
 }
 
 /// Resolves `host:port` across all returned IPv4/IPv6 addresses (dual-stack fallback), connects

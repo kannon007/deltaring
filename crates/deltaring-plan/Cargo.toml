@@ -7,7 +7,7 @@ license.workspace = true
 
 [features]
 default = ["df-bridge"]
-df-bridge = ["dep:datafusion-common", "dep:datafusion-expr", "dep:datafusion-physical-expr"]
+df-bridge = ["dep:datafusion-common", "dep:datafusion-expr"]
 sql-compiler = ["df-bridge", "dep:datafusion-sql", "dep:datafusion-optimizer"]
 wasm = ["dep:deltaring-wasm"]
 wasm-jit = ["wasm", "deltaring-wasm/jit"]
@@ -36,7 +36,6 @@ sha2.workspace = true
 subtle.workspace = true
 datafusion-common = { workspace = true, optional = true }
 datafusion-expr = { workspace = true, optional = true }
-datafusion-physical-expr = { workspace = true, optional = true }
 datafusion-sql = { workspace = true, optional = true }
 datafusion-optimizer = { workspace = true, optional = true }
 deltaring-wasm = { workspace = true, optional = true }

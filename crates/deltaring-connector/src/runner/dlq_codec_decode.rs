@@ -11,9 +11,8 @@ use std::sync::Arc;
 
 use arrow_array::{
     new_null_array, Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Decimal128Array,
-    Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, Int8Array, LargeBinaryArray, LargeStringArray, RecordBatch, RecordBatchOptions,
-    StringArray, StringViewArray, UInt16Array, UInt32Array, UInt64Array, UInt8Array,
+    Decimal256Array, FixedSizeBinaryArray, Float32Array, Float64Array, LargeBinaryArray,
+    LargeStringArray, RecordBatch, RecordBatchOptions, StringArray, StringViewArray,
 };
 use arrow_buffer::{i256, BooleanBuffer};
 use arrow_cast::{cast_with_options, CastOptions};
@@ -22,7 +21,10 @@ use deltaring_core::{DlqEntry, DlqErrorCode, LazyDlqBuilder};
 use serde_json::{Map, Value};
 
 use crate::model::ConnectorError;
-use crate::runner::coercion_num::{max_decimal_unscaled, parse_exact_scaled_i128};
+use crate::runner::coercion_num::{
+    build_int_array_from_i128, int_target_bounds, max_decimal_unscaled, parse_exact_scaled_digits,
+    parse_exact_scaled_i128,
+};
 use crate::runner::dlq_codec::{decode_hex_or_raw, lookup_case_insensitive};
 use crate::runner::dlq_codec_temporal::{decode_date_or_timestamp_col, decode_time_col};
 
@@ -179,29 +181,9 @@ fn decode_int_col(
     dt: &DataType,
     dlq: &mut LazyDlqBuilder,
 ) -> ArrayRef {
-    let (min_v, max_v) = match dt {
-        DataType::Int8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
-        DataType::Int16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
-        DataType::Int32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
-        DataType::Int64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
-        DataType::UInt8 => (0, i128::from(u8::MAX)),
-        DataType::UInt16 => (0, i128::from(u16::MAX)),
-        DataType::UInt32 => (0, i128::from(u32::MAX)),
-        DataType::UInt64 => (0, i128::from(u64::MAX)),
-        _ => unreachable!(),
-    };
+    let (min_v, max_v) = int_target_bounds(dt).expect("integer DataType");
     let vals = decode_rows_opt(rows, name, dlq, |v| parse_json_int_i128(v, min_v, max_v));
-    match dt {
-        DataType::Int8 => Arc::new(Int8Array::from(vals.into_iter().map(|o| o.map(|v| v as i8)).collect::<Vec<_>>())),
-        DataType::Int16 => Arc::new(Int16Array::from(vals.into_iter().map(|o| o.map(|v| v as i16)).collect::<Vec<_>>())),
-        DataType::Int32 => Arc::new(Int32Array::from(vals.into_iter().map(|o| o.map(|v| v as i32)).collect::<Vec<_>>())),
-        DataType::Int64 => Arc::new(Int64Array::from(vals.into_iter().map(|o| o.map(|v| v as i64)).collect::<Vec<_>>())),
-        DataType::UInt8 => Arc::new(UInt8Array::from(vals.into_iter().map(|o| o.map(|v| v as u8)).collect::<Vec<_>>())),
-        DataType::UInt16 => Arc::new(UInt16Array::from(vals.into_iter().map(|o| o.map(|v| v as u16)).collect::<Vec<_>>())),
-        DataType::UInt32 => Arc::new(UInt32Array::from(vals.into_iter().map(|o| o.map(|v| v as u32)).collect::<Vec<_>>())),
-        DataType::UInt64 => Arc::new(UInt64Array::from(vals.into_iter().map(|o| o.map(|v| v as u64)).collect::<Vec<_>>())),
-        _ => unreachable!(),
-    }
+    build_int_array_from_i128(dt, vals)
 }
 
 fn decode_float_col(
@@ -242,48 +224,12 @@ fn decode_decimal128_col(
 }
 
 fn parse_exact_scaled_i256(raw: &str, precision: u8, target_scale: i8) -> Option<i256> {
-    let s = raw.trim();
-    if s.is_empty() || precision == 0 || precision > 76 {
+    if precision == 0 || precision > 76 {
         return None;
     }
-    let (neg, body) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    let (mant, exp): (&str, i32) = match body.find(['e', 'E']) {
-        Some(pos) => (&body[..pos], body[pos + 1..].parse::<i32>().ok()?),
-        None => (body, 0),
-    };
-    let (int_s, frac_s) = mant.split_once('.').unwrap_or((mant, ""));
-    if (int_s.is_empty() && frac_s.is_empty())
-        || !int_s.bytes().all(|b| b.is_ascii_digit())
-        || !frac_s.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    let shift = i32::from(target_scale)
-        .checked_add(exp)?
-        .checked_sub(i32::try_from(frac_s.len()).ok()?)?;
-    let combined = format!("{int_s}{frac_s}");
-    let digits = combined.trim_start_matches('0');
-    if digits.is_empty() {
+    let (neg, scaled_digits) = parse_exact_scaled_digits(raw, target_scale, usize::from(precision))?;
+    if scaled_digits == "0" {
         return Some(i256::ZERO);
-    }
-    let scaled_digits: String = if shift < 0 {
-        let drop_n = shift.unsigned_abs() as usize;
-        if drop_n >= digits.len() || digits[digits.len() - drop_n..].bytes().any(|b| b != b'0') {
-            return None;
-        }
-        digits[..digits.len() - drop_n].to_string()
-    } else {
-        let sh = shift as usize;
-        if digits.len().saturating_add(sh) > usize::from(precision) {
-            return None;
-        }
-        format!("{digits}{}", "0".repeat(sh))
-    };
-    if scaled_digits.len() > usize::from(precision) {
-        return None;
     }
     let signed = if neg { format!("-{scaled_digits}") } else { scaled_digits };
     i256::from_string(&signed)

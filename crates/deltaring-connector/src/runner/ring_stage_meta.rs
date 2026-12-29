@@ -15,13 +15,8 @@ use arrow_schema::Schema;
 use deltaring_core::{frame_flags, DeltaBatch, DlqErrorCode, FrameEnvelope};
 
 use crate::model::{ChangelogBatch, ConnectorError};
+use crate::runner::coercion::lookup_source_col_index;
 use crate::runner::dlq_store::DlqOriginStage;
-
-fn find_schema_col_index(schema: &Schema, name: &str) -> Option<usize> {
-    schema.column_with_name(name).map(|(i, _)| i).or_else(|| {
-        schema.fields().iter().position(|f| f.name().eq_ignore_ascii_case(name))
-    })
-}
 
 const MAX_ALIGNMENT_FRONTIER: usize = 64;
 const MAX_ALIGNMENT_STATES: usize = 262_144;
@@ -72,7 +67,7 @@ pub(crate) fn validate_partial_mask_batches(
             .chain(watermark_col)
             .filter(|col_name| !is_enriched_out(col_name));
         for col_name in enricher_inputs.iter().map(String::as_str).chain(post_enrich_reads) {
-            if let Some(idx) = find_schema_col_index(schema.as_ref(), col_name) {
+            if let Some(idx) = lookup_source_col_index(schema.as_ref(), col_name, false) {
                 if mask.get(idx) == Some(&false) {
                     return Err(ConnectorError::PreflightRejected(format!(
                         "partial-column CDC update omitted column '{col_name}' \
@@ -104,7 +99,7 @@ pub(crate) fn map_changed_cols_mask(
                 if enricher_output_col.is_some_and(|col| out_f.name().eq_ignore_ascii_case(col)) {
                     return true;
                 }
-                find_schema_col_index(in_schema, out_f.name())
+                lookup_source_col_index(in_schema, out_f.name(), false)
                     .is_none_or(|si| sm.get(si).copied().unwrap_or(true))
             })
             .collect(),

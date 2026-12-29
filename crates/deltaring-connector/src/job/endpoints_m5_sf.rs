@@ -6,7 +6,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::job::endpoints_common::{DropPolicySpec, RedactedString};
+use crate::job::endpoints_common::{
+    d_conn_ms, d_io_ms_60s as d_io_ms, push_opt_secret as push_opt, DropPolicySpec, RedactedString,
+};
 use crate::job::s3_spec::S3EndpointSpec;
 use crate::job::tls_config::{validate_opt_tls_http_url, TlsConfigSpec};
 use crate::model::ConnectorError;
@@ -14,8 +16,6 @@ use crate::model::ConnectorError;
 fn d_public_schema() -> String { "PUBLIC".into() }
 fn d_split_rows() -> usize { 100_000 }
 fn d_max_sql_rows() -> usize { 4_096 }
-fn d_conn_ms() -> u64 { 5_000 }
-fn d_io_ms() -> u64 { 60_000 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,14 +97,6 @@ pub struct SnowflakeSinkConfig {
     pub io_timeout_ms: u64,
     #[serde(default)]
     pub tls: Option<TlsConfigSpec>,
-}
-
-fn push_opt<'a>(opt: &'a Option<RedactedString>, out: &mut Vec<&'a str>) {
-    if let Some(ref s) = opt {
-        if !s.as_str().is_empty() {
-            out.push(s.as_str());
-        }
-    }
 }
 
 fn is_snowflake_region_segment(seg: &str) -> bool {

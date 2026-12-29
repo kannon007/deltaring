@@ -32,6 +32,8 @@ pub mod http_callout;
 pub mod http_sink;
 pub mod http_sync;
 pub mod scram;
+#[cfg(any(feature = "lakehouse", feature = "search"))]
+pub(crate) mod sigv4;
 #[cfg(feature = "cloud_dw")]
 pub mod snowflake;
 pub mod tcp_util;
@@ -120,10 +122,12 @@ pub use mongodb::{
     batch_to_mongo_bulk_ops, batch_to_mongo_bulk_ops_multi, canonical_id_to_json_value,
     decode_mongo_docs_to_batch, extract_canonical_id, infer_mongo_arrow_schema,
     mongo_sink_capabilities, mongo_source_capabilities, serve_mongo_sidecar_loop,
-    validate_mongo_cdc_preflight, validate_mongo_cdc_preflight_for_target, InMemoryMongoBackend,
+    validate_mongo_cdc_preflight, validate_mongo_cdc_preflight_for_target,
     MongoBulkOp, MongoChangeOp, MongoChangeRecord, MongoCollectionBackend, MongoSchemaMode,
     MongoSidecarConnector, MONGO_LEDGER_COLLECTION,
 };
+#[cfg(all(feature = "mongodb", any(test, feature = "test-utils")))]
+pub use mongodb::InMemoryMongoBackend;
 
 #[cfg(feature = "mysql")]
 pub use mysql::{

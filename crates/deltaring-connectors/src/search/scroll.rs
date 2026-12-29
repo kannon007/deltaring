@@ -11,6 +11,7 @@
 use arrow_schema::SchemaRef;
 use deltaring_connector::ConnectorError;
 use deltaring_core::DeltaBatch;
+use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::http_sync::{uri_encode_component, HttpMethod};
@@ -67,106 +68,18 @@ fn close_scroll(client: &SearchHttpClient, scroll_id: &str) {
     }
 }
 
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && b[*i].is_ascii_whitespace() {
-        *i += 1;
-    }
+#[derive(Deserialize)]
+struct RawScrollResp {
+    #[serde(default, rename = "_scroll_id")]
+    scroll_id: Option<String>,
 }
 
-fn scan_str_end(b: &[u8], start: usize) -> Option<usize> {
-    if b.get(start) != Some(&b'"') {
-        return None;
-    }
-    let (mut i, mut esc) = (start + 1, false);
-    while i < b.len() {
-        let c = b[i];
-        if esc {
-            esc = false;
-        } else if c == b'\\' {
-            esc = true;
-        } else if c == b'"' {
-            return Some(i + 1);
-        }
-        i += 1;
-    }
-    None
-}
-
-fn scan_val_end(b: &[u8], start: usize) -> Option<usize> {
-    match b.get(start) {
-        Some(b'"') => scan_str_end(b, start),
-        Some(b'{' | b'[') => {
-            let (mut i, mut depth) = (start, 0usize);
-            while i < b.len() {
-                match b[i] {
-                    b'"' => i = scan_str_end(b, i)?,
-                    b'{' | b'[' => {
-                        depth += 1;
-                        if depth > 64 {
-                            return None;
-                        }
-                        i += 1;
-                    }
-                    b'}' | b']' => {
-                        depth = depth.checked_sub(1)?;
-                        i += 1;
-                        if depth == 0 {
-                            return Some(i);
-                        }
-                    }
-                    _ => i += 1,
-                }
-            }
-            None
-        }
-        Some(_) => {
-            let mut i = start;
-            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
-                i += 1;
-            }
-            (i > start).then_some(i)
-        }
-        None => None,
-    }
-}
-
-/// Zero-DOM top-level extractor for `_scroll_id` from an ES/OpenSearch `_search` response.
+/// Top-level extractor for `_scroll_id` from an ES/OpenSearch `_search` response.
 pub(super) fn extract_scroll_id(raw: &str) -> Option<String> {
-    let (b, mut i) = (raw.as_bytes(), 0usize);
-    skip_ws(b, &mut i);
-    if b.get(i) != Some(&b'{') {
-        return None;
-    }
-    i += 1;
-    skip_ws(b, &mut i);
-    if b.get(i) == Some(&b'}') {
-        return None;
-    }
-    loop {
-        skip_ws(b, &mut i);
-        let ke = scan_str_end(b, i)?;
-        let key = &raw[i + 1..ke - 1];
-        i = ke;
-        skip_ws(b, &mut i);
-        if b.get(i) != Some(&b':') {
-            return None;
-        }
-        i += 1;
-        skip_ws(b, &mut i);
-        let ve = scan_val_end(b, i)?;
-        if key == "_scroll_id" {
-            return serde_json::from_str::<String>(raw[i..ve].trim())
-                .ok()
-                .filter(|s| !s.is_empty());
-        }
-        i = ve;
-        skip_ws(b, &mut i);
-        match b.get(i) {
-            Some(b',') => i += 1,
-            Some(b'}') => return None,
-            _ => return None,
-        }
-    }
+    serde_json::from_str::<RawScrollResp>(raw)
+        .ok()
+        .and_then(|r| r.scroll_id)
+        .filter(|s| !s.is_empty())
 }
 
 pub(super) struct ScrollPageParams<'a> {

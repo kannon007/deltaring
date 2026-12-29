@@ -133,15 +133,13 @@ pub(crate) fn pick_multipart_boundary(meta: &[u8], payload: &[u8]) -> String {
         let h = deterministic_hash64(&seed);
         let candidate = format!("deltaring_bq_{h:016x}_{seq:x}");
         let needle = candidate.as_bytes();
-        if !bytes_contains(meta, needle) && !bytes_contains(payload, needle) {
+        if memchr::memmem::find(meta, needle).is_none()
+            && memchr::memmem::find(payload, needle).is_none()
+        {
             return candidate;
         }
         salt = salt.wrapping_add(0x9e37_79b9_7f4a_7c15);
     }
-}
-
-fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.len() >= needle.len() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Aligns a BigQuery resumable chunk size to a non-zero multiple of `256 KiB`.

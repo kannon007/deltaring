@@ -6,8 +6,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use arrow_array::{RecordBatch, UInt8Array};
-use deltaring_connector::{ChangelogBatch, ConnectorError, RowKind, ORDERED_OP_COLUMN};
+use deltaring_connector::ConnectorError;
 use serde_json::Value;
 
 use crate::http_sync::HttpMethod;
@@ -42,57 +41,6 @@ impl LaneBuilder {
             self.cur_ids.clear();
         }
     }
-}
-
-#[inline]
-pub(super) fn fnv1a_64(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    h
-}
-
-pub(super) fn extract_ordered_signs(
-    cb: &ChangelogBatch,
-) -> Result<Option<(RecordBatch, Vec<i8>, u64)>, ConnectorError> {
-    let (src, nrows) = (&cb.batch.payload, cb.batch.payload.num_rows());
-    if nrows == 0 {
-        return Ok(None);
-    }
-    let op_idx = src.schema().index_of(ORDERED_OP_COLUMN).ok();
-    let op_arr = op_idx.and_then(|i| src.column(i).as_any().downcast_ref::<UInt8Array>());
-    let (mut signs, mut count) = (Vec::with_capacity(nrows), 0u64);
-    for r in 0..nrows {
-        let s = if !cb.batch.is_row_valid(r) {
-            0
-        } else if let Some(ref zw) = cb.batch.z_weights {
-            if zw[r] > 0 { 1 } else if zw[r] < 0 { -1 } else { 0 }
-        } else if let Some(ref rk) = cb.row_kinds {
-            match rk[r] {
-                k if k == RowKind::Insert as u8 || k == RowKind::UpdateAfter as u8 => 1,
-                k if k == RowKind::UpdateBefore as u8 || k == RowKind::Delete as u8 => -1,
-                _ => 0,
-            }
-        } else if let Some(arr) = op_arr {
-            if arr.value(r) == 1 { -1 } else { 1 }
-        } else {
-            1
-        };
-        signs.push(s);
-        if s != 0 {
-            count += 1;
-        }
-    }
-    if count == 0 {
-        return Ok(None);
-    }
-    let base = match op_idx {
-        Some(di) => src.project(&(0..src.num_columns()).filter(|&i| i != di).collect::<Vec<_>>())?,
-        None => src.clone(),
-    };
-    Ok(Some((base, signs, count)))
 }
 
 pub(super) fn send_bulk_chunk_with_retry(

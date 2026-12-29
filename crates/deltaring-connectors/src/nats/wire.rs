@@ -1,12 +1,12 @@
 //! Pure Safe-Rust Synchronous Core NATS Text Wire Transport (`nats::wire`).
 //!
-//! Built atop [`connect_sync_tcp`], [`SyncTransport`], and [`BufferedTransport`] (64 KiB
-//! `BufReader` attached strictly post-STARTTLS upgrade) with zero `tokio` and zero extra crates.
+//! Built atop [`connect_sync_tcp`], [`SyncTransport`], and `BufReader<SyncTransport>` (attached
+//! strictly post-STARTTLS upgrade) with zero `tokio` and zero extra crates.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
 use deltaring_connector::{
@@ -16,7 +16,7 @@ use deltaring_connector::{
 use serde::{Deserialize, Serialize};
 
 use crate::tcp_util::{connect_sync_tcp, split_host_port};
-use crate::tls_transport::{BufferedTransport, SyncTransport};
+use crate::tls_transport::{SyncTransport, DEFAULT_READ_BUF_BYTES};
 
 const DEFAULT_NATS_PORT: u16 = 4222;
 const MAX_CONTROL_LINE_BYTES: usize = 64 * 1024;
@@ -145,7 +145,7 @@ pub fn append_hpub_frame(
 }
 
 pub struct NatsWireConn {
-    io: BufferedTransport, server_info: NatsServerInfo, io_timeout: Duration, line_buf: Vec<u8>,
+    io: BufReader<SyncTransport>, server_info: NatsServerInfo, io_timeout: Duration, line_buf: Vec<u8>,
 }
 
 impl NatsWireConn {
@@ -167,7 +167,7 @@ impl NatsWireConn {
         let mut tcp = connect_sync_tcp(&host, port, opts.connect_timeout, opts.io_timeout)
             .map_err(|e| ConnectorError::Transport(format!("NATS TCP connect {host}:{port}: {e}")))?;
         let mut info_line = Vec::with_capacity(512);
-        read_line_crlf(&mut tcp, &mut info_line, false)?;
+        read_info_line_unbuffered(&mut tcp, &mut info_line)?;
         let info = parse_info_line(&info_line)?;
         let tls_spec = resolve_tls_spec(opts.tls.as_ref(), &info, force_tls)?;
         let use_tls = tls_spec.is_some();
@@ -176,26 +176,16 @@ impl NatsWireConn {
                 .map_err(|e| ConnectorError::Transport(format!("NATS STARTTLS {host}:{port}: {e}")))?,
             None => SyncTransport::plain(tcp),
         };
-        let mut conn = Self {
-            io: BufferedTransport::new(transport), server_info: info,
-            io_timeout: opts.io_timeout, line_buf: Vec::with_capacity(512),
-        };
+        let mut conn = Self { io: BufReader::with_capacity(DEFAULT_READ_BUF_BYTES, transport), server_info: info, io_timeout: opts.io_timeout, line_buf: Vec::with_capacity(512) };
         conn.send_connect_and_handshake(opts, use_tls)?;
         Ok(conn)
     }
-
     fn send_connect_and_handshake(&mut self, opts: &NatsConnectOptions, use_tls: bool) -> Result<(), ConnectorError> {
+        let req_opt = |v: &Option<String>, msg: &str| v.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput(msg.into()));
         let (user, pass, auth_token) = match opts.auth_mode {
             NatsAuthMode::None => (None, None, None),
-            NatsAuthMode::UserPass => (
-                Some(opts.user.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput("NATS user_pass requires user".into()))?),
-                Some(opts.password.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput("NATS user_pass requires password".into()))?),
-                None,
-            ),
-            NatsAuthMode::Token => (
-                None, None,
-                Some(opts.token.as_deref().filter(|s| !s.is_empty()).ok_or_else(|| ConnectorError::InvalidInput("NATS token auth requires token".into()))?),
-            ),
+            NatsAuthMode::UserPass => (Some(req_opt(&opts.user, "NATS user_pass requires user")?), Some(req_opt(&opts.password, "NATS user_pass requires password")?), None),
+            NatsAuthMode::Token => (None, None, Some(req_opt(&opts.token, "NATS token auth requires token")?)),
         };
         let payload = ConnectPayload {
             verbose: false, pedantic: false, tls_required: use_tls, headers: true, no_responders: true,
@@ -208,14 +198,13 @@ impl NatsWireConn {
     }
 
     pub fn server_info(&self) -> &NatsServerInfo { &self.server_info }
-    pub fn is_tls(&self) -> bool { self.io.is_tls() }
+    pub fn is_tls(&self) -> bool { self.io.get_ref().is_tls() }
     pub fn io_timeout(&self) -> Duration { self.io_timeout }
 
     pub fn write_raw_and_flush(&mut self, data: &[u8]) -> Result<(), ConnectorError> {
-        self.io.write_all(data).and_then(|()| self.io.flush())
+        self.io.get_mut().write_all(data).and_then(|()| self.io.get_mut().flush())
             .map_err(|e| ConnectorError::Transport(format!("NATS write failed: {e}")))
     }
-
     pub fn ping(&mut self) -> Result<(), ConnectorError> { self.write_raw_and_flush(b"PING\r\n")?; self.wait_for_pong() }
     pub fn sub(&mut self, subject: &str, sid: u64, auto_unsub: Option<u64>) -> Result<(), ConnectorError> {
         let mut buf = Vec::with_capacity(subject.len() + 48);
@@ -271,9 +260,9 @@ impl NatsWireConn {
 
     pub fn read_frame(&mut self, idle_timeout: Option<Duration>) -> Result<Option<NatsFrame>, ConnectorError> {
         let custom_to = idle_timeout.is_some();
-        if let Some(d) = idle_timeout { let _ = self.io.set_read_timeout(Some(d.max(Duration::from_millis(1)))); }
+        if let Some(d) = idle_timeout { let _ = self.io.get_ref().set_read_timeout(Some(d.max(Duration::from_millis(1)))); }
         let got_line = read_line_crlf(&mut self.io, &mut self.line_buf, custom_to);
-        if custom_to { let _ = self.io.set_read_timeout(Some(self.io_timeout)); }
+        if custom_to { let _ = self.io.get_ref().set_read_timeout(Some(self.io_timeout)); }
         if !got_line? { return Ok(None); }
         let line = std::str::from_utf8(&self.line_buf).map_err(|_| ConnectorError::Protocol("non-UTF8 NATS line".into()))?.trim_end();
         if line.eq_ignore_ascii_case("PING") { return Ok(Some(NatsFrame::Ping)); }
@@ -337,13 +326,12 @@ fn parse_nats_headers(raw: &[u8]) -> Result<ParsedNatsHeaders, ConnectorError> {
     let mut lines = text.split("\r\n");
     let first = lines.next().unwrap_or("");
     let rest = first.strip_prefix("NATS/1.0").ok_or_else(|| ConnectorError::Protocol(format!("bad NATS header '{first}'")))?.trim();
-    let (mut status, mut desc) = (None, None);
+    let (mut status, mut desc, mut headers) = (None, None, Vec::new());
     if !rest.is_empty() {
         let mut sp = rest.splitn(2, char::is_whitespace);
         status = sp.next().and_then(|s| s.parse::<u16>().ok());
         desc = sp.next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     }
-    let mut headers = Vec::new();
     for line in lines.filter(|l| !l.is_empty()) {
         if let Some((k, v)) = line.split_once(':') {
             let (kt, vt) = (k.trim(), v.trim());
@@ -354,18 +342,30 @@ fn parse_nats_headers(raw: &[u8]) -> Result<ParsedNatsHeaders, ConnectorError> {
     }
     Ok((status, desc, headers))
 }
-
-fn read_line_crlf<R: Read>(r: &mut R, out: &mut Vec<u8>, allow_idle_timeout: bool) -> Result<bool, ConnectorError> {
+fn read_info_line_unbuffered<R: Read>(r: &mut R, out: &mut Vec<u8>) -> Result<(), ConnectorError> {
+    // Strictly pre-STARTTLS so handshake bytes are never over-read by a BufReader.
     out.clear();
     let mut b = [0u8; 1];
     loop {
         match r.read(&mut b) {
             Ok(0) => return Err(ConnectorError::Transport("NATS server closed connection (EOF)".into())),
-            Ok(_) => {
-                out.push(b[0]);
-                if out.len() > MAX_CONTROL_LINE_BYTES { return Err(ConnectorError::Protocol("NATS line > 64 KiB".into())); }
-                if out.ends_with(b"\r\n") { out.truncate(out.len() - 2); return Ok(true); }
-            }
+            Ok(_) if out.len() >= MAX_CONTROL_LINE_BYTES => return Err(ConnectorError::Protocol("NATS line > 64 KiB".into())),
+            Ok(_) => { out.push(b[0]); if out.ends_with(b"\r\n") { out.truncate(out.len() - 2); return Ok(()); } }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(ConnectorError::Transport(format!("NATS read failed: {e}"))),
+        }
+    }
+}
+fn read_line_crlf<R: BufRead>(r: &mut R, out: &mut Vec<u8>, allow_idle_timeout: bool) -> Result<bool, ConnectorError> {
+    out.clear();
+    loop {
+        let rem = (MAX_CONTROL_LINE_BYTES + 1).saturating_sub(out.len()) as u64;
+        match r.by_ref().take(rem).read_until(b'\n', out) {
+            Ok(0) => return Err(ConnectorError::Transport("NATS server closed connection (EOF)".into())),
+            Ok(_) if out.len() > MAX_CONTROL_LINE_BYTES => return Err(ConnectorError::Protocol("NATS line > 64 KiB".into())),
+            Ok(_) if out.ends_with(b"\r\n") => { out.truncate(out.len() - 2); return Ok(true); }
+            Ok(_) if out.ends_with(b"\n") => continue,
+            Ok(_) => return Err(ConnectorError::Transport("NATS server closed connection (EOF)".into())),
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) if allow_idle_timeout && out.is_empty() && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => return Ok(false),
             Err(e) => return Err(ConnectorError::Transport(format!("NATS read failed: {e}"))),

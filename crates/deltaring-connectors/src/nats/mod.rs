@@ -135,18 +135,11 @@ pub(crate) fn sink_op_to_changelog(
                     "NatsJetStreamSink requires CdcJson format for OrderedChangelog (accepts_ordered_op_stream = false)".into(),
                 ));
             }
-            if let Some(m) = cb.changed_cols_mask.as_deref() {
-                let ncols = cb.batch.payload.num_columns();
-                let has_op = cb.batch.payload.schema().index_of(ORDERED_OP_COLUMN).is_ok();
-                if m.len() != ncols && !(has_op && m.len() + 1 == ncols) {
-                    return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-                }
-                if m.iter().any(|&c| !c) {
-                    return Err(ConnectorError::InvalidInput(
-                        "NatsJetStreamSink does not support partial-column masks (supports_partial_column_update = false)".into(),
-                    ));
-                }
-            }
+            let mask = cb.changed_cols_mask.as_deref();
+            let ncols = cb.batch.payload.num_columns();
+            let has_op = cb.batch.payload.schema().index_of(ORDERED_OP_COLUMN).is_ok();
+            let expected = if has_op && mask.is_some_and(|m| m.len() + 1 == ncols) { ncols - 1 } else { ncols };
+            crate::common_util::validate_full_column_mask(mask, expected, "NatsJetStreamSink")?;
             strip_ordered_op(cb, pid, ep)
         }
         SinkWriteOp::Upsert { .. } => Err(ConnectorError::InvalidInput(

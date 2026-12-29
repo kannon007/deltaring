@@ -18,13 +18,14 @@ use deltaring_connector::{
 use deltaring_core::DlqErrorCode;
 use serde::{Deserialize, Serialize};
 
+use crate::common_util::write_json_escaped_str;
 use crate::formats::columnar::RowBatchBuilder;
 
 use super::client::{RedisClient, RedisClientConfig};
 use super::cluster::{parse_cluster_redirect, ClusterRedirect, RedisSession};
 use super::codec::{
     append_resp_cell, default_stream_schema, parse_stream_op, parse_xread_stream_blocks,
-    schema_col_map, write_json_escaped,
+    schema_col_map,
 };
 use super::resp::{encode_command_strs, RespValue};
 
@@ -264,9 +265,9 @@ impl RedisCdcStream {
                 if let Some(ref mut pj) = payload_json {
                     if pj_emitted > 0 { pj.push(b','); }
                     pj_emitted += 1;
-                    write_json_escaped(pj, fname);
+                    write_json_escaped_str(pj, fname);
                     pj.push(b':');
-                    match fv_str { Some(s) => write_json_escaped(pj, s), None => pj.extend_from_slice(b"null") }
+                    match fv_str { Some(s) => write_json_escaped_str(pj, s), None => pj.extend_from_slice(b"null") }
                 }
                 if fname == self.cfg.op_field {
                     let (w, k) = parse_stream_op(fv_str.unwrap_or(""));

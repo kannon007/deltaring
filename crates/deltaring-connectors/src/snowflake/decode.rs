@@ -3,15 +3,13 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Write as _;
-use std::sync::Arc;
 
-use arrow_array::{RecordBatch, RecordBatchOptions};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use deltaring_connector::ConnectorError;
-use deltaring_core::{civil_from_days, DeltaBatch, DlqErrorCode, FrameEnvelope, LazyDlqBuilder};
+use deltaring_core::{civil_from_days, DeltaBatch, DlqErrorCode};
 
-use crate::formats::columnar::ColumnBuilder;
-use crate::snowflake::sql::escape_sql_string;
+use crate::formats::columnar::{ColumnBuilder, RowBatchBuilder};
+use crate::snowflake::sql::{escape_sql_string, quote_snowflake_ident};
 
 fn is_valid_decimal_literal(s: &str) -> bool {
     let body = s.strip_prefix(['+', '-']).unwrap_or(s);
@@ -196,15 +194,10 @@ pub fn decode_sf_rows_to_delta_batch(
     seq: u32,
 ) -> Result<DeltaBatch, ConnectorError> {
     let ncols = schema.fields().len();
-    let mut builders: Vec<ColumnBuilder> = schema
-        .fields()
-        .iter()
-        .map(|f| ColumnBuilder::new(f.data_type(), rows.len()))
-        .collect::<Result<_, _>>()?;
-    let mut dlq = LazyDlqBuilder::new(rows.len());
+    let mut builder = RowBatchBuilder::new(schema, rows.len())?;
     for (r_idx, row) in rows.iter().enumerate() {
         let mut dirty = row.len() != ncols;
-        for (c_idx, b) in builders.iter_mut().enumerate() {
+        for (c_idx, b) in builder.cols.iter_mut().enumerate() {
             match row.get(c_idx).and_then(|c| c.as_deref()) {
                 None => b.append_null(),
                 Some(raw) => {
@@ -214,29 +207,13 @@ pub fn decode_sf_rows_to_delta_batch(
                 }
             }
         }
+        builder.rows += 1;
         if dirty {
-            dlq.mark_dirty(r_idx, DlqErrorCode::ParseError);
+            builder.dlq_indices.push((r_idx, DlqErrorCode::ParseError));
         }
     }
-    let (mut arrays, mut out_fields) = (Vec::with_capacity(ncols), Vec::with_capacity(ncols));
-    for (f, b) in schema.fields().iter().zip(builders) {
-        let arr = b.finish();
-        let nullable = f.is_nullable() || arr.null_count() > 0;
-        out_fields.push(Arc::new(
-            Field::new(f.name(), arr.data_type().clone(), nullable).with_metadata(f.metadata().clone()),
-        ));
-        arrays.push(arr);
-    }
-    let out_schema = Arc::new(Schema::new_with_metadata(out_fields, schema.metadata().clone()));
-    let payload = RecordBatch::try_new_with_options(
-        out_schema,
-        arrays,
-        &RecordBatchOptions::new().with_row_count(Some(rows.len())),
-    )?;
-    let (dlq_mask, dlq_entries) = dlq.finish();
-    let env = FrameEnvelope::new_data(pipeline_id, 1, 0, epoch_id, 0, seq, rows.len() as u32);
-    let mut db = DeltaBatch::try_new(env, payload, dlq_mask, None)?;
-    db.dlq_entries = dlq_entries;
+    let mut db = builder.finish(pipeline_id, 1, epoch_id, 0, None, None)?.batch;
+    db.envelope.schema_ver = seq;
     Ok(db)
 }
 
@@ -303,4 +280,48 @@ fn append_sf_cell(builder: &mut ColumnBuilder, raw: &str) -> bool {
         }
         _ => builder.append_str(raw),
     }
+}
+
+/// Formats a Snowflake table reference with optional snapshot time-travel (`AT(TIMESTAMP => ...)`).
+pub(crate) fn sf_snapshot_table_expr(fq_table: &str, snap_ms: Option<i64>) -> String {
+    match snap_ms {
+        Some(ms) => format!("{fq_table} AT(TIMESTAMP => TO_TIMESTAMP_LTZ({ms}, 3))"),
+        None => fq_table.to_string(),
+    }
+}
+
+pub(crate) fn build_sf_tie_sql(
+    fq_table: &str, snap_ms: Option<i64>, q_wm: &str, hi_lit: &str, pk_cols: &[String],
+) -> String {
+    let pk_sel = pk_cols.iter().map(|c| quote_snowflake_ident(c)).collect::<Vec<_>>().join(", ");
+    let pk_ord = pk_cols.iter().map(|c| format!("{} DESC", quote_snowflake_ident(c))).collect::<Vec<_>>().join(", ");
+    format!(
+        "SELECT COUNT(*) OVER () AS \"_dr_tie_cnt\", {pk_sel} FROM {} WHERE {q_wm} = {hi_lit} ORDER BY {pk_ord} LIMIT 1",
+        sf_snapshot_table_expr(fq_table, snap_ms)
+    )
+}
+
+pub(crate) fn parse_sf_tie_row(rows: &[Vec<Option<String>>]) -> (Option<u64>, Option<Vec<String>>) {
+    match rows.first() {
+        Some(row) => (
+            row.first().and_then(|c| c.as_deref()).and_then(|s| s.trim().parse::<u64>().ok()),
+            (row.len() > 1).then(|| row[1..].iter().map(|c| c.clone().unwrap_or_default()).collect()),
+        ),
+        None => (None, None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_sf_incremental_select(
+    cols: &str, fq_table: &str, snap_ms: Option<i64>, wm_col: &str, q_wm: &str,
+    pks: &[String], lo_lit: Option<&str>, hi_lit: Option<&str>,
+) -> String {
+    let mut preds = Vec::new();
+    let lo_op = if pks.is_empty() { ">" } else { ">=" };
+    if let Some(lo) = lo_lit { preds.push(format!("{q_wm} {lo_op} {lo}")); }
+    if let Some(hi) = hi_lit { preds.push(format!("{q_wm} <= {hi}")); }
+    let where_sql = if preds.is_empty() { String::new() } else { format!(" WHERE {}", preds.join(" AND ")) };
+    let mut ord = vec![format!("{q_wm} ASC")];
+    for pk in pks { if !pk.eq_ignore_ascii_case(wm_col) { ord.push(format!("{} ASC", quote_snowflake_ident(pk))); } }
+    format!("SELECT {cols} FROM {}{where_sql} ORDER BY {}", sf_snapshot_table_expr(fq_table, snap_ms), ord.join(", "))
 }

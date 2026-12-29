@@ -19,9 +19,12 @@ use deltaring_connector::{
     extract_logical_type, with_logical_type, ColumnEvolution, ConnectorError, LogicalType, RowKind,
 };
 use deltaring_core::{format_decimal128, DeltaBatch, FrameEnvelope};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Map, Value};
 
 use crate::auth_crypto::base64_encode;
+use crate::common_util::write_json_escaped_str;
 use crate::formats::columnar::{write_arrow_cell_json, write_arrow_cell_text};
 use crate::formats::{JsonlCodec, StreamFormatCodec};
 
@@ -118,25 +121,6 @@ pub(crate) fn count_mapping_properties(body: &[u8], index: &str) -> Result<usize
     Ok(es_mapping_response_to_arrow_schema(body, index, false)?.fields().len())
 }
 
-pub(crate) fn write_json_escaped(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""), '\\' => out.extend_from_slice(b"\\\\"),
-            '\x08' => out.extend_from_slice(b"\\b"), '\x0c' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"), '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                let mut tmp = String::new();
-                let _ = write!(&mut tmp, "\\u{:04x}", c as u32);
-                out.extend_from_slice(tmp.as_bytes());
-            }
-            c => { let mut buf = [0u8; 4]; out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()); }
-        }
-    }
-    out.push(b'"');
-}
-
 /// Extracts deterministic document `_id` from PK/ID columns or `{fallback_prefix}_{row_seq}`.
 pub(crate) fn extract_doc_id(
     rb: &RecordBatch, id_cols: &[usize], delim: &str, row: usize,
@@ -160,9 +144,9 @@ pub(crate) fn write_bulk_action_line(out: &mut Vec<u8>, op: &str, index: &str, d
     out.extend_from_slice(b"{\"");
     out.extend_from_slice(op.as_bytes());
     out.extend_from_slice(b"\":{\"_index\":");
-    write_json_escaped(out, index);
+    write_json_escaped_str(out, index);
     out.extend_from_slice(b",\"_id\":");
-    write_json_escaped(out, doc_id);
+    write_json_escaped_str(out, doc_id);
     out.extend_from_slice(b"}}\n");
 }
 
@@ -170,9 +154,9 @@ fn write_es_cell_json(out: &mut Vec<u8>, arr: &dyn Array, row: usize) -> Result<
     if arr.is_null(row) { out.extend_from_slice(b"null"); return Ok(()); }
     match arr.data_type() {
         DataType::Decimal128(_, scale) => out.extend_from_slice(format_decimal128(arr.as_any().downcast_ref::<Decimal128Array>().unwrap().value(row), *scale).as_bytes()),
-        DataType::BinaryView => write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
-        DataType::Binary => write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
-        DataType::LargeBinary => write_json_escaped(out, &base64_encode(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
+        DataType::BinaryView => write_json_escaped_str(out, &base64_encode(arr.as_any().downcast_ref::<BinaryViewArray>().unwrap().value(row))),
+        DataType::Binary => write_json_escaped_str(out, &base64_encode(arr.as_any().downcast_ref::<BinaryArray>().unwrap().value(row))),
+        DataType::LargeBinary => write_json_escaped_str(out, &base64_encode(arr.as_any().downcast_ref::<LargeBinaryArray>().unwrap().value(row))),
         _ => write_arrow_cell_json(out, arr, row)?,
     }
     Ok(())
@@ -188,7 +172,7 @@ pub(crate) fn write_arrow_doc_json(
         let name = schema.field(c).name();
         if skip_meta_id && name == "_id" { continue; }
         if emitted > 0 { out.push(b','); }
-        write_json_escaped(out, name);
+        write_json_escaped_str(out, name);
         out.push(b':');
         write_es_cell_json(out, rb.column(c).as_ref(), row)?;
         emitted += 1;
@@ -219,105 +203,46 @@ pub(crate) struct SearchHitSlice<'a> {
     pub(crate) sort_raw: Option<&'a str>,
 }
 
-fn skip_ws(b: &[u8], i: &mut usize) { while *i < b.len() && b[*i].is_ascii_whitespace() { *i += 1; } }
-
-fn scan_str_end(b: &[u8], start: usize) -> Result<usize, ()> {
-    if b.get(start) != Some(&b'"') { return Err(()); }
-    let (mut i, mut esc) = (start + 1, false);
-    while i < b.len() {
-        let c = b[i];
-        if esc { esc = false; } else if c == b'\\' { esc = true; } else if c == b'"' { return Ok(i + 1); }
-        i += 1;
-    }
-    Err(())
+#[derive(Deserialize)]
+struct RawSearchResp<'a> {
+    #[serde(default)]
+    pit_id: Option<String>,
+    #[serde(default, borrow)]
+    hits: Option<RawHitsOuter<'a>>,
 }
 
-fn scan_val_end(b: &[u8], start: usize) -> Result<usize, ()> {
-    match b.get(start) {
-        Some(b'"') => scan_str_end(b, start),
-        Some(b'{' | b'[') => {
-            let (mut i, mut depth) = (start, 0usize);
-            while i < b.len() {
-                match b[i] {
-                    b'"' => i = scan_str_end(b, i)?,
-                    b'{' | b'[' => { depth += 1; if depth > 64 { return Err(()); } i += 1; }
-                    b'}' | b']' => { depth = depth.checked_sub(1).ok_or(())?; i += 1; if depth == 0 { return Ok(i); } }
-                    _ => i += 1,
-                }
-            }
-            Err(())
-        }
-        Some(_) => {
-            let mut i = start;
-            while i < b.len() && !matches!(b[i], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') { i += 1; }
-            if i > start { Ok(i) } else { Err(()) }
-        }
-        None => Err(()),
-    }
+#[derive(Deserialize)]
+struct RawHitsOuter<'a> {
+    #[serde(default, borrow)]
+    hits: Option<Vec<RawSearchHit<'a>>>,
 }
 
-fn scan_obj_members<'a>(raw: &'a str, on_field: &mut dyn FnMut(&str, &'a str)) -> Result<(), ()> {
-    let (b, mut i) = (raw.as_bytes(), 0usize);
-    skip_ws(b, &mut i);
-    if b.get(i) != Some(&b'{') { return Err(()); }
-    i += 1; skip_ws(b, &mut i);
-    if b.get(i) == Some(&b'}') { return Ok(()); }
-    loop {
-        skip_ws(b, &mut i);
-        let ke = scan_str_end(b, i)?;
-        let key_slice = &raw[i + 1..ke - 1];
-        i = ke; skip_ws(b, &mut i);
-        if b.get(i) != Some(&b':') { return Err(()); }
-        i += 1; skip_ws(b, &mut i);
-        let ve = scan_val_end(b, i)?;
-        on_field(key_slice, raw[i..ve].trim());
-        i = ve; skip_ws(b, &mut i);
-        match b.get(i) { Some(b',') => i += 1, Some(b'}') => return Ok(()), _ => return Err(()) }
-    }
-}
-
-fn split_json_array(raw: &str) -> Result<Vec<&str>, ()> {
-    let (b, mut i) = (raw.as_bytes(), 0usize);
-    skip_ws(b, &mut i);
-    if b.get(i) != Some(&b'[') { return Err(()); }
-    i += 1; skip_ws(b, &mut i);
-    if b.get(i) == Some(&b']') { return Ok(Vec::new()); }
-    let mut out = Vec::new();
-    loop {
-        skip_ws(b, &mut i);
-        let ve = scan_val_end(b, i)?;
-        out.push(raw[i..ve].trim());
-        i = ve; skip_ws(b, &mut i);
-        match b.get(i) { Some(b',') => i += 1, Some(b']') => return Ok(out), _ => return Err(()) }
-    }
+#[derive(Deserialize)]
+struct RawSearchHit<'a> {
+    #[serde(default, rename = "_id")]
+    id: Option<String>,
+    #[serde(default, borrow, rename = "_source")]
+    source: Option<&'a RawValue>,
+    #[serde(default, borrow)]
+    sort: Option<&'a RawValue>,
 }
 
 /// Zero-DOM extractor pulling `pit_id` and raw hit slices from an ES/OpenSearch `_search` body.
 pub(crate) fn extract_search_response<'a>(raw: &'a str) -> Result<(Option<String>, Vec<SearchHitSlice<'a>>), ConnectorError> {
-    let (mut pit_id, mut hits_obj) = (None, None);
-    scan_obj_members(raw, &mut |k, v| match k {
-        "pit_id" => pit_id = serde_json::from_str::<String>(v).ok(),
-        "hits" => hits_obj = Some(v),
-        _ => {}
-    }).map_err(|_| ConnectorError::Protocol("malformed search JSON response".into()))?;
-    let Some(hobj) = hits_obj else { return Ok((pit_id, Vec::new())); };
-    let mut hits_arr = None;
-    scan_obj_members(hobj, &mut |k, v| if k == "hits" { hits_arr = Some(v); })
-        .map_err(|_| ConnectorError::Protocol("malformed search hits object".into()))?;
-    let Some(arr) = hits_arr else { return Ok((pit_id, Vec::new())); };
-    let elems = split_json_array(arr).map_err(|_| ConnectorError::Protocol("malformed search hits array".into()))?;
-    let mut hits = Vec::with_capacity(elems.len());
-    for elem in elems {
-        let (mut id, mut source_raw, mut sort_raw) = (None, None, None);
-        let _ = scan_obj_members(elem, &mut |k, v| match k {
-            "_id" => id = serde_json::from_str::<String>(v).ok(),
-            "_source" => source_raw = v.starts_with('{').then_some(v),
-            "sort" => sort_raw = v.starts_with('[').then_some(v),
-            _ => {}
-        });
-        hits.push(SearchHitSlice { id, source_raw, sort_raw });
-    }
-    Ok((pit_id, hits))
+    let parsed: RawSearchResp<'a> = serde_json::from_str(raw)
+        .map_err(|_| ConnectorError::Protocol("malformed search JSON response".into()))?;
+    let hits = parsed
+        .hits
+        .and_then(|h| h.hits)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| SearchHitSlice {
+            id: h.id,
+            source_raw: h.source.map(|v| v.get().trim()).filter(|s| s.starts_with('{')),
+            sort_raw: h.sort.map(|v| v.get().trim()).filter(|s| s.starts_with('[')),
+        })
+        .collect();
+    Ok((parsed.pit_id, hits))
 }
 
 /// Decodes raw `_source` slices via `formats::JsonlCodec` (`formats::json_scan` + `1-bit dlq_mask`)

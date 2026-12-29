@@ -8,6 +8,7 @@ use arrow_array::{
     TimestampNanosecondArray, TimestampSecondArray,
 };
 use arrow_schema::{Field, TimeUnit};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveTime, TimeZone, Timelike};
 use deltaring_core::{DlqErrorCode, LazyDlqBuilder};
 use serde_json::{Map, Value};
 
@@ -65,116 +66,69 @@ pub(crate) fn parse_mongo_ext_date_millis(v: &Value) -> Option<i64> {
     }
 }
 
-fn is_leap_year(y: i64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
-}
-
-fn days_in_month(y: i64, m: u32) -> u32 {
-    match m {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 => if is_leap_year(y) { 29 } else { 28 },
-        _ => 0,
-    }
-}
-
-fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
-    let y = year.checked_sub(i64::from(month <= 2))?;
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let m = i64::from(month);
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era.checked_mul(146_097)?.checked_add(doe)?.checked_sub(719_468)
-}
-
-fn parse_2digits(s: &str) -> Option<u32> {
-    let b = s.as_bytes();
-    if b.len() == 2 && b[0].is_ascii_digit() && b[1].is_ascii_digit() {
-        Some(u32::from(b[0] - b'0') * 10 + u32::from(b[1] - b'0'))
-    } else {
-        None
-    }
-}
-
-/// Pure-Rust RFC3339 / ISO-8601 UTC/offset timestamp parser returning epoch milliseconds.
+/// RFC3339 / ISO-8601 UTC/offset timestamp parser returning epoch milliseconds (rejects non-ASCII & leap seconds).
 pub(crate) fn parse_iso8601_millis(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if !s.is_ascii() {
         return None;
     }
-    let (sign, rest) = if let Some(r) = s.strip_prefix('-') {
-        (-1i64, r)
-    } else if let Some(r) = s.strip_prefix('+') {
-        (1i64, r)
-    } else {
-        (1i64, s)
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return (dt.nanosecond() < 1_000_000_000).then(|| dt.timestamp_millis());
+    }
+    // Fallback for signed/non-4-digit years, optional TZ, or compact +HHMM/-HHMM offsets.
+    let (sign, body) = match s.as_bytes().first()? {
+        b'-' => (-1i32, &s[1..]),
+        b'+' => (1i32, &s[1..]),
+        _ => (1i32, s),
     };
-    let dash1 = rest.find('-')?;
-    let year_str = &rest[..dash1];
-    if year_str.is_empty() || !year_str.bytes().all(|b| b.is_ascii_digit()) {
+    let (y_str, rem) = body.split_once('-')?;
+    if y_str.is_empty() || !y_str.bytes().all(|b| b.is_ascii_digit()) || rem.len() < 14 {
         return None;
     }
-    let year_abs: i64 = year_str.parse().ok()?;
-    let year = sign.checked_mul(year_abs)?;
-    let rem = rest.get(dash1 + 1..)?;
-    if rem.len() < 14 {
+    let year = sign.checked_mul(y_str.parse::<i32>().ok()?)?;
+    let month: u32 = rem.get(0..2).filter(|p| p.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+    let day: u32 = rem.get(3..5).filter(|p| p.bytes().all(|b| b.is_ascii_digit()))?.parse().ok()?;
+    if rem.as_bytes().get(2) != Some(&b'-')
+        || !matches!(rem.as_bytes().get(5), Some(b'T' | b't' | b' '))
+    {
         return None;
     }
-    let month = parse_2digits(rem.get(0..2)?)?;
-    if rem.as_bytes().get(2) != Some(&b'-') { return None; }
-    let day = parse_2digits(rem.get(3..5)?)?;
-    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+    let date = NaiveDate::from_ymd_opt(year, month, day)?;
+    let time_and_tz = &rem[6..];
+    let (time_str, tz_str) = match time_and_tz.bytes().skip(8).position(|b| matches!(b, b'Z' | b'z' | b'+' | b'-')) {
+        Some(rel) => (&time_and_tz[..8 + rel], &time_and_tz[8 + rel..]),
+        None => (time_and_tz, ""),
+    };
+    if time_str.ends_with('.') || time_str.len() < 8 {
         return None;
     }
-    if !matches!(rem.as_bytes().get(5), Some(b'T' | b't' | b' ')) { return None; }
-    let hour = parse_2digits(rem.get(6..8)?)?;
-    if rem.as_bytes().get(8) != Some(&b':') { return None; }
-    let minute = parse_2digits(rem.get(9..11)?)?;
-    if rem.as_bytes().get(11) != Some(&b':') { return None; }
-    let second = parse_2digits(rem.get(12..14)?)?;
-    if hour > 23 || minute > 59 || second > 59 {
+    let time = NaiveTime::parse_from_str(time_str, "%H:%M:%S%.f").ok()?;
+    if time.nanosecond() >= 1_000_000_000 {
         return None;
     }
-    let mut tail = &rem[14..];
-    let mut millis: i64 = 0;
-    if let Some(after_dot) = tail.strip_prefix('.') {
-        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 { return None; }
-        let frac = &after_dot[..digits];
-        let mut mul = 100i64;
-        for b in frac.bytes().take(3) {
-            millis += i64::from(b - b'0') * mul;
-            mul /= 10;
-        }
-        tail = &after_dot[digits..];
-    }
-    let tz_offset_secs: i64 = if tail.eq_ignore_ascii_case("Z") || tail.is_empty() {
+    let tz_secs: i32 = if tz_str.is_empty() || tz_str.eq_ignore_ascii_case("Z") {
         0
-    } else if tail.starts_with('+') || tail.starts_with('-') {
-        let tz_sign = if tail.starts_with('-') { -1i64 } else { 1i64 };
-        let tz = &tail[1..];
-        if !tz.is_ascii() {
-            return None;
-        }
-        let (th, tm) = if tz.len() == 5 && tz.as_bytes()[2] == b':' {
-            (parse_2digits(&tz[0..2])?, parse_2digits(&tz[3..5])?)
-        } else if tz.len() == 4 {
-            (parse_2digits(&tz[0..2])?, parse_2digits(&tz[2..4])?)
+    } else {
+        let off_sign = if tz_str.starts_with('-') { -1i32 } else { 1i32 };
+        let d = &tz_str[1..];
+        let (hh, mm) = if d.len() == 5 && d.as_bytes()[2] == b':' {
+            (&d[0..2], &d[3..5])
+        } else if d.len() == 4 {
+            (&d[0..2], &d[2..4])
         } else {
             return None;
         };
-        if th > 23 || tm > 59 { return None; }
-        tz_sign * (i64::from(th) * 3600 + i64::from(tm) * 60)
-    } else {
-        return None;
+        if !hh.bytes().all(|b| b.is_ascii_digit()) || !mm.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let (th, tm): (i32, i32) = (hh.parse().ok()?, mm.parse().ok()?);
+        if th > 23 || tm > 59 {
+            return None;
+        }
+        off_sign * (th * 3600 + tm * 60)
     };
-    let days = days_from_civil(year, month, day)?;
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?
-        .checked_sub(tz_offset_secs)?;
-    secs.checked_mul(1_000)?.checked_add(millis)
+    let offset = FixedOffset::east_opt(tz_secs)?;
+    Some(offset.from_local_datetime(&date.and_time(time)).single()?.timestamp_millis())
 }
 
 pub(crate) fn decode_timestamp_col(

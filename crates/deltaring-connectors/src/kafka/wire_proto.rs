@@ -16,8 +16,8 @@ use crate::tls_transport::{BufferedTransport, SyncTransport};
 
 use super::record_batch::AbortedTxnRange;
 pub(crate) use super::wire_codec::{
-    read_i16, read_i32, read_i64, read_kbytes, read_kstr, read_nullable_kbytes, read_nullable_kstr,
-    read_u8, try_push_kbytes, try_push_kstr, try_push_nullable_kstr,
+    read_i16, read_i32, read_i64, read_kbytes, read_kstr, read_nullable_kstr, read_u8,
+    try_push_kbytes, try_push_kstr, try_push_nullable_kstr,
 };
 
 const MAX_KAFKA_FRAME_BYTES: usize = 128 * 1024 * 1024;
@@ -335,55 +335,12 @@ impl KafkaBrokerConn {
         max_wait_ms: i32,
         read_committed: bool,
     ) -> Result<PartitionFetchResponse, ConnectorError> {
-        let mut req = Vec::with_capacity(96 + topic.len());
-        req.extend_from_slice(&(-1i32).to_be_bytes()); // replica_id
-        req.extend_from_slice(&max_wait_ms.to_be_bytes());
-        req.extend_from_slice(&1i32.to_be_bytes()); // min_bytes
-        req.extend_from_slice(&max_bytes.to_be_bytes());
-        req.push(u8::from(read_committed)); // isolation_level
-        req.extend_from_slice(&0i32.to_be_bytes()); // session_id = 0
-        req.extend_from_slice(&(-1i32).to_be_bytes()); // session_epoch = -1
-        req.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-        try_push_kstr(&mut req, topic)?;
-        req.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-        req.extend_from_slice(&partition.to_be_bytes());
-        req.extend_from_slice(&(-1i32).to_be_bytes()); // current_leader_epoch = -1
-        req.extend_from_slice(&fetch_offset.to_be_bytes());
-        req.extend_from_slice(&(-1i64).to_be_bytes()); // log_start_offset = -1
-        req.extend_from_slice(&max_bytes.to_be_bytes());
-        req.extend_from_slice(&0i32.to_be_bytes()); // forgotten_topics_data = []
-
-        let resp = self.send_and_recv(1, 10, &req)?;
-        let mut off = 0usize;
-        let _throttle = read_i32(&resp, &mut off)?;
-        let top_err = read_i16(&resp, &mut off)?;
-        let _session_id = read_i32(&resp, &mut off)?;
-        if top_err != 0 {
-            return Err(ConnectorError::Protocol(format!("Kafka Fetch v10 top-level error_code={top_err}")));
-        }
-        let tcnt = read_i32(&resp, &mut off)?;
-        if tcnt <= 0 {
-            return Err(ConnectorError::Protocol("empty Fetch v10 topic response".into()));
-        }
-        let _tname = read_kstr(&resp, &mut off)?;
-        let pcnt = read_i32(&resp, &mut off)?;
-        if pcnt <= 0 {
-            return Err(ConnectorError::Protocol("empty Fetch v10 partition response".into()));
-        }
-        let _pidx = read_i32(&resp, &mut off)?;
-        let error_code = read_i16(&resp, &mut off)?;
-        let high_watermark = read_i64(&resp, &mut off)?;
-        let last_stable_offset = read_i64(&resp, &mut off)?;
-        let _log_start_offset = read_i64(&resp, &mut off)?;
-        let aborted_cnt = bounded_wire_count(read_i32(&resp, &mut off)?, resp.len().saturating_sub(off), 16)?;
-        let mut aborted_txns = Vec::with_capacity(aborted_cnt.min(4096));
-        for _ in 0..aborted_cnt {
-            let producer_id = read_i64(&resp, &mut off)?;
-            let first_offset = read_i64(&resp, &mut off)?;
-            aborted_txns.push(AbortedTxnRange { producer_id, first_offset });
-        }
-        let record_bytes = read_nullable_kbytes(&resp, &mut off)?;
-        Ok(PartitionFetchResponse { error_code, high_watermark, last_stable_offset, aborted_txns, record_bytes })
+        let reqs = [(topic.to_string(), partition, fetch_offset, max_bytes)];
+        super::fetch_multi::fetch_v10_multi(self, &reqs, max_wait_ms, max_bytes, read_committed)?
+            .into_iter()
+            .next()
+            .map(|(_, _, r)| r)
+            .ok_or_else(|| ConnectorError::Protocol("empty Fetch v10 partition response".into()))
     }
 }
 

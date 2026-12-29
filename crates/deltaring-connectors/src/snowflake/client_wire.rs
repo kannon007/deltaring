@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use deltaring_connector::ConnectorError;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::auth_jwt::sanitize_http_error_snippet;
@@ -37,58 +38,110 @@ pub struct StatementResult {
     pub stats: StatementStats,
 }
 
-pub(crate) fn parse_async_handle(body: &[u8]) -> Result<(String, Option<String>), ConnectorError> {
-    let v: Value = serde_json::from_slice(body)
-        .map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake 202 JSON: {e}")))?;
-    let handle = v
-        .get("statementHandle")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ConnectorError::Protocol("Snowflake 202 response missing statementHandle".into()))?
-        .to_string();
-    Ok((handle, v.get("statementStatusUrl").and_then(Value::as_str).map(String::from)))
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AsyncHandleRaw {
+    statement_handle: Option<String>,
+    statement_status_url: Option<String>,
 }
 
-fn parse_data_matrix(val: &Value) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
-    let Some(rows_arr) = val.get("data").and_then(Value::as_array) else {
-        return Ok(Vec::new());
-    };
-    rows_arr
-        .iter()
-        .map(|r| {
-            let cells = r
-                .as_array()
-                .ok_or_else(|| ConnectorError::Protocol("Snowflake data row is not a JSON array".into()))?;
-            Ok(cells
-                .iter()
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PartitionInfoRaw {
+    row_count: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ColumnMetaRaw {
+    name: Option<String>,
+    #[serde(rename = "type")]
+    sf_type: Option<String>,
+    nullable: Option<bool>,
+    precision: Option<u64>,
+    scale: Option<i64>,
+    length: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ResultSetMetaRaw {
+    num_rows: Option<u64>,
+    partition_info: Option<Vec<PartitionInfoRaw>>,
+    row_type: Option<Vec<ColumnMetaRaw>>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct StatsRaw {
+    num_rows_inserted: Option<u64>,
+    num_rows_updated: Option<u64>,
+    num_rows_deleted: Option<u64>,
+    num_duplicate_rows_updated: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct StatementRaw {
+    statement_handle: Option<String>,
+    result_set_meta_data: Option<ResultSetMetaRaw>,
+    data: Option<Vec<Vec<Value>>>,
+    stats: Option<StatsRaw>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct ErrorRaw {
+    code: Option<String>,
+    sql_state: Option<String>,
+    message: Option<String>,
+}
+
+pub(crate) fn parse_async_handle(body: &[u8]) -> Result<(String, Option<String>), ConnectorError> {
+    let raw: AsyncHandleRaw = serde_json::from_slice(body)
+        .map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake 202 JSON: {e}")))?;
+    let handle = raw
+        .statement_handle
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ConnectorError::Protocol("Snowflake 202 response missing statementHandle".into()))?;
+    Ok((handle, raw.statement_status_url))
+}
+
+fn convert_data_matrix(rows: Option<Vec<Vec<Value>>>) -> Vec<Vec<Option<String>>> {
+    rows.unwrap_or_default()
+        .into_iter()
+        .map(|cells| {
+            cells
+                .into_iter()
                 .map(|c| match c {
                     Value::Null => None,
-                    Value::String(s) => Some(s.clone()),
+                    Value::String(s) => Some(s),
                     other => Some(other.to_string()),
                 })
-                .collect())
+                .collect()
         })
         .collect()
 }
 
 pub(crate) fn parse_partition_data(body: &[u8]) -> Result<Vec<Vec<Option<String>>>, ConnectorError> {
-    let v: Value = serde_json::from_slice(body)
+    let raw: StatementRaw = serde_json::from_slice(body)
         .map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake partition JSON: {e}")))?;
-    parse_data_matrix(&v)
+    Ok(convert_data_matrix(raw.data))
 }
 
 pub(crate) fn parse_statement_result(body: &[u8]) -> Result<StatementResult, ConnectorError> {
-    let v: Value = serde_json::from_slice(body)
+    let raw: StatementRaw = serde_json::from_slice(body)
         .map_err(|e| ConnectorError::Protocol(format!("invalid Snowflake statement JSON: {e}")))?;
-    let statement_handle = v.get("statementHandle").and_then(Value::as_str).unwrap_or_default().to_string();
-    let data = parse_data_matrix(&v)?;
-    let meta = v.get("resultSetMetaData");
-    let num_rows = meta.and_then(|m| m.get("numRows")).and_then(Value::as_u64).unwrap_or(data.len() as u64);
+    let statement_handle = raw.statement_handle.unwrap_or_default();
+    let data = convert_data_matrix(raw.data);
+    let meta = raw.result_set_meta_data.unwrap_or_default();
+    let num_rows = meta.num_rows.unwrap_or(data.len() as u64);
     let partition_row_counts: Vec<u64> = meta
-        .and_then(|m| m.get("partitionInfo"))
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().map(|p| p.get("rowCount").and_then(Value::as_u64).unwrap_or(0)).collect())
-        .unwrap_or_default();
+        .partition_info
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.row_count.unwrap_or(0))
+        .collect();
     let total_partitions = if !partition_row_counts.is_empty() {
         partition_row_counts.len()
     } else if !data.is_empty() {
@@ -97,41 +150,37 @@ pub(crate) fn parse_statement_result(body: &[u8]) -> Result<StatementResult, Con
         0
     };
     let columns = meta
-        .and_then(|m| m.get("rowType"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|c| SnowflakeColumnMeta {
-                    name: c.get("name").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    sf_type: c.get("type").and_then(Value::as_str).unwrap_or("text").to_string(),
-                    nullable: c.get("nullable").and_then(Value::as_bool).unwrap_or(true),
-                    precision: c.get("precision").and_then(Value::as_u64).and_then(|x| u8::try_from(x).ok()),
-                    scale: c.get("scale").and_then(Value::as_i64).and_then(|x| i8::try_from(x).ok()),
-                    length: c.get("length").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok()),
-                })
-                .collect()
+        .row_type
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| SnowflakeColumnMeta {
+            name: c.name.unwrap_or_default(),
+            sf_type: c.sf_type.unwrap_or_else(|| "text".to_string()),
+            nullable: c.nullable.unwrap_or(true),
+            precision: c.precision.and_then(|x| u8::try_from(x).ok()),
+            scale: c.scale.and_then(|x| i8::try_from(x).ok()),
+            length: c.length.and_then(|x| u32::try_from(x).ok()),
         })
-        .unwrap_or_default();
-    let sv = v.get("stats");
-    let stat = |k| sv.and_then(|s| s.get(k)).and_then(Value::as_u64).unwrap_or(0);
+        .collect();
+    let sv = raw.stats.unwrap_or_default();
     let stats = StatementStats {
-        num_rows_inserted: stat("numRowsInserted"),
-        num_rows_updated: stat("numRowsUpdated"),
-        num_rows_deleted: stat("numRowsDeleted"),
-        num_duplicate_rows_updated: stat("numDuplicateRowsUpdated"),
+        num_rows_inserted: sv.num_rows_inserted.unwrap_or(0),
+        num_rows_updated: sv.num_rows_updated.unwrap_or(0),
+        num_rows_deleted: sv.num_rows_deleted.unwrap_or(0),
+        num_duplicate_rows_updated: sv.num_duplicate_rows_updated.unwrap_or(0),
     };
     Ok(StatementResult { statement_handle, num_rows, total_partitions, partition_row_counts, columns, data, stats })
 }
 
 pub(crate) fn snowflake_http_error(ctx: &str, resp: &HttpResponse, jwt: &str) -> ConnectorError {
-    let detail = serde_json::from_slice::<Value>(&resp.body)
+    let detail = serde_json::from_slice::<ErrorRaw>(&resp.body)
         .ok()
-        .map(|v| {
-            let msg = sanitize_http_error_snippet(v.get("message").and_then(Value::as_str).unwrap_or("").as_bytes(), &[jwt]);
+        .map(|e| {
+            let msg = sanitize_http_error_snippet(e.message.as_deref().unwrap_or("").as_bytes(), &[jwt]);
             format!(
                 "code={} sqlState={} message={msg}",
-                v.get("code").and_then(Value::as_str).unwrap_or(""),
-                v.get("sqlState").and_then(Value::as_str).unwrap_or(""),
+                e.code.as_deref().unwrap_or(""),
+                e.sql_state.as_deref().unwrap_or(""),
             )
         })
         .unwrap_or_else(|| sanitize_http_error_snippet(&resp.body, &[jwt]));

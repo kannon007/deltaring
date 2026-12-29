@@ -1,7 +1,6 @@
 //! Key Templating, Zero-DOM JSON Encoding & Arrow/RESP Cell Helpers (`redis::codec`).
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, UInt8Array};
@@ -10,6 +9,7 @@ use deltaring_connector::{
     ChangelogBatch, ConnectorError, RedisSinkDataType, RowKind, SinkWriteOp, ORDERED_OP_COLUMN,
 };
 
+use crate::common_util::write_json_escaped_str;
 use crate::formats::columnar::{write_arrow_cell_json, write_arrow_cell_text, ColumnBuilder};
 
 use super::cluster::PreparedClusterBatch;
@@ -295,38 +295,13 @@ pub(crate) fn write_row_json_zero_dom(out: &mut Vec<u8>, rb: &RecordBatch, row: 
         if emitted > 0 {
             out.push(b',');
         }
-        write_json_escaped(out, name);
+        write_json_escaped_str(out, name);
         out.push(b':');
         write_arrow_cell_json(out, rb.column(c).as_ref(), row)?;
         emitted += 1;
     }
     out.push(b'}');
     Ok(())
-}
-
-pub(crate) fn write_json_escaped(out: &mut Vec<u8>, s: &str) {
-    out.push(b'"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.extend_from_slice(b"\\\""),
-            '\\' => out.extend_from_slice(b"\\\\"),
-            '\x08' => out.extend_from_slice(b"\\b"),
-            '\x0c' => out.extend_from_slice(b"\\f"),
-            '\n' => out.extend_from_slice(b"\\n"),
-            '\r' => out.extend_from_slice(b"\\r"),
-            '\t' => out.extend_from_slice(b"\\t"),
-            c if (c as u32) < 0x20 => {
-                let mut t = String::new();
-                let _ = write!(&mut t, "\\u{:04x}", c as u32);
-                out.extend_from_slice(t.as_bytes());
-            }
-            c => {
-                let mut b = [0u8; 4];
-                out.extend_from_slice(c.encode_utf8(&mut b).as_bytes());
-            }
-        }
-    }
-    out.push(b'"');
 }
 
 pub(crate) fn append_resp_cell(col: &mut ColumnBuilder, val: &RespValue) -> bool {

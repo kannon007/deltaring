@@ -10,13 +10,12 @@ use std::time::Duration;
 
 use deltaring_connector::{ConnectorError, TlsConfigSpec};
 
-use super::record_batch::{decode_record_batches_v2, DecodedFetchPayload};
+use super::record_batch::DecodedFetchPayload;
 use super::wire_proto::{
     BrokerNode, ClusterMetadata, KafkaBrokerConn, PartitionFetchResponse, SaslAuthConfig,
 };
 use super::wire_txn::{is_retriable_kafka_error, PartitionProduceResult};
 
-const MAX_ADAPTIVE_FETCH_BYTES: i32 = 64 * 1024 * 1024;
 const KAFKA_ERR_DUPLICATE_SEQUENCE: i16 = 46;
 
 #[derive(Debug)]
@@ -145,55 +144,14 @@ impl KafkaClusterClient {
         max_wait_ms: i32,
         read_committed: bool,
     ) -> Result<(PartitionFetchResponse, DecodedFetchPayload), ConnectorError> {
-        let mut max_bytes = initial_max_bytes.max(1024);
-        for attempt in 0..4 {
-            let leader = self.leader_id_for(topic, partition)?;
-            let res = match self.ensure_broker_conn(leader) {
-                Ok(conn) => conn.fetch_v10(topic, partition, fetch_offset, max_bytes, max_wait_ms, read_committed),
-                Err(e) => Err(e),
-            };
-            match res {
-                Ok(resp) if resp.error_code == 0 => {
-                    let dec = decode_record_batches_v2(topic, partition, &resp.record_bytes, read_committed, &resp.aborted_txns)?;
-                    if let Some(needed) = dec.batch_too_large_bytes {
-                        let bumped = (needed.saturating_add(64 * 1024) as i32)
-                            .max(max_bytes.saturating_mul(2))
-                            .min(MAX_ADAPTIVE_FETCH_BYTES);
-                        if bumped > max_bytes && attempt < 3 {
-                            max_bytes = bumped;
-                            continue;
-                        }
-                        return Err(ConnectorError::Protocol(format!(
-                            "Kafka batch at {topic}[{partition}]@{fetch_offset} ({needed} B) exceeds max fetch cap"
-                        )));
-                    }
-                    return Ok((resp, dec));
-                }
-                Ok(resp) if is_retriable_kafka_error(resp.error_code) && attempt < 3 => {
-                    self.conns.remove(&leader);
-                    let ts = [topic.to_string()];
-                    let _ = self.refresh_metadata(Some(&ts));
-                    thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
-                }
-                Ok(resp) => {
-                    if is_retriable_kafka_error(resp.error_code) {
-                        self.conns.remove(&leader);
-                    }
-                    return Err(ConnectorError::Protocol(format!(
-                        "Kafka Fetch {topic}[{partition}]@{fetch_offset} error_code={}",
-                        resp.error_code
-                    )));
-                }
-                Err(_) if attempt < 3 => {
-                    self.conns.remove(&leader);
-                    let ts = [topic.to_string()];
-                    let _ = self.refresh_metadata(Some(&ts));
-                    thread::sleep(Duration::from_millis(100 * (attempt as u64 + 1)));
-                }
-                Err(e) => { self.conns.remove(&leader); return Err(e); }
-            }
-        }
-        Err(ConnectorError::Transport(format!("Kafka Fetch retries exhausted for {topic}[{partition}]")))
+        let targets = [(topic.to_string(), partition, fetch_offset)];
+        self.fetch_partitions_decoded(&targets, initial_max_bytes, max_wait_ms, read_committed)?
+            .into_iter()
+            .next()
+            .map(|(_, _, resp, dec)| (resp, dec))
+            .ok_or_else(|| {
+                ConnectorError::Protocol(format!("empty Kafka Fetch response for {topic}[{partition}]"))
+            })
     }
 
     /// Fetches and decodes `RecordBatch v2` across multiple `(topic, partition, fetch_offset)`

@@ -258,18 +258,10 @@ impl TransactionalTableSink for HttpBulkSink {
 }
 
 fn validate_full_column_mask(rb: &RecordBatch, mask: Option<&[bool]>) -> Result<(), ConnectorError> {
-    let Some(m) = mask else { return Ok(()); };
     let ncols = rb.num_columns();
     let has_op = rb.schema().index_of(ORDERED_OP_COLUMN).is_ok();
-    if m.len() != ncols && !(has_op && m.len() + 1 == ncols) {
-        return Err(ConnectorError::InvalidInput("changed_cols_mask length mismatch".into()));
-    }
-    if m.iter().any(|&c| !c) {
-        return Err(ConnectorError::InvalidInput(
-            "HTTP bulk sink does not support partial-column masks (supports_partial_column_update = false)".into(),
-        ));
-    }
-    Ok(())
+    let expected = if has_op && mask.is_some_and(|m| m.len() + 1 == ncols) { ncols - 1 } else { ncols };
+    crate::common_util::validate_full_column_mask(mask, expected, "HttpBulkSink")
 }
 
 #[cfg(test)]

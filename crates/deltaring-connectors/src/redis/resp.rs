@@ -98,19 +98,9 @@ impl RespValue {
 }
 
 #[inline]
-fn push_u64_ascii(buf: &mut Vec<u8>, mut n: u64) {
-    if n == 0 {
-        buf.push(b'0');
-        return;
-    }
-    let mut tmp = [0u8; 20];
-    let mut idx = tmp.len();
-    while n > 0 {
-        idx -= 1;
-        tmp[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    buf.extend_from_slice(&tmp[idx..]);
+fn push_u64_ascii(buf: &mut Vec<u8>, n: u64) {
+    let mut ibuf = itoa::Buffer::new();
+    buf.extend_from_slice(ibuf.format(n).as_bytes());
 }
 
 #[inline]

@@ -1,5 +1,6 @@
 //! Low-Level Kafka Wire Primitive Codecs & Topic Admin RPCs (`kafka::wire_codec`).
 
+use bytes::Buf;
 use deltaring_connector::ConnectorError;
 
 use super::wire_proto::{bounded_wire_count, KafkaBrokerConn};
@@ -125,25 +126,23 @@ pub(crate) fn try_push_kbytes(out: &mut Vec<u8>, b: &[u8]) -> Result<(), Connect
     out.extend_from_slice(b);
     Ok(())
 }
+fn read_bytes<'a>(b: &'a [u8], off: &mut usize, n: usize, ty: &str) -> Result<&'a [u8], ConnectorError> {
+    let end = off.checked_add(n).ok_or_else(|| ConnectorError::Protocol(format!("truncated {ty}")))?;
+    let s = b.get(*off..end).ok_or_else(|| ConnectorError::Protocol(format!("truncated {ty}")))?;
+    *off = end;
+    Ok(s)
+}
 pub(crate) fn read_u8(b: &[u8], off: &mut usize) -> Result<u8, ConnectorError> {
-    let v = *b.get(*off).ok_or_else(|| ConnectorError::Protocol("truncated u8".into()))?;
-    *off += 1;
-    Ok(v)
+    Ok(read_bytes(b, off, 1, "u8")?.get_u8())
 }
 pub(crate) fn read_i16(b: &[u8], off: &mut usize) -> Result<i16, ConnectorError> {
-    let s = b.get(*off..*off + 2).ok_or_else(|| ConnectorError::Protocol("truncated i16".into()))?;
-    *off += 2;
-    Ok(i16::from_be_bytes([s[0], s[1]]))
+    Ok(read_bytes(b, off, 2, "i16")?.get_i16())
 }
 pub(crate) fn read_i32(b: &[u8], off: &mut usize) -> Result<i32, ConnectorError> {
-    let s = b.get(*off..*off + 4).ok_or_else(|| ConnectorError::Protocol("truncated i32".into()))?;
-    *off += 4;
-    Ok(i32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    Ok(read_bytes(b, off, 4, "i32")?.get_i32())
 }
 pub(crate) fn read_i64(b: &[u8], off: &mut usize) -> Result<i64, ConnectorError> {
-    let s = b.get(*off..*off + 8).ok_or_else(|| ConnectorError::Protocol("truncated i64".into()))?;
-    *off += 8;
-    Ok(i64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    Ok(read_bytes(b, off, 8, "i64")?.get_i64())
 }
 pub(crate) fn read_kstr(b: &[u8], off: &mut usize) -> Result<String, ConnectorError> {
     let len = read_i16(b, off)?;
@@ -177,9 +176,6 @@ pub(crate) fn read_kbytes(b: &[u8], off: &mut usize) -> Result<Vec<u8>, Connecto
     let out = b[*off..end].to_vec();
     *off = end;
     Ok(out)
-}
-pub(crate) fn read_nullable_kbytes(b: &[u8], off: &mut usize) -> Result<Vec<u8>, ConnectorError> {
-    read_kbytes(b, off)
 }
 
 #[cfg(test)]

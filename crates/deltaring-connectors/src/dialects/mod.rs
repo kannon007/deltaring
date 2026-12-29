@@ -145,7 +145,9 @@ fn validate_enterprise_ident<'a>(ident: &'a str, label: &str) -> Result<&'a str,
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#'))
         || ident.as_bytes()[0].is_ascii_digit()
     {
-        return Err(ConnectorError::InvalidInput(format!("unsafe {label} identifier '{ident}'")));
+        return Err(ConnectorError::InvalidInput(
+            ["unsafe ", label, " identifier '", ident, "'"].concat(),
+        ));
     }
     Ok(ident)
 }

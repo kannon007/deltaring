@@ -2,6 +2,30 @@
 
 All notable changes to DeltaRing are documented in this file.
 
+## [0.4.2] - 2026-12-30
+
+### Performance (8-vCPU `AMD EPYC 9754`, `TARGET_CPU=none` `release-max` + `jemalloc`, exact SQL parity)
+- **PG -> Iceberg v2 (32 tables, 10M + 500k CDC)**: `1,892,251 rows/s` (`5.29 s`, `+36.6%` vs `v0.4.1`), CDC `1,638.3 ms`, peak RSS `400.5 MiB` (avg `258.0 MiB`), compaction `4.66 s`.
+- **PG -> ClickHouse (32 tables, 10M + 500k CDC)**: `1,679,256 rows/s` (`5.96 s`, `32.4x` Debezium+Kafka `51,762 rows/s`), CDC `1,995.5 ms` (`4.1x` faster), peak RSS `604.3 MiB` (`8.7x` lower than `5,253.5 MiB`), 65,536-VNode `reconcile` `3.07 s` (`15.0x` faster than `46.09 s`).
+- **PG -> Iceberg v2 (1 table, 10M)**: `872,925 rows/s` (`+32.9%`); **PG -> Iceberg S3 (SeaweedFS, 1 table, 10M)**: `707,164 rows/s` (`+33.8%`).
+- **MySQL 8.0 -> ClickHouse**: `671,565 rows/s` (`1.49 s`, `3.0x` vs `v0.4.1`, `81.37 MiB` peak RSS, reconcile `0.64 s` / `8.3x`) on `medium` (1M + 100k); `737,990 rows/s` (`13.55 s`, CDC `122.4 ms`, reconcile `2.98 s`) on `prod` (10M + 500k).
+- **Memory disclosure**: On 1-table `10M` ClickHouse and MySQL tracks, average RSS stays `307–310 MiB` with one transient `500 ms` `docker stats` spike to `1,405.95 MiB`.
+
+### Added — Legacy Database Compatibility (Capability-Negotiated, Zero Penalty on Modern Engines)
+- Added version-probed compatibility for **PostgreSQL 12+**, **MySQL 5.6+**, and **ClickHouse 22.8+**, validated against live containers.
+
+### Changed & Fixed — Codebase Hardening & Conciseness Refactor
+- Reduced true production code by `-3,793` lines (`154,055` prod LOC across `570` files, all `<= 400` prod lines; hardened `Count-ProdLines` and EOF `#[cfg(test)]` gates).
+- Replaced hand-rolled gzip, CLI parser, and XML parser with pure-Rust `flate2` (`rust_backend`), `clap` v4, and `roxmltree`; gated `InMemoryMongoBackend` behind `test-utils`; dropped `datafusion-physical-expr`.
+- Enabled `#![forbid(unsafe_code)]` on `deltaring-wasm`, leaving **1 single isolated `unsafe` block** across the entire workspace (`crates/deltaring-state/src/prefetch.rs`, 48 lines).
+- Hardened identifier quoting (`quote_pg_ident`), JSONL streaming parse path, NATS/Kafka wire and batch edge cases, MySQL XA binlog handling, and IPv6 zone SSRF redirect guards.
+
+## [0.4.1] - 2026-12-22
+
+### Fixed & Changed
+- Fixed PostgreSQL snapshot/CDC boundary handling, Redis `stream_cdc` primary key default, and Iceberg REST `-1` snapshot ID sentinel handling.
+- Restructured bilingual documentation and benchmark site (`docs/`).
+
 ## [0.4.0] - 2026-12-21
 
 ### Added — Connector Ecosystem Expansion (Zero New Third-Party Crates)

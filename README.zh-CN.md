@@ -39,7 +39,7 @@ DeltaRing 是基于 **Safe Rust + Apache Arrow (`60.2`) + DBSP $\mathbb{Z}$-set 
 
 ```bash
 # Linux x86_64 / aarch64 预编译包（兼容 glibc 2.36+，内含 deltaring / deltaringd / deltaring-mongo-sidecar）
-TAG=v0.4.0
+TAG=v0.4.1
 ARCH=$(uname -m)
 curl -fL "https://github.com/kannon007/deltaring/releases/download/${TAG}/deltaring-${TAG}-${ARCH}-unknown-linux-gnu.tar.gz" | tar -xz
 
@@ -83,10 +83,10 @@ docker compose exec deltaring deltaring reconcile /etc/deltaring/job.yaml --form
 
 | 数据系统 / 协议 | 源端能力（Source） | 目标端能力与提交语义（Sink） | 接入方式 |
 | :--- | :--- | :--- | :--- |
-| **PostgreSQL 16 及云原生 PG** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`、RDS/PolarDB/Supabase/Neon/openGauss 适配与 `startup_options`、`pg_stats`/无主键分片、流式 `COPY BINARY/TEXT`、`pgoutput` v1/v2 二进制 OID 白名单、TOAST 缓存、`BufferedCdcStream` | 微批 SQL 与 `COPY BINARY` 暂存归并（`SingleTxnLedger` / `Prepared2Pc`）、长尾类型强转、孤儿 `UNLOGGED` 表回收 | 原生 Safe Rust |
-| **MySQL 8.0 / MariaDB / 云原生 MySQL** | TLS `CLIENT_SSL` + `caching_sha2_password`、自动识别 MariaDB 10/11 GTID / TiDB / OceanBase / PolarDB、`O(1)` 范围分片、直写 Arrow Binlog Row v2 / GTID / Zstd、`BufferedCdcStream` | `ON DUPLICATE KEY UPDATE`、局部列更新、在线安全改表（`SingleTxnLedger` / `Xa2Pc`） | 原生 Safe Rust |
+| **PostgreSQL 12–16+ 及云原生 PG** | TLS `SSLRequest` + `SCRAM-SHA-256`/`MD5`、RDS/PolarDB/Supabase/Neon/openGauss 适配与 `startup_options`、`pg_stats`/无主键分片、流式 `COPY BINARY/TEXT`、`pgoutput` v1/v2 二进制 OID 白名单、TOAST 缓存、`BufferedCdcStream` | 微批 SQL 与 `COPY BINARY` 暂存归并（`SingleTxnLedger` / `Prepared2Pc`）、长尾类型强转、孤儿 `UNLOGGED` 表回收 | 原生 Safe Rust |
+| **MySQL 5.6–8.4 / MariaDB / 云原生 MySQL** | TLS `CLIENT_SSL` + `caching_sha2_password`、按握手能力协商兼容 MySQL 5.6+（不拖累 8.0+）、自动识别 MariaDB 10/11 GTID / TiDB / OceanBase / PolarDB、`O(1)` 范围分片、直写 Arrow Binlog Row v2 / GTID / Zstd、`BufferedCdcStream` | `ON DUPLICATE KEY UPDATE`、局部列更新、在线安全改表（`SingleTxnLedger` / `Xa2Pc`） | 原生 Safe Rust |
 | **Apache Iceberg v2、REST 与 Hive 文件** | 本地盘与统一 S3/OSS/COS/R2/MinIO（IAM/IMDSv2/IRSA、path/virtual-hosted）、Iceberg REST（OAuth2/SigV4/vended creds：Glue/S3 Tables/Polaris/Lakekeeper/Nessie/Unity）、隐藏分区、MoR 读取、Hive Parquet/JSONL/CSV | 4 路流式 Parquet 与 Equality Delete 上传、`AtomicCas`（`If-None-Match` / OSS 禁止覆盖）、`deltaring compact`、Hive 分区 `files` 写出 | 原生 Safe Rust |
-| **ClickHouse 24+** | 连接池 HTTPS 键集分片 `ClickHouseSource`（`FORMAT ArrowStream`），原生兼容 `C1` 对账 | 4 路并行 `ArrowStream` POST；Z-set `+1/-1` 零哈希表直映 `CollapsingMergeTree` / `VersionedCollapsingMergeTree`、`ReplacingMergeTree`、去重令牌防重 | 原生 Safe Rust |
+| **ClickHouse 22.8–24+** | 连接池 HTTPS 键集分片 `ClickHouseSource`（`FORMAT ArrowStream`），原生兼容 `C1` 对账 | 4 路并行 `ArrowStream` POST；Z-set `+1/-1` 零哈希表直映 `CollapsingMergeTree` / `VersionedCollapsingMergeTree`、`ReplacingMergeTree`、去重令牌防重 | 原生 Safe Rust |
 | **Apache Doris / StarRocks** | 并行分片 `OlapSource`（TLS） | 多 FE 自动故障切换、实时 `DESCRIBE` 反射、自动动态日期分区、零哈希 `__op` 连接池 HTTP/HTTPS `TwoPhase` Stream Load | 原生 Safe Rust |
 | **Apache Kafka 3.9+ 与 Schema Registry** | 纯 Rust 线协议 + TLS（零 `rdkafka`）、`SASL/PLAIN` 与 `SCRAM-SHA-256`、`None/Snappy/LZ4/Zstd`、`READ_COMMITTED`、5 类编解码 + Confluent/Redpanda/Karapace Schema Registry（纯 Rust Avro/Protobuf/JSON Schema） | 幂等与事务 `Produce`（`IdempotentReplay` + `InFlightEpochFence`）与 Schema Registry 编码 | 原生 Safe Rust |
 | **Elasticsearch / OpenSearch** | PIT / `search_after` 切片 HTTPS 批读源（`watermark_field`、Basic / API Key / Bearer / SigV4 `es`/`aoss`） | 并发连接池 HTTPS `_bulk` NDJSON 写入（确定性 `_id`、`+1`/`-1` 增删改、`429` 局部重试） | 原生 Safe Rust |
@@ -129,19 +129,20 @@ deltaring shadow-diff --baseline v1.yaml --candidate v2.yaml --fail-on-diff
 
 ## 原生 Linux 云机实测对比（`1,000` 万行全量 + `50` 万次实时 CDC）
 
-以下端到端数据在 **8 核 `AMD EPYC 9754` / `30.5 GiB` 内存 Linux 云机**（`Ubuntu 24.04`、Linux `6.8`、Docker `29.10.2`、DeltaRing **`v0.4.1`** commit `a082821`、通用可移植构建 `TARGET_CPU=none` + `jemalloc`）上实测，源库为开启 `REPLICA IDENTITY FULL` 的 **PostgreSQL 16**，覆盖 `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
+以下端到端数据在 **8 核 `AMD EPYC 9754` / `30.5 GiB` 内存 Linux 云机**（`Ubuntu 24.04.5`、Linux `6.8.0-149`、Docker `29.10.2`、DeltaRing commit `ff05e76`、通用可移植构建 `TARGET_CPU=none` + `release-max` + `jemalloc`）上实测，覆盖 **PostgreSQL 16（`REPLICA IDENTITY FULL`）** 与 **MySQL 8.0（GTID Binlog）** `1,000` 万行全量快照 + `50` 万次混合 `INSERT`/`UPDATE`/`DELETE` 实时变更，并强制核对 `COUNT(*)` 与 `SUM(amount)` 精确一致。完整方法与一键复现脚本见 [benchmarks/README.md](benchmarks/README.md)。
 
 | 跑道（`prod`：`1,000` 万快照 + `50` 万实时 CDC） | 容器数 | 冷启动 | 全量吞吐 | CDC 尾部追平延迟 | 峰值同步内存 | 均值同步内存 | 精确核对 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.17 s` | **`657,061 rows/s`**（`15.22 s`，`93.07 MiB/s`） | **`2,314.8 ms`**（`117.5k/s`） | **`264.4 MiB`** | `198.3 MiB` | ✅ PASS（`compact 5.00 s`） |
-| **DeltaRing: PG -> Iceberg S3（单表，SeaweedFS）** | `1` | **`0.65 s`** | **`528,715 rows/s`**（`18.91 s`，`74.89 MiB/s`） | **`2,341.6 ms`**（`114.8k/s`） | **`358.2 MiB`** | `203.4 MiB` | ✅ PASS（`compact 7.89 s`） |
-| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.65 s`** | **`666,077 rows/s`**（`15.01 s`，`94.35 MiB/s`） | **`2,429.7 ms`**（`116.7k/s`） | **`213.6 MiB`** | **`90.8 MiB`** | ✅ PASS（`reconcile 70.70 s`） |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表，`v0.3.0` 基线）** | `2` | `11.95 s` | `55,366 rows/s`（`180.62 s`） | `8,108.1 ms`（`47.7k/s`） | `4,026.0 MiB` | `3,404.5 MiB` | ✅ PASS |
-| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.87 s` | **`1,384,945 rows/s`**（`7.22 s`，`184.51 MiB/s`） | **`636.9 ms`**（`123.8k/s`） | **`489.7 MiB`** | `314.3 MiB` | ✅ PASS（`compact 5.47 s`） |
-| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.82 s` | **`1,458,492 rows/s`**（`6.86 s`，`194.31 MiB/s`） | **`604.1 ms`**（`122.9k/s`） | **`480.4 MiB`** | `442.5 MiB` | ✅ PASS（`reconcile 46.09 s`） |
-| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`，`v0.3.0` 基线）** | `2` | `12.00 s` | `53,414 rows/s`（`187.22 s`） | `7,109.9 ms`（`41.8k/s`） | `5,425.4 MiB` | `3,838.4 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（32 表）** | `1` | `2.88 s` | **`1,892,251 rows/s`**（`5.29 s`，`252.1 MiB/s`） | **`1,638.3 ms`**（`109.8k/s`） | **`400.5 MiB`** | `258.0 MiB` | ✅ PASS（`compact 4.66 s`） |
+| **DeltaRing: PG -> ClickHouse（32 表）** | `1` | `2.84 s` | **`1,679,256 rows/s`**（`5.96 s`，`223.7 MiB/s`） | **`1,995.5 ms`**（`104.2k/s`） | **`604.3 MiB`** | `328.0 MiB` | ✅ PASS（`reconcile 3.07 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（32 表，`tasks.max=4`）** | `2` | `15.67 s` | `51,762 rows/s`（`193.19 s`） | `8,160.9 ms`（`41.3k/s`） | `5,253.5 MiB` | `3,790.2 MiB` | ✅ PASS |
+| **DeltaRing: PG -> Iceberg v2（单表）** | `1` | `4.18 s` | **`872,925 rows/s`**（`11.46 s`，`123.7 MiB/s`） | **`2,836.2 ms`**（`107.1k/s`） | **`414.6 MiB`** | `272.9 MiB` | ✅ PASS（`compact 4.63 s`） |
+| **DeltaRing: PG -> ClickHouse（单表）** | `1` | **`0.67 s`** | **`789,260 rows/s`**（`12.67 s`，`111.8 MiB/s`） | **`2,761.8 ms`**（`109.4k/s`） | `1,406.0 MiB`* | **`309.9 MiB`** | ✅ PASS（`reconcile 6.57 s`） |
+| **DeltaRing: MySQL 8.0 -> ClickHouse（单表）** | `1` | **`0.26 s`** | **`737,990 rows/s`**（`13.55 s`，`352.7 MiB/s`） | **`122.4 ms`**（`93.8k/s`） | `1,406.0 MiB`* | **`307.3 MiB`** | ✅ PASS（`reconcile 2.98 s`） |
+| **DeltaRing: PG -> Iceberg S3（单表，SeaweedFS）** | `1` | **`0.67 s`** | **`707,164 rows/s`**（`14.14 s`，`100.2 MiB/s`） | **`3,118.4 ms`**（`100.5k/s`） | **`383.0 MiB`** | `215.5 MiB` | ✅ PASS（`compact 6.73 s`） |
+| **Debezium 3.7 + Kafka 3.9 + CH 1.7（单表）** | `2` | `12.73 s` | `57,679 rows/s`（`173.38 s`） | `8,665.2 ms`（`45.3k/s`） | `5,424.1 MiB` | `4,583.6 MiB` | ✅ PASS |
 
-<sub>同目标 ClickHouse 对比（`v0.4.1`）：32 表场景下 DeltaRing **全量吞吐快 `27.3x`、峰值内存省 `11.3x`、实时 CDC 追平快 `11.8x`**；单表场景下 **全量吞吐快 `12.0x`、峰值内存省 `18.8x`**。单表 Iceberg 峰值内存较 `v0.2.0` 的 `1,724 MiB` 下降 **`6.5x`** 至 `264.4 MiB`，且免 Spark 合并仅耗时 `5.00 s`。<br/>**MySQL 8.0 -> ClickHouse 24**（`medium`：100 万全量快照 + 10 万混合 Binlog CDC）：**`224,293 rows/s`**（`4.46 s`），CDC 追平 **`117.7 ms`**，峰值内存 **`37.14 MiB`**，对账 `5.29 s`，端到端精确核对通过（`1,030,001 rows, sum=1,925,883,450.00`；早期 `v0.3.0` 100 万 + 5 万 CDC 结果为 `903,805 rows/s`、`14.3 MiB`）。</sub>
+<sub>同机 ClickHouse 对比（`ff05e76`）：32 表场景下 DeltaRing **全量吞吐快 `32.4x`、实时 CDC 追平快 `4.1x`、峰值内存省 `8.7x`**（`604.3` vs `5,253.5 MiB`）；65,536 分桶对账 `reconcile` 从 `v0.4.1` 的 `46.09 s` 降至 **`3.07 s`（快 `15.0x`）**。单表场景下 **全量吞吐快 `13.7x`、CDC 追平快 `3.1x`**，对账从 `70.70 s` 降至 **`6.57 s`（快 `10.8x`）**。<br/>**`*` 内存峰值如实说明**：单表 `1,000` 万行 ClickHouse 与 MySQL 跑道平均 RSS 仍仅 **`307–310 MiB`**，但 500 ms 采样抓到过一次 `1,405.95 MiB` 的瞬时峰值（仍比 Debezium+Kafka 峰值低 `3.9x`、均值低 `14.8x`）。<br/>**MySQL 8.0 -> ClickHouse 24**（`medium`：100 万全量快照 + 10 万混合 Binlog CDC）：**`671,565 rows/s`**（`1.49 s`，较 `v0.4.1` 的 `224,293 rows/s` 提速 **`3.0x`**），CDC **`124.1 ms`**，峰值内存 **`81.37 MiB`**，对账 **`0.64 s`**（较 `5.29 s` 快 **`8.3x`**）。<br/>**代码精简与安全指标（`ff05e76`）**：全仓 `570` 个源文件共 `154,055` 行生产代码（全部 `<= 400` 行），仅保留 **`1` 处 `unsafe`**（`crates/deltaring-state/src/prefetch.rs`，`48` 行；`deltaring-wasm` 已启用 `#![forbid(unsafe_code)]`）。</sub>
 
 ### 微内核、多核扩展与确定性仿真验证
 

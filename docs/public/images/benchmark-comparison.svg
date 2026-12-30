@@ -24,7 +24,7 @@
   <!-- Header -->
   <circle cx="44" cy="36" r="6" fill="#f97316"/>
   <text x="60" y="43" class="sans" font-size="22" font-weight="700" fill="#f8fafc">DeltaRing vs. Debezium + Kafka — End-to-End Benchmarks</text>
-  <text x="36" y="68" class="sans" font-size="13" fill="#94a3b8">10M snapshot rows + 500k live INSERT/UPDATE/DELETE CDC · 8-vCPU AMD EPYC 9754 · Isolated Docker containers</text>
+  <text x="36" y="68" class="sans" font-size="13" fill="#94a3b8">10M snapshot rows + 500k live INSERT/UPDATE/DELETE CDC · 8-vCPU AMD EPYC 9754 · Isolated Docker containers (ff05e76)</text>
 
   <!-- Legend -->
   <rect x="816" y="25" width="12" height="12" rx="3" fill="#f97316"/>
@@ -35,27 +35,27 @@
   <!-- KPI Strip -->
   <!-- Card 1 -->
   <rect x="36" y="88" width="268" height="78" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="54" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">32-TABLE SNAPSHOT SPEED</text>
-  <text x="54" y="139" class="mono" font-size="24" font-weight="700" fill="#fb923c">1.50M rows/s</text>
-  <text x="54" y="156" class="sans" font-size="11.5" fill="#cbd5e1">28.1x faster · 6.65 s for 10M rows</text>
+  <text x="54" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">32-TABLE ICEBERG SPEED</text>
+  <text x="54" y="139" class="mono" font-size="24" font-weight="700" fill="#fb923c">1.89M rows/s</text>
+  <text x="54" y="156" class="sans" font-size="11.5" fill="#cbd5e1">5.29 s for 10M rows · compact 4.66 s</text>
 
   <!-- Card 2 -->
   <rect x="322" y="88" width="268" height="78" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="340" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">32-TABLE PEAK SYNC RAM</text>
-  <text x="340" y="139" class="mono" font-size="24" font-weight="700" fill="#fb923c">325 MiB</text>
-  <text x="340" y="156" class="sans" font-size="11.5" fill="#cbd5e1">16.7x less than 5,425 MiB baseline</text>
+  <text x="340" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">32-TABLE CH vs DEBEZIUM</text>
+  <text x="340" y="139" class="mono" font-size="24" font-weight="700" fill="#fb923c">32.4x faster</text>
+  <text x="340" y="156" class="sans" font-size="11.5" fill="#cbd5e1">1.68M vs 51.8k rows/s · 8.7x less RAM</text>
 
   <!-- Card 3 -->
   <rect x="608" y="88" width="268" height="78" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="626" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">500K LIVE CDC CATCH-UP</text>
-  <text x="626" y="139" class="mono" font-size="24" font-weight="700" fill="#fb923c">907 ms</text>
-  <text x="626" y="156" class="sans" font-size="11.5" fill="#cbd5e1">7.8x faster than 7,110 ms baseline</text>
+  <text x="626" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">65K-VNODE RECONCILE</text>
+  <text x="626" y="139" class="mono" font-size="24" font-weight="700" fill="#fb923c">3.07 s</text>
+  <text x="626" y="156" class="sans" font-size="11.5" fill="#cbd5e1">15.0x faster · 10M rows across 32 tables</text>
 
   <!-- Card 4 -->
   <rect x="894" y="88" width="270" height="78" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-  <text x="912" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">MYSQL 8 → CLICKHOUSE 24</text>
-  <text x="912" y="139" class="mono" font-size="24" font-weight="700" fill="#4ade80">14.3 MiB</text>
-  <text x="912" y="156" class="sans" font-size="11.5" fill="#cbd5e1">904k rows/s · 110 ms CDC (1M+50k)</text>
+  <text x="912" y="110" class="sans" font-size="11" font-weight="600" fill="#94a3b8" letter-spacing="0.06em">MYSQL 8 → CLICKHOUSE</text>
+  <text x="912" y="139" class="mono" font-size="24" font-weight="700" fill="#4ade80">738k rows/s</text>
+  <text x="912" y="156" class="sans" font-size="11.5" fill="#cbd5e1">10M rows in 13.55 s · 122 ms CDC</text>
 
   <!-- LEFT PANEL: Snapshot Throughput -->
   <rect x="36" y="182" width="584" height="440" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
@@ -63,49 +63,49 @@
   <rect x="496" y="194" width="104" height="22" rx="11" fill="#1f2937"/>
   <text x="548" y="209" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#fb923c">Higher is better</text>
 
-  <!-- Row 1: PG -> ClickHouse (32 tables) = 1,503,146 (w=544) -->
-  <text x="56" y="244" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → ClickHouse (32 tables)</text>
-  <text x="600" y="244" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">1,503,146/s · 6.65 s (28.1x)</text>
+  <!-- Row 1: PG -> Iceberg v2 (32 tables) = 1,892,251 (w=544) -->
+  <text x="56" y="244" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → Iceberg v2 (32 tables)</text>
+  <text x="600" y="244" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">1,892,251/s · 5.29 s (compact 4.66 s)</text>
   <rect x="56" y="252" width="544" height="14" rx="4" fill="#21262d"/>
   <rect x="56" y="252" width="544" height="14" rx="4" fill="url(#drBar)"/>
 
-  <!-- Row 2: PG -> Iceberg v2 (32 tables) = 1,421,607 (w=515) -->
-  <text x="56" y="296" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → Iceberg v2 (32 tables)</text>
-  <text x="600" y="296" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">1,421,607/s · 7.03 s (compact 5.69 s)</text>
+  <!-- Row 2: PG -> ClickHouse (32 tables) = 1,679,256 (w=483) -->
+  <text x="56" y="296" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → ClickHouse (32 tables)</text>
+  <text x="600" y="296" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">1,679,256/s · 5.96 s (32.4x)</text>
   <rect x="56" y="304" width="544" height="14" rx="4" fill="#21262d"/>
-  <rect x="56" y="304" width="515" height="14" rx="4" fill="url(#drBarSoft)"/>
+  <rect x="56" y="304" width="483" height="14" rx="4" fill="url(#drBarSoft)"/>
 
-  <!-- Row 3: MySQL 8 -> ClickHouse = 903,805 (w=327) -->
-  <text x="56" y="348" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">MySQL 8.0 → ClickHouse 24 (1M+50k)</text>
-  <text x="600" y="348" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#4ade80">903,805/s · 1.11 s (14.3 MiB)</text>
+  <!-- Row 3: PG -> Iceberg v2 (1 table) = 872,925 (w=251) -->
+  <text x="56" y="348" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → Iceberg v2 (1 table)</text>
+  <text x="600" y="348" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">872,925/s · 11.46 s (compact 4.63 s)</text>
   <rect x="56" y="356" width="544" height="14" rx="4" fill="#21262d"/>
-  <rect x="56" y="356" width="327" height="14" rx="4" fill="url(#drGreen)"/>
+  <rect x="56" y="356" width="251" height="14" rx="4" fill="url(#drBarSoft)"/>
 
-  <!-- Row 4: PG -> ClickHouse (1 table) = 795,718 (w=288) -->
+  <!-- Row 4: PG -> ClickHouse (1 table) = 789,260 (w=227) -->
   <text x="56" y="400" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → ClickHouse (1 table)</text>
-  <text x="600" y="400" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">795,718/s · 12.57 s (14.4x)</text>
+  <text x="600" y="400" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">789,260/s · 12.67 s (13.7x)</text>
   <rect x="56" y="408" width="544" height="14" rx="4" fill="#21262d"/>
-  <rect x="56" y="408" width="288" height="14" rx="4" fill="url(#drBar)"/>
+  <rect x="56" y="408" width="227" height="14" rx="4" fill="url(#drBar)"/>
 
-  <!-- Row 5: PG -> Iceberg v2 (1 table) = 646,891 (w=234) -->
-  <text x="56" y="452" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">PG 16 → Iceberg v2 (1 table)</text>
-  <text x="600" y="452" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#fb923c">646,891/s · 15.46 s (compact 5.31 s)</text>
+  <!-- Row 5: MySQL 8 -> ClickHouse (10M+500k) = 737,990 (w=212) -->
+  <text x="56" y="452" class="sans" font-size="12.5" font-weight="600" fill="#f1f5f9">MySQL 8.0 → ClickHouse 24 (10M+500k)</text>
+  <text x="600" y="452" text-anchor="end" class="mono" font-size="12.5" font-weight="700" fill="#4ade80">737,990/s · 13.55 s (122 ms CDC)</text>
   <rect x="56" y="460" width="544" height="14" rx="4" fill="#21262d"/>
-  <rect x="56" y="460" width="234" height="14" rx="4" fill="url(#drBarSoft)"/>
+  <rect x="56" y="460" width="212" height="14" rx="4" fill="url(#drGreen)"/>
 
-  <!-- Row 6: Debezium + Kafka (1 table) = 55,366 (w=20) -->
+  <!-- Row 6: Debezium + Kafka (1 table) = 57,679 (w=17) -->
   <text x="56" y="504" class="sans" font-size="12.5" fill="#94a3b8">Debezium + Kafka + CH (1 table)</text>
-  <text x="600" y="504" text-anchor="end" class="mono" font-size="12.5" fill="#94a3b8">55,366/s · 180.62 s (baseline)</text>
+  <text x="600" y="504" text-anchor="end" class="mono" font-size="12.5" fill="#94a3b8">57,679/s · 173.38 s (baseline)</text>
   <rect x="56" y="512" width="544" height="14" rx="4" fill="#21262d"/>
-  <rect x="56" y="512" width="20" height="14" rx="4" fill="#64748b"/>
+  <rect x="56" y="512" width="17" height="14" rx="4" fill="#64748b"/>
 
-  <!-- Row 7: Debezium + Kafka (32 tables) = 53,414 (w=19) -->
+  <!-- Row 7: Debezium + Kafka (32 tables) = 51,762 (w=15) -->
   <text x="56" y="556" class="sans" font-size="12.5" fill="#94a3b8">Debezium + Kafka + CH (32 tables, tasks=4)</text>
-  <text x="600" y="556" text-anchor="end" class="mono" font-size="12.5" fill="#94a3b8">53,414/s · 187.22 s (baseline)</text>
+  <text x="600" y="556" text-anchor="end" class="mono" font-size="12.5" fill="#94a3b8">51,762/s · 193.19 s (baseline)</text>
   <rect x="56" y="564" width="544" height="14" rx="4" fill="#21262d"/>
-  <rect x="56" y="564" width="19" height="14" rx="4" fill="#64748b"/>
+  <rect x="56" y="564" width="15" height="14" rx="4" fill="#64748b"/>
 
-  <text x="56" y="606" class="sans" font-size="11.5" fill="#64748b">All PostgreSQL tracks sync 10,000,000 snapshot rows + 500,000 live CDC mutations (REPLICA IDENTITY FULL).</text>
+  <text x="56" y="606" class="sans" font-size="11.5" fill="#64748b">All tracks sync 10,000,000 snapshot rows + 500,000 live CDC mutations (PG REPLICA IDENTITY FULL).</text>
 
   <!-- RIGHT TOP PANEL: Peak Sync Memory -->
   <rect x="638" y="182" width="526" height="248" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
@@ -113,33 +113,33 @@
   <rect x="1044" y="194" width="100" height="22" rx="11" fill="#1f2937"/>
   <text x="1094" y="209" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#4ade80">Lower is better</text>
 
-  <!-- Mem 1: MySQL -> CH = 14.3 MiB (w=4 min visible) -->
-  <text x="658" y="242" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · MySQL → ClickHouse</text>
-  <text x="1144" y="242" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#4ade80">14.3 MiB</text>
+  <!-- Mem 1: PG -> Iceberg S3 1T = 383.0 MiB (w=34) -->
+  <text x="658" y="242" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → Iceberg S3 (1 table)</text>
+  <text x="1144" y="242" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#4ade80">383.0 MiB</text>
   <rect x="658" y="249" width="486" height="11" rx="3" fill="#21262d"/>
-  <rect x="658" y="249" width="4" height="11" rx="3" fill="url(#drGreen)"/>
+  <rect x="658" y="249" width="34" height="11" rx="3" fill="url(#drGreen)"/>
 
-  <!-- Mem 2: PG -> CH 1T = 189.2 MiB (w=17) -->
-  <text x="658" y="280" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → ClickHouse (1 table)</text>
-  <text x="1144" y="280" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">189.2 MiB (21.3x less)</text>
+  <!-- Mem 2: PG -> Iceberg v2 32T = 400.5 MiB (w=36) -->
+  <text x="658" y="280" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → Iceberg v2 (32 tables)</text>
+  <text x="1144" y="280" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">400.5 MiB (13.1x less)</text>
   <rect x="658" y="287" width="486" height="11" rx="3" fill="#21262d"/>
-  <rect x="658" y="287" width="17" height="11" rx="3" fill="url(#drBar)"/>
+  <rect x="658" y="287" width="36" height="11" rx="3" fill="url(#drBarSoft)"/>
 
-  <!-- Mem 3: PG -> CH 32T = 325.4 MiB (w=29) -->
+  <!-- Mem 3: PG -> CH 32T = 604.3 MiB (w=54) -->
   <text x="658" y="318" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → ClickHouse (32 tables)</text>
-  <text x="1144" y="318" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">325.4 MiB (16.7x less)</text>
+  <text x="1144" y="318" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">604.3 MiB (8.7x less)</text>
   <rect x="658" y="325" width="486" height="11" rx="3" fill="#21262d"/>
-  <rect x="658" y="325" width="29" height="11" rx="3" fill="url(#drBar)"/>
+  <rect x="658" y="325" width="54" height="11" rx="3" fill="url(#drBar)"/>
 
-  <!-- Mem 4: Debezium 1T = 4026 MiB (w=361) -->
-  <text x="658" y="356" class="sans" font-size="12" fill="#94a3b8">Debezium + Kafka + CH (1 table)</text>
-  <text x="1144" y="356" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">4,026.0 MiB</text>
+  <!-- Mem 4: Debezium 32T = 5,253.5 MiB (w=471) -->
+  <text x="658" y="356" class="sans" font-size="12" fill="#94a3b8">Debezium + Kafka + CH (32 tables)</text>
+  <text x="1144" y="356" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">5,253.5 MiB</text>
   <rect x="658" y="363" width="486" height="11" rx="3" fill="#21262d"/>
-  <rect x="658" y="363" width="361" height="11" rx="3" fill="#64748b"/>
+  <rect x="658" y="363" width="471" height="11" rx="3" fill="#64748b"/>
 
-  <!-- Mem 5: Debezium 32T = 5425.4 MiB (w=486) -->
-  <text x="658" y="394" class="sans" font-size="12" fill="#94a3b8">Debezium + Kafka + CH (32 tables)</text>
-  <text x="1144" y="394" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">5,425.4 MiB</text>
+  <!-- Mem 5: Debezium 1T = 5,424.1 MiB (w=486) -->
+  <text x="658" y="394" class="sans" font-size="12" fill="#94a3b8">Debezium + Kafka + CH (1 table)</text>
+  <text x="1144" y="394" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">5,424.1 MiB</text>
   <rect x="658" y="401" width="486" height="11" rx="3" fill="#21262d"/>
   <rect x="658" y="401" width="486" height="11" rx="3" fill="#64748b"/>
 
@@ -149,27 +149,27 @@
   <rect x="1044" y="458" width="100" height="22" rx="11" fill="#1f2937"/>
   <text x="1094" y="473" text-anchor="middle" class="sans" font-size="11" font-weight="600" fill="#4ade80">Lower is better</text>
 
-  <!-- CDC 1: DeltaRing PG -> CH 32T = 907 ms (w=62) -->
-  <text x="658" y="508" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → ClickHouse (32 tables)</text>
-  <text x="1144" y="508" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">907 ms (7.8x faster)</text>
+  <!-- CDC 1: DeltaRing PG -> Iceberg 32T = 1,638 ms (w=98) -->
+  <text x="658" y="508" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → Iceberg v2 (32 tables)</text>
+  <text x="1144" y="508" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">1,638 ms (5.0x faster)</text>
   <rect x="658" y="516" width="486" height="12" rx="3" fill="#21262d"/>
-  <rect x="658" y="516" width="62" height="12" rx="3" fill="url(#drBar)"/>
+  <rect x="658" y="516" width="98" height="12" rx="3" fill="url(#drBarSoft)"/>
 
-  <!-- CDC 2: DeltaRing PG -> Iceberg 32T = 1,165 ms (w=80) -->
-  <text x="658" y="550" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → Iceberg v2 (32 tables)</text>
-  <text x="1144" y="550" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">1,165 ms (6.1x faster)</text>
+  <!-- CDC 2: DeltaRing PG -> CH 32T = 1,996 ms (w=119) -->
+  <text x="658" y="550" class="sans" font-size="12" font-weight="600" fill="#f1f5f9">DeltaRing · PG → ClickHouse (32 tables)</text>
+  <text x="1144" y="550" text-anchor="end" class="mono" font-size="12" font-weight="700" fill="#fb923c">1,996 ms (4.1x faster)</text>
   <rect x="658" y="558" width="486" height="12" rx="3" fill="#21262d"/>
-  <rect x="658" y="558" width="80" height="12" rx="3" fill="url(#drBarSoft)"/>
+  <rect x="658" y="558" width="119" height="12" rx="3" fill="url(#drBar)"/>
 
-  <!-- CDC 3: Debezium + Kafka 32T = 7,110 ms (w=486) -->
+  <!-- CDC 3: Debezium + Kafka 32T = 8,161 ms (w=486) -->
   <text x="658" y="592" class="sans" font-size="12" fill="#94a3b8">Debezium + Kafka + CH (32 tables, tasks=4)</text>
-  <text x="1144" y="592" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">7,110 ms</text>
+  <text x="1144" y="592" text-anchor="end" class="mono" font-size="12" fill="#94a3b8">8,161 ms</text>
   <rect x="658" y="600" width="486" height="12" rx="3" fill="#21262d"/>
   <rect x="658" y="600" width="486" height="12" rx="3" fill="#64748b"/>
 
   <!-- Footer -->
   <line x1="36" y1="638" x2="1164" y2="638" stroke="#21262d" stroke-width="1"/>
-  <text x="36" y="658" class="sans" font-size="11.5" fill="#94a3b8">Fairness &amp; Parity: Exact SQL COUNT(*) and SUM(amount) verified on every track. Baseline allocated Kafka -Xmx2g &amp; Connect -Xmx4g (tasks.max=4).</text>
+  <text x="36" y="658" class="sans" font-size="11.5" fill="#94a3b8">Exact SQL COUNT(*) &amp; SUM(amount) verified on every track. Baseline: Kafka -Xmx2g, Connect -Xmx4g (tasks.max=4). 1T CH/MySQL avg RSS ~308 MiB (peak 1,406 MiB).</text>
   <text x="36" y="677" class="mono" font-size="11.5" fill="#cbd5e1">Reproduce: python3 benchmarks/run_bench.py --preset prod --tracks all</text>
   <text x="1164" y="677" text-anchor="end" class="mono" font-size="11.5" fill="#fb923c">github.com/kannon007/deltaring</text>
 </svg>
